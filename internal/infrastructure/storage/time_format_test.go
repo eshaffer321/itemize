@@ -55,8 +55,8 @@ func TestMigrations_RepairUnnamedZoneTimestamps(t *testing.T) {
 		VALUES ('legacy', 'walmart', '2026-10-31 19:11:53 -0700 -0700', '2026-11-03 20:24:55.856105 -0700 -0700 m=+92.443189668', 'success', '[]', '[]',
 		 5.90, 5.50, 0.40, 0, -5.90, 1, 1, 1)`)
 	require.NoError(t, err)
-	// Re-run migration 00011 against the legacy row on the next open.
-	_, err = store.db.Exec(`DELETE FROM goose_db_version WHERE version_id = 11`)
+	// Re-run migration 00011 (and any later migrations) against the legacy row on the next open.
+	_, err = store.db.Exec(`DELETE FROM goose_db_version WHERE version_id >= 11`)
 	require.NoError(t, err)
 	require.NoError(t, store.Close())
 

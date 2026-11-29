@@ -219,3 +219,40 @@ func TestNewMonarchClient_MissingCookie(t *testing.T) {
 	assert.Contains(t, err.Error(), "MONARCH_COOKIE")
 	assert.Contains(t, err.Error(), "MONARCH_TOKEN is no longer supported")
 }
+
+func TestNewClientsWithCache_InvalidRulesFailFast(t *testing.T) {
+	clearLLMEnv(t)
+	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
+	cfg := &config.Config{
+		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
+		Categorizer: config.CategorizerConfig{
+			Rules: []config.CategorizationRule{
+				{Regex: "[bad", Category: "Pets"},
+			},
+		},
+	}
+
+	_, err := NewClientsWithCache(cfg, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid categorizer rules")
+}
+
+func TestNewClientsWithCache_WiresRulesAndExcludeCategories(t *testing.T) {
+	clearLLMEnv(t)
+	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
+	cfg := &config.Config{
+		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
+		Categorizer: config.CategorizerConfig{
+			ExcludeCategories: []string{"[TEMP] Amazon"},
+			PromptHints:       []string{"Dog items go in Pets."},
+			Rules: []config.CategorizationRule{
+				{Contains: "dog food", Category: "Pets"},
+			},
+		},
+	}
+
+	c, err := NewClientsWithCache(cfg, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"[TEMP] Amazon"}, c.ExcludeCategories)
+	assert.NotNil(t, c.Categorizer)
+}

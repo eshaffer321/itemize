@@ -55,11 +55,34 @@ type AnthropicConfig struct {
 	Model  string `yaml:"model"`
 }
 
-// CategorizerConfig selects which LLM backend the categorizer uses.
-// Provider may be "openai", "anthropic", or "" (auto-detect from which
-// API key is set).
+// CategorizerConfig selects which LLM backend the categorizer uses and how
+// items are categorized. Provider may be "openai", "anthropic", or ""
+// (auto-detect from which API key is set).
 type CategorizerConfig struct {
+	Provider          string               `yaml:"provider"`
+	CacheEnabled      *bool                `yaml:"cache_enabled"`
+	ExcludeCategories []string             `yaml:"exclude_categories"`
+	PromptHints       []string             `yaml:"prompt_hints"`
+	Rules             []CategorizationRule `yaml:"rules"`
+}
+
+// IsCacheEnabled reports whether persistent item categorization caching is enabled.
+// It defaults to true when CacheEnabled is omitted.
+func (c CategorizerConfig) IsCacheEnabled() bool {
+	if c.CacheEnabled == nil {
+		return true
+	}
+	return *c.CacheEnabled
+}
+
+// CategorizationRule defines a deterministic item-to-category mapping evaluated
+// before the cache and LLM. Exactly one of Exact, Contains, or Regex should be set.
+type CategorizationRule struct {
+	Exact    string `yaml:"exact"`
+	Contains string `yaml:"contains"`
+	Regex    string `yaml:"regex"`
 	Provider string `yaml:"provider"`
+	Category string `yaml:"category"`
 }
 
 // ProvidersConfig holds provider-specific configuration

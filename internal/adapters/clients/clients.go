@@ -19,11 +19,18 @@ const (
 )
 
 type Clients struct {
-	Monarch     *monarch.Client
-	Categorizer *categorizer.Categorizer
+	Monarch           *monarch.Client
+	Categorizer       *categorizer.Categorizer
+	ExcludeCategories []string
 }
 
 func NewClients(cfg *config.Config) (*Clients, error) {
+	return NewClientsWithCache(cfg, nil)
+}
+
+// NewClientsWithCache builds Monarch and categorizer clients, using cache when
+// non-nil (falling back to an in-memory cache otherwise).
+func NewClientsWithCache(cfg *config.Config, cache categorizer.Cache) (*Clients, error) {
 	mClient, err := newMonarchClient(cfg)
 	if err != nil {
 		return nil, err
@@ -33,12 +40,41 @@ func NewClients(cfg *config.Config) (*Clients, error) {
 	if err != nil {
 		return nil, err
 	}
-	cat := categorizer.NewCategorizer(chatClient, categorizer.NewMemoryCache(), model)
+	if cache == nil {
+		cache = categorizer.NewMemoryCache()
+	}
+
+	rules, err := compileRules(cfg.Categorizer.Rules)
+	if err != nil {
+		return nil, fmt.Errorf("invalid categorizer rules: %w", err)
+	}
+
+	cat := categorizer.NewCategorizer(chatClient, cache, model)
+	cat.SetPromptHints(cfg.Categorizer.PromptHints)
+	cat.SetRules(rules)
 
 	return &Clients{
-		Monarch:     mClient,
-		Categorizer: cat,
+		Monarch:           mClient,
+		Categorizer:       cat,
+		ExcludeCategories: append([]string(nil), cfg.Categorizer.ExcludeCategories...),
 	}, nil
+}
+
+func compileRules(cfgRules []config.CategorizationRule) ([]categorizer.Rule, error) {
+	if len(cfgRules) == 0 {
+		return nil, nil
+	}
+	specs := make([]categorizer.RuleSpec, len(cfgRules))
+	for i, r := range cfgRules {
+		specs[i] = categorizer.RuleSpec{
+			Exact:    r.Exact,
+			Contains: r.Contains,
+			Regex:    r.Regex,
+			Provider: r.Provider,
+			Category: r.Category,
+		}
+	}
+	return categorizer.CompileRules(specs)
 }
 
 // newMonarchClient authenticates with a browser-copied session cookie. Monarch

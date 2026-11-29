@@ -171,3 +171,55 @@ func TestValidateConfigPathRejectsMissingFileAndDirectory(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "must be a file")
 }
+
+func TestCategorizerConfig_LoadRulesHintsAndCacheFlag(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	content := `
+categorizer:
+  provider: "anthropic"
+  cache_enabled: false
+  exclude_categories:
+    - "[TEMP] Amazon"
+    - "Uncategorized"
+  prompt_hints:
+    - "Put protein powder in Health & Wellness."
+  rules:
+    - contains: "dog food"
+      category: "Pets"
+    - exact: "KS BATH TISSUE"
+      provider: "costco"
+      category: "Home & Garden"
+    - regex: "(?i)cat litter"
+      category: "Pets"
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
+
+	cfg, err := Load(configPath)
+	require.NoError(t, err)
+
+	assert.Equal(t, "anthropic", cfg.Categorizer.Provider)
+	assert.False(t, cfg.Categorizer.IsCacheEnabled())
+	assert.Equal(t, []string{"[TEMP] Amazon", "Uncategorized"}, cfg.Categorizer.ExcludeCategories)
+	assert.Equal(t, []string{"Put protein powder in Health & Wellness."}, cfg.Categorizer.PromptHints)
+	require.Len(t, cfg.Categorizer.Rules, 3)
+	assert.Equal(t, "dog food", cfg.Categorizer.Rules[0].Contains)
+	assert.Equal(t, "Pets", cfg.Categorizer.Rules[0].Category)
+	assert.Equal(t, "costco", cfg.Categorizer.Rules[1].Provider)
+	assert.Equal(t, "KS BATH TISSUE", cfg.Categorizer.Rules[1].Exact)
+	assert.Equal(t, "(?i)cat litter", cfg.Categorizer.Rules[2].Regex)
+}
+
+func TestCategorizerConfig_CacheEnabledDefaultsTrue(t *testing.T) {
+	var cfg CategorizerConfig
+	assert.True(t, cfg.IsCacheEnabled())
+
+	enabled := true
+	cfg.CacheEnabled = &enabled
+	assert.True(t, cfg.IsCacheEnabled())
+
+	disabled := false
+	cfg.CacheEnabled = &disabled
+	assert.False(t, cfg.IsCacheEnabled())
+}

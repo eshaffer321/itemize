@@ -12,6 +12,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/cli"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -43,6 +44,21 @@ func main() {
 		if err := cli.RunServe(cfg, flags); err != nil {
 			telemetry.CaptureError(err, "serve", "serve")
 			log.Fatalf("Server error: %v", err)
+		}
+		return
+	}
+
+	// Handle cache management commands separately (no Monarch or LLM keys required)
+	if command == "cache" {
+		cfg := config.LoadOrEnv()
+		store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+		if err != nil {
+			log.Fatalf("Failed to initialize storage: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		if err := cli.RunCacheCommand(store, os.Args[2:], os.Stdout); err != nil {
+			log.Fatalf("%v", err)
 		}
 		return
 	}
@@ -218,19 +234,29 @@ func main() {
 		return
 	}
 
-	// Initialize shared dependencies
-	serviceClients, err := clients.NewClients(cfg)
-	if err != nil {
-		telemetry.CaptureError(err, providerName, "init")
-		log.Fatalf("Failed to initialize clients: %v", err)
-	}
-
+	// Initialize shared dependencies (storage first so persistent categorization cache can use it)
 	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
 	if err != nil {
 		telemetry.CaptureError(err, providerName, "init")
 		log.Fatalf("Failed to initialize storage: %v", err)
 	}
 	defer func() { _ = store.Close() }()
+
+	loggingCfg := cfg.Observability.Logging
+	if flags.Verbose {
+		loggingCfg.Level = "debug"
+	}
+	syncLogger := logging.NewLoggerWithSystem(loggingCfg, "sync")
+
+	var catCache categorizer.Cache
+	if cfg.Categorizer.IsCacheEnabled() && !flags.NoCache {
+		catCache = clients.NewStorageCache(store, syncLogger)
+	}
+	serviceClients, err := clients.NewClientsWithCache(cfg, catCache)
+	if err != nil {
+		telemetry.CaptureError(err, providerName, "init")
+		log.Fatalf("Failed to initialize clients: %v", err)
+	}
 
 	ctx := context.Background()
 
@@ -278,11 +304,6 @@ func main() {
 
 	// Create orchestrator with sync-scoped logger and run
 	opts := flags.ToSyncOptions()
-	loggingCfg := cfg.Observability.Logging
-	if flags.Verbose {
-		loggingCfg.Level = "debug"
-	}
-	syncLogger := logging.NewLoggerWithSystem(loggingCfg, "sync")
 	orchestrator := sync.NewOrchestrator(provider, serviceClients, store, syncLogger)
 	result, err := orchestrator.Run(ctx, opts)
 
@@ -315,6 +336,11 @@ func printUsage() {
 	fmt.Println("              Renew the saved Target login now (syncs renew it automatically)")
 	fmt.Println("  target orders -account <name> [-days N | -order-id ID]")
 	fmt.Println("              Print Target orders as itemize reads them (JSON); does not touch Monarch")
+	fmt.Println("  cache list [filter]")
+	fmt.Println("              List cached item-to-category mappings")
+	fmt.Println("  cache delete <pattern>")
+	fmt.Println("              Delete cached item mappings matching pattern")
+	fmt.Println("  cache clear Clear all cached item mappings")
 	fmt.Println("  version     Print version, commit, and build date (also: -version, --version)")
 	fmt.Println()
 	fmt.Println("Serve Flags:")
@@ -326,6 +352,7 @@ func printUsage() {
 	fmt.Println("  -days int        Number of days to look back (default 14)")
 	fmt.Println("  -max int         Maximum orders to process (default 0 = all)")
 	fmt.Println("  -force           Force reprocess already processed orders")
+	fmt.Println("  -no-cache        Bypass persistent item categorization cache for this run")
 	fmt.Println("  -verbose         Verbose output")
 	fmt.Println("  -order-id string Process only this specific order ID (limits blast radius)")
 	fmt.Println("  -account string  Account name (amazon and target)")

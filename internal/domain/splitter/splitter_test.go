@@ -803,3 +803,54 @@ func TestSplitter_RoundingToTwoDecimals(t *testing.T) {
 	assert.Equal(t, transaction.Amount, totalSplits,
 		"Rounded splits must sum exactly to transaction amount (Monarch will reject otherwise)")
 }
+
+type capturingCategorizer struct {
+	capturedItems []categorizer.Item
+	result        *categorizer.CategorizationResult
+}
+
+func (c *capturingCategorizer) CategorizeItems(
+	_ context.Context,
+	items []categorizer.Item,
+	_ []categorizer.Category,
+) (*categorizer.CategorizationResult, error) {
+	c.capturedItems = append([]categorizer.Item(nil), items...)
+	return c.result, nil
+}
+
+func TestSplitter_ForwardsRetailerCategoryAndProviderToCategorizer(t *testing.T) {
+	order := &mockOrder{
+		id:       "TARGET-1",
+		date:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		total:    10.00,
+		subtotal: 10.00,
+		items: []providers.OrderItem{
+			&mockOrderItem{name: "Organic Milk", price: 5.00, quantity: 1, category: "Dairy"},
+			&mockOrderItem{name: "Dog Treats", price: 5.00, quantity: 2, category: "Pet Supplies"},
+		},
+	}
+	tx := &monarch.Transaction{ID: "TXN-1", Amount: -10.00}
+	cats := []categorizer.Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_pets", Name: "Pets"},
+	}
+
+	capCat := &capturingCategorizer{
+		result: &categorizer.CategorizationResult{
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Organic Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 1.0},
+				{ItemName: "Dog Treats", CategoryID: "cat_pets", CategoryName: "Pets", Confidence: 1.0},
+			},
+		},
+	}
+
+	s := NewSplitter(capCat)
+	_, err := s.CreateSplits(context.Background(), order, tx, cats, nil)
+	require.NoError(t, err)
+
+	require.Len(t, capCat.capturedItems, 2)
+	assert.Equal(t, "Dairy", capCat.capturedItems[0].RetailerCategory)
+	assert.Equal(t, "Test Provider", capCat.capturedItems[0].Provider)
+	assert.Equal(t, "Pet Supplies", capCat.capturedItems[1].RetailerCategory)
+	assert.Equal(t, "Test Provider", capCat.capturedItems[1].Provider)
+}

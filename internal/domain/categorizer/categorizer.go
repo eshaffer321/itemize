@@ -10,17 +10,20 @@ import (
 	"time"
 )
 
-// Item represents a Walmart item to be categorized
+// Item represents a retail order item to be categorized
 type Item struct {
-	Name     string  `json:"name"`
-	Price    float64 `json:"price"`
-	Quantity int     `json:"quantity,omitempty"`
+	Name             string  `json:"name"`
+	Price            float64 `json:"price"`
+	Quantity         int     `json:"quantity,omitempty"`
+	RetailerCategory string  `json:"retailer_category,omitempty"`
+	Provider         string  `json:"provider,omitempty"`
 }
 
 // Category represents a Monarch category
 type Category struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	GroupName string `json:"group_name,omitempty"`
 }
 
 // ItemCategorization represents the categorization result for a single item
@@ -77,11 +80,20 @@ type Cache interface {
 	Set(key string, value string)
 }
 
+// RichCache is an optional extension of Cache that also stores display and
+// provenance metadata for persistent caches (e.g., SQLite).
+type RichCache interface {
+	Cache
+	SetDetailed(key, itemName, categoryID, categoryName, model string)
+}
+
 // Categorizer handles item categorization using a pluggable LLM backend.
 type Categorizer struct {
-	client ChatClient
-	cache  Cache
-	Model  string
+	client      ChatClient
+	cache       Cache
+	Model       string
+	promptHints []string
+	rules       []Rule
 }
 
 // NewCategorizer creates a new categorizer
@@ -97,6 +109,24 @@ func NewCategorizer(client ChatClient, cache Cache, model string) *Categorizer {
 	}
 }
 
+// SetRules sets deterministic item-to-category rules evaluated before cache
+// lookup and LLM categorization.
+func (c *Categorizer) SetRules(rules []Rule) {
+	c.rules = append([]Rule(nil), rules...)
+}
+
+// SetPromptHints sets optional user-defined categorization guidance appended to
+// the LLM prompt. Blank entries are ignored.
+func (c *Categorizer) SetPromptHints(hints []string) {
+	cleaned := make([]string, 0, len(hints))
+	for _, h := range hints {
+		if trimmed := strings.TrimSpace(h); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	c.promptHints = cleaned
+}
+
 const DefaultModel = "gpt-6-luna"
 
 // CategorizeItems categorizes a list of items using available categories
@@ -105,83 +135,104 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		return &CategorizationResult{Categorizations: []ItemCategorization{}}, nil
 	}
 
-	result := &CategorizationResult{
-		Categorizations: make([]ItemCategorization, 0, len(items)),
-	}
-
-	// Build category map for quick lookup
-	categoryMap := make(map[string]Category)
+	// Build category lookups so we can validate both cached and LLM-returned IDs.
+	categoryByID := make(map[string]Category, len(categories))
+	categoryByName := make(map[string]Category, len(categories))
 	for _, cat := range categories {
-		categoryMap[cat.ID] = cat
+		categoryByID[cat.ID] = cat
+		categoryByName[strings.ToLower(strings.TrimSpace(cat.Name))] = cat
 	}
 
-	// Separate cached and uncached items
+	result := &CategorizationResult{
+		Categorizations: make([]ItemCategorization, len(items)),
+	}
+
+	// Resolve rules, then cache, collecting remaining items for the LLM while
+	// preserving exact input indices.
 	var uncachedItems []Item
-	for _, item := range items {
-		normalizedName := c.normalizeItemName(item.Name)
-
-		// Check cache
-		if categoryID, found := c.cache.Get(normalizedName); found {
-			// Use cached categorization
-			cat := categoryMap[categoryID]
-			result.Categorizations = append(result.Categorizations, ItemCategorization{
+	var uncachedIndices []int
+	for i, item := range items {
+		// 1. Deterministic user rules take precedence over cache and LLM.
+		if cat, matched := matchRule(c.rules, item, categoryByName); matched {
+			result.Categorizations[i] = ItemCategorization{
 				ItemName:     item.Name,
-				CategoryID:   categoryID,
+				CategoryID:   cat.ID,
 				CategoryName: cat.Name,
-				Confidence:   1.0, // 100% confidence for cached items
-			})
-		} else {
-			uncachedItems = append(uncachedItems, item)
+				Confidence:   1.0,
+			}
+			continue
 		}
+
+		// 2. Check cache and verify the cached category still exists in Monarch.
+		normalizedName := c.normalizeItemName(item.Name)
+		if c.cache != nil {
+			if categoryID, found := c.cache.Get(normalizedName); found {
+				if cat, exists := categoryByID[categoryID]; exists {
+					result.Categorizations[i] = ItemCategorization{
+						ItemName:     item.Name,
+						CategoryID:   cat.ID,
+						CategoryName: cat.Name,
+						Confidence:   1.0, // 100% confidence for cached items
+					}
+					continue
+				}
+			}
+		}
+
+		uncachedItems = append(uncachedItems, item)
+		uncachedIndices = append(uncachedIndices, i)
 	}
 
-	// If all items were cached, return early
+	// If all items were resolved without the LLM, return early.
 	if len(uncachedItems) == 0 {
 		return result, nil
 	}
 
-	// Call the LLM for uncached items
+	// Call the LLM for uncached items.
 	llmResult, err := c.callLLM(ctx, uncachedItems, categories)
 	if err != nil {
 		return nil, fmt.Errorf("LLM categorization failed: %w", err)
 	}
 
-	// Build a lookup so we can validate what the LLM returned
-	categoryByID := make(map[string]Category, len(categories))
-	categoryByName := make(map[string]Category, len(categories))
-	for _, c := range categories {
-		categoryByID[c.ID] = c
-		categoryByName[strings.ToLower(c.Name)] = c
-	}
-
-	// Truncate extra entries — LLMs occasionally hallucinate more categorizations
-	// than items sent. Extra entries corrupt category-group detection downstream.
+	// Map LLM results back to their original input positions.
+	// Extra entries (hallucinations) beyond len(uncachedItems) are ignored;
+	// missing entries leave the slot uncategorized without shifting indices.
 	llmCategorizations := llmResult.Categorizations
-	if len(llmCategorizations) > len(uncachedItems) {
-		llmCategorizations = llmCategorizations[:len(uncachedItems)]
-	}
+	for j, origIdx := range uncachedIndices {
+		origItem := items[origIdx]
+		if j >= len(llmCategorizations) {
+			result.Categorizations[origIdx] = ItemCategorization{
+				ItemName: origItem.Name,
+			}
+			continue
+		}
 
-	// Process LLM results
-	for _, cat := range llmCategorizations {
-		// If the LLM returned an ID that isn't in the Monarch category list,
-		// try to recover via name match before falling back to empty.
-		if _, ok := categoryByID[cat.CategoryID]; !ok {
-			if matched, ok := categoryByName[strings.ToLower(cat.CategoryName)]; ok {
-				cat.CategoryID = matched.ID
-				cat.CategoryName = matched.Name
+		cat := llmCategorizations[j]
+		cat.ItemName = origItem.Name
+
+		// Validate category ID against active Monarch categories; recover by name if needed.
+		if matched, ok := categoryByID[cat.CategoryID]; ok {
+			cat.CategoryID = matched.ID
+			cat.CategoryName = matched.Name
+		} else if matched, ok := categoryByName[strings.ToLower(strings.TrimSpace(cat.CategoryName))]; ok {
+			cat.CategoryID = matched.ID
+			cat.CategoryName = matched.Name
+		} else {
+			// No valid match — zero out the ID so callers know to skip category update.
+			cat.CategoryID = ""
+		}
+
+		// Cache valid IDs under the original input item's normalized name.
+		if cat.CategoryID != "" && c.cache != nil {
+			normalizedName := c.normalizeItemName(origItem.Name)
+			if rich, ok := c.cache.(RichCache); ok {
+				rich.SetDetailed(normalizedName, origItem.Name, cat.CategoryID, cat.CategoryName, c.Model)
 			} else {
-				// No valid match — zero out the ID so callers know to skip category update
-				cat.CategoryID = ""
+				c.cache.Set(normalizedName, cat.CategoryID)
 			}
 		}
 
-		// Only cache valid IDs so future lookups don't reuse a bad value
-		if cat.CategoryID != "" {
-			normalizedName := c.normalizeItemName(cat.ItemName)
-			c.cache.Set(normalizedName, cat.CategoryID)
-		}
-
-		result.Categorizations = append(result.Categorizations, cat)
+		result.Categorizations[origIdx] = cat
 	}
 
 	return result, nil
@@ -290,26 +341,42 @@ func isReasoningModel(model string) bool {
 	return err == nil && generation >= 5
 }
 
-// buildPrompt creates the prompt for OpenAI
+// buildPrompt creates the prompt for the LLM
 func (c *Categorizer) buildPrompt(items []Item, categories []Category) string {
 	var itemsList strings.Builder
 	for i, item := range items {
-		fmt.Fprintf(&itemsList, "%d. %s - $%.2f\n", i+1, item.Name, item.Price)
+		retailerCat := strings.TrimSpace(item.RetailerCategory)
+		if retailerCat != "" {
+			fmt.Fprintf(&itemsList, "%d. %s [%s] - $%.2f\n", i+1, item.Name, retailerCat, item.Price)
+		} else {
+			fmt.Fprintf(&itemsList, "%d. %s - $%.2f\n", i+1, item.Name, item.Price)
+		}
 	}
 
 	var categoriesList strings.Builder
 	for _, cat := range categories {
-		fmt.Fprintf(&categoriesList, "- %s (ID: %s)\n", cat.Name, cat.ID)
+		groupName := strings.TrimSpace(cat.GroupName)
+		if groupName != "" {
+			fmt.Fprintf(&categoriesList, "- %s (%s) (ID: %s)\n", cat.Name, groupName, cat.ID)
+		} else {
+			fmt.Fprintf(&categoriesList, "- %s (ID: %s)\n", cat.Name, cat.ID)
+		}
+	}
+
+	var extraHints strings.Builder
+	if len(c.promptHints) > 0 {
+		extraHints.WriteString("\nUser-Specific Instructions (follow these closely):\n")
+		for _, hint := range c.promptHints {
+			fmt.Fprintf(&extraHints, "- %s\n", hint)
+		}
 	}
 
 	prompt := fmt.Sprintf(`Please categorize the following items into the most appropriate categories.
 
 Items to categorize:
 %s
-
 Available categories (use ONLY these exact IDs):
 %s
-
 IMPORTANT Instructions:
 1. Match each item to the MOST appropriate category from the list above
 2. You MUST use the exact category_id values shown in the list — do NOT invent IDs or use words like "Uncategorized"
@@ -321,7 +388,7 @@ IMPORTANT Instructions:
    - "Health & Wellness" for vitamins, medicine, first aid
 5. Do NOT put non-food items in Groceries
 6. Provide a confidence score (0.0 to 1.0) for each categorization
-
+%s
 Return the result as a JSON object with this structure:
 {
   "categorizations": [
@@ -332,7 +399,7 @@ Return the result as a JSON object with this structure:
       "confidence": 0.95
     }
   ]
-}`, itemsList.String(), categoriesList.String())
+}`, itemsList.String(), categoriesList.String(), extraHints.String())
 
 	return prompt
 }

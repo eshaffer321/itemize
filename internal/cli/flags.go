@@ -16,6 +16,7 @@ type SyncFlags struct {
 	MaxOrders            int
 	Force                bool
 	Verbose              bool
+	NoCache              bool
 	OrderID              string
 	Account              string
 	CookieFile           string
@@ -35,6 +36,7 @@ func ParseSyncFlags(providerName string) SyncFlags {
 	flag.IntVar(&flags.MaxOrders, "max", 0, "Maximum orders to process (0 = all)")
 	flag.BoolVar(&flags.Force, "force", false, "Force reprocess already processed orders")
 	flag.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
+	flag.BoolVar(&flags.NoCache, "no-cache", false, "Bypass persistent item categorization cache for this run")
 	flag.StringVar(&flags.OrderID, "order-id", "", "Process only this specific order ID (limits blast radius)")
 	flag.StringVar(&flags.Account, "account", "", "Amazon cookie account name (overrides AMAZON_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
 	flag.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit Amazon cookie file (overrides AMAZON_COOKIE_FILE)")
@@ -96,6 +98,7 @@ Sync options:
   -max int                 Maximum orders to process (0 = all)
   -order-id string         Process only one order
   -force                   Reprocess previously processed orders
+  -no-cache                Bypass persistent item categorization cache
   -verbose                 Show debug diagnostics
 
 Advanced authentication:
