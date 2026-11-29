@@ -109,4 +109,106 @@ func TestCategoryCache_SQLiteCRUDAndHitCount(t *testing.T) {
 	empty, err := store.ListCachedCategories("", 50)
 	require.NoError(t, err)
 	assert.Empty(t, empty)
+
+	// Edge cases & validation.
+	blank, err := store.GetCachedCategory("   ")
+	require.NoError(t, err)
+	assert.Nil(t, blank)
+	require.Error(t, store.UpsertCachedCategory(nil))
+	require.Error(t, store.UpsertCachedCategory(&CategoryCacheEntry{CategoryID: "cat_1"}))
+	require.Error(t, store.UpsertCachedCategory(&CategoryCacheEntry{CacheKey: "milk"}))
+
+	// Derive cache_key from item_name and default limit <= 0.
+	require.NoError(t, store.UpsertCachedCategory(&CategoryCacheEntry{
+		ItemName:   "Bananas",
+		CategoryID: "cat_groc",
+	}))
+	derived, err := store.ListCachedCategories("", 0)
+	require.NoError(t, err)
+	require.Len(t, derived, 1)
+	assert.Equal(t, "bananas", derived[0].CacheKey)
+	assert.Equal(t, "llm", derived[0].Source)
+
+	// Derive item_name from cache_key when omitted.
+	require.NoError(t, store.UpsertCachedCategory(&CategoryCacheEntry{
+		CacheKey:   "apples",
+		CategoryID: "cat_groc",
+	}))
+	gotApples, err := store.GetCachedCategory("apples")
+	require.NoError(t, err)
+	require.NotNil(t, gotApples)
+	assert.Equal(t, "apples", gotApples.ItemName)
+}
+
+func TestMockRepository_CategoryCache(t *testing.T) {
+	repo := NewMockRepository()
+
+	// Empty key and miss.
+	entry, err := repo.GetCachedCategory("   ")
+	require.NoError(t, err)
+	assert.Nil(t, entry)
+
+	entry, err = repo.GetCachedCategory("milk")
+	require.NoError(t, err)
+	assert.Nil(t, entry)
+
+	// Validation errors.
+	require.Error(t, repo.UpsertCachedCategory(nil))
+	require.Error(t, repo.UpsertCachedCategory(&CategoryCacheEntry{CategoryID: "cat_1"}))
+	require.Error(t, repo.UpsertCachedCategory(&CategoryCacheEntry{CacheKey: "milk"}))
+	_, err = repo.DeleteCachedCategories(" ")
+	require.Error(t, err)
+
+	// Upsert deriving key/name/source defaults.
+	require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+		ItemName:     "Whole Milk",
+		CategoryID:   "cat_groc",
+		CategoryName: "Groceries",
+	}))
+	require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+		CacheKey:     "dog food",
+		CategoryID:   "cat_pets",
+		CategoryName: "Pets",
+	}))
+
+	// Hit increments HitCount and preserves it across upsert.
+	got, err := repo.GetCachedCategory("whole milk")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, 1, got.HitCount)
+
+	require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+		CacheKey:     "whole milk",
+		ItemName:     "Whole Milk",
+		CategoryID:   "cat_dairy",
+		CategoryName: "Dairy",
+	}))
+	got, err = repo.GetCachedCategory("whole milk")
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	assert.Equal(t, "cat_dairy", got.CategoryID)
+	assert.Equal(t, 2, got.HitCount)
+
+	// List all, default limit, capped limit, and filtered.
+	all, err := repo.ListCachedCategories("", 0)
+	require.NoError(t, err)
+	assert.Len(t, all, 2)
+
+	limited, err := repo.ListCachedCategories("", 1)
+	require.NoError(t, err)
+	assert.Len(t, limited, 1)
+
+	filtered, err := repo.ListCachedCategories("pets", 10)
+	require.NoError(t, err)
+	require.Len(t, filtered, 1)
+	assert.Equal(t, "dog food", filtered[0].CacheKey)
+
+	// Delete and clear.
+	deleted, err := repo.DeleteCachedCategories("dog")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deleted)
+
+	cleared, err := repo.ClearCategoryCache()
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), cleared)
 }

@@ -609,3 +609,57 @@ func TestCategorizer_BuildPrompt_IncludesRetailerCategoryGroupAndHints(t *testin
 	assert.Contains(t, prompt, "- Put protein powder in Health & Wellness.")
 	assert.Contains(t, prompt, "- Put dog food in Pets.")
 }
+
+func TestCategorizer_CategorizeItems_HandlesShortAndInvalidLLMResponses(t *testing.T) {
+	ctx := context.Background()
+
+	mockClient := new(MockChatClient)
+	mockCache := new(MockCache)
+	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+
+	items := []Item{
+		{Name: "Milk", Price: 3.99},
+		{Name: "Unknown Gadget", Price: 12.00},
+		{Name: "Omitted Item", Price: 5.00},
+	}
+	categories := []Category{
+		{ID: "cat_1", Name: "Groceries"},
+	}
+
+	mockCache.On("Get", "milk").Return("", false)
+	mockCache.On("Get", "unknown gadget").Return("", false)
+	mockCache.On("Get", "omitted item").Return("", false)
+
+	// Entry 0 has wrong ID but valid name (recovers via name);
+	// Entry 1 has invalid ID and unknown name (zeros ID, skipped from cache);
+	// Entry 2 is omitted by the LLM (slot kept aligned with empty CategoryID).
+	llmResp := CategorizationResult{
+		Categorizations: []ItemCategorization{
+			{ItemName: "Milk", CategoryID: "bad_id", CategoryName: "Groceries", Confidence: 0.9},
+			{ItemName: "Unknown Gadget", CategoryID: "bad_id_2", CategoryName: "Bogus", Confidence: 0.5},
+		},
+	}
+	respJSON, err := json.Marshal(llmResp)
+	require.NoError(t, err)
+
+	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
+		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
+	}, nil)
+	mockCache.On("Set", "milk", "cat_1").Return()
+
+	result, err := cat.CategorizeItems(ctx, items, categories)
+	require.NoError(t, err)
+	require.Len(t, result.Categorizations, 3)
+
+	assert.Equal(t, "cat_1", result.Categorizations[0].CategoryID)
+	assert.Equal(t, "Groceries", result.Categorizations[0].CategoryName)
+
+	assert.Equal(t, "Unknown Gadget", result.Categorizations[1].ItemName)
+	assert.Equal(t, "", result.Categorizations[1].CategoryID)
+
+	assert.Equal(t, "Omitted Item", result.Categorizations[2].ItemName)
+	assert.Equal(t, "", result.Categorizations[2].CategoryID)
+
+	mockClient.AssertExpectations(t)
+	mockCache.AssertExpectations(t)
+}

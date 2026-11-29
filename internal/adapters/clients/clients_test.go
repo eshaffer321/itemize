@@ -256,3 +256,16 @@ func TestNewClientsWithCache_WiresRulesAndExcludeCategories(t *testing.T) {
 	assert.Equal(t, []string{"[TEMP] Amazon"}, c.ExcludeCategories)
 	assert.NotNil(t, c.Categorizer)
 }
+
+func TestNewClients_DefaultMemoryCache(t *testing.T) {
+	clearLLMEnv(t)
+	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
+	cfg := &config.Config{
+		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
+	}
+
+	c, err := NewClients(cfg)
+	require.NoError(t, err)
+	assert.NotNil(t, c.Monarch)
+	assert.NotNil(t, c.Categorizer)
+}

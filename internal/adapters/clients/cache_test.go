@@ -88,4 +88,11 @@ func TestStorageCache_GracefullyHandlesStorageErrors(t *testing.T) {
 	// Set and SetDetailed must not panic on storage error.
 	cache.Set("milk", "cat_1")
 	cache.SetDetailed("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
+
+	// Nil logger & nil repo safety.
+	nilRepoCache := NewStorageCache(nil, nil)
+	val, ok = nilRepoCache.Get("milk")
+	assert.False(t, ok)
+	assert.Empty(t, val)
+	nilRepoCache.SetDetailed("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
 }
