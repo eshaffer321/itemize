@@ -30,6 +30,24 @@ func NewSplitter(cat Categorizer) *Splitter {
 	}
 }
 
+// toCategorizerItems converts provider order items into categorizer items,
+// preserving retailer category hints and provider name for rules and prompts.
+func toCategorizerItems(order providers.Order) []categorizer.Item {
+	orderItems := order.GetItems()
+	providerName := order.GetProviderName()
+	items := make([]categorizer.Item, len(orderItems))
+	for i, orderItem := range orderItems {
+		items[i] = categorizer.Item{
+			Name:             orderItem.GetName(),
+			Price:            orderItem.GetPrice(),
+			Quantity:         int(orderItem.GetQuantity()),
+			RetailerCategory: orderItem.GetCategory(),
+			Provider:         providerName,
+		}
+	}
+	return items
+}
+
 // CreateSplits creates transaction splits for a multi-category order
 //
 // Returns:
@@ -47,14 +65,7 @@ func (s *Splitter) CreateSplits(
 	monarchCategories []*monarch.TransactionCategory,
 ) ([]*monarch.TransactionSplit, error) {
 	// Convert items for categorization
-	items := make([]categorizer.Item, len(order.GetItems()))
-	for i, orderItem := range order.GetItems() {
-		items[i] = categorizer.Item{
-			Name:     orderItem.GetName(),
-			Price:    orderItem.GetPrice(),
-			Quantity: int(orderItem.GetQuantity()),
-		}
-	}
+	items := toCategorizerItems(order)
 
 	// Get categories from AI (or use cache if same order)
 	var result *categorizer.CategorizationResult
@@ -247,14 +258,7 @@ func (s *Splitter) GetSingleCategoryInfo(
 		result = s.lastResult
 	} else {
 		// Fallback: categorize if not cached (shouldn't happen in normal flow)
-		items := make([]categorizer.Item, len(order.GetItems()))
-		for i, orderItem := range order.GetItems() {
-			items[i] = categorizer.Item{
-				Name:     orderItem.GetName(),
-				Price:    orderItem.GetPrice(),
-				Quantity: int(orderItem.GetQuantity()),
-			}
-		}
+		items := toCategorizerItems(order)
 		result, err = s.categorizer.CategorizeItems(ctx, items, categories)
 		if err != nil {
 			return "", "", err

@@ -1,0 +1,183 @@
+package storage
+
+import (
+	"database/sql"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// GetCachedCategory returns the cached entry for cacheKey (nil, nil when absent)
+// and increments hit_count + updates last_used_at on a hit.
+func (s *Storage) GetCachedCategory(cacheKey string) (*CategoryCacheEntry, error) {
+	key := strings.ToLower(strings.TrimSpace(cacheKey))
+	if key == "" {
+		return nil, nil
+	}
+
+	var entry CategoryCacheEntry
+	err := s.db.QueryRow(`
+		SELECT cache_key, item_name, category_id, category_name, source, model,
+		       hit_count, created_at, updated_at, last_used_at
+		FROM item_category_cache
+		WHERE cache_key = ?
+	`, key).Scan(
+		&entry.CacheKey,
+		&entry.ItemName,
+		&entry.CategoryID,
+		&entry.CategoryName,
+		&entry.Source,
+		&entry.Model,
+		&entry.HitCount,
+		&entry.CreatedAt,
+		&entry.UpdatedAt,
+		&entry.LastUsedAt,
+	)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	if _, updateErr := s.db.Exec(`
+		UPDATE item_category_cache
+		SET hit_count = hit_count + 1, last_used_at = ?
+		WHERE cache_key = ?
+	`, now, key); updateErr == nil {
+		entry.HitCount++
+		entry.LastUsedAt = now
+	}
+
+	return &entry, nil
+}
+
+// UpsertCachedCategory inserts or updates a cached item-to-category mapping.
+func (s *Storage) UpsertCachedCategory(entry *CategoryCacheEntry) error {
+	if entry == nil {
+		return fmt.Errorf("cache entry cannot be nil")
+	}
+	key := strings.ToLower(strings.TrimSpace(entry.CacheKey))
+	if key == "" {
+		key = strings.ToLower(strings.TrimSpace(entry.ItemName))
+	}
+	if key == "" {
+		return fmt.Errorf("cache_key is required")
+	}
+	if strings.TrimSpace(entry.CategoryID) == "" {
+		return fmt.Errorf("category_id is required")
+	}
+
+	itemName := strings.TrimSpace(entry.ItemName)
+	if itemName == "" {
+		itemName = key
+	}
+	source := strings.TrimSpace(entry.Source)
+	if source == "" {
+		source = "llm"
+	}
+
+	now := time.Now().UTC()
+	_, err := s.db.Exec(`
+		INSERT INTO item_category_cache (
+			cache_key, item_name, category_id, category_name, source, model,
+			hit_count, created_at, updated_at, last_used_at
+		) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+		ON CONFLICT(cache_key) DO UPDATE SET
+			item_name = excluded.item_name,
+			category_id = excluded.category_id,
+			category_name = excluded.category_name,
+			source = excluded.source,
+			model = excluded.model,
+			updated_at = excluded.updated_at,
+			last_used_at = excluded.last_used_at
+	`, key, itemName, entry.CategoryID, entry.CategoryName, source, entry.Model, now, now, now)
+	return err
+}
+
+// ListCachedCategories lists cached mappings ordered by most recently used.
+// When filter is non-empty, matches case-insensitively on item_name, cache_key,
+// or category_name.
+func (s *Storage) ListCachedCategories(filter string, limit int) ([]CategoryCacheEntry, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+
+	var rows *sql.Rows
+	var err error
+	trimmedFilter := strings.ToLower(strings.TrimSpace(filter))
+	if trimmedFilter != "" {
+		like := "%" + trimmedFilter + "%"
+		rows, err = s.db.Query(`
+			SELECT cache_key, item_name, category_id, category_name, source, model,
+			       hit_count, created_at, updated_at, last_used_at
+			FROM item_category_cache
+			WHERE LOWER(item_name) LIKE ? OR LOWER(cache_key) LIKE ? OR LOWER(category_name) LIKE ?
+			ORDER BY last_used_at DESC, cache_key ASC
+			LIMIT ?
+		`, like, like, like, limit)
+	} else {
+		rows, err = s.db.Query(`
+			SELECT cache_key, item_name, category_id, category_name, source, model,
+			       hit_count, created_at, updated_at, last_used_at
+			FROM item_category_cache
+			ORDER BY last_used_at DESC, cache_key ASC
+			LIMIT ?
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	entries := make([]CategoryCacheEntry, 0)
+	for rows.Next() {
+		var entry CategoryCacheEntry
+		if err := rows.Scan(
+			&entry.CacheKey,
+			&entry.ItemName,
+			&entry.CategoryID,
+			&entry.CategoryName,
+			&entry.Source,
+			&entry.Model,
+			&entry.HitCount,
+			&entry.CreatedAt,
+			&entry.UpdatedAt,
+			&entry.LastUsedAt,
+		); err != nil {
+			return nil, err
+		}
+		entries = append(entries, entry)
+	}
+
+	return entries, rows.Err()
+}
+
+// DeleteCachedCategories removes entries whose cache_key or item_name contains
+// pattern (case-insensitive) and returns the number of deleted rows.
+func (s *Storage) DeleteCachedCategories(pattern string) (int64, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(pattern))
+	if trimmed == "" {
+		return 0, fmt.Errorf("delete pattern cannot be empty")
+	}
+
+	like := "%" + trimmed + "%"
+	res, err := s.db.Exec(`
+		DELETE FROM item_category_cache
+		WHERE LOWER(cache_key) LIKE ? OR LOWER(item_name) LIKE ?
+	`, like, like)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ClearCategoryCache deletes all entries in item_category_cache.
+func (s *Storage) ClearCategoryCache() (int64, error) {
+	res, err := s.db.Exec(`DELETE FROM item_category_cache`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}

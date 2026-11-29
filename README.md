@@ -86,10 +86,22 @@ anthropic:
   api_key: "${ANTHROPIC_API_KEY}"
   model: "claude-haiku-4-5"
 
-# Optional: force a backend when both keys are set.
-# Leave blank to auto-detect from whichever key is present.
+# Optional: categorizer settings, deterministic rules, and prompt hints.
 categorizer:
-  provider: ""  # "openai" | "anthropic" | ""
+  provider: ""          # "openai" | "anthropic" | "" (auto-detect)
+  cache_enabled: true   # persists item -> category mappings in SQLite
+  exclude_categories:
+    - "[TEMP] Amazon"
+  prompt_hints:
+    - "Put protein powder and supplements in Health & Wellness, not Groceries."
+  rules:
+    - contains: "dog food"
+      category: "Pets"
+    - exact: "KS BATH TISSUE"
+      provider: "costco"  # optional retailer filter
+      category: "Home & Garden"
+    - regex: "(?i)cat litter"
+      category: "Pets"
 
 storage:
   database_path: "monarch_sync.db"
@@ -130,6 +142,18 @@ Override the model with `OPENAI_MODEL` or `ANTHROPIC_MODEL` per run.
 | `-max` | 0 | Max orders to process (0 = all) |
 | `-verbose` | false | Show detailed logs |
 | `-force` | false | Reprocess already-processed orders |
+| `-no-cache` | false | Bypass persistent item categorization cache for this run |
+
+### Categorization Cache
+
+Itemize persists LLM item→category decisions in `monarch_sync.db` so recurring items skip repeat LLM calls. User `categorizer.rules` in `config.yaml` always take precedence over the cache and LLM.
+
+```bash
+./itemize cache list                 # show cached item -> category mappings
+./itemize cache list milk            # filter cached items
+./itemize cache delete "dog food"    # remove matching cached items
+./itemize cache clear                # wipe all cached items
+```
 
 ## Provider Setup
 

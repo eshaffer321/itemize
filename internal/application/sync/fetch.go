@@ -121,7 +121,9 @@ func (o *Orchestrator) fetchMonarchTransactions(ctx context.Context, opts Option
 	return providerTransactions, nil
 }
 
-// fetchCategories fetches categories from Monarch and converts to categorizer format
+// fetchCategories fetches categories from Monarch and converts to categorizer format,
+// filtering out disabled categories, non-expense groups (income/transfer), and
+// user-excluded categories.
 func (o *Orchestrator) fetchCategories(ctx context.Context) ([]categorizer.Category, []*monarch.TransactionCategory, error) {
 	o.logger.Debug("Loading Monarch categories")
 
@@ -134,18 +136,49 @@ func (o *Orchestrator) fetchCategories(ctx context.Context) ([]categorizer.Categ
 		return nil, nil, fmt.Errorf("failed to load categories: %w", err)
 	}
 
-	o.logger.Debug("Loaded categories", "count", len(categories))
+	catCategories := filterMonarchCategories(categories, o.clients.ExcludeCategories)
+	o.logger.Debug("Loaded categories",
+		"total", len(categories),
+		"eligible", len(catCategories),
+		"filtered", len(categories)-len(catCategories),
+	)
 
-	// Convert to categorizer format
-	catCategories := make([]categorizer.Category, len(categories))
-	for i, cat := range categories {
-		catCategories[i] = categorizer.Category{
-			ID:   cat.ID,
-			Name: cat.Name,
+	return catCategories, categories, nil
+}
+
+// filterMonarchCategories filters Monarch categories down to active, non-excluded
+// expense categories suitable for retail item categorization.
+func filterMonarchCategories(categories []*monarch.TransactionCategory, excluded []string) []categorizer.Category {
+	excludeSet := make(map[string]struct{}, len(excluded))
+	for _, name := range excluded {
+		if key := strings.ToLower(strings.TrimSpace(name)); key != "" {
+			excludeSet[key] = struct{}{}
 		}
 	}
 
-	return catCategories, categories, nil
+	result := make([]categorizer.Category, 0, len(categories))
+	for _, cat := range categories {
+		if cat == nil || cat.IsDisabled {
+			continue
+		}
+		var groupName string
+		if cat.Group != nil {
+			groupType := strings.ToLower(strings.TrimSpace(cat.Group.Type))
+			if groupType == "income" || groupType == "transfer" {
+				continue
+			}
+			groupName = strings.TrimSpace(cat.Group.Name)
+		}
+		if _, isExcluded := excludeSet[strings.ToLower(strings.TrimSpace(cat.Name))]; isExcluded {
+			continue
+		}
+		result = append(result, categorizer.Category{
+			ID:        cat.ID,
+			Name:      cat.Name,
+			GroupName: groupName,
+		})
+	}
+	return result
 }
 
 type orderFetchSummary struct {

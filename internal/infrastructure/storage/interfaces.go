@@ -8,6 +8,7 @@ type Repository interface {
 	SyncRunRepository
 	APICallRepository
 	LedgerRepository
+	CategoryCacheRepository
 	Close() error
 }
 
@@ -146,4 +147,25 @@ type LedgerRepository interface {
 
 	// GetUnmatchedCharges returns charges that haven't been matched to Monarch transactions
 	GetUnmatchedCharges(provider string, limit int) ([]LedgerCharge, error)
+}
+
+// CategoryCacheRepository handles persistent item-to-category cache storage.
+type CategoryCacheRepository interface {
+	// GetCachedCategory returns the cached entry for cacheKey (nil, nil if not found)
+	// and increments hit_count and updates last_used_at on a hit.
+	GetCachedCategory(cacheKey string) (*CategoryCacheEntry, error)
+
+	// UpsertCachedCategory inserts or updates a cached item-to-category mapping.
+	UpsertCachedCategory(entry *CategoryCacheEntry) error
+
+	// ListCachedCategories lists cached mappings matching an optional case-insensitive
+	// substring filter on item_name, cache_key, or category_name.
+	ListCachedCategories(filter string, limit int) ([]CategoryCacheEntry, error)
+
+	// DeleteCachedCategories removes entries whose cache_key or item_name contains
+	// pattern (case-insensitive) and returns the number of rows deleted.
+	DeleteCachedCategories(pattern string) (int64, error)
+
+	// ClearCategoryCache removes all entries from the cache and returns rows deleted.
+	ClearCategoryCache() (int64, error)
 }

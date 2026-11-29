@@ -1,5 +1,12 @@
 package storage
 
+import (
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+)
+
 // MockRepository is an in-memory implementation of Repository for testing.
 // It stores all data in maps and slices, making tests fast and isolated.
 type MockRepository struct {
@@ -9,8 +16,9 @@ type MockRepository struct {
 	syncRuns        map[int64]*mockSyncRun
 	apiCalls        []APICall
 	providerFetches []ProviderFetchLog
-	ledgers         map[string][]*OrderLedger // Keyed by order_id
-	ledgerCharges   map[int64][]LedgerCharge  // Keyed by ledger_id
+	ledgers         map[string][]*OrderLedger     // Keyed by order_id
+	ledgerCharges   map[int64][]LedgerCharge      // Keyed by ledger_id
+	categoryCache   map[string]CategoryCacheEntry // Keyed by cache_key
 	nextRunID       int64
 	nextLedgerID    int64
 	nextChargeID    int64
@@ -57,6 +65,7 @@ func NewMockRepository() *MockRepository {
 		providerFetches: make([]ProviderFetchLog, 0),
 		ledgers:         make(map[string][]*OrderLedger),
 		ledgerCharges:   make(map[int64][]LedgerCharge),
+		categoryCache:   make(map[string]CategoryCacheEntry),
 		nextRunID:       1,
 		nextLedgerID:    1,
 		nextChargeID:    1,
@@ -683,4 +692,109 @@ func (m *MockRepository) GetUnmatchedCharges(provider string, limit int) ([]Ledg
 		}
 	}
 	return result, nil
+}
+
+// GetCachedCategory returns the cached entry for cacheKey (nil, nil if absent).
+func (m *MockRepository) GetCachedCategory(cacheKey string) (*CategoryCacheEntry, error) {
+	key := strings.ToLower(strings.TrimSpace(cacheKey))
+	if key == "" {
+		return nil, nil
+	}
+	entry, ok := m.categoryCache[key]
+	if !ok {
+		return nil, nil
+	}
+	entry.HitCount++
+	entry.LastUsedAt = time.Now().UTC()
+	m.categoryCache[key] = entry
+	copied := entry
+	return &copied, nil
+}
+
+// UpsertCachedCategory inserts or updates a cached item-to-category mapping.
+func (m *MockRepository) UpsertCachedCategory(entry *CategoryCacheEntry) error {
+	if entry == nil {
+		return fmt.Errorf("cache entry cannot be nil")
+	}
+	key := strings.ToLower(strings.TrimSpace(entry.CacheKey))
+	if key == "" {
+		key = strings.ToLower(strings.TrimSpace(entry.ItemName))
+	}
+	if key == "" {
+		return fmt.Errorf("cache_key is required")
+	}
+	if strings.TrimSpace(entry.CategoryID) == "" {
+		return fmt.Errorf("category_id is required")
+	}
+	now := time.Now().UTC()
+	copied := *entry
+	copied.CacheKey = key
+	if strings.TrimSpace(copied.ItemName) == "" {
+		copied.ItemName = key
+	}
+	if strings.TrimSpace(copied.Source) == "" {
+		copied.Source = "llm"
+	}
+	if existing, ok := m.categoryCache[key]; ok {
+		copied.CreatedAt = existing.CreatedAt
+		copied.HitCount = existing.HitCount
+	} else {
+		copied.CreatedAt = now
+	}
+	copied.UpdatedAt = now
+	copied.LastUsedAt = now
+	m.categoryCache[key] = copied
+	return nil
+}
+
+// ListCachedCategories returns cached entries matching an optional filter.
+func (m *MockRepository) ListCachedCategories(filter string, limit int) ([]CategoryCacheEntry, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(filter))
+	entries := make([]CategoryCacheEntry, 0, len(m.categoryCache))
+	for _, entry := range m.categoryCache {
+		if trimmed != "" &&
+			!strings.Contains(strings.ToLower(entry.ItemName), trimmed) &&
+			!strings.Contains(strings.ToLower(entry.CacheKey), trimmed) &&
+			!strings.Contains(strings.ToLower(entry.CategoryName), trimmed) {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].LastUsedAt.Equal(entries[j].LastUsedAt) {
+			return entries[i].LastUsedAt.After(entries[j].LastUsedAt)
+		}
+		return entries[i].CacheKey < entries[j].CacheKey
+	})
+	if len(entries) > limit {
+		entries = entries[:limit]
+	}
+	return entries, nil
+}
+
+// DeleteCachedCategories removes entries whose cache_key or item_name contains pattern.
+func (m *MockRepository) DeleteCachedCategories(pattern string) (int64, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(pattern))
+	if trimmed == "" {
+		return 0, fmt.Errorf("delete pattern cannot be empty")
+	}
+	var removed int64
+	for key, entry := range m.categoryCache {
+		if strings.Contains(strings.ToLower(key), trimmed) ||
+			strings.Contains(strings.ToLower(entry.ItemName), trimmed) {
+			delete(m.categoryCache, key)
+			removed++
+		}
+	}
+	return removed, nil
+}
+
+// ClearCategoryCache removes all entries from the mock cache.
+func (m *MockRepository) ClearCategoryCache() (int64, error) {
+	removed := int64(len(m.categoryCache))
+	m.categoryCache = make(map[string]CategoryCacheEntry)
+	return removed, nil
 }

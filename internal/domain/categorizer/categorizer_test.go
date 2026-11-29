@@ -448,3 +448,218 @@ func TestIsReasoningModel(t *testing.T) {
 		})
 	}
 }
+
+func TestCategorizer_CategorizeItems_PreservesInputOrderOnPartialCache(t *testing.T) {
+	ctx := context.Background()
+
+	mockClient := new(MockChatClient)
+	mockCache := new(MockCache)
+	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+
+	items := []Item{
+		{Name: "iPhone Charger", Price: 19.99},     // index 0: cache miss
+		{Name: "Great Value Milk", Price: 3.99},    // index 1: cache hit
+		{Name: "Bounty Paper Towels", Price: 15.9}, // index 2: cache miss
+	}
+	categories := []Category{
+		{ID: "cat_1", Name: "Groceries"},
+		{ID: "cat_2", Name: "Household"},
+		{ID: "cat_3", Name: "Electronics"},
+	}
+
+	mockCache.On("Get", "iphone charger").Return("", false)
+	mockCache.On("Get", "great value milk").Return("cat_1", true)
+	mockCache.On("Get", "bounty paper towels").Return("", false)
+
+	llmResp := CategorizationResult{
+		Categorizations: []ItemCategorization{
+			{ItemName: "iPhone Charger", CategoryID: "cat_3", CategoryName: "Electronics", Confidence: 0.98},
+			{ItemName: "Bounty Paper Towels", CategoryID: "cat_2", CategoryName: "Household", Confidence: 0.92},
+		},
+	}
+	respJSON, err := json.Marshal(llmResp)
+	require.NoError(t, err)
+
+	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
+		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
+	}, nil)
+
+	mockCache.On("Set", "iphone charger", "cat_3").Return()
+	mockCache.On("Set", "bounty paper towels", "cat_2").Return()
+
+	result, err := cat.CategorizeItems(ctx, items, categories)
+	require.NoError(t, err)
+	require.Len(t, result.Categorizations, 3)
+
+	assert.Equal(t, "iPhone Charger", result.Categorizations[0].ItemName)
+	assert.Equal(t, "cat_3", result.Categorizations[0].CategoryID)
+	assert.Equal(t, "Great Value Milk", result.Categorizations[1].ItemName)
+	assert.Equal(t, "cat_1", result.Categorizations[1].CategoryID)
+	assert.Equal(t, "Bounty Paper Towels", result.Categorizations[2].ItemName)
+	assert.Equal(t, "cat_2", result.Categorizations[2].CategoryID)
+
+	mockClient.AssertExpectations(t)
+	mockCache.AssertExpectations(t)
+}
+
+func TestCategorizer_CategorizeItems_IgnoresStaleCachedCategoryID(t *testing.T) {
+	ctx := context.Background()
+
+	mockClient := new(MockChatClient)
+	mockCache := new(MockCache)
+	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+
+	items := []Item{
+		{Name: "Great Value Milk", Price: 3.99},
+	}
+	categories := []Category{
+		{ID: "cat_1", Name: "Groceries"},
+	}
+
+	// Cache returns an ID that no longer exists in Monarch categories.
+	mockCache.On("Get", "great value milk").Return("deleted_cat_999", true)
+
+	llmResp := CategorizationResult{
+		Categorizations: []ItemCategorization{
+			{ItemName: "Great Value Milk", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.95},
+		},
+	}
+	respJSON, err := json.Marshal(llmResp)
+	require.NoError(t, err)
+
+	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
+		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
+	}, nil)
+	mockCache.On("Set", "great value milk", "cat_1").Return()
+
+	result, err := cat.CategorizeItems(ctx, items, categories)
+	require.NoError(t, err)
+	require.Len(t, result.Categorizations, 1)
+	assert.Equal(t, "cat_1", result.Categorizations[0].CategoryID)
+	assert.Equal(t, "Groceries", result.Categorizations[0].CategoryName)
+
+	mockClient.AssertExpectations(t)
+	mockCache.AssertExpectations(t)
+}
+
+func TestCategorizer_CategorizeItems_CachesUnderOriginalInputItemName(t *testing.T) {
+	ctx := context.Background()
+
+	mockClient := new(MockChatClient)
+	mockCache := new(MockCache)
+	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+
+	items := []Item{
+		{Name: "Great Value Milk (1 Gal)", Price: 3.99},
+	}
+	categories := []Category{
+		{ID: "cat_1", Name: "Groceries"},
+	}
+
+	mockCache.On("Get", "great value milk (1 gal)").Return("", false)
+
+	// LLM shortens the item name in its JSON response.
+	llmResp := CategorizationResult{
+		Categorizations: []ItemCategorization{
+			{ItemName: "Great Value Milk", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.95},
+		},
+	}
+	respJSON, err := json.Marshal(llmResp)
+	require.NoError(t, err)
+
+	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
+		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
+	}, nil)
+	mockCache.On("Set", "great value milk (1 gal)", "cat_1").Return()
+
+	result, err := cat.CategorizeItems(ctx, items, categories)
+	require.NoError(t, err)
+	require.Len(t, result.Categorizations, 1)
+	assert.Equal(t, "Great Value Milk (1 Gal)", result.Categorizations[0].ItemName)
+	assert.Equal(t, "cat_1", result.Categorizations[0].CategoryID)
+
+	mockClient.AssertExpectations(t)
+	mockCache.AssertExpectations(t)
+}
+
+func TestCategorizer_BuildPrompt_IncludesRetailerCategoryGroupAndHints(t *testing.T) {
+	cat := NewCategorizer(nil, nil, "gpt-4o-mini")
+	cat.SetPromptHints([]string{
+		"Put protein powder in Health & Wellness.",
+		"   ", // blank hint should be ignored
+		"Put dog food in Pets.",
+	})
+
+	items := []Item{
+		{Name: "Organic Milk", Price: 5.49, RetailerCategory: "Dairy"},
+		{Name: "Mystery Item", Price: 9.99},
+	}
+	categories := []Category{
+		{ID: "cat_1", Name: "Groceries", GroupName: "Food & Dining"},
+		{ID: "cat_2", Name: "Pets"},
+	}
+
+	prompt := cat.buildPrompt(items, categories)
+
+	assert.Contains(t, prompt, "1. Organic Milk [Dairy] - $5.49")
+	assert.Contains(t, prompt, "2. Mystery Item - $9.99")
+	assert.Contains(t, prompt, "- Groceries (Food & Dining) (ID: cat_1)")
+	assert.Contains(t, prompt, "- Pets (ID: cat_2)")
+	assert.Contains(t, prompt, "User-Specific Instructions")
+	assert.Contains(t, prompt, "- Put protein powder in Health & Wellness.")
+	assert.Contains(t, prompt, "- Put dog food in Pets.")
+}
+
+func TestCategorizer_CategorizeItems_HandlesShortAndInvalidLLMResponses(t *testing.T) {
+	ctx := context.Background()
+
+	mockClient := new(MockChatClient)
+	mockCache := new(MockCache)
+	cat := NewCategorizer(mockClient, mockCache, "gpt-4o-mini")
+
+	items := []Item{
+		{Name: "Milk", Price: 3.99},
+		{Name: "Unknown Gadget", Price: 12.00},
+		{Name: "Omitted Item", Price: 5.00},
+	}
+	categories := []Category{
+		{ID: "cat_1", Name: "Groceries"},
+	}
+
+	mockCache.On("Get", "milk").Return("", false)
+	mockCache.On("Get", "unknown gadget").Return("", false)
+	mockCache.On("Get", "omitted item").Return("", false)
+
+	// Entry 0 has wrong ID but valid name (recovers via name);
+	// Entry 1 has invalid ID and unknown name (zeros ID, skipped from cache);
+	// Entry 2 is omitted by the LLM (slot kept aligned with empty CategoryID).
+	llmResp := CategorizationResult{
+		Categorizations: []ItemCategorization{
+			{ItemName: "Milk", CategoryID: "bad_id", CategoryName: "Groceries", Confidence: 0.9},
+			{ItemName: "Unknown Gadget", CategoryID: "bad_id_2", CategoryName: "Bogus", Confidence: 0.5},
+		},
+	}
+	respJSON, err := json.Marshal(llmResp)
+	require.NoError(t, err)
+
+	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
+		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
+	}, nil)
+	mockCache.On("Set", "milk", "cat_1").Return()
+
+	result, err := cat.CategorizeItems(ctx, items, categories)
+	require.NoError(t, err)
+	require.Len(t, result.Categorizations, 3)
+
+	assert.Equal(t, "cat_1", result.Categorizations[0].CategoryID)
+	assert.Equal(t, "Groceries", result.Categorizations[0].CategoryName)
+
+	assert.Equal(t, "Unknown Gadget", result.Categorizations[1].ItemName)
+	assert.Equal(t, "", result.Categorizations[1].CategoryID)
+
+	assert.Equal(t, "Omitted Item", result.Categorizations[2].ItemName)
+	assert.Equal(t, "", result.Categorizations[2].CategoryID)
+
+	mockClient.AssertExpectations(t)
+	mockCache.AssertExpectations(t)
+}

@@ -12,6 +12,31 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-11-29: Categorizer cache hits scrambled item-to-category mapping and failed to validate stale IDs
+
+**Description:**
+When an order had a mix of cached and uncached items, `Categorizer.CategorizeItems` placed all cached results at the start of `CategorizationResult.Categorizations` and appended LLM results afterward. Downstream, `Splitter.createMultiCategorySplits` aligns categorizations to `order.GetItems()` by slice index, silently swapping categories between items. In addition, cache hits did not verify that the cached `category_id` still existed in Monarch's active category list, and cache writes keyed on the LLM-echoed `cat.ItemName` instead of the original input item name.
+
+**Test Case:**
+- `TestCategorizer_CategorizeItems_PreservesInputOrderOnPartialCache`
+- `TestCategorizer_CategorizeItems_IgnoresStaleCachedCategoryID`
+- `TestCategorizer_CategorizeItems_CachesUnderOriginalInputItemName`
+
+**Root Cause:**
+- `CategorizeItems` appended cached items in one loop and LLM outputs in a second loop rather than placing each result at its original input index.
+- Cache hits indexed `categoryMap[categoryID]` without checking existence.
+- Cache writes normalized `cat.ItemName` (from the LLM response) rather than the input item name.
+
+**Fix Applied:**
+- Pre-allocated `result.Categorizations` to `len(items)` and tracked `uncachedIndices` so rules, cache hits, and LLM outputs always land at their exact input indices.
+- Validated cached `category_id` against `categoryByID`, treating missing/disabled/excluded IDs as cache misses.
+- Keyed cache writes and set `ItemName` from the original input item.
+
+**Verification:**
+- All three regression tests failed before the fix and pass after it. `go test -race ./...` passes.
+
+**Commit:** Included in the pull request for this fix.
+
 ### 2026-11-19: Amazon multi-shipment order stuck on "Waiting for remaining Amazon charges to post"
 
 **Description:**

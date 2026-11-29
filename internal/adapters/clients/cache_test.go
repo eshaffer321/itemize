@@ -1,0 +1,98 @@
+package clients
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type stubChatClient struct {
+	calls int
+	resp  categorizer.CategorizationResult
+}
+
+func (s *stubChatClient) CreateChatCompletion(_ context.Context, _ categorizer.ChatCompletionRequest) (*categorizer.ChatCompletionResponse, error) {
+	s.calls++
+	data, _ := json.Marshal(s.resp)
+	return &categorizer.ChatCompletionResponse{
+		Choices: []categorizer.Choice{{Message: categorizer.Message{Content: string(data)}}},
+	}, nil
+}
+
+type failingCacheRepo struct {
+	storage.MockRepository
+	err error
+}
+
+func (f *failingCacheRepo) GetCachedCategory(string) (*storage.CategoryCacheEntry, error) {
+	return nil, f.err
+}
+
+func (f *failingCacheRepo) UpsertCachedCategory(*storage.CategoryCacheEntry) error {
+	return f.err
+}
+
+func TestStorageCache_PersistsAcrossCategorizerInstances(t *testing.T) {
+	repo := storage.NewMockRepository()
+	cache := NewStorageCache(repo, discardLogger())
+
+	chat := &stubChatClient{
+		resp: categorizer.CategorizationResult{
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Organic Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.96},
+			},
+		},
+	}
+
+	items := []categorizer.Item{{Name: "Organic Whole Milk", Price: 5.49}}
+	categories := []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}}
+
+	// Run 1: misses cache, calls LLM, writes rich metadata to repo.
+	cat1 := categorizer.NewCategorizer(chat, cache, "gpt-6-luna")
+	res1, err := cat1.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	require.Len(t, res1.Categorizations, 1)
+	assert.Equal(t, "cat_groc", res1.Categorizations[0].CategoryID)
+	assert.Equal(t, 1, chat.calls)
+
+	entries, err := repo.ListCachedCategories("", 10)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "Organic Whole Milk", entries[0].ItemName)
+	assert.Equal(t, "Groceries", entries[0].CategoryName)
+	assert.Equal(t, "gpt-6-luna", entries[0].Model)
+
+	// Run 2 (new Categorizer instance sharing the same repo): hits cache, 0 LLM calls.
+	cat2 := categorizer.NewCategorizer(chat, NewStorageCache(repo, discardLogger()), "gpt-6-luna")
+	res2, err := cat2.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	require.Len(t, res2.Categorizations, 1)
+	assert.Equal(t, "cat_groc", res2.Categorizations[0].CategoryID)
+	assert.Equal(t, 1.0, res2.Categorizations[0].Confidence)
+	assert.Equal(t, 1, chat.calls, "second run should not call LLM")
+}
+
+func TestStorageCache_GracefullyHandlesStorageErrors(t *testing.T) {
+	cache := NewStorageCache(&failingCacheRepo{err: errors.New("db locked")}, discardLogger())
+
+	val, ok := cache.Get("milk")
+	assert.False(t, ok)
+	assert.Empty(t, val)
+
+	// Set and SetDetailed must not panic on storage error.
+	cache.Set("milk", "cat_1")
+	cache.SetDetailed("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
+
+	// Nil logger & nil repo safety.
+	nilRepoCache := NewStorageCache(nil, nil)
+	val, ok = nilRepoCache.Get("milk")
+	assert.False(t, ok)
+	assert.Empty(t, val)
+	nilRepoCache.SetDetailed("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
+}

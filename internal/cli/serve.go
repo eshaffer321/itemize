@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/application/service"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -53,7 +54,11 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 
 	// Initialize clients for sync service
 	var syncService *service.SyncService
-	serviceClients, err := clients.NewClients(cfg)
+	var catCache categorizer.Cache
+	if cfg.Categorizer.IsCacheEnabled() {
+		catCache = clients.NewStorageCache(store, logger)
+	}
+	serviceClients, err := clients.NewClientsWithCache(cfg, catCache)
 	if err != nil {
 		logger.Warn("failed to initialize clients, sync endpoints will be disabled", slog.Any("error", err))
 	} else {

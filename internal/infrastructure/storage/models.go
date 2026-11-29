@@ -238,3 +238,17 @@ type LedgerListResult struct {
 	Limit      int            `json:"limit"`
 	Offset     int            `json:"offset"`
 }
+
+// CategoryCacheEntry represents a persistent item-to-category mapping.
+type CategoryCacheEntry struct {
+	CacheKey     string    `json:"cache_key"`
+	ItemName     string    `json:"item_name"`
+	CategoryID   string    `json:"category_id"`
+	CategoryName string    `json:"category_name"`
+	Source       string    `json:"source"`
+	Model        string    `json:"model,omitempty"`
+	HitCount     int       `json:"hit_count"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	LastUsedAt   time.Time `json:"last_used_at"`
+}
