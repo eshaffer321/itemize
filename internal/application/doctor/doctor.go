@@ -1,0 +1,574 @@
+// Package doctor orchestrates concurrent health, configuration, and credential
+// checks across Itemize's core dependencies and retail providers.
+package doctor
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+)
+
+// Status represents the outcome of a single diagnostic check.
+type Status string
+
+const (
+	StatusOK   Status = "ok"
+	StatusWarn Status = "warn"
+	StatusSkip Status = "skip"
+	StatusFail Status = "fail"
+
+	GroupCore      = "core"
+	GroupProviders = "providers"
+
+	DefaultTimeout = 15 * time.Second
+)
+
+// Options configures a doctor run.
+type Options struct {
+	Filter  targets.Filter
+	Offline bool
+	Timeout time.Duration
+}
+
+// CheckResult is a single ordered diagnostic result in a doctor report.
+type CheckResult struct {
+	Group      string `json:"group"`
+	Key        string `json:"key"`
+	Name       string `json:"name"`
+	Status     Status `json:"status"`
+	Detail     string `json:"detail"`
+	Fix        string `json:"fix,omitempty"`
+	DurationMs int64  `json:"duration_ms"`
+}
+
+// Summary tallies check results by status.
+type Summary struct {
+	OK      int `json:"ok"`
+	Warn    int `json:"warn"`
+	Failed  int `json:"failed"`
+	Skipped int `json:"skipped"`
+}
+
+// Report is the full structured result of `itemize doctor`.
+type Report struct {
+	Offline bool          `json:"offline"`
+	Timeout string        `json:"timeout"`
+	Checks  []CheckResult `json:"checks"`
+	Summary Summary       `json:"summary"`
+}
+
+// HasFailures reports whether at least one check failed.
+func (r Report) HasFailures() bool {
+	return r.Summary.Failed > 0
+}
+
+// StorageStatus summarizes local SQLite storage health.
+type StorageStatus struct {
+	DatabasePath string
+	CachedItems  int
+	CacheEnabled bool
+}
+
+// MonarchStatus summarizes Monarch connectivity and category eligibility.
+type MonarchStatus struct {
+	TotalCategories    int
+	EligibleCategories []categorizer.Category
+}
+
+// LLMStatus summarizes LLM provider selection and health.
+type LLMStatus struct {
+	Provider string
+	Model    string
+	Warnings []string
+}
+
+// ProviderOutcome is returned by a concrete provider health check.
+type ProviderOutcome struct {
+	Status Status
+	Detail string
+	Fix    string
+}
+
+// Deps supplies external check implementations so Runner remains testable without I/O.
+type Deps struct {
+	CheckStorage  func(ctx context.Context, cfg *config.Config) (StorageStatus, error)
+	CheckMonarch  func(ctx context.Context, cfg *config.Config, offline bool) (MonarchStatus, error)
+	CheckLLM      func(ctx context.Context, cfg *config.Config, offline bool) (LLMStatus, error)
+	Discover      func(cfg *config.Config) (targets.Discovery, error)
+	CheckProvider func(ctx context.Context, cfg *config.Config, target targets.Target, offline bool) ProviderOutcome
+}
+
+// Run executes all selected core and provider checks concurrently with per-check
+// timeouts and assembles a deterministically ordered Report.
+func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Report, error) {
+	if cfg == nil {
+		cfg = config.LoadFromEnv()
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
+	var disc targets.Discovery
+	if opts.Filter.IncludesAnyProvider() && deps.Discover != nil {
+		var err error
+		disc, err = deps.Discover(cfg)
+		if err != nil {
+			return Report{}, fmt.Errorf("discover providers: %w", err)
+		}
+	}
+
+	runnable, skipped, err := targets.Resolve(cfg, disc, opts.Filter, nil, nil)
+	if err != nil {
+		return Report{}, err
+	}
+
+	// Shared once-memoized Monarch loader so Monarch and Categorizer rule
+	// validation never call Monarch's categories API twice in the same run.
+	var (
+		monarchOnce   sync.Once
+		monarchStatus MonarchStatus
+		monarchErr    error
+		monarchDur    time.Duration
+	)
+	loadMonarch := func() (MonarchStatus, time.Duration, error) {
+		monarchOnce.Do(func() {
+			started := time.Now()
+			if deps.CheckMonarch == nil {
+				monarchErr = fmt.Errorf("monarch checker not configured")
+				monarchDur = time.Since(started)
+				return
+			}
+			cctx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
+			monarchStatus, monarchErr = deps.CheckMonarch(cctx, cfg, opts.Offline)
+			monarchDur = time.Since(started)
+		})
+		return monarchStatus, monarchDur, monarchErr
+	}
+
+	type scheduledCheck struct {
+		run func() CheckResult
+	}
+	var tasks []scheduledCheck
+
+	if cfg.LoadWarning != "" && len(opts.Filter.Include) == 0 {
+		warnMsg := cfg.LoadWarning
+		tasks = append(tasks, scheduledCheck{
+			run: func() CheckResult {
+				return CheckResult{
+					Group:  GroupCore,
+					Key:    "config",
+					Name:   "Config",
+					Status: StatusFail,
+					Detail: warnMsg,
+					Fix:    "fix YAML syntax in config.yaml",
+				}
+			},
+		})
+	}
+
+	if opts.Filter.IncludesCore(targets.CoreStorage) {
+		tasks = append(tasks, scheduledCheck{
+			run: func() CheckResult {
+				return runStorageCheck(ctx, cfg, deps, timeout)
+			},
+		})
+	}
+
+	if opts.Filter.IncludesCore(targets.CoreMonarch) {
+		tasks = append(tasks, scheduledCheck{
+			run: func() CheckResult {
+				return runMonarchCheck(cfg, opts.Offline, loadMonarch)
+			},
+		})
+	}
+
+	if opts.Filter.IncludesCore(targets.CoreCategorizer) {
+		tasks = append(tasks, scheduledCheck{
+			run: func() CheckResult {
+				return runCategorizerCheck(ctx, cfg, deps, opts.Offline, timeout, loadMonarch)
+			},
+		})
+	}
+
+	// Build provider slots in deterministic provider order (Costco, Walmart, Amazon, Target)
+	// interleaving runnable targets and skipped providers in canonical provider order.
+	for _, provider := range targets.AllProviders {
+		for _, target := range runnable {
+			if target.Provider != provider {
+				continue
+			}
+			t := target
+			tasks = append(tasks, scheduledCheck{
+				run: func() CheckResult {
+					return runProviderCheck(ctx, cfg, deps, t, opts.Offline, timeout)
+				},
+			})
+		}
+		for _, sk := range skipped {
+			if sk.Provider != provider {
+				continue
+			}
+			s := sk
+			tasks = append(tasks, scheduledCheck{
+				run: func() CheckResult {
+					detail := string(s.Reason)
+					if s.Detail != "" {
+						detail = fmt.Sprintf("%s (%s)", s.Reason, s.Detail)
+					}
+					return CheckResult{
+						Group:  GroupProviders,
+						Key:    targetKey(s.Provider, s.Account),
+						Name:   s.DisplayName,
+						Status: StatusSkip,
+						Detail: detail,
+					}
+				},
+			})
+		}
+	}
+
+	results := make([]CheckResult, len(tasks))
+	var wg sync.WaitGroup
+	wg.Add(len(tasks))
+	for i := range tasks {
+		idx := i
+		go func() {
+			defer wg.Done()
+			results[idx] = tasks[idx].run()
+		}()
+	}
+	wg.Wait()
+
+	report := Report{
+		Offline: opts.Offline,
+		Timeout: timeout.String(),
+		Checks:  results,
+		Summary: tallySummary(results),
+	}
+	return report, nil
+}
+
+func runStorageCheck(ctx context.Context, cfg *config.Config, deps Deps, timeout time.Duration) CheckResult {
+	started := time.Now()
+	res := CheckResult{
+		Group: GroupCore,
+		Key:   targets.CoreStorage,
+		Name:  "Storage",
+	}
+	if deps.CheckStorage == nil {
+		res.Status = StatusFail
+		res.Detail = "storage checker not configured"
+		return res
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	type storageRes struct {
+		st  StorageStatus
+		err error
+	}
+	ch := make(chan storageRes, 1)
+	go func() {
+		st, err := deps.CheckStorage(cctx, cfg)
+		ch <- storageRes{st: st, err: err}
+	}()
+
+	var st StorageStatus
+	var err error
+	select {
+	case out := <-ch:
+		st, err = out.st, out.err
+	case <-cctx.Done():
+		err = cctx.Err()
+	}
+	res.DurationMs = time.Since(started).Milliseconds()
+	if err != nil {
+		res.Status = StatusFail
+		res.Detail = conciseErr(err, timeout)
+		res.Fix = fmt.Sprintf("check storage.database_path (%q) permissions and disk space", cfg.Storage.DatabasePath)
+		return res
+	}
+
+	res.Status = StatusOK
+	dbPath := st.DatabasePath
+	if dbPath == "" {
+		dbPath = cfg.Storage.DatabasePath
+	}
+	if !st.CacheEnabled {
+		res.Detail = fmt.Sprintf("%s · cache disabled", dbPath)
+	} else if st.CachedItems == 1 {
+		res.Detail = fmt.Sprintf("%s · 1 cached item", dbPath)
+	} else {
+		res.Detail = fmt.Sprintf("%s · %d cached items", dbPath, st.CachedItems)
+	}
+	return res
+}
+
+func runMonarchCheck(
+	cfg *config.Config,
+	offline bool,
+	loadMonarch func() (MonarchStatus, time.Duration, error),
+) CheckResult {
+	res := CheckResult{
+		Group: GroupCore,
+		Key:   targets.CoreMonarch,
+		Name:  "Monarch",
+	}
+	st, dur, err := loadMonarch()
+	res.DurationMs = dur.Milliseconds()
+	if err != nil {
+		res.Status = StatusFail
+		res.Detail = err.Error()
+		cookie := cfg.GetAPIKey(cfg.Monarch.Cookie, "MONARCH_COOKIE")
+		if cookie == "" {
+			res.Fix = `export MONARCH_COOKIE="sessionid=...; csrftoken=..."`
+		} else {
+			res.Fix = "copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE"
+		}
+		return res
+	}
+
+	res.Status = StatusOK
+	if offline {
+		res.Detail = "cookie configured (offline)"
+		return res
+	}
+	if len(st.EligibleCategories) == 0 {
+		res.Status = StatusFail
+		res.Detail = fmt.Sprintf("%d categories (0 eligible after exclusions)", st.TotalCategories)
+		res.Fix = "check categorizer.exclude_categories in config.yaml"
+		return res
+	}
+	res.Detail = fmt.Sprintf("%d categories (%d eligible)", st.TotalCategories, len(st.EligibleCategories))
+	return res
+}
+
+func runCategorizerCheck(
+	ctx context.Context,
+	cfg *config.Config,
+	deps Deps,
+	offline bool,
+	timeout time.Duration,
+	loadMonarch func() (MonarchStatus, time.Duration, error),
+) CheckResult {
+	started := time.Now()
+	res := CheckResult{
+		Group: GroupCore,
+		Key:   targets.CoreCategorizer,
+		Name:  "Categorizer",
+	}
+
+	// 1. Validate categorization rules syntax first (pure, offline-capable).
+	if _, err := clients.CompileCategorizerRules(cfg.Categorizer.Rules); err != nil {
+		res.Status = StatusFail
+		res.Detail = fmt.Sprintf("invalid categorizer rules: %v", err)
+		res.Fix = "fix categorizer.rules syntax in config.yaml"
+		res.DurationMs = time.Since(started).Milliseconds()
+		return res
+	}
+
+	// 2. Validate LLM configuration (and API key health when online).
+	if deps.CheckLLM == nil {
+		res.Status = StatusFail
+		res.Detail = "LLM checker not configured"
+		return res
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	llmStatus, err := deps.CheckLLM(cctx, cfg, offline)
+	if err != nil {
+		res.Status = StatusFail
+		res.Detail = conciseErr(err, timeout)
+		res.Fix = categorizerFixHint(cfg)
+		res.DurationMs = time.Since(started).Milliseconds()
+		return res
+	}
+
+	// 3. Validate rule provider names & (when online and Monarch succeeded) rule category names.
+	ruleWarnings := validateRuleSemantics(cfg.Categorizer.Rules, offline, loadMonarch)
+	allWarnings := append([]string(nil), llmStatus.Warnings...)
+	allWarnings = append(allWarnings, ruleWarnings...)
+
+	base := fmt.Sprintf("%s (%s)", llmStatus.Provider, llmStatus.Model)
+	if offline {
+		base += " · key configured (offline)"
+	}
+	if len(cfg.Categorizer.Rules) > 0 && len(ruleWarnings) == 0 {
+		if len(cfg.Categorizer.Rules) == 1 {
+			base += " · 1 rule valid"
+		} else {
+			base += fmt.Sprintf(" · %d rules valid", len(cfg.Categorizer.Rules))
+		}
+	}
+
+	res.DurationMs = time.Since(started).Milliseconds()
+	if len(allWarnings) > 0 {
+		res.Status = StatusWarn
+		res.Detail = base + " · " + strings.Join(allWarnings, "; ")
+		if len(ruleWarnings) > 0 {
+			res.Fix = "check categorizer.rules in config.yaml against your active Monarch expense categories"
+		}
+		return res
+	}
+
+	res.Status = StatusOK
+	res.Detail = base
+	return res
+}
+
+func validateRuleSemantics(
+	rules []config.CategorizationRule,
+	offline bool,
+	loadMonarch func() (MonarchStatus, time.Duration, error),
+) []string {
+	if len(rules) == 0 {
+		return nil
+	}
+	var warnings []string
+	validProviders := map[string]bool{
+		targets.ProviderCostco:  true,
+		targets.ProviderWalmart: true,
+		targets.ProviderAmazon:  true,
+		targets.ProviderTarget:  true,
+	}
+	for i, r := range rules {
+		p := strings.ToLower(strings.TrimSpace(r.Provider))
+		if p != "" && !validProviders[p] {
+			warnings = append(warnings, fmt.Sprintf("rule %d unknown provider %q", i+1, r.Provider))
+		}
+	}
+
+	if offline || loadMonarch == nil {
+		return warnings
+	}
+	mStatus, _, mErr := loadMonarch()
+	if mErr != nil || len(mStatus.EligibleCategories) == 0 {
+		return warnings
+	}
+
+	eligible := make(map[string]bool, len(mStatus.EligibleCategories))
+	for _, cat := range mStatus.EligibleCategories {
+		eligible[strings.ToLower(strings.TrimSpace(cat.Name))] = true
+	}
+	for i, r := range rules {
+		key := strings.ToLower(strings.TrimSpace(r.Category))
+		if !eligible[key] {
+			warnings = append(warnings, fmt.Sprintf("rule %d category %q not in eligible Monarch categories", i+1, strings.TrimSpace(r.Category)))
+		}
+	}
+	return warnings
+}
+
+func runProviderCheck(
+	ctx context.Context,
+	cfg *config.Config,
+	deps Deps,
+	target targets.Target,
+	offline bool,
+	timeout time.Duration,
+) CheckResult {
+	started := time.Now()
+	res := CheckResult{
+		Group: GroupProviders,
+		Key:   targetKey(target.Provider, target.Account),
+		Name:  target.DisplayName,
+	}
+
+	if !target.Configured {
+		res.Status = StatusFail
+		res.Detail = target.UnconfiguredDetail
+		if res.Detail == "" {
+			res.Detail = "credentials not found"
+		}
+		res.Fix = targets.FixCommand(target.Provider, target.Account, cfg.Providers.Amazon.CookieFile)
+		res.DurationMs = time.Since(started).Milliseconds()
+		return res
+	}
+
+	if deps.CheckProvider == nil {
+		res.Status = StatusFail
+		res.Detail = "provider checker not configured"
+		return res
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ch := make(chan ProviderOutcome, 1)
+	go func() {
+		ch <- deps.CheckProvider(cctx, cfg, target, offline)
+	}()
+
+	var outcome ProviderOutcome
+	select {
+	case outcome = <-ch:
+	case <-cctx.Done():
+		outcome = ProviderOutcome{
+			Status: StatusFail,
+			Detail: conciseErr(cctx.Err(), timeout),
+		}
+	}
+	res.Status = outcome.Status
+	res.Detail = outcome.Detail
+	res.Fix = outcome.Fix
+	if res.Status == StatusFail && res.Fix == "" {
+		res.Fix = targets.FixCommand(target.Provider, target.Account, cfg.Providers.Amazon.CookieFile)
+	}
+	res.DurationMs = time.Since(started).Milliseconds()
+	return res
+}
+
+func categorizerFixHint(cfg *config.Config) string {
+	switch strings.ToLower(strings.TrimSpace(cfg.Categorizer.Provider)) {
+	case "openai":
+		return `export OPENAI_API_KEY="sk-..."`
+	case "anthropic":
+		return `export ANTHROPIC_API_KEY="sk-ant-..."`
+	default:
+		return `set OPENAI_API_KEY or ANTHROPIC_API_KEY`
+	}
+}
+
+func targetKey(provider, account string) string {
+	if account == "" {
+		return provider
+	}
+	return provider + ":" + account
+}
+
+func conciseErr(err error, timeout time.Duration) string {
+	if err == nil {
+		return ""
+	}
+	if strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+		return fmt.Sprintf("timed out after %s", timeout)
+	}
+	return err.Error()
+}
+
+func tallySummary(checks []CheckResult) Summary {
+	var s Summary
+	for _, c := range checks {
+		switch c.Status {
+		case StatusOK:
+			s.OK++
+		case StatusWarn:
+			s.Warn++
+		case StatusFail:
+			s.Failed++
+		case StatusSkip:
+			s.Skipped++
+		}
+	}
+	return s
+}

@@ -245,3 +245,68 @@ observability:
 	assert.Equal(t, "maven", cfg.Observability.Logging.Format)
 	assert.Equal(t, "monarch_sync.log", cfg.Observability.Logging.FilePath)
 }
+
+func TestProvidersConfig_EnabledDefaultsTrueAndSupportsExplicitDisableAndAccounts(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	content := `
+providers:
+  walmart:
+    enabled: false
+  amazon:
+    lookback_days: 21
+    accounts:
+      - personal
+      - wife
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
+
+	cfg, err := Load(configPath)
+	require.NoError(t, err)
+
+	assert.False(t, cfg.Providers.Walmart.IsEnabled(), "explicit enabled: false must disable provider")
+	assert.True(t, cfg.Providers.Costco.IsEnabled(), "omitted provider section must default to enabled")
+	assert.True(t, cfg.Providers.Amazon.IsEnabled(), "omitted enabled field must default to true")
+	assert.True(t, cfg.Providers.Target.IsEnabled(), "omitted target section must default to enabled")
+	assert.Equal(t, 21, cfg.Providers.Amazon.LookbackDays)
+	assert.Equal(t, []string{"personal", "wife"}, cfg.Providers.Amazon.Accounts)
+}
+
+func TestLoadFromEnv_TargetEnvVars(t *testing.T) {
+	t.Setenv("TARGET_LOOKBACK_DAYS", "30")
+	t.Setenv("TARGET_MAX_ORDERS", "5")
+	t.Setenv("TARGET_ACCOUNT_NAME", "partner")
+
+	cfg := LoadFromEnv()
+	assert.True(t, cfg.Providers.Target.IsEnabled())
+	assert.Equal(t, 30, cfg.Providers.Target.LookbackDays)
+	assert.Equal(t, 5, cfg.Providers.Target.MaxOrders)
+	assert.Equal(t, "partner", cfg.Providers.Target.AccountName)
+}
+
+func TestLoad_EnvExpansionHandlesQuotesInCookieAndLoadWarningOnMalformedYAML(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	content := `
+monarch:
+  cookie: "${TEST_COOKIE_WITH_QUOTES}"
+openai:
+  model: "gpt-6-luna"
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
+	cookieVal := `sessionid=abc; g_state={"i_l":0}; csrftoken="xyz\123"`
+	t.Setenv("TEST_COOKIE_WITH_QUOTES", cookieVal)
+	t.Setenv("OPENAI_MODEL", "gpt-override")
+
+	cfg := LoadOrEnv_WithPath(configPath)
+	assert.Empty(t, cfg.LoadWarning)
+	assert.Equal(t, cookieVal, cfg.Monarch.Cookie)
+	assert.Equal(t, "gpt-override", cfg.OpenAI.Model)
+
+	brokenPath := filepath.Join(tmpDir, "broken.yaml")
+	require.NoError(t, os.WriteFile(brokenPath, []byte("providers:\n  walmart: [unclosed\n"), 0600))
+	brokenCfg := LoadOrEnv_WithPath(brokenPath)
+	assert.Contains(t, brokenCfg.LoadWarning, "failed to parse")
+}

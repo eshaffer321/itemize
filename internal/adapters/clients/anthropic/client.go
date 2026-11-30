@@ -75,20 +75,49 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		var errorResp struct {
-			Error struct {
-				Type    string `json:"type"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-		if err := json.Unmarshal(body, &errorResp); err == nil && errorResp.Error.Message != "" {
-			return nil, fmt.Errorf("anthropic API error: %s (type: %s)",
-				errorResp.Error.Message, errorResp.Error.Type)
-		}
-		return nil, fmt.Errorf("anthropic API returned status %d: %s", resp.StatusCode, string(body))
+		return nil, parseAPIError(resp.StatusCode, body)
 	}
 
 	return parseMessagesResponse(body, prefilled)
+}
+
+// HealthCheck verifies API key validity with a zero-token GET /models?limit=1 request.
+func (c *Client) HealthCheck(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/models?limit=1", nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", err)
+	}
+	req.Header.Set("x-api-key", c.apiKey)
+	req.Header.Set("anthropic-version", c.apiVersion)
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to make request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return parseAPIError(resp.StatusCode, body)
+	}
+	return nil
+}
+
+func parseAPIError(statusCode int, body []byte) error {
+	var errorResp struct {
+		Error struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &errorResp); err == nil && errorResp.Error.Message != "" {
+		return fmt.Errorf("anthropic API error: %s (type: %s)",
+			errorResp.Error.Message, errorResp.Error.Type)
+	}
+	return fmt.Errorf("anthropic API returned status %d: %s", statusCode, string(body))
 }
 
 // messagesRequest is Anthropic's Messages API request body.

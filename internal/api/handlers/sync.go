@@ -3,12 +3,14 @@ package handlers
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 )
 
 // SyncHandler handles sync-related HTTP requests.
@@ -34,8 +36,18 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate request
+	req.Provider = strings.TrimSpace(req.Provider)
+	req.Account = strings.TrimSpace(req.Account)
 	if req.Provider == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("provider is required"))
+		return
+	}
+	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("account is only supported for amazon and target providers"))
+		return
+	}
+	if !targets.IsValidAccountName(req.Account) {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid account name: use only letters, numbers, dashes, and underscores"))
 		return
 	}
 
@@ -47,6 +59,7 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 	// Convert to service request
 	serviceReq := service.SyncRequest{
 		Provider:     req.Provider,
+		Account:      req.Account,
 		DryRun:       req.DryRun,
 		LookbackDays: req.LookbackDays,
 		MaxOrders:    req.MaxOrders,
@@ -69,6 +82,7 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 	response := dto.StartSyncResponse{
 		JobID:    jobID,
 		Provider: req.Provider,
+		Account:  req.Account,
 		Status:   "pending",
 	}
 
@@ -151,6 +165,7 @@ func toSyncJobResponse(job *service.SyncJob) dto.SyncJobResponse {
 	response := dto.SyncJobResponse{
 		JobID:     job.ID,
 		Provider:  job.Provider,
+		Account:   job.Account,
 		Status:    string(job.Status),
 		DryRun:    job.Request.DryRun,
 		StartedAt: job.StartedAt.Format(time.RFC3339),

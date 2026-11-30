@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"os"
@@ -11,6 +13,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/cli"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -21,9 +24,13 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	if len(os.Args) < 2 {
 		printUsage()
-		os.Exit(1)
+		return 1
 	}
 
 	command := os.Args[1]
@@ -33,7 +40,7 @@ func main() {
 	// so a stale local binary is obvious without a git log spelunk.
 	if command == "version" || command == "-version" || command == "--version" {
 		fmt.Println(version.String())
-		return
+		return 0
 	}
 
 	// Handle serve command separately
@@ -43,9 +50,9 @@ func main() {
 		flags := cli.ParseServeFlags()
 		if err := cli.RunServe(cfg, flags); err != nil {
 			telemetry.CaptureError(err, "serve", "serve")
-			fatalf("Server error: %v", err)
+			return errorf("Server error: %v", err)
 		}
-		return
+		return 0
 	}
 
 	// Handle cache management commands separately (no Monarch or LLM keys required)
@@ -57,14 +64,115 @@ func main() {
 
 		store, err := storage.NewStorage(cfg.Storage.DatabasePath)
 		if err != nil {
-			fatalf("Failed to initialize storage: %v", err)
+			return errorf("Failed to initialize storage: %v", err)
 		}
 		defer func() { _ = store.Close() }()
 
 		if err := cli.RunCacheCommand(store, os.Args[2:], os.Stdout); err != nil {
-			fatalf("%v", err)
+			return errorf("%v", err)
 		}
-		return
+		return 0
+	}
+
+	// Handle doctor command separately (reports missing credentials itself instead of hard-failing upfront)
+	if command == "doctor" {
+		flags, err := cli.ParseDoctorFlags(os.Args[2:], os.Stderr)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return errorf("%v", err)
+		}
+		cfg := config.LoadOrEnv()
+		rootLogger := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, flags.Verbose))
+		defer logging.CloseLogFile()
+		slog.SetDefault(rootLogger)
+
+		report, err := cli.RunDoctorCommand(context.Background(), cfg, flags, rootLogger, os.Stdout)
+		if err != nil {
+			return errorf("%v", err)
+		}
+		if report.HasFailures() {
+			return 1
+		}
+		return 0
+	}
+
+	// Handle multi-provider sync command (`itemize sync`)
+	if command == "sync" {
+		flags, err := cli.ParseMultiSyncFlags(os.Args[2:], os.Stderr)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return errorf("%v", err)
+		}
+
+		flush := telemetry.Init()
+		defer flush()
+
+		cfg := config.LoadOrEnv()
+		rootLogger := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, flags.Verbose))
+		defer logging.CloseLogFile()
+		slog.SetDefault(rootLogger)
+
+		store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+		if err != nil {
+			telemetry.CaptureError(err, "sync", "init")
+			return errorf("Failed to initialize storage: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		syncLogger := logging.WithSystem(rootLogger, "sync")
+		var catCache categorizer.Cache
+		if cfg.Categorizer.IsCacheEnabled() && !flags.NoCache {
+			catCache = clients.NewStorageCache(store, syncLogger)
+		}
+		serviceClients, err := clients.NewClientsWithOptions(cfg, clients.ClientOptions{
+			Cache:  catCache,
+			Logger: rootLogger,
+		})
+		if err != nil {
+			telemetry.CaptureError(err, "sync", "init")
+			return errorf("Failed to initialize clients: %v", err)
+		}
+
+		multiRes, err := cli.RunMultiSyncCommand(
+			context.Background(),
+			cfg,
+			flags,
+			serviceClients,
+			store,
+			rootLogger,
+			os.Stdout,
+		)
+		if err != nil {
+			telemetry.CaptureError(err, "sync", "sync")
+			return errorf("%v", err)
+		}
+
+		for _, tr := range multiRes.Targets {
+			if tr.Err != nil {
+				telemetry.CaptureError(tr.Err, tr.Target.Provider, "sync")
+				continue
+			}
+			if tr.Result != nil {
+				telemetry.CaptureSync(tr.Target.Provider, cli.SyncFlags{
+					DryRun:       flags.DryRun,
+					LookbackDays: tr.Target.LookbackDays,
+					MaxOrders:    tr.Target.MaxOrders,
+					Force:        flags.Force,
+					Verbose:      flags.Verbose,
+					NoCache:      flags.NoCache,
+					Account:      tr.Target.Account,
+				}, tr.Result)
+			}
+		}
+
+		if multiRes.HasTargetFailures() {
+			return 1
+		}
+		return 0
 	}
 
 	flush := telemetry.Init()
@@ -101,7 +209,7 @@ func main() {
 
 	var err error
 	if providerName != "amazon" && len(flags.ExtraArgs) > 0 {
-		fatalf("Unexpected positional arguments are only supported for the amazon provider")
+		return errorf("Unexpected positional arguments are only supported for the amazon provider")
 	}
 
 	amazonAccount := ""
@@ -112,32 +220,35 @@ func main() {
 			amazonAccount, err = cli.ResolveAmazonAccount(cfg, flags.Account, flags.ExtraArgs)
 		}
 		if err != nil {
-			fatalf("Invalid Amazon account arguments: %v", err)
+			return errorf("Invalid Amazon account arguments: %v", err)
+		}
+		if !targets.IsValidAccountName(amazonAccount) {
+			return errorf("Invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", amazonAccount)
 		}
 	}
-	targetAccount := flags.Account
-	if targetAccount == "" {
-		targetAccount = "default"
+	targetAccount := cli.ResolveTargetAccount(cfg, flags.Account)
+	if providerName == "target" && !targets.IsValidAccountName(targetAccount) {
+		return errorf("Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
 	}
 	if providerName != "amazon" && providerName != "target" && flags.Account != "" {
-		fatalf("-account is only supported for the amazon and target providers")
+		return errorf("-account is only supported for the amazon and target providers")
 	}
 
 	switch targetSubcommand {
 	case "refresh":
 		if err := cli.RunTargetRefresh(context.Background(), cfg, flags.Verbose, targetAccount, os.Stdout); err != nil {
-			fatalf("Target login for %s: %v", targetAccount, err)
+			return errorf("Target login for %s: %v", targetAccount, err)
 		}
-		return
+		return 0
 	case "set-session":
 		if err := cli.RunTargetSetSession(context.Background(), targetAccount, os.Stdin, os.Stdout); err != nil {
-			fatalf("Target session for %s: %v", targetAccount, err)
+			return errorf("Target session for %s: %v", targetAccount, err)
 		}
-		return
+		return 0
 	case "orders":
 		provider, createErr := cli.NewTargetProviderWithLogger(cfg, rootLogger, targetAccount)
 		if createErr != nil {
-			fatalf("Failed to create Target provider: %v", createErr)
+			return errorf("Failed to create Target provider: %v", createErr)
 		}
 		var orders []providers.Order
 		var fetchErr error
@@ -153,30 +264,30 @@ func main() {
 			})
 		}
 		if fetchErr != nil {
-			fatalf("Failed to fetch Target orders: %v", fetchErr)
+			return errorf("Failed to fetch Target orders: %v", fetchErr)
 		}
 		if printErr := cli.PrintTargetOrders(os.Stdout, orders); printErr != nil {
-			fatalf("Failed to print Target orders: %v", printErr)
+			return errorf("Failed to print Target orders: %v", printErr)
 		}
-		return
+		return 0
 	}
 
 	if flags.ListAccounts {
 		if providerName != "amazon" {
 			fmt.Printf("-list-accounts is only supported for the amazon provider\n")
-			os.Exit(1)
+			return 1
 		}
 		if len(flags.ExtraArgs) > 0 {
-			fatalf("-list-accounts does not accept account arguments; use -account when syncing")
+			return errorf("-list-accounts does not accept account arguments; use -account when syncing")
 		}
 		accounts, err := cli.ListAmazonAccounts(cfg)
 		if err != nil {
-			fatalf("Failed to list Amazon accounts: %v", err)
+			return errorf("Failed to list Amazon accounts: %v", err)
 		}
 		if len(accounts) == 0 {
 			fmt.Println("No saved Amazon accounts found.")
 			fmt.Println("Run 'itemize amazon setup -account <name>' to create one.")
-			return
+			return 0
 		}
 		fmt.Println("Saved Amazon accounts:")
 		for _, account := range accounts {
@@ -184,12 +295,12 @@ func main() {
 		}
 		fmt.Println()
 		fmt.Println("Use with: itemize amazon -account <name>")
-		return
+		return 0
 	}
 
 	if amazonSetup {
 		if flags.ImportBrowserProfile != "" {
-			fatalf("amazon setup creates its own browser profile; omit -import-browser-profile")
+			return errorf("amazon setup creates its own browser profile; omit -import-browser-profile")
 		}
 		if err := cli.RunAmazonSetup(cfg, cli.AmazonImportOptions{
 			Account:        amazonAccount,
@@ -198,30 +309,30 @@ func main() {
 			Headless:       flags.Headless,
 			SkipAuthCheck:  flags.SkipAuthCheck,
 		}); err != nil {
-			fatalf("Amazon setup failed: %v", err)
+			return errorf("Amazon setup failed: %v", err)
 		}
-		return
+		return 0
 	}
 
 	if amazonReturns {
 		provider, createErr := cli.NewAmazonProviderWithLogger(cfg, rootLogger, amazonAccount)
 		if createErr != nil {
-			fatalf("Failed to create Amazon provider: %v", createErr)
+			return errorf("Failed to create Amazon provider: %v", createErr)
 		}
 		returns, fetchErr := provider.FetchReturns(context.Background())
 		if fetchErr != nil {
-			fatalf("Failed to fetch Amazon returns: %v", fetchErr)
+			return errorf("Failed to fetch Amazon returns: %v", fetchErr)
 		}
 		if printErr := cli.PrintAmazonReturns(os.Stdout, returns); printErr != nil {
-			fatalf("Failed to print Amazon returns: %v", printErr)
+			return errorf("Failed to print Amazon returns: %v", printErr)
 		}
-		return
+		return 0
 	}
 
 	if flags.ImportBrowserProfile != "" {
 		if providerName != "amazon" {
 			fmt.Printf("-import-browser-profile is only supported for the amazon provider\n")
-			os.Exit(1)
+			return 1
 		}
 		if err := cli.RunAmazonBrowserProfileImport(cfg, cli.AmazonImportOptions{
 			ProfileDir:     flags.ImportBrowserProfile,
@@ -233,16 +344,16 @@ func main() {
 		}); err != nil {
 			// Auth import failures can include local browser profile paths.
 			// Keep them on the user's terminal instead of sending telemetry.
-			fatalf("Amazon authentication failed: %v", err)
+			return errorf("Amazon authentication failed: %v", err)
 		}
-		return
+		return 0
 	}
 
 	// Initialize shared dependencies (storage first so persistent categorization cache can use it)
 	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
 	if err != nil {
 		telemetry.CaptureError(err, providerName, "init")
-		fatalf("Failed to initialize storage: %v", err)
+		return errorf("Failed to initialize storage: %v", err)
 	}
 	defer func() { _ = store.Close() }()
 
@@ -258,7 +369,7 @@ func main() {
 	})
 	if err != nil {
 		telemetry.CaptureError(err, providerName, "init")
-		fatalf("Failed to initialize clients: %v", err)
+		return errorf("Failed to initialize clients: %v", err)
 	}
 
 	ctx := context.Background()
@@ -273,16 +384,16 @@ func main() {
 	case "amazon":
 		provider, err = cli.NewAmazonProviderWithLogger(cfg, rootLogger, amazonAccount)
 	case "target":
-		provider, err = cli.NewTargetProviderWithLogger(cfg, rootLogger, targetAccount)
+		provider, err = cli.NewTargetProviderWithContext(ctx, cfg, rootLogger, targetAccount)
 	default:
 		fmt.Printf("Unknown provider: %s\n", providerName)
 		printUsage()
-		os.Exit(1)
+		return 1
 	}
 
 	if err != nil {
 		telemetry.CaptureError(err, providerName, "provider_create")
-		fatalf("Failed to create provider: %v", err)
+		return errorf("Failed to create provider: %v", err)
 	}
 
 	// Print compact startup banner immediately before external fetches begin.
@@ -321,27 +432,28 @@ func main() {
 
 	if err != nil {
 		telemetry.CaptureError(err, providerName, "sync")
-		fatalf("Sync failed: %v", err)
+		return errorf("Sync failed: %v", err)
 	}
 
 	// Print results (per-order errors were already rendered inline via OrderCallback)
 	cli.FprintSyncSummary(os.Stdout, result, store, flags.DryRun, true)
 	telemetry.CaptureSync(providerName, flags, result)
+	return 0
 }
 
-// fatalf prints an error directly to stderr, closes any open log file, and exits.
-// Using stderr directly avoids slog.SetDefault routing stdlib log.Fatalf at INFO level
-// (which would be hidden under the default WARN console threshold).
-func fatalf(format string, args ...any) {
+// errorf prints an error directly to stderr and returns exit code 1 so deferred
+// cleanup (telemetry flush, SQLite Close, log file Close) runs cleanly.
+func errorf(format string, args ...any) int {
 	_, _ = fmt.Fprintf(os.Stderr, "Error: "+format+"\n", args...)
-	logging.CloseLogFile()
-	os.Exit(1)
+	return 1
 }
 
 func printUsage() {
 	fmt.Println("Usage: itemize <command> [flags]")
 	fmt.Println()
 	fmt.Println("Commands:")
+	fmt.Println("  sync        Sync all enabled and configured providers & accounts")
+	fmt.Println("  doctor      Check storage, Monarch, LLM categorizer, rules, and provider logins")
 	fmt.Println("  serve       Start the API server")
 	fmt.Println("  amazon      Sync Amazon orders")
 	fmt.Println("  amazon setup -account <name>")
@@ -364,18 +476,28 @@ func printUsage() {
 	fmt.Println("  cache clear Clear all cached item mappings")
 	fmt.Println("  version     Print version, commit, and build date (also: -version, --version)")
 	fmt.Println()
+	fmt.Println("Doctor Flags:")
+	fmt.Println("  -offline         Skip network calls; inspect config, SQLite, rules, and local credentials")
+	fmt.Println("  -json            Emit structured JSON report on stdout")
+	fmt.Println("  -timeout dur     Per-check timeout (default 15s)")
+	fmt.Println("  -providers list  Filter checks (e.g. monarch,costco,amazon:wife)")
+	fmt.Println("  -exclude list    Skip checks (e.g. walmart,amazon:old)")
+	fmt.Println()
 	fmt.Println("Serve Flags:")
 	fmt.Println("  -port int        Port to listen on (default 8080)")
 	fmt.Println("  -verbose         Verbose output")
 	fmt.Println()
 	fmt.Println("Sync Flags:")
 	fmt.Println("  -dry-run         Run without making changes")
-	fmt.Println("  -days int        Number of days to look back (default 14)")
+	fmt.Println("  -days int        Number of days to look back (default 14, or per-provider config on 'sync')")
 	fmt.Println("  -max int         Maximum orders to process (default 0 = all)")
 	fmt.Println("  -force           Force reprocess already processed orders")
 	fmt.Println("  -no-cache        Bypass persistent item categorization cache for this run")
 	fmt.Println("  -verbose         Verbose output")
-	fmt.Println("  -order-id string Process only this specific order ID (limits blast radius)")
+	fmt.Println("  -providers list  Filter targets on 'itemize sync' (e.g. costco,amazon:wife)")
+	fmt.Println("  -exclude list    Skip targets on 'itemize sync' (e.g. walmart)")
+	fmt.Println("  -fail-fast       Stop 'itemize sync' on first target error")
+	fmt.Println("  -order-id string Process only this specific order ID (single-provider commands only)")
 	fmt.Println("  -account string  Account name (amazon and target)")
 	fmt.Println("  -cookie-file string")
 	fmt.Println("                  Explicit Amazon cookie file (amazon only)")
@@ -398,8 +520,9 @@ func printUsage() {
 	fmt.Println()
 	fmt.Println("Provider-Specific Environment Variables:")
 	fmt.Println("  AMAZON_ACCOUNT_NAME        Amazon cookie account name (optional)")
-	fmt.Println("                             Run 'itemize amazon -import-browser-profile <profile-dir> -account <name>' first")
+	fmt.Println("                             Run 'itemize amazon setup -account <name>' first")
 	fmt.Println("  AMAZON_COOKIE_FILE         Explicit amazon-go cookie file (optional)")
+	fmt.Println("  TARGET_ACCOUNT_NAME        Target session account name (optional, default 'default')")
 	fmt.Println("  ITEMIZE_TARGET_DIR         Where Target sessions are saved (default ~/.itemize/target)")
 	fmt.Println("  ITEMIZE_TARGET_DUMP_DIR    Save every Target API response here (for debugging)")
 }

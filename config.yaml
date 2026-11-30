@@ -28,6 +28,23 @@ providers:
     debug: false
     account_name: "${AMAZON_ACCOUNT_NAME}"
     cookie_file: "${AMAZON_COOKIE_FILE}"
+    # Optional explicit account list for `itemize sync` and `itemize doctor`
+    # (defaults to auto-discovering saved accounts under ~/.amazon-go):
+    # accounts:
+    #   - personal
+    #   - wife
+
+  target:
+    enabled: true
+    rate_limit: 3s
+    lookback_days: 14
+    max_orders: 0
+    debug: false
+    account_name: "${TARGET_ACCOUNT_NAME}"
+    # Optional explicit account list for `itemize sync` and `itemize doctor`
+    # (defaults to auto-discovering saved sessions under ~/.itemize/target):
+    # accounts:
+    #   - default
 
 # Monarch API configuration (browser session cookie — see README)
 monarch:

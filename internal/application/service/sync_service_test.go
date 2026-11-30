@@ -2,12 +2,17 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSyncService_StartSync_MissingProvider(t *testing.T) {
@@ -372,4 +377,96 @@ func TestSyncService_CleanupOldJobs_KeepsRunningJobs(t *testing.T) {
 	// Verify job still exists
 	_, err := svc.GetSyncJob("running-job")
 	assert.NoError(t, err)
+}
+
+func TestSyncService_MultiAccountForwardingAndProviderLevelLock(t *testing.T) {
+	t.Run("rejects account on single-account provider or invalid account characters", func(t *testing.T) {
+		svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				return nil, errors.New("unused")
+			},
+			"amazon": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				return nil, errors.New("unused")
+			},
+		})
+		_, err := svc.StartSync(context.Background(), SyncRequest{
+			Provider: "costco",
+			Account:  "wife",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not support account selection")
+
+		_, err = svc.StartSync(context.Background(), SyncRequest{
+			Provider: "amazon",
+			Account:  "../bad",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid account name")
+	})
+
+	t.Run("forwards account to factory and locks across accounts of same provider", func(t *testing.T) {
+		releaseFirst := make(chan struct{})
+		factoryStarted := make(chan string, 2)
+		var mu sync.Mutex
+		var gotAccounts []string
+
+		svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+			"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				mu.Lock()
+				gotAccounts = append(gotAccounts, account)
+				mu.Unlock()
+				factoryStarted <- account
+				if account == "personal" {
+					<-releaseFirst
+				}
+				return nil, errors.New("stop after factory")
+			},
+		})
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{
+			Provider: "amazon",
+			Account:  "personal",
+			DryRun:   true,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "personal", <-factoryStarted)
+
+		// While amazon:personal is running, amazon:wife must be blocked by the shared provider lock
+		_, conflictErr := svc.StartSync(context.Background(), SyncRequest{
+			Provider: "amazon",
+			Account:  "wife",
+			DryRun:   true,
+		})
+		require.Error(t, conflictErr)
+		assert.Contains(t, conflictErr.Error(), "sync already running for provider: amazon")
+
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "personal", job.Account)
+
+		close(releaseFirst)
+		var jobID2 string
+		require.Eventually(t, func() bool {
+			id, startErr := svc.StartSync(context.Background(), SyncRequest{
+				Provider: "amazon",
+				Account:  "wife",
+				DryRun:   true,
+			})
+			if startErr != nil {
+				return false
+			}
+			jobID2 = id
+			return true
+		}, time.Second, 10*time.Millisecond)
+
+		assert.Equal(t, "wife", <-factoryStarted)
+		require.Eventually(t, func() bool {
+			j, _ := svc.GetSyncJob(jobID2)
+			return j != nil && j.Status == StatusFailed
+		}, time.Second, 10*time.Millisecond)
+
+		mu.Lock()
+		assert.Equal(t, []string{"personal", "wife"}, gotAccounts)
+		mu.Unlock()
+	})
 }

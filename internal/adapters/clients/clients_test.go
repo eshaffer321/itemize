@@ -195,7 +195,7 @@ func TestNewMonarchClient_UsesCookie(t *testing.T) {
 	t.Setenv("MONARCH_COOKIE", "")
 	cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "sessionid=abc; csrftoken=def"}}
 
-	client, err := newMonarchClient(cfg, nil)
+	client, err := NewMonarchClient(cfg, nil)
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 }
@@ -204,7 +204,7 @@ func TestNewMonarchClient_UsesInjectedLogger(t *testing.T) {
 	t.Setenv("MONARCH_COOKIE", "")
 	cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "sessionid=abc; csrftoken=def"}}
 
-	client, err := newMonarchClient(cfg, discardLogger())
+	client, err := NewMonarchClient(cfg, discardLogger())
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 }
@@ -213,7 +213,7 @@ func TestNewMonarchClient_FallsBackToCookieEnv(t *testing.T) {
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{}
 
-	client, err := newMonarchClient(cfg, nil)
+	client, err := NewMonarchClient(cfg, nil)
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 }
@@ -223,7 +223,7 @@ func TestNewMonarchClient_MissingCookie(t *testing.T) {
 	t.Setenv("MONARCH_TOKEN", "legacy-token")
 	cfg := &config.Config{}
 
-	_, err := newMonarchClient(cfg, nil)
+	_, err := NewMonarchClient(cfg, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "MONARCH_COOKIE")
 	assert.Contains(t, err.Error(), "MONARCH_TOKEN is no longer supported")
@@ -277,4 +277,24 @@ func TestNewClients_DefaultMemoryCache(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, c.Monarch)
 	assert.NotNil(t, c.Categorizer)
+}
+
+func TestSelectLLM_ReturnsWarningsWhenBothKeysSet(t *testing.T) {
+	clearLLMEnv(t)
+	cfg := &config.Config{
+		OpenAI:    config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
+		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
+	}
+
+	provider, model, client, warnings, err := SelectLLM(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, "openai", provider)
+	assert.Equal(t, "gpt-test", model)
+	assert.NotNil(t, client)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "CATEGORIZER_PROVIDER")
+
+	_, _, _, err = HealthCheckLLM(t.Context(), &config.Config{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no LLM API key configured")
 }

@@ -1,0 +1,257 @@
+package doctor
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestRun_FullDeterministicOrderSummaryAndSharedMonarchCall(t *testing.T) {
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: "monarch_sync.db"},
+		Categorizer: config.CategorizerConfig{
+			Rules: []config.CategorizationRule{
+				{Contains: "dog food", Category: "Pets"},
+				{Exact: "KS BATH TISSUE", Provider: "costco", Category: "Home & Garden"},
+			},
+		},
+	}
+
+	var monarchCalls atomic.Int32
+	deps := Deps{
+		CheckStorage: func(_ context.Context, _ *config.Config) (StorageStatus, error) {
+			return StorageStatus{DatabasePath: "monarch_sync.db", CachedItems: 39, CacheEnabled: true}, nil
+		},
+		CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+			monarchCalls.Add(1)
+			return MonarchStatus{
+				TotalCategories: 46,
+				EligibleCategories: []categorizer.Category{
+					{ID: "1", Name: "Pets"},
+					{ID: "2", Name: "Home & Garden"},
+				},
+			}, nil
+		},
+		CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+			return LLMStatus{Provider: "openai", Model: "gpt-6-luna"}, nil
+		},
+		Discover: func(_ *config.Config) (targets.Discovery, error) {
+			return targets.Discovery{
+				HasCostco:      true,
+				HasWalmart:     false,
+				WalmartDetail:  "~/.walmart-api/cookies.json not found",
+				AmazonAccounts: []string{"personal", "wife"},
+				TargetAccounts: []string{"default"},
+			}, nil
+		},
+		CheckProvider: func(_ context.Context, _ *config.Config, target targets.Target, _ bool) ProviderOutcome {
+			switch target.DisplayName {
+			case "Costco":
+				return ProviderOutcome{Status: StatusOK, Detail: "valid · token expires in 59m"}
+			case "Amazon (personal)":
+				return ProviderOutcome{Status: StatusOK, Detail: "valid"}
+			case "Amazon (wife)":
+				return ProviderOutcome{
+					Status: StatusFail,
+					Detail: "cookies expired or sign-in page returned",
+					Fix:    "itemize amazon setup -account wife",
+				}
+			case "Target (default)":
+				return ProviderOutcome{
+					Status: StatusWarn,
+					Detail: "access token expired 2h ago",
+					Fix:    "itemize target refresh -account default",
+				}
+			default:
+				return ProviderOutcome{Status: StatusFail, Detail: "unexpected target"}
+			}
+		},
+	}
+
+	report, err := Run(context.Background(), cfg, deps, Options{Timeout: 5 * time.Second})
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), monarchCalls.Load(), "Monarch categories must be fetched only once across Monarch + Categorizer checks")
+
+	require.Len(t, report.Checks, 8)
+	names := make([]string, len(report.Checks))
+	for i, c := range report.Checks {
+		names[i] = c.Name
+	}
+	assert.Equal(t, []string{
+		"Storage",
+		"Monarch",
+		"Categorizer",
+		"Costco",
+		"Walmart",
+		"Amazon (personal)",
+		"Amazon (wife)",
+		"Target (default)",
+	}, names)
+
+	assert.Equal(t, "openai (gpt-6-luna) · 2 rules valid", report.Checks[2].Detail)
+	assert.Equal(t, StatusSkip, report.Checks[4].Status)
+	assert.Contains(t, report.Checks[4].Detail, "not configured")
+	assert.Equal(t, StatusFail, report.Checks[6].Status)
+	assert.Equal(t, "itemize amazon setup -account wife", report.Checks[6].Fix)
+	assert.Equal(t, StatusWarn, report.Checks[7].Status)
+	assert.Equal(t, "itemize target refresh -account default", report.Checks[7].Fix)
+
+	assert.Equal(t, Summary{OK: 5, Warn: 1, Failed: 1, Skipped: 1}, report.Summary)
+	assert.True(t, report.HasFailures())
+}
+
+func TestRun_InvalidRuleCategoryWarnsAndSyntaxErrorFails(t *testing.T) {
+	t.Run("unknown rule category emits warning", func(t *testing.T) {
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				Rules: []config.CategorizationRule{
+					{Contains: "litter", Category: "TypoCategory"},
+				},
+			},
+		}
+		filter, err := targets.ParseFilter("categorizer", "", true)
+		require.NoError(t, err)
+
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					TotalCategories:    2,
+					EligibleCategories: []categorizer.Category{{ID: "1", Name: "Pets"}},
+				}, nil
+			},
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{Provider: "anthropic", Model: "claude-haiku-4-5"}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusWarn, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, `rule 1 category "TypoCategory" not in eligible Monarch categories`)
+		assert.False(t, report.HasFailures(), "warnings alone must not mark report failed")
+	})
+
+	t.Run("bad regex in rule fails check", func(t *testing.T) {
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				Rules: []config.CategorizationRule{
+					{Regex: "[unclosed", Category: "Pets"},
+				},
+			},
+		}
+		filter, err := targets.ParseFilter("categorizer", "", true)
+		require.NoError(t, err)
+
+		report, err := Run(context.Background(), cfg, Deps{}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusFail, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "invalid categorizer rules")
+		assert.True(t, report.HasFailures())
+	})
+}
+
+func TestRun_TimeoutAndExplicitUnconfiguredProviderFail(t *testing.T) {
+	filter, err := targets.ParseFilter("storage,walmart", "", true)
+	require.NoError(t, err)
+
+	report, err := Run(context.Background(), &config.Config{}, Deps{
+		CheckStorage: func(ctx context.Context, _ *config.Config) (StorageStatus, error) {
+			<-ctx.Done()
+			return StorageStatus{}, ctx.Err()
+		},
+		Discover: func(_ *config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: false, WalmartDetail: "~/.walmart-api/cookies.json not found"}, nil
+		},
+		CheckProvider: func(_ context.Context, _ *config.Config, _ targets.Target, _ bool) ProviderOutcome {
+			return ProviderOutcome{Status: StatusOK}
+		},
+	}, Options{Filter: filter, Timeout: 20 * time.Millisecond})
+
+	require.NoError(t, err)
+	require.Len(t, report.Checks, 2)
+	assert.Equal(t, StatusFail, report.Checks[0].Status)
+	assert.Contains(t, report.Checks[0].Detail, "timed out after 20ms")
+
+	// Explicit -providers walmart without credentials fails instead of skipping!
+	assert.Equal(t, StatusFail, report.Checks[1].Status)
+	assert.Contains(t, report.Checks[1].Detail, "cookies.json not found")
+	assert.Contains(t, report.Checks[1].Fix, "cookies.json")
+	assert.Equal(t, 2, report.Summary.Failed)
+
+	// Synchronous provider check that ignores ctx still times out promptly
+	blockingFilter, err := targets.ParseFilter("costco", "", true)
+	require.NoError(t, err)
+	blockCh := make(chan struct{})
+	defer close(blockCh)
+	started := time.Now()
+	blockingReport, err := Run(context.Background(), &config.Config{}, Deps{
+		Discover: func(_ *config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true}, nil
+		},
+		CheckProvider: func(_ context.Context, _ *config.Config, _ targets.Target, _ bool) ProviderOutcome {
+			<-blockCh // ignores ctx
+			return ProviderOutcome{Status: StatusOK}
+		},
+	}, Options{Filter: blockingFilter, Timeout: 25 * time.Millisecond})
+	require.NoError(t, err)
+	assert.Less(t, time.Since(started), 500*time.Millisecond)
+	assert.Equal(t, StatusFail, blockingReport.Checks[0].Status)
+	assert.Contains(t, blockingReport.Checks[0].Detail, "timed out after 25ms")
+
+	// Broken config.yaml LoadWarning surfaces as a failed Core Config check
+	brokenCfg := &config.Config{LoadWarning: "failed to parse config.yaml: yaml: line 4: did not find expected key"}
+	brokenReport, err := Run(context.Background(), brokenCfg, Deps{
+		CheckStorage: func(_ context.Context, _ *config.Config) (StorageStatus, error) { return StorageStatus{}, nil },
+		CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+			return MonarchStatus{TotalCategories: 1, EligibleCategories: []categorizer.Category{{ID: "1", Name: "Pets"}}}, nil
+		},
+		CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+			return LLMStatus{Provider: "openai", Model: "gpt-6-luna"}, nil
+		},
+	}, Options{Offline: true})
+	require.NoError(t, err)
+	assert.Equal(t, "Config", brokenReport.Checks[0].Name)
+	assert.Equal(t, StatusFail, brokenReport.Checks[0].Status)
+}
+
+func TestRun_OfflineMode(t *testing.T) {
+	cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "sessionid=abc"}}
+	filter, err := targets.ParseFilter("monarch,categorizer", "", true)
+	require.NoError(t, err)
+
+	report, err := Run(context.Background(), cfg, Deps{
+		CheckMonarch: func(_ context.Context, _ *config.Config, offline bool) (MonarchStatus, error) {
+			assert.True(t, offline)
+			return MonarchStatus{}, nil
+		},
+		CheckLLM: func(_ context.Context, _ *config.Config, offline bool) (LLMStatus, error) {
+			assert.True(t, offline)
+			return LLMStatus{Provider: "openai", Model: "gpt-6-luna"}, nil
+		},
+	}, Options{Filter: filter, Offline: true})
+
+	require.NoError(t, err)
+	assert.True(t, report.Offline)
+	require.Len(t, report.Checks, 2)
+	assert.Equal(t, "cookie configured (offline)", report.Checks[0].Detail)
+	assert.Contains(t, report.Checks[1].Detail, "key configured (offline)")
+	assert.False(t, report.HasFailures())
+
+	// Also verify missing Monarch cookie fails in offline mode
+	reportFail, err := Run(context.Background(), &config.Config{}, Deps{
+		CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+			return MonarchStatus{}, errors.New("MONARCH_COOKIE not set")
+		},
+	}, Options{Filter: targets.Filter{Include: []targets.Spec{{Name: targets.CoreMonarch}}}, Offline: true})
+	require.NoError(t, err)
+	assert.True(t, reportFail.HasFailures())
+	assert.Contains(t, reportFail.Checks[0].Fix, "MONARCH_COOKIE")
+}

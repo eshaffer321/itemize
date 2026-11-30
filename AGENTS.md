@@ -14,7 +14,15 @@ the transaction by category. Local single-user tool — not a SaaS, extension, o
 # Build
 go build -o itemize ./cmd/itemize/
 
-# Preview a sync — real OpenAI calls, NO Monarch writes. Use this to test safely.
+# Check Monarch, LLM, rules, SQLite, and all configured/saved provider logins
+./itemize doctor
+./itemize doctor -offline
+
+# Preview or run all enabled & configured providers/accounts at once
+./itemize sync -dry-run
+./itemize sync -days 14
+
+# Preview a single provider sync — real OpenAI calls, NO Monarch writes. Use this to test safely.
 ./itemize walmart -dry-run -days 14 -verbose
 ./itemize costco  -dry-run -days 7
 

@@ -136,7 +136,7 @@ func (o *Orchestrator) fetchCategories(ctx context.Context) ([]categorizer.Categ
 		return nil, nil, fmt.Errorf("failed to load categories: %w", err)
 	}
 
-	catCategories := filterMonarchCategories(categories, o.clients.ExcludeCategories)
+	catCategories := FilterMonarchCategories(categories, o.clients.ExcludeCategories)
 	o.logger.Debug("Loaded categories",
 		"total", len(categories),
 		"eligible", len(catCategories),
@@ -146,9 +146,9 @@ func (o *Orchestrator) fetchCategories(ctx context.Context) ([]categorizer.Categ
 	return catCategories, categories, nil
 }
 
-// filterMonarchCategories filters Monarch categories down to active, non-excluded
+// FilterMonarchCategories filters Monarch categories down to active, non-excluded
 // expense categories suitable for retail item categorization.
-func filterMonarchCategories(categories []*monarch.TransactionCategory, excluded []string) []categorizer.Category {
+func FilterMonarchCategories(categories []*monarch.TransactionCategory, excluded []string) []categorizer.Category {
 	excludeSet := make(map[string]struct{}, len(excluded))
 	for _, name := range excluded {
 		if key := strings.ToLower(strings.TrimSpace(name)); key != "" {

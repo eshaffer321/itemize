@@ -1,6 +1,7 @@
 package clients
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -16,7 +17,14 @@ const (
 	providerOpenAI        = "openai"
 	providerAnthropic     = "anthropic"
 	defaultAnthropicModel = "claude-haiku-4-5"
+	bothKeysWarningMsg    = "both OPENAI_API_KEY and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
 )
+
+// LLMClient combines ChatClient with a zero-token HealthCheck for diagnostics.
+type LLMClient interface {
+	categorizer.ChatClient
+	HealthCheck(ctx context.Context) error
+}
 
 type Clients struct {
 	Monarch           *monarch.Client
@@ -48,7 +56,7 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 		logger = slog.Default()
 	}
 
-	mClient, err := newMonarchClient(cfg, opts.Logger)
+	mClient, err := NewMonarchClient(cfg, opts.Logger)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +70,7 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 		cache = categorizer.NewMemoryCache()
 	}
 
-	rules, err := compileRules(cfg.Categorizer.Rules)
+	rules, err := CompileCategorizerRules(cfg.Categorizer.Rules)
 	if err != nil {
 		return nil, fmt.Errorf("invalid categorizer rules: %w", err)
 	}
@@ -78,7 +86,8 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 	}, nil
 }
 
-func compileRules(cfgRules []config.CategorizationRule) ([]categorizer.Rule, error) {
+// CompileCategorizerRules validates and compiles config-level categorization rules.
+func CompileCategorizerRules(cfgRules []config.CategorizationRule) ([]categorizer.Rule, error) {
 	if len(cfgRules) == 0 {
 		return nil, nil
 	}
@@ -95,10 +104,10 @@ func compileRules(cfgRules []config.CategorizationRule) ([]categorizer.Rule, err
 	return categorizer.CompileRules(specs)
 }
 
-// newMonarchClient authenticates with a browser-copied session cookie. Monarch
+// NewMonarchClient authenticates with a browser-copied session cookie. Monarch
 // no longer accepts the legacy bearer token (MONARCH_TOKEN), so a cookie is
 // required. See README for how to copy MONARCH_COOKIE.
-func newMonarchClient(cfg *config.Config, baseLogger *slog.Logger) (*monarch.Client, error) {
+func NewMonarchClient(cfg *config.Config, baseLogger *slog.Logger) (*monarch.Client, error) {
 	cookie := cfg.GetAPIKey(cfg.Monarch.Cookie, "MONARCH_COOKIE")
 	if cookie == "" {
 		return nil, fmt.Errorf("monarch cookie not set: set MONARCH_COOKIE (or monarch.cookie in config.yaml) to your browser session cookie; MONARCH_TOKEN is no longer supported")
@@ -112,51 +121,74 @@ func newMonarchClient(cfg *config.Config, baseLogger *slog.Logger) (*monarch.Cli
 	return monarch.NewClientWithCookie(cookie)
 }
 
-// newChatClient picks the configured LLM backend and returns a ChatClient plus
-// the model string to hand to the categorizer.
+// SelectLLM resolves the configured LLM provider, model, concrete client, and any
+// non-fatal selection warnings without making network calls.
 //
 // Selection rules:
 //  1. cfg.Categorizer.Provider == "openai" or "anthropic" — explicit wins; key
 //     for that provider must be set.
 //  2. Otherwise auto-detect from which API key is set. If both keys are set,
-//     OpenAI is preferred (keeps existing behavior) and a warning is logged
+//     OpenAI is preferred (keeps existing behavior) and a warning is returned
 //     suggesting CATEGORIZER_PROVIDER for explicitness.
 //  3. If no key is set, return an error.
-func newChatClient(cfg *config.Config, logger *slog.Logger) (categorizer.ChatClient, string, error) {
+func SelectLLM(cfg *config.Config) (provider, model string, client LLMClient, warnings []string, err error) {
 	openKey := cfg.GetAPIKey(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY")
 	anthKey := cfg.GetAPIKey(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
-	provider := strings.ToLower(strings.TrimSpace(cfg.Categorizer.Provider))
+	configured := strings.ToLower(strings.TrimSpace(cfg.Categorizer.Provider))
 
-	switch provider {
+	switch configured {
 	case providerOpenAI:
 		if openKey == "" {
-			return nil, "", errMissingKey(providerOpenAI)
+			return providerOpenAI, "", nil, nil, errMissingKey(providerOpenAI)
 		}
-		return openaiclient.NewClient(openKey), modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), nil
+		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClient(openKey), nil, nil
 	case providerAnthropic:
 		if anthKey == "" {
-			return nil, "", errMissingKey(providerAnthropic)
+			return providerAnthropic, "", nil, nil, errMissingKey(providerAnthropic)
 		}
-		return anthropicclient.NewClient(anthKey), modelOrDefault(cfg.Anthropic.Model, defaultAnthropicModel), nil
+		return providerAnthropic, modelOrDefault(cfg.Anthropic.Model, defaultAnthropicModel), anthropicclient.NewClient(anthKey), nil, nil
 	case "":
 		// auto-detect
 	default:
-		return nil, "", fmt.Errorf("unknown categorizer provider %q (valid: openai, anthropic)", provider)
+		return configured, "", nil, nil, fmt.Errorf("unknown categorizer provider %q (valid: openai, anthropic)", configured)
 	}
 
 	hasOpen := openKey != ""
 	hasAnth := anthKey != ""
 	switch {
 	case hasOpen && !hasAnth:
-		return openaiclient.NewClient(openKey), modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), nil
+		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClient(openKey), nil, nil
 	case hasAnth && !hasOpen:
-		return anthropicclient.NewClient(anthKey), modelOrDefault(cfg.Anthropic.Model, defaultAnthropicModel), nil
+		return providerAnthropic, modelOrDefault(cfg.Anthropic.Model, defaultAnthropicModel), anthropicclient.NewClient(anthKey), nil, nil
 	case hasOpen && hasAnth:
-		logger.Warn("both OPENAI_API_KEY and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude.")
-		return openaiclient.NewClient(openKey), modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), nil
+		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClient(openKey), []string{bothKeysWarningMsg}, nil
 	default:
-		return nil, "", errNoLLMKeyConfigured()
+		return "", "", nil, nil, errNoLLMKeyConfigured()
 	}
+}
+
+// HealthCheckLLM resolves the configured LLM backend and performs a zero-token
+// API health check to confirm key validity.
+func HealthCheckLLM(ctx context.Context, cfg *config.Config) (provider, model string, warnings []string, err error) {
+	provider, model, client, warnings, err := SelectLLM(cfg)
+	if err != nil {
+		return provider, model, warnings, err
+	}
+	if err := client.HealthCheck(ctx); err != nil {
+		return provider, model, warnings, err
+	}
+	return provider, model, warnings, nil
+}
+
+func newChatClient(cfg *config.Config, logger *slog.Logger) (categorizer.ChatClient, string, error) {
+	_, model, client, warnings, err := SelectLLM(cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, w := range warnings {
+		logger.Warn(w)
+	}
+	return client, model, nil
 }
 
 func errMissingKey(provider string) error {

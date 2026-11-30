@@ -90,3 +90,98 @@ func TestResolveAmazonAccount_RejectsPositionalAccountWhenFlagSet(t *testing.T) 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "use either -account or a positional account")
 }
+
+func TestNewCostcoProviderWithLogger_MissingSavedConfigReturnsNotConfigured(t *testing.T) {
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", t.TempDir())
+	t.Setenv("COSTCO_EMAIL", "")
+	t.Setenv("COSTCO_PASSWORD", "")
+	t.Setenv("COSTCO_WAREHOUSE", "")
+
+	provider, err := NewCostcoProviderWithLogger(&config.Config{}, nil)
+
+	require.Error(t, err)
+	assert.Nil(t, provider)
+	assert.ErrorIs(t, err, ErrProviderNotConfigured)
+}
+
+func TestNewCostcoProviderWithLogger_MissingSavedConfigFallsBackToAppConfig(t *testing.T) {
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", t.TempDir())
+	cfg := &config.Config{}
+	cfg.Providers.Costco.Email = "member@example.com"
+	cfg.Providers.Costco.Password = "secret"
+	cfg.Providers.Costco.WarehouseNumber = "847"
+
+	provider, err := NewCostcoProviderWithLogger(cfg, nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, provider)
+	assert.Equal(t, "costco", provider.Name())
+}
+
+func TestListAllAmazonAccounts_IncludesDefaultWhenPresent(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".amazon-go")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cookies.json"), []byte(`[{"name":"session-id"}]`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cookies-wife.json"), []byte(`[{"name":"session-id"}]`), 0o600))
+
+	accounts, err := ListAllAmazonAccounts(&config.Config{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"", "wife"}, accounts)
+}
+
+func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", filepath.Join(home, ".costco"))
+	t.Setenv("COSTCO_EMAIL", "")
+
+	hasWalmart, detail := HasWalmartCredentials()
+	assert.False(t, hasWalmart)
+	assert.Contains(t, detail, "cookies.json not found")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".walmart-api"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".walmart-api", "cookies.json"), []byte(`[]`), 0o600))
+	hasWalmart, _ = HasWalmartCredentials()
+	assert.True(t, hasWalmart)
+
+	hasCostco, detail := HasCostcoCredentials(&config.Config{})
+	assert.False(t, hasCostco)
+	assert.Contains(t, detail, "not found")
+
+	cfgWithCostco := &config.Config{}
+	cfgWithCostco.Providers.Costco.Email = "member@example.com"
+	hasCostco, _ = HasCostcoCredentials(cfgWithCostco)
+	assert.True(t, hasCostco)
+
+	hasAmazon, detail := HasAmazonCredentials(&config.Config{}, "wife")
+	assert.False(t, hasAmazon)
+	assert.Contains(t, detail, "cookies-wife.json not found")
+
+	require.NoError(t, os.MkdirAll(filepath.Join(home, ".amazon-go"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".amazon-go", "cookies-wife.json"), []byte(`[{"name":"x"}]`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(home, ".amazon-go", "cookies-wife.bak.json"), []byte(`[{"name":"x"}]`), 0o600))
+	hasAmazon, _ = HasAmazonCredentials(&config.Config{}, "wife")
+	assert.True(t, hasAmazon)
+
+	// Backup file with dot must be ignored by ListAmazonAccounts, and path traversal rejected
+	listed, err := ListAmazonAccounts(&config.Config{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"wife"}, listed)
+
+	_, err = ResolveAmazonCookiePath(&config.Config{}, "../traversal")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid Amazon account name")
+
+	// NewAmazonProviderExact keeps "" distinct from AccountName and ignores CookieFile when account != ""
+	cfgWithEnv := &config.Config{}
+	cfgWithEnv.Providers.Amazon.AccountName = "wife"
+	cfgWithEnv.Providers.Amazon.CookieFile = "/tmp/custom.json"
+	exactDefault, err := NewAmazonProviderExact(cfgWithEnv, nil, "")
+	require.NoError(t, err)
+	assert.NotNil(t, exactDefault)
+	exactNamed, err := NewAmazonProviderExact(cfgWithEnv, nil, "personal")
+	require.NoError(t, err)
+	assert.NotNil(t, exactNamed)
+}

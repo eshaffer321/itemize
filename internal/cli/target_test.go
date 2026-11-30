@@ -63,3 +63,45 @@ func TestNewTargetProvider(t *testing.T) {
 	require.NoError(t, err, "a token good for the run is used without contacting Target")
 	assert.Equal(t, "target", provider.Name())
 }
+
+func TestListTargetAccountsAndOpenTargetSession(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("ITEMIZE_TARGET_DIR", dir)
+
+	accounts, err := ListTargetAccounts()
+	require.NoError(t, err)
+	assert.Empty(t, accounts)
+
+	hasCreds, detail := HasTargetCredentials("default")
+	assert.False(t, hasCreds)
+	assert.Contains(t, detail, "session-default.json not found")
+
+	exp := time.Now().Add(-5 * time.Minute) // expired token must NOT sleep or call network in OpenTargetSession
+	for _, name := range []string{"wife", "default"} {
+		sess := &targetgo.Session{Cookie: "accessToken=" + cliTestJWT("1000", exp) + "; refreshToken=TGT.old"}
+		require.NoError(t, targetgo.SaveSession(filepath.Join(dir, "session-"+name+".json"), sess))
+	}
+
+	accounts, err = ListTargetAccounts()
+	require.NoError(t, err)
+	assert.Equal(t, []string{"default", "wife"}, accounts)
+
+	hasCreds, _ = HasTargetCredentials("default")
+	assert.True(t, hasCreds)
+
+	client, displayPath, err := OpenTargetSession("default", nil)
+	require.NoError(t, err)
+	assert.NotNil(t, client)
+	assert.Contains(t, displayPath, "session-default.json")
+	gotExp, ok := client.Session().AccessTokenExpiry()
+	assert.True(t, ok)
+	assert.WithinDuration(t, exp, gotExp, time.Second)
+}
+
+func TestResolveTargetAccount(t *testing.T) {
+	cfg := &config.Config{}
+	assert.Equal(t, "default", ResolveTargetAccount(cfg, ""))
+	cfg.Providers.Target.AccountName = "partner"
+	assert.Equal(t, "partner", ResolveTargetAccount(cfg, ""))
+	assert.Equal(t, "override", ResolveTargetAccount(cfg, "override"))
+}

@@ -1,0 +1,200 @@
+package targets
+
+import (
+	"testing"
+
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func boolPtr(v bool) *bool { return &v }
+func intPtr(v int) *int    { return &v }
+
+func TestParseFilter_Validation(t *testing.T) {
+	t.Run("rejects unknown provider", func(t *testing.T) {
+		_, err := ParseFilter("costc", "", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `unknown target "costc"`)
+		assert.Contains(t, err.Error(), "costco, walmart, amazon, target")
+	})
+
+	t.Run("rejects core name when allowCore is false", func(t *testing.T) {
+		_, err := ParseFilter("monarch", "", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `unknown target "monarch"`)
+	})
+
+	t.Run("accepts core name when allowCore is true", func(t *testing.T) {
+		f, err := ParseFilter("monarch,costco,amazon:wife", "walmart", true)
+		require.NoError(t, err)
+		assert.True(t, f.IncludesCore(CoreMonarch))
+		assert.False(t, f.IncludesCore(CoreStorage))
+		assert.False(t, f.IncludesCore(CoreCategorizer))
+		assert.True(t, f.IncludesAnyProvider())
+	})
+
+	t.Run("rejects account on single-account provider or core check", func(t *testing.T) {
+		_, err := ParseFilter("costco:main", "", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not support named accounts")
+
+		_, err = ParseFilter("monarch:main", "", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not accept an account")
+
+		_, err = ParseFilter("amazon:", "", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be empty")
+
+		_, err = ParseFilter("amazon:../bad", "", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid account name")
+	})
+}
+
+func TestResolve_ZeroConfigDiscoveryAndSkips(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Providers.Costco.LookbackDays = 7
+	cfg.Providers.Amazon.LookbackDays = 21
+	cfg.Providers.Walmart.Enabled = boolPtr(false)
+
+	disc := Discovery{
+		HasCostco:      true,
+		HasWalmart:     false,
+		WalmartDetail:  "~/.walmart-api/cookies.json not found",
+		AmazonAccounts: []string{"personal", "wife"},
+		TargetAccounts: nil,
+	}
+
+	runnable, skipped, err := Resolve(cfg, disc, Filter{}, nil, nil)
+	require.NoError(t, err)
+
+	require.Len(t, runnable, 3)
+	assert.Equal(t, "Costco", runnable[0].DisplayName)
+	assert.Equal(t, 7, runnable[0].LookbackDays)
+	assert.True(t, runnable[0].Configured)
+
+	assert.Equal(t, "Amazon (personal)", runnable[1].DisplayName)
+	assert.Equal(t, "personal", runnable[1].Account)
+	assert.Equal(t, 21, runnable[1].LookbackDays)
+
+	assert.Equal(t, "Amazon (wife)", runnable[2].DisplayName)
+	assert.Equal(t, "wife", runnable[2].Account)
+
+	require.Len(t, skipped, 2)
+	assert.Equal(t, ProviderWalmart, skipped[0].Provider)
+	assert.Equal(t, SkipDisabled, skipped[0].Reason)
+	assert.Equal(t, ProviderTarget, skipped[1].Provider)
+	assert.Equal(t, SkipNotConfigured, skipped[1].Reason)
+}
+
+func TestResolve_ExplicitTargetsAndConfigPrecedence(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Providers.Amazon.Accounts = []string{"personal", "missing-acct"}
+	cfg.Providers.Amazon.AccountName = "ignored-when-accounts-set"
+
+	disc := Discovery{
+		HasCostco:      false,
+		AmazonAccounts: []string{"personal"},
+		TargetAccounts: []string{"default"},
+	}
+
+	// Config Accounts list is explicit: missing-acct stays in runnable with Configured=false
+	runnable, skipped, err := Resolve(cfg, disc, Filter{}, intPtr(30), intPtr(5))
+	require.NoError(t, err)
+
+	require.Len(t, runnable, 3)
+	assert.Equal(t, "Amazon (personal)", runnable[0].DisplayName)
+	assert.True(t, runnable[0].Configured)
+	assert.True(t, runnable[0].Explicit)
+	assert.Equal(t, 30, runnable[0].LookbackDays)
+	assert.Equal(t, 5, runnable[0].MaxOrders)
+
+	assert.Equal(t, "Amazon (missing-acct)", runnable[1].DisplayName)
+	assert.False(t, runnable[1].Configured)
+	assert.True(t, runnable[1].Explicit)
+	assert.Contains(t, runnable[1].UnconfiguredDetail, "cookies-missing-acct.json not found")
+
+	assert.Equal(t, "Target (default)", runnable[2].DisplayName)
+	assert.True(t, runnable[2].Configured)
+
+	// Costco and Walmart were unconfigured and not explicit -> skipped
+	require.Len(t, skipped, 2)
+	assert.Equal(t, ProviderCostco, skipped[0].Provider)
+	assert.Equal(t, SkipNotConfigured, skipped[0].Reason)
+}
+
+func TestResolve_IncludeAndExcludeFilters(t *testing.T) {
+	cfg := &config.Config{}
+	disc := Discovery{
+		HasCostco:      false,
+		AmazonAccounts: []string{"", "personal", "wife"},
+		TargetAccounts: []string{"default"},
+	}
+
+	// Explicit -providers costco,amazon:default,amazon:wife with -exclude amazon:wife
+	filter, err := ParseFilter("costco,amazon:default,amazon:wife", "amazon:wife", false)
+	require.NoError(t, err)
+
+	runnable, _, err := Resolve(cfg, disc, filter, nil, nil)
+	require.NoError(t, err)
+
+	require.Len(t, runnable, 2)
+	// Explicit costco without credentials stays in runnable (Explicit=true, Configured=false) so caller surfaces error!
+	assert.Equal(t, ProviderCostco, runnable[0].Provider)
+	assert.True(t, runnable[0].Explicit)
+	assert.False(t, runnable[0].Configured)
+
+	// amazon:default maps to "" when default cookies.json exists on disk
+	assert.Equal(t, ProviderAmazon, runnable[1].Provider)
+	assert.Equal(t, "", runnable[1].Account)
+	assert.Equal(t, "Amazon (default)", runnable[1].DisplayName)
+	assert.True(t, runnable[1].Configured)
+}
+
+func TestFixCommand(t *testing.T) {
+	assert.Equal(t, "itemize amazon setup -account wife", FixCommand("amazon", "wife", ""))
+	assert.Contains(t, FixCommand("amazon", "", ""), "itemize amazon setup -account <name>")
+	assert.Contains(t, FixCommand("amazon", "", ""), "cookies.json")
+	assert.Equal(t, `itemize amazon setup -account default -cookie-file "/tmp/amz.json"`, FixCommand("amazon", "", "/tmp/amz.json"))
+	assert.Equal(t, "itemize target set-session -account default", FixCommand("target", "", ""))
+	assert.Equal(t, "itemize target set-session -account partner", FixCommand("target", "partner", ""))
+	assert.Contains(t, FixCommand("costco", "", ""), "tokens.json")
+	assert.Contains(t, FixCommand("walmart", "", ""), "cookies.json")
+}
+
+func TestResolve_CookieFileAndAccountNameAndDisplayAccount(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Providers.Amazon.CookieFile = "/tmp/custom-cookies.json"
+	cfg.Providers.Target.AccountName = "partner"
+
+	disc := Discovery{
+		HasWalmart: true,
+		AmazonAccountHas: func(account string) (bool, string) {
+			return account == "", ""
+		},
+		TargetAccountHas: func(account string) (bool, string) {
+			return account == "partner", ""
+		},
+	}
+
+	runnable, skipped, err := Resolve(cfg, disc, Filter{}, nil, nil)
+	require.NoError(t, err)
+	require.Len(t, runnable, 3)
+	assert.Equal(t, "Walmart", runnable[0].DisplayName)
+	assert.Equal(t, "", runnable[0].DisplayAccount())
+	assert.Equal(t, "Amazon (default)", runnable[1].DisplayName)
+	assert.Equal(t, "default", runnable[1].DisplayAccount())
+	assert.Equal(t, "Target (partner)", runnable[2].DisplayName)
+	assert.Equal(t, "partner", runnable[2].DisplayAccount())
+	require.Len(t, skipped, 1)
+	assert.Equal(t, ProviderCostco, skipped[0].Provider)
+
+	// Invalid account name in config.yaml returns error
+	badCfg := &config.Config{}
+	badCfg.Providers.Amazon.Accounts = []string{"wife.bak"}
+	_, _, err = Resolve(badCfg, Discovery{}, Filter{}, nil, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid amazon account name")
+}

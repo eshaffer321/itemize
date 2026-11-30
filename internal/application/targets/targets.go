@@ -1,0 +1,726 @@
+// Package targets resolves configured, discovered, and CLI-filtered sync/doctor
+// provider targets in deterministic order without performing I/O.
+package targets
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+)
+
+var validAccountNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+
+// IsValidAccountName reports whether account is empty or consists solely of
+// ASCII letters, digits, dashes, and underscores (safe for single-segment filenames).
+func IsValidAccountName(account string) bool {
+	if account == "" {
+		return true
+	}
+	return validAccountNamePattern.MatchString(account)
+}
+
+const (
+	ProviderCostco  = "costco"
+	ProviderWalmart = "walmart"
+	ProviderAmazon  = "amazon"
+	ProviderTarget  = "target"
+
+	CoreStorage     = "storage"
+	CoreMonarch     = "monarch"
+	CoreCategorizer = "categorizer"
+
+	DefaultLookbackDays = 14
+)
+
+// AllProviders defines the deterministic execution and display order for providers.
+var AllProviders = []string{
+	ProviderCostco,
+	ProviderWalmart,
+	ProviderAmazon,
+	ProviderTarget,
+}
+
+// AllCoreChecks defines the deterministic display order for core doctor checks.
+var AllCoreChecks = []string{
+	CoreStorage,
+	CoreMonarch,
+	CoreCategorizer,
+}
+
+// SkipReason explains why a provider or account was skipped.
+type SkipReason string
+
+const (
+	SkipDisabled      SkipReason = "disabled in config"
+	SkipNotConfigured SkipReason = "not configured"
+	SkipExcluded      SkipReason = "excluded"
+)
+
+// Spec is a parsed filter entry from -providers or -exclude (e.g., "amazon" or "amazon:wife").
+type Spec struct {
+	Name       string
+	Account    string
+	HasAccount bool
+}
+
+// Filter controls inclusion and exclusion of core checks and provider/account targets.
+type Filter struct {
+	Include []Spec
+	Exclude []Spec
+}
+
+// IncludesCore reports whether a core check ("storage", "monarch", "categorizer")
+// should run under this filter.
+func (f Filter) IncludesCore(name string) bool {
+	key := strings.ToLower(strings.TrimSpace(name))
+	for _, ex := range f.Exclude {
+		if ex.Name == key && !ex.HasAccount {
+			return false
+		}
+	}
+	if len(f.Include) == 0 {
+		return true
+	}
+	for _, in := range f.Include {
+		if in.Name == key && !in.HasAccount {
+			return true
+		}
+	}
+	return false
+}
+
+// HasProviderFilters reports whether any retail provider targets remain runnable
+// or whether -providers selected exclusively core checks.
+func (f Filter) IncludesAnyProvider() bool {
+	if len(f.Include) == 0 {
+		return true
+	}
+	for _, in := range f.Include {
+		if isProvider(in.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// Discovery captures credential presence and saved multi-account names discovered
+// on disk prior to pure target resolution.
+type Discovery struct {
+	HasCostco        bool
+	CostcoDetail     string
+	HasWalmart       bool
+	WalmartDetail    string
+	AmazonAccounts   []string
+	AmazonAccountHas func(account string) (bool, string)
+	TargetAccounts   []string
+	TargetAccountHas func(account string) (bool, string)
+}
+
+// Target represents one concrete provider (and optional account) to check or sync.
+type Target struct {
+	Provider           string
+	Account            string
+	DisplayName        string
+	LookbackDays       int
+	MaxOrders          int
+	Explicit           bool
+	Configured         bool
+	UnconfiguredDetail string
+}
+
+// DisplayAccount returns the human-facing account label ("default" when Amazon's
+// unnamed default cookie file is used, "" for single-account providers).
+func (t Target) DisplayAccount() string {
+	switch t.Provider {
+	case ProviderAmazon:
+		if t.Account == "" {
+			return "default"
+		}
+		return t.Account
+	case ProviderTarget:
+		if t.Account == "" {
+			return "default"
+		}
+		return t.Account
+	default:
+		return ""
+	}
+}
+
+// SkippedTarget represents a provider or account omitted from execution.
+type SkippedTarget struct {
+	Provider    string
+	Account     string
+	DisplayName string
+	Reason      SkipReason
+	Detail      string
+}
+
+// ParseSpecs parses a comma-separated list of target specs (such as "costco,amazon:wife").
+// When allowCore is true, core doctor names ("storage", "monarch", "categorizer") are accepted.
+func ParseSpecs(csv string, allowCore bool) ([]Spec, error) {
+	if strings.TrimSpace(csv) == "" {
+		return nil, nil
+	}
+	rawParts := strings.Split(csv, ",")
+	specs := make([]Spec, 0, len(rawParts))
+	for _, raw := range rawParts {
+		token := strings.TrimSpace(raw)
+		if token == "" {
+			continue
+		}
+		namePart := token
+		accountPart := ""
+		hasAccount := false
+		if idx := strings.IndexByte(token, ':'); idx >= 0 {
+			namePart = strings.TrimSpace(token[:idx])
+			accountPart = strings.TrimSpace(token[idx+1:])
+			hasAccount = true
+			if accountPart == "" {
+				return nil, fmt.Errorf("invalid target %q: account name after ':' cannot be empty", token)
+			}
+		}
+
+		name := strings.ToLower(namePart)
+		if allowCore && isCore(name) {
+			if hasAccount {
+				return nil, fmt.Errorf("core check %q does not accept an account (%q)", name, token)
+			}
+			specs = append(specs, Spec{Name: name})
+			continue
+		}
+		if !isProvider(name) {
+			valid := strings.Join(AllProviders, ", ")
+			if allowCore {
+				valid = strings.Join(append(append([]string(nil), AllCoreChecks...), AllProviders...), ", ")
+			}
+			return nil, fmt.Errorf("unknown target %q (valid: %s)", namePart, valid)
+		}
+		if hasAccount && name != ProviderAmazon && name != ProviderTarget {
+			return nil, fmt.Errorf("provider %q does not support named accounts (%q)", name, token)
+		}
+		if hasAccount && !IsValidAccountName(accountPart) {
+			return nil, fmt.Errorf("invalid account name %q in %q: use only letters, numbers, dashes, and underscores", accountPart, token)
+		}
+		specs = append(specs, Spec{
+			Name:       name,
+			Account:    accountPart,
+			HasAccount: hasAccount,
+		})
+	}
+	return specs, nil
+}
+
+// ParseFilter parses both -providers and -exclude CSV strings into a validated Filter.
+func ParseFilter(includeCSV, excludeCSV string, allowCore bool) (Filter, error) {
+	inc, err := ParseSpecs(includeCSV, allowCore)
+	if err != nil {
+		return Filter{}, err
+	}
+	exc, err := ParseSpecs(excludeCSV, allowCore)
+	if err != nil {
+		return Filter{}, err
+	}
+	return Filter{Include: inc, Exclude: exc}, nil
+}
+
+// Resolve computes the ordered list of runnable and skipped provider targets.
+func Resolve(
+	cfg *config.Config,
+	disc Discovery,
+	filter Filter,
+	daysOverride *int,
+	maxOverride *int,
+) ([]Target, []SkippedTarget, error) {
+	if cfg == nil {
+		cfg = config.LoadFromEnv()
+	}
+
+	var runnable []Target
+	var skipped []SkippedTarget
+
+	for _, provider := range AllProviders {
+		included, explicitProvider, explicitAccounts := filter.providerInclusion(provider)
+		if !included {
+			continue
+		}
+		if filter.excludesWholeProvider(provider) {
+			if len(filter.Include) == 0 {
+				skipped = append(skipped, SkippedTarget{
+					Provider:    provider,
+					DisplayName: ProviderTitle(provider),
+					Reason:      SkipExcluded,
+				})
+			}
+			continue
+		}
+
+		enabled := isProviderEnabled(cfg, provider)
+		if !enabled && !explicitProvider {
+			skipped = append(skipped, SkippedTarget{
+				Provider:    provider,
+				DisplayName: ProviderTitle(provider),
+				Reason:      SkipDisabled,
+			})
+			continue
+		}
+
+		lookbackDays, maxOrders := resolveLimits(cfg, provider, daysOverride, maxOverride)
+
+		switch provider {
+		case ProviderCostco:
+			detail := defaultDetail(disc.CostcoDetail, "~/.costco/tokens.json not found")
+			if !disc.HasCostco && !explicitProvider {
+				skipped = append(skipped, SkippedTarget{
+					Provider:    provider,
+					DisplayName: ProviderTitle(provider),
+					Reason:      SkipNotConfigured,
+					Detail:      detail,
+				})
+				continue
+			}
+			runnable = append(runnable, Target{
+				Provider:           provider,
+				DisplayName:        ProviderTitle(provider),
+				LookbackDays:       lookbackDays,
+				MaxOrders:          maxOrders,
+				Explicit:           explicitProvider,
+				Configured:         disc.HasCostco,
+				UnconfiguredDetail: detailIfFalse(disc.HasCostco, detail),
+			})
+
+		case ProviderWalmart:
+			detail := defaultDetail(disc.WalmartDetail, "~/.walmart-api/cookies.json not found")
+			if !disc.HasWalmart && !explicitProvider {
+				skipped = append(skipped, SkippedTarget{
+					Provider:    provider,
+					DisplayName: ProviderTitle(provider),
+					Reason:      SkipNotConfigured,
+					Detail:      detail,
+				})
+				continue
+			}
+			runnable = append(runnable, Target{
+				Provider:           provider,
+				DisplayName:        ProviderTitle(provider),
+				LookbackDays:       lookbackDays,
+				MaxOrders:          maxOrders,
+				Explicit:           explicitProvider,
+				Configured:         disc.HasWalmart,
+				UnconfiguredDetail: detailIfFalse(disc.HasWalmart, detail),
+			})
+
+		case ProviderAmazon:
+			accounts, accountsExplicit, err := resolveAmazonAccounts(cfg, disc, explicitProvider, explicitAccounts)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(accounts) == 0 {
+				skipped = append(skipped, SkippedTarget{
+					Provider:    provider,
+					DisplayName: ProviderTitle(provider),
+					Reason:      SkipNotConfigured,
+					Detail:      "no saved Amazon accounts in ~/.amazon-go",
+				})
+				continue
+			}
+			for _, acct := range accounts {
+				if filter.excludesAccount(provider, acct) {
+					if len(filter.Include) == 0 {
+						skipped = append(skipped, SkippedTarget{
+							Provider:    provider,
+							Account:     acct,
+							DisplayName: FormatDisplayName(provider, acct),
+							Reason:      SkipExcluded,
+						})
+					}
+					continue
+				}
+				hasCreds, detail := checkAmazonAccount(disc, acct)
+				runnable = append(runnable, Target{
+					Provider:           provider,
+					Account:            acct,
+					DisplayName:        FormatDisplayName(provider, acct),
+					LookbackDays:       lookbackDays,
+					MaxOrders:          maxOrders,
+					Explicit:           accountsExplicit,
+					Configured:         hasCreds,
+					UnconfiguredDetail: detailIfFalse(hasCreds, detail),
+				})
+			}
+
+		case ProviderTarget:
+			accounts, accountsExplicit, err := resolveTargetAccounts(cfg, disc, explicitProvider, explicitAccounts)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(accounts) == 0 {
+				skipped = append(skipped, SkippedTarget{
+					Provider:    provider,
+					DisplayName: ProviderTitle(provider),
+					Reason:      SkipNotConfigured,
+					Detail:      "no saved Target sessions in ~/.itemize/target",
+				})
+				continue
+			}
+			for _, acct := range accounts {
+				if filter.excludesAccount(provider, acct) {
+					if len(filter.Include) == 0 {
+						skipped = append(skipped, SkippedTarget{
+							Provider:    provider,
+							Account:     acct,
+							DisplayName: FormatDisplayName(provider, acct),
+							Reason:      SkipExcluded,
+						})
+					}
+					continue
+				}
+				hasCreds, detail := checkTargetAccount(disc, acct)
+				runnable = append(runnable, Target{
+					Provider:           provider,
+					Account:            acct,
+					DisplayName:        FormatDisplayName(provider, acct),
+					LookbackDays:       lookbackDays,
+					MaxOrders:          maxOrders,
+					Explicit:           accountsExplicit,
+					Configured:         hasCreds,
+					UnconfiguredDetail: detailIfFalse(hasCreds, detail),
+				})
+			}
+		}
+	}
+
+	return runnable, skipped, nil
+}
+
+func normalizeAmazonAccountAlias(acct string, disc Discovery) string {
+	if acct == "default" && !containsString(disc.AmazonAccounts, "default") && containsString(disc.AmazonAccounts, "") {
+		return ""
+	}
+	return acct
+}
+
+func validateConfiguredAccounts(provider string, accounts []string) error {
+	for _, acct := range accounts {
+		if !IsValidAccountName(acct) {
+			return fmt.Errorf("invalid %s account name %q in config: use only letters, numbers, dashes, and underscores", provider, acct)
+		}
+	}
+	return nil
+}
+
+func resolveAmazonAccounts(cfg *config.Config, disc Discovery, explicitProvider bool, explicitAccounts []string) ([]string, bool, error) {
+	if len(explicitAccounts) > 0 {
+		resolved := make([]string, 0, len(explicitAccounts))
+		for _, acct := range explicitAccounts {
+			resolved = appendUnique(resolved, normalizeAmazonAccountAlias(acct, disc))
+		}
+		return resolved, true, nil
+	}
+
+	if cfgAccounts := cleanNonEmptyList(cfg.Providers.Amazon.Accounts); len(cfgAccounts) > 0 {
+		if err := validateConfiguredAccounts(ProviderAmazon, cfgAccounts); err != nil {
+			return nil, false, err
+		}
+		resolved := make([]string, 0, len(cfgAccounts))
+		for _, acct := range cfgAccounts {
+			resolved = appendUnique(resolved, normalizeAmazonAccountAlias(acct, disc))
+		}
+		return resolved, true, nil
+	}
+	if acct := strings.TrimSpace(cfg.Providers.Amazon.AccountName); acct != "" {
+		if err := validateConfiguredAccounts(ProviderAmazon, []string{acct}); err != nil {
+			return nil, false, err
+		}
+		return []string{normalizeAmazonAccountAlias(acct, disc)}, true, nil
+	}
+	if cookieFile := strings.TrimSpace(cfg.Providers.Amazon.CookieFile); cookieFile != "" {
+		return []string{""}, true, nil
+	}
+	if len(disc.AmazonAccounts) > 0 {
+		return dedupeStrings(disc.AmazonAccounts), explicitProvider, nil
+	}
+	if explicitProvider {
+		return []string{""}, true, nil
+	}
+	return nil, false, nil
+}
+
+func resolveTargetAccounts(cfg *config.Config, disc Discovery, explicitProvider bool, explicitAccounts []string) ([]string, bool, error) {
+	if len(explicitAccounts) > 0 {
+		return dedupeStrings(explicitAccounts), true, nil
+	}
+	if cfgAccounts := cleanNonEmptyList(cfg.Providers.Target.Accounts); len(cfgAccounts) > 0 {
+		if err := validateConfiguredAccounts(ProviderTarget, cfgAccounts); err != nil {
+			return nil, false, err
+		}
+		return cfgAccounts, true, nil
+	}
+	if acct := strings.TrimSpace(cfg.Providers.Target.AccountName); acct != "" {
+		if err := validateConfiguredAccounts(ProviderTarget, []string{acct}); err != nil {
+			return nil, false, err
+		}
+		return []string{acct}, true, nil
+	}
+	if len(disc.TargetAccounts) > 0 {
+		return dedupeStrings(disc.TargetAccounts), explicitProvider, nil
+	}
+	if explicitProvider {
+		return []string{"default"}, true, nil
+	}
+	return nil, false, nil
+}
+
+func checkAmazonAccount(disc Discovery, account string) (bool, string) {
+	if disc.AmazonAccountHas != nil {
+		return disc.AmazonAccountHas(account)
+	}
+	if containsString(disc.AmazonAccounts, account) {
+		return true, ""
+	}
+	if account == "" {
+		return false, "~/.amazon-go/cookies.json not found"
+	}
+	return false, fmt.Sprintf("~/.amazon-go/cookies-%s.json not found", account)
+}
+
+func checkTargetAccount(disc Discovery, account string) (bool, string) {
+	if disc.TargetAccountHas != nil {
+		return disc.TargetAccountHas(account)
+	}
+	if containsString(disc.TargetAccounts, account) {
+		return true, ""
+	}
+	acct := account
+	if acct == "" {
+		acct = "default"
+	}
+	return false, fmt.Sprintf("~/.itemize/target/session-%s.json not found", acct)
+}
+
+func (f Filter) providerInclusion(provider string) (included bool, explicitProvider bool, explicitAccounts []string) {
+	if len(f.Include) == 0 {
+		return true, false, nil
+	}
+	wholeProvider := false
+	for _, in := range f.Include {
+		if in.Name != provider {
+			continue
+		}
+		included = true
+		explicitProvider = true
+		if in.HasAccount {
+			explicitAccounts = appendUnique(explicitAccounts, in.Account)
+		} else {
+			wholeProvider = true
+		}
+	}
+	if wholeProvider {
+		// e.g. `-providers amazon,amazon:wife` includes all discovered/configured Amazon accounts.
+		explicitAccounts = nil
+	}
+	return included, explicitProvider, explicitAccounts
+}
+
+func (f Filter) excludesWholeProvider(provider string) bool {
+	for _, ex := range f.Exclude {
+		if ex.Name == provider && !ex.HasAccount {
+			return true
+		}
+	}
+	return false
+}
+
+func (f Filter) excludesAccount(provider, account string) bool {
+	for _, ex := range f.Exclude {
+		if ex.Name != provider {
+			continue
+		}
+		if !ex.HasAccount {
+			return true
+		}
+		if ex.Account == account || (provider == ProviderAmazon && account == "" && ex.Account == "default") {
+			return true
+		}
+	}
+	return false
+}
+
+func isProviderEnabled(cfg *config.Config, provider string) bool {
+	switch provider {
+	case ProviderCostco:
+		return cfg.Providers.Costco.IsEnabled()
+	case ProviderWalmart:
+		return cfg.Providers.Walmart.IsEnabled()
+	case ProviderAmazon:
+		return cfg.Providers.Amazon.IsEnabled()
+	case ProviderTarget:
+		return cfg.Providers.Target.IsEnabled()
+	default:
+		return false
+	}
+}
+
+func resolveLimits(cfg *config.Config, provider string, daysOverride, maxOverride *int) (int, int) {
+	var days, maxOrders int
+	switch provider {
+	case ProviderCostco:
+		days = cfg.Providers.Costco.LookbackDays
+		maxOrders = cfg.Providers.Costco.MaxOrders
+	case ProviderWalmart:
+		days = cfg.Providers.Walmart.LookbackDays
+		maxOrders = cfg.Providers.Walmart.MaxOrders
+	case ProviderAmazon:
+		days = cfg.Providers.Amazon.LookbackDays
+		maxOrders = cfg.Providers.Amazon.MaxOrders
+	case ProviderTarget:
+		days = cfg.Providers.Target.LookbackDays
+		maxOrders = cfg.Providers.Target.MaxOrders
+	}
+	if days <= 0 {
+		days = DefaultLookbackDays
+	}
+	if daysOverride != nil {
+		days = *daysOverride
+	}
+	if maxOverride != nil {
+		maxOrders = *maxOverride
+	}
+	return days, maxOrders
+}
+
+// ProviderTitle returns the capitalized display name of a provider.
+func ProviderTitle(provider string) string {
+	switch strings.ToLower(provider) {
+	case ProviderCostco:
+		return "Costco"
+	case ProviderWalmart:
+		return "Walmart"
+	case ProviderAmazon:
+		return "Amazon"
+	case ProviderTarget:
+		return "Target"
+	default:
+		return provider
+	}
+}
+
+// FormatDisplayName formats a provider + optional account for human tables and headers
+// (e.g., "Costco", "Amazon (personal)", "Target (default)").
+func FormatDisplayName(provider, account string) string {
+	title := ProviderTitle(provider)
+	switch provider {
+	case ProviderAmazon:
+		acct := account
+		if acct == "" {
+			acct = "default"
+		}
+		return fmt.Sprintf("%s (%s)", title, acct)
+	case ProviderTarget:
+		acct := account
+		if acct == "" {
+			acct = "default"
+		}
+		return fmt.Sprintf("%s (%s)", title, acct)
+	default:
+		return title
+	}
+}
+
+// FixCommand returns an actionable CLI command or instruction to fix auth/setup
+// for a given provider and account.
+func FixCommand(provider, account, cookieFile string) string {
+	switch strings.ToLower(provider) {
+	case ProviderAmazon:
+		if cookieFile != "" && account == "" {
+			return fmt.Sprintf("itemize amazon setup -account default -cookie-file %q", cookieFile)
+		}
+		if account != "" {
+			return fmt.Sprintf("itemize amazon setup -account %s", account)
+		}
+		return "itemize amazon setup -account <name> (or remove stale ~/.amazon-go/cookies.json)"
+	case ProviderTarget:
+		acct := account
+		if acct == "" {
+			acct = "default"
+		}
+		return fmt.Sprintf("itemize target set-session -account %s", acct)
+	case ProviderCostco:
+		return "save Costco tokens in ~/.costco/tokens.json (via costco-go)"
+	case ProviderWalmart:
+		return "save Walmart browser cookies to ~/.walmart-api/cookies.json"
+	default:
+		return ""
+	}
+}
+
+func isProvider(name string) bool {
+	for _, p := range AllProviders {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isCore(name string) bool {
+	for _, c := range AllCoreChecks {
+		if c == name {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanNonEmptyList(items []string) []string {
+	var out []string
+	for _, item := range items {
+		trimmed := strings.TrimSpace(item)
+		if trimmed != "" {
+			out = appendUnique(out, trimmed)
+		}
+	}
+	return out
+}
+
+func dedupeStrings(items []string) []string {
+	var out []string
+	for _, item := range items {
+		out = appendUnique(out, item)
+	}
+	return out
+}
+
+func appendUnique(slice []string, val string) []string {
+	for _, existing := range slice {
+		if existing == val {
+			return slice
+		}
+	}
+	return append(slice, val)
+}
+
+func containsString(slice []string, val string) bool {
+	for _, existing := range slice {
+		if existing == val {
+			return true
+		}
+	}
+	return false
+}
+
+func defaultDetail(detail, fallback string) string {
+	if strings.TrimSpace(detail) != "" {
+		return detail
+	}
+	return fallback
+}
+
+func detailIfFalse(ok bool, detail string) string {
+	if ok {
+		return ""
+	}
+	return detail
+}

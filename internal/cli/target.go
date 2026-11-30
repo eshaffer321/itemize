@@ -8,18 +8,21 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	targetgo "github.com/daslicious/target-go"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/adapters/providers/target"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 )
 
-// TargetSessionPath returns where the Target session for account is saved:
-// <ITEMIZE_TARGET_DIR>/session-<account>.json, with ITEMIZE_TARGET_DIR defaulting to ~/.itemize/target.
-func TargetSessionPath(account string) (string, error) {
+// TargetSessionDir returns the directory where Target session files are stored,
+// honoring ITEMIZE_TARGET_DIR and defaulting to ~/.itemize/target.
+func TargetSessionDir() (string, error) {
 	dir := os.Getenv("ITEMIZE_TARGET_DIR")
 	if dir == "" {
 		home, err := os.UserHomeDir()
@@ -28,7 +31,89 @@ func TargetSessionPath(account string) (string, error) {
 		}
 		dir = filepath.Join(home, ".itemize", "target")
 	}
+	return dir, nil
+}
+
+// TargetSessionPath returns where the Target session for account is saved:
+// <ITEMIZE_TARGET_DIR>/session-<account>.json, with ITEMIZE_TARGET_DIR defaulting to ~/.itemize/target.
+func TargetSessionPath(account string) (string, error) {
+	dir, err := TargetSessionDir()
+	if err != nil {
+		return "", err
+	}
 	return targetgo.SessionPath(dir, account)
+}
+
+// ResolveTargetAccount resolves the Target account from CLI flag, config/env, or "default".
+func ResolveTargetAccount(cfg *config.Config, flagAccount string) string {
+	if strings.TrimSpace(flagAccount) != "" {
+		return strings.TrimSpace(flagAccount)
+	}
+	if cfg != nil && strings.TrimSpace(cfg.Providers.Target.AccountName) != "" {
+		return strings.TrimSpace(cfg.Providers.Target.AccountName)
+	}
+	return "default"
+}
+
+// ListTargetAccounts returns the sorted account names for saved Target sessions
+// (files named session-<account>.json under TargetSessionDir).
+func ListTargetAccounts() ([]string, error) {
+	dir, err := TargetSessionDir()
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read Target session directory: %w", err)
+	}
+
+	var accounts []string
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, "session-") && strings.HasSuffix(name, ".json") {
+			account := strings.TrimSuffix(strings.TrimPrefix(name, "session-"), ".json")
+			if account != "" && targets.IsValidAccountName(account) {
+				accounts = append(accounts, account)
+			}
+		}
+	}
+	sort.Strings(accounts)
+	return accounts, nil
+}
+
+// HasTargetCredentials reports whether the session file for account exists and is non-empty.
+func HasTargetCredentials(account string) (bool, string) {
+	path, err := TargetSessionPath(account)
+	if err != nil {
+		return false, err.Error()
+	}
+	return checkNonEmptyCredentialFile(path)
+}
+
+// OpenTargetSession opens a saved Target session without calling EnsureFresh so
+// diagnostics (itemize doctor) never block on Target's 15-minute expiry wait or
+// rotate refresh tokens.
+func OpenTargetSession(account string, base *slog.Logger) (*targetgo.Client, string, error) {
+	targetLogger := logging.WithSystem(base, "target")
+	path, err := TargetSessionPath(account)
+	if err != nil {
+		return nil, "", err
+	}
+	opts := []targetgo.ClientOption{targetgo.WithLogger(targetLogger)}
+	if dir := os.Getenv("ITEMIZE_TARGET_DUMP_DIR"); dir != "" {
+		opts = append(opts, targetgo.WithDumpDir(dir))
+	}
+	client, err := targetgo.Open(path, opts...)
+	if err != nil {
+		return nil, shortenHomePath(path), err
+	}
+	return client, shortenHomePath(path), nil
 }
 
 // targetRenewWindow: a token with less than this left is renewed before a run. Target only renews
@@ -45,7 +130,16 @@ func NewTargetProvider(cfg *config.Config, verbose bool, account string) (*targe
 }
 
 // NewTargetProviderWithLogger creates a Target provider deriving its logger from base.
-func NewTargetProviderWithLogger(_ *config.Config, base *slog.Logger, account string) (*target.Provider, error) {
+func NewTargetProviderWithLogger(cfg *config.Config, base *slog.Logger, account string) (*target.Provider, error) {
+	return NewTargetProviderWithContext(context.Background(), cfg, base, account)
+}
+
+// NewTargetProviderWithContext creates a Target provider using ctx for any expiry
+// wait / token renewal so cancellations abort immediately instead of blocking up to 15m.
+func NewTargetProviderWithContext(ctx context.Context, _ *config.Config, base *slog.Logger, account string) (*target.Provider, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Promote target-go's long-running expiry wait message so it remains visible
 	// even on a WARN-level CLI console and stays structured in serve JSON logs.
 	targetLogger := logging.PromoteMessageToWarn(
@@ -65,7 +159,7 @@ func NewTargetProviderWithLogger(_ *config.Config, base *slog.Logger, account st
 	if err != nil {
 		return nil, err
 	}
-	if _, err := client.EnsureFresh(context.Background(), targetRenewWindow); err != nil {
+	if _, err := client.EnsureFresh(ctx, targetRenewWindow); err != nil {
 		return nil, err
 	}
 	return target.NewProvider(client, targetLogger), nil

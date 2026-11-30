@@ -43,7 +43,7 @@ func TestFilterMonarchCategories(t *testing.T) {
 		},
 	}
 
-	got := filterMonarchCategories(categories, []string{"  [temp] amazon  "})
+	got := FilterMonarchCategories(categories, []string{"  [temp] amazon  "})
 
 	require.Len(t, got, 2)
 	assert.Equal(t, "cat_groc", got[0].ID)
