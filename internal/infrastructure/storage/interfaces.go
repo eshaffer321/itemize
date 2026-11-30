@@ -1,5 +1,7 @@
 package storage
 
+import "time"
+
 // Repository defines the complete storage interface.
 // This interface allows swapping implementations (SQLite, PostgreSQL, etc.)
 // and makes testing with mocks straightforward.
@@ -25,6 +27,10 @@ type OrderRepository interface {
 
 	// GetOrderTransactions retrieves Monarch transaction associations for an order.
 	GetOrderTransactions(orderID string) ([]OrderTransaction, error)
+
+	// ListRecentRecords returns successful, non-dry-run records processed since
+	// the given time (newest first), optionally filtered by provider.
+	ListRecentRecords(since time.Time, provider string) ([]ProcessingRecord, error)
 
 	// GetRecord retrieves a record by order ID
 	GetRecord(orderID string) (*ProcessingRecord, error)
@@ -157,6 +163,16 @@ type CategoryCacheRepository interface {
 
 	// UpsertCachedCategory inserts or updates a cached item-to-category mapping.
 	UpsertCachedCategory(entry *CategoryCacheEntry) error
+
+	// UpsertCachedCategoryPreserving upserts but never replaces an entry whose
+	// source outranks the new one (user > learned > llm). Reports if written.
+	UpsertCachedCategoryPreserving(entry *CategoryCacheEntry) (bool, error)
+
+	// DeleteCachedCategoryIfSource deletes an entry only when its source matches.
+	DeleteCachedCategoryIfSource(cacheKey, source string) (bool, error)
+
+	// PeekCachedCategory reads an entry without touching hit counters.
+	PeekCachedCategory(cacheKey string) (*CategoryCacheEntry, error)
 
 	// ListCachedCategories lists cached mappings matching an optional case-insensitive
 	// substring filter on item_name, cache_key, or category_name.

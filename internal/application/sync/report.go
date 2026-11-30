@@ -28,6 +28,7 @@ const (
 	OutcomePending          OrderOutcome = "pending"
 	OutcomeSkippedProcessed OrderOutcome = "skipped_processed"
 	OutcomeSkipped          OrderOutcome = "skipped"
+	OutcomeSkippedByUser    OrderOutcome = "skipped_by_user"
 	OutcomeError            OrderOutcome = "error"
 )
 
@@ -39,10 +40,11 @@ type FetchSummary struct {
 	EligibleCategories int
 }
 
-// SourceCounts tracks how many items were resolved by rules, cache, or LLM.
+// SourceCounts tracks how many items were resolved by rules, cache, user edit, or LLM.
 type SourceCounts struct {
 	Rules         int
 	Cache         int
+	User          int
 	LLM           int
 	LowConfidence int
 }
@@ -132,6 +134,9 @@ func buildOrderReportFromHandlerResult(
 	}
 	if res.Skipped {
 		switch res.SkipReason {
+		case handlers.SkipReasonUser, handlers.SkipReasonQuit:
+			report.Outcome = OutcomeSkippedByUser
+			report.Reason = res.SkipReason
 		case "payment pending":
 			report.Outcome = OutcomePending
 			report.Reason = res.SkipReason
@@ -356,6 +361,8 @@ func tallyReportSources(report OrderReport, counts *SourceCounts) {
 				counts.Rules++
 			case categorizer.SourceCache:
 				counts.Cache++
+			case categorizer.SourceUser:
+				counts.User++
 			case categorizer.SourceLLM:
 				counts.LLM++
 				if item.Confidence < LowConfidenceThreshold {

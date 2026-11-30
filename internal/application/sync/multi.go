@@ -49,6 +49,7 @@ type MultiRunResult struct {
 	TotalRefundSkipped   int
 	FailedTargets        int
 	Sources              SourceCounts
+	Quit                 bool
 }
 
 // HasTargetFailures reports whether any runnable target failed to initialize or execute.
@@ -138,7 +139,11 @@ func RunMulti(
 				multi.Sources.LLM += res.Sources.LLM
 				multi.Sources.Cache += res.Sources.Cache
 				multi.Sources.Rules += res.Sources.Rules
+				multi.Sources.User += res.Sources.User
 				multi.Sources.LowConfidence += res.Sources.LowConfidence
+				if res.Quit {
+					multi.Quit = true
+				}
 			}
 		}
 
@@ -147,6 +152,9 @@ func RunMulti(
 			opts.OnTargetDone(i, len(runnable), tr)
 		}
 
+		if multi.Quit {
+			break
+		}
 		if tr.Err != nil && opts.FailFast {
 			break
 		}

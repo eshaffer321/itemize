@@ -149,6 +149,8 @@ Override the model with `OPENAI_MODEL` or `ANTHROPIC_MODEL` per run.
 | `-verbose` | false | Show detailed logs |
 | `-force` | false | Reprocess already-processed orders |
 | `-no-cache` | false | Bypass persistent item categorization cache for this run |
+| `-interactive` | false | Review each categorization interactively (`[a]pprove / [e]dit / [s]kip / [q]uit`) |
+| `-review-low` | false | Like `-interactive`, but only prompt when an LLM item is below 0.75 confidence |
 | `-providers` | all | Filter targets on `itemize sync` / `itemize doctor` (e.g. `costco,amazon:wife`) |
 | `-exclude` | none | Skip targets on `itemize sync` / `itemize doctor` (e.g. `walmart,amazon:old`) |
 | `-fail-fast` | false | Stop `itemize sync` on the first target error |
@@ -176,6 +178,28 @@ Itemize persists LLM item→category decisions in `monarch_sync.db` so recurring
 ./itemize cache delete "dog food"    # remove matching cached items
 ./itemize cache clear                # wipe all cached items
 ```
+
+#### Interactive review during sync
+
+Pass `-interactive` (or `-review-low` to pause only on low-confidence LLM guesses) to inspect, edit, skip, or quit orders inline before Monarch is updated. Overrides can be saved to `monarch_sync.db` (`source = "user"`):
+
+```bash
+./itemize costco -interactive -days 7
+./itemize walmart -review-low -days 14
+./itemize amazon -dry-run -interactive   # preview & optionally save cache overrides without Monarch writes
+```
+
+#### Learning from your Monarch corrections
+
+If you recategorize an itemize-written transaction in Monarch, `itemize learn` saves the fix to the cache (source `learned`) so future orders of the same item use it. It needs only `MONARCH_COOKIE` (no LLM key).
+
+```bash
+./itemize learn -dry-run             # preview, writes nothing
+./itemize learn -days 14 -provider walmart
+./itemize learn -yes                 # apply without the y/N prompt (required when stdin is not a terminal)
+```
+
+Flags: `-days` (30), `-dry-run`, `-provider`, `-yes`, `-include-multi-item`. See [docs/categorization-feedback.md](docs/categorization-feedback.md).
 
 ## Provider Setup
 

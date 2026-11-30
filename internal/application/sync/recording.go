@@ -81,18 +81,50 @@ func attachItemCategorizations(
 	return stored
 }
 
-// convertSplits converts monarch splits to storage split details
-func convertSplits(splits []*monarch.TransactionSplit) []storage.SplitDetail {
+// convertSplitsWithDetails converts monarch splits to storage split details,
+// attaching category names and per-split items when handler provenance is available.
+func convertSplitsWithDetails(splits []*monarch.TransactionSplit, res *handlers.ProcessResult) []storage.SplitDetail {
 	if splits == nil {
 		return nil
 	}
 
+	itemsByCat := make(map[string][]storage.OrderItem)
+	nameByCat := make(map[string]string)
+	if res != nil {
+		for i, item := range res.CategorizedItems {
+			if i >= len(res.Categorizations) {
+				break
+			}
+			cat := res.Categorizations[i]
+			qty := float64(item.Quantity)
+			if qty <= 0 {
+				qty = 1
+			}
+			itemsByCat[cat.CategoryID] = append(itemsByCat[cat.CategoryID], storage.OrderItem{
+				Name:       item.Name,
+				Quantity:   qty,
+				UnitPrice:  item.Price / qty,
+				TotalPrice: item.Price,
+				Category:   item.RetailerCategory,
+			})
+			if cat.CategoryName != "" {
+				nameByCat[cat.CategoryID] = cat.CategoryName
+			}
+		}
+	}
+
 	result := make([]storage.SplitDetail, len(splits))
 	for i, split := range splits {
+		catName := nameByCat[split.CategoryID]
+		if catName == "" && split.Category != nil {
+			catName = split.Category.Name
+		}
 		result[i] = storage.SplitDetail{
-			CategoryID: split.CategoryID,
-			Amount:     split.Amount,
-			Notes:      split.Notes,
+			CategoryID:   split.CategoryID,
+			CategoryName: catName,
+			Amount:       split.Amount,
+			Items:        itemsByCat[split.CategoryID],
+			Notes:        split.Notes,
 		}
 	}
 	return result
@@ -169,6 +201,10 @@ func (o *Orchestrator) recordSuccessWithResult(
 	multiDeliveryInfo *storage.MultiDeliveryInfo,
 ) {
 	if o.storage != nil {
+		itemsToRecord := order.GetItems()
+		if result != nil && len(result.RecordedItems) > 0 {
+			itemsToRecord = result.RecordedItems
+		}
 		record := &storage.ProcessingRecord{
 			RunID:           o.runID,
 			OrderID:         order.GetID(),
@@ -178,14 +214,14 @@ func (o *Orchestrator) recordSuccessWithResult(
 			OrderSubtotal:   order.GetSubtotal(),
 			OrderTax:        order.GetTax(),
 			OrderTip:        order.GetTip(),
-			ItemCount:       len(order.GetItems()),
+			ItemCount:       len(itemsToRecord),
 			SplitCount:      len(splits),
 			ProcessedAt:     time.Now(),
 			Status:          "success",
 			MatchConfidence: confidence,
 			DryRun:          dryRun,
-			Items:           convertOrderItems(order.GetItems()),
-			Splits:          convertSplits(splits),
+			Items:           convertOrderItems(itemsToRecord),
+			Splits:          convertSplitsWithDetails(splits, result),
 		}
 
 		// Add transaction info if available
@@ -229,7 +265,9 @@ func (o *Orchestrator) recordSuccessWithResult(
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save success record", "order_id", order.GetID(), "error", err)
 		}
-		o.recordOrderTransactions(order, record, result)
+		if !dryRun {
+			o.recordOrderTransactions(order, record, result)
+		}
 	}
 }
 

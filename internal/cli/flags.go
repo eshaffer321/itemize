@@ -26,6 +26,8 @@ type SyncFlags struct {
 	Headless             bool
 	SkipAuthCheck        bool
 	ExtraArgs            []string
+	Interactive          bool
+	ReviewLow            bool
 }
 
 // ParseSyncFlags parses common sync flags from command line
@@ -36,6 +38,8 @@ func ParseSyncFlags(providerName string) SyncFlags {
 	flag.IntVar(&flags.MaxOrders, "max", 0, "Maximum orders to process (0 = all)")
 	flag.BoolVar(&flags.Force, "force", false, "Force reprocess already processed orders")
 	flag.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
+	flag.BoolVar(&flags.Interactive, "interactive", false, "Review each categorization before it is written (approve/edit/skip/quit)")
+	flag.BoolVar(&flags.ReviewLow, "review-low", false, "Like -interactive but only prompt for orders with a low-confidence LLM item")
 	flag.BoolVar(&flags.NoCache, "no-cache", false, "Bypass persistent item categorization cache for this run")
 	flag.StringVar(&flags.OrderID, "order-id", "", "Process only this specific order ID (limits blast radius)")
 	flag.StringVar(&flags.Account, "account", "", "Amazon cookie account name (overrides AMAZON_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
@@ -99,6 +103,8 @@ Sync options:
   -order-id string         Process only one order
   -force                   Reprocess previously processed orders
   -no-cache                Bypass persistent item categorization cache
+  -interactive             Review each categorization before writing (approve/edit/skip/quit)
+  -review-low              Only review orders with a low-confidence LLM item
   -verbose                 Show debug diagnostics
 
 Advanced authentication:

@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -78,10 +81,14 @@ func (h *AmazonHandler) ProcessRefund(
 	}
 
 	transaction := matchResult.Transaction
-	splitRes, err := splitOrderWithDetails(ctx, h.splitter, refund, transaction, catCategories, monarchCategories)
+	splitRes, outcome, skip, err := h.splitForApply(ctx, h.splitter, refund, transaction, catCategories, monarchCategories, ReviewKindRefund, dryRun)
 	if err != nil {
 		return nil, fmt.Errorf("amazon refund %w", err)
 	}
+	if skip != nil {
+		return skip, nil
+	}
+	result.Review = outcome
 	result.Splits = splitRes.Splits
 	result.CategorizedItems = splitRes.Items
 	result.Categorizations = splitRes.Categorizations
@@ -175,37 +182,114 @@ func (h *AmazonHandler) ProcessRefundGroup(
 		return nil, fmt.Sprintf("refund group has %d Amazon records but %d exact temporary credits", len(refunds), len(candidates)), nil
 	}
 
-	categoryID := ""
-	categoryName := ""
 	perRefundCats := make([][]categorizer.ItemCategorization, len(refunds))
 	perRefundItems := make([][]categorizer.Item, len(refunds))
+	var flatOrderItems []providers.OrderItem
+	var flatItems []categorizer.Item
+	var flatCats []categorizer.ItemCategorization
+	var allLLMItems []string
+
+	bailWithRollback := func(reason string) ([]*ProcessResult, string, error) {
+		if !h.reviewing() || len(allLLMItems) == 0 {
+			return nil, reason, nil
+		}
+		return []*ProcessResult{{Skipped: true, SkipReason: reason, Review: &ReviewOutcome{LLMItems: allLLMItems}}}, reason, nil
+	}
+
 	for i, refund := range refunds {
 		splitRes, err := splitOrderWithDetails(ctx, h.splitter, refund, candidates[0], catCategories, monarchCategories)
 		if err != nil {
 			return nil, "", fmt.Errorf("amazon refund group categorization failed: %w", err)
 		}
+		allLLMItems = append(allLLMItems, llmItemNames(splitRes.Categorizations)...)
 		if splitRes.Splits != nil {
-			return nil, "returned item did not resolve to one category", nil
+			return bailWithRollback("returned item did not resolve to one category")
 		}
-		if splitRes.CategoryID == "" {
-			return nil, "categorizer did not return a valid Monarch category", nil
-		}
-		itemCategoryName := splitRes.CategoryName
-		if itemCategoryName == "" {
-			itemCategoryName = extractCategoryNameFromNotes(splitRes.Notes)
-		}
-		if itemCategoryName == "" {
-			itemCategoryName = splitRes.Notes
-		}
-		perRefundCats[i] = splitRes.Categorizations
 		perRefundItems[i] = splitRes.Items
+		catEntry := categorizer.ItemCategorization{
+			CategoryID:   splitRes.CategoryID,
+			CategoryName: splitRes.CategoryName,
+			Confidence:   1.0,
+		}
+		if catEntry.CategoryName == "" {
+			catEntry.CategoryName = extractCategoryNameFromNotes(splitRes.Notes)
+		}
+		if catEntry.CategoryName == "" {
+			catEntry.CategoryName = splitRes.Notes
+		}
+		if len(splitRes.Categorizations) > 0 {
+			catEntry = splitRes.Categorizations[0]
+			if catEntry.CategoryID == "" {
+				catEntry.CategoryID = splitRes.CategoryID
+			}
+			if catEntry.CategoryName == "" {
+				catEntry.CategoryName = extractCategoryNameFromNotes(splitRes.Notes)
+			}
+			perRefundCats[i] = splitRes.Categorizations
+		} else {
+			if len(splitRes.Items) > 0 {
+				catEntry.ItemName = splitRes.Items[0].Name
+			}
+			perRefundCats[i] = []categorizer.ItemCategorization{catEntry}
+		}
+		orderItems := refund.GetItems()
+		flatOrderItems = append(flatOrderItems, orderItems...)
+		if len(splitRes.Items) > 0 {
+			flatItems = append(flatItems, splitRes.Items[0])
+		}
+		flatCats = append(flatCats, catEntry)
+	}
+
+	var groupOutcome *ReviewOutcome
+	if h.reviewing() && len(flatItems) == len(refunds) {
+		totalCredit := math.Round(float64(len(candidates))*bankAmount*100) / 100
+		groupView := &refundGroupOrderView{
+			id:    fmt.Sprintf("refund-group-%s-$%.2f", issuedDate, bankAmount),
+			date:  *base.RefundIssuedAt,
+			total: totalCredit,
+			items: flatOrderItems,
+		}
+		previewTx := &monarch.Transaction{
+			ID:     candidates[0].ID,
+			Amount: totalCredit,
+			Date:   candidates[0].Date,
+		}
+		groupSplit, err := splitter.BuildSplitResult(groupView, previewTx, flatItems, flatCats)
+		if err != nil {
+			return nil, "", fmt.Errorf("amazon refund group preview failed: %w", err)
+		}
+		var skip *ProcessResult
+		groupSplit, groupOutcome, skip, err = h.gate(ctx, groupView, previewTx, groupSplit, catCategories, ReviewKindRefund, false, len(candidates), dryRun)
+		if err != nil {
+			return nil, "", err
+		}
+		if skip != nil {
+			if skip.Review != nil {
+				skip.Review.LLMItems = allLLMItems
+			}
+			return []*ProcessResult{skip}, skip.SkipReason, nil
+		}
+		if groupSplit != nil && len(groupSplit.Categorizations) == len(refunds) {
+			for i := range refunds {
+				flatCats[i] = groupSplit.Categorizations[i]
+				perRefundCats[i] = []categorizer.ItemCategorization{groupSplit.Categorizations[i]}
+			}
+		}
+	}
+
+	categoryID := ""
+	categoryName := ""
+	for _, catEntry := range flatCats {
+		if catEntry.CategoryID == "" {
+			return bailWithRollback("categorizer did not return a valid Monarch category")
+		}
 		if categoryID == "" {
-			categoryID = splitRes.CategoryID
-			categoryName = itemCategoryName
+			categoryID = catEntry.CategoryID
+			categoryName = catEntry.CategoryName
 			continue
 		}
-		if splitRes.CategoryID != categoryID {
-			return nil, "indistinguishable refund items have different categories", nil
+		if catEntry.CategoryID != categoryID {
+			return bailWithRollback("indistinguishable refund items have different categories")
 		}
 	}
 
@@ -237,6 +321,10 @@ func (h *AmazonHandler) ProcessRefundGroup(
 			}
 		}
 		usedTxnIDs[transaction.ID] = true
+		var rev *ReviewOutcome
+		if i == 0 {
+			rev = groupOutcome
+		}
 		results = append(results, &ProcessResult{
 			Processed:               true,
 			Transaction:             transaction,
@@ -246,6 +334,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 			MonarchNotes:            notes,
 			CategorizedItems:        perRefundItems[i],
 			Categorizations:         perRefundCats[i],
+			Review:                  rev,
 		})
 	}
 	h.logInfo("Categorized indistinguishable Amazon refund group",
@@ -256,6 +345,24 @@ func (h *AmazonHandler) ProcessRefundGroup(
 		"dry_run", dryRun)
 	return results, "", nil
 }
+
+type refundGroupOrderView struct {
+	id    string
+	date  time.Time
+	total float64
+	items []providers.OrderItem
+}
+
+func (g *refundGroupOrderView) GetID() string                   { return g.id }
+func (g *refundGroupOrderView) GetDate() time.Time              { return g.date }
+func (g *refundGroupOrderView) GetTotal() float64               { return g.total }
+func (g *refundGroupOrderView) GetSubtotal() float64            { return g.total }
+func (g *refundGroupOrderView) GetTax() float64                 { return 0 }
+func (g *refundGroupOrderView) GetTip() float64                 { return 0 }
+func (g *refundGroupOrderView) GetFees() float64                { return 0 }
+func (g *refundGroupOrderView) GetItems() []providers.OrderItem { return g.items }
+func (g *refundGroupOrderView) GetProviderName() string         { return "Amazon" }
+func (g *refundGroupOrderView) GetRawData() interface{}         { return nil }
 
 func eligibleAmazonRefundTransactions(monarchTxns []*monarch.Transaction) []*monarch.Transaction {
 	eligible := make([]*monarch.Transaction, 0, len(monarchTxns))

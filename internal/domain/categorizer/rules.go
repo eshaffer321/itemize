@@ -112,3 +112,15 @@ func matchRule(rules []Rule, item Item, categoryByName map[string]Category) (Cat
 	}
 	return Category{}, false
 }
+
+// FindRule returns the first rule matching item regardless of whether its
+// target category currently exists, plus the rule's (lower-cased) category
+// name. It lets callers warn when a rule will override a cached category.
+func FindRule(rules []Rule, item Item) (categoryName string, ok bool) {
+	for _, rule := range rules {
+		if rule.Matches(item) {
+			return rule.category, true
+		}
+	}
+	return "", false
+}

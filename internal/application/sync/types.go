@@ -42,6 +42,15 @@ type Options struct {
 	ProgressCallback         ProgressCallback   // Optional callback for progress updates
 	FetchCallback            func(FetchSummary) // Optional callback fired once orders & Monarch data are loaded
 	OrderCallback            func(OrderReport)  // Optional callback fired as each order/refund finishes
+
+	// Reviewer, when set, is consulted before each categorization is written
+	// to Monarch (interactive review). It is supplied by the CLI so this
+	// package never touches terminal I/O. Orders are processed sequentially,
+	// so prompts never interleave.
+	Reviewer handlers.ReviewFunc
+	// ReviewLow limits review to orders with an LLM item below
+	// LowConfidenceThreshold (requires Reviewer).
+	ReviewLow bool
 }
 
 // Result holds sync results
@@ -57,6 +66,8 @@ type Result struct {
 	FetchSummary         FetchSummary
 	Sources              SourceCounts
 	OrderReports         []OrderReport
+	// Quit is true when the user ended interactive review early.
+	Quit bool
 }
 
 // monarchTagClient resolves and creates Monarch household transaction tags.
@@ -84,6 +95,7 @@ type Orchestrator struct {
 	storage              storage.Repository // Interface instead of concrete type
 	logger               *slog.Logger
 	runID                int64 // Current sync run ID for API logging
+	quit                 bool  // set when the user quits interactive review
 }
 
 // NewOrchestrator creates a new sync orchestrator

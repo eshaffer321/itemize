@@ -1,0 +1,163 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+
+	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
+	"github.com/eshaffer321/itemize/internal/domain/learn"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type fakeLearnService struct {
+	plan       *learnsvc.Plan
+	planErr    error
+	applyErr   error
+	applyRes   learnsvc.ApplyResult
+	gotOpts    learnsvc.Options
+	planCalls  int
+	applyCalls int
+	applied    []learn.Proposal
+}
+
+func (f *fakeLearnService) Plan(_ context.Context, o learnsvc.Options) (*learnsvc.Plan, error) {
+	f.planCalls++
+	f.gotOpts = o
+	return f.plan, f.planErr
+}
+
+func (f *fakeLearnService) Apply(_ context.Context, p []learn.Proposal) (learnsvc.ApplyResult, error) {
+	f.applyCalls++
+	f.applied = p
+	return f.applyRes, f.applyErr
+}
+
+func samplePlan() *learnsvc.Plan {
+	return &learnsvc.Plan{
+		RecordsScanned: 5,
+		Proposals:      []learn.Proposal{{ItemName: "Dog Food", Provider: "walmart", OldCategoryName: "Groceries", NewCategoryName: "Pets", OrderID: "o1"}},
+		Skips:          []learn.Skip{{Reason: learn.SkipPending}, {Reason: learn.SkipPending}, {Reason: learn.SkipUnchanged}},
+	}
+}
+
+func run(t *testing.T, svc *fakeLearnService, isTTY bool, stdin string, args ...string) (string, error) {
+	t.Helper()
+	var out bytes.Buffer
+	err := RunLearnCommand(context.Background(), LearnDeps{Service: svc, IsTerminal: func(io.Reader) bool { return isTTY }}, args, strings.NewReader(stdin), &out)
+	return out.String(), err
+}
+
+func TestLearn_DryRunWritesNothing(t *testing.T) {
+	svc := &fakeLearnService{plan: samplePlan()}
+	// dry-run works on non-TTY without -yes
+	out, err := run(t, svc, false, "", "-dry-run", "-days", "7", "-provider", "walmart", "-include-multi-item")
+	require.NoError(t, err)
+	assert.Zero(t, svc.applyCalls)
+	assert.Equal(t, learnsvc.Options{Days: 7, Provider: "walmart", IncludeMultiItem: true}, svc.gotOpts)
+	assert.Contains(t, out, "ITEM")
+	assert.Contains(t, out, "OLD CATEGORY → NEW CATEGORY")
+	assert.Contains(t, out, "Dog Food")
+	assert.Contains(t, out, "Groceries → Pets")
+	assert.Contains(t, out, "pending")
+	assert.Regexp(t, `pending\s+2`, out)
+	assert.Contains(t, out, "Dry run")
+}
+
+func TestLearn_ConfirmYes(t *testing.T) {
+	svc := &fakeLearnService{plan: samplePlan(), applyRes: learnsvc.ApplyResult{Written: 1, Preserved: 2}}
+	out, err := run(t, svc, true, "y\n")
+	require.NoError(t, err)
+	assert.Equal(t, 1, svc.applyCalls)
+	assert.Len(t, svc.applied, 1)
+	assert.Contains(t, out, "[y/N]")
+	assert.Contains(t, out, "Learned 1")
+	assert.Contains(t, out, "2 kept")
+	assert.Equal(t, 30, svc.gotOpts.Days)
+}
+
+func TestLearn_ConfirmNoOrEOF(t *testing.T) {
+	for _, in := range []string{"n\n", "\n", "", "maybe\n"} {
+		svc := &fakeLearnService{plan: samplePlan()}
+		out, err := run(t, svc, true, in)
+		require.NoError(t, err)
+		assert.Zero(t, svc.applyCalls, "input %q", in)
+		assert.Contains(t, out, "Aborted")
+	}
+}
+
+func TestLearn_YesFlagSkipsPrompt(t *testing.T) {
+	svc := &fakeLearnService{plan: samplePlan(), applyRes: learnsvc.ApplyResult{Written: 1}}
+	out, err := run(t, svc, false, "", "-yes")
+	require.NoError(t, err)
+	assert.Equal(t, 1, svc.applyCalls)
+	assert.NotContains(t, out, "[y/N]")
+}
+
+func TestLearn_NonTTYWithoutYesErrorsBeforeScanning(t *testing.T) {
+	svc := &fakeLearnService{plan: samplePlan()}
+	_, err := run(t, svc, false, "y\n")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "-yes")
+	assert.Zero(t, svc.planCalls)
+	assert.Zero(t, svc.applyCalls)
+}
+
+func TestLearn_NothingToLearn(t *testing.T) {
+	svc := &fakeLearnService{plan: &learnsvc.Plan{RecordsScanned: 3}}
+	out, err := run(t, svc, true, "")
+	require.NoError(t, err)
+	assert.Contains(t, out, "No manual category corrections")
+	assert.Zero(t, svc.applyCalls)
+}
+
+func TestLearn_Errors(t *testing.T) {
+	svc := &fakeLearnService{plan: samplePlan()}
+	_, err := run(t, svc, true, "", "-bogus")
+	assert.Error(t, err)
+	_, err = run(t, svc, true, "", "extra")
+	assert.ErrorContains(t, err, "unexpected arguments")
+	_, err = run(t, svc, true, "", "-days", "0")
+	assert.ErrorContains(t, err, "-days")
+
+	svc = &fakeLearnService{planErr: errors.New("monarch down")}
+	_, err = run(t, svc, true, "", "-yes")
+	assert.ErrorContains(t, err, "monarch down")
+
+	svc = &fakeLearnService{plan: samplePlan(), applyErr: errors.New("disk full")}
+	_, err = run(t, svc, true, "", "-yes")
+	assert.ErrorContains(t, err, "disk full")
+}
+
+type errReader struct{}
+
+func (errReader) Read([]byte) (int, error) { return 0, errors.New("read fail") }
+
+func TestLearn_ConfirmReadError(t *testing.T) {
+	var out bytes.Buffer
+	svc := &fakeLearnService{plan: samplePlan()}
+	err := RunLearnCommand(context.Background(), LearnDeps{Service: svc, IsTerminal: func(io.Reader) bool { return true }}, nil, errReader{}, &out)
+	assert.ErrorContains(t, err, "read confirmation")
+	assert.Zero(t, svc.applyCalls)
+}
+
+func TestLearnStdinIsTerminal(t *testing.T) {
+	assert.False(t, learnStdinIsTerminal(strings.NewReader("x")))
+	f, err := os.CreateTemp(t.TempDir(), "x")
+	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
+	assert.False(t, learnStdinIsTerminal(f))
+	assert.Equal(t, "n", displayOr("", "n"))
+}
+
+func TestLearn_DefaultTerminalCheckRejectsPipe(t *testing.T) {
+	svc := &fakeLearnService{plan: samplePlan()}
+	var out bytes.Buffer
+	err := RunLearnCommand(context.Background(), LearnDeps{Service: svc}, nil, strings.NewReader("y\n"), &out)
+	assert.Error(t, err)
+}

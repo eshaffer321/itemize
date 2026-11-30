@@ -12,11 +12,13 @@ The Monarch Sync Backend follows a **layered architecture** pattern with clear s
 ```
 internal/
 ├── application/         # Workflow orchestration
-│   └── sync/           # Main sync orchestrator
+│   ├── sync/           # Main sync orchestrator + optional ReviewFunc hook
+│   └── learn/          # Feedback loop from manual Monarch category edits
 ├── domain/             # Business logic (pure functions)
-│   ├── categorizer/    # AI-powered categorization
+│   ├── categorizer/    # AI-powered categorization + deterministic rules
+│   ├── learn/          # Pure diff detection between recorded & current categories
 │   ├── matcher/        # Transaction matching
-│   └── splitter/       # Transaction splitting
+│   └── splitter/       # Transaction splitting + pure BuildSplitResult
 ├── adapters/           # External system integrations
 │   ├── providers/      # Retailer APIs
 │   │   ├── costco/     # Costco implementation

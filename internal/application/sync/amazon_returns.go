@@ -6,6 +6,7 @@ import (
 	"time"
 
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -75,6 +76,9 @@ func (o *Orchestrator) processAmazonReturns(
 	}
 
 	for _, group := range groups {
+		if o.quit {
+			return
+		}
 		if len(group.records) > 1 {
 			o.processAmazonRefundGroup(ctx, group.key, group.records, transactions, usedTxnIDs, catCategories, monarchCategories, opts, result)
 			continue
@@ -98,6 +102,21 @@ func (o *Orchestrator) processAmazonReturns(
 			})
 			continue
 		}
+		if processed.QuitRequested {
+			o.quit = true
+		}
+		if handlers.IsUserSkip(processed) {
+			result.RefundSkippedCount++
+			o.rollbackReview(processed.Review)
+			o.recordOrderReport(result, opts, OrderReport{
+				OrderID:    record.OrderID,
+				OrderDate:  refund.GetDate(),
+				OrderTotal: record.BankRefundAmount(),
+				Outcome:    OutcomeSkippedByUser,
+				Reason:     processed.SkipReason,
+			})
+			continue
+		}
 		if processed.Skipped {
 			result.RefundSkippedCount++
 			o.logger.Warn("Amazon refund left untouched", "order_id", record.OrderID, "rma_id", record.RMAID, "reason", processed.SkipReason)
@@ -113,6 +132,7 @@ func (o *Orchestrator) processAmazonReturns(
 		if processed.Processed {
 			result.RefundProcessedCount++
 			o.recordSuccessWithResult(refund, processed.Transaction, processed.Splits, 1, opts.DryRun, processed, nil)
+			o.persistReview(processed.Review)
 			refundReport := buildOrderReportFromHandlerResult(refund, processed, nil, categoryNameLookup(monarchCategories))
 			refundReport.OrderID = record.OrderID
 			refundReport.Outcome = OutcomeRefund
@@ -153,6 +173,26 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	}
 	if skipReason != "" {
 		result.RefundSkippedCount += len(records)
+		var first *handlers.ProcessResult
+		if len(processed) > 0 {
+			first = processed[0]
+		}
+		if first != nil {
+			o.rollbackReview(first.Review)
+			if first.QuitRequested {
+				o.quit = true
+			}
+			if handlers.IsUserSkip(first) {
+				o.logger.Info("Amazon refund group skipped during review", "group", groupKey, "refund_count", len(records))
+				o.recordOrderReport(result, opts, OrderReport{
+					OrderID:   groupKey,
+					Outcome:   OutcomeSkippedByUser,
+					GroupSize: len(records),
+					Reason:    skipReason,
+				})
+				return
+			}
+		}
 		o.logger.Warn("Amazon refund group left untouched", "group", groupKey, "refund_count", len(records), "reason", skipReason)
 		o.recordOrderReport(result, opts, OrderReport{
 			OrderID:   groupKey,
@@ -186,6 +226,7 @@ func (o *Orchestrator) processAmazonRefundGroup(
 		}
 	}
 	if len(processed) > 0 {
+		o.persistReview(processed[0].Review)
 		bankAmount := records[0].BankRefundAmount()
 		groupSplits = []SplitReport{{
 			CategoryID:   processed[0].CategoryID,
