@@ -53,7 +53,8 @@ func (c *StorageCache) SetDetailed(key, itemName, categoryID, categoryName, mode
 	if c == nil || c.repo == nil || categoryID == "" {
 		return
 	}
-	err := c.repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+	// Preserving: an LLM guess must never clobber a user/learned entry.
+	_, err := c.repo.UpsertCachedCategoryPreserving(&storage.CategoryCacheEntry{
 		CacheKey:     key,
 		ItemName:     itemName,
 		CategoryID:   categoryID,
@@ -63,5 +64,25 @@ func (c *StorageCache) SetDetailed(key, itemName, categoryID, categoryName, mode
 	})
 	if err != nil {
 		c.logger.Warn("Failed to persist categorization cache entry", "key", key, "error", err)
+	}
+}
+
+// ReplaceStale overwrites a cache entry whose Monarch category no longer exists
+// (deleted, disabled, or excluded) with a fresh active categorization so stale
+// user/learned IDs self-heal instead of triggering LLM calls indefinitely.
+func (c *StorageCache) ReplaceStale(key, itemName, categoryID, categoryName, model string) {
+	if c == nil || c.repo == nil || categoryID == "" {
+		return
+	}
+	c.logger.Warn("Replacing stale cached category (no longer active in Monarch)", "key", key, "new_category", categoryName)
+	if err := c.repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     key,
+		ItemName:     itemName,
+		CategoryID:   categoryID,
+		CategoryName: categoryName,
+		Source:       storage.CacheSourceLLM,
+		Model:        model,
+	}); err != nil {
+		c.logger.Warn("Failed to replace stale categorization cache entry", "key", key, "error", err)
 	}
 }

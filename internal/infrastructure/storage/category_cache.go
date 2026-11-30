@@ -181,3 +181,114 @@ func (s *Storage) ClearCategoryCache() (int64, error) {
 	}
 	return res.RowsAffected()
 }
+
+// Cache entry sources, ordered by trust: user > learned > anything else (llm).
+const (
+	CacheSourceUser    = "user"
+	CacheSourceLearned = "learned"
+	CacheSourceLLM     = "llm"
+)
+
+// sourceRankSQL ranks a source column expression; higher wins on conflict.
+const sourceRankSQL = `CASE %s WHEN 'user' THEN 3 WHEN 'learned' THEN 2 ELSE 1 END`
+
+// SourceRank returns the precedence of a cache source (user > learned > llm).
+func SourceRank(source string) int {
+	switch strings.TrimSpace(source) {
+	case CacheSourceUser:
+		return 3
+	case CacheSourceLearned:
+		return 2
+	default:
+		return 1
+	}
+}
+
+// UpsertCachedCategoryPreserving inserts or updates a mapping like
+// UpsertCachedCategory, but never replaces an existing entry whose source
+// outranks the new entry's source (user > learned > llm). It is a single SQL
+// statement so concurrent writers cannot interleave a read-then-write. It
+// returns true when the row was written.
+func (s *Storage) UpsertCachedCategoryPreserving(entry *CategoryCacheEntry) (bool, error) {
+	if entry == nil {
+		return false, fmt.Errorf("cache entry cannot be nil")
+	}
+	key := strings.ToLower(strings.TrimSpace(entry.CacheKey))
+	if key == "" {
+		key = strings.ToLower(strings.TrimSpace(entry.ItemName))
+	}
+	if key == "" {
+		return false, fmt.Errorf("cache_key is required")
+	}
+	if strings.TrimSpace(entry.CategoryID) == "" {
+		return false, fmt.Errorf("category_id is required")
+	}
+	itemName := strings.TrimSpace(entry.ItemName)
+	if itemName == "" {
+		itemName = key
+	}
+	source := strings.TrimSpace(entry.Source)
+	if source == "" {
+		source = CacheSourceLLM
+	}
+
+	now := time.Now().UTC()
+	res, err := s.db.Exec(`
+		INSERT INTO item_category_cache (
+			cache_key, item_name, category_id, category_name, source, model,
+			hit_count, created_at, updated_at, last_used_at
+		) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+		ON CONFLICT(cache_key) DO UPDATE SET
+			item_name = excluded.item_name,
+			category_id = excluded.category_id,
+			category_name = excluded.category_name,
+			source = excluded.source,
+			model = excluded.model,
+			updated_at = excluded.updated_at,
+			last_used_at = excluded.last_used_at
+		WHERE `+fmt.Sprintf(sourceRankSQL, "item_category_cache.source")+` <= `+fmt.Sprintf(sourceRankSQL, "excluded.source")+`
+	`, key, itemName, entry.CategoryID, entry.CategoryName, source, entry.Model, now, now, now)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// DeleteCachedCategoryIfSource removes the entry for cacheKey only when its
+// source equals source. It returns true when a row was deleted.
+func (s *Storage) DeleteCachedCategoryIfSource(cacheKey, source string) (bool, error) {
+	key := strings.ToLower(strings.TrimSpace(cacheKey))
+	if key == "" {
+		return false, nil
+	}
+	res, err := s.db.Exec(`DELETE FROM item_category_cache WHERE cache_key = ? AND source = ?`, key, source)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+// PeekCachedCategory returns the cached entry without touching hit_count or
+// last_used_at (nil, nil when absent).
+func (s *Storage) PeekCachedCategory(cacheKey string) (*CategoryCacheEntry, error) {
+	key := strings.ToLower(strings.TrimSpace(cacheKey))
+	if key == "" {
+		return nil, nil
+	}
+	var entry CategoryCacheEntry
+	err := s.db.QueryRow(`
+		SELECT cache_key, item_name, category_id, category_name, source, model,
+		       hit_count, created_at, updated_at, last_used_at
+		FROM item_category_cache WHERE cache_key = ?
+	`, key).Scan(&entry.CacheKey, &entry.ItemName, &entry.CategoryID, &entry.CategoryName,
+		&entry.Source, &entry.Model, &entry.HitCount, &entry.CreatedAt, &entry.UpdatedAt, &entry.LastUsedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &entry, nil
+}

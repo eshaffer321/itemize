@@ -107,6 +107,9 @@ func run() int {
 			}
 			return errorf("%v", err)
 		}
+		if err := cli.ValidateReviewFlags(cli.SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun}, cli.StdinIsTerminal()); err != nil {
+			return errorf("%v", err)
+		}
 
 		flush := telemetry.Init()
 		defer flush()
@@ -169,8 +172,23 @@ func run() int {
 			}
 		}
 
+		if multiRes.Quit {
+			fmt.Println("Review ended early; remaining targets/orders were not processed.")
+		}
 		if multiRes.HasTargetFailures() {
 			return 1
+		}
+		return 0
+	}
+
+	// Learn from manual Monarch category corrections (Monarch cookie only; no LLM key).
+	if command == "learn" {
+		cfg := config.LoadOrEnv()
+		rootLogger := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, cli.HasVerboseFlag(os.Args[2:])))
+		defer logging.CloseLogFile()
+		slog.SetDefault(rootLogger)
+		if err := cli.RunLearnWithConfig(context.Background(), cfg, rootLogger, os.Args[2:], os.Stdin, os.Stdout); err != nil {
+			return errorf("%v", err)
 		}
 		return 0
 	}
@@ -197,6 +215,10 @@ func run() int {
 
 	// Parse common flags
 	flags := cli.ParseSyncFlags(providerName)
+
+	if err := cli.ValidateReviewFlags(flags, cli.StdinIsTerminal()); err != nil {
+		return errorf("%v", err)
+	}
 
 	// Load config and initialize unified CLI root logger (logs to stderr + optional file).
 	cfg := config.LoadOrEnv()
@@ -427,6 +449,7 @@ func run() int {
 	opts.OrderCallback = func(report sync.OrderReport) {
 		cli.RenderOrderReport(os.Stdout, report, flags.DryRun, flags.Verbose)
 	}
+	cli.ConfigureReviewFromConfig(&opts, flags, cfg.Categorizer.Rules, os.Stdin, os.Stdout, syncLogger)
 	orchestrator := sync.NewOrchestrator(provider, serviceClients, store, syncLogger)
 	result, err := orchestrator.Run(ctx, opts)
 
@@ -437,6 +460,9 @@ func run() int {
 
 	// Print results (per-order errors were already rendered inline via OrderCallback)
 	cli.FprintSyncSummary(os.Stdout, result, store, flags.DryRun, true)
+	if result.Quit {
+		fmt.Println("Review ended early; remaining orders were not processed.")
+	}
 	telemetry.CaptureSync(providerName, flags, result)
 	return 0
 }
@@ -474,6 +500,8 @@ func printUsage() {
 	fmt.Println("  cache delete <pattern>")
 	fmt.Println("              Delete cached item mappings matching pattern")
 	fmt.Println("  cache clear Clear all cached item mappings")
+	fmt.Println("  learn [-days N] [-dry-run] [-provider P] [-yes] [-include-multi-item]")
+	fmt.Println("              Learn categories you corrected in Monarch into the cache")
 	fmt.Println("  version     Print version, commit, and build date (also: -version, --version)")
 	fmt.Println()
 	fmt.Println("Doctor Flags:")
@@ -493,6 +521,8 @@ func printUsage() {
 	fmt.Println("  -max int         Maximum orders to process (default 0 = all)")
 	fmt.Println("  -force           Force reprocess already processed orders")
 	fmt.Println("  -no-cache        Bypass persistent item categorization cache for this run")
+	fmt.Println("  -interactive     Review each categorization before it is written (approve/edit/skip/quit)")
+	fmt.Println("  -review-low      Only review orders with a low-confidence LLM item (implies -interactive)")
 	fmt.Println("  -verbose         Verbose output")
 	fmt.Println("  -providers list  Filter targets on 'itemize sync' (e.g. costco,amazon:wife)")
 	fmt.Println("  -exclude list    Skip targets on 'itemize sync' (e.g. walmart)")

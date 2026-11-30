@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sort"
 	"strings"
 	"time"
 
@@ -295,9 +296,9 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 	 raw_order_json = excluded.raw_order_json,
 	 match_diagnostics_json = excluded.match_diagnostics_json
 	WHERE NOT (
-		processing_records.status = 'success'
+		processing_records.status IN ('success', 'provisional')
 		AND processing_records.dry_run = 0
-		AND excluded.status NOT IN ('success', 'provisional')
+		AND (excluded.dry_run = 1 OR excluded.status NOT IN ('success', 'provisional'))
 	)
 	`
 
@@ -1853,4 +1854,56 @@ func nullTime(t time.Time) interface{} {
 		return nil
 	}
 	return t
+}
+
+// ListRecentRecords returns successful, non-dry-run processing records whose
+// processed_at is at or after since, newest first. provider filters
+// case-insensitively when non-empty. Provisional records are excluded.
+func (s *Storage) ListRecentRecords(since time.Time, provider string) ([]ProcessingRecord, error) {
+	// Compare by Julian day so rows stored with mixed UTC / local / DST offsets
+	// are filtered by instant rather than raw string order; COALESCE(..., 1) lets
+	// any legacy non-ISO timestamp pass through to Go-side time comparison below.
+	query := `SELECT order_id FROM processing_records
+		WHERE status = 'success' AND dry_run = 0
+		AND COALESCE(julianday(processed_at) >= julianday(?), 1)`
+	args := []any{since.UTC().Format(time.RFC3339Nano)}
+	if p := strings.TrimSpace(provider); p != "" {
+		query += ` AND LOWER(provider) = LOWER(?)`
+		args = append(args, p)
+	}
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	records := make([]ProcessingRecord, 0, len(ids))
+	for _, id := range ids {
+		rec, err := s.GetRecord(id)
+		if err != nil {
+			return nil, err
+		}
+		if rec == nil || rec.ProcessedAt.Before(since) {
+			continue
+		}
+		records = append(records, *rec)
+	}
+	sort.SliceStable(records, func(i, j int) bool {
+		return records[i].ProcessedAt.After(records[j].ProcessedAt)
+	})
+	return records, nil
 }

@@ -23,6 +23,7 @@ type SimpleHandler struct {
 	monarch  MonarchClient
 	syncMeta SyncMetadataConfig
 	logger   *slog.Logger
+	reviewer
 }
 
 // SetSyncMetadata configures NeedsReview and optional sync-tag behavior.
@@ -106,10 +107,15 @@ func (h *SimpleHandler) ProcessOrder(
 	}
 
 	// Step 3: Categorize and create splits
-	splitRes, err := splitOrderWithDetails(ctx, h.splitter, order, transaction, catCategories, monarchCategories)
+	splitRes, outcome, skip, err := h.splitForApply(ctx, h.splitter, order, transaction, catCategories, monarchCategories, ReviewKindOrder, dryRun)
 	if err != nil {
 		return nil, err
 	}
+	if skip != nil {
+		releaseTransactions(usedTxnIDs, transaction)
+		return skip, nil
+	}
+	result.Review = outcome
 
 	result.Splits = splitRes.Splits
 	result.CategorizedItems = splitRes.Items

@@ -148,3 +148,42 @@ func TestCategorizer_RuleWithUnknownMonarchCategoryFallsThrough(t *testing.T) {
 	mockClient.AssertNotCalled(t, "CreateChatCompletion")
 	mockCache.AssertExpectations(t)
 }
+
+func TestFindRuleAndNormalizeItemName(t *testing.T) {
+	assert.Equal(t, "kirkland milk", NormalizeItemName("  Kirkland Milk \n"))
+
+	rules, err := CompileRules([]RuleSpec{
+		{Contains: "dog food", Provider: "costco", Category: "Pets"},
+		{Exact: "usb cable", Category: "Electronics"},
+	})
+	require.NoError(t, err)
+
+	cat, ok := FindRule(rules, Item{Name: "Kirkland Dog Food", Provider: "Costco"})
+	assert.True(t, ok)
+	assert.Equal(t, "pets", cat)
+
+	_, ok = FindRule(rules, Item{Name: "Kirkland Dog Food", Provider: "Walmart"})
+	assert.False(t, ok)
+
+	cat, ok = FindRule(rules, Item{Name: " USB Cable "})
+	assert.True(t, ok)
+	assert.Equal(t, "electronics", cat)
+}
+
+func TestCategorizer_HallucinatedCategoryZeroesConfidence(t *testing.T) {
+	ctx := context.Background()
+	mockClient := new(MockChatClient)
+	cat := NewCategorizer(mockClient, nil, "gpt-4o-mini")
+
+	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
+		Choices: []Choice{{Message: Message{
+			Content: `{"categorizations":[{"item_name":"Mystery Item","category_id":"fake_id","category_name":"Invented Category","confidence":0.95}]}`,
+		}}},
+	}, nil)
+
+	res, err := cat.CategorizeItems(ctx, []Item{{Name: "Mystery Item", Price: 10}}, []Category{{ID: "groc", Name: "Groceries"}})
+	require.NoError(t, err)
+	require.Len(t, res.Categorizations, 1)
+	assert.Empty(t, res.Categorizations[0].CategoryID)
+	assert.Zero(t, res.Categorizations[0].Confidence, "hallucinated category must not retain 0.95 confidence")
+}

@@ -28,6 +28,21 @@ func (o *Orchestrator) handleResult(
 		o.recordError(order, err.Error(), nil)
 		return false, false, &report, err
 	}
+	if result != nil {
+		for _, sr := range result.SkippedReviews {
+			o.rollbackReview(sr)
+		}
+	}
+	if result.QuitRequested {
+		o.quit = true
+	}
+	if handlers.IsUserSkip(result) {
+		// A user skip is not an error and must not be recorded as processed:
+		// the order stays eligible for the next run.
+		o.logger.Info("Order skipped during review", "order_id", order.GetID())
+		o.rollbackReview(result.Review)
+		return false, true, &report, nil
+	}
 	if result.Skipped {
 		// Don't treat "payment pending" as an error - it's expected for new orders
 		if result.SkipReason == "payment pending" {
@@ -47,6 +62,11 @@ func (o *Orchestrator) handleResult(
 	if result.Processed {
 		// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
 		o.recordSuccessWithResult(order, result.Transaction, result.Splits, 0, opts.DryRun, result, nil)
+		// Persist overrides only now that the Monarch write succeeded.
+		o.persistReview(result.Review)
+		for _, refund := range result.Refunds {
+			o.persistReview(refund.Review)
+		}
 	}
 	return result.Processed, result.Skipped, &report, nil
 }
@@ -227,6 +247,9 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		"force", opts.Force,
 	)
 
+	o.quit = false
+	o.configureReview(opts)
+
 	// 1. Start sync run tracking before external fetches so fetch logs are tied to a run.
 	if o.storage != nil {
 		var err error
@@ -336,11 +359,17 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		if skipped {
 			result.SkippedCount++
 		}
+		if o.quit {
+			o.logger.Info("Review quit; stopping before remaining orders")
+			break
+		}
 	}
 
-	if returnsErr == nil && len(amazonReturns) > 0 {
+	if returnsErr == nil && len(amazonReturns) > 0 && !o.quit {
 		o.processAmazonReturns(ctx, amazonReturns, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts, time.Now(), result)
 	}
+
+	result.Quit = o.quit
 
 	// 6. Complete sync run
 	if o.storage != nil && o.runID > 0 {

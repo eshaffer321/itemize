@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
@@ -26,6 +27,8 @@ type MultiSyncFlags struct {
 	Exclude      string
 	Force        bool
 	NoCache      bool
+	Interactive  bool
+	ReviewLow    bool
 	Verbose      bool
 	FailFast     bool
 }
@@ -50,6 +53,8 @@ func ParseMultiSyncFlags(args []string, errOut io.Writer) (MultiSyncFlags, error
 	fs.StringVar(&flags.Exclude, "exclude", "", "Comma-separated targets to skip (e.g. walmart,amazon:old)")
 	fs.BoolVar(&flags.Force, "force", false, "Reprocess already-processed orders")
 	fs.BoolVar(&flags.NoCache, "no-cache", false, "Bypass persistent item categorization cache for this run")
+	fs.BoolVar(&flags.Interactive, "interactive", false, "Review each categorization interactively (approve/edit/skip/quit)")
+	fs.BoolVar(&flags.ReviewLow, "review-low", false, "Like -interactive, but only prompt for orders with a low-confidence LLM item")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Enable debug diagnostics on stderr")
 	fs.BoolVar(&flags.FailFast, "fail-fast", false, "Stop on first target error instead of continuing remaining targets")
 	fs.StringVar(&orderID, "order-id", "", "Not supported on itemize sync; use single-provider command")
@@ -69,6 +74,8 @@ Flags:
   -exclude string     Skip matching targets (e.g. walmart or amazon:old)
   -force              Reprocess previously processed orders
   -no-cache           Bypass persistent item categorization cache
+  -interactive        Review each categorization before writing (approve/edit/skip/quit)
+  -review-low         Only review orders with a low-confidence LLM item
   -fail-fast          Stop on first target failure (default: continue remaining targets)
   -verbose            Show debug diagnostics on stderr
 
@@ -177,6 +184,7 @@ func RunMultiSyncCommand(
 					RenderOrderReport(out, report, flags.DryRun, flags.Verbose)
 				},
 			}
+			ConfigureReviewFromConfig(&opts, SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun}, cfg.Categorizer.Rules, os.Stdin, out, syncLogger)
 
 			orchestrator := sync.NewOrchestrator(provider, serviceClients, store, syncLogger)
 			res, err := orchestrator.Run(tctx, opts)
@@ -397,7 +405,7 @@ func FprintCombinedSyncSummary(w io.Writer, res *sync.MultiRunResult, store stor
 	}
 	_, _ = fmt.Fprintln(w, totalsLine)
 
-	totalCategorized := res.Sources.LLM + res.Sources.Cache + res.Sources.Rules
+	totalCategorized := res.Sources.LLM + res.Sources.Cache + res.Sources.Rules + res.Sources.User
 	if totalCategorized > 0 {
 		catLine := fmt.Sprintf("Categorization: %d llm · %d cache · %d %s",
 			res.Sources.LLM,
@@ -405,6 +413,9 @@ func FprintCombinedSyncSummary(w io.Writer, res *sync.MultiRunResult, store stor
 			res.Sources.Rules,
 			pluralize(res.Sources.Rules, "rule", "rules"),
 		)
+		if res.Sources.User > 0 {
+			catLine += fmt.Sprintf(" · %d user", res.Sources.User)
+		}
 		if res.Sources.LowConfidence > 0 {
 			catLine += " " + st.wrap(ansiYellow, fmt.Sprintf("(%d low-confidence <%.2f)", res.Sources.LowConfidence, sync.LowConfidenceThreshold))
 		}

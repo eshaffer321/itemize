@@ -153,7 +153,7 @@ func RenderOrderReport(w io.Writer, report sync.OrderReport, dryRun, verbose boo
 		}
 		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiDim, formatCompactOrderLine(dateStr, report.OrderID, report.OrderTotal, msg)))
 		return
-	case sync.OutcomeSkipped:
+	case sync.OutcomeSkipped, sync.OutcomeSkippedByUser:
 		msg := "skipped"
 		if report.Reason != "" {
 			msg = "skipped: " + report.Reason
@@ -265,13 +265,15 @@ func formatSplitMeta(items []sync.ItemReport) string {
 	if len(items) == 0 {
 		return ""
 	}
-	var rules, cache, llm int
+	var rules, cache, user, llm int
 	for _, item := range items {
 		switch item.Source {
 		case categorizer.SourceRule:
 			rules++
 		case categorizer.SourceCache:
 			cache++
+		case categorizer.SourceUser:
+			user++
 		case categorizer.SourceLLM:
 			llm++
 		}
@@ -286,6 +288,9 @@ func formatSplitMeta(items []sync.ItemReport) string {
 	}
 	if rules > 0 {
 		sources = append(sources, fmt.Sprintf("%d %s", rules, pluralize(rules, "rule", "rules")))
+	}
+	if user > 0 {
+		sources = append(sources, fmt.Sprintf("%d user", user))
 	}
 	if len(sources) == 0 {
 		return "(" + countLabel + ")"
@@ -373,7 +378,7 @@ func FprintSyncSummary(w io.Writer, result *sync.Result, store storage.Repositor
 			result.ErrorCount)
 	}
 
-	totalCategorized := result.Sources.LLM + result.Sources.Cache + result.Sources.Rules
+	totalCategorized := result.Sources.LLM + result.Sources.Cache + result.Sources.Rules + result.Sources.User
 	if totalCategorized > 0 {
 		line := fmt.Sprintf("Categorization: %d llm · %d cache · %d %s",
 			result.Sources.LLM,
@@ -381,6 +386,9 @@ func FprintSyncSummary(w io.Writer, result *sync.Result, store storage.Repositor
 			result.Sources.Rules,
 			pluralize(result.Sources.Rules, "rule", "rules"),
 		)
+		if result.Sources.User > 0 {
+			line += fmt.Sprintf(" · %d user", result.Sources.User)
+		}
 		if result.Sources.LowConfidence > 0 {
 			line += " " + st.wrap(ansiYellow, fmt.Sprintf("(%d low-confidence <%.2f)", result.Sources.LowConfidence, sync.LowConfidenceThreshold))
 		}

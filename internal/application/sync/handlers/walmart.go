@@ -4,6 +4,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -51,6 +52,7 @@ type WalmartHandler struct {
 	syncRunID     int64
 	syncMeta      SyncMetadataConfig
 	logger        *slog.Logger
+	reviewer
 }
 
 // SetSyncMetadata configures NeedsReview and optional sync-tag behavior.
@@ -90,13 +92,17 @@ func (h *WalmartHandler) ProcessOrder(
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
 	dryRun bool,
-) (*ProcessResult, error) {
+) (finalRes *ProcessResult, finalErr error) {
+	defer func() {
+		if !dryRun && finalErr == nil && !IsUserSkip(finalRes) {
+			h.saveLedgerIfAvailable(order)
+		}
+	}()
+
 	// Step 1: Get bank charges from ledger
 	bankCharges, err := order.GetFinalCharges()
 	refundCharges := h.getRefundCharges(order)
 	refundItems := h.getRefundItems(order, len(refundCharges))
-
-	h.saveLedgerIfAvailable(order)
 
 	if err != nil {
 		// Check if this is a pending order (not yet charged)
@@ -132,6 +138,9 @@ func (h *WalmartHandler) ProcessOrder(
 	} else {
 		result, err = h.processSingleChargeOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, bankCharges[0], dryRun)
 	}
+	if err == nil && IsUserSkip(result) {
+		return result, nil
+	}
 	if err != nil || len(refundCharges) == 0 || len(refundItems) == 0 {
 		if err == nil && len(refundCharges) > 0 && len(refundItems) == 0 {
 			h.logInfo("Skipping refund without item-level Walmart detail", "order_id", order.GetID())
@@ -140,6 +149,18 @@ func (h *WalmartHandler) ProcessOrder(
 	}
 
 	refundResults, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+	var refundSkip *reviewSkipError
+	if errors.As(refundErr, &refundSkip) {
+		h.logInfo("Refund skipped during review", "order_id", order.GetID(), "reason", refundSkip.res.SkipReason)
+		if !result.Processed {
+			return refundSkip.res, nil
+		}
+		result.QuitRequested = refundSkip.res.QuitRequested
+		if refundSkip.res.Review != nil {
+			result.SkippedReviews = append(result.SkippedReviews, refundSkip.res.Review)
+		}
+		return result, nil
+	}
 	if refundErr != nil {
 		h.logWarn("Failed to process refund charges",
 			"order_id", order.GetID(),
@@ -153,6 +174,7 @@ func (h *WalmartHandler) ProcessOrder(
 		result.Processed = true
 		if len(refundResults) > 0 {
 			copyPrimaryRefundToResult(result, refundResults[0])
+			result.RecordedItems = scaleRefundItems(refundItems, refundResults[0].Amount)
 		}
 	}
 	return result, nil
@@ -276,7 +298,7 @@ func (h *WalmartHandler) processWithOrderTotal(
 		"amount", math.Abs(matchResult.Transaction.Amount),
 		"date_diff_days", matchResult.DateDiff)
 
-	return h.categorizeAndApplySplits(ctx, order, matchResult.Transaction, catCategories, monarchCategories, dryRun)
+	return h.applySingleTransaction(ctx, order, matchResult.Transaction, usedTxnIDs, catCategories, monarchCategories, dryRun)
 }
 
 // processWithLedgerAmount handles orders where bank charge differs from order total (gift cards)
@@ -322,7 +344,7 @@ func (h *WalmartHandler) processWithLedgerAmount(
 		"date_diff_days", matchResult.DateDiff)
 
 	// Use original order (not wrapper) for categorization
-	return h.categorizeAndApplySplits(ctx, order, matchResult.Transaction, catCategories, monarchCategories, dryRun)
+	return h.applySingleTransaction(ctx, order, matchResult.Transaction, usedTxnIDs, catCategories, monarchCategories, dryRun)
 }
 
 // processMultiDeliveryOrder handles orders split into multiple bank charges
@@ -399,6 +421,16 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		"order_id", order.GetID(),
 		"transaction_count", len(matchedTxns))
 
+	// Review before anything is merged or deleted in Monarch.
+	approved, skip, err := h.reviewBeforeConsolidation(ctx, h.splitter, order, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+	if err != nil {
+		return nil, err
+	}
+	if skip != nil {
+		return skip, nil
+	}
+	ctx = withApproved(ctx, approved)
+
 	// Consolidate transactions into one
 	consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, order, dryRun)
 	if err != nil {
@@ -413,7 +445,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		"original_count", len(matchedTxns))
 
 	// Categorize and apply splits to consolidated transaction
-	res, err := h.categorizeAndApplySplits(ctx, order, consolidatedTxn, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, consolidatedTxn, catCategories, monarchCategories, dryRun)
 	if err != nil {
 		return nil, err
 	}
@@ -471,11 +503,21 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 				"order_id", order.GetID(),
 				"consolidated_id", matchedTxns[0].ID,
 				"undeleted_count", len(recoveryTxns)-1)
+			// The primary already carries the consolidated amount, so it is the
+			// preview. Skipping leaves the order unprocessed and resumable.
+			approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, order, recoveryTxns, matchedTxns[0], usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+			if reviewErr != nil {
+				return nil, reviewErr
+			}
+			if skip != nil {
+				return skip, nil
+			}
+			ctx = withApproved(ctx, approved)
 			consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, recoveryTxns, matchOrder, dryRun)
 			if err != nil {
 				return nil, fmt.Errorf("interrupted consolidation recovery error: %w", err)
 			}
-			res, err := h.categorizeAndApplySplits(ctx, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
+			res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
 			if err != nil {
 				return nil, err
 			}
@@ -488,7 +530,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 			"ledger_charge_count", len(charges),
 			"ledger_total", ledgerTotal,
 			"transaction_id", matchedTxns[0].ID)
-		return h.categorizeAndApplySplits(ctx, order, matchedTxns[0], catCategories, monarchCategories, dryRun)
+		return h.applySingleTransaction(ctx, order, matchedTxns[0], usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
 
 	if h.consolidator == nil {
@@ -504,12 +546,21 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 		"ledger_total", ledgerTotal,
 		"transaction_count", len(matchedTxns))
 
+	approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, order, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+	if reviewErr != nil {
+		return nil, reviewErr
+	}
+	if skip != nil {
+		return skip, nil
+	}
+	ctx = withApproved(ctx, approved)
+
 	consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, matchOrder, dryRun)
 	if err != nil {
 		return nil, fmt.Errorf("aggregate fallback consolidation error: %w", err)
 	}
 
-	res, err := h.categorizeAndApplySplits(ctx, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
 	if err != nil {
 		return nil, err
 	}
@@ -585,6 +636,10 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 		return result, nil
 	}
 	refunds, err := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+	var refundSkip *reviewSkipError
+	if errors.As(err, &refundSkip) {
+		return refundSkip.res, nil
+	}
 	if err != nil {
 		result.Skipped = true
 		result.SkipReason = err.Error()
@@ -594,6 +649,7 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 	result.Refunds = refunds
 	if len(refunds) > 0 {
 		copyPrimaryRefundToResult(result, refunds[0])
+		result.RecordedItems = scaleRefundItems(refundItems, refunds[0].Amount)
 	}
 	return result, nil
 }
@@ -611,9 +667,13 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 		}
 		usedTxnIDs[matchResult.Transaction.ID] = true
 		h.logInfo("Matched refund transaction", "order_id", order.GetID(), "transaction_id", matchResult.Transaction.ID, "refund_amount", amount, "date_diff_days", matchResult.DateDiff)
-		refundResult, err := h.categorizeAndApplySplits(ctx, refundOrder, matchResult.Transaction, catCategories, monarchCategories, dryRun)
+		refundResult, err := h.categorizeAndApplySplits(ctx, ReviewKindRefund, refundOrder, matchResult.Transaction, catCategories, monarchCategories, dryRun)
 		if err != nil {
 			return refunds, fmt.Errorf("refund %w", err)
+		}
+		if IsUserSkip(refundResult) {
+			releaseTransactions(usedTxnIDs, matchResult.Transaction)
+			return refunds, &reviewSkipError{res: refundResult}
 		}
 		refunds = append(refunds, RefundProcessResult{
 			Amount:           amount,
@@ -624,15 +684,35 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 			MonarchNotes:     refundResult.MonarchNotes,
 			CategorizedItems: refundResult.CategorizedItems,
 			Categorizations:  refundResult.Categorizations,
+			Review:           refundResult.Review,
 		})
 	}
 	return refunds, nil
 }
 
+// applySingleTransaction categorizes (and reviews) against one Monarch
+// transaction, releasing the claim on it when the user skips.
+func (h *WalmartHandler) applySingleTransaction(
+	ctx context.Context,
+	order providers.Order,
+	tx *monarch.Transaction,
+	used map[string]bool,
+	catCategories []categorizer.Category,
+	monarchCategories []*monarch.TransactionCategory,
+	dryRun bool,
+) (*ProcessResult, error) {
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, tx, catCategories, monarchCategories, dryRun)
+	if err == nil && IsUserSkip(res) {
+		releaseTransactions(used, tx)
+	}
+	return res, err
+}
+
 // categorizeAndApplySplits applies categorization and splits to a transaction
 func (h *WalmartHandler) categorizeAndApplySplits(
 	ctx context.Context,
-	order WalmartOrder,
+	kind ReviewKind,
+	order providers.Order,
 	transaction *monarch.Transaction,
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
@@ -640,11 +720,15 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 ) (*ProcessResult, error) {
 	result := &ProcessResult{}
 
-	// Create splits using the splitter
-	splitRes, err := splitOrderWithDetails(ctx, h.splitter, order, transaction, catCategories, monarchCategories)
+	// Create splits using the splitter (reviewed interactively when enabled)
+	splitRes, outcome, skip, err := h.splitForApply(ctx, h.splitter, order, transaction, catCategories, monarchCategories, kind, dryRun)
 	if err != nil {
 		return nil, err
 	}
+	if skip != nil {
+		return skip, nil
+	}
+	result.Review = outcome
 
 	result.Splits = splitRes.Splits
 	result.CategorizedItems = splitRes.Items

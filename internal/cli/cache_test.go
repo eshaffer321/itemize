@@ -29,8 +29,10 @@ func TestRunCacheCommand_ListDeleteClear(t *testing.T) {
 	// List all.
 	var out bytes.Buffer
 	require.NoError(t, RunCacheCommand(repo, []string{"list"}, &out))
+	assert.Contains(t, out.String(), "SOURCE")
 	assert.Contains(t, out.String(), "Kirkland Dog Food")
 	assert.Contains(t, out.String(), "Organic Whole Milk")
+	assert.Contains(t, out.String(), "llm")
 	assert.Contains(t, out.String(), "Showing 2 cached item(s).")
 
 	// List with filter.

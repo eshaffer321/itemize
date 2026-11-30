@@ -91,10 +91,9 @@ func (m *MockRepository) SaveRecord(record *ProcessingRecord) error {
 	copied := *record
 	m.attempts[record.OrderID] = append(m.attempts[record.OrderID], ProcessingAttempt{ProcessingRecord: copied})
 	if existing, ok := m.records[record.OrderID]; ok &&
-		existing.Status == "success" &&
+		(existing.Status == "success" || existing.Status == "provisional") &&
 		!existing.DryRun &&
-		record.Status != "success" &&
-		record.Status != "provisional" {
+		(record.DryRun || (record.Status != "success" && record.Status != "provisional")) {
 		return nil
 	}
 	m.records[record.OrderID] = &copied
@@ -495,6 +494,7 @@ func (m *MockRepository) Reset() {
 	m.providerFetches = make([]ProviderFetchLog, 0)
 	m.ledgers = make(map[string][]*OrderLedger)
 	m.ledgerCharges = make(map[int64][]LedgerCharge)
+	m.categoryCache = make(map[string]CategoryCacheEntry)
 	m.nextRunID = 1
 	m.nextLedgerID = 1
 	m.nextChargeID = 1
@@ -797,4 +797,65 @@ func (m *MockRepository) ClearCategoryCache() (int64, error) {
 	removed := int64(len(m.categoryCache))
 	m.categoryCache = make(map[string]CategoryCacheEntry)
 	return removed, nil
+}
+
+// UpsertCachedCategoryPreserving mirrors Storage: it never overwrites an entry
+// whose source outranks the new entry's source.
+func (m *MockRepository) UpsertCachedCategoryPreserving(entry *CategoryCacheEntry) (bool, error) {
+	if entry == nil {
+		return false, fmt.Errorf("cache entry cannot be nil")
+	}
+	key := strings.ToLower(strings.TrimSpace(entry.CacheKey))
+	if key == "" {
+		key = strings.ToLower(strings.TrimSpace(entry.ItemName))
+	}
+	if key == "" {
+		return false, fmt.Errorf("cache_key is required")
+	}
+	if strings.TrimSpace(entry.CategoryID) == "" {
+		return false, fmt.Errorf("category_id is required")
+	}
+	if existing, ok := m.categoryCache[key]; ok && SourceRank(existing.Source) > SourceRank(entry.Source) {
+		return false, nil
+	}
+	if err := m.UpsertCachedCategory(entry); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// DeleteCachedCategoryIfSource removes the entry when its source matches.
+func (m *MockRepository) DeleteCachedCategoryIfSource(cacheKey, source string) (bool, error) {
+	key := strings.ToLower(strings.TrimSpace(cacheKey))
+	if existing, ok := m.categoryCache[key]; ok && existing.Source == source {
+		delete(m.categoryCache, key)
+		return true, nil
+	}
+	return false, nil
+}
+
+// PeekCachedCategory returns the entry without touching hit counters.
+func (m *MockRepository) PeekCachedCategory(cacheKey string) (*CategoryCacheEntry, error) {
+	entry, ok := m.categoryCache[strings.ToLower(strings.TrimSpace(cacheKey))]
+	if !ok {
+		return nil, nil
+	}
+	return &entry, nil
+}
+
+// ListRecentRecords returns successful, non-dry-run records processed since
+// the given time, optionally filtered by provider (case-insensitive).
+func (m *MockRepository) ListRecentRecords(since time.Time, provider string) ([]ProcessingRecord, error) {
+	out := []ProcessingRecord{}
+	for _, r := range m.records {
+		if r.Status != "success" || r.DryRun || r.ProcessedAt.Before(since) {
+			continue
+		}
+		if provider != "" && !strings.EqualFold(r.Provider, provider) {
+			continue
+		}
+		out = append(out, *r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ProcessedAt.After(out[j].ProcessedAt) })
+	return out, nil
 }

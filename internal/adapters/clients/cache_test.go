@@ -38,6 +38,10 @@ func (f *failingCacheRepo) UpsertCachedCategory(*storage.CategoryCacheEntry) err
 	return f.err
 }
 
+func (f *failingCacheRepo) UpsertCachedCategoryPreserving(*storage.CategoryCacheEntry) (bool, error) {
+	return false, f.err
+}
+
 func TestStorageCache_PersistsAcrossCategorizerInstances(t *testing.T) {
 	repo := storage.NewMockRepository()
 	cache := NewStorageCache(repo, discardLogger())
@@ -95,4 +99,33 @@ func TestStorageCache_GracefullyHandlesStorageErrors(t *testing.T) {
 	assert.False(t, ok)
 	assert.Empty(t, val)
 	nilRepoCache.SetDetailed("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
+	nilRepoCache.ReplaceStale("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
+	cache.ReplaceStale("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
+}
+
+func TestStorageCache_SelfHealsDeletedMonarchCategoryEvenWhenUserOrLearned(t *testing.T) {
+	repo := storage.NewMockRepository()
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey: "organic whole milk", ItemName: "Organic Whole Milk",
+		CategoryID: "deleted_cat", CategoryName: "Old Groceries", Source: storage.CacheSourceUser,
+	}))
+	chat := &stubChatClient{
+		resp: categorizer.CategorizationResult{
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Organic Whole Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.96},
+			},
+		},
+	}
+	items := []categorizer.Item{{Name: "Organic Whole Milk", Price: 5.49}}
+	categories := []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}}
+
+	cat := categorizer.NewCategorizer(chat, NewStorageCache(repo, discardLogger()), "gpt-6-luna")
+	_, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	assert.Equal(t, 1, chat.calls)
+
+	// Next run hits the healed cache entry instead of calling the LLM again.
+	_, err = cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	assert.Equal(t, 1, chat.calls, "stale user/learned entry pointing to deleted category must self-heal")
 }

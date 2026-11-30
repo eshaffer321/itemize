@@ -12,6 +12,49 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-11-30: `SaveRecord` clobbered `provisional` records on dry-run/failure, and unmapped LLM categories kept high confidence
+
+**Description:**
+1. `Storage.SaveRecord` (and `MockRepository.SaveRecord`) protected only `status = 'success' AND dry_run = 0` from being overwritten by a non-success/non-provisional row. When a real pending Monarch charge was stored as `status = 'provisional'`, a subsequent `-dry-run -force` (`status = 'dry-run', dry_run = 1`) or transient failure (`status = 'failed'`) overwrote the provisional row, losing the cached category/splits needed to reconcile the posted transaction. `recordSuccessWithResult` also wrote `order_transactions` rows during `-dry-run`.
+2. When the LLM returned an unknown/hallucinated category with high confidence (e.g., `0.95`), `Categorizer.CategorizeItems` cleared `cat.CategoryID = ""` without zeroing `cat.Confidence`, masking unmapped items from low-confidence checks (`< 0.75`). In addition, `convertSplits` did not populate `SplitDetail.CategoryName` or `SplitDetail.Items` when saving multi-category splits.
+
+**Test Case:**
+- `TestSaveRecord_DoesNotClobberProvisionalWithDryRunOrFailure`
+- `TestCategorizer_HallucinatedCategoryZeroesConfidence`
+- `TestStorageCache_SelfHealsDeletedMonarchCategoryEvenWhenUserOrLearned`
+
+**Root Cause:**
+- `SaveRecord`'s `ON CONFLICT ... WHERE NOT (...)` clause checked `processing_records.status = 'success'` instead of `IN ('success', 'provisional')` and did not check `excluded.dry_run = 1`.
+- `CategorizeItems` left `cat.Confidence` untouched on the unmapped fallback branch.
+
+**Fix Applied:**
+- Widened `SaveRecord`'s conflict guard in `sqlite.go` and `mock.go` to protect both `'success'` and `'provisional'` non-dry-run records against `dry_run = 1` or failed/pending overwrites, and skipped `recordOrderTransactions` / `saveLedgerIfAvailable` on dry-runs.
+- Zeroed `cat.Confidence = 0` when `cat.CategoryID` cannot be resolved in `CategorizeItems`, added `StaleCacheHealer` (`ReplaceStale`) so cache entries pointing to deleted/disabled Monarch categories self-heal, and populated `SplitDetail.CategoryName` and `SplitDetail.Items` in `convertSplitsWithDetails`.
+
+**Verification:**
+- All regression tests failed before the fix and pass after it; `go test -race ./...` passes.
+
+**Commit:** Included in the pull request for this feature.
+
+### 2026-11-30: Non-deterministic split order in `Splitter` from Go map iteration
+
+**Description:**
+`Splitter.createMultiCategorySplits` accumulated per-category item groups in a `map[string]*categoryGroup` and iterated over that map directly to emit `[]*monarch.TransactionSplit`. Because Go randomizes map iteration order, identical orders and categorizations produced differently ordered splits across runs, making interactive review diffs and split-order tests unstable.
+
+**Test Case:**
+- `TestBuildSplitResult_SplitOrderIsDeterministic`
+
+**Root Cause:**
+- `for _, group := range groups` iterated over an unordered `map[string]*categoryGroup` without tracking insertion order.
+
+**Fix Applied:**
+- Recorded each category group in a `groupOrder` slice on first item appearance in `buildMultiCategorySplits` (extracted alongside stateless `BuildSplitResult`) so splits are emitted deterministically in first-seen item order.
+
+**Verification:**
+- `TestBuildSplitResult_SplitOrderIsDeterministic` runs 50 iterations and verifies identical split ordering; `go test -race ./internal/domain/splitter/...` passes.
+
+**Commit:** Included in the pull request for this feature.
+
 ### 2026-11-30: Inconsistent `NeedsReview` handling across handlers and user-tag loss on consolidated/split transactions
 
 **Description:**

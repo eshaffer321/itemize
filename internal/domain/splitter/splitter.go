@@ -75,8 +75,22 @@ func (s *Splitter) SplitOrder(
 		return nil, err
 	}
 
+	return BuildSplitResult(order, transaction, items, result.Categorizations)
+}
+
+// BuildSplitResult is the pure half of SplitOrder: given per-item
+// categorizations (from the categorizer or edited by the user) it returns
+// either multi-category Monarch splits with proportional tax or single-category
+// metadata. It never calls the categorizer, so edits can be re-split without
+// another LLM round trip.
+func BuildSplitResult(
+	order providers.Order,
+	transaction *monarch.Transaction,
+	items []categorizer.Item,
+	categorizations []categorizer.ItemCategorization,
+) (*SplitResult, error) {
 	categoryGroups := make(map[string]bool)
-	for i, cat := range result.Categorizations {
+	for i, cat := range categorizations {
 		if i >= len(items) {
 			break
 		}
@@ -85,20 +99,21 @@ func (s *Splitter) SplitOrder(
 
 	out := &SplitResult{
 		Items:           items,
-		Categorizations: append([]categorizer.ItemCategorization(nil), result.Categorizations...),
+		Categorizations: append([]categorizer.ItemCategorization(nil), categorizations...),
 	}
 
 	if len(categoryGroups) == 1 {
-		if len(result.Categorizations) == 0 {
-			return nil, fmt.Errorf("no categorizations returned")
-		}
-		out.CategoryID = result.Categorizations[0].CategoryID
-		out.CategoryName = result.Categorizations[0].CategoryName
+		out.CategoryID = categorizations[0].CategoryID
+		out.CategoryName = categorizations[0].CategoryName
 		out.Notes = formatSingleCategoryNotes(order.GetItems(), out.CategoryName)
 		return out, nil
 	}
+	if len(categoryGroups) == 0 {
+		// Nothing categorized (e.g. no items): preserve legacy behavior.
+		return out, nil
+	}
 
-	splits, err := s.createMultiCategorySplits(order, transaction, result)
+	splits, err := buildMultiCategorySplits(order, transaction, categorizations)
 	if err != nil {
 		return nil, err
 	}
@@ -106,13 +121,18 @@ func (s *Splitter) SplitOrder(
 	return out, nil
 }
 
+func sanitizeNoteItemName(name string) string {
+	return strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(name))
+}
+
 func formatSingleCategoryNotes(orderItems []providers.OrderItem, categoryName string) string {
 	itemDetails := make([]string, 0, len(orderItems))
 	for _, orderItem := range orderItems {
+		name := sanitizeNoteItemName(orderItem.GetName())
 		if orderItem.GetQuantity() > 1 {
-			itemDetails = append(itemDetails, fmt.Sprintf("- %s (x%.0f) $%.2f", orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice()))
+			itemDetails = append(itemDetails, fmt.Sprintf("- %s (x%.0f) $%.2f", name, orderItem.GetQuantity(), orderItem.GetPrice()))
 		} else {
-			itemDetails = append(itemDetails, fmt.Sprintf("- %s $%.2f", orderItem.GetName(), orderItem.GetPrice()))
+			itemDetails = append(itemDetails, fmt.Sprintf("- %s $%.2f", name, orderItem.GetPrice()))
 		}
 	}
 	return fmt.Sprintf("%s:\n%s", categoryName, strings.Join(itemDetails, "\n"))
@@ -171,14 +191,16 @@ func (s *Splitter) CreateSplits(
 	}
 
 	// Multiple categories - create splits
-	return s.createMultiCategorySplits(order, transaction, result)
+	return buildMultiCategorySplits(order, transaction, result.Categorizations)
 }
 
-// createMultiCategorySplits creates splits for orders with multiple categories
-func (s *Splitter) createMultiCategorySplits(
+// buildMultiCategorySplits creates splits for orders with multiple categories.
+// Splits are emitted in order of each category's first appearance among the
+// items so output is deterministic.
+func buildMultiCategorySplits(
 	order providers.Order,
 	transaction *monarch.Transaction,
-	categorizationResult *categorizer.CategorizationResult,
+	categorizations []categorizer.ItemCategorization,
 ) ([]*monarch.TransactionSplit, error) {
 	// Group items by category
 	type categoryGroup struct {
@@ -189,12 +211,11 @@ func (s *Splitter) createMultiCategorySplits(
 	}
 
 	groups := make(map[string]*categoryGroup)
-	categoryIDs := make(map[string]string)
-	categoryNames := make(map[string]string)
+	var groupOrder []*categoryGroup
 
 	// Map categorizations back to items
 	orderItems := order.GetItems()
-	for i, cat := range categorizationResult.Categorizations {
+	for i, cat := range categorizations {
 		if i >= len(orderItems) {
 			break
 		}
@@ -206,18 +227,18 @@ func (s *Splitter) createMultiCategorySplits(
 		}
 
 		if groups[cat.CategoryID] == nil {
-			groups[cat.CategoryID] = &categoryGroup{
+			g := &categoryGroup{
 				categoryID:   cat.CategoryID,
 				categoryName: cat.CategoryName,
 				items:        []categorizer.Item{},
 				subtotal:     0.0,
 			}
+			groups[cat.CategoryID] = g
+			groupOrder = append(groupOrder, g)
 		}
 
 		groups[cat.CategoryID].items = append(groups[cat.CategoryID].items, item)
 		groups[cat.CategoryID].subtotal += item.Price
-		categoryIDs[cat.CategoryName] = cat.CategoryID
-		categoryNames[cat.CategoryID] = cat.CategoryName
 	}
 
 	// Calculate tax proportion
@@ -230,7 +251,7 @@ func (s *Splitter) createMultiCategorySplits(
 
 	// Create splits for each category
 	var splits []*monarch.TransactionSplit
-	for _, group := range groups {
+	for _, group := range groupOrder {
 		// Add proportional tax
 		categoryTax := group.subtotal * taxRate
 		categoryTotal := group.subtotal + categoryTax
@@ -254,10 +275,11 @@ func (s *Splitter) createMultiCategorySplits(
 		// Build item details for notes with prices
 		itemDetails := []string{}
 		for _, item := range group.items {
+			name := sanitizeNoteItemName(item.Name)
 			if item.Quantity > 1 {
-				itemDetails = append(itemDetails, fmt.Sprintf("- %s (x%d) $%.2f", item.Name, item.Quantity, item.Price))
+				itemDetails = append(itemDetails, fmt.Sprintf("- %s (x%d) $%.2f", name, item.Quantity, item.Price))
 			} else {
-				itemDetails = append(itemDetails, fmt.Sprintf("- %s $%.2f", item.Name, item.Price))
+				itemDetails = append(itemDetails, fmt.Sprintf("- %s $%.2f", name, item.Price))
 			}
 		}
 

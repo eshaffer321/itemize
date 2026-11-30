@@ -123,3 +123,23 @@ func TestFprintBannerFetchAndSummaryAvoidsDuplicateOrderErrors(t *testing.T) {
 	assert.Contains(t, summary, "return ledger unavailable")
 	assert.NotContains(t, summary, "order 1: no match")
 }
+
+func TestRenderOrderReport_SkippedByUserAndUserSourceCounts(t *testing.T) {
+	var buf bytes.Buffer
+	RenderOrderReport(&buf, sync.OrderReport{
+		OrderID:    "ORD-SKIP",
+		OrderTotal: 42.50,
+		Outcome:    sync.OutcomeSkippedByUser,
+		Reason:     "skipped by user",
+	}, false, false)
+	assert.Contains(t, buf.String(), "ORD-SKIP")
+	assert.Contains(t, buf.String(), "skipped: skipped by user")
+	assert.NotContains(t, buf.String(), "matched")
+
+	buf.Reset()
+	FprintSyncSummary(&buf, &sync.Result{
+		ProcessedCount: 1,
+		Sources:        sync.SourceCounts{User: 2},
+	}, nil, true, true)
+	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 2 user")
+}

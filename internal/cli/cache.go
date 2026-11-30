@@ -55,19 +55,24 @@ func runCacheList(repo storage.CategoryCacheRepository, args []string, out io.Wr
 	}
 
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ITEM\tCATEGORY\tHITS\tMODEL\tLAST USED")
+	_, _ = fmt.Fprintln(tw, "ITEM\tCATEGORY\tSOURCE\tHITS\tMODEL\tLAST USED")
 	for _, e := range entries {
 		catDisplay := e.CategoryName
 		if catDisplay == "" {
 			catDisplay = e.CategoryID
 		}
+		source := e.Source
+		if source == "" {
+			source = storage.CacheSourceLLM
+		}
 		lastUsed := ""
 		if !e.LastUsedAt.IsZero() {
 			lastUsed = e.LastUsedAt.Local().Format("2006-01-02")
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\n",
 			e.ItemName,
 			catDisplay,
+			source,
 			e.HitCount,
 			e.Model,
 			lastUsed,

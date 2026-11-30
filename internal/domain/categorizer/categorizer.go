@@ -31,6 +31,10 @@ const (
 	SourceRule  = "rule"
 	SourceCache = "cache"
 	SourceLLM   = "llm"
+	// SourceUser marks a category the user chose interactively.
+	SourceUser = "user"
+	// SourceLearned marks a category learned from a manual Monarch correction.
+	SourceLearned = "learned"
 
 	// LowConfidenceThreshold marks LLM categorizations below this confidence score
 	// as uncertain (for CLI callouts and Monarch NeedsReview flagging).
@@ -53,6 +57,11 @@ func HasLowConfidenceLLM(cats []ItemCategorization, threshold float64) bool {
 		}
 	}
 	return false
+}
+
+// NormalizeItemName returns the cache key used for an item name.
+func NormalizeItemName(name string) string {
+	return strings.ToLower(strings.TrimSpace(name))
 }
 
 // ItemCategorization represents the categorization result for a single item
@@ -115,6 +124,14 @@ type Cache interface {
 type RichCache interface {
 	Cache
 	SetDetailed(key, itemName, categoryID, categoryName, model string)
+}
+
+// StaleCacheHealer is an optional extension of Cache implemented by persistent
+// caches so an entry whose Monarch category was deleted or disabled can be
+// replaced once the LLM assigns an active category (even if the stale row had
+// user/learned provenance).
+type StaleCacheHealer interface {
+	ReplaceStale(key, itemName, categoryID, categoryName, model string)
 }
 
 // Categorizer handles item categorization using a pluggable LLM backend.
@@ -181,6 +198,7 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 	// preserving exact input indices.
 	var uncachedItems []Item
 	var uncachedIndices []int
+	staleIndices := make(map[int]bool)
 	for i, item := range items {
 		// 1. Deterministic user rules take precedence over cache and LLM.
 		if cat, matched := matchRule(c.rules, item, categoryByName); matched {
@@ -208,6 +226,7 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 					}
 					continue
 				}
+				staleIndices[i] = true
 			}
 		}
 
@@ -252,14 +271,24 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 			cat.CategoryID = matched.ID
 			cat.CategoryName = matched.Name
 		} else {
-			// No valid match — zero out the ID so callers know to skip category update.
+			// No valid match — zero out the ID and confidence so callers know
+			// to skip category update and -review-low flags the item.
 			cat.CategoryID = ""
+			cat.Confidence = 0
 		}
 
 		// Cache valid IDs under the original input item's normalized name.
 		if cat.CategoryID != "" && c.cache != nil {
 			normalizedName := c.normalizeItemName(origItem.Name)
-			if rich, ok := c.cache.(RichCache); ok {
+			if staleIndices[origIdx] {
+				if healer, ok := c.cache.(StaleCacheHealer); ok {
+					healer.ReplaceStale(normalizedName, origItem.Name, cat.CategoryID, cat.CategoryName, c.Model)
+				} else if rich, ok := c.cache.(RichCache); ok {
+					rich.SetDetailed(normalizedName, origItem.Name, cat.CategoryID, cat.CategoryName, c.Model)
+				} else {
+					c.cache.Set(normalizedName, cat.CategoryID)
+				}
+			} else if rich, ok := c.cache.(RichCache); ok {
 				rich.SetDetailed(normalizedName, origItem.Name, cat.CategoryID, cat.CategoryName, c.Model)
 			} else {
 				c.cache.Set(normalizedName, cat.CategoryID)
@@ -440,5 +469,5 @@ Return the result as a JSON object with this structure:
 
 // normalizeItemName normalizes an item name for cache key
 func (c *Categorizer) normalizeItemName(name string) string {
-	return strings.ToLower(strings.TrimSpace(name))
+	return NormalizeItemName(name)
 }

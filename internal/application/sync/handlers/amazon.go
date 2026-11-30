@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/allocator"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/domain/validator"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -112,6 +113,19 @@ type ProcessResult struct {
 	// Debug/reconciliation audit fields
 	MatchDiagnosticsJSON   string
 	ReconciledTransactions []*monarch.Transaction
+
+	// Review is set when the order went through interactive review.
+	Review *ReviewOutcome
+	// SkippedReviews holds review outcomes from skipped sub-charges (e.g. an
+	// inline refund skipped after the parent purchase was approved) so their
+	// fresh LLM cache guesses are still rolled back.
+	SkippedReviews []*ReviewOutcome
+	// RecordedItems, when non-empty, overrides order.GetItems() when persisting
+	// the processing record (e.g. a refund-only Walmart order so the parent
+	// purchase's items are not recorded against the refund transaction).
+	RecordedItems []providers.OrderItem
+	// QuitRequested is set when the user chose to stop processing further orders.
+	QuitRequested bool
 }
 
 // RefundProcessResult describes a refund transaction categorized for an order.
@@ -124,6 +138,7 @@ type RefundProcessResult struct {
 	MonarchNotes     string
 	CategorizedItems []categorizer.Item
 	Categorizations  []categorizer.ItemCategorization
+	Review           *ReviewOutcome
 }
 
 // AmazonHandler processes Amazon orders with pro-rata allocation
@@ -134,6 +149,7 @@ type AmazonHandler struct {
 	monarch      MonarchClient
 	syncMeta     SyncMetadataConfig
 	logger       *slog.Logger
+	reviewer
 }
 
 // SetSyncMetadata configures NeedsReview and optional sync-tag behavior.
@@ -329,23 +345,32 @@ func (h *AmazonHandler) ProcessOrder(
 		return result, nil
 	}
 
-	// Step 5: Consolidate multi-transaction matches
+	// Step 5: Consolidate multi-transaction matches. When reviewing
+	// interactively, consolidation is deferred until the user approves so a
+	// skip/quit never leaves merged or deleted transactions behind.
 	result.MatchedTransactionCount = len(matchedTxns)
-	if consolidatedTxn == nil {
+	deferConsolidation := h.reviewing() && len(matchedTxns) > 1 && consolidatedTxn == nil
+	consolidate := func() error {
+		consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, order, dryRun)
+		if err != nil {
+			return fmt.Errorf("consolidation error: %w", err)
+		}
+		consolidatedTxn = consolidationResult.ConsolidatedTransaction
+		h.logInfo("Consolidated transactions",
+			"order_id", order.GetID(),
+			"consolidated_id", consolidatedTxn.ID,
+			"original_count", len(matchedTxns))
+		return nil
+	}
+	if consolidatedTxn == nil && !deferConsolidation {
 		if len(matchedTxns) > 1 {
-			consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, order, dryRun)
-			if err != nil {
-				return nil, fmt.Errorf("consolidation error: %w", err)
+			if err := consolidate(); err != nil {
+				return nil, err
 			}
-			consolidatedTxn = consolidationResult.ConsolidatedTransaction
-			h.logInfo("Consolidated transactions",
-				"order_id", order.GetID(),
-				"consolidated_id", consolidatedTxn.ID,
-				"original_count", len(matchedTxns))
 		} else if len(matchedTxns) == 1 {
 			consolidatedTxn = matchedTxns[0]
 		}
-	} else if result.MatchedTransactionCount == 0 {
+	} else if consolidatedTxn != nil && result.MatchedTransactionCount == 0 {
 		result.MatchedTransactionCount = 1
 	}
 
@@ -396,11 +421,37 @@ func (h *AmazonHandler) ProcessOrder(
 		baseItems:   orderItems,
 	}
 
-	// Step 8: Categorize and create splits
-	splitRes, err := splitOrderWithDetails(ctx, h.splitter, allocatedOrder, consolidatedTxn, catCategories, monarchCategories)
-	if err != nil {
-		return nil, err
+	// Step 8: Categorize and create splits (reviewed interactively when enabled)
+	var splitRes *splitter.SplitResult
+	var outcome *ReviewOutcome
+	if deferConsolidation {
+		approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, allocatedOrder, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+		if reviewErr != nil {
+			return nil, reviewErr
+		}
+		if skip != nil {
+			return skip, nil
+		}
+		if err := consolidate(); err != nil {
+			return nil, err
+		}
+		splitRes, err = splitter.BuildSplitResult(allocatedOrder, consolidatedTxn, approved.items, approved.categorizations)
+		if err != nil {
+			return nil, err
+		}
+		outcome = approved.review
+	} else {
+		var skip *ProcessResult
+		splitRes, outcome, skip, err = h.splitForApply(ctx, h.splitter, allocatedOrder, consolidatedTxn, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+		if err != nil {
+			return nil, err
+		}
+		if skip != nil {
+			releaseTransactions(usedTxnIDs, matchedTxns...)
+			return skip, nil
+		}
 	}
+	result.Review = outcome
 
 	result.Splits = splitRes.Splits
 	result.CategorizedItems = splitRes.Items
