@@ -310,3 +310,46 @@ openai:
 	brokenCfg := LoadOrEnv_WithPath(brokenPath)
 	assert.Contains(t, brokenCfg.LoadWarning, "failed to parse")
 }
+
+func TestMonarchConfig_SyncTagAndReviewLowConfidence(t *testing.T) {
+	var zero MonarchConfig
+	assert.True(t, zero.IsReviewLowConfidenceEnabled())
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	content := `
+monarch:
+  cookie: "sessionid=abc"
+  sync_tag: "itemized"
+  sync_tag_color: "#112233"
+  review_low_confidence: false
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
+
+	cfg, err := Load(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, "itemized", cfg.Monarch.SyncTag)
+	assert.Equal(t, "#112233", cfg.Monarch.SyncTagColor)
+	assert.False(t, cfg.Monarch.IsReviewLowConfidenceEnabled())
+
+	// Explicit env vars override config.yaml values
+	t.Setenv("MONARCH_SYNC_TAG", "env-tag")
+	t.Setenv("MONARCH_SYNC_TAG_COLOR", "#445566")
+	t.Setenv("MONARCH_REVIEW_LOW_CONFIDENCE", "true")
+	overridden := LoadOrEnv_WithPath(configPath)
+	assert.Equal(t, "env-tag", overridden.Monarch.SyncTag)
+	assert.Equal(t, "#445566", overridden.Monarch.SyncTagColor)
+	assert.True(t, overridden.Monarch.IsReviewLowConfidenceEnabled())
+
+	// Invalid bool env leaves existing value untouched
+	t.Setenv("MONARCH_REVIEW_LOW_CONFIDENCE", "maybe")
+	invalidBool := LoadOrEnv_WithPath(configPath)
+	assert.False(t, invalidBool.Monarch.IsReviewLowConfidenceEnabled())
+
+	// LoadFromEnv reads false/0 values
+	t.Setenv("MONARCH_REVIEW_LOW_CONFIDENCE", "0")
+	fromEnv := LoadFromEnv()
+	assert.False(t, fromEnv.Monarch.IsReviewLowConfidenceEnabled())
+	assert.Equal(t, "env-tag", fromEnv.Monarch.SyncTag)
+	assert.Equal(t, "#445566", fromEnv.Monarch.SyncTagColor)
+}

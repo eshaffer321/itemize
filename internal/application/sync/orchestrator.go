@@ -271,6 +271,12 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
+	// 4b. Resolve optional Monarch sync tag (no-op when disabled or in dry-run)
+	if err := o.resolveSyncTag(ctx, opts); err != nil {
+		o.completeFailedRun(1)
+		return nil, err
+	}
+
 	result.FetchSummary = FetchSummary{
 		OrdersFetched:      len(orders),
 		TransactionsCount:  len(providerTransactions),

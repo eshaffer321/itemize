@@ -31,7 +31,29 @@ const (
 	SourceRule  = "rule"
 	SourceCache = "cache"
 	SourceLLM   = "llm"
+
+	// LowConfidenceThreshold marks LLM categorizations below this confidence score
+	// as uncertain (for CLI callouts and Monarch NeedsReview flagging).
+	LowConfidenceThreshold = 0.75
 )
+
+// HasLowConfidenceLLM reports whether any item was categorized by the LLM with
+// confidence below threshold (or without a valid Monarch category ID).
+// If threshold <= 0, LowConfidenceThreshold is used.
+func HasLowConfidenceLLM(cats []ItemCategorization, threshold float64) bool {
+	if threshold <= 0 {
+		threshold = LowConfidenceThreshold
+	}
+	for _, cat := range cats {
+		if cat.Source != SourceLLM {
+			continue
+		}
+		if cat.Confidence < threshold || strings.TrimSpace(cat.CategoryID) == "" {
+			return true
+		}
+	}
+	return false
+}
 
 // ItemCategorization represents the categorization result for a single item
 type ItemCategorization struct {

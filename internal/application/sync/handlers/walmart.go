@@ -49,7 +49,13 @@ type WalmartHandler struct {
 	monarch       MonarchClient
 	ledgerStorage LedgerStorage
 	syncRunID     int64
+	syncMeta      SyncMetadataConfig
 	logger        *slog.Logger
+}
+
+// SetSyncMetadata configures NeedsReview and optional sync-tag behavior.
+func (h *WalmartHandler) SetSyncMetadata(cfg SyncMetadataConfig) {
+	h.syncMeta = cfg
 }
 
 // NewWalmartHandler creates a new Walmart order handler
@@ -658,17 +664,21 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 		result.MonarchNotes = notes
 
 		if !dryRun {
+			needsReview := ShouldReviewOrder(result.Categorizations, categoryID != "", h.syncMeta)
 			params := &monarch.UpdateTransactionParams{
-				CategoryID: &categoryID,
-				Notes:      &notes,
+				Notes: &notes,
 			}
-			if err := h.monarch.UpdateTransaction(ctx, transaction.ID, params); err != nil {
+			if categoryID != "" {
+				params.CategoryID = &categoryID
+			}
+			if err := ApplySingleTransaction(ctx, h.monarch, transaction, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 				return nil, fmt.Errorf("update transaction error: %w", err)
 			}
 			h.logDebug("Updated transaction category",
 				"order_id", order.GetID(),
 				"transaction_id", transaction.ID,
-				"category_id", categoryID)
+				"category_id", categoryID,
+				"needs_review", needsReview)
 		} else {
 			h.logDebug("[DRY RUN] Would update transaction category",
 				"order_id", order.GetID(),
@@ -677,13 +687,15 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 	} else {
 		// Multiple categories - apply splits
 		if !dryRun {
-			if err := h.monarch.UpdateSplits(ctx, transaction.ID, splitRes.Splits); err != nil {
+			needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
+			if err := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 				return nil, fmt.Errorf("update splits error: %w", err)
 			}
 			h.logDebug("Applied splits",
 				"order_id", order.GetID(),
 				"transaction_id", transaction.ID,
-				"split_count", len(splitRes.Splits))
+				"split_count", len(splitRes.Splits),
+				"needs_review", needsReview)
 		} else {
 			h.logDebug("[DRY RUN] Would apply splits",
 				"order_id", order.GetID(),

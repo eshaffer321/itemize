@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -180,6 +181,8 @@ func (c *Consolidator) updatePrimaryTransaction(
 		"new_amount", newAmount,
 	)
 
+	preservedTags := handlers.MergeTags(allTransactions...)
+
 	if dryRun {
 		c.logger.Info("[DRY RUN] Would update transaction",
 			"transaction_id", primary.ID,
@@ -190,6 +193,7 @@ func (c *Consolidator) updatePrimaryTransaction(
 		updated := *primary
 		updated.Amount = newAmount
 		updated.Notes = note
+		updated.Tags = preservedTags
 		return &updated, nil
 	}
 
@@ -220,6 +224,40 @@ func (c *Consolidator) updatePrimaryTransaction(
 			"transaction_id", primary.ID,
 			"attempt", attempt,
 			"error", err)
+	}
+
+	// Carry forward the full merged tag set from all source transactions so
+	// downstream split/tag updates never drop tags from primary or deleted extras.
+	if len(preservedTags) > 0 {
+		updated.Tags = preservedTags
+	}
+
+	// If any extra transaction carried tags not already on primary, persist the
+	// merged tag set onto primary BEFORE deleting the extra transactions so user
+	// tags are never lost even when sync_tag is disabled or already present.
+	allTagIDs, _ := handlers.MergeTagIDs(preservedTags)
+	mergedTagIDs, extraTagsAdded := handlers.MergeTagIDs(primary.Tags, allTagIDs...)
+	if extraTagsAdded && c.client != nil && c.client.Tags != nil {
+		var tagErr error
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			start := time.Now()
+			tagErr = c.client.Tags.SetTransactionTags(ctx, primary.ID, mergedTagIDs...)
+			duration := time.Since(start).Milliseconds()
+			c.logAPICall(order.GetID(), "Tags.SetTransactionTags", map[string]any{
+				"transaction_id": primary.ID,
+				"tag_ids":        mergedTagIDs,
+			}, map[string]any{"ok": tagErr == nil}, tagErr, duration)
+			if tagErr == nil {
+				break
+			}
+			if attempt == maxAttempts || !isRetryableMonarchError(ctx, tagErr) {
+				return nil, fmt.Errorf("failed to preserve tags on consolidated transaction %s: %w", primary.ID, tagErr)
+			}
+			c.logger.Warn("Transient consolidated tag update failed; retrying",
+				"transaction_id", primary.ID,
+				"attempt", attempt,
+				"error", tagErr)
+		}
 	}
 
 	c.logger.Info("Updated primary transaction",

@@ -15,7 +15,7 @@ import (
 
 // LowConfidenceThreshold marks LLM categorizations below this confidence score
 // for inline callout in CLI output.
-const LowConfidenceThreshold = 0.75
+const LowConfidenceThreshold = categorizer.LowConfidenceThreshold
 
 // OrderOutcome describes the disposition of a single order or refund during a sync run.
 type OrderOutcome string

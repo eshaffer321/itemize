@@ -113,6 +113,14 @@ func (m *processOrderTestMonarch) UpdateSplits(ctx context.Context, id string, s
 	return nil
 }
 
+func (m *processOrderTestMonarch) GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error) {
+	return nil, nil
+}
+
+func (m *processOrderTestMonarch) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
+	return nil
+}
+
 // mockSplitterAdapter implements handlers.CategorySplitter for testing
 type mockSplitterAdapter struct {
 	splitter *splitter.Splitter
@@ -496,4 +504,138 @@ func TestProcessOrder_GenericMatching_TransactionAlreadyUsed(t *testing.T) {
 	assert.Contains(t, err.Error(), "no matching transaction")
 	assert.False(t, processed)
 	assert.False(t, skipped)
+}
+
+type mockMonarchTagService struct {
+	tags         []*monarch.Tag
+	listErr      error
+	createTag    *monarch.Tag
+	createErr    error
+	setTagErrors []error
+	setCalls     int
+	lastSetID    string
+	lastSetTags  []string
+}
+
+func (m *mockMonarchTagService) List(context.Context) ([]*monarch.Tag, error) {
+	return m.tags, m.listErr
+}
+
+func (m *mockMonarchTagService) Create(_ context.Context, name, color string) (*monarch.Tag, error) {
+	if m.createErr != nil {
+		return nil, m.createErr
+	}
+	if m.createTag != nil {
+		return m.createTag, nil
+	}
+	return &monarch.Tag{ID: "new-tag", Name: name, Color: color}, nil
+}
+
+func (m *mockMonarchTagService) SetTransactionTags(_ context.Context, id string, tagIDs ...string) error {
+	m.setCalls++
+	m.lastSetID = id
+	m.lastSetTags = append([]string(nil), tagIDs...)
+	if len(m.setTagErrors) >= m.setCalls && m.setTagErrors[m.setCalls-1] != nil {
+		return m.setTagErrors[m.setCalls-1]
+	}
+	return nil
+}
+
+func TestMonarchAdapter_TagOperationsAndRetry(t *testing.T) {
+	store := storage.NewMockRepository()
+	tagSvc := &mockMonarchTagService{
+		tags: []*monarch.Tag{{ID: "t-1", Name: "itemized"}},
+		setTagErrors: []error{
+			monarch.WrapError(monarch.ErrServerError, "SERVER_ERROR", "server error: 502 (Bad Gateway)"),
+			nil,
+		},
+	}
+	adapter := &monarchAdapter{
+		client:  &monarch.Client{Tags: tagSvc},
+		storage: store,
+		logger:  reconciliationTestLogger(),
+		runID:   77,
+	}
+
+	ctx := withAuditContext(context.Background(), "ORDER-TAG-RETRY", false)
+
+	tags, err := adapter.ListTags(ctx)
+	require.NoError(t, err)
+	require.Len(t, tags, 1)
+
+	created, err := adapter.CreateTag(ctx, "itemized", "")
+	require.NoError(t, err)
+	assert.Equal(t, "new-tag", created.ID)
+	assert.NotEmpty(t, created.Color)
+
+	err = adapter.SetTransactionTags(ctx, "txn-tag-1", "user-tag", "new-tag")
+	require.NoError(t, err)
+	assert.Equal(t, 2, tagSvc.setCalls, "should retry transient 502 once")
+	assert.Equal(t, "txn-tag-1", tagSvc.lastSetID)
+	assert.Equal(t, []string{"user-tag", "new-tag"}, tagSvc.lastSetTags)
+
+	calls, err := store.GetAPICallsByOrderID("ORDER-TAG-RETRY")
+	require.NoError(t, err)
+	assert.Len(t, calls, 6, "2 for CreateTag + 4 for two SetTransactionTags attempts")
+}
+
+type retryTagService struct {
+	listErrors   []error
+	createErrors []error
+	listCalls    int
+	createCalls  int
+}
+
+func (r *retryTagService) List(context.Context) ([]*monarch.Tag, error) {
+	r.listCalls++
+	if len(r.listErrors) >= r.listCalls && r.listErrors[r.listCalls-1] != nil {
+		return nil, r.listErrors[r.listCalls-1]
+	}
+	return []*monarch.Tag{{ID: "t1", Name: "itemized"}}, nil
+}
+
+func (r *retryTagService) Create(_ context.Context, name, color string) (*monarch.Tag, error) {
+	r.createCalls++
+	if len(r.createErrors) >= r.createCalls && r.createErrors[r.createCalls-1] != nil {
+		return nil, r.createErrors[r.createCalls-1]
+	}
+	return &monarch.Tag{ID: "t-created", Name: name, Color: color}, nil
+}
+
+func (r *retryTagService) SetTransactionTags(context.Context, string, ...string) error {
+	return nil
+}
+
+func TestMonarchAdapter_ListAndCreateTagRetryAndNilGuard(t *testing.T) {
+	nilAdapter := &monarchAdapter{}
+	_, err := nilAdapter.ListTags(context.Background())
+	require.Error(t, err)
+	_, err = nilAdapter.CreateTag(context.Background(), "itemized", "")
+	require.Error(t, err)
+	require.NoError(t, nilAdapter.SetTransactionTags(context.Background(), "txn-1", "tag-1"))
+
+	svc := &retryTagService{
+		listErrors: []error{
+			monarch.WrapError(monarch.ErrServerError, "SERVER_ERROR", "server error: 503 (Service Unavailable)"),
+			nil,
+		},
+		createErrors: []error{
+			monarch.WrapError(monarch.ErrServerError, "SERVER_ERROR", "server error: 502 (Bad Gateway)"),
+			nil,
+		},
+	}
+	adapter := &monarchAdapter{
+		client: &monarch.Client{Tags: svc},
+		logger: reconciliationTestLogger(),
+	}
+
+	tags, err := adapter.ListTags(context.Background())
+	require.NoError(t, err)
+	require.Len(t, tags, 1)
+	assert.Equal(t, 2, svc.listCalls)
+
+	created, err := adapter.CreateTag(context.Background(), "itemized", "#123456")
+	require.NoError(t, err)
+	assert.Equal(t, "t-created", created.ID)
+	assert.Equal(t, 2, svc.createCalls)
 }

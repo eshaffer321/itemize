@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -23,6 +25,7 @@ type transactionReconciliationClient interface {
 	GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error)
 	UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error
 	UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error
+	SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error
 }
 
 // reconcileStoredOrder handles an order whose desired Monarch state is already
@@ -180,6 +183,8 @@ func (o *Orchestrator) reconcileStoredOrder(
 		if applyErr := o.applyCachedState(ctx, record, transaction); applyErr != nil {
 			return true, false, false, nil, applyErr
 		}
+	} else if stateMatches && (redirected || record.Status == provisionalStatus) && !dryRun {
+		o.ensureReconciledMetadata(ctx, record, transaction)
 	}
 
 	if !dryRun {
@@ -227,6 +232,11 @@ func (o *Orchestrator) cachedStateMatches(
 ) (bool, error) {
 	if len(record.Splits) == 0 {
 		if record.CategoryID == "" {
+			// Unmapped single-category provisional orders write item notes without a
+			// CategoryID; already-reconciled multi-row records carry SplitCount > 0.
+			if record.SplitCount == 0 && record.MonarchNotes != "" {
+				return transaction.Notes == record.MonarchNotes, nil
+			}
 			return true, nil
 		}
 		if transaction.Category == nil || transaction.Category.ID != record.CategoryID {
@@ -247,6 +257,7 @@ func (o *Orchestrator) applyCachedState(
 	record *storage.ProcessingRecord,
 	transaction *monarch.Transaction,
 ) error {
+	cats := recordCategorizations(record)
 	if len(record.Splits) > 0 {
 		splits := make([]*monarch.TransactionSplit, len(record.Splits))
 		total := 0.0
@@ -265,27 +276,188 @@ func (o *Orchestrator) applyCachedState(
 				transaction.Amount,
 			)
 		}
-		if err := o.reconciliationClient.UpdateSplits(ctx, transaction.ID, splits); err != nil {
+		needsReview := handlers.ShouldReviewOrder(cats, true, o.syncMeta)
+		if err := handlers.ApplySplitTransaction(
+			ctx,
+			o.reconciliationClient,
+			transaction,
+			splits,
+			needsReview,
+			o.syncMeta,
+			o.logger,
+			record.OrderID,
+		); err != nil {
 			return fmt.Errorf("restore cached splits on transaction %s: %w", transaction.ID, err)
 		}
 		return nil
 	}
 
 	if record.CategoryID == "" {
+		if record.SplitCount > 0 || record.MonarchNotes == "" {
+			return nil
+		}
+		notes := record.MonarchNotes
+		needsReview := handlers.ShouldReviewOrder(cats, false, o.syncMeta)
+		params := &monarch.UpdateTransactionParams{
+			Notes: &notes,
+		}
+		if err := handlers.ApplySingleTransaction(
+			ctx,
+			o.reconciliationClient,
+			transaction,
+			params,
+			needsReview,
+			o.syncMeta,
+			o.logger,
+			record.OrderID,
+		); err != nil {
+			return fmt.Errorf("restore cached notes on transaction %s: %w", transaction.ID, err)
+		}
 		return nil
 	}
 	categoryID := record.CategoryID
 	notes := record.MonarchNotes
-	reviewed := false
+	needsReview := handlers.ShouldReviewOrder(cats, true, o.syncMeta)
 	params := &monarch.UpdateTransactionParams{
-		CategoryID:  &categoryID,
-		Notes:       &notes,
-		NeedsReview: &reviewed,
+		CategoryID: &categoryID,
+		Notes:      &notes,
 	}
-	if err := o.reconciliationClient.UpdateTransaction(ctx, transaction.ID, params); err != nil {
+	if err := handlers.ApplySingleTransaction(
+		ctx,
+		o.reconciliationClient,
+		transaction,
+		params,
+		needsReview,
+		o.syncMeta,
+		o.logger,
+		record.OrderID,
+	); err != nil {
 		return fmt.Errorf("restore cached category on transaction %s: %w", transaction.ID, err)
 	}
 	return nil
+}
+
+func (o *Orchestrator) ensureReconciledMetadata(
+	ctx context.Context,
+	record *storage.ProcessingRecord,
+	transaction *monarch.Transaction,
+) {
+	if record == nil || transaction == nil {
+		return
+	}
+	// Already-split read-only reconciled records (SplitCount > 0 with no Splits/CategoryID) make no mutations.
+	if len(record.Splits) == 0 && record.CategoryID == "" && (record.SplitCount > 0 || record.MonarchNotes == "") {
+		return
+	}
+
+	hasValidCategory := len(record.Splits) > 0 || record.CategoryID != ""
+	expectedNeedsReview := handlers.ShouldReviewOrder(recordCategorizations(record), hasValidCategory, o.syncMeta)
+	if transaction.NeedsReview != expectedNeedsReview {
+		if err := o.reconciliationClient.UpdateTransaction(ctx, transaction.ID, &monarch.UpdateTransactionParams{
+			NeedsReview: &expectedNeedsReview,
+		}); err != nil {
+			o.logger.Warn("Failed to reconcile review state on posted transaction",
+				"order_id", record.OrderID,
+				"transaction_id", transaction.ID,
+				"needs_review", expectedNeedsReview,
+				"error", err)
+		}
+	}
+
+	var desiredTags []string
+	var parentChanged bool
+	if o.syncMeta.SyncTagID != "" {
+		desiredTags, parentChanged = handlers.MergeTagIDs(transaction.Tags, o.syncMeta.SyncTagID)
+	} else {
+		desiredTags, _ = handlers.MergeTagIDs(transaction.Tags)
+	}
+	if parentChanged {
+		if err := o.reconciliationClient.SetTransactionTags(ctx, transaction.ID, desiredTags...); err != nil {
+			o.logger.Warn("Failed to apply sync tag to posted transaction",
+				"order_id", record.OrderID,
+				"transaction_id", transaction.ID,
+				"tag_id", o.syncMeta.SyncTagID,
+				"error", err)
+		}
+	}
+
+	if len(record.Splits) == 0 || (!expectedNeedsReview && len(desiredTags) == 0) {
+		return
+	}
+
+	splits, err := o.reconciliationClient.GetSplits(ctx, transaction.ID)
+	if err != nil {
+		o.logger.Warn("Failed to load split children for posted metadata sync",
+			"order_id", record.OrderID,
+			"transaction_id", transaction.ID,
+			"error", err)
+		return
+	}
+	for _, child := range splits {
+		if child == nil || strings.TrimSpace(child.ID) == "" {
+			continue
+		}
+		childDetails, getErr := o.reconciliationClient.GetTransaction(ctx, child.ID)
+		if getErr != nil || childDetails == nil || childDetails.Transaction == nil {
+			o.logger.Warn("Could not load split child details; skipping child metadata sync to preserve existing tags",
+				"order_id", record.OrderID,
+				"transaction_id", child.ID,
+				"parent_transaction_id", transaction.ID,
+				"error", getErr)
+			continue
+		}
+		if expectedNeedsReview && !childDetails.NeedsReview {
+			if err := o.reconciliationClient.UpdateTransaction(ctx, child.ID, &monarch.UpdateTransactionParams{
+				NeedsReview: &expectedNeedsReview,
+			}); err != nil {
+				o.logger.Warn("Failed to reconcile review state on posted split child",
+					"order_id", record.OrderID,
+					"transaction_id", child.ID,
+					"error", err)
+			}
+		}
+		if len(desiredTags) > 0 {
+			childTags, childChanged := handlers.MergeTagIDs(childDetails.Tags, desiredTags...)
+			if childChanged {
+				if err := o.reconciliationClient.SetTransactionTags(ctx, child.ID, childTags...); err != nil {
+					o.logger.Warn("Failed to apply tags to posted split child",
+						"order_id", record.OrderID,
+						"transaction_id", child.ID,
+						"error", err)
+				}
+			}
+		}
+	}
+}
+
+func recordCategorizations(record *storage.ProcessingRecord) []categorizer.ItemCategorization {
+	if record == nil || len(record.Items) == 0 {
+		return nil
+	}
+	var cats []categorizer.ItemCategorization
+	for _, item := range record.Items {
+		if item.Source == "" {
+			continue
+		}
+		catID := ""
+		if !item.Unmapped {
+			catID = item.CategoryID
+			if catID == "" {
+				catID = record.CategoryID
+			}
+			if catID == "" && item.Category != "" {
+				catID = item.Category
+			}
+		}
+		cats = append(cats, categorizer.ItemCategorization{
+			ItemName:     item.Name,
+			CategoryID:   catID,
+			CategoryName: item.Category,
+			Confidence:   item.Confidence,
+			Source:       item.Source,
+		})
+	}
+	return cats
 }
 
 func findPostedReplacement(
@@ -354,6 +526,11 @@ func sameIDSafeRepairNeeded(record *storage.ProcessingRecord, transaction *monar
 		return false
 	}
 	if record.CategoryID == "" {
+		return false
+	}
+	if transaction.Category != nil &&
+		transaction.Category.ID == record.CategoryID &&
+		(record.MonarchNotes == "" || transaction.Notes == record.MonarchNotes) {
 		return false
 	}
 	return transaction.Category == nil ||

@@ -73,6 +73,10 @@ type OrderItem struct {
 	UnitPrice  float64 `json:"unit_price"`
 	TotalPrice float64 `json:"total_price"`
 	Category   string  `json:"category,omitempty"`
+	CategoryID string  `json:"category_id,omitempty"`
+	Source     string  `json:"source,omitempty"`
+	Confidence float64 `json:"confidence,omitempty"`
+	Unmapped   bool    `json:"unmapped,omitempty"`
 }
 
 // SplitDetail represents how the transaction was split

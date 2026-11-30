@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -57,6 +59,12 @@ type Result struct {
 	OrderReports         []OrderReport
 }
 
+// monarchTagClient resolves and creates Monarch household transaction tags.
+type monarchTagClient interface {
+	ListTags(ctx context.Context) ([]*monarch.Tag, error)
+	CreateTag(ctx context.Context, name, color string) (*monarch.Tag, error)
+}
+
 // Orchestrator runs the sync process
 type Orchestrator struct {
 	provider       providers.OrderProvider
@@ -68,6 +76,8 @@ type Orchestrator struct {
 	walmartHandler *handlers.WalmartHandler
 	simpleHandler  *handlers.SimpleHandler
 	monarchAdapter *monarchAdapter
+	tagClient      monarchTagClient
+	syncMeta       handlers.SyncMetadataConfig
 	// reconciliationClient resolves pending transaction IDs to their posted
 	// replacements and reapplies cached categorization without another LLM call.
 	reconciliationClient transactionReconciliationClient
@@ -146,7 +156,19 @@ func NewOrchestrator(
 		)
 	}
 
-	return &Orchestrator{
+	var syncMeta handlers.SyncMetadataConfig
+	if clients != nil {
+		syncMeta.ReviewLowConfidence = clients.ReviewLowConfidence
+	}
+
+	var tagClient monarchTagClient
+	var recClient transactionReconciliationClient
+	if mAdapter != nil {
+		tagClient = mAdapter
+		recClient = mAdapter
+	}
+
+	orch := &Orchestrator{
 		provider:             provider,
 		clients:              clients,
 		splitter:             spl,
@@ -156,9 +178,25 @@ func NewOrchestrator(
 		walmartHandler:       walmartHandler,
 		simpleHandler:        simpleHandler,
 		monarchAdapter:       mAdapter,
-		reconciliationClient: mAdapter,
+		tagClient:            tagClient,
+		syncMeta:             syncMeta,
+		reconciliationClient: recClient,
 		storage:              store,
 		logger:               logger,
+	}
+	orch.applySyncMetadataConfig()
+	return orch
+}
+
+func (o *Orchestrator) applySyncMetadataConfig() {
+	if o.amazonHandler != nil {
+		o.amazonHandler.SetSyncMetadata(o.syncMeta)
+	}
+	if o.walmartHandler != nil {
+		o.walmartHandler.SetSyncMetadata(o.syncMeta)
+	}
+	if o.simpleHandler != nil {
+		o.simpleHandler.SetSyncMetadata(o.syncMeta)
 	}
 }
 
@@ -246,6 +284,75 @@ func (a *monarchAdapter) UpdateSplits(ctx context.Context, id string, splits []*
 	response := map[string]any{"ok": err == nil, "split_count": len(splits)}
 	a.logAPICallCompletion(ctx, id, "Transactions.UpdateSplits", response, err, time.Since(start))
 	return err
+}
+
+func (a *monarchAdapter) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
+	if a.client == nil || a.client.Tags == nil {
+		return nil
+	}
+	setTags := func() error {
+		req := map[string]any{"tagIds": tagIDs}
+		a.logAPICallIntent(ctx, id, "Tags.SetTransactionTags", req)
+		start := time.Now()
+		err := a.client.Tags.SetTransactionTags(ctx, id, tagIDs...)
+		resp := map[string]any{"ok": err == nil, "tag_count": len(tagIDs)}
+		a.logAPICallCompletion(ctx, id, "Tags.SetTransactionTags", resp, err, time.Since(start))
+		return err
+	}
+
+	err := setTags()
+	if err == nil || !isRetryableMonarchError(ctx, err) {
+		return err
+	}
+	if a.logger != nil {
+		a.logger.Warn("Transient transaction tag update failed; retrying",
+			"transaction_id", id,
+			"attempt", 1,
+			"error", err)
+	}
+	return setTags()
+}
+
+func (a *monarchAdapter) ListTags(ctx context.Context) ([]*monarch.Tag, error) {
+	if a.client == nil || a.client.Tags == nil {
+		return nil, fmt.Errorf("monarch tags service is not configured")
+	}
+	list := func() ([]*monarch.Tag, error) {
+		return a.client.Tags.List(ctx)
+	}
+	tags, err := list()
+	if err == nil || !isRetryableMonarchError(ctx, err) {
+		return tags, err
+	}
+	if a.logger != nil {
+		a.logger.Warn("Transient tag list fetch failed; retrying", "attempt", 1, "error", err)
+	}
+	return list()
+}
+
+func (a *monarchAdapter) CreateTag(ctx context.Context, name, color string) (*monarch.Tag, error) {
+	if a.client == nil || a.client.Tags == nil {
+		return nil, fmt.Errorf("monarch tags service is not configured")
+	}
+	if color == "" {
+		color = config.DefaultSyncTagColor
+	}
+	create := func() (*monarch.Tag, error) {
+		req := map[string]any{"name": name, "color": color}
+		a.logAPICallIntent(ctx, "", "Tags.Create", req)
+		start := time.Now()
+		tag, err := a.client.Tags.Create(ctx, name, color)
+		a.logAPICallCompletion(ctx, "", "Tags.Create", tag, err, time.Since(start))
+		return tag, err
+	}
+	tag, err := create()
+	if err == nil || !isRetryableMonarchError(ctx, err) {
+		return tag, err
+	}
+	if a.logger != nil {
+		a.logger.Warn("Transient tag creation failed; retrying", "tag_name", name, "attempt", 1, "error", err)
+	}
+	return create()
 }
 
 func (a *monarchAdapter) logAPICallIntent(ctx context.Context, transactionID, method string, request any) {

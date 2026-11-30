@@ -663,3 +663,21 @@ func TestCategorizer_CategorizeItems_HandlesShortAndInvalidLLMResponses(t *testi
 	mockClient.AssertExpectations(t)
 	mockCache.AssertExpectations(t)
 }
+
+func TestHasLowConfidenceLLM(t *testing.T) {
+	assert.False(t, HasLowConfidenceLLM(nil, 0))
+	assert.False(t, HasLowConfidenceLLM([]ItemCategorization{
+		{ItemName: "Milk", CategoryID: "cat_1", Confidence: 0.90, Source: SourceLLM},
+		{ItemName: "Dog Food", CategoryID: "cat_2", Confidence: 0.10, Source: SourceRule},
+		{ItemName: "Bread", CategoryID: "cat_1", Confidence: 0.0, Source: SourceCache},
+	}, 0))
+	assert.True(t, HasLowConfidenceLLM([]ItemCategorization{
+		{ItemName: "Mystery Item", CategoryID: "cat_1", Confidence: 0.74, Source: SourceLLM},
+	}, 0))
+	assert.True(t, HasLowConfidenceLLM([]ItemCategorization{
+		{ItemName: "Unmapped Item", CategoryID: "", Confidence: 0.95, Source: SourceLLM},
+	}, LowConfidenceThreshold))
+	assert.False(t, HasLowConfidenceLLM([]ItemCategorization{
+		{ItemName: "Borderline", CategoryID: "cat_1", Confidence: 0.75, Source: SourceLLM},
+	}, LowConfidenceThreshold))
+}

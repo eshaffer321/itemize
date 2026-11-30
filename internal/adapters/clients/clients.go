@@ -27,9 +27,12 @@ type LLMClient interface {
 }
 
 type Clients struct {
-	Monarch           *monarch.Client
-	Categorizer       *categorizer.Categorizer
-	ExcludeCategories []string
+	Monarch             *monarch.Client
+	Categorizer         *categorizer.Categorizer
+	ExcludeCategories   []string
+	SyncTag             string
+	SyncTagColor        string
+	ReviewLowConfidence *bool
 }
 
 // ClientOptions configures optional dependencies when constructing Clients.
@@ -79,10 +82,20 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 	cat.SetPromptHints(cfg.Categorizer.PromptHints)
 	cat.SetRules(rules)
 
+	syncTag := strings.TrimSpace(cfg.GetAPIKey(cfg.Monarch.SyncTag, "MONARCH_SYNC_TAG"))
+	syncTagColor := modelOrDefault(
+		strings.TrimSpace(cfg.GetAPIKey(cfg.Monarch.SyncTagColor, "MONARCH_SYNC_TAG_COLOR")),
+		config.DefaultSyncTagColor,
+	)
+	reviewLowConf := cfg.Monarch.IsReviewLowConfidenceEnabled()
+
 	return &Clients{
-		Monarch:           mClient,
-		Categorizer:       cat,
-		ExcludeCategories: append([]string(nil), cfg.Categorizer.ExcludeCategories...),
+		Monarch:             mClient,
+		Categorizer:         cat,
+		ExcludeCategories:   append([]string(nil), cfg.Categorizer.ExcludeCategories...),
+		SyncTag:             syncTag,
+		SyncTagColor:        syncTagColor,
+		ReviewLowConfidence: &reviewLowConf,
 	}, nil
 }
 

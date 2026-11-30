@@ -21,7 +21,13 @@ type SimpleHandler struct {
 	matcher  *matcher.Matcher
 	splitter CategorySplitter
 	monarch  MonarchClient
+	syncMeta SyncMetadataConfig
 	logger   *slog.Logger
+}
+
+// SetSyncMetadata configures NeedsReview and optional sync-tag behavior.
+func (h *SimpleHandler) SetSyncMetadata(cfg SyncMetadataConfig) {
+	h.syncMeta = cfg
 }
 
 // NewSimpleHandler creates a new simple order handler
@@ -142,17 +148,21 @@ func (h *SimpleHandler) applySingleCategory(
 	result.CategoryName = categoryName
 
 	if !dryRun {
+		needsReview := ShouldReviewOrder(result.Categorizations, categoryID != "", h.syncMeta)
 		params := &monarch.UpdateTransactionParams{
-			CategoryID: &categoryID,
-			Notes:      &notes,
+			Notes: &notes,
 		}
-		if err := h.monarch.UpdateTransaction(ctx, transaction.ID, params); err != nil {
+		if categoryID != "" {
+			params.CategoryID = &categoryID
+		}
+		if err := ApplySingleTransaction(ctx, h.monarch, transaction, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 			return nil, fmt.Errorf("update transaction error: %w", err)
 		}
 		h.logDebug("Updated transaction category",
 			"order_id", order.GetID(),
 			"transaction_id", transaction.ID,
-			"category_id", categoryID)
+			"category_id", categoryID,
+			"needs_review", needsReview)
 	} else {
 		h.logDebug("[DRY RUN] Would update transaction category",
 			"order_id", order.GetID(),
@@ -196,13 +206,15 @@ func (h *SimpleHandler) applyMultiCategorySplits(
 	}
 
 	if !dryRun {
-		if err := h.monarch.UpdateSplits(ctx, transaction.ID, splits); err != nil {
+		needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
+		if err := ApplySplitTransaction(ctx, h.monarch, transaction, splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 			return nil, fmt.Errorf("update splits error: %w", err)
 		}
 		h.logDebug("Applied splits",
 			"order_id", order.GetID(),
 			"transaction_id", transaction.ID,
-			"split_count", len(splits))
+			"split_count", len(splits),
+			"needs_review", needsReview)
 	} else {
 		h.logDebug("[DRY RUN] Would apply splits",
 			"order_id", order.GetID(),

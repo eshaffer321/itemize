@@ -101,17 +101,17 @@ func (h *AmazonHandler) ProcessRefund(
 		}
 		result.MonarchNotes = notes
 		if !dryRun {
-			reviewed := false
-			if updateErr := h.monarch.UpdateTransaction(ctx, transaction.ID, &monarch.UpdateTransactionParams{
-				CategoryID:  &categoryID,
-				Notes:       &notes,
-				NeedsReview: &reviewed,
-			}); updateErr != nil {
+			needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
+			if updateErr := ApplySingleTransaction(ctx, h.monarch, transaction, &monarch.UpdateTransactionParams{
+				CategoryID: &categoryID,
+				Notes:      &notes,
+			}, needsReview, h.syncMeta, h.logger, refund.GetID()); updateErr != nil {
 				return nil, fmt.Errorf("amazon refund transaction update error: %w", updateErr)
 			}
 		}
 	} else if !dryRun {
-		if updateErr := h.monarch.UpdateSplits(ctx, transaction.ID, splitRes.Splits); updateErr != nil {
+		needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
+		if updateErr := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, h.syncMeta, h.logger, refund.GetID()); updateErr != nil {
 			return nil, fmt.Errorf("amazon refund split update error: %w", updateErr)
 		}
 	}
@@ -220,15 +220,19 @@ func (h *AmazonHandler) ProcessRefundGroup(
 	noteLines = append(noteLines, "- Amazon identifies the return group; the bank feed does not identify the individual credit-to-item mapping.")
 	notes := strings.Join(noteLines, "\n")
 
+	var groupCats []categorizer.ItemCategorization
+	for _, cats := range perRefundCats {
+		groupCats = append(groupCats, cats...)
+	}
+	groupNeedsReview := ShouldReviewOrder(groupCats, true, h.syncMeta)
+
 	results := make([]*ProcessResult, 0, len(candidates))
 	for i, transaction := range candidates {
 		if !dryRun {
-			reviewed := false
-			if err := h.monarch.UpdateTransaction(ctx, transaction.ID, &monarch.UpdateTransactionParams{
-				CategoryID:  &categoryID,
-				Notes:       &notes,
-				NeedsReview: &reviewed,
-			}); err != nil {
+			if err := ApplySingleTransaction(ctx, h.monarch, transaction, &monarch.UpdateTransactionParams{
+				CategoryID: &categoryID,
+				Notes:      &notes,
+			}, groupNeedsReview, h.syncMeta, h.logger, "amazon-refund-group"); err != nil {
 				return results, "", fmt.Errorf("amazon refund group transaction update failed: %w", err)
 			}
 		}

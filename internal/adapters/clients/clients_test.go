@@ -298,3 +298,26 @@ func TestSelectLLM_ReturnsWarningsWhenBothKeysSet(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no LLM API key configured")
 }
+
+func TestNewClients_WiresMonarchSyncTagAndReviewSettings(t *testing.T) {
+	clearLLMEnv(t)
+	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
+	t.Setenv("MONARCH_SYNC_TAG", "")
+	t.Setenv("MONARCH_SYNC_TAG_COLOR", "")
+
+	reviewFalse := false
+	cfg := &config.Config{
+		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
+		Monarch: config.MonarchConfig{
+			SyncTag:             "  itemized  ",
+			ReviewLowConfidence: &reviewFalse,
+		},
+	}
+
+	c, err := NewClients(cfg)
+	require.NoError(t, err)
+	assert.Equal(t, "itemized", c.SyncTag)
+	assert.Equal(t, config.DefaultSyncTagColor, c.SyncTagColor)
+	require.NotNil(t, c.ReviewLowConfidence)
+	assert.False(t, *c.ReviewLowConfidence)
+}
