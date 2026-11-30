@@ -12,39 +12,47 @@ import (
 )
 
 // handleResult processes the result from a provider handler and records success/error
-// Returns (processed, skipped, error) matching processOrder signature
-func (o *Orchestrator) handleResult(order providers.Order, result *handlers.ProcessResult, err error, opts Options) (bool, bool, error) {
+// Returns (processed, skipped, report, error)
+func (o *Orchestrator) handleResult(
+	order providers.Order,
+	result *handlers.ProcessResult,
+	err error,
+	monarchCategories []*monarch.TransactionCategory,
+	opts Options,
+) (bool, bool, *OrderReport, error) {
+	report := buildOrderReportFromHandlerResult(order, result, err, categoryNameLookup(monarchCategories))
+
 	if err != nil {
 		o.logger.Error("Handler error", "order_id", order.GetID(), "error", err)
 		o.recordError(order, err.Error(), nil)
-		return false, false, err
+		return false, false, &report, err
 	}
 	if result.Skipped {
 		// Don't treat "payment pending" as an error - it's expected for new orders
 		if result.SkipReason == "payment pending" {
 			o.logger.Info("Order pending (awaiting shipment/charge)", "order_id", order.GetID())
 			o.recordPending(order, result.SkipReason)
-			return false, true, nil
+			return false, true, &report, nil
 		}
 		// Don't treat "already has splits" as an error - just skip silently
 		if result.SkipReason == "transaction already has splits" {
 			o.logger.Debug("Order skipped (already has splits)", "order_id", order.GetID())
-			return false, true, nil
+			return false, true, &report, nil
 		}
 		o.logger.Warn("Order skipped", "order_id", order.GetID(), "reason", result.SkipReason)
 		o.recordError(order, result.SkipReason, result)
-		return false, false, fmt.Errorf("skipped: %s", result.SkipReason)
+		return false, false, &report, fmt.Errorf("skipped: %s", result.SkipReason)
 	}
 	if result.Processed {
 		// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
 		o.recordSuccessWithResult(order, result.Transaction, result.Splits, 0, opts.DryRun, result, nil)
 	}
-	return result.Processed, result.Skipped, nil
+	return result.Processed, result.Skipped, &report, nil
 }
 
-// processOrder processes a single order, matching it to a transaction and creating splits
-// Returns (processed, skipped, error)
-func (o *Orchestrator) processOrder(
+// processOrderWithReport processes a single order, matching it to a transaction
+// and creating splits, returning (processed, skipped, report, error).
+func (o *Orchestrator) processOrderWithReport(
 	ctx context.Context,
 	order providers.Order,
 	providerTransactions []*monarch.Transaction,
@@ -52,7 +60,7 @@ func (o *Orchestrator) processOrder(
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
 	opts Options,
-) (bool, bool, error) {
+) (bool, bool, *OrderReport, error) {
 	ctx = withAuditContext(ctx, order.GetID(), opts.DryRun)
 
 	o.logger.Debug("Processing order",
@@ -68,24 +76,49 @@ func (o *Orchestrator) processOrder(
 	if !opts.Force && o.storage != nil {
 		record, err := o.storage.GetRecord(order.GetID())
 		if err != nil {
-			return false, false, fmt.Errorf("load processing record: %w", err)
+			r := OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+				Outcome:    OutcomeError,
+				Reason:     fmt.Sprintf("load processing record: %v", err),
+			}
+			return false, false, &r, fmt.Errorf("load processing record: %w", err)
 		}
 		if record != nil {
-			handled, processed, skipped, reconcileErr := o.reconcileStoredOrder(
+			handled, processed, skipped, recReport, reconcileErr := o.reconcileStoredOrder(
 				ctx,
 				order,
 				record,
 				providerTransactions,
 				usedTransactionIDs,
+				monarchCategories,
 				opts.DryRun,
 			)
 			if handled {
-				return processed, skipped, reconcileErr
+				if recReport == nil && reconcileErr != nil {
+					r := OrderReport{
+						OrderID:    order.GetID(),
+						OrderDate:  order.GetDate(),
+						OrderTotal: order.GetTotal(),
+						Outcome:    OutcomeError,
+						Reason:     reconcileErr.Error(),
+					}
+					recReport = &r
+				}
+				return processed, skipped, recReport, reconcileErr
 			}
 		}
 		if o.storage.IsProcessed(order.GetID()) {
 			o.logger.Debug("Skipping already processed order", "order_id", order.GetID())
-			return false, true, nil
+			r := OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+				Outcome:    OutcomeSkippedProcessed,
+				Reason:     "already processed",
+			}
+			return false, true, &r, nil
 		}
 	}
 
@@ -93,26 +126,33 @@ func (o *Orchestrator) processOrder(
 	if amazonOrder, ok := handlers.AsAmazonOrder(order); ok && o.amazonHandler != nil {
 		o.logger.Debug("Using Amazon handler for order", "order_id", order.GetID())
 		result, err := o.amazonHandler.ProcessOrder(ctx, amazonOrder, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		return o.handleResult(order, result, err, opts)
+		return o.handleResult(order, result, err, monarchCategories, opts)
 	}
 
 	// Use Walmart handler for Walmart orders (handles multi-delivery and gift cards)
 	if walmartOrder, ok := handlers.AsWalmartOrder(order); ok && o.walmartHandler != nil {
 		o.logger.Debug("Using Walmart handler for order", "order_id", order.GetID())
 		result, err := o.walmartHandler.ProcessOrder(ctx, walmartOrder, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		return o.handleResult(order, result, err, opts)
+		return o.handleResult(order, result, err, monarchCategories, opts)
 	}
 
 	// Use Simple handler for all other providers (Costco, etc.)
 	if o.simpleHandler != nil {
 		o.logger.Debug("Using Simple handler for order", "order_id", order.GetID())
 		result, err := o.simpleHandler.ProcessOrder(ctx, order, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		return o.handleResult(order, result, err, opts)
+		return o.handleResult(order, result, err, monarchCategories, opts)
 	}
 
 	// No handler available (testing mode without clients)
 	o.logger.Warn("No handler available for order", "order_id", order.GetID())
-	return false, true, nil
+	r := OrderReport{
+		OrderID:    order.GetID(),
+		OrderDate:  order.GetDate(),
+		OrderTotal: order.GetTotal(),
+		Outcome:    OutcomeSkipped,
+		Reason:     "no handler available",
+	}
+	return false, true, &r, nil
 }
 
 // reserveClaimedTransactions marks the Monarch transactions that other synced
@@ -194,10 +234,21 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
+	result.FetchSummary = FetchSummary{
+		OrdersFetched:      len(orders),
+		TransactionsCount:  len(providerTransactions),
+		TotalCategories:    len(monarchCategories),
+		EligibleCategories: len(catCategories),
+	}
+	if opts.FetchCallback != nil {
+		opts.FetchCallback(result.FetchSummary)
+	}
+
 	amazonReturns, returnsErr := o.fetchAmazonReturns(ctx)
 	if returnsErr != nil {
 		result.ErrorCount++
 		result.Errors = append(result.Errors, returnsErr)
+		result.NonOrderErrors = append(result.NonOrderErrors, returnsErr)
 		o.logger.Error("Amazon return ledger unavailable; continuing with order sync", "error", returnsErr)
 	}
 
@@ -219,7 +270,10 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 
 		o.logger.Debug("Processing order", "index", i+1, "total", len(orders))
 
-		processed, skipped, err := o.processOrder(ctx, order, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts)
+		processed, skipped, report, err := o.processOrderWithReport(ctx, order, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts)
+		if report != nil {
+			o.recordOrderReport(result, opts, *report)
+		}
 		if err != nil {
 			result.ErrorCount++
 			result.Errors = append(result.Errors, fmt.Errorf("order %s (%s, $%.2f): %w",

@@ -48,6 +48,76 @@ func toCategorizerItems(order providers.Order) []categorizer.Item {
 	return items
 }
 
+// SplitResult holds the complete categorization and Monarch split output for
+// an order in a single stateless call.
+type SplitResult struct {
+	Splits          []*monarch.TransactionSplit
+	CategoryID      string
+	CategoryName    string
+	Notes           string
+	Items           []categorizer.Item
+	Categorizations []categorizer.ItemCategorization
+}
+
+// SplitOrder categorizes order items once and returns either multi-category
+// Monarch splits or single-category metadata, alongside per-item provenance.
+func (s *Splitter) SplitOrder(
+	ctx context.Context,
+	order providers.Order,
+	transaction *monarch.Transaction,
+	categories []categorizer.Category,
+	_ []*monarch.TransactionCategory,
+) (*SplitResult, error) {
+	items := toCategorizerItems(order)
+
+	result, err := s.categorizer.CategorizeItems(ctx, items, categories)
+	if err != nil {
+		return nil, err
+	}
+
+	categoryGroups := make(map[string]bool)
+	for i, cat := range result.Categorizations {
+		if i >= len(items) {
+			break
+		}
+		categoryGroups[cat.CategoryID] = true
+	}
+
+	out := &SplitResult{
+		Items:           items,
+		Categorizations: append([]categorizer.ItemCategorization(nil), result.Categorizations...),
+	}
+
+	if len(categoryGroups) == 1 {
+		if len(result.Categorizations) == 0 {
+			return nil, fmt.Errorf("no categorizations returned")
+		}
+		out.CategoryID = result.Categorizations[0].CategoryID
+		out.CategoryName = result.Categorizations[0].CategoryName
+		out.Notes = formatSingleCategoryNotes(order.GetItems(), out.CategoryName)
+		return out, nil
+	}
+
+	splits, err := s.createMultiCategorySplits(order, transaction, result)
+	if err != nil {
+		return nil, err
+	}
+	out.Splits = splits
+	return out, nil
+}
+
+func formatSingleCategoryNotes(orderItems []providers.OrderItem, categoryName string) string {
+	itemDetails := make([]string, 0, len(orderItems))
+	for _, orderItem := range orderItems {
+		if orderItem.GetQuantity() > 1 {
+			itemDetails = append(itemDetails, fmt.Sprintf("- %s (x%.0f) $%.2f", orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice()))
+		} else {
+			itemDetails = append(itemDetails, fmt.Sprintf("- %s $%.2f", orderItem.GetName(), orderItem.GetPrice()))
+		}
+	}
+	return fmt.Sprintf("%s:\n%s", categoryName, strings.Join(itemDetails, "\n"))
+}
+
 // CreateSplits creates transaction splits for a multi-category order
 //
 // Returns:
@@ -274,17 +344,7 @@ func (s *Splitter) GetSingleCategoryInfo(
 	categoryName := result.Categorizations[0].CategoryName
 
 	// Build item details for notes with prices
-	orderItems := order.GetItems()
-	itemDetails := []string{}
-	for _, orderItem := range orderItems {
-		if orderItem.GetQuantity() > 1 {
-			itemDetails = append(itemDetails, fmt.Sprintf("- %s (x%.0f) $%.2f", orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice()))
-		} else {
-			itemDetails = append(itemDetails, fmt.Sprintf("- %s $%.2f", orderItem.GetName(), orderItem.GetPrice()))
-		}
-	}
-
-	notes = fmt.Sprintf("%s:\n%s", categoryName, strings.Join(itemDetails, "\n"))
+	notes = formatSingleCategoryNotes(order.GetItems(), categoryName)
 
 	return categoryID, notes, nil
 }

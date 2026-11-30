@@ -146,11 +146,21 @@ func (h *WalmartHandler) ProcessOrder(
 		result.SkipReason = ""
 		result.Processed = true
 		if len(refundResults) > 0 {
-			result.Transaction = refundResults[0].Transaction
-			result.Splits = refundResults[0].Splits
+			copyPrimaryRefundToResult(result, refundResults[0])
 		}
 	}
 	return result, nil
+}
+
+func copyPrimaryRefundToResult(result *ProcessResult, primary RefundProcessResult) {
+	result.Transaction = primary.Transaction
+	result.MatchedTransactionCount = 1
+	result.Splits = primary.Splits
+	result.CategoryID = primary.CategoryID
+	result.CategoryName = primary.CategoryName
+	result.MonarchNotes = primary.MonarchNotes
+	result.CategorizedItems = primary.CategorizedItems
+	result.Categorizations = primary.Categorizations
 }
 
 func (h *WalmartHandler) getRefundItems(order WalmartOrder, refundCount int) []providers.OrderItem {
@@ -397,7 +407,12 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		"original_count", len(matchedTxns))
 
 	// Categorize and apply splits to consolidated transaction
-	return h.categorizeAndApplySplits(ctx, order, consolidatedTxn, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, order, consolidatedTxn, catCategories, monarchCategories, dryRun)
+	if err != nil {
+		return nil, err
+	}
+	res.MatchedTransactionCount = len(matchedTxns)
+	return res, nil
 }
 
 func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
@@ -454,7 +469,12 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 			if err != nil {
 				return nil, fmt.Errorf("interrupted consolidation recovery error: %w", err)
 			}
-			return h.categorizeAndApplySplits(ctx, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
+			res, err := h.categorizeAndApplySplits(ctx, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
+			if err != nil {
+				return nil, err
+			}
+			res.MatchedTransactionCount = len(recoveryTxns)
+			return res, nil
 		}
 
 		h.logInfo("Matched multi-delivery order by aggregate ledger total",
@@ -483,7 +503,12 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 		return nil, fmt.Errorf("aggregate fallback consolidation error: %w", err)
 	}
 
-	return h.categorizeAndApplySplits(ctx, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
+	if err != nil {
+		return nil, err
+	}
+	res.MatchedTransactionCount = len(matchedTxns)
+	return res, nil
 }
 
 func interruptedConsolidationTransactions(
@@ -562,8 +587,7 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 	result.Processed = true
 	result.Refunds = refunds
 	if len(refunds) > 0 {
-		result.Transaction = refunds[0].Transaction
-		result.Splits = refunds[0].Splits
+		copyPrimaryRefundToResult(result, refunds[0])
 	}
 	return result, nil
 }
@@ -583,9 +607,18 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 		h.logInfo("Matched refund transaction", "order_id", order.GetID(), "transaction_id", matchResult.Transaction.ID, "refund_amount", amount, "date_diff_days", matchResult.DateDiff)
 		refundResult, err := h.categorizeAndApplySplits(ctx, refundOrder, matchResult.Transaction, catCategories, monarchCategories, dryRun)
 		if err != nil {
-			return refunds, fmt.Errorf("refund split creation error: %w", err)
+			return refunds, fmt.Errorf("refund %w", err)
 		}
-		refunds = append(refunds, RefundProcessResult{Amount: amount, Transaction: matchResult.Transaction, Splits: refundResult.Splits})
+		refunds = append(refunds, RefundProcessResult{
+			Amount:           amount,
+			Transaction:      matchResult.Transaction,
+			Splits:           refundResult.Splits,
+			CategoryID:       refundResult.CategoryID,
+			CategoryName:     refundResult.CategoryName,
+			MonarchNotes:     refundResult.MonarchNotes,
+			CategorizedItems: refundResult.CategorizedItems,
+			Categorizations:  refundResult.Categorizations,
+		})
 	}
 	return refunds, nil
 }
@@ -602,20 +635,27 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 	result := &ProcessResult{}
 
 	// Create splits using the splitter
-	splits, err := h.splitter.CreateSplits(ctx, order, transaction, catCategories, monarchCategories)
+	splitRes, err := splitOrderWithDetails(ctx, h.splitter, order, transaction, catCategories, monarchCategories)
 	if err != nil {
-		return nil, fmt.Errorf("split creation error: %w", err)
+		return nil, err
 	}
 
-	result.Splits = splits
+	result.Splits = splitRes.Splits
+	result.CategorizedItems = splitRes.Items
+	result.Categorizations = splitRes.Categorizations
+	result.MatchedTransactionCount = 1
 
 	// Apply to Monarch
-	if splits == nil {
-		// Single category - update transaction category
-		categoryID, notes, err := h.splitter.GetSingleCategoryInfo(ctx, order, catCategories)
-		if err != nil {
-			return nil, fmt.Errorf("get category info error: %w", err)
+	if splitRes.Splits == nil {
+		categoryID := splitRes.CategoryID
+		notes := splitRes.Notes
+
+		result.CategoryID = categoryID
+		result.CategoryName = splitRes.CategoryName
+		if result.CategoryName == "" {
+			result.CategoryName = extractCategoryNameFromNotes(notes)
 		}
+		result.MonarchNotes = notes
 
 		if !dryRun {
 			params := &monarch.UpdateTransactionParams{
@@ -637,17 +677,17 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 	} else {
 		// Multiple categories - apply splits
 		if !dryRun {
-			if err := h.monarch.UpdateSplits(ctx, transaction.ID, splits); err != nil {
+			if err := h.monarch.UpdateSplits(ctx, transaction.ID, splitRes.Splits); err != nil {
 				return nil, fmt.Errorf("update splits error: %w", err)
 			}
 			h.logDebug("Applied splits",
 				"order_id", order.GetID(),
 				"transaction_id", transaction.ID,
-				"split_count", len(splits))
+				"split_count", len(splitRes.Splits))
 		} else {
 			h.logDebug("[DRY RUN] Would apply splits",
 				"order_id", order.GetID(),
-				"split_count", len(splits))
+				"split_count", len(splitRes.Splits))
 		}
 	}
 
@@ -679,6 +719,10 @@ func newRefundOrderView(order WalmartOrder, refundAmount float64, items []provid
 		refundAmount: refundAmount,
 		items:        scaleRefundItems(items, refundAmount),
 	}
+}
+
+func (r *refundOrderView) GetID() string {
+	return r.WalmartOrder.GetID() + "#refund"
 }
 
 func (r *refundOrderView) GetTotal() float64 {

@@ -223,3 +223,25 @@ func TestCategorizerConfig_CacheEnabledDefaultsTrue(t *testing.T) {
 	cfg.CacheEnabled = &disabled
 	assert.False(t, cfg.IsCacheEnabled())
 }
+
+func TestLoadOrEnv_EnvOverridesLoggingConfigYAML(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+
+	content := `
+observability:
+  logging:
+    level: "info"
+    format: "json"
+    file_path: "monarch_sync.log"
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
+
+	t.Setenv("LOG_LEVEL", "debug")
+	t.Setenv("LOG_FORMAT", "maven")
+
+	cfg := LoadOrEnv_WithPath(configPath)
+	assert.Equal(t, "debug", cfg.Observability.Logging.Level)
+	assert.Equal(t, "maven", cfg.Observability.Logging.Format)
+	assert.Equal(t, "monarch_sync.log", cfg.Observability.Logging.FilePath)
+}

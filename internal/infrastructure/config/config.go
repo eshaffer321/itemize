@@ -253,9 +253,16 @@ func LoadOrEnv() *Config {
 	return LoadOrEnv_WithPath("config.yaml")
 }
 
-// LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables
+// LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
+// Explicit LOG_LEVEL and LOG_FORMAT environment variables always override config.yaml values.
 func LoadOrEnv_WithPath(path string) *Config {
 	if cfg, err := Load(path); err == nil {
+		if val, ok := os.LookupEnv("LOG_LEVEL"); ok && strings.TrimSpace(val) != "" {
+			cfg.Observability.Logging.Level = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("LOG_FORMAT"); ok && strings.TrimSpace(val) != "" {
+			cfg.Observability.Logging.Format = strings.TrimSpace(val)
+		}
 		return cfg
 	}
 	return LoadFromEnv()

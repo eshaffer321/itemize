@@ -5,7 +5,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -89,7 +89,7 @@ func (s *Storage) runMigrations() error {
 		return fmt.Errorf("failed to run migrations: %w", err)
 	}
 
-	log.Printf("Database migrations complete")
+	slog.Default().With("system", "storage").Debug("Database migrations complete")
 	return nil
 }
 
@@ -126,7 +126,7 @@ func (s *Storage) migrateFromLegacyMigrations() error {
 		return nil
 	}
 
-	log.Printf("Migrating from legacy migration system to goose...")
+	slog.Default().With("system", "storage").Info("Migrating from legacy migration system to goose")
 
 	// Create goose_db_version table manually
 	_, err = s.db.Exec(`
@@ -192,7 +192,7 @@ func (s *Storage) migrateFromLegacyMigrations() error {
 		}
 	}
 
-	log.Printf("Successfully migrated legacy migrations to goose")
+	slog.Default().With("system", "storage").Info("Successfully migrated legacy migrations to goose")
 	return nil
 }
 

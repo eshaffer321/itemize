@@ -1,26 +1,46 @@
 # Logging
 
-This project uses **Maven-style logging** with consistent formatting across all components.
+Itemize separates **human-facing CLI reports (`stdout`)** from **diagnostic logs (`stderr` and optional log files)** using Go's `log/slog`.
+
+## Stream Separation
+
+| Stream | Purpose | Default Level |
+| --- | --- | --- |
+| `stdout` | Human-facing sync report or machine-readable JSON (`amazon returns`, `target orders`) | Always clean |
+| `stderr` | Diagnostic logs (Maven-style by default) | `WARN` in CLI, `DEBUG` with `-verbose`, `INFO` in `itemize serve` |
+| `file_path` (e.g. `monarch_sync.log`) | Persistent structured log (`0600`, uncolored) | `cfg.Level` (default `INFO`), `DEBUG` with `-verbose` |
+
+Because all logs go to `stderr`, piping or capturing `stdout` (for example `./itemize costco -dry-run -days 14 -verbose 2>/dev/null` or `./itemize amazon returns | jq`) never mixes diagnostic output with reports or JSON.
 
 ## Format
 
-```
+### Maven Format (Default for Console)
+
+```text
 [LEVEL] [SYSTEM] [HH:MM:SS] message key=value key=value
 ```
 
-### Examples
+Examples:
 
-```
+```text
 [INFO] [sync] [20:40:56] Starting sync provider=Costco lookback_days=17
 [INFO] [costco] [20:40:57] Fetching online orders start_date=2025-09-30
-[INFO] [sync] [20:41:08] Multiple categories detected split_count=4
 [WARN] [sync] [20:41:22] No matching transaction found order_id=21134300600532510011111
 [ERROR] [storage] [20:42:15] Failed to save record error="database locked"
 ```
 
+Values containing spaces, tabs, or newlines (such as debug-level GraphQL queries) are quoted and escaped onto a single line.
+
+### JSON Format
+
+Setting `format: json` in `config.yaml` (or `LOG_FORMAT=json` in the environment) uses `slog.NewJSONHandler`:
+
+- In CLI commands (`itemize walmart`, `itemize costco`, etc.), `config.yaml`'s `format` applies to `file_path` (`monarch_sync.log`), while `stderr` stays Maven-styled unless `LOG_FORMAT=json` is explicitly set in the environment.
+- In `itemize serve`, `config.yaml`'s `format` applies to both `stderr` and `file_path`.
+
 ## Colors
 
-Logs are **automatically colored** when output to a terminal (TTY):
+Console Maven logs are **automatically colored** only when the output writer is a terminal (TTY) and `NO_COLOR` is not set:
 
 - **INFO**: Cyan
 - **WARN**: Yellow
@@ -28,202 +48,89 @@ Logs are **automatically colored** when output to a terminal (TTY):
 - **DEBUG**: Gray
 - **Timestamps**: Gray
 
-Colors are automatically **disabled** when piping to a file or non-terminal output.
+Colors are automatically disabled when piping/redirecting `stderr`, when `NO_COLOR` is set, and **always** disabled for `file_path` log files.
 
 ## System Prefixes
 
-Each component has a **system prefix** to identify the source:
+Each component derives a child logger from the root logger using `logging.WithSystem(root, name)` (which attaches `"system", name`):
 
-- `[sync]` - Orchestrator and application logic
-- `[costco]` - Costco provider and costco-go client
-- `[walmart]` - Walmart provider and walmart-client
-- `[monarch]` - Monarch API client
-- `[storage]` - Database operations
-- `[categorizer]` - AI categorization logic
+- `[sync]` — Orchestrator and handlers
+- `[costco]` — Costco provider and `costco-go` client
+- `[walmart]` — Walmart provider and `walmart-client-go` client
+- `[amazon]` — Amazon provider and `amazon-go` client
+- `[target]` — Target provider and `target-go` client
+- `[monarch]` — Monarch API client (`monarch-go`)
+- `[categorizer]` — LLM/cache/rule categorization
+- `[storage]` — SQLite storage and migrations
+- `[api]` — HTTP server (`itemize serve`)
 
-## Creating System-Scoped Loggers
-
-```go
-import "github.com/eshaffer321/monarchmoney-sync-backend/internal/infrastructure/logging"
-
-// Create a logger with system prefix
-cfg := config.LoadOrEnv()
-logger := logging.NewLoggerWithSystem(cfg.Observability.Logging, "mycomponent")
-
-// Use the logger
-logger.Info("Starting operation", "items", 42)
-// Output: [INFO] [mycomponent] [15:04:05] Starting operation items=42
-```
-
-## Injecting Loggers into External Libraries
-
-Our logging is designed to be **portable** - you can pass the same `*slog.Logger` to external libraries for consistent formatting.
-
-### For costco-go
-
-The `costco-go` library currently uses the standard Go `log` package. To get consistent logging:
-
-**Option 1: Propose Logger Injection (Recommended)**
-
-Submit a PR to `costco-go` to accept an optional `*slog.Logger`:
-
-```go
-// In costco-go
-type Client struct {
-    logger *slog.Logger
-    // ... existing fields
-}
-
-func NewClient(config Config, logger *slog.Logger) *Client {
-    if logger == nil {
-        logger = slog.New(slog.NewTextHandler(io.Discard, nil)) // no-op
-    }
-    return &Client{logger: logger}
-}
-
-// Then in methods:
-func (c *Client) FetchOrders(...) {
-    c.logger.Info("fetching online orders",
-        "start_date", startDate,
-        "page_number", 1)
-}
-```
-
-**Then in our code:**
-
-```go
-costcoLogger := logging.NewLoggerWithSystem(cfg.Observability.Logging, "costco")
-costcoClient := costcogo.NewClient(costcoConfig, costcoLogger)
-```
-
-**Option 2: Wrap the Client (Current)**
-
-For now, we create a system-scoped logger and pass it to our wrapper:
-
-```go
-// In providers.go
-costcoLogger := logging.NewLoggerWithSystem(cfg.Observability.Logging, "costco")
-costcoClient := costcogo.NewClient(costcoConfig)
-return costco.NewProvider(costcoClient, costcoLogger), nil
-```
-
-Our provider wrapper logs operations with the `[costco]` prefix. The underlying `costco-go` logs will still use the standard format until we update the library.
-
-### For walmart-client
-
-Same approach as costco-go:
-
-```go
-walmartLogger := logging.NewLoggerWithSystem(cfg.Observability.Logging, "walmart")
-walmartClient := walmartclient.NewWalmartClient(walmartConfig, walmartLogger)
-```
+All provider clients (`costco-go`, `walmart-client-go`, `amazon-go`, `target-go`) and `monarch-go` accept our `*slog.Logger` directly, so downstream HTTP/auth logs stay under the same level filtering, `stderr` routing, and shared log file.
 
 ## Configuration
 
-Logging is configured in `config.yaml` or environment variables:
+Logging is configured in `config.yaml` and/or environment variables:
 
 ```yaml
 observability:
   logging:
-    level: info      # debug, info, warn, error
-    format: maven    # Currently only maven is supported
+    level: info           # debug, info, warn, error
+    format: json          # maven or json
+    file_path: monarch_sync.log
 ```
 
-Environment variables:
-```bash
-LOG_LEVEL=debug
-LOG_FORMAT=maven
-```
-
-## Verbosity Control
-
-Use the `-verbose` flag to see detailed logs:
+Environment variables override `config.yaml` values when explicitly set:
 
 ```bash
-# Minimal output
-./itemize costco -days 14
-
-# Verbose output (shows all INFO logs)
-./itemize costco -days 14 -verbose
-
-# Debug output (shows DEBUG logs too)
-LOG_LEVEL=debug ./itemize costco -days 14 -verbose
+LOG_LEVEL=debug   # overrides console and file level
+LOG_FORMAT=json   # overrides console and file format
+NO_COLOR=1        # disables ANSI colors in CLI reports and Maven logs
 ```
 
-## Implementation Details
+### Verbosity Control
 
-### Custom slog.Handler
+```bash
+# Default CLI run: clean report on stdout, WARN+ on stderr, INFO+ in monarch_sync.log
+./itemize costco -dry-run -days 14
 
-We implement a custom `slog.Handler` in `internal/infrastructure/logging/maven_handler.go` that:
+# Verbose CLI run: full report on stdout, DEBUG+ on stderr and monarch_sync.log
+./itemize costco -dry-run -days 14 -verbose
 
-1. Formats logs in Maven style
-2. Auto-detects TTY for color support
-3. Extracts `system` attribute for the `[SYSTEM]` prefix
-4. Maintains compatibility with standard `slog` interface
+# Clean stdout report with debug logs redirected to a file
+./itemize costco -dry-run -days 14 -verbose 2>debug.log
 
-### Logger Factory
+# Override level or format explicitly via env
+LOG_LEVEL=info ./itemize costco -dry-run -days 14
+LOG_FORMAT=json ./itemize costco -dry-run -days 14 -verbose
+```
 
-The `logging.NewLogger()` and `logging.NewLoggerWithSystem()` functions in `logger.go` create pre-configured loggers:
+## Architecture & API
+
+`cmd/itemize/main.go` and `internal/cli/serve.go` construct a single root `*slog.Logger` at process startup, register it via `slog.SetDefault(root)`, defer `logging.CloseLogFile()`, and derive all component loggers from it:
 
 ```go
-// Base logger (no system prefix)
-logger := logging.NewLogger(cfg.Observability.Logging)
+import "github.com/eshaffer321/itemize/internal/infrastructure/logging"
 
-// System-scoped logger
-syncLogger := logging.NewLoggerWithSystem(cfg.Observability.Logging, "sync")
+root := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
+defer logging.CloseLogFile()
+slog.SetDefault(root)
+
+syncLogger := logging.WithSystem(root, "sync")
+monarchLogger := logging.WithSystem(root, "monarch")
 ```
 
-### WithAttrs for System Prefixes
+Key pieces in `internal/infrastructure/logging/`:
 
-System prefixes are added using `slog.Logger.With()`:
-
-```go
-logger.With("system", "costco")
-```
-
-The handler extracts the `system` attribute and displays it in brackets rather than as a key=value pair.
+- `CLIOptions(cfg, verbose)` / `ServeOptions(cfg, verbose)` — build `Options` with independent console and file levels/formats.
+- `NewLoggerWithOptions(opts)` — tees console (`stderr` by default) and an optional uncolored file sink through `teeHandler`, sharing a single mutex-protected file descriptor per path (`CloseLogFile()` flushes and closes open handles at shutdown).
+- `MavenHandler` (`NewMavenHandler` / `NewPlainMavenHandler`) — custom `slog.Handler` with per-writer TTY + `NO_COLOR` detection, `[SYSTEM]` prefix extraction, `slog.LogValuer` resolution, and single-line escaping of multiline values.
+- `PromoteMessageToWarn(logger, substr)` — targeted handler wrapper used for `target-go` so long-running session-renewal waits remain visible at default CLI `WARN` verbosity.
 
 ## Best Practices
 
-1. **Always use system-scoped loggers** - Creates consistent, scannable output
-2. **Use structured logging** - Add key=value pairs for context:
+1. **Derive from the root logger** — Use `logging.WithSystem(root, "component")` rather than opening new loggers per call.
+2. **Log by level, never `if verbose`** — `-verbose` lowers the handler threshold to `DEBUG`; let `slog` filter.
+3. **Use structured key=value attributes**:
    ```go
-   logger.Info("Processing order", "order_id", orderID, "total", amount)
+   logger.Debug("Matched transaction", "order_id", orderID, "transaction_id", txID)
    ```
-3. **Log at appropriate levels**:
-   - `DEBUG` - Detailed trace for debugging
-   - `INFO` - Normal operations
-   - `WARN` - Recoverable issues
-   - `ERROR` - Failures that require attention
-
-4. **Keep messages concise** - The message should describe *what*, attributes provide *details*:
-   ```go
-   // Good
-   logger.Info("Matched transaction", "order_id", orderID, "transaction_id", txID)
-
-   // Bad
-   logger.Info(fmt.Sprintf("Matched transaction %s to order %s", txID, orderID))
-   ```
-
-## Testing
-
-The Maven handler can be tested with different outputs:
-
-```go
-func TestLogger() {
-    var buf bytes.Buffer
-    handler := logging.NewMavenHandler(&buf, &slog.HandlerOptions{})
-    logger := slog.New(handler).With("system", "test")
-
-    logger.Info("Test message", "key", "value")
-
-    // buf contains: [INFO] [test] [HH:MM:SS] Test message key=value
-}
-```
-
-## Future Enhancements
-
-- Add support for JSON output format (for log aggregation)
-- Support disabling timestamps with flag
-- Add log file output in addition to stdout
-- Implement log rotation for file-based logging
+4. **Never log credentials** — Keep cookies, tokens, and API keys out of log attributes. Note that `monarch_sync.log` is created with `0600` permissions because `DEBUG` logs may include transaction amounts and GraphQL payloads.

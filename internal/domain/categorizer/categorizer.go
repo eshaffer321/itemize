@@ -26,12 +26,20 @@ type Category struct {
 	GroupName string `json:"group_name,omitempty"`
 }
 
+// Categorization source labels describing how an item was categorized.
+const (
+	SourceRule  = "rule"
+	SourceCache = "cache"
+	SourceLLM   = "llm"
+)
+
 // ItemCategorization represents the categorization result for a single item
 type ItemCategorization struct {
 	ItemName     string  `json:"item_name"`
 	CategoryID   string  `json:"category_id"`
 	CategoryName string  `json:"category_name"`
 	Confidence   float64 `json:"confidence"`
+	Source       string  `json:"source,omitempty"`
 }
 
 // CategorizationResult contains all categorization results
@@ -159,6 +167,7 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 				CategoryID:   cat.ID,
 				CategoryName: cat.Name,
 				Confidence:   1.0,
+				Source:       SourceRule,
 			}
 			continue
 		}
@@ -173,6 +182,7 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 						CategoryID:   cat.ID,
 						CategoryName: cat.Name,
 						Confidence:   1.0, // 100% confidence for cached items
+						Source:       SourceCache,
 					}
 					continue
 				}
@@ -203,12 +213,14 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		if j >= len(llmCategorizations) {
 			result.Categorizations[origIdx] = ItemCategorization{
 				ItemName: origItem.Name,
+				Source:   SourceLLM,
 			}
 			continue
 		}
 
 		cat := llmCategorizations[j]
 		cat.ItemName = origItem.Name
+		cat.Source = SourceLLM
 
 		// Validate category ID against active Monarch categories; recover by name if needed.
 		if matched, ok := categoryByID[cat.CategoryID]; ok {

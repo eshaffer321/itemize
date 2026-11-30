@@ -254,12 +254,13 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
 		return
 	}
 
-	// Create logger for this sync
-	loggingCfg := s.cfg.Observability.Logging
+	// Derive sync-scoped logger from the server logger (or a debug serve logger for verbose jobs).
+	var syncLogger *slog.Logger
 	if job.Request.Verbose {
-		loggingCfg.Level = "debug"
+		syncLogger = logging.WithSystem(logging.NewLoggerWithOptions(logging.ServeOptions(s.cfg.Observability.Logging, true)), "sync")
+	} else {
+		syncLogger = logging.WithSystem(s.logger, "sync")
 	}
-	syncLogger := logging.NewLoggerWithSystem(loggingCfg, "sync")
 
 	// Create orchestrator
 	orchestrator := appsync.NewOrchestrator(provider, s.clients, s.storage, syncLogger)

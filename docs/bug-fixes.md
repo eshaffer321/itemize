@@ -12,6 +12,63 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-11-30: Walmart inline refund collided with parent order in splitter cache and omitted single-category audit fields
+
+**Description:**
+When a Walmart order had both a purchase charge and an inline refund charge, `WalmartHandler` categorized the refund using a `refundOrderView` wrapper whose `GetID()` returned the parent order's ID. Because `Splitter` cached `singleCategoryInfo` by `order.GetID()`, the refund lookup could read or overwrite the parent purchase's single-category metadata. Separately, Walmart's single-category path did not populate `CategoryID`, `CategoryName`, and `MonarchNotes` on `ProcessResult` / `RefundProcessResult`, leaving audit records and CLI reports without category details.
+
+**Test Case:**
+- `TestWalmartHandler_RefundOrderView_DoesNotCollideWithParentSplitterCache`
+- `TestWalmartHandler_SingleCategoryPopulatesAuditFields`
+
+**Root Cause:**
+- `refundOrderView` embedded `providers.Order` without overriding `GetID()`, so both the purchase and inline refund shared the same cache key in `Splitter`.
+- `categorizeAndApplySplits` and `copyPrimaryRefundToResult` did not transfer `CategoryID`, `CategoryName`, and `MonarchNotes` from the split result onto `ProcessResult` / `RefundProcessResult`.
+
+**Fix Applied:**
+- Overrode `refundOrderView.GetID()` to return `r.WalmartOrder.GetID() + "#refund"`.
+- Added stateless `Splitter.SplitOrder` returning `{Splits, CategoryID, CategoryName, Notes, Items, Categorizations}` in a single call, eliminating reliance on the mutable `singleCategoryInfo` map.
+- Populated `CategoryID`, `CategoryName`, `MonarchNotes`, `CategorizedItems`, and `Categorizations` across `categorizeAndApplySplits`, `RefundProcessResult`, and `copyPrimaryRefundToResult`.
+
+**Verification:**
+- Both regression tests failed before the fix (`expected "cat_toys", actual "cat_groc"` and empty audit fields) and pass after it. `go test -race ./...` passes.
+
+**Commit:** Included in the pull request for this fix.
+
+### 2026-11-30: Logging configuration ignored format/env overrides, wrote ANSI codes to log files, and leaked file descriptors
+
+**Description:**
+Several defects affected logging configuration and output across CLI commands and `itemize serve`:
+1. `observability.logging.format: "json"` in `config.yaml` and `LOG_FORMAT=json` were silently ignored — `NewLogger` always constructed a `MavenHandler`.
+2. When `file_path` was set and `stdout` was a TTY, `NewLogger` wrapped `io.MultiWriter(os.Stdout, logFile)` in a single color-enabled `MavenHandler`, writing raw ANSI escape codes into `monarch_sync.log`, and every `NewLoggerWithSystem` call opened a fresh `*os.File` handle without ever closing it.
+3. `LoadOrEnv_WithPath` ignored `LOG_LEVEL` and `LOG_FORMAT` environment variables whenever `config.yaml` existed on disk.
+4. `MavenHandler` wrote raw newline/tab characters in attribute values (such as multi-line debug GraphQL queries from `monarch-go`), breaking single-line log parsing, and did not honor `NO_COLOR`.
+5. Console logs wrote to `stdout` instead of `stderr`, and `storage.NewStorage` emitted stdlib `log.Printf("Database migrations complete")` unconditionally to `stderr`, polluting CLI commands and JSON outputs.
+
+**Test Case:**
+- `TestNewLoggerHonorsJSONFormat`
+- `TestTeeHandlerIndependentConsoleAndFileLevelsAndNoANSIInFile`
+- `TestSharedLogFileReusedAndClosedCleanly`
+- `TestMavenHandlerEscapesMultilineValues`
+- `TestMavenHandlerHonorsNO_COLOR`
+- `TestLoadOrEnv_EnvOverridesLoggingConfigYAML`
+
+**Root Cause:**
+- `NewLogger` hardcoded `NewMavenHandler` over `io.MultiWriter(os.Stdout, file)` and called `os.OpenFile` on each logger construction without tracking/closing handles.
+- `LoadOrEnv_WithPath` only read `LOG_LEVEL`/`LOG_FORMAT` in the env-only fallback path.
+- `MavenHandler.appendAttr` only quoted strings containing spaces, not `\n`/`\r`/`\t`, and `isTerminal` checked `os.Stdout` globally without checking `NO_COLOR`.
+
+**Fix Applied:**
+- Added `Options`, `CLIOptions`, `ServeOptions`, `NewLoggerWithOptions`, `teeHandler`, shared mutex-protected log file registry (`CloseLogFile`), and `NewPlainMavenHandler` in `internal/infrastructure/logging/`.
+- Switched default console output to `os.Stderr`, wired a single root logger at startup in `cmd/itemize/main.go` and `internal/cli/serve.go`, and injected system-scoped child loggers into providers, `monarch-go`, and `storage`.
+- Updated `LoadOrEnv_WithPath` to apply explicit `LOG_LEVEL`/`LOG_FORMAT` env overrides after loading `config.yaml`.
+- Updated `MavenHandler` to check the actual target writer's TTY status + `NO_COLOR` and quote strings containing whitespace/control characters (`\n`, `\r`, `\t`).
+
+**Verification:**
+- All six regression tests failed before the fix and pass after it. `go test -race ./...` passes.
+
+**Commit:** Included in the pull request for this fix.
+
 ### 2026-11-29: Categorizer cache hits scrambled item-to-category mapping and failed to validate stale IDs
 
 **Description:**

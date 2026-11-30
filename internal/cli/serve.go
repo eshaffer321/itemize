@@ -38,12 +38,12 @@ func ParseServeFlags() *ServeFlags {
 
 // RunServe runs the API server.
 func RunServe(cfg *config.Config, flags *ServeFlags) error {
-	// Set up logging
-	loggingCfg := cfg.Observability.Logging
-	if flags.Verbose {
-		loggingCfg.Level = "debug"
-	}
-	logger := logging.NewLoggerWithSystem(loggingCfg, "api")
+	// Set up unified root logger before storage/clients so all subsystems share
+	// one configuration and one file sink.
+	rootLogger := logging.NewLoggerWithOptions(logging.ServeOptions(cfg.Observability.Logging, flags.Verbose))
+	defer logging.CloseLogFile()
+	slog.SetDefault(rootLogger)
+	logger := logging.WithSystem(rootLogger, "api")
 
 	// Initialize storage
 	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
@@ -58,28 +58,38 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 	if cfg.Categorizer.IsCacheEnabled() {
 		catCache = clients.NewStorageCache(store, logger)
 	}
-	serviceClients, err := clients.NewClientsWithCache(cfg, catCache)
+	serviceClients, err := clients.NewClientsWithOptions(cfg, clients.ClientOptions{
+		Cache:  catCache,
+		Logger: rootLogger,
+	})
 	if err != nil {
 		logger.Warn("failed to initialize clients, sync endpoints will be disabled", slog.Any("error", err))
 	} else {
+		jobBaseLogger := func(c *config.Config, verbose bool) *slog.Logger {
+			if verbose && !flags.Verbose {
+				return logging.NewLoggerWithOptions(logging.ServeOptions(c.Observability.Logging, true))
+			}
+			return rootLogger
+		}
+
 		// Create provider factory map
 		providerFactory := map[string]service.ProviderFactory{
 			"walmart": func(c *config.Config, verbose bool) (providers.OrderProvider, error) {
-				return NewWalmartProvider(c, verbose)
+				return NewWalmartProviderWithLogger(c, jobBaseLogger(c, verbose))
 			},
 			"costco": func(c *config.Config, verbose bool) (providers.OrderProvider, error) {
-				return NewCostcoProvider(c, verbose)
+				return NewCostcoProviderWithLogger(c, jobBaseLogger(c, verbose))
 			},
 			"amazon": func(c *config.Config, verbose bool) (providers.OrderProvider, error) {
-				return NewAmazonProvider(c, verbose, "")
+				return NewAmazonProviderWithLogger(c, jobBaseLogger(c, verbose), "")
 			},
 			"target": func(c *config.Config, verbose bool) (providers.OrderProvider, error) {
-				return NewTargetProvider(c, verbose, "default")
+				return NewTargetProviderWithLogger(c, jobBaseLogger(c, verbose), "default")
 			},
 		}
 
 		// Create sync service
-		syncService = service.NewSyncService(cfg, serviceClients, store, logger, providerFactory)
+		syncService = service.NewSyncService(cfg, serviceClients, store, rootLogger, providerFactory)
 
 		// Start background cleanup for stale jobs (checks every 5 minutes)
 		syncService.StartBackgroundCleanup(5 * time.Minute)

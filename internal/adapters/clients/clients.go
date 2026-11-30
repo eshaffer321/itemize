@@ -24,22 +24,40 @@ type Clients struct {
 	ExcludeCategories []string
 }
 
+// ClientOptions configures optional dependencies when constructing Clients.
+type ClientOptions struct {
+	Cache  categorizer.Cache
+	Logger *slog.Logger
+}
+
 func NewClients(cfg *config.Config) (*Clients, error) {
-	return NewClientsWithCache(cfg, nil)
+	return NewClientsWithOptions(cfg, ClientOptions{})
 }
 
 // NewClientsWithCache builds Monarch and categorizer clients, using cache when
 // non-nil (falling back to an in-memory cache otherwise).
 func NewClientsWithCache(cfg *config.Config, cache categorizer.Cache) (*Clients, error) {
-	mClient, err := newMonarchClient(cfg)
+	return NewClientsWithOptions(cfg, ClientOptions{Cache: cache})
+}
+
+// NewClientsWithOptions builds Monarch and categorizer clients with optional
+// persistent cache and structured logger injection.
+func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, error) {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	mClient, err := newMonarchClient(cfg, opts.Logger)
 	if err != nil {
 		return nil, err
 	}
 
-	chatClient, model, err := newChatClient(cfg, slog.Default())
+	chatClient, model, err := newChatClient(cfg, logger)
 	if err != nil {
 		return nil, err
 	}
+	cache := opts.Cache
 	if cache == nil {
 		cache = categorizer.NewMemoryCache()
 	}
@@ -80,10 +98,16 @@ func compileRules(cfgRules []config.CategorizationRule) ([]categorizer.Rule, err
 // newMonarchClient authenticates with a browser-copied session cookie. Monarch
 // no longer accepts the legacy bearer token (MONARCH_TOKEN), so a cookie is
 // required. See README for how to copy MONARCH_COOKIE.
-func newMonarchClient(cfg *config.Config) (*monarch.Client, error) {
+func newMonarchClient(cfg *config.Config, baseLogger *slog.Logger) (*monarch.Client, error) {
 	cookie := cfg.GetAPIKey(cfg.Monarch.Cookie, "MONARCH_COOKIE")
 	if cookie == "" {
 		return nil, fmt.Errorf("monarch cookie not set: set MONARCH_COOKIE (or monarch.cookie in config.yaml) to your browser session cookie; MONARCH_TOKEN is no longer supported")
+	}
+	if baseLogger != nil {
+		return monarch.NewClient(&monarch.ClientOptions{
+			Cookie: cookie,
+			Logger: baseLogger.With("system", "monarch"),
+		})
 	}
 	return monarch.NewClientWithCookie(cookie)
 }

@@ -100,21 +100,24 @@ func (h *SimpleHandler) ProcessOrder(
 	}
 
 	// Step 3: Categorize and create splits
-	splits, err := h.splitter.CreateSplits(ctx, order, transaction, catCategories, monarchCategories)
+	splitRes, err := splitOrderWithDetails(ctx, h.splitter, order, transaction, catCategories, monarchCategories)
 	if err != nil {
-		return nil, fmt.Errorf("split creation error: %w", err)
+		return nil, err
 	}
 
-	result.Splits = splits
+	result.Splits = splitRes.Splits
+	result.CategorizedItems = splitRes.Items
+	result.Categorizations = splitRes.Categorizations
+	result.MatchedTransactionCount = 1
 
 	// Step 4: Apply to Monarch
-	if splits == nil {
+	if splitRes.Splits == nil {
 		// Single category - update transaction category
-		return h.applySingleCategory(ctx, order, transaction, catCategories, dryRun, result)
+		return h.applySingleCategory(ctx, order, transaction, splitRes.CategoryID, splitRes.CategoryName, splitRes.Notes, dryRun, result)
 	}
 
 	// Multiple categories - apply splits
-	return h.applyMultiCategorySplits(ctx, order, transaction, splits, dryRun, result)
+	return h.applyMultiCategorySplits(ctx, order, transaction, splitRes.Splits, dryRun, result)
 }
 
 // applySingleCategory updates a transaction with a single category (no splits)
@@ -122,24 +125,21 @@ func (h *SimpleHandler) applySingleCategory(
 	ctx context.Context,
 	order providers.Order,
 	transaction *monarch.Transaction,
-	catCategories []categorizer.Category,
+	categoryID string,
+	categoryName string,
+	notes string,
 	dryRun bool,
 	result *ProcessResult,
 ) (*ProcessResult, error) {
 	h.logDebug("Single category detected - updating transaction category", "order_id", order.GetID())
 
-	categoryID, notes, err := h.splitter.GetSingleCategoryInfo(ctx, order, catCategories)
-	if err != nil {
-		return nil, fmt.Errorf("get category info error: %w", err)
-	}
-
 	// Populate audit trail fields
 	result.CategoryID = categoryID
 	result.MonarchNotes = notes
-	// Extract category name from notes (format: "CategoryName:\n...")
-	if idx := strings.Index(notes, ":"); idx > 0 {
-		result.CategoryName = notes[:idx]
+	if categoryName == "" {
+		categoryName = extractCategoryNameFromNotes(notes)
 	}
+	result.CategoryName = categoryName
 
 	if !dryRun {
 		params := &monarch.UpdateTransactionParams{

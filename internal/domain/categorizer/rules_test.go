@@ -107,11 +107,16 @@ func TestCategorizer_RulesTakePrecedenceOverCacheAndLLM(t *testing.T) {
 	assert.Equal(t, "cat_pets", result.Categorizations[0].CategoryID)
 	assert.Equal(t, "Pets", result.Categorizations[0].CategoryName)
 	assert.Equal(t, 1.0, result.Categorizations[0].Confidence)
+	assert.Equal(t, SourceRule, result.Categorizations[0].Source)
 
 	assert.Equal(t, "cat_home", result.Categorizations[1].CategoryID)
+	assert.Equal(t, SourceRule, result.Categorizations[1].Source)
 	assert.Equal(t, "cat_groc", result.Categorizations[2].CategoryID)
+	assert.Equal(t, SourceCache, result.Categorizations[2].Source)
 	assert.Equal(t, "cat_health", result.Categorizations[3].CategoryID)
+	assert.Equal(t, SourceRule, result.Categorizations[3].Source)
 	assert.Equal(t, "cat_toys", result.Categorizations[4].CategoryID)
+	assert.Equal(t, SourceLLM, result.Categorizations[4].Source)
 
 	mockClient.AssertExpectations(t)
 	mockCache.AssertExpectations(t)

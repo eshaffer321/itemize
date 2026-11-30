@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -39,11 +40,18 @@ const targetRenewWindow = 15 * time.Minute
 // runs renew; the client saves the renewed login at once (the refresh token rotates on renewal).
 // ITEMIZE_TARGET_DUMP_DIR, if set, keeps a copy of every Target response there.
 func NewTargetProvider(cfg *config.Config, verbose bool, account string) (*target.Provider, error) {
-	loggingCfg := cfg.Observability.Logging
-	if verbose {
-		loggingCfg.Level = "debug"
-	}
-	targetLogger := logging.NewLoggerWithSystem(loggingCfg, "target")
+	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
+	return NewTargetProviderWithLogger(cfg, base, account)
+}
+
+// NewTargetProviderWithLogger creates a Target provider deriving its logger from base.
+func NewTargetProviderWithLogger(_ *config.Config, base *slog.Logger, account string) (*target.Provider, error) {
+	// Promote target-go's long-running expiry wait message so it remains visible
+	// even on a WARN-level CLI console and stays structured in serve JSON logs.
+	targetLogger := logging.PromoteMessageToWarn(
+		logging.WithSystem(base, "target"),
+		"waiting for the Target login to expire",
+	)
 
 	path, err := TargetSessionPath(account)
 	if err != nil {
@@ -65,15 +73,13 @@ func NewTargetProvider(cfg *config.Config, verbose bool, account string) (*targe
 
 // RunTargetRefresh renews the account's login now and saves it.
 func RunTargetRefresh(ctx context.Context, cfg *config.Config, verbose bool, account string, out io.Writer) error {
-	loggingCfg := cfg.Observability.Logging
-	if verbose {
-		loggingCfg.Level = "debug"
-	}
+	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
+	targetLogger := logging.WithSystem(base, "target")
 	path, err := TargetSessionPath(account)
 	if err != nil {
 		return err
 	}
-	client, err := targetgo.Open(path, targetgo.WithLogger(logging.NewLoggerWithSystem(loggingCfg, "target")))
+	client, err := targetgo.Open(path, targetgo.WithLogger(targetLogger))
 	if err != nil {
 		return err
 	}
@@ -102,7 +108,7 @@ func RunTargetSetSession(ctx context.Context, account string, in io.Reader, out 
 	}
 
 	// Test the login by replaying the request it was copied from, which target.com itself just made.
-	client := targetgo.NewClient(session)
+	client := targetgo.NewClient(session, targetgo.WithLogger(logging.WithSystem(nil, "target")))
 	if session.SourceURL != "" {
 		err = client.Check(ctx, session.SourceURL)
 	} else {

@@ -34,15 +34,23 @@ func (o *Orchestrator) reconcileStoredOrder(
 	record *storage.ProcessingRecord,
 	providerTransactions []*monarch.Transaction,
 	usedTransactionIDs map[string]bool,
+	monarchCategories []*monarch.TransactionCategory,
 	dryRun bool,
-) (handled, processed, skipped bool, err error) {
+) (handled, processed, skipped bool, report *OrderReport, err error) {
 	if record == nil ||
 		record.DryRun ||
 		(record.Status != "success" && record.Status != provisionalStatus) {
-		return false, false, false, nil
+		return false, false, false, nil, nil
 	}
 	if o.reconciliationClient == nil || record.TransactionID == "" {
-		return true, false, true, nil
+		r := OrderReport{
+			OrderID:    order.GetID(),
+			OrderDate:  order.GetDate(),
+			OrderTotal: order.GetTotal(),
+			Outcome:    OutcomeSkippedProcessed,
+			Reason:     "already processed",
+		}
+		return true, false, true, &r, nil
 	}
 
 	details := transactionDetailsByID(providerTransactions, record.TransactionID)
@@ -60,7 +68,14 @@ func (o *Orchestrator) reconcileStoredOrder(
 			"order_id", order.GetID(),
 			"transaction_id", record.TransactionID,
 			"error", getErr)
-		return true, false, true, nil
+		r := OrderReport{
+			OrderID:    order.GetID(),
+			OrderDate:  order.GetDate(),
+			OrderTotal: order.GetTotal(),
+			Outcome:    OutcomeSkipped,
+			Reason:     "could not resolve cached Monarch transaction; will retry",
+		}
+		return true, false, true, &r, nil
 	}
 
 	if getErr != nil || details == nil || details.Transaction == nil {
@@ -70,25 +85,47 @@ func (o *Orchestrator) reconcileStoredOrder(
 				"order_id", order.GetID(),
 				"transaction_id", record.TransactionID,
 				"amount", record.TransactionAmount)
-			return true, false, true, nil
+			r := OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+				Outcome:    OutcomePending,
+				Reason:     "pending replacement is ambiguous",
+			}
+			return true, false, true, &r, nil
 		}
 		if replacement == nil {
 			o.logger.Debug("Pending transaction has no posted replacement yet",
 				"order_id", order.GetID(),
 				"transaction_id", record.TransactionID)
-			return true, false, true, nil
+			r := OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+				Outcome:    OutcomePending,
+				Reason:     "awaiting posted transaction",
+			}
+			return true, false, true, &r, nil
 		}
 		details = &monarch.TransactionDetails{Transaction: replacement}
 	}
 
 	transaction := details.Transaction
 	if !matchesRecordedAmount(record, transaction) {
-		return true, false, false, fmt.Errorf(
+		mismatchErr := fmt.Errorf(
 			"resolved Monarch transaction amount %.2f does not match cached amount %.2f for order %s",
 			transaction.Amount,
 			record.TransactionAmount,
 			order.GetID(),
 		)
+		r := OrderReport{
+			OrderID:    order.GetID(),
+			OrderDate:  order.GetDate(),
+			OrderTotal: order.GetTotal(),
+			Outcome:    OutcomeError,
+			Reason:     mismatchErr.Error(),
+		}
+		return true, false, false, &r, mismatchErr
 	}
 	usedTransactionIDs[transaction.ID] = true
 
@@ -101,13 +138,20 @@ func (o *Orchestrator) reconcileStoredOrder(
 			provisional.Status = provisionalStatus
 			provisional.ProcessedAt = time.Now()
 			if saveErr := o.storage.SaveRecord(&provisional); saveErr != nil {
-				return true, false, false, fmt.Errorf("save provisional record: %w", saveErr)
+				return true, false, false, nil, fmt.Errorf("save provisional record: %w", saveErr)
 			}
 		}
 		o.logger.Debug("Categorized transaction is still pending",
 			"order_id", order.GetID(),
 			"transaction_id", transaction.ID)
-		return true, false, true, nil
+		r := OrderReport{
+			OrderID:    order.GetID(),
+			OrderDate:  order.GetDate(),
+			OrderTotal: order.GetTotal(),
+			Outcome:    OutcomePending,
+			Reason:     "categorized transaction still pending",
+		}
+		return true, false, true, &r, nil
 	}
 
 	redirected := transaction.ID != record.TransactionID
@@ -117,17 +161,24 @@ func (o *Orchestrator) reconcileStoredOrder(
 	if !needsRepair {
 		// A final same-ID transaction with a non-temporary category may have
 		// been edited by the user. Leave it alone.
-		return true, false, true, nil
+		r := OrderReport{
+			OrderID:    order.GetID(),
+			OrderDate:  order.GetDate(),
+			OrderTotal: order.GetTotal(),
+			Outcome:    OutcomeSkippedProcessed,
+			Reason:     "already processed",
+		}
+		return true, false, true, &r, nil
 	}
 
 	stateMatches, compareErr := o.cachedStateMatches(ctx, record, transaction)
 	if compareErr != nil {
-		return true, false, false, compareErr
+		return true, false, false, nil, compareErr
 	}
 
 	if !stateMatches && !dryRun {
 		if applyErr := o.applyCachedState(ctx, record, transaction); applyErr != nil {
-			return true, false, false, applyErr
+			return true, false, false, nil, applyErr
 		}
 	}
 
@@ -140,7 +191,7 @@ func (o *Orchestrator) reconcileStoredOrder(
 		finalized.ErrorMessage = ""
 		finalized.ProcessedAt = time.Now()
 		if saveErr := o.storage.SaveRecord(&finalized); saveErr != nil {
-			return true, false, false, fmt.Errorf("save reconciled record: %w", saveErr)
+			return true, false, false, nil, fmt.Errorf("save reconciled record: %w", saveErr)
 		}
 		if saveErr := o.storage.SaveOrderTransaction(&storage.OrderTransaction{
 			RunID:         o.runID,
@@ -165,7 +216,8 @@ func (o *Orchestrator) reconcileStoredOrder(
 		"transaction_id", transaction.ID,
 		"redirected", redirected,
 		"state_reapplied", !stateMatches)
-	return true, true, false, nil
+	reconciledReport := buildReconciledRecordReport(order, record, transaction, categoryNameLookup(monarchCategories))
+	return true, true, false, &reconciledReport, nil
 }
 
 func (o *Orchestrator) cachedStateMatches(

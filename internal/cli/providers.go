@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,20 +19,21 @@ import (
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 )
 
-// NewCostcoProvider creates a new Costco provider with a system-scoped logger
+// NewCostcoProvider creates a new Costco provider with a CLI-scoped logger.
 func NewCostcoProvider(cfg *config.Config, verbose bool) (providers.OrderProvider, error) {
+	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
+	return NewCostcoProviderWithLogger(cfg, base)
+}
+
+// NewCostcoProviderWithLogger creates a Costco provider deriving its logger from base.
+func NewCostcoProviderWithLogger(_ *config.Config, base *slog.Logger) (providers.OrderProvider, error) {
 	// Load Costco config
 	savedConfig, err := costcogo.LoadConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load Costco config: %w", err)
 	}
 
-	// Create a costco-scoped logger with verbose flag
-	loggingCfg := cfg.Observability.Logging
-	if verbose {
-		loggingCfg.Level = "debug"
-	}
-	costcoLogger := logging.NewLoggerWithSystem(loggingCfg, "costco")
+	costcoLogger := logging.WithSystem(base, "costco")
 
 	costcoConfig := costcogo.Config{
 		Email:           savedConfig.Email,
@@ -43,19 +45,20 @@ func NewCostcoProvider(cfg *config.Config, verbose bool) (providers.OrderProvide
 	return costco.NewProvider(costcoClient, costcoLogger), nil
 }
 
-// NewWalmartProvider creates a new Walmart provider with a system-scoped logger
+// NewWalmartProvider creates a new Walmart provider with a CLI-scoped logger.
 func NewWalmartProvider(cfg *config.Config, verbose bool) (providers.OrderProvider, error) {
+	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
+	return NewWalmartProviderWithLogger(cfg, base)
+}
+
+// NewWalmartProviderWithLogger creates a Walmart provider deriving its logger from base.
+func NewWalmartProviderWithLogger(_ *config.Config, base *slog.Logger) (providers.OrderProvider, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get home directory: %w", err)
 	}
 
-	// Create a walmart-scoped logger with verbose flag
-	loggingCfg := cfg.Observability.Logging
-	if verbose {
-		loggingCfg.Level = "debug"
-	}
-	walmartLogger := logging.NewLoggerWithSystem(loggingCfg, "walmart")
+	walmartLogger := logging.WithSystem(base, "walmart")
 
 	walmartConfig := walmartclient.ClientConfig{
 		RateLimit:       2 * time.Second,  // General rate limit for orders
@@ -75,16 +78,17 @@ func NewWalmartProvider(cfg *config.Config, verbose bool) (providers.OrderProvid
 	return walmart.NewProvider(walmartClient, walmartLogger), nil
 }
 
-// NewAmazonProvider creates a new Amazon provider with a system-scoped logger.
+// NewAmazonProvider creates a new Amazon provider with a CLI-scoped logger.
 // account, if non-empty, overrides cfg.Providers.Amazon.AccountName (and thus
 // AMAZON_ACCOUNT_NAME) — it's the value of the -account flag.
 func NewAmazonProvider(cfg *config.Config, verbose bool, account string) (*amazonprovider.Provider, error) {
-	// Create an amazon-scoped logger with verbose flag
-	loggingCfg := cfg.Observability.Logging
-	if verbose {
-		loggingCfg.Level = "debug"
-	}
-	amazonLogger := logging.NewLoggerWithSystem(loggingCfg, "amazon")
+	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
+	return NewAmazonProviderWithLogger(cfg, base, account)
+}
+
+// NewAmazonProviderWithLogger creates an Amazon provider deriving its logger from base.
+func NewAmazonProviderWithLogger(cfg *config.Config, base *slog.Logger, account string) (*amazonprovider.Provider, error) {
+	amazonLogger := logging.WithSystem(base, "amazon")
 
 	profile := cfg.Providers.Amazon.AccountName
 	if account != "" {

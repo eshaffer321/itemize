@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"bytes"
+	"errors"
 	"io"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,4 +48,78 @@ func TestPrintSyncSummaryDoesNotReportSuccessWhenOrdersFailed(t *testing.T) {
 
 	assert.Contains(t, string(output), "Sync completed with 2 errors.")
 	assert.NotContains(t, string(output), "Sync completed successfully.")
+}
+
+func TestRenderOrderReport_DryRunAndLiveDensityAndLowConfidence(t *testing.T) {
+	items := []sync.ItemReport{
+		{Name: "Milk", Price: 5.00, Quantity: 2, Source: categorizer.SourceCache, Confidence: 1.0},
+		{Name: "Bread", Price: 4.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.95},
+		{Name: "Eggs", Price: 6.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.95},
+		{Name: "Apples", Price: 5.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.95},
+		{Name: "Cheese", Price: 7.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.95},
+		{Name: "Mystery Spice", Price: 3.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.62},
+	}
+	report := sync.OrderReport{
+		OrderID:                 "ORD-42",
+		OrderDate:               time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
+		OrderTotal:              30.00,
+		Outcome:                 sync.OutcomeProcessed,
+		TransactionAmount:       -30.00,
+		MatchedTransactionCount: 1,
+		Splits: []sync.SplitReport{
+			{CategoryName: "Groceries", Amount: -30.00, Items: items},
+		},
+	}
+
+	// Dry-run shows all 6 items + low-confidence callout.
+	var dryBuf bytes.Buffer
+	RenderOrderReport(&dryBuf, report, true, false)
+	dryOut := dryBuf.String()
+	assert.Contains(t, dryOut, "2026-11-28 · Order ORD-42 ($30.00) → matched -$30.00")
+	assert.Contains(t, dryOut, "Groceries")
+	assert.Contains(t, dryOut, "(6 items: 5 llm, 1 cache)")
+	assert.Contains(t, dryOut, "- Milk (x2) $5.00 [cache]")
+	assert.Contains(t, dryOut, "- Mystery Spice $3.00 [llm, ?0.62]")
+	assert.NotContains(t, dryOut, "+1 more")
+
+	// Live run without -verbose caps at 5 items with (+1 more).
+	var liveBuf bytes.Buffer
+	RenderOrderReport(&liveBuf, report, false, false)
+	assert.Contains(t, liveBuf.String(), "... (+1 more)")
+	assert.NotContains(t, liveBuf.String(), "Mystery Spice")
+
+	// Already-processed skips stay silent unless verbose.
+	var skipBuf bytes.Buffer
+	RenderOrderReport(&skipBuf, sync.OrderReport{OrderID: "OLD-1", Outcome: sync.OutcomeSkippedProcessed}, true, false)
+	assert.Empty(t, skipBuf.String())
+
+	RenderOrderReport(&skipBuf, sync.OrderReport{OrderID: "OLD-1", Outcome: sync.OutcomeSkippedProcessed}, true, true)
+	assert.Contains(t, skipBuf.String(), "skipped (already processed)")
+}
+
+func TestFprintBannerFetchAndSummaryAvoidsDuplicateOrderErrors(t *testing.T) {
+	var buf bytes.Buffer
+	FprintStartupBanner(&buf, "Amazon", true, 14, 5, true, true, "wife", "")
+	FprintFetchSummary(&buf, sync.FetchSummary{OrdersFetched: 3, TotalCategories: 46, EligibleCategories: 33})
+
+	out := buf.String()
+	assert.Contains(t, out, "itemize: Amazon (DRY-RUN) · account=wife · 14d lookback · max=5 · force · no-cache")
+	assert.Contains(t, out, "Fetched 3 orders · 33/46 Monarch categories eligible")
+
+	buf.Reset()
+	res := &sync.Result{
+		ProcessedCount: 2,
+		SkippedCount:   3,
+		PendingCount:   1,
+		ErrorCount:     2,
+		Errors:         []error{errors.New("order 1: no match"), errors.New("return ledger unavailable")},
+		NonOrderErrors: []error{errors.New("return ledger unavailable")},
+		Sources:        sync.SourceCounts{LLM: 5, Cache: 3, Rules: 1, LowConfidence: 1},
+	}
+	FprintSyncSummary(&buf, res, nil, true, true)
+	summary := buf.String()
+	assert.Contains(t, summary, "Summary: Processed=2 Skipped=2 Pending=1 Errors=2")
+	assert.Contains(t, summary, "Categorization: 5 llm · 3 cache · 1 rule (1 low-confidence <0.75)")
+	assert.Contains(t, summary, "return ledger unavailable")
+	assert.NotContains(t, summary, "order 1: no match")
 }

@@ -195,7 +195,16 @@ func TestNewMonarchClient_UsesCookie(t *testing.T) {
 	t.Setenv("MONARCH_COOKIE", "")
 	cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "sessionid=abc; csrftoken=def"}}
 
-	client, err := newMonarchClient(cfg)
+	client, err := newMonarchClient(cfg, nil)
+	require.NoError(t, err)
+	assert.NotNil(t, client)
+}
+
+func TestNewMonarchClient_UsesInjectedLogger(t *testing.T) {
+	t.Setenv("MONARCH_COOKIE", "")
+	cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "sessionid=abc; csrftoken=def"}}
+
+	client, err := newMonarchClient(cfg, discardLogger())
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 }
@@ -204,7 +213,7 @@ func TestNewMonarchClient_FallsBackToCookieEnv(t *testing.T) {
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{}
 
-	client, err := newMonarchClient(cfg)
+	client, err := newMonarchClient(cfg, nil)
 	require.NoError(t, err)
 	assert.NotNil(t, client)
 }
@@ -214,7 +223,7 @@ func TestNewMonarchClient_MissingCookie(t *testing.T) {
 	t.Setenv("MONARCH_TOKEN", "legacy-token")
 	cfg := &config.Config{}
 
-	_, err := newMonarchClient(cfg)
+	_, err := newMonarchClient(cfg, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "MONARCH_COOKIE")
 	assert.Contains(t, err.Error(), "MONARCH_TOKEN is no longer supported")
