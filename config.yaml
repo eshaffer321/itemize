@@ -49,6 +49,9 @@ providers:
 # Monarch API configuration (browser session cookie — see README)
 monarch:
   cookie: "${MONARCH_COOKIE}"
+  sync_tag: "${MONARCH_SYNC_TAG}"       # Optional tag applied to synced transactions (e.g. "itemized")
+  sync_tag_color: "#4A90D9"             # Hex color when creating sync_tag (or MONARCH_SYNC_TAG_COLOR)
+  review_low_confidence: true           # Flag low-confidence (<0.75) LLM items as NeedsReview=true (MONARCH_REVIEW_LOW_CONFIDENCE)
 
 # OpenAI configuration
 openai:

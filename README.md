@@ -77,6 +77,9 @@ Or create `config.yaml`:
 ```yaml
 monarch:
   cookie: "${MONARCH_COOKIE}"
+  sync_tag: ""                  # optional Monarch tag applied to synced transactions (e.g. "itemized" or MONARCH_SYNC_TAG)
+  sync_tag_color: "#4A90D9"     # hex color used if sync_tag needs to be created (or MONARCH_SYNC_TAG_COLOR)
+  review_low_confidence: true   # mark transactions NeedsReview=true when any LLM item has confidence < 0.75 (or MONARCH_REVIEW_LOW_CONFIDENCE)
 
 openai:
   api_key: "${OPENAI_API_KEY}"

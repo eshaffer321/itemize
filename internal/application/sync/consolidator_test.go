@@ -454,6 +454,40 @@ func TestConsolidator_ConsolidateTransactions(t *testing.T) {
 		assert.Equal(t, 1, mockClient.updateCalled)
 		assert.Equal(t, 0, mockClient.deleteCalled, "Should not delete transaction with splits")
 	})
+
+	t.Run("preserves and deduplicates user tags across merged transactions", func(t *testing.T) {
+		mockClient := &mockMonarchClient{}
+		client := &monarch.Client{
+			Transactions: mockClient,
+		}
+		consolidator := NewConsolidator(client, logger, nil, 0)
+
+		order := &mockOrder{
+			id:    "ORDER-TAGS",
+			date:  time.Now(),
+			total: 126.98,
+		}
+		transactions := []*monarch.Transaction{
+			{
+				ID:     "txn1",
+				Amount: -118.67,
+				Tags:   []*monarch.Tag{{ID: "tag-user", Name: "Household"}, {ID: "tag-shared", Name: "Shared"}},
+			},
+			{
+				ID:     "txn2",
+				Amount: -8.31,
+				Tags:   []*monarch.Tag{{ID: "tag-shared", Name: "Shared"}, {ID: "tag-extra", Name: "Trip"}},
+			},
+		}
+
+		result, err := consolidator.ConsolidateTransactions(ctx, transactions, order, false)
+		require.NoError(t, err)
+		require.NotNil(t, result.ConsolidatedTransaction)
+		require.Len(t, result.ConsolidatedTransaction.Tags, 3)
+		assert.Equal(t, "tag-user", result.ConsolidatedTransaction.Tags[0].ID)
+		assert.Equal(t, "tag-shared", result.ConsolidatedTransaction.Tags[1].ID)
+		assert.Equal(t, "tag-extra", result.ConsolidatedTransaction.Tags[2].ID)
+	})
 }
 
 // TestConsolidator_buildConsolidationNote tests note generation
@@ -497,4 +531,85 @@ func TestConsolidator_buildConsolidationNote(t *testing.T) {
 		note := consolidator.buildConsolidationNote(transactions)
 		assert.Equal(t, "", note)
 	})
+}
+
+func TestReviewFindings_ConsolidatorWritesExtraTagsBeforeDelete(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("persists extra transaction tags onto primary via SetTransactionTags before deleting extras", func(t *testing.T) {
+		var callOrder []string
+		txSvc := &orderTrackingMonarchTxService{
+			mockMonarchClient: &mockMonarchClient{},
+			onUpdate:          func(id string) { callOrder = append(callOrder, "update:"+id) },
+			onDelete:          func(id string) { callOrder = append(callOrder, "delete:"+id) },
+		}
+		tagSvc := &mockMonarchTagService{}
+		client := &monarch.Client{
+			Transactions: txSvc,
+			Tags:         &trackingTagService{mockMonarchTagService: tagSvc, onSet: func(id string) { callOrder = append(callOrder, "set_tags:"+id) }},
+		}
+		consolidator := NewConsolidator(client, reconciliationTestLogger(), nil, 0)
+
+		txns := []*monarch.Transaction{
+			{ID: "p1", Amount: -50.00, Tags: []*monarch.Tag{{ID: "tag-primary"}}},
+			{ID: "e1", Amount: -25.00, Tags: []*monarch.Tag{{ID: "tag-extra"}}},
+		}
+		res, err := consolidator.ConsolidateTransactions(ctx, txns, &mockOrder{id: "ORD-1", total: 75.00}, false)
+		require.NoError(t, err)
+		require.NotNil(t, res.ConsolidatedTransaction)
+		assert.Equal(t, []string{"tag-primary", "tag-extra"}, tagSvc.lastSetTags)
+		assert.Equal(t, []string{"update:p1", "set_tags:p1", "delete:e1"}, callOrder)
+	})
+
+	t.Run("aborts before deleting extras when SetTransactionTags fails", func(t *testing.T) {
+		txSvc := &mockMonarchClient{}
+		tagSvc := &mockMonarchTagService{
+			setTagErrors: []error{fmt.Errorf("permanent tag error")},
+		}
+		client := &monarch.Client{
+			Transactions: txSvc,
+			Tags:         tagSvc,
+		}
+		consolidator := NewConsolidator(client, reconciliationTestLogger(), nil, 0)
+
+		txns := []*monarch.Transaction{
+			{ID: "p1", Amount: -50.00},
+			{ID: "e1", Amount: -25.00, Tags: []*monarch.Tag{{ID: "tag-extra"}}},
+		}
+		_, err := consolidator.ConsolidateTransactions(ctx, txns, &mockOrder{id: "ORD-ERR", total: 75.00}, false)
+		require.Error(t, err)
+		assert.Equal(t, 0, txSvc.deleteCalled, "extras must not be deleted when tag copy to primary fails")
+	})
+}
+
+type orderTrackingMonarchTxService struct {
+	*mockMonarchClient
+	onUpdate func(string)
+	onDelete func(string)
+}
+
+func (s *orderTrackingMonarchTxService) Update(ctx context.Context, id string, params *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
+	if s.onUpdate != nil {
+		s.onUpdate(id)
+	}
+	return s.mockMonarchClient.Update(ctx, id, params)
+}
+
+func (s *orderTrackingMonarchTxService) Delete(ctx context.Context, id string) error {
+	if s.onDelete != nil {
+		s.onDelete(id)
+	}
+	return s.mockMonarchClient.Delete(ctx, id)
+}
+
+type trackingTagService struct {
+	*mockMonarchTagService
+	onSet func(string)
+}
+
+func (t *trackingTagService) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
+	if t.onSet != nil {
+		t.onSet(id)
+	}
+	return t.mockMonarchTagService.SetTransactionTags(ctx, id, tagIDs...)
 }

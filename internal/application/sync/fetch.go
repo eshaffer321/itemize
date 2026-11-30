@@ -9,6 +9,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -144,6 +145,89 @@ func (o *Orchestrator) fetchCategories(ctx context.Context) ([]categorizer.Categ
 	)
 
 	return catCategories, categories, nil
+}
+
+// resolveSyncTag resolves (or creates once per non-dry-run sync) the configured
+// Monarch sync tag and propagates its ID to all handlers and reconciliation.
+func (o *Orchestrator) resolveSyncTag(ctx context.Context, opts Options) error {
+	tagName := ""
+	tagColor := config.DefaultSyncTagColor
+	if o.clients != nil {
+		tagName = strings.TrimSpace(o.clients.SyncTag)
+		if strings.TrimSpace(o.clients.SyncTagColor) != "" {
+			tagColor = strings.TrimSpace(o.clients.SyncTagColor)
+		}
+		o.syncMeta.ReviewLowConfidence = o.clients.ReviewLowConfidence
+	}
+
+	if tagName == "" {
+		o.syncMeta.SyncTagID = ""
+		o.applySyncMetadataConfig()
+		return nil
+	}
+
+	if opts.DryRun {
+		o.logger.Debug("[DRY RUN] Skipping Monarch sync tag resolution", "sync_tag", tagName)
+		o.syncMeta.SyncTagID = ""
+		o.applySyncMetadataConfig()
+		return nil
+	}
+
+	if o.tagClient == nil {
+		o.syncMeta.SyncTagID = ""
+		o.applySyncMetadataConfig()
+		return nil
+	}
+
+	started := time.Now()
+	tags, err := o.tagClient.ListTags(ctx)
+	o.logProviderFetch("monarch_tags", map[string]any{"sync_tag": tagName}, map[string]any{
+		"tag_count": len(tags),
+	}, err, time.Since(started), 0, 0)
+	if err != nil {
+		return fmt.Errorf("failed to list Monarch tags: %w", err)
+	}
+
+	if matched := findMonarchTagByName(tags, tagName); matched != nil {
+		o.syncMeta.SyncTagID = matched.ID
+		o.applySyncMetadataConfig()
+		o.logger.Debug("Resolved Monarch sync tag", "tag_name", matched.Name, "tag_id", matched.ID)
+		return nil
+	}
+
+	created, err := o.tagClient.CreateTag(ctx, tagName, tagColor)
+	if err != nil {
+		return fmt.Errorf("failed to create Monarch sync tag %q: %w", tagName, err)
+	}
+	if created == nil || strings.TrimSpace(created.ID) == "" {
+		return fmt.Errorf("failed to create Monarch sync tag %q: empty tag ID returned", tagName)
+	}
+
+	o.syncMeta.SyncTagID = strings.TrimSpace(created.ID)
+	o.applySyncMetadataConfig()
+	o.logger.Info("Created Monarch sync tag", "tag_name", created.Name, "tag_id", o.syncMeta.SyncTagID)
+	return nil
+}
+
+func findMonarchTagByName(tags []*monarch.Tag, target string) *monarch.Tag {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return nil
+	}
+	var ciMatch *monarch.Tag
+	for _, t := range tags {
+		if t == nil || strings.TrimSpace(t.ID) == "" {
+			continue
+		}
+		name := strings.TrimSpace(t.Name)
+		if name == target {
+			return t
+		}
+		if ciMatch == nil && strings.EqualFold(name, target) {
+			ciMatch = t
+		}
+	}
+	return ciMatch
 }
 
 // FilterMonarchCategories filters Monarch categories down to active, non-excluded

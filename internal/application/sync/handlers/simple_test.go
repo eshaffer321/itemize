@@ -10,6 +10,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,17 +80,50 @@ func (m *simpleTestSplitter) GetSingleCategoryInfo(ctx context.Context, order pr
 type simpleTestMonarch struct {
 	updateCalled      bool
 	updateSplitsCaled bool
+	lastUpdateID      string
+	lastUpdateParams  *monarch.UpdateTransactionParams
+	updateCalls       []simpleUpdateCall
+	splitsByTxnID     map[string][]*monarch.TransactionSplit
+	tagsByTxnID       map[string][]string
+	getSplitsErr      error
+	setTagsErr        error
 	err               error
+}
+
+type simpleUpdateCall struct {
+	id     string
+	params *monarch.UpdateTransactionParams
 }
 
 func (m *simpleTestMonarch) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
 	m.updateCalled = true
+	m.lastUpdateID = id
+	m.lastUpdateParams = params
+	m.updateCalls = append(m.updateCalls, simpleUpdateCall{id: id, params: params})
 	return m.err
 }
 
 func (m *simpleTestMonarch) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
 	m.updateSplitsCaled = true
 	return m.err
+}
+
+func (m *simpleTestMonarch) GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error) {
+	if m.getSplitsErr != nil {
+		return nil, m.getSplitsErr
+	}
+	return m.splitsByTxnID[id], nil
+}
+
+func (m *simpleTestMonarch) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
+	if m.setTagsErr != nil {
+		return m.setTagsErr
+	}
+	if m.tagsByTxnID == nil {
+		m.tagsByTxnID = make(map[string][]string)
+	}
+	m.tagsByTxnID[id] = append([]string(nil), tagIDs...)
+	return nil
 }
 
 // =============================================================================
@@ -475,4 +509,141 @@ func TestSimpleHandler_ProcessOrder_TransactionAlreadyUsed(t *testing.T) {
 	assert.False(t, result.Processed)
 	assert.True(t, result.Skipped)
 	assert.Contains(t, result.SkipReason, "no matching transaction")
+}
+
+// richTestSplitter implements RichCategorySplitter for testing provenance-driven NeedsReview.
+type richTestSplitter struct {
+	splitResult *splitter.SplitResult
+	err         error
+}
+
+func (r *richTestSplitter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
+	return r.splitResult.Splits, nil
+}
+
+func (r *richTestSplitter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
+	return r.splitResult.CategoryID, r.splitResult.Notes, r.err
+}
+
+func (r *richTestSplitter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
+	return r.splitResult, r.err
+}
+
+func TestSimpleHandler_SingleCategory_SetsNeedsReviewFalseWhenConfident(t *testing.T) {
+	sp := &simpleTestSplitter{categoryID: "groceries", notes: "Groceries:\n- Milk $5.00"}
+	monarchClient := &simpleTestMonarch{}
+	handler := createTestSimpleHandler(t, sp, monarchClient)
+
+	orderDate := time.Now()
+	order := &simpleTestOrder{
+		id:           "ORDER-CONFIDENT-SINGLE",
+		date:         orderDate,
+		total:        5.00,
+		providerName: "Costco",
+		items:        []providers.OrderItem{&simpleTestItem{name: "Milk", price: 5.00, quantity: 1}},
+	}
+	txns := []*monarch.Transaction{
+		{ID: "txn-1", Amount: -5.00, Date: simpleToMonarchDate(orderDate)},
+	}
+
+	result, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	require.True(t, result.Processed)
+	require.NotNil(t, monarchClient.lastUpdateParams)
+	require.NotNil(t, monarchClient.lastUpdateParams.NeedsReview, "SimpleHandler must set NeedsReview explicitly")
+	assert.False(t, *monarchClient.lastUpdateParams.NeedsReview)
+}
+
+func TestSimpleHandler_MultiCategory_MarksParentNeedsReviewFalseWhenConfident(t *testing.T) {
+	splits := []*monarch.TransactionSplit{
+		{CategoryID: "groceries", Amount: -30.00, Notes: "Groceries:\n- Milk $30.00"},
+		{CategoryID: "household", Amount: -20.00, Notes: "Household:\n- Soap $20.00"},
+	}
+	sp := &simpleTestSplitter{splits: splits}
+	monarchClient := &simpleTestMonarch{}
+	handler := createTestSimpleHandler(t, sp, monarchClient)
+
+	orderDate := time.Now()
+	order := &simpleTestOrder{
+		id:           "ORDER-CONFIDENT-SPLIT",
+		date:         orderDate,
+		total:        50.00,
+		providerName: "Costco",
+		items: []providers.OrderItem{
+			&simpleTestItem{name: "Milk", price: 30.00, quantity: 1},
+			&simpleTestItem{name: "Soap", price: 20.00, quantity: 1},
+		},
+	}
+	txns := []*monarch.Transaction{
+		{ID: "txn-split", Amount: -50.00, Date: simpleToMonarchDate(orderDate)},
+	}
+
+	result, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	require.True(t, result.Processed)
+	assert.True(t, monarchClient.updateSplitsCaled)
+	require.NotNil(t, monarchClient.lastUpdateParams, "SimpleHandler must mark parent split transaction NeedsReview")
+	require.NotNil(t, monarchClient.lastUpdateParams.NeedsReview)
+	assert.False(t, *monarchClient.lastUpdateParams.NeedsReview)
+}
+
+func TestSimpleHandler_LowConfidenceAndSyncTagPreservation(t *testing.T) {
+	orderDate := time.Now()
+
+	t.Run("low-confidence LLM single-category sets NeedsReview=true and merges sync tag", func(t *testing.T) {
+		sp := &richTestSplitter{
+			splitResult: &splitter.SplitResult{
+				CategoryID:   "misc",
+				CategoryName: "Misc",
+				Notes:        "Misc:\n- Mystery $12.00",
+				Items:        []categorizer.Item{{Name: "Mystery", Price: 12.00, Quantity: 1}},
+				Categorizations: []categorizer.ItemCategorization{{
+					ItemName: "Mystery", CategoryID: "misc", CategoryName: "Misc",
+					Confidence: 0.60, Source: categorizer.SourceLLM,
+				}},
+			},
+		}
+		mc := &simpleTestMonarch{}
+		handler := createTestSimpleHandler(t, nil, mc)
+		handler.splitter = sp
+		handler.SetSyncMetadata(SyncMetadataConfig{SyncTagID: "tag-itemized"})
+
+		order := &simpleTestOrder{
+			id: "SIMPLE-LOW-1", date: orderDate, total: 12.00, providerName: "Target",
+			items: []providers.OrderItem{&simpleTestItem{name: "Mystery", price: 12.00, quantity: 1}},
+		}
+		txns := []*monarch.Transaction{{
+			ID: "txn-simple-low", Amount: -12.00, Date: simpleToMonarchDate(orderDate),
+			Tags: []*monarch.Tag{{ID: "tag-existing"}},
+		}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		require.NotNil(t, mc.lastUpdateParams.NeedsReview)
+		assert.True(t, *mc.lastUpdateParams.NeedsReview)
+		assert.Equal(t, []string{"tag-existing", "tag-itemized"}, mc.tagsByTxnID["txn-simple-low"])
+	})
+
+	t.Run("dry-run never writes NeedsReview or tags", func(t *testing.T) {
+		sp := &simpleTestSplitter{categoryID: "groc", notes: "Groceries:\n- Milk $5.00"}
+		mc := &simpleTestMonarch{}
+		handler := createTestSimpleHandler(t, sp, mc)
+		handler.SetSyncMetadata(SyncMetadataConfig{SyncTagID: "tag-itemized"})
+
+		order := &simpleTestOrder{
+			id: "SIMPLE-DRY-TAG", date: orderDate, total: 5.00, providerName: "Costco",
+			items: []providers.OrderItem{&simpleTestItem{name: "Milk", price: 5.00, quantity: 1}},
+		}
+		txns := []*monarch.Transaction{{ID: "txn-dry", Amount: -5.00, Date: simpleToMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, true)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		assert.False(t, mc.updateCalled)
+		assert.Empty(t, mc.tagsByTxnID)
+	})
 }

@@ -129,9 +129,14 @@ type mockMonarch struct {
 	updateSplitsCalled bool
 	updateErr          error
 	updateSplitsErr    error
+	getSplitsErr       error
+	setTagsErr         error
 	updatedID          string
 	updatedParams      *monarch.UpdateTransactionParams
 	updatedIDs         []string
+	updateCalls        []simpleUpdateCall
+	splitsByTxnID      map[string][]*monarch.TransactionSplit
+	tagsByTxnID        map[string][]string
 }
 
 func (m *mockMonarch) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
@@ -139,12 +144,31 @@ func (m *mockMonarch) UpdateTransaction(ctx context.Context, id string, params *
 	m.updatedID = id
 	m.updatedParams = params
 	m.updatedIDs = append(m.updatedIDs, id)
+	m.updateCalls = append(m.updateCalls, simpleUpdateCall{id: id, params: params})
 	return m.updateErr
 }
 
 func (m *mockMonarch) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
 	m.updateSplitsCalled = true
 	return m.updateSplitsErr
+}
+
+func (m *mockMonarch) GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error) {
+	if m.getSplitsErr != nil {
+		return nil, m.getSplitsErr
+	}
+	return m.splitsByTxnID[id], nil
+}
+
+func (m *mockMonarch) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
+	if m.setTagsErr != nil {
+		return m.setTagsErr
+	}
+	if m.tagsByTxnID == nil {
+		m.tagsByTxnID = make(map[string][]string)
+	}
+	m.tagsByTxnID[id] = append([]string(nil), tagIDs...)
+	return nil
 }
 
 func TestAmazonHandler_ProcessOrder_ValidOrder(t *testing.T) {
@@ -1151,4 +1175,240 @@ func TestAmazonHandler_ProcessOrder_LateShipmentChargeMatchesByChargeDate(t *tes
 	assert.False(t, result.Skipped, "skip reason: %s", result.SkipReason)
 	assert.True(t, usedTxnIDs["late"])
 	assert.True(t, usedTxnIDs["early"])
+}
+
+func TestAmazonHandler_LowConfidenceLLM_SetsNeedsReviewTrue(t *testing.T) {
+	orderDate := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
+
+	t.Run("single category low-confidence LLM sets NeedsReview=true", func(t *testing.T) {
+		order := &mockAmazonOrder{
+			id:          "112-LOWCONF-SINGLE",
+			date:        orderDate,
+			total:       25.00,
+			subtotal:    25.00,
+			items:       []providers.OrderItem{&mockItem{name: "Mystery Gadget", price: 25.00}},
+			bankCharges: []float64{25.00},
+		}
+		sp := &richTestSplitter{
+			splitResult: &splitter.SplitResult{
+				CategoryID:   "electronics",
+				CategoryName: "Electronics",
+				Notes:        "Electronics:\n- Mystery Gadget $25.00",
+				Items:        []categorizer.Item{{Name: "Mystery Gadget", Price: 25.00, Quantity: 1}},
+				Categorizations: []categorizer.ItemCategorization{{
+					ItemName:     "Mystery Gadget",
+					CategoryID:   "electronics",
+					CategoryName: "Electronics",
+					Confidence:   0.55,
+					Source:       categorizer.SourceLLM,
+				}},
+			},
+		}
+		mc := &mockMonarch{}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), &mockConsolidator{}, sp, mc, nil)
+
+		res, err := handler.ProcessOrder(context.Background(), order, []*monarch.Transaction{
+			{ID: "txn-low-1", Amount: -25.00, Date: toMonarchDate(orderDate)},
+		}, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		require.NotNil(t, mc.updatedParams)
+		require.NotNil(t, mc.updatedParams.NeedsReview)
+		assert.True(t, *mc.updatedParams.NeedsReview, "Low-confidence LLM item should flag NeedsReview=true")
+	})
+
+	t.Run("multi category low-confidence LLM sets NeedsReview=true on parent and split children", func(t *testing.T) {
+		order := &mockAmazonOrder{
+			id:          "112-LOWCONF-SPLIT",
+			date:        orderDate,
+			total:       45.00,
+			subtotal:    45.00,
+			items:       []providers.OrderItem{&mockItem{name: "Milk", price: 15.00}, &mockItem{name: "Mystery Gadget", price: 30.00}},
+			bankCharges: []float64{45.00},
+		}
+		sp := &richTestSplitter{
+			splitResult: &splitter.SplitResult{
+				Splits: []*monarch.TransactionSplit{
+					{CategoryID: "groceries", Amount: -15.00, Notes: "Groceries:\n- Milk $15.00"},
+					{CategoryID: "electronics", Amount: -30.00, Notes: "Electronics:\n- Mystery Gadget $30.00"},
+				},
+				Items: []categorizer.Item{
+					{Name: "Milk", Price: 15.00, Quantity: 1},
+					{Name: "Mystery Gadget", Price: 30.00, Quantity: 1},
+				},
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "groceries", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceCache},
+					{ItemName: "Mystery Gadget", CategoryID: "electronics", CategoryName: "Electronics", Confidence: 0.60, Source: categorizer.SourceLLM},
+				},
+			},
+		}
+		mc := &mockMonarch{
+			splitsByTxnID: map[string][]*monarch.TransactionSplit{
+				"txn-low-split": {
+					{ID: "child-1", CategoryID: "groceries", Amount: -15.00},
+					{ID: "child-2", CategoryID: "electronics", Amount: -30.00},
+				},
+			},
+		}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), &mockConsolidator{}, sp, mc, nil)
+
+		res, err := handler.ProcessOrder(context.Background(), order, []*monarch.Transaction{
+			{ID: "txn-low-split", Amount: -45.00, Date: toMonarchDate(orderDate)},
+		}, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		require.Equal(t, []string{"txn-low-split", "child-1", "child-2"}, mc.updatedIDs)
+		for _, call := range mc.updateCalls {
+			require.NotNil(t, call.params.NeedsReview)
+			assert.True(t, *call.params.NeedsReview, "NeedsReview should be true on %s", call.id)
+		}
+	})
+}
+
+func TestAmazonHandler_RefundsAndRefundGroup_NeedsReviewAndSyncTag(t *testing.T) {
+	issuedAt := time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC)
+
+	t.Run("ProcessRefund low-confidence LLM sets NeedsReview=true and preserves existing tags", func(t *testing.T) {
+		refund := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+			OrderID:        "112-REFUND-1",
+			RMAID:          "RMA-1",
+			HasRefundTotal: true,
+			RefundAmount:   25.00,
+			RefundIssuedAt: &issuedAt,
+			Items:          []amazonprovider.ReturnedItem{{Name: "Returned Gadget", ASIN: "B001"}},
+		})
+		sp := &richTestSplitter{
+			splitResult: &splitter.SplitResult{
+				CategoryID:   "electronics",
+				CategoryName: "Electronics",
+				Notes:        "Electronics:\n- Returned Gadget $25.00",
+				Items:        []categorizer.Item{{Name: "Returned Gadget", Price: 25.00, Quantity: 1}},
+				Categorizations: []categorizer.ItemCategorization{{
+					ItemName: "Returned Gadget", CategoryID: "electronics", CategoryName: "Electronics",
+					Confidence: 0.58, Source: categorizer.SourceLLM,
+				}},
+			},
+		}
+		mc := &mockMonarch{}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), &mockConsolidator{}, sp, mc, nil)
+		handler.SetSyncMetadata(SyncMetadataConfig{SyncTagID: "tag-itemized"})
+
+		txns := []*monarch.Transaction{{
+			ID:       "txn-ref-1",
+			Amount:   25.00,
+			Date:     toMonarchDate(issuedAt),
+			Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"},
+			Tags:     []*monarch.Tag{{ID: "tag-return-watch"}},
+		}}
+
+		res, err := handler.ProcessRefund(context.Background(), refund, txns, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		require.NotNil(t, mc.updatedParams)
+		require.NotNil(t, mc.updatedParams.NeedsReview)
+		assert.True(t, *mc.updatedParams.NeedsReview)
+		assert.Equal(t, []string{"tag-return-watch", "tag-itemized"}, mc.tagsByTxnID["txn-ref-1"])
+	})
+
+	t.Run("ProcessRefundGroup propagates low-confidence NeedsReview=true and sync tag across group credits", func(t *testing.T) {
+		r1 := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+			OrderID: "112-GRP-1", RMAID: "RMA-G1", HasRefundTotal: true, RefundAmount: 19.99,
+			RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{Name: "Item A", ASIN: "B01"}},
+		})
+		r2 := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+			OrderID: "112-GRP-2", RMAID: "RMA-G2", HasRefundTotal: true, RefundAmount: 19.99,
+			RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{Name: "Item B", ASIN: "B02"}},
+		})
+		sp := &richTestSplitter{
+			splitResult: &splitter.SplitResult{
+				CategoryID:   "clothing",
+				CategoryName: "Clothing",
+				Notes:        "Clothing:\n- Item $19.99",
+				Items:        []categorizer.Item{{Name: "Item", Price: 19.99, Quantity: 1}},
+				Categorizations: []categorizer.ItemCategorization{{
+					ItemName: "Item", CategoryID: "clothing", CategoryName: "Clothing",
+					Confidence: 0.62, Source: categorizer.SourceLLM,
+				}},
+			},
+		}
+		mc := &mockMonarch{}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), &mockConsolidator{}, sp, mc, nil)
+		handler.SetSyncMetadata(SyncMetadataConfig{SyncTagID: "tag-itemized"})
+
+		txns := []*monarch.Transaction{
+			{
+				ID: "grp-tx-1", Amount: 19.99, Date: toMonarchDate(issuedAt),
+				Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"},
+				Tags:     []*monarch.Tag{{ID: "tag-user"}},
+			},
+			{
+				ID: "grp-tx-2", Amount: 19.99, Date: toMonarchDate(issuedAt),
+				Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"},
+			},
+		}
+
+		results, skipReason, err := handler.ProcessRefundGroup(context.Background(), []*amazonprovider.RefundOrder{r1, r2}, txns, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		assert.Empty(t, skipReason)
+		require.Len(t, results, 2)
+		require.Len(t, mc.updateCalls, 2)
+		for _, call := range mc.updateCalls {
+			require.NotNil(t, call.params.NeedsReview)
+			assert.True(t, *call.params.NeedsReview)
+		}
+		assert.Equal(t, []string{"tag-user", "tag-itemized"}, mc.tagsByTxnID["grp-tx-1"])
+		assert.Equal(t, []string{"tag-itemized"}, mc.tagsByTxnID["grp-tx-2"])
+	})
+}
+
+func TestAmazonHandler_ProcessRefund_MultiCategorySplitMetadata(t *testing.T) {
+	issuedAt := time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC)
+	refund := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+		OrderID:        "112-REFUND-SPLIT",
+		RMAID:          "RMA-SPLIT",
+		HasRefundTotal: true,
+		RefundAmount:   40.00,
+		RefundIssuedAt: &issuedAt,
+		Items:          []amazonprovider.ReturnedItem{{Name: "Combo Pack", ASIN: "B999"}},
+	})
+	sp := &richTestSplitter{
+		splitResult: &splitter.SplitResult{
+			Splits: []*monarch.TransactionSplit{
+				{CategoryID: "groc", Amount: 15.00},
+				{CategoryID: "home", Amount: 25.00},
+			},
+			Items: []categorizer.Item{{Name: "Combo Pack", Price: 40.00, Quantity: 1}},
+			Categorizations: []categorizer.ItemCategorization{{
+				ItemName: "Combo Pack", CategoryID: "home", CategoryName: "Home",
+				Confidence: 0.60, Source: categorizer.SourceLLM,
+			}},
+		},
+	}
+	mc := &mockMonarch{
+		splitsByTxnID: map[string][]*monarch.TransactionSplit{
+			"txn-ref-split": {
+				{ID: "ref-child-1", CategoryID: "groc", Amount: 15.00},
+				{ID: "ref-child-2", CategoryID: "home", Amount: 25.00},
+			},
+		},
+	}
+	handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), &mockConsolidator{}, sp, mc, nil)
+	handler.SetSyncMetadata(SyncMetadataConfig{SyncTagID: "tag-itemized"})
+
+	txns := []*monarch.Transaction{{
+		ID:       "txn-ref-split",
+		Amount:   40.00,
+		Date:     toMonarchDate(issuedAt),
+		Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"},
+		Tags:     []*monarch.Tag{{ID: "tag-existing"}},
+	}}
+
+	res, err := handler.ProcessRefund(context.Background(), refund, txns, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	require.True(t, res.Processed)
+	assert.True(t, mc.updateSplitsCalled)
+	assert.Equal(t, []string{"txn-ref-split", "ref-child-1", "ref-child-2"}, mc.updatedIDs)
+	assert.Equal(t, []string{"tag-existing", "tag-itemized"}, mc.tagsByTxnID["txn-ref-split"])
+	assert.Equal(t, []string{"tag-existing", "tag-itemized"}, mc.tagsByTxnID["ref-child-1"])
+	assert.Equal(t, []string{"tag-existing", "tag-itemized"}, mc.tagsByTxnID["ref-child-2"])
 }

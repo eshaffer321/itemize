@@ -12,6 +12,41 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-11-30: Inconsistent `NeedsReview` handling across handlers and user-tag loss on consolidated/split transactions
+
+**Description:**
+1. `AmazonHandler` (`amazon.go`, `amazon_refunds.go`) and single-category pending reconciliation (`reconciliation.go`) hardcoded `NeedsReview = false` on synced transactions, while `SimpleHandler` (Costco/Target), `WalmartHandler`, multi-category Amazon refunds, and split pending reconciliation never set `NeedsReview` at all — leaving Costco/Target/Walmart transactions vulnerable to Monarch rule re-categorization and failing to surface low-confidence (`< 0.75`) LLM categorizations in Monarch's review queue.
+2. Splitting a transaction in Monarch (`UpdateSplits`) clears `needsReview` on child splits and does not copy existing `tx.Tags` from the parent onto child split rows, and `Consolidator.ConsolidateTransactions` discarded existing `Tags` because `update.graphql` omits `tags` in its response.
+
+**Test Case:**
+- `TestSimpleHandler_SingleCategory_SetsNeedsReviewFalseWhenConfident`
+- `TestSimpleHandler_MultiCategory_MarksParentNeedsReviewFalseWhenConfident`
+- `TestSimpleHandler_LowConfidenceAndSyncTagPreservation`
+- `TestWalmartHandler_SetsNeedsReviewFalseOnSingleAndSplitOrders`
+- `TestWalmartHandler_LowConfidenceAndSyncTagPreservation`
+- `TestAmazonHandler_LowConfidenceLLM_SetsNeedsReviewTrue`
+- `TestAmazonHandler_RefundsAndRefundGroup_NeedsReviewAndSyncTag`
+- `TestConsolidator_ConsolidateTransactions/preserves_and_deduplicates_user_tags_across_merged_transactions`
+- `TestApplySingleTransaction_PreservesTagsAndSkipsNoopTagWrite`
+- `TestApplySplitTransaction_ParentAndChildrenMetadata`
+- `TestProcessOrder_ReconcilesLowConfidenceAndPreservesTags`
+- `TestReviewFindings_ConsolidatorWritesExtraTagsBeforeDelete`
+- `TestReviewFindings_ReconciliationEdgeCases`
+
+**Root Cause:**
+- Each handler implemented its own ad-hoc `UpdateTransaction` / `UpdateSplits` mutations without a shared metadata helper, omitting `NeedsReview` on `SimpleHandler`, `WalmartHandler`, and split reconciliation, and ignoring item categorization confidence when setting `NeedsReview`.
+- Monarch's `updateTransactionSplit` hides the parent container from `allTransactions`, resets `needsReview = false` on child splits, and leaves child split tags empty; `Transactions.Update` also omits `tags` in its GraphQL response payload during multi-delivery consolidation.
+
+**Fix Applied:**
+- Added `categorizer.HasLowConfidenceLLM` and shared `handlers.ApplySingleTransaction` / `handlers.ApplySplitTransaction` / `handlers.MergeTagIDs` / `handlers.MergeTags` helpers, wired across `SimpleHandler`, `WalmartHandler`, `AmazonHandler` (orders, refunds, refund groups), and `Orchestrator` reconciliation (`reconciliation.go`).
+- Confidently categorized transactions default to `NeedsReview = false`; orders containing any low-confidence LLM item (`Confidence < 0.75` or unmapped category ID) set `NeedsReview = true` on single transactions and on both parent and child split transactions (configurable via `monarch.review_low_confidence` / `MONARCH_REVIEW_LOW_CONFIDENCE`, defaulting to `true`).
+- Added optional `monarch.sync_tag` / `MONARCH_SYNC_TAG` support (resolved or created once upfront per non-dry-run sync), preserving and deduplicating existing `tx.Tags` across consolidated transactions, single transactions, and split parent + child transactions, with zero Monarch writes in `-dry-run` mode.
+
+**Verification:**
+- All regression tests failed before the fix and pass after it. `go test -race ./...` and `make lint` pass.
+
+**Commit:** Included in the pull request for this fix.
+
 ### 2026-11-30: Multi-account and windowed syncs did not reserve other orders' Monarch transactions, and `config.Load` broke on quoted cookie values
 
 **Description:**

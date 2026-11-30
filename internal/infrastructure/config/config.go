@@ -39,11 +39,31 @@ type StorageConfig struct {
 	DatabasePath string `yaml:"database_path"`
 }
 
+// DefaultSyncTagColor is the hex color used when creating a new Monarch sync tag.
+const DefaultSyncTagColor = "#4A90D9"
+
 // MonarchConfig holds Monarch API configuration
 type MonarchConfig struct {
 	// Cookie is a browser-copied Monarch session cookie ("sessionid=...; csrftoken=...").
 	// Required — Monarch no longer accepts the legacy bearer token.
 	Cookie string `yaml:"cookie"`
+	// SyncTag is an optional Monarch tag name applied to synced transactions
+	// (e.g. "itemized"). Empty disables tagging.
+	SyncTag string `yaml:"sync_tag"`
+	// SyncTagColor is the hex color used when creating SyncTag in Monarch if absent.
+	SyncTagColor string `yaml:"sync_tag_color"`
+	// ReviewLowConfidence marks synced transactions NeedsReview=true when any
+	// LLM-categorized item falls below LowConfidenceThreshold (default: true).
+	ReviewLowConfidence *bool `yaml:"review_low_confidence"`
+}
+
+// IsReviewLowConfidenceEnabled reports whether low-confidence LLM categorizations
+// should set NeedsReview=true in Monarch. Defaults to true when omitted.
+func (m MonarchConfig) IsReviewLowConfidenceEnabled() bool {
+	if m.ReviewLowConfidence == nil {
+		return true
+	}
+	return *m.ReviewLowConfidence
 }
 
 // OpenAIConfig holds OpenAI API configuration
@@ -275,7 +295,10 @@ func LoadFromEnv() *Config {
 			DatabasePath: getEnv("MONARCH_DB_PATH", "monarch_sync.db"),
 		},
 		Monarch: MonarchConfig{
-			Cookie: os.Getenv("MONARCH_COOKIE"),
+			Cookie:              os.Getenv("MONARCH_COOKIE"),
+			SyncTag:             strings.TrimSpace(os.Getenv("MONARCH_SYNC_TAG")),
+			SyncTagColor:        strings.TrimSpace(os.Getenv("MONARCH_SYNC_TAG_COLOR")),
+			ReviewLowConfidence: getEnvBoolPtr("MONARCH_REVIEW_LOW_CONFIDENCE"),
 		},
 		OpenAI: OpenAIConfig{
 			APIKey: os.Getenv("OPENAI_API_KEY"),
@@ -328,7 +351,8 @@ func LoadOrEnv() *Config {
 }
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
-// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, and ANTHROPIC_MODEL environment variables
+// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, ANTHROPIC_MODEL, MONARCH_SYNC_TAG,
+// MONARCH_SYNC_TAG_COLOR, and MONARCH_REVIEW_LOW_CONFIDENCE environment variables
 // override config.yaml values. If path exists on disk but fails to parse, LoadWarning is
 // recorded on the returned Config instead of silently hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
@@ -346,6 +370,15 @@ func LoadOrEnv_WithPath(path string) *Config {
 		if val, ok := os.LookupEnv("ANTHROPIC_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.Anthropic.Model = strings.TrimSpace(val)
 		}
+		if val, ok := os.LookupEnv("MONARCH_SYNC_TAG"); ok && strings.TrimSpace(val) != "" {
+			cfg.Monarch.SyncTag = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("MONARCH_SYNC_TAG_COLOR"); ok && strings.TrimSpace(val) != "" {
+			cfg.Monarch.SyncTagColor = strings.TrimSpace(val)
+		}
+		if b := getEnvBoolPtr("MONARCH_REVIEW_LOW_CONFIDENCE"); b != nil {
+			cfg.Monarch.ReviewLowConfidence = b
+		}
 		return cfg
 	}
 
@@ -359,6 +392,23 @@ func LoadOrEnv_WithPath(path string) *Config {
 
 func boolPtr(v bool) *bool {
 	return &v
+}
+
+func getEnvBoolPtr(key string) *bool {
+	val, ok := os.LookupEnv(key)
+	if !ok {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "1", "true", "yes", "on":
+		b := true
+		return &b
+	case "0", "false", "no", "off":
+		b := false
+		return &b
+	default:
+		return nil
+	}
 }
 
 // firstNonEmpty returns the first non-empty string from its arguments.

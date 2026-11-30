@@ -6,6 +6,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -27,6 +28,57 @@ func convertOrderItems(items []providers.OrderItem) []storage.OrderItem {
 		}
 	}
 	return result
+}
+
+// attachItemCategorizations enriches stored OrderItem rows with categorization
+// provenance (Source, Confidence, Category) so pending-to-posted reconciliation
+// can preserve the original NeedsReview decision without calling the LLM again.
+func attachItemCategorizations(
+	stored []storage.OrderItem,
+	catItems []categorizer.Item,
+	cats []categorizer.ItemCategorization,
+) []storage.OrderItem {
+	if len(stored) == 0 || len(cats) == 0 {
+		return stored
+	}
+	if len(cats) == len(stored) {
+		for i := range stored {
+			stored[i].Source = cats[i].Source
+			stored[i].Confidence = cats[i].Confidence
+			stored[i].CategoryID = cats[i].CategoryID
+			stored[i].Unmapped = cats[i].Source == categorizer.SourceLLM && cats[i].CategoryID == ""
+			if stored[i].Category == "" && cats[i].CategoryName != "" {
+				stored[i].Category = cats[i].CategoryName
+			}
+		}
+		return stored
+	}
+
+	// Partial-shipment orders (e.g. Amazon): match categorized items by name in order.
+	used := make([]bool, len(cats))
+	for i := range stored {
+		for j, cat := range cats {
+			if used[j] {
+				continue
+			}
+			name := cat.ItemName
+			if j < len(catItems) && catItems[j].Name != "" {
+				name = catItems[j].Name
+			}
+			if name == stored[i].Name {
+				used[j] = true
+				stored[i].Source = cat.Source
+				stored[i].Confidence = cat.Confidence
+				stored[i].CategoryID = cat.CategoryID
+				stored[i].Unmapped = cat.Source == categorizer.SourceLLM && cat.CategoryID == ""
+				if stored[i].Category == "" && cat.CategoryName != "" {
+					stored[i].Category = cat.CategoryName
+				}
+				break
+			}
+		}
+	}
+	return stored
 }
 
 // convertSplits converts monarch splits to storage split details
@@ -164,6 +216,9 @@ func (o *Orchestrator) recordSuccessWithResult(
 			record.CategoryName = result.CategoryName
 			record.MonarchNotes = result.MonarchNotes
 			record.MatchDiagnosticsJSON = result.MatchDiagnosticsJSON
+			if len(result.Categorizations) > 0 {
+				record.Items = attachItemCategorizations(record.Items, result.CategorizedItems, result.Categorizations)
+			}
 			if len(result.ReconciledTransactions) > 0 {
 				record.SplitCount = len(result.ReconciledTransactions)
 			}

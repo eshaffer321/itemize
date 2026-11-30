@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -21,8 +24,10 @@ type reconciliationTestClient struct {
 
 	updatedTransactionID string
 	updatedParams        *monarch.UpdateTransactionParams
+	updatedCalls         map[string]*monarch.UpdateTransactionParams
 	updatedSplitsID      string
 	updatedSplits        []*monarch.TransactionSplit
+	tagsByID             map[string][]string
 }
 
 func (c *reconciliationTestClient) GetTransaction(_ context.Context, id string) (*monarch.TransactionDetails, error) {
@@ -39,12 +44,24 @@ func (c *reconciliationTestClient) GetSplits(_ context.Context, id string) ([]*m
 func (c *reconciliationTestClient) UpdateTransaction(_ context.Context, id string, params *monarch.UpdateTransactionParams) error {
 	c.updatedTransactionID = id
 	c.updatedParams = params
+	if c.updatedCalls == nil {
+		c.updatedCalls = make(map[string]*monarch.UpdateTransactionParams)
+	}
+	c.updatedCalls[id] = params
 	return nil
 }
 
 func (c *reconciliationTestClient) UpdateSplits(_ context.Context, id string, splits []*monarch.TransactionSplit) error {
 	c.updatedSplitsID = id
 	c.updatedSplits = splits
+	return nil
+}
+
+func (c *reconciliationTestClient) SetTransactionTags(_ context.Context, id string, tagIDs ...string) error {
+	if c.tagsByID == nil {
+		c.tagsByID = make(map[string][]string)
+	}
+	c.tagsByID[id] = append([]string(nil), tagIDs...)
 	return nil
 }
 
@@ -205,7 +222,12 @@ func TestProcessOrder_ReconcilesRedirectedSplitsFromCachedRecord(t *testing.T) {
 	require.Len(t, client.updatedSplits, 2)
 	assert.Equal(t, "home", client.updatedSplits[0].CategoryID)
 	assert.Equal(t, -33.57, client.updatedSplits[0].Amount)
-	assert.Empty(t, client.updatedTransactionID)
+	assert.Equal(t, "posted-split", client.updatedTransactionID)
+	require.NotNil(t, client.updatedParams)
+	assert.Nil(t, client.updatedParams.CategoryID)
+	assert.Nil(t, client.updatedParams.Notes)
+	require.NotNil(t, client.updatedParams.NeedsReview)
+	assert.False(t, *client.updatedParams.NeedsReview)
 }
 
 func TestProcessOrder_DoesNotOverwriteSameIDFinalManualCategory(t *testing.T) {
@@ -583,4 +605,468 @@ func TestProcessOrder_ReconciliationDryRunMakesNoWrites(t *testing.T) {
 	require.NoError(t, getErr)
 	assert.Equal(t, "provisional", record.Status)
 	assert.Equal(t, "pending-txn", record.TransactionID)
+}
+
+func TestProcessOrder_ReconcilesLowConfidenceAndPreservesTags(t *testing.T) {
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+
+	t.Run("single category low-confidence record preserves NeedsReview=true and merges sync tag", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-LOWCONF-RECON", orderDate, 25.75)
+		store := storage.NewMockRepository()
+		orch := &Orchestrator{
+			storage:  store,
+			syncMeta: handlers.SyncMetadataConfig{SyncTagID: "tag-itemized"},
+			logger:   reconciliationTestLogger(),
+		}
+
+		// Record while pending via recordSuccessWithResult so item provenance round-trips
+		pendingTx := &monarch.Transaction{ID: "pending-low", Amount: -25.75, Pending: true}
+		orderWithItems := &mockSimpleOrder{
+			id:           order.GetID(),
+			date:         orderDate,
+			total:        25.75,
+			subtotal:     25.75,
+			providerName: "Amazon",
+			items:        []providers.OrderItem{&mockOrderItem{name: "Mystery Box", price: 25.75, quantity: 1}},
+		}
+		orch.recordSuccessWithResult(orderWithItems, pendingTx, nil, 1, false, &handlers.ProcessResult{
+			Processed:        true,
+			Transaction:      pendingTx,
+			CategoryID:       "misc",
+			CategoryName:     "Misc",
+			MonarchNotes:     "Misc:\n- Mystery Box $25.75",
+			CategorizedItems: []categorizer.Item{{Name: "Mystery Box", Price: 25.75, Quantity: 1}},
+			Categorizations: []categorizer.ItemCategorization{{
+				ItemName:     "Mystery Box",
+				CategoryID:   "misc",
+				CategoryName: "Misc",
+				Confidence:   0.52,
+				Source:       categorizer.SourceLLM,
+			}},
+		}, nil)
+
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-low": {
+					Transaction: &monarch.Transaction{
+						ID:       "posted-low",
+						Amount:   -25.75,
+						Pending:  false,
+						Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"},
+						Tags:     []*monarch.Tag{{ID: "user-tag"}},
+					},
+				},
+			},
+		}
+		orch.reconciliationClient = client
+
+		processed, skipped, err := orch.processOrder(context.Background(), orderWithItems, nil, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.False(t, skipped)
+		require.NotNil(t, client.updatedParams)
+		require.NotNil(t, client.updatedParams.NeedsReview)
+		assert.True(t, *client.updatedParams.NeedsReview)
+		assert.Equal(t, []string{"user-tag", "tag-itemized"}, client.tagsByID["posted-low"])
+	})
+
+	t.Run("split low-confidence record applies NeedsReview=true and sync tag to parent and split children", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-SPLIT-LOWCONF", orderDate, 50.00)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           order.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-split-low",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -50.00,
+			SplitCount:        2,
+			Status:            "provisional",
+			Items: []storage.OrderItem{
+				{Name: "Milk", Quantity: 1, UnitPrice: 20, TotalPrice: 20, Category: "Groceries", Source: categorizer.SourceCache, Confidence: 1.0},
+				{Name: "Mystery", Quantity: 1, UnitPrice: 30, TotalPrice: 30, Category: "Misc", Source: categorizer.SourceLLM, Confidence: 0.45},
+			},
+			Splits: []storage.SplitDetail{
+				{CategoryID: "groc", Amount: -20.00, Notes: "Groceries:\n- Milk $20.00"},
+				{CategoryID: "misc", Amount: -30.00, Notes: "Misc:\n- Mystery $30.00"},
+			},
+		})
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-split-low": {
+					Transaction: &monarch.Transaction{
+						ID:      "posted-split-low",
+						Amount:  -50.00,
+						Pending: false,
+						Tags:    []*monarch.Tag{{ID: "user-tag"}},
+					},
+				},
+			},
+			splitsByID: map[string][]*monarch.TransactionSplit{
+				"posted-split-low": {
+					{ID: "posted-child-1", CategoryID: "groc", Amount: -20.00},
+					{ID: "posted-child-2", CategoryID: "misc", Amount: -30.00},
+				},
+			},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "tag-itemized"},
+			logger:               reconciliationTestLogger(),
+		}
+
+		processed, skipped, err := orch.processOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.False(t, skipped)
+		require.NotNil(t, client.updatedCalls["posted-split-low"])
+		assert.True(t, *client.updatedCalls["posted-split-low"].NeedsReview)
+		require.NotNil(t, client.updatedCalls["posted-child-1"])
+		assert.True(t, *client.updatedCalls["posted-child-1"].NeedsReview)
+		require.NotNil(t, client.updatedCalls["posted-child-2"])
+		assert.True(t, *client.updatedCalls["posted-child-2"].NeedsReview)
+		assert.Equal(t, []string{"user-tag", "tag-itemized"}, client.tagsByID["posted-split-low"])
+		assert.Equal(t, []string{"user-tag", "tag-itemized"}, client.tagsByID["posted-child-1"])
+		assert.Equal(t, []string{"user-tag", "tag-itemized"}, client.tagsByID["posted-child-2"])
+	})
+
+	t.Run("redirected transaction with already-matching state still ensures sync tag", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-REDIRECTED-MATCH", orderDate, 25.75)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           order.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-same",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -25.75,
+			Status:            "provisional",
+			CategoryID:        "auto",
+			CategoryName:      "Auto Maintenance",
+			MonarchNotes:      "Auto Maintenance:\n- Air filter $25.75",
+		})
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-same": {
+					Transaction: &monarch.Transaction{
+						ID:       "posted-same",
+						Amount:   -25.75,
+						Pending:  false,
+						Category: &monarch.TransactionCategory{ID: "auto", Name: "Auto Maintenance"},
+						Notes:    "Auto Maintenance:\n- Air filter $25.75",
+						Tags:     []*monarch.Tag{{ID: "existing-tag"}},
+					},
+				},
+			},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "tag-itemized"},
+			logger:               reconciliationTestLogger(),
+		}
+
+		processed, skipped, err := orch.processOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.False(t, skipped)
+		assert.Empty(t, client.updatedTransactionID, "category/notes already matched")
+		assert.Equal(t, []string{"existing-tag", "tag-itemized"}, client.tagsByID["posted-same"])
+	})
+}
+
+func TestAttachItemCategorizationsAndRedirectedSplitTags(t *testing.T) {
+	// Empty inputs
+	assert.Nil(t, attachItemCategorizations(nil, nil, nil))
+
+	// Partial-shipment name matching (len(cats) != len(stored))
+	stored := []storage.OrderItem{
+		{Name: "Item A", TotalPrice: 10},
+		{Name: "Item B", TotalPrice: 20},
+		{Name: "Item B", TotalPrice: 20},
+	}
+	catItems := []categorizer.Item{{Name: "Item B", Price: 20}}
+	cats := []categorizer.ItemCategorization{{
+		ItemName: "Item B", CategoryID: "toys", CategoryName: "Toys",
+		Confidence: 0.65, Source: categorizer.SourceLLM,
+	}}
+	got := attachItemCategorizations(stored, catItems, cats)
+	assert.Empty(t, got[0].Source)
+	assert.Equal(t, categorizer.SourceLLM, got[1].Source)
+	assert.Equal(t, 0.65, got[1].Confidence)
+	assert.Equal(t, "Toys", got[1].Category)
+	assert.Empty(t, got[2].Source, "each categorization entry should match at most once")
+
+	// Redirected split transaction whose splits already match still ensures sync tag on parent + children
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+	order := reconciliationTestOrder("ORDER-REDIRECTED-SPLIT-MATCH", orderDate, 30.00)
+	store := storage.NewMockRepository()
+	store.AddRecord(&storage.ProcessingRecord{
+		OrderID:           order.GetID(),
+		Provider:          "Amazon",
+		TransactionID:     "pending-sp",
+		OrderDate:         orderDate,
+		ProcessedAt:       orderDate,
+		TransactionAmount: -30.00,
+		SplitCount:        2,
+		Status:            "provisional",
+		Splits: []storage.SplitDetail{
+			{CategoryID: "groc", Amount: -10.00, Notes: "Groceries"},
+			{CategoryID: "home", Amount: -20.00, Notes: "Home"},
+		},
+	})
+	client := &reconciliationTestClient{
+		detailsByID: map[string]*monarch.TransactionDetails{
+			"pending-sp": {
+				Transaction: &monarch.Transaction{
+					ID:      "posted-sp",
+					Amount:  -30.00,
+					Pending: false,
+					Tags:    []*monarch.Tag{{ID: "u-tag"}},
+				},
+			},
+			"sp-c1": {
+				Transaction: &monarch.Transaction{ID: "sp-c1", Amount: -10.00},
+			},
+			"sp-c2": {
+				Transaction: &monarch.Transaction{ID: "sp-c2", Amount: -20.00},
+			},
+		},
+		splitsByID: map[string][]*monarch.TransactionSplit{
+			"posted-sp": {
+				{ID: "sp-c1", CategoryID: "groc", Amount: -10.00, Notes: "Groceries"},
+				{ID: "sp-c2", CategoryID: "home", Amount: -20.00, Notes: "Home"},
+			},
+		},
+	}
+	orch := &Orchestrator{
+		storage:              store,
+		reconciliationClient: client,
+		syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "tag-itemized"},
+		logger:               reconciliationTestLogger(),
+	}
+	processed, skipped, err := orch.processOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, Options{})
+	require.NoError(t, err)
+	assert.True(t, processed)
+	assert.False(t, skipped)
+	assert.Equal(t, []string{"u-tag", "tag-itemized"}, client.tagsByID["posted-sp"])
+	assert.Equal(t, []string{"u-tag", "tag-itemized"}, client.tagsByID["sp-c1"])
+	assert.Equal(t, []string{"u-tag", "tag-itemized"}, client.tagsByID["sp-c2"])
+
+	// NewOrchestrator with full clients wires syncMeta across all three handlers
+	reviewFalse := false
+	fullOrch := NewOrchestrator(
+		&MockProvider{},
+		&clients.Clients{
+			Monarch:             &monarch.Client{},
+			Categorizer:         categorizer.NewCategorizer(nil, nil, ""),
+			ReviewLowConfidence: &reviewFalse,
+		},
+		store,
+		reconciliationTestLogger(),
+	)
+	require.NotNil(t, fullOrch.amazonHandler)
+	require.NotNil(t, fullOrch.walmartHandler)
+	require.NotNil(t, fullOrch.simpleHandler)
+	assert.False(t, fullOrch.syncMeta.ShouldReviewLowConfidence())
+}
+
+func TestReviewFindings_ReconciliationEdgeCases(t *testing.T) {
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+
+	t.Run("redirected matching split preserves existing tags on split children", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-CHILD-TAG-PRESERVE", orderDate, 30.00)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           order.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-sp2",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -30.00,
+			SplitCount:        2,
+			Status:            "provisional",
+			Splits: []storage.SplitDetail{
+				{CategoryID: "groc", Amount: -10.00, Notes: "Groceries"},
+				{CategoryID: "home", Amount: -20.00, Notes: "Home"},
+			},
+		})
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-sp2": {
+					Transaction: &monarch.Transaction{
+						ID: "posted-sp2", Amount: -30.00, Pending: false,
+						Tags: []*monarch.Tag{{ID: "parent-tag"}},
+					},
+				},
+				"child-sp1": {
+					Transaction: &monarch.Transaction{
+						ID: "child-sp1", Amount: -10.00,
+						Tags: []*monarch.Tag{{ID: "child-user-tag"}},
+					},
+				},
+				"child-sp2": {
+					Transaction: &monarch.Transaction{
+						ID: "child-sp2", Amount: -20.00,
+						Tags: []*monarch.Tag{{ID: "parent-tag"}, {ID: "tag-itemized"}},
+					},
+				},
+			},
+			splitsByID: map[string][]*monarch.TransactionSplit{
+				"posted-sp2": {
+					{ID: "child-sp1", CategoryID: "groc", Amount: -10.00, Notes: "Groceries"},
+					{ID: "child-sp2", CategoryID: "home", Amount: -20.00, Notes: "Home"},
+				},
+			},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "tag-itemized"},
+			logger:               reconciliationTestLogger(),
+		}
+
+		processed, skipped, err := orch.processOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.False(t, skipped)
+		assert.Equal(t, []string{"child-user-tag", "parent-tag", "tag-itemized"}, client.tagsByID["child-sp1"], "must preserve child-user-tag")
+		assert.NotContains(t, client.tagsByID, "child-sp2", "child-sp2 already has both parent-tag and tag-itemized")
+	})
+
+	t.Run("unmapped provisional single-category order restores MonarchNotes and NeedsReview=true", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		orch := &Orchestrator{
+			storage:  store,
+			syncMeta: handlers.SyncMetadataConfig{SyncTagID: "tag-itemized"},
+			logger:   reconciliationTestLogger(),
+		}
+		orderWithItems := &mockSimpleOrder{
+			id:           "ORDER-UNMAPPED-PROV",
+			date:         orderDate,
+			total:        18.00,
+			subtotal:     18.00,
+			providerName: "Amazon",
+			items:        []providers.OrderItem{&mockOrderItem{name: "Weird Widget", price: 18.00, quantity: 1}},
+		}
+		pendingTx := &monarch.Transaction{ID: "pending-unmapped", Amount: -18.00, Pending: true}
+		orch.recordSuccessWithResult(orderWithItems, pendingTx, nil, 1, false, &handlers.ProcessResult{
+			Processed:        true,
+			Transaction:      pendingTx,
+			CategoryID:       "",
+			CategoryName:     "Bogus Category",
+			MonarchNotes:     "Bogus Category:\n- Weird Widget $18.00",
+			CategorizedItems: []categorizer.Item{{Name: "Weird Widget", Price: 18.00, Quantity: 1}},
+			Categorizations: []categorizer.ItemCategorization{{
+				ItemName: "Weird Widget", CategoryID: "", CategoryName: "Bogus Category",
+				Confidence: 0.96, Source: categorizer.SourceLLM,
+			}},
+		}, nil)
+
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-unmapped": {
+					Transaction: &monarch.Transaction{
+						ID: "posted-unmapped", Amount: -18.00, Pending: false,
+					},
+				},
+			},
+		}
+		orch.reconciliationClient = client
+
+		processed, skipped, err := orch.processOrder(context.Background(), orderWithItems, nil, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.False(t, skipped)
+		require.NotNil(t, client.updatedParams)
+		assert.Nil(t, client.updatedParams.CategoryID, "unmapped category ID must remain unset")
+		require.NotNil(t, client.updatedParams.Notes)
+		assert.Equal(t, "Bogus Category:\n- Weird Widget $18.00", *client.updatedParams.Notes)
+		require.NotNil(t, client.updatedParams.NeedsReview)
+		assert.True(t, *client.updatedParams.NeedsReview, "unmapped LLM item must keep NeedsReview=true")
+		assert.Equal(t, []string{"tag-itemized"}, client.tagsByID["posted-unmapped"])
+	})
+
+	t.Run("redirected matching state still reconciles NeedsReview when posted row differs", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-REDIRECTED-REVIEW", orderDate, 25.75)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           order.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-rev",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -25.75,
+			Status:            "provisional",
+			CategoryID:        "auto",
+			CategoryName:      "Auto Maintenance",
+			MonarchNotes:      "Auto Maintenance:\n- Air filter $25.75",
+			Items: []storage.OrderItem{{
+				Name: "Air filter", Quantity: 1, UnitPrice: 25.75, TotalPrice: 25.75,
+				CategoryID: "auto", Category: "Auto Maintenance", Source: categorizer.SourceLLM, Confidence: 0.50,
+			}},
+		})
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-rev": {
+					Transaction: &monarch.Transaction{
+						ID:          "posted-rev",
+						Amount:      -25.75,
+						Pending:     false,
+						NeedsReview: false, // Monarch cleared review on redirect even though item had 0.50 confidence
+						Category:    &monarch.TransactionCategory{ID: "auto", Name: "Auto Maintenance"},
+						Notes:       "Auto Maintenance:\n- Air filter $25.75",
+					},
+				},
+			},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			logger:               reconciliationTestLogger(),
+		}
+
+		processed, skipped, err := orch.processOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.False(t, skipped)
+		require.NotNil(t, client.updatedCalls["posted-rev"], "must update NeedsReview when posted replacement differs")
+		require.NotNil(t, client.updatedCalls["posted-rev"].NeedsReview)
+		assert.True(t, *client.updatedCalls["posted-rev"].NeedsReview)
+	})
+
+	t.Run("sameIDSafeRepairNeeded skips legitimate target category whose name contains temp", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-TEMP-HOUSING", orderDate, 200.00)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           order.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "posted-temp-housing",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -200.00,
+			Status:            "success",
+			CategoryID:        "cat-temp-housing",
+			CategoryName:      "Temp Housing",
+			MonarchNotes:      "Temp Housing:\n- Bedding $200.00",
+		})
+		tx := &monarch.Transaction{
+			ID:       "posted-temp-housing",
+			Amount:   -200.00,
+			Pending:  false,
+			Category: &monarch.TransactionCategory{ID: "cat-temp-housing", Name: "Temp Housing"},
+			Notes:    "Temp Housing:\n- Bedding $200.00",
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: &reconciliationTestClient{},
+			logger:               reconciliationTestLogger(),
+		}
+
+		processed, skipped, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{tx}, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.False(t, processed, "already in target Temp Housing category -> should skip as already processed")
+		assert.True(t, skipped)
+	})
 }

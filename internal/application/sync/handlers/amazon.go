@@ -54,6 +54,8 @@ type CategorySplitter interface {
 type MonarchClient interface {
 	UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error
 	UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error
+	GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error)
+	SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error
 }
 
 // LedgerData represents ledger data that can be saved
@@ -130,7 +132,13 @@ type AmazonHandler struct {
 	consolidator TransactionConsolidator
 	splitter     CategorySplitter
 	monarch      MonarchClient
+	syncMeta     SyncMetadataConfig
 	logger       *slog.Logger
+}
+
+// SetSyncMetadata configures NeedsReview and optional sync-tag behavior.
+func (h *AmazonHandler) SetSyncMetadata(cfg SyncMetadataConfig) {
+	h.syncMeta = cfg
 }
 
 // NewAmazonHandler creates a new Amazon order handler
@@ -412,10 +420,9 @@ func (h *AmazonHandler) ProcessOrder(
 		result.MonarchNotes = notes
 
 		if !dryRun {
-			reviewed := false
+			needsReview := ShouldReviewOrder(result.Categorizations, categoryID != "", h.syncMeta)
 			params := &monarch.UpdateTransactionParams{
-				Notes:       &notes,
-				NeedsReview: &reviewed,
+				Notes: &notes,
 			}
 			// Only set category if the LLM returned a valid Monarch category ID.
 			// An empty ID means the categorizer couldn't map to a known category —
@@ -429,13 +436,14 @@ func (h *AmazonHandler) ProcessOrder(
 					"transaction_id", consolidatedTxn.ID,
 					"category_name", result.CategoryName)
 			}
-			if err := h.monarch.UpdateTransaction(ctx, consolidatedTxn.ID, params); err != nil {
+			if err := ApplySingleTransaction(ctx, h.monarch, consolidatedTxn, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 				return nil, fmt.Errorf("update transaction error: %w", err)
 			}
 			h.logDebug("Updated transaction notes",
 				"order_id", order.GetID(),
 				"transaction_id", consolidatedTxn.ID,
-				"category_id", categoryID)
+				"category_id", categoryID,
+				"needs_review", needsReview)
 		} else {
 			h.logDebug("[DRY RUN] Would update transaction",
 				"order_id", order.GetID(),
@@ -444,24 +452,15 @@ func (h *AmazonHandler) ProcessOrder(
 	} else {
 		// Multiple categories - apply splits
 		if !dryRun {
-			if err := h.monarch.UpdateSplits(ctx, consolidatedTxn.ID, splitRes.Splits); err != nil {
+			needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
+			if err := ApplySplitTransaction(ctx, h.monarch, consolidatedTxn, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 				return nil, fmt.Errorf("update splits error: %w", err)
-			}
-			// Mark the parent transaction as reviewed so Monarch's rule engine
-			// doesn't re-categorize it after the split is applied.
-			reviewed := false
-			if err := h.monarch.UpdateTransaction(ctx, consolidatedTxn.ID, &monarch.UpdateTransactionParams{
-				NeedsReview: &reviewed,
-			}); err != nil {
-				h.logWarn("Failed to mark split transaction as reviewed",
-					"order_id", order.GetID(),
-					"transaction_id", consolidatedTxn.ID,
-					"error", err)
 			}
 			h.logDebug("Applied splits",
 				"order_id", order.GetID(),
 				"transaction_id", consolidatedTxn.ID,
-				"split_count", len(splitRes.Splits))
+				"split_count", len(splitRes.Splits),
+				"needs_review", needsReview)
 		} else {
 			h.logDebug("[DRY RUN] Would apply splits",
 				"order_id", order.GetID(),

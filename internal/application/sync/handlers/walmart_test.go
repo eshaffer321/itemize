@@ -133,6 +133,9 @@ type walmartTestMonarch struct {
 	updateCount       int
 	updateSplitsCount int
 	lastUpdateParams  *monarch.UpdateTransactionParams
+	updateCalls       []simpleUpdateCall
+	splitsByTxnID     map[string][]*monarch.TransactionSplit
+	tagsByTxnID       map[string][]string
 	err               error
 }
 
@@ -140,6 +143,7 @@ func (m *walmartTestMonarch) UpdateTransaction(ctx context.Context, id string, p
 	m.updateCalled = true
 	m.updateCount++
 	m.lastUpdateParams = params
+	m.updateCalls = append(m.updateCalls, simpleUpdateCall{id: id, params: params})
 	return m.err
 }
 
@@ -147,6 +151,18 @@ func (m *walmartTestMonarch) UpdateSplits(ctx context.Context, id string, splits
 	m.updateSplitsCaled = true
 	m.updateSplitsCount++
 	return m.err
+}
+
+func (m *walmartTestMonarch) GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error) {
+	return m.splitsByTxnID[id], nil
+}
+
+func (m *walmartTestMonarch) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
+	if m.tagsByTxnID == nil {
+		m.tagsByTxnID = make(map[string][]string)
+	}
+	m.tagsByTxnID[id] = append([]string(nil), tagIDs...)
+	return nil
 }
 
 // walmartTestConsolidator implements TransactionConsolidator
@@ -1055,4 +1071,167 @@ func TestWalmartHandler_SingleCategoryPopulatesAuditFields(t *testing.T) {
 	assert.Equal(t, "cat_groc", result.CategoryID)
 	assert.Equal(t, "Groceries", result.CategoryName)
 	assert.Equal(t, "Groceries:\n- Milk $10.00", result.MonarchNotes)
+}
+
+func TestWalmartHandler_SetsNeedsReviewFalseOnSingleAndSplitOrders(t *testing.T) {
+	orderDate := time.Now()
+
+	t.Run("single category sets NeedsReview=false", func(t *testing.T) {
+		testSplitter := &walmartTestSplitter{categoryID: "cat_groc", notes: "Groceries:\n- Milk $10.00"}
+		monarchClient := &walmartTestMonarch{}
+		handler := createTestWalmartHandler(t, testSplitter, nil, monarchClient)
+
+		order := &walmartTestOrder{
+			id:       "ORDER-WM-SINGLE",
+			date:     orderDate,
+			total:    10.00,
+			subtotal: 10.00,
+			items:    []providers.OrderItem{&walmartTestItem{name: "Milk", price: 10.00, quantity: 1}},
+			charges:  []float64{10.00},
+		}
+		txns := []*monarch.Transaction{{ID: "txn-wm-1", Amount: -10.00, Date: walmartToMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		require.NotNil(t, monarchClient.lastUpdateParams)
+		require.NotNil(t, monarchClient.lastUpdateParams.NeedsReview, "WalmartHandler must set NeedsReview on single-category updates")
+		assert.False(t, *monarchClient.lastUpdateParams.NeedsReview)
+	})
+
+	t.Run("multi category marks parent NeedsReview=false", func(t *testing.T) {
+		splits := []*monarch.TransactionSplit{
+			{CategoryID: "cat_groc", Amount: -10.00},
+			{CategoryID: "cat_toys", Amount: -20.00},
+		}
+		testSplitter := &walmartTestSplitter{splits: splits}
+		monarchClient := &walmartTestMonarch{}
+		handler := createTestWalmartHandler(t, testSplitter, nil, monarchClient)
+
+		order := &walmartTestOrder{
+			id:       "ORDER-WM-SPLIT",
+			date:     orderDate,
+			total:    30.00,
+			subtotal: 30.00,
+			items:    []providers.OrderItem{&walmartTestItem{name: "Milk", price: 10.00, quantity: 1}, &walmartTestItem{name: "Toy", price: 20.00, quantity: 1}},
+			charges:  []float64{30.00},
+		}
+		txns := []*monarch.Transaction{{ID: "txn-wm-split", Amount: -30.00, Date: walmartToMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		assert.True(t, monarchClient.updateSplitsCaled)
+		require.NotNil(t, monarchClient.lastUpdateParams, "WalmartHandler must mark parent split transaction NeedsReview")
+		require.NotNil(t, monarchClient.lastUpdateParams.NeedsReview)
+		assert.False(t, *monarchClient.lastUpdateParams.NeedsReview)
+	})
+}
+
+func TestWalmartHandler_LowConfidenceAndSyncTagPreservation(t *testing.T) {
+	orderDate := time.Now()
+	sp := &richTestSplitter{
+		splitResult: &splitter.SplitResult{
+			Splits: []*monarch.TransactionSplit{
+				{CategoryID: "cat_groc", Amount: -10.00},
+				{CategoryID: "cat_misc", Amount: -20.00},
+			},
+			Items: []categorizer.Item{
+				{Name: "Milk", Price: 10.00, Quantity: 1},
+				{Name: "Mystery", Price: 20.00, Quantity: 1},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Milk", CategoryID: "cat_groc", Confidence: 1.0, Source: categorizer.SourceCache},
+				{ItemName: "Mystery", CategoryID: "cat_misc", Confidence: 0.50, Source: categorizer.SourceLLM},
+			},
+		},
+	}
+	mc := &walmartTestMonarch{
+		splitsByTxnID: map[string][]*monarch.TransactionSplit{
+			"txn-wm-tag": {
+				{ID: "wm-child-1", CategoryID: "cat_groc", Amount: -10.00},
+				{ID: "wm-child-2", CategoryID: "cat_misc", Amount: -20.00},
+			},
+		},
+	}
+	handler := NewWalmartHandler(
+		matcher.NewMatcher(matcher.DefaultConfig()),
+		nil,
+		sp,
+		mc,
+		nil,
+	)
+	handler.SetSyncMetadata(SyncMetadataConfig{SyncTagID: "tag-itemized"})
+
+	order := &walmartTestOrder{
+		id:       "ORDER-WM-LOW-TAG",
+		date:     orderDate,
+		total:    30.00,
+		subtotal: 30.00,
+		items:    []providers.OrderItem{&walmartTestItem{name: "Milk", price: 10.00, quantity: 1}, &walmartTestItem{name: "Mystery", price: 20.00, quantity: 1}},
+		charges:  []float64{30.00},
+	}
+	txns := []*monarch.Transaction{{
+		ID:     "txn-wm-tag",
+		Amount: -30.00,
+		Date:   walmartToMonarchDate(orderDate),
+		Tags:   []*monarch.Tag{{ID: "tag-user"}},
+	}}
+
+	res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	require.True(t, res.Processed)
+	require.Len(t, mc.updateCalls, 3)
+	for _, call := range mc.updateCalls {
+		require.NotNil(t, call.params.NeedsReview)
+		assert.True(t, *call.params.NeedsReview)
+	}
+	assert.Equal(t, []string{"tag-user", "tag-itemized"}, mc.tagsByTxnID["txn-wm-tag"])
+	assert.Equal(t, []string{"tag-user", "tag-itemized"}, mc.tagsByTxnID["wm-child-1"])
+	assert.Equal(t, []string{"tag-user", "tag-itemized"}, mc.tagsByTxnID["wm-child-2"])
+}
+
+func TestWalmartHandler_RefundOnlyAndInlineRefund_NeedsReviewAndSyncTag(t *testing.T) {
+	orderDate := time.Now()
+
+	t.Run("refund-only order with low-confidence LLM sets NeedsReview=true and merges sync tag", func(t *testing.T) {
+		sp := &richTestSplitter{
+			splitResult: &splitter.SplitResult{
+				CategoryID:   "cat_toys",
+				CategoryName: "Toys",
+				Notes:        "Toys:\n- Returned Toy $15.00",
+				Items:        []categorizer.Item{{Name: "Returned Toy", Price: 15.00, Quantity: 1}},
+				Categorizations: []categorizer.ItemCategorization{{
+					ItemName: "Returned Toy", CategoryID: "cat_toys", CategoryName: "Toys",
+					Confidence: 0.55, Source: categorizer.SourceLLM,
+				}},
+			},
+		}
+		mc := &walmartTestMonarch{}
+		handler := NewWalmartHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, sp, mc, nil)
+		handler.SetSyncMetadata(SyncMetadataConfig{SyncTagID: "tag-itemized"})
+
+		order := &walmartTestOrder{
+			id:            "ORDER-WM-REFUND-ONLY",
+			date:          orderDate,
+			total:         0,
+			chargesErr:    errors.New("no positive charges found"),
+			refundCharges: []float64{-15.00},
+			refundItems:   []providers.OrderItem{&walmartTestItem{name: "Returned Toy", price: 15.00, quantity: 1}},
+		}
+		txns := []*monarch.Transaction{{
+			ID:     "txn-wm-ref",
+			Amount: 15.00,
+			Date:   walmartToMonarchDate(orderDate),
+			Tags:   []*monarch.Tag{{ID: "tag-user-ref"}},
+		}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		require.NotNil(t, mc.lastUpdateParams)
+		require.NotNil(t, mc.lastUpdateParams.NeedsReview)
+		assert.True(t, *mc.lastUpdateParams.NeedsReview)
+		assert.Equal(t, []string{"tag-user-ref", "tag-itemized"}, mc.tagsByTxnID["txn-wm-ref"])
+	})
 }
