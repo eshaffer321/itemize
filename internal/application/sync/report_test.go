@@ -1,0 +1,298 @@
+package sync
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type reportTestOrder struct {
+	id    string
+	date  time.Time
+	total float64
+	items []providers.OrderItem
+}
+
+func (o *reportTestOrder) GetID() string                   { return o.id }
+func (o *reportTestOrder) GetDate() time.Time              { return o.date }
+func (o *reportTestOrder) GetTotal() float64               { return o.total }
+func (o *reportTestOrder) GetSubtotal() float64            { return o.total }
+func (o *reportTestOrder) GetTax() float64                 { return 0 }
+func (o *reportTestOrder) GetTip() float64                 { return 0 }
+func (o *reportTestOrder) GetFees() float64                { return 0 }
+func (o *reportTestOrder) GetItems() []providers.OrderItem { return o.items }
+func (o *reportTestOrder) GetProviderName() string         { return "Costco" }
+func (o *reportTestOrder) GetRawData() interface{}         { return nil }
+
+func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
+	orderDate := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
+	order := &reportTestOrder{id: "ORD-1", date: orderDate, total: 144.32}
+	catNames := categoryNameLookup([]*monarch.TransactionCategory{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_home", Name: "Home Spending"},
+		{ID: "cat_toys", Name: "Toys"},
+	})
+
+	t.Run("multi-category split sorts by abs amount descending and maps provenance", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:               true,
+			Transaction:             &monarch.Transaction{ID: "tx1", Amount: -144.32},
+			MatchedTransactionCount: 2,
+			Splits: []*monarch.TransactionSplit{
+				{CategoryID: "cat_home", Amount: -21.19, Notes: "Home Spending:\n- Wreath $19.99"},
+				{CategoryID: "cat_groc", Amount: -123.13, Notes: "Groceries:\n- Milk $19.14"},
+			},
+			CategorizedItems: []categorizer.Item{
+				{Name: "Wreath", Price: 19.99, Quantity: 1},
+				{Name: "Milk", Price: 19.14, Quantity: 3},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Wreath", CategoryID: "cat_home", CategoryName: "Home Spending", Confidence: 0.65, Source: categorizer.SourceLLM},
+				{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceCache},
+			},
+		}
+
+		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		assert.Equal(t, OutcomeProcessed, rep.Outcome)
+		assert.Equal(t, 2, rep.MatchedTransactionCount)
+		require.Len(t, rep.Splits, 2)
+		assert.Equal(t, "Groceries", rep.Splits[0].CategoryName)
+		assert.Equal(t, -123.13, rep.Splits[0].Amount)
+		require.Len(t, rep.Splits[0].Items, 1)
+		assert.Equal(t, categorizer.SourceCache, rep.Splits[0].Items[0].Source)
+
+		assert.Equal(t, "Home Spending", rep.Splits[1].CategoryName)
+		require.Len(t, rep.Splits[1].Items, 1)
+		assert.Equal(t, 0.65, rep.Splits[1].Items[0].Confidence)
+
+		var counts SourceCounts
+		tallyReportSources(rep, &counts)
+		assert.Equal(t, 1, counts.Cache)
+		assert.Equal(t, 1, counts.LLM)
+		assert.Equal(t, 1, counts.LowConfidence)
+	})
+
+	t.Run("single category with empty ID falls back cleanly", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  &monarch.Transaction{ID: "tx2", Amount: -15.00},
+			MonarchNotes: "Unknown:\n- Mystery $15.00",
+			CategorizedItems: []categorizer.Item{
+				{Name: "Mystery", Price: 15.00},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Mystery", CategoryID: "", Confidence: 0.0, Source: categorizer.SourceLLM},
+			},
+		}
+		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		assert.Equal(t, OutcomeProcessed, rep.Outcome)
+		require.Len(t, rep.Splits, 1)
+		assert.Equal(t, "Unknown", rep.Splits[0].CategoryName)
+	})
+
+	t.Run("already-split reconciliation is reported as reconciled with summed amount", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  &monarch.Transaction{ID: "tx-a", Amount: -40.00},
+			MonarchNotes: "Reconciled already-split Monarch transactions",
+			ReconciledTransactions: []*monarch.Transaction{
+				{ID: "tx-a", Amount: -40.00},
+				{ID: "tx-b", Amount: -60.00},
+			},
+		}
+		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		assert.Equal(t, OutcomeReconciled, rep.Outcome)
+		assert.Equal(t, 2, rep.MatchedTransactionCount)
+		assert.Equal(t, -100.00, rep.TransactionAmount)
+		assert.Empty(t, rep.Splits)
+	})
+
+	t.Run("walmart purchase with inline refund attaches child refund report", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:        true,
+			Transaction:      &monarch.Transaction{ID: "tx-p", Amount: -30.00},
+			CategoryID:       "cat_groc",
+			CategoryName:     "Groceries",
+			CategorizedItems: []categorizer.Item{{Name: "Milk", Price: 30.00, Quantity: 1}},
+			Categorizations:  []categorizer.ItemCategorization{{ItemName: "Milk", CategoryID: "cat_groc", Source: categorizer.SourceRule, Confidence: 1.0}},
+			Refunds: []handlers.RefundProcessResult{
+				{
+					Amount:           -20.00,
+					Transaction:      &monarch.Transaction{ID: "tx-r", Amount: 20.00},
+					CategoryID:       "cat_toys",
+					CategoryName:     "Toys",
+					CategorizedItems: []categorizer.Item{{Name: "LEGO", Price: 20.00, Quantity: 1}},
+					Categorizations:  []categorizer.ItemCategorization{{ItemName: "LEGO", CategoryID: "cat_toys", Source: categorizer.SourceLLM, Confidence: 0.9}},
+				},
+			},
+		}
+		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		assert.Equal(t, OutcomeProcessed, rep.Outcome)
+		require.Len(t, rep.Refunds, 1)
+		assert.Equal(t, OutcomeRefund, rep.Refunds[0].Outcome)
+		assert.Equal(t, 20.00, rep.Refunds[0].TransactionAmount)
+
+		var counts SourceCounts
+		tallyReportSources(rep, &counts)
+		assert.Equal(t, 1, counts.Rules)
+		assert.Equal(t, 1, counts.LLM)
+	})
+
+	t.Run("refund-only order uses OutcomeRefund", func(t *testing.T) {
+		tx := &monarch.Transaction{ID: "tx-ref", Amount: 20.00}
+		res := &handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  tx,
+			CategoryID:   "cat_toys",
+			CategoryName: "Toys",
+			Refunds:      []handlers.RefundProcessResult{{Amount: -20.00, Transaction: tx, CategoryID: "cat_toys", CategoryName: "Toys"}},
+		}
+		rep := buildOrderReportFromHandlerResult(order, res, nil, catNames)
+		assert.Equal(t, OutcomeRefund, rep.Outcome)
+		assert.Empty(t, rep.Refunds)
+	})
+
+	t.Run("pending, skipped, and error outcomes", func(t *testing.T) {
+		p := buildOrderReportFromHandlerResult(order, &handlers.ProcessResult{Skipped: true, SkipReason: "payment pending"}, nil, catNames)
+		assert.Equal(t, OutcomePending, p.Outcome)
+
+		s := buildOrderReportFromHandlerResult(order, &handlers.ProcessResult{Skipped: true, SkipReason: "transaction already has splits"}, nil, catNames)
+		assert.Equal(t, OutcomeSkipped, s.Outcome)
+
+		u := buildOrderReportFromHandlerResult(order, &handlers.ProcessResult{Skipped: true, SkipReason: "no matching transaction found"}, nil, catNames)
+		assert.Equal(t, OutcomeError, u.Outcome)
+
+		e := buildOrderReportFromHandlerResult(order, nil, errors.New("boom"), catNames)
+		assert.Equal(t, OutcomeError, e.Outcome)
+		assert.Equal(t, "boom", e.Reason)
+	})
+}
+
+func TestBuildReconciledRecordReport_ResolvesCategoryNameFromMonarchList(t *testing.T) {
+	order := &reportTestOrder{id: "ORD-REC", date: time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC), total: 50.00}
+	catNames := categoryNameLookup([]*monarch.TransactionCategory{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_home", Name: "Home Spending"},
+	})
+
+	record := &storage.ProcessingRecord{
+		TransactionID:     "tx-old",
+		TransactionAmount: -50.00,
+		Splits: []storage.SplitDetail{
+			// CategoryName intentionally blank (matches storage.convertSplits behavior).
+			{
+				CategoryID: "cat_groc",
+				Amount:     -35.00,
+				Notes:      "Groceries:\n- Milk $35.00",
+				Items:      []storage.OrderItem{{Name: "Milk", TotalPrice: 35.00, Quantity: 0}},
+			},
+			{
+				CategoryID: "cat_home",
+				Amount:     -15.00,
+				Notes:      "Home Spending:\n- Soap $15.00",
+				Items:      []storage.OrderItem{{Name: "Soap", TotalPrice: 15.00, Quantity: 2}},
+			},
+		},
+	}
+	tx := &monarch.Transaction{ID: "tx-posted", Amount: -50.00}
+
+	rep := buildReconciledRecordReport(order, record, tx, catNames)
+	assert.Equal(t, OutcomeReconciled, rep.Outcome)
+	assert.Equal(t, "tx-posted", rep.TransactionID)
+	require.Len(t, rep.Splits, 2)
+	assert.Equal(t, "Groceries", rep.Splits[0].CategoryName)
+	require.Len(t, rep.Splits[0].Items, 1)
+	assert.Equal(t, 1, rep.Splits[0].Items[0].Quantity)
+	assert.Equal(t, "Home Spending", rep.Splits[1].CategoryName)
+	assert.Equal(t, 2, rep.Splits[1].Items[0].Quantity)
+
+	// Single-category reconciled record without live tx falls back to record fields.
+	single := buildReconciledRecordReport(order, &storage.ProcessingRecord{
+		TransactionID:     "tx-single",
+		TransactionAmount: -25.00,
+		CategoryID:        "cat_groc",
+	}, nil, catNames)
+	assert.Equal(t, "tx-single", single.TransactionID)
+	assert.Equal(t, -25.00, single.TransactionAmount)
+	require.Len(t, single.Splits, 1)
+	assert.Equal(t, "Groceries", single.Splits[0].CategoryName)
+
+	// Nil record returns minimal reconciled report safely.
+	minimal := buildReconciledRecordReport(order, nil, tx, catNames)
+	assert.Equal(t, OutcomeReconciled, minimal.Outcome)
+	assert.Empty(t, minimal.Splits)
+}
+
+func TestRecordOrderReport_InvokesCallbackAndTracksPendingAndSources(t *testing.T) {
+	o := &Orchestrator{}
+	result := &Result{}
+	var seen []OrderReport
+	opts := Options{
+		OrderCallback: func(r OrderReport) {
+			seen = append(seen, r)
+		},
+	}
+
+	o.recordOrderReport(result, opts, OrderReport{
+		OrderID: "ORD-PENDING",
+		Outcome: OutcomePending,
+		Reason:  "payment pending",
+	})
+	o.recordOrderReport(result, opts, OrderReport{
+		OrderID: "ORD-OK",
+		Outcome: OutcomeProcessed,
+		Splits: []SplitReport{
+			{
+				CategoryName: "Groceries",
+				Amount:       -20,
+				Items:        []ItemReport{{Name: "Milk", Source: categorizer.SourceCache}},
+			},
+			{
+				CategoryName: "Books",
+				Amount:       -20,
+				Items:        []ItemReport{{Name: "Novel", Source: categorizer.SourceLLM, Confidence: 0.60}},
+			},
+		},
+	})
+
+	sortSplitReports(result.OrderReports[1].Splits)
+	assert.Equal(t, "Books", result.OrderReports[1].Splits[0].CategoryName)
+	assert.Equal(t, 1, result.PendingCount)
+	assert.Equal(t, 1, result.Sources.Cache)
+	assert.Equal(t, 1, result.Sources.LLM)
+	assert.Equal(t, 1, result.Sources.LowConfidence)
+	require.Len(t, seen, 2)
+	assert.Equal(t, "ORD-PENDING", seen[0].OrderID)
+	assert.Equal(t, "ORD-OK", seen[1].OrderID)
+}
+
+// processOrder is a test convenience wrapper over processOrderWithReport.
+func (o *Orchestrator) processOrder(
+	ctx context.Context,
+	order providers.Order,
+	providerTransactions []*monarch.Transaction,
+	usedTransactionIDs map[string]bool,
+	catCategories []categorizer.Category,
+	monarchCategories []*monarch.TransactionCategory,
+	opts Options,
+) (bool, bool, error) {
+	processed, skipped, _, err := o.processOrderWithReport(
+		ctx,
+		order,
+		providerTransactions,
+		usedTransactionIDs,
+		catCategories,
+		monarchCategories,
+		opts,
+	)
+	return processed, skipped, err
+}

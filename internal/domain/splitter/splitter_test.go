@@ -854,3 +854,63 @@ func TestSplitter_ForwardsRetailerCategoryAndProviderToCategorizer(t *testing.T)
 	assert.Equal(t, "Pet Supplies", capCat.capturedItems[1].RetailerCategory)
 	assert.Equal(t, "Test Provider", capCat.capturedItems[1].Provider)
 }
+
+func TestSplitter_SplitOrder_SingleAndMultiCategoryWithProvenance(t *testing.T) {
+	tx := &monarch.Transaction{ID: "TXN-SPLIT", Amount: -15.00}
+	cats := []categorizer.Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_pets", Name: "Pets"},
+	}
+
+	t.Run("single category returns category metadata and provenance", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-1",
+			date:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+			total:    15.00,
+			subtotal: 15.00,
+			items:    []providers.OrderItem{&mockOrderItem{name: "Milk", price: 15.00, quantity: 1}},
+		}
+		capCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceCache},
+				},
+			},
+		}
+		res, err := NewSplitter(capCat).SplitOrder(context.Background(), order, tx, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, res.Splits)
+		assert.Equal(t, "cat_groc", res.CategoryID)
+		assert.Equal(t, "Groceries", res.CategoryName)
+		assert.Contains(t, res.Notes, "Groceries:")
+		require.Len(t, res.Categorizations, 1)
+		assert.Equal(t, categorizer.SourceCache, res.Categorizations[0].Source)
+	})
+
+	t.Run("multi category returns splits and provenance", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-2",
+			date:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+			total:    15.00,
+			subtotal: 15.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Milk", price: 5.00, quantity: 1},
+				&mockOrderItem{name: "Dog Food", price: 10.00, quantity: 1},
+			},
+		}
+		capCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceCache},
+					{ItemName: "Dog Food", CategoryID: "cat_pets", CategoryName: "Pets", Confidence: 1.0, Source: categorizer.SourceRule},
+				},
+			},
+		}
+		res, err := NewSplitter(capCat).SplitOrder(context.Background(), order, tx, cats, nil)
+		require.NoError(t, err)
+		assert.Len(t, res.Splits, 2)
+		assert.Empty(t, res.CategoryID)
+		require.Len(t, res.Categorizations, 2)
+		assert.Equal(t, categorizer.SourceRule, res.Categorizations[1].Source)
+	})
+}

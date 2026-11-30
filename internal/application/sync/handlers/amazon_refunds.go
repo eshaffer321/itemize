@@ -78,26 +78,28 @@ func (h *AmazonHandler) ProcessRefund(
 	}
 
 	transaction := matchResult.Transaction
-	splits, err := h.splitter.CreateSplits(ctx, refund, transaction, catCategories, monarchCategories)
+	splitRes, err := splitOrderWithDetails(ctx, h.splitter, refund, transaction, catCategories, monarchCategories)
 	if err != nil {
-		return nil, fmt.Errorf("amazon refund split creation error: %w", err)
+		return nil, fmt.Errorf("amazon refund %w", err)
 	}
-	result.Splits = splits
-	if splits == nil {
-		categoryID, notes, categoryErr := h.splitter.GetSingleCategoryInfo(ctx, refund, catCategories)
-		if categoryErr != nil {
-			return nil, fmt.Errorf("amazon refund category error: %w", categoryErr)
-		}
+	result.Splits = splitRes.Splits
+	result.CategorizedItems = splitRes.Items
+	result.Categorizations = splitRes.Categorizations
+	result.MatchedTransactionCount = 1
+	if splitRes.Splits == nil {
+		categoryID := splitRes.CategoryID
+		notes := splitRes.Notes
 		if categoryID == "" {
 			result.Skipped = true
 			result.SkipReason = "categorizer did not return a valid Monarch category"
 			return result, nil
 		}
 		result.CategoryID = categoryID
-		result.MonarchNotes = notes
-		if idx := strings.Index(notes, ":"); idx > 0 {
-			result.CategoryName = notes[:idx]
+		result.CategoryName = splitRes.CategoryName
+		if result.CategoryName == "" {
+			result.CategoryName = extractCategoryNameFromNotes(notes)
 		}
+		result.MonarchNotes = notes
 		if !dryRun {
 			reviewed := false
 			if updateErr := h.monarch.UpdateTransaction(ctx, transaction.ID, &monarch.UpdateTransactionParams{
@@ -109,7 +111,7 @@ func (h *AmazonHandler) ProcessRefund(
 			}
 		}
 	} else if !dryRun {
-		if updateErr := h.monarch.UpdateSplits(ctx, transaction.ID, splits); updateErr != nil {
+		if updateErr := h.monarch.UpdateSplits(ctx, transaction.ID, splitRes.Splits); updateErr != nil {
 			return nil, fmt.Errorf("amazon refund split update error: %w", updateErr)
 		}
 	}
@@ -175,31 +177,34 @@ func (h *AmazonHandler) ProcessRefundGroup(
 
 	categoryID := ""
 	categoryName := ""
-	for _, refund := range refunds {
-		splits, err := h.splitter.CreateSplits(ctx, refund, candidates[0], catCategories, monarchCategories)
+	perRefundCats := make([][]categorizer.ItemCategorization, len(refunds))
+	perRefundItems := make([][]categorizer.Item, len(refunds))
+	for i, refund := range refunds {
+		splitRes, err := splitOrderWithDetails(ctx, h.splitter, refund, candidates[0], catCategories, monarchCategories)
 		if err != nil {
 			return nil, "", fmt.Errorf("amazon refund group categorization failed: %w", err)
 		}
-		if splits != nil {
+		if splitRes.Splits != nil {
 			return nil, "returned item did not resolve to one category", nil
 		}
-		itemCategoryID, notes, err := h.splitter.GetSingleCategoryInfo(ctx, refund, catCategories)
-		if err != nil {
-			return nil, "", fmt.Errorf("amazon refund group category failed: %w", err)
-		}
-		if itemCategoryID == "" {
+		if splitRes.CategoryID == "" {
 			return nil, "categorizer did not return a valid Monarch category", nil
 		}
-		itemCategoryName := notes
-		if idx := strings.Index(notes, ":"); idx > 0 {
-			itemCategoryName = notes[:idx]
+		itemCategoryName := splitRes.CategoryName
+		if itemCategoryName == "" {
+			itemCategoryName = extractCategoryNameFromNotes(splitRes.Notes)
 		}
+		if itemCategoryName == "" {
+			itemCategoryName = splitRes.Notes
+		}
+		perRefundCats[i] = splitRes.Categorizations
+		perRefundItems[i] = splitRes.Items
 		if categoryID == "" {
-			categoryID = itemCategoryID
+			categoryID = splitRes.CategoryID
 			categoryName = itemCategoryName
 			continue
 		}
-		if itemCategoryID != categoryID {
+		if splitRes.CategoryID != categoryID {
 			return nil, "indistinguishable refund items have different categories", nil
 		}
 	}
@@ -216,7 +221,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 	notes := strings.Join(noteLines, "\n")
 
 	results := make([]*ProcessResult, 0, len(candidates))
-	for _, transaction := range candidates {
+	for i, transaction := range candidates {
 		if !dryRun {
 			reviewed := false
 			if err := h.monarch.UpdateTransaction(ctx, transaction.ID, &monarch.UpdateTransactionParams{
@@ -229,11 +234,14 @@ func (h *AmazonHandler) ProcessRefundGroup(
 		}
 		usedTxnIDs[transaction.ID] = true
 		results = append(results, &ProcessResult{
-			Processed:    true,
-			Transaction:  transaction,
-			CategoryID:   categoryID,
-			CategoryName: categoryName,
-			MonarchNotes: notes,
+			Processed:               true,
+			Transaction:             transaction,
+			MatchedTransactionCount: 1,
+			CategoryID:              categoryID,
+			CategoryName:            categoryName,
+			MonarchNotes:            notes,
+			CategorizedItems:        perRefundItems[i],
+			Categorizations:         perRefundCats[i],
 		})
 	}
 	h.logInfo("Categorized indistinguishable Amazon refund group",

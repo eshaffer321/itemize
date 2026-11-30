@@ -1,0 +1,383 @@
+package sync
+
+import (
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+)
+
+// LowConfidenceThreshold marks LLM categorizations below this confidence score
+// for inline callout in CLI output.
+const LowConfidenceThreshold = 0.75
+
+// OrderOutcome describes the disposition of a single order or refund during a sync run.
+type OrderOutcome string
+
+const (
+	OutcomeProcessed        OrderOutcome = "processed"
+	OutcomeReconciled       OrderOutcome = "reconciled"
+	OutcomeRefund           OrderOutcome = "refund"
+	OutcomeRefundGroup      OrderOutcome = "refund_group"
+	OutcomePending          OrderOutcome = "pending"
+	OutcomeSkippedProcessed OrderOutcome = "skipped_processed"
+	OutcomeSkipped          OrderOutcome = "skipped"
+	OutcomeError            OrderOutcome = "error"
+)
+
+// FetchSummary summarizes initial provider and Monarch fetches once complete.
+type FetchSummary struct {
+	OrdersFetched      int
+	TransactionsCount  int
+	TotalCategories    int
+	EligibleCategories int
+}
+
+// SourceCounts tracks how many items were resolved by rules, cache, or LLM.
+type SourceCounts struct {
+	Rules         int
+	Cache         int
+	LLM           int
+	LowConfidence int
+}
+
+// ItemReport captures one categorized item for CLI rendering.
+type ItemReport struct {
+	Name       string
+	Price      float64
+	Quantity   int
+	Source     string
+	Confidence float64
+}
+
+// SplitReport captures one category allocation within an OrderReport.
+type SplitReport struct {
+	CategoryID   string
+	CategoryName string
+	Amount       float64
+	Items        []ItemReport
+}
+
+// OrderReport is the structured summary of a processed, reconciled, skipped,
+// pending, refunded, or errored order.
+type OrderReport struct {
+	OrderID                 string
+	OrderDate               time.Time
+	OrderTotal              float64
+	Outcome                 OrderOutcome
+	Reason                  string
+	TransactionID           string
+	TransactionAmount       float64
+	MatchedTransactionCount int
+	Splits                  []SplitReport
+	Refunds                 []OrderReport
+	GroupSize               int
+	GroupItems              []string
+}
+
+func categoryNameLookup(monarchCategories []*monarch.TransactionCategory) map[string]string {
+	lookup := make(map[string]string, len(monarchCategories))
+	for _, cat := range monarchCategories {
+		if cat != nil && cat.ID != "" {
+			lookup[cat.ID] = cat.Name
+		}
+	}
+	return lookup
+}
+
+func resolveCategoryName(id, fallbackName, notes string, catNames map[string]string) string {
+	if name := strings.TrimSpace(fallbackName); name != "" {
+		return name
+	}
+	if id != "" {
+		if name := strings.TrimSpace(catNames[id]); name != "" {
+			return name
+		}
+	}
+	if idx := strings.Index(notes, ":"); idx > 0 {
+		if name := strings.TrimSpace(notes[:idx]); name != "" {
+			return name
+		}
+	}
+	return "(uncategorized)"
+}
+
+func buildOrderReportFromHandlerResult(
+	order providers.Order,
+	res *handlers.ProcessResult,
+	handlerErr error,
+	catNames map[string]string,
+) OrderReport {
+	report := OrderReport{
+		OrderID:    order.GetID(),
+		OrderDate:  order.GetDate(),
+		OrderTotal: order.GetTotal(),
+	}
+
+	if handlerErr != nil {
+		report.Outcome = OutcomeError
+		report.Reason = handlerErr.Error()
+		return report
+	}
+	if res == nil {
+		report.Outcome = OutcomeSkipped
+		report.Reason = "no handler result"
+		return report
+	}
+	if res.Skipped {
+		switch res.SkipReason {
+		case "payment pending":
+			report.Outcome = OutcomePending
+			report.Reason = res.SkipReason
+		case "transaction already has splits":
+			report.Outcome = OutcomeSkipped
+			report.Reason = res.SkipReason
+		default:
+			report.Outcome = OutcomeError
+			report.Reason = res.SkipReason
+		}
+		return report
+	}
+
+	// Already-split Monarch reconciliation (SimpleHandler): do not treat Splits == nil as single-category.
+	if len(res.ReconciledTransactions) > 0 {
+		report.Outcome = OutcomeReconciled
+		report.Reason = res.MonarchNotes
+		report.MatchedTransactionCount = len(res.ReconciledTransactions)
+		if res.Transaction != nil {
+			report.TransactionID = res.Transaction.ID
+		}
+		total := 0.0
+		for _, tx := range res.ReconciledTransactions {
+			if tx != nil {
+				total += tx.Amount
+			}
+		}
+		report.TransactionAmount = total
+		return report
+	}
+
+	report.Outcome = OutcomeProcessed
+	if res.Transaction != nil {
+		report.TransactionID = res.Transaction.ID
+		report.TransactionAmount = res.Transaction.Amount
+		report.MatchedTransactionCount = res.MatchedTransactionCount
+		if report.MatchedTransactionCount == 0 {
+			report.MatchedTransactionCount = 1
+		}
+	}
+
+	// Detect refund-only order (where primary transaction is the first refund).
+	isRefundOnly := len(res.Refunds) > 0 && res.Transaction != nil && res.Refunds[0].Transaction != nil &&
+		res.Transaction.ID == res.Refunds[0].Transaction.ID
+	if isRefundOnly {
+		report.Outcome = OutcomeRefund
+		report.Splits = buildSplitReports(res.Splits, res.CategoryID, res.CategoryName, res.MonarchNotes, report.TransactionAmount, res.CategorizedItems, res.Categorizations, catNames)
+		// Additional refunds beyond the primary one attach as sibling refund reports.
+		for _, extra := range res.Refunds[1:] {
+			report.Refunds = append(report.Refunds, buildInlineRefundReport(order, extra, catNames))
+		}
+		return report
+	}
+
+	report.Splits = buildSplitReports(res.Splits, res.CategoryID, res.CategoryName, res.MonarchNotes, report.TransactionAmount, res.CategorizedItems, res.Categorizations, catNames)
+	for _, refund := range res.Refunds {
+		report.Refunds = append(report.Refunds, buildInlineRefundReport(order, refund, catNames))
+	}
+	return report
+}
+
+func buildInlineRefundReport(order providers.Order, refund handlers.RefundProcessResult, catNames map[string]string) OrderReport {
+	r := OrderReport{
+		OrderID:    order.GetID(),
+		OrderDate:  order.GetDate(),
+		OrderTotal: refund.Amount,
+		Outcome:    OutcomeRefund,
+	}
+	if refund.Transaction != nil {
+		r.TransactionID = refund.Transaction.ID
+		r.TransactionAmount = refund.Transaction.Amount
+		r.MatchedTransactionCount = 1
+	}
+	r.Splits = buildSplitReports(refund.Splits, refund.CategoryID, refund.CategoryName, refund.MonarchNotes, r.TransactionAmount, refund.CategorizedItems, refund.Categorizations, catNames)
+	return r
+}
+
+func buildReconciledRecordReport(
+	order providers.Order,
+	record *storage.ProcessingRecord,
+	tx *monarch.Transaction,
+	catNames map[string]string,
+) OrderReport {
+	report := OrderReport{
+		OrderID:                 order.GetID(),
+		OrderDate:               order.GetDate(),
+		OrderTotal:              order.GetTotal(),
+		Outcome:                 OutcomeReconciled,
+		MatchedTransactionCount: 1,
+	}
+	if tx != nil {
+		report.TransactionID = tx.ID
+		report.TransactionAmount = tx.Amount
+	} else if record != nil {
+		report.TransactionID = record.TransactionID
+		report.TransactionAmount = record.TransactionAmount
+	}
+	if record == nil {
+		return report
+	}
+
+	if len(record.Splits) > 0 {
+		splits := make([]SplitReport, 0, len(record.Splits))
+		for _, s := range record.Splits {
+			items := make([]ItemReport, 0, len(s.Items))
+			for _, it := range s.Items {
+				qty := int(math.Round(it.Quantity))
+				if qty <= 0 {
+					qty = 1
+				}
+				items = append(items, ItemReport{
+					Name:     it.Name,
+					Price:    it.TotalPrice,
+					Quantity: qty,
+				})
+			}
+			splits = append(splits, SplitReport{
+				CategoryID:   s.CategoryID,
+				CategoryName: resolveCategoryName(s.CategoryID, s.CategoryName, s.Notes, catNames),
+				Amount:       s.Amount,
+				Items:        items,
+			})
+		}
+		sortSplitReports(splits)
+		report.Splits = splits
+		return report
+	}
+
+	if record.CategoryID != "" || record.CategoryName != "" {
+		report.Splits = []SplitReport{{
+			CategoryID:   record.CategoryID,
+			CategoryName: resolveCategoryName(record.CategoryID, record.CategoryName, record.MonarchNotes, catNames),
+			Amount:       report.TransactionAmount,
+		}}
+	}
+	return report
+}
+
+func buildSplitReports(
+	splits []*monarch.TransactionSplit,
+	categoryID string,
+	categoryName string,
+	notes string,
+	txAmount float64,
+	items []categorizer.Item,
+	cats []categorizer.ItemCategorization,
+	catNames map[string]string,
+) []SplitReport {
+	itemsByCatID := make(map[string][]ItemReport)
+	allItems := make([]ItemReport, 0, len(items))
+
+	for i, item := range items {
+		ir := ItemReport{
+			Name:     item.Name,
+			Price:    item.Price,
+			Quantity: item.Quantity,
+		}
+		if ir.Quantity <= 0 {
+			ir.Quantity = 1
+		}
+		catKey := categoryID
+		if i < len(cats) {
+			ir.Source = cats[i].Source
+			ir.Confidence = cats[i].Confidence
+			catKey = cats[i].CategoryID
+		}
+		allItems = append(allItems, ir)
+		itemsByCatID[catKey] = append(itemsByCatID[catKey], ir)
+	}
+
+	if len(splits) == 0 {
+		if categoryID == "" && categoryName == "" && notes == "" && len(allItems) == 0 {
+			return nil
+		}
+		return []SplitReport{{
+			CategoryID:   categoryID,
+			CategoryName: resolveCategoryName(categoryID, categoryName, notes, catNames),
+			Amount:       txAmount,
+			Items:        allItems,
+		}}
+	}
+
+	out := make([]SplitReport, 0, len(splits))
+	for _, s := range splits {
+		if s == nil {
+			continue
+		}
+		catName := ""
+		if s.Category != nil {
+			catName = s.Category.Name
+		}
+		out = append(out, SplitReport{
+			CategoryID:   s.CategoryID,
+			CategoryName: resolveCategoryName(s.CategoryID, catName, s.Notes, catNames),
+			Amount:       s.Amount,
+			Items:        itemsByCatID[s.CategoryID],
+		})
+	}
+	sortSplitReports(out)
+	return out
+}
+
+func sortSplitReports(splits []SplitReport) {
+	sort.SliceStable(splits, func(i, j int) bool {
+		ai := math.Abs(splits[i].Amount)
+		aj := math.Abs(splits[j].Amount)
+		if math.Abs(ai-aj) > 0.001 {
+			return ai > aj
+		}
+		return splits[i].CategoryName < splits[j].CategoryName
+	})
+}
+
+func tallyReportSources(report OrderReport, counts *SourceCounts) {
+	if counts == nil {
+		return
+	}
+	for _, s := range report.Splits {
+		for _, item := range s.Items {
+			switch item.Source {
+			case categorizer.SourceRule:
+				counts.Rules++
+			case categorizer.SourceCache:
+				counts.Cache++
+			case categorizer.SourceLLM:
+				counts.LLM++
+				if item.Confidence < LowConfidenceThreshold {
+					counts.LowConfidence++
+				}
+			}
+		}
+	}
+	for _, r := range report.Refunds {
+		tallyReportSources(r, counts)
+	}
+}
+
+func (o *Orchestrator) recordOrderReport(result *Result, opts Options, report OrderReport) {
+	if result != nil {
+		result.OrderReports = append(result.OrderReports, report)
+		tallyReportSources(report, &result.Sources)
+		if report.Outcome == OutcomePending {
+			result.PendingCount++
+		}
+	}
+	if opts.OrderCallback != nil {
+		opts.OrderCallback(report)
+	}
+}

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -96,12 +95,17 @@ type ProcessResult struct {
 	Refunds     []RefundProcessResult
 
 	// Transaction tracking for audit trail - the matched/consolidated transaction
-	Transaction *monarch.Transaction
+	Transaction             *monarch.Transaction
+	MatchedTransactionCount int
 
 	// Audit trail fields for single-category orders
 	CategoryID   string // Category ID assigned (for single-category updates)
 	CategoryName string // Human-readable category name
 	MonarchNotes string // Notes sent to Monarch
+
+	// Per-item categorization provenance captured from the splitter
+	CategorizedItems []categorizer.Item
+	Categorizations  []categorizer.ItemCategorization
 
 	// Debug/reconciliation audit fields
 	MatchDiagnosticsJSON   string
@@ -110,9 +114,14 @@ type ProcessResult struct {
 
 // RefundProcessResult describes a refund transaction categorized for an order.
 type RefundProcessResult struct {
-	Amount      float64
-	Transaction *monarch.Transaction
-	Splits      []*monarch.TransactionSplit
+	Amount           float64
+	Transaction      *monarch.Transaction
+	Splits           []*monarch.TransactionSplit
+	CategoryID       string
+	CategoryName     string
+	MonarchNotes     string
+	CategorizedItems []categorizer.Item
+	Categorizations  []categorizer.ItemCategorization
 }
 
 // AmazonHandler processes Amazon orders with pro-rata allocation
@@ -313,6 +322,7 @@ func (h *AmazonHandler) ProcessOrder(
 	}
 
 	// Step 5: Consolidate multi-transaction matches
+	result.MatchedTransactionCount = len(matchedTxns)
 	if consolidatedTxn == nil {
 		if len(matchedTxns) > 1 {
 			consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, order, dryRun)
@@ -327,6 +337,8 @@ func (h *AmazonHandler) ProcessOrder(
 		} else if len(matchedTxns) == 1 {
 			consolidatedTxn = matchedTxns[0]
 		}
+	} else if result.MatchedTransactionCount == 0 {
+		result.MatchedTransactionCount = 1
 	}
 
 	// Step 6: Pro-rata allocation
@@ -377,30 +389,27 @@ func (h *AmazonHandler) ProcessOrder(
 	}
 
 	// Step 8: Categorize and create splits
-	splits, err := h.splitter.CreateSplits(ctx, allocatedOrder, consolidatedTxn, catCategories, monarchCategories)
+	splitRes, err := splitOrderWithDetails(ctx, h.splitter, allocatedOrder, consolidatedTxn, catCategories, monarchCategories)
 	if err != nil {
-		return nil, fmt.Errorf("split creation error: %w", err)
+		return nil, err
 	}
 
-	result.Splits = splits
+	result.Splits = splitRes.Splits
+	result.CategorizedItems = splitRes.Items
+	result.Categorizations = splitRes.Categorizations
 
 	// Step 9: Apply to Monarch
-	if splits == nil {
-		// Single category - update transaction category
-		categoryID, notes, err := h.splitter.GetSingleCategoryInfo(ctx, allocatedOrder, catCategories)
-		if err != nil {
-			return nil, fmt.Errorf("get category info error: %w", err)
-		}
+	if splitRes.Splits == nil {
+		categoryID := splitRes.CategoryID
+		notes := splitRes.Notes
 
 		// Populate audit trail fields
 		result.CategoryID = categoryID
-		result.MonarchNotes = notes
-		// Extract category name from notes (format: "CategoryName:\n...")
-		if colonIdx := len(notes); colonIdx > 0 {
-			if idx := strings.Index(notes, ":"); idx > 0 {
-				result.CategoryName = notes[:idx]
-			}
+		result.CategoryName = splitRes.CategoryName
+		if result.CategoryName == "" {
+			result.CategoryName = extractCategoryNameFromNotes(notes)
 		}
+		result.MonarchNotes = notes
 
 		if !dryRun {
 			reviewed := false
@@ -435,7 +444,7 @@ func (h *AmazonHandler) ProcessOrder(
 	} else {
 		// Multiple categories - apply splits
 		if !dryRun {
-			if err := h.monarch.UpdateSplits(ctx, consolidatedTxn.ID, splits); err != nil {
+			if err := h.monarch.UpdateSplits(ctx, consolidatedTxn.ID, splitRes.Splits); err != nil {
 				return nil, fmt.Errorf("update splits error: %w", err)
 			}
 			// Mark the parent transaction as reviewed so Monarch's rule engine
@@ -452,11 +461,11 @@ func (h *AmazonHandler) ProcessOrder(
 			h.logDebug("Applied splits",
 				"order_id", order.GetID(),
 				"transaction_id", consolidatedTxn.ID,
-				"split_count", len(splits))
+				"split_count", len(splitRes.Splits))
 		} else {
 			h.logDebug("[DRY RUN] Would apply splits",
 				"order_id", order.GetID(),
-				"split_count", len(splits))
+				"split_count", len(splitRes.Splits))
 		}
 	}
 

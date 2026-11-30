@@ -11,6 +11,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -131,12 +132,14 @@ type walmartTestMonarch struct {
 	updateSplitsCaled bool
 	updateCount       int
 	updateSplitsCount int
+	lastUpdateParams  *monarch.UpdateTransactionParams
 	err               error
 }
 
 func (m *walmartTestMonarch) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
 	m.updateCalled = true
 	m.updateCount++
+	m.lastUpdateParams = params
 	return m.err
 }
 
@@ -930,4 +933,126 @@ func TestWalmartHandler_ProcessOrder_ReturnsMatchedTransaction(t *testing.T) {
 	require.NotNil(t, result.Transaction, "ProcessResult should include the matched transaction")
 	assert.Equal(t, "txn-matched", result.Transaction.ID, "Transaction ID should match")
 	assert.Equal(t, -50.00, result.Transaction.Amount, "Transaction amount should match")
+}
+
+type walmartStubCategorizer struct {
+	calls int
+}
+
+func (c *walmartStubCategorizer) CategorizeItems(
+	_ context.Context,
+	items []categorizer.Item,
+	_ []categorizer.Category,
+) (*categorizer.CategorizationResult, error) {
+	c.calls++
+	res := &categorizer.CategorizationResult{
+		Categorizations: make([]categorizer.ItemCategorization, len(items)),
+	}
+	for i, item := range items {
+		if item.Name == "LEGO Set" {
+			res.Categorizations[i] = categorizer.ItemCategorization{
+				ItemName:     item.Name,
+				CategoryID:   "cat_toys",
+				CategoryName: "Toys",
+				Confidence:   0.95,
+			}
+		} else {
+			res.Categorizations[i] = categorizer.ItemCategorization{
+				ItemName:     item.Name,
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Confidence:   0.95,
+			}
+		}
+	}
+	return res, nil
+}
+
+func TestWalmartHandler_RefundOrderView_DoesNotCollideWithParentSplitterCache(t *testing.T) {
+	stubCat := &walmartStubCategorizer{}
+	realSplitter := splitter.NewSplitter(stubCat)
+	monarchClient := &walmartTestMonarch{}
+	handler := NewWalmartHandler(
+		matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}),
+		nil,
+		realSplitter,
+		monarchClient,
+		slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError})),
+	)
+
+	orderDate := time.Now()
+	order := &walmartTestOrder{
+		id:            "ORDER-WITH-INLINE-REFUND",
+		date:          orderDate,
+		total:         30.00,
+		subtotal:      30.00,
+		tax:           0,
+		items:         []providers.OrderItem{&walmartTestItem{name: "Milk", price: 10.00, quantity: 1}, &walmartTestItem{name: "LEGO Set", price: 20.00, quantity: 1}},
+		charges:       []float64{30.00},
+		refundCharges: []float64{-20.00},
+		refundItems:   []providers.OrderItem{&walmartTestItem{name: "LEGO Set", price: 20.00, quantity: 1}},
+	}
+
+	txns := []*monarch.Transaction{
+		{ID: "txn-purchase", Amount: -30.00, Date: walmartToMonarchDate(orderDate)},
+		{ID: "txn-refund", Amount: 20.00, Date: walmartToMonarchDate(orderDate)},
+	}
+	cats := []categorizer.Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_toys", Name: "Toys"},
+	}
+
+	result, err := handler.ProcessOrder(
+		context.Background(),
+		order,
+		txns,
+		make(map[string]bool),
+		cats,
+		nil,
+		false,
+	)
+	require.NoError(t, err)
+	assert.True(t, result.Processed)
+	// Purchase has 2 categories -> splits; inline refund has only LEGO Set -> single category update!
+	assert.Len(t, result.Splits, 2)
+	require.Len(t, result.Refunds, 1)
+	assert.Nil(t, result.Refunds[0].Splits, "single-item LEGO refund must not reuse parent's 2-category split cache")
+	assert.Equal(t, 2, stubCat.calls, "refund must be categorized independently from parent purchase")
+	assert.True(t, monarchClient.updateCalled, "single-category refund should update transaction category")
+	assert.Equal(t, "cat_toys", *monarchClient.lastUpdateParams.CategoryID)
+}
+
+func TestWalmartHandler_SingleCategoryPopulatesAuditFields(t *testing.T) {
+	testSplitter := &walmartTestSplitter{categoryID: "cat_groc", notes: "Groceries:\n- Milk $10.00"}
+	monarchClient := &walmartTestMonarch{}
+	handler := createTestWalmartHandler(t, testSplitter, nil, monarchClient)
+
+	orderDate := time.Now()
+	order := &walmartTestOrder{
+		id:       "ORDER-SINGLE-AUDIT",
+		date:     orderDate,
+		total:    10.00,
+		subtotal: 10.00,
+		items:    []providers.OrderItem{&walmartTestItem{name: "Milk", price: 10.00, quantity: 1}},
+		charges:  []float64{10.00},
+	}
+
+	txns := []*monarch.Transaction{
+		{ID: "txn-single", Amount: -10.00, Date: walmartToMonarchDate(orderDate)},
+	}
+
+	result, err := handler.ProcessOrder(
+		context.Background(),
+		order,
+		txns,
+		make(map[string]bool),
+		nil,
+		nil,
+		true,
+	)
+	require.NoError(t, err)
+	assert.True(t, result.Processed)
+	assert.Equal(t, "cat_groc", result.CategoryID)
+	assert.Equal(t, "Groceries", result.CategoryName)
+	assert.Equal(t, "Groceries:\n- Milk $10.00", result.MonarchNotes)
 }

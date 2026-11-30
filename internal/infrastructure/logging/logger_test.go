@@ -90,3 +90,196 @@ type errorWriter struct{}
 func (errorWriter) Write(_ []byte) (int, error) {
 	return 0, io.ErrClosedPipe
 }
+
+func TestNewLoggerHonorsJSONFormat(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "json.log")
+	logger := NewLogger(config.LoggingConfig{
+		Level:    "info",
+		Format:   "json",
+		FilePath: logPath,
+	})
+	t.Cleanup(CloseLogFile)
+
+	logger.Info("json check", "order_id", "123")
+
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	line := string(bytes.TrimSpace(data))
+	assert.True(t, len(line) > 0 && line[0] == '{', "expected JSON log line, got %q", line)
+	assert.Contains(t, line, `"msg":"json check"`)
+	assert.Contains(t, line, `"order_id":"123"`)
+}
+
+func TestMavenHandlerEscapesMultilineValues(t *testing.T) {
+	var buf bytes.Buffer
+	handler := NewMavenHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+	handler.useColors = false
+
+	record := slog.NewRecord(time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC), slog.LevelDebug, "GraphQL request", 0)
+	record.AddAttrs(slog.String("query", "query GetTxns {\n\tid\n\tamount\n}"))
+
+	require.NoError(t, handler.Handle(context.Background(), record))
+	lines := bytes.Split(bytes.TrimSuffix(buf.Bytes(), []byte("\n")), []byte("\n"))
+	assert.Len(t, lines, 1, "multiline attr must not break single-line Maven log format: %q", buf.String())
+	assert.Contains(t, buf.String(), `\n`)
+}
+
+func TestMavenHandlerHonorsNO_COLOR(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	assert.False(t, shouldUseColors(os.Stderr))
+}
+
+func TestTeeHandlerIndependentConsoleAndFileLevelsAndNoANSIInFile(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "sync.log")
+	var consoleBuf bytes.Buffer
+
+	logger := NewLoggerWithOptions(Options{
+		ConsoleWriter: &consoleBuf,
+		ConsoleLevel:  slog.LevelWarn,
+		ConsoleFormat: "maven",
+		FilePath:      logPath,
+		FileLevel:     slog.LevelInfo,
+		FileFormat:    "maven",
+	})
+	t.Cleanup(CloseLogFile)
+
+	scoped := WithSystem(logger, "costco")
+	scoped.Debug("debug noise")
+	scoped.Info("token refreshed")
+	scoped.Warn("orphaned discount", "amount", -2)
+
+	// Console at WARN receives only Warn, not Info/Debug.
+	assert.NotContains(t, consoleBuf.String(), "debug noise")
+	assert.NotContains(t, consoleBuf.String(), "token refreshed")
+	assert.Contains(t, consoleBuf.String(), "[WARN] [costco]")
+	assert.Contains(t, consoleBuf.String(), "orphaned discount")
+
+	// File at INFO receives Info and Warn, with zero ANSI escape sequences.
+	fileBytes, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	fileContent := string(fileBytes)
+	assert.NotContains(t, fileContent, "debug noise")
+	assert.Contains(t, fileContent, "[INFO] [costco]")
+	assert.Contains(t, fileContent, "token refreshed")
+	assert.Contains(t, fileContent, "[WARN] [costco]")
+	assert.NotContains(t, fileContent, "\033[")
+}
+
+func TestSharedLogFileReusedAndClosedCleanly(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "shared.log")
+	var buf1, buf2 bytes.Buffer
+
+	l1 := NewLoggerWithOptions(Options{
+		ConsoleWriter: &buf1,
+		ConsoleLevel:  slog.LevelInfo,
+		FilePath:      logPath,
+		FileLevel:     slog.LevelInfo,
+	})
+	l2 := NewLoggerWithOptions(Options{
+		ConsoleWriter: &buf2,
+		ConsoleLevel:  slog.LevelInfo,
+		FilePath:      logPath,
+		FileLevel:     slog.LevelInfo,
+	})
+
+	logFilesMu.Lock()
+	openCount := len(logFiles)
+	logFilesMu.Unlock()
+	assert.Equal(t, 1, openCount, "same log file path should share one file sink")
+
+	WithSystem(l1, "costco").Info("line one")
+	WithSystem(l2, "sync").Info("line two")
+
+	CloseLogFile()
+
+	logFilesMu.Lock()
+	openCount = len(logFiles)
+	logFilesMu.Unlock()
+	assert.Equal(t, 0, openCount)
+
+	data, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "[costco]")
+	assert.Contains(t, string(data), "line one")
+	assert.Contains(t, string(data), "[sync]")
+	assert.Contains(t, string(data), "line two")
+}
+
+func TestCLIAndServeOptions(t *testing.T) {
+	t.Setenv("LOG_LEVEL", "")
+	t.Setenv("LOG_FORMAT", "")
+
+	cfg := config.LoggingConfig{Level: "info", Format: "json", FilePath: "itemize.log"}
+
+	cliDefault := CLIOptions(cfg, false)
+	assert.Equal(t, slog.LevelWarn, cliDefault.ConsoleLevel)
+	assert.Equal(t, slog.LevelInfo, cliDefault.FileLevel)
+	assert.Equal(t, "maven", cliDefault.ConsoleFormat)
+	assert.Equal(t, "json", cliDefault.FileFormat)
+
+	cliVerbose := CLIOptions(cfg, true)
+	assert.Equal(t, slog.LevelDebug, cliVerbose.ConsoleLevel)
+	assert.Equal(t, slog.LevelDebug, cliVerbose.FileLevel)
+
+	t.Setenv("LOG_LEVEL", "error")
+	t.Setenv("LOG_FORMAT", "json")
+	cliEnv := CLIOptions(cfg, false)
+	assert.Equal(t, slog.LevelError, cliEnv.ConsoleLevel)
+	assert.Equal(t, slog.LevelError, cliEnv.FileLevel)
+	assert.Equal(t, "json", cliEnv.ConsoleFormat)
+
+	serveDefault := ServeOptions(cfg, false)
+	assert.Equal(t, slog.LevelInfo, serveDefault.ConsoleLevel)
+	assert.Equal(t, "json", serveDefault.ConsoleFormat)
+
+	serveVerbose := ServeOptions(cfg, true)
+	assert.Equal(t, slog.LevelDebug, serveVerbose.ConsoleLevel)
+}
+
+func TestPromoteMessageToWarn(t *testing.T) {
+	var buf bytes.Buffer
+	base := NewLoggerWithOptions(Options{
+		ConsoleWriter: &buf,
+		ConsoleLevel:  slog.LevelWarn,
+		ConsoleFormat: "maven",
+	})
+	promoted := PromoteMessageToWarn(WithSystem(base, "target"), "waiting for the Target login to expire")
+
+	promoted.Info("fetched order history")
+	promoted.Info("waiting for the Target login to expire before renewing it", "expires", "2026-11-30T12:00:00Z")
+	promoted.With("account", "primary").WithGroup("auth").Info("waiting for the Target login to expire again")
+	promoted.Warn("rate limited")
+
+	output := buf.String()
+	assert.NotContains(t, output, "fetched order history")
+	assert.Contains(t, output, "[WARN] [target]")
+	assert.Contains(t, output, "waiting for the Target login to expire before renewing it")
+	assert.Contains(t, output, "waiting for the Target login to expire again")
+	assert.Contains(t, output, "rate limited")
+}
+
+func TestParseLevelAndWithGroupAndWithSystem(t *testing.T) {
+	assert.Equal(t, slog.LevelDebug, ParseLevel("DEBUG", slog.LevelInfo))
+	assert.Equal(t, slog.LevelInfo, ParseLevel("info", slog.LevelWarn))
+	assert.Equal(t, slog.LevelWarn, ParseLevel("warning", slog.LevelInfo))
+	assert.Equal(t, slog.LevelError, ParseLevel("error", slog.LevelInfo))
+	assert.Equal(t, slog.LevelWarn, ParseLevel("unknown", slog.LevelWarn))
+
+	var buf bytes.Buffer
+	logPath := filepath.Join(t.TempDir(), "tee-group.log")
+	defer CloseLogFile()
+	base := NewLoggerWithOptions(Options{
+		ConsoleWriter: &buf,
+		ConsoleLevel:  slog.LevelInfo,
+		FilePath:      logPath,
+		FileLevel:     slog.LevelInfo,
+	})
+	grouped := base.WithGroup("http")
+	grouped.Info("ok")
+	assert.Contains(t, buf.String(), "ok")
+
+	assert.NotNil(t, NewLoggerWithSystem(config.LoggingConfig{Level: "warn"}, "legacy"))
+	assert.NotNil(t, WithSystem(nil, "test"))
+	assert.Equal(t, base, WithSystem(base, ""))
+	assert.Nil(t, PromoteMessageToWarn(nil, "x"))
+}

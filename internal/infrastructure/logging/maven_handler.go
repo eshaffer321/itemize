@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -34,14 +35,15 @@ type MavenHandler struct {
 	attrs          []slog.Attr
 }
 
-// NewMavenHandler creates a new Maven-style handler
+// NewMavenHandler creates a new Maven-style handler. Colors are enabled only
+// when w is a terminal and NO_COLOR is unset.
 func NewMavenHandler(w io.Writer, opts *slog.HandlerOptions) *MavenHandler {
 	h := &MavenHandler{
 		w:              w,
 		level:          slog.LevelInfo,
 		mu:             &sync.Mutex{},
 		showTimestamps: true,
-		useColors:      isTerminal(os.Stdout),
+		useColors:      shouldUseColors(w),
 	}
 
 	if opts != nil {
@@ -51,6 +53,22 @@ func NewMavenHandler(w io.Writer, opts *slog.HandlerOptions) *MavenHandler {
 	}
 
 	return h
+}
+
+// NewPlainMavenHandler creates a Maven-style handler with ANSI colors disabled
+// (suitable for log files and non-TTY sinks).
+func NewPlainMavenHandler(w io.Writer, opts *slog.HandlerOptions) *MavenHandler {
+	h := NewMavenHandler(w, opts)
+	h.useColors = false
+	return h
+}
+
+// shouldUseColors reports whether ANSI colors should be emitted for w.
+func shouldUseColors(w io.Writer) bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	return isTerminal(w)
 }
 
 // isTerminal checks if the writer is a terminal (for color output)
@@ -136,12 +154,19 @@ func (h *MavenHandler) Handle(_ context.Context, r slog.Record) error {
 	return err
 }
 
-// appendAttr appends a key=value pair to the buffer
+// appendAttr appends a key=value pair to the buffer, escaping multiline values
+// so single-line Maven records stay intact.
 func (h *MavenHandler) appendAttr(buf *strings.Builder, a slog.Attr) {
+	a.Value = a.Value.Resolve()
 	buf.WriteString(" ")
 	buf.WriteString(a.Key)
 	buf.WriteString("=")
-	fmt.Fprint(buf, a.Value.Any())
+	rendered := fmt.Sprint(a.Value.Any())
+	if strings.ContainsAny(rendered, "\n\r\t") {
+		buf.WriteString(strconv.Quote(rendered))
+		return
+	}
+	buf.WriteString(rendered)
 }
 
 // WithAttrs returns a new handler with the given attributes added

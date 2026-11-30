@@ -89,16 +89,34 @@ func (o *Orchestrator) processAmazonReturns(
 			result.Errors = append(result.Errors, wrapped)
 			o.logger.Error("Amazon refund processing failed", "order_id", record.OrderID, "rma_id", record.RMAID, "error", err)
 			o.recordError(refund, err.Error(), nil)
+			o.recordOrderReport(result, opts, OrderReport{
+				OrderID:    record.OrderID,
+				OrderDate:  refund.GetDate(),
+				OrderTotal: record.BankRefundAmount(),
+				Outcome:    OutcomeError,
+				Reason:     err.Error(),
+			})
 			continue
 		}
 		if processed.Skipped {
 			result.RefundSkippedCount++
 			o.logger.Warn("Amazon refund left untouched", "order_id", record.OrderID, "rma_id", record.RMAID, "reason", processed.SkipReason)
+			o.recordOrderReport(result, opts, OrderReport{
+				OrderID:    record.OrderID,
+				OrderDate:  refund.GetDate(),
+				OrderTotal: record.BankRefundAmount(),
+				Outcome:    OutcomeSkipped,
+				Reason:     "refund left untouched: " + processed.SkipReason,
+			})
 			continue
 		}
 		if processed.Processed {
 			result.RefundProcessedCount++
 			o.recordSuccessWithResult(refund, processed.Transaction, processed.Splits, 1, opts.DryRun, processed, nil)
+			refundReport := buildOrderReportFromHandlerResult(refund, processed, nil, categoryNameLookup(monarchCategories))
+			refundReport.OrderID = record.OrderID
+			refundReport.Outcome = OutcomeRefund
+			o.recordOrderReport(result, opts, refundReport)
 		}
 	}
 }
@@ -125,11 +143,23 @@ func (o *Orchestrator) processAmazonRefundGroup(
 		wrapped := fmt.Errorf("amazon refund group %s: %w", groupKey, err)
 		result.Errors = append(result.Errors, wrapped)
 		o.logger.Error("Amazon refund group processing failed", "group", groupKey, "error", err)
+		o.recordOrderReport(result, opts, OrderReport{
+			OrderID:   groupKey,
+			Outcome:   OutcomeError,
+			GroupSize: len(records),
+			Reason:    err.Error(),
+		})
 		return
 	}
 	if skipReason != "" {
 		result.RefundSkippedCount += len(records)
 		o.logger.Warn("Amazon refund group left untouched", "group", groupKey, "refund_count", len(records), "reason", skipReason)
+		o.recordOrderReport(result, opts, OrderReport{
+			OrderID:   groupKey,
+			Outcome:   OutcomeSkipped,
+			GroupSize: len(records),
+			Reason:    "refund group left untouched: " + skipReason,
+		})
 		return
 	}
 	if len(processed) != len(records) {
@@ -137,6 +167,9 @@ func (o *Orchestrator) processAmazonRefundGroup(
 		result.Errors = append(result.Errors, fmt.Errorf("amazon refund group %s returned %d results for %d records", groupKey, len(processed), len(records)))
 		return
 	}
+	groupItems := make([]string, 0, len(records))
+	var groupSplits []SplitReport
+	catNames := categoryNameLookup(monarchCategories)
 	for i, refund := range refunds {
 		// Record each authoritative return as complete for deduplication, but do
 		// not persist an individual Monarch transaction association: Amazon and
@@ -145,6 +178,39 @@ func (o *Orchestrator) processAmazonRefundGroup(
 		auditResult := *processed[i]
 		auditResult.Transaction = nil
 		o.recordSuccessWithResult(refund, nil, processed[i].Splits, 1, opts.DryRun, &auditResult, nil)
+		if len(records[i].Items) > 0 {
+			groupItems = append(groupItems, records[i].Items[0].Name)
+		}
+		for _, c := range processed[i].Categorizations {
+			tallyReportSources(OrderReport{Splits: []SplitReport{{Items: []ItemReport{{Source: c.Source, Confidence: c.Confidence}}}}}, &result.Sources)
+		}
+	}
+	if len(processed) > 0 {
+		bankAmount := records[0].BankRefundAmount()
+		groupSplits = []SplitReport{{
+			CategoryID:   processed[0].CategoryID,
+			CategoryName: resolveCategoryName(processed[0].CategoryID, processed[0].CategoryName, processed[0].MonarchNotes, catNames),
+			Amount:       bankAmount,
+		}}
+		var issued time.Time
+		if records[0].RefundIssuedAt != nil {
+			issued = *records[0].RefundIssuedAt
+		}
+		groupReport := OrderReport{
+			OrderID:                 groupKey,
+			OrderDate:               issued,
+			OrderTotal:              bankAmount,
+			Outcome:                 OutcomeRefundGroup,
+			TransactionAmount:       bankAmount,
+			MatchedTransactionCount: len(processed),
+			Splits:                  groupSplits,
+			GroupSize:               len(records),
+			GroupItems:              groupItems,
+		}
+		result.OrderReports = append(result.OrderReports, groupReport)
+		if opts.OrderCallback != nil {
+			opts.OrderCallback(groupReport)
+		}
 	}
 	result.RefundProcessedCount += len(processed)
 }

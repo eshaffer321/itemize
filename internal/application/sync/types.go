@@ -35,18 +35,25 @@ type Options struct {
 	MaxOrders        int
 	Force            bool
 	Verbose          bool
-	OrderID          string           // If set, only process this specific order (for testing)
-	ProgressCallback ProgressCallback // Optional callback for progress updates
+	OrderID          string             // If set, only process this specific order (for testing)
+	ProgressCallback ProgressCallback   // Optional callback for progress updates
+	FetchCallback    func(FetchSummary) // Optional callback fired once orders & Monarch data are loaded
+	OrderCallback    func(OrderReport)  // Optional callback fired as each order/refund finishes
 }
 
 // Result holds sync results
 type Result struct {
 	ProcessedCount       int
-	SkippedCount         int
+	SkippedCount         int // Includes PendingCount for backwards compatibility with storage/API/telemetry
+	PendingCount         int
 	RefundProcessedCount int
 	RefundSkippedCount   int
 	ErrorCount           int
 	Errors               []error
+	NonOrderErrors       []error
+	FetchSummary         FetchSummary
+	Sources              SourceCounts
+	OrderReports         []OrderReport
 }
 
 // Orchestrator runs the sync process
@@ -181,6 +188,10 @@ func (a *splitterAdapter) CreateSplits(ctx context.Context, order providers.Orde
 
 func (a *splitterAdapter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
 	return a.splitter.GetSingleCategoryInfo(ctx, order, categories)
+}
+
+func (a *splitterAdapter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
+	return a.splitter.SplitOrder(ctx, order, transaction, catCategories, monarchCategories)
 }
 
 // monarchAdapter wraps monarch.Client to implement handlers.MonarchClient

@@ -2,13 +2,55 @@ package cli
 
 import (
 	"fmt"
+	"io"
+	"math"
+	"os"
 	"strings"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
-// PrintHeader prints the application header
+const (
+	ansiReset  = "\033[0m"
+	ansiBold   = "\033[1m"
+	ansiDim    = "\033[90m"
+	ansiRed    = "\033[31m"
+	ansiGreen  = "\033[32m"
+	ansiYellow = "\033[33m"
+	ansiCyan   = "\033[36m"
+
+	liveMaxItemsPerSplit = 5
+)
+
+type outputStyler struct {
+	color bool
+}
+
+func newOutputStyler(w io.Writer) outputStyler {
+	if os.Getenv("NO_COLOR") != "" {
+		return outputStyler{color: false}
+	}
+	f, ok := w.(*os.File)
+	if !ok {
+		return outputStyler{color: false}
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return outputStyler{color: false}
+	}
+	return outputStyler{color: info.Mode()&os.ModeCharDevice != 0}
+}
+
+func (s outputStyler) wrap(code, text string) string {
+	if !s.color || text == "" {
+		return text
+	}
+	return code + text + ansiReset
+}
+
+// PrintHeader prints the application header to stdout.
 func PrintHeader(providerName string, dryRun bool) {
 	mode := "PRODUCTION"
 	if dryRun {
@@ -18,7 +60,7 @@ func PrintHeader(providerName string, dryRun bool) {
 }
 
 // PrintConfiguration prints sync configuration. account is the resolved
-// Amazon cookie account name; pass "" for providers without multi-account support.
+// provider account name; pass "" for providers without multi-account support.
 func PrintConfiguration(providerName string, lookbackDays, maxOrders int, force bool, account string) {
 	fmt.Printf("Provider: %s | Lookback: %d days", providerName, lookbackDays)
 	if account != "" {
@@ -33,36 +75,340 @@ func PrintConfiguration(providerName string, lookbackDays, maxOrders int, force 
 	fmt.Println()
 }
 
-// PrintSyncSummary prints the sync result summary
+// FprintStartupBanner prints a compact one-line banner immediately before
+// external fetches start so slow provider scrapes never look hung.
+func FprintStartupBanner(
+	w io.Writer,
+	providerName string,
+	dryRun bool,
+	lookbackDays, maxOrders int,
+	force, noCache bool,
+	account, orderID string,
+) {
+	st := newOutputStyler(w)
+	mode := "LIVE"
+	modeColor := ansiGreen
+	if dryRun {
+		mode = "DRY-RUN"
+		modeColor = ansiCyan
+	}
+
+	parts := []string{
+		fmt.Sprintf("itemize: %s (%s)", st.wrap(ansiBold, providerName), st.wrap(modeColor, mode)),
+	}
+	if account != "" {
+		parts = append(parts, fmt.Sprintf("account=%s", account))
+	}
+	if orderID != "" {
+		parts = append(parts, fmt.Sprintf("order=%s", orderID))
+	} else {
+		parts = append(parts, fmt.Sprintf("%dd lookback", lookbackDays))
+	}
+	if maxOrders > 0 {
+		parts = append(parts, fmt.Sprintf("max=%d", maxOrders))
+	}
+	if force {
+		parts = append(parts, "force")
+	}
+	if noCache {
+		parts = append(parts, "no-cache")
+	}
+	_, _ = fmt.Fprintln(w, strings.Join(parts, " · "))
+}
+
+// FprintFetchSummary prints a concise post-fetch line once orders, Monarch
+// transactions, and filtered categories are loaded.
+func FprintFetchSummary(w io.Writer, summary sync.FetchSummary) {
+	st := newOutputStyler(w)
+	line := fmt.Sprintf("Fetched %d %s · %d/%d Monarch categories eligible",
+		summary.OrdersFetched,
+		pluralize(summary.OrdersFetched, "order", "orders"),
+		summary.EligibleCategories,
+		summary.TotalCategories,
+	)
+	_, _ = fmt.Fprintln(w, st.wrap(ansiDim, line))
+}
+
+// RenderOrderReport prints a readable, aligned per-order breakdown to w.
+// Already-processed skips stay silent unless verbose is true.
+func RenderOrderReport(w io.Writer, report sync.OrderReport, dryRun, verbose bool) {
+	if report.Outcome == sync.OutcomeSkippedProcessed && !verbose {
+		return
+	}
+
+	st := newOutputStyler(w)
+	dateStr := ""
+	if !report.OrderDate.IsZero() {
+		dateStr = report.OrderDate.Format("2006-01-02")
+	}
+
+	switch report.Outcome {
+	case sync.OutcomeSkippedProcessed:
+		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiDim, formatCompactOrderLine(dateStr, report.OrderID, report.OrderTotal, "skipped (already processed)")))
+		return
+	case sync.OutcomePending:
+		msg := "pending"
+		if report.Reason != "" && report.Reason != "payment pending" {
+			msg = "pending: " + report.Reason
+		}
+		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiDim, formatCompactOrderLine(dateStr, report.OrderID, report.OrderTotal, msg)))
+		return
+	case sync.OutcomeSkipped:
+		msg := "skipped"
+		if report.Reason != "" {
+			msg = "skipped: " + report.Reason
+		}
+		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiYellow, formatCompactOrderLine(dateStr, report.OrderID, report.OrderTotal, msg)))
+		return
+	case sync.OutcomeError:
+		msg := "error"
+		if report.Reason != "" {
+			msg = "error: " + report.Reason
+		}
+		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiRed, formatCompactOrderLine(dateStr, report.OrderID, report.OrderTotal, msg)))
+		return
+	case sync.OutcomeRefundGroup:
+		catName := "(uncategorized)"
+		if len(report.Splits) > 0 {
+			catName = report.Splits[0].CategoryName
+		}
+		prefix := "Refund group"
+		if dateStr != "" {
+			prefix = dateStr + " · " + prefix
+		}
+		_, _ = fmt.Fprintf(w, "\n%s (%d × %s) → %s\n",
+			st.wrap(ansiBold, prefix),
+			report.GroupSize,
+			formatSignedAmount(math.Abs(report.TransactionAmount)),
+			st.wrap(ansiCyan, catName),
+		)
+		for _, name := range report.GroupItems {
+			_, _ = fmt.Fprintf(w, "  - %s\n", name)
+		}
+		return
+	}
+
+	// Processed, Reconciled, or Refund order block.
+	action := formatOrderMatchAction(report)
+	headerPrefix := fmt.Sprintf("Order %s", report.OrderID)
+	if dateStr != "" {
+		headerPrefix = dateStr + " · " + headerPrefix
+	}
+	_, _ = fmt.Fprintf(w, "\n%s (%s) %s\n",
+		st.wrap(ansiBold, headerPrefix),
+		formatOrderTotal(report.OrderTotal),
+		st.wrap(ansiCyan, action),
+	)
+
+	if len(report.Splits) == 0 && report.Reason != "" {
+		_, _ = fmt.Fprintf(w, "  %s\n", st.wrap(ansiDim, report.Reason))
+	} else {
+		renderSplits(w, st, report.Splits, dryRun || verbose)
+	}
+
+	for _, refund := range report.Refunds {
+		_, _ = fmt.Fprintf(w, "  %s\n", st.wrap(ansiCyan, fmt.Sprintf("Inline refund → %s", formatSignedAmount(refund.TransactionAmount))))
+		renderSplits(w, st, refund.Splits, dryRun || verbose)
+	}
+}
+
+func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showAllItems bool) {
+	catWidth := 24
+	for _, s := range splits {
+		if len(s.CategoryName) > catWidth {
+			catWidth = len(s.CategoryName)
+		}
+	}
+
+	for _, s := range splits {
+		meta := formatSplitMeta(s.Items)
+		amt := formatSignedAmount(s.Amount)
+		if meta != "" {
+			_, _ = fmt.Fprintf(w, "  %-*s  %10s  %s\n", catWidth, s.CategoryName, amt, st.wrap(ansiDim, meta))
+		} else {
+			_, _ = fmt.Fprintf(w, "  %-*s  %10s\n", catWidth, s.CategoryName, amt)
+		}
+
+		limit := len(s.Items)
+		if !showAllItems && limit > liveMaxItemsPerSplit {
+			limit = liveMaxItemsPerSplit
+		}
+		for i := 0; i < limit; i++ {
+			item := s.Items[i]
+			line := formatItemLine(item, st)
+			_, _ = fmt.Fprintf(w, "    %s\n", line)
+		}
+		if len(s.Items) > limit {
+			_, _ = fmt.Fprintf(w, "    %s\n", st.wrap(ansiDim, fmt.Sprintf("... (+%d more)", len(s.Items)-limit)))
+		}
+	}
+}
+
+func formatItemLine(item sync.ItemReport, st outputStyler) string {
+	qty := ""
+	if item.Quantity > 1 {
+		qty = fmt.Sprintf(" (x%d)", item.Quantity)
+	}
+	base := fmt.Sprintf("- %s%s $%.2f", item.Name, qty, item.Price)
+
+	if item.Source == "" {
+		return base
+	}
+	if item.Source == categorizer.SourceLLM && item.Confidence < sync.LowConfidenceThreshold {
+		badge := fmt.Sprintf("[%s, ?%.2f]", item.Source, item.Confidence)
+		return base + " " + st.wrap(ansiYellow, badge)
+	}
+	return base + " " + st.wrap(ansiDim, fmt.Sprintf("[%s]", item.Source))
+}
+
+func formatSplitMeta(items []sync.ItemReport) string {
+	if len(items) == 0 {
+		return ""
+	}
+	var rules, cache, llm int
+	for _, item := range items {
+		switch item.Source {
+		case categorizer.SourceRule:
+			rules++
+		case categorizer.SourceCache:
+			cache++
+		case categorizer.SourceLLM:
+			llm++
+		}
+	}
+	countLabel := fmt.Sprintf("%d %s", len(items), pluralize(len(items), "item", "items"))
+	var sources []string
+	if llm > 0 {
+		sources = append(sources, fmt.Sprintf("%d llm", llm))
+	}
+	if cache > 0 {
+		sources = append(sources, fmt.Sprintf("%d cache", cache))
+	}
+	if rules > 0 {
+		sources = append(sources, fmt.Sprintf("%d %s", rules, pluralize(rules, "rule", "rules")))
+	}
+	if len(sources) == 0 {
+		return "(" + countLabel + ")"
+	}
+	return fmt.Sprintf("(%s: %s)", countLabel, strings.Join(sources, ", "))
+}
+
+func formatOrderMatchAction(report sync.OrderReport) string {
+	amt := formatSignedAmount(report.TransactionAmount)
+	switch report.Outcome {
+	case sync.OutcomeReconciled:
+		if report.MatchedTransactionCount > 1 {
+			return fmt.Sprintf("→ reconciled %d txns (%s)", report.MatchedTransactionCount, amt)
+		}
+		return fmt.Sprintf("→ reconciled %s", amt)
+	case sync.OutcomeRefund:
+		return fmt.Sprintf("→ refund %s", amt)
+	default:
+		if report.MatchedTransactionCount > 1 {
+			return fmt.Sprintf("→ consolidated %d txns (%s)", report.MatchedTransactionCount, amt)
+		}
+		return fmt.Sprintf("→ matched %s", amt)
+	}
+}
+
+func formatCompactOrderLine(dateStr, orderID string, total float64, status string) string {
+	prefix := fmt.Sprintf("Order %s", orderID)
+	if dateStr != "" {
+		prefix = dateStr + " · " + prefix
+	}
+	if total != 0 {
+		return fmt.Sprintf("%s (%s) · %s", prefix, formatOrderTotal(total), status)
+	}
+	return fmt.Sprintf("%s · %s", prefix, status)
+}
+
+func formatOrderTotal(amount float64) string {
+	if amount < 0 {
+		return fmt.Sprintf("-$%.2f", -amount)
+	}
+	return fmt.Sprintf("$%.2f", amount)
+}
+
+func formatSignedAmount(amount float64) string {
+	if amount < 0 {
+		return fmt.Sprintf("-$%.2f", -amount)
+	}
+	return fmt.Sprintf("+$%.2f", amount)
+}
+
+func pluralize(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
+}
+
+// PrintSyncSummary prints the sync result summary to stdout.
 func PrintSyncSummary(result *sync.Result, store storage.Repository, dryRun bool) {
-	fmt.Println(strings.Repeat("-", 60))
-	fmt.Printf("Summary: Processed=%d Skipped=%d Errors=%d\n",
-		result.ProcessedCount,
-		result.SkippedCount,
-		result.ErrorCount)
+	FprintSyncSummary(os.Stdout, result, store, dryRun, false)
+}
+
+// FprintSyncSummary prints the sync result summary to w. When inlineOrderReports
+// is true, per-order errors already rendered via RenderOrderReport are not repeated
+// in the Errors section (non-order errors like return-ledger failures still print).
+func FprintSyncSummary(w io.Writer, result *sync.Result, store storage.Repository, dryRun, inlineOrderReports bool) {
+	st := newOutputStyler(w)
+	_, _ = fmt.Fprintln(w)
+	_, _ = fmt.Fprintln(w, st.wrap(ansiDim, strings.Repeat("-", 60)))
+
+	nonPendingSkipped := result.SkippedCount - result.PendingCount
+	if nonPendingSkipped < 0 {
+		nonPendingSkipped = 0
+	}
+	if result.PendingCount > 0 {
+		_, _ = fmt.Fprintf(w, "Summary: Processed=%d Skipped=%d Pending=%d Errors=%d\n",
+			result.ProcessedCount,
+			nonPendingSkipped,
+			result.PendingCount,
+			result.ErrorCount)
+	} else {
+		_, _ = fmt.Fprintf(w, "Summary: Processed=%d Skipped=%d Errors=%d\n",
+			result.ProcessedCount,
+			result.SkippedCount,
+			result.ErrorCount)
+	}
+
+	totalCategorized := result.Sources.LLM + result.Sources.Cache + result.Sources.Rules
+	if totalCategorized > 0 {
+		line := fmt.Sprintf("Categorization: %d llm · %d cache · %d %s",
+			result.Sources.LLM,
+			result.Sources.Cache,
+			result.Sources.Rules,
+			pluralize(result.Sources.Rules, "rule", "rules"),
+		)
+		if result.Sources.LowConfidence > 0 {
+			line += " " + st.wrap(ansiYellow, fmt.Sprintf("(%d low-confidence <%.2f)", result.Sources.LowConfidence, sync.LowConfidenceThreshold))
+		}
+		_, _ = fmt.Fprintln(w, line)
+	}
+
 	if result.RefundProcessedCount > 0 || result.RefundSkippedCount > 0 {
-		fmt.Printf("Amazon refunds: Categorized=%d Left untouched=%d\n",
+		_, _ = fmt.Fprintf(w, "Amazon refunds: Categorized=%d Left untouched=%d\n",
 			result.RefundProcessedCount,
 			result.RefundSkippedCount)
 	}
 
-	// Print errors if any
-	if len(result.Errors) > 0 {
-		fmt.Println("\nErrors:")
-		for _, err := range result.Errors {
-			fmt.Printf("  - %v\n", err)
+	errorsToPrint := result.Errors
+	if inlineOrderReports {
+		errorsToPrint = result.NonOrderErrors
+	}
+	if len(errorsToPrint) > 0 {
+		_, _ = fmt.Fprintln(w, "\nErrors:")
+		for _, err := range errorsToPrint {
+			_, _ = fmt.Fprintf(w, "  - %v\n", err)
 		}
 	}
 
-	// Get stats from database
 	if store != nil {
 		stats, _ := store.GetStats()
 		if stats != nil && stats.TotalProcessed > 0 {
-			successRate := 0.0
-			if stats.TotalProcessed > 0 {
-				successRate = float64(stats.SuccessCount) / float64(stats.TotalProcessed) * 100
-			}
-			fmt.Printf("\nAll-Time Stats: Orders=%d Splits=%d Amount=$%.2f Success=%.1f%%\n",
+			successRate := float64(stats.SuccessCount) / float64(stats.TotalProcessed) * 100
+			_, _ = fmt.Fprintf(w, "\nAll-Time Stats: Orders=%d Splits=%d Amount=$%.2f Success=%.1f%%\n",
 				stats.TotalProcessed,
 				stats.TotalSplits,
 				stats.TotalAmount,
@@ -72,13 +418,11 @@ func PrintSyncSummary(result *sync.Result, store storage.Repository, dryRun bool
 
 	if !dryRun {
 		if result.ErrorCount > 0 {
-			suffix := "errors"
-			if result.ErrorCount == 1 {
-				suffix = "error"
-			}
-			fmt.Printf("\nSync completed with %d %s.\n", result.ErrorCount, suffix)
+			_, _ = fmt.Fprintf(w, "\nSync completed with %d %s.\n",
+				result.ErrorCount,
+				pluralize(result.ErrorCount, "error", "errors"))
 		} else if result.ProcessedCount > 0 || result.RefundProcessedCount > 0 {
-			fmt.Println("\nSync completed successfully.")
+			_, _ = fmt.Fprintln(w, "\nSync completed successfully.")
 		}
 	}
 }
