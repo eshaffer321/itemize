@@ -78,3 +78,30 @@ func TestCreateChatCompletion_OpaqueServerError(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "502")
 }
+
+func TestHealthCheck_SuccessAndUnauthorized(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "/models", r.URL.Path)
+			assert.Equal(t, "Bearer test-key", r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"gpt-6-luna"}]}`)
+		}))
+		defer srv.Close()
+
+		require.NoError(t, newTestClient(srv).HealthCheck(context.Background()))
+	})
+
+	t.Run("unauthorized", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}`)
+		}))
+		defer srv.Close()
+
+		err := newTestClient(srv).HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Incorrect API key provided")
+	})
+}

@@ -12,9 +12,11 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -29,6 +31,7 @@ type Config struct {
 	Categorizer   CategorizerConfig   `yaml:"categorizer"`
 	Storage       StorageConfig       `yaml:"storage"`
 	Observability ObservabilityConfig `yaml:"observability"`
+	LoadWarning   string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse
 }
 
 // StorageConfig holds database configuration
@@ -90,20 +93,29 @@ type ProvidersConfig struct {
 	Walmart WalmartConfig `yaml:"walmart"`
 	Costco  CostcoConfig  `yaml:"costco"`
 	Amazon  AmazonConfig  `yaml:"amazon"`
+	Target  TargetConfig  `yaml:"target"`
 }
 
 // WalmartConfig holds Walmart-specific settings
 type WalmartConfig struct {
-	Enabled      bool   `yaml:"enabled"`
+	Enabled      *bool  `yaml:"enabled"`
 	RateLimit    string `yaml:"rate_limit"`
 	LookbackDays int    `yaml:"lookback_days"`
 	MaxOrders    int    `yaml:"max_orders"`
 	Debug        bool   `yaml:"debug"`
 }
 
+// IsEnabled reports whether Walmart is enabled, defaulting to true when omitted.
+func (c WalmartConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
 // CostcoConfig holds Costco-specific settings
 type CostcoConfig struct {
-	Enabled         bool   `yaml:"enabled"`
+	Enabled         *bool  `yaml:"enabled"`
 	RateLimit       string `yaml:"rate_limit"`
 	LookbackDays    int    `yaml:"lookback_days"`
 	MaxOrders       int    `yaml:"max_orders"`
@@ -113,15 +125,51 @@ type CostcoConfig struct {
 	WarehouseNumber string `yaml:"warehouse_number"`
 }
 
+// IsEnabled reports whether Costco is enabled, defaulting to true when omitted.
+func (c CostcoConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
 // AmazonConfig holds Amazon-specific settings
 type AmazonConfig struct {
-	Enabled      bool   `yaml:"enabled"`
-	RateLimit    string `yaml:"rate_limit"`
-	LookbackDays int    `yaml:"lookback_days"`
-	MaxOrders    int    `yaml:"max_orders"`
-	Debug        bool   `yaml:"debug"`
-	AccountName  string `yaml:"account_name"` // For multi-account support (optional)
-	CookieFile   string `yaml:"cookie_file"`  // Optional amazon-go cookie file
+	Enabled      *bool    `yaml:"enabled"`
+	RateLimit    string   `yaml:"rate_limit"`
+	LookbackDays int      `yaml:"lookback_days"`
+	MaxOrders    int      `yaml:"max_orders"`
+	Debug        bool     `yaml:"debug"`
+	AccountName  string   `yaml:"account_name"` // Single-account default (optional)
+	Accounts     []string `yaml:"accounts"`     // Explicit multi-account list for itemize sync / doctor (optional)
+	CookieFile   string   `yaml:"cookie_file"`  // Optional amazon-go cookie file
+}
+
+// IsEnabled reports whether Amazon is enabled, defaulting to true when omitted.
+func (c AmazonConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// TargetConfig holds Target-specific settings
+type TargetConfig struct {
+	Enabled      *bool    `yaml:"enabled"`
+	RateLimit    string   `yaml:"rate_limit"`
+	LookbackDays int      `yaml:"lookback_days"`
+	MaxOrders    int      `yaml:"max_orders"`
+	Debug        bool     `yaml:"debug"`
+	AccountName  string   `yaml:"account_name"` // Single-account default (optional)
+	Accounts     []string `yaml:"accounts"`     // Explicit multi-account list for itemize sync / doctor (optional)
+}
+
+// IsEnabled reports whether Target is enabled, defaulting to true when omitted.
+func (c TargetConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
 }
 
 // ObservabilityConfig holds observability settings
@@ -156,15 +204,35 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
-	// Expand environment variables (e.g., ${MONARCH_COOKIE})
-	expanded := os.ExpandEnv(string(data))
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, err
+	}
+	expandYAMLNodeEnv(&doc)
 
 	var cfg Config
-	if err := yaml.Unmarshal([]byte(expanded), &cfg); err != nil {
+	if err := doc.Decode(&cfg); err != nil {
 		return nil, err
 	}
 
 	return &cfg, nil
+}
+
+var envPlaceholderPattern = regexp.MustCompile(`\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*`)
+
+// expandYAMLNodeEnv expands ${VAR} / $VAR inside YAML scalar nodes after YAML
+// lexing so special characters (quotes, backslashes, hashes) in secret env vars
+// like MONARCH_COOKIE never corrupt YAML structure.
+func expandYAMLNodeEnv(node *yaml.Node) {
+	if node == nil {
+		return
+	}
+	if node.Kind == yaml.ScalarNode && envPlaceholderPattern.MatchString(node.Value) {
+		node.Value = os.ExpandEnv(node.Value)
+	}
+	for _, child := range node.Content {
+		expandYAMLNodeEnv(child)
+	}
 }
 
 func validateConfigPath(path string) (string, string, error) {
@@ -222,21 +290,27 @@ func LoadFromEnv() *Config {
 		},
 		Providers: ProvidersConfig{
 			Walmart: WalmartConfig{
-				Enabled:      true,
+				Enabled:      boolPtr(true),
 				LookbackDays: getEnvInt("WALMART_LOOKBACK_DAYS", 14),
 				MaxOrders:    getEnvInt("WALMART_MAX_ORDERS", 0),
 			},
 			Costco: CostcoConfig{
-				Enabled:      true,
+				Enabled:      boolPtr(true),
 				LookbackDays: getEnvInt("COSTCO_LOOKBACK_DAYS", 14),
 				MaxOrders:    getEnvInt("COSTCO_MAX_ORDERS", 0),
 			},
 			Amazon: AmazonConfig{
-				Enabled:      true,
+				Enabled:      boolPtr(true),
 				LookbackDays: getEnvInt("AMAZON_LOOKBACK_DAYS", 14),
 				MaxOrders:    getEnvInt("AMAZON_MAX_ORDERS", 0),
 				AccountName:  getEnv("AMAZON_ACCOUNT_NAME", ""),
 				CookieFile:   getEnv("AMAZON_COOKIE_FILE", ""),
+			},
+			Target: TargetConfig{
+				Enabled:      boolPtr(true),
+				LookbackDays: getEnvInt("TARGET_LOOKBACK_DAYS", 14),
+				MaxOrders:    getEnvInt("TARGET_MAX_ORDERS", 0),
+				AccountName:  getEnv("TARGET_ACCOUNT_NAME", ""),
 			},
 		},
 		Observability: ObservabilityConfig{
@@ -254,18 +328,37 @@ func LoadOrEnv() *Config {
 }
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
-// Explicit LOG_LEVEL and LOG_FORMAT environment variables always override config.yaml values.
+// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, and ANTHROPIC_MODEL environment variables
+// override config.yaml values. If path exists on disk but fails to parse, LoadWarning is
+// recorded on the returned Config instead of silently hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
-	if cfg, err := Load(path); err == nil {
+	cfg, err := Load(path)
+	if err == nil {
 		if val, ok := os.LookupEnv("LOG_LEVEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.Observability.Logging.Level = strings.TrimSpace(val)
 		}
 		if val, ok := os.LookupEnv("LOG_FORMAT"); ok && strings.TrimSpace(val) != "" {
 			cfg.Observability.Logging.Format = strings.TrimSpace(val)
 		}
+		if val, ok := os.LookupEnv("OPENAI_MODEL"); ok && strings.TrimSpace(val) != "" {
+			cfg.OpenAI.Model = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("ANTHROPIC_MODEL"); ok && strings.TrimSpace(val) != "" {
+			cfg.Anthropic.Model = strings.TrimSpace(val)
+		}
 		return cfg
 	}
-	return LoadFromEnv()
+
+	fallback := LoadFromEnv()
+	if !errors.Is(err, os.ErrNotExist) {
+		fallback.LoadWarning = fmt.Sprintf("failed to parse %s: %v", path, err)
+		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", fallback.LoadWarning)
+	}
+	return fallback
+}
+
+func boolPtr(v bool) *bool {
+	return &v
 }
 
 // firstNonEmpty returns the first non-empty string from its arguments.

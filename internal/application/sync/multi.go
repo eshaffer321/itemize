@@ -1,0 +1,190 @@
+package sync
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/application/targets"
+)
+
+// PreflightSummary captures upfront Monarch validation results before running targets.
+type PreflightSummary struct {
+	TotalCategories    int
+	EligibleCategories int
+}
+
+// MultiRunOptions configures sequential execution of multiple sync targets.
+type MultiRunOptions struct {
+	DryRun        bool
+	Force         bool
+	Verbose       bool
+	FailFast      bool
+	CookieFile    string
+	OnPreflight   func(PreflightSummary)
+	OnTargetStart func(index, total int, target targets.Target)
+	OnTargetDone  func(index, total int, res TargetRunResult)
+}
+
+// TargetRunResult records the outcome of running one sync target.
+type TargetRunResult struct {
+	Target   targets.Target
+	Result   *Result
+	Err      error
+	FixHint  string
+	Duration time.Duration
+}
+
+// MultiRunResult aggregates outcomes across all targets in `itemize sync`.
+type MultiRunResult struct {
+	Preflight            PreflightSummary
+	Targets              []TargetRunResult
+	Skipped              []targets.SkippedTarget
+	TotalProcessed       int
+	TotalPending         int
+	TotalSkipped         int // Non-pending skipped orders
+	TotalOrderErrors     int
+	TotalRefundProcessed int
+	TotalRefundSkipped   int
+	FailedTargets        int
+	Sources              SourceCounts
+}
+
+// HasTargetFailures reports whether any runnable target failed to initialize or execute.
+func (r *MultiRunResult) HasTargetFailures() bool {
+	return r != nil && r.FailedTargets > 0
+}
+
+// RunMulti validates Monarch once via preflightFn, then runs each target sequentially
+// via runTargetFn, aggregating totals and honoring opts.FailFast.
+func RunMulti(
+	ctx context.Context,
+	runnable []targets.Target,
+	skipped []targets.SkippedTarget,
+	preflightFn func(context.Context) (PreflightSummary, error),
+	runTargetFn func(context.Context, targets.Target) (*Result, error),
+	opts MultiRunOptions,
+) (*MultiRunResult, error) {
+	if len(runnable) == 0 {
+		return nil, fmt.Errorf("no runnable sync targets found (configure a provider or check -providers/-exclude; run 'itemize doctor' for details)")
+	}
+
+	var preflight PreflightSummary
+	if preflightFn != nil {
+		var err error
+		preflight, err = preflightFn(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("monarch preflight failed: %w", err)
+		}
+		if preflight.EligibleCategories == 0 {
+			return nil, fmt.Errorf("monarch preflight failed: 0 eligible expense categories found (check categorizer.exclude_categories)")
+		}
+		if opts.OnPreflight != nil {
+			opts.OnPreflight(preflight)
+		}
+	}
+
+	multi := &MultiRunResult{
+		Preflight: preflight,
+		Targets:   make([]TargetRunResult, 0, len(runnable)),
+		Skipped:   append([]targets.SkippedTarget(nil), skipped...),
+	}
+
+	for i, target := range runnable {
+		if err := ctx.Err(); err != nil {
+			return multi, err
+		}
+
+		if opts.OnTargetStart != nil {
+			opts.OnTargetStart(i, len(runnable), target)
+		}
+
+		started := time.Now()
+		var tr TargetRunResult
+		tr.Target = target
+
+		if !target.Configured {
+			detail := target.UnconfiguredDetail
+			if detail == "" {
+				detail = "provider credentials not found"
+			}
+			tr.Err = fmt.Errorf("%s", detail)
+			tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.CookieFile)
+			tr.Duration = time.Since(started)
+			multi.FailedTargets++
+		} else {
+			res, err := runTargetFn(ctx, target)
+			tr.Duration = time.Since(started)
+			tr.Result = res
+			if err != nil {
+				tr.Err = err
+				if isProviderAuthFailure(err) {
+					tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.CookieFile)
+				}
+				multi.FailedTargets++
+			}
+			if res != nil {
+				nonPendingSkipped := res.SkippedCount - res.PendingCount
+				if nonPendingSkipped < 0 {
+					nonPendingSkipped = 0
+				}
+				multi.TotalProcessed += res.ProcessedCount
+				multi.TotalPending += res.PendingCount
+				multi.TotalSkipped += nonPendingSkipped
+				multi.TotalOrderErrors += res.ErrorCount
+				multi.TotalRefundProcessed += res.RefundProcessedCount
+				multi.TotalRefundSkipped += res.RefundSkippedCount
+				multi.Sources.LLM += res.Sources.LLM
+				multi.Sources.Cache += res.Sources.Cache
+				multi.Sources.Rules += res.Sources.Rules
+				multi.Sources.LowConfidence += res.Sources.LowConfidence
+			}
+		}
+
+		multi.Targets = append(multi.Targets, tr)
+		if opts.OnTargetDone != nil {
+			opts.OnTargetDone(i, len(runnable), tr)
+		}
+
+		if tr.Err != nil && opts.FailFast {
+			break
+		}
+	}
+
+	return multi, nil
+}
+
+func isProviderAuthFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	// Do not suggest provider re-auth when Monarch itself or context cancellation failed.
+	if strings.Contains(lower, "failed to fetch transactions") ||
+		strings.Contains(lower, "failed to load categories") ||
+		strings.Contains(lower, "context canceled") ||
+		strings.Contains(lower, "context deadline exceeded") {
+		return false
+	}
+	authTerms := []string{
+		"auth",
+		"login",
+		"sign-in",
+		"signin",
+		"cookie",
+		"session",
+		"token",
+		"not configured",
+		"not authenticated",
+		"401",
+		"403",
+		"rejected",
+	}
+	for _, term := range authTerms {
+		if strings.Contains(lower, term) {
+			return true
+		}
+	}
+	return false
+}

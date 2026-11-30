@@ -1,0 +1,514 @@
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"time"
+
+	targetgo "github.com/daslicious/target-go"
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+)
+
+// DoctorFlags holds parsed CLI flags for `itemize doctor`.
+type DoctorFlags struct {
+	Providers string
+	Exclude   string
+	Offline   bool
+	Timeout   time.Duration
+	JSON      bool
+	Verbose   bool
+}
+
+// ParseDoctorFlags parses flags passed to `itemize doctor`.
+func ParseDoctorFlags(args []string, errOut io.Writer) (DoctorFlags, error) {
+	var flags DoctorFlags
+	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	fs.SetOutput(errOut)
+	fs.StringVar(&flags.Providers, "providers", "", "Comma-separated checks to run (e.g. monarch,costco,amazon:wife)")
+	fs.StringVar(&flags.Exclude, "exclude", "", "Comma-separated checks to skip (e.g. walmart,amazon:old)")
+	fs.BoolVar(&flags.Offline, "offline", false, "Skip network calls; inspect config, SQLite, rules, and local credentials only")
+	fs.DurationVar(&flags.Timeout, "timeout", doctor.DefaultTimeout, "Per-check timeout")
+	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON report on stdout")
+	fs.BoolVar(&flags.Verbose, "verbose", false, "Enable debug diagnostics on stderr")
+
+	fs.Usage = func() {
+		_, _ = fmt.Fprint(errOut, `Usage:
+  itemize doctor [flags]
+
+Checks storage, Monarch session, LLM categorizer + rules, and all configured/saved
+retailer providers & accounts. Exits 0 when zero checks fail; exits 1 otherwise.
+
+Flags:
+`)
+		fs.PrintDefaults()
+	}
+
+	if err := fs.Parse(args); err != nil {
+		return DoctorFlags{}, err
+	}
+	if fs.NArg() > 0 {
+		return DoctorFlags{}, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	return flags, nil
+}
+
+// RunDoctorCommand executes `itemize doctor` and renders the report to out.
+// Returns the report plus any execution/flag error so main can map failures to exit code 1.
+func RunDoctorCommand(
+	ctx context.Context,
+	cfg *config.Config,
+	flags DoctorFlags,
+	baseLogger *slog.Logger,
+	out io.Writer,
+) (doctor.Report, error) {
+	filter, err := targets.ParseFilter(flags.Providers, flags.Exclude, true)
+	if err != nil {
+		return doctor.Report{}, err
+	}
+
+	deps := DefaultDoctorDeps(baseLogger)
+	report, err := doctor.Run(ctx, cfg, deps, doctor.Options{
+		Filter:  filter,
+		Offline: flags.Offline,
+		Timeout: flags.Timeout,
+	})
+	if err != nil {
+		return doctor.Report{}, err
+	}
+
+	if flags.JSON {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(report); err != nil {
+			return report, err
+		}
+		return report, nil
+	}
+
+	RenderDoctorReport(out, report)
+	return report, nil
+}
+
+// DefaultDoctorDeps constructs production Deps wired to SQLite, Monarch, LLM, and providers.
+func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
+	return doctor.Deps{
+		CheckStorage: func(_ context.Context, cfg *config.Config) (doctor.StorageStatus, error) {
+			store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+			if err != nil {
+				return doctor.StorageStatus{}, err
+			}
+			defer func() { _ = store.Close() }()
+
+			entries, err := store.ListCachedCategories("", 0)
+			if err != nil {
+				return doctor.StorageStatus{}, err
+			}
+			return doctor.StorageStatus{
+				DatabasePath: cfg.Storage.DatabasePath,
+				CachedItems:  len(entries),
+				CacheEnabled: cfg.Categorizer.IsCacheEnabled(),
+			}, nil
+		},
+		CheckMonarch: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.MonarchStatus, error) {
+			mClient, err := clients.NewMonarchClient(cfg, baseLogger)
+			if err != nil {
+				return doctor.MonarchStatus{}, err
+			}
+			if offline {
+				return doctor.MonarchStatus{}, nil
+			}
+			cats, err := mClient.Transactions.Categories().List(ctx)
+			if err != nil {
+				return doctor.MonarchStatus{}, fmt.Errorf("monarch API rejected session or failed: %w", err)
+			}
+			eligible := sync.FilterMonarchCategories(cats, cfg.Categorizer.ExcludeCategories)
+			return doctor.MonarchStatus{
+				TotalCategories:    len(cats),
+				EligibleCategories: eligible,
+			}, nil
+		},
+		CheckLLM: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.LLMStatus, error) {
+			if offline {
+				provider, model, _, warnings, err := clients.SelectLLM(cfg)
+				if err != nil {
+					return doctor.LLMStatus{}, err
+				}
+				return doctor.LLMStatus{Provider: provider, Model: model, Warnings: warnings}, nil
+			}
+			provider, model, warnings, err := clients.HealthCheckLLM(ctx, cfg)
+			if err != nil {
+				return doctor.LLMStatus{}, err
+			}
+			return doctor.LLMStatus{Provider: provider, Model: model, Warnings: warnings}, nil
+		},
+		Discover: DiscoverTargets,
+		CheckProvider: func(ctx context.Context, cfg *config.Config, target targets.Target, offline bool) doctor.ProviderOutcome {
+			return checkConcreteProvider(ctx, cfg, target, offline, baseLogger)
+		},
+	}
+}
+
+func checkConcreteProvider(
+	ctx context.Context,
+	cfg *config.Config,
+	target targets.Target,
+	offline bool,
+	baseLogger *slog.Logger,
+) doctor.ProviderOutcome {
+	switch target.Provider {
+	case targets.ProviderCostco:
+		return checkCostcoDoctor(ctx, cfg, offline, baseLogger)
+	case targets.ProviderWalmart:
+		return checkWalmartDoctor(ctx, cfg, offline, baseLogger)
+	case targets.ProviderAmazon:
+		return checkAmazonDoctor(ctx, cfg, target, offline, baseLogger)
+	case targets.ProviderTarget:
+		return checkTargetDoctor(ctx, target, offline, baseLogger)
+	default:
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: fmt.Sprintf("unsupported provider %q", target.Provider),
+		}
+	}
+}
+
+func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
+	if _, err := InspectCostcoConfig(); err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: fmt.Sprintf("failed to read Costco config: %v", err),
+			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+		}
+	}
+	tokens, err := InspectCostcoTokens()
+	if err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: fmt.Sprintf("failed to read Costco tokens: %v", err),
+			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+		}
+	}
+
+	if offline {
+		if tokens == nil || (tokens.IDToken == "" && tokens.RefreshToken == "") {
+			return doctor.ProviderOutcome{
+				Status: doctor.StatusFail,
+				Detail: "~/.costco/tokens.json not found",
+				Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+			}
+		}
+		if !tokens.TokenExpiry.IsZero() && time.Until(tokens.TokenExpiry) > 0 {
+			return doctor.ProviderOutcome{
+				Status: doctor.StatusOK,
+				Detail: fmt.Sprintf("tokens present · expires in %s (offline)", formatFriendlyDuration(time.Until(tokens.TokenExpiry))),
+			}
+		}
+		if tokens.RefreshToken != "" {
+			return doctor.ProviderOutcome{
+				Status: doctor.StatusOK,
+				Detail: "refresh token present · access token will auto-renew (offline)",
+			}
+		}
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusWarn,
+			Detail: "access token expired and no refresh token saved",
+			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+		}
+	}
+
+	provider, err := NewCostcoProviderWithLogger(cfg, baseLogger)
+	if err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cleanProviderError(targets.ProviderCostco, err),
+			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+		}
+	}
+	if err := provider.HealthCheck(ctx); err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cleanProviderError(targets.ProviderCostco, err),
+			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+		}
+	}
+
+	if refreshed, err := InspectCostcoTokens(); err == nil && refreshed != nil && !refreshed.TokenExpiry.IsZero() && time.Until(refreshed.TokenExpiry) > 0 {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusOK,
+			Detail: fmt.Sprintf("valid · token expires in %s", formatFriendlyDuration(time.Until(refreshed.TokenExpiry))),
+		}
+	}
+	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}
+}
+
+func checkWalmartDoctor(ctx context.Context, cfg *config.Config, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
+	ok, detail := HasWalmartCredentials()
+	if !ok {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: detail,
+			Fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
+		}
+	}
+	if offline {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusOK,
+			Detail: fmt.Sprintf("cookies file present (%s, offline)", detail),
+		}
+	}
+
+	provider, err := NewWalmartProviderWithLogger(cfg, baseLogger)
+	if err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cleanProviderError(targets.ProviderWalmart, err),
+			Fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
+		}
+	}
+	if err := provider.HealthCheck(ctx); err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cleanProviderError(targets.ProviderWalmart, err),
+			Fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
+		}
+	}
+	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}
+}
+
+func checkAmazonDoctor(ctx context.Context, cfg *config.Config, target targets.Target, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
+	ok, detail := HasAmazonCredentials(cfg, target.Account)
+	if !ok {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: detail,
+			Fix:    targets.FixCommand(targets.ProviderAmazon, target.Account, cfg.Providers.Amazon.CookieFile),
+		}
+	}
+	if offline {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusOK,
+			Detail: fmt.Sprintf("cookies file present (%s, offline)", detail),
+		}
+	}
+
+	provider, err := NewAmazonProviderExact(cfg, baseLogger, target.Account)
+	if err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cleanProviderError(targets.ProviderAmazon, err),
+			Fix:    targets.FixCommand(targets.ProviderAmazon, target.Account, cfg.Providers.Amazon.CookieFile),
+		}
+	}
+	if err := provider.HealthCheck(ctx); err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cleanProviderError(targets.ProviderAmazon, err),
+			Fix:    targets.FixCommand(targets.ProviderAmazon, target.Account, cfg.Providers.Amazon.CookieFile),
+		}
+	}
+	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}
+}
+
+// checkTargetDoctor inspects the Target session without ever calling EnsureFresh
+// or Refresh so doctor never sleeps 15 minutes or rotates Target's refresh token.
+func checkTargetDoctor(ctx context.Context, target targets.Target, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
+	acct := target.DisplayAccount()
+	client, displayPath, err := OpenTargetSession(target.Account, baseLogger)
+	if err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cleanProviderError(targets.ProviderTarget, err),
+			Fix:    targets.FixCommand(targets.ProviderTarget, target.Account, ""),
+		}
+	}
+
+	exp, hasExp := client.Session().AccessTokenExpiry()
+	if hasExp && time.Until(exp) <= 0 {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusWarn,
+			Detail: fmt.Sprintf("access token expired %s ago", formatFriendlyDuration(time.Since(exp))),
+			Fix:    fmt.Sprintf("itemize target refresh -account %s", acct),
+		}
+	}
+
+	if offline {
+		if hasExp {
+			left := time.Until(exp)
+			if left < targetRenewWindow {
+				return doctor.ProviderOutcome{
+					Status: doctor.StatusWarn,
+					Detail: fmt.Sprintf("session file present (%s) · access token expires soon (in %s; next sync will wait and auto-renew)", displayPath, formatFriendlyDuration(left)),
+				}
+			}
+			return doctor.ProviderOutcome{
+				Status: doctor.StatusOK,
+				Detail: fmt.Sprintf("session file present (%s) · access token expires in %s (offline)", displayPath, formatFriendlyDuration(left)),
+			}
+		}
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusOK,
+			Detail: fmt.Sprintf("session file present (%s, offline)", displayPath),
+		}
+	}
+
+	if _, err := client.OrderHistory(ctx, targetgo.PurchaseOnline, 1, 1); err != nil {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cleanProviderError(targets.ProviderTarget, err),
+			Fix:    targets.FixCommand(targets.ProviderTarget, target.Account, ""),
+		}
+	}
+
+	if hasExp {
+		left := time.Until(exp)
+		if left < targetRenewWindow {
+			return doctor.ProviderOutcome{
+				Status: doctor.StatusWarn,
+				Detail: fmt.Sprintf("valid · access token expires soon (in %s; next sync will wait and auto-renew)", formatFriendlyDuration(left)),
+			}
+		}
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusOK,
+			Detail: fmt.Sprintf("valid · access token expires in %s", formatFriendlyDuration(left)),
+		}
+	}
+	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}
+}
+
+func cleanProviderError(provider string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	// Strip redundant embedded "run 'itemize ...' to authenticate" suffix from amazon provider
+	// because doctor prints its own aligned `Fix:` line.
+	if provider == targets.ProviderAmazon {
+		if idx := strings.Index(msg, ". run 'itemize amazon setup"); idx >= 0 {
+			msg = msg[:idx]
+		}
+		msg = strings.TrimPrefix(msg, "amazon auth check failed: ")
+	}
+	msg = strings.TrimPrefix(msg, "health check failed: ")
+	msg = strings.TrimPrefix(msg, "walmart health check failed: ")
+	return msg
+}
+
+func formatFriendlyDuration(d time.Duration) string {
+	if d < 0 {
+		d = -d
+	}
+	if d < time.Minute {
+		secs := int(d.Round(time.Second).Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		return fmt.Sprintf("%ds", secs)
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Round(time.Minute).Minutes()))
+	}
+	hours := int(d / time.Hour)
+	mins := int((d % time.Hour).Round(time.Minute).Minutes())
+	if hours >= 24 {
+		days := hours / 24
+		remHours := hours % 24
+		if remHours == 0 {
+			return fmt.Sprintf("%dd", days)
+		}
+		return fmt.Sprintf("%dd %dh", days, remHours)
+	}
+	if mins == 0 || hours >= 6 {
+		return fmt.Sprintf("%dh", int(d.Round(time.Hour).Hours()))
+	}
+	return fmt.Sprintf("%dh %dm", hours, mins)
+}
+
+// RenderDoctorReport prints a clean, TTY/NO_COLOR-aware human report to w.
+func RenderDoctorReport(w io.Writer, report doctor.Report) {
+	st := newOutputStyler(w)
+
+	headerMeta := fmt.Sprintf("timeout: %s", report.Timeout)
+	if report.Offline {
+		headerMeta = "offline"
+	}
+	_, _ = fmt.Fprintf(w, "%s (%s)\n", st.wrap(ansiBold, "itemize doctor"), st.wrap(ansiDim, headerMeta))
+
+	var coreChecks, providerChecks []doctor.CheckResult
+	nameWidth := 16
+	for _, c := range report.Checks {
+		if len(c.Name) > nameWidth {
+			nameWidth = len(c.Name)
+		}
+		if c.Group == doctor.GroupCore {
+			coreChecks = append(coreChecks, c)
+		} else {
+			providerChecks = append(providerChecks, c)
+		}
+	}
+
+	if len(coreChecks) > 0 {
+		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiBold, "Core"))
+		for _, c := range coreChecks {
+			renderDoctorCheckLine(w, st, c, nameWidth)
+		}
+	}
+	if len(providerChecks) > 0 {
+		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiBold, "Providers"))
+		for _, c := range providerChecks {
+			renderDoctorCheckLine(w, st, c, nameWidth)
+		}
+	}
+
+	_, _ = fmt.Fprintf(w, "\nSummary: %s · %s · %s · %s\n",
+		st.wrap(ansiGreen, fmt.Sprintf("%d ok", report.Summary.OK)),
+		colorIfNonZero(st, ansiYellow, report.Summary.Warn, fmt.Sprintf("%d warn", report.Summary.Warn)),
+		colorIfNonZero(st, ansiRed, report.Summary.Failed, fmt.Sprintf("%d failed", report.Summary.Failed)),
+		st.wrap(ansiDim, fmt.Sprintf("%d skipped", report.Summary.Skipped)),
+	)
+}
+
+func renderDoctorCheckLine(w io.Writer, st outputStyler, c doctor.CheckResult, nameWidth int) {
+	icon, detailStyle := doctorStatusIconAndColor(st, c.Status)
+	detail := c.Detail
+	if detailStyle != "" {
+		detail = st.wrap(detailStyle, detail)
+	}
+	_, _ = fmt.Fprintf(w, "  %s %-*s  %s\n", icon, nameWidth, c.Name, detail)
+	if c.Fix != "" {
+		indent := strings.Repeat(" ", 4+nameWidth+2)
+		_, _ = fmt.Fprintf(w, "%s%s %s\n", indent, st.wrap(ansiBold, "Fix:"), c.Fix)
+	}
+}
+
+func doctorStatusIconAndColor(st outputStyler, status doctor.Status) (string, string) {
+	switch status {
+	case doctor.StatusOK:
+		return st.wrap(ansiGreen, "✓"), ""
+	case doctor.StatusWarn:
+		return st.wrap(ansiYellow, "!"), ansiYellow
+	case doctor.StatusFail:
+		return st.wrap(ansiRed, "✗"), ansiRed
+	default:
+		return st.wrap(ansiDim, "-"), ansiDim
+	}
+}
+
+func colorIfNonZero(st outputStyler, color string, count int, text string) string {
+	if count == 0 {
+		return st.wrap(ansiDim, text)
+	}
+	return st.wrap(color, text)
+}

@@ -2,19 +2,21 @@ package dto
 
 // StartSyncRequest is the request body for starting a sync.
 type StartSyncRequest struct {
-	Provider     string `json:"provider"`      // "walmart", "costco", "amazon", "target"
-	DryRun       bool   `json:"dry_run"`       // Preview mode
-	LookbackDays int    `json:"lookback_days"` // How many days to look back (default 14)
-	MaxOrders    int    `json:"max_orders"`    // Max orders to process (0 = all)
-	Force        bool   `json:"force"`         // Force reprocess already processed orders
-	Verbose      bool   `json:"verbose"`       // Verbose logging
-	OrderID      string `json:"order_id"`      // Optional: process only this order
+	Provider     string `json:"provider"`          // "walmart", "costco", "amazon", "target"
+	Account      string `json:"account,omitempty"` // Optional: saved account name ("amazon" and "target")
+	DryRun       bool   `json:"dry_run"`           // Preview mode
+	LookbackDays int    `json:"lookback_days"`     // How many days to look back (default 14)
+	MaxOrders    int    `json:"max_orders"`        // Max orders to process (0 = all)
+	Force        bool   `json:"force"`             // Force reprocess already processed orders
+	Verbose      bool   `json:"verbose"`           // Verbose logging
+	OrderID      string `json:"order_id"`          // Optional: process only this order
 }
 
 // StartSyncResponse is returned when a sync is started.
 type StartSyncResponse struct {
 	JobID    string `json:"job_id"`
 	Provider string `json:"provider"`
+	Account  string `json:"account,omitempty"`
 	Status   string `json:"status"`
 }
 
@@ -22,6 +24,7 @@ type StartSyncResponse struct {
 type SyncJobResponse struct {
 	JobID       string               `json:"job_id"`
 	Provider    string               `json:"provider"`
+	Account     string               `json:"account,omitempty"`
 	Status      string               `json:"status"`
 	DryRun      bool                 `json:"dry_run"`
 	StartedAt   string               `json:"started_at"`

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
@@ -156,23 +157,59 @@ func (o *Orchestrator) processOrderWithReport(
 }
 
 // reserveClaimedTransactions marks the Monarch transactions that other synced
-// orders own as used before an -order-id run. A full run reserves them as it
-// reconciles each stored order, but -order-id leaves the other orders out, so
-// the one order could otherwise claim (and overwrite) another order's charge,
-// e.g. an exchange's replacement charge that Amazon also lists under the
-// original order.
-func (o *Orchestrator) reserveClaimedTransactions(opts Options, used map[string]bool) error {
-	if opts.OrderID == "" || o.storage == nil {
+// orders own as used before matching begins. Orders fetched in the current run
+// are left unreserved so they reconcile normally (or re-match when -force is set),
+// while any stored order NOT fetched in this run — such as orders belonging to
+// another account of the same retailer, orders excluded by -order-id, or older
+// orders outside the current lookback/max window — keeps its Monarch transactions
+// protected against accidental re-claiming.
+func (o *Orchestrator) reserveClaimedTransactions(
+	orders []providers.Order,
+	amazonReturns []amazonprovider.ReturnRecord,
+	opts Options,
+	used map[string]bool,
+) error {
+	if o.storage == nil {
 		return nil
 	}
 	claimed, err := o.storage.ClaimedTransactionIDs(opts.OrderID)
 	if err != nil {
 		return fmt.Errorf("load transactions claimed by other orders: %w", err)
 	}
+	if len(claimed) == 0 {
+		return nil
+	}
+
+	unreserveOrder := func(orderID string) {
+		if rec, err := o.storage.GetRecord(orderID); err == nil && rec != nil && !rec.DryRun && rec.TransactionID != "" {
+			delete(claimed, rec.TransactionID)
+		}
+		if txns, err := o.storage.GetOrderTransactions(orderID); err == nil {
+			for _, ot := range txns {
+				delete(claimed, ot.TransactionID)
+			}
+		}
+	}
+
+	for _, ord := range orders {
+		if opts.OrderID != "" && ord.GetID() != opts.OrderID {
+			continue
+		}
+		unreserveOrder(ord.GetID())
+	}
+	for _, ret := range amazonReturns {
+		if opts.OrderID != "" && ret.OrderID != opts.OrderID && ret.RMAID != opts.OrderID {
+			continue
+		}
+		unreserveOrder(amazonprovider.NewRefundOrder(ret).GetID())
+	}
+
 	for id := range claimed {
 		used[id] = true
 	}
-	o.logger.Debug("Reserved transactions claimed by other orders", "count", len(claimed))
+	if len(claimed) > 0 {
+		o.logger.Debug("Reserved transactions claimed by other orders", "count", len(claimed))
+	}
 	return nil
 }
 
@@ -253,8 +290,11 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	// 5. Process orders
-	usedTransactionIDs := make(map[string]bool)
-	if err := o.reserveClaimedTransactions(opts, usedTransactionIDs); err != nil {
+	usedTransactionIDs := opts.SharedUsedTransactionIDs
+	if usedTransactionIDs == nil {
+		usedTransactionIDs = make(map[string]bool)
+	}
+	if err := o.reserveClaimedTransactions(orders, amazonReturns, opts, usedTransactionIDs); err != nil {
 		o.completeFailedRun(1)
 		return nil, err
 	}

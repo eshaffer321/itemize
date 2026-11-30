@@ -74,17 +74,17 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 
 		// Create provider factory map
 		providerFactory := map[string]service.ProviderFactory{
-			"walmart": func(c *config.Config, verbose bool) (providers.OrderProvider, error) {
+			"walmart": func(_ context.Context, c *config.Config, _ string, verbose bool) (providers.OrderProvider, error) {
 				return NewWalmartProviderWithLogger(c, jobBaseLogger(c, verbose))
 			},
-			"costco": func(c *config.Config, verbose bool) (providers.OrderProvider, error) {
+			"costco": func(_ context.Context, c *config.Config, _ string, verbose bool) (providers.OrderProvider, error) {
 				return NewCostcoProviderWithLogger(c, jobBaseLogger(c, verbose))
 			},
-			"amazon": func(c *config.Config, verbose bool) (providers.OrderProvider, error) {
-				return NewAmazonProviderWithLogger(c, jobBaseLogger(c, verbose), "")
+			"amazon": func(_ context.Context, c *config.Config, account string, verbose bool) (providers.OrderProvider, error) {
+				return NewAmazonProviderWithLogger(c, jobBaseLogger(c, verbose), account)
 			},
-			"target": func(c *config.Config, verbose bool) (providers.OrderProvider, error) {
-				return NewTargetProviderWithLogger(c, jobBaseLogger(c, verbose), "default")
+			"target": func(jobCtx context.Context, c *config.Config, account string, verbose bool) (providers.OrderProvider, error) {
+				return NewTargetProviderWithContext(jobCtx, c, jobBaseLogger(c, verbose), ResolveTargetAccount(c, account))
 			},
 		}
 

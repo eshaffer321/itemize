@@ -30,15 +30,16 @@ type ProgressCallback func(update ProgressUpdate)
 
 // Options holds sync configuration
 type Options struct {
-	DryRun           bool
-	LookbackDays     int
-	MaxOrders        int
-	Force            bool
-	Verbose          bool
-	OrderID          string             // If set, only process this specific order (for testing)
-	ProgressCallback ProgressCallback   // Optional callback for progress updates
-	FetchCallback    func(FetchSummary) // Optional callback fired once orders & Monarch data are loaded
-	OrderCallback    func(OrderReport)  // Optional callback fired as each order/refund finishes
+	DryRun                   bool
+	LookbackDays             int
+	MaxOrders                int
+	Force                    bool
+	Verbose                  bool
+	OrderID                  string             // If set, only process this specific order (for testing)
+	SharedUsedTransactionIDs map[string]bool    // Optional shared transaction reservation map across multi-account runs
+	ProgressCallback         ProgressCallback   // Optional callback for progress updates
+	FetchCallback            func(FetchSummary) // Optional callback fired once orders & Monarch data are loaded
+	OrderCallback            func(OrderReport)  // Optional callback fired as each order/refund finishes
 }
 
 // Result holds sync results

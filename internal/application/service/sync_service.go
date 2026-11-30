@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -41,6 +43,7 @@ const (
 // SyncRequest holds parameters for starting a sync.
 type SyncRequest struct {
 	Provider     string // "walmart", "costco", "amazon", "target"
+	Account      string // Optional account name ("amazon" and "target")
 	DryRun       bool
 	LookbackDays int
 	MaxOrders    int
@@ -63,6 +66,7 @@ type SyncProgress struct {
 type SyncJob struct {
 	ID          string
 	Provider    string
+	Account     string
 	Status      SyncStatus
 	Request     SyncRequest
 	StartedAt   time.Time
@@ -73,8 +77,8 @@ type SyncJob struct {
 	cancelFunc  context.CancelFunc
 }
 
-// ProviderFactory creates providers from config.
-type ProviderFactory func(cfg *config.Config, verbose bool) (providers.OrderProvider, error)
+// ProviderFactory creates providers from config and an optional account name.
+type ProviderFactory func(ctx context.Context, cfg *config.Config, account string, verbose bool) (providers.OrderProvider, error)
 
 // SyncService manages sync operations.
 type SyncService struct {
@@ -121,12 +125,21 @@ func NewSyncService(
 // Background sync jobs use context.Background() to avoid being cancelled when
 // the HTTP request completes. Use CancelSync() to cancel a running job.
 func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, error) {
+	req.Account = strings.TrimSpace(req.Account)
+
 	// Validate provider
 	if !s.isValidProvider(req.Provider) {
 		return "", fmt.Errorf("invalid provider: %s", req.Provider)
 	}
+	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
+		return "", fmt.Errorf("provider %s does not support account selection", req.Provider)
+	}
+	if !targets.IsValidAccountName(req.Account) {
+		return "", fmt.Errorf("invalid account name %q: use only letters, numbers, dashes, and underscores", req.Account)
+	}
 
-	// Check if provider is already running a sync
+	// Check if provider is already running a sync (locked per-provider so two
+	// accounts of the same retailer cannot race on Monarch transactions).
 	if !s.tryLockProvider(req.Provider) {
 		return "", fmt.Errorf("sync already running for provider: %s", req.Provider)
 	}
@@ -142,6 +155,7 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	job := &SyncJob{
 		ID:         jobID,
 		Provider:   req.Provider,
+		Account:    req.Account,
 		Status:     StatusPending,
 		Request:    req,
 		StartedAt:  time.Now(),
@@ -157,17 +171,20 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	// Start background goroutine
 	go s.runSyncJob(jobCtx, job)
 
-	s.logger.Info("sync job started",
-		"job_id", jobID,
-		"provider", req.Provider,
-		"dry_run", req.DryRun,
-		"lookback_days", req.LookbackDays,
-	)
+	if s.logger != nil {
+		s.logger.Info("sync job started",
+			"job_id", jobID,
+			"provider", req.Provider,
+			"account", req.Account,
+			"dry_run", req.DryRun,
+			"lookback_days", req.LookbackDays,
+		)
+	}
 
 	return jobID, nil
 }
 
-// GetSyncJob retrieves a sync job by ID.
+// GetSyncJob retrieves a snapshot of a sync job by ID.
 func (s *SyncService) GetSyncJob(jobID string) (*SyncJob, error) {
 	s.jobsMutex.RLock()
 	defer s.jobsMutex.RUnlock()
@@ -177,10 +194,10 @@ func (s *SyncService) GetSyncJob(jobID string) (*SyncJob, error) {
 		return nil, fmt.Errorf("job not found: %s", jobID)
 	}
 
-	return job, nil
+	return cloneSyncJob(job), nil
 }
 
-// ListActiveSyncJobs returns all running or pending jobs.
+// ListActiveSyncJobs returns snapshots of all running or pending jobs.
 func (s *SyncService) ListActiveSyncJobs() []*SyncJob {
 	s.jobsMutex.RLock()
 	defer s.jobsMutex.RUnlock()
@@ -188,22 +205,35 @@ func (s *SyncService) ListActiveSyncJobs() []*SyncJob {
 	var active []*SyncJob
 	for _, job := range s.jobs {
 		if job.Status == StatusPending || job.Status == StatusRunning {
-			active = append(active, job)
+			active = append(active, cloneSyncJob(job))
 		}
 	}
 	return active
 }
 
-// ListAllSyncJobs returns all jobs (for debugging/monitoring).
+// ListAllSyncJobs returns snapshots of all jobs (for debugging/monitoring).
 func (s *SyncService) ListAllSyncJobs() []*SyncJob {
 	s.jobsMutex.RLock()
 	defer s.jobsMutex.RUnlock()
 
 	jobs := make([]*SyncJob, 0, len(s.jobs))
 	for _, job := range s.jobs {
-		jobs = append(jobs, job)
+		jobs = append(jobs, cloneSyncJob(job))
 	}
 	return jobs
+}
+
+func cloneSyncJob(job *SyncJob) *SyncJob {
+	if job == nil {
+		return nil
+	}
+	cp := *job
+	cp.cancelFunc = nil
+	if job.CompletedAt != nil {
+		t := *job.CompletedAt
+		cp.CompletedAt = &t
+	}
+	return &cp
 }
 
 // CancelSync cancels a running sync job.
@@ -248,15 +278,18 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
 		return
 	}
 
-	provider, err := factory(s.cfg, job.Request.Verbose)
+	provider, err := factory(ctx, s.cfg, job.Request.Account, job.Request.Verbose)
 	if err != nil {
+		if ctx.Err() == context.Canceled {
+			return
+		}
 		s.failJob(job.ID, fmt.Errorf("failed to create provider: %w", err))
 		return
 	}
 
 	// Derive sync-scoped logger from the server logger (or a debug serve logger for verbose jobs).
 	var syncLogger *slog.Logger
-	if job.Request.Verbose {
+	if job.Request.Verbose && s.cfg != nil {
 		syncLogger = logging.WithSystem(logging.NewLoggerWithOptions(logging.ServeOptions(s.cfg.Observability.Logging, true)), "sync")
 	} else {
 		syncLogger = logging.WithSystem(s.logger, "sync")
@@ -342,13 +375,17 @@ func (s *SyncService) completeJob(jobID string, result *appsync.Result) {
 		job.Progress.SkippedOrders = result.SkippedCount
 		job.Progress.ErroredOrders = result.ErrorCount
 		job.Progress.LastUpdate = now
-		s.logger.Info("sync job completed",
-			"job_id", jobID,
-			"total", job.Progress.TotalOrders,
-			"processed", result.ProcessedCount,
-			"skipped", result.SkippedCount,
-			"errors", result.ErrorCount,
-		)
+		if s.logger != nil {
+			s.logger.Info("sync job completed",
+				"job_id", jobID,
+				"provider", job.Provider,
+				"account", job.Account,
+				"total", job.Progress.TotalOrders,
+				"processed", result.ProcessedCount,
+				"skipped", result.SkippedCount,
+				"errors", result.ErrorCount,
+			)
+		}
 	}
 }
 
@@ -366,7 +403,9 @@ func (s *SyncService) failJob(jobID string, err error) {
 			CurrentPhase: "failed",
 			LastUpdate:   now,
 		}
-		s.logger.Error("sync job failed", "job_id", jobID, "error", err)
+		if s.logger != nil {
+			s.logger.Error("sync job failed", "job_id", jobID, "provider", job.Provider, "account", job.Account, "error", err)
+		}
 	}
 }
 

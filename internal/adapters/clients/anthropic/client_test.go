@@ -194,3 +194,32 @@ func TestCreateChatCompletion_NoTextContentInResponse(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no text content")
 }
+
+func TestHealthCheck_SuccessAndUnauthorized(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, http.MethodGet, r.Method)
+			assert.Equal(t, "/models", r.URL.Path)
+			assert.Equal(t, "1", r.URL.Query().Get("limit"))
+			assert.Equal(t, "test-key", r.Header.Get("x-api-key"))
+			assert.Equal(t, defaultAPIVersion, r.Header.Get("anthropic-version"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"id":"claude-haiku-4-5"}]}`)
+		}))
+		defer srv.Close()
+
+		require.NoError(t, newTestClient(srv).HealthCheck(context.Background()))
+	})
+
+	t.Run("unauthorized", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`)
+		}))
+		defer srv.Close()
+
+		err := newTestClient(srv).HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid x-api-key")
+	})
+}

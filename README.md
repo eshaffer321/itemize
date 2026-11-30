@@ -120,17 +120,20 @@ Override the model with `OPENAI_MODEL` or `ANTHROPIC_MODEL` per run.
 ## Usage
 
 ```bash
-# Preview changes (dry run)
+# Check Monarch, LLM, rules, SQLite, and every configured/saved provider login
+./itemize doctor
+./itemize doctor -offline
+
+# Sync all enabled & configured providers and saved accounts at once
+./itemize sync -dry-run
+./itemize sync -days 14
+./itemize sync -providers costco,amazon:wife -dry-run
+
+# Or sync a single provider
 ./itemize walmart -dry-run -days 14
 ./itemize costco -dry-run -days 7
 ./itemize amazon -dry-run -days 7
 ./itemize target -dry-run -days 14
-
-# Apply changes
-./itemize walmart -days 14
-./itemize costco -days 7
-./itemize amazon -days 7
-./itemize target -days 14
 ```
 
 ### Flags
@@ -138,11 +141,27 @@ Override the model with `OPENAI_MODEL` or `ANTHROPIC_MODEL` per run.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-dry-run` | false | Preview without applying changes |
-| `-days` | 14 | Days to look back for orders |
+| `-days` | 14 | Days to look back for orders (`itemize sync` uses per-provider config unless `-days` is passed) |
 | `-max` | 0 | Max orders to process (0 = all) |
 | `-verbose` | false | Show detailed logs |
 | `-force` | false | Reprocess already-processed orders |
 | `-no-cache` | false | Bypass persistent item categorization cache for this run |
+| `-providers` | all | Filter targets on `itemize sync` / `itemize doctor` (e.g. `costco,amazon:wife`) |
+| `-exclude` | none | Skip targets on `itemize sync` / `itemize doctor` (e.g. `walmart,amazon:old`) |
+| `-fail-fast` | false | Stop `itemize sync` on the first target error |
+
+### Diagnostics (`itemize doctor`)
+
+Run `itemize doctor` to verify SQLite storage, your `MONARCH_COOKIE`, LLM API key (zero-token `/v1/models` check), `categorizer.rules` syntax and Monarch category names, and every configured/discovered retailer session in parallel:
+
+```bash
+./itemize doctor                                  # live check across all configured targets
+./itemize doctor -offline                         # local files, SQLite, config, and token TTLs only
+./itemize doctor -providers monarch,target:default
+./itemize doctor -json                            # machine-readable JSON report on stdout
+```
+
+> **Note:** `itemize doctor` is strictly read-only for Target sessions — it never rotates Target's refresh token or waits on expiring access tokens. If a Target access token has expired, `doctor` reports a warning and suggests `itemize target refresh -account <name>`.
 
 ### Categorization Cache
 
@@ -256,7 +275,7 @@ or more). Requests are paced 3-5 seconds apart.
 itemize collects anonymous usage data to help understand how the tool is being used and what errors occur in the wild. No personal information or credentials are ever sent.
 
 **What is collected:**
-- Which provider was run (`walmart`, `costco`, `amazon`)
+- Which provider was run (`walmart`, `costco`, `amazon`, `target`)
 - Sync flags used (`dry-run`, `lookback_days`, `force`, etc. — flag names only, no values that could contain secrets)
 - Outcome counts (processed, skipped, errors)
 - Error type and message when a sync fails

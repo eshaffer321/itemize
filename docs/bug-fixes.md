@@ -12,6 +12,71 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-11-30: Multi-account and windowed syncs did not reserve other orders' Monarch transactions, and `config.Load` broke on quoted cookie values
+
+**Description:**
+1. `Orchestrator.reserveClaimedTransactions` returned early whenever `opts.OrderID == ""`, assuming a full sync would fetch every stored order for that retailer and reserve its Monarch transaction via `reconcileStoredOrder`. In multi-account setups (`Amazon (personal)` + `Amazon (wife)` or multiple Target accounts) or windowed runs (`-days` / `-max`), orders belonging to another account or outside the window were never reconciled, leaving their claimed Monarch transactions unreserved and vulnerable to re-claiming by an identically priced order.
+2. `config.Load` ran `os.ExpandEnv` on the raw YAML file bytes before `yaml.Unmarshal`. Any double quote or backslash in an expanded environment variable such as `MONARCH_COOKIE` (e.g. `g_state={"i_l":0}`) corrupted the YAML syntax, and `LoadOrEnv_WithPath` silently discarded all `config.yaml` settings on any parse error without warning.
+
+**Test Case:**
+- `TestReserveClaimedTransactions_FullRunReservesUnfetchedOrdersAndLeavesFetchedToReconciliation`
+- `TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates`
+- `TestLoad_EnvExpansionHandlesQuotesInCookieAndLoadWarningOnMalformedYAML`
+
+**Root Cause:**
+- `reserveClaimedTransactions` gated on `opts.OrderID != ""` instead of reserving transactions owned by stored orders absent from the current run's fetched `orders` list.
+- `config.Load` expanded environment variables prior to YAML lexing, and `LoadOrEnv_WithPath` treated syntax errors identically to `os.ErrNotExist`.
+
+**Fix Applied:**
+- Updated `reserveClaimedTransactions` to load `ClaimedTransactionIDs` on all runs, unreserving only orders/refunds present in the current run's fetched batch, and added `SharedUsedTransactionIDs` per provider across `itemize sync` targets (protecting `-dry-run` previews as well).
+- Updated `config.Load` to parse YAML into a `yaml.Node` AST before expanding `${VAR}` on scalar nodes, and updated `LoadOrEnv_WithPath` to emit a warning and populate `cfg.LoadWarning` (surfaced by `itemize doctor`) when an existing `config.yaml` fails to parse.
+
+**Verification:**
+- All regression tests pass under `go test -race ./...`.
+
+**Commit:** Included in the pull request for this fix.
+
+### 2026-11-30: `SyncService` exposed live mutable `*SyncJob` pointers outside `jobsMutex`
+
+**Description:**
+`SyncService.GetSyncJob`, `ListActiveSyncJobs`, and `ListAllSyncJobs` returned raw `*SyncJob` pointers from `s.jobs` after releasing `s.jobsMutex.RLock()`. When `runSyncJob` updated `job.Status`, `job.CompletedAt`, `job.Error`, or `job.Progress` on the background goroutine while an HTTP handler or caller read those fields, Go's race detector reported a `DATA RACE`.
+
+**Test Case:**
+- `TestSyncService_MultiAccountForwardingAndProviderLevelLock`
+- `TestSyncHandler_StartAndStatusWithAccount`
+
+**Root Cause:**
+- `GetSyncJob`, `ListActiveSyncJobs`, and `ListAllSyncJobs` returned internal map pointers directly instead of cloning a snapshot while holding `jobsMutex.RLock()`.
+
+**Fix Applied:**
+- Added `cloneSyncJob` and updated `GetSyncJob`, `ListActiveSyncJobs`, and `ListAllSyncJobs` to return snapshot copies made while holding `s.jobsMutex.RLock()`.
+
+**Verification:**
+- Both tests pass cleanly under `go test -race ./...`.
+
+**Commit:** Included in the pull request for this fix.
+
+### 2026-11-30: `NewCostcoProviderWithLogger` panicked with nil-pointer dereference when `~/.costco/config.json` did not exist
+
+**Description:**
+`costcogo.LoadConfig()` returns `(nil, nil)` when `~/.costco/config.json` has not been created yet. `NewCostcoProviderWithLogger` immediately dereferenced `savedConfig.Email` and `savedConfig.WarehouseNumber` without checking `savedConfig != nil`, causing a runtime `SIGSEGV` panic whenever Costco was invoked on a machine without a saved Costco config file.
+
+**Test Case:**
+- `TestNewCostcoProviderWithLogger_MissingSavedConfigReturnsNotConfigured`
+- `TestNewCostcoProviderWithLogger_MissingSavedConfigFallsBackToAppConfig`
+
+**Root Cause:**
+- `NewCostcoProviderWithLogger` assumed `costcogo.LoadConfig()` either returned a non-nil `*StoredConfig` or a non-nil `error`, ignoring its `(nil, nil)` contract for missing files, and ignored `cfg.Providers.Costco`.
+
+**Fix Applied:**
+- Guarded `savedConfig != nil` and checked `costcogo.LoadTokens()` alongside `cfg.Providers.Costco.{Email, WarehouseNumber}` / `COSTCO_EMAIL` / `COSTCO_WAREHOUSE`.
+- Returned a wrapped `ErrProviderNotConfigured` error when neither saved Costco config/tokens nor app-level Costco config are present.
+
+**Verification:**
+- `TestNewCostcoProviderWithLogger_MissingSavedConfigReturnsNotConfigured` reproduced the `SIGSEGV` panic before the fix and passes after it; `go test ./...` passes.
+
+**Commit:** Included in the pull request for this fix.
+
 ### 2026-11-30: Walmart inline refund collided with parent order in splitter cache and omitted single-category audit fields
 
 **Description:**
