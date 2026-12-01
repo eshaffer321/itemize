@@ -38,6 +38,10 @@ Commands:
   cache clear Clear all cached item mappings
   learn [-days N] [-dry-run] [-provider P] [-yes] [-include-multi-item]
               Learn categories you corrected in Monarch into the cache
+  undo <order-id> [-dry-run] [-yes]
+              Revert Monarch changes for an order and reset local dedup state
+  undo -last [-provider P] [-dry-run] [-yes]
+              Revert the most recently processed order
   owners [list|set|clear]
               List or assign Monarch transaction owners to provider accounts
   version     Print version, commit, and build date (also: -version, --version)

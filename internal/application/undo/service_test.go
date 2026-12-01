@@ -1,0 +1,632 @@
+package undo
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type fakeMonarch struct {
+	txns          map[string]*monarch.TransactionDetails
+	splits        map[string][]*monarch.TransactionSplit
+	getErr        map[string]error
+	getSplitsErr  map[string]error
+	updateErr     error
+	updateSplitEr error
+	setTagsErr    error
+
+	calls            []string
+	updateCalls      []updateCall
+	splitUpdateCalls []splitUpdateCall
+	tagUpdateCalls   []tagUpdateCall
+}
+
+type updateCall struct {
+	id     string
+	params *monarch.UpdateTransactionParams
+}
+
+type splitUpdateCall struct {
+	id     string
+	splits []*monarch.TransactionSplit
+}
+
+type tagUpdateCall struct {
+	id   string
+	tags []string
+}
+
+func (f *fakeMonarch) GetTransaction(_ context.Context, id string) (*monarch.TransactionDetails, error) {
+	if err, ok := f.getErr[id]; ok {
+		return nil, err
+	}
+	tx, ok := f.txns[id]
+	if !ok {
+		return nil, monarch.ErrNotFound
+	}
+	return tx, nil
+}
+
+func (f *fakeMonarch) GetSplits(_ context.Context, id string) ([]*monarch.TransactionSplit, error) {
+	if err, ok := f.getSplitsErr[id]; ok {
+		return nil, err
+	}
+	return f.splits[id], nil
+}
+
+func (f *fakeMonarch) UpdateTransaction(_ context.Context, id string, params *monarch.UpdateTransactionParams) error {
+	f.calls = append(f.calls, "update:"+id)
+	f.updateCalls = append(f.updateCalls, updateCall{id: id, params: params})
+	return f.updateErr
+}
+
+func (f *fakeMonarch) UpdateSplits(_ context.Context, id string, splits []*monarch.TransactionSplit) error {
+	f.calls = append(f.calls, "update_splits:"+id)
+	f.splitUpdateCalls = append(f.splitUpdateCalls, splitUpdateCall{id: id, splits: splits})
+	if f.updateSplitEr != nil {
+		return f.updateSplitEr
+	}
+	f.splits[id] = splits
+	return nil
+}
+
+func (f *fakeMonarch) SetTransactionTags(_ context.Context, id string, tagIDs ...string) error {
+	f.calls = append(f.calls, "set_tags:"+id)
+	f.tagUpdateCalls = append(f.tagUpdateCalls, tagUpdateCall{id: id, tags: tagIDs})
+	return f.setTagsErr
+}
+
+func TestService_SingleCategoryUndo(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewMockRepository()
+	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:       "ORD-SINGLE",
+		Provider:      "costco",
+		TransactionID: "TXN-1",
+		OrderDate:     now,
+		ProcessedAt:   now,
+		OrderTotal:    45.00,
+		Status:        "success",
+	}))
+	require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		OrderID:              "ORD-SINGLE",
+		TransactionID:        "TXN-1",
+		Role:                 storage.SnapshotRoleMatched,
+		OriginalAmount:       -45.00,
+		OriginalDate:         "2026-11-20",
+		OriginalMerchantName: "COSTCO",
+		OriginalCategoryID:   "cat-uncat",
+		OriginalCategoryName: "Uncategorized",
+		OriginalNotes:        "",
+		OriginalNeedsReview:  true,
+		OriginalTagIDs:       []string{},
+		OriginalOwnerUserID:  "user-orig",
+		OwnerModified:        true,
+	}))
+
+	fm := &fakeMonarch{
+		txns: map[string]*monarch.TransactionDetails{
+			"TXN-1": {
+				Transaction: &monarch.Transaction{
+					ID:          "TXN-1",
+					Amount:      -45.00,
+					Date:        monarch.Date{Time: now},
+					Merchant:    &monarch.Merchant{Name: "COSTCO"},
+					Category:    &monarch.TransactionCategory{ID: "cat-groc", Name: "Groceries"},
+					Notes:       "Groceries:\n- Milk $45.00",
+					NeedsReview: false,
+					Tags:        []*monarch.Tag{{ID: "sync-tag", Name: "itemize"}},
+					OwnedByUser: &monarch.HouseholdUser{ID: "user-new", DisplayName: "Bob"},
+				},
+			},
+		},
+		splits: map[string][]*monarch.TransactionSplit{},
+	}
+
+	svc := &Service{Monarch: fm, Store: store}
+	plan, err := svc.Plan(ctx, Options{OrderID: "ORD-SINGLE"})
+	require.NoError(t, err)
+	assert.True(t, plan.HasSnapshots)
+	require.Len(t, plan.Actions, 1)
+	assert.Equal(t, ActionRestore, plan.Actions[0].Kind)
+	assert.False(t, plan.Actions[0].NeedUnsplit)
+	assert.True(t, plan.Actions[0].SetTags)
+	assert.Empty(t, fm.calls, "Plan must make zero Monarch writes")
+	assert.True(t, store.IsProcessed("ORD-SINGLE"), "Plan must not mutate local storage")
+
+	res, err := svc.Apply(ctx, plan)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.TransactionsRestored)
+	assert.Equal(t, 0, res.TransactionsUnsplit)
+	assert.True(t, res.LocalStateReset)
+	assert.Equal(t, []string{"update:TXN-1", "set_tags:TXN-1"}, fm.calls)
+
+	require.Len(t, fm.updateCalls, 1)
+	p := fm.updateCalls[0].params
+	require.NotNil(t, p.CategoryID)
+	assert.Equal(t, "cat-uncat", *p.CategoryID)
+	require.NotNil(t, p.Notes)
+	assert.Equal(t, "", *p.Notes)
+	require.NotNil(t, p.NeedsReview)
+	assert.True(t, *p.NeedsReview)
+	require.NotNil(t, p.OwnerUserID)
+	assert.Equal(t, "user-orig", *p.OwnerUserID)
+
+	require.Len(t, fm.tagUpdateCalls, 1)
+	assert.NotNil(t, fm.tagUpdateCalls[0].tags, "empty tag slice must be non-nil []string{}")
+	assert.Empty(t, fm.tagUpdateCalls[0].tags)
+
+	assert.False(t, store.IsProcessed("ORD-SINGLE"))
+}
+
+func TestService_SplitUndoUnsplitsBeforeUpdateAndLeavesUntouchedOwnerAlone(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewMockRepository()
+	now := time.Date(2026, 11, 21, 10, 0, 0, 0, time.UTC)
+
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:       "ORD-SPLIT",
+		Provider:      "walmart",
+		TransactionID: "TXN-SP",
+		OrderDate:     now,
+		ProcessedAt:   now,
+		OrderTotal:    100.00,
+		SplitCount:    2,
+		Status:        "success",
+	}))
+	require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		OrderID:              "ORD-SPLIT",
+		TransactionID:        "TXN-SP",
+		Role:                 storage.SnapshotRoleMatched,
+		WasSplit:             true,
+		OriginalAmount:       -100.00,
+		OriginalCategoryID:   "cat-shop",
+		OriginalCategoryName: "Shopping",
+		OriginalNotes:        "pre-split note",
+		OriginalNeedsReview:  false,
+		OriginalTagIDs:       []string{"tag-keep"},
+		OwnerModified:        false,
+	}))
+
+	fm := &fakeMonarch{
+		txns: map[string]*monarch.TransactionDetails{
+			"TXN-SP": {
+				Transaction: &monarch.Transaction{
+					ID:          "TXN-SP",
+					Amount:      -100.00,
+					NeedsReview: false,
+					Tags:        []*monarch.Tag{{ID: "tag-keep"}, {ID: "sync-tag"}},
+				},
+			},
+		},
+		splits: map[string][]*monarch.TransactionSplit{
+			"TXN-SP": {
+				{ID: "sp-1", Amount: -60.00, CategoryID: "cat-groc"},
+				{ID: "sp-2", Amount: -40.00, CategoryID: "cat-home"},
+			},
+		},
+	}
+
+	svc := &Service{Monarch: fm, Store: store}
+	plan, err := svc.Plan(ctx, Options{OrderID: "ORD-SPLIT"})
+	require.NoError(t, err)
+	require.Len(t, plan.Actions, 1)
+	assert.True(t, plan.Actions[0].NeedUnsplit)
+	assert.Equal(t, 2, plan.Actions[0].CurrentSplitCount)
+
+	res, err := svc.Apply(ctx, plan)
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.TransactionsRestored)
+	assert.Equal(t, 1, res.TransactionsUnsplit)
+	assert.Equal(t, []string{"update_splits:TXN-SP", "update:TXN-SP", "set_tags:TXN-SP"}, fm.calls)
+	assert.Empty(t, fm.splitUpdateCalls[0].splits)
+	assert.Nil(t, fm.updateCalls[0].params.OwnerUserID, "must leave owner untouched when !OwnerModified")
+	assert.Equal(t, []string{"tag-keep"}, fm.tagUpdateCalls[0].tags)
+	assert.False(t, store.IsProcessed("ORD-SPLIT"))
+}
+
+func TestService_LastAndProviderSelection(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewMockRepository()
+	t1 := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 11, 19, 10, 0, 0, 0, time.UTC)
+
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-W", Provider: "walmart", TransactionID: "TXN-W", ProcessedAt: t1, Status: "success",
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-C", Provider: "costco", TransactionID: "TXN-C", ProcessedAt: t2, Status: "success",
+	}))
+	require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		OrderID: "ORD-W", TransactionID: "TXN-W", OriginalCategoryID: "cat-1",
+	}))
+	require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		OrderID: "ORD-C", TransactionID: "TXN-C", OriginalCategoryID: "cat-2",
+	}))
+
+	fm := &fakeMonarch{
+		txns: map[string]*monarch.TransactionDetails{
+			"TXN-W": {Transaction: &monarch.Transaction{ID: "TXN-W"}},
+			"TXN-C": {Transaction: &monarch.Transaction{ID: "TXN-C"}},
+		},
+		splits: map[string][]*monarch.TransactionSplit{},
+	}
+	svc := &Service{Monarch: fm, Store: store}
+
+	planAll, err := svc.Plan(ctx, Options{Last: true})
+	require.NoError(t, err)
+	assert.Equal(t, "ORD-C", planAll.OrderID)
+
+	planWalmart, err := svc.Plan(ctx, Options{Last: true, Provider: "Walmart"})
+	require.NoError(t, err)
+	assert.Equal(t, "ORD-W", planWalmart.OrderID)
+}
+
+func TestService_ConsolidatedDeletedAndMissingAndLegacyCases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("consolidated order warns about deleted extras and keeps consolidated amount", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-CONS", Provider: "walmart", TransactionID: "TXN-P", Status: "success",
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-CONS", TransactionID: "TXN-P", Role: storage.SnapshotRoleConsolidatedPrimary,
+			WasConsolidated: true, WasSplit: true, OriginalAmount: -30.00, OriginalCategoryID: "cat-orig",
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-CONS", TransactionID: "TXN-D", Role: storage.SnapshotRoleConsolidatedDeleted,
+			WasConsolidated: true, OriginalAmount: -20.00, OriginalDate: "2026-11-10", OriginalMerchantName: "WALMART",
+		}))
+
+		fm := &fakeMonarch{
+			txns: map[string]*monarch.TransactionDetails{
+				"TXN-P": {Transaction: &monarch.Transaction{ID: "TXN-P", Amount: -50.00}},
+			},
+			splits: map[string][]*monarch.TransactionSplit{
+				"TXN-P": {{ID: "sp-1", Amount: -25.00}, {ID: "sp-2", Amount: -25.00}},
+			},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+		plan, err := svc.Plan(ctx, Options{OrderID: "ORD-CONS"})
+		require.NoError(t, err)
+		require.Len(t, plan.Actions, 2)
+		assert.Equal(t, ActionRestore, plan.Actions[0].Kind)
+		assert.Nil(t, plan.Actions[0].UpdateParams.Amount, "must never alter consolidated transaction amount")
+		assert.NotEmpty(t, plan.Actions[0].Warnings)
+		assert.Equal(t, ActionCannotRestoreDeleted, plan.Actions[1].Kind)
+		assert.Contains(t, plan.Actions[1].Warnings[0], "TXN-D")
+
+		res, err := svc.Apply(ctx, plan)
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.TransactionsRestored)
+		assert.Equal(t, 1, res.TransactionsUnsplit)
+		assert.True(t, res.LocalStateReset)
+	})
+
+	t.Run("legacy without snapshot unsplits when split exists and leaves unsplit untouched", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-LEG-SPLIT", Provider: "costco", TransactionID: "TXN-LS", Status: "success",
+		}))
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-LEG-SINGLE", Provider: "costco", TransactionID: "TXN-L1", Status: "success",
+		}))
+
+		fm := &fakeMonarch{
+			txns: map[string]*monarch.TransactionDetails{
+				"TXN-LS": {Transaction: &monarch.Transaction{ID: "TXN-LS", Amount: -60.00}},
+				"TXN-L1": {Transaction: &monarch.Transaction{ID: "TXN-L1", Amount: -20.00}},
+			},
+			splits: map[string][]*monarch.TransactionSplit{
+				"TXN-LS": {{ID: "s1"}, {ID: "s2"}},
+			},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+
+		planSplit, err := svc.Plan(ctx, Options{OrderID: "ORD-LEG-SPLIT"})
+		require.NoError(t, err)
+		assert.False(t, planSplit.HasSnapshots)
+		require.Len(t, planSplit.Actions, 1)
+		assert.Equal(t, ActionLegacyUnsplitOnly, planSplit.Actions[0].Kind)
+
+		resSplit, err := svc.Apply(ctx, planSplit)
+		require.NoError(t, err)
+		assert.Equal(t, 1, resSplit.TransactionsUnsplit)
+		assert.Equal(t, []string{"update_splits:TXN-LS"}, fm.calls)
+		assert.False(t, store.IsProcessed("ORD-LEG-SPLIT"))
+
+		fm.calls = nil
+		planSingle, err := svc.Plan(ctx, Options{OrderID: "ORD-LEG-SINGLE"})
+		require.NoError(t, err)
+		require.Len(t, planSingle.Actions, 1)
+		assert.Equal(t, ActionLegacyNoSnapshot, planSingle.Actions[0].Kind)
+
+		resSingle, err := svc.Apply(ctx, planSingle)
+		require.NoError(t, err)
+		assert.Equal(t, 0, resSingle.TransactionsRestored)
+		assert.Empty(t, fm.calls)
+		assert.False(t, store.IsProcessed("ORD-LEG-SINGLE"))
+	})
+
+	t.Run("missing Monarch transaction resets local state with warning", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-MISS", Provider: "amazon", TransactionID: "TXN-GONE", Status: "success",
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-MISS", TransactionID: "TXN-GONE", OriginalCategoryID: "cat-1",
+		}))
+
+		fm := &fakeMonarch{
+			txns:   map[string]*monarch.TransactionDetails{},
+			splits: map[string][]*monarch.TransactionSplit{},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+		plan, err := svc.Plan(ctx, Options{OrderID: "ORD-MISS"})
+		require.NoError(t, err)
+		require.Len(t, plan.Actions, 1)
+		assert.Equal(t, ActionMissingInMonarch, plan.Actions[0].Kind)
+
+		res, err := svc.Apply(ctx, plan)
+		require.NoError(t, err)
+		assert.Equal(t, 0, res.TransactionsRestored)
+		assert.True(t, res.LocalStateReset)
+		assert.NotEmpty(t, res.Warnings)
+		assert.False(t, store.IsProcessed("ORD-MISS"))
+	})
+}
+
+func TestService_ErrorsAndFailurePreservesState(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewMockRepository()
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-DRY", Provider: "walmart", Status: "dry-run", DryRun: true,
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-REV", Provider: "walmart", Status: "reverted",
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-FAIL", Provider: "walmart", Status: "failed",
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-OK", Provider: "walmart", TransactionID: "TXN-OK", Status: "success",
+	}))
+	require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		OrderID: "ORD-OK", TransactionID: "TXN-OK", OriginalCategoryID: "cat-1",
+	}))
+
+	fm := &fakeMonarch{
+		txns: map[string]*monarch.TransactionDetails{
+			"TXN-OK": {Transaction: &monarch.Transaction{ID: "TXN-OK"}},
+		},
+		splits:    map[string][]*monarch.TransactionSplit{},
+		updateErr: errors.New("monarch 500"),
+	}
+	svc := &Service{Monarch: fm, Store: store}
+
+	_, err := svc.Plan(ctx, Options{})
+	require.Error(t, err)
+	_, err = svc.Plan(ctx, Options{OrderID: "ORD-1", Last: true})
+	require.Error(t, err)
+	_, err = svc.Plan(ctx, Options{OrderID: "ORD-1", Provider: "walmart"})
+	require.Error(t, err)
+	_, err = svc.Plan(ctx, Options{OrderID: "UNKNOWN"})
+	require.Error(t, err)
+	_, err = svc.Plan(ctx, Options{OrderID: "ORD-DRY"})
+	require.Error(t, err)
+	_, err = svc.Plan(ctx, Options{OrderID: "ORD-REV"})
+	require.Error(t, err)
+	_, err = svc.Plan(ctx, Options{OrderID: "ORD-FAIL"})
+	require.Error(t, err)
+
+	plan, err := svc.Plan(ctx, Options{OrderID: "ORD-OK"})
+	require.NoError(t, err)
+	_, err = svc.Apply(ctx, plan)
+	require.Error(t, err)
+	assert.True(t, store.IsProcessed("ORD-OK"), "Monarch failure must not mark order reverted")
+	snaps, err := store.GetTransactionSnapshots("ORD-OK")
+	require.NoError(t, err)
+	assert.Len(t, snaps, 1, "snapshot must stay active for retry after Monarch error")
+}
+
+func TestService_EdgeCasesAndApplyFailures(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("posted_replacement deduplicates against superseded pending snapshot", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-PEND", Provider: "costco", TransactionID: "TXN-POST", Status: "success",
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-PEND", TransactionID: "TXN-PEND", Role: storage.SnapshotRoleMatched, OriginalCategoryID: "cat-pend",
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-PEND", TransactionID: "TXN-POST", Role: storage.SnapshotRolePostedReplacement, OriginalCategoryID: "cat-post",
+		}))
+
+		fm := &fakeMonarch{
+			txns: map[string]*monarch.TransactionDetails{
+				// Pending ID redirects to posted TXN-POST
+				"TXN-PEND": {Transaction: &monarch.Transaction{ID: "TXN-POST", Amount: -25.00}},
+				"TXN-POST": {Transaction: &monarch.Transaction{ID: "TXN-POST", Amount: -25.00}},
+			},
+			splits: map[string][]*monarch.TransactionSplit{},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+		plan, err := svc.Plan(ctx, Options{OrderID: "ORD-PEND"})
+		require.NoError(t, err)
+		require.Len(t, plan.Actions, 1)
+		assert.Equal(t, storage.SnapshotRolePostedReplacement, plan.Actions[0].Role)
+		assert.Equal(t, "TXN-POST", plan.Actions[0].TargetTransactionID)
+		assert.Equal(t, "cat-post", *plan.Actions[0].UpdateParams.CategoryID)
+	})
+
+	t.Run("empty OriginalCategoryID warns and leaves CategoryID nil", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-NOCAT", Provider: "costco", TransactionID: "TXN-NC", Status: "success",
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-NOCAT", TransactionID: "TXN-NC", OriginalNotes: "kept",
+		}))
+		fm := &fakeMonarch{
+			txns:   map[string]*monarch.TransactionDetails{"TXN-NC": {Transaction: &monarch.Transaction{ID: "TXN-NC", Notes: "changed"}}},
+			splits: map[string][]*monarch.TransactionSplit{},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+		plan, err := svc.Plan(ctx, Options{OrderID: "ORD-NOCAT"})
+		require.NoError(t, err)
+		require.Len(t, plan.Actions, 1)
+		assert.Nil(t, plan.Actions[0].UpdateParams.CategoryID)
+		assert.NotEmpty(t, plan.Actions[0].Warnings)
+	})
+
+	t.Run("legacy multi-delivery and empty transaction ID", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		recMD := &storage.ProcessingRecord{
+			OrderID: "ORD-LEG-MD", Provider: "walmart", TransactionID: "TXN-PRIM", Status: "success",
+		}
+		require.NoError(t, recMD.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{
+			IsMultiDelivery:           true,
+			OriginalTransactionIDs:    []string{"TXN-PRIM", "TXN-DEL-1"},
+			ConsolidatedTransactionID: "TXN-PRIM",
+		}))
+		require.NoError(t, store.SaveRecord(recMD))
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-LEG-EMPTY", Provider: "amazon", Status: "success",
+		}))
+
+		fm := &fakeMonarch{
+			txns:   map[string]*monarch.TransactionDetails{"TXN-PRIM": {Transaction: &monarch.Transaction{ID: "TXN-PRIM"}}},
+			splits: map[string][]*monarch.TransactionSplit{},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+
+		planMD, err := svc.Plan(ctx, Options{OrderID: "ORD-LEG-MD"})
+		require.NoError(t, err)
+		require.Len(t, planMD.Actions, 2)
+		assert.Equal(t, ActionCannotRestoreDeleted, planMD.Actions[0].Kind)
+		assert.Equal(t, "TXN-DEL-1", planMD.Actions[0].TransactionID)
+		assert.Equal(t, ActionLegacyNoSnapshot, planMD.Actions[1].Kind)
+
+		planEmpty, err := svc.Plan(ctx, Options{OrderID: "ORD-LEG-EMPTY"})
+		require.NoError(t, err)
+		assert.Empty(t, planEmpty.Actions)
+		assert.GreaterOrEqual(t, len(planEmpty.Warnings), 2)
+	})
+
+	t.Run("Plan -last errors when empty DB", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		svc := &Service{Monarch: &fakeMonarch{}, Store: store}
+		_, err := svc.Plan(ctx, Options{Last: true})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no processed orders found")
+		_, err = svc.Plan(ctx, Options{Last: true, Provider: "target"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `provider "target"`)
+	})
+
+	t.Run("Apply failure on UpdateSplits or SetTransactionTags preserves local state", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-ERR-SP", Provider: "costco", TransactionID: "TXN-ES", Status: "success",
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-ERR-SP", TransactionID: "TXN-ES", WasSplit: true, OriginalCategoryID: "cat-1",
+		}))
+
+		fm := &fakeMonarch{
+			txns:          map[string]*monarch.TransactionDetails{"TXN-ES": {Transaction: &monarch.Transaction{ID: "TXN-ES"}}},
+			splits:        map[string][]*monarch.TransactionSplit{"TXN-ES": {{ID: "s1"}}},
+			updateSplitEr: errors.New("split error"),
+		}
+		svc := &Service{Monarch: fm, Store: store}
+		plan, err := svc.Plan(ctx, Options{OrderID: "ORD-ERR-SP"})
+		require.NoError(t, err)
+		_, err = svc.Apply(ctx, plan)
+		require.Error(t, err)
+		assert.True(t, store.IsProcessed("ORD-ERR-SP"))
+
+		fm.updateSplitEr = nil
+		fm.setTagsErr = errors.New("tags error")
+		_, err = svc.Apply(ctx, plan)
+		require.Error(t, err)
+		assert.True(t, store.IsProcessed("ORD-ERR-SP"))
+	})
+
+	t.Run("consolidated primary preserves migrated user tags from deleted extras", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-TAGS", Provider: "walmart", TransactionID: "TXN-P", Status: "success",
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-TAGS", TransactionID: "TXN-P", Role: storage.SnapshotRoleConsolidatedPrimary,
+			WasConsolidated: true, OriginalCategoryID: "cat-1", OriginalTagIDs: []string{"tag-p"},
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID: "ORD-TAGS", TransactionID: "TXN-D", Role: storage.SnapshotRoleConsolidatedDeleted,
+			WasConsolidated: true, OriginalTagIDs: []string{"tag-d"},
+		}))
+
+		fm := &fakeMonarch{
+			txns: map[string]*monarch.TransactionDetails{
+				"TXN-P": {Transaction: &monarch.Transaction{
+					ID:     "TXN-P",
+					Amount: -50.00,
+					Tags:   []*monarch.Tag{{ID: "tag-p"}, {ID: "tag-d"}, {ID: "sync-tag"}},
+				}},
+			},
+			splits: map[string][]*monarch.TransactionSplit{},
+		}
+		svc := &Service{Monarch: fm, Store: store}
+		plan, err := svc.Plan(ctx, Options{OrderID: "ORD-TAGS"})
+		require.NoError(t, err)
+		require.Len(t, plan.Actions, 2)
+		assert.Equal(t, []string{"tag-p", "tag-d"}, plan.Actions[0].TargetTagIDs)
+		assert.Contains(t, plan.Actions[0].Warnings[0], "1 tag(s) from deleted charges will be preserved")
+	})
+
+	t.Run("buildRestoreChanges compares IDs cleanly and truncates UTF-8 by runes", func(t *testing.T) {
+		liveTx := &monarch.Transaction{
+			ID:          "TXN-DIFF",
+			Category:    &monarch.TransactionCategory{ID: "cat-1", Name: "Groceries"},
+			OwnedByUser: &monarch.HouseholdUser{ID: "user-1", DisplayName: "Alice"},
+			Notes:       "abc",
+			NeedsReview: false,
+		}
+		snap := storage.TransactionSnapshot{
+			OriginalCategoryID:  "cat-1",
+			OriginalNotes:       "abc",
+			OriginalNeedsReview: false,
+			OriginalOwnerUserID: "user-1",
+			OwnerModified:       true,
+		}
+		changes := buildRestoreChanges(liveTx, nil, snap, false, nil)
+		assert.Empty(t, changes, "matching IDs must not emit spurious Owner or Category diff")
+
+		utf8Note := "日本語テスト文字列が長すぎる場合にマルチバイト文字が途中で切れないことの確認用テキストですabcdefghijklmnopqrstuvwxyz"
+		quoted := quoteOrEmpty(utf8Note)
+		assert.True(t, len([]rune(quoted)) < len([]rune(utf8Note)))
+		assert.Contains(t, quoted, "...")
+	})
+
+	t.Run("MonarchAdapter handles nil client and SetTransactionTags empty slice", func(t *testing.T) {
+		adapter := MonarchAdapter{}
+		_, err := adapter.GetTransaction(ctx, "1")
+		require.Error(t, err)
+		_, err = adapter.GetSplits(ctx, "1")
+		require.Error(t, err)
+		require.Error(t, adapter.UpdateTransaction(ctx, "1", &monarch.UpdateTransactionParams{}))
+		require.Error(t, adapter.UpdateSplits(ctx, "1", nil))
+		require.NoError(t, adapter.SetTransactionTags(ctx, "1"))
+	})
+}

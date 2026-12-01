@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
@@ -208,8 +209,61 @@ func NewOrchestrator(
 		storage:              store,
 		logger:               logger,
 	}
+	if store != nil {
+		orch.syncMeta.RecordSnapshot = orch.recordTransactionSnapshot
+	}
 	orch.applySyncMetadataConfig()
 	return orch
+}
+
+func (o *Orchestrator) recordTransactionSnapshot(ctx context.Context, data handlers.TransactionSnapshotData) error {
+	if o == nil || o.storage == nil || auditDryRun(ctx) {
+		return nil
+	}
+	orderID := auditOrderID(ctx)
+	if orderID == "" {
+		orderID = strings.TrimSuffix(data.OrderID, "#refund")
+	}
+	role := data.Role
+	if role == "" {
+		if strings.HasSuffix(data.OrderID, "#refund") ||
+			strings.HasPrefix(orderID, "amazon-refund:") ||
+			strings.HasPrefix(orderID, "amazon-refund-group:") ||
+			data.OrderID == "amazon-refund-group" {
+			role = storage.SnapshotRoleRefund
+		} else {
+			role = storage.SnapshotRoleMatched
+		}
+	}
+	data.OrderID = orderID
+	data.Role = role
+	return o.storage.SaveTransactionSnapshot(snapshotFromHandlerData(o.runID, data, false))
+}
+
+func snapshotFromHandlerData(runID int64, data handlers.TransactionSnapshotData, wasConsolidated bool) *storage.TransactionSnapshot {
+	tagIDs := data.OriginalTagIDs
+	if tagIDs == nil {
+		tagIDs = []string{}
+	}
+	return &storage.TransactionSnapshot{
+		RunID:                runID,
+		OrderID:              data.OrderID,
+		TransactionID:        data.TransactionID,
+		Role:                 data.Role,
+		WasSplit:             data.WasSplit,
+		WasConsolidated:      wasConsolidated,
+		OriginalAmount:       data.OriginalAmount,
+		OriginalDate:         data.OriginalDate,
+		OriginalAccountID:    data.OriginalAccountID,
+		OriginalMerchantName: data.OriginalMerchantName,
+		OriginalCategoryID:   data.OriginalCategoryID,
+		OriginalCategoryName: data.OriginalCategoryName,
+		OriginalNotes:        data.OriginalNotes,
+		OriginalNeedsReview:  data.OriginalNeedsReview,
+		OriginalTagIDs:       tagIDs,
+		OriginalOwnerUserID:  data.OriginalOwnerUserID,
+		OwnerModified:        data.OwnerModified,
+	}
 }
 
 func (o *Orchestrator) applySyncMetadataConfig() {

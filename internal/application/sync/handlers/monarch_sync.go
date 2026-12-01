@@ -24,6 +24,76 @@ type SyncMetadataConfig struct {
 	//   - pointer to "": set owner to Shared (JSON null)
 	//   - pointer to userID: assign to that household user ID
 	OwnerUserID *string
+	// RecordSnapshot, when set, persists the pre-mutation Monarch transaction
+	// state before ApplySingleTransaction or ApplySplitTransaction writes.
+	RecordSnapshot SnapshotRecorder
+}
+
+// TransactionSnapshotData captures a Monarch transaction's state before itemize mutates it.
+type TransactionSnapshotData struct {
+	OrderID              string
+	TransactionID        string
+	Role                 string
+	WasSplit             bool
+	OriginalAmount       float64
+	OriginalDate         string
+	OriginalAccountID    string
+	OriginalMerchantName string
+	OriginalCategoryID   string
+	OriginalCategoryName string
+	OriginalNotes        string
+	OriginalNeedsReview  bool
+	OriginalTagIDs       []string
+	OriginalOwnerUserID  string
+	OwnerModified        bool
+}
+
+// SnapshotRecorder persists pre-mutation transaction state before Monarch writes.
+type SnapshotRecorder func(ctx context.Context, snap TransactionSnapshotData) error
+
+// BuildTransactionSnapshot extracts pre-mutation fields from a Monarch transaction.
+func BuildTransactionSnapshot(
+	orderID string,
+	tx *monarch.Transaction,
+	role string,
+	wasSplit bool,
+	ownerModified bool,
+) TransactionSnapshotData {
+	if tx == nil {
+		return TransactionSnapshotData{}
+	}
+	tagIDs, _ := MergeTagIDs(tx.Tags)
+	if tagIDs == nil {
+		tagIDs = []string{}
+	}
+	snap := TransactionSnapshotData{
+		OrderID:             orderID,
+		TransactionID:       tx.ID,
+		Role:                role,
+		WasSplit:            wasSplit,
+		OriginalAmount:      tx.Amount,
+		OriginalNotes:       tx.Notes,
+		OriginalNeedsReview: tx.NeedsReview,
+		OriginalTagIDs:      tagIDs,
+		OwnerModified:       ownerModified,
+	}
+	if !tx.Date.IsZero() {
+		snap.OriginalDate = tx.Date.Format("2006-01-02")
+	}
+	if tx.Account != nil {
+		snap.OriginalAccountID = tx.Account.ID
+	}
+	if tx.Merchant != nil {
+		snap.OriginalMerchantName = tx.Merchant.Name
+	}
+	if tx.Category != nil {
+		snap.OriginalCategoryID = tx.Category.ID
+		snap.OriginalCategoryName = tx.Category.Name
+	}
+	if tx.OwnedByUser != nil {
+		snap.OriginalOwnerUserID = tx.OwnedByUser.ID
+	}
+	return snap
 }
 
 // OwnerMatches reports whether actual matches the desired OwnerUserID config.
@@ -156,6 +226,15 @@ func ApplySingleTransaction(
 		ownerID := *cfg.OwnerUserID
 		params.OwnerUserID = &ownerID
 	}
+	if cfg.RecordSnapshot != nil {
+		snap := BuildTransactionSnapshot(orderID, tx, "", false, cfg.OwnerUserID != nil)
+		if err := cfg.RecordSnapshot(ctx, snap); err != nil {
+			logSyncWarn(logger, "Failed to record pre-sync transaction snapshot",
+				"order_id", orderID,
+				"transaction_id", tx.ID,
+				"error", err)
+		}
+	}
 	if err := client.UpdateTransaction(ctx, tx.ID, params); err != nil {
 		return err
 	}
@@ -211,6 +290,15 @@ func ApplySplitTransaction(
 			ownerID := *cfg.OwnerUserID
 			cp.OwnerUserID = &ownerID
 			splitsToWrite[i] = &cp
+		}
+	}
+	if cfg.RecordSnapshot != nil {
+		snap := BuildTransactionSnapshot(orderID, tx, "", true, cfg.OwnerUserID != nil)
+		if err := cfg.RecordSnapshot(ctx, snap); err != nil {
+			logSyncWarn(logger, "Failed to record pre-sync split transaction snapshot",
+				"order_id", orderID,
+				"transaction_id", tx.ID,
+				"error", err)
 		}
 	}
 	if err := client.UpdateSplits(ctx, tx.ID, splitsToWrite); err != nil {
