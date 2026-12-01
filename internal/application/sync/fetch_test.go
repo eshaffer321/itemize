@@ -1,13 +1,18 @@
 package sync
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"net/http"
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -175,5 +180,88 @@ func TestOrchestrator_ResolveSyncTag(t *testing.T) {
 			logger:    reconciliationTestLogger(),
 		}
 		require.Error(t, orch2.resolveSyncTag(ctx, Options{}))
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func newTestMonarchClientWithStatus(t *testing.T, statusCode int, body string) *monarch.Client {
+	t.Helper()
+	httpClient := &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "application/json")
+			return &http.Response{
+				StatusCode: statusCode,
+				Header:     hdr,
+				Body:       io.NopCloser(bytes.NewBufferString(body)),
+			}, nil
+		}),
+	}
+	mClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL:    "https://monarch.test",
+		HTTPClient: httpClient,
+		Cookie:     "session_id=test",
+	})
+	require.NoError(t, err)
+	return mClient
+}
+
+func TestOrchestrator_Run_FailsFastOnMonarchAuthBeforeFetchingOrders(t *testing.T) {
+	mClient := newTestMonarchClientWithStatus(t, http.StatusUnauthorized, `{"error":"not authenticated"}`)
+
+	mockProvider := new(MockProvider)
+	mockProvider.On("DisplayName").Return("Walmart")
+
+	store := storage.NewMockRepository()
+	orch := NewOrchestrator(mockProvider, &clients.Clients{Monarch: mClient}, store, reconciliationTestLogger())
+
+	res, runErr := orch.Run(context.Background(), Options{
+		DryRun:       true,
+		LookbackDays: 14,
+	})
+
+	require.Error(t, runErr)
+	assert.Nil(t, res)
+	assert.ErrorIs(t, runErr, ErrMonarchAuth)
+	assert.True(t, IsMonarchAuthError(runErr))
+	assert.Contains(t, runErr.Error(), "monarch session expired or rejected (MONARCH_COOKIE)")
+	assert.False(t, isProviderAuthFailure(runErr), "Monarch 401 must never be misclassified as a retail provider auth failure")
+	mockProvider.AssertNotCalled(t, "FetchOrders", mock.Anything, mock.Anything)
+}
+
+func TestOrchestrator_FetchMonarchTransactions_AttributesMonarchAuthAndNetworkErrors(t *testing.T) {
+	t.Run("401 wraps ErrMonarchAuth and names MONARCH_COOKIE", func(t *testing.T) {
+		mClient := newTestMonarchClientWithStatus(t, http.StatusUnauthorized, `{"error":"not authenticated"}`)
+
+		mockProvider := new(MockProvider)
+		mockProvider.On("DisplayName").Return("Walmart").Maybe()
+		orch := NewOrchestrator(mockProvider, &clients.Clients{Monarch: mClient}, nil, reconciliationTestLogger())
+
+		_, fetchErr := orch.fetchMonarchTransactions(context.Background(), Options{LookbackDays: 14})
+		require.Error(t, fetchErr)
+		assert.ErrorIs(t, fetchErr, ErrMonarchAuth)
+		assert.True(t, IsMonarchAuthError(fetchErr))
+		assert.Contains(t, fetchErr.Error(), "MONARCH_COOKIE")
+		assert.False(t, isProviderAuthFailure(fetchErr))
+	})
+
+	t.Run("502 names Monarch without ErrMonarchAuth", func(t *testing.T) {
+		mClient := newTestMonarchClientWithStatus(t, http.StatusBadGateway, `bad gateway`)
+
+		mockProvider := new(MockProvider)
+		mockProvider.On("DisplayName").Return("Walmart").Maybe()
+		orch := NewOrchestrator(mockProvider, &clients.Clients{Monarch: mClient}, nil, reconciliationTestLogger())
+
+		_, fetchErr := orch.fetchMonarchTransactions(context.Background(), Options{LookbackDays: 14})
+		require.Error(t, fetchErr)
+		assert.NotErrorIs(t, fetchErr, ErrMonarchAuth)
+		assert.False(t, IsMonarchAuthError(fetchErr))
+		assert.Contains(t, fetchErr.Error(), "failed to fetch Monarch transactions")
+		assert.False(t, isProviderAuthFailure(fetchErr))
 	})
 }

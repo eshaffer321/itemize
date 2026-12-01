@@ -1,6 +1,7 @@
 package clients
 
 import (
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -320,4 +321,27 @@ func TestNewClients_WiresMonarchSyncTagAndReviewSettings(t *testing.T) {
 	assert.Equal(t, config.DefaultSyncTagColor, c.SyncTagColor)
 	require.NotNil(t, c.ReviewLowConfidence)
 	assert.False(t, *c.ReviewLowConfidence)
+}
+
+func TestWrapMonarchError_AndIsMonarchAuthError(t *testing.T) {
+	assert.NoError(t, WrapMonarchError("load Monarch categories", nil))
+	assert.False(t, IsMonarchAuthError(nil))
+	assert.False(t, IsRawMonarchAuthError(nil))
+
+	raw401 := errors.New("failed to get transactions: not authenticated")
+	wrapped := WrapMonarchError("fetch Monarch transactions", raw401)
+	require.Error(t, wrapped)
+	assert.ErrorIs(t, wrapped, ErrMonarchAuth)
+	assert.True(t, IsMonarchAuthError(wrapped))
+	assert.Equal(t, wrapped, WrapMonarchError("fetch Monarch transactions", wrapped))
+
+	missingCookieErr := errors.New("monarch cookie not set: set MONARCH_COOKIE")
+	assert.True(t, IsMonarchAuthError(missingCookieErr))
+
+	providerAuthErr := errors.New("amazon auth check failed: not authenticated")
+	assert.False(t, IsMonarchAuthError(providerAuthErr))
+
+	serverErr := WrapMonarchError("load Monarch categories", errors.New("502 bad gateway"))
+	assert.False(t, IsMonarchAuthError(serverErr))
+	assert.Contains(t, serverErr.Error(), "failed to load Monarch categories")
 }

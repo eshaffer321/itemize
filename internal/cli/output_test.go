@@ -143,3 +143,51 @@ func TestRenderOrderReport_SkippedByUserAndUserSourceCounts(t *testing.T) {
 	}, nil, true, true)
 	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 2 user")
 }
+
+func TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip(t *testing.T) {
+	t.Run("Monarch auth failure during walmart sync points to MONARCH_COOKIE and doctor", func(t *testing.T) {
+		var buf bytes.Buffer
+		monarchErr := errors.Join(sync.ErrMonarchAuth, errors.New("failed to get transaction categories: not authenticated"))
+		FprintSyncError(&buf, "Sync failed", "walmart", "", "", monarchErr)
+
+		out := buf.String()
+		assert.Contains(t, out, "Error: Sync failed:")
+		assert.Contains(t, out, "MONARCH_COOKIE")
+		assert.Contains(t, out, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, out, "Tip: run 'itemize doctor'")
+		assert.NotContains(t, out, "~/.walmart-api/cookies.json")
+	})
+
+	t.Run("Walmart auth failure points to Walmart cookie fix and doctor", func(t *testing.T) {
+		var buf bytes.Buffer
+		walmartErr := errors.New("failed to fetch orders: failed to fetch walmart orders: access denied - cookies expired, please update from browser")
+		FprintSyncError(&buf, "Sync failed", "walmart", "", "", walmartErr)
+
+		out := buf.String()
+		assert.Contains(t, out, "Error: Sync failed:")
+		assert.Contains(t, out, "Fix: save Walmart browser cookies to ~/.walmart-api/cookies.json")
+		assert.Contains(t, out, "Tip: run 'itemize doctor'")
+		assert.NotContains(t, out, "MONARCH_COOKIE")
+	})
+
+	t.Run("Multi-sync preflight Monarch failure points to MONARCH_COOKIE and doctor", func(t *testing.T) {
+		var buf bytes.Buffer
+		preflightErr := errors.New("monarch preflight failed: monarch session expired or rejected (MONARCH_COOKIE): not authenticated")
+		FprintSyncError(&buf, "", "", "", "", preflightErr)
+
+		out := buf.String()
+		assert.Contains(t, out, "Error: monarch preflight failed:")
+		assert.Contains(t, out, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, out, "Tip: run 'itemize doctor'")
+	})
+
+	t.Run("Generic runtime failure includes doctor tip without misattributed Fix", func(t *testing.T) {
+		var buf bytes.Buffer
+		FprintSyncError(&buf, "Sync failed", "walmart", "", "", errors.New("sqlite database is locked"))
+
+		out := buf.String()
+		assert.Contains(t, out, "Error: Sync failed: sqlite database is locked")
+		assert.NotContains(t, out, "Fix:")
+		assert.Contains(t, out, "Tip: run 'itemize doctor'")
+	})
+}

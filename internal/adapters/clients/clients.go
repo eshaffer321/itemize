@@ -2,6 +2,7 @@ package clients
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -18,7 +19,71 @@ const (
 	providerAnthropic     = "anthropic"
 	defaultAnthropicModel = "claude-haiku-4-5"
 	bothKeysWarningMsg    = "both OPENAI_API_KEY and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
+
+	// MonarchCookieFixHint is the actionable instruction shown when Monarch rejects MONARCH_COOKIE.
+	MonarchCookieFixHint = "copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE"
+	// MonarchCookieSetHint is shown when MONARCH_COOKIE is unset.
+	MonarchCookieSetHint = `export MONARCH_COOKIE="sessionid=...; csrftoken=..."`
 )
+
+// ErrMonarchAuth indicates that Monarch rejected the configured session cookie
+// (HTTP 401/403 or expired session) or that MONARCH_COOKIE is missing.
+var ErrMonarchAuth = errors.New("monarch session expired or rejected (MONARCH_COOKIE)")
+
+// WrapMonarchError wraps an error returned by a Monarch API call so auth failures
+// carry ErrMonarchAuth (naming MONARCH_COOKIE explicitly) and non-auth failures
+// name the Monarch operation that failed.
+func WrapMonarchError(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrMonarchAuth) {
+		return err
+	}
+	if IsRawMonarchAuthError(err) {
+		return fmt.Errorf("%w: %w", ErrMonarchAuth, err)
+	}
+	return fmt.Errorf("failed to %s: %w", action, err)
+}
+
+// IsRawMonarchAuthError reports whether an error returned directly by monarch-go
+// indicates an unauthenticated or expired Monarch session. Note that monarch-go's
+// internal transport returns its own "not authenticated" / "session expired"
+// error values distinct from pkg/monarch sentinels, so both are checked.
+func IsRawMonarchAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMonarchAuth) || monarch.IsAuthError(err) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "not authenticated") ||
+		strings.Contains(lower, "session expired") ||
+		strings.Contains(lower, "multi-factor authentication required") ||
+		strings.Contains(lower, "login failed")
+}
+
+// IsMonarchAuthError reports whether err is a Monarch authentication/cookie error
+// (as opposed to a retail provider authentication error).
+func IsMonarchAuthError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrMonarchAuth) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	if !strings.Contains(lower, "monarch") {
+		return false
+	}
+	return strings.Contains(lower, "not authenticated") ||
+		strings.Contains(lower, "session expired") ||
+		strings.Contains(lower, "cookie not set") ||
+		strings.Contains(lower, "unauthorized") ||
+		strings.Contains(lower, "401") ||
+		strings.Contains(lower, "403")
+}
 
 // LLMClient combines ChatClient with a zero-token HealthCheck for diagnostics.
 type LLMClient interface {

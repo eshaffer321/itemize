@@ -995,3 +995,34 @@ func TestFlagParsers_Direct(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+func TestRouter_SyncErrorHints(t *testing.T) {
+	t.Run("walmart sync failing on Monarch cookie prints MONARCH_COOKIE fix and doctor tip", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				return nil, &stagedError{
+					stage: "sync",
+					err:   errors.Join(sync.ErrMonarchAuth, errors.New("failed to get transaction categories: not authenticated")),
+				}
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"walmart", "-dry-run"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
+		assert.NotContains(t, stderr, "~/.walmart-api/cookies.json")
+	})
+
+	t.Run("learn failing on Monarch cookie prints MONARCH_COOKIE fix and doctor tip", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunLearn: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+				return errors.Join(sync.ErrMonarchAuth, errors.New("not authenticated"))
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"learn"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
+	})
+}

@@ -15,6 +15,14 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
+// ErrMonarchAuth aliases clients.ErrMonarchAuth for callers in sync and cli.
+var ErrMonarchAuth = clients.ErrMonarchAuth
+
+// IsMonarchAuthError reports whether err is a Monarch session/cookie auth failure.
+func IsMonarchAuthError(err error) bool {
+	return clients.IsMonarchAuthError(err)
+}
+
 // Data fetching functions for the sync orchestrator.
 // These handle retrieving orders, transactions, and categories from external sources.
 
@@ -94,7 +102,7 @@ func (o *Orchestrator) fetchMonarchTransactions(ctx context.Context, opts Option
 		Execute(ctx)
 	if err != nil {
 		o.logProviderFetch("monarch_transactions", request, nil, err, time.Since(started), 0, 0)
-		return nil, fmt.Errorf("failed to fetch transactions: %w", err)
+		return nil, clients.WrapMonarchError("fetch Monarch transactions", err)
 	}
 
 	// Filter for provider transactions (excluding splits)
@@ -135,7 +143,7 @@ func (o *Orchestrator) fetchCategories(ctx context.Context) ([]categorizer.Categ
 		"category_count": len(categories),
 	}, err, time.Since(started), 0, 0)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to load categories: %w", err)
+		return nil, nil, clients.WrapMonarchError("load Monarch categories", err)
 	}
 
 	catCategories := FilterMonarchCategories(categories, o.clients.ExcludeCategories)
@@ -186,7 +194,7 @@ func (o *Orchestrator) resolveSyncTag(ctx context.Context, opts Options) error {
 		"tag_count": len(tags),
 	}, err, time.Since(started), 0, 0)
 	if err != nil {
-		return fmt.Errorf("failed to list Monarch tags: %w", err)
+		return clients.WrapMonarchError("list Monarch tags", err)
 	}
 
 	if matched := findMonarchTagByName(tags, tagName); matched != nil {

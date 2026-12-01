@@ -269,16 +269,25 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	// 2. Fetch orders from provider
-	orders, err := o.fetchOrders(ctx, opts)
+	// Testing mode (no Monarch/LLM clients configured): exercise provider order fetch only.
+	if o.clients == nil {
+		if _, err := o.fetchOrders(ctx, opts); err != nil {
+			o.completeFailedRun(1)
+			return nil, err
+		}
+		return result, nil
+	}
+
+	// 2. Verify Monarch session & load categories/transactions BEFORE scraping slow,
+	// rate-limited retail providers so an expired MONARCH_COOKIE fails in ~250ms.
+	catCategories, monarchCategories, err := o.fetchCategories(ctx)
 	if err != nil {
 		o.completeFailedRun(1)
 		return nil, err
 	}
-
-	// 3. Fetch Monarch transactions (if clients configured)
-	if o.clients == nil {
-		return result, nil // Testing mode
+	if len(catCategories) == 0 {
+		o.completeFailedRun(1)
+		return nil, fmt.Errorf("0 eligible Monarch expense categories found (check categorizer.exclude_categories)")
 	}
 
 	providerTransactions, err := o.fetchMonarchTransactions(ctx, opts)
@@ -287,15 +296,15 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
-	// 4. Get Monarch categories
-	catCategories, monarchCategories, err := o.fetchCategories(ctx)
-	if err != nil {
+	// 2b. Resolve optional Monarch sync tag (no-op when disabled or in dry-run)
+	if err := o.resolveSyncTag(ctx, opts); err != nil {
 		o.completeFailedRun(1)
 		return nil, err
 	}
 
-	// 4b. Resolve optional Monarch sync tag (no-op when disabled or in dry-run)
-	if err := o.resolveSyncTag(ctx, opts); err != nil {
+	// 3. Fetch orders from provider
+	orders, err := o.fetchOrders(ctx, opts)
+	if err != nil {
 		o.completeFailedRun(1)
 		return nil, err
 	}
