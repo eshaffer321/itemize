@@ -219,7 +219,7 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 }
 
 func TestRouter_Serve(t *testing.T) {
-	t.Run("default port 8080", func(t *testing.T) {
+	t.Run("default host 127.0.0.1 and port 8080", func(t *testing.T) {
 		var gotFlags *ServeFlags
 		r := newTestRouter(t, RouterDeps{
 			RunServe: func(_ *config.Config, flags *ServeFlags) error {
@@ -232,6 +232,7 @@ func TestRouter_Serve(t *testing.T) {
 		assert.Empty(t, stdout)
 		assert.Empty(t, stderr)
 		require.NotNil(t, gotFlags)
+		assert.Equal(t, "127.0.0.1", gotFlags.Host)
 		assert.Equal(t, 8080, gotFlags.Port)
 		assert.False(t, gotFlags.Verbose)
 	})
@@ -248,8 +249,42 @@ func TestRouter_Serve(t *testing.T) {
 		assert.Equal(t, 0, code)
 		assert.Empty(t, stderr)
 		require.NotNil(t, gotFlags)
+		assert.Equal(t, "127.0.0.1", gotFlags.Host)
 		assert.Equal(t, 9090, gotFlags.Port)
 		assert.True(t, gotFlags.Verbose)
+	})
+
+	t.Run("custom host, port, and verbose", func(t *testing.T) {
+		var gotFlags *ServeFlags
+		r := newTestRouter(t, RouterDeps{
+			RunServe: func(_ *config.Config, flags *ServeFlags) error {
+				gotFlags = flags
+				return nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"serve", "-host", "0.0.0.0", "-port", "8085", "-verbose"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		require.NotNil(t, gotFlags)
+		assert.Equal(t, "0.0.0.0", gotFlags.Host)
+		assert.Equal(t, 8085, gotFlags.Port)
+		assert.True(t, gotFlags.Verbose)
+	})
+
+	t.Run("IPv6 host", func(t *testing.T) {
+		var gotFlags *ServeFlags
+		r := newTestRouter(t, RouterDeps{
+			RunServe: func(_ *config.Config, flags *ServeFlags) error {
+				gotFlags = flags
+				return nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"serve", "-host", "::1"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		require.NotNil(t, gotFlags)
+		assert.Equal(t, "::1", gotFlags.Host)
+		assert.Equal(t, 8080, gotFlags.Port)
 	})
 
 	t.Run("serve error captures telemetry and exits 1", func(t *testing.T) {
@@ -275,11 +310,18 @@ func TestRouter_Serve(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, _, stderr := runTestCLI(t, r, []string{"serve", "-h"}, "")
 		assert.Equal(t, 0, code)
+		assert.Contains(t, stderr, "-host")
 		assert.Contains(t, stderr, "-port")
 
 		code, _, stderr = runTestCLI(t, r, []string{"serve", "-bogus"}, "")
 		assert.Equal(t, 2, code)
 		assert.Contains(t, stderr, "flag provided but not defined: -bogus")
+	})
+
+	t.Run("usage output documents -host flag", func(t *testing.T) {
+		var buf bytes.Buffer
+		PrintUsage(&buf)
+		assert.Contains(t, buf.String(), "-host")
 	})
 }
 
@@ -1011,6 +1053,7 @@ func TestFlagParsers_Direct(t *testing.T) {
 	t.Run("ParseServeFlags with nil errOut and defaults", func(t *testing.T) {
 		flags, err := ParseServeFlags(nil, nil)
 		require.NoError(t, err)
+		assert.Equal(t, "127.0.0.1", flags.Host)
 		assert.Equal(t, 8080, flags.Port)
 		assert.False(t, flags.Verbose)
 

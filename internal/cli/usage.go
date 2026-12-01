@@ -50,6 +50,7 @@ Doctor Flags:
   -exclude list    Skip checks (e.g. walmart,amazon:old)
 
 Serve Flags:
+  -host string     Host address to bind to (default "127.0.0.1")
   -port int        Port to listen on (default 8080)
   -verbose         Verbose output
 
