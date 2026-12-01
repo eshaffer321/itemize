@@ -2,14 +2,17 @@ package openai
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
@@ -77,6 +80,72 @@ func TestCreateChatCompletion_OpaqueServerError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "502")
+}
+
+func TestCreateChatCompletion_ReturnsTypedAPIErrorForRetryAndAuth(t *testing.T) {
+	t.Run("429 with Retry-After", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "4")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`)
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "gpt-test",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+		assert.Equal(t, 4*time.Second, apiErr.RetryAfter)
+		assert.True(t, apiErr.IsRetryable())
+		assert.Contains(t, err.Error(), "OpenAI API error")
+		assert.Contains(t, err.Error(), "rate limit reached")
+	})
+
+	t.Run("500 internal server error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"message":"internal failure","type":"server_error","code":"internal_error"}}`)
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "gpt-test",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
+		assert.True(t, apiErr.IsRetryable())
+	})
+
+	t.Run("401 unauthorized is non-retryable", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"error":{"message":"invalid api key","type":"invalid_request_error","code":"invalid_api_key"}}`)
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "gpt-test",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusUnauthorized, apiErr.StatusCode)
+		assert.False(t, apiErr.IsRetryable())
+	})
 }
 
 func TestHealthCheck_SuccessAndUnauthorized(t *testing.T) {

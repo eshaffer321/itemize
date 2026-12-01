@@ -266,7 +266,7 @@ func newChatClient(cfg *config.Config, logger *slog.Logger) (categorizer.ChatCli
 	for _, w := range warnings {
 		logger.Warn(w)
 	}
-	return client, model, nil
+	return NewRetryingChatClient(client, logger), model, nil
 }
 
 func errMissingKey(provider string) error {

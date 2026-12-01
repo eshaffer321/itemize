@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
@@ -37,9 +39,17 @@ type Client struct {
 
 // NewClient creates a new Anthropic client.
 func NewClient(apiKey string) *Client {
+	return NewClientWithBaseURL(apiKey, defaultBaseURL)
+}
+
+// NewClientWithBaseURL creates an Anthropic client targeting baseURL (falling back to the default Anthropic endpoint when empty).
+func NewClientWithBaseURL(apiKey, baseURL string) *Client {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = defaultBaseURL
+	}
 	return &Client{
 		apiKey:     apiKey,
-		baseURL:    defaultBaseURL,
+		baseURL:    strings.TrimRight(baseURL, "/"),
 		apiVersion: defaultAPIVersion,
 		httpClient: &http.Client{Timeout: defaultClientTimeout},
 	}
@@ -75,7 +85,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseAPIError(resp.StatusCode, body)
+		return nil, parseAPIError(resp.StatusCode, resp.Header, body)
 	}
 
 	return parseMessagesResponse(body, prefilled)
@@ -101,12 +111,17 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 		return fmt.Errorf("failed to read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return parseAPIError(resp.StatusCode, body)
+		return parseAPIError(resp.StatusCode, resp.Header, body)
 	}
 	return nil
 }
 
-func parseAPIError(statusCode int, body []byte) error {
+func parseAPIError(statusCode int, headers http.Header, body []byte) error {
+	apiErr := &llmerr.APIError{
+		Provider:   "anthropic",
+		StatusCode: statusCode,
+		RetryAfter: llmerr.ParseRetryAfter(headers.Get("Retry-After"), time.Now()),
+	}
 	var errorResp struct {
 		Error struct {
 			Type    string `json:"type"`
@@ -114,10 +129,12 @@ func parseAPIError(statusCode int, body []byte) error {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(body, &errorResp); err == nil && errorResp.Error.Message != "" {
-		return fmt.Errorf("anthropic API error: %s (type: %s)",
-			errorResp.Error.Message, errorResp.Error.Type)
+		apiErr.Message = errorResp.Error.Message
+		apiErr.Type = errorResp.Error.Type
+		return apiErr
 	}
-	return fmt.Errorf("anthropic API returned status %d: %s", statusCode, string(body))
+	apiErr.Body = string(body)
+	return apiErr
 }
 
 // messagesRequest is Anthropic's Messages API request body.

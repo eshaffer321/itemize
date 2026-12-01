@@ -3,6 +3,9 @@ package categorizer
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -329,97 +332,6 @@ func TestCategorizer_NormalizeItemName(t *testing.T) {
 	}
 }
 
-func TestCategorizer_CategorizeItems_RetriesOnTransientError(t *testing.T) {
-	ctx := context.Background()
-
-	mockClient := new(MockChatClient)
-	mockCache := new(MockCache)
-
-	categorizer := NewCategorizer(mockClient, mockCache, "")
-
-	items := []Item{
-		{Name: "Test Item", Price: 10.00},
-	}
-
-	categories := []Category{
-		{ID: "cat_1", Name: "Groceries"},
-	}
-
-	// Mock cache miss
-	mockCache.On("Get", "test item").Return("", false)
-
-	// Expected OpenAI response
-	openAIResponse := CategorizationResult{
-		Categorizations: []ItemCategorization{
-			{ItemName: "Test Item", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.95},
-		},
-	}
-	responseJSON, _ := json.Marshal(openAIResponse)
-
-	// First call fails with timeout error, second succeeds
-	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(nil, context.DeadlineExceeded).Once()
-	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
-		Choices: []Choice{
-			{
-				Message: Message{
-					Content: string(responseJSON),
-				},
-			},
-		},
-	}, nil).Once()
-
-	// Mock cache set
-	mockCache.On("Set", "test item", "cat_1").Return()
-
-	// Execute
-	result, err := categorizer.CategorizeItems(ctx, items, categories)
-
-	// Verify success after retry
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.Len(t, result.Categorizations, 1)
-	assert.Equal(t, "Test Item", result.Categorizations[0].ItemName)
-
-	// Verify OpenAI was called twice (1 failure + 1 success)
-	mockClient.AssertNumberOfCalls(t, "CreateChatCompletion", 2)
-	mockCache.AssertExpectations(t)
-}
-
-func TestCategorizer_CategorizeItems_ExhaustsRetries(t *testing.T) {
-	ctx := context.Background()
-
-	mockClient := new(MockChatClient)
-	mockCache := new(MockCache)
-
-	categorizer := NewCategorizer(mockClient, mockCache, "")
-
-	items := []Item{
-		{Name: "Test Item", Price: 10.00},
-	}
-
-	categories := []Category{
-		{ID: "cat_1", Name: "Groceries"},
-	}
-
-	// Mock cache miss
-	mockCache.On("Get", "test item").Return("", false)
-
-	// All calls fail with timeout error
-	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(nil, context.DeadlineExceeded)
-
-	// Execute
-	result, err := categorizer.CategorizeItems(ctx, items, categories)
-
-	// Verify error after exhausting retries
-	assert.Error(t, err)
-	assert.Nil(t, result)
-	assert.Contains(t, err.Error(), "after 3 attempts")
-
-	// Verify OpenAI was called 3 times (all retries exhausted)
-	mockClient.AssertNumberOfCalls(t, "CreateChatCompletion", 3)
-	mockCache.AssertExpectations(t)
-}
-
 func TestNewCategorizer_DefaultsModelWhenEmpty(t *testing.T) {
 	categorizer := NewCategorizer(new(MockChatClient), new(MockCache), "")
 
@@ -680,4 +592,337 @@ func TestHasLowConfidenceLLM(t *testing.T) {
 	assert.False(t, HasLowConfidenceLLM([]ItemCategorization{
 		{ItemName: "Borderline", CategoryID: "cat_1", Confidence: 0.75, Source: SourceLLM},
 	}, LowConfidenceThreshold))
+}
+
+type recordingStaleCache struct {
+	getFn        func(key string) (string, bool)
+	setCalls     []string
+	staleCalls   []string
+	detailedData map[string]string
+}
+
+func (r *recordingStaleCache) Get(key string) (string, bool) {
+	if r.getFn != nil {
+		return r.getFn(key)
+	}
+	return "", false
+}
+
+func (r *recordingStaleCache) Set(key, value string) {
+	r.setCalls = append(r.setCalls, key+"="+value)
+}
+
+func (r *recordingStaleCache) SetDetailed(key, _, categoryID, _, _ string) {
+	if r.detailedData == nil {
+		r.detailedData = make(map[string]string)
+	}
+	r.detailedData[key] = categoryID
+	r.setCalls = append(r.setCalls, key+"="+categoryID)
+}
+
+func (r *recordingStaleCache) ReplaceStale(key, _, categoryID, _, _ string) {
+	if r.detailedData == nil {
+		r.detailedData = make(map[string]string)
+	}
+	r.detailedData[key] = categoryID
+	r.staleCalls = append(r.staleCalls, key+"="+categoryID)
+}
+
+type stubChunkClient struct {
+	fn func(ctx context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error)
+}
+
+func (s *stubChunkClient) CreateChatCompletion(ctx context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
+	return s.fn(ctx, req)
+}
+
+func TestCategorizer_CategorizeItems_ChunksLargeBatchesWithDefaultMaxBatchSize(t *testing.T) {
+	assert.Equal(t, 25, DefaultMaxBatchSize)
+
+	categories := []Category{
+		{ID: "cat_0", Name: "Groceries"},
+		{ID: "cat_1", Name: "Household"},
+		{ID: "cat_2", Name: "Electronics"},
+	}
+
+	items := make([]Item, 60)
+	for i := range items {
+		items[i] = Item{Name: fmt.Sprintf("Item %02d", i), Price: float64(i) + 0.99}
+	}
+
+	cache := &recordingStaleCache{}
+	var chunkSizes []int
+	offset := 0
+	client := &stubChunkClient{fn: func(_ context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
+		prompt := req.Messages[1].Content
+		// Count numbered lines matching items in this chunk by scanning items[offset:].
+		var chunkCats []ItemCategorization
+		for offset < len(items) {
+			marker := fmt.Sprintf(". %s - $", items[offset].Name)
+			if !strings.Contains(prompt, marker) {
+				break
+			}
+			cat := categories[offset%len(categories)]
+			chunkCats = append(chunkCats, ItemCategorization{
+				ItemName:     items[offset].Name,
+				CategoryID:   cat.ID,
+				CategoryName: cat.Name,
+				Confidence:   0.95,
+			})
+			offset++
+		}
+		chunkSizes = append(chunkSizes, len(chunkCats))
+		raw, err := json.Marshal(CategorizationResult{Categorizations: chunkCats})
+		require.NoError(t, err)
+		return &ChatCompletionResponse{
+			Choices: []Choice{{Message: Message{Content: string(raw)}}},
+		}, nil
+	}}
+
+	cat := NewCategorizer(client, cache, "gpt-4o-mini")
+	res, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	require.Len(t, res.Categorizations, 60)
+	assert.Equal(t, []int{25, 25, 10}, chunkSizes)
+	assert.Len(t, cache.setCalls, 60)
+
+	for i := range items {
+		expectedCat := categories[i%len(categories)]
+		assert.Equal(t, items[i].Name, res.Categorizations[i].ItemName)
+		assert.Equal(t, expectedCat.ID, res.Categorizations[i].CategoryID)
+		assert.Equal(t, expectedCat.Name, res.Categorizations[i].CategoryName)
+		assert.Equal(t, SourceLLM, res.Categorizations[i].Source)
+	}
+}
+
+func TestCategorizer_CategorizeItems_ChunksMixedWithRulesCacheAndStaleCache(t *testing.T) {
+	categories := []Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_pets", Name: "Pets"},
+		{ID: "cat_elec", Name: "Electronics"},
+	}
+
+	items := []Item{
+		{Name: "Dog Food", Price: 20},       // 0: rule -> Pets
+		{Name: "Cached Milk", Price: 4},     // 1: cache -> Groceries
+		{Name: "Uncached One", Price: 10},   // 2: LLM chunk 1
+		{Name: "Stale Item", Price: 12},     // 3: stale cache -> LLM chunk 1 (healed)
+		{Name: "Uncached Two", Price: 15},   // 4: LLM chunk 2
+		{Name: "Cached Bread", Price: 3},    // 5: cache -> Groceries
+		{Name: "Uncached Three", Price: 18}, // 6: LLM chunk 2
+	}
+
+	rules, err := CompileRules([]RuleSpec{{Exact: "dog food", Category: "Pets"}})
+	require.NoError(t, err)
+
+	cache := &recordingStaleCache{
+		getFn: func(key string) (string, bool) {
+			switch key {
+			case "cached milk", "cached bread":
+				return "cat_groc", true
+			case "stale item":
+				return "deleted_cat", true
+			default:
+				return "", false
+			}
+		},
+	}
+
+	var calls int
+	client := &stubChunkClient{fn: func(_ context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
+		calls++
+		prompt := req.Messages[1].Content
+		var resp CategorizationResult
+		if calls == 1 {
+			assert.Contains(t, prompt, "1. Uncached One")
+			assert.Contains(t, prompt, "2. Stale Item")
+			assert.NotContains(t, prompt, "Uncached Two")
+			resp.Categorizations = []ItemCategorization{
+				{ItemName: "Uncached One", CategoryID: "cat_elec", CategoryName: "Electronics", Confidence: 0.9},
+				{ItemName: "Stale Item", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.88},
+			}
+		} else {
+			assert.Contains(t, prompt, "1. Uncached Two")
+			assert.Contains(t, prompt, "2. Uncached Three")
+			resp.Categorizations = []ItemCategorization{
+				{ItemName: "Uncached Two", CategoryID: "cat_pets", CategoryName: "Pets", Confidence: 0.91},
+				{ItemName: "Uncached Three", CategoryID: "cat_elec", CategoryName: "Electronics", Confidence: 0.92},
+			}
+		}
+		raw, err := json.Marshal(resp)
+		require.NoError(t, err)
+		return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
+	}}
+
+	cat := NewCategorizer(client, cache, "gpt-4o-mini")
+	cat.SetRules(rules)
+	cat.SetMaxBatchSize(2)
+
+	res, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	assert.Equal(t, 2, calls)
+	require.Len(t, res.Categorizations, 7)
+
+	assert.Equal(t, SourceRule, res.Categorizations[0].Source)
+	assert.Equal(t, "cat_pets", res.Categorizations[0].CategoryID)
+
+	assert.Equal(t, SourceCache, res.Categorizations[1].Source)
+	assert.Equal(t, "cat_groc", res.Categorizations[1].CategoryID)
+
+	assert.Equal(t, SourceLLM, res.Categorizations[2].Source)
+	assert.Equal(t, "cat_elec", res.Categorizations[2].CategoryID)
+
+	assert.Equal(t, SourceLLM, res.Categorizations[3].Source)
+	assert.Equal(t, "cat_groc", res.Categorizations[3].CategoryID)
+
+	assert.Equal(t, SourceLLM, res.Categorizations[4].Source)
+	assert.Equal(t, "cat_pets", res.Categorizations[4].CategoryID)
+
+	assert.Equal(t, SourceCache, res.Categorizations[5].Source)
+	assert.Equal(t, "cat_groc", res.Categorizations[5].CategoryID)
+
+	assert.Equal(t, SourceLLM, res.Categorizations[6].Source)
+	assert.Equal(t, "cat_elec", res.Categorizations[6].CategoryID)
+
+	assert.Equal(t, []string{"stale item=cat_groc"}, cache.staleCalls)
+	assert.Len(t, cache.setCalls, 3)
+}
+
+func TestCategorizer_CategorizeItems_ChunkLengthMismatchDoesNotShiftNextChunk(t *testing.T) {
+	categories := []Category{
+		{ID: "cat_1", Name: "Groceries"},
+		{ID: "cat_2", Name: "Electronics"},
+	}
+	items := []Item{
+		{Name: "Item A", Price: 1},
+		{Name: "Item B", Price: 2},
+		{Name: "Item C", Price: 3},
+		{Name: "Item D", Price: 4},
+	}
+
+	var calls int
+	client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
+		calls++
+		var resp CategorizationResult
+		if calls == 1 {
+			// Chunk 1 returns only 1 entry for 2 items.
+			resp.Categorizations = []ItemCategorization{
+				{ItemName: "Item A", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
+			}
+		} else {
+			// Chunk 2 returns 3 entries (1 extra hallucination) for 2 items.
+			resp.Categorizations = []ItemCategorization{
+				{ItemName: "Item C", CategoryID: "cat_2", CategoryName: "Electronics", Confidence: 0.95},
+				{ItemName: "Item D", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.85},
+				{ItemName: "Hallucinated", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.99},
+			}
+		}
+		raw, err := json.Marshal(resp)
+		require.NoError(t, err)
+		return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
+	}}
+
+	cat := NewCategorizer(client, &recordingStaleCache{}, "gpt-4o-mini")
+	cat.SetMaxBatchSize(2)
+
+	res, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	require.Len(t, res.Categorizations, 4)
+
+	assert.Equal(t, "cat_1", res.Categorizations[0].CategoryID)
+	assert.Equal(t, "", res.Categorizations[1].CategoryID)
+	assert.Equal(t, "Item B", res.Categorizations[1].ItemName)
+	assert.Equal(t, "cat_2", res.Categorizations[2].CategoryID)
+	assert.Equal(t, "Item C", res.Categorizations[2].ItemName)
+	assert.Equal(t, "cat_1", res.Categorizations[3].CategoryID)
+	assert.Equal(t, "Item D", res.Categorizations[3].ItemName)
+}
+
+func TestCategorizer_CategorizeItems_ChunkFailureAndCancellationSkipCacheWrites(t *testing.T) {
+	categories := []Category{{ID: "cat_1", Name: "Groceries"}}
+	items := []Item{
+		{Name: "Item 1", Price: 1},
+		{Name: "Item 2", Price: 2},
+		{Name: "Item 3", Price: 3},
+	}
+
+	t.Run("error on second chunk leaves cache empty", func(t *testing.T) {
+		cache := &recordingStaleCache{}
+		var calls int
+		client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
+			calls++
+			if calls == 1 {
+				raw, err := json.Marshal(CategorizationResult{
+					Categorizations: []ItemCategorization{
+						{ItemName: "Item 1", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
+						{ItemName: "Item 2", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
+					},
+				})
+				require.NoError(t, err)
+				return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
+			}
+			return nil, errors.New("boom on chunk 2")
+		}}
+
+		cat := NewCategorizer(client, cache, "gpt-4o-mini")
+		cat.SetMaxBatchSize(2)
+
+		res, err := cat.CategorizeItems(context.Background(), items, categories)
+		require.Error(t, err)
+		assert.Nil(t, res)
+		assert.Equal(t, 2, calls)
+		assert.Empty(t, cache.setCalls)
+		assert.Empty(t, cache.staleCalls)
+	})
+
+	t.Run("context canceled between chunks stops before chunk 2", func(t *testing.T) {
+		cache := &recordingStaleCache{}
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls int
+		client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
+			calls++
+			cancel()
+			raw, err := json.Marshal(CategorizationResult{
+				Categorizations: []ItemCategorization{
+					{ItemName: "Item 1", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
+					{ItemName: "Item 2", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.9},
+				},
+			})
+			require.NoError(t, err)
+			return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
+		}}
+
+		cat := NewCategorizer(client, cache, "gpt-4o-mini")
+		cat.SetMaxBatchSize(2)
+
+		res, err := cat.CategorizeItems(ctx, items, categories)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, res)
+		assert.Equal(t, 1, calls)
+		assert.Empty(t, cache.setCalls)
+	})
+}
+
+func TestCategorizer_CategorizeItems_NilOrEmptyResponseReturnsError(t *testing.T) {
+	categories := []Category{{ID: "cat_1", Name: "Groceries"}}
+	items := []Item{{Name: "Item 1", Price: 1}}
+
+	for _, tc := range []struct {
+		name string
+		resp *ChatCompletionResponse
+	}{
+		{name: "nil response", resp: nil},
+		{name: "empty choices", resp: &ChatCompletionResponse{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
+				return tc.resp, nil
+			}}
+			cat := NewCategorizer(client, nil, "gpt-4o-mini")
+			res, err := cat.CategorizeItems(context.Background(), items, categories)
+			require.Error(t, err)
+			assert.Nil(t, res)
+			assert.Contains(t, err.Error(), "no response from LLM")
+		})
+	}
 }
