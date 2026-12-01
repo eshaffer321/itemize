@@ -9,8 +9,9 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
-// SyncMetadataConfig configures Monarch NeedsReview and optional sync-tag
-// behavior shared across all provider handlers and pending-to-posted reconciliation.
+// SyncMetadataConfig configures Monarch NeedsReview, optional sync-tag, and
+// optional transaction owner behavior shared across all provider handlers and
+// pending-to-posted reconciliation.
 type SyncMetadataConfig struct {
 	// SyncTagID is the resolved Monarch Tag UUID to attach to synced transactions.
 	// Empty disables sync-tag application.
@@ -18,6 +19,23 @@ type SyncMetadataConfig struct {
 	// ReviewLowConfidence controls whether low-confidence LLM categorizations
 	// mark synced transactions as NeedsReview=true. Defaults to true when nil.
 	ReviewLowConfidence *bool
+	// OwnerUserID configures Monarch transaction ownership:
+	//   - nil: leave existing Monarch owner untouched
+	//   - pointer to "": set owner to Shared (JSON null)
+	//   - pointer to userID: assign to that household user ID
+	OwnerUserID *string
+}
+
+// OwnerMatches reports whether actual matches the desired OwnerUserID config.
+func OwnerMatches(actual *monarch.HouseholdUser, desired *string) bool {
+	if desired == nil {
+		return true
+	}
+	want := strings.TrimSpace(*desired)
+	if want == "" {
+		return actual == nil || strings.TrimSpace(actual.ID) == ""
+	}
+	return actual != nil && strings.TrimSpace(actual.ID) == want
 }
 
 // ShouldReviewLowConfidence reports whether low-confidence LLM categorizations
@@ -134,6 +152,10 @@ func ApplySingleTransaction(
 		params = &monarch.UpdateTransactionParams{}
 	}
 	params.NeedsReview = &needsReview
+	if cfg.OwnerUserID != nil {
+		ownerID := *cfg.OwnerUserID
+		params.OwnerUserID = &ownerID
+	}
 	if err := client.UpdateTransaction(ctx, tx.ID, params); err != nil {
 		return err
 	}
@@ -178,13 +200,31 @@ func ApplySplitTransaction(
 	if client == nil || tx == nil {
 		return nil
 	}
-	if err := client.UpdateSplits(ctx, tx.ID, splits); err != nil {
+	splitsToWrite := splits
+	if cfg.OwnerUserID != nil && len(splits) > 0 {
+		splitsToWrite = make([]*monarch.TransactionSplit, len(splits))
+		for i, sp := range splits {
+			if sp == nil {
+				continue
+			}
+			cp := *sp
+			ownerID := *cfg.OwnerUserID
+			cp.OwnerUserID = &ownerID
+			splitsToWrite[i] = &cp
+		}
+	}
+	if err := client.UpdateSplits(ctx, tx.ID, splitsToWrite); err != nil {
 		return err
 	}
 
-	if err := client.UpdateTransaction(ctx, tx.ID, &monarch.UpdateTransactionParams{
+	parentParams := &monarch.UpdateTransactionParams{
 		NeedsReview: &needsReview,
-	}); err != nil {
+	}
+	if cfg.OwnerUserID != nil {
+		ownerID := *cfg.OwnerUserID
+		parentParams.OwnerUserID = &ownerID
+	}
+	if err := client.UpdateTransaction(ctx, tx.ID, parentParams); err != nil {
 		logSyncWarn(logger, "Failed to update review state on split transaction",
 			"order_id", orderID,
 			"transaction_id", tx.ID,
@@ -203,7 +243,7 @@ func ApplySplitTransaction(
 		}
 	}
 
-	if !needsReview && len(desiredTags) == 0 {
+	if !needsReview && len(desiredTags) == 0 && cfg.OwnerUserID == nil {
 		return nil
 	}
 
@@ -220,11 +260,18 @@ func ApplySplitTransaction(
 		if child == nil || strings.TrimSpace(child.ID) == "" {
 			continue
 		}
-		if needsReview {
-			if err := client.UpdateTransaction(ctx, child.ID, &monarch.UpdateTransactionParams{
-				NeedsReview: &needsReview,
-			}); err != nil {
-				logSyncWarn(logger, "Failed to mark split child transaction for review",
+		childNeedsOwner := cfg.OwnerUserID != nil && !OwnerMatches(child.OwnedByUser, cfg.OwnerUserID)
+		if needsReview || childNeedsOwner {
+			childParams := &monarch.UpdateTransactionParams{}
+			if needsReview {
+				childParams.NeedsReview = &needsReview
+			}
+			if childNeedsOwner {
+				ownerID := *cfg.OwnerUserID
+				childParams.OwnerUserID = &ownerID
+			}
+			if err := client.UpdateTransaction(ctx, child.ID, childParams); err != nil {
+				logSyncWarn(logger, "Failed to update metadata on split child transaction",
 					"order_id", orderID,
 					"transaction_id", child.ID,
 					"parent_transaction_id", tx.ID,

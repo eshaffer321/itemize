@@ -1,0 +1,217 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestUpdateOwnersInFile_CreatesNewFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "new_config.yaml")
+
+	err := UpdateOwnersInFile(path, []OwnerUpdate{
+		{Provider: "amazon", Account: "wife", Owner: "Jane"},
+		{Provider: "costco", Owner: "Shared"},
+	})
+	require.NoError(t, err)
+
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, "Jane", cfg.ResolveOwner("amazon", "wife"))
+	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", ""))
+}
+
+func TestUpdateOwnersInFile_PreservesCommentsAndEnvPlaceholders(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+
+	original := `# Top comment
+providers:
+  walmart:
+    enabled: true
+  amazon:
+    enabled: true
+    account_name: "${AMAZON_ACCOUNT_NAME}"
+    account_owners:
+      personal: "OldName"
+monarch:
+  cookie: "${MONARCH_COOKIE}" # inline comment
+openai:
+  api_key: "${OPENAI_API_KEY}"
+`
+	require.NoError(t, os.WriteFile(path, []byte(original), 0600))
+
+	err := UpdateOwnersInFile(path, []OwnerUpdate{
+		{Provider: "amazon", Account: "personal", Owner: "Erick"},
+		{Provider: "amazon", Account: "wife", Owner: "Jane"},
+		{Provider: "walmart", Owner: "Shared"},
+	})
+	require.NoError(t, err)
+
+	updatedBytes, err := os.ReadFile(path)
+	require.NoError(t, err)
+	updated := string(updatedBytes)
+
+	assert.Contains(t, updated, "# Top comment")
+	assert.Contains(t, updated, "# inline comment")
+	assert.Contains(t, updated, `"${MONARCH_COOKIE}"`)
+	assert.Contains(t, updated, `"${OPENAI_API_KEY}"`)
+	assert.Contains(t, updated, `"${AMAZON_ACCOUNT_NAME}"`)
+
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", cfg.ResolveOwner("amazon", "personal"))
+	assert.Equal(t, "Jane", cfg.ResolveOwner("amazon", "wife"))
+	assert.Equal(t, "Shared", cfg.ResolveOwner("walmart", ""))
+}
+
+func TestUpdateOwnersInFile_ClearsOwnersAndEmptyAccountOwnersMap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+
+	original := `providers:
+  costco:
+    enabled: true
+    owner: "Erick"
+  amazon:
+    enabled: true
+    account_owners:
+      wife: "Jane"
+`
+	require.NoError(t, os.WriteFile(path, []byte(original), 0600))
+
+	err := UpdateOwnersInFile(path, []OwnerUpdate{
+		{Provider: "costco", Owner: ""},
+		{Provider: "amazon", Account: "wife", Owner: ""},
+	})
+	require.NoError(t, err)
+
+	updatedBytes, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotContains(t, string(updatedBytes), "account_owners")
+	assert.NotContains(t, string(updatedBytes), "owner:")
+
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.False(t, cfg.HasAnyOwnerConfigured())
+}
+
+func TestDefaultOwnersPath_AndMergeOverlay(t *testing.T) {
+	dir := t.TempDir()
+	customOwners := filepath.Join(dir, "custom-owners.yaml")
+	t.Setenv("ITEMIZE_OWNERS_FILE", customOwners)
+
+	gotPath, err := DefaultOwnersPath()
+	require.NoError(t, err)
+	assert.Equal(t, customOwners, gotPath)
+
+	// Base config.yaml with one account owner and a costco owner
+	basePath := filepath.Join(dir, "config.yaml")
+	baseYAML := `providers:
+  costco:
+    owner: "Shared"
+  amazon:
+    account_owners:
+      default: "OldOwner"
+      other: "Erick"
+`
+	require.NoError(t, os.WriteFile(basePath, []byte(baseYAML), 0600))
+
+	// Missing owners file is a clean no-op
+	cfg := LoadOrEnv_WithPath(basePath)
+	assert.Empty(t, cfg.LoadWarning)
+	assert.Equal(t, "OldOwner", cfg.ResolveOwner("amazon", "default"))
+
+	// Write overlay into customOwners via UpdateOwnersInFile
+	require.NoError(t, UpdateOwnersInFile(customOwners, []OwnerUpdate{
+		{Provider: "amazon", Account: "default", Owner: "Erick"},
+		{Provider: "amazon", Account: "wife", Owner: "Jane"},
+	}))
+
+	merged := LoadOrEnv_WithPath(basePath)
+	assert.Empty(t, merged.LoadWarning)
+	assert.Equal(t, "Shared", merged.ResolveOwner("costco", ""), "non-overridden costco owner preserved")
+	assert.Equal(t, "Erick", merged.ResolveOwner("amazon", "other"), "non-overridden account owner preserved")
+	assert.Equal(t, "Erick", merged.ResolveOwner("amazon", "default"), "overlay overrides matching account")
+	assert.Equal(t, "Jane", merged.ResolveOwner("amazon", "wife"), "overlay adds new account owner")
+
+	// Empty overlay file is a no-op
+	emptyFile := filepath.Join(dir, "empty.yaml")
+	require.NoError(t, os.WriteFile(emptyFile, []byte("   \n"), 0600))
+	require.NoError(t, MergeOwnersFromFile(merged, emptyFile))
+	require.NoError(t, MergeOwnersFromFile(nil, emptyFile))
+	require.NoError(t, MergeOwnersFromFile(merged, ""))
+
+	// Malformed overlay records LoadWarning in LoadOrEnv_WithPath
+	badOwners := filepath.Join(dir, "bad-owners.yaml")
+	require.NoError(t, os.WriteFile(badOwners, []byte("providers:\n  amazon: [unclosed\n"), 0600))
+	t.Setenv("ITEMIZE_OWNERS_FILE", badOwners)
+	badMerged := LoadOrEnv_WithPath(basePath)
+	assert.Contains(t, badMerged.LoadWarning, "parse owners file")
+
+	// DefaultOwnersPath without env override resolves under $HOME/.itemize/owners.yaml
+	t.Setenv("ITEMIZE_OWNERS_FILE", "")
+	t.Setenv("HOME", dir)
+	defPath, err := DefaultOwnersPath()
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(dir, ".itemize", "owners.yaml"), defPath)
+}
+
+func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
+	dir := t.TempDir()
+
+	// No-op when updates slice is empty
+	require.NoError(t, UpdateOwnersInFile("", nil))
+
+	// Invalid paths
+	assert.Error(t, UpdateOwnersInFile("", []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
+	assert.Error(t, UpdateOwnersInFile(filepath.Join(dir, "owners.json"), []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
+
+	subDir := filepath.Join(dir, "dir.yaml")
+	require.NoError(t, os.MkdirAll(subDir, 0755))
+	assert.Error(t, UpdateOwnersInFile(subDir, []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
+
+	// Invalid providers/accounts
+	validPath := filepath.Join(dir, "edge.yaml")
+	require.NoError(t, os.WriteFile(validPath, []byte("providers:\n  amazon: null\n  target: null\n"), 0600))
+	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "costco", Account: "personal", Owner: "Erick"}}))
+	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "unknown", Owner: "Erick"}}))
+
+	// Null mapping nodes expand cleanly and target account_owners + clear missing key work
+	require.NoError(t, UpdateOwnersInFile(validPath, []OwnerUpdate{
+		{Provider: "amazon", Owner: "Shared"},
+		{Provider: "target", Account: "default", Owner: "Erick"},
+		{Provider: "target", Account: "missing", Owner: ""},
+		{Provider: "amazon", Account: "missing", Owner: ""},
+	}))
+	cfg, err := Load(validPath)
+	require.NoError(t, err)
+	assert.Equal(t, "Shared", cfg.ResolveOwner("amazon", ""))
+	assert.Equal(t, "Erick", cfg.ResolveOwner("target", "default"))
+
+	// Overlay Walmart, Costco, Amazon.Owner, Target.Owner, and Target.AccountOwners
+	overlayPath := filepath.Join(dir, "overlay.yaml")
+	require.NoError(t, UpdateOwnersInFile(overlayPath, []OwnerUpdate{
+		{Provider: "walmart", Owner: "Erick"},
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "amazon", Owner: "Shared"},
+		{Provider: "target", Owner: "Erick"},
+		{Provider: "target", Account: "partner", Owner: "Jane"},
+	}))
+	baseCfg := &Config{}
+	require.NoError(t, MergeOwnersFromFile(baseCfg, overlayPath))
+	assert.Equal(t, "Erick", baseCfg.ResolveOwner("walmart", ""))
+	assert.Equal(t, "Shared", baseCfg.ResolveOwner("costco", ""))
+	assert.Equal(t, "Shared", baseCfg.ResolveOwner("amazon", ""))
+	assert.Equal(t, "Erick", baseCfg.ResolveOwner("target", ""))
+	assert.Equal(t, "Jane", baseCfg.ResolveOwner("target", "partner"))
+
+	// Non-mapping YAML key returns error
+	nonMapPath := filepath.Join(dir, "nonmap.yaml")
+	require.NoError(t, os.WriteFile(nonMapPath, []byte("providers: not-a-map\n"), 0600))
+	assert.Error(t, UpdateOwnersInFile(nonMapPath, []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
+}

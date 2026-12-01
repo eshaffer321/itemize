@@ -9,6 +9,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -216,6 +217,50 @@ func (o *Orchestrator) resolveSyncTag(ctx context.Context, opts Options) error {
 	o.applySyncMetadataConfig()
 	o.logger.Info("Created Monarch sync tag", "tag_name", created.Name, "tag_id", o.syncMeta.SyncTagID)
 	return nil
+}
+
+// resolveOwner resolves the optional configured Monarch transaction owner
+// against the household (including during -dry-run so typos fail fast before
+// writing) and propagates OwnerUserID to all handlers and reconciliation.
+func (o *Orchestrator) resolveOwner(ctx context.Context, opts Options) (string, error) {
+	trimmed := strings.TrimSpace(opts.Owner)
+	if trimmed == "" {
+		o.syncMeta.OwnerUserID = nil
+		o.applySyncMetadataConfig()
+		return "", nil
+	}
+	if strings.EqualFold(trimmed, owners.SharedOwnerValue) {
+		shared := ""
+		o.syncMeta.OwnerUserID = &shared
+		o.applySyncMetadataConfig()
+		o.logger.Debug("Resolved Monarch transaction owner", "owner", owners.SharedOwnerValue)
+		return owners.SharedOwnerValue, nil
+	}
+	if o.householdClient == nil {
+		return "", fmt.Errorf("failed to resolve Monarch owner %q: household service is not configured", trimmed)
+	}
+
+	started := time.Now()
+	hh, err := o.householdClient.GetHousehold(ctx)
+	userCount := 0
+	if hh != nil {
+		userCount = len(hh.Users)
+	}
+	o.logProviderFetch("monarch_household", map[string]any{"owner": trimmed}, map[string]any{
+		"user_count": userCount,
+	}, err, time.Since(started), 0, 0)
+	if err != nil {
+		return "", fmt.Errorf("failed to fetch Monarch household for owner %q: %w", trimmed, err)
+	}
+
+	resolved, err := owners.Resolve(trimmed, hh)
+	if err != nil {
+		return "", err
+	}
+	o.syncMeta.OwnerUserID = resolved.OwnerUserIDPtr()
+	o.applySyncMetadataConfig()
+	o.logger.Debug("Resolved Monarch transaction owner", "owner", resolved.Label, "user_id", resolved.UserID)
+	return resolved.Label, nil
 }
 
 func findMonarchTagByName(tags []*monarch.Tag, target string) *monarch.Tag {

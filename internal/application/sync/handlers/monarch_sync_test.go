@@ -218,3 +218,62 @@ func TestApplySplitTransaction_ParentAndChildrenMetadata(t *testing.T) {
 		assert.Contains(t, logBuf.String(), "Failed to load split children for metadata sync")
 	})
 }
+
+func TestOwnerMatchesAndApplication(t *testing.T) {
+	user1 := "user-1"
+	shared := ""
+	assert.True(t, OwnerMatches(&monarch.HouseholdUser{ID: "user-1"}, nil))
+	assert.True(t, OwnerMatches(&monarch.HouseholdUser{ID: "user-1"}, &user1))
+	assert.False(t, OwnerMatches(&monarch.HouseholdUser{ID: "user-2"}, &user1))
+	assert.False(t, OwnerMatches(nil, &user1))
+	assert.True(t, OwnerMatches(nil, &shared))
+	assert.False(t, OwnerMatches(&monarch.HouseholdUser{ID: "user-1"}, &shared))
+
+	t.Run("ApplySingleTransaction sets OwnerUserID for user and Shared", func(t *testing.T) {
+		ctx := context.Background()
+		catID := "cat-1"
+		mc := &simpleTestMonarch{}
+		tx := &monarch.Transaction{ID: "txn-single"}
+
+		err := ApplySingleTransaction(ctx, mc, tx, &monarch.UpdateTransactionParams{CategoryID: &catID}, false, SyncMetadataConfig{OwnerUserID: &user1}, nil, "ORD-1")
+		require.NoError(t, err)
+		require.NotNil(t, mc.lastUpdateParams.OwnerUserID)
+		assert.Equal(t, "user-1", *mc.lastUpdateParams.OwnerUserID)
+
+		err = ApplySingleTransaction(ctx, mc, tx, &monarch.UpdateTransactionParams{CategoryID: &catID}, false, SyncMetadataConfig{OwnerUserID: &shared}, nil, "ORD-2")
+		require.NoError(t, err)
+		require.NotNil(t, mc.lastUpdateParams.OwnerUserID)
+		assert.Equal(t, "", *mc.lastUpdateParams.OwnerUserID)
+	})
+
+	t.Run("ApplySplitTransaction sets OwnerUserID on splits, parent, and mismatched children without mutating input", func(t *testing.T) {
+		ctx := context.Background()
+		origSplits := []*monarch.TransactionSplit{
+			{CategoryID: "groc", Amount: -20.00},
+			{CategoryID: "home", Amount: -10.00},
+		}
+		mc := &simpleTestMonarch{
+			splitsByTxnID: map[string][]*monarch.TransactionSplit{
+				"parent-own": {
+					{ID: "child-ok", OwnedByUser: &monarch.HouseholdUser{ID: "user-1"}},
+					{ID: "child-fix", OwnedByUser: nil},
+				},
+			},
+		}
+		tx := &monarch.Transaction{ID: "parent-own"}
+
+		err := ApplySplitTransaction(ctx, mc, tx, origSplits, false, SyncMetadataConfig{OwnerUserID: &user1}, nil, "ORD-OWN")
+		require.NoError(t, err)
+		assert.Nil(t, origSplits[0].OwnerUserID, "must not mutate caller slice elements")
+		assert.Nil(t, origSplits[1].OwnerUserID)
+
+		// Parent + child-fix updated; child-ok skipped because OwnedByUser already matched.
+		require.Len(t, mc.updateCalls, 2)
+		assert.Equal(t, "parent-own", mc.updateCalls[0].id)
+		require.NotNil(t, mc.updateCalls[0].params.OwnerUserID)
+		assert.Equal(t, "user-1", *mc.updateCalls[0].params.OwnerUserID)
+		assert.Equal(t, "child-fix", mc.updateCalls[1].id)
+		require.NotNil(t, mc.updateCalls[1].params.OwnerUserID)
+		assert.Equal(t, "user-1", *mc.updateCalls[1].params.OwnerUserID)
+	})
+}

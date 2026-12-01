@@ -8,6 +8,8 @@ providers:
     lookback_days: 14
     max_orders: 0  # 0 = no limit
     debug: false
+    # Optional Monarch transaction owner (saved to ~/.itemize/owners.yaml by `itemize owners set`):
+    # owner: "Shared"
   
   costco:
     enabled: true
@@ -19,6 +21,8 @@ providers:
     email: "${COSTCO_EMAIL}"
     password: "${COSTCO_PASSWORD}"
     warehouse_number: "${COSTCO_WAREHOUSE}"
+    # Optional Monarch transaction owner (saved to ~/.itemize/owners.yaml by `itemize owners set`):
+    # owner: "Shared"
 
   amazon:
     enabled: true
@@ -33,6 +37,11 @@ providers:
     # accounts:
     #   - personal
     #   - wife
+    # Optional Monarch transaction owners (saved to ~/.itemize/owners.yaml by `itemize owners set`):
+    # owner: ""
+    # account_owners:
+    #   personal: "YourName"
+    #   wife: "partner@example.com"
 
   target:
     enabled: true
@@ -45,6 +54,10 @@ providers:
     # (defaults to auto-discovering saved sessions under ~/.itemize/target):
     # accounts:
     #   - default
+    # Optional Monarch transaction owners (saved to ~/.itemize/owners.yaml by `itemize owners set`):
+    # owner: ""
+    # account_owners:
+    #   default: "Shared"
 
 # Monarch API configuration (browser session cookie — see README)
 monarch:

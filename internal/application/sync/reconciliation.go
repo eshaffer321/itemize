@@ -352,11 +352,19 @@ func (o *Orchestrator) ensureReconciledMetadata(
 
 	hasValidCategory := len(record.Splits) > 0 || record.CategoryID != ""
 	expectedNeedsReview := handlers.ShouldReviewOrder(recordCategorizations(record), hasValidCategory, o.syncMeta)
-	if transaction.NeedsReview != expectedNeedsReview {
-		if err := o.reconciliationClient.UpdateTransaction(ctx, transaction.ID, &monarch.UpdateTransactionParams{
-			NeedsReview: &expectedNeedsReview,
-		}); err != nil {
-			o.logger.Warn("Failed to reconcile review state on posted transaction",
+	needsReviewUpdate := transaction.NeedsReview != expectedNeedsReview
+	needsOwnerUpdate := o.syncMeta.OwnerUserID != nil && !handlers.OwnerMatches(transaction.OwnedByUser, o.syncMeta.OwnerUserID)
+	if needsReviewUpdate || needsOwnerUpdate {
+		params := &monarch.UpdateTransactionParams{}
+		if needsReviewUpdate {
+			params.NeedsReview = &expectedNeedsReview
+		}
+		if needsOwnerUpdate {
+			ownerID := *o.syncMeta.OwnerUserID
+			params.OwnerUserID = &ownerID
+		}
+		if err := o.reconciliationClient.UpdateTransaction(ctx, transaction.ID, params); err != nil {
+			o.logger.Warn("Failed to reconcile metadata on posted transaction",
 				"order_id", record.OrderID,
 				"transaction_id", transaction.ID,
 				"needs_review", expectedNeedsReview,
@@ -381,7 +389,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 		}
 	}
 
-	if len(record.Splits) == 0 || (!expectedNeedsReview && len(desiredTags) == 0) {
+	if len(record.Splits) == 0 || (!expectedNeedsReview && len(desiredTags) == 0 && o.syncMeta.OwnerUserID == nil) {
 		return
 	}
 
@@ -406,11 +414,19 @@ func (o *Orchestrator) ensureReconciledMetadata(
 				"error", getErr)
 			continue
 		}
-		if expectedNeedsReview && !childDetails.NeedsReview {
-			if err := o.reconciliationClient.UpdateTransaction(ctx, child.ID, &monarch.UpdateTransactionParams{
-				NeedsReview: &expectedNeedsReview,
-			}); err != nil {
-				o.logger.Warn("Failed to reconcile review state on posted split child",
+		childNeedsReview := expectedNeedsReview && !childDetails.NeedsReview
+		childNeedsOwner := o.syncMeta.OwnerUserID != nil && !handlers.OwnerMatches(childDetails.OwnedByUser, o.syncMeta.OwnerUserID)
+		if childNeedsReview || childNeedsOwner {
+			childParams := &monarch.UpdateTransactionParams{}
+			if childNeedsReview {
+				childParams.NeedsReview = &expectedNeedsReview
+			}
+			if childNeedsOwner {
+				ownerID := *o.syncMeta.OwnerUserID
+				childParams.OwnerUserID = &ownerID
+			}
+			if err := o.reconciliationClient.UpdateTransaction(ctx, child.ID, childParams); err != nil {
+				o.logger.Warn("Failed to reconcile metadata on posted split child",
 					"order_id", record.OrderID,
 					"transaction_id", child.ID,
 					"error", err)

@@ -1,0 +1,121 @@
+package owners
+
+import (
+	"testing"
+
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func testHousehold() *monarch.Household {
+	return &monarch.Household{
+		ID:   "hh-1",
+		Name: "Shaffer Household",
+		Users: []*monarch.HouseholdUser{
+			{
+				ID:          "u-1",
+				Name:        "Erick Shaffer",
+				DisplayName: "Erick",
+				Email:       "erick@example.com",
+			},
+			{
+				ID:          "u-2",
+				Name:        "jane@example.com",
+				DisplayName: "jane@example.com",
+				Email:       "jane@example.com",
+			},
+		},
+	}
+}
+
+func TestResolve(t *testing.T) {
+	hh := testHousehold()
+
+	t.Run("empty returns unconfigured", func(t *testing.T) {
+		res, err := Resolve("   ", hh)
+		require.NoError(t, err)
+		assert.False(t, res.Configured)
+		assert.Nil(t, res.OwnerUserIDPtr())
+	})
+
+	t.Run("shared resolves case-insensitively even with nil household", func(t *testing.T) {
+		res, err := Resolve("shared", nil)
+		require.NoError(t, err)
+		assert.True(t, res.Configured)
+		assert.True(t, res.IsShared)
+		assert.Equal(t, "", res.UserID)
+		assert.Equal(t, SharedOwnerValue, res.Label)
+		ptr := res.OwnerUserIDPtr()
+		require.NotNil(t, ptr)
+		assert.Equal(t, "", *ptr)
+	})
+
+	t.Run("matches by ID, email, displayName, and full name", func(t *testing.T) {
+		for _, input := range []string{"u-1", "ERICK@EXAMPLE.COM", "erick", "Erick Shaffer"} {
+			res, err := Resolve(input, hh)
+			require.NoError(t, err, "input=%q", input)
+			assert.True(t, res.Configured)
+			assert.False(t, res.IsShared)
+			assert.Equal(t, "u-1", res.UserID)
+			assert.Equal(t, "Erick (erick@example.com)", res.Label)
+			ptr := res.OwnerUserIDPtr()
+			require.NotNil(t, ptr)
+			assert.Equal(t, "u-1", *ptr)
+		}
+
+		res2, err := Resolve("JANE@example.com", hh)
+		require.NoError(t, err)
+		assert.Equal(t, "u-2", res2.UserID)
+		assert.Equal(t, "jane@example.com", res2.Label)
+	})
+
+	t.Run("missing household fails for non-shared owner", func(t *testing.T) {
+		_, err := Resolve("Erick", nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "household members unavailable")
+	})
+
+	t.Run("unknown owner lists valid choices and CLI hint", func(t *testing.T) {
+		_, err := Resolve("Bob", hh)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `unknown Monarch owner "Bob"`)
+		assert.Contains(t, err.Error(), "Erick (erick@example.com)")
+		assert.Contains(t, err.Error(), "jane@example.com")
+		assert.Contains(t, err.Error(), "Shared")
+		assert.Contains(t, err.Error(), "itemize owners set")
+	})
+
+	t.Run("ambiguous display name fails clearly", func(t *testing.T) {
+		dupHH := &monarch.Household{
+			Users: []*monarch.HouseholdUser{
+				{ID: "u-a", DisplayName: "Alex", Email: "alex1@example.com"},
+				{ID: "u-b", DisplayName: "Alex", Email: "alex2@example.com"},
+			},
+		}
+		_, err := Resolve("Alex", dupHH)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ambiguous")
+		assert.Contains(t, err.Error(), "alex1@example.com")
+		assert.Contains(t, err.Error(), "alex2@example.com")
+
+		// Resolving by email disambiguates cleanly.
+		res, err := Resolve("alex2@example.com", dupHH)
+		require.NoError(t, err)
+		assert.Equal(t, "u-b", res.UserID)
+	})
+}
+
+func TestConfigValueForUser(t *testing.T) {
+	hh := testHousehold()
+	assert.Equal(t, "Erick", ConfigValueForUser(hh.Users[0], hh.Users))
+	assert.Equal(t, "jane@example.com", ConfigValueForUser(hh.Users[1], hh.Users))
+
+	dup := []*monarch.HouseholdUser{
+		{ID: "u-a", DisplayName: "Alex", Email: "alex1@example.com"},
+		{ID: "u-b", DisplayName: "Alex", Email: "alex2@example.com"},
+		{ID: "u-c", DisplayName: "Shared", Email: "shared@example.com"},
+	}
+	assert.Equal(t, "alex1@example.com", ConfigValueForUser(dup[0], dup))
+	assert.Equal(t, "shared@example.com", ConfigValueForUser(dup[2], dup))
+}

@@ -191,3 +191,18 @@ func TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip(t 
 		assert.Contains(t, out, "Tip: run 'itemize doctor'")
 	})
 }
+
+func TestFprintBannerAndFetchSummaryWithOwner(t *testing.T) {
+	var buf bytes.Buffer
+	FprintStartupBannerWithOwner(&buf, "Amazon", true, 14, 0, false, false, "wife", "", "Jane")
+	FprintFetchSummary(&buf, sync.FetchSummary{
+		OrdersFetched:      2,
+		TotalCategories:    46,
+		EligibleCategories: 33,
+		Owner:              "Jane (jane@example.com)",
+	})
+
+	out := buf.String()
+	assert.Contains(t, out, "account=wife · owner=Jane · 14d lookback")
+	assert.Contains(t, out, "Fetched 2 orders · 33/46 Monarch categories eligible · owner: Jane (jane@example.com)")
+}

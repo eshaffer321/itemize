@@ -158,7 +158,9 @@ func RunMultiSyncCommand(
 				return nil, err
 			}
 
-			FprintStartupBanner(
+			configuredOwner := cfg.ResolveOwner(target.Provider, target.Account)
+
+			FprintStartupBannerWithOwner(
 				out,
 				provider.DisplayName(),
 				flags.DryRun,
@@ -168,6 +170,7 @@ func RunMultiSyncCommand(
 				flags.NoCache,
 				target.DisplayAccount(),
 				"",
+				configuredOwner,
 			)
 
 			opts := sync.Options{
@@ -176,6 +179,7 @@ func RunMultiSyncCommand(
 				MaxOrders:                target.MaxOrders,
 				Force:                    flags.Force,
 				Verbose:                  flags.Verbose,
+				Owner:                    configuredOwner,
 				SharedUsedTransactionIDs: sharedUsedTxIDs,
 				FetchCallback: func(summary sync.FetchSummary) {
 					FprintFetchSummary(out, summary)

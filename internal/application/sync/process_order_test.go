@@ -639,3 +639,95 @@ func TestMonarchAdapter_ListAndCreateTagRetryAndNilGuard(t *testing.T) {
 	assert.Equal(t, "t-created", created.ID)
 	assert.Equal(t, 2, svc.createCalls)
 }
+
+type mockHouseholdClient struct {
+	household *monarch.Household
+	err       error
+	calls     int
+}
+
+func (m *mockHouseholdClient) GetHousehold(context.Context) (*monarch.Household, error) {
+	m.calls++
+	return m.household, m.err
+}
+
+func TestOrchestrator_ResolveOwner(t *testing.T) {
+	hhClient := &mockHouseholdClient{
+		household: &monarch.Household{
+			ID:   "hh-1",
+			Name: "Home",
+			Users: []*monarch.HouseholdUser{
+				{ID: "u-1", DisplayName: "Erick", Email: "erick@example.com"},
+				{ID: "u-2", DisplayName: "Jane", Email: "jane@example.com"},
+			},
+		},
+	}
+
+	orch := &Orchestrator{
+		householdClient: hhClient,
+		logger:          reconciliationTestLogger(),
+	}
+
+	// Empty owner leaves OwnerUserID nil without calling Monarch
+	label, err := orch.resolveOwner(context.Background(), Options{DryRun: true})
+	require.NoError(t, err)
+	assert.Equal(t, "", label)
+	assert.Nil(t, orch.syncMeta.OwnerUserID)
+	assert.Equal(t, 0, hhClient.calls)
+
+	// Shared resolves without calling Monarch
+	label, err = orch.resolveOwner(context.Background(), Options{Owner: "shared", DryRun: true})
+	require.NoError(t, err)
+	assert.Equal(t, "Shared", label)
+	require.NotNil(t, orch.syncMeta.OwnerUserID)
+	assert.Equal(t, "", *orch.syncMeta.OwnerUserID)
+	assert.Equal(t, 0, hhClient.calls)
+
+	// Valid member resolves even in DryRun
+	label, err = orch.resolveOwner(context.Background(), Options{Owner: "Jane", DryRun: true})
+	require.NoError(t, err)
+	assert.Equal(t, "Jane (jane@example.com)", label)
+	require.NotNil(t, orch.syncMeta.OwnerUserID)
+	assert.Equal(t, "u-2", *orch.syncMeta.OwnerUserID)
+	assert.Equal(t, 1, hhClient.calls)
+
+	// Unknown member fails fast in DryRun
+	_, err = orch.resolveOwner(context.Background(), Options{Owner: "Nobody", DryRun: true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `unknown Monarch owner "Nobody"`)
+}
+
+type retryHouseholdService struct {
+	errs  []error
+	calls int
+}
+
+func (r *retryHouseholdService) Get(context.Context) (*monarch.Household, error) {
+	r.calls++
+	if len(r.errs) >= r.calls && r.errs[r.calls-1] != nil {
+		return nil, r.errs[r.calls-1]
+	}
+	return &monarch.Household{ID: "hh-1", Name: "Home"}, nil
+}
+
+func TestMonarchAdapter_GetHouseholdRetryAndNilGuard(t *testing.T) {
+	nilAdapter := &monarchAdapter{}
+	_, err := nilAdapter.GetHousehold(context.Background())
+	require.Error(t, err)
+
+	svc := &retryHouseholdService{
+		errs: []error{
+			monarch.WrapError(monarch.ErrServerError, "SERVER_ERROR", "server error: 502 (Bad Gateway)"),
+			nil,
+		},
+	}
+	adapter := &monarchAdapter{
+		client: &monarch.Client{Household: svc},
+		logger: reconciliationTestLogger(),
+	}
+
+	hh, err := adapter.GetHousehold(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, "hh-1", hh.ID)
+	assert.Equal(t, 2, svc.calls)
+}

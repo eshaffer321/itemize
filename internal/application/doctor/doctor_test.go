@@ -10,6 +10,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -254,4 +255,71 @@ func TestRun_OfflineMode(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, reportFail.HasFailures())
 	assert.Contains(t, reportFail.Checks[0].Fix, "MONARCH_COOKIE")
+}
+
+func TestRun_MonarchOwnerValidation(t *testing.T) {
+	hh := &monarch.Household{
+		ID:   "hh-1",
+		Name: "Home",
+		Users: []*monarch.HouseholdUser{
+			{ID: "u-1", DisplayName: "Erick", Email: "erick@example.com"},
+			{ID: "u-2", DisplayName: "Jane", Email: "jane@example.com"},
+		},
+	}
+	filter, err := targets.ParseFilter("monarch", "", true)
+	require.NoError(t, err)
+
+	t.Run("valid configured owners report count and OK", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{Owner: "Shared"},
+				Amazon: config.AmazonConfig{
+					AccountOwners: map[string]string{
+						"personal": "Erick",
+						"wife":     "jane@example.com",
+					},
+				},
+			},
+		}
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					TotalCategories:    46,
+					EligibleCategories: []categorizer.Category{{ID: "1", Name: "Pets"}},
+					Household:          hh,
+				}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusOK, report.Checks[0].Status)
+		assert.Equal(t, "46 categories (1 eligible) · 3 owners valid", report.Checks[0].Detail)
+	})
+
+	t.Run("invalid configured owner warns with fix hint", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Amazon: config.AmazonConfig{
+					AccountOwners: map[string]string{
+						"wife": "TypoName",
+					},
+				},
+			},
+		}
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					TotalCategories:    46,
+					EligibleCategories: []categorizer.Category{{ID: "1", Name: "Pets"}},
+					Household:          hh,
+				}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusWarn, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, `invalid owner(s): amazon:wife="TypoName"`)
+		assert.Contains(t, report.Checks[0].Fix, "itemize owners set")
+		assert.False(t, report.HasFailures())
+	})
 }
