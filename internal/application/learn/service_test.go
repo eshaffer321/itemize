@@ -355,9 +355,9 @@ func TestPlan_ErrorsAndEmpty(t *testing.T) {
 	assert.Zero(t, plan.RecordsScanned)
 
 	saveRec(t, repo, "o1", "t1", "groc", time.Hour, "x")
-	f.catsErr = errors.New("nope")
+	f.catsErr = errors.New("not authenticated")
 	_, err = newSvc(f, repo).Plan(context.Background(), Options{Days: 7})
-	assert.ErrorContains(t, err, "load categories")
+	assert.ErrorContains(t, err, "MONARCH_COOKIE")
 
 	// provider filter and window
 	f.catsErr = nil

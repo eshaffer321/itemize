@@ -12,6 +12,31 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-11-30: Expired `MONARCH_COOKIE` scraped retail providers first and looked like a retail provider expiration
+
+**Description:**
+Running a single-provider sync such as `itemize walmart` when `MONARCH_COOKIE` had expired (`HTTP 401`) silently scraped all Walmart orders first (~10.5s on Walmart, ~67s on Amazon) because CLI console logs default to `WARN`, and then failed with `Error: Sync failed: failed to fetch transactions: failed to get transactions: not authenticated` — omitting any mention of Monarch or `MONARCH_COOKIE` and making it appear that Walmart's cookies had expired.
+
+**Test Case:**
+- `TestOrchestrator_Run_FailsFastOnMonarchAuthBeforeFetchingOrders`
+- `TestOrchestrator_FetchMonarchTransactions_AttributesMonarchAuthAndNetworkErrors`
+- `TestWrapMonarchError_AndIsMonarchAuthError`
+- `TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip`
+
+**Root Cause:**
+- `Orchestrator.Run` ran `o.fetchOrders` before `o.fetchCategories` and `o.fetchMonarchTransactions`, scraping slow, rate-limited retail endpoints before checking whether Monarch was authenticated.
+- `fetchMonarchTransactions` and `fetchCategories` wrapped Monarch errors without naming Monarch or `MONARCH_COOKIE`, and single-provider CLI error output printed no `Fix:` or `itemize doctor` hint.
+
+**Fix Applied:**
+- Reordered `Orchestrator.Run` (when `o.clients != nil`) to verify Monarch categories, transactions, and optional sync tags upfront before `o.fetchOrders`, failing in ~250ms when `MONARCH_COOKIE` is expired.
+- Added `clients.ErrMonarchAuth`, `clients.WrapMonarchError`, and `clients.IsMonarchAuthError` across sync, multi-sync preflight, and `itemize learn`, and hardened `IsProviderAuthFailure` so Monarch errors never trigger retail provider re-auth hints.
+- Added `cli.FprintSyncError` wired into `internal/cli/router.go` to print explicit `Fix:` instructions (`MONARCH_COOKIE` vs. provider credentials) plus `Tip: run 'itemize doctor' to check Monarch and all provider logins`.
+
+**Verification:**
+- All new regression tests failed before the fix and pass after it; `go test -race ./...` and `make lint` pass.
+
+**Commit:** Included in the pull request for this fix.
+
 ### 2026-11-30: `SaveRecord` clobbered `provisional` records on dry-run/failure, and unmapped LLM categories kept high confidence
 
 **Description:**

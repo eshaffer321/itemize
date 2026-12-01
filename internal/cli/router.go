@@ -204,6 +204,10 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		defer cleanup()
 
 		if err := r.deps.RunLearn(ctx, cfg, rootLogger, rest, stdin, stdout); err != nil {
+			if sync.IsMonarchAuthError(err) {
+				FprintSyncError(stderr, "", "", "", "", err)
+				return 1
+			}
 			return errorf(stderr, "%v", err)
 		}
 		return 0
@@ -238,7 +242,8 @@ func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reade
 	multiRes, err := r.deps.RunMultiSync(ctx, cfg, flags, rootLogger, stdout)
 	if err != nil {
 		r.deps.CaptureError(unwrapStagedError(err), "sync", errorStage(err, "sync"))
-		return errorf(stderr, "%v", err)
+		FprintSyncError(stderr, "", "", "", cfg.Providers.Amazon.CookieFile, err)
+		return 1
 	}
 
 	for _, tr := range multiRes.Targets {
@@ -442,7 +447,8 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	result, err := r.deps.RunProviderSync(ctx, cfg, rootLogger, providerName, account, flags, stdin, stdout)
 	if err != nil {
 		r.deps.CaptureError(unwrapStagedError(err), providerName, errorStage(err, "sync"))
-		return errorf(stderr, "%v", err)
+		FprintSyncError(stderr, "", providerName, account, cfg.Providers.Amazon.CookieFile, err)
+		return 1
 	}
 
 	if result != nil {

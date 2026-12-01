@@ -330,9 +330,9 @@ func runMonarchCheck(
 		res.Detail = err.Error()
 		cookie := cfg.GetAPIKey(cfg.Monarch.Cookie, "MONARCH_COOKIE")
 		if cookie == "" {
-			res.Fix = `export MONARCH_COOKIE="sessionid=...; csrftoken=..."`
+			res.Fix = clients.MonarchCookieSetHint
 		} else {
-			res.Fix = "copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE"
+			res.Fix = clients.MonarchCookieFixHint
 		}
 		return res
 	}

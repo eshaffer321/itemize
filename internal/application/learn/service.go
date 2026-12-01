@@ -106,7 +106,7 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 
 	monarchCats, err := s.Monarch.ListCategories(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("load categories: %w", err)
+		return nil, clients.WrapMonarchError("load Monarch categories", err)
 	}
 	eligible := clients.EligibleCategories(monarchCats, s.Excluded)
 	cats := make([]domain.Category, len(eligible))

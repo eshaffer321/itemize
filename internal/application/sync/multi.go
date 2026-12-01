@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 )
 
@@ -76,6 +77,9 @@ func RunMulti(
 		var err error
 		preflight, err = preflightFn(ctx)
 		if err != nil {
+			if clients.IsRawMonarchAuthError(err) && !clients.IsMonarchAuthError(err) {
+				return nil, fmt.Errorf("monarch preflight failed: %w: %w", ErrMonarchAuth, err)
+			}
 			return nil, fmt.Errorf("monarch preflight failed: %w", err)
 		}
 		if preflight.EligibleCategories == 0 {
@@ -163,13 +167,20 @@ func RunMulti(
 	return multi, nil
 }
 
+// IsProviderAuthFailure reports whether err looks like a retail provider
+// authentication or missing-credential error (never Monarch or cancellation).
+func IsProviderAuthFailure(err error) bool {
+	return isProviderAuthFailure(err)
+}
+
 func isProviderAuthFailure(err error) bool {
-	if err == nil {
+	if err == nil || IsMonarchAuthError(err) {
 		return false
 	}
 	lower := strings.ToLower(err.Error())
 	// Do not suggest provider re-auth when Monarch itself or context cancellation failed.
-	if strings.Contains(lower, "failed to fetch transactions") ||
+	if strings.Contains(lower, "monarch") ||
+		strings.Contains(lower, "failed to fetch transactions") ||
 		strings.Contains(lower, "failed to load categories") ||
 		strings.Contains(lower, "context canceled") ||
 		strings.Contains(lower, "context deadline exceeded") {
@@ -183,10 +194,12 @@ func isProviderAuthFailure(err error) bool {
 		"cookie",
 		"session",
 		"token",
+		"expired",
 		"not configured",
 		"not authenticated",
 		"401",
 		"403",
+		"456",
 		"rejected",
 	}
 	for _, term := range authTerms {

@@ -7,7 +7,9 @@ import (
 	"os"
 	"strings"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
@@ -432,5 +434,39 @@ func FprintSyncSummary(w io.Writer, result *sync.Result, store storage.Repositor
 		} else if result.ProcessedCount > 0 || result.RefundProcessedCount > 0 {
 			_, _ = fmt.Fprintln(w, "\nSync completed successfully.")
 		}
+	}
+}
+
+// FprintSyncError prints a CLI failure message to w along with an actionable
+// Fix: line (distinguishing Monarch cookie expiration from retail provider auth
+// failures) and a Tip: pointing to `itemize doctor`.
+func FprintSyncError(w io.Writer, prefix, provider, account, cookieFile string, err error) {
+	if err == nil {
+		return
+	}
+	st := newOutputStyler(w)
+	if prefix != "" {
+		_, _ = fmt.Fprintf(w, "Error: %s: %v\n", prefix, err)
+	} else {
+		_, _ = fmt.Fprintf(w, "Error: %v\n", err)
+	}
+
+	var fix string
+	switch {
+	case sync.IsMonarchAuthError(err):
+		if strings.Contains(strings.ToLower(err.Error()), "cookie not set") {
+			fix = clients.MonarchCookieSetHint
+		} else {
+			fix = clients.MonarchCookieFixHint
+		}
+	case provider != "" && sync.IsProviderAuthFailure(err):
+		fix = targets.FixCommand(provider, account, cookieFile)
+	}
+
+	if fix != "" {
+		_, _ = fmt.Fprintf(w, "  %s %s\n", st.wrap(ansiBold, "Fix:"), fix)
+	}
+	if !strings.Contains(err.Error(), "itemize doctor") {
+		_, _ = fmt.Fprintf(w, "  %s run 'itemize doctor' to check Monarch and all provider logins\n", st.wrap(ansiBold, "Tip:"))
 	}
 }
