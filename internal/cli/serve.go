@@ -24,6 +24,7 @@ import (
 
 // ServeFlags holds the CLI flags for the serve command.
 type ServeFlags struct {
+	Host    string
 	Port    int
 	Verbose bool
 }
@@ -36,6 +37,7 @@ func ParseServeFlags(args []string, errOut io.Writer) (*ServeFlags, error) {
 		errOut = io.Discard
 	}
 	fs.SetOutput(errOut)
+	fs.StringVar(&flags.Host, "host", api.DefaultHost, "Host address to bind to")
 	fs.IntVar(&flags.Port, "port", 8080, "Port to listen on")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
 	if err := fs.Parse(args); err != nil {
@@ -106,10 +108,9 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 	}
 
 	// Create API config
-	apiCfg := api.Config{
-		Port:           flags.Port,
-		AllowedOrigins: []string{"http://localhost:3000", "http://localhost:5173"},
-	}
+	apiCfg := api.DefaultConfig()
+	apiCfg.Host = flags.Host
+	apiCfg.Port = flags.Port
 
 	// Get monarch client for transactions API (may be nil if client init failed)
 	var monarchClient *monarch.Client
@@ -145,7 +146,7 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 
 	// Log server info
 	if syncService != nil {
-		fmt.Printf("Sync API available at http://localhost:%d/api/sync\n", flags.Port)
+		fmt.Printf("Sync API available at http://%s/api/sync\n", apiCfg.ListenAddr())
 	} else {
 		fmt.Printf("Sync API disabled (client initialization failed)\n")
 	}

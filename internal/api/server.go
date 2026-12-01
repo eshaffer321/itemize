@@ -4,7 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -16,8 +21,12 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
+// DefaultHost is the default loopback address used by the API server.
+const DefaultHost = "127.0.0.1"
+
 // Config holds API server configuration.
 type Config struct {
+	Host           string
 	Port           int
 	AllowedOrigins []string
 }
@@ -25,16 +34,47 @@ type Config struct {
 // DefaultConfig returns sensible defaults for the API server.
 func DefaultConfig() Config {
 	return Config{
+		Host:           DefaultHost,
 		Port:           8080,
 		AllowedOrigins: []string{"http://localhost:3000", "http://localhost:5173"},
 	}
+}
+
+func normalizeHost(host string) string {
+	h := strings.TrimSpace(host)
+	if len(h) >= 2 && strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if h == "" {
+		return DefaultHost
+	}
+	return h
+}
+
+// ListenAddr returns the normalized host:port bind address, using net.JoinHostPort
+// so IPv4, IPv6, and hostnames are formatted cleanly.
+func (c Config) ListenAddr() string {
+	return net.JoinHostPort(normalizeHost(c.Host), strconv.Itoa(c.Port))
+}
+
+// IsLoopbackHost reports whether host resolves syntactically to a loopback target.
+func IsLoopbackHost(host string) bool {
+	h := normalizeHost(host)
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(h)
+	return err == nil && addr.Unmap().IsLoopback()
 }
 
 // Server is the HTTP API server.
 type Server struct {
 	config        Config
 	router        chi.Router
+	mu            sync.Mutex
 	httpServer    *http.Server
+	boundAddr     string
+	listen        func(network, address string) (net.Listener, error)
 	logger        *slog.Logger
 	repo          storage.Repository
 	syncService   *service.SyncService
@@ -52,6 +92,7 @@ func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncSer
 	s := &Server{
 		config:        cfg,
 		router:        chi.NewRouter(),
+		listen:        net.Listen,
 		logger:        logger,
 		repo:          repo,
 		syncService:   syncService,
@@ -132,9 +173,17 @@ func (s *Server) setupRoutes() {
 
 // Start starts the HTTP server.
 func (s *Server) Start() error {
-	addr := fmt.Sprintf(":%d", s.config.Port)
+	host := normalizeHost(s.config.Host)
+	addr := s.config.ListenAddr()
 
-	s.httpServer = &http.Server{
+	if !IsLoopbackHost(host) {
+		s.logger.Warn("binding API server to non-loopback address without authentication",
+			"host", host,
+			"addr", addr,
+		)
+	}
+
+	httpSrv := &http.Server{
 		Addr:         addr,
 		Handler:      s.router,
 		ReadTimeout:  15 * time.Second,
@@ -142,24 +191,49 @@ func (s *Server) Start() error {
 		IdleTimeout:  60 * time.Second,
 	}
 
+	listenFn := s.listen
+	if listenFn == nil {
+		listenFn = net.Listen
+	}
+	ln, err := listenFn("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("server error: %w", err)
+	}
+
+	s.mu.Lock()
+	s.httpServer = httpSrv
+	s.boundAddr = ln.Addr().String()
+	s.mu.Unlock()
+
 	s.logger.Info("starting API server", "addr", addr)
 
-	if err := s.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		return fmt.Errorf("server error: %w", err)
 	}
 
 	return nil
 }
 
+// BoundAddr returns the actual network address the server bound to, if started.
+func (s *Server) BoundAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.boundAddr
+}
+
 // Shutdown gracefully shuts down the server.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down API server")
 
-	if s.httpServer == nil {
+	s.mu.Lock()
+	httpSrv := s.httpServer
+	s.mu.Unlock()
+
+	if httpSrv == nil {
 		return nil
 	}
 
-	return s.httpServer.Shutdown(ctx)
+	return httpSrv.Shutdown(ctx)
 }
 
 // Router returns the chi router for testing.

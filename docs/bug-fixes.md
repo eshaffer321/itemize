@@ -12,6 +12,32 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-01: `itemize serve` bound to all network interfaces (`0.0.0.0`) without authentication
+
+**Description:**
+`itemize serve` constructed its listen address as `fmt.Sprintf(":%d", s.config.Port)`, binding the unauthenticated HTTP API server on all network interfaces (`0.0.0.0` / `::`). Because `/api/transactions`, `/api/orders`, and `POST /api/sync` have no authentication, running `itemize serve` on a shared or local network exposed live Monarch financial data and sync triggers to any host on the LAN.
+
+**Test Case:**
+- `TestDefaultConfig_UsesLoopbackHost`
+- `TestConfig_ListenAddr`
+- `TestIsLoopbackHost`
+- `TestServer_Start_BindAddressAndNonLoopbackWarning`
+- `TestServer_StartAndShutdown_DefaultLoopback`
+- `TestRouter_Serve` and `TestFlagParsers_Direct/ParseServeFlags_with_nil_errOut_and_defaults`
+
+**Root Cause:**
+- `api.Config` had no `Host` field, `api.DefaultConfig()` did not specify a loopback bind address, `Server.Start()` formatted `:%d` directly, and `ServeFlags` / `ParseServeFlags` did not expose a `-host` flag.
+
+**Fix Applied:**
+- Added `api.DefaultHost = "127.0.0.1"`, `Config.Host`, `Config.ListenAddr()` (using `net.JoinHostPort` with empty-host fallback to `127.0.0.1`), and `IsLoopbackHost` in `internal/api/server.go`.
+- Updated `Server.Start()` to bind to `Config.ListenAddr()` and log a `WARN` message when configured with a non-loopback host about binding without authentication.
+- Added `-host` (default `127.0.0.1`) to `ServeFlags` / `ParseServeFlags` in `internal/cli/serve.go`, passed it to `api.Config` in `RunServe`, updated the startup URL log, and documented `-host` in `internal/cli/usage.go`.
+
+**Verification:**
+- New regression tests failed before the fix and pass after it; `go test -race ./...`, `make lint`, and `go vet ./...` pass.
+
+**Commit:** Included in the pull request for issue #132.
+
 ### 2026-11-30: Expired `MONARCH_COOKIE` scraped retail providers first and looked like a retail provider expiration
 
 **Description:**
