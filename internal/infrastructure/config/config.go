@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -123,6 +124,7 @@ type WalmartConfig struct {
 	LookbackDays int    `yaml:"lookback_days"`
 	MaxOrders    int    `yaml:"max_orders"`
 	Debug        bool   `yaml:"debug"`
+	Owner        string `yaml:"owner,omitempty"`
 }
 
 // IsEnabled reports whether Walmart is enabled, defaulting to true when omitted.
@@ -143,6 +145,7 @@ type CostcoConfig struct {
 	Email           string `yaml:"email"`
 	Password        string `yaml:"password"`
 	WarehouseNumber string `yaml:"warehouse_number"`
+	Owner           string `yaml:"owner,omitempty"`
 }
 
 // IsEnabled reports whether Costco is enabled, defaulting to true when omitted.
@@ -155,14 +158,16 @@ func (c CostcoConfig) IsEnabled() bool {
 
 // AmazonConfig holds Amazon-specific settings
 type AmazonConfig struct {
-	Enabled      *bool    `yaml:"enabled"`
-	RateLimit    string   `yaml:"rate_limit"`
-	LookbackDays int      `yaml:"lookback_days"`
-	MaxOrders    int      `yaml:"max_orders"`
-	Debug        bool     `yaml:"debug"`
-	AccountName  string   `yaml:"account_name"` // Single-account default (optional)
-	Accounts     []string `yaml:"accounts"`     // Explicit multi-account list for itemize sync / doctor (optional)
-	CookieFile   string   `yaml:"cookie_file"`  // Optional amazon-go cookie file
+	Enabled       *bool             `yaml:"enabled"`
+	RateLimit     string            `yaml:"rate_limit"`
+	LookbackDays  int               `yaml:"lookback_days"`
+	MaxOrders     int               `yaml:"max_orders"`
+	Debug         bool              `yaml:"debug"`
+	AccountName   string            `yaml:"account_name"`             // Single-account default (optional)
+	Accounts      []string          `yaml:"accounts"`                 // Explicit multi-account list for itemize sync / doctor (optional)
+	CookieFile    string            `yaml:"cookie_file"`              // Optional amazon-go cookie file
+	Owner         string            `yaml:"owner,omitempty"`          // Optional default Monarch owner for Amazon orders
+	AccountOwners map[string]string `yaml:"account_owners,omitempty"` // Optional per-account Monarch owner mapping
 }
 
 // IsEnabled reports whether Amazon is enabled, defaulting to true when omitted.
@@ -175,13 +180,15 @@ func (c AmazonConfig) IsEnabled() bool {
 
 // TargetConfig holds Target-specific settings
 type TargetConfig struct {
-	Enabled      *bool    `yaml:"enabled"`
-	RateLimit    string   `yaml:"rate_limit"`
-	LookbackDays int      `yaml:"lookback_days"`
-	MaxOrders    int      `yaml:"max_orders"`
-	Debug        bool     `yaml:"debug"`
-	AccountName  string   `yaml:"account_name"` // Single-account default (optional)
-	Accounts     []string `yaml:"accounts"`     // Explicit multi-account list for itemize sync / doctor (optional)
+	Enabled       *bool             `yaml:"enabled"`
+	RateLimit     string            `yaml:"rate_limit"`
+	LookbackDays  int               `yaml:"lookback_days"`
+	MaxOrders     int               `yaml:"max_orders"`
+	Debug         bool              `yaml:"debug"`
+	AccountName   string            `yaml:"account_name"`             // Single-account default (optional)
+	Accounts      []string          `yaml:"accounts"`                 // Explicit multi-account list for itemize sync / doctor (optional)
+	Owner         string            `yaml:"owner,omitempty"`          // Optional default Monarch owner for Target orders
+	AccountOwners map[string]string `yaml:"account_owners,omitempty"` // Optional per-account Monarch owner mapping
 }
 
 // IsEnabled reports whether Target is enabled, defaulting to true when omitted.
@@ -379,6 +386,7 @@ func LoadOrEnv_WithPath(path string) *Config {
 		if b := getEnvBoolPtr("MONARCH_REVIEW_LOW_CONFIDENCE"); b != nil {
 			cfg.Monarch.ReviewLowConfidence = b
 		}
+		mergeDefaultOwnersOverlay(cfg)
 		return cfg
 	}
 
@@ -387,7 +395,27 @@ func LoadOrEnv_WithPath(path string) *Config {
 		fallback.LoadWarning = fmt.Sprintf("failed to parse %s: %v", path, err)
 		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", fallback.LoadWarning)
 	}
+	mergeDefaultOwnersOverlay(fallback)
 	return fallback
+}
+
+func mergeDefaultOwnersOverlay(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	ownersPath, err := DefaultOwnersPath()
+	if err != nil || ownersPath == "" {
+		return
+	}
+	if err := MergeOwnersFromFile(cfg, ownersPath); err != nil {
+		warn := err.Error()
+		if cfg.LoadWarning == "" {
+			cfg.LoadWarning = warn
+		} else {
+			cfg.LoadWarning += "; " + warn
+		}
+		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s\n", warn)
+	}
 }
 
 func boolPtr(v bool) *bool {
@@ -458,4 +486,104 @@ func (c *Config) GetAPIKey(configValue string, envVarNames ...string) string {
 	}
 
 	return ""
+}
+
+// OwnerConfigEntry describes a configured provider or account owner mapping.
+type OwnerConfigEntry struct {
+	Provider string
+	Account  string
+	Owner    string
+}
+
+// ResolveOwner returns the configured Monarch owner string for a provider and
+// optional account, falling back from account-specific mapping to provider
+// default. Returns "" when no owner is configured.
+func (c *Config) ResolveOwner(provider, account string) string {
+	if c == nil {
+		return ""
+	}
+	acct := strings.TrimSpace(account)
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "amazon":
+		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[acct]); v != "" {
+			return v
+		}
+		if acct == "" {
+			if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners["default"]); v != "" {
+				return v
+			}
+		}
+		return strings.TrimSpace(c.Providers.Amazon.Owner)
+	case "target":
+		lookupAcct := acct
+		if lookupAcct == "" {
+			lookupAcct = "default"
+		}
+		if v := strings.TrimSpace(c.Providers.Target.AccountOwners[lookupAcct]); v != "" {
+			return v
+		}
+		if acct == "" {
+			if v := strings.TrimSpace(c.Providers.Target.AccountOwners[""]); v != "" {
+				return v
+			}
+		}
+		return strings.TrimSpace(c.Providers.Target.Owner)
+	case "walmart":
+		return strings.TrimSpace(c.Providers.Walmart.Owner)
+	case "costco":
+		return strings.TrimSpace(c.Providers.Costco.Owner)
+	default:
+		return ""
+	}
+}
+
+// ConfiguredOwners returns all non-empty provider and per-account owner mappings
+// in deterministic order.
+func (c *Config) ConfiguredOwners() []OwnerConfigEntry {
+	if c == nil {
+		return nil
+	}
+	var entries []OwnerConfigEntry
+	if owner := strings.TrimSpace(c.Providers.Costco.Owner); owner != "" {
+		entries = append(entries, OwnerConfigEntry{Provider: "costco", Owner: owner})
+	}
+	if owner := strings.TrimSpace(c.Providers.Walmart.Owner); owner != "" {
+		entries = append(entries, OwnerConfigEntry{Provider: "walmart", Owner: owner})
+	}
+	if owner := strings.TrimSpace(c.Providers.Amazon.Owner); owner != "" {
+		entries = append(entries, OwnerConfigEntry{Provider: "amazon", Owner: owner})
+	}
+	entries = appendSortedAccountOwners(entries, "amazon", c.Providers.Amazon.AccountOwners)
+	if owner := strings.TrimSpace(c.Providers.Target.Owner); owner != "" {
+		entries = append(entries, OwnerConfigEntry{Provider: "target", Owner: owner})
+	}
+	entries = appendSortedAccountOwners(entries, "target", c.Providers.Target.AccountOwners)
+	return entries
+}
+
+// HasAnyOwnerConfigured reports whether at least one provider or account has a
+// configured Monarch owner.
+func (c *Config) HasAnyOwnerConfigured() bool {
+	return len(c.ConfiguredOwners()) > 0
+}
+
+func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owners map[string]string) []OwnerConfigEntry {
+	if len(owners) == 0 {
+		return entries
+	}
+	keys := make([]string, 0, len(owners))
+	for k := range owners {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		if v := strings.TrimSpace(owners[k]); v != "" {
+			entries = append(entries, OwnerConfigEntry{
+				Provider: provider,
+				Account:  strings.TrimSpace(k),
+				Owner:    v,
+			})
+		}
+	}
+	return entries
 }

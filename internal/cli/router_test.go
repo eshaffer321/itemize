@@ -61,6 +61,10 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunLearn call")
 			return nil
 		},
+		RunOwners: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+			t.Fatalf("unexpected RunOwners call")
+			return nil
+		},
 		RunTargetRefresh: func(_ context.Context, _ *config.Config, _ bool, _ string, _ io.Writer) error {
 			t.Fatalf("unexpected RunTargetRefresh call")
 			return nil
@@ -130,6 +134,9 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunLearn != nil {
 		deps.RunLearn = override.RunLearn
+	}
+	if override.RunOwners != nil {
+		deps.RunOwners = override.RunOwners
 	}
 	if override.RunTargetRefresh != nil {
 		deps.RunTargetRefresh = override.RunTargetRefresh
@@ -543,6 +550,22 @@ func TestRouter_Learn(t *testing.T) {
 		code, _, stderr := runTestCLI(t, r, []string{"learn"}, "")
 		assert.Equal(t, 1, code)
 		assert.Contains(t, stderr, "Error: no monarch cookie")
+	})
+
+	t.Run("owners routes args and stdio", func(t *testing.T) {
+		var gotArgs []string
+		r := newTestRouter(t, RouterDeps{
+			RunOwners: func(_ context.Context, _ *config.Config, _ *slog.Logger, args []string, _ io.Reader, out io.Writer) error {
+				gotArgs = append([]string(nil), args...)
+				_, _ = io.WriteString(out, "owners ok\n")
+				return nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"owners", "set", "amazon:wife", "Jane"}, "")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, []string{"set", "amazon:wife", "Jane"}, gotArgs)
+		assert.Equal(t, "owners ok\n", stdout)
+		assert.Empty(t, stderr)
 	})
 }
 

@@ -1069,4 +1069,97 @@ func TestReviewFindings_ReconciliationEdgeCases(t *testing.T) {
 		assert.False(t, processed, "already in target Temp Housing category -> should skip as already processed")
 		assert.True(t, skipped)
 	})
+
+	t.Run("reconciles OwnerUserID on redirected single and split transactions", func(t *testing.T) {
+		ownerID := "user-wife"
+
+		// Single transaction with matching category/notes but missing owner
+		singleOrder := reconciliationTestOrder("ORDER-OWN-SINGLE", orderDate, 19.99)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           singleOrder.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-own-1",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -19.99,
+			Status:            "provisional",
+			CategoryID:        "auto",
+			CategoryName:      "Auto Maintenance",
+			MonarchNotes:      "Auto Maintenance:\n- Wiper $19.99",
+		})
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-own-1": {
+					Transaction: &monarch.Transaction{
+						ID:       "posted-own-1",
+						Amount:   -19.99,
+						Pending:  false,
+						Category: &monarch.TransactionCategory{ID: "auto", Name: "Auto Maintenance"},
+						Notes:    "Auto Maintenance:\n- Wiper $19.99",
+					},
+				},
+			},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			syncMeta:             handlers.SyncMetadataConfig{OwnerUserID: &ownerID},
+			logger:               reconciliationTestLogger(),
+		}
+
+		processed, skipped, err := orch.processOrder(context.Background(), singleOrder, nil, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.False(t, skipped)
+		require.NotNil(t, client.updatedCalls["posted-own-1"])
+		require.NotNil(t, client.updatedCalls["posted-own-1"].OwnerUserID)
+		assert.Equal(t, "user-wife", *client.updatedCalls["posted-own-1"].OwnerUserID)
+
+		// Split transaction with matching splits reconciles parent + mismatched child owner
+		splitOrder := reconciliationTestOrder("ORDER-OWN-SPLIT", orderDate, 30.00)
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           splitOrder.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-own-2",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -30.00,
+			Status:            "provisional",
+			Splits: []storage.SplitDetail{
+				{CategoryID: "groc", Amount: -20.00, Notes: "Milk"},
+				{CategoryID: "home", Amount: -10.00, Notes: "Soap"},
+			},
+		})
+		splitClient := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-own-2": {
+					Transaction: &monarch.Transaction{ID: "posted-own-2", Amount: -30.00, Pending: false},
+				},
+				"child-1": {
+					Transaction: &monarch.Transaction{ID: "child-1", Amount: -20.00, OwnedByUser: &monarch.HouseholdUser{ID: "user-wife"}},
+				},
+				"child-2": {
+					Transaction: &monarch.Transaction{ID: "child-2", Amount: -10.00, OwnedByUser: nil},
+				},
+			},
+			splitsByID: map[string][]*monarch.TransactionSplit{
+				"posted-own-2": {
+					{ID: "child-1", CategoryID: "groc", Amount: -20.00, Notes: "Milk"},
+					{ID: "child-2", CategoryID: "home", Amount: -10.00, Notes: "Soap"},
+				},
+			},
+		}
+		orch.reconciliationClient = splitClient
+
+		processed, skipped, err = orch.processOrder(context.Background(), splitOrder, nil, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.False(t, skipped)
+		require.NotNil(t, splitClient.updatedCalls["posted-own-2"])
+		assert.Equal(t, "user-wife", *splitClient.updatedCalls["posted-own-2"].OwnerUserID)
+		assert.Nil(t, splitClient.updatedCalls["child-1"], "child-1 already matches owner")
+		require.NotNil(t, splitClient.updatedCalls["child-2"])
+		assert.Equal(t, "user-wife", *splitClient.updatedCalls["child-2"].OwnerUserID)
+	})
 }

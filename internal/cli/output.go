@@ -87,6 +87,19 @@ func FprintStartupBanner(
 	force, noCache bool,
 	account, orderID string,
 ) {
+	FprintStartupBannerWithOwner(w, providerName, dryRun, lookbackDays, maxOrders, force, noCache, account, orderID, "")
+}
+
+// FprintStartupBannerWithOwner prints a compact one-line startup banner with
+// an optional configured Monarch transaction owner.
+func FprintStartupBannerWithOwner(
+	w io.Writer,
+	providerName string,
+	dryRun bool,
+	lookbackDays, maxOrders int,
+	force, noCache bool,
+	account, orderID, owner string,
+) {
 	st := newOutputStyler(w)
 	mode := "LIVE"
 	modeColor := ansiGreen
@@ -100,6 +113,9 @@ func FprintStartupBanner(
 	}
 	if account != "" {
 		parts = append(parts, fmt.Sprintf("account=%s", account))
+	}
+	if strings.TrimSpace(owner) != "" {
+		parts = append(parts, fmt.Sprintf("owner=%s", strings.TrimSpace(owner)))
 	}
 	if orderID != "" {
 		parts = append(parts, fmt.Sprintf("order=%s", orderID))
@@ -128,6 +144,9 @@ func FprintFetchSummary(w io.Writer, summary sync.FetchSummary) {
 		summary.EligibleCategories,
 		summary.TotalCategories,
 	)
+	if strings.TrimSpace(summary.Owner) != "" {
+		line += fmt.Sprintf(" · owner: %s", strings.TrimSpace(summary.Owner))
+	}
 	_, _ = fmt.Fprintln(w, st.wrap(ansiDim, line))
 }
 

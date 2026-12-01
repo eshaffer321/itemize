@@ -38,6 +38,8 @@ Commands:
   cache clear Clear all cached item mappings
   learn [-days N] [-dry-run] [-provider P] [-yes] [-include-multi-item]
               Learn categories you corrected in Monarch into the cache
+  owners [list|set|clear]
+              List or assign Monarch transaction owners to provider accounts
   version     Print version, commit, and build date (also: -version, --version)
 
 Doctor Flags:

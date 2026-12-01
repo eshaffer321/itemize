@@ -309,11 +309,19 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		return nil, err
 	}
 
+	// 4c. Resolve optional Monarch transaction owner (read-only lookup, also validated in dry-run)
+	resolvedOwnerLabel, err := o.resolveOwner(ctx, opts)
+	if err != nil {
+		o.completeFailedRun(1)
+		return nil, err
+	}
+
 	result.FetchSummary = FetchSummary{
 		OrdersFetched:      len(orders),
 		TransactionsCount:  len(providerTransactions),
 		TotalCategories:    len(monarchCategories),
 		EligibleCategories: len(catCategories),
+		Owner:              resolvedOwnerLabel,
 	}
 	if opts.FetchCallback != nil {
 		opts.FetchCallback(result.FetchSummary)

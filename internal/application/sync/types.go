@@ -51,6 +51,9 @@ type Options struct {
 	// ReviewLow limits review to orders with an LLM item below
 	// LowConfidenceThreshold (requires Reviewer).
 	ReviewLow bool
+	// Owner optionally assigns a Monarch household owner (display name, email,
+	// user ID, or "Shared") to matched transactions and splits.
+	Owner string
 }
 
 // Result holds sync results
@@ -76,19 +79,25 @@ type monarchTagClient interface {
 	CreateTag(ctx context.Context, name, color string) (*monarch.Tag, error)
 }
 
+// monarchHouseholdClient resolves Monarch household members.
+type monarchHouseholdClient interface {
+	GetHousehold(ctx context.Context) (*monarch.Household, error)
+}
+
 // Orchestrator runs the sync process
 type Orchestrator struct {
-	provider       providers.OrderProvider
-	clients        *clients.Clients
-	splitter       *splitter.Splitter
-	matcher        *matcher.Matcher
-	consolidator   *Consolidator
-	amazonHandler  *handlers.AmazonHandler
-	walmartHandler *handlers.WalmartHandler
-	simpleHandler  *handlers.SimpleHandler
-	monarchAdapter *monarchAdapter
-	tagClient      monarchTagClient
-	syncMeta       handlers.SyncMetadataConfig
+	provider        providers.OrderProvider
+	clients         *clients.Clients
+	splitter        *splitter.Splitter
+	matcher         *matcher.Matcher
+	consolidator    *Consolidator
+	amazonHandler   *handlers.AmazonHandler
+	walmartHandler  *handlers.WalmartHandler
+	simpleHandler   *handlers.SimpleHandler
+	monarchAdapter  *monarchAdapter
+	tagClient       monarchTagClient
+	householdClient monarchHouseholdClient
+	syncMeta        handlers.SyncMetadataConfig
 	// reconciliationClient resolves pending transaction IDs to their posted
 	// replacements and reapplies cached categorization without another LLM call.
 	reconciliationClient transactionReconciliationClient
@@ -174,9 +183,11 @@ func NewOrchestrator(
 	}
 
 	var tagClient monarchTagClient
+	var householdClient monarchHouseholdClient
 	var recClient transactionReconciliationClient
 	if mAdapter != nil {
 		tagClient = mAdapter
+		householdClient = mAdapter
 		recClient = mAdapter
 	}
 
@@ -191,6 +202,7 @@ func NewOrchestrator(
 		simpleHandler:        simpleHandler,
 		monarchAdapter:       mAdapter,
 		tagClient:            tagClient,
+		householdClient:      householdClient,
 		syncMeta:             syncMeta,
 		reconciliationClient: recClient,
 		storage:              store,
@@ -365,6 +377,23 @@ func (a *monarchAdapter) CreateTag(ctx context.Context, name, color string) (*mo
 		a.logger.Warn("Transient tag creation failed; retrying", "tag_name", name, "attempt", 1, "error", err)
 	}
 	return create()
+}
+
+func (a *monarchAdapter) GetHousehold(ctx context.Context) (*monarch.Household, error) {
+	if a.client == nil || a.client.Household == nil {
+		return nil, fmt.Errorf("monarch household service is not configured")
+	}
+	get := func() (*monarch.Household, error) {
+		return a.client.Household.Get(ctx)
+	}
+	hh, err := get()
+	if err == nil || !isRetryableMonarchError(ctx, err) {
+		return hh, err
+	}
+	if a.logger != nil {
+		a.logger.Warn("Transient household fetch failed; retrying", "attempt", 1, "error", err)
+	}
+	return get()
 }
 
 func (a *monarchAdapter) logAPICallIntent(ctx context.Context, transactionID, method string, request any) {

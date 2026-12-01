@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
 // Status represents the outcome of a single diagnostic check.
@@ -80,6 +82,7 @@ type StorageStatus struct {
 type MonarchStatus struct {
 	TotalCategories    int
 	EligibleCategories []categorizer.Category
+	Household          *monarch.Household
 }
 
 // LLMStatus summarizes LLM provider selection and health.
@@ -348,7 +351,29 @@ func runMonarchCheck(
 		res.Fix = "check categorizer.exclude_categories in config.yaml"
 		return res
 	}
-	res.Detail = fmt.Sprintf("%d categories (%d eligible)", st.TotalCategories, len(st.EligibleCategories))
+	detail := fmt.Sprintf("%d categories (%d eligible)", st.TotalCategories, len(st.EligibleCategories))
+	configuredOwners := cfg.ConfiguredOwners()
+	if len(configuredOwners) > 0 && st.Household != nil {
+		var invalidOwners []string
+		for _, entry := range configuredOwners {
+			if _, err := owners.Resolve(entry.Owner, st.Household); err != nil {
+				key := targetKey(entry.Provider, entry.Account)
+				invalidOwners = append(invalidOwners, fmt.Sprintf("%s=%q", key, entry.Owner))
+			}
+		}
+		if len(invalidOwners) > 0 {
+			res.Status = StatusWarn
+			res.Detail = fmt.Sprintf("%s · invalid owner(s): %s", detail, strings.Join(invalidOwners, ", "))
+			res.Fix = "run 'itemize owners set' to assign valid Monarch household owners"
+			return res
+		}
+		ownerWord := "owners"
+		if len(configuredOwners) == 1 {
+			ownerWord = "owner"
+		}
+		detail += fmt.Sprintf(" · %d %s valid", len(configuredOwners), ownerWord)
+	}
+	res.Detail = detail
 	return res
 }
 

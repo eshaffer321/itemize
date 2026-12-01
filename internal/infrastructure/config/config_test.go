@@ -353,3 +353,55 @@ monarch:
 	assert.Equal(t, "env-tag", fromEnv.Monarch.SyncTag)
 	assert.Equal(t, "#445566", fromEnv.Monarch.SyncTagColor)
 }
+
+func TestConfig_OwnerResolutionAndDiscovery(t *testing.T) {
+	var nilCfg *Config
+	assert.Equal(t, "", nilCfg.ResolveOwner("amazon", "personal"))
+	assert.Nil(t, nilCfg.ConfiguredOwners())
+	assert.False(t, nilCfg.HasAnyOwnerConfigured())
+
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	content := `
+providers:
+  costco:
+    owner: " Shared "
+  walmart:
+    owner: "Erick"
+  amazon:
+    owner: "Shared"
+    account_owners:
+      default: "Erick"
+      wife: "Jane"
+  target:
+    owner: "Shared"
+    account_owners:
+      partner: "Jane"
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
+
+	cfg, err := Load(configPath)
+	require.NoError(t, err)
+
+	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", ""))
+	assert.Equal(t, "Erick", cfg.ResolveOwner("walmart", ""))
+	assert.Equal(t, "Erick", cfg.ResolveOwner("amazon", ""))
+	assert.Equal(t, "Erick", cfg.ResolveOwner("amazon", "default"))
+	assert.Equal(t, "Jane", cfg.ResolveOwner("amazon", "wife"))
+	assert.Equal(t, "Shared", cfg.ResolveOwner("amazon", "other"))
+	assert.Equal(t, "Shared", cfg.ResolveOwner("target", ""))
+	assert.Equal(t, "Shared", cfg.ResolveOwner("target", "default"))
+	assert.Equal(t, "Jane", cfg.ResolveOwner("target", "partner"))
+	assert.Equal(t, "", cfg.ResolveOwner("unknown", ""))
+
+	assert.True(t, cfg.HasAnyOwnerConfigured())
+	assert.Equal(t, []OwnerConfigEntry{
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "walmart", Owner: "Erick"},
+		{Provider: "amazon", Owner: "Shared"},
+		{Provider: "amazon", Account: "default", Owner: "Erick"},
+		{Provider: "amazon", Account: "wife", Owner: "Jane"},
+		{Provider: "target", Owner: "Shared"},
+		{Provider: "target", Account: "partner", Owner: "Jane"},
+	}, cfg.ConfiguredOwners())
+}

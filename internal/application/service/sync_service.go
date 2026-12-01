@@ -305,6 +305,10 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
 	})
 
 	// Convert request to options with progress callback
+	var owner string
+	if s.cfg != nil {
+		owner = s.cfg.ResolveOwner(job.Request.Provider, job.Request.Account)
+	}
 	opts := appsync.Options{
 		DryRun:       job.Request.DryRun,
 		LookbackDays: job.Request.LookbackDays,
@@ -312,6 +316,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
 		Force:        job.Request.Force,
 		Verbose:      job.Request.Verbose,
 		OrderID:      job.Request.OrderID,
+		Owner:        owner,
 		ProgressCallback: func(update appsync.ProgressUpdate) {
 			s.updateJobProgress(job.ID, update)
 		},

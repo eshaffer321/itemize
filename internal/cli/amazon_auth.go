@@ -75,7 +75,7 @@ func RunAmazonSetup(cfg *config.Config, opts AmazonImportOptions) error {
 	if err := RunAmazonBrowserProfileImport(cfg, opts); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(opts.Out, "\nSetup complete. Test safely with:\n  itemize amazon -account %s -dry-run -days 14 -max 1\n", opts.Account)
+	_, err = fmt.Fprintf(opts.Out, "\nSetup complete. Test safely with:\n  itemize amazon -account %s -dry-run -days 14 -max 1\nTo assign a Monarch owner:\n  itemize owners set amazon:%s\n", opts.Account, opts.Account)
 	return err
 }
 

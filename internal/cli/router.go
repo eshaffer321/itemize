@@ -38,6 +38,7 @@ type RouterDeps struct {
 	RunDoctor           func(ctx context.Context, cfg *config.Config, flags DoctorFlags, logger *slog.Logger, out io.Writer) (doctor.Report, error)
 	RunMultiSync        func(ctx context.Context, cfg *config.Config, flags MultiSyncFlags, logger *slog.Logger, out io.Writer) (*sync.MultiRunResult, error)
 	RunLearn            func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
+	RunOwners           func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
 	RunTargetRefresh    func(ctx context.Context, cfg *config.Config, verbose bool, account string, out io.Writer) error
 	RunTargetSetSession func(ctx context.Context, account string, in io.Reader, out io.Writer) error
 	RunTargetOrders     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, flags SyncFlags, out io.Writer) error
@@ -91,6 +92,9 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.RunLearn == nil {
 		deps.RunLearn = defaults.RunLearn
+	}
+	if deps.RunOwners == nil {
+		deps.RunOwners = defaults.RunOwners
 	}
 	if deps.RunTargetRefresh == nil {
 		deps.RunTargetRefresh = defaults.RunTargetRefresh
@@ -204,6 +208,19 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		defer cleanup()
 
 		if err := r.deps.RunLearn(ctx, cfg, rootLogger, rest, stdin, stdout); err != nil {
+			if sync.IsMonarchAuthError(err) {
+				FprintSyncError(stderr, "", "", "", "", err)
+				return 1
+			}
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	case "owners":
+		cfg := r.deps.LoadConfig()
+		rootLogger, cleanup := r.deps.NewLogger(cfg, HasVerboseFlag(rest))
+		defer cleanup()
+
+		if err := r.deps.RunOwners(ctx, cfg, rootLogger, rest, stdin, stdout); err != nil {
 			if sync.IsMonarchAuthError(err) {
 				FprintSyncError(stderr, "", "", "", "", err)
 				return 1
@@ -381,7 +398,11 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		}
 		_, _ = fmt.Fprintln(stdout, "Saved Amazon accounts:")
 		for _, account := range accounts {
-			_, _ = fmt.Fprintf(stdout, "  %s\n", account)
+			if owner := cfg.ResolveOwner("amazon", account); owner != "" {
+				_, _ = fmt.Fprintf(stdout, "  %s  (owner: %s)\n", account, owner)
+			} else {
+				_, _ = fmt.Fprintf(stdout, "  %s\n", account)
+			}
 		}
 		_, _ = fmt.Fprintln(stdout)
 		_, _ = fmt.Fprintln(stdout, "Use with: itemize amazon -account <name>")
@@ -514,6 +535,7 @@ func defaultRouterDeps() RouterDeps {
 		RunDoctor:           RunDoctorCommand,
 		RunMultiSync:        defaultRunMultiSync,
 		RunLearn:            RunLearnWithConfig,
+		RunOwners:           RunOwnersWithConfig,
 		RunTargetRefresh:    RunTargetRefresh,
 		RunTargetSetSession: RunTargetSetSession,
 		RunTargetOrders:     defaultRunTargetOrders,
@@ -670,7 +692,8 @@ func defaultRunProviderSync(
 	if providerName == "amazon" && resolvedAccount == "" {
 		resolvedAccount = "default"
 	}
-	FprintStartupBanner(
+	configuredOwner := cfg.ResolveOwner(providerName, account)
+	FprintStartupBannerWithOwner(
 		out,
 		provider.DisplayName(),
 		flags.DryRun,
@@ -680,9 +703,11 @@ func defaultRunProviderSync(
 		flags.NoCache,
 		resolvedAccount,
 		flags.OrderID,
+		configuredOwner,
 	)
 
 	opts := flags.ToSyncOptions()
+	opts.Owner = configuredOwner
 	opts.FetchCallback = func(summary sync.FetchSummary) {
 		FprintFetchSummary(out, summary)
 	}

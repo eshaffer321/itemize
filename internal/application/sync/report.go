@@ -38,6 +38,7 @@ type FetchSummary struct {
 	TransactionsCount  int
 	TotalCategories    int
 	EligibleCategories int
+	Owner              string
 }
 
 // SourceCounts tracks how many items were resolved by rules, cache, user edit, or LLM.
