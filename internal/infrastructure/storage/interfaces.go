@@ -11,6 +11,7 @@ type Repository interface {
 	APICallRepository
 	LedgerRepository
 	CategoryCacheRepository
+	SnapshotRepository
 	Close() error
 }
 
@@ -184,4 +185,33 @@ type CategoryCacheRepository interface {
 
 	// ClearCategoryCache removes all entries from the cache and returns rows deleted.
 	ClearCategoryCache() (int64, error)
+}
+
+// SnapshotRepository persists pre-mutation Monarch transaction snapshots and
+// manages order revert state for `itemize undo`.
+type SnapshotRepository interface {
+	// SaveTransactionSnapshot stores a pre-mutation Monarch transaction snapshot.
+	// If an active (non-reverted) snapshot already exists for (order_id, transaction_id)
+	// from the same sync run or for an already-processed (success/provisional) order,
+	// original metadata is preserved while was_split and owner_modified are OR-merged.
+	// Stale active snapshots from failed runs are refreshed with the new snapshot.
+	SaveTransactionSnapshot(snapshot *TransactionSnapshot) error
+
+	// GetTransactionSnapshots returns active (non-reverted) snapshots for orderID in capture order.
+	GetTransactionSnapshots(orderID string) ([]TransactionSnapshot, error)
+
+	// RetargetTransactionSnapshot moves or updates an active snapshot when a pending
+	// transaction posts under a replacement ID (or records owner_modified on same ID).
+	RetargetTransactionSnapshot(orderID, oldTxnID, newTxnID string, ownerModified bool) error
+
+	// MarkSnapshotsReverted marks all active snapshots for orderID as reverted.
+	MarkSnapshotsReverted(orderID string) error
+
+	// MarkOrderReverted marks an order's processing record as 'reverted', appends an
+	// audit entry to processing_attempts, and marks active snapshots as reverted.
+	MarkOrderReverted(orderID, note string) error
+
+	// GetLatestProcessedRecord returns the most recent non-dry-run record with status
+	// 'success' or 'provisional', optionally filtered case-insensitively by provider.
+	GetLatestProcessedRecord(provider string) (*ProcessingRecord, error)
 }

@@ -256,3 +256,36 @@ type CategoryCacheEntry struct {
 	UpdatedAt    time.Time `json:"updated_at"`
 	LastUsedAt   time.Time `json:"last_used_at"`
 }
+
+// Transaction snapshot role constants.
+const (
+	SnapshotRoleMatched             = "matched"
+	SnapshotRoleRefund              = "refund"
+	SnapshotRoleConsolidatedPrimary = "consolidated_primary"
+	SnapshotRoleConsolidatedDeleted = "consolidated_deleted"
+	SnapshotRolePostedReplacement   = "posted_replacement"
+)
+
+// TransactionSnapshot stores a Monarch transaction's state before itemize mutates it.
+type TransactionSnapshot struct {
+	ID                   int64      `json:"id"`
+	RunID                int64      `json:"run_id,omitempty"`
+	OrderID              string     `json:"order_id"`
+	TransactionID        string     `json:"transaction_id"`
+	Role                 string     `json:"role"`
+	WasSplit             bool       `json:"was_split"`
+	WasConsolidated      bool       `json:"was_consolidated"`
+	OriginalAmount       float64    `json:"original_amount"`
+	OriginalDate         string     `json:"original_date,omitempty"`
+	OriginalAccountID    string     `json:"original_account_id,omitempty"`
+	OriginalMerchantName string     `json:"original_merchant_name,omitempty"`
+	OriginalCategoryID   string     `json:"original_category_id,omitempty"`
+	OriginalCategoryName string     `json:"original_category_name,omitempty"`
+	OriginalNotes        string     `json:"original_notes,omitempty"`
+	OriginalNeedsReview  bool       `json:"original_needs_review"`
+	OriginalTagIDs       []string   `json:"original_tag_ids"`
+	OriginalOwnerUserID  string     `json:"original_owner_user_id,omitempty"`
+	OwnerModified        bool       `json:"owner_modified"`
+	CapturedAt           time.Time  `json:"captured_at,omitempty"`
+	RevertedAt           *time.Time `json:"reverted_at,omitempty"`
+}

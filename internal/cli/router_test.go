@@ -61,6 +61,10 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunLearn call")
 			return nil
 		},
+		RunUndo: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+			t.Fatalf("unexpected RunUndo call")
+			return nil
+		},
 		RunOwners: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
 			t.Fatalf("unexpected RunOwners call")
 			return nil
@@ -134,6 +138,9 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunLearn != nil {
 		deps.RunLearn = override.RunLearn
+	}
+	if override.RunUndo != nil {
+		deps.RunUndo = override.RunUndo
 	}
 	if override.RunOwners != nil {
 		deps.RunOwners = override.RunOwners
@@ -608,6 +615,45 @@ func TestRouter_Learn(t *testing.T) {
 		assert.Equal(t, []string{"set", "amazon:wife", "Jane"}, gotArgs)
 		assert.Equal(t, "owners ok\n", stdout)
 		assert.Empty(t, stderr)
+	})
+}
+
+func TestRouter_Undo(t *testing.T) {
+	t.Run("forwards args, stdio, and verbose flag", func(t *testing.T) {
+		var gotVerbose bool
+		var gotArgs []string
+		var gotStdin string
+		r := newTestRouter(t, RouterDeps{
+			NewLogger: func(_ *config.Config, verbose bool) (*slog.Logger, func()) {
+				gotVerbose = verbose
+				return slog.New(slog.NewTextHandler(io.Discard, nil)), func() {}
+			},
+			RunUndo: func(_ context.Context, _ *config.Config, _ *slog.Logger, args []string, in io.Reader, out io.Writer) error {
+				gotArgs = append([]string(nil), args...)
+				b, _ := io.ReadAll(in)
+				gotStdin = string(b)
+				_, _ = io.WriteString(out, "undo ok\n")
+				return nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"undo", "ORD-1", "-dry-run", "-verbose"}, "y\n")
+		assert.Equal(t, 0, code)
+		assert.True(t, gotVerbose)
+		assert.Equal(t, []string{"ORD-1", "-dry-run", "-verbose"}, gotArgs)
+		assert.Equal(t, "y\n", gotStdin)
+		assert.Equal(t, "undo ok\n", stdout)
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("undo error exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunUndo: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+				return errors.New("order not found")
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"undo", "ORD-X", "-yes"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: order not found")
 	})
 }
 
@@ -1087,6 +1133,18 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 			},
 		})
 		code, _, stderr := runTestCLI(t, r, []string{"learn"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
+	})
+
+	t.Run("undo failing on Monarch cookie prints MONARCH_COOKIE fix and doctor tip", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunUndo: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+				return errors.Join(sync.ErrMonarchAuth, errors.New("not authenticated"))
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"undo", "ORD-1", "-yes"}, "")
 		assert.Equal(t, 1, code)
 		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")

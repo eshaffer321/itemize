@@ -38,6 +38,7 @@ type RouterDeps struct {
 	RunDoctor           func(ctx context.Context, cfg *config.Config, flags DoctorFlags, logger *slog.Logger, out io.Writer) (doctor.Report, error)
 	RunMultiSync        func(ctx context.Context, cfg *config.Config, flags MultiSyncFlags, logger *slog.Logger, out io.Writer) (*sync.MultiRunResult, error)
 	RunLearn            func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
+	RunUndo             func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
 	RunOwners           func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
 	RunTargetRefresh    func(ctx context.Context, cfg *config.Config, verbose bool, account string, out io.Writer) error
 	RunTargetSetSession func(ctx context.Context, account string, in io.Reader, out io.Writer) error
@@ -92,6 +93,9 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.RunLearn == nil {
 		deps.RunLearn = defaults.RunLearn
+	}
+	if deps.RunUndo == nil {
+		deps.RunUndo = defaults.RunUndo
 	}
 	if deps.RunOwners == nil {
 		deps.RunOwners = defaults.RunOwners
@@ -208,6 +212,19 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		defer cleanup()
 
 		if err := r.deps.RunLearn(ctx, cfg, rootLogger, rest, stdin, stdout); err != nil {
+			if sync.IsMonarchAuthError(err) {
+				FprintSyncError(stderr, "", "", "", "", err)
+				return 1
+			}
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	case "undo":
+		cfg := r.deps.LoadConfig()
+		rootLogger, cleanup := r.deps.NewLogger(cfg, HasVerboseFlag(rest))
+		defer cleanup()
+
+		if err := r.deps.RunUndo(ctx, cfg, rootLogger, rest, stdin, stdout); err != nil {
 			if sync.IsMonarchAuthError(err) {
 				FprintSyncError(stderr, "", "", "", "", err)
 				return 1
@@ -535,6 +552,7 @@ func defaultRouterDeps() RouterDeps {
 		RunDoctor:           RunDoctorCommand,
 		RunMultiSync:        defaultRunMultiSync,
 		RunLearn:            RunLearnWithConfig,
+		RunUndo:             RunUndoWithConfig,
 		RunOwners:           RunOwnersWithConfig,
 		RunTargetRefresh:    RunTargetRefresh,
 		RunTargetSetSession: RunTargetSetSession,

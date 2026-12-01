@@ -16,9 +16,10 @@ type MockRepository struct {
 	syncRuns        map[int64]*mockSyncRun
 	apiCalls        []APICall
 	providerFetches []ProviderFetchLog
-	ledgers         map[string][]*OrderLedger     // Keyed by order_id
-	ledgerCharges   map[int64][]LedgerCharge      // Keyed by ledger_id
-	categoryCache   map[string]CategoryCacheEntry // Keyed by cache_key
+	ledgers         map[string][]*OrderLedger        // Keyed by order_id
+	ledgerCharges   map[int64][]LedgerCharge         // Keyed by ledger_id
+	categoryCache   map[string]CategoryCacheEntry    // Keyed by cache_key
+	snapshots       map[string][]TransactionSnapshot // Keyed by order_id
 	nextRunID       int64
 	nextLedgerID    int64
 	nextChargeID    int64
@@ -66,6 +67,7 @@ func NewMockRepository() *MockRepository {
 		ledgers:         make(map[string][]*OrderLedger),
 		ledgerCharges:   make(map[int64][]LedgerCharge),
 		categoryCache:   make(map[string]CategoryCacheEntry),
+		snapshots:       make(map[string][]TransactionSnapshot),
 		nextRunID:       1,
 		nextLedgerID:    1,
 		nextChargeID:    1,
@@ -495,6 +497,7 @@ func (m *MockRepository) Reset() {
 	m.ledgers = make(map[string][]*OrderLedger)
 	m.ledgerCharges = make(map[int64][]LedgerCharge)
 	m.categoryCache = make(map[string]CategoryCacheEntry)
+	m.snapshots = make(map[string][]TransactionSnapshot)
 	m.nextRunID = 1
 	m.nextLedgerID = 1
 	m.nextChargeID = 1
@@ -858,4 +861,208 @@ func (m *MockRepository) ListRecentRecords(since time.Time, provider string) ([]
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ProcessedAt.After(out[j].ProcessedAt) })
 	return out, nil
+}
+
+// SaveTransactionSnapshot stores a pre-mutation Monarch transaction snapshot in memory.
+func (m *MockRepository) SaveTransactionSnapshot(snapshot *TransactionSnapshot) error {
+	if snapshot == nil {
+		return nil
+	}
+	if strings.TrimSpace(snapshot.OrderID) == "" {
+		return fmt.Errorf("snapshot order_id is required")
+	}
+	if strings.TrimSpace(snapshot.TransactionID) == "" {
+		return fmt.Errorf("snapshot transaction_id is required")
+	}
+
+	if m.snapshots == nil {
+		m.snapshots = make(map[string][]TransactionSnapshot)
+	}
+
+	copied := *snapshot
+	if strings.TrimSpace(copied.Role) == "" {
+		copied.Role = SnapshotRoleMatched
+	}
+	if copied.CapturedAt.IsZero() {
+		copied.CapturedAt = time.Now()
+	}
+	if len(snapshot.OriginalTagIDs) > 0 {
+		copied.OriginalTagIDs = append([]string(nil), snapshot.OriginalTagIDs...)
+	} else {
+		copied.OriginalTagIDs = []string{}
+	}
+
+	list := m.snapshots[snapshot.OrderID]
+	for i := range list {
+		if list[i].TransactionID == snapshot.TransactionID && list[i].RevertedAt == nil {
+			preserve := snapshot.RunID != 0 && list[i].RunID == snapshot.RunID
+			if !preserve {
+				if rec, ok := m.records[snapshot.OrderID]; ok && !rec.DryRun && (rec.Status == "success" || rec.Status == "provisional") {
+					preserve = true
+				}
+			}
+			if preserve {
+				if snapshot.WasSplit {
+					list[i].WasSplit = true
+				}
+				if snapshot.OwnerModified {
+					list[i].OwnerModified = true
+				}
+			} else {
+				copied.ID = list[i].ID
+				list[i] = copied
+			}
+			m.snapshots[snapshot.OrderID] = list
+			return nil
+		}
+	}
+
+	copied.ID = int64(len(list) + 1)
+	m.snapshots[snapshot.OrderID] = append(list, copied)
+	return nil
+}
+
+// GetTransactionSnapshots returns active (non-reverted) snapshots for orderID in capture order.
+func (m *MockRepository) GetTransactionSnapshots(orderID string) ([]TransactionSnapshot, error) {
+	list := m.snapshots[orderID]
+	var out []TransactionSnapshot
+	for _, snap := range list {
+		if snap.RevertedAt != nil {
+			continue
+		}
+		cp := snap
+		if len(snap.OriginalTagIDs) > 0 {
+			cp.OriginalTagIDs = append([]string(nil), snap.OriginalTagIDs...)
+		} else {
+			cp.OriginalTagIDs = []string{}
+		}
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+// RetargetTransactionSnapshot moves or updates an active snapshot when a pending
+// transaction posts under a replacement ID (or records owner_modified on the same ID).
+func (m *MockRepository) RetargetTransactionSnapshot(orderID, oldTxnID, newTxnID string, ownerModified bool) error {
+	orderID = strings.TrimSpace(orderID)
+	oldTxnID = strings.TrimSpace(oldTxnID)
+	newTxnID = strings.TrimSpace(newTxnID)
+	if orderID == "" || oldTxnID == "" || newTxnID == "" {
+		return nil
+	}
+
+	list := m.snapshots[orderID]
+	oldIdx := -1
+	for i := range list {
+		if list[i].TransactionID == oldTxnID && list[i].RevertedAt == nil {
+			oldIdx = i
+			break
+		}
+	}
+	if oldIdx < 0 {
+		return nil
+	}
+
+	if oldTxnID == newTxnID {
+		if ownerModified {
+			list[oldIdx].OwnerModified = true
+			m.snapshots[orderID] = list
+		}
+		return nil
+	}
+
+	now := time.Now()
+	mergedOwnerMod := list[oldIdx].OwnerModified || ownerModified
+	newIdx := -1
+	for i := range list {
+		if list[i].TransactionID == newTxnID && list[i].RevertedAt == nil {
+			newIdx = i
+			break
+		}
+	}
+	if newIdx >= 0 {
+		if mergedOwnerMod {
+			list[newIdx].OwnerModified = true
+		}
+	} else {
+		cloned := list[oldIdx]
+		cloned.ID = int64(len(list) + 1)
+		cloned.TransactionID = newTxnID
+		cloned.Role = SnapshotRolePostedReplacement
+		cloned.OwnerModified = mergedOwnerMod
+		cloned.CapturedAt = now
+		cloned.RevertedAt = nil
+		if len(list[oldIdx].OriginalTagIDs) > 0 {
+			cloned.OriginalTagIDs = append([]string(nil), list[oldIdx].OriginalTagIDs...)
+		} else {
+			cloned.OriginalTagIDs = []string{}
+		}
+		list = append(list, cloned)
+	}
+
+	t := now
+	list[oldIdx].RevertedAt = &t
+	m.snapshots[orderID] = list
+	return nil
+}
+
+// MarkSnapshotsReverted marks all active snapshots for orderID as reverted.
+func (m *MockRepository) MarkSnapshotsReverted(orderID string) error {
+	now := time.Now()
+	list := m.snapshots[orderID]
+	for i := range list {
+		if list[i].RevertedAt == nil {
+			t := now
+			list[i].RevertedAt = &t
+		}
+	}
+	m.snapshots[orderID] = list
+	return nil
+}
+
+// MarkOrderReverted marks an order as reverted in memory.
+func (m *MockRepository) MarkOrderReverted(orderID, note string) error {
+	rec, ok := m.records[orderID]
+	if !ok {
+		return fmt.Errorf("order %q not found", orderID)
+	}
+	now := time.Now()
+	rec.Status = "reverted"
+	rec.ErrorMessage = note
+	rec.ProcessedAt = now
+	copied := *rec
+	m.attempts[orderID] = append(m.attempts[orderID], ProcessingAttempt{ProcessingRecord: copied})
+
+	list := m.snapshots[orderID]
+	for i := range list {
+		if list[i].RevertedAt == nil {
+			t := now
+			list[i].RevertedAt = &t
+		}
+	}
+	m.snapshots[orderID] = list
+	return nil
+}
+
+// GetLatestProcessedRecord returns the most recent non-dry-run record with status
+// 'success' or 'provisional', optionally filtered case-insensitively by provider.
+func (m *MockRepository) GetLatestProcessedRecord(provider string) (*ProcessingRecord, error) {
+	p := strings.TrimSpace(provider)
+	var best *ProcessingRecord
+	for _, rec := range m.records {
+		if rec.DryRun || (rec.Status != "success" && rec.Status != "provisional") {
+			continue
+		}
+		if p != "" && !strings.EqualFold(rec.Provider, p) {
+			continue
+		}
+		if best == nil || rec.ProcessedAt.After(best.ProcessedAt) {
+			best = rec
+		}
+	}
+	if best == nil {
+		return nil, nil
+	}
+	cp := *best
+	return &cp, nil
 }

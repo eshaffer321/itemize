@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
@@ -275,5 +276,90 @@ func TestOwnerMatchesAndApplication(t *testing.T) {
 		assert.Equal(t, "child-fix", mc.updateCalls[1].id)
 		require.NotNil(t, mc.updateCalls[1].params.OwnerUserID)
 		assert.Equal(t, "user-1", *mc.updateCalls[1].params.OwnerUserID)
+	})
+}
+
+func TestApply_RecordsPreMutationSnapshotBeforeWrites(t *testing.T) {
+	ctx := context.Background()
+	owner := "user-2"
+
+	t.Run("ApplySingleTransaction records snapshot before UpdateTransaction", func(t *testing.T) {
+		mc := &simpleTestMonarch{}
+		var captured []TransactionSnapshotData
+		var updateCalledBeforeSnapshot bool
+
+		cfg := SyncMetadataConfig{
+			SyncTagID:   "sync-tag",
+			OwnerUserID: &owner,
+			RecordSnapshot: func(_ context.Context, snap TransactionSnapshotData) error {
+				updateCalledBeforeSnapshot = mc.updateCalled
+				captured = append(captured, snap)
+				return nil
+			},
+		}
+
+		tx := &monarch.Transaction{
+			ID:          "txn-single-1",
+			Amount:      -42.50,
+			Date:        monarch.Date{Time: time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)},
+			Account:     &monarch.Account{ID: "acct-1"},
+			Merchant:    &monarch.Merchant{Name: "Costco"},
+			Category:    &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Notes:       "orig note",
+			NeedsReview: true,
+			Tags:        []*monarch.Tag{{ID: "tag-user"}},
+			OwnedByUser: &monarch.HouseholdUser{ID: "user-1"},
+		}
+		catID := "cat-groc"
+		notes := "Groceries"
+		err := ApplySingleTransaction(ctx, mc, tx, &monarch.UpdateTransactionParams{CategoryID: &catID, Notes: &notes}, false, cfg, nil, "ORD-S1")
+		require.NoError(t, err)
+		assert.False(t, updateCalledBeforeSnapshot, "snapshot must be recorded before UpdateTransaction")
+		require.Len(t, captured, 1)
+		assert.Equal(t, "ORD-S1", captured[0].OrderID)
+		assert.Equal(t, "txn-single-1", captured[0].TransactionID)
+		assert.False(t, captured[0].WasSplit)
+		assert.Equal(t, -42.50, captured[0].OriginalAmount)
+		assert.Equal(t, "2026-11-15", captured[0].OriginalDate)
+		assert.Equal(t, "acct-1", captured[0].OriginalAccountID)
+		assert.Equal(t, "Costco", captured[0].OriginalMerchantName)
+		assert.Equal(t, "cat-uncat", captured[0].OriginalCategoryID)
+		assert.Equal(t, "Uncategorized", captured[0].OriginalCategoryName)
+		assert.Equal(t, "orig note", captured[0].OriginalNotes)
+		assert.True(t, captured[0].OriginalNeedsReview)
+		assert.Equal(t, []string{"tag-user"}, captured[0].OriginalTagIDs)
+		assert.Equal(t, "user-1", captured[0].OriginalOwnerUserID)
+		assert.True(t, captured[0].OwnerModified)
+	})
+
+	t.Run("ApplySplitTransaction records snapshot before UpdateSplits", func(t *testing.T) {
+		mc := &simpleTestMonarch{}
+		var captured []TransactionSnapshotData
+		var splitsCalledBeforeSnapshot bool
+
+		cfg := SyncMetadataConfig{
+			RecordSnapshot: func(_ context.Context, snap TransactionSnapshotData) error {
+				splitsCalledBeforeSnapshot = mc.updateSplitsCaled
+				captured = append(captured, snap)
+				return nil
+			},
+		}
+
+		tx := &monarch.Transaction{
+			ID:       "txn-split-1",
+			Amount:   -80.00,
+			Category: &monarch.TransactionCategory{ID: "cat-shop", Name: "Shopping"},
+		}
+		splits := []*monarch.TransactionSplit{
+			{CategoryID: "cat-groc", Amount: -50.00},
+			{CategoryID: "cat-home", Amount: -30.00},
+		}
+		err := ApplySplitTransaction(ctx, mc, tx, splits, false, cfg, nil, "ORD-SP1")
+		require.NoError(t, err)
+		assert.False(t, splitsCalledBeforeSnapshot, "snapshot must be recorded before UpdateSplits")
+		require.Len(t, captured, 1)
+		assert.True(t, captured[0].WasSplit)
+		assert.False(t, captured[0].OwnerModified)
+		assert.Equal(t, "cat-shop", captured[0].OriginalCategoryID)
 	})
 }

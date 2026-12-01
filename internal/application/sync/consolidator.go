@@ -79,6 +79,20 @@ func (c *Consolidator) logAPICall(orderID, method string, request, response inte
 	}
 }
 
+func (c *Consolidator) saveConsolidationSnapshot(orderID string, tx *monarch.Transaction, role string) {
+	if c.storage == nil || tx == nil || orderID == "" || tx.ID == "" {
+		return
+	}
+	data := handlers.BuildTransactionSnapshot(orderID, tx, role, false, false)
+	if err := c.storage.SaveTransactionSnapshot(snapshotFromHandlerData(c.runID, data, true)); err != nil {
+		c.logger.Warn("Failed to save pre-consolidation transaction snapshot",
+			"order_id", orderID,
+			"transaction_id", tx.ID,
+			"role", role,
+			"error", err)
+	}
+}
+
 // ConsolidationResult contains the result of consolidating transactions
 type ConsolidationResult struct {
 	ConsolidatedTransaction *monarch.Transaction
@@ -118,6 +132,14 @@ func (c *Consolidator) ConsolidateTransactions(
 	// Use first transaction as primary
 	primary := transactions[0]
 	extras := transactions[1:]
+
+	if !dryRun && c.storage != nil {
+		orderID := auditOrderID(ctx)
+		if orderID == "" && order != nil {
+			orderID = order.GetID()
+		}
+		c.saveConsolidationSnapshot(orderID, primary, storage.SnapshotRoleConsolidatedPrimary)
+	}
 
 	// Update primary transaction
 	updated, err := c.updatePrimaryTransaction(ctx, primary, order, transactions, dryRun)
@@ -316,6 +338,14 @@ func (c *Consolidator) deleteExtraTransactions(
 			failedDeletions = append(failedDeletions, txn.ID)
 			lastError = err
 			continue
+		}
+
+		if c.storage != nil {
+			orderID := auditOrderID(ctx)
+			if orderID == "" && order != nil {
+				orderID = order.GetID()
+			}
+			c.saveConsolidationSnapshot(orderID, txn, storage.SnapshotRoleConsolidatedDeleted)
 		}
 
 		c.logger.Info("Deleted extra transaction", "transaction_id", txn.ID)

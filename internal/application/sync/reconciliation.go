@@ -179,12 +179,13 @@ func (o *Orchestrator) reconcileStoredOrder(
 		return true, false, false, nil, compareErr
 	}
 
+	ownerModified := false
 	if !stateMatches && !dryRun {
 		if applyErr := o.applyCachedState(ctx, record, transaction); applyErr != nil {
 			return true, false, false, nil, applyErr
 		}
 	} else if stateMatches && (redirected || record.Status == provisionalStatus) && !dryRun {
-		o.ensureReconciledMetadata(ctx, record, transaction)
+		ownerModified = o.ensureReconciledMetadata(ctx, record, transaction)
 	}
 
 	if !dryRun {
@@ -197,6 +198,15 @@ func (o *Orchestrator) reconcileStoredOrder(
 		finalized.ProcessedAt = time.Now()
 		if saveErr := o.storage.SaveRecord(&finalized); saveErr != nil {
 			return true, false, false, nil, fmt.Errorf("save reconciled record: %w", saveErr)
+		}
+		if redirected || ownerModified {
+			if retargetErr := o.storage.RetargetTransactionSnapshot(order.GetID(), record.TransactionID, transaction.ID, ownerModified); retargetErr != nil {
+				o.logger.Warn("Failed to retarget transaction snapshot after reconciliation",
+					"order_id", order.GetID(),
+					"previous_transaction_id", record.TransactionID,
+					"transaction_id", transaction.ID,
+					"error", retargetErr)
+			}
 		}
 		if saveErr := o.storage.SaveOrderTransaction(&storage.OrderTransaction{
 			RunID:         o.runID,
@@ -252,11 +262,29 @@ func (o *Orchestrator) cachedStateMatches(
 	return cachedSplitsMatch(record.Splits, current), nil
 }
 
+func (o *Orchestrator) syncMetaForTransaction(record *storage.ProcessingRecord, transaction *monarch.Transaction) handlers.SyncMetadataConfig {
+	meta := o.syncMeta
+	if meta.RecordSnapshot == nil || record == nil || transaction == nil {
+		return meta
+	}
+	origRecorder := meta.RecordSnapshot
+	isReplacement := transaction.ID != record.TransactionID
+	meta.RecordSnapshot = func(ctx context.Context, snap handlers.TransactionSnapshotData) error {
+		snap.OrderID = record.OrderID
+		if isReplacement {
+			snap.Role = storage.SnapshotRolePostedReplacement
+		}
+		return origRecorder(ctx, snap)
+	}
+	return meta
+}
+
 func (o *Orchestrator) applyCachedState(
 	ctx context.Context,
 	record *storage.ProcessingRecord,
 	transaction *monarch.Transaction,
 ) error {
+	meta := o.syncMetaForTransaction(record, transaction)
 	cats := recordCategorizations(record)
 	if len(record.Splits) > 0 {
 		splits := make([]*monarch.TransactionSplit, len(record.Splits))
@@ -276,14 +304,14 @@ func (o *Orchestrator) applyCachedState(
 				transaction.Amount,
 			)
 		}
-		needsReview := handlers.ShouldReviewOrder(cats, true, o.syncMeta)
+		needsReview := handlers.ShouldReviewOrder(cats, true, meta)
 		if err := handlers.ApplySplitTransaction(
 			ctx,
 			o.reconciliationClient,
 			transaction,
 			splits,
 			needsReview,
-			o.syncMeta,
+			meta,
 			o.logger,
 			record.OrderID,
 		); err != nil {
@@ -297,7 +325,7 @@ func (o *Orchestrator) applyCachedState(
 			return nil
 		}
 		notes := record.MonarchNotes
-		needsReview := handlers.ShouldReviewOrder(cats, false, o.syncMeta)
+		needsReview := handlers.ShouldReviewOrder(cats, false, meta)
 		params := &monarch.UpdateTransactionParams{
 			Notes: &notes,
 		}
@@ -307,7 +335,7 @@ func (o *Orchestrator) applyCachedState(
 			transaction,
 			params,
 			needsReview,
-			o.syncMeta,
+			meta,
 			o.logger,
 			record.OrderID,
 		); err != nil {
@@ -317,7 +345,7 @@ func (o *Orchestrator) applyCachedState(
 	}
 	categoryID := record.CategoryID
 	notes := record.MonarchNotes
-	needsReview := handlers.ShouldReviewOrder(cats, true, o.syncMeta)
+	needsReview := handlers.ShouldReviewOrder(cats, true, meta)
 	params := &monarch.UpdateTransactionParams{
 		CategoryID: &categoryID,
 		Notes:      &notes,
@@ -328,7 +356,7 @@ func (o *Orchestrator) applyCachedState(
 		transaction,
 		params,
 		needsReview,
-		o.syncMeta,
+		meta,
 		o.logger,
 		record.OrderID,
 	); err != nil {
@@ -341,19 +369,29 @@ func (o *Orchestrator) ensureReconciledMetadata(
 	ctx context.Context,
 	record *storage.ProcessingRecord,
 	transaction *monarch.Transaction,
-) {
+) bool {
 	if record == nil || transaction == nil {
-		return
+		return false
 	}
 	// Already-split read-only reconciled records (SplitCount > 0 with no Splits/CategoryID) make no mutations.
 	if len(record.Splits) == 0 && record.CategoryID == "" && (record.SplitCount > 0 || record.MonarchNotes == "") {
-		return
+		return false
 	}
 
 	hasValidCategory := len(record.Splits) > 0 || record.CategoryID != ""
 	expectedNeedsReview := handlers.ShouldReviewOrder(recordCategorizations(record), hasValidCategory, o.syncMeta)
 	needsReviewUpdate := transaction.NeedsReview != expectedNeedsReview
 	needsOwnerUpdate := o.syncMeta.OwnerUserID != nil && !handlers.OwnerMatches(transaction.OwnedByUser, o.syncMeta.OwnerUserID)
+	ownerModified := false
+
+	var desiredTags []string
+	var parentChanged bool
+	if o.syncMeta.SyncTagID != "" {
+		desiredTags, parentChanged = handlers.MergeTagIDs(transaction.Tags, o.syncMeta.SyncTagID)
+	} else {
+		desiredTags, _ = handlers.MergeTagIDs(transaction.Tags)
+	}
+
 	if needsReviewUpdate || needsOwnerUpdate {
 		params := &monarch.UpdateTransactionParams{}
 		if needsReviewUpdate {
@@ -369,16 +407,11 @@ func (o *Orchestrator) ensureReconciledMetadata(
 				"transaction_id", transaction.ID,
 				"needs_review", expectedNeedsReview,
 				"error", err)
+		} else if needsOwnerUpdate {
+			ownerModified = true
 		}
 	}
 
-	var desiredTags []string
-	var parentChanged bool
-	if o.syncMeta.SyncTagID != "" {
-		desiredTags, parentChanged = handlers.MergeTagIDs(transaction.Tags, o.syncMeta.SyncTagID)
-	} else {
-		desiredTags, _ = handlers.MergeTagIDs(transaction.Tags)
-	}
 	if parentChanged {
 		if err := o.reconciliationClient.SetTransactionTags(ctx, transaction.ID, desiredTags...); err != nil {
 			o.logger.Warn("Failed to apply sync tag to posted transaction",
@@ -390,7 +423,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 	}
 
 	if len(record.Splits) == 0 || (!expectedNeedsReview && len(desiredTags) == 0 && o.syncMeta.OwnerUserID == nil) {
-		return
+		return ownerModified
 	}
 
 	splits, err := o.reconciliationClient.GetSplits(ctx, transaction.ID)
@@ -399,7 +432,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 			"order_id", record.OrderID,
 			"transaction_id", transaction.ID,
 			"error", err)
-		return
+		return ownerModified
 	}
 	for _, child := range splits {
 		if child == nil || strings.TrimSpace(child.ID) == "" {
@@ -430,6 +463,8 @@ func (o *Orchestrator) ensureReconciledMetadata(
 					"order_id", record.OrderID,
 					"transaction_id", child.ID,
 					"error", err)
+			} else if childNeedsOwner {
+				ownerModified = true
 			}
 		}
 		if len(desiredTags) > 0 {
@@ -444,6 +479,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 			}
 		}
 	}
+	return ownerModified
 }
 
 func recordCategorizations(record *storage.ProcessingRecord) []categorizer.ItemCategorization {

@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -210,6 +211,19 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	groupItems := make([]string, 0, len(records))
 	var groupSplits []SplitReport
 	catNames := categoryNameLookup(monarchCategories)
+	var groupMetaJSON string
+	if !opts.DryRun {
+		memberIDs := make([]string, len(refunds))
+		for i, r := range refunds {
+			memberIDs[i] = r.GetID()
+		}
+		if rawMeta, err := json.Marshal(map[string]any{
+			"refund_group_id":  "amazon-refund-group:" + groupKey,
+			"member_order_ids": memberIDs,
+		}); err == nil {
+			groupMetaJSON = string(rawMeta)
+		}
+	}
 	for i, refund := range refunds {
 		// Record each authoritative return as complete for deduplication, but do
 		// not persist an individual Monarch transaction association: Amazon and
@@ -217,6 +231,9 @@ func (o *Orchestrator) processAmazonRefundGroup(
 		// to which returned item.
 		auditResult := *processed[i]
 		auditResult.Transaction = nil
+		if groupMetaJSON != "" {
+			auditResult.MatchDiagnosticsJSON = groupMetaJSON
+		}
 		o.recordSuccessWithResult(refund, nil, processed[i].Splits, 1, opts.DryRun, &auditResult, nil)
 		if len(records[i].Items) > 0 {
 			groupItems = append(groupItems, records[i].Items[0].Name)

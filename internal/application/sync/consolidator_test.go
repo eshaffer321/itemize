@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -612,4 +613,113 @@ func (t *trackingTagService) SetTransactionTags(ctx context.Context, id string, 
 		t.onSet(id)
 	}
 	return t.mockMonarchTagService.SetTransactionTags(ctx, id, tagIDs...)
+}
+
+func TestConsolidator_CapturesPreConsolidationSnapshotsOnlyOnLiveRun(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("live run captures consolidated_primary before update and consolidated_deleted only on delete success", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		runID, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+
+		var events []string
+		var primarySavedBeforeUpdate bool
+		txSvc := &orderTrackingMonarchTxService{
+			mockMonarchClient: &mockMonarchClient{},
+			onUpdate: func(id string) {
+				snaps, _ := store.GetTransactionSnapshots("ORD-CONS-1")
+				primarySavedBeforeUpdate = len(snaps) == 1 && snaps[0].TransactionID == "p1"
+				events = append(events, "update:"+id)
+			},
+			onDelete: func(id string) { events = append(events, "delete:"+id) },
+		}
+		client := &monarch.Client{
+			Transactions: txSvc,
+			Tags:         &mockMonarchTagService{},
+		}
+		consolidator := NewConsolidator(client, reconciliationTestLogger(), store, runID)
+
+		txns := []*monarch.Transaction{
+			{
+				ID:          "p1",
+				Amount:      -50.00,
+				Merchant:    &monarch.Merchant{Name: "WALMART"},
+				Category:    &monarch.TransactionCategory{ID: "cat-1", Name: "Shopping"},
+				Notes:       "primary-note",
+				NeedsReview: true,
+				Tags:        []*monarch.Tag{{ID: "t1"}},
+			},
+			{
+				ID:       "e1",
+				Amount:   -25.00,
+				Merchant: &monarch.Merchant{Name: "WALMART"},
+				Category: &monarch.TransactionCategory{ID: "cat-1", Name: "Shopping"},
+			},
+		}
+		_, err = consolidator.ConsolidateTransactions(withAuditContext(ctx, "ORD-CONS-1", false), txns, &mockOrder{id: "ORD-CONS-1", total: 75.00}, false)
+		require.NoError(t, err)
+		assert.True(t, primarySavedBeforeUpdate, "consolidated_primary must be saved before Update")
+		assert.Equal(t, []string{"update:p1", "delete:e1"}, events)
+
+		snaps, err := store.GetTransactionSnapshots("ORD-CONS-1")
+		require.NoError(t, err)
+		require.Len(t, snaps, 2)
+		assert.Equal(t, storage.SnapshotRoleConsolidatedPrimary, snaps[0].Role)
+		assert.True(t, snaps[0].WasConsolidated)
+		assert.Equal(t, "p1", snaps[0].TransactionID)
+		assert.Equal(t, -50.00, snaps[0].OriginalAmount)
+		assert.Equal(t, "primary-note", snaps[0].OriginalNotes)
+		assert.Equal(t, []string{"t1"}, snaps[0].OriginalTagIDs)
+
+		assert.Equal(t, storage.SnapshotRoleConsolidatedDeleted, snaps[1].Role)
+		assert.True(t, snaps[1].WasConsolidated)
+		assert.Equal(t, "e1", snaps[1].TransactionID)
+		assert.Equal(t, -25.00, snaps[1].OriginalAmount)
+	})
+
+	t.Run("failed or skipped delete does not record consolidated_deleted snapshot", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		runID, err := store.StartSyncRun("walmart", 14, false)
+		require.NoError(t, err)
+
+		txSvc := &mockMonarchClient{deleteFailAfter: 1}
+		client := &monarch.Client{Transactions: txSvc, Tags: &mockMonarchTagService{}}
+		consolidator := NewConsolidator(client, reconciliationTestLogger(), store, runID)
+
+		txns := []*monarch.Transaction{
+			{ID: "p1", Amount: -50.00},
+			{ID: "e-ok", Amount: -10.00},
+			{ID: "e-split", Amount: -15.00, HasSplits: true},
+			{ID: "e-fail", Amount: -20.00},
+		}
+		res, err := consolidator.ConsolidateTransactions(withAuditContext(ctx, "ORD-CONS-PARTIAL", false), txns, &mockOrder{id: "ORD-CONS-PARTIAL", total: 95.00}, false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"e-split", "e-fail"}, res.FailedDeletions)
+
+		snaps, err := store.GetTransactionSnapshots("ORD-CONS-PARTIAL")
+		require.NoError(t, err)
+		require.Len(t, snaps, 2)
+		assert.Equal(t, "p1", snaps[0].TransactionID)
+		assert.Equal(t, storage.SnapshotRoleConsolidatedPrimary, snaps[0].Role)
+		assert.Equal(t, "e-ok", snaps[1].TransactionID)
+		assert.Equal(t, storage.SnapshotRoleConsolidatedDeleted, snaps[1].Role)
+	})
+
+	t.Run("dry run writes zero snapshots", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		client := &monarch.Client{Transactions: &mockMonarchClient{}, Tags: &mockMonarchTagService{}}
+		consolidator := NewConsolidator(client, reconciliationTestLogger(), store, 1)
+
+		txns := []*monarch.Transaction{
+			{ID: "p1", Amount: -50.00},
+			{ID: "e1", Amount: -25.00},
+		}
+		_, err := consolidator.ConsolidateTransactions(withAuditContext(ctx, "ORD-CONS-DRY", true), txns, &mockOrder{id: "ORD-CONS-DRY", total: 75.00}, true)
+		require.NoError(t, err)
+
+		snaps, err := store.GetTransactionSnapshots("ORD-CONS-DRY")
+		require.NoError(t, err)
+		assert.Empty(t, snaps)
+	})
 }
