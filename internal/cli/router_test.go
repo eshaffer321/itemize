@@ -1,0 +1,997 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
+	"io"
+	"log/slog"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newTestRouter(t *testing.T, override RouterDeps) *Router {
+	t.Helper()
+
+	deps := RouterDeps{
+		LoadConfig: func() *config.Config {
+			return &config.Config{}
+		},
+		NewLogger: func(_ *config.Config, _ bool) (*slog.Logger, func()) {
+			return slog.New(slog.NewTextHandler(io.Discard, nil)), func() {}
+		},
+		IsTerminal: func(_ io.Reader) bool {
+			return false
+		},
+		VersionString: func() string {
+			return "itemize test-version"
+		},
+		InitTelemetry: func() func() {
+			return func() {}
+		},
+		CaptureError: func(_ error, _, _ string) {},
+		CaptureSync:  func(_ string, _ SyncFlags, _ *sync.Result) {},
+		RunServe: func(_ *config.Config, _ *ServeFlags) error {
+			t.Fatalf("unexpected RunServe call")
+			return nil
+		},
+		RunCache: func(_ *config.Config, _ []string, _ io.Writer) error {
+			t.Fatalf("unexpected RunCache call")
+			return nil
+		},
+		RunDoctor: func(_ context.Context, _ *config.Config, _ DoctorFlags, _ *slog.Logger, _ io.Writer) (doctor.Report, error) {
+			t.Fatalf("unexpected RunDoctor call")
+			return doctor.Report{}, nil
+		},
+		RunMultiSync: func(_ context.Context, _ *config.Config, _ MultiSyncFlags, _ *slog.Logger, _ io.Writer) (*sync.MultiRunResult, error) {
+			t.Fatalf("unexpected RunMultiSync call")
+			return nil, nil
+		},
+		RunLearn: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+			t.Fatalf("unexpected RunLearn call")
+			return nil
+		},
+		RunTargetRefresh: func(_ context.Context, _ *config.Config, _ bool, _ string, _ io.Writer) error {
+			t.Fatalf("unexpected RunTargetRefresh call")
+			return nil
+		},
+		RunTargetSetSession: func(_ context.Context, _ string, _ io.Reader, _ io.Writer) error {
+			t.Fatalf("unexpected RunTargetSetSession call")
+			return nil
+		},
+		RunTargetOrders: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ string, _ SyncFlags, _ io.Writer) error {
+			t.Fatalf("unexpected RunTargetOrders call")
+			return nil
+		},
+		ListAmazonAccounts: func(_ *config.Config) ([]string, error) {
+			t.Fatalf("unexpected ListAmazonAccounts call")
+			return nil, nil
+		},
+		RunAmazonSetup: func(_ *config.Config, _ AmazonImportOptions) error {
+			t.Fatalf("unexpected RunAmazonSetup call")
+			return nil
+		},
+		RunAmazonReturns: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ string, _ io.Writer) error {
+			t.Fatalf("unexpected RunAmazonReturns call")
+			return nil
+		},
+		RunAmazonImport: func(_ *config.Config, _ AmazonImportOptions) error {
+			t.Fatalf("unexpected RunAmazonImport call")
+			return nil
+		},
+		RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+			t.Fatalf("unexpected RunProviderSync call")
+			return nil, nil
+		},
+	}
+
+	if override.LoadConfig != nil {
+		deps.LoadConfig = override.LoadConfig
+	}
+	if override.NewLogger != nil {
+		deps.NewLogger = override.NewLogger
+	}
+	if override.IsTerminal != nil {
+		deps.IsTerminal = override.IsTerminal
+	}
+	if override.VersionString != nil {
+		deps.VersionString = override.VersionString
+	}
+	if override.InitTelemetry != nil {
+		deps.InitTelemetry = override.InitTelemetry
+	}
+	if override.CaptureError != nil {
+		deps.CaptureError = override.CaptureError
+	}
+	if override.CaptureSync != nil {
+		deps.CaptureSync = override.CaptureSync
+	}
+	if override.RunServe != nil {
+		deps.RunServe = override.RunServe
+	}
+	if override.RunCache != nil {
+		deps.RunCache = override.RunCache
+	}
+	if override.RunDoctor != nil {
+		deps.RunDoctor = override.RunDoctor
+	}
+	if override.RunMultiSync != nil {
+		deps.RunMultiSync = override.RunMultiSync
+	}
+	if override.RunLearn != nil {
+		deps.RunLearn = override.RunLearn
+	}
+	if override.RunTargetRefresh != nil {
+		deps.RunTargetRefresh = override.RunTargetRefresh
+	}
+	if override.RunTargetSetSession != nil {
+		deps.RunTargetSetSession = override.RunTargetSetSession
+	}
+	if override.RunTargetOrders != nil {
+		deps.RunTargetOrders = override.RunTargetOrders
+	}
+	if override.ListAmazonAccounts != nil {
+		deps.ListAmazonAccounts = override.ListAmazonAccounts
+	}
+	if override.RunAmazonSetup != nil {
+		deps.RunAmazonSetup = override.RunAmazonSetup
+	}
+	if override.RunAmazonReturns != nil {
+		deps.RunAmazonReturns = override.RunAmazonReturns
+	}
+	if override.RunAmazonImport != nil {
+		deps.RunAmazonImport = override.RunAmazonImport
+	}
+	if override.RunProviderSync != nil {
+		deps.RunProviderSync = override.RunProviderSync
+	}
+
+	return NewRouter(deps)
+}
+
+func runTestCLI(t *testing.T, r *Router, args []string, stdin string) (int, string, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	origOSArgs := slices.Clone(os.Args)
+	origArgs := slices.Clone(args)
+
+	code := r.Run(context.Background(), args, strings.NewReader(stdin), &stdout, &stderr)
+
+	assert.Equal(t, origOSArgs, os.Args, "router must never mutate os.Args")
+	assert.Equal(t, origArgs, args, "router must never mutate caller args slice")
+	return code, stdout.String(), stderr.String()
+}
+
+func TestRouter_TopLevelDispatch(t *testing.T) {
+	t.Run("empty args prints usage and exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+		code, stdout, stderr := runTestCLI(t, r, nil, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("empty slice prints usage and exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+		code, stdout, stderr := runTestCLI(t, r, []string{}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
+		assert.Empty(t, stderr)
+	})
+
+	for _, cmd := range []string{"version", "-version", "--version"} {
+		t.Run("version command "+cmd, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{
+				VersionString: func() string { return "itemize v1.2.3" },
+			})
+			code, stdout, stderr := runTestCLI(t, r, []string{cmd}, "")
+			assert.Equal(t, 0, code)
+			assert.Equal(t, "itemize v1.2.3\n", stdout)
+			assert.Empty(t, stderr)
+		})
+	}
+
+	t.Run("unknown provider prints message and usage and exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+		code, stdout, stderr := runTestCLI(t, r, []string{"bogus"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout, "Unknown provider: bogus\n")
+		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
+		assert.Empty(t, stderr)
+	})
+}
+
+func TestRouter_Serve(t *testing.T) {
+	t.Run("default port 8080", func(t *testing.T) {
+		var gotFlags *ServeFlags
+		r := newTestRouter(t, RouterDeps{
+			RunServe: func(_ *config.Config, flags *ServeFlags) error {
+				gotFlags = flags
+				return nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"serve"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stdout)
+		assert.Empty(t, stderr)
+		require.NotNil(t, gotFlags)
+		assert.Equal(t, 8080, gotFlags.Port)
+		assert.False(t, gotFlags.Verbose)
+	})
+
+	t.Run("custom port and verbose", func(t *testing.T) {
+		var gotFlags *ServeFlags
+		r := newTestRouter(t, RouterDeps{
+			RunServe: func(_ *config.Config, flags *ServeFlags) error {
+				gotFlags = flags
+				return nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"serve", "-port", "9090", "-verbose"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		require.NotNil(t, gotFlags)
+		assert.Equal(t, 9090, gotFlags.Port)
+		assert.True(t, gotFlags.Verbose)
+	})
+
+	t.Run("serve error captures telemetry and exits 1", func(t *testing.T) {
+		var capErr error
+		var capProvider, capStage string
+		r := newTestRouter(t, RouterDeps{
+			RunServe: func(_ *config.Config, _ *ServeFlags) error {
+				return errors.New("port busy")
+			},
+			CaptureError: func(err error, provider, stage string) {
+				capErr, capProvider, capStage = err, provider, stage
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"serve"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: Server error: port busy")
+		assert.EqualError(t, capErr, "port busy")
+		assert.Equal(t, "serve", capProvider)
+		assert.Equal(t, "serve", capStage)
+	})
+
+	t.Run("help exits 0 and invalid flag exits 2", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+		code, _, stderr := runTestCLI(t, r, []string{"serve", "-h"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stderr, "-port")
+
+		code, _, stderr = runTestCLI(t, r, []string{"serve", "-bogus"}, "")
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "flag provided but not defined: -bogus")
+	})
+}
+
+func TestRouter_Cache(t *testing.T) {
+	for _, sub := range [][]string{
+		{"cache", "list", "foo"},
+		{"cache", "delete", "bar"},
+		{"cache", "clear"},
+	} {
+		t.Run(strings.Join(sub, " "), func(t *testing.T) {
+			var gotArgs []string
+			r := newTestRouter(t, RouterDeps{
+				RunCache: func(_ *config.Config, args []string, out io.Writer) error {
+					gotArgs = append([]string(nil), args...)
+					_, _ = io.WriteString(out, "cache ok\n")
+					return nil
+				},
+			})
+			code, stdout, stderr := runTestCLI(t, r, sub, "")
+			assert.Equal(t, 0, code)
+			assert.Equal(t, sub[1:], gotArgs)
+			assert.Equal(t, "cache ok\n", stdout)
+			assert.Empty(t, stderr)
+		})
+	}
+
+	t.Run("cache error exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunCache: func(_ *config.Config, _ []string, _ io.Writer) error {
+				return errors.New("bad subcommand")
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"cache"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: bad subcommand")
+	})
+}
+
+func TestRouter_Doctor(t *testing.T) {
+	t.Run("healthy report exits 0 and forwards flags", func(t *testing.T) {
+		var gotFlags DoctorFlags
+		var gotVerbose bool
+		r := newTestRouter(t, RouterDeps{
+			NewLogger: func(_ *config.Config, verbose bool) (*slog.Logger, func()) {
+				gotVerbose = verbose
+				return slog.New(slog.NewTextHandler(io.Discard, nil)), func() {}
+			},
+			RunDoctor: func(_ context.Context, _ *config.Config, flags DoctorFlags, _ *slog.Logger, out io.Writer) (doctor.Report, error) {
+				gotFlags = flags
+				_, _ = io.WriteString(out, "ok\n")
+				return doctor.Report{Summary: doctor.Summary{OK: 2}}, nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"doctor", "-offline", "-json", "-providers", "monarch", "-verbose"}, "")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, "ok\n", stdout)
+		assert.Empty(t, stderr)
+		assert.True(t, gotVerbose)
+		assert.True(t, gotFlags.Offline)
+		assert.True(t, gotFlags.JSON)
+		assert.Equal(t, "monarch", gotFlags.Providers)
+	})
+
+	t.Run("report with failures exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunDoctor: func(_ context.Context, _ *config.Config, _ DoctorFlags, _ *slog.Logger, _ io.Writer) (doctor.Report, error) {
+				return doctor.Report{
+					Checks:  []doctor.CheckResult{{Status: doctor.StatusFail}},
+					Summary: doctor.Summary{Failed: 1},
+				}, nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"doctor"}, "")
+		assert.Equal(t, 1, code)
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("doctor execution error exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunDoctor: func(_ context.Context, _ *config.Config, _ DoctorFlags, _ *slog.Logger, _ io.Writer) (doctor.Report, error) {
+				return doctor.Report{}, errors.New("boom")
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"doctor"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: boom")
+	})
+
+	t.Run("help exits 0 and invalid flag or positional arg exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+		code, _, stderr := runTestCLI(t, r, []string{"doctor", "-h"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stderr, "itemize doctor [flags]")
+
+		code, _, stderr = runTestCLI(t, r, []string{"doctor", "-bogus"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error:")
+
+		code, _, stderr = runTestCLI(t, r, []string{"doctor", "extra"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "unexpected positional arguments")
+	})
+}
+
+func TestRouter_MultiSync(t *testing.T) {
+	t.Run("success captures sync for each target", func(t *testing.T) {
+		var captured []string
+		flushed := false
+		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				return func() { flushed = true }
+			},
+			RunMultiSync: func(_ context.Context, _ *config.Config, flags MultiSyncFlags, _ *slog.Logger, _ io.Writer) (*sync.MultiRunResult, error) {
+				assert.True(t, flags.DryRun)
+				return &sync.MultiRunResult{
+					Targets: []sync.TargetRunResult{
+						{
+							Target: targets.Target{Provider: "costco", LookbackDays: 7, MaxOrders: 2},
+							Result: &sync.Result{ProcessedCount: 1},
+						},
+						{
+							Target: targets.Target{Provider: "amazon", Account: "wife", LookbackDays: 14},
+							Result: &sync.Result{ProcessedCount: 2},
+						},
+					},
+				}, nil
+			},
+			CaptureSync: func(provider string, flags SyncFlags, _ *sync.Result) {
+				captured = append(captured, provider+":"+flags.Account)
+			},
+		})
+
+		code, _, stderr := runTestCLI(t, r, []string{"sync", "-dry-run"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		assert.True(t, flushed)
+		assert.Equal(t, []string{"costco:", "amazon:wife"}, captured)
+	})
+
+	t.Run("quit prints early-exit notice and exits 0", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunMultiSync: func(_ context.Context, _ *config.Config, _ MultiSyncFlags, _ *slog.Logger, _ io.Writer) (*sync.MultiRunResult, error) {
+				return &sync.MultiRunResult{Quit: true}, nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"sync"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stdout, "Review ended early; remaining targets/orders were not processed.")
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("target failure captures error and sync and exits 1", func(t *testing.T) {
+		var capErrProviders []string
+		var capSyncProviders []string
+		r := newTestRouter(t, RouterDeps{
+			RunMultiSync: func(_ context.Context, _ *config.Config, _ MultiSyncFlags, _ *slog.Logger, _ io.Writer) (*sync.MultiRunResult, error) {
+				return &sync.MultiRunResult{
+					FailedTargets: 1,
+					Targets: []sync.TargetRunResult{
+						{Target: targets.Target{Provider: "walmart"}, Err: errors.New("auth failed")},
+						{Target: targets.Target{Provider: "costco"}, Result: &sync.Result{ProcessedCount: 1}},
+					},
+				}, nil
+			},
+			CaptureError: func(_ error, provider, stage string) {
+				capErrProviders = append(capErrProviders, provider+":"+stage)
+			},
+			CaptureSync: func(provider string, _ SyncFlags, _ *sync.Result) {
+				capSyncProviders = append(capSyncProviders, provider)
+			},
+		})
+		code, _, _ := runTestCLI(t, r, []string{"sync"}, "")
+		assert.Equal(t, 1, code)
+		assert.Equal(t, []string{"walmart:sync"}, capErrProviders)
+		assert.Equal(t, []string{"costco"}, capSyncProviders)
+	})
+
+	t.Run("RunMultiSync error preserves stage and exits 1", func(t *testing.T) {
+		var capProvider, capStage string
+		r := newTestRouter(t, RouterDeps{
+			RunMultiSync: func(_ context.Context, _ *config.Config, _ MultiSyncFlags, _ *slog.Logger, _ io.Writer) (*sync.MultiRunResult, error) {
+				return nil, &stagedError{stage: "init", err: errors.New("db failed")}
+			},
+			CaptureError: func(_ error, provider, stage string) {
+				capProvider, capStage = provider, stage
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"sync"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: db failed")
+		assert.Equal(t, "sync", capProvider)
+		assert.Equal(t, "init", capStage)
+	})
+
+	t.Run("interactive review requires TTY", func(t *testing.T) {
+		rNonTTY := newTestRouter(t, RouterDeps{
+			IsTerminal: func(_ io.Reader) bool { return false },
+		})
+		code, _, stderr := runTestCLI(t, rNonTTY, []string{"sync", "-interactive"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "not a TTY")
+
+		code, _, stderr = runTestCLI(t, rNonTTY, []string{"sync", "-review-low"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "not a TTY")
+
+		rTTY := newTestRouter(t, RouterDeps{
+			IsTerminal: func(_ io.Reader) bool { return true },
+			RunMultiSync: func(_ context.Context, _ *config.Config, flags MultiSyncFlags, _ *slog.Logger, _ io.Writer) (*sync.MultiRunResult, error) {
+				assert.True(t, flags.Interactive)
+				return &sync.MultiRunResult{}, nil
+			},
+		})
+		code, _, stderr = runTestCLI(t, rTTY, []string{"sync", "-interactive"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("help exits 0 and invalid flag or days exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+		code, _, stderr := runTestCLI(t, r, []string{"sync", "-h"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stderr, "itemize sync [flags]")
+
+		code, _, stderr = runTestCLI(t, r, []string{"sync", "-bogus"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error:")
+
+		code, _, stderr = runTestCLI(t, r, []string{"sync", "-days", "0"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "-days must be greater than 0")
+	})
+}
+
+func TestRouter_Learn(t *testing.T) {
+	t.Run("forwards args, stdin, stdout and detects verbose", func(t *testing.T) {
+		var gotVerbose bool
+		var gotArgs []string
+		var gotStdin string
+		r := newTestRouter(t, RouterDeps{
+			NewLogger: func(_ *config.Config, verbose bool) (*slog.Logger, func()) {
+				gotVerbose = verbose
+				return slog.New(slog.NewTextHandler(io.Discard, nil)), func() {}
+			},
+			RunLearn: func(_ context.Context, _ *config.Config, _ *slog.Logger, args []string, in io.Reader, out io.Writer) error {
+				gotArgs = append([]string(nil), args...)
+				b, _ := io.ReadAll(in)
+				gotStdin = string(b)
+				_, _ = io.WriteString(out, "learned 2\n")
+				return nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"learn", "-days", "7", "-verbose"}, "y\n")
+		assert.Equal(t, 0, code)
+		assert.True(t, gotVerbose)
+		assert.Equal(t, []string{"-days", "7", "-verbose"}, gotArgs)
+		assert.Equal(t, "y\n", gotStdin)
+		assert.Equal(t, "learned 2\n", stdout)
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("learn error exits 1", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunLearn: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+				return errors.New("no monarch cookie")
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"learn"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: no monarch cookie")
+	})
+}
+
+func TestRouter_ProviderSyncAndValidation(t *testing.T) {
+	for _, provider := range []string{"costco", "walmart", "amazon", "target"} {
+		t.Run("standard sync "+provider, func(t *testing.T) {
+			var gotProvider string
+			var gotFlags SyncFlags
+			var capProvider string
+			r := newTestRouter(t, RouterDeps{
+				RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, p, _ string, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+					gotProvider = p
+					gotFlags = flags
+					return &sync.Result{ProcessedCount: 3}, nil
+				},
+				CaptureSync: func(p string, _ SyncFlags, _ *sync.Result) {
+					capProvider = p
+				},
+			})
+			code, _, stderr := runTestCLI(t, r, []string{provider, "-dry-run", "-days", "7", "-max", "5", "-force", "-no-cache", "-order-id", "ORD-1"}, "")
+			assert.Equal(t, 0, code)
+			assert.Empty(t, stderr)
+			assert.Equal(t, provider, gotProvider)
+			assert.Equal(t, provider, capProvider)
+			assert.True(t, gotFlags.DryRun)
+			assert.Equal(t, 7, gotFlags.LookbackDays)
+			assert.Equal(t, 5, gotFlags.MaxOrders)
+			assert.True(t, gotFlags.Force)
+			assert.True(t, gotFlags.NoCache)
+			assert.Equal(t, "ORD-1", gotFlags.OrderID)
+		})
+	}
+
+	t.Run("quit notice and sync error telemetry", func(t *testing.T) {
+		rQuit := newTestRouter(t, RouterDeps{
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				return &sync.Result{Quit: true}, nil
+			},
+		})
+		code, stdout, _ := runTestCLI(t, rQuit, []string{"walmart"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stdout, "Review ended early; remaining orders were not processed.")
+
+		var capProvider, capStage string
+		rErr := newTestRouter(t, RouterDeps{
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				return nil, &stagedError{stage: "provider_create", err: errors.New("bad creds")}
+			},
+			CaptureError: func(_ error, provider, stage string) {
+				capProvider, capStage = provider, stage
+			},
+		})
+		code, _, stderr := runTestCLI(t, rErr, []string{"costco"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: bad creds")
+		assert.Equal(t, "costco", capProvider)
+		assert.Equal(t, "provider_create", capStage)
+	})
+
+	t.Run("amazon positional shorthand and cookie-file override", func(t *testing.T) {
+		var gotAccount string
+		var gotFlags SyncFlags
+		var gotCookieFile string
+		r := newTestRouter(t, RouterDeps{
+			RunProviderSync: func(_ context.Context, cfg *config.Config, _ *slog.Logger, provider, account string, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				assert.Equal(t, "amazon", provider)
+				gotAccount = account
+				gotFlags = flags
+				gotCookieFile = cfg.Providers.Amazon.CookieFile
+				return &sync.Result{}, nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"amazon", "wife", "-dry-run", "-days", "7", "-cookie-file", "/tmp/c.json"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		assert.Equal(t, "wife", gotAccount)
+		assert.True(t, gotFlags.DryRun)
+		assert.Equal(t, 7, gotFlags.LookbackDays)
+		assert.Equal(t, []string{"wife"}, gotFlags.ExtraArgs)
+		assert.Equal(t, "/tmp/c.json", gotCookieFile)
+	})
+
+	t.Run("amazon flag before positional and conflicting -account", func(t *testing.T) {
+		var gotAccount string
+		var gotFlags SyncFlags
+		r := newTestRouter(t, RouterDeps{
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, account string, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				gotAccount = account
+				gotFlags = flags
+				return &sync.Result{}, nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"amazon", "-dry-run", "wife"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		assert.Equal(t, "wife", gotAccount)
+		assert.True(t, gotFlags.DryRun)
+
+		code, _, stderr = runTestCLI(t, r, []string{"amazon", "wife", "-account", "personal"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "use either -account or a positional account, not both")
+	})
+
+	t.Run("non-sync commands do not initialize telemetry and sync flushes telemetry", func(t *testing.T) {
+		initCount := 0
+		flushCount := 0
+		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				initCount++
+				return func() { flushCount++ }
+			},
+			ListAmazonAccounts: func(_ *config.Config) ([]string, error) { return nil, nil },
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				return &sync.Result{}, nil
+			},
+		})
+
+		code, _, _ := runTestCLI(t, r, []string{"walmart", "-h"}, "")
+		assert.Equal(t, 0, code)
+		code, _, _ = runTestCLI(t, r, []string{"amazon", "-list-accounts"}, "")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, 0, initCount, "help and non-sync subcommands should not initialize telemetry")
+
+		code, _, _ = runTestCLI(t, r, []string{"walmart", "-dry-run"}, "")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, 1, initCount)
+		assert.Equal(t, 1, flushCount)
+	})
+
+	t.Run("provider sync fallback error stage", func(t *testing.T) {
+		var capStage string
+		r := newTestRouter(t, RouterDeps{
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				return nil, errors.New("unexpected failure")
+			},
+			CaptureError: func(_ error, _, stage string) {
+				capStage = stage
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"walmart"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: unexpected failure")
+		assert.Equal(t, "sync", capStage)
+	})
+
+	t.Run("validation errors and help/invalid flags", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+
+		code, _, stderr := runTestCLI(t, r, []string{"walmart", "-account", "foo"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "-account is only supported for the amazon and target providers")
+
+		code, _, stderr = runTestCLI(t, r, []string{"costco", "-account", "foo"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "-account is only supported for the amazon and target providers")
+
+		for _, provider := range []string{"walmart", "costco", "target"} {
+			code, _, stderr = runTestCLI(t, r, []string{provider, "unexpected"}, "")
+			assert.Equal(t, 1, code)
+			assert.Contains(t, stderr, "Unexpected positional arguments")
+		}
+
+		code, _, stderr = runTestCLI(t, r, []string{"walmart", "-interactive"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "not a TTY")
+
+		code, _, stderr = runTestCLI(t, r, []string{"amazon", "-h"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stderr, "itemize amazon setup -account <name>")
+
+		code, _, stderr = runTestCLI(t, r, []string{"walmart", "-h"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stderr, "Sync Flags:")
+
+		code, _, stderr = runTestCLI(t, r, []string{"walmart", "-bogus"}, "")
+		assert.Equal(t, 2, code)
+		assert.Contains(t, stderr, "flag provided but not defined: -bogus")
+	})
+}
+
+func TestRouter_AmazonSubcommands(t *testing.T) {
+	t.Run("amazon setup with flag and positional", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"amazon", "setup", "-account", "wife"},
+			{"amazon", "setup", "wife"},
+		} {
+			var gotOpts AmazonImportOptions
+			r := newTestRouter(t, RouterDeps{
+				RunAmazonSetup: func(_ *config.Config, opts AmazonImportOptions) error {
+					gotOpts = opts
+					return nil
+				},
+			})
+			code, _, stderr := runTestCLI(t, r, args, "")
+			assert.Equal(t, 0, code)
+			assert.Empty(t, stderr)
+			assert.Equal(t, "wife", gotOpts.Account)
+		}
+	})
+
+	t.Run("amazon setup rejects import-browser-profile and bad account", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+
+		code, _, stderr := runTestCLI(t, r, []string{"amazon", "setup", "-account", "wife", "-import-browser-profile", "/tmp/p"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "omit -import-browser-profile")
+
+		code, _, stderr = runTestCLI(t, r, []string{"amazon", "setup", "-account", "bad/name"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Invalid Amazon account name")
+
+		code, _, stderr = runTestCLI(t, r, []string{"amazon", "setup"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "amazon setup requires -account")
+
+		code, _, stderr = runTestCLI(t, r, []string{"amazon", "setup", "a", "b"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "unexpected arguments")
+	})
+
+	t.Run("amazon returns with flag, positional, and error", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"amazon", "returns", "-account", "wife"},
+			{"amazon", "returns", "wife"},
+		} {
+			var gotAccount string
+			r := newTestRouter(t, RouterDeps{
+				RunAmazonReturns: func(_ context.Context, _ *config.Config, _ *slog.Logger, account string, out io.Writer) error {
+					gotAccount = account
+					_, _ = io.WriteString(out, "[]\n")
+					return nil
+				},
+			})
+			code, stdout, stderr := runTestCLI(t, r, args, "")
+			assert.Equal(t, 0, code)
+			assert.Equal(t, "wife", gotAccount)
+			assert.Equal(t, "[]\n", stdout)
+			assert.Empty(t, stderr)
+		}
+
+		rErr := newTestRouter(t, RouterDeps{
+			RunAmazonReturns: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ string, _ io.Writer) error {
+				return errors.New("fetch failed")
+			},
+		})
+		code, _, stderr := runTestCLI(t, rErr, []string{"amazon", "returns", "-account", "wife"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: fetch failed")
+	})
+
+	t.Run("amazon -list-accounts cases", func(t *testing.T) {
+		rEmpty := newTestRouter(t, RouterDeps{
+			ListAmazonAccounts: func(_ *config.Config) ([]string, error) { return nil, nil },
+		})
+		code, stdout, _ := runTestCLI(t, rEmpty, []string{"amazon", "-list-accounts"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stdout, "No saved Amazon accounts found.")
+
+		rPop := newTestRouter(t, RouterDeps{
+			ListAmazonAccounts: func(_ *config.Config) ([]string, error) { return []string{"personal", "wife"}, nil },
+		})
+		code, stdout, _ = runTestCLI(t, rPop, []string{"amazon", "-list-accounts"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stdout, "Saved Amazon accounts:\n  personal\n  wife\n")
+
+		// Positional account + -list-accounts rejects extra account args in either order
+		code, _, stderr := runTestCLI(t, rPop, []string{"amazon", "-list-accounts", "wife"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "-list-accounts does not accept account arguments")
+
+		code, _, stderr = runTestCLI(t, rPop, []string{"amazon", "wife", "-list-accounts"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "-list-accounts does not accept account arguments")
+
+		// Non-amazon rejects -list-accounts on stdout with exit 1
+		code, stdout, _ = runTestCLI(t, rPop, []string{"walmart", "-list-accounts"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout, "-list-accounts is only supported for the amazon provider")
+	})
+
+	t.Run("amazon -import-browser-profile and non-amazon rejection", func(t *testing.T) {
+		var gotOpts AmazonImportOptions
+		r := newTestRouter(t, RouterDeps{
+			RunAmazonImport: func(_ *config.Config, opts AmazonImportOptions) error {
+				gotOpts = opts
+				return nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"amazon", "-import-browser-profile", "/tmp/prof", "-account", "wife", "-headless", "-skip-auth-check"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		assert.Equal(t, "/tmp/prof", gotOpts.ProfileDir)
+		assert.Equal(t, "wife", gotOpts.Account)
+		assert.True(t, gotOpts.Headless)
+		assert.True(t, gotOpts.SkipAuthCheck)
+
+		code, stdout, _ := runTestCLI(t, r, []string{"costco", "-import-browser-profile", "/tmp/prof"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stdout, "-import-browser-profile is only supported for the amazon provider")
+
+		// Import error stays on terminal stderr without sending telemetry.
+		capCalled := false
+		rErr := newTestRouter(t, RouterDeps{
+			RunAmazonImport: func(_ *config.Config, _ AmazonImportOptions) error {
+				return errors.New("profile missing")
+			},
+			CaptureError: func(_ error, _, _ string) {
+				capCalled = true
+			},
+		})
+		code, _, stderr = runTestCLI(t, rErr, []string{"amazon", "-import-browser-profile", "/tmp/prof"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: Amazon authentication failed: profile missing")
+		assert.False(t, capCalled)
+	})
+}
+
+func TestRouter_TargetSubcommands(t *testing.T) {
+	t.Run("target set-session forwards stdin and stdout", func(t *testing.T) {
+		var gotAccount, gotStdin string
+		r := newTestRouter(t, RouterDeps{
+			RunTargetSetSession: func(_ context.Context, account string, in io.Reader, out io.Writer) error {
+				gotAccount = account
+				b, _ := io.ReadAll(in)
+				gotStdin = string(b)
+				_, _ = io.WriteString(out, "saved\n")
+				return nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"target", "set-session", "-account", "personal"}, "curl https://target.com")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, "personal", gotAccount)
+		assert.Equal(t, "curl https://target.com", gotStdin)
+		assert.Equal(t, "saved\n", stdout)
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("target refresh forwards verbose and account", func(t *testing.T) {
+		var gotAccount string
+		var gotVerbose bool
+		r := newTestRouter(t, RouterDeps{
+			RunTargetRefresh: func(_ context.Context, _ *config.Config, verbose bool, account string, out io.Writer) error {
+				gotVerbose = verbose
+				gotAccount = account
+				_, _ = io.WriteString(out, "renewed\n")
+				return nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"target", "refresh", "-account", "personal", "-verbose"}, "")
+		assert.Equal(t, 0, code)
+		assert.True(t, gotVerbose)
+		assert.Equal(t, "personal", gotAccount)
+		assert.Equal(t, "renewed\n", stdout)
+		assert.Empty(t, stderr)
+	})
+
+	t.Run("target orders forwards days/max and order-id", func(t *testing.T) {
+		var gotAccount string
+		var gotFlags SyncFlags
+		r := newTestRouter(t, RouterDeps{
+			RunTargetOrders: func(_ context.Context, _ *config.Config, _ *slog.Logger, account string, flags SyncFlags, _ io.Writer) error {
+				gotAccount = account
+				gotFlags = flags
+				return nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, r, []string{"target", "orders", "-account", "personal", "-days", "7", "-max", "3"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		assert.Equal(t, "personal", gotAccount)
+		assert.Equal(t, 7, gotFlags.LookbackDays)
+		assert.Equal(t, 3, gotFlags.MaxOrders)
+
+		code, _, stderr = runTestCLI(t, r, []string{"target", "orders", "-account", "personal", "-order-id", "123"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		assert.Equal(t, "123", gotFlags.OrderID)
+	})
+
+	t.Run("target rejects invalid account name", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{})
+		code, _, stderr := runTestCLI(t, r, []string{"target", "-account", "bad/name"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Invalid Target account name")
+	})
+
+	t.Run("target subcommand error paths and interactive TTY check", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunTargetSetSession: func(_ context.Context, _ string, _ io.Reader, _ io.Writer) error {
+				return errors.New("invalid curl")
+			},
+			RunTargetRefresh: func(_ context.Context, _ *config.Config, _ bool, _ string, _ io.Writer) error {
+				return errors.New("refresh expired")
+			},
+			RunTargetOrders: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ string, _ SyncFlags, _ io.Writer) error {
+				return errors.New("fetch failed")
+			},
+		})
+
+		code, _, stderr := runTestCLI(t, r, []string{"target", "set-session", "-account", "personal"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: Target session for personal: invalid curl")
+
+		code, _, stderr = runTestCLI(t, r, []string{"target", "refresh", "-account", "personal"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: Target login for personal: refresh expired")
+
+		code, _, stderr = runTestCLI(t, r, []string{"target", "orders", "-account", "personal"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error: fetch failed")
+
+		code, _, stderr = runTestCLI(t, r, []string{"target", "orders", "-interactive"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "not a TTY")
+	})
+}
+
+func TestRouter_NilContextAndStreams(t *testing.T) {
+	r := newTestRouter(t, RouterDeps{})
+	// Should not panic with nil ctx, stdin, stdout, stderr.
+	//nolint:staticcheck // intentionally testing nil context handling
+	code := r.Run(nil, nil, nil, nil, nil)
+	assert.Equal(t, 1, code)
+
+	// Package-level cli.Run with empty args returns 1 without panicking.
+	var out bytes.Buffer
+	assert.Equal(t, 1, Run(context.Background(), nil, nil, &out, &out))
+	assert.Contains(t, out.String(), "Usage: itemize <command> [flags]")
+}
+
+func TestFlagParsers_Direct(t *testing.T) {
+	t.Run("ParseSyncFlags with nil errOut and extra args", func(t *testing.T) {
+		flags, err := ParseSyncFlags("walmart", []string{"-dry-run", "-days", "3", "extra"}, nil)
+		require.NoError(t, err)
+		assert.True(t, flags.DryRun)
+		assert.Equal(t, 3, flags.LookbackDays)
+		assert.Equal(t, []string{"extra"}, flags.ExtraArgs)
+
+		_, err = ParseSyncFlags("walmart", []string{"-h"}, nil)
+		assert.ErrorIs(t, err, flag.ErrHelp)
+	})
+
+	t.Run("ParseServeFlags with nil errOut and defaults", func(t *testing.T) {
+		flags, err := ParseServeFlags(nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 8080, flags.Port)
+		assert.False(t, flags.Verbose)
+
+		_, err = ParseServeFlags([]string{"-bogus"}, nil)
+		assert.Error(t, err)
+	})
+}

@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
-	"github.com/eshaffer321/itemize/internal/cli"
 	"github.com/getsentry/sentry-go"
 )
 
@@ -57,7 +56,7 @@ func Init() func() {
 		return func() {}
 	}
 
-	fmt.Fprintln(os.Stderr, "Telemetry enabled. Set ITEMIZE_NO_TELEMETRY=1 to opt out. See https://github.com/eshaffer321/itemize#telemetry")
+	_, _ = fmt.Fprintln(os.Stderr, "Telemetry enabled. Set ITEMIZE_NO_TELEMETRY=1 to opt out. See https://github.com/eshaffer321/itemize#telemetry")
 
 	return func() {
 		sentry.Flush(2 * time.Second)
@@ -66,20 +65,20 @@ func Init() func() {
 
 // CaptureSync records a successful (or dry-run) sync as a Sentry message event
 // so the dashboard shows usage broken down by provider and flag combination.
-func CaptureSync(provider string, flags cli.SyncFlags, result *sync.Result) {
-	if !IsEnabled() {
+func CaptureSync(provider string, opts sync.Options, result *sync.Result) {
+	if !IsEnabled() || result == nil {
 		return
 	}
 	sentry.WithScope(func(scope *sentry.Scope) {
 		scope.SetTag("provider", provider)
-		scope.SetTag("dry_run", fmt.Sprintf("%t", flags.DryRun))
+		scope.SetTag("dry_run", fmt.Sprintf("%t", opts.DryRun))
 		scope.SetTag("event_type", "sync_complete")
 		scope.SetExtra("processed", result.ProcessedCount)
 		scope.SetExtra("skipped", result.SkippedCount)
 		scope.SetExtra("errors", result.ErrorCount)
-		scope.SetExtra("lookback_days", flags.LookbackDays)
-		scope.SetExtra("max_orders", flags.MaxOrders)
-		scope.SetExtra("force", flags.Force)
+		scope.SetExtra("lookback_days", opts.LookbackDays)
+		scope.SetExtra("max_orders", opts.MaxOrders)
+		scope.SetExtra("force", opts.Force)
 		sentry.CaptureMessage("sync_complete")
 	})
 }

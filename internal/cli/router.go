@@ -1,0 +1,695 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
+	"github.com/eshaffer321/itemize/internal/version"
+)
+
+// RouterDeps holds injectable dependencies for CLI command dispatch.
+// Nil fields are filled with production defaults by NewRouter.
+type RouterDeps struct {
+	LoadConfig          func() *config.Config
+	NewLogger           func(cfg *config.Config, verbose bool) (*slog.Logger, func())
+	IsTerminal          func(r io.Reader) bool
+	VersionString       func() string
+	InitTelemetry       func() func()
+	CaptureError        func(err error, provider, stage string)
+	CaptureSync         func(provider string, flags SyncFlags, result *sync.Result)
+	RunServe            func(cfg *config.Config, flags *ServeFlags) error
+	RunCache            func(cfg *config.Config, args []string, out io.Writer) error
+	RunDoctor           func(ctx context.Context, cfg *config.Config, flags DoctorFlags, logger *slog.Logger, out io.Writer) (doctor.Report, error)
+	RunMultiSync        func(ctx context.Context, cfg *config.Config, flags MultiSyncFlags, logger *slog.Logger, out io.Writer) (*sync.MultiRunResult, error)
+	RunLearn            func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
+	RunTargetRefresh    func(ctx context.Context, cfg *config.Config, verbose bool, account string, out io.Writer) error
+	RunTargetSetSession func(ctx context.Context, account string, in io.Reader, out io.Writer) error
+	RunTargetOrders     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, flags SyncFlags, out io.Writer) error
+	ListAmazonAccounts  func(cfg *config.Config) ([]string, error)
+	RunAmazonSetup      func(cfg *config.Config, opts AmazonImportOptions) error
+	RunAmazonReturns    func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, out io.Writer) error
+	RunAmazonImport     func(cfg *config.Config, opts AmazonImportOptions) error
+	RunProviderSync     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, providerName, account string, flags SyncFlags, in io.Reader, out io.Writer) (*sync.Result, error)
+}
+
+// Router dispatches CLI arguments without mutating global state.
+type Router struct {
+	deps RouterDeps
+}
+
+// NewRouter creates a Router, filling any nil RouterDeps fields with defaults.
+func NewRouter(deps RouterDeps) *Router {
+	defaults := defaultRouterDeps()
+	if deps.LoadConfig == nil {
+		deps.LoadConfig = defaults.LoadConfig
+	}
+	if deps.NewLogger == nil {
+		deps.NewLogger = defaults.NewLogger
+	}
+	if deps.IsTerminal == nil {
+		deps.IsTerminal = defaults.IsTerminal
+	}
+	if deps.VersionString == nil {
+		deps.VersionString = defaults.VersionString
+	}
+	if deps.InitTelemetry == nil {
+		deps.InitTelemetry = defaults.InitTelemetry
+	}
+	if deps.CaptureError == nil {
+		deps.CaptureError = defaults.CaptureError
+	}
+	if deps.CaptureSync == nil {
+		deps.CaptureSync = defaults.CaptureSync
+	}
+	if deps.RunServe == nil {
+		deps.RunServe = defaults.RunServe
+	}
+	if deps.RunCache == nil {
+		deps.RunCache = defaults.RunCache
+	}
+	if deps.RunDoctor == nil {
+		deps.RunDoctor = defaults.RunDoctor
+	}
+	if deps.RunMultiSync == nil {
+		deps.RunMultiSync = defaults.RunMultiSync
+	}
+	if deps.RunLearn == nil {
+		deps.RunLearn = defaults.RunLearn
+	}
+	if deps.RunTargetRefresh == nil {
+		deps.RunTargetRefresh = defaults.RunTargetRefresh
+	}
+	if deps.RunTargetSetSession == nil {
+		deps.RunTargetSetSession = defaults.RunTargetSetSession
+	}
+	if deps.RunTargetOrders == nil {
+		deps.RunTargetOrders = defaults.RunTargetOrders
+	}
+	if deps.ListAmazonAccounts == nil {
+		deps.ListAmazonAccounts = defaults.ListAmazonAccounts
+	}
+	if deps.RunAmazonSetup == nil {
+		deps.RunAmazonSetup = defaults.RunAmazonSetup
+	}
+	if deps.RunAmazonReturns == nil {
+		deps.RunAmazonReturns = defaults.RunAmazonReturns
+	}
+	if deps.RunAmazonImport == nil {
+		deps.RunAmazonImport = defaults.RunAmazonImport
+	}
+	if deps.RunProviderSync == nil {
+		deps.RunProviderSync = defaults.RunProviderSync
+	}
+	return &Router{deps: deps}
+}
+
+// Run executes the CLI entrypoint with explicit arguments and I/O streams.
+// args should exclude the binary name (i.e., pass os.Args[1:]).
+func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return NewRouter(defaultRouterDeps()).Run(ctx, args, stdin, stdout, stderr)
+}
+
+// Run dispatches the CLI command in args and returns the process exit code.
+func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stdin == nil {
+		stdin = strings.NewReader("")
+	}
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+
+	if len(args) == 0 {
+		PrintUsage(stdout)
+		return 1
+	}
+
+	command, rest := args[0], args[1:]
+
+	switch command {
+	case "version", "-version", "--version":
+		_, _ = fmt.Fprintln(stdout, r.deps.VersionString())
+		return 0
+	case "serve":
+		flags, err := ParseServeFlags(rest, stderr)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return 2
+		}
+		flush := r.deps.InitTelemetry()
+		defer flush()
+		cfg := r.deps.LoadConfig()
+		if err := r.deps.RunServe(cfg, flags); err != nil {
+			r.deps.CaptureError(err, "serve", "serve")
+			return errorf(stderr, "Server error: %v", err)
+		}
+		return 0
+	case "cache":
+		cfg := r.deps.LoadConfig()
+		_, cleanup := r.deps.NewLogger(cfg, false)
+		defer cleanup()
+
+		if err := r.deps.RunCache(cfg, rest, stdout); err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	case "doctor":
+		flags, err := ParseDoctorFlags(rest, stderr)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return errorf(stderr, "%v", err)
+		}
+		cfg := r.deps.LoadConfig()
+		rootLogger, cleanup := r.deps.NewLogger(cfg, flags.Verbose)
+		defer cleanup()
+
+		report, err := r.deps.RunDoctor(ctx, cfg, flags, rootLogger, stdout)
+		if err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		if report.HasFailures() {
+			return 1
+		}
+		return 0
+	case "sync":
+		return r.runMultiSync(ctx, rest, stdin, stdout, stderr)
+	case "learn":
+		cfg := r.deps.LoadConfig()
+		rootLogger, cleanup := r.deps.NewLogger(cfg, HasVerboseFlag(rest))
+		defer cleanup()
+
+		if err := r.deps.RunLearn(ctx, cfg, rootLogger, rest, stdin, stdout); err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	case "costco", "walmart", "amazon", "target":
+		return r.runProvider(ctx, command, rest, stdin, stdout, stderr)
+	default:
+		_, _ = fmt.Fprintf(stdout, "Unknown provider: %s\n", command)
+		PrintUsage(stdout)
+		return 1
+	}
+}
+
+func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	flags, err := ParseMultiSyncFlags(rest, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return errorf(stderr, "%v", err)
+	}
+	if err := ValidateReviewFlags(SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun}, r.deps.IsTerminal(stdin)); err != nil {
+		return errorf(stderr, "%v", err)
+	}
+
+	flush := r.deps.InitTelemetry()
+	defer flush()
+
+	cfg := r.deps.LoadConfig()
+	rootLogger, cleanup := r.deps.NewLogger(cfg, flags.Verbose)
+	defer cleanup()
+
+	multiRes, err := r.deps.RunMultiSync(ctx, cfg, flags, rootLogger, stdout)
+	if err != nil {
+		r.deps.CaptureError(unwrapStagedError(err), "sync", errorStage(err, "sync"))
+		return errorf(stderr, "%v", err)
+	}
+
+	for _, tr := range multiRes.Targets {
+		if tr.Err != nil {
+			r.deps.CaptureError(tr.Err, tr.Target.Provider, "sync")
+			continue
+		}
+		if tr.Result != nil {
+			r.deps.CaptureSync(tr.Target.Provider, SyncFlags{
+				DryRun:       flags.DryRun,
+				LookbackDays: tr.Target.LookbackDays,
+				MaxOrders:    tr.Target.MaxOrders,
+				Force:        flags.Force,
+				Verbose:      flags.Verbose,
+				NoCache:      flags.NoCache,
+				Account:      tr.Target.Account,
+			}, tr.Result)
+		}
+	}
+
+	if multiRes.Quit {
+		_, _ = fmt.Fprintln(stdout, "Review ended early; remaining targets/orders were not processed.")
+	}
+	if multiRes.HasTargetFailures() {
+		return 1
+	}
+	return 0
+}
+
+func (r *Router) runProvider(ctx context.Context, providerName string, rest []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	amazonSetup := providerName == "amazon" && len(rest) > 0 && rest[0] == "setup"
+	amazonReturns := providerName == "amazon" && len(rest) > 0 && rest[0] == "returns"
+	targetSubcommand := ""
+	if providerName == "target" && len(rest) > 0 && (rest[0] == "set-session" || rest[0] == "orders" || rest[0] == "refresh") {
+		targetSubcommand = rest[0]
+	}
+
+	var flagArgs []string
+	switch {
+	case amazonSetup || amazonReturns || targetSubcommand != "":
+		flagArgs = rest[1:]
+	case providerName == "amazon" && len(rest) > 0 && !strings.HasPrefix(rest[0], "-"):
+		// Place positional account after flags so flag.FlagSet parses all flags
+		// without masking -account conflicts or -list-accounts extra-arg checks.
+		flagArgs = make([]string, 0, len(rest))
+		flagArgs = append(flagArgs, rest[1:]...)
+		flagArgs = append(flagArgs, rest[0])
+	default:
+		flagArgs = rest
+	}
+
+	flags, err := ParseSyncFlags(providerName, flagArgs, stderr)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	if err := ValidateReviewFlags(flags, r.deps.IsTerminal(stdin)); err != nil {
+		return errorf(stderr, "%v", err)
+	}
+
+	cfg := r.deps.LoadConfig()
+	if flags.CookieFile != "" {
+		cfg.Providers.Amazon.CookieFile = flags.CookieFile
+	}
+	rootLogger, cleanup := r.deps.NewLogger(cfg, flags.Verbose)
+	defer cleanup()
+
+	if providerName != "amazon" && len(flags.ExtraArgs) > 0 {
+		return errorf(stderr, "Unexpected positional arguments are only supported for the amazon provider")
+	}
+
+	amazonAccount := ""
+	if providerName == "amazon" {
+		if amazonSetup {
+			amazonAccount, err = ResolveAmazonSetupAccount(flags.Account, flags.ExtraArgs)
+		} else {
+			amazonAccount, err = ResolveAmazonAccount(cfg, flags.Account, flags.ExtraArgs)
+		}
+		if err != nil {
+			return errorf(stderr, "Invalid Amazon account arguments: %v", err)
+		}
+		if !targets.IsValidAccountName(amazonAccount) {
+			return errorf(stderr, "Invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", amazonAccount)
+		}
+	}
+
+	targetAccount := ""
+	if providerName == "target" {
+		targetAccount = ResolveTargetAccount(cfg, flags.Account)
+		if !targets.IsValidAccountName(targetAccount) {
+			return errorf(stderr, "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
+		}
+	}
+	if providerName != "amazon" && providerName != "target" && flags.Account != "" {
+		return errorf(stderr, "-account is only supported for the amazon and target providers")
+	}
+
+	switch targetSubcommand {
+	case "refresh":
+		if err := r.deps.RunTargetRefresh(ctx, cfg, flags.Verbose, targetAccount, stdout); err != nil {
+			return errorf(stderr, "Target login for %s: %v", targetAccount, err)
+		}
+		return 0
+	case "set-session":
+		if err := r.deps.RunTargetSetSession(ctx, targetAccount, stdin, stdout); err != nil {
+			return errorf(stderr, "Target session for %s: %v", targetAccount, err)
+		}
+		return 0
+	case "orders":
+		if err := r.deps.RunTargetOrders(ctx, cfg, rootLogger, targetAccount, flags, stdout); err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	}
+
+	if flags.ListAccounts {
+		if providerName != "amazon" {
+			_, _ = fmt.Fprintln(stdout, "-list-accounts is only supported for the amazon provider")
+			return 1
+		}
+		if len(flags.ExtraArgs) > 0 {
+			return errorf(stderr, "-list-accounts does not accept account arguments; use -account when syncing")
+		}
+		accounts, err := r.deps.ListAmazonAccounts(cfg)
+		if err != nil {
+			return errorf(stderr, "Failed to list Amazon accounts: %v", err)
+		}
+		if len(accounts) == 0 {
+			_, _ = fmt.Fprintln(stdout, "No saved Amazon accounts found.")
+			_, _ = fmt.Fprintln(stdout, "Run 'itemize amazon setup -account <name>' to create one.")
+			return 0
+		}
+		_, _ = fmt.Fprintln(stdout, "Saved Amazon accounts:")
+		for _, account := range accounts {
+			_, _ = fmt.Fprintf(stdout, "  %s\n", account)
+		}
+		_, _ = fmt.Fprintln(stdout)
+		_, _ = fmt.Fprintln(stdout, "Use with: itemize amazon -account <name>")
+		return 0
+	}
+
+	if amazonSetup {
+		if flags.ImportBrowserProfile != "" {
+			return errorf(stderr, "amazon setup creates its own browser profile; omit -import-browser-profile")
+		}
+		if err := r.deps.RunAmazonSetup(cfg, AmazonImportOptions{
+			Account:        amazonAccount,
+			CookieFile:     cfg.Providers.Amazon.CookieFile,
+			PlaywrightRoot: flags.PlaywrightRoot,
+			Headless:       flags.Headless,
+			SkipAuthCheck:  flags.SkipAuthCheck,
+			Out:            stdout,
+		}); err != nil {
+			return errorf(stderr, "Amazon setup failed: %v", err)
+		}
+		return 0
+	}
+
+	if amazonReturns {
+		if err := r.deps.RunAmazonReturns(ctx, cfg, rootLogger, amazonAccount, stdout); err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	}
+
+	if flags.ImportBrowserProfile != "" {
+		if providerName != "amazon" {
+			_, _ = fmt.Fprintln(stdout, "-import-browser-profile is only supported for the amazon provider")
+			return 1
+		}
+		if err := r.deps.RunAmazonImport(cfg, AmazonImportOptions{
+			ProfileDir:     flags.ImportBrowserProfile,
+			Account:        amazonAccount,
+			CookieFile:     cfg.Providers.Amazon.CookieFile,
+			PlaywrightRoot: flags.PlaywrightRoot,
+			Headless:       flags.Headless,
+			SkipAuthCheck:  flags.SkipAuthCheck,
+			Out:            stdout,
+		}); err != nil {
+			// Auth import failures can include local browser profile paths.
+			// Keep them on the user's terminal instead of sending telemetry.
+			return errorf(stderr, "Amazon authentication failed: %v", err)
+		}
+		return 0
+	}
+
+	account := ""
+	switch providerName {
+	case "amazon":
+		account = amazonAccount
+	case "target":
+		account = targetAccount
+	}
+
+	flush := r.deps.InitTelemetry()
+	defer flush()
+
+	result, err := r.deps.RunProviderSync(ctx, cfg, rootLogger, providerName, account, flags, stdin, stdout)
+	if err != nil {
+		r.deps.CaptureError(unwrapStagedError(err), providerName, errorStage(err, "sync"))
+		return errorf(stderr, "%v", err)
+	}
+
+	if result != nil {
+		if result.Quit {
+			_, _ = fmt.Fprintln(stdout, "Review ended early; remaining orders were not processed.")
+		}
+		r.deps.CaptureSync(providerName, flags, result)
+	}
+	return 0
+}
+
+type stagedError struct {
+	stage string
+	err   error
+}
+
+func (e *stagedError) Error() string {
+	return e.err.Error()
+}
+
+func (e *stagedError) Unwrap() error {
+	return e.err
+}
+
+func errorStage(err error, fallback string) string {
+	var se *stagedError
+	if errors.As(err, &se) && se.stage != "" {
+		return se.stage
+	}
+	return fallback
+}
+
+func unwrapStagedError(err error) error {
+	var se *stagedError
+	if errors.As(err, &se) {
+		return se.err
+	}
+	return err
+}
+
+func errorf(stderr io.Writer, format string, args ...any) int {
+	_, _ = fmt.Fprintf(stderr, "Error: "+format+"\n", args...)
+	return 1
+}
+
+func defaultRouterDeps() RouterDeps {
+	return RouterDeps{
+		LoadConfig: config.LoadOrEnv,
+		NewLogger: func(cfg *config.Config, verbose bool) (*slog.Logger, func()) {
+			rootLogger := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
+			slog.SetDefault(rootLogger)
+			return rootLogger, logging.CloseLogFile
+		},
+		IsTerminal:    isReaderTerminal,
+		VersionString: version.String,
+		InitTelemetry: telemetry.Init,
+		CaptureError:  telemetry.CaptureError,
+		CaptureSync: func(provider string, flags SyncFlags, result *sync.Result) {
+			telemetry.CaptureSync(provider, flags.ToSyncOptions(), result)
+		},
+		RunServe:            RunServe,
+		RunCache:            defaultRunCache,
+		RunDoctor:           RunDoctorCommand,
+		RunMultiSync:        defaultRunMultiSync,
+		RunLearn:            RunLearnWithConfig,
+		RunTargetRefresh:    RunTargetRefresh,
+		RunTargetSetSession: RunTargetSetSession,
+		RunTargetOrders:     defaultRunTargetOrders,
+		ListAmazonAccounts:  ListAmazonAccounts,
+		RunAmazonSetup:      RunAmazonSetup,
+		RunAmazonReturns:    defaultRunAmazonReturns,
+		RunAmazonImport:     RunAmazonBrowserProfileImport,
+		RunProviderSync:     defaultRunProviderSync,
+	}
+}
+
+func defaultRunCache(cfg *config.Config, args []string, out io.Writer) error {
+	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+	if err != nil {
+		return fmt.Errorf("failed to initialize storage: %w", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	return RunCacheCommand(store, args, out)
+}
+
+func defaultRunMultiSync(
+	ctx context.Context,
+	cfg *config.Config,
+	flags MultiSyncFlags,
+	rootLogger *slog.Logger,
+	out io.Writer,
+) (*sync.MultiRunResult, error) {
+	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+	if err != nil {
+		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize storage: %w", err)}
+	}
+	defer func() { _ = store.Close() }()
+
+	syncLogger := logging.WithSystem(rootLogger, "sync")
+	var catCache categorizer.Cache
+	if cfg.Categorizer.IsCacheEnabled() && !flags.NoCache {
+		catCache = clients.NewStorageCache(store, syncLogger)
+	}
+	serviceClients, err := clients.NewClientsWithOptions(cfg, clients.ClientOptions{
+		Cache:  catCache,
+		Logger: rootLogger,
+	})
+	if err != nil {
+		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize clients: %w", err)}
+	}
+
+	return RunMultiSyncCommand(ctx, cfg, flags, serviceClients, store, rootLogger, out)
+}
+
+func defaultRunTargetOrders(
+	ctx context.Context,
+	cfg *config.Config,
+	rootLogger *slog.Logger,
+	account string,
+	flags SyncFlags,
+	out io.Writer,
+) error {
+	provider, err := NewTargetProviderWithLogger(cfg, rootLogger, account)
+	if err != nil {
+		return fmt.Errorf("failed to create Target provider: %w", err)
+	}
+	var orders []providers.Order
+	var fetchErr error
+	if flags.OrderID != "" {
+		orders, fetchErr = provider.FetchOrder(ctx, flags.OrderID)
+	} else {
+		end := time.Now()
+		orders, fetchErr = provider.FetchOrders(ctx, providers.FetchOptions{
+			StartDate:      end.AddDate(0, 0, -flags.LookbackDays),
+			EndDate:        end,
+			MaxOrders:      flags.MaxOrders,
+			IncludeDetails: true,
+		})
+	}
+	if fetchErr != nil {
+		return fmt.Errorf("failed to fetch Target orders: %w", fetchErr)
+	}
+	if err := PrintTargetOrders(out, orders); err != nil {
+		return fmt.Errorf("failed to print Target orders: %w", err)
+	}
+	return nil
+}
+
+func defaultRunAmazonReturns(
+	ctx context.Context,
+	cfg *config.Config,
+	rootLogger *slog.Logger,
+	account string,
+	out io.Writer,
+) error {
+	provider, err := NewAmazonProviderWithLogger(cfg, rootLogger, account)
+	if err != nil {
+		return fmt.Errorf("failed to create Amazon provider: %w", err)
+	}
+	returns, err := provider.FetchReturns(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to fetch Amazon returns: %w", err)
+	}
+	if err := PrintAmazonReturns(out, returns); err != nil {
+		return fmt.Errorf("failed to print Amazon returns: %w", err)
+	}
+	return nil
+}
+
+func defaultRunProviderSync(
+	ctx context.Context,
+	cfg *config.Config,
+	rootLogger *slog.Logger,
+	providerName string,
+	account string,
+	flags SyncFlags,
+	in io.Reader,
+	out io.Writer,
+) (*sync.Result, error) {
+	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+	if err != nil {
+		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize storage: %w", err)}
+	}
+	defer func() { _ = store.Close() }()
+
+	syncLogger := logging.WithSystem(rootLogger, "sync")
+
+	var catCache categorizer.Cache
+	if cfg.Categorizer.IsCacheEnabled() && !flags.NoCache {
+		catCache = clients.NewStorageCache(store, syncLogger)
+	}
+	serviceClients, err := clients.NewClientsWithOptions(cfg, clients.ClientOptions{
+		Cache:  catCache,
+		Logger: rootLogger,
+	})
+	if err != nil {
+		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize clients: %w", err)}
+	}
+
+	var provider providers.OrderProvider
+	switch providerName {
+	case "costco":
+		provider, err = NewCostcoProviderWithLogger(cfg, rootLogger)
+	case "walmart":
+		provider, err = NewWalmartProviderWithLogger(cfg, rootLogger)
+	case "amazon":
+		provider, err = NewAmazonProviderWithLogger(cfg, rootLogger, account)
+	case "target":
+		provider, err = NewTargetProviderWithContext(ctx, cfg, rootLogger, account)
+	default:
+		return nil, &stagedError{stage: "provider_create", err: fmt.Errorf("unknown provider: %s", providerName)}
+	}
+	if err != nil {
+		return nil, &stagedError{stage: "provider_create", err: fmt.Errorf("failed to create provider: %w", err)}
+	}
+
+	resolvedAccount := account
+	if providerName == "amazon" && resolvedAccount == "" {
+		resolvedAccount = "default"
+	}
+	FprintStartupBanner(
+		out,
+		provider.DisplayName(),
+		flags.DryRun,
+		flags.LookbackDays,
+		flags.MaxOrders,
+		flags.Force,
+		flags.NoCache,
+		resolvedAccount,
+		flags.OrderID,
+	)
+
+	opts := flags.ToSyncOptions()
+	opts.FetchCallback = func(summary sync.FetchSummary) {
+		FprintFetchSummary(out, summary)
+	}
+	opts.OrderCallback = func(report sync.OrderReport) {
+		RenderOrderReport(out, report, flags.DryRun, flags.Verbose)
+	}
+	ConfigureReviewFromConfig(&opts, flags, cfg.Categorizer.Rules, in, out, syncLogger)
+	orchestrator := sync.NewOrchestrator(provider, serviceClients, store, syncLogger)
+	result, err := orchestrator.Run(ctx, opts)
+	if err != nil {
+		return nil, &stagedError{stage: "sync", err: fmt.Errorf("sync failed: %w", err)}
+	}
+
+	FprintSyncSummary(out, result, store, flags.DryRun, true)
+	return result, nil
+}
