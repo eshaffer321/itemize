@@ -8,10 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
+
+const defaultBaseURL = "https://api.openai.com/v1"
 
 // Client is the HTTP-backed OpenAI implementation of categorizer.ChatClient.
 type Client struct {
@@ -22,9 +26,17 @@ type Client struct {
 
 // NewClient creates a new OpenAI client.
 func NewClient(apiKey string) *Client {
+	return NewClientWithBaseURL(apiKey, defaultBaseURL)
+}
+
+// NewClientWithBaseURL creates an OpenAI client targeting baseURL (falling back to the default OpenAI endpoint when empty).
+func NewClientWithBaseURL(apiKey, baseURL string) *Client {
+	if strings.TrimSpace(baseURL) == "" {
+		baseURL = defaultBaseURL
+	}
 	return &Client{
 		apiKey:  apiKey,
-		baseURL: "https://api.openai.com/v1",
+		baseURL: strings.TrimRight(baseURL, "/"),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
@@ -57,7 +69,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseAPIError(resp.StatusCode, body)
+		return nil, parseAPIError(resp.StatusCode, resp.Header, body)
 	}
 
 	var response categorizer.ChatCompletionResponse
@@ -86,12 +98,17 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 		return fmt.Errorf("failed to read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return parseAPIError(resp.StatusCode, body)
+		return parseAPIError(resp.StatusCode, resp.Header, body)
 	}
 	return nil
 }
 
-func parseAPIError(statusCode int, body []byte) error {
+func parseAPIError(statusCode int, headers http.Header, body []byte) error {
+	apiErr := &llmerr.APIError{
+		Provider:   "OpenAI",
+		StatusCode: statusCode,
+		RetryAfter: llmerr.ParseRetryAfter(headers.Get("Retry-After"), time.Now()),
+	}
 	var errorResp struct {
 		Error struct {
 			Message string `json:"message"`
@@ -100,8 +117,11 @@ func parseAPIError(statusCode int, body []byte) error {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(body, &errorResp); err == nil && errorResp.Error.Message != "" {
-		return fmt.Errorf("OpenAI API error: %s (type: %s, code: %s)",
-			errorResp.Error.Message, errorResp.Error.Type, errorResp.Error.Code)
+		apiErr.Message = errorResp.Error.Message
+		apiErr.Type = errorResp.Error.Type
+		apiErr.Code = errorResp.Error.Code
+		return apiErr
 	}
-	return fmt.Errorf("OpenAI API returned status %d: %s", statusCode, string(body))
+	apiErr.Body = string(body)
+	return apiErr
 }

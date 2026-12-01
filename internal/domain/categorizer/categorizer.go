@@ -3,11 +3,9 @@ package categorizer
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // Item represents a retail order item to be categorized
@@ -134,13 +132,18 @@ type StaleCacheHealer interface {
 	ReplaceStale(key, itemName, categoryID, categoryName, model string)
 }
 
+// DefaultMaxBatchSize bounds how many uncached items are sent in a single LLM
+// request to avoid output token truncation and index-alignment drift on large orders.
+const DefaultMaxBatchSize = 25
+
 // Categorizer handles item categorization using a pluggable LLM backend.
 type Categorizer struct {
-	client      ChatClient
-	cache       Cache
-	Model       string
-	promptHints []string
-	rules       []Rule
+	client       ChatClient
+	cache        Cache
+	Model        string
+	promptHints  []string
+	rules        []Rule
+	maxBatchSize int
 }
 
 // NewCategorizer creates a new categorizer
@@ -150,10 +153,21 @@ func NewCategorizer(client ChatClient, cache Cache, model string) *Categorizer {
 	}
 
 	return &Categorizer{
-		client: client,
-		cache:  cache,
-		Model:  model,
+		client:       client,
+		cache:        cache,
+		Model:        model,
+		maxBatchSize: DefaultMaxBatchSize,
 	}
+}
+
+// SetMaxBatchSize sets the maximum number of uncached items sent per LLM request.
+// Non-positive values reset the batch size to DefaultMaxBatchSize.
+func (c *Categorizer) SetMaxBatchSize(n int) {
+	if n <= 0 {
+		c.maxBatchSize = DefaultMaxBatchSize
+		return
+	}
+	c.maxBatchSize = n
 }
 
 // SetRules sets deterministic item-to-category rules evaluated before cache
@@ -239,96 +253,107 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		return result, nil
 	}
 
-	// Call the LLM for uncached items.
-	llmResult, err := c.callLLM(ctx, uncachedItems, categories)
-	if err != nil {
-		return nil, fmt.Errorf("LLM categorization failed: %w", err)
+	batchSize := c.maxBatchSize
+	if batchSize <= 0 {
+		batchSize = DefaultMaxBatchSize
 	}
 
-	// Map LLM results back to their original input positions.
-	// Extra entries (hallucinations) beyond len(uncachedItems) are ignored;
-	// missing entries leave the slot uncategorized without shifting indices.
-	llmCategorizations := llmResult.Categorizations
-	for j, origIdx := range uncachedIndices {
-		origItem := items[origIdx]
-		if j >= len(llmCategorizations) {
-			result.Categorizations[origIdx] = ItemCategorization{
-				ItemName: origItem.Name,
-				Source:   SourceLLM,
-			}
-			continue
+	type pendingCacheWrite struct {
+		normalizedName string
+		itemName       string
+		categoryID     string
+		categoryName   string
+		stale          bool
+	}
+	var pendingWrites []pendingCacheWrite
+
+	// Call the LLM in bounded chunks so large orders don't exceed output token
+	// limits or drift item indices. Cache writes are buffered until every chunk
+	// succeeds so failed/canceled runs never partially populate the cache.
+	for start := 0; start < len(uncachedItems); start += batchSize {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("LLM categorization failed: %w", err)
 		}
 
-		cat := llmCategorizations[j]
-		cat.ItemName = origItem.Name
-		cat.Source = SourceLLM
+		end := start + batchSize
+		if end > len(uncachedItems) {
+			end = len(uncachedItems)
+		}
+		chunkItems := uncachedItems[start:end]
+		chunkIndices := uncachedIndices[start:end]
 
-		// Validate category ID against active Monarch categories; recover by name if needed.
-		if matched, ok := categoryByID[cat.CategoryID]; ok {
-			cat.CategoryID = matched.ID
-			cat.CategoryName = matched.Name
-		} else if matched, ok := categoryByName[strings.ToLower(strings.TrimSpace(cat.CategoryName))]; ok {
-			cat.CategoryID = matched.ID
-			cat.CategoryName = matched.Name
-		} else {
-			// No valid match — zero out the ID and confidence so callers know
-			// to skip category update and -review-low flags the item.
-			cat.CategoryID = ""
-			cat.Confidence = 0
+		llmResult, err := c.callLLM(ctx, chunkItems, categories)
+		if err != nil {
+			return nil, fmt.Errorf("LLM categorization failed: %w", err)
 		}
 
-		// Cache valid IDs under the original input item's normalized name.
-		if cat.CategoryID != "" && c.cache != nil {
-			normalizedName := c.normalizeItemName(origItem.Name)
-			if staleIndices[origIdx] {
-				if healer, ok := c.cache.(StaleCacheHealer); ok {
-					healer.ReplaceStale(normalizedName, origItem.Name, cat.CategoryID, cat.CategoryName, c.Model)
-				} else if rich, ok := c.cache.(RichCache); ok {
-					rich.SetDetailed(normalizedName, origItem.Name, cat.CategoryID, cat.CategoryName, c.Model)
-				} else {
-					c.cache.Set(normalizedName, cat.CategoryID)
+		// Map this chunk's LLM results back to their original input positions.
+		// Extra entries (hallucinations) beyond len(chunkItems) are ignored;
+		// missing entries leave the slot uncategorized without shifting indices.
+		llmCategorizations := llmResult.Categorizations
+		for j, origIdx := range chunkIndices {
+			origItem := items[origIdx]
+			if j >= len(llmCategorizations) {
+				result.Categorizations[origIdx] = ItemCategorization{
+					ItemName: origItem.Name,
+					Source:   SourceLLM,
 				}
-			} else if rich, ok := c.cache.(RichCache); ok {
-				rich.SetDetailed(normalizedName, origItem.Name, cat.CategoryID, cat.CategoryName, c.Model)
+				continue
+			}
+
+			cat := llmCategorizations[j]
+			cat.ItemName = origItem.Name
+			cat.Source = SourceLLM
+
+			// Validate category ID against active Monarch categories; recover by name if needed.
+			if matched, ok := categoryByID[cat.CategoryID]; ok {
+				cat.CategoryID = matched.ID
+				cat.CategoryName = matched.Name
+			} else if matched, ok := categoryByName[strings.ToLower(strings.TrimSpace(cat.CategoryName))]; ok {
+				cat.CategoryID = matched.ID
+				cat.CategoryName = matched.Name
 			} else {
-				c.cache.Set(normalizedName, cat.CategoryID)
+				// No valid match — zero out the ID and confidence so callers know
+				// to skip category update and -review-low flags the item.
+				cat.CategoryID = ""
+				cat.Confidence = 0
+			}
+
+			if cat.CategoryID != "" && c.cache != nil {
+				pendingWrites = append(pendingWrites, pendingCacheWrite{
+					normalizedName: c.normalizeItemName(origItem.Name),
+					itemName:       origItem.Name,
+					categoryID:     cat.CategoryID,
+					categoryName:   cat.CategoryName,
+					stale:          staleIndices[origIdx],
+				})
+			}
+
+			result.Categorizations[origIdx] = cat
+		}
+	}
+
+	if c.cache != nil {
+		for _, w := range pendingWrites {
+			if w.stale {
+				if healer, ok := c.cache.(StaleCacheHealer); ok {
+					healer.ReplaceStale(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model)
+					continue
+				}
+			}
+			if rich, ok := c.cache.(RichCache); ok {
+				rich.SetDetailed(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model)
+			} else {
+				c.cache.Set(w.normalizedName, w.categoryID)
 			}
 		}
-
-		result.Categorizations[origIdx] = cat
 	}
 
 	return result, nil
 }
 
-// Retry configuration
-const (
-	maxRetries = 3
-	baseDelay  = 1 * time.Second
-	maxDelay   = 8 * time.Second
-)
-
-// isRetryableError determines if an error is transient and worth retrying
-func isRetryableError(err error) bool {
-	if err == nil {
-		return false
-	}
-	// Context deadline exceeded (timeout)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return true
-	}
-	// Connection errors, timeouts - check error message
-	errMsg := err.Error()
-	return strings.Contains(errMsg, "timeout") ||
-		strings.Contains(errMsg, "connection refused") ||
-		strings.Contains(errMsg, "connection reset") ||
-		strings.Contains(errMsg, "temporary failure") ||
-		strings.Contains(errMsg, "502") ||
-		strings.Contains(errMsg, "503") ||
-		strings.Contains(errMsg, "504")
-}
-
-// callLLM makes the actual API call to the LLM with retry logic
+// callLLM builds the categorization prompt, invokes the ChatClient once, and
+// parses the JSON response. Retries and backoff live in the ChatClient adapter.
 func (c *Categorizer) callLLM(ctx context.Context, items []Item, categories []Category) (*CategorizationResult, error) {
 	prompt := c.buildPrompt(items, categories)
 
@@ -356,37 +381,22 @@ func (c *Categorizer) callLLM(ctx context.Context, items []Item, categories []Ca
 		request.Temperature = &temperature
 	}
 
-	var lastErr error
-	for attempt := 1; attempt <= maxRetries; attempt++ {
-		response, err := c.client.CreateChatCompletion(ctx, request)
-		if err != nil {
-			lastErr = err
-			if !isRetryableError(err) || attempt == maxRetries {
-				break
-			}
-			// Exponential backoff: 1s, 2s, 4s
-			delay := baseDelay * time.Duration(1<<(attempt-1))
-			if delay > maxDelay {
-				delay = maxDelay
-			}
-			time.Sleep(delay)
-			continue
-		}
-
-		if len(response.Choices) == 0 {
-			return nil, fmt.Errorf("no response from LLM")
-		}
-
-		// Parse JSON response
-		var result CategorizationResult
-		if err := json.Unmarshal([]byte(response.Choices[0].Message.Content), &result); err != nil {
-			return nil, fmt.Errorf("failed to parse LLM response: %w", err)
-		}
-
-		return &result, nil
+	response, err := c.client.CreateChatCompletion(ctx, request)
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("%w after %d attempts", lastErr, maxRetries)
+	if response == nil || len(response.Choices) == 0 {
+		return nil, fmt.Errorf("no response from LLM")
+	}
+
+	// Parse JSON response
+	var result CategorizationResult
+	if err := json.Unmarshal([]byte(response.Choices[0].Message.Content), &result); err != nil {
+		return nil, fmt.Errorf("failed to parse LLM response: %w", err)
+	}
+
+	return &result, nil
 }
 
 // isReasoningModel reports whether model is a GPT-5-or-later reasoning model,

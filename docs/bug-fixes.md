@@ -12,6 +12,36 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-01: Categorizer missed 429/500/529 retries, blocked on `time.Sleep` in domain layer, and sent unchunked LLM batches
+
+**Description:**
+1. `internal/domain/categorizer/categorizer.go` checked `err.Error()` substrings for only `502`, `503`, `504`, and connection/timeout messages, missing HTTP `429` (rate limit), `500` (transient server error), and `529` (Anthropic overloaded), and ignored `Retry-After` headers. Conversely, substring matching on `err.Error()` could misclassify 4xx client errors whose messages contained a status number.
+2. `callLLM` called `time.Sleep(delay)` directly inside `internal/domain/categorizer/`, ignoring `ctx.Done()` during exponential backoff (hanging Ctrl-C / canceled requests), violating the `AGENTS.md` domain-purity rule, and slowing unit tests to ~4s of real sleeps.
+3. `Categorizer.CategorizeItems` sent all uncached items in a single LLM request, risking output token truncation and item-index drift on large Costco/Walmart orders (50+ items).
+
+**Test Case:**
+- `TestAPIError_ErrorFormatting`, `TestIsRetryableStatus_AndAPIErrorIsRetryable`, `TestParseRetryAfter` (`internal/adapters/clients/llmerr/error_test.go`)
+- `TestCreateChatCompletion_ReturnsTypedAPIErrorForRetryAndAuth` (`internal/adapters/clients/openai/client_test.go`)
+- `TestCreateChatCompletion_ReturnsTypedAPIErrorFor529And429` (`internal/adapters/clients/anthropic/client_test.go`)
+- `TestRetryingChatClient_*` including `TestRetryingChatClient_ContextCancellationAbortsBackoffImmediately` and `TestRetryingChatClient_EndToEndWithHTTPAdapters` (`internal/adapters/clients/retry_test.go`)
+- `TestCategorizer_CategorizeItems_ChunksLargeBatchesWithDefaultMaxBatchSize`, `TestCategorizer_CategorizeItems_ChunksMixedWithRulesCacheAndStaleCache`, `TestCategorizer_CategorizeItems_ChunkLengthMismatchDoesNotShiftNextChunk`, `TestCategorizer_CategorizeItems_ChunkFailureAndCancellationSkipCacheWrites` (`internal/domain/categorizer/categorizer_test.go`)
+
+**Root Cause:**
+- Transport retry/backoff logic lived inside `internal/domain/categorizer/` using `time.Sleep` and raw error string matching, while the OpenAI/Anthropic adapters formatted errors to plain strings and discarded HTTP status codes and `Retry-After` headers.
+- `Categorizer.CategorizeItems` passed the entire `uncachedItems` slice to `callLLM` without chunking.
+
+**Fix Applied:**
+- Added `internal/adapters/clients/llmerr` with typed `*llmerr.APIError`, `IsRetryableStatus` (`429`, `500`, `502`, `503`, `504`, `529`), and `ParseRetryAfter` (seconds, fractional seconds, HTTP-date, overflow-safe capping).
+- Updated `openai.Client` and `anthropic.Client` to return `*llmerr.APIError` with HTTP status code and parsed `Retry-After`.
+- Added `clients.RetryingChatClient` (`internal/adapters/clients/retry.go`) and wired it in `newChatClient` (keeping `SelectLLM` / `itemize doctor` fail-fast). It retries transient typed/network errors with `select { case <-ctx.Done(): ... case <-timer.C: ... }` backoff, honors and caps `Retry-After` (60s max), aborts immediately on context cancellation, and never retries non-retryable 4xx `APIError`s.
+- Removed `time`, `errors`, and retry logic from `internal/domain/categorizer/categorizer.go`, restoring domain purity and cutting `categorizer` test runtime to <100ms.
+- Added bounded chunking (`DefaultMaxBatchSize = 25`, configurable via `SetMaxBatchSize`) in `CategorizeItems` with per-chunk index mapping and atomic cache writes across chunks.
+
+**Verification:**
+- New regression tests failed before the fix and pass after it; `go test ./internal/domain/categorizer/...` completes in <0.1s; `go test -race ./...`, `make check-fmt`, and `make lint` pass.
+
+**Commit:** Included in PR for issue #133.
+
 ### 2026-12-01: `itemize serve` bound to all network interfaces (`0.0.0.0`) without authentication
 
 **Description:**

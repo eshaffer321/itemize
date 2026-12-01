@@ -11,8 +11,16 @@ import (
 
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 )
+
+func unwrapRetryingChatClient(t *testing.T, client categorizer.ChatClient) categorizer.ChatClient {
+	t.Helper()
+	retrying, ok := client.(*RetryingChatClient)
+	require.True(t, ok, "expected *RetryingChatClient")
+	return retrying.Unwrap()
+}
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -40,7 +48,7 @@ func TestNewChatClient_ExplicitOpenAI(t *testing.T) {
 	client, model, err := newChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := client.(*openaiclient.Client)
+	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
 	assert.True(t, ok, "expected openai client")
 	assert.Equal(t, "gpt-test", model)
 }
@@ -67,7 +75,7 @@ func TestNewChatClient_ExplicitAnthropic(t *testing.T) {
 	client, model, err := newChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := client.(*anthropicclient.Client)
+	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
 	assert.True(t, ok, "expected anthropic client")
 	assert.Equal(t, "claude-test", model)
 }
@@ -82,7 +90,7 @@ func TestNewChatClient_ExplicitAnthropic_DefaultsModelWhenMissing(t *testing.T) 
 	client, model, err := newChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := client.(*anthropicclient.Client)
+	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
 	assert.True(t, ok, "expected anthropic client")
 	assert.Equal(t, defaultAnthropicModel, model)
 }
@@ -120,7 +128,7 @@ func TestNewChatClient_AutoDetect_OpenAIOnly(t *testing.T) {
 	client, model, err := newChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := client.(*openaiclient.Client)
+	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
 	assert.True(t, ok)
 	assert.Equal(t, "gpt-test", model)
 }
@@ -134,7 +142,7 @@ func TestNewChatClient_AutoDetect_AnthropicOnly(t *testing.T) {
 	client, model, err := newChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := client.(*anthropicclient.Client)
+	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
 	assert.True(t, ok)
 	assert.Equal(t, "claude-test", model)
 }
@@ -148,7 +156,7 @@ func TestNewChatClient_AutoDetect_AnthropicOnly_DefaultsModelWhenMissing(t *test
 	client, model, err := newChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := client.(*anthropicclient.Client)
+	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
 	assert.True(t, ok)
 	assert.Equal(t, defaultAnthropicModel, model)
 }
@@ -163,7 +171,7 @@ func TestNewChatClient_AutoDetect_BothKeysPrefersOpenAI(t *testing.T) {
 	client, model, err := newChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := client.(*openaiclient.Client)
+	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
 	assert.True(t, ok, "both keys set without explicit provider should default to openai")
 	assert.Equal(t, "gpt-test", model)
 }
@@ -188,7 +196,7 @@ func TestNewChatClient_CaseInsensitiveProvider(t *testing.T) {
 	client, _, err := newChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := client.(*anthropicclient.Client)
+	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
 	assert.True(t, ok)
 }
 

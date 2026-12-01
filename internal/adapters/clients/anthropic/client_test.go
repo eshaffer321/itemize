@@ -3,15 +3,18 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
@@ -174,8 +177,55 @@ func TestCreateChatCompletion_OpaqueServerError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "502")
-	// Categorizer's retry logic keys off the substring "502" — verify it's there.
+	// Retry logic keys off *llmerr.APIError (and status code 502) — verify it's present.
 	assert.True(t, strings.Contains(err.Error(), "502"))
+}
+
+func TestCreateChatCompletion_ReturnsTypedAPIErrorFor529And429(t *testing.T) {
+	t.Run("529 overloaded with Retry-After", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "3")
+			w.WriteHeader(529)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "claude-haiku-4-5-20251001",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, 529, apiErr.StatusCode)
+		assert.Equal(t, 3*time.Second, apiErr.RetryAfter)
+		assert.True(t, apiErr.IsRetryable())
+		assert.Contains(t, err.Error(), "anthropic API error")
+		assert.Contains(t, err.Error(), "Overloaded")
+		assert.Contains(t, err.Error(), "overloaded_error")
+	})
+
+	t.Run("429 rate_limit_error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}`)
+		}))
+		defer srv.Close()
+
+		_, err := newTestClient(srv).CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "claude-haiku-4-5-20251001",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+		assert.True(t, apiErr.IsRetryable())
+	})
 }
 
 func TestCreateChatCompletion_NoTextContentInResponse(t *testing.T) {
