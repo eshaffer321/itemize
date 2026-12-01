@@ -1,0 +1,95 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+)
+
+// PrintUsage writes the top-level itemize CLI usage and environment variable
+// reference to w.
+func PrintUsage(w io.Writer) {
+	if w == nil {
+		return
+	}
+	_, _ = fmt.Fprint(w, `Usage: itemize <command> [flags]
+
+Commands:
+  sync        Sync all enabled and configured providers & accounts
+  doctor      Check storage, Monarch, LLM categorizer, rules, and provider logins
+  serve       Start the API server
+  amazon      Sync Amazon orders
+  amazon setup -account <name>
+              Create an Amazon account and open Chromium for sign-in
+  amazon returns -account <name>
+              Read Amazon's return/refund ledger as JSON
+  costco      Sync Costco orders
+  walmart     Sync Walmart orders
+  target      Sync Target in-store and online orders
+  target set-session -account <name>
+              Save a target.com login from a DevTools 'Copy as cURL' read on stdin
+  target refresh -account <name>
+              Renew the saved Target login now (syncs renew it automatically)
+  target orders -account <name> [-days N | -order-id ID]
+              Print Target orders as itemize reads them (JSON); does not touch Monarch
+  cache list [filter]
+              List cached item-to-category mappings
+  cache delete <pattern>
+              Delete cached item mappings matching pattern
+  cache clear Clear all cached item mappings
+  learn [-days N] [-dry-run] [-provider P] [-yes] [-include-multi-item]
+              Learn categories you corrected in Monarch into the cache
+  version     Print version, commit, and build date (also: -version, --version)
+
+Doctor Flags:
+  -offline         Skip network calls; inspect config, SQLite, rules, and local credentials
+  -json            Emit structured JSON report on stdout
+  -timeout dur     Per-check timeout (default 15s)
+  -providers list  Filter checks (e.g. monarch,costco,amazon:wife)
+  -exclude list    Skip checks (e.g. walmart,amazon:old)
+
+Serve Flags:
+  -port int        Port to listen on (default 8080)
+  -verbose         Verbose output
+
+Sync Flags:
+  -dry-run         Run without making changes
+  -days int        Number of days to look back (default 14, or per-provider config on 'sync')
+  -max int         Maximum orders to process (default 0 = all)
+  -force           Force reprocess already processed orders
+  -no-cache        Bypass persistent item categorization cache for this run
+  -interactive     Review each categorization before it is written (approve/edit/skip/quit)
+  -review-low      Only review orders with a low-confidence LLM item (implies -interactive)
+  -verbose         Verbose output
+  -providers list  Filter targets on 'itemize sync' (e.g. costco,amazon:wife)
+  -exclude list    Skip targets on 'itemize sync' (e.g. walmart)
+  -fail-fast       Stop 'itemize sync' on first target error
+  -order-id string Process only this specific order ID (single-provider commands only)
+  -account string  Account name (amazon and target)
+  -cookie-file string
+                  Explicit Amazon cookie file (amazon only)
+  -list-accounts   List saved Amazon cookie accounts and exit (amazon only)
+
+Advanced Amazon Authentication:
+  -import-browser-profile string
+                  Import Amazon cookies from a Chromium/Playwright profile and exit (amazon only)
+  -playwright-root string
+                  Directory containing node_modules/playwright for Amazon cookie import
+  -headless        Run Amazon browser profile import headlessly
+  -skip-auth-check Skip Amazon auth validation after importing cookies
+
+Environment Variables:
+  MONARCH_COOKIE             Monarch browser session cookie (required)
+  OPENAI_API_KEY             OpenAI API key
+  ANTHROPIC_API_KEY          Anthropic Claude API key
+  CATEGORIZER_PROVIDER       Force backend: 'openai' or 'anthropic'
+  ITEMIZE_NO_TELEMETRY       Set to 1 to disable anonymous usage telemetry
+
+Provider-Specific Environment Variables:
+  AMAZON_ACCOUNT_NAME        Amazon cookie account name (optional)
+                             Run 'itemize amazon setup -account <name>' first
+  AMAZON_COOKIE_FILE         Explicit amazon-go cookie file (optional)
+  TARGET_ACCOUNT_NAME        Target session account name (optional, default 'default')
+  ITEMIZE_TARGET_DIR         Where Target sessions are saved (default ~/.itemize/target)
+  ITEMIZE_TARGET_DUMP_DIR    Save every Target API response here (for debugging)
+`)
+}

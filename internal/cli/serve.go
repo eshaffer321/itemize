@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -27,13 +28,20 @@ type ServeFlags struct {
 	Verbose bool
 }
 
-// ParseServeFlags parses command line flags for the serve command.
-func ParseServeFlags() *ServeFlags {
+// ParseServeFlags parses CLI flags for the serve command using an isolated FlagSet.
+func ParseServeFlags(args []string, errOut io.Writer) (*ServeFlags, error) {
 	flags := &ServeFlags{}
-	flag.IntVar(&flags.Port, "port", 8080, "Port to listen on")
-	flag.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
-	flag.Parse()
-	return flags
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	fs.SetOutput(errOut)
+	fs.IntVar(&flags.Port, "port", 8080, "Port to listen on")
+	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	return flags, nil
 }
 
 // RunServe runs the API server.

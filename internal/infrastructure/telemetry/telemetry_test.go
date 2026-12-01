@@ -1,8 +1,11 @@
 package telemetry
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/getsentry/sentry-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -156,4 +159,58 @@ func TestIsEnabled_FalseWhenDSNIsPlaceholder(t *testing.T) {
 	// Since dsn is the real value in tests too, we just verify the env-var path.
 	t.Setenv("ITEMIZE_NO_TELEMETRY", "1")
 	require.False(t, IsEnabled())
+}
+
+type recordingTransport struct {
+	events []*sentry.Event
+}
+
+func (r *recordingTransport) Configure(_ sentry.ClientOptions) {}
+func (r *recordingTransport) SendEvent(event *sentry.Event) {
+	r.events = append(r.events, event)
+}
+func (r *recordingTransport) Flush(_ time.Duration) bool              { return true }
+func (r *recordingTransport) FlushWithContext(_ context.Context) bool { return true }
+func (r *recordingTransport) Close()                                  {}
+
+func TestCaptureSync_RecordsTagsAndExtras(t *testing.T) {
+	t.Setenv("ITEMIZE_NO_TELEMETRY", "")
+	t.Setenv("DO_NOT_TRACK", "")
+
+	transport := &recordingTransport{}
+	require.NoError(t, sentry.Init(sentry.ClientOptions{
+		Dsn:       "https://public@example.com/1",
+		Transport: transport,
+	}))
+	t.Cleanup(func() {
+		_ = sentry.Init(sentry.ClientOptions{})
+	})
+
+	// Nil result is a safe no-op.
+	CaptureSync("walmart", sync.Options{DryRun: true}, nil)
+	assert.Empty(t, transport.events)
+
+	CaptureSync("walmart", sync.Options{
+		DryRun:       true,
+		LookbackDays: 14,
+		MaxOrders:    5,
+		Force:        true,
+	}, &sync.Result{
+		ProcessedCount: 3,
+		SkippedCount:   2,
+		ErrorCount:     1,
+	})
+
+	require.Len(t, transport.events, 1)
+	ev := transport.events[0]
+	assert.Equal(t, "sync_complete", ev.Message)
+	assert.Equal(t, "walmart", ev.Tags["provider"])
+	assert.Equal(t, "true", ev.Tags["dry_run"])
+	assert.Equal(t, "sync_complete", ev.Tags["event_type"])
+	assert.Equal(t, 3, ev.Extra["processed"])
+	assert.Equal(t, 2, ev.Extra["skipped"])
+	assert.Equal(t, 1, ev.Extra["errors"])
+	assert.Equal(t, 14, ev.Extra["lookback_days"])
+	assert.Equal(t, 5, ev.Extra["max_orders"])
+	assert.Equal(t, true, ev.Extra["force"])
 }

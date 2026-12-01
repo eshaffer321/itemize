@@ -4,7 +4,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
 )
@@ -30,57 +29,68 @@ type SyncFlags struct {
 	ReviewLow            bool
 }
 
-// ParseSyncFlags parses common sync flags from command line
-func ParseSyncFlags(providerName string) SyncFlags {
+// ParseSyncFlags parses common sync flags from args using an isolated FlagSet.
+func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncFlags, error) {
 	var flags SyncFlags
-	flag.BoolVar(&flags.DryRun, "dry-run", false, "Run without making changes")
-	flag.IntVar(&flags.LookbackDays, "days", 14, "Number of days to look back")
-	flag.IntVar(&flags.MaxOrders, "max", 0, "Maximum orders to process (0 = all)")
-	flag.BoolVar(&flags.Force, "force", false, "Force reprocess already processed orders")
-	flag.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
-	flag.BoolVar(&flags.Interactive, "interactive", false, "Review each categorization before it is written (approve/edit/skip/quit)")
-	flag.BoolVar(&flags.ReviewLow, "review-low", false, "Like -interactive but only prompt for orders with a low-confidence LLM item")
-	flag.BoolVar(&flags.NoCache, "no-cache", false, "Bypass persistent item categorization cache for this run")
-	flag.StringVar(&flags.OrderID, "order-id", "", "Process only this specific order ID (limits blast radius)")
-	flag.StringVar(&flags.Account, "account", "", "Amazon cookie account name (overrides AMAZON_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
-	flag.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit Amazon cookie file (overrides AMAZON_COOKIE_FILE)")
-	flag.BoolVar(&flags.ListAccounts, "list-accounts", false, "List saved Amazon cookie accounts and exit")
-	flag.StringVar(&flags.ImportBrowserProfile, "import-browser-profile", "", "Import Amazon cookies from this Chromium/Playwright browser profile and exit")
-	flag.StringVar(&flags.PlaywrightRoot, "playwright-root", "", "Directory containing node_modules/playwright for Amazon cookie import")
-	flag.BoolVar(&flags.Headless, "headless", false, "Run Amazon browser profile import headlessly")
-	flag.BoolVar(&flags.SkipAuthCheck, "skip-auth-check", false, "Skip Amazon auth validation after importing cookies")
+	fs := flag.NewFlagSet(providerName, flag.ContinueOnError)
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	fs.SetOutput(errOut)
 
-	flag.Usage = func() {
+	fs.BoolVar(&flags.DryRun, "dry-run", false, "Run without making changes")
+	fs.IntVar(&flags.LookbackDays, "days", 14, "Number of days to look back")
+	fs.IntVar(&flags.MaxOrders, "max", 0, "Maximum orders to process (0 = all)")
+	fs.BoolVar(&flags.Force, "force", false, "Force reprocess already processed orders")
+	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
+	fs.BoolVar(&flags.Interactive, "interactive", false, "Review each categorization before it is written (approve/edit/skip/quit)")
+	fs.BoolVar(&flags.ReviewLow, "review-low", false, "Like -interactive but only prompt for orders with a low-confidence LLM item")
+	fs.BoolVar(&flags.NoCache, "no-cache", false, "Bypass persistent item categorization cache for this run")
+	fs.StringVar(&flags.OrderID, "order-id", "", "Process only this specific order ID (limits blast radius)")
+	fs.StringVar(&flags.Account, "account", "", "Amazon cookie account name (overrides AMAZON_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
+	fs.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit Amazon cookie file (overrides AMAZON_COOKIE_FILE)")
+	fs.BoolVar(&flags.ListAccounts, "list-accounts", false, "List saved Amazon cookie accounts and exit")
+	fs.StringVar(&flags.ImportBrowserProfile, "import-browser-profile", "", "Import Amazon cookies from this Chromium/Playwright browser profile and exit")
+	fs.StringVar(&flags.PlaywrightRoot, "playwright-root", "", "Directory containing node_modules/playwright for Amazon cookie import")
+	fs.BoolVar(&flags.Headless, "headless", false, "Run Amazon browser profile import headlessly")
+	fs.BoolVar(&flags.SkipAuthCheck, "skip-auth-check", false, "Skip Amazon auth validation after importing cookies")
+
+	fs.Usage = func() {
 		if providerName == "amazon" {
-			PrintAmazonUsage(os.Stderr)
+			PrintAmazonUsage(errOut)
 			return
 		}
-		fmt.Fprintln(os.Stderr, "Usage: itemize <command> [flags]")
-		fmt.Fprintln(os.Stderr)
-		fmt.Fprintln(os.Stderr, "Sync Flags:")
-		flag.PrintDefaults()
-		fmt.Fprintln(os.Stderr)
-		fmt.Fprintln(os.Stderr, "Environment Variables:")
-		fmt.Fprintln(os.Stderr, "  MONARCH_COOKIE             Monarch browser session cookie (required)")
-		fmt.Fprintln(os.Stderr, "  OPENAI_API_KEY             OpenAI API key")
-		fmt.Fprintln(os.Stderr, "  ANTHROPIC_API_KEY          Anthropic Claude API key")
-		fmt.Fprintln(os.Stderr, "  CATEGORIZER_PROVIDER       Force backend: 'openai' or 'anthropic'")
-		fmt.Fprintln(os.Stderr, "  ITEMIZE_NO_TELEMETRY       Set to 1 to disable anonymous usage telemetry")
-		fmt.Fprintln(os.Stderr)
-		fmt.Fprintln(os.Stderr, "Provider-Specific Environment Variables:")
-		fmt.Fprintln(os.Stderr, "  AMAZON_ACCOUNT_NAME        Amazon cookie account name (optional)")
-		fmt.Fprintln(os.Stderr, "                             Run 'itemize amazon -import-browser-profile <profile-dir> -account <name>' first")
-		fmt.Fprintln(os.Stderr, "  AMAZON_COOKIE_FILE         Explicit amazon-go cookie file (optional)")
+		_, _ = fmt.Fprintln(errOut, "Usage: itemize <command> [flags]")
+		_, _ = fmt.Fprintln(errOut)
+		_, _ = fmt.Fprintln(errOut, "Sync Flags:")
+		fs.PrintDefaults()
+		_, _ = fmt.Fprintln(errOut)
+		_, _ = fmt.Fprintln(errOut, "Environment Variables:")
+		_, _ = fmt.Fprintln(errOut, "  MONARCH_COOKIE             Monarch browser session cookie (required)")
+		_, _ = fmt.Fprintln(errOut, "  OPENAI_API_KEY             OpenAI API key")
+		_, _ = fmt.Fprintln(errOut, "  ANTHROPIC_API_KEY          Anthropic Claude API key")
+		_, _ = fmt.Fprintln(errOut, "  CATEGORIZER_PROVIDER       Force backend: 'openai' or 'anthropic'")
+		_, _ = fmt.Fprintln(errOut, "  ITEMIZE_NO_TELEMETRY       Set to 1 to disable anonymous usage telemetry")
+		_, _ = fmt.Fprintln(errOut)
+		_, _ = fmt.Fprintln(errOut, "Provider-Specific Environment Variables:")
+		_, _ = fmt.Fprintln(errOut, "  AMAZON_ACCOUNT_NAME        Amazon cookie account name (optional)")
+		_, _ = fmt.Fprintln(errOut, "                             Run 'itemize amazon -import-browser-profile <profile-dir> -account <name>' first")
+		_, _ = fmt.Fprintln(errOut, "  AMAZON_COOKIE_FILE         Explicit amazon-go cookie file (optional)")
 	}
 
-	flag.Parse()
-	flags.ExtraArgs = flag.Args()
-	return flags
+	if err := fs.Parse(args); err != nil {
+		return SyncFlags{}, err
+	}
+	flags.ExtraArgs = fs.Args()
+	return flags, nil
 }
 
 // PrintAmazonUsage keeps the guided setup path prominent and moves the
 // implementation-level authentication controls below normal sync options.
 func PrintAmazonUsage(w io.Writer) {
+	if w == nil {
+		return
+	}
 	_, _ = fmt.Fprint(w, `Usage:
   itemize amazon setup -account <name>
   itemize amazon returns -account <name>

@@ -1,0 +1,192 @@
+package handlers
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"testing"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type stubLedgerStorage struct {
+	saved      []*LedgerData
+	syncRunIDs []int64
+	err        error
+}
+
+func (s *stubLedgerStorage) SaveLedger(ledger *LedgerData, syncRunID int64) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.saved = append(s.saved, ledger)
+	s.syncRunIDs = append(s.syncRunIDs, syncRunID)
+	return nil
+}
+
+type richTestItem struct {
+	name, desc, sku, cat string
+	price, qty           float64
+}
+
+func (r richTestItem) GetName() string        { return r.name }
+func (r richTestItem) GetPrice() float64      { return r.price }
+func (r richTestItem) GetQuantity() float64   { return r.qty }
+func (r richTestItem) GetUnitPrice() float64  { return r.price / r.qty }
+func (r richTestItem) GetDescription() string { return r.desc }
+func (r richTestItem) GetSKU() string         { return r.sku }
+func (r richTestItem) GetCategory() string    { return r.cat }
+
+type refundErrorOrder struct {
+	walmartTestOrder
+	refundItemsErr error
+}
+
+func (r *refundErrorOrder) GetRefundItems() ([]providers.OrderItem, error) {
+	if r.refundItemsErr != nil {
+		return nil, r.refundItemsErr
+	}
+	return r.refundItems, nil
+}
+
+func TestWalmartHandler_ConvertToLedgerDataAndSaveLedger(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewWalmartHandler(nil, nil, nil, nil, logger)
+
+	storage := &stubLedgerStorage{}
+	handler.SetLedgerStorage(storage, 42)
+	assert.Equal(t, int64(42), handler.syncRunID)
+
+	rawLedger := map[string]any{
+		"OrderID": "WM-123",
+		"PaymentMethods": []map[string]any{
+			{
+				"PaymentType":  "CREDITCARD",
+				"CardType":     "VISA",
+				"LastFour":     "1234",
+				"FinalCharges": []float64{25.50, -5.00},
+				"ChargedDates": []time.Time{time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)},
+				"TotalCharged": 20.50,
+			},
+			{
+				"PaymentType":  "GIFTCARD",
+				"FinalCharges": []float64{10.00},
+				"TotalCharged": 10.00,
+			},
+		},
+	}
+
+	data := handler.convertToLedgerData("WM-123", rawLedger)
+	require.NotNil(t, data)
+	assert.Equal(t, "WM-123", data.OrderID)
+	assert.Equal(t, "walmart", data.Provider)
+	assert.True(t, data.IsValid)
+	assert.InDelta(t, 30.50, data.TotalCharged, 0.001)
+	assert.Equal(t, 2, data.ChargeCount)
+	assert.True(t, data.HasRefunds)
+	assert.Equal(t, "CREDITCARD,GIFTCARD", data.PaymentMethodTypes)
+	require.Len(t, data.PaymentMethods, 2)
+	assert.Equal(t, "VISA", data.PaymentMethods[0].CardType)
+	assert.Equal(t, "1234", data.PaymentMethods[0].CardLastFour)
+	assert.NotEmpty(t, data.RawJSON)
+
+	// Unmarshal mismatch (non-object JSON) returns partial LedgerData safely.
+	badParsed := handler.convertToLedgerData("WM-BAD", "not-an-object")
+	assert.Equal(t, "WM-BAD", badParsed.OrderID)
+	assert.Empty(t, badParsed.PaymentMethods)
+
+	// Unmarshalable value (chan) returns early without panicking.
+	unmarshalable := handler.convertToLedgerData("WM-CHAN", make(chan int))
+	assert.Equal(t, "WM-CHAN", unmarshalable.OrderID)
+	assert.Empty(t, unmarshalable.RawJSON)
+
+	// saveLedgerIfAvailable edge cases: non-walmartprovider order and zero-value provider order (nil raw ledger).
+	handler.saveLedgerIfAvailable(&walmartTestOrder{id: "NON-PROVIDER"})
+	handler.saveLedgerIfAvailable(&walmartprovider.Order{})
+	assert.Empty(t, storage.saved)
+
+	// Nil storage is a no-op.
+	handlerNoStorage := NewWalmartHandler(nil, nil, nil, nil, logger)
+	handlerNoStorage.saveLedgerIfAvailable(&walmartprovider.Order{})
+}
+
+func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
+	handler := createTestWalmartHandler(t, nil, nil, nil)
+	baseOrder := &walmartTestOrder{
+		id:   "WM-REF",
+		date: time.Now(),
+	}
+
+	// refundOrderView accessors
+	rich := richTestItem{
+		name:  "Coffee",
+		desc:  "Ground roast",
+		sku:   "SKU-9",
+		cat:   "Grocery",
+		price: 10.00,
+		qty:   2,
+	}
+	view := newRefundOrderView(baseOrder, -12.00, []providers.OrderItem{rich})
+	assert.Equal(t, "WM-REF#refund", view.GetID())
+	assert.Equal(t, -12.00, view.GetTotal())
+	assert.Equal(t, 12.00, view.GetSubtotal())
+	assert.Equal(t, 0.0, view.GetTax())
+	assert.Equal(t, 0.0, view.GetTip())
+	assert.Equal(t, 0.0, view.GetFees())
+	require.Len(t, view.GetItems(), 1)
+
+	item := view.GetItems()[0]
+	assert.Equal(t, "Coffee", item.GetName())
+	assert.InDelta(t, 12.00, item.GetPrice(), 0.001)
+	assert.Equal(t, 2.0, item.GetQuantity())
+	assert.InDelta(t, 6.00, item.GetUnitPrice(), 0.001)
+	assert.Equal(t, "Ground roast", item.GetDescription())
+	assert.Equal(t, "SKU-9", item.GetSKU())
+	assert.Equal(t, "Grocery", item.GetCategory())
+
+	// Fallback item when original items are empty or zero-priced.
+	emptyScaled := scaleRefundItems(nil, 7.50)
+	require.Len(t, emptyScaled, 1)
+	assert.Equal(t, "Walmart refund", emptyScaled[0].GetName())
+	assert.Equal(t, 1.0, emptyScaled[0].GetQuantity())
+	assert.Equal(t, 7.50, emptyScaled[0].GetUnitPrice())
+	assert.Equal(t, "", emptyScaled[0].GetDescription())
+	assert.Equal(t, "", emptyScaled[0].GetSKU())
+	assert.Equal(t, "", emptyScaled[0].GetCategory())
+
+	zeroScaled := scaleRefundItems([]providers.OrderItem{richTestItem{name: "Free", price: 0, qty: 0}}, 4.25)
+	require.Len(t, zeroScaled, 1)
+	assert.Equal(t, "Walmart refund", zeroScaled[0].GetName())
+
+	zeroQtyItem := refundOrderItem{name: "Single", price: 5.00, quantity: 0}
+	assert.Equal(t, 1.0, zeroQtyItem.GetQuantity())
+	assert.Equal(t, 5.00, zeroQtyItem.GetUnitPrice())
+
+	// getRefundCharges pending & error branches
+	assert.Nil(t, handler.getRefundCharges(&walmartTestOrder{id: "P1", refundsErr: errors.New("payment pending")}))
+	assert.Nil(t, handler.getRefundCharges(&walmartTestOrder{id: "P2", refundsErr: errors.New("network error")}))
+
+	// getRefundItems edge cases: count != 1, non-supporting order, error from GetRefundItems
+	assert.Nil(t, handler.getRefundItems(baseOrder, 2))
+	assert.Nil(t, handler.getRefundItems(&refundErrorOrder{
+		walmartTestOrder: *baseOrder,
+		refundItemsErr:   errors.New("items failed"),
+	}, 1))
+
+	// processRefundOnlyOrder skipped when no refund items or no matching transaction
+	res, err := handler.processRefundOnlyOrder(context.Background(), baseOrder, nil, map[string]bool{}, nil, nil, []float64{5.00}, nil, false)
+	require.NoError(t, err)
+	assert.True(t, res.Skipped)
+	assert.Equal(t, "refund item not identified", res.SkipReason)
+
+	res, err = handler.processRefundOnlyOrder(context.Background(), baseOrder, []*monarch.Transaction{}, map[string]bool{}, nil, nil, []float64{5.00}, []providers.OrderItem{rich}, false)
+	require.NoError(t, err)
+	assert.True(t, res.Skipped)
+	assert.Contains(t, res.SkipReason, "no matching refund transaction found")
+}
