@@ -16,6 +16,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -39,8 +40,9 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 		InitTelemetry: func() func() {
 			return func() {}
 		},
-		CaptureError: func(_ error, _, _ string) {},
-		CaptureSync:  func(_ string, _ SyncFlags, _ *sync.Result) {},
+		CaptureError:   func(_ error, _, _ string) {},
+		CaptureSync:    func(_ string, _ SyncFlags, _ telemetry.SyncMeta, _ *sync.Result) {},
+		CaptureCommand: func(_ string, _ telemetry.CommandMeta) {},
 		RunServe: func(_ *config.Config, _ *ServeFlags) error {
 			t.Fatalf("unexpected RunServe call")
 			return nil
@@ -123,6 +125,9 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.CaptureSync != nil {
 		deps.CaptureSync = override.CaptureSync
+	}
+	if override.CaptureCommand != nil {
+		deps.CaptureCommand = override.CaptureCommand
 	}
 	if override.RunServe != nil {
 		deps.RunServe = override.RunServe
@@ -456,7 +461,8 @@ func TestRouter_MultiSync(t *testing.T) {
 					},
 				}, nil
 			},
-			CaptureSync: func(provider string, flags SyncFlags, _ *sync.Result) {
+			CaptureSync: func(provider string, flags SyncFlags, meta telemetry.SyncMeta, _ *sync.Result) {
+				assert.Equal(t, "sync", meta.Invocation)
 				captured = append(captured, provider+":"+flags.Account)
 			},
 		})
@@ -496,7 +502,7 @@ func TestRouter_MultiSync(t *testing.T) {
 			CaptureError: func(_ error, provider, stage string) {
 				capErrProviders = append(capErrProviders, provider+":"+stage)
 			},
-			CaptureSync: func(provider string, _ SyncFlags, _ *sync.Result) {
+			CaptureSync: func(provider string, _ SyncFlags, _ telemetry.SyncMeta, _ *sync.Result) {
 				capSyncProviders = append(capSyncProviders, provider)
 			},
 		})
@@ -669,7 +675,8 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 					gotFlags = flags
 					return &sync.Result{ProcessedCount: 3}, nil
 				},
-				CaptureSync: func(p string, _ SyncFlags, _ *sync.Result) {
+				CaptureSync: func(p string, _ SyncFlags, meta telemetry.SyncMeta, _ *sync.Result) {
+					assert.Equal(t, "single", meta.Invocation)
 					capProvider = p
 				},
 			})
@@ -1148,5 +1155,338 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 		assert.Equal(t, 1, code)
 		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
+	})
+}
+
+func TestRouter_UpgradedTelemetry(t *testing.T) {
+	t.Run("serve emits CaptureCommand before RunServe blocks", func(t *testing.T) {
+		var order []string
+		flushed := false
+		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				order = append(order, "init")
+				return func() { flushed = true }
+			},
+			CaptureCommand: func(cmd string, _ telemetry.CommandMeta) {
+				order = append(order, "cmd:"+cmd)
+			},
+			RunServe: func(_ *config.Config, _ *ServeFlags) error {
+				order = append(order, "serve")
+				return nil
+			},
+		})
+
+		code, _, stderr := runTestCLI(t, r, []string{"serve"}, "")
+		assert.Equal(t, 0, code)
+		assert.Empty(t, stderr)
+		assert.True(t, flushed)
+		assert.Equal(t, []string{"init", "cmd:serve", "serve"}, order)
+	})
+
+	t.Run("doctor online emits CaptureCommand and offline skips telemetry", func(t *testing.T) {
+		initCount := 0
+		flushCount := 0
+		var gotCmd string
+		var gotMeta telemetry.CommandMeta
+
+		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				initCount++
+				return func() { flushCount++ }
+			},
+			CaptureCommand: func(cmd string, meta telemetry.CommandMeta) {
+				gotCmd = cmd
+				gotMeta = meta
+			},
+			RunDoctor: func(_ context.Context, _ *config.Config, _ DoctorFlags, _ *slog.Logger, _ io.Writer) (doctor.Report, error) {
+				return doctor.Report{
+					Summary: doctor.Summary{OK: 3, Warn: 1, Failed: 0, Skipped: 2},
+				}, nil
+			},
+		})
+
+		// Offline must not initialize or send telemetry.
+		code, _, _ := runTestCLI(t, r, []string{"doctor", "-offline"}, "")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, 0, initCount)
+		assert.Empty(t, gotCmd)
+
+		// Online initializes, emits, and flushes.
+		code, _, _ = runTestCLI(t, r, []string{"doctor", "-json"}, "")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, 1, initCount)
+		assert.Equal(t, 1, flushCount)
+		assert.Equal(t, "doctor", gotCmd)
+		assert.Equal(t, "true", gotMeta.Tags["json"])
+		assert.Equal(t, 3, gotMeta.Extras["ok"])
+		assert.Equal(t, 1, gotMeta.Extras["warn"])
+		assert.Equal(t, 0, gotMeta.Extras["failed"])
+		assert.Equal(t, 2, gotMeta.Extras["skipped"])
+	})
+
+	t.Run("doctor online error emits CaptureError and offline error skips telemetry", func(t *testing.T) {
+		initCount := 0
+		var capProvider, capStage string
+		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				initCount++
+				return func() {}
+			},
+			CaptureError: func(_ error, provider, stage string) {
+				capProvider, capStage = provider, stage
+			},
+			RunDoctor: func(_ context.Context, _ *config.Config, _ DoctorFlags, _ *slog.Logger, _ io.Writer) (doctor.Report, error) {
+				return doctor.Report{}, errors.New("doctor boom")
+			},
+		})
+
+		code, _, _ := runTestCLI(t, r, []string{"doctor", "-offline"}, "")
+		assert.Equal(t, 1, code)
+		assert.Equal(t, 0, initCount)
+		assert.Empty(t, capProvider)
+
+		code, _, _ = runTestCLI(t, r, []string{"doctor"}, "")
+		assert.Equal(t, 1, code)
+		assert.Equal(t, 1, initCount)
+		assert.Equal(t, "doctor", capProvider)
+		assert.Equal(t, "doctor", capStage)
+	})
+
+	t.Run("learn emits CaptureCommand with safe tags and skips invalid/help", func(t *testing.T) {
+		initCount := 0
+		flushCount := 0
+		var gotCmd string
+		var gotMeta telemetry.CommandMeta
+		var capProvider string
+		runCalls := 0
+
+		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				initCount++
+				return func() { flushCount++ }
+			},
+			CaptureCommand: func(cmd string, meta telemetry.CommandMeta) {
+				gotCmd = cmd
+				gotMeta = meta
+			},
+			CaptureError: func(_ error, provider, _ string) {
+				capProvider = provider
+			},
+			RunLearn: func(_ context.Context, _ *config.Config, _ *slog.Logger, args []string, in io.Reader, out io.Writer) error {
+				runCalls++
+				return RunLearnCommand(context.Background(), LearnDeps{
+					Service:    &fakeLearnService{plan: samplePlan()},
+					IsTerminal: func(io.Reader) bool { return false },
+				}, args, in, out)
+			},
+		})
+
+		// -h exits 0 cleanly and invalid flags exit 1; neither invokes RunLearn nor telemetry.
+		code, _, stderr := runTestCLI(t, r, []string{"learn", "-h"}, "")
+		assert.Equal(t, 0, code)
+		assert.Contains(t, stderr, "-days")
+		code, _, _ = runTestCLI(t, r, []string{"learn", "-bogus"}, "")
+		assert.Equal(t, 1, code)
+		// Non-TTY without -yes/-dry-run invokes RunLearn (to report non-TTY error) without initializing telemetry.
+		code, _, _ = runTestCLI(t, r, []string{"learn"}, "")
+		assert.Equal(t, 1, code)
+		assert.Equal(t, 1, runCalls)
+		assert.Equal(t, 0, initCount)
+		assert.Empty(t, capProvider)
+
+		// Valid flags initialize telemetry and capture safe tags (unknown provider omitted).
+		code, _, _ = runTestCLI(t, r, []string{"learn", "-dry-run", "-yes", "-include-multi-item", "-provider", "walmart"}, "")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, 1, initCount)
+		assert.Equal(t, 1, flushCount)
+		assert.Equal(t, "learn", gotCmd)
+		assert.Equal(t, "true", gotMeta.Tags["dry_run"])
+		assert.Equal(t, "true", gotMeta.Tags["yes"])
+		assert.Equal(t, "true", gotMeta.Tags["include_multi"])
+		assert.Equal(t, "walmart", gotMeta.Tags["provider"])
+
+		// Non-standard provider value is not echoed into tags.
+		gotMeta = telemetry.CommandMeta{}
+		code, _, _ = runTestCLI(t, r, []string{"learn", "-dry-run", "-provider", "secret-custom"}, "")
+		assert.Equal(t, 0, code)
+		assert.NotContains(t, gotMeta.Tags, "provider")
+	})
+
+	t.Run("learn runtime error captures CaptureError", func(t *testing.T) {
+		var capProvider, capStage string
+		r := newTestRouter(t, RouterDeps{
+			CaptureError: func(_ error, provider, stage string) {
+				capProvider, capStage = provider, stage
+			},
+			RunLearn: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+				return errors.New("monarch failed")
+			},
+		})
+		code, _, _ := runTestCLI(t, r, []string{"learn", "-yes"}, "")
+		assert.Equal(t, 1, code)
+		assert.Equal(t, "learn", capProvider)
+		assert.Equal(t, "learn", capStage)
+	})
+
+	t.Run("cache and owners never initialize telemetry", func(t *testing.T) {
+		initCount := 0
+		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				initCount++
+				return func() {}
+			},
+			RunCache: func(_ *config.Config, _ []string, _ io.Writer) error { return nil },
+			RunOwners: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+				return nil
+			},
+		})
+
+		code, _, _ := runTestCLI(t, r, []string{"cache", "list"}, "")
+		assert.Equal(t, 0, code)
+		code, _, _ = runTestCLI(t, r, []string{"owners", "list"}, "")
+		assert.Equal(t, 0, code)
+		assert.Equal(t, 0, initCount)
+	})
+
+	t.Run("sync and single-provider populate SyncMeta feature and backend flags", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_APIKEY", "")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("MONARCH_SYNC_TAG", "")
+
+		cfg := &config.Config{
+			Monarch:   config.MonarchConfig{SyncTag: "itemized"},
+			Anthropic: config.AnthropicConfig{APIKey: "sk-ant-test"},
+			Categorizer: config.CategorizerConfig{
+				Rules: []config.CategorizationRule{{Exact: "milk", Category: "Groceries"}},
+			},
+			Providers: config.ProvidersConfig{
+				Walmart: config.WalmartConfig{Owner: "Erick"},
+			},
+		}
+
+		var gotMeta []telemetry.SyncMeta
+		r := newTestRouter(t, RouterDeps{
+			LoadConfig: func() *config.Config { return cfg },
+			IsTerminal: func(_ io.Reader) bool { return true },
+			RunMultiSync: func(_ context.Context, _ *config.Config, _ MultiSyncFlags, _ *slog.Logger, _ io.Writer) (*sync.MultiRunResult, error) {
+				return &sync.MultiRunResult{
+					Targets: []sync.TargetRunResult{
+						{Target: targets.Target{Provider: "walmart"}, Result: &sync.Result{ProcessedCount: 1}},
+					},
+				}, nil
+			},
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				return &sync.Result{ProcessedCount: 2}, nil
+			},
+			CaptureSync: func(_ string, _ SyncFlags, meta telemetry.SyncMeta, _ *sync.Result) {
+				gotMeta = append(gotMeta, meta)
+			},
+		})
+
+		code, _, _ := runTestCLI(t, r, []string{"sync", "-review-low"}, "")
+		assert.Equal(t, 0, code)
+		code, _, _ = runTestCLI(t, r, []string{"walmart", "-no-cache", "-interactive"}, "")
+		assert.Equal(t, 0, code)
+
+		require.Len(t, gotMeta, 2)
+		assert.Equal(t, telemetry.SyncMeta{
+			Invocation:   "sync",
+			LLMProvider:  "anthropic",
+			Interactive:  true,
+			ReviewLow:    true,
+			CacheEnabled: true,
+			HasRules:     true,
+			HasSyncTag:   true,
+			HasOwner:     true,
+		}, gotMeta[0])
+		assert.Equal(t, telemetry.SyncMeta{
+			Invocation:   "single",
+			LLMProvider:  "anthropic",
+			Interactive:  true,
+			ReviewLow:    false,
+			CacheEnabled: false,
+			HasRules:     true,
+			HasSyncTag:   true,
+			HasOwner:     true,
+		}, gotMeta[1])
+	})
+
+	t.Run("invalid -providers filter on doctor and sync fails fast before telemetry", func(t *testing.T) {
+		initCount := 0
+		capErrCount := 0
+		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				initCount++
+				return func() {}
+			},
+			CaptureError: func(_ error, _, _ string) {
+				capErrCount++
+			},
+		})
+
+		code, _, stderr := runTestCLI(t, r, []string{"doctor", "-providers", "bogus"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error:")
+
+		code, _, stderr = runTestCLI(t, r, []string{"sync", "-providers", "amazon:bad/name"}, "")
+		assert.Equal(t, 1, code)
+		assert.Contains(t, stderr, "Error:")
+
+		assert.Equal(t, 0, initCount)
+		assert.Equal(t, 0, capErrCount)
+	})
+}
+
+func TestBuildSyncTelemetryMeta(t *testing.T) {
+	t.Run("nil config falls back cleanly", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_APIKEY", "")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("MONARCH_SYNC_TAG", "")
+
+		meta := buildSyncTelemetryMeta(nil, "single", "walmart", "", SyncFlags{})
+		assert.Equal(t, telemetry.SyncMeta{
+			Invocation:   "single",
+			LLMProvider:  "unknown",
+			CacheEnabled: true,
+		}, meta)
+	})
+
+	t.Run("env fallbacks, disabled cache, and amazon/target owner resolution", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "sk-openai-test")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("MONARCH_SYNC_TAG", "itemized")
+
+		disabled := false
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{CacheEnabled: &disabled},
+			Providers: config.ProvidersConfig{
+				Amazon: config.AmazonConfig{
+					AccountOwners: map[string]string{"default": "Erick", "wife": "Jane"},
+				},
+				Target: config.TargetConfig{
+					AccountOwners: map[string]string{"default": "Shared"},
+				},
+			},
+		}
+
+		amzDefault := buildSyncTelemetryMeta(cfg, "single", "amazon", "", SyncFlags{})
+		assert.Equal(t, "openai", amzDefault.LLMProvider)
+		assert.False(t, amzDefault.CacheEnabled)
+		assert.True(t, amzDefault.HasSyncTag)
+		assert.True(t, amzDefault.HasOwner)
+
+		amzOther := buildSyncTelemetryMeta(cfg, "sync", "amazon", "other", SyncFlags{})
+		assert.False(t, amzOther.HasOwner)
+
+		tgtDefault := buildSyncTelemetryMeta(cfg, "single", "target", "", SyncFlags{})
+		assert.True(t, tgtDefault.HasOwner)
+
+		tgtNamed := buildSyncTelemetryMeta(cfg, "sync", "target", "wife", SyncFlags{})
+		assert.False(t, tgtNamed.HasOwner)
 	})
 }

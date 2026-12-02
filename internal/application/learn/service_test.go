@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	domain "github.com/eshaffer321/itemize/internal/domain/learn"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -519,4 +520,15 @@ func TestPaginateTransactions(t *testing.T) {
 		return nil, errors.New("boom")
 	})
 	assert.ErrorContains(t, err, "boom")
+}
+
+func TestPlan_QueryTransactionsMonarchAuthWrapped(t *testing.T) {
+	f, repo := newFake(), storage.NewMockRepository()
+	saveRec(t, repo, "o1", "t1", "groc", 24*time.Hour, "Dog Food")
+	f.batchErr = errors.New("not authenticated")
+
+	_, err := newSvc(f, repo).Plan(context.Background(), Options{Days: 30})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, clients.ErrMonarchAuth)
+	assert.True(t, clients.IsMonarchAuthError(err))
 }

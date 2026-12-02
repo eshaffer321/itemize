@@ -46,25 +46,49 @@ func HasVerboseFlag(args []string) bool {
 	return false
 }
 
+// LearnFlags holds parsed CLI flags for `itemize learn`.
+type LearnFlags struct {
+	Days             int
+	DryRun           bool
+	Provider         string
+	Yes              bool
+	IncludeMultiItem bool
+	Verbose          bool
+}
+
+// ParseLearnFlags parses and validates CLI flags for `itemize learn`.
+func ParseLearnFlags(args []string, errOut io.Writer) (LearnFlags, error) {
+	var flags LearnFlags
+	fs := flag.NewFlagSet("learn", flag.ContinueOnError)
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	fs.SetOutput(errOut)
+	fs.IntVar(&flags.Days, "days", 30, "Look back this many days of processed orders")
+	fs.BoolVar(&flags.DryRun, "dry-run", false, "Show what would be learned without saving")
+	fs.StringVar(&flags.Provider, "provider", "", "Only consider one provider (walmart, costco, amazon, target)")
+	fs.BoolVar(&flags.Yes, "yes", false, "Apply without the confirmation prompt")
+	fs.BoolVar(&flags.IncludeMultiItem, "include-multi-item", false, "Also learn from whole-order recategorizations of multi-item orders")
+	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose debug logging")
+	if err := fs.Parse(args); err != nil {
+		return LearnFlags{}, fmt.Errorf("learn: %w", err)
+	}
+	if fs.NArg() > 0 {
+		return LearnFlags{}, fmt.Errorf("learn: unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if flags.Days <= 0 {
+		return LearnFlags{}, fmt.Errorf("learn: -days must be positive")
+	}
+	flags.Provider = strings.TrimSpace(flags.Provider)
+	return flags, nil
+}
+
 // RunLearnCommand executes `itemize learn`: it finds categories corrected in
 // Monarch since itemize wrote them and saves them to the categorizer cache.
 func RunLearnCommand(ctx context.Context, deps LearnDeps, args []string, in io.Reader, out io.Writer) error {
-	fs := flag.NewFlagSet("learn", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	days := fs.Int("days", 30, "Look back this many days of processed orders")
-	dryRun := fs.Bool("dry-run", false, "Show what would be learned without saving")
-	provider := fs.String("provider", "", "Only consider one provider (walmart, costco, amazon, target)")
-	yes := fs.Bool("yes", false, "Apply without the confirmation prompt")
-	includeMulti := fs.Bool("include-multi-item", false, "Also learn from whole-order recategorizations of multi-item orders")
-	_ = fs.Bool("verbose", false, "Verbose debug logging")
-	if err := fs.Parse(args); err != nil {
-		return fmt.Errorf("learn: %w", err)
-	}
-	if fs.NArg() > 0 {
-		return fmt.Errorf("learn: unexpected arguments: %s", strings.Join(fs.Args(), " "))
-	}
-	if *days <= 0 {
-		return fmt.Errorf("learn: -days must be positive")
+	flags, err := ParseLearnFlags(args, nil)
+	if err != nil {
+		return err
 	}
 	logger := deps.Logger
 	if logger == nil {
@@ -76,12 +100,12 @@ func RunLearnCommand(ctx context.Context, deps LearnDeps, args []string, in io.R
 	}
 
 	// Fail fast, before any network call, if we could not confirm.
-	if !*dryRun && !*yes && !isTerm(in) {
+	if !flags.DryRun && !flags.Yes && !isTerm(in) {
 		return errors.New("learn: stdin is not a terminal; pass -yes to apply without confirmation or -dry-run to preview")
 	}
 
-	logger.Info("Scanning for manual category corrections", "days", *days, "provider", *provider)
-	plan, err := deps.Service.Plan(ctx, learnsvc.Options{Days: *days, Provider: strings.TrimSpace(*provider), IncludeMultiItem: *includeMulti})
+	logger.Info("Scanning for manual category corrections", "days", flags.Days, "provider", flags.Provider)
+	plan, err := deps.Service.Plan(ctx, learnsvc.Options{Days: flags.Days, Provider: flags.Provider, IncludeMultiItem: flags.IncludeMultiItem})
 	if err != nil {
 		return fmt.Errorf("learn: %w", err)
 	}
@@ -93,12 +117,12 @@ func RunLearnCommand(ctx context.Context, deps LearnDeps, args []string, in io.R
 	if len(plan.Proposals) == 0 {
 		return nil
 	}
-	if *dryRun {
+	if flags.DryRun {
 		_, _ = fmt.Fprintf(out, "\nDry run: %d categorization(s) would be learned; nothing saved.\n", len(plan.Proposals))
 		return nil
 	}
 
-	if !*yes {
+	if !flags.Yes {
 		ok, err := confirmLearn(in, out, len(plan.Proposals))
 		if err != nil {
 			return err

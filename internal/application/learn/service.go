@@ -116,7 +116,7 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 
 	batchByID, err := s.loadBatchTransactions(ctx, records)
 	if err != nil {
-		return nil, fmt.Errorf("query transactions: %w", err)
+		return nil, clients.WrapMonarchError("query transactions", err)
 	}
 
 	results, err := s.detectAll(ctx, records, batchByID, cats, domain.Options{IncludeMultiItem: opts.IncludeMultiItem})

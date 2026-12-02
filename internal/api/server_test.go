@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,5 +196,94 @@ func TestServer_CORS(t *testing.T) {
 		server.Router().ServeHTTP(rec, req)
 
 		assert.Equal(t, http.StatusNoContent, rec.Code)
+	})
+}
+
+func TestServer_OnFirstAPIRequest(t *testing.T) {
+	newServerWithHook := func(t *testing.T, cb func(string)) *api.Server {
+		t.Helper()
+		repo := storage.NewMockRepository()
+		logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
+		cfg := api.DefaultConfig()
+		cfg.OnFirstAPIRequest = cb
+		return api.NewServer(cfg, repo, nil, nil, logger)
+	}
+
+	t.Run("ignores /health and OPTIONS, fires once for /api/*", func(t *testing.T) {
+		var groups []string
+		server := newServerWithHook(t, func(group string) {
+			groups = append(groups, group)
+		})
+
+		// /health does not trigger.
+		rec := httptest.NewRecorder()
+		server.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Empty(t, groups)
+
+		// OPTIONS preflight does not trigger.
+		reqOpt := httptest.NewRequest(http.MethodOptions, "/api/orders", nil)
+		reqOpt.Header.Set("Origin", "http://localhost:3000")
+		recOpt := httptest.NewRecorder()
+		server.Router().ServeHTTP(recOpt, reqOpt)
+		assert.Empty(t, groups)
+
+		// First real /api/* request fires once with safe route group (no IDs/queries).
+		rec1 := httptest.NewRecorder()
+		server.Router().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-123", nil))
+		assert.Equal(t, []string{"orders"}, groups)
+
+		// Second /api/* request does not fire again.
+		rec2 := httptest.NewRecorder()
+		server.Router().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/items/search?q=milk", nil))
+		assert.Equal(t, []string{"orders"}, groups)
+	})
+
+	t.Run("maps all allowlisted and unknown route groups safely", func(t *testing.T) {
+		for _, tc := range []struct {
+			path string
+			want string
+		}{
+			{path: "/api", want: "other"},
+			{path: "/api/", want: "other"},
+			{path: "/api/orders/", want: "orders"},
+			{path: "/api/orders/123/ledger", want: "orders"},
+			{path: "/api/items/search?q=secret-item", want: "items"},
+			{path: "/api/runs", want: "runs"},
+			{path: "/api/stats", want: "stats"},
+			{path: "/api/ledgers", want: "ledgers"},
+			{path: "/api/sync", want: "sync"},
+			{path: "/api/transactions", want: "transactions"},
+			{path: "/api/unknown/123", want: "other"},
+		} {
+			var got string
+			server := newServerWithHook(t, func(group string) {
+				got = group
+			})
+			rec := httptest.NewRecorder()
+			server.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			assert.Equal(t, tc.want, got, "path %s", tc.path)
+		}
+	})
+
+	t.Run("fires exactly once under concurrent requests", func(t *testing.T) {
+		var calls atomic.Int32
+		server := newServerWithHook(t, func(group string) {
+			assert.Equal(t, "orders", group)
+			calls.Add(1)
+		})
+
+		const workers = 16
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for range workers {
+			go func() {
+				defer wg.Done()
+				rec := httptest.NewRecorder()
+				server.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/orders", nil))
+			}()
+		}
+		wg.Wait()
+		assert.Equal(t, int32(1), calls.Load())
 	})
 }
