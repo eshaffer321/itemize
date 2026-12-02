@@ -69,3 +69,22 @@ release:
   github:
     owner: eshaffer321
     name: itemize
+
+homebrew_casks:
+  - name: itemize
+    binaries:
+      - itemize
+    homepage: "https://github.com/eshaffer321/itemize"
+    description: "CLI that syncs Walmart, Costco, Amazon, and Target receipts to Monarch and splits transactions"
+    repository:
+      owner: eshaffer321
+      name: homebrew-tap
+      branch: main
+      token: '{{ index .Env "HOMEBREW_TAP_TOKEN" }}'
+    skip_upload: '{{ if index .Env "HOMEBREW_TAP_TOKEN" }}auto{{ else }}true{{ end }}'
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/itemize"]
+          end

@@ -46,7 +46,13 @@ All four providers also support assigning Monarch household transaction owners p
 
 ## Install
 
-### Prebuilt binaries (macOS and Linux)
+### Homebrew (macOS and Linux)
+
+```bash
+brew install eshaffer321/tap/itemize
+```
+
+### Prebuilt binaries
 
 Download the latest `darwin` or `linux` (`amd64` / `arm64`) archive from [GitHub Releases](https://github.com/eshaffer321/itemize/releases), extract the `itemize` binary onto your `PATH`, and verify with `itemize version`. No Go toolchain is required.
 
