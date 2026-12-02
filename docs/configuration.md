@@ -1,0 +1,269 @@
+# Configuration & CLI Reference
+
+[Back to README](../README.md) · [Retailer Setup](providers.md) · [Categorization Feedback](categorization-feedback.md) · [Troubleshooting](troubleshooting.md)
+
+**Jump to:** [Precedence & working directory](#precedence-and-working-directory) · [`config.yaml` reference](#configyaml-reference) · [Categorization rules & LLM backends](#categorization-rules-and-llm-backends) · [CLI reference](#cli-reference) · [Environment variables](#environment-variables) · [Transaction owners](#transaction-owners) · [API server](#api-server) · [Telemetry](#telemetry)
+
+---
+
+## Precedence and working directory
+
+`itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`):
+
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `ANTHROPIC_MODEL`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, and `MONARCH_REVIEW_LOW_CONFIDENCE` still override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `CATEGORIZER_PROVIDER`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
+2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
+3. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
+
+> [!IMPORTANT]
+> - **Keep `storage.database_path` set in `config.yaml`:** Always include `storage.database_path: "monarch_sync.db"` (or an absolute path) when creating a `config.yaml` file; omitting it leaves the path empty.
+> - **Cron jobs and working directories:** Both `./config.yaml` and the default `./monarch_sync.db` resolve relative to `$PWD`. When scheduling `itemize` from `cron` or `launchd`, either `cd` into your `itemize` directory first or set an absolute `MONARCH_DB_PATH` (or `storage.database_path`) so every run shares the same deduplication database.
+
+---
+
+## `config.yaml` reference
+
+`config.yaml` is optional. Create one when you want deterministic categorization rules, prompt hints, excluded Monarch categories, custom per-provider lookback windows, or a `sync_tag`:
+
+```yaml
+providers:
+  walmart:
+    enabled: true
+    rate_limit: 2s
+    lookback_days: 14
+    max_orders: 0               # 0 = all orders in window
+    debug: false
+
+  costco:
+    enabled: true
+    rate_limit: 2s
+    lookback_days: 14
+    max_orders: 0
+    debug: false
+    # Only set email/warehouse_number after ~/.costco/tokens.json exists (see docs/providers.md#costco):
+    # email: "${COSTCO_EMAIL}"
+    # warehouse_number: "${COSTCO_WAREHOUSE}"
+
+  amazon:
+    enabled: true
+    rate_limit: 1s
+    lookback_days: 14
+    max_orders: 0
+    debug: false
+    account_name: "${AMAZON_ACCOUNT_NAME}"
+    cookie_file: "${AMAZON_COOKIE_FILE}"
+    # Optional explicit account list for `itemize sync` and `itemize doctor`
+    # (defaults to auto-discovering saved accounts under ~/.amazon-go):
+    # accounts:
+    #   - default
+    #   - wife
+
+  target:
+    enabled: true
+    rate_limit: 3s
+    lookback_days: 14
+    max_orders: 0
+    debug: false
+    account_name: "${TARGET_ACCOUNT_NAME}"
+    # Optional explicit account list (defaults to ~/.itemize/target/session-*.json):
+    # accounts:
+    #   - default
+
+monarch:
+  cookie: "${MONARCH_COOKIE}"
+  sync_tag: "${MONARCH_SYNC_TAG}"       # optional tag applied to synced transactions (e.g. "itemized")
+  sync_tag_color: "#4A90D9"             # hex color used if sync_tag is created in Monarch
+  review_low_confidence: true           # set NeedsReview=true when any LLM item has confidence < 0.75
+
+openai:
+  api_key: "${OPENAI_API_KEY}"
+  model: "gpt-6-luna"
+
+anthropic:
+  api_key: "${ANTHROPIC_API_KEY}"
+  model: "claude-haiku-4-5"
+
+categorizer:
+  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "anthropic" | "" (auto-detect)
+  cache_enabled: true                   # persist item -> category mappings in SQLite
+  exclude_categories:
+    - "[TEMP] Amazon"
+  prompt_hints:
+    - "Put protein powder and supplements in Health & Wellness, not Groceries."
+  rules:
+    - contains: "dog food"
+      category: "Pets"
+    - exact: "KS BATH TISSUE"
+      provider: "costco"                # optional retailer filter: walmart | costco | amazon | target
+      category: "Household"
+    - regex: "(?i)cat litter"
+      category: "Pets"
+
+storage:
+  database_path: "monarch_sync.db"
+
+observability:
+  logging:
+    level: "info"                       # debug | info | warn | error
+    format: "text"                      # text | json
+    file_path: ""                       # optional log file path (writes to both stdout and file)
+```
+
+---
+
+## Categorization rules and LLM backends
+
+### Evaluation order
+
+For each line item on an order, `itemize` resolves a Monarch category in this order:
+
+1. **Deterministic `categorizer.rules`:** Evaluated in order before the cache or LLM. Each rule sets one matcher (`exact`, `contains`, or `regex`, matched against item names; `exact` and `contains` are case-insensitive), an optional `provider` filter, and the exact Monarch `category` name. Run `itemize doctor` to validate regex syntax and verify every referenced category exists in your Monarch account.
+2. **SQLite item cache (`monarch_sync.db`):** Reuses previously resolved item-to-category mappings (`user > learned > llm` precedence). Pass `-no-cache` to bypass for a single run, or set `categorizer.cache_enabled: false`. See [Categorization Feedback](categorization-feedback.md).
+3. **LLM backend (OpenAI or Anthropic Claude):** Called only for items not covered by rules or cache. Categories listed in `categorizer.exclude_categories` (plus income, transfer, and disabled Monarch categories) are excluded from the prompt.
+
+### LLM backend selection
+
+- Only `OPENAI_API_KEY` (or `OPENAI_APIKEY`) set -> uses OpenAI (default model `gpt-6-luna`).
+- Only `ANTHROPIC_API_KEY` (or `CLAUDE_API_KEY`) set -> uses Anthropic Claude (default model `claude-haiku-4-5`).
+- Both keys set -> defaults to OpenAI unless `CATEGORIZER_PROVIDER=anthropic` (or `categorizer.provider: "anthropic"`) is set.
+- Override models per run with `OPENAI_MODEL` or `ANTHROPIC_MODEL`.
+
+---
+
+## CLI reference
+
+### Subcommands
+
+| Command | Description |
+| :--- | :--- |
+| `itemize sync [flags]` | Sync all enabled and configured providers and discovered accounts |
+| `itemize <walmart\|costco\|amazon\|target> [flags]` | Sync a single retailer (`amazon <acct>` is shorthand for `amazon -account <acct>`) |
+| `itemize doctor [flags]` | Validate SQLite, `MONARCH_COOKIE`, LLM key, rules, and retailer sessions |
+| `itemize amazon setup -account <name>` | Create `~/.itemize/amazon/<name>`, open Chromium for sign-in, and save cookies |
+| `itemize amazon returns -account <name>` | Print Amazon's return/refund ledger as JSON (does not write to Monarch) |
+| `itemize target set-session -account <name>` | Save a `target.com` session from a DevTools `Copy as cURL` piped on `stdin` |
+| `itemize target refresh -account <name>` | Force-renew a saved Target login now (syncs renew automatically) |
+| `itemize target orders -account <name> [-days N \| -order-id ID]` | Print Target orders as JSON without touching Monarch |
+| `itemize cache list [-limit N] [filter]` | List cached item-to-category mappings (default limit `200`) |
+| `itemize cache delete <pattern>` | Delete cached mappings matching `<pattern>` |
+| `itemize cache clear` | Clear all cached item-to-category mappings |
+| `itemize learn [flags]` | Import manual category corrections from Monarch into the local cache |
+| `itemize owners [list\|set\|clear]` | List or assign Monarch household transaction owners per provider/account |
+| `itemize serve [-port 8080] [-verbose]` | Run the local HTTP sync API server |
+| `itemize version` (or `-version`, `--version`) | Print build version, commit, and timestamp (populated on release binaries) |
+
+### Sync flags
+
+| Flag | Default | Applies to | Description |
+| :--- | :--- | :--- | :--- |
+| `-dry-run` | `false` | `sync`, single provider | Run categorization and matching without modifying Monarch or recording processed orders |
+| `-days int` | `14` | `sync`, single provider | Lookback window in days (`itemize sync` uses each provider's `lookback_days` unless `-days` is passed) |
+| `-max int` | `0` | `sync`, single provider | Maximum orders to process (`0` = no limit) |
+| `-force` | `false` | `sync`, single provider | Reprocess orders already recorded in `monarch_sync.db` |
+| `-no-cache` | `false` | `sync`, single provider | Skip reading the persistent item categorization cache for this run |
+| `-interactive` | `false` | `sync`, single provider | Prompt (`[a]pprove / [e]dit / [s]kip / [q]uit`) before writing each order |
+| `-review-low` | `false` | `sync`, single provider | Prompt interactively only when an order has an LLM item below `0.75` confidence |
+| `-verbose` | `false` | `sync`, single provider, `serve` | Enable debug-level logs and print skipped already-processed orders |
+| `-providers list` | all | `sync`, `doctor` | Comma-separated filter (e.g. `costco,amazon:wife`; `doctor` also accepts `monarch`) |
+| `-exclude list` | none | `sync`, `doctor` | Comma-separated targets to skip (e.g. `walmart,amazon:old`) |
+| `-fail-fast` | `false` | `sync` | Abort multi-target `itemize sync` on the first target failure |
+| `-order-id string` | `""` | `amazon`, `target`, `costco` | Process a single order ID (`costco` supports warehouse receipt barcodes only; not supported on `walmart`) |
+| `-account string` | `""` | `amazon`, `target` | Select named account (`target` defaults to `default`) |
+| `-cookie-file string` | `""` | `amazon` | Use an explicit `amazon-go` cookie file path |
+| `-list-accounts` | `false` | `amazon` | List saved Amazon cookie accounts and exit |
+
+### `doctor` flags
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `-offline` | `false` | Skip network calls; check config, SQLite, rule syntax, and local credential files/TTLs |
+| `-json` | `false` | Emit structured JSON report on `stdout` |
+| `-timeout dur` | `15s` | Per-check network timeout |
+| `-providers list` | all | Check only listed targets (e.g. `monarch,target:default`) |
+| `-exclude list` | none | Skip listed targets |
+
+---
+
+## Environment variables
+
+| Variable | Description |
+| :--- | :--- |
+| `MONARCH_COOKIE` | Required Monarch session cookie (`sessionid=...; csrftoken=...`) copied from `app.monarch.com` |
+| `OPENAI_API_KEY` (`OPENAI_APIKEY`) | OpenAI API key |
+| `OPENAI_MODEL` | OpenAI model override (default `gpt-6-luna`; overrides `config.yaml`) |
+| `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`) | Anthropic Claude API key |
+| `ANTHROPIC_MODEL` | Anthropic model override (default `claude-haiku-4-5`; overrides `config.yaml`) |
+| `CATEGORIZER_PROVIDER` | Force `openai` or `anthropic` when both API keys are present |
+| `MONARCH_DB_PATH` | SQLite database path when `config.yaml` is not used (default `monarch_sync.db`) |
+| `MONARCH_SYNC_TAG` | Optional Monarch tag applied to synced transactions (overrides `config.yaml`) |
+| `MONARCH_SYNC_TAG_COLOR` | Hex color when creating `MONARCH_SYNC_TAG` (default `#4A90D9`; overrides `config.yaml`) |
+| `MONARCH_REVIEW_LOW_CONFIDENCE` | `true`/`false` to toggle `NeedsReview` on `<0.75` confidence items (default `true`; overrides `config.yaml`) |
+| `WALMART_LOOKBACK_DAYS`, `WALMART_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
+| `COSTCO_LOOKBACK_DAYS`, `COSTCO_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
+| `AMAZON_LOOKBACK_DAYS`, `AMAZON_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
+| `TARGET_LOOKBACK_DAYS`, `TARGET_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
+| `AMAZON_ACCOUNT_NAME` | Default Amazon account name when `-account` is omitted |
+| `AMAZON_COOKIE_FILE` | Explicit `amazon-go` cookie file path |
+| `TARGET_ACCOUNT_NAME` | Default Target account name when `-account` is omitted (default `default`) |
+| `ITEMIZE_TARGET_DIR` | Directory for Target session files (default `~/.itemize/target`) |
+| `ITEMIZE_TARGET_DUMP_DIR` | Write raw Target API responses to this directory for debugging |
+| `ITEMIZE_OWNERS_FILE` | Override path for household owner mappings (default `~/.itemize/owners.yaml`) |
+| `LOG_LEVEL` | `debug`, `info`, `warn`, or `error` (overrides `config.yaml`) |
+| `LOG_FORMAT` | `text` or `json` (overrides `config.yaml`) |
+| `NO_COLOR` | Set to any non-empty value to disable ANSI colors in CLI output |
+| `ITEMIZE_NO_TELEMETRY` | Set to `1` (or any non-empty value) to disable anonymous telemetry |
+| `DO_NOT_TRACK` | Set to `1` to disable anonymous telemetry |
+
+---
+
+## Transaction owners
+
+In multi-person Monarch households, `itemize owners` maps retailer accounts (`costco`, `walmart`, `amazon:<account>`, `target:<account>`, or provider-level fallbacks `amazon` / `target`) to Monarch household members or `Shared`. Only `MONARCH_COOKIE` is required (no LLM key).
+
+```bash
+itemize owners                             # list discovered targets and current owner mappings
+itemize owners set                         # interactive menu using live Monarch household members
+itemize owners set amazon:wife "Jane"      # assign a specific account directly
+itemize owners set costco Shared           # mark Costco transactions as Shared
+itemize owners clear amazon:wife           # remove a saved mapping
+```
+
+Mappings are persisted to `~/.itemize/owners.yaml` (override with `-file <path>` or `ITEMIZE_OWNERS_FILE`).
+
+---
+
+## API server
+
+`itemize serve` exposes the sync service and history store over local HTTP:
+
+```bash
+itemize serve -port 8080
+```
+
+> [!WARNING]
+> `itemize serve` listens on `:8080` across local network interfaces without authentication middleware (CORS is restricted to `localhost:3000` and `localhost:5173`). Run it only on trusted machines or behind a local firewall.
+
+---
+
+## Telemetry
+
+`itemize` sends anonymous operational telemetry via Sentry so crashes and broken retailer integrations surface quickly. Identity fields, IP capture (`SendDefaultPII: false`), request bodies, breadcrumbs, and token/cookie substrings in error strings are scrubbed before transmission.
+
+**Sent:**
+- Provider name (`walmart`, `costco`, `amazon`, `target`) and failure stage
+- Sync option flags: `dry_run`, `lookback_days`, `max_orders`, `force`
+- Outcome counts: `processed`, `skipped`, `errors`
+- Redacted error type and message when a sync fails
+- OS and Go runtime version (added by the Sentry Go SDK)
+
+**Never sent:**
+- `MONARCH_COOKIE`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or retailer tokens/cookies
+- Retailer emails, passwords, account names, or file paths
+- Order IDs, transaction IDs, item names, categories, or dollar amounts
+
+**Opt out:**
+
+```bash
+export ITEMIZE_NO_TELEMETRY=1
+# or
+export DO_NOT_TRACK=1
+```
