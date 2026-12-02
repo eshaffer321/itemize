@@ -127,6 +127,9 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 - Both keys set -> defaults to OpenAI unless `CATEGORIZER_PROVIDER=anthropic` (or `categorizer.provider: "anthropic"`) is set.
 - Override models per run with `OPENAI_MODEL` or `ANTHROPIC_MODEL`.
 
+> [!NOTE]
+> `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing and are separate from consumer ChatGPT Plus or Claude Pro web subscriptions. Because `itemize` evaluates rules and `monarch_sync.db` cache hits before calling the LLM and defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), typical household syncing costs only a few cents per month.
+
 ---
 
 ## CLI reference
