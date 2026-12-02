@@ -18,9 +18,21 @@ type job struct {
 }
 
 type step struct {
-	Name string `yaml:"name"`
-	If   string `yaml:"if"`
-	Uses string `yaml:"uses"`
+	Name string            `yaml:"name"`
+	If   string            `yaml:"if"`
+	Uses string            `yaml:"uses"`
+	Env  map[string]string `yaml:"env"`
+}
+
+type goreleaserConfig struct {
+	HomebrewCasks []struct {
+		Name       string `yaml:"name"`
+		Repository struct {
+			Owner string `yaml:"owner"`
+			Name  string `yaml:"name"`
+			Token string `yaml:"token"`
+		} `yaml:"repository"`
+	} `yaml:"homebrew_casks"`
 }
 
 func TestCodecovUploadSkippedForDependabotPRs(t *testing.T) {
@@ -56,6 +68,58 @@ func TestCodecovUploadSkippedForDependabotPRs(t *testing.T) {
 	if !strings.Contains(codecovStep.If, "github.event_name != 'pull_request'") ||
 		!strings.Contains(codecovStep.If, "dependabot[bot]") {
 		t.Fatalf("Codecov upload should be skipped for Dependabot PRs, got if: %q", codecovStep.If)
+	}
+}
+
+func TestHomebrewTapConfiguredInGoReleaserAndReleaseWorkflow(t *testing.T) {
+	root := repoRoot(t)
+
+	goreleaserBytes, err := os.ReadFile(filepath.Join(root, ".goreleaser.yaml"))
+	if err != nil {
+		t.Fatalf("read .goreleaser.yaml: %v", err)
+	}
+	var gr goreleaserConfig
+	if err := yaml.Unmarshal(goreleaserBytes, &gr); err != nil {
+		t.Fatalf("parse .goreleaser.yaml: %v", err)
+	}
+	if len(gr.HomebrewCasks) == 0 {
+		t.Fatal(".goreleaser.yaml is missing homebrew_casks configuration")
+	}
+	cask := gr.HomebrewCasks[0]
+	if cask.Name != "itemize" {
+		t.Fatalf("homebrew_casks[0].name = %q, want itemize", cask.Name)
+	}
+	if cask.Repository.Owner != "eshaffer321" || cask.Repository.Name != "homebrew-tap" {
+		t.Fatalf("homebrew_casks repository = %s/%s, want eshaffer321/homebrew-tap", cask.Repository.Owner, cask.Repository.Name)
+	}
+	if !strings.Contains(cask.Repository.Token, "HOMEBREW_TAP_TOKEN") {
+		t.Fatalf("homebrew_casks repository token = %q, want HOMEBREW_TAP_TOKEN reference", cask.Repository.Token)
+	}
+
+	releaseBytes, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release workflow: %v", err)
+	}
+	var rel workflow
+	if err := yaml.Unmarshal(releaseBytes, &rel); err != nil {
+		t.Fatalf("parse release workflow: %v", err)
+	}
+	grJob, ok := rel.Jobs["goreleaser"]
+	if !ok {
+		t.Fatal("release workflow is missing the goreleaser job")
+	}
+	var grStep *step
+	for i := range grJob.Steps {
+		if strings.Contains(grJob.Steps[i].Uses, "goreleaser/goreleaser-action") {
+			grStep = &grJob.Steps[i]
+			break
+		}
+	}
+	if grStep == nil {
+		t.Fatal("goreleaser job is missing goreleaser-action step")
+	}
+	if !strings.Contains(grStep.Env["HOMEBREW_TAP_TOKEN"], "secrets.HOMEBREW_TAP_TOKEN") {
+		t.Fatalf("goreleaser step env HOMEBREW_TAP_TOKEN = %q, want secrets.HOMEBREW_TAP_TOKEN", grStep.Env["HOMEBREW_TAP_TOKEN"])
 	}
 }
 
