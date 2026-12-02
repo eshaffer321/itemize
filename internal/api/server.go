@@ -26,9 +26,10 @@ const DefaultHost = "127.0.0.1"
 
 // Config holds API server configuration.
 type Config struct {
-	Host           string
-	Port           int
-	AllowedOrigins []string
+	Host              string
+	Port              int
+	AllowedOrigins    []string
+	OnFirstAPIRequest func(routeGroup string)
 }
 
 // DefaultConfig returns sensible defaults for the API server.
@@ -127,6 +128,20 @@ func (s *Server) setupRoutes() {
 
 	// API routes
 	s.router.Route("/api", func(r chi.Router) {
+		if cb := s.config.OnFirstAPIRequest; cb != nil {
+			var once sync.Once
+			r.Use(func(next http.Handler) http.Handler {
+				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					if req.Method != http.MethodOptions {
+						once.Do(func() {
+							cb(apiRouteGroup(req.URL.Path))
+						})
+					}
+					next.ServeHTTP(w, req)
+				})
+			})
+		}
+
 		// Orders
 		ordersHandler := handlers.NewOrdersHandler(s.repo)
 		r.Get("/orders", ordersHandler.List)
@@ -239,4 +254,18 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // Router returns the chi router for testing.
 func (s *Server) Router() chi.Router {
 	return s.router
+}
+
+// apiRouteGroup maps an /api/* URL path to a safe, fixed allowlist label so
+// telemetry never records raw path parameters, IDs, or query strings.
+func apiRouteGroup(path string) string {
+	trimmed := strings.TrimPrefix(path, "/api")
+	trimmed = strings.TrimPrefix(trimmed, "/")
+	segment, _, _ := strings.Cut(trimmed, "/")
+	switch segment {
+	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions":
+		return segment
+	default:
+		return "other"
+	}
 }

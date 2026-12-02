@@ -32,7 +32,8 @@ type RouterDeps struct {
 	VersionString       func() string
 	InitTelemetry       func() func()
 	CaptureError        func(err error, provider, stage string)
-	CaptureSync         func(provider string, flags SyncFlags, result *sync.Result)
+	CaptureSync         func(provider string, flags SyncFlags, meta telemetry.SyncMeta, result *sync.Result)
+	CaptureCommand      func(command string, meta telemetry.CommandMeta)
 	RunServe            func(cfg *config.Config, flags *ServeFlags) error
 	RunCache            func(cfg *config.Config, args []string, out io.Writer) error
 	RunDoctor           func(ctx context.Context, cfg *config.Config, flags DoctorFlags, logger *slog.Logger, out io.Writer) (doctor.Report, error)
@@ -78,6 +79,9 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.CaptureSync == nil {
 		deps.CaptureSync = defaults.CaptureSync
+	}
+	if deps.CaptureCommand == nil {
+		deps.CaptureCommand = defaults.CaptureCommand
 	}
 	if deps.RunServe == nil {
 		deps.RunServe = defaults.RunServe
@@ -169,6 +173,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		}
 		flush := r.deps.InitTelemetry()
 		defer flush()
+		r.deps.CaptureCommand("serve", telemetry.CommandMeta{})
 		cfg := r.deps.LoadConfig()
 		if err := r.deps.RunServe(cfg, flags); err != nil {
 			r.deps.CaptureError(err, "serve", "serve")
@@ -192,13 +197,36 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			}
 			return errorf(stderr, "%v", err)
 		}
+		if _, err := targets.ParseFilter(flags.Providers, flags.Exclude, true); err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		if !flags.Offline {
+			flush := r.deps.InitTelemetry()
+			defer flush()
+		}
 		cfg := r.deps.LoadConfig()
 		rootLogger, cleanup := r.deps.NewLogger(cfg, flags.Verbose)
 		defer cleanup()
 
 		report, err := r.deps.RunDoctor(ctx, cfg, flags, rootLogger, stdout)
 		if err != nil {
+			if !flags.Offline {
+				r.deps.CaptureError(err, "doctor", "doctor")
+			}
 			return errorf(stderr, "%v", err)
+		}
+		if !flags.Offline {
+			r.deps.CaptureCommand("doctor", telemetry.CommandMeta{
+				Tags: map[string]string{
+					"json": fmt.Sprintf("%t", flags.JSON),
+				},
+				Extras: map[string]any{
+					"ok":      report.Summary.OK,
+					"warn":    report.Summary.Warn,
+					"failed":  report.Summary.Failed,
+					"skipped": report.Summary.Skipped,
+				},
+			})
 		}
 		if report.HasFailures() {
 			return 1
@@ -207,16 +235,36 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	case "sync":
 		return r.runMultiSync(ctx, rest, stdin, stdout, stderr)
 	case "learn":
+		learnFlags, err := ParseLearnFlags(rest, stderr)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return errorf(stderr, "%v", err)
+		}
+		emitTelemetry := learnFlags.DryRun || learnFlags.Yes || r.deps.IsTerminal(stdin)
+		if emitTelemetry {
+			flush := r.deps.InitTelemetry()
+			defer flush()
+		}
 		cfg := r.deps.LoadConfig()
-		rootLogger, cleanup := r.deps.NewLogger(cfg, HasVerboseFlag(rest))
+		rootLogger, cleanup := r.deps.NewLogger(cfg, learnFlags.Verbose)
 		defer cleanup()
 
 		if err := r.deps.RunLearn(ctx, cfg, rootLogger, rest, stdin, stdout); err != nil {
+			if emitTelemetry {
+				r.deps.CaptureError(err, "learn", "learn")
+			}
 			if sync.IsMonarchAuthError(err) {
 				FprintSyncError(stderr, "", "", "", "", err)
 				return 1
 			}
 			return errorf(stderr, "%v", err)
+		}
+		if emitTelemetry {
+			r.deps.CaptureCommand("learn", telemetry.CommandMeta{
+				Tags: learnTelemetryTags(learnFlags),
+			})
 		}
 		return 0
 	case "undo":
@@ -265,6 +313,9 @@ func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reade
 	if err := ValidateReviewFlags(SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun}, r.deps.IsTerminal(stdin)); err != nil {
 		return errorf(stderr, "%v", err)
 	}
+	if _, err := targets.ParseFilter(flags.Providers, flags.Exclude, false); err != nil {
+		return errorf(stderr, "%v", err)
+	}
 
 	flush := r.deps.InitTelemetry()
 	defer flush()
@@ -279,6 +330,9 @@ func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reade
 		FprintSyncError(stderr, "", "", "", cfg.Providers.Amazon.CookieFile, err)
 		return 1
 	}
+	if multiRes == nil {
+		return 0
+	}
 
 	for _, tr := range multiRes.Targets {
 		if tr.Err != nil {
@@ -286,15 +340,19 @@ func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reade
 			continue
 		}
 		if tr.Result != nil {
-			r.deps.CaptureSync(tr.Target.Provider, SyncFlags{
+			targetFlags := SyncFlags{
 				DryRun:       flags.DryRun,
 				LookbackDays: tr.Target.LookbackDays,
 				MaxOrders:    tr.Target.MaxOrders,
 				Force:        flags.Force,
 				Verbose:      flags.Verbose,
 				NoCache:      flags.NoCache,
+				Interactive:  flags.Interactive,
+				ReviewLow:    flags.ReviewLow,
 				Account:      tr.Target.Account,
-			}, tr.Result)
+			}
+			meta := buildSyncTelemetryMeta(cfg, "sync", tr.Target.Provider, tr.Target.Account, targetFlags)
+			r.deps.CaptureSync(tr.Target.Provider, targetFlags, meta, tr.Result)
 		}
 	}
 
@@ -493,7 +551,8 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		if result.Quit {
 			_, _ = fmt.Fprintln(stdout, "Review ended early; remaining orders were not processed.")
 		}
-		r.deps.CaptureSync(providerName, flags, result)
+		meta := buildSyncTelemetryMeta(cfg, "single", providerName, account, flags)
+		r.deps.CaptureSync(providerName, flags, meta, result)
 	}
 	return 0
 }
@@ -532,6 +591,46 @@ func errorf(stderr io.Writer, format string, args ...any) int {
 	return 1
 }
 
+func buildSyncTelemetryMeta(cfg *config.Config, invocation, provider, account string, flags SyncFlags) telemetry.SyncMeta {
+	llmProvider := "unknown"
+	cacheEnabled := !flags.NoCache
+	hasRules := false
+	hasSyncTag := false
+	hasOwner := false
+	if cfg != nil {
+		if p, _, _, _, err := clients.SelectLLM(cfg); err == nil && p != "" {
+			llmProvider = p
+		}
+		cacheEnabled = cfg.Categorizer.IsCacheEnabled() && !flags.NoCache
+		hasRules = len(cfg.Categorizer.Rules) > 0
+		hasSyncTag = strings.TrimSpace(cfg.GetAPIKey(cfg.Monarch.SyncTag, "MONARCH_SYNC_TAG")) != ""
+		hasOwner = cfg.ResolveOwner(provider, account) != ""
+	}
+	return telemetry.SyncMeta{
+		Invocation:   invocation,
+		LLMProvider:  llmProvider,
+		Interactive:  flags.Interactive || flags.ReviewLow,
+		ReviewLow:    flags.ReviewLow,
+		CacheEnabled: cacheEnabled,
+		HasRules:     hasRules,
+		HasSyncTag:   hasSyncTag,
+		HasOwner:     hasOwner,
+	}
+}
+
+func learnTelemetryTags(flags LearnFlags) map[string]string {
+	tags := map[string]string{
+		"dry_run":       fmt.Sprintf("%t", flags.DryRun),
+		"yes":           fmt.Sprintf("%t", flags.Yes),
+		"include_multi": fmt.Sprintf("%t", flags.IncludeMultiItem),
+	}
+	switch p := strings.ToLower(strings.TrimSpace(flags.Provider)); p {
+	case "walmart", "costco", "amazon", "target":
+		tags["provider"] = p
+	}
+	return tags
+}
+
 func defaultRouterDeps() RouterDeps {
 	return RouterDeps{
 		LoadConfig: config.LoadOrEnv,
@@ -544,9 +643,10 @@ func defaultRouterDeps() RouterDeps {
 		VersionString: version.String,
 		InitTelemetry: telemetry.Init,
 		CaptureError:  telemetry.CaptureError,
-		CaptureSync: func(provider string, flags SyncFlags, result *sync.Result) {
-			telemetry.CaptureSync(provider, flags.ToSyncOptions(), result)
+		CaptureSync: func(provider string, flags SyncFlags, meta telemetry.SyncMeta, result *sync.Result) {
+			telemetry.CaptureSyncWithMeta(provider, flags.ToSyncOptions(), result, meta)
 		},
+		CaptureCommand:      telemetry.CaptureCommand,
 		RunServe:            RunServe,
 		RunCache:            defaultRunCache,
 		RunDoctor:           RunDoctorCommand,

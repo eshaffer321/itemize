@@ -139,7 +139,7 @@ Create an optional `./config.yaml` in your working directory to add deterministi
 
 ## Telemetry
 
-`itemize` collects anonymous operational metrics via Sentry (provider name, numeric/boolean sync options, outcome counts, redacted error types, and OS/Go version) to surface broken retailer integrations. Credentials, cookies, account names, order IDs, transaction IDs, item names, and dollar amounts are never sent. See [full telemetry details](docs/configuration.md#telemetry).
+`itemize` collects anonymous usage and error data via Sentry (release version, build environment, commands run, provider, LLM backend, boolean feature flags, outcome/categorization-source counts, classified redacted errors, and OS/Go version) to understand feature usage and surface regressions. Credentials, machine hostnames, email addresses, account/owner/tag/rule/item names, file paths, order/transaction IDs, and dollar amounts are never sent, and offline/local utility and credential setup commands emit nothing. See [full telemetry details](docs/configuration.md#telemetry).
 
 Opt out at any time:
 

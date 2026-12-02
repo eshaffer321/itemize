@@ -19,6 +19,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -111,6 +112,11 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 	apiCfg := api.DefaultConfig()
 	apiCfg.Host = flags.Host
 	apiCfg.Port = flags.Port
+	apiCfg.OnFirstAPIRequest = func(routeGroup string) {
+		telemetry.CaptureCommand("serve_api", telemetry.CommandMeta{
+			Tags: map[string]string{"route_group": routeGroup},
+		})
+	}
 
 	// Get monarch client for transactions API (may be nil if client init failed)
 	var monarchClient *monarch.Client

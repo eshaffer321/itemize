@@ -12,6 +12,33 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-02: Sentry telemetry events included `ServerName`, unscrubbed error PII/paths, and unwrapped `learn` Monarch auth errors
+
+**Description:**
+1. `telemetry.Init` left `sentry.ClientOptions.ServerName` unset and `scrubEvent` did not clear `event.ServerName`, so `sentry-go` populated `server_name` from `os.Hostname()` (commonly containing a macOS user's real name) on every event.
+2. `scrubEvent` only redacted `(?:session|auth|token|cookie)=...` and 20+ character alphanumeric tokens in `Exception[i].Value`. Errors carrying household emails/owner names, local home paths (`/Users/...`, `~/...`), 19-char Amazon order IDs, `Authorization` / `x-api-key` headers, Amazon cookie tokens (`ubid-main`/`at-main`/`x-main`), or quoted item/tag/rule strings could bypass scrubbing.
+3. `learn.Service.Plan` returned `fmt.Errorf("query transactions: %w", err)` without `clients.WrapMonarchError`, causing expired Monarch cookies during `itemize learn` to classify as `provider_auth` instead of `monarch_auth`.
+
+**Test Case:**
+- `TestScrubEvent_StripsServerName`
+- `TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders`
+- `TestClassifyErrorKind_AndCaptureError`
+- `TestPlan_QueryTransactionsMonarchAuthWrapped`
+
+**Root Cause:**
+- `scrubEvent` cleared `event.User` and `event.Request` but omitted `event.ServerName`, `event.Message`, emails, home paths, HTTP auth headers, Amazon order IDs, and quoted user values.
+- `learn.Service.Plan` wrapped `ListCategories` with `clients.WrapMonarchError` but missed `loadBatchTransactions`.
+
+**Fix Applied:**
+- Cleared `event.ServerName = ""` in `scrubEvent` and added redaction/filtering across `Message`, `Tags`, `Extras`, and `Exception` values for emails, home paths, auth headers, Amazon cookies, 3-7-7 order IDs, valid/household member lists, and quoted user values.
+- Wrapped `loadBatchTransactions` errors in `internal/application/learn/service.go` with `clients.WrapMonarchError("query transactions", err)`.
+- Reordered `ClassifyErrorKind` to check config markers before `IsProviderAuthFailure` and scoped `provider_auth` in `CaptureError` to retail providers.
+
+**Verification:**
+- All regression tests failed before the fix and pass under `go test -count=1 -race`.
+
+**Commit:** Included in the pull request for this fix.
+
 ### 2026-12-01: Categorizer missed 429/500/529 retries, blocked on `time.Sleep` in domain layer, and sent unchunked LLM batches
 
 **Description:**

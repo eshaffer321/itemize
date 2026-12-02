@@ -246,19 +246,23 @@ itemize serve -port 8080
 
 ## Telemetry
 
-`itemize` sends anonymous operational telemetry via Sentry so crashes and broken retailer integrations surface quickly. Identity fields, IP capture (`SendDefaultPII: false`), request bodies, breadcrumbs, and token/cookie substrings in error strings are scrubbed before transmission.
+`itemize` sends anonymous usage and error telemetry via Sentry so regressions, command adoption, and broken retailer integrations surface quickly. Identity fields, machine hostnames (`server_name`), IP capture (`SendDefaultPII: false`), request bodies, breadcrumbs, emails, home paths, HTTP auth headers, order IDs, quoted user values, and token/cookie substrings in error strings are stripped or redacted before transmission.
 
 **Sent:**
-- Provider name (`walmart`, `costco`, `amazon`, `target`) and failure stage
-- Sync option flags: `dry_run`, `lookback_days`, `max_orders`, `force`
-- Outcome counts: `processed`, `skipped`, `errors`
-- Redacted error type and message when a sync fails
+- Release version and build environment (`dev` vs `release`)
+- Commands run (`sync`, single-provider sync, `serve`, first `/api/*` route group per server process, online `doctor` with `-json` and `ok`/`warn`/`failed`/`skipped` counts, and `learn` with `-dry-run`/`-yes`/`-include-multi-item` and allowlisted provider filter)
+- Provider (`walmart`, `costco`, `amazon`, `target`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `anthropic`)
+- Sync feature/config flags: `dry_run`, `force`, `interactive`, `review_low`, `quit`, `cache_enabled`, `has_rules`, `has_sync_tag`, `has_owner`, and numeric `lookback_days` / `max_orders`
+- Outcome and categorization-source counts: `processed`, `pending`, `skipped`, `refunds_processed`, `refunds_skipped`, `errors`, `source_llm`, `source_cache`, `source_rules`, `source_user`, `source_low_confidence`
+- Classified error kind (`monarch_auth`, `provider_auth`, `config`, `canceled`, `unexpected`) and scrubbed error message when a command fails
 - OS and Go runtime version (added by the Sentry Go SDK)
 
 **Never sent:**
 - `MONARCH_COOKIE`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or retailer tokens/cookies
-- Retailer emails, passwords, account names, or file paths
-- Order IDs, transaction IDs, item names, categories, or dollar amounts
+- Machine hostnames (`server_name`), email addresses, or Costco login credentials
+- Account names, owner names, tag names, rule patterns, item names, categories, or cookie file paths
+- Order IDs, transaction IDs, HTTP request payloads/IPs, or dollar amounts
+- Offline/local utility and credential commands (`doctor -offline`, `cache`, `owners`, `undo`, `amazon setup`, `target set-session`, `target refresh`, `-h`/`version`) never send telemetry
 
 **Opt out:**
 
