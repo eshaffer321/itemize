@@ -79,6 +79,8 @@ export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 ```
 
+> **Note:** `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing, which is separate from consumer ChatGPT Plus or Claude Pro web subscriptions. Because `itemize` defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), evaluates local rules first, and caches recurring items in `monarch_sync.db`, typical household usage costs only a few cents per month.
+
 ### 2. Connect at least one retailer
 
 Configure whichever stores you shop at (full walkthroughs in [docs/providers.md](docs/providers.md)):
