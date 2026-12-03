@@ -12,6 +12,20 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-02: GoReleaser Homebrew cask publish failed on `index .Env` token syntax
+
+**Description:**
+GoReleaser v2.20+ enforces strict `{{ .Env.VAR_NAME }}` template syntax for `homebrew_casks[].repository.token` and rejects `{{ index .Env "HOMEBREW_TAP_TOKEN" }}` with `homebrew cask: expected {{ .Env.VAR_NAME }} only (no plain-text or other interpolation)`, causing the `Release` workflow's Homebrew tap publish step to fail on `v0.13.0` and `v0.14.0`.
+
+**Test Case:**
+- `TestHomebrewTapConfiguredInGoReleaserAndReleaseWorkflow` in `internal/ci/workflow_test.go`
+
+**Fix Applied:**
+- Updated `.goreleaser.yaml` `homebrew_casks[0].repository.token` from `'{{ index .Env "HOMEBREW_TAP_TOKEN" }}'` to `"{{ .Env.HOMEBREW_TAP_TOKEN }}"`.
+- Tightened `TestHomebrewTapConfiguredInGoReleaserAndReleaseWorkflow` to assert exact `{{ .Env.HOMEBREW_TAP_TOKEN }}` syntax.
+
+---
+
 ### 2026-12-02: Sentry telemetry events included `ServerName`, unscrubbed error PII/paths, and unwrapped `learn` Monarch auth errors
 
 **Description:**
