@@ -37,6 +37,8 @@ type RouterDeps struct {
 	RunServe            func(cfg *config.Config, flags *ServeFlags) error
 	RunCache            func(cfg *config.Config, args []string, out io.Writer) error
 	RunUnmatched        func(cfg *config.Config, args []string, out io.Writer) error
+	RunStatus           func(cfg *config.Config, flags StatusFlags, out io.Writer) error
+	RunHistory          func(cfg *config.Config, flags HistoryFlags, out io.Writer) error
 	RunDoctor           func(ctx context.Context, cfg *config.Config, flags DoctorFlags, logger *slog.Logger, out io.Writer) (doctor.Report, error)
 	RunMultiSync        func(ctx context.Context, cfg *config.Config, flags MultiSyncFlags, logger *slog.Logger, out io.Writer) (*sync.MultiRunResult, error)
 	RunLearn            func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
@@ -92,6 +94,12 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.RunUnmatched == nil {
 		deps.RunUnmatched = defaults.RunUnmatched
+	}
+	if deps.RunStatus == nil {
+		deps.RunStatus = defaults.RunStatus
+	}
+	if deps.RunHistory == nil {
+		deps.RunHistory = defaults.RunHistory
 	}
 	if deps.RunDoctor == nil {
 		deps.RunDoctor = defaults.RunDoctor
@@ -199,6 +207,38 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		defer cleanup()
 
 		if err := r.deps.RunUnmatched(cfg, rest, stdout); err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	case "status":
+		flags, err := ParseStatusFlags(rest, stderr)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return errorf(stderr, "%v", err)
+		}
+		cfg := r.deps.LoadConfig()
+		_, cleanup := r.deps.NewLogger(cfg, false)
+		defer cleanup()
+
+		if err := r.deps.RunStatus(cfg, flags, stdout); err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	case "history", "orders":
+		flags, err := ParseHistoryFlags(rest, stderr)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return 0
+			}
+			return errorf(stderr, "%v", err)
+		}
+		cfg := r.deps.LoadConfig()
+		_, cleanup := r.deps.NewLogger(cfg, false)
+		defer cleanup()
+
+		if err := r.deps.RunHistory(cfg, flags, stdout); err != nil {
 			return errorf(stderr, "%v", err)
 		}
 		return 0
@@ -663,6 +703,8 @@ func defaultRouterDeps() RouterDeps {
 		RunServe:            RunServe,
 		RunCache:            defaultRunCache,
 		RunUnmatched:        defaultRunUnmatched,
+		RunStatus:           defaultRunStatus,
+		RunHistory:          defaultRunHistory,
 		RunDoctor:           RunDoctorCommand,
 		RunMultiSync:        defaultRunMultiSync,
 		RunLearn:            RunLearnWithConfig,
@@ -697,6 +739,26 @@ func defaultRunUnmatched(cfg *config.Config, args []string, out io.Writer) error
 	defer func() { _ = store.Close() }()
 
 	return RunUnmatchedCommand(store, args, out)
+}
+
+func defaultRunStatus(cfg *config.Config, flags StatusFlags, out io.Writer) error {
+	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+	if err != nil {
+		return fmt.Errorf("failed to initialize storage: %w", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	return RunStatusCommand(store, flags, out)
+}
+
+func defaultRunHistory(cfg *config.Config, flags HistoryFlags, out io.Writer) error {
+	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+	if err != nil {
+		return fmt.Errorf("failed to initialize storage: %w", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	return RunHistoryCommand(store, flags, out)
 }
 
 func defaultRunMultiSync(

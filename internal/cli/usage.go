@@ -15,6 +15,8 @@ func PrintUsage(w io.Writer) {
 
 Commands:
   sync        Sync all enabled and configured providers & accounts
+  status      Show recent sync runs, pending/provisional/failed orders, or order details
+  history     List stored orders from local SQLite, or inspect a single order ID
   doctor      Check storage, Monarch, LLM categorizer, rules, and provider logins
   serve       Start the API server
   amazon      Sync Amazon orders
@@ -47,6 +49,14 @@ Commands:
   owners [list|set|clear]
               List or assign Monarch transaction owners to provider accounts
   version     Print version, commit, and build date (also: -version, --version)
+
+Status / History Flags:
+  -provider name   Filter by provider (e.g. walmart, costco, amazon, target)
+  -status state    Filter history by status (success, pending, provisional, failed, skipped)
+  -days int        Lookback window in days (status default 30, history default 0 = all time)
+  -limit int       Maximum history rows to display (default 50, max 500)
+  -search text     Filter history by order ID substring
+  -json            Emit structured JSON output on stdout
 
 Doctor Flags:
   -offline         Skip network calls; inspect config, SQLite, rules, and local credentials
