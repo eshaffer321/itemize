@@ -279,7 +279,19 @@ func TestNewClientWithBaseURL_CustomEndpointAndEmptyAPIKey(t *testing.T) {
 		assert.Contains(t, err.Error(), "refusing to redirect credential-bearing")
 	})
 
-	t.Run("sanitizes query credentials from transport errors", func(t *testing.T) {
+	t.Run("strips Referer header on redirects", func(t *testing.T) {
+		client := NewClientWithBaseURL("", "https://example.com/v1?api_key=secret")
+		prevReq, err := http.NewRequest(http.MethodGet, "https://example.com/v1/models?api_key=secret", nil)
+		require.NoError(t, err)
+		nextReq, err := http.NewRequest(http.MethodGet, "https://other.example.com/v1/models", nil)
+		require.NoError(t, err)
+		nextReq.Header.Set("Referer", prevReq.URL.String())
+
+		require.NoError(t, client.httpClient.CheckRedirect(nextReq, []*http.Request{prevReq}))
+		assert.Empty(t, nextReq.Header.Get("Referer"))
+	})
+
+	t.Run("sanitizes query credentials from transport and redirect Location errors", func(t *testing.T) {
 		// Closed local server port forces a connection-refused url.Error.
 		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		closedURL := srv.URL
@@ -290,5 +302,18 @@ func TestNewClientWithBaseURL_CustomEndpointAndEmptyAPIKey(t *testing.T) {
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "supersecret")
 		assert.Contains(t, err.Error(), "/v1/models")
+
+		// Malformed Location header containing credentials must also be scrubbed.
+		badLocSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "/%zz?api_key=leak-loc-secret")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer badLocSrv.Close()
+
+		locClient := NewClientWithBaseURL("", badLocSrv.URL+"/v1")
+		err = locClient.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "leak-loc-secret")
+		assert.Contains(t, err.Error(), "invalid redirect Location header")
 	})
 }

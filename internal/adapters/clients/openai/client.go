@@ -49,6 +49,9 @@ func NewClientWithBaseURL(apiKey, baseURL string) *Client {
 				if len(via) >= 10 {
 					return errors.New("stopped after 10 redirects")
 				}
+				// Never forward Referer on redirects so query params on a custom
+				// OPENAI_BASE_URL cannot leak to another origin.
+				req.Header.Del("Referer")
 				if trimmedKey != "" && len(via) > 0 &&
 					strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
 					!strings.EqualFold(req.URL.Scheme, "https") {
@@ -168,6 +171,7 @@ func IsLoopbackHost(host string) bool {
 func sanitizeTransportError(err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		inner := sanitizeInnerTransportError(urlErr.Err)
 		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
 			cleaned := url.URL{
 				Scheme: parsed.Scheme,
@@ -177,9 +181,30 @@ func sanitizeTransportError(err error) error {
 			return &url.Error{
 				Op:  urlErr.Op,
 				URL: cleaned.String(),
-				Err: urlErr.Err,
+				Err: inner,
 			}
 		}
+		return &url.Error{
+			Op:  urlErr.Op,
+			URL: "<redacted>",
+			Err: inner,
+		}
+	}
+	return err
+}
+
+func sanitizeInnerTransportError(err error) error {
+	if err == nil {
+		return nil
+	}
+	// Preserve timeout/cancellation and typed network errors, while scrubbing
+	// raw redirect Location headers that may carry query credentials.
+	if strings.Contains(strings.ToLower(err.Error()), "location header") {
+		return errors.New("invalid redirect Location header")
+	}
+	var nested *url.Error
+	if errors.As(err, &nested) {
+		return sanitizeTransportError(nested)
 	}
 	return err
 }
