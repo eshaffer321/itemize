@@ -369,3 +369,75 @@ func TestRun_StorageCheckReportsPendingAndWarnsOnStaleUnmatched(t *testing.T) {
 		assert.Equal(t, 1, report.Summary.Warn)
 	})
 }
+
+func TestRun_ZeroAPIKeyLLMDisplayAndFixHints(t *testing.T) {
+	filter, err := targets.ParseFilter("categorizer", "", true)
+	require.NoError(t, err)
+
+	t.Run("custom endpoint and offline detail render cleanly", func(t *testing.T) {
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{BaseURL: "http://localhost:11434/v1", Model: "llama3.2"},
+		}
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, offline bool) (LLMStatus, error) {
+				assert.True(t, offline)
+				return LLMStatus{
+					Provider:      "openai",
+					Model:         "llama3.2",
+					Endpoint:      "http://localhost:11434/v1",
+					OfflineDetail: "custom endpoint configured (offline)",
+				}, nil
+			},
+		}, Options{Filter: filter, Offline: true})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusOK, report.Checks[0].Status)
+		assert.Equal(t, "openai (llama3.2) · http://localhost:11434/v1 · custom endpoint configured (offline)", report.Checks[0].Detail)
+	})
+
+	t.Run("claude-cli failure emits actionable claude auth login fix hint", func(t *testing.T) {
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
+		}
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{}, errors.New("claude CLI is not signed in")
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusFail, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Fix, "claude auth login")
+	})
+
+	t.Run("custom OPENAI_BASE_URL failure emits endpoint fix hint", func(t *testing.T) {
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{BaseURL: "http://localhost:11434/v1"},
+		}
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{}, errors.New("connection refused")
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusFail, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Fix, "OPENAI_BASE_URL")
+	})
+
+	t.Run("invalid OPENAI_BASE_URL emits URL config fix hint even when openai provider is set", func(t *testing.T) {
+		cfg := &config.Config{
+			OpenAI:      config.OpenAIConfig{APIKey: "sk-valid", BaseURL: "localhost:11434/v1"},
+			Categorizer: config.CategorizerConfig{Provider: "openai"},
+		}
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{}, errors.New("invalid OPENAI_BASE_URL")
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusFail, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Fix, "valid http:// or https:// URL")
+	})
+}

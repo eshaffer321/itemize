@@ -101,7 +101,7 @@ func Init() func() {
 // SyncMeta carries safe, low-cardinality feature and backend signals for sync_complete events.
 type SyncMeta struct {
 	Invocation   string // "sync" or "single"
-	LLMProvider  string // "openai", "anthropic", or "unknown"
+	LLMProvider  string // "openai", "anthropic", "claude-cli", or "unknown"
 	Interactive  bool
 	ReviewLow    bool
 	CacheEnabled bool
@@ -224,6 +224,8 @@ func classifyErrorKindForProvider(err error, provider string) string {
 		"0 eligible",
 		"unknown monarch owner",
 		"ambiguous monarch owner",
+		"invalid openai_base_url",
+		"not found in path",
 	}
 	for _, marker := range configMarkers {
 		if strings.Contains(lower, marker) {

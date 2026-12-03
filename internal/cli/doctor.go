@@ -12,6 +12,8 @@ import (
 
 	targetgo "github.com/daslicious/target-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
+	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -174,18 +176,39 @@ func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
 			}, nil
 		},
 		CheckLLM: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.LLMStatus, error) {
-			if offline {
-				provider, model, _, warnings, err := clients.SelectLLM(cfg)
-				if err != nil {
-					return doctor.LLMStatus{}, err
-				}
-				return doctor.LLMStatus{Provider: provider, Model: model, Warnings: warnings}, nil
-			}
-			provider, model, warnings, err := clients.HealthCheckLLM(ctx, cfg)
+			provider, model, llmClient, warnings, err := clients.SelectLLM(cfg)
 			if err != nil {
 				return doctor.LLMStatus{}, err
 			}
-			return doctor.LLMStatus{Provider: provider, Model: model, Warnings: warnings}, nil
+			status := doctor.LLMStatus{
+				Provider: provider,
+				Model:    model,
+				Warnings: warnings,
+			}
+			switch c := llmClient.(type) {
+			case *claudecliclient.Client:
+				if offline {
+					if err := c.CheckInstalled(); err != nil {
+						return doctor.LLMStatus{}, err
+					}
+					status.OfflineDetail = "CLI found (offline)"
+					return status, nil
+				}
+			case *openaiclient.Client:
+				if baseURL := c.BaseURL(); clients.IsCustomOpenAIBaseURL(baseURL) {
+					status.Endpoint = clients.FormatEndpointForDisplay(baseURL)
+					if offline && strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY")) == "" {
+						status.OfflineDetail = "custom endpoint configured (offline)"
+					}
+				}
+			}
+			if offline {
+				return status, nil
+			}
+			if err := llmClient.HealthCheck(ctx); err != nil {
+				return doctor.LLMStatus{}, err
+			}
+			return status, nil
 		},
 		Discover: DiscoverTargets,
 		CheckProvider: func(ctx context.Context, cfg *config.Config, target targets.Target, offline bool) doctor.ProviderOutcome {

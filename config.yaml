@@ -66,10 +66,11 @@ monarch:
   sync_tag_color: "#4A90D9"             # Hex color when creating sync_tag (or MONARCH_SYNC_TAG_COLOR)
   review_low_confidence: true           # Flag low-confidence (<0.75) LLM items as NeedsReview=true (MONARCH_REVIEW_LOW_CONFIDENCE)
 
-# OpenAI configuration
+# OpenAI (or OpenAI-compatible) configuration — set base_url for Ollama, LM Studio, llama.cpp, or OpenRouter
 openai:
   api_key: "${OPENAI_API_KEY}"
   model: "gpt-6-luna"
+  base_url: "${OPENAI_BASE_URL}"
 
 # Anthropic (Claude) configuration — used when CATEGORIZER_PROVIDER=anthropic
 # or when ANTHROPIC_API_KEY is the only LLM key set.
@@ -77,9 +78,15 @@ anthropic:
   api_key: "${ANTHROPIC_API_KEY}"
   model: "claude-haiku-4-5"
 
+# Local Claude CLI configuration — used when CATEGORIZER_PROVIDER=claude-cli
+# (invokes your local `claude` CLI binary without an API key).
+claude_cli:
+  binary: "${CLAUDE_CLI_BINARY}"
+  model: "${CLAUDE_CLI_MODEL}"
+
 # Categorizer backend selection.
-# Leave provider empty to auto-detect from which API key is set.
-# Set to "openai" or "anthropic" to force a specific backend.
+# Leave provider empty to auto-detect from configured API keys or custom openai.base_url.
+# Set to "openai", "anthropic", or "claude-cli" to force a specific backend.
 categorizer:
   provider: "${CATEGORIZER_PROVIDER}"
 

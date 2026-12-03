@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
+	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -15,10 +17,13 @@ import (
 )
 
 const (
-	providerOpenAI        = "openai"
-	providerAnthropic     = "anthropic"
-	defaultAnthropicModel = "claude-haiku-4-5"
-	bothKeysWarningMsg    = "both OPENAI_API_KEY and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
+	providerOpenAI                = "openai"
+	providerAnthropic             = "anthropic"
+	providerClaudeCLI             = "claude-cli"
+	defaultAnthropicModel         = "claude-haiku-4-5"
+	defaultClaudeCLIModel         = defaultAnthropicModel
+	bothKeysWarningMsg            = "both OPENAI_API_KEY and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
+	baseURLAndAnthropicWarningMsg = "both OPENAI_BASE_URL and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
 
 	// MonarchCookieFixHint is the actionable instruction shown when Monarch rejects MONARCH_COOKIE.
 	MonarchCookieFixHint = "copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE"
@@ -203,46 +208,127 @@ func NewMonarchClient(cfg *config.Config, baseLogger *slog.Logger) (*monarch.Cli
 // non-fatal selection warnings without making network calls.
 //
 // Selection rules:
-//  1. cfg.Categorizer.Provider == "openai" or "anthropic" — explicit wins; key
-//     for that provider must be set.
-//  2. Otherwise auto-detect from which API key is set. If both keys are set,
-//     OpenAI is preferred (keeps existing behavior) and a warning is returned
+//  1. cfg.Categorizer.Provider (or CATEGORIZER_PROVIDER) == "openai", "anthropic",
+//     or "claude-cli" — explicit wins. "openai" requires OPENAI_API_KEY unless a
+//     custom OPENAI_BASE_URL / openai.base_url is configured. "claude-cli" requires
+//     no API key and invokes the local `claude` CLI binary.
+//  2. Otherwise auto-detect from configured API keys or a custom OpenAI base_url.
+//     If both OpenAI (key or custom base_url) and Anthropic are configured, OpenAI
+//     is preferred (preserving existing behavior) and a warning is returned
 //     suggesting CATEGORIZER_PROVIDER for explicitness.
-//  3. If no key is set, return an error.
+//  3. If nothing is configured, return an error.
 func SelectLLM(cfg *config.Config) (provider, model string, client LLMClient, warnings []string, err error) {
-	openKey := cfg.GetAPIKey(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY")
-	anthKey := cfg.GetAPIKey(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
-	configured := strings.ToLower(strings.TrimSpace(cfg.Categorizer.Provider))
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	openKey := strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY"))
+	openBaseURLRaw := strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL"))
+	anthKey := strings.TrimSpace(cfg.GetAPIKey(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY"))
+	configured := strings.ToLower(strings.TrimSpace(cfg.GetAPIKey(cfg.Categorizer.Provider, "CATEGORIZER_PROVIDER")))
 
 	switch configured {
 	case providerOpenAI:
-		if openKey == "" {
+		baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
+		if urlErr != nil {
+			return providerOpenAI, "", nil, nil, urlErr
+		}
+		if openKey == "" && !isCustomBaseURL {
 			return providerOpenAI, "", nil, nil, errMissingKey(providerOpenAI)
 		}
-		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClient(openKey), nil, nil
+		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClientWithBaseURL(openKey, baseURL), nil, nil
 	case providerAnthropic:
 		if anthKey == "" {
 			return providerAnthropic, "", nil, nil, errMissingKey(providerAnthropic)
 		}
 		return providerAnthropic, modelOrDefault(cfg.Anthropic.Model, defaultAnthropicModel), anthropicclient.NewClient(anthKey), nil, nil
+	case providerClaudeCLI:
+		binary := strings.TrimSpace(cfg.GetAPIKey(cfg.ClaudeCLI.Binary, "CLAUDE_CLI_BINARY"))
+		cliModel := modelOrDefault(cfg.GetAPIKey(cfg.ClaudeCLI.Model, "CLAUDE_CLI_MODEL"), defaultClaudeCLIModel)
+		return providerClaudeCLI, cliModel, claudecliclient.NewClient(binary), nil, nil
 	case "":
 		// auto-detect
 	default:
-		return configured, "", nil, nil, fmt.Errorf("unknown categorizer provider %q (valid: openai, anthropic)", configured)
+		return configured, "", nil, nil, fmt.Errorf("unknown categorizer provider %q (valid: openai, anthropic, claude-cli)", configured)
 	}
 
-	hasOpen := openKey != ""
+	baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
+	if urlErr != nil {
+		return providerOpenAI, "", nil, nil, urlErr
+	}
+
+	hasOpen := openKey != "" || isCustomBaseURL
 	hasAnth := anthKey != ""
 	switch {
 	case hasOpen && !hasAnth:
-		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClient(openKey), nil, nil
+		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClientWithBaseURL(openKey, baseURL), nil, nil
 	case hasAnth && !hasOpen:
 		return providerAnthropic, modelOrDefault(cfg.Anthropic.Model, defaultAnthropicModel), anthropicclient.NewClient(anthKey), nil, nil
 	case hasOpen && hasAnth:
-		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClient(openKey), []string{bothKeysWarningMsg}, nil
+		warn := bothKeysWarningMsg
+		if openKey == "" && isCustomBaseURL {
+			warn = baseURLAndAnthropicWarningMsg
+		}
+		return providerOpenAI, modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel), openaiclient.NewClientWithBaseURL(openKey, baseURL), []string{warn}, nil
 	default:
 		return "", "", nil, nil, errNoLLMKeyConfigured()
 	}
+}
+
+// ValidateOpenAIBaseURL validates an optional OPENAI_BASE_URL value without
+// echoing raw credential-bearing inputs in errors.
+func ValidateOpenAIBaseURL(raw string) error {
+	_, _, err := resolveOpenAIBaseURL(raw, false)
+	return err
+}
+
+// IsCustomOpenAIBaseURL reports whether raw is a valid non-default OpenAI-compatible base URL.
+func IsCustomOpenAIBaseURL(raw string) bool {
+	_, isCustom, err := resolveOpenAIBaseURL(raw, false)
+	return err == nil && isCustom
+}
+
+// FormatEndpointForDisplay returns a sanitized URL string (without embedded
+// userinfo, query parameters, or fragments) suitable for diagnostic output.
+func FormatEndpointForDisplay(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return trimmed
+	}
+	cleaned := url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   u.Host,
+		Path:   strings.TrimRight(u.Path, "/"),
+	}
+	return cleaned.String()
+}
+
+func resolveOpenAIBaseURL(raw string, hasAPIKey bool) (normalized string, isCustom bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false, nil
+	}
+	u, parseErr := url.Parse(trimmed)
+	if parseErr != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
+		return "", false, errors.New("invalid OPENAI_BASE_URL: must be an http:// or https:// URL with a host")
+	}
+	if hasAPIKey && strings.EqualFold(u.Scheme, "http") && !openaiclient.IsLoopbackHost(u.Hostname()) {
+		return "", false, errors.New("invalid OPENAI_BASE_URL: refusing to send OPENAI_API_KEY over unencrypted http:// — use https:// or unset OPENAI_API_KEY for keyless local endpoints")
+	}
+	cleaned := *u
+	cleaned.Scheme = strings.ToLower(cleaned.Scheme)
+	cleaned.Path = strings.TrimRight(cleaned.Path, "/")
+	cleaned.Fragment = ""
+	normalized = cleaned.String()
+	isDefault := strings.EqualFold(u.Scheme, "https") &&
+		strings.EqualFold(u.Host, "api.openai.com") &&
+		strings.TrimRight(u.Path, "/") == "/v1" &&
+		u.RawQuery == "" &&
+		u.Fragment == ""
+	return normalized, !isDefault, nil
 }
 
 // HealthCheckLLM resolves the configured LLM backend and performs a zero-token
@@ -281,12 +367,13 @@ func errMissingKey(provider string) error {
 }
 
 func errNoLLMKeyConfigured() error {
-	return fmt.Errorf("no LLM API key configured — set OPENAI_API_KEY or ANTHROPIC_API_KEY")
+	return fmt.Errorf("no LLM API key configured — set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli")
 }
 
 func modelOrDefault(model, fallback string) string {
-	if strings.TrimSpace(model) == "" {
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
 		return fallback
 	}
-	return model
+	return trimmed
 }

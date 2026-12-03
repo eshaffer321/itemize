@@ -10,7 +10,7 @@
 
 `itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`):
 
-1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `ANTHROPIC_MODEL`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, and `MONARCH_REVIEW_LOW_CONFIDENCE` still override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `CATEGORIZER_PROVIDER`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, and `MONARCH_REVIEW_LOW_CONFIDENCE` still override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
 3. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
 
@@ -77,13 +77,18 @@ monarch:
 openai:
   api_key: "${OPENAI_API_KEY}"
   model: "gpt-6-luna"
+  base_url: "${OPENAI_BASE_URL}"        # optional custom endpoint (e.g. http://localhost:11434/v1)
 
 anthropic:
   api_key: "${ANTHROPIC_API_KEY}"
   model: "claude-haiku-4-5"
 
+claude_cli:
+  binary: "${CLAUDE_CLI_BINARY}"        # optional path to `claude` binary (default: "claude")
+  model: "${CLAUDE_CLI_MODEL}"          # optional model override (default: "claude-haiku-4-5")
+
 categorizer:
-  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "anthropic" | "" (auto-detect)
+  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "anthropic" | "claude-cli" | "" (auto-detect)
   cache_enabled: true                   # persist item -> category mappings in SQLite
   exclude_categories:
     - "[TEMP] Amazon"
@@ -122,13 +127,14 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 
 ### LLM backend selection
 
-- Only `OPENAI_API_KEY` (or `OPENAI_APIKEY`) set -> uses OpenAI (default model `gpt-6-luna`).
+- Only `OPENAI_API_KEY` (or `OPENAI_APIKEY`) or custom `OPENAI_BASE_URL` (`openai.base_url`) set -> uses OpenAI / OpenAI-compatible endpoint (default model `gpt-6-luna`). When targeting a custom `OPENAI_BASE_URL` (such as Ollama at `http://localhost:11434/v1`, LM Studio, or llama.cpp), `OPENAI_API_KEY` is optional; set `OPENAI_MODEL` to the local model name.
 - Only `ANTHROPIC_API_KEY` (or `CLAUDE_API_KEY`) set -> uses Anthropic Claude (default model `claude-haiku-4-5`).
-- Both keys set -> defaults to OpenAI unless `CATEGORIZER_PROVIDER=anthropic` (or `categorizer.provider: "anthropic"`) is set.
-- Override models per run with `OPENAI_MODEL` or `ANTHROPIC_MODEL`.
+- Both OpenAI and Anthropic configured -> defaults to OpenAI unless `CATEGORIZER_PROVIDER=anthropic` (or `categorizer.provider: "anthropic"`) is set.
+- `CATEGORIZER_PROVIDER=claude-cli` (or `categorizer.provider: "claude-cli"`) -> invokes your locally installed `claude` CLI (`claude -p --output-format json`) with zero API keys required (uses your local Claude Code sign-in; override model with `CLAUDE_CLI_MODEL` or binary with `CLAUDE_CLI_BINARY`).
+- Override models per run with `OPENAI_MODEL`, `ANTHROPIC_MODEL`, or `CLAUDE_CLI_MODEL`.
 
 > [!NOTE]
-> `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing and are separate from consumer ChatGPT Plus or Claude Pro web subscriptions. Because `itemize` evaluates rules and `monarch_sync.db` cache hits before calling the LLM and defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), typical household syncing costs only a few cents per month.
+> `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing and are separate from consumer ChatGPT Plus or Claude Pro web subscriptions. To run without developer API keys, use `CATEGORIZER_PROVIDER=claude-cli` with your local Claude Code CLI or set `OPENAI_BASE_URL` to a local OpenAI-compatible server. Because `itemize` evaluates rules and `monarch_sync.db` cache hits before calling the LLM and defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), typical household syncing on developer APIs costs only a few cents per month.
 
 ---
 
@@ -191,11 +197,14 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | Variable | Description |
 | :--- | :--- |
 | `MONARCH_COOKIE` | Required Monarch session cookie (`sessionid=...; csrftoken=...`) copied from `app.monarch.com` |
-| `OPENAI_API_KEY` (`OPENAI_APIKEY`) | OpenAI API key |
+| `OPENAI_API_KEY` (`OPENAI_APIKEY`) | OpenAI API key (optional when targeting a custom local `OPENAI_BASE_URL`) |
+| `OPENAI_BASE_URL` | Custom OpenAI-compatible endpoint (e.g. `http://localhost:11434/v1` for Ollama, LM Studio, or OpenRouter; overrides `config.yaml`) |
 | `OPENAI_MODEL` | OpenAI model override (default `gpt-6-luna`; overrides `config.yaml`) |
 | `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`) | Anthropic Claude API key |
 | `ANTHROPIC_MODEL` | Anthropic model override (default `claude-haiku-4-5`; overrides `config.yaml`) |
-| `CATEGORIZER_PROVIDER` | Force `openai` or `anthropic` when both API keys are present |
+| `CATEGORIZER_PROVIDER` | Force `openai`, `anthropic`, or `claude-cli` (overrides `config.yaml`) |
+| `CLAUDE_CLI_MODEL` | Model override for `claude-cli` backend (default `claude-haiku-4-5`, or `default` to omit `--model`; overrides `config.yaml`) |
+| `CLAUDE_CLI_BINARY` | Custom path or executable name for `claude-cli` backend (default `claude`; overrides `config.yaml`) |
 | `MONARCH_DB_PATH` | SQLite database path when `config.yaml` is not used (default `monarch_sync.db`) |
 | `MONARCH_SYNC_TAG` | Optional Monarch tag applied to synced transactions (overrides `config.yaml`) |
 | `MONARCH_SYNC_TAG_COLOR` | Hex color when creating `MONARCH_SYNC_TAG` (default `#4A90D9`; overrides `config.yaml`) |
@@ -254,7 +263,7 @@ itemize serve -port 8080
 **Sent:**
 - Release version and build environment (`dev` vs `release`)
 - Commands run (`sync`, single-provider sync, `serve`, first `/api/*` route group per server process, online `doctor` with `-json` and `ok`/`warn`/`failed`/`skipped` counts, and `learn` with `-dry-run`/`-yes`/`-include-multi-item` and allowlisted provider filter)
-- Provider (`walmart`, `costco`, `amazon`, `target`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `anthropic`)
+- Provider (`walmart`, `costco`, `amazon`, `target`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `anthropic` / `claude-cli`)
 - Sync feature/config flags: `dry_run`, `force`, `interactive`, `review_low`, `quit`, `cache_enabled`, `has_rules`, `has_sync_tag`, `has_owner`, and numeric `lookback_days` / `max_orders`
 - Outcome and categorization-source counts: `processed`, `pending`, `skipped`, `refunds_processed`, `refunds_skipped`, `errors`, `source_llm`, `source_cache`, `source_rules`, `source_user`, `source_low_confidence`
 - Classified error kind (`monarch_auth`, `provider_auth`, `config`, `canceled`, `unexpected`) and scrubbed error message when a command fails

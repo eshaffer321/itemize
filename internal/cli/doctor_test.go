@@ -4,7 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -143,4 +148,106 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 	assert.Equal(t, 1, report2.Summary.Warn)
 	assert.Contains(t, out.String(), "1 stale unmatched order")
 	assert.Contains(t, out.String(), "itemize unmatched")
+}
+
+func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
+	t.Run("custom OPENAI_BASE_URL online and offline without API key", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_APIKEY", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("CATEGORIZER_PROVIDER", "")
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/models", r.URL.Path)
+			assert.Empty(t, r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"llama3.2"}]}`)
+		}))
+		defer srv.Close()
+
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{
+				BaseURL: srv.URL + "/v1",
+				Model:   "llama3.2",
+			},
+		}
+
+		var out bytes.Buffer
+		onlineReport, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, onlineReport.HasFailures())
+		require.Len(t, onlineReport.Checks, 1)
+		assert.Equal(t, doctor.StatusOK, onlineReport.Checks[0].Status)
+		assert.Contains(t, onlineReport.Checks[0].Detail, "openai (llama3.2)")
+		assert.Contains(t, onlineReport.Checks[0].Detail, srv.URL+"/v1")
+
+		out.Reset()
+		offlineReport, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, offlineReport.HasFailures())
+		assert.Contains(t, offlineReport.Checks[0].Detail, "custom endpoint configured (offline)")
+	})
+
+	t.Run("claude-cli missing binary fails offline and online", func(t *testing.T) {
+		t.Setenv("CATEGORIZER_PROVIDER", "")
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
+			ClaudeCLI:   config.ClaudeCLIConfig{Binary: filepath.Join(t.TempDir(), "does-not-exist-claude")},
+		}
+
+		var out bytes.Buffer
+		report, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, report.HasFailures())
+		require.Len(t, report.Checks, 1)
+		assert.Contains(t, report.Checks[0].Detail, "not found in PATH")
+		assert.Contains(t, report.Checks[0].Fix, "claude auth login")
+	})
+
+	t.Run("claude-cli fake signed-in binary passes offline and online", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script test skipped on windows")
+		}
+		t.Setenv("CATEGORIZER_PROVIDER", "")
+		fakeBin := filepath.Join(t.TempDir(), "fake-claude")
+		script := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}\\n'\n"
+		require.NoError(t, os.WriteFile(fakeBin, []byte(script), 0700))
+
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
+			ClaudeCLI:   config.ClaudeCLIConfig{Binary: fakeBin, Model: "haiku"},
+		}
+
+		var out bytes.Buffer
+		offlineReport, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, offlineReport.HasFailures())
+		assert.Equal(t, "claude-cli (haiku) · CLI found (offline)", offlineReport.Checks[0].Detail)
+
+		out.Reset()
+		onlineReport, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, onlineReport.HasFailures())
+		assert.Equal(t, "claude-cli (haiku)", onlineReport.Checks[0].Detail)
+	})
 }

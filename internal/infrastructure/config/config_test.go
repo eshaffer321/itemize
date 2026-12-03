@@ -405,3 +405,54 @@ providers:
 		{Provider: "target", Account: "partner", Owner: "Jane"},
 	}, cfg.ConfiguredOwners())
 }
+
+func TestConfig_ZeroAPIKeyLLMSettingsAndEnvOverrides(t *testing.T) {
+	tmpDir := t.TempDir()
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	content := `
+storage:
+  database_path: "yaml-only.db"
+openai:
+  model: "llama3.2"
+  base_url: "http://localhost:11434/v1"
+claude_cli:
+  binary: "/usr/local/bin/claude"
+  model: "haiku"
+categorizer:
+  provider: "openai"
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
+
+	t.Setenv("MONARCH_DB_PATH", "")
+	t.Setenv("OPENAI_BASE_URL", "")
+	t.Setenv("CLAUDE_CLI_BINARY", "")
+	t.Setenv("CLAUDE_CLI_MODEL", "")
+	t.Setenv("CATEGORIZER_PROVIDER", "")
+
+	cfg, err := Load(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, "yaml-only.db", cfg.Storage.DatabasePath)
+	assert.Equal(t, "http://localhost:11434/v1", cfg.OpenAI.BaseURL)
+	assert.Equal(t, "/usr/local/bin/claude", cfg.ClaudeCLI.Binary)
+	assert.Equal(t, "haiku", cfg.ClaudeCLI.Model)
+	assert.Equal(t, "openai", cfg.Categorizer.Provider)
+
+	// Env overrides config.yaml while preserving YAML-only fields
+	t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:1234/v1")
+	t.Setenv("CLAUDE_CLI_BINARY", "/opt/bin/claude")
+	t.Setenv("CLAUDE_CLI_MODEL", "sonnet")
+	t.Setenv("CATEGORIZER_PROVIDER", "claude-cli")
+	overridden := LoadOrEnv_WithPath(configPath)
+	assert.Equal(t, "yaml-only.db", overridden.Storage.DatabasePath)
+	assert.Equal(t, "http://127.0.0.1:1234/v1", overridden.OpenAI.BaseURL)
+	assert.Equal(t, "/opt/bin/claude", overridden.ClaudeCLI.Binary)
+	assert.Equal(t, "sonnet", overridden.ClaudeCLI.Model)
+	assert.Equal(t, "claude-cli", overridden.Categorizer.Provider)
+
+	// LoadFromEnv picks up the same env vars
+	fromEnv := LoadFromEnv()
+	assert.Equal(t, "http://127.0.0.1:1234/v1", fromEnv.OpenAI.BaseURL)
+	assert.Equal(t, "/opt/bin/claude", fromEnv.ClaudeCLI.Binary)
+	assert.Equal(t, "sonnet", fromEnv.ClaudeCLI.Model)
+	assert.Equal(t, "claude-cli", fromEnv.Categorizer.Provider)
+}
