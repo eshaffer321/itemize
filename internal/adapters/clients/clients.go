@@ -228,7 +228,7 @@ func SelectLLM(cfg *config.Config) (provider, model string, client LLMClient, wa
 
 	switch configured {
 	case providerOpenAI:
-		baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw)
+		baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
 		if urlErr != nil {
 			return providerOpenAI, "", nil, nil, urlErr
 		}
@@ -251,7 +251,7 @@ func SelectLLM(cfg *config.Config) (provider, model string, client LLMClient, wa
 		return configured, "", nil, nil, fmt.Errorf("unknown categorizer provider %q (valid: openai, anthropic, claude-cli)", configured)
 	}
 
-	baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw)
+	baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
 	if urlErr != nil {
 		return providerOpenAI, "", nil, nil, urlErr
 	}
@@ -274,9 +274,16 @@ func SelectLLM(cfg *config.Config) (provider, model string, client LLMClient, wa
 	}
 }
 
+// ValidateOpenAIBaseURL validates an optional OPENAI_BASE_URL value without
+// echoing raw credential-bearing inputs in errors.
+func ValidateOpenAIBaseURL(raw string) error {
+	_, _, err := resolveOpenAIBaseURL(raw, false)
+	return err
+}
+
 // IsCustomOpenAIBaseURL reports whether raw is a valid non-default OpenAI-compatible base URL.
 func IsCustomOpenAIBaseURL(raw string) bool {
-	_, isCustom, err := resolveOpenAIBaseURL(raw)
+	_, isCustom, err := resolveOpenAIBaseURL(raw, false)
 	return err == nil && isCustom
 }
 
@@ -299,16 +306,23 @@ func FormatEndpointForDisplay(raw string) string {
 	return cleaned.String()
 }
 
-func resolveOpenAIBaseURL(raw string) (normalized string, isCustom bool, err error) {
+func resolveOpenAIBaseURL(raw string, hasAPIKey bool) (normalized string, isCustom bool, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", false, nil
 	}
 	u, parseErr := url.Parse(trimmed)
 	if parseErr != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
-		return "", false, fmt.Errorf("invalid OPENAI_BASE_URL %q: must be an http:// or https:// URL with a host", trimmed)
+		return "", false, errors.New("invalid OPENAI_BASE_URL: must be an http:// or https:// URL with a host")
 	}
-	normalized = strings.TrimRight(trimmed, "/")
+	if hasAPIKey && strings.EqualFold(u.Scheme, "http") && !openaiclient.IsLoopbackHost(u.Hostname()) {
+		return "", false, errors.New("invalid OPENAI_BASE_URL: refusing to send OPENAI_API_KEY over unencrypted http:// — use https:// or unset OPENAI_API_KEY for keyless local endpoints")
+	}
+	cleaned := *u
+	cleaned.Scheme = strings.ToLower(cleaned.Scheme)
+	cleaned.Path = strings.TrimRight(cleaned.Path, "/")
+	cleaned.Fragment = ""
+	normalized = cleaned.String()
 	isDefault := strings.EqualFold(u.Scheme, "https") &&
 		strings.EqualFold(u.Host, "api.openai.com") &&
 		strings.TrimRight(u.Path, "/") == "/v1" &&

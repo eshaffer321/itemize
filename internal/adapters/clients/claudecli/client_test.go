@@ -76,6 +76,7 @@ func TestCreateChatCompletion_BuildsArgsAndParsesJSONEnvelope(t *testing.T) {
 		"--tools", "",
 		"--disable-slash-commands",
 		"--strict-mcp-config",
+		"--setting-sources", "user",
 		"--settings", `{"disableAllHooks":true}`,
 		"--model", "claude-haiku-4-5",
 		"--system-prompt", "Always respond with valid JSON.",
@@ -114,6 +115,7 @@ func TestCreateChatCompletion_DefaultModelOmitsModelFlagAndHandlesMultiTurn(t *t
 		"--tools", "",
 		"--disable-slash-commands",
 		"--strict-mcp-config",
+		"--setting-sources", "user",
 		"--settings", `{"disableAllHooks":true}`,
 		"--system-prompt", "System 1\n\nSystem 2",
 	}, capturedArgs)
@@ -140,6 +142,11 @@ func TestCreateChatCompletion_ExtractsJSONFromFencesAndProse(t *testing.T) {
 			name:   "prose surrounding json with braces inside string",
 			result: "Here is the JSON result:\n{\"categorizations\":[{\"item_name\":\"Cup {Large} \\\"XL\\\"\"}]}\nDone.",
 			want:   `{"categorizations":[{"item_name":"Cup {Large} \"XL\""}]}`,
+		},
+		{
+			name:   "unmatched opening brace in prose before valid JSON",
+			result: "Note: { is an unmatched brace.\n{\"categorizations\":[{\"item_name\":\"Bread\"}]}",
+			want:   `{"categorizations":[{"item_name":"Bread"}]}`,
 		},
 	}
 
@@ -316,6 +323,15 @@ func TestHealthCheck(t *testing.T) {
 		require.NoError(t, c.HealthCheck(context.Background()))
 	})
 
+	t.Run("logged in with non-zero exit fails", func(t *testing.T) {
+		c := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return []byte(`{"loggedIn":true,"authMethod":"claude.ai"}`), []byte("warning: nonzero"), errors.New("exit status 1")
+		})
+		err := c.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exited with error")
+	})
+
 	t.Run("logged out fails with login hint", func(t *testing.T) {
 		c := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
 			return []byte(`{"loggedIn":false,"authMethod":"none"}`), nil, errors.New("exit status 1")
@@ -386,7 +402,12 @@ func TestSubprocessExecution_WithFakeBinaryScript(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	fakeBin := filepath.Join(tmpDir, "fake-claude")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-should-not-leak-to-claude-cli")
 	script := "#!/bin/sh\n" +
+		"if [ -n \"$ANTHROPIC_API_KEY\" ]; then\n" +
+		"  printf '{\"type\":\"result\",\"is_error\":true,\"result\":\"ANTHROPIC_API_KEY leaked\"}\\n'\n" +
+		"  exit 1\n" +
+		"fi\n" +
 		"if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n" +
 		"  cat <<'EOF'\n" +
 		"{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}\n" +
@@ -429,27 +450,43 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	}
 
 	tmpDir := t.TempDir()
+	readyFile := filepath.Join(tmpDir, "child-ready")
 	wrapperBin := filepath.Join(tmpDir, "blocking-wrapper")
 	// Spawns a background child that inherits stdout/stderr without exec,
-	// then waits. Killing only the wrapper leaves the child holding pipes open;
-	// cmd.WaitDelay must bound how long CreateChatCompletion waits.
-	script := "#!/bin/sh\nsleep 4 &\nwait\n"
+	// signals readiness via readyFile, then blocks. Killing only the wrapper
+	// leaves the child holding pipes open; cmd.WaitDelay must bound how long
+	// CreateChatCompletion waits after cancellation.
+	script := "#!/bin/sh\n(touch \"" + readyFile + "\"; sleep 4) &\nwait\n"
 	require.NoError(t, os.WriteFile(wrapperBin, []byte(script), 0700))
 
 	client := NewClient(wrapperBin)
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
 
-	started := time.Now()
-	_, err := client.CreateChatCompletion(ctx, categorizer.ChatCompletionRequest{
-		Model:    "claude-haiku-4-5",
-		Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
-	})
-	elapsed := time.Since(started)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := client.CreateChatCompletion(ctx, categorizer.ChatCompletionRequest{
+			Model:    "claude-haiku-4-5",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		errCh <- err
+	}()
+
+	// Wait for the background child to actually start and inherit pipes.
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(readyFile)
+		return err == nil
+	}, 800*time.Millisecond, 10*time.Millisecond, "child process did not signal readiness")
+
+	canceledAt := time.Now()
+	cancel()
+
+	err := <-errCh
+	elapsedSinceCancel := time.Since(canceledAt)
 
 	require.Error(t, err)
-	assert.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Less(t, elapsed, 2*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, elapsedSinceCancel, 2*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
 }
 
 func quoteJSON(t *testing.T, s string) string {

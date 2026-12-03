@@ -424,4 +424,20 @@ func TestRun_ZeroAPIKeyLLMDisplayAndFixHints(t *testing.T) {
 		assert.Equal(t, StatusFail, report.Checks[0].Status)
 		assert.Contains(t, report.Checks[0].Fix, "OPENAI_BASE_URL")
 	})
+
+	t.Run("invalid OPENAI_BASE_URL emits URL config fix hint even when openai provider is set", func(t *testing.T) {
+		cfg := &config.Config{
+			OpenAI:      config.OpenAIConfig{APIKey: "sk-valid", BaseURL: "localhost:11434/v1"},
+			Categorizer: config.CategorizerConfig{Provider: "openai"},
+		}
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{}, errors.New("invalid OPENAI_BASE_URL")
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusFail, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Fix, "valid http:// or https:// URL")
+	})
 }

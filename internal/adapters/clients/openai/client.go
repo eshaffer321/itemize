@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -36,11 +39,23 @@ func NewClientWithBaseURL(apiKey, baseURL string) *Client {
 	if trimmedURL == "" {
 		trimmedURL = DefaultBaseURL
 	}
+	trimmedKey := strings.TrimSpace(apiKey)
 	return &Client{
-		apiKey:  strings.TrimSpace(apiKey),
+		apiKey:  trimmedKey,
 		baseURL: strings.TrimRight(trimmedURL, "/"),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				if trimmedKey != "" && len(via) > 0 &&
+					strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
+					!strings.EqualFold(req.URL.Scheme, "https") {
+					return errors.New("refusing to redirect credential-bearing OpenAI request from https to non-https")
+				}
+				return nil
+			},
 		},
 	}
 }
@@ -55,14 +70,19 @@ func (c *Client) BaseURL() string {
 
 // CreateChatCompletion calls the OpenAI chat-completions endpoint.
 func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.ChatCompletionRequest) (*categorizer.ChatCompletionResponse, error) {
+	endpoint, err := c.endpointURL("/chat/completions")
+	if err != nil {
+		return nil, err
+	}
+
 	requestBody, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/chat/completions", bytes.NewBuffer(requestBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(requestBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to create request: %w", sanitizeTransportError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.apiKey != "" {
@@ -71,7 +91,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to make request: %w", err)
+		return nil, fmt.Errorf("failed to make request: %w", sanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -93,9 +113,14 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 
 // HealthCheck verifies API key validity with a zero-token GET /models request.
 func (c *Client) HealthCheck(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/models", nil)
+	endpoint, err := c.endpointURL("/models")
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", sanitizeTransportError(err))
 	}
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -103,7 +128,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to make request: %w", err)
+		return fmt.Errorf("failed to make request: %w", sanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -115,6 +140,48 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 		return parseAPIError(resp.StatusCode, resp.Header, body)
 	}
 	return nil
+}
+
+func (c *Client) endpointURL(suffix string) (string, error) {
+	u, err := url.Parse(c.baseURL)
+	if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
+		return "", errors.New("invalid OPENAI_BASE_URL: must be an http:// or https:// URL with a host")
+	}
+	if c.apiKey != "" && strings.EqualFold(u.Scheme, "http") && !IsLoopbackHost(u.Hostname()) {
+		return "", errors.New("refusing to send OPENAI_API_KEY over unencrypted http:// OPENAI_BASE_URL — use https:// or remove OPENAI_API_KEY for keyless local endpoints")
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + suffix
+	u.Fragment = ""
+	return u.String(), nil
+}
+
+// IsLoopbackHost reports whether host is localhost or a loopback IP literal.
+func IsLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func sanitizeTransportError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.URL != "" {
+		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
+			cleaned := url.URL{
+				Scheme: parsed.Scheme,
+				Host:   parsed.Host,
+				Path:   parsed.Path,
+			}
+			return &url.Error{
+				Op:  urlErr.Op,
+				URL: cleaned.String(),
+				Err: urlErr.Err,
+			}
+		}
+	}
+	return err
 }
 
 func parseAPIError(statusCode int, headers http.Header, body []byte) error {

@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -187,6 +188,10 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 		if !*status.LoggedIn {
 			return errors.New("claude CLI is not signed in — run 'claude auth login'")
 		}
+		if cmdErr != nil {
+			detail := firstNonEmptyTrimmed(string(stderr), cmdErr.Error())
+			return fmt.Errorf("claude CLI auth check exited with error: %s", detail)
+		}
 		if expStr := strings.TrimSpace(status.LoginExpiresAt); expStr != "" {
 			nowFn := c.now
 			if nowFn == nil {
@@ -295,6 +300,7 @@ func buildInvocation(req categorizer.ChatCompletionRequest) ([]string, string, e
 		"--tools", "",
 		"--disable-slash-commands",
 		"--strict-mcp-config",
+		"--setting-sources", "user",
 		"--settings", disableHooksSettings,
 	}
 	if model := strings.TrimSpace(req.Model); model != "" && !strings.EqualFold(model, "default") {
@@ -381,7 +387,7 @@ func extractJSONObject(raw string) (string, error) {
 		}
 		end, ok := findMatchingBrace(trimmed, start)
 		if !ok {
-			break
+			continue
 		}
 		candidate := trimmed[start : end+1]
 		if json.Valid([]byte(candidate)) {
@@ -481,6 +487,9 @@ func computeWaitDelay(ctx context.Context) time.Duration {
 func defaultRunCmd(ctx context.Context, binary string, args []string, stdin string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.WaitDelay = computeWaitDelay(ctx)
+	// Strip ANTHROPIC_API_KEY so an unrelated shell API key cannot override the
+	// user's Claude CLI sign-in/subscription billing when CATEGORIZER_PROVIDER=claude-cli.
+	cmd.Env = filterEnvWithout(os.Environ(), "ANTHROPIC_API_KEY")
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -489,6 +498,28 @@ func defaultRunCmd(ctx context.Context, binary string, args []string, stdin stri
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+func filterEnvWithout(environ []string, excludedKeys ...string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, hasEq := strings.Cut(entry, "=")
+		if !hasEq {
+			out = append(out, entry)
+			continue
+		}
+		excluded := false
+		for _, drop := range excludedKeys {
+			if strings.EqualFold(key, drop) {
+				excluded = true
+				break
+			}
+		}
+		if !excluded {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func firstNonEmptyTrimmed(values ...string) string {

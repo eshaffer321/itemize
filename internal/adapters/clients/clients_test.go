@@ -403,15 +403,31 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 		assert.Contains(t, err.Error(), "OPENAI_API_KEY")
 	})
 
-	t.Run("invalid OPENAI_BASE_URL fails validation", func(t *testing.T) {
+	t.Run("invalid OPENAI_BASE_URL fails validation without echoing credentials", func(t *testing.T) {
 		clearLLMEnv(t)
 		cfg := &config.Config{
-			OpenAI: config.OpenAIConfig{BaseURL: "localhost:11434/v1"},
+			OpenAI: config.OpenAIConfig{BaseURL: "ftp://user:supersecret@gateway.example/v1?api_key=leakme"},
 		}
 
 		_, _, _, _, err := SelectLLM(cfg)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid OPENAI_BASE_URL")
+		assert.NotContains(t, err.Error(), "supersecret")
+		assert.NotContains(t, err.Error(), "leakme")
+	})
+
+	t.Run("non-loopback HTTP OPENAI_BASE_URL with API key is rejected", func(t *testing.T) {
+		clearLLMEnv(t)
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{
+				APIKey:  "sk-secret",
+				BaseURL: "http://remote.example.com/v1",
+			},
+		}
+
+		_, _, _, _, err := SelectLLM(cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unencrypted http://")
 	})
 
 	t.Run("custom OPENAI_BASE_URL plus ANTHROPIC_API_KEY prefers openai with warning", func(t *testing.T) {

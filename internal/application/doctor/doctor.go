@@ -585,9 +585,14 @@ func runProviderCheck(
 
 func categorizerFixHint(cfg *config.Config) string {
 	provider := strings.ToLower(strings.TrimSpace(cfg.GetAPIKey(cfg.Categorizer.Provider, "CATEGORIZER_PROVIDER")))
-	hasCustomBaseURL := clients.IsCustomOpenAIBaseURL(cfg.GetAPIKey(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL"))
+	openBaseURL := strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL"))
+	invalidBaseURL := openBaseURL != "" && clients.ValidateOpenAIBaseURL(openBaseURL) != nil
+	hasCustomBaseURL := clients.IsCustomOpenAIBaseURL(openBaseURL)
 	switch provider {
 	case "openai":
+		if invalidBaseURL {
+			return `set OPENAI_BASE_URL to a valid http:// or https:// URL (or unset it)`
+		}
 		if hasCustomBaseURL {
 			return `verify OPENAI_BASE_URL is reachable (and set OPENAI_API_KEY if required by your endpoint)`
 		}
@@ -597,6 +602,9 @@ func categorizerFixHint(cfg *config.Config) string {
 	case "claude-cli":
 		return `install Claude Code CLI and run 'claude auth login' (or set CLAUDE_CLI_BINARY)`
 	default:
+		if invalidBaseURL {
+			return `set OPENAI_BASE_URL to a valid http:// or https:// URL (or unset it)`
+		}
 		if hasCustomBaseURL {
 			return `verify OPENAI_BASE_URL is reachable (and set OPENAI_API_KEY if required by your endpoint)`
 		}

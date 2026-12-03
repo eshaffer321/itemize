@@ -79,7 +79,10 @@ export OPENAI_API_KEY="sk-..."
 export ANTHROPIC_API_KEY="sk-ant-..."
 # or local Claude Code CLI (no API key required; uses your signed-in `claude` CLI):
 export CATEGORIZER_PROVIDER="claude-cli"
-# or local OpenAI-compatible server such as Ollama / LM Studio (no API key required):
+# or local OpenAI-compatible server such as Ollama / LM Studio (no API key required;
+# unset any previous OPENAI_API_KEY / OPENAI_APIKEY and remove openai.api_key from config.yaml
+# so an unrelated OpenAI key isn't sent, or set a key issued for that custom endpoint):
+unset OPENAI_API_KEY OPENAI_APIKEY
 export OPENAI_BASE_URL="http://localhost:11434/v1"
 export OPENAI_MODEL="llama3.2"
 ```
