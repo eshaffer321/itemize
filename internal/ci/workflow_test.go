@@ -92,8 +92,10 @@ func TestHomebrewTapConfiguredInGoReleaserAndReleaseWorkflow(t *testing.T) {
 	if cask.Repository.Owner != "eshaffer321" || cask.Repository.Name != "homebrew-tap" {
 		t.Fatalf("homebrew_casks repository = %s/%s, want eshaffer321/homebrew-tap", cask.Repository.Owner, cask.Repository.Name)
 	}
-	if !strings.Contains(cask.Repository.Token, "HOMEBREW_TAP_TOKEN") {
-		t.Fatalf("homebrew_casks repository token = %q, want HOMEBREW_TAP_TOKEN reference", cask.Repository.Token)
+	// GoReleaser v2 requires strict "{{ .Env.VAR_NAME }}" syntax for repository tokens
+	// (no `index .Env` or other template expressions).
+	if cask.Repository.Token != "{{ .Env.HOMEBREW_TAP_TOKEN }}" {
+		t.Fatalf("homebrew_casks repository token = %q, want %q", cask.Repository.Token, "{{ .Env.HOMEBREW_TAP_TOKEN }}")
 	}
 
 	releaseBytes, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
