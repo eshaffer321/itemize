@@ -825,6 +825,64 @@ func (m *MockRepository) ListCachedCategories(filter string, limit int) ([]Categ
 	return entries, nil
 }
 
+// ListAllCachedCategories returns every cached entry without a row cap, ordered
+// by LastUsedAt DESC, CacheKey ASC.
+func (m *MockRepository) ListAllCachedCategories() ([]CategoryCacheEntry, error) {
+	entries := make([]CategoryCacheEntry, 0, len(m.categoryCache))
+	for _, entry := range m.categoryCache {
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if !entries[i].LastUsedAt.Equal(entries[j].LastUsedAt) {
+			return entries[i].LastUsedAt.After(entries[j].LastUsedAt)
+		}
+		return entries[i].CacheKey < entries[j].CacheKey
+	})
+	return entries, nil
+}
+
+// ListCachedCategoriesBySources returns cached entries whose source matches
+// any entry in sources, ordered by source priority (user > learned > llm),
+// HitCount DESC, LastUsedAt DESC, CacheKey ASC.
+func (m *MockRepository) ListCachedCategoriesBySources(sources []string, limit int) ([]CategoryCacheEntry, error) {
+	allowed := make(map[string]struct{}, len(sources))
+	for _, src := range sources {
+		if clean := strings.ToLower(strings.TrimSpace(src)); clean != "" {
+			allowed[clean] = struct{}{}
+		}
+	}
+	if len(allowed) == 0 {
+		return []CategoryCacheEntry{}, nil
+	}
+
+	entries := make([]CategoryCacheEntry, 0, len(m.categoryCache))
+	for _, entry := range m.categoryCache {
+		src := strings.ToLower(strings.TrimSpace(entry.Source))
+		if _, ok := allowed[src]; !ok {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		ri := SourceRank(strings.ToLower(entries[i].Source))
+		rj := SourceRank(strings.ToLower(entries[j].Source))
+		if ri != rj {
+			return ri > rj
+		}
+		if entries[i].HitCount != entries[j].HitCount {
+			return entries[i].HitCount > entries[j].HitCount
+		}
+		if !entries[i].LastUsedAt.Equal(entries[j].LastUsedAt) {
+			return entries[i].LastUsedAt.After(entries[j].LastUsedAt)
+		}
+		return entries[i].CacheKey < entries[j].CacheKey
+	})
+	if limit > 0 && len(entries) > limit {
+		entries = entries[:limit]
+	}
+	return entries, nil
+}
+
 // DeleteCachedCategories removes entries whose cache_key or item_name contains pattern.
 func (m *MockRepository) DeleteCachedCategories(pattern string) (int64, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(pattern))

@@ -91,11 +91,12 @@ type ClaudeCLIConfig struct {
 // items are categorized. Provider may be "openai", "anthropic", "claude-cli",
 // or "" (auto-detect from configured API keys or custom OpenAI base_url).
 type CategorizerConfig struct {
-	Provider          string               `yaml:"provider"`
-	CacheEnabled      *bool                `yaml:"cache_enabled"`
-	ExcludeCategories []string             `yaml:"exclude_categories"`
-	PromptHints       []string             `yaml:"prompt_hints"`
-	Rules             []CategorizationRule `yaml:"rules"`
+	Provider           string               `yaml:"provider"`
+	CacheEnabled       *bool                `yaml:"cache_enabled"`
+	MaxFewShotExamples *int                 `yaml:"max_few_shot_examples"`
+	ExcludeCategories  []string             `yaml:"exclude_categories"`
+	PromptHints        []string             `yaml:"prompt_hints"`
+	Rules              []CategorizationRule `yaml:"rules"`
 }
 
 // IsCacheEnabled reports whether persistent item categorization caching is enabled.

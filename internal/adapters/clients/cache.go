@@ -7,14 +7,22 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
+// maxFewShotCandidateLoad bounds how many confirmed (user/learned) rows
+// StorageCache loads from SQLite for domain few-shot ranking.
+const maxFewShotCandidateLoad = 500
+
 // StorageCache adapts storage.CategoryCacheRepository to categorizer.RichCache
-// so recurring items reuse previously assigned categories across CLI runs.
+// and categorizer.ExampleProvider so recurring items reuse previously assigned
+// categories and confirmed examples inform future LLM prompts.
 type StorageCache struct {
 	repo   storage.CategoryCacheRepository
 	logger *slog.Logger
 }
 
-var _ categorizer.RichCache = (*StorageCache)(nil)
+var (
+	_ categorizer.RichCache       = (*StorageCache)(nil)
+	_ categorizer.ExampleProvider = (*StorageCache)(nil)
+)
 
 // NewStorageCache creates a persistent categorizer cache backed by repo.
 func NewStorageCache(repo storage.CategoryCacheRepository, logger *slog.Logger) *StorageCache {
@@ -85,4 +93,31 @@ func (c *StorageCache) ReplaceStale(key, itemName, categoryID, categoryName, mod
 	}); err != nil {
 		c.logger.Warn("Failed to replace stale categorization cache entry", "key", key, "error", err)
 	}
+}
+
+// ListExamples loads confirmed (user/learned) cached entries so the domain
+// categorizer can inject relevant few-shot examples into LLM prompts.
+func (c *StorageCache) ListExamples() []categorizer.Example {
+	if c == nil || c.repo == nil {
+		return nil
+	}
+	entries, err := c.repo.ListCachedCategoriesBySources(
+		[]string{storage.CacheSourceUser, storage.CacheSourceLearned},
+		maxFewShotCandidateLoad,
+	)
+	if err != nil {
+		c.logger.Warn("Failed to load few-shot examples from categorization cache", "error", err)
+		return nil
+	}
+	examples := make([]categorizer.Example, 0, len(entries))
+	for _, e := range entries {
+		examples = append(examples, categorizer.Example{
+			ItemName:     e.ItemName,
+			CategoryID:   e.CategoryID,
+			CategoryName: e.CategoryName,
+			Source:       e.Source,
+			HitCount:     e.HitCount,
+		})
+	}
+	return examples
 }

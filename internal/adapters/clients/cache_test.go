@@ -42,6 +42,10 @@ func (f *failingCacheRepo) UpsertCachedCategoryPreserving(*storage.CategoryCache
 	return false, f.err
 }
 
+func (f *failingCacheRepo) ListCachedCategoriesBySources([]string, int) ([]storage.CategoryCacheEntry, error) {
+	return nil, f.err
+}
+
 func TestStorageCache_PersistsAcrossCategorizerInstances(t *testing.T) {
 	repo := storage.NewMockRepository()
 	cache := NewStorageCache(repo, discardLogger())
@@ -128,4 +132,31 @@ func TestStorageCache_SelfHealsDeletedMonarchCategoryEvenWhenUserOrLearned(t *te
 	_, err = cat.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
 	assert.Equal(t, 1, chat.calls, "stale user/learned entry pointing to deleted category must self-heal")
+}
+
+func TestStorageCache_ListExamples(t *testing.T) {
+	repo := storage.NewMockRepository()
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey: "user milk", ItemName: "User Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceUser,
+	}))
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey: "learned food", ItemName: "Learned Food", CategoryID: "cat_pets", CategoryName: "Pets", Source: storage.CacheSourceLearned,
+	}))
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey: "llm item", ItemName: "LLM Item", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM,
+	}))
+
+	cache := NewStorageCache(repo, discardLogger())
+	examples := cache.ListExamples()
+	require.Len(t, examples, 2)
+	assert.Equal(t, "User Milk", examples[0].ItemName)
+	assert.Equal(t, categorizer.SourceUser, examples[0].Source)
+	assert.Equal(t, "Learned Food", examples[1].ItemName)
+	assert.Equal(t, categorizer.SourceLearned, examples[1].Source)
+
+	// Error and nil safety.
+	assert.Nil(t, NewStorageCache(&failingCacheRepo{err: errors.New("db error")}, discardLogger()).ListExamples())
+	assert.Nil(t, NewStorageCache(nil, nil).ListExamples())
+	var nilCache *StorageCache
+	assert.Nil(t, nilCache.ListExamples())
 }

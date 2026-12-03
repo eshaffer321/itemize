@@ -138,12 +138,16 @@ const DefaultMaxBatchSize = 25
 
 // Categorizer handles item categorization using a pluggable LLM backend.
 type Categorizer struct {
-	client       ChatClient
-	cache        Cache
-	Model        string
-	promptHints  []string
-	rules        []Rule
-	maxBatchSize int
+	client             ChatClient
+	cache              Cache
+	Model              string
+	promptHints        []string
+	rules              []Rule
+	maxBatchSize       int
+	examples           []Example
+	examplesSet        bool
+	exampleProvider    ExampleProvider
+	maxFewShotExamples int
 }
 
 // NewCategorizer creates a new categorizer
@@ -153,11 +157,44 @@ func NewCategorizer(client ChatClient, cache Cache, model string) *Categorizer {
 	}
 
 	return &Categorizer{
-		client:       client,
-		cache:        cache,
-		Model:        model,
-		maxBatchSize: DefaultMaxBatchSize,
+		client:             client,
+		cache:              cache,
+		Model:              model,
+		maxBatchSize:       DefaultMaxBatchSize,
+		maxFewShotExamples: DefaultMaxFewShotExamples,
 	}
+}
+
+// SetExamples configures static few-shot examples (typically user/learned cache
+// entries) and overrides dynamic ExampleProvider lookups. Passing nil or an
+// empty slice clears static examples and disables provider fallback.
+func (c *Categorizer) SetExamples(examples []Example) {
+	c.examples = append([]Example(nil), examples...)
+	c.examplesSet = true
+}
+
+// SetExampleProvider configures a dynamic source of few-shot examples.
+func (c *Categorizer) SetExampleProvider(provider ExampleProvider) {
+	c.exampleProvider = provider
+}
+
+// SetMaxFewShotExamples bounds how many few-shot examples are injected into
+// each LLM prompt. Values <= 0 disable few-shot injection; values above
+// MaxFewShotExampleLimit are clamped.
+func (c *Categorizer) SetMaxFewShotExamples(n int) {
+	if n <= 0 {
+		c.maxFewShotExamples = 0
+		return
+	}
+	if n > MaxFewShotExampleLimit {
+		n = MaxFewShotExampleLimit
+	}
+	c.maxFewShotExamples = n
+}
+
+// MaxFewShotExamples returns the configured per-prompt few-shot example cap.
+func (c *Categorizer) MaxFewShotExamples() int {
+	return c.maxFewShotExamples
 }
 
 // SetMaxBatchSize sets the maximum number of uncached items sent per LLM request.
@@ -414,6 +451,22 @@ func isReasoningModel(model string) bool {
 	return err == nil && generation >= 5
 }
 
+func (c *Categorizer) resolveExampleCandidates() []Example {
+	if c.maxFewShotExamples <= 0 {
+		return nil
+	}
+	if c.examplesSet {
+		return c.examples
+	}
+	if c.exampleProvider != nil {
+		return c.exampleProvider.ListExamples()
+	}
+	if ep, ok := c.cache.(ExampleProvider); ok {
+		return ep.ListExamples()
+	}
+	return nil
+}
+
 // buildPrompt creates the prompt for the LLM
 func (c *Categorizer) buildPrompt(items []Item, categories []Category) string {
 	var itemsList strings.Builder
@@ -436,11 +489,19 @@ func (c *Categorizer) buildPrompt(items []Item, categories []Category) string {
 		}
 	}
 
-	var extraHints strings.Builder
+	var extraContext strings.Builder
+	selectedExamples := selectFewShotExamples(items, categories, c.resolveExampleCandidates(), c.maxFewShotExamples)
+	if len(selectedExamples) > 0 {
+		extraContext.WriteString("\nConfirmed User Categorization Examples (follow these conventions for similar items):\n")
+		for _, ex := range selectedExamples {
+			fmt.Fprintf(&extraContext, "- %q -> %s (ID: %s)\n", ex.ItemName, ex.CategoryName, ex.CategoryID)
+		}
+	}
+
 	if len(c.promptHints) > 0 {
-		extraHints.WriteString("\nUser-Specific Instructions (follow these closely):\n")
+		extraContext.WriteString("\nUser-Specific Instructions (follow these closely):\n")
 		for _, hint := range c.promptHints {
-			fmt.Fprintf(&extraHints, "- %s\n", hint)
+			fmt.Fprintf(&extraContext, "- %s\n", hint)
 		}
 	}
 
@@ -472,7 +533,7 @@ Return the result as a JSON object with this structure:
       "confidence": 0.95
     }
   ]
-}`, itemsList.String(), categoriesList.String(), extraHints.String())
+}`, itemsList.String(), categoriesList.String(), extraContext.String())
 
 	return prompt
 }

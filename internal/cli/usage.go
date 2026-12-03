@@ -38,6 +38,8 @@ Commands:
   cache delete <pattern>
               Delete cached item mappings matching pattern
   cache clear Clear all cached item mappings
+  cache suggest-rules [-min-hits N] [-limit N]
+              Suggest deterministic config.yaml rules from user/learned cache entries
   unmatched [list|dismiss|clear]
               Inspect, retry, or dismiss unmatched orders awaiting Monarch charges
   learn [-days N] [-dry-run] [-provider P] [-yes] [-include-multi-item]

@@ -212,3 +212,85 @@ func TestMockRepository_CategoryCache(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), cleared)
 }
+
+func TestCategoryCache_ListBySources(t *testing.T) {
+	seed := func(t *testing.T, repo CategoryCacheRepository) {
+		t.Helper()
+		require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+			CacheKey: "llm item", ItemName: "LLM Item",
+			CategoryID: "cat_1", CategoryName: "Groceries", Source: CacheSourceLLM,
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+			CacheKey: "learned low", ItemName: "Learned Low",
+			CategoryID: "cat_1", CategoryName: "Groceries", Source: CacheSourceLearned,
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+			CacheKey: "learned high", ItemName: "Learned High",
+			CategoryID: "cat_1", CategoryName: "Groceries", Source: CacheSourceLearned,
+		}))
+		// Bump hit counts on learned high and user b.
+		for range 3 {
+			_, err := repo.GetCachedCategory("learned high")
+			require.NoError(t, err)
+		}
+		require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+			CacheKey: "user b", ItemName: "User B",
+			CategoryID: "cat_2", CategoryName: "Pets", Source: CacheSourceUser,
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+			CacheKey: "user a", ItemName: "User A",
+			CategoryID: "cat_2", CategoryName: "Pets", Source: CacheSourceUser,
+		}))
+		_, err := repo.GetCachedCategory("user a")
+		require.NoError(t, err)
+		for range 2 {
+			_, err = repo.GetCachedCategory("user b")
+			require.NoError(t, err)
+		}
+	}
+
+	assertBehavior := func(t *testing.T, repo CategoryCacheRepository) {
+		t.Helper()
+		seed(t, repo)
+
+		// Empty/whitespace sources return empty slice without error.
+		empty, err := repo.ListCachedCategoriesBySources(nil, 10)
+		require.NoError(t, err)
+		assert.Empty(t, empty)
+		emptyWS, err := repo.ListCachedCategoriesBySources([]string{"  ", ""}, 10)
+		require.NoError(t, err)
+		assert.Empty(t, emptyWS)
+
+		// Filter user + learned (excludes llm), deduplicates sources, and orders:
+		// user (b hit_count=2 before a hit_count=1) -> learned (high hit_count=3 -> low hit_count=0).
+		got, err := repo.ListCachedCategoriesBySources([]string{"  USER ", CacheSourceLearned, "user"}, 0)
+		require.NoError(t, err)
+		require.Len(t, got, 4)
+		keys := []string{got[0].CacheKey, got[1].CacheKey, got[2].CacheKey, got[3].CacheKey}
+		assert.Equal(t, []string{"user b", "user a", "learned high", "learned low"}, keys)
+
+		// Limit caps results.
+		limited, err := repo.ListCachedCategoriesBySources([]string{CacheSourceUser, CacheSourceLearned}, 2)
+		require.NoError(t, err)
+		require.Len(t, limited, 2)
+		assert.Equal(t, []string{"user b", "user a"}, []string{limited[0].CacheKey, limited[1].CacheKey})
+
+		// ListAllCachedCategories returns all 5 rows (including llm).
+		allRows, err := repo.ListAllCachedCategories()
+		require.NoError(t, err)
+		assert.Len(t, allRows, 5)
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		tmpDB := createTempDB(t)
+		defer os.Remove(tmpDB)
+		store, err := NewStorage(tmpDB)
+		require.NoError(t, err)
+		defer store.Close()
+		assertBehavior(t, store)
+	})
+
+	t.Run("mock", func(t *testing.T) {
+		assertBehavior(t, NewMockRepository())
+	})
+}

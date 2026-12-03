@@ -456,3 +456,33 @@ categorizer:
 	assert.Equal(t, "sonnet", fromEnv.ClaudeCLI.Model)
 	assert.Equal(t, "claude-cli", fromEnv.Categorizer.Provider)
 }
+
+func TestCategorizerConfig_MaxFewShotExamplesYAML(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	t.Run("omitted leaves nil default", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "omitted.yaml")
+		require.NoError(t, os.WriteFile(p, []byte("categorizer:\n  provider: openai\n"), 0600))
+		cfg, err := Load(p)
+		require.NoError(t, err)
+		assert.Nil(t, cfg.Categorizer.MaxFewShotExamples)
+	})
+
+	t.Run("explicit zero disables few-shot injection", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "zero.yaml")
+		require.NoError(t, os.WriteFile(p, []byte("categorizer:\n  max_few_shot_examples: 0\n"), 0600))
+		cfg, err := Load(p)
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Categorizer.MaxFewShotExamples)
+		assert.Equal(t, 0, *cfg.Categorizer.MaxFewShotExamples)
+	})
+
+	t.Run("positive integer sets custom cap", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "positive.yaml")
+		require.NoError(t, os.WriteFile(p, []byte("categorizer:\n  max_few_shot_examples: 8\n"), 0600))
+		cfg, err := Load(p)
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Categorizer.MaxFewShotExamples)
+		assert.Equal(t, 8, *cfg.Categorizer.MaxFewShotExamples)
+	})
+}

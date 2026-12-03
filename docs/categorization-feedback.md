@@ -18,10 +18,13 @@ itemize cache list -limit 500            # raise the output limit
 itemize cache list milk                  # filter cached items by substring
 itemize cache delete "dog food"          # delete matching cached items
 itemize cache clear                      # delete all cached items
+itemize cache suggest-rules              # suggest config.yaml rules from user/learned items
 ```
 
 - Pass `-no-cache` on any sync command to bypass reading the cache for a single run, or set `categorizer.cache_enabled: false` in `config.yaml` to disable caching globally.
 - During normal sync output, any item resolved from SQLite prints `[cache]` regardless of whether its stored `source` column is `user`, `learned`, or `llm` (`itemize cache list` shows the exact `SOURCE` column). `[user]` prints inline only when you reassign an item during an active `-interactive` session.
+- **Few-shot LLM examples:** Confirmed `user` and `learned` cache entries whose Monarch categories remain active are automatically selected by token similarity (capped at `15` per prompt by default, configurable via `categorizer.max_few_shot_examples` in `config.yaml`, `0` to disable) and injected as few-shot examples when categorizing new or slightly renamed items.
+- **Rule promotion (`suggest-rules`):** `itemize cache suggest-rules [-min-hits 2] [-limit 25]` scans `user` and `learned` entries not already covered by `categorizer.rules` and outputs copy-pasteable YAML `contains` (for conflict-free shared phrases) and `exact` rules.
 
 ---
 

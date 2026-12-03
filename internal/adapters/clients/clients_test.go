@@ -277,6 +277,46 @@ func TestNewClientsWithCache_WiresRulesAndExcludeCategories(t *testing.T) {
 	assert.NotNil(t, c.Categorizer)
 }
 
+func TestNewClientsWithCache_WiresMaxFewShotExamples(t *testing.T) {
+	clearLLMEnv(t)
+	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
+
+	t.Run("omitted defaults to DefaultMaxFewShotExamples", func(t *testing.T) {
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
+		}
+		c, err := NewClientsWithCache(cfg, nil)
+		require.NoError(t, err)
+		assert.Equal(t, categorizer.DefaultMaxFewShotExamples, c.Categorizer.MaxFewShotExamples())
+	})
+
+	t.Run("explicit zero disables few-shot injection", func(t *testing.T) {
+		zero := 0
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
+			Categorizer: config.CategorizerConfig{
+				MaxFewShotExamples: &zero,
+			},
+		}
+		c, err := NewClientsWithCache(cfg, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 0, c.Categorizer.MaxFewShotExamples())
+	})
+
+	t.Run("custom positive value is wired and clamped", func(t *testing.T) {
+		custom := 8
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
+			Categorizer: config.CategorizerConfig{
+				MaxFewShotExamples: &custom,
+			},
+		}
+		c, err := NewClientsWithCache(cfg, nil)
+		require.NoError(t, err)
+		assert.Equal(t, 8, c.Categorizer.MaxFewShotExamples())
+	})
+}
+
 func TestNewClients_DefaultMemoryCache(t *testing.T) {
 	clearLLMEnv(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
