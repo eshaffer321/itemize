@@ -129,6 +129,61 @@ func (s *Storage) ListCachedCategories(filter string, limit int) ([]CategoryCach
 	if err != nil {
 		return nil, err
 	}
+	return scanCategoryCacheRows(rows)
+}
+
+// ListCachedCategoriesBySources lists cached mappings whose source is in
+// sources (e.g., "user", "learned"), ordered by source priority
+// (user > learned > llm), hit_count DESC, last_used_at DESC, cache_key ASC.
+// When limit <= 0, all matching rows are returned.
+func (s *Storage) ListCachedCategoriesBySources(sources []string, limit int) ([]CategoryCacheEntry, error) {
+	seen := make(map[string]struct{}, len(sources))
+	normalized := make([]string, 0, len(sources))
+	for _, src := range sources {
+		clean := strings.ToLower(strings.TrimSpace(src))
+		if clean == "" {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		normalized = append(normalized, clean)
+	}
+	if len(normalized) == 0 {
+		return []CategoryCacheEntry{}, nil
+	}
+
+	placeholders := make([]string, len(normalized))
+	args := make([]any, 0, len(normalized)+1)
+	for i, src := range normalized {
+		placeholders[i] = "?"
+		args = append(args, src)
+	}
+
+	var b strings.Builder
+	b.WriteString(`SELECT cache_key, item_name, category_id, category_name, source, model,
+			       hit_count, created_at, updated_at, last_used_at
+			FROM item_category_cache
+			WHERE LOWER(source) IN (`)
+	b.WriteString(strings.Join(placeholders, ","))
+	b.WriteString(`)
+			ORDER BY `)
+	_, _ = fmt.Fprintf(&b, sourceRankSQL, "LOWER(source)")
+	b.WriteString(` DESC, hit_count DESC, last_used_at DESC, cache_key ASC`)
+	if limit > 0 {
+		b.WriteString(` LIMIT ?`)
+		args = append(args, limit)
+	}
+
+	rows, err := s.db.Query(b.String(), args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanCategoryCacheRows(rows)
+}
+
+func scanCategoryCacheRows(rows *sql.Rows) ([]CategoryCacheEntry, error) {
 	defer func() { _ = rows.Close() }()
 
 	entries := make([]CategoryCacheEntry, 0)

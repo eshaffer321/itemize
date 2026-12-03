@@ -131,10 +131,11 @@ itemize walmart -review-low -days 14
 itemize learn -dry-run
 itemize learn -days 14
 
-# Inspect or prune the local SQLite item -> category cache
+# Inspect or prune the local SQLite item -> category cache, or promote corrections to rules
 itemize cache list
 itemize cache list milk
 itemize cache delete "dog food"
+itemize cache suggest-rules
 
 # Assign Monarch household transaction owners per provider or account
 itemize owners

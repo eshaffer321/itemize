@@ -90,6 +90,7 @@ claude_cli:
 categorizer:
   provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "anthropic" | "claude-cli" | "" (auto-detect)
   cache_enabled: true                   # persist item -> category mappings in SQLite
+  max_few_shot_examples: 15             # confirmed user/learned examples injected per LLM prompt (0 disables, max 50)
   exclude_categories:
     - "[TEMP] Amazon"
   prompt_hints:
@@ -123,7 +124,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 
 1. **Deterministic `categorizer.rules`:** Evaluated in order before the cache or LLM. Each rule sets one matcher (`exact`, `contains`, or `regex`, matched against item names; `exact` and `contains` are case-insensitive), an optional `provider` filter, and the exact Monarch `category` name. Run `itemize doctor` to validate regex syntax and verify every referenced category exists in your Monarch account.
 2. **SQLite item cache (`monarch_sync.db`):** Reuses previously resolved item-to-category mappings (`user > learned > llm` precedence). Pass `-no-cache` to bypass for a single run, or set `categorizer.cache_enabled: false`. See [Categorization Feedback](categorization-feedback.md).
-3. **LLM backend (OpenAI or Anthropic Claude):** Called only for items not covered by rules or cache. Categories listed in `categorizer.exclude_categories` (plus income, transfer, and disabled Monarch categories) are excluded from the prompt.
+3. **LLM backend (OpenAI or Anthropic Claude):** Called only for items not covered by rules or cache. Categories listed in `categorizer.exclude_categories` (plus income, transfer, and disabled Monarch categories) are excluded from the prompt, and up to `categorizer.max_few_shot_examples` (`15` by default) active `user`/`learned` cache entries are injected as few-shot examples.
 
 ### LLM backend selection
 
@@ -155,6 +156,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize cache list [-limit N] [filter]` | List cached item-to-category mappings (default limit `200`) |
 | `itemize cache delete <pattern>` | Delete cached mappings matching `<pattern>` |
 | `itemize cache clear` | Clear all cached item-to-category mappings |
+| `itemize cache suggest-rules [-min-hits N] [-limit N]` | Suggest deterministic `config.yaml` rules from `user`/`learned` cache entries |
 | `itemize learn [flags]` | Import manual category corrections from Monarch into the local cache |
 | `itemize owners [list\|set\|clear]` | List or assign Monarch household transaction owners per provider/account |
 | `itemize serve [-port 8080] [-verbose]` | Run the local HTTP sync API server |

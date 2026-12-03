@@ -180,6 +180,12 @@ type CategoryCacheRepository interface {
 	// substring filter on item_name, cache_key, or category_name.
 	ListCachedCategories(filter string, limit int) ([]CategoryCacheEntry, error)
 
+	// ListCachedCategoriesBySources lists cached mappings whose source is in
+	// sources (e.g., "user", "learned"), ordered by source priority
+	// (user > learned > llm), hit_count DESC, last_used_at DESC, cache_key ASC.
+	// When limit <= 0, all matching rows are returned.
+	ListCachedCategoriesBySources(sources []string, limit int) ([]CategoryCacheEntry, error)
+
 	// DeleteCachedCategories removes entries whose cache_key or item_name contains
 	// pattern (case-insensitive) and returns the number of rows deleted.
 	DeleteCachedCategories(pattern string) (int64, error)

@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
 func TestRunCacheCommand_ListDeleteClear(t *testing.T) {
@@ -65,4 +68,73 @@ func TestRunCacheCommand_ValidationErrors(t *testing.T) {
 	require.Error(t, RunCacheCommand(repo, []string{"unknown"}, &out))
 	require.Error(t, RunCacheCommand(repo, []string{"delete"}, &out))
 	require.Error(t, RunCacheCommand(repo, []string{"clear", "extra"}, &out))
+	require.Error(t, RunCacheCommand(repo, []string{"suggest-rules", "extra"}, &out))
+	require.Error(t, RunCacheCommand(repo, []string{"suggest-rules", "-min-hits", "0"}, &out))
+	require.Error(t, RunCacheCommand(repo, []string{"suggest-rules", "-limit", "0"}, &out))
+	require.Error(t, RunCacheCommand(repo, []string{"suggest-rules", "-bogus"}, &out))
+}
+
+func TestRunCacheCommand_SuggestRules(t *testing.T) {
+	t.Run("empty state prints friendly message", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "llm milk", ItemName: "LLM Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM,
+		}))
+
+		var out bytes.Buffer
+		require.NoError(t, RunCacheCommand(repo, []string{"suggest-rules"}, &out))
+		assert.Contains(t, out.String(), "No new rule suggestions found")
+	})
+
+	t.Run("emits valid YAML skipping existing rules and handling special characters", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		// Two dog food items -> contains rule.
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "kirkland dog food", ItemName: "Kirkland Dog Food", CategoryID: "cat_pets", CategoryName: "Pets", Source: storage.CacheSourceUser,
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "blue buffalo dog food", ItemName: "Blue Buffalo Dog Food", CategoryID: "cat_pets", CategoryName: "Pets", Source: storage.CacheSourceLearned,
+		}))
+		// Single high-hit item with special YAML characters (colon, quotes, hash, newline).
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "special: \"item\" #1\nline2", ItemName: "Special: \"Item\" #1\nline2", CategoryID: "cat_home", CategoryName: "Home: Supplies & #Care", Source: storage.CacheSourceUser,
+		}))
+		for range 3 {
+			_, err := repo.GetCachedCategory("special: \"item\" #1\nline2")
+			require.NoError(t, err)
+		}
+		// Existing rule covers cat litter -> skipped.
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "tidy cats cat litter", ItemName: "Tidy Cats Cat Litter", CategoryID: "cat_pets", CategoryName: "Pets", Source: storage.CacheSourceUser,
+		}))
+		for range 3 {
+			_, err := repo.GetCachedCategory("tidy cats cat litter")
+			require.NoError(t, err)
+		}
+
+		existing := []config.CategorizationRule{
+			{Contains: "cat litter", Category: "Pets"},
+		}
+		var out bytes.Buffer
+		require.NoError(t, RunCacheCommandWithRules(repo, existing, []string{"suggest-rules", "-min-hits", "2", "-limit", "10"}, &out))
+
+		rendered := out.String()
+		assert.Contains(t, rendered, "categorizer:")
+		assert.Contains(t, rendered, "rules:")
+		assert.Contains(t, rendered, `contains: "dog food"`)
+		assert.NotContains(t, rendered, "cat litter")
+
+		// Verify the emitted YAML round-trips cleanly through config.Config and CompileCategorizerRules.
+		var parsed config.Config
+		require.NoError(t, yaml.Unmarshal([]byte(rendered), &parsed))
+		require.Len(t, parsed.Categorizer.Rules, 2)
+		assert.Equal(t, "dog food", parsed.Categorizer.Rules[0].Contains)
+		assert.Equal(t, "Pets", parsed.Categorizer.Rules[0].Category)
+		assert.Equal(t, "Special: \"Item\" #1\nline2", parsed.Categorizer.Rules[1].Exact)
+		assert.Equal(t, "Home: Supplies & #Care", parsed.Categorizer.Rules[1].Category)
+
+		compiled, err := clients.CompileCategorizerRules(parsed.Categorizer.Rules)
+		require.NoError(t, err)
+		require.Len(t, compiled, 2)
+	})
 }

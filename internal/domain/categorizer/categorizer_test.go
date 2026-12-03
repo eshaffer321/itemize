@@ -926,3 +926,92 @@ func TestCategorizer_CategorizeItems_NilOrEmptyResponseReturnsError(t *testing.T
 		})
 	}
 }
+
+type stubExampleCache struct {
+	MockCache
+	examples []Example
+}
+
+func (s *stubExampleCache) ListExamples() []Example {
+	return s.examples
+}
+
+type stubExampleProvider struct {
+	examples []Example
+}
+
+func (s *stubExampleProvider) ListExamples() []Example {
+	return s.examples
+}
+
+func TestCategorizer_FewShotPromptInjection(t *testing.T) {
+	categories := []Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_pets", Name: "Pets"},
+	}
+
+	respJSON, err := json.Marshal(CategorizationResult{
+		Categorizations: []ItemCategorization{
+			{ItemName: "Organic Oat Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.94},
+		},
+	})
+	require.NoError(t, err)
+
+	t.Run("uses cache ExampleProvider and includes prompt hints alongside examples", func(t *testing.T) {
+		var capturedPrompt string
+		client := &stubChunkClient{fn: func(_ context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
+			capturedPrompt = req.Messages[1].Content
+			return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(respJSON)}}}}, nil
+		}}
+
+		cache := &stubExampleCache{
+			examples: []Example{
+				{ItemName: "Organic Almond Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Source: SourceUser, HitCount: 3},
+				{ItemName: "Stale Deleted Item", CategoryID: "cat_deleted", CategoryName: "Deleted", Source: SourceUser, HitCount: 5},
+				{ItemName: "LLM Ignored", CategoryID: "cat_pets", CategoryName: "Pets", Source: SourceLLM, HitCount: 10},
+			},
+		}
+		cache.On("Get", "organic oat milk").Return("", false)
+		cache.On("Set", "organic oat milk", "cat_groc").Return()
+
+		cat := NewCategorizer(client, cache, "gpt-4o-mini")
+		cat.SetPromptHints([]string{"Always put plant milk in Groceries."})
+
+		_, err := cat.CategorizeItems(context.Background(), []Item{{Name: "Organic Oat Milk", Price: 4.99}}, categories)
+		require.NoError(t, err)
+
+		assert.Contains(t, capturedPrompt, "Confirmed User Categorization Examples (follow these conventions for similar items):")
+		assert.Contains(t, capturedPrompt, `"Organic Almond Milk" -> Groceries (ID: cat_groc)`)
+		assert.NotContains(t, capturedPrompt, "Stale Deleted Item")
+		assert.NotContains(t, capturedPrompt, "LLM Ignored")
+		assert.Contains(t, capturedPrompt, "User-Specific Instructions (follow these closely):")
+		assert.Contains(t, capturedPrompt, "Always put plant milk in Groceries.")
+	})
+
+	t.Run("SetExamples overrides ExampleProvider and SetMaxFewShotExamples(0) disables injection", func(t *testing.T) {
+		var capturedPrompt string
+		client := &stubChunkClient{fn: func(_ context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
+			capturedPrompt = req.Messages[1].Content
+			return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(respJSON)}}}}, nil
+		}}
+
+		cat := NewCategorizer(client, nil, "gpt-4o-mini")
+		cat.SetExampleProvider(&stubExampleProvider{
+			examples: []Example{{ItemName: "Provider Example", CategoryID: "cat_pets", Source: SourceUser, HitCount: 2}},
+		})
+		cat.SetExamples([]Example{
+			{ItemName: "Static Override Example", CategoryID: "cat_groc", Source: SourceLearned, HitCount: 1},
+		})
+
+		_, err := cat.CategorizeItems(context.Background(), []Item{{Name: "Organic Oat Milk", Price: 4.99}}, categories)
+		require.NoError(t, err)
+		assert.Contains(t, capturedPrompt, `"Static Override Example" -> Groceries (ID: cat_groc)`)
+		assert.NotContains(t, capturedPrompt, "Provider Example")
+
+		// Zero disables few-shot injection completely.
+		cat.SetMaxFewShotExamples(0)
+		_, err = cat.CategorizeItems(context.Background(), []Item{{Name: "Organic Oat Milk", Price: 4.99}}, categories)
+		require.NoError(t, err)
+		assert.NotContains(t, capturedPrompt, "Confirmed User Categorization Examples")
+	})
+}

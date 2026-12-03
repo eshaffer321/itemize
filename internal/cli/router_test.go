@@ -349,6 +349,7 @@ func TestRouter_Cache(t *testing.T) {
 		{"cache", "list", "foo"},
 		{"cache", "delete", "bar"},
 		{"cache", "clear"},
+		{"cache", "suggest-rules"},
 	} {
 		t.Run(strings.Join(sub, " "), func(t *testing.T) {
 			var gotArgs []string

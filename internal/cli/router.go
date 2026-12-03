@@ -728,7 +728,11 @@ func defaultRunCache(cfg *config.Config, args []string, out io.Writer) error {
 	}
 	defer func() { _ = store.Close() }()
 
-	return RunCacheCommand(store, args, out)
+	var existingRules []config.CategorizationRule
+	if cfg != nil {
+		existingRules = cfg.Categorizer.Rules
+	}
+	return RunCacheCommandWithRules(store, existingRules, args, out)
 }
 
 func defaultRunUnmatched(cfg *config.Config, args []string, out io.Writer) error {

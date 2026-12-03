@@ -151,6 +151,9 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 	cat := categorizer.NewCategorizer(chatClient, cache, model)
 	cat.SetPromptHints(cfg.Categorizer.PromptHints)
 	cat.SetRules(rules)
+	if cfg.Categorizer.MaxFewShotExamples != nil {
+		cat.SetMaxFewShotExamples(*cfg.Categorizer.MaxFewShotExamples)
+	}
 
 	syncTag := strings.TrimSpace(cfg.GetAPIKey(cfg.Monarch.SyncTag, "MONARCH_SYNC_TAG"))
 	syncTagColor := modelOrDefault(
