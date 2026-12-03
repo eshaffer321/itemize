@@ -90,9 +90,11 @@ type MonarchStatus struct {
 
 // LLMStatus summarizes LLM provider selection and health.
 type LLMStatus struct {
-	Provider string
-	Model    string
-	Warnings []string
+	Provider      string
+	Model         string
+	Endpoint      string
+	OfflineDetail string
+	Warnings      []string
 }
 
 // ProviderOutcome is returned by a concrete provider health check.
@@ -446,8 +448,15 @@ func runCategorizerCheck(
 	allWarnings = append(allWarnings, ruleWarnings...)
 
 	base := fmt.Sprintf("%s (%s)", llmStatus.Provider, llmStatus.Model)
+	if endpoint := strings.TrimSpace(llmStatus.Endpoint); endpoint != "" {
+		base += " · " + endpoint
+	}
 	if offline {
-		base += " · key configured (offline)"
+		offlineDetail := strings.TrimSpace(llmStatus.OfflineDetail)
+		if offlineDetail == "" {
+			offlineDetail = "key configured (offline)"
+		}
+		base += " · " + offlineDetail
 	}
 	if len(cfg.Categorizer.Rules) > 0 && len(ruleWarnings) == 0 {
 		if len(cfg.Categorizer.Rules) == 1 {
@@ -575,13 +584,23 @@ func runProviderCheck(
 }
 
 func categorizerFixHint(cfg *config.Config) string {
-	switch strings.ToLower(strings.TrimSpace(cfg.Categorizer.Provider)) {
+	provider := strings.ToLower(strings.TrimSpace(cfg.GetAPIKey(cfg.Categorizer.Provider, "CATEGORIZER_PROVIDER")))
+	hasCustomBaseURL := clients.IsCustomOpenAIBaseURL(cfg.GetAPIKey(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL"))
+	switch provider {
 	case "openai":
+		if hasCustomBaseURL {
+			return `verify OPENAI_BASE_URL is reachable (and set OPENAI_API_KEY if required by your endpoint)`
+		}
 		return `export OPENAI_API_KEY="sk-..."`
 	case "anthropic":
 		return `export ANTHROPIC_API_KEY="sk-ant-..."`
+	case "claude-cli":
+		return `install Claude Code CLI and run 'claude auth login' (or set CLAUDE_CLI_BINARY)`
 	default:
-		return `set OPENAI_API_KEY or ANTHROPIC_API_KEY`
+		if hasCustomBaseURL {
+			return `verify OPENAI_BASE_URL is reachable (and set OPENAI_API_KEY if required by your endpoint)`
+		}
+		return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli`
 	}
 }
 

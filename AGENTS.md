@@ -50,9 +50,10 @@ go test ./internal/domain/categorizer/... -v   # single package
 Reads `config.yaml` or env vars:
 - `MONARCH_COOKIE` — required: a browser-copied Monarch session cookie (`sessionid=...; csrftoken=...`). The old `MONARCH_TOKEN` bearer token no longer works and is not read.
 - LLM categorizer — set **one** of:
-  - `OPENAI_API_KEY` (also `OPENAI_APIKEY`) with optional `OPENAI_MODEL` (default `gpt-6-luna`)
+  - `OPENAI_API_KEY` (also `OPENAI_APIKEY`) with optional `OPENAI_MODEL` (default `gpt-6-luna`) and optional `OPENAI_BASE_URL` (for Ollama/LM Studio/OpenRouter; `OPENAI_API_KEY` is optional when a custom `OPENAI_BASE_URL` is set)
   - `ANTHROPIC_API_KEY` (also `CLAUDE_API_KEY`) with optional `ANTHROPIC_MODEL` (default `claude-haiku-4-5`)
-- `CATEGORIZER_PROVIDER` — `openai` or `anthropic` to force a backend when both keys are set (auto-detected otherwise)
+  - `CATEGORIZER_PROVIDER=claude-cli` (zero API key; invokes local `claude` CLI with optional `CLAUDE_CLI_MODEL` and `CLAUDE_CLI_BINARY`)
+- `CATEGORIZER_PROVIDER` — `openai`, `anthropic`, or `claude-cli` to force a backend (auto-detected from API keys or custom `OPENAI_BASE_URL` otherwise)
 - SQLite DB auto-created at `monarch_sync.db`
 
 ## Architecture
@@ -63,13 +64,13 @@ Layered, with the domain core kept dependency-free. Flow: **CLI → application 
 internal/
   application/sync/   orchestrator + per-provider handlers (walmart, costco, amazon, simple)
   domain/             pure logic: categorizer/ (pluggable LLM backend), matcher/ (fuzzy), splitter/ (splits + tax)
-  adapters/           providers/ (walmart, costco, amazon, target) and clients/ (Monarch, openai/, anthropic/)
+  adapters/           providers/ (walmart, costco, amazon, target) and clients/ (Monarch, openai/, anthropic/, claudecli/)
   infrastructure/     config/, storage/ (SQLite + goose migrations), logging/ (slog)
   cli/                flag parsing + output
 ```
 
 The categorizer depends on a `ChatClient` interface; concrete LLM backends
-live under `internal/adapters/clients/{openai,anthropic}`. Selection happens
+live under `internal/adapters/clients/{openai,anthropic,claudecli}`. Selection happens
 in `internal/adapters/clients/clients.go:newChatClient`.
 
 Key entry points:

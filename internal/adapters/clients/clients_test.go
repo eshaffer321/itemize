@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
+	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -31,8 +32,9 @@ func discardLogger() *slog.Logger {
 func clearLLMEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
-		"OPENAI_API_KEY", "OPENAI_APIKEY",
+		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL",
 		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY",
+		"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
 	} {
 		t.Setenv(k, "")
 	}
@@ -352,4 +354,122 @@ func TestWrapMonarchError_AndIsMonarchAuthError(t *testing.T) {
 	serverErr := WrapMonarchError("load Monarch categories", errors.New("502 bad gateway"))
 	assert.False(t, IsMonarchAuthError(serverErr))
 	assert.Contains(t, serverErr.Error(), "failed to load Monarch categories")
+}
+
+func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
+	t.Run("auto-detect selects openai when custom OPENAI_BASE_URL is set without API key", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1/")
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{Model: "llama3.2"},
+		}
+
+		provider, model, client, warnings, err := SelectLLM(cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "openai", provider)
+		assert.Equal(t, "llama3.2", model)
+		assert.Empty(t, warnings)
+		oa, ok := client.(*openaiclient.Client)
+		require.True(t, ok)
+		assert.Equal(t, "http://localhost:11434/v1", oa.BaseURL())
+	})
+
+	t.Run("explicit openai with custom base_url in config works without API key", func(t *testing.T) {
+		clearLLMEnv(t)
+		cfg := &config.Config{
+			OpenAI:      config.OpenAIConfig{BaseURL: "http://127.0.0.1:1234/v1", Model: "qwen2.5"},
+			Categorizer: config.CategorizerConfig{Provider: "openai"},
+		}
+
+		provider, model, client, warnings, err := SelectLLM(cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "openai", provider)
+		assert.Equal(t, "qwen2.5", model)
+		assert.Empty(t, warnings)
+		oa, ok := client.(*openaiclient.Client)
+		require.True(t, ok)
+		assert.Equal(t, "http://127.0.0.1:1234/v1", oa.BaseURL())
+	})
+
+	t.Run("default OpenAI base URL still requires OPENAI_API_KEY", func(t *testing.T) {
+		clearLLMEnv(t)
+		cfg := &config.Config{
+			OpenAI:      config.OpenAIConfig{BaseURL: "https://api.openai.com/v1/"},
+			Categorizer: config.CategorizerConfig{Provider: "openai"},
+		}
+
+		_, _, _, _, err := SelectLLM(cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "OPENAI_API_KEY")
+	})
+
+	t.Run("invalid OPENAI_BASE_URL fails validation", func(t *testing.T) {
+		clearLLMEnv(t)
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{BaseURL: "localhost:11434/v1"},
+		}
+
+		_, _, _, _, err := SelectLLM(cfg)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid OPENAI_BASE_URL")
+	})
+
+	t.Run("custom OPENAI_BASE_URL plus ANTHROPIC_API_KEY prefers openai with warning", func(t *testing.T) {
+		clearLLMEnv(t)
+		cfg := &config.Config{
+			OpenAI:    config.OpenAIConfig{BaseURL: "http://localhost:11434/v1", Model: "llama3.2"},
+			Anthropic: config.AnthropicConfig{APIKey: "anth-key"},
+		}
+
+		provider, model, _, warnings, err := SelectLLM(cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "openai", provider)
+		assert.Equal(t, "llama3.2", model)
+		require.Len(t, warnings, 1)
+		assert.Contains(t, warnings[0], "OPENAI_BASE_URL")
+		assert.Contains(t, warnings[0], "CATEGORIZER_PROVIDER=anthropic")
+	})
+
+	t.Run("explicit claude-cli requires no API key and uses defaults", func(t *testing.T) {
+		clearLLMEnv(t)
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "  Claude-CLI  "},
+		}
+
+		provider, model, client, warnings, err := SelectLLM(cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "claude-cli", provider)
+		assert.Equal(t, defaultClaudeCLIModel, model)
+		assert.Empty(t, warnings)
+		cc, ok := client.(*claudecliclient.Client)
+		require.True(t, ok)
+		assert.Equal(t, claudecliclient.DefaultBinary, cc.Binary())
+	})
+
+	t.Run("explicit claude-cli overrides binary, model, and takes precedence over API keys", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("CATEGORIZER_PROVIDER", "claude-cli")
+		t.Setenv("CLAUDE_CLI_MODEL", "sonnet")
+		t.Setenv("CLAUDE_CLI_BINARY", "/opt/bin/claude")
+		cfg := &config.Config{
+			OpenAI:    config.OpenAIConfig{APIKey: "sk-open"},
+			Anthropic: config.AnthropicConfig{APIKey: "sk-anth"},
+		}
+
+		provider, model, client, warnings, err := SelectLLM(cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "claude-cli", provider)
+		assert.Equal(t, "sonnet", model)
+		assert.Empty(t, warnings)
+		cc, ok := client.(*claudecliclient.Client)
+		require.True(t, ok)
+		assert.Equal(t, "/opt/bin/claude", cc.Binary())
+	})
+
+	t.Run("FormatEndpointForDisplay scrubs userinfo and query params", func(t *testing.T) {
+		assert.Equal(t, "http://localhost:11434/v1", FormatEndpointForDisplay("http://user:secret@localhost:11434/v1/?api_key=abc#frag"))
+		assert.True(t, IsCustomOpenAIBaseURL("http://localhost:11434/v1"))
+		assert.False(t, IsCustomOpenAIBaseURL("https://api.openai.com/v1/"))
+		assert.False(t, IsCustomOpenAIBaseURL(""))
+	})
 }

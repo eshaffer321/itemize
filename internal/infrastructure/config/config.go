@@ -29,6 +29,7 @@ type Config struct {
 	Monarch       MonarchConfig       `yaml:"monarch"`
 	OpenAI        OpenAIConfig        `yaml:"openai"`
 	Anthropic     AnthropicConfig     `yaml:"anthropic"`
+	ClaudeCLI     ClaudeCLIConfig     `yaml:"claude_cli"`
 	Categorizer   CategorizerConfig   `yaml:"categorizer"`
 	Storage       StorageConfig       `yaml:"storage"`
 	Observability ObservabilityConfig `yaml:"observability"`
@@ -67,21 +68,28 @@ func (m MonarchConfig) IsReviewLowConfidenceEnabled() bool {
 	return *m.ReviewLowConfidence
 }
 
-// OpenAIConfig holds OpenAI API configuration
+// OpenAIConfig holds OpenAI (or OpenAI-compatible) API configuration.
 type OpenAIConfig struct {
-	APIKey string `yaml:"api_key"`
-	Model  string `yaml:"model"`
+	APIKey  string `yaml:"api_key"`
+	Model   string `yaml:"model"`
+	BaseURL string `yaml:"base_url"`
 }
 
-// AnthropicConfig holds Anthropic (Claude) API configuration
+// AnthropicConfig holds Anthropic (Claude) API configuration.
 type AnthropicConfig struct {
 	APIKey string `yaml:"api_key"`
 	Model  string `yaml:"model"`
 }
 
+// ClaudeCLIConfig holds local Claude CLI subprocess configuration.
+type ClaudeCLIConfig struct {
+	Binary string `yaml:"binary"`
+	Model  string `yaml:"model"`
+}
+
 // CategorizerConfig selects which LLM backend the categorizer uses and how
-// items are categorized. Provider may be "openai", "anthropic", or ""
-// (auto-detect from which API key is set).
+// items are categorized. Provider may be "openai", "anthropic", "claude-cli",
+// or "" (auto-detect from configured API keys or custom OpenAI base_url).
 type CategorizerConfig struct {
 	Provider          string               `yaml:"provider"`
 	CacheEnabled      *bool                `yaml:"cache_enabled"`
@@ -308,15 +316,20 @@ func LoadFromEnv() *Config {
 			ReviewLowConfidence: getEnvBoolPtr("MONARCH_REVIEW_LOW_CONFIDENCE"),
 		},
 		OpenAI: OpenAIConfig{
-			APIKey: os.Getenv("OPENAI_API_KEY"),
-			Model:  getEnv("OPENAI_MODEL", "gpt-6-luna"),
+			APIKey:  os.Getenv("OPENAI_API_KEY"),
+			Model:   getEnv("OPENAI_MODEL", "gpt-6-luna"),
+			BaseURL: strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
 		},
 		Anthropic: AnthropicConfig{
 			APIKey: firstNonEmpty(os.Getenv("ANTHROPIC_API_KEY"), os.Getenv("CLAUDE_API_KEY")),
 			Model:  getEnv("ANTHROPIC_MODEL", "claude-haiku-4-5"),
 		},
+		ClaudeCLI: ClaudeCLIConfig{
+			Binary: strings.TrimSpace(os.Getenv("CLAUDE_CLI_BINARY")),
+			Model:  strings.TrimSpace(os.Getenv("CLAUDE_CLI_MODEL")),
+		},
 		Categorizer: CategorizerConfig{
-			Provider: os.Getenv("CATEGORIZER_PROVIDER"),
+			Provider: strings.TrimSpace(os.Getenv("CATEGORIZER_PROVIDER")),
 		},
 		Providers: ProvidersConfig{
 			Walmart: WalmartConfig{
@@ -358,7 +371,8 @@ func LoadOrEnv() *Config {
 }
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
-// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, ANTHROPIC_MODEL, MONARCH_SYNC_TAG,
+// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, OPENAI_BASE_URL, ANTHROPIC_MODEL,
+// CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL, CATEGORIZER_PROVIDER, MONARCH_SYNC_TAG,
 // MONARCH_SYNC_TAG_COLOR, and MONARCH_REVIEW_LOW_CONFIDENCE environment variables
 // override config.yaml values. If path exists on disk but fails to parse, LoadWarning is
 // recorded on the returned Config instead of silently hiding the broken file.
@@ -374,8 +388,20 @@ func LoadOrEnv_WithPath(path string) *Config {
 		if val, ok := os.LookupEnv("OPENAI_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.OpenAI.Model = strings.TrimSpace(val)
 		}
+		if val, ok := os.LookupEnv("OPENAI_BASE_URL"); ok && strings.TrimSpace(val) != "" {
+			cfg.OpenAI.BaseURL = strings.TrimSpace(val)
+		}
 		if val, ok := os.LookupEnv("ANTHROPIC_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.Anthropic.Model = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("CLAUDE_CLI_BINARY"); ok && strings.TrimSpace(val) != "" {
+			cfg.ClaudeCLI.Binary = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("CLAUDE_CLI_MODEL"); ok && strings.TrimSpace(val) != "" {
+			cfg.ClaudeCLI.Model = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("CATEGORIZER_PROVIDER"); ok && strings.TrimSpace(val) != "" {
+			cfg.Categorizer.Provider = strings.TrimSpace(val)
 		}
 		if val, ok := os.LookupEnv("MONARCH_SYNC_TAG"); ok && strings.TrimSpace(val) != "" {
 			cfg.Monarch.SyncTag = strings.TrimSpace(val)

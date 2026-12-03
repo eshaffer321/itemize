@@ -174,3 +174,48 @@ func TestHealthCheck_SuccessAndUnauthorized(t *testing.T) {
 		assert.Contains(t, err.Error(), "Incorrect API key provided")
 	})
 }
+
+func TestNewClientWithBaseURL_CustomEndpointAndEmptyAPIKey(t *testing.T) {
+	t.Run("empty baseURL falls back to default", func(t *testing.T) {
+		c := NewClientWithBaseURL("sk-test", "   ")
+		assert.Equal(t, DefaultBaseURL, c.BaseURL())
+	})
+
+	t.Run("strips trailing slash and omits Authorization header when apiKey is empty", func(t *testing.T) {
+		var sawChatAuth, sawModelsAuth string
+		var sawChatPath, sawModelsPath string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/chat/completions":
+				sawChatPath = r.URL.Path
+				sawChatAuth = r.Header.Get("Authorization")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"{\"categorizations\":[]}"}}]}`)
+			case "/v1/models":
+				sawModelsPath = r.URL.Path
+				sawModelsAuth = r.Header.Get("Authorization")
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"llama3.2"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := NewClientWithBaseURL("", srv.URL+"/v1/")
+		assert.Equal(t, srv.URL+"/v1", client.BaseURL())
+
+		require.NoError(t, client.HealthCheck(context.Background()))
+		assert.Equal(t, "/v1/models", sawModelsPath)
+		assert.Empty(t, sawModelsAuth, "Authorization header must be omitted when apiKey is empty")
+
+		resp, err := client.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "llama3.2",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Choices, 1)
+		assert.Equal(t, "/v1/chat/completions", sawChatPath)
+		assert.Empty(t, sawChatAuth, "Authorization header must be omitted when apiKey is empty")
+	})
+}

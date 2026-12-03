@@ -15,32 +15,42 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
-const defaultBaseURL = "https://api.openai.com/v1"
+// DefaultBaseURL is the default OpenAI API endpoint.
+const DefaultBaseURL = "https://api.openai.com/v1"
 
-// Client is the HTTP-backed OpenAI implementation of categorizer.ChatClient.
+// Client is the HTTP-backed OpenAI (or OpenAI-compatible) implementation of categorizer.ChatClient.
 type Client struct {
 	apiKey     string
 	httpClient *http.Client
 	baseURL    string
 }
 
-// NewClient creates a new OpenAI client.
+// NewClient creates a new OpenAI client targeting DefaultBaseURL.
 func NewClient(apiKey string) *Client {
-	return NewClientWithBaseURL(apiKey, defaultBaseURL)
+	return NewClientWithBaseURL(apiKey, DefaultBaseURL)
 }
 
-// NewClientWithBaseURL creates an OpenAI client targeting baseURL (falling back to the default OpenAI endpoint when empty).
+// NewClientWithBaseURL creates an OpenAI client targeting baseURL (falling back to DefaultBaseURL when empty).
 func NewClientWithBaseURL(apiKey, baseURL string) *Client {
-	if strings.TrimSpace(baseURL) == "" {
-		baseURL = defaultBaseURL
+	trimmedURL := strings.TrimSpace(baseURL)
+	if trimmedURL == "" {
+		trimmedURL = DefaultBaseURL
 	}
 	return &Client{
-		apiKey:  apiKey,
-		baseURL: strings.TrimRight(baseURL, "/"),
+		apiKey:  strings.TrimSpace(apiKey),
+		baseURL: strings.TrimRight(trimmedURL, "/"),
 		httpClient: &http.Client{
 			Timeout: 30 * time.Second,
 		},
 	}
+}
+
+// BaseURL returns the normalized base URL targeted by this client.
+func (c *Client) BaseURL() string {
+	if c == nil {
+		return ""
+	}
+	return c.baseURL
 }
 
 // CreateChatCompletion calls the OpenAI chat-completions endpoint.
@@ -55,7 +65,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -85,7 +97,9 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

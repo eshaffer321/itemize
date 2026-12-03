@@ -73,13 +73,18 @@ Sign in at `https://app.monarch.com`, open **DevTools -> Network**, select any r
 ```bash
 export MONARCH_COOKIE="sessionid=...; csrftoken=..."
 
-# Configure one LLM backend (auto-detected from whichever key is set):
+# Configure one LLM backend (auto-detected from API keys or OPENAI_BASE_URL):
 export OPENAI_API_KEY="sk-..."
-# or
+# or Anthropic API:
 export ANTHROPIC_API_KEY="sk-ant-..."
+# or local Claude Code CLI (no API key required; uses your signed-in `claude` CLI):
+export CATEGORIZER_PROVIDER="claude-cli"
+# or local OpenAI-compatible server such as Ollama / LM Studio (no API key required):
+export OPENAI_BASE_URL="http://localhost:11434/v1"
+export OPENAI_MODEL="llama3.2"
 ```
 
-> **Note:** `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing, which is separate from consumer ChatGPT Plus or Claude Pro web subscriptions. Because `itemize` defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), evaluates local rules first, and caches recurring items in `monarch_sync.db`, typical household usage costs only a few cents per month.
+> **Note:** `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing, which is separate from consumer ChatGPT Plus or Claude Pro web subscriptions. If you prefer not to configure a developer API key, set `CATEGORIZER_PROVIDER=claude-cli` to invoke your locally installed `claude` CLI, or set `OPENAI_BASE_URL` to a local OpenAI-compatible server (Ollama, LM Studio, llama.cpp). When using pay-as-you-go APIs, `itemize` defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), evaluates local rules first, and caches recurring items in `monarch_sync.db`, so typical household usage costs only a few cents per month.
 
 ### 2. Connect at least one retailer
 

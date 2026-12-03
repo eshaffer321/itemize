@@ -99,8 +99,11 @@ Advanced Amazon Authentication:
 Environment Variables:
   MONARCH_COOKIE             Monarch browser session cookie (required)
   OPENAI_API_KEY             OpenAI API key
+  OPENAI_BASE_URL            Custom OpenAI-compatible endpoint (e.g. http://localhost:11434/v1)
   ANTHROPIC_API_KEY          Anthropic Claude API key
-  CATEGORIZER_PROVIDER       Force backend: 'openai' or 'anthropic'
+  CATEGORIZER_PROVIDER       Force backend: 'openai', 'anthropic', or 'claude-cli'
+  CLAUDE_CLI_MODEL           Model override for CATEGORIZER_PROVIDER=claude-cli
+  CLAUDE_CLI_BINARY          Custom binary path for CATEGORIZER_PROVIDER=claude-cli
   ITEMIZE_NO_TELEMETRY       Set to 1 to disable anonymous usage telemetry
 
 Provider-Specific Environment Variables:
