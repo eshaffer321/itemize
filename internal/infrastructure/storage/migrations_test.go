@@ -14,7 +14,7 @@ import (
 // expectedMigrationCount is the number of migrations we expect to have
 // Update this when adding new migrations
 // Note: goose adds a version 0 entry when initializing, so total count is migrations + 1
-const expectedMigrationCount = 13
+const expectedMigrationCount = 14
 const gooseVersionCount = expectedMigrationCount + 1 // includes goose's version 0 entry
 
 // TestMigrations_FreshDatabase tests running migrations on a fresh database
@@ -119,6 +119,9 @@ func TestMigrations_Schema(t *testing.T) {
 
 	err = store.db.QueryRow("SELECT COUNT(*) FROM transaction_snapshots").Scan(new(int))
 	assert.NoError(t, err, "transaction_snapshots table should exist")
+
+	err = store.db.QueryRow("SELECT COUNT(*) FROM unmatched_orders").Scan(new(int))
+	assert.NoError(t, err, "unmatched_orders table should exist")
 }
 
 // TestMigrations_ForeignKeyConstraints tests that foreign keys are enforced

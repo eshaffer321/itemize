@@ -12,6 +12,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -116,4 +117,30 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 	assert.Equal(t, 1, decoded.Summary.Warn)    // Target (default) expired access token
 	assert.Equal(t, 3, decoded.Summary.Skipped) // Costco, Walmart, Amazon not configured
 	assert.Equal(t, 0, decoded.Summary.Failed)
+
+	// 3. Seed a stale unmatched order in SQLite and verify offline doctor warns on Storage!
+	st, err := storage.NewStorage(dbPath)
+	require.NoError(t, err)
+	require.NoError(t, st.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:     "STALE-WMT-99",
+		Provider:    "walmart",
+		OrderDate:   time.Now().UTC().AddDate(0, 0, -18),
+		OrderTotal:  84.19,
+		Reason:      "no matching transaction found",
+		FirstSeenAt: time.Now().UTC(),
+		LastSeenAt:  time.Now().UTC(),
+	}))
+	require.NoError(t, st.Close())
+
+	out.Reset()
+	report2, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+		Offline:   true,
+		Providers: "storage",
+		Timeout:   5 * time.Second,
+	}, nil, &out)
+	require.NoError(t, err)
+	assert.False(t, report2.HasFailures())
+	assert.Equal(t, 1, report2.Summary.Warn)
+	assert.Contains(t, out.String(), "1 stale unmatched order")
+	assert.Contains(t, out.String(), "itemize unmatched")
 }

@@ -36,6 +36,8 @@ Commands:
   cache delete <pattern>
               Delete cached item mappings matching pattern
   cache clear Clear all cached item mappings
+  unmatched [list|dismiss|clear]
+              Inspect, retry, or dismiss unmatched orders awaiting Monarch charges
   learn [-days N] [-dry-run] [-provider P] [-yes] [-include-multi-item]
               Learn categories you corrected in Monarch into the cache
   undo <order-id> [-dry-run] [-yes]

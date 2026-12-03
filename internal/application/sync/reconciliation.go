@@ -162,6 +162,9 @@ func (o *Orchestrator) reconcileStoredOrder(
 		redirected ||
 		sameIDSafeRepairNeeded(record, transaction)
 	if !needsRepair {
+		if !dryRun {
+			o.resolveUnmatched(order.GetID(), transaction.ID, o.nowTime())
+		}
 		// A final same-ID transaction with a non-temporary category may have
 		// been edited by the user. Leave it alone.
 		r := OrderReport{
@@ -208,6 +211,7 @@ func (o *Orchestrator) reconcileStoredOrder(
 					"error", retargetErr)
 			}
 		}
+		o.resolveUnmatched(order.GetID(), transaction.ID, o.nowTime())
 		if saveErr := o.storage.SaveOrderTransaction(&storage.OrderTransaction{
 			RunID:         o.runID,
 			OrderID:       order.GetID(),

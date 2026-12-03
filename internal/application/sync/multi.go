@@ -44,7 +44,8 @@ type MultiRunResult struct {
 	Skipped              []targets.SkippedTarget
 	TotalProcessed       int
 	TotalPending         int
-	TotalSkipped         int // Non-pending skipped orders
+	TotalUnmatched       int
+	TotalSkipped         int // Non-pending, non-unmatched skipped orders
 	TotalOrderErrors     int
 	TotalRefundProcessed int
 	TotalRefundSkipped   int
@@ -130,12 +131,13 @@ func RunMulti(
 				multi.FailedTargets++
 			}
 			if res != nil {
-				nonPendingSkipped := res.SkippedCount - res.PendingCount
+				nonPendingSkipped := res.SkippedCount - res.PendingCount - res.UnmatchedCount
 				if nonPendingSkipped < 0 {
 					nonPendingSkipped = 0
 				}
 				multi.TotalProcessed += res.ProcessedCount
 				multi.TotalPending += res.PendingCount
+				multi.TotalUnmatched += res.UnmatchedCount
 				multi.TotalSkipped += nonPendingSkipped
 				multi.TotalOrderErrors += res.ErrorCount
 				multi.TotalRefundProcessed += res.RefundProcessedCount

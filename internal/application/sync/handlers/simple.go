@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"math"
@@ -65,8 +64,9 @@ func (h *SimpleHandler) ProcessOrder(
 	}
 
 	if matchResult == nil {
-		diagnostics := buildSimpleMatchDiagnostics(order, monarchTxns, usedTxnIDs)
+		diagnostics := BuildMatchDiagnostics(order.GetID(), order.GetDate(), order.GetTotal(), monarchTxns, usedTxnIDs)
 		result.MatchDiagnosticsJSON = diagnostics
+		result.ExpectedAmount = order.GetTotal()
 		if reconciled := h.findAlreadySplitTransactions(order, monarchTxns, usedTxnIDs); len(reconciled) > 0 {
 			for _, tx := range reconciled {
 				usedTxnIDs[tx.ID] = true
@@ -101,6 +101,7 @@ func (h *SimpleHandler) ProcessOrder(
 	// Step 2: Check if transaction already has splits
 	if transaction.HasSplits {
 		h.logDebug("Transaction already has splits", "transaction_id", transaction.ID)
+		result.Transaction = transaction
 		result.Skipped = true
 		result.SkipReason = "transaction already has splits"
 		return result, nil
@@ -230,70 +231,6 @@ func (h *SimpleHandler) applyMultiCategorySplits(
 	result.Transaction = transaction
 	result.Processed = true
 	return result, nil
-}
-
-type simpleMatchCandidate struct {
-	ID         string  `json:"id"`
-	Date       string  `json:"date"`
-	Amount     float64 `json:"amount"`
-	AmountDiff float64 `json:"amount_diff"`
-	DateDiff   float64 `json:"date_diff_days"`
-	Used       bool    `json:"used"`
-	HasSplits  bool    `json:"has_splits"`
-	Reason     string  `json:"reason"`
-}
-
-type simpleMatchDiagnostics struct {
-	OrderID        string                 `json:"order_id"`
-	OrderDate      string                 `json:"order_date"`
-	ExpectedAmount float64                `json:"expected_amount"`
-	CandidateCount int                    `json:"candidate_count"`
-	Candidates     []simpleMatchCandidate `json:"candidates"`
-}
-
-func buildSimpleMatchDiagnostics(order providers.Order, txns []*monarch.Transaction, usedTxnIDs map[string]bool) string {
-	const dateTolerance = 5.0
-	const amountTolerance = 0.01
-
-	diagnostics := simpleMatchDiagnostics{
-		OrderID:        order.GetID(),
-		OrderDate:      order.GetDate().Format("2006-01-02"),
-		ExpectedAmount: order.GetTotal(),
-		CandidateCount: len(txns),
-		Candidates:     make([]simpleMatchCandidate, 0, len(txns)),
-	}
-
-	for _, tx := range txns {
-		dateDiff := math.Abs(tx.Date.Time.Sub(order.GetDate()).Hours() / 24)
-		amountDiff := math.Abs(math.Abs(tx.Amount) - math.Abs(order.GetTotal()))
-		candidate := simpleMatchCandidate{
-			ID:         tx.ID,
-			Date:       tx.Date.Format("2006-01-02"),
-			Amount:     tx.Amount,
-			AmountDiff: amountDiff,
-			DateDiff:   dateDiff,
-			Used:       usedTxnIDs[tx.ID],
-			HasSplits:  tx.HasSplits,
-			Reason:     "candidate",
-		}
-		switch {
-		case candidate.Used:
-			candidate.Reason = "already_used"
-		case tx.Amount > 0 && order.GetTotal() > 0:
-			candidate.Reason = "wrong_sign"
-		case dateDiff > dateTolerance:
-			candidate.Reason = "date_out_of_range"
-		case amountDiff > amountTolerance:
-			candidate.Reason = "amount_mismatch"
-		}
-		diagnostics.Candidates = append(diagnostics.Candidates, candidate)
-	}
-
-	data, err := json.Marshal(diagnostics)
-	if err != nil {
-		return ""
-	}
-	return string(data)
 }
 
 func (h *SimpleHandler) findAlreadySplitTransactions(order providers.Order, txns []*monarch.Transaction, usedTxnIDs map[string]bool) []*monarch.Transaction {

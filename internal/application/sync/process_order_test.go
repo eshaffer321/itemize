@@ -348,10 +348,10 @@ func TestProcessOrder_GenericMatching_NoMatch(t *testing.T) {
 		opts,
 	)
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no matching transaction")
+	require.NoError(t, err)
 	assert.False(t, processed)
-	assert.False(t, skipped)
+	assert.True(t, skipped)
+	assert.False(t, usedTxnIDs["txn-1"])
 }
 
 func TestProcessOrder_GenericMatching_DateTolerance(t *testing.T) {
@@ -426,10 +426,9 @@ func TestProcessOrder_GenericMatching_OutsideDateTolerance(t *testing.T) {
 		opts,
 	)
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no matching transaction")
+	require.NoError(t, err)
 	assert.False(t, processed)
-	assert.False(t, skipped)
+	assert.True(t, skipped)
 	assert.False(t, usedTxnIDs["txn-1"], "Transaction outside date tolerance should not match")
 }
 
@@ -500,10 +499,10 @@ func TestProcessOrder_GenericMatching_TransactionAlreadyUsed(t *testing.T) {
 		opts,
 	)
 
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no matching transaction")
+	require.NoError(t, err)
 	assert.False(t, processed)
-	assert.False(t, skipped)
+	assert.True(t, skipped)
+	assert.True(t, usedTxnIDs["txn-1"])
 }
 
 type mockMonarchTagService struct {

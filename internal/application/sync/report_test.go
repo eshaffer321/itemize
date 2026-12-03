@@ -161,17 +161,25 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 		assert.Empty(t, rep.Refunds)
 	})
 
-	t.Run("pending, skipped, and error outcomes", func(t *testing.T) {
-		p := buildOrderReportFromHandlerResult(order, &handlers.ProcessResult{Skipped: true, SkipReason: "payment pending"}, nil, catNames)
+	t.Run("pending, unmatched, skipped, and error outcomes", func(t *testing.T) {
+		freshNow := order.GetDate().AddDate(0, 0, 2)
+		staleNow := order.GetDate().AddDate(0, 0, 8)
+
+		p := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "payment pending"}, nil, catNames, freshNow)
 		assert.Equal(t, OutcomePending, p.Outcome)
 
-		s := buildOrderReportFromHandlerResult(order, &handlers.ProcessResult{Skipped: true, SkipReason: "transaction already has splits"}, nil, catNames)
+		s := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "transaction already has splits"}, nil, catNames, freshNow)
 		assert.Equal(t, OutcomeSkipped, s.Outcome)
 
-		u := buildOrderReportFromHandlerResult(order, &handlers.ProcessResult{Skipped: true, SkipReason: "no matching transaction found"}, nil, catNames)
-		assert.Equal(t, OutcomeError, u.Outcome)
+		uFresh := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "no matching transaction found"}, nil, catNames, freshNow)
+		assert.Equal(t, OutcomePending, uFresh.Outcome)
+		assert.Contains(t, uFresh.Reason, "awaiting Monarch transaction")
 
-		e := buildOrderReportFromHandlerResult(order, nil, errors.New("boom"), catNames)
+		uStale := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "no matching transaction found"}, nil, catNames, staleNow)
+		assert.Equal(t, OutcomeUnmatched, uStale.Outcome)
+		assert.Contains(t, uStale.Reason, "8d old")
+
+		e := buildOrderReportAt(order, nil, errors.New("boom"), catNames, freshNow)
 		assert.Equal(t, OutcomeError, e.Outcome)
 		assert.Equal(t, "boom", e.Reason)
 	})

@@ -55,13 +55,17 @@ type Options struct {
 	// Owner optionally assigns a Monarch household owner (display name, email,
 	// user ID, or "Shared") to matched transactions and splits.
 	Owner string
+	// Account optionally records the provider account name (e.g. "wife", "default")
+	// when tracking unmatched orders for multi-account providers.
+	Account string
 }
 
 // Result holds sync results
 type Result struct {
 	ProcessedCount       int
-	SkippedCount         int // Includes PendingCount for backwards compatibility with storage/API/telemetry
+	SkippedCount         int // Includes PendingCount and UnmatchedCount for backwards compatibility with storage/API/telemetry
 	PendingCount         int
+	UnmatchedCount       int
 	RefundProcessedCount int
 	RefundSkippedCount   int
 	ErrorCount           int
@@ -106,6 +110,7 @@ type Orchestrator struct {
 	logger               *slog.Logger
 	runID                int64 // Current sync run ID for API logging
 	quit                 bool  // set when the user quits interactive review
+	now                  func() time.Time
 }
 
 // NewOrchestrator creates a new sync orchestrator

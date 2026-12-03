@@ -117,10 +117,33 @@ func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
 			if err != nil {
 				return doctor.StorageStatus{}, err
 			}
+			openUnmatched, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{
+				State: storage.UnmatchedStateOpen,
+			})
+			if err != nil {
+				return doctor.StorageStatus{}, err
+			}
+			now := time.Now().UTC()
+			pendingCount := 0
+			staleCount := 0
+			oldestStaleDays := 0
+			for _, u := range openUnmatched {
+				if sync.IsOrderStale(u.OrderDate, now) {
+					staleCount++
+					if age := sync.OrderAgeDays(u.OrderDate, now); age > oldestStaleDays {
+						oldestStaleDays = age
+					}
+				} else {
+					pendingCount++
+				}
+			}
 			return doctor.StorageStatus{
-				DatabasePath: cfg.Storage.DatabasePath,
-				CachedItems:  len(entries),
-				CacheEnabled: cfg.Categorizer.IsCacheEnabled(),
+				DatabasePath:     cfg.Storage.DatabasePath,
+				CachedItems:      len(entries),
+				CacheEnabled:     cfg.Categorizer.IsCacheEnabled(),
+				PendingUnmatched: pendingCount,
+				StaleUnmatched:   staleCount,
+				OldestStaleDays:  oldestStaleDays,
 			}, nil
 		},
 		CheckMonarch: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.MonarchStatus, error) {

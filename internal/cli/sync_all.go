@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -180,6 +181,7 @@ func RunMultiSyncCommand(
 				Force:                    flags.Force,
 				Verbose:                  flags.Verbose,
 				Owner:                    configuredOwner,
+				Account:                  target.DisplayAccount(),
 				SharedUsedTransactionIDs: sharedUsedTxIDs,
 				FetchCallback: func(summary sync.FetchSummary) {
 					FprintFetchSummary(out, summary)
@@ -344,6 +346,10 @@ func FprintTargetSectionDivider(w io.Writer, displayName string) {
 // FprintCombinedSyncSummary renders the aligned multi-target summary table,
 // aggregate totals, categorization breakdown, recovery hints, and all-time stats.
 func FprintCombinedSyncSummary(w io.Writer, res *sync.MultiRunResult, store storage.Repository, dryRun bool) {
+	fprintCombinedSyncSummaryAt(w, res, store, dryRun, time.Now())
+}
+
+func fprintCombinedSyncSummaryAt(w io.Writer, res *sync.MultiRunResult, store storage.Repository, dryRun bool, now time.Time) {
 	st := newOutputStyler(w)
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, st.wrap(ansiDim, strings.Repeat("=", 60)))
@@ -377,7 +383,7 @@ func FprintCombinedSyncSummary(w io.Writer, res *sync.MultiRunResult, store stor
 		if tr.Result != nil {
 			processed = tr.Result.ProcessedCount
 			pending = tr.Result.PendingCount
-			skipped = tr.Result.SkippedCount - tr.Result.PendingCount
+			skipped = tr.Result.SkippedCount - tr.Result.PendingCount - tr.Result.UnmatchedCount
 			if skipped < 0 {
 				skipped = 0
 			}
@@ -402,8 +408,18 @@ func FprintCombinedSyncSummary(w io.Writer, res *sync.MultiRunResult, store stor
 			targetWidth, sk.DisplayName, "-", "-", "-", "-", st.wrap(ansiDim, status))
 	}
 
-	totalsLine := fmt.Sprintf("\nTotals: Processed=%d Pending=%d Skipped=%d Errors=%d",
-		res.TotalProcessed, res.TotalPending, res.TotalSkipped, res.TotalOrderErrors)
+	totalsParts := []string{
+		fmt.Sprintf("Processed=%d", res.TotalProcessed),
+		fmt.Sprintf("Pending=%d", res.TotalPending),
+	}
+	if res.TotalUnmatched > 0 {
+		totalsParts = append(totalsParts, fmt.Sprintf("Unmatched=%d", res.TotalUnmatched))
+	}
+	totalsParts = append(totalsParts,
+		fmt.Sprintf("Skipped=%d", res.TotalSkipped),
+		fmt.Sprintf("Errors=%d", res.TotalOrderErrors),
+	)
+	totalsLine := "\nTotals: " + strings.Join(totalsParts, " ")
 	if res.FailedTargets > 0 {
 		totalsLine += " " + st.wrap(ansiRed, fmt.Sprintf("(%d %s failed)", res.FailedTargets, pluralize(res.FailedTargets, "target", "targets")))
 	}
@@ -445,6 +461,21 @@ func FprintCombinedSyncSummary(w io.Writer, res *sync.MultiRunResult, store stor
 	}
 
 	if store != nil {
+		scopes := make([]StaleTargetScope, 0, len(res.Targets))
+		for _, tr := range res.Targets {
+			if tr.Err != nil {
+				continue
+			}
+			acct := tr.Target.DisplayAccount()
+			scopes = append(scopes, StaleTargetScope{
+				Provider:     tr.Target.Provider,
+				Account:      acct,
+				HasAccount:   acct != "",
+				LookbackDays: tr.Target.LookbackDays,
+			})
+		}
+		FprintStaleUnmatchedSummary(w, store, scopes, now)
+
 		stats, _ := store.GetStats()
 		if stats != nil && stats.TotalProcessed > 0 {
 			successRate := float64(stats.SuccessCount) / float64(stats.TotalProcessed) * 100

@@ -9,7 +9,9 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -205,4 +207,94 @@ func TestFprintBannerAndFetchSummaryWithOwner(t *testing.T) {
 	out := buf.String()
 	assert.Contains(t, out, "account=wife · owner=Jane · 14d lookback")
 	assert.Contains(t, out, "Fetched 2 orders · 33/46 Monarch categories eligible · owner: Jane (jane@example.com)")
+}
+
+func TestStaleUnmatchedCalloutInSingleAndCombinedSummaries(t *testing.T) {
+	store := storage.NewMockRepository()
+	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+
+	// 20-day-old Walmart order (outside 14d lookback)
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:              "20001428910",
+		Provider:             "walmart",
+		OrderDate:            now.AddDate(0, 0, -20),
+		OrderTotal:           84.19,
+		Reason:               "no matching transaction found",
+		MatchDiagnosticsJSON: `{"order_id":"20001428910","expected_amount":84.19,"candidate_count":1,"candidates":[{"id":"tx1","date":"2026-11-13","amount":-86.19,"amount_diff":2.00,"date_diff_days":1,"reason":"amount_mismatch"}]}`,
+		FirstSeenAt:          now.AddDate(0, 0, -18),
+		LastSeenAt:           now.AddDate(0, 0, -6),
+	}))
+	// 8-day-old Amazon (wife) order (inside 14d lookback, >5d stale)
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:     "114-3920192",
+		Provider:    "amazon",
+		Account:     "wife",
+		OrderDate:   now.AddDate(0, 0, -8),
+		OrderTotal:  31.40,
+		Reason:      "no matching transaction found",
+		FirstSeenAt: now.AddDate(0, 0, -7),
+		LastSeenAt:  now,
+	}))
+	// 2-day-old fresh Amazon (wife) order (inside 5d grace window — should NOT appear in stale list)
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:     "114-FRESH",
+		Provider:    "amazon",
+		Account:     "wife",
+		OrderDate:   now.AddDate(0, 0, -2),
+		OrderTotal:  19.99,
+		Reason:      "payment pending",
+		FirstSeenAt: now,
+		LastSeenAt:  now,
+	}))
+
+	// 1. Inline OrderReport rendering for OutcomeUnmatched
+	var orderBuf bytes.Buffer
+	RenderOrderReport(&orderBuf, sync.OrderReport{
+		OrderID:    "114-3920192",
+		OrderDate:  now.AddDate(0, 0, -8),
+		OrderTotal: 31.40,
+		Outcome:    sync.OutcomeUnmatched,
+		Reason:     "no matching transaction found (8d old)",
+	}, false, false)
+	assert.Contains(t, orderBuf.String(), "unmatched: no matching transaction found (8d old)")
+
+	// 2. Single-provider Walmart sync summary (14d lookback) flags the 20d-old order as outside lookback!
+	var singleBuf bytes.Buffer
+	FprintSyncSummary(&singleBuf, &sync.Result{ProcessedCount: 1, SkippedCount: 1, UnmatchedCount: 1}, store, false, true)
+	FprintStaleUnmatchedSummary(&singleBuf, store, []StaleTargetScope{
+		{Provider: "walmart", LookbackDays: 14},
+	}, now)
+	singleOut := singleBuf.String()
+	assert.Contains(t, singleOut, "Unmatched=1")
+	assert.Contains(t, singleOut, "Stale Unmatched Orders (1 >5d old, 1 outside lookback)")
+	assert.Contains(t, singleOut, "#20001428910 ($84.19)")
+	assert.Contains(t, singleOut, "outside 14d lookback")
+	assert.Contains(t, singleOut, "off by $2.00")
+	assert.Contains(t, singleOut, "itemize walmart -days 22")
+	assert.Contains(t, singleOut, "itemize unmatched")
+
+	// 3. Combined multi-sync summary covers both Walmart and Amazon (wife)
+	var multiBuf bytes.Buffer
+	multiRes := &sync.MultiRunResult{
+		Targets: []sync.TargetRunResult{
+			{
+				Target: targets.Target{Provider: "walmart", DisplayName: "Walmart", LookbackDays: 14, Configured: true},
+				Result: &sync.Result{ProcessedCount: 2},
+			},
+			{
+				Target: targets.Target{Provider: "amazon", Account: "wife", DisplayName: "Amazon (wife)", LookbackDays: 14, Configured: true},
+				Result: &sync.Result{SkippedCount: 1, UnmatchedCount: 1},
+			},
+		},
+		TotalProcessed: 2,
+		TotalUnmatched: 1,
+	}
+	fprintCombinedSyncSummaryAt(&multiBuf, multiRes, store, false, now)
+	multiOut := multiBuf.String()
+	assert.Contains(t, multiOut, "Unmatched=1")
+	assert.Contains(t, multiOut, "Stale Unmatched Orders (2 >5d old, 1 outside lookback)")
+	assert.Contains(t, multiOut, "Walmart")
+	assert.Contains(t, multiOut, "Amazon (wife)")
+	assert.Contains(t, multiOut, "itemize walmart -days 22")
+	assert.NotContains(t, multiOut, "114-FRESH")
 }

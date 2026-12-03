@@ -20,6 +20,7 @@ type MockRepository struct {
 	ledgerCharges   map[int64][]LedgerCharge         // Keyed by ledger_id
 	categoryCache   map[string]CategoryCacheEntry    // Keyed by cache_key
 	snapshots       map[string][]TransactionSnapshot // Keyed by order_id
+	unmatchedOrders map[string]UnmatchedOrder        // Keyed by order_id
 	nextRunID       int64
 	nextLedgerID    int64
 	nextChargeID    int64
@@ -68,6 +69,7 @@ func NewMockRepository() *MockRepository {
 		ledgerCharges:   make(map[int64][]LedgerCharge),
 		categoryCache:   make(map[string]CategoryCacheEntry),
 		snapshots:       make(map[string][]TransactionSnapshot),
+		unmatchedOrders: make(map[string]UnmatchedOrder),
 		nextRunID:       1,
 		nextLedgerID:    1,
 		nextChargeID:    1,
@@ -1065,4 +1067,218 @@ func (m *MockRepository) GetLatestProcessedRecord(provider string) (*ProcessingR
 	}
 	cp := *best
 	return &cp, nil
+}
+
+func (m *MockRepository) GetUnmatchedOrder(orderID string) (*UnmatchedOrder, error) {
+	id := strings.TrimSpace(orderID)
+	if id == "" {
+		return nil, nil
+	}
+	existing, ok := m.unmatchedOrders[id]
+	if !ok {
+		return nil, nil
+	}
+	cp := copyUnmatchedOrder(existing)
+	return &cp, nil
+}
+
+func (m *MockRepository) RecordUnmatchedOrder(entry *UnmatchedOrder) error {
+	if entry == nil {
+		return fmt.Errorf("unmatched order entry cannot be nil")
+	}
+	id := strings.TrimSpace(entry.OrderID)
+	if id == "" {
+		return fmt.Errorf("order_id is required")
+	}
+	provider := strings.ToLower(strings.TrimSpace(entry.Provider))
+	if provider == "" {
+		return fmt.Errorf("provider is required")
+	}
+	account := strings.TrimSpace(entry.Account)
+
+	now := time.Now().UTC()
+	firstSeen := entry.FirstSeenAt
+	if firstSeen.IsZero() {
+		firstSeen = now
+	} else {
+		firstSeen = firstSeen.UTC()
+	}
+	lastSeen := entry.LastSeenAt
+	if lastSeen.IsZero() {
+		lastSeen = firstSeen
+	} else {
+		lastSeen = lastSeen.UTC()
+	}
+	expected := entry.ExpectedAmount
+	if expected == 0 {
+		expected = entry.OrderTotal
+	}
+
+	existing, exists := m.unmatchedOrders[id]
+	if !exists {
+		m.unmatchedOrders[id] = UnmatchedOrder{
+			OrderID:              id,
+			Provider:             provider,
+			Account:              account,
+			OrderDate:            entry.OrderDate.UTC(),
+			OrderTotal:           entry.OrderTotal,
+			ExpectedAmount:       expected,
+			ItemCount:            entry.ItemCount,
+			ItemsSummary:         entry.ItemsSummary,
+			Reason:               entry.Reason,
+			MatchDiagnosticsJSON: entry.MatchDiagnosticsJSON,
+			State:                UnmatchedStateOpen,
+			AttemptCount:         1,
+			FirstSeenAt:          firstSeen,
+			LastSeenAt:           lastSeen,
+		}
+		return nil
+	}
+
+	if existing.State != UnmatchedStateOpen && !entry.ResetDismissed {
+		return nil
+	}
+
+	if account == "" {
+		account = existing.Account
+	}
+	diag := entry.MatchDiagnosticsJSON
+	if diag == "" && !entry.ResetDismissed {
+		diag = existing.MatchDiagnosticsJSON
+	}
+	m.unmatchedOrders[id] = UnmatchedOrder{
+		OrderID:              id,
+		Provider:             provider,
+		Account:              account,
+		OrderDate:            entry.OrderDate.UTC(),
+		OrderTotal:           entry.OrderTotal,
+		ExpectedAmount:       expected,
+		ItemCount:            entry.ItemCount,
+		ItemsSummary:         entry.ItemsSummary,
+		Reason:               entry.Reason,
+		MatchDiagnosticsJSON: diag,
+		State:                UnmatchedStateOpen,
+		AttemptCount:         existing.AttemptCount + 1,
+		FirstSeenAt:          existing.FirstSeenAt,
+		LastSeenAt:           lastSeen,
+	}
+	return nil
+}
+
+func (m *MockRepository) ResolveUnmatchedOrder(orderID, transactionID string, resolvedAt time.Time) error {
+	id := strings.TrimSpace(orderID)
+	if id == "" {
+		return nil
+	}
+	existing, ok := m.unmatchedOrders[id]
+	if !ok || existing.State == UnmatchedStateResolved {
+		return nil
+	}
+	ts := resolvedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	} else {
+		ts = ts.UTC()
+	}
+	existing.State = UnmatchedStateResolved
+	existing.ResolvedAt = &ts
+	existing.ResolvedTransactionID = strings.TrimSpace(transactionID)
+	m.unmatchedOrders[id] = existing
+	return nil
+}
+
+func (m *MockRepository) DismissUnmatchedOrder(orderID, reason string, dismissedAt time.Time) (bool, error) {
+	id := strings.TrimSpace(orderID)
+	if id == "" {
+		return false, fmt.Errorf("order_id is required")
+	}
+	existing, ok := m.unmatchedOrders[id]
+	if !ok || existing.State != UnmatchedStateOpen {
+		return false, nil
+	}
+	ts := dismissedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	} else {
+		ts = ts.UTC()
+	}
+	existing.State = UnmatchedStateDismissed
+	existing.ResolvedAt = &ts
+	existing.DismissedReason = strings.TrimSpace(reason)
+	m.unmatchedOrders[id] = existing
+	return true, nil
+}
+
+func (m *MockRepository) DismissUnmatchedOrders(filter UnmatchedFilter, reason string, dismissedAt time.Time) (int64, error) {
+	ts := dismissedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	} else {
+		ts = ts.UTC()
+	}
+	var count int64
+	filter.State = UnmatchedStateOpen
+	filter.Limit = 0
+	for id, entry := range m.unmatchedOrders {
+		if !matchesUnmatchedFilter(entry, filter) {
+			continue
+		}
+		tCopy := ts
+		entry.State = UnmatchedStateDismissed
+		entry.ResolvedAt = &tCopy
+		entry.DismissedReason = strings.TrimSpace(reason)
+		m.unmatchedOrders[id] = entry
+		count++
+	}
+	return count, nil
+}
+
+func (m *MockRepository) ListUnmatchedOrders(filter UnmatchedFilter) ([]UnmatchedOrder, error) {
+	out := make([]UnmatchedOrder, 0)
+	for _, entry := range m.unmatchedOrders {
+		if !matchesUnmatchedFilter(entry, filter) {
+			continue
+		}
+		out = append(out, copyUnmatchedOrder(entry))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].OrderDate.Equal(out[j].OrderDate) {
+			return out[i].OrderDate.Before(out[j].OrderDate)
+		}
+		return out[i].OrderID < out[j].OrderID
+	})
+	if filter.Limit > 0 && len(out) > filter.Limit {
+		out = out[:filter.Limit]
+	}
+	return out, nil
+}
+
+func matchesUnmatchedFilter(entry UnmatchedOrder, filter UnmatchedFilter) bool {
+	state := strings.ToLower(strings.TrimSpace(string(filter.State)))
+	if state != "" && state != "all" && string(entry.State) != state {
+		return false
+	}
+	if p := strings.ToLower(strings.TrimSpace(filter.Provider)); p != "" && entry.Provider != p {
+		return false
+	}
+	if filter.HasAccount {
+		if entry.Account != strings.TrimSpace(filter.Account) {
+			return false
+		}
+	} else if a := strings.TrimSpace(filter.Account); a != "" && entry.Account != a {
+		return false
+	}
+	if !filter.OlderThan.IsZero() && !entry.OrderDate.Before(filter.OlderThan.UTC()) {
+		return false
+	}
+	return true
+}
+
+func copyUnmatchedOrder(in UnmatchedOrder) UnmatchedOrder {
+	cp := in
+	if in.ResolvedAt != nil {
+		t := *in.ResolvedAt
+		cp.ResolvedAt = &t
+	}
+	return cp
 }

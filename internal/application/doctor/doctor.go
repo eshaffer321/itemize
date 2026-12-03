@@ -73,9 +73,12 @@ func (r Report) HasFailures() bool {
 
 // StorageStatus summarizes local SQLite storage health.
 type StorageStatus struct {
-	DatabasePath string
-	CachedItems  int
-	CacheEnabled bool
+	DatabasePath     string
+	CachedItems      int
+	CacheEnabled     bool
+	PendingUnmatched int
+	StaleUnmatched   int
+	OldestStaleDays  int
 }
 
 // MonarchStatus summarizes Monarch connectivity and category eligibility.
@@ -306,13 +309,31 @@ func runStorageCheck(ctx context.Context, cfg *config.Config, deps Deps, timeout
 	if dbPath == "" {
 		dbPath = cfg.Storage.DatabasePath
 	}
+	var detail string
 	if !st.CacheEnabled {
-		res.Detail = fmt.Sprintf("%s · cache disabled", dbPath)
+		detail = fmt.Sprintf("%s · cache disabled", dbPath)
 	} else if st.CachedItems == 1 {
-		res.Detail = fmt.Sprintf("%s · 1 cached item", dbPath)
+		detail = fmt.Sprintf("%s · 1 cached item", dbPath)
 	} else {
-		res.Detail = fmt.Sprintf("%s · %d cached items", dbPath, st.CachedItems)
+		detail = fmt.Sprintf("%s · %d cached items", dbPath, st.CachedItems)
 	}
+
+	if st.StaleUnmatched > 0 {
+		res.Status = StatusWarn
+		orderWord := "orders"
+		if st.StaleUnmatched == 1 {
+			orderWord = "order"
+		}
+		if st.OldestStaleDays > 0 {
+			detail += fmt.Sprintf(" · %d stale unmatched %s (oldest %dd)", st.StaleUnmatched, orderWord, st.OldestStaleDays)
+		} else {
+			detail += fmt.Sprintf(" · %d stale unmatched %s", st.StaleUnmatched, orderWord)
+		}
+		res.Fix = "run 'itemize unmatched' to inspect, retry, or dismiss"
+	} else if st.PendingUnmatched > 0 {
+		detail += fmt.Sprintf(" · %d awaiting bank feed", st.PendingUnmatched)
+	}
+	res.Detail = detail
 	return res
 }
 

@@ -21,11 +21,14 @@ func (o *Orchestrator) handleResult(
 	monarchCategories []*monarch.TransactionCategory,
 	opts Options,
 ) (bool, bool, *OrderReport, error) {
-	report := buildOrderReportFromHandlerResult(order, result, err, categoryNameLookup(monarchCategories))
+	now := o.nowTime()
+	report := buildOrderReportAt(order, result, err, categoryNameLookup(monarchCategories), now)
 
 	if err != nil {
 		o.logger.Error("Handler error", "order_id", order.GetID(), "error", err)
-		o.recordError(order, err.Error(), nil)
+		if !opts.DryRun {
+			o.recordError(order, err.Error(), nil)
+		}
 		return false, false, &report, err
 	}
 	if result != nil {
@@ -44,24 +47,55 @@ func (o *Orchestrator) handleResult(
 		return false, true, &report, nil
 	}
 	if result.Skipped {
-		// Don't treat "payment pending" as an error - it's expected for new orders
-		if result.SkipReason == "payment pending" {
-			o.logger.Info("Order pending (awaiting shipment/charge)", "order_id", order.GetID())
-			o.recordPending(order, result.SkipReason)
-			return false, true, &report, nil
-		}
-		// Don't treat "already has splits" as an error - just skip silently
 		if result.SkipReason == "transaction already has splits" {
 			o.logger.Debug("Order skipped (already has splits)", "order_id", order.GetID())
+			if !opts.DryRun {
+				txID := ""
+				if result.Transaction != nil {
+					txID = result.Transaction.ID
+				}
+				o.resolveUnmatched(order.GetID(), txID, now)
+			}
+			return false, true, &report, nil
+		}
+		if IsPermanentSkipReason(result.SkipReason) {
+			o.logger.Info("Order skipped (no bank transaction expected)", "order_id", order.GetID(), "reason", result.SkipReason)
+			return false, true, &report, nil
+		}
+		if IsUnmatchedSkipReason(result.SkipReason) {
+			if o.isDismissedUnmatched(order.GetID(), opts.Force) {
+				o.logger.Debug("Order skipped (dismissed unmatched)", "order_id", order.GetID())
+				report.Outcome = OutcomeSkipped
+				report.Reason = "dismissed unmatched"
+				return false, true, &report, nil
+			}
+			if report.Outcome == OutcomeUnmatched {
+				o.logger.Warn("Order unmatched past grace window", "order_id", order.GetID(), "reason", result.SkipReason)
+			} else {
+				o.logger.Info("Order awaiting Monarch transaction", "order_id", order.GetID(), "reason", result.SkipReason)
+			}
+			if !opts.DryRun {
+				o.recordUnmatched(order, opts.Account, opts.Force, result, now)
+				o.recordPending(order, result.SkipReason)
+			}
 			return false, true, &report, nil
 		}
 		o.logger.Warn("Order skipped", "order_id", order.GetID(), "reason", result.SkipReason)
-		o.recordError(order, result.SkipReason, result)
+		if !opts.DryRun {
+			o.recordError(order, result.SkipReason, result)
+		}
 		return false, false, &report, fmt.Errorf("skipped: %s", result.SkipReason)
 	}
 	if result.Processed {
 		// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
 		o.recordSuccessWithResult(order, result.Transaction, result.Splits, 0, opts.DryRun, result, nil)
+		if !opts.DryRun {
+			txID := ""
+			if result.Transaction != nil {
+				txID = result.Transaction.ID
+			}
+			o.resolveUnmatched(order.GetID(), txID, now)
+		}
 		// Persist overrides only now that the Monarch write succeeded.
 		o.persistReview(result.Review)
 		for _, refund := range result.Refunds {

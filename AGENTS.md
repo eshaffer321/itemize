@@ -18,6 +18,10 @@ go build -o itemize ./cmd/itemize/
 ./itemize doctor
 ./itemize doctor -offline
 
+# Inspect or dismiss unmatched orders awaiting Monarch charges
+./itemize unmatched
+./itemize unmatched list -stale
+
 # Preview or run all enabled & configured providers/accounts at once
 ./itemize sync -dry-run
 ./itemize sync -days 14
@@ -109,8 +113,7 @@ in `config.go`, register in `internal/cli/providers.go`, add a handler in
 
 ## Gotchas
 
-- **"No matching transaction found"** — transaction not posted yet (wait 1–3 days), amount off by
-  >$0.01, or date off by >5 days. Use `-verbose` to see match scoring.
+- **"No matching transaction found"** — orders ≤5 days old queue as `pending` in `unmatched_orders` while bank feeds lag; orders >5 days old surface as stale warnings in sync summaries and `itemize doctor` (inspect/dismiss via `./itemize unmatched`). Use `-verbose` to see match scoring.
 - **"Order already processed"** — expected; dedup working. `-force` to reprocess.
 - **Provider auth** — Walmart cookies in `~/.walmart-api/cookies.json`; Costco creds saved by costco-go; Target logins in `~/.itemize/target/session-<account>.json` (renewed before each run; the refresh token rotates, so a saved login must not stay in use in a browser).
 - **DB reset** — back up and delete `monarch_sync.db`; migrations (goose) re-run on startup.

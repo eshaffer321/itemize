@@ -1,0 +1,207 @@
+package sync
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+)
+
+// StaleUnmatchedDays is the grace window (in days) before an unmatched order is
+// flagged as stale. It aligns with matcher.Matcher's ±5-day posting window.
+const StaleUnmatchedDays = 5
+
+// StaleCutoff returns the order_date cutoff before which an unmatched order is
+// considered stale relative to now.
+func StaleCutoff(now time.Time) time.Time {
+	return now.UTC().AddDate(0, 0, -StaleUnmatchedDays)
+}
+
+// OrderAgeDays returns the non-negative whole-day age of orderDate relative to now.
+func OrderAgeDays(orderDate, now time.Time) int {
+	if orderDate.IsZero() || now.IsZero() {
+		return 0
+	}
+	diff := now.UTC().Sub(orderDate.UTC()).Hours() / 24
+	if diff <= 0 {
+		return 0
+	}
+	return int(math.Floor(diff))
+}
+
+// IsOrderStale reports whether orderDate is older than StaleUnmatchedDays relative to now.
+func IsOrderStale(orderDate, now time.Time) bool {
+	if orderDate.IsZero() || now.IsZero() {
+		return false
+	}
+	return orderDate.UTC().Before(StaleCutoff(now))
+}
+
+// RetryDaysForAge computes a safe -days lookback window to cover an order of ageDays.
+func RetryDaysForAge(ageDays int) int {
+	days := ageDays + 2
+	if days < StaleUnmatchedDays+2 {
+		days = StaleUnmatchedDays + 2
+	}
+	return days
+}
+
+// FormatRetryCommand builds the CLI command to re-fetch orders back to days for a target.
+func FormatRetryCommand(provider, account string, days int) string {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	acct := strings.TrimSpace(account)
+	if acct != "" && (p == "amazon" || p == "target") {
+		return fmt.Sprintf("itemize %s -account %s -days %d", p, acct, days)
+	}
+	return fmt.Sprintf("itemize %s -days %d", p, days)
+}
+
+// IsPermanentSkipReason reports whether a handler SkipReason means no Monarch
+// bank transaction should ever be matched (e.g. 100% gift card/points).
+func IsPermanentSkipReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "transaction already has splits",
+		"paid entirely with gift cards/points":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsUnmatchedSkipReason reports whether a handler SkipReason indicates an order
+// whose bank charge(s) have not yet matched in Monarch.
+func IsUnmatchedSkipReason(reason string) bool {
+	r := strings.TrimSpace(reason)
+	switch {
+	case r == "payment pending":
+		return true
+	case r == "no matching transaction found":
+		return true
+	case r == "no matching transaction found for ledger amount":
+		return true
+	case strings.HasPrefix(r, "could not find all transactions:"):
+		return true
+	case strings.Contains(r, "likely a charge hasn't posted yet"):
+		return true
+	default:
+		return false
+	}
+}
+
+// SummarizeOrderItems produces a compact item preview for CLI display.
+func SummarizeOrderItems(items []providers.OrderItem) string {
+	if len(items) == 0 {
+		return ""
+	}
+	const maxNames = 2
+	const maxNameRunes = 32
+	names := make([]string, 0, maxNames)
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		name := strings.TrimSpace(it.GetName())
+		if name == "" {
+			continue
+		}
+		runes := []rune(name)
+		if len(runes) > maxNameRunes {
+			name = string(runes[:maxNameRunes-1]) + "…"
+		}
+		names = append(names, name)
+		if len(names) == maxNames {
+			break
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	out := strings.Join(names, ", ")
+	if extra := len(items) - len(names); extra > 0 {
+		out += fmt.Sprintf(" (+%d more)", extra)
+	}
+	return out
+}
+
+func (o *Orchestrator) nowTime() time.Time {
+	if o != nil && o.now != nil {
+		return o.now()
+	}
+	return time.Now()
+}
+
+func (o *Orchestrator) canonicalProvider(order providers.Order) string {
+	if o != nil && o.provider != nil {
+		if p := strings.ToLower(strings.TrimSpace(o.provider.Name())); p != "" {
+			return p
+		}
+	}
+	if order != nil {
+		return strings.ToLower(strings.TrimSpace(order.GetProviderName()))
+	}
+	return ""
+}
+
+func (o *Orchestrator) isDismissedUnmatched(orderID string, force bool) bool {
+	if force || o == nil || o.storage == nil {
+		return false
+	}
+	existing, err := o.storage.GetUnmatchedOrder(orderID)
+	if err != nil || existing == nil {
+		return false
+	}
+	return existing.State == storage.UnmatchedStateDismissed
+}
+
+func (o *Orchestrator) recordUnmatched(
+	order providers.Order,
+	account string,
+	force bool,
+	res *handlers.ProcessResult,
+	now time.Time,
+) {
+	if o == nil || o.storage == nil || order == nil {
+		return
+	}
+	expected := order.GetTotal()
+	reason := ""
+	diag := ""
+	if res != nil {
+		reason = res.SkipReason
+		diag = res.MatchDiagnosticsJSON
+		if res.ExpectedAmount != 0 {
+			expected = res.ExpectedAmount
+		}
+	}
+	entry := &storage.UnmatchedOrder{
+		OrderID:              order.GetID(),
+		Provider:             o.canonicalProvider(order),
+		Account:              strings.TrimSpace(account),
+		OrderDate:            order.GetDate(),
+		OrderTotal:           order.GetTotal(),
+		ExpectedAmount:       expected,
+		ItemCount:            len(order.GetItems()),
+		ItemsSummary:         SummarizeOrderItems(order.GetItems()),
+		Reason:               reason,
+		MatchDiagnosticsJSON: diag,
+		FirstSeenAt:          now,
+		LastSeenAt:           now,
+		ResetDismissed:       force,
+	}
+	if err := o.storage.RecordUnmatchedOrder(entry); err != nil {
+		o.logger.Warn("Failed to record unmatched order", "order_id", order.GetID(), "error", err)
+	}
+}
+
+func (o *Orchestrator) resolveUnmatched(orderID, transactionID string, now time.Time) {
+	if o == nil || o.storage == nil || strings.TrimSpace(orderID) == "" {
+		return
+	}
+	if err := o.storage.ResolveUnmatchedOrder(orderID, transactionID, now); err != nil {
+		o.logger.Warn("Failed to resolve unmatched order", "order_id", orderID, "error", err)
+	}
+}

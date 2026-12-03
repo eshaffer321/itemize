@@ -1,6 +1,7 @@
 package sync
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -26,6 +27,7 @@ const (
 	OutcomeRefund           OrderOutcome = "refund"
 	OutcomeRefundGroup      OrderOutcome = "refund_group"
 	OutcomePending          OrderOutcome = "pending"
+	OutcomeUnmatched        OrderOutcome = "unmatched"
 	OutcomeSkippedProcessed OrderOutcome = "skipped_processed"
 	OutcomeSkipped          OrderOutcome = "skipped"
 	OutcomeSkippedByUser    OrderOutcome = "skipped_by_user"
@@ -117,6 +119,16 @@ func buildOrderReportFromHandlerResult(
 	handlerErr error,
 	catNames map[string]string,
 ) OrderReport {
+	return buildOrderReportAt(order, res, handlerErr, catNames, time.Now())
+}
+
+func buildOrderReportAt(
+	order providers.Order,
+	res *handlers.ProcessResult,
+	handlerErr error,
+	catNames map[string]string,
+	now time.Time,
+) OrderReport {
 	report := OrderReport{
 		OrderID:    order.GetID(),
 		OrderDate:  order.GetDate(),
@@ -134,16 +146,29 @@ func buildOrderReportFromHandlerResult(
 		return report
 	}
 	if res.Skipped {
-		switch res.SkipReason {
-		case handlers.SkipReasonUser, handlers.SkipReasonQuit:
+		switch {
+		case res.SkipReason == handlers.SkipReasonUser || res.SkipReason == handlers.SkipReasonQuit:
 			report.Outcome = OutcomeSkippedByUser
 			report.Reason = res.SkipReason
-		case "payment pending":
+		case res.SkipReason == "payment pending":
 			report.Outcome = OutcomePending
 			report.Reason = res.SkipReason
-		case "transaction already has splits":
+		case IsPermanentSkipReason(res.SkipReason):
 			report.Outcome = OutcomeSkipped
 			report.Reason = res.SkipReason
+		case IsUnmatchedSkipReason(res.SkipReason):
+			age := OrderAgeDays(order.GetDate(), now)
+			if IsOrderStale(order.GetDate(), now) {
+				report.Outcome = OutcomeUnmatched
+				report.Reason = fmt.Sprintf("%s (%dd old)", res.SkipReason, age)
+			} else {
+				report.Outcome = OutcomePending
+				if age > 0 {
+					report.Reason = fmt.Sprintf("awaiting Monarch transaction (%dd old)", age)
+				} else {
+					report.Reason = "awaiting Monarch transaction"
+				}
+			}
 		default:
 			report.Outcome = OutcomeError
 			report.Reason = res.SkipReason
@@ -381,8 +406,11 @@ func (o *Orchestrator) recordOrderReport(result *Result, opts Options, report Or
 	if result != nil {
 		result.OrderReports = append(result.OrderReports, report)
 		tallyReportSources(report, &result.Sources)
-		if report.Outcome == OutcomePending {
+		switch report.Outcome {
+		case OutcomePending:
 			result.PendingCount++
+		case OutcomeUnmatched:
+			result.UnmatchedCount++
 		}
 	}
 	if opts.OrderCallback != nil {

@@ -6,9 +6,11 @@ import (
 	"math"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -173,6 +175,13 @@ func RenderOrderReport(w io.Writer, report sync.OrderReport, dryRun, verbose boo
 			msg = "pending: " + report.Reason
 		}
 		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiDim, formatCompactOrderLine(dateStr, report.OrderID, report.OrderTotal, msg)))
+		return
+	case sync.OutcomeUnmatched:
+		msg := "⚠ unmatched"
+		if report.Reason != "" {
+			msg = "⚠ unmatched: " + report.Reason
+		}
+		_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiYellow, formatCompactOrderLine(dateStr, report.OrderID, report.OrderTotal, msg)))
 		return
 	case sync.OutcomeSkipped, sync.OutcomeSkippedByUser:
 		msg := "skipped"
@@ -382,22 +391,22 @@ func FprintSyncSummary(w io.Writer, result *sync.Result, store storage.Repositor
 	_, _ = fmt.Fprintln(w)
 	_, _ = fmt.Fprintln(w, st.wrap(ansiDim, strings.Repeat("-", 60)))
 
-	nonPendingSkipped := result.SkippedCount - result.PendingCount
+	nonPendingSkipped := result.SkippedCount - result.PendingCount - result.UnmatchedCount
 	if nonPendingSkipped < 0 {
 		nonPendingSkipped = 0
 	}
-	if result.PendingCount > 0 {
-		_, _ = fmt.Fprintf(w, "Summary: Processed=%d Skipped=%d Pending=%d Errors=%d\n",
-			result.ProcessedCount,
-			nonPendingSkipped,
-			result.PendingCount,
-			result.ErrorCount)
-	} else {
-		_, _ = fmt.Fprintf(w, "Summary: Processed=%d Skipped=%d Errors=%d\n",
-			result.ProcessedCount,
-			result.SkippedCount,
-			result.ErrorCount)
+	parts := []string{
+		fmt.Sprintf("Processed=%d", result.ProcessedCount),
+		fmt.Sprintf("Skipped=%d", nonPendingSkipped),
 	}
+	if result.PendingCount > 0 {
+		parts = append(parts, fmt.Sprintf("Pending=%d", result.PendingCount))
+	}
+	if result.UnmatchedCount > 0 {
+		parts = append(parts, fmt.Sprintf("Unmatched=%d", result.UnmatchedCount))
+	}
+	parts = append(parts, fmt.Sprintf("Errors=%d", result.ErrorCount))
+	_, _ = fmt.Fprintf(w, "Summary: %s\n", strings.Join(parts, " "))
 
 	totalCategorized := result.Sources.LLM + result.Sources.Cache + result.Sources.Rules + result.Sources.User
 	if totalCategorized > 0 {
@@ -488,4 +497,162 @@ func FprintSyncError(w io.Writer, prefix, provider, account, cookieFile string, 
 	if !strings.Contains(err.Error(), "itemize doctor") {
 		_, _ = fmt.Fprintf(w, "  %s run 'itemize doctor' to check Monarch and all provider logins\n", st.wrap(ansiBold, "Tip:"))
 	}
+}
+
+// StaleTargetScope describes one synced provider/account and its lookback window
+// so stale unmatched orders can be checked and annotated if outside lookback.
+type StaleTargetScope struct {
+	Provider     string
+	Account      string
+	HasAccount   bool
+	LookbackDays int
+}
+
+// FprintStaleUnmatchedSummary queries open stale (>5d) unmatched orders matching
+// scopes and prints a callout highlighting out-of-lookback orders and retry commands.
+func FprintStaleUnmatchedSummary(
+	w io.Writer,
+	repo storage.UnmatchedOrderRepository,
+	scopes []StaleTargetScope,
+	now time.Time,
+) {
+	if repo == nil || len(scopes) == 0 {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+
+	staleCutoff := sync.StaleCutoff(now)
+	type scopedEntry struct {
+		entry           storage.UnmatchedOrder
+		lookbackDays    int
+		outsideLookback bool
+		ageDays         int
+	}
+	var matched []scopedEntry
+	seen := make(map[string]bool)
+
+	for _, sc := range scopes {
+		p := strings.ToLower(strings.TrimSpace(sc.Provider))
+		if p == "" {
+			continue
+		}
+		rows, err := repo.ListUnmatchedOrders(storage.UnmatchedFilter{
+			State:      storage.UnmatchedStateOpen,
+			Provider:   p,
+			Account:    sc.Account,
+			HasAccount: sc.HasAccount,
+			OlderThan:  staleCutoff,
+		})
+		if err != nil {
+			continue
+		}
+		for _, r := range rows {
+			if seen[r.OrderID] {
+				continue
+			}
+			seen[r.OrderID] = true
+			age := sync.OrderAgeDays(r.OrderDate, now)
+			outside := false
+			if sc.LookbackDays > 0 && !r.OrderDate.IsZero() {
+				lookbackStart := now.UTC().AddDate(0, 0, -sc.LookbackDays)
+				outside = r.OrderDate.UTC().Before(lookbackStart)
+			}
+			matched = append(matched, scopedEntry{
+				entry:           r,
+				lookbackDays:    sc.LookbackDays,
+				outsideLookback: outside,
+				ageDays:         age,
+			})
+		}
+	}
+
+	if len(matched) == 0 {
+		return
+	}
+
+	outsideCount := 0
+	type retryTarget struct {
+		provider string
+		account  string
+		maxAge   int
+	}
+	var retryOrder []string
+	retriesByKey := make(map[string]*retryTarget)
+
+	for _, m := range matched {
+		if m.outsideLookback {
+			outsideCount++
+			key := m.entry.Provider + ":" + m.entry.Account
+			rt, ok := retriesByKey[key]
+			if !ok {
+				rt = &retryTarget{provider: m.entry.Provider, account: m.entry.Account, maxAge: m.ageDays}
+				retriesByKey[key] = rt
+				retryOrder = append(retryOrder, key)
+			} else if m.ageDays > rt.maxAge {
+				rt.maxAge = m.ageDays
+			}
+		}
+	}
+
+	st := newOutputStyler(w)
+	header := fmt.Sprintf("Stale Unmatched Orders (%d >%dd old", len(matched), sync.StaleUnmatchedDays)
+	if outsideCount > 0 {
+		header += fmt.Sprintf(", %d outside lookback", outsideCount)
+	}
+	header += "):"
+	_, _ = fmt.Fprintf(w, "\n%s\n", st.wrap(ansiYellow, header))
+
+	const maxInline = 8
+	limit := len(matched)
+	if limit > maxInline {
+		limit = maxInline
+	}
+	for i := 0; i < limit; i++ {
+		m := matched[i]
+		e := m.entry
+		disp := targets.FormatDisplayName(e.Provider, e.Account)
+		dateStr := ""
+		if !e.OrderDate.IsZero() {
+			dateStr = e.OrderDate.UTC().Format("2006-01-02")
+		}
+		detail := e.Reason
+		if diagHint := handlers.SummarizeMatchDiagnostics(e.MatchDiagnosticsJSON); diagHint != "" {
+			detail = diagHint
+		}
+		line := fmt.Sprintf("  ⚠ %s (%dd ago) · %s #%s (%s) · %d %s",
+			dateStr,
+			m.ageDays,
+			disp,
+			e.OrderID,
+			formatOrderTotal(e.OrderTotal),
+			e.AttemptCount,
+			pluralize(e.AttemptCount, "attempt", "attempts"),
+		)
+		if m.outsideLookback && m.lookbackDays > 0 {
+			line += fmt.Sprintf(" · outside %dd lookback", m.lookbackDays)
+		}
+		if detail != "" {
+			line += " · " + detail
+		}
+		_, _ = fmt.Fprintln(w, st.wrap(ansiYellow, line))
+	}
+	if len(matched) > limit {
+		_, _ = fmt.Fprintf(w, "  %s\n", st.wrap(ansiDim, fmt.Sprintf("... (+%d more — run 'itemize unmatched' to view all)", len(matched)-limit)))
+	}
+
+	if len(retryOrder) == 1 {
+		rt := retriesByKey[retryOrder[0]]
+		cmd := sync.FormatRetryCommand(rt.provider, rt.account, sync.RetryDaysForAge(rt.maxAge))
+		_, _ = fmt.Fprintf(w, "  %s %s\n", st.wrap(ansiBold, "Retry older orders:"), cmd)
+	} else if len(retryOrder) > 1 {
+		cmds := make([]string, 0, len(retryOrder))
+		for _, k := range retryOrder {
+			rt := retriesByKey[k]
+			cmds = append(cmds, sync.FormatRetryCommand(rt.provider, rt.account, sync.RetryDaysForAge(rt.maxAge)))
+		}
+		_, _ = fmt.Fprintf(w, "  %s %s\n", st.wrap(ansiBold, "Retry older orders:"), strings.Join(cmds, " ; "))
+	}
+	_, _ = fmt.Fprintf(w, "  %s itemize unmatched\n", st.wrap(ansiBold, "Inspect or dismiss:"))
 }

@@ -289,3 +289,46 @@ type TransactionSnapshot struct {
 	CapturedAt           time.Time  `json:"captured_at,omitempty"`
 	RevertedAt           *time.Time `json:"reverted_at,omitempty"`
 }
+
+// UnmatchedState represents the lifecycle state of an unmatched order.
+type UnmatchedState string
+
+const (
+	UnmatchedStateOpen      UnmatchedState = "open"
+	UnmatchedStateResolved  UnmatchedState = "resolved"
+	UnmatchedStateDismissed UnmatchedState = "dismissed"
+)
+
+// UnmatchedOrder tracks a retailer order that has not yet matched a Monarch transaction.
+type UnmatchedOrder struct {
+	OrderID               string         `json:"order_id"`
+	Provider              string         `json:"provider"`
+	Account               string         `json:"account,omitempty"`
+	OrderDate             time.Time      `json:"order_date"`
+	OrderTotal            float64        `json:"order_total"`
+	ExpectedAmount        float64        `json:"expected_amount,omitempty"`
+	ItemCount             int            `json:"item_count"`
+	ItemsSummary          string         `json:"items_summary,omitempty"`
+	Reason                string         `json:"reason"`
+	MatchDiagnosticsJSON  string         `json:"match_diagnostics_json,omitempty"`
+	State                 UnmatchedState `json:"state"`
+	AttemptCount          int            `json:"attempt_count"`
+	FirstSeenAt           time.Time      `json:"first_seen_at"`
+	LastSeenAt            time.Time      `json:"last_seen_at"`
+	ResolvedAt            *time.Time     `json:"resolved_at,omitempty"`
+	ResolvedTransactionID string         `json:"resolved_transaction_id,omitempty"`
+	DismissedReason       string         `json:"dismissed_reason,omitempty"`
+
+	// ResetDismissed re-opens a dismissed entry when true (used by sync -force).
+	ResetDismissed bool `json:"-"`
+}
+
+// UnmatchedFilter defines query and bulk-dismiss filters for unmatched orders.
+type UnmatchedFilter struct {
+	State      UnmatchedState // "open", "dismissed", "resolved", or "" / "all" for all
+	Provider   string         // Canonical lowercase provider filter (empty = all)
+	Account    string         // Optional account filter; MatchAccount distinguishes "" from unset
+	HasAccount bool           // When true, filter by exact Account (including "")
+	OlderThan  time.Time      // When non-zero, only include orders with order_date < OlderThan
+	Limit      int            // Max results (0 = unlimited)
+}
