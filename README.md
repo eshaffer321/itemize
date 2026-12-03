@@ -64,6 +64,34 @@ go install github.com/eshaffer321/itemize/cmd/itemize@latest
 
 Go 1.21+ downloads the Go toolchain version pinned in `go.mod` automatically when `GOTOOLCHAIN=auto` (the default). To build from a local checkout or contribute changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
+### Verifying releases
+
+Every [GitHub Release](https://github.com/eshaffer321/itemize/releases) includes SHA-256 checksums (`checksums.txt`), a keyless Sigstore Cosign bundle (`checksums.txt.sigstore.json`), SLSA build provenance attestations, and per-archive SPDX SBOMs (`*.tar.gz.sbom.json`).
+
+1. **Verify SLSA build provenance** (with [GitHub CLI](https://cli.github.com/)):
+
+   ```bash
+   gh attestation verify itemize_0.17.0_darwin_arm64.tar.gz -R eshaffer321/itemize
+   ```
+
+2. **Verify the keyless Cosign signature** on `checksums.txt` (replace `v0.17.0` with the release tag you downloaded):
+
+   ```bash
+   cosign verify-blob \
+     --certificate-identity "https://github.com/eshaffer321/itemize/.github/workflows/release.yml@refs/tags/v0.17.0" \
+     --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+     --bundle checksums.txt.sigstore.json \
+     checksums.txt
+   ```
+
+3. **Verify SHA-256 checksums** for your downloaded archive:
+
+   ```bash
+   shasum -a 256 --check --ignore-missing checksums.txt
+   ```
+
+4. **Inspect dependencies:** Each release tarball has a matching `<archive>.tar.gz.sbom.json` SPDX file listing all compiled Go modules.
+
 ## Quickstart
 
 ### 1. Set Monarch and LLM credentials
