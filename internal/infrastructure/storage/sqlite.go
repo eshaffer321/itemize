@@ -969,11 +969,11 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 	args := []interface{}{}
 
 	if filters.Provider != "" {
-		where += " AND provider = ?"
+		where += " AND LOWER(provider) = LOWER(?)"
 		args = append(args, filters.Provider)
 	}
 	if filters.Status != "" {
-		where += " AND status = ?"
+		where += " AND LOWER(status) = LOWER(?)"
 		args = append(args, filters.Status)
 	}
 	if filters.DaysBack > 0 {
@@ -981,8 +981,8 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 		args = append(args, fmt.Sprintf("-%d days", filters.DaysBack))
 	}
 	if filters.Search != "" {
-		where += " AND order_id LIKE ?"
-		args = append(args, "%"+filters.Search+"%")
+		where += ` AND order_id LIKE ? ESCAPE '\'`
+		args = append(args, "%"+escapeLikePattern(filters.Search)+"%")
 	}
 
 	// Validate and set ORDER BY
@@ -1133,6 +1133,13 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 		Limit:      filters.Limit,
 		Offset:     filters.Offset,
 	}, nil
+}
+
+// escapeLikePattern escapes SQLite LIKE wildcards ('%' and '_') and the escape
+// character ('\') so user search terms match literally with ESCAPE '\'.
+func escapeLikePattern(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 // SearchItems searches for items across all orders using SQLite JSON functions

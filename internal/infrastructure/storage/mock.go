@@ -310,22 +310,67 @@ func (m *MockRepository) GetProviderFetchesByRunID(runID int64) ([]ProviderFetch
 func (m *MockRepository) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 	// Collect matching records
 	var matching []*ProcessingRecord
+	var cutoff time.Time
+	if filters.DaysBack > 0 {
+		cutoff = time.Now().AddDate(0, 0, -filters.DaysBack)
+	}
 	for _, r := range m.records {
-		// Apply provider filter
-		if filters.Provider != "" && r.Provider != filters.Provider {
+		// Apply provider filter (case-insensitive)
+		if filters.Provider != "" && !strings.EqualFold(r.Provider, filters.Provider) {
 			continue
 		}
-		// Apply status filter
-		if filters.Status != "" && r.Status != filters.Status {
+		// Apply status filter (case-insensitive)
+		if filters.Status != "" && !strings.EqualFold(r.Status, filters.Status) {
+			continue
+		}
+		// Apply days-back filter
+		if filters.DaysBack > 0 && !r.OrderDate.After(cutoff) {
+			continue
+		}
+		// Apply search filter (case-insensitive substring on OrderID)
+		if filters.Search != "" && !containsIgnoreCase(r.OrderID, filters.Search) {
 			continue
 		}
 		matching = append(matching, r)
 	}
 
+	// Deterministic sort matching SQLite's OrderBy / OrderDesc semantics
+	sort.SliceStable(matching, func(i, j int) bool {
+		a, b := matching[i], matching[j]
+		var less bool
+		switch filters.OrderBy {
+		case "date":
+			if !a.OrderDate.Equal(b.OrderDate) {
+				less = a.OrderDate.Before(b.OrderDate)
+			} else {
+				less = a.OrderID < b.OrderID
+			}
+		case "total":
+			if a.OrderTotal != b.OrderTotal {
+				less = a.OrderTotal < b.OrderTotal
+			} else {
+				less = a.OrderID < b.OrderID
+			}
+		default: // "processed_at"
+			if !a.ProcessedAt.Equal(b.ProcessedAt) {
+				less = a.ProcessedAt.Before(b.ProcessedAt)
+			} else {
+				less = a.OrderID < b.OrderID
+			}
+		}
+		if filters.OrderDesc {
+			return !less
+		}
+		return less
+	})
+
 	// Apply defaults
 	limit := filters.Limit
-	if limit == 0 {
+	if limit <= 0 {
 		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
 	}
 
 	// Apply pagination
