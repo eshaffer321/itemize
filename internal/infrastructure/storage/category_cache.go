@@ -132,6 +132,21 @@ func (s *Storage) ListCachedCategories(filter string, limit int) ([]CategoryCach
 	return scanCategoryCacheRows(rows)
 }
 
+// ListAllCachedCategories returns every row in item_category_cache without a row
+// cap, ordered by last_used_at DESC, cache_key ASC.
+func (s *Storage) ListAllCachedCategories() ([]CategoryCacheEntry, error) {
+	rows, err := s.db.Query(`
+		SELECT cache_key, item_name, category_id, category_name, source, model,
+		       hit_count, created_at, updated_at, last_used_at
+		FROM item_category_cache
+		ORDER BY last_used_at DESC, cache_key ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	return scanCategoryCacheRows(rows)
+}
+
 // ListCachedCategoriesBySources lists cached mappings whose source is in
 // sources (e.g., "user", "learned"), ordered by source priority
 // (user > learned > llm), hit_count DESC, last_used_at DESC, cache_key ASC.

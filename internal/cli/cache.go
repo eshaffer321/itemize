@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"io"
@@ -123,8 +124,6 @@ func runCacheClear(repo storage.CategoryCacheRepository, args []string, out io.W
 	return nil
 }
 
-const maxSuggestConflictLoad = 2000
-
 func runCacheSuggestRules(repo storage.CategoryCacheRepository, existingRules []config.CategorizationRule, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("cache suggest-rules", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -152,7 +151,7 @@ func runCacheSuggestRules(repo storage.CategoryCacheRepository, existingRules []
 	if err != nil {
 		return fmt.Errorf("list confirmed cached categories: %w", err)
 	}
-	allEntries, err := repo.ListCachedCategories("", maxSuggestConflictLoad)
+	allEntries, err := repo.ListAllCachedCategories()
 	if err != nil {
 		return fmt.Errorf("list cached categories: %w", err)
 	}
@@ -167,37 +166,39 @@ func runCacheSuggestRules(repo storage.CategoryCacheRepository, existingRules []
 		},
 	)
 	if len(suggestions) == 0 {
-		_, _ = fmt.Fprintln(out, "No new rule suggestions found from user or learned cache entries.")
-		return nil
+		_, err := fmt.Fprintln(out, "No new rule suggestions found from user or learned cache entries.")
+		return err
 	}
 
-	_, _ = fmt.Fprintln(out, "# Suggested rules from user/learned cache entries (copy into config.yaml):")
-	_, _ = fmt.Fprintln(out, "categorizer:")
-	_, _ = fmt.Fprintln(out, "  rules:")
+	var buf bytes.Buffer
+	buf.WriteString("# Suggested rules from user/learned cache entries (copy into config.yaml):\n")
+	buf.WriteString("categorizer:\n")
+	buf.WriteString("  rules:\n")
 	for _, s := range suggestions {
 		sources := strings.Join(s.Sources, ", ")
 		if s.Contains != "" {
-			_, _ = fmt.Fprintf(out, "    # %d item(s), %d hit(s) [%s] (e.g., %s)\n", s.MatchCount, s.TotalHits, sources, formatSuggestCommentExamples(s.Examples))
+			fmt.Fprintf(&buf, "    # %d item(s), %d hit(s) [%s] (e.g., %s)\n", s.MatchCount, s.TotalHits, sources, formatSuggestCommentExamples(s.Examples))
 			containsScalar, err := marshalDoubleQuotedYAML(s.Contains)
 			if err != nil {
 				return fmt.Errorf("format suggested contains rule: %w", err)
 			}
-			_, _ = fmt.Fprintf(out, "    - contains: %s\n", containsScalar)
+			fmt.Fprintf(&buf, "    - contains: %s\n", containsScalar)
 		} else {
-			_, _ = fmt.Fprintf(out, "    # %d hit(s) [%s]\n", s.TotalHits, sources)
+			fmt.Fprintf(&buf, "    # %d hit(s) [%s]\n", s.TotalHits, sources)
 			exactScalar, err := marshalDoubleQuotedYAML(s.Exact)
 			if err != nil {
 				return fmt.Errorf("format suggested exact rule: %w", err)
 			}
-			_, _ = fmt.Fprintf(out, "    - exact: %s\n", exactScalar)
+			fmt.Fprintf(&buf, "    - exact: %s\n", exactScalar)
 		}
 		catScalar, err := marshalDoubleQuotedYAML(s.Category)
 		if err != nil {
 			return fmt.Errorf("format suggested rule category: %w", err)
 		}
-		_, _ = fmt.Fprintf(out, "      category: %s\n", catScalar)
+		fmt.Fprintf(&buf, "      category: %s\n", catScalar)
 	}
-	return nil
+	_, err = out.Write(buf.Bytes())
+	return err
 }
 
 func toCacheEntrySnapshots(entries []storage.CategoryCacheEntry) []categorizer.CacheEntrySnapshot {

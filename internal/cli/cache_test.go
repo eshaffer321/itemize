@@ -2,6 +2,8 @@ package cli
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
@@ -136,5 +138,36 @@ func TestRunCacheCommand_SuggestRules(t *testing.T) {
 		compiled, err := clients.CompileCategorizerRules(parsed.Categorizer.Rules)
 		require.NoError(t, err)
 		require.Len(t, compiled, 2)
+	})
+
+	t.Run("detects conflicts beyond 2000 rows and propagates write errors", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		// Oldest conflicting row in a different category.
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "organic blend socks", ItemName: "Organic Blend Socks", CategoryID: "cat_cloth", CategoryName: "Clothing", Source: storage.CacheSourceLLM,
+		}))
+		// Insert >2000 newer llm entries so the conflict is beyond a 2000-row window.
+		for i := range 2005 {
+			key := fmt.Sprintf("filler item %04d", i)
+			require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+				CacheKey: key, ItemName: key, CategoryID: "cat_misc", CategoryName: "Shopping", Source: storage.CacheSourceLLM,
+			}))
+		}
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "organic blend coffee", ItemName: "Organic Blend Coffee", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceUser,
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "organic blend tea", ItemName: "Organic Blend Tea", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceUser,
+		}))
+
+		var out bytes.Buffer
+		require.NoError(t, RunCacheCommand(repo, []string{"suggest-rules", "-min-hits", "1"}, &out))
+		assert.NotContains(t, out.String(), `contains: "organic blend"`)
+
+		// Write failure must be returned instead of silently dropped.
+		errWriter := failingWriter{err: errors.New("broken pipe")}
+		err := RunCacheCommand(repo, []string{"suggest-rules", "-min-hits", "1"}, errWriter)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "broken pipe")
 	})
 }

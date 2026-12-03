@@ -274,6 +274,11 @@ func TestCategoryCache_ListBySources(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, limited, 2)
 		assert.Equal(t, []string{"user b", "user a"}, []string{limited[0].CacheKey, limited[1].CacheKey})
+
+		// ListAllCachedCategories returns all 5 rows (including llm).
+		allRows, err := repo.ListAllCachedCategories()
+		require.NoError(t, err)
+		assert.Len(t, allRows, 5)
 	}
 
 	t.Run("sqlite", func(t *testing.T) {

@@ -180,6 +180,10 @@ type CategoryCacheRepository interface {
 	// substring filter on item_name, cache_key, or category_name.
 	ListCachedCategories(filter string, limit int) ([]CategoryCacheEntry, error)
 
+	// ListAllCachedCategories returns all cached item-to-category mappings
+	// without a row cap, ordered by last_used_at DESC, cache_key ASC.
+	ListAllCachedCategories() ([]CategoryCacheEntry, error)
+
 	// ListCachedCategoriesBySources lists cached mappings whose source is in
 	// sources (e.g., "user", "learned"), ordered by source priority
 	// (user > learned > llm), hit_count DESC, last_used_at DESC, cache_key ASC.
