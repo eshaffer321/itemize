@@ -36,6 +36,7 @@ type RouterDeps struct {
 	CaptureCommand      func(command string, meta telemetry.CommandMeta)
 	RunServe            func(cfg *config.Config, flags *ServeFlags) error
 	RunCache            func(cfg *config.Config, args []string, out io.Writer) error
+	RunUnmatched        func(cfg *config.Config, args []string, out io.Writer) error
 	RunDoctor           func(ctx context.Context, cfg *config.Config, flags DoctorFlags, logger *slog.Logger, out io.Writer) (doctor.Report, error)
 	RunMultiSync        func(ctx context.Context, cfg *config.Config, flags MultiSyncFlags, logger *slog.Logger, out io.Writer) (*sync.MultiRunResult, error)
 	RunLearn            func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
@@ -88,6 +89,9 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.RunCache == nil {
 		deps.RunCache = defaults.RunCache
+	}
+	if deps.RunUnmatched == nil {
+		deps.RunUnmatched = defaults.RunUnmatched
 	}
 	if deps.RunDoctor == nil {
 		deps.RunDoctor = defaults.RunDoctor
@@ -186,6 +190,15 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		defer cleanup()
 
 		if err := r.deps.RunCache(cfg, rest, stdout); err != nil {
+			return errorf(stderr, "%v", err)
+		}
+		return 0
+	case "unmatched":
+		cfg := r.deps.LoadConfig()
+		_, cleanup := r.deps.NewLogger(cfg, false)
+		defer cleanup()
+
+		if err := r.deps.RunUnmatched(cfg, rest, stdout); err != nil {
 			return errorf(stderr, "%v", err)
 		}
 		return 0
@@ -649,6 +662,7 @@ func defaultRouterDeps() RouterDeps {
 		CaptureCommand:      telemetry.CaptureCommand,
 		RunServe:            RunServe,
 		RunCache:            defaultRunCache,
+		RunUnmatched:        defaultRunUnmatched,
 		RunDoctor:           RunDoctorCommand,
 		RunMultiSync:        defaultRunMultiSync,
 		RunLearn:            RunLearnWithConfig,
@@ -673,6 +687,16 @@ func defaultRunCache(cfg *config.Config, args []string, out io.Writer) error {
 	defer func() { _ = store.Close() }()
 
 	return RunCacheCommand(store, args, out)
+}
+
+func defaultRunUnmatched(cfg *config.Config, args []string, out io.Writer) error {
+	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+	if err != nil {
+		return fmt.Errorf("failed to initialize storage: %w", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	return RunUnmatchedCommand(store, args, out)
 }
 
 func defaultRunMultiSync(
@@ -826,6 +850,10 @@ func defaultRunProviderSync(
 
 	opts := flags.ToSyncOptions()
 	opts.Owner = configuredOwner
+	opts.Account = account
+	if providerName == "target" {
+		opts.Account = ResolveTargetAccount(cfg, account)
+	}
 	opts.FetchCallback = func(summary sync.FetchSummary) {
 		FprintFetchSummary(out, summary)
 	}
@@ -840,5 +868,13 @@ func defaultRunProviderSync(
 	}
 
 	FprintSyncSummary(out, result, store, flags.DryRun, true)
+	if flags.OrderID == "" {
+		FprintStaleUnmatchedSummary(out, store, []StaleTargetScope{{
+			Provider:     providerName,
+			Account:      opts.Account,
+			HasAccount:   opts.Account != "",
+			LookbackDays: flags.LookbackDays,
+		}}, time.Now())
+	}
 	return result, nil
 }

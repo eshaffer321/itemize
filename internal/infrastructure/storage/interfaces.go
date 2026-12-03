@@ -12,6 +12,7 @@ type Repository interface {
 	LedgerRepository
 	CategoryCacheRepository
 	SnapshotRepository
+	UnmatchedOrderRepository
 	Close() error
 }
 
@@ -214,4 +215,28 @@ type SnapshotRepository interface {
 	// GetLatestProcessedRecord returns the most recent non-dry-run record with status
 	// 'success' or 'provisional', optionally filtered case-insensitively by provider.
 	GetLatestProcessedRecord(provider string) (*ProcessingRecord, error)
+}
+
+// UnmatchedOrderRepository tracks unmatched/pending orders across sync runs.
+type UnmatchedOrderRepository interface {
+	// GetUnmatchedOrder retrieves an unmatched order entry by order ID (nil, nil when absent).
+	GetUnmatchedOrder(orderID string) (*UnmatchedOrder, error)
+
+	// RecordUnmatchedOrder inserts a new open unmatched order (attempt_count = 1)
+	// or increments attempt_count and updates last_seen_at / reason / diagnostics.
+	// Dismissed entries remain dismissed unless ResetDismissed is true; resolved
+	// entries are never overwritten unless ResetDismissed is true.
+	RecordUnmatchedOrder(entry *UnmatchedOrder) error
+
+	// ResolveUnmatchedOrder marks an unmatched order resolved when it exists.
+	ResolveUnmatchedOrder(orderID, transactionID string, resolvedAt time.Time) error
+
+	// DismissUnmatchedOrder marks an unmatched order dismissed and returns true if updated.
+	DismissUnmatchedOrder(orderID, reason string, dismissedAt time.Time) (bool, error)
+
+	// DismissUnmatchedOrders bulk-dismisses open unmatched orders matching filter.
+	DismissUnmatchedOrders(filter UnmatchedFilter, reason string, dismissedAt time.Time) (int64, error)
+
+	// ListUnmatchedOrders lists unmatched orders matching filter, ordered oldest order_date first.
+	ListUnmatchedOrders(filter UnmatchedFilter) ([]UnmatchedOrder, error)
 }

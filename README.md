@@ -131,6 +131,11 @@ itemize cache delete "dog food"
 # Assign Monarch household transaction owners per provider or account
 itemize owners
 itemize owners set amazon:wife "Jane"
+
+# Inspect or dismiss unmatched orders awaiting Monarch charges
+itemize unmatched
+itemize unmatched list -stale
+itemize unmatched dismiss 114-3920192 -reason "Apple Card"
 ```
 
 Create an optional `./config.yaml` in your working directory to add deterministic item rules (`exact`, `contains`, `regex`), LLM prompt hints, excluded categories, or a Monarch `sync_tag` — see [Configuration & CLI Reference](docs/configuration.md).
@@ -142,7 +147,7 @@ Create an optional `./config.yaml` in your working directory to add deterministi
 | [Retailer Setup](docs/providers.md) | Step-by-step login setup for Amazon, Target, Costco, and Walmart, multi-account usage, and credential paths |
 | [Configuration & CLI Reference](docs/configuration.md) | `config.yaml` schema, [CLI flags](docs/configuration.md#cli-reference), [environment variables](docs/configuration.md#environment-variables), [transaction owners](docs/configuration.md#transaction-owners), and [API server](docs/configuration.md#api-server) |
 | [Categorization Feedback & Cache](docs/categorization-feedback.md) | Managing `itemize cache`, interactive review (`-interactive` / `-review-low`), and `itemize learn` |
-| [Troubleshooting](docs/troubleshooting.md) | `itemize doctor`, matching tolerances (`±$0.01` / `±5 days`), `-force` deduplication, and cron setup |
+| [Troubleshooting](docs/troubleshooting.md) | `itemize doctor`, `itemize unmatched` queue & retry commands, matching tolerances (`±$0.01` / `±5 days`), `-force` deduplication, and cron setup |
 | [Docs Index](docs/README.md) & [Contributing](CONTRIBUTING.md) | Architecture overview, adding providers, local hooks, and test suite |
 
 ## Telemetry

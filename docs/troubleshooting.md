@@ -24,9 +24,21 @@ itemize doctor -json                             # machine-readable JSON report 
 
 ## No matching transaction found
 
-When an order prints `skipped: no matching transaction found`, check the three matching constraints:
+Orders whose bank charge hasn't posted in Monarch yet (`≤5` days old) are recorded as `pending` in the `unmatched_orders` queue (`monarch_sync.db`) and retried automatically on subsequent syncs without counting as errors.
 
-1. **Transaction has not posted in Monarch yet:** Card charges typically take 1–3 business days after shipment (not order placement) to post in Monarch. Leave the order alone and re-run later; skipped orders are not marked processed.
+Once an unmatched order is `>5` days old — or ages past your `-days` lookback window — `itemize doctor` and sync summaries surface a warning with the exact `-days N` retry command:
+
+```bash
+itemize unmatched                                         # list pending & stale unmatched orders with closest candidates
+itemize unmatched list -stale                             # only stale (>5d old) unmatched orders
+itemize unmatched list -provider amazon:wife              # filter by provider or account
+itemize unmatched dismiss 114-3920192 -reason "Apple Card" # dismiss orders on unlinked cards
+itemize unmatched clear -older-than 30d                   # bulk-dismiss old unmatched entries
+```
+
+When an order remains unmatched past 5 days, check the three matching constraints:
+
+1. **Transaction has not posted in Monarch yet:** Card charges typically take 1–5 business days after shipment (not order placement) to post in Monarch.
 2. **Amount differs by more than `±$0.01`:** Gift card balances, store credit, or points applied at checkout reduce the actual card charge below the retail order total. (Target gift cards, manufacturer coupons, and bag discounts are already subtracted automatically; Walmart and Amazon multi-shipment charges are consolidated when all shipment charges have posted.)
 3. **Date differs by more than `±5 days`:** Pre-orders or backordered items billed more than 5 days after the order date fall outside the match window.
 

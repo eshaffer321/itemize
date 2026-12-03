@@ -323,3 +323,49 @@ func TestRun_MonarchOwnerValidation(t *testing.T) {
 		assert.False(t, report.HasFailures())
 	})
 }
+
+func TestRun_StorageCheckReportsPendingAndWarnsOnStaleUnmatched(t *testing.T) {
+	filter, err := targets.ParseFilter("storage", "", true)
+	require.NoError(t, err)
+	cfg := &config.Config{Storage: config.StorageConfig{DatabasePath: "monarch_sync.db"}}
+
+	t.Run("fresh awaiting bank feed stays OK", func(t *testing.T) {
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckStorage: func(_ context.Context, _ *config.Config) (StorageStatus, error) {
+				return StorageStatus{
+					DatabasePath:     "monarch_sync.db",
+					CachedItems:      12,
+					CacheEnabled:     true,
+					PendingUnmatched: 2,
+				}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusOK, report.Checks[0].Status)
+		assert.Equal(t, "monarch_sync.db · 12 cached items · 2 awaiting bank feed", report.Checks[0].Detail)
+		assert.Empty(t, report.Checks[0].Fix)
+	})
+
+	t.Run("stale unmatched orders emit WARN without failing doctor", func(t *testing.T) {
+		report, err := Run(context.Background(), cfg, Deps{
+			CheckStorage: func(_ context.Context, _ *config.Config) (StorageStatus, error) {
+				return StorageStatus{
+					DatabasePath:     "monarch_sync.db",
+					CachedItems:      12,
+					CacheEnabled:     true,
+					PendingUnmatched: 1,
+					StaleUnmatched:   2,
+					OldestStaleDays:  20,
+				}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusWarn, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "2 stale unmatched orders (oldest 20d)")
+		assert.Contains(t, report.Checks[0].Fix, "itemize unmatched")
+		assert.False(t, report.HasFailures())
+		assert.Equal(t, 1, report.Summary.Warn)
+	})
+}

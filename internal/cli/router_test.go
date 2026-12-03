@@ -51,6 +51,10 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunCache call")
 			return nil
 		},
+		RunUnmatched: func(_ *config.Config, _ []string, _ io.Writer) error {
+			t.Fatalf("unexpected RunUnmatched call")
+			return nil
+		},
 		RunDoctor: func(_ context.Context, _ *config.Config, _ DoctorFlags, _ *slog.Logger, _ io.Writer) (doctor.Report, error) {
 			t.Fatalf("unexpected RunDoctor call")
 			return doctor.Report{}, nil
@@ -134,6 +138,9 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunCache != nil {
 		deps.RunCache = override.RunCache
+	}
+	if override.RunUnmatched != nil {
+		deps.RunUnmatched = override.RunUnmatched
 	}
 	if override.RunDoctor != nil {
 		deps.RunDoctor = override.RunDoctor

@@ -317,6 +317,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
 		Verbose:      job.Request.Verbose,
 		OrderID:      job.Request.OrderID,
 		Owner:        owner,
+		Account:      job.Request.Account,
 		ProgressCallback: func(update appsync.ProgressUpdate) {
 			s.updateJobProgress(job.ID, update)
 		},

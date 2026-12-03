@@ -111,6 +111,7 @@ type ProcessResult struct {
 	Categorizations  []categorizer.ItemCategorization
 
 	// Debug/reconciliation audit fields
+	ExpectedAmount         float64
 	MatchDiagnosticsJSON   string
 	ReconciledTransactions []*monarch.Transaction
 
@@ -272,6 +273,8 @@ func (h *AmazonHandler) ProcessOrder(
 	case validation.Valid && len(bankCharges) == 1:
 		result.Skipped = true
 		result.SkipReason = "no matching transaction found"
+		result.ExpectedAmount = bankCharges[0]
+		result.MatchDiagnosticsJSON = BuildMatchDiagnostics(order.GetID(), order.GetDate(), bankCharges[0], monarchTxns, usedTxnIDs)
 		h.logWarn("No matching transaction found",
 			"order_id", order.GetID(),
 			"expected_amount", bankCharges[0])
