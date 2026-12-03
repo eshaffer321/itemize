@@ -125,3 +125,32 @@ func TestSelectFewShotExamples_TruncatesLongNamesAndClampsLimit(t *testing.T) {
 	assert.Nil(t, selectFewShotExamples([]Item{{Name: "Unrelated"}}, categories, candidates, 0))
 	assert.Nil(t, selectFewShotExamples([]Item{{Name: "Unrelated"}}, categories, candidates, -3))
 }
+
+func TestSelectFewShotExamples_RejectsAmbiguousCategoryNamesAndDeduplicatesBeforeTruncating(t *testing.T) {
+	categories := []Category{
+		{ID: "cat_shop_personal", Name: "Shopping", GroupName: "Personal"},
+		{ID: "cat_shop_business", Name: "Shopping", GroupName: "Business"},
+		{ID: "cat_pets", Name: "Pets"},
+		{ID: "cat_home", Name: "Home & Garden"},
+	}
+
+	sharedPrefix := strings.Repeat("b", maxExampleItemRunes)
+	candidates := []Example{
+		// Name-only example with ambiguous "Shopping" must be rejected.
+		{ItemName: "Ambiguous Item", CategoryID: "", CategoryName: "Shopping", Source: SourceUser, HitCount: 10},
+		// Explicit CategoryID still resolves even when category name is duplicated across groups.
+		{ItemName: "Explicit ID Item", CategoryID: "cat_shop_business", CategoryName: "Shopping", Source: SourceUser, HitCount: 5},
+		// Two distinct products sharing the first 120 runes, differing only in suffix.
+		{ItemName: sharedPrefix + " Dog Food", CategoryID: "cat_pets", Source: SourceUser, HitCount: 10},
+		{ItemName: sharedPrefix + " Paper Towels", CategoryID: "cat_home", Source: SourceLearned, HitCount: 1},
+	}
+
+	// Query matches "Paper Towels" suffix — full-name scoring must pick Home & Garden over Pets
+	// and omit the colliding shortened prefix!
+	got := selectFewShotExamples([]Item{{Name: "Bounty Paper Towels"}}, categories, candidates, 10)
+	require.Len(t, got, 2)
+	assert.Equal(t, "cat_home", got[0].CategoryID)
+	assert.Len(t, []rune(got[0].ItemName), maxExampleItemRunes)
+	assert.Equal(t, "Explicit ID Item", got[1].ItemName)
+	assert.Equal(t, "cat_shop_business", got[1].CategoryID)
+}

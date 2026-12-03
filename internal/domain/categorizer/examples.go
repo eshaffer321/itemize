@@ -49,8 +49,8 @@ func exampleSourcePriority(source string) int {
 	}
 }
 
-// sanitizeExampleItemName strips control characters/newlines, collapses
-// whitespace runs, trims, and caps length at maxExampleItemRunes.
+// sanitizeExampleItemName strips control characters/newlines and collapses
+// whitespace runs while preserving the full name for deduplication and scoring.
 func sanitizeExampleItemName(name string) string {
 	var b strings.Builder
 	b.Grow(len(name))
@@ -61,15 +61,15 @@ func sanitizeExampleItemName(name string) string {
 		}
 		b.WriteRune(r)
 	}
-	collapsed := strings.Join(strings.Fields(b.String()), " ")
-	if collapsed == "" {
-		return ""
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func truncateExampleDisplayName(name string, maxRunes int) string {
+	runes := []rune(name)
+	if len(runes) <= maxRunes {
+		return name
 	}
-	runes := []rune(collapsed)
-	if len(runes) > maxExampleItemRunes {
-		return strings.TrimSpace(string(runes[:maxExampleItemRunes]))
-	}
-	return collapsed
+	return strings.TrimSpace(string(runes[:maxRunes]))
 }
 
 func tokenizeMeaningful(parts ...string) map[string]struct{} {
@@ -150,9 +150,15 @@ func selectFewShotExamples(batch []Item, categories []Category, candidates []Exa
 
 	categoryByID := make(map[string]Category, len(categories))
 	categoryByName := make(map[string]Category, len(categories))
+	ambiguousNames := make(map[string]bool)
 	for _, cat := range categories {
 		categoryByID[cat.ID] = cat
-		categoryByName[strings.ToLower(strings.TrimSpace(cat.Name))] = cat
+		normCat := strings.ToLower(strings.TrimSpace(cat.Name))
+		if existing, exists := categoryByName[normCat]; exists && existing.ID != cat.ID {
+			ambiguousNames[normCat] = true
+			continue
+		}
+		categoryByName[normCat] = cat
 	}
 
 	// Validate and deduplicate candidates by normalized item name.
@@ -182,7 +188,10 @@ func selectFewShotExamples(batch []Item, categories []Category, candidates []Exa
 		if trimmedID != "" {
 			resolved, ok = categoryByID[trimmedID]
 		} else {
-			resolved, ok = categoryByName[strings.ToLower(strings.TrimSpace(cand.CategoryName))]
+			normCat := strings.ToLower(strings.TrimSpace(cand.CategoryName))
+			if !ambiguousNames[normCat] {
+				resolved, ok = categoryByName[normCat]
+			}
 		}
 		if !ok {
 			continue
@@ -267,13 +276,20 @@ func selectFewShotExamples(batch []Item, categories []Category, candidates []Exa
 		return a.normName < b.normName
 	})
 
-	if len(ranked) > limit {
-		ranked = ranked[:limit]
-	}
-
-	selected := make([]Example, len(ranked))
-	for i, rc := range ranked {
-		selected[i] = rc.example
+	selected := make([]Example, 0, min(limit, len(ranked)))
+	seenDisplay := make(map[string]struct{}, min(limit, len(ranked)))
+	for _, rc := range ranked {
+		ex := rc.example
+		ex.ItemName = truncateExampleDisplayName(ex.ItemName, maxExampleItemRunes)
+		displayKey := NormalizeItemName(ex.ItemName)
+		if _, dup := seenDisplay[displayKey]; dup {
+			continue
+		}
+		seenDisplay[displayKey] = struct{}{}
+		selected = append(selected, ex)
+		if len(selected) >= limit {
+			break
+		}
 	}
 	return selected
 }
