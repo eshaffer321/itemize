@@ -249,18 +249,37 @@ func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) pr
 	var items []providers.OrderItem
 	if hasDetails {
 		netted, orphaned := costcogo.NetDiscounts(receipt.ItemArray)
-		for _, disc := range orphaned {
-			p.logger.Warn("found orphaned discount with no matching parent item",
-				"discount_item", disc.ItemNumber,
-				"parent_item_ref", disc.GetParentItemNumber(),
-				"discount_amount", disc.Amount,
-			)
+		orphanRatio := 1.0
+		if len(orphaned) > 0 {
+			var nettedSum, orphanedSum float64
+			for _, item := range netted {
+				nettedSum += item.Amount
+			}
+			for _, disc := range orphaned {
+				orphanedSum += disc.Amount
+			}
+			if nettedSum > 0 && receipt.SubTotal > 0 && receipt.SubTotal < nettedSum && math.Abs((nettedSum+orphanedSum)-receipt.SubTotal) <= 0.02 {
+				orphanRatio = receipt.SubTotal / nettedSum
+			}
+			allocatedProportionally := orphanRatio != 1.0
+			for _, disc := range orphaned {
+				p.logger.Warn("found orphaned discount with no matching parent item",
+					"receipt_id", receipt.TransactionBarcode,
+					"discount_item", disc.ItemNumber,
+					"parent_item_ref", disc.GetParentItemNumber(),
+					"french_desc", disc.FrenchItemDescription1,
+					"department", disc.ItemDepartmentNumber,
+					"discount_amount", disc.Amount,
+					"allocated_proportionally", allocatedProportionally,
+				)
+			}
 		}
+		itemScale := allocationRatio * orphanRatio
 		for _, item := range netted {
-			itemAmount := roundCurrency(item.Amount * allocationRatio)
+			itemAmount := roundCurrency(item.Amount * itemScale)
 			unitPrice := item.ItemUnitPriceAmount
 			if unitPrice != 0 {
-				unitPrice = roundCurrency(unitPrice * allocationRatio)
+				unitPrice = roundCurrency(unitPrice * itemScale)
 			}
 
 			items = append(items, &CostcoOrderItem{

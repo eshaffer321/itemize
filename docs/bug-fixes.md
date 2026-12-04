@@ -12,6 +12,30 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-04: Costco `/ MULTIPLE` discount logged as orphaned and skewed Monarch splits
+
+**Description:**
+Syncing Costco receipt `21134300800682611201014` logged `found orphaned discount with no matching parent item discount_item=401402 parent_item_ref=MULTIPLE discount_amount=-2`. Dropping the -$2.00 discount left `HOLIDAY DECO` at $9.99 instead of $7.99 and made item subtotals sum to $313.25 instead of `receipt.SubTotal` ($311.25). The splitter's balancing adjustment then absorbed the +$2.12 (with tax) discrepancy by reducing the largest category split (`Groceries` -$265.51 → -$263.39) while overstating `Gifts & Celebrations` (-$10.59 instead of -$8.47).
+
+**Test Case:**
+- `costco-go`: `TestReceiptItem_GetParentItemNumber` (`"/ MULTIPLE"` + `"/2054962"`), `TestNetDiscounts` (`"/ MULTIPLE"` via `FrenchItemDescription1`, positional same-department fallback, explicit unresolved numeric reference preserved as orphaned, zero-precision float handling, deferred positional check)
+- `itemize`: `TestConvertReceipt_DiscountNetting`:
+  - `"/ MULTIPLE discount nets via FrenchItemDescription1"`
+  - `"/ MULTIPLE discount without FrenchItemDescription1 falls back to preceding same-department item"`
+  - `"truly orphaned discount reflected in subtotal is proportionally allocated"`
+
+**Root Cause:**
+For multi-SKU Instant Savings promotions, Costco emits `"/ MULTIPLE"` in `ItemDescription01` while recording the purchased parent item number (e.g., `"/2054962"`) in `FrenchItemDescription1`. `costco-go`'s `GetParentItemNumber()` and `NetDiscounts()` only inspected `ItemDescription01`, so `"MULTIPLE"` failed all item-number and description matching strategies and was returned as orphaned. Additionally, `convertReceipt` dropped any truly orphaned discount while still using Costco's already-discounted `SubTotal`.
+
+**Fix Applied:**
+- Released `costco-go v0.3.15`: `GetParentItemNumber()` now falls back to numeric references in `FrenchItemDescription1`, and `NetDiscounts()` checks `FrenchItemDescription1` by item number before description fallbacks, guards `"/ MULTIPLE"` against false description matches, and falls back to the immediately preceding same-department item (evaluated after explicit discount allocations) when no numeric reference is present.
+- Bumped `github.com/eshaffer321/costco-go` to `v0.3.15` in `itemize`, enriched the orphaned-discount `WARN` log with `receipt_id`, `french_desc`, `department`, and `allocated_proportionally`, and added proportional item scaling when a truly orphaned discount is reflected in `receipt.SubTotal`.
+
+**Verification:**
+- All new regression tests failed before the fix and pass after it; `go test -race ./...`, `make check-fmt`, `make lint`, `govulncheck ./...`, and a live Costco `-dry-run` verified zero orphaned-discount warnings and `HOLIDAY DECO` netted to $7.99.
+
+**Commit:** Included in the pull request for this fix.
+
 ### 2026-12-02: GoReleaser Homebrew cask publish failed on `index .Env` token syntax
 
 **Description:**
