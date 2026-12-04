@@ -10,7 +10,7 @@
 
 `itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`):
 
-1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, and `MONARCH_REVIEW_LOW_CONFIDENCE` still override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, and `MONARCH_REVIEW_LOW_CONFIDENCE` still override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
 3. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
 
@@ -72,11 +72,12 @@ monarch:
   cookie: "${MONARCH_COOKIE}"
   sync_tag: "${MONARCH_SYNC_TAG}"       # optional tag applied to synced transactions (e.g. "itemized")
   sync_tag_color: "#4A90D9"             # hex color used if sync_tag is created in Monarch
-  review_low_confidence: true           # set NeedsReview=true when any LLM item has confidence < 0.75
+  review_low_confidence: true           # set NeedsReview=true when any item falls below the backend/configured review threshold (default 0.75 chat, 0.46/0.70 openai-decisions)
 
 openai:
   api_key: "${OPENAI_API_KEY}"
   model: "gpt-6-luna"
+  decisions_model: "gpt-6-luna"        # optional model override when provider is "openai-decisions"
   base_url: "${OPENAI_BASE_URL}"        # optional custom endpoint (e.g. http://localhost:11434/v1)
 
 anthropic:
@@ -88,7 +89,9 @@ claude_cli:
   model: "${CLAUDE_CLI_MODEL}"          # optional model override (default: "claude-haiku-4-5")
 
 categorizer:
-  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "anthropic" | "claude-cli" | "" (auto-detect)
+  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "openai-decisions" | "anthropic" | "claude-cli" | "" (auto-detect)
+  review_threshold: 0.75                # optional override in (0, 1]; defaults: 0.46 (openai-decisions w/ explicit review), 0.70 (without), 0.75 (chat)
+  explicit_review: true                 # optional override allowing backend explicit abstain/needs-review choices
   cache_enabled: true                   # persist item -> category mappings in SQLite
   max_few_shot_examples: 15             # confirmed user/learned examples injected per LLM prompt (0 disables, max 50)
   exclude_categories:
@@ -124,15 +127,16 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 
 1. **Deterministic `categorizer.rules`:** Evaluated in order before the cache or LLM. Each rule sets one matcher (`exact`, `contains`, or `regex`, matched against item names; `exact` and `contains` are case-insensitive), an optional `provider` filter, and the exact Monarch `category` name. Run `itemize doctor` to validate regex syntax and verify every referenced category exists in your Monarch account.
 2. **SQLite item cache (`monarch_sync.db`):** Reuses previously resolved item-to-category mappings (`user > learned > llm` precedence). Pass `-no-cache` to bypass for a single run, or set `categorizer.cache_enabled: false`. See [Categorization Feedback](categorization-feedback.md).
-3. **LLM backend (OpenAI or Anthropic Claude):** Called only for items not covered by rules or cache. Categories listed in `categorizer.exclude_categories` (plus income, transfer, and disabled Monarch categories) are excluded from the prompt, and up to `categorizer.max_few_shot_examples` (`15` by default) active `user`/`learned` cache entries are injected as few-shot examples.
+3. **LLM backend:** Called only for items not covered by rules or cache. Categories listed in `categorizer.exclude_categories` (plus income, transfer, and disabled Monarch categories) are excluded from the prompt, and up to `categorizer.max_few_shot_examples` (`15` by default) active `user`/`learned` cache entries are injected as few-shot examples.
 
 ### LLM backend selection
 
 - Only `OPENAI_API_KEY` (or `OPENAI_APIKEY`) or custom `OPENAI_BASE_URL` (`openai.base_url`) set -> uses OpenAI / OpenAI-compatible endpoint (default model `gpt-6-luna`). When targeting a custom `OPENAI_BASE_URL` (such as Ollama at `http://localhost:11434/v1`, LM Studio, or llama.cpp), `OPENAI_API_KEY` is optional; set `OPENAI_MODEL` to the local model name.
 - Only `ANTHROPIC_API_KEY` (or `CLAUDE_API_KEY`) set -> uses Anthropic Claude (default model `claude-haiku-4-5`).
 - Both OpenAI and Anthropic configured -> defaults to OpenAI unless `CATEGORIZER_PROVIDER=anthropic` (or `categorizer.provider: "anthropic"`) is set.
+- `CATEGORIZER_PROVIDER=openai-decisions` (or `categorizer.provider: "openai-decisions"`) -> uses OpenAI's Decisions API (`POST /v1/decisions`, default model `gpt-6-luna`, overridable via `OPENAI_DECISIONS_MODEL` / `openai.decisions_model`) with per-item choice probabilities and explicit review support. Review threshold defaults to `0.46` when explicit review is enabled (`0.70` when `categorizer.explicit_review: false`, vs `0.75` on chat backends); override with `categorizer.review_threshold` or `CATEGORIZER_REVIEW_THRESHOLD`.
 - `CATEGORIZER_PROVIDER=claude-cli` (or `categorizer.provider: "claude-cli"`) -> invokes your locally installed `claude` CLI (`claude -p --output-format json`) with zero API keys required (uses your local Claude Code sign-in; override model with `CLAUDE_CLI_MODEL` or binary with `CLAUDE_CLI_BINARY`).
-- Override models per run with `OPENAI_MODEL`, `ANTHROPIC_MODEL`, or `CLAUDE_CLI_MODEL`.
+- Override models per run with `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `ANTHROPIC_MODEL`, or `CLAUDE_CLI_MODEL`.
 
 > [!NOTE]
 > `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing and are separate from consumer ChatGPT Plus or Claude Pro web subscriptions. To run without developer API keys, use `CATEGORIZER_PROVIDER=claude-cli` with your local Claude Code CLI or set `OPENAI_BASE_URL` to a local OpenAI-compatible server. Because `itemize` evaluates rules and `monarch_sync.db` cache hits before calling the LLM and defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), typical household syncing on developer APIs costs only a few cents per month.
@@ -172,7 +176,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `-force` | `false` | `sync`, single provider | Reprocess orders already recorded in `monarch_sync.db` |
 | `-no-cache` | `false` | `sync`, single provider | Skip reading the persistent item categorization cache for this run |
 | `-interactive` | `false` | `sync`, single provider | Prompt (`[a]pprove / [e]dit / [s]kip / [q]uit`) before writing each order |
-| `-review-low` | `false` | `sync`, single provider | Prompt interactively only when an order has an LLM item below `0.75` confidence |
+| `-review-low` | `false` | `sync`, single provider | Prompt interactively only when an order has an item below the review threshold or flagged for review |
 | `-verbose` | `false` | `sync`, single provider, `serve` | Enable debug-level logs and print skipped already-processed orders |
 | `-providers list` | all | `sync`, `doctor` | Comma-separated filter (e.g. `costco,amazon:wife`; `doctor` also accepts `monarch`) |
 | `-exclude list` | none | `sync`, `doctor` | Comma-separated targets to skip (e.g. `walmart,amazon:old`) |
@@ -202,15 +206,18 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `OPENAI_API_KEY` (`OPENAI_APIKEY`) | OpenAI API key (optional when targeting a custom local `OPENAI_BASE_URL`) |
 | `OPENAI_BASE_URL` | Custom OpenAI-compatible endpoint (e.g. `http://localhost:11434/v1` for Ollama, LM Studio, or OpenRouter; overrides `config.yaml`) |
 | `OPENAI_MODEL` | OpenAI model override (default `gpt-6-luna`; overrides `config.yaml`) |
+| `OPENAI_DECISIONS_MODEL` | OpenAI Decisions model override when `CATEGORIZER_PROVIDER=openai-decisions` (default `gpt-6-luna`; overrides `config.yaml`) |
 | `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`) | Anthropic Claude API key |
 | `ANTHROPIC_MODEL` | Anthropic model override (default `claude-haiku-4-5`; overrides `config.yaml`) |
-| `CATEGORIZER_PROVIDER` | Force `openai`, `anthropic`, or `claude-cli` (overrides `config.yaml`) |
+| `CATEGORIZER_PROVIDER` | Force `openai`, `openai-decisions`, `anthropic`, or `claude-cli` (overrides `config.yaml`) |
+| `CATEGORIZER_REVIEW_THRESHOLD` | Override low-confidence review threshold in `(0, 1]` (defaults: `0.46` / `0.70` for `openai-decisions`, `0.75` for chat; overrides `config.yaml`) |
+| `CATEGORIZER_EXPLICIT_REVIEW` | `true`/`false` to enable or disable explicit backend abstain/review choices (overrides `config.yaml`) |
 | `CLAUDE_CLI_MODEL` | Model override for `claude-cli` backend (default `claude-haiku-4-5`, or `default` to omit `--model`; overrides `config.yaml`) |
 | `CLAUDE_CLI_BINARY` | Custom path or executable name for `claude-cli` backend (default `claude`; overrides `config.yaml`) |
 | `MONARCH_DB_PATH` | SQLite database path when `config.yaml` is not used (default `monarch_sync.db`) |
 | `MONARCH_SYNC_TAG` | Optional Monarch tag applied to synced transactions (overrides `config.yaml`) |
 | `MONARCH_SYNC_TAG_COLOR` | Hex color when creating `MONARCH_SYNC_TAG` (default `#4A90D9`; overrides `config.yaml`) |
-| `MONARCH_REVIEW_LOW_CONFIDENCE` | `true`/`false` to toggle `NeedsReview` on `<0.75` confidence items (default `true`; overrides `config.yaml`) |
+| `MONARCH_REVIEW_LOW_CONFIDENCE` | `true`/`false` to toggle `NeedsReview` on low-confidence or flagged items (default `true`; overrides `config.yaml`) |
 | `WALMART_LOOKBACK_DAYS`, `WALMART_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `COSTCO_LOOKBACK_DAYS`, `COSTCO_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `AMAZON_LOOKBACK_DAYS`, `AMAZON_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
@@ -265,7 +272,7 @@ itemize serve -port 8080
 **Sent:**
 - Release version and build environment (`dev` vs `release`)
 - Commands run (`sync`, single-provider sync, `serve`, first `/api/*` route group per server process, online `doctor` with `-json` and `ok`/`warn`/`failed`/`skipped` counts, and `learn` with `-dry-run`/`-yes`/`-include-multi-item` and allowlisted provider filter)
-- Provider (`walmart`, `costco`, `amazon`, `target`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `anthropic` / `claude-cli`)
+- Provider (`walmart`, `costco`, `amazon`, `target`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `openai-decisions` / `anthropic` / `claude-cli`)
 - Sync feature/config flags: `dry_run`, `force`, `interactive`, `review_low`, `quit`, `cache_enabled`, `has_rules`, `has_sync_tag`, `has_owner`, and numeric `lookback_days` / `max_orders`
 - Outcome and categorization-source counts: `processed`, `pending`, `skipped`, `refunds_processed`, `refunds_skipped`, `errors`, `source_llm`, `source_cache`, `source_rules`, `source_user`, `source_low_confidence`
 - Classified error kind (`monarch_auth`, `provider_auth`, `config`, `canceled`, `unexpected`) and scrubbed error message when a command fails

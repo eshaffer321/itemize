@@ -646,4 +646,46 @@ func TestSimpleHandler_LowConfidenceAndSyncTagPreservation(t *testing.T) {
 		assert.False(t, mc.updateCalled)
 		assert.Empty(t, mc.tagsByTxnID)
 	})
+
+	t.Run("unassigned or mixed empty-CategoryID writes notes-only with NeedsReview=true", func(t *testing.T) {
+		sp := &richTestSplitter{
+			splitResult: &splitter.SplitResult{
+				Splits:       nil,
+				CategoryID:   "",
+				CategoryName: "",
+				Notes:        "Groceries:\n- Milk $5.00\n\nUnassigned:\n- Mystery $7.00",
+				Items: []categorizer.Item{
+					{Name: "Milk", Price: 5.00, Quantity: 1},
+					{Name: "Mystery", Price: 7.00, Quantity: 1},
+				},
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "groc", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceRule},
+					{ItemName: "Mystery", CategoryID: "", Source: categorizer.SourceNone, NeedsReview: true},
+				},
+			},
+		}
+		mc := &simpleTestMonarch{}
+		handler := createTestSimpleHandler(t, nil, mc)
+		handler.splitter = sp
+
+		order := &simpleTestOrder{
+			id: "SIMPLE-MIXED-UNASSIGNED", date: orderDate, total: 12.00, providerName: "Costco",
+			items: []providers.OrderItem{
+				&simpleTestItem{name: "Milk", price: 5.00, quantity: 1},
+				&simpleTestItem{name: "Mystery", price: 7.00, quantity: 1},
+			},
+		}
+		txns := []*monarch.Transaction{{ID: "txn-mixed", Amount: -12.00, Date: simpleToMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		assert.False(t, mc.updateSplitsCaled)
+		require.True(t, mc.updateCalled)
+		assert.Nil(t, mc.lastUpdateParams.CategoryID, "must omit CategoryID when empty")
+		require.NotNil(t, mc.lastUpdateParams.Notes)
+		assert.Contains(t, *mc.lastUpdateParams.Notes, "Unassigned:")
+		require.NotNil(t, mc.lastUpdateParams.NeedsReview)
+		assert.True(t, *mc.lastUpdateParams.NeedsReview)
+	})
 }

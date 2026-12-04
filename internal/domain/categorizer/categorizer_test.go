@@ -194,11 +194,11 @@ func TestCategorizer_CategorizeItems_PartialCache(t *testing.T) {
 
 	// Mock OpenAI call for uncached item
 	mockClient.On("CreateChatCompletion", ctx, mock.MatchedBy(func(req ChatCompletionRequest) bool {
-		// Should only include uncached item, and GPT-5-family models should omit temperature.
+		// Domain ChatBackend stays vendor-agnostic; OpenAI adapter translates GPT-5+ parameters on the wire.
 		return req.Model == "gpt-5.4-nano" &&
-			req.Temperature == nil &&
-			req.ReasoningEffort != nil &&
-			*req.ReasoningEffort == "low"
+			req.Temperature != nil &&
+			*req.Temperature == 0.1 &&
+			req.ReasoningEffort == nil
 	})).Return(&ChatCompletionResponse{
 		Choices: []Choice{
 			{
@@ -286,10 +286,10 @@ func TestCategorizer_CategorizeItems_OpenAIError(t *testing.T) {
 }
 
 func TestCategorizer_BuildPrompt(t *testing.T) {
-	categorizer := &Categorizer{}
+	backend := NewChatBackend(new(MockChatClient), DefaultModel)
 
 	items := []Item{
-		{Name: "Milk", Price: 3.99},
+		{Name: "Milk", Price: 3.99, Provider: "Costco"},
 		{Name: "Bread", Price: 2.50},
 	}
 
@@ -298,9 +298,10 @@ func TestCategorizer_BuildPrompt(t *testing.T) {
 		{ID: "cat_2", Name: "Electronics"},
 	}
 
-	prompt := categorizer.buildPrompt(items, categories)
+	prompt := backend.buildPrompt(items, ClassifyRequest{Items: items, Categories: categories})
 
 	// Verify prompt contains key information
+	assert.Contains(t, prompt, "Retailer: Costco")
 	assert.Contains(t, prompt, "Milk")
 	assert.Contains(t, prompt, "$3.99")
 	assert.Contains(t, prompt, "Bread")
@@ -309,6 +310,14 @@ func TestCategorizer_BuildPrompt(t *testing.T) {
 	assert.Contains(t, prompt, "Electronics")
 	assert.Contains(t, prompt, "cat_1")
 	assert.Contains(t, prompt, "cat_2")
+	assert.NotContains(t, prompt, `"needs_review"`)
+
+	explicitPrompt := backend.buildPrompt(items, ClassifyRequest{
+		Items:               items,
+		Categories:          categories,
+		AllowExplicitReview: true,
+	})
+	assert.Contains(t, explicitPrompt, `"needs_review"`)
 }
 
 func TestCategorizer_NormalizeItemName(t *testing.T) {
@@ -336,29 +345,6 @@ func TestNewCategorizer_DefaultsModelWhenEmpty(t *testing.T) {
 	categorizer := NewCategorizer(new(MockChatClient), new(MockCache), "")
 
 	assert.Equal(t, DefaultModel, categorizer.Model)
-}
-
-func TestIsReasoningModel(t *testing.T) {
-	tests := []struct {
-		model string
-		want  bool
-	}{
-		{"gpt-5.4-nano", true},
-		{"gpt-5.6-luna", true},
-		{"gpt-6-luna", true},
-		{"gpt-6-sol", true},
-		{" GPT-6-Luna ", true},
-		{"gpt-4o-mini", false},
-		{"gpt-4.1", false},
-		{"claude-haiku-4-5", false},
-		{"", false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.model, func(t *testing.T) {
-			assert.Equal(t, tt.want, isReasoningModel(tt.model))
-		})
-	}
 }
 
 func TestCategorizer_CategorizeItems_PreservesInputOrderOnPartialCache(t *testing.T) {
@@ -495,7 +481,19 @@ func TestCategorizer_CategorizeItems_CachesUnderOriginalInputItemName(t *testing
 }
 
 func TestCategorizer_BuildPrompt_IncludesRetailerCategoryGroupAndHints(t *testing.T) {
-	cat := NewCategorizer(nil, nil, "gpt-4o-mini")
+	var prompt string
+	client := &stubChunkClient{fn: func(_ context.Context, req ChatCompletionRequest) (*ChatCompletionResponse, error) {
+		prompt = req.Messages[1].Content
+		raw, err := json.Marshal(CategorizationResult{
+			Categorizations: []ItemCategorization{
+				{ItemName: "Organic Milk", CategoryID: "cat_1", CategoryName: "Groceries", Confidence: 0.95},
+				{ItemName: "Mystery Item", CategoryID: "cat_2", CategoryName: "Pets", Confidence: 0.90},
+			},
+		})
+		require.NoError(t, err)
+		return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(raw)}}}}, nil
+	}}
+	cat := NewCategorizer(client, nil, "gpt-4o-mini")
 	cat.SetPromptHints([]string{
 		"Put protein powder in Health & Wellness.",
 		"   ", // blank hint should be ignored
@@ -511,7 +509,8 @@ func TestCategorizer_BuildPrompt_IncludesRetailerCategoryGroupAndHints(t *testin
 		{ID: "cat_2", Name: "Pets"},
 	}
 
-	prompt := cat.buildPrompt(items, categories)
+	_, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
 
 	assert.Contains(t, prompt, "1. Organic Milk [Dairy] - $5.49")
 	assert.Contains(t, prompt, "2. Mystery Item - $9.99")
@@ -1117,4 +1116,144 @@ func TestCategorizer_MemoryCacheHealsStaleConfirmedEntry(t *testing.T) {
 	assert.Equal(t, SourceLLM, res2.Categorizations[0].CacheSource)
 	assert.Equal(t, "cat_active", res2.Categorizations[0].CategoryID)
 	assert.InDelta(t, 0.62, res2.Categorizations[0].Confidence, 1e-6)
+}
+
+type stubBackend struct {
+	info     BackendInfo
+	calls    int
+	lastReq  ClassifyRequest
+	classify func(ctx context.Context, req ClassifyRequest) (*ClassifyResponse, error)
+}
+
+func (b *stubBackend) Info() BackendInfo {
+	return b.info
+}
+
+func (b *stubBackend) Classify(ctx context.Context, req ClassifyRequest) (*ClassifyResponse, error) {
+	b.calls++
+	b.lastReq = req
+	return b.classify(ctx, req)
+}
+
+func TestCategorizer_BackendContractThresholdCacheAndReviewFlags(t *testing.T) {
+	categories := []Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_home", Name: "Home & Garden"},
+	}
+
+	t.Run("preserves empty Model for rules-only backend and skips examples when UsesExamples is false", func(t *testing.T) {
+		exProv := &stubExampleProvider{
+			examples: []Example{{ItemName: "Milk", CategoryID: "cat_groc", Source: SourceUser}},
+		}
+		backend := &stubBackend{
+			info: BackendInfo{
+				Provider:               "rules-only",
+				Model:                  "",
+				DefaultReviewThreshold: 0.46,
+				UsesExamples:           false,
+				DefaultExplicitReview:  true,
+			},
+			classify: func(_ context.Context, req ClassifyRequest) (*ClassifyResponse, error) {
+				assert.Empty(t, req.ExampleCandidates)
+				assert.True(t, req.AllowExplicitReview)
+				return &ClassifyResponse{
+					Decisions: []ItemDecision{
+						{NeedsReview: true, Source: SourceNone},
+					},
+				}, nil
+			},
+		}
+
+		cache := NewMemoryCache()
+		cat := NewCategorizerWithBackend(backend, cache)
+		cat.SetExampleProvider(exProv)
+
+		assert.Equal(t, "", cat.Model)
+		assert.InDelta(t, 0.46, cat.ReviewThreshold(), 1e-9)
+		assert.True(t, cat.AllowExplicitReview())
+
+		cat.SetReviewThreshold(0.62)
+		assert.InDelta(t, 0.62, cat.ReviewThreshold(), 1e-9)
+		cat.SetReviewThreshold(0)
+		assert.InDelta(t, 0.46, cat.ReviewThreshold(), 1e-9)
+		cat.SetAllowExplicitReview(false)
+		assert.False(t, cat.AllowExplicitReview())
+		cat.SetAllowExplicitReview(true)
+
+		res, err := cat.CategorizeItems(context.Background(), []Item{{Name: "Mystery", Price: 5.0}}, categories)
+		require.NoError(t, err)
+		require.Len(t, res.Categorizations, 1)
+		assert.Equal(t, SourceNone, res.Categorizations[0].Source)
+		assert.Equal(t, "", res.Categorizations[0].CategoryID)
+		assert.True(t, res.Categorizations[0].NeedsReview)
+		assert.Equal(t, 0, cache.Size(), "SourceNone items must never be cached")
+	})
+
+	t.Run("never caches NeedsReview or empty CategoryID items", func(t *testing.T) {
+		backend := &stubBackend{
+			info: BackendInfo{
+				Provider:               "openai-decisions",
+				Model:                  "gpt-6-luna",
+				DefaultReviewThreshold: 0.46,
+				UsesExamples:           true,
+				DefaultExplicitReview:  true,
+			},
+			classify: func(_ context.Context, _ ClassifyRequest) (*ClassifyResponse, error) {
+				return &ClassifyResponse{
+					Model: "gpt-6-luna-2026",
+					Decisions: []ItemDecision{
+						{CategoryID: "cat_groc", Confidence: 0.92, NeedsReview: false},
+						{CategoryID: "cat_home", Confidence: 0.40, NeedsReview: true},
+						{CategoryID: "", Confidence: 0.0, NeedsReview: true},
+					},
+				}, nil
+			},
+		}
+
+		cache := NewMemoryCache()
+		cat := NewCategorizerWithBackend(backend, cache)
+		res, err := cat.CategorizeItems(context.Background(), []Item{
+			{Name: "Whole Milk", Price: 4.50},
+			{Name: "Abstained Fallback", Price: 7.00},
+			{Name: "Completely Empty", Price: 9.00},
+		}, categories)
+		require.NoError(t, err)
+		require.Len(t, res.Categorizations, 3)
+
+		assert.Equal(t, 1, cache.Size(), "only confident non-review item should be cached")
+		_, cachedMilk := cache.Get("whole milk")
+		assert.True(t, cachedMilk)
+		_, cachedAbstain := cache.Get("abstained fallback")
+		assert.False(t, cachedAbstain)
+		_, cachedEmpty := cache.Get("completely empty")
+		assert.False(t, cachedEmpty)
+	})
+
+	t.Run("nil backend errors only when uncached items remain", func(t *testing.T) {
+		cache := NewMemoryCache()
+		cache.Set("milk", "cat_groc")
+		cat := NewCategorizer(nil, cache, "")
+		assert.Equal(t, DefaultModel, cat.Model)
+
+		res, err := cat.CategorizeItems(context.Background(), []Item{{Name: "Milk", Price: 2.0}}, categories)
+		require.NoError(t, err)
+		assert.Equal(t, "cat_groc", res.Categorizations[0].CategoryID)
+
+		_, err = cat.CategorizeItems(context.Background(), []Item{{Name: "Eggs", Price: 3.0}}, categories)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no categorization backend")
+	})
+
+	t.Run("IsLowConfidence respects rule/user/learned immunity and SourceNone/NeedsReview", func(t *testing.T) {
+		assert.False(t, IsLowConfidence(ItemCategorization{Source: SourceRule, NeedsReview: true, Confidence: 0}, 0.75))
+		assert.False(t, IsLowConfidence(ItemCategorization{Source: SourceUser, NeedsReview: true, Confidence: 0}, 0.75))
+		assert.False(t, IsLowConfidence(ItemCategorization{Source: SourceLearned, NeedsReview: true, Confidence: 0}, 0.75))
+		assert.False(t, IsLowConfidence(ItemCategorization{Source: SourceCache, CacheSource: SourceUser, NeedsReview: true, Confidence: 0}, 0.75))
+		assert.False(t, IsLowConfidence(ItemCategorization{Source: SourceCache, CacheSource: "", NeedsReview: true, Confidence: 0}, 0.75))
+		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceNone, Confidence: 1.0}, 0.75))
+		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "cat_groc", Confidence: 0.95, NeedsReview: true}, 0.75))
+		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceCache, CacheSource: SourceLLM, CategoryID: "cat_groc", Confidence: 0.95, NeedsReview: true}, 0.75))
+		assert.False(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "cat_groc", Confidence: 0.50}, 0.46))
+		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "cat_groc", Confidence: 0.45}, 0.46))
+	})
 }

@@ -51,6 +51,7 @@ type MultiRunResult struct {
 	TotalRefundSkipped   int
 	FailedTargets        int
 	Sources              SourceCounts
+	ReviewThreshold      float64
 	Quit                 bool
 }
 
@@ -146,7 +147,11 @@ func RunMulti(
 				multi.Sources.Cache += res.Sources.Cache
 				multi.Sources.Rules += res.Sources.Rules
 				multi.Sources.User += res.Sources.User
+				multi.Sources.Unassigned += res.Sources.Unassigned
 				multi.Sources.LowConfidence += res.Sources.LowConfidence
+				if multi.ReviewThreshold <= 0 && res.ReviewThreshold > 0 {
+					multi.ReviewThreshold = res.ReviewThreshold
+				}
 				if res.Quit {
 					multi.Quit = true
 				}

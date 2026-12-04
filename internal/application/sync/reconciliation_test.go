@@ -1163,3 +1163,51 @@ func TestReviewFindings_ReconciliationEdgeCases(t *testing.T) {
 		assert.Equal(t, "user-wife", *splitClient.updatedCalls["child-2"].OwnerUserID)
 	})
 }
+
+func TestRecordCategorizations_SourceNoneAndEmptyCategoryPreserved(t *testing.T) {
+	// Even if a stored SourceNone item has a retailer Category string and Unmapped=false,
+	// recordCategorizations must keep CategoryID == "" rather than substituting item.Category.
+	rec := &storage.ProcessingRecord{
+		CategoryID: "should-not-bleed-into-source-none",
+		Items: []storage.OrderItem{
+			{
+				Name:     "Mystery Item",
+				Category: "Home & Kitchen",
+				Source:   categorizer.SourceNone,
+				Unmapped: false,
+			},
+		},
+	}
+	cats := recordCategorizations(rec)
+	require.Len(t, cats, 1)
+	assert.Empty(t, cats[0].CategoryID)
+	assert.Equal(t, categorizer.SourceNone, cats[0].Source)
+
+	// attachItemCategorizations must mark SourceNone with empty CategoryID as Unmapped=true
+	// and persist NeedsReview and CacheSource.
+	stored := []storage.OrderItem{
+		{Name: "Mystery Item", Category: "Home & Kitchen"},
+		{Name: "Cached Low", Category: "Electronics"},
+	}
+	attached := attachItemCategorizations(stored, []categorizer.Item{
+		{Name: "Mystery Item"},
+		{Name: "Cached Low"},
+	}, []categorizer.ItemCategorization{
+		{ItemName: "Mystery Item", CategoryID: "", Source: categorizer.SourceNone, NeedsReview: true},
+		{ItemName: "Cached Low", CategoryID: "elec", CategoryName: "Electronics", Confidence: 0.52, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, NeedsReview: true},
+	})
+	require.Len(t, attached, 2)
+	assert.True(t, attached[0].Unmapped)
+	assert.True(t, attached[0].NeedsReview)
+	assert.True(t, attached[1].NeedsReview)
+	assert.Equal(t, categorizer.SourceLLM, attached[1].CacheSource)
+
+	roundTrip := recordCategorizations(&storage.ProcessingRecord{Items: attached})
+	require.Len(t, roundTrip, 2)
+	assert.Empty(t, roundTrip[0].CategoryID)
+	assert.True(t, roundTrip[0].NeedsReview)
+	assert.Equal(t, categorizer.SourceNone, roundTrip[0].Source)
+	assert.Equal(t, "elec", roundTrip[1].CategoryID)
+	assert.True(t, roundTrip[1].NeedsReview)
+	assert.Equal(t, categorizer.SourceLLM, roundTrip[1].CacheSource)
+}

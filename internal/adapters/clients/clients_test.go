@@ -27,14 +27,26 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-// clearLLMEnv removes env vars that newChatClient consults via cfg.GetAPIKey
+func newTestChatClient(cfg *config.Config, logger *slog.Logger) (categorizer.ChatClient, string, error) {
+	_, model, client, warnings, err := SelectLLM(cfg)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, w := range warnings {
+		logger.Warn(w)
+	}
+	return NewRetryingChatClient(client, logger), model, nil
+}
+
+// clearLLMEnv removes env vars that SelectBackend/SelectLLM consults via cfg.GetAPIKey
 // so each test controls inputs purely through the config struct.
 func clearLLMEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
-		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL",
+		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_DECISIONS_MODEL",
 		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY",
-		"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
+		"CATEGORIZER_PROVIDER", "CATEGORIZER_REVIEW_THRESHOLD", "CATEGORIZER_EXPLICIT_REVIEW",
+		"CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
 	} {
 		t.Setenv(k, "")
 	}
@@ -47,7 +59,7 @@ func TestNewChatClient_ExplicitOpenAI(t *testing.T) {
 		Categorizer: config.CategorizerConfig{Provider: "openai"},
 	}
 
-	client, model, err := newChatClient(cfg, discardLogger())
+	client, model, err := newTestChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
 	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
@@ -61,7 +73,7 @@ func TestNewChatClient_ExplicitOpenAI_MissingKey(t *testing.T) {
 		Categorizer: config.CategorizerConfig{Provider: "openai"},
 	}
 
-	_, _, err := newChatClient(cfg, discardLogger())
+	_, _, err := newTestChatClient(cfg, discardLogger())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "OPENAI_API_KEY")
@@ -74,7 +86,7 @@ func TestNewChatClient_ExplicitAnthropic(t *testing.T) {
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
 	}
 
-	client, model, err := newChatClient(cfg, discardLogger())
+	client, model, err := newTestChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
 	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
@@ -89,7 +101,7 @@ func TestNewChatClient_ExplicitAnthropic_DefaultsModelWhenMissing(t *testing.T) 
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
 	}
 
-	client, model, err := newChatClient(cfg, discardLogger())
+	client, model, err := newTestChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
 	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
@@ -103,7 +115,7 @@ func TestNewChatClient_ExplicitAnthropic_MissingKey(t *testing.T) {
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
 	}
 
-	_, _, err := newChatClient(cfg, discardLogger())
+	_, _, err := newTestChatClient(cfg, discardLogger())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "ANTHROPIC_API_KEY")
@@ -115,7 +127,7 @@ func TestNewChatClient_UnknownProvider(t *testing.T) {
 		Categorizer: config.CategorizerConfig{Provider: "gemini"},
 	}
 
-	_, _, err := newChatClient(cfg, discardLogger())
+	_, _, err := newTestChatClient(cfg, discardLogger())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown categorizer provider")
@@ -127,7 +139,7 @@ func TestNewChatClient_AutoDetect_OpenAIOnly(t *testing.T) {
 		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 	}
 
-	client, model, err := newChatClient(cfg, discardLogger())
+	client, model, err := newTestChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
 	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
@@ -141,7 +153,7 @@ func TestNewChatClient_AutoDetect_AnthropicOnly(t *testing.T) {
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 	}
 
-	client, model, err := newChatClient(cfg, discardLogger())
+	client, model, err := newTestChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
 	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
@@ -155,7 +167,7 @@ func TestNewChatClient_AutoDetect_AnthropicOnly_DefaultsModelWhenMissing(t *test
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key"},
 	}
 
-	client, model, err := newChatClient(cfg, discardLogger())
+	client, model, err := newTestChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
 	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
@@ -170,7 +182,7 @@ func TestNewChatClient_AutoDetect_BothKeysPrefersOpenAI(t *testing.T) {
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 	}
 
-	client, model, err := newChatClient(cfg, discardLogger())
+	client, model, err := newTestChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
 	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
@@ -182,7 +194,7 @@ func TestNewChatClient_AutoDetect_NoKeys(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{}
 
-	_, _, err := newChatClient(cfg, discardLogger())
+	_, _, err := newTestChatClient(cfg, discardLogger())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no LLM API key configured")
@@ -195,7 +207,7 @@ func TestNewChatClient_CaseInsensitiveProvider(t *testing.T) {
 		Categorizer: config.CategorizerConfig{Provider: "  Anthropic  "},
 	}
 
-	client, _, err := newChatClient(cfg, discardLogger())
+	client, _, err := newTestChatClient(cfg, discardLogger())
 
 	require.NoError(t, err)
 	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
@@ -524,8 +536,65 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 
 	t.Run("FormatEndpointForDisplay scrubs userinfo and query params", func(t *testing.T) {
 		assert.Equal(t, "http://localhost:11434/v1", FormatEndpointForDisplay("http://user:secret@localhost:11434/v1/?api_key=abc#frag"))
+		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("user:secret@localhost:11434/v1"))
+		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("localhost:11434/v1?api_key=abc"))
+		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("http://user:secret@host:notaport/v1"))
 		assert.True(t, IsCustomOpenAIBaseURL("http://localhost:11434/v1"))
 		assert.False(t, IsCustomOpenAIBaseURL("https://api.openai.com/v1/"))
 		assert.False(t, IsCustomOpenAIBaseURL(""))
+	})
+
+	t.Run("rejects remote HTTP base URL carrying userinfo or query credentials even without API key", func(t *testing.T) {
+		require.Error(t, ValidateOpenAIBaseURL("http://user:secret@proxy.example.com/v1"))
+		require.Error(t, ValidateOpenAIBaseURL("http://proxy.example.com/v1?api_key=secret"))
+		require.NoError(t, ValidateOpenAIBaseURL("https://user:secret@proxy.example.com/v1"))
+		require.NoError(t, ValidateOpenAIBaseURL("http://localhost:11434/v1"))
+	})
+}
+
+func TestNewClientsWithOptions_WiresDecisionsAndReviewThreshold(t *testing.T) {
+	clearLLMEnv(t)
+	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
+
+	t.Run("openai-decisions defaults to 0.46 and explicit review true", func(t *testing.T) {
+		cfg := &config.Config{
+			OpenAI:      config.OpenAIConfig{APIKey: "sk-test"},
+			Categorizer: config.CategorizerConfig{Provider: "openai-decisions"},
+		}
+		c, err := NewClientsWithOptions(cfg, ClientOptions{Logger: discardLogger()})
+		require.NoError(t, err)
+		require.NotNil(t, c.Categorizer)
+		assert.InDelta(t, 0.46, c.ReviewThreshold, 1e-9)
+		assert.InDelta(t, 0.46, c.Categorizer.ReviewThreshold(), 1e-9)
+		assert.True(t, c.Categorizer.AllowExplicitReview())
+	})
+
+	t.Run("explicit_review false sets 0.70 default and custom review_threshold overrides it", func(t *testing.T) {
+		explicitFalse := false
+		customThresh := 0.62
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{APIKey: "sk-test"},
+			Categorizer: config.CategorizerConfig{
+				Provider:        "openai-decisions",
+				ExplicitReview:  &explicitFalse,
+				ReviewThreshold: &customThresh,
+			},
+		}
+		c, err := NewClientsWithOptions(cfg, ClientOptions{Logger: discardLogger()})
+		require.NoError(t, err)
+		assert.InDelta(t, 0.62, c.ReviewThreshold, 1e-9)
+		assert.InDelta(t, 0.62, c.Categorizer.ReviewThreshold(), 1e-9)
+		assert.False(t, c.Categorizer.AllowExplicitReview())
+	})
+
+	t.Run("invalid ReviewThreshold returns error", func(t *testing.T) {
+		bad := 0.0
+		cfg := &config.Config{
+			OpenAI:      config.OpenAIConfig{APIKey: "sk-test"},
+			Categorizer: config.CategorizerConfig{ReviewThreshold: &bad},
+		}
+		_, err := NewClientsWithOptions(cfg, ClientOptions{Logger: discardLogger()})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "review_threshold")
 	})
 }

@@ -273,3 +273,231 @@ func TestHealthCheck_SuccessAndUnauthorized(t *testing.T) {
 		assert.Contains(t, err.Error(), "invalid x-api-key")
 	})
 }
+
+func TestClaudeVersionParsing(t *testing.T) {
+	tests := []struct {
+		model       string
+		wantMajor   int
+		wantOK      bool
+		wantClaude5 bool
+	}{
+		// Claude 5+ models (should match)
+		{model: "claude-haiku-5-5", wantMajor: 5, wantOK: true, wantClaude5: true},
+		{model: "claude-sonnet-5-0", wantMajor: 5, wantOK: true, wantClaude5: true},
+		{model: "claude-opus-5", wantMajor: 5, wantOK: true, wantClaude5: true},
+		{model: "claude-5-sonnet", wantMajor: 5, wantOK: true, wantClaude5: true},
+		{model: "claude-5.1-haiku", wantMajor: 5, wantOK: true, wantClaude5: true},
+		{model: "claude-10-opus", wantMajor: 10, wantOK: true, wantClaude5: true},
+		{model: "  CLAUDE-HAIKU-5-5-20260501  ", wantMajor: 5, wantOK: true, wantClaude5: true},
+		{model: "anthropic.claude-sonnet-5-0-v1:0", wantMajor: 5, wantOK: true, wantClaude5: true},
+
+		// Claude < 5 models (must NOT match Claude 5+)
+		{model: "claude-haiku-4-5", wantMajor: 4, wantOK: true, wantClaude5: false},
+		{model: "claude-sonnet-4-5-20250929", wantMajor: 4, wantOK: true, wantClaude5: false},
+		{model: "claude-3-5-sonnet-20241022", wantMajor: 3, wantOK: true, wantClaude5: false},
+		{model: "claude-3-7-sonnet", wantMajor: 3, wantOK: true, wantClaude5: false},
+		{model: "claude-2.1", wantMajor: 2, wantOK: true, wantClaude5: false},
+		{model: "claude-instant-1.2", wantMajor: 1, wantOK: true, wantClaude5: false},
+
+		// 8-digit date stamps and invalid/non-Claude strings
+		{model: "claude-20250929", wantMajor: 0, wantOK: false, wantClaude5: false},
+		{model: "claude-sonnet-20250929", wantMajor: 0, wantOK: false, wantClaude5: false},
+		{model: "gpt-5", wantMajor: 0, wantOK: false, wantClaude5: false},
+		{model: "", wantMajor: 0, wantOK: false, wantClaude5: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.model, func(t *testing.T) {
+			major, ok := claudeMajorVersion(tc.model)
+			assert.Equal(t, tc.wantOK, ok)
+			assert.Equal(t, tc.wantMajor, major)
+			assert.Equal(t, tc.wantClaude5, isClaude5OrLater(tc.model))
+		})
+	}
+}
+
+func TestBuildMessagesRequest_Claude5PlusOmitsTemperatureAndPrefill(t *testing.T) {
+	for _, model := range []string{"claude-haiku-5-5", "claude-sonnet-5-0", "claude-opus-5", "claude-5-sonnet", "claude-5.1-haiku", "claude-10-opus"} {
+		t.Run(model, func(t *testing.T) {
+			req := categorizer.ChatCompletionRequest{
+				Model:          model,
+				Temperature:    float64Ptr(0.1),
+				ResponseFormat: &categorizer.ResponseFormat{Type: "json_object"},
+				Messages: []categorizer.Message{
+					{Role: "system", Content: "Return JSON."},
+					{Role: "user", Content: "sort these"},
+				},
+			}
+
+			got, prefilled := buildMessagesRequest(req)
+
+			assert.False(t, prefilled)
+			assert.Nil(t, got.Temperature)
+			require.Len(t, got.Messages, 1)
+			assert.Equal(t, "user", got.Messages[0].Role)
+			assert.Equal(t, "sort these", got.Messages[0].Content)
+
+			raw, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.NotContains(t, string(raw), `"temperature"`)
+		})
+	}
+}
+
+func TestBuildMessagesRequest_Claude45UnchangedBehavior(t *testing.T) {
+	req := categorizer.ChatCompletionRequest{
+		Model:          "claude-haiku-4-5",
+		Temperature:    float64Ptr(0.1),
+		ResponseFormat: &categorizer.ResponseFormat{Type: "json_object"},
+		Messages: []categorizer.Message{
+			{Role: "user", Content: "give me json"},
+		},
+	}
+
+	got, prefilled := buildMessagesRequest(req)
+
+	assert.True(t, prefilled)
+	require.NotNil(t, got.Temperature)
+	assert.InDelta(t, 0.1, *got.Temperature, 1e-9)
+	require.Len(t, got.Messages, 2)
+	assert.Equal(t, "assistant", got.Messages[1].Role)
+	assert.Equal(t, "{", got.Messages[1].Content)
+}
+
+func TestParseMessagesResponse_ExtractsJSONWhenNotPrefilled(t *testing.T) {
+	tests := []struct {
+		name     string
+		text     string
+		wantJSON bool
+		want     string
+		wantErr  string
+	}{
+		{
+			name:     "raw json object",
+			text:     `{"categorizations":[{"item_name":"Milk"}]}`,
+			wantJSON: true,
+			want:     `{"categorizations":[{"item_name":"Milk"}]}`,
+		},
+		{
+			name:     "markdown json fence",
+			text:     "```json\n{\"categorizations\":[{\"item_name\":\"Eggs\"}]}\n```",
+			wantJSON: true,
+			want:     `{"categorizations":[{"item_name":"Eggs"}]}`,
+		},
+		{
+			name:     "bare markdown fence with surrounding prose",
+			text:     "Here you go:\n```\n{\"categorizations\":[]}\n```\nDone.",
+			wantJSON: true,
+			want:     `{"categorizations":[]}`,
+		},
+		{
+			name:     "prose around json with braces and escaped quotes in string",
+			text:     "Result:\n{\"categorizations\":[{\"item_name\":\"Cup {Large} \\\"XL\\\"\"}]}\nThanks!",
+			wantJSON: true,
+			want:     `{"categorizations":[{"item_name":"Cup {Large} \"XL\""}]}`,
+		},
+		{
+			name:     "unmatched opening brace in prose before valid json",
+			text:     "Note: { is an unmatched brace.\n{\"ok\":true}",
+			wantJSON: true,
+			want:     `{"ok":true}`,
+		},
+		{
+			name:     "no valid json object returns error",
+			text:     "Sorry, I cannot help with that.",
+			wantJSON: true,
+			wantErr:  "did not contain a valid JSON object",
+		},
+		{
+			name:     "plain text preserved when wantJSON is false",
+			text:     "Here is a plain text answer.",
+			wantJSON: false,
+			want:     "Here is a plain text answer.",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			encodedText, err := json.Marshal(tc.text)
+			require.NoError(t, err)
+			body := []byte(`{"content":[{"type":"text","text":` + string(encodedText) + `}]}`)
+
+			resp, err := parseMessagesResponse(body, false, tc.wantJSON)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, resp.Choices, 1)
+			if tc.wantJSON {
+				assert.JSONEq(t, tc.want, resp.Choices[0].Message.Content)
+			} else {
+				assert.Equal(t, tc.want, resp.Choices[0].Message.Content)
+			}
+		})
+	}
+}
+
+func TestCreateChatCompletion_Claude5PlusWireAndFencedJSON(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&raw))
+		_, hasTemp := raw["temperature"]
+		assert.False(t, hasTemp, "Claude 5+ must omit temperature")
+
+		msgs, ok := raw["messages"].([]any)
+		require.True(t, ok)
+		require.Len(t, msgs, 1, "Claude 5+ must omit trailing assistant prefill")
+
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"content":[{"type":"text","text":"Here is the JSON:\n`+"```json\\n{\\\"ok\\\":true}\\n```"+`"}]}`)
+	}))
+	defer srv.Close()
+
+	resp, err := newTestClient(srv).CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+		Model:          "claude-haiku-5-5",
+		Temperature:    float64Ptr(0.1),
+		ResponseFormat: &categorizer.ResponseFormat{Type: "json_object"},
+		Messages: []categorizer.Message{
+			{Role: "user", Content: "json please"},
+		},
+	})
+
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	assert.JSONEq(t, `{"ok":true}`, resp.Choices[0].Message.Content)
+}
+
+func TestClient_EndpointAndCheckOffline(t *testing.T) {
+	t.Run("Endpoint", func(t *testing.T) {
+		var nilClient *Client
+		assert.Equal(t, "", nilClient.Endpoint())
+		assert.Equal(t, "", NewClient("key").Endpoint())
+		assert.Equal(t, "", NewClientWithBaseURL("key", "").Endpoint())
+		assert.Equal(t, "", NewClientWithBaseURL("key", "https://api.anthropic.com/v1/").Endpoint())
+		assert.Equal(t,
+			"https://proxy.example.com:8443/anthropic/v1",
+			NewClientWithBaseURL("key", "https://user:secret@proxy.example.com:8443/anthropic/v1/?token=abc#frag").Endpoint(),
+		)
+		assert.Equal(t, "<invalid endpoint>", NewClientWithBaseURL("key", "http://user:secret@host:notaport/v1").Endpoint())
+		assert.Equal(t, "<invalid endpoint>", NewClientWithBaseURL("key", "user:secret@host/v1").Endpoint())
+		assert.Equal(t, "<invalid endpoint>", NewClientWithBaseURL("key", "localhost:8080/v1?api_key=x").Endpoint())
+	})
+
+	t.Run("CheckOffline", func(t *testing.T) {
+		var nilClient *Client
+		_, err := nilClient.CheckOffline()
+		require.Error(t, err)
+
+		_, err = NewClient("").CheckOffline()
+		require.Error(t, err)
+
+		_, err = NewClient("   ").CheckOffline()
+		require.Error(t, err)
+
+		detail, err := NewClient("sk-ant-test").CheckOffline()
+		require.NoError(t, err)
+		assert.Equal(t, "key configured (offline)", detail)
+	})
+}

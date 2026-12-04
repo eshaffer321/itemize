@@ -425,20 +425,7 @@ func fprintCombinedSyncSummaryAt(w io.Writer, res *sync.MultiRunResult, store st
 	}
 	_, _ = fmt.Fprintln(w, totalsLine)
 
-	totalCategorized := res.Sources.LLM + res.Sources.Cache + res.Sources.Rules + res.Sources.User
-	if totalCategorized > 0 {
-		catLine := fmt.Sprintf("Categorization: %d llm · %d cache · %d %s",
-			res.Sources.LLM,
-			res.Sources.Cache,
-			res.Sources.Rules,
-			pluralize(res.Sources.Rules, "rule", "rules"),
-		)
-		if res.Sources.User > 0 {
-			catLine += fmt.Sprintf(" · %d user", res.Sources.User)
-		}
-		if res.Sources.LowConfidence > 0 {
-			catLine += " " + st.wrap(ansiYellow, fmt.Sprintf("(%d low-confidence <%.2f)", res.Sources.LowConfidence, sync.LowConfidenceThreshold))
-		}
+	if catLine, ok := formatCategorizationSummaryLine(res.Sources, res.ReviewThreshold, st); ok {
 		_, _ = fmt.Fprintln(w, catLine)
 	}
 

@@ -1234,4 +1234,41 @@ func TestWalmartHandler_RefundOnlyAndInlineRefund_NeedsReviewAndSyncTag(t *testi
 		assert.True(t, *mc.lastUpdateParams.NeedsReview)
 		assert.Equal(t, []string{"tag-user-ref", "tag-itemized"}, mc.tagsByTxnID["txn-wm-ref"])
 	})
+
+	t.Run("unassigned empty-CategoryID writes notes-only with NeedsReview=true", func(t *testing.T) {
+		sp := &richTestSplitter{
+			splitResult: &splitter.SplitResult{
+				Splits:       nil,
+				CategoryID:   "",
+				CategoryName: "",
+				Notes:        "Unassigned:\n- Mystery $25.00",
+				Items:        []categorizer.Item{{Name: "Mystery", Price: 25.00, Quantity: 1}},
+				Categorizations: []categorizer.ItemCategorization{{
+					ItemName: "Mystery", CategoryID: "", Source: categorizer.SourceNone, NeedsReview: true,
+				}},
+			},
+		}
+		mc := &walmartTestMonarch{}
+		handler := NewWalmartHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, sp, mc, nil)
+
+		order := &walmartTestOrder{
+			id:      "WM-UNASSIGNED",
+			date:    orderDate,
+			total:   25.00,
+			charges: []float64{25.00},
+			items:   []providers.OrderItem{&walmartTestItem{name: "Mystery", price: 25.00, quantity: 1}},
+		}
+		txns := []*monarch.Transaction{{ID: "txn-wm-unassigned", Amount: -25.00, Date: walmartToMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		assert.False(t, mc.updateSplitsCaled)
+		require.NotNil(t, mc.lastUpdateParams)
+		assert.Nil(t, mc.lastUpdateParams.CategoryID)
+		require.NotNil(t, mc.lastUpdateParams.Notes)
+		assert.Contains(t, *mc.lastUpdateParams.Notes, "Unassigned:")
+		require.NotNil(t, mc.lastUpdateParams.NeedsReview)
+		assert.True(t, *mc.lastUpdateParams.NeedsReview)
+	})
 }

@@ -89,27 +89,34 @@ func BuildSplitResult(
 	items []categorizer.Item,
 	categorizations []categorizer.ItemCategorization,
 ) (*SplitResult, error) {
-	categoryGroups := make(map[string]bool)
-	for i, cat := range categorizations {
-		if i >= len(items) {
-			break
-		}
-		categoryGroups[cat.CategoryID] = true
-	}
+	groupCount, hasUnassigned := classifyCategoryGroups(len(items), categorizations)
 
 	out := &SplitResult{
 		Items:           items,
 		Categorizations: append([]categorizer.ItemCategorization(nil), categorizations...),
 	}
 
-	if len(categoryGroups) == 1 {
+	if groupCount == 0 {
+		// Nothing categorized (e.g. no items): preserve legacy behavior.
+		return out, nil
+	}
+	if groupCount == 1 {
+		if hasUnassigned {
+			out.CategoryID = ""
+			out.CategoryName = ""
+			out.Notes = formatSingleCategoryNotes(order.GetItems(), "Unassigned")
+			return out, nil
+		}
 		out.CategoryID = categorizations[0].CategoryID
 		out.CategoryName = categorizations[0].CategoryName
 		out.Notes = formatSingleCategoryNotes(order.GetItems(), out.CategoryName)
 		return out, nil
 	}
-	if len(categoryGroups) == 0 {
-		// Nothing categorized (e.g. no items): preserve legacy behavior.
+	if hasUnassigned {
+		// Mixed mapped + unassigned items: never emit a Monarch split with an empty CategoryID.
+		out.CategoryID = ""
+		out.CategoryName = ""
+		out.Notes = formatGroupedNotes(order.GetItems(), categorizations)
 		return out, nil
 	}
 
@@ -121,21 +128,81 @@ func BuildSplitResult(
 	return out, nil
 }
 
+func classifyCategoryGroups(itemCount int, categorizations []categorizer.ItemCategorization) (groupCount int, hasUnassigned bool) {
+	categoryGroups := make(map[string]bool)
+	for i, cat := range categorizations {
+		if i >= itemCount {
+			break
+		}
+		id := strings.TrimSpace(cat.CategoryID)
+		categoryGroups[id] = true
+		if id == "" {
+			hasUnassigned = true
+		}
+	}
+	return len(categoryGroups), hasUnassigned
+}
+
 func sanitizeNoteItemName(name string) string {
 	return strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(name))
+}
+
+func formatNoteItemLine(name string, quantity, price float64) string {
+	clean := sanitizeNoteItemName(name)
+	if quantity > 1 {
+		return fmt.Sprintf("- %s (x%.0f) $%.2f", clean, quantity, price)
+	}
+	return fmt.Sprintf("- %s $%.2f", clean, price)
 }
 
 func formatSingleCategoryNotes(orderItems []providers.OrderItem, categoryName string) string {
 	itemDetails := make([]string, 0, len(orderItems))
 	for _, orderItem := range orderItems {
-		name := sanitizeNoteItemName(orderItem.GetName())
-		if orderItem.GetQuantity() > 1 {
-			itemDetails = append(itemDetails, fmt.Sprintf("- %s (x%.0f) $%.2f", name, orderItem.GetQuantity(), orderItem.GetPrice()))
-		} else {
-			itemDetails = append(itemDetails, fmt.Sprintf("- %s $%.2f", name, orderItem.GetPrice()))
-		}
+		itemDetails = append(itemDetails, formatNoteItemLine(orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice()))
 	}
 	return fmt.Sprintf("%s:\n%s", categoryName, strings.Join(itemDetails, "\n"))
+}
+
+func formatCategoryGroupNotes(categoryName string, itemDetails []string) string {
+	noteContent := strings.Join(itemDetails, "\n")
+	if len(itemDetails) > 3 {
+		return fmt.Sprintf("%s: (%d items)\n%s", categoryName, len(itemDetails), noteContent)
+	}
+	return fmt.Sprintf("%s:\n%s", categoryName, noteContent)
+}
+
+func formatGroupedNotes(orderItems []providers.OrderItem, categorizations []categorizer.ItemCategorization) string {
+	type noteGroup struct {
+		header      string
+		itemDetails []string
+	}
+	groups := make(map[string]*noteGroup)
+	var groupOrder []*noteGroup
+
+	for i, cat := range categorizations {
+		if i >= len(orderItems) {
+			break
+		}
+		id := strings.TrimSpace(cat.CategoryID)
+		g := groups[id]
+		if g == nil {
+			header := strings.TrimSpace(cat.CategoryName)
+			if id == "" || header == "" {
+				header = "Unassigned"
+			}
+			g = &noteGroup{header: header}
+			groups[id] = g
+			groupOrder = append(groupOrder, g)
+		}
+		orderItem := orderItems[i]
+		g.itemDetails = append(g.itemDetails, formatNoteItemLine(orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice()))
+	}
+
+	sections := make([]string, 0, len(groupOrder))
+	for _, g := range groupOrder {
+		sections = append(sections, formatCategoryGroupNotes(g.header, g.itemDetails))
+	}
+	return strings.Join(sections, "\n\n")
 }
 
 // CreateSplits creates transaction splits for a multi-category order
@@ -177,16 +244,11 @@ func (s *Splitter) CreateSplits(
 	// Group items by category to detect single vs multi-category.
 	// Cap at len(items): if the LLM returned extra entries (hallucination), only
 	// the first N entries map to real items, and those are all that matter.
-	categoryGroups := make(map[string]bool)
-	for i, cat := range result.Categorizations {
-		if i >= len(items) {
-			break
-		}
-		categoryGroups[cat.CategoryID] = true
-	}
+	groupCount, hasUnassigned := classifyCategoryGroups(len(items), result.Categorizations)
 
-	// If only one category, return nil (caller should update transaction instead)
-	if len(categoryGroups) == 1 {
+	// If only one category (or any unassigned items), return nil so caller updates
+	// transaction notes/review state instead of creating invalid Monarch splits.
+	if groupCount <= 1 || hasUnassigned {
 		return nil, nil
 	}
 
@@ -273,24 +335,13 @@ func buildMultiCategorySplits(
 		categoryTotal = roundTo2(categoryTotal)
 
 		// Build item details for notes with prices
-		itemDetails := []string{}
+		itemDetails := make([]string, 0, len(group.items))
 		for _, item := range group.items {
-			name := sanitizeNoteItemName(item.Name)
-			if item.Quantity > 1 {
-				itemDetails = append(itemDetails, fmt.Sprintf("- %s (x%d) $%.2f", name, item.Quantity, item.Price))
-			} else {
-				itemDetails = append(itemDetails, fmt.Sprintf("- %s $%.2f", name, item.Price))
-			}
+			itemDetails = append(itemDetails, formatNoteItemLine(item.Name, float64(item.Quantity), item.Price))
 		}
 
 		// Create split with detailed notes (newline-delimited)
-		noteContent := strings.Join(itemDetails, "\n")
-		var notes string
-		if len(group.items) > 3 {
-			notes = fmt.Sprintf("%s: (%d items)\n%s", group.categoryName, len(group.items), noteContent)
-		} else {
-			notes = fmt.Sprintf("%s:\n%s", group.categoryName, noteContent)
-		}
+		notes := formatCategoryGroupNotes(group.categoryName, itemDetails)
 
 		split := &monarch.TransactionSplit{
 			Amount:     categoryTotal,
@@ -361,12 +412,21 @@ func (s *Splitter) GetSingleCategoryInfo(
 		return "", "", fmt.Errorf("no categorizations returned")
 	}
 
+	orderItems := order.GetItems()
+	groupCount, hasUnassigned := classifyCategoryGroups(len(orderItems), result.Categorizations)
+	if groupCount > 1 {
+		return "", formatGroupedNotes(orderItems, result.Categorizations), nil
+	}
+	if hasUnassigned {
+		return "", formatSingleCategoryNotes(orderItems, "Unassigned"), nil
+	}
+
 	// Get the single category ID (all items should have same category)
 	categoryID = result.Categorizations[0].CategoryID
 	categoryName := result.Categorizations[0].CategoryName
 
 	// Build item details for notes with prices
-	notes = formatSingleCategoryNotes(order.GetItems(), categoryName)
+	notes = formatSingleCategoryNotes(orderItems, categoryName)
 
 	return categoryID, notes, nil
 }

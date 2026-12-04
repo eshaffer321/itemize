@@ -2,9 +2,8 @@ package categorizer
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"strconv"
+	"math"
 	"strings"
 )
 
@@ -24,35 +23,33 @@ type Category struct {
 	GroupName string `json:"group_name,omitempty"`
 }
 
-// Categorization source labels describing how an item was categorized.
-const (
-	SourceRule  = "rule"
-	SourceCache = "cache"
-	SourceLLM   = "llm"
-	// SourceUser marks a category the user chose interactively.
-	SourceUser = "user"
-	// SourceLearned marks a category learned from a manual Monarch correction.
-	SourceLearned = "learned"
-
-	// LowConfidenceThreshold marks LLM categorizations below this confidence score
-	// as uncertain (for CLI callouts and Monarch NeedsReview flagging).
-	LowConfidenceThreshold = 0.75
-)
+// LowConfidenceThreshold marks LLM categorizations below this confidence score
+// as uncertain (for CLI callouts and Monarch NeedsReview flagging).
+const LowConfidenceThreshold = 0.75
 
 // IsLowConfidence reports whether a single categorization is an unconfirmed
-// model guess (either fresh from the LLM or recalled from an unconfirmed LLM
-// cache entry) with confidence below threshold or without a valid category ID.
+// model guess (or unassigned item) that requires human review under threshold.
 // Confirmed user/learned cache hits, deterministic rules, and user edits
 // always return false. If threshold <= 0, LowConfidenceThreshold is used.
 func IsLowConfidence(cat ItemCategorization, threshold float64) bool {
 	if threshold <= 0 {
 		threshold = LowConfidenceThreshold
 	}
-	isUnconfirmedModel := cat.Source == SourceLLM || (cat.Source == SourceCache && cat.CacheSource == SourceLLM)
-	if !isUnconfirmedModel {
+	switch cat.Source {
+	case SourceRule, SourceUser, SourceLearned:
+		return false
+	case SourceCache:
+		if cat.CacheSource != SourceLLM {
+			return false // user, learned, or legacy untyped cache entry
+		}
+	case SourceNone:
+		return true
+	case SourceLLM:
+		// evaluate below
+	default:
 		return false
 	}
-	return cat.Confidence < threshold || strings.TrimSpace(cat.CategoryID) == ""
+	return cat.NeedsReview || cat.Confidence < threshold || strings.TrimSpace(cat.CategoryID) == ""
 }
 
 // HasLowConfidenceLLM reports whether any item was categorized by the LLM (or
@@ -82,6 +79,7 @@ type ItemCategorization struct {
 	CategoryID   string  `json:"category_id"`
 	CategoryName string  `json:"category_name"`
 	Confidence   float64 `json:"confidence"`
+	NeedsReview  bool    `json:"needs_review,omitempty"`
 	Source       string  `json:"source,omitempty"`
 	CacheSource  string  `json:"cache_source,omitempty"`
 }
@@ -89,41 +87,6 @@ type ItemCategorization struct {
 // CategorizationResult contains all categorization results
 type CategorizationResult struct {
 	Categorizations []ItemCategorization `json:"categorizations"`
-}
-
-// Chat-completion request/response types.
-// The shape mirrors OpenAI's chat-completions API and is treated as the
-// shared vocabulary that adapters translate to and from. Adapters for
-// non-OpenAI backends (e.g. Anthropic) consume the same types.
-type ChatCompletionRequest struct {
-	Model           string          `json:"model"`
-	Messages        []Message       `json:"messages"`
-	Temperature     *float64        `json:"temperature,omitempty"`
-	ReasoningEffort *string         `json:"reasoning_effort,omitempty"`
-	ResponseFormat  *ResponseFormat `json:"response_format,omitempty"`
-}
-
-type ResponseFormat struct {
-	Type string `json:"type"`
-}
-
-type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
-}
-
-type ChatCompletionResponse struct {
-	Choices []Choice `json:"choices"`
-}
-
-type Choice struct {
-	Message Message `json:"message"`
-}
-
-// ChatClient is the LLM-backend interface the categorizer depends on.
-// Concrete implementations live in internal/adapters/clients/{openai,anthropic}.
-type ChatClient interface {
-	CreateChatCompletion(ctx context.Context, request ChatCompletionRequest) (*ChatCompletionResponse, error)
 }
 
 // Cache interface for category mappings
@@ -170,37 +133,57 @@ type StaleConfidenceHealer interface {
 	ReplaceStaleEntry(key, itemName, categoryID, categoryName, model string, confidence float64)
 }
 
-// DefaultMaxBatchSize bounds how many uncached items are sent in a single LLM
+// DefaultMaxBatchSize bounds how many uncached items are sent in a single chat
 // request to avoid output token truncation and index-alignment drift on large orders.
 const DefaultMaxBatchSize = 25
 
-// Categorizer handles item categorization using a pluggable LLM backend.
+// Categorizer handles item categorization using a pluggable Backend.
 type Categorizer struct {
-	client             ChatClient
-	cache              Cache
-	Model              string
-	promptHints        []string
-	rules              []Rule
-	maxBatchSize       int
-	examples           []Example
-	examplesSet        bool
-	exampleProvider    ExampleProvider
-	maxFewShotExamples int
+	backend             Backend
+	cache               Cache
+	Model               string
+	promptHints         []string
+	rules               []Rule
+	maxBatchSize        int
+	examples            []Example
+	examplesSet         bool
+	exampleProvider     ExampleProvider
+	maxFewShotExamples  int
+	reviewThreshold     float64
+	allowExplicitReview *bool
 }
 
-// NewCategorizer creates a new categorizer
+// NewCategorizerWithBackend creates a Categorizer backed by any domain Backend.
+// Nil-safe on construction; CategorizeItems returns an error only if uncached
+// items require backend classification when backend is nil.
+func NewCategorizerWithBackend(backend Backend, cache Cache) *Categorizer {
+	model := ""
+	if backend != nil {
+		model = backend.Info().Model
+	}
+	return &Categorizer{
+		backend:            backend,
+		cache:              cache,
+		Model:              model,
+		maxBatchSize:       0,
+		maxFewShotExamples: DefaultMaxFewShotExamples,
+	}
+}
+
+// NewCategorizer creates a Categorizer wrapping a ChatClient in ChatBackend.
 func NewCategorizer(client ChatClient, cache Cache, model string) *Categorizer {
 	if strings.TrimSpace(model) == "" {
 		model = DefaultModel
 	}
-
-	return &Categorizer{
-		client:             client,
-		cache:              cache,
-		Model:              model,
-		maxBatchSize:       DefaultMaxBatchSize,
-		maxFewShotExamples: DefaultMaxFewShotExamples,
+	if client == nil {
+		return &Categorizer{
+			cache:              cache,
+			Model:              model,
+			maxBatchSize:       0,
+			maxFewShotExamples: DefaultMaxFewShotExamples,
+		}
 	}
+	return NewCategorizerWithBackend(NewChatBackend(client, model), cache)
 }
 
 // SetExamples configures static few-shot examples (typically user/learned cache
@@ -235,14 +218,56 @@ func (c *Categorizer) MaxFewShotExamples() int {
 	return c.maxFewShotExamples
 }
 
-// SetMaxBatchSize sets the maximum number of uncached items sent per LLM request.
-// Non-positive values reset the batch size to DefaultMaxBatchSize.
+// SetMaxBatchSize sets the maximum number of uncached items sent per backend
+// request. Non-positive values reset to 0 so the backend chooses its optimal chunk size.
 func (c *Categorizer) SetMaxBatchSize(n int) {
 	if n <= 0 {
-		c.maxBatchSize = DefaultMaxBatchSize
+		c.maxBatchSize = 0
 		return
 	}
 	c.maxBatchSize = n
+}
+
+// SetReviewThreshold overrides the confidence threshold below which items are
+// flagged for human review. Values <= 0 (or non-finite) clear the override.
+func (c *Categorizer) SetReviewThreshold(t float64) {
+	if t <= 0 || math.IsNaN(t) || math.IsInf(t, 0) {
+		c.reviewThreshold = 0
+		return
+	}
+	c.reviewThreshold = t
+}
+
+// ReviewThreshold returns the effective review confidence threshold:
+// explicit override > backend DefaultReviewThreshold > LowConfidenceThreshold.
+func (c *Categorizer) ReviewThreshold() float64 {
+	if c != nil && c.reviewThreshold > 0 {
+		return c.reviewThreshold
+	}
+	if c != nil && c.backend != nil {
+		if dt := c.backend.Info().DefaultReviewThreshold; dt > 0 {
+			return dt
+		}
+	}
+	return LowConfidenceThreshold
+}
+
+// SetAllowExplicitReview overrides whether the backend may return NeedsReview
+// via an explicit abstain/review option.
+func (c *Categorizer) SetAllowExplicitReview(allow bool) {
+	c.allowExplicitReview = &allow
+}
+
+// AllowExplicitReview reports whether explicit review abstention is enabled:
+// explicit override > backend DefaultExplicitReview > false.
+func (c *Categorizer) AllowExplicitReview() bool {
+	if c != nil && c.allowExplicitReview != nil {
+		return *c.allowExplicitReview
+	}
+	if c != nil && c.backend != nil {
+		return c.backend.Info().DefaultExplicitReview
+	}
+	return false
 }
 
 // SetRules sets deterministic item-to-category rules evaluated before cache
@@ -331,14 +356,40 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		uncachedIndices = append(uncachedIndices, i)
 	}
 
-	// If all items were resolved without the LLM, return early.
+	// If all items were resolved without the backend, return early.
 	if len(uncachedItems) == 0 {
 		return result, nil
 	}
 
-	batchSize := c.maxBatchSize
-	if batchSize <= 0 {
-		batchSize = DefaultMaxBatchSize
+	if c.backend == nil {
+		return nil, fmt.Errorf("LLM categorization failed: no categorization backend configured")
+	}
+
+	info := c.backend.Info()
+	var exampleCandidates []Example
+	if info.UsesExamples && c.maxFewShotExamples > 0 {
+		exampleCandidates = c.resolveExampleCandidates()
+	}
+
+	resp, err := c.backend.Classify(ctx, ClassifyRequest{
+		Items:               uncachedItems,
+		Categories:          categories,
+		PromptHints:         c.promptHints,
+		ExampleCandidates:   exampleCandidates,
+		MaxFewShotExamples:  c.maxFewShotExamples,
+		AllowExplicitReview: c.AllowExplicitReview(),
+		MaxBatchSize:        c.maxBatchSize,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("LLM categorization failed: %w", err)
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("LLM categorization failed: no response from backend")
+	}
+
+	cacheModel := strings.TrimSpace(resp.Model)
+	if cacheModel == "" {
+		cacheModel = info.Model
 	}
 
 	type pendingCacheWrite struct {
@@ -351,89 +402,87 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 	}
 	var pendingWrites []pendingCacheWrite
 
-	// Call the LLM in bounded chunks so large orders don't exceed output token
-	// limits or drift item indices. Cache writes are buffered until every chunk
-	// succeeds so failed/canceled runs never partially populate the cache.
-	for start := 0; start < len(uncachedItems); start += batchSize {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("LLM categorization failed: %w", err)
-		}
-
-		end := start + batchSize
-		if end > len(uncachedItems) {
-			end = len(uncachedItems)
-		}
-		chunkItems := uncachedItems[start:end]
-		chunkIndices := uncachedIndices[start:end]
-
-		llmResult, err := c.callLLM(ctx, chunkItems, categories)
-		if err != nil {
-			return nil, fmt.Errorf("LLM categorization failed: %w", err)
-		}
-
-		// Map this chunk's LLM results back to their original input positions.
-		// Extra entries (hallucinations) beyond len(chunkItems) are ignored;
-		// missing entries leave the slot uncategorized without shifting indices.
-		llmCategorizations := llmResult.Categorizations
-		for j, origIdx := range chunkIndices {
-			origItem := items[origIdx]
-			if j >= len(llmCategorizations) {
-				result.Categorizations[origIdx] = ItemCategorization{
-					ItemName: origItem.Name,
-					Source:   SourceLLM,
-				}
-				continue
+	for j, origIdx := range uncachedIndices {
+		origItem := items[origIdx]
+		if j >= len(resp.Decisions) {
+			result.Categorizations[origIdx] = ItemCategorization{
+				ItemName:    origItem.Name,
+				Source:      SourceLLM,
+				NeedsReview: true,
 			}
-
-			cat := llmCategorizations[j]
-			cat.ItemName = origItem.Name
-			cat.Source = SourceLLM
-
-			// Validate category ID against active Monarch categories; recover by name if needed.
-			if matched, ok := categoryByID[cat.CategoryID]; ok {
-				cat.CategoryID = matched.ID
-				cat.CategoryName = matched.Name
-			} else if matched, ok := categoryByName[strings.ToLower(strings.TrimSpace(cat.CategoryName))]; ok {
-				cat.CategoryID = matched.ID
-				cat.CategoryName = matched.Name
-			} else {
-				// No valid match — zero out the ID and confidence so callers know
-				// to skip category update and -review-low flags the item.
-				cat.CategoryID = ""
-				cat.Confidence = 0
-			}
-
-			if cat.CategoryID != "" && c.cache != nil {
-				pendingWrites = append(pendingWrites, pendingCacheWrite{
-					normalizedName: c.normalizeItemName(origItem.Name),
-					itemName:       origItem.Name,
-					categoryID:     cat.CategoryID,
-					categoryName:   cat.CategoryName,
-					confidence:     clampConfidence(cat.Confidence),
-					stale:          staleIndices[origIdx],
-				})
-			}
-
-			result.Categorizations[origIdx] = cat
+			continue
 		}
+
+		dec := resp.Decisions[j]
+		src := strings.TrimSpace(dec.Source)
+		if src == "" {
+			src = SourceLLM
+		}
+
+		if src == SourceNone && strings.TrimSpace(dec.CategoryID) == "" && strings.TrimSpace(dec.CategoryName) == "" {
+			result.Categorizations[origIdx] = ItemCategorization{
+				ItemName:    origItem.Name,
+				Source:      SourceNone,
+				NeedsReview: true,
+			}
+			continue
+		}
+
+		cat := ItemCategorization{
+			ItemName:     origItem.Name,
+			CategoryID:   dec.CategoryID,
+			CategoryName: dec.CategoryName,
+			Confidence:   dec.Confidence,
+			NeedsReview:  dec.NeedsReview,
+			Source:       src,
+		}
+
+		// Validate category ID against active Monarch categories; recover by name if needed.
+		if matched, ok := categoryByID[cat.CategoryID]; ok {
+			cat.CategoryID = matched.ID
+			cat.CategoryName = matched.Name
+		} else if matched, ok := categoryByName[strings.ToLower(strings.TrimSpace(cat.CategoryName))]; ok {
+			cat.CategoryID = matched.ID
+			cat.CategoryName = matched.Name
+		} else {
+			// No valid match — zero out the ID and confidence so callers know
+			// to skip category update and -review-low flags the item.
+			cat.CategoryID = ""
+			cat.CategoryName = ""
+			cat.Confidence = 0
+		}
+
+		// Never write unassigned items, explicit-review abstentions, or SourceNone to cache.
+		if cat.CategoryID != "" && !cat.NeedsReview && cat.Source != SourceNone && c.cache != nil {
+			pendingWrites = append(pendingWrites, pendingCacheWrite{
+				normalizedName: c.normalizeItemName(origItem.Name),
+				itemName:       origItem.Name,
+				categoryID:     cat.CategoryID,
+				categoryName:   cat.CategoryName,
+				confidence:     clampConfidence(cat.Confidence),
+				stale:          staleIndices[origIdx],
+			})
+		}
+
+		result.Categorizations[origIdx] = cat
 	}
 
 	if c.cache != nil {
 		for _, w := range pendingWrites {
 			if w.stale {
 				if healer, ok := c.cache.(StaleConfidenceHealer); ok {
-					healer.ReplaceStaleEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model, w.confidence)
+					healer.ReplaceStaleEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel, w.confidence)
 					continue
 				}
 				if healer, ok := c.cache.(StaleCacheHealer); ok {
-					healer.ReplaceStale(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model)
+					healer.ReplaceStale(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel)
 					continue
 				}
 			}
 			if pc, ok := c.cache.(ProvenanceCache); ok {
-				pc.SetEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model, w.confidence)
+				pc.SetEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel, w.confidence)
 			} else if rich, ok := c.cache.(RichCache); ok {
-				rich.SetDetailed(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model)
+				rich.SetDetailed(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel)
 			} else {
 				c.cache.Set(w.normalizedName, w.categoryID)
 			}
@@ -479,68 +528,6 @@ func clampConfidence(conf float64) float64 {
 	return conf
 }
 
-// callLLM builds the categorization prompt, invokes the ChatClient once, and
-// parses the JSON response. Retries and backoff live in the ChatClient adapter.
-func (c *Categorizer) callLLM(ctx context.Context, items []Item, categories []Category) (*CategorizationResult, error) {
-	prompt := c.buildPrompt(items, categories)
-
-	request := ChatCompletionRequest{
-		Model: c.Model,
-		ResponseFormat: &ResponseFormat{
-			Type: "json_object",
-		},
-		Messages: []Message{
-			{
-				Role:    "system",
-				Content: "You are a helpful assistant that categorizes shopping items into appropriate categories. Always respond with valid JSON.",
-			},
-			{
-				Role:    "user",
-				Content: prompt,
-			},
-		},
-	}
-	if isReasoningModel(c.Model) {
-		reasoningEffort := "low"
-		request.ReasoningEffort = &reasoningEffort
-	} else {
-		temperature := 0.1
-		request.Temperature = &temperature
-	}
-
-	response, err := c.client.CreateChatCompletion(ctx, request)
-	if err != nil {
-		return nil, err
-	}
-
-	if response == nil || len(response.Choices) == 0 {
-		return nil, fmt.Errorf("no response from LLM")
-	}
-
-	// Parse JSON response
-	var result CategorizationResult
-	if err := json.Unmarshal([]byte(response.Choices[0].Message.Content), &result); err != nil {
-		return nil, fmt.Errorf("failed to parse LLM response: %w", err)
-	}
-
-	return &result, nil
-}
-
-// isReasoningModel reports whether model is a GPT-5-or-later reasoning model,
-// which takes reasoning_effort and rejects a custom temperature.
-func isReasoningModel(model string) bool {
-	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-")
-	if !ok {
-		return false
-	}
-	end := strings.IndexFunc(rest, func(r rune) bool { return r < '0' || r > '9' })
-	if end == -1 {
-		end = len(rest)
-	}
-	generation, err := strconv.Atoi(rest[:end])
-	return err == nil && generation >= 5
-}
-
 func (c *Categorizer) resolveExampleCandidates() []Example {
 	if c.maxFewShotExamples <= 0 {
 		return nil
@@ -555,77 +542,6 @@ func (c *Categorizer) resolveExampleCandidates() []Example {
 		return ep.ListExamples()
 	}
 	return nil
-}
-
-// buildPrompt creates the prompt for the LLM
-func (c *Categorizer) buildPrompt(items []Item, categories []Category) string {
-	var itemsList strings.Builder
-	for i, item := range items {
-		retailerCat := strings.TrimSpace(item.RetailerCategory)
-		if retailerCat != "" {
-			fmt.Fprintf(&itemsList, "%d. %s [%s] - $%.2f\n", i+1, item.Name, retailerCat, item.Price)
-		} else {
-			fmt.Fprintf(&itemsList, "%d. %s - $%.2f\n", i+1, item.Name, item.Price)
-		}
-	}
-
-	var categoriesList strings.Builder
-	for _, cat := range categories {
-		groupName := strings.TrimSpace(cat.GroupName)
-		if groupName != "" {
-			fmt.Fprintf(&categoriesList, "- %s (%s) (ID: %s)\n", cat.Name, groupName, cat.ID)
-		} else {
-			fmt.Fprintf(&categoriesList, "- %s (ID: %s)\n", cat.Name, cat.ID)
-		}
-	}
-
-	var extraContext strings.Builder
-	selectedExamples := selectFewShotExamples(items, categories, c.resolveExampleCandidates(), c.maxFewShotExamples)
-	if len(selectedExamples) > 0 {
-		extraContext.WriteString("\nConfirmed User Categorization Examples (follow these conventions for similar items):\n")
-		for _, ex := range selectedExamples {
-			fmt.Fprintf(&extraContext, "- %q -> %s (ID: %s)\n", ex.ItemName, ex.CategoryName, ex.CategoryID)
-		}
-	}
-
-	if len(c.promptHints) > 0 {
-		extraContext.WriteString("\nUser-Specific Instructions (follow these closely):\n")
-		for _, hint := range c.promptHints {
-			fmt.Fprintf(&extraContext, "- %s\n", hint)
-		}
-	}
-
-	prompt := fmt.Sprintf(`Please categorize the following items into the most appropriate categories.
-
-Items to categorize:
-%s
-Available categories (use ONLY these exact IDs):
-%s
-IMPORTANT Instructions:
-1. Match each item to the MOST appropriate category from the list above
-2. You MUST use the exact category_id values shown in the list — do NOT invent IDs or use words like "Uncategorized"
-3. If no category is a good fit, pick the closest one available
-4. Distinguish between different types of items:
-   - "Groceries" should be used ONLY for food items (milk, bread, meat, produce, snacks, beverages)
-   - "Home & Garden" for cleaning supplies, paper products, laundry, trash bags, home maintenance
-   - "Personal Care" for toiletries: shampoo, deodorant, toothpaste, soap, cosmetics
-   - "Health & Wellness" for vitamins, medicine, first aid
-5. Do NOT put non-food items in Groceries
-6. Provide a confidence score (0.0 to 1.0) for each categorization
-%s
-Return the result as a JSON object with this structure:
-{
-  "categorizations": [
-    {
-      "item_name": "exact item name",
-      "category_id": "exact ID from the list above",
-      "category_name": "category name",
-      "confidence": 0.95
-    }
-  ]
-}`, itemsList.String(), categoriesList.String(), extraContext.String())
-
-	return prompt
 }
 
 // normalizeItemName normalizes an item name for cache key

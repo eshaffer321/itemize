@@ -307,3 +307,95 @@ func (o *Orchestrator) processOrder(
 	)
 	return processed, skipped, err
 }
+
+func TestTallyReportSources_UnassignedNeedsReviewAndCustomThreshold(t *testing.T) {
+	rep := OrderReport{
+		ReviewThreshold: 0.46,
+		Splits: []SplitReport{
+			{
+				CategoryName: "Groceries",
+				Items: []ItemReport{
+					{Name: "Milk", Source: categorizer.SourceLLM, Confidence: 0.60},                                              // >= 0.46, not low confidence
+					{Name: "Abstain", Source: categorizer.SourceLLM, Confidence: 0.60, NeedsReview: true},                        // NeedsReview=true -> low confidence
+					{Name: "CachedLLM", Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.40},   // < 0.46 -> low confidence
+					{Name: "CachedUser", Source: categorizer.SourceCache, CacheSource: categorizer.SourceUser, Confidence: 0.10}, // confirmed -> not low confidence
+					{Name: "UnassignedItem", Source: categorizer.SourceNone, NeedsReview: true},                                  // SourceNone -> Unassigned
+				},
+			},
+		},
+		Refunds: []OrderReport{
+			{
+				Splits: []SplitReport{{
+					Items: []ItemReport{
+						{Name: "RefundMid", Source: categorizer.SourceLLM, Confidence: 0.60}, // inherits parent 0.46 threshold
+					},
+				}},
+			},
+		},
+	}
+
+	var counts SourceCounts
+	tallyReportSources(rep, &counts)
+	assert.Equal(t, 3, counts.LLM)
+	assert.Equal(t, 2, counts.Cache)
+	assert.Equal(t, 1, counts.Unassigned)
+	assert.Equal(t, 2, counts.LowConfidence)
+
+	// Verify buildSplitReports populates NeedsReview.
+	built := buildSplitReports(
+		nil,
+		"groc",
+		"Groceries",
+		"",
+		-20,
+		[]categorizer.Item{{Name: "Abstain", Price: 20, Quantity: 1}},
+		[]categorizer.ItemCategorization{{ItemName: "Abstain", CategoryID: "groc", CategoryName: "Groceries", Confidence: 0.6, NeedsReview: true, Source: categorizer.SourceLLM}},
+		nil,
+	)
+	require.Len(t, built, 1)
+	require.Len(t, built[0].Items, 1)
+	assert.True(t, built[0].Items[0].NeedsReview)
+}
+
+func TestBuildOrderReportAt_MixedAndAllUnassignedNotesOnlyLabel(t *testing.T) {
+	order := &reportTestOrder{id: "ORD-MIX", date: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC), total: 12.0}
+	catNames := map[string]string{"cat-groc": "Groceries"}
+
+	t.Run("mixed mapped and unassigned items use Mixed (unassigned items)", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  &monarch.Transaction{ID: "tx-mix", Amount: -12.00},
+			MonarchNotes: "Groceries:\n- Milk ($5.00)\n\nUnassigned:\n- Mystery ($7.00)",
+			CategorizedItems: []categorizer.Item{
+				{Name: "Milk", Price: 5.00, Quantity: 1},
+				{Name: "Mystery", Price: 7.00, Quantity: 1},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Milk", CategoryID: "cat-groc", CategoryName: "Groceries", Source: categorizer.SourceLLM, Confidence: 0.90},
+				{ItemName: "Mystery", CategoryID: "", Source: categorizer.SourceNone, NeedsReview: true},
+			},
+		}
+		rep := buildOrderReportAt(order, res, nil, catNames, time.Now())
+		require.Len(t, rep.Splits, 1)
+		assert.Equal(t, "", rep.Splits[0].CategoryID)
+		assert.Equal(t, "Mixed (unassigned items)", rep.Splits[0].CategoryName)
+	})
+
+	t.Run("all unassigned items use Unassigned", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  &monarch.Transaction{ID: "tx-none", Amount: -12.00},
+			MonarchNotes: "Unassigned:\n- Mystery ($12.00)",
+			CategorizedItems: []categorizer.Item{
+				{Name: "Mystery", Price: 12.00, Quantity: 1},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Mystery", CategoryID: "", Source: categorizer.SourceNone, NeedsReview: true},
+			},
+		}
+		rep := buildOrderReportAt(order, res, nil, catNames, time.Now())
+		require.Len(t, rep.Splits, 1)
+		assert.Equal(t, "", rep.Splits[0].CategoryID)
+		assert.Equal(t, "Unassigned", rep.Splits[0].CategoryName)
+	})
+}

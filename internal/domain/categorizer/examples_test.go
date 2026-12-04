@@ -154,3 +154,59 @@ func TestSelectFewShotExamples_RejectsAmbiguousCategoryNamesAndDeduplicatesBefor
 	assert.Equal(t, "Explicit ID Item", got[1].ItemName)
 	assert.Equal(t, "cat_shop_business", got[1].CategoryID)
 }
+
+func TestShortlistCategories(t *testing.T) {
+	categories := []Category{
+		{ID: "cat_1", Name: "Electronics", GroupName: "Tech"},
+		{ID: "cat_2", Name: "Groceries", GroupName: "Food"},
+		{ID: "cat_3", Name: "Pet Supplies", GroupName: "Pets"},
+		{ID: "cat_4", Name: "Auto & Gas", GroupName: "Transport"},
+	}
+
+	t.Run("no truncation when maxChoices <= 0 or >= len", func(t *testing.T) {
+		got, truncated := ShortlistCategories(Item{Name: "Milk"}, categories, nil, 0)
+		assert.False(t, truncated)
+		assert.Equal(t, categories, got)
+
+		got, truncated = ShortlistCategories(Item{Name: "Milk"}, categories, nil, 4)
+		assert.False(t, truncated)
+		assert.Equal(t, categories, got)
+	})
+
+	t.Run("enforces floor of min(len, 2)", func(t *testing.T) {
+		got, truncated := ShortlistCategories(Item{Name: "Dog Biscuit"}, categories, nil, 1)
+		assert.True(t, truncated)
+		assert.Len(t, got, 2)
+
+		twoCats := categories[:2]
+		got2, truncated2 := ShortlistCategories(Item{Name: "Milk"}, twoCats, nil, 1)
+		assert.False(t, truncated2)
+		assert.Len(t, got2, 2)
+
+		oneCat := categories[:1]
+		got1, truncated1 := ShortlistCategories(Item{Name: "Laptop"}, oneCat, nil, 1)
+		assert.False(t, truncated1)
+		assert.Len(t, got1, 1)
+	})
+
+	t.Run("ranks lexical, group, and confirmed example matches highest", func(t *testing.T) {
+		examples := []Example{
+			{ItemName: "Purina Pro Plan", CategoryID: "cat_3", Source: SourceUser},
+		}
+		got, truncated := ShortlistCategories(
+			Item{Name: "Purina Dog Chew", RetailerCategory: "Pet Care"},
+			categories,
+			examples,
+			2,
+		)
+		assert.True(t, truncated)
+		require.Len(t, got, 2)
+		assert.Equal(t, "cat_3", got[0].ID)
+	})
+}
+
+func TestRetailerName(t *testing.T) {
+	assert.Equal(t, "", RetailerName(nil))
+	assert.Equal(t, "", RetailerName([]Item{{Name: "A"}, {Name: "B", Provider: "  "}}))
+	assert.Equal(t, "Walmart", RetailerName([]Item{{Name: "A"}, {Name: "B", Provider: " Walmart "}}))
+}

@@ -12,8 +12,6 @@ import (
 
 	targetgo "github.com/daslicious/target-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
-	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
-	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -176,37 +174,28 @@ func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
 			}, nil
 		},
 		CheckLLM: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.LLMStatus, error) {
-			provider, model, llmClient, warnings, err := clients.SelectLLM(cfg)
+			backend, warnings, fixHint, err := clients.SelectBackend(cfg, baseLogger)
 			if err != nil {
-				return doctor.LLMStatus{}, err
+				return doctor.LLMStatus{FixHint: fixHint}, err
 			}
+			info := backend.Info()
 			status := doctor.LLMStatus{
-				Provider: provider,
-				Model:    model,
+				Provider: info.Provider,
+				Model:    info.Model,
+				Endpoint: backend.Endpoint(),
+				FixHint:  fixHint,
 				Warnings: warnings,
 			}
-			switch c := llmClient.(type) {
-			case *claudecliclient.Client:
-				if offline {
-					if err := c.CheckInstalled(); err != nil {
-						return doctor.LLMStatus{}, err
-					}
-					status.OfflineDetail = "CLI found (offline)"
-					return status, nil
-				}
-			case *openaiclient.Client:
-				if baseURL := c.BaseURL(); clients.IsCustomOpenAIBaseURL(baseURL) {
-					status.Endpoint = clients.FormatEndpointForDisplay(baseURL)
-					if offline && strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY")) == "" {
-						status.OfflineDetail = "custom endpoint configured (offline)"
-					}
-				}
-			}
 			if offline {
+				detail, err := backend.CheckOffline()
+				if err != nil {
+					return doctor.LLMStatus{FixHint: fixHint}, err
+				}
+				status.OfflineDetail = detail
 				return status, nil
 			}
-			if err := llmClient.HealthCheck(ctx); err != nil {
-				return doctor.LLMStatus{}, err
+			if err := backend.HealthCheck(ctx); err != nil {
+				return doctor.LLMStatus{FixHint: fixHint}, err
 			}
 			return status, nil
 		},

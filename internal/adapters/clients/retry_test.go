@@ -173,7 +173,7 @@ func TestRetryingChatClient_RetriesTransientNetworkAndOpaqueErrors(t *testing.T)
 		{name: "econnreset", err: syscall.ECONNRESET},
 		{name: "econnrefused", err: syscall.ECONNREFUSED},
 		{name: "opaque connection reset", err: errors.New("read tcp: connection reset by peer")},
-		{name: "opaque 529", err: errors.New("upstream returned status 529")},
+		{name: "opaque temporary failure", err: errors.New("temporary failure in upstream")},
 		{name: "opaque overloaded", err: errors.New("server overloaded")},
 		{name: "opaque too many requests", err: errors.New("too many requests")},
 	}

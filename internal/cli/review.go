@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -137,6 +138,10 @@ func (r *terminalReviewer) review(ctx context.Context, req handlers.ReviewReques
 		}
 		switch strings.ToLower(answer) {
 		case "a", "approve":
+			if hasUnassignedCategory(cats) {
+				r.printf("Cannot approve with unassigned items; use [e]dit to assign categories, or [s]kip/[q]uit.\n")
+				continue
+			}
 			anySaved := false
 			for _, s := range saveByIndex {
 				if s {
@@ -201,32 +206,96 @@ func (r *terminalReviewer) render(req handlers.ReviewRequest, res *splitter.Spli
 	if req.Transaction != nil {
 		txAmount = req.Transaction.Amount
 	}
-	renderSplits(r.out, r.st, proposalSplits(res, txAmount), true)
+	renderSplits(r.out, r.st, proposalSplits(res, txAmount), true, req.ReviewThreshold)
+}
+
+func hasUnassignedCategory(cats []categorizer.ItemCategorization) bool {
+	for _, c := range cats {
+		if strings.TrimSpace(c.CategoryID) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 // proposalSplits converts a split result into the shared SplitReport shape.
 func proposalSplits(res *splitter.SplitResult, txAmount float64) []sync.SplitReport {
 	order := []string{}
 	byCat := map[string]*sync.SplitReport{}
+	subtotalByCat := map[string]float64{}
+	totalAbsSub := 0.0
 	for i, cat := range res.Categorizations {
 		if i >= len(res.Items) {
 			break
 		}
-		sr, ok := byCat[cat.CategoryID]
+		catID := strings.TrimSpace(cat.CategoryID)
+		sr, ok := byCat[catID]
 		if !ok {
-			sr = &sync.SplitReport{CategoryID: cat.CategoryID, CategoryName: cat.CategoryName}
-			byCat[cat.CategoryID] = sr
-			order = append(order, cat.CategoryID)
+			catName := cat.CategoryName
+			if catID == "" {
+				catName = "(unassigned)"
+			}
+			sr = &sync.SplitReport{CategoryID: catID, CategoryName: catName}
+			byCat[catID] = sr
+			order = append(order, catID)
 		}
 		item := res.Items[i]
+		absPrice := math.Abs(item.Price)
+		subtotalByCat[catID] += absPrice
+		totalAbsSub += absPrice
 		sr.Items = append(sr.Items, sync.ItemReport{
-			Name: item.Name, Price: item.Price, Quantity: item.Quantity,
-			Source: cat.Source, Confidence: cat.Confidence,
+			Name:        item.Name,
+			Price:       item.Price,
+			Quantity:    item.Quantity,
+			Source:      cat.Source,
+			CacheSource: cat.CacheSource,
+			Confidence:  cat.Confidence,
+			NeedsReview: cat.NeedsReview,
 		})
 	}
 	if len(res.Splits) == 0 {
-		if sr, ok := byCat[res.CategoryID]; ok {
-			sr.Amount = txAmount
+		if len(byCat) == 1 {
+			if sr, ok := byCat[strings.TrimSpace(res.CategoryID)]; ok {
+				sr.Amount = txAmount
+			} else if len(order) == 1 {
+				byCat[order[0]].Amount = txAmount
+			}
+		} else if len(byCat) > 1 && txAmount != 0 {
+			sign := 1.0
+			if txAmount < 0 {
+				sign = -1.0
+			}
+			totalCents := int64(math.Round(math.Abs(txAmount) * 100))
+			type allocShare struct {
+				idx  int
+				frac float64
+			}
+			allocCents := make([]int64, len(order))
+			remainders := make([]allocShare, len(order))
+			var allocated int64
+			for idx, id := range order {
+				share := 1.0 / float64(len(order))
+				if totalAbsSub > 0 {
+					share = subtotalByCat[id] / totalAbsSub
+				}
+				exact := share * float64(totalCents)
+				fl := int64(math.Floor(exact))
+				allocCents[idx] = fl
+				allocated += fl
+				remainders[idx] = allocShare{idx: idx, frac: exact - float64(fl)}
+			}
+			rem := totalCents - allocated
+			if rem > 0 {
+				sort.SliceStable(remainders, func(i, j int) bool {
+					return remainders[i].frac > remainders[j].frac
+				})
+				for i := int64(0); i < rem && i < int64(len(remainders)); i++ {
+					allocCents[remainders[i].idx]++
+				}
+			}
+			for idx, id := range order {
+				byCat[id].Amount = float64(allocCents[idx]) / 100.0 * sign
+			}
 		}
 	}
 	for _, s := range res.Splits {
@@ -251,7 +320,11 @@ func (r *terminalReviewer) edit(req handlers.ReviewRequest, cats []categorizer.I
 		if i >= len(items) {
 			break
 		}
-		r.printf("  %2d. %s $%.2f  -> %s\n", i+1, items[i].Name, items[i].Price, c.CategoryName)
+		catName := c.CategoryName
+		if strings.TrimSpace(c.CategoryID) == "" || strings.TrimSpace(catName) == "" {
+			catName = "(unassigned)"
+		}
+		r.printf("  %2d. %s $%.2f  -> %s\n", i+1, items[i].Name, items[i].Price, catName)
 	}
 	r.printf("Items to recategorize (e.g. 1,3-5; blank cancels) > ")
 	line, ok, readErr := r.readLine()
@@ -291,6 +364,8 @@ func (r *terminalReviewer) edit(req handlers.ReviewRequest, cats []categorizer.I
 		updated[idx].CategoryName = cat.Name
 		updated[idx].Confidence = 1.0
 		updated[idx].Source = categorizer.SourceUser
+		updated[idx].NeedsReview = false
+		updated[idx].CacheSource = ""
 	}
 
 	conflicts := r.ruleConflicts(picked, items, req.Order.GetProviderName())

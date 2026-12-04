@@ -49,7 +49,20 @@ func (e *APIError) IsRetryable() bool {
 	if e == nil {
 		return false
 	}
+	if e.StatusCode == http.StatusTooManyRequests && isTerminal429(e.Type, e.Code) {
+		return false
+	}
 	return IsRetryableStatus(e.StatusCode)
+}
+
+func isTerminal429(errType, errCode string) bool {
+	for _, raw := range []string{errType, errCode} {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "insufficient_quota", "credit_balance_exhausted", "daily_limit_exceeded":
+			return true
+		}
+	}
+	return false
 }
 
 // IsRetryableStatus reports whether an HTTP status code from an LLM API is transient.

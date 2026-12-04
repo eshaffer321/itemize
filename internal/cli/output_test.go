@@ -123,7 +123,7 @@ func TestFprintBannerFetchAndSummaryAvoidsDuplicateOrderErrors(t *testing.T) {
 	FprintSyncSummary(&buf, res, nil, true, true)
 	summary := buf.String()
 	assert.Contains(t, summary, "Summary: Processed=2 Skipped=2 Pending=1 Errors=2")
-	assert.Contains(t, summary, "Categorization: 5 llm · 3 cache · 1 rule (1 low-confidence <0.75)")
+	assert.Contains(t, summary, "Categorization: 5 llm · 3 cache · 1 rule (1 for review / <0.75)")
 	assert.Contains(t, summary, "return ledger unavailable")
 	assert.NotContains(t, summary, "order 1: no match")
 }
@@ -299,4 +299,52 @@ func TestStaleUnmatchedCalloutInSingleAndCombinedSummaries(t *testing.T) {
 	assert.Contains(t, multiOut, "Amazon (wife)")
 	assert.Contains(t, multiOut, "itemize walmart -days 22")
 	assert.NotContains(t, multiOut, "114-FRESH")
+}
+
+func TestRenderAndSummary_UnassignedNeedsReviewAndCustomThreshold(t *testing.T) {
+	report := sync.OrderReport{
+		OrderID:                 "ORD-DEC",
+		OrderDate:               time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
+		OrderTotal:              40.00,
+		Outcome:                 sync.OutcomeProcessed,
+		TransactionAmount:       -40.00,
+		MatchedTransactionCount: 1,
+		ReviewThreshold:         0.46,
+		Splits: []sync.SplitReport{
+			{
+				CategoryName: "Groceries",
+				Amount:       -40.00,
+				Items: []sync.ItemReport{
+					{Name: "Confident Mid", Price: 10.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.60},
+					{Name: "Explicit Abstain", Price: 10.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.60, NeedsReview: true},
+					{Name: "Cached Abstain", Price: 10.00, Quantity: 1, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.60, NeedsReview: true},
+					{Name: "No Backend Match", Price: 10.00, Quantity: 1, Source: categorizer.SourceNone, NeedsReview: true},
+				},
+			},
+		},
+	}
+
+	var buf bytes.Buffer
+	RenderOrderReport(&buf, report, true, false)
+	out := buf.String()
+	assert.Contains(t, out, "(4 items: 2 llm, 1 cache, 1 unassigned)")
+	assert.Contains(t, out, "- Confident Mid $10.00 [llm]")
+	assert.Contains(t, out, "- Explicit Abstain $10.00 [llm, ?0.60]")
+	assert.Contains(t, out, "- Cached Abstain $10.00 [cache:llm, ?0.60]")
+	assert.Contains(t, out, "- No Backend Match $10.00 [unassigned]")
+
+	// Verify yellow color wrapping when color styler is enabled.
+	yellowSt := outputStyler{color: true}
+	assert.Contains(t, formatItemLine(sync.ItemReport{Name: "Abstain", Price: 10, Source: categorizer.SourceLLM, Confidence: 0.60, NeedsReview: true}, yellowSt, 0.46), ansiYellow)
+	assert.Contains(t, formatItemLine(sync.ItemReport{Name: "Unassigned", Price: 10, Source: categorizer.SourceNone}, yellowSt, 0.46), ansiYellow)
+	assert.NotContains(t, formatItemLine(sync.ItemReport{Name: "Confident", Price: 10, Source: categorizer.SourceLLM, Confidence: 0.60}, yellowSt, 0.46), ansiYellow)
+
+	// Summary renders Unassigned even when LLM/Cache/Rules/User are all zero, and uses Result.ReviewThreshold.
+	buf.Reset()
+	FprintSyncSummary(&buf, &sync.Result{
+		ProcessedCount:  1,
+		ReviewThreshold: 0.46,
+		Sources:         sync.SourceCounts{Unassigned: 2, LowConfidence: 1},
+	}, nil, true, true)
+	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 2 unassigned (1 for review / <0.46)")
 }

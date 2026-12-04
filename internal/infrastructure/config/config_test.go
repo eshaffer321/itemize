@@ -486,3 +486,109 @@ func TestCategorizerConfig_MaxFewShotExamplesYAML(t *testing.T) {
 		assert.Equal(t, 8, *cfg.Categorizer.MaxFewShotExamples)
 	})
 }
+
+func TestCategorizerBackendConfig_YAMLAndEnvOverrides(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+
+	t.Run("valid YAML fields and env overrides", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "valid.yaml")
+		content := `
+openai:
+  decisions_model: "gpt-6-luna"
+categorizer:
+  provider: "openai-decisions"
+  review_threshold: 0.46
+  explicit_review: true
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+
+		t.Setenv("OPENAI_DECISIONS_MODEL", "")
+		t.Setenv("CATEGORIZER_REVIEW_THRESHOLD", "")
+		t.Setenv("CATEGORIZER_EXPLICIT_REVIEW", "")
+
+		cfg, err := Load(p)
+		require.NoError(t, err)
+		assert.Equal(t, "gpt-6-luna", cfg.OpenAI.DecisionsModel)
+		require.NotNil(t, cfg.Categorizer.ReviewThreshold)
+		assert.InDelta(t, 0.46, *cfg.Categorizer.ReviewThreshold, 1e-9)
+		require.NotNil(t, cfg.Categorizer.ExplicitReview)
+		assert.True(t, *cfg.Categorizer.ExplicitReview)
+
+		t.Setenv("OPENAI_DECISIONS_MODEL", "gpt-custom-decisions")
+		t.Setenv("CATEGORIZER_REVIEW_THRESHOLD", "0.7")
+		t.Setenv("CATEGORIZER_EXPLICIT_REVIEW", "false")
+		overridden := LoadOrEnv_WithPath(p)
+		assert.Empty(t, overridden.LoadWarning)
+		assert.Equal(t, "gpt-custom-decisions", overridden.OpenAI.DecisionsModel)
+		require.NotNil(t, overridden.Categorizer.ReviewThreshold)
+		assert.InDelta(t, 0.7, *overridden.Categorizer.ReviewThreshold, 1e-9)
+		require.NotNil(t, overridden.Categorizer.ExplicitReview)
+		assert.False(t, *overridden.Categorizer.ExplicitReview)
+
+		fromEnv := LoadFromEnv()
+		assert.Empty(t, fromEnv.LoadWarning)
+		assert.Equal(t, "gpt-custom-decisions", fromEnv.OpenAI.DecisionsModel)
+		require.NotNil(t, fromEnv.Categorizer.ReviewThreshold)
+		assert.InDelta(t, 0.7, *fromEnv.Categorizer.ReviewThreshold, 1e-9)
+		require.NotNil(t, fromEnv.Categorizer.ExplicitReview)
+		assert.False(t, *fromEnv.Categorizer.ExplicitReview)
+	})
+
+	t.Run("YAML rejects out-of-range review_threshold", func(t *testing.T) {
+		for _, raw := range []string{"0", "-0.2", "1.01", ".nan", ".inf"} {
+			p := filepath.Join(tmpDir, "bad_"+raw+".yaml")
+			require.NoError(t, os.WriteFile(p, []byte("categorizer:\n  review_threshold: "+raw+"\n"), 0600))
+			_, err := Load(p)
+			require.Error(t, err, "threshold %s must fail YAML validation", raw)
+		}
+	})
+
+	t.Run("invalid env values append LoadWarning without clobbering prior warning", func(t *testing.T) {
+		brokenPath := filepath.Join(tmpDir, "broken.yaml")
+		require.NoError(t, os.WriteFile(brokenPath, []byte("categorizer: [unclosed\n"), 0600))
+
+		t.Setenv("CATEGORIZER_REVIEW_THRESHOLD", "1.5")
+		t.Setenv("CATEGORIZER_EXPLICIT_REVIEW", "maybe")
+
+		cfg := LoadOrEnv_WithPath(brokenPath)
+		assert.Nil(t, cfg.Categorizer.ReviewThreshold)
+		assert.Nil(t, cfg.Categorizer.ExplicitReview)
+		assert.Contains(t, cfg.LoadWarning, "failed to parse")
+		assert.Contains(t, cfg.LoadWarning, "CATEGORIZER_REVIEW_THRESHOLD")
+		assert.Contains(t, cfg.LoadWarning, "CATEGORIZER_EXPLICIT_REVIEW")
+
+		t.Setenv("CATEGORIZER_REVIEW_THRESHOLD", "NaN")
+		envOnly := LoadFromEnv()
+		assert.Nil(t, envOnly.Categorizer.ReviewThreshold)
+		assert.Contains(t, envOnly.LoadWarning, "CATEGORIZER_REVIEW_THRESHOLD")
+	})
+
+	t.Run("valid env review_threshold overrides invalid YAML threshold and preserves other YAML settings", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "bad_thresh.yaml")
+		content := `
+storage:
+  database_path: "keep-me.db"
+categorizer:
+  review_threshold: 0
+  prompt_hints:
+    - "Keep this hint"
+`
+		require.NoError(t, os.WriteFile(p, []byte(content), 0600))
+
+		t.Setenv("CATEGORIZER_REVIEW_THRESHOLD", "0.8")
+		cfg := LoadOrEnv_WithPath(p)
+		assert.Empty(t, cfg.LoadWarning)
+		assert.Equal(t, "keep-me.db", cfg.Storage.DatabasePath)
+		assert.Equal(t, []string{"Keep this hint"}, cfg.Categorizer.PromptHints)
+		require.NotNil(t, cfg.Categorizer.ReviewThreshold)
+		assert.InDelta(t, 0.8, *cfg.Categorizer.ReviewThreshold, 1e-9)
+
+		// Without env override, invalid YAML threshold is cleared and recorded in LoadWarning while preserving YAML settings.
+		t.Setenv("CATEGORIZER_REVIEW_THRESHOLD", "")
+		withoutEnv := LoadOrEnv_WithPath(p)
+		assert.Nil(t, withoutEnv.Categorizer.ReviewThreshold)
+		assert.Equal(t, "keep-me.db", withoutEnv.Storage.DatabasePath)
+		assert.Contains(t, withoutEnv.LoadWarning, "review_threshold")
+	})
+}

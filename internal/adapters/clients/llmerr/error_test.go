@@ -78,6 +78,26 @@ func TestIsRetryableStatus_AndAPIErrorIsRetryable(t *testing.T) {
 
 	var nilErr *APIError
 	assert.False(t, nilErr.IsRetryable())
+
+	t.Run("terminal 429 quota/billing/daily-limit codes are not retryable", func(t *testing.T) {
+		terminal := []*APIError{
+			{Provider: "OpenAI", StatusCode: http.StatusTooManyRequests, Code: "insufficient_quota", Type: "insufficient_quota"},
+			{Provider: "anthropic", StatusCode: http.StatusTooManyRequests, Type: "credit_balance_exhausted"},
+			{Provider: "clef", StatusCode: http.StatusTooManyRequests, Code: "daily_limit_exceeded"},
+			{Provider: "OpenAI", StatusCode: http.StatusTooManyRequests, Code: "INSUFFICIENT_QUOTA"},
+		}
+		for _, err := range terminal {
+			assert.False(t, err.IsRetryable(), "terminal 429 (%s / %s) must not be retryable", err.Type, err.Code)
+		}
+
+		transientRateLimit := &APIError{
+			Provider:   "OpenAI",
+			StatusCode: http.StatusTooManyRequests,
+			Type:       "requests",
+			Code:       "rate_limit_exceeded",
+		}
+		assert.True(t, transientRateLimit.IsRetryable())
+	})
 }
 
 func TestParseRetryAfter(t *testing.T) {

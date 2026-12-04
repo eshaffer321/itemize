@@ -11,7 +11,10 @@ import (
 // configureReview wires (or clears) the interactive reviewer on every handler.
 // Handlers are reused across runs, so it is always called, never conditional.
 func (o *Orchestrator) configureReview(opts Options) {
-	policy := handlers.ReviewPolicy{OnlyLowConfidence: opts.ReviewLow}
+	policy := handlers.ReviewPolicy{
+		OnlyLowConfidence: opts.ReviewLow,
+		ReviewThreshold:   o.reviewThreshold(),
+	}
 	if o.simpleHandler != nil {
 		o.simpleHandler.SetReviewer(opts.Reviewer, policy)
 	}

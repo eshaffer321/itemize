@@ -68,15 +68,17 @@ type OrderTransaction struct {
 
 // OrderItem represents an item in the order
 type OrderItem struct {
-	Name       string  `json:"name"`
-	Quantity   float64 `json:"quantity"`
-	UnitPrice  float64 `json:"unit_price"`
-	TotalPrice float64 `json:"total_price"`
-	Category   string  `json:"category,omitempty"`
-	CategoryID string  `json:"category_id,omitempty"`
-	Source     string  `json:"source,omitempty"`
-	Confidence float64 `json:"confidence,omitempty"`
-	Unmapped   bool    `json:"unmapped,omitempty"`
+	Name        string  `json:"name"`
+	Quantity    float64 `json:"quantity"`
+	UnitPrice   float64 `json:"unit_price"`
+	TotalPrice  float64 `json:"total_price"`
+	Category    string  `json:"category,omitempty"`
+	CategoryID  string  `json:"category_id,omitempty"`
+	Source      string  `json:"source,omitempty"`
+	Confidence  float64 `json:"confidence,omitempty"`
+	Unmapped    bool    `json:"unmapped,omitempty"`
+	NeedsReview bool    `json:"needs_review,omitempty"`
+	CacheSource string  `json:"cache_source,omitempty"`
 }
 
 // SplitDetail represents how the transaction was split

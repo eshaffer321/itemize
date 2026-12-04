@@ -1497,4 +1497,23 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 		tgtNamed := buildSyncTelemetryMeta(cfg, "sync", "target", "wife", SyncFlags{})
 		assert.False(t, tgtNamed.HasOwner)
 	})
+
+	t.Run("selects claude-cli and falls back to unknown on invalid provider", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_APIKEY", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("CATEGORIZER_PROVIDER", "")
+
+		cliMeta := buildSyncTelemetryMeta(&config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
+		}, "single", "walmart", "", SyncFlags{})
+		assert.Equal(t, "claude-cli", cliMeta.LLMProvider)
+
+		unknownMeta := buildSyncTelemetryMeta(&config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "bogus"},
+		}, "single", "walmart", "", SyncFlags{})
+		assert.Equal(t, "unknown", unknownMeta.LLMProvider)
+	})
 }

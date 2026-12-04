@@ -315,3 +315,122 @@ func TestSearchCategories_DuplicateExactNamesAndListAll(t *testing.T) {
 	assert.Contains(t, out, "25. Cat-Y")
 	assert.Equal(t, "cy", dec.Categorizations[0].CategoryID)
 }
+
+func TestTerminalReviewer_UnassignedBlockedUntilEditedAndPreviewSplitsProportional(t *testing.T) {
+	t.Run("proposalSplits labels empty CategoryID as (unassigned) and computes proportional totals when Splits is nil", func(t *testing.T) {
+		order := &revOrder{items: []providers.OrderItem{
+			&revItem{name: "Milk", price: 25},
+			&revItem{name: "Mystery", price: 75},
+		}}
+		cats := []categorizer.ItemCategorization{
+			{ItemName: "Milk", CategoryID: "groc", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceRule},
+			{ItemName: "Mystery", CategoryID: "", CategoryName: "", Confidence: 0.0, Source: categorizer.SourceNone, NeedsReview: true},
+		}
+		res := &splitter.SplitResult{
+			Splits:          nil, // Mixed mapped + unassigned does not emit Monarch splits
+			CategoryID:      "",
+			CategoryName:    "",
+			Items:           []categorizer.Item{{Name: "Milk", Price: 25, Quantity: 1}, {Name: "Mystery", Price: 75, Quantity: 1}},
+			Categorizations: cats,
+		}
+		_ = order
+		got := proposalSplits(res, -100)
+		require.Len(t, got, 2)
+		assert.Equal(t, "Groceries", got[0].CategoryName)
+		assert.InDelta(t, -25.0, got[0].Amount, 0.01)
+		assert.Equal(t, "(unassigned)", got[1].CategoryName)
+		assert.InDelta(t, -75.0, got[1].Amount, 0.01)
+	})
+
+	t.Run("approve is blocked while any item is unassigned and succeeds after edit", func(t *testing.T) {
+		order := &revOrder{items: []providers.OrderItem{
+			&revItem{name: "Milk", price: 20},
+			&revItem{name: "Mystery", price: 80},
+		}}
+		tx := &monarch.Transaction{ID: "t", Amount: -100}
+		items := []categorizer.Item{
+			{Name: "Milk", Price: 20, Quantity: 1},
+			{Name: "Mystery", Price: 80, Quantity: 1},
+		}
+		cats := []categorizer.ItemCategorization{
+			{ItemName: "Milk", CategoryID: "groc", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceRule},
+			{ItemName: "Mystery", CategoryID: "", CategoryName: "", Confidence: 0.0, Source: categorizer.SourceNone, NeedsReview: true},
+		}
+		res := &splitter.SplitResult{Items: items, Categorizations: cats}
+		req := handlers.ReviewRequest{Order: order, Transaction: tx, Result: res, Categories: revCats, Kind: handlers.ReviewKindOrder, TransactionCount: 1}
+
+		// Try approve first -> blocked; then edit item 2 -> pets -> save -> approve.
+		var out bytes.Buffer
+		review := NewTerminalReviewer(strings.NewReader("a\ne\n2\npets\ny\na\n"), &out, nil)
+		dec, err := review(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, handlers.ReviewApprove, dec.Action)
+		assert.Contains(t, out.String(), "Cannot approve with unassigned items")
+		assert.Contains(t, out.String(), "-> (unassigned)")
+		require.Len(t, dec.Categorizations, 2)
+		assert.Equal(t, "pets", dec.Categorizations[1].CategoryID)
+		assert.False(t, dec.Categorizations[1].NeedsReview)
+		assert.Empty(t, dec.Categorizations[1].CacheSource)
+	})
+
+	t.Run("proposalSplits preserves CacheSource and NeedsReview and balances rounding remainder on largest group", func(t *testing.T) {
+		res := &splitter.SplitResult{
+			Items: []categorizer.Item{
+				{Name: "A", Price: 10, Quantity: 1},
+				{Name: "B", Price: 20, Quantity: 1},
+				{Name: "C", Price: 10, Quantity: 1},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "A", CategoryID: "groc", CategoryName: "Groceries", Confidence: 0.52, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, NeedsReview: true},
+				{ItemName: "B", CategoryID: "pets", CategoryName: "Pets", Confidence: 1.0, Source: categorizer.SourceRule},
+				{ItemName: "C", CategoryID: "", CategoryName: "", Confidence: 0.0, Source: categorizer.SourceNone, NeedsReview: true},
+			},
+		}
+		// 10/40 * -10 = -2.50, 20/40 * -10 = -5.00, 10/40 * -10 = -2.50; test odd total -10.01:
+		// 10/40 * 10.01 = 2.5025 -> -2.50, 20/40 * 10.01 = 5.005 -> -5.01, 10/40 * 10.01 = 2.5025 -> -2.50; sum = -10.01
+		// Use -10.02: 2.505 -> -2.51, 5.01, 2.505 -> -2.51 => -10.03 -> diff +0.01 balanced onto largest (-5.01 -> -5.00).
+		got := proposalSplits(res, -10.02)
+		require.Len(t, got, 3)
+		assert.Equal(t, categorizer.SourceLLM, got[0].Items[0].CacheSource)
+		assert.True(t, got[0].Items[0].NeedsReview)
+		assert.Equal(t, "(unassigned)", got[2].CategoryName)
+		assert.True(t, got[2].Items[0].NeedsReview)
+		total := got[0].Amount + got[1].Amount + got[2].Amount
+		assert.InDelta(t, -10.02, total, 0.0001)
+	})
+
+	t.Run("render passes ReviewThreshold into renderSplits", func(t *testing.T) {
+		_, out := runReview(t, "s\n", nil, func(r *handlers.ReviewRequest) {
+			r.ReviewThreshold = 0.46
+			r.Result.Categorizations[1].Confidence = 0.60
+			r.Result.Categorizations[2].Confidence = 0.60
+		})
+		// At threshold 0.46, 0.60 is NOT flagged with ?0.60
+		assert.NotContains(t, out, "?0.60")
+	})
+
+	t.Run("proposalSplits distributes small cent remainders without reversing sign", func(t *testing.T) {
+		res := &splitter.SplitResult{
+			Items: []categorizer.Item{
+				{Name: "A", Price: 1.00},
+				{Name: "B", Price: 1.00},
+				{Name: "C", Price: 1.00},
+				{Name: "D", Price: 1.00},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "A", CategoryID: "c1", CategoryName: "Cat 1", Source: categorizer.SourceLLM},
+				{ItemName: "B", CategoryID: "c2", CategoryName: "Cat 2", Source: categorizer.SourceLLM},
+				{ItemName: "C", CategoryID: "c3", CategoryName: "Cat 3", Source: categorizer.SourceLLM},
+				{ItemName: "D", CategoryID: "c4", CategoryName: "Cat 4", Source: categorizer.SourceLLM},
+			},
+		}
+		splits := proposalSplits(res, -0.02)
+		require.Len(t, splits, 4)
+		var total float64
+		for _, sp := range splits {
+			assert.LessOrEqual(t, sp.Amount, 0.0, "allocation %s must not reverse sign to positive", sp.CategoryID)
+			total += sp.Amount
+		}
+		assert.InDelta(t, -0.02, total, 1e-9)
+	})
+}

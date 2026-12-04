@@ -651,8 +651,10 @@ func buildSyncTelemetryMeta(cfg *config.Config, invocation, provider, account st
 	hasSyncTag := false
 	hasOwner := false
 	if cfg != nil {
-		if p, _, _, _, err := clients.SelectLLM(cfg); err == nil && p != "" {
-			llmProvider = p
+		if backend, _, _, err := clients.SelectBackend(cfg, nil); err == nil && backend != nil {
+			if p := backend.Info().Provider; p != "" {
+				llmProvider = p
+			}
 		}
 		cacheEnabled = cfg.Categorizer.IsCacheEnabled() && !flags.NoCache
 		hasRules = len(cfg.Categorizer.Rules) > 0

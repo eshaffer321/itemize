@@ -250,4 +250,39 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		assert.False(t, onlineReport.HasFailures())
 		assert.Equal(t, "claude-cli (haiku)", onlineReport.Checks[0].Detail)
 	})
+
+	t.Run("invalid OPENAI_BASE_URL and unknown provider surface FixHint through doctor", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_APIKEY", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("CATEGORIZER_PROVIDER", "")
+
+		var out bytes.Buffer
+		badURLReport, err := RunDoctorCommand(context.Background(), &config.Config{
+			OpenAI: config.OpenAIConfig{BaseURL: "localhost:11434/v1"},
+		}, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, badURLReport.HasFailures())
+		assert.Contains(t, badURLReport.Checks[0].Detail, "invalid OPENAI_BASE_URL")
+		assert.Contains(t, badURLReport.Checks[0].Fix, "valid http:// or https:// URL")
+
+		out.Reset()
+		unknownReport, err := RunDoctorCommand(context.Background(), &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "gemini"},
+		}, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, unknownReport.HasFailures())
+		assert.Contains(t, unknownReport.Checks[0].Detail, "unknown categorizer provider")
+		assert.Contains(t, unknownReport.Checks[0].Fix, "CATEGORIZER_PROVIDER")
+	})
 }

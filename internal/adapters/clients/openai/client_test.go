@@ -2,10 +2,12 @@ package openai
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -291,6 +293,41 @@ func TestNewClientWithBaseURL_CustomEndpointAndEmptyAPIKey(t *testing.T) {
 		assert.Empty(t, nextReq.Header.Get("Referer"))
 	})
 
+	t.Run("rejects HTTPS-to-HTTP downgrade redirect even without API key", func(t *testing.T) {
+		client := NewClientWithBaseURL("", "https://example.com/v1")
+		prevReq, err := http.NewRequest(http.MethodPost, "https://example.com/v1/decisions", nil)
+		require.NoError(t, err)
+		nextReq, err := http.NewRequest(http.MethodPost, "http://example.com/v1/decisions", nil)
+		require.NoError(t, err)
+
+		err = client.httpClient.CheckRedirect(nextReq, []*http.Request{prevReq})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "from https to non-https")
+	})
+
+	t.Run("rejects cross-origin redirects for credential-bearing requests and allows same-origin", func(t *testing.T) {
+		client := NewClientWithBaseURL("sk-secret", "https://proxy.example.com/v1")
+		prevReq, err := http.NewRequest(http.MethodPost, "https://proxy.example.com:443/v1/decisions", nil)
+		require.NoError(t, err)
+
+		sameOriginReq, err := http.NewRequest(http.MethodPost, "https://proxy.example.com/v2/decisions", nil)
+		require.NoError(t, err)
+		require.NoError(t, client.httpClient.CheckRedirect(sameOriginReq, []*http.Request{prevReq}))
+
+		crossOriginReq, err := http.NewRequest(http.MethodPost, "https://evil.example.com/v1/decisions", nil)
+		require.NoError(t, err)
+		err = client.httpClient.CheckRedirect(crossOriginReq, []*http.Request{prevReq})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+
+		keylessUserClient := NewClientWithBaseURL("", "https://user:pass@proxy.example.com/v1")
+		userPrevReq, err := http.NewRequest(http.MethodPost, "https://user:pass@proxy.example.com/v1/decisions", nil)
+		require.NoError(t, err)
+		err = keylessUserClient.httpClient.CheckRedirect(crossOriginReq, []*http.Request{userPrevReq})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+	})
+
 	t.Run("sanitizes query credentials from transport and redirect Location errors", func(t *testing.T) {
 		// Closed local server port forces a connection-refused url.Error.
 		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
@@ -315,5 +352,208 @@ func TestNewClientWithBaseURL_CustomEndpointAndEmptyAPIKey(t *testing.T) {
 		require.Error(t, err)
 		assert.NotContains(t, err.Error(), "leak-loc-secret")
 		assert.Contains(t, err.Error(), "invalid redirect Location header")
+	})
+}
+
+func TestIsReasoningModel(t *testing.T) {
+	cases := []struct {
+		model string
+		want  bool
+	}{
+		{model: "gpt-5", want: true},
+		{model: "gpt-5-mini", want: true},
+		{model: "gpt-5.1", want: true},
+		{model: "gpt-6-luna", want: true},
+		{model: "gpt-10", want: true},
+		{model: "  GPT-6-Luna  ", want: true},
+		{model: "gpt-4o-mini", want: false},
+		{model: "gpt-4.5", want: false},
+		{model: "gpt-3.5-turbo", want: false},
+		{model: "gpt-", want: false},
+		{model: "gpt-foo5", want: false},
+		{model: "my-gpt-5", want: false},
+		{model: "o3-mini", want: false},
+		{model: "claude-sonnet-5", want: false},
+		{model: "", want: false},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, isReasoningModel(tc.model), "model=%q", tc.model)
+	}
+}
+
+func TestCreateChatCompletion_ReasoningModelWireNormalization(t *testing.T) {
+	t.Run("GPT-5+ clears temperature and defaults reasoning_effort to low", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			wire      map[string]any
+			decodeErr error
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var decoded map[string]any
+			err := json.NewDecoder(r.Body).Decode(&decoded)
+			mu.Lock()
+			if err != nil {
+				decodeErr = err
+				mu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			wire = decoded
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+		defer srv.Close()
+
+		temp := 0.1
+		client := newTestClient(srv)
+		_, err := client.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:       "gpt-6-luna",
+			Temperature: &temp,
+			Messages:    []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		mu.Lock()
+		gotErr := decodeErr
+		gotWire := wire
+		mu.Unlock()
+		require.NoError(t, gotErr)
+		_, hasTemp := gotWire["temperature"]
+		assert.False(t, hasTemp, "temperature must be omitted for reasoning models")
+		assert.Equal(t, "low", gotWire["reasoning_effort"])
+	})
+
+	t.Run("GPT-5+ preserves caller reasoning_effort while clearing temperature", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			wire      map[string]any
+			decodeErr error
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var decoded map[string]any
+			err := json.NewDecoder(r.Body).Decode(&decoded)
+			mu.Lock()
+			if err != nil {
+				decodeErr = err
+				mu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			wire = decoded
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+		defer srv.Close()
+
+		temp := 0.7
+		effort := "medium"
+		client := newTestClient(srv)
+		_, err := client.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:           "gpt-5-mini",
+			Temperature:     &temp,
+			ReasoningEffort: &effort,
+			Messages:        []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		mu.Lock()
+		gotErr := decodeErr
+		gotWire := wire
+		mu.Unlock()
+		require.NoError(t, gotErr)
+		_, hasTemp := gotWire["temperature"]
+		assert.False(t, hasTemp)
+		assert.Equal(t, "medium", gotWire["reasoning_effort"])
+	})
+
+	t.Run("non-reasoning model preserves temperature and omits reasoning_effort", func(t *testing.T) {
+		var (
+			mu        sync.Mutex
+			wire      map[string]any
+			decodeErr error
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var decoded map[string]any
+			err := json.NewDecoder(r.Body).Decode(&decoded)
+			mu.Lock()
+			if err != nil {
+				decodeErr = err
+				mu.Unlock()
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			wire = decoded
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+		defer srv.Close()
+
+		temp := 0.1
+		client := newTestClient(srv)
+		_, err := client.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:       "gpt-4o-mini",
+			Temperature: &temp,
+			Messages:    []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		mu.Lock()
+		gotErr := decodeErr
+		gotWire := wire
+		mu.Unlock()
+		require.NoError(t, gotErr)
+		assert.InDelta(t, 0.1, gotWire["temperature"], 1e-6)
+		_, hasEffort := gotWire["reasoning_effort"]
+		assert.False(t, hasEffort)
+	})
+}
+
+func TestClient_EndpointAndCheckOffline(t *testing.T) {
+	t.Run("default endpoint with key", func(t *testing.T) {
+		c := NewClient("sk-test")
+		assert.True(t, c.IsDefaultEndpoint())
+		assert.Equal(t, "", c.Endpoint())
+
+		detail, err := c.CheckOffline()
+		require.NoError(t, err)
+		assert.Equal(t, "key configured (offline)", detail)
+	})
+
+	t.Run("default endpoint with trailing slash and empty key errors offline", func(t *testing.T) {
+		c := NewClientWithBaseURL("", "https://api.openai.com/v1/")
+		assert.True(t, c.IsDefaultEndpoint())
+		assert.Equal(t, "", c.Endpoint())
+
+		_, err := c.CheckOffline()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "OPENAI_API_KEY")
+	})
+
+	t.Run("custom endpoint scrubs userinfo, query, and fragment", func(t *testing.T) {
+		c := NewClientWithBaseURL("", "http://user:secret@localhost:11434/v1/?api_key=abc#frag")
+		assert.False(t, c.IsDefaultEndpoint())
+		assert.Equal(t, "http://localhost:11434/v1", c.Endpoint())
+
+		detail, err := c.CheckOffline()
+		require.NoError(t, err)
+		assert.Equal(t, "custom endpoint configured (offline)", detail)
+	})
+
+	t.Run("custom endpoint with key reports key configured", func(t *testing.T) {
+		c := NewClientWithBaseURL("sk-custom", "https://proxy.example.com/v1")
+		assert.False(t, c.IsDefaultEndpoint())
+		assert.Equal(t, "https://proxy.example.com/v1", c.Endpoint())
+
+		detail, err := c.CheckOffline()
+		require.NoError(t, err)
+		assert.Equal(t, "key configured (offline)", detail)
+	})
+
+	t.Run("nil client is safe", func(t *testing.T) {
+		var c *Client
+		assert.False(t, c.IsDefaultEndpoint())
+		assert.Equal(t, "", c.Endpoint())
+		_, err := c.CheckOffline()
+		require.Error(t, err)
 	})
 }

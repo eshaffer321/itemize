@@ -34,9 +34,10 @@ func TestRunMulti_PreflightSequentialAggregationAndContinueOnError(t *testing.T)
 			switch target.Provider {
 			case targets.ProviderCostco:
 				return &Result{
-					ProcessedCount: 3,
-					SkippedCount:   1,
-					Sources:        SourceCounts{LLM: 2, Cache: 10, Rules: 1},
+					ProcessedCount:  3,
+					SkippedCount:    1,
+					ReviewThreshold: 0.46,
+					Sources:         SourceCounts{LLM: 2, Cache: 10, Rules: 1, Unassigned: 1},
 				}, nil
 			case targets.ProviderTarget:
 				return nil, errors.New("login expired")
@@ -47,7 +48,8 @@ func TestRunMulti_PreflightSequentialAggregationAndContinueOnError(t *testing.T)
 					PendingCount:         1,
 					ErrorCount:           1,
 					RefundProcessedCount: 1,
-					Sources:              SourceCounts{LLM: 2, Cache: 37, Rules: 1, LowConfidence: 1},
+					ReviewThreshold:      0.46,
+					Sources:              SourceCounts{LLM: 2, Cache: 37, Rules: 1, Unassigned: 2, LowConfidence: 1},
 				}, nil
 			default:
 				return nil, errors.New("unexpected")
@@ -65,7 +67,8 @@ func TestRunMulti_PreflightSequentialAggregationAndContinueOnError(t *testing.T)
 	assert.Equal(t, 1, res.TotalRefundProcessed)
 	assert.Equal(t, 1, res.FailedTargets)
 	assert.True(t, res.HasTargetFailures())
-	assert.Equal(t, SourceCounts{LLM: 4, Cache: 47, Rules: 2, LowConfidence: 1}, res.Sources)
+	assert.Equal(t, SourceCounts{LLM: 4, Cache: 47, Rules: 2, Unassigned: 3, LowConfidence: 1}, res.Sources)
+	assert.Equal(t, 0.46, res.ReviewThreshold)
 	assert.Equal(t, "itemize target set-session -account default", res.Targets[1].FixHint)
 }
 

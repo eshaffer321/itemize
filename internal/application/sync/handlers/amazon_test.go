@@ -1412,3 +1412,43 @@ func TestAmazonHandler_ProcessRefund_MultiCategorySplitMetadata(t *testing.T) {
 	assert.Equal(t, []string{"tag-existing", "tag-itemized"}, mc.tagsByTxnID["ref-child-1"])
 	assert.Equal(t, []string{"tag-existing", "tag-itemized"}, mc.tagsByTxnID["ref-child-2"])
 }
+
+func TestAmazonHandler_UnassignedEmptyCategoryID_WritesNotesOnlyWithNeedsReview(t *testing.T) {
+	orderDate := time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC)
+	order := &mockAmazonOrder{
+		id:          "AMZ-UNASSIGNED",
+		date:        orderDate,
+		total:       30.00,
+		bankCharges: []float64{30.00},
+		items: []providers.OrderItem{
+			&mockItem{name: "Mystery Item", price: 30.00},
+		},
+	}
+	sp := &richTestSplitter{
+		splitResult: &splitter.SplitResult{
+			Splits:       nil,
+			CategoryID:   "",
+			CategoryName: "",
+			Notes:        "Unassigned:\n- Mystery Item $30.00",
+			Items:        []categorizer.Item{{Name: "Mystery Item", Price: 30.00, Quantity: 1}},
+			Categorizations: []categorizer.ItemCategorization{{
+				ItemName: "Mystery Item", CategoryID: "", Source: categorizer.SourceNone, NeedsReview: true,
+			}},
+		},
+	}
+	mc := &mockMonarch{}
+	handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), &mockConsolidator{}, sp, mc, nil)
+	txns := []*monarch.Transaction{{ID: "txn-amz-unassigned", Amount: -30.00, Date: toMonarchDate(orderDate)}}
+
+	res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	require.True(t, res.Processed)
+	assert.False(t, mc.updateSplitsCalled)
+	require.True(t, mc.updateCalled)
+	require.NotNil(t, mc.updatedParams)
+	assert.Nil(t, mc.updatedParams.CategoryID)
+	require.NotNil(t, mc.updatedParams.Notes)
+	assert.Contains(t, *mc.updatedParams.Notes, "Unassigned:")
+	require.NotNil(t, mc.updatedParams.NeedsReview)
+	assert.True(t, *mc.updatedParams.NeedsReview)
+}

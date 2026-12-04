@@ -50,10 +50,12 @@ go test ./internal/domain/categorizer/... -v   # single package
 Reads `config.yaml` or env vars:
 - `MONARCH_COOKIE` — required: a browser-copied Monarch session cookie (`sessionid=...; csrftoken=...`). The old `MONARCH_TOKEN` bearer token no longer works and is not read.
 - LLM categorizer — set **one** of:
-  - `OPENAI_API_KEY` (also `OPENAI_APIKEY`) with optional `OPENAI_MODEL` (default `gpt-6-luna`) and optional `OPENAI_BASE_URL` (for Ollama/LM Studio/OpenRouter; `OPENAI_API_KEY` is optional when a custom `OPENAI_BASE_URL` is set)
+  - `OPENAI_API_KEY` (also `OPENAI_APIKEY`) with optional `OPENAI_MODEL` (default `gpt-6-luna`), optional `OPENAI_DECISIONS_MODEL` (default `gpt-6-luna`, used when `CATEGORIZER_PROVIDER=openai-decisions`), and optional `OPENAI_BASE_URL` (for Ollama/LM Studio/OpenRouter; `OPENAI_API_KEY` is optional when a custom `OPENAI_BASE_URL` is set)
   - `ANTHROPIC_API_KEY` (also `CLAUDE_API_KEY`) with optional `ANTHROPIC_MODEL` (default `claude-haiku-4-5`)
   - `CATEGORIZER_PROVIDER=claude-cli` (zero API key; invokes local `claude` CLI with optional `CLAUDE_CLI_MODEL` and `CLAUDE_CLI_BINARY`)
-- `CATEGORIZER_PROVIDER` — `openai`, `anthropic`, or `claude-cli` to force a backend (auto-detected from API keys or custom `OPENAI_BASE_URL` otherwise)
+- `CATEGORIZER_PROVIDER` — `openai`, `openai-decisions`, `anthropic`, or `claude-cli` to force a backend (auto-detected from API keys or custom `OPENAI_BASE_URL` otherwise)
+- `CATEGORIZER_REVIEW_THRESHOLD` — optional `(0, 1]` confidence threshold override (`categorizer.review_threshold`; defaults: `0.46` for `openai-decisions` with explicit review, `0.70` without, `0.75` for chat backends)
+- `CATEGORIZER_EXPLICIT_REVIEW` — optional `true`/`false` override (`categorizer.explicit_review`) controlling explicit abstain/review choices on supporting backends
 - SQLite DB auto-created at `monarch_sync.db`
 
 ## Architecture
@@ -64,19 +66,17 @@ Layered, with the domain core kept dependency-free. Flow: **CLI → application 
 internal/
   application/sync/   orchestrator + per-provider handlers (walmart, costco, amazon, simple)
   domain/             pure logic: categorizer/ (pluggable LLM backend), matcher/ (fuzzy), splitter/ (splits + tax)
-  adapters/           providers/ (walmart, costco, amazon, target) and clients/ (Monarch, openai/, anthropic/, claudecli/)
+  adapters/           providers/ (walmart, costco, amazon, target) and clients/ (Monarch, backends.go, llmerr/, llmretry/, openai/, anthropic/, claudecli/)
   infrastructure/     config/, storage/ (SQLite + goose migrations), logging/ (slog)
   cli/                flag parsing + output
 ```
 
-The categorizer depends on a `ChatClient` interface; concrete LLM backends
-live under `internal/adapters/clients/{openai,anthropic,claudecli}`. Selection happens
-in `internal/adapters/clients/clients.go:newChatClient`.
+The categorizer depends on a narrow `categorizer.Backend` port (with `ChatBackend` wrapping `ChatClient` for chat-completions backends); concrete LLM backends live under `internal/adapters/clients/{openai,anthropic,claudecli}` (`DecisionsClient` uses `llmretry.Do` per HTTP chunk; chat/CLI clients wrap retries via `RetryingChatClient`). Backend selection and diagnostics live in `internal/adapters/clients/backends.go` (`SelectBackend` / `backendSpecs`).
 
 Key entry points:
 - Orchestrator — `internal/application/sync/orchestrator.go`
 - Matcher (amount ±$0.01, date ±5 days) — `internal/domain/matcher/matcher.go`
-- Categorizer (model set here today) — `internal/domain/categorizer/categorizer.go`
+- Categorizer (rules, cache, backend orchestration) — `internal/domain/categorizer/categorizer.go`
 - Splitter (tax is proportional: `category_subtotal/total_subtotal * total_tax`) — `internal/domain/splitter/splitter.go`
 - Storage / dedup — `internal/infrastructure/storage/sqlite.go`
 
