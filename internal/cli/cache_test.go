@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
+	"strings"
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
@@ -169,5 +172,217 @@ func TestRunCacheCommand_SuggestRules(t *testing.T) {
 		err := RunCacheCommand(repo, []string{"suggest-rules", "-min-hits", "1"}, errWriter)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "broken pipe")
+	})
+}
+
+func TestRunCacheCommand_ListConfidenceAndReviewStatus(t *testing.T) {
+	floatPtr := func(v float64) *float64 { return &v }
+
+	lineForItem := func(t *testing.T, output, itemName string) string {
+		t.Helper()
+		for _, line := range strings.Split(output, "\n") {
+			if strings.Contains(line, itemName) {
+				return line
+			}
+		}
+		t.Fatalf("item %q not found in output:\n%s", itemName, output)
+		return ""
+	}
+
+	t.Run("renders confidence and review distinction across sources and edge values", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		entries := []*storage.CategoryCacheEntry{
+			{
+				CacheKey:     "user milk",
+				ItemName:     "User Milk",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceUser,
+			},
+			{
+				CacheKey:     "learned food",
+				ItemName:     "Learned Food",
+				CategoryID:   "cat_pets",
+				CategoryName: "Pets",
+				Source:       storage.CacheSourceLearned,
+			},
+			{
+				CacheKey:     "high llm coffee",
+				ItemName:     "High LLM Coffee",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   floatPtr(0.92),
+				Model:        "gpt-6-luna",
+			},
+			{
+				CacheKey:     "low llm gadget",
+				ItemName:     "Low LLM Gadget",
+				CategoryID:   "cat_shop",
+				CategoryName: "Shopping",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   floatPtr(0.52),
+				Model:        "gpt-6-luna",
+			},
+			{
+				CacheKey:     "legacy llm item",
+				ItemName:     "Legacy LLM Item",
+				CategoryID:   "cat_shop",
+				CategoryName: "Shopping",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   nil,
+				Model:        "gpt-6-luna",
+			},
+			{
+				CacheKey:     "over one item",
+				ItemName:     "Over One Item",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   floatPtr(1.4),
+			},
+			{
+				CacheKey:     "negative item",
+				ItemName:     "Negative Item",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   floatPtr(-0.2),
+			},
+			{
+				CacheKey:     "nan item",
+				ItemName:     "NaN Item",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   floatPtr(math.NaN()),
+			},
+			{
+				CacheKey:     "inf item",
+				ItemName:     "Inf Item",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   floatPtr(math.Inf(1)),
+			},
+		}
+		for _, e := range entries {
+			require.NoError(t, repo.UpsertCachedCategory(e))
+		}
+
+		var out bytes.Buffer
+		require.NoError(t, RunCacheCommand(repo, []string{"list"}, &out))
+		rendered := out.String()
+
+		header := strings.Split(rendered, "\n")[0]
+		assert.Contains(t, header, "ITEM")
+		assert.Contains(t, header, "CATEGORY")
+		assert.Contains(t, header, "SOURCE")
+		assert.Contains(t, header, "CONFIDENCE")
+		assert.Contains(t, header, "HITS")
+		assert.Contains(t, header, "MODEL")
+		assert.Contains(t, header, "LAST USED")
+
+		userLine := lineForItem(t, rendered, "User Milk")
+		assert.Contains(t, userLine, "confirmed")
+		assert.NotContains(t, userLine, "[review]")
+
+		learnedLine := lineForItem(t, rendered, "Learned Food")
+		assert.Contains(t, learnedLine, "confirmed")
+		assert.NotContains(t, learnedLine, "[review]")
+
+		highLine := lineForItem(t, rendered, "High LLM Coffee")
+		assert.Contains(t, highLine, "0.92")
+		assert.NotContains(t, highLine, "[review]")
+
+		lowLine := lineForItem(t, rendered, "Low LLM Gadget")
+		assert.Contains(t, lowLine, "0.52 [review]")
+
+		legacyLine := lineForItem(t, rendered, "Legacy LLM Item")
+		assert.Contains(t, legacyLine, "unknown [review]")
+
+		overOneLine := lineForItem(t, rendered, "Over One Item")
+		assert.Contains(t, overOneLine, "1.00")
+		assert.NotContains(t, overOneLine, "[review]")
+
+		negLine := lineForItem(t, rendered, "Negative Item")
+		assert.Contains(t, negLine, "0.00 [review]")
+
+		nanLine := lineForItem(t, rendered, "NaN Item")
+		assert.Contains(t, nanLine, "unknown [review]")
+
+		infLine := lineForItem(t, rendered, "Inf Item")
+		assert.Contains(t, infLine, "unknown [review]")
+	})
+
+	t.Run("custom review threshold controls review badge", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "mid item",
+			ItemName:     "Mid Item",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+			Source:       storage.CacheSourceLLM,
+			Confidence:   floatPtr(0.60),
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "low item",
+			ItemName:     "Low Item",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+			Source:       storage.CacheSourceLLM,
+			Confidence:   floatPtr(0.35),
+		}))
+
+		var out bytes.Buffer
+		require.NoError(t, RunCacheCommandWithOptions(repo, CacheCommandOptions{ReviewThreshold: 0.46}, []string{"list"}, &out))
+		rendered := out.String()
+
+		midLine := lineForItem(t, rendered, "Mid Item")
+		assert.Contains(t, midLine, "0.60")
+		assert.NotContains(t, midLine, "[review]")
+
+		lowLine := lineForItem(t, rendered, "Low Item")
+		assert.Contains(t, lowLine, "0.35 [review]")
+	})
+}
+
+func TestResolveCacheReviewThreshold(t *testing.T) {
+	floatPtr := func(v float64) *float64 { return &v }
+
+	t.Run("nil config falls back to LowConfidenceThreshold", func(t *testing.T) {
+		assert.InDelta(t, categorizer.LowConfidenceThreshold, resolveCacheReviewThreshold(nil), 1e-9)
+	})
+
+	t.Run("explicit valid ReviewThreshold is used", func(t *testing.T) {
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				ReviewThreshold: floatPtr(0.46),
+			},
+		}
+		assert.InDelta(t, 0.46, resolveCacheReviewThreshold(cfg), 1e-9)
+	})
+
+	t.Run("invalid ReviewThreshold falls back without error", func(t *testing.T) {
+		for _, invalid := range []float64{0, -0.1, 1.5} {
+			cfg := &config.Config{
+				Categorizer: config.CategorizerConfig{
+					ReviewThreshold: floatPtr(invalid),
+				},
+			}
+			assert.InDelta(t, categorizer.LowConfidenceThreshold, resolveCacheReviewThreshold(cfg), 1e-9)
+		}
+	})
+
+	t.Run("openai-decisions backend default threshold is resolved when explicit threshold is unset", func(t *testing.T) {
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				Provider: "openai-decisions",
+			},
+			OpenAI: config.OpenAIConfig{
+				APIKey: "sk-test-key",
+			},
+		}
+		assert.InDelta(t, 0.46, resolveCacheReviewThreshold(cfg), 1e-9)
 	})
 }

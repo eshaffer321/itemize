@@ -74,6 +74,7 @@ Each bug fix entry should include:
 - `TestReview_Policy_CachedLowConfidenceLLMStillPrompts` (`internal/application/sync/handlers/review_test.go`)
 - `TestStorageCache_PreservesProvenanceAndConfidence` (`internal/adapters/clients/cache_test.go`)
 - `TestCategoryCache_ConfidencePersistenceAndLegacyNull` (`internal/infrastructure/storage/category_cache_test.go`)
+- `TestRunCacheCommand_ListConfidenceAndReviewStatus` and `TestResolveCacheReviewThreshold` (`internal/cli/cache_test.go`)
 
 **Root Cause:**
 - `item_category_cache` had no `confidence` column, `Cache.Get` returned only `(categoryID, bool)` without provenance/confidence, and `Categorizer` always wrote `Confidence: 1.0` on any cache hit.
@@ -82,6 +83,7 @@ Each bug fix entry should include:
 - Added `CacheSource` on `categorizer.ItemCategorization`, `CachedEntry`, `ProvenanceCache`, `StaleConfidenceHealer`, `IsLowConfidence`, and updated `HasLowConfidenceLLM` and `MemoryCache` in `internal/domain/categorizer/` so confirmed (`user`/`learned`) hits resolve at `1.0` while unconfirmed `llm` cache hits retain their recorded confidence (or `0` for legacy NULL rows).
 - Added SQLite migration `00015_add_cache_confidence.sql`, `CategoryCacheEntry.Confidence`, and `sql.NullFloat64` persistence across `internal/infrastructure/storage/` and `StorageCache` (`internal/adapters/clients/cache.go`).
 - Updated `hasLowConfidenceLLMItem` (`internal/application/sync/handlers/review.go`), `tallyReportSources` (`internal/application/sync/report.go`), and `formatItemLine` (`internal/cli/output.go`) to flag low-confidence unconfirmed `cache:llm` hits consistently with fresh `llm` guesses.
+- Updated `itemize cache list` (`internal/cli/cache.go` and `internal/cli/router.go`) to display a `CONFIDENCE` column (`confirmed` for `user`/`learned`, numeric score for `llm`, and `[review]` for low-confidence or legacy `unknown` `llm` entries).
 
 **Verification:**
 - New regression tests failed before the fix (`0.52` promoted to `1.0`, `-review-low` skipped repeat low-confidence item) and pass under `go test ./... -race` after the fix.
