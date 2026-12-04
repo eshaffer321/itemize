@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  profile: chill
+  path_filters:
+    - "!dist/**"
+    - "!coverage.*"
+  path_instructions:
+    - path: "internal/domain/**"
+      instructions: "Domain layer must stay pure: flag any HTTP, DB, file I/O, or wall-clock (time.Now) imports or calls."
+    - path: "internal/infrastructure/storage/**"
+      instructions: "Verify deduplication safety (processed_orders), goose SQLite migration safety, and user > learned > llm cache source precedence."
+    - path: "**/*_test.go"
+      instructions: "Focus on test isolation, race safety, and missing edge cases; ignore minor naming or style nits."
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "**/AGENTS.md"
+      - "**/CLAUDE.md"
