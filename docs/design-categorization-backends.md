@@ -12,7 +12,7 @@ Itemize currently couples its pure domain categorizer (`internal/domain/categori
 
 This design introduces a narrow, backend-agnostic domain contract (`categorizer.Backend`) and an adapter-layer operational spec table (`clients.BackendSpec`) so that:
 
-- **`internal/domain/categorizer`** owns only pure categorization orchestration: deterministic rules, cache lookup/provenance/stale healing, category validation, atomic cache writes, and review-flag evaluation. It knows nothing about HTTP, JSON schemas, prompts, OpenAI/Anthropic/Jev/Clef wire formats, or vendor model quirks.
+- **`internal/domain/categorizer`** owns only pure categorization orchestration: deterministic rules, cache lookup/provenance/stale healing, category validation, buffered cache writes (persisted after classification succeeds), and review-flag evaluation. It knows nothing about HTTP, JSON schemas, prompts, OpenAI/Anthropic/Jev/Clef wire formats, or vendor model quirks.
 - **Adding a new categorization provider** (OpenAI Decisions now; TypeSafe Jev, Cloudflare/Ollama Clef Flash, or a zero-LLM `rules-only` mode later) requires **one adapter package under `internal/adapters/clients/<provider>/` and one entry in the static ordered `backendSpecs` table in `internal/adapters/clients/backends.go`** — with zero edits to `domain/categorizer`, `doctor.go`, `cli/doctor.go`, `splitter`, or `sync` handlers.
 
 ---
@@ -97,7 +97,7 @@ type Backend interface {
    - Extracts the first non-empty `Item.Provider` from `req.Items` without introducing redundant `OrderContext` structs.
 3. **Export `ShortlistCategories(item Item, categories []Category, examples []Example, maxChoices int) (shortlisted []Category, truncated bool)`**:
    - Pure lexical + group-name + confirmed-example scoring for choice-capped backends (e.g., when a user has `>255` Monarch categories on OpenAI Decisions / Jev / Clef, or tight token budgets on small local models).
-   - Operates strictly on real Monarch categories and enforces a floor of `min(len(categories), 2)` choices when `maxChoices > 0`; callers pinning an explicit-review sentinel pass `maxChoices - 1` (still `>= 1` real category + `1` sentinel = `>= 2` total choices) and append the sentinel afterward so it can never be evicted.
+   - Operates strictly on real Monarch categories and enforces a floor of `min(len(categories), 2)` choices when `maxChoices > 0`; callers pinning an explicit-review sentinel pass `maxChoices - 1` (yielding `>= 1` real slot when `maxChoices >= 2`) and append the sentinel afterward so it can never be evicted. Strict two-choice backends cannot reserve a sentinel on top of that two-real-category floor and must handle a one-real-category plus sentinel budget separately.
 
 ### 2.3 `Categorizer` & `ChatBackend` (`categorizer.go` + `chat_backend.go`)
 

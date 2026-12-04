@@ -109,7 +109,7 @@ func TestCombinedSyncSummaryAndBanners_Output(t *testing.T) {
 	multiRes.ReviewThreshold = 0.46
 	multiRes.Sources = sync.SourceCounts{Unassigned: 3, LowConfidence: 1}
 	FprintCombinedSyncSummary(&buf, multiRes, nil, true)
-	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 3 unassigned (1 low-confidence <0.46)")
+	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 3 unassigned (1 for review / <0.46)")
 }
 
 func TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates(t *testing.T) {

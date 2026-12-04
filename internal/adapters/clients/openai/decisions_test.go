@@ -794,6 +794,7 @@ func TestParseDecisionsResponse_VariantsAndErrors(t *testing.T) {
 		dec := mapDecisionAnswer(ans,
 			map[string]categorizer.Category{"cat_groc": {ID: "cat_groc", Name: "Groceries"}},
 			map[string]categorizer.Category{"groceries": {ID: "cat_groc", Name: "Groceries"}},
+			false,
 		)
 		assert.Equal(t, 0.0, dec.Confidence)
 	})
@@ -807,5 +808,117 @@ func TestParseDecisionsResponse_VariantsAndErrors(t *testing.T) {
 		require.Error(t, err)
 		_, err = ParseDecisionsResponse([]byte(`not json`))
 		require.Error(t, err)
+	})
+}
+
+func TestDecisionsClient_RejectsUnofferedSentinelAndAmbiguousNames(t *testing.T) {
+	t.Run("rejects explicit review sentinel when not offered", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{
+				"model": "gpt-6-luna",
+				"answers": [{
+					"type": "choice",
+					"name": "item_1",
+					"choice": %q,
+					"probabilities": {"cat_groc": 0.91, "cat_home": 0.09}
+				}]
+			}`, ExplicitReviewSentinel)
+		}))
+		defer srv.Close()
+
+		c, err := NewDecisionsClient("sk-test", srv.URL, "gpt-6-luna", nil, discardDecisionsLogger())
+		require.NoError(t, err)
+
+		resp, err := c.Classify(context.Background(), categorizer.ClassifyRequest{
+			Items:               []categorizer.Item{{Name: "Milk", Price: 3.99}},
+			Categories:          []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}, {ID: "cat_home", Name: "Home"}},
+			AllowExplicitReview: false,
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Decisions, 1)
+		assert.Equal(t, "", resp.Decisions[0].CategoryID)
+		assert.Equal(t, 0.0, resp.Decisions[0].Confidence)
+		assert.True(t, resp.Decisions[0].NeedsReview)
+	})
+
+	t.Run("rejects ambiguous duplicate category name on full and shortlisted paths", func(t *testing.T) {
+		var mu sync.Mutex
+		var responseChoice string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			ch := responseChoice
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{
+				"model": "gpt-6-luna",
+				"answers": [{
+					"type": "choice",
+					"name": "item_1",
+					"choice": %q,
+					"confidence": 0.92
+				}]
+			}`, ch)
+		}))
+		defer srv.Close()
+
+		c, err := NewDecisionsClient("sk-test", srv.URL, "gpt-6-luna", nil, discardDecisionsLogger())
+		require.NoError(t, err)
+
+		dupCats := []categorizer.Category{
+			{ID: "cat_shop_personal", Name: "Shopping", GroupName: "Personal"},
+			{ID: "cat_shop_household", Name: "Shopping", GroupName: "Household"},
+			{ID: "cat_shop_other", Name: " shopping ", GroupName: "Other"},
+			{ID: "cat_groc", Name: "Groceries", GroupName: "Food"},
+		}
+
+		// Duplicate name must fail closed on the static choice path.
+		mu.Lock()
+		responseChoice = "Shopping"
+		mu.Unlock()
+		resp, err := c.Classify(context.Background(), categorizer.ClassifyRequest{
+			Items:               []categorizer.Item{{Name: "Shopping Tote", Price: 12.0}},
+			Categories:          dupCats,
+			AllowExplicitReview: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Decisions, 1)
+		assert.Equal(t, "", resp.Decisions[0].CategoryID)
+		assert.True(t, resp.Decisions[0].NeedsReview)
+
+		// Exact ID still resolves cleanly when names collide.
+		mu.Lock()
+		responseChoice = "cat_shop_household"
+		mu.Unlock()
+		respID, err := c.Classify(context.Background(), categorizer.ClassifyRequest{
+			Items:               []categorizer.Item{{Name: "Shopping Tote", Price: 12.0}},
+			Categories:          dupCats,
+			AllowExplicitReview: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, respID.Decisions, 1)
+		assert.Equal(t, "cat_shop_household", respID.Decisions[0].CategoryID)
+		assert.False(t, respID.Decisions[0].NeedsReview)
+
+		// >254 categories exercises the shortlisted path; duplicate name must still fail closed.
+		manyCats := append([]categorizer.Category(nil), dupCats...)
+		for i := 0; i < 260; i++ {
+			manyCats = append(manyCats, categorizer.Category{
+				ID:   fmt.Sprintf("cat_extra_%03d", i),
+				Name: fmt.Sprintf("Extra Category %03d", i),
+			})
+		}
+		mu.Lock()
+		responseChoice = "Shopping"
+		mu.Unlock()
+		respShortlist, err := c.Classify(context.Background(), categorizer.ClassifyRequest{
+			Items:               []categorizer.Item{{Name: "Shopping Tote", Price: 12.0}},
+			Categories:          manyCats,
+			AllowExplicitReview: true,
+		})
+		require.NoError(t, err)
+		require.Len(t, respShortlist.Decisions, 1)
+		assert.Equal(t, "", respShortlist.Decisions[0].CategoryID)
+		assert.True(t, respShortlist.Decisions[0].NeedsReview)
 	})
 }

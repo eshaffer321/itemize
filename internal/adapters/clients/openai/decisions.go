@@ -390,11 +390,10 @@ func (c *DecisionsClient) Classify(ctx context.Context, req categorizer.Classify
 	}
 
 	catByID := make(map[string]categorizer.Category, len(req.Categories))
-	catByName := make(map[string]categorizer.Category, len(req.Categories))
 	for _, cat := range req.Categories {
 		catByID[cat.ID] = cat
-		catByName[strings.ToLower(strings.TrimSpace(cat.Name))] = cat
 	}
+	catByName := buildUniqueCategoryNameMap(req.Categories)
 
 	maxReal := MaxDecisionsChoices
 	if req.AllowExplicitReview {
@@ -470,9 +469,9 @@ func (c *DecisionsClient) Classify(ctx context.Context, req categorizer.Classify
 			}
 			qCatByID, qCatByName := catByID, catByName
 			if staticChoices == nil {
-				qCatByID, qCatByName = allowedCategoriesForChoices(questions[j].Choices, catByID)
+				qCatByID, qCatByName = allowedCategoriesForChoices(questions[j].Choices, catByID, catByName)
 			}
-			decisions[start+j] = mapDecisionAnswer(ans, qCatByID, qCatByName)
+			decisions[start+j] = mapDecisionAnswer(ans, qCatByID, qCatByName, req.AllowExplicitReview)
 		}
 	}
 
@@ -565,9 +564,10 @@ func mapDecisionAnswer(
 	ans DecisionAnswer,
 	catByID map[string]categorizer.Category,
 	catByName map[string]categorizer.Category,
+	allowExplicitReview bool,
 ) categorizer.ItemDecision {
 	choice := strings.TrimSpace(ans.Choice)
-	if choice == ExplicitReviewSentinel {
+	if allowExplicitReview && choice == ExplicitReviewSentinel {
 		bestCat, bestProb, found := bestCategoryFromProbabilities(ans.Probabilities, catByID)
 		if !found {
 			return categorizer.ItemDecision{
@@ -623,7 +623,31 @@ func bestCategoryFromProbabilities(probs map[string]float64, catByID map[string]
 	return bestCat, bestProb, found
 }
 
-func allowedCategoriesForChoices(choices []DecisionChoice, allByID map[string]categorizer.Category) (map[string]categorizer.Category, map[string]categorizer.Category) {
+// buildUniqueCategoryNameMap indexes categories by trimmed lowercase name,
+// excluding any name shared by multiple categories so ambiguous name answers fail closed.
+func buildUniqueCategoryNameMap(categories []categorizer.Category) map[string]categorizer.Category {
+	byName := make(map[string]categorizer.Category, len(categories))
+	seen := make(map[string]bool, len(categories))
+	for _, cat := range categories {
+		key := strings.ToLower(strings.TrimSpace(cat.Name))
+		if key == "" {
+			continue
+		}
+		if seen[key] {
+			delete(byName, key)
+			continue
+		}
+		seen[key] = true
+		byName[key] = cat
+	}
+	return byName
+}
+
+func allowedCategoriesForChoices(
+	choices []DecisionChoice,
+	allByID map[string]categorizer.Category,
+	uniqueByName map[string]categorizer.Category,
+) (map[string]categorizer.Category, map[string]categorizer.Category) {
 	byID := make(map[string]categorizer.Category, len(choices))
 	byName := make(map[string]categorizer.Category, len(choices))
 	for _, ch := range choices {
@@ -632,7 +656,10 @@ func allowedCategoriesForChoices(choices []DecisionChoice, allByID map[string]ca
 		}
 		if cat, ok := allByID[ch.Value]; ok {
 			byID[cat.ID] = cat
-			byName[strings.ToLower(strings.TrimSpace(cat.Name))] = cat
+			key := strings.ToLower(strings.TrimSpace(cat.Name))
+			if uniqueCat, unique := uniqueByName[key]; unique && uniqueCat.ID == cat.ID {
+				byName[key] = cat
+			}
 		}
 	}
 	return byID, byName

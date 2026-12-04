@@ -536,9 +536,19 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 
 	t.Run("FormatEndpointForDisplay scrubs userinfo and query params", func(t *testing.T) {
 		assert.Equal(t, "http://localhost:11434/v1", FormatEndpointForDisplay("http://user:secret@localhost:11434/v1/?api_key=abc#frag"))
+		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("user:secret@localhost:11434/v1"))
+		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("localhost:11434/v1?api_key=abc"))
+		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("http://user:secret@host:notaport/v1"))
 		assert.True(t, IsCustomOpenAIBaseURL("http://localhost:11434/v1"))
 		assert.False(t, IsCustomOpenAIBaseURL("https://api.openai.com/v1/"))
 		assert.False(t, IsCustomOpenAIBaseURL(""))
+	})
+
+	t.Run("rejects remote HTTP base URL carrying userinfo or query credentials even without API key", func(t *testing.T) {
+		require.Error(t, ValidateOpenAIBaseURL("http://user:secret@proxy.example.com/v1"))
+		require.Error(t, ValidateOpenAIBaseURL("http://proxy.example.com/v1?api_key=secret"))
+		require.NoError(t, ValidateOpenAIBaseURL("https://user:secret@proxy.example.com/v1"))
+		require.NoError(t, ValidateOpenAIBaseURL("http://localhost:11434/v1"))
 	})
 }
 

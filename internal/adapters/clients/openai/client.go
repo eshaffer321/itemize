@@ -58,13 +58,62 @@ func newHTTPClient(apiKey string, timeout time.Duration) *http.Client {
 			// Never forward Referer on redirects so query params on a custom
 			// OPENAI_BASE_URL cannot leak to another origin.
 			req.Header.Del("Referer")
-			if apiKey != "" && len(via) > 0 &&
-				strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
-				!strings.EqualFold(req.URL.Scheme, "https") {
-				return errors.New("refusing to redirect credential-bearing OpenAI request from https to non-https")
+			if len(via) > 0 {
+				credentialed := apiKey != "" || hasRequestCredentials(via[0], req)
+				if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
+					!strings.EqualFold(req.URL.Scheme, "https") {
+					if credentialed {
+						return errors.New("refusing to redirect credential-bearing OpenAI request from https to non-https")
+					}
+					return errors.New("refusing to redirect OpenAI request from https to non-https")
+				}
+				if credentialed && !sameOrigin(via[0].URL, req.URL) {
+					return errors.New("refusing to redirect credential-bearing OpenAI request to a different origin")
+				}
 			}
 			return nil
 		},
+	}
+}
+
+func hasRequestCredentials(initial, next *http.Request) bool {
+	if initial != nil {
+		if (initial.URL != nil && initial.URL.User != nil) || initial.Header.Get("Authorization") != "" {
+			return true
+		}
+	}
+	if next != nil {
+		if (next.URL != nil && next.URL.User != nil) || next.Header.Get("Authorization") != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return normalizedPort(a) == normalizedPort(b)
+}
+
+func normalizedPort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
 	}
 }
 
@@ -234,8 +283,13 @@ func (c *Client) endpointURL(suffix string) (string, error) {
 	if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
 		return "", errors.New("invalid OPENAI_BASE_URL: must be an http:// or https:// URL with a host")
 	}
-	if c.apiKey != "" && strings.EqualFold(u.Scheme, "http") && !IsLoopbackHost(u.Hostname()) {
-		return "", errors.New("refusing to send OPENAI_API_KEY over unencrypted http:// OPENAI_BASE_URL — use https:// or remove OPENAI_API_KEY for keyless local endpoints")
+	if strings.EqualFold(u.Scheme, "http") && !IsLoopbackHost(u.Hostname()) {
+		if c.apiKey != "" {
+			return "", errors.New("refusing to send OPENAI_API_KEY over unencrypted http:// OPENAI_BASE_URL — use https:// or remove OPENAI_API_KEY for keyless local endpoints")
+		}
+		if u.User != nil || u.RawQuery != "" {
+			return "", errors.New("refusing to send credentials or query parameters over unencrypted http:// OPENAI_BASE_URL — use https:// for remote endpoints")
+		}
 	}
 	u.Path = strings.TrimRight(u.Path, "/") + suffix
 	u.Fragment = ""

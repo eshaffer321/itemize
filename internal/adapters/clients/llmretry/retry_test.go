@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -119,26 +118,28 @@ func TestDoWithOptions_ContextCancellationAndErrors(t *testing.T) {
 	})
 
 	t.Run("context canceled during backoff aborts immediately", func(t *testing.T) {
-		var calls atomic.Int32
+		var calls, sleepCalls int
+		ctx, cancel := context.WithCancel(context.Background())
+
 		opts := DefaultOptions()
 		opts.BaseDelay = 30 * time.Second
 		opts.MaxDelay = 30 * time.Second
-
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			time.Sleep(15 * time.Millisecond)
+		opts.Sleep = func(sleepCtx context.Context, d time.Duration) error {
+			sleepCalls++
 			cancel()
-		}()
+			return SleepWithContext(sleepCtx, d)
+		}
 
 		start := time.Now()
 		_, err := DoWithOptions(ctx, discardLogger(), opts, func(_ context.Context) (int, error) {
-			calls.Add(1)
+			calls++
 			return 0, syscall.ECONNRESET
 		})
 		require.Error(t, err)
 		assert.ErrorIs(t, err, context.Canceled)
-		assert.Less(t, time.Since(start), 500*time.Millisecond)
-		assert.Equal(t, int32(1), calls.Load())
+		assert.Less(t, time.Since(start), 2*time.Second)
+		assert.Equal(t, 1, calls)
+		assert.Equal(t, 1, sleepCalls)
 	})
 
 	t.Run("nil fn returns error", func(t *testing.T) {

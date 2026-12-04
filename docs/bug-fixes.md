@@ -12,6 +12,29 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-04: Decisions sentinel fallback, duplicate category names, mixed report label, and redirect/URL credential exposure
+
+**Description:**
+1. `openai.DecisionsClient` fell back to top probability categories even when `ExplicitReviewSentinel` (`"__itemize_needs_review__"`) was returned with `AllowExplicitReview=false`, and resolved ambiguous normalized category names to an arbitrary last match.
+2. OpenAI HTTP redirect and URL validation allowed keyless HTTPS-to-HTTP downgrades, cross-origin redirects on credentialed requests, remote plain `http://` URLs with userinfo/query credentials, and raw invalid URLs in `Endpoint()` / `FormatEndpointForDisplay()` output.
+3. `sync.buildSplitReports` inferred a single category name from `MonarchNotes` on notes-only orders that mixed assigned and unassigned items.
+
+**Test Case:**
+- `TestDecisionsClient_RejectsUnofferedSentinelAndAmbiguousNames` (`internal/adapters/clients/openai/decisions_test.go`)
+- `TestNewClientWithBaseURL_CustomEndpointAndEmptyAPIKey` redirect/downgrade subtests (`internal/adapters/clients/openai/client_test.go`)
+- `TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI` invalid/remote-HTTP subtests (`internal/adapters/clients/clients_test.go`) and `TestClient_EndpointAndCheckOffline` (`internal/adapters/clients/anthropic/client_test.go`)
+- `TestBuildOrderReportAt_MixedAndAllUnassignedNotesOnlyLabel` (`internal/application/sync/report_test.go`)
+
+**Fix Applied:**
+- Gated `ExplicitReviewSentinel` probability fallback on `allowExplicitReview` and added `buildUniqueCategoryNameMap` so duplicate category names fail closed across full and shortlisted choice paths in `internal/adapters/clients/openai/decisions.go`.
+- Rejected all HTTPS-to-HTTP downgrades, rejected cross-origin redirects on credentialed requests (`sameOrigin`), blocked remote `http://` URLs carrying userinfo/query parameters in `resolveOpenAIBaseURL`/`endpointURL`, and returned `"<invalid endpoint>"` from malformed `FormatEndpointForDisplay`/`anthropic.Client.Endpoint` inputs.
+- Added `resolveUnassignedOrNotesCategoryName` in `internal/application/sync/report.go` to label mixed notes-only orders `"Mixed (unassigned items)"` and all-unassigned orders `"Unassigned"`.
+
+**Verification:**
+- Each new regression test failed before its fix and passes under `go test -race ./...`.
+
+---
+
 ### 2026-12-04: Terminal 429 quota errors retried, mixed/unassigned splits emitted empty `CategoryID`, and `NeedsReview`/`SourceNone` dropped on reconciliation & review edits
 
 **Description:**

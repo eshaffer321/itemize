@@ -267,7 +267,7 @@ func FormatEndpointForDisplay(raw string) string {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return trimmed
+		return "<invalid endpoint>"
 	}
 	cleaned := url.URL{
 		Scheme: strings.ToLower(u.Scheme),
@@ -286,8 +286,13 @@ func resolveOpenAIBaseURL(raw string, hasAPIKey bool) (normalized string, isCust
 	if parseErr != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
 		return "", false, errors.New("invalid OPENAI_BASE_URL: must be an http:// or https:// URL with a host")
 	}
-	if hasAPIKey && strings.EqualFold(u.Scheme, "http") && !openaiclient.IsLoopbackHost(u.Hostname()) {
-		return "", false, errors.New("invalid OPENAI_BASE_URL: refusing to send OPENAI_API_KEY over unencrypted http:// — use https:// or unset OPENAI_API_KEY for keyless local endpoints")
+	if strings.EqualFold(u.Scheme, "http") && !openaiclient.IsLoopbackHost(u.Hostname()) {
+		if hasAPIKey {
+			return "", false, errors.New("invalid OPENAI_BASE_URL: refusing to send OPENAI_API_KEY over unencrypted http:// — use https:// or unset OPENAI_API_KEY for keyless local endpoints")
+		}
+		if u.User != nil || u.RawQuery != "" {
+			return "", false, errors.New("invalid OPENAI_BASE_URL: refusing to send credentials or query parameters over unencrypted http:// — use https:// for remote endpoints")
+		}
 	}
 	cleaned := *u
 	cleaned.Scheme = strings.ToLower(cleaned.Scheme)

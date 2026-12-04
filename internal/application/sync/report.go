@@ -126,6 +126,35 @@ func resolveCategoryName(id, fallbackName, notes string, catNames map[string]str
 	return "(uncategorized)"
 }
 
+func resolveUnassignedOrNotesCategoryName(
+	categoryID string,
+	categoryName string,
+	notes string,
+	cats []categorizer.ItemCategorization,
+	catNames map[string]string,
+) string {
+	if categoryID == "" && categoryName == "" && len(cats) > 0 {
+		var hasAssigned, hasUnassigned bool
+		for _, c := range cats {
+			if c.CategoryID == "" {
+				hasUnassigned = true
+			} else {
+				hasAssigned = true
+			}
+		}
+		if hasAssigned && hasUnassigned {
+			return "Mixed (unassigned items)"
+		}
+		if hasUnassigned {
+			if resolved := resolveCategoryName(categoryID, categoryName, notes, catNames); resolved != "(uncategorized)" {
+				return resolved
+			}
+			return "Unassigned"
+		}
+	}
+	return resolveCategoryName(categoryID, categoryName, notes, catNames)
+}
+
 func buildOrderReportFromHandlerResult(
 	order providers.Order,
 	res *handlers.ProcessResult,
@@ -352,9 +381,10 @@ func buildSplitReports(
 		if categoryID == "" && categoryName == "" && notes == "" && len(allItems) == 0 {
 			return nil
 		}
+		resolvedName := resolveUnassignedOrNotesCategoryName(categoryID, categoryName, notes, cats, catNames)
 		return []SplitReport{{
 			CategoryID:   categoryID,
-			CategoryName: resolveCategoryName(categoryID, categoryName, notes, catNames),
+			CategoryName: resolvedName,
 			Amount:       txAmount,
 			Items:        allItems,
 		}}

@@ -123,7 +123,7 @@ func TestFprintBannerFetchAndSummaryAvoidsDuplicateOrderErrors(t *testing.T) {
 	FprintSyncSummary(&buf, res, nil, true, true)
 	summary := buf.String()
 	assert.Contains(t, summary, "Summary: Processed=2 Skipped=2 Pending=1 Errors=2")
-	assert.Contains(t, summary, "Categorization: 5 llm · 3 cache · 1 rule (1 low-confidence <0.75)")
+	assert.Contains(t, summary, "Categorization: 5 llm · 3 cache · 1 rule (1 for review / <0.75)")
 	assert.Contains(t, summary, "return ledger unavailable")
 	assert.NotContains(t, summary, "order 1: no match")
 }
@@ -346,5 +346,5 @@ func TestRenderAndSummary_UnassignedNeedsReviewAndCustomThreshold(t *testing.T) 
 		ReviewThreshold: 0.46,
 		Sources:         sync.SourceCounts{Unassigned: 2, LowConfidence: 1},
 	}, nil, true, true)
-	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 2 unassigned (1 low-confidence <0.46)")
+	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 2 unassigned (1 for review / <0.46)")
 }

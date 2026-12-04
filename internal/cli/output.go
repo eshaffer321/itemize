@@ -410,7 +410,7 @@ func formatCategorizationSummaryLine(sources sync.SourceCounts, threshold float6
 		line += fmt.Sprintf(" · %d unassigned", sources.Unassigned)
 	}
 	if sources.LowConfidence > 0 {
-		line += " " + st.wrap(ansiYellow, fmt.Sprintf("(%d low-confidence <%.2f)", sources.LowConfidence, sync.EffectiveReviewThreshold(threshold)))
+		line += " " + st.wrap(ansiYellow, fmt.Sprintf("(%d for review / <%.2f)", sources.LowConfidence, sync.EffectiveReviewThreshold(threshold)))
 	}
 	return line, true
 }

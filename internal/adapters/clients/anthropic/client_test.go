@@ -480,6 +480,9 @@ func TestClient_EndpointAndCheckOffline(t *testing.T) {
 			"https://proxy.example.com:8443/anthropic/v1",
 			NewClientWithBaseURL("key", "https://user:secret@proxy.example.com:8443/anthropic/v1/?token=abc#frag").Endpoint(),
 		)
+		assert.Equal(t, "<invalid endpoint>", NewClientWithBaseURL("key", "http://user:secret@host:notaport/v1").Endpoint())
+		assert.Equal(t, "<invalid endpoint>", NewClientWithBaseURL("key", "user:secret@host/v1").Endpoint())
+		assert.Equal(t, "<invalid endpoint>", NewClientWithBaseURL("key", "localhost:8080/v1?api_key=x").Endpoint())
 	})
 
 	t.Run("CheckOffline", func(t *testing.T) {

@@ -356,3 +356,46 @@ func TestTallyReportSources_UnassignedNeedsReviewAndCustomThreshold(t *testing.T
 	require.Len(t, built[0].Items, 1)
 	assert.True(t, built[0].Items[0].NeedsReview)
 }
+
+func TestBuildOrderReportAt_MixedAndAllUnassignedNotesOnlyLabel(t *testing.T) {
+	order := &reportTestOrder{id: "ORD-MIX", date: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC), total: 12.0}
+	catNames := map[string]string{"cat-groc": "Groceries"}
+
+	t.Run("mixed mapped and unassigned items use Mixed (unassigned items)", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  &monarch.Transaction{ID: "tx-mix", Amount: -12.00},
+			MonarchNotes: "Groceries:\n- Milk ($5.00)\n\nUnassigned:\n- Mystery ($7.00)",
+			CategorizedItems: []categorizer.Item{
+				{Name: "Milk", Price: 5.00, Quantity: 1},
+				{Name: "Mystery", Price: 7.00, Quantity: 1},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Milk", CategoryID: "cat-groc", CategoryName: "Groceries", Source: categorizer.SourceLLM, Confidence: 0.90},
+				{ItemName: "Mystery", CategoryID: "", Source: categorizer.SourceNone, NeedsReview: true},
+			},
+		}
+		rep := buildOrderReportAt(order, res, nil, catNames, time.Now())
+		require.Len(t, rep.Splits, 1)
+		assert.Equal(t, "", rep.Splits[0].CategoryID)
+		assert.Equal(t, "Mixed (unassigned items)", rep.Splits[0].CategoryName)
+	})
+
+	t.Run("all unassigned items use Unassigned", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  &monarch.Transaction{ID: "tx-none", Amount: -12.00},
+			MonarchNotes: "Unassigned:\n- Mystery ($12.00)",
+			CategorizedItems: []categorizer.Item{
+				{Name: "Mystery", Price: 12.00, Quantity: 1},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Mystery", CategoryID: "", Source: categorizer.SourceNone, NeedsReview: true},
+			},
+		}
+		rep := buildOrderReportAt(order, res, nil, catNames, time.Now())
+		require.Len(t, rep.Splits, 1)
+		assert.Equal(t, "", rep.Splits[0].CategoryID)
+		assert.Equal(t, "Unassigned", rep.Splits[0].CategoryName)
+	})
+}

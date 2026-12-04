@@ -293,6 +293,41 @@ func TestNewClientWithBaseURL_CustomEndpointAndEmptyAPIKey(t *testing.T) {
 		assert.Empty(t, nextReq.Header.Get("Referer"))
 	})
 
+	t.Run("rejects HTTPS-to-HTTP downgrade redirect even without API key", func(t *testing.T) {
+		client := NewClientWithBaseURL("", "https://example.com/v1")
+		prevReq, err := http.NewRequest(http.MethodPost, "https://example.com/v1/decisions", nil)
+		require.NoError(t, err)
+		nextReq, err := http.NewRequest(http.MethodPost, "http://example.com/v1/decisions", nil)
+		require.NoError(t, err)
+
+		err = client.httpClient.CheckRedirect(nextReq, []*http.Request{prevReq})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "from https to non-https")
+	})
+
+	t.Run("rejects cross-origin redirects for credential-bearing requests and allows same-origin", func(t *testing.T) {
+		client := NewClientWithBaseURL("sk-secret", "https://proxy.example.com/v1")
+		prevReq, err := http.NewRequest(http.MethodPost, "https://proxy.example.com:443/v1/decisions", nil)
+		require.NoError(t, err)
+
+		sameOriginReq, err := http.NewRequest(http.MethodPost, "https://proxy.example.com/v2/decisions", nil)
+		require.NoError(t, err)
+		require.NoError(t, client.httpClient.CheckRedirect(sameOriginReq, []*http.Request{prevReq}))
+
+		crossOriginReq, err := http.NewRequest(http.MethodPost, "https://evil.example.com/v1/decisions", nil)
+		require.NoError(t, err)
+		err = client.httpClient.CheckRedirect(crossOriginReq, []*http.Request{prevReq})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+
+		keylessUserClient := NewClientWithBaseURL("", "https://user:pass@proxy.example.com/v1")
+		userPrevReq, err := http.NewRequest(http.MethodPost, "https://user:pass@proxy.example.com/v1/decisions", nil)
+		require.NoError(t, err)
+		err = keylessUserClient.httpClient.CheckRedirect(crossOriginReq, []*http.Request{userPrevReq})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+	})
+
 	t.Run("sanitizes query credentials from transport and redirect Location errors", func(t *testing.T) {
 		// Closed local server port forces a connection-refused url.Error.
 		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))

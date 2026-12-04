@@ -70,7 +70,7 @@ func (c *Client) Endpoint() string {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
-		return trimmed
+		return "<invalid endpoint>"
 	}
 	cleaned := url.URL{
 		Scheme: strings.ToLower(u.Scheme),
