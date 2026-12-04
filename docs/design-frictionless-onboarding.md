@@ -68,7 +68,7 @@ itemize sync -dry-run
      - `resource=https://api.openai.com/v1`
      - `scope=openid profile email offline_access resource.invoke chatgpt.tokens.use.direct`
      - PKCE `S256` (`code_challenge` + `state`).
-  4. On callback (`?code=...&state=...&client_id=oaiapp_...`), validate `state`, retain the dynamically issued `client_id` (`oaiapp_...`), and exchange `code` + `code_verifier` + `client_id` + `redirect_uri` + `resource` at `POST https://auth.openai.com/api/accounts/oauth/token` (no client secret). From the token response, persist `access_token` (`~1h` TTL), `refresh_token`, and granted `scope` alongside the issued `client_id` (`oaiapp_...`), and always reuse that issued `client_id` (never `dynamic_agent_client`) on token exchange, refresh, and future logins.
+  4. On callback (`?code=...&state=...&client_id=oaiapp_...`), validate `state`, retain the dynamically issued `client_id` (`oaiapp_...`), and exchange `code` + `code_verifier` + `client_id` + `redirect_uri` + `resource` at `POST https://auth.openai.com/api/accounts/oauth/token` (no client secret). From the token response, persist `access_token` (`~1h` TTL), `refresh_token`, and granted `scope` alongside the issued `client_id` (`oaiapp_...`). Always reuse that issued `client_id` (never `dynamic_agent_client`) on token exchange, refresh, and future logins **for that registered ChatGPT account/workspace**, whereas registering a **new** ChatGPT account or workspace starts with `dynamic_agent_client`.
   5. Verify `chatgpt.tokens.use.direct` is present in the granted scopes; if the user granted identity-only or is on ChatGPT Free, explain cleanly and offer OpenRouter PKCE / API key fallback.
 - **API Client Changes (`internal/adapters/clients/openai/`):**
   - Current `openai.Client` calls non-streaming `POST /v1/chat/completions`. SIWC requires the **Responses API**: `POST https://api.openai.com/v1/responses` with `"store": false` and `"stream": true` (SSE stream parser).
@@ -78,7 +78,7 @@ itemize sync -dry-run
 #### 2. OpenRouter OAuth PKCE
 - **Spec:** `https://openrouter.ai/docs/guides/overview/auth/oauth-pkce`
 - **Flow:**
-  1. Generate 32-byte `code_verifier` + `S256` `code_challenge`.
+  1. Generate 32 random bytes, base64url-encode them without padding (43 characters) as the `code_verifier`, and derive the `S256` `code_challenge` from it.
   2. Open `https://openrouter.ai/auth?callback_url=http://127.0.0.1:<port>/callback&code_challenge=<c>&code_challenge_method=S256`.
   3. Exchange `code` + `code_verifier` at `POST https://openrouter.ai/api/v1/auth/keys` for `{ "key": "sk-or-v1-..." }`.
   4. Persist key and route via existing `openai.NewClientWithBaseURL(key, "https://openrouter.ai/api/v1")` with default `openrouter/free` (20 RPM / 50 RPD free, no credit card). Note: PKCE handles key provisioning only and does not grant free credits for paid models — selecting paid models such as Claude Haiku 4.5, GPT, or Gemini requires OpenRouter credits.
