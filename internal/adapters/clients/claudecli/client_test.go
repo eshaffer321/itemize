@@ -38,7 +38,27 @@ func TestNewClient_DefaultsAndBinaryAccessor(t *testing.T) {
 
 	var nilClient *Client
 	assert.Equal(t, "", nilClient.Binary())
+	assert.Equal(t, "", nilClient.Endpoint())
 	require.Error(t, nilClient.CheckInstalled())
+	_, err := nilClient.CheckOffline()
+	require.Error(t, err)
+}
+
+func TestClient_EndpointAndCheckOffline(t *testing.T) {
+	c := newMockClient(nil, nil)
+	assert.Equal(t, "", c.Endpoint())
+
+	detail, err := c.CheckOffline()
+	require.NoError(t, err)
+	assert.Equal(t, "CLI found (offline)", detail)
+
+	missing := newMockClient(func(string) (string, error) {
+		return "", exec.ErrNotFound
+	}, nil)
+	assert.Equal(t, "", missing.Endpoint())
+	_, err = missing.CheckOffline()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not found in PATH")
 }
 
 func TestCreateChatCompletion_BuildsArgsAndParsesJSONEnvelope(t *testing.T) {

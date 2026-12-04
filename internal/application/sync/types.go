@@ -73,6 +73,7 @@ type Result struct {
 	NonOrderErrors       []error
 	FetchSummary         FetchSummary
 	Sources              SourceCounts
+	ReviewThreshold      float64
 	OrderReports         []OrderReport
 	// Quit is true when the user ended interactive review early.
 	Quit bool
@@ -186,6 +187,11 @@ func NewOrchestrator(
 	var syncMeta handlers.SyncMetadataConfig
 	if clients != nil {
 		syncMeta.ReviewLowConfidence = clients.ReviewLowConfidence
+		if clients.ReviewThreshold > 0 {
+			syncMeta.ReviewThreshold = clients.ReviewThreshold
+		} else if clients.Categorizer != nil {
+			syncMeta.ReviewThreshold = clients.Categorizer.ReviewThreshold()
+		}
 	}
 
 	var tagClient monarchTagClient
@@ -219,6 +225,20 @@ func NewOrchestrator(
 	}
 	orch.applySyncMetadataConfig()
 	return orch
+}
+
+func (o *Orchestrator) reviewThreshold() float64 {
+	if o != nil {
+		if o.syncMeta.ReviewThreshold > 0 {
+			return o.syncMeta.ReviewThreshold
+		}
+		if o.clients != nil && o.clients.Categorizer != nil {
+			if t := o.clients.Categorizer.ReviewThreshold(); t > 0 {
+				return t
+			}
+		}
+	}
+	return LowConfidenceThreshold
 }
 
 func (o *Orchestrator) recordTransactionSnapshot(ctx context.Context, data handlers.TransactionSnapshotData) error {

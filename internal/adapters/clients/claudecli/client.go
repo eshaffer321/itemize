@@ -69,11 +69,25 @@ func (c *Client) Binary() string {
 	return c.binary
 }
 
+// Endpoint returns "" because claudecli invokes a local binary rather than an HTTP endpoint.
+func (c *Client) Endpoint() string {
+	return ""
+}
+
 // CheckInstalled verifies that the configured claude CLI binary is resolvable
 // without spawning a subprocess or making network calls.
 func (c *Client) CheckInstalled() error {
 	_, err := c.resolveBinary()
 	return err
+}
+
+// CheckOffline verifies that the configured claude CLI binary is installed
+// locally without spawning a subprocess or making network calls.
+func (c *Client) CheckOffline() (string, error) {
+	if err := c.CheckInstalled(); err != nil {
+		return "", err
+	}
+	return "CLI found (offline)", nil
 }
 
 func (c *Client) resolveBinary() (string, error) {

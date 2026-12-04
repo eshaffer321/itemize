@@ -18,6 +18,15 @@ import (
 // for inline callout in CLI output.
 const LowConfidenceThreshold = categorizer.LowConfidenceThreshold
 
+// EffectiveReviewThreshold returns threshold when positive, falling back to
+// LowConfidenceThreshold.
+func EffectiveReviewThreshold(threshold float64) float64 {
+	if threshold <= 0 {
+		return LowConfidenceThreshold
+	}
+	return threshold
+}
+
 // OrderOutcome describes the disposition of a single order or refund during a sync run.
 type OrderOutcome string
 
@@ -43,12 +52,13 @@ type FetchSummary struct {
 	Owner              string
 }
 
-// SourceCounts tracks how many items were resolved by rules, cache, user edit, or LLM.
+// SourceCounts tracks how many items were resolved by rules, cache, user edit, LLM, or left unassigned.
 type SourceCounts struct {
 	Rules         int
 	Cache         int
 	User          int
 	LLM           int
+	Unassigned    int
 	LowConfidence int
 }
 
@@ -60,6 +70,7 @@ type ItemReport struct {
 	Source      string
 	CacheSource string
 	Confidence  float64
+	NeedsReview bool
 }
 
 // SplitReport captures one category allocation within an OrderReport.
@@ -85,6 +96,7 @@ type OrderReport struct {
 	Refunds                 []OrderReport
 	GroupSize               int
 	GroupItems              []string
+	ReviewThreshold         float64
 }
 
 func categoryNameLookup(monarchCategories []*monarch.TransactionCategory) map[string]string {
@@ -329,6 +341,7 @@ func buildSplitReports(
 			ir.Source = cats[i].Source
 			ir.CacheSource = cats[i].CacheSource
 			ir.Confidence = cats[i].Confidence
+			ir.NeedsReview = cats[i].NeedsReview
 			catKey = cats[i].CategoryID
 		}
 		allItems = append(allItems, ir)
@@ -382,6 +395,7 @@ func tallyReportSources(report OrderReport, counts *SourceCounts) {
 	if counts == nil {
 		return
 	}
+	threshold := EffectiveReviewThreshold(report.ReviewThreshold)
 	for _, s := range report.Splits {
 		for _, item := range s.Items {
 			switch item.Source {
@@ -389,25 +403,38 @@ func tallyReportSources(report OrderReport, counts *SourceCounts) {
 				counts.Rules++
 			case categorizer.SourceCache:
 				counts.Cache++
-				if item.CacheSource == categorizer.SourceLLM && item.Confidence < LowConfidenceThreshold {
+				if item.CacheSource == categorizer.SourceLLM && (item.NeedsReview || item.Confidence < threshold) {
 					counts.LowConfidence++
 				}
 			case categorizer.SourceUser:
 				counts.User++
 			case categorizer.SourceLLM:
 				counts.LLM++
-				if item.Confidence < LowConfidenceThreshold {
+				if item.NeedsReview || item.Confidence < threshold {
 					counts.LowConfidence++
 				}
+			case categorizer.SourceNone:
+				counts.Unassigned++
 			}
 		}
 	}
 	for _, r := range report.Refunds {
+		if r.ReviewThreshold <= 0 {
+			r.ReviewThreshold = threshold
+		}
 		tallyReportSources(r, counts)
 	}
 }
 
 func (o *Orchestrator) recordOrderReport(result *Result, opts Options, report OrderReport) {
+	if report.ReviewThreshold <= 0 {
+		report.ReviewThreshold = o.reviewThreshold()
+	}
+	for i := range report.Refunds {
+		if report.Refunds[i].ReviewThreshold <= 0 {
+			report.Refunds[i].ReviewThreshold = report.ReviewThreshold
+		}
+	}
 	if result != nil {
 		result.OrderReports = append(result.OrderReports, report)
 		tallyReportSources(report, &result.Sources)

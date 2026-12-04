@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,24 +42,28 @@ func NewClientWithBaseURL(apiKey, baseURL string) *Client {
 	}
 	trimmedKey := strings.TrimSpace(apiKey)
 	return &Client{
-		apiKey:  trimmedKey,
-		baseURL: strings.TrimRight(trimmedURL, "/"),
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 10 {
-					return errors.New("stopped after 10 redirects")
-				}
-				// Never forward Referer on redirects so query params on a custom
-				// OPENAI_BASE_URL cannot leak to another origin.
-				req.Header.Del("Referer")
-				if trimmedKey != "" && len(via) > 0 &&
-					strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
-					!strings.EqualFold(req.URL.Scheme, "https") {
-					return errors.New("refusing to redirect credential-bearing OpenAI request from https to non-https")
-				}
-				return nil
-			},
+		apiKey:     trimmedKey,
+		baseURL:    strings.TrimRight(trimmedURL, "/"),
+		httpClient: newHTTPClient(trimmedKey, 30*time.Second),
+	}
+}
+
+func newHTTPClient(apiKey string, timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			// Never forward Referer on redirects so query params on a custom
+			// OPENAI_BASE_URL cannot leak to another origin.
+			req.Header.Del("Referer")
+			if apiKey != "" && len(via) > 0 &&
+				strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
+				!strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("refusing to redirect credential-bearing OpenAI request from https to non-https")
+			}
+			return nil
 		},
 	}
 }
@@ -71,11 +76,90 @@ func (c *Client) BaseURL() string {
 	return c.baseURL
 }
 
+// IsDefaultEndpoint reports whether this client targets OpenAI's default API endpoint.
+func (c *Client) IsDefaultEndpoint() bool {
+	if c == nil {
+		return false
+	}
+	u, err := url.Parse(c.baseURL)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") &&
+		strings.EqualFold(u.Host, "api.openai.com") &&
+		strings.TrimRight(u.Path, "/") == "/v1" &&
+		u.User == nil &&
+		u.RawQuery == "" &&
+		u.Fragment == ""
+}
+
+// Endpoint returns the sanitized custom endpoint URL, or "" when targeting the default OpenAI endpoint.
+func (c *Client) Endpoint() string {
+	if c == nil || c.IsDefaultEndpoint() {
+		return ""
+	}
+	return sanitizeEndpointURL(c.baseURL)
+}
+
+// CheckOffline verifies local client configuration without making network requests.
+func (c *Client) CheckOffline() (string, error) {
+	if c == nil {
+		return "", errors.New("OpenAI client is nil")
+	}
+	if c.apiKey != "" {
+		return "key configured (offline)", nil
+	}
+	if !c.IsDefaultEndpoint() {
+		return "custom endpoint configured (offline)", nil
+	}
+	return "", errors.New("OPENAI_API_KEY is not set")
+}
+
+func sanitizeEndpointURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	cleaned := url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   u.Host,
+		Path:   strings.TrimRight(u.Path, "/"),
+	}
+	return cleaned.String()
+}
+
+// isReasoningModel reports whether model is a GPT-5-or-later reasoning model,
+// which takes reasoning_effort and rejects a custom temperature.
+func isReasoningModel(model string) bool {
+	rest, ok := strings.CutPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-")
+	if !ok {
+		return false
+	}
+	end := strings.IndexFunc(rest, func(r rune) bool { return r < '0' || r > '9' })
+	if end == -1 {
+		end = len(rest)
+	}
+	generation, err := strconv.Atoi(rest[:end])
+	return err == nil && generation >= 5
+}
+
 // CreateChatCompletion calls the OpenAI chat-completions endpoint.
 func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.ChatCompletionRequest) (*categorizer.ChatCompletionResponse, error) {
 	endpoint, err := c.endpointURL("/chat/completions")
 	if err != nil {
 		return nil, err
+	}
+
+	if isReasoningModel(request.Model) {
+		request.Temperature = nil
+		if request.ReasoningEffort == nil {
+			effort := "low"
+			request.ReasoningEffort = &effort
+		}
 	}
 
 	requestBody, err := json.Marshal(request)

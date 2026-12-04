@@ -224,6 +224,10 @@ func (o *Orchestrator) processAmazonRefundGroup(
 			groupMetaJSON = string(rawMeta)
 		}
 	}
+	threshold := o.reviewThreshold()
+	if result != nil && result.ReviewThreshold > 0 {
+		threshold = result.ReviewThreshold
+	}
 	for i, refund := range refunds {
 		// Record each authoritative return as complete for deduplication, but do
 		// not persist an individual Monarch transaction association: Amazon and
@@ -239,7 +243,17 @@ func (o *Orchestrator) processAmazonRefundGroup(
 			groupItems = append(groupItems, records[i].Items[0].Name)
 		}
 		for _, c := range processed[i].Categorizations {
-			tallyReportSources(OrderReport{Splits: []SplitReport{{Items: []ItemReport{{Source: c.Source, Confidence: c.Confidence}}}}}, &result.Sources)
+			tallyReportSources(OrderReport{
+				ReviewThreshold: threshold,
+				Splits: []SplitReport{{
+					Items: []ItemReport{{
+						Source:      c.Source,
+						CacheSource: c.CacheSource,
+						Confidence:  c.Confidence,
+						NeedsReview: c.NeedsReview,
+					}},
+				}},
+			}, &result.Sources)
 		}
 	}
 	if len(processed) > 0 {
@@ -264,6 +278,7 @@ func (o *Orchestrator) processAmazonRefundGroup(
 			Splits:                  groupSplits,
 			GroupSize:               len(records),
 			GroupItems:              groupItems,
+			ReviewThreshold:         threshold,
 		}
 		result.OrderReports = append(result.OrderReports, groupReport)
 		if opts.OrderCallback != nil {

@@ -95,3 +95,40 @@ func TestBuildSplitResult_CopiesCategorizations(t *testing.T) {
 	cats[0].CategoryID = "mutated"
 	assert.Equal(t, "g", res.Categorizations[0].CategoryID)
 }
+
+func TestBuildSplitResult_UnassignedAndMixedSafety(t *testing.T) {
+	t.Run("all items unassigned emits no splits, empty category, and Unassigned notes", func(t *testing.T) {
+		order, cats := buildFixture()
+		for i := range cats {
+			cats[i].CategoryID = ""
+			cats[i].CategoryName = ""
+			cats[i].Source = categorizer.SourceNone
+			cats[i].NeedsReview = true
+		}
+		res, err := BuildSplitResult(order, &monarch.Transaction{ID: "T", Amount: -110}, toCategorizerItems(order), cats)
+		require.NoError(t, err)
+		assert.Nil(t, res.Splits)
+		assert.Empty(t, res.CategoryID)
+		assert.Empty(t, res.CategoryName)
+		assert.Contains(t, res.Notes, "Unassigned:\n")
+		assert.NotEqual(t, byte(':'), res.Notes[0])
+	})
+
+	t.Run("mixed mapped and unassigned items emits no splits with empty CategoryID and grouped notes", func(t *testing.T) {
+		order, cats := buildFixture()
+		cats[1].CategoryID = ""
+		cats[1].CategoryName = ""
+		cats[1].Source = categorizer.SourceNone
+		cats[1].NeedsReview = true
+
+		res, err := BuildSplitResult(order, &monarch.Transaction{ID: "T", Amount: -110}, toCategorizerItems(order), cats)
+		require.NoError(t, err)
+		assert.Nil(t, res.Splits, "mixed mapped + unassigned order must never emit a split with empty CategoryID")
+		assert.Empty(t, res.CategoryID)
+		assert.Empty(t, res.CategoryName)
+		assert.Contains(t, res.Notes, "Groceries:")
+		assert.Contains(t, res.Notes, "Unassigned:")
+		assert.Contains(t, res.Notes, "Personal:")
+		assert.Contains(t, res.Notes, "- Charger $30.00")
+	})
+}

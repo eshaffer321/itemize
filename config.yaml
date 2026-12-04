@@ -64,12 +64,13 @@ monarch:
   cookie: "${MONARCH_COOKIE}"
   sync_tag: "${MONARCH_SYNC_TAG}"       # Optional tag applied to synced transactions (e.g. "itemized")
   sync_tag_color: "#4A90D9"             # Hex color when creating sync_tag (or MONARCH_SYNC_TAG_COLOR)
-  review_low_confidence: true           # Flag low-confidence (<0.75) LLM items as NeedsReview=true (MONARCH_REVIEW_LOW_CONFIDENCE)
+  review_low_confidence: true           # Flag low-confidence LLM items as NeedsReview=true (MONARCH_REVIEW_LOW_CONFIDENCE)
 
 # OpenAI (or OpenAI-compatible) configuration — set base_url for Ollama, LM Studio, llama.cpp, or OpenRouter
 openai:
   api_key: "${OPENAI_API_KEY}"
   model: "gpt-6-luna"
+  # decisions_model: "gpt-6-luna"  # Optional override for CATEGORIZER_PROVIDER=openai-decisions (OPENAI_DECISIONS_MODEL)
   base_url: "${OPENAI_BASE_URL}"
 
 # Anthropic (Claude) configuration — used when CATEGORIZER_PROVIDER=anthropic
@@ -86,9 +87,11 @@ claude_cli:
 
 # Categorizer backend selection.
 # Leave provider empty to auto-detect from configured API keys or custom openai.base_url.
-# Set to "openai", "anthropic", or "claude-cli" to force a specific backend.
+# Set to "openai", "openai-decisions", "anthropic", or "claude-cli" to force a specific backend.
 categorizer:
   provider: "${CATEGORIZER_PROVIDER}"
+  # review_threshold: 0.75  # Optional override in (0, 1] (CATEGORIZER_REVIEW_THRESHOLD; defaults: 0.46/0.70 for openai-decisions, 0.75 for chat)
+  # explicit_review: true   # Optional override for explicit review (CATEGORIZER_EXPLICIT_REVIEW)
 
 # Storage configuration
 storage:

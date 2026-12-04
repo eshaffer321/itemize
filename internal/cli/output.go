@@ -233,16 +233,21 @@ func RenderOrderReport(w io.Writer, report sync.OrderReport, dryRun, verbose boo
 	if len(report.Splits) == 0 && report.Reason != "" {
 		_, _ = fmt.Fprintf(w, "  %s\n", st.wrap(ansiDim, report.Reason))
 	} else {
-		renderSplits(w, st, report.Splits, dryRun || verbose)
+		renderSplits(w, st, report.Splits, dryRun || verbose, report.ReviewThreshold)
 	}
 
 	for _, refund := range report.Refunds {
 		_, _ = fmt.Fprintf(w, "  %s\n", st.wrap(ansiCyan, fmt.Sprintf("Inline refund → %s", formatSignedAmount(refund.TransactionAmount))))
-		renderSplits(w, st, refund.Splits, dryRun || verbose)
+		t := refund.ReviewThreshold
+		if t <= 0 {
+			t = report.ReviewThreshold
+		}
+		renderSplits(w, st, refund.Splits, dryRun || verbose, t)
 	}
 }
 
-func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showAllItems bool) {
+func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showAllItems bool, threshold float64) {
+	threshold = sync.EffectiveReviewThreshold(threshold)
 	catWidth := 24
 	for _, s := range splits {
 		if len(s.CategoryName) > catWidth {
@@ -265,7 +270,7 @@ func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showA
 		}
 		for i := 0; i < limit; i++ {
 			item := s.Items[i]
-			line := formatItemLine(item, st)
+			line := formatItemLine(item, st, threshold)
 			_, _ = fmt.Fprintf(w, "    %s\n", line)
 		}
 		if len(s.Items) > limit {
@@ -274,7 +279,8 @@ func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showA
 	}
 }
 
-func formatItemLine(item sync.ItemReport, st outputStyler) string {
+func formatItemLine(item sync.ItemReport, st outputStyler, threshold float64) string {
+	threshold = sync.EffectiveReviewThreshold(threshold)
 	qty := ""
 	if item.Quantity > 1 {
 		qty = fmt.Sprintf(" (x%d)", item.Quantity)
@@ -284,13 +290,19 @@ func formatItemLine(item sync.ItemReport, st outputStyler) string {
 	if item.Source == "" {
 		return base
 	}
-	if item.Source == categorizer.SourceLLM && item.Confidence < sync.LowConfidenceThreshold {
+	if item.Source == categorizer.SourceNone {
+		return base + " " + st.wrap(ansiYellow, "[unassigned]")
+	}
+	if item.Source == categorizer.SourceLLM && (item.NeedsReview || item.Confidence < threshold) {
 		badge := fmt.Sprintf("[%s, ?%.2f]", item.Source, item.Confidence)
 		return base + " " + st.wrap(ansiYellow, badge)
 	}
-	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && item.Confidence < sync.LowConfidenceThreshold {
+	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && (item.NeedsReview || item.Confidence < threshold) {
 		badge := fmt.Sprintf("[cache:llm, ?%.2f]", item.Confidence)
 		return base + " " + st.wrap(ansiYellow, badge)
+	}
+	if item.NeedsReview {
+		return base + " " + st.wrap(ansiYellow, fmt.Sprintf("[%s]", item.Source))
 	}
 	return base + " " + st.wrap(ansiDim, fmt.Sprintf("[%s]", item.Source))
 }
@@ -299,7 +311,7 @@ func formatSplitMeta(items []sync.ItemReport) string {
 	if len(items) == 0 {
 		return ""
 	}
-	var rules, cache, user, llm int
+	var rules, cache, user, llm, unassigned int
 	for _, item := range items {
 		switch item.Source {
 		case categorizer.SourceRule:
@@ -310,6 +322,8 @@ func formatSplitMeta(items []sync.ItemReport) string {
 			user++
 		case categorizer.SourceLLM:
 			llm++
+		case categorizer.SourceNone:
+			unassigned++
 		}
 	}
 	countLabel := fmt.Sprintf("%d %s", len(items), pluralize(len(items), "item", "items"))
@@ -325,6 +339,9 @@ func formatSplitMeta(items []sync.ItemReport) string {
 	}
 	if user > 0 {
 		sources = append(sources, fmt.Sprintf("%d user", user))
+	}
+	if unassigned > 0 {
+		sources = append(sources, fmt.Sprintf("%d unassigned", unassigned))
 	}
 	if len(sources) == 0 {
 		return "(" + countLabel + ")"
@@ -375,6 +392,29 @@ func formatSignedAmount(amount float64) string {
 	return fmt.Sprintf("+$%.2f", amount)
 }
 
+func formatCategorizationSummaryLine(sources sync.SourceCounts, threshold float64, st outputStyler) (string, bool) {
+	total := sources.LLM + sources.Cache + sources.Rules + sources.User + sources.Unassigned
+	if total == 0 {
+		return "", false
+	}
+	line := fmt.Sprintf("Categorization: %d llm · %d cache · %d %s",
+		sources.LLM,
+		sources.Cache,
+		sources.Rules,
+		pluralize(sources.Rules, "rule", "rules"),
+	)
+	if sources.User > 0 {
+		line += fmt.Sprintf(" · %d user", sources.User)
+	}
+	if sources.Unassigned > 0 {
+		line += fmt.Sprintf(" · %d unassigned", sources.Unassigned)
+	}
+	if sources.LowConfidence > 0 {
+		line += " " + st.wrap(ansiYellow, fmt.Sprintf("(%d low-confidence <%.2f)", sources.LowConfidence, sync.EffectiveReviewThreshold(threshold)))
+	}
+	return line, true
+}
+
 func pluralize(n int, singular, plural string) string {
 	if n == 1 {
 		return singular
@@ -412,20 +452,7 @@ func FprintSyncSummary(w io.Writer, result *sync.Result, store storage.Repositor
 	parts = append(parts, fmt.Sprintf("Errors=%d", result.ErrorCount))
 	_, _ = fmt.Fprintf(w, "Summary: %s\n", strings.Join(parts, " "))
 
-	totalCategorized := result.Sources.LLM + result.Sources.Cache + result.Sources.Rules + result.Sources.User
-	if totalCategorized > 0 {
-		line := fmt.Sprintf("Categorization: %d llm · %d cache · %d %s",
-			result.Sources.LLM,
-			result.Sources.Cache,
-			result.Sources.Rules,
-			pluralize(result.Sources.Rules, "rule", "rules"),
-		)
-		if result.Sources.User > 0 {
-			line += fmt.Sprintf(" · %d user", result.Sources.User)
-		}
-		if result.Sources.LowConfidence > 0 {
-			line += " " + st.wrap(ansiYellow, fmt.Sprintf("(%d low-confidence <%.2f)", result.Sources.LowConfidence, sync.LowConfidenceThreshold))
-		}
+	if line, ok := formatCategorizationSummaryLine(result.Sources, result.ReviewThreshold, st); ok {
 		_, _ = fmt.Fprintln(w, line)
 	}
 

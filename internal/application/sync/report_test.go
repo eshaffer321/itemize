@@ -307,3 +307,52 @@ func (o *Orchestrator) processOrder(
 	)
 	return processed, skipped, err
 }
+
+func TestTallyReportSources_UnassignedNeedsReviewAndCustomThreshold(t *testing.T) {
+	rep := OrderReport{
+		ReviewThreshold: 0.46,
+		Splits: []SplitReport{
+			{
+				CategoryName: "Groceries",
+				Items: []ItemReport{
+					{Name: "Milk", Source: categorizer.SourceLLM, Confidence: 0.60},                                              // >= 0.46, not low confidence
+					{Name: "Abstain", Source: categorizer.SourceLLM, Confidence: 0.60, NeedsReview: true},                        // NeedsReview=true -> low confidence
+					{Name: "CachedLLM", Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.40},   // < 0.46 -> low confidence
+					{Name: "CachedUser", Source: categorizer.SourceCache, CacheSource: categorizer.SourceUser, Confidence: 0.10}, // confirmed -> not low confidence
+					{Name: "UnassignedItem", Source: categorizer.SourceNone, NeedsReview: true},                                  // SourceNone -> Unassigned
+				},
+			},
+		},
+		Refunds: []OrderReport{
+			{
+				Splits: []SplitReport{{
+					Items: []ItemReport{
+						{Name: "RefundMid", Source: categorizer.SourceLLM, Confidence: 0.60}, // inherits parent 0.46 threshold
+					},
+				}},
+			},
+		},
+	}
+
+	var counts SourceCounts
+	tallyReportSources(rep, &counts)
+	assert.Equal(t, 3, counts.LLM)
+	assert.Equal(t, 2, counts.Cache)
+	assert.Equal(t, 1, counts.Unassigned)
+	assert.Equal(t, 2, counts.LowConfidence)
+
+	// Verify buildSplitReports populates NeedsReview.
+	built := buildSplitReports(
+		nil,
+		"groc",
+		"Groceries",
+		"",
+		-20,
+		[]categorizer.Item{{Name: "Abstain", Price: 20, Quantity: 1}},
+		[]categorizer.ItemCategorization{{ItemName: "Abstain", CategoryID: "groc", CategoryName: "Groceries", Confidence: 0.6, NeedsReview: true, Source: categorizer.SourceLLM}},
+		nil,
+	)
+	require.Len(t, built, 1)
+	require.Len(t, built[0].Items, 1)
+	assert.True(t, built[0].Items[0].NeedsReview)
+}

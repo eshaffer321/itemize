@@ -14,10 +14,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -70,9 +72,10 @@ func (m MonarchConfig) IsReviewLowConfidenceEnabled() bool {
 
 // OpenAIConfig holds OpenAI (or OpenAI-compatible) API configuration.
 type OpenAIConfig struct {
-	APIKey  string `yaml:"api_key"`
-	Model   string `yaml:"model"`
-	BaseURL string `yaml:"base_url"`
+	APIKey         string `yaml:"api_key"`
+	Model          string `yaml:"model"`
+	DecisionsModel string `yaml:"decisions_model"`
+	BaseURL        string `yaml:"base_url"`
 }
 
 // AnthropicConfig holds Anthropic (Claude) API configuration.
@@ -88,15 +91,29 @@ type ClaudeCLIConfig struct {
 }
 
 // CategorizerConfig selects which LLM backend the categorizer uses and how
-// items are categorized. Provider may be "openai", "anthropic", "claude-cli",
-// or "" (auto-detect from configured API keys or custom OpenAI base_url).
+// items are categorized. Provider may be "openai", "openai-decisions",
+// "anthropic", "claude-cli", or "" (auto-detect from configured API keys or
+// custom OpenAI base_url).
 type CategorizerConfig struct {
 	Provider           string               `yaml:"provider"`
 	CacheEnabled       *bool                `yaml:"cache_enabled"`
 	MaxFewShotExamples *int                 `yaml:"max_few_shot_examples"`
+	ReviewThreshold    *float64             `yaml:"review_threshold"`
+	ExplicitReview     *bool                `yaml:"explicit_review"`
 	ExcludeCategories  []string             `yaml:"exclude_categories"`
 	PromptHints        []string             `yaml:"prompt_hints"`
 	Rules              []CategorizationRule `yaml:"rules"`
+}
+
+// ValidateReviewThreshold checks that an optional review threshold lies in (0, 1].
+func ValidateReviewThreshold(v *float64) error {
+	if v == nil {
+		return nil
+	}
+	if math.IsNaN(*v) || math.IsInf(*v, 0) || *v <= 0 || *v > 1 {
+		return fmt.Errorf("categorizer.review_threshold must be in (0, 1] (got %v)", *v)
+	}
+	return nil
 }
 
 // IsCacheEnabled reports whether persistent item categorization caching is enabled.
@@ -222,6 +239,17 @@ type LoggingConfig struct {
 
 // Load reads and parses the config file
 func Load(path string) (*Config, error) {
+	cfg, err := loadRaw(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateReviewThreshold(cfg.Categorizer.ReviewThreshold); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+func loadRaw(path string) (*Config, error) {
 	rootDir, configPath, err := validateConfigPath(path)
 	if err != nil {
 		return nil, err
@@ -306,7 +334,7 @@ func validateConfigPath(path string) (string, string, error) {
 
 // LoadFromEnv loads configuration from environment variables only
 func LoadFromEnv() *Config {
-	return &Config{
+	cfg := &Config{
 		Storage: StorageConfig{
 			DatabasePath: getEnv("MONARCH_DB_PATH", "monarch_sync.db"),
 		},
@@ -317,9 +345,10 @@ func LoadFromEnv() *Config {
 			ReviewLowConfidence: getEnvBoolPtr("MONARCH_REVIEW_LOW_CONFIDENCE"),
 		},
 		OpenAI: OpenAIConfig{
-			APIKey:  os.Getenv("OPENAI_API_KEY"),
-			Model:   getEnv("OPENAI_MODEL", "gpt-6-luna"),
-			BaseURL: strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
+			APIKey:         os.Getenv("OPENAI_API_KEY"),
+			Model:          getEnv("OPENAI_MODEL", "gpt-6-luna"),
+			DecisionsModel: strings.TrimSpace(os.Getenv("OPENAI_DECISIONS_MODEL")),
+			BaseURL:        strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
 		},
 		Anthropic: AnthropicConfig{
 			APIKey: firstNonEmpty(os.Getenv("ANTHROPIC_API_KEY"), os.Getenv("CLAUDE_API_KEY")),
@@ -364,6 +393,8 @@ func LoadFromEnv() *Config {
 			},
 		},
 	}
+	applyCategorizerEnvOverrides(cfg)
+	return cfg
 }
 
 // LoadOrEnv tries to load from config.yaml, falls back to environment variables
@@ -372,13 +403,15 @@ func LoadOrEnv() *Config {
 }
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
-// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, OPENAI_BASE_URL, ANTHROPIC_MODEL,
-// CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL, CATEGORIZER_PROVIDER, MONARCH_SYNC_TAG,
-// MONARCH_SYNC_TAG_COLOR, and MONARCH_REVIEW_LOW_CONFIDENCE environment variables
-// override config.yaml values. If path exists on disk but fails to parse, LoadWarning is
-// recorded on the returned Config instead of silently hiding the broken file.
+// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, OPENAI_DECISIONS_MODEL,
+// OPENAI_BASE_URL, ANTHROPIC_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
+// CATEGORIZER_PROVIDER, CATEGORIZER_REVIEW_THRESHOLD, CATEGORIZER_EXPLICIT_REVIEW,
+// MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR, and MONARCH_REVIEW_LOW_CONFIDENCE
+// environment variables override config.yaml values. If path exists on disk but
+// fails to parse, LoadWarning is recorded on the returned Config instead of
+// silently hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
-	cfg, err := Load(path)
+	cfg, err := loadRaw(path)
 	if err == nil {
 		if val, ok := os.LookupEnv("LOG_LEVEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.Observability.Logging.Level = strings.TrimSpace(val)
@@ -388,6 +421,9 @@ func LoadOrEnv_WithPath(path string) *Config {
 		}
 		if val, ok := os.LookupEnv("OPENAI_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.OpenAI.Model = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("OPENAI_DECISIONS_MODEL"); ok && strings.TrimSpace(val) != "" {
+			cfg.OpenAI.DecisionsModel = strings.TrimSpace(val)
 		}
 		if val, ok := os.LookupEnv("OPENAI_BASE_URL"); ok && strings.TrimSpace(val) != "" {
 			cfg.OpenAI.BaseURL = strings.TrimSpace(val)
@@ -404,6 +440,12 @@ func LoadOrEnv_WithPath(path string) *Config {
 		if val, ok := os.LookupEnv("CATEGORIZER_PROVIDER"); ok && strings.TrimSpace(val) != "" {
 			cfg.Categorizer.Provider = strings.TrimSpace(val)
 		}
+		applyCategorizerEnvOverrides(cfg)
+		if valErr := ValidateReviewThreshold(cfg.Categorizer.ReviewThreshold); valErr != nil {
+			cfg.Categorizer.ReviewThreshold = nil
+			appendLoadWarning(cfg, fmt.Sprintf("invalid %s: %v", path, valErr))
+			_, _ = fmt.Fprintf(os.Stderr, "Warning: %v (ignoring invalid review_threshold)\n", valErr)
+		}
 		if val, ok := os.LookupEnv("MONARCH_SYNC_TAG"); ok && strings.TrimSpace(val) != "" {
 			cfg.Monarch.SyncTag = strings.TrimSpace(val)
 		}
@@ -419,11 +461,58 @@ func LoadOrEnv_WithPath(path string) *Config {
 
 	fallback := LoadFromEnv()
 	if !errors.Is(err, os.ErrNotExist) {
-		fallback.LoadWarning = fmt.Sprintf("failed to parse %s: %v", path, err)
-		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", fallback.LoadWarning)
+		warn := fmt.Sprintf("failed to parse %s: %v", path, err)
+		prependLoadWarning(fallback, warn)
+		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", warn)
 	}
 	mergeDefaultOwnersOverlay(fallback)
 	return fallback
+}
+
+func applyCategorizerEnvOverrides(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	if raw, ok := os.LookupEnv("CATEGORIZER_REVIEW_THRESHOLD"); ok && strings.TrimSpace(raw) != "" {
+		trimmed := strings.TrimSpace(raw)
+		parsed, err := strconv.ParseFloat(trimmed, 64)
+		if err != nil {
+			appendLoadWarning(cfg, fmt.Sprintf("invalid CATEGORIZER_REVIEW_THRESHOLD %q: %v", trimmed, err))
+		} else if valErr := ValidateReviewThreshold(&parsed); valErr != nil {
+			appendLoadWarning(cfg, fmt.Sprintf("invalid CATEGORIZER_REVIEW_THRESHOLD %q: %v", trimmed, valErr))
+		} else {
+			cfg.Categorizer.ReviewThreshold = &parsed
+		}
+	}
+	if raw, ok := os.LookupEnv("CATEGORIZER_EXPLICIT_REVIEW"); ok && strings.TrimSpace(raw) != "" {
+		if b := getEnvBoolPtr("CATEGORIZER_EXPLICIT_REVIEW"); b != nil {
+			cfg.Categorizer.ExplicitReview = b
+		} else {
+			appendLoadWarning(cfg, fmt.Sprintf("invalid CATEGORIZER_EXPLICIT_REVIEW %q: expected true/false", strings.TrimSpace(raw)))
+		}
+	}
+}
+
+func appendLoadWarning(cfg *Config, warn string) {
+	if cfg == nil || strings.TrimSpace(warn) == "" {
+		return
+	}
+	if cfg.LoadWarning == "" {
+		cfg.LoadWarning = warn
+	} else {
+		cfg.LoadWarning += "; " + warn
+	}
+}
+
+func prependLoadWarning(cfg *Config, warn string) {
+	if cfg == nil || strings.TrimSpace(warn) == "" {
+		return
+	}
+	if cfg.LoadWarning == "" {
+		cfg.LoadWarning = warn
+	} else {
+		cfg.LoadWarning = warn + "; " + cfg.LoadWarning
+	}
 }
 
 func mergeDefaultOwnersOverlay(cfg *Config) {
@@ -436,11 +525,7 @@ func mergeDefaultOwnersOverlay(cfg *Config) {
 	}
 	if err := MergeOwnersFromFile(cfg, ownersPath); err != nil {
 		warn := err.Error()
-		if cfg.LoadWarning == "" {
-			cfg.LoadWarning = warn
-		} else {
-			cfg.LoadWarning += "; " + warn
-		}
+		appendLoadWarning(cfg, warn)
 		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s\n", warn)
 	}
 }

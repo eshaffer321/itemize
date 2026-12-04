@@ -215,7 +215,7 @@ func TestReview_Policy_CachedAndRuleItemsAreNotLow(t *testing.T) {
 		{CategoryID: "a", Confidence: 0.1, Source: categorizer.SourceCache},
 		{CategoryID: "b", Confidence: 0.1, Source: categorizer.SourceRule},
 	}
-	assert.False(t, hasLowConfidenceLLMItem(cats))
+	assert.False(t, hasLowConfidenceLLMItem(cats, LowConfidenceThreshold))
 }
 
 func TestReview_DryRun_NeverWritesAndFlagsRequest(t *testing.T) {
@@ -469,7 +469,7 @@ func TestReview_UnmappedLLMCategoryTriggersReviewLow(t *testing.T) {
 	cats := []categorizer.ItemCategorization{
 		{ItemName: "Mystery", CategoryID: "", Confidence: 0.95, Source: categorizer.SourceLLM},
 	}
-	assert.True(t, hasLowConfidenceLLMItem(cats), "empty CategoryID from LLM must trigger -review-low")
+	assert.True(t, hasLowConfidenceLLMItem(cats, LowConfidenceThreshold), "empty CategoryID from LLM must trigger -review-low")
 }
 
 func TestReview_WalmartSkippedPurchasePlusSkippedRefundReturnsUserSkip(t *testing.T) {
@@ -570,4 +570,67 @@ func TestReview_Policy_CachedLowConfidenceLLMStillPrompts(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, res2.Processed)
 	assert.True(t, prompted, "repeat purchase of an unconfirmed low-confidence LLM cache hit must trigger review")
+}
+
+func TestApplyReviewEdits_ClearsNeedsReviewAndCacheSource(t *testing.T) {
+	before := []categorizer.ItemCategorization{
+		{
+			ItemName:     "Mystery Gadget",
+			CategoryID:   "elec",
+			CategoryName: "Electronics",
+			Confidence:   0.52,
+			NeedsReview:  true,
+			Source:       categorizer.SourceCache,
+			CacheSource:  categorizer.SourceLLM,
+		},
+	}
+	dec := ReviewDecision{
+		Action: ReviewApprove,
+		Categorizations: []categorizer.ItemCategorization{
+			{
+				ItemName:     "Mystery Gadget",
+				CategoryID:   "home",
+				CategoryName: "Home",
+				Confidence:   0.52,
+				NeedsReview:  true,
+				Source:       categorizer.SourceCache,
+				CacheSource:  categorizer.SourceLLM,
+			},
+		},
+		SaveOverrides: true,
+	}
+	normalized, overrides, edited, _ := applyReviewEdits(before, dec)
+	require.Len(t, normalized, 1)
+	assert.Equal(t, categorizer.SourceUser, normalized[0].Source)
+	assert.Equal(t, 1.0, normalized[0].Confidence)
+	assert.False(t, normalized[0].NeedsReview, "NeedsReview must be cleared on user edit")
+	assert.Empty(t, normalized[0].CacheSource, "CacheSource must be cleared on user edit")
+	assert.Equal(t, []string{"Mystery Gadget"}, edited)
+	assert.Len(t, overrides, 1)
+}
+
+func TestReview_CustomReviewThresholdPropagatesToPolicyAndRequest(t *testing.T) {
+	h, _, _, order, txns := rvSimpleSetup(t, 0.55)
+	// With default 0.75 threshold, 0.55 prompts; with custom 0.46 threshold, 0.55 is skipped by -review-low.
+	prompted := false
+	h.SetReviewer(func(_ context.Context, _ ReviewRequest) (ReviewDecision, error) {
+		prompted = true
+		return ReviewDecision{Action: ReviewApprove}, nil
+	}, ReviewPolicy{OnlyLowConfidence: true, ReviewThreshold: 0.46})
+
+	res, err := h.ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, true)
+	require.NoError(t, err)
+	assert.True(t, res.Processed)
+	assert.False(t, prompted, "0.55 >= 0.46 should not prompt under -review-low")
+
+	// When prompted (e.g. 0.40 < 0.46), ReviewRequest carries ReviewThreshold=0.46.
+	h2, _, _, order2, txns2 := rvSimpleSetup(t, 0.40)
+	var sawThreshold float64
+	h2.SetReviewer(func(_ context.Context, req ReviewRequest) (ReviewDecision, error) {
+		sawThreshold = req.ReviewThreshold
+		return ReviewDecision{Action: ReviewApprove}, nil
+	}, ReviewPolicy{OnlyLowConfidence: true, ReviewThreshold: 0.46})
+	_, err = h2.ProcessOrder(context.Background(), order2, txns2, map[string]bool{}, rvCategories, nil, true)
+	require.NoError(t, err)
+	assert.Equal(t, 0.46, sawThreshold)
 }

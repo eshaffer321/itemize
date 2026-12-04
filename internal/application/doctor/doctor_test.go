@@ -440,4 +440,39 @@ func TestRun_ZeroAPIKeyLLMDisplayAndFixHints(t *testing.T) {
 		assert.Equal(t, StatusFail, report.Checks[0].Status)
 		assert.Contains(t, report.Checks[0].Fix, "valid http:// or https:// URL")
 	})
+
+	t.Run("model-less backend renders provider without trailing parens and uses FixHint from status", func(t *testing.T) {
+		reportOnline, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{Provider: "rules-only", Model: "   "}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, reportOnline.Checks, 1)
+		assert.Equal(t, StatusOK, reportOnline.Checks[0].Status)
+		assert.Equal(t, "rules-only", reportOnline.Checks[0].Detail)
+
+		reportOffline, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{
+					Provider:      "rules-only",
+					Model:         "",
+					OfflineDetail: "rules-only mode (no model required)",
+				}, nil
+			},
+		}, Options{Filter: filter, Offline: true})
+		require.NoError(t, err)
+		require.Len(t, reportOffline.Checks, 1)
+		assert.Equal(t, "rules-only · rules-only mode (no model required)", reportOffline.Checks[0].Detail)
+
+		reportFixHint, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{FixHint: "custom backend hint"}, errors.New("backend boom")
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, reportFixHint.Checks, 1)
+		assert.Equal(t, StatusFail, reportFixHint.Checks[0].Status)
+		assert.Equal(t, "custom backend hint", reportFixHint.Checks[0].Fix)
+	})
 }

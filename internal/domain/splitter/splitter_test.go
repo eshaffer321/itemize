@@ -914,3 +914,69 @@ func TestSplitter_SplitOrder_SingleAndMultiCategoryWithProvenance(t *testing.T) 
 		assert.Equal(t, categorizer.SourceRule, res.Categorizations[1].Source)
 	})
 }
+
+func TestSplitter_CreateSplitsAndSingleInfo_UnassignedSafety(t *testing.T) {
+	tx := &monarch.Transaction{ID: "TXN-UNASSIGNED", Amount: -15.00}
+	cats := []categorizer.Category{
+		{ID: "cat_groc", Name: "Groceries"},
+	}
+
+	t.Run("all items unassigned returns nil splits and Unassigned notes", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-U1",
+			date:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+			total:    15.00,
+			subtotal: 15.00,
+			items:    []providers.OrderItem{&mockOrderItem{name: "Mystery", price: 15.00, quantity: 1}},
+		}
+		capCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Mystery", CategoryID: "", CategoryName: "", Source: categorizer.SourceNone, NeedsReview: true},
+				},
+			},
+		}
+		sp := NewSplitter(capCat)
+		splits, err := sp.CreateSplits(context.Background(), order, tx, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, splits)
+
+		catID, notes, err := sp.GetSingleCategoryInfo(context.Background(), order, cats)
+		require.NoError(t, err)
+		assert.Empty(t, catID)
+		assert.Contains(t, notes, "Unassigned:\n")
+		assert.Contains(t, notes, "- Mystery $15.00")
+	})
+
+	t.Run("mixed mapped and unassigned returns nil splits and grouped notes", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-U2",
+			date:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+			total:    15.00,
+			subtotal: 15.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Milk", price: 5.00, quantity: 1},
+				&mockOrderItem{name: "Mystery", price: 10.00, quantity: 1},
+			},
+		}
+		capCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceRule},
+					{ItemName: "Mystery", CategoryID: "", CategoryName: "", Source: categorizer.SourceNone, NeedsReview: true},
+				},
+			},
+		}
+		sp := NewSplitter(capCat)
+		splits, err := sp.CreateSplits(context.Background(), order, tx, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, splits, "CreateSplits must never emit a split with empty CategoryID")
+
+		catID, notes, err := sp.GetSingleCategoryInfo(context.Background(), order, cats)
+		require.NoError(t, err)
+		assert.Empty(t, catID)
+		assert.Contains(t, notes, "Groceries:")
+		assert.Contains(t, notes, "Unassigned:")
+		assert.Contains(t, notes, "- Mystery $10.00")
+	})
+}

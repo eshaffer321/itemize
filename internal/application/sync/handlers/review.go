@@ -56,6 +56,7 @@ type ReviewRequest struct {
 	// TransactionCount is the number of Monarch transactions backing this order.
 	TransactionCount int
 	DryRun           bool
+	ReviewThreshold  float64
 }
 
 // ItemOverride records one item the user moved to another category.
@@ -88,8 +89,9 @@ type ReviewFunc func(ctx context.Context, req ReviewRequest) (ReviewDecision, er
 // ReviewPolicy controls which orders are shown to the reviewer.
 type ReviewPolicy struct {
 	// OnlyLowConfidence limits review to orders with an LLM-sourced item below
-	// LowConfidenceThreshold. When false every order is reviewed.
+	// ReviewThreshold (or LowConfidenceThreshold when <= 0). When false every order is reviewed.
 	OnlyLowConfidence bool
+	ReviewThreshold   float64
 }
 
 // ReviewOutcome is attached to a ProcessResult when a review took place.
@@ -151,11 +153,11 @@ func (r *reviewer) shouldReview(res *splitter.SplitResult) bool {
 	if !r.policy.OnlyLowConfidence {
 		return true
 	}
-	return hasLowConfidenceLLMItem(res.Categorizations)
+	return hasLowConfidenceLLMItem(res.Categorizations, r.policy.ReviewThreshold)
 }
 
-func hasLowConfidenceLLMItem(cats []categorizer.ItemCategorization) bool {
-	return categorizer.HasLowConfidenceLLM(cats, LowConfidenceThreshold)
+func hasLowConfidenceLLMItem(cats []categorizer.ItemCategorization, threshold float64) bool {
+	return categorizer.HasLowConfidenceLLM(cats, threshold)
 }
 
 // llmItemNames returns names of items whose categorization came from the LLM
@@ -188,6 +190,10 @@ func (r *reviewer) gate(
 	if !r.shouldReview(res) {
 		return res, nil, nil, nil
 	}
+	threshold := r.policy.ReviewThreshold
+	if threshold <= 0 {
+		threshold = LowConfidenceThreshold
+	}
 	dec, err := r.review(ctx, ReviewRequest{
 		Order:            order,
 		Transaction:      tx,
@@ -197,6 +203,7 @@ func (r *reviewer) gate(
 		Consolidating:    consolidating,
 		TransactionCount: txCount,
 		DryRun:           dryRun,
+		ReviewThreshold:  threshold,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("review: %w", err)
@@ -250,6 +257,8 @@ func applyReviewEdits(
 		}
 		normalized[i].Source = categorizer.SourceUser
 		normalized[i].Confidence = 1.0
+		normalized[i].NeedsReview = false
+		normalized[i].CacheSource = ""
 		edited = append(edited, name)
 
 		save := dec.SaveOverrides

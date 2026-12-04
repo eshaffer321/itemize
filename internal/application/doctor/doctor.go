@@ -94,6 +94,7 @@ type LLMStatus struct {
 	Model         string
 	Endpoint      string
 	OfflineDetail string
+	FixHint       string
 	Warnings      []string
 }
 
@@ -437,7 +438,11 @@ func runCategorizerCheck(
 	if err != nil {
 		res.Status = StatusFail
 		res.Detail = conciseErr(err, timeout)
-		res.Fix = categorizerFixHint(cfg)
+		fix := strings.TrimSpace(llmStatus.FixHint)
+		if fix == "" {
+			fix = clients.CategorizerFixHint(cfg)
+		}
+		res.Fix = fix
 		res.DurationMs = time.Since(started).Milliseconds()
 		return res
 	}
@@ -447,7 +452,10 @@ func runCategorizerCheck(
 	allWarnings := append([]string(nil), llmStatus.Warnings...)
 	allWarnings = append(allWarnings, ruleWarnings...)
 
-	base := fmt.Sprintf("%s (%s)", llmStatus.Provider, llmStatus.Model)
+	base := llmStatus.Provider
+	if model := strings.TrimSpace(llmStatus.Model); model != "" {
+		base = fmt.Sprintf("%s (%s)", llmStatus.Provider, model)
+	}
 	if endpoint := strings.TrimSpace(llmStatus.Endpoint); endpoint != "" {
 		base += " · " + endpoint
 	}
@@ -581,35 +589,6 @@ func runProviderCheck(
 	}
 	res.DurationMs = time.Since(started).Milliseconds()
 	return res
-}
-
-func categorizerFixHint(cfg *config.Config) string {
-	provider := strings.ToLower(strings.TrimSpace(cfg.GetAPIKey(cfg.Categorizer.Provider, "CATEGORIZER_PROVIDER")))
-	openBaseURL := strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL"))
-	invalidBaseURL := openBaseURL != "" && clients.ValidateOpenAIBaseURL(openBaseURL) != nil
-	hasCustomBaseURL := clients.IsCustomOpenAIBaseURL(openBaseURL)
-	switch provider {
-	case "openai":
-		if invalidBaseURL {
-			return `set OPENAI_BASE_URL to a valid http:// or https:// URL (or unset it)`
-		}
-		if hasCustomBaseURL {
-			return `verify OPENAI_BASE_URL is reachable (and set OPENAI_API_KEY if required by your endpoint)`
-		}
-		return `export OPENAI_API_KEY="sk-..."`
-	case "anthropic":
-		return `export ANTHROPIC_API_KEY="sk-ant-..."`
-	case "claude-cli":
-		return `install Claude Code CLI and run 'claude auth login' (or set CLAUDE_CLI_BINARY)`
-	default:
-		if invalidBaseURL {
-			return `set OPENAI_BASE_URL to a valid http:// or https:// URL (or unset it)`
-		}
-		if hasCustomBaseURL {
-			return `verify OPENAI_BASE_URL is reachable (and set OPENAI_API_KEY if required by your endpoint)`
-		}
-		return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli`
-	}
 }
 
 func targetKey(provider, account string) string {

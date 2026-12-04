@@ -103,6 +103,13 @@ func TestCombinedSyncSummaryAndBanners_Output(t *testing.T) {
 	assert.Contains(t, got, "Categorization: 4 llm · 47 cache · 2 rules")
 	assert.Contains(t, got, "Fix: itemize target set-session -account default")
 	assert.NotContains(t, got, "\033[")
+
+	// Combined summary with unassigned items and custom ReviewThreshold
+	buf.Reset()
+	multiRes.ReviewThreshold = 0.46
+	multiRes.Sources = sync.SourceCounts{Unassigned: 3, LowConfidence: 1}
+	FprintCombinedSyncSummary(&buf, multiRes, nil, true)
+	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 3 unassigned (1 low-confidence <0.46)")
 }
 
 func TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates(t *testing.T) {

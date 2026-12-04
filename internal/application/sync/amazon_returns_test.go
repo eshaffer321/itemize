@@ -213,3 +213,44 @@ func TestProcessAmazonReturnsHonorsFiltersAndNilGuards(t *testing.T) {
 	assert.Zero(t, result.RefundSkippedCount)
 	assert.False(t, returnFallsWithinLookback(amazonprovider.ReturnRecord{}, 14, now))
 }
+
+func TestProcessAmazonReturnsGroupPreservesCacheSourceNeedsReviewAndThreshold(t *testing.T) {
+	now := time.Date(2026, time.July, 17, 15, 30, 0, 0, time.UTC)
+	issuedAt := time.Date(2026, time.July, 3, 0, 0, 0, 0, time.UTC)
+	records := []amazonprovider.ReturnRecord{
+		{OrderID: "112-1111111-2222222", RMAID: "D1RRMA", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{ASIN: "B0ONE", Name: "Item One", Price: 13.59}}},
+		{OrderID: "112-1111111-2222222", RMAID: "D2RRMA", RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{ASIN: "B0TWO", Name: "Item Two", Price: 13.59}}},
+	}
+	temporary := &monarch.TransactionCategory{ID: "temp-amazon", Name: "[TEMP] Amazon"}
+	transactions := []*monarch.Transaction{
+		{ID: "refund-1", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: temporary},
+		{ID: "refund-2", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: temporary},
+	}
+
+	// Build a categorizer with a 0.46 ReviewThreshold and seed a 0.60 LLM cache entry + a 0.35 LLM cache entry.
+	memCache := categorizer.NewMemoryCache()
+	memCache.SetEntry("item one", "Item One", "kid-needs", "Kid Needs", "gpt-6-luna", 0.60)
+	memCache.SetEntry("item two", "Item Two", "kid-needs", "Kid Needs", "gpt-6-luna", 0.35)
+
+	cat := categorizer.NewCategorizer(nil, memCache, "gpt-6-luna")
+	cat.SetReviewThreshold(0.46)
+	spl := splitter.NewSplitter(cat)
+	transactionMatcher := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
+
+	orchestrator := &Orchestrator{
+		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, &splitterAdapter{spl}, &processOrderTestMonarch{}, slog.Default()),
+		syncMeta:      handlers.SyncMetadataConfig{ReviewThreshold: 0.46},
+		logger:        slog.Default(),
+		storage:       storage.NewMockRepository(),
+	}
+	result := &Result{ReviewThreshold: 0.46}
+
+	orchestrator.processAmazonReturns(context.Background(), records, transactions, map[string]bool{}, []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{DryRun: true, LookbackDays: 14}, now, result)
+
+	assert.Equal(t, 2, result.RefundProcessedCount)
+	assert.Equal(t, 2, result.Sources.Cache)
+	// Only Item Two (0.35 < 0.46) is low confidence; Item One (0.60 >= 0.46) is not.
+	assert.Equal(t, 1, result.Sources.LowConfidence)
+	require.Len(t, result.OrderReports, 1)
+	assert.Equal(t, 0.46, result.OrderReports[0].ReviewThreshold)
+}

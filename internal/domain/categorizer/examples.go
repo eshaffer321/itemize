@@ -138,6 +138,84 @@ func tokenOverlap(a, b map[string]struct{}) (shared int, jaccard float64) {
 	return shared, float64(shared) / float64(union)
 }
 
+// SelectFewShotExamples validates, deduplicates, ranks, and caps candidate
+// examples against active Monarch categories and the current item batch.
+func SelectFewShotExamples(batch []Item, categories []Category, candidates []Example, limit int) []Example {
+	return selectFewShotExamples(batch, categories, candidates, limit)
+}
+
+// ShortlistCategories picks up to maxChoices candidate categories for item using
+// lightweight lexical matching against category names, group names, retailer
+// hints, and confirmed examples. It operates strictly on real Monarch categories
+// and enforces a floor of min(len(categories), 2) choices when maxChoices > 0.
+func ShortlistCategories(item Item, categories []Category, examples []Example, maxChoices int) (shortlisted []Category, truncated bool) {
+	if len(categories) == 0 {
+		return nil, false
+	}
+	if maxChoices <= 0 || maxChoices >= len(categories) {
+		out := append([]Category(nil), categories...)
+		return out, false
+	}
+
+	limit := maxChoices
+	if floor := min(len(categories), 2); limit < floor {
+		limit = floor
+	}
+
+	queryTokens := tokenizeMeaningful(item.Name, item.RetailerCategory)
+	exampleBoost := make(map[string]int)
+	if len(queryTokens) > 0 {
+		for _, ex := range examples {
+			if strings.TrimSpace(ex.CategoryID) == "" {
+				continue
+			}
+			exTokens := tokenizeMeaningful(ex.ItemName)
+			shared, _ := tokenOverlap(queryTokens, exTokens)
+			if shared > 0 {
+				exampleBoost[ex.CategoryID] += shared * 3
+			}
+		}
+	}
+
+	type scoredCat struct {
+		cat   Category
+		score int
+		idx   int
+	}
+	scored := make([]scoredCat, len(categories))
+	for i, c := range categories {
+		s := exampleBoost[c.ID]
+		catTokens := tokenizeMeaningful(c.Name, c.GroupName)
+		for qt := range queryTokens {
+			for ct := range catTokens {
+				if qt == ct {
+					s += 4
+				} else if len(qt) >= 3 && len(ct) >= 3 && (strings.Contains(ct, qt) || strings.Contains(qt, ct)) {
+					s += 2
+				}
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(c.Name)) {
+		case "groceries", "household supplies", "personal care", "health & wellness", "home improvement", "shopping":
+			s++
+		}
+		scored[i] = scoredCat{cat: c, score: s, idx: i}
+	}
+
+	sort.SliceStable(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
+		}
+		return scored[i].idx < scored[j].idx
+	})
+
+	out := make([]Category, 0, limit)
+	for i := 0; i < limit && i < len(scored); i++ {
+		out = append(out, scored[i].cat)
+	}
+	return out, len(out) < len(categories)
+}
+
 // selectFewShotExamples validates, deduplicates, ranks, and caps candidate
 // examples against active Monarch categories and the current item batch.
 func selectFewShotExamples(batch []Item, categories []Category, candidates []Example, limit int) []Example {

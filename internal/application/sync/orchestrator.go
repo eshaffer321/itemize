@@ -23,6 +23,7 @@ func (o *Orchestrator) handleResult(
 ) (bool, bool, *OrderReport, error) {
 	now := o.nowTime()
 	report := buildOrderReportAt(order, result, err, categoryNameLookup(monarchCategories), now)
+	report.ReviewThreshold = o.reviewThreshold()
 
 	if err != nil {
 		o.logger.Error("Handler error", "order_id", order.GetID(), "error", err)
@@ -270,7 +271,8 @@ func (o *Orchestrator) reserveClaimedTransactions(
 // Run executes the sync process for the configured provider
 func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	result := &Result{
-		Errors: make([]error, 0),
+		Errors:          make([]error, 0),
+		ReviewThreshold: o.reviewThreshold(),
 	}
 
 	o.logger.Debug("Starting sync",

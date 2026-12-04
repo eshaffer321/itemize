@@ -12,6 +12,35 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-04: Terminal 429 quota errors retried, mixed/unassigned splits emitted empty `CategoryID`, and `NeedsReview`/`SourceNone` dropped on reconciliation & review edits
+
+**Description:**
+1. `llmerr.APIError.IsRetryable()` treated every HTTP `429` as transient, causing terminal quota/billing/daily exhaustion responses (`insufficient_quota`, `credit_balance_exhausted`, `daily_limit_exceeded`) to sleep and retry unnecessarily.
+2. `splitter.BuildSplitResult`, `CreateSplits`, and `GetSingleCategoryInfo` could emit `*monarch.TransactionSplit` entries with `CategoryID == ""` on mixed mapped+unassigned orders or format notes as `":\n..."` when all items were unassigned (`CategoryID == ""`).
+3. `storage.OrderItem` and sync persistence/reconciliation (`recording.go`, `reconciliation.go`, `amazon_returns.go`) did not persist `NeedsReview` or `CacheSource`, did not mark `SourceNone` items `Unmapped`, and `recordCategorizations` fell back to `item.Category` as `CategoryID` when an item was unassigned under `SourceNone`.
+4. Interactive review (`handlers/review.go` `applyReviewEdits` and `cli/review.go`) preserved stale `NeedsReview` flags after user edits, allowed `[a]pprove` when items still had `CategoryID == ""`, and rendered `$0`/blank amounts in `proposalSplits` for mixed/unassigned proposals.
+
+**Test Case:**
+- `TestIsRetryableStatus_AndAPIErrorIsRetryable/terminal_429_quota/billing/daily-limit_codes_are_not_retryable` (`internal/adapters/clients/llmerr/error_test.go`)
+- `TestDoWithOptions_Terminal429NeverRetries` (`internal/adapters/clients/llmretry/retry_test.go`)
+- `TestBuildSplitResult_UnassignedAndMixedSafety` (`internal/domain/splitter/build_test.go`) and `TestSplitter_CreateSplitsAndSingleInfo_UnassignedSafety` (`internal/domain/splitter/splitter_test.go`)
+- `TestRecordCategorizations_SourceNoneAndEmptyCategoryPreserved` (`internal/application/sync/reconciliation_test.go`)
+- `TestProcessAmazonReturnsGroupPreservesCacheSourceNeedsReviewAndThreshold` (`internal/application/sync/amazon_returns_test.go`)
+- `TestTallyReportSources_UnassignedNeedsReviewAndCustomThreshold` (`internal/application/sync/report_test.go`)
+- `TestApplyReviewEdits_ClearsNeedsReviewAndCacheSource` (`internal/application/sync/handlers/review_test.go`)
+- `TestTerminalReviewer_UnassignedBlockedUntilEditedAndPreviewSplitsProportional` (`internal/cli/review_test.go`)
+
+**Fix Applied:**
+- Marked HTTP `429` with `insufficient_quota`, `credit_balance_exhausted`, or `daily_limit_exceeded` non-retryable in `llmerr.APIError.IsRetryable()`.
+- Guarded `splitter.BuildSplitResult`, `CreateSplits`, and `GetSingleCategoryInfo` to never emit splits with empty `CategoryID`, falling back to grouped/unassigned notes (`"Unassigned:\n..."`) so handlers update notes-only with `NeedsReview=true`.
+- Added `NeedsReview` and `CacheSource` to `storage.OrderItem`, preserved them across `recording.go`, `reconciliation.go`, and `amazon_returns.go`, and marked `SourceNone` items `Unmapped`.
+- Cleared `NeedsReview`/`CacheSource` on interactive user edits, blocked `[a]pprove` while unassigned items remain, labeled `""` as `"(unassigned)"`, and computed proportional preview split totals in `proposalSplits`.
+
+**Verification:**
+- Each regression test failed before its fix and passes under `go test -race ./...` after the fix.
+
+---
+
 ### 2026-12-04: Cached unconfirmed LLM guesses masked low confidence as `1.0` on repeat purchases
 
 **Description:**

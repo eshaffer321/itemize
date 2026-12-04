@@ -153,7 +153,7 @@ itemize target -account default -days 14
 itemize sync -providers costco,amazon:wife -dry-run
 itemize sync -exclude walmart
 
-# Review splits interactively before writing (or only when LLM confidence < 0.75)
+# Review splits interactively before writing (or only when flagged/low-confidence)
 itemize costco -interactive -days 7
 itemize walmart -review-low -days 14
 

@@ -19,6 +19,9 @@ type SyncMetadataConfig struct {
 	// ReviewLowConfidence controls whether low-confidence LLM categorizations
 	// mark synced transactions as NeedsReview=true. Defaults to true when nil.
 	ReviewLowConfidence *bool
+	// ReviewThreshold overrides the confidence threshold below which items are
+	// flagged for review (values <= 0 default to categorizer.LowConfidenceThreshold).
+	ReviewThreshold float64
 	// OwnerUserID configures Monarch transaction ownership:
 	//   - nil: leave existing Monarch owner untouched
 	//   - pointer to "": set owner to Shared (JSON null)
@@ -132,7 +135,7 @@ func ShouldReviewOrder(
 	if !hasValidCategory {
 		return true
 	}
-	return categorizer.HasLowConfidenceLLM(cats, categorizer.LowConfidenceThreshold)
+	return categorizer.HasLowConfidenceLLM(cats, cfg.ReviewThreshold)
 }
 
 // MergeTagIDs preserves all existing non-empty tag IDs on a transaction in order,

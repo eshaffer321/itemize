@@ -33,6 +33,18 @@ func convertOrderItems(items []providers.OrderItem) []storage.OrderItem {
 // attachItemCategorizations enriches stored OrderItem rows with categorization
 // provenance (Source, Confidence, Category) so pending-to-posted reconciliation
 // can preserve the original NeedsReview decision without calling the LLM again.
+func applyItemCategorization(dst *storage.OrderItem, cat categorizer.ItemCategorization) {
+	dst.Source = cat.Source
+	dst.CacheSource = cat.CacheSource
+	dst.Confidence = cat.Confidence
+	dst.CategoryID = cat.CategoryID
+	dst.NeedsReview = cat.NeedsReview
+	dst.Unmapped = cat.CategoryID == "" && cat.Source != ""
+	if dst.Category == "" && cat.CategoryName != "" {
+		dst.Category = cat.CategoryName
+	}
+}
+
 func attachItemCategorizations(
 	stored []storage.OrderItem,
 	catItems []categorizer.Item,
@@ -43,13 +55,7 @@ func attachItemCategorizations(
 	}
 	if len(cats) == len(stored) {
 		for i := range stored {
-			stored[i].Source = cats[i].Source
-			stored[i].Confidence = cats[i].Confidence
-			stored[i].CategoryID = cats[i].CategoryID
-			stored[i].Unmapped = cats[i].Source == categorizer.SourceLLM && cats[i].CategoryID == ""
-			if stored[i].Category == "" && cats[i].CategoryName != "" {
-				stored[i].Category = cats[i].CategoryName
-			}
+			applyItemCategorization(&stored[i], cats[i])
 		}
 		return stored
 	}
@@ -67,13 +73,7 @@ func attachItemCategorizations(
 			}
 			if name == stored[i].Name {
 				used[j] = true
-				stored[i].Source = cat.Source
-				stored[i].Confidence = cat.Confidence
-				stored[i].CategoryID = cat.CategoryID
-				stored[i].Unmapped = cat.Source == categorizer.SourceLLM && cat.CategoryID == ""
-				if stored[i].Category == "" && cat.CategoryName != "" {
-					stored[i].Category = cat.CategoryName
-				}
+				applyItemCategorization(&stored[i], cat)
 				break
 			}
 		}

@@ -477,3 +477,59 @@ func TestOrchestratorReview_AmazonRefundGroup_EditUnifiesCategoriesAndSkipRollsB
 		assert.Equal(t, "elec", c2.CategoryID)
 	})
 }
+
+func TestNewOrchestrator_PropagatesCategorizerReviewThreshold(t *testing.T) {
+	llm := &stubLLMChat{
+		response: `{"categorizations":[{"item_name":"USB Cable","category_id":"groc","category_name":"Groceries","confidence":0.60}]}`,
+	}
+	cat := categorizer.NewCategorizer(llm, nil, "test-model")
+	cat.SetReviewThreshold(0.46)
+	orch := NewOrchestrator(
+		&MockProvider{},
+		&clients.Clients{
+			Monarch:     &monarch.Client{},
+			Categorizer: cat,
+		},
+		storage.NewMockRepository(),
+		reconciliationTestLogger(),
+	)
+	assert.Equal(t, 0.46, orch.syncMeta.ReviewThreshold)
+	assert.Equal(t, 0.46, orch.reviewThreshold())
+
+	// Replace simpleHandler monarch client with stub to avoid real HTTP calls, keeping syncMeta from NewOrchestrator.
+	hm := &stubHandlerMonarch{}
+	orch.simpleHandler = handlers.NewSimpleHandler(orch.matcher, &splitterAdapter{orch.splitter}, hm, reconciliationTestLogger())
+	orch.applySyncMetadataConfig()
+
+	prompted := false
+	opts := Options{
+		ReviewLow: true,
+		Reviewer: func(_ context.Context, _ handlers.ReviewRequest) (handlers.ReviewDecision, error) {
+			prompted = true
+			return handlers.ReviewDecision{Action: handlers.ReviewApprove}, nil
+		},
+	}
+	orch.configureReview(opts)
+
+	now := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	order := &mockSimpleOrder{
+		id: "ORD-THRESH", date: now, total: 10, subtotal: 10, providerName: "Costco",
+		items: []providers.OrderItem{&mockOrderItem{name: "USB Cable", price: 10, quantity: 1}},
+	}
+	tx := &monarch.Transaction{ID: "tx-thresh", Amount: -10, Date: toMonarchDate(now)}
+
+	_, _, report, err := orch.processOrderWithReport(
+		context.Background(), order, []*monarch.Transaction{tx}, map[string]bool{}, reviewTestCatList, reviewTestMonarchCats, opts,
+	)
+	require.NoError(t, err)
+	assert.False(t, prompted, "0.60 >= 0.46 must not trigger -review-low")
+	require.NotNil(t, report)
+	assert.Equal(t, 0.46, report.ReviewThreshold)
+	require.NotNil(t, hm.updatedParam)
+	require.NotNil(t, hm.updatedParam.NeedsReview)
+	assert.False(t, *hm.updatedParam.NeedsReview, "0.60 >= 0.46 must not set Monarch NeedsReview")
+
+	res := &Result{ReviewThreshold: orch.reviewThreshold()}
+	orch.recordOrderReport(res, opts, *report)
+	assert.Equal(t, 0, res.Sources.LowConfidence)
+}

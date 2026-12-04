@@ -74,6 +74,10 @@ func TestShouldReviewOrder(t *testing.T) {
 
 	disabled := false
 	assert.False(t, ShouldReviewOrder(lowConf, false, SyncMetadataConfig{ReviewLowConfidence: &disabled}))
+
+	// Custom ReviewThreshold overrides default 0.75
+	assert.False(t, ShouldReviewOrder(lowConf, true, SyncMetadataConfig{ReviewThreshold: 0.46}))
+	assert.True(t, ShouldReviewOrder(lowConf, true, SyncMetadataConfig{ReviewThreshold: 0.70}))
 }
 
 func TestApplySingleTransaction_PreservesTagsAndSkipsNoopTagWrite(t *testing.T) {

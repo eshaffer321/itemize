@@ -236,6 +236,7 @@ func (o *Orchestrator) reconcileStoredOrder(
 		"redirected", redirected,
 		"state_reapplied", !stateMatches)
 	reconciledReport := buildReconciledRecordReport(order, record, transaction, categoryNameLookup(monarchCategories))
+	reconciledReport.ReviewThreshold = o.reviewThreshold()
 	return true, true, false, &reconciledReport, nil
 }
 
@@ -496,7 +497,7 @@ func recordCategorizations(record *storage.ProcessingRecord) []categorizer.ItemC
 			continue
 		}
 		catID := ""
-		if !item.Unmapped {
+		if !item.Unmapped && item.Source != categorizer.SourceNone {
 			catID = item.CategoryID
 			if catID == "" {
 				catID = record.CategoryID
@@ -510,7 +511,9 @@ func recordCategorizations(record *storage.ProcessingRecord) []categorizer.ItemC
 			CategoryID:   catID,
 			CategoryName: item.Category,
 			Confidence:   item.Confidence,
+			NeedsReview:  item.NeedsReview,
 			Source:       item.Source,
+			CacheSource:  item.CacheSource,
 		})
 	}
 	return cats
