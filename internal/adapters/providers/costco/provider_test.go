@@ -534,6 +534,119 @@ func TestConvertReceipt_DiscountNetting(t *testing.T) {
 		assert.Equal(t, "AA/AAA BATTERY", items[0].GetName())
 		assert.Equal(t, 12.49, items[0].GetPrice(), "Discount should be applied via partial description fallback")
 	})
+
+	t.Run("/ MULTIPLE discount nets via FrenchItemDescription1", func(t *testing.T) {
+		receipt := &costcogo.Receipt{
+			TransactionBarcode: "21134300800682611201014",
+			TransactionDate:    "2026-11-20",
+			Total:              18.98,
+			SubTotal:           18.98,
+			Taxes:              0.00,
+			ItemArray: []costcogo.ReceiptItem{
+				{
+					ItemNumber:           "1063232",
+					ItemDescription01:    "KS EGG WHITE",
+					ItemDepartmentNumber: 17,
+					Amount:               10.99,
+					Unit:                 1,
+				},
+				{
+					ItemNumber:           "2054962",
+					ItemDescription01:    "HOLIDAY DECO",
+					ItemDepartmentNumber: 34,
+					Amount:               9.99,
+					Unit:                 1,
+				},
+				{
+					ItemNumber:             "401402",
+					ItemDescription01:      "/ MULTIPLE",
+					FrenchItemDescription1: "/2054962",
+					ItemDepartmentNumber:   34,
+					Amount:                 -2.00,
+					Unit:                   -1,
+				},
+			},
+		}
+
+		order := provider.convertReceipt(receipt, true)
+		items := order.GetItems()
+
+		require.Len(t, items, 2)
+		assert.Equal(t, "KS EGG WHITE", items[0].GetName())
+		assert.InDelta(t, 10.99, items[0].GetPrice(), 0.001)
+		assert.Equal(t, "HOLIDAY DECO", items[1].GetName())
+		assert.InDelta(t, 7.99, items[1].GetPrice(), 0.001)
+	})
+
+	t.Run("/ MULTIPLE discount without FrenchItemDescription1 falls back to preceding same-department item", func(t *testing.T) {
+		receipt := &costcogo.Receipt{
+			TransactionBarcode: "TEST507",
+			TransactionDate:    "2026-11-20",
+			Total:              7.99,
+			SubTotal:           7.99,
+			Taxes:              0.00,
+			ItemArray: []costcogo.ReceiptItem{
+				{
+					ItemNumber:           "2054962",
+					ItemDescription01:    "HOLIDAY DECO",
+					ItemDepartmentNumber: 34,
+					Amount:               9.99,
+					Unit:                 1,
+				},
+				{
+					ItemNumber:           "401402",
+					ItemDescription01:    "/ MULTIPLE",
+					ItemDepartmentNumber: 34,
+					Amount:               -2.00,
+					Unit:                 -1,
+				},
+			},
+		}
+
+		order := provider.convertReceipt(receipt, true)
+		items := order.GetItems()
+
+		require.Len(t, items, 1)
+		assert.Equal(t, "HOLIDAY DECO", items[0].GetName())
+		assert.InDelta(t, 7.99, items[0].GetPrice(), 0.001)
+	})
+
+	t.Run("truly orphaned discount reflected in subtotal is proportionally allocated", func(t *testing.T) {
+		receipt := &costcogo.Receipt{
+			TransactionBarcode: "TEST508",
+			TransactionDate:    "2026-11-20",
+			Total:              45.00,
+			SubTotal:           45.00,
+			Taxes:              0.00,
+			ItemArray: []costcogo.ReceiptItem{
+				{
+					ItemNumber:        "111111",
+					ItemDescription01: "ITEM A",
+					Amount:            20.00,
+					Unit:              1,
+				},
+				{
+					ItemNumber:        "222222",
+					ItemDescription01: "ITEM B",
+					Amount:            30.00,
+					Unit:              1,
+				},
+				{
+					ItemNumber:        "999999",
+					ItemDescription01: "/888888",
+					Amount:            -5.00,
+					Unit:              -1,
+				},
+			},
+		}
+
+		order := provider.convertReceipt(receipt, true)
+		items := order.GetItems()
+
+		require.Len(t, items, 2)
+		assert.InDelta(t, 18.00, items[0].GetPrice(), 0.001)
+		assert.InDelta(t, 27.00, items[1].GetPrice(), 0.001)
+	})
 }
 
 func TestConvertReceipt_MixedTenderUsesCardAmount(t *testing.T) {
