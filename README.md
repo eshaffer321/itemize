@@ -92,6 +92,8 @@ Every [GitHub Release](https://github.com/eshaffer321/itemize/releases) includes
 
 4. **Inspect dependencies:** Each release tarball has a matching `<archive>.tar.gz.sbom.json` SPDX file listing all compiled Go modules.
 
+> If any check above fails or a release is missing its provenance attestation, signature, or checksums, treat verification as failed and do not run the downloaded binary.
+
 ## Quickstart
 
 ### 1. Set Monarch and LLM credentials
