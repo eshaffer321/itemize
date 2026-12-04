@@ -822,7 +822,7 @@ func (m *MockRepository) ListCachedCategories(filter string, limit int) ([]Categ
 			!strings.Contains(strings.ToLower(entry.CategoryName), trimmed) {
 			continue
 		}
-		entries = append(entries, entry)
+		entries = append(entries, cloneCategoryCacheEntry(entry))
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if !entries[i].LastUsedAt.Equal(entries[j].LastUsedAt) {
@@ -841,7 +841,7 @@ func (m *MockRepository) ListCachedCategories(filter string, limit int) ([]Categ
 func (m *MockRepository) ListAllCachedCategories() ([]CategoryCacheEntry, error) {
 	entries := make([]CategoryCacheEntry, 0, len(m.categoryCache))
 	for _, entry := range m.categoryCache {
-		entries = append(entries, entry)
+		entries = append(entries, cloneCategoryCacheEntry(entry))
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		if !entries[i].LastUsedAt.Equal(entries[j].LastUsedAt) {
@@ -850,6 +850,15 @@ func (m *MockRepository) ListAllCachedCategories() ([]CategoryCacheEntry, error)
 		return entries[i].CacheKey < entries[j].CacheKey
 	})
 	return entries, nil
+}
+
+func cloneCategoryCacheEntry(entry CategoryCacheEntry) CategoryCacheEntry {
+	copied := entry
+	if entry.Confidence != nil {
+		v := *entry.Confidence
+		copied.Confidence = &v
+	}
+	return copied
 }
 
 // ListCachedCategoriesBySources returns cached entries whose source matches

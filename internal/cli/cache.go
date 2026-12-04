@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"strings"
 	"text/tabwriter"
 
@@ -15,14 +16,25 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// CacheCommandOptions configures `itemize cache` execution.
+type CacheCommandOptions struct {
+	ExistingRules   []config.CategorizationRule
+	ReviewThreshold float64
+}
+
 // RunCacheCommand executes `itemize cache <list|delete|clear|suggest-rules>` against repo.
 func RunCacheCommand(repo storage.CategoryCacheRepository, args []string, out io.Writer) error {
-	return RunCacheCommandWithRules(repo, nil, args, out)
+	return RunCacheCommandWithOptions(repo, CacheCommandOptions{}, args, out)
 }
 
 // RunCacheCommandWithRules executes `itemize cache` subcommands while accounting
 // for existing deterministic config rules when suggesting new rules.
 func RunCacheCommandWithRules(repo storage.CategoryCacheRepository, existingRules []config.CategorizationRule, args []string, out io.Writer) error {
+	return RunCacheCommandWithOptions(repo, CacheCommandOptions{ExistingRules: existingRules}, args, out)
+}
+
+// RunCacheCommandWithOptions executes `itemize cache` subcommands with explicit rules and threshold options.
+func RunCacheCommandWithOptions(repo storage.CategoryCacheRepository, opts CacheCommandOptions, args []string, out io.Writer) error {
 	if len(args) == 0 {
 		return fmt.Errorf("cache requires a subcommand: list, delete, clear, or suggest-rules")
 	}
@@ -32,19 +44,19 @@ func RunCacheCommandWithRules(repo storage.CategoryCacheRepository, existingRule
 
 	switch subcmd {
 	case "list":
-		return runCacheList(repo, subArgs, out)
+		return runCacheList(repo, subArgs, opts.ReviewThreshold, out)
 	case "delete":
 		return runCacheDelete(repo, subArgs, out)
 	case "clear":
 		return runCacheClear(repo, subArgs, out)
 	case "suggest-rules":
-		return runCacheSuggestRules(repo, existingRules, subArgs, out)
+		return runCacheSuggestRules(repo, opts.ExistingRules, subArgs, out)
 	default:
 		return fmt.Errorf("unknown cache subcommand %q (expected: list, delete, clear, or suggest-rules)", subcmd)
 	}
 }
 
-func runCacheList(repo storage.CategoryCacheRepository, args []string, out io.Writer) error {
+func runCacheList(repo storage.CategoryCacheRepository, args []string, reviewThreshold float64, out io.Writer) error {
 	fs := flag.NewFlagSet("cache list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	limit := fs.Int("limit", 200, "Maximum number of cached entries to display")
@@ -68,24 +80,26 @@ func runCacheList(repo storage.CategoryCacheRepository, args []string, out io.Wr
 	}
 
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "ITEM\tCATEGORY\tSOURCE\tHITS\tMODEL\tLAST USED")
+	_, _ = fmt.Fprintln(tw, "ITEM\tCATEGORY\tSOURCE\tCONFIDENCE\tHITS\tMODEL\tLAST USED")
 	for _, e := range entries {
 		catDisplay := e.CategoryName
 		if catDisplay == "" {
 			catDisplay = e.CategoryID
 		}
-		source := e.Source
+		source := strings.TrimSpace(e.Source)
 		if source == "" {
 			source = storage.CacheSourceLLM
 		}
+		confDisplay := formatCacheConfidence(source, e.Confidence, reviewThreshold)
 		lastUsed := ""
 		if !e.LastUsedAt.IsZero() {
 			lastUsed = e.LastUsedAt.Local().Format("2006-01-02")
 		}
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
 			e.ItemName,
 			catDisplay,
 			source,
+			confDisplay,
 			e.HitCount,
 			e.Model,
 			lastUsed,
@@ -96,6 +110,30 @@ func runCacheList(repo storage.CategoryCacheRepository, args []string, out io.Wr
 	}
 	_, _ = fmt.Fprintf(out, "\nShowing %d cached item(s).\n", len(entries))
 	return nil
+}
+
+func formatCacheConfidence(source string, confidence *float64, threshold float64) string {
+	if threshold <= 0 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+		threshold = categorizer.LowConfidenceThreshold
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case storage.CacheSourceUser, storage.CacheSourceLearned:
+		return "confirmed"
+	default:
+		if confidence == nil || math.IsNaN(*confidence) || math.IsInf(*confidence, 0) {
+			return "unknown [review]"
+		}
+		conf := *confidence
+		if conf < 0 {
+			conf = 0
+		} else if conf > 1 {
+			conf = 1
+		}
+		if conf < threshold {
+			return fmt.Sprintf("%.2f [review]", conf)
+		}
+		return fmt.Sprintf("%.2f", conf)
+	}
 }
 
 func runCacheDelete(repo storage.CategoryCacheRepository, args []string, out io.Writer) error {

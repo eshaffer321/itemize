@@ -734,7 +734,24 @@ func defaultRunCache(cfg *config.Config, args []string, out io.Writer) error {
 	if cfg != nil {
 		existingRules = cfg.Categorizer.Rules
 	}
-	return RunCacheCommandWithRules(store, existingRules, args, out)
+	return RunCacheCommandWithOptions(store, CacheCommandOptions{
+		ExistingRules:   existingRules,
+		ReviewThreshold: resolveCacheReviewThreshold(cfg),
+	}, args, out)
+}
+
+func resolveCacheReviewThreshold(cfg *config.Config) float64 {
+	if cfg != nil && cfg.Categorizer.ReviewThreshold != nil && config.ValidateReviewThreshold(cfg.Categorizer.ReviewThreshold) == nil {
+		return *cfg.Categorizer.ReviewThreshold
+	}
+	if cfg != nil {
+		if backend, _, _, err := clients.SelectBackend(cfg, nil); err == nil && backend != nil {
+			if dt := backend.Info().DefaultReviewThreshold; dt > 0 {
+				return dt
+			}
+		}
+	}
+	return categorizer.LowConfidenceThreshold
 }
 
 func defaultRunUnmatched(cfg *config.Config, args []string, out io.Writer) error {
