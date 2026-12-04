@@ -155,12 +155,7 @@ func (r *reviewer) shouldReview(res *splitter.SplitResult) bool {
 }
 
 func hasLowConfidenceLLMItem(cats []categorizer.ItemCategorization) bool {
-	for _, c := range cats {
-		if c.Source == categorizer.SourceLLM && (c.CategoryID == "" || c.Confidence < LowConfidenceThreshold) {
-			return true
-		}
-	}
-	return false
+	return categorizer.HasLowConfidenceLLM(cats, LowConfidenceThreshold)
 }
 
 // llmItemNames returns names of items whose categorization came from the LLM

@@ -294,3 +294,80 @@ func TestCategoryCache_ListBySources(t *testing.T) {
 		assertBehavior(t, NewMockRepository())
 	})
 }
+
+func TestCategoryCache_ConfidencePersistenceAndLegacyNull(t *testing.T) {
+	assertBehavior := func(t *testing.T, repo CategoryCacheRepository) {
+		t.Helper()
+		low := 0.58
+		require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+			CacheKey:     "uncertain pack",
+			ItemName:     "Uncertain Pack",
+			CategoryID:   "cat_home",
+			CategoryName: "Home",
+			Source:       CacheSourceLLM,
+			Confidence:   &low,
+		}))
+
+		got, err := repo.GetCachedCategory("uncertain pack")
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.NotNil(t, got.Confidence)
+		assert.InDelta(t, 0.58, *got.Confidence, 1e-6)
+
+		// Preserving upsert must not overwrite a confirmed user entry's confidence.
+		_, err = repo.UpsertCachedCategoryPreserving(&CategoryCacheEntry{
+			CacheKey:     "confirmed item",
+			ItemName:     "Confirmed Item",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+			Source:       CacheSourceUser,
+		})
+		require.NoError(t, err)
+
+		lowOverride := 0.40
+		written, err := repo.UpsertCachedCategoryPreserving(&CategoryCacheEntry{
+			CacheKey:     "confirmed item",
+			ItemName:     "Confirmed Item",
+			CategoryID:   "cat_home",
+			CategoryName: "Home",
+			Source:       CacheSourceLLM,
+			Confidence:   &lowOverride,
+		})
+		require.NoError(t, err)
+		assert.False(t, written)
+
+		confirmed, err := repo.PeekCachedCategory("confirmed item")
+		require.NoError(t, err)
+		require.NotNil(t, confirmed)
+		assert.Equal(t, CacheSourceUser, confirmed.Source)
+		require.NotNil(t, confirmed.Confidence)
+		assert.InDelta(t, 1.0, *confirmed.Confidence, 1e-6)
+
+		// Legacy LLM entry with NULL/nil confidence remains nil.
+		_, err = repo.UpsertCachedCategoryPreserving(&CategoryCacheEntry{
+			CacheKey:     "legacy llm",
+			ItemName:     "Legacy LLM",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+			Source:       CacheSourceLLM,
+		})
+		require.NoError(t, err)
+		legacy, err := repo.PeekCachedCategory("legacy llm")
+		require.NoError(t, err)
+		require.NotNil(t, legacy)
+		assert.Nil(t, legacy.Confidence)
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		tmpDB := createTempDB(t)
+		defer os.Remove(tmpDB)
+		store, err := NewStorage(tmpDB)
+		require.NoError(t, err)
+		defer store.Close()
+		assertBehavior(t, store)
+	})
+
+	t.Run("mock", func(t *testing.T) {
+		assertBehavior(t, NewMockRepository())
+	})
+}

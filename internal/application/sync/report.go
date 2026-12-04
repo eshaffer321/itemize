@@ -54,11 +54,12 @@ type SourceCounts struct {
 
 // ItemReport captures one categorized item for CLI rendering.
 type ItemReport struct {
-	Name       string
-	Price      float64
-	Quantity   int
-	Source     string
-	Confidence float64
+	Name        string
+	Price       float64
+	Quantity    int
+	Source      string
+	CacheSource string
+	Confidence  float64
 }
 
 // SplitReport captures one category allocation within an OrderReport.
@@ -326,6 +327,7 @@ func buildSplitReports(
 		catKey := categoryID
 		if i < len(cats) {
 			ir.Source = cats[i].Source
+			ir.CacheSource = cats[i].CacheSource
 			ir.Confidence = cats[i].Confidence
 			catKey = cats[i].CategoryID
 		}
@@ -387,6 +389,9 @@ func tallyReportSources(report OrderReport, counts *SourceCounts) {
 				counts.Rules++
 			case categorizer.SourceCache:
 				counts.Cache++
+				if item.CacheSource == categorizer.SourceLLM && item.Confidence < LowConfidenceThreshold {
+					counts.LowConfidence++
+				}
 			case categorizer.SourceUser:
 				counts.User++
 			case categorizer.SourceLLM:

@@ -1015,3 +1015,59 @@ func TestCategorizer_FewShotPromptInjection(t *testing.T) {
 		assert.NotContains(t, capturedPrompt, "Confirmed User Categorization Examples")
 	})
 }
+
+func TestCategorizer_PreservesLowConfidenceForCachedLLMGuesses(t *testing.T) {
+	categories := []Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_home", Name: "Home & Garden"},
+	}
+	items := []Item{{Name: "Mystery Item Pack", Price: 12.99}}
+
+	respJSON, err := json.Marshal(CategorizationResult{
+		Categorizations: []ItemCategorization{
+			{ItemName: "Mystery Item Pack", CategoryID: "cat_home", CategoryName: "Home & Garden", Confidence: 0.52},
+		},
+	})
+	require.NoError(t, err)
+
+	calls := 0
+	client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
+		calls++
+		return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(respJSON)}}}}, nil
+	}}
+
+	cache := NewMemoryCache()
+	cat := NewCategorizer(client, cache, "gpt-6-luna")
+
+	// Run 1: LLM returns low confidence (0.52) and caches it.
+	res1, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	require.Len(t, res1.Categorizations, 1)
+	assert.Equal(t, SourceLLM, res1.Categorizations[0].Source)
+	assert.InDelta(t, 0.52, res1.Categorizations[0].Confidence, 1e-6)
+	assert.True(t, HasLowConfidenceLLM(res1.Categorizations, LowConfidenceThreshold))
+
+	// Run 2: repeat purchase hits cache, skips LLM, and MUST retain low confidence so review still catches it.
+	res2, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	require.Len(t, res2.Categorizations, 1)
+	assert.Equal(t, 1, calls, "repeat purchase should hit cache without calling LLM")
+	assert.Equal(t, SourceCache, res2.Categorizations[0].Source)
+	assert.Equal(t, SourceLLM, res2.Categorizations[0].CacheSource)
+	assert.InDelta(t, 0.52, res2.Categorizations[0].Confidence, 1e-6)
+	assert.True(t, HasLowConfidenceLLM(res2.Categorizations, LowConfidenceThreshold),
+		"cached unconfirmed low-confidence LLM guess must still trigger low-confidence review")
+
+	// Threshold sensitivity: a 0.80 LLM guess passes 0.75, fails 0.85, while confirmed user entry always passes.
+	cache.Set("confirmed soap", "cat_home")
+	assert.False(t, HasLowConfidenceLLM([]ItemCategorization{
+		{ItemName: "Confirmed Soap", CategoryID: "cat_home", Source: SourceCache, CacheSource: SourceUser, Confidence: 1.0},
+		{ItemName: "Learned Detergent", CategoryID: "cat_home", Source: SourceCache, CacheSource: SourceLearned, Confidence: 1.0},
+	}, 0.99))
+	assert.True(t, HasLowConfidenceLLM([]ItemCategorization{
+		{ItemName: "Borderline Guess", CategoryID: "cat_home", Source: SourceCache, CacheSource: SourceLLM, Confidence: 0.80},
+	}, 0.85))
+	assert.False(t, HasLowConfidenceLLM([]ItemCategorization{
+		{ItemName: "Borderline Guess", CategoryID: "cat_home", Source: SourceCache, CacheSource: SourceLLM, Confidence: 0.80},
+	}, 0.75))
+}

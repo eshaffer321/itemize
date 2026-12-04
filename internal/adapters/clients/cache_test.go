@@ -76,13 +76,16 @@ func TestStorageCache_PersistsAcrossCategorizerInstances(t *testing.T) {
 	assert.Equal(t, "Groceries", entries[0].CategoryName)
 	assert.Equal(t, "gpt-6-luna", entries[0].Model)
 
-	// Run 2 (new Categorizer instance sharing the same repo): hits cache, 0 LLM calls.
+	// Run 2 (new Categorizer instance sharing the same repo): hits cache, 0 LLM calls,
+	// and preserves the unconfirmed LLM confidence rather than promoting to 1.0.
 	cat2 := categorizer.NewCategorizer(chat, NewStorageCache(repo, discardLogger()), "gpt-6-luna")
 	res2, err := cat2.CategorizeItems(context.Background(), items, categories)
 	require.NoError(t, err)
 	require.Len(t, res2.Categorizations, 1)
 	assert.Equal(t, "cat_groc", res2.Categorizations[0].CategoryID)
-	assert.Equal(t, 1.0, res2.Categorizations[0].Confidence)
+	assert.Equal(t, categorizer.SourceCache, res2.Categorizations[0].Source)
+	assert.Equal(t, categorizer.SourceLLM, res2.Categorizations[0].CacheSource)
+	assert.InDelta(t, 0.96, res2.Categorizations[0].Confidence, 1e-6)
 	assert.Equal(t, 1, chat.calls, "second run should not call LLM")
 }
 
@@ -159,4 +162,55 @@ func TestStorageCache_ListExamples(t *testing.T) {
 	assert.Nil(t, NewStorageCache(nil, nil).ListExamples())
 	var nilCache *StorageCache
 	assert.Nil(t, nilCache.ListExamples())
+}
+
+func TestStorageCache_PreservesProvenanceAndConfidence(t *testing.T) {
+	repo := storage.NewMockRepository()
+	cache := NewStorageCache(repo, discardLogger())
+
+	// Confirmed user entry is always treated as 1.0 even without stored confidence.
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey: "confirmed item", ItemName: "Confirmed Item",
+		CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceUser,
+	}))
+	// Legacy LLM entry with nil confidence is conservatively unconfirmed (HasConfidence=false -> 0).
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey: "legacy llm", ItemName: "Legacy LLM",
+		CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM,
+	}))
+
+	chat := &stubChatClient{
+		resp: categorizer.CategorizationResult{
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Mystery Item", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.54},
+			},
+		},
+	}
+	categories := []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}}
+	cat := categorizer.NewCategorizer(chat, cache, "gpt-6-luna")
+
+	// First call misses for Mystery Item, hits for Confirmed Item & Legacy LLM.
+	res1, err := cat.CategorizeItems(context.Background(), []categorizer.Item{
+		{Name: "Confirmed Item", Price: 3},
+		{Name: "Legacy LLM", Price: 4},
+		{Name: "Mystery Item", Price: 5},
+	}, categories)
+	require.NoError(t, err)
+	assert.Equal(t, categorizer.SourceUser, res1.Categorizations[0].CacheSource)
+	assert.InDelta(t, 1.0, res1.Categorizations[0].Confidence, 1e-6)
+	assert.Equal(t, categorizer.SourceLLM, res1.Categorizations[1].CacheSource)
+	assert.InDelta(t, 0.0, res1.Categorizations[1].Confidence, 1e-6)
+	assert.Equal(t, categorizer.SourceLLM, res1.Categorizations[2].Source)
+	assert.InDelta(t, 0.54, res1.Categorizations[2].Confidence, 1e-6)
+
+	// Second call hits cache for Mystery Item and preserves 0.54 + CacheSource=llm.
+	res2, err := cat.CategorizeItems(context.Background(), []categorizer.Item{
+		{Name: "Mystery Item", Price: 5},
+	}, categories)
+	require.NoError(t, err)
+	assert.Equal(t, 1, chat.calls)
+	assert.Equal(t, categorizer.SourceCache, res2.Categorizations[0].Source)
+	assert.Equal(t, categorizer.SourceLLM, res2.Categorizations[0].CacheSource)
+	assert.InDelta(t, 0.54, res2.Categorizations[0].Confidence, 1e-6)
+	assert.True(t, categorizer.HasLowConfidenceLLM(res2.Categorizations, categorizer.LowConfidenceThreshold))
 }

@@ -288,6 +288,10 @@ func formatItemLine(item sync.ItemReport, st outputStyler) string {
 		badge := fmt.Sprintf("[%s, ?%.2f]", item.Source, item.Confidence)
 		return base + " " + st.wrap(ansiYellow, badge)
 	}
+	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && item.Confidence < sync.LowConfidenceThreshold {
+		badge := fmt.Sprintf("[cache:llm, ?%.2f]", item.Confidence)
+		return base + " " + st.wrap(ansiYellow, badge)
+	}
 	return base + " " + st.wrap(ansiDim, fmt.Sprintf("[%s]", item.Source))
 }
 

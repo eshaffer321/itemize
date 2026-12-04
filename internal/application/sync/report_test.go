@@ -262,7 +262,10 @@ func TestRecordOrderReport_InvokesCallbackAndTracksPendingAndSources(t *testing.
 			{
 				CategoryName: "Groceries",
 				Amount:       -20,
-				Items:        []ItemReport{{Name: "Milk", Source: categorizer.SourceCache}},
+				Items: []ItemReport{
+					{Name: "Milk", Source: categorizer.SourceCache},
+					{Name: "Mystery Snack", Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.55},
+				},
 			},
 			{
 				CategoryName: "Books",
@@ -275,9 +278,9 @@ func TestRecordOrderReport_InvokesCallbackAndTracksPendingAndSources(t *testing.
 	sortSplitReports(result.OrderReports[1].Splits)
 	assert.Equal(t, "Books", result.OrderReports[1].Splits[0].CategoryName)
 	assert.Equal(t, 1, result.PendingCount)
-	assert.Equal(t, 1, result.Sources.Cache)
+	assert.Equal(t, 2, result.Sources.Cache)
 	assert.Equal(t, 1, result.Sources.LLM)
-	assert.Equal(t, 1, result.Sources.LowConfidence)
+	assert.Equal(t, 2, result.Sources.LowConfidence)
 	require.Len(t, seen, 2)
 	assert.Equal(t, "ORD-PENDING", seen[0].OrderID)
 	assert.Equal(t, "ORD-OK", seen[1].OrderID)
