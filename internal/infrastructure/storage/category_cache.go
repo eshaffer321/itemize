@@ -16,8 +16,9 @@ func (s *Storage) GetCachedCategory(cacheKey string) (*CategoryCacheEntry, error
 	}
 
 	var entry CategoryCacheEntry
+	var confidence sql.NullFloat64
 	err := s.db.QueryRow(`
-		SELECT cache_key, item_name, category_id, category_name, source, model,
+		SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
 		       hit_count, created_at, updated_at, last_used_at
 		FROM item_category_cache
 		WHERE cache_key = ?
@@ -27,6 +28,7 @@ func (s *Storage) GetCachedCategory(cacheKey string) (*CategoryCacheEntry, error
 		&entry.CategoryID,
 		&entry.CategoryName,
 		&entry.Source,
+		&confidence,
 		&entry.Model,
 		&entry.HitCount,
 		&entry.CreatedAt,
@@ -38,6 +40,10 @@ func (s *Storage) GetCachedCategory(cacheKey string) (*CategoryCacheEntry, error
 	}
 	if err != nil {
 		return nil, err
+	}
+	if confidence.Valid {
+		v := confidence.Float64
+		entry.Confidence = &v
 	}
 
 	now := time.Now().UTC()
@@ -79,20 +85,22 @@ func (s *Storage) UpsertCachedCategory(entry *CategoryCacheEntry) error {
 	}
 
 	now := time.Now().UTC()
+	confVal := nullableConfidenceArg(source, entry.Confidence)
 	_, err := s.db.Exec(`
 		INSERT INTO item_category_cache (
-			cache_key, item_name, category_id, category_name, source, model,
+			cache_key, item_name, category_id, category_name, source, confidence, model,
 			hit_count, created_at, updated_at, last_used_at
-		) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 		ON CONFLICT(cache_key) DO UPDATE SET
 			item_name = excluded.item_name,
 			category_id = excluded.category_id,
 			category_name = excluded.category_name,
 			source = excluded.source,
+			confidence = excluded.confidence,
 			model = excluded.model,
 			updated_at = excluded.updated_at,
 			last_used_at = excluded.last_used_at
-	`, key, itemName, entry.CategoryID, entry.CategoryName, source, entry.Model, now, now, now)
+	`, key, itemName, entry.CategoryID, entry.CategoryName, source, confVal, entry.Model, now, now, now)
 	return err
 }
 
@@ -110,7 +118,7 @@ func (s *Storage) ListCachedCategories(filter string, limit int) ([]CategoryCach
 	if trimmedFilter != "" {
 		like := "%" + trimmedFilter + "%"
 		rows, err = s.db.Query(`
-			SELECT cache_key, item_name, category_id, category_name, source, model,
+			SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
 			       hit_count, created_at, updated_at, last_used_at
 			FROM item_category_cache
 			WHERE LOWER(item_name) LIKE ? OR LOWER(cache_key) LIKE ? OR LOWER(category_name) LIKE ?
@@ -119,7 +127,7 @@ func (s *Storage) ListCachedCategories(filter string, limit int) ([]CategoryCach
 		`, like, like, like, limit)
 	} else {
 		rows, err = s.db.Query(`
-			SELECT cache_key, item_name, category_id, category_name, source, model,
+			SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
 			       hit_count, created_at, updated_at, last_used_at
 			FROM item_category_cache
 			ORDER BY last_used_at DESC, cache_key ASC
@@ -136,7 +144,7 @@ func (s *Storage) ListCachedCategories(filter string, limit int) ([]CategoryCach
 // cap, ordered by last_used_at DESC, cache_key ASC.
 func (s *Storage) ListAllCachedCategories() ([]CategoryCacheEntry, error) {
 	rows, err := s.db.Query(`
-		SELECT cache_key, item_name, category_id, category_name, source, model,
+		SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
 		       hit_count, created_at, updated_at, last_used_at
 		FROM item_category_cache
 		ORDER BY last_used_at DESC, cache_key ASC
@@ -177,7 +185,7 @@ func (s *Storage) ListCachedCategoriesBySources(sources []string, limit int) ([]
 	}
 
 	var b strings.Builder
-	b.WriteString(`SELECT cache_key, item_name, category_id, category_name, source, model,
+	b.WriteString(`SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
 			       hit_count, created_at, updated_at, last_used_at
 			FROM item_category_cache
 			WHERE LOWER(source) IN (`)
@@ -204,12 +212,14 @@ func scanCategoryCacheRows(rows *sql.Rows) ([]CategoryCacheEntry, error) {
 	entries := make([]CategoryCacheEntry, 0)
 	for rows.Next() {
 		var entry CategoryCacheEntry
+		var confidence sql.NullFloat64
 		if err := rows.Scan(
 			&entry.CacheKey,
 			&entry.ItemName,
 			&entry.CategoryID,
 			&entry.CategoryName,
 			&entry.Source,
+			&confidence,
 			&entry.Model,
 			&entry.HitCount,
 			&entry.CreatedAt,
@@ -217,6 +227,10 @@ func scanCategoryCacheRows(rows *sql.Rows) ([]CategoryCacheEntry, error) {
 			&entry.LastUsedAt,
 		); err != nil {
 			return nil, err
+		}
+		if confidence.Valid {
+			v := confidence.Float64
+			entry.Confidence = &v
 		}
 		entries = append(entries, entry)
 	}
@@ -303,26 +317,38 @@ func (s *Storage) UpsertCachedCategoryPreserving(entry *CategoryCacheEntry) (boo
 	}
 
 	now := time.Now().UTC()
+	confVal := nullableConfidenceArg(source, entry.Confidence)
 	res, err := s.db.Exec(`
 		INSERT INTO item_category_cache (
-			cache_key, item_name, category_id, category_name, source, model,
+			cache_key, item_name, category_id, category_name, source, confidence, model,
 			hit_count, created_at, updated_at, last_used_at
-		) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
 		ON CONFLICT(cache_key) DO UPDATE SET
 			item_name = excluded.item_name,
 			category_id = excluded.category_id,
 			category_name = excluded.category_name,
 			source = excluded.source,
+			confidence = excluded.confidence,
 			model = excluded.model,
 			updated_at = excluded.updated_at,
 			last_used_at = excluded.last_used_at
 		WHERE `+fmt.Sprintf(sourceRankSQL, "item_category_cache.source")+` <= `+fmt.Sprintf(sourceRankSQL, "excluded.source")+`
-	`, key, itemName, entry.CategoryID, entry.CategoryName, source, entry.Model, now, now, now)
+	`, key, itemName, entry.CategoryID, entry.CategoryName, source, confVal, entry.Model, now, now, now)
 	if err != nil {
 		return false, err
 	}
 	n, err := res.RowsAffected()
 	return n > 0, err
+}
+
+func nullableConfidenceArg(source string, conf *float64) sql.NullFloat64 {
+	if conf != nil {
+		return sql.NullFloat64{Float64: *conf, Valid: true}
+	}
+	if strings.EqualFold(source, CacheSourceUser) || strings.EqualFold(source, CacheSourceLearned) {
+		return sql.NullFloat64{Float64: 1.0, Valid: true}
+	}
+	return sql.NullFloat64{}
 }
 
 // DeleteCachedCategoryIfSource removes the entry for cacheKey only when its
@@ -348,17 +374,22 @@ func (s *Storage) PeekCachedCategory(cacheKey string) (*CategoryCacheEntry, erro
 		return nil, nil
 	}
 	var entry CategoryCacheEntry
+	var confidence sql.NullFloat64
 	err := s.db.QueryRow(`
-		SELECT cache_key, item_name, category_id, category_name, source, model,
+		SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
 		       hit_count, created_at, updated_at, last_used_at
 		FROM item_category_cache WHERE cache_key = ?
 	`, key).Scan(&entry.CacheKey, &entry.ItemName, &entry.CategoryID, &entry.CategoryName,
-		&entry.Source, &entry.Model, &entry.HitCount, &entry.CreatedAt, &entry.UpdatedAt, &entry.LastUsedAt)
+		&entry.Source, &confidence, &entry.Model, &entry.HitCount, &entry.CreatedAt, &entry.UpdatedAt, &entry.LastUsedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if confidence.Valid {
+		v := confidence.Float64
+		entry.Confidence = &v
 	}
 	return &entry, nil
 }

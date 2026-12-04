@@ -39,18 +39,32 @@ const (
 	LowConfidenceThreshold = 0.75
 )
 
-// HasLowConfidenceLLM reports whether any item was categorized by the LLM with
-// confidence below threshold (or without a valid Monarch category ID).
+// IsLowConfidence reports whether a single categorization is an unconfirmed
+// model guess (either fresh from the LLM or recalled from an unconfirmed LLM
+// cache entry) with confidence below threshold or without a valid category ID.
+// Confirmed user/learned cache hits, deterministic rules, and user edits
+// always return false. If threshold <= 0, LowConfidenceThreshold is used.
+func IsLowConfidence(cat ItemCategorization, threshold float64) bool {
+	if threshold <= 0 {
+		threshold = LowConfidenceThreshold
+	}
+	isUnconfirmedModel := cat.Source == SourceLLM || (cat.Source == SourceCache && cat.CacheSource == SourceLLM)
+	if !isUnconfirmedModel {
+		return false
+	}
+	return cat.Confidence < threshold || strings.TrimSpace(cat.CategoryID) == ""
+}
+
+// HasLowConfidenceLLM reports whether any item was categorized by the LLM (or
+// resolved from an unconfirmed LLM cache entry) with confidence below
+// threshold or without a valid Monarch category ID.
 // If threshold <= 0, LowConfidenceThreshold is used.
 func HasLowConfidenceLLM(cats []ItemCategorization, threshold float64) bool {
 	if threshold <= 0 {
 		threshold = LowConfidenceThreshold
 	}
 	for _, cat := range cats {
-		if cat.Source != SourceLLM {
-			continue
-		}
-		if cat.Confidence < threshold || strings.TrimSpace(cat.CategoryID) == "" {
+		if IsLowConfidence(cat, threshold) {
 			return true
 		}
 	}
@@ -69,6 +83,7 @@ type ItemCategorization struct {
 	CategoryName string  `json:"category_name"`
 	Confidence   float64 `json:"confidence"`
 	Source       string  `json:"source,omitempty"`
+	CacheSource  string  `json:"cache_source,omitempty"`
 }
 
 // CategorizationResult contains all categorization results
@@ -124,12 +139,35 @@ type RichCache interface {
 	SetDetailed(key, itemName, categoryID, categoryName, model string)
 }
 
+// CachedEntry captures a cached category mapping along with provenance and
+// confidence so unconfirmed model guesses do not masquerade as confirmed hits.
+type CachedEntry struct {
+	CategoryID    string
+	Source        string
+	Confidence    float64
+	HasConfidence bool
+}
+
+// ProvenanceCache is an optional extension of Cache that preserves entry
+// source ("user", "learned", "llm") and model confidence across cache hits.
+type ProvenanceCache interface {
+	Cache
+	GetEntry(key string) (CachedEntry, bool)
+	SetEntry(key, itemName, categoryID, categoryName, model string, confidence float64)
+}
+
 // StaleCacheHealer is an optional extension of Cache implemented by persistent
 // caches so an entry whose Monarch category was deleted or disabled can be
 // replaced once the LLM assigns an active category (even if the stale row had
 // user/learned provenance).
 type StaleCacheHealer interface {
 	ReplaceStale(key, itemName, categoryID, categoryName, model string)
+}
+
+// StaleConfidenceHealer extends StaleCacheHealer to also persist the
+// replacement LLM guess's confidence score.
+type StaleConfidenceHealer interface {
+	ReplaceStaleEntry(key, itemName, categoryID, categoryName, model string, confidence float64)
 }
 
 // DefaultMaxBatchSize bounds how many uncached items are sent in a single LLM
@@ -266,13 +304,21 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		// 2. Check cache and verify the cached category still exists in Monarch.
 		normalizedName := c.normalizeItemName(item.Name)
 		if c.cache != nil {
-			if categoryID, found := c.cache.Get(normalizedName); found {
+			if pc, ok := c.cache.(ProvenanceCache); ok {
+				if entry, found := pc.GetEntry(normalizedName); found {
+					if cat, exists := categoryByID[entry.CategoryID]; exists {
+						result.Categorizations[i] = cachedItemCategorization(item.Name, cat, entry)
+						continue
+					}
+					staleIndices[i] = true
+				}
+			} else if categoryID, found := c.cache.Get(normalizedName); found {
 				if cat, exists := categoryByID[categoryID]; exists {
 					result.Categorizations[i] = ItemCategorization{
 						ItemName:     item.Name,
 						CategoryID:   cat.ID,
 						CategoryName: cat.Name,
-						Confidence:   1.0, // 100% confidence for cached items
+						Confidence:   1.0, // Legacy Cache implementations have no provenance; preserve confirmed behavior.
 						Source:       SourceCache,
 					}
 					continue
@@ -300,6 +346,7 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		itemName       string
 		categoryID     string
 		categoryName   string
+		confidence     float64
 		stale          bool
 	}
 	var pendingWrites []pendingCacheWrite
@@ -362,6 +409,7 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 					itemName:       origItem.Name,
 					categoryID:     cat.CategoryID,
 					categoryName:   cat.CategoryName,
+					confidence:     clampConfidence(cat.Confidence),
 					stale:          staleIndices[origIdx],
 				})
 			}
@@ -373,12 +421,18 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 	if c.cache != nil {
 		for _, w := range pendingWrites {
 			if w.stale {
+				if healer, ok := c.cache.(StaleConfidenceHealer); ok {
+					healer.ReplaceStaleEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model, w.confidence)
+					continue
+				}
 				if healer, ok := c.cache.(StaleCacheHealer); ok {
 					healer.ReplaceStale(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model)
 					continue
 				}
 			}
-			if rich, ok := c.cache.(RichCache); ok {
+			if pc, ok := c.cache.(ProvenanceCache); ok {
+				pc.SetEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model, w.confidence)
+			} else if rich, ok := c.cache.(RichCache); ok {
 				rich.SetDetailed(w.normalizedName, w.itemName, w.categoryID, w.categoryName, c.Model)
 			} else {
 				c.cache.Set(w.normalizedName, w.categoryID)
@@ -387,6 +441,42 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 	}
 
 	return result, nil
+}
+
+func cachedItemCategorization(itemName string, cat Category, entry CachedEntry) ItemCategorization {
+	out := ItemCategorization{
+		ItemName:     itemName,
+		CategoryID:   cat.ID,
+		CategoryName: cat.Name,
+		Source:       SourceCache,
+	}
+	switch strings.ToLower(strings.TrimSpace(entry.Source)) {
+	case SourceUser, SourceLearned:
+		out.CacheSource = strings.ToLower(strings.TrimSpace(entry.Source))
+		out.Confidence = 1.0
+	case "":
+		// Untyped/legacy entries without source metadata stay treated as confirmed.
+		out.Confidence = 1.0
+	default:
+		out.CacheSource = SourceLLM
+		if entry.HasConfidence {
+			out.Confidence = clampConfidence(entry.Confidence)
+		} else {
+			// Legacy LLM rows written before confidence tracking remain unconfirmed.
+			out.Confidence = 0
+		}
+	}
+	return out
+}
+
+func clampConfidence(conf float64) float64 {
+	if conf < 0 {
+		return 0
+	}
+	if conf > 1 {
+		return 1
+	}
+	return conf
 }
 
 // callLLM builds the categorization prompt, invokes the ChatClient once, and

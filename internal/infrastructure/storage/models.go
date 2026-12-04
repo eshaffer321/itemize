@@ -250,6 +250,7 @@ type CategoryCacheEntry struct {
 	CategoryID   string    `json:"category_id"`
 	CategoryName string    `json:"category_name"`
 	Source       string    `json:"source"`
+	Confidence   *float64  `json:"confidence,omitempty"`
 	Model        string    `json:"model,omitempty"`
 	HitCount     int       `json:"hit_count"`
 	CreatedAt    time.Time `json:"created_at"`

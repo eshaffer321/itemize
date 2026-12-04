@@ -526,3 +526,48 @@ func TestReview_WalmartRefundOnlySetsRecordedItemsToRefundItemsOnly(t *testing.T
 	require.Len(t, res.RecordedItems, 1)
 	assert.Equal(t, "Returned Toy", res.RecordedItems[0].GetName())
 }
+
+type rvStaticChatClient struct {
+	payload string
+}
+
+func (c *rvStaticChatClient) CreateChatCompletion(_ context.Context, _ categorizer.ChatCompletionRequest) (*categorizer.ChatCompletionResponse, error) {
+	return &categorizer.ChatCompletionResponse{
+		Choices: []categorizer.Choice{{Message: categorizer.Message{Content: c.payload}}},
+	}, nil
+}
+
+func TestReview_Policy_CachedLowConfidenceLLMStillPrompts(t *testing.T) {
+	cache := categorizer.NewMemoryCache()
+	chat := &rvStaticChatClient{
+		payload: `{"categorizations":[{"item_name":"Mystery Gadget","category_id":"elec","category_name":"Electronics","confidence":0.45}]}`,
+	}
+	cat := categorizer.NewCategorizer(chat, cache, "gpt-6-luna")
+	mon := &rvMonarch{}
+	h := NewSimpleHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), splitter.NewSplitter(cat), mon, nil)
+
+	now := time.Now()
+	makeOrder := func(id string) *simpleTestOrder {
+		return &simpleTestOrder{
+			id: id, date: now, total: 20, subtotal: 20, providerName: "Amazon",
+			items: []providers.OrderItem{&simpleTestItem{name: "Mystery Gadget", price: 20, quantity: 1}},
+		}
+	}
+
+	// First order caches the 0.45 LLM guess.
+	res1, err := h.ProcessOrder(context.Background(), makeOrder("ORD-1"), []*monarch.Transaction{{ID: "tx-1", Amount: -20, Date: simpleToMonarchDate(now)}}, map[string]bool{}, rvCategories, nil, false)
+	require.NoError(t, err)
+	assert.True(t, res1.Processed)
+
+	// Second order hits cache for the unconfirmed 0.45 LLM guess: OnlyLowConfidence MUST still prompt.
+	prompted := false
+	h.SetReviewer(func(_ context.Context, _ ReviewRequest) (ReviewDecision, error) {
+		prompted = true
+		return ReviewDecision{Action: ReviewApprove}, nil
+	}, ReviewPolicy{OnlyLowConfidence: true})
+
+	res2, err := h.ProcessOrder(context.Background(), makeOrder("ORD-2"), []*monarch.Transaction{{ID: "tx-2", Amount: -20, Date: simpleToMonarchDate(now)}}, map[string]bool{}, rvCategories, nil, false)
+	require.NoError(t, err)
+	assert.True(t, res2.Processed)
+	assert.True(t, prompted, "repeat purchase of an unconfirmed low-confidence LLM cache hit must trigger review")
+}

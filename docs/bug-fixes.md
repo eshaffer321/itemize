@@ -12,6 +12,30 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-04: Cached unconfirmed LLM guesses masked low confidence as `1.0` on repeat purchases
+
+**Description:**
+`Categorizer.CategorizeItems` persisted every valid LLM category assignment to cache without recording its confidence score, and hardcoded `Confidence: 1.0` and `Source: "cache"` on every subsequent cache hit. Meanwhile, `HasLowConfidenceLLM`, `hasLowConfidenceLLMItem`, `tallyReportSources`, and `formatItemLine` only inspected `Source == "llm"`. As a result, an unconfirmed low-confidence LLM guess (< 0.75) cached on its first encounter silently appeared as a fully confident (`1.0`) hit on repeat purchases and bypassed Monarch `NeedsReview`, `-review-low` interactive prompts, and CLI low-confidence callouts.
+
+**Test Case:**
+- `TestCategorizer_PreservesLowConfidenceForCachedLLMGuesses` (`internal/domain/categorizer/categorizer_test.go`)
+- `TestReview_Policy_CachedLowConfidenceLLMStillPrompts` (`internal/application/sync/handlers/review_test.go`)
+- `TestStorageCache_PreservesProvenanceAndConfidence` (`internal/adapters/clients/cache_test.go`)
+- `TestCategoryCache_ConfidencePersistenceAndLegacyNull` (`internal/infrastructure/storage/category_cache_test.go`)
+
+**Root Cause:**
+- `item_category_cache` had no `confidence` column, `Cache.Get` returned only `(categoryID, bool)` without provenance/confidence, and `Categorizer` always wrote `Confidence: 1.0` on any cache hit.
+
+**Fix Applied:**
+- Added `CacheSource` on `categorizer.ItemCategorization`, `CachedEntry`, `ProvenanceCache`, `StaleConfidenceHealer`, `IsLowConfidence`, and updated `HasLowConfidenceLLM` and `MemoryCache` in `internal/domain/categorizer/` so confirmed (`user`/`learned`) hits resolve at `1.0` while unconfirmed `llm` cache hits retain their recorded confidence (or `0` for legacy NULL rows).
+- Added SQLite migration `00015_add_cache_confidence.sql`, `CategoryCacheEntry.Confidence`, and `sql.NullFloat64` persistence across `internal/infrastructure/storage/` and `StorageCache` (`internal/adapters/clients/cache.go`).
+- Updated `hasLowConfidenceLLMItem` (`internal/application/sync/handlers/review.go`), `tallyReportSources` (`internal/application/sync/report.go`), and `formatItemLine` (`internal/cli/output.go`) to flag low-confidence unconfirmed `cache:llm` hits consistently with fresh `llm` guesses.
+
+**Verification:**
+- New regression tests failed before the fix (`0.52` promoted to `1.0`, `-review-low` skipped repeat low-confidence item) and pass under `go test ./... -race` after the fix.
+
+---
+
 ### 2026-12-04: Costco `/ MULTIPLE` discount logged as orphaned and skewed Monarch splits
 
 **Description:**

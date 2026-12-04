@@ -758,6 +758,10 @@ func (m *MockRepository) GetCachedCategory(cacheKey string) (*CategoryCacheEntry
 	entry.LastUsedAt = time.Now().UTC()
 	m.categoryCache[key] = entry
 	copied := entry
+	if entry.Confidence != nil {
+		v := *entry.Confidence
+		copied.Confidence = &v
+	}
 	return &copied, nil
 }
 
@@ -784,6 +788,13 @@ func (m *MockRepository) UpsertCachedCategory(entry *CategoryCacheEntry) error {
 	}
 	if strings.TrimSpace(copied.Source) == "" {
 		copied.Source = "llm"
+	}
+	if copied.Confidence != nil {
+		v := *copied.Confidence
+		copied.Confidence = &v
+	} else if strings.EqualFold(copied.Source, CacheSourceUser) || strings.EqualFold(copied.Source, CacheSourceLearned) {
+		v := 1.0
+		copied.Confidence = &v
 	}
 	if existing, ok := m.categoryCache[key]; ok {
 		copied.CreatedAt = existing.CreatedAt
@@ -948,7 +959,12 @@ func (m *MockRepository) PeekCachedCategory(cacheKey string) (*CategoryCacheEntr
 	if !ok {
 		return nil, nil
 	}
-	return &entry, nil
+	copied := entry
+	if entry.Confidence != nil {
+		v := *entry.Confidence
+		copied.Confidence = &v
+	}
+	return &copied, nil
 }
 
 // ListRecentRecords returns successful, non-dry-run records processed since

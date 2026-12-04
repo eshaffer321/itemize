@@ -60,34 +60,36 @@ func TestRenderOrderReport_DryRunAndLiveDensityAndLowConfidence(t *testing.T) {
 		{Name: "Apples", Price: 5.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.95},
 		{Name: "Cheese", Price: 7.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.95},
 		{Name: "Mystery Spice", Price: 3.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.62},
+		{Name: "Repeat Mystery", Price: 3.00, Quantity: 1, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.51},
 	}
 	report := sync.OrderReport{
 		OrderID:                 "ORD-42",
 		OrderDate:               time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
-		OrderTotal:              30.00,
+		OrderTotal:              33.00,
 		Outcome:                 sync.OutcomeProcessed,
-		TransactionAmount:       -30.00,
+		TransactionAmount:       -33.00,
 		MatchedTransactionCount: 1,
 		Splits: []sync.SplitReport{
-			{CategoryName: "Groceries", Amount: -30.00, Items: items},
+			{CategoryName: "Groceries", Amount: -33.00, Items: items},
 		},
 	}
 
-	// Dry-run shows all 6 items + low-confidence callout.
+	// Dry-run shows all 7 items + low-confidence callout.
 	var dryBuf bytes.Buffer
 	RenderOrderReport(&dryBuf, report, true, false)
 	dryOut := dryBuf.String()
-	assert.Contains(t, dryOut, "2026-11-28 · Order ORD-42 ($30.00) → matched -$30.00")
+	assert.Contains(t, dryOut, "2026-11-28 · Order ORD-42 ($33.00) → matched -$33.00")
 	assert.Contains(t, dryOut, "Groceries")
-	assert.Contains(t, dryOut, "(6 items: 5 llm, 1 cache)")
+	assert.Contains(t, dryOut, "(7 items: 5 llm, 2 cache)")
 	assert.Contains(t, dryOut, "- Milk (x2) $5.00 [cache]")
 	assert.Contains(t, dryOut, "- Mystery Spice $3.00 [llm, ?0.62]")
-	assert.NotContains(t, dryOut, "+1 more")
+	assert.Contains(t, dryOut, "- Repeat Mystery $3.00 [cache:llm, ?0.51]")
+	assert.NotContains(t, dryOut, "+2 more")
 
-	// Live run without -verbose caps at 5 items with (+1 more).
+	// Live run without -verbose caps at 5 items with (+2 more).
 	var liveBuf bytes.Buffer
 	RenderOrderReport(&liveBuf, report, false, false)
-	assert.Contains(t, liveBuf.String(), "... (+1 more)")
+	assert.Contains(t, liveBuf.String(), "... (+2 more)")
 	assert.NotContains(t, liveBuf.String(), "Mystery Spice")
 
 	// Already-processed skips stay silent unless verbose.

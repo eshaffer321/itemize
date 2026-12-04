@@ -20,8 +20,11 @@ type StorageCache struct {
 }
 
 var (
-	_ categorizer.RichCache       = (*StorageCache)(nil)
-	_ categorizer.ExampleProvider = (*StorageCache)(nil)
+	_ categorizer.RichCache             = (*StorageCache)(nil)
+	_ categorizer.ProvenanceCache       = (*StorageCache)(nil)
+	_ categorizer.StaleCacheHealer      = (*StorageCache)(nil)
+	_ categorizer.StaleConfidenceHealer = (*StorageCache)(nil)
+	_ categorizer.ExampleProvider       = (*StorageCache)(nil)
 )
 
 // NewStorageCache creates a persistent categorizer cache backed by repo.
@@ -51,6 +54,31 @@ func (c *StorageCache) Get(key string) (string, bool) {
 	return entry.CategoryID, true
 }
 
+// GetEntry retrieves the cached category ID along with provenance and model
+// confidence so unconfirmed LLM guesses retain their uncertainty on cache hits.
+func (c *StorageCache) GetEntry(key string) (categorizer.CachedEntry, bool) {
+	if c == nil || c.repo == nil {
+		return categorizer.CachedEntry{}, false
+	}
+	entry, err := c.repo.GetCachedCategory(key)
+	if err != nil {
+		c.logger.Warn("Failed to read categorization cache; falling back to LLM", "key", key, "error", err)
+		return categorizer.CachedEntry{}, false
+	}
+	if entry == nil || entry.CategoryID == "" {
+		return categorizer.CachedEntry{}, false
+	}
+	out := categorizer.CachedEntry{
+		CategoryID: entry.CategoryID,
+		Source:     entry.Source,
+	}
+	if entry.Confidence != nil {
+		out.Confidence = *entry.Confidence
+		out.HasConfidence = true
+	}
+	return out, true
+}
+
 // Set stores a category mapping with minimal metadata.
 func (c *StorageCache) Set(key, categoryID string) {
 	c.SetDetailed(key, key, categoryID, "", "")
@@ -58,6 +86,15 @@ func (c *StorageCache) Set(key, categoryID string) {
 
 // SetDetailed stores a category mapping along with display and model metadata.
 func (c *StorageCache) SetDetailed(key, itemName, categoryID, categoryName, model string) {
+	c.setEntry(key, itemName, categoryID, categoryName, model, nil)
+}
+
+// SetEntry stores an LLM categorization along with display metadata and model confidence.
+func (c *StorageCache) SetEntry(key, itemName, categoryID, categoryName, model string, confidence float64) {
+	c.setEntry(key, itemName, categoryID, categoryName, model, &confidence)
+}
+
+func (c *StorageCache) setEntry(key, itemName, categoryID, categoryName, model string, confidence *float64) {
 	if c == nil || c.repo == nil || categoryID == "" {
 		return
 	}
@@ -68,6 +105,7 @@ func (c *StorageCache) SetDetailed(key, itemName, categoryID, categoryName, mode
 		CategoryID:   categoryID,
 		CategoryName: categoryName,
 		Source:       "llm",
+		Confidence:   confidence,
 		Model:        model,
 	})
 	if err != nil {
@@ -79,6 +117,16 @@ func (c *StorageCache) SetDetailed(key, itemName, categoryID, categoryName, mode
 // (deleted, disabled, or excluded) with a fresh active categorization so stale
 // user/learned IDs self-heal instead of triggering LLM calls indefinitely.
 func (c *StorageCache) ReplaceStale(key, itemName, categoryID, categoryName, model string) {
+	c.replaceStale(key, itemName, categoryID, categoryName, model, nil)
+}
+
+// ReplaceStaleEntry overwrites a stale cache entry with a fresh active
+// categorization and records the new LLM confidence score.
+func (c *StorageCache) ReplaceStaleEntry(key, itemName, categoryID, categoryName, model string, confidence float64) {
+	c.replaceStale(key, itemName, categoryID, categoryName, model, &confidence)
+}
+
+func (c *StorageCache) replaceStale(key, itemName, categoryID, categoryName, model string, confidence *float64) {
 	if c == nil || c.repo == nil || categoryID == "" {
 		return
 	}
@@ -89,6 +137,7 @@ func (c *StorageCache) ReplaceStale(key, itemName, categoryID, categoryName, mod
 		CategoryID:   categoryID,
 		CategoryName: categoryName,
 		Source:       storage.CacheSourceLLM,
+		Confidence:   confidence,
 		Model:        model,
 	}); err != nil {
 		c.logger.Warn("Failed to replace stale categorization cache entry", "key", key, "error", err)
