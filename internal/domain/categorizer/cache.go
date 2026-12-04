@@ -11,7 +11,10 @@ type MemoryCache struct {
 	store map[string]CachedEntry
 }
 
-var _ ProvenanceCache = (*MemoryCache)(nil)
+var (
+	_ ProvenanceCache       = (*MemoryCache)(nil)
+	_ StaleConfidenceHealer = (*MemoryCache)(nil)
+)
 
 // NewMemoryCache creates a new memory cache
 func NewMemoryCache() *MemoryCache {
@@ -60,6 +63,20 @@ func (c *MemoryCache) SetEntry(key, _, categoryID, _, _ string, confidence float
 	if existing, ok := c.store[key]; ok && (existing.Source == SourceUser || existing.Source == SourceLearned) {
 		return
 	}
+	c.store[key] = CachedEntry{
+		CategoryID:    categoryID,
+		Source:        SourceLLM,
+		Confidence:    clampConfidence(confidence),
+		HasConfidence: true,
+	}
+}
+
+// ReplaceStaleEntry overwrites an existing entry—including confirmed user or
+// learned entries whose category was retired—with an active LLM replacement.
+func (c *MemoryCache) ReplaceStaleEntry(key, _, categoryID, _, _ string, confidence float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	c.store[key] = CachedEntry{
 		CategoryID:    categoryID,
 		Source:        SourceLLM,

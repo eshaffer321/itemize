@@ -1071,3 +1071,50 @@ func TestCategorizer_PreservesLowConfidenceForCachedLLMGuesses(t *testing.T) {
 		{ItemName: "Borderline Guess", CategoryID: "cat_home", Source: SourceCache, CacheSource: SourceLLM, Confidence: 0.80},
 	}, 0.75))
 }
+
+func TestCategorizer_MemoryCacheHealsStaleConfirmedEntry(t *testing.T) {
+	categories := []Category{
+		{ID: "cat_active", Name: "Home & Garden"},
+	}
+	items := []Item{{Name: "Retired Category Item", Price: 9.99}}
+
+	respJSON, err := json.Marshal(CategorizationResult{
+		Categorizations: []ItemCategorization{
+			{ItemName: "Retired Category Item", CategoryID: "cat_active", CategoryName: "Home & Garden", Confidence: 0.62},
+		},
+	})
+	require.NoError(t, err)
+
+	var calls int
+	client := &stubChunkClient{fn: func(_ context.Context, _ ChatCompletionRequest) (*ChatCompletionResponse, error) {
+		calls++
+		return &ChatCompletionResponse{Choices: []Choice{{Message: Message{Content: string(respJSON)}}}}, nil
+	}}
+
+	cache := NewMemoryCache()
+	cache.Set("retired category item", "deleted-cat")
+
+	// Ordinary SetEntry still refuses to overwrite a valid user entry.
+	cache.SetEntry("retired category item", "Retired Category Item", "cat_active", "Home & Garden", "gpt-6-luna", 0.99)
+	entryBefore, ok := cache.GetEntry("retired category item")
+	require.True(t, ok)
+	assert.Equal(t, "deleted-cat", entryBefore.CategoryID)
+	assert.Equal(t, SourceUser, entryBefore.Source)
+
+	cat := NewCategorizer(client, cache, "gpt-6-luna")
+
+	res1, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	require.Len(t, res1.Categorizations, 1)
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, "cat_active", res1.Categorizations[0].CategoryID)
+
+	res2, err := cat.CategorizeItems(context.Background(), items, categories)
+	require.NoError(t, err)
+	require.Len(t, res2.Categorizations, 1)
+	assert.Equal(t, 1, calls, "healed MemoryCache entry should satisfy repeat lookup without calling LLM again")
+	assert.Equal(t, SourceCache, res2.Categorizations[0].Source)
+	assert.Equal(t, SourceLLM, res2.Categorizations[0].CacheSource)
+	assert.Equal(t, "cat_active", res2.Categorizations[0].CategoryID)
+	assert.InDelta(t, 0.62, res2.Categorizations[0].Confidence, 1e-6)
+}
