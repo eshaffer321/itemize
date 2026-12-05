@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"strings"
 	"time"
 
@@ -169,7 +170,7 @@ func runAuthStatus(
 		eff = EffectiveBackendJSON{
 			Provider: info.Provider,
 			Model:    info.Model,
-			Endpoint: res.Backend.Endpoint(),
+			Endpoint: sanitizeStatusEndpoint(res.Backend.Endpoint()),
 			Source:   res.Source,
 		}
 	} else if rErr != nil {
@@ -243,6 +244,21 @@ func runAuthStatus(
 		writef("  - %s (%s, %s%s)\n", c.Provider, c.Kind, secretState, modelPart)
 	}
 	return writeErr
+}
+
+func sanitizeStatusEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid endpoint>"
+	}
+	return (&url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   u.Host,
+	}).String()
 }
 
 func runAuthLogin(

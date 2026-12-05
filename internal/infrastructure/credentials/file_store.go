@@ -692,7 +692,7 @@ func (f *FileStore) setActiveWithMeta(meta fileActiveMeta) error {
 	})
 }
 
-func (f *FileStore) clearActiveIfExists(ts time.Time, seq uint64) error {
+func (f *FileStore) clearActiveIfExists(ts time.Time, seq, obsFileSeq uint64, obsFileWriteID string) error {
 	if f.goos == osWindows {
 		return nil
 	}
@@ -720,6 +720,9 @@ func (f *FileStore) clearActiveIfExists(ts time.Time, seq uint64) error {
 			return nil
 		}
 		return err
+	}
+	if payload.ActiveSeq != obsFileSeq || payload.ActiveWriteID != obsFileWriteID {
+		return nil
 	}
 	if normalizeProvider(payload.ActiveProvider) == "" && !payload.ActiveUpdatedAt.IsZero() && payload.ActiveSeq >= seq {
 		return nil

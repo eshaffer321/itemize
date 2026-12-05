@@ -289,6 +289,9 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 	})
 
 	t.Run("offline doctor resolves auth_store key from file fallback and mentions file path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
 		t.Setenv("OPENAI_API_KEY", "")
 		t.Setenv("OPENAI_APIKEY", "")
 		t.Setenv("OPENAI_BASE_URL", "")

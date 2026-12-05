@@ -734,6 +734,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 			Provider: credentials.ProviderOpenAI,
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "sk-open-saved",
+			BaseURL:  "http://localhost:11434/v1",
 		}))
 		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
 		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
@@ -756,5 +757,63 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, CredentialSourceEnv, res.Source)
 		assert.Equal(t, "openai", res.Backend.Info().Provider)
+	})
+
+	t.Run("saved OpenAI key is scoped to its associated endpoint and not leaked to mismatched custom endpoints", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-default-only",
+		}))
+		t.Setenv("OPENAI_BASE_URL", "https://other-proxy.example/v1")
+
+		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		detail, checkErr := res.Backend.CheckOffline()
+		require.NoError(t, checkErr)
+		assert.Equal(t, "custom endpoint configured (offline)", detail)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+
+		// Saved key paired with custom endpoint matches normalized trailing-slash URL, but not a different host.
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-paired-proxy",
+			BaseURL:  "https://my-proxy.example/v1",
+		}))
+		t.Setenv("OPENAI_BASE_URL", "https://my-proxy.example/v1/")
+		resMatched, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		detailMatched, checkErr := resMatched.Backend.CheckOffline()
+		require.NoError(t, checkErr)
+		assert.Equal(t, "key configured (offline)", detailMatched)
+		assert.Equal(t, CredentialSourceAuthStore, resMatched.Source)
+
+		t.Setenv("OPENAI_BASE_URL", "https://different-proxy.example/v1")
+		resMismatch, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		detailMismatch, checkErr := resMismatch.Backend.CheckOffline()
+		require.NoError(t, checkErr)
+		assert.Equal(t, "custom endpoint configured (offline)", detailMismatch)
+		assert.Equal(t, CredentialSourceEnv, resMismatch.Source)
+	})
+
+	t.Run("openai-decisions ignores stored chat Model fallback on default endpoint", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-saved-decisions",
+			Model:    "gpt-4o-mini",
+		}))
+		t.Setenv("CATEGORIZER_PROVIDER", "openai-decisions")
+
+		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "openai-decisions", res.Backend.Info().Provider)
+		assert.Equal(t, "gpt-6-luna", res.Backend.Info().Model)
 	})
 }

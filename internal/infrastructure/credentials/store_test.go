@@ -1619,6 +1619,69 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "parse credentials file")
 	})
+
+	t.Run("clearActiveIfExists skips clearing a newer concurrent file active selection and tombstone reconciliation preserves newer other active", func(t *testing.T) {
+		credPath := filepath.Join(t.TempDir(), "stale-clear.json")
+		fs := NewFileStore(credPath)
+		t1 := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
+		require.NoError(t, fs.setActiveWithMeta(fileActiveMeta{
+			Provider:  ProviderOpenAI,
+			UpdatedAt: t1,
+			Seq:       2,
+			WriteID:   "obs-id-2",
+		}))
+		// Another process advances the file active selection to Anthropic (Seq=3, WriteID=new-id-3).
+		require.NoError(t, fs.setActiveWithMeta(fileActiveMeta{
+			Provider:  ProviderAnthropic,
+			UpdatedAt: t1.Add(time.Minute),
+			Seq:       3,
+			WriteID:   "new-id-3",
+		}))
+
+		// Stale cleanup carrying old observed (Seq=2, WriteID=obs-id-2) must leave Anthropic intact.
+		require.NoError(t, fs.clearActiveIfExists(t1.Add(2*time.Minute), 4, 2, "obs-id-2"))
+		active, err := fs.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, active)
+
+		// Matching observed metadata (Seq=3, WriteID=new-id-3) performs cleanup.
+		require.NoError(t, fs.clearActiveIfExists(t1.Add(2*time.Minute), 4, 3, "new-id-3"))
+		active, err = fs.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Empty(t, active)
+
+		// Tombstone reconciliation preserves newer file active selection from another provider.
+		now := t1
+		kr := NewMemoryKeyring()
+		s := NewStore(StoreOptions{
+			Keyring:    kr,
+			FilePath:   filepath.Join(t.TempDir(), "tomb-active-preserve.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "linux",
+			Now:        func() time.Time { return now },
+		}).(*fallbackStore)
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-open-kr"}))
+
+		now = now.Add(time.Minute)
+		kr.SetGetErr(errors.New("off"))
+		kr.SetSetErr(errors.New("off"))
+		kr.SetDeleteErr(errors.New("off"))
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-open-fb"}))
+		now = now.Add(time.Minute)
+		require.NoError(t, s.Delete(ctx, ProviderOpenAI))
+		now = now.Add(time.Minute)
+		require.NoError(t, s.SetActiveRecord(ctx, Record{Provider: ProviderAnthropic, Kind: KindAPIKey, APIKey: "sk-ant-fb"}))
+
+		kr.SetGetErr(nil)
+		kr.SetSetErr(nil)
+		kr.SetDeleteErr(nil)
+		_, gErr := s.Get(ctx, ProviderOpenAI)
+		assert.ErrorIs(t, gErr, ErrNotFound)
+
+		gotActive, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderAnthropic, gotActive)
+	})
 }
 
 type failUserGetKeyring struct {

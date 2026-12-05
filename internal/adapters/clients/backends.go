@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"strings"
 
@@ -245,18 +246,44 @@ func openAIConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey,
 	baseURLRaw, baseURLSource = firstEnvOrConfig(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL")
 	if store != nil {
 		rec = lookupStoreRecord(store, credentials.ProviderOpenAI)
-		if apiKey == "" && rec != nil && strings.TrimSpace(rec.APIKey) != "" {
-			apiKey = strings.TrimSpace(rec.APIKey)
-			keySource = CredentialSourceAuthStore
-		}
 		// Only adopt stored BaseURL when no direct env/config API key is in use,
 		// so a saved endpoint cannot redirect a direct OPENAI_API_KEY.
-		if baseURLRaw == "" && (keySource == "" || keySource == CredentialSourceAuthStore) && rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
+		if baseURLRaw == "" && apiKey == "" && rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
 			baseURLRaw = strings.TrimSpace(rec.BaseURL)
 			baseURLSource = CredentialSourceAuthStore
 		}
+		if apiKey == "" && rec != nil && strings.TrimSpace(rec.APIKey) != "" && savedOpenAIKeyMatchesEndpoint(baseURLRaw, rec.BaseURL) {
+			apiKey = strings.TrimSpace(rec.APIKey)
+			keySource = CredentialSourceAuthStore
+		}
 	}
 	return apiKey, keySource, baseURLRaw, baseURLSource, rec
+}
+
+func savedOpenAIKeyMatchesEndpoint(effectiveBaseURLRaw, savedBaseURLRaw string) bool {
+	effNorm, effCustom, effErr := resolveOpenAIBaseURL(effectiveBaseURLRaw, false)
+	if effErr != nil {
+		return false
+	}
+	savedNorm, savedCustom, savedErr := resolveOpenAIBaseURL(savedBaseURLRaw, false)
+	if savedErr != nil {
+		return false
+	}
+	if !effCustom && !savedCustom {
+		return true
+	}
+	if !effCustom || !savedCustom {
+		return false
+	}
+	u1, err1 := url.Parse(effNorm)
+	u2, err2 := url.Parse(savedNorm)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return strings.EqualFold(u1.Scheme, u2.Scheme) &&
+		strings.EqualFold(u1.Host, u2.Host) &&
+		u1.Path == u2.Path &&
+		u1.RawQuery == u2.RawQuery
 }
 
 func anthropicConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource string, rec *credentials.Record) {
@@ -306,7 +333,7 @@ func buildOpenAIDecisionsBackendWithSource(cfg *config.Config, store credentials
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	openKey, keySource, openBaseURLRaw, baseURLSource, rec := openAIConfigWithStore(cfg, store)
+	openKey, keySource, openBaseURLRaw, baseURLSource, _ := openAIConfigWithStore(cfg, store)
 
 	baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
 	if urlErr != nil {
@@ -320,9 +347,6 @@ func buildOpenAIDecisionsBackendWithSource(cfg *config.Config, store credentials
 		source = baseURLSource
 	}
 	decisionsModel, _ := firstEnvOrConfig(cfg.OpenAI.DecisionsModel, "OPENAI_DECISIONS_MODEL")
-	if strings.TrimSpace(decisionsModel) == "" && rec != nil {
-		decisionsModel = rec.Model
-	}
 	client, err := openaiclient.NewDecisionsClient(openKey, baseURL, strings.TrimSpace(decisionsModel), cfg.Categorizer.ExplicitReview, logger)
 	if err != nil {
 		return nil, nil, "", err

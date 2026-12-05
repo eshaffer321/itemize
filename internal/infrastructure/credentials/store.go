@@ -658,7 +658,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 
 	if s.shouldUseFileDirectLocked() {
 		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", ErrKeyringNotFound)
-		activeMeta.Seq, _ = s.nextActiveSeqLocked(0)
+		activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
 		return s.writeActiveRecordToFileLocked(rec, activeMeta, errors.New("keyring disabled"))
 	}
 
@@ -666,7 +666,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	if lockErr != nil {
 		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", lockErr)
 		rec.SupersedesKeyring = true
-		activeMeta.Seq, _ = s.nextActiveSeqLocked(0)
+		activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
 		activeMeta.SupersedesKeyring = true
 		return s.writeActiveRecordToFileLocked(rec, activeMeta, lockErr)
 	}
@@ -677,7 +677,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		if s.file != nil && s.goos != osWindows {
 			rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", prevGetErr)
 			rec.SupersedesKeyring = true
-			activeMeta.Seq, _ = s.nextActiveSeqLocked(0)
+			activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
 			activeMeta.SupersedesKeyring = true
 			return s.writeActiveRecordToFileLocked(rec, activeMeta, prevGetErr)
 		}
@@ -686,7 +686,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 
 	_, _, prevKRSeq, _, prevKRActErr := s.loadKeyringActiveLocked()
 	krActiveUnreadable := prevKRActErr != nil && !errors.Is(prevKRActErr, ErrKeyringNotFound)
-	activeSeq, obsFileActiveID := s.nextActiveSeqLocked(prevKRSeq)
+	activeSeq, _, obsFileActiveID := s.nextActiveSeqLocked(prevKRSeq)
 	activeMeta.Seq = activeSeq
 
 	nextSeq, obsFileWriteID := s.nextWriteSeqLocked(ctx, key, prevRaw, prevGetErr)
@@ -1151,17 +1151,17 @@ func (s *fallbackStore) nextWriteSeqLocked(_ context.Context, key, prevRaw strin
 	return maxSeq + 1, obsFileID
 }
 
-func (s *fallbackStore) nextActiveSeqLocked(krSeq uint64) (uint64, string) {
+func (s *fallbackStore) nextActiveSeqLocked(krSeq uint64) (nextSeq, obsFileSeq uint64, obsFileActiveID string) {
 	maxSeq := krSeq
-	var obsFileActiveID string
 	if s.file != nil && s.goos != osWindows {
 		fSeq, fWriteID := s.file.getActiveMetaHint()
+		obsFileSeq = fSeq
 		if fSeq > maxSeq {
 			maxSeq = fSeq
 		}
 		obsFileActiveID = fWriteID
 	}
-	return maxSeq + 1, obsFileActiveID
+	return maxSeq + 1, obsFileSeq, obsFileActiveID
 }
 
 func activeSelectionBeats(candTS time.Time, candSeq uint64, existTS time.Time, existSeq uint64) bool {
@@ -1248,19 +1248,19 @@ func (s *fallbackStore) setActiveLocked(ctx context.Context, provider string) er
 		WriteID:   uuid.NewString(),
 	}
 	if s.shouldUseFileDirectLocked() {
-		meta.Seq, _ = s.nextActiveSeqLocked(0)
+		meta.Seq, _, _ = s.nextActiveSeqLocked(0)
 		return s.setActiveFileLocked(ctx, meta, errors.New("keyring disabled"))
 	}
 
 	unlockShared, lockErr := s.lockKeyringShared()
 	if lockErr != nil {
-		meta.Seq, _ = s.nextActiveSeqLocked(0)
+		meta.Seq, _, _ = s.nextActiveSeqLocked(0)
 		meta.SupersedesKeyring = true
 		return s.setActiveFileLocked(ctx, meta, lockErr)
 	}
 	_, _, krSeq, _, krActErr := s.loadKeyringActiveLocked()
 	krActiveUnreadable := krActErr != nil && !errors.Is(krActErr, ErrKeyringNotFound)
-	seq, obsFileActiveID := s.nextActiveSeqLocked(krSeq)
+	seq, obsFileSeq, obsFileActiveID := s.nextActiveSeqLocked(krSeq)
 	meta.Seq = seq
 	saveErr := s.saveKeyringActiveLocked(key, ts, seq, obsFileActiveID)
 	var idxErr error
@@ -1284,9 +1284,9 @@ func (s *fallbackStore) setActiveLocked(ctx context.Context, provider string) er
 
 	if s.file != nil && s.goos != osWindows {
 		if key == "" {
-			return s.file.clearActiveIfExists(ts, seq)
+			return s.file.clearActiveIfExists(ts, seq, obsFileSeq, obsFileActiveID)
 		}
-		_ = s.file.clearActiveIfExists(ts, seq)
+		_ = s.file.clearActiveIfExists(ts, seq, obsFileSeq, obsFileActiveID)
 	}
 	return nil
 }
@@ -1389,19 +1389,21 @@ func (s *fallbackStore) reconcileTombstonedKeyringLocked(key string) {
 			_ = s.saveKeyringIndexLocked(idx)
 		}
 	}
-	if curActive, _, krSeq, _, aErr := s.loadKeyringActiveLocked(); aErr == nil && curActive == key {
-		var fileSeq uint64
-		var fileActiveID string
-		if s.file != nil && s.goos != osWindows {
+	if curActive, krTS, krSeq, krObsFileID, aErr := s.loadKeyringActiveLocked(); aErr == nil && curActive == key {
+		var fileMeta fileActiveMeta
+		fileActiveErr := errors.New("fallback file unavailable")
+		if s.file != nil && s.goos != osWindows && strings.TrimSpace(s.file.path) != "" {
 			if unlockFile, lockErr := s.file.lockExclusive(); lockErr == nil {
-				if meta, mErr := s.file.getActiveMetaFullUnlocked(); mErr == nil {
-					fileSeq = meta.Seq
-					fileActiveID = meta.WriteID
-				}
+				fileMeta, fileActiveErr = s.file.getActiveMetaFullUnlocked()
 				unlockFile()
 			}
 		}
-		_ = s.saveKeyringActiveLocked("", s.now().UTC(), maxUint64(krSeq, fileSeq)+1, fileActiveID)
+		fileBeatsKeyring := fileActiveErr == nil && fileMeta.Provider != "" && fileMeta.Provider != key && fileActiveBeatsKeyring(fileMeta, krTS, krSeq, krObsFileID)
+		if fileBeatsKeyring {
+			_ = s.keyring.Delete(ServiceName, keyringActiveUser)
+		} else {
+			_ = s.saveKeyringActiveLocked("", s.now().UTC(), maxUint64(krSeq, fileMeta.Seq)+1, fileMeta.WriteID)
+		}
 	}
 	if s.file != nil && s.goos != osWindows {
 		if unlockFile, lockErr := s.file.lockExclusive(); lockErr == nil {

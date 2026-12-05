@@ -245,4 +245,15 @@ func TestRunAuthCommand_LoginLogoutAndFlagPlacement(t *testing.T) {
 	err = RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"status"}, failingWriter{err: errors.New("stdout broken")}, &errOut)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stdout broken")
+
+	// auth status -json strips URL paths from effective_backend.endpoint so path-embedded secrets are not leaked.
+	clearCLIAuthLLMEnv(t)
+	t.Setenv("OPENAI_BASE_URL", "https://proxy.example:8443/v1/SECRET_PATH_TOKEN")
+	out.Reset()
+	errOut.Reset()
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, AuthDeps{Store: store}, nil, []string{"status", "-json"}, &out, &errOut))
+	assert.NotContains(t, out.String(), "SECRET_PATH_TOKEN")
+	var epStatus AuthStatusJSON
+	require.NoError(t, json.Unmarshal(out.Bytes(), &epStatus))
+	assert.Equal(t, "https://proxy.example:8443", epStatus.EffectiveBackend.Endpoint)
 }
