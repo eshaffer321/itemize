@@ -205,6 +205,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize history`, `itemize unmatched`, `itemize learn`, or `itemize doctor` for machine-readable JSON on `stdout` while structured `slog` logs stay on `stderr`:
 
 - `sync -json` / `<provider> -json` emit `summary` counts (`fetched`, `matched`, `split`, `processed`, `pending`, `skipped`, `unmatched`, `failed`), `categorization` source counts, per-order `splits` and items, and `action_required` (`auth_errors`, `review_items`, `unmatched`, `stale_unmatched`).
+- `status -json` / `history -json` emit `last_runs`, `pending_orders`, `provisional_orders`, `failed_orders`, and `counts` (or `order`, `transactions`, and `attempts` when `<order-id>` is passed).
 - `unmatched [list|dismiss|clear] -json` emits `summary` (`total`, `open`, `pending`, `stale`, `dismissed`, `resolved`), `orders` (with parsed `diagnostics` and `retry_command`), and `suggested_retry_commands`.
 - `learn -json` requires `-dry-run` or `-yes` (refusing interactive prompts) and emits `summary`, `proposals`, and `skips`.
 

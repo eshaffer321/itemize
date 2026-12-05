@@ -445,11 +445,11 @@ func TestRouter_StatusAndHistory_Offline(t *testing.T) {
 	assert.Equal(t, 0, router.Run(context.Background(), []string{"status", "-h"}, nil, &stdout, &stderr))
 	assert.Equal(t, 0, router.Run(context.Background(), []string{"history", "-h"}, nil, &stdout, &stderr))
 
-	// Bad flags exit 1
+	// Bad flags exit 2 (ExitCodeUsage)
 	stdout.Reset()
 	stderr.Reset()
-	assert.Equal(t, 1, router.Run(context.Background(), []string{"status", "-days", "-1"}, nil, &stdout, &stderr))
-	assert.Equal(t, 1, router.Run(context.Background(), []string{"history", "-limit", "0"}, nil, &stdout, &stderr))
+	assert.Equal(t, ExitCodeUsage, router.Run(context.Background(), []string{"status", "-days", "-1"}, nil, &stdout, &stderr))
+	assert.Equal(t, ExitCodeUsage, router.Run(context.Background(), []string{"history", "-limit", "0"}, nil, &stdout, &stderr))
 }
 
 func TestHistorySearch_LiteralWildcards(t *testing.T) {

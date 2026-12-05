@@ -293,13 +293,41 @@ func RunMultiSyncWithDeps(
 
 	multiRes, err := sync.RunMulti(ctx, runnable, skipped, deps.Preflight, runTargetFn, multiOpts)
 	if err != nil {
+		if flags.JSON && multiRes != nil && len(multiRes.Targets) > 0 {
+			payload, staleErr := buildMultiSyncJSONOutput(cfg, flags, multiRes, store, time.Now(), time.Since(started))
+			payload.OK = false
+			payload.Error = classifyCLIError(err, "", "", cookieFile, "sync")
+			if payload.Error != nil && isAuthErrorKind(payload.Error.Kind) {
+				appendUniqueAuthError(&payload.ActionRequired.AuthErrors, *payload.Error)
+			}
+			if writeErr := writeJSON(out, payload); writeErr != nil {
+				return multiRes, writeErr
+			}
+			code := exitCodeForMultiSync(multiRes)
+			if code == ExitCodeOK {
+				code = exitCodeForError(err, "")
+			} else if code != ExitCodeAuth && isAuthError(err, "") {
+				code = ExitCodeAuth
+			}
+			if staleErr != nil && code == ExitCodeOK {
+				code = ExitCodeError
+			}
+			return multiRes, &jsonWrittenError{err: err, exitCode: code}
+		}
 		return nil, err
 	}
 
 	if flags.JSON {
-		payload := buildMultiSyncJSONOutput(cfg, flags, multiRes, store, time.Now(), time.Since(started))
+		payload, staleErr := buildMultiSyncJSONOutput(cfg, flags, multiRes, store, time.Now(), time.Since(started))
 		if err := writeJSON(out, payload); err != nil {
 			return multiRes, err
+		}
+		if staleErr != nil {
+			code := exitCodeForMultiSync(multiRes)
+			if code == ExitCodeOK {
+				code = ExitCodeError
+			}
+			return multiRes, &jsonWrittenError{err: staleErr, exitCode: code}
 		}
 		return multiRes, nil
 	}

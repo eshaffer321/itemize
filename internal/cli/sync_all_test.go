@@ -320,4 +320,83 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 		assert.Equal(t, "COSTCO-STALE-1", payload.ActionRequired.StaleUnmatched[0].OrderID)
 		assert.True(t, payload.ActionRequired.StaleUnmatched[0].OutsideLookback)
 	})
+
+	t.Run("mid-run cancellation preserves completed target results in single JSON payload", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var buf bytes.Buffer
+		res, err := RunMultiSyncWithDeps(
+			ctx,
+			&config.Config{},
+			MultiSyncFlags{DryRun: true, JSON: true},
+			nil,
+			MultiSyncDeps{
+				Discover: func(_ *config.Config) (targets.Discovery, error) {
+					return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+				},
+				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
+					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
+				},
+				RunTarget: func(_ context.Context, target targets.Target, _ map[string]bool) (*sync.Result, error) {
+					cancel()
+					return &sync.Result{
+						RunID:          11,
+						ProcessedCount: 1,
+						FetchSummary:   sync.FetchSummary{OrdersFetched: 1},
+					}, nil
+				},
+			},
+			&buf,
+		)
+		require.Error(t, err)
+		var jwe *jsonWrittenError
+		require.ErrorAs(t, err, &jwe)
+		assert.Equal(t, ExitCodeError, jwe.exitCode)
+		require.NotNil(t, res)
+		require.Len(t, res.Targets, 1)
+
+		var payload MultiSyncJSONOutput
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &payload))
+		assert.False(t, payload.OK)
+		assert.Equal(t, 1, payload.Summary.TargetsRun)
+		assert.Equal(t, 1, payload.Summary.Processed)
+		require.Len(t, payload.Targets, 1)
+		assert.Equal(t, "costco", payload.Targets[0].Provider)
+		require.NotNil(t, payload.Error)
+		assert.Equal(t, "canceled", payload.Error.Kind)
+	})
+
+	t.Run("stale unmatched query error marks JSON failed and returns jsonWrittenError", func(t *testing.T) {
+		errRepo := failingUnmatchedRepo{MockRepository: storage.NewMockRepository(), err: errors.New("db locked")}
+		var buf bytes.Buffer
+		res, err := RunMultiSyncWithDeps(
+			context.Background(),
+			&config.Config{},
+			MultiSyncFlags{DryRun: true, JSON: true},
+			errRepo,
+			MultiSyncDeps{
+				Discover: func(_ *config.Config) (targets.Discovery, error) {
+					return targets.Discovery{HasCostco: true}, nil
+				},
+				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
+					return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil
+				},
+				RunTarget: func(_ context.Context, _ targets.Target, _ map[string]bool) (*sync.Result, error) {
+					return &sync.Result{ProcessedCount: 1}, nil
+				},
+			},
+			&buf,
+		)
+		require.Error(t, err)
+		var jwe *jsonWrittenError
+		require.ErrorAs(t, err, &jwe)
+		assert.Equal(t, ExitCodeError, jwe.exitCode)
+		require.NotNil(t, res)
+
+		var payload MultiSyncJSONOutput
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &payload))
+		assert.False(t, payload.OK)
+		require.NotNil(t, payload.Error)
+		assert.Equal(t, "stale_unmatched", payload.Error.Stage)
+		assert.Contains(t, payload.Error.Message, "db locked")
+	})
 }

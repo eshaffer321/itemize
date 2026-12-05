@@ -219,7 +219,27 @@ func TestLearn_JSONOutput(t *testing.T) {
 		svc := &fakeLearnService{plan: samplePlan()}
 		_, err := run(t, svc, true, "", "-json")
 		require.Error(t, err)
+		assert.True(t, isUsageError(err))
 		assert.Contains(t, err.Error(), "cannot prompt interactively")
 		assert.Zero(t, svc.planCalls)
+	})
+
+	t.Run("partial apply failure preserves written and preserved counts in error payload", func(t *testing.T) {
+		svc := &fakeLearnService{
+			plan:     samplePlan(),
+			applyRes: learnsvc.ApplyResult{Written: 2, Preserved: 1},
+			applyErr: errors.New("sqlite busy"),
+		}
+		raw, err := run(t, svc, false, "", "-yes", "-json")
+		require.Error(t, err)
+		assert.Empty(t, raw)
+
+		payload := buildLearnErrorJSONOutput(LearnFlags{Yes: true, JSON: true, Days: 30}, err, fixedTestTime())
+		assert.False(t, payload.OK)
+		assert.Equal(t, 2, payload.Summary.Applied)
+		assert.Equal(t, 1, payload.Summary.Preserved)
+		assert.Equal(t, 1, payload.Summary.Proposals)
+		require.NotNil(t, payload.Error)
+		assert.Contains(t, payload.Error.Message, "sqlite busy")
 	})
 }

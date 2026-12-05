@@ -552,9 +552,9 @@ func collectStaleUnmatched(
 	repo storage.UnmatchedOrderRepository,
 	scopes []StaleTargetScope,
 	now time.Time,
-) []staleUnmatchedItem {
+) ([]staleUnmatchedItem, error) {
 	if repo == nil || len(scopes) == 0 {
-		return nil
+		return nil, nil
 	}
 	if now.IsZero() {
 		now = time.Now()
@@ -577,7 +577,7 @@ func collectStaleUnmatched(
 			OlderThan:  staleCutoff,
 		})
 		if err != nil {
-			continue
+			return matched, err
 		}
 		for _, r := range rows {
 			if seen[r.OrderID] {
@@ -605,7 +605,7 @@ func collectStaleUnmatched(
 		}
 	}
 
-	return matched
+	return matched, nil
 }
 
 // FprintStaleUnmatchedSummary queries open stale (>5d) unmatched orders matching
@@ -616,7 +616,7 @@ func FprintStaleUnmatchedSummary(
 	scopes []StaleTargetScope,
 	now time.Time,
 ) {
-	matched := collectStaleUnmatched(repo, scopes, now)
+	matched, _ := collectStaleUnmatched(repo, scopes, now)
 	if len(matched) == 0 {
 		return
 	}

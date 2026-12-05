@@ -121,13 +121,16 @@ func ParseLearnFlags(args []string, errOut io.Writer) (LearnFlags, error) {
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose debug logging")
 	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
 	if err := fs.Parse(args); err != nil {
-		return LearnFlags{}, fmt.Errorf("learn: %w", err)
+		if errors.Is(err, flag.ErrHelp) {
+			return LearnFlags{}, err
+		}
+		return LearnFlags{}, asUsageError(fmt.Errorf("learn: %w", err))
 	}
 	if fs.NArg() > 0 {
-		return LearnFlags{}, fmt.Errorf("learn: unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return LearnFlags{}, asUsageError(fmt.Errorf("learn: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	if flags.Days <= 0 {
-		return LearnFlags{}, fmt.Errorf("learn: -days must be positive")
+		return LearnFlags{}, asUsageError(fmt.Errorf("learn: -days must be positive"))
 	}
 	flags.Provider = strings.TrimSpace(flags.Provider)
 	return flags, nil
@@ -151,7 +154,7 @@ func RunLearnCommand(ctx context.Context, deps LearnDeps, args []string, in io.R
 
 	// Fail fast, before any network call, if we could not confirm.
 	if flags.JSON && !flags.DryRun && !flags.Yes {
-		return errors.New("learn: -json cannot prompt interactively; pass -yes to apply or -dry-run to preview")
+		return asUsageError(errors.New("learn: -json cannot prompt interactively; pass -yes to apply or -dry-run to preview"))
 	}
 	if !flags.DryRun && !flags.Yes && !isTerm(in) {
 		return errors.New("learn: stdin is not a terminal; pass -yes to apply without confirmation or -dry-run to preview")
@@ -168,7 +171,11 @@ func RunLearnCommand(ctx context.Context, deps LearnDeps, args []string, in io.R
 		if len(plan.Proposals) > 0 && !flags.DryRun {
 			applyRes, err = deps.Service.Apply(ctx, plan.Proposals)
 			if err != nil {
-				return fmt.Errorf("learn: %w", err)
+				return &learnPartialError{
+					plan:     plan,
+					applyRes: applyRes,
+					err:      fmt.Errorf("learn: %w", err),
+				}
 			}
 		}
 		return writeJSON(out, buildLearnJSONOutput(flags, plan, applyRes, time.Now()))
@@ -266,7 +273,23 @@ func buildLearnJSONOutput(flags LearnFlags, plan *learnsvc.Plan, applyRes learns
 	}
 }
 
+type learnPartialError struct {
+	plan     *learnsvc.Plan
+	applyRes learnsvc.ApplyResult
+	err      error
+}
+
+func (e *learnPartialError) Error() string { return e.err.Error() }
+func (e *learnPartialError) Unwrap() error { return e.err }
+
 func buildLearnErrorJSONOutput(flags LearnFlags, err error, now time.Time) LearnJSONOutput {
+	var pe *learnPartialError
+	if errors.As(err, &pe) {
+		out := buildLearnJSONOutput(flags, pe.plan, pe.applyRes, now)
+		out.OK = false
+		out.Error = classifyCLIError(pe.err, "", "", "", "learn")
+		return out
+	}
 	return LearnJSONOutput{
 		OK:               false,
 		Command:          "learn",

@@ -130,7 +130,7 @@ func runUnmatchedCommandAt(
 	case "clear":
 		return runUnmatchedClear(repo, rest, out, now)
 	default:
-		return fmt.Errorf("unmatched: unknown subcommand %q (expected list, dismiss, or clear)", sub)
+		return asUsageError(fmt.Errorf("unmatched: unknown subcommand %q (expected list, dismiss, or clear)", sub))
 	}
 }
 
@@ -147,10 +147,10 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 			printUnmatchedUsage(out)
 			return nil
 		}
-		return fmt.Errorf("unmatched list: %w", err)
+		return asUsageError(fmt.Errorf("unmatched list: %w", err))
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unmatched list: unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return asUsageError(fmt.Errorf("unmatched list: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 
 	filter := storage.UnmatchedFilter{
@@ -166,7 +166,7 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 	if strings.TrimSpace(*providerSpec) != "" {
 		prov, acct, hasAcct, err := parseUnmatchedTargetSpec(*providerSpec)
 		if err != nil {
-			return fmt.Errorf("unmatched list: %w", err)
+			return asUsageError(fmt.Errorf("unmatched list: %w", err))
 		}
 		filter.Provider = prov
 		filter.Account = acct
@@ -357,10 +357,10 @@ func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, o
 	reason := fs.String("reason", "", "Optional reason for dismissing this unmatched order")
 	asJSON := fs.Bool("json", false, "Emit structured JSON output on stdout")
 	if err := fs.Parse(flagArgs); err != nil {
-		return fmt.Errorf("unmatched dismiss: %w", err)
+		return asUsageError(fmt.Errorf("unmatched dismiss: %w", err))
 	}
 	if len(posArgs) != 1 {
-		return fmt.Errorf("unmatched dismiss requires exactly 1 <order-id> (e.g. 'itemize unmatched dismiss 114-3920192 -reason \"unlinked card\"')")
+		return asUsageError(fmt.Errorf("unmatched dismiss requires exactly 1 <order-id> (e.g. 'itemize unmatched dismiss 114-3920192 -reason \"unlinked card\"')"))
 	}
 
 	orderID := strings.TrimSpace(posArgs[0])
@@ -397,15 +397,15 @@ func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out
 			printUnmatchedUsage(out)
 			return nil
 		}
-		return fmt.Errorf("unmatched clear: %w", err)
+		return asUsageError(fmt.Errorf("unmatched clear: %w", err))
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unmatched clear: unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return asUsageError(fmt.Errorf("unmatched clear: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 
 	days, err := parseDaysSpec(*olderThan)
 	if err != nil {
-		return fmt.Errorf("unmatched clear: invalid -older-than %q: %w", *olderThan, err)
+		return asUsageError(fmt.Errorf("unmatched clear: invalid -older-than %q: %w", *olderThan, err))
 	}
 
 	filter := storage.UnmatchedFilter{
@@ -415,7 +415,7 @@ func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out
 	if strings.TrimSpace(*providerSpec) != "" {
 		prov, acct, hasAcct, err := parseUnmatchedTargetSpec(*providerSpec)
 		if err != nil {
-			return fmt.Errorf("unmatched clear: %w", err)
+			return asUsageError(fmt.Errorf("unmatched clear: %w", err))
 		}
 		filter.Provider = prov
 		filter.Account = acct

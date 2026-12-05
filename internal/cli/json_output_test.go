@@ -94,7 +94,8 @@ func TestBuildProviderSyncJSONOutput(t *testing.T) {
 	}
 
 	flags := SyncFlags{DryRun: true, LookbackDays: 14, MaxOrders: 10, JSON: true}
-	out := buildProviderSyncJSONOutput("walmart", "", "", flags, res, repo, now, 1250*time.Millisecond)
+	out, err := buildProviderSyncJSONOutput("walmart", "", "", flags, res, repo, now, 1250*time.Millisecond)
+	require.NoError(t, err)
 
 	assert.True(t, out.OK)
 	assert.Equal(t, "walmart", out.Command)
@@ -181,7 +182,8 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 
 		assert.Equal(t, ExitCodeAuth, exitCodeForMultiSync(multi))
 
-		out := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{DryRun: true, JSON: true}, multi, nil, now, time.Second)
+		out, err := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{DryRun: true, JSON: true}, multi, nil, now, time.Second)
+		require.NoError(t, err)
 		assert.False(t, out.OK)
 		assert.Equal(t, 2, out.Summary.TargetsRun)
 		assert.Equal(t, 1, out.Summary.TargetsFailed)
@@ -212,7 +214,8 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 		}
 		assert.Equal(t, ExitCodeAuth, exitCodeForProviderSync(res, "walmart"))
 
-		out := buildProviderSyncJSONOutput("walmart", "", "", SyncFlags{JSON: true}, res, nil, now, 0)
+		out, err := buildProviderSyncJSONOutput("walmart", "", "", SyncFlags{JSON: true}, res, nil, now, 0)
+		require.NoError(t, err)
 		assert.False(t, out.OK)
 		require.Len(t, out.ActionRequired.AuthErrors, 1)
 		assert.Equal(t, "monarch_auth", out.ActionRequired.AuthErrors[0].Kind)
@@ -227,7 +230,8 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 			TotalOrderErrors: 1,
 		}
 		assert.Equal(t, ExitCodeAuth, exitCodeForMultiSync(multi))
-		multiOut := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{JSON: true}, multi, nil, now, 0)
+		multiOut, err := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{JSON: true}, multi, nil, now, 0)
+		require.NoError(t, err)
 		assert.False(t, multiOut.OK)
 		require.Len(t, multiOut.ActionRequired.AuthErrors, 1)
 		assert.Equal(t, "monarch_auth", multiOut.ActionRequired.AuthErrors[0].Kind)
@@ -274,7 +278,8 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 			},
 		}
 
-		out := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{DryRun: true, JSON: true}, multi, nil, now, 0)
+		out, err := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{DryRun: true, JSON: true}, multi, nil, now, 0)
+		require.NoError(t, err)
 		require.Len(t, out.Targets, 2)
 		assert.Equal(t, "default", out.Targets[0].Account)
 		assert.Equal(t, "", out.Targets[0].AccountKey)
@@ -291,4 +296,37 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 		assert.True(t, HasJSONFlag([]string{"--json=true"}))
 		assert.False(t, HasJSONFlag([]string{"-days", "7"}))
 	})
+
+	t.Run("stale unmatched query error propagates into JSON outputs", func(t *testing.T) {
+		errRepo := failingUnmatchedRepo{MockRepository: storage.NewMockRepository(), err: errors.New("sqlite disk i/o error")}
+		provOut, provErr := buildProviderSyncJSONOutput("walmart", "", "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, errRepo, now, 0)
+		require.Error(t, provErr)
+		assert.False(t, provOut.OK)
+		require.NotNil(t, provOut.Error)
+		assert.Equal(t, "stale_unmatched", provOut.Error.Stage)
+		assert.Contains(t, provOut.Error.Message, "sqlite disk i/o error")
+		assert.NotEmpty(t, provOut.Errors)
+
+		multi := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{{
+				Target: targets.Target{Provider: "walmart", DisplayName: "Walmart", Configured: true, LookbackDays: 14},
+				Result: &sync.Result{ProcessedCount: 1},
+			}},
+		}
+		multiOut, multiErr := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{JSON: true}, multi, errRepo, now, 0)
+		require.Error(t, multiErr)
+		assert.False(t, multiOut.OK)
+		require.NotNil(t, multiOut.Error)
+		assert.Equal(t, "stale_unmatched", multiOut.Error.Stage)
+		assert.Contains(t, multiOut.Error.Message, "sqlite disk i/o error")
+	})
+}
+
+type failingUnmatchedRepo struct {
+	*storage.MockRepository
+	err error
+}
+
+func (f failingUnmatchedRepo) ListUnmatchedOrders(_ storage.UnmatchedFilter) ([]storage.UnmatchedOrder, error) {
+	return nil, f.err
 }

@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -270,14 +272,48 @@ type AmazonListAccountsJSONOutput struct {
 
 // HasJSONFlag scans subcommand args for -json / --json before FlagSet parsing.
 func HasJSONFlag(args []string) bool {
+	enabled := false
 	for _, a := range args {
-		switch a {
-		case "-json", "--json", "-json=true", "--json=true", "-json=1", "--json=1":
-			return true
+		switch {
+		case a == "-json", a == "--json":
+			enabled = true
+		case strings.HasPrefix(a, "-json="):
+			v := strings.ToLower(strings.TrimPrefix(a, "-json="))
+			enabled = v != "false" && v != "0" && v != "f"
+		case strings.HasPrefix(a, "--json="):
+			v := strings.ToLower(strings.TrimPrefix(a, "--json="))
+			enabled = v != "false" && v != "0" && v != "f"
 		}
 	}
-	return false
+	return enabled
 }
+
+type usageError struct {
+	err error
+}
+
+func (e *usageError) Error() string { return e.err.Error() }
+func (e *usageError) Unwrap() error { return e.err }
+
+func asUsageError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &usageError{err: err}
+}
+
+func isUsageError(err error) bool {
+	var ue *usageError
+	return errors.As(err, &ue)
+}
+
+type jsonWrittenError struct {
+	err      error
+	exitCode int
+}
+
+func (e *jsonWrittenError) Error() string { return e.err.Error() }
+func (e *jsonWrittenError) Unwrap() error { return e.err }
 
 func newEmptyActionRequired() SyncActionRequired {
 	return SyncActionRequired{
@@ -596,13 +632,23 @@ func collectReportReviewItems(
 	}
 }
 
+func appendUniqueAuthError(dst *[]StructuredError, se StructuredError) {
+	if dst == nil {
+		return
+	}
+	key := se.Provider + ":" + se.Account + ":" + se.AccountKey + ":" + se.Kind + ":" + se.Message
+	for _, existing := range *dst {
+		existingKey := existing.Provider + ":" + existing.Account + ":" + existing.AccountKey + ":" + existing.Kind + ":" + existing.Message
+		if existingKey == key {
+			return
+		}
+	}
+	*dst = append(*dst, se)
+}
+
 func appendResultAuthErrors(res *sync.Result, provider, account, accountKey, cookieFile string, dst *[]StructuredError) {
 	if res == nil || dst == nil {
 		return
-	}
-	seen := make(map[string]bool, len(*dst))
-	for _, existing := range *dst {
-		seen[existing.Provider+":"+existing.Account+":"+existing.AccountKey+":"+existing.Kind+":"+existing.Message] = true
 	}
 	add := func(err error) {
 		if err == nil || !isAuthError(err, provider) {
@@ -614,12 +660,7 @@ func appendResultAuthErrors(res *sync.Result, provider, account, accountKey, coo
 		}
 		se.Account = account
 		se.AccountKey = accountKey
-		key := se.Provider + ":" + se.Account + ":" + se.AccountKey + ":" + se.Kind + ":" + se.Message
-		if seen[key] {
-			return
-		}
-		seen[key] = true
-		*dst = append(*dst, *se)
+		appendUniqueAuthError(dst, *se)
 	}
 	for _, e := range res.Errors {
 		add(e)
@@ -660,7 +701,7 @@ func buildProviderSyncJSONOutput(
 	repo storage.UnmatchedOrderRepository,
 	now time.Time,
 	duration time.Duration,
-) ProviderSyncJSONOutput {
+) (ProviderSyncJSONOutput, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -710,17 +751,29 @@ func buildProviderSyncJSONOutput(
 		out.ReviewThreshold = sync.LowConfidenceThreshold
 	}
 
+	var staleErr error
 	if repo != nil && flags.OrderID == "" {
-		stale := collectStaleUnmatched(repo, []StaleTargetScope{{
+		var stale []staleUnmatchedItem
+		stale, staleErr = collectStaleUnmatched(repo, []StaleTargetScope{{
 			Provider:     provider,
 			Account:      account,
 			HasAccount:   account != "",
 			LookbackDays: flags.LookbackDays,
 		}}, now)
-		out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
+		if staleErr != nil {
+			wrapped := fmt.Errorf("list stale unmatched orders: %w", staleErr)
+			out.OK = false
+			out.Errors = append(out.Errors, wrapped.Error())
+			if out.Error == nil {
+				out.Error = classifyCLIError(wrapped, provider, account, "", "stale_unmatched")
+			}
+			staleErr = wrapped
+		} else {
+			out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
+		}
 	}
 
-	return out
+	return out, staleErr
 }
 
 func buildProviderSyncErrorJSONOutput(
@@ -767,7 +820,7 @@ func buildMultiSyncJSONOutput(
 	repo storage.UnmatchedOrderRepository,
 	now time.Time,
 	duration time.Duration,
-) MultiSyncJSONOutput {
+) (MultiSyncJSONOutput, error) {
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -794,7 +847,7 @@ func buildMultiSyncJSONOutput(
 
 	if res == nil {
 		out.ReviewThreshold = sync.LowConfidenceThreshold
-		return out
+		return out, nil
 	}
 
 	out.ReviewThreshold = sync.EffectiveReviewThreshold(res.ReviewThreshold)
@@ -904,12 +957,23 @@ func buildMultiSyncJSONOutput(
 		out.OK = false
 	}
 
+	var staleErr error
 	if repo != nil && len(scopes) > 0 {
-		stale := collectStaleUnmatched(repo, scopes, now)
-		out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
+		var stale []staleUnmatchedItem
+		stale, staleErr = collectStaleUnmatched(repo, scopes, now)
+		if staleErr != nil {
+			wrapped := fmt.Errorf("list stale unmatched orders: %w", staleErr)
+			out.OK = false
+			if out.Error == nil {
+				out.Error = classifyCLIError(wrapped, "", "", cookieFile, "stale_unmatched")
+			}
+			staleErr = wrapped
+		} else {
+			out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
+		}
 	}
 
-	return out
+	return out, staleErr
 }
 
 func buildMultiSyncErrorJSONOutput(
