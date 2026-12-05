@@ -1132,12 +1132,7 @@ func defaultRunProviderSync(
 
 	FprintSyncSummary(out, result, store, flags.DryRun, true)
 	if flags.OrderID == "" {
-		FprintStaleUnmatchedSummary(out, store, []StaleTargetScope{{
-			Provider:     providerName,
-			Account:      opts.Account,
-			HasAccount:   opts.Account != "",
-			LookbackDays: flags.LookbackDays,
-		}}, time.Now())
+		FprintStaleUnmatchedSummary(out, store, staleScopesForProvider(providerName, opts.Account, flags.LookbackDays, true), time.Now())
 	}
 	return result, nil
 }

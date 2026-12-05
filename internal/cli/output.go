@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -548,6 +549,73 @@ type staleUnmatchedItem struct {
 	retryCommand    string
 }
 
+// staleScopesForProvider builds the stale-unmatched query scopes for a
+// single provider/account invocation. When Amazon runs without an explicit
+// account name (account == ""), legacy unmatched rows may have account = ""
+// while multi-target sync stores them under account = "default".
+// When includeDefaultAlias is true, both exact accounts are queried without
+// widening into unrelated named Amazon accounts (such as "wife").
+func staleScopesForProvider(provider, account string, lookbackDays int, includeDefaultAlias bool) []StaleTargetScope {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		return nil
+	}
+	acct := strings.TrimSpace(account)
+	if p == "amazon" && acct == "" {
+		scopes := []StaleTargetScope{{
+			Provider:     p,
+			Account:      "",
+			HasAccount:   true,
+			LookbackDays: lookbackDays,
+		}}
+		if includeDefaultAlias {
+			scopes = append(scopes, StaleTargetScope{
+				Provider:     p,
+				Account:      "default",
+				HasAccount:   true,
+				LookbackDays: lookbackDays,
+			})
+		}
+		return scopes
+	}
+	return []StaleTargetScope{{
+		Provider:     p,
+		Account:      acct,
+		HasAccount:   acct != "",
+		LookbackDays: lookbackDays,
+	}}
+}
+
+// staleScopesForTargets builds stale-unmatched query scopes for healthy
+// multi-sync targets while preserving legacy Amazon account = "" rows alongside
+// the "default" display alias when no separate explicit "default" target ran.
+func staleScopesForTargets(results []sync.TargetRunResult) []StaleTargetScope {
+	hasExplicitAmazonDefault := false
+	for _, tr := range results {
+		if tr.Err == nil && strings.EqualFold(tr.Target.Provider, "amazon") && strings.EqualFold(strings.TrimSpace(tr.Target.Account), "default") {
+			hasExplicitAmazonDefault = true
+			break
+		}
+	}
+
+	scopes := make([]StaleTargetScope, 0, len(results))
+	for _, tr := range results {
+		if tr.Err != nil {
+			continue
+		}
+		// Anonymous Amazon targets map "" -> "default" via DisplayAccount(),
+		// so pass the raw Target.Account for Amazon to retain legacy "" rows
+		// and only add the "default" alias when no separate "default" target ran.
+		if strings.EqualFold(tr.Target.Provider, "amazon") && strings.TrimSpace(tr.Target.Account) == "" {
+			scopes = append(scopes, staleScopesForProvider(tr.Target.Provider, "", tr.Target.LookbackDays, !hasExplicitAmazonDefault)...)
+			continue
+		}
+		acct := tr.Target.DisplayAccount()
+		scopes = append(scopes, staleScopesForProvider(tr.Target.Provider, acct, tr.Target.LookbackDays, false)...)
+	}
+	return scopes
+}
+
 func collectStaleUnmatched(
 	repo storage.UnmatchedOrderRepository,
 	scopes []StaleTargetScope,
@@ -562,6 +630,7 @@ func collectStaleUnmatched(
 
 	staleCutoff := sync.StaleCutoff(now)
 	var matched []staleUnmatchedItem
+	var errs []error
 	seen := make(map[string]bool)
 
 	for _, sc := range scopes {
@@ -577,7 +646,8 @@ func collectStaleUnmatched(
 			OlderThan:  staleCutoff,
 		})
 		if err != nil {
-			return matched, err
+			errs = append(errs, err)
+			continue
 		}
 		for _, r := range rows {
 			if seen[r.OrderID] {
@@ -605,7 +675,7 @@ func collectStaleUnmatched(
 		}
 	}
 
-	return matched, nil
+	return matched, errors.Join(errs...)
 }
 
 // FprintStaleUnmatchedSummary queries open stale (>5d) unmatched orders matching

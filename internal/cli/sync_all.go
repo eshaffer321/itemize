@@ -502,20 +502,7 @@ func fprintCombinedSyncSummaryAt(w io.Writer, res *sync.MultiRunResult, store st
 	}
 
 	if store != nil {
-		scopes := make([]StaleTargetScope, 0, len(res.Targets))
-		for _, tr := range res.Targets {
-			if tr.Err != nil {
-				continue
-			}
-			acct := tr.Target.DisplayAccount()
-			scopes = append(scopes, StaleTargetScope{
-				Provider:     tr.Target.Provider,
-				Account:      acct,
-				HasAccount:   acct != "",
-				LookbackDays: tr.Target.LookbackDays,
-			})
-		}
-		FprintStaleUnmatchedSummary(w, store, scopes, now)
+		FprintStaleUnmatchedSummary(w, store, staleScopesForTargets(res.Targets), now)
 
 		stats, _ := store.GetStats()
 		if stats != nil && stats.TotalProcessed > 0 {

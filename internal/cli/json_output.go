@@ -754,12 +754,8 @@ func buildProviderSyncJSONOutput(
 	var staleErr error
 	if repo != nil && flags.OrderID == "" {
 		var stale []staleUnmatchedItem
-		stale, staleErr = collectStaleUnmatched(repo, []StaleTargetScope{{
-			Provider:     provider,
-			Account:      account,
-			HasAccount:   account != "",
-			LookbackDays: flags.LookbackDays,
-		}}, now)
+		stale, staleErr = collectStaleUnmatched(repo, staleScopesForProvider(provider, account, flags.LookbackDays, true), now)
+		out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
 		if staleErr != nil {
 			wrapped := fmt.Errorf("list stale unmatched orders: %w", staleErr)
 			out.OK = false
@@ -768,8 +764,6 @@ func buildProviderSyncJSONOutput(
 				out.Error = classifyCLIError(wrapped, provider, account, "", "stale_unmatched")
 			}
 			staleErr = wrapped
-		} else {
-			out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
 		}
 	}
 
@@ -870,7 +864,6 @@ func buildMultiSyncJSONOutput(
 		})
 	}
 
-	var scopes []StaleTargetScope
 	out.Targets = make([]MultiSyncTargetJSON, 0, len(res.Targets))
 
 	var totalFetched, totalMatched, totalSplit int
@@ -925,17 +918,10 @@ func buildMultiSyncJSONOutput(
 			appendResultAuthErrors(tr.Result, tr.Target.Provider, acct, tr.Target.Account, cookieFile, &out.ActionRequired.AuthErrors)
 		}
 
-		if tr.Err == nil {
-			scopes = append(scopes, StaleTargetScope{
-				Provider:     tr.Target.Provider,
-				Account:      acct,
-				HasAccount:   acct != "",
-				LookbackDays: tr.Target.LookbackDays,
-			})
-		}
-
 		out.Targets = append(out.Targets, tJSON)
 	}
+
+	scopes := staleScopesForTargets(res.Targets)
 
 	out.Summary = MultiSyncCountsJSON{
 		TargetsRun:      len(res.Targets),
@@ -961,6 +947,7 @@ func buildMultiSyncJSONOutput(
 	if repo != nil && len(scopes) > 0 {
 		var stale []staleUnmatchedItem
 		stale, staleErr = collectStaleUnmatched(repo, scopes, now)
+		out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
 		if staleErr != nil {
 			wrapped := fmt.Errorf("list stale unmatched orders: %w", staleErr)
 			out.OK = false
@@ -968,8 +955,6 @@ func buildMultiSyncJSONOutput(
 				out.Error = classifyCLIError(wrapped, "", "", cookieFile, "stale_unmatched")
 			}
 			staleErr = wrapped
-		} else {
-			out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
 		}
 	}
 

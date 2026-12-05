@@ -320,6 +320,122 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 		assert.Equal(t, "stale_unmatched", multiOut.Error.Stage)
 		assert.Contains(t, multiOut.Error.Message, "sqlite disk i/o error")
 	})
+
+	t.Run("partial stale unmatched error preserves healthy targets alerts", func(t *testing.T) {
+		seedRepo := storage.NewMockRepository()
+		require.NoError(t, seedRepo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "COSTCO-STALE-OK",
+			Provider:   "costco",
+			OrderDate:  now.AddDate(0, 0, -20),
+			OrderTotal: 99.00,
+			Reason:     "no matching transaction found",
+		}))
+		partialRepo := selectiveFailingUnmatchedRepo{
+			MockRepository: seedRepo,
+			failProvider:   "walmart",
+			err:            errors.New("walmart query failed"),
+		}
+
+		items, err := collectStaleUnmatched(partialRepo, []StaleTargetScope{
+			{Provider: "walmart", LookbackDays: 14},
+			{Provider: "costco", LookbackDays: 14},
+		}, now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "walmart query failed")
+		require.Len(t, items, 1)
+		assert.Equal(t, "COSTCO-STALE-OK", items[0].entry.OrderID)
+
+		multi := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{
+				{
+					Target: targets.Target{Provider: "walmart", DisplayName: "Walmart", Configured: true, LookbackDays: 14},
+					Result: &sync.Result{ProcessedCount: 1},
+				},
+				{
+					Target: targets.Target{Provider: "costco", DisplayName: "Costco", Configured: true, LookbackDays: 14},
+					Result: &sync.Result{ProcessedCount: 1},
+				},
+			},
+		}
+		multiOut, multiErr := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{JSON: true}, multi, partialRepo, now, 0)
+		require.Error(t, multiErr)
+		assert.False(t, multiOut.OK)
+		require.NotNil(t, multiOut.Error)
+		assert.Equal(t, "stale_unmatched", multiOut.Error.Stage)
+		require.Len(t, multiOut.ActionRequired.StaleUnmatched, 1)
+		assert.Equal(t, "COSTCO-STALE-OK", multiOut.ActionRequired.StaleUnmatched[0].OrderID)
+	})
+
+	t.Run("amazon stale unmatched includes legacy blank and default accounts without leaking named accounts", func(t *testing.T) {
+		amzRepo := storage.NewMockRepository()
+		require.NoError(t, amzRepo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "AMZ-LEGACY-BLANK",
+			Provider:   "amazon",
+			Account:    "",
+			OrderDate:  now.AddDate(0, 0, -20),
+			OrderTotal: 15.00,
+			Reason:     "no match",
+		}))
+		require.NoError(t, amzRepo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "AMZ-DEFAULT",
+			Provider:   "amazon",
+			Account:    "default",
+			OrderDate:  now.AddDate(0, 0, -10),
+			OrderTotal: 25.00,
+			Reason:     "no match",
+		}))
+		require.NoError(t, amzRepo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "AMZ-WIFE",
+			Provider:   "amazon",
+			Account:    "wife",
+			OrderDate:  now.AddDate(0, 0, -20),
+			OrderTotal: 35.00,
+			Reason:     "no match",
+		}))
+
+		provOut, provErr := buildProviderSyncJSONOutput("amazon", "", "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, amzRepo, now, 0)
+		require.NoError(t, provErr)
+		require.Len(t, provOut.ActionRequired.StaleUnmatched, 2)
+		assert.Equal(t, "AMZ-LEGACY-BLANK", provOut.ActionRequired.StaleUnmatched[0].OrderID)
+		assert.Equal(t, "AMZ-DEFAULT", provOut.ActionRequired.StaleUnmatched[1].OrderID)
+
+		wifeOut, wifeErr := buildProviderSyncJSONOutput("amazon", "wife", "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, amzRepo, now, 0)
+		require.NoError(t, wifeErr)
+		require.Len(t, wifeOut.ActionRequired.StaleUnmatched, 1)
+		assert.Equal(t, "AMZ-WIFE", wifeOut.ActionRequired.StaleUnmatched[0].OrderID)
+
+		multiAnonOnly := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{{
+				Target: targets.Target{Provider: "amazon", Account: "", DisplayName: "Amazon (default)", Configured: true, LookbackDays: 14},
+				Result: &sync.Result{ProcessedCount: 1},
+			}},
+		}
+		multiOut, multiErr := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{JSON: true}, multiAnonOnly, amzRepo, now, 0)
+		require.NoError(t, multiErr)
+		require.Len(t, multiOut.ActionRequired.StaleUnmatched, 2)
+		assert.Equal(t, "AMZ-LEGACY-BLANK", multiOut.ActionRequired.StaleUnmatched[0].OrderID)
+		assert.Equal(t, "AMZ-DEFAULT", multiOut.ActionRequired.StaleUnmatched[1].OrderID)
+
+		multiWithExplicitDefault := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{
+				{
+					Target: targets.Target{Provider: "amazon", Account: "", DisplayName: "Amazon (default)", Configured: true, LookbackDays: 7},
+					Result: &sync.Result{ProcessedCount: 1},
+				},
+				{
+					Target: targets.Target{Provider: "amazon", Account: "default", DisplayName: "Amazon (default)", Configured: true, LookbackDays: 14},
+					Result: &sync.Result{ProcessedCount: 1},
+				},
+			},
+		}
+		splitOut, splitErr := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{JSON: true}, multiWithExplicitDefault, amzRepo, now, 0)
+		require.NoError(t, splitErr)
+		require.Len(t, splitOut.ActionRequired.StaleUnmatched, 2)
+		assert.Equal(t, "AMZ-LEGACY-BLANK", splitOut.ActionRequired.StaleUnmatched[0].OrderID)
+		assert.True(t, splitOut.ActionRequired.StaleUnmatched[0].OutsideLookback)
+		assert.Equal(t, "AMZ-DEFAULT", splitOut.ActionRequired.StaleUnmatched[1].OrderID)
+		assert.False(t, splitOut.ActionRequired.StaleUnmatched[1].OutsideLookback)
+	})
 }
 
 type failingUnmatchedRepo struct {
@@ -329,4 +445,17 @@ type failingUnmatchedRepo struct {
 
 func (f failingUnmatchedRepo) ListUnmatchedOrders(_ storage.UnmatchedFilter) ([]storage.UnmatchedOrder, error) {
 	return nil, f.err
+}
+
+type selectiveFailingUnmatchedRepo struct {
+	*storage.MockRepository
+	failProvider string
+	err          error
+}
+
+func (s selectiveFailingUnmatchedRepo) ListUnmatchedOrders(filter storage.UnmatchedFilter) ([]storage.UnmatchedOrder, error) {
+	if filter.Provider == s.failProvider {
+		return nil, s.err
+	}
+	return s.MockRepository.ListUnmatchedOrders(filter)
 }

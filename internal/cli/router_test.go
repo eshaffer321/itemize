@@ -59,6 +59,14 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunUnmatched call")
 			return nil
 		},
+		RunStatus: func(_ *config.Config, _ StatusFlags, _ io.Writer) error {
+			t.Fatalf("unexpected RunStatus call")
+			return nil
+		},
+		RunHistory: func(_ *config.Config, _ HistoryFlags, _ io.Writer) error {
+			t.Fatalf("unexpected RunHistory call")
+			return nil
+		},
 		RunDoctor: func(_ context.Context, _ *config.Config, _ DoctorFlags, _ *slog.Logger, _ io.Writer) (doctor.Report, error) {
 			t.Fatalf("unexpected RunDoctor call")
 			return doctor.Report{}, nil
@@ -145,6 +153,12 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunUnmatched != nil {
 		deps.RunUnmatched = override.RunUnmatched
+	}
+	if override.RunStatus != nil {
+		deps.RunStatus = override.RunStatus
+	}
+	if override.RunHistory != nil {
+		deps.RunHistory = override.RunHistory
 	}
 	if override.RunDoctor != nil {
 		deps.RunDoctor = override.RunDoctor
@@ -1694,8 +1708,10 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 	})
 
 	t.Run("status -json success emits valid StatusReport and exits 0", func(t *testing.T) {
+		called := false
 		r := newTestRouter(t, RouterDeps{
 			RunStatus: func(_ *config.Config, flags StatusFlags, out io.Writer) error {
+				called = true
 				assert.True(t, flags.JSON)
 				return writeJSON(out, StatusReport{
 					Days:              30,
@@ -1709,6 +1725,7 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 		code, stdout, stderr := runTestCLI(t, r, []string{"status", "-json"}, "")
 		assert.Equal(t, ExitCodeOK, code)
 		assert.Empty(t, stderr)
+		assert.True(t, called)
 		var report StatusReport
 		require.NoError(t, json.Unmarshal([]byte(stdout), &report))
 		assert.Equal(t, 30, report.Days)
