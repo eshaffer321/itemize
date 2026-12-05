@@ -410,6 +410,11 @@ func (l *ledgerAmountOrder) GetTotal() float64 {
 	return l.ledgerAmount
 }
 
+// GetOrderReference forwards the optional order reference from the wrapped order.
+func (l *ledgerAmountOrder) GetOrderReference() string {
+	return providers.OrderReference(l.Order)
+}
+
 // IsWalmartOrder checks if an order is a Walmart order
 func IsWalmartOrder(order providers.Order) bool {
 	_, ok := order.(*walmartprovider.Order)

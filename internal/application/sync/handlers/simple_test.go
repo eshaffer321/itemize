@@ -689,3 +689,40 @@ func TestSimpleHandler_LowConfidenceAndSyncTagPreservation(t *testing.T) {
 		assert.True(t, *mc.lastUpdateParams.NeedsReview)
 	})
 }
+
+func TestSimpleHandler_OrderLinkCompatibility(t *testing.T) {
+	t.Run("extractCategoryNameFromNotes ignores order link footer", func(t *testing.T) {
+		notes := "Groceries:\n- Milk $5.00\n\nhttps://www.target.com/orders/912002749053897"
+		assert.Equal(t, "Groceries", extractCategoryNameFromNotes(notes))
+	})
+
+	t.Run("reconciles already-split transactions containing order link footers", func(t *testing.T) {
+		sp := &simpleTestSplitter{}
+		monarchClient := &simpleTestMonarch{}
+		handler := createTestSimpleHandler(t, sp, monarchClient)
+
+		orderDate := time.Now()
+		order := &simpleTestOrder{
+			id:           "912002749053897",
+			date:         orderDate,
+			total:        15.00,
+			subtotal:     15.00,
+			providerName: "Target",
+			items: []providers.OrderItem{
+				&simpleTestItem{name: "Milk", price: 5.00, quantity: 1},
+				&simpleTestItem{name: "Dog Food", price: 10.00, quantity: 1},
+			},
+		}
+		transactions := []*monarch.Transaction{
+			{ID: "txn-1", Amount: -5.00, Date: simpleToMonarchDate(orderDate), Notes: "Groceries:\n- Milk $5.00\n\nhttps://www.target.com/orders/912002749053897"},
+			{ID: "txn-2", Amount: -10.00, Date: simpleToMonarchDate(orderDate), Notes: "Pets:\n- Dog Food $10.00\n\nhttps://www.target.com/orders/912002749053897"},
+		}
+
+		res, err := handler.ProcessOrder(context.Background(), order, transactions, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		assert.True(t, res.Processed)
+		assert.Len(t, res.ReconciledTransactions, 2)
+		assert.False(t, monarchClient.updateCalled)
+		assert.False(t, monarchClient.updateSplitsCaled)
+	})
+}

@@ -102,6 +102,7 @@ type Clients struct {
 	SyncTag             string
 	SyncTagColor        string
 	ReviewLowConfidence *bool
+	IncludeOrderLinks   *bool
 	ReviewThreshold     float64
 }
 
@@ -178,6 +179,7 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 		config.DefaultSyncTagColor,
 	)
 	reviewLowConf := cfg.Monarch.IsReviewLowConfidenceEnabled()
+	includeOrderLinks := cfg.Monarch.IsIncludeOrderLinksEnabled()
 
 	return &Clients{
 		Monarch:             mClient,
@@ -186,6 +188,7 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 		SyncTag:             syncTag,
 		SyncTagColor:        syncTagColor,
 		ReviewLowConfidence: &reviewLowConf,
+		IncludeOrderLinks:   &includeOrderLinks,
 		ReviewThreshold:     cat.ReviewThreshold(),
 	}, nil
 }

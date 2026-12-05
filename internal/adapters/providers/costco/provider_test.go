@@ -1192,3 +1192,12 @@ func TestProvider_GetOrderDetails_NonCardReceipt(t *testing.T) {
 	require.NotNil(t, order)
 	assert.InDelta(t, 50.00, order.GetTotal(), 0.001)
 }
+
+func TestCostcoOrder_GetOrderReference(t *testing.T) {
+	assert.Equal(t, "Order #987654321", (&CostcoOrder{id: "987654321", orderType: "online"}).GetOrderReference())
+	assert.Equal(t, "Receipt #21134300800682611201015", (&CostcoOrder{id: "21134300800682611201015", orderType: "receipt"}).GetOrderReference())
+	assert.Equal(t, "", (&CostcoOrder{id: "  ", orderType: "online"}).GetOrderReference())
+
+	var nilOrder *CostcoOrder
+	assert.Equal(t, "", nilOrder.GetOrderReference())
+}

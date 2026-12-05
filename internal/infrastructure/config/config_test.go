@@ -354,6 +354,37 @@ monarch:
 	assert.Equal(t, "#445566", fromEnv.Monarch.SyncTagColor)
 }
 
+func TestMonarchConfig_IncludeOrderLinks(t *testing.T) {
+	var zero MonarchConfig
+	assert.True(t, zero.IsIncludeOrderLinksEnabled())
+
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	configPath := filepath.Join(tmpDir, "config.yaml")
+	content := `
+monarch:
+  cookie: "sessionid=abc"
+  include_order_links: false
+`
+	require.NoError(t, os.WriteFile(configPath, []byte(content), 0600))
+
+	cfg, err := Load(configPath)
+	require.NoError(t, err)
+	assert.False(t, cfg.Monarch.IsIncludeOrderLinksEnabled())
+
+	t.Setenv("MONARCH_INCLUDE_ORDER_LINKS", "true")
+	overridden := LoadOrEnv_WithPath(configPath)
+	assert.True(t, overridden.Monarch.IsIncludeOrderLinksEnabled())
+
+	t.Setenv("MONARCH_INCLUDE_ORDER_LINKS", "invalid")
+	invalidBool := LoadOrEnv_WithPath(configPath)
+	assert.False(t, invalidBool.Monarch.IsIncludeOrderLinksEnabled())
+
+	t.Setenv("MONARCH_INCLUDE_ORDER_LINKS", "false")
+	fromEnv := LoadFromEnv()
+	assert.False(t, fromEnv.Monarch.IsIncludeOrderLinksEnabled())
+}
+
 func TestConfig_OwnerResolutionAndDiscovery(t *testing.T) {
 	var nilCfg *Config
 	assert.Equal(t, "", nilCfg.ResolveOwner("amazon", "personal"))

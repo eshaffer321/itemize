@@ -249,6 +249,63 @@ func TestDetect_Split(t *testing.T) {
 		require.Len(t, props, 1)
 		assert.Equal(t, "energizer aa (x24)", props[0].CacheKey)
 	})
+	t.Run("ignores appended retailer order URL and receipt reference footers", func(t *testing.T) {
+		grocNotes := "Groceries:\n- Milk $3.00\n\nhttps://www.amazon.com/gp/css/order-details?orderID=112-1234567-8901234"
+		homeNotes := "Home:\n- Sponge $10.00\n\nhttps://www.amazon.com/gp/css/order-details?orderID=112-1234567-8901234"
+
+		// Legacy Notes-only fallback (empty RecordSplit.Items)
+		legacySplit := Record{
+			OrderID:  "112-1234567-8901234",
+			Provider: "amazon",
+			Items:    []RecordItem{{Name: "Milk"}, {Name: "Sponge"}},
+			Splits: []RecordSplit{
+				{CategoryID: "groc", Amount: -3, Notes: grocNotes},
+				{CategoryID: "home", Amount: -10, Notes: homeNotes},
+			},
+		}
+		cur := []CurrentSplit{
+			{CategoryID: "groc", Amount: -3, Notes: grocNotes},
+			{CategoryID: "pet", Amount: -10, Notes: homeNotes},
+		}
+		props, skips := Detect(legacySplit, &Transaction{HasSplits: true}, cur, cats, Options{})
+		assert.Empty(t, skips)
+		require.Len(t, props, 1)
+		assert.Equal(t, "sponge", props[0].CacheKey)
+		assert.Equal(t, "pet", props[0].NewCategoryID)
+
+		// Authoritative Split.Items with Target URL / Costco Receipt footer
+		targetNotes1 := "Groceries:\n- Milk $3.00\n\nhttps://www.target.com/orders/912002800000001"
+		targetNotes2 := "Home:\n- Sponge $10.00\n\nReceipt #21134300800682611201015"
+		withItems := Record{
+			OrderID:  "912002800000001-2",
+			Provider: "target",
+			Splits: []RecordSplit{
+				{CategoryID: "groc", Amount: -3, Notes: targetNotes1, Items: []RecordItem{{Name: "Milk"}}},
+				{CategoryID: "home", Amount: -10, Notes: targetNotes2, Items: []RecordItem{{Name: "Sponge"}}},
+			},
+		}
+		curWithItems := []CurrentSplit{
+			{CategoryID: "groc", Amount: -3, Notes: targetNotes1},
+			{CategoryID: "pet", Amount: -10, Notes: targetNotes2},
+		}
+		props, skips = Detect(withItems, &Transaction{HasSplits: true}, curWithItems, cats, Options{})
+		assert.Empty(t, skips)
+		require.Len(t, props, 1)
+		assert.Equal(t, "sponge", props[0].CacheKey)
+
+		// Single-category round-trip with order link footer
+		singleRec := Record{
+			OrderID:      "o-single-link",
+			Provider:     "walmart",
+			CategoryID:   "groc",
+			CategoryName: "Groceries",
+			Items:        []RecordItem{{Name: "Milk"}},
+		}
+		props, skips = Detect(singleRec, &Transaction{CategoryID: "pet"}, nil, cats, Options{})
+		assert.Empty(t, skips)
+		require.Len(t, props, 1)
+		assert.Equal(t, "milk", props[0].CacheKey)
+	})
 }
 
 func TestNormalizeKey(t *testing.T) {

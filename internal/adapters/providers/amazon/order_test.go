@@ -391,3 +391,12 @@ func TestOrder_GetFinalChargeDates_AlignedWithCharges(t *testing.T) {
 	assert.Equal(t, []float64{198.19, 294.46}, charges)
 	assert.Equal(t, []time.Time{nov11, nov6}, order.GetFinalChargeDates())
 }
+
+func TestOrder_GetOrderReference(t *testing.T) {
+	order := NewOrder(&ParsedOrder{ID: "112-8585165-6989818"}, nil)
+	assert.Equal(t, "https://www.amazon.com/gp/css/order-details?orderID=112-8585165-6989818", order.GetOrderReference())
+
+	assert.Equal(t, "", NewOrder(&ParsedOrder{ID: "  "}, nil).GetOrderReference())
+	var nilOrder *Order
+	assert.Equal(t, "", nilOrder.GetOrderReference())
+}

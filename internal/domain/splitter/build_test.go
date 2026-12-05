@@ -132,3 +132,94 @@ func TestBuildSplitResult_UnassignedAndMixedSafety(t *testing.T) {
 		assert.Contains(t, res.Notes, "- Charger $30.00")
 	})
 }
+
+type orderWithRef struct {
+	*mockOrder
+	ref string
+}
+
+func (o *orderWithRef) GetOrderReference() string {
+	return o.ref
+}
+
+func TestBuildSplitResultWithOptions_OrderLinks(t *testing.T) {
+	baseOrder, cats := buildFixture()
+
+	refs := []struct {
+		name string
+		ref  string
+	}{
+		{name: "amazon", ref: "https://www.amazon.com/gp/css/order-details?orderID=112-1234567-8901234"},
+		{name: "walmart", ref: "https://www.walmart.com/orders/20001234567890"},
+		{name: "target", ref: "https://www.target.com/orders/912002800000001"},
+		{name: "costco", ref: "Receipt #21134300800682611201015"},
+	}
+
+	for _, tc := range refs {
+		t.Run(tc.name+" single and multi-category with links enabled/disabled", func(t *testing.T) {
+			order := &orderWithRef{mockOrder: baseOrder, ref: tc.ref}
+			tx := &monarch.Transaction{ID: "T", Amount: -110}
+
+			// Multi-category splits on
+			res, err := BuildSplitResultWithOptions(order, tx, toCategorizerItems(order), cats, BuildOptions{IncludeOrderLinks: true})
+			require.NoError(t, err)
+			require.Len(t, res.Splits, 3)
+			for _, sp := range res.Splits {
+				assert.Contains(t, sp.Notes, "\n\n"+tc.ref)
+			}
+
+			// Multi-category splits off
+			resOff, err := BuildSplitResultWithOptions(order, tx, toCategorizerItems(order), cats, BuildOptions{IncludeOrderLinks: false})
+			require.NoError(t, err)
+			require.Len(t, resOff.Splits, 3)
+			for _, sp := range resOff.Splits {
+				assert.NotContains(t, sp.Notes, tc.ref)
+			}
+
+			// Single-category on/off
+			singleCats := append([]categorizer.ItemCategorization(nil), cats...)
+			for i := range singleCats {
+				singleCats[i].CategoryID, singleCats[i].CategoryName = "g", "Groceries"
+			}
+			singleOn, err := BuildSplitResultWithOptions(order, tx, toCategorizerItems(order), singleCats, BuildOptions{IncludeOrderLinks: true})
+			require.NoError(t, err)
+			assert.Equal(t, "Groceries:\n- Milk $20.00\n- Charger $30.00\n- Shampoo $50.00\n\n"+tc.ref, singleOn.Notes)
+
+			singleOff, err := BuildSplitResultWithOptions(order, tx, toCategorizerItems(order), singleCats, BuildOptions{IncludeOrderLinks: false})
+			require.NoError(t, err)
+			assert.Equal(t, "Groceries:\n- Milk $20.00\n- Charger $30.00\n- Shampoo $50.00", singleOff.Notes)
+
+			// Unassigned single-category on/off
+			unassignedCats := append([]categorizer.ItemCategorization(nil), cats...)
+			for i := range unassignedCats {
+				unassignedCats[i].CategoryID, unassignedCats[i].CategoryName = "", ""
+			}
+			unassignedOn, err := BuildSplitResultWithOptions(order, tx, toCategorizerItems(order), unassignedCats, BuildOptions{IncludeOrderLinks: true})
+			require.NoError(t, err)
+			assert.Contains(t, unassignedOn.Notes, "Unassigned:\n")
+			assert.Contains(t, unassignedOn.Notes, "\n\n"+tc.ref)
+
+			// Mixed mapped + unassigned on/off
+			mixedCats := append([]categorizer.ItemCategorization(nil), cats...)
+			mixedCats[1].CategoryID, mixedCats[1].CategoryName = "", ""
+			mixedOn, err := BuildSplitResultWithOptions(order, tx, toCategorizerItems(order), mixedCats, BuildOptions{IncludeOrderLinks: true})
+			require.NoError(t, err)
+			assert.Contains(t, mixedOn.Notes, "\n\n"+tc.ref)
+			mixedOff, err := BuildSplitResultWithOptions(order, tx, toCategorizerItems(order), mixedCats, BuildOptions{IncludeOrderLinks: false})
+			require.NoError(t, err)
+			assert.NotContains(t, mixedOff.Notes, tc.ref)
+		})
+	}
+
+	t.Run("sanitizes newlines in order reference footer", func(t *testing.T) {
+		order := &orderWithRef{mockOrder: baseOrder, ref: "https://www.amazon.com/gp/css/order-details?orderID=112\nEvil"}
+		singleCats := []categorizer.ItemCategorization{
+			{ItemName: "Milk", CategoryID: "g", CategoryName: "Groceries"},
+			{ItemName: "Charger", CategoryID: "g", CategoryName: "Groceries"},
+			{ItemName: "Shampoo", CategoryID: "g", CategoryName: "Groceries"},
+		}
+		res, err := BuildSplitResult(order, &monarch.Transaction{ID: "T", Amount: -110}, toCategorizerItems(order), singleCats)
+		require.NoError(t, err)
+		assert.Contains(t, res.Notes, "\n\nhttps://www.amazon.com/gp/css/order-details?orderID=112 Evil")
+	})
+}

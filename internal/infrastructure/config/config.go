@@ -59,6 +59,9 @@ type MonarchConfig struct {
 	// ReviewLowConfidence marks synced transactions NeedsReview=true when any
 	// LLM-categorized item falls below LowConfidenceThreshold (default: true).
 	ReviewLowConfidence *bool `yaml:"review_low_confidence"`
+	// IncludeOrderLinks appends a clickable retailer order URL or receipt/order
+	// reference footer to generated Monarch transaction and split notes (default: true).
+	IncludeOrderLinks *bool `yaml:"include_order_links"`
 }
 
 // IsReviewLowConfidenceEnabled reports whether low-confidence LLM categorizations
@@ -68,6 +71,15 @@ func (m MonarchConfig) IsReviewLowConfidenceEnabled() bool {
 		return true
 	}
 	return *m.ReviewLowConfidence
+}
+
+// IsIncludeOrderLinksEnabled reports whether retailer order URLs/references
+// should be appended to Monarch notes. Defaults to true when omitted.
+func (m MonarchConfig) IsIncludeOrderLinksEnabled() bool {
+	if m.IncludeOrderLinks == nil {
+		return true
+	}
+	return *m.IncludeOrderLinks
 }
 
 // OpenAIConfig holds OpenAI (or OpenAI-compatible) API configuration.
@@ -343,6 +355,7 @@ func LoadFromEnv() *Config {
 			SyncTag:             strings.TrimSpace(os.Getenv("MONARCH_SYNC_TAG")),
 			SyncTagColor:        strings.TrimSpace(os.Getenv("MONARCH_SYNC_TAG_COLOR")),
 			ReviewLowConfidence: getEnvBoolPtr("MONARCH_REVIEW_LOW_CONFIDENCE"),
+			IncludeOrderLinks:   getEnvBoolPtr("MONARCH_INCLUDE_ORDER_LINKS"),
 		},
 		OpenAI: OpenAIConfig{
 			APIKey:         os.Getenv("OPENAI_API_KEY"),
@@ -406,10 +419,10 @@ func LoadOrEnv() *Config {
 // Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, OPENAI_DECISIONS_MODEL,
 // OPENAI_BASE_URL, ANTHROPIC_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
 // CATEGORIZER_PROVIDER, CATEGORIZER_REVIEW_THRESHOLD, CATEGORIZER_EXPLICIT_REVIEW,
-// MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR, and MONARCH_REVIEW_LOW_CONFIDENCE
-// environment variables override config.yaml values. If path exists on disk but
-// fails to parse, LoadWarning is recorded on the returned Config instead of
-// silently hiding the broken file.
+// MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR, MONARCH_REVIEW_LOW_CONFIDENCE, and
+// MONARCH_INCLUDE_ORDER_LINKS environment variables override config.yaml values.
+// If path exists on disk but fails to parse, LoadWarning is recorded on the
+// returned Config instead of silently hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
 	cfg, err := loadRaw(path)
 	if err == nil {
@@ -454,6 +467,9 @@ func LoadOrEnv_WithPath(path string) *Config {
 		}
 		if b := getEnvBoolPtr("MONARCH_REVIEW_LOW_CONFIDENCE"); b != nil {
 			cfg.Monarch.ReviewLowConfidence = b
+		}
+		if b := getEnvBoolPtr("MONARCH_INCLUDE_ORDER_LINKS"); b != nil {
+			cfg.Monarch.IncludeOrderLinks = b
 		}
 		mergeDefaultOwnersOverlay(cfg)
 		return cfg

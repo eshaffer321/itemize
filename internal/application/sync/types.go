@@ -126,6 +126,9 @@ func NewOrchestrator(
 	var spl *splitter.Splitter
 	if clients != nil && clients.Categorizer != nil {
 		spl = splitter.NewSplitter(clients.Categorizer)
+		if clients.IncludeOrderLinks != nil {
+			spl.SetIncludeOrderLinks(*clients.IncludeOrderLinks)
+		}
 	}
 
 	// Create matcher with standard config (reused across all orders)
@@ -335,6 +338,14 @@ func (a *splitterAdapter) GetSingleCategoryInfo(ctx context.Context, order provi
 
 func (a *splitterAdapter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
 	return a.splitter.SplitOrder(ctx, order, transaction, catCategories, monarchCategories)
+}
+
+func (a *splitterAdapter) BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error) {
+	return a.splitter.BuildSplitResult(order, transaction, items, categorizations)
+}
+
+func (a *splitterAdapter) IncludeOrderLinks() bool {
+	return a.splitter.IncludeOrderLinks()
 }
 
 // monarchAdapter wraps monarch.Client to implement handlers.MonarchClient

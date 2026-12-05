@@ -12,7 +12,6 @@ import (
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
-	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -254,12 +253,12 @@ func (h *AmazonHandler) ProcessRefundGroup(
 			Amount: totalCredit,
 			Date:   candidates[0].Date,
 		}
-		groupSplit, err := splitter.BuildSplitResult(groupView, previewTx, flatItems, flatCats)
+		groupSplit, err := buildSplitResult(h.splitter, groupView, previewTx, flatItems, flatCats)
 		if err != nil {
 			return nil, "", fmt.Errorf("amazon refund group preview failed: %w", err)
 		}
 		var skip *ProcessResult
-		groupSplit, groupOutcome, skip, err = h.gate(ctx, groupView, previewTx, groupSplit, catCategories, ReviewKindRefund, false, len(candidates), dryRun)
+		groupSplit, groupOutcome, skip, err = h.gate(ctx, h.splitter, groupView, previewTx, groupSplit, catCategories, ReviewKindRefund, false, len(candidates), dryRun)
 		if err != nil {
 			return nil, "", err
 		}
@@ -302,6 +301,11 @@ func (h *AmazonHandler) ProcessRefundGroup(
 		noteLines = append(noteLines, fmt.Sprintf("- Returned: %s (ASIN %s)", record.Items[0].Name, record.Items[0].ASIN))
 	}
 	noteLines = append(noteLines, "- Amazon identifies the return group; the bank feed does not identify the individual credit-to-item mapping.")
+	if includeOrderLinksEnabled(h.splitter) {
+		if refs := collectOrderReferences(refunds); len(refs) > 0 {
+			noteLines = append(noteLines, "", strings.Join(refs, "\n"))
+		}
+	}
 	notes := strings.Join(noteLines, "\n")
 
 	var groupCats []categorizer.ItemCategorization
@@ -380,4 +384,18 @@ func eligibleAmazonRefundTransactions(monarchTxns []*monarch.Transaction) []*mon
 
 func normalizedCategoryName(name string) string {
 	return strings.Join(strings.Fields(name), " ")
+}
+
+func collectOrderReferences(refunds []*amazonprovider.RefundOrder) []string {
+	seen := make(map[string]bool, len(refunds))
+	refs := make([]string, 0, len(refunds))
+	for _, refund := range refunds {
+		ref := providers.OrderReference(refund)
+		if ref == "" || seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		refs = append(refs, ref)
+	}
+	return refs
 }

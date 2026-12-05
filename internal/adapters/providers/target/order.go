@@ -3,6 +3,7 @@ package target
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"strings"
 	"time"
 
@@ -41,6 +42,28 @@ func (o *Order) GetRawData() interface{}         { return o.raw }
 
 // Kind is KindOnline or KindStore.
 func (o *Order) Kind() string { return o.kind }
+
+// GetOrderReference returns a clickable Target order URL for online orders
+// (stripping multi-invoice -2/-3 suffixes) or a receipt reference for in-store
+// receipts.
+func (o *Order) GetOrderReference() string {
+	if o == nil {
+		return ""
+	}
+	id := strings.TrimSpace(o.id)
+	if id == "" {
+		return ""
+	}
+	if o.kind == KindStore {
+		return fmt.Sprintf("Receipt #%s", id)
+	}
+	if m := laterCharge.FindStringSubmatch(id); m != nil {
+		id = m[1]
+	}
+	return fmt.Sprintf("https://www.target.com/orders/%s", url.PathEscape(id))
+}
+
+var _ providers.OrderReferenceProvider = (*Order)(nil)
 
 // OrderItem implements providers.OrderItem.
 type OrderItem struct {

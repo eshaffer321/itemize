@@ -466,3 +466,15 @@ func TestAttachRefundTendersAssignsOrderRefundRowsToReturns(t *testing.T) {
 		"mismatch-order": 1, "no-refund-order": 1, "failing-order": 1,
 	}, client.transactionFetches)
 }
+
+func TestRefundOrder_GetOrderReference(t *testing.T) {
+	refund := NewRefundOrder(ReturnRecord{
+		OrderID: "112-8585165-6989818",
+		RMAID:   "D8ExampleRRMA",
+	})
+	assert.Equal(t, "https://www.amazon.com/gp/css/order-details?orderID=112-8585165-6989818", refund.GetOrderReference())
+	assert.Equal(t, "", NewRefundOrder(ReturnRecord{RMAID: "D8ExampleRRMA"}).GetOrderReference())
+
+	var nilRefund *RefundOrder
+	assert.Equal(t, "", nilRefund.GetOrderReference())
+}
