@@ -87,6 +87,10 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunOwners call")
 			return nil
 		},
+		RunAuth: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _, _ io.Writer) error {
+			t.Fatalf("unexpected RunAuth call")
+			return nil
+		},
 		RunTargetRefresh: func(_ context.Context, _ *config.Config, _ bool, _ string, _ io.Writer) error {
 			t.Fatalf("unexpected RunTargetRefresh call")
 			return nil
@@ -174,6 +178,9 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunOwners != nil {
 		deps.RunOwners = override.RunOwners
+	}
+	if override.RunAuth != nil {
+		deps.RunAuth = override.RunAuth
 	}
 	if override.RunTargetRefresh != nil {
 		deps.RunTargetRefresh = override.RunTargetRefresh
@@ -1828,6 +1835,23 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 		require.Len(t, payload.Accounts, 2)
 		assert.Equal(t, "wife", payload.Accounts[1].Account)
 		assert.Equal(t, "Jane", payload.Accounts[1].Owner)
+	})
+
+	t.Run("auth command routes through RunAuth and maps usage errors to ExitCodeUsage", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunAuth: func(runCtx context.Context, cfg *config.Config, logger *slog.Logger, args []string, out, errOut io.Writer) error {
+				return RunAuthCommand(runCtx, cfg, AuthDeps{}, logger, args, out, errOut)
+			},
+		})
+		code, _, _ := runTestCLI(t, r, []string{"auth", "login"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+
+		code, stdout, stderr := runTestCLI(t, r, []string{"auth", "status", "-json"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+		assert.Empty(t, stderr)
+		var payload AuthStatusJSON
+		require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
+		assert.True(t, payload.OK)
 	})
 }
 

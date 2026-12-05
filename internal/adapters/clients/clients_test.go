@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,18 +39,20 @@ func newTestChatClient(cfg *config.Config, logger *slog.Logger) (categorizer.Cha
 	return NewRetryingChatClient(client, logger), model, nil
 }
 
-// clearLLMEnv removes env vars that SelectBackend/SelectLLM consults via cfg.GetAPIKey
-// so each test controls inputs purely through the config struct.
+// clearLLMEnv removes env vars that SelectBackend/SelectLLM consults and isolates
+// tests from developer credentials on disk or in the OS keyring.
 func clearLLMEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
-		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_DECISIONS_MODEL",
-		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY",
+		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
+		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
 		"CATEGORIZER_PROVIDER", "CATEGORIZER_REVIEW_THRESHOLD", "CATEGORIZER_EXPLICIT_REVIEW",
 		"CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
 	} {
 		t.Setenv(k, "")
 	}
+	t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+	t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
 }
 
 func TestNewChatClient_ExplicitOpenAI(t *testing.T) {

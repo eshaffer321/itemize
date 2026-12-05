@@ -258,6 +258,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
 
 		var out bytes.Buffer
 		badURLReport, err := RunDoctorCommand(context.Background(), &config.Config{
@@ -284,5 +286,43 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		assert.True(t, unknownReport.HasFailures())
 		assert.Contains(t, unknownReport.Checks[0].Detail, "unknown categorizer provider")
 		assert.Contains(t, unknownReport.Checks[0].Fix, "CATEGORIZER_PROVIDER")
+	})
+
+	t.Run("offline doctor resolves auth_store key from file fallback and mentions file path", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_APIKEY", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("CATEGORIZER_PROVIDER", "")
+		credPath := filepath.Join(t.TempDir(), "credentials.json")
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
+
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "openai",
+  "records": {
+    "openai": {
+      "provider": "openai",
+      "kind": "api_key",
+      "api_key": "sk-doctor-secret",
+      "model": "gpt-6-luna"
+    }
+  }
+}`), 0o600))
+
+		var out bytes.Buffer
+		report, err := RunDoctorCommand(context.Background(), &config.Config{}, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, report.HasFailures())
+		assert.Contains(t, report.Checks[0].Detail, "auth store: file ("+credPath+")")
+		assert.NotContains(t, out.String(), "sk-doctor-secret")
 	})
 }

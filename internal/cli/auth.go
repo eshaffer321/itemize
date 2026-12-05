@@ -1,0 +1,452 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
+	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+)
+
+// AuthDeps supplies injectable dependencies for `itemize auth` subcommands.
+type AuthDeps struct {
+	Store          credentials.Store
+	Service        *authsvc.Service
+	OpenBrowser    func(ctx context.Context, targetURL string) error
+	ResolveBackend func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error)
+}
+
+// EffectiveBackendJSON describes the resolved LLM backend and its precedence source.
+type EffectiveBackendJSON struct {
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Endpoint string `json:"endpoint,omitempty"`
+	Source   string `json:"source,omitempty"`
+	Error    string `json:"error,omitempty"`
+}
+
+// AuthStatusJSON is the structured JSON output for `itemize auth status -json`.
+type AuthStatusJSON struct {
+	OK                  bool                         `json:"ok"`
+	Command             string                       `json:"command"`
+	Store               string                       `json:"store"`
+	StorePath           string                       `json:"store_path,omitempty"`
+	ActiveProvider      string                       `json:"active_provider,omitempty"`
+	Credentials         []credentials.RedactedStatus `json:"credentials"`
+	RegisteredProviders []string                     `json:"registered_providers"`
+	EffectiveBackend    EffectiveBackendJSON         `json:"effective_backend"`
+}
+
+// AuthLoginJSON is the structured JSON output for `itemize auth login ... -json`.
+type AuthLoginJSON struct {
+	OK         bool                       `json:"ok"`
+	Command    string                     `json:"command"`
+	Store      string                     `json:"store"`
+	StorePath  string                     `json:"store_path,omitempty"`
+	Credential credentials.RedactedStatus `json:"credential"`
+}
+
+// AuthLogoutJSON is the structured JSON output for `itemize auth logout ... -json`.
+type AuthLogoutJSON struct {
+	OK       bool   `json:"ok"`
+	Command  string `json:"command"`
+	Provider string `json:"provider"`
+}
+
+// RunAuthWithConfig runs `itemize auth` using production store/browser
+// dependencies. Concrete OAuth login providers (such as #179 ChatGPT and #180
+// OpenRouter) are registered in follow-up issues, so `login` currently reports
+// an empty provider registry unless callers supply one via AuthDeps.
+func RunAuthWithConfig(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	args []string,
+	out, errOut io.Writer,
+) error {
+	return RunAuthCommand(ctx, cfg, AuthDeps{}, logger, args, out, errOut)
+}
+
+// RunAuthCommand executes `itemize auth <login|status|logout>`.
+func RunAuthCommand(
+	ctx context.Context,
+	cfg *config.Config,
+	deps AuthDeps,
+	logger *slog.Logger,
+	args []string,
+	out, errOut io.Writer,
+) error {
+	if out == nil {
+		out = io.Discard
+	}
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+
+	svc := deps.Service
+	store := deps.Store
+	if svc != nil {
+		store = svc.Store()
+	}
+	if store == nil {
+		store = credentials.DefaultStore(logger)
+	}
+	if svc == nil {
+		svc = authsvc.NewService(store, logger)
+	}
+	openBrowser := deps.OpenBrowser
+	if openBrowser == nil {
+		openBrowser = oauth.OpenBrowser
+	}
+	resolveBackend := deps.ResolveBackend
+	if resolveBackend == nil {
+		resolveBackend = clients.ResolveBackendWithStore
+	}
+
+	if len(args) == 0 {
+		printAuthUsage(errOut)
+		return newUsageError("auth: subcommand required (expected login, status, or logout)")
+	}
+	sub := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+	if sub == "-h" || sub == "--help" || sub == "help" {
+		printAuthUsage(out)
+		return flag.ErrHelp
+	}
+
+	switch sub {
+	case "status":
+		return runAuthStatus(ctx, cfg, store, svc, resolveBackend, rest, out, errOut)
+	case "login":
+		return runAuthLogin(ctx, store, svc, openBrowser, rest, out, errOut)
+	case "logout":
+		return runAuthLogout(ctx, svc, rest, out, errOut)
+	default:
+		return newUsageError("auth: unknown subcommand %q (expected login, status, or logout)", sub)
+	}
+}
+
+func runAuthStatus(
+	ctx context.Context,
+	cfg *config.Config,
+	store credentials.Store,
+	svc *authsvc.Service,
+	resolveBackend func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error),
+	args []string,
+	out, errOut io.Writer,
+) error {
+	var jsonOut bool
+	fs := flag.NewFlagSet("auth status", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON output on stdout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return newUsageError("auth status: unexpected arguments: %s", strings.Join(fs.Args(), " "))
+	}
+
+	status, err := svc.Status(ctx)
+	if err != nil {
+		return err
+	}
+
+	var eff EffectiveBackendJSON
+	if res, rErr := resolveBackend(cfg, store, nil); rErr == nil && res.Backend != nil {
+		info := res.Backend.Info()
+		eff = EffectiveBackendJSON{
+			Provider: info.Provider,
+			Model:    info.Model,
+			Endpoint: sanitizeStatusEndpoint(res.Backend.Endpoint()),
+			Source:   res.Source,
+		}
+	} else if rErr != nil {
+		eff = EffectiveBackendJSON{Error: rErr.Error()}
+	}
+
+	if jsonOut {
+		return writeJSON(out, AuthStatusJSON{
+			OK:                  true,
+			Command:             "auth status",
+			Store:               status.Store.Backend,
+			StorePath:           status.Store.Path,
+			ActiveProvider:      status.ActiveProvider,
+			Credentials:         status.Credentials,
+			RegisteredProviders: status.RegisteredProviders,
+			EffectiveBackend:    eff,
+		})
+	}
+
+	var writeErr error
+	writef := func(format string, a ...any) {
+		if writeErr == nil {
+			_, writeErr = fmt.Fprintf(out, format, a...)
+		}
+	}
+	writeln := func(a ...any) {
+		if writeErr == nil {
+			_, writeErr = fmt.Fprintln(out, a...)
+		}
+	}
+
+	if status.Store.Backend == credentials.BackendFile && status.Store.Path != "" {
+		writef("Credential store: %s (%s)\n", status.Store.Backend, status.Store.Path)
+	} else {
+		writef("Credential store: %s\n", status.Store.Backend)
+	}
+
+	if eff.Provider != "" {
+		if eff.Model != "" {
+			writef("Effective backend: %s (%s) [source: %s]\n", eff.Provider, eff.Model, eff.Source)
+		} else {
+			writef("Effective backend: %s [source: %s]\n", eff.Provider, eff.Source)
+		}
+	} else if eff.Error != "" && !strings.Contains(eff.Error, "no LLM API key configured") {
+		writef("Effective backend: not configured (%s)\n", eff.Error)
+	} else {
+		writef("Effective backend: not configured\n")
+	}
+
+	if status.ActiveProvider != "" {
+		writef("Active stored provider: %s\n", status.ActiveProvider)
+	}
+
+	if len(status.Credentials) == 0 {
+		writeln("Saved credentials: (none)")
+		return writeErr
+	}
+	writeln("Saved credentials:")
+	for _, c := range status.Credentials {
+		secretState := "no secret"
+		if c.HasSecret {
+			secretState = "secret stored (redacted)"
+		}
+		if c.Expired {
+			secretState += ", expired"
+		}
+		modelPart := ""
+		if c.Model != "" {
+			modelPart = ", model=" + c.Model
+		}
+		writef("  - %s (%s, %s%s)\n", c.Provider, c.Kind, secretState, modelPart)
+	}
+	return writeErr
+}
+
+func sanitizeStatusEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "<invalid endpoint>"
+	}
+	return (&url.URL{
+		Scheme: strings.ToLower(u.Scheme),
+		Host:   u.Host,
+	}).String()
+}
+
+func runAuthLogin(
+	ctx context.Context,
+	store credentials.Store,
+	svc *authsvc.Service,
+	openBrowser func(ctx context.Context, targetURL string) error,
+	args []string,
+	out, errOut io.Writer,
+) error {
+	var noBrowser bool
+	var model string
+	var jsonOut bool
+
+	fs := flag.NewFlagSet("auth login", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.BoolVar(&noBrowser, "no-browser", false, "Print login URL instead of launching a browser")
+	fs.StringVar(&model, "model", "", "Default model override for this provider")
+	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON output on stdout")
+
+	pos, err := parseFlagsAndPositionals(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return newUsageError("auth login: <provider> is required")
+	}
+	if len(pos) > 1 {
+		return newUsageError("auth login: unexpected positional arguments: %s", strings.Join(pos[1:], " "))
+	}
+	provider := strings.ToLower(strings.TrimSpace(pos[0]))
+	if _, ok := svc.Provider(provider); !ok {
+		registered := svc.Providers()
+		if len(registered) == 0 {
+			return newUsageError("auth login: unknown provider %q (no OAuth login providers are registered yet)", provider)
+		}
+		return newUsageError("auth login: unknown provider %q (available: %s)", provider, strings.Join(registered, ", "))
+	}
+
+	promptOut := out
+	if jsonOut {
+		promptOut = errOut
+	}
+	flow, err := svc.StartLogin(ctx, provider, authsvc.LoginOptions{
+		Model:       strings.TrimSpace(model),
+		NoBrowser:   noBrowser,
+		OpenBrowser: openBrowser,
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if flow.Cancel != nil {
+			flow.Cancel()
+		}
+	}()
+
+	if flow.AuthURL != "" {
+		browserConfirmed := false
+		if !noBrowser && openBrowser != nil {
+			if openErr := openBrowser(ctx, flow.AuthURL); openErr == nil {
+				browserConfirmed = true
+			}
+		}
+		if _, promptErr := fmt.Fprintf(promptOut, "Open this URL in your browser to sign in:\n  %s\n", flow.AuthURL); promptErr != nil && !browserConfirmed {
+			flow.Cancel()
+			return fmt.Errorf("write sign-in prompt: %w", promptErr)
+		}
+	}
+
+	rec, err := flow.Wait(ctx)
+	if err != nil {
+		return err
+	}
+	cred := rec.Redacted(time.Now().UTC())
+
+	storeInfo := store.Info(ctx)
+	if jsonOut {
+		return writeJSON(out, AuthLoginJSON{
+			OK:         true,
+			Command:    "auth login",
+			Store:      storeInfo.Backend,
+			StorePath:  storeInfo.Path,
+			Credential: cred,
+		})
+	}
+	if storeInfo.Backend == credentials.BackendFile && storeInfo.Path != "" {
+		_, _ = fmt.Fprintf(out, "Logged in to %s (stored in %s: %s)\n", cred.Provider, storeInfo.Backend, storeInfo.Path)
+	} else {
+		_, _ = fmt.Fprintf(out, "Logged in to %s (stored in %s)\n", cred.Provider, storeInfo.Backend)
+	}
+	return nil
+}
+
+func runAuthLogout(
+	ctx context.Context,
+	svc *authsvc.Service,
+	args []string,
+	out, errOut io.Writer,
+) error {
+	var jsonOut bool
+	fs := flag.NewFlagSet("auth logout", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON output on stdout")
+
+	pos, err := parseFlagsAndPositionals(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) == 0 {
+		return newUsageError("auth logout: <provider> is required")
+	}
+	if len(pos) > 1 {
+		return newUsageError("auth logout: unexpected positional arguments: %s", strings.Join(pos[1:], " "))
+	}
+	provider := strings.ToLower(strings.TrimSpace(pos[0]))
+	if err := svc.Logout(ctx, provider); err != nil {
+		return err
+	}
+	if jsonOut {
+		return writeJSON(out, AuthLogoutJSON{
+			OK:       true,
+			Command:  "auth logout",
+			Provider: provider,
+		})
+	}
+	_, _ = fmt.Fprintf(out, "Removed saved credentials for %s\n", provider)
+	return nil
+}
+
+// parseFlagsAndPositionals separates flags and positional arguments so flags may
+// appear either before or after `<provider>`.
+func parseFlagsAndPositionals(fs *flag.FlagSet, args []string) ([]string, error) {
+	var flagArgs []string
+	var pos []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flagArgs = append(flagArgs, arg)
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimLeft(arg, "-")
+				if f := fs.Lookup(name); f != nil {
+					type boolFlagger interface {
+						IsBoolFlag() bool
+					}
+					if bf, ok := f.Value.(boolFlagger); !ok || !bf.IsBoolFlag() {
+						if i+1 < len(args) {
+							i++
+							flagArgs = append(flagArgs, args[i])
+						}
+					}
+				}
+			}
+			continue
+		}
+		pos = append(pos, arg)
+	}
+
+	if err := fs.Parse(flagArgs); err != nil {
+		return nil, err
+	}
+	if fs.NArg() > 0 {
+		pos = append(pos, fs.Args()...)
+	}
+	return pos, nil
+}
+
+func printAuthUsage(w io.Writer) {
+	if w == nil {
+		return
+	}
+	_, _ = fmt.Fprint(w, `Usage:
+  itemize auth status [-json]
+  itemize auth login <provider> [-no-browser] [-model <id>] [-json]
+  itemize auth logout <provider> [-json]
+`)
+}
+
+func newUsageError(format string, args ...any) error {
+	return &usageError{err: fmt.Errorf(format, args...)}
+}
+
+// isAuthHelpError reports whether err is flag.ErrHelp (exported for router handling).
+func isAuthHelpError(err error) bool {
+	return errors.Is(err, flag.ErrHelp)
+}
