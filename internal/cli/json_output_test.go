@@ -435,6 +435,24 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 		assert.True(t, splitOut.ActionRequired.StaleUnmatched[0].OutsideLookback)
 		assert.Equal(t, "AMZ-DEFAULT", splitOut.ActionRequired.StaleUnmatched[1].OrderID)
 		assert.False(t, splitOut.ActionRequired.StaleUnmatched[1].OutsideLookback)
+
+		multiWithCapitalDefault := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{
+				{
+					Target: targets.Target{Provider: "amazon", Account: "", DisplayName: "Amazon (default)", Configured: true, LookbackDays: 14},
+					Result: &sync.Result{ProcessedCount: 1},
+				},
+				{
+					Target: targets.Target{Provider: "amazon", Account: "Default", DisplayName: "Amazon (Default)", Configured: true, LookbackDays: 14},
+					Result: &sync.Result{ProcessedCount: 1},
+				},
+			},
+		}
+		capOut, capErr := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{JSON: true}, multiWithCapitalDefault, amzRepo, now, 0)
+		require.NoError(t, capErr)
+		require.Len(t, capOut.ActionRequired.StaleUnmatched, 2)
+		assert.Equal(t, "AMZ-LEGACY-BLANK", capOut.ActionRequired.StaleUnmatched[0].OrderID)
+		assert.Equal(t, "AMZ-DEFAULT", capOut.ActionRequired.StaleUnmatched[1].OrderID)
 	})
 }
 

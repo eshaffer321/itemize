@@ -592,7 +592,7 @@ func staleScopesForProvider(provider, account string, lookbackDays int, includeD
 func staleScopesForTargets(results []sync.TargetRunResult) []StaleTargetScope {
 	hasExplicitAmazonDefault := false
 	for _, tr := range results {
-		if tr.Err == nil && strings.EqualFold(tr.Target.Provider, "amazon") && strings.EqualFold(strings.TrimSpace(tr.Target.Account), "default") {
+		if tr.Err == nil && strings.EqualFold(tr.Target.Provider, "amazon") && strings.TrimSpace(tr.Target.Account) == "default" {
 			hasExplicitAmazonDefault = true
 			break
 		}
