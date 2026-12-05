@@ -27,15 +27,16 @@ import (
 
 // Config represents the entire application configuration
 type Config struct {
-	Providers     ProvidersConfig     `yaml:"providers"`
-	Monarch       MonarchConfig       `yaml:"monarch"`
-	OpenAI        OpenAIConfig        `yaml:"openai"`
-	Anthropic     AnthropicConfig     `yaml:"anthropic"`
-	ClaudeCLI     ClaudeCLIConfig     `yaml:"claude_cli"`
-	Categorizer   CategorizerConfig   `yaml:"categorizer"`
-	Storage       StorageConfig       `yaml:"storage"`
-	Observability ObservabilityConfig `yaml:"observability"`
-	LoadWarning   string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse
+	Providers      ProvidersConfig     `yaml:"providers"`
+	Monarch        MonarchConfig       `yaml:"monarch"`
+	OpenAI         OpenAIConfig        `yaml:"openai"`
+	Anthropic      AnthropicConfig     `yaml:"anthropic"`
+	ClaudeCLI      ClaudeCLIConfig     `yaml:"claude_cli"`
+	Categorizer    CategorizerConfig   `yaml:"categorizer"`
+	Storage        StorageConfig       `yaml:"storage"`
+	Observability  ObservabilityConfig `yaml:"observability"`
+	LoadWarning    string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse
+	FromConfigFile bool                `yaml:"-"` // True when loaded from a YAML file on disk
 }
 
 // StorageConfig holds database configuration
@@ -290,6 +291,7 @@ func loadRaw(path string) (*Config, error) {
 	if err := doc.Decode(&cfg); err != nil {
 		return nil, err
 	}
+	cfg.FromConfigFile = true
 
 	return &cfg, nil
 }
@@ -358,7 +360,7 @@ func LoadFromEnv() *Config {
 			IncludeOrderLinks:   getEnvBoolPtr("MONARCH_INCLUDE_ORDER_LINKS"),
 		},
 		OpenAI: OpenAIConfig{
-			APIKey:         os.Getenv("OPENAI_API_KEY"),
+			APIKey:         firstNonEmpty(os.Getenv("OPENAI_API_KEY"), os.Getenv("OPENAI_APIKEY")),
 			Model:          getEnv("OPENAI_MODEL", "gpt-6-luna"),
 			DecisionsModel: strings.TrimSpace(os.Getenv("OPENAI_DECISIONS_MODEL")),
 			BaseURL:        strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")),
@@ -432,6 +434,9 @@ func LoadOrEnv_WithPath(path string) *Config {
 		if val, ok := os.LookupEnv("LOG_FORMAT"); ok && strings.TrimSpace(val) != "" {
 			cfg.Observability.Logging.Format = strings.TrimSpace(val)
 		}
+		if val := firstNonEmpty(strings.TrimSpace(os.Getenv("OPENAI_API_KEY")), strings.TrimSpace(os.Getenv("OPENAI_APIKEY"))); val != "" {
+			cfg.OpenAI.APIKey = val
+		}
 		if val, ok := os.LookupEnv("OPENAI_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.OpenAI.Model = strings.TrimSpace(val)
 		}
@@ -440,6 +445,9 @@ func LoadOrEnv_WithPath(path string) *Config {
 		}
 		if val, ok := os.LookupEnv("OPENAI_BASE_URL"); ok && strings.TrimSpace(val) != "" {
 			cfg.OpenAI.BaseURL = strings.TrimSpace(val)
+		}
+		if val := firstNonEmpty(strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")), strings.TrimSpace(os.Getenv("CLAUDE_API_KEY"))); val != "" {
+			cfg.Anthropic.APIKey = val
 		}
 		if val, ok := os.LookupEnv("ANTHROPIC_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.Anthropic.Model = strings.TrimSpace(val)

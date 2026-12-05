@@ -623,3 +623,31 @@ categorizer:
 		assert.Contains(t, withoutEnv.LoadWarning, "review_threshold")
 	})
 }
+
+func TestLoadOrEnv_EnvOverridesAPIKeysOverConfigYAML(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	p := filepath.Join(tmpDir, "config.yaml")
+	content := `
+openai:
+  api_key: "sk-yaml-openai"
+anthropic:
+  api_key: "sk-ant-yaml"
+`
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+
+	t.Setenv("OPENAI_API_KEY", "sk-env-openai")
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+	cfg := LoadOrEnv_WithPath(p)
+	assert.Equal(t, "sk-env-openai", cfg.OpenAI.APIKey)
+	assert.Equal(t, "sk-ant-env", cfg.Anthropic.APIKey)
+
+	// Secondary env var aliases also override config.yaml when primary env vars are unset.
+	t.Setenv("OPENAI_API_KEY", "")
+	t.Setenv("OPENAI_APIKEY", "sk-env-alias")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+	t.Setenv("CLAUDE_API_KEY", "sk-claude-alias")
+	cfgAlias := LoadOrEnv_WithPath(p)
+	assert.Equal(t, "sk-env-alias", cfgAlias.OpenAI.APIKey)
+	assert.Equal(t, "sk-claude-alias", cfgAlias.Anthropic.APIKey)
+}

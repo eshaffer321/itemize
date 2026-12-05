@@ -90,12 +90,15 @@ type MonarchStatus struct {
 
 // LLMStatus summarizes LLM provider selection and health.
 type LLMStatus struct {
-	Provider      string
-	Model         string
-	Endpoint      string
-	OfflineDetail string
-	FixHint       string
-	Warnings      []string
+	Provider               string
+	Model                  string
+	Endpoint               string
+	OfflineDetail          string
+	FixHint                string
+	Warnings               []string
+	CredentialSource       string
+	CredentialStoreBackend string
+	CredentialStorePath    string
 }
 
 // ProviderOutcome is returned by a concrete provider health check.
@@ -465,6 +468,13 @@ func runCategorizerCheck(
 			offlineDetail = "key configured (offline)"
 		}
 		base += " · " + offlineDetail
+	}
+	if strings.TrimSpace(llmStatus.CredentialStoreBackend) == "file" {
+		if path := strings.TrimSpace(llmStatus.CredentialStorePath); path != "" {
+			base += fmt.Sprintf(" · auth store: file (%s)", path)
+		} else {
+			base += " · auth store: file"
+		}
 	}
 	if len(cfg.Categorizer.Rules) > 0 && len(ruleWarnings) == 0 {
 		if len(cfg.Categorizer.Rules) == 1 {

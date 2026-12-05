@@ -8,11 +8,12 @@
 
 ## Precedence and working directory
 
-`itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`):
+`itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`), enforcing strict **`env > config.yaml > auth store`** precedence for AI credentials:
 
-1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` still override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
-3. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
+3. **Local AI credential store fallback:** When neither environment variables nor `config.yaml` configures an LLM backend, `itemize` checks credentials saved in the local AI credential store (`itemize auth status`).
+4. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
 
 > [!IMPORTANT]
 > - **Keep `storage.database_path` set in `config.yaml`:** Always include `storage.database_path: "monarch_sync.db"` (or an absolute path) when creating a `config.yaml` file; omitting it leaves the path empty.
@@ -143,6 +144,13 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 > [!NOTE]
 > `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing and are separate from consumer ChatGPT Plus or Claude Pro web subscriptions. To run without developer API keys, use `CATEGORIZER_PROVIDER=claude-cli` with your local Claude Code CLI or set `OPENAI_BASE_URL` to a local OpenAI-compatible server. Because `itemize` evaluates rules and `monarch_sync.db` cache hits before calling the LLM and defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), typical household syncing on developer APIs costs only a few cents per month.
 
+### Local AI Credential Store (`itemize auth`)
+
+- **OS keyring first:** AI credentials saved by `itemize` use the OS keyring (`github.com/zalando/go-keyring` — macOS Keychain, Linux Secret Service, and Windows Credential Manager) under service name `"itemize"`. On macOS, `zalando/go-keyring` invokes `/usr/bin/security` under the hood so release binaries remain `CGO_ENABLED=0` cross-compilable.
+- **macOS & Linux file fallback:** If the OS keyring returns an error (such as a headless Linux box, container, CI job, or SSH session without D-Bus/Secret Service), or when `ITEMIZE_DISABLE_KEYCHAIN=1` or `ITEMIZE_CREDENTIALS_FILE` is set, `itemize` falls back on macOS and Linux to `$ITEMIZE_CREDENTIALS_FILE` when set, or `~/.itemize/credentials.json` by default (directory `0700`, file `0600`), and prints a one-time warning when writing secrets that names the exact file path.
+- **Windows scope:** Keyring storage via `zalando/go-keyring` works on Windows, but the file-based fallback is **not supported on Windows yet** because POSIX `0600` permission bits do not apply to Windows ACLs.
+- **Status & diagnostics:** `itemize auth status` (and `-json`) reports whether `"keyring"` or `"file"` is in use (including `store_path` when `"file"`), with all secrets redacted. `itemize doctor` also notes the file store path when the file store is in use.
+
 ---
 
 ## CLI reference
@@ -168,6 +176,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize unmatched [list\|dismiss\|clear] [-json]` | Inspect, dismiss, or clear unmatched orders awaiting Monarch charges |
 | `itemize learn [flags]` | Import manual category corrections from Monarch into the local cache (`-json` supported) |
 | `itemize owners [list\|set\|clear]` | List or assign Monarch household transaction owners per provider/account |
+| `itemize auth [status\|login\|logout]` | Inspect, log in to, or remove local AI provider credentials (`-json` supported) |
 | `itemize serve [-port 8080] [-verbose]` | Run the local HTTP sync API server |
 | `itemize version` (or `-version`, `--version`) | Print build version, commit, and timestamp (populated on release binaries) |
 
@@ -253,6 +262,9 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `ITEMIZE_TARGET_DIR` | Directory for Target session files (default `~/.itemize/target`) |
 | `ITEMIZE_TARGET_DUMP_DIR` | Write raw Target API responses to this directory for debugging |
 | `ITEMIZE_OWNERS_FILE` | Override path for household owner mappings (default `~/.itemize/owners.yaml`) |
+| `ITEMIZE_DISABLE_KEYCHAIN` | Set to `1` to skip the OS keyring and use the `0600` JSON file credential store (macOS/Linux) |
+| `ITEMIZE_CREDENTIALS_FILE` | Override fallback AI credentials file path (default `~/.itemize/credentials.json`) |
+| `ITEMIZE_AUTH_DIR` | Override local auth metadata directory (default `~/.itemize/auth`) |
 | `LOG_LEVEL` | `debug`, `info`, `warn`, or `error` (overrides `config.yaml`) |
 | `LOG_FORMAT` | `text` or `json` (overrides `config.yaml`) |
 | `NO_COLOR` | Set to any non-empty value to disable ANSI colors in CLI output |

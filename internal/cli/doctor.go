@@ -16,6 +16,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -174,28 +175,40 @@ func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
 			}, nil
 		},
 		CheckLLM: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.LLMStatus, error) {
-			backend, warnings, fixHint, err := clients.SelectBackend(cfg, baseLogger)
+			store := credentials.DefaultStore(baseLogger)
+			res, err := clients.ResolveBackendWithStore(cfg, store, baseLogger)
 			if err != nil {
-				return doctor.LLMStatus{FixHint: fixHint}, err
+				return doctor.LLMStatus{FixHint: res.FixHint}, err
 			}
-			info := backend.Info()
+			info := res.Backend.Info()
 			status := doctor.LLMStatus{
-				Provider: info.Provider,
-				Model:    info.Model,
-				Endpoint: backend.Endpoint(),
-				FixHint:  fixHint,
-				Warnings: warnings,
+				Provider:         info.Provider,
+				Model:            info.Model,
+				Endpoint:         res.Backend.Endpoint(),
+				FixHint:          res.FixHint,
+				Warnings:         res.Warnings,
+				CredentialSource: res.Source,
+			}
+			storeInfo := store.Info(ctx)
+			if storeInfo.Backend == credentials.BackendFile {
+				creds, listErr := store.List(ctx)
+				if res.Source == clients.CredentialSourceAuthStore || (listErr == nil && len(creds) > 0) {
+					status.CredentialStoreBackend = storeInfo.Backend
+					status.CredentialStorePath = storeInfo.Path
+				}
+			} else if res.Source == clients.CredentialSourceAuthStore {
+				status.CredentialStoreBackend = storeInfo.Backend
 			}
 			if offline {
-				detail, err := backend.CheckOffline()
+				detail, err := res.Backend.CheckOffline()
 				if err != nil {
-					return doctor.LLMStatus{FixHint: fixHint}, err
+					return doctor.LLMStatus{FixHint: res.FixHint}, err
 				}
 				status.OfflineDetail = detail
 				return status, nil
 			}
-			if err := backend.HealthCheck(ctx); err != nil {
-				return doctor.LLMStatus{FixHint: fixHint}, err
+			if err := res.Backend.HealthCheck(ctx); err != nil {
+				return doctor.LLMStatus{FixHint: res.FixHint}, err
 			}
 			return status, nil
 		},

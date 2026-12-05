@@ -44,6 +44,7 @@ type RouterDeps struct {
 	RunLearn            func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
 	RunUndo             func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
 	RunOwners           func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
+	RunAuth             func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, out, errOut io.Writer) error
 	RunTargetRefresh    func(ctx context.Context, cfg *config.Config, verbose bool, account string, out io.Writer) error
 	RunTargetSetSession func(ctx context.Context, account string, in io.Reader, out io.Writer) error
 	RunTargetOrders     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, flags SyncFlags, out io.Writer) error
@@ -115,6 +116,9 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.RunOwners == nil {
 		deps.RunOwners = defaults.RunOwners
+	}
+	if deps.RunAuth == nil {
+		deps.RunAuth = defaults.RunAuth
 	}
 	if deps.RunTargetRefresh == nil {
 		deps.RunTargetRefresh = defaults.RunTargetRefresh
@@ -410,6 +414,36 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				return ExitCodeAuth
 			}
 			return errorf(stderr, "%v", err)
+		}
+		return ExitCodeOK
+	case "auth":
+		flush := r.deps.InitTelemetry()
+		defer flush()
+		r.deps.CaptureCommand("auth", telemetry.CommandMeta{})
+
+		cfg := r.deps.LoadConfig()
+		rootLogger, cleanup := r.deps.NewLogger(cfg, HasVerboseFlag(rest))
+		defer cleanup()
+
+		if err := r.deps.RunAuth(ctx, cfg, rootLogger, rest, stdout, stderr); err != nil {
+			if isAuthHelpError(err) {
+				return ExitCodeOK
+			}
+			code := ExitCodeError
+			if isUsageError(err) {
+				code = ExitCodeUsage
+			}
+			if HasJSONFlag(rest) {
+				_ = writeJSON(stdout, CommandErrorJSONOutput{
+					OK:        false,
+					Command:   "auth",
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+					Error:     classifyCLIError(err, "", "", "", "auth"),
+				})
+				return code
+			}
+			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+			return code
 		}
 		return ExitCodeOK
 	case "costco", "walmart", "amazon", "target":
@@ -870,6 +904,7 @@ func defaultRouterDeps() RouterDeps {
 		RunLearn:            RunLearnWithConfig,
 		RunUndo:             RunUndoWithConfig,
 		RunOwners:           RunOwnersWithConfig,
+		RunAuth:             RunAuthWithConfig,
 		RunTargetRefresh:    RunTargetRefresh,
 		RunTargetSetSession: RunTargetSetSession,
 		RunTargetOrders:     defaultRunTargetOrders,

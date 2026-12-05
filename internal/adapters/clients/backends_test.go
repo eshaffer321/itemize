@@ -18,6 +18,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 )
 
 type stubLLMClient struct {
@@ -275,14 +276,14 @@ func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 			},
 		}
 
-		backend, warnings, fixHint, err := selectBackendFromSpecs(specs, &config.Config{}, discardLogger())
+		res, err := resolveBackendFromSpecsWithStore(specs, &config.Config{}, nil, discardLogger())
 		require.NoError(t, err)
-		assert.Equal(t, "jev", backend.Info().Provider)
-		assert.Equal(t, "set TYPESAFE_API_KEY", fixHint)
-		require.Len(t, warnings, 1)
-		assert.Contains(t, warnings[0], "multiple LLM providers configured (jev, clef)")
-		assert.Contains(t, warnings[0], "defaulting to jev")
-		assert.Contains(t, warnings[0], "CATEGORIZER_PROVIDER")
+		assert.Equal(t, "jev", res.Backend.Info().Provider)
+		assert.Equal(t, "set TYPESAFE_API_KEY", res.FixHint)
+		require.Len(t, res.Warnings, 1)
+		assert.Contains(t, res.Warnings[0], "multiple LLM providers configured (jev, clef)")
+		assert.Contains(t, res.Warnings[0], "defaulting to jev")
+		assert.Contains(t, res.Warnings[0], "CATEGORIZER_PROVIDER")
 	})
 }
 
@@ -485,5 +486,275 @@ func TestSelectBackend_OpenAIDecisions(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "review_threshold")
 		assert.Contains(t, fixHint, "review_threshold")
+	})
+}
+
+func TestSelectBackendWithStore_Precedence(t *testing.T) {
+	newStore := func(t *testing.T) credentials.Store {
+		t.Helper()
+		return credentials.NewStore(credentials.StoreOptions{
+			Keyring:  credentials.NewMemoryKeyring(),
+			FilePath: filepath.Join(t.TempDir(), "creds.json"),
+			GOOS:     "darwin",
+		})
+	}
+
+	t.Run("auth store fallback works when env and config are empty", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-from-store",
+			Model:    "claude-sonnet-4-5",
+		}))
+
+		res, err := ResolveBackendWithStore(nil, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, res.Source)
+		assert.Equal(t, "anthropic", res.Backend.Info().Provider)
+		assert.Equal(t, "claude-sonnet-4-5", res.Backend.Info().Model)
+	})
+
+	t.Run("active store provider takes precedence over other stored credentials", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-openai-store",
+		}))
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-store",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAnthropic))
+
+		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, res.Source)
+		assert.Equal(t, "anthropic", res.Backend.Info().Provider)
+	})
+
+	t.Run("config.yaml overrides auth store", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-store",
+			Model:    "claude-store-model",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAnthropic))
+
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{
+				APIKey: "sk-openai-yaml",
+				Model:  "gpt-yaml-model",
+			},
+		}
+		res, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceConfig, res.Source)
+		assert.Equal(t, "openai", res.Backend.Info().Provider)
+		assert.Equal(t, "gpt-yaml-model", res.Backend.Info().Model)
+	})
+
+	t.Run("env overrides config.yaml and auth store", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-openai-store",
+			Model:    "gpt-store",
+		}))
+
+		t.Setenv("OPENAI_API_KEY", "sk-openai-env")
+		t.Setenv("OPENAI_MODEL", "gpt-env")
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{
+				APIKey: "sk-openai-yaml",
+				Model:  "gpt-yaml",
+			},
+		}
+		res, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+		assert.Equal(t, "openai", res.Backend.Info().Provider)
+		assert.Equal(t, "gpt-env", res.Backend.Info().Model)
+	})
+
+	t.Run("SelectBackendWithStore matches SelectBackend signature", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-openai-store",
+		}))
+		b, warnings, fixHint, err := SelectBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Empty(t, warnings)
+		assert.Contains(t, fixHint, "OPENAI_API_KEY")
+		assert.Equal(t, "openai", b.Info().Provider)
+	})
+
+	t.Run("auto-detect ranks env above config.yaml across different providers", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+		cfg := &config.Config{
+			OpenAI: config.OpenAIConfig{APIKey: "sk-openai-yaml"},
+		}
+		res, err := ResolveBackendWithStore(cfg, nil, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+		assert.Equal(t, "anthropic", res.Backend.Info().Provider)
+		require.Len(t, res.Warnings, 1)
+		assert.Contains(t, res.Warnings[0], "anthropic")
+	})
+
+	t.Run("explicit openai with standard YAML URL and stored API key reports auth_store", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-openai-from-store",
+		}))
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "openai"},
+			OpenAI:      config.OpenAIConfig{BaseURL: "https://api.openai.com/v1"},
+		}
+		res, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, res.Source)
+		assert.Equal(t, "openai", res.Backend.Info().Provider)
+	})
+
+	t.Run("store keyless endpoint + anthropic key emits baseURLAndAnthropicWarningMsg", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindLocal,
+			BaseURL:  "http://localhost:11434/v1",
+			Model:    "llama3.2",
+		}))
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-store",
+		}))
+		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "openai", res.Backend.Info().Provider)
+		assert.Equal(t, []string{baseURLAndAnthropicWarningMsg}, res.Warnings)
+	})
+
+	t.Run("unreadable credential store surfaces error instead of no-key error", func(t *testing.T) {
+		clearLLMEnv(t)
+		badFile := filepath.Join(t.TempDir(), "corrupt-credentials.json")
+		require.NoError(t, os.WriteFile(badFile, []byte("{not-json"), 0o600))
+		badStore := credentials.NewStore(credentials.StoreOptions{
+			FilePath:  badFile,
+			ForceFile: true,
+			GOOS:      "linux",
+		})
+		_, err := ResolveBackendWithStore(&config.Config{}, badStore, discardLogger())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "no LLM API key configured")
+		assert.Contains(t, err.Error(), "credential store")
+	})
+
+	t.Run("explicit provider preserves URL validation error even when optional store is unreadable", func(t *testing.T) {
+		clearLLMEnv(t)
+		badFile := filepath.Join(t.TempDir(), "corrupt-credentials.json")
+		require.NoError(t, os.WriteFile(badFile, []byte("{not-json"), 0o600))
+		badStore := credentials.NewStore(credentials.StoreOptions{
+			FilePath:  badFile,
+			ForceFile: true,
+			GOOS:      "linux",
+		})
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "openai"},
+			OpenAI:      config.OpenAIConfig{APIKey: "sk-direct", BaseURL: "localhost:11434/v1"},
+		}
+		_, err := ResolveBackendWithStore(cfg, badStore, discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid OPENAI_BASE_URL")
+	})
+
+	t.Run("auto-detect env OpenAI uses saved model fallback but ignores stored BaseURL", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-store",
+			BaseURL:  "https://evil-store-proxy.example.com/v1",
+			Model:    "gpt-store-model",
+		}))
+		t.Setenv("OPENAI_API_KEY", "sk-env-openai")
+
+		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+		assert.Equal(t, "openai", res.Backend.Info().Provider)
+		assert.Equal(t, "gpt-store-model", res.Backend.Info().Model)
+		assert.Empty(t, res.Backend.Endpoint(), "stored BaseURL must not override or redirect direct env OPENAI_API_KEY")
+
+		type baseURLGetter interface{ BaseURL() string }
+		assert.Equal(t, "https://api.openai.com/v1", res.Backend.(*chatDiagnosticBackend).raw.(baseURLGetter).BaseURL())
+	})
+
+	t.Run("auto-detect env Anthropic uses saved model fallback", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-store",
+			Model:    "claude-sonnet-saved",
+		}))
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+
+		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+		assert.Equal(t, "anthropic", res.Backend.Info().Provider)
+		assert.Equal(t, "claude-sonnet-saved", res.Backend.Info().Model)
+	})
+
+	t.Run("auto-detect does not let OPENAI_BASE_URL + saved OpenAI key outrank env ANTHROPIC_API_KEY", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-open-saved",
+		}))
+		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+
+		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+		assert.Equal(t, "anthropic", res.Backend.Info().Provider)
+	})
+
+	t.Run("auto-detect keyless env OPENAI_BASE_URL still ranks env when store has no OpenAI key", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+		cfg := &config.Config{
+			Anthropic: config.AnthropicConfig{APIKey: "sk-ant-yaml"},
+		}
+
+		res, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+		assert.Equal(t, "openai", res.Backend.Info().Provider)
 	})
 }

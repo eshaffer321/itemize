@@ -475,4 +475,23 @@ func TestRun_ZeroAPIKeyLLMDisplayAndFixHints(t *testing.T) {
 		assert.Equal(t, StatusFail, reportFixHint.Checks[0].Status)
 		assert.Equal(t, "custom backend hint", reportFixHint.Checks[0].Fix)
 	})
+
+	t.Run("mentions file credential store and path when file store is in use", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+				return LLMStatus{
+					Provider:               "openai",
+					Model:                  "gpt-6-luna",
+					OfflineDetail:          "key configured (offline, source: auth_store)",
+					CredentialSource:       "auth_store",
+					CredentialStoreBackend: "file",
+					CredentialStorePath:    "/tmp/custom/credentials.json",
+				}, nil
+			},
+		}, Options{Filter: filter, Offline: true})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusOK, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "auth store: file (/tmp/custom/credentials.json)")
+	})
 }

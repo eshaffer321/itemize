@@ -50,6 +50,8 @@ Commands:
               Revert the most recently processed order
   owners [list|set|clear]
               List or assign Monarch transaction owners to provider accounts
+  auth [status|login|logout]
+              Manage local AI provider credentials in the OS keyring or fallback file
   version     Print version, commit, and build date (also: -version, --version)
 
 Status / History Flags:
@@ -110,6 +112,9 @@ Environment Variables:
   CATEGORIZER_EXPLICIT_REVIEW  Enable/disable explicit review choices ('true'/'false')
   CLAUDE_CLI_MODEL             Model override for CATEGORIZER_PROVIDER=claude-cli
   CLAUDE_CLI_BINARY            Custom binary path for CATEGORIZER_PROVIDER=claude-cli
+  ITEMIZE_DISABLE_KEYCHAIN     Set to 1 to skip OS keyring and use file credential store
+  ITEMIZE_CREDENTIALS_FILE     Override fallback credentials file path (default ~/.itemize/credentials.json)
+  ITEMIZE_AUTH_DIR             Override auth metadata directory (default ~/.itemize/auth)
   ITEMIZE_NO_TELEMETRY         Set to 1 to disable anonymous usage telemetry
 
 Provider-Specific Environment Variables:

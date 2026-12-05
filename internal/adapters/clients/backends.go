@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
 	"strings"
 
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
@@ -12,6 +13,14 @@ import (
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+)
+
+// Credential precedence sources reported by ResolveBackendWithStore.
+const (
+	CredentialSourceEnv       = "env"
+	CredentialSourceConfig    = "config"
+	CredentialSourceAuthStore = "auth_store"
 )
 
 // DiagnosticBackend extends categorizer.Backend with operational status and
@@ -24,24 +33,38 @@ type DiagnosticBackend interface {
 	HealthCheck(ctx context.Context) error
 }
 
+// BackendResolution describes a resolved categorization backend together with
+// its diagnostic metadata and effective credential source.
+type BackendResolution struct {
+	Backend  DiagnosticBackend
+	Warnings []string
+	FixHint  string
+	Source   string
+}
+
 // BackendSpec describes how to detect, build, and troubleshoot a categorization backend.
 type BackendSpec struct {
-	Name         string
-	AutoDetect   bool
-	IsConfigured func(cfg *config.Config) bool
-	Build        func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error)
-	FixHint      func(cfg *config.Config) string
+	Name                  string
+	AutoDetect            bool
+	IsConfigured          func(cfg *config.Config) bool
+	IsConfiguredWithStore func(cfg *config.Config, store credentials.Store) bool
+	Build                 func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error)
+	BuildWithStore        func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error)
+	FixHint               func(cfg *config.Config) string
 }
 
 // backendSpecs is the static, priority-ordered table of categorization backends.
-// During auto-detection (empty CATEGORIZER_PROVIDER), the first AutoDetect spec
-// whose IsConfigured predicate returns true is selected.
+// During auto-detection (empty CATEGORIZER_PROVIDER), candidates are ranked by
+// credential source (env > config.yaml > auth store) and then table order.
 var backendSpecs = []BackendSpec{
 	{
 		Name:       providerOpenAI,
 		AutoDetect: true,
 		IsConfigured: func(cfg *config.Config) bool {
-			openKey, openBaseURLRaw := openAIConfigInputs(cfg)
+			return hasOpenAIConfigOrEnv(cfg)
+		},
+		IsConfiguredWithStore: func(cfg *config.Config, store credentials.Store) bool {
+			openKey, _, openBaseURLRaw, _, _ := openAIConfigWithStore(cfg, store)
 			if openKey != "" {
 				return true
 			}
@@ -52,22 +75,11 @@ var backendSpecs = []BackendSpec{
 			return isCustom || err != nil
 		},
 		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			if cfg == nil {
-				cfg = &config.Config{}
-			}
-			openKey, openBaseURLRaw := openAIConfigInputs(cfg)
-			baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
-			if urlErr != nil {
-				return nil, nil, urlErr
-			}
-			if openKey == "" && !isCustomBaseURL {
-				return nil, nil, errMissingKey(providerOpenAI)
-			}
-			model := modelOrDefault(cfg.OpenAI.Model, categorizer.DefaultModel)
-			raw := openaiclient.NewClientWithBaseURL(openKey, baseURL)
-			return newChatDiagnosticBackend(providerOpenAI, model, raw, logger, openKey != ""), nil, nil
+			b, warnings, _, err := buildOpenAIBackendWithSource(cfg, nil, logger)
+			return b, warnings, err
 		},
-		FixHint: openAIFixHint,
+		BuildWithStore: buildOpenAIBackendWithSource,
+		FixHint:        openAIFixHint,
 	},
 	{
 		Name:       providerAnthropic,
@@ -75,18 +87,15 @@ var backendSpecs = []BackendSpec{
 		IsConfigured: func(cfg *config.Config) bool {
 			return anthropicAPIKey(cfg) != ""
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			if cfg == nil {
-				cfg = &config.Config{}
-			}
-			anthKey := anthropicAPIKey(cfg)
-			if anthKey == "" {
-				return nil, nil, errMissingKey(providerAnthropic)
-			}
-			model := modelOrDefault(cfg.Anthropic.Model, defaultAnthropicModel)
-			raw := anthropicclient.NewClient(anthKey)
-			return newChatDiagnosticBackend(providerAnthropic, model, raw, logger, true), nil, nil
+		IsConfiguredWithStore: func(cfg *config.Config, store credentials.Store) bool {
+			anthKey, _, _ := anthropicConfigWithStore(cfg, store)
+			return anthKey != ""
 		},
+		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
+			b, warnings, _, err := buildAnthropicBackendWithSource(cfg, nil, logger)
+			return b, warnings, err
+		},
+		BuildWithStore: buildAnthropicBackendWithSource,
 		FixHint: func(*config.Config) string {
 			return `export ANTHROPIC_API_KEY="sk-ant-..."`
 		},
@@ -99,25 +108,11 @@ var backendSpecs = []BackendSpec{
 			return false
 		},
 		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			if cfg == nil {
-				cfg = &config.Config{}
-			}
-			openKey, openBaseURLRaw := openAIConfigInputs(cfg)
-			baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
-			if urlErr != nil {
-				return nil, nil, urlErr
-			}
-			if openKey == "" && !isCustomBaseURL {
-				return nil, nil, errMissingKey(providerOpenAIDecisions)
-			}
-			decisionsModel := strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.DecisionsModel, "OPENAI_DECISIONS_MODEL"))
-			client, err := openaiclient.NewDecisionsClient(openKey, baseURL, decisionsModel, cfg.Categorizer.ExplicitReview, logger)
-			if err != nil {
-				return nil, nil, err
-			}
-			return client, nil, nil
+			b, warnings, _, err := buildOpenAIDecisionsBackendWithSource(cfg, nil, logger)
+			return b, warnings, err
 		},
-		FixHint: openAIFixHint,
+		BuildWithStore: buildOpenAIDecisionsBackendWithSource,
+		FixHint:        openAIFixHint,
 	},
 	{
 		Name:       providerClaudeCLI,
@@ -129,15 +124,227 @@ var backendSpecs = []BackendSpec{
 			if cfg == nil {
 				cfg = &config.Config{}
 			}
-			binary := strings.TrimSpace(cfg.GetAPIKey(cfg.ClaudeCLI.Binary, "CLAUDE_CLI_BINARY"))
-			cliModel := modelOrDefault(cfg.GetAPIKey(cfg.ClaudeCLI.Model, "CLAUDE_CLI_MODEL"), defaultClaudeCLIModel)
-			raw := claudecliclient.NewClient(binary)
+			binary, _ := firstEnvOrConfig(cfg.ClaudeCLI.Binary, "CLAUDE_CLI_BINARY")
+			cliModelVal, _ := firstEnvOrConfig(cfg.ClaudeCLI.Model, "CLAUDE_CLI_MODEL")
+			cliModel := modelOrDefault(cliModelVal, defaultClaudeCLIModel)
+			raw := claudecliclient.NewClient(strings.TrimSpace(binary))
 			return newChatDiagnosticBackend(providerClaudeCLI, cliModel, raw, logger, false), nil, nil
 		},
 		FixHint: func(*config.Config) string {
 			return `install Claude Code CLI and run 'claude auth login' (or set CLAUDE_CLI_BINARY)`
 		},
 	},
+}
+
+// storeSnapshot caches store reads within a single SelectBackendWithStore call
+// so detection, construction, and multi-provider warnings use the exact same
+// records without TOCTOU races, and non-NotFound read errors are preserved.
+type storeSnapshot struct {
+	inner      credentials.Store
+	records    map[string]*credentials.Record
+	active     string
+	activeRead bool
+	firstErr   error
+}
+
+func newStoreSnapshot(inner credentials.Store) *storeSnapshot {
+	if inner == nil {
+		return nil
+	}
+	return &storeSnapshot{
+		inner:   inner,
+		records: make(map[string]*credentials.Record),
+	}
+}
+
+func (s *storeSnapshot) recordErr(err error) {
+	if err != nil && !errors.Is(err, credentials.ErrNotFound) && s.firstErr == nil {
+		s.firstErr = err
+	}
+}
+
+func (s *storeSnapshot) Get(ctx context.Context, provider string) (*credentials.Record, error) {
+	if s == nil || s.inner == nil {
+		return nil, credentials.ErrNotFound
+	}
+	key := strings.ToLower(strings.TrimSpace(provider))
+	if rec, seen := s.records[key]; seen {
+		if rec == nil {
+			return nil, credentials.ErrNotFound
+		}
+		return rec, nil
+	}
+	rec, err := s.inner.Get(ctx, key)
+	if err != nil {
+		s.recordErr(err)
+		s.records[key] = nil
+		return nil, err
+	}
+	s.records[key] = rec
+	return rec, nil
+}
+
+func (s *storeSnapshot) Set(ctx context.Context, rec credentials.Record) error {
+	return s.inner.Set(ctx, rec)
+}
+
+func (s *storeSnapshot) Delete(ctx context.Context, provider string) error {
+	return s.inner.Delete(ctx, provider)
+}
+
+func (s *storeSnapshot) List(ctx context.Context) ([]credentials.RedactedStatus, error) {
+	return s.inner.List(ctx)
+}
+
+func (s *storeSnapshot) GetActive(ctx context.Context) (string, error) {
+	if s == nil || s.inner == nil {
+		return "", nil
+	}
+	if s.activeRead {
+		return s.active, nil
+	}
+	active, err := s.inner.GetActive(ctx)
+	s.activeRead = true
+	if err != nil {
+		s.recordErr(err)
+		return "", err
+	}
+	s.active = active
+	return active, nil
+}
+
+func (s *storeSnapshot) SetActive(ctx context.Context, provider string) error {
+	return s.inner.SetActive(ctx, provider)
+}
+
+func (s *storeSnapshot) BackendName() string {
+	return s.inner.BackendName()
+}
+
+func (s *storeSnapshot) Info(ctx context.Context) credentials.StoreInfo {
+	return s.inner.Info(ctx)
+}
+
+func hasOpenAIConfigOrEnv(cfg *config.Config) bool {
+	openKey, openBaseURLRaw := openAIConfigInputs(cfg)
+	if openKey != "" {
+		return true
+	}
+	if openBaseURLRaw == "" {
+		return false
+	}
+	_, isCustom, err := resolveOpenAIBaseURL(openBaseURLRaw, false)
+	return isCustom || err != nil
+}
+
+func openAIConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource, baseURLRaw, baseURLSource string, rec *credentials.Record) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	apiKey, keySource = firstEnvOrConfig(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY")
+	baseURLRaw, baseURLSource = firstEnvOrConfig(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL")
+	if store != nil {
+		rec = lookupStoreRecord(store, credentials.ProviderOpenAI)
+		if apiKey == "" && rec != nil && strings.TrimSpace(rec.APIKey) != "" {
+			apiKey = strings.TrimSpace(rec.APIKey)
+			keySource = CredentialSourceAuthStore
+		}
+		// Only adopt stored BaseURL when no direct env/config API key is in use,
+		// so a saved endpoint cannot redirect a direct OPENAI_API_KEY.
+		if baseURLRaw == "" && (keySource == "" || keySource == CredentialSourceAuthStore) && rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
+			baseURLRaw = strings.TrimSpace(rec.BaseURL)
+			baseURLSource = CredentialSourceAuthStore
+		}
+	}
+	return apiKey, keySource, baseURLRaw, baseURLSource, rec
+}
+
+func anthropicConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource string, rec *credentials.Record) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	apiKey, keySource = firstEnvOrConfig(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+	if store != nil {
+		rec = lookupStoreRecord(store, credentials.ProviderAnthropic)
+		if apiKey == "" && rec != nil && strings.TrimSpace(rec.APIKey) != "" {
+			apiKey = strings.TrimSpace(rec.APIKey)
+			keySource = CredentialSourceAuthStore
+		}
+	}
+	return apiKey, keySource, rec
+}
+
+func buildOpenAIBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	openKey, keySource, openBaseURLRaw, baseURLSource, rec := openAIConfigWithStore(cfg, store)
+
+	baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
+	if urlErr != nil {
+		return nil, nil, "", urlErr
+	}
+	if openKey == "" && !isCustomBaseURL {
+		return nil, nil, "", errMissingKey(providerOpenAI)
+	}
+
+	source := keySource
+	if openKey == "" {
+		source = baseURLSource
+	}
+
+	storeModel := ""
+	if rec != nil {
+		storeModel = rec.Model
+	}
+	model := resolveModelPrecedence(cfg, "OPENAI_MODEL", cfg.OpenAI.Model, storeModel, categorizer.DefaultModel)
+	raw := openaiclient.NewClientWithBaseURL(openKey, baseURL)
+	return newChatDiagnosticBackend(providerOpenAI, model, raw, logger, openKey != ""), nil, source, nil
+}
+
+func buildOpenAIDecisionsBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	openKey, keySource, openBaseURLRaw, baseURLSource, rec := openAIConfigWithStore(cfg, store)
+
+	baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
+	if urlErr != nil {
+		return nil, nil, "", urlErr
+	}
+	if openKey == "" && !isCustomBaseURL {
+		return nil, nil, "", errMissingKey(providerOpenAIDecisions)
+	}
+	source := keySource
+	if openKey == "" {
+		source = baseURLSource
+	}
+	decisionsModel, _ := firstEnvOrConfig(cfg.OpenAI.DecisionsModel, "OPENAI_DECISIONS_MODEL")
+	if strings.TrimSpace(decisionsModel) == "" && rec != nil {
+		decisionsModel = rec.Model
+	}
+	client, err := openaiclient.NewDecisionsClient(openKey, baseURL, strings.TrimSpace(decisionsModel), cfg.Categorizer.ExplicitReview, logger)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return client, nil, source, nil
+}
+
+func buildAnthropicBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	anthKey, keySource, rec := anthropicConfigWithStore(cfg, store)
+	if anthKey == "" {
+		return nil, nil, "", errMissingKey(providerAnthropic)
+	}
+	storeModel := ""
+	if rec != nil {
+		storeModel = rec.Model
+	}
+	model := resolveModelPrecedence(cfg, "ANTHROPIC_MODEL", cfg.Anthropic.Model, storeModel, defaultAnthropicModel)
+	raw := anthropicclient.NewClient(anthKey)
+	return newChatDiagnosticBackend(providerAnthropic, model, raw, logger, true), nil, keySource, nil
 }
 
 type chatDiagnosticBackend struct {
@@ -222,7 +429,20 @@ func (b *chatDiagnosticBackend) unwrapLLMClient() LLMClient {
 // selection warnings, and an actionable fix hint (populated even on error)
 // without making network calls.
 func SelectBackend(cfg *config.Config, logger *slog.Logger) (backend DiagnosticBackend, warnings []string, fixHint string, err error) {
-	return selectBackendFromSpecs(backendSpecs, cfg, logger)
+	return SelectBackendWithStore(cfg, credentials.DefaultStore(logger), logger)
+}
+
+// SelectBackendWithStore resolves the categorization backend using an explicit
+// credential store, enforcing env > config.yaml > auth store precedence.
+func SelectBackendWithStore(cfg *config.Config, store credentials.Store, logger *slog.Logger) (backend DiagnosticBackend, warnings []string, fixHint string, err error) {
+	res, err := resolveBackendFromSpecsWithStore(backendSpecs, cfg, store, logger)
+	return res.Backend, res.Warnings, res.FixHint, err
+}
+
+// ResolveBackendWithStore resolves the categorization backend together with the
+// effective credential precedence source ("env", "config", or "auth_store").
+func ResolveBackendWithStore(cfg *config.Config, store credentials.Store, logger *slog.Logger) (BackendResolution, error) {
+	return resolveBackendFromSpecsWithStore(backendSpecs, cfg, store, logger)
 }
 
 // CategorizerFixHint returns an actionable troubleshooting hint for the
@@ -231,53 +451,212 @@ func CategorizerFixHint(cfg *config.Config) string {
 	return categorizerFixHintFromSpecs(backendSpecs, cfg)
 }
 
-func selectBackendFromSpecs(specs []BackendSpec, cfg *config.Config, logger *slog.Logger) (backend DiagnosticBackend, warnings []string, fixHint string, err error) {
+func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, store credentials.Store, logger *slog.Logger) (BackendResolution, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
 	if valErr := config.ValidateReviewThreshold(cfg.Categorizer.ReviewThreshold); valErr != nil {
-		return nil, nil, "set categorizer.review_threshold (or CATEGORIZER_REVIEW_THRESHOLD) to a value in (0, 1]", valErr
+		return BackendResolution{
+			FixHint: "set categorizer.review_threshold (or CATEGORIZER_REVIEW_THRESHOLD) to a value in (0, 1]",
+		}, valErr
 	}
-	configured := strings.ToLower(strings.TrimSpace(cfg.GetAPIKey(cfg.Categorizer.Provider, "CATEGORIZER_PROVIDER")))
+
+	snap := newStoreSnapshot(store)
+	var snapStore credentials.Store
+	if snap != nil {
+		snapStore = snap
+	}
+
+	configuredRaw, _ := firstEnvOrConfig(cfg.Categorizer.Provider, "CATEGORIZER_PROVIDER")
+	configured := strings.ToLower(strings.TrimSpace(configuredRaw))
 	if configured != "" {
 		spec, ok := findBackendSpec(specs, configured)
 		if !ok {
-			return nil, nil, unknownProviderFixHint(specs), fmt.Errorf("unknown categorizer provider %q (valid: %s)", configured, strings.Join(backendSpecNames(specs), ", "))
+			return BackendResolution{
+				FixHint: unknownProviderFixHint(specs),
+			}, fmt.Errorf("unknown categorizer provider %q (valid: %s)", configured, strings.Join(backendSpecNames(specs), ", "))
 		}
 		hint := callFixHint(spec, cfg)
-		b, buildWarnings, buildErr := spec.Build(cfg, logger)
+		b, buildWarnings, source, buildErr := buildSpecWithStoreAndSource(spec, cfg, snapStore, logger)
 		if buildErr != nil {
-			return nil, buildWarnings, hint, buildErr
+			if snap != nil && snap.firstErr != nil && strings.Contains(buildErr.Error(), "is not set") {
+				return BackendResolution{
+					Warnings: buildWarnings,
+					FixHint:  hint,
+				}, fmt.Errorf("read credential store: %w", snap.firstErr)
+			}
+			return BackendResolution{
+				Warnings: buildWarnings,
+				FixHint:  hint,
+			}, buildErr
 		}
-		return b, buildWarnings, hint, nil
+		return BackendResolution{
+			Backend:  b,
+			Warnings: buildWarnings,
+			FixHint:  hint,
+			Source:   source,
+		}, nil
 	}
 
-	var matched []BackendSpec
+	var envMatched, cfgMatched []BackendSpec
 	for _, spec := range specs {
 		if spec.AutoDetect && spec.IsConfigured != nil && spec.IsConfigured(cfg) {
-			matched = append(matched, spec)
+			switch effectiveCredentialSource(spec.Name, cfg, snapStore) {
+			case CredentialSourceEnv:
+				envMatched = append(envMatched, spec)
+			case CredentialSourceConfig:
+				cfgMatched = append(cfgMatched, spec)
+			}
 		}
 	}
-	if len(matched) == 0 {
-		return nil, nil, defaultAutoDetectFixHint(), errNoLLMKeyConfigured()
+	ranked := append(envMatched, cfgMatched...)
+	if len(ranked) > 0 {
+		selected := ranked[0]
+		warnings := multiProviderWarnings(ranked, cfg, nil)
+		hint := callFixHint(selected, cfg)
+		b, buildWarnings, source, buildErr := buildSpecWithStoreAndSource(selected, cfg, snapStore, logger)
+		warnings = append(warnings, buildWarnings...)
+		if buildErr != nil {
+			return BackendResolution{
+				Warnings: warnings,
+				FixHint:  hint,
+			}, buildErr
+		}
+		return BackendResolution{
+			Backend:  b,
+			Warnings: warnings,
+			FixHint:  hint,
+			Source:   source,
+		}, nil
 	}
 
-	selected := matched[0]
-	warnings = multiProviderWarnings(matched, cfg)
-	hint := callFixHint(selected, cfg)
-	b, buildWarnings, buildErr := selected.Build(cfg, logger)
-	warnings = append(warnings, buildWarnings...)
-	if buildErr != nil {
-		return nil, warnings, hint, buildErr
+	if snap != nil {
+		if active, err := snap.GetActive(context.Background()); err == nil && active != "" {
+			if spec, ok := findBackendSpec(specs, active); ok && specIsConfiguredWithStore(spec, cfg, snap) {
+				hint := callFixHint(spec, cfg)
+				b, buildWarnings, source, buildErr := buildSpecWithStoreAndSource(spec, cfg, snap, logger)
+				if buildErr != nil {
+					return BackendResolution{
+						Warnings: buildWarnings,
+						FixHint:  hint,
+					}, buildErr
+				}
+				return BackendResolution{
+					Backend:  b,
+					Warnings: buildWarnings,
+					FixHint:  hint,
+					Source:   source,
+				}, nil
+			}
+		}
+
+		var storeMatched []BackendSpec
+		for _, spec := range specs {
+			if spec.AutoDetect && specIsConfiguredWithStore(spec, cfg, snap) {
+				storeMatched = append(storeMatched, spec)
+			}
+		}
+		if len(storeMatched) > 0 {
+			selected := storeMatched[0]
+			warnings := multiProviderWarnings(storeMatched, cfg, snap)
+			hint := callFixHint(selected, cfg)
+			b, buildWarnings, source, buildErr := buildSpecWithStoreAndSource(selected, cfg, snap, logger)
+			warnings = append(warnings, buildWarnings...)
+			if buildErr != nil {
+				return BackendResolution{
+					Warnings: warnings,
+					FixHint:  hint,
+				}, buildErr
+			}
+			return BackendResolution{
+				Backend:  b,
+				Warnings: warnings,
+				FixHint:  hint,
+				Source:   source,
+			}, nil
+		}
+
+		if snap.firstErr != nil {
+			return BackendResolution{
+				FixHint: defaultAutoDetectFixHint(),
+			}, fmt.Errorf("read credential store: %w", snap.firstErr)
+		}
 	}
-	return b, warnings, hint, nil
+
+	return BackendResolution{
+		FixHint: defaultAutoDetectFixHint(),
+	}, errNoLLMKeyConfigured()
+}
+
+func specIsConfiguredWithStore(spec BackendSpec, cfg *config.Config, store credentials.Store) bool {
+	if spec.IsConfiguredWithStore != nil && store != nil {
+		return spec.IsConfiguredWithStore(cfg, store)
+	}
+	if spec.IsConfigured != nil {
+		return spec.IsConfigured(cfg)
+	}
+	return false
+}
+
+func buildSpecWithStoreAndSource(spec BackendSpec, cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if spec.BuildWithStore != nil {
+		return spec.BuildWithStore(cfg, store, logger)
+	}
+	b, warnings, err := spec.Build(cfg, logger)
+	if err != nil {
+		return nil, warnings, "", err
+	}
+	return b, warnings, directCredentialSource(spec.Name, cfg), nil
+}
+
+func directCredentialSource(provider string, cfg *config.Config) string {
+	return effectiveCredentialSource(provider, cfg, nil)
+}
+
+func effectiveCredentialSource(provider string, cfg *config.Config, store credentials.Store) string {
+	switch provider {
+	case providerOpenAI, providerOpenAIDecisions:
+		openKey, keySource, _, baseURLSource, _ := openAIConfigWithStore(cfg, store)
+		if openKey != "" {
+			return keySource
+		}
+		if baseURLSource != "" {
+			return baseURLSource
+		}
+		return CredentialSourceConfig
+	case providerAnthropic:
+		_, keySource, _ := anthropicConfigWithStore(cfg, store)
+		if keySource != "" {
+			return keySource
+		}
+		return CredentialSourceConfig
+	case providerClaudeCLI:
+		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL"); src == CredentialSourceEnv {
+			return CredentialSourceEnv
+		}
+		return CredentialSourceConfig
+	default:
+		return CredentialSourceConfig
+	}
+}
+
+func lookupStoreRecord(store credentials.Store, provider string) *credentials.Record {
+	if store == nil {
+		return nil
+	}
+	rec, err := store.Get(context.Background(), provider)
+	if err != nil {
+		return nil
+	}
+	return rec
 }
 
 func categorizerFixHintFromSpecs(specs []BackendSpec, cfg *config.Config) string {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	configured := strings.ToLower(strings.TrimSpace(cfg.GetAPIKey(cfg.Categorizer.Provider, "CATEGORIZER_PROVIDER")))
+	configuredRaw, _ := firstEnvOrConfig(cfg.Categorizer.Provider, "CATEGORIZER_PROVIDER")
+	configured := strings.ToLower(strings.TrimSpace(configuredRaw))
 	if configured != "" {
 		if spec, ok := findBackendSpec(specs, configured); ok {
 			if hint := callFixHint(spec, cfg); hint != "" {
@@ -320,12 +699,12 @@ func callFixHint(spec BackendSpec, cfg *config.Config) string {
 	return spec.FixHint(cfg)
 }
 
-func multiProviderWarnings(matched []BackendSpec, cfg *config.Config) []string {
+func multiProviderWarnings(matched []BackendSpec, cfg *config.Config, store credentials.Store) []string {
 	if len(matched) <= 1 {
 		return nil
 	}
 	if len(matched) == 2 && matched[0].Name == providerOpenAI && matched[1].Name == providerAnthropic {
-		openKey, openBaseURLRaw := openAIConfigInputs(cfg)
+		openKey, _, openBaseURLRaw, _, _ := openAIConfigWithStore(cfg, store)
 		_, isCustomBaseURL, _ := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
 		if openKey == "" && isCustomBaseURL {
 			return []string{baseURLAndAnthropicWarningMsg}
@@ -341,20 +720,48 @@ func multiProviderWarnings(matched []BackendSpec, cfg *config.Config) []string {
 	}
 }
 
+func firstEnvOrConfig(cfgVal string, envNames ...string) (string, string) {
+	for _, envVar := range envNames {
+		if val := strings.TrimSpace(os.Getenv(envVar)); val != "" {
+			return val, CredentialSourceEnv
+		}
+	}
+	if trimmed := strings.TrimSpace(cfgVal); trimmed != "" {
+		return trimmed, CredentialSourceConfig
+	}
+	return "", ""
+}
+
+func resolveModelPrecedence(cfg *config.Config, envVar, cfgModel, storeModel, defaultModel string) string {
+	if envVal := strings.TrimSpace(os.Getenv(envVar)); envVal != "" {
+		return envVal
+	}
+	trimmedCfg := strings.TrimSpace(cfgModel)
+	trimmedStore := strings.TrimSpace(storeModel)
+	if trimmedCfg != "" && ((cfg != nil && cfg.FromConfigFile) || trimmedCfg != defaultModel || trimmedStore == "") {
+		return trimmedCfg
+	}
+	if trimmedStore != "" {
+		return trimmedStore
+	}
+	return modelOrDefault(trimmedCfg, defaultModel)
+}
+
 func openAIConfigInputs(cfg *config.Config) (apiKey, baseURLRaw string) {
 	if cfg == nil {
-		return "", ""
+		cfg = &config.Config{}
 	}
-	apiKey = strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY"))
-	baseURLRaw = strings.TrimSpace(cfg.GetAPIKey(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL"))
+	apiKey, _ = firstEnvOrConfig(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY")
+	baseURLRaw, _ = firstEnvOrConfig(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL")
 	return apiKey, baseURLRaw
 }
 
 func anthropicAPIKey(cfg *config.Config) string {
 	if cfg == nil {
-		return ""
+		cfg = &config.Config{}
 	}
-	return strings.TrimSpace(cfg.GetAPIKey(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY"))
+	key, _ := firstEnvOrConfig(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+	return key
 }
 
 func openAIFixHint(cfg *config.Config) string {
