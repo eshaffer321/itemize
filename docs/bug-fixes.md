@@ -12,6 +12,31 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-04: 100%-rebate and non-card Costco receipts fell back to full total and entered `itemize unmatched`
+
+**Description:**
+When a Costco receipt had `TenderArray` populated exclusively with known non-card tenders (e.g., Executive Rebate, 2% Reward, Costco Shop Card, Gift Card, Cash, or Check) so `cardTotal == 0`, `receiptChargeTotal` in `internal/adapters/providers/costco/provider.go` fell back to returning the full `receipt.Total` with `allocationRatio = 1.0`. Because no corresponding bank transaction exists in Monarch, these receipts failed to match and accumulated in `itemize unmatched`.
+
+**Test Case:**
+- `TestConvertReceipt_NonCardOnlyAndGuardrail` (`internal/adapters/providers/costco/provider_test.go`)
+- `TestConvertReceipt_PartialRebateAndShopCard` (`internal/adapters/providers/costco/provider_test.go`)
+- `TestProvider_FetchReceipts_SkipsNonCardReceipts` (`internal/adapters/providers/costco/provider_test.go`)
+- `TestProvider_GetOrderDetails_NonCardReceipt` (`internal/adapters/providers/costco/provider_test.go`)
+
+**Root Cause:**
+`receiptChargeTotal` treated `cardTotal == 0` identically whether `TenderArray` was empty, contained unrecognized tenders, or contained only known non-card tenders (`CASH`, `CHANGE`, `REBATE`, `SHOP CARD`, `GIFT CARD`).
+
+**Fix Applied:**
+- Added three-way tender classification (`tenderBankCard`, `tenderNonCard`, `tenderUnknown`) in `internal/adapters/providers/costco/provider.go`, recognizing `CASH`, `CHANGE`, `REBATE`, `REWARD`, `CHECK`, `SHOP CARD`, and `GIFT CARD` as known non-card tenders.
+- Marked receipts with `roundCurrency(cardTotal) == 0` and only known non-card positive tenders as `nonCardOnly` (`total = 0`, `ratio = 0`), skipping them in `fetchReceipts` and returning `ErrNonCardReceipt` in `GetOrderDetails`.
+- Added a guardrail for unrecognized positive tenders (`tenderUnknown`): logs a warning with `receipt_id` and falls back to the full `receipt.Total` rather than silently dropping a potentially real card purchase.
+- Introduced `costcoClient` interface on `Provider` so `fetchReceipts` and `GetOrderDetails` are unit-tested without live Costco credentials.
+
+**Verification:**
+- New regression tests failed before the fix and pass after it; `make check-fmt`, `go vet ./...`, `make lint`, `go test -race ./...`, and `go build` all pass.
+
+---
+
 ### 2026-12-04: Decisions sentinel fallback, duplicate category names, mixed report label, and redirect/URL credential exposure
 
 **Description:**

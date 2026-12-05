@@ -1,7 +1,9 @@
 package costco
 
 import (
+	"context"
 	"log/slog"
+	"sync"
 	"testing"
 	"time"
 
@@ -693,4 +695,500 @@ func TestConvertReceipt_MixedTenderUsesCardAmount(t *testing.T) {
 	assert.InDelta(t, 46.67, items[0].GetUnitPrice(), 0.001)
 	assert.InDelta(t, 46.67, items[1].GetPrice(), 0.001)
 	assert.InDelta(t, 46.67, items[1].GetUnitPrice(), 0.001)
+}
+
+type capturedLogRecord struct {
+	level slog.Level
+	msg   string
+	attrs map[string]any
+}
+
+type captureLogHandler struct {
+	mu      sync.Mutex
+	records []capturedLogRecord
+}
+
+func (h *captureLogHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+
+func (h *captureLogHandler) Handle(_ context.Context, r slog.Record) error {
+	attrs := make(map[string]any)
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.Any()
+		return true
+	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.records = append(h.records, capturedLogRecord{
+		level: r.Level,
+		msg:   r.Message,
+		attrs: attrs,
+	})
+	return nil
+}
+
+func (h *captureLogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *captureLogHandler) WithGroup(_ string) slog.Handler      { return h }
+
+func (h *captureLogHandler) hasLevel(level slog.Level) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for _, r := range h.records {
+		if r.level == level {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *captureLogHandler) findByLevel(level slog.Level) []capturedLogRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out []capturedLogRecord
+	for _, r := range h.records {
+		if r.level == level {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+func TestConvertReceipt_NonCardOnlyAndGuardrail(t *testing.T) {
+	t.Run("100% known non-card tenders zero out order total", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			total   float64
+			tenders []costcogo.Tender
+		}{
+			{
+				name:  "100% Executive Rebate",
+				total: 150.00,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "EXEC REBATE", AmountTender: 150.00},
+				},
+			},
+			{
+				name:  "100% Executive Reward",
+				total: 89.50,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "2% REWARD", AmountTender: 89.50},
+				},
+			},
+			{
+				name:  "100% Costco Shop Card",
+				total: 75.25,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "COSTCO SHOP CARD", AmountTender: 75.25},
+				},
+			},
+			{
+				name:  "100% Gift Card",
+				total: 60.00,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "GIFT CARD", AmountTender: 60.00},
+				},
+			},
+			{
+				name:  "100% Visa Gift Card",
+				total: 60.00,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "VISA GIFT CARD", AmountTender: 60.00},
+				},
+			},
+			{
+				name:  "100% Cash with negative Change",
+				total: 42.00,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "CASH", AmountTender: 50.00},
+					{TenderDescription: "CHANGE", AmountTender: -8.00},
+				},
+			},
+			{
+				name:  "100% Check",
+				total: 100.00,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "CHECK", AmountTender: 100.00},
+				},
+			},
+			{
+				name:  "TenderTypeName-only non-card tender",
+				total: 55.00,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "", TenderTypeName: "Shop Card", AmountTender: 55.00},
+				},
+			},
+			{
+				name:  "Combined Executive Rebate and Shop Card",
+				total: 150.00,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "EXEC REBATE", AmountTender: 100.00},
+					{TenderDescription: "COSTCO SHOP CARD", AmountTender: 50.00},
+				},
+			},
+			{
+				name:  "Voided card tender plus Executive Rebate",
+				total: 50.00,
+				tenders: []costcogo.Tender{
+					{TenderDescription: "COSTCO VISA", AmountTender: 50.00},
+					{TenderDescription: "COSTCO VISA", AmountTender: -50.00},
+					{TenderDescription: "EXEC REBATE", AmountTender: 50.00},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := &captureLogHandler{}
+				provider := NewProvider(nil, slog.New(handler))
+				receipt := &costcogo.Receipt{
+					TransactionBarcode: "NONCARD_" + tc.name,
+					TransactionDate:    "2026-06-01",
+					Total:              tc.total,
+					SubTotal:           tc.total,
+					Taxes:              0,
+					ItemArray: []costcogo.ReceiptItem{
+						{ItemNumber: "111", ItemDescription01: "GROCERY", Amount: tc.total, Unit: 1, ItemUnitPriceAmount: tc.total},
+					},
+					TenderArray: tc.tenders,
+				}
+
+				order := provider.convertReceipt(receipt, true)
+				assert.True(t, order.nonCardOnly)
+				assert.Equal(t, 0.0, order.GetTotal())
+				assert.Equal(t, 0.0, order.GetSubtotal())
+				assert.Equal(t, 0.0, order.GetTax())
+				assert.False(t, handler.hasLevel(slog.LevelWarn))
+			})
+		}
+	})
+
+	t.Run("unrecognized positive tender logs warning and falls back to receipt total", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			tenders []costcogo.Tender
+		}{
+			{
+				name: "single unrecognized tender",
+				tenders: []costcogo.Tender{
+					{TenderDescription: "COSTCO PAY", TenderTypeName: "WALLET", AmountTender: 120.00},
+				},
+			},
+			{
+				name: "mix of known non-card and unrecognized positive tender",
+				tenders: []costcogo.Tender{
+					{TenderDescription: "EXEC REBATE", AmountTender: 50.00},
+					{TenderDescription: "MYSTERY PAY", AmountTender: 70.00},
+				},
+			},
+			{
+				name: "blank tender label with positive amount",
+				tenders: []costcogo.Tender{
+					{TenderDescription: "", TenderTypeName: "", AmountTender: 120.00},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := &captureLogHandler{}
+				provider := NewProvider(nil, slog.New(handler))
+				receipt := &costcogo.Receipt{
+					TransactionBarcode: "UNKNOWN123",
+					TransactionDate:    "2026-06-01",
+					Total:              120.00,
+					SubTotal:           110.00,
+					Taxes:              10.00,
+					ItemArray: []costcogo.ReceiptItem{
+						{ItemNumber: "111", ItemDescription01: "ITEM A", Amount: 110.00, Unit: 1, ItemUnitPriceAmount: 110.00},
+					},
+					TenderArray: tc.tenders,
+				}
+
+				order := provider.convertReceipt(receipt, true)
+				assert.False(t, order.nonCardOnly)
+				assert.InDelta(t, 120.00, order.GetTotal(), 0.001)
+				assert.InDelta(t, 110.00, order.GetSubtotal(), 0.001)
+				assert.InDelta(t, 10.00, order.GetTax(), 0.001)
+				require.Len(t, order.GetItems(), 1)
+				assert.InDelta(t, 110.00, order.GetItems()[0].GetPrice(), 0.001)
+
+				warns := handler.findByLevel(slog.LevelWarn)
+				require.Len(t, warns, 1)
+				assert.Equal(t, "UNKNOWN123", warns[0].attrs["receipt_id"])
+			})
+		}
+	})
+
+	t.Run("recognized card plus unrecognized positive tender logs warning and uses card total", func(t *testing.T) {
+		handler := &captureLogHandler{}
+		provider := NewProvider(nil, slog.New(handler))
+		receipt := &costcogo.Receipt{
+			TransactionBarcode: "CARD_PLUS_UNKNOWN",
+			TransactionDate:    "2026-06-01",
+			Total:              120.00,
+			SubTotal:           120.00,
+			TenderArray: []costcogo.Tender{
+				{TenderDescription: "COSTCO VISA", AmountTender: 50.00},
+				{TenderDescription: "MYSTERY PAY", AmountTender: 70.00},
+			},
+		}
+
+		order := provider.convertReceipt(receipt, false)
+		assert.False(t, order.nonCardOnly)
+		assert.InDelta(t, 50.00, order.GetTotal(), 0.001)
+
+		warns := handler.findByLevel(slog.LevelWarn)
+		require.Len(t, warns, 1)
+		assert.Equal(t, "CARD_PLUS_UNKNOWN", warns[0].attrs["receipt_id"])
+	})
+
+	t.Run("zero-amount non-card tender and empty TenderArray fall back without warning", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			tenders []costcogo.Tender
+		}{
+			{
+				name: "zero-amount cash tender",
+				tenders: []costcogo.Tender{
+					{TenderDescription: "CASH", AmountTender: 0},
+				},
+			},
+			{
+				name:    "empty TenderArray",
+				tenders: nil,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := &captureLogHandler{}
+				provider := NewProvider(nil, slog.New(handler))
+				receipt := &costcogo.Receipt{
+					TransactionBarcode: "FALLBACK123",
+					TransactionDate:    "2026-06-01",
+					Total:              50.00,
+					SubTotal:           50.00,
+					Taxes:              0.00,
+					TenderArray:        tc.tenders,
+				}
+
+				order := provider.convertReceipt(receipt, false)
+				assert.False(t, order.nonCardOnly)
+				assert.InDelta(t, 50.00, order.GetTotal(), 0.001)
+				assert.False(t, handler.hasLevel(slog.LevelWarn))
+			})
+		}
+	})
+}
+
+func TestConvertReceipt_PartialRebateAndShopCard(t *testing.T) {
+	provider := NewProvider(nil, slog.Default())
+
+	t.Run("partial executive rebate pro-rates to card amount", func(t *testing.T) {
+		receipt := &costcogo.Receipt{
+			TransactionBarcode: "PARTIAL_REBATE",
+			TransactionDate:    "2026-06-01",
+			Total:              150.00,
+			SubTotal:           140.00,
+			Taxes:              10.00,
+			ItemArray: []costcogo.ReceiptItem{
+				{ItemNumber: "111", ItemDescription01: "ITEM A", Amount: 140.00, Unit: 1, ItemUnitPriceAmount: 140.00},
+			},
+			TenderArray: []costcogo.Tender{
+				{TenderDescription: "COSTCO VISA", AmountTender: 90.00},
+				{TenderDescription: "EXEC REBATE", AmountTender: 60.00},
+			},
+		}
+
+		order := provider.convertReceipt(receipt, true)
+		assert.InDelta(t, 90.00, order.GetTotal(), 0.001)
+		assert.InDelta(t, 84.00, order.GetSubtotal(), 0.001)
+		assert.InDelta(t, 6.00, order.GetTax(), 0.001)
+		require.Len(t, order.GetItems(), 1)
+		assert.InDelta(t, 84.00, order.GetItems()[0].GetPrice(), 0.001)
+	})
+
+	t.Run("partial shop card pro-rates to card amount", func(t *testing.T) {
+		receipt := &costcogo.Receipt{
+			TransactionBarcode: "PARTIAL_SHOPCARD",
+			TransactionDate:    "2026-06-01",
+			Total:              150.00,
+			SubTotal:           140.00,
+			Taxes:              10.00,
+			TenderArray: []costcogo.Tender{
+				{TenderDescription: "COSTCO VISA", AmountTender: 100.00},
+				{TenderDescription: "COSTCO SHOP CARD", AmountTender: 50.00},
+			},
+		}
+
+		order := provider.convertReceipt(receipt, false)
+		assert.InDelta(t, 100.00, order.GetTotal(), 0.001)
+	})
+}
+
+type fakeCostcoClient struct {
+	receipts *costcogo.ReceiptsWithCountsResponse
+	details  map[string]*costcogo.Receipt
+	online   *costcogo.OnlineOrdersResponse
+}
+
+func (f *fakeCostcoClient) GetOnlineOrders(_ context.Context, _, _ string, _, _ int) (*costcogo.OnlineOrdersResponse, error) {
+	if f.online != nil {
+		return f.online, nil
+	}
+	return &costcogo.OnlineOrdersResponse{}, nil
+}
+
+func (f *fakeCostcoClient) GetReceipts(_ context.Context, _, _, _, _ string) (*costcogo.ReceiptsWithCountsResponse, error) {
+	if f.receipts != nil {
+		return f.receipts, nil
+	}
+	return &costcogo.ReceiptsWithCountsResponse{}, nil
+}
+
+func (f *fakeCostcoClient) GetReceiptDetail(_ context.Context, barcode, _ string) (*costcogo.Receipt, error) {
+	if r, ok := f.details[barcode]; ok {
+		return r, nil
+	}
+	return nil, assert.AnError
+}
+
+func TestProvider_FetchReceipts_SkipsNonCardReceipts(t *testing.T) {
+	summaryReceipts := []costcogo.Receipt{
+		{
+			TransactionBarcode: "VISA_001",
+			TransactionDate:    "2026-06-01",
+			Total:              45.00,
+			SubTotal:           42.00,
+			Taxes:              3.00,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 45.00}},
+		},
+		{
+			TransactionBarcode: "PARTIAL_002",
+			TransactionDate:    "2026-06-02",
+			Total:              150.00,
+			SubTotal:           140.00,
+			Taxes:              10.00,
+			TenderArray: []costcogo.Tender{
+				{TenderDescription: "COSTCO VISA", AmountTender: 90.00},
+				{TenderDescription: "EXEC REBATE", AmountTender: 60.00},
+			},
+		},
+		{
+			TransactionBarcode: "REBATE_003",
+			TransactionDate:    "2026-06-03",
+			Total:              120.00,
+			SubTotal:           120.00,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "EXEC REBATE", AmountTender: 120.00}},
+		},
+		{
+			TransactionBarcode: "SHOPCARD_004",
+			TransactionDate:    "2026-06-04",
+			Total:              65.00,
+			SubTotal:           65.00,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "COSTCO SHOP CARD", AmountTender: 65.00}},
+		},
+		{
+			TransactionBarcode: "CASH_005",
+			TransactionDate:    "2026-06-05",
+			Total:              32.00,
+			SubTotal:           32.00,
+			TenderArray: []costcogo.Tender{
+				{TenderDescription: "CASH", AmountTender: 40.00},
+				{TenderDescription: "CHANGE", AmountTender: -8.00},
+			},
+		},
+		{
+			TransactionBarcode: "UNKNOWN_006",
+			TransactionDate:    "2026-06-06",
+			Total:              88.00,
+			SubTotal:           80.00,
+			Taxes:              8.00,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "COSTCO PAY", TenderTypeName: "WALLET", AmountTender: 88.00}},
+		},
+	}
+
+	details := make(map[string]*costcogo.Receipt, len(summaryReceipts))
+	for i := range summaryReceipts {
+		copyReceipt := summaryReceipts[i]
+		copyReceipt.ItemArray = []costcogo.ReceiptItem{
+			{ItemNumber: "ITEM1", ItemDescription01: "ITEM", Amount: copyReceipt.SubTotal, Unit: 1, ItemUnitPriceAmount: copyReceipt.SubTotal},
+		}
+		details[copyReceipt.TransactionBarcode] = &copyReceipt
+	}
+
+	for _, includeDetails := range []bool{true, false} {
+		name := "IncludeDetails=false"
+		if includeDetails {
+			name = "IncludeDetails=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			handler := &captureLogHandler{}
+			provider := &Provider{
+				client: &fakeCostcoClient{
+					receipts: &costcogo.ReceiptsWithCountsResponse{Receipts: summaryReceipts},
+					details:  details,
+				},
+				logger:    slog.New(handler),
+				rateLimit: 0,
+			}
+
+			orders, err := provider.fetchReceipts(context.Background(), providers.FetchOptions{
+				StartDate:      time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+				EndDate:        time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC),
+				IncludeDetails: includeDetails,
+			})
+			require.NoError(t, err)
+			require.Len(t, orders, 3)
+
+			assert.Equal(t, "VISA_001", orders[0].GetID())
+			assert.InDelta(t, 45.00, orders[0].GetTotal(), 0.001)
+			assert.Equal(t, "PARTIAL_002", orders[1].GetID())
+			assert.InDelta(t, 90.00, orders[1].GetTotal(), 0.001)
+			assert.Equal(t, "UNKNOWN_006", orders[2].GetID())
+			assert.InDelta(t, 88.00, orders[2].GetTotal(), 0.001)
+
+			infos := handler.findByLevel(slog.LevelInfo)
+			require.Len(t, infos, 3)
+
+			warns := handler.findByLevel(slog.LevelWarn)
+			require.Len(t, warns, 1)
+			assert.Equal(t, "UNKNOWN_006", warns[0].attrs["receipt_id"])
+		})
+	}
+}
+
+func TestProvider_GetOrderDetails_NonCardReceipt(t *testing.T) {
+	client := &fakeCostcoClient{
+		details: map[string]*costcogo.Receipt{
+			"21134300800682611201014": {
+				TransactionBarcode: "21134300800682611201014",
+				TransactionDate:    "2026-06-03",
+				Total:              120.00,
+				SubTotal:           120.00,
+				TenderArray:        []costcogo.Tender{{TenderDescription: "EXEC REBATE", AmountTender: 120.00}},
+			},
+			"21134300800682611201015": {
+				TransactionBarcode: "21134300800682611201015",
+				TransactionDate:    "2026-06-03",
+				Total:              50.00,
+				SubTotal:           50.00,
+				TenderArray:        []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 50.00}},
+			},
+		},
+	}
+
+	provider := &Provider{
+		client: client,
+		logger: slog.Default(),
+	}
+
+	order, err := provider.GetOrderDetails(context.Background(), "21134300800682611201014")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrNonCardReceipt)
+	assert.Nil(t, order)
+
+	order, err = provider.GetOrderDetails(context.Background(), "21134300800682611201015")
+	require.NoError(t, err)
+	require.NotNil(t, order)
+	assert.InDelta(t, 50.00, order.GetTotal(), 0.001)
 }
