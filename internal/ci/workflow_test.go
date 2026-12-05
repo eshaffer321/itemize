@@ -22,11 +22,13 @@ type job struct {
 }
 
 type step struct {
-	Name string            `yaml:"name"`
-	If   string            `yaml:"if"`
-	Uses string            `yaml:"uses"`
-	With map[string]string `yaml:"with"`
-	Env  map[string]string `yaml:"env"`
+	Name  string            `yaml:"name"`
+	If    string            `yaml:"if"`
+	Uses  string            `yaml:"uses"`
+	Shell string            `yaml:"shell"`
+	Run   string            `yaml:"run"`
+	With  map[string]string `yaml:"with"`
+	Env   map[string]string `yaml:"env"`
 }
 
 type goreleaserConfig struct {
@@ -223,15 +225,29 @@ func TestMacOSNotarizationConfiguredInGoReleaserAndReleaseWorkflow(t *testing.T)
 	if !ok {
 		t.Fatal("release workflow is missing the goreleaser job")
 	}
-	var grStep *step
+	var grStep, verifyStep *step
+	grIdx, verifyIdx := -1, -1
 	for i := range grJob.Steps {
 		if strings.Contains(grJob.Steps[i].Uses, "goreleaser/goreleaser-action") {
 			grStep = &grJob.Steps[i]
-			break
+			grIdx = i
 		}
+		if grJob.Steps[i].Name == "Verify Apple signing secrets" {
+			verifyStep = &grJob.Steps[i]
+			verifyIdx = i
+		}
+	}
+	if verifyStep == nil {
+		t.Fatal("goreleaser job is missing 'Verify Apple signing secrets' step")
 	}
 	if grStep == nil {
 		t.Fatal("goreleaser job is missing goreleaser-action step")
+	}
+	if verifyIdx >= grIdx {
+		t.Fatalf("Verify Apple signing secrets (%d) must run before goreleaser (%d)", verifyIdx, grIdx)
+	}
+	if !strings.Contains(verifyStep.If, "github.repository == 'eshaffer321/itemize'") {
+		t.Fatalf("Verify Apple signing secrets if = %q, want github.repository == 'eshaffer321/itemize'", verifyStep.If)
 	}
 	for _, secretName := range []string{
 		"APPLE_SIGNING_CERT_P12",
@@ -241,6 +257,12 @@ func TestMacOSNotarizationConfiguredInGoReleaserAndReleaseWorkflow(t *testing.T)
 		"APPLE_NOTARY_ISSUER_ID",
 	} {
 		wantEnv := "secrets." + secretName
+		if !strings.Contains(verifyStep.Env[secretName], wantEnv) {
+			t.Fatalf("verifyStep env %s = %q, want %s", secretName, verifyStep.Env[secretName], wantEnv)
+		}
+		if !strings.Contains(verifyStep.Run, secretName) {
+			t.Fatalf("verifyStep run script does not check %s", secretName)
+		}
 		if !strings.Contains(grStep.Env[secretName], wantEnv) {
 			t.Fatalf("goreleaser step env %s = %q, want %s", secretName, grStep.Env[secretName], wantEnv)
 		}
