@@ -2,6 +2,7 @@ package costco
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
@@ -12,9 +13,19 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 )
 
+// ErrNonCardReceipt indicates a receipt was paid entirely with known non-card tenders
+// (e.g., Executive Rebate, Shop Card, Gift Card, Cash) and has no bank transaction to match.
+var ErrNonCardReceipt = errors.New("receipt paid entirely with non-card tenders")
+
+type costcoClient interface {
+	GetOnlineOrders(ctx context.Context, startDate, endDate string, pageNumber, pageSize int) (*costcogo.OnlineOrdersResponse, error)
+	GetReceipts(ctx context.Context, startDate, endDate, documentType, documentSubType string) (*costcogo.ReceiptsWithCountsResponse, error)
+	GetReceiptDetail(ctx context.Context, barcode, documentType string) (*costcogo.Receipt, error)
+}
+
 // Provider implements the OrderProvider interface for Costco
 type Provider struct {
-	client    *costcogo.Client
+	client    costcoClient
 	logger    *slog.Logger
 	rateLimit time.Duration
 }
@@ -25,11 +36,22 @@ func NewProvider(client *costcogo.Client, logger *slog.Logger) *Provider {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	var c costcoClient
+	if client != nil {
+		c = client
+	}
 	return &Provider{
-		client:    client,
+		client:    c,
 		logger:    logger,
 		rateLimit: 3 * time.Second, // Conservative rate limit for Costco
 	}
+}
+
+func (p *Provider) log() *slog.Logger {
+	if p != nil && p.logger != nil {
+		return p.logger
+	}
+	return slog.Default()
 }
 
 // Name returns the provider identifier
@@ -115,7 +137,11 @@ func (p *Provider) fetchReceipts(ctx context.Context, opts providers.FetchOption
 	}
 
 	var orders []providers.Order
-	for _, receipt := range response.Receipts {
+	for i := range response.Receipts {
+		receipt := &response.Receipts[i]
+		targetReceipt := receipt
+		hasDetails := false
+
 		// If we need details, always fetch the full receipt (items from GetReceipts are just placeholders)
 		if opts.IncludeDetails {
 			// Determine the correct documentType based on the receipt
@@ -126,23 +152,26 @@ func (p *Provider) fetchReceipts(ctx context.Context, opts providers.FetchOption
 
 			fullReceipt, err := p.client.GetReceiptDetail(ctx, receipt.TransactionBarcode, documentType)
 			if err != nil {
-				p.logger.Warn("failed to get receipt details",
+				p.log().Warn("failed to get receipt details",
 					slog.String("barcode", receipt.TransactionBarcode),
 					slog.String("documentType", receipt.DocumentType),
 					slog.String("error", err.Error()),
 				)
-				// Fall back to the summary data
-				order := p.convertReceipt(&receipt, false)
-				orders = append(orders, order)
-			} else {
-				order := p.convertReceipt(fullReceipt, true)
-				orders = append(orders, order)
+			} else if fullReceipt != nil {
+				targetReceipt = fullReceipt
+				hasDetails = true
 			}
-		} else {
-			// Just use the summary data
-			order := p.convertReceipt(&receipt, false)
-			orders = append(orders, order)
 		}
+
+		order := p.convertReceipt(targetReceipt, hasDetails)
+		if order.nonCardOnly {
+			p.log().Info("skipping Costco receipt paid entirely with non-card tenders",
+				slog.String("receipt_id", order.id),
+				slog.Float64("receipt_total", targetReceipt.Total),
+			)
+			continue
+		}
+		orders = append(orders, order)
 	}
 
 	return orders, nil
@@ -160,7 +189,15 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		if err != nil {
 			return nil, fmt.Errorf("failed to get receipt details: %w", err)
 		}
-		return p.convertReceipt(receipt, true), nil
+		order := p.convertReceipt(receipt, true)
+		if order.nonCardOnly {
+			p.log().Info("skipping Costco receipt paid entirely with non-card tenders",
+				slog.String("receipt_id", order.id),
+				slog.Float64("receipt_total", receipt.Total),
+			)
+			return nil, fmt.Errorf("costco: receipt %s: %w", orderID, ErrNonCardReceipt)
+		}
+		return order, nil
 	}
 
 	// Otherwise treat as online order (would need to implement proper lookup)
@@ -228,7 +265,14 @@ func (p *Provider) convertOnlineOrder(order *costcogo.OnlineOrder, includeDetail
 }
 
 // convertReceipt converts a Costco receipt to the generic Order interface
-func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) providers.Order {
+func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) *CostcoOrder {
+	if receipt == nil {
+		return &CostcoOrder{
+			providerName: "Costco",
+			orderType:    "receipt",
+		}
+	}
+
 	// Try different date formats
 	var receiptDate time.Time
 	var err error
@@ -244,7 +288,15 @@ func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) pr
 		}
 	}
 
-	chargeTotal, allocationRatio := receiptChargeTotal(receipt)
+	charge := receiptChargeTotal(receipt)
+	if len(charge.unknownTenders) > 0 {
+		p.log().Warn("unrecognized Costco receipt tender; falling back to full receipt total",
+			slog.String("receipt_id", receipt.TransactionBarcode),
+			slog.Float64("receipt_total", receipt.Total),
+			slog.Any("tenders", charge.unknownTenders),
+		)
+	}
+	chargeTotal, allocationRatio := charge.total, charge.ratio
 
 	var items []providers.OrderItem
 	if hasDetails {
@@ -263,7 +315,7 @@ func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) pr
 			}
 			allocatedProportionally := orphanRatio != 1.0
 			for _, disc := range orphaned {
-				p.logger.Warn("found orphaned discount with no matching parent item",
+				p.log().Warn("found orphaned discount with no matching parent item",
 					"receipt_id", receipt.TransactionBarcode,
 					"discount_item", disc.ItemNumber,
 					"parent_item_ref", disc.GetParentItemNumber(),
@@ -305,22 +357,71 @@ func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) pr
 		items:        items,
 		providerName: "Costco",
 		orderType:    "receipt",
+		nonCardOnly:  charge.nonCardOnly,
 		rawData:      receipt,
 	}
 }
 
-func receiptChargeTotal(receipt *costcogo.Receipt) (float64, float64) {
+type tenderKind uint8
+
+const (
+	tenderUnknown tenderKind = iota
+	tenderBankCard
+	tenderNonCard
+)
+
+type receiptCharge struct {
+	total          float64
+	ratio          float64
+	nonCardOnly    bool
+	unknownTenders []string
+}
+
+func receiptChargeTotal(receipt *costcogo.Receipt) receiptCharge {
+	if receipt == nil {
+		return receiptCharge{}
+	}
+
 	total := roundCurrency(receipt.Total)
+	if total == 0 || len(receipt.TenderArray) == 0 {
+		return receiptCharge{total: total, ratio: 1.0}
+	}
+
 	cardTotal := 0.0
+	hasKnownNonCard := false
+	var unknownTenders []string
 
 	for _, tender := range receipt.TenderArray {
-		if isBankCardTender(tender) {
+		switch classifyTender(tender) {
+		case tenderBankCard:
 			cardTotal += tender.AmountTender
+		case tenderNonCard:
+			if tender.AmountTender > 0 {
+				hasKnownNonCard = true
+			}
+		case tenderUnknown:
+			if tender.AmountTender > 0 {
+				unknownTenders = append(unknownTenders, formatTenderLabel(tender))
+			}
 		}
 	}
 
-	if cardTotal == 0 || receipt.Total == 0 {
-		return total, 1.0
+	if roundCurrency(cardTotal) == 0 {
+		if len(unknownTenders) > 0 {
+			return receiptCharge{
+				total:          total,
+				ratio:          1.0,
+				unknownTenders: unknownTenders,
+			}
+		}
+		if hasKnownNonCard {
+			return receiptCharge{
+				total:       0,
+				ratio:       0,
+				nonCardOnly: true,
+			}
+		}
+		return receiptCharge{total: total, ratio: 1.0}
 	}
 
 	if receipt.Total < 0 {
@@ -330,28 +431,51 @@ func receiptChargeTotal(receipt *costcogo.Receipt) (float64, float64) {
 	}
 
 	chargeTotal := roundCurrency(cardTotal)
-	return chargeTotal, math.Abs(chargeTotal / receipt.Total)
+	return receiptCharge{
+		total: chargeTotal,
+		ratio: math.Abs(chargeTotal / receipt.Total),
+	}
 }
 
-func isBankCardTender(tender costcogo.Tender) bool {
+func classifyTender(tender costcogo.Tender) tenderKind {
 	description := strings.ToUpper(strings.TrimSpace(tender.TenderDescription))
 	typeName := strings.ToUpper(strings.TrimSpace(tender.TenderTypeName))
+	if description == "" && typeName == "" {
+		return tenderUnknown
+	}
 	value := description + " " + typeName
 
-	excluded := []string{"CASH", "CHANGE", "REBATE", "SHOP CARD", "GIFT CARD"}
-	for _, term := range excluded {
+	// Check known non-card terms before bank card terms so labels like
+	// "VISA GIFT CARD" or "CITI VISA REWARD" classify as non-card.
+	nonCardTerms := []string{"CASH", "CHANGE", "REBATE", "REWARD", "CHECK", "SHOP CARD", "GIFT CARD"}
+	for _, term := range nonCardTerms {
 		if strings.Contains(value, term) {
-			return false
+			return tenderNonCard
 		}
 	}
 
 	cardTerms := []string{"VISA", "MASTERCARD", "DEBIT", "DISCOVER", "AMEX", "AMERICAN EXPRESS"}
 	for _, term := range cardTerms {
 		if strings.Contains(value, term) {
-			return true
+			return tenderBankCard
 		}
 	}
-	return false
+	return tenderUnknown
+}
+
+func formatTenderLabel(tender costcogo.Tender) string {
+	desc := strings.TrimSpace(tender.TenderDescription)
+	typeName := strings.TrimSpace(tender.TenderTypeName)
+	switch {
+	case desc != "" && typeName != "" && !strings.EqualFold(desc, typeName):
+		return fmt.Sprintf("%s (%s)", desc, typeName)
+	case desc != "":
+		return desc
+	case typeName != "":
+		return typeName
+	default:
+		return "<empty>"
+	}
 }
 
 func roundCurrency(amount float64) float64 {
@@ -370,6 +494,7 @@ type CostcoOrder struct {
 	items        []providers.OrderItem
 	providerName string
 	orderType    string // "online" or "receipt"
+	nonCardOnly  bool
 	rawData      interface{}
 }
 
