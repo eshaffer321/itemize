@@ -700,6 +700,21 @@ func TestOrderDateIsLocalDay(t *testing.T) {
 	assert.True(t, orderDate("not a date").IsZero())
 }
 
+func TestOrder_GetOrderReference(t *testing.T) {
+	assert.Equal(t, "https://www.target.com/orders/912002749053897",
+		(&Order{id: "912002749053897", kind: KindOnline}).GetOrderReference())
+	assert.Equal(t, "https://www.target.com/orders/912002800000001",
+		(&Order{id: "912002800000001-2", kind: KindOnline}).GetOrderReference())
+	assert.Equal(t, "https://www.target.com/orders/912002800000001",
+		(&Order{id: "912002800000001-3", kind: KindOnline}).GetOrderReference())
+	assert.Equal(t, "Receipt #6000-1234-0000-0002",
+		(&Order{id: "6000-1234-0000-0002", kind: KindStore}).GetOrderReference())
+	assert.Equal(t, "", (&Order{id: "  ", kind: KindOnline}).GetOrderReference())
+
+	var nilOrder *Order
+	assert.Equal(t, "", nilOrder.GetOrderReference())
+}
+
 // TestMain pins the local zone: order dates are the day as seen where itemize runs, so the
 // expected dates in these tests depend on it.
 func TestMain(m *testing.M) {

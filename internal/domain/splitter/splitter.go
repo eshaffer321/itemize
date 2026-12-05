@@ -16,17 +16,47 @@ type Categorizer interface {
 	CategorizeItems(ctx context.Context, items []categorizer.Item, categories []categorizer.Category) (*categorizer.CategorizationResult, error)
 }
 
+// BuildOptions configures optional formatting behavior when building Monarch
+// transaction notes and splits.
+type BuildOptions struct {
+	IncludeOrderLinks bool
+}
+
 // Splitter creates transaction splits from categorized orders
 type Splitter struct {
-	categorizer Categorizer
-	lastResult  *categorizer.CategorizationResult // Cache last categorization
-	lastOrderID string                            // Track which order was cached
+	categorizer       Categorizer
+	lastResult        *categorizer.CategorizationResult // Cache last categorization
+	lastOrderID       string                            // Track which order was cached
+	includeOrderLinks bool
 }
 
 // NewSplitter creates a new splitter
 func NewSplitter(cat Categorizer) *Splitter {
 	return &Splitter{
-		categorizer: cat,
+		categorizer:       cat,
+		includeOrderLinks: true,
+	}
+}
+
+// SetIncludeOrderLinks configures whether generated Monarch transaction and
+// split notes append the provider's order URL or receipt reference footer.
+func (s *Splitter) SetIncludeOrderLinks(enabled bool) {
+	if s != nil {
+		s.includeOrderLinks = enabled
+	}
+}
+
+// IncludeOrderLinks reports whether order link/reference footers are enabled.
+func (s *Splitter) IncludeOrderLinks() bool {
+	if s == nil {
+		return true
+	}
+	return s.includeOrderLinks
+}
+
+func (s *Splitter) buildOptions() BuildOptions {
+	return BuildOptions{
+		IncludeOrderLinks: s.IncludeOrderLinks(),
 	}
 }
 
@@ -75,7 +105,18 @@ func (s *Splitter) SplitOrder(
 		return nil, err
 	}
 
-	return BuildSplitResult(order, transaction, items, result.Categorizations)
+	return s.BuildSplitResult(order, transaction, items, result.Categorizations)
+}
+
+// BuildSplitResult builds splits or single-category notes using this splitter's
+// formatting options.
+func (s *Splitter) BuildSplitResult(
+	order providers.Order,
+	transaction *monarch.Transaction,
+	items []categorizer.Item,
+	categorizations []categorizer.ItemCategorization,
+) (*SplitResult, error) {
+	return BuildSplitResultWithOptions(order, transaction, items, categorizations, s.buildOptions())
 }
 
 // BuildSplitResult is the pure half of SplitOrder: given per-item
@@ -89,6 +130,18 @@ func BuildSplitResult(
 	items []categorizer.Item,
 	categorizations []categorizer.ItemCategorization,
 ) (*SplitResult, error) {
+	return BuildSplitResultWithOptions(order, transaction, items, categorizations, BuildOptions{IncludeOrderLinks: true})
+}
+
+// BuildSplitResultWithOptions is like BuildSplitResult but accepts explicit
+// formatting options such as whether to append retailer order link footers.
+func BuildSplitResultWithOptions(
+	order providers.Order,
+	transaction *monarch.Transaction,
+	items []categorizer.Item,
+	categorizations []categorizer.ItemCategorization,
+	opts BuildOptions,
+) (*SplitResult, error) {
 	groupCount, hasUnassigned := classifyCategoryGroups(len(items), categorizations)
 
 	out := &SplitResult{
@@ -100,27 +153,28 @@ func BuildSplitResult(
 		// Nothing categorized (e.g. no items): preserve legacy behavior.
 		return out, nil
 	}
+	orderRef := resolveOrderFooter(order, opts)
 	if groupCount == 1 {
 		if hasUnassigned {
 			out.CategoryID = ""
 			out.CategoryName = ""
-			out.Notes = formatSingleCategoryNotes(order.GetItems(), "Unassigned")
+			out.Notes = appendOrderFooter(formatSingleCategoryNotes(order.GetItems(), "Unassigned"), orderRef)
 			return out, nil
 		}
 		out.CategoryID = categorizations[0].CategoryID
 		out.CategoryName = categorizations[0].CategoryName
-		out.Notes = formatSingleCategoryNotes(order.GetItems(), out.CategoryName)
+		out.Notes = appendOrderFooter(formatSingleCategoryNotes(order.GetItems(), out.CategoryName), orderRef)
 		return out, nil
 	}
 	if hasUnassigned {
 		// Mixed mapped + unassigned items: never emit a Monarch split with an empty CategoryID.
 		out.CategoryID = ""
 		out.CategoryName = ""
-		out.Notes = formatGroupedNotes(order.GetItems(), categorizations)
+		out.Notes = appendOrderFooter(formatGroupedNotes(order.GetItems(), categorizations), orderRef)
 		return out, nil
 	}
 
-	splits, err := buildMultiCategorySplits(order, transaction, categorizations)
+	splits, err := buildMultiCategorySplits(order, transaction, categorizations, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -145,6 +199,20 @@ func classifyCategoryGroups(itemCount int, categorizations []categorizer.ItemCat
 
 func sanitizeNoteItemName(name string) string {
 	return strings.TrimSpace(strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(name))
+}
+
+func resolveOrderFooter(order providers.Order, opts BuildOptions) string {
+	if !opts.IncludeOrderLinks || order == nil {
+		return ""
+	}
+	return sanitizeNoteItemName(providers.OrderReference(order))
+}
+
+func appendOrderFooter(notes, orderRef string) string {
+	if notes == "" || orderRef == "" {
+		return notes
+	}
+	return notes + "\n\n" + orderRef
 }
 
 func formatNoteItemLine(name string, quantity, price float64) string {
@@ -253,7 +321,7 @@ func (s *Splitter) CreateSplits(
 	}
 
 	// Multiple categories - create splits
-	return buildMultiCategorySplits(order, transaction, result.Categorizations)
+	return buildMultiCategorySplits(order, transaction, result.Categorizations, s.buildOptions())
 }
 
 // buildMultiCategorySplits creates splits for orders with multiple categories.
@@ -263,6 +331,7 @@ func buildMultiCategorySplits(
 	order providers.Order,
 	transaction *monarch.Transaction,
 	categorizations []categorizer.ItemCategorization,
+	opts BuildOptions,
 ) ([]*monarch.TransactionSplit, error) {
 	// Group items by category
 	type categoryGroup struct {
@@ -312,6 +381,7 @@ func buildMultiCategorySplits(
 	}
 
 	// Create splits for each category
+	orderRef := resolveOrderFooter(order, opts)
 	var splits []*monarch.TransactionSplit
 	for _, group := range groupOrder {
 		// Add proportional tax
@@ -341,7 +411,7 @@ func buildMultiCategorySplits(
 		}
 
 		// Create split with detailed notes (newline-delimited)
-		notes := formatCategoryGroupNotes(group.categoryName, itemDetails)
+		notes := appendOrderFooter(formatCategoryGroupNotes(group.categoryName, itemDetails), orderRef)
 
 		split := &monarch.TransactionSplit{
 			Amount:     categoryTotal,
@@ -413,12 +483,13 @@ func (s *Splitter) GetSingleCategoryInfo(
 	}
 
 	orderItems := order.GetItems()
+	orderRef := resolveOrderFooter(order, s.buildOptions())
 	groupCount, hasUnassigned := classifyCategoryGroups(len(orderItems), result.Categorizations)
 	if groupCount > 1 {
-		return "", formatGroupedNotes(orderItems, result.Categorizations), nil
+		return "", appendOrderFooter(formatGroupedNotes(orderItems, result.Categorizations), orderRef), nil
 	}
 	if hasUnassigned {
-		return "", formatSingleCategoryNotes(orderItems, "Unassigned"), nil
+		return "", appendOrderFooter(formatSingleCategoryNotes(orderItems, "Unassigned"), orderRef), nil
 	}
 
 	// Get the single category ID (all items should have same category)
@@ -426,7 +497,7 @@ func (s *Splitter) GetSingleCategoryInfo(
 	categoryName := result.Categorizations[0].CategoryName
 
 	// Build item details for notes with prices
-	notes = formatSingleCategoryNotes(orderItems, categoryName)
+	notes = appendOrderFooter(formatSingleCategoryNotes(orderItems, categoryName), orderRef)
 
 	return categoryID, notes, nil
 }

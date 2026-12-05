@@ -340,6 +340,15 @@ func TestNewClients_DefaultMemoryCache(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, c.Monarch)
 	assert.NotNil(t, c.Categorizer)
+	require.NotNil(t, c.IncludeOrderLinks)
+	assert.True(t, *c.IncludeOrderLinks)
+
+	disabled := false
+	cfg.Monarch.IncludeOrderLinks = &disabled
+	cDisabled, err := NewClients(cfg)
+	require.NoError(t, err)
+	require.NotNil(t, cDisabled.IncludeOrderLinks)
+	assert.False(t, *cDisabled.IncludeOrderLinks)
 }
 
 func TestSelectLLM_ReturnsWarningsWhenBothKeysSet(t *testing.T) {

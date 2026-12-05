@@ -127,6 +127,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			client:       p.client,
 			logger:       p.logger,
 			ctx:          ctx,
+			inStore:      isInStore,
 		})
 	}
 

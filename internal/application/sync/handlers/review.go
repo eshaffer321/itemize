@@ -178,6 +178,7 @@ func llmItemNames(cats []categorizer.ItemCategorization) []string {
 // without touching Monarch.
 func (r *reviewer) gate(
 	ctx context.Context,
+	splitterImpl CategorySplitter,
 	order providers.Order,
 	tx *monarch.Transaction,
 	res *splitter.SplitResult,
@@ -229,7 +230,7 @@ func (r *reviewer) gate(
 		outcome.EditedItems = edited
 		outcome.EvictItems = evict
 		if len(edited) > 0 {
-			final, err = splitter.BuildSplitResult(order, tx, res.Items, normalized)
+			final, err = buildSplitResult(splitterImpl, order, tx, res.Items, normalized)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("re-split after edit: %w", err)
 			}
@@ -337,7 +338,7 @@ func (r *reviewer) reviewBeforeConsolidation(
 	if err != nil {
 		return nil, nil, err
 	}
-	final, outcome, skip, err := r.gate(ctx, order, preview, res, catCategories, kind, true, len(matched), dryRun)
+	final, outcome, skip, err := r.gate(ctx, splitterImpl, order, preview, res, catCategories, kind, true, len(matched), dryRun)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -363,18 +364,19 @@ func (r *reviewer) splitForApply(
 	dryRun bool,
 ) (res *splitter.SplitResult, outcome *ReviewOutcome, skip *ProcessResult, err error) {
 	if approved := approvedFrom(ctx); approved != nil {
-		res, err = splitter.BuildSplitResult(order, tx, approved.items, approved.categorizations)
+		res, err = buildSplitResult(splitterImpl, order, tx, approved.items, approved.categorizations)
 		return res, approved.review, nil, err
 	}
 	res, err = splitOrderWithDetails(ctx, splitterImpl, order, tx, catCategories, monarchCategories)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return r.gateInPlace(ctx, order, tx, res, catCategories, kind, dryRun)
+	return r.gateInPlace(ctx, splitterImpl, order, tx, res, catCategories, kind, dryRun)
 }
 
 func (r *reviewer) gateInPlace(
 	ctx context.Context,
+	splitterImpl CategorySplitter,
 	order providers.Order,
 	tx *monarch.Transaction,
 	res *splitter.SplitResult,
@@ -382,7 +384,7 @@ func (r *reviewer) gateInPlace(
 	kind ReviewKind,
 	dryRun bool,
 ) (*splitter.SplitResult, *ReviewOutcome, *ProcessResult, error) {
-	return r.gate(ctx, order, tx, res, cats, kind, false, 1, dryRun)
+	return r.gate(ctx, splitterImpl, order, tx, res, cats, kind, false, 1, dryRun)
 }
 
 // IsUserSkip reports whether a result came from a user skip or quit.

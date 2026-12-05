@@ -438,7 +438,7 @@ func (h *AmazonHandler) ProcessOrder(
 		if err := consolidate(); err != nil {
 			return nil, err
 		}
-		splitRes, err = splitter.BuildSplitResult(allocatedOrder, consolidatedTxn, approved.items, approved.categorizations)
+		splitRes, err = buildSplitResult(h.splitter, allocatedOrder, consolidatedTxn, approved.items, approved.categorizations)
 		if err != nil {
 			return nil, err
 		}
@@ -584,6 +584,11 @@ func (b *bankChargeOrder) GetTotal() float64 {
 	return b.bankCharge
 }
 
+// GetOrderReference forwards the optional order reference from the wrapped order.
+func (b *bankChargeOrder) GetOrderReference() string {
+	return providers.OrderReference(b.Order)
+}
+
 // allocatedAmazonOrder wraps an Amazon order with allocated item prices
 type allocatedAmazonOrder struct {
 	providers.Order
@@ -609,6 +614,11 @@ func (a *allocatedAmazonOrder) GetItems() []providers.OrderItem {
 // exact item-level tax and must not add the aggregate tax a second time.
 func (a *allocatedAmazonOrder) GetTax() float64 {
 	return 0
+}
+
+// GetOrderReference forwards the optional order reference from the wrapped order.
+func (a *allocatedAmazonOrder) GetOrderReference() string {
+	return providers.OrderReference(a.Order)
 }
 
 // allocatedItem represents an item with its allocated cost

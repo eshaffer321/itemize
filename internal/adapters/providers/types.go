@@ -2,8 +2,28 @@ package providers
 
 import (
 	"context"
+	"strings"
 	"time"
 )
+
+// OrderReferenceProvider is an optional interface implemented by provider
+// orders that can format a clickable order URL or human-readable order/receipt
+// reference for inclusion in Monarch transaction notes.
+type OrderReferenceProvider interface {
+	GetOrderReference() string
+}
+
+// OrderReference returns the trimmed order URL or receipt reference exposed by
+// order, or "" when order is nil or does not implement OrderReferenceProvider.
+func OrderReference(order Order) string {
+	if order == nil {
+		return ""
+	}
+	if rp, ok := order.(OrderReferenceProvider); ok {
+		return strings.TrimSpace(rp.GetOrderReference())
+	}
+	return ""
+}
 
 // Order represents a generic order from any provider
 type Order interface {

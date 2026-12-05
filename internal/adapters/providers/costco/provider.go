@@ -515,6 +515,23 @@ func (o *CostcoOrder) GetItems() []providers.OrderItem { return o.items }
 func (o *CostcoOrder) GetProviderName() string         { return o.providerName }
 func (o *CostcoOrder) GetRawData() interface{}         { return o.rawData }
 
+// GetOrderReference returns a human-readable Costco receipt or order reference.
+func (o *CostcoOrder) GetOrderReference() string {
+	if o == nil {
+		return ""
+	}
+	id := strings.TrimSpace(o.id)
+	if id == "" {
+		return ""
+	}
+	if o.orderType == "receipt" {
+		return fmt.Sprintf("Receipt #%s", id)
+	}
+	return fmt.Sprintf("Order #%s", id)
+}
+
+var _ providers.OrderReferenceProvider = (*CostcoOrder)(nil)
+
 // CostcoOrderItem implements the OrderItem interface for Costco
 type CostcoOrderItem struct {
 	name        string

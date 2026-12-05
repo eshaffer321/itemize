@@ -249,3 +249,20 @@ func TestOrder_GetRawData(t *testing.T) {
 	rawData := order.GetRawData()
 	assert.Equal(t, walmartOrder, rawData)
 }
+
+func TestOrder_GetOrderReference(t *testing.T) {
+	online := &Order{walmartOrder: &walmartclient.Order{ID: "20001234567890", Type: "GLASS"}}
+	assert.Equal(t, "https://www.walmart.com/orders/20001234567890", online.GetOrderReference())
+
+	inStoreByType := &Order{walmartOrder: &walmartclient.Order{ID: "STORE-123", Type: "IN_STORE"}}
+	assert.Equal(t, "Receipt #STORE-123", inStoreByType.GetOrderReference())
+
+	inStoreByFlag := &Order{walmartOrder: &walmartclient.Order{ID: "STORE-456"}, inStore: true}
+	assert.Equal(t, "Receipt #STORE-456", inStoreByFlag.GetOrderReference())
+
+	emptyID := &Order{walmartOrder: &walmartclient.Order{ID: "  "}}
+	assert.Equal(t, "", emptyID.GetOrderReference())
+
+	var nilOrder *Order
+	assert.Equal(t, "", nilOrder.GetOrderReference())
+}

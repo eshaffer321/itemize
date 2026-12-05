@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -18,6 +20,7 @@ type Order struct {
 	client       walmartLedgerClient
 	logger       *slog.Logger
 	ctx          context.Context
+	inStore      bool
 
 	// ledgerCache stores the order ledger to avoid duplicate API calls.
 	// Note: Assumes single-threaded access per Order instance.
@@ -136,6 +139,24 @@ func (o *Order) GetProviderName() string {
 func (o *Order) GetRawData() interface{} {
 	return o.walmartOrder
 }
+
+// GetOrderReference returns a clickable Walmart order URL for online/delivery
+// orders or a receipt reference for in-store receipts.
+func (o *Order) GetOrderReference() string {
+	if o == nil || o.walmartOrder == nil {
+		return ""
+	}
+	id := strings.TrimSpace(o.walmartOrder.ID)
+	if id == "" {
+		return ""
+	}
+	if o.inStore || strings.EqualFold(strings.TrimSpace(o.walmartOrder.Type), "IN_STORE") {
+		return fmt.Sprintf("Receipt #%s", id)
+	}
+	return fmt.Sprintf("https://www.walmart.com/orders/%s", url.PathEscape(id))
+}
+
+var _ providers.OrderReferenceProvider = (*Order)(nil)
 
 // OrderItem wraps a Walmart order item and implements providers.OrderItem interface
 type OrderItem struct {

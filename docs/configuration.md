@@ -10,7 +10,7 @@
 
 `itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`):
 
-1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, and `MONARCH_REVIEW_LOW_CONFIDENCE` still override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` still override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
 3. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
 
@@ -73,6 +73,7 @@ monarch:
   sync_tag: "${MONARCH_SYNC_TAG}"       # optional tag applied to synced transactions (e.g. "itemized")
   sync_tag_color: "#4A90D9"             # hex color used if sync_tag is created in Monarch
   review_low_confidence: true           # set NeedsReview=true when any item falls below the backend/configured review threshold (default 0.75 chat, 0.46/0.70 openai-decisions)
+  include_order_links: true             # append clickable retailer order URL (or Receipt/Order reference) footer to Monarch notes (MONARCH_INCLUDE_ORDER_LINKS)
 
 openai:
   api_key: "${OPENAI_API_KEY}"
@@ -240,6 +241,7 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `MONARCH_SYNC_TAG` | Optional Monarch tag applied to synced transactions (overrides `config.yaml`) |
 | `MONARCH_SYNC_TAG_COLOR` | Hex color when creating `MONARCH_SYNC_TAG` (default `#4A90D9`; overrides `config.yaml`) |
 | `MONARCH_REVIEW_LOW_CONFIDENCE` | `true`/`false` to toggle `NeedsReview` on low-confidence or flagged items (default `true`; overrides `config.yaml`) |
+| `MONARCH_INCLUDE_ORDER_LINKS` | `true`/`false` to append retailer order URLs or receipt/order references to Monarch notes (default `true`; overrides `config.yaml`) |
 | `WALMART_LOOKBACK_DAYS`, `WALMART_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `COSTCO_LOOKBACK_DAYS`, `COSTCO_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `AMAZON_LOOKBACK_DAYS`, `AMAZON_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |

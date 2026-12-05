@@ -110,6 +110,22 @@ func (o *RefundOrder) GetFees() float64        { return 0 }
 func (o *RefundOrder) GetProviderName() string { return "Amazon" }
 func (o *RefundOrder) GetRawData() interface{} { return o.record }
 func (o *RefundOrder) Record() ReturnRecord    { return o.record }
+
+// GetOrderReference returns a clickable Amazon order details URL for the
+// underlying order associated with this return.
+func (o *RefundOrder) GetOrderReference() string {
+	if o == nil {
+		return ""
+	}
+	id := strings.TrimSpace(o.record.OrderID)
+	if id == "" {
+		return ""
+	}
+	return fmt.Sprintf("https://www.amazon.com/gp/css/order-details?orderID=%s", url.QueryEscape(id))
+}
+
+var _ providers.OrderReferenceProvider = (*RefundOrder)(nil)
+
 func (o *RefundOrder) GetItems() []providers.OrderItem {
 	items := make([]providers.OrderItem, 0, len(o.record.Items))
 	for _, item := range o.record.Items {

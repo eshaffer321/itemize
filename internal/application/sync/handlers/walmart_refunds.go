@@ -172,6 +172,10 @@ func (r *refundOrderView) GetItems() []providers.OrderItem {
 	return r.items
 }
 
+func (r *refundOrderView) GetOrderReference() string {
+	return providers.OrderReference(r.WalmartOrder)
+}
+
 func scaleRefundItems(items []providers.OrderItem, refundAmount float64) []providers.OrderItem {
 	if len(items) == 0 {
 		return []providers.OrderItem{refundOrderItem{name: "Walmart refund", price: math.Abs(refundAmount), quantity: 1}}

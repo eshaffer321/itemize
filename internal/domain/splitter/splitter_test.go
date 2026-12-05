@@ -980,3 +980,86 @@ func TestSplitter_CreateSplitsAndSingleInfo_UnassignedSafety(t *testing.T) {
 		assert.Contains(t, notes, "- Mystery $10.00")
 	})
 }
+
+func TestSplitter_SetIncludeOrderLinks_ControlsAllMethods(t *testing.T) {
+	tx := &monarch.Transaction{ID: "TXN-LINKS", Amount: -15.00}
+	cats := []categorizer.Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_pets", Name: "Pets"},
+	}
+	base := &mockOrder{
+		id:       "ORD-LINKS",
+		date:     time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		total:    15.00,
+		subtotal: 15.00,
+		items: []providers.OrderItem{
+			&mockOrderItem{name: "Milk", price: 5.00, quantity: 1},
+			&mockOrderItem{name: "Dog Food", price: 10.00, quantity: 1},
+		},
+	}
+	order := &orderWithRef{mockOrder: base, ref: "https://www.target.com/orders/912002749053897"}
+
+	t.Run("SplitOrder respects SetIncludeOrderLinks(false)", func(t *testing.T) {
+		capCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Dog Food", CategoryID: "cat_pets", CategoryName: "Pets"},
+				},
+			},
+		}
+		sp := NewSplitter(capCat)
+		assert.True(t, sp.IncludeOrderLinks())
+		sp.SetIncludeOrderLinks(false)
+		assert.False(t, sp.IncludeOrderLinks())
+
+		res, err := sp.SplitOrder(context.Background(), order, tx, cats, nil)
+		require.NoError(t, err)
+		require.Len(t, res.Splits, 2)
+		assert.NotContains(t, res.Splits[0].Notes, "target.com")
+		assert.NotContains(t, res.Splits[1].Notes, "target.com")
+	})
+
+	t.Run("CreateSplits and GetSingleCategoryInfo respect SetIncludeOrderLinks", func(t *testing.T) {
+		singleCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Dog Food", CategoryID: "cat_groc", CategoryName: "Groceries"},
+				},
+			},
+		}
+		sp := NewSplitter(singleCat)
+		splits, err := sp.CreateSplits(context.Background(), order, tx, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, splits)
+		_, notesOn, err := sp.GetSingleCategoryInfo(context.Background(), order, cats)
+		require.NoError(t, err)
+		assert.Contains(t, notesOn, "\n\nhttps://www.target.com/orders/912002749053897")
+
+		sp.SetIncludeOrderLinks(false)
+		_, notesOff, err := sp.GetSingleCategoryInfo(context.Background(), order, cats)
+		require.NoError(t, err)
+		assert.NotContains(t, notesOff, "target.com")
+
+		multiCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries"},
+					{ItemName: "Dog Food", CategoryID: "cat_pets", CategoryName: "Pets"},
+				},
+			},
+		}
+		spMulti := NewSplitter(multiCat)
+		splitsOn, err := spMulti.CreateSplits(context.Background(), order, tx, cats, nil)
+		require.NoError(t, err)
+		require.Len(t, splitsOn, 2)
+		assert.Contains(t, splitsOn[0].Notes, "\n\nhttps://www.target.com/orders/912002749053897")
+
+		spMulti.SetIncludeOrderLinks(false)
+		splitsOff, err := spMulti.CreateSplits(context.Background(), order, tx, cats, nil)
+		require.NoError(t, err)
+		require.Len(t, splitsOff, 2)
+		assert.NotContains(t, splitsOff[0].Notes, "target.com")
+	})
+}

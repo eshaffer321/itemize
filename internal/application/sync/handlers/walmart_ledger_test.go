@@ -190,3 +190,22 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	assert.True(t, res.Skipped)
 	assert.Contains(t, res.SkipReason, "no matching refund transaction found")
 }
+
+type walmartOrderWithRef struct {
+	walmartTestOrder
+	ref string
+}
+
+func (w *walmartOrderWithRef) GetOrderReference() string {
+	return w.ref
+}
+
+func TestWalmartOrderWrappers_ForwardOrderReference(t *testing.T) {
+	base := &walmartOrderWithRef{
+		walmartTestOrder: walmartTestOrder{id: "20001234567890"},
+		ref:              "https://www.walmart.com/orders/20001234567890",
+	}
+
+	assert.Equal(t, base.ref, (&ledgerAmountOrder{Order: base, ledgerAmount: 10}).GetOrderReference())
+	assert.Equal(t, base.ref, newRefundOrderView(base, 5.00, nil).GetOrderReference())
+}

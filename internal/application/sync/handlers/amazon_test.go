@@ -1452,3 +1452,167 @@ func TestAmazonHandler_UnassignedEmptyCategoryID_WritesNotesOnlyWithNeedsReview(
 	require.NotNil(t, mc.updatedParams.NeedsReview)
 	assert.True(t, *mc.updatedParams.NeedsReview)
 }
+
+type amazonOrderWithRef struct {
+	mockAmazonOrder
+	ref string
+}
+
+func (m *amazonOrderWithRef) GetOrderReference() string {
+	return m.ref
+}
+
+type configurableLinkSplitter struct {
+	real              *splitter.Splitter
+	includeOrderLinks bool
+}
+
+func (c *configurableLinkSplitter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
+	c.real.SetIncludeOrderLinks(c.includeOrderLinks)
+	return c.real.CreateSplits(ctx, order, transaction, catCategories, monarchCategories)
+}
+
+func (c *configurableLinkSplitter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
+	c.real.SetIncludeOrderLinks(c.includeOrderLinks)
+	return c.real.GetSingleCategoryInfo(ctx, order, categories)
+}
+
+func (c *configurableLinkSplitter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
+	c.real.SetIncludeOrderLinks(c.includeOrderLinks)
+	return c.real.SplitOrder(ctx, order, transaction, catCategories, monarchCategories)
+}
+
+func (c *configurableLinkSplitter) BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error) {
+	c.real.SetIncludeOrderLinks(c.includeOrderLinks)
+	return c.real.BuildSplitResult(order, transaction, items, categorizations)
+}
+
+func (c *configurableLinkSplitter) IncludeOrderLinks() bool {
+	return c.includeOrderLinks
+}
+
+func TestAmazonHandler_OrderReferenceForwardingAndToggle(t *testing.T) {
+	base := &amazonOrderWithRef{
+		mockAmazonOrder: mockAmazonOrder{id: "112-1234567-8901234"},
+		ref:             "https://www.amazon.com/gp/css/order-details?orderID=112-1234567-8901234",
+	}
+	assert.Equal(t, base.ref, (&bankChargeOrder{Order: base, bankCharge: 10}).GetOrderReference())
+	assert.Equal(t, base.ref, (&allocatedAmazonOrder{Order: base}).GetOrderReference())
+
+	t.Run("post-consolidation re-split respects IncludeOrderLinks=false", func(t *testing.T) {
+		orderDate := time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC)
+		order := &amazonOrderWithRef{
+			mockAmazonOrder: mockAmazonOrder{
+				id:          "112-CONSOL-LINK",
+				date:        orderDate,
+				total:       40.00,
+				subtotal:    40.00,
+				bankCharges: []float64{20.00, 20.00},
+				chargeDates: []time.Time{orderDate, orderDate},
+				items: []providers.OrderItem{
+					&mockItem{name: "Book", price: 40.00},
+				},
+			},
+			ref: "https://www.amazon.com/gp/css/order-details?orderID=112-CONSOL-LINK",
+		}
+		sp := &configurableLinkSplitter{
+			real: splitter.NewSplitter(&stubCatAmazon{cats: []categorizer.ItemCategorization{
+				{ItemName: "Book", CategoryID: "books", CategoryName: "Books", Confidence: 1.0, Source: categorizer.SourceCache},
+			}}),
+			includeOrderLinks: false,
+		}
+		mc := &mockMonarch{}
+		mcConsolidator := &mockConsolidator{
+			result: &ConsolidationResult{
+				ConsolidatedTransaction: &monarch.Transaction{ID: "txn-consol", Amount: -40.00, Date: toMonarchDate(orderDate)},
+			},
+		}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), mcConsolidator, sp, mc, nil)
+		handler.SetReviewer(func(ctx context.Context, req ReviewRequest) (ReviewDecision, error) {
+			return ReviewDecision{Action: ReviewApprove}, nil
+		}, ReviewPolicy{})
+
+		txns := []*monarch.Transaction{
+			{ID: "txn-1", Amount: -20.00, Date: toMonarchDate(orderDate)},
+			{ID: "txn-2", Amount: -20.00, Date: toMonarchDate(orderDate)},
+		}
+		res, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), []categorizer.Category{{ID: "books", Name: "Books"}}, nil, false)
+		require.NoError(t, err)
+		require.True(t, res.Processed)
+		assert.NotContains(t, res.MonarchNotes, "amazon.com")
+	})
+
+	t.Run("refund group notes honor IncludeOrderLinks toggle", func(t *testing.T) {
+		issuedAt := time.Date(2026, 11, 14, 0, 0, 0, 0, time.UTC)
+		r1 := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+			OrderID: "112-GRP-1", RMAID: "RMA-G1", HasRefundTotal: true, RefundAmount: 19.99,
+			RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{Name: "Item A", ASIN: "B01"}},
+		})
+		r2 := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+			OrderID: "112-GRP-2", RMAID: "RMA-G2", HasRefundTotal: true, RefundAmount: 19.99,
+			RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{Name: "Item B", ASIN: "B02"}},
+		})
+		rDup := amazonprovider.NewRefundOrder(amazonprovider.ReturnRecord{
+			OrderID: "112-GRP-1", RMAID: "RMA-G3", HasRefundTotal: true, RefundAmount: 19.99,
+			RefundIssuedAt: &issuedAt, Items: []amazonprovider.ReturnedItem{{Name: "Item C", ASIN: "B03"}},
+		})
+		sp := &configurableLinkSplitter{
+			real: splitter.NewSplitter(&stubCatAmazon{cats: []categorizer.ItemCategorization{
+				{ItemName: "Item", CategoryID: "clothing", CategoryName: "Clothing", Confidence: 1.0, Source: categorizer.SourceCache},
+			}}),
+			includeOrderLinks: true,
+		}
+		mc := &mockMonarch{}
+		handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), &mockConsolidator{}, sp, mc, nil)
+
+		makeTxns := func() []*monarch.Transaction {
+			return []*monarch.Transaction{
+				{ID: "grp-1", Amount: 19.99, Date: toMonarchDate(issuedAt), Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"}},
+				{ID: "grp-2", Amount: 19.99, Date: toMonarchDate(issuedAt), Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"}},
+				{ID: "grp-3", Amount: 19.99, Date: toMonarchDate(issuedAt), Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"}},
+			}
+		}
+
+		resOn, skipReason, err := handler.ProcessRefundGroup(context.Background(), []*amazonprovider.RefundOrder{r1, r2, rDup}, makeTxns(), make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		assert.Empty(t, skipReason)
+		require.Len(t, resOn, 3)
+		assert.Contains(t, resOn[0].MonarchNotes, "\n\nhttps://www.amazon.com/gp/css/order-details?orderID=112-GRP-1\nhttps://www.amazon.com/gp/css/order-details?orderID=112-GRP-2")
+		assert.Equal(t, 1, countSubstring(resOn[0].MonarchNotes, "112-GRP-1"))
+
+		sp.includeOrderLinks = false
+		resOff, skipReason, err := handler.ProcessRefundGroup(context.Background(), []*amazonprovider.RefundOrder{r1, r2, rDup}, makeTxns(), make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		assert.Empty(t, skipReason)
+		require.Len(t, resOff, 3)
+		assert.NotContains(t, resOff[0].MonarchNotes, "amazon.com")
+	})
+}
+
+type stubCatAmazon struct {
+	cats []categorizer.ItemCategorization
+}
+
+func (s *stubCatAmazon) CategorizeItems(_ context.Context, items []categorizer.Item, _ []categorizer.Category) (*categorizer.CategorizationResult, error) {
+	out := make([]categorizer.ItemCategorization, len(items))
+	for i, it := range items {
+		if i < len(s.cats) {
+			out[i] = s.cats[i]
+			out[i].ItemName = it.Name
+		} else if len(s.cats) > 0 {
+			out[i] = s.cats[0]
+			out[i].ItemName = it.Name
+		}
+	}
+	return &categorizer.CategorizationResult{Categorizations: out}, nil
+}
+
+func countSubstring(haystack, needle string) int {
+	count := 0
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			count++
+		}
+	}
+	return count
+}

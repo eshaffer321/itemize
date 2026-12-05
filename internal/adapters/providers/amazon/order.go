@@ -2,8 +2,11 @@ package amazon
 
 import (
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -84,6 +87,18 @@ func (o *Order) GetProviderName() string {
 // GetRawData returns the underlying parsed order
 func (o *Order) GetRawData() interface{} {
 	return o.parsedOrder
+}
+
+// GetOrderReference returns a clickable Amazon order details URL for this order.
+func (o *Order) GetOrderReference() string {
+	if o == nil || o.parsedOrder == nil {
+		return ""
+	}
+	id := strings.TrimSpace(o.parsedOrder.ID)
+	if id == "" {
+		return ""
+	}
+	return fmt.Sprintf("https://www.amazon.com/gp/css/order-details?orderID=%s", url.QueryEscape(id))
 }
 
 // GetFinalCharges returns the actual bank charges for this order
@@ -317,6 +332,7 @@ func (i *OrderItem) GetCategory() string {
 
 // Ensure interfaces are implemented at compile time
 var (
-	_ providers.Order     = (*Order)(nil)
-	_ providers.OrderItem = (*OrderItem)(nil)
+	_ providers.Order                  = (*Order)(nil)
+	_ providers.OrderReferenceProvider = (*Order)(nil)
+	_ providers.OrderItem              = (*OrderItem)(nil)
 )

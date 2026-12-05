@@ -65,6 +65,7 @@ monarch:
   sync_tag: "${MONARCH_SYNC_TAG}"       # Optional tag applied to synced transactions (e.g. "itemized")
   sync_tag_color: "#4A90D9"             # Hex color when creating sync_tag (or MONARCH_SYNC_TAG_COLOR)
   review_low_confidence: true           # Flag low-confidence LLM items as NeedsReview=true (MONARCH_REVIEW_LOW_CONFIDENCE)
+  include_order_links: true             # Append clickable retailer order URLs/receipt references to Monarch notes (MONARCH_INCLUDE_ORDER_LINKS)
 
 # OpenAI (or OpenAI-compatible) configuration — set base_url for Ollama, LM Studio, llama.cpp, or OpenRouter
 openai:

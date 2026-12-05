@@ -25,6 +25,39 @@ type RichCategorySplitter interface {
 	) (*splitter.SplitResult, error)
 }
 
+type splitResultBuilder interface {
+	BuildSplitResult(
+		order providers.Order,
+		transaction *monarch.Transaction,
+		items []categorizer.Item,
+		categorizations []categorizer.ItemCategorization,
+	) (*splitter.SplitResult, error)
+}
+
+type orderLinkSetting interface {
+	IncludeOrderLinks() bool
+}
+
+func buildSplitResult(
+	catSplitter CategorySplitter,
+	order providers.Order,
+	transaction *monarch.Transaction,
+	items []categorizer.Item,
+	categorizations []categorizer.ItemCategorization,
+) (*splitter.SplitResult, error) {
+	if builder, ok := catSplitter.(splitResultBuilder); ok {
+		return builder.BuildSplitResult(order, transaction, items, categorizations)
+	}
+	return splitter.BuildSplitResult(order, transaction, items, categorizations)
+}
+
+func includeOrderLinksEnabled(catSplitter CategorySplitter) bool {
+	if setting, ok := catSplitter.(orderLinkSetting); ok {
+		return setting.IncludeOrderLinks()
+	}
+	return true
+}
+
 func splitOrderWithDetails(
 	ctx context.Context,
 	catSplitter CategorySplitter,
