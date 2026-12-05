@@ -195,10 +195,12 @@ func CaptureCommand(command string, meta CommandMeta) {
 
 // ClassifyErrorKind categorizes an error into a low-cardinality error_kind tag.
 func ClassifyErrorKind(err error) string {
-	return classifyErrorKindForProvider(err, "")
+	return ClassifyErrorKindForProvider(err, "")
 }
 
-func classifyErrorKindForProvider(err error, provider string) string {
+// ClassifyErrorKindForProvider categorizes an error into a low-cardinality
+// error_kind string, scoping provider_auth detection to retail providers.
+func ClassifyErrorKindForProvider(err error, provider string) string {
 	if err == nil {
 		return ""
 	}
@@ -255,7 +257,7 @@ func CaptureError(err error, provider, stage string) {
 	sentry.WithScope(func(scope *sentry.Scope) {
 		scope.SetTag("provider", provider)
 		scope.SetTag("stage", stage)
-		scope.SetTag("error_kind", classifyErrorKindForProvider(err, provider))
+		scope.SetTag("error_kind", ClassifyErrorKindForProvider(err, provider))
 		scope.SetTag("telemetry_kind", "error")
 		sentry.CaptureException(err)
 	})

@@ -3,12 +3,16 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -159,4 +163,161 @@ func TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates(t *
 	assert.False(t, costcoSawAmazonTx, "different providers keep independent usedTransactionIDs maps")
 	assert.Equal(t, 4, res.TotalProcessed)
 	assert.Contains(t, buf.String(), "Combined Sync Summary (DRY-RUN)")
+}
+
+func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
+	now := time.Now().UTC()
+
+	t.Run("clean success suppresses human output and emits valid JSON", func(t *testing.T) {
+		var buf bytes.Buffer
+		flags, err := ParseMultiSyncFlags([]string{"-dry-run", "-json"}, nil)
+		require.NoError(t, err)
+		assert.True(t, flags.JSON)
+
+		res, err := RunMultiSyncWithDeps(
+			context.Background(),
+			&config.Config{},
+			flags,
+			nil,
+			MultiSyncDeps{
+				Discover: func(_ *config.Config) (targets.Discovery, error) {
+					return targets.Discovery{HasCostco: true}, nil
+				},
+				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
+					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
+				},
+				RunTarget: func(_ context.Context, _ targets.Target, _ map[string]bool) (*sync.Result, error) {
+					return &sync.Result{
+						RunID:          7,
+						ProcessedCount: 1,
+						FetchSummary:   sync.FetchSummary{OrdersFetched: 1, Owner: "Erick"},
+						Sources:        sync.SourceCounts{Rules: 1},
+						OrderReports: []sync.OrderReport{
+							{
+								OrderID:       "C-100",
+								OrderDate:     now,
+								OrderTotal:    42.50,
+								Outcome:       sync.OutcomeProcessed,
+								TransactionID: "tx-100",
+								Splits: []sync.SplitReport{
+									{CategoryID: "cat-1", CategoryName: "Groceries", Amount: -42.50},
+								},
+							},
+						},
+					}, nil
+				},
+			},
+			&buf,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+
+		var payload MultiSyncJSONOutput
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &payload), "stdout must be strictly valid JSON: %s", buf.String())
+		assert.True(t, payload.OK)
+		assert.Equal(t, "sync", payload.Command)
+		assert.True(t, payload.DryRun)
+		require.NotNil(t, payload.Preflight)
+		assert.Equal(t, 20, payload.Preflight.EligibleCategories)
+		assert.Equal(t, 1, payload.Summary.TargetsRun)
+		assert.Equal(t, 0, payload.Summary.TargetsFailed)
+		assert.Equal(t, 1, payload.Summary.Processed)
+		require.Len(t, payload.Targets, 1)
+		assert.Equal(t, "Erick", payload.Targets[0].Owner)
+		assert.Equal(t, int64(7), payload.Targets[0].RunID)
+		assert.Empty(t, payload.ActionRequired.AuthErrors)
+		assert.Empty(t, payload.ActionRequired.ReviewItems)
+		assert.Empty(t, payload.ActionRequired.Unmatched)
+		assert.Empty(t, payload.ActionRequired.StaleUnmatched)
+	})
+
+	t.Run("partial target auth failure, low-confidence items, unmatched, and stale unmatched", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:     "COSTCO-STALE-1",
+			Provider:    "costco",
+			OrderDate:   now.AddDate(0, 0, -25),
+			OrderTotal:  99.00,
+			Reason:      "no matching transaction found",
+			FirstSeenAt: now.AddDate(0, 0, -24),
+			LastSeenAt:  now.AddDate(0, 0, -2),
+		}))
+
+		var buf bytes.Buffer
+		flags := MultiSyncFlags{DryRun: true, JSON: true}
+		res, err := RunMultiSyncWithDeps(
+			context.Background(),
+			&config.Config{},
+			flags,
+			repo,
+			MultiSyncDeps{
+				Discover: func(_ *config.Config) (targets.Discovery, error) {
+					return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+				},
+				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
+					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
+				},
+				RunTarget: func(_ context.Context, target targets.Target, _ map[string]bool) (*sync.Result, error) {
+					if target.Provider == "walmart" {
+						return nil, errors.New("walmart session cookie expired")
+					}
+					return &sync.Result{
+						RunID:           8,
+						ProcessedCount:  1,
+						SkippedCount:    1,
+						UnmatchedCount:  1,
+						ReviewThreshold: 0.75,
+						FetchSummary:    sync.FetchSummary{OrdersFetched: 2},
+						Sources:         sync.SourceCounts{LLM: 1, LowConfidence: 1},
+						OrderReports: []sync.OrderReport{
+							{
+								OrderID:       "C-200",
+								OrderDate:     now.AddDate(0, 0, -1),
+								OrderTotal:    19.99,
+								Outcome:       sync.OutcomeProcessed,
+								TransactionID: "tx-200",
+								Splits: []sync.SplitReport{
+									{
+										CategoryID:   "cat-home",
+										CategoryName: "Household",
+										Amount:       -19.99,
+										Items: []sync.ItemReport{
+											{Name: "Unknown Item", Price: 19.99, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.40},
+										},
+									},
+								},
+							},
+							{
+								OrderID:    "C-201",
+								OrderDate:  now.AddDate(0, 0, -7),
+								OrderTotal: 15.00,
+								Outcome:    sync.OutcomeUnmatched,
+								Reason:     "no matching transaction found (7d old)",
+							},
+						},
+					}, nil
+				},
+			},
+			&buf,
+		)
+		require.NoError(t, err)
+		assert.Equal(t, ExitCodeAuth, exitCodeForMultiSync(res))
+
+		var payload MultiSyncJSONOutput
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &payload), "stdout must be strictly valid JSON: %s", buf.String())
+		assert.False(t, payload.OK)
+		assert.Equal(t, 2, payload.Summary.TargetsRun)
+		assert.Equal(t, 1, payload.Summary.TargetsFailed)
+		assert.Equal(t, 1, payload.Summary.Unmatched)
+		require.Len(t, payload.ActionRequired.AuthErrors, 1)
+		assert.Equal(t, "provider_auth", payload.ActionRequired.AuthErrors[0].Kind)
+		assert.Equal(t, "walmart", payload.ActionRequired.AuthErrors[0].Provider)
+		require.Len(t, payload.ActionRequired.ReviewItems, 1)
+		assert.Equal(t, "Unknown Item", payload.ActionRequired.ReviewItems[0].ItemName)
+		require.Len(t, payload.ActionRequired.Unmatched, 1)
+		assert.Equal(t, "C-201", payload.ActionRequired.Unmatched[0].OrderID)
+		require.Len(t, payload.ActionRequired.StaleUnmatched, 1)
+		assert.Equal(t, "COSTCO-STALE-1", payload.ActionRequired.StaleUnmatched[0].OrderID)
+		assert.True(t, payload.ActionRequired.StaleUnmatched[0].OutsideLookback)
+	})
 }

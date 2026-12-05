@@ -30,6 +30,9 @@ func ValidateReviewFlags(flags SyncFlags, isTTY bool) error {
 	if !flags.Interactive && !flags.ReviewLow {
 		return nil
 	}
+	if flags.JSON {
+		return errors.New("-json cannot be combined with -interactive or -review-low")
+	}
 	if !isTTY {
 		return errors.New("-interactive/-review-low need an interactive terminal on stdin; run from a terminal (stdin is not a TTY)")
 	}

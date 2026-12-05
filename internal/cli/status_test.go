@@ -546,3 +546,30 @@ func TestStatusAndHistory_PropagateWriteErrors(t *testing.T) {
 	err = RunStatusCommand(store, StatusFlags{OrderID: "ORD-ERR-1"}, w)
 	require.ErrorIs(t, err, writeErr)
 }
+
+func TestRouter_StatusAndHistory_JSONError(t *testing.T) {
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: filepath.Join(t.TempDir(), "status-err.db")},
+	}
+
+	router := NewRouter(RouterDeps{
+		LoadConfig: func() *config.Config { return cfg },
+		NewLogger: func(_ *config.Config, _ bool) (*slog.Logger, func()) {
+			return slog.New(slog.NewTextHandler(io.Discard, nil)), func() {}
+		},
+	})
+
+	for _, cmd := range []string{"status", "history"} {
+		var stdout, stderr bytes.Buffer
+		code := router.Run(context.Background(), []string{cmd, "MISSING-ORD", "-json"}, nil, &stdout, &stderr)
+		assert.Equal(t, ExitCodeError, code)
+		assert.Empty(t, stderr.String())
+
+		var payload CommandErrorJSONOutput
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &payload))
+		assert.False(t, payload.OK)
+		assert.Equal(t, cmd, payload.Command)
+		require.NotNil(t, payload.Error)
+		assert.Contains(t, payload.Error.Message, "MISSING-ORD")
+	}
+}

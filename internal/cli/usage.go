@@ -40,9 +40,9 @@ Commands:
   cache clear Clear all cached item mappings
   cache suggest-rules [-min-hits N] [-limit N]
               Suggest deterministic config.yaml rules from user/learned cache entries
-  unmatched [list|dismiss|clear]
+  unmatched [list|dismiss|clear] [-json]
               Inspect, retry, or dismiss unmatched orders awaiting Monarch charges
-  learn [-days N] [-dry-run] [-provider P] [-yes] [-include-multi-item]
+  learn [-days N] [-dry-run] [-provider P] [-yes] [-include-multi-item] [-json]
               Learn categories you corrected in Monarch into the cache
   undo <order-id> [-dry-run] [-yes]
               Revert Monarch changes for an order and reset local dedup state
@@ -80,6 +80,7 @@ Sync Flags:
   -no-cache        Bypass persistent item categorization cache for this run
   -interactive     Review each categorization before it is written (approve/edit/skip/quit)
   -review-low      Only review orders with a low-confidence LLM item (implies -interactive)
+  -json            Emit structured JSON output on stdout
   -verbose         Verbose output
   -providers list  Filter targets on 'itemize sync' (e.g. costco,amazon:wife)
   -exclude list    Skip targets on 'itemize sync' (e.g. walmart)
@@ -118,5 +119,11 @@ Provider-Specific Environment Variables:
   TARGET_ACCOUNT_NAME        Target session account name (optional, default 'default')
   ITEMIZE_TARGET_DIR         Where Target sessions are saved (default ~/.itemize/target)
   ITEMIZE_TARGET_DUMP_DIR    Save every Target API response here (for debugging)
+
+Exit Codes:
+  0   Clean success
+  1   General, config, storage, partial target/order failure, or failed doctor check
+  2   Invalid CLI flag or usage error
+  3   Authentication failure (expired MONARCH_COOKIE or retailer session) on sync/learn/undo/owners
 `)
 }

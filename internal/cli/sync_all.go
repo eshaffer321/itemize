@@ -32,6 +32,7 @@ type MultiSyncFlags struct {
 	ReviewLow    bool
 	Verbose      bool
 	FailFast     bool
+	JSON         bool
 }
 
 // ParseMultiSyncFlags parses CLI arguments for `itemize sync`.
@@ -58,6 +59,7 @@ func ParseMultiSyncFlags(args []string, errOut io.Writer) (MultiSyncFlags, error
 	fs.BoolVar(&flags.ReviewLow, "review-low", false, "Like -interactive, but only prompt for orders with a low-confidence LLM item")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Enable debug diagnostics on stderr")
 	fs.BoolVar(&flags.FailFast, "fail-fast", false, "Stop on first target error instead of continuing remaining targets")
+	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
 	fs.StringVar(&orderID, "order-id", "", "Not supported on itemize sync; use single-provider command")
 
 	fs.Usage = func() {
@@ -78,6 +80,7 @@ Flags:
   -interactive        Review each categorization before writing (approve/edit/skip/quit)
   -review-low         Only review orders with a low-confidence LLM item
   -fail-fast          Stop on first target failure (default: continue remaining targets)
+  -json               Emit structured JSON output on stdout
   -verbose            Show debug diagnostics on stderr
 
 Examples:
@@ -161,18 +164,20 @@ func RunMultiSyncCommand(
 
 			configuredOwner := cfg.ResolveOwner(target.Provider, target.Account)
 
-			FprintStartupBannerWithOwner(
-				out,
-				provider.DisplayName(),
-				flags.DryRun,
-				target.LookbackDays,
-				target.MaxOrders,
-				flags.Force,
-				flags.NoCache,
-				target.DisplayAccount(),
-				"",
-				configuredOwner,
-			)
+			if !flags.JSON {
+				FprintStartupBannerWithOwner(
+					out,
+					provider.DisplayName(),
+					flags.DryRun,
+					target.LookbackDays,
+					target.MaxOrders,
+					flags.Force,
+					flags.NoCache,
+					target.DisplayAccount(),
+					"",
+					configuredOwner,
+				)
+			}
 
 			opts := sync.Options{
 				DryRun:                   flags.DryRun,
@@ -183,21 +188,23 @@ func RunMultiSyncCommand(
 				Owner:                    configuredOwner,
 				Account:                  target.DisplayAccount(),
 				SharedUsedTransactionIDs: sharedUsedTxIDs,
-				FetchCallback: func(summary sync.FetchSummary) {
-					FprintFetchSummary(out, summary)
-				},
-				OrderCallback: func(report sync.OrderReport) {
-					RenderOrderReport(out, report, flags.DryRun, flags.Verbose)
-				},
 			}
-			ConfigureReviewFromConfig(&opts, SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun}, cfg.Categorizer.Rules, os.Stdin, out, syncLogger)
+			if !flags.JSON {
+				opts.FetchCallback = func(summary sync.FetchSummary) {
+					FprintFetchSummary(out, summary)
+				}
+				opts.OrderCallback = func(report sync.OrderReport) {
+					RenderOrderReport(out, report, flags.DryRun, flags.Verbose)
+				}
+				ConfigureReviewFromConfig(&opts, SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun}, cfg.Categorizer.Rules, os.Stdin, out, syncLogger)
+			}
 
 			orchestrator := sync.NewOrchestrator(provider, serviceClients, store, syncLogger)
 			res, err := orchestrator.Run(tctx, opts)
 			if err != nil {
 				return res, err
 			}
-			if res != nil && len(res.NonOrderErrors) > 0 {
+			if !flags.JSON && res != nil && len(res.NonOrderErrors) > 0 {
 				st := newOutputStyler(out)
 				for _, nonOrderErr := range res.NonOrderErrors {
 					_, _ = fmt.Fprintf(out, "  %s\n", st.wrap(ansiRed, fmt.Sprintf("error: %v", nonOrderErr)))
@@ -240,7 +247,10 @@ func RunMultiSyncWithDeps(
 		return nil, fmt.Errorf("no runnable sync targets found (configure a provider or check -providers/-exclude; run 'itemize doctor' for details)")
 	}
 
-	FprintMultiSyncHeader(out, flags.DryRun, runnable)
+	started := time.Now()
+	if !flags.JSON {
+		FprintMultiSyncHeader(out, flags.DryRun, runnable)
+	}
 
 	// Share used Monarch transaction IDs across multiple accounts of the same
 	// provider so two accounts cannot match the same Monarch transaction in one run
@@ -255,27 +265,43 @@ func RunMultiSyncWithDeps(
 		return deps.RunTarget(tctx, target, shared)
 	}
 
-	multiRes, err := sync.RunMulti(ctx, runnable, skipped, deps.Preflight, runTargetFn, sync.MultiRunOptions{
+	var cookieFile string
+	if cfg != nil {
+		cookieFile = cfg.Providers.Amazon.CookieFile
+	}
+	multiOpts := sync.MultiRunOptions{
 		DryRun:     flags.DryRun,
 		Force:      flags.Force,
 		Verbose:    flags.Verbose,
 		FailFast:   flags.FailFast,
-		CookieFile: cfg.Providers.Amazon.CookieFile,
-		OnPreflight: func(pf sync.PreflightSummary) {
+		CookieFile: cookieFile,
+	}
+	if !flags.JSON {
+		multiOpts.OnPreflight = func(pf sync.PreflightSummary) {
 			FprintMultiPreflight(out, pf)
-		},
-		OnTargetStart: func(_, _ int, target targets.Target) {
+		}
+		multiOpts.OnTargetStart = func(_, _ int, target targets.Target) {
 			FprintTargetSectionDivider(out, target.DisplayName)
-		},
-		OnTargetDone: func(_, _ int, tr sync.TargetRunResult) {
+		}
+		multiOpts.OnTargetDone = func(_, _ int, tr sync.TargetRunResult) {
 			if tr.Err != nil {
 				st := newOutputStyler(out)
 				_, _ = fmt.Fprintf(out, "%s\n", st.wrap(ansiRed, fmt.Sprintf("✗ %s failed: %s", tr.Target.DisplayName, cleanProviderError(tr.Target.Provider, tr.Err))))
 			}
-		},
-	})
+		}
+	}
+
+	multiRes, err := sync.RunMulti(ctx, runnable, skipped, deps.Preflight, runTargetFn, multiOpts)
 	if err != nil {
 		return nil, err
+	}
+
+	if flags.JSON {
+		payload := buildMultiSyncJSONOutput(cfg, flags, multiRes, store, time.Now(), time.Since(started))
+		if err := writeJSON(out, payload); err != nil {
+			return multiRes, err
+		}
+		return multiRes, nil
 	}
 
 	FprintCombinedSyncSummary(out, multiRes, store, flags.DryRun)

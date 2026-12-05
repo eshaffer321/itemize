@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"testing"
@@ -538,4 +539,18 @@ func TestOrchestrator_fetchOrders_LogsProviderFetch(t *testing.T) {
 	assert.Equal(t, "orders", logs[0].FetchType)
 	assert.Equal(t, 1, logs[0].OrderCount)
 	assert.Contains(t, logs[0].ResponseJSON, "receipt-1")
+}
+
+func TestOrchestrator_Run_SetsResultRunID(t *testing.T) {
+	mockProvider := new(MockProvider)
+	mockProvider.On("DisplayName").Return("Costco")
+	mockProvider.On("FetchOrders", mock.Anything, mock.Anything).Return([]providers.Order{}, nil)
+
+	store := storage.NewMockRepository()
+	orchestrator := NewOrchestrator(mockProvider, nil, store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+
+	res, err := orchestrator.Run(context.Background(), Options{LookbackDays: 7, DryRun: true})
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	assert.Greater(t, res.RunID, int64(0))
 }

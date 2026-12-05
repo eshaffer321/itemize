@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"strings"
 	"testing"
@@ -139,4 +140,96 @@ func TestRouter_DispatchesUnmatchedCommand(t *testing.T) {
 	assert.Equal(t, []string{"-stale"}, capturedArgs)
 	assert.Equal(t, "unmatched ok\n", stdout.String())
 	assert.Empty(t, stderr.String())
+}
+
+func TestRunUnmatchedCommand_JSON(t *testing.T) {
+	repo := storage.NewMockRepository()
+	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+
+	// Empty list still emits valid JSON.
+	var out bytes.Buffer
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"-json"}, &out, now))
+	var emptyPayload UnmatchedListJSONOutput
+	require.NoError(t, json.Unmarshal(out.Bytes(), &emptyPayload))
+	assert.True(t, emptyPayload.OK)
+	assert.Equal(t, "list", emptyPayload.Action)
+	assert.Empty(t, emptyPayload.Orders)
+	assert.Empty(t, emptyPayload.SuggestedRetryCommands)
+
+	require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:              "WMT-200",
+		Provider:             "walmart",
+		OrderDate:            now.AddDate(0, 0, -20),
+		OrderTotal:           84.19,
+		ItemsSummary:         "Milk, Bread",
+		Reason:               "no matching transaction found",
+		MatchDiagnosticsJSON: `{"order_id":"WMT-200","expected_amount":84.19,"candidate_count":1}`,
+		FirstSeenAt:          now.AddDate(0, 0, -18),
+		LastSeenAt:           now.AddDate(0, 0, -6),
+	}))
+	require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:     "TGT-FRESH-2",
+		Provider:    "target",
+		Account:     "default",
+		OrderDate:   now.AddDate(0, 0, -2),
+		OrderTotal:  19.99,
+		Reason:      "payment pending",
+		FirstSeenAt: now,
+		LastSeenAt:  now,
+	}))
+
+	// list -json
+	out.Reset()
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"list", "-json"}, &out, now))
+	var listPayload UnmatchedListJSONOutput
+	require.NoError(t, json.Unmarshal(out.Bytes(), &listPayload))
+	assert.True(t, listPayload.OK)
+	assert.Equal(t, 2, listPayload.Summary.Total)
+	assert.Equal(t, 2, listPayload.Summary.Open)
+	assert.Equal(t, 1, listPayload.Summary.Stale)
+	assert.Equal(t, 1, listPayload.Summary.Pending)
+	require.Len(t, listPayload.Orders, 2)
+	require.Len(t, listPayload.SuggestedRetryCommands, 1)
+
+	var foundWMT bool
+	for _, o := range listPayload.Orders {
+		if o.OrderID == "WMT-200" {
+			foundWMT = true
+			assert.True(t, o.Stale)
+			assert.Equal(t, "stale", o.Status)
+			assert.NotEmpty(t, o.Diagnostics)
+			assert.Contains(t, o.RetryCommand, "itemize walmart -days")
+		}
+	}
+	assert.True(t, foundWMT)
+
+	// list -stale -json
+	out.Reset()
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"list", "-stale", "-json"}, &out, now))
+	var stalePayload UnmatchedListJSONOutput
+	require.NoError(t, json.Unmarshal(out.Bytes(), &stalePayload))
+	assert.True(t, stalePayload.StaleOnly)
+	require.Len(t, stalePayload.Orders, 1)
+	assert.Equal(t, "WMT-200", stalePayload.Orders[0].OrderID)
+
+	// dismiss -json (flag after positional arg)
+	out.Reset()
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"dismiss", "WMT-200", "-reason", "gift card", "-json"}, &out, now))
+	var dismissPayload UnmatchedDismissJSONOutput
+	require.NoError(t, json.Unmarshal(out.Bytes(), &dismissPayload))
+	assert.True(t, dismissPayload.OK)
+	assert.Equal(t, "dismiss", dismissPayload.Action)
+	assert.Equal(t, "WMT-200", dismissPayload.OrderID)
+	assert.Equal(t, "gift card", dismissPayload.Reason)
+	assert.True(t, dismissPayload.Dismissed)
+
+	// clear -json
+	out.Reset()
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"clear", "-older-than", "1d", "-json"}, &out, now))
+	var clearPayload UnmatchedClearJSONOutput
+	require.NoError(t, json.Unmarshal(out.Bytes(), &clearPayload))
+	assert.True(t, clearPayload.OK)
+	assert.Equal(t, "clear", clearPayload.Action)
+	assert.Equal(t, 1, clearPayload.OlderThanDays)
+	assert.Equal(t, int64(1), clearPayload.DismissedCount)
 }

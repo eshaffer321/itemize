@@ -539,29 +539,29 @@ type StaleTargetScope struct {
 	LookbackDays int
 }
 
-// FprintStaleUnmatchedSummary queries open stale (>5d) unmatched orders matching
-// scopes and prints a callout highlighting out-of-lookback orders and retry commands.
-func FprintStaleUnmatchedSummary(
-	w io.Writer,
+type staleUnmatchedItem struct {
+	entry           storage.UnmatchedOrder
+	lookbackDays    int
+	outsideLookback bool
+	ageDays         int
+	detail          string
+	retryCommand    string
+}
+
+func collectStaleUnmatched(
 	repo storage.UnmatchedOrderRepository,
 	scopes []StaleTargetScope,
 	now time.Time,
-) {
+) []staleUnmatchedItem {
 	if repo == nil || len(scopes) == 0 {
-		return
+		return nil
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
 
 	staleCutoff := sync.StaleCutoff(now)
-	type scopedEntry struct {
-		entry           storage.UnmatchedOrder
-		lookbackDays    int
-		outsideLookback bool
-		ageDays         int
-	}
-	var matched []scopedEntry
+	var matched []staleUnmatchedItem
 	seen := make(map[string]bool)
 
 	for _, sc := range scopes {
@@ -590,15 +590,33 @@ func FprintStaleUnmatchedSummary(
 				lookbackStart := now.UTC().AddDate(0, 0, -sc.LookbackDays)
 				outside = r.OrderDate.UTC().Before(lookbackStart)
 			}
-			matched = append(matched, scopedEntry{
+			detail := r.Reason
+			if diagHint := handlers.SummarizeMatchDiagnostics(r.MatchDiagnosticsJSON); diagHint != "" {
+				detail = diagHint
+			}
+			matched = append(matched, staleUnmatchedItem{
 				entry:           r,
 				lookbackDays:    sc.LookbackDays,
 				outsideLookback: outside,
 				ageDays:         age,
+				detail:          detail,
+				retryCommand:    sync.FormatRetryCommand(r.Provider, r.Account, sync.RetryDaysForAge(age)),
 			})
 		}
 	}
 
+	return matched
+}
+
+// FprintStaleUnmatchedSummary queries open stale (>5d) unmatched orders matching
+// scopes and prints a callout highlighting out-of-lookback orders and retry commands.
+func FprintStaleUnmatchedSummary(
+	w io.Writer,
+	repo storage.UnmatchedOrderRepository,
+	scopes []StaleTargetScope,
+	now time.Time,
+) {
+	matched := collectStaleUnmatched(repo, scopes, now)
 	if len(matched) == 0 {
 		return
 	}
@@ -648,10 +666,6 @@ func FprintStaleUnmatchedSummary(
 		if !e.OrderDate.IsZero() {
 			dateStr = e.OrderDate.UTC().Format("2006-01-02")
 		}
-		detail := e.Reason
-		if diagHint := handlers.SummarizeMatchDiagnostics(e.MatchDiagnosticsJSON); diagHint != "" {
-			detail = diagHint
-		}
 		line := fmt.Sprintf("  ⚠ %s (%dd ago) · %s #%s (%s) · %d %s",
 			dateStr,
 			m.ageDays,
@@ -664,8 +678,8 @@ func FprintStaleUnmatchedSummary(
 		if m.outsideLookback && m.lookbackDays > 0 {
 			line += fmt.Sprintf(" · outside %dd lookback", m.lookbackDays)
 		}
-		if detail != "" {
-			line += " · " + detail
+		if m.detail != "" {
+			line += " · " + m.detail
 		}
 		_, _ = fmt.Fprintln(w, st.wrap(ansiYellow, line))
 	}

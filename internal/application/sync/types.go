@@ -62,6 +62,7 @@ type Options struct {
 
 // Result holds sync results
 type Result struct {
+	RunID                int64
 	ProcessedCount       int
 	SkippedCount         int // Includes PendingCount and UnmatchedCount for backwards compatibility with storage/API/telemetry
 	PendingCount         int
