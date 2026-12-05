@@ -98,6 +98,7 @@ categorizer:
   exclude_categories:
     - "[TEMP] Amazon"
   prompt_hints:
+    - "Use Groceries only for food; put paper goods and cleaning supplies in Household."
     - "Put protein powder and supplements in Health & Wellness, not Groceries."
   rules:
     - contains: "dog food"

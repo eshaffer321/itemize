@@ -320,6 +320,29 @@ func TestCategorizer_BuildPrompt(t *testing.T) {
 	assert.Contains(t, explicitPrompt, `"needs_review"`)
 }
 
+func TestChatBackend_BuildPrompt_IsNonPrescriptive(t *testing.T) {
+	backend := NewChatBackend(nil, "gpt-6-luna")
+
+	items := []Item{
+		{Name: "Paper Towels", Price: 12.99},
+		{Name: "Organic Milk", Price: 5.49},
+	}
+	categories := []Category{
+		{ID: "cat_food", Name: "Food"},
+		{ID: "cat_shop", Name: "Shopping"},
+		{ID: "cat_cloth", Name: "Clothing"},
+	}
+
+	prompt := backend.buildPrompt(items, ClassifyRequest{Items: items, Categories: categories})
+
+	assert.Contains(t, prompt, "Evaluate each item individually")
+	assert.NotContains(t, prompt, "Home & Garden")
+	assert.NotContains(t, prompt, "Personal Care")
+	assert.NotContains(t, prompt, "Health & Wellness")
+	assert.NotContains(t, prompt, "Do NOT put non-food items in Groceries")
+	assert.NotContains(t, prompt, "should be used ONLY for food items")
+}
+
 func TestCategorizer_NormalizeItemName(t *testing.T) {
 	tests := []struct {
 		input    string
