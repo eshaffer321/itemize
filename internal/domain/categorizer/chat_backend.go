@@ -243,13 +243,8 @@ IMPORTANT Instructions:
 1. Match each item to the MOST appropriate category from the list above
 2. You MUST use the exact category_id values shown in the list — do NOT invent IDs or use words like "Uncategorized"
 3. If no category is a good fit, pick the closest one available
-4. Distinguish between different types of items:
-   - "Groceries" should be used ONLY for food items (milk, bread, meat, produce, snacks, beverages)
-   - "Home & Garden" for cleaning supplies, paper products, laundry, trash bags, home maintenance
-   - "Personal Care" for toiletries: shampoo, deodorant, toothpaste, soap, cosmetics
-   - "Health & Wellness" for vitamins, medicine, first aid
-5. Do NOT put non-food items in Groceries
-6. Provide a confidence score (0.0 to 1.0) for each categorization
+4. Evaluate each item individually based on what it actually is rather than lumping the whole order into a single category
+5. Provide a confidence score (0.0 to 1.0) for each categorization
 %s
 Return the result as a JSON object with this structure:
 {
