@@ -290,9 +290,14 @@ func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) *C
 
 	charge := receiptChargeTotal(receipt)
 	if len(charge.unknownTenders) > 0 {
-		p.log().Warn("unrecognized Costco receipt tender; falling back to full receipt total",
+		msg := "unrecognized Costco receipt tender; using recognized card total"
+		if charge.total == roundCurrency(receipt.Total) {
+			msg = "unrecognized Costco receipt tender; falling back to full receipt total"
+		}
+		p.log().Warn(msg,
 			slog.String("receipt_id", receipt.TransactionBarcode),
 			slog.Float64("receipt_total", receipt.Total),
+			slog.Float64("charge_total", charge.total),
 			slog.Any("tenders", charge.unknownTenders),
 		)
 	}
@@ -432,8 +437,9 @@ func receiptChargeTotal(receipt *costcogo.Receipt) receiptCharge {
 
 	chargeTotal := roundCurrency(cardTotal)
 	return receiptCharge{
-		total: chargeTotal,
-		ratio: math.Abs(chargeTotal / receipt.Total),
+		total:          chargeTotal,
+		ratio:          math.Abs(chargeTotal / receipt.Total),
+		unknownTenders: unknownTenders,
 	}
 }
 

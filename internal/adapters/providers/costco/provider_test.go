@@ -918,6 +918,29 @@ func TestConvertReceipt_NonCardOnlyAndGuardrail(t *testing.T) {
 		}
 	})
 
+	t.Run("recognized card plus unrecognized positive tender logs warning and uses card total", func(t *testing.T) {
+		handler := &captureLogHandler{}
+		provider := NewProvider(nil, slog.New(handler))
+		receipt := &costcogo.Receipt{
+			TransactionBarcode: "CARD_PLUS_UNKNOWN",
+			TransactionDate:    "2026-06-01",
+			Total:              120.00,
+			SubTotal:           120.00,
+			TenderArray: []costcogo.Tender{
+				{TenderDescription: "COSTCO VISA", AmountTender: 50.00},
+				{TenderDescription: "MYSTERY PAY", AmountTender: 70.00},
+			},
+		}
+
+		order := provider.convertReceipt(receipt, false)
+		assert.False(t, order.nonCardOnly)
+		assert.InDelta(t, 50.00, order.GetTotal(), 0.001)
+
+		warns := handler.findByLevel(slog.LevelWarn)
+		require.Len(t, warns, 1)
+		assert.Equal(t, "CARD_PLUS_UNKNOWN", warns[0].attrs["receipt_id"])
+	})
+
 	t.Run("zero-amount non-card tender and empty TenderArray fall back without warning", func(t *testing.T) {
 		cases := []struct {
 			name    string
