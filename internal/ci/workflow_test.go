@@ -40,6 +40,23 @@ type goreleaserConfig struct {
 		Artifacts string   `yaml:"artifacts"`
 		Args      []string `yaml:"args"`
 	} `yaml:"signs"`
+	Notarize struct {
+		MacOS []struct {
+			IDs     []string `yaml:"ids"`
+			Enabled string   `yaml:"enabled"`
+			Sign    struct {
+				Certificate string `yaml:"certificate"`
+				Password    string `yaml:"password"`
+			} `yaml:"sign"`
+			Notarize struct {
+				IssuerID string `yaml:"issuer_id"`
+				KeyID    string `yaml:"key_id"`
+				Key      string `yaml:"key"`
+				Wait     bool   `yaml:"wait"`
+				Timeout  string `yaml:"timeout"`
+			} `yaml:"notarize"`
+		} `yaml:"macos"`
+	} `yaml:"notarize"`
 	HomebrewCasks []struct {
 		Name       string `yaml:"name"`
 		Repository struct {
@@ -47,6 +64,7 @@ type goreleaserConfig struct {
 			Name  string `yaml:"name"`
 			Token string `yaml:"token"`
 		} `yaml:"repository"`
+		Hooks map[string]any `yaml:"hooks"`
 	} `yaml:"homebrew_casks"`
 }
 
@@ -137,6 +155,95 @@ func TestHomebrewTapConfiguredInGoReleaserAndReleaseWorkflow(t *testing.T) {
 	}
 	if !strings.Contains(grStep.Env["HOMEBREW_TAP_TOKEN"], "secrets.HOMEBREW_TAP_TOKEN") {
 		t.Fatalf("goreleaser step env HOMEBREW_TAP_TOKEN = %q, want secrets.HOMEBREW_TAP_TOKEN", grStep.Env["HOMEBREW_TAP_TOKEN"])
+	}
+}
+
+func TestMacOSNotarizationConfiguredInGoReleaserAndReleaseWorkflow(t *testing.T) {
+	root := repoRoot(t)
+
+	goreleaserBytes, err := os.ReadFile(filepath.Join(root, ".goreleaser.yaml"))
+	if err != nil {
+		t.Fatalf("read .goreleaser.yaml: %v", err)
+	}
+	if strings.Contains(string(goreleaserBytes), "com.apple.quarantine") {
+		t.Fatal(".goreleaser.yaml should not contain com.apple.quarantine xattr workaround once binaries are signed and notarized")
+	}
+
+	var gr goreleaserConfig
+	if err := yaml.Unmarshal(goreleaserBytes, &gr); err != nil {
+		t.Fatalf("parse .goreleaser.yaml: %v", err)
+	}
+	if len(gr.Notarize.MacOS) == 0 {
+		t.Fatal(".goreleaser.yaml is missing notarize.macos configuration")
+	}
+
+	mac := gr.Notarize.MacOS[0]
+	if !slices.Contains(mac.IDs, "itemize") {
+		t.Fatalf("notarize.macos[0].ids = %v, want itemize", mac.IDs)
+	}
+	wantEnabled := `{{ isEnvSet "APPLE_SIGNING_CERT_P12" }}`
+	if mac.Enabled != wantEnabled {
+		t.Fatalf("notarize.macos[0].enabled = %q, want %q", mac.Enabled, wantEnabled)
+	}
+	if mac.Sign.Certificate != "{{ .Env.APPLE_SIGNING_CERT_P12 }}" {
+		t.Fatalf("notarize.macos[0].sign.certificate = %q, want {{ .Env.APPLE_SIGNING_CERT_P12 }}", mac.Sign.Certificate)
+	}
+	if mac.Sign.Password != "{{ .Env.APPLE_SIGNING_CERT_PASSWORD }}" {
+		t.Fatalf("notarize.macos[0].sign.password = %q, want {{ .Env.APPLE_SIGNING_CERT_PASSWORD }}", mac.Sign.Password)
+	}
+	if mac.Notarize.IssuerID != "{{ .Env.APPLE_NOTARY_ISSUER_ID }}" {
+		t.Fatalf("notarize.macos[0].notarize.issuer_id = %q, want {{ .Env.APPLE_NOTARY_ISSUER_ID }}", mac.Notarize.IssuerID)
+	}
+	if mac.Notarize.KeyID != "{{ .Env.APPLE_NOTARY_KEY_ID }}" {
+		t.Fatalf("notarize.macos[0].notarize.key_id = %q, want {{ .Env.APPLE_NOTARY_KEY_ID }}", mac.Notarize.KeyID)
+	}
+	if mac.Notarize.Key != "{{ .Env.APPLE_NOTARY_KEY }}" {
+		t.Fatalf("notarize.macos[0].notarize.key = %q, want {{ .Env.APPLE_NOTARY_KEY }}", mac.Notarize.Key)
+	}
+	if !mac.Notarize.Wait {
+		t.Fatal("notarize.macos[0].notarize.wait should be true")
+	}
+
+	if len(gr.HomebrewCasks) == 0 {
+		t.Fatal(".goreleaser.yaml is missing homebrew_casks configuration")
+	}
+	if len(gr.HomebrewCasks[0].Hooks) != 0 {
+		t.Fatalf("homebrew_casks[0].hooks = %v, want empty (no quarantine xattr hook)", gr.HomebrewCasks[0].Hooks)
+	}
+
+	releaseBytes, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "release.yml"))
+	if err != nil {
+		t.Fatalf("read release workflow: %v", err)
+	}
+	var rel workflow
+	if err := yaml.Unmarshal(releaseBytes, &rel); err != nil {
+		t.Fatalf("parse release workflow: %v", err)
+	}
+	grJob, ok := rel.Jobs["goreleaser"]
+	if !ok {
+		t.Fatal("release workflow is missing the goreleaser job")
+	}
+	var grStep *step
+	for i := range grJob.Steps {
+		if strings.Contains(grJob.Steps[i].Uses, "goreleaser/goreleaser-action") {
+			grStep = &grJob.Steps[i]
+			break
+		}
+	}
+	if grStep == nil {
+		t.Fatal("goreleaser job is missing goreleaser-action step")
+	}
+	for _, secretName := range []string{
+		"APPLE_SIGNING_CERT_P12",
+		"APPLE_SIGNING_CERT_PASSWORD",
+		"APPLE_NOTARY_KEY",
+		"APPLE_NOTARY_KEY_ID",
+		"APPLE_NOTARY_ISSUER_ID",
+	} {
+		wantEnv := "secrets." + secretName
+		if !strings.Contains(grStep.Env[secretName], wantEnv) {
+			t.Fatalf("goreleaser step env %s = %q, want %s", secretName, grStep.Env[secretName], wantEnv)
+		}
 	}
 }
 

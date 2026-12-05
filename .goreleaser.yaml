@@ -40,6 +40,21 @@ builds:
       - amd64
       - arm64
 
+notarize:
+  macos:
+    - enabled: '{{ isEnvSet "APPLE_SIGNING_CERT_P12" }}'
+      ids:
+        - itemize
+      sign:
+        certificate: "{{ .Env.APPLE_SIGNING_CERT_P12 }}"
+        password: "{{ .Env.APPLE_SIGNING_CERT_PASSWORD }}"
+      notarize:
+        issuer_id: "{{ .Env.APPLE_NOTARY_ISSUER_ID }}"
+        key_id: "{{ .Env.APPLE_NOTARY_KEY_ID }}"
+        key: "{{ .Env.APPLE_NOTARY_KEY }}"
+        wait: true
+        timeout: 20m
+
 archives:
   - id: itemize
     formats: [tar.gz]
@@ -96,9 +111,3 @@ homebrew_casks:
       branch: main
       token: "{{ .Env.HOMEBREW_TAP_TOKEN }}"
     skip_upload: '{{ if index .Env "HOMEBREW_TAP_TOKEN" }}auto{{ else }}true{{ end }}'
-    hooks:
-      post:
-        install_steps: |
-          on_macos do
-            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/itemize"]
-          end
