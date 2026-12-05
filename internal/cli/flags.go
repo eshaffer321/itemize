@@ -27,6 +27,7 @@ type SyncFlags struct {
 	ExtraArgs            []string
 	Interactive          bool
 	ReviewLow            bool
+	JSON                 bool
 }
 
 // ParseSyncFlags parses common sync flags from args using an isolated FlagSet.
@@ -46,6 +47,7 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 	fs.BoolVar(&flags.Interactive, "interactive", false, "Review each categorization before it is written (approve/edit/skip/quit)")
 	fs.BoolVar(&flags.ReviewLow, "review-low", false, "Like -interactive but only prompt for orders with a low-confidence LLM item")
 	fs.BoolVar(&flags.NoCache, "no-cache", false, "Bypass persistent item categorization cache for this run")
+	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
 	fs.StringVar(&flags.OrderID, "order-id", "", "Process only this specific order ID (limits blast radius)")
 	fs.StringVar(&flags.Account, "account", "", "Amazon cookie account name (overrides AMAZON_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
 	fs.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit Amazon cookie file (overrides AMAZON_COOKIE_FILE)")
@@ -120,6 +122,7 @@ Sync options:
   -no-cache                Bypass persistent item categorization cache
   -interactive             Review each categorization before writing (approve/edit/skip/quit)
   -review-low              Only review orders with a low-confidence LLM item
+  -json                    Emit structured JSON output on stdout
   -verbose                 Show debug diagnostics
 
 Advanced authentication:

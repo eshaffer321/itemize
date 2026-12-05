@@ -445,11 +445,11 @@ func TestRouter_StatusAndHistory_Offline(t *testing.T) {
 	assert.Equal(t, 0, router.Run(context.Background(), []string{"status", "-h"}, nil, &stdout, &stderr))
 	assert.Equal(t, 0, router.Run(context.Background(), []string{"history", "-h"}, nil, &stdout, &stderr))
 
-	// Bad flags exit 1
+	// Bad flags exit 2 (ExitCodeUsage)
 	stdout.Reset()
 	stderr.Reset()
-	assert.Equal(t, 1, router.Run(context.Background(), []string{"status", "-days", "-1"}, nil, &stdout, &stderr))
-	assert.Equal(t, 1, router.Run(context.Background(), []string{"history", "-limit", "0"}, nil, &stdout, &stderr))
+	assert.Equal(t, ExitCodeUsage, router.Run(context.Background(), []string{"status", "-days", "-1"}, nil, &stdout, &stderr))
+	assert.Equal(t, ExitCodeUsage, router.Run(context.Background(), []string{"history", "-limit", "0"}, nil, &stdout, &stderr))
 }
 
 func TestHistorySearch_LiteralWildcards(t *testing.T) {
@@ -545,4 +545,31 @@ func TestStatusAndHistory_PropagateWriteErrors(t *testing.T) {
 	}))
 	err = RunStatusCommand(store, StatusFlags{OrderID: "ORD-ERR-1"}, w)
 	require.ErrorIs(t, err, writeErr)
+}
+
+func TestRouter_StatusAndHistory_JSONError(t *testing.T) {
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: filepath.Join(t.TempDir(), "status-err.db")},
+	}
+
+	router := NewRouter(RouterDeps{
+		LoadConfig: func() *config.Config { return cfg },
+		NewLogger: func(_ *config.Config, _ bool) (*slog.Logger, func()) {
+			return slog.New(slog.NewTextHandler(io.Discard, nil)), func() {}
+		},
+	})
+
+	for _, cmd := range []string{"status", "history"} {
+		var stdout, stderr bytes.Buffer
+		code := router.Run(context.Background(), []string{cmd, "MISSING-ORD", "-json"}, nil, &stdout, &stderr)
+		assert.Equal(t, ExitCodeError, code)
+		assert.Empty(t, stderr.String())
+
+		var payload CommandErrorJSONOutput
+		require.NoError(t, json.Unmarshal(stdout.Bytes(), &payload))
+		assert.False(t, payload.OK)
+		assert.Equal(t, cmd, payload.Command)
+		require.NotNil(t, payload.Error)
+		assert.Contains(t, payload.Error.Message, "MISSING-ORD")
+	}
 }

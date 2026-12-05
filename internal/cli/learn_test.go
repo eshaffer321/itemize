@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -160,4 +161,85 @@ func TestLearn_DefaultTerminalCheckRejectsPipe(t *testing.T) {
 	var out bytes.Buffer
 	err := RunLearnCommand(context.Background(), LearnDeps{Service: svc}, nil, strings.NewReader("y\n"), &out)
 	assert.Error(t, err)
+}
+
+func TestLearn_JSONOutput(t *testing.T) {
+	t.Run("dry-run emits JSON without calling Apply", func(t *testing.T) {
+		svc := &fakeLearnService{plan: samplePlan()}
+		raw, err := run(t, svc, false, "", "-dry-run", "-json", "-days", "7", "-provider", "walmart")
+		require.NoError(t, err)
+		assert.Zero(t, svc.applyCalls)
+
+		var payload LearnJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(raw), &payload))
+		assert.True(t, payload.OK)
+		assert.Equal(t, "learn", payload.Command)
+		assert.True(t, payload.DryRun)
+		assert.Equal(t, 7, payload.Days)
+		assert.Equal(t, "walmart", payload.Provider)
+		assert.Equal(t, 5, payload.Summary.RecordsScanned)
+		assert.Equal(t, 1, payload.Summary.Proposals)
+		assert.Equal(t, 3, payload.Summary.Skipped)
+		assert.Equal(t, 0, payload.Summary.Applied)
+		assert.Equal(t, 2, payload.Summary.SkipCounts[string(learn.SkipPending)])
+		require.Len(t, payload.Proposals, 1)
+		assert.Equal(t, "Dog Food", payload.Proposals[0].ItemName)
+		require.Len(t, payload.Skips, 3)
+	})
+
+	t.Run("yes applies and emits JSON summary", func(t *testing.T) {
+		svc := &fakeLearnService{plan: samplePlan(), applyRes: learnsvc.ApplyResult{Written: 1, Preserved: 2}}
+		raw, err := run(t, svc, false, "", "-yes", "-json")
+		require.NoError(t, err)
+		assert.Equal(t, 1, svc.applyCalls)
+
+		var payload LearnJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(raw), &payload))
+		assert.True(t, payload.OK)
+		assert.False(t, payload.DryRun)
+		assert.Equal(t, 1, payload.Summary.Applied)
+		assert.Equal(t, 2, payload.Summary.Preserved)
+	})
+
+	t.Run("zero proposals with -yes emits valid empty JSON", func(t *testing.T) {
+		svc := &fakeLearnService{plan: &learnsvc.Plan{RecordsScanned: 4}}
+		raw, err := run(t, svc, false, "", "-yes", "-json")
+		require.NoError(t, err)
+		assert.Zero(t, svc.applyCalls)
+
+		var payload LearnJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(raw), &payload))
+		assert.True(t, payload.OK)
+		assert.Equal(t, 4, payload.Summary.RecordsScanned)
+		assert.Empty(t, payload.Proposals)
+		assert.Empty(t, payload.Skips)
+	})
+
+	t.Run("rejects -json without -yes or -dry-run even on TTY", func(t *testing.T) {
+		svc := &fakeLearnService{plan: samplePlan()}
+		_, err := run(t, svc, true, "", "-json")
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.Contains(t, err.Error(), "cannot prompt interactively")
+		assert.Zero(t, svc.planCalls)
+	})
+
+	t.Run("partial apply failure preserves written and preserved counts in error payload", func(t *testing.T) {
+		svc := &fakeLearnService{
+			plan:     samplePlan(),
+			applyRes: learnsvc.ApplyResult{Written: 2, Preserved: 1},
+			applyErr: errors.New("sqlite busy"),
+		}
+		raw, err := run(t, svc, false, "", "-yes", "-json")
+		require.Error(t, err)
+		assert.Empty(t, raw)
+
+		payload := buildLearnErrorJSONOutput(LearnFlags{Yes: true, JSON: true, Days: 30}, err, fixedTestTime())
+		assert.False(t, payload.OK)
+		assert.Equal(t, 2, payload.Summary.Applied)
+		assert.Equal(t, 1, payload.Summary.Preserved)
+		assert.Equal(t, 1, payload.Summary.Proposals)
+		require.NotNil(t, payload.Error)
+		assert.Contains(t, payload.Error.Message, "sqlite busy")
+	})
 }

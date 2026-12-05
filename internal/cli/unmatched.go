@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,6 +16,77 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
+
+// UnmatchedOrderJSON represents one unmatched order entry in `itemize unmatched -json`.
+type UnmatchedOrderJSON struct {
+	OrderID               string          `json:"order_id"`
+	Provider              string          `json:"provider"`
+	Account               string          `json:"account,omitempty"`
+	Target                string          `json:"target"`
+	State                 string          `json:"state"`
+	Status                string          `json:"status"`
+	Stale                 bool            `json:"stale"`
+	AgeDays               int             `json:"age_days"`
+	OrderDate             string          `json:"order_date,omitempty"`
+	OrderTotal            float64         `json:"order_total"`
+	ExpectedAmount        float64         `json:"expected_amount"`
+	ItemCount             int             `json:"item_count"`
+	ItemsSummary          string          `json:"items_summary,omitempty"`
+	AttemptCount          int             `json:"attempt_count"`
+	FirstSeenAt           string          `json:"first_seen_at,omitempty"`
+	LastSeenAt            string          `json:"last_seen_at,omitempty"`
+	Reason                string          `json:"reason,omitempty"`
+	Detail                string          `json:"detail,omitempty"`
+	Diagnostics           json.RawMessage `json:"diagnostics,omitempty"`
+	DismissedReason       string          `json:"dismissed_reason,omitempty"`
+	ResolvedAt            string          `json:"resolved_at,omitempty"`
+	ResolvedTransactionID string          `json:"resolved_transaction_id,omitempty"`
+	RetryCommand          string          `json:"retry_command,omitempty"`
+}
+
+// UnmatchedSummaryJSON summarizes unmatched order counts by state.
+type UnmatchedSummaryJSON struct {
+	Total     int `json:"total"`
+	Open      int `json:"open"`
+	Pending   int `json:"pending"`
+	Stale     int `json:"stale"`
+	Dismissed int `json:"dismissed"`
+	Resolved  int `json:"resolved"`
+}
+
+// UnmatchedListJSONOutput is the structured payload for `itemize unmatched [list] -json`.
+type UnmatchedListJSONOutput struct {
+	OK                     bool                 `json:"ok"`
+	Command                string               `json:"command"`
+	Action                 string               `json:"action"`
+	StaleOnly              bool                 `json:"stale_only"`
+	IncludeAll             bool                 `json:"include_all"`
+	Provider               string               `json:"provider,omitempty"`
+	Summary                UnmatchedSummaryJSON `json:"summary"`
+	Orders                 []UnmatchedOrderJSON `json:"orders"`
+	SuggestedRetryCommands []string             `json:"suggested_retry_commands"`
+}
+
+// UnmatchedDismissJSONOutput is the structured payload for `itemize unmatched dismiss -json`.
+type UnmatchedDismissJSONOutput struct {
+	OK        bool   `json:"ok"`
+	Command   string `json:"command"`
+	Action    string `json:"action"`
+	OrderID   string `json:"order_id"`
+	Reason    string `json:"reason,omitempty"`
+	Dismissed bool   `json:"dismissed"`
+}
+
+// UnmatchedClearJSONOutput is the structured payload for `itemize unmatched clear -json`.
+type UnmatchedClearJSONOutput struct {
+	OK             bool   `json:"ok"`
+	Command        string `json:"command"`
+	Action         string `json:"action"`
+	OlderThanDays  int    `json:"older_than_days"`
+	Provider       string `json:"provider,omitempty"`
+	Reason         string `json:"reason,omitempty"`
+	DismissedCount int64  `json:"dismissed_count"`
+}
 
 // RunUnmatchedCommand executes `itemize unmatched [list|dismiss|clear]` against repo.
 func RunUnmatchedCommand(repo storage.UnmatchedOrderRepository, args []string, out io.Writer) error {
@@ -58,7 +130,7 @@ func runUnmatchedCommandAt(
 	case "clear":
 		return runUnmatchedClear(repo, rest, out, now)
 	default:
-		return fmt.Errorf("unmatched: unknown subcommand %q (expected list, dismiss, or clear)", sub)
+		return asUsageError(fmt.Errorf("unmatched: unknown subcommand %q (expected list, dismiss, or clear)", sub))
 	}
 }
 
@@ -69,15 +141,16 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 	showAll := fs.Bool("all", false, "Include dismissed and resolved orders")
 	providerSpec := fs.String("provider", "", "Filter by provider or target (e.g. walmart, amazon:wife)")
 	limit := fs.Int("limit", 200, "Maximum entries to display")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output on stdout")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUnmatchedUsage(out)
 			return nil
 		}
-		return fmt.Errorf("unmatched list: %w", err)
+		return asUsageError(fmt.Errorf("unmatched list: %w", err))
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unmatched list: unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return asUsageError(fmt.Errorf("unmatched list: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 
 	filter := storage.UnmatchedFilter{
@@ -93,7 +166,7 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 	if strings.TrimSpace(*providerSpec) != "" {
 		prov, acct, hasAcct, err := parseUnmatchedTargetSpec(*providerSpec)
 		if err != nil {
-			return fmt.Errorf("unmatched list: %w", err)
+			return asUsageError(fmt.Errorf("unmatched list: %w", err))
 		}
 		filter.Provider = prov
 		filter.Account = acct
@@ -104,14 +177,6 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 	if err != nil {
 		return fmt.Errorf("unmatched list: %w", err)
 	}
-	if len(entries) == 0 {
-		if *staleOnly {
-			_, _ = fmt.Fprintln(out, "No stale unmatched orders found.")
-		} else {
-			_, _ = fmt.Fprintln(out, "No unmatched orders found.")
-		}
-		return nil
-	}
 
 	type retryBucket struct {
 		provider string
@@ -120,6 +185,107 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 	}
 	var retryKeys []string
 	retries := make(map[string]*retryBucket)
+
+	for _, e := range entries {
+		age := sync.OrderAgeDays(e.OrderDate, now)
+		if e.State == storage.UnmatchedStateOpen && sync.IsOrderStale(e.OrderDate, now) {
+			key := e.Provider + ":" + e.Account
+			rb, ok := retries[key]
+			if !ok {
+				rb = &retryBucket{provider: e.Provider, account: e.Account, maxAge: age}
+				retries[key] = rb
+				retryKeys = append(retryKeys, key)
+			} else if age > rb.maxAge {
+				rb.maxAge = age
+			}
+		}
+	}
+
+	if *asJSON {
+		summary := UnmatchedSummaryJSON{Total: len(entries)}
+		orders := make([]UnmatchedOrderJSON, 0, len(entries))
+		for _, e := range entries {
+			age := sync.OrderAgeDays(e.OrderDate, now)
+			isStale := e.State == storage.UnmatchedStateOpen && sync.IsOrderStale(e.OrderDate, now)
+			status := "pending"
+			switch e.State {
+			case storage.UnmatchedStateDismissed:
+				status = "dismissed"
+				summary.Dismissed++
+			case storage.UnmatchedStateResolved:
+				status = "resolved"
+				summary.Resolved++
+			default:
+				summary.Open++
+				if isStale {
+					status = "stale"
+					summary.Stale++
+				} else {
+					summary.Pending++
+				}
+			}
+
+			item := UnmatchedOrderJSON{
+				OrderID:               e.OrderID,
+				Provider:              e.Provider,
+				Account:               e.Account,
+				Target:                targets.FormatDisplayName(e.Provider, e.Account),
+				State:                 string(e.State),
+				Status:                status,
+				Stale:                 isStale,
+				AgeDays:               age,
+				OrderDate:             formatDate(e.OrderDate),
+				OrderTotal:            e.OrderTotal,
+				ExpectedAmount:        e.ExpectedAmount,
+				ItemCount:             e.ItemCount,
+				ItemsSummary:          e.ItemsSummary,
+				AttemptCount:          e.AttemptCount,
+				FirstSeenAt:           formatUTCTimestamp(e.FirstSeenAt),
+				LastSeenAt:            formatUTCTimestamp(e.LastSeenAt),
+				Reason:                e.Reason,
+				Detail:                formatUnmatchedDetail(e),
+				DismissedReason:       e.DismissedReason,
+				ResolvedTransactionID: e.ResolvedTransactionID,
+			}
+			if e.ResolvedAt != nil {
+				item.ResolvedAt = formatUTCTimestamp(*e.ResolvedAt)
+			}
+			if raw := strings.TrimSpace(e.MatchDiagnosticsJSON); raw != "" && json.Valid([]byte(raw)) {
+				item.Diagnostics = json.RawMessage(raw)
+			}
+			if isStale {
+				item.RetryCommand = sync.FormatRetryCommand(e.Provider, e.Account, sync.RetryDaysForAge(age))
+			}
+			orders = append(orders, item)
+		}
+
+		retryCmds := make([]string, 0, len(retryKeys))
+		for _, k := range retryKeys {
+			rb := retries[k]
+			retryCmds = append(retryCmds, sync.FormatRetryCommand(rb.provider, rb.account, sync.RetryDaysForAge(rb.maxAge)))
+		}
+
+		return writeJSON(out, UnmatchedListJSONOutput{
+			OK:                     true,
+			Command:                "unmatched",
+			Action:                 "list",
+			StaleOnly:              *staleOnly,
+			IncludeAll:             *showAll,
+			Provider:               strings.TrimSpace(*providerSpec),
+			Summary:                summary,
+			Orders:                 orders,
+			SuggestedRetryCommands: retryCmds,
+		})
+	}
+
+	if len(entries) == 0 {
+		if *staleOnly {
+			_, _ = fmt.Fprintln(out, "No stale unmatched orders found.")
+		} else {
+			_, _ = fmt.Fprintln(out, "No unmatched orders found.")
+		}
+		return nil
+	}
 
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "STATUS\tDATE\tTARGET\tORDER ID\tAMOUNT\tATTEMPTS\tDETAIL")
@@ -141,18 +307,6 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 			e.AttemptCount,
 			detail,
 		)
-
-		if e.State == storage.UnmatchedStateOpen && sync.IsOrderStale(e.OrderDate, now) {
-			key := e.Provider + ":" + e.Account
-			rb, ok := retries[key]
-			if !ok {
-				rb = &retryBucket{provider: e.Provider, account: e.Account, maxAge: age}
-				retries[key] = rb
-				retryKeys = append(retryKeys, key)
-			} else if age > rb.maxAge {
-				rb.maxAge = age
-			}
-		}
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -201,11 +355,12 @@ func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, o
 	fs := flag.NewFlagSet("unmatched dismiss", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	reason := fs.String("reason", "", "Optional reason for dismissing this unmatched order")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output on stdout")
 	if err := fs.Parse(flagArgs); err != nil {
-		return fmt.Errorf("unmatched dismiss: %w", err)
+		return asUsageError(fmt.Errorf("unmatched dismiss: %w", err))
 	}
 	if len(posArgs) != 1 {
-		return fmt.Errorf("unmatched dismiss requires exactly 1 <order-id> (e.g. 'itemize unmatched dismiss 114-3920192 -reason \"unlinked card\"')")
+		return asUsageError(fmt.Errorf("unmatched dismiss requires exactly 1 <order-id> (e.g. 'itemize unmatched dismiss 114-3920192 -reason \"unlinked card\"')"))
 	}
 
 	orderID := strings.TrimSpace(posArgs[0])
@@ -215,6 +370,16 @@ func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, o
 	}
 	if !updated {
 		return fmt.Errorf("no open unmatched order found with ID %q", orderID)
+	}
+	if *asJSON {
+		return writeJSON(out, UnmatchedDismissJSONOutput{
+			OK:        true,
+			Command:   "unmatched",
+			Action:    "dismiss",
+			OrderID:   orderID,
+			Reason:    *reason,
+			Dismissed: true,
+		})
 	}
 	_, _ = fmt.Fprintf(out, "Dismissed unmatched order %s.\n", orderID)
 	return nil
@@ -226,20 +391,21 @@ func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out
 	olderThan := fs.String("older-than", fmt.Sprintf("%dd", sync.StaleUnmatchedDays), "Dismiss open unmatched orders older than N days (e.g. 5d, 30d, or 30)")
 	providerSpec := fs.String("provider", "", "Filter by provider or target (e.g. walmart, amazon:wife)")
 	reason := fs.String("reason", "cleared via CLI", "Reason recorded on dismissed entries")
+	asJSON := fs.Bool("json", false, "Emit structured JSON output on stdout")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUnmatchedUsage(out)
 			return nil
 		}
-		return fmt.Errorf("unmatched clear: %w", err)
+		return asUsageError(fmt.Errorf("unmatched clear: %w", err))
 	}
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unmatched clear: unexpected arguments: %s", strings.Join(fs.Args(), " "))
+		return asUsageError(fmt.Errorf("unmatched clear: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 
 	days, err := parseDaysSpec(*olderThan)
 	if err != nil {
-		return fmt.Errorf("unmatched clear: invalid -older-than %q: %w", *olderThan, err)
+		return asUsageError(fmt.Errorf("unmatched clear: invalid -older-than %q: %w", *olderThan, err))
 	}
 
 	filter := storage.UnmatchedFilter{
@@ -249,7 +415,7 @@ func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out
 	if strings.TrimSpace(*providerSpec) != "" {
 		prov, acct, hasAcct, err := parseUnmatchedTargetSpec(*providerSpec)
 		if err != nil {
-			return fmt.Errorf("unmatched clear: %w", err)
+			return asUsageError(fmt.Errorf("unmatched clear: %w", err))
 		}
 		filter.Provider = prov
 		filter.Account = acct
@@ -260,8 +426,26 @@ func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out
 	if err != nil {
 		return fmt.Errorf("unmatched clear: %w", err)
 	}
+	if *asJSON {
+		return writeJSON(out, UnmatchedClearJSONOutput{
+			OK:             true,
+			Command:        "unmatched",
+			Action:         "clear",
+			OlderThanDays:  days,
+			Provider:       strings.TrimSpace(*providerSpec),
+			Reason:         *reason,
+			DismissedCount: count,
+		})
+	}
 	_, _ = fmt.Fprintf(out, "Dismissed %d unmatched order(s) older than %dd.\n", count, days)
 	return nil
+}
+
+func formatUTCTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 func parseUnmatchedTargetSpec(raw string) (provider, account string, hasAccount bool, err error) {
@@ -330,15 +514,15 @@ func formatUnmatchedDetail(e storage.UnmatchedOrder) string {
 
 func printUnmatchedUsage(out io.Writer) {
 	_, _ = fmt.Fprint(out, `Usage:
-  itemize unmatched [list] [-stale] [-all] [-provider <target>]
-  itemize unmatched dismiss <order-id> [-reason "..."]
-  itemize unmatched clear [-older-than 5d] [-provider <target>] [-reason "..."]
+  itemize unmatched [list] [-stale] [-all] [-provider <target>] [-json]
+  itemize unmatched dismiss <order-id> [-reason "..."] [-json]
+  itemize unmatched clear [-older-than 5d] [-provider <target>] [-reason "..."] [-json]
 
 Inspect, retry, or dismiss retailer orders awaiting a matching Monarch transaction.
 
 Examples:
   itemize unmatched
-  itemize unmatched list -stale
+  itemize unmatched list -stale -json
   itemize unmatched list -provider amazon:wife
   itemize unmatched dismiss 114-3920192 -reason "paid on unlinked card"
   itemize unmatched clear -older-than 30d

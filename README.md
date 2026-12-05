@@ -175,6 +175,12 @@ itemize owners set amazon:wife "Jane"
 itemize unmatched
 itemize unmatched list -stale
 itemize unmatched dismiss 114-3920192 -reason "Apple Card"
+
+# Machine-readable JSON output for cron jobs and AI agents (exit 0=ok, 1=error, 2=usage, 3=auth)
+itemize sync -json
+itemize status -json
+itemize unmatched -json
+itemize learn -yes -json
 ```
 
 Create an optional `./config.yaml` in your working directory to add deterministic item rules (`exact`, `contains`, `regex`), LLM prompt hints, excluded categories, or a Monarch `sync_tag` — see [Configuration & CLI Reference](docs/configuration.md).

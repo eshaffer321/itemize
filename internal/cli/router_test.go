@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -11,11 +12,14 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/doctor"
+	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -53,6 +57,14 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 		},
 		RunUnmatched: func(_ *config.Config, _ []string, _ io.Writer) error {
 			t.Fatalf("unexpected RunUnmatched call")
+			return nil
+		},
+		RunStatus: func(_ *config.Config, _ StatusFlags, _ io.Writer) error {
+			t.Fatalf("unexpected RunStatus call")
+			return nil
+		},
+		RunHistory: func(_ *config.Config, _ HistoryFlags, _ io.Writer) error {
+			t.Fatalf("unexpected RunHistory call")
 			return nil
 		},
 		RunDoctor: func(_ context.Context, _ *config.Config, _ DoctorFlags, _ *slog.Logger, _ io.Writer) (doctor.Report, error) {
@@ -141,6 +153,12 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunUnmatched != nil {
 		deps.RunUnmatched = override.RunUnmatched
+	}
+	if override.RunStatus != nil {
+		deps.RunStatus = override.RunStatus
+	}
+	if override.RunHistory != nil {
+		deps.RunHistory = override.RunHistory
 	}
 	if override.RunDoctor != nil {
 		deps.RunDoctor = override.RunDoctor
@@ -515,7 +533,7 @@ func TestRouter_MultiSync(t *testing.T) {
 			},
 		})
 		code, _, _ := runTestCLI(t, r, []string{"sync"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeAuth, code)
 		assert.Equal(t, []string{"walmart:sync"}, capErrProviders)
 		assert.Equal(t, []string{"costco"}, capSyncProviders)
 	})
@@ -561,18 +579,18 @@ func TestRouter_MultiSync(t *testing.T) {
 		assert.Empty(t, stderr)
 	})
 
-	t.Run("help exits 0 and invalid flag or days exits 1", func(t *testing.T) {
+	t.Run("help exits 0 and invalid flag or days exits 2", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, _, stderr := runTestCLI(t, r, []string{"sync", "-h"}, "")
 		assert.Equal(t, 0, code)
 		assert.Contains(t, stderr, "itemize sync [flags]")
 
 		code, _, stderr = runTestCLI(t, r, []string{"sync", "-bogus"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "Error:")
 
 		code, _, stderr = runTestCLI(t, r, []string{"sync", "-days", "0"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "-days must be greater than 0")
 	})
 }
@@ -768,7 +786,7 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 		assert.True(t, gotFlags.DryRun)
 
 		code, _, stderr = runTestCLI(t, r, []string{"amazon", "wife", "-account", "personal"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "use either -account or a positional account, not both")
 	})
 
@@ -818,16 +836,16 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 
 		code, _, stderr := runTestCLI(t, r, []string{"walmart", "-account", "foo"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "-account is only supported for the amazon and target providers")
 
 		code, _, stderr = runTestCLI(t, r, []string{"costco", "-account", "foo"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "-account is only supported for the amazon and target providers")
 
 		for _, provider := range []string{"walmart", "costco", "target"} {
 			code, _, stderr = runTestCLI(t, r, []string{provider, "unexpected"}, "")
-			assert.Equal(t, 1, code)
+			assert.Equal(t, ExitCodeUsage, code)
 			assert.Contains(t, stderr, "Unexpected positional arguments")
 		}
 
@@ -877,15 +895,15 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		assert.Contains(t, stderr, "omit -import-browser-profile")
 
 		code, _, stderr = runTestCLI(t, r, []string{"amazon", "setup", "-account", "bad/name"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "Invalid Amazon account name")
 
 		code, _, stderr = runTestCLI(t, r, []string{"amazon", "setup"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "amazon setup requires -account")
 
 		code, _, stderr = runTestCLI(t, r, []string{"amazon", "setup", "a", "b"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "unexpected arguments")
 	})
 
@@ -936,16 +954,16 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 
 		// Positional account + -list-accounts rejects extra account args in either order
 		code, _, stderr := runTestCLI(t, rPop, []string{"amazon", "-list-accounts", "wife"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "-list-accounts does not accept account arguments")
 
 		code, _, stderr = runTestCLI(t, rPop, []string{"amazon", "wife", "-list-accounts"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "-list-accounts does not accept account arguments")
 
-		// Non-amazon rejects -list-accounts on stdout with exit 1
+		// Non-amazon rejects -list-accounts on stdout with exit 2
 		code, stdout, _ = runTestCLI(t, rPop, []string{"walmart", "-list-accounts"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stdout, "-list-accounts is only supported for the amazon provider")
 	})
 
@@ -966,7 +984,7 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		assert.True(t, gotOpts.SkipAuthCheck)
 
 		code, stdout, _ := runTestCLI(t, r, []string{"costco", "-import-browser-profile", "/tmp/prof"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stdout, "-import-browser-profile is only supported for the amazon provider")
 
 		// Import error stays on terminal stderr without sending telemetry.
@@ -1051,7 +1069,7 @@ func TestRouter_TargetSubcommands(t *testing.T) {
 	t.Run("target rejects invalid account name", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, _, stderr := runTestCLI(t, r, []string{"target", "-account", "bad/name"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "Invalid Target account name")
 	})
 
@@ -1134,7 +1152,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 			},
 		})
 		code, _, stderr := runTestCLI(t, r, []string{"walmart", "-dry-run"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeAuth, code)
 		assert.Contains(t, stderr, "MONARCH_COOKIE")
 		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
@@ -1148,7 +1166,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 			},
 		})
 		code, _, stderr := runTestCLI(t, r, []string{"learn"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeAuth, code)
 		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
 	})
@@ -1160,7 +1178,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 			},
 		})
 		code, _, stderr := runTestCLI(t, r, []string{"undo", "ORD-1", "-yes"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeAuth, code)
 		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
 	})
@@ -1289,12 +1307,12 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 			},
 		})
 
-		// -h exits 0 cleanly and invalid flags exit 1; neither invokes RunLearn nor telemetry.
+		// -h exits 0 cleanly and invalid flags exit 2; neither invokes RunLearn nor telemetry.
 		code, _, stderr := runTestCLI(t, r, []string{"learn", "-h"}, "")
 		assert.Equal(t, 0, code)
 		assert.Contains(t, stderr, "-days")
 		code, _, _ = runTestCLI(t, r, []string{"learn", "-bogus"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		// Non-TTY without -yes/-dry-run invokes RunLearn (to report non-TTY error) without initializing telemetry.
 		code, _, _ = runTestCLI(t, r, []string{"learn"}, "")
 		assert.Equal(t, 1, code)
@@ -1439,7 +1457,7 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 		assert.Contains(t, stderr, "Error:")
 
 		code, _, stderr = runTestCLI(t, r, []string{"sync", "-providers", "amazon:bad/name"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "Error:")
 
 		assert.Equal(t, 0, initCount)
@@ -1516,4 +1534,303 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 		}, "single", "walmart", "", SyncFlags{})
 		assert.Equal(t, "unknown", unknownMeta.LLMProvider)
 	})
+}
+
+func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
+	t.Run("single provider sync -json emits structured JSON and exit codes 0, 1, 2, 3", func(t *testing.T) {
+		for _, prov := range []string{"walmart", "costco", "amazon", "target"} {
+			r := newTestRouter(t, RouterDeps{
+				RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, providerName, account string, flags SyncFlags, _ io.Reader, out io.Writer) (*sync.Result, error) {
+					assert.True(t, flags.JSON)
+					res := &sync.Result{RunID: 9, ProcessedCount: 1}
+					payload, err := buildProviderSyncJSONOutput(providerName, account, "", flags, res, nil, fixedTestTime(), 0)
+					require.NoError(t, err)
+					require.NoError(t, writeJSON(out, payload))
+					return res, nil
+				},
+			})
+			code, stdout, stderr := runTestCLI(t, r, []string{prov, "-dry-run", "-json"}, "")
+			assert.Equal(t, ExitCodeOK, code, prov)
+			assert.Empty(t, stderr, prov)
+			var payload ProviderSyncJSONOutput
+			require.NoError(t, json.Unmarshal([]byte(stdout), &payload), prov)
+			assert.True(t, payload.OK)
+			assert.Equal(t, prov, payload.Provider)
+		}
+
+		// Order error -> exit 1
+		rErr := newTestRouter(t, RouterDeps{
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, providerName, account string, flags SyncFlags, _ io.Reader, out io.Writer) (*sync.Result, error) {
+				res := &sync.Result{ErrorCount: 1, Errors: []error{errors.New("order parse failure")}}
+				payload, err := buildProviderSyncJSONOutput(providerName, account, "", flags, res, nil, fixedTestTime(), 0)
+				require.NoError(t, err)
+				require.NoError(t, writeJSON(out, payload))
+				return res, nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, rErr, []string{"walmart", "-json"}, "")
+		assert.Equal(t, ExitCodeError, code)
+		assert.Empty(t, stderr)
+		var errPayload ProviderSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &errPayload))
+		assert.False(t, errPayload.OK)
+		assert.Equal(t, 1, errPayload.Summary.Failed)
+
+		// Monarch auth error -> exit 3 with structured auth error on stdout
+		rAuth := newTestRouter(t, RouterDeps{
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				return nil, &stagedError{stage: "sync", err: errors.Join(sync.ErrMonarchAuth, errors.New("401 unauthorized"))}
+			},
+		})
+		code, stdout, stderr = runTestCLI(t, rAuth, []string{"walmart", "-json"}, "")
+		assert.Equal(t, ExitCodeAuth, code)
+		assert.Empty(t, stderr)
+		var authPayload ProviderSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &authPayload))
+		assert.False(t, authPayload.OK)
+		require.NotNil(t, authPayload.Error)
+		assert.Equal(t, "monarch_auth", authPayload.Error.Kind)
+		require.Len(t, authPayload.ActionRequired.AuthErrors, 1)
+
+		// Reject -json combined with -interactive even on TTY -> exit 2 with JSON error
+		rCombo := newTestRouter(t, RouterDeps{IsTerminal: func(_ io.Reader) bool { return true }})
+		code, stdout, _ = runTestCLI(t, rCombo, []string{"costco", "-json", "-interactive"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		var comboPayload ProviderSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &comboPayload))
+		assert.False(t, comboPayload.OK)
+		require.NotNil(t, comboPayload.Error)
+		assert.Contains(t, comboPayload.Error.Message, "-json cannot be combined")
+
+		// Invalid flag -> exit 2
+		code, stdout, _ = runTestCLI(t, rCombo, []string{"costco", "-json", "-bogus"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		var usagePayload ProviderSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &usagePayload))
+		assert.False(t, usagePayload.OK)
+	})
+
+	t.Run("sync -json preflight auth error emits JSON on stdout and exits 3", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunMultiSync: func(_ context.Context, _ *config.Config, flags MultiSyncFlags, _ *slog.Logger, _ io.Writer) (*sync.MultiRunResult, error) {
+				assert.True(t, flags.JSON)
+				return nil, &stagedError{stage: "sync", err: errors.Join(sync.ErrMonarchAuth, errors.New("cookie rejected"))}
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"sync", "-dry-run", "-json"}, "")
+		assert.Equal(t, ExitCodeAuth, code)
+		assert.Empty(t, stderr)
+		var payload MultiSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
+		assert.False(t, payload.OK)
+		require.NotNil(t, payload.Error)
+		assert.Equal(t, "monarch_auth", payload.Error.Kind)
+		require.Len(t, payload.ActionRequired.AuthErrors, 1)
+	})
+
+	t.Run("sync -json rejects -review-low and -bogus with exit 2 JSON error", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{IsTerminal: func(_ io.Reader) bool { return true }})
+		code, stdout, _ := runTestCLI(t, r, []string{"sync", "-json", "-review-low"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		var payload MultiSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
+		assert.False(t, payload.OK)
+		require.NotNil(t, payload.Error)
+		assert.Contains(t, payload.Error.Message, "-json cannot be combined")
+
+		code, stdout, _ = runTestCLI(t, r, []string{"sync", "-json", "-bogus"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		var bogusPayload MultiSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &bogusPayload))
+		assert.False(t, bogusPayload.OK)
+		require.NotNil(t, bogusPayload.Error)
+	})
+
+	t.Run("sync -json preserves completed targets on mid-run cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		r := newTestRouter(t, RouterDeps{
+			RunMultiSync: func(runCtx context.Context, cfg *config.Config, flags MultiSyncFlags, _ *slog.Logger, out io.Writer) (*sync.MultiRunResult, error) {
+				return RunMultiSyncWithDeps(runCtx, cfg, flags, nil, MultiSyncDeps{
+					Discover: func(_ *config.Config) (targets.Discovery, error) {
+						return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+					},
+					Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
+						return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil
+					},
+					RunTarget: func(_ context.Context, _ targets.Target, _ map[string]bool) (*sync.Result, error) {
+						cancel()
+						return &sync.Result{ProcessedCount: 1}, nil
+					},
+				}, out)
+			},
+		})
+		var stdoutBuf, stderrBuf bytes.Buffer
+		code := r.Run(ctx, []string{"sync", "-dry-run", "-json"}, strings.NewReader(""), &stdoutBuf, &stderrBuf)
+		stdout, stderr := stdoutBuf.String(), stderrBuf.String()
+		assert.Equal(t, ExitCodeError, code)
+		assert.Empty(t, stderr)
+		var payload MultiSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &payload), "must emit exactly one JSON doc: %s", stdout)
+		assert.False(t, payload.OK)
+		require.Len(t, payload.Targets, 1)
+		assert.Equal(t, 1, payload.Summary.Processed)
+		require.NotNil(t, payload.Error)
+		assert.Equal(t, "canceled", payload.Error.Kind)
+	})
+
+	t.Run("unmatched -json usage errors exit 2 and execution errors exit 1", func(t *testing.T) {
+		rReal := newTestRouter(t, RouterDeps{
+			RunUnmatched: func(_ *config.Config, args []string, out io.Writer) error {
+				return RunUnmatchedCommand(storage.NewMockRepository(), args, out)
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, rReal, []string{"unmatched", "list", "-json=invalid"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		assert.Empty(t, stderr)
+		var usagePayload CommandErrorJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &usagePayload))
+		assert.False(t, usagePayload.OK)
+
+		rExecErr := newTestRouter(t, RouterDeps{
+			RunUnmatched: func(_ *config.Config, _ []string, _ io.Writer) error {
+				return errors.New("no open unmatched order found")
+			},
+		})
+		code, stdout, stderr = runTestCLI(t, rExecErr, []string{"unmatched", "dismiss", "NOPE", "-json"}, "")
+		assert.Equal(t, ExitCodeError, code)
+		assert.Empty(t, stderr)
+		var payload CommandErrorJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
+		assert.False(t, payload.OK)
+		assert.Equal(t, "unmatched", payload.Command)
+		require.NotNil(t, payload.Error)
+		assert.Contains(t, payload.Error.Message, "no open unmatched order found")
+	})
+
+	t.Run("status -json success emits valid StatusReport and exits 0", func(t *testing.T) {
+		called := false
+		r := newTestRouter(t, RouterDeps{
+			RunStatus: func(_ *config.Config, flags StatusFlags, out io.Writer) error {
+				called = true
+				assert.True(t, flags.JSON)
+				return writeJSON(out, StatusReport{
+					Days:              30,
+					LastRuns:          []ProviderRunStatus{},
+					PendingOrders:     []StatusOrderSummary{},
+					ProvisionalOrders: []StatusOrderSummary{},
+					FailedOrders:      []StatusOrderSummary{},
+				})
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"status", "-json"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+		assert.Empty(t, stderr)
+		assert.True(t, called)
+		var report StatusReport
+		require.NoError(t, json.Unmarshal([]byte(stdout), &report))
+		assert.Equal(t, 30, report.Days)
+
+		code, stdout, _ = runTestCLI(t, r, []string{"status", "-days", "-1", "-json"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		var errPayload CommandErrorJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &errPayload))
+		assert.False(t, errPayload.OK)
+	})
+
+	t.Run("learn -json success, partial apply failure, and monarch auth error", func(t *testing.T) {
+		rOK := newTestRouter(t, RouterDeps{
+			RunLearn: func(_ context.Context, _ *config.Config, _ *slog.Logger, args []string, _ io.Reader, out io.Writer) error {
+				flags, err := ParseLearnFlags(args, nil)
+				require.NoError(t, err)
+				assert.True(t, flags.JSON)
+				return writeJSON(out, LearnJSONOutput{
+					OK:        true,
+					Command:   "learn",
+					DryRun:    true,
+					Days:      flags.Days,
+					Proposals: []LearnProposalJSON{},
+					Skips:     []LearnSkipJSON{},
+					Summary:   LearnSummaryJSON{SkipCounts: map[string]int{}},
+				})
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, rOK, []string{"learn", "-dry-run", "-json"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+		assert.Empty(t, stderr)
+		var okPayload LearnJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &okPayload))
+		assert.True(t, okPayload.OK)
+
+		rAuth := newTestRouter(t, RouterDeps{
+			RunLearn: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _ io.Writer) error {
+				return errors.Join(sync.ErrMonarchAuth, errors.New("not authenticated"))
+			},
+		})
+		code, stdout, stderr = runTestCLI(t, rAuth, []string{"learn", "-yes", "-json"}, "")
+		assert.Equal(t, ExitCodeAuth, code)
+		assert.Empty(t, stderr)
+		var errPayload LearnJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &errPayload))
+		assert.False(t, errPayload.OK)
+		require.NotNil(t, errPayload.Error)
+		assert.Equal(t, "monarch_auth", errPayload.Error.Kind)
+
+		rPartial := newTestRouter(t, RouterDeps{
+			RunLearn: func(runCtx context.Context, _ *config.Config, _ *slog.Logger, args []string, in io.Reader, out io.Writer) error {
+				svc := &fakeLearnService{
+					plan:     samplePlan(),
+					applyRes: learnsvc.ApplyResult{Written: 2, Preserved: 1},
+					applyErr: errors.New("db write failed"),
+				}
+				return RunLearnCommand(runCtx, LearnDeps{Service: svc}, args, in, out)
+			},
+		})
+		code, stdout, stderr = runTestCLI(t, rPartial, []string{"learn", "-yes", "-json"}, "")
+		assert.Equal(t, ExitCodeError, code)
+		assert.Empty(t, stderr)
+		var partialPayload LearnJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &partialPayload), "must emit single JSON doc: %s", stdout)
+		assert.False(t, partialPayload.OK)
+		assert.Equal(t, 2, partialPayload.Summary.Applied)
+		assert.Equal(t, 1, partialPayload.Summary.Preserved)
+		require.NotNil(t, partialPayload.Error)
+		assert.Contains(t, partialPayload.Error.Message, "db write failed")
+
+		code, stdout, _ = runTestCLI(t, rPartial, []string{"learn", "-json"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		var usagePayload LearnJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &usagePayload))
+		assert.False(t, usagePayload.OK)
+	})
+
+	t.Run("amazon -list-accounts -json emits structured account list", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			LoadConfig: func() *config.Config {
+				return &config.Config{
+					Providers: config.ProvidersConfig{
+						Amazon: config.AmazonConfig{
+							AccountOwners: map[string]string{"wife": "Jane"},
+						},
+					},
+				}
+			},
+			ListAmazonAccounts: func(_ *config.Config) ([]string, error) {
+				return []string{"default", "wife"}, nil
+			},
+		})
+		code, stdout, stderr := runTestCLI(t, r, []string{"amazon", "-list-accounts", "-json"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+		assert.Empty(t, stderr)
+		var payload AmazonListAccountsJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
+		assert.True(t, payload.OK)
+		assert.Equal(t, "list_accounts", payload.Action)
+		require.Len(t, payload.Accounts, 2)
+		assert.Equal(t, "wife", payload.Accounts[1].Account)
+		assert.Equal(t, "Jane", payload.Accounts[1].Owner)
+	})
+}
+
+func fixedTestTime() time.Time {
+	return time.Date(2026, 12, 4, 17, 0, 0, 0, time.UTC)
 }

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -539,29 +540,97 @@ type StaleTargetScope struct {
 	LookbackDays int
 }
 
-// FprintStaleUnmatchedSummary queries open stale (>5d) unmatched orders matching
-// scopes and prints a callout highlighting out-of-lookback orders and retry commands.
-func FprintStaleUnmatchedSummary(
-	w io.Writer,
+type staleUnmatchedItem struct {
+	entry           storage.UnmatchedOrder
+	lookbackDays    int
+	outsideLookback bool
+	ageDays         int
+	detail          string
+	retryCommand    string
+}
+
+// staleScopesForProvider builds the stale-unmatched query scopes for a
+// single provider/account invocation. When Amazon runs without an explicit
+// account name (account == ""), legacy unmatched rows may have account = ""
+// while multi-target sync stores them under account = "default".
+// When includeDefaultAlias is true, both exact accounts are queried without
+// widening into unrelated named Amazon accounts (such as "wife").
+func staleScopesForProvider(provider, account string, lookbackDays int, includeDefaultAlias bool) []StaleTargetScope {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if p == "" {
+		return nil
+	}
+	acct := strings.TrimSpace(account)
+	if p == "amazon" && acct == "" {
+		scopes := []StaleTargetScope{{
+			Provider:     p,
+			Account:      "",
+			HasAccount:   true,
+			LookbackDays: lookbackDays,
+		}}
+		if includeDefaultAlias {
+			scopes = append(scopes, StaleTargetScope{
+				Provider:     p,
+				Account:      "default",
+				HasAccount:   true,
+				LookbackDays: lookbackDays,
+			})
+		}
+		return scopes
+	}
+	return []StaleTargetScope{{
+		Provider:     p,
+		Account:      acct,
+		HasAccount:   acct != "",
+		LookbackDays: lookbackDays,
+	}}
+}
+
+// staleScopesForTargets builds stale-unmatched query scopes for healthy
+// multi-sync targets while preserving legacy Amazon account = "" rows alongside
+// the "default" display alias when no separate explicit "default" target ran.
+func staleScopesForTargets(results []sync.TargetRunResult) []StaleTargetScope {
+	hasExplicitAmazonDefault := false
+	for _, tr := range results {
+		if tr.Err == nil && strings.EqualFold(tr.Target.Provider, "amazon") && strings.TrimSpace(tr.Target.Account) == "default" {
+			hasExplicitAmazonDefault = true
+			break
+		}
+	}
+
+	scopes := make([]StaleTargetScope, 0, len(results))
+	for _, tr := range results {
+		if tr.Err != nil {
+			continue
+		}
+		// Anonymous Amazon targets map "" -> "default" via DisplayAccount(),
+		// so pass the raw Target.Account for Amazon to retain legacy "" rows
+		// and only add the "default" alias when no separate "default" target ran.
+		if strings.EqualFold(tr.Target.Provider, "amazon") && strings.TrimSpace(tr.Target.Account) == "" {
+			scopes = append(scopes, staleScopesForProvider(tr.Target.Provider, "", tr.Target.LookbackDays, !hasExplicitAmazonDefault)...)
+			continue
+		}
+		acct := tr.Target.DisplayAccount()
+		scopes = append(scopes, staleScopesForProvider(tr.Target.Provider, acct, tr.Target.LookbackDays, false)...)
+	}
+	return scopes
+}
+
+func collectStaleUnmatched(
 	repo storage.UnmatchedOrderRepository,
 	scopes []StaleTargetScope,
 	now time.Time,
-) {
+) ([]staleUnmatchedItem, error) {
 	if repo == nil || len(scopes) == 0 {
-		return
+		return nil, nil
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
 
 	staleCutoff := sync.StaleCutoff(now)
-	type scopedEntry struct {
-		entry           storage.UnmatchedOrder
-		lookbackDays    int
-		outsideLookback bool
-		ageDays         int
-	}
-	var matched []scopedEntry
+	var matched []staleUnmatchedItem
+	var errs []error
 	seen := make(map[string]bool)
 
 	for _, sc := range scopes {
@@ -577,6 +646,7 @@ func FprintStaleUnmatchedSummary(
 			OlderThan:  staleCutoff,
 		})
 		if err != nil {
+			errs = append(errs, err)
 			continue
 		}
 		for _, r := range rows {
@@ -590,15 +660,33 @@ func FprintStaleUnmatchedSummary(
 				lookbackStart := now.UTC().AddDate(0, 0, -sc.LookbackDays)
 				outside = r.OrderDate.UTC().Before(lookbackStart)
 			}
-			matched = append(matched, scopedEntry{
+			detail := r.Reason
+			if diagHint := handlers.SummarizeMatchDiagnostics(r.MatchDiagnosticsJSON); diagHint != "" {
+				detail = diagHint
+			}
+			matched = append(matched, staleUnmatchedItem{
 				entry:           r,
 				lookbackDays:    sc.LookbackDays,
 				outsideLookback: outside,
 				ageDays:         age,
+				detail:          detail,
+				retryCommand:    sync.FormatRetryCommand(r.Provider, r.Account, sync.RetryDaysForAge(age)),
 			})
 		}
 	}
 
+	return matched, errors.Join(errs...)
+}
+
+// FprintStaleUnmatchedSummary queries open stale (>5d) unmatched orders matching
+// scopes and prints a callout highlighting out-of-lookback orders and retry commands.
+func FprintStaleUnmatchedSummary(
+	w io.Writer,
+	repo storage.UnmatchedOrderRepository,
+	scopes []StaleTargetScope,
+	now time.Time,
+) {
+	matched, _ := collectStaleUnmatched(repo, scopes, now)
 	if len(matched) == 0 {
 		return
 	}
@@ -648,10 +736,6 @@ func FprintStaleUnmatchedSummary(
 		if !e.OrderDate.IsZero() {
 			dateStr = e.OrderDate.UTC().Format("2006-01-02")
 		}
-		detail := e.Reason
-		if diagHint := handlers.SummarizeMatchDiagnostics(e.MatchDiagnosticsJSON); diagHint != "" {
-			detail = diagHint
-		}
 		line := fmt.Sprintf("  ⚠ %s (%dd ago) · %s #%s (%s) · %d %s",
 			dateStr,
 			m.ageDays,
@@ -664,8 +748,8 @@ func FprintStaleUnmatchedSummary(
 		if m.outsideLookback && m.lookbackDays > 0 {
 			line += fmt.Sprintf(" · outside %dd lookback", m.lookbackDays)
 		}
-		if detail != "" {
-			line += " · " + detail
+		if m.detail != "" {
+			line += " · " + m.detail
 		}
 		_, _ = fmt.Fprintln(w, st.wrap(ansiYellow, line))
 	}

@@ -293,6 +293,7 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		if err != nil {
 			o.logger.Warn("Failed to start sync run tracking", "error", err)
 		}
+		result.RunID = o.runID
 		if o.consolidator != nil {
 			o.consolidator.SetRunID(o.runID)
 		}

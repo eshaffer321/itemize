@@ -161,7 +161,10 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize cache delete <pattern>` | Delete cached mappings matching `<pattern>` |
 | `itemize cache clear` | Clear all cached item-to-category mappings |
 | `itemize cache suggest-rules [-min-hits N] [-limit N]` | Suggest deterministic `config.yaml` rules from `user`/`learned` cache entries |
-| `itemize learn [flags]` | Import manual category corrections from Monarch into the local cache |
+| `itemize status [flags] [order-id]` | Show recent sync runs, pending/provisional/failed orders, or order details (`-json` supported) |
+| `itemize history [flags] [order-id]` | List stored orders or inspect one order ID (`-json` supported) |
+| `itemize unmatched [list\|dismiss\|clear] [-json]` | Inspect, dismiss, or clear unmatched orders awaiting Monarch charges |
+| `itemize learn [flags]` | Import manual category corrections from Monarch into the local cache (`-json` supported) |
 | `itemize owners [list\|set\|clear]` | List or assign Monarch household transaction owners per provider/account |
 | `itemize serve [-port 8080] [-verbose]` | Run the local HTTP sync API server |
 | `itemize version` (or `-version`, `--version`) | Print build version, commit, and timestamp (populated on release binaries) |
@@ -177,6 +180,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `-no-cache` | `false` | `sync`, single provider | Skip reading the persistent item categorization cache for this run |
 | `-interactive` | `false` | `sync`, single provider | Prompt (`[a]pprove / [e]dit / [s]kip / [q]uit`) before writing each order |
 | `-review-low` | `false` | `sync`, single provider | Prompt interactively only when an order has an item below the review threshold or flagged for review |
+| `-json` | `false` | `sync`, single provider, `status`, `history`, `unmatched`, `learn`, `doctor` | Emit structured JSON on `stdout` (logs remain on `stderr`; cannot combine with `-interactive`/`-review-low`) |
 | `-verbose` | `false` | `sync`, single provider, `serve` | Enable debug-level logs and print skipped already-processed orders |
 | `-providers list` | all | `sync`, `doctor` | Comma-separated filter (e.g. `costco,amazon:wife`; `doctor` also accepts `monarch`) |
 | `-exclude list` | none | `sync`, `doctor` | Comma-separated targets to skip (e.g. `walmart,amazon:old`) |
@@ -195,6 +199,24 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `-timeout dur` | `15s` | Per-check network timeout |
 | `-providers list` | all | Check only listed targets (e.g. `monarch,target:default`) |
 | `-exclude list` | none | Skip listed targets |
+
+### JSON output & exit codes
+
+Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize history`, `itemize unmatched`, `itemize learn`, or `itemize doctor` for machine-readable JSON on `stdout` while structured `slog` logs stay on `stderr`:
+
+- `sync -json` / `<provider> -json` emit `summary` counts (`fetched`, `matched`, `split`, `processed`, `pending`, `skipped`, `unmatched`, `failed`), `categorization` source counts, per-order `splits` and items, and `action_required` (`auth_errors`, `review_items`, `unmatched`, `stale_unmatched`).
+- `status -json` emits `last_runs`, `pending_orders`, `provisional_orders`, `failed_orders`, and `counts`.
+- `history -json` emits `limit`, `total_count`, and `orders` (plus optional filter fields `provider`, `status`, `days`, `search`).
+- `status <order-id> -json` / `history <order-id> -json` emit `order`, `transactions`, and `attempts`.
+- `unmatched [list|dismiss|clear] -json` emits `summary` (`total`, `open`, `pending`, `stale`, `dismissed`, `resolved`), `orders` (with parsed `diagnostics` and `retry_command`), and `suggested_retry_commands`.
+- `learn -json` requires `-dry-run` or `-yes` (refusing interactive prompts) and emits `summary`, `proposals`, and `skips`.
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Clean success (zero target failures and zero order errors) |
+| `1` | General, config, storage, partial target/order failure, or any failed `doctor` check |
+| `2` | Invalid CLI flag or usage error |
+| `3` | Authentication failure (`monarch_auth` or `provider_auth`) on `sync`, `<provider>`, `learn`, `undo`, or `owners` (`doctor` returns `1` for any failed check) |
 
 ---
 
