@@ -676,10 +676,7 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 		if !srv.Reachable {
 			continue
 		}
-		baseURLFlag := ""
-		if !isDefaultLocalBaseURL(srv.Kind, srv.BaseURL) {
-			baseURLFlag = " OPENAI_BASE_URL=" + posixShellQuote(sanitizeHintText(srv.BaseURL))
-		}
+		baseURLFlag := " OPENAI_BASE_URL=" + posixShellQuote(sanitizeHintText(srv.BaseURL))
 		if len(srv.Models) > 0 {
 			displayModels := formatTerminalSafeList(srv.Models)
 			if hasControlChars(srv.Models[0]) {
@@ -714,17 +711,6 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 		}
 	}
 	return strings.Join(hints, "; ")
-}
-
-func isDefaultLocalBaseURL(kind localprobe.Kind, baseURL string) bool {
-	switch kind {
-	case localprobe.KindOllama:
-		return strings.EqualFold(strings.TrimRight(baseURL, "/"), localprobe.DefaultOllamaBaseURL)
-	case localprobe.KindLMStudio:
-		return strings.EqualFold(strings.TrimRight(baseURL, "/"), localprobe.DefaultLMStudioBaseURL)
-	default:
-		return false
-	}
 }
 
 func hasControlChars(s string) bool {

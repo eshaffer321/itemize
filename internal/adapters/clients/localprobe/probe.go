@@ -350,6 +350,9 @@ func wrapLoopbackTransport(base http.RoundTripper, timeout time.Duration, lookup
 	if tr, ok := base.(*http.Transport); ok {
 		cloned := tr.Clone()
 		cloned.DialContext = newLoopbackDialContext(cloned.DialContext, timeout, lookupIP)
+		if cloned.DialTLSContext != nil {
+			cloned.DialTLSContext = newLoopbackDialContext(cloned.DialTLSContext, timeout, lookupIP)
+		}
 		return cloned
 	}
 

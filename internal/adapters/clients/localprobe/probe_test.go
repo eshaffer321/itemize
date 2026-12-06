@@ -381,6 +381,23 @@ func TestProbeEndpoint_DialTimeLoopbackEnforcement(t *testing.T) {
 		assert.False(t, dialed.Load())
 	})
 
+	t.Run("custom DialTLSContext rejects https localhost resolving to non-loopback IP before dialing", func(t *testing.T) {
+		var tlsDialed atomic.Bool
+		tr := &http.Transport{
+			DialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				tlsDialed.Store(true)
+				return nil, errors.New("unexpected TLS dial")
+			},
+		}
+		res := probeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: "https://localhost:11434/api/tags",
+		}, Options{HTTPClient: &http.Client{Transport: tr}}, nonLoopbackLookup)
+		assert.False(t, res.Reachable)
+		assert.ErrorContains(t, res.Err, "non-loopback")
+		assert.False(t, tlsDialed.Load())
+	})
+
 	t.Run("custom RoundTripper rejects localhost resolving to non-loopback IP before sending request", func(t *testing.T) {
 		var sent atomic.Bool
 		client := &http.Client{

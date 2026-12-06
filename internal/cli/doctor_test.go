@@ -468,6 +468,15 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 		})
 		assert.Equal(t, doctor.StatusFail, check.Status)
 		assert.Contains(t, check.Fix, `OPENAI_MODEL='bad$(id)'\''model'`)
+
+		defaultHint := formatDiscoveredLocalServersHint([]localprobe.Server{{
+			Kind:      localprobe.KindOllama,
+			Name:      "Ollama",
+			BaseURL:   localprobe.DefaultOllamaBaseURL,
+			Models:    []string{"llama3.2:latest"},
+			Reachable: true,
+		}})
+		assert.Equal(t, "detected local Ollama (llama3.2:latest) — set CATEGORIZER_PROVIDER=ollama OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=llama3.2:latest", defaultHint)
 	})
 
 	t.Run("terminal control characters in model IDs are escaped and omitted from copyable assignments", func(t *testing.T) {
