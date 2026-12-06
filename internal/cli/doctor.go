@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	targetgo "github.com/daslicious/target-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
@@ -588,16 +590,28 @@ func checkOnlineLLMHealth(
 		return status, nil
 	}
 
-	healthErr := res.Backend.HealthCheck(ctx)
 	spec, ok := localprobe.EndpointSpecForBaseURL(kind, status.Endpoint)
 	if !ok {
-		if healthErr != nil {
-			return doctor.LLMStatus{FixHint: res.FixHint}, healthErr
+		if err := res.Backend.HealthCheck(ctx); err != nil {
+			return doctor.LLMStatus{FixHint: res.FixHint}, err
 		}
 		return status, nil
 	}
 
-	srv := localprobe.ProbeEndpoint(ctx, spec, probeOpts)
+	// Run backend health check and native model-list probe concurrently so a
+	// stalled /v1/models check cannot exhaust ctx before the native probe starts.
+	healthCh := make(chan error, 1)
+	probeCh := make(chan localprobe.Server, 1)
+	go func() {
+		healthCh <- res.Backend.HealthCheck(ctx)
+	}()
+	go func() {
+		probeCh <- localprobe.ProbeEndpoint(ctx, spec, probeOpts)
+	}()
+
+	healthErr := <-healthCh
+	srv := <-probeCh
+
 	if srv.Reachable && len(srv.Models) == 0 {
 		switch kind {
 		case localprobe.KindOllama:
@@ -618,10 +632,17 @@ func checkOnlineLLMHealth(
 		}
 		return doctor.LLMStatus{FixHint: localUnreachableFixHint(kind, status.Endpoint)}, healthErr
 	}
+	if !srv.Reachable && srv.Err != nil &&
+		(status.Provider == credentials.ProviderOllama || status.Provider == credentials.ProviderLMStudio || kind == localprobe.KindLMStudio) {
+		status.Warnings = append(status.Warnings, fmt.Sprintf(
+			"could not verify configured model on %s (probe failed: %v)",
+			srv.Name, sanitizeHintText(srv.Err.Error()),
+		))
+	}
 	if srv.Reachable && len(srv.Models) > 0 && !localprobe.HasModel(kind, srv.Models, status.Model) {
 		status.Warnings = append(status.Warnings, fmt.Sprintf(
 			"configured model %q not found on %s (available: %s)",
-			status.Model, srv.Name, strings.Join(srv.Models, ", "),
+			status.Model, srv.Name, strings.Join(formatTerminalSafeList(srv.Models), ", "),
 		))
 	}
 	return status, nil
@@ -655,41 +676,79 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 		if !srv.Reachable {
 			continue
 		}
+		baseURLFlag := ""
+		if !isDefaultLocalBaseURL(srv.Kind, srv.BaseURL) {
+			baseURLFlag = " OPENAI_BASE_URL=" + posixShellQuote(sanitizeHintText(srv.BaseURL))
+		}
 		if len(srv.Models) > 0 {
-			displayModels := make([]string, len(srv.Models))
-			for i, m := range srv.Models {
-				displayModels[i] = sanitizeHintText(m)
+			displayModels := formatTerminalSafeList(srv.Models)
+			if hasControlChars(srv.Models[0]) {
+				hints = append(hints, fmt.Sprintf(
+					"detected local %s (%s) — set CATEGORIZER_PROVIDER=%s%s and OPENAI_MODEL=<model>",
+					srv.Name, strings.Join(displayModels, ", "), srv.Kind, baseURLFlag,
+				))
+				continue
 			}
 			hints = append(hints, fmt.Sprintf(
-				"detected local %s (%s) — run 'itemize init' or set OPENAI_BASE_URL=%s OPENAI_MODEL=%s",
-				srv.Name, strings.Join(displayModels, ", "), posixShellQuote(srv.BaseURL), posixShellQuote(srv.Models[0]),
+				"detected local %s (%s) — set CATEGORIZER_PROVIDER=%s%s OPENAI_MODEL=%s",
+				srv.Name, strings.Join(displayModels, ", "), srv.Kind, baseURLFlag, posixShellQuote(srv.Models[0]),
 			))
 			continue
 		}
 		switch srv.Kind {
 		case localprobe.KindOllama:
 			hints = append(hints, fmt.Sprintf(
-				"detected local Ollama at %s (no models pulled) — run 'ollama pull llama3.2' then 'itemize init'",
-				srv.BaseURL,
+				"detected local Ollama at %s (no models pulled) — run 'ollama pull llama3.2' then set CATEGORIZER_PROVIDER=ollama%s OPENAI_MODEL=llama3.2",
+				srv.BaseURL, baseURLFlag,
 			))
 		case localprobe.KindLMStudio:
 			hints = append(hints, fmt.Sprintf(
-				"detected local LM Studio at %s (no models loaded) — load a model in LM Studio then run 'itemize init'",
-				srv.BaseURL,
+				"detected local LM Studio at %s (no models loaded) — load a model in LM Studio then set CATEGORIZER_PROVIDER=lmstudio%s OPENAI_MODEL=<model>",
+				srv.BaseURL, baseURLFlag,
 			))
 		default:
 			hints = append(hints, fmt.Sprintf(
-				"detected local %s at %s (no models available) — run 'itemize init'",
-				srv.Name, srv.BaseURL,
+				"detected local %s at %s (no models available) — set CATEGORIZER_PROVIDER=%s%s OPENAI_MODEL=<model>",
+				srv.Name, srv.BaseURL, srv.Kind, baseURLFlag,
 			))
 		}
 	}
 	return strings.Join(hints, "; ")
 }
 
+func isDefaultLocalBaseURL(kind localprobe.Kind, baseURL string) bool {
+	switch kind {
+	case localprobe.KindOllama:
+		return strings.EqualFold(strings.TrimRight(baseURL, "/"), localprobe.DefaultOllamaBaseURL)
+	case localprobe.KindLMStudio:
+		return strings.EqualFold(strings.TrimRight(baseURL, "/"), localprobe.DefaultLMStudioBaseURL)
+	default:
+		return false
+	}
+}
+
+func hasControlChars(s string) bool {
+	return strings.ContainsFunc(s, unicode.IsControl)
+}
+
+func formatTerminalSafe(s string) string {
+	if hasControlChars(s) {
+		return strconv.Quote(s)
+	}
+	return s
+}
+
+func formatTerminalSafeList(items []string) []string {
+	out := make([]string, len(items))
+	for i, item := range items {
+		out[i] = formatTerminalSafe(item)
+	}
+	return out
+}
+
 func sanitizeHintText(s string) string {
 	return strings.Map(func(r rune) rune {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) {
 			return ' '
 		}
 		return r

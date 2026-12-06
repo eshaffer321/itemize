@@ -1000,10 +1000,57 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 				require.Error(t, err)
 				assert.Nil(t, res.Backend)
 				assert.Contains(t, err.Error(), "requires a local model name")
-				assert.Contains(t, err.Error(), "run 'itemize init' or set OPENAI_MODEL=<local-model>")
-				assert.Contains(t, res.FixHint, "run 'itemize init' or set OPENAI_MODEL=<local-model>")
+				assert.Contains(t, err.Error(), "set OPENAI_MODEL=<local-model>")
+				assert.Contains(t, res.FixHint, "set OPENAI_MODEL=<local-model>")
 			})
 		}
+	})
+
+	t.Run("explicit OPENAI_BASE_URL and cfg.OpenAI.BaseURL override default and saved endpoints for local providers", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+
+		var authHeader atomic.Value
+		var hits atomic.Int32
+		customSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			authHeader.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[{"id":"llama3.2:latest"}]}`))
+		}))
+		defer customSrv.Close()
+
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  "http://127.0.0.1:1/v1",
+			Model:    "saved-model",
+		}))
+
+		// 1. cfg.OpenAI.BaseURL overrides saved Record.BaseURL when OPENAI_BASE_URL env is empty.
+		t.Setenv("CATEGORIZER_PROVIDER", "ollama")
+		t.Setenv("OPENAI_MODEL", "llama3.2:latest")
+		t.Setenv("OPENAI_API_KEY", "sk-unrelated-cloud-key")
+		resCfg, err := ResolveBackendWithStore(&config.Config{
+			OpenAI: config.OpenAIConfig{BaseURL: customSrv.URL + "/v1"},
+		}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, customSrv.URL+"/v1", resCfg.Backend.Endpoint())
+		require.NoError(t, resCfg.Backend.HealthCheck(t.Context()))
+		assert.Equal(t, int32(1), hits.Load())
+		assert.Equal(t, "", authHeader.Load())
+
+		// 2. OPENAI_BASE_URL env overrides cfg.OpenAI.BaseURL, Record.BaseURL, and default endpoint.
+		t.Setenv("OPENAI_BASE_URL", customSrv.URL+"/v1")
+		resEnv, err := ResolveBackendWithStore(&config.Config{
+			OpenAI: config.OpenAIConfig{BaseURL: "http://127.0.0.1:2/v1"},
+		}, newStore(t), discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, resEnv.Source)
+		assert.Equal(t, customSrv.URL+"/v1", resEnv.Backend.Endpoint())
+		require.NoError(t, resEnv.Backend.HealthCheck(t.Context()))
+		assert.Equal(t, int32(2), hits.Load())
+		assert.Equal(t, "", authHeader.Load())
 	})
 
 	t.Run("stored KindLocal record activates via SetActive and follows OPENAI_MODEL > config.yaml > Record.Model", func(t *testing.T) {

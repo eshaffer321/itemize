@@ -3,6 +3,7 @@ package localprobe
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -213,6 +214,27 @@ func TestProbeEndpoint_InvalidResponsesAndErrors(t *testing.T) {
 	})
 
 	t.Run("timeout exceeding 150ms default", func(t *testing.T) {
+		var capturedBudget time.Duration
+		var hasDeadline bool
+		fakeClient := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				var deadline time.Time
+				deadline, hasDeadline = r.Context().Deadline()
+				if hasDeadline {
+					capturedBudget = time.Until(deadline)
+				}
+				return nil, context.DeadlineExceeded
+			}),
+		}
+		budgetRes := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: "http://127.0.0.1:11434/api/tags",
+		}, Options{HTTPClient: fakeClient})
+		assert.False(t, budgetRes.Reachable)
+		assert.True(t, hasDeadline)
+		assert.Greater(t, capturedBudget, time.Duration(0))
+		assert.LessOrEqual(t, capturedBudget, 150*time.Millisecond)
+
 		received := make(chan struct{})
 		slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 			close(received)
@@ -335,6 +357,72 @@ func TestProbeEndpoint_NonLoopbackRejectedBeforeDial(t *testing.T) {
 			assert.False(t, dialed.Load(), "must reject non-loopback target before dialing")
 		})
 	}
+}
+
+func TestProbeEndpoint_DialTimeLoopbackEnforcement(t *testing.T) {
+	nonLoopbackLookup := func(_ context.Context, _ string) ([]net.IPAddr, error) {
+		return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+	}
+
+	t.Run("default transport rejects localhost resolving to non-loopback IP before dialing", func(t *testing.T) {
+		var dialed atomic.Bool
+		tr := &http.Transport{
+			DialContext: func(_ context.Context, _, _ string) (net.Conn, error) {
+				dialed.Store(true)
+				return nil, errors.New("unexpected dial")
+			},
+		}
+		res := probeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: "http://localhost:11434/api/tags",
+		}, Options{HTTPClient: &http.Client{Transport: tr}}, nonLoopbackLookup)
+		assert.False(t, res.Reachable)
+		assert.ErrorContains(t, res.Err, "non-loopback")
+		assert.False(t, dialed.Load())
+	})
+
+	t.Run("custom RoundTripper rejects localhost resolving to non-loopback IP before sending request", func(t *testing.T) {
+		var sent atomic.Bool
+		client := &http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				sent.Store(true)
+				return nil, errors.New("unexpected request")
+			}),
+		}
+		res := probeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: "http://localhost:11434/api/tags",
+		}, Options{HTTPClient: client}, nonLoopbackLookup)
+		assert.False(t, res.Reachable)
+		assert.ErrorContains(t, res.Err, "non-loopback")
+		assert.False(t, sent.Load())
+	})
+
+	t.Run("resolveLoopbackIPs and loopbackDialControl reject invalid and non-loopback inputs", func(t *testing.T) {
+		_, err := resolveLoopbackIPs(context.Background(), "", nil)
+		assert.ErrorContains(t, err, "empty dial host")
+
+		_, err = resolveLoopbackIPs(context.Background(), "192.168.1.50", nil)
+		assert.ErrorContains(t, err, "non-loopback dial address")
+
+		ips, err := resolveLoopbackIPs(context.Background(), "127.0.0.1", nil)
+		require.NoError(t, err)
+		assert.Equal(t, []net.IP{net.ParseIP("127.0.0.1")}, ips)
+
+		_, err = resolveLoopbackIPs(context.Background(), "localhost", func(context.Context, string) ([]net.IPAddr, error) {
+			return nil, errors.New("dns failure")
+		})
+		assert.ErrorContains(t, err, "dns failure")
+
+		_, err = resolveLoopbackIPs(context.Background(), "localhost", func(context.Context, string) ([]net.IPAddr, error) {
+			return nil, nil
+		})
+		assert.ErrorContains(t, err, "no IP addresses resolved")
+
+		require.NoError(t, loopbackDialControl("tcp", "127.0.0.1:11434", nil))
+		assert.ErrorContains(t, loopbackDialControl("tcp", "192.168.1.1:11434", nil), "non-loopback")
+		assert.ErrorContains(t, loopbackDialControl("tcp", "bad-addr", nil), "invalid dial address")
+	})
 }
 
 func TestHelpers_DetectKind_EndpointSpec_HasModel(t *testing.T) {

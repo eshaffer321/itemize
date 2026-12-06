@@ -17,10 +17,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
@@ -116,6 +118,10 @@ func Discover(ctx context.Context, opts Options) []Server {
 // ProbeEndpoint validates that spec targets a loopback address, performs a single
 // HTTP GET with redirect refusal and a bounded body read, and parses models.
 func ProbeEndpoint(ctx context.Context, spec EndpointSpec, opts Options) Server {
+	return probeEndpoint(ctx, spec, opts, nil)
+}
+
+func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupIP lookupIPFunc) Server {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -142,7 +148,7 @@ func ProbeEndpoint(ctx context.Context, spec EndpointSpec, opts Options) Server 
 		timeout = DefaultTimeout
 	}
 
-	client := newProbeHTTPClient(opts.HTTPClient, timeout)
+	client := newProbeHTTPClient(opts.HTTPClient, timeout, lookupIP)
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -314,7 +320,9 @@ func validateLoopbackURL(raw, label string) error {
 	return nil
 }
 
-func newProbeHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
+type lookupIPFunc func(ctx context.Context, host string) ([]net.IPAddr, error)
+
+func newProbeHTTPClient(base *http.Client, timeout time.Duration, lookupIP lookupIPFunc) *http.Client {
 	var client http.Client
 	if base != nil {
 		client = *base
@@ -323,7 +331,127 @@ func newProbeHTTPClient(base *http.Client, timeout time.Duration) *http.Client {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return errors.New("redirects are not allowed for local server probes")
 	}
+	client.Transport = wrapLoopbackTransport(client.Transport, timeout, lookupIP)
 	return &client
+}
+
+func wrapLoopbackTransport(base http.RoundTripper, timeout time.Duration, lookupIP lookupIPFunc) http.RoundTripper {
+	if base == nil {
+		var tr *http.Transport
+		if def, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr = def.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tr.DialContext = newLoopbackDialContext(nil, timeout, lookupIP)
+		return tr
+	}
+
+	if tr, ok := base.(*http.Transport); ok {
+		cloned := tr.Clone()
+		cloned.DialContext = newLoopbackDialContext(cloned.DialContext, timeout, lookupIP)
+		return cloned
+	}
+
+	return &loopbackCheckRoundTripper{
+		inner:    base,
+		lookupIP: lookupIP,
+	}
+}
+
+type loopbackCheckRoundTripper struct {
+	inner    http.RoundTripper
+	lookupIP lookupIPFunc
+}
+
+func (rt *loopbackCheckRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil || req.URL == nil {
+		return nil, errors.New("missing request URL")
+	}
+	if _, err := resolveLoopbackIPs(req.Context(), req.URL.Hostname(), rt.lookupIP); err != nil {
+		return nil, err
+	}
+	return rt.inner.RoundTrip(req)
+}
+
+func newLoopbackDialContext(
+	origDial func(ctx context.Context, network, addr string) (net.Conn, error),
+	timeout time.Duration,
+	lookupIP lookupIPFunc,
+) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialFn := origDial
+	if dialFn == nil {
+		dialer := &net.Dialer{
+			Timeout: timeout,
+			Control: loopbackDialControl,
+		}
+		dialFn = dialer.DialContext
+	}
+	return func(dctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid dial address: %w", err)
+		}
+		ips, err := resolveLoopbackIPs(dctx, host, lookupIP)
+		if err != nil {
+			return nil, err
+		}
+		var lastErr error
+		for _, ip := range ips {
+			if err := dctx.Err(); err != nil {
+				return nil, err
+			}
+			conn, dialErr := dialFn(dctx, network, net.JoinHostPort(ip.String(), port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
+func resolveLoopbackIPs(ctx context.Context, host string, lookupIP lookupIPFunc) ([]net.IP, error) {
+	trimmed := strings.TrimSpace(host)
+	if trimmed == "" {
+		return nil, errors.New("refusing empty dial host")
+	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		if !ip.IsLoopback() {
+			return nil, fmt.Errorf("refusing non-loopback dial address %q", ip.String())
+		}
+		return []net.IP{ip}, nil
+	}
+	if lookupIP == nil {
+		lookupIP = net.DefaultResolver.LookupIPAddr
+	}
+	addrs, err := lookupIP(ctx, trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for %q", trimmed)
+	}
+	ips := make([]net.IP, 0, len(addrs))
+	for _, a := range addrs {
+		if a.IP == nil || !a.IP.IsLoopback() {
+			return nil, fmt.Errorf("refusing non-loopback resolved address for %q", trimmed)
+		}
+		ips = append(ips, a.IP)
+	}
+	return ips, nil
+}
+
+func loopbackDialControl(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid dial address: %w", err)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("refusing non-loopback dial address %q", host)
+	}
+	return nil
 }
 
 func parseModels(kind Kind, body []byte) ([]string, error) {

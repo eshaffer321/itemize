@@ -448,7 +448,7 @@ func buildChatGPTBackendWithSource(cfg *config.Config, store credentials.Store, 
 	return newChatDiagnosticBackend(providerChatGPT, model, raw, logger, true), nil, CredentialSourceAuthStore, nil
 }
 
-const localBackendFixHint = "run 'itemize init' or set OPENAI_MODEL=<local-model>"
+const localBackendFixHint = "set OPENAI_MODEL=<local-model> (or openai.model in config.yaml)"
 
 func isLocalStoreRecordConfigured(rec *credentials.Record) bool {
 	if rec == nil {
@@ -479,13 +479,17 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 		}
 	}
 
-	baseURLRaw := defaultBaseURL
-	if rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
+	baseURLRaw, baseURLSource := firstEnvOrConfig(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL")
+	if baseURLRaw == "" && rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
 		baseURLRaw = strings.TrimSpace(rec.BaseURL)
+		baseURLSource = CredentialSourceAuthStore
+	}
+	if baseURLRaw == "" {
+		baseURLRaw = defaultBaseURL
 	}
 	baseURL, _, urlErr := resolveOpenAIBaseURL(baseURLRaw, false)
 	if urlErr != nil {
-		if rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
+		if baseURLSource == CredentialSourceAuthStore {
 			reason := strings.TrimPrefix(urlErr.Error(), "invalid OPENAI_BASE_URL: ")
 			return nil, nil, "", fmt.Errorf("invalid saved %s base URL (Record.BaseURL): %s", provider, reason)
 		}
@@ -817,10 +821,13 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 		}
 		return CredentialSourceConfig
 	case providerOllama, providerLMStudio:
+		if _, envSrc := firstEnvOrConfig("", "OPENAI_BASE_URL"); envSrc == CredentialSourceEnv {
+			return CredentialSourceEnv
+		}
 		if isLocalStoreRecordConfigured(lookupStoreRecord(store, provider)) {
 			return CredentialSourceAuthStore
 		}
-		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "OPENAI_MODEL"); src == CredentialSourceEnv {
+		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "OPENAI_BASE_URL", "OPENAI_MODEL"); src == CredentialSourceEnv {
 			return CredentialSourceEnv
 		}
 		return CredentialSourceConfig
