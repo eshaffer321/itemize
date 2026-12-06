@@ -27,6 +27,7 @@ Commands:
   costco      Sync Costco orders
   walmart     Sync Walmart orders
   target      Sync Target in-store and online orders
+  homedepot   Sync Home Depot in-store and online orders
   target set-session -account <name>
               Save a target.com login from a DevTools 'Copy as cURL' read on stdin
   target refresh -account <name>
@@ -55,7 +56,7 @@ Commands:
   version     Print version, commit, and build date (also: -version, --version)
 
 Status / History Flags:
-  -provider name   Filter by provider (e.g. walmart, costco, amazon, target)
+  -provider name   Filter by provider (e.g. walmart, costco, amazon, target, homedepot)
   -status state    Filter history by status (success, pending, provisional, failed, skipped)
   -days int        Lookback window in days (status default 30, history default 0 = all time)
   -limit int       Maximum history rows to display (default 50, max 500)

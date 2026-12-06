@@ -242,7 +242,7 @@ func ClassifyErrorKindForProvider(err error, provider string) string {
 
 func isRetailProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "walmart", "costco", "amazon", "target":
+	case "walmart", "costco", "amazon", "target", "homedepot":
 		return true
 	default:
 		return false

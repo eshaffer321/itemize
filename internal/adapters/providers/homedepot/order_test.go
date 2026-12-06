@@ -20,10 +20,10 @@ func TestOrder_GetID_OnlineUsesOrderNumber(t *testing.T) {
 
 func TestOrder_GetID_InstoreUsesComposite(t *testing.T) {
 	o := &Order{
-		summary: hdgo.OrderSummary{StoreNumber: "0100", TransactionID: "TXN-42", OrderOrigin: "instore"},
+		summary: hdgo.OrderSummary{StoreNumber: "0100", RegisterNumber: "07", SalesDate: "2026-07-02T15:04:05Z", TransactionID: "TXN-42", OrderOrigin: "instore"},
 		detail:  hdgo.OrderDetail{OrderNumber: "", OrderOrigin: "instore"},
 	}
-	assert.Equal(t, "hd-instore-0100-TXN-42", o.GetID())
+	assert.Equal(t, "hd-instore-0100-07-2026-07-02-TXN-42", o.GetID())
 }
 
 func TestOrder_GetID_EmptyWhenNoIdentifier(t *testing.T) {

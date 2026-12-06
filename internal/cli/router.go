@@ -446,7 +446,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			return code
 		}
 		return ExitCodeOK
-	case "costco", "walmart", "amazon", "target":
+	case "costco", "walmart", "amazon", "target", "homedepot":
 		return r.runProvider(ctx, command, rest, stdin, stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stdout, "Unknown provider: %s\n", command)
@@ -872,7 +872,7 @@ func learnTelemetryTags(flags LearnFlags) map[string]string {
 		"json":          fmt.Sprintf("%t", flags.JSON),
 	}
 	switch p := strings.ToLower(strings.TrimSpace(flags.Provider)); p {
-	case "walmart", "costco", "amazon", "target":
+	case "walmart", "costco", "amazon", "target", "homedepot":
 		tags["provider"] = p
 	}
 	return tags
@@ -1101,6 +1101,8 @@ func defaultRunProviderSync(
 		provider, err = NewAmazonProviderWithLogger(cfg, rootLogger, account)
 	case "target":
 		provider, err = NewTargetProviderWithContext(ctx, cfg, rootLogger, account)
+	case "homedepot":
+		provider, err = NewHomeDepotProviderWithLogger(cfg, rootLogger)
 	default:
 		return nil, &stagedError{stage: "provider_create", err: fmt.Errorf("unknown provider: %s", providerName)}
 	}

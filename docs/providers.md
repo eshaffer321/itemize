@@ -169,6 +169,10 @@ When Walmart splits a single order across multiple deliveries or card charges, `
 
 ---
 
+## Home Depot
+
+Home Depot uses browser cookie replay: export your logged-in homedepot.com cookies to `~/.homedepot-api/cookies.json` (or set `HOMEDEPOT_COOKIE_FILE`). Online orders and in-store receipts are both synced. Full walkthrough, config, and troubleshooting: [docs/homedepot-specifics.md](homedepot-specifics.md).
+
 ## Verify all logins
 
 Run `itemize doctor` at any time to validate SQLite storage, `MONARCH_COOKIE`, your LLM API key, categorization rules, and every discovered retailer session in parallel:

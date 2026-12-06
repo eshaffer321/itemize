@@ -35,27 +35,36 @@ itemize homedepot -dry-run -days 14 -verbose    # preview
 itemize homedepot -days 14                      # apply
 itemize homedepot -days 14 -max 5               # cap at 5 orders
 itemize homedepot -days 14 -force               # reprocess already-processed orders
+itemize homedepot -dry-run -order-id WD00000000 # one order (online number or hd-instore-... ID)
+itemize sync -dry-run -providers homedepot      # via the multi-provider runner
+itemize doctor -providers homedepot             # check the cookie file and session
 ```
+
+Home Depot also works with `POST /api/sync` (`"provider": "homedepot"`) under `itemize serve`, and with `itemize owners set homedepot <owner>`.
+
+`-order-id` searches the last ~24 months of purchase history for a matching online order number or in-store ID (as shown in sync output), then fetches only that order.
 
 Config via `config.yaml`:
 
 ```yaml
 providers:
   homedepot:
-    enabled: true
-    lookback_days: 14
-    max_orders: 0        # 0 = no cap
+    enabled: true        # include in `itemize sync`
+    rate_limit: 1s       # pause between order-detail requests
+    lookback_days: 14    # `itemize sync` default; `itemize homedepot` uses -days
+    max_orders: 0        # `itemize sync` default; 0 = no cap
     cookie_file: ""      # empty = ~/.homedepot-api/cookies.json
+    owner: ""            # optional Monarch transaction owner
 ```
 
-Or env vars: `HOMEDEPOT_LOOKBACK_DAYS`, `HOMEDEPOT_MAX_ORDERS`, `HOMEDEPOT_COOKIE_FILE`.
+Or env vars: `HOMEDEPOT_LOOKBACK_DAYS`, `HOMEDEPOT_MAX_ORDERS`, `HOMEDEPOT_COOKIE_FILE`. As with the other providers, `lookback_days` and `max_orders` set the defaults for `itemize sync`; a single-provider run uses its `-days` and `-max` flags.
 
 ## Both online and in-store orders are supported
 
 Home Depot's API returns two response shapes:
 
 - **Online** — `orderOrigin: "online"`, keyed by `orderNumber` (e.g. `WD00000000`).
-- **In-store** — `orderOrigin: "instore"`, no `orderNumber`; the client uses a `hd-instore-{storeNumber}-{transactionId}` composite for dedup.
+- **In-store** — `orderOrigin: "instore"`, no `orderNumber`; itemize uses the full receipt identity `hd-instore-{storeNumber}-{registerNumber}-{YYYY-MM-DD}-{transactionId}` for dedup. Transaction IDs repeat across registers and days, so all four parts are required; a receipt missing any of them is skipped with a warning rather than stored under an ambiguous ID.
 
 Both flow through the same categorizer + splitter downstream.
 
@@ -69,7 +78,9 @@ If your bank labels Home Depot differently in Monarch (e.g. `"HD SUPPLY"`), file
 
 - **24-month history cap.** Home Depot's API only returns roughly the last 24 months regardless of `-days`. Older orders are unreachable.
 - **No programmatic login.** homedepot.com is Akamai-protected and blocks headless browsers. Cookie replay works; automated login does not.
-- **MFA step-up invalidates the cookie.** Any MFA event on your account (new-device flag, quarterly re-verify, etc.) invalidates the exported cookies. Symptom: `AuthError: home depot auth failed (status 401)`. Fix: re-export cookies from a fresh logged-in session.
+- **MFA step-up invalidates the cookie.** Any MFA event on your account (new-device flag, quarterly re-verify, etc.) invalidates the exported cookies. Symptom: `home depot auth failed (status 401)`; the sync stops on the first auth failure. Fix: re-export cookies from a fresh logged-in session.
+- **Refunds are not synced yet.** `SupportsRefunds()` is false; returns stay as originally split.
+- **Error messages are deliberately terse.** Cookie paths and API response bodies are stripped so they cannot reach crash reporting. Use `-verbose` and `itemize doctor -providers homedepot` locally for detail.
 - **`orginalOrderedQuantity` typo.** The upstream JSON key really is spelled that way (missing the "i"). Exposed via `LineItem.OriginalOrderedQty`.
 
 ## Troubleshooting
@@ -78,8 +89,9 @@ If your bank labels Home Depot differently in Monarch (e.g. `"HD SUPPLY"`), file
 |---|---|---|
 | `THD_CUSTOMER cookie not found in jar` | Cookies exported while logged out. | Log in, re-export. |
 | `home depot auth failed (status 401 or 403)` | Cookies expired or MFA event invalidated the session. | Re-export from a fresh logged-in session. |
-| `home depot API rate-limited the request` | Too many requests too fast. | Client already paces itself; back off and retry after a minute. |
-| `home depot API returned status 5xx` | Home Depot backend issue or schema change. | Retry; if persistent, file an issue with a scrubbed reproduction. |
+| `home depot API rate-limited the request` | Throttling outlasted itemize's retries (3 attempts with backoff). | Wait a few minutes, or raise `providers.homedepot.rate_limit`. |
+| `home depot API returned status 5xx` | Home Depot backend issue or schema change. The sync stops instead of skipping every order. | Retry; if persistent, file an issue with a scrubbed reproduction. |
+| `failed to fetch any home depot order details (N skipped)` | Every order in the window failed individually (4xx or malformed response). | Run with `-verbose` to see each order's status; likely a schema change. |
 | Orders older than 24 months not returned | API's own cap. | Expected — cannot be worked around. |
 
 ## Attribution

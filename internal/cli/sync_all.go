@@ -342,6 +342,8 @@ func createProviderForTarget(ctx context.Context, cfg *config.Config, rootLogger
 		return NewCostcoProviderWithLogger(cfg, rootLogger)
 	case targets.ProviderWalmart:
 		return NewWalmartProviderWithLogger(cfg, rootLogger)
+	case targets.ProviderHomeDepot:
+		return NewHomeDepotProviderWithLogger(cfg, rootLogger)
 	case targets.ProviderAmazon:
 		return NewAmazonProviderExact(cfg, rootLogger, target.Account)
 	case targets.ProviderTarget:

@@ -19,17 +19,61 @@ type Order struct {
 	detail  hdgo.OrderDetail
 }
 
-// GetID returns a stable unique identifier. Online orders use orderNumber
-// directly; in-store orders use a composite of store number and transaction
-// ID (both surfaced on the summary but empty on the detail).
+// GetID returns a stable unique identifier, used as the dedup key in
+// processing_records. Online orders use orderNumber. In-store receipts have
+// no orderNumber, so the ID is the full receipt identity homedepot-go needs to
+// fetch the receipt: store, register, normalized sale date, and transaction
+// ID. Transaction IDs repeat across registers and days, so dropping any part
+// could make a second purchase look already processed.
+//
+// Returns "" when the identity is incomplete; FetchOrders rejects those
+// orders rather than persisting an ambiguous key.
 func (o *Order) GetID() string {
 	if o.detail.OrderNumber != "" {
 		return o.detail.OrderNumber
 	}
-	if o.summary.TransactionID != "" {
-		return fmt.Sprintf("hd-instore-%s-%s", o.summary.StoreNumber, o.summary.TransactionID)
+	return summaryID(o.summary)
+}
+
+// summaryID derives the dedup ID from an order-history summary alone, so
+// incomplete identities can be rejected before fetching details and
+// -order-id lookups can match without fetching every order.
+func summaryID(s hdgo.OrderSummary) string {
+	if len(s.OrderNumbers) > 0 {
+		if n := strings.TrimSpace(s.OrderNumbers[0]); n != "" {
+			return n
+		}
 	}
-	return ""
+	store := strings.TrimSpace(s.StoreNumber)
+	register := strings.TrimSpace(s.RegisterNumber)
+	txn := strings.TrimSpace(s.TransactionID)
+	day := normalizeSaleDate(s.SalesDate)
+	if store == "" || register == "" || txn == "" || day == "" {
+		return ""
+	}
+	return fmt.Sprintf("hd-instore-%s-%s-%s-%s", store, register, day, txn)
+}
+
+// normalizeSaleDate reduces Home Depot's salesDate (RFC3339, millisecond, or
+// date-only) to YYYY-MM-DD so the same receipt always yields the same ID.
+func normalizeSaleDate(raw string) string {
+	t := parseSalesDate(strings.TrimSpace(raw))
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format("2006-01-02")
+}
+
+func parseSalesDate(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05.000Z", "2006-01-02"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
 }
 
 // GetDate parses the ISO-8601 salesDate the API returns. Home Depot has
@@ -40,15 +84,7 @@ func (o *Order) GetDate() time.Time {
 	if raw == "" {
 		raw = o.summary.SalesDate
 	}
-	if raw == "" {
-		return time.Time{}
-	}
-	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04:05.000Z", "2006-01-02"} {
-		if t, err := time.Parse(layout, raw); err == nil {
-			return t
-		}
-	}
-	return time.Time{}
+	return parseSalesDate(raw)
 }
 
 func (o *Order) GetTotal() float64    { return o.detail.GrandTotalAmount }

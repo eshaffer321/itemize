@@ -83,21 +83,7 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 			return rootLogger
 		}
 
-		// Create provider factory map
-		providerFactory := map[string]service.ProviderFactory{
-			"walmart": func(_ context.Context, c *config.Config, _ string, verbose bool) (providers.OrderProvider, error) {
-				return NewWalmartProviderWithLogger(c, jobBaseLogger(c, verbose))
-			},
-			"costco": func(_ context.Context, c *config.Config, _ string, verbose bool) (providers.OrderProvider, error) {
-				return NewCostcoProviderWithLogger(c, jobBaseLogger(c, verbose))
-			},
-			"amazon": func(_ context.Context, c *config.Config, account string, verbose bool) (providers.OrderProvider, error) {
-				return NewAmazonProviderWithLogger(c, jobBaseLogger(c, verbose), account)
-			},
-			"target": func(jobCtx context.Context, c *config.Config, account string, verbose bool) (providers.OrderProvider, error) {
-				return NewTargetProviderWithContext(jobCtx, c, jobBaseLogger(c, verbose), ResolveTargetAccount(c, account))
-			},
-		}
+		providerFactory := newServeProviderFactory(jobBaseLogger)
 
 		// Create sync service
 		syncService = service.NewSyncService(cfg, serviceClients, store, rootLogger, providerFactory)
@@ -105,7 +91,7 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 		// Start background cleanup for stale jobs (checks every 5 minutes)
 		syncService.StartBackgroundCleanup(5 * time.Minute)
 
-		logger.Info("sync service initialized", "providers", []string{"walmart", "costco", "amazon", "target"})
+		logger.Info("sync service initialized", "providers", []string{"walmart", "costco", "amazon", "target", "homedepot"})
 	}
 
 	// Create API config
@@ -165,4 +151,29 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 	<-done
 	logger.Info("server stopped")
 	return nil
+}
+
+// newServeProviderFactory returns the providers POST /api/sync accepts.
+// jobBaseLogger picks the base logger for a job; nil uses the default logger.
+func newServeProviderFactory(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
+	if jobBaseLogger == nil {
+		jobBaseLogger = func(*config.Config, bool) *slog.Logger { return slog.Default() }
+	}
+	return map[string]service.ProviderFactory{
+		"walmart": func(_ context.Context, c *config.Config, _ string, verbose bool) (providers.OrderProvider, error) {
+			return NewWalmartProviderWithLogger(c, jobBaseLogger(c, verbose))
+		},
+		"costco": func(_ context.Context, c *config.Config, _ string, verbose bool) (providers.OrderProvider, error) {
+			return NewCostcoProviderWithLogger(c, jobBaseLogger(c, verbose))
+		},
+		"amazon": func(_ context.Context, c *config.Config, account string, verbose bool) (providers.OrderProvider, error) {
+			return NewAmazonProviderWithLogger(c, jobBaseLogger(c, verbose), account)
+		},
+		"target": func(jobCtx context.Context, c *config.Config, account string, verbose bool) (providers.OrderProvider, error) {
+			return NewTargetProviderWithContext(jobCtx, c, jobBaseLogger(c, verbose), ResolveTargetAccount(c, account))
+		},
+		"homedepot": func(_ context.Context, c *config.Config, _ string, verbose bool) (providers.OrderProvider, error) {
+			return NewHomeDepotProviderWithLogger(c, jobBaseLogger(c, verbose))
+		},
+	}
 }
