@@ -901,9 +901,8 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, int32(1), refreshCalls.Load())
 
-		// Storage recovers -> pending Set succeeds even if the immediate reload Get fails.
+		// Storage recovers -> pending Set succeeds and returns rotated token without another exchange.
 		fStore.failSet.Store(false)
-		fStore.armGetFailAfterSet.Store(true)
 		tok, _, err := c.validAccessToken(context.Background(), false, "")
 		require.NoError(t, err)
 		assert.Equal(t, "rotated-access-1", tok)
@@ -949,6 +948,68 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		assert.Equal(t, int32(2), refreshCalls.Load())
 		assert.Nil(t, c.pendingRefresh)
 		assert.Empty(t, c.pendingFromGen)
+	})
+
+	t.Run("expired pending replacement propagates reload Get failure without losing rotated token", func(t *testing.T) {
+		curNow := now
+		baseStore := newTestCredStore(t)
+		fStore := &faultySetStore{inner: baseStore}
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-tok",
+			RefreshToken: "ref-1",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    curNow.Add(-5 * time.Minute),
+		}))
+
+		var refreshCalls atomic.Int32
+		var seenRefreshTokens []string
+		var mu sync.Mutex
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			form, _ := url.ParseQuery(string(body))
+			n := refreshCalls.Add(1)
+			mu.Lock()
+			seenRefreshTokens = append(seenRefreshTokens, form.Get("refresh_token"))
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"rotated-access-%d","refresh_token":"rotated-ref-%d","expires_in":3600}`, n, n)
+		}))
+		defer srv.Close()
+
+		c := NewSIWCClient(SIWCOptions{
+			AuthBaseURL: srv.URL,
+			Store:       fStore,
+			Now:         func() time.Time { return curNow },
+		})
+
+		// First exchange fails store.Set and stores pending replacement.
+		fStore.failSet.Store(true)
+		_, _, err := c.validAccessToken(context.Background(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(1), refreshCalls.Load())
+
+		// Advance clock past pending replacement's ExpiresAt, recover Set, and fail reload Get.
+		curNow = curNow.Add(2 * time.Hour)
+		fStore.failSet.Store(false)
+		fStore.armGetFailAfterSet.Store(true)
+		_, _, err = c.validAccessToken(context.Background(), false, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "reload ChatGPT credentials")
+		assert.Equal(t, int32(1), refreshCalls.Load(), "must not exchange stale pre-reload WriteID snapshot")
+		assert.Nil(t, c.pendingRefresh)
+		assert.Empty(t, c.pendingFromGen)
+
+		// Next call reads the saved replacement from storage and rotates from rotated-ref-1 cleanly.
+		tok2, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-2", tok2)
+		assert.Equal(t, int32(2), refreshCalls.Load())
+		mu.Lock()
+		assert.Equal(t, []string{"ref-1", "rotated-ref-1"}, seenRefreshTokens)
+		mu.Unlock()
 	})
 }
 
