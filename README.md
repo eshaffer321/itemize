@@ -95,8 +95,8 @@ Every [GitHub Release](https://github.com/eshaffer321/itemize/releases) includes
 5. **Verify macOS code signature and notarization** (macOS only):
 
    ```bash
-   codesign --verify --deep --strict "$(command -v itemize)"
-   spctl --assess --type execute "$(command -v itemize)"
+   codesign --verify --deep --strict -v "$(command -v itemize)"
+   codesign --verify --strict -R="notarized" --check-notarization -v "$(command -v itemize)"
    ```
 
 > If any check above fails or a release is missing its provenance attestation, signature, or checksums, treat verification as failed and do not run the downloaded binary.
