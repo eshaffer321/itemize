@@ -1,0 +1,754 @@
+package openai
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
+	"github.com/eshaffer321/itemize/internal/application/auth"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+)
+
+const (
+	// DefaultSIWCAuthBaseURL is OpenAI's Sign in with ChatGPT OAuth origin.
+	DefaultSIWCAuthBaseURL = "https://auth.openai.com"
+
+	siwcAuthorizePath   = "/api/accounts/authorize"
+	siwcTokenPath       = "/api/accounts/oauth/token"
+	siwcDynamicClientID = "dynamic_agent_client"
+	siwcResource        = "https://api.openai.com/v1"
+	siwcScopeDirect     = "chatgpt.tokens.use.direct"
+	siwcRequestedScopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
+	siwcAgentNameHint   = "itemize"
+	siwcRefreshSkew     = 60 * time.Second
+	siwcFallbackHint    = "run 'itemize auth login openrouter' (free tier available) or set OPENAI_API_KEY"
+)
+
+// SIWCOptions configures SIWCAuthProvider and SIWCClient for production and tests.
+type SIWCOptions struct {
+	AuthBaseURL      string
+	APIBaseURL       string
+	HostIDPath       string
+	Store            credentials.Store
+	Logger           *slog.Logger
+	Now              func() time.Time
+	HTTPClient       *http.Client
+	StreamHTTPClient *http.Client
+	Model            string
+}
+
+type siwcTokenResponse struct {
+	AccessToken      string `json:"access_token"`
+	RefreshToken     string `json:"refresh_token"`
+	ExpiresIn        int64  `json:"expires_in"`
+	Scope            string `json:"scope"`
+	TokenType        string `json:"token_type"`
+	ClientID         string `json:"client_id"`
+	Error            string `json:"error"`
+	ErrorDescription string `json:"error_description"`
+}
+
+// SIWCAuthProvider implements auth.AuthProvider for OpenAI Sign in with ChatGPT.
+type SIWCAuthProvider struct {
+	authBaseURL string
+	apiBaseURL  string
+	hostIDPath  string
+	store       credentials.Store
+	logger      *slog.Logger
+	now         func() time.Time
+	httpClient  *http.Client
+}
+
+var _ auth.AuthProvider = (*SIWCAuthProvider)(nil)
+
+// NewSIWCAuthProvider creates a Sign in with ChatGPT auth.AuthProvider.
+func NewSIWCAuthProvider(opts SIWCOptions) *SIWCAuthProvider {
+	authBaseURL := strings.TrimRight(strings.TrimSpace(opts.AuthBaseURL), "/")
+	if authBaseURL == "" {
+		authBaseURL = DefaultSIWCAuthBaseURL
+	}
+	apiBaseURL := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
+	if apiBaseURL == "" {
+		apiBaseURL = DefaultBaseURL
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = newHTTPClient("siwc", 30*time.Second)
+	}
+	return &SIWCAuthProvider{
+		authBaseURL: authBaseURL,
+		apiBaseURL:  apiBaseURL,
+		hostIDPath:  strings.TrimSpace(opts.HostIDPath),
+		store:       opts.Store,
+		logger:      opts.Logger,
+		now:         nowFn,
+		httpClient:  httpClient,
+	}
+}
+
+// Name returns the canonical provider key ("chatgpt").
+func (p *SIWCAuthProvider) Name() string {
+	return credentials.ProviderChatGPT
+}
+
+// DisplayName returns the human-readable provider label.
+func (p *SIWCAuthProvider) DisplayName() string {
+	return "ChatGPT (Sign in with ChatGPT)"
+}
+
+// StartLogin initiates the 127.0.0.1 PKCE Sign in with ChatGPT authorization flow.
+func (p *SIWCAuthProvider) StartLogin(ctx context.Context, opts auth.LoginOptions) (*auth.PendingFlow, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	hostID, err := credentials.LoadOrCreateHostID(p.hostIDPath)
+	if err != nil {
+		return nil, fmt.Errorf("load ChatGPT host ID: %w", err)
+	}
+
+	clientID := siwcDynamicClientID
+	storedClientID := ""
+	if p.store != nil {
+		if existing, getErr := p.store.Get(ctx, credentials.ProviderChatGPT); getErr == nil && existing != nil {
+			if trimmed := strings.TrimSpace(existing.ClientID); trimmed != "" {
+				clientID = trimmed
+				storedClientID = trimmed
+			}
+		}
+	}
+
+	pkce, err := oauth.GeneratePKCE()
+	if err != nil {
+		return nil, err
+	}
+	state, err := oauth.GenerateState()
+	if err != nil {
+		return nil, err
+	}
+
+	listener, err := oauth.StartLoopback(ctx, oauth.CallbackConfig{
+		CallbackPath:        "/auth/callback",
+		Timeout:             opts.Timeout,
+		ExpectedState:       state,
+		AllowStatelessError: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	redirectURI := listener.RedirectURI()
+	authURL, err := p.buildAuthorizeURL(clientID, redirectURI, pkce.Challenge, state, hostID)
+	if err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
+
+	modelOverride := strings.TrimSpace(opts.Model)
+	return &auth.PendingFlow{
+		Provider:    credentials.ProviderChatGPT,
+		DisplayName: p.DisplayName(),
+		AuthURL:     authURL,
+		RedirectURI: redirectURI,
+		Cancel: func() {
+			_ = listener.Close()
+		},
+		Wait: func(waitCtx context.Context) (credentials.Record, error) {
+			cb, waitErr := listener.Wait(waitCtx)
+			if waitErr != nil {
+				var oauthErr *oauth.OAuthError
+				if errors.As(waitErr, &oauthErr) {
+					if strings.EqualFold(oauthErr.Code, "access_denied") {
+						return credentials.Record{}, fmt.Errorf("ChatGPT sign-in was declined or canceled (%s); %s", oauthErr.Error(), siwcFallbackHint)
+					}
+					return credentials.Record{}, fmt.Errorf("ChatGPT sign-in failed (%s); %s", oauthErr.Error(), siwcFallbackHint)
+				}
+				return credentials.Record{}, waitErr
+			}
+
+			issuedClientID := strings.TrimSpace(cb.ClientID)
+			if issuedClientID == "" {
+				issuedClientID = storedClientID
+			}
+			if issuedClientID == "" {
+				return credentials.Record{}, errors.New("ChatGPT OAuth callback did not include an issued client_id")
+			}
+
+			return p.exchangeAuthorizationCode(waitCtx, issuedClientID, cb.Code, pkce.Verifier, redirectURI, modelOverride)
+		},
+	}, nil
+}
+
+func (p *SIWCAuthProvider) buildAuthorizeURL(clientID, redirectURI, challenge, state, hostID string) (string, error) {
+	endpoint, err := siwcEndpointURL(p.authBaseURL, siwcAuthorizePath, false)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", fmt.Errorf("parse SIWC authorize endpoint: %w", err)
+	}
+	q := u.Query()
+	q.Set("response_type", "code")
+	q.Set("client_id", clientID)
+	q.Set("redirect_uri", redirectURI)
+	q.Set("code_challenge", challenge)
+	q.Set("code_challenge_method", "S256")
+	q.Set("state", state)
+	q.Set("agent_name_hint", siwcAgentNameHint)
+	q.Set("ext_agent_host_id", hostID)
+	q.Set("resource", siwcResource)
+	q.Set("scope", siwcRequestedScopes)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (p *SIWCAuthProvider) exchangeAuthorizationCode(ctx context.Context, clientID, code, verifier, redirectURI, modelOverride string) (credentials.Record, error) {
+	form := url.Values{}
+	form.Set("grant_type", "authorization_code")
+	form.Set("client_id", clientID)
+	form.Set("code", code)
+	form.Set("code_verifier", verifier)
+	form.Set("redirect_uri", redirectURI)
+	form.Set("resource", siwcResource)
+
+	tok, err := postSIWCTokenRequest(ctx, p.httpClient, p.authBaseURL, form)
+	if err != nil {
+		return credentials.Record{}, err
+	}
+	if strings.TrimSpace(tok.ClientID) != "" {
+		clientID = strings.TrimSpace(tok.ClientID)
+	}
+
+	scopes := parseSpaceScopes(tok.Scope)
+	if !hasScope(scopes, siwcScopeDirect) {
+		return credentials.Record{}, fmt.Errorf(
+			"ChatGPT subscription permission (%s) was not granted; identity-only tokens or ineligible plans cannot run inference — %s",
+			siwcScopeDirect, siwcFallbackHint,
+		)
+	}
+	if strings.TrimSpace(tok.AccessToken) == "" {
+		return credentials.Record{}, errors.New("ChatGPT OAuth token response did not include an access_token")
+	}
+
+	now := p.now().UTC()
+	var expiresAt time.Time
+	if tok.ExpiresIn > 0 {
+		expiresAt = now.Add(time.Duration(tok.ExpiresIn) * time.Second)
+	}
+
+	return credentials.Record{
+		Provider:     credentials.ProviderChatGPT,
+		Kind:         credentials.KindOAuthPKCE,
+		AccessToken:  strings.TrimSpace(tok.AccessToken),
+		RefreshToken: strings.TrimSpace(tok.RefreshToken),
+		ClientID:     clientID,
+		Scopes:       scopes,
+		Model:        modelOverride,
+		ExpiresAt:    expiresAt,
+		UpdatedAt:    now,
+	}, nil
+}
+
+// Validate verifies granted ChatGPT scopes and checks eligible models via GET /v1/models.
+func (p *SIWCAuthProvider) Validate(ctx context.Context, rec *credentials.Record) error {
+	if rec == nil {
+		return errors.New("ChatGPT credential record is nil")
+	}
+	if strings.TrimSpace(rec.AccessToken) == "" {
+		return errors.New("ChatGPT credential record is missing an access token")
+	}
+	if !hasScope(rec.Scopes, siwcScopeDirect) {
+		return fmt.Errorf(
+			"ChatGPT credential is missing required scope %q — %s",
+			siwcScopeDirect, siwcFallbackHint,
+		)
+	}
+
+	models, err := FetchSIWCModels(ctx, p.httpClient, p.apiBaseURL, rec.AccessToken)
+	if err != nil {
+		return enrichSIWCAPIError(err)
+	}
+	if len(models) == 0 {
+		return fmt.Errorf("ChatGPT account returned zero eligible models for subscription inference; %s", siwcFallbackHint)
+	}
+
+	requested := strings.TrimSpace(rec.Model)
+	if requested == "" {
+		rec.Model = SelectDefaultSIWCModel(models)
+		return nil
+	}
+
+	if canonical, ok := matchSIWCModelSlug(models, requested); ok {
+		rec.Model = canonical
+		return nil
+	}
+	return fmt.Errorf(
+		"model %q is not available on your ChatGPT subscription (available: %s)",
+		requested, strings.Join(siwcModelSlugs(models), ", "),
+	)
+}
+
+// SIWCClient executes categorizer chat completions via Sign in with ChatGPT's
+// streaming Responses API and handles automatic refresh-token rotation.
+type SIWCClient struct {
+	store            credentials.Store
+	model            string
+	authBaseURL      string
+	apiBaseURL       string
+	httpClient       *http.Client
+	streamHTTPClient *http.Client
+	logger           *slog.Logger
+	now              func() time.Time
+	refreshMu        sync.Mutex
+}
+
+// NewSIWCClient constructs a Sign in with ChatGPT Responses API client backed by store.
+func NewSIWCClient(opts SIWCOptions) *SIWCClient {
+	authBaseURL := strings.TrimRight(strings.TrimSpace(opts.AuthBaseURL), "/")
+	if authBaseURL == "" {
+		authBaseURL = DefaultSIWCAuthBaseURL
+	}
+	apiBaseURL := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
+	if apiBaseURL == "" {
+		apiBaseURL = DefaultBaseURL
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = newHTTPClient("siwc", 30*time.Second)
+	}
+	streamClient := opts.StreamHTTPClient
+	if streamClient == nil {
+		if opts.HTTPClient != nil {
+			streamClient = opts.HTTPClient
+		} else {
+			streamClient = newHTTPClient("siwc", 120*time.Second)
+		}
+	}
+	return &SIWCClient{
+		store:            opts.Store,
+		model:            strings.TrimSpace(opts.Model),
+		authBaseURL:      authBaseURL,
+		apiBaseURL:       apiBaseURL,
+		httpClient:       httpClient,
+		streamHTTPClient: streamClient,
+		logger:           opts.Logger,
+		now:              nowFn,
+	}
+}
+
+// Endpoint returns "" for the default OpenAI API endpoint, or the sanitized custom URL.
+func (c *SIWCClient) Endpoint() string {
+	if c == nil {
+		return ""
+	}
+	u, err := url.Parse(c.apiBaseURL)
+	if err == nil &&
+		strings.EqualFold(u.Scheme, "https") &&
+		strings.EqualFold(u.Host, "api.openai.com") &&
+		strings.TrimRight(u.Path, "/") == "/v1" &&
+		u.User == nil &&
+		u.RawQuery == "" &&
+		u.Fragment == "" {
+		return ""
+	}
+	return sanitizeEndpointURL(c.apiBaseURL)
+}
+
+// CheckOffline validates local SIWC credentials and required scopes without network calls.
+func (c *SIWCClient) CheckOffline() (string, error) {
+	if c == nil || c.store == nil {
+		return "", errors.New("ChatGPT client credential store is not configured")
+	}
+	rec, err := c.store.Get(context.Background(), credentials.ProviderChatGPT)
+	if err != nil {
+		if errors.Is(err, credentials.ErrNotFound) {
+			return "", errors.New("ChatGPT credentials not found; run 'itemize auth login chatgpt'")
+		}
+		return "", fmt.Errorf("read ChatGPT credentials: %w", err)
+	}
+	if !rec.HasSecret() {
+		return "", errors.New("ChatGPT credentials are empty; run 'itemize auth login chatgpt'")
+	}
+	if !hasScope(rec.Scopes, siwcScopeDirect) {
+		return "", fmt.Errorf("ChatGPT credentials lack %s scope; run 'itemize auth login chatgpt'", siwcScopeDirect)
+	}
+	now := c.now().UTC()
+	if strings.TrimSpace(rec.AccessToken) != "" && (rec.ExpiresAt.IsZero() || rec.ExpiresAt.After(now.Add(siwcRefreshSkew))) {
+		return "ChatGPT subscription configured (offline)", nil
+	}
+	if strings.TrimSpace(rec.RefreshToken) != "" && strings.TrimSpace(rec.ClientID) != "" {
+		return "ChatGPT subscription configured (token will refresh on use)", nil
+	}
+	return "", errors.New("ChatGPT session expired; run 'itemize auth login chatgpt'")
+}
+
+// HealthCheck refreshes expired tokens if needed and verifies GET /v1/models without spending inference tokens.
+func (c *SIWCClient) HealthCheck(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	token, storedModel, err := c.validAccessToken(ctx, false)
+	if err != nil {
+		return err
+	}
+
+	models, err := FetchSIWCModels(ctx, c.httpClient, c.apiBaseURL, token)
+	if err != nil && isUnauthorizedAPIError(err) {
+		token, storedModel, err = c.validAccessToken(ctx, true)
+		if err != nil {
+			return err
+		}
+		models, err = FetchSIWCModels(ctx, c.httpClient, c.apiBaseURL, token)
+	}
+	if err != nil {
+		return enrichSIWCAPIError(err)
+	}
+	if len(models) == 0 {
+		return fmt.Errorf("ChatGPT account returned zero eligible models; %s", siwcFallbackHint)
+	}
+
+	effectiveModel := c.model
+	if effectiveModel == "" {
+		effectiveModel = strings.TrimSpace(storedModel)
+	}
+	if effectiveModel != "" {
+		if _, ok := matchSIWCModelSlug(models, effectiveModel); !ok {
+			return fmt.Errorf(
+				"model %q is not available on your ChatGPT subscription (available: %s)",
+				effectiveModel, strings.Join(siwcModelSlugs(models), ", "),
+			)
+		}
+	}
+	return nil
+}
+
+// CreateChatCompletion translates req to OpenAI's streaming Responses API (POST /v1/responses).
+func (c *SIWCClient) CreateChatCompletion(ctx context.Context, req categorizer.ChatCompletionRequest) (*categorizer.ChatCompletionResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	token, storedModel, err := c.validAccessToken(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+
+	fallbackModel := c.model
+	if fallbackModel == "" {
+		fallbackModel = strings.TrimSpace(storedModel)
+	}
+	payload, err := buildResponsesRequest(req, fallbackModel)
+	if err != nil {
+		return nil, err
+	}
+
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal responses request: %w", err)
+	}
+
+	text, statusCode, err := c.doResponsesRequest(ctx, token, bodyBytes)
+	if err != nil && statusCode == http.StatusUnauthorized {
+		refreshedToken, _, refreshErr := c.validAccessToken(ctx, true)
+		if refreshErr != nil {
+			return nil, refreshErr
+		}
+		text, _, err = c.doResponsesRequest(ctx, refreshedToken, bodyBytes)
+	}
+	if err != nil {
+		return nil, enrichSIWCAPIError(err)
+	}
+
+	return &categorizer.ChatCompletionResponse{
+		Choices: []categorizer.Choice{
+			{
+				Message: categorizer.Message{
+					Role:    "assistant",
+					Content: text,
+				},
+			},
+		},
+	}, nil
+}
+
+func (c *SIWCClient) doResponsesRequest(ctx context.Context, token string, bodyBytes []byte) (string, int, error) {
+	endpoint, err := siwcEndpointURL(c.apiBaseURL, "/responses", token != "")
+	if err != nil {
+		return "", 0, err
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to create responses request: %w", sanitizeTransportError(err))
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+
+	resp, err := c.streamHTTPClient.Do(httpReq)
+	if err != nil {
+		return "", 0, fmt.Errorf("failed to make responses request: %w", sanitizeTransportError(err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return "", resp.StatusCode, fmt.Errorf("failed to read responses error body (status %d): %w", resp.StatusCode, readErr)
+		}
+		return "", resp.StatusCode, parseAPIError(resp.StatusCode, resp.Header, errBody)
+	}
+
+	text, err := parseResponsesSSE(resp.Body)
+	if err != nil {
+		return "", resp.StatusCode, err
+	}
+	return text, resp.StatusCode, nil
+}
+
+func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool) (string, string, error) {
+	if c == nil || c.store == nil {
+		return "", "", errors.New("ChatGPT credential store is not configured")
+	}
+
+	rec, err := c.store.Get(ctx, credentials.ProviderChatGPT)
+	if err != nil {
+		if errors.Is(err, credentials.ErrNotFound) {
+			return "", "", errors.New("ChatGPT credentials not found; run 'itemize auth login chatgpt'")
+		}
+		return "", "", fmt.Errorf("read ChatGPT credentials: %w", err)
+	}
+	if !hasScope(rec.Scopes, siwcScopeDirect) {
+		return "", "", fmt.Errorf("ChatGPT credentials lack %s scope; run 'itemize auth login chatgpt'", siwcScopeDirect)
+	}
+
+	now := c.now().UTC()
+	if !forceRefresh && strings.TrimSpace(rec.AccessToken) != "" && (rec.ExpiresAt.IsZero() || rec.ExpiresAt.After(now.Add(siwcRefreshSkew))) {
+		return strings.TrimSpace(rec.AccessToken), strings.TrimSpace(rec.Model), nil
+	}
+
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+
+	// Re-read under lock so concurrent callers reuse an already-rotated token.
+	latest, err := c.store.Get(ctx, credentials.ProviderChatGPT)
+	if err != nil {
+		if errors.Is(err, credentials.ErrNotFound) {
+			return "", "", errors.New("ChatGPT credentials not found; run 'itemize auth login chatgpt'")
+		}
+		return "", "", fmt.Errorf("read ChatGPT credentials: %w", err)
+	}
+	if !hasScope(latest.Scopes, siwcScopeDirect) {
+		return "", "", fmt.Errorf("ChatGPT credentials lack %s scope; run 'itemize auth login chatgpt'", siwcScopeDirect)
+	}
+
+	now = c.now().UTC()
+	if !forceRefresh && strings.TrimSpace(latest.AccessToken) != "" && (latest.ExpiresAt.IsZero() || latest.ExpiresAt.After(now.Add(siwcRefreshSkew))) {
+		return strings.TrimSpace(latest.AccessToken), strings.TrimSpace(latest.Model), nil
+	}
+	if forceRefresh && strings.TrimSpace(latest.AccessToken) != "" && strings.TrimSpace(latest.AccessToken) != strings.TrimSpace(rec.AccessToken) {
+		if latest.ExpiresAt.IsZero() || latest.ExpiresAt.After(now.Add(siwcRefreshSkew)) {
+			return strings.TrimSpace(latest.AccessToken), strings.TrimSpace(latest.Model), nil
+		}
+	}
+
+	refreshToken := strings.TrimSpace(latest.RefreshToken)
+	clientID := strings.TrimSpace(latest.ClientID)
+	if refreshToken == "" || clientID == "" {
+		return "", "", errors.New("ChatGPT session cannot be refreshed; run 'itemize auth login chatgpt'")
+	}
+
+	form := url.Values{}
+	form.Set("grant_type", "refresh_token")
+	form.Set("refresh_token", refreshToken)
+	form.Set("client_id", clientID)
+	form.Set("resource", siwcResource)
+
+	tok, err := postSIWCTokenRequest(ctx, c.httpClient, c.authBaseURL, form)
+	if err != nil {
+		return "", "", err
+	}
+
+	newAccess := strings.TrimSpace(tok.AccessToken)
+	if newAccess == "" {
+		return "", "", errors.New("ChatGPT token refresh did not return an access_token; run 'itemize auth login chatgpt'")
+	}
+
+	updated := *latest
+	updated.Provider = credentials.ProviderChatGPT
+	updated.Kind = credentials.KindOAuthPKCE
+	updated.AccessToken = newAccess
+	if rotated := strings.TrimSpace(tok.RefreshToken); rotated != "" {
+		updated.RefreshToken = rotated
+	}
+	if trimmedClient := strings.TrimSpace(tok.ClientID); trimmedClient != "" {
+		updated.ClientID = trimmedClient
+	}
+	if parsedScopes := parseSpaceScopes(tok.Scope); len(parsedScopes) > 0 {
+		updated.Scopes = parsedScopes
+	}
+	if tok.ExpiresIn > 0 {
+		updated.ExpiresAt = now.Add(time.Duration(tok.ExpiresIn) * time.Second)
+	}
+	updated.UpdatedAt = now
+
+	if !hasScope(updated.Scopes, siwcScopeDirect) {
+		return "", "", fmt.Errorf("ChatGPT refreshed token lacks %s scope; run 'itemize auth login chatgpt'", siwcScopeDirect)
+	}
+
+	if err := c.store.Set(ctx, updated); err != nil {
+		return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", err)
+	}
+	if c.logger != nil {
+		c.logger.Debug("refreshed ChatGPT SIWC access token", "expires_at", updated.ExpiresAt)
+	}
+
+	return updated.AccessToken, strings.TrimSpace(updated.Model), nil
+}
+
+func postSIWCTokenRequest(ctx context.Context, httpClient *http.Client, authBaseURL string, form url.Values) (siwcTokenResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if httpClient == nil {
+		httpClient = newHTTPClient("siwc", 30*time.Second)
+	}
+	endpoint, err := siwcEndpointURL(authBaseURL, siwcTokenPath, true)
+	if err != nil {
+		return siwcTokenResponse{}, err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return siwcTokenResponse{}, fmt.Errorf("create ChatGPT token request: %w", sanitizeTransportError(err))
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return siwcTokenResponse{}, fmt.Errorf("ChatGPT token request failed: %w", sanitizeTransportError(err))
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return siwcTokenResponse{}, fmt.Errorf("read ChatGPT token response: %w", err)
+	}
+
+	var parsed siwcTokenResponse
+	_ = json.Unmarshal(body, &parsed)
+
+	if resp.StatusCode != http.StatusOK {
+		oauthCode := strings.ToLower(strings.TrimSpace(parsed.Error))
+		oauthDesc := strings.TrimSpace(parsed.ErrorDescription)
+		if oauthCode == "invalid_grant" || oauthCode == "invalid_client" ||
+			resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+			msg := oauthDesc
+			if msg == "" {
+				msg = oauthCode
+			}
+			if msg == "" {
+				if apiErr := parseAPIError(resp.StatusCode, resp.Header, body); apiErr != nil {
+					msg = apiErr.Error()
+				}
+			}
+			return siwcTokenResponse{}, fmt.Errorf("ChatGPT OAuth session is invalid or expired (%s); run 'itemize auth login chatgpt' (or %s)", msg, siwcFallbackHint)
+		}
+		return siwcTokenResponse{}, parseAPIError(resp.StatusCode, resp.Header, body)
+	}
+
+	return parsed, nil
+}
+
+func enrichSIWCAPIError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var apiErr *llmerr.APIError
+	if !errors.As(err, &apiErr) {
+		return err
+	}
+	lowerMsg := strings.ToLower(apiErr.Message + " " + apiErr.Code + " " + apiErr.Type)
+	if apiErr.StatusCode == http.StatusTooManyRequests && strings.Contains(lowerMsg, "subscription_sharing_usage_limit_exceeded") {
+		if apiErr.Code == "" {
+			apiErr.Code = "subscription_sharing_usage_limit_exceeded"
+		}
+		return fmt.Errorf("%w (ChatGPT subscription usage limit reached; %s)", err, siwcFallbackHint)
+	}
+	if apiErr.StatusCode == http.StatusForbidden {
+		return fmt.Errorf("%w (ChatGPT subscription access denied or ineligible plan/workspace; %s)", err, siwcFallbackHint)
+	}
+	return err
+}
+
+func isUnauthorizedAPIError(err error) bool {
+	var apiErr *llmerr.APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized
+}
+
+func parseSpaceScopes(raw string) []string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(fields))
+	seen := make(map[string]bool, len(fields))
+	for _, f := range fields {
+		if !seen[f] {
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func hasScope(scopes []string, target string) bool {
+	for _, s := range scopes {
+		if strings.EqualFold(strings.TrimSpace(s), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchSIWCModelSlug(models []SIWCModel, candidate string) (string, bool) {
+	trimmed := strings.TrimSpace(candidate)
+	for _, m := range models {
+		if strings.EqualFold(strings.TrimSpace(m.Slug), trimmed) {
+			return strings.TrimSpace(m.Slug), true
+		}
+	}
+	return "", false
+}
+
+func siwcModelSlugs(models []SIWCModel) []string {
+	slugs := make([]string, 0, len(models))
+	for _, m := range models {
+		if s := strings.TrimSpace(m.Slug); s != "" {
+			slugs = append(slugs, s)
+		}
+	}
+	return slugs
+}

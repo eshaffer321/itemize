@@ -58,7 +58,7 @@ func (e *APIError) IsRetryable() bool {
 func isTerminal429(errType, errCode string) bool {
 	for _, raw := range []string{errType, errCode} {
 		switch strings.ToLower(strings.TrimSpace(raw)) {
-		case "insufficient_quota", "credit_balance_exhausted", "daily_limit_exceeded":
+		case "insufficient_quota", "credit_balance_exhausted", "daily_limit_exceeded", "subscription_sharing_usage_limit_exceeded":
 			return true
 		}
 	}

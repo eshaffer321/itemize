@@ -85,6 +85,8 @@ func TestIsRetryableStatus_AndAPIErrorIsRetryable(t *testing.T) {
 			{Provider: "anthropic", StatusCode: http.StatusTooManyRequests, Type: "credit_balance_exhausted"},
 			{Provider: "clef", StatusCode: http.StatusTooManyRequests, Code: "daily_limit_exceeded"},
 			{Provider: "OpenAI", StatusCode: http.StatusTooManyRequests, Code: "INSUFFICIENT_QUOTA"},
+			{Provider: "chatgpt", StatusCode: http.StatusTooManyRequests, Code: "subscription_sharing_usage_limit_exceeded"},
+			{Provider: "chatgpt", StatusCode: http.StatusTooManyRequests, Type: "subscription_sharing_usage_limit_exceeded"},
 		}
 		for _, err := range terminal {
 			assert.False(t, err.IsRetryable(), "terminal 429 (%s / %s) must not be retryable", err.Type, err.Code)

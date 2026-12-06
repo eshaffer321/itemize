@@ -52,6 +52,7 @@ func clearCLIAuthLLMEnv(t *testing.T) {
 	t.Helper()
 	for _, k := range []string{
 		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
+		"CHATGPT_MODEL",
 		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
 		"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
 	} {
@@ -210,6 +211,7 @@ func TestRunAuthCommand_LoginLogoutAndFlagPlacement(t *testing.T) {
 	var statusPayload AuthStatusJSON
 	require.NoError(t, json.Unmarshal(out.Bytes(), &statusPayload))
 	assert.Equal(t, "file", statusPayload.Store)
+	assert.Contains(t, statusPayload.RegisteredProviders, "chatgpt")
 
 	// Closed/failing prompt output writer in manual mode cancels flow and returns error before Wait.
 	isolatedProvider := &fakeCLIAuthProvider{name: "isolatedfake"}

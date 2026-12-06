@@ -651,3 +651,28 @@ anthropic:
 	assert.Equal(t, "sk-env-alias", cfgAlias.OpenAI.APIKey)
 	assert.Equal(t, "sk-claude-alias", cfgAlias.Anthropic.APIKey)
 }
+
+func TestChatGPTConfig_YAMLAndEnvOverride(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	p := filepath.Join(tmpDir, "config.yaml")
+	content := `
+chatgpt:
+  model: "gpt-5.4-mini"
+categorizer:
+  provider: "chatgpt"
+`
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+
+	t.Setenv("CHATGPT_MODEL", "")
+	cfg := LoadOrEnv_WithPath(p)
+	assert.Equal(t, "chatgpt", cfg.Categorizer.Provider)
+	assert.Equal(t, "gpt-5.4-mini", cfg.ChatGPT.Model)
+
+	t.Setenv("CHATGPT_MODEL", "gpt-5.4")
+	overridden := LoadOrEnv_WithPath(p)
+	assert.Equal(t, "gpt-5.4", overridden.ChatGPT.Model)
+
+	fromEnv := LoadFromEnv()
+	assert.Equal(t, "gpt-5.4", fromEnv.ChatGPT.Model)
+}

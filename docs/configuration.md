@@ -10,7 +10,7 @@
 
 `itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`), enforcing strict **`env > config.yaml > auth store`** precedence for AI credentials:
 
-1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `ANTHROPIC_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
 3. **Local AI credential store fallback:** When neither environment variables nor `config.yaml` configures an LLM backend, `itemize` checks credentials saved in the local AI credential store (`itemize auth status`).
 4. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
@@ -82,6 +82,9 @@ openai:
   decisions_model: "gpt-6-luna"        # optional model override when provider is "openai-decisions"
   base_url: "${OPENAI_BASE_URL}"        # optional custom endpoint (e.g. http://localhost:11434/v1)
 
+chatgpt:
+  model: "${CHATGPT_MODEL}"             # optional model override when provider is "chatgpt"
+
 anthropic:
   api_key: "${ANTHROPIC_API_KEY}"
   model: "claude-haiku-4-5"
@@ -91,7 +94,7 @@ claude_cli:
   model: "${CLAUDE_CLI_MODEL}"          # optional model override (default: "claude-haiku-4-5")
 
 categorizer:
-  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "openai-decisions" | "anthropic" | "claude-cli" | "" (auto-detect)
+  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "openai-decisions" | "chatgpt" | "anthropic" | "claude-cli" | "" (auto-detect)
   review_threshold: 0.75                # optional override in (0, 1]; defaults: 0.46 (openai-decisions w/ explicit review), 0.70 (without), 0.75 (chat)
   explicit_review: true                 # optional override allowing backend explicit abstain/needs-review choices
   cache_enabled: true                   # persist item -> category mappings in SQLite
@@ -137,12 +140,13 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 - Only `OPENAI_API_KEY` (or `OPENAI_APIKEY`) or custom `OPENAI_BASE_URL` (`openai.base_url`) set -> uses OpenAI / OpenAI-compatible endpoint (default model `gpt-6-luna`). When targeting a custom `OPENAI_BASE_URL` (such as Ollama at `http://localhost:11434/v1`, LM Studio, or llama.cpp), `OPENAI_API_KEY` is optional; set `OPENAI_MODEL` to the local model name.
 - Only `ANTHROPIC_API_KEY` (or `CLAUDE_API_KEY`) set -> uses Anthropic Claude (default model `claude-haiku-4-5`).
 - Both OpenAI and Anthropic configured -> defaults to OpenAI unless `CATEGORIZER_PROVIDER=anthropic` (or `categorizer.provider: "anthropic"`) is set.
+- `itemize auth login chatgpt` (or `CATEGORIZER_PROVIDER=chatgpt`) -> uses **Sign in with ChatGPT (SIWC)** against your ChatGPT **Go, Plus, Pro, or Business** subscription (zero developer API key required; tokens refresh silently and discover eligible models via `GET /v1/models`, overridable via `CHATGPT_MODEL`, `chatgpt.model`, or `-model`). If your plan/workspace is ineligible (such as ChatGPT Free) or hits a usage cap, use `OPENAI_API_KEY` or `itemize auth login openrouter` (when available).
 - `CATEGORIZER_PROVIDER=openai-decisions` (or `categorizer.provider: "openai-decisions"`) -> uses OpenAI's Decisions API (`POST /v1/decisions`, default model `gpt-6-luna`, overridable via `OPENAI_DECISIONS_MODEL` / `openai.decisions_model`) with per-item choice probabilities and explicit review support. Review threshold defaults to `0.46` when explicit review is enabled (`0.70` when `categorizer.explicit_review: false`, vs `0.75` on chat backends); override with `categorizer.review_threshold` or `CATEGORIZER_REVIEW_THRESHOLD`.
 - `CATEGORIZER_PROVIDER=claude-cli` (or `categorizer.provider: "claude-cli"`) -> invokes your locally installed `claude` CLI (`claude -p --output-format json`) with zero API keys required (uses your local Claude Code sign-in; override model with `CLAUDE_CLI_MODEL` or binary with `CLAUDE_CLI_BINARY`).
-- Override models per run with `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `ANTHROPIC_MODEL`, or `CLAUDE_CLI_MODEL`.
+- Override models per run with `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `CHATGPT_MODEL`, `ANTHROPIC_MODEL`, or `CLAUDE_CLI_MODEL`.
 
 > [!NOTE]
-> `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing and are separate from consumer ChatGPT Plus or Claude Pro web subscriptions. To run without developer API keys, use `CATEGORIZER_PROVIDER=claude-cli` with your local Claude Code CLI or set `OPENAI_BASE_URL` to a local OpenAI-compatible server. Because `itemize` evaluates rules and `monarch_sync.db` cache hits before calling the LLM and defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), typical household syncing on developer APIs costs only a few cents per month.
+> `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing. For consumer ChatGPT subscriptions (Go, Plus, Pro, Business), run `itemize auth login chatgpt` for 1-click Sign in with ChatGPT auth; for local Claude Code CLI, use `CATEGORIZER_PROVIDER=claude-cli`; or set `OPENAI_BASE_URL` to a local OpenAI-compatible server. Because `itemize` evaluates rules and `monarch_sync.db` cache hits before calling the LLM and defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), typical household syncing on developer APIs costs only a few cents per month.
 
 ### Local AI Credential Store (`itemize auth`)
 
@@ -240,9 +244,10 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `OPENAI_BASE_URL` | Custom OpenAI-compatible endpoint (e.g. `http://localhost:11434/v1` for Ollama, LM Studio, or OpenRouter; overrides `config.yaml`) |
 | `OPENAI_MODEL` | OpenAI model override (default `gpt-6-luna`; overrides `config.yaml`) |
 | `OPENAI_DECISIONS_MODEL` | OpenAI Decisions model override when `CATEGORIZER_PROVIDER=openai-decisions` (default `gpt-6-luna`; overrides `config.yaml`) |
+| `CHATGPT_MODEL` | ChatGPT subscription (SIWC) model override when `CATEGORIZER_PROVIDER=chatgpt` (overrides `config.yaml` and stored login model) |
 | `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`) | Anthropic Claude API key |
 | `ANTHROPIC_MODEL` | Anthropic model override (default `claude-haiku-4-5`; overrides `config.yaml`) |
-| `CATEGORIZER_PROVIDER` | Force `openai`, `openai-decisions`, `anthropic`, or `claude-cli` (overrides `config.yaml`) |
+| `CATEGORIZER_PROVIDER` | Force `openai`, `openai-decisions`, `chatgpt`, `anthropic`, or `claude-cli` (overrides `config.yaml`) |
 | `CATEGORIZER_REVIEW_THRESHOLD` | Override low-confidence review threshold in `(0, 1]` (defaults: `0.46` / `0.70` for `openai-decisions`, `0.75` for chat; overrides `config.yaml`) |
 | `CATEGORIZER_EXPLICIT_REVIEW` | `true`/`false` to enable or disable explicit backend abstain/review choices (overrides `config.yaml`) |
 | `CLAUDE_CLI_MODEL` | Model override for `claude-cli` backend (default `claude-haiku-4-5`, or `default` to omit `--model`; overrides `config.yaml`) |

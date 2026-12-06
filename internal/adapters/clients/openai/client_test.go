@@ -557,3 +557,25 @@ func TestClient_EndpointAndCheckOffline(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestParseAPIError_SIWCDetailPayload(t *testing.T) {
+	t.Run("parses top-level detail string when error.message is absent", func(t *testing.T) {
+		err := parseAPIError(http.StatusForbidden, http.Header{}, []byte(`{"detail":"subscription_sharing_user_not_eligible: ChatGPT Free plan is not eligible"}`))
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+		assert.Equal(t, "subscription_sharing_user_not_eligible: ChatGPT Free plan is not eligible", apiErr.Message)
+		assert.Empty(t, apiErr.Body)
+	})
+
+	t.Run("parses 429 detail payload with Retry-After", func(t *testing.T) {
+		hdr := http.Header{}
+		hdr.Set("Retry-After", "12")
+		err := parseAPIError(http.StatusTooManyRequests, hdr, []byte(`{"detail":"Weekly usage limit reached"}`))
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+		assert.Equal(t, 12*time.Second, apiErr.RetryAfter)
+		assert.Equal(t, "Weekly usage limit reached", apiErr.Message)
+	})
+}
