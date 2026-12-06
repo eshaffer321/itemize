@@ -337,14 +337,11 @@ func newProbeHTTPClient(base *http.Client, timeout time.Duration, lookupIP looku
 
 func wrapLoopbackTransport(base http.RoundTripper, timeout time.Duration, lookupIP lookupIPFunc) http.RoundTripper {
 	if base == nil {
-		var tr *http.Transport
-		if def, ok := http.DefaultTransport.(*http.Transport); ok {
-			tr = def.Clone()
-		} else {
-			tr = &http.Transport{}
+		return &http.Transport{
+			DialContext:         newLoopbackDialContext(nil, timeout, lookupIP),
+			ForceAttemptHTTP2:   true,
+			TLSHandshakeTimeout: timeout,
 		}
-		tr.DialContext = newLoopbackDialContext(nil, timeout, lookupIP)
-		return tr
 	}
 
 	if tr, ok := base.(*http.Transport); ok {
@@ -352,6 +349,12 @@ func wrapLoopbackTransport(base http.RoundTripper, timeout time.Duration, lookup
 		cloned.DialContext = newLoopbackDialContext(cloned.DialContext, timeout, lookupIP)
 		if cloned.DialTLSContext != nil {
 			cloned.DialTLSContext = newLoopbackDialContext(cloned.DialTLSContext, timeout, lookupIP)
+		} else if cloned.DialTLS != nil { //nolint:staticcheck // Wrap deprecated DialTLS so HTTPS probes cannot bypass loopback check.
+			legacyDialTLS := cloned.DialTLS //nolint:staticcheck // Preserve caller's DialTLS inside loopback-checked DialTLSContext.
+			cloned.DialTLSContext = newLoopbackDialContext(func(_ context.Context, network, addr string) (net.Conn, error) {
+				return legacyDialTLS(network, addr)
+			}, timeout, lookupIP)
+			cloned.DialTLS = nil //nolint:staticcheck // Clear deprecated DialTLS after migrating to DialTLSContext.
 		}
 		return cloned
 	}
