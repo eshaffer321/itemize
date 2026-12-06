@@ -12,6 +12,28 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-05: Monarch transaction fetch stopped at 500, leaving older orders unmatched
+
+**Description:**
+`fetchMonarchTransactions` in `internal/application/sync/fetch.go` requested one page of 500 transactions for the lookback window (plus a 7-day buffer) and ignored `HasMore`. On a busy account (about 20 transactions a day) a 60-day sync returned exactly 500 transactions and dropped everything older, so orders from the start of the window reported "no matching transaction found" even though their charges were in Monarch. Every provider was affected.
+
+**Test Case:**
+- `TestOrchestrator_FetchMonarchTransactions_FetchesAllPages` (`internal/application/sync/fetch_paging_test.go`)
+- `TestOrchestrator_FetchMonarchTransactions_SinglePageMakesOneCall` (`internal/application/sync/fetch_paging_test.go`)
+- `TestOrchestrator_FetchMonarchTransactions_DeduplicatesAcrossPages` (`internal/application/sync/fetch_paging_test.go`)
+
+**Root Cause:**
+The query used `Limit(500).Execute(ctx)` once; the returned `TransactionList.HasMore` was never checked.
+
+**Fix Applied:**
+- Added `queryAllMonarchTransactions`, which follows offset pagination (500 per page) until `HasMore` is false or a page comes back empty, bounded at 100 pages with a warning if the bound is hit.
+- De-duplicated transactions by ID across pages, since offsets can shift when a transaction posts mid-fetch (a repeated row would let the subset matcher count one charge twice).
+
+**Verification:**
+- Found in a live 60-day Home Depot dry-run: the fetch logged `total=500` and three orders were unmatched; their charges appeared once all pages were fetched. The new tests failed before the fix (500 of 1,201 returned) and pass after it; `go vet` and `go test -race ./...` pass.
+
+---
+
 ### 2026-12-04: 100%-rebate and non-card Costco receipts fell back to full total and entered `itemize unmatched`
 
 **Description:**
