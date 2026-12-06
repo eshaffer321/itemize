@@ -128,9 +128,9 @@ func TestProvider_FetchOrders_HappyPath(t *testing.T) {
 
 func TestProvider_FetchOrders_MaxOrdersCap(t *testing.T) {
 	summaries := []hdgo.OrderSummary{
-		{OrderOrigin: "online", OrderNumbers: []string{"A"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"B"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"C"}},
+		{OrderOrigin: "online", OrderNumbers: []string{"A"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"B"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"C"}, TotalAmount: 10},
 	}
 	details := map[string]hdgo.OrderDetail{
 		"A": {OrderNumber: "A"}, "B": {OrderNumber: "B"}, "C": {OrderNumber: "C"},
@@ -162,9 +162,9 @@ func TestProvider_FetchOrders_ListError(t *testing.T) {
 
 func TestProvider_FetchOrders_SkipsFailedDetail(t *testing.T) {
 	summaries := []hdgo.OrderSummary{
-		{OrderOrigin: "online", OrderNumbers: []string{"OK"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"BAD"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"ALSO_OK"}},
+		{OrderOrigin: "online", OrderNumbers: []string{"OK"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"BAD"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"ALSO_OK"}, TotalAmount: 10},
 	}
 	m := &mockClient{
 		summaries: summaries,

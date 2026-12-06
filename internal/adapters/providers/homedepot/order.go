@@ -2,6 +2,7 @@ package homedepot
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -110,12 +111,17 @@ func (o *Order) GetFees() float64 {
 	return o.detail.ShippingCharge + o.detail.DeliveryCharge
 }
 
-// GetItems flattens line items across every fulfillment group.
+// GetItems flattens line items across every fulfillment group, dropping
+// fully cancelled lines: they were never charged and carry no price.
 func (o *Order) GetItems() []providers.OrderItem {
 	all := o.detail.AllLineItems()
 	out := make([]providers.OrderItem, 0, len(all))
 	for i := range all {
-		out = append(out, &OrderItem{item: all[i]})
+		it := &OrderItem{item: all[i]}
+		if all[i].CancelledQuantity > 0 && it.GetQuantity() <= 0 && it.GetPrice() <= 0 {
+			continue
+		}
+		out = append(out, it)
 	}
 	return out
 }
@@ -153,13 +159,21 @@ func (i *OrderItem) GetName() string {
 	}
 }
 
-// GetPrice returns the line total.
-func (i *OrderItem) GetPrice() float64 { return i.item.TotalPrice }
+// GetPrice returns what the line was originally charged. Returned units
+// leave totalPrice (a fully returned line reports 0) and move to
+// returnedTotalPrice, but the card charge in Monarch is the original one.
+func (i *OrderItem) GetPrice() float64 { return i.item.TotalPrice + i.item.ReturnedTotalPrice }
 
-// GetQuantity returns the purchased quantity (currentQuantity minus
-// cancelledQuantity, clamped at zero). Cancellations happen fairly often
-// on partial fulfillments; using CurrentQuantity as-is would over-report.
-func (i *OrderItem) GetQuantity() float64 { return i.item.PurchasedQuantity() }
+// GetQuantity returns the charged quantity: units ordered minus units
+// cancelled. Returned units still count, matching GetPrice. Pro accounts
+// report currentQuantity already net of cancellations and returns, so
+// currentQuantity is only the fallback when orginalOrderedQuantity is absent.
+func (i *OrderItem) GetQuantity() float64 {
+	if i.item.OriginalOrderedQty > 0 {
+		return math.Max(i.item.OriginalOrderedQty-i.item.CancelledQuantity, 0)
+	}
+	return i.item.PurchasedQuantity() + i.item.ReturnedQuantity
+}
 
 // GetUnitPrice returns the per-unit price.
 func (i *OrderItem) GetUnitPrice() float64 { return i.item.UnitPrice }

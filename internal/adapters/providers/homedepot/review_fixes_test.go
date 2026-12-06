@@ -90,7 +90,7 @@ func TestOrder_GetID_OnlineFallsBackToSummaryOrderNumber(t *testing.T) {
 func TestProvider_FetchOrders_RejectsIncompleteInstoreIdentity(t *testing.T) {
 	m := &mockClient{
 		summaries: []hdgo.OrderSummary{
-			{OrderOrigin: "online", OrderNumbers: []string{"OK"}},
+			{OrderOrigin: "online", OrderNumbers: []string{"OK"}, TotalAmount: 10},
 			instoreSummary("0100", "", "2026-07-02", "NO-REGISTER"),
 		},
 		details: map[string]hdgo.OrderDetail{
@@ -111,9 +111,9 @@ func TestProvider_FetchOrders_RejectsIncompleteInstoreIdentity(t *testing.T) {
 
 func threeOnline() []hdgo.OrderSummary {
 	return []hdgo.OrderSummary{
-		{OrderOrigin: "online", OrderNumbers: []string{"A"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"B"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"C"}},
+		{OrderOrigin: "online", OrderNumbers: []string{"A"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"B"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"C"}, TotalAmount: 10},
 	}
 }
 

@@ -46,4 +46,4 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/fnziman/homedepot-go => github.com/keithah/homedepot-go v0.1.2-0.20261206012947-df35845d993d
+replace github.com/fnziman/homedepot-go => github.com/keithah/homedepot-go v0.1.2-0.20261206070756-afa4e73b0515

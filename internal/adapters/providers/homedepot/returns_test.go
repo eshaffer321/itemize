@@ -239,3 +239,81 @@ func TestIsPartiallyReturned_CentBoundary(t *testing.T) {
 		assert.Equal(t, c.want, got, "%v vs %v", c.summary, c.detail)
 	}
 }
+
+// A fully returned line reports totalPrice 0 and currentQuantity 0; the
+// original charge moves to returnedTotalPrice/returnedQuantity. The card
+// charge in Monarch is the original one, so items must carry it too, or a
+// multi-item returned order splits on zero amounts.
+func TestOrderItem_ReturnedLine_UsesOriginalCharge(t *testing.T) {
+	it := &OrderItem{item: hdgo.LineItem{
+		UnitPrice: 259, TotalPrice: 0, CurrentQuantity: 0, OriginalOrderedQty: 1,
+		ReturnedQuantity: 1, ReturnedUnitPrice: 259, ReturnedTotalPrice: 259,
+	}}
+	assert.InDelta(t, 259, it.GetPrice(), 0.001)
+	assert.InDelta(t, 1, it.GetQuantity(), 0.001)
+
+	partial := &OrderItem{item: hdgo.LineItem{
+		UnitPrice: 10, TotalPrice: 20, CurrentQuantity: 2, OriginalOrderedQty: 3,
+		ReturnedQuantity: 1, ReturnedTotalPrice: 10,
+	}}
+	assert.InDelta(t, 30, partial.GetPrice(), 0.001)
+	assert.InDelta(t, 3, partial.GetQuantity(), 0.001)
+}
+
+// Pro accounts report currentQuantity already net of cancellations
+// (ordered 1, cancelled 1, current 0), so subtracting cancelledQuantity from
+// it again under-counts partial cancellations.
+func TestOrderItem_GetQuantity_PartialCancel(t *testing.T) {
+	it := &OrderItem{item: hdgo.LineItem{UnitPrice: 5, TotalPrice: 10, CurrentQuantity: 2, OriginalOrderedQty: 3, CancelledQuantity: 1}}
+	assert.InDelta(t, 2, it.GetQuantity(), 0.001)
+
+	noOriginal := &OrderItem{item: hdgo.LineItem{TotalPrice: 10, CurrentQuantity: 2}}
+	assert.InDelta(t, 2, noOriginal.GetQuantity(), 0.001, "fall back when orginalOrderedQuantity is absent")
+}
+
+// A fully cancelled line was never charged and carries no price; sending it
+// to the categorizer only adds a zero-amount item.
+func TestOrder_GetItems_DropsFullyCancelledLines(t *testing.T) {
+	o := &Order{detail: hdgo.OrderDetail{FulfillmentGroups: []hdgo.FulfillmentGroup{{LineItems: []hdgo.LineItem{
+		{Description: "Kept", UnitPrice: 10, TotalPrice: 10, CurrentQuantity: 1, OriginalOrderedQty: 1},
+		{Description: "Cancelled", UnitPrice: 159, TotalPrice: 0, CurrentQuantity: 0, OriginalOrderedQty: 1, CancelledQuantity: 1},
+		{Description: "Returned", UnitPrice: 5, TotalPrice: 0, CurrentQuantity: 0, OriginalOrderedQty: 1, ReturnedQuantity: 1, ReturnedTotalPrice: 5},
+	}}}}}
+	var names []string
+	for _, it := range o.GetItems() {
+		names = append(names, it.GetName())
+	}
+	assert.Equal(t, []string{"Kept", "Returned"}, names)
+}
+
+// Pro order history leaves orderStatus empty and reports a cancelled order's
+// total as 0; only the detail says "Canceled". It was never charged, so it
+// must not surface as an unmatched order.
+func TestProvider_FetchOrders_SkipsOrdersCancelledInDetail(t *testing.T) {
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 0},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN2"}, TotalAmount: 0},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN3"}, TotalAmount: 60},
+		},
+		details: map[string]hdgo.OrderDetail{
+			"WN1": {OrderNumber: "WN1", StatusDescription: "Canceled", GrandTotalAmount: 0},
+			"WN2": {OrderNumber: "WN2", StatusDescription: "Processing", GrandTotalAmount: 0},
+			"WN3": {OrderNumber: "WN3", StatusDescription: "Delivered", GrandTotalAmount: 60},
+		},
+	}
+	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "WN3", orders[0].GetID())
+}
+
+func TestProvider_GetOrderDetails_RefusesUnchargedOrder(t *testing.T) {
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 0}},
+		details:   map[string]hdgo.OrderDetail{"WN1": {OrderNumber: "WN1", StatusDescription: "Canceled"}},
+	}
+	_, err := newTestProvider(m).GetOrderDetails(context.Background(), "WN1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nothing was charged")
+}

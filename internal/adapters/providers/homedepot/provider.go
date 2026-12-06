@@ -186,6 +186,12 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			skipped = append(skipped, summaryRef(summary))
 			continue
 		}
+		if order := (&Order{summary: summary, detail: detail}); isUncharged(order) {
+			p.logger.Debug("skipping uncharged home depot order",
+				slog.String("order_ref", id),
+				slog.String("status", detail.StatusDescription))
+			continue
+		}
 		if isPartiallyReturned(summary, detail) {
 			p.logger.Warn("skipping partially returned home depot order; its items no longer add up to the original charge",
 				slog.String("order_ref", id),
@@ -259,6 +265,9 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch home depot order details: %w", err)
 		}
+		if isUncharged(&Order{summary: summary, detail: detail}) {
+			return nil, fmt.Errorf("home depot order %s was cancelled or nothing was charged for it", want)
+		}
 		if isPartiallyReturned(summary, detail) {
 			return nil, fmt.Errorf("home depot order %s was partially returned; its items no longer add up to the original charge, so it must be split by hand", want)
 		}
@@ -325,13 +334,26 @@ func summaryRef(s hdgo.OrderSummary) string {
 // isCancelled reports whether an order-history summary is a fully cancelled
 // order. Only whole-order statuses count: "Partially Cancelled" or
 // "Cancel Requested" orders may still have been charged.
-func isCancelled(s hdgo.OrderSummary) bool {
-	switch strings.ToLower(strings.TrimSpace(s.OrderStatus)) {
+func isCancelled(s hdgo.OrderSummary) bool { return isCancelledStatus(s.OrderStatus) }
+
+func isCancelledStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
 	case "canceled", "cancelled", "order canceled", "order cancelled":
 		return true
 	default:
 		return false
 	}
+}
+
+// isUncharged reports whether an order has no card charge to match: it was
+// cancelled according to its details, or its total is zero. Pro order history
+// leaves orderStatus empty and reports cancelled orders with a zero total, so
+// the summary-level isCancelled check cannot catch them.
+func isUncharged(o *Order) bool {
+	if isCancelledStatus(o.detail.StatusDescription) {
+		return true
+	}
+	return math.Round(o.GetTotal()*100) <= 0
 }
 
 // isPartiallyReturned reports whether the order's details no longer match the
