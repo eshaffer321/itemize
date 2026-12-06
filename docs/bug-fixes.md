@@ -12,6 +12,26 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-06: OpenRouter chat completions timed out at 30s on large receipts
+
+**Description:**
+Live functional testing of `v0.23.0` on a 28-item Costco warehouse receipt (`21134300804302612051702`, `$385.48`) against `openrouter/free` failed on all 3 retry attempts with `failed to read response: context deadline exceeded (Client.Timeout or context cancellation while reading body)`. OpenRouter accepted the request and deducted daily free-tier quota, but generating/streaming the full JSON completion for a large receipt exceeded 30s.
+
+**Test Case:**
+- `TestClient_DefaultTimeoutsAndCustomHTTPClient` (`internal/adapters/clients/openrouter/client_test.go`)
+
+**Root Cause:**
+`NewClientWithOptions` in `internal/adapters/clients/openrouter/client.go` created a single `30 * time.Second` `http.Client` and shared it for both `GET /api/v1/key` checks and `openaiClient.CreateChatCompletion` inference calls, whereas other inference backends (`openai/siwc.go`, `claudecli`) allow `120 * time.Second` for completion responses.
+
+**Fix Applied:**
+- Split the default OpenRouter client timeouts into `defaultKeyCheckTimeout` (`30 * time.Second` for `CheckKey`/`HealthCheck`) and `defaultChatTimeout` (`120 * time.Second` for `CreateChatCompletion`) via dedicated `httpClient` and `chatHTTPClient` instances in `internal/adapters/clients/openrouter/client.go`.
+- Preserved caller-supplied `ClientOptions.HTTPClient` timeouts for both clients when provided.
+
+**Verification:**
+- `TestClient_DefaultTimeoutsAndCustomHTTPClient` failed before the fix and passes under `go test -race ./...`; `go vet ./...` and `go test -race -p 2 ./...` pass.
+
+---
+
 ### 2026-12-04: 100%-rebate and non-card Costco receipts fell back to full total and entered `itemize unmatched`
 
 **Description:**

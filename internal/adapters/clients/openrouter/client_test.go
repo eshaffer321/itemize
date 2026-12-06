@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -575,6 +576,48 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		translated := translateKeyCheckError(err3)
 		assert.Contains(t, translated.Error(), "plain error")
 		assert.Contains(t, translated.Error(), "itemize auth login openrouter")
+	})
+}
+
+func TestClient_DefaultTimeoutsAndCustomHTTPClient(t *testing.T) {
+	t.Run("default client uses 30s key-check timeout and 120s chat timeout", func(t *testing.T) {
+		c := NewClient("sk-or-v1-test")
+		require.NotNil(t, c.httpClient)
+		require.NotNil(t, c.chatHTTPClient)
+		assert.Equal(t, 30*time.Second, c.httpClient.Timeout)
+		assert.Equal(t, defaultKeyCheckTimeout, c.httpClient.Timeout)
+		assert.Equal(t, 120*time.Second, c.chatHTTPClient.Timeout)
+		assert.Equal(t, defaultChatTimeout, c.chatHTTPClient.Timeout)
+	})
+
+	t.Run("custom HTTPClient timeout is preserved for both key check and chat completion", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(200 * time.Millisecond):
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+		defer srv.Close()
+
+		c := NewClientWithOptions("sk-or-v1-test", ClientOptions{
+			BaseURL:    srv.URL + "/api/v1",
+			HTTPClient: &http.Client{Timeout: 40 * time.Millisecond},
+		})
+		require.NotNil(t, c.httpClient)
+		require.NotNil(t, c.chatHTTPClient)
+		assert.Equal(t, 40*time.Millisecond, c.httpClient.Timeout)
+		assert.Equal(t, 40*time.Millisecond, c.chatHTTPClient.Timeout)
+
+		_, err := c.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Messages: []categorizer.Message{{Role: "user", Content: "milk"}},
+		})
+		require.Error(t, err)
+		var netErr net.Error
+		isTimeout := errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
+		assert.True(t, isTimeout, "expected timeout/deadline error, got %v", err)
 	})
 }
 
