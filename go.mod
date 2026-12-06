@@ -45,3 +45,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+replace github.com/fnziman/homedepot-go => github.com/keithah/homedepot-go v0.1.2-0.20261206012947-df35845d993d

@@ -68,6 +68,8 @@ Home Depot's API returns two response shapes:
 
 Both flow through the same categorizer + splitter downstream.
 
+**Pro (B2B) accounts** work too. They label in-store receipts with the store name (e.g. `"#0639, Colma II"`) instead of `"instore"` and return store/register/transaction numbers as JSON numbers; homedepot-go handles both (fnziman/homedepot-go#1 — until that ships in a release, itemize's `go.mod` replaces the module with the fork carrying the fix).
+
 ## Merchant matching
 
 itemize matches orders to Monarch transactions by substring on the merchant name. The Home Depot provider's `DisplayName()` is `"Home Depot"`, which case-insensitively substring-matches Monarch's canonical `"THE HOME DEPOT"`. No aliases required.
@@ -79,7 +81,7 @@ If your bank labels Home Depot differently in Monarch (e.g. `"HD SUPPLY"`), file
 - **24-month history cap.** Home Depot's API only returns roughly the last 24 months regardless of `-days`. Older orders are unreachable.
 - **No programmatic login.** homedepot.com is Akamai-protected and blocks headless browsers. Cookie replay works; automated login does not.
 - **MFA step-up invalidates the cookie.** Any MFA event on your account (new-device flag, quarterly re-verify, etc.) invalidates the exported cookies. Symptom: `home depot auth failed (status 401)`; the sync stops on the first auth failure. Fix: re-export cookies from a fresh logged-in session.
-- **Refunds are not synced yet.** `SupportsRefunds()` is false; returns stay as originally split.
+- **Refunds are not synced yet.** `SupportsRefunds()` is false; returns stay as originally split. Order history lists each return as its own entry with a negative total (online returns reuse the original order number); itemize skips those entries. A fully returned online order reports a $0 grand total, so itemize uses the order-history total (the original charge) to match it.
 - **Error messages are deliberately terse.** Cookie paths and API response bodies are stripped so they cannot reach crash reporting. Use `-verbose` and `itemize doctor -providers homedepot` locally for detail.
 - **`orginalOrderedQuantity` typo.** The upstream JSON key really is spelled that way (missing the "i"). Exposed via `LineItem.OriginalOrderedQty`.
 

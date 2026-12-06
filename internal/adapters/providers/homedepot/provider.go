@@ -128,19 +128,35 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	orders := make([]providers.Order, 0, len(summaries))
 	var skipped []string
+	seen := make(map[string]bool, len(summaries))
 	attempted := 0
 	for _, summary := range summaries {
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("cancelled during order fetch: %w", SanitizeError(err))
 		}
 
-		if summaryID(summary) == "" {
+		// Returns appear as their own summary with a negative total, reusing
+		// the original order number online. itemize does not sync refunds.
+		if summary.TotalAmount < 0 {
+			p.logger.Debug("skipping home depot return",
+				slog.String("order_ref", summaryRef(summary)),
+				slog.Float64("total", summary.TotalAmount))
+			continue
+		}
+
+		id := summaryID(summary)
+		if id == "" {
 			p.logger.Warn("skipping home depot order with incomplete identity",
 				slog.String("order_ref", summaryRef(summary)),
 				slog.String("origin", summary.OrderOrigin))
 			skipped = append(skipped, summaryRef(summary))
 			continue
 		}
+		if seen[id] {
+			p.logger.Debug("skipping duplicate home depot order summary", slog.String("order_id", id))
+			continue
+		}
+		seen[id] = true
 
 		if attempted > 0 {
 			if err := p.sleep(ctx, p.rateLimit); err != nil {
@@ -221,8 +237,8 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		return nil, fmt.Errorf("failed to list home depot orders: %w", SanitizeError(err))
 	}
 	for _, summary := range summaries {
-		if !summaryMatches(summary, want) {
-			continue
+		if summary.TotalAmount < 0 || !summaryMatches(summary, want) {
+			continue // returns reuse the order number; resolve to the purchase
 		}
 		detail, err := p.getOrderWithRetry(ctx, summary)
 		if err != nil {

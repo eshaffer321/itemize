@@ -87,7 +87,16 @@ func (o *Order) GetDate() time.Time {
 	return parseSalesDate(raw)
 }
 
-func (o *Order) GetTotal() float64    { return o.detail.GrandTotalAmount }
+// GetTotal returns the order's grand total. A fully returned online order
+// reports grandTotalAmount 0 in its details, so the summary total (the
+// original charge that sits in Monarch) is used instead.
+func (o *Order) GetTotal() float64 {
+	if o.detail.GrandTotalAmount == 0 && o.summary.TotalAmount > 0 {
+		return o.summary.TotalAmount
+	}
+	return o.detail.GrandTotalAmount
+}
+
 func (o *Order) GetSubtotal() float64 { return o.detail.SubTotalAmount }
 func (o *Order) GetTax() float64      { return o.detail.TaxTotalAmount }
 
