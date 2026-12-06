@@ -257,6 +257,7 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 	if err != nil {
 		return nil, fmt.Errorf("failed to list home depot orders: %w", SanitizeError(err))
 	}
+	foundUncharged := false
 	for _, summary := range summaries {
 		if summary.TotalAmount < 0 || isCancelled(summary) || !summaryMatches(summary, want) {
 			continue // returns reuse the order number; resolve to the purchase
@@ -266,12 +267,16 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 			return nil, fmt.Errorf("failed to fetch home depot order details: %w", err)
 		}
 		if isUncharged(&Order{summary: summary, detail: detail}) {
-			return nil, fmt.Errorf("home depot order %s was cancelled or nothing was charged for it", want)
+			foundUncharged = true
+			continue // a charged summary with the same number may follow
 		}
 		if isPartiallyReturned(summary, detail) {
 			return nil, fmt.Errorf("home depot order %s was partially returned; its items no longer add up to the original charge, so it must be split by hand", want)
 		}
 		return &Order{summary: summary, detail: detail}, nil
+	}
+	if foundUncharged {
+		return nil, fmt.Errorf("home depot order %s was cancelled or nothing was charged for it", want)
 	}
 	return nil, fmt.Errorf("home depot order %s not found in the last %d days of purchase history", want, orderLookupDays)
 }

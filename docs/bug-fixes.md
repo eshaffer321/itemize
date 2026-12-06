@@ -20,7 +20,7 @@ A live dry-run against a Home Depot Pro account showed two problems in the Home 
 - A cancelled order appeared as a stale "no matching transaction" warning. Pro order history leaves `orderStatus` empty and reports the cancelled order's total as 0; only the detail's `statusDescription` says "Canceled".
 
 **Test Case:**
-- `TestOrderItem_ReturnedLine_UsesOriginalCharge`, `TestOrderItem_GetQuantity_PartialCancel`, `TestOrder_GetItems_DropsFullyCancelledLines`, `TestProvider_FetchOrders_SkipsOrdersCancelledInDetail`, `TestProvider_GetOrderDetails_RefusesUnchargedOrder` (`internal/adapters/providers/homedepot/returns_test.go`)
+- `TestOrderItem_ReturnedLine_UsesOriginalCharge`, `TestOrderItem_GetQuantity_PartialCancel`, `TestOrder_GetItems_DropsFullyCancelledLines`, `TestProvider_FetchOrders_SkipsOrdersCancelledInDetail`, `TestProvider_GetOrderDetails_RefusesUnchargedOrder`, `TestOrder_GetTotal_NoSummaryTotal_AddsBackReturns`, `TestProvider_FetchOrders_NegativeZeroTotalCancelled`, `TestProvider_GetOrderDetails_SkipsUnchargedDuplicate` (`internal/adapters/providers/homedepot/returns_test.go`)
 - `TestGetOrder_ParsesReturnedLineFields` (homedepot-go `pro_accounts_test.go`)
 
 **Root Cause:**
@@ -30,7 +30,8 @@ homedepot-go did not decode the `returned*` line fields, `OrderItem.GetPrice` us
 - homedepot-go decodes `returnedQuantity`, `returnedUnitPrice`, `returnedTotalPrice` and the order-level `returnTotal` (fnziman/homedepot-go#1).
 - `OrderItem.GetPrice` returns `totalPrice + returnedTotalPrice`; `GetQuantity` returns `orginalOrderedQuantity - cancelledQuantity` when present.
 - `GetItems` drops fully cancelled lines.
-- `FetchOrders` skips orders that are cancelled per their detail or have nothing charged; `GetOrderDetails` refuses them.
+- `FetchOrders` skips orders that are cancelled per their detail or have nothing charged; `GetOrderDetails` skips them and keeps looking for a charged summary with the same number.
+- Without an order-history total, `GetTotal` adds `returnTotal` back to the detail grand total, so a fully returned order is not mistaken for an uncharged one.
 
 **Verification:**
 - New tests failed before the fix and pass after it; `go test -race ./...` passes. Live dry-run: the cancelled order is skipped and the returned deadbolt is priced at $259.00.

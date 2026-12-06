@@ -2,6 +2,7 @@ package homedepot
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	hdgo "github.com/fnziman/homedepot-go"
@@ -316,4 +317,50 @@ func TestProvider_GetOrderDetails_RefusesUnchargedOrder(t *testing.T) {
 	_, err := newTestProvider(m).GetOrderDetails(context.Background(), "WN1")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "nothing was charged")
+}
+
+// Without an order-history total, a returned order's charge is the current
+// grand total plus what was returned (returnTotal is negative). Otherwise a
+// fully returned order looks uncharged and is silently dropped.
+func TestOrder_GetTotal_NoSummaryTotal_AddsBackReturns(t *testing.T) {
+	o := &Order{detail: hdgo.OrderDetail{SubTotalAmount: 259, TaxTotalAmount: 26.81, GrandTotalAmount: 0, ReturnTotal: -285.81}}
+	assert.InDelta(t, 285.81, o.GetTotal(), 0.001)
+	assert.False(t, isUncharged(o))
+}
+
+// The real API reports a cancelled order's total as -0, which must not be
+// treated as a return (skipped before details) or as charged.
+func TestProvider_FetchOrders_NegativeZeroTotalCancelled(t *testing.T) {
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: math.Copysign(0, -1)},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN2"}, TotalAmount: 5},
+		},
+		details: map[string]hdgo.OrderDetail{
+			"WN1": {OrderNumber: "WN1", StatusDescription: "Canceled"},
+			"WN2": {OrderNumber: "WN2", GrandTotalAmount: 5},
+		},
+	}
+	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "WN2", orders[0].GetID())
+}
+
+// -order-id must keep looking past an uncharged summary that shares the
+// order number with a charged one.
+func TestProvider_GetOrderDetails_SkipsUnchargedDuplicate(t *testing.T) {
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 0, SalesDate: "2026-10-29"},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 42, SalesDate: "2026-10-28"},
+		},
+		detailSeq: map[string][]hdgo.OrderDetail{"WN1": {
+			{OrderNumber: "WN1", StatusDescription: "Canceled"},
+			{OrderNumber: "WN1", GrandTotalAmount: 42},
+		}},
+	}
+	order, err := newTestProvider(m).GetOrderDetails(context.Background(), "WN1")
+	require.NoError(t, err)
+	assert.InDelta(t, 42, order.GetTotal(), 0.001)
 }

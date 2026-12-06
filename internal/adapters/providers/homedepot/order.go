@@ -91,12 +91,13 @@ func (o *Order) GetDate() time.Time {
 // GetTotal returns the amount charged for the order: the order-history
 // total. Returned items reduce the detail grand total (to 0 for a full
 // return), but the original card charge in Monarch stays the summary total.
-// The detail total is the fallback when the summary has none.
+// Without a summary total, the charge is the detail grand total plus what
+// was returned (returnTotal is negative).
 func (o *Order) GetTotal() float64 {
 	if o.summary.TotalAmount > 0 {
 		return o.summary.TotalAmount
 	}
-	return o.detail.GrandTotalAmount
+	return o.detail.GrandTotalAmount - o.detail.ReturnTotal
 }
 
 func (o *Order) GetSubtotal() float64 { return o.detail.SubTotalAmount }

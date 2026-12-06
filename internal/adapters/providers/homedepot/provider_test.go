@@ -19,7 +19,8 @@ type mockClient struct {
 	summaries     []hdgo.OrderSummary
 	details       map[string]hdgo.OrderDetail // keyed by summary orderNumber or transactionId
 	detailErrs    map[string]error
-	detailErrSeq  map[string][]error // consumed one per call before falling back to details/detailErrs
+	detailErrSeq  map[string][]error            // consumed one per call before falling back to details/detailErrs
+	detailSeq     map[string][]hdgo.OrderDetail // consumed one per call before falling back to details
 	healthErr     error
 	listCalls     int
 	listStart     time.Time
@@ -48,6 +49,10 @@ func (m *mockClient) GetOrder(_ context.Context, s hdgo.OrderSummary) (hdgo.Orde
 	}
 	if err := m.detailErrs[key]; err != nil {
 		return hdgo.OrderDetail{}, err
+	}
+	if seq := m.detailSeq[key]; len(seq) > 0 {
+		m.detailSeq[key] = seq[1:]
+		return seq[0], nil
 	}
 	if d, ok := m.details[key]; ok {
 		return d, nil
