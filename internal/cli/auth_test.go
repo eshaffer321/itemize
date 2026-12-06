@@ -53,6 +53,7 @@ func clearCLIAuthLLMEnv(t *testing.T) {
 	for _, k := range []string{
 		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
 		"CHATGPT_MODEL",
+		"OPENROUTER_API_KEY", "OPENROUTER_MODEL",
 		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
 		"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
 	} {
@@ -212,6 +213,7 @@ func TestRunAuthCommand_LoginLogoutAndFlagPlacement(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out.Bytes(), &statusPayload))
 	assert.Equal(t, "file", statusPayload.Store)
 	assert.Contains(t, statusPayload.RegisteredProviders, "chatgpt")
+	assert.Contains(t, statusPayload.RegisteredProviders, "openrouter")
 
 	// Closed/failing prompt output writer in manual mode cancels flow and returns error before Wait.
 	isolatedProvider := &fakeCLIAuthProvider{name: "isolatedfake"}
@@ -258,4 +260,44 @@ func TestRunAuthCommand_LoginLogoutAndFlagPlacement(t *testing.T) {
 	var epStatus AuthStatusJSON
 	require.NoError(t, json.Unmarshal(out.Bytes(), &epStatus))
 	assert.Equal(t, "https://proxy.example:8443", epStatus.EffectiveBackend.Endpoint)
+}
+
+func TestRunAuthCommand_OpenRouterGuidanceAndJSON(t *testing.T) {
+	clearCLIAuthLLMEnv(t)
+	store := credentials.NewStore(credentials.StoreOptions{
+		Keyring:  credentials.NewMemoryKeyring(),
+		FilePath: filepath.Join(t.TempDir(), "creds.json"),
+		GOOS:     "darwin",
+	})
+	svc := authsvc.NewService(store, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	svc.RegisterProvider(&fakeCLIAuthProvider{name: credentials.ProviderOpenRouter})
+	deps := AuthDeps{Store: store, Service: svc}
+
+	// Text login with default free model prints free-tier vs paid-model credits guidance.
+	var out, errOut bytes.Buffer
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"login", "openrouter", "-no-browser"}, &out, &errOut))
+	assert.Contains(t, out.String(), "OpenRouter free tier (openrouter/free)")
+	assert.Contains(t, out.String(), "20 RPM / 50 RPD")
+	assert.Contains(t, out.String(), "require OpenRouter credits")
+
+	// Status in text mode notes free vs paid tier.
+	out.Reset()
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"status"}, &out, &errOut))
+	assert.Contains(t, out.String(), "OpenRouter tier note")
+	assert.Contains(t, out.String(), "20 RPM / 50 RPD")
+
+	// Paid model login prints paid-credits guidance, and -json stays clean JSON.
+	out.Reset()
+	errOut.Reset()
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"login", "openrouter", "-no-browser", "-model", "anthropic/claude-haiku-4.5"}, &out, &errOut))
+	assert.Contains(t, out.String(), "OpenRouter model anthropic/claude-haiku-4.5 requires OpenRouter credits")
+
+	out.Reset()
+	errOut.Reset()
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"login", "openrouter", "-no-browser", "-json"}, &out, &errOut))
+	var loginPayload AuthLoginJSON
+	require.NoError(t, json.Unmarshal(out.Bytes(), &loginPayload))
+	assert.True(t, loginPayload.OK)
+	assert.Equal(t, "openrouter", loginPayload.Credential.Provider)
+	assert.NotContains(t, out.String(), "secret-access-token-xyz")
 }

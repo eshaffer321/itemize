@@ -27,6 +27,7 @@ type Client struct {
 	apiKey     string
 	httpClient *http.Client
 	baseURL    string
+	headers    http.Header
 }
 
 // NewClient creates a new OpenAI client targeting DefaultBaseURL.
@@ -45,6 +46,61 @@ func NewClientWithBaseURL(apiKey, baseURL string) *Client {
 		apiKey:     trimmedKey,
 		baseURL:    strings.TrimRight(trimmedURL, "/"),
 		httpClient: newHTTPClient(trimmedKey, 30*time.Second),
+	}
+}
+
+// SetHeader attaches an optional extra HTTP header sent on every API request.
+// Empty keys/values are ignored and Authorization/Content-Type cannot be overridden.
+func (c *Client) SetHeader(key, value string) {
+	if c == nil {
+		return
+	}
+	k := strings.TrimSpace(key)
+	v := strings.TrimSpace(value)
+	if k == "" || v == "" {
+		return
+	}
+	if c.headers == nil {
+		c.headers = make(http.Header)
+	}
+	c.headers.Set(k, v)
+}
+
+// WithHeaders merges optional extra HTTP headers onto the client and returns c.
+func (c *Client) WithHeaders(headers http.Header) *Client {
+	if c == nil {
+		return nil
+	}
+	for k, vals := range headers {
+		trimmedKey := strings.TrimSpace(k)
+		if trimmedKey == "" {
+			continue
+		}
+		for _, v := range vals {
+			trimmedVal := strings.TrimSpace(v)
+			if trimmedVal == "" {
+				continue
+			}
+			if c.headers == nil {
+				c.headers = make(http.Header)
+			}
+			c.headers.Set(trimmedKey, trimmedVal)
+		}
+	}
+	return c
+}
+
+func (c *Client) applyExtraHeaders(req *http.Request) {
+	if c == nil || req == nil || len(c.headers) == 0 {
+		return
+	}
+	for k, vals := range c.headers {
+		if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Content-Type") {
+			continue
+		}
+		for _, v := range vals {
+			req.Header.Set(k, v)
+		}
 	}
 }
 
@@ -220,6 +276,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", sanitizeTransportError(err))
 	}
+	c.applyExtraHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
@@ -258,6 +315,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", sanitizeTransportError(err))
 	}
+	c.applyExtraHeaders(req)
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
@@ -355,9 +413,9 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) error {
 	}
 	var errorResp struct {
 		Error struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    string `json:"code"`
+			Message string          `json:"message"`
+			Type    string          `json:"type"`
+			Code    json.RawMessage `json:"code"`
 		} `json:"error"`
 		Detail json.RawMessage `json:"detail"`
 	}
@@ -365,7 +423,7 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) error {
 		if errorResp.Error.Message != "" {
 			apiErr.Message = errorResp.Error.Message
 			apiErr.Type = errorResp.Error.Type
-			apiErr.Code = errorResp.Error.Code
+			apiErr.Code = parseErrorCode(errorResp.Error.Code)
 			return apiErr
 		}
 		if len(errorResp.Detail) > 0 {
@@ -380,4 +438,16 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) error {
 	}
 	apiErr.Body = string(body)
 	return apiErr
+}
+
+func parseErrorCode(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var asString string
+	if err := json.Unmarshal(raw, &asString); err == nil {
+		return strings.TrimSpace(asString)
+	}
+	return trimmed
 }

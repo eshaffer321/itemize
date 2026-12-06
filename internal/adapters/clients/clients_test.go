@@ -13,6 +13,7 @@ import (
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
 	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
+	openrouterclient "github.com/eshaffer321/itemize/internal/adapters/clients/openrouter"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 )
@@ -46,6 +47,7 @@ func clearLLMEnv(t *testing.T) {
 	for _, k := range []string{
 		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
 		"CHATGPT_MODEL",
+		"OPENROUTER_API_KEY", "OPENROUTER_MODEL",
 		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
 		"CATEGORIZER_PROVIDER", "CATEGORIZER_REVIEW_THRESHOLD", "CATEGORIZER_EXPLICIT_REVIEW",
 		"CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
@@ -610,4 +612,19 @@ func TestNewClientsWithOptions_WiresDecisionsAndReviewThreshold(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "review_threshold")
 	})
+}
+
+func TestNewChatClient_ExplicitOpenRouter(t *testing.T) {
+	clearLLMEnv(t)
+	cfg := &config.Config{
+		OpenRouter:  config.OpenRouterConfig{APIKey: "sk-or-v1-test", Model: "anthropic/claude-haiku-4.5"},
+		Categorizer: config.CategorizerConfig{Provider: "openrouter"},
+	}
+
+	client, model, err := newTestChatClient(cfg, discardLogger())
+	require.NoError(t, err)
+	orClient, ok := unwrapRetryingChatClient(t, client).(*openrouterclient.Client)
+	assert.True(t, ok, "expected openrouter client")
+	assert.Equal(t, openrouterclient.DefaultBaseURL, orClient.BaseURL())
+	assert.Equal(t, "anthropic/claude-haiku-4.5", model)
 }

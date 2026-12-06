@@ -441,6 +441,23 @@ func TestRun_ZeroAPIKeyLLMDisplayAndFixHints(t *testing.T) {
 		assert.Contains(t, report.Checks[0].Fix, "valid http:// or https:// URL")
 	})
 
+	t.Run("online detail renders in categorizer check when non-offline", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckLLM: func(_ context.Context, _ *config.Config, offline bool) (LLMStatus, error) {
+				assert.False(t, offline)
+				return LLMStatus{
+					Provider:     "openrouter",
+					Model:        "openrouter/free",
+					OnlineDetail: "free tier (49/50 free reqs left today; paid models require credits)",
+				}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusOK, report.Checks[0].Status)
+		assert.Equal(t, "openrouter (openrouter/free) · free tier (49/50 free reqs left today; paid models require credits)", report.Checks[0].Detail)
+	})
+
 	t.Run("model-less backend renders provider without trailing parens and uses FixHint from status", func(t *testing.T) {
 		reportOnline, err := Run(context.Background(), &config.Config{}, Deps{
 			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {

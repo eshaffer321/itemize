@@ -1,0 +1,362 @@
+package openrouter
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newTestCredentialStore(t *testing.T) credentials.Store {
+	t.Helper()
+	return credentials.NewStore(credentials.StoreOptions{
+		Keyring:   credentials.NewMemoryKeyring(),
+		FilePath:  filepath.Join(t.TempDir(), "credentials.json"),
+		ForceFile: true,
+		GOOS:      "linux",
+	})
+}
+
+func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
+	t.Run("completes PKCE loopback flow, exchanges code, validates via GET /key, and persists KindOAuthPKCE", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			exchangeBody  map[string]string
+			exchangeHdrs  http.Header
+			keyCheckCalls int
+			keyCheckHdrs  http.Header
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/auth/keys":
+				require.Equal(t, http.MethodPost, r.Method)
+				var decoded map[string]string
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&decoded))
+				mu.Lock()
+				exchangeBody = decoded
+				exchangeHdrs = r.Header.Clone()
+				mu.Unlock()
+				_, _ = io.WriteString(w, `{"key":"sk-or-v1-pkce-issued-secret"}`)
+			case "/api/v1/key":
+				require.Equal(t, http.MethodGet, r.Method)
+				mu.Lock()
+				keyCheckCalls++
+				keyCheckHdrs = r.Header.Clone()
+				mu.Unlock()
+				_, _ = io.WriteString(w, `{"data":{"is_free_tier":true,"free_model_daily_requests":{"limit":50,"remaining":50,"used":0}}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		var logBuf strings.Builder
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		store := newTestCredentialStore(t)
+		svc := authsvc.NewService(store, logger)
+		provider := NewAuthProvider(AuthOptions{
+			AuthBaseURL: srv.URL + "/auth",
+			APIBaseURL:  srv.URL + "/api/v1",
+			Logger:      logger,
+		})
+		assert.Equal(t, "openrouter", provider.Name())
+		assert.Equal(t, "OpenRouter (OAuth PKCE)", provider.DisplayName())
+		svc.RegisterProvider(provider)
+
+		var promptedURL string
+		httpClient := &http.Client{Timeout: 5 * time.Second}
+		status, err := svc.Login(context.Background(), "openrouter", authsvc.LoginOptions{
+			NoBrowser: true,
+			Timeout:   5 * time.Second,
+			OnPrompt: func(authURL string) {
+				promptedURL = authURL
+				parsed, parseErr := url.Parse(authURL)
+				require.NoError(t, parseErr)
+				q := parsed.Query()
+				cbURL := q.Get("callback_url")
+				state := q.Get("state")
+				require.NotEmpty(t, cbURL)
+				require.NotEmpty(t, state)
+				assert.Equal(t, "S256", q.Get("code_challenge_method"))
+				assert.NotEmpty(t, q.Get("code_challenge"))
+
+				cbParsed, cbParseErr := url.Parse(cbURL)
+				require.NoError(t, cbParseErr)
+				assert.Equal(t, "127.0.0.1", cbParsed.Hostname())
+				assert.Equal(t, "/callback", cbParsed.Path)
+
+				go func() {
+					cbQuery := cbParsed.Query()
+					cbQuery.Set("code", "or-auth-code-secret")
+					cbQuery.Set("state", state)
+					cbParsed.RawQuery = cbQuery.Encode()
+					resp, getErr := httpClient.Get(cbParsed.String())
+					if getErr == nil {
+						_ = resp.Body.Close()
+					}
+				}()
+			},
+		})
+		require.NoError(t, err)
+		assert.NotEmpty(t, promptedURL)
+		assert.Equal(t, "openrouter", status.Provider)
+		assert.Equal(t, credentials.KindOAuthPKCE, status.Kind)
+		assert.Equal(t, DefaultModel, status.Model)
+		assert.True(t, status.HasSecret)
+
+		rec, err := store.Get(context.Background(), credentials.ProviderOpenRouter)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-or-v1-pkce-issued-secret", rec.APIKey)
+		assert.Equal(t, DefaultModel, rec.Model)
+		assert.Equal(t, srv.URL+"/api/v1", rec.BaseURL)
+
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, "or-auth-code-secret", exchangeBody["code"])
+		assert.Equal(t, "S256", exchangeBody["code_challenge_method"])
+		verifier := exchangeBody["code_verifier"]
+		require.Len(t, verifier, 43)
+
+		// Verify S256(verifier) matches the code_challenge sent in authURL.
+		parsedAuth, err := url.Parse(promptedURL)
+		require.NoError(t, err)
+		sum := sha256.Sum256([]byte(verifier))
+		expectedChallenge := base64.RawURLEncoding.EncodeToString(sum[:])
+		assert.Equal(t, expectedChallenge, parsedAuth.Query().Get("code_challenge"))
+
+		assert.Equal(t, AppReferer, exchangeHdrs.Get("HTTP-Referer"))
+		assert.Equal(t, AppTitle, exchangeHdrs.Get("X-OpenRouter-Title"))
+		assert.Equal(t, AppTitle, exchangeHdrs.Get("X-Title"))
+
+		assert.Equal(t, 1, keyCheckCalls)
+		assert.Equal(t, "Bearer sk-or-v1-pkce-issued-secret", keyCheckHdrs.Get("Authorization"))
+
+		// Secret hygiene: key, verifier, code, and state must never appear in logs.
+		logs := logBuf.String()
+		assert.NotContains(t, logs, "sk-or-v1-pkce-issued-secret")
+		assert.NotContains(t, logs, verifier)
+		assert.NotContains(t, logs, "or-auth-code-secret")
+		assert.NotContains(t, logs, parsedAuth.Query().Get("state"))
+	})
+
+	t.Run("preserves custom -model override in persisted credential", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/auth/keys":
+				_, _ = io.WriteString(w, `{"key":"sk-or-v1-paid-model-secret"}`)
+			case "/api/v1/key":
+				_, _ = io.WriteString(w, `{"data":{"is_free_tier":false}}`)
+			}
+		}))
+		defer srv.Close()
+
+		store := newTestCredentialStore(t)
+		svc := authsvc.NewService(store, nil)
+		svc.RegisterProvider(NewAuthProvider(AuthOptions{
+			AuthBaseURL: srv.URL + "/auth",
+			APIBaseURL:  srv.URL + "/api/v1",
+		}))
+
+		httpClient := &http.Client{Timeout: 5 * time.Second}
+		status, err := svc.Login(context.Background(), "openrouter", authsvc.LoginOptions{
+			NoBrowser: true,
+			Model:     "anthropic/claude-haiku-4.5",
+			Timeout:   5 * time.Second,
+			OnPrompt: func(authURL string) {
+				parsed, _ := url.Parse(authURL)
+				cbParsed, _ := url.Parse(parsed.Query().Get("callback_url"))
+				q := cbParsed.Query()
+				q.Set("code", "code-123")
+				q.Set("state", parsed.Query().Get("state"))
+				cbParsed.RawQuery = q.Encode()
+				go func() {
+					resp, getErr := httpClient.Get(cbParsed.String())
+					if getErr == nil {
+						_ = resp.Body.Close()
+					}
+				}()
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "anthropic/claude-haiku-4.5", status.Model)
+	})
+}
+
+func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
+	t.Run("denied consent without state param yields clean declined message (not state mismatch)", func(t *testing.T) {
+		provider := NewAuthProvider(AuthOptions{})
+		flow, err := provider.StartLogin(context.Background(), authsvc.LoginOptions{Timeout: 5 * time.Second})
+		require.NoError(t, err)
+		defer flow.Cancel()
+
+		cbParsed, err := url.Parse(flow.RedirectURI)
+		require.NoError(t, err)
+		cbParsed.RawQuery = "error=access_denied&error_description=User+denied+access"
+
+		go func() {
+			resp, getErr := (&http.Client{Timeout: 5 * time.Second}).Get(cbParsed.String())
+			if getErr == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+
+		_, waitErr := flow.Wait(context.Background())
+		require.Error(t, waitErr)
+		assert.Contains(t, waitErr.Error(), "declined or canceled")
+		assert.NotContains(t, waitErr.Error(), "state mismatch")
+		assert.Contains(t, waitErr.Error(), "itemize auth login openrouter")
+	})
+
+	t.Run("non-access_denied OAuth error yields sign-in failed guidance", func(t *testing.T) {
+		provider := NewAuthProvider(AuthOptions{})
+		flow, err := provider.StartLogin(context.Background(), authsvc.LoginOptions{Timeout: 5 * time.Second})
+		require.NoError(t, err)
+		defer flow.Cancel()
+
+		cbParsed, err := url.Parse(flow.RedirectURI)
+		require.NoError(t, err)
+		cbParsed.RawQuery = "error=server_error&error_description=temporarily+unavailable"
+
+		go func() {
+			resp, getErr := (&http.Client{Timeout: 5 * time.Second}).Get(cbParsed.String())
+			if getErr == nil {
+				_ = resp.Body.Close()
+			}
+		}()
+
+		_, waitErr := flow.Wait(context.Background())
+		require.Error(t, waitErr)
+		assert.Contains(t, waitErr.Error(), "OpenRouter sign-in failed")
+		assert.Contains(t, waitErr.Error(), "itemize auth login openrouter")
+	})
+
+	t.Run("exchange handles 400, 403, 500, empty key, and malformed JSON", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			status      int
+			body        string
+			wantContain string
+		}{
+			{
+				name:        "400 expired or mismatched verifier",
+				status:      http.StatusBadRequest,
+				body:        `{"error":{"code":400,"message":"Invalid code verifier"}}`,
+				wantContain: "expired/reused code",
+			},
+			{
+				name:        "403 unverified session",
+				status:      http.StatusForbidden,
+				body:        `{"error":{"code":403,"message":"Account verification required"}}`,
+				wantContain: "verification required",
+			},
+			{
+				name:        "500 upstream error",
+				status:      http.StatusInternalServerError,
+				body:        `internal error`,
+				wantContain: "status 500",
+			},
+			{
+				name:        "200 empty key",
+				status:      http.StatusOK,
+				body:        `{"key":"   "}`,
+				wantContain: "empty API key",
+			},
+			{
+				name:        "200 invalid JSON",
+				status:      http.StatusOK,
+				body:        `{bad`,
+				wantContain: "parse OpenRouter code exchange response",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(tc.status)
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer srv.Close()
+
+				provider := NewAuthProvider(AuthOptions{
+					AuthBaseURL: srv.URL + "/auth",
+					APIBaseURL:  srv.URL + "/api/v1",
+				})
+				flow, err := provider.StartLogin(context.Background(), authsvc.LoginOptions{Timeout: 5 * time.Second})
+				require.NoError(t, err)
+				defer flow.Cancel()
+
+				parsed, err := url.Parse(flow.AuthURL)
+				require.NoError(t, err)
+				cbParsed, err := url.Parse(flow.RedirectURI)
+				require.NoError(t, err)
+				q := cbParsed.Query()
+				q.Set("code", "secret-code-do-not-leak")
+				q.Set("state", parsed.Query().Get("state"))
+				cbParsed.RawQuery = q.Encode()
+
+				go func() {
+					resp, getErr := (&http.Client{Timeout: 5 * time.Second}).Get(cbParsed.String())
+					if getErr == nil {
+						_ = resp.Body.Close()
+					}
+				}()
+
+				_, waitErr := flow.Wait(context.Background())
+				require.Error(t, waitErr)
+				assert.Contains(t, waitErr.Error(), tc.wantContain)
+				assert.NotContains(t, waitErr.Error(), "secret-code-do-not-leak")
+			})
+		}
+	})
+
+	t.Run("Validate checks nil record, missing key, and uses GET /key", func(t *testing.T) {
+		p := NewAuthProvider(AuthOptions{})
+		require.Error(t, p.Validate(context.Background(), nil))
+		require.Error(t, p.Validate(context.Background(), &credentials.Record{APIKey: "   "}))
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer sk-or-v1-good" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":{"code":401,"message":"Invalid key"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"data":{"is_free_tier":true}}`)
+		}))
+		defer srv.Close()
+
+		require.NoError(t, p.Validate(context.Background(), &credentials.Record{
+			APIKey:  "sk-or-v1-good",
+			BaseURL: srv.URL + "/api/v1",
+		}))
+		err := p.Validate(context.Background(), &credentials.Record{
+			APIKey:  "sk-or-v1-bad",
+			BaseURL: srv.URL + "/api/v1",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "itemize auth login openrouter")
+	})
+
+	t.Run("rejects insecure non-loopback HTTP authBaseURL", func(t *testing.T) {
+		p := NewAuthProvider(AuthOptions{AuthBaseURL: "http://openrouter.ai/auth"})
+		_, err := p.StartLogin(context.Background(), authsvc.LoginOptions{Timeout: time.Second})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unencrypted http://")
+	})
+}

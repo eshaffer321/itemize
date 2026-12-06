@@ -107,8 +107,10 @@ Environment Variables:
   OPENAI_DECISIONS_MODEL       Model override for CATEGORIZER_PROVIDER=openai-decisions
   OPENAI_BASE_URL              Custom OpenAI-compatible endpoint (e.g. http://localhost:11434/v1)
   CHATGPT_MODEL                Model override for CATEGORIZER_PROVIDER=chatgpt
+  OPENROUTER_API_KEY           OpenRouter API key (or run 'itemize auth login openrouter')
+  OPENROUTER_MODEL             OpenRouter model override (default openrouter/free)
   ANTHROPIC_API_KEY            Anthropic Claude API key
-  CATEGORIZER_PROVIDER         Force backend: 'openai', 'openai-decisions', 'chatgpt', 'anthropic', or 'claude-cli'
+  CATEGORIZER_PROVIDER         Force backend: 'openai', 'openai-decisions', 'chatgpt', 'openrouter', 'anthropic', or 'claude-cli'
   CATEGORIZER_REVIEW_THRESHOLD Override low-confidence threshold in (0, 1]
   CATEGORIZER_EXPLICIT_REVIEW  Enable/disable explicit review choices ('true'/'false')
   CLAUDE_CLI_MODEL             Model override for CATEGORIZER_PROVIDER=claude-cli

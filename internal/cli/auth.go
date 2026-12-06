@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
+	openrouterclient "github.com/eshaffer321/itemize/internal/adapters/clients/openrouter"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -65,7 +66,7 @@ type AuthLogoutJSON struct {
 }
 
 // RunAuthWithConfig runs `itemize auth` using production store, browser,
-// and registered OAuth login providers (including ChatGPT SIWC).
+// and registered OAuth login providers (ChatGPT SIWC and OpenRouter PKCE).
 func RunAuthWithConfig(
 	ctx context.Context,
 	cfg *config.Config,
@@ -77,6 +78,9 @@ func RunAuthWithConfig(
 	svc := authsvc.NewService(store, logger)
 	svc.RegisterProvider(openaiclient.NewSIWCAuthProvider(openaiclient.SIWCOptions{
 		Store:  store,
+		Logger: logger,
+	}))
+	svc.RegisterProvider(openrouterclient.NewAuthProvider(openrouterclient.AuthOptions{
 		Logger: logger,
 	}))
 	return RunAuthCommand(ctx, cfg, AuthDeps{Store: store, Service: svc}, logger, args, out, errOut)
@@ -219,6 +223,13 @@ func runAuthStatus(
 		} else {
 			writef("Effective backend: %s [source: %s]\n", eff.Provider, eff.Source)
 		}
+		if eff.Provider == credentials.ProviderOpenRouter {
+			if openrouterclient.IsFreeModel(eff.Model) {
+				writeln("OpenRouter tier note: free model selected (20 RPM / 50 RPD without credits; 1,000 RPD with >=$10 lifetime credits). Paid models require OpenRouter credits.")
+			} else {
+				writeln("OpenRouter tier note: paid model selected (requires OpenRouter credits at https://openrouter.ai/settings/credits; free option: openrouter/free).")
+			}
+		}
 	} else if eff.Error != "" && !strings.Contains(eff.Error, "no LLM API key configured") {
 		writef("Effective backend: not configured (%s)\n", eff.Error)
 	} else {
@@ -354,6 +365,17 @@ func runAuthLogin(
 		_, _ = fmt.Fprintf(out, "Logged in to %s (stored in %s: %s)\n", cred.Provider, storeInfo.Backend, storeInfo.Path)
 	} else {
 		_, _ = fmt.Fprintf(out, "Logged in to %s (stored in %s)\n", cred.Provider, storeInfo.Backend)
+	}
+	if cred.Provider == credentials.ProviderOpenRouter {
+		modelName := cred.Model
+		if modelName == "" {
+			modelName = openrouterclient.DefaultModel
+		}
+		if openrouterclient.IsFreeModel(modelName) {
+			_, _ = fmt.Fprintf(out, "OpenRouter free tier (%s): no credit card required (20 RPM / 50 RPD, or 1,000 RPD with >=$10 lifetime credits). Paid models (e.g. anthropic/claude-haiku-4.5) require OpenRouter credits at https://openrouter.ai/settings/credits\n", modelName)
+		} else {
+			_, _ = fmt.Fprintf(out, "OpenRouter model %s requires OpenRouter credits (https://openrouter.ai/settings/credits). For zero-cost usage without a card, use %s (20 RPM / 50 RPD).\n", modelName, openrouterclient.DefaultModel)
+		}
 	}
 	return nil
 }

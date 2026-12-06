@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) · [Configuration & CLI Reference](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-**Jump to:** [Amazon](#amazon) · [Target](#target) · [Costco](#costco) · [Walmart](#walmart) · [Verify all logins](#verify-all-logins)
+**Jump to:** [Amazon](#amazon) · [Target](#target) · [Costco](#costco) · [Walmart](#walmart) · [AI login (OpenRouter & ChatGPT)](#ai-login-openrouter-and-chatgpt) · [Verify all logins](#verify-all-logins)
 
 None of the four supported retailers offer a public personal-finance OAuth API, so `itemize` reads order history through local browser sessions or saved OAuth tokens stored under your home directory. You only need to configure the retailers you actually use; `itemize sync` and `itemize doctor` automatically discover saved accounts and skip unconfigured providers.
 
@@ -166,6 +166,30 @@ itemize walmart -dry-run -days 14
 ```
 
 When Walmart splits a single order across multiple deliveries or card charges, `itemize` consolidates the matching Monarch transactions before applying category splits and reconciles inline or standalone refunds.
+
+---
+
+## AI login (OpenRouter and ChatGPT)
+
+For 1-click browser sign-in without provisioning a developer API key manually, `itemize` supports OAuth PKCE logins stored in your OS keyring (or `0600` JSON fallback):
+
+### OpenRouter (free tier or paid models)
+
+```bash
+itemize auth login openrouter
+```
+
+- **Zero-cost free tier (`openrouter/free`, default):** Requires no credit card and allows 20 RPM / 50 RPD for accounts with `< $10` lifetime credit purchases (1,000 RPD once `>= $10` lifetime credits are purchased).
+- **Paid models (`-model <id>`, `OPENROUTER_MODEL`, or `openrouter.model` in `config.yaml`):** Models such as `anthropic/claude-haiku-4.5` require purchased OpenRouter credits (`https://openrouter.ai/settings/credits`); OAuth login only provisions an API key and does not grant free credits for paid models.
+- **API key override:** Set `OPENROUTER_API_KEY` (or `openrouter.api_key` in `config.yaml`) to override a saved OAuth login (`env > config.yaml > auth store`). See [Configuration & CLI Reference](configuration.md#llm-backend-selection).
+
+### ChatGPT (Go / Plus / Pro / Business)
+
+```bash
+itemize auth login chatgpt
+```
+
+See [Configuration & CLI Reference](configuration.md#llm-backend-selection) for model overrides (`CHATGPT_MODEL`), precedence, and keyring details.
 
 ---
 

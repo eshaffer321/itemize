@@ -677,3 +677,35 @@ categorizer:
 	fromEnv := LoadFromEnv()
 	assert.Equal(t, "gpt-5.4", fromEnv.ChatGPT.Model)
 }
+
+func TestOpenRouterConfig_YAMLAndEnvOverride(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	p := filepath.Join(tmpDir, "config.yaml")
+	content := `
+openrouter:
+  api_key: "sk-or-v1-yaml"
+  model: "openrouter/free"
+categorizer:
+  provider: "openrouter"
+`
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+
+	t.Setenv("CATEGORIZER_PROVIDER", "")
+	t.Setenv("OPENROUTER_API_KEY", "")
+	t.Setenv("OPENROUTER_MODEL", "")
+	cfg := LoadOrEnv_WithPath(p)
+	assert.Equal(t, "openrouter", cfg.Categorizer.Provider)
+	assert.Equal(t, "sk-or-v1-yaml", cfg.OpenRouter.APIKey)
+	assert.Equal(t, "openrouter/free", cfg.OpenRouter.Model)
+
+	t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-env")
+	t.Setenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5")
+	overridden := LoadOrEnv_WithPath(p)
+	assert.Equal(t, "sk-or-v1-env", overridden.OpenRouter.APIKey)
+	assert.Equal(t, "anthropic/claude-haiku-4.5", overridden.OpenRouter.Model)
+
+	fromEnv := LoadFromEnv()
+	assert.Equal(t, "sk-or-v1-env", fromEnv.OpenRouter.APIKey)
+	assert.Equal(t, "anthropic/claude-haiku-4.5", fromEnv.OpenRouter.Model)
+}
