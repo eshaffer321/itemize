@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"time"
 
@@ -187,7 +188,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		}
 		if isPartiallyReturned(summary, detail) {
 			p.logger.Warn("skipping partially returned home depot order; its items no longer add up to the original charge",
-				slog.String("order_id", id),
+				slog.String("order_ref", id),
 				slog.Float64("charged", summary.TotalAmount),
 				slog.Float64("current_total", detail.GrandTotalAmount))
 			continue
@@ -341,6 +342,8 @@ func isPartiallyReturned(summary hdgo.OrderSummary, detail hdgo.OrderDetail) boo
 	if detail.GrandTotalAmount <= 0 || summary.TotalAmount <= 0 {
 		return false
 	}
-	diff := summary.TotalAmount - detail.GrandTotalAmount
-	return diff > 0.01 || diff < -0.01
+	// Compare whole cents: a one-cent difference is rounding, which the
+	// splitter absorbs, and raw float subtraction lands on either side of it.
+	diff := math.Round(summary.TotalAmount*100) - math.Round(detail.GrandTotalAmount*100)
+	return math.Abs(diff) > 1
 }

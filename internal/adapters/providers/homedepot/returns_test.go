@@ -218,3 +218,24 @@ func TestProvider_GetOrderDetails_RefusesPartiallyReturnedOrder(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "partially returned")
 }
+
+// A one-cent difference is rounding, not a return; the splitter absorbs it.
+func TestIsPartiallyReturned_CentBoundary(t *testing.T) {
+	cases := []struct {
+		summary, detail float64
+		want            bool
+	}{
+		{100.00, 99.99, false},
+		{42.99, 42.98, false},
+		{0.30, 0.29, false},
+		{285.81, 285.80, false},
+		{100.00, 99.98, true},
+		{99.98, 100.00, true},
+		{285.81, 175.77, true},
+		{285.81, 0, false},
+	}
+	for _, c := range cases {
+		got := isPartiallyReturned(hdgo.OrderSummary{TotalAmount: c.summary}, hdgo.OrderDetail{GrandTotalAmount: c.detail})
+		assert.Equal(t, c.want, got, "%v vs %v", c.summary, c.detail)
+	}
+}
