@@ -534,6 +534,54 @@ func TestHelpers_DetectKind_EndpointSpec_HasModel(t *testing.T) {
 	assert.Equal(t, DefaultLMStudioBaseURL, defaults[1].BaseURL)
 }
 
+func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
+	t.Run("prefers first completion-capable model over non-chat models", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{
+				"models": [
+					{"name": "laya:latest", "capabilities": ["decision"]},
+					{"name": "nomic-embed-text:latest", "capabilities": ["embedding"]},
+					{"name": "llama3.2:3b", "capabilities": ["completion", "tools"]}
+				]
+			}`))
+		}))
+		defer srv.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: srv.URL + "/api/tags",
+			BaseURL:  srv.URL + "/v1",
+		}, Options{})
+		assert.True(t, res.Reachable)
+		assert.NoError(t, res.Err)
+		assert.Equal(t, []string{"laya:latest", "nomic-embed-text:latest", "llama3.2:3b"}, res.Models)
+		assert.Equal(t, "llama3.2:3b", res.RecommendedModel)
+		assert.True(t, res.CapabilitiesKnown)
+	})
+
+	t.Run("returns empty RecommendedModel when all models explicitly lack completion capability", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{
+				"models": [
+					{"name": "nomic-embed-text:latest", "capabilities": ["embedding"]}
+				]
+			}`))
+		}))
+		defer srv.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: srv.URL + "/api/tags",
+			BaseURL:  srv.URL + "/v1",
+		}, Options{})
+		assert.True(t, res.Reachable)
+		assert.NoError(t, res.Err)
+		assert.Equal(t, []string{"nomic-embed-text:latest"}, res.Models)
+		assert.Equal(t, "", res.RecommendedModel)
+		assert.True(t, res.CapabilitiesKnown)
+	})
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

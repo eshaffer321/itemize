@@ -477,6 +477,28 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 			Reachable: true,
 		}})
 		assert.Equal(t, "detected local Ollama (llama3.2:latest) — set CATEGORIZER_PROVIDER=ollama OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=llama3.2:latest", defaultHint)
+
+		capHint := formatDiscoveredLocalServersHint([]localprobe.Server{{
+			Kind:              localprobe.KindOllama,
+			Name:              "Ollama",
+			BaseURL:           localprobe.DefaultOllamaBaseURL,
+			Models:            []string{"laya:latest", "llama3.2:3b"},
+			RecommendedModel:  "llama3.2:3b",
+			CapabilitiesKnown: true,
+			Reachable:         true,
+		}})
+		assert.Equal(t, "detected local Ollama (laya:latest, llama3.2:3b) — set CATEGORIZER_PROVIDER=ollama OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=llama3.2:3b", capHint)
+
+		nonChatOnlyHint := formatDiscoveredLocalServersHint([]localprobe.Server{{
+			Kind:              localprobe.KindOllama,
+			Name:              "Ollama",
+			BaseURL:           localprobe.DefaultOllamaBaseURL,
+			Models:            []string{"nomic-embed-text:latest"},
+			RecommendedModel:  "",
+			CapabilitiesKnown: true,
+			Reachable:         true,
+		}})
+		assert.Equal(t, "detected local Ollama (nomic-embed-text:latest) — set CATEGORIZER_PROVIDER=ollama OPENAI_BASE_URL=http://localhost:11434/v1 and OPENAI_MODEL=<model>", nonChatOnlyHint)
 	})
 
 	t.Run("terminal control characters in model IDs are escaped and omitted from copyable assignments", func(t *testing.T) {

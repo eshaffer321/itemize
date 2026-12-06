@@ -679,7 +679,8 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 		baseURLFlag := " OPENAI_BASE_URL=" + posixShellQuote(sanitizeHintText(srv.BaseURL))
 		if len(srv.Models) > 0 {
 			displayModels := formatTerminalSafeList(srv.Models)
-			if hasControlChars(srv.Models[0]) {
+			recommended := suggestedDiscoveryModel(srv)
+			if recommended == "" || hasControlChars(recommended) {
 				hints = append(hints, fmt.Sprintf(
 					"detected local %s (%s) — set CATEGORIZER_PROVIDER=%s%s and OPENAI_MODEL=<model>",
 					srv.Name, strings.Join(displayModels, ", "), srv.Kind, baseURLFlag,
@@ -688,7 +689,7 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 			}
 			hints = append(hints, fmt.Sprintf(
 				"detected local %s (%s) — set CATEGORIZER_PROVIDER=%s%s OPENAI_MODEL=%s",
-				srv.Name, strings.Join(displayModels, ", "), srv.Kind, baseURLFlag, posixShellQuote(srv.Models[0]),
+				srv.Name, strings.Join(displayModels, ", "), srv.Kind, baseURLFlag, posixShellQuote(recommended),
 			))
 			continue
 		}
@@ -711,6 +712,16 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 		}
 	}
 	return strings.Join(hints, "; ")
+}
+
+func suggestedDiscoveryModel(srv localprobe.Server) string {
+	if rec := strings.TrimSpace(srv.RecommendedModel); rec != "" {
+		return rec
+	}
+	if !srv.CapabilitiesKnown && len(srv.Models) > 0 {
+		return srv.Models[0]
+	}
+	return ""
 }
 
 func hasControlChars(s string) bool {

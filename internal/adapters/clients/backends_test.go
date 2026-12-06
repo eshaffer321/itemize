@@ -1075,7 +1075,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		}))
 		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOllama))
 
-		// 1. LoadFromEnv default model is ignored in favor of Record.Model.
+		// 1. Both LoadFromEnv default model and config.yaml's default gpt-6-luna are ignored in favor of Record.Model.
 		resStore, err := ResolveBackendWithStore(config.LoadFromEnv(), store, discardLogger())
 		require.NoError(t, err)
 		assert.Equal(t, CredentialSourceAuthStore, resStore.Source)
@@ -1084,6 +1084,22 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		assert.Equal(t, srv.URL+"/v1", resStore.Backend.Endpoint())
 		require.NoError(t, resStore.Backend.HealthCheck(t.Context()))
 		assert.Equal(t, "", authHeader.Load())
+
+		resDefaultYAML, err := ResolveBackendWithStore(&config.Config{
+			FromConfigFile: true,
+			OpenAI:         config.OpenAIConfig{Model: categorizer.DefaultModel},
+		}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "qwen2.5:7b", resDefaultYAML.Backend.Info().Model)
+
+		// Without a saved record or OPENAI_MODEL, config.yaml's default gpt-6-luna still fails with missing model.
+		_, err = ResolveBackendWithStore(&config.Config{
+			FromConfigFile: true,
+			Categorizer:    config.CategorizerConfig{Provider: "ollama"},
+			OpenAI:         config.OpenAIConfig{Model: categorizer.DefaultModel},
+		}, newStore(t), discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "requires a local model name")
 
 		// 2. config.yaml model overrides Record.Model.
 		cfgYAML := &config.Config{

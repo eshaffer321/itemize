@@ -48,13 +48,15 @@ const (
 
 // Server describes the discovery result for a single local LLM server.
 type Server struct {
-	Kind      Kind
-	Name      string
-	ProbeURL  string
-	BaseURL   string
-	Models    []string
-	Reachable bool
-	Err       error
+	Kind              Kind
+	Name              string
+	ProbeURL          string
+	BaseURL           string
+	Models            []string
+	RecommendedModel  string
+	CapabilitiesKnown bool
+	Reachable         bool
+	Err               error
 }
 
 // EndpointSpec configures a loopback endpoint to probe.
@@ -180,7 +182,7 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 		return srv
 	}
 
-	models, err := parseModels(spec.Kind, body)
+	models, recommended, capsKnown, err := parseModels(spec.Kind, body)
 	if err != nil {
 		srv.Err = err
 		return srv
@@ -188,6 +190,8 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 
 	srv.Reachable = true
 	srv.Models = models
+	srv.RecommendedModel = recommended
+	srv.CapabilitiesKnown = capsKnown
 	return srv
 }
 
@@ -460,27 +464,28 @@ func loopbackDialControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-func parseModels(kind Kind, body []byte) ([]string, error) {
+func parseModels(kind Kind, body []byte) (models []string, recommended string, capsKnown bool, err error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("invalid JSON response: %w", err)
+		return nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
 	}
 
 	switch kind {
 	case KindOllama:
 		modelsRaw, ok := raw["models"]
 		if !ok {
-			return nil, errors.New("unexpected Ollama response: missing models field")
+			return nil, "", false, errors.New("unexpected Ollama response: missing models field")
 		}
 		if len(bytes.TrimSpace(modelsRaw)) == 0 || bytes.Equal(bytes.TrimSpace(modelsRaw), []byte("null")) {
-			return nil, nil
+			return nil, "", false, nil
 		}
 		var entries []struct {
-			Name  string `json:"name"`
-			Model string `json:"model"`
+			Name         string   `json:"name"`
+			Model        string   `json:"model"`
+			Capabilities []string `json:"capabilities"`
 		}
 		if err := json.Unmarshal(modelsRaw, &entries); err != nil {
-			return nil, fmt.Errorf("invalid Ollama models field: %w", err)
+			return nil, "", false, fmt.Errorf("invalid Ollama models field: %w", err)
 		}
 		out := make([]string, 0, len(entries))
 		seen := make(map[string]struct{}, len(entries))
@@ -497,22 +502,28 @@ func parseModels(kind Kind, body []byte) ([]string, error) {
 			}
 			seen[id] = struct{}{}
 			out = append(out, id)
+			if len(entry.Capabilities) > 0 {
+				capsKnown = true
+			}
+			if recommended == "" && (len(entry.Capabilities) == 0 || hasCapability(entry.Capabilities, "completion")) {
+				recommended = id
+			}
 		}
-		return out, nil
+		return out, recommended, capsKnown, nil
 
 	case KindLMStudio:
 		dataRaw, ok := raw["data"]
 		if !ok {
-			return nil, errors.New("unexpected LM Studio response: missing data field")
+			return nil, "", false, errors.New("unexpected LM Studio response: missing data field")
 		}
 		if len(bytes.TrimSpace(dataRaw)) == 0 || bytes.Equal(bytes.TrimSpace(dataRaw), []byte("null")) {
-			return nil, nil
+			return nil, "", false, nil
 		}
 		var entries []struct {
 			ID string `json:"id"`
 		}
 		if err := json.Unmarshal(dataRaw, &entries); err != nil {
-			return nil, fmt.Errorf("invalid LM Studio data field: %w", err)
+			return nil, "", false, fmt.Errorf("invalid LM Studio data field: %w", err)
 		}
 		out := make([]string, 0, len(entries))
 		seen := make(map[string]struct{}, len(entries))
@@ -527,11 +538,23 @@ func parseModels(kind Kind, body []byte) ([]string, error) {
 			seen[id] = struct{}{}
 			out = append(out, id)
 		}
-		return out, nil
+		if len(out) > 0 {
+			recommended = out[0]
+		}
+		return out, recommended, false, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported local server kind %q", kind)
+		return nil, "", false, fmt.Errorf("unsupported local server kind %q", kind)
 	}
+}
+
+func hasCapability(caps []string, target string) bool {
+	for _, c := range caps {
+		if strings.EqualFold(strings.TrimSpace(c), target) {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeTransportError(err error) error {

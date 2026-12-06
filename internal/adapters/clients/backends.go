@@ -516,7 +516,10 @@ func resolveLocalModelPrecedence(cfg *config.Config, storeModel string) string {
 	}
 	if cfg != nil {
 		trimmedCfg := strings.TrimSpace(cfg.OpenAI.Model)
-		if trimmedCfg != "" && (cfg.FromConfigFile || trimmedCfg != categorizer.DefaultModel) {
+		// Ignore the default OpenAI cloud model ("gpt-6-luna") even when
+		// present in config.yaml so checked-in defaults never shadow a saved
+		// local Record.Model or satisfy CATEGORIZER_PROVIDER=ollama|lmstudio.
+		if trimmedCfg != "" && trimmedCfg != categorizer.DefaultModel {
 			return trimmedCfg
 		}
 	}
