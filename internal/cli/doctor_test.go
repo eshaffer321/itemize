@@ -15,6 +15,7 @@ import (
 	"time"
 
 	targetgo "github.com/daslicious/target-go"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -409,5 +410,471 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		assert.True(t, reportFail.HasFailures())
 		assert.Contains(t, reportFail.Checks[0].Fix, "itemize auth login openrouter")
 		assert.NotContains(t, out.String(), "sk-or-v1-doctor-secret")
+	})
+}
+
+func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file-backed credential fallback is unsupported on windows")
+	}
+
+	isolateLLMAndCreds := func(t *testing.T) string {
+		t.Helper()
+		t.Setenv("OPENAI_API_KEY", "")
+		t.Setenv("OPENAI_APIKEY", "")
+		t.Setenv("OPENAI_BASE_URL", "")
+		t.Setenv("OPENAI_MODEL", "")
+		t.Setenv("OPENROUTER_API_KEY", "")
+		t.Setenv("OPENROUTER_MODEL", "")
+		t.Setenv("ANTHROPIC_API_KEY", "")
+		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("CATEGORIZER_PROVIDER", "")
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		credPath := filepath.Join(t.TempDir(), "credentials.json")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
+		return credPath
+	}
+
+	runCategorizerDoctor := func(t *testing.T, cfg *config.Config, offline bool, probeOpts localprobe.Options) doctor.CheckResult {
+		t.Helper()
+		filter, err := targets.ParseFilter("categorizer", "", true)
+		require.NoError(t, err)
+		report, err := doctor.Run(context.Background(), cfg, doctorDepsWithLocalProbe(nil, probeOpts), doctor.Options{
+			Filter:  filter,
+			Offline: offline,
+			Timeout: 5 * time.Second,
+		})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		return report.Checks[0]
+	}
+
+	t.Run("offline doctor makes zero network calls even when local probe server is running", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		var probeHits atomic.Int32
+		ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			probeHits.Add(1)
+			_, _ = io.WriteString(w, `{"models":[{"name":"llama3.2:latest"}]}`)
+		}))
+		defer ollamaSrv.Close()
+
+		probeOpts := localprobe.Options{
+			Endpoints: []localprobe.EndpointSpec{
+				{
+					Kind:     localprobe.KindOllama,
+					Name:     "Ollama",
+					ProbeURL: ollamaSrv.URL + "/api/tags",
+					BaseURL:  ollamaSrv.URL + "/v1",
+				},
+			},
+		}
+
+		// 1. Unconfigured + offline -> fails without hitting local probe server.
+		unconf := runCategorizerDoctor(t, &config.Config{}, true, probeOpts)
+		assert.Equal(t, doctor.StatusFail, unconf.Status)
+		assert.Contains(t, unconf.Detail, "no LLM API key configured")
+		assert.NotContains(t, unconf.Fix, "detected local Ollama")
+		assert.Zero(t, probeHits.Load())
+
+		// 2. Configured stored ollama + offline -> passes without hitting server.
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+ollamaSrv.URL+`/v1",
+      "model": "llama3.2:latest"
+    }
+  }
+}`), 0o600))
+		conf := runCategorizerDoctor(t, &config.Config{}, true, probeOpts)
+		assert.Equal(t, doctor.StatusOK, conf.Status)
+		assert.Contains(t, conf.Detail, "custom endpoint configured (offline)")
+		assert.Zero(t, probeHits.Load())
+	})
+
+	t.Run("unconfigured online doctor surfaces detected Ollama and LM Studio servers in Fix", func(t *testing.T) {
+		isolateLLMAndCreds(t)
+
+		ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/api/tags", r.URL.Path)
+			_, _ = io.WriteString(w, `{"models":[{"name":"llama3.2:latest"}]}`)
+		}))
+		defer ollamaSrv.Close()
+
+		lmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/models", r.URL.Path)
+			_, _ = io.WriteString(w, `{"object":"list","data":[]}`)
+		}))
+		defer lmSrv.Close()
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{
+			Endpoints: []localprobe.EndpointSpec{
+				{
+					Kind:     localprobe.KindOllama,
+					Name:     "Ollama",
+					ProbeURL: ollamaSrv.URL + "/api/tags",
+					BaseURL:  ollamaSrv.URL + "/v1",
+				},
+				{
+					Kind:     localprobe.KindLMStudio,
+					Name:     "LM Studio",
+					ProbeURL: lmSrv.URL + "/v1/models",
+					BaseURL:  lmSrv.URL + "/v1",
+				},
+			},
+		})
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Fix, "detected local Ollama (llama3.2:latest)")
+		assert.NotContains(t, check.Fix, "itemize init")
+		assert.Contains(t, check.Fix, "CATEGORIZER_PROVIDER=ollama OPENAI_BASE_URL="+ollamaSrv.URL+"/v1 OPENAI_MODEL=llama3.2:latest")
+		assert.Contains(t, check.Fix, "detected local LM Studio at "+lmSrv.URL+"/v1 (no models loaded)")
+		assert.Contains(t, check.Fix, "CATEGORIZER_PROVIDER=lmstudio")
+	})
+
+	t.Run("unconfigured online doctor shell-quotes discovered model IDs with metacharacters", func(t *testing.T) {
+		isolateLLMAndCreds(t)
+
+		ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"models":[{"name":"bad$(id)'model"}]}`)
+		}))
+		defer ollamaSrv.Close()
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{
+			Endpoints: []localprobe.EndpointSpec{
+				{
+					Kind:     localprobe.KindOllama,
+					Name:     "Ollama",
+					ProbeURL: ollamaSrv.URL + "/api/tags",
+					BaseURL:  ollamaSrv.URL + "/v1",
+				},
+			},
+		})
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Fix, `OPENAI_MODEL='bad$(id)'\''model'`)
+
+		defaultHint := formatDiscoveredLocalServersHint([]localprobe.Server{{
+			Kind:      localprobe.KindOllama,
+			Name:      "Ollama",
+			BaseURL:   localprobe.DefaultOllamaBaseURL,
+			Models:    []string{"llama3.2:latest"},
+			Reachable: true,
+		}})
+		assert.Equal(t, "detected local Ollama (llama3.2:latest) — set CATEGORIZER_PROVIDER=ollama OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=llama3.2:latest", defaultHint)
+
+		capHint := formatDiscoveredLocalServersHint([]localprobe.Server{{
+			Kind:              localprobe.KindOllama,
+			Name:              "Ollama",
+			BaseURL:           localprobe.DefaultOllamaBaseURL,
+			Models:            []string{"laya:latest", "llama3.2:3b"},
+			RecommendedModel:  "llama3.2:3b",
+			CapabilitiesKnown: true,
+			Reachable:         true,
+		}})
+		assert.Equal(t, "detected local Ollama (laya:latest, llama3.2:3b) — set CATEGORIZER_PROVIDER=ollama OPENAI_BASE_URL=http://localhost:11434/v1 OPENAI_MODEL=llama3.2:3b", capHint)
+
+		nonChatOnlyHint := formatDiscoveredLocalServersHint([]localprobe.Server{{
+			Kind:              localprobe.KindOllama,
+			Name:              "Ollama",
+			BaseURL:           localprobe.DefaultOllamaBaseURL,
+			Models:            []string{"nomic-embed-text:latest"},
+			RecommendedModel:  "",
+			CapabilitiesKnown: true,
+			Reachable:         true,
+		}})
+		assert.Equal(t, "detected local Ollama (nomic-embed-text:latest) — set CATEGORIZER_PROVIDER=ollama OPENAI_BASE_URL=http://localhost:11434/v1 and OPENAI_MODEL=<model>", nonChatOnlyHint)
+	})
+
+	t.Run("terminal control characters in model IDs are escaped and omitted from copyable assignments", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/tags":
+				_, _ = io.WriteString(w, `{"models":[{"name":"evil\u001b[31m\nmodel"},{"name":"llama3.2:latest"}]}`)
+			case "/v1/models":
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"llama3.2:latest"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		// 1. Unconfigured discovery omits copyable assignment for control-bearing first model.
+		discCheck := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{
+			Endpoints: []localprobe.EndpointSpec{
+				{
+					Kind:     localprobe.KindOllama,
+					Name:     "Ollama",
+					ProbeURL: srv.URL + "/api/tags",
+					BaseURL:  srv.URL + "/v1",
+				},
+			},
+		})
+		assert.Equal(t, doctor.StatusFail, discCheck.Status)
+		assert.NotContains(t, discCheck.Fix, "\x1b")
+		assert.NotContains(t, discCheck.Fix, "\n")
+		assert.Contains(t, discCheck.Fix, `CATEGORIZER_PROVIDER=ollama`)
+		assert.Contains(t, discCheck.Fix, `OPENAI_MODEL=<model>`)
+
+		// 2. Configured missing-model warning escapes terminal controls in available model list.
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1",
+      "model": "mistral"
+    }
+  }
+}`), 0o600))
+
+		warnCheck := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusWarn, warnCheck.Status)
+		assert.NotContains(t, warnCheck.Detail, "\x1b")
+		assert.NotContains(t, warnCheck.Detail, "\n")
+		assert.Contains(t, warnCheck.Detail, `\x1b[31m\nmodel`)
+	})
+
+	t.Run("configured Ollama reaching tags with models concurrently while /v1/models stalls avoids startup hint", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				<-r.Context().Done()
+			case "/api/tags":
+				_, _ = io.WriteString(w, `{"models":[{"name":"llama3.2:latest"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1",
+      "model": "llama3.2:latest"
+    }
+  }
+}`), 0o600))
+
+		filter, err := targets.ParseFilter("categorizer", "", true)
+		require.NoError(t, err)
+		report, err := doctor.Run(context.Background(), &config.Config{}, doctorDepsWithLocalProbe(nil, localprobe.Options{}), doctor.Options{
+			Filter:  filter,
+			Timeout: 250 * time.Millisecond,
+		})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		check := report.Checks[0]
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Fix, "check the OpenAI-compatible endpoint at "+srv.URL+"/v1")
+		assert.NotContains(t, check.Fix, "ollama serve")
+	})
+
+	t.Run("configured LM Studio warns when HealthCheck succeeds but unauthenticated model probe fails", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.RawQuery == "token=secret" {
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen"}]}`)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "lmstudio",
+  "records": {
+    "lmstudio": {
+      "provider": "lmstudio",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1?token=secret",
+      "model": "qwen"
+    }
+  }
+}`), 0o600))
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusWarn, check.Status)
+		assert.Contains(t, check.Detail, "could not verify configured model")
+		assert.NotContains(t, check.Detail, "token=secret")
+	})
+
+	t.Run("configured Ollama reaching tags with models but failing /v1/models avoids startup hint", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				w.WriteHeader(http.StatusInternalServerError)
+			case "/api/tags":
+				_, _ = io.WriteString(w, `{"models":[{"name":"llama3.2:latest"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1",
+      "model": "llama3.2:latest"
+    }
+  }
+}`), 0o600))
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Fix, "check the OpenAI-compatible endpoint at "+srv.URL+"/v1")
+		assert.NotContains(t, check.Fix, "ollama serve")
+	})
+
+	t.Run("configured Ollama with zero models pulled fails with actionable pull hint", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				_, _ = io.WriteString(w, `{"object":"list","data":[]}`)
+			case "/api/tags":
+				_, _ = io.WriteString(w, `{"models":[]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1",
+      "model": "llama3.2"
+    }
+  }
+}`), 0o600))
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Detail, "Ollama running at "+srv.URL+"/v1 but no models pulled")
+		assert.Contains(t, check.Fix, "ollama pull")
+	})
+
+	t.Run("configured LM Studio with zero models loaded fails with actionable load hint", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "/v1/models", r.URL.Path)
+			_, _ = io.WriteString(w, `{"object":"list","data":[]}`)
+		}))
+		defer srv.Close()
+
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "lmstudio",
+  "records": {
+    "lmstudio": {
+      "provider": "lmstudio",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1",
+      "model": "meta-llama-3.1-8b-instruct"
+    }
+  }
+}`), 0o600))
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Detail, "LM Studio running at "+srv.URL+"/v1 but no models loaded")
+		assert.Contains(t, check.Fix, "load a model and start the Local Server in LM Studio")
+	})
+
+	t.Run("configured Ollama warns when configured model is missing and passes when present", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen2.5:7b"}]}`)
+			case "/api/tags":
+				_, _ = io.WriteString(w, `{"models":[{"name":"llama3.2:latest"},{"name":"qwen2.5:7b"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		// 1. Missing configured model -> StatusWarn listing available models.
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1",
+      "model": "mistral"
+    }
+  }
+}`), 0o600))
+
+		warnCheck := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusWarn, warnCheck.Status)
+		assert.Contains(t, warnCheck.Detail, `configured model "mistral" not found on Ollama`)
+		assert.Contains(t, warnCheck.Detail, "llama3.2:latest, qwen2.5:7b")
+
+		// 2. Unqualified model matching ":latest" -> StatusOK.
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1",
+      "model": "llama3.2"
+    }
+  }
+}`), 0o600))
+
+		okCheck := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusOK, okCheck.Status)
+		assert.Contains(t, okCheck.Detail, "ollama (llama3.2)")
+	})
+
+	t.Run("configured unreachable local server fails with actionable local fix hint", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedURL := srv.URL
+		srv.Close()
+
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+closedURL+`/v1",
+      "model": "llama3.2:latest"
+    }
+  }
+}`), 0o600))
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Fix, "ollama serve")
 	})
 }

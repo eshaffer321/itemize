@@ -21,6 +21,8 @@ const (
 	providerOpenRouter            = "openrouter"
 	providerAnthropic             = "anthropic"
 	providerClaudeCLI             = "claude-cli"
+	providerOllama                = "ollama"
+	providerLMStudio              = "lmstudio"
 	defaultAnthropicModel         = "claude-haiku-4-5"
 	defaultClaudeCLIModel         = defaultAnthropicModel
 	bothKeysWarningMsg            = "both OPENAI_API_KEY and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
@@ -343,8 +345,11 @@ func errMissingKey(provider string) error {
 	}
 }
 
+// ErrNoLLMConfigured indicates that no LLM provider API key, endpoint, or session is configured.
+var ErrNoLLMConfigured = errors.New("no LLM API key configured")
+
 func errNoLLMKeyConfigured() error {
-	return fmt.Errorf("no LLM API key configured — set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli")
+	return fmt.Errorf("%w — set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli", ErrNoLLMConfigured)
 }
 
 func modelOrDefault(model, fallback string) string {
