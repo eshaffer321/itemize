@@ -12,6 +12,7 @@ import (
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
 	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
+	openrouterclient "github.com/eshaffer321/itemize/internal/adapters/clients/openrouter"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -118,6 +119,25 @@ var backendSpecs = []BackendSpec{
 		BuildWithStore: buildChatGPTBackendWithSource,
 		FixHint: func(*config.Config) string {
 			return "run 'itemize auth login chatgpt' (or set OPENAI_API_KEY with CATEGORIZER_PROVIDER=openai or unset)"
+		},
+	},
+	{
+		Name:       providerOpenRouter,
+		AutoDetect: true,
+		IsConfigured: func(cfg *config.Config) bool {
+			return openRouterAPIKey(cfg) != ""
+		},
+		IsConfiguredWithStore: func(cfg *config.Config, store credentials.Store) bool {
+			key, _, _, rec := openRouterConfigWithStore(cfg, store)
+			return key != "" || (rec != nil && rec.HasSecret())
+		},
+		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
+			b, warnings, _, err := buildOpenRouterBackendWithSource(cfg, nil, logger)
+			return b, warnings, err
+		},
+		BuildWithStore: buildOpenRouterBackendWithSource,
+		FixHint: func(*config.Config) string {
+			return "run 'itemize auth login openrouter' or set OPENROUTER_API_KEY"
 		},
 	},
 	// "openai-decisions" is explicit opt-in via CATEGORIZER_PROVIDER=openai-decisions.
@@ -407,6 +427,50 @@ func buildChatGPTBackendWithSource(cfg *config.Config, store credentials.Store, 
 	return newChatDiagnosticBackend(providerChatGPT, model, raw, logger, true), nil, CredentialSourceAuthStore, nil
 }
 
+func openRouterConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource, baseURL string, rec *credentials.Record) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	apiKey, keySource = firstEnvOrConfig(cfg.OpenRouter.APIKey, "OPENROUTER_API_KEY")
+	if store != nil {
+		rec = lookupStoreRecord(store, credentials.ProviderOpenRouter)
+		if apiKey == "" && rec != nil {
+			if k := strings.TrimSpace(rec.APIKey); k != "" {
+				apiKey = k
+				keySource = CredentialSourceAuthStore
+			} else if k := strings.TrimSpace(rec.AccessToken); k != "" {
+				apiKey = k
+				keySource = CredentialSourceAuthStore
+			}
+			if keySource == CredentialSourceAuthStore && strings.TrimSpace(rec.BaseURL) != "" {
+				baseURL = strings.TrimSpace(rec.BaseURL)
+			}
+		}
+	}
+	return apiKey, keySource, baseURL, rec
+}
+
+func buildOpenRouterBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	apiKey, keySource, baseURL, rec := openRouterConfigWithStore(cfg, store)
+	if apiKey == "" {
+		return nil, nil, "", errMissingKey(providerOpenRouter)
+	}
+	storeModel := ""
+	if rec != nil {
+		storeModel = rec.Model
+	}
+	model := resolveModelPrecedence(cfg, "OPENROUTER_MODEL", cfg.OpenRouter.Model, storeModel, openrouterclient.DefaultModel)
+	raw := openrouterclient.NewClientWithOptions(apiKey, openrouterclient.ClientOptions{
+		BaseURL: baseURL,
+		Model:   model,
+		Logger:  logger,
+	})
+	return newChatDiagnosticBackend(providerOpenRouter, model, raw, logger, true), nil, keySource, nil
+}
+
 func unwrapStore(store credentials.Store) credentials.Store {
 	if snap, ok := store.(*storeSnapshot); ok {
 		return snap.inner
@@ -483,6 +547,32 @@ func (b *chatDiagnosticBackend) HealthCheck(ctx context.Context) error {
 		return errors.New("backend client is nil")
 	}
 	return b.raw.HealthCheck(ctx)
+}
+
+func (b *chatDiagnosticBackend) OnlineDetail() string {
+	if b == nil || b.raw == nil {
+		return ""
+	}
+	type onlineDetailReporter interface {
+		OnlineDetail() string
+	}
+	if r, ok := b.raw.(onlineDetailReporter); ok {
+		return r.OnlineDetail()
+	}
+	return ""
+}
+
+func (b *chatDiagnosticBackend) OnlineWarnings() []string {
+	if b == nil || b.raw == nil {
+		return nil
+	}
+	type onlineWarningsReporter interface {
+		OnlineWarnings() []string
+	}
+	if r, ok := b.raw.(onlineWarningsReporter); ok {
+		return r.OnlineWarnings()
+	}
+	return nil
 }
 
 func (b *chatDiagnosticBackend) unwrapLLMClient() LLMClient {
@@ -699,6 +789,12 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 		return CredentialSourceConfig
 	case providerChatGPT:
 		return CredentialSourceAuthStore
+	case providerOpenRouter:
+		_, keySource, _, _ := openRouterConfigWithStore(cfg, store)
+		if keySource != "" {
+			return keySource
+		}
+		return CredentialSourceConfig
 	case providerClaudeCLI:
 		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL"); src == CredentialSourceEnv {
 			return CredentialSourceEnv
@@ -830,6 +926,14 @@ func anthropicAPIKey(cfg *config.Config) string {
 		cfg = &config.Config{}
 	}
 	key, _ := firstEnvOrConfig(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+	return key
+}
+
+func openRouterAPIKey(cfg *config.Config) string {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	key, _ := firstEnvOrConfig(cfg.OpenRouter.APIKey, "OPENROUTER_API_KEY")
 	return key
 }
 

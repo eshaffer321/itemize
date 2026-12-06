@@ -99,6 +99,20 @@ func TestIsRetryableStatus_AndAPIErrorIsRetryable(t *testing.T) {
 			Code:       "rate_limit_exceeded",
 		}
 		assert.True(t, transientRateLimit.IsRetryable())
+
+		inFlight402 := &APIError{
+			Provider:   "OpenRouter",
+			StatusCode: http.StatusPaymentRequired,
+			Reason:     "in_flight_budget_exhausted",
+		}
+		assert.True(t, inFlight402.IsRetryable())
+
+		credit402 := &APIError{
+			Provider:   "OpenRouter",
+			StatusCode: http.StatusPaymentRequired,
+			Code:       "openrouter_key_limit",
+		}
+		assert.False(t, credit402.IsRetryable())
 	})
 }
 

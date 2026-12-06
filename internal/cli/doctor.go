@@ -210,6 +210,18 @@ func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
 			if err := res.Backend.HealthCheck(ctx); err != nil {
 				return doctor.LLMStatus{FixHint: res.FixHint}, err
 			}
+			type onlineDetailReporter interface {
+				OnlineDetail() string
+			}
+			if r, ok := res.Backend.(onlineDetailReporter); ok {
+				status.OnlineDetail = r.OnlineDetail()
+			}
+			type onlineWarningsReporter interface {
+				OnlineWarnings() []string
+			}
+			if r, ok := res.Backend.(onlineWarningsReporter); ok {
+				status.Warnings = append(status.Warnings, r.OnlineWarnings()...)
+			}
 			return status, nil
 		},
 		Discover: DiscoverTargets,

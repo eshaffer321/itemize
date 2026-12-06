@@ -94,6 +94,7 @@ type LLMStatus struct {
 	Model                  string
 	Endpoint               string
 	OfflineDetail          string
+	OnlineDetail           string
 	FixHint                string
 	Warnings               []string
 	CredentialSource       string
@@ -468,6 +469,8 @@ func runCategorizerCheck(
 			offlineDetail = "key configured (offline)"
 		}
 		base += " · " + offlineDetail
+	} else if onlineDetail := strings.TrimSpace(llmStatus.OnlineDetail); onlineDetail != "" {
+		base += " · " + onlineDetail
 	}
 	if strings.TrimSpace(llmStatus.CredentialStoreBackend) == "file" {
 		if path := strings.TrimSpace(llmStatus.CredentialStorePath); path != "" {

@@ -31,6 +31,7 @@ type Config struct {
 	Monarch        MonarchConfig       `yaml:"monarch"`
 	OpenAI         OpenAIConfig        `yaml:"openai"`
 	ChatGPT        ChatGPTConfig       `yaml:"chatgpt"`
+	OpenRouter     OpenRouterConfig    `yaml:"openrouter"`
 	Anthropic      AnthropicConfig     `yaml:"anthropic"`
 	ClaudeCLI      ClaudeCLIConfig     `yaml:"claude_cli"`
 	Categorizer    CategorizerConfig   `yaml:"categorizer"`
@@ -97,6 +98,12 @@ type ChatGPTConfig struct {
 	Model string `yaml:"model"`
 }
 
+// OpenRouterConfig holds OpenRouter API and OAuth PKCE configuration.
+type OpenRouterConfig struct {
+	APIKey string `yaml:"api_key"`
+	Model  string `yaml:"model"`
+}
+
 // AnthropicConfig holds Anthropic (Claude) API configuration.
 type AnthropicConfig struct {
 	APIKey string `yaml:"api_key"`
@@ -111,8 +118,8 @@ type ClaudeCLIConfig struct {
 
 // CategorizerConfig selects which LLM backend the categorizer uses and how
 // items are categorized. Provider may be "openai", "openai-decisions",
-// "chatgpt", "anthropic", "claude-cli", or "" (auto-detect from configured API
-// keys, custom OpenAI base_url, or saved auth-store credentials).
+// "chatgpt", "openrouter", "anthropic", "claude-cli", or "" (auto-detect from
+// configured API keys, custom OpenAI base_url, or saved auth-store credentials).
 type CategorizerConfig struct {
 	Provider           string               `yaml:"provider"`
 	CacheEnabled       *bool                `yaml:"cache_enabled"`
@@ -374,6 +381,10 @@ func LoadFromEnv() *Config {
 		ChatGPT: ChatGPTConfig{
 			Model: strings.TrimSpace(os.Getenv("CHATGPT_MODEL")),
 		},
+		OpenRouter: OpenRouterConfig{
+			APIKey: strings.TrimSpace(os.Getenv("OPENROUTER_API_KEY")),
+			Model:  strings.TrimSpace(os.Getenv("OPENROUTER_MODEL")),
+		},
 		Anthropic: AnthropicConfig{
 			APIKey: firstNonEmpty(os.Getenv("ANTHROPIC_API_KEY"), os.Getenv("CLAUDE_API_KEY")),
 			Model:  getEnv("ANTHROPIC_MODEL", "claude-haiku-4-5"),
@@ -428,7 +439,8 @@ func LoadOrEnv() *Config {
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
 // Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, OPENAI_DECISIONS_MODEL,
-// OPENAI_BASE_URL, CHATGPT_MODEL, ANTHROPIC_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
+// OPENAI_BASE_URL, CHATGPT_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL,
+// ANTHROPIC_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
 // CATEGORIZER_PROVIDER, CATEGORIZER_REVIEW_THRESHOLD, CATEGORIZER_EXPLICIT_REVIEW,
 // MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR, MONARCH_REVIEW_LOW_CONFIDENCE, and
 // MONARCH_INCLUDE_ORDER_LINKS environment variables override config.yaml values.
@@ -457,6 +469,12 @@ func LoadOrEnv_WithPath(path string) *Config {
 		}
 		if val, ok := os.LookupEnv("CHATGPT_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.ChatGPT.Model = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("OPENROUTER_API_KEY"); ok && strings.TrimSpace(val) != "" {
+			cfg.OpenRouter.APIKey = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("OPENROUTER_MODEL"); ok && strings.TrimSpace(val) != "" {
+			cfg.OpenRouter.Model = strings.TrimSpace(val)
 		}
 		if val := firstNonEmpty(strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")), strings.TrimSpace(os.Getenv("CLAUDE_API_KEY"))); val != "" {
 			cfg.Anthropic.APIKey = val

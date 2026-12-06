@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -324,5 +325,89 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		assert.False(t, report.HasFailures())
 		assert.Contains(t, report.Checks[0].Detail, "auth store: file ("+credPath+")")
 		assert.NotContains(t, out.String(), "sk-doctor-secret")
+	})
+
+	t.Run("openrouter doctor surfaces free-tier GET /key status, paid-model warning, and 401 fix hint", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
+		for _, k := range []string{
+			"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
+			"CHATGPT_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
+			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
+			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
+		} {
+			t.Setenv(k, "")
+		}
+
+		var keyStatusCode atomic.Int32
+		keyStatusCode.Store(http.StatusOK)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/key" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if code := int(keyStatusCode.Load()); code != http.StatusOK {
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, `{"error":{"code":401,"message":"Invalid API key"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"data":{"is_free_tier":true,"free_model_daily_requests":{"limit":50,"remaining":48,"used":2}}}`)
+		}))
+		defer srv.Close()
+
+		credPath := filepath.Join(t.TempDir(), "credentials.json")
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "openrouter",
+  "records": {
+    "openrouter": {
+      "provider": "openrouter",
+      "kind": "oauth_pkce",
+      "api_key": "sk-or-v1-doctor-secret",
+      "base_url": "`+srv.URL+`/api/v1",
+      "model": "openrouter/free"
+    }
+  }
+}`), 0o600))
+
+		// Online check with free model succeeds and prints free-tier quota detail.
+		var out bytes.Buffer
+		reportOK, err := RunDoctorCommand(context.Background(), &config.Config{}, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, reportOK.HasFailures())
+		assert.Equal(t, doctor.StatusOK, reportOK.Checks[0].Status)
+		assert.Contains(t, reportOK.Checks[0].Detail, "openrouter (openrouter/free)")
+		assert.Contains(t, reportOK.Checks[0].Detail, "48/50 free reqs left today")
+		assert.NotContains(t, out.String(), "sk-or-v1-doctor-secret")
+
+		// Paid model on free tier produces a warning rather than silent pass.
+		t.Setenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5")
+		out.Reset()
+		reportWarn, err := RunDoctorCommand(context.Background(), &config.Config{}, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.Equal(t, doctor.StatusWarn, reportWarn.Checks[0].Status)
+		assert.Contains(t, reportWarn.Checks[0].Detail, "free tier")
+		assert.Contains(t, reportWarn.Checks[0].Detail, "add credits")
+
+		// 401 from /key fails with actionable fix hint.
+		keyStatusCode.Store(http.StatusUnauthorized)
+		out.Reset()
+		reportFail, err := RunDoctorCommand(context.Background(), &config.Config{}, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, reportFail.HasFailures())
+		assert.Contains(t, reportFail.Checks[0].Fix, "itemize auth login openrouter")
+		assert.NotContains(t, out.String(), "sk-or-v1-doctor-secret")
 	})
 }

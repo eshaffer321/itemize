@@ -589,4 +589,103 @@ func TestParseAPIError_SIWCDetailPayload(t *testing.T) {
 		assert.Equal(t, "insufficient_quota", apiErr.Code)
 		assert.False(t, apiErr.IsRetryable())
 	})
+
+	t.Run("parses numeric error.code without dropping error.message", func(t *testing.T) {
+		err := parseAPIError(http.StatusPaymentRequired, http.Header{}, []byte(`{"error":{"code":402,"message":"Insufficient credits"}}`))
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusPaymentRequired, apiErr.StatusCode)
+		assert.Equal(t, "Insufficient credits", apiErr.Message)
+		assert.Equal(t, "402", apiErr.Code)
+		assert.Empty(t, apiErr.Body)
+	})
+
+	t.Run("handles null error.code cleanly", func(t *testing.T) {
+		err := parseAPIError(http.StatusBadRequest, http.Header{}, []byte(`{"error":{"code":null,"message":"bad input"}}`))
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, "bad input", apiErr.Message)
+		assert.Empty(t, apiErr.Code)
+	})
+
+	t.Run("extracts metadata.reason when present on error or top level", func(t *testing.T) {
+		errNested := parseAPIError(http.StatusPaymentRequired, http.Header{}, []byte(`{"error":{"code":402,"message":"Busy","metadata":{"reason":"in_flight_budget_exhausted"}}}`))
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(errNested, &apiErr))
+		assert.Equal(t, "in_flight_budget_exhausted", apiErr.Reason)
+
+		errTop := parseAPIError(http.StatusPaymentRequired, http.Header{}, []byte(`{"error":{"code":402,"message":"Busy"},"metadata":{"reason":"in_flight_budget_exhausted"}}`))
+		require.True(t, errors.As(errTop, &apiErr))
+		assert.Equal(t, "in_flight_budget_exhausted", apiErr.Reason)
+
+		errNonStringReason := parseAPIError(http.StatusTooManyRequests, http.Header{}, []byte(`{"error":{"code":"insufficient_quota","type":"insufficient_quota","message":"Out of quota","metadata":{"reason":123}}}`))
+		require.True(t, errors.As(errNonStringReason, &apiErr))
+		assert.Equal(t, "insufficient_quota", apiErr.Code)
+		assert.Equal(t, "Out of quota", apiErr.Message)
+		assert.Empty(t, apiErr.Reason)
+		assert.False(t, apiErr.IsRetryable())
+	})
+
+	t.Run("endpointURL preserves encoded slashes in base path", func(t *testing.T) {
+		c := NewClientWithBaseURL("sk-test", "https://proxy.example.com/tenant%2Fblue/v1/")
+		u, err := c.endpointURL("/chat/completions")
+		require.NoError(t, err)
+		assert.Equal(t, "https://proxy.example.com/tenant%2Fblue/v1/chat/completions", u)
+	})
+}
+
+func TestClient_ExtraHeaders(t *testing.T) {
+	t.Run("SetHeader and WithHeaders attach custom headers on chat and health checks without clobbering auth", func(t *testing.T) {
+		var (
+			mu          sync.Mutex
+			seenHeaders []http.Header
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			seenHeaders = append(seenHeaders, r.Header.Clone())
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/v1/models" {
+				_, _ = io.WriteString(w, `{"data":[]}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+		defer srv.Close()
+
+		c := NewClientWithBaseURL("sk-real", srv.URL+"/v1").WithHeaders(http.Header{
+			"HTTP-Referer":       []string{" https://github.com/eshaffer321/itemize "},
+			"X-OpenRouter-Title": []string{"itemize"},
+			"Authorization":      []string{"Bearer hijacked"},
+			"Content-Type":       []string{"text/plain"},
+			"":                   []string{"ignored"},
+		})
+		c.SetHeader("X-Title", "itemize")
+		c.SetHeader("Empty-Val", "   ")
+
+		require.NoError(t, c.HealthCheck(context.Background()))
+		_, err := c.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "gpt-4o-mini",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, seenHeaders, 2)
+		for i, hdr := range seenHeaders {
+			assert.Equal(t, "https://github.com/eshaffer321/itemize", hdr.Get("HTTP-Referer"), "req %d", i)
+			assert.Equal(t, "itemize", hdr.Get("X-OpenRouter-Title"), "req %d", i)
+			assert.Equal(t, "itemize", hdr.Get("X-Title"), "req %d", i)
+			assert.Equal(t, "Bearer sk-real", hdr.Get("Authorization"), "req %d", i)
+			assert.Empty(t, hdr.Get("Empty-Val"), "req %d", i)
+		}
+		assert.Equal(t, "application/json", seenHeaders[1].Get("Content-Type"))
+	})
+
+	t.Run("nil client SetHeader and WithHeaders are safe", func(t *testing.T) {
+		var c *Client
+		c.SetHeader("X-Title", "itemize")
+		assert.Nil(t, c.WithHeaders(http.Header{"X-Title": []string{"itemize"}}))
+	})
 }
