@@ -206,7 +206,7 @@ func TestClient_HealthCheckAndDiagnostics(t *testing.T) {
 			Model:   "anthropic/claude-haiku-4.5",
 		})
 		require.NoError(t, c.HealthCheck(context.Background()))
-		assert.Equal(t, "credits active ($12.50 key limit remaining)", c.OnlineDetail())
+		assert.Equal(t, "key valid ($12.50 key limit remaining)", c.OnlineDetail())
 		assert.Empty(t, c.OnlineWarnings())
 
 		remMu.Lock()
@@ -373,6 +373,15 @@ func TestClient_ChatErrorTranslation(t *testing.T) {
 		}, "anthropic/claude-haiku-4.5")
 		assert.Contains(t, err402InFlightNoMsg.Error(), "wait for Retry-After and retry")
 
+		err402KeyLimit := translateChatError(&llmerr.APIError{
+			Provider:   "OpenAI",
+			StatusCode: http.StatusPaymentRequired,
+			Code:       "openrouter_key_limit",
+			Message:    "Key spending limit exceeded",
+		}, "anthropic/claude-haiku-4.5")
+		assert.Contains(t, err402KeyLimit.Error(), "raise the API key spending cap")
+		assert.NotContains(t, err402KeyLimit.Error(), creditsURL)
+
 		err401 := translateChatError(&llmerr.APIError{Provider: "OpenAI", StatusCode: http.StatusUnauthorized}, DefaultModel)
 		assert.Contains(t, err401.Error(), "invalid or revoked API key")
 
@@ -416,6 +425,35 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		assert.Equal(t, "80", normalizedPort(&url.URL{Scheme: "http"}))
 		assert.Equal(t, "", normalizedPort(&url.URL{Scheme: "ftp"}))
 		assert.False(t, sameOrigin(nil, reqURL))
+
+		// Supplied HTTPClient preserves caller policy and still enforces OpenRouter redirect safety.
+		callerErr := errors.New("caller stricter check")
+		supplied := &http.Client{
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return callerErr
+			},
+		}
+		wrapped := wrapSafeHTTPClient(supplied, true, 0)
+		assert.ErrorIs(t, wrapped.CheckRedirect(nextSame, via), callerErr)
+		err = wrapped.CheckRedirect(nextOther, via)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+	})
+
+	t.Run("CreateChatCompletion rejects non-loopback plain HTTP and secureEndpointURL preserves encoded slashes", func(t *testing.T) {
+		c := NewClientWithOptions("sk-or-v1-secret", ClientOptions{
+			BaseURL: "http://remote.example.com/api/v1",
+		})
+		_, err := c.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unencrypted http://")
+		assert.NotContains(t, err.Error(), "sk-or-v1-secret")
+
+		u, err := secureEndpointURL("https://proxy.example.com/tenant%2Fblue/api/v1/", "/key", true)
+		require.NoError(t, err)
+		assert.Equal(t, "https://proxy.example.com/tenant%2Fblue/api/v1/key", u)
 	})
 
 	t.Run("OnlineDetail covers free-without-counter and credits-without-limit", func(t *testing.T) {
@@ -431,7 +469,7 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		c.mu.Lock()
 		c.lastKeyInfo = &KeyInfo{IsFreeTier: false}
 		c.mu.Unlock()
-		assert.Equal(t, "credits active", c.OnlineDetail())
+		assert.Equal(t, "key valid (purchased-credit account)", c.OnlineDetail())
 
 		lim := 10.0
 		c.mu.Lock()
@@ -441,7 +479,7 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 			FreeModelDailyRequests: &FreeModelDailyRequests{Limit: 50, Remaining: 38, Used: 12},
 		}
 		c.mu.Unlock()
-		assert.Equal(t, "credits active ($10.00 key limit remaining; 38/50 free reqs left today)", c.OnlineDetail())
+		assert.Equal(t, "key valid ($10.00 key limit remaining; 38/50 free reqs left today)", c.OnlineDetail())
 
 		// Paid model omits free-model daily counter even if returned by /key.
 		paidC := NewClientWithOptions("sk-or-v1-test", ClientOptions{Model: "anthropic/claude-haiku-4.5"})
@@ -452,7 +490,7 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 			FreeModelDailyRequests: &FreeModelDailyRequests{Limit: 50, Remaining: 38, Used: 12},
 		}
 		paidC.mu.Unlock()
-		assert.Equal(t, "credits active ($10.00 key limit remaining)", paidC.OnlineDetail())
+		assert.Equal(t, "key valid ($10.00 key limit remaining)", paidC.OnlineDetail())
 	})
 
 	t.Run("sanitizeTransportError strips query strings and invalid redirect locations", func(t *testing.T) {

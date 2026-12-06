@@ -91,10 +91,7 @@ func NewClientWithOptions(apiKey string, opts ClientOptions) *Client {
 	if model == "" {
 		model = DefaultModel
 	}
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = newSafeHTTPClient(trimmedKey != "", 30*time.Second)
-	}
+	httpClient := wrapSafeHTTPClient(opts.HTTPClient, trimmedKey != "", 30*time.Second)
 	oa := openaiclient.NewClientWithBaseURL(trimmedKey, baseURL).WithHeaders(attributionHeaders())
 	return &Client{
 		apiKey:       trimmedKey,
@@ -123,30 +120,52 @@ func applyAttributionHeaders(req *http.Request) {
 	req.Header.Set("X-Title", AppTitle)
 }
 
+func wrapSafeHTTPClient(supplied *http.Client, credentialed bool, timeout time.Duration) *http.Client {
+	if supplied == nil {
+		return newSafeHTTPClient(credentialed, timeout)
+	}
+	copied := *supplied
+	origCheck := supplied.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := enforceSafeRedirect(credentialed, req, via); err != nil {
+			return err
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		return nil
+	}
+	return &copied
+}
+
 func newSafeHTTPClient(credentialed bool, timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			req.Header.Del("Referer")
-			if len(via) > 0 {
-				hasCreds := credentialed || hasRequestCredentials(via[0], req)
-				if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
-					!strings.EqualFold(req.URL.Scheme, "https") {
-					if hasCreds {
-						return errors.New("refusing to redirect credential-bearing OpenRouter request from https to non-https")
-					}
-					return errors.New("refusing to redirect OpenRouter request from https to non-https")
-				}
-				if hasCreds && !sameOrigin(via[0].URL, req.URL) {
-					return errors.New("refusing to redirect credential-bearing OpenRouter request to a different origin")
-				}
-			}
-			return nil
+			return enforceSafeRedirect(credentialed, req, via)
 		},
 	}
+}
+
+func enforceSafeRedirect(credentialed bool, req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	req.Header.Del("Referer")
+	if len(via) > 0 {
+		hasCreds := credentialed || hasRequestCredentials(via[0], req)
+		if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
+			!strings.EqualFold(req.URL.Scheme, "https") {
+			if hasCreds {
+				return errors.New("refusing to redirect credential-bearing OpenRouter request from https to non-https")
+			}
+			return errors.New("refusing to redirect OpenRouter request from https to non-https")
+		}
+		if hasCreds && !sameOrigin(via[0].URL, req.URL) {
+			return errors.New("refusing to redirect credential-bearing OpenRouter request to a different origin")
+		}
+	}
+	return nil
 }
 
 func hasRequestCredentials(initial, next *http.Request) bool {
@@ -338,9 +357,9 @@ func (c *Client) OnlineDetail() string {
 		parts = append(parts, fmt.Sprintf("%d/%d free reqs left today", info.FreeModelDailyRequests.Remaining, info.FreeModelDailyRequests.Limit))
 	}
 	if len(parts) > 0 {
-		return fmt.Sprintf("credits active (%s)", strings.Join(parts, "; "))
+		return fmt.Sprintf("key valid (%s)", strings.Join(parts, "; "))
 	}
-	return "credits active"
+	return "key valid (purchased-credit account)"
 }
 
 // OnlineWarnings returns non-fatal diagnostic warnings from the most recent HealthCheck.
@@ -440,6 +459,14 @@ func translateChatError(err error, model string) error {
 			out.Body = ""
 			return &out
 		}
+		if strings.Contains(strings.ToLower(rawMsg+" "+out.Type+" "+out.Code+" "+out.Reason), "openrouter_key_limit") {
+			if rawMsg == "" {
+				rawMsg = "OpenRouter API key spending limit reached"
+			}
+			out.Message = fmt.Sprintf("%s — raise the API key spending cap or wait for it to reset on OpenRouter, or switch to %q", rawMsg, DefaultModel)
+			out.Body = ""
+			return &out
+		}
 		modelLabel := strings.TrimSpace(model)
 		if modelLabel == "" {
 			modelLabel = "configured model"
@@ -535,6 +562,8 @@ func secureEndpointURL(baseURL, suffix string, hasSecret bool) (string, error) {
 			return "", errors.New("refusing to send credentials or query parameters over unencrypted http:// — use https://")
 		}
 	}
+	escapedBase := strings.TrimRight(u.EscapedPath(), "/")
+	u.RawPath = escapedBase + suffix
 	u.Path = strings.TrimRight(u.Path, "/") + suffix
 	u.Fragment = ""
 	return u.String(), nil

@@ -53,12 +53,10 @@ func NewAuthProvider(opts AuthOptions) *AuthProvider {
 	if apiBaseURL == "" {
 		apiBaseURL = DefaultBaseURL
 	}
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		// Treat the PKCE code+verifier exchange POST as credential-bearing so
-		// cross-origin redirects can never forward the code or code_verifier.
-		httpClient = newSafeHTTPClient(true, 30*time.Second)
-	}
+	// Treat the PKCE code+verifier exchange POST as credential-bearing so
+	// cross-origin redirects can never forward the code or code_verifier, even
+	// when a caller supplies a custom HTTPClient.
+	httpClient := wrapSafeHTTPClient(opts.HTTPClient, true, 30*time.Second)
 	return &AuthProvider{
 		authBaseURL: authBaseURL,
 		apiBaseURL:  apiBaseURL,

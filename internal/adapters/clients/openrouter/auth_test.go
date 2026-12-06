@@ -391,6 +391,7 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 		p := NewAuthProvider(AuthOptions{
 			AuthBaseURL: redirectSrv.URL + "/auth",
 			APIBaseURL:  redirectSrv.URL + "/api/v1",
+			HTTPClient:  &http.Client{Timeout: 5 * time.Second},
 		})
 		_, err := p.exchangeAuthorizationCode(context.Background(), "secret-code", "secret-verifier", DefaultModel)
 		require.Error(t, err)
