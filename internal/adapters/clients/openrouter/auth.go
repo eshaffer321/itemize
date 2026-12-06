@@ -173,8 +173,26 @@ func (p *AuthProvider) Validate(ctx context.Context, rec *credentials.Record) er
 		HTTPClient: p.httpClient,
 		Logger:     p.logger,
 	})
-	info, err := llmretry.Do(ctx, p.logger, func(retryCtx context.Context) (*KeyInfo, error) {
-		return c.CheckKey(retryCtx)
+	discardLog := slog.New(slog.NewTextHandler(io.Discard, nil))
+	var attempt int
+	info, err := llmretry.Do(ctx, discardLog, func(retryCtx context.Context) (*KeyInfo, error) {
+		attempt++
+		keyInfo, checkErr := c.CheckKey(retryCtx)
+		if checkErr != nil && p.logger != nil && llmretry.IsRetryable(checkErr) {
+			var apiErr *llmerr.APIError
+			if errors.As(checkErr, &apiErr) {
+				p.logger.Warn("OpenRouter key check failed; retrying",
+					"attempt", attempt,
+					"status", apiErr.StatusCode,
+					"retry_after", apiErr.RetryAfter,
+				)
+			} else {
+				p.logger.Warn("OpenRouter key check failed; retrying",
+					"attempt", attempt,
+				)
+			}
+		}
+		return keyInfo, checkErr
 	})
 	if err != nil {
 		return err

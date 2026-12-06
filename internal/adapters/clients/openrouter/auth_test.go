@@ -410,7 +410,7 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 				mu.Unlock()
 				if attempt == 1 {
 					w.WriteHeader(http.StatusServiceUnavailable)
-					_, _ = io.WriteString(w, `{"error":{"code":503,"message":"temporarily unavailable"}}`)
+					_, _ = io.WriteString(w, `{"error":{"code":503,"message":"temporarily unavailable: sk-or-v1-retried-key"}}`)
 					return
 				}
 				_, _ = io.WriteString(w, `{"data":{"is_free_tier":true}}`)
@@ -418,11 +418,14 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 		}))
 		defer srv.Close()
 
+		var logBuf strings.Builder
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
 		store := newTestCredentialStore(t)
-		svc := authsvc.NewService(store, nil)
+		svc := authsvc.NewService(store, logger)
 		svc.RegisterProvider(NewAuthProvider(AuthOptions{
 			AuthBaseURL: srv.URL + "/auth",
 			APIBaseURL:  srv.URL + "/api/v1",
+			Logger:      logger,
 		}))
 
 		httpClient := &http.Client{Timeout: 5 * time.Second}
@@ -445,6 +448,8 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "openrouter", status.Provider)
+		assert.NotContains(t, logBuf.String(), "sk-or-v1-retried-key")
+		assert.Contains(t, logBuf.String(), "status=503")
 
 		mu.Lock()
 		defer mu.Unlock()
