@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
+	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -182,7 +183,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, backend)
 		assert.Contains(t, err.Error(), "unknown categorizer provider")
-		assert.Contains(t, err.Error(), "openai, anthropic, openai-decisions, claude-cli")
+		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openai-decisions, claude-cli")
 		assert.Contains(t, fixHint, "CATEGORIZER_PROVIDER")
 	})
 }
@@ -815,5 +816,136 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "openai-decisions", res.Backend.Info().Provider)
 		assert.Equal(t, "gpt-6-luna", res.Backend.Info().Model)
+	})
+}
+
+func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
+	newStore := func(t *testing.T) credentials.Store {
+		t.Helper()
+		return credentials.NewStore(credentials.StoreOptions{
+			Keyring:   credentials.NewMemoryKeyring(),
+			FilePath:  filepath.Join(t.TempDir(), "credentials.json"),
+			ForceFile: true,
+			GOOS:      "linux",
+		})
+	}
+
+	t.Run("explicit chatgpt without stored session returns actionable error and fixHint", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "chatgpt"},
+		}
+		res, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.Error(t, err)
+		assert.Nil(t, res.Backend)
+		assert.Contains(t, err.Error(), "itemize auth login chatgpt")
+		assert.Contains(t, res.FixHint, "itemize auth login chatgpt")
+	})
+
+	t.Run("auto-detects chatgpt from auth store and respects CHATGPT_MODEL > config.yaml > Record.Model", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "siwc-tok",
+			RefreshToken: "siwc-ref",
+			ClientID:     "oaiapp_test",
+			Scopes:       []string{"openid", "chatgpt.tokens.use.direct"},
+			Model:        "gpt-5.4-mini",
+		}))
+
+		// 1. Store model fallback when config and env are empty.
+		res, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, res.Source)
+		assert.Equal(t, "chatgpt", res.Backend.Info().Provider)
+		assert.Equal(t, "gpt-5.4-mini", res.Backend.Info().Model)
+		assert.Equal(t, "", res.Backend.Endpoint())
+		detail, err := res.Backend.CheckOffline()
+		require.NoError(t, err)
+		assert.Contains(t, detail, "offline")
+
+		// 2. config.yaml overrides Record.Model.
+		cfg := &config.Config{
+			FromConfigFile: true,
+			ChatGPT:        config.ChatGPTConfig{Model: "gpt-5.4"},
+		}
+		resCfg, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "gpt-5.4", resCfg.Backend.Info().Model)
+
+		// 3. CHATGPT_MODEL env overrides config.yaml and Record.Model.
+		t.Setenv("CHATGPT_MODEL", "gpt-6-luna")
+		resEnv, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "gpt-6-luna", resEnv.Backend.Info().Model)
+	})
+
+	t.Run("env/config openai or anthropic outranks chatgpt in auth store", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "siwc-tok",
+			Scopes:      []string{"chatgpt.tokens.use.direct"},
+			Model:       "gpt-5.4-mini",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderChatGPT))
+
+		cfg := &config.Config{
+			Anthropic: config.AnthropicConfig{APIKey: "sk-ant-yaml"},
+		}
+		res, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceConfig, res.Source)
+		assert.Equal(t, "anthropic", res.Backend.Info().Provider)
+	})
+
+	t.Run("SIWCClient inside resolved backend unwraps storeSnapshot so refreshed tokens persist", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "old-tok",
+			RefreshToken: "old-ref",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			Model:        "gpt-5.4-mini",
+		}))
+
+		res, err := ResolveBackendWithStore(&config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "chatgpt"},
+		}, store, discardLogger())
+		require.NoError(t, err)
+
+		diag, ok := res.Backend.(*chatDiagnosticBackend)
+		require.True(t, ok)
+		siwc, ok := diag.raw.(*openaiclient.SIWCClient)
+		require.True(t, ok, "expected *openaiclient.SIWCClient")
+		_ = siwc
+
+		// Verify storeSnapshot was unwrapped by deleting from the real store and asserting CheckOffline fails.
+		require.NoError(t, store.Delete(t.Context(), credentials.ProviderChatGPT))
+		_, err = res.Backend.CheckOffline()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+	})
+
+	t.Run("unwrapStore, effectiveCredentialSource, and Build without store for chatgpt", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		assert.Equal(t, store, unwrapStore(store))
+		assert.Equal(t, CredentialSourceAuthStore, effectiveCredentialSource(providerChatGPT, &config.Config{}, store))
+
+		spec, ok := findBackendSpec(backendSpecs, providerChatGPT)
+		require.True(t, ok)
+		assert.False(t, spec.IsConfigured(&config.Config{}))
+		_, _, err := spec.Build(&config.Config{}, discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "itemize auth login chatgpt")
 	})
 }

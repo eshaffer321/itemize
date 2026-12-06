@@ -17,6 +17,7 @@ import (
 const (
 	providerOpenAI                = "openai"
 	providerOpenAIDecisions       = "openai-decisions"
+	providerChatGPT               = "chatgpt"
 	providerAnthropic             = "anthropic"
 	providerClaudeCLI             = "claude-cli"
 	defaultAnthropicModel         = "claude-haiku-4-5"
@@ -332,6 +333,8 @@ func errMissingKey(provider string) error {
 		return fmt.Errorf("CATEGORIZER_PROVIDER=openai-decisions but OPENAI_API_KEY is not set")
 	case providerAnthropic:
 		return fmt.Errorf("CATEGORIZER_PROVIDER=anthropic but ANTHROPIC_API_KEY (or CLAUDE_API_KEY) is not set")
+	case providerChatGPT:
+		return fmt.Errorf("CATEGORIZER_PROVIDER=chatgpt but ChatGPT session is not set — run 'itemize auth login chatgpt'")
 	default:
 		return fmt.Errorf("missing API key for provider %q", provider)
 	}

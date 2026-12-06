@@ -359,12 +359,24 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) error {
 			Type    string `json:"type"`
 			Code    string `json:"code"`
 		} `json:"error"`
+		Detail json.RawMessage `json:"detail"`
 	}
-	if err := json.Unmarshal(body, &errorResp); err == nil && errorResp.Error.Message != "" {
-		apiErr.Message = errorResp.Error.Message
-		apiErr.Type = errorResp.Error.Type
-		apiErr.Code = errorResp.Error.Code
-		return apiErr
+	if err := json.Unmarshal(body, &errorResp); err == nil {
+		if errorResp.Error.Message != "" {
+			apiErr.Message = errorResp.Error.Message
+			apiErr.Type = errorResp.Error.Type
+			apiErr.Code = errorResp.Error.Code
+			return apiErr
+		}
+		if len(errorResp.Detail) > 0 {
+			var detail string
+			if err := json.Unmarshal(errorResp.Detail, &detail); err == nil {
+				if trimmed := strings.TrimSpace(detail); trimmed != "" {
+					apiErr.Message = trimmed
+					return apiErr
+				}
+			}
+		}
 	}
 	apiErr.Body = string(body)
 	return apiErr

@@ -13,6 +13,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
+	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -63,10 +64,8 @@ type AuthLogoutJSON struct {
 	Provider string `json:"provider"`
 }
 
-// RunAuthWithConfig runs `itemize auth` using production store/browser
-// dependencies. Concrete OAuth login providers (such as #179 ChatGPT and #180
-// OpenRouter) are registered in follow-up issues, so `login` currently reports
-// an empty provider registry unless callers supply one via AuthDeps.
+// RunAuthWithConfig runs `itemize auth` using production store, browser,
+// and registered OAuth login providers (including ChatGPT SIWC).
 func RunAuthWithConfig(
 	ctx context.Context,
 	cfg *config.Config,
@@ -74,7 +73,13 @@ func RunAuthWithConfig(
 	args []string,
 	out, errOut io.Writer,
 ) error {
-	return RunAuthCommand(ctx, cfg, AuthDeps{}, logger, args, out, errOut)
+	store := credentials.DefaultStore(logger)
+	svc := authsvc.NewService(store, logger)
+	svc.RegisterProvider(openaiclient.NewSIWCAuthProvider(openaiclient.SIWCOptions{
+		Store:  store,
+		Logger: logger,
+	}))
+	return RunAuthCommand(ctx, cfg, AuthDeps{Store: store, Service: svc}, logger, args, out, errOut)
 }
 
 // RunAuthCommand executes `itemize auth <login|status|logout>`.

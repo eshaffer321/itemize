@@ -101,6 +101,25 @@ var backendSpecs = []BackendSpec{
 			return `export ANTHROPIC_API_KEY="sk-ant-..."`
 		},
 	},
+	{
+		Name:       providerChatGPT,
+		AutoDetect: true,
+		IsConfigured: func(*config.Config) bool {
+			return false
+		},
+		IsConfiguredWithStore: func(_ *config.Config, store credentials.Store) bool {
+			rec := lookupStoreRecord(store, credentials.ProviderChatGPT)
+			return rec != nil && rec.HasSecret()
+		},
+		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
+			b, warnings, _, err := buildChatGPTBackendWithSource(cfg, nil, logger)
+			return b, warnings, err
+		},
+		BuildWithStore: buildChatGPTBackendWithSource,
+		FixHint: func(*config.Config) string {
+			return "run 'itemize auth login chatgpt' (or set OPENAI_API_KEY with CATEGORIZER_PROVIDER=openai or unset)"
+		},
+	},
 	// "openai-decisions" is explicit opt-in via CATEGORIZER_PROVIDER=openai-decisions.
 	{
 		Name:       providerOpenAIDecisions,
@@ -369,6 +388,30 @@ func buildAnthropicBackendWithSource(cfg *config.Config, store credentials.Store
 	model := resolveModelPrecedence(cfg, "ANTHROPIC_MODEL", cfg.Anthropic.Model, storeModel, defaultAnthropicModel)
 	raw := anthropicclient.NewClient(anthKey)
 	return newChatDiagnosticBackend(providerAnthropic, model, raw, logger, true), nil, keySource, nil
+}
+
+func buildChatGPTBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	rec := lookupStoreRecord(store, credentials.ProviderChatGPT)
+	if rec == nil || !rec.HasSecret() {
+		return nil, nil, "", errMissingKey(providerChatGPT)
+	}
+	model := resolveModelPrecedence(cfg, "CHATGPT_MODEL", cfg.ChatGPT.Model, rec.Model, categorizer.DefaultModel)
+	raw := openaiclient.NewSIWCClient(openaiclient.SIWCOptions{
+		Store:  unwrapStore(store),
+		Model:  model,
+		Logger: logger,
+	})
+	return newChatDiagnosticBackend(providerChatGPT, model, raw, logger, true), nil, CredentialSourceAuthStore, nil
+}
+
+func unwrapStore(store credentials.Store) credentials.Store {
+	if snap, ok := store.(*storeSnapshot); ok {
+		return snap.inner
+	}
+	return store
 }
 
 type chatDiagnosticBackend struct {
@@ -654,6 +697,8 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 			return keySource
 		}
 		return CredentialSourceConfig
+	case providerChatGPT:
+		return CredentialSourceAuthStore
 	case providerClaudeCLI:
 		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL"); src == CredentialSourceEnv {
 			return CredentialSourceEnv
