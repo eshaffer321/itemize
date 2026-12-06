@@ -15,11 +15,13 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/adapters/providers/costco"
+	homedepotprovider "github.com/eshaffer321/itemize/internal/adapters/providers/homedepot"
 	"github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
+	hdgo "github.com/fnziman/homedepot-go"
 )
 
 // ErrProviderNotConfigured indicates that a provider has no local session or
@@ -105,6 +107,47 @@ func NewWalmartProviderWithLogger(_ *config.Config, base *slog.Logger) (provider
 	}
 
 	return walmart.NewProvider(walmartClient, walmartLogger), nil
+}
+
+// NewHomeDepotProviderWithLogger creates a Home Depot provider. Auth is cookie
+// replay from ~/.homedepot-api/cookies.json (or providers.homedepot.cookie_file
+// / HOMEDEPOT_COOKIE_FILE); homedepot-go decodes the THD_CUSTOMER cookie for
+// the API token.
+//
+// Construction errors are sanitized: homedepot-go file errors embed the
+// cookie path (which can include a username), and provider-creation failures
+// are sent to telemetry.
+func NewHomeDepotProviderWithLogger(cfg *config.Config, base *slog.Logger) (providers.OrderProvider, error) {
+	rateLimit, err := cfg.Providers.HomeDepot.RateLimitDuration()
+	if err != nil {
+		return nil, err
+	}
+	hdLogger := logging.WithSystem(base, "homedepot")
+	client, err := hdgo.NewClient(hdgo.Config{
+		CookieFile: strings.TrimSpace(cfg.Providers.HomeDepot.CookieFile),
+		Logger:     hdLogger,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Home Depot client: %w", homedepotprovider.SanitizeError(err))
+	}
+	return homedepotprovider.NewProvider(client, hdLogger, rateLimit), nil
+}
+
+// HasHomeDepotCredentials reports whether the configured (or default
+// ~/.homedepot-api/cookies.json) Home Depot cookie file exists and is non-empty.
+func HasHomeDepotCredentials(cfg *config.Config) (bool, string) {
+	path := ""
+	if cfg != nil {
+		path = strings.TrimSpace(cfg.Providers.HomeDepot.CookieFile)
+	}
+	if path == "" {
+		p, err := hdgo.DefaultCookiePath()
+		if err != nil {
+			return false, "could not resolve ~/.homedepot-api/cookies.json"
+		}
+		path = p
+	}
+	return checkNonEmptyCredentialFile(path)
 }
 
 // NewAmazonProvider creates a new Amazon provider with a CLI-scoped logger.
@@ -358,6 +401,7 @@ func shortenHomePath(path string) string {
 func DiscoverTargets(cfg *config.Config) (targets.Discovery, error) {
 	hasCostco, costcoDetail := HasCostcoCredentials(cfg)
 	hasWalmart, walmartDetail := HasWalmartCredentials()
+	hasHomeDepot, homeDepotDetail := HasHomeDepotCredentials(cfg)
 	amazonAccounts, err := ListAllAmazonAccounts(cfg)
 	if err != nil {
 		return targets.Discovery{}, err
@@ -367,11 +411,13 @@ func DiscoverTargets(cfg *config.Config) (targets.Discovery, error) {
 		return targets.Discovery{}, err
 	}
 	return targets.Discovery{
-		HasCostco:      hasCostco,
-		CostcoDetail:   costcoDetail,
-		HasWalmart:     hasWalmart,
-		WalmartDetail:  walmartDetail,
-		AmazonAccounts: amazonAccounts,
+		HasCostco:       hasCostco,
+		CostcoDetail:    costcoDetail,
+		HasWalmart:      hasWalmart,
+		HasHomeDepot:    hasHomeDepot,
+		HomeDepotDetail: homeDepotDetail,
+		WalmartDetail:   walmartDetail,
+		AmazonAccounts:  amazonAccounts,
 		AmazonAccountHas: func(account string) (bool, string) {
 			return HasAmazonCredentials(cfg, account)
 		},
@@ -380,4 +426,16 @@ func DiscoverTargets(cfg *config.Config) (targets.Discovery, error) {
 			return HasTargetCredentials(account)
 		},
 	}, nil
+}
+
+// providerCookieFile returns the configured cookie file for provider's fix
+// hints: Home Depot has its own cookie_file; every other hint uses Amazon's.
+func providerCookieFile(cfg *config.Config, provider string) string {
+	if cfg == nil {
+		return ""
+	}
+	if provider == targets.ProviderHomeDepot {
+		return cfg.Providers.HomeDepot.CookieFile
+	}
+	return cfg.Providers.Amazon.CookieFile
 }

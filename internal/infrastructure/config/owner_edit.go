@@ -73,6 +73,9 @@ func MergeOwnersFromFile(cfg *Config, path string) error {
 	if v := strings.TrimSpace(overlay.Providers.Target.Owner); v != "" {
 		cfg.Providers.Target.Owner = v
 	}
+	if v := strings.TrimSpace(overlay.Providers.HomeDepot.Owner); v != "" {
+		cfg.Providers.HomeDepot.Owner = v
+	}
 	cfg.Providers.Amazon.AccountOwners = mergeOwnerMap(cfg.Providers.Amazon.AccountOwners, overlay.Providers.Amazon.AccountOwners)
 	cfg.Providers.Target.AccountOwners = mergeOwnerMap(cfg.Providers.Target.AccountOwners, overlay.Providers.Target.AccountOwners)
 	return nil
@@ -181,7 +184,7 @@ func applyOwnerUpdate(root *yaml.Node, u OwnerUpdate) error {
 	owner := strings.TrimSpace(u.Owner)
 
 	switch prov {
-	case "costco", "walmart":
+	case "costco", "walmart", "homedepot":
 		if acct != "" {
 			return fmt.Errorf("provider %q does not support per-account owners (%q)", prov, acct)
 		}
@@ -199,7 +202,7 @@ func applyOwnerUpdate(root *yaml.Node, u OwnerUpdate) error {
 		return err
 	}
 
-	if prov == "costco" || prov == "walmart" || acct == "" {
+	if prov == "costco" || prov == "walmart" || prov == "homedepot" || acct == "" {
 		if owner == "" {
 			deleteMappingKey(provMap, "owner")
 		} else {

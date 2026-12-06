@@ -18,14 +18,17 @@ type PreflightSummary struct {
 
 // MultiRunOptions configures sequential execution of multiple sync targets.
 type MultiRunOptions struct {
-	DryRun        bool
-	Force         bool
-	Verbose       bool
-	FailFast      bool
-	CookieFile    string
-	OnPreflight   func(PreflightSummary)
-	OnTargetStart func(index, total int, target targets.Target)
-	OnTargetDone  func(index, total int, res TargetRunResult)
+	DryRun     bool
+	Force      bool
+	Verbose    bool
+	FailFast   bool
+	CookieFile string // Amazon cookie file, used in Amazon fix hints
+	// HomeDepotCookieFile is the configured Home Depot cookie file, used in
+	// Home Depot fix hints.
+	HomeDepotCookieFile string
+	OnPreflight         func(PreflightSummary)
+	OnTargetStart       func(index, total int, target targets.Target)
+	OnTargetDone        func(index, total int, res TargetRunResult)
 }
 
 // TargetRunResult records the outcome of running one sync target.
@@ -117,7 +120,7 @@ func RunMulti(
 				detail = "provider credentials not found"
 			}
 			tr.Err = fmt.Errorf("%s", detail)
-			tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.CookieFile)
+			tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 			tr.Duration = time.Since(started)
 			multi.FailedTargets++
 		} else {
@@ -127,7 +130,7 @@ func RunMulti(
 			if err != nil {
 				tr.Err = err
 				if isProviderAuthFailure(err) {
-					tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.CookieFile)
+					tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 				}
 				multi.FailedTargets++
 			}
@@ -215,4 +218,12 @@ func isProviderAuthFailure(err error) bool {
 		}
 	}
 	return false
+}
+
+// cookieFileFor returns the cookie file setting that provider's fix hint uses.
+func (o MultiRunOptions) cookieFileFor(provider string) string {
+	if provider == targets.ProviderHomeDepot {
+		return o.HomeDepotCookieFile
+	}
+	return o.CookieFile
 }

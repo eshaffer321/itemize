@@ -120,7 +120,7 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 	assert.True(t, decoded.Offline)
 	assert.Equal(t, 3, decoded.Summary.OK)      // Storage, Monarch, Categorizer
 	assert.Equal(t, 1, decoded.Summary.Warn)    // Target (default) expired access token
-	assert.Equal(t, 3, decoded.Summary.Skipped) // Costco, Walmart, Amazon not configured
+	assert.Equal(t, 4, decoded.Summary.Skipped) // Costco, Walmart, Amazon, Home Depot not configured
 	assert.Equal(t, 0, decoded.Summary.Failed)
 
 	// 3. Seed a stale unmatched order in SQLite and verify offline doctor warns on Storage!

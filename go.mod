@@ -9,6 +9,7 @@ require (
 	github.com/eshaffer321/costco-go v0.3.15
 	github.com/eshaffer321/monarch-go/v2 v2.3.0
 	github.com/eshaffer321/walmart-client-go/v2 v2.2.1
+	github.com/fnziman/homedepot-go v0.1.1
 	github.com/getsentry/sentry-go v0.36.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/google/uuid v1.6.0
@@ -44,3 +45,5 @@ require (
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.12.1 // indirect
 )
+
+replace github.com/fnziman/homedepot-go => github.com/keithah/homedepot-go v0.1.2-0.20261206070756-afa4e73b0515

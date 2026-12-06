@@ -42,7 +42,7 @@ const (
 
 // SyncRequest holds parameters for starting a sync.
 type SyncRequest struct {
-	Provider     string // "walmart", "costco", "amazon", "target"
+	Provider     string // "walmart", "costco", "amazon", "target", "homedepot"
 	Account      string // Optional account name ("amazon" and "target")
 	DryRun       bool
 	LookbackDays int

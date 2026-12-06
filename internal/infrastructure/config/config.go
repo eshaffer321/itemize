@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -156,10 +157,11 @@ type CategorizationRule struct {
 
 // ProvidersConfig holds provider-specific configuration
 type ProvidersConfig struct {
-	Walmart WalmartConfig `yaml:"walmart"`
-	Costco  CostcoConfig  `yaml:"costco"`
-	Amazon  AmazonConfig  `yaml:"amazon"`
-	Target  TargetConfig  `yaml:"target"`
+	Walmart   WalmartConfig   `yaml:"walmart"`
+	Costco    CostcoConfig    `yaml:"costco"`
+	Amazon    AmazonConfig    `yaml:"amazon"`
+	Target    TargetConfig    `yaml:"target"`
+	HomeDepot HomeDepotConfig `yaml:"homedepot"`
 }
 
 // WalmartConfig holds Walmart-specific settings
@@ -242,6 +244,42 @@ func (c TargetConfig) IsEnabled() bool {
 		return true
 	}
 	return *c.Enabled
+}
+
+// HomeDepotConfig holds Home Depot-specific settings. Auth is cookie replay
+// from ~/.homedepot-api/cookies.json (override with CookieFile /
+// HOMEDEPOT_COOKIE_FILE). Enabled, LookbackDays, and MaxOrders apply to
+// `itemize sync`, like the other providers; RateLimit is the pause between
+// order-detail requests.
+type HomeDepotConfig struct {
+	Enabled      *bool  `yaml:"enabled"`
+	RateLimit    string `yaml:"rate_limit"`
+	LookbackDays int    `yaml:"lookback_days"`
+	MaxOrders    int    `yaml:"max_orders"`
+	CookieFile   string `yaml:"cookie_file"`     // Optional cookie jar path override
+	Owner        string `yaml:"owner,omitempty"` // Optional Monarch owner for Home Depot orders
+}
+
+// IsEnabled reports whether Home Depot is enabled, defaulting to true when omitted.
+func (c HomeDepotConfig) IsEnabled() bool {
+	if c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
+// RateLimitDuration parses RateLimit. Empty returns 0, meaning the provider
+// default.
+func (c HomeDepotConfig) RateLimitDuration() (time.Duration, error) {
+	raw := strings.TrimSpace(c.RateLimit)
+	if raw == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("invalid providers.homedepot.rate_limit %q: use a duration such as 1s or 500ms", raw)
+	}
+	return d, nil
 }
 
 // ObservabilityConfig holds observability settings
@@ -408,6 +446,12 @@ func LoadFromEnv() *Config {
 				LookbackDays: getEnvInt("TARGET_LOOKBACK_DAYS", 14),
 				MaxOrders:    getEnvInt("TARGET_MAX_ORDERS", 0),
 				AccountName:  getEnv("TARGET_ACCOUNT_NAME", ""),
+			},
+			HomeDepot: HomeDepotConfig{
+				Enabled:      boolPtr(true),
+				LookbackDays: getEnvInt("HOMEDEPOT_LOOKBACK_DAYS", 14),
+				MaxOrders:    getEnvInt("HOMEDEPOT_MAX_ORDERS", 0),
+				CookieFile:   getEnv("HOMEDEPOT_COOKIE_FILE", ""),
 			},
 		},
 		Observability: ObservabilityConfig{
@@ -680,6 +724,8 @@ func (c *Config) ResolveOwner(provider, account string) string {
 		return strings.TrimSpace(c.Providers.Walmart.Owner)
 	case "costco":
 		return strings.TrimSpace(c.Providers.Costco.Owner)
+	case "homedepot":
+		return strings.TrimSpace(c.Providers.HomeDepot.Owner)
 	default:
 		return ""
 	}
@@ -706,6 +752,9 @@ func (c *Config) ConfiguredOwners() []OwnerConfigEntry {
 		entries = append(entries, OwnerConfigEntry{Provider: "target", Owner: owner})
 	}
 	entries = appendSortedAccountOwners(entries, "target", c.Providers.Target.AccountOwners)
+	if owner := strings.TrimSpace(c.Providers.HomeDepot.Owner); owner != "" {
+		entries = append(entries, OwnerConfigEntry{Provider: "homedepot", Owner: owner})
+	}
 	return entries
 }
 

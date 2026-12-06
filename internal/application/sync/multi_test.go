@@ -139,3 +139,31 @@ func TestRunMulti_FailFastAndPreflightFailureAndEmptyTargets(t *testing.T) {
 		assert.Empty(t, res.Targets[0].FixHint)
 	})
 }
+
+// Each provider's fix hint must use its own cookie file setting: a custom
+// Amazon cookie_file must not make the Home Depot hint claim a custom one.
+func TestRunMulti_FixHintUsesPerProviderCookieFile(t *testing.T) {
+	runnable := []targets.Target{
+		{Provider: targets.ProviderHomeDepot, DisplayName: "Home Depot", Configured: false},
+	}
+	res, err := RunMulti(context.Background(), runnable, nil,
+		func(_ context.Context) (PreflightSummary, error) {
+			return PreflightSummary{TotalCategories: 1, EligibleCategories: 1}, nil
+		},
+		func(_ context.Context, _ targets.Target) (*Result, error) { return &Result{}, nil },
+		MultiRunOptions{CookieFile: "/custom/amazon.json"},
+	)
+	require.NoError(t, err)
+	require.Len(t, res.Targets, 1)
+	assert.Equal(t, targets.FixCommand(targets.ProviderHomeDepot, "", ""), res.Targets[0].FixHint)
+
+	res, err = RunMulti(context.Background(), runnable, nil,
+		func(_ context.Context) (PreflightSummary, error) {
+			return PreflightSummary{TotalCategories: 1, EligibleCategories: 1}, nil
+		},
+		func(_ context.Context, _ targets.Target) (*Result, error) { return &Result{}, nil },
+		MultiRunOptions{HomeDepotCookieFile: "/custom/hd.json"},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, targets.FixCommand(targets.ProviderHomeDepot, "", "/custom/hd.json"), res.Targets[0].FixHint)
+}
