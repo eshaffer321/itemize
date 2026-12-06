@@ -580,6 +580,28 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		assert.Equal(t, "", res.RecommendedModel)
 		assert.True(t, res.CapabilitiesKnown)
 	})
+
+	t.Run("prefers explicit completion model over earlier entry with omitted capabilities", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{
+				"models": [
+					{"name": "nomic-embed-text:latest"},
+					{"name": "llama3.2:3b", "capabilities": ["completion"]}
+				]
+			}`))
+		}))
+		defer srv.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: srv.URL + "/api/tags",
+			BaseURL:  srv.URL + "/v1",
+		}, Options{})
+		assert.True(t, res.Reachable)
+		assert.NoError(t, res.Err)
+		assert.Equal(t, "llama3.2:3b", res.RecommendedModel)
+		assert.True(t, res.CapabilitiesKnown)
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

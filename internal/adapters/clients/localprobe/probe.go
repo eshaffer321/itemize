@@ -489,6 +489,7 @@ func parseModels(kind Kind, body []byte) (models []string, recommended string, c
 		}
 		out := make([]string, 0, len(entries))
 		seen := make(map[string]struct{}, len(entries))
+		var fallback string
 		for _, entry := range entries {
 			id := strings.TrimSpace(entry.Name)
 			if id == "" {
@@ -505,9 +506,17 @@ func parseModels(kind Kind, body []byte) (models []string, recommended string, c
 			if len(entry.Capabilities) > 0 {
 				capsKnown = true
 			}
-			if recommended == "" && (len(entry.Capabilities) == 0 || hasCapability(entry.Capabilities, "completion")) {
-				recommended = id
+			switch {
+			case hasCapability(entry.Capabilities, "completion"):
+				if recommended == "" {
+					recommended = id
+				}
+			case len(entry.Capabilities) == 0 && fallback == "":
+				fallback = id
 			}
+		}
+		if recommended == "" {
+			recommended = fallback
 		}
 		return out, recommended, capsKnown, nil
 
