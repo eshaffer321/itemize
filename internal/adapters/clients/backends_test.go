@@ -17,6 +17,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
+	openrouterclient "github.com/eshaffer321/itemize/internal/adapters/clients/openrouter"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -183,7 +184,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, backend)
 		assert.Contains(t, err.Error(), "unknown categorizer provider")
-		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openai-decisions, claude-cli, ollama, lmstudio")
+		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openrouter, openai-decisions, claude-cli, ollama, lmstudio")
 		assert.Contains(t, fixHint, "CATEGORIZER_PROVIDER")
 	})
 }
@@ -1203,5 +1204,157 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		assert.Equal(t, "ollama", b.Info().Provider)
 		assert.Equal(t, "http://localhost:11434/v1", b.Endpoint())
 		assert.Equal(t, CredentialSourceEnv, effectiveCredentialSource(providerOllama, &config.Config{}, nil))
+	})
+}
+
+func TestResolveBackendWithStore_OpenRouter(t *testing.T) {
+	newStore := func(t *testing.T) credentials.Store {
+		t.Helper()
+		return credentials.NewStore(credentials.StoreOptions{
+			Keyring:   credentials.NewMemoryKeyring(),
+			FilePath:  filepath.Join(t.TempDir(), "credentials.json"),
+			ForceFile: true,
+			GOOS:      "linux",
+		})
+	}
+
+	t.Run("explicit openrouter without key returns actionable error and fixHint", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "openrouter"},
+		}
+		res, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.Error(t, err)
+		assert.Nil(t, res.Backend)
+		assert.Contains(t, err.Error(), "itemize auth login openrouter")
+		assert.Contains(t, err.Error(), "OPENROUTER_API_KEY")
+		assert.Contains(t, res.FixHint, "itemize auth login openrouter")
+	})
+
+	t.Run("enforces env > config.yaml > store key precedence and OPENROUTER_MODEL > config.yaml > Record.Model > openrouter/free", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenRouter,
+			Kind:     credentials.KindOAuthPKCE,
+			APIKey:   "sk-or-v1-store",
+			BaseURL:  "https://custom-store.example.com/api/v1",
+			Model:    "meta-llama/llama-3.3-70b-instruct:free",
+		}))
+
+		// 1. Store record selected when env and config are unset; uses Record.Model and Record.BaseURL.
+		resStore, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, resStore.Source)
+		assert.Equal(t, "openrouter", resStore.Backend.Info().Provider)
+		assert.Equal(t, "meta-llama/llama-3.3-70b-instruct:free", resStore.Backend.Info().Model)
+		assert.Equal(t, "https://custom-store.example.com/api/v1", resStore.Backend.Endpoint())
+		detail, err := resStore.Backend.CheckOffline()
+		require.NoError(t, err)
+		assert.Equal(t, "key configured (offline)", detail)
+
+		// 2. Empty Record.Model defaults to openrouter/free.
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenRouter,
+			Kind:     credentials.KindOAuthPKCE,
+			APIKey:   "sk-or-v1-store",
+			BaseURL:  openrouterclient.DefaultBaseURL,
+		}))
+		resDefaultModel, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, openrouterclient.DefaultModel, resDefaultModel.Backend.Info().Model)
+		assert.Equal(t, "", resDefaultModel.Backend.Endpoint())
+
+		// 3. config.yaml overrides store key & model (and uses DefaultBaseURL, not stored BaseURL).
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenRouter,
+			Kind:     credentials.KindOAuthPKCE,
+			APIKey:   "sk-or-v1-store",
+			BaseURL:  "https://custom-store.example.com/api/v1",
+			Model:    "meta-llama/llama-3.3-70b-instruct:free",
+		}))
+		cfg := &config.Config{
+			FromConfigFile: true,
+			OpenRouter: config.OpenRouterConfig{
+				APIKey: "sk-or-v1-yaml",
+				Model:  "openai/gpt-5-mini",
+			},
+		}
+		resCfg, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceConfig, resCfg.Source)
+		assert.Equal(t, "openai/gpt-5-mini", resCfg.Backend.Info().Model)
+		assert.Equal(t, "", resCfg.Backend.Endpoint())
+
+		// 4. OPENROUTER_API_KEY and OPENROUTER_MODEL env override config.yaml and store.
+		t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-env")
+		t.Setenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5")
+		resEnv, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, resEnv.Source)
+		assert.Equal(t, "anthropic/claude-haiku-4.5", resEnv.Backend.Info().Model)
+		assert.Equal(t, "", resEnv.Backend.Endpoint())
+		diag, ok := resEnv.Backend.(*chatDiagnosticBackend)
+		require.True(t, ok)
+		orClient, ok := diag.raw.(*openrouterclient.Client)
+		require.True(t, ok)
+		assert.Equal(t, openrouterclient.DefaultBaseURL, orClient.BaseURL())
+	})
+
+	t.Run("auto-detect ranks openrouter after openai, anthropic, and chatgpt", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenRouter,
+			Kind:     credentials.KindOAuthPKCE,
+			APIKey:   "sk-or-v1-store",
+			Model:    openrouterclient.DefaultModel,
+		}))
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "siwc-tok",
+			Scopes:      []string{"chatgpt.tokens.use.direct"},
+		}))
+
+		// Both in store, no active provider -> chatgpt wins before openrouter.
+		resBothStore, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "chatgpt", resBothStore.Backend.Info().Provider)
+		require.NotEmpty(t, resBothStore.Warnings)
+
+		// Env OPENROUTER_API_KEY outranks store chatgpt.
+		t.Setenv("OPENROUTER_API_KEY", "sk-or-v1-env")
+		resEnvOR, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, resEnvOR.Source)
+		assert.Equal(t, "openrouter", resEnvOR.Backend.Info().Provider)
+
+		// Env ANTHROPIC_API_KEY outranks env OPENROUTER_API_KEY.
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+		resEnvBoth, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "anthropic", resEnvBoth.Backend.Info().Provider)
+		require.NotEmpty(t, resEnvBoth.Warnings)
+	})
+
+	t.Run("spec IsConfigured, Build without store, and OnlineDetail/OnlineWarnings delegation", func(t *testing.T) {
+		clearLLMEnv(t)
+		spec, ok := findBackendSpec(backendSpecs, providerOpenRouter)
+		require.True(t, ok)
+		assert.False(t, spec.IsConfigured(&config.Config{}))
+		assert.True(t, spec.IsConfigured(&config.Config{OpenRouter: config.OpenRouterConfig{APIKey: "sk-or-v1-cfg"}}))
+
+		_, _, err := spec.Build(&config.Config{}, discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "itemize auth login openrouter")
+
+		b, _, err := spec.Build(&config.Config{OpenRouter: config.OpenRouterConfig{APIKey: "sk-or-v1-cfg"}}, discardLogger())
+		require.NoError(t, err)
+		diag, ok := b.(*chatDiagnosticBackend)
+		require.True(t, ok)
+		assert.Equal(t, "", diag.OnlineDetail())
+		assert.Nil(t, diag.OnlineWarnings())
 	})
 }

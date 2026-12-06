@@ -587,7 +587,7 @@ func checkOnlineLLMHealth(
 		if err := res.Backend.HealthCheck(ctx); err != nil {
 			return doctor.LLMStatus{FixHint: res.FixHint}, err
 		}
-		return status, nil
+		return appendOnlineBackendMetadata(res.Backend, status), nil
 	}
 
 	spec, ok := localprobe.EndpointSpecForBaseURL(kind, status.Endpoint)
@@ -595,7 +595,7 @@ func checkOnlineLLMHealth(
 		if err := res.Backend.HealthCheck(ctx); err != nil {
 			return doctor.LLMStatus{FixHint: res.FixHint}, err
 		}
-		return status, nil
+		return appendOnlineBackendMetadata(res.Backend, status), nil
 	}
 
 	// Run backend health check and native model-list probe concurrently so a
@@ -632,6 +632,7 @@ func checkOnlineLLMHealth(
 		}
 		return doctor.LLMStatus{FixHint: localUnreachableFixHint(kind, status.Endpoint)}, healthErr
 	}
+	status = appendOnlineBackendMetadata(res.Backend, status)
 	if !srv.Reachable && srv.Err != nil &&
 		(status.Provider == credentials.ProviderOllama || status.Provider == credentials.ProviderLMStudio || kind == localprobe.KindLMStudio) {
 		status.Warnings = append(status.Warnings, fmt.Sprintf(
@@ -646,6 +647,22 @@ func checkOnlineLLMHealth(
 		))
 	}
 	return status, nil
+}
+
+func appendOnlineBackendMetadata(backend clients.DiagnosticBackend, status doctor.LLMStatus) doctor.LLMStatus {
+	type onlineDetailReporter interface {
+		OnlineDetail() string
+	}
+	if r, ok := backend.(onlineDetailReporter); ok {
+		status.OnlineDetail = r.OnlineDetail()
+	}
+	type onlineWarningsReporter interface {
+		OnlineWarnings() []string
+	}
+	if r, ok := backend.(onlineWarningsReporter); ok {
+		status.Warnings = append(status.Warnings, r.OnlineWarnings()...)
+	}
+	return status
 }
 
 func detectLocalBackendKind(provider, endpoint string) (localprobe.Kind, bool) {

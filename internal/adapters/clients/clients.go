@@ -18,6 +18,7 @@ const (
 	providerOpenAI                = "openai"
 	providerOpenAIDecisions       = "openai-decisions"
 	providerChatGPT               = "chatgpt"
+	providerOpenRouter            = "openrouter"
 	providerAnthropic             = "anthropic"
 	providerClaudeCLI             = "claude-cli"
 	providerOllama                = "ollama"
@@ -337,6 +338,8 @@ func errMissingKey(provider string) error {
 		return fmt.Errorf("CATEGORIZER_PROVIDER=anthropic but ANTHROPIC_API_KEY (or CLAUDE_API_KEY) is not set")
 	case providerChatGPT:
 		return fmt.Errorf("CATEGORIZER_PROVIDER=chatgpt but ChatGPT session is not set — run 'itemize auth login chatgpt'")
+	case providerOpenRouter:
+		return fmt.Errorf("CATEGORIZER_PROVIDER=openrouter but OpenRouter API key is not set — run 'itemize auth login openrouter' or set OPENROUTER_API_KEY")
 	default:
 		return fmt.Errorf("missing API key for provider %q", provider)
 	}
