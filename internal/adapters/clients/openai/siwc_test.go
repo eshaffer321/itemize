@@ -501,3 +501,292 @@ func TestSIWCClient_ErrorHandlingAndCheckOffline(t *testing.T) {
 		assert.Contains(t, detail, "refresh on use")
 	})
 }
+
+func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
+	now := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+
+	t.Run("HealthCheck refreshes once on 401 and retries GET /models", func(t *testing.T) {
+		store := newTestCredStore(t)
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "stale-tok",
+			RefreshToken: "ref-tok",
+			ClientID:     "oaiapp_hc",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			Model:        "gpt-5.4-mini",
+			ExpiresAt:    now.Add(1 * time.Hour),
+		}))
+
+		var modelCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				if modelCalls.Add(1) == 1 {
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, `{"detail":"token revoked"}`)
+					return
+				}
+				assert.Equal(t, "Bearer fresh-tok", r.Header.Get("Authorization"))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-5.4-mini","visibility":"list"}]}`)
+			case "/api/accounts/oauth/token":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, `{"access_token":"fresh-tok","refresh_token":"ref-tok-2","expires_in":3600}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := NewSIWCClient(SIWCOptions{
+			AuthBaseURL: srv.URL,
+			APIBaseURL:  srv.URL + "/v1",
+			Store:       store,
+			Now:         func() time.Time { return now },
+		})
+		require.NoError(t, client.HealthCheck(context.Background()))
+		assert.Equal(t, int32(2), modelCalls.Load())
+	})
+
+	t.Run("HealthCheck rejects zero eligible models and unavailable configured model", func(t *testing.T) {
+		store := newTestCredStore(t)
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "tok",
+			Scopes:      []string{"chatgpt.tokens.use.direct"},
+			Model:       "unavailable-model",
+			ExpiresAt:   now.Add(1 * time.Hour),
+		}))
+
+		srvEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[]}`)
+		}))
+		defer srvEmpty.Close()
+
+		cEmpty := NewSIWCClient(SIWCOptions{
+			APIBaseURL: srvEmpty.URL + "/v1",
+			Store:      store,
+			Now:        func() time.Time { return now },
+		})
+		err := cEmpty.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "zero eligible models")
+
+		srvMismatch := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-5.4-mini","visibility":"list"}]}`)
+		}))
+		defer srvMismatch.Close()
+
+		cMismatch := NewSIWCClient(SIWCOptions{
+			APIBaseURL: srvMismatch.URL + "/v1",
+			Store:      store,
+			Now:        func() time.Time { return now },
+		})
+		err = cMismatch.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unavailable-model")
+		assert.Contains(t, err.Error(), "gpt-5.4-mini")
+	})
+
+	t.Run("Validate handles nil record, missing token/scope, zero models, and case-insensitive normalization", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-5.4-mini","visibility":"list"}]}`)
+		}))
+		defer srv.Close()
+
+		p := NewSIWCAuthProvider(SIWCOptions{APIBaseURL: srv.URL + "/v1"})
+		require.Error(t, p.Validate(context.Background(), nil))
+		require.Error(t, p.Validate(context.Background(), &credentials.Record{}))
+		require.Error(t, p.Validate(context.Background(), &credentials.Record{AccessToken: "tok"}))
+
+		rec := &credentials.Record{
+			AccessToken: "tok",
+			Scopes:      []string{"chatgpt.tokens.use.direct"},
+			Model:       "GPT-5.4-MINI",
+		}
+		require.NoError(t, p.Validate(context.Background(), rec))
+		assert.Equal(t, "gpt-5.4-mini", rec.Model)
+
+		srvEmpty := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"slug":"hidden","visibility":"hide"}]}`)
+		}))
+		defer srvEmpty.Close()
+		pEmpty := NewSIWCAuthProvider(SIWCOptions{APIBaseURL: srvEmpty.URL + "/v1"})
+		err := pEmpty.Validate(context.Background(), &credentials.Record{
+			AccessToken: "tok",
+			Scopes:      []string{"chatgpt.tokens.use.direct"},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "zero eligible models")
+	})
+
+	t.Run("CheckOffline and Endpoint cover nil, empty secret, missing scope, unrefreshable expiry, and custom endpoint", func(t *testing.T) {
+		var nilClient *SIWCClient
+		assert.Equal(t, "", nilClient.Endpoint())
+		_, err := nilClient.CheckOffline()
+		require.Error(t, err)
+
+		store := newTestCredStore(t)
+		customClient := NewSIWCClient(SIWCOptions{
+			APIBaseURL: "https://user:pass@proxy.example.com/v1?x=1#frag",
+			Store:      store,
+			Now:        func() time.Time { return now },
+		})
+		assert.Equal(t, "https://proxy.example.com/v1", customClient.Endpoint())
+
+		// Empty record (APIKey only without AccessToken/RefreshToken and no scope)
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider: credentials.ProviderChatGPT,
+			Kind:     credentials.KindOAuthPKCE,
+		}))
+		_, err = customClient.CheckOffline()
+		require.Error(t, err)
+
+		// Has secret but missing scope
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "tok",
+		}))
+		_, err = customClient.CheckOffline()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "chatgpt.tokens.use.direct")
+
+		// Expired without refresh_token/client_id
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "tok",
+			Scopes:      []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:   now.Add(-5 * time.Minute),
+		}))
+		_, err = customClient.CheckOffline()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "expired")
+	})
+
+	t.Run("StartLogin covers non-access_denied OAuth error, missing client_id, and empty access_token", func(t *testing.T) {
+		store := newTestCredStore(t)
+		hostIDPath := filepath.Join(t.TempDir(), "host.json")
+
+		// Non-access_denied error
+		pErr := NewSIWCAuthProvider(SIWCOptions{
+			AuthBaseURL: "https://auth.example.test",
+			HostIDPath:  hostIDPath,
+			Store:       store,
+		})
+		flow1, err := pErr.StartLogin(context.Background(), auth.LoginOptions{})
+		require.NoError(t, err)
+		u1, _ := url.Parse(flow1.AuthURL)
+		resp1, err := http.Get(fmt.Sprintf("%s?error=server_error&error_description=boom&state=%s", flow1.RedirectURI, url.QueryEscape(u1.Query().Get("state")))) //nolint:noctx
+		require.NoError(t, err)
+		_ = resp1.Body.Close()
+		_, err = flow1.Wait(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "server_error")
+
+		// Missing client_id in callback when none stored
+		flow2, err := pErr.StartLogin(context.Background(), auth.LoginOptions{})
+		require.NoError(t, err)
+		u2, _ := url.Parse(flow2.AuthURL)
+		resp2, err := http.Get(fmt.Sprintf("%s?code=c1&state=%s", flow2.RedirectURI, url.QueryEscape(u2.Query().Get("state")))) //nolint:noctx
+		require.NoError(t, err)
+		_ = resp2.Body.Close()
+		_, err = flow2.Wait(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "client_id")
+
+		// Token endpoint returns empty access_token
+		srvEmptyTok := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"","scope":"chatgpt.tokens.use.direct"}`)
+		}))
+		defer srvEmptyTok.Close()
+		pEmptyTok := NewSIWCAuthProvider(SIWCOptions{
+			AuthBaseURL: srvEmptyTok.URL,
+			HostIDPath:  hostIDPath,
+			Store:       store,
+		})
+		flow3, err := pEmptyTok.StartLogin(context.Background(), auth.LoginOptions{})
+		require.NoError(t, err)
+		u3, _ := url.Parse(flow3.AuthURL)
+		resp3, err := http.Get(fmt.Sprintf("%s?code=c1&client_id=oaiapp_1&state=%s", flow3.RedirectURI, url.QueryEscape(u3.Query().Get("state")))) //nolint:noctx
+		require.NoError(t, err)
+		_ = resp3.Body.Close()
+		_, err = flow3.Wait(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "access_token")
+	})
+
+	t.Run("validAccessToken, postSIWCTokenRequest 500, and 429 detail enrichSIWCAPIError", func(t *testing.T) {
+		// Nil store
+		_, _, err := NewSIWCClient(SIWCOptions{}).validAccessToken(context.Background(), false)
+		require.Error(t, err)
+
+		// Missing credentials
+		store := newTestCredStore(t)
+		c := NewSIWCClient(SIWCOptions{Store: store, Now: func() time.Time { return now }})
+		_, _, err = c.validAccessToken(context.Background(), false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+
+		// Missing scope
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "tok",
+		}))
+		_, _, err = c.validAccessToken(context.Background(), false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "chatgpt.tokens.use.direct")
+
+		// Missing RefreshToken / ClientID when expired
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "tok",
+			Scopes:      []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:   now.Add(-5 * time.Minute),
+		}))
+		_, _, err = c.validAccessToken(context.Background(), false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot be refreshed")
+
+		// 500 from token endpoint
+		srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"error":{"message":"upstream auth down","type":"server_error"}}`)
+		}))
+		defer srv500.Close()
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "tok",
+			RefreshToken: "ref",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+		c500 := NewSIWCClient(SIWCOptions{
+			AuthBaseURL: srv500.URL,
+			Store:       store,
+			Now:         func() time.Time { return now },
+		})
+		_, _, err = c500.validAccessToken(context.Background(), false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "upstream auth down")
+
+		// 429 detail payload sets Code so IsRetryable() == false
+		enriched := enrichSIWCAPIError(parseAPIError(http.StatusTooManyRequests, http.Header{}, []byte(`{"detail":"subscription_sharing_usage_limit_exceeded: weekly quota"}`)))
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(enriched, &apiErr))
+		assert.Equal(t, "subscription_sharing_usage_limit_exceeded", apiErr.Code)
+		assert.False(t, apiErr.IsRetryable())
+	})
+}

@@ -942,4 +942,18 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, detail, "offline")
 	})
+
+	t.Run("unwrapStore, effectiveCredentialSource, and Build without store for chatgpt", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		assert.Equal(t, store, unwrapStore(store))
+		assert.Equal(t, CredentialSourceAuthStore, effectiveCredentialSource(providerChatGPT, &config.Config{}, store))
+
+		spec, ok := findBackendSpec(backendSpecs, providerChatGPT)
+		require.True(t, ok)
+		assert.False(t, spec.IsConfigured(&config.Config{}))
+		_, _, err := spec.Build(&config.Config{}, discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "itemize auth login chatgpt")
+	})
 }

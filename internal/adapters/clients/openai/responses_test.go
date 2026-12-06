@@ -215,4 +215,56 @@ func TestFetchSIWCModels_AndSelectDefault(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "subscription_sharing_user_not_eligible")
 	})
+
+	t.Run("SelectDefaultSIWCModel handles empty and non-preferred fallback", func(t *testing.T) {
+		assert.Equal(t, "", SelectDefaultSIWCModel(nil))
+		assert.Equal(t, "custom-alpha", SelectDefaultSIWCModel([]SIWCModel{
+			{Slug: "custom-alpha", Visibility: "list"},
+			{Slug: "custom-beta", Visibility: "list"},
+		}))
+	})
+}
+
+func TestParseResponsesSSE_AndSIWCEndpointEdgeCases(t *testing.T) {
+	t.Run("nil reader and malformed JSON return errors", func(t *testing.T) {
+		_, err := parseResponsesSSE(nil)
+		require.Error(t, err)
+
+		_, err = parseResponsesSSE(strings.NewReader("data: {bad-json\n\n"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "parse responses SSE event")
+	})
+
+	t.Run("response.failed eligibility maps to 403 and error event top-level fields map cleanly", func(t *testing.T) {
+		stream403 := `data: {"type":"response.failed","response":{"error":{"message":"Not eligible","code":"subscription_sharing_user_not_eligible"}}}` + "\n\n"
+		_, err := parseResponsesSSE(strings.NewReader(stream403))
+		require.Error(t, err)
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+
+		streamTop := `data: {"type":"error","message":"top failure","code":"bad_request"}` + "\n\n"
+		_, err = parseResponsesSSE(strings.NewReader(streamTop))
+		require.Error(t, err)
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, "top failure", apiErr.Message)
+		assert.Equal(t, "bad_request", apiErr.Code)
+	})
+
+	t.Run("siwcEndpointURL validates schemes and loopback vs remote http", func(t *testing.T) {
+		u, err := siwcEndpointURL("", "/models", true)
+		require.NoError(t, err)
+		assert.Equal(t, DefaultBaseURL+"/models", u)
+
+		_, err = siwcEndpointURL("://bad", "/models", false)
+		require.Error(t, err)
+
+		_, err = siwcEndpointURL("http://remote.example.com/v1", "/models", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unencrypted http://")
+
+		_, err = siwcEndpointURL("http://remote.example.com/v1", "/models", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unencrypted http://")
+	})
 }
