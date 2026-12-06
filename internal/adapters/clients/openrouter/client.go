@@ -32,8 +32,10 @@ const (
 	// AppTitle is sent via X-OpenRouter-Title / X-Title for OpenRouter app attribution.
 	AppTitle = "itemize"
 
-	maxResponseBytes = 1 << 20
-	creditsURL       = "https://openrouter.ai/settings/credits"
+	defaultKeyCheckTimeout = 30 * time.Second
+	defaultChatTimeout     = 120 * time.Second
+	maxResponseBytes       = 1 << 20
+	creditsURL             = "https://openrouter.ai/settings/credits"
 )
 
 // ClientOptions configures an OpenRouter Client for production and test use.
@@ -66,12 +68,13 @@ type KeyInfo struct {
 // Client wraps an OpenAI-compatible client configured for OpenRouter and adds
 // zero-token key diagnostics and OpenRouter-specific error guidance.
 type Client struct {
-	apiKey       string
-	baseURL      string
-	model        string
-	openaiClient *openaiclient.Client
-	httpClient   *http.Client
-	logger       *slog.Logger
+	apiKey         string
+	baseURL        string
+	model          string
+	openaiClient   *openaiclient.Client
+	httpClient     *http.Client
+	chatHTTPClient *http.Client
+	logger         *slog.Logger
 
 	mu          sync.RWMutex
 	lastKeyInfo *KeyInfo
@@ -93,16 +96,18 @@ func NewClientWithOptions(apiKey string, opts ClientOptions) *Client {
 	if model == "" {
 		model = DefaultModel
 	}
-	httpClient := wrapSafeHTTPClient(opts.HTTPClient, trimmedKey != "", 30*time.Second)
+	keyHTTPClient := wrapSafeHTTPClient(opts.HTTPClient, trimmedKey != "", defaultKeyCheckTimeout)
+	chatHTTPClient := wrapSafeHTTPClient(opts.HTTPClient, trimmedKey != "", defaultChatTimeout)
 	oa := openaiclient.NewClientWithBaseURL(trimmedKey, baseURL).WithHeaders(attributionHeaders())
-	oa.SetHTTPClient(httpClient)
+	oa.SetHTTPClient(chatHTTPClient)
 	return &Client{
-		apiKey:       trimmedKey,
-		baseURL:      baseURL,
-		model:        model,
-		openaiClient: oa,
-		httpClient:   httpClient,
-		logger:       opts.Logger,
+		apiKey:         trimmedKey,
+		baseURL:        baseURL,
+		model:          model,
+		openaiClient:   oa,
+		httpClient:     keyHTTPClient,
+		chatHTTPClient: chatHTTPClient,
+		logger:         opts.Logger,
 	}
 }
 
