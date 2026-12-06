@@ -167,3 +167,54 @@ func TestOrder_GetOrderReference(t *testing.T) {
 	assert.Equal(t, "", (&Order{}).GetOrderReference())
 	var _ providers.OrderReferenceProvider = (*Order)(nil)
 }
+
+// A partially returned order's detail reflects the reduced items, so its
+// split would not add up to the original charge. Skip it rather than write
+// wrong category amounts. A full return (detail total 0) keeps its original
+// items and is processed.
+func TestProvider_FetchOrders_SkipsPartiallyReturnedOrders(t *testing.T) {
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 285.81},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN2"}, TotalAmount: 285.81},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN3"}, TotalAmount: 100},
+		},
+		details: map[string]hdgo.OrderDetail{
+			"WN1": {OrderNumber: "WN1", SubTotalAmount: 159, TaxTotalAmount: 16.77, GrandTotalAmount: 175.77},
+			"WN2": {OrderNumber: "WN2", SubTotalAmount: 259, TaxTotalAmount: 26.81, GrandTotalAmount: 0},
+			"WN3": {OrderNumber: "WN3", SubTotalAmount: 92, TaxTotalAmount: 8, GrandTotalAmount: 100.005},
+		},
+	}
+	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	require.NoError(t, err)
+	var ids []string
+	for _, o := range orders {
+		ids = append(ids, o.GetID())
+	}
+	assert.Equal(t, []string{"WN2", "WN3"}, ids)
+}
+
+func TestIsCancelled(t *testing.T) {
+	for status, want := range map[string]bool{
+		"Canceled":            true,
+		"Cancelled":           true,
+		"Order Canceled":      true,
+		" ORDER CANCELLED ":   true,
+		"Partially Cancelled": false,
+		"Cancel Requested":    false,
+		"Delivered":           false,
+		"":                    false,
+	} {
+		assert.Equal(t, want, isCancelled(hdgo.OrderSummary{OrderStatus: status}), status)
+	}
+}
+
+func TestProvider_GetOrderDetails_RefusesPartiallyReturnedOrder(t *testing.T) {
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 285.81}},
+		details:   map[string]hdgo.OrderDetail{"WN1": {OrderNumber: "WN1", GrandTotalAmount: 175.77}},
+	}
+	_, err := newTestProvider(m).GetOrderDetails(context.Background(), "WN1")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "partially returned")
+}

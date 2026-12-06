@@ -185,6 +185,13 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			skipped = append(skipped, summaryRef(summary))
 			continue
 		}
+		if isPartiallyReturned(summary, detail) {
+			p.logger.Warn("skipping partially returned home depot order; its items no longer add up to the original charge",
+				slog.String("order_id", id),
+				slog.Float64("charged", summary.TotalAmount),
+				slog.Float64("current_total", detail.GrandTotalAmount))
+			continue
+		}
 		orders = append(orders, &Order{summary: summary, detail: detail})
 	}
 
@@ -251,6 +258,9 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		if err != nil {
 			return nil, fmt.Errorf("failed to fetch home depot order details: %w", err)
 		}
+		if isPartiallyReturned(summary, detail) {
+			return nil, fmt.Errorf("home depot order %s was partially returned; its items no longer add up to the original charge, so it must be split by hand", want)
+		}
 		return &Order{summary: summary, detail: detail}, nil
 	}
 	return nil, fmt.Errorf("home depot order %s not found in the last %d days of purchase history", want, orderLookupDays)
@@ -311,8 +321,26 @@ func summaryRef(s hdgo.OrderSummary) string {
 	return "unknown"
 }
 
-// isCancelled reports whether an order-history summary is a cancelled order
-// (status text such as "Canceled" or "Order Cancelled").
+// isCancelled reports whether an order-history summary is a fully cancelled
+// order. Only whole-order statuses count: "Partially Cancelled" or
+// "Cancel Requested" orders may still have been charged.
 func isCancelled(s hdgo.OrderSummary) bool {
-	return strings.Contains(strings.ToLower(s.OrderStatus), "cancel")
+	switch strings.ToLower(strings.TrimSpace(s.OrderStatus)) {
+	case "canceled", "cancelled", "order canceled", "order cancelled":
+		return true
+	default:
+		return false
+	}
+}
+
+// isPartiallyReturned reports whether the order's details no longer match the
+// original charge: some items were returned, so the detail total (and its
+// line items) shrank but is not zero. Splitting the reduced items against the
+// original charge would put the difference in the wrong category.
+func isPartiallyReturned(summary hdgo.OrderSummary, detail hdgo.OrderDetail) bool {
+	if detail.GrandTotalAmount <= 0 || summary.TotalAmount <= 0 {
+		return false
+	}
+	diff := summary.TotalAmount - detail.GrandTotalAmount
+	return diff > 0.01 || diff < -0.01
 }
