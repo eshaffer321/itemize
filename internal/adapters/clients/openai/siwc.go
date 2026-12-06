@@ -574,6 +574,8 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 			if setErr := c.store.Set(ctx, *c.pendingRefresh); setErr != nil {
 				return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", setErr)
 			}
+			saved := *c.pendingRefresh
+			latest = &saved
 			c.pendingRefresh = nil
 			c.pendingFromGen = ""
 			if reloaded, getErr := c.store.Get(ctx, credentials.ProviderChatGPT); getErr == nil && reloaded != nil {

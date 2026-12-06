@@ -901,12 +901,15 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		require.Error(t, err)
 		assert.Equal(t, int32(1), refreshCalls.Load())
 
-		// Storage recovers -> next call persists pending replacement without another token exchange.
+		// Storage recovers -> pending Set succeeds even if the immediate reload Get fails.
 		fStore.failSet.Store(false)
+		fStore.armGetFailAfterSet.Store(true)
 		tok, _, err := c.validAccessToken(context.Background(), false, "")
 		require.NoError(t, err)
 		assert.Equal(t, "rotated-access-1", tok)
 		assert.Equal(t, int32(1), refreshCalls.Load())
+		assert.Nil(t, c.pendingRefresh)
+		assert.Empty(t, c.pendingFromGen)
 
 		// Simulate another Set failure followed by a new login superseding the generation.
 		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
@@ -938,15 +941,28 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "brand-new-login-tok", tokNew)
 		assert.Equal(t, int32(2), refreshCalls.Load())
+
+		// Force refresh under lock so the pending-replacement discard branch runs directly.
+		tokForced, _, err := c.validAccessToken(context.Background(), true, "expired-gen2")
+		require.NoError(t, err)
+		assert.Equal(t, "brand-new-login-tok", tokForced)
+		assert.Equal(t, int32(2), refreshCalls.Load())
+		assert.Nil(t, c.pendingRefresh)
+		assert.Empty(t, c.pendingFromGen)
 	})
 }
 
 type faultySetStore struct {
-	inner   credentials.Store
-	failSet atomic.Bool
+	inner              credentials.Store
+	failSet            atomic.Bool
+	armGetFailAfterSet atomic.Bool
+	failNextGet        atomic.Bool
 }
 
 func (f *faultySetStore) Get(ctx context.Context, provider string) (*credentials.Record, error) {
+	if f.failNextGet.Swap(false) {
+		return nil, errors.New("simulated transient post-set reload failure")
+	}
 	return f.inner.Get(ctx, provider)
 }
 
@@ -954,7 +970,13 @@ func (f *faultySetStore) Set(ctx context.Context, rec credentials.Record) error 
 	if f.failSet.Load() {
 		return errors.New("simulated transient store write failure")
 	}
-	return f.inner.Set(ctx, rec)
+	if err := f.inner.Set(ctx, rec); err != nil {
+		return err
+	}
+	if f.armGetFailAfterSet.Swap(false) {
+		f.failNextGet.Store(true)
+	}
+	return nil
 }
 
 func (f *faultySetStore) Delete(ctx context.Context, provider string) error {
