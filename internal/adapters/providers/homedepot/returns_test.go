@@ -95,3 +95,14 @@ func TestProvider_GetOrderDetails_SkipsReturnWithSameNumber(t *testing.T) {
 	require.NoError(t, err)
 	assert.InDelta(t, 285.81, order.GetTotal(), 0.001)
 }
+
+func TestOrder_GetOrderReference(t *testing.T) {
+	online := &Order{summary: hdgo.OrderSummary{OrderOrigin: "online", OrderNumbers: []string{"WN75086992"}}, detail: hdgo.OrderDetail{OrderNumber: "WN75086992"}}
+	assert.Equal(t, "Order #WN75086992", online.GetOrderReference())
+
+	instore := &Order{summary: hdgo.OrderSummary{OrderOrigin: "#0639, Colma II", StoreNumber: "639", RegisterNumber: "54", TransactionID: "5138", SalesDate: "2026-05-25T10:00:00.000Z"}}
+	assert.Equal(t, "Receipt: store 639, register 54, transaction 5138 (2026-05-25)", instore.GetOrderReference())
+
+	assert.Equal(t, "", (&Order{}).GetOrderReference())
+	var _ providers.OrderReferenceProvider = (*Order)(nil)
+}

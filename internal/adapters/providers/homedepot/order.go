@@ -180,3 +180,30 @@ func (i *OrderItem) GetSKU() string {
 // a category we can map cleanly to Monarch. The LLM categorizer does the
 // mapping downstream.
 func (i *OrderItem) GetCategory() string { return "" }
+
+// GetOrderReference returns a human-readable reference for Monarch notes:
+// the online order number, or the in-store receipt identity.
+func (o *Order) GetOrderReference() string {
+	if o == nil {
+		return ""
+	}
+	if n := strings.TrimSpace(o.detail.OrderNumber); n != "" {
+		return "Order #" + n
+	}
+	s := o.summary
+	if len(s.OrderNumbers) > 0 {
+		if n := strings.TrimSpace(s.OrderNumbers[0]); n != "" {
+			return "Order #" + n
+		}
+	}
+	store := strings.TrimSpace(s.StoreNumber)
+	register := strings.TrimSpace(s.RegisterNumber)
+	txn := strings.TrimSpace(s.TransactionID)
+	day := normalizeSaleDate(s.SalesDate)
+	if store == "" || register == "" || txn == "" || day == "" {
+		return ""
+	}
+	return fmt.Sprintf("Receipt: store %s, register %s, transaction %s (%s)", store, register, txn, day)
+}
+
+var _ providers.OrderReferenceProvider = (*Order)(nil)
