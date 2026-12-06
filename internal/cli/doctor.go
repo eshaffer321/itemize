@@ -611,6 +611,11 @@ func checkOnlineLLMHealth(
 		}
 	}
 	if healthErr != nil {
+		if srv.Reachable && len(srv.Models) > 0 {
+			return doctor.LLMStatus{
+				FixHint: fmt.Sprintf("check the OpenAI-compatible endpoint at %s", status.Endpoint),
+			}, healthErr
+		}
 		return doctor.LLMStatus{FixHint: localUnreachableFixHint(kind, status.Endpoint)}, healthErr
 	}
 	if srv.Reachable && len(srv.Models) > 0 && !localprobe.HasModel(kind, srv.Models, status.Model) {
@@ -651,9 +656,13 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 			continue
 		}
 		if len(srv.Models) > 0 {
+			displayModels := make([]string, len(srv.Models))
+			for i, m := range srv.Models {
+				displayModels[i] = sanitizeHintText(m)
+			}
 			hints = append(hints, fmt.Sprintf(
 				"detected local %s (%s) — run 'itemize init' or set OPENAI_BASE_URL=%s OPENAI_MODEL=%s",
-				srv.Name, strings.Join(srv.Models, ", "), srv.BaseURL, srv.Models[0],
+				srv.Name, strings.Join(displayModels, ", "), posixShellQuote(srv.BaseURL), posixShellQuote(srv.Models[0]),
 			))
 			continue
 		}
@@ -676,6 +685,42 @@ func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
 		}
 	}
 	return strings.Join(hints, "; ")
+}
+
+func sanitizeHintText(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+func isSafeUnquotedShellToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if isAlphaNum {
+			continue
+		}
+		switch c {
+		case '.', '_', '-', ':', '/', '@', '+':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func posixShellQuote(s string) string {
+	if isSafeUnquotedShellToken(s) {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func colorIfNonZero(st outputStyler, color string, count int, text string) string {

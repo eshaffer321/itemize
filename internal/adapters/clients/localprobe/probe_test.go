@@ -2,9 +2,11 @@ package localprobe
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,10 +16,24 @@ import (
 )
 
 func TestDiscover_ParsesOllamaAndLMStudioInDeterministicOrderConcurrently(t *testing.T) {
+	var bothStarted sync.WaitGroup
+	bothStarted.Add(2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	go func() {
+		bothStarted.Wait()
+		releaseOnce.Do(func() { close(release) })
+	}()
+
 	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Equal(t, "/api/tags", r.URL.Path)
-		time.Sleep(65 * time.Millisecond)
+		bothStarted.Done()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"models": [
@@ -34,7 +50,12 @@ func TestDiscover_ParsesOllamaAndLMStudioInDeterministicOrderConcurrently(t *tes
 	lmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Equal(t, "/v1/models", r.URL.Path)
-		time.Sleep(65 * time.Millisecond)
+		bothStarted.Done()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
 			"object": "list",
@@ -48,9 +69,8 @@ func TestDiscover_ParsesOllamaAndLMStudioInDeterministicOrderConcurrently(t *tes
 	}))
 	defer lmSrv.Close()
 
-	start := time.Now()
 	got := Discover(context.Background(), Options{
-		Timeout: 250 * time.Millisecond,
+		Timeout: 2 * time.Second,
 		Endpoints: []EndpointSpec{
 			{
 				Kind:     KindOllama,
@@ -66,10 +86,8 @@ func TestDiscover_ParsesOllamaAndLMStudioInDeterministicOrderConcurrently(t *tes
 			},
 		},
 	})
-	elapsed := time.Since(start)
 
 	require.Len(t, got, 2)
-	assert.Less(t, elapsed, 130*time.Millisecond, "probes should execute concurrently")
 
 	assert.Equal(t, KindOllama, got[0].Kind)
 	assert.Equal(t, "Ollama", got[0].Name)
@@ -195,22 +213,30 @@ func TestProbeEndpoint_InvalidResponsesAndErrors(t *testing.T) {
 	})
 
 	t.Run("timeout exceeding 150ms default", func(t *testing.T) {
-		slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			time.Sleep(300 * time.Millisecond)
-			_, _ = w.Write([]byte(`{"models":[]}`))
+		received := make(chan struct{})
+		slow := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			close(received)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
 		}))
 		defer slow.Close()
 
-		start := time.Now()
 		res := ProbeEndpoint(context.Background(), EndpointSpec{
 			Kind:     KindOllama,
 			ProbeURL: slow.URL + "/api/tags",
 		}, Options{})
-		elapsed := time.Since(start)
 
+		select {
+		case <-received:
+		default:
+			t.Fatal("expected slow probe server to receive request before timeout")
+		}
 		assert.False(t, res.Reachable)
-		assert.Error(t, res.Err)
-		assert.Less(t, elapsed, 260*time.Millisecond)
+		require.Error(t, res.Err)
+		assert.True(t, errors.Is(res.Err, context.DeadlineExceeded) || strings.Contains(res.Err.Error(), "Client.Timeout"),
+			"expected deadline exceeded or client timeout error, got: %v", res.Err)
 	})
 
 	t.Run("redirect refusal", func(t *testing.T) {
@@ -335,6 +361,16 @@ func TestHelpers_DetectKind_EndpointSpec_HasModel(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "http://localhost:1234/v1/models", lmSpec.ProbeURL)
 	assert.Equal(t, "http://localhost:1234/v1", lmSpec.BaseURL)
+
+	encodedLM, ok := EndpointSpecForBaseURL(KindLMStudio, "http://localhost:1234/tenant%2Fa/v1")
+	require.True(t, ok)
+	assert.Equal(t, "http://localhost:1234/tenant%2Fa/v1/models", encodedLM.ProbeURL)
+	assert.Equal(t, "http://localhost:1234/tenant%2Fa/v1", encodedLM.BaseURL)
+
+	encodedOllama, ok := EndpointSpecForBaseURL(KindOllama, "http://localhost:11434/tenant%2Fa/v1")
+	require.True(t, ok)
+	assert.Equal(t, "http://localhost:11434/tenant%2Fa/api/tags", encodedOllama.ProbeURL)
+	assert.Equal(t, "http://localhost:11434/tenant%2Fa/v1", encodedOllama.BaseURL)
 
 	_, ok = EndpointSpecForBaseURL(Kind("other"), "http://localhost:1234/v1")
 	assert.False(t, ok)

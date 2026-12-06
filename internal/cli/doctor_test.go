@@ -447,6 +447,61 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 		assert.Contains(t, check.Fix, "detected local LM Studio at "+lmSrv.URL+"/v1 (no models loaded)")
 	})
 
+	t.Run("unconfigured online doctor shell-quotes discovered model IDs with metacharacters", func(t *testing.T) {
+		isolateLLMAndCreds(t)
+
+		ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, `{"models":[{"name":"bad$(id)'model"}]}`)
+		}))
+		defer ollamaSrv.Close()
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{
+			Endpoints: []localprobe.EndpointSpec{
+				{
+					Kind:     localprobe.KindOllama,
+					Name:     "Ollama",
+					ProbeURL: ollamaSrv.URL + "/api/tags",
+					BaseURL:  ollamaSrv.URL + "/v1",
+				},
+			},
+		})
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Fix, `OPENAI_MODEL='bad$(id)'\''model'`)
+	})
+
+	t.Run("configured Ollama reaching tags with models but failing /v1/models avoids startup hint", func(t *testing.T) {
+		credPath := isolateLLMAndCreds(t)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				w.WriteHeader(http.StatusInternalServerError)
+			case "/api/tags":
+				_, _ = io.WriteString(w, `{"models":[{"name":"llama3.2:latest"}]}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "ollama",
+  "records": {
+    "ollama": {
+      "provider": "ollama",
+      "kind": "local",
+      "base_url": "`+srv.URL+`/v1",
+      "model": "llama3.2:latest"
+    }
+  }
+}`), 0o600))
+
+		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
+		assert.Equal(t, doctor.StatusFail, check.Status)
+		assert.Contains(t, check.Fix, "check the OpenAI-compatible endpoint at "+srv.URL+"/v1")
+		assert.NotContains(t, check.Fix, "ollama serve")
+	})
+
 	t.Run("configured Ollama with zero models pulled fails with actionable pull hint", func(t *testing.T) {
 		credPath := isolateLLMAndCreds(t)
 

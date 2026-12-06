@@ -209,24 +209,41 @@ func EndpointSpecForBaseURL(kind Kind, baseURL string) (EndpointSpec, bool) {
 	if err != nil {
 		return EndpointSpec{}, false
 	}
-	normalizedBase := url.URL{
-		Scheme: strings.ToLower(u.Scheme),
-		Host:   u.Host,
-		Path:   strings.TrimRight(u.Path, "/"),
+	trimmedEscaped := strings.TrimRight(u.EscapedPath(), "/")
+	unescapedBase, err := url.PathUnescape(trimmedEscaped)
+	if err != nil {
+		return EndpointSpec{}, false
 	}
-	probe := normalizedBase
+	normalizedBase := url.URL{
+		Scheme:  strings.ToLower(u.Scheme),
+		Host:    u.Host,
+		Path:    unescapedBase,
+		RawPath: trimmedEscaped,
+	}
+
+	var probeEscaped string
 	switch kind {
 	case KindOllama:
-		basePath := strings.TrimSuffix(normalizedBase.Path, "/v1")
-		probe.Path = basePath + "/api/tags"
+		basePath := strings.TrimSuffix(trimmedEscaped, "/v1")
+		probeEscaped = basePath + "/api/tags"
 	case KindLMStudio:
-		if strings.HasSuffix(normalizedBase.Path, "/models") {
-			probe.Path = normalizedBase.Path
+		if strings.HasSuffix(trimmedEscaped, "/models") {
+			probeEscaped = trimmedEscaped
 		} else {
-			probe.Path = normalizedBase.Path + "/models"
+			probeEscaped = trimmedEscaped + "/models"
 		}
 	default:
 		return EndpointSpec{}, false
+	}
+	unescapedProbe, err := url.PathUnescape(probeEscaped)
+	if err != nil {
+		return EndpointSpec{}, false
+	}
+	probe := url.URL{
+		Scheme:  normalizedBase.Scheme,
+		Host:    normalizedBase.Host,
+		Path:    unescapedProbe,
+		RawPath: probeEscaped,
 	}
 	return EndpointSpec{
 		Kind:     kind,

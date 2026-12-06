@@ -467,7 +467,17 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	rec := lookupStoreRecord(store, provider)
+	var rec *credentials.Record
+	if store != nil {
+		var getErr error
+		rec, getErr = store.Get(context.Background(), provider)
+		if getErr != nil {
+			if !errors.Is(getErr, credentials.ErrNotFound) {
+				return nil, nil, "", fmt.Errorf("read %s credential store: %w", provider, getErr)
+			}
+			rec = nil
+		}
+	}
 
 	baseURLRaw := defaultBaseURL
 	if rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
@@ -475,6 +485,10 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 	}
 	baseURL, _, urlErr := resolveOpenAIBaseURL(baseURLRaw, false)
 	if urlErr != nil {
+		if rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
+			reason := strings.TrimPrefix(urlErr.Error(), "invalid OPENAI_BASE_URL: ")
+			return nil, nil, "", fmt.Errorf("invalid saved %s base URL (Record.BaseURL): %s", provider, reason)
+		}
 		return nil, nil, "", urlErr
 	}
 

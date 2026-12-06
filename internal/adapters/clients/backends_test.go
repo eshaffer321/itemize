@@ -1010,8 +1010,10 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		clearLLMEnv(t)
 		store := newStore(t)
 
+		var requestCount atomic.Int32
 		var authHeader atomic.Value
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requestCount.Add(1)
 			authHeader.Store(r.Header.Get("Authorization"))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{"data":[{"id":"qwen2.5:7b"}]}`))
@@ -1056,7 +1058,9 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		t.Setenv("OPENAI_API_KEY", "sk-unrelated-secret")
 		resExplicit, err := ResolveBackendWithStore(cfgYAML, store, discardLogger())
 		require.NoError(t, err)
+		beforeCount := requestCount.Load()
 		require.NoError(t, resExplicit.Backend.HealthCheck(t.Context()))
+		assert.Equal(t, beforeCount+1, requestCount.Load())
 		assert.Equal(t, "", authHeader.Load())
 	})
 
@@ -1087,20 +1091,37 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		assert.Equal(t, CredentialSourceEnv, resEnv.Source)
 	})
 
-	t.Run("stored local record with invalid BaseURL surfaces validation error", func(t *testing.T) {
+	t.Run("stored local record with invalid BaseURL surfaces saved endpoint error without raw URL", func(t *testing.T) {
 		clearLLMEnv(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
-			BaseURL:  "localhost:11434/v1",
+			BaseURL:  "localhost:11434/v1?secret=tok",
 			Model:    "llama3.2:latest",
 		}))
 		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOllama))
 
 		_, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid OPENAI_BASE_URL")
+		assert.Contains(t, err.Error(), "invalid saved ollama base URL (Record.BaseURL)")
+		assert.NotContains(t, err.Error(), "OPENAI_BASE_URL")
+		assert.NotContains(t, err.Error(), "secret=tok")
+	})
+
+	t.Run("explicit local provider surfaces credential store read errors even when OPENAI_MODEL is set", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("CATEGORIZER_PROVIDER", "ollama")
+		t.Setenv("OPENAI_MODEL", "llama3.2:latest")
+
+		brokenCreds := filepath.Join(t.TempDir(), "broken.json")
+		require.NoError(t, os.WriteFile(brokenCreds, []byte("{not-json"), 0o600))
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", brokenCreds)
+
+		_, err := ResolveBackendWithStore(&config.Config{}, credentials.DefaultStore(discardLogger()), discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read ollama credential store")
 	})
 
 	t.Run("Build without store and effectiveCredentialSource for local providers", func(t *testing.T) {
