@@ -183,7 +183,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, backend)
 		assert.Contains(t, err.Error(), "unknown categorizer provider")
-		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openai-decisions, claude-cli")
+		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openai-decisions, claude-cli, ollama, lmstudio")
 		assert.Contains(t, fixHint, "CATEGORIZER_PROVIDER")
 	})
 }
@@ -947,5 +947,177 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 		_, _, err := spec.Build(&config.Config{}, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "itemize auth login chatgpt")
+	})
+}
+
+func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
+	newStore := func(t *testing.T) credentials.Store {
+		t.Helper()
+		return credentials.NewStore(credentials.StoreOptions{
+			Keyring:  credentials.NewMemoryKeyring(),
+			FilePath: filepath.Join(t.TempDir(), "creds.json"),
+			GOOS:     "darwin",
+		})
+	}
+
+	t.Run("explicit ollama and lmstudio with OPENAI_MODEL use default endpoints and omit OPENAI_API_KEY", func(t *testing.T) {
+		for _, tc := range []struct {
+			provider    string
+			expectedURL string
+		}{
+			{provider: "ollama", expectedURL: "http://localhost:11434/v1"},
+			{provider: "lmstudio", expectedURL: "http://localhost:1234/v1"},
+		} {
+			t.Run(tc.provider, func(t *testing.T) {
+				clearLLMEnv(t)
+				t.Setenv("OPENAI_API_KEY", "sk-unrelated-cloud-key")
+				t.Setenv("OPENAI_MODEL", "llama3.2:latest")
+				t.Setenv("CATEGORIZER_PROVIDER", tc.provider)
+
+				res, err := ResolveBackendWithStore(&config.Config{}, newStore(t), discardLogger())
+				require.NoError(t, err)
+				assert.Equal(t, tc.provider, res.Backend.Info().Provider)
+				assert.Equal(t, "llama3.2:latest", res.Backend.Info().Model)
+				assert.Equal(t, tc.expectedURL, res.Backend.Endpoint())
+				assert.Equal(t, CredentialSourceEnv, res.Source)
+
+				detail, err := res.Backend.CheckOffline()
+				require.NoError(t, err)
+				assert.Equal(t, "custom endpoint configured (offline)", detail)
+			})
+		}
+	})
+
+	t.Run("explicit ollama or lmstudio without model or store returns actionable error without network", func(t *testing.T) {
+		for _, provider := range []string{"ollama", "lmstudio"} {
+			t.Run(provider, func(t *testing.T) {
+				clearLLMEnv(t)
+				t.Setenv("CATEGORIZER_PROVIDER", provider)
+
+				// Synthesize LoadFromEnv()-style config with default gpt-6-luna and FromConfigFile=false.
+				cfg := config.LoadFromEnv()
+				res, err := ResolveBackendWithStore(cfg, newStore(t), discardLogger())
+				require.Error(t, err)
+				assert.Nil(t, res.Backend)
+				assert.Contains(t, err.Error(), "requires a local model name")
+				assert.Contains(t, err.Error(), "run 'itemize init' or set OPENAI_MODEL=<local-model>")
+				assert.Contains(t, res.FixHint, "run 'itemize init' or set OPENAI_MODEL=<local-model>")
+			})
+		}
+	})
+
+	t.Run("stored KindLocal record activates via SetActive and follows OPENAI_MODEL > config.yaml > Record.Model", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+
+		var authHeader atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			authHeader.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen2.5:7b"}]}`))
+		}))
+		defer srv.Close()
+
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  srv.URL + "/v1",
+			Model:    "qwen2.5:7b",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOllama))
+
+		// 1. LoadFromEnv default model is ignored in favor of Record.Model.
+		resStore, err := ResolveBackendWithStore(config.LoadFromEnv(), store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, resStore.Source)
+		assert.Equal(t, "ollama", resStore.Backend.Info().Provider)
+		assert.Equal(t, "qwen2.5:7b", resStore.Backend.Info().Model)
+		assert.Equal(t, srv.URL+"/v1", resStore.Backend.Endpoint())
+		require.NoError(t, resStore.Backend.HealthCheck(t.Context()))
+		assert.Equal(t, "", authHeader.Load())
+
+		// 2. config.yaml model overrides Record.Model.
+		cfgYAML := &config.Config{
+			FromConfigFile: true,
+			OpenAI:         config.OpenAIConfig{Model: "llama3.2:latest"},
+		}
+		resYAML, err := ResolveBackendWithStore(cfgYAML, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "llama3.2:latest", resYAML.Backend.Info().Model)
+
+		// 3. OPENAI_MODEL overrides config.yaml and Record.Model.
+		t.Setenv("OPENAI_MODEL", "mistral:latest")
+		resEnv, err := ResolveBackendWithStore(cfgYAML, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "mistral:latest", resEnv.Backend.Info().Model)
+
+		// 4. Explicit CATEGORIZER_PROVIDER=ollama with unrelated OPENAI_API_KEY still omits Authorization header.
+		t.Setenv("CATEGORIZER_PROVIDER", "ollama")
+		t.Setenv("OPENAI_API_KEY", "sk-unrelated-secret")
+		resExplicit, err := ResolveBackendWithStore(cfgYAML, store, discardLogger())
+		require.NoError(t, err)
+		require.NoError(t, resExplicit.Backend.HealthCheck(t.Context()))
+		assert.Equal(t, "", authHeader.Load())
+	})
+
+	t.Run("stored local record never overrides explicit env or config API keys", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderLMStudio,
+			Kind:     credentials.KindLocal,
+			BaseURL:  "http://localhost:1234/v1",
+			Model:    "meta-llama-3.1-8b-instruct",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderLMStudio))
+
+		// Config API key wins over auth store.
+		resCfg, err := ResolveBackendWithStore(&config.Config{
+			Anthropic: config.AnthropicConfig{APIKey: "sk-ant-yaml"},
+		}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "anthropic", resCfg.Backend.Info().Provider)
+		assert.Equal(t, CredentialSourceConfig, resCfg.Source)
+
+		// Env API key wins over auth store.
+		t.Setenv("OPENAI_API_KEY", "sk-env-key")
+		resEnv, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "openai", resEnv.Backend.Info().Provider)
+		assert.Equal(t, CredentialSourceEnv, resEnv.Source)
+	})
+
+	t.Run("stored local record with invalid BaseURL surfaces validation error", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  "localhost:11434/v1",
+			Model:    "llama3.2:latest",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOllama))
+
+		_, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid OPENAI_BASE_URL")
+	})
+
+	t.Run("Build without store and effectiveCredentialSource for local providers", func(t *testing.T) {
+		clearLLMEnv(t)
+		assert.Equal(t, CredentialSourceConfig, effectiveCredentialSource(providerLMStudio, &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "lmstudio"},
+			OpenAI:      config.OpenAIConfig{Model: "local-model"},
+		}, nil))
+
+		spec, ok := findBackendSpec(backendSpecs, providerOllama)
+		require.True(t, ok)
+		assert.False(t, spec.IsConfigured(&config.Config{}))
+		t.Setenv("OPENAI_MODEL", "llama3.2:latest")
+		b, _, err := spec.Build(&config.Config{}, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "ollama", b.Info().Provider)
+		assert.Equal(t, "http://localhost:11434/v1", b.Endpoint())
+		assert.Equal(t, CredentialSourceEnv, effectiveCredentialSource(providerOllama, &config.Config{}, nil))
 	})
 }

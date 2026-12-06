@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 
 	targetgo "github.com/daslicious/target-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -106,6 +108,10 @@ func RunDoctorCommand(
 
 // DefaultDoctorDeps constructs production Deps wired to SQLite, Monarch, LLM, and providers.
 func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
+	return doctorDepsWithLocalProbe(baseLogger, localprobe.Options{})
+}
+
+func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Options) doctor.Deps {
 	return doctor.Deps{
 		CheckStorage: func(_ context.Context, cfg *config.Config) (doctor.StorageStatus, error) {
 			store, err := storage.NewStorage(cfg.Storage.DatabasePath)
@@ -178,7 +184,14 @@ func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
 			store := credentials.DefaultStore(baseLogger)
 			res, err := clients.ResolveBackendWithStore(cfg, store, baseLogger)
 			if err != nil {
-				return doctor.LLMStatus{FixHint: res.FixHint}, err
+				fixHint := res.FixHint
+				if !offline && errors.Is(err, clients.ErrNoLLMConfigured) {
+					servers := localprobe.Discover(ctx, probeOpts)
+					if hint := formatDiscoveredLocalServersHint(servers); hint != "" {
+						fixHint = hint
+					}
+				}
+				return doctor.LLMStatus{FixHint: fixHint}, err
 			}
 			info := res.Backend.Info()
 			status := doctor.LLMStatus{
@@ -207,10 +220,7 @@ func DefaultDoctorDeps(baseLogger *slog.Logger) doctor.Deps {
 				status.OfflineDetail = detail
 				return status, nil
 			}
-			if err := res.Backend.HealthCheck(ctx); err != nil {
-				return doctor.LLMStatus{FixHint: res.FixHint}, err
-			}
-			return status, nil
+			return checkOnlineLLMHealth(ctx, res, status, probeOpts)
 		},
 		Discover: DiscoverTargets,
 		CheckProvider: func(ctx context.Context, cfg *config.Config, target targets.Target, offline bool) doctor.ProviderOutcome {
@@ -562,6 +572,110 @@ func doctorStatusIconAndColor(st outputStyler, status doctor.Status) (string, st
 	default:
 		return st.wrap(ansiDim, "-"), ansiDim
 	}
+}
+
+func checkOnlineLLMHealth(
+	ctx context.Context,
+	res clients.BackendResolution,
+	status doctor.LLMStatus,
+	probeOpts localprobe.Options,
+) (doctor.LLMStatus, error) {
+	kind, isLocal := detectLocalBackendKind(status.Provider, status.Endpoint)
+	if !isLocal {
+		if err := res.Backend.HealthCheck(ctx); err != nil {
+			return doctor.LLMStatus{FixHint: res.FixHint}, err
+		}
+		return status, nil
+	}
+
+	healthErr := res.Backend.HealthCheck(ctx)
+	spec, ok := localprobe.EndpointSpecForBaseURL(kind, status.Endpoint)
+	if !ok {
+		if healthErr != nil {
+			return doctor.LLMStatus{FixHint: res.FixHint}, healthErr
+		}
+		return status, nil
+	}
+
+	srv := localprobe.ProbeEndpoint(ctx, spec, probeOpts)
+	if srv.Reachable && len(srv.Models) == 0 {
+		switch kind {
+		case localprobe.KindOllama:
+			return doctor.LLMStatus{
+				FixHint: "run 'ollama pull <model>' (e.g., ollama pull llama3.2)",
+			}, fmt.Errorf("local Ollama running at %s but no models pulled", status.Endpoint)
+		case localprobe.KindLMStudio:
+			return doctor.LLMStatus{
+				FixHint: "load a model and start the Local Server in LM Studio",
+			}, fmt.Errorf("local LM Studio running at %s but no models loaded", status.Endpoint)
+		}
+	}
+	if healthErr != nil {
+		return doctor.LLMStatus{FixHint: localUnreachableFixHint(kind, status.Endpoint)}, healthErr
+	}
+	if srv.Reachable && len(srv.Models) > 0 && !localprobe.HasModel(kind, srv.Models, status.Model) {
+		status.Warnings = append(status.Warnings, fmt.Sprintf(
+			"configured model %q not found on %s (available: %s)",
+			status.Model, srv.Name, strings.Join(srv.Models, ", "),
+		))
+	}
+	return status, nil
+}
+
+func detectLocalBackendKind(provider, endpoint string) (localprobe.Kind, bool) {
+	switch provider {
+	case credentials.ProviderOllama:
+		return localprobe.KindOllama, true
+	case credentials.ProviderLMStudio:
+		return localprobe.KindLMStudio, true
+	default:
+		return localprobe.DetectKindFromBaseURL(endpoint)
+	}
+}
+
+func localUnreachableFixHint(kind localprobe.Kind, endpoint string) string {
+	switch kind {
+	case localprobe.KindOllama:
+		return fmt.Sprintf("start Ollama (e.g. 'ollama serve') or verify %s is reachable", endpoint)
+	case localprobe.KindLMStudio:
+		return fmt.Sprintf("start the Local Server in LM Studio or verify %s is reachable", endpoint)
+	default:
+		return fmt.Sprintf("verify %s is reachable", endpoint)
+	}
+}
+
+func formatDiscoveredLocalServersHint(servers []localprobe.Server) string {
+	var hints []string
+	for _, srv := range servers {
+		if !srv.Reachable {
+			continue
+		}
+		if len(srv.Models) > 0 {
+			hints = append(hints, fmt.Sprintf(
+				"detected local %s (%s) — run 'itemize init' or set OPENAI_BASE_URL=%s OPENAI_MODEL=%s",
+				srv.Name, strings.Join(srv.Models, ", "), srv.BaseURL, srv.Models[0],
+			))
+			continue
+		}
+		switch srv.Kind {
+		case localprobe.KindOllama:
+			hints = append(hints, fmt.Sprintf(
+				"detected local Ollama at %s (no models pulled) — run 'ollama pull llama3.2' then 'itemize init'",
+				srv.BaseURL,
+			))
+		case localprobe.KindLMStudio:
+			hints = append(hints, fmt.Sprintf(
+				"detected local LM Studio at %s (no models loaded) — load a model in LM Studio then run 'itemize init'",
+				srv.BaseURL,
+			))
+		default:
+			hints = append(hints, fmt.Sprintf(
+				"detected local %s at %s (no models available) — run 'itemize init'",
+				srv.Name, srv.BaseURL,
+			))
+		}
+	}
+	return strings.Join(hints, "; ")
 }
 
 func colorIfNonZero(st outputStyler, color string, count int, text string) string {

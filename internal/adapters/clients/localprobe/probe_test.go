@@ -1,0 +1,363 @@
+package localprobe
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDiscover_ParsesOllamaAndLMStudioInDeterministicOrderConcurrently(t *testing.T) {
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/api/tags", r.URL.Path)
+		time.Sleep(65 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"models": [
+				{"name": "llama3.2:latest", "model": "llama3.2:latest"},
+				{"name": "", "model": "qwen2.5:7b"},
+				{"name": "llama3.2:latest", "model": "llama3.2:latest"},
+				{"name": "  ", "model": "  "},
+				{"name": "mistral:latest"}
+			]
+		}`))
+	}))
+	defer ollamaSrv.Close()
+
+	lmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/v1/models", r.URL.Path)
+		time.Sleep(65 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object": "list",
+			"data": [
+				{"id": "meta-llama-3.1-8b-instruct", "object": "model", "owned_by": "local"},
+				{"id": "  "},
+				{"id": "meta-llama-3.1-8b-instruct", "object": "model", "owned_by": "local"},
+				{"id": "qwen2.5-coder-7b"}
+			]
+		}`))
+	}))
+	defer lmSrv.Close()
+
+	start := time.Now()
+	got := Discover(context.Background(), Options{
+		Timeout: 250 * time.Millisecond,
+		Endpoints: []EndpointSpec{
+			{
+				Kind:     KindOllama,
+				Name:     "Ollama",
+				ProbeURL: ollamaSrv.URL + "/api/tags",
+				BaseURL:  ollamaSrv.URL + "/v1",
+			},
+			{
+				Kind:     KindLMStudio,
+				Name:     "LM Studio",
+				ProbeURL: lmSrv.URL + "/v1/models",
+				BaseURL:  lmSrv.URL + "/v1",
+			},
+		},
+	})
+	elapsed := time.Since(start)
+
+	require.Len(t, got, 2)
+	assert.Less(t, elapsed, 130*time.Millisecond, "probes should execute concurrently")
+
+	assert.Equal(t, KindOllama, got[0].Kind)
+	assert.Equal(t, "Ollama", got[0].Name)
+	assert.True(t, got[0].Reachable)
+	assert.NoError(t, got[0].Err)
+	assert.Equal(t, []string{"llama3.2:latest", "qwen2.5:7b", "mistral:latest"}, got[0].Models)
+
+	assert.Equal(t, KindLMStudio, got[1].Kind)
+	assert.Equal(t, "LM Studio", got[1].Name)
+	assert.True(t, got[1].Reachable)
+	assert.NoError(t, got[1].Err)
+	assert.Equal(t, []string{"meta-llama-3.1-8b-instruct", "qwen2.5-coder-7b"}, got[1].Models)
+}
+
+func TestProbeEndpoint_EmptyModelLists(t *testing.T) {
+	tests := []struct {
+		name string
+		kind Kind
+		body string
+	}{
+		{name: "ollama empty array", kind: KindOllama, body: `{"models":[]}`},
+		{name: "ollama null", kind: KindOllama, body: `{"models":null}`},
+		{name: "lmstudio empty array", kind: KindLMStudio, body: `{"object":"list","data":[]}`},
+		{name: "lmstudio null", kind: KindLMStudio, body: `{"object":"list","data":null}`},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+
+			res := ProbeEndpoint(context.Background(), EndpointSpec{
+				Kind:     tc.kind,
+				ProbeURL: srv.URL,
+				BaseURL:  srv.URL + "/v1",
+			}, Options{})
+
+			assert.True(t, res.Reachable)
+			assert.NoError(t, res.Err)
+			assert.Empty(t, res.Models)
+		})
+	}
+}
+
+func TestProbeEndpoint_InvalidResponsesAndErrors(t *testing.T) {
+	t.Run("missing expected JSON key marks unreachable", func(t *testing.T) {
+		ollamaOther := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		defer ollamaOther.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: ollamaOther.URL,
+		}, Options{})
+		assert.False(t, res.Reachable)
+		assert.ErrorContains(t, res.Err, "missing models field")
+
+		lmOther := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"status":"ok"}`))
+		}))
+		defer lmOther.Close()
+
+		resLM := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindLMStudio,
+			ProbeURL: lmOther.URL,
+		}, Options{})
+		assert.False(t, resLM.Reachable)
+		assert.ErrorContains(t, resLM.Err, "missing data field")
+	})
+
+	t.Run("invalid JSON and wrong field types", func(t *testing.T) {
+		badJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`not-json`))
+		}))
+		defer badJSON.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{Kind: KindOllama, ProbeURL: badJSON.URL}, Options{})
+		assert.False(t, res.Reachable)
+		assert.ErrorContains(t, res.Err, "invalid JSON")
+
+		badOllamaModels := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"models":"nope"}`))
+		}))
+		defer badOllamaModels.Close()
+		resBadOllama := ProbeEndpoint(context.Background(), EndpointSpec{Kind: KindOllama, ProbeURL: badOllamaModels.URL}, Options{})
+		assert.False(t, resBadOllama.Reachable)
+		assert.ErrorContains(t, resBadOllama.Err, "invalid Ollama models field")
+
+		badLMData := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"data":"nope"}`))
+		}))
+		defer badLMData.Close()
+		resBadLM := ProbeEndpoint(context.Background(), EndpointSpec{Kind: KindLMStudio, ProbeURL: badLMData.URL}, Options{})
+		assert.False(t, resBadLM.Reachable)
+		assert.ErrorContains(t, resBadLM.Err, "invalid LM Studio data field")
+	})
+
+	t.Run("non-200 status", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{Kind: KindOllama, ProbeURL: srv.URL}, Options{})
+		assert.False(t, res.Reachable)
+		assert.ErrorContains(t, res.Err, "unexpected HTTP status 503")
+	})
+
+	t.Run("connection refused", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedURL := srv.URL
+		srv.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: closedURL + "/api/tags",
+		}, Options{})
+		assert.False(t, res.Reachable)
+		assert.Error(t, res.Err)
+	})
+
+	t.Run("timeout exceeding 150ms default", func(t *testing.T) {
+		slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			time.Sleep(300 * time.Millisecond)
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		}))
+		defer slow.Close()
+
+		start := time.Now()
+		res := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: slow.URL + "/api/tags",
+		}, Options{})
+		elapsed := time.Since(start)
+
+		assert.False(t, res.Reachable)
+		assert.Error(t, res.Err)
+		assert.Less(t, elapsed, 260*time.Millisecond)
+	})
+
+	t.Run("redirect refusal", func(t *testing.T) {
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			_, _ = w.Write([]byte(`{"models":[{"name":"llama3.2:latest"}]}`))
+		}))
+		defer target.Close()
+
+		redirLoopback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/api/tags", http.StatusFound)
+		}))
+		defer redirLoopback.Close()
+
+		resLoop := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: redirLoopback.URL,
+		}, Options{})
+		assert.False(t, resLoop.Reachable)
+		assert.ErrorContains(t, resLoop.Err, "redirects are not allowed")
+		assert.Zero(t, targetHits.Load())
+
+		redirExternal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "https://example.com/api/tags", http.StatusFound)
+		}))
+		defer redirExternal.Close()
+
+		resExt := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: redirExternal.URL,
+		}, Options{})
+		assert.False(t, resExt.Reachable)
+		assert.ErrorContains(t, resExt.Err, "redirects are not allowed")
+	})
+
+	t.Run("response body over 1 MiB limit", func(t *testing.T) {
+		huge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"models":[{"name":"` + strings.Repeat("a", maxProbeBodyBytes+128) + `"}]}`))
+		}))
+		defer huge.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     KindOllama,
+			ProbeURL: huge.URL,
+		}, Options{Timeout: time.Second})
+		assert.False(t, res.Reachable)
+		assert.ErrorContains(t, res.Err, "1 MiB")
+	})
+
+	t.Run("unsupported kind", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		}))
+		defer srv.Close()
+
+		res := ProbeEndpoint(context.Background(), EndpointSpec{
+			Kind:     Kind("unknown"),
+			ProbeURL: srv.URL,
+		}, Options{})
+		assert.False(t, res.Reachable)
+		assert.ErrorContains(t, res.Err, "unsupported local server kind")
+	})
+}
+
+func TestProbeEndpoint_NonLoopbackRejectedBeforeDial(t *testing.T) {
+	tests := []struct {
+		name     string
+		probeURL string
+		baseURL  string
+	}{
+		{name: "remote domain", probeURL: "http://example.com:11434/api/tags"},
+		{name: "private LAN IP", probeURL: "http://192.168.1.50:11434/api/tags"},
+		{name: "bad scheme", probeURL: "ftp://localhost:11434/api/tags"},
+		{name: "userinfo in probe URL", probeURL: "http://user:pass@localhost:11434/api/tags"},
+		{name: "empty probe URL", probeURL: ""},
+		{name: "non-loopback baseURL", probeURL: "http://localhost:11434/api/tags", baseURL: "http://10.0.0.5:11434/v1"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var dialed atomic.Bool
+			client := &http.Client{
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					dialed.Store(true)
+					return nil, nil
+				}),
+			}
+			res := ProbeEndpoint(context.Background(), EndpointSpec{
+				Kind:     KindOllama,
+				ProbeURL: tc.probeURL,
+				BaseURL:  tc.baseURL,
+			}, Options{HTTPClient: client})
+			assert.False(t, res.Reachable)
+			assert.Error(t, res.Err)
+			assert.False(t, dialed.Load(), "must reject non-loopback target before dialing")
+		})
+	}
+}
+
+func TestHelpers_DetectKind_EndpointSpec_HasModel(t *testing.T) {
+	kind, ok := DetectKindFromBaseURL("http://localhost:11434/v1")
+	assert.True(t, ok)
+	assert.Equal(t, KindOllama, kind)
+
+	kind, ok = DetectKindFromBaseURL("http://127.0.0.1:1234/v1")
+	assert.True(t, ok)
+	assert.Equal(t, KindLMStudio, kind)
+
+	_, ok = DetectKindFromBaseURL("http://192.168.1.10:11434/v1")
+	assert.False(t, ok)
+
+	_, ok = DetectKindFromBaseURL("http://localhost:8080/v1")
+	assert.False(t, ok)
+
+	ollamaSpec, ok := EndpointSpecForBaseURL(KindOllama, "http://127.0.0.1:54321/v1/")
+	require.True(t, ok)
+	assert.Equal(t, "http://127.0.0.1:54321/api/tags", ollamaSpec.ProbeURL)
+	assert.Equal(t, "http://127.0.0.1:54321/v1", ollamaSpec.BaseURL)
+
+	lmSpec, ok := EndpointSpecForBaseURL(KindLMStudio, "http://localhost:1234/v1")
+	require.True(t, ok)
+	assert.Equal(t, "http://localhost:1234/v1/models", lmSpec.ProbeURL)
+	assert.Equal(t, "http://localhost:1234/v1", lmSpec.BaseURL)
+
+	_, ok = EndpointSpecForBaseURL(Kind("other"), "http://localhost:1234/v1")
+	assert.False(t, ok)
+
+	assert.True(t, HasModel(KindOllama, []string{"llama3.2:latest", "qwen2.5:7b"}, "llama3.2"))
+	assert.True(t, HasModel(KindOllama, []string{"llama3.2:latest"}, "llama3.2:latest"))
+	assert.False(t, HasModel(KindOllama, []string{"llama3.2:latest"}, "llama3.2:1b"))
+	assert.False(t, HasModel(KindLMStudio, []string{"llama3.2:latest"}, "llama3.2"))
+	assert.True(t, HasModel(KindLMStudio, []string{"meta-llama-3.1-8b-instruct"}, "meta-llama-3.1-8b-instruct"))
+	assert.False(t, HasModel(KindOllama, []string{"llama3.2:latest"}, "  "))
+
+	defaults := DefaultEndpoints()
+	require.Len(t, defaults, 2)
+	assert.Equal(t, KindOllama, defaults[0].Kind)
+	assert.Equal(t, DefaultOllamaProbeURL, defaults[0].ProbeURL)
+	assert.Equal(t, DefaultOllamaBaseURL, defaults[0].BaseURL)
+	assert.Equal(t, KindLMStudio, defaults[1].Kind)
+	assert.Equal(t, DefaultLMStudioProbeURL, defaults[1].ProbeURL)
+	assert.Equal(t, DefaultLMStudioBaseURL, defaults[1].BaseURL)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}

@@ -11,6 +11,7 @@ import (
 
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
 	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -152,6 +153,46 @@ var backendSpecs = []BackendSpec{
 		},
 		FixHint: func(*config.Config) string {
 			return `install Claude Code CLI and run 'claude auth login' (or set CLAUDE_CLI_BINARY)`
+		},
+	},
+	{
+		Name:       providerOllama,
+		AutoDetect: false,
+		IsConfigured: func(*config.Config) bool {
+			return false
+		},
+		IsConfiguredWithStore: func(_ *config.Config, store credentials.Store) bool {
+			return isLocalStoreRecordConfigured(lookupStoreRecord(store, credentials.ProviderOllama))
+		},
+		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
+			b, warnings, _, err := buildLocalBackendWithSource(providerOllama, localprobe.DefaultOllamaBaseURL, cfg, nil, logger)
+			return b, warnings, err
+		},
+		BuildWithStore: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+			return buildLocalBackendWithSource(providerOllama, localprobe.DefaultOllamaBaseURL, cfg, store, logger)
+		},
+		FixHint: func(*config.Config) string {
+			return localBackendFixHint
+		},
+	},
+	{
+		Name:       providerLMStudio,
+		AutoDetect: false,
+		IsConfigured: func(*config.Config) bool {
+			return false
+		},
+		IsConfiguredWithStore: func(_ *config.Config, store credentials.Store) bool {
+			return isLocalStoreRecordConfigured(lookupStoreRecord(store, credentials.ProviderLMStudio))
+		},
+		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
+			b, warnings, _, err := buildLocalBackendWithSource(providerLMStudio, localprobe.DefaultLMStudioBaseURL, cfg, nil, logger)
+			return b, warnings, err
+		},
+		BuildWithStore: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+			return buildLocalBackendWithSource(providerLMStudio, localprobe.DefaultLMStudioBaseURL, cfg, store, logger)
+		},
+		FixHint: func(*config.Config) string {
+			return localBackendFixHint
 		},
 	},
 }
@@ -405,6 +446,63 @@ func buildChatGPTBackendWithSource(cfg *config.Config, store credentials.Store, 
 		Logger: logger,
 	})
 	return newChatDiagnosticBackend(providerChatGPT, model, raw, logger, true), nil, CredentialSourceAuthStore, nil
+}
+
+const localBackendFixHint = "run 'itemize init' or set OPENAI_MODEL=<local-model>"
+
+func isLocalStoreRecordConfigured(rec *credentials.Record) bool {
+	if rec == nil {
+		return false
+	}
+	return rec.Kind == credentials.KindLocal ||
+		strings.TrimSpace(rec.Model) != "" ||
+		strings.TrimSpace(rec.BaseURL) != ""
+}
+
+// buildLocalBackendWithSource constructs a keyless OpenAI-compatible client for
+// Ollama or LM Studio without probing the network. Passing "" as the API key
+// ensures an unrelated OPENAI_API_KEY in the shell is never forwarded to local
+// endpoints (unlike custom OPENAI_BASE_URL under providerOpenAI).
+func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	rec := lookupStoreRecord(store, provider)
+
+	baseURLRaw := defaultBaseURL
+	if rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
+		baseURLRaw = strings.TrimSpace(rec.BaseURL)
+	}
+	baseURL, _, urlErr := resolveOpenAIBaseURL(baseURLRaw, false)
+	if urlErr != nil {
+		return nil, nil, "", urlErr
+	}
+
+	storeModel := ""
+	if rec != nil {
+		storeModel = rec.Model
+	}
+	model := resolveLocalModelPrecedence(cfg, storeModel)
+	if model == "" {
+		return nil, nil, "", fmt.Errorf("CATEGORIZER_PROVIDER=%s requires a local model name — %s", provider, localBackendFixHint)
+	}
+
+	source := effectiveCredentialSource(provider, cfg, store)
+	raw := openaiclient.NewClientWithBaseURL("", baseURL)
+	return newChatDiagnosticBackend(provider, model, raw, logger, false), nil, source, nil
+}
+
+func resolveLocalModelPrecedence(cfg *config.Config, storeModel string) string {
+	if envVal := strings.TrimSpace(os.Getenv("OPENAI_MODEL")); envVal != "" {
+		return envVal
+	}
+	if cfg != nil {
+		trimmedCfg := strings.TrimSpace(cfg.OpenAI.Model)
+		if trimmedCfg != "" && (cfg.FromConfigFile || trimmedCfg != categorizer.DefaultModel) {
+			return trimmedCfg
+		}
+	}
+	return strings.TrimSpace(storeModel)
 }
 
 func unwrapStore(store credentials.Store) credentials.Store {
@@ -701,6 +799,14 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 		return CredentialSourceAuthStore
 	case providerClaudeCLI:
 		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL"); src == CredentialSourceEnv {
+			return CredentialSourceEnv
+		}
+		return CredentialSourceConfig
+	case providerOllama, providerLMStudio:
+		if isLocalStoreRecordConfigured(lookupStoreRecord(store, provider)) {
+			return CredentialSourceAuthStore
+		}
+		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "OPENAI_MODEL"); src == CredentialSourceEnv {
 			return CredentialSourceEnv
 		}
 		return CredentialSourceConfig
