@@ -222,6 +222,9 @@ func parseResponsesSSE(r io.Reader) (string, error) {
 			if err := flushFrame(); err != nil {
 				return "", err
 			}
+			if completed {
+				break
+			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
@@ -233,11 +236,13 @@ func parseResponsesSSE(r io.Reader) (string, error) {
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		return "", fmt.Errorf("read responses SSE stream: %w", err)
-	}
-	if err := flushFrame(); err != nil {
-		return "", err
+	if !completed {
+		if err := scanner.Err(); err != nil {
+			return "", fmt.Errorf("read responses SSE stream: %w", err)
+		}
+		if err := flushFrame(); err != nil {
+			return "", err
+		}
 	}
 	if !completed {
 		return "", fmt.Errorf("responses stream ended before response.completed: %w", io.ErrUnexpectedEOF)

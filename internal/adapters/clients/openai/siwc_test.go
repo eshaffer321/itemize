@@ -169,7 +169,8 @@ func TestSIWCAuthProvider_DeclinedConsentAndMissingScope(t *testing.T) {
 		_, err = flow.Wait(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "access_denied")
-		assert.Contains(t, err.Error(), "openrouter")
+		assert.Contains(t, err.Error(), "OPENAI_API_KEY")
+		assert.Contains(t, err.Error(), "CATEGORIZER_PROVIDER=openai")
 	})
 
 	t.Run("identity-only grant without chatgpt.tokens.use.direct is rejected", func(t *testing.T) {
@@ -428,7 +429,8 @@ func TestSIWCClient_ErrorHandlingAndCheckOffline(t *testing.T) {
 		var apiErr *llmerr.APIError
 		require.True(t, errors.As(err, &apiErr))
 		assert.False(t, apiErr.IsRetryable())
-		assert.Contains(t, err.Error(), "openrouter")
+		assert.Contains(t, err.Error(), "OPENAI_API_KEY")
+		assert.Contains(t, err.Error(), "CATEGORIZER_PROVIDER=openai")
 	})
 
 	t.Run("403 eligibility error surfaces fallback guidance", func(t *testing.T) {
@@ -726,13 +728,13 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 
 	t.Run("validAccessToken, postSIWCTokenRequest 500, and 429 detail enrichSIWCAPIError", func(t *testing.T) {
 		// Nil store
-		_, _, err := NewSIWCClient(SIWCOptions{}).validAccessToken(context.Background(), false)
+		_, _, err := NewSIWCClient(SIWCOptions{}).validAccessToken(context.Background(), false, "")
 		require.Error(t, err)
 
 		// Missing credentials
 		store := newTestCredStore(t)
 		c := NewSIWCClient(SIWCOptions{Store: store, Now: func() time.Time { return now }})
-		_, _, err = c.validAccessToken(context.Background(), false)
+		_, _, err = c.validAccessToken(context.Background(), false, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not found")
 
@@ -742,7 +744,7 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 			Kind:        credentials.KindOAuthPKCE,
 			AccessToken: "tok",
 		}))
-		_, _, err = c.validAccessToken(context.Background(), false)
+		_, _, err = c.validAccessToken(context.Background(), false, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "chatgpt.tokens.use.direct")
 
@@ -754,7 +756,7 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 			Scopes:      []string{"chatgpt.tokens.use.direct"},
 			ExpiresAt:   now.Add(-5 * time.Minute),
 		}))
-		_, _, err = c.validAccessToken(context.Background(), false)
+		_, _, err = c.validAccessToken(context.Background(), false, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "cannot be refreshed")
 
@@ -778,7 +780,7 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 			Store:       store,
 			Now:         func() time.Time { return now },
 		})
-		_, _, err = c500.validAccessToken(context.Background(), false)
+		_, _, err = c500.validAccessToken(context.Background(), false, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "upstream auth down")
 
@@ -788,5 +790,193 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		require.True(t, errors.As(enriched, &apiErr))
 		assert.Equal(t, "subscription_sharing_usage_limit_exceeded", apiErr.Code)
 		assert.False(t, apiErr.IsRetryable())
+
+		// 429 with generic code and usage-limit message also becomes non-retryable.
+		enrichedGeneric := enrichSIWCAPIError(&llmerr.APIError{
+			Provider:   "OpenAI",
+			StatusCode: http.StatusTooManyRequests,
+			Message:    "subscription_sharing_usage_limit_exceeded: weekly limit",
+			Code:       "rate_limit",
+		})
+		require.True(t, errors.As(enrichedGeneric, &apiErr))
+		assert.Equal(t, "subscription_sharing_usage_limit_exceeded", apiErr.Code)
+		assert.False(t, apiErr.IsRetryable())
 	})
+
+	t.Run("refresh omitting expires_in clears old expired deadline", func(t *testing.T) {
+		store := newTestCredStore(t)
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-tok",
+			RefreshToken: "ref-1",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-10 * time.Minute),
+		}))
+
+		var refreshCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			refreshCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"new-no-expiry","refresh_token":"ref-2"}`)
+		}))
+		defer srv.Close()
+
+		c := NewSIWCClient(SIWCOptions{
+			AuthBaseURL: srv.URL,
+			Store:       store,
+			Now:         func() time.Time { return now },
+		})
+		tok1, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "new-no-expiry", tok1)
+
+		tok2, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "new-no-expiry", tok2)
+		assert.Equal(t, int32(1), refreshCalls.Load(), "unset expires_in must not trigger repeated refreshes")
+	})
+
+	t.Run("forced 401 refresh skips duplicate exchange when rejected token already replaced", func(t *testing.T) {
+		store := newTestCredStore(t)
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "newer-token",
+			RefreshToken: "ref-2",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(1 * time.Hour),
+		}))
+
+		var refreshCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			refreshCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		c := NewSIWCClient(SIWCOptions{
+			AuthBaseURL: srv.URL,
+			Store:       store,
+			Now:         func() time.Time { return now },
+		})
+		tok, _, err := c.validAccessToken(context.Background(), true, "old-401-token")
+		require.NoError(t, err)
+		assert.Equal(t, "newer-token", tok)
+		assert.Equal(t, int32(0), refreshCalls.Load())
+	})
+
+	t.Run("pending rotated token retries store.Set without re-exchanging and discards on supersession", func(t *testing.T) {
+		baseStore := newTestCredStore(t)
+		fStore := &faultySetStore{inner: baseStore}
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-tok",
+			RefreshToken: "ref-1",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+
+		var refreshCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := refreshCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"rotated-access-%d","refresh_token":"rotated-ref-%d","expires_in":3600}`, n, n)
+		}))
+		defer srv.Close()
+
+		c := NewSIWCClient(SIWCOptions{
+			AuthBaseURL: srv.URL,
+			Store:       fStore,
+			Now:         func() time.Time { return now },
+		})
+
+		// First attempt fails store.Set after exchanging refresh token.
+		fStore.failSet.Store(true)
+		_, _, err := c.validAccessToken(context.Background(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(1), refreshCalls.Load())
+
+		// Storage recovers -> next call persists pending replacement without another token exchange.
+		fStore.failSet.Store(false)
+		tok, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-1", tok)
+		assert.Equal(t, int32(1), refreshCalls.Load())
+
+		// Simulate another Set failure followed by a new login superseding the generation.
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-gen2",
+			RefreshToken: "ref-gen2",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+		fStore.failSet.Store(true)
+		_, _, err = c.validAccessToken(context.Background(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(2), refreshCalls.Load())
+
+		// New login lands in store while pending replacement was queued.
+		fStore.failSet.Store(false)
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "brand-new-login-tok",
+			RefreshToken: "brand-new-login-ref",
+			ClientID:     "oaiapp_new",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(1 * time.Hour),
+		}))
+		tokNew, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "brand-new-login-tok", tokNew)
+		assert.Equal(t, int32(2), refreshCalls.Load())
+	})
+}
+
+type faultySetStore struct {
+	inner   credentials.Store
+	failSet atomic.Bool
+}
+
+func (f *faultySetStore) Get(ctx context.Context, provider string) (*credentials.Record, error) {
+	return f.inner.Get(ctx, provider)
+}
+
+func (f *faultySetStore) Set(ctx context.Context, rec credentials.Record) error {
+	if f.failSet.Load() {
+		return errors.New("simulated transient store write failure")
+	}
+	return f.inner.Set(ctx, rec)
+}
+
+func (f *faultySetStore) Delete(ctx context.Context, provider string) error {
+	return f.inner.Delete(ctx, provider)
+}
+
+func (f *faultySetStore) List(ctx context.Context) ([]credentials.RedactedStatus, error) {
+	return f.inner.List(ctx)
+}
+
+func (f *faultySetStore) GetActive(ctx context.Context) (string, error) {
+	return f.inner.GetActive(ctx)
+}
+
+func (f *faultySetStore) SetActive(ctx context.Context, provider string) error {
+	return f.inner.SetActive(ctx, provider)
+}
+
+func (f *faultySetStore) BackendName() string {
+	return f.inner.BackendName()
+}
+
+func (f *faultySetStore) Info(ctx context.Context) credentials.StoreInfo {
+	return f.inner.Info(ctx)
 }

@@ -117,7 +117,7 @@ var backendSpecs = []BackendSpec{
 		},
 		BuildWithStore: buildChatGPTBackendWithSource,
 		FixHint: func(*config.Config) string {
-			return "run 'itemize auth login chatgpt' (or set OPENAI_API_KEY / run 'itemize auth login openrouter')"
+			return "run 'itemize auth login chatgpt' (or set OPENAI_API_KEY with CATEGORIZER_PROVIDER=openai or unset)"
 		},
 	},
 	// "openai-decisions" is explicit opt-in via CATEGORIZER_PROVIDER=openai-decisions.

@@ -664,6 +664,7 @@ categorizer:
 `
 	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
 
+	t.Setenv("CATEGORIZER_PROVIDER", "")
 	t.Setenv("CHATGPT_MODEL", "")
 	cfg := LoadOrEnv_WithPath(p)
 	assert.Equal(t, "chatgpt", cfg.Categorizer.Provider)

@@ -267,4 +267,27 @@ func TestParseResponsesSSE_AndSIWCEndpointEdgeCases(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unencrypted http://")
 	})
+
+	t.Run("returns immediately on response.completed even if subsequent Read errors", func(t *testing.T) {
+		r := &completedThenErrorReader{
+			payload: "data: {\"type\":\"response.output_text.delta\",\"delta\":\"done-early\"}\n\ndata: {\"type\":\"response.completed\"}\n\n",
+		}
+		got, err := parseResponsesSSE(r)
+		require.NoError(t, err)
+		assert.Equal(t, "done-early", got)
+	})
+}
+
+type completedThenErrorReader struct {
+	payload string
+	offset  int
+}
+
+func (r *completedThenErrorReader) Read(p []byte) (int, error) {
+	if r.offset < len(r.payload) {
+		n := copy(p, r.payload[r.offset:])
+		r.offset += n
+		return n, nil
+	}
+	return 0, io.ErrUnexpectedEOF
 }

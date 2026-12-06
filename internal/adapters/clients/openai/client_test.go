@@ -578,4 +578,15 @@ func TestParseAPIError_SIWCDetailPayload(t *testing.T) {
 		assert.Equal(t, 12*time.Second, apiErr.RetryAfter)
 		assert.Equal(t, "Weekly usage limit reached", apiErr.Message)
 	})
+
+	t.Run("non-string detail extension does not break structured error fields", func(t *testing.T) {
+		err := parseAPIError(http.StatusTooManyRequests, http.Header{}, []byte(`{"error":{"message":"quota exhausted","type":"insufficient_quota","code":"insufficient_quota"},"detail":[]}`))
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+		assert.Equal(t, "quota exhausted", apiErr.Message)
+		assert.Equal(t, "insufficient_quota", apiErr.Type)
+		assert.Equal(t, "insufficient_quota", apiErr.Code)
+		assert.False(t, apiErr.IsRetryable())
+	})
 }

@@ -928,19 +928,11 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 		require.True(t, ok, "expected *openaiclient.SIWCClient")
 		_ = siwc
 
-		// Verify storeSnapshot was unwrapped by updating store directly and checking CheckOffline sees it.
-		require.NoError(t, store.Set(t.Context(), credentials.Record{
-			Provider:     credentials.ProviderChatGPT,
-			Kind:         credentials.KindOAuthPKCE,
-			AccessToken:  "new-tok",
-			RefreshToken: "new-ref",
-			ClientID:     "oaiapp_1",
-			Scopes:       []string{"chatgpt.tokens.use.direct"},
-			Model:        "gpt-5.4-mini",
-		}))
-		detail, err := res.Backend.CheckOffline()
-		require.NoError(t, err)
-		assert.Contains(t, detail, "offline")
+		// Verify storeSnapshot was unwrapped by deleting from the real store and asserting CheckOffline fails.
+		require.NoError(t, store.Delete(t.Context(), credentials.ProviderChatGPT))
+		_, err = res.Backend.CheckOffline()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
 	})
 
 	t.Run("unwrapStore, effectiveCredentialSource, and Build without store for chatgpt", func(t *testing.T) {
