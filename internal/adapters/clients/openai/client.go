@@ -413,17 +413,28 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) error {
 	}
 	var errorResp struct {
 		Error struct {
-			Message string          `json:"message"`
-			Type    string          `json:"type"`
-			Code    json.RawMessage `json:"code"`
+			Message  string          `json:"message"`
+			Type     string          `json:"type"`
+			Code     json.RawMessage `json:"code"`
+			Metadata struct {
+				Reason string `json:"reason"`
+			} `json:"metadata"`
 		} `json:"error"`
+		Metadata struct {
+			Reason string `json:"reason"`
+		} `json:"metadata"`
 		Detail json.RawMessage `json:"detail"`
 	}
 	if err := json.Unmarshal(body, &errorResp); err == nil {
+		reason := strings.TrimSpace(errorResp.Error.Metadata.Reason)
+		if reason == "" {
+			reason = strings.TrimSpace(errorResp.Metadata.Reason)
+		}
 		if errorResp.Error.Message != "" {
 			apiErr.Message = errorResp.Error.Message
 			apiErr.Type = errorResp.Error.Type
 			apiErr.Code = parseErrorCode(errorResp.Error.Code)
+			apiErr.Reason = reason
 			return apiErr
 		}
 		if len(errorResp.Detail) > 0 {
@@ -431,6 +442,7 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) error {
 			if err := json.Unmarshal(errorResp.Detail, &detail); err == nil {
 				if trimmed := strings.TrimSpace(detail); trimmed != "" {
 					apiErr.Message = trimmed
+					apiErr.Reason = reason
 					return apiErr
 				}
 			}

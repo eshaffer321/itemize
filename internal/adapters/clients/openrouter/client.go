@@ -330,8 +330,15 @@ func (c *Client) OnlineDetail() string {
 		}
 		return "free tier (20 RPM / 50 RPD on openrouter/free; paid models require credits)"
 	}
+	var parts []string
 	if info.LimitRemaining != nil {
-		return fmt.Sprintf("credits active ($%.2f key limit remaining)", *info.LimitRemaining)
+		parts = append(parts, fmt.Sprintf("$%.2f key limit remaining", *info.LimitRemaining))
+	}
+	if IsFreeModel(c.model) && info.FreeModelDailyRequests != nil && info.FreeModelDailyRequests.Limit > 0 {
+		parts = append(parts, fmt.Sprintf("%d/%d free reqs left today", info.FreeModelDailyRequests.Remaining, info.FreeModelDailyRequests.Limit))
+	}
+	if len(parts) > 0 {
+		return fmt.Sprintf("credits active (%s)", strings.Join(parts, "; "))
 	}
 	return "credits active"
 }
@@ -420,6 +427,19 @@ func translateChatError(err error, model string) error {
 		out.Message = fmt.Sprintf("%s — run 'itemize auth login openrouter' or verify OPENROUTER_API_KEY", rawMsg)
 		out.Body = ""
 	case http.StatusPaymentRequired:
+		if strings.EqualFold(strings.TrimSpace(out.Reason), "in_flight_budget_exhausted") {
+			waitHint := "wait for Retry-After and retry"
+			if out.RetryAfter > 0 {
+				waitHint = fmt.Sprintf("wait %s (Retry-After) and retry", out.RetryAfter)
+			}
+			if rawMsg != "" {
+				out.Message = fmt.Sprintf("%s — temporary OpenRouter in-flight budget limit reached; %s", rawMsg, waitHint)
+			} else {
+				out.Message = fmt.Sprintf("temporary OpenRouter in-flight budget limit reached — %s", waitHint)
+			}
+			out.Body = ""
+			return &out
+		}
 		modelLabel := strings.TrimSpace(model)
 		if modelLabel == "" {
 			modelLabel = "configured model"
@@ -441,7 +461,7 @@ func translateChatError(err error, model string) error {
 			}
 			out.Message = fmt.Sprintf("%s (free tier allows 50 RPD with <$10 lifetime credits, or 1,000 RPD after purchasing >=$10 in credits at %s)", rawMsg, creditsURL)
 			out.Body = ""
-		} else if IsFreeModel(model) || strings.Contains(combined, "free-models-per-min") {
+		} else if strings.Contains(combined, "free-models-per-min") || strings.Contains(combined, "free-models") {
 			if rawMsg == "" {
 				rawMsg = "free-tier rate limit reached"
 			}

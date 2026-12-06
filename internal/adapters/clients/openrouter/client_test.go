@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -348,8 +349,29 @@ func TestClient_ChatErrorTranslation(t *testing.T) {
 		err429Daily := translateChatError(&llmerr.APIError{Provider: "OpenAI", StatusCode: http.StatusTooManyRequests, Code: "daily_limit_exceeded"}, DefaultModel)
 		assert.Contains(t, err429Daily.Error(), "50 RPD")
 
-		err429Min := translateChatError(&llmerr.APIError{Provider: "OpenAI", StatusCode: http.StatusTooManyRequests}, DefaultModel)
+		err429Min := translateChatError(&llmerr.APIError{Provider: "OpenAI", StatusCode: http.StatusTooManyRequests, Message: "Rate limit exceeded: free-models-per-min"}, DefaultModel)
 		assert.Contains(t, err429Min.Error(), "20 RPM / 50 RPD")
+
+		err429Upstream := translateChatError(&llmerr.APIError{Provider: "OpenAI", StatusCode: http.StatusTooManyRequests, Message: "Provider returned error: upstream capacity"}, DefaultModel)
+		assert.Equal(t, "OpenRouter API error (status 429): Provider returned error: upstream capacity", err429Upstream.Error())
+
+		err402InFlight := translateChatError(&llmerr.APIError{
+			Provider:   "OpenAI",
+			StatusCode: http.StatusPaymentRequired,
+			Message:    "In-flight budget exhausted",
+			Reason:     "in_flight_budget_exhausted",
+			RetryAfter: 5 * time.Second,
+		}, "anthropic/claude-haiku-4.5")
+		assert.Contains(t, err402InFlight.Error(), "in-flight budget limit reached")
+		assert.Contains(t, err402InFlight.Error(), "wait 5s (Retry-After) and retry")
+		assert.NotContains(t, err402InFlight.Error(), creditsURL)
+
+		err402InFlightNoMsg := translateChatError(&llmerr.APIError{
+			Provider:   "OpenAI",
+			StatusCode: http.StatusPaymentRequired,
+			Reason:     "in_flight_budget_exhausted",
+		}, "anthropic/claude-haiku-4.5")
+		assert.Contains(t, err402InFlightNoMsg.Error(), "wait for Retry-After and retry")
 
 		err401 := translateChatError(&llmerr.APIError{Provider: "OpenAI", StatusCode: http.StatusUnauthorized}, DefaultModel)
 		assert.Contains(t, err401.Error(), "invalid or revoked API key")
@@ -410,6 +432,27 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		c.lastKeyInfo = &KeyInfo{IsFreeTier: false}
 		c.mu.Unlock()
 		assert.Equal(t, "credits active", c.OnlineDetail())
+
+		lim := 10.0
+		c.mu.Lock()
+		c.lastKeyInfo = &KeyInfo{
+			IsFreeTier:             false,
+			LimitRemaining:         &lim,
+			FreeModelDailyRequests: &FreeModelDailyRequests{Limit: 50, Remaining: 38, Used: 12},
+		}
+		c.mu.Unlock()
+		assert.Equal(t, "credits active ($10.00 key limit remaining; 38/50 free reqs left today)", c.OnlineDetail())
+
+		// Paid model omits free-model daily counter even if returned by /key.
+		paidC := NewClientWithOptions("sk-or-v1-test", ClientOptions{Model: "anthropic/claude-haiku-4.5"})
+		paidC.mu.Lock()
+		paidC.lastKeyInfo = &KeyInfo{
+			IsFreeTier:             false,
+			LimitRemaining:         &lim,
+			FreeModelDailyRequests: &FreeModelDailyRequests{Limit: 50, Remaining: 38, Used: 12},
+		}
+		paidC.mu.Unlock()
+		assert.Equal(t, "credits active ($10.00 key limit remaining)", paidC.OnlineDetail())
 	})
 
 	t.Run("sanitizeTransportError strips query strings and invalid redirect locations", func(t *testing.T) {

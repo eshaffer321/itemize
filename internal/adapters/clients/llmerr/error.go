@@ -19,6 +19,7 @@ type APIError struct {
 	Message    string
 	Type       string
 	Code       string
+	Reason     string
 	Body       string
 	RetryAfter time.Duration
 }

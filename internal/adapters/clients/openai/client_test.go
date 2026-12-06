@@ -607,6 +607,17 @@ func TestParseAPIError_SIWCDetailPayload(t *testing.T) {
 		assert.Equal(t, "bad input", apiErr.Message)
 		assert.Empty(t, apiErr.Code)
 	})
+
+	t.Run("extracts metadata.reason when present on error or top level", func(t *testing.T) {
+		errNested := parseAPIError(http.StatusPaymentRequired, http.Header{}, []byte(`{"error":{"code":402,"message":"Busy","metadata":{"reason":"in_flight_budget_exhausted"}}}`))
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(errNested, &apiErr))
+		assert.Equal(t, "in_flight_budget_exhausted", apiErr.Reason)
+
+		errTop := parseAPIError(http.StatusPaymentRequired, http.Header{}, []byte(`{"error":{"code":402,"message":"Busy"},"metadata":{"reason":"in_flight_budget_exhausted"}}`))
+		require.True(t, errors.As(errTop, &apiErr))
+		assert.Equal(t, "in_flight_budget_exhausted", apiErr.Reason)
+	})
 }
 
 func TestClient_ExtraHeaders(t *testing.T) {

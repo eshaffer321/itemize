@@ -35,30 +35,42 @@ func newTestCredentialStore(t *testing.T) credentials.Store {
 func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
 	t.Run("completes PKCE loopback flow, exchanges code, validates via GET /key, and persists KindOAuthPKCE", func(t *testing.T) {
 		var (
-			mu            sync.Mutex
-			exchangeBody  map[string]string
-			exchangeHdrs  http.Header
-			keyCheckCalls int
-			keyCheckHdrs  http.Header
+			mu             sync.Mutex
+			exchangeMethod string
+			exchangeErr    error
+			exchangeBody   map[string]string
+			exchangeHdrs   http.Header
+			keyCheckMethod string
+			keyCheckCalls  int
+			keyCheckHdrs   http.Header
 		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.URL.Path {
 			case "/api/v1/auth/keys":
-				require.Equal(t, http.MethodPost, r.Method)
 				var decoded map[string]string
-				require.NoError(t, json.NewDecoder(r.Body).Decode(&decoded))
+				decErr := json.NewDecoder(r.Body).Decode(&decoded)
 				mu.Lock()
+				exchangeMethod = r.Method
+				exchangeErr = decErr
 				exchangeBody = decoded
 				exchangeHdrs = r.Header.Clone()
 				mu.Unlock()
+				if r.Method != http.MethodPost || decErr != nil {
+					http.Error(w, "bad exchange request", http.StatusBadRequest)
+					return
+				}
 				_, _ = io.WriteString(w, `{"key":"sk-or-v1-pkce-issued-secret"}`)
 			case "/api/v1/key":
-				require.Equal(t, http.MethodGet, r.Method)
 				mu.Lock()
+				keyCheckMethod = r.Method
 				keyCheckCalls++
 				keyCheckHdrs = r.Header.Clone()
 				mu.Unlock()
+				if r.Method != http.MethodGet {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
 				_, _ = io.WriteString(w, `{"data":{"is_free_tier":true,"free_model_daily_requests":{"limit":50,"remaining":50,"used":0}}}`)
 			default:
 				http.NotFound(w, r)
@@ -128,6 +140,9 @@ func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
 
 		mu.Lock()
 		defer mu.Unlock()
+		assert.Equal(t, http.MethodPost, exchangeMethod)
+		require.NoError(t, exchangeErr)
+		assert.Equal(t, http.MethodGet, keyCheckMethod)
 		assert.Equal(t, "or-auth-code-secret", exchangeBody["code"])
 		assert.Equal(t, "S256", exchangeBody["code_challenge_method"])
 		verifier := exchangeBody["code_verifier"]
@@ -359,4 +374,46 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unencrypted http://")
 	})
+
+	t.Run("PKCE exchange client blocks cross-origin redirects even without Authorization header", func(t *testing.T) {
+		var otherCalled atomicBool
+		otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			otherCalled.set(true)
+			_, _ = io.WriteString(w, `{"key":"sk-or-v1-hijacked"}`)
+		}))
+		defer otherSrv.Close()
+
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, otherSrv.URL+"/api/v1/auth/keys", http.StatusTemporaryRedirect)
+		}))
+		defer redirectSrv.Close()
+
+		p := NewAuthProvider(AuthOptions{
+			AuthBaseURL: redirectSrv.URL + "/auth",
+			APIBaseURL:  redirectSrv.URL + "/api/v1",
+		})
+		_, err := p.exchangeAuthorizationCode(context.Background(), "secret-code", "secret-verifier", DefaultModel)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+		assert.False(t, otherCalled.get())
+		assert.NotContains(t, err.Error(), "secret-code")
+		assert.NotContains(t, err.Error(), "secret-verifier")
+	})
+}
+
+type atomicBool struct {
+	mu sync.Mutex
+	v  bool
+}
+
+func (a *atomicBool) set(v bool) {
+	a.mu.Lock()
+	a.v = v
+	a.mu.Unlock()
+}
+
+func (a *atomicBool) get() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.v
 }
