@@ -75,8 +75,69 @@ func TestOrder_GetTotal_FallsBackToSummaryWhenDetailTotalZero(t *testing.T) {
 	}
 	assert.InDelta(t, 285.81, o.GetTotal(), 0.001)
 
+	// Partially returned: the detail total shrinks, but the card was charged
+	// the original (summary) amount.
 	o.detail.GrandTotalAmount = 175.77
-	assert.InDelta(t, 175.77, o.GetTotal(), 0.001, "detail total wins when present")
+	assert.InDelta(t, 285.81, o.GetTotal(), 0.001, "summary total is the charge")
+
+	// No summary total: fall back to the detail total.
+	o.summary.TotalAmount = 0
+	assert.InDelta(t, 175.77, o.GetTotal(), 0.001)
+}
+
+func TestOrder_GetProviderName_MatchesProviderName(t *testing.T) {
+	p := newTestProvider(&mockClient{})
+	assert.Equal(t, p.Name(), (&Order{}).GetProviderName())
+}
+
+// Cancelled orders were never charged; matching their summary total could
+// claim an unrelated charge of the same amount.
+func TestProvider_FetchOrders_SkipsCancelled(t *testing.T) {
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 50, OrderStatus: "Order Canceled"},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN2"}, TotalAmount: 60, OrderStatus: "Delivered"},
+		},
+		details: map[string]hdgo.OrderDetail{"WN2": {OrderNumber: "WN2"}},
+	}
+	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	assert.Equal(t, "WN2", orders[0].GetID())
+	assert.Equal(t, 1, m.getOrderCalls)
+}
+
+// The dedup key must not depend on what the detail endpoint echoes back;
+// FetchOrders and -order-id both key on the summary identity.
+func TestOrder_GetID_UsesSummaryIdentity(t *testing.T) {
+	o := &Order{
+		summary: hdgo.OrderSummary{OrderOrigin: "instore", StoreNumber: "639", RegisterNumber: "54", TransactionID: "5138", SalesDate: "2026-05-25"},
+		detail:  hdgo.OrderDetail{OrderNumber: "H0639-123456"},
+	}
+	assert.Equal(t, "hd-instore-639-54-2026-05-25-5138", o.GetID())
+
+	o.summary = hdgo.OrderSummary{}
+	assert.Equal(t, "H0639-123456", o.GetID(), "detail number only when the summary has no identity")
+}
+
+// -max limits the orders returned, counted after returns, cancellations and
+// duplicates are filtered out.
+func TestProvider_FetchOrders_MaxCountsAcceptedOrders(t *testing.T) {
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: -10},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 10},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN2"}, TotalAmount: 20},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN3"}, TotalAmount: 30},
+		},
+		details: map[string]hdgo.OrderDetail{"WN1": {OrderNumber: "WN1"}, "WN2": {OrderNumber: "WN2"}, "WN3": {OrderNumber: "WN3"}},
+	}
+	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{MaxOrders: 2})
+	require.NoError(t, err)
+	require.Len(t, orders, 2)
+	assert.Equal(t, "WN1", orders[0].GetID())
+	assert.Equal(t, "WN2", orders[1].GetID())
+	assert.Equal(t, 2, m.getOrderCalls)
 }
 
 // Order history is newest first, so a return precedes its original order.

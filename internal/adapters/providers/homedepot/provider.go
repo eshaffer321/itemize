@@ -122,15 +122,14 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		return nil, fmt.Errorf("failed to list home depot orders: %w", SanitizeError(err))
 	}
 
-	if opts.MaxOrders > 0 && len(summaries) > opts.MaxOrders {
-		summaries = summaries[:opts.MaxOrders]
-	}
-
 	orders := make([]providers.Order, 0, len(summaries))
 	var skipped []string
 	seen := make(map[string]bool, len(summaries))
 	attempted := 0
 	for _, summary := range summaries {
+		if opts.MaxOrders > 0 && len(orders) >= opts.MaxOrders {
+			break
+		}
 		if err := ctx.Err(); err != nil {
 			return nil, fmt.Errorf("cancelled during order fetch: %w", SanitizeError(err))
 		}
@@ -141,6 +140,14 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			p.logger.Debug("skipping home depot return",
 				slog.String("order_ref", summaryRef(summary)),
 				slog.Float64("total", summary.TotalAmount))
+			continue
+		}
+
+		// Cancelled orders were never charged.
+		if isCancelled(summary) {
+			p.logger.Debug("skipping cancelled home depot order",
+				slog.String("order_ref", summaryRef(summary)),
+				slog.String("status", summary.OrderStatus))
 			continue
 		}
 
@@ -237,7 +244,7 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		return nil, fmt.Errorf("failed to list home depot orders: %w", SanitizeError(err))
 	}
 	for _, summary := range summaries {
-		if summary.TotalAmount < 0 || !summaryMatches(summary, want) {
+		if summary.TotalAmount < 0 || isCancelled(summary) || !summaryMatches(summary, want) {
 			continue // returns reuse the order number; resolve to the purchase
 		}
 		detail, err := p.getOrderWithRetry(ctx, summary)
@@ -302,4 +309,10 @@ func summaryRef(s hdgo.OrderSummary) string {
 		return fmt.Sprintf("store-%s/txn-%s", s.StoreNumber, s.TransactionID)
 	}
 	return "unknown"
+}
+
+// isCancelled reports whether an order-history summary is a cancelled order
+// (status text such as "Canceled" or "Order Cancelled").
+func isCancelled(s hdgo.OrderSummary) bool {
+	return strings.Contains(strings.ToLower(s.OrderStatus), "cancel")
 }

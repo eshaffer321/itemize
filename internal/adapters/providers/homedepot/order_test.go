@@ -94,7 +94,7 @@ func TestOrder_GetItems_FlattensAcrossFulfillmentGroups(t *testing.T) {
 
 func TestOrder_GetProviderName(t *testing.T) {
 	o := &Order{}
-	assert.Equal(t, "Home Depot", o.GetProviderName())
+	assert.Equal(t, "homedepot", o.GetProviderName(), "must equal the CLI/rule provider key, like walmart")
 }
 
 func TestOrder_GetRawData(t *testing.T) {

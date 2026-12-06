@@ -29,10 +29,10 @@ type Order struct {
 // Returns "" when the identity is incomplete; FetchOrders rejects those
 // orders rather than persisting an ambiguous key.
 func (o *Order) GetID() string {
-	if o.detail.OrderNumber != "" {
-		return o.detail.OrderNumber
+	if id := summaryID(o.summary); id != "" {
+		return id
 	}
-	return summaryID(o.summary)
+	return strings.TrimSpace(o.detail.OrderNumber)
 }
 
 // summaryID derives the dedup ID from an order-history summary alone, so
@@ -87,11 +87,12 @@ func (o *Order) GetDate() time.Time {
 	return parseSalesDate(raw)
 }
 
-// GetTotal returns the order's grand total. A fully returned online order
-// reports grandTotalAmount 0 in its details, so the summary total (the
-// original charge that sits in Monarch) is used instead.
+// GetTotal returns the amount charged for the order: the order-history
+// total. Returned items reduce the detail grand total (to 0 for a full
+// return), but the original card charge in Monarch stays the summary total.
+// The detail total is the fallback when the summary has none.
 func (o *Order) GetTotal() float64 {
-	if o.detail.GrandTotalAmount == 0 && o.summary.TotalAmount > 0 {
+	if o.summary.TotalAmount > 0 {
 		return o.summary.TotalAmount
 	}
 	return o.detail.GrandTotalAmount
@@ -121,7 +122,10 @@ func (o *Order) GetItems() []providers.OrderItem {
 
 // GetProviderName is the human-readable provider identifier the domain
 // layer uses in log lines and prompts.
-func (o *Order) GetProviderName() string { return "Home Depot" }
+// GetProviderName returns the provider key ("homedepot"), matching
+// Provider.Name(), the CLI name, and categorizer rule `provider:` values.
+// Provider.DisplayName() stays "Home Depot" for Monarch merchant matching.
+func (o *Order) GetProviderName() string { return "homedepot" }
 
 // GetRawData exposes the underlying detail for handlers that want to peek
 // at provider-specific fields.

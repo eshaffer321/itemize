@@ -69,3 +69,12 @@ func TestServeProviderFactory_IncludesHomeDepot(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "cookie file not found"))
 }
+
+func TestProviderCookieFile(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Providers.Amazon.CookieFile = "/a.json"
+	cfg.Providers.HomeDepot.CookieFile = "/hd.json"
+	assert.Equal(t, "/hd.json", providerCookieFile(cfg, "homedepot"))
+	assert.Equal(t, "/a.json", providerCookieFile(cfg, "amazon"))
+	assert.Equal(t, "", providerCookieFile(nil, "homedepot"))
+}

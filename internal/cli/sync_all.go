@@ -275,6 +275,12 @@ func RunMultiSyncWithDeps(
 		Verbose:    flags.Verbose,
 		FailFast:   flags.FailFast,
 		CookieFile: cookieFile,
+		HomeDepotCookieFile: func() string {
+			if cfg == nil {
+				return ""
+			}
+			return cfg.Providers.HomeDepot.CookieFile
+		}(),
 	}
 	if !flags.JSON {
 		multiOpts.OnPreflight = func(pf sync.PreflightSummary) {

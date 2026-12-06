@@ -72,7 +72,9 @@ Both flow through the same categorizer + splitter downstream.
 
 ## Merchant matching
 
-itemize matches orders to Monarch transactions by substring on the merchant name. The Home Depot provider's `DisplayName()` is `"Home Depot"`, which case-insensitively substring-matches Monarch's canonical `"THE HOME DEPOT"`. No aliases required.
+itemize matches orders to Monarch transactions by substring on the merchant name. The Home Depot provider's `DisplayName()` is `"Home Depot"`, which case-insensitively substring-matches Monarch's canonical `"The Home Depot"` (verified against a live account). A merchant left as a raw bank string without the space (e.g. `"HOMEDEPOT.COM"`) will not match; rename it to "The Home Depot" in Monarch.
+
+The provider key used in rules (`provider: homedepot`), `-provider` filters, and stored sync history is `homedepot`.
 
 If your bank labels Home Depot differently in Monarch (e.g. `"HD SUPPLY"`), file an issue and we'll add an alias mechanism.
 
@@ -82,18 +84,20 @@ If your bank labels Home Depot differently in Monarch (e.g. `"HD SUPPLY"`), file
 - **No programmatic login.** homedepot.com is Akamai-protected and blocks headless browsers. Cookie replay works; automated login does not.
 - **MFA step-up invalidates the cookie.** Any MFA event on your account (new-device flag, quarterly re-verify, etc.) invalidates the exported cookies. Symptom: `home depot auth failed (status 401)`; the sync stops on the first auth failure. Fix: re-export cookies from a fresh logged-in session.
 - **Refunds are not synced yet.** `SupportsRefunds()` is false; returns stay as originally split. Order history lists each return as its own entry with a negative total (online returns reuse the original order number); itemize skips those entries. A fully returned online order reports a $0 grand total, so itemize uses the order-history total (the original charge) to match it.
-- **Error messages are deliberately terse.** Cookie paths and API response bodies are stripped so they cannot reach crash reporting. Use `-verbose` and `itemize doctor -providers homedepot` locally for detail.
+- **Cancelled orders are skipped** (status containing "cancel"); they were never charged.
+- **Ship-date charges.** Home Depot may charge an online order when it ships. The matcher looks within ±5 days of the order date, so a backordered or scheduled-delivery order can stay unmatched.
+- **Error messages are deliberately terse.** Cookie paths and API response bodies are stripped so they cannot reach crash reporting. Run `itemize doctor -providers homedepot` to check the cookie file and session.
 - **`orginalOrderedQuantity` typo.** The upstream JSON key really is spelled that way (missing the "i"). Exposed via `LineItem.OriginalOrderedQty`.
 
 ## Troubleshooting
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `THD_CUSTOMER cookie not found in jar` | Cookies exported while logged out. | Log in, re-export. |
+| `home depot cookie file has no THD_CUSTOMER cookie` | Cookies exported while logged out. | Log in, re-export. |
 | `home depot auth failed (status 401 or 403)` | Cookies expired or MFA event invalidated the session. | Re-export from a fresh logged-in session. |
 | `home depot API rate-limited the request` | Throttling outlasted itemize's retries (3 attempts with backoff). | Wait a few minutes, or raise `providers.homedepot.rate_limit`. |
 | `home depot API returned status 5xx` | Home Depot backend issue or schema change. The sync stops instead of skipping every order. | Retry; if persistent, file an issue with a scrubbed reproduction. |
-| `failed to fetch any home depot order details (N skipped)` | Every order in the window failed individually (4xx or malformed response). | Run with `-verbose` to see each order's status; likely a schema change. |
+| `failed to fetch any home depot order details (N skipped)` | Every order in the window failed individually (4xx or malformed response). | Each skipped order is listed in a warning; likely a schema change. |
 | Orders older than 24 months not returned | API's own cap. | Expected — cannot be worked around. |
 
 ## Attribution
