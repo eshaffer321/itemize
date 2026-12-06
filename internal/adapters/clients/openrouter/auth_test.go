@@ -91,7 +91,10 @@ func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
 		assert.Equal(t, "OpenRouter (OAuth PKCE)", provider.DisplayName())
 		svc.RegisterProvider(provider)
 
-		var promptedURL string
+		var (
+			promptedURL   string
+			expectedState string
+		)
 		httpClient := &http.Client{Timeout: 5 * time.Second}
 		status, err := svc.Login(context.Background(), "openrouter", authsvc.LoginOptions{
 			NoBrowser: true,
@@ -102,21 +105,34 @@ func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
 				require.NoError(t, parseErr)
 				q := parsed.Query()
 				cbURL := q.Get("callback_url")
-				state := q.Get("state")
 				require.NotEmpty(t, cbURL)
-				require.NotEmpty(t, state)
+				assert.Empty(t, q.Get("state"), "state must travel inside callback_url rather than outer /auth query")
 				assert.Equal(t, "S256", q.Get("code_challenge_method"))
 				assert.NotEmpty(t, q.Get("code_challenge"))
 
 				cbParsed, cbParseErr := url.Parse(cbURL)
 				require.NoError(t, cbParseErr)
 				assert.Equal(t, "127.0.0.1", cbParsed.Hostname())
-				assert.Equal(t, "/callback", cbParsed.Path)
+				assert.True(t, strings.HasPrefix(cbParsed.Path, openRouterCallbackPrefix))
+				expectedState = cbParsed.Query().Get("state")
+				require.NotEmpty(t, expectedState)
 
+				// Simulate OpenRouter's production redirect: preserves callback_url (including state) and appends only code.
 				go func() {
+					// First probe a guessable /callback?error=access_denied path and verify it gets 404 without killing the pending flow.
+					guessURL := (&url.URL{
+						Scheme:   "http",
+						Host:     cbParsed.Host,
+						Path:     "/callback",
+						RawQuery: "error=access_denied",
+					}).String()
+					if guessResp, guessErr := httpClient.Get(guessURL); guessErr == nil {
+						assert.Equal(t, http.StatusNotFound, guessResp.StatusCode)
+						_ = guessResp.Body.Close()
+					}
+
 					cbQuery := cbParsed.Query()
 					cbQuery.Set("code", "or-auth-code-secret")
-					cbQuery.Set("state", state)
 					cbParsed.RawQuery = cbQuery.Encode()
 					resp, getErr := httpClient.Get(cbParsed.String())
 					if getErr == nil {
@@ -167,7 +183,7 @@ func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
 		assert.NotContains(t, logs, "sk-or-v1-pkce-issued-secret")
 		assert.NotContains(t, logs, verifier)
 		assert.NotContains(t, logs, "or-auth-code-secret")
-		assert.NotContains(t, logs, parsedAuth.Query().Get("state"))
+		assert.NotContains(t, logs, expectedState)
 	})
 
 	t.Run("preserves custom -model override in persisted credential", func(t *testing.T) {
@@ -199,7 +215,6 @@ func TestAuthProvider_PKCEAndExchangeLifecycle(t *testing.T) {
 				cbParsed, _ := url.Parse(parsed.Query().Get("callback_url"))
 				q := cbParsed.Query()
 				q.Set("code", "code-123")
-				q.Set("state", parsed.Query().Get("state"))
 				cbParsed.RawQuery = q.Encode()
 				go func() {
 					resp, getErr := httpClient.Get(cbParsed.String())
@@ -270,13 +285,19 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 			wantContain string
 		}{
 			{
-				name:        "400 expired or mismatched verifier",
+				name:        "400 expired or mismatched verifier strips echoed secret",
 				status:      http.StatusBadRequest,
-				body:        `{"error":{"code":400,"message":"Invalid code verifier"}}`,
+				body:        `{"error":{"code":400,"message":"Invalid code verifier: echoed-verifier-secret"}}`,
 				wantContain: "expired/reused code",
 			},
 			{
-				name:        "403 unverified session",
+				name:        "403 expired authorization code suggests restarting login",
+				status:      http.StatusForbidden,
+				body:        `{"error":{"code":403,"message":"Authorization code expired: echoed-verifier-secret"}}`,
+				wantContain: "expired or invalid authorization code",
+			},
+			{
+				name:        "403 unverified session suggests account verification",
 				status:      http.StatusForbidden,
 				body:        `{"error":{"code":403,"message":"Account verification required"}}`,
 				wantContain: "verification required",
@@ -317,17 +338,16 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 				require.NoError(t, err)
 				defer flow.Cancel()
 
-				parsed, err := url.Parse(flow.AuthURL)
+				cbParsed, err := url.Parse(flow.AuthURL)
 				require.NoError(t, err)
-				cbParsed, err := url.Parse(flow.RedirectURI)
+				innerCB, err := url.Parse(cbParsed.Query().Get("callback_url"))
 				require.NoError(t, err)
-				q := cbParsed.Query()
+				q := innerCB.Query()
 				q.Set("code", "secret-code-do-not-leak")
-				q.Set("state", parsed.Query().Get("state"))
-				cbParsed.RawQuery = q.Encode()
+				innerCB.RawQuery = q.Encode()
 
 				go func() {
-					resp, getErr := (&http.Client{Timeout: 5 * time.Second}).Get(cbParsed.String())
+					resp, getErr := (&http.Client{Timeout: 5 * time.Second}).Get(innerCB.String())
 					if getErr == nil {
 						_ = resp.Body.Close()
 					}
@@ -337,6 +357,7 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 				require.Error(t, waitErr)
 				assert.Contains(t, waitErr.Error(), tc.wantContain)
 				assert.NotContains(t, waitErr.Error(), "secret-code-do-not-leak")
+				assert.NotContains(t, waitErr.Error(), "echoed-verifier-secret")
 			})
 		}
 	})
@@ -366,6 +387,69 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "itemize auth login openrouter")
+	})
+
+	t.Run("Validate retries transient 503 on GET /key without minting another key", func(t *testing.T) {
+		var (
+			mu            sync.Mutex
+			exchangeCalls int
+			keyCalls      int
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/v1/auth/keys":
+				mu.Lock()
+				exchangeCalls++
+				mu.Unlock()
+				_, _ = io.WriteString(w, `{"key":"sk-or-v1-retried-key"}`)
+			case "/api/v1/key":
+				mu.Lock()
+				keyCalls++
+				attempt := keyCalls
+				mu.Unlock()
+				if attempt == 1 {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = io.WriteString(w, `{"error":{"code":503,"message":"temporarily unavailable"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"data":{"is_free_tier":true}}`)
+			}
+		}))
+		defer srv.Close()
+
+		store := newTestCredentialStore(t)
+		svc := authsvc.NewService(store, nil)
+		svc.RegisterProvider(NewAuthProvider(AuthOptions{
+			AuthBaseURL: srv.URL + "/auth",
+			APIBaseURL:  srv.URL + "/api/v1",
+		}))
+
+		httpClient := &http.Client{Timeout: 5 * time.Second}
+		status, err := svc.Login(context.Background(), "openrouter", authsvc.LoginOptions{
+			NoBrowser: true,
+			Timeout:   10 * time.Second,
+			OnPrompt: func(authURL string) {
+				parsed, _ := url.Parse(authURL)
+				cbParsed, _ := url.Parse(parsed.Query().Get("callback_url"))
+				q := cbParsed.Query()
+				q.Set("code", "code-retry")
+				cbParsed.RawQuery = q.Encode()
+				go func() {
+					resp, getErr := httpClient.Get(cbParsed.String())
+					if getErr == nil {
+						_ = resp.Body.Close()
+					}
+				}()
+			},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "openrouter", status.Provider)
+
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, 1, exchangeCalls, "must exchange code only once even when GET /key hits transient 503")
+		assert.Equal(t, 2, keyCalls)
 	})
 
 	t.Run("rejects insecure non-loopback HTTP authBaseURL", func(t *testing.T) {

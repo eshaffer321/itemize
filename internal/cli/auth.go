@@ -140,7 +140,7 @@ func RunAuthCommand(
 	case "status":
 		return runAuthStatus(ctx, cfg, store, svc, resolveBackend, rest, out, errOut)
 	case "login":
-		return runAuthLogin(ctx, store, svc, openBrowser, rest, out, errOut)
+		return runAuthLogin(ctx, cfg, store, svc, openBrowser, resolveBackend, rest, out, errOut)
 	case "logout":
 		return runAuthLogout(ctx, svc, rest, out, errOut)
 	default:
@@ -279,9 +279,11 @@ func sanitizeStatusEndpoint(raw string) string {
 
 func runAuthLogin(
 	ctx context.Context,
+	cfg *config.Config,
 	store credentials.Store,
 	svc *authsvc.Service,
 	openBrowser func(ctx context.Context, targetURL string) error,
+	resolveBackend func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error),
 	args []string,
 	out, errOut io.Writer,
 ) error {
@@ -367,14 +369,28 @@ func runAuthLogin(
 		_, _ = fmt.Fprintf(out, "Logged in to %s (stored in %s)\n", cred.Provider, storeInfo.Backend)
 	}
 	if cred.Provider == credentials.ProviderOpenRouter {
-		modelName := cred.Model
-		if modelName == "" {
-			modelName = openrouterclient.DefaultModel
+		savedModel := cred.Model
+		if savedModel == "" {
+			savedModel = openrouterclient.DefaultModel
 		}
-		if openrouterclient.IsFreeModel(modelName) {
-			_, _ = fmt.Fprintf(out, "OpenRouter free tier (%s): no credit card required (20 RPM / 50 RPD, or 1,000 RPD with >=$10 lifetime credits). Paid models (e.g. anthropic/claude-haiku-4.5) require OpenRouter credits at https://openrouter.ai/settings/credits\n", modelName)
+		effectiveModel := savedModel
+		if resolveBackend != nil {
+			if res, rErr := resolveBackend(cfg, store, nil); rErr == nil && res.Backend != nil {
+				info := res.Backend.Info()
+				if info.Provider == credentials.ProviderOpenRouter && strings.TrimSpace(info.Model) != "" {
+					effectiveModel = strings.TrimSpace(info.Model)
+				}
+			}
+		}
+		if effectiveModel != savedModel {
+			_, _ = fmt.Fprintf(out, "Saved OpenRouter model: %s (overridden by config/env to effective model %s).\n", savedModel, effectiveModel)
 		} else {
-			_, _ = fmt.Fprintf(out, "OpenRouter model %s requires OpenRouter credits (https://openrouter.ai/settings/credits). For zero-cost usage without a card, use %s (20 RPM / 50 RPD).\n", modelName, openrouterclient.DefaultModel)
+			_, _ = fmt.Fprintf(out, "Saved OpenRouter model: %s (overridable via OPENROUTER_MODEL or openrouter.model in config.yaml).\n", savedModel)
+		}
+		if openrouterclient.IsFreeModel(effectiveModel) {
+			_, _ = fmt.Fprintf(out, "OpenRouter free tier (%s): no credit card required (20 RPM / 50 RPD, or 1,000 RPD with >=$10 lifetime credits). Paid models (e.g. anthropic/claude-haiku-4.5) require OpenRouter credits at https://openrouter.ai/settings/credits\n", effectiveModel)
+		} else {
+			_, _ = fmt.Fprintf(out, "OpenRouter model %s requires OpenRouter credits (https://openrouter.ai/settings/credits). For zero-cost usage without a card, use %s (20 RPM / 50 RPD).\n", effectiveModel, openrouterclient.DefaultModel)
 		}
 	}
 	return nil

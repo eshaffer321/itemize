@@ -37,6 +37,8 @@ const (
 )
 
 // ClientOptions configures an OpenRouter Client for production and test use.
+// HTTPClient, when supplied, is wrapped with OpenRouter's redirect safety policy
+// and applied to both key checks (CheckKey/HealthCheck) and chat inference.
 type ClientOptions struct {
 	BaseURL    string
 	Model      string
@@ -93,6 +95,7 @@ func NewClientWithOptions(apiKey string, opts ClientOptions) *Client {
 	}
 	httpClient := wrapSafeHTTPClient(opts.HTTPClient, trimmedKey != "", 30*time.Second)
 	oa := openaiclient.NewClientWithBaseURL(trimmedKey, baseURL).WithHeaders(attributionHeaders())
+	oa.SetHTTPClient(httpClient)
 	return &Client{
 		apiKey:       trimmedKey,
 		baseURL:      baseURL,

@@ -49,6 +49,14 @@ func NewClientWithBaseURL(apiKey, baseURL string) *Client {
 	}
 }
 
+// SetHTTPClient replaces the underlying HTTP client when httpClient is non-nil.
+func (c *Client) SetHTTPClient(httpClient *http.Client) {
+	if c == nil || httpClient == nil {
+		return
+	}
+	c.httpClient = httpClient
+}
+
 // SetHeader attaches an optional extra HTTP header sent on every API request.
 // Empty keys/values are ignored and Authorization/Content-Type cannot be overridden.
 func (c *Client) SetHeader(key, value string) {
@@ -349,6 +357,8 @@ func (c *Client) endpointURL(suffix string) (string, error) {
 			return "", errors.New("refusing to send credentials or query parameters over unencrypted http:// OPENAI_BASE_URL — use https:// for remote endpoints")
 		}
 	}
+	escapedBase := strings.TrimRight(u.EscapedPath(), "/")
+	u.RawPath = escapedBase + suffix
 	u.Path = strings.TrimRight(u.Path, "/") + suffix
 	u.Fragment = ""
 	return u.String(), nil
@@ -416,19 +426,15 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) error {
 			Message  string          `json:"message"`
 			Type     string          `json:"type"`
 			Code     json.RawMessage `json:"code"`
-			Metadata struct {
-				Reason string `json:"reason"`
-			} `json:"metadata"`
+			Metadata json.RawMessage `json:"metadata"`
 		} `json:"error"`
-		Metadata struct {
-			Reason string `json:"reason"`
-		} `json:"metadata"`
-		Detail json.RawMessage `json:"detail"`
+		Metadata json.RawMessage `json:"metadata"`
+		Detail   json.RawMessage `json:"detail"`
 	}
 	if err := json.Unmarshal(body, &errorResp); err == nil {
-		reason := strings.TrimSpace(errorResp.Error.Metadata.Reason)
+		reason := parseMetadataReason(errorResp.Error.Metadata)
 		if reason == "" {
-			reason = strings.TrimSpace(errorResp.Metadata.Reason)
+			reason = parseMetadataReason(errorResp.Metadata)
 		}
 		if errorResp.Error.Message != "" {
 			apiErr.Message = errorResp.Error.Message
@@ -450,6 +456,24 @@ func parseAPIError(statusCode int, headers http.Header, body []byte) error {
 	}
 	apiErr.Body = string(body)
 	return apiErr
+}
+
+func parseMetadataReason(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var meta struct {
+		Reason json.RawMessage `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return ""
+	}
+	var asString string
+	if err := json.Unmarshal(meta.Reason, &asString); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(asString)
 }
 
 func parseErrorCode(raw json.RawMessage) string {

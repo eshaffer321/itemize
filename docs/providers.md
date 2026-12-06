@@ -171,7 +171,7 @@ When Walmart splits a single order across multiple deliveries or card charges, `
 
 ## AI login (OpenRouter and ChatGPT)
 
-For 1-click browser sign-in without provisioning a developer API key manually, `itemize` supports OAuth PKCE logins stored in your OS keyring (or `0600` JSON fallback):
+For 1-click browser sign-in without provisioning a developer API key manually, `itemize` supports OAuth PKCE logins stored in your OS keyring (with a `0600` JSON file fallback on macOS and Linux; Windows requires the OS keyring):
 
 ### OpenRouter (free tier or paid models)
 

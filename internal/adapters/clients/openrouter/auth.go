@@ -13,15 +13,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmretry"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	"github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 )
 
 const (
-	openRouterCallbackPath = "/callback"
-	openRouterExchangePath = "/auth/keys"
-	openRouterFallbackHint = "run 'itemize auth login openrouter' to retry or set OPENROUTER_API_KEY"
+	openRouterCallbackPrefix = "/callback/"
+	openRouterExchangePath   = "/auth/keys"
+	openRouterFallbackHint   = "run 'itemize auth login openrouter' to retry or set OPENROUTER_API_KEY"
 )
 
 // AuthOptions configures AuthProvider for production and httptest usage.
@@ -89,9 +91,13 @@ func (p *AuthProvider) StartLogin(ctx context.Context, opts auth.LoginOptions) (
 	if err != nil {
 		return nil, err
 	}
+	callbackNonce, err := oauth.GenerateState()
+	if err != nil {
+		return nil, err
+	}
 
 	listener, err := oauth.StartLoopback(ctx, oauth.CallbackConfig{
-		CallbackPath:        openRouterCallbackPath,
+		CallbackPath:        openRouterCallbackPrefix + callbackNonce,
 		Timeout:             opts.Timeout,
 		ExpectedState:       state,
 		AllowStatelessError: true,
@@ -101,7 +107,12 @@ func (p *AuthProvider) StartLogin(ctx context.Context, opts auth.LoginOptions) (
 	}
 
 	redirectURI := listener.RedirectURI()
-	authURL, err := p.buildAuthorizeURL(redirectURI, pkce.Challenge, state)
+	callbackURL, err := callbackURLWithState(redirectURI, state)
+	if err != nil {
+		_ = listener.Close()
+		return nil, err
+	}
+	authURL, err := p.buildAuthorizeURL(callbackURL, pkce.Challenge)
 	if err != nil {
 		_ = listener.Close()
 		return nil, err
@@ -162,7 +173,9 @@ func (p *AuthProvider) Validate(ctx context.Context, rec *credentials.Record) er
 		HTTPClient: p.httpClient,
 		Logger:     p.logger,
 	})
-	info, err := c.CheckKey(ctx)
+	info, err := llmretry.Do(ctx, p.logger, func(retryCtx context.Context) (*KeyInfo, error) {
+		return c.CheckKey(retryCtx)
+	})
 	if err != nil {
 		return err
 	}
@@ -175,7 +188,18 @@ func (p *AuthProvider) Validate(ctx context.Context, rec *credentials.Record) er
 	return nil
 }
 
-func (p *AuthProvider) buildAuthorizeURL(callbackURL, challenge, state string) (string, error) {
+func callbackURLWithState(redirectURI, state string) (string, error) {
+	u, err := url.Parse(redirectURI)
+	if err != nil {
+		return "", fmt.Errorf("parse OpenRouter callback URI: %w", err)
+	}
+	q := u.Query()
+	q.Set("state", state)
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
+func (p *AuthProvider) buildAuthorizeURL(callbackURL, challenge string) (string, error) {
 	base, err := secureEndpointURL(p.authBaseURL, "", true)
 	if err != nil {
 		return "", err
@@ -191,7 +215,6 @@ func (p *AuthProvider) buildAuthorizeURL(callbackURL, challenge, state string) (
 	q.Set("callback_url", callbackURL)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
-	q.Set("state", state)
 	u.RawQuery = q.Encode()
 	return u.String(), nil
 }
@@ -258,13 +281,30 @@ func (p *AuthProvider) exchangeAuthorizationCode(ctx context.Context, code, code
 }
 
 func formatExchangeError(statusCode int, headers http.Header, body []byte) error {
-	baseErr := parseOpenRouterAPIError(statusCode, headers, body)
+	// Parse internally only to classify 403 hints; never echo upstream response
+	// bodies or messages in auth errors so echoed codes/tokens cannot leak.
+	parsedErr := parseOpenRouterAPIError(statusCode, headers, body)
+	var hintSource string
+	var apiErr *llmerr.APIError
+	if errors.As(parsedErr, &apiErr) {
+		hintSource = strings.ToLower(apiErr.Message + " " + apiErr.Code + " " + apiErr.Type + " " + apiErr.Body)
+	}
 	switch statusCode {
 	case http.StatusBadRequest:
-		return fmt.Errorf("OpenRouter code exchange rejected (expired/reused code or PKCE verifier mismatch, status 400): %w — run 'itemize auth login openrouter' to retry", baseErr)
+		return errors.New("OpenRouter code exchange rejected (expired/reused code or PKCE verifier mismatch, status 400) — run 'itemize auth login openrouter' to retry")
 	case http.StatusForbidden:
-		return fmt.Errorf("OpenRouter code exchange forbidden (session or account verification required on openrouter.ai, status 403): %w — verify your OpenRouter session and run 'itemize auth login openrouter'", baseErr)
+		if isExpiredOrInvalidCodeExchange(hintSource) {
+			return errors.New("OpenRouter code exchange rejected (expired or invalid authorization code, status 403) — run 'itemize auth login openrouter' to restart sign-in")
+		}
+		return errors.New("OpenRouter code exchange forbidden (session or account verification required on openrouter.ai, status 403) — verify your OpenRouter session and run 'itemize auth login openrouter'")
 	default:
-		return fmt.Errorf("OpenRouter code exchange failed: %w", baseErr)
+		return fmt.Errorf("OpenRouter code exchange failed (status %d) — run 'itemize auth login openrouter' to retry", statusCode)
 	}
+}
+
+func isExpiredOrInvalidCodeExchange(lower string) bool {
+	if strings.Contains(lower, "expired") || strings.Contains(lower, "verifier") || strings.Contains(lower, "reused") {
+		return true
+	}
+	return strings.Contains(lower, "invalid") && strings.Contains(lower, "code")
 }

@@ -273,12 +273,21 @@ func TestRunAuthCommand_OpenRouterGuidanceAndJSON(t *testing.T) {
 	svc.RegisterProvider(&fakeCLIAuthProvider{name: credentials.ProviderOpenRouter})
 	deps := AuthDeps{Store: store, Service: svc}
 
-	// Text login with default free model prints free-tier vs paid-model credits guidance.
+	// Text login with default free model prints saved model + free-tier vs paid-model credits guidance.
 	var out, errOut bytes.Buffer
 	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"login", "openrouter", "-no-browser"}, &out, &errOut))
+	assert.Contains(t, out.String(), "Saved OpenRouter model: openrouter/free")
 	assert.Contains(t, out.String(), "OpenRouter free tier (openrouter/free)")
 	assert.Contains(t, out.String(), "20 RPM / 50 RPD")
 	assert.Contains(t, out.String(), "require OpenRouter credits")
+
+	// When OPENROUTER_MODEL overrides the saved free model, login distinguishes saved vs effective model.
+	t.Setenv("OPENROUTER_MODEL", "anthropic/claude-haiku-4.5")
+	out.Reset()
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"login", "openrouter", "-no-browser"}, &out, &errOut))
+	assert.Contains(t, out.String(), "Saved OpenRouter model: openrouter/free (overridden by config/env to effective model anthropic/claude-haiku-4.5)")
+	assert.Contains(t, out.String(), "OpenRouter model anthropic/claude-haiku-4.5 requires OpenRouter credits")
+	t.Setenv("OPENROUTER_MODEL", "")
 
 	// Status in text mode notes free vs paid tier.
 	out.Reset()

@@ -50,6 +50,10 @@ func (e *APIError) IsRetryable() bool {
 	if e == nil {
 		return false
 	}
+	if e.StatusCode == http.StatusPaymentRequired &&
+		strings.EqualFold(strings.TrimSpace(e.Reason), "in_flight_budget_exhausted") {
+		return true
+	}
 	if e.StatusCode == http.StatusTooManyRequests && isTerminal429(e.Type, e.Code) {
 		return false
 	}

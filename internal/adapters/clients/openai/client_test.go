@@ -617,6 +617,20 @@ func TestParseAPIError_SIWCDetailPayload(t *testing.T) {
 		errTop := parseAPIError(http.StatusPaymentRequired, http.Header{}, []byte(`{"error":{"code":402,"message":"Busy"},"metadata":{"reason":"in_flight_budget_exhausted"}}`))
 		require.True(t, errors.As(errTop, &apiErr))
 		assert.Equal(t, "in_flight_budget_exhausted", apiErr.Reason)
+
+		errNonStringReason := parseAPIError(http.StatusTooManyRequests, http.Header{}, []byte(`{"error":{"code":"insufficient_quota","type":"insufficient_quota","message":"Out of quota","metadata":{"reason":123}}}`))
+		require.True(t, errors.As(errNonStringReason, &apiErr))
+		assert.Equal(t, "insufficient_quota", apiErr.Code)
+		assert.Equal(t, "Out of quota", apiErr.Message)
+		assert.Empty(t, apiErr.Reason)
+		assert.False(t, apiErr.IsRetryable())
+	})
+
+	t.Run("endpointURL preserves encoded slashes in base path", func(t *testing.T) {
+		c := NewClientWithBaseURL("sk-test", "https://proxy.example.com/tenant%2Fblue/v1/")
+		u, err := c.endpointURL("/chat/completions")
+		require.NoError(t, err)
+		assert.Equal(t, "https://proxy.example.com/tenant%2Fblue/v1/chat/completions", u)
 	})
 }
 

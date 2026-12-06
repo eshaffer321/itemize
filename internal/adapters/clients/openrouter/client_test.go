@@ -365,6 +365,9 @@ func TestClient_ChatErrorTranslation(t *testing.T) {
 		assert.Contains(t, err402InFlight.Error(), "in-flight budget limit reached")
 		assert.Contains(t, err402InFlight.Error(), "wait 5s (Retry-After) and retry")
 		assert.NotContains(t, err402InFlight.Error(), creditsURL)
+		var inFlightAPI *llmerr.APIError
+		require.True(t, errors.As(err402InFlight, &inFlightAPI))
+		assert.True(t, inFlightAPI.IsRetryable())
 
 		err402InFlightNoMsg := translateChatError(&llmerr.APIError{
 			Provider:   "OpenAI",
@@ -456,6 +459,51 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		assert.Equal(t, "https://proxy.example.com/tenant%2Fblue/api/v1/key", u)
 	})
 
+	t.Run("ClientOptions.HTTPClient applies to both HealthCheck and CreateChatCompletion", func(t *testing.T) {
+		var (
+			mu    sync.Mutex
+			paths []string
+		)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			paths = append(paths, r.URL.Path)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if r.URL.Path == "/api/v1/key" {
+				_, _ = io.WriteString(w, `{"data":{"is_free_tier":true}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+		defer srv.Close()
+
+		var rtCalls atomicBool
+		customClient := &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rtCalls.set(true)
+				return http.DefaultTransport.RoundTrip(req)
+			}),
+		}
+
+		c := NewClientWithOptions("sk-or-v1-test", ClientOptions{
+			BaseURL:    srv.URL + "/api/v1",
+			HTTPClient: customClient,
+		})
+		require.NoError(t, c.HealthCheck(context.Background()))
+		assert.True(t, rtCalls.get())
+
+		rtCalls.set(false)
+		_, err := c.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		assert.True(t, rtCalls.get(), "custom HTTPClient transport must also be used for CreateChatCompletion")
+
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, []string{"/api/v1/key", "/api/v1/chat/completions"}, paths)
+	})
+
 	t.Run("OnlineDetail covers free-without-counter and credits-without-limit", func(t *testing.T) {
 		c := NewClient("sk-or-v1-test")
 		assert.Equal(t, "", c.OnlineDetail())
@@ -528,4 +576,10 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		assert.Contains(t, translated.Error(), "plain error")
 		assert.Contains(t, translated.Error(), "itemize auth login openrouter")
 	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
