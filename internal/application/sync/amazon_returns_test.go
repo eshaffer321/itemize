@@ -254,3 +254,37 @@ func TestProcessAmazonReturnsGroupPreservesCacheSourceNeedsReviewAndThreshold(t 
 	require.Len(t, result.OrderReports, 1)
 	assert.Equal(t, 0.46, result.OrderReports[0].ReviewThreshold)
 }
+
+// If a refund's new match cannot be saved, its record still names the earlier credit.
+func TestProcessAmazonReturnsKeepsEarlierCreditWhenSaveFails(t *testing.T) {
+	now := time.Date(2026, time.July, 17, 15, 30, 0, 0, time.UTC)
+	issuedAt := time.Date(2026, time.July, 3, 0, 0, 0, 0, time.UTC)
+	for _, count := range []int{1, 2} {
+		var records []amazonprovider.ReturnRecord
+		var transactions []*monarch.Transaction
+		claims := NewTransactionClaims()
+		repo := storage.NewMockRepository()
+		repo.SaveRecordErr = errors.New("disk full")
+		for _, id := range []string{"1", "2"}[:count] {
+			records = append(records, amazonprovider.ReturnRecord{
+				OrderID: "112-1111111-2222222", RMAID: "RMA" + id, RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+				Items: []amazonprovider.ReturnedItem{{ASIN: "B0CUP", Name: "Cup", Price: 13.59}},
+			})
+			transactions = append(transactions, &monarch.Transaction{
+				ID: "new-" + id, Amount: 14.41, Date: toMonarchDate(issuedAt), Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Amazon"},
+			})
+			claims.claim("amazon-refund:RMA"+id, "earlier-"+id)
+		}
+		spl := splitter.NewSplitter(&mockCategorizer{categoryID: "kid-needs", categoryName: "Kid Needs"})
+		orchestrator := &Orchestrator{
+			amazonHandler: handlers.NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), nil, &mockSplitterAdapter{splitter: spl}, &processOrderTestMonarch{}, slog.Default()),
+			logger:        slog.Default(), storage: repo, claims: claims,
+		}
+		result := &Result{}
+		orchestrator.processAmazonReturns(context.Background(), records, transactions, claims, []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{LookbackDays: 14, Force: true}, now, result)
+		require.Equal(t, count, result.RefundProcessedCount)
+		used := claims.usedFor()
+		assert.True(t, used["earlier-1"])
+		assert.True(t, used["new-1"])
+	}
+}

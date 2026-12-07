@@ -56,12 +56,12 @@ type TransactionClaims struct {
 	tied map[string][]string
 
 	// processed has the orders that a run matched or reconciled, or tried to.
-	// unsaved has those among them whose record could not be saved.
+	// unsaved has those among them whose new match could not be saved in full.
 	processed, unsaved map[string]bool
 
 	// holding lists the recorded transactions that keep others from being matched
-	// without Monarch confirming it, and those that another order took. reported has those already named, with an
-	// empty transaction ID for an order's main one.
+	// without Monarch confirming it, and those that another order took. reported
+	// has those already named, with an empty transaction ID for an order's main one.
 	holding  []recordedTransaction
 	reported map[recordedKey]bool
 }
@@ -168,7 +168,7 @@ func (c *TransactionClaims) settle(used map[string]bool, matched, hasRefunds boo
 	if matched {
 		for _, orderID := range orderIDs {
 			if c.unsaved[orderID] {
-				continue // its record still names the earlier transaction
+				continue // storage still has the earlier transactions
 			}
 			for transactionID, owners := range c.owners {
 				if owners[orderID] && (hasRefunds || !c.refunds[orderID][transactionID]) {
@@ -452,7 +452,11 @@ func (o *Orchestrator) resolveRecords(
 				continue
 			}
 			matches[i], usedBy[i] = match, used
-			if days := daysApart(r.record, match); days < bestDays {
+			days := daysApart(r.record, match)
+			if carriesNotes(match, r.record) {
+				days = -1 // notes say more than dates
+			}
+			if days < bestDays {
 				best, bestDays = i, days
 			}
 		}
@@ -640,6 +644,7 @@ type expectedCharge struct {
 	orderID string
 	amounts []float64   // one of these
 	dates   []time.Time // of the order and, if known, of the charge
+	sum     bool        // of the order's reported charges, which the bank may post as one
 }
 
 func (e expectedCharge) daysFrom(transaction *monarch.Transaction) int {
@@ -697,7 +702,7 @@ func (c *TransactionClaims) expectedCharges() []expectedCharge {
 // can differ from the order total. If they cannot be read, it returns the total
 // and false.
 func chargesOf(order providers.Order) ([]expectedCharge, bool) {
-	known := true
+	known, sum := true, -1 // the index of the sum in amounts
 	amounts := [][]float64{{order.GetTotal()}}
 	if charged, ok := order.(interface{ GetFinalCharges() ([]float64, error) }); ok {
 		final, err := charged.GetFinalCharges()
@@ -710,7 +715,8 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 				reported += amount
 			}
 			if len(final) > 1 {
-				amounts = append(amounts, []float64{reported}) // the bank may post them as one
+				sum = len(amounts)
+				amounts = append(amounts, []float64{reported})
 			}
 			// Amazon can report a charge later than the bank does. Gift cards reduce
 			// the charge, but some promotions do not.
@@ -733,12 +739,33 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 	}
 	charges := make([]expectedCharge, len(amounts))
 	for i := range amounts {
-		charges[i] = expectedCharge{orderID: order.GetID(), amounts: amounts[i], dates: []time.Time{order.GetDate()}}
+		charges[i] = expectedCharge{orderID: order.GetID(), amounts: amounts[i], dates: []time.Time{order.GetDate()}, sum: i == sum}
 		if i < len(chargeDates) && !chargeDates[i].IsZero() {
 			charges[i].dates = append(charges[i].dates, chargeDates[i])
 		}
 	}
 	return charges, known
+}
+
+// withoutNeedlessSums leaves out the sum of an order's charges if each charge can
+// get a transaction of its own.
+func withoutNeedlessSums(charges []expectedCharge, transactions []*monarch.Transaction) []expectedCharge {
+	var needed []expectedCharge
+	for _, e := range charges {
+		if e.sum {
+			var separate []expectedCharge
+			for _, other := range charges {
+				if other.orderID == e.orderID && !other.sum {
+					separate = append(separate, other)
+				}
+			}
+			if mostMatches(separate, transactions) == len(separate) {
+				continue
+			}
+		}
+		needed = append(needed, e)
+	}
+	return needed
 }
 
 // mostMatches returns how many of the charges can each get a transaction of
@@ -784,8 +811,15 @@ func (c *TransactionClaims) rivalFor(r recordedTransaction, match *monarch.Trans
 	if carriesNotes(match, r.record) {
 		return ""
 	}
+	taken := c.taken()
+	var others []*monarch.Transaction
+	for _, transaction := range transactions {
+		if transaction != nil && transaction.ID != match.ID && !transaction.IsSplitTransaction && !taken[transaction.ID] && c.tied[transaction.ID] == nil {
+			others = append(others, transaction)
+		}
+	}
 	rival := ""
-	charges := c.expectedCharges()
+	charges := withoutNeedlessSums(c.expectedCharges(), others)
 	for _, e := range charges {
 		if e.fits(match) && e.daysFrom(match) <= calendarDays(r.orderDate, match.Date.Time) {
 			rival = e.orderID
@@ -794,13 +828,6 @@ func (c *TransactionClaims) rivalFor(r recordedTransaction, match *monarch.Trans
 	}
 	if rival == "" {
 		return ""
-	}
-	taken := c.taken()
-	var others []*monarch.Transaction
-	for _, transaction := range transactions {
-		if transaction != nil && transaction.ID != match.ID && !transaction.IsSplitTransaction && !taken[transaction.ID] && c.tied[transaction.ID] == nil {
-			others = append(others, transaction)
-		}
 	}
 	if mostMatches(charges, others) == mostMatches(charges, append([]*monarch.Transaction{match}, others...)) {
 		return ""
@@ -971,7 +998,7 @@ func (o *Orchestrator) unresolvedReason(record *storage.ProcessingRecord, res re
 			return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s, whose transaction is gone too; this settles when the other charge posts. If one of the orders was canceled, run `itemize undo %s` or `itemize undo %s` for that one, then sync again",
 				res.transaction.ID, res.rival, record.OrderID, res.rival)
 		}
-		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s; this settles when the other charge posts. If order %s will never post, run a sync without -dry-run that includes it, then `itemize unmatched dismiss %s`. If this order's charge was canceled, run `itemize undo %s`, then `itemize %s -order-id %s`",
+		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s; this settles when the other charge posts. If order %s will never post, run a sync without -dry-run that includes it, then `itemize unmatched dismiss %s`. If this order's charge was canceled, run `itemize undo %s`, then `itemize %s -order-id %s` (with -account if that order is in another account)",
 			res.transaction.ID, res.rival, res.rival, res.rival, record.OrderID, o.provider.Name(), res.rival)
 	case resolutionFound:
 		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s is assumed to have replaced it; if that is wrong, %s",

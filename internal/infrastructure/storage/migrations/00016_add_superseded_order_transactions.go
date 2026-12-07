@@ -37,10 +37,12 @@ var supersedeStatements = []string{
 	                 WHERE later.order_id = order_transactions.order_id
 	                   AND later.id > order_transactions.id
 	                   AND later.role != 'posted_replacement'
-	                   AND COALESCE(later.run_id, 0) != COALESCE(order_transactions.run_id, 0)))`,
+	                   AND (order_transactions.run_id IS NULL
+	                        OR COALESCE(later.run_id, 0) != order_transactions.run_id)))`,
 
 	// Rows from a match that a later one (-force) replaced. A later match
-	// without refunds leaves the earlier refund credits with the order.
+	// without refunds leaves the earlier refund credits with the order. If the
+	// record still names an earlier transaction, the later match was not saved.
 	`UPDATE order_transactions SET superseded_at = CURRENT_TIMESTAMP
 	 WHERE superseded_at IS NULL AND EXISTS (
 	         SELECT 1 FROM order_transactions later
@@ -49,7 +51,17 @@ var supersedeStatements = []string{
 	           AND later.id > order_transactions.id
 	           AND COALESCE(later.run_id, 0) != COALESCE(order_transactions.run_id, 0)
 	           AND later.role != 'posted_replacement'
-	           AND (order_transactions.role != 'refund' OR later.role = 'refund'))`,
+	           AND (order_transactions.role != 'refund' OR later.role = 'refund')
+	           AND NOT EXISTS (
+	                 SELECT 1 FROM processing_records pr
+	                 WHERE pr.order_id = later.order_id
+	                   AND EXISTS (
+	                         SELECT 1 FROM order_transactions named
+	                         WHERE named.order_id = pr.order_id AND named.transaction_id = pr.transaction_id)
+	                   AND NOT EXISTS (
+	                         SELECT 1 FROM order_transactions named
+	                         WHERE named.order_id = pr.order_id AND named.transaction_id = pr.transaction_id
+	                           AND (named.id >= later.id OR COALESCE(named.run_id, 0) = COALESCE(later.run_id, 0)))))`,
 
 	// Pending transactions that posted under a new ID: the main row of a match
 	// (its first) and earlier replacements, when the record names another one.

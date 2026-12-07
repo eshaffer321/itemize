@@ -190,6 +190,7 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 				Status:        "success",
 			}))
 			assert.True(t, repo.IsProcessed("ORD-1"))
+			assert.Equal(t, []string{"TXN-1"}, claimedBy(t, repo, "ORD-1"), "the undone match stays released")
 			snapsAfterResync, err := repo.GetTransactionSnapshots("ORD-1")
 			require.NoError(t, err)
 			require.Len(t, snapsAfterResync, 1)

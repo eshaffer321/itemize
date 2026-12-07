@@ -89,7 +89,9 @@ func (o *Orchestrator) processAmazonReturns(
 		refundCtx := withAuditContext(ctx, refund.GetID(), opts.DryRun)
 		used := claims.usedFor(refund.GetID())
 		processed, err := o.amazonHandler.ProcessRefund(refundCtx, refund, transactions, used, catCategories, monarchCategories, opts.DryRun)
-		o.warnLeftBehind(claims.settle(used, err == nil && processed.Processed, false, refund.GetID()), refund.GetID())
+		if err != nil || !processed.Processed {
+			claims.settle(used, false, false, refund.GetID())
+		}
 		if err != nil {
 			result.ErrorCount++
 			wrapped := fmt.Errorf("amazon refund %s (order %s, $%.2f): %w", record.RMAID, record.OrderID, record.RefundAmount, err)
@@ -135,6 +137,7 @@ func (o *Orchestrator) processAmazonReturns(
 		if processed.Processed {
 			result.RefundProcessedCount++
 			o.recordSuccessWithResult(refund, processed.Transaction, processed.Splits, 1, opts.DryRun, processed, nil)
+			o.warnLeftBehind(claims.settle(used, true, false, refund.GetID()), refund.GetID())
 			o.persistReview(processed.Review)
 			refundReport := buildOrderReportFromHandlerResult(refund, processed, nil, categoryNameLookup(monarchCategories))
 			refundReport.OrderID = record.OrderID
@@ -166,7 +169,9 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	used := claims.usedFor(memberIDs...)
 	processed, skipReason, err := o.amazonHandler.ProcessRefundGroup(groupCtx, refunds, transactions, used, catCategories, monarchCategories, opts.DryRun)
 	// The members share the credits: nothing tells which one belongs to which.
-	o.warnLeftBehind(claims.settle(used, err == nil && skipReason == "", false, memberIDs...), memberIDs...)
+	defer func() {
+		o.warnLeftBehind(claims.settle(used, err == nil && skipReason == "", false, memberIDs...), memberIDs...)
+	}()
 	if err != nil {
 		result.ErrorCount++
 		wrapped := fmt.Errorf("amazon refund group %s: %w", groupKey, err)

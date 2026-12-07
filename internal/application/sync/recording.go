@@ -190,7 +190,8 @@ func (o *Orchestrator) recordPending(order providers.Order, reason string) {
 	}
 }
 
-// recordSuccessWithResult records a successful processing with optional handler result and multi-delivery info
+// recordSuccessWithResult records a successful processing with optional handler result and multi-delivery info.
+// It reports whether the record was saved.
 func (o *Orchestrator) recordSuccessWithResult(
 	order providers.Order,
 	transaction *monarch.Transaction,
@@ -199,7 +200,7 @@ func (o *Orchestrator) recordSuccessWithResult(
 	dryRun bool,
 	result *handlers.ProcessResult,
 	multiDeliveryInfo *storage.MultiDeliveryInfo,
-) {
+) bool {
 	if o.storage != nil {
 		itemsToRecord := order.GetItems()
 		if result != nil && len(result.RecordedItems) > 0 {
@@ -262,17 +263,28 @@ func (o *Orchestrator) recordSuccessWithResult(
 
 		o.populateRecordAudit(order, record)
 
+		if o.claims != nil {
+			delete(o.claims.unsaved, order.GetID())
+		}
+		if o.claims != nil && result != nil {
+			for _, refund := range result.Refunds {
+				if refund.Transaction != nil {
+					addTo(o.claims.refunds, order.GetID(), refund.Transaction.ID)
+				}
+			}
+		}
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save success record", "order_id", order.GetID(), "error", err)
 			if o.claims != nil {
 				o.claims.unsaved[order.GetID()] = true
 			}
-			return // what the order owns must agree with its record
+			return false // what the order owns must agree with its record
 		}
 		if !dryRun {
 			o.recordOrderTransactions(order, record, result)
 		}
 	}
+	return true
 }
 
 func (o *Orchestrator) populateRecordAudit(order providers.Order, record *storage.ProcessingRecord) {
@@ -325,6 +337,9 @@ func (o *Orchestrator) recordOrderTransactions(order providers.Order, record *st
 	}
 	if err := o.storage.ReplaceOrderTransactions(order.GetID(), txns); err != nil {
 		o.logger.Error("Failed to save order transactions", "order_id", order.GetID(), "error", err)
+		if o.claims != nil {
+			o.claims.unsaved[order.GetID()] = true
+		}
 	}
 }
 

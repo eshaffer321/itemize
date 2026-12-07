@@ -149,6 +149,18 @@ func TestMigration_MarksOutOfDateOrderTransactions(t *testing.T) {
 	row(2, "split", "s1-posted", "posted_replacement")
 	row(3, "split", "s1-posted", "posted_replacement")
 
+	record("save-failed", "success", "k1") // the record of run 2 was not saved
+	row(1, "save-failed", "k1", "reconciled")
+	row(1, "save-failed", "k2", "reconciled")
+	row(2, "save-failed", "k3", "matched")
+
+	record("untracked", "success", "t2") // undone between two syncs without a run ID
+	row(1, "untracked", "t1", "matched")
+	row(1, "untracked", "t-credit", "refund")
+	exec(`INSERT INTO processing_attempts (order_id, status, created_at) VALUES ('untracked', 'reverted', '2026-01-02 00:00:00')`)
+	row(3, "untracked", "t2", "matched")
+	exec(`UPDATE order_transactions SET run_id = NULL WHERE order_id = 'untracked'`)
+
 	record("unmatched-again", "pending", "") // undone, then synced without a match
 	exec(`INSERT INTO processing_attempts (order_id, status) VALUES ('unmatched-again', 'reverted')`)
 	record("failed", "failed", "")
@@ -165,6 +177,9 @@ func TestMigration_MarksOutOfDateOrderTransactions(t *testing.T) {
 	assert.Equal(t, []string{"f2", "f-credit/refund"}, claimedBy(t, store, "forced"))
 	assert.Equal(t, []string{"p-posted", "p-credit/refund"}, claimedBy(t, store, "posted"))
 	assert.Equal(t, []string{"s1-posted", "s2/reconciled"}, claimedBy(t, store, "split"))
+
+	assert.Equal(t, []string{"k1", "k2/reconciled"}, claimedBy(t, store, "save-failed"))
+	assert.Equal(t, []string{"t2"}, claimedBy(t, store, "untracked"))
 
 	// Undone orders can be listed as unmatched again.
 	for orderID, kept := range map[string]bool{"undone": false, "unmatched-again": false, "failed": true, "posted": true} {

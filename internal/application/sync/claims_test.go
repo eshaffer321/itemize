@@ -11,6 +11,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/undo"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -1337,4 +1338,92 @@ func TestClaims_UndoChecksEveryIDOfATransaction(t *testing.T) {
 	assert.Empty(t, f.txSvc.calls)
 	require.Len(t, plan.Actions, 1)
 	assert.Equal(t, undo.ActionOwnedByOtherOrder, plan.Actions[0].Kind)
+}
+
+// Notes that a sync wrote identify a transaction better than its date does.
+func TestClaims_NotesDecideBeforeDates(t *testing.T) {
+	f := newClaimFixture(t)
+	f.vanish(map[string]int{"A": 0, "B": 2})
+	record, err := f.store.GetRecord("A")
+	require.NoError(t, err)
+	record.MonarchNotes = "notes of A"
+	require.NoError(t, f.store.SaveRecord(record))
+	f.addTx("TX-A", 2, false)
+	f.txSvc.txns["TX-A"].Notes = "notes of A"
+	f.addTx("TX-B", 3, false)
+	f.sync(Options{}, f.order("B", 2), f.order("A", 0))
+	assert.Equal(t, "TX-A", f.owner("A"))
+	assert.Equal(t, "TX-B", f.owner("B"))
+}
+
+// The bank shows either the separate charges or their sum, not both.
+func TestClaims_SumIsNotExpectedBesideItsCharges(t *testing.T) {
+	f := newClaimFixture(t)
+	f.vanish(map[string]int{"OLD": 0})
+	f.addTx("TX", 3, false)
+	for id, amount := range map[string]float64{"TX-60": -60, "TX-50": -50} {
+		f.addTx(id, 3, false)
+		f.txSvc.txns[id].Amount = amount
+	}
+	f.sync(Options{}, f.order("OLD", 0), chargedOrder{f.order("NEW", 3), []float64{60, 50}, nil})
+	assert.Equal(t, "TX", f.owner("OLD"))
+}
+
+type failingReplace struct{ storage.Repository }
+
+func (failingReplace) ReplaceOrderTransactions(string, []storage.OrderTransaction) error {
+	return errors.New("disk full")
+}
+
+// If the new rows cannot be saved, the earlier ones still count in storage.
+func TestClaims_FailedRowsKeepEarlierTransactions(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("TX-1", 0, false)
+	f.sync(Options{}, f.order("A", 3))
+	f.addTx("TX-2", 3, false)
+	f.orch.storage = failingReplace{f.store}
+	claims := NewTransactionClaims()
+	f.sync(Options{Force: true, Claims: claims}, f.order("A", 3))
+	assert.True(t, claims.owners["TX-1"]["A"])
+	assert.True(t, claims.owners["TX-2"]["A"])
+}
+
+// Storage keeps the refund credits of a match when the next one has none.
+func TestClaims_RefundCreditOfThisRunIsKept(t *testing.T) {
+	f := newClaimFixture(t)
+	f.orch.claims = NewTransactionClaims()
+	credit := &monarch.Transaction{ID: "CREDIT", Amount: 20}
+	f.orch.recordSuccessWithResult(f.order("A", 0), &monarch.Transaction{ID: "TX", Amount: -110}, nil, 1, false,
+		&handlers.ProcessResult{Transaction: &monarch.Transaction{ID: "TX"}, Refunds: []handlers.RefundProcessResult{{Transaction: credit}}}, nil)
+	f.orch.claims.settle(map[string]bool{"TX": true, "CREDIT": true}, true, true, "A")
+	f.orch.claims.settle(map[string]bool{"TX": true}, true, false, "A")
+	assert.True(t, f.orch.claims.owners["CREDIT"]["A"])
+}
+
+// The flag for a failed save must not outlive the next one that works.
+func TestClaims_LaterSaveReleasesEarlierTransaction(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("TX-1", 0, false)
+	f.sync(Options{}, f.order("A", 3))
+	f.addTx("TX-2", 3, false)
+	claims := NewTransactionClaims()
+	f.orch.storage = failingSaves{f.store, "A"}
+	f.sync(Options{Force: true, Claims: claims}, f.order("A", 3))
+	f.orch.storage = f.store
+	f.sync(Options{Force: true, Claims: claims}, f.order("A", 3), f.order("B", 0))
+	assert.Equal(t, "TX-2", f.owner("A"))
+	assert.Equal(t, "TX-1", f.owner("B"))
+}
+
+// Only a saved match settles an unmatched order.
+func TestClaims_FailedSaveLeavesOrderUnmatched(t *testing.T) {
+	f := newClaimFixture(t)
+	f.sync(Options{}, f.order("NEW", 0))
+	f.addTx("TX", 0, false)
+	f.orch.storage = failingSaves{f.store, "NEW"}
+	f.sync(Options{}, f.order("NEW", 0))
+	entry, err := f.store.GetUnmatchedOrder("NEW")
+	require.NoError(t, err)
+	require.NotNil(t, entry)
+	assert.Equal(t, storage.UnmatchedStateOpen, entry.State)
 }
