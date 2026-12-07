@@ -1386,6 +1386,8 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 		t.Setenv("OPENAI_APIKEY", "")
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("MONARCH_SYNC_TAG", "")
 
 		cfg := &config.Config{
@@ -1478,6 +1480,8 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 		t.Setenv("OPENAI_APIKEY", "")
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("MONARCH_SYNC_TAG", "")
 
 		meta := buildSyncTelemetryMeta(nil, "single", "walmart", "", SyncFlags{})
@@ -1492,6 +1496,8 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 		t.Setenv("OPENAI_API_KEY", "sk-openai-test")
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("MONARCH_SYNC_TAG", "itemized")
 
 		disabled := false
@@ -1529,6 +1535,8 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 		t.Setenv("OPENAI_BASE_URL", "")
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 
 		cliMeta := buildSyncTelemetryMeta(&config.Config{
