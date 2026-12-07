@@ -405,7 +405,8 @@ func TestTerminalReviewer_UnassignedBlockedUntilEditedAndPreviewSplitsProportion
 			r.Result.Categorizations[1].Confidence = 0.60
 			r.Result.Categorizations[2].Confidence = 0.60
 		})
-		// At threshold 0.46, 0.60 is NOT flagged with ?0.60
+		// At threshold 0.46, 0.60 is NOT flagged for review
+		assert.NotContains(t, out, "review · 60%")
 		assert.NotContains(t, out, "?0.60")
 	})
 

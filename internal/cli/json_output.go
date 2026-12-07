@@ -447,10 +447,10 @@ func itemNeedsReview(item sync.ItemReport, threshold float64) bool {
 	if item.NeedsReview {
 		return true
 	}
-	if item.Source == categorizer.SourceLLM && item.Confidence < threshold {
+	if item.Source == categorizer.SourceLLM && (item.ConfidenceUnknown || item.Confidence < threshold) {
 		return true
 	}
-	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && item.Confidence < threshold {
+	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && (item.ConfidenceUnknown || item.Confidence < threshold) {
 		return true
 	}
 	return false

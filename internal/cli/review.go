@@ -247,13 +247,14 @@ func proposalSplits(res *splitter.SplitResult, txAmount float64) []sync.SplitRep
 		subtotalByCat[catID] += absPrice
 		totalAbsSub += absPrice
 		sr.Items = append(sr.Items, sync.ItemReport{
-			Name:        item.Name,
-			Price:       item.Price,
-			Quantity:    item.Quantity,
-			Source:      cat.Source,
-			CacheSource: cat.CacheSource,
-			Confidence:  cat.Confidence,
-			NeedsReview: cat.NeedsReview,
+			Name:              item.Name,
+			Price:             item.Price,
+			Quantity:          item.Quantity,
+			Source:            cat.Source,
+			CacheSource:       cat.CacheSource,
+			Confidence:        cat.Confidence,
+			ConfidenceUnknown: cat.ConfidenceUnknown,
+			NeedsReview:       cat.NeedsReview,
 		})
 	}
 	if len(res.Splits) == 0 {
