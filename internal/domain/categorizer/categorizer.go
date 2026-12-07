@@ -418,6 +418,10 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 	for j, origIdx := range uncachedIndices {
 		origItem := items[origIdx]
 		if j >= len(resp.Decisions) {
+			if fallback, ok := legacyFallbacks[origIdx]; ok {
+				result.Categorizations[origIdx] = fallback
+				continue
+			}
 			result.Categorizations[origIdx] = ItemCategorization{
 				ItemName:    origItem.Name,
 				Source:      SourceLLM,
@@ -433,6 +437,10 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		}
 
 		if src == SourceNone && strings.TrimSpace(dec.CategoryID) == "" && strings.TrimSpace(dec.CategoryName) == "" {
+			if fallback, ok := legacyFallbacks[origIdx]; ok {
+				result.Categorizations[origIdx] = fallback
+				continue
+			}
 			result.Categorizations[origIdx] = ItemCategorization{
 				ItemName:    origItem.Name,
 				Source:      SourceNone,
@@ -457,6 +465,10 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		} else if matched, ok := categoryByName[strings.ToLower(strings.TrimSpace(cat.CategoryName))]; ok {
 			cat.CategoryID = matched.ID
 			cat.CategoryName = matched.Name
+		} else if fallback, ok := legacyFallbacks[origIdx]; ok {
+			// Optional legacy rescore returned no usable category; keep the cached category.
+			result.Categorizations[origIdx] = fallback
+			continue
 		} else {
 			// No valid match — zero out the ID and confidence so callers know
 			// to skip category update and -review-low flags the item.

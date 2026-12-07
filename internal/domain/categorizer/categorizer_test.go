@@ -1446,6 +1446,101 @@ func TestCategorizer_RescoresLegacyUnscoredLLMCacheEntries(t *testing.T) {
 		assert.Contains(t, err.Error(), "upstream 503 outage")
 	})
 
+	t.Run("unusable rescore decisions restore legacy cached category while valid replacements persist", func(t *testing.T) {
+		cases := []struct {
+			name string
+			resp *ClassifyResponse
+		}{
+			{
+				name: "empty NeedsReview decision (e.g. ChatBackend missing item)",
+				resp: &ClassifyResponse{
+					Model:     "gpt-6-luna",
+					Decisions: []ItemDecision{{NeedsReview: true, Source: SourceLLM}},
+				},
+			},
+			{
+				name: "short Decisions slice",
+				resp: &ClassifyResponse{
+					Model:     "gpt-6-luna",
+					Decisions: nil,
+				},
+			},
+			{
+				name: "SourceNone empty decision",
+				resp: &ClassifyResponse{
+					Model:     "gpt-6-luna",
+					Decisions: []ItemDecision{{Source: SourceNone, NeedsReview: true}},
+				},
+			},
+			{
+				name: "unknown category ID",
+				resp: &ClassifyResponse{
+					Model:     "gpt-6-luna",
+					Decisions: []ItemDecision{{CategoryID: "cat_deleted", CategoryName: "Nonexistent", Confidence: 0.9, Source: SourceLLM}},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cache := NewMemoryCache()
+				cache.store["whole milk"] = CachedEntry{
+					CategoryID:    "cat_groc",
+					Source:        SourceLLM,
+					HasConfidence: false,
+				}
+				backend := &stubBackend{
+					info: BackendInfo{Provider: "openai", Model: "gpt-6-luna"},
+					classify: func(_ context.Context, _ ClassifyRequest) (*ClassifyResponse, error) {
+						return tc.resp, nil
+					},
+				}
+
+				cat := NewCategorizerWithBackend(backend, cache)
+				res, err := cat.CategorizeItems(context.Background(), []Item{{Name: "WHOLE MILK", Price: 19.14}}, categories)
+				require.NoError(t, err)
+				require.Len(t, res.Categorizations, 1)
+				assert.Equal(t, SourceCache, res.Categorizations[0].Source)
+				assert.Equal(t, SourceLLM, res.Categorizations[0].CacheSource)
+				assert.Equal(t, "cat_groc", res.Categorizations[0].CategoryID)
+				assert.Equal(t, "Groceries", res.Categorizations[0].CategoryName)
+				assert.True(t, res.Categorizations[0].ConfidenceUnknown)
+				assert.True(t, IsLowConfidence(res.Categorizations[0], LowConfidenceThreshold))
+
+				// Unusable rescore must not overwrite the legacy cache entry.
+				entry, ok := cache.GetEntry("whole milk")
+				require.True(t, ok)
+				assert.Equal(t, "cat_groc", entry.CategoryID)
+				assert.False(t, entry.HasConfidence)
+			})
+		}
+
+		// Valid replacement with a real category (even NeedsReview=true) is kept instead of fallback.
+		cache := NewMemoryCache()
+		cache.store["whole milk"] = CachedEntry{
+			CategoryID:    "cat_groc",
+			Source:        SourceLLM,
+			HasConfidence: false,
+		}
+		backend := &stubBackend{
+			info: BackendInfo{Provider: "openai-decisions", Model: "gpt-6-luna"},
+			classify: func(_ context.Context, _ ClassifyRequest) (*ClassifyResponse, error) {
+				return &ClassifyResponse{
+					Model: "gpt-6-luna",
+					Decisions: []ItemDecision{
+						{CategoryID: "cat_gas", CategoryName: "Car Gas", Confidence: 0.42, NeedsReview: true, Source: SourceLLM},
+					},
+				}, nil
+			},
+		}
+		cat := NewCategorizerWithBackend(backend, cache)
+		res, err := cat.CategorizeItems(context.Background(), []Item{{Name: "WHOLE MILK", Price: 19.14}}, categories)
+		require.NoError(t, err)
+		assert.Equal(t, SourceLLM, res.Categorizations[0].Source)
+		assert.Equal(t, "cat_gas", res.Categorizations[0].CategoryID)
+		assert.True(t, res.Categorizations[0].NeedsReview)
+	})
+
 	t.Run("clampConfidence bounds NaN, Inf, and out-of-range values", func(t *testing.T) {
 		assert.Equal(t, 0.0, clampConfidence(math.NaN()))
 		assert.Equal(t, 0.0, clampConfidence(math.Inf(-1)))
