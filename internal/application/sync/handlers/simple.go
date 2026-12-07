@@ -27,6 +27,7 @@ type SimpleHandler struct {
 
 // SetSyncMetadata configures NeedsReview and optional sync-tag behavior.
 func (h *SimpleHandler) SetSyncMetadata(cfg SyncMetadataConfig) {
+	cfg.RequireSnapshot = true // each order has one transaction and one write
 	h.syncMeta = cfg
 }
 

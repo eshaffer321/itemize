@@ -367,3 +367,25 @@ func TestApply_RecordsPreMutationSnapshotBeforeWrites(t *testing.T) {
 		assert.Equal(t, "cat-shop", captured[0].OriginalCategoryID)
 	})
 }
+
+// Undo needs the snapshot. Without it the simple handler writes nothing; other
+// handlers may already have consolidated charges, so they finish the order.
+func TestApply_SnapshotFailure(t *testing.T) {
+	ctx, errDisk := context.Background(), errors.New("disk full")
+	cfg := SyncMetadataConfig{RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return errDisk }}
+	simple := &SimpleHandler{}
+	simple.SetSyncMetadata(cfg)
+	tx := &monarch.Transaction{ID: "txn-1", Amount: 110}
+	splits := []*monarch.TransactionSplit{{CategoryID: "a", Amount: 60}, {CategoryID: "b", Amount: 50}}
+
+	mc := &simpleTestMonarch{}
+	require.ErrorIs(t, ApplySingleTransaction(ctx, mc, tx, nil, false, simple.syncMeta, nil, "ORD-1"), errDisk)
+	require.ErrorIs(t, ApplySplitTransaction(ctx, mc, tx, splits, false, simple.syncMeta, nil, "ORD-1"), errDisk)
+	assert.False(t, mc.updateCalled)
+	assert.False(t, mc.updateSplitsCaled)
+
+	require.NoError(t, ApplySingleTransaction(ctx, mc, tx, nil, false, cfg, nil, "ORD-1"))
+	require.NoError(t, ApplySplitTransaction(ctx, mc, tx, splits, false, cfg, nil, "ORD-1"))
+	assert.True(t, mc.updateCalled)
+	assert.True(t, mc.updateSplitsCaled)
+}

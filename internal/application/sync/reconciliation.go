@@ -519,6 +519,10 @@ func recordCategorizations(record *storage.ProcessingRecord) []categorizer.ItemC
 	return cats
 }
 
+// findPostedReplacement returns the posted transaction that replaced a record's
+// vanished one, or nil, and whether the choice was ambiguous. It never returns a
+// used transaction. Used ones still count as candidates: that one belongs to
+// another order does not prove that the other belongs to this one.
 func findPostedReplacement(
 	record *storage.ProcessingRecord,
 	transactions []*monarch.Transaction,
@@ -526,7 +530,7 @@ func findPostedReplacement(
 ) (*monarch.Transaction, bool) {
 	var candidates []*monarch.Transaction
 	for _, transaction := range transactions {
-		if transaction == nil || transaction.Pending || transaction.IsSplitTransaction || usedTransactionIDs[transaction.ID] {
+		if transaction == nil || transaction.Pending || transaction.IsSplitTransaction {
 			continue
 		}
 		if !matchesRecordedAmount(record, transaction) {
@@ -541,8 +545,14 @@ func findPostedReplacement(
 		candidates = append(candidates, transaction)
 	}
 
+	unlessUsed := func(transaction *monarch.Transaction) *monarch.Transaction {
+		if usedTransactionIDs[transaction.ID] {
+			return nil
+		}
+		return transaction
+	}
 	if len(candidates) == 1 {
-		return candidates[0], false
+		return unlessUsed(candidates[0]), false
 	}
 	if record.MonarchNotes != "" {
 		var noteMatch *monarch.Transaction
@@ -556,7 +566,7 @@ func findPostedReplacement(
 			noteMatch = candidate
 		}
 		if noteMatch != nil {
-			return noteMatch, false
+			return unlessUsed(noteMatch), false
 		}
 	}
 	return nil, len(candidates) > 1

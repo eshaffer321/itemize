@@ -147,6 +147,8 @@ func TestProvider_FetchOrders_SkipsRefundsThatDoNotAddUp(t *testing.T) {
 				hdgo.LineItem{Description: "Saw", CurrentQuantity: 1, TotalPrice: 500},
 				hdgo.LineItem{Description: "Drill", ReturnedQuantity: 1, ReturnedTotalPrice: 100},
 				hdgo.LineItem{Description: "Paint", ReturnedQuantity: 1})},
+		"online, item missing within the shipping charge": {onlineReturn("WN1", "2026-01-20", -115),
+			returned(hdgo.OrderDetail{TaxTotalAmount: 10, ShippingCharge: 8, ReturnTotal: -115}, 100)},
 		"online, no returned items": {onlineReturn("WN1", "2026-01-20", -110),
 			returned(hdgo.OrderDetail{TaxTotalAmount: 200, ReturnTotal: -110}, 0)},
 		"in-store, items missing": {instoreReturnSummary(-44),
@@ -204,13 +206,17 @@ func TestProvider_InstoreExchangePurchaseIsSkipped(t *testing.T) {
 	assert.ErrorContains(t, err, "exchange")
 }
 
-// Shipping can be refunded along with the items.
-func TestNewRefundOrder_RefundedShipping(t *testing.T) {
-	r, err := newRefundOrder(onlineReturn("WN1", "2026-01-20", -118), linesDetail(
-		hdgo.OrderDetail{TaxTotalAmount: 10, ShippingCharge: 8, ReturnTotal: -118},
-		hdgo.LineItem{Description: "Drill", ReturnedQuantity: 1, ReturnedTotalPrice: 100}))
-	require.NoError(t, err)
-	assert.InDelta(t, 18, r.GetTax(), 0.001)
+// Shipping is refunded along with the items in full or not at all.
+func TestNewRefundOrder_Shipping(t *testing.T) {
+	for name, refund := range map[string]float64{"kept": 110, "refunded": 118} {
+		t.Run(name, func(t *testing.T) {
+			r, err := newRefundOrder(onlineReturn("WN1", "2026-01-20", -refund), linesDetail(
+				hdgo.OrderDetail{TaxTotalAmount: 10, ShippingCharge: 8, ReturnTotal: -refund},
+				hdgo.LineItem{Description: "Drill", ReturnedQuantity: 1, ReturnedTotalPrice: 100}))
+			require.NoError(t, err)
+			assert.InDelta(t, refund-100, r.GetTax(), 0.001)
+		})
+	}
 }
 
 func TestRefundID_RequiresDate(t *testing.T) {

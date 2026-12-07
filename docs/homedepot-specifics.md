@@ -93,7 +93,7 @@ Online returns reuse the purchase's order number, and their details describe the
 itemize skips a refund with a warning, and leaves the credit for you to categorize, when it cannot tell which items the refund covers:
 
 - The online order has several returns. Home Depot reports returned items for the whole order, not for each refund. If the first refund had not been matched before the second return, categorize both by hand.
-- The returned items do not add up to the refund, for example because the receipt is missing a line.
+- The returned items and their tax do not add up to the refund, for example because the receipt is missing a line. Shipping counts only when all of it was refunded, and the tax must fit the returned items' share of the order's tax.
 - The in-store receipt is an exchange.
 
 A credit that posts more than 5 days from the return date stays unmatched. If two refunds of the same amount are within 5 days of each other and only one credit has posted, the newer refund can take the older one's credit; check both in Monarch.

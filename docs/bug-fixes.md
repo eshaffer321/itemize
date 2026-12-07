@@ -24,10 +24,29 @@ When a pending transaction disappeared from Monarch, itemize looked for a posted
 `matchesRecordedAmount` compared absolute amounts, and `findPostedReplacement` ignored transactions already in use.
 
 **Fix Applied:**
-Replacement matching compares signed amounts and skips transactions in use.
+Replacement matching compares signed amounts and never picks a transaction in use. If a used and an unused transaction both fit, the order stays pending unless its notes identify the unused one. It can stay pending until you handle it by hand.
 
 **Remaining Limit:**
 A synced order that is fetched in the same run but processed later is not reserved yet, so its transaction can still be taken by another order of the same amount.
+
+---
+
+### 2026-12-07: Monarch was updated even when the undo snapshot could not be saved
+
+**Description:**
+Before changing a transaction, itemize saves its original category, notes and tags so that `itemize undo` can restore them. If saving failed, itemize logged a warning and changed the transaction anyway, so undo could not restore it.
+
+**Test Case:**
+- `TestApply_SnapshotFailure` (`internal/application/sync/handlers/monarch_sync_test.go`)
+
+**Root Cause:**
+`ApplySingleTransaction` and `ApplySplitTransaction` treated a snapshot error as a warning.
+
+**Fix Applied:**
+For Costco, Target and Home Depot, both return the error before writing to Monarch. The order is reported as failed and retried on the next sync (after `-force` on an order that was already synced, use `-force` again).
+
+**Remaining Limit:**
+Amazon and Walmart orders still log a warning and continue. Their charges may already have been consolidated, and stopping then would leave the order half done. Reapplying a synced order to its posted transaction also continues, for every provider.
 
 ---
 

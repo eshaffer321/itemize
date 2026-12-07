@@ -82,14 +82,16 @@ func newRefundOrder(summary hdgo.OrderSummary, detail hdgo.OrderDetail) (*Refund
 	if len(r.items) == 0 {
 		return nil, errRefundItems
 	}
-	// What the items don't explain must be their tax. Online, that is their
-	// share of the order's tax, give or take a cent of rounding per line, and
-	// shipping may be refunded too. A larger rest means a returned item is
-	// missing.
+	// What the items don't explain must be their tax. Online, that is at most
+	// their share of the order's tax, give or take a cent of rounding per line,
+	// or that share plus all of the shipping. Any other rest may be a returned
+	// item that is missing.
 	rest := refund - cents(r.subtotal)
 	if online {
-		share := detail.TaxTotalAmount * r.subtotal / charged
-		if rest < -1 || rest > cents(share+r.purchase.GetFees())+float64(len(r.items)) {
+		share, rounding := detail.TaxTotalAmount*r.subtotal/charged, float64(len(r.items))
+		taxOnly := rest >= -1 && rest <= cents(share)+rounding
+		withShipping := math.Abs(rest-cents(share+r.purchase.GetFees())) <= rounding
+		if !taxOnly && !withShipping {
 			return nil, errRefundItems
 		}
 	} else if math.Abs(rest+cents(detail.TaxTotalAmount)) > 1 {
