@@ -536,6 +536,42 @@ func TestSyncService_CleanupOldJobs_KeepsRunningJobs(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+// A stale or cancelled job whose worker is still running holds the provider
+// lock, so its record must stay visible to explain why new syncs are rejected.
+func TestSyncService_CleanupOldJobs_KeepsEndedJobUntilWorkerExits(t *testing.T) {
+	ends := map[string]func(*testing.T, *SyncService, string){
+		"stale": func(t *testing.T, svc *SyncService, jobID string) {
+			backdateJob(svc, jobID)
+			require.Equal(t, 1, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
+		},
+		"cancelled": func(t *testing.T, svc *SyncService, jobID string) {
+			require.NoError(t, svc.CancelSync(jobID))
+		},
+	}
+	for name, end := range ends {
+		t.Run(name, func(t *testing.T) {
+			svc, fetches := newBlockingSyncService()
+			jobID, worker := startBlockedSync(t, svc, fetches)
+			end(t, svc, jobID)
+
+			oldTime := time.Now().Add(-25 * time.Hour)
+			svc.jobsMutex.Lock()
+			svc.jobs[jobID].CompletedAt = &oldTime
+			svc.jobsMutex.Unlock()
+
+			removed := svc.CleanupOldJobs(24 * time.Hour)
+			_, err := svc.GetSyncJob(jobID)
+			worker.finish <- context.Canceled
+
+			assert.Equal(t, 0, removed)
+			require.NoError(t, err)
+			require.Eventually(t, func() bool {
+				return svc.CleanupOldJobs(24*time.Hour) == 1
+			}, 5*time.Second, 5*time.Millisecond)
+		})
+	}
+}
+
 func TestSyncService_MultiAccountForwardingAndProviderLevelLock(t *testing.T) {
 	t.Run("rejects account on single-account provider or invalid account characters", func(t *testing.T) {
 		svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{

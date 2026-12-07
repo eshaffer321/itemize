@@ -21,6 +21,7 @@ Each bug fix entry should include:
 - `TestSyncService_MarkStaleJobsAsFailed_KeepsProviderLockedUntilWorkerExits` (`internal/application/service/sync_service_test.go`)
 - `TestSyncService_MarkStaleJobsAsFailed_WorkerExitDoesNotDoubleUnlock` (`internal/application/service/sync_service_test.go`)
 - `TestSyncService_LateWorkerUpdatesDoNotOverwriteTerminalStatus` (`internal/application/service/sync_service_test.go`)
+- `TestSyncService_CleanupOldJobs_KeepsEndedJobUntilWorkerExits` (`internal/application/service/sync_service_test.go`)
 
 **Root Cause:**
 - The stale check and the worker both released the same mutex, with no record of which job held it. The `TryLock` guard in `releaseProviderLockUnsafe` did not check ownership either.
@@ -30,13 +31,14 @@ Each bug fix entry should include:
 **Fix Applied:**
 - Removed `releaseProviderLockUnsafe`. Only `runSyncJob` releases the provider lock, when the worker exits.
 - Worker updates now leave completed, failed, and cancelled jobs unchanged.
+- `CleanupOldJobs` keeps an ended job until its worker exits, so the job holding a provider lock stays in the API's job list past the 24-hour retention. It is listed with its ended status (failed or cancelled), not as active.
 - `TestSyncService_MarkStaleJobsAsFailed_MarksStaleJobs` now runs against a real worker.
 
 **Behavior Change:**
 A stale worker that ignores cancellation and never returns keeps its provider locked until the server restarts. New syncs for that provider are rejected with "sync already running" instead of running alongside it.
 
 **Verification:**
-- Before the fix, the replacement sync was accepted, the worker's exit aborted the test binary with the fatal error, and late updates changed ended jobs. All three tests pass after it; `go vet ./...` and `go test -p 1 -race ./...` pass.
+- Before the fix, the replacement sync was accepted, the worker's exit aborted the test binary with the fatal error, late updates changed ended jobs, and cleanup removed a job whose worker was still running. All four tests pass after it; `go vet ./...` and `go test -p 1 -race ./...` pass.
 
 ---
 

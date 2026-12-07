@@ -81,6 +81,10 @@ type SyncJob struct {
 	Result      *appsync.Result
 	Error       error
 	cancelFunc  context.CancelFunc
+
+	// workerRunning stays true until runSyncJob returns, which can be after the
+	// job was cancelled or marked stale. Guarded by jobsMutex.
+	workerRunning bool
 }
 
 // ProviderFactory creates providers from config and an optional account name.
@@ -167,6 +171,8 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		StartedAt:  time.Now(),
 		cancelFunc: cancel,
 		Progress:   SyncProgress{CurrentPhase: "pending", LastUpdate: time.Now()},
+
+		workerRunning: true,
 	}
 
 	// Store job
@@ -235,6 +241,7 @@ func cloneSyncJob(job *SyncJob) *SyncJob {
 	}
 	cp := *job
 	cp.cancelFunc = nil
+	cp.workerRunning = false // internal bookkeeping, not part of the snapshot
 	if job.CompletedAt != nil {
 		t := *job.CompletedAt
 		cp.CompletedAt = &t
@@ -270,6 +277,9 @@ func (s *SyncService) CancelSync(jobID string) error {
 // runSyncJob executes the sync job in a background goroutine. It owns the
 // provider lock taken by StartSync and is the only place that releases it.
 func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
+	// Deferred calls run in reverse: the lock is released before the record
+	// becomes removable, so cleanup cannot drop a job that still holds it.
+	defer s.markWorkerExited(job.ID)
 	defer s.unlockProvider(job.Provider)
 
 	// Update status to running
@@ -446,6 +456,17 @@ func (s *SyncService) unlockProvider(provider string) {
 	}
 }
 
+// markWorkerExited records that a job's worker returned, so CleanupOldJobs may
+// remove the job.
+func (s *SyncService) markWorkerExited(jobID string) {
+	s.jobsMutex.Lock()
+	defer s.jobsMutex.Unlock()
+
+	if job, exists := s.jobs[jobID]; exists {
+		job.workerRunning = false
+	}
+}
+
 // isValidProvider checks if a provider is valid.
 func (s *SyncService) isValidProvider(provider string) bool {
 	_, exists := s.providerFactory[provider]
@@ -457,7 +478,9 @@ func (s *SyncService) generateJobID(provider string) string {
 	return fmt.Sprintf("%s-%d", provider, time.Now().UnixNano())
 }
 
-// CleanupOldJobs removes completed jobs older than the specified duration.
+// CleanupOldJobs removes ended jobs older than the specified duration. A job
+// whose worker is still running is kept, because it still holds the provider
+// lock and is the reason new syncs are rejected.
 func (s *SyncService) CleanupOldJobs(maxAge time.Duration) int {
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
@@ -466,8 +489,7 @@ func (s *SyncService) CleanupOldJobs(maxAge time.Duration) int {
 	removed := 0
 
 	for id, job := range s.jobs {
-		// Only remove completed jobs
-		if job.Status.isTerminal() {
+		if job.Status.isTerminal() && !job.workerRunning {
 			if job.CompletedAt != nil && job.CompletedAt.Before(cutoff) {
 				delete(s.jobs, id)
 				removed++
