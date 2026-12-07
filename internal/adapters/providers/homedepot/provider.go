@@ -109,8 +109,9 @@ func (p *Provider) DisplayName() string { return "Home Depot" }
 // that outlasts retries, network or 5xx outages, cancellation) abort the
 // fetch with an error. Isolated failures (one order's 4xx or malformed
 // response) skip that order; if every order fails, FetchOrders returns an
-// error so the sync is not reported as an empty success. All returned errors
-// are sanitized (see SanitizeError).
+// error so the sync is not reported as an empty success. Returns do not count
+// toward that error: one that cannot be read is only a warning. All returned
+// errors are sanitized (see SanitizeError).
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
 	p.logger.Info("fetching orders",
 		slog.Time("start_date", opts.StartDate),
@@ -135,15 +136,6 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			return nil, fmt.Errorf("cancelled during order fetch: %w", SanitizeError(err))
 		}
 
-		// Returns appear as their own summary with a negative total, reusing
-		// the original order number online. itemize does not sync refunds.
-		if summary.TotalAmount < 0 {
-			p.logger.Debug("skipping home depot return",
-				slog.String("order_ref", summaryRef(summary)),
-				slog.Float64("total", summary.TotalAmount))
-			continue
-		}
-
 		// Cancelled orders were never charged.
 		if isCancelled(summary) {
 			p.logger.Debug("skipping cancelled home depot order",
@@ -152,12 +144,19 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			continue
 		}
 
-		id := summaryID(summary)
+		// Returns appear as their own summary with a negative total, reusing
+		// the original order number online.
+		id, isRefund := summaryID(summary), isReturn(summary)
+		if isRefund {
+			id = refundID(summary)
+		}
 		if id == "" {
 			p.logger.Warn("skipping home depot order with incomplete identity",
 				slog.String("order_ref", summaryRef(summary)),
 				slog.String("origin", summary.OrderOrigin))
-			skipped = append(skipped, summaryRef(summary))
+			if !isRefund {
+				skipped = append(skipped, summaryRef(summary))
+			}
 			continue
 		}
 		if seen[id] {
@@ -182,7 +181,22 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 				slog.String("order_ref", summaryRef(summary)),
 				slog.String("origin", summary.OrderOrigin),
 				slog.String("error", err.Error()))
-			skipped = append(skipped, summaryRef(summary))
+			if !isRefund {
+				skipped = append(skipped, summaryRef(summary))
+			}
+			continue
+		}
+		if isRefund {
+			refund, err := newRefundOrder(summary, detail)
+			if err != nil {
+				p.logger.Warn("skipping home depot refund; categorize it by hand",
+					slog.String("order_ref", id),
+					slog.Float64("refund", summary.TotalAmount),
+					slog.String("reason", err.Error()))
+				continue
+			}
+			seen[id] = true
+			orders = append(orders, refund)
 			continue
 		}
 		order := &Order{summary: summary, detail: detail}
@@ -205,6 +219,10 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 				slog.String("order_ref", id),
 				slog.Float64("charged", summary.TotalAmount),
 				slog.Float64("current_total", detail.GrandTotalAmount))
+			continue
+		}
+		if hasReturnedLines(detail) {
+			p.logger.Warn("skipping home depot exchange receipt; split it by hand", slog.String("order_ref", id))
 			continue
 		}
 		orders = append(orders, order)
@@ -265,10 +283,11 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		return nil, fmt.Errorf("failed to list home depot orders: %w", SanitizeError(err))
 	}
 	foundUncharged := false
+	var refundErr error
 	attempted := 0
 	for _, summary := range summaries {
-		if summary.TotalAmount < 0 || isCancelled(summary) || !summaryMatches(summary, orderID) {
-			continue // returns reuse the order number; resolve to the purchase
+		if isCancelled(summary) || !summaryMatches(summary, orderID) {
+			continue
 		}
 		if attempted > 0 {
 			if err := p.sleep(ctx, p.rateLimit); err != nil {
@@ -278,7 +297,21 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		attempted++
 		detail, err := p.getOrderWithRetry(ctx, summary)
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch home depot order details: %w", err)
+			err = fmt.Errorf("failed to fetch home depot order details: %w", err)
+			var hdErr *Error
+			if isReturn(summary) && errors.As(err, &hdErr) && !hdErr.systemic() {
+				refundErr = err
+				continue // the same return may be listed again
+			}
+			return nil, err
+		}
+		if isReturn(summary) {
+			refund, err := newRefundOrder(summary, detail)
+			if err != nil {
+				refundErr = fmt.Errorf("home depot refund %s must be categorized by hand: %w", orderID, err)
+				continue
+			}
+			return refund, nil
 		}
 		order := &Order{summary: summary, detail: detail}
 		if isUncharged(order) {
@@ -291,7 +324,13 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		if isPartiallyReturned(summary, detail) {
 			return nil, fmt.Errorf("home depot order %s was partially returned; its items no longer add up to the original charge, so it must be split by hand", orderID)
 		}
+		if hasReturnedLines(detail) {
+			return nil, fmt.Errorf("home depot order %s must be split by hand: %w", orderID, errExchangedReceipt)
+		}
 		return order, nil
+	}
+	if refundErr != nil {
+		return nil, refundErr
 	}
 	if foundUncharged {
 		return nil, fmt.Errorf("home depot order %s was cancelled or nothing was charged for it", orderID)
@@ -299,20 +338,23 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 	return nil, fmt.Errorf("home depot order %s not found in the last %d days of purchase history", orderID, orderLookupDays)
 }
 
-// summaryMatches reports whether id is the summary's dedup ID. Secondary
+// summaryMatches reports whether id is the summary's dedup ID. Returns match
+// only their refund ID, so an order number resolves to the purchase. Secondary
 // order numbers do not match: the orchestrator filters on GetID, so they would
 // be dropped without an error.
 func summaryMatches(s hdgo.OrderSummary, id string) bool {
+	if isReturn(s) {
+		return id != "" && refundID(s) == id
+	}
 	return id != "" && summaryID(s) == id
 }
 
 // SupportsDeliveryTips — Home Depot orders don't include driver tips.
 func (p *Provider) SupportsDeliveryTips() bool { return false }
 
-// SupportsRefunds — refund handling is planned but not implemented in v1;
-// the API exposes returnTotal on OrderDetail but we don't wire refund flows
-// through the orchestrator yet.
-func (p *Provider) SupportsRefunds() bool { return false }
+// SupportsRefunds — returns are synced as separate orders with a negative
+// total (see RefundOrder).
+func (p *Provider) SupportsRefunds() bool { return true }
 
 // SupportsBulkFetch — ListOrders returns everything in the range.
 func (p *Provider) SupportsBulkFetch() bool { return true }
@@ -384,4 +426,15 @@ func isPartiallyReturned(summary hdgo.OrderSummary, detail hdgo.OrderDetail) boo
 	// splitter absorbs, and raw float subtraction lands on either side of it.
 	diff := math.Round(charged*100) - math.Round(detail.GrandTotalAmount*100)
 	return math.Abs(diff) > 1
+}
+
+// hasReturnedLines reports whether a purchase receipt also contains returned
+// items, which have a negative price. The splitter expects positive prices.
+func hasReturnedLines(detail hdgo.OrderDetail) bool {
+	for _, line := range detail.AllLineItems() {
+		if cents(line.TotalPrice) < 0 {
+			return true
+		}
+	}
+	return false
 }

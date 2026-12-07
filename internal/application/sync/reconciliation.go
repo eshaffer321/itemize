@@ -82,7 +82,7 @@ func (o *Orchestrator) reconcileStoredOrder(
 	}
 
 	if getErr != nil || details == nil || details.Transaction == nil {
-		replacement, ambiguous := findPostedReplacement(record, providerTransactions)
+		replacement, ambiguous := findPostedReplacement(record, providerTransactions, usedTransactionIDs)
 		if ambiguous {
 			o.logger.Warn("Pending transaction replacement is ambiguous; leaving cached categorization provisional",
 				"order_id", order.GetID(),
@@ -522,10 +522,11 @@ func recordCategorizations(record *storage.ProcessingRecord) []categorizer.ItemC
 func findPostedReplacement(
 	record *storage.ProcessingRecord,
 	transactions []*monarch.Transaction,
+	usedTransactionIDs map[string]bool,
 ) (*monarch.Transaction, bool) {
 	var candidates []*monarch.Transaction
 	for _, transaction := range transactions {
-		if transaction == nil || transaction.Pending || transaction.IsSplitTransaction {
+		if transaction == nil || transaction.Pending || transaction.IsSplitTransaction || usedTransactionIDs[transaction.ID] {
 			continue
 		}
 		if !matchesRecordedAmount(record, transaction) {
@@ -573,11 +574,13 @@ func transactionDetailsByID(
 	return nil
 }
 
+// matchesRecordedAmount compares signed amounts: a credit never stands in for a
+// charge of the same size.
 func matchesRecordedAmount(record *storage.ProcessingRecord, transaction *monarch.Transaction) bool {
 	if transaction == nil {
 		return false
 	}
-	return math.Abs(math.Abs(record.TransactionAmount)-math.Abs(transaction.Amount)) <= 0.011
+	return math.Abs(record.TransactionAmount-transaction.Amount) <= 0.011
 }
 
 func sameIDSafeRepairNeeded(record *storage.ProcessingRecord, transaction *monarch.Transaction) bool {

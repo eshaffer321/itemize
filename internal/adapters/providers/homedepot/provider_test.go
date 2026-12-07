@@ -94,7 +94,7 @@ func TestProvider_NameAndDisplayName(t *testing.T) {
 func TestProvider_Capabilities(t *testing.T) {
 	p := newProvider(&mockClient{}, nil)
 	assert.False(t, p.SupportsDeliveryTips())
-	assert.False(t, p.SupportsRefunds())
+	assert.True(t, p.SupportsRefunds())
 	assert.True(t, p.SupportsBulkFetch())
 	assert.Equal(t, time.Second, p.GetRateLimit())
 }

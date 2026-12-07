@@ -634,3 +634,16 @@ func TestReview_CustomReviewThresholdPropagatesToPolicyAndRequest(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, 0.46, sawThreshold)
 }
+
+func TestReview_NegativeTotalOrderIsReviewedAsRefund(t *testing.T) {
+	h, _, _, order, txns := rvSimpleSetup(t, 0.5)
+	order.total, txns[0].Amount = -110, 110
+	var kind ReviewKind
+	h.SetReviewer(func(_ context.Context, req ReviewRequest) (ReviewDecision, error) {
+		kind = req.Kind
+		return ReviewDecision{Action: ReviewApprove}, nil
+	}, ReviewPolicy{})
+	_, err := h.ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+	require.NoError(t, err)
+	assert.Equal(t, ReviewKindRefund, kind)
+}

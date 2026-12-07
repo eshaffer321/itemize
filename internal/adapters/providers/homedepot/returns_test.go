@@ -13,35 +13,14 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 )
 
-// A return shows up in order history as its own summary with a negative
-// total that reuses the original order number (online) or gets its own
-// receipt (in-store). itemize does not sync refunds, so returns are skipped
-// without fetching details and without counting as failures.
-func TestProvider_FetchOrders_SkipsReturns(t *testing.T) {
-	m := &mockClient{
-		summaries: []hdgo.OrderSummary{
-			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: -220.17, SalesDate: "2026-01-20"},
-			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 220.17, SalesDate: "2026-01-10"},
-			{OrderOrigin: "#0100, Sample Store", StoreNumber: "100", RegisterNumber: "9", TransactionID: "4321", SalesDate: "2026-02-08", TotalAmount: -44.00},
-		},
-		details: map[string]hdgo.OrderDetail{"WN1": {OrderNumber: "WN1", GrandTotalAmount: 220.17}},
-	}
-	p := newTestProvider(m)
-
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
-	require.NoError(t, err)
-	require.Len(t, orders, 1)
-	assert.Equal(t, "WN1", orders[0].GetID())
-	assert.Equal(t, 1, m.getOrderCalls, "returns must not trigger detail fetches")
-}
-
-// If order history only contains returns, the fetch is an empty success,
-// not an "every order failed" error.
+// If order history only contains returns that cannot be itemized, the fetch is
+// an empty success, not an "every order failed" error.
 func TestProvider_FetchOrders_OnlyReturnsIsEmptySuccess(t *testing.T) {
 	m := &mockClient{
 		summaries: []hdgo.OrderSummary{
-			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: -10},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, SalesDate: "2026-01-20", TotalAmount: -10},
 		},
+		details: map[string]hdgo.OrderDetail{"WN1": {OrderNumber: "WN1"}},
 	}
 	p := newTestProvider(m)
 
@@ -122,12 +101,12 @@ func TestOrder_GetID_UsesSummaryIdentity(t *testing.T) {
 	assert.Equal(t, "H0100-123456", o.GetID(), "detail number only when the summary has no identity")
 }
 
-// -max limits the orders returned, counted after returns, cancellations and
-// duplicates are filtered out.
+// -max limits the orders returned, counted after unusable returns,
+// cancellations and duplicates are filtered out.
 func TestProvider_FetchOrders_MaxCountsAcceptedOrders(t *testing.T) {
 	m := &mockClient{
 		summaries: []hdgo.OrderSummary{
-			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: -10},
+			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, SalesDate: "2026-01-20", TotalAmount: -10},
 			{OrderOrigin: "online", OrderNumbers: []string{"WN1"}, TotalAmount: 10},
 			{OrderOrigin: "online", OrderNumbers: []string{"WN2"}, TotalAmount: 20},
 			{OrderOrigin: "online", OrderNumbers: []string{"WN3"}, TotalAmount: 30},
@@ -139,7 +118,7 @@ func TestProvider_FetchOrders_MaxCountsAcceptedOrders(t *testing.T) {
 	require.Len(t, orders, 2)
 	assert.Equal(t, "WN1", orders[0].GetID())
 	assert.Equal(t, "WN2", orders[1].GetID())
-	assert.Equal(t, 2, m.getOrderCalls)
+	assert.Equal(t, 3, m.getOrderCalls)
 }
 
 // Order history is newest first, so a return precedes its original order.

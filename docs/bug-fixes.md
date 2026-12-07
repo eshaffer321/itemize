@@ -12,6 +12,50 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-07: A vanished pending transaction could be replaced by the wrong one
+
+**Description:**
+When a pending transaction disappeared from Monarch, itemize looked for a posted transaction of the same size to replace it. It accepted one with the opposite sign (a charge for a refund) and one that was already reserved for another order, then wrote the order's category and notes to it. All providers were affected.
+
+**Test Case:**
+- `TestFindPostedReplacement_SkipsOppositeSignAndUsed` (`internal/application/sync/refund_order_test.go`)
+
+**Root Cause:**
+`matchesRecordedAmount` compared absolute amounts, and `findPostedReplacement` ignored transactions already in use.
+
+**Fix Applied:**
+Replacement matching compares signed amounts and skips transactions in use.
+
+**Remaining Limit:**
+A synced order that is fetched in the same run but processed later is not reserved yet, so its transaction can still be taken by another order of the same amount.
+
+---
+
+### 2026-12-07: Home Depot in-store items had a price of $0
+
+**Description:**
+Every line on a Home Depot Pro in-store receipt was read with a unit price and total of $0. A receipt with items in several categories put the whole charge in one category and $0 in the others. Receipts with a single category were not affected.
+
+**Test Case:**
+- `TestGetOrder_ParsesInstoreReceiptPrices` (homedepot-go, `pro_accounts_test.go`)
+- `TestProvider_InstoreExchangePurchaseIsSkipped` (`internal/adapters/providers/homedepot/refund_test.go`)
+
+**Root Cause:**
+In-store receipts price lines with `netUnitPrice` and `pretaxTotal`. homedepot-go read only `unitPrice` and `totalPrice`, which those receipts omit.
+
+**Fix Applied:**
+- homedepot-go falls back to `netUnitPrice` and `pretaxTotal` when `unitPrice` and `totalPrice` are absent.
+- With real prices, returned lines on an exchange receipt are negative, which the splitter cannot represent. The provider skips those receipts with a warning.
+
+**Behavior Change:**
+In-store receipts already synced keep their old splits. To redo one, run `itemize undo <id>`, then `itemize homedepot -order-id <id> -days N`, with N large enough to reach the Monarch transaction (the default is 14).
+
+**Verification:**
+- The homedepot-go test failed with prices of 0 before the fix and passes after it.
+- A live dry run over two years of Pro history (online orders, in-store receipts, and returns) wrote nothing to Monarch; every proposed amount added up to its transaction.
+
+---
+
 ### 2026-12-06: Legacy LLM cache rows printed `[cache:llm, ?0.00]` and stayed stuck in review forever
 
 **Description:**

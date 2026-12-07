@@ -108,7 +108,11 @@ func (h *SimpleHandler) ProcessOrder(
 	}
 
 	// Step 3: Categorize and create splits
-	splitRes, outcome, skip, err := h.splitForApply(ctx, h.splitter, order, transaction, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+	kind := ReviewKindOrder
+	if order.GetTotal() < 0 {
+		kind = ReviewKindRefund
+	}
+	splitRes, outcome, skip, err := h.splitForApply(ctx, h.splitter, order, transaction, catCategories, monarchCategories, kind, dryRun)
 	if err != nil {
 		return nil, err
 	}
