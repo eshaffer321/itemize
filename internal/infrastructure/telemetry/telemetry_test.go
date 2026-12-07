@@ -380,7 +380,7 @@ func TestClassifyErrorKind_AndCaptureError(t *testing.T) {
 
 	// Config errors mentioning "cookie" or "token" or other config phrases must classify as config, not provider_auth.
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`invalid categorizer rules: rule 1: invalid regex "cookies["`)))
-	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`unknown categorizer provider "gemini"`)))
+	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`unknown categorizer provider "unknown-provider"`)))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`unknown target "bestbuy"`)))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`invalid target "amazon:bad/name"`)))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`invalid account name "bad/name"`)))

@@ -101,7 +101,7 @@ func Init() func() {
 // SyncMeta carries safe, low-cardinality feature and backend signals for sync_complete events.
 type SyncMeta struct {
 	Invocation   string // "sync" or "single"
-	LLMProvider  string // "openai", "openai-decisions", "chatgpt", "openrouter", "anthropic", "claude-cli", or "unknown"
+	LLMProvider  string // "openai", "openai-decisions", "chatgpt", "openrouter", "anthropic", "gemini", "claude-cli", "ollama", "lmstudio", or "unknown"
 	Interactive  bool
 	ReviewLow    bool
 	CacheEnabled bool

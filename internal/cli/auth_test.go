@@ -55,6 +55,7 @@ func clearCLIAuthLLMEnv(t *testing.T) {
 		"CHATGPT_MODEL",
 		"OPENROUTER_API_KEY", "OPENROUTER_MODEL",
 		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
+		"GEMINI_API_KEY", "GEMINI_MODEL",
 		"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
 	} {
 		t.Setenv(k, "")
@@ -309,4 +310,40 @@ func TestRunAuthCommand_OpenRouterGuidanceAndJSON(t *testing.T) {
 	assert.True(t, loginPayload.OK)
 	assert.Equal(t, "openrouter", loginPayload.Credential.Provider)
 	assert.NotContains(t, out.String(), "secret-access-token-xyz")
+}
+
+func TestRunAuthCommand_StatusGeminiRedaction(t *testing.T) {
+	clearCLIAuthLLMEnv(t)
+	store := credentials.NewStore(credentials.StoreOptions{
+		Keyring:  credentials.NewMemoryKeyring(),
+		FilePath: filepath.Join(t.TempDir(), "creds.json"),
+		GOOS:     "darwin",
+	})
+	require.NoError(t, store.Set(t.Context(), credentials.Record{
+		Provider: credentials.ProviderGemini,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "AIza-very-secret-gemini-key",
+	}))
+	require.NoError(t, store.SetActive(t.Context(), credentials.ProviderGemini))
+
+	deps := AuthDeps{Store: store}
+	var out, errOut bytes.Buffer
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"status"}, &out, &errOut))
+	assert.Contains(t, out.String(), "Effective backend: gemini (gemini-3.5-flash-lite) [source: auth_store]")
+	assert.NotContains(t, out.String(), "AIza-very-secret-gemini-key")
+
+	out.Reset()
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"status", "-json"}, &out, &errOut))
+	assert.NotContains(t, out.String(), "AIza-very-secret-gemini-key")
+
+	var payload AuthStatusJSON
+	require.NoError(t, json.Unmarshal(out.Bytes(), &payload))
+	assert.True(t, payload.OK)
+	assert.Equal(t, "gemini", payload.ActiveProvider)
+	assert.Equal(t, "gemini", payload.EffectiveBackend.Provider)
+	assert.Equal(t, "gemini-3.5-flash-lite", payload.EffectiveBackend.Model)
+	assert.Equal(t, "", payload.EffectiveBackend.Endpoint)
+	assert.Equal(t, "auth_store", payload.EffectiveBackend.Source)
+	require.Len(t, payload.Credentials, 1)
+	assert.True(t, payload.Credentials[0].HasSecret)
 }

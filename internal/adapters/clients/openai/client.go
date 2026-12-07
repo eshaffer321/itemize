@@ -28,6 +28,7 @@ type Client struct {
 	httpClient *http.Client
 	baseURL    string
 	headers    http.Header
+	provider   string
 }
 
 // NewClient creates a new OpenAI client targeting DefaultBaseURL.
@@ -55,6 +56,48 @@ func (c *Client) SetHTTPClient(httpClient *http.Client) {
 		return
 	}
 	c.httpClient = httpClient
+}
+
+// SetTimeout updates the underlying HTTP client timeout while preserving the
+// client's redirect safety policy. Non-positive timeouts are ignored.
+func (c *Client) SetTimeout(timeout time.Duration) {
+	if c == nil || timeout <= 0 {
+		return
+	}
+	c.httpClient = newHTTPClient(c.apiKey, timeout)
+}
+
+// WithTimeout updates the underlying HTTP client timeout while preserving the
+// client's redirect safety policy and returns c.
+func (c *Client) WithTimeout(timeout time.Duration) *Client {
+	c.SetTimeout(timeout)
+	return c
+}
+
+// HTTPTimeout returns the timeout configured on the underlying HTTP client.
+func (c *Client) HTTPTimeout() time.Duration {
+	if c == nil || c.httpClient == nil {
+		return 0
+	}
+	return c.httpClient.Timeout
+}
+
+// WithProvider sets the provider label used in parsed API error messages and returns c.
+func (c *Client) WithProvider(name string) *Client {
+	if c == nil {
+		return nil
+	}
+	if trimmed := strings.TrimSpace(name); trimmed != "" {
+		c.provider = trimmed
+	}
+	return c
+}
+
+func (c *Client) providerName() string {
+	if c != nil && strings.TrimSpace(c.provider) != "" {
+		return c.provider
+	}
+	return "OpenAI"
 }
 
 // SetHeader attaches an optional extra HTTP header sent on every API request.
@@ -302,7 +345,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, parseAPIError(resp.StatusCode, resp.Header, body)
+		return nil, parseAPIErrorForProvider(c.providerName(), resp.StatusCode, resp.Header, body)
 	}
 
 	var response categorizer.ChatCompletionResponse
@@ -339,7 +382,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 		return fmt.Errorf("failed to read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return parseAPIError(resp.StatusCode, resp.Header, body)
+		return parseAPIErrorForProvider(c.providerName(), resp.StatusCode, resp.Header, body)
 	}
 	return nil
 }
@@ -416,29 +459,50 @@ func sanitizeInnerTransportError(err error) error {
 }
 
 func parseAPIError(statusCode int, headers http.Header, body []byte) error {
+	return parseAPIErrorForProvider("OpenAI", statusCode, headers, body)
+}
+
+func parseAPIErrorForProvider(provider string, statusCode int, headers http.Header, body []byte) error {
+	if strings.TrimSpace(provider) == "" {
+		provider = "OpenAI"
+	}
 	apiErr := &llmerr.APIError{
-		Provider:   "OpenAI",
+		Provider:   provider,
 		StatusCode: statusCode,
 		RetryAfter: llmerr.ParseRetryAfter(headers.Get("Retry-After"), time.Now()),
 	}
+
+	payload := bytes.TrimSpace(body)
+	if len(payload) > 0 && payload[0] == '[' {
+		var elements []json.RawMessage
+		if err := json.Unmarshal(payload, &elements); err == nil && len(elements) > 0 {
+			payload = elements[0]
+		}
+	}
+
 	var errorResp struct {
 		Error struct {
 			Message  string          `json:"message"`
 			Type     string          `json:"type"`
+			Status   string          `json:"status"`
 			Code     json.RawMessage `json:"code"`
 			Metadata json.RawMessage `json:"metadata"`
 		} `json:"error"`
 		Metadata json.RawMessage `json:"metadata"`
 		Detail   json.RawMessage `json:"detail"`
 	}
-	if err := json.Unmarshal(body, &errorResp); err == nil {
+	if err := json.Unmarshal(payload, &errorResp); err == nil {
 		reason := parseMetadataReason(errorResp.Error.Metadata)
 		if reason == "" {
 			reason = parseMetadataReason(errorResp.Metadata)
 		}
 		if errorResp.Error.Message != "" {
 			apiErr.Message = errorResp.Error.Message
-			apiErr.Type = errorResp.Error.Type
+			errType := strings.TrimSpace(errorResp.Error.Type)
+			if errType == "" {
+				errType = strings.TrimSpace(errorResp.Error.Status)
+			}
+			apiErr.Type = errType
 			apiErr.Code = parseErrorCode(errorResp.Error.Code)
 			apiErr.Reason = reason
 			return apiErr

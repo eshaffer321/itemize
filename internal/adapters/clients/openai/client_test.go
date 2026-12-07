@@ -689,3 +689,120 @@ func TestClient_ExtraHeaders(t *testing.T) {
 		assert.Nil(t, c.WithHeaders(http.Header{"X-Title": []string{"itemize"}}))
 	})
 }
+
+func TestParseAPIError_ArrayWrappedGooglePayload(t *testing.T) {
+	t.Run("unwraps leading array element with numeric code and status", func(t *testing.T) {
+		body := []byte(`[{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}]`)
+		err := parseAPIError(http.StatusServiceUnavailable, http.Header{}, body)
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, "OpenAI", apiErr.Provider)
+		assert.Equal(t, http.StatusServiceUnavailable, apiErr.StatusCode)
+		assert.Equal(t, "This model is currently experiencing high demand.", apiErr.Message)
+		assert.Equal(t, "UNAVAILABLE", apiErr.Type)
+		assert.Equal(t, "503", apiErr.Code)
+		assert.Empty(t, apiErr.Body)
+		assert.True(t, apiErr.IsRetryable())
+	})
+
+	t.Run("unwraps array with leading whitespace and preserves Retry-After", func(t *testing.T) {
+		hdr := http.Header{}
+		hdr.Set("Retry-After", "8")
+		body := []byte("  \n [{\"error\":{\"code\":429,\"message\":\"Resource has been exhausted.\",\"status\":\"RESOURCE_EXHAUSTED\"}}]")
+		err := parseAPIErrorForProvider("Gemini", http.StatusTooManyRequests, hdr, body)
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, "Gemini", apiErr.Provider)
+		assert.Equal(t, http.StatusTooManyRequests, apiErr.StatusCode)
+		assert.Equal(t, "Resource has been exhausted.", apiErr.Message)
+		assert.Equal(t, "RESOURCE_EXHAUSTED", apiErr.Type)
+		assert.Equal(t, "429", apiErr.Code)
+		assert.Equal(t, 8*time.Second, apiErr.RetryAfter)
+		assert.Empty(t, apiErr.Body)
+		assert.True(t, apiErr.IsRetryable())
+	})
+
+	t.Run("non-retryable 400 array-wrapped payload sets fields cleanly", func(t *testing.T) {
+		body := []byte(`[{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}]`)
+		err := parseAPIErrorForProvider("Gemini", http.StatusBadRequest, http.Header{}, body)
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, "Gemini", apiErr.Provider)
+		assert.Equal(t, "API key not valid.", apiErr.Message)
+		assert.Equal(t, "INVALID_ARGUMENT", apiErr.Type)
+		assert.Equal(t, "400", apiErr.Code)
+		assert.Empty(t, apiErr.Body)
+		assert.False(t, apiErr.IsRetryable())
+	})
+
+	t.Run("empty or unrecognized array falls back to raw body", func(t *testing.T) {
+		for _, raw := range []string{`[]`, `[{}]`, `[{"unexpected":true}]`} {
+			err := parseAPIErrorForProvider("", http.StatusBadGateway, http.Header{}, []byte(raw))
+			var apiErr *llmerr.APIError
+			require.True(t, errors.As(err, &apiErr))
+			assert.Equal(t, "OpenAI", apiErr.Provider)
+			assert.Empty(t, apiErr.Message)
+			assert.Equal(t, raw, apiErr.Body)
+		}
+	})
+}
+
+func TestClient_TimeoutAndProvider(t *testing.T) {
+	t.Run("WithTimeout updates HTTP timeout and preserves redirect safety", func(t *testing.T) {
+		c := NewClientWithBaseURL("sk-test", "https://generativelanguage.googleapis.com/v1beta/openai").
+			WithTimeout(120 * time.Second).
+			WithProvider("Gemini")
+		assert.Equal(t, 120*time.Second, c.HTTPTimeout())
+		assert.Equal(t, "Gemini", c.providerName())
+		require.NotNil(t, c.httpClient.CheckRedirect)
+
+		// Non-positive timeout is ignored.
+		c.SetTimeout(0)
+		c.SetTimeout(-5 * time.Second)
+		assert.Equal(t, 120*time.Second, c.HTTPTimeout())
+
+		// Verify redirect policy still blocks cross-origin credential redirects.
+		initialReq, err := http.NewRequest(http.MethodGet, "https://generativelanguage.googleapis.com/v1beta/openai/models", nil)
+		require.NoError(t, err)
+		redirectReq, err := http.NewRequest(http.MethodGet, "https://evil.example.com/models", nil)
+		require.NoError(t, err)
+		redirectErr := c.httpClient.CheckRedirect(redirectReq, []*http.Request{initialReq})
+		require.Error(t, redirectErr)
+		assert.Contains(t, redirectErr.Error(), "different origin")
+	})
+
+	t.Run("WithProvider propagates provider label to HTTP API errors", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = io.WriteString(w, `[{"error":{"code":503,"message":"Overloaded","status":"UNAVAILABLE"}}]`)
+		}))
+		defer srv.Close()
+
+		c := NewClientWithBaseURL("AIza-test", srv.URL+"/v1beta/openai").WithProvider("Gemini")
+		err := c.HealthCheck(context.Background())
+		var apiErr *llmerr.APIError
+		require.True(t, errors.As(err, &apiErr))
+		assert.Equal(t, "Gemini", apiErr.Provider)
+		assert.Equal(t, "Overloaded", apiErr.Message)
+		assert.Equal(t, "UNAVAILABLE", apiErr.Type)
+		assert.Equal(t, "503", apiErr.Code)
+
+		_, chatErr := c.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "gemini-3.5-flash-lite",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.True(t, errors.As(chatErr, &apiErr))
+		assert.Equal(t, "Gemini", apiErr.Provider)
+		assert.Equal(t, "Overloaded", apiErr.Message)
+	})
+
+	t.Run("nil client helpers are safe", func(t *testing.T) {
+		var c *Client
+		c.SetTimeout(120 * time.Second)
+		assert.Nil(t, c.WithTimeout(120*time.Second))
+		assert.Nil(t, c.WithProvider("Gemini"))
+		assert.Equal(t, time.Duration(0), c.HTTPTimeout())
+		assert.Equal(t, "OpenAI", c.providerName())
+	})
+}

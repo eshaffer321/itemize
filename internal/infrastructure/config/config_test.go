@@ -709,3 +709,35 @@ categorizer:
 	assert.Equal(t, "sk-or-v1-env", fromEnv.OpenRouter.APIKey)
 	assert.Equal(t, "anthropic/claude-haiku-4.5", fromEnv.OpenRouter.Model)
 }
+
+func TestGeminiConfig_YAMLAndEnvOverride(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("HOME", tmpDir)
+	p := filepath.Join(tmpDir, "config.yaml")
+	content := `
+gemini:
+  api_key: "AIza-yaml-key"
+  model: "gemini-3.5-flash-lite"
+categorizer:
+  provider: "gemini"
+`
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+
+	t.Setenv("CATEGORIZER_PROVIDER", "")
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GEMINI_MODEL", "")
+	cfg := LoadOrEnv_WithPath(p)
+	assert.Equal(t, "gemini", cfg.Categorizer.Provider)
+	assert.Equal(t, "AIza-yaml-key", cfg.Gemini.APIKey)
+	assert.Equal(t, "gemini-3.5-flash-lite", cfg.Gemini.Model)
+
+	t.Setenv("GEMINI_API_KEY", "  AIza-env-key  ")
+	t.Setenv("GEMINI_MODEL", "  gemini-flash-lite-latest  ")
+	overridden := LoadOrEnv_WithPath(p)
+	assert.Equal(t, "AIza-env-key", overridden.Gemini.APIKey)
+	assert.Equal(t, "gemini-flash-lite-latest", overridden.Gemini.Model)
+
+	fromEnv := LoadFromEnv()
+	assert.Equal(t, "AIza-env-key", fromEnv.Gemini.APIKey)
+	assert.Equal(t, "gemini-flash-lite-latest", fromEnv.Gemini.Model)
+}

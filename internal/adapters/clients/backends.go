@@ -141,6 +141,25 @@ var backendSpecs = []BackendSpec{
 			return "run 'itemize auth login openrouter' or set OPENROUTER_API_KEY"
 		},
 	},
+	{
+		Name:       providerGemini,
+		AutoDetect: true,
+		IsConfigured: func(cfg *config.Config) bool {
+			return geminiAPIKey(cfg) != ""
+		},
+		IsConfiguredWithStore: func(cfg *config.Config, store credentials.Store) bool {
+			key, _, _, _ := geminiConfigWithStore(cfg, store)
+			return key != ""
+		},
+		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
+			b, warnings, _, err := buildGeminiBackendWithSource(cfg, nil, logger)
+			return b, warnings, err
+		},
+		BuildWithStore: buildGeminiBackendWithSource,
+		FixHint: func(*config.Config) string {
+			return `export GEMINI_API_KEY="AIza..." (create a free key at https://aistudio.google.com/apikey)`
+		},
+	},
 	// "openai-decisions" is explicit opt-in via CATEGORIZER_PROVIDER=openai-decisions.
 	{
 		Name:       providerOpenAIDecisions,
@@ -512,6 +531,55 @@ func buildOpenRouterBackendWithSource(cfg *config.Config, store credentials.Stor
 	return newChatDiagnosticBackend(providerOpenRouter, model, raw, logger, true), nil, keySource, nil
 }
 
+func geminiConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource, baseURL string, rec *credentials.Record) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	apiKey, keySource = firstEnvOrConfig(cfg.Gemini.APIKey, "GEMINI_API_KEY")
+	if store != nil {
+		rec = lookupStoreRecord(store, credentials.ProviderGemini)
+		if apiKey == "" && rec != nil {
+			if k := strings.TrimSpace(rec.APIKey); k != "" {
+				apiKey = k
+				keySource = CredentialSourceAuthStore
+			}
+			if keySource == CredentialSourceAuthStore && strings.TrimSpace(rec.BaseURL) != "" {
+				baseURL = strings.TrimSpace(rec.BaseURL)
+			}
+		}
+	}
+	return apiKey, keySource, baseURL, rec
+}
+
+func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	apiKey, keySource, baseURLRaw, rec := geminiConfigWithStore(cfg, store)
+	if apiKey == "" {
+		return nil, nil, "", errMissingKey(providerGemini)
+	}
+	baseURL := defaultGeminiBaseURL
+	if baseURLRaw != "" {
+		normalized, _, urlErr := resolveOpenAIBaseURL(baseURLRaw, true)
+		if urlErr != nil {
+			reason := strings.TrimPrefix(urlErr.Error(), "invalid OPENAI_BASE_URL: ")
+			reason = strings.ReplaceAll(reason, "OPENAI_API_KEY", "GEMINI_API_KEY")
+			return nil, nil, "", fmt.Errorf("invalid saved %s base URL (Record.BaseURL): %s", providerGemini, reason)
+		}
+		baseURL = normalized
+	}
+	storeModel := ""
+	if rec != nil {
+		storeModel = rec.Model
+	}
+	model := resolveModelPrecedence(cfg, "GEMINI_MODEL", cfg.Gemini.Model, storeModel, defaultGeminiModel)
+	raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL).
+		WithTimeout(geminiChatTimeout).
+		WithProvider("Gemini")
+	return newChatDiagnosticBackend(providerGemini, model, raw, logger, true), nil, keySource, nil
+}
+
 const localBackendFixHint = "set OPENAI_MODEL=<local-model> (or openai.model in config.yaml)"
 
 func isLocalStoreRecordConfigured(rec *credentials.Record) bool {
@@ -620,7 +688,11 @@ func (b *chatDiagnosticBackend) Endpoint() string {
 		Endpoint() string
 	}
 	if r, ok := b.raw.(endpointReporter); ok {
-		return r.Endpoint()
+		ep := r.Endpoint()
+		if b.Info().Provider == providerGemini && strings.EqualFold(ep, defaultGeminiBaseURL) {
+			return ""
+		}
+		return ep
 	}
 	type baseURLReporter interface {
 		BaseURL() string
@@ -914,6 +986,12 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 			return keySource
 		}
 		return CredentialSourceConfig
+	case providerGemini:
+		_, keySource, _, _ := geminiConfigWithStore(cfg, store)
+		if keySource != "" {
+			return keySource
+		}
+		return CredentialSourceConfig
 	case providerClaudeCLI:
 		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL"); src == CredentialSourceEnv {
 			return CredentialSourceEnv
@@ -1067,6 +1145,14 @@ func openRouterAPIKey(cfg *config.Config) string {
 	return key
 }
 
+func geminiAPIKey(cfg *config.Config) string {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	key, _ := firstEnvOrConfig(cfg.Gemini.APIKey, "GEMINI_API_KEY")
+	return key
+}
+
 func openAIFixHint(cfg *config.Config) string {
 	openKey, openBaseURLRaw := openAIConfigInputs(cfg)
 	if openBaseURLRaw != "" {
@@ -1086,5 +1172,5 @@ func unknownProviderFixHint(specs []BackendSpec) string {
 }
 
 func defaultAutoDetectFixHint() string {
-	return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli`
+	return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli`
 }
