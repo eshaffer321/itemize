@@ -23,7 +23,8 @@ func linesDetail(d hdgo.OrderDetail, lines ...hdgo.LineItem) hdgo.OrderDetail {
 
 // twoLineReturn is an order for a kept lamp, a returned drill ($100), returned
 // paint ($50), and a returned kit component with no price of its own.
-// Everything is taxed at 10%.
+// Everything is taxed at 10%. As in real responses, the subtotal and tax stay
+// those of the original order, and only the grand total drops to what was kept.
 func twoLineReturn() hdgo.OrderDetail {
 	return linesDetail(hdgo.OrderDetail{OrderNumber: "WN1", SalesDate: "2026-01-10", SubTotalAmount: 170, TaxTotalAmount: 17, GrandTotalAmount: 22, ReturnTotal: -165},
 		hdgo.LineItem{Description: "Lamp", CurrentQuantity: 1, UnitPrice: 20, TotalPrice: 20},
@@ -257,4 +258,39 @@ func TestProvider_RefundDoesNotHideFailedPurchases(t *testing.T) {
 	}).FetchOrders(context.Background(), providers.FetchOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to fetch any home depot order details")
+}
+
+// Shaped like a real response for a fully returned online order (item names and
+// numbers changed): the subtotal and tax stay those of the original order, the
+// grand total drops to 0, a kit component has no price of its own, and the
+// return is listed under two stores.
+func TestProvider_FetchOrders_RealFormatFullReturn(t *testing.T) {
+	ret := onlineReturn("WN9", "2025-08-25", -84.71)
+	ret.StoreNumber = "632"
+	sameReturn := ret
+	sameReturn.StoreNumber = "8119"
+	purchase := onlineReturn("WN9", "2025-07-13", 84.71)
+	purchase.StoreNumber = "8119"
+	detail := linesDetail(hdgo.OrderDetail{OrderNumber: "WN9", SalesDate: "2025-07-13", SubTotalAmount: 77.98, TaxTotalAmount: 6.73, GrandTotalAmount: 0, ReturnTotal: -84.71},
+		hdgo.LineItem{Description: "Deadbolt", CurrentQuantity: 0, ReturnedQuantity: 1, UnitPrice: 77.98, ReturnedUnitPrice: 77.98, ReturnedTotalPrice: 77.98},
+		hdgo.LineItem{Description: "Deadbolt component", CurrentQuantity: 1, ReturnedQuantity: 1},
+	)
+	m := &mockClient{
+		summaries: []hdgo.OrderSummary{ret, sameReturn, purchase},
+		details:   map[string]hdgo.OrderDetail{"WN9": detail},
+	}
+	orders := fetchAll(t, m)
+	require.Len(t, orders, 2, "one refund and its purchase")
+	assert.Equal(t, 2, m.getOrderCalls)
+
+	refund := orders[0]
+	assert.Equal(t, "homedepot-refund:WN9", refund.GetID())
+	assert.InDelta(t, -84.71, refund.GetTotal(), 0.001)
+	assert.InDelta(t, 77.98, refund.GetSubtotal(), 0.001)
+	assert.InDelta(t, 6.73, refund.GetTax(), 0.001)
+	require.Len(t, refund.GetItems(), 1, "the unpriced component is left out")
+	assert.Equal(t, "Deadbolt", refund.GetItems()[0].GetName())
+
+	assert.Equal(t, "WN9", orders[1].GetID())
+	assert.InDelta(t, 84.71, orders[1].GetTotal(), 0.001)
 }
