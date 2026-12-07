@@ -1,10 +1,12 @@
 package sync
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -14,19 +16,26 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
-// recoverStartedSplit looks for a split that an earlier run started for an
+// recoveredSplit is a split that an unrecorded order's earlier run applied.
+type recoveredSplit struct {
+	startedSplit
+	snapshotTxnID string // differs from transaction.ID if a pending one has posted
+	transaction   *monarch.Transaction
+}
+
+// findStartedSplit looks for a split that an earlier run started for an
 // unrecorded order. Monarch may have applied it even though that run stopped or
 // got an error.
 //
-// If the live splits are the ones itemize sent, it returns a provisional record
-// to finish through reconcileStoredOrder. If they differ, they are the user's
-// own, and it returns the split transaction so that the order is skipped instead
-// of being matched to another transaction. Otherwise both are nil and the order
-// is processed as usual.
+// If the live splits are the ones itemize sent, it returns them for
+// finishRecoveredSplit. If they differ, they are the user's own, and if another
+// order reserved the transaction in this run, they may be that order's. It then
+// returns the transaction so that the order is skipped instead of being matched
+// to another one. Otherwise both are nil and the order is processed as usual.
 //
 // Amazon and Walmart orders can span several transactions, which one logged
 // split cannot restore, so they are left out.
-func (o *Orchestrator) recoverStartedSplit(ctx context.Context, order providers.Order) (*storage.ProcessingRecord, *monarch.Transaction, error) {
+func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Order, usedTransactionIDs map[string]bool) (*recoveredSplit, *monarch.Transaction, error) {
 	if o.reconciliationClient == nil {
 		return nil, nil, nil
 	}
@@ -52,7 +61,7 @@ func (o *Orchestrator) recoverStartedSplit(ctx context.Context, order providers.
 		return nil, nil, fmt.Errorf("load transactions claimed by other orders: %w", err)
 	}
 
-	var userSplit *monarch.Transaction
+	var notOurs *monarch.Transaction
 	for _, snapshot := range snapshots {
 		started := startedSplits(calls, snapshot)
 		if len(started) == 0 {
@@ -65,35 +74,78 @@ func (o *Orchestrator) recoverStartedSplit(ctx context.Context, order providers.
 		if err != nil {
 			return nil, nil, fmt.Errorf("check started split on transaction %s: %w", snapshot.TransactionID, err)
 		}
-		if details == nil || details.Transaction == nil || claimed[details.Transaction.ID] {
+		if details == nil || details.Transaction == nil {
 			continue
 		}
-		live, err := o.reconciliationClient.GetSplits(ctx, details.Transaction.ID)
+		transaction := details.Transaction
+		if claimed[transaction.ID] {
+			continue
+		}
+		live, err := o.reconciliationClient.GetSplits(ctx, transaction.ID)
 		if err != nil {
-			return nil, nil, fmt.Errorf("check started split on transaction %s: %w", details.Transaction.ID, err)
+			return nil, nil, fmt.Errorf("check started split on transaction %s: %w", transaction.ID, err)
 		}
 		if len(live) == 0 {
 			continue
 		}
-		for _, split := range started {
-			if cachedSplitsMatch(split.splits, live) {
-				return o.recoveredRecord(order, snapshot.TransactionID, details.Transaction.Amount, split), nil, nil
+		if !usedTransactionIDs[transaction.ID] || o.skippedSplits[transaction.ID] {
+			for _, split := range started {
+				if cachedSplitsMatch(split.splits, live) {
+					return &recoveredSplit{startedSplit: split, snapshotTxnID: snapshot.TransactionID, transaction: transaction}, nil, nil
+				}
 			}
 		}
-		userSplit = details.Transaction
+		notOurs = transaction
 	}
-	return nil, userSplit, nil
+	return nil, notOurs, nil
+}
+
+func (o *Orchestrator) markSkippedSplit(transaction *monarch.Transaction) {
+	if transaction == nil {
+		return
+	}
+	if o.skippedSplits == nil {
+		o.skippedSplits = make(map[string]bool)
+	}
+	o.skippedSplits[transaction.ID] = true
+}
+
+// finishRecoveredSplit completes the review flag, tags and owner and records the
+// order. It never writes splits, so an edit made meanwhile is safe. The record is
+// saved last: if this run stops too, the next one recovers the order again.
+func (o *Orchestrator) finishRecoveredSplit(ctx context.Context, order providers.Order, split *recoveredSplit, record *storage.ProcessingRecord) error {
+	orderID, transaction := order.GetID(), split.transaction
+	delete(o.skippedSplits, transaction.ID) // now owned by this order
+	if o.syncMeta.OwnerUserID != nil {
+		// Undo restores the owner only if the snapshot says it was changed.
+		if err := o.storage.RetargetTransactionSnapshot(orderID, split.snapshotTxnID, split.snapshotTxnID, true); err != nil {
+			return fmt.Errorf("mark owner change for undo: %w", err)
+		}
+	}
+	o.ensureReconciledMetadata(ctx, record, transaction)
+	if err := o.storage.SaveRecord(record); err != nil {
+		return fmt.Errorf("save recovered record: %w", err)
+	}
+	o.recordOrderTransactions(order, record, &handlers.ProcessResult{Transaction: transaction})
+	if transaction.ID != split.snapshotTxnID {
+		if err := o.storage.RetargetTransactionSnapshot(orderID, split.snapshotTxnID, transaction.ID, false); err != nil {
+			o.logger.Warn("Failed to retarget transaction snapshot after recovery", "order_id", orderID, "transaction_id", transaction.ID, "error", err)
+		}
+	}
+	o.resolveUnmatched(orderID, transaction.ID, o.nowTime())
+	return nil
 }
 
 // startedSplit is a split request itemize logged before sending it, with the
 // review decision it made for the order.
 type startedSplit struct {
+	runID       int64
 	splits      []storage.SplitDetail
 	needsReview bool
 }
 
 // startedSplits returns the splits that itemize started on the snapshot's
-// transaction since the snapshot was taken.
+// transaction since the snapshot was taken, newest run first.
 func startedSplits(calls []storage.APICall, snapshot storage.TransactionSnapshot) []startedSplit {
 	isWrite := func(call storage.APICall, method string) bool {
 		return call.Method == method && call.Phase == "intent" && !call.DryRun &&
@@ -120,28 +172,34 @@ func startedSplits(calls []storage.APICall, snapshot storage.TransactionSnapshot
 		}
 		needsReview, known := reviewByRun[call.RunID]
 		started = append(started, startedSplit{
+			runID:       call.RunID,
 			splits:      convertSplitsWithDetails(sent, nil),
 			needsReview: needsReview || !known,
 		})
 	}
+	slices.SortStableFunc(started, func(a, b startedSplit) int { return cmp.Compare(b.runID, a.runID) })
 	return started
 }
 
-func (o *Orchestrator) recoveredRecord(order providers.Order, transactionID string, amount float64, split startedSplit) *storage.ProcessingRecord {
+func (o *Orchestrator) recoveredRecord(order providers.Order, split *recoveredSplit) *storage.ProcessingRecord {
 	items := convertOrderItems(order.GetItems())
 	if split.needsReview {
-		// Reconciliation derives the review flag from the items.
+		// ensureReconciledMetadata derives the review flag from the items.
 		for i := range items {
 			items[i].Source = categorizer.SourceLLM
 			items[i].NeedsReview = true
 		}
 	}
+	status := "success"
+	if split.transaction.Pending {
+		status = provisionalStatus
+	}
 	record := &storage.ProcessingRecord{
 		RunID:             o.runID,
 		OrderID:           order.GetID(),
 		Provider:          order.GetProviderName(),
-		TransactionID:     transactionID,
-		TransactionAmount: amount,
+		TransactionID:     split.transaction.ID,
+		TransactionAmount: split.transaction.Amount,
 		OrderDate:         order.GetDate(),
 		OrderTotal:        order.GetTotal(),
 		OrderSubtotal:     order.GetSubtotal(),
@@ -150,7 +208,7 @@ func (o *Orchestrator) recoveredRecord(order providers.Order, transactionID stri
 		ItemCount:         len(items),
 		SplitCount:        len(split.splits),
 		ProcessedAt:       time.Now(),
-		Status:            provisionalStatus,
+		Status:            status,
 		Items:             items,
 		Splits:            split.splits,
 	}

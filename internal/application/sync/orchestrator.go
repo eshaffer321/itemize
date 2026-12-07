@@ -178,10 +178,19 @@ func (o *Orchestrator) processOrderWithReport(
 		}
 
 		// An earlier run may have split a transaction without recording the order.
-		recovered, userSplit, err := o.recoverStartedSplit(ctx, order)
-		if err == nil && recovered != nil && !opts.DryRun {
-			// Saved first so that undo works even if the next step fails.
-			err = o.storage.SaveRecord(recovered)
+		recovered, notOurs, err := o.findStartedSplit(ctx, order, usedTransactionIDs)
+		if err == nil && recovered != nil {
+			usedTransactionIDs[recovered.transaction.ID] = true
+			record := o.recoveredRecord(order, recovered)
+			if !opts.DryRun {
+				err = o.finishRecoveredSplit(ctx, order, recovered, record)
+			}
+			if err == nil {
+				o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.transaction.ID)
+				r := buildReconciledRecordReport(order, record, recovered.transaction, categoryNameLookup(monarchCategories))
+				r.ReviewThreshold = o.reviewThreshold()
+				return true, false, &r, nil
+			}
 		}
 		if err != nil {
 			r := OrderReport{
@@ -193,24 +202,13 @@ func (o *Orchestrator) processOrderWithReport(
 			}
 			return false, false, &r, fmt.Errorf("recover interrupted split: %w", err)
 		}
-		if recovered != nil {
-			o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.TransactionID)
-			_, processed, skipped, report, err := o.reconcileStoredOrder(ctx, order, recovered, providerTransactions, usedTransactionIDs, monarchCategories, opts.DryRun)
-			if report == nil && err != nil {
-				report = &OrderReport{
-					OrderID:    order.GetID(),
-					OrderDate:  order.GetDate(),
-					OrderTotal: order.GetTotal(),
-					Outcome:    OutcomeError,
-					Reason:     err.Error(),
-				}
+		if notOurs != nil {
+			if !usedTransactionIDs[notOurs.ID] {
+				usedTransactionIDs[notOurs.ID] = true
+				o.markSkippedSplit(notOurs)
 			}
-			return processed, skipped, report, err
-		}
-		if userSplit != nil {
-			usedTransactionIDs[userSplit.ID] = true
-			o.logger.Warn("Splits differ from the ones itemize sent; skipping the order. If this is the wrong transaction, rerun this provider with -force and -order-id", "order_id", order.GetID(), "transaction_id", userSplit.ID)
-			result := &handlers.ProcessResult{Transaction: userSplit, Skipped: true, SkipReason: "transaction already has splits"}
+			o.logger.Warn("Cannot confirm that itemize made these splits; leaving them alone and skipping the order", "order_id", order.GetID(), "transaction_id", notOurs.ID)
+			result := &handlers.ProcessResult{Transaction: notOurs, Skipped: true, SkipReason: "transaction already has splits"}
 			return o.handleResult(order, result, nil, monarchCategories, opts)
 		}
 	}
@@ -233,6 +231,9 @@ func (o *Orchestrator) processOrderWithReport(
 	if o.simpleHandler != nil {
 		o.logger.Debug("Using Simple handler for order", "order_id", order.GetID())
 		result, err := o.simpleHandler.ProcessOrder(ctx, order, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
+		if err == nil && result.Skipped && result.SkipReason == "transaction already has splits" {
+			o.markSkippedSplit(result.Transaction)
+		}
 		return o.handleResult(order, result, err, monarchCategories, opts)
 	}
 
@@ -321,6 +322,7 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	)
 
 	o.quit = false
+	o.skippedSplits = make(map[string]bool)
 	o.configureReview(opts)
 
 	// 1. Start sync run tracking before external fetches so fetch logs are tied to a run.

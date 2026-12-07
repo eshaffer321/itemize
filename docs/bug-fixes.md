@@ -31,8 +31,11 @@ If the sync stopped before it logged whether the order needs review, the recover
 
 **Remaining Limits:**
 - Undo works only after another sync has recovered the order, so the order must be within that sync's `-days` window. `-force` skips recovery.
+- If the recovered transaction is still pending and you edit its splits before it posts, the next sync after it posts restores itemize's splits, as for any pending order.
+- An order waits for a later sync if another order reserved its transaction in the same run. With several accounts of one retailer, `itemize sync` can repeat this every time. Sync the order's account on its own with the provider's command and `-account`.
 - Amazon and Walmart orders are not recovered, because they can span several transactions.
-- An order whose splits differ is skipped on every sync, even if the first match was wrong and its real transaction posts later. If the first match was wrong, run that provider's command with `-force -order-id ORDER_ID` to match it again. Without `-order-id`, `-force` reprocesses every order in the window. Undo then restores both transactions, so check its preview: it would also remove your splits from the first one.
+- An order whose splits differ is skipped on every sync, even if the first match was wrong and its real transaction posts later. Categorize or split that transaction by hand in Monarch. `-force` is not a reliable way out: it picks the closest date, which can be the same transaction again. If it does move the order, undo also restores the first transaction and removes your splits from it.
+- Splits you made yourself count as itemize's if their amounts, categories and notes are all the same as in a request that itemize logged but never completed. Monarch does not say who made a split.
 - Nothing can be recovered if the local database could not log the split request.
 
 ---

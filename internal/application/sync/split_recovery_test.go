@@ -26,7 +26,7 @@ type splitTxService struct {
 	hideSplitParents bool
 	getErr           error
 	getSplitsErr     error
-	getSplitsOK      int // reads that succeed before getSplitsErr
+	afterGetSplits   func() // runs once, after the next read
 	lostSplitReply   error
 }
 
@@ -51,14 +51,20 @@ func (s *splitTxService) Get(ctx context.Context, id string) (*monarch.Transacti
 	return s.integTxService.Get(ctx, id)
 }
 
-func (s *splitTxService) GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error) {
+func (s *splitTxService) GetSplits(_ context.Context, id string) ([]*monarch.TransactionSplit, error) {
 	if s.getSplitsErr != nil {
-		if s.getSplitsOK == 0 {
-			return nil, s.getSplitsErr
-		}
-		s.getSplitsOK--
+		return nil, s.getSplitsErr
 	}
-	return s.integTxService.GetSplits(ctx, id)
+	var splits []*monarch.TransactionSplit
+	for _, split := range s.splits[id] {
+		read := *split
+		splits = append(splits, &read)
+	}
+	if edit := s.afterGetSplits; edit != nil {
+		s.afterGetSplits = nil
+		edit()
+	}
+	return splits, nil
 }
 
 func (s *splitTxService) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
@@ -95,6 +101,7 @@ type interruptedSplit struct {
 	txSvc  *splitTxService
 	client *monarch.Client
 	credit *monarch.Transaction
+	prov   *integProvider
 }
 
 // newInterruptedSplit runs a sync that splits CREDIT but cannot record the order.
@@ -121,14 +128,14 @@ func newInterruptedSplit(t *testing.T, confidence string, setup func(*interrupte
 	llm := &stubLLMChat{response: `{"categorizations":[` +
 		`{"item_name":"Drill","category_id":"cat-tools","category_name":"Tools","confidence":` + confidence + `},` +
 		`{"item_name":"Paint","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`}
-	prov := &integProvider{name: "homedepot", display: "Home Depot", orders: []providers.Order{&mockSimpleOrder{
+	f.prov = &integProvider{name: "homedepot", display: "Home Depot", orders: []providers.Order{&mockSimpleOrder{
 		id: interruptedOrderID, date: date, total: -165, subtotal: 150, tax: 15, providerName: "homedepot",
 		items: []providers.OrderItem{
 			&mockOrderItem{name: "Drill", price: 100, quantity: 1},
 			&mockOrderItem{name: "Paint", price: 50, quantity: 1},
 		},
 	}}}
-	f.orch = NewOrchestrator(prov, &clients.Clients{
+	f.orch = NewOrchestrator(f.prov, &clients.Clients{
 		Monarch:     f.client,
 		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
 	}, f.store, reconciliationTestLogger())
@@ -273,20 +280,96 @@ func TestRun_RecoveryReadFailureStopsOrder(t *testing.T) {
 	}
 }
 
-// A failure after the order was recovered is reported, and the next run finishes it.
-func TestRun_RecoveryReportsLateFailure(t *testing.T) {
+// If the recovered order cannot be saved either, that is reported, and the next
+// run recovers it again.
+func TestRun_RecoveryReportsSaveFailure(t *testing.T) {
 	f := newInterruptedSplit(t, "0.95", nil)
-	f.txSvc.getSplitsErr, f.txSvc.getSplitsOK = errors.New("unavailable"), 1
+	f.store.saveRecordErr = errors.New("disk full")
 
 	res := f.run(t, Options{})
 	assert.Equal(t, 1, res.ErrorCount)
 	require.Len(t, res.OrderReports, 1)
 	assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
-	assert.Equal(t, "provisional", f.record(t).Status)
 
-	f.txSvc.getSplitsErr = nil
+	f.store.saveRecordErr = nil
 	assert.Equal(t, 1, f.run(t, Options{}).ProcessedCount)
 	assert.Equal(t, "success", f.record(t).Status)
+}
+
+// An edit made in Monarch while recovery runs must survive it.
+func TestRun_RecoveryKeepsEditMadeMeanwhile(t *testing.T) {
+	f := newInterruptedSplit(t, "0.95", nil)
+	f.txSvc.afterGetSplits = func() { f.txSvc.splits["CREDIT"][0].Notes = "my own note" }
+
+	f.run(t, Options{})
+	f.run(t, Options{})
+	assert.Equal(t, "my own note", f.txSvc.splits["CREDIT"][0].Notes)
+	assert.NotContains(t, f.txSvc.calls, "update_splits:CREDIT")
+}
+
+// Another order may have reserved the transaction in this run without being
+// recorded. The order then waits; it must not take another credit instead.
+func TestRun_RecoveryLeavesReservedTransaction(t *testing.T) {
+	f := newInterruptedSplit(t, "0.95", nil)
+	other := *f.credit
+	other.ID = "OTHER"
+	f.txSvc.txns["OTHER"] = &other
+
+	res := f.run(t, Options{SharedUsedTransactionIDs: map[string]bool{"CREDIT": true}})
+	assert.Equal(t, 1, res.SkippedCount)
+	assert.Empty(t, f.txSvc.calls)
+	assert.Nil(t, f.record(t))
+}
+
+// An order that is only skipped on a split transaction must not keep the order
+// that made the splits from recovering it.
+func TestRun_SkippedOrderDoesNotBlockRecovery(t *testing.T) {
+	addFirst := func(f *interruptedSplit) {
+		newer := *(f.prov.orders[0].(*mockSimpleOrder))
+		newer.id = "homedepot-refund:WN2"
+		f.prov.orders = append([]providers.Order{&newer}, f.prov.orders...)
+	}
+	t.Run("its own split had no effect", func(t *testing.T) {
+		f := newInterruptedSplit(t, "0.95", nil)
+		addFirst(f)
+		runID, err := f.store.StartSyncRun("Home Depot", 7, false)
+		require.NoError(t, err)
+		require.NoError(t, f.store.SaveTransactionSnapshot(&storage.TransactionSnapshot{RunID: runID, OrderID: "homedepot-refund:WN2", TransactionID: "CREDIT"}))
+		require.NoError(t, f.store.LogAPICall(&storage.APICall{
+			RunID: runID, OrderID: "homedepot-refund:WN2", TransactionID: "CREDIT", Method: "Transactions.UpdateSplits", Phase: "intent",
+			RequestJSON: `[{"amount":100,"categoryId":"cat-tools"},{"amount":65,"categoryId":"cat-home"}]`,
+		}))
+		res := f.run(t, Options{})
+		assert.Equal(t, 1, res.ProcessedCount)
+		assert.Equal(t, 1, res.SkippedCount)
+		require.NotNil(t, f.record(t))
+		assert.Equal(t, "success", f.record(t).Status)
+	})
+	t.Run("it matched the listed parent", func(t *testing.T) {
+		f := newInterruptedSplit(t, "0.95", func(f *interruptedSplit) { f.txSvc.hideSplitParents = false })
+		addFirst(f)
+		res := f.run(t, Options{})
+		assert.Equal(t, 1, res.ProcessedCount)
+		assert.Equal(t, 1, res.SkippedCount)
+		require.NotNil(t, f.record(t))
+		assert.Equal(t, "success", f.record(t).Status)
+	})
+}
+
+// The snapshot must say that the owner changes before Monarch is told, or a
+// second interruption would make undo keep the new owner.
+func TestRun_RecoveryMarksOwnerBeforeChangingIt(t *testing.T) {
+	f := newInterruptedSplit(t, "0.95", nil)
+	f.credit.OwnedByUser = &monarch.HouseholdUser{ID: "user-old"}
+	f.client.Household = &integHouseholdService{hh: &monarch.Household{Users: []*monarch.HouseholdUser{{ID: "user-new", Name: "New"}}}}
+	f.store.saveRecordErr = errors.New("disk full")
+
+	f.run(t, Options{Owner: "New"})
+	require.Equal(t, "user-new", f.credit.OwnedByUser.ID)
+	snaps, err := f.store.GetTransactionSnapshots(interruptedOrderID)
+	require.NoError(t, err)
+	require.Len(t, snaps, 1)
+	assert.True(t, snaps[0].OwnerModified)
 }
 
 func TestRun_RecoveryDryRunWritesNothing(t *testing.T) {
@@ -322,6 +405,17 @@ func TestRun_RecoveryKeepsReviewDecision(t *testing.T) {
 	t.Run("high confidence stays unflagged", func(t *testing.T) {
 		f := newInterruptedSplit(t, "0.95", nil)
 		f.run(t, Options{})
+		assert.False(t, f.credit.NeedsReview)
+	})
+	t.Run("newest attempt decides", func(t *testing.T) {
+		// The first attempt had no effect, so it logged no decision. The second did.
+		f := newInterruptedSplit(t, "0.95", func(f *interruptedSplit) { f.txSvc.lostSplitReply = errors.New("bad gateway") })
+		delete(f.txSvc.splits, "CREDIT")
+		f.store.saveRecordErr = errors.New("interrupted")
+		f.run(t, Options{})
+		f.store.saveRecordErr = nil
+		f.run(t, Options{})
+		assert.Equal(t, "success", f.record(t).Status)
 		assert.False(t, f.credit.NeedsReview)
 	})
 	t.Run("unknown is flagged", func(t *testing.T) {
