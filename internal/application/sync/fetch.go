@@ -84,6 +84,46 @@ func (o *Orchestrator) fetchOrders(ctx context.Context, opts Options) ([]provide
 	return orders, nil
 }
 
+// monarchPageSize is the page size for Monarch transaction queries.
+const monarchPageSize = 500
+
+// maxMonarchPages bounds pagination so a misbehaving API cannot loop forever
+// (100 pages = 50,000 transactions, far beyond any lookback window).
+const maxMonarchPages = 100
+
+// queryAllMonarchTransactions fetches every transaction in [start, end],
+// following offset pagination. A single capped page silently drops the oldest
+// charges on busy accounts, leaving their orders unmatched.
+func (o *Orchestrator) queryAllMonarchTransactions(ctx context.Context, start, end time.Time) ([]*monarch.Transaction, error) {
+	var all []*monarch.Transaction
+	seen := make(map[string]bool)
+	for page := 0; page < maxMonarchPages; page++ {
+		list, err := o.clients.Monarch.Transactions.Query().
+			Between(start, end).
+			Limit(monarchPageSize).
+			Offset(page * monarchPageSize).
+			Execute(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Offsets can shift if a transaction posts mid-fetch, repeating a row
+		// at the page boundary; keep each transaction once.
+		for _, tx := range list.Transactions {
+			if tx == nil || seen[tx.ID] {
+				continue
+			}
+			seen[tx.ID] = true
+			all = append(all, tx)
+		}
+		if !list.HasMore || len(list.Transactions) == 0 {
+			return all, nil
+		}
+	}
+	o.logger.Warn("Monarch transaction pagination limit reached; older transactions may be missing",
+		"pages", maxMonarchPages, "fetched", len(all))
+	return all, nil
+}
+
 // fetchMonarchTransactions fetches and filters transactions from Monarch
 func (o *Orchestrator) fetchMonarchTransactions(ctx context.Context, opts Options) ([]*monarch.Transaction, error) {
 	o.logger.Debug("Fetching Monarch transactions")
@@ -94,17 +134,15 @@ func (o *Orchestrator) fetchMonarchTransactions(ctx context.Context, opts Option
 	request := map[string]any{
 		"start_date": startDate.AddDate(0, 0, -7).Format("2006-01-02"),
 		"end_date":   endDate.Format("2006-01-02"),
-		"limit":      500,
+		"page_size":  monarchPageSize,
 	}
 	started := time.Now()
-	txList, err := o.clients.Monarch.Transactions.Query().
-		Between(startDate.AddDate(0, 0, -7), endDate). // Add buffer for date matching
-		Limit(500).
-		Execute(ctx)
+	allTransactions, err := o.queryAllMonarchTransactions(ctx, startDate.AddDate(0, 0, -7), endDate) // Add buffer for date matching
 	if err != nil {
 		o.logProviderFetch("monarch_transactions", request, nil, err, time.Since(started), 0, 0)
 		return nil, clients.WrapMonarchError("fetch Monarch transactions", err)
 	}
+	txList := &monarch.TransactionList{Transactions: allTransactions}
 
 	// Filter for provider transactions (excluding splits)
 	var providerTransactions []*monarch.Transaction
