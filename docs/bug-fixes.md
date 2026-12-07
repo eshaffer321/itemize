@@ -45,6 +45,13 @@ With two orders of the same amount within 5 days, one order's category and notes
 - When several posted transactions could replace a pending one, those with the notes that the sync wrote come first. Among them, or if there are none, the one closest to the pending transaction's date is used (the order date if that is unknown). Before, the order stayed pending. A tie is still left alone, and so is a transaction that fits a new order as well or better.
 - `-force` no longer swaps two orders that hold each other's transactions. Undo both, then sync again.
 
+**Follow-up from review (same pull request):**
+- `-force` matched an order again when its transaction could not be read, so it could take another order's charge. Such an order now waits for the next sync (`TestClaims_ForceDoesNotRematchOrderWhoseLookupFailed`).
+- When two orders' pending transactions redirected to one posted transaction, whichever was looked up first took it. Neither does now; the sync names both (`TestClaims_TwoRedirectsToOnePostedTransactionBlockBoth`).
+- A later account reconciled an order with the transaction as an earlier account had read it, so a changed amount went unnoticed. It is read again first (`TestClaims_LaterAccountUsesFreshTransaction`).
+- A Walmart refund credit that the handler would match did not count as an unsynced order's expected transaction, so an older order could take it as its replacement (`TestChargesOf_IncludesWalmartRefundCredit`).
+- The recovery for a contested order named `-order-id`, which Walmart lacks and Costco supports only for warehouse receipts. For those it now names a `-days` sync (`TestUnresolvedReason_RematchCommandFitsProvider`).
+
 **Commit:** Included in the pull request for this fix.
 
 ---

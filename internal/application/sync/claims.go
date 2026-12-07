@@ -103,6 +103,7 @@ type resolution struct {
 	transaction *monarch.Transaction // set when found, contested or in conflict
 	alsoUndo    []string             // ambiguous orders that hold the same candidates
 	takenBy     []string             // the owners, when in conflict
+	shared      bool                 // in conflict because other orders' pending transactions redirect to it too
 	inferred    bool                 // found by amount and date, not by ID
 	rival       string               // the other order, when contested
 	rivalSynced bool                 // the rival's own transaction is gone too
@@ -395,6 +396,11 @@ func (o *Orchestrator) resolveRecords(
 	}
 
 	var gone, unread []recordedTransaction
+	type redirect struct {
+		r           recordedTransaction
+		transaction *monarch.Transaction
+	}
+	var redirects []redirect
 	for _, r := range recorded {
 		details := transactionDetailsByID(transactions, r.record.TransactionID)
 		var err error
@@ -407,16 +413,48 @@ func (o *Orchestrator) resolveRecords(
 		case err != nil && !errors.Is(err, monarch.ErrNotFound):
 			unread = append(unread, o.datedByTransaction(r))
 			o.setResolution(claims, r, resolution{state: resolutionReadFailed, err: err}, dryRun)
+			if r.row == nil {
+				// -force must not match the order again: its own hold would not
+				// keep it from another order's charge.
+				claims.contested[r.record.OrderID] = true
+			}
 		case err != nil || details == nil || details.Transaction == nil:
 			gone = append(gone, o.datedByTransaction(r))
-		case details.ID != r.record.TransactionID && claims.takenByStranger(r.record, details.ID):
-			o.setResolution(claims, r, resolution{
-				state: resolutionConflict, transaction: details.Transaction,
-				takenBy: claims.otherOwners(r.record.OrderID, details.ID),
-			}, dryRun)
-			claims.holding = append(claims.holding, r)
+		case details.ID != r.record.TransactionID:
+			redirects = append(redirects, redirect{r, details.Transaction})
 		default:
 			o.setResolution(claims, r, resolution{state: resolutionFound, transaction: details.Transaction}, dryRun)
+		}
+	}
+
+	// Redirects are classified together, so that when several orders' pending
+	// transactions point to one posted transaction, the order of lookups does not
+	// decide whose it is. Orders recorded with the same pending one share it.
+	for _, rd := range redirects {
+		var rivals []string
+		for _, other := range redirects {
+			if other.transaction.ID == rd.transaction.ID && other.r.record.OrderID != rd.r.record.OrderID &&
+				other.r.record.TransactionID != rd.r.record.TransactionID && !slices.Contains(rivals, other.r.record.OrderID) {
+				rivals = append(rivals, other.r.record.OrderID)
+			}
+		}
+		sort.Strings(rivals)
+		switch {
+		case len(rivals) > 0 && !claims.owners[rd.transaction.ID][rd.r.record.OrderID]:
+			// Neither order may take it, and no other order either.
+			claims.claim(rd.r.record.OrderID, rd.transaction.ID)
+			o.setResolution(claims, rd.r, resolution{
+				state: resolutionConflict, transaction: rd.transaction, takenBy: rivals, shared: true,
+			}, dryRun)
+			claims.holding = append(claims.holding, rd.r)
+		case claims.takenByStranger(rd.r.record, rd.transaction.ID):
+			o.setResolution(claims, rd.r, resolution{
+				state: resolutionConflict, transaction: rd.transaction,
+				takenBy: claims.otherOwners(rd.r.record.OrderID, rd.transaction.ID),
+			}, dryRun)
+			claims.holding = append(claims.holding, rd.r)
+		default:
+			o.setResolution(claims, rd.r, resolution{state: resolutionFound, transaction: rd.transaction}, dryRun)
 		}
 	}
 
@@ -733,9 +771,21 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 				}
 			}
 		case errors.Is(err, amazonprovider.ErrGiftCardOrder) || strings.Contains(err.Error(), "no positive charges found"):
-			return nil, true
+			amounts = nil
 		default:
 			known = false
+		}
+	}
+	// The Walmart handler matches a single refund that has item detail to a credit.
+	if refunded, ok := order.(interface {
+		GetRefundCharges() ([]float64, error)
+		GetRefundItems() ([]providers.OrderItem, error)
+	}); ok {
+		refunds, refundErr := refunded.GetRefundCharges()
+		if refundErr == nil && len(refunds) == 1 {
+			if items, itemsErr := refunded.GetRefundItems(); itemsErr == nil && len(items) > 0 {
+				amounts = append(amounts, []float64{-math.Abs(refunds[0])})
+			}
 		}
 	}
 	var chargeDates []time.Time
@@ -997,6 +1047,10 @@ func (o *Orchestrator) unresolvedReason(record *storage.ProcessingRecord, res re
 	case resolutionReadFailed:
 		return OutcomeSkipped, "could not resolve cached Monarch transaction; will retry"
 	case resolutionConflict:
+		if res.shared {
+			return OutcomeSkipped, fmt.Sprintf("its pending transaction posted as %s, and so did that of order %s, so Monarch cannot say whose it is; if it is this order's, %s; otherwise %s",
+				res.transaction.ID, strings.Join(res.takenBy, ", "), undoHint(res.takenBy...), undoHint(record.OrderID))
+		}
 		return OutcomeSkipped, fmt.Sprintf("its pending transaction posted as %s, which order %s already took; %s",
 			res.transaction.ID, strings.Join(res.takenBy, ", "), undoHint(res.takenBy...))
 	case resolutionAmbiguous:
@@ -1010,8 +1064,8 @@ func (o *Orchestrator) unresolvedReason(record *storage.ProcessingRecord, res re
 			return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s, whose transaction is gone too; this settles when the other charge posts. If one of the orders was canceled, run `itemize undo %s` or `itemize undo %s` for that one, then sync again",
 				res.transaction.ID, res.rival, record.OrderID, res.rival)
 		}
-		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s; this settles when the other charge posts. If order %s will never post, run a sync without -dry-run that includes it, then `itemize unmatched dismiss %s`. If this order's charge was canceled, run `itemize undo %s`, then `itemize %s -order-id %s` (with -account if that order is in another account)",
-			res.transaction.ID, res.rival, res.rival, res.rival, record.OrderID, o.provider.Name(), res.rival)
+		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s; this settles when the other charge posts. If order %s will never post, run a sync without -dry-run that includes it, then `itemize unmatched dismiss %s`. If this order's charge was canceled, run `itemize undo %s`, then %s (with -account if that order is in another account)",
+			res.transaction.ID, res.rival, res.rival, res.rival, record.OrderID, o.matchOrderCommand(res.rival))
 	case resolutionFound:
 		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s is assumed to have replaced it; if that is wrong, %s",
 			res.transaction.ID, undoHint(record.OrderID))
@@ -1035,6 +1089,10 @@ func (o *Orchestrator) resolutionFor(
 	claims := o.claims
 	if claims != nil {
 		if res, ok := claims.resolved[key]; ok {
+			if res.state == resolutionFound {
+				// An earlier account's run may have found it; it can have changed since.
+				res = o.refreshed(ctx, res, transactions)
+			}
 			return res, claims, nil
 		}
 	}
@@ -1054,6 +1112,39 @@ func (o *Orchestrator) resolutionFor(
 	claims.claim(record.OrderID, record.TransactionID)
 	err := o.resolveRecords(ctx, claims, []*storage.ProcessingRecord{record}, transactions, dryRun)
 	return claims.resolved[key], claims, err
+}
+
+// refreshed returns res with its transaction as this run's list has it, or as
+// Monarch returns it if the list does not. If Monarch has no transaction under
+// that ID now, reconciliation waits for the next sync to look again.
+func (o *Orchestrator) refreshed(ctx context.Context, res resolution, transactions []*monarch.Transaction) resolution {
+	id := res.transaction.ID
+	details := transactionDetailsByID(transactions, id)
+	var err error
+	if details == nil && o.reconciliationClient != nil {
+		details, err = o.reconciliationClient.GetTransaction(ctx, id)
+	}
+	switch {
+	case err != nil:
+	case details == nil || details.Transaction == nil || details.ID != id:
+		err = fmt.Errorf("transaction %s changed since it was resolved", id)
+	default:
+		res.transaction = details.Transaction
+		return res
+	}
+	return resolution{state: resolutionReadFailed, err: err}
+}
+
+// matchOrderCommand tells how to match one order. Walmart cannot look up a
+// single order, and Costco only a warehouse receipt, so for them it is a sync
+// that reaches back to the order.
+func (o *Orchestrator) matchOrderCommand(orderID string) string {
+	switch name := o.provider.Name(); name {
+	case "walmart", "costco":
+		return fmt.Sprintf("`itemize %s -days N`, with N reaching back to order %s", name, orderID)
+	default:
+		return fmt.Sprintf("`itemize %s -order-id %s`", name, orderID)
+	}
 }
 
 // undoHint tells how to match orders afresh after their claims went wrong.

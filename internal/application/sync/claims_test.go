@@ -1664,3 +1664,135 @@ func TestClaims_GuessIsCheckedAgainAfterFailedReconciliation(t *testing.T) {
 	f.sync(Options{Claims: claims})
 	assert.True(t, claims.owners["POSTED"]["A"])
 }
+
+// -force must not match an order again while its transaction cannot be read: the
+// order's own hold would not stop it from taking another order's charge.
+func TestClaims_ForceDoesNotRematchOrderWhoseLookupFailed(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING-A", 0, true)
+	f.sync(Options{}, f.order("A", 0))
+	delete(f.txSvc.txns, "PENDING-A")
+	f.txSvc.getErrs["PENDING-A"] = errors.New("timeout")
+	f.addTx("TX-B", 1, false)
+
+	res := f.sync(Options{Force: true}, f.order("B", 1), f.order("A", 0))
+	assert.Empty(t, f.txSvc.calls)
+	assert.Equal(t, "PENDING-A", f.owner("A"))
+	assert.Contains(t, reportFor(t, res, "A").Reason, "will retry")
+}
+
+// A transaction resolved by an earlier account is read again before a later
+// account reconciles its order with it.
+func TestClaims_LaterAccountUsesFreshTransaction(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING-A", 0, true)
+	f.sync(Options{}, f.order("A", 0))
+	f.post("PENDING-A", "POSTED-A", 1, true)
+
+	claims := NewTransactionClaims()
+	f.sync(Options{Claims: claims}, f.order("OTHER", 9))
+	changed := *f.txSvc.txns["POSTED-A"]
+	changed.Amount = -120
+	f.txSvc.txns["POSTED-A"] = &changed
+
+	f.prov.orders, f.txSvc.calls = []providers.Order{f.order("A", 0)}, nil
+	res, err := f.orch.Run(context.Background(), Options{LookbackDays: 14, Claims: claims})
+	require.NoError(t, err)
+	assert.Empty(t, f.txSvc.calls)
+	assert.Equal(t, OutcomeError, reportFor(t, res, "A").Outcome)
+	assert.Equal(t, "PENDING-A", f.owner("A"))
+}
+
+// When two orders' pending transactions both redirect to one posted transaction,
+// neither takes it: which one wins must not depend on the order of lookups.
+func TestClaims_TwoRedirectsToOnePostedTransactionBlockBoth(t *testing.T) {
+	for _, reversed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reversed=%t", reversed), func(t *testing.T) {
+			f := newClaimFixture(t)
+			f.addTx("PENDING-A", 0, true)
+			f.sync(Options{}, f.order("A", 0))
+			f.addTx("PENDING-B", 1, true)
+			f.sync(Options{}, f.order("B", 1))
+			f.post("PENDING-A", "POSTED", 1, true)
+			delete(f.txSvc.txns, "PENDING-B")
+			f.txSvc.redirects["PENDING-B"] = "POSTED"
+
+			orders := []providers.Order{f.order("A", 0), f.order("B", 1)}
+			if reversed {
+				orders[0], orders[1] = orders[1], orders[0]
+			}
+			for _, force := range []bool{false, true} {
+				res := f.sync(Options{Force: force}, orders...)
+				assert.Empty(t, f.txSvc.calls, "force=%t", force)
+				assert.Equal(t, "PENDING-A", f.owner("A"))
+				assert.Equal(t, "PENDING-B", f.owner("B"))
+				assert.Equal(t, OutcomeSkipped, reportFor(t, res, "A").Outcome)
+				assert.Equal(t, OutcomeSkipped, reportFor(t, res, "B").Outcome)
+				assert.Contains(t, reportFor(t, res, "A").Reason, "itemize undo B")
+			}
+
+			f.undo("B")
+			f.sync(Options{}, orders...)
+			assert.Equal(t, "POSTED", f.owner("A"))
+		})
+	}
+}
+
+// refundOnlyWalmartOrder reports refunds and no charges, as Walmart does.
+type refundOnlyWalmartOrder struct{ *integWalmartOrder }
+
+func (w *refundOnlyWalmartOrder) GetFinalCharges() ([]float64, error) {
+	return nil, errors.New("no positive charges found in ledger")
+}
+
+// A Walmart refund that the handler will match is a credit that other orders
+// compete for, whether or not the order also has charges.
+func TestChargesOf_IncludesWalmartRefundCredit(t *testing.T) {
+	date := time.Now().UTC().Truncate(24 * time.Hour)
+	base := &integWalmartOrder{
+		mockSimpleOrder: &mockSimpleOrder{id: "WM", date: date, total: 50, providerName: "walmart"},
+		refundCharges:   []float64{20},
+		refundItems:     []providers.OrderItem{&mockOrderItem{name: "Socks", price: 20, quantity: 1}},
+	}
+	credit := &monarch.Transaction{ID: "CREDIT", Amount: 20, Date: monarch.Date{Time: date.AddDate(0, 0, 2)}}
+
+	for name, order := range map[string]providers.Order{
+		"refund only": &refundOnlyWalmartOrder{base},
+		"with charge": &integWalmartOrder{mockSimpleOrder: base.mockSimpleOrder, charges: []float64{50}, refundCharges: base.refundCharges, refundItems: base.refundItems},
+	} {
+		t.Run(name, func(t *testing.T) {
+			charges, known := chargesOf(order)
+			require.True(t, known)
+			fits := false
+			for _, c := range charges {
+				fits = fits || c.fits(credit)
+			}
+			assert.True(t, fits, "charges %+v", charges)
+		})
+	}
+
+	// Without item detail the handler leaves the refund alone, so nothing competes.
+	noItems := &refundOnlyWalmartOrder{&integWalmartOrder{mockSimpleOrder: base.mockSimpleOrder, refundCharges: base.refundCharges}}
+	charges, known := chargesOf(noItems)
+	assert.True(t, known)
+	assert.Empty(t, charges)
+}
+
+// Walmart cannot look up one order, and Costco only warehouse receipts, so the
+// recovery for them is a sync whose -days reaches the order.
+func TestUnresolvedReason_RematchCommandFitsProvider(t *testing.T) {
+	record := &storage.ProcessingRecord{OrderID: "OLD"}
+	res := resolution{state: resolutionContested, transaction: &monarch.Transaction{ID: "TX"}, rival: "NEW"}
+	for name, want := range map[string]string{
+		"homedepot": "`itemize homedepot -order-id NEW`",
+		"walmart":   "`itemize walmart -days N`",
+		"costco":    "`itemize costco -days N`",
+	} {
+		o := &Orchestrator{provider: &integProvider{name: name}}
+		_, reason := o.unresolvedReason(record, res)
+		assert.Contains(t, reason, want, name)
+		if name != "homedepot" {
+			assert.NotContains(t, reason, "-order-id", name)
+		}
+	}
+}
