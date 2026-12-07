@@ -340,11 +340,16 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 // recorded. The next run then sees itemize's own values, so the first snapshot
 // must be kept once a write was started.
 func TestSaveTransactionSnapshot_KeepsBaselineOnceWriteStarted(t *testing.T) {
-	sqlite, err := NewStorage(createTempDB(t))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sqlite.Close() })
-
-	for backend, repo := range map[string]Repository{"SQLite": sqlite, "MockRepository": NewMockRepository()} {
+	backends := map[string]func(t *testing.T) Repository{
+		"SQLite": func(t *testing.T) Repository {
+			store, err := NewStorage(createTempDB(t))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			return store
+		},
+		"MockRepository": func(*testing.T) Repository { return NewMockRepository() },
+	}
+	for backend, newRepo := range backends {
 		tests := map[string]struct {
 			call *APICall
 			want string
@@ -358,6 +363,7 @@ func TestSaveTransactionSnapshot_KeepsBaselineOnceWriteStarted(t *testing.T) {
 		}
 		for name, tt := range tests {
 			t.Run(backend+"/"+name, func(t *testing.T) {
+				repo := newRepo(t)
 				save := func(notes string) int64 {
 					runID, err := repo.StartSyncRun("homedepot", 14, false)
 					require.NoError(t, err)

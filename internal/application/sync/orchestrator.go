@@ -176,6 +176,34 @@ func (o *Orchestrator) processOrderWithReport(
 			}
 			return false, true, &r, nil
 		}
+
+		// An earlier run may have split a transaction without recording the order.
+		recovered, userSplit, err := o.recoverStartedSplit(ctx, order)
+		if err == nil && recovered != nil && !opts.DryRun {
+			// Saved first so that undo works even if the next step fails.
+			err = o.storage.SaveRecord(recovered)
+		}
+		if err != nil {
+			r := OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+				Outcome:    OutcomeError,
+				Reason:     fmt.Sprintf("recover interrupted split: %v", err),
+			}
+			return false, false, &r, fmt.Errorf("recover interrupted split: %w", err)
+		}
+		if recovered != nil {
+			o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.TransactionID)
+			_, processed, skipped, report, err := o.reconcileStoredOrder(ctx, order, recovered, providerTransactions, usedTransactionIDs, monarchCategories, opts.DryRun)
+			return processed, skipped, report, err
+		}
+		if userSplit != nil {
+			usedTransactionIDs[userSplit.ID] = true
+			o.logger.Warn("Splits differ from the ones itemize sent; leaving them alone", "order_id", order.GetID(), "transaction_id", userSplit.ID)
+			result := &handlers.ProcessResult{Transaction: userSplit, Skipped: true, SkipReason: "transaction already has splits"}
+			return o.handleResult(order, result, nil, monarchCategories, opts)
+		}
 	}
 
 	// Use Amazon handler for Amazon orders (uses pro-rata allocation)

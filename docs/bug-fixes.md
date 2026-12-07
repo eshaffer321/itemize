@@ -12,6 +12,30 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-07: A split could not be finished or undone after an interrupted sync
+
+**Description:**
+If Monarch applied an order's splits but the sync stopped before it recorded the order, `itemize undo` rejected the order. The next sync did not recognize its own splits: it skipped the order, reported no matching transaction, or split another transaction of the same amount.
+
+**Test Case:**
+- `internal/application/sync/split_recovery_test.go`
+
+**Root Cause:**
+Only a saved order record linked an order to its splits. The split request that itemize logs before each write was never read back.
+
+**Fix Applied:**
+Before matching an unrecorded order, sync looks for a split it started for that order and reads the transaction from Monarch. If the amounts, categories and notes are the ones itemize sent, it records the order without categorizing or splitting again, and undo works from then on. If they differ, the splits are treated as yours and the order is skipped. If Monarch cannot be read, the order fails and the next sync tries again.
+
+**Behavior Change:**
+If the sync stopped before it logged whether the order needs review, the recovered order is marked for review (unless `review_low_confidence` is off).
+
+**Remaining Limits:**
+- Undo works only after another sync has recovered the order, so the order must be within that sync's `-days` window. `-force` skips recovery.
+- Amazon and Walmart orders are not recovered, because they can span several transactions.
+- Nothing can be recovered if the local database could not log the split request.
+
+---
+
 ### 2026-12-07: A vanished pending transaction could be replaced by the wrong one
 
 **Description:**
