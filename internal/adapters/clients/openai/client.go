@@ -58,13 +58,23 @@ func (c *Client) SetHTTPClient(httpClient *http.Client) {
 	c.httpClient = httpClient
 }
 
-// SetTimeout updates the underlying HTTP client timeout while preserving the
-// client's redirect safety policy. Non-positive timeouts are ignored.
+// SetTimeout updates the underlying HTTP client timeout while preserving any
+// existing HTTP client configuration (such as a custom Transport) and ensuring
+// redirect safety remains enforced. Non-positive timeouts are ignored.
 func (c *Client) SetTimeout(timeout time.Duration) {
 	if c == nil || timeout <= 0 {
 		return
 	}
-	c.httpClient = newHTTPClient(c.apiKey, timeout)
+	if c.httpClient == nil {
+		c.httpClient = newHTTPClient(c.apiKey, timeout)
+		return
+	}
+	copied := *c.httpClient
+	copied.Timeout = timeout
+	if copied.CheckRedirect == nil {
+		copied.CheckRedirect = newHTTPClient(c.apiKey, timeout).CheckRedirect
+	}
+	c.httpClient = &copied
 }
 
 // WithTimeout updates the underlying HTTP client timeout while preserving the

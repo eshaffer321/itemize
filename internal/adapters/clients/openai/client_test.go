@@ -771,6 +771,27 @@ func TestClient_TimeoutAndProvider(t *testing.T) {
 		assert.Contains(t, redirectErr.Error(), "different origin")
 	})
 
+	t.Run("SetTimeout preserves custom Transport without mutating caller HTTPClient", func(t *testing.T) {
+		customTransport := &http.Transport{}
+		callerClient := &http.Client{
+			Timeout:   15 * time.Second,
+			Transport: customTransport,
+		}
+		c := NewClient("sk-test")
+		c.SetHTTPClient(callerClient)
+		c.SetTimeout(120 * time.Second)
+
+		assert.Equal(t, 15*time.Second, callerClient.Timeout, "caller client must not be mutated")
+		assert.Equal(t, 120*time.Second, c.HTTPTimeout())
+		assert.Same(t, customTransport, c.httpClient.Transport)
+		require.NotNil(t, c.httpClient.CheckRedirect)
+
+		bare := &Client{apiKey: "sk-test"}
+		bare.SetTimeout(45 * time.Second)
+		assert.Equal(t, 45*time.Second, bare.HTTPTimeout())
+		require.NotNil(t, bare.httpClient.CheckRedirect)
+	})
+
 	t.Run("WithProvider propagates provider label to HTTP API errors", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
