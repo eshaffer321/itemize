@@ -723,3 +723,32 @@ func TestConsolidator_CapturesPreConsolidationSnapshotsOnlyOnLiveRun(t *testing.
 		assert.Empty(t, snaps)
 	})
 }
+
+// If categorization fails after the merge, the retry sees the merged amount and
+// note. It must keep the snapshot taken before the merge.
+func TestConsolidator_RetryKeepsSnapshotFromBeforeMerge(t *testing.T) {
+	store := storage.NewMockRepository()
+	txns := map[string]*monarch.Transaction{
+		"T1": {ID: "T1", Amount: -30, Notes: "mine"},
+		"T2": {ID: "T2", Amount: -20},
+	}
+	runID, err := store.StartSyncRun("Walmart", 14, false)
+	require.NoError(t, err)
+	c := NewConsolidator(&monarch.Client{Transactions: &integTxService{txns: txns}}, reconciliationTestLogger(), store, runID)
+	ctx := withAuditContext(context.Background(), "ORD", false)
+	_, err = c.ConsolidateTransactions(ctx, []*monarch.Transaction{txns["T1"], txns["T2"]}, &mockSimpleOrder{id: "ORD", total: 50}, false)
+	require.NoError(t, err)
+	require.NotEqual(t, "mine", txns["T1"].Notes)
+
+	retryID, err := store.StartSyncRun("Walmart", 14, false)
+	require.NoError(t, err)
+	require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		RunID: retryID, OrderID: "ORD", TransactionID: "T1", OriginalNotes: txns["T1"].Notes,
+	}))
+	snaps, err := store.GetTransactionSnapshots("ORD")
+	require.NoError(t, err)
+	require.NotEmpty(t, snaps)
+	assert.Equal(t, "T1", snaps[0].TransactionID)
+	assert.Equal(t, "mine", snaps[0].OriginalNotes)
+	assert.Equal(t, storage.SnapshotRoleConsolidatedPrimary, snaps[0].Role)
+}

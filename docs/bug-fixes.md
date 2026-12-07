@@ -31,6 +31,31 @@ A synced order that is fetched in the same run but processed later is not reserv
 
 ---
 
+### 2026-12-07: A retry could replace the original values that undo restores
+
+**Description:**
+If a run changed a Monarch transaction but stopped before it recorded the order (for example, Walmart charges were merged and categorization then failed), the next run matched the same transaction again and saved its current category and notes as the original ones. Those were itemize's own values, so `itemize undo` could no longer restore yours. All providers were affected.
+
+**Test Case:**
+- `TestSaveTransactionSnapshot_KeepsBaselineOnceWriteStarted` (`internal/infrastructure/storage/snapshot_test.go`)
+- `TestSaveTransactionSnapshot_KeptBaselineBecomesConsolidated` (`internal/infrastructure/storage/snapshot_test.go`)
+- `TestRun_RetryKeepsOriginalSnapshot` (`internal/application/sync/refund_order_test.go`)
+- `TestConsolidator_RetryKeepsSnapshotFromBeforeMerge` (`internal/application/sync/consolidator_test.go`)
+
+**Root Cause:**
+`SaveTransactionSnapshot` refreshed any snapshot whose order was not recorded as synced, assuming that the earlier run had changed nothing.
+
+**Fix Applied:**
+itemize logs each category, notes, amount or split update before it starts, now also when it merges charges. If the run that took the snapshot started a write to that transaction, the snapshot is kept. If it did not, the snapshot is refreshed as before.
+
+**Behavior Change:**
+The snapshot is also kept when the write failed, because a failed request may still have taken effect. If you edit the transaction between the failed run and the retry, undo restores the values from before the failed run.
+
+**Remaining Limit:**
+If the local database cannot log the update either, the retry still refreshes the snapshot.
+
+---
+
 ### 2026-12-07: Monarch was updated even when the undo snapshot could not be saved
 
 **Description:**
@@ -38,15 +63,16 @@ Before changing a transaction, itemize saves its original category, notes and ta
 
 **Test Case:**
 - `TestApply_SnapshotFailure` (`internal/application/sync/handlers/monarch_sync_test.go`)
+- `TestApplyCachedState_SnapshotFailureStopsWrite` (`internal/application/sync/refund_order_test.go`)
 
 **Root Cause:**
 `ApplySingleTransaction` and `ApplySplitTransaction` treated a snapshot error as a warning.
 
 **Fix Applied:**
-For Costco, Target and Home Depot, both return the error before writing to Monarch. The order is reported as failed and retried on the next sync (after `-force` on an order that was already synced, use `-force` again).
+For Costco, Target and Home Depot, both return the error before writing to Monarch. The order is reported as failed and retried on the next sync (after `-force` on an order that was already synced, use `-force` again). The same applies, for every provider, when a synced order is reapplied to its posted transaction.
 
 **Remaining Limit:**
-Amazon and Walmart orders still log a warning and continue. Their charges may already have been consolidated, and stopping then would leave the order half done. Reapplying a synced order to its posted transaction also continues, for every provider.
+New Amazon and Walmart orders still log a warning and continue. Their charges may already have been consolidated, and stopping then would leave the order half done.
 
 ---
 

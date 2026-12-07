@@ -79,6 +79,29 @@ func (c *Consolidator) logAPICall(orderID, method string, request, response inte
 	}
 }
 
+// logUpdateIntent records that an update of a transaction is about to start.
+// SaveTransactionSnapshot relies on it to keep the original values on a retry.
+func (c *Consolidator) logUpdateIntent(ctx context.Context, order providers.Order, transactionID string, params *monarch.UpdateTransactionParams) {
+	if c.storage == nil || c.runID == 0 {
+		return
+	}
+	orderID := auditOrderID(ctx) // the ID the snapshot is saved under
+	if orderID == "" {
+		orderID = order.GetID()
+	}
+	requestJSON, _ := json.Marshal(params)
+	if err := c.storage.LogAPICall(&storage.APICall{
+		RunID:         c.runID,
+		OrderID:       orderID,
+		TransactionID: transactionID,
+		Phase:         "intent",
+		Method:        "Transactions.Update",
+		RequestJSON:   string(requestJSON),
+	}); err != nil {
+		c.logger.Warn("Failed to log API call", "method", "Transactions.Update", "error", err)
+	}
+}
+
 func (c *Consolidator) saveConsolidationSnapshot(orderID string, tx *monarch.Transaction, role string) {
 	if c.storage == nil || tx == nil || orderID == "" || tx.ID == "" {
 		return
@@ -229,6 +252,7 @@ func (c *Consolidator) updatePrimaryTransaction(
 	var updated *monarch.Transaction
 	var err error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		c.logUpdateIntent(ctx, order, primary.ID, params)
 		start := time.Now()
 		updated, err = c.client.Transactions.Update(ctx, primary.ID, params)
 		duration := time.Since(start).Milliseconds()

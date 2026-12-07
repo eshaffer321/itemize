@@ -2,12 +2,14 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
@@ -67,6 +69,68 @@ func TestRun_NegativeTotalOrderSplitsCreditAsRefund(t *testing.T) {
 	again, err := orch.Run(context.Background(), Options{LookbackDays: 7})
 	require.NoError(t, err)
 	assert.Zero(t, again.ProcessedCount, "a second run must not split the credit again")
+}
+
+// If a run changes the credit but cannot record the order, the retry must not
+// take itemize's own values for the user's original ones.
+func TestRun_RetryKeepsOriginalSnapshot(t *testing.T) {
+	store := storage.NewMockRepository()
+	date := time.Now().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+	credit := &monarch.Transaction{
+		ID: "CREDIT", Date: monarch.Date{Time: date}, Amount: 110, Notes: "mine",
+		Category: &monarch.TransactionCategory{ID: "cat-mine", Name: "Mine"}, Merchant: &monarch.Merchant{Name: "The Home Depot"},
+	}
+	txSvc := &integTxService{
+		categories: []*monarch.TransactionCategory{{ID: "cat-tools", Name: "Tools", Group: &monarch.CategoryGroup{Type: "expense"}}},
+		splits:     map[string][]*monarch.TransactionSplit{},
+		txns:       map[string]*monarch.Transaction{"CREDIT": credit},
+	}
+	prov := &integProvider{name: "homedepot", display: "Home Depot", orders: []providers.Order{&mockSimpleOrder{
+		id: "homedepot-refund:WN1", date: date, total: -110, subtotal: 100, tax: 10, providerName: "homedepot",
+		items: []providers.OrderItem{&mockOrderItem{name: "Drill", price: 100, quantity: 1}},
+	}}}
+	llm := &stubLLMChat{response: `{"categorizations":[{"item_name":"Drill","category_id":"cat-tools","category_name":"Tools","confidence":0.95}]}`}
+	orch := NewOrchestrator(prov, &clients.Clients{
+		Monarch:     &monarch.Client{Transactions: txSvc},
+		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
+	}, store, reconciliationTestLogger())
+
+	store.SaveRecordErr = errors.New("interrupted")
+	_, err := orch.Run(context.Background(), Options{LookbackDays: 7})
+	require.NoError(t, err)
+	require.Equal(t, "cat-tools", credit.Category.ID)
+	require.False(t, store.IsProcessed("homedepot-refund:WN1"))
+
+	store.SaveRecordErr = nil
+	_, err = orch.Run(context.Background(), Options{LookbackDays: 7})
+	require.NoError(t, err)
+	require.True(t, store.IsProcessed("homedepot-refund:WN1"))
+	snaps, err := store.GetTransactionSnapshots("homedepot-refund:WN1")
+	require.NoError(t, err)
+	require.Len(t, snaps, 1)
+	assert.Equal(t, "cat-mine", snaps[0].OriginalCategoryID)
+	assert.Equal(t, "mine", snaps[0].OriginalNotes)
+}
+
+// Reapplying a synced order to its posted transaction also needs a snapshot.
+func TestApplyCachedState_SnapshotFailureStopsWrite(t *testing.T) {
+	errDisk := errors.New("disk full")
+	txSvc := &integTxService{txns: map[string]*monarch.Transaction{"POSTED": {ID: "POSTED", Amount: 110}}, splits: map[string][]*monarch.TransactionSplit{}}
+	orch := &Orchestrator{
+		logger:               reconciliationTestLogger(),
+		reconciliationClient: &monarchAdapter{client: &monarch.Client{Transactions: txSvc}},
+	}
+	orch.syncMeta.RecordSnapshot = func(context.Context, handlers.TransactionSnapshotData) error { return errDisk }
+	for name, record := range map[string]*storage.ProcessingRecord{
+		"category": {OrderID: "O", TransactionID: "PENDING", CategoryID: "cat-tools"},
+		"notes":    {OrderID: "O", TransactionID: "PENDING", MonarchNotes: "Drill"},
+		"splits":   {OrderID: "O", TransactionID: "PENDING", Splits: []storage.SplitDetail{{CategoryID: "a", Amount: 60}, {CategoryID: "b", Amount: 50}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, orch.applyCachedState(context.Background(), record, txSvc.txns["POSTED"]), errDisk)
+			assert.Empty(t, txSvc.calls)
+		})
+	}
 }
 
 // When a pending transaction disappears, its posted replacement must have the

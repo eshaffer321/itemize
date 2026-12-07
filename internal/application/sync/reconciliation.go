@@ -272,6 +272,7 @@ func (o *Orchestrator) syncMetaForTransaction(record *storage.ProcessingRecord, 
 	if meta.RecordSnapshot == nil || record == nil || transaction == nil {
 		return meta
 	}
+	meta.RequireSnapshot = true // one write; the record is unchanged, so the next sync retries
 	origRecorder := meta.RecordSnapshot
 	isReplacement := transaction.ID != record.TransactionID
 	meta.RecordSnapshot = func(ctx context.Context, snap handlers.TransactionSnapshotData) error {

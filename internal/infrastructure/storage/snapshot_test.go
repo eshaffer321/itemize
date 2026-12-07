@@ -336,6 +336,79 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 	}
 }
 
+// A run can be interrupted after Monarch was changed but before the order was
+// recorded. The next run then sees itemize's own values, so the first snapshot
+// must be kept once a write was started.
+func TestSaveTransactionSnapshot_KeepsBaselineOnceWriteStarted(t *testing.T) {
+	sqlite, err := NewStorage(createTempDB(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlite.Close() })
+
+	for backend, repo := range map[string]Repository{"SQLite": sqlite, "MockRepository": NewMockRepository()} {
+		tests := map[string]struct {
+			call *APICall
+			want string
+		}{
+			"no write started":       {nil, "second"},
+			"update started":         {&APICall{Method: "Transactions.Update", TransactionID: "TX", Phase: "intent"}, "first"},
+			"split started":          {&APICall{Method: "Transactions.UpdateSplits", TransactionID: "TX", Phase: "intent"}, "first"},
+			"other transaction":      {&APICall{Method: "Transactions.Update", TransactionID: "OTHER", Phase: "intent"}, "second"},
+			"only read":              {&APICall{Method: "Transactions.Get", TransactionID: "TX", Phase: "completed"}, "second"},
+			"only a dry run's write": {&APICall{Method: "Transactions.Update", TransactionID: "TX", Phase: "intent", DryRun: true}, "second"},
+		}
+		for name, tt := range tests {
+			t.Run(backend+"/"+name, func(t *testing.T) {
+				save := func(notes string) int64 {
+					runID, err := repo.StartSyncRun("homedepot", 14, false)
+					require.NoError(t, err)
+					require.NoError(t, repo.SaveTransactionSnapshot(&TransactionSnapshot{RunID: runID, OrderID: name, TransactionID: "TX", OriginalNotes: notes}))
+					return runID
+				}
+				firstRun := save("first")
+				if tt.call != nil {
+					tt.call.RunID, tt.call.OrderID = firstRun, name
+					require.NoError(t, repo.LogAPICall(tt.call))
+				}
+				save("second")
+				snaps, err := repo.GetTransactionSnapshots(name)
+				require.NoError(t, err)
+				require.Len(t, snaps, 1)
+				assert.Equal(t, tt.want, snaps[0].OriginalNotes)
+			})
+		}
+	}
+}
+
+// Undo treats a consolidated transaction differently, so a kept snapshot must
+// still learn that the retry consolidated it.
+func TestSaveTransactionSnapshot_KeptBaselineBecomesConsolidated(t *testing.T) {
+	sqlite, err := NewStorage(createTempDB(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = sqlite.Close() })
+
+	for backend, repo := range map[string]Repository{"SQLite": sqlite, "MockRepository": NewMockRepository()} {
+		t.Run(backend, func(t *testing.T) {
+			save := func(snap TransactionSnapshot) {
+				runID, err := repo.StartSyncRun("walmart", 14, false)
+				require.NoError(t, err)
+				snap.RunID, snap.OrderID, snap.TransactionID = runID, "ORD", "TX"
+				require.NoError(t, repo.SaveTransactionSnapshot(&snap))
+				require.NoError(t, repo.LogAPICall(&APICall{RunID: runID, OrderID: "ORD", TransactionID: "TX", Method: "Transactions.Update", Phase: "intent"}))
+			}
+			save(TransactionSnapshot{Role: SnapshotRoleMatched, OriginalNotes: "first"})
+			save(TransactionSnapshot{Role: SnapshotRoleConsolidatedPrimary, WasConsolidated: true, OriginalNotes: "second"})
+			save(TransactionSnapshot{Role: SnapshotRoleMatched, OriginalNotes: "third"})
+
+			snaps, err := repo.GetTransactionSnapshots("ORD")
+			require.NoError(t, err)
+			require.Len(t, snaps, 1)
+			assert.Equal(t, "first", snaps[0].OriginalNotes)
+			assert.Equal(t, SnapshotRoleConsolidatedPrimary, snaps[0].Role)
+			assert.True(t, snaps[0].WasConsolidated)
+		})
+	}
+}
+
 func TestSnapshotRepository_SQLiteNullLegacyColumnsAndMalformedJSON(t *testing.T) {
 	tmpDB := createTempDB(t)
 	defer func() { _ = os.Remove(tmpDB) }()

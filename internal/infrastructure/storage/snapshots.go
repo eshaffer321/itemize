@@ -11,8 +11,12 @@ import (
 // SaveTransactionSnapshot stores a pre-mutation Monarch transaction snapshot.
 // If an active (non-reverted) snapshot already exists for (order_id, transaction_id)
 // from the same sync run or for an already-processed (success/provisional) order,
-// original metadata is preserved while was_split and owner_modified are OR-merged.
-// Stale active snapshots left behind by failed runs are refreshed.
+// original metadata is preserved while was_split and owner_modified are OR-merged,
+// and a consolidation sets role and was_consolidated.
+// The same applies if the run that took the snapshot started a Monarch write: the
+// write may have succeeded even though the order was not recorded, so the current
+// values may be itemize's own. Other active snapshots left behind by failed runs
+// are refreshed.
 func (s *Storage) SaveTransactionSnapshot(snapshot *TransactionSnapshot) error {
 	if snapshot == nil {
 		return nil
@@ -66,29 +70,36 @@ func (s *Storage) SaveTransactionSnapshot(snapshot *TransactionSnapshot) error {
 	if err == nil {
 		preserve := snapshot.RunID != 0 && existingRunID == snapshot.RunID
 		if !preserve {
-			var processedCount int
 			if err := tx.QueryRow(`
-				SELECT COUNT(*) FROM processing_records
-				WHERE order_id = ? AND dry_run = 0 AND status IN ('success', 'provisional')
-			`, snapshot.OrderID).Scan(&processedCount); err != nil {
+				SELECT EXISTS (
+					SELECT 1 FROM processing_records
+					WHERE order_id = ? AND dry_run = 0 AND status IN ('success', 'provisional')
+				) OR EXISTS (
+					SELECT 1 FROM api_calls
+					WHERE order_id = ? AND transaction_id = ? AND run_id = ? AND dry_run = 0
+					  AND phase = 'intent' AND method IN ('Transactions.Update', 'Transactions.UpdateSplits')
+				)
+			`, snapshot.OrderID, snapshot.OrderID, snapshot.TransactionID, existingRunID).Scan(&preserve); err != nil {
 				return err
 			}
-			preserve = processedCount > 0
 		}
 
 		if preserve {
 			if _, err := tx.Exec(`
 				UPDATE transaction_snapshots
 				SET was_split = CASE WHEN was_split = 1 OR ? = 1 THEN 1 ELSE 0 END,
-				    owner_modified = CASE WHEN owner_modified = 1 OR ? = 1 THEN 1 ELSE 0 END
+				    owner_modified = CASE WHEN owner_modified = 1 OR ? = 1 THEN 1 ELSE 0 END,
+				    role = CASE WHEN ? = 1 THEN ? ELSE role END,
+				    was_consolidated = CASE WHEN was_consolidated = 1 OR ? = 1 THEN 1 ELSE 0 END
 				WHERE id = ?
-			`, boolToInt(snapshot.WasSplit), boolToInt(snapshot.OwnerModified), existingID); err != nil {
+			`, boolToInt(snapshot.WasSplit), boolToInt(snapshot.OwnerModified),
+				boolToInt(snapshot.WasConsolidated), role, boolToInt(snapshot.WasConsolidated), existingID); err != nil {
 				return err
 			}
 			return tx.Commit()
 		}
 
-		// Stale snapshot from a failed prior attempt: refresh in place.
+		// Stale snapshot from a prior attempt that wrote nothing: refresh in place.
 		if _, err := tx.Exec(`
 			UPDATE transaction_snapshots
 			SET run_id = ?, role = ?, was_split = ?, was_consolidated = ?,
