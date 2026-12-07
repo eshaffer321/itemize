@@ -12,7 +12,7 @@ reviews:
     - path: "internal/infrastructure/storage/**"
       instructions: "Verify deduplication safety (processing_records, order_transactions, unmatched_orders), goose SQLite migration safety, and user > learned > llm cache source precedence."
     - path: "internal/infrastructure/storage/migrations/**"
-      instructions: "Focus on idempotency, real historical schemas, and preventing data loss on upgraded databases. Do not require defensive SQL for hypothetical split-write corruption where one local SQLite insert fails and the next insert in the same run succeeds; down migrations only need schema rollback, not historical data reconstruction."
+      instructions: "Focus on idempotency, real historical schemas, and preventing data loss on upgraded databases. Do not flag Major issues or require defensive SQL for rare partial local-SQLite write failures (where one insert in a run fails while another succeeds); treat those as accepted risk for a single-user local CLI. Down migrations only need schema rollback, not historical data reconstruction."
     - path: "**/*_test.go"
       instructions: "Focus on test isolation, race safety, and missing edge cases; ignore minor naming or style nits."
 knowledge_base:
