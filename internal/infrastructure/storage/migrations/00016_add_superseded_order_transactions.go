@@ -88,11 +88,18 @@ func upSupersededOrderTransactions(ctx context.Context, tx *sql.Tx) error {
 	// be listed or dismissed as unmatched again.
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM unmatched_orders
-		WHERE state = 'resolved' AND NOT EXISTS (
+		WHERE state = 'resolved'
+		  AND NOT EXISTS (
 			SELECT 1 FROM processing_records pr
 			WHERE pr.order_id = unmatched_orders.order_id
-			  AND pr.dry_run = 0 AND pr.status IN ('success', 'provisional'))`); err != nil {
-		return fmt.Errorf("remove resolved entries of orders that are not synced: %w", err)
+			  AND pr.dry_run = 0 AND pr.status IN ('success', 'provisional'))
+		  AND (EXISTS (
+			SELECT 1 FROM processing_records pr
+			WHERE pr.order_id = unmatched_orders.order_id AND pr.status = 'reverted')
+		   OR EXISTS (
+			SELECT 1 FROM processing_attempts pa
+			WHERE pa.order_id = unmatched_orders.order_id AND pa.status = 'reverted'))`); err != nil {
+		return fmt.Errorf("remove resolved unmatched entries of undone orders: %w", err)
 	}
 	return nil
 }

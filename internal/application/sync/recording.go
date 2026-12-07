@@ -264,6 +264,10 @@ func (o *Orchestrator) recordSuccessWithResult(
 
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save success record", "order_id", order.GetID(), "error", err)
+			if o.claims != nil {
+				o.claims.unsaved[order.GetID()] = true
+			}
+			return // what the order owns must agree with its record
 		}
 		if !dryRun {
 			o.recordOrderTransactions(order, record, result)

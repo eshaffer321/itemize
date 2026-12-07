@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -50,6 +51,14 @@ type TransactionClaims struct {
 	// order's too. -force does not match them again: it cannot tell whose it is.
 	contested map[string]bool
 
+	// tied maps a transaction to the synced orders whose vanished ones it could
+	// replace equally well, while there are not enough replacements.
+	tied map[string][]string
+
+	// processed has the orders that a run matched or reconciled, or tried to.
+	// unsaved has those among them whose record could not be saved.
+	processed, unsaved map[string]bool
+
 	// holding lists the recorded transactions that keep others from being matched
 	// without Monarch confirming it, and those that another order took. reported has those already named, with an
 	// empty transaction ID for an order's main one.
@@ -71,6 +80,8 @@ func NewTransactionClaims() *TransactionClaims {
 
 		contested:      make(map[string]bool),
 		chargesUnknown: make(map[string]bool),
+		processed:      make(map[string]bool),
+		unsaved:        make(map[string]bool),
 	}
 }
 
@@ -89,6 +100,7 @@ const (
 type resolution struct {
 	state       resolutionState
 	transaction *monarch.Transaction // set when found, contested or in conflict
+	alsoUndo    []string             // ambiguous orders that hold the same candidates
 	takenBy     []string             // the owners, when in conflict
 	inferred    bool                 // found by amount and date, not by ID
 	rival       string               // the other order, when contested
@@ -155,6 +167,9 @@ func (c *TransactionClaims) settle(used map[string]bool, matched, hasRefunds boo
 	released := make(map[string]bool)
 	if matched {
 		for _, orderID := range orderIDs {
+			if c.unsaved[orderID] {
+				continue // its record still names the earlier transaction
+			}
 			for transactionID, owners := range c.owners {
 				if owners[orderID] && (hasRefunds || !c.refunds[orderID][transactionID]) {
 					delete(owners, orderID)
@@ -273,7 +288,8 @@ func (o *Orchestrator) prepareClaims(
 			return nil, fmt.Errorf("load unmatched order %s: %w", id, err)
 		}
 		if unmatched == nil || unmatched.State != storage.UnmatchedStateDismissed {
-			claims.unsynced = append(claims.unsynced, order)
+			same := func(other providers.Order) bool { return other.GetID() == id }
+			claims.unsynced = append(slices.DeleteFunc(claims.unsynced, same), order)
 		}
 	}
 	oldest := o.nowTime().AddDate(0, 0, -opts.LookbackDays-monarchBufferDays).Add(-provisionalMargin)
@@ -342,6 +358,11 @@ func (o *Orchestrator) resolveRecords(
 		}
 		// A pending transaction can post between the runs of two accounts.
 		known, ok := claims.resolved[r.key()]
+		if ok && known.inferred && !claims.processed[r.record.OrderID] {
+			// Nothing was written yet, so check the guess again.
+			delete(claims.owners[known.transaction.ID], r.record.OrderID)
+			ok = false
+		}
 		if !ok || known.state != resolutionFound || known.transaction.Pending {
 			recorded = append(recorded, r)
 		} else if known.inferred {
@@ -409,14 +430,13 @@ func (o *Orchestrator) resolveRecords(
 	// narrows the choice for the rest. Orders recorded with the same transaction
 	// get the same replacement. One that fits several others equally well is left
 	// alone until there are enough for all of them.
-	tied := make(map[string][]string) // transaction ID -> orders
+	claims.tied = make(map[string][]string)
 	for len(gone) > 0 {
-		matches := make([]*monarch.Transaction, len(gone))
+		matches, usedBy := make([]*monarch.Transaction, len(gone)), make([]map[string]bool, len(gone))
 		best, bestDays := -1, math.Inf(1)
-		var bestMatch *monarch.Transaction
 		for i, r := range gone {
 			used := claims.taken()
-			for id := range tied {
+			for id := range claims.tied {
 				used[id] = true
 			}
 			for _, candidate := range replacementCandidates(r.record, transactions, used, true) {
@@ -431,19 +451,21 @@ func (o *Orchestrator) resolveRecords(
 			if match == nil {
 				continue
 			}
-			matches[i] = match
+			matches[i], usedBy[i] = match, used
 			if days := daysApart(r.record, match); days < bestDays {
-				best, bestDays, bestMatch = i, days, match
+				best, bestDays = i, days
 			}
 		}
 		if best < 0 {
 			break
 		}
-		if orders := tiedOrders(gone, matches, best, transactions, claims.taken()); len(orders) > 0 {
-			tied[bestMatch.ID] = orders
+		bestMatch := matches[best]
+		first, orders := claims.firstOfTied(gone, matches, usedBy, best, transactions)
+		if first < 0 {
+			claims.tied[bestMatch.ID] = orders
 			continue
 		}
-		bestID := gone[best].record.TransactionID
+		bestID := gone[first].record.TransactionID
 		var rest []recordedTransaction
 		for _, r := range gone {
 			if r.record.TransactionID == bestID {
@@ -454,6 +476,7 @@ func (o *Orchestrator) resolveRecords(
 			}
 		}
 		gone = rest
+		claims.tied = make(map[string][]string) // one order fewer may break a tie
 	}
 	for _, r := range gone {
 		res := resolution{state: resolutionWaiting}
@@ -461,7 +484,7 @@ func (o *Orchestrator) resolveRecords(
 			res.state = resolutionAmbiguous
 		}
 		for _, candidate := range replacementCandidates(r.record, transactions, claims.taken(), true) {
-			if rival := otherThan(r.record.OrderID, tied[candidate.ID]); rival != "" {
+			if rival := otherThan(r.record.OrderID, claims.tied[candidate.ID]); rival != "" {
 				res.state, res.transaction, res.rival, res.rivalSynced = resolutionContested, candidate, rival, true
 				if r.row == nil {
 					claims.contested[r.record.OrderID] = true
@@ -481,6 +504,23 @@ func (o *Orchestrator) resolveRecords(
 	for _, r := range gone {
 		claims.hold(r, transactions)
 	}
+	for _, r := range gone {
+		// Undoing one of several ambiguous orders does not free what the others hold.
+		res := claims.resolved[r.key()]
+		if res.state != resolutionAmbiguous {
+			continue
+		}
+		for _, other := range gone {
+			if other.record.OrderID != r.record.OrderID && claims.resolved[other.key()].state == resolutionAmbiguous &&
+				claims.holdSame(r.record.OrderID, other.record.OrderID) && !slices.Contains(res.alsoUndo, other.record.OrderID) {
+				res.alsoUndo = append(res.alsoUndo, other.record.OrderID)
+			}
+		}
+		claims.resolved[r.key()] = res
+		if r.row == nil && len(res.alsoUndo) > 0 {
+			claims.contested[r.record.OrderID] = true
+		}
+	}
 	for _, record := range records {
 		res, ok := claims.resolved[recordedKey{record.OrderID, record.TransactionID}]
 		if !ok || !claims.owners[record.TransactionID][record.OrderID] {
@@ -494,30 +534,60 @@ func (o *Orchestrator) resolveRecords(
 	return nil
 }
 
-// tiedOrders returns the orders whose vanished transactions fit the match of
-// gone[best] equally well, if there are fewer replacements than such
-// transactions. Otherwise it returns nil.
-func tiedOrders(gone []recordedTransaction, matches []*monarch.Transaction, best int, transactions []*monarch.Transaction, taken map[string]bool) []string {
-	match, first := matches[best], gone[best].record
-	if carriesNotes(match, first) {
-		return nil
+// holdSame reports whether two orders hold a transaction in common.
+func (c *TransactionClaims) holdSame(orderID, otherID string) bool {
+	for _, orders := range c.held {
+		if orders[orderID] && orders[otherID] {
+			return true
+		}
 	}
+	return false
+}
+
+// firstOfTied decides which vanished transaction gets the match of gone[best] if
+// it fits several equally well: one that leaves replacements for all the others.
+// If there is none, it returns the tied orders instead. used has the transactions
+// that each of gone cannot take.
+func (c *TransactionClaims) firstOfTied(gone []recordedTransaction, matches []*monarch.Transaction, used []map[string]bool, best int, transactions []*monarch.Transaction) (int, []string) {
+	match := matches[best]
 	var orders []string
-	vanished, replacements := make(map[string]bool), make(map[string]bool)
+	var tied []int // one for each vanished transaction
+	seen := make(map[string]bool)
 	for i, r := range gone {
-		if matches[i] == nil || matches[i].ID != match.ID || daysApart(r.record, match) != daysApart(first, match) {
+		if matches[i] == nil || matches[i].ID != match.ID || daysApart(r.record, match) != daysApart(gone[best].record, match) {
 			continue
 		}
+		if carriesNotes(match, r.record) {
+			return i, nil
+		}
 		orders = append(orders, r.record.OrderID)
-		vanished[r.record.TransactionID] = true
-		for _, candidate := range replacementCandidates(r.record, transactions, taken, false) {
-			replacements[candidate.ID] = true
+		if !seen[r.record.TransactionID] {
+			seen[r.record.TransactionID] = true
+			tied = append(tied, i)
 		}
 	}
-	if otherThan(first.OrderID, orders) == "" || len(replacements) >= len(vanished) {
-		return nil
+	if len(tied) == 1 || otherThan(gone[best].record.OrderID, orders) == "" {
+		return best, nil
 	}
-	return orders
+	// With match gone, a new order may need one of the other replacements.
+	c.tied[match.ID] = orders
+	replacements := make([]map[string]bool, len(tied))
+	for k, i := range tied {
+		replacements[k] = make(map[string]bool)
+		for _, candidate := range replacementCandidates(gone[i].record, transactions, used[i], false) {
+			replacements[k][candidate.ID] = candidate.ID != match.ID && c.rivalFor(gone[i], candidate, transactions) == ""
+		}
+	}
+	delete(c.tied, match.ID)
+	for first, i := range tied {
+		pairs := mostPairs(len(tied), len(transactions), func(k, j int) bool {
+			return k != first && transactions[j] != nil && replacements[k][transactions[j].ID]
+		})
+		if pairs == len(tied)-1 {
+			return i, nil
+		}
+	}
+	return -1, orders
 }
 
 // otherThan returns the first of orderIDs besides orderID if orderID is among them.
@@ -674,27 +744,32 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 // mostMatches returns how many of the charges can each get a transaction of
 // their own.
 func mostMatches(charges []expectedCharge, transactions []*monarch.Transaction) int {
-	takenBy := make([]int, len(transactions))
-	for i := range takenBy {
-		takenBy[i] = -1
+	return mostPairs(len(charges), len(transactions), func(i, j int) bool { return charges[i].fits(transactions[j]) })
+}
+
+// mostPairs returns how many of n items can each get one of m others that fits.
+func mostPairs(n, m int, fits func(i, j int) bool) int {
+	takenBy := make([]int, m)
+	for j := range takenBy {
+		takenBy[j] = -1
 	}
-	var place func(charge int, tried []bool) bool
-	place = func(charge int, tried []bool) bool {
-		for i, transaction := range transactions {
-			if tried[i] || !charges[charge].fits(transaction) {
+	var place func(i int, tried []bool) bool
+	place = func(i int, tried []bool) bool {
+		for j := range takenBy {
+			if tried[j] || !fits(i, j) {
 				continue
 			}
-			tried[i] = true
-			if takenBy[i] < 0 || place(takenBy[i], tried) {
-				takenBy[i] = charge
+			tried[j] = true
+			if takenBy[j] < 0 || place(takenBy[j], tried) {
+				takenBy[j] = i
 				return true
 			}
 		}
 		return false
 	}
 	count := 0
-	for charge := range charges {
-		if place(charge, make([]bool, len(transactions))) {
+	for i := range n {
+		if place(i, make([]bool, m)) {
 			count++
 		}
 	}
@@ -723,7 +798,7 @@ func (c *TransactionClaims) rivalFor(r recordedTransaction, match *monarch.Trans
 	taken := c.taken()
 	var others []*monarch.Transaction
 	for _, transaction := range transactions {
-		if transaction != nil && transaction.ID != match.ID && !transaction.IsSplitTransaction && !taken[transaction.ID] {
+		if transaction != nil && transaction.ID != match.ID && !transaction.IsSplitTransaction && !taken[transaction.ID] && c.tied[transaction.ID] == nil {
 			others = append(others, transaction)
 		}
 	}
@@ -890,13 +965,13 @@ func (o *Orchestrator) unresolvedReason(record *storage.ProcessingRecord, res re
 		if !res.canRematch {
 			return OutcomeSkipped, reason + "they are too far from the order date to match again, so run `itemize undo " + record.OrderID + "` and categorize the right one in Monarch yourself"
 		}
-		return OutcomeSkipped, reason + undoHint(record.OrderID)
+		return OutcomeSkipped, reason + undoHint(append([]string{record.OrderID}, res.alsoUndo...)...)
 	case resolutionContested:
 		if res.rivalSynced {
 			return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s, whose transaction is gone too; this settles when the other charge posts. If one of the orders was canceled, run `itemize undo %s` or `itemize undo %s` for that one, then sync again",
 				res.transaction.ID, res.rival, record.OrderID, res.rival)
 		}
-		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s; this settles when the other charge posts. If order %s will never post, sync without -dry-run, then run `itemize unmatched dismiss %s`. If this order's charge was canceled, run `itemize undo %s`, then `itemize %s -order-id %s`",
+		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s; this settles when the other charge posts. If order %s will never post, run a sync without -dry-run that includes it, then `itemize unmatched dismiss %s`. If this order's charge was canceled, run `itemize undo %s`, then `itemize %s -order-id %s`",
 			res.transaction.ID, res.rival, res.rival, res.rival, record.OrderID, o.provider.Name(), res.rival)
 	case resolutionFound:
 		return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s is assumed to have replaced it; if that is wrong, %s",

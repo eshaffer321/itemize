@@ -131,8 +131,8 @@ Some orders need your help. The sync leaves their transactions unchanged and pri
 |---------|---------|-----|
 | `its pending transaction posted as ..., which order X already took` | X was matched to this order's transaction | `itemize undo X`, then sync again |
 | `transaction ... is also recorded for order X` | An earlier version matched both orders to it | `itemize undo` both orders, then sync again |
-| `pending replacement is ambiguous` | Several posted transactions fit equally well | Run the `itemize undo` command shown, then sync again. If the message says the order cannot match again, categorize the right transaction in Monarch |
-| `... may belong to it or to order X` | The pending transaction is gone, and its replacement fits the new order X as well or better | Wait for the other charge to post. If X will never post, run `itemize unmatched dismiss X` after a sync without `-dry-run`. If this order was canceled, `itemize undo` it, then run `itemize <provider> -order-id X` (with `-account` if X is in another account). |
+| `pending replacement is ambiguous` | Several posted transactions fit equally well | Run every `itemize undo` command shown, then sync again. If the message says the order cannot match again, categorize the right transaction in Monarch |
+| `... may belong to it or to order X` | The pending transaction is gone, and its replacement fits the new order X as well or better | Wait for the other charge to post. If X will never post, run a sync without `-dry-run` that includes X, then `itemize unmatched dismiss X`. If this order was canceled, `itemize undo` it, then run `itemize <provider> -order-id X` (with `-account` if X is in another account). |
 | `... may belong to it or to order X, whose transaction is gone too` | One posted transaction fits two orders equally well | Wait for the other charge to post. If one of the orders was canceled, `itemize undo` that one, then sync again |
 | `... is assumed to have replaced it` | The pending transaction is gone, and one posted transaction fits. Nothing is written to it | Nothing, if that is right. Otherwise `itemize undo` this order, then sync again |
 | `awaiting posted transaction; if the charge was canceled or changed` | The pending transaction is gone and no posted one fits | Wait, or `itemize undo` this order and sync again |
@@ -141,7 +141,7 @@ Accounts are synced one after the other, so an order is compared only with new o
 
 Until such an order is settled, transactions that may be its replacement are kept from other orders. The sync lists the order for that reason even if it is outside the `-days` window or in another account.
 
-`-force` does not decide whose transaction it is. It reports such orders instead of matching them again.
+`-force` does not decide which of several orders a transaction belongs to. It reports those orders instead of matching them again.
 
 Use a `-days` window that reaches back to the orders. `itemize undo` never changes a transaction that another order owns.
 

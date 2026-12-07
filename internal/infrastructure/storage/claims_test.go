@@ -150,7 +150,9 @@ func TestMigration_MarksOutOfDateOrderTransactions(t *testing.T) {
 	row(3, "split", "s1-posted", "posted_replacement")
 
 	record("unmatched-again", "pending", "") // undone, then synced without a match
-	for _, orderID := range []string{"undone", "unmatched-again", "posted"} {
+	exec(`INSERT INTO processing_attempts (order_id, status) VALUES ('unmatched-again', 'reverted')`)
+	record("failed", "failed", "")
+	for _, orderID := range []string{"undone", "unmatched-again", "failed", "posted"} {
 		exec(`INSERT INTO unmatched_orders (order_id, provider, order_date, state) VALUES (?, 'walmart', '2026-01-01', 'resolved')`, orderID)
 	}
 	require.NoError(t, store.Close())
@@ -165,7 +167,7 @@ func TestMigration_MarksOutOfDateOrderTransactions(t *testing.T) {
 	assert.Equal(t, []string{"s1-posted", "s2/reconciled"}, claimedBy(t, store, "split"))
 
 	// Undone orders can be listed as unmatched again.
-	for orderID, kept := range map[string]bool{"undone": false, "unmatched-again": false, "posted": true} {
+	for orderID, kept := range map[string]bool{"undone": false, "unmatched-again": false, "failed": true, "posted": true} {
 		entry, err := store.GetUnmatchedOrder(orderID)
 		require.NoError(t, err)
 		assert.Equal(t, kept, entry != nil, orderID)

@@ -1169,3 +1169,172 @@ func TestClaims_RedirectConflictIsReportedWithoutReconciliation(t *testing.T) {
 		assert.Contains(t, reportFor(t, res, "OLD").Reason, "`itemize undo OTHER`")
 	})
 }
+
+// vanish syncs an order per entry of days to a pending transaction, then drops those.
+func (f *claimFixture) vanish(days map[string]int) {
+	f.t.Helper()
+	for id, day := range days {
+		f.addTx("PENDING-"+id, day, true)
+		f.sync(Options{}, f.order(id, day))
+		require.Equal(f.t, "PENDING-"+id, f.owner(id))
+	}
+	for id := range days {
+		delete(f.txSvc.txns, "PENDING-"+id)
+	}
+}
+
+func TestClaims_SeveralVanishedCharges(t *testing.T) {
+	for name, tt := range map[string]struct {
+		vanished, posted, fresh map[string]int
+		want                    map[string]string // synced orders that get a transaction
+		reasons                 map[string]string
+	}{
+		"a tied transaction is no spare for a new order": {
+			vanished: map[string]int{"A": 0, "B": 0, "C": 4},
+			posted:   map[string]int{"T1": 1, "T2": 6},
+			fresh:    map[string]int{"X": 5},
+			reasons:  map[string]string{"A": "order B", "B": "order A", "C": "order X"},
+		},
+		"a contested transaction is no spare for a tied order": {
+			vanished: map[string]int{"A": 0, "B": 0},
+			posted:   map[string]int{"T1": 1, "T2": 4},
+			fresh:    map[string]int{"X": 4},
+			reasons:  map[string]string{"A": "may belong to it or to order", "B": "may belong to it or to order"},
+		},
+		"the order that fits nothing else goes first": {
+			vanished: map[string]int{"A": 4, "B": 0},
+			posted:   map[string]int{"T1": 2, "T2": 8},
+			want:     map[string]string{"A": "T2", "B": "T1"},
+		},
+		"a settled order is not named": {
+			vanished: map[string]int{"A": 2, "B": 0, "C": 0},
+			posted:   map[string]int{"T1": 1, "T2": 6},
+			want:     map[string]string{"A": "T2"},
+			reasons:  map[string]string{"B": "order C", "C": "order B"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClaimFixture(t)
+			f.date = f.date.AddDate(0, 0, -5)
+			f.vanish(tt.vanished)
+			for id, day := range tt.posted {
+				f.addTx(id, day, false)
+			}
+			var orders []providers.Order
+			for _, days := range []map[string]int{tt.fresh, tt.vanished} {
+				for id, day := range days {
+					orders = append(orders, f.order(id, day))
+				}
+			}
+			res := f.sync(Options{}, orders...)
+			for id := range tt.vanished {
+				want := tt.want[id]
+				if want == "" {
+					want = "PENDING-" + id
+				}
+				assert.Equal(t, want, f.owner(id), id)
+			}
+			for id, reason := range tt.reasons {
+				assert.Contains(t, reportFor(t, res, id).Reason, reason)
+			}
+		})
+	}
+}
+
+// Two orders that hold the same candidates need undo together, also with -force.
+func TestClaims_AmbiguousOrdersNameEachOther(t *testing.T) {
+	for _, force := range []bool{false, true} {
+		f := newClaimFixture(t)
+		f.vanish(map[string]int{"A": 0, "B": 0})
+		f.addTx("T1", 1, false)
+		f.addTx("T2", 1, false)
+		res := f.sync(Options{Force: force}, f.order("A", 0), f.order("B", 0))
+		assert.Empty(t, f.txSvc.calls)
+		assert.Contains(t, reportFor(t, res, "A").Reason, "`itemize undo A` and `itemize undo B`")
+		assert.Contains(t, reportFor(t, res, "B").Reason, "`itemize undo B` and `itemize undo A`")
+
+		f.undo("A")
+		f.undo("B")
+		f.sync(Options{}, f.order("A", 0), f.order("B", 0))
+		assert.ElementsMatch(t, []string{"T1", "T2"}, []string{f.owner("A"), f.owner("B")})
+	}
+}
+
+// Monarch can start to redirect a pending transaction between two accounts' runs.
+func TestClaims_GuessIsCheckedAgainForNextAccount(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING", 0, true)
+	f.sync(Options{}, f.order("OLD", 0))
+	f.post("PENDING", "GUESS", 1, false)
+	claims := NewTransactionClaims()
+	f.sync(Options{Claims: claims})
+	require.True(t, claims.owners["GUESS"]["OLD"])
+
+	f.addTx("POSTED", 1, false)
+	f.txSvc.redirects["PENDING"] = "POSTED"
+	f.sync(Options{Claims: claims}, f.order("NEW", 1))
+	assert.Equal(t, "GUESS", f.owner("NEW"))
+}
+
+// What a dry run reconciled stays as it was for the next account, as in a live run.
+func TestClaims_DryRunKeepsReconciledGuess(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING", 0, true)
+	f.sync(Options{}, f.order("OLD", 0))
+	f.post("PENDING", "TX", 2, false)
+	claims := NewTransactionClaims()
+	f.sync(Options{DryRun: true, Claims: claims}, f.order("OLD", 0))
+	f.sync(Options{DryRun: true, Claims: claims}, f.order("NEW", 2))
+	assert.True(t, claims.owners["TX"]["OLD"])
+}
+
+// An order fetched for two accounts needs one transaction, not two.
+func TestClaims_OrderFetchedTwiceCountsOnce(t *testing.T) {
+	f := newClaimFixture(t)
+	claims := NewTransactionClaims()
+	for range 2 {
+		f.sync(Options{Claims: claims}, f.order("NEW", 1))
+	}
+	assert.Len(t, claims.expectedCharges(), 1)
+}
+
+type failingSaves struct {
+	storage.Repository
+	orderID string
+}
+
+func (s failingSaves) SaveRecord(record *storage.ProcessingRecord) error {
+	if record.OrderID == s.orderID {
+		return errors.New("disk full")
+	}
+	return s.Repository.SaveRecord(record)
+}
+
+// If a re-match cannot be saved, the order keeps what its record names.
+func TestClaims_FailedSaveKeepsEarlierTransaction(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("TX-1", 0, false)
+	f.sync(Options{}, f.order("A", 3))
+	f.addTx("TX-2", 3, false)
+	f.orch.storage = failingSaves{f.store, "A"}
+	f.sync(Options{Force: true}, f.order("A", 3), f.order("B", 0))
+	assert.Equal(t, "TX-1", f.owner("A"))
+	assert.Empty(t, f.owner("B"))
+}
+
+// Case 6: an order can have snapshots under both IDs of one transaction.
+func TestClaims_UndoChecksEveryIDOfATransaction(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING", 0, true)
+	f.sync(Options{}, f.order("A", 0))
+	require.NoError(t, f.store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		OrderID: "A", TransactionID: "POSTED", Role: storage.SnapshotRolePostedReplacement, OriginalAmount: -110,
+	}))
+	f.saveSynced("B", "PENDING", 0)
+	f.post("PENDING", "POSTED", 0, true)
+
+	plan := f.undo("A")
+	assert.Empty(t, f.txSvc.calls)
+	require.Len(t, plan.Actions, 1)
+	assert.Equal(t, undo.ActionOwnedByOtherOrder, plan.Actions[0].Kind)
+}

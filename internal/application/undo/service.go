@@ -385,17 +385,21 @@ func (s *Service) planFromSnapshots(ctx context.Context, snapshots []storage.Tra
 		}
 	}
 
-	seenLiveIDs := make(map[string]bool, len(ordered))
+	// Another order may own the live transaction under only one of its IDs.
+	actionFor := make(map[string]int, len(ordered)) // live ID -> index in plan.Actions
 	for _, snap := range ordered {
 		action, err := s.buildSnapshotAction(ctx, snap, others, len(deleted), deletedTagIDs)
 		if err != nil {
 			return err
 		}
 		if action.TargetTransactionID != "" {
-			if seenLiveIDs[action.TargetTransactionID] {
+			if i, seen := actionFor[action.TargetTransactionID]; seen {
+				if action.Kind == ActionOwnedByOtherOrder {
+					plan.Actions[i] = action
+				}
 				continue
 			}
-			seenLiveIDs[action.TargetTransactionID] = true
+			actionFor[action.TargetTransactionID] = len(plan.Actions)
 		}
 		plan.Actions = append(plan.Actions, action)
 	}
@@ -577,7 +581,7 @@ func (s *Service) planLegacy(
 		return nil
 	}
 
-	seenLive := make(map[string]bool, len(txnIDs))
+	actionFor := make(map[string]int, len(txnIDs)) // live ID -> index in plan.Actions
 	for _, txnID := range txnIDs {
 		details, err := s.Monarch.GetTransaction(ctx, txnID)
 		if errors.Is(err, monarch.ErrNotFound) {
@@ -607,11 +611,15 @@ func (s *Service) planLegacy(
 		}
 
 		liveTx := details.Transaction
-		if seenLive[liveTx.ID] {
+		owners := ownersOf(others, liveTx.ID, txnID)
+		if i, seen := actionFor[liveTx.ID]; seen {
+			if len(owners) > 0 {
+				plan.Actions[i] = ownedByOtherAction("matched", txnID, liveTx, owners)
+			}
 			continue
 		}
-		seenLive[liveTx.ID] = true
-		if owners := ownersOf(others, liveTx.ID, txnID); len(owners) > 0 {
+		actionFor[liveTx.ID] = len(plan.Actions)
+		if len(owners) > 0 {
 			plan.Actions = append(plan.Actions, ownedByOtherAction("matched", txnID, liveTx, owners))
 			continue
 		}
