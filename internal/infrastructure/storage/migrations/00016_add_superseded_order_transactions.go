@@ -84,6 +84,16 @@ func upSupersededOrderTransactions(ctx context.Context, tx *sql.Tx) error {
 			return fmt.Errorf("mark out-of-date order transactions (step %d): %w", i+1, err)
 		}
 	}
+	// Undo used to leave an order's unmatched entry resolved, so the order could not
+	// be listed or dismissed as unmatched again.
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM unmatched_orders
+		WHERE state = 'resolved' AND NOT EXISTS (
+			SELECT 1 FROM processing_records pr
+			WHERE pr.order_id = unmatched_orders.order_id
+			  AND pr.dry_run = 0 AND pr.status IN ('success', 'provisional'))`); err != nil {
+		return fmt.Errorf("remove resolved entries of orders that are not synced: %w", err)
+	}
 	return nil
 }
 

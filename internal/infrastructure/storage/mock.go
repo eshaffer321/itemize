@@ -204,12 +204,22 @@ func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
 		}
 		add(record.TransactionID, "")
 		for _, txn := range m.orderTxns[orderID] {
-			if run, ok := m.syncRuns[txn.RunID]; txn.SupersededAt == "" && (!ok || !run.dryRun) {
+			leftover := record.TransactionID != "" && (txn.Role == "matched" || txn.Role == "posted_replacement")
+			if run, ok := m.syncRuns[txn.RunID]; txn.SupersededAt == "" && !leftover && (!ok || !run.dryRun) {
 				add(txn.TransactionID, txn.Role)
 			}
 		}
 	}
-	sort.SliceStable(claims, func(i, j int) bool { return claims[i].OrderID < claims[j].OrderID })
+	sort.Slice(claims, func(i, j int) bool {
+		a, b := claims[i], claims[j]
+		if a.OrderID != b.OrderID {
+			return a.OrderID < b.OrderID
+		}
+		if a.Role != b.Role {
+			return a.Role < b.Role
+		}
+		return a.TransactionID < b.TransactionID
+	})
 	return claims, nil
 }
 

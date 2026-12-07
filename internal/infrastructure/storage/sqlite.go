@@ -785,6 +785,7 @@ func (s *Storage) TransactionClaims() ([]TransactionClaim, error) {
 		WHERE pr.dry_run = 0 AND pr.status IN ('success', 'provisional')
 		  AND ot.superseded_at IS NULL AND COALESCE(sr.dry_run, 0) = 0
 		  AND ot.transaction_id NOT IN ('', COALESCE(pr.transaction_id, ''))
+		  AND (COALESCE(pr.transaction_id, '') = '' OR ot.role NOT IN ('matched', 'posted_replacement'))
 		ORDER BY 1, 5, 4
 	`)
 	if err != nil {

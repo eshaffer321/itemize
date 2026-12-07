@@ -276,29 +276,33 @@ func TestClaims_SecondaryTransactionFollowsRedirect(t *testing.T) {
 // Case 5: the order without a redirect must not take the other one's
 // transaction, whichever is listed first.
 func TestClaims_TwoProvisionalOrdersBothResolve(t *testing.T) {
-	for name, reversed := range map[string]bool{"redirected first": false, "redirected last": true} {
-		t.Run(name, func(t *testing.T) {
-			f := newClaimFixture(t)
-			f.addTx("PENDING-A", 0, true)
-			f.sync(Options{}, f.order("A", 0))
-			f.addTx("PENDING-B", 1, true)
-			f.sync(Options{}, f.order("A", 0), f.order("B", 1))
-			require.Equal(t, "PENDING-B", f.owner("B"))
+	// Synced orders are looked up by ID, fetched ones as listed. Try both ways.
+	for _, ids := range [][2]string{{"A", "B"}, {"B", "A"}} {
+		for _, reversed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("redirected %s, reversed=%t", ids[0], reversed), func(t *testing.T) {
+				f := newClaimFixture(t)
+				redirected, gone := f.order(ids[0], 0), f.order(ids[1], 1)
+				f.addTx("PENDING-1", 0, true)
+				f.sync(Options{}, redirected)
+				f.addTx("PENDING-2", 1, true)
+				f.sync(Options{}, redirected, gone)
+				require.Equal(t, "PENDING-2", f.owner(ids[1]))
 
-			orders := []providers.Order{f.order("A", 0), f.order("B", 1)}
-			if reversed {
-				orders[0], orders[1] = orders[1], orders[0]
-			}
-			f.post("PENDING-A", "POSTED-A", 1, true) // as close to B's date as it gets
-			delete(f.txSvc.txns, "PENDING-B")
-			f.sync(Options{}, orders...)
-			assert.Equal(t, "POSTED-A", f.owner("A"))
-			assert.Equal(t, "PENDING-B", f.owner("B"))
+				orders := []providers.Order{redirected, gone}
+				if reversed {
+					orders[0], orders[1] = orders[1], orders[0]
+				}
+				f.post("PENDING-1", "POSTED-1", 1, true) // as close to the other order's date as it gets
+				delete(f.txSvc.txns, "PENDING-2")
+				f.sync(Options{}, orders...)
+				assert.Equal(t, "POSTED-1", f.owner(ids[0]))
+				assert.Equal(t, "PENDING-2", f.owner(ids[1]))
 
-			f.addTx("POSTED-B", 1, false)
-			f.sync(Options{}, orders...)
-			assert.Equal(t, "POSTED-B", f.owner("B"))
-		})
+				f.addTx("POSTED-2", 1, false)
+				f.sync(Options{}, orders...)
+				assert.Equal(t, "POSTED-2", f.owner(ids[1]))
+			})
+		}
 	}
 }
 
@@ -988,10 +992,10 @@ func TestClaims_ChargesAreLookedUpOnce(t *testing.T) {
 	f.post("PENDING", "TX", 3, false)
 	calls := 0
 	claims := NewTransactionClaims()
-	for range 2 {
+	for run := 1; run <= 2; run++ { // a failed lookup is tried again for the next account
 		f.sync(Options{Claims: claims}, f.order("OLD", 0), countedOrder{f.order("NEW", 3), &calls})
+		assert.Equal(t, run, calls)
 	}
-	assert.Equal(t, 1, calls)
 }
 
 // A new order counts even if -order-id, -days or -max leaves it out.
@@ -1037,4 +1041,131 @@ func TestClaims_UndoneOrderCanBeUnmatchedAgain(t *testing.T) {
 	dismissed, err := f.store.DismissUnmatchedOrder("NEW", "other card", time.Now())
 	require.NoError(t, err)
 	assert.True(t, dismissed)
+}
+
+// One posted transaction that fits two vanished ones equally well is not given to
+// either by chance. Once there is one for each, both orders settle.
+func TestClaims_TwoVanishedChargesWithOneReplacement(t *testing.T) {
+	setup := func(t *testing.T) *claimFixture {
+		f := newClaimFixture(t)
+		f.addTx("PENDING-A", 0, true)
+		f.sync(Options{}, f.order("A", 0))
+		f.addTx("PENDING-B", 0, true)
+		f.sync(Options{}, f.order("B", 0))
+		require.Equal(t, "PENDING-B", f.owner("B"))
+		f.post("PENDING-A", "TX-1", 1, false)
+		delete(f.txSvc.txns, "PENDING-B")
+		for _, force := range []bool{false, true} {
+			res := f.sync(Options{Force: force}, f.order("A", 0), f.order("B", 0))
+			assert.Empty(t, f.txSvc.calls)
+			assert.Contains(t, reportFor(t, res, "A").Reason, "order B")
+			assert.Contains(t, reportFor(t, res, "B").Reason, "order A")
+			assert.Contains(t, reportFor(t, res, "A").Reason, "`itemize undo A`")
+		}
+		return f
+	}
+	t.Run("both post", func(t *testing.T) {
+		f := setup(t)
+		f.addTx("TX-2", 2, false)
+		f.sync(Options{}, f.order("A", 0), f.order("B", 0))
+		assert.ElementsMatch(t, []string{"TX-1", "TX-2"}, []string{f.owner("A"), f.owner("B")})
+	})
+	t.Run("one was canceled", func(t *testing.T) {
+		f := setup(t)
+		f.undo("A")
+		f.sync(Options{}, f.order("B", 0)) // the retailer no longer lists A
+		assert.Equal(t, "TX-1", f.owner("B"))
+	})
+}
+
+// A pending transaction can post between the runs of two accounts.
+func TestClaims_PendingTransactionPostsBetweenAccounts(t *testing.T) {
+	for name, synced := range map[string]bool{"synced before": true, "synced by the first account": false} {
+		t.Run(name, func(t *testing.T) {
+			f := newClaimFixture(t)
+			f.addTx("PENDING", 0, true)
+			if synced {
+				f.sync(Options{}, f.order("OLD", 0))
+			}
+			claims := NewTransactionClaims()
+			f.sync(Options{Claims: claims}, f.order("OLD", 0))
+			require.Equal(t, "PENDING", f.owner("OLD"))
+			f.post("PENDING", "POSTED", 1, true)
+			f.sync(Options{Claims: claims}, f.order("NEW", 1))
+			assert.Empty(t, f.owner("NEW"))
+		})
+	}
+}
+
+// Without a lookup by prepareClaims, the report still names real orders.
+func TestResolutionFor_NamesRealOwners(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING", 0, true)
+	f.sync(Options{}, f.order("OLD", 0))
+	f.post("PENDING", "POSTED", 1, true)
+	record, err := f.store.GetRecord("OLD")
+	require.NoError(t, err)
+	f.orch.claims = NewTransactionClaims()
+	f.orch.claims.claim("OTHER", "POSTED")
+	_, claims, err := f.orch.resolutionFor(context.Background(), record, nil, f.orch.claims.usedFor("OLD"), true)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"OTHER"}, claims.otherOwners("OLD", "POSTED"))
+}
+
+// The bank can post several charges of an order as one.
+func TestClaims_SumOfChargesIsExpected(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING", 0, true)
+	f.sync(Options{}, f.order("OLD", 0))
+	f.post("PENDING", "TX", 3, false)
+	f.sync(Options{}, f.order("OLD", 0), chargedOrder{f.order("NEW", 3), []float64{60, 50}, nil})
+	assert.Equal(t, "PENDING", f.owner("OLD"))
+}
+
+// -force cannot settle who owns a transaction, so it names the recovery too.
+func TestClaims_ForceReportsOwnershipConflict(t *testing.T) {
+	t.Run("same transaction recorded twice", func(t *testing.T) {
+		f := newClaimFixture(t)
+		f.addTx("TX", 0, false)
+		f.saveSynced("A", "TX", 0)
+		f.saveSynced("B", "TX", 1)
+		res := f.sync(Options{Force: true}, f.order("A", 0), f.order("B", 1))
+		assert.Empty(t, f.txSvc.calls)
+		assert.Contains(t, reportFor(t, res, "A").Reason, "`itemize undo B`")
+		assert.Contains(t, reportFor(t, res, "B").Reason, "`itemize undo A`")
+	})
+	t.Run("redirect to another order's transaction", func(t *testing.T) {
+		f := newClaimFixture(t)
+		f.addTx("PENDING", 0, true)
+		f.sync(Options{}, f.order("OLD", 0))
+		f.post("PENDING", "POSTED", 1, true)
+		f.saveSynced("OTHER", "POSTED", 1)
+		res := f.sync(Options{Force: true}, f.order("OLD", 0))
+		assert.Empty(t, f.txSvc.calls)
+		assert.Contains(t, reportFor(t, res, "OLD").Reason, "`itemize undo OTHER`")
+	})
+}
+
+// A conflict is reported for refund credits and unfetched orders too.
+func TestClaims_RedirectConflictIsReportedWithoutReconciliation(t *testing.T) {
+	t.Run("secondary transaction", func(t *testing.T) {
+		f := newClaimFixture(t)
+		f.addTx("TX-OLD", 0, false)
+		f.sync(Options{}, f.order("OLD", 0))
+		require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: -110}))
+		f.post("CREDIT-PENDING", "CREDIT", 1, true)
+		f.saveSynced("OTHER", "CREDIT", 1)
+		res := f.sync(Options{}, f.order("OLD", 0))
+		require.Len(t, res.OrderReports, 2)
+		assert.Contains(t, res.OrderReports[1].Reason, "`itemize undo OTHER`")
+	})
+	t.Run("unfetched order", func(t *testing.T) {
+		f := newClaimFixture(t)
+		f.addTx("PENDING", 0, true)
+		f.sync(Options{}, f.order("OLD", 0))
+		f.post("PENDING", "POSTED", 1, true)
+		f.saveSynced("OTHER", "POSTED", 1)
+		res := f.sync(Options{}, f.order("OTHER", 1))
+		assert.Contains(t, reportFor(t, res, "OLD").Reason, "`itemize undo OTHER`")
+	})
 }

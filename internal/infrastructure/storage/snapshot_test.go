@@ -128,7 +128,7 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 				RunID:         runID,
 				OrderID:       "ORD-1",
 				TransactionID: "TXN-2",
-				Role:          "matched",
+				Role:          "reconciled",
 				Amount:        -15.00,
 			}))
 			require.True(t, repo.IsProcessed("ORD-1"))
@@ -137,7 +137,7 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []TransactionClaim{
 				{OrderID: "ORD-1", Provider: "Walmart", Status: "success", TransactionID: "TXN-1"},
-				{OrderID: "ORD-1", Provider: "Walmart", Status: "success", TransactionID: "TXN-2", Role: "matched"},
+				{OrderID: "ORD-1", Provider: "Walmart", Status: "success", TransactionID: "TXN-2", Role: "reconciled"},
 			}, claims)
 
 			// MarkOrderReverted on unknown order errors.

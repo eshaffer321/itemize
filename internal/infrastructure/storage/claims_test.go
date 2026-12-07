@@ -54,8 +54,8 @@ func TestTransactionClaims(t *testing.T) {
 
 			save("multi", "success", "m1")
 			add(row(realRun, "multi", "m1", "matched"))
-			add(row(realRun, "multi", "m2", "refund"))
 			add(row(0, "multi", "m3", "refund")) // run tracking failed
+			add(row(realRun, "multi", "m2", "refund"))
 			add(row(dryRun, "multi", "preview", "matched"))
 			save("pending", "provisional", "p1")
 			save("failed", "failed", "f1")
@@ -80,6 +80,12 @@ func TestTransactionClaims(t *testing.T) {
 				row(realRun, "multi", "n1", "matched"), row(realRun, "multi", "n2", "refund"),
 			}))
 			assert.Equal(t, []string{"n1", "n2/refund"}, claimedBy(t, repo, "multi"))
+
+			// The record names the main transaction. A row for another one is left
+			// over from a save that failed.
+			save("leftover", "success", "l2")
+			add(row(realRun, "leftover", "l1", "matched"))
+			assert.Equal(t, []string{"l2"}, claimedBy(t, repo, "leftover"))
 
 			// Undone and synced again: only the new match counts. History stays.
 			require.NoError(t, repo.MarkOrderReverted("multi", "undo"))
@@ -142,6 +148,11 @@ func TestMigration_MarksOutOfDateOrderTransactions(t *testing.T) {
 	row(1, "split", "s2", "reconciled")
 	row(2, "split", "s1-posted", "posted_replacement")
 	row(3, "split", "s1-posted", "posted_replacement")
+
+	record("unmatched-again", "pending", "") // undone, then synced without a match
+	for _, orderID := range []string{"undone", "unmatched-again", "posted"} {
+		exec(`INSERT INTO unmatched_orders (order_id, provider, order_date, state) VALUES (?, 'walmart', '2026-01-01', 'resolved')`, orderID)
+	}
 	require.NoError(t, store.Close())
 
 	store, err = NewStorage(path)
@@ -152,4 +163,11 @@ func TestMigration_MarksOutOfDateOrderTransactions(t *testing.T) {
 	assert.Equal(t, []string{"f2", "f-credit/refund"}, claimedBy(t, store, "forced"))
 	assert.Equal(t, []string{"p-posted", "p-credit/refund"}, claimedBy(t, store, "posted"))
 	assert.Equal(t, []string{"s1-posted", "s2/reconciled"}, claimedBy(t, store, "split"))
+
+	// Undone orders can be listed as unmatched again.
+	for orderID, kept := range map[string]bool{"undone": false, "unmatched-again": false, "posted": true} {
+		entry, err := store.GetUnmatchedOrder(orderID)
+		require.NoError(t, err)
+		assert.Equal(t, kept, entry != nil, orderID)
+	}
 }

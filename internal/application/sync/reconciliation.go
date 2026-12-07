@@ -108,8 +108,7 @@ func (o *Orchestrator) reconcileStoredOrder(
 			"transaction_id", transaction.ID,
 			"other_orders", others)
 		if resolved.state == resolutionConflict {
-			return unresolved(OutcomeSkipped, fmt.Sprintf("its pending transaction posted as %s, which order %s already took; %s",
-				transaction.ID, strings.Join(others, ", "), undoHint(others...)))
+			return unresolved(o.unresolvedReason(record, resolved))
 		}
 		return unresolved(OutcomeSkipped, fmt.Sprintf("transaction %s is also recorded for order %s; %s",
 			transaction.ID, strings.Join(others, ", "), undoHint(append([]string{order.GetID()}, others...)...)))

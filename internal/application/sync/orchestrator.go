@@ -128,7 +128,7 @@ func (o *Orchestrator) processOrderWithReport(
 	// A pending transaction may be replaced by a different posted transaction
 	// ID. Resolve and verify the stored Monarch state before applying the
 	// order-level deduplication guard. -force skips this, except for an order
-	// whose transaction may be another order's: that is reported, not decided.
+	// whose transaction is or may be another order's: that is reported, not decided.
 	contested := o.claims != nil && o.claims.contested[order.GetID()]
 	if (!opts.Force || contested) && o.storage != nil {
 		record, err := o.storage.GetRecord(order.GetID())

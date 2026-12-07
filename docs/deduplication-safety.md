@@ -123,7 +123,7 @@ Each Monarch transaction belongs to at most one synced order. The exception is a
 
 SQLite records what each order owns in `processing_records.transaction_id` and in the `order_transactions` rows without a `superseded_at` time. `itemize history <order-id>` marks the others as superseded.
 
-Every sync first finds out where the transactions of synced orders are now, since a pending transaction can post under a new ID. Only then does it match new orders, using transactions that no other order owns. `-force` lets an order give up its own transactions, never another order's. If `-force` moves an order to a different transaction, the earlier one keeps its category, notes and splits. `itemize undo <order-id>` restores both, unless another order owns the earlier one by then.
+Every sync first finds out where the transactions of synced orders are now, since a pending transaction can post under a new ID. Only then does it match new orders, using transactions that no other order owns. `-force` lets an order give up its own transactions, never another order's. If `-force` moves an order to a different transaction, the earlier one keeps its category, notes and splits. `itemize undo <order-id>` restores both, unless another order owns the earlier one by then. If the order was first synced before itemize kept snapshots, undo does not restore the earlier one: correct it in Monarch yourself.
 
 Some orders need your help. The sync leaves their transactions unchanged and prints the command to run:
 
@@ -132,13 +132,16 @@ Some orders need your help. The sync leaves their transactions unchanged and pri
 | `its pending transaction posted as ..., which order X already took` | X was matched to this order's transaction | `itemize undo X`, then sync again |
 | `transaction ... is also recorded for order X` | An earlier version matched both orders to it | `itemize undo` both orders, then sync again |
 | `pending replacement is ambiguous` | Several posted transactions fit equally well | Run the `itemize undo` command shown, then sync again. If the message says the order cannot match again, categorize the right transaction in Monarch |
-| `... may belong to it or to order X` | The pending transaction is gone, and its replacement fits the new order X as well or better | Wait for the other charge to post. If X will never post, run `itemize unmatched dismiss X` after a sync without `-dry-run`. If this order was canceled, `itemize undo` it, then run `itemize <provider> -order-id X` (with `-account` if X is in another account). `-force` does not override this |
+| `... may belong to it or to order X` | The pending transaction is gone, and its replacement fits the new order X as well or better | Wait for the other charge to post. If X will never post, run `itemize unmatched dismiss X` after a sync without `-dry-run`. If this order was canceled, `itemize undo` it, then run `itemize <provider> -order-id X` (with `-account` if X is in another account). |
+| `... may belong to it or to order X, whose transaction is gone too` | One posted transaction fits two orders equally well | Wait for the other charge to post. If one of the orders was canceled, `itemize undo` that one, then sync again |
 | `... is assumed to have replaced it` | The pending transaction is gone, and one posted transaction fits. Nothing is written to it | Nothing, if that is right. Otherwise `itemize undo` this order, then sync again |
 | `awaiting posted transaction; if the charge was canceled or changed` | The pending transaction is gone and no posted one fits | Wait, or `itemize undo` this order and sync again |
 
 Accounts are synced one after the other, so an order is compared only with new orders that the sync has fetched so far and those that `itemize unmatched` lists. For an order that was not fetched, only its total or single expected charge is compared, so an order paid in several charges can be missed. If several pending transactions of the same amount disappear within days of each other, one of their orders can still take a new order's transaction. Check such orders in Monarch yourself. An order that holds transactions back can be listed under more than one account.
 
 Until such an order is settled, transactions that may be its replacement are kept from other orders. The sync lists the order for that reason even if it is outside the `-days` window or in another account.
+
+`-force` does not decide whose transaction it is. It reports such orders instead of matching them again.
 
 Use a `-days` window that reaches back to the orders. `itemize undo` never changes a transaction that another order owns.
 

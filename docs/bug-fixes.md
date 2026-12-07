@@ -38,7 +38,7 @@ With two orders of the same amount within 5 days, one order's category and notes
 - If Monarch cannot be read, or no single replacement can be chosen yet, the possible replacements are kept from other orders. The sync names the order that keeps them, even if it was not fetched.
 - `-force` releases only the transactions of the order being matched. It does not restore the one it leaves behind; the sync logs a warning, and `itemize undo` restores both.
 - `itemize undo` leaves transactions that another order owns unchanged (`owned_by_other_order`).
-- `itemize undo` also removes the order's resolved entry in `unmatched_orders`, so the order can be listed and dismissed as unmatched again.
+- `itemize undo` also removes the order's resolved entry in `unmatched_orders`, so the order can be listed and dismissed as unmatched again. Migration 16 does the same for orders undone earlier.
 
 **Behavior Change:**
 - Orders that cannot be resolved are listed as skipped with the `itemize undo` command that fixes them. This includes orders for which an earlier version recorded the same transaction twice.
