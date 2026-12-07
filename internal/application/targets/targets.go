@@ -26,6 +26,8 @@ const (
 	ProviderWalmart = "walmart"
 	ProviderAmazon  = "amazon"
 	ProviderTarget  = "target"
+	// ProviderHomeDepot is the Home Depot provider (single login, cookie replay).
+	ProviderHomeDepot = "homedepot"
 
 	CoreStorage     = "storage"
 	CoreMonarch     = "monarch"
@@ -40,6 +42,7 @@ var AllProviders = []string{
 	ProviderWalmart,
 	ProviderAmazon,
 	ProviderTarget,
+	ProviderHomeDepot,
 }
 
 // AllCoreChecks defines the deterministic display order for core doctor checks.
@@ -116,6 +119,8 @@ type Discovery struct {
 	AmazonAccountHas func(account string) (bool, string)
 	TargetAccounts   []string
 	TargetAccountHas func(account string) (bool, string)
+	HasHomeDepot     bool
+	HomeDepotDetail  string
 }
 
 // Target represents one concrete provider (and optional account) to check or sync.
@@ -310,6 +315,27 @@ func Resolve(
 				Explicit:           explicitProvider,
 				Configured:         disc.HasWalmart,
 				UnconfiguredDetail: detailIfFalse(disc.HasWalmart, detail),
+			})
+
+		case ProviderHomeDepot:
+			detail := defaultDetail(disc.HomeDepotDetail, "~/.homedepot-api/cookies.json not found")
+			if !disc.HasHomeDepot && !explicitProvider {
+				skipped = append(skipped, SkippedTarget{
+					Provider:    provider,
+					DisplayName: ProviderTitle(provider),
+					Reason:      SkipNotConfigured,
+					Detail:      detail,
+				})
+				continue
+			}
+			runnable = append(runnable, Target{
+				Provider:           provider,
+				DisplayName:        ProviderTitle(provider),
+				LookbackDays:       lookbackDays,
+				MaxOrders:          maxOrders,
+				Explicit:           explicitProvider,
+				Configured:         disc.HasHomeDepot,
+				UnconfiguredDetail: detailIfFalse(disc.HasHomeDepot, detail),
 			})
 
 		case ProviderAmazon:
@@ -558,6 +584,8 @@ func isProviderEnabled(cfg *config.Config, provider string) bool {
 		return cfg.Providers.Amazon.IsEnabled()
 	case ProviderTarget:
 		return cfg.Providers.Target.IsEnabled()
+	case ProviderHomeDepot:
+		return cfg.Providers.HomeDepot.IsEnabled()
 	default:
 		return false
 	}
@@ -578,6 +606,9 @@ func resolveLimits(cfg *config.Config, provider string, daysOverride, maxOverrid
 	case ProviderTarget:
 		days = cfg.Providers.Target.LookbackDays
 		maxOrders = cfg.Providers.Target.MaxOrders
+	case ProviderHomeDepot:
+		days = cfg.Providers.HomeDepot.LookbackDays
+		maxOrders = cfg.Providers.HomeDepot.MaxOrders
 	}
 	if days <= 0 {
 		days = DefaultLookbackDays
@@ -602,6 +633,8 @@ func ProviderTitle(provider string) string {
 		return "Amazon"
 	case ProviderTarget:
 		return "Target"
+	case ProviderHomeDepot:
+		return "Home Depot"
 	default:
 		return provider
 	}
@@ -651,6 +684,11 @@ func FixCommand(provider, account, cookieFile string) string {
 		return "save Costco tokens in ~/.costco/tokens.json (via costco-go)"
 	case ProviderWalmart:
 		return "save Walmart browser cookies to ~/.walmart-api/cookies.json"
+	case ProviderHomeDepot:
+		if cookieFile != "" {
+			return "re-export Home Depot browser cookies to the configured cookie_file (see docs/homedepot-specifics.md)"
+		}
+		return "export Home Depot browser cookies to ~/.homedepot-api/cookies.json (see docs/homedepot-specifics.md)"
 	default:
 		return ""
 	}

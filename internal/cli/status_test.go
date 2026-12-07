@@ -573,3 +573,20 @@ func TestRouter_StatusAndHistory_JSONError(t *testing.T) {
 		assert.Contains(t, payload.Error.Message, "MISSING-ORD")
 	}
 }
+
+// Runs are stored under the provider's display name ("Home Depot"), while
+// -provider takes the key ("homedepot").
+func TestRunStatusCommand_HomeDepotFilterFindsRun(t *testing.T) {
+	store := newTestSQLiteStorage(t)
+	run, err := store.StartSyncRun("Home Depot", 14, true)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(run, 1, 1, 0, 0))
+
+	for _, filter := range []string{"homedepot", "Home Depot"} {
+		var out bytes.Buffer
+		require.NoError(t, RunStatusCommand(store, StatusFlags{Provider: filter, Days: 30, JSON: true}, &out))
+		var report StatusReport
+		require.NoError(t, json.Unmarshal(out.Bytes(), &report))
+		require.Len(t, report.LastRuns, 1, filter)
+	}
+}

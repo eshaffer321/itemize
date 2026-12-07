@@ -6,7 +6,7 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/eshaffer321/itemize)](https://github.com/eshaffer321/itemize/blob/main/go.mod)
 [![License: MIT](https://img.shields.io/github/license/eshaffer321/itemize)](LICENSE)
 
-`itemize` is a local CLI tool that fetches **Walmart, Costco, Amazon, and Target** orders, categorizes line items into your [Monarch](https://www.monarch.com) (formerly Monarch Money) budget categories using local rules, a SQLite cache, and OpenAI or Anthropic Claude, and splits matching transactions with proportional tax. Unlike Monarch's Retail Sync browser extension (which covers Amazon and Target inside an open browser), `itemize` runs from a terminal or cron job across all four retailers, including Costco warehouse and Target Circle in-store receipts.
+`itemize` is a local CLI tool that fetches **Walmart, Costco, Amazon, Target, and Home Depot** orders, categorizes line items into your [Monarch](https://www.monarch.com) (formerly Monarch Money) budget categories using local rules, a SQLite cache, and OpenAI or Anthropic Claude, and splits matching transactions with proportional tax. Unlike Monarch's Retail Sync browser extension (which covers Amazon and Target inside an open browser), `itemize` runs from a terminal or cron job across all five retailers, including Costco warehouse and Target Circle in-store receipts.
 
 ```text
 $ itemize costco -dry-run
@@ -33,8 +33,9 @@ Fetched 2 orders · 38/41 Monarch categories eligible
 | **Costco** | Warehouse in-store receipts (incl. fuel and instant rebates) and online orders | Single receipt/order match | Single login | [Setup guide](docs/providers.md#costco) |
 | **Amazon** | Online orders | Consolidates multi-shipment charges; matches returns and refunds | Multiple named accounts | [Setup guide](docs/providers.md#amazon) |
 | **Target** | Online orders and Target Circle in-store receipts | Matches multi-shipment charges per invoice (`<order>`, `<order>-2`) | Multiple named accounts | [Setup guide](docs/providers.md#target) |
+| **Home Depot** | Online orders and in-store receipts | Single order/receipt match (refunds not yet synced) | Single login | [Setup guide](docs/providers.md#home-depot) |
 
-All four providers also support assigning Monarch household transaction owners per provider or per account via [`itemize owners`](docs/configuration.md#transaction-owners).
+All five providers also support assigning Monarch household transaction owners per provider or per account via [`itemize owners`](docs/configuration.md#transaction-owners).
 
 ## How it works
 

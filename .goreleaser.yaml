@@ -104,7 +104,7 @@ homebrew_casks:
     binaries:
       - itemize
     homepage: "https://github.com/eshaffer321/itemize"
-    description: "CLI that syncs Walmart, Costco, Amazon, and Target receipts to Monarch and splits transactions"
+    description: "CLI that syncs Walmart, Costco, Amazon, Target, and Home Depot receipts to Monarch and splits transactions"
     repository:
       owner: eshaffer321
       name: homebrew-tap

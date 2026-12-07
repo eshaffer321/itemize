@@ -133,7 +133,7 @@ func ParseStatusFlags(args []string, errOut io.Writer) (StatusFlags, error) {
 		errOut = io.Discard
 	}
 	fs.SetOutput(errOut)
-	fs.StringVar(&flags.Provider, "provider", "", "Filter by provider (e.g. walmart, costco, amazon, target)")
+	fs.StringVar(&flags.Provider, "provider", "", "Filter by provider (e.g. walmart, costco, amazon, target, homedepot)")
 	fs.IntVar(&flags.Days, "days", defaultStatusDays, "Lookback window in days for orders (0 = all time)")
 	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
 
@@ -175,7 +175,7 @@ func ParseHistoryFlags(args []string, errOut io.Writer) (HistoryFlags, error) {
 		errOut = io.Discard
 	}
 	fs.SetOutput(errOut)
-	fs.StringVar(&flags.Provider, "provider", "", "Filter by provider (e.g. walmart, costco, amazon, target)")
+	fs.StringVar(&flags.Provider, "provider", "", "Filter by provider (e.g. walmart, costco, amazon, target, homedepot)")
 	fs.StringVar(&flags.Status, "status", "", "Filter by status (e.g. success, pending, provisional, failed, skipped)")
 	fs.IntVar(&flags.Days, "days", 0, "Lookback window in days (0 = all time)")
 	fs.IntVar(&flags.Limit, "limit", defaultHistoryLimit, "Maximum number of orders to display (1-500)")
@@ -393,10 +393,16 @@ func renderOrderDetail(repo StatusRepository, orderID string, asJSON bool, out i
 	return formatOrderDetail(out, detail)
 }
 
+// providerKey reduces a provider's display name or key to its key: runs are
+// stored as "Home Depot", but -provider takes "homedepot".
+func providerKey(name string) string {
+	return strings.ToLower(strings.ReplaceAll(name, " ", ""))
+}
+
 func latestRunsByProvider(runs []storage.SyncRun, providerFilter string) []ProviderRunStatus {
 	latest := make(map[string]storage.SyncRun)
 	for _, run := range runs {
-		if providerFilter != "" && !strings.EqualFold(run.Provider, providerFilter) {
+		if providerFilter != "" && providerKey(run.Provider) != providerKey(providerFilter) {
 			continue
 		}
 		key := strings.ToLower(strings.TrimSpace(run.Provider))

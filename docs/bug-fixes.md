@@ -54,6 +54,38 @@ The query used `Limit(500).Execute(ctx)` once; the returned `TransactionList.Has
 
 ---
 
+### 2026-12-05: Home Depot returned lines priced at $0 and cancelled Pro orders reported as unmatched
+
+**Description:**
+A live dry-run against a Home Depot Pro account showed two problems in the Home Depot provider (eshaffer321/itemize#194):
+- A fully returned order's line items were priced at $0.00. The API moves a returned line's charge from `totalPrice` to `returnedTotalPrice`, so a multi-item returned order would split its original charge across zero amounts.
+- A cancelled order appeared as a stale "no matching transaction" warning. Pro order history leaves `orderStatus` empty and reports the cancelled order's total as 0; only the detail's `statusDescription` says "Canceled".
+
+**Test Case:**
+- `TestOrderItem_ReturnedLine_UsesOriginalCharge`, `TestOrderItem_GetQuantity_PartialCancel`, `TestOrder_GetItems_DropsFullyCancelledLines`, `TestProvider_FetchOrders_SkipsOrdersCancelledInDetail`, `TestProvider_GetOrderDetails_RefusesUnchargedOrder`, `TestOrder_GetTotal_NoSummaryTotal_AddsBackReturns`, `TestProvider_FetchOrders_NegativeZeroTotalCancelled`, `TestProvider_GetOrderDetails_SkipsUnchargedDuplicate`, `TestProvider_FetchOrders_UnchargedDuplicateDoesNotHideChargedOrder`, `TestProvider_FetchOrders_PartiallyReturnedOrderClaimsID` (`internal/adapters/providers/homedepot/returns_test.go`)
+- `TestGetOrder_ParsesReturnedLineFields` (homedepot-go `pro_accounts_test.go`)
+
+**Root Cause:**
+homedepot-go did not decode the `returned*` line fields, `OrderItem.GetPrice` used `totalPrice` alone, and cancellation was only detected from the order-history status. `PurchasedQuantity()` also subtracted `cancelledQuantity` from a `currentQuantity` that Pro accounts already report net of cancellations.
+
+**Fix Applied:**
+- homedepot-go decodes `returnedQuantity`, `returnedUnitPrice`, `returnedTotalPrice` and the order-level `returnTotal` (`github.com/keithah/homedepot-go` v0.2.0).
+- `OrderItem.GetPrice` returns `totalPrice + returnedTotalPrice`; `GetQuantity` returns `orginalOrderedQuantity - cancelledQuantity` when present.
+- `GetItems` drops fully cancelled lines.
+- `FetchOrders` skips orders that are cancelled per their detail or have nothing charged; both it and `GetOrderDetails` keep looking for a charged summary with the same number.
+- `-order-id` matches only an order's dedup ID. A secondary order number used to resolve to an order the orchestrator then filtered out without an error (`TestProvider_GetOrderDetails_ReturnedIDMatchesRequest`).
+- Telemetry scrubbing redacts Home Depot order and receipt IDs (`TestScrubEvent_RedactsHomeDepotOrderIDs`).
+- A partial return is detected without an order-history total (`TestProvider_PartiallyReturnedWithoutSummaryTotal`).
+- A charged order whose details have no items is treated as a failed fetch, not recorded as processed (`TestProvider_ChargedOrderWithoutItemsIsAFailure`).
+- `itemize status -provider homedepot` finds runs stored as "Home Depot" (`TestRunStatusCommand_HomeDepotFilterFindsRun`).
+- For every provider, `401`, `403` and `456` count as auth failures only as standalone status codes, not as digits inside an order ID (`TestIsProviderAuthFailure_StatusCodesMatchOnlyStandalone`).
+- Without an order-history total, `GetTotal` adds `returnTotal` back to the detail grand total, so a fully returned order is not mistaken for an uncharged one.
+
+**Verification:**
+- New tests failed before the fix and pass after it; `go test -race ./...` passes. Live dry-run: the cancelled order is skipped and the returned item is priced at its original charge.
+
+---
+
 ### 2026-12-04: 100%-rebate and non-card Costco receipts fell back to full total and entered `itemize unmatched`
 
 **Description:**

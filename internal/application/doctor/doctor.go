@@ -512,10 +512,11 @@ func validateRuleSemantics(
 	}
 	var warnings []string
 	validProviders := map[string]bool{
-		targets.ProviderCostco:  true,
-		targets.ProviderWalmart: true,
-		targets.ProviderAmazon:  true,
-		targets.ProviderTarget:  true,
+		targets.ProviderCostco:    true,
+		targets.ProviderWalmart:   true,
+		targets.ProviderAmazon:    true,
+		targets.ProviderTarget:    true,
+		targets.ProviderHomeDepot: true,
 	}
 	for i, r := range rules {
 		p := strings.ToLower(strings.TrimSpace(r.Provider))
@@ -566,7 +567,7 @@ func runProviderCheck(
 		if res.Detail == "" {
 			res.Detail = "credentials not found"
 		}
-		res.Fix = targets.FixCommand(target.Provider, target.Account, cfg.Providers.Amazon.CookieFile)
+		res.Fix = targets.FixCommand(target.Provider, target.Account, fixCookieFile(cfg, target.Provider))
 		res.DurationMs = time.Since(started).Milliseconds()
 		return res
 	}
@@ -598,10 +599,19 @@ func runProviderCheck(
 	res.Detail = outcome.Detail
 	res.Fix = outcome.Fix
 	if res.Status == StatusFail && res.Fix == "" {
-		res.Fix = targets.FixCommand(target.Provider, target.Account, cfg.Providers.Amazon.CookieFile)
+		res.Fix = targets.FixCommand(target.Provider, target.Account, fixCookieFile(cfg, target.Provider))
 	}
 	res.DurationMs = time.Since(started).Milliseconds()
 	return res
+}
+
+// fixCookieFile returns the configured cookie-file override relevant to a
+// provider's fix hint.
+func fixCookieFile(cfg *config.Config, provider string) string {
+	if provider == targets.ProviderHomeDepot {
+		return cfg.Providers.HomeDepot.CookieFile
+	}
+	return cfg.Providers.Amazon.CookieFile
 }
 
 func targetKey(provider, account string) string {

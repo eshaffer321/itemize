@@ -572,7 +572,7 @@ Manage Monarch transaction owner associations for provider accounts.
 Mappings are saved to ~/.itemize/owners.yaml by default (or -file / ITEMIZE_OWNERS_FILE).
 
 Targets:
-  costco, walmart, amazon:<account>, target:<account>
+  costco, walmart, homedepot, amazon:<account>, target:<account>
   (or amazon / target to set a provider-level fallback owner)
 
 Examples:

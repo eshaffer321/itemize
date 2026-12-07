@@ -35,7 +35,7 @@ var (
 	headerSecretPattern  = regexp.MustCompile(`(?i)\b(authorization|x-api-key)\s*:\s*[^\r\n;,]+`)
 	emailPattern         = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 	homePathPattern      = regexp.MustCompile(`(?:~|/Users|/home)/[^\s"'` + "`" + `,;:\)]+`)
-	orderIDPattern       = regexp.MustCompile(`\b\d{3}-\d{7}-\d{7}\b`)
+	orderIDPattern       = regexp.MustCompile(`(?i)\b(?:\d{3}-\d{7}-\d{7}|W[A-Z]\d{6,}|H\d{4}-\d{4,}|hd-instore-[\w\-]+)\b`)
 	quotedLabelPattern   = regexp.MustCompile(`(?i)\b(owner|sync tag|tag|account|rule|item|for|category|pattern)\s+"[^"]*"`)
 	validListPattern     = regexp.MustCompile(`(?i)(valid:\s*)(?:[^()\r\n]|\([^)\r\n]*\))+`)
 	householdListPattern = regexp.MustCompile(`(?i)(household members\s*)\((?:[^()]|\([^)]*\))*\)`)
@@ -242,7 +242,7 @@ func ClassifyErrorKindForProvider(err error, provider string) string {
 
 func isRetailProvider(provider string) bool {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
-	case "walmart", "costco", "amazon", "target":
+	case "walmart", "costco", "amazon", "target", "homedepot":
 		return true
 	default:
 		return false

@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -18,14 +19,17 @@ type PreflightSummary struct {
 
 // MultiRunOptions configures sequential execution of multiple sync targets.
 type MultiRunOptions struct {
-	DryRun        bool
-	Force         bool
-	Verbose       bool
-	FailFast      bool
-	CookieFile    string
-	OnPreflight   func(PreflightSummary)
-	OnTargetStart func(index, total int, target targets.Target)
-	OnTargetDone  func(index, total int, res TargetRunResult)
+	DryRun     bool
+	Force      bool
+	Verbose    bool
+	FailFast   bool
+	CookieFile string // Amazon cookie file, used in Amazon fix hints
+	// HomeDepotCookieFile is the configured Home Depot cookie file, used in
+	// Home Depot fix hints.
+	HomeDepotCookieFile string
+	OnPreflight         func(PreflightSummary)
+	OnTargetStart       func(index, total int, target targets.Target)
+	OnTargetDone        func(index, total int, res TargetRunResult)
 }
 
 // TargetRunResult records the outcome of running one sync target.
@@ -117,7 +121,7 @@ func RunMulti(
 				detail = "provider credentials not found"
 			}
 			tr.Err = fmt.Errorf("%s", detail)
-			tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.CookieFile)
+			tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 			tr.Duration = time.Since(started)
 			multi.FailedTargets++
 		} else {
@@ -127,7 +131,7 @@ func RunMulti(
 			if err != nil {
 				tr.Err = err
 				if isProviderAuthFailure(err) {
-					tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.CookieFile)
+					tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 				}
 				multi.FailedTargets++
 			}
@@ -204,9 +208,6 @@ func isProviderAuthFailure(err error) bool {
 		"expired",
 		"not configured",
 		"not authenticated",
-		"401",
-		"403",
-		"456",
 		"rejected",
 	}
 	for _, term := range authTerms {
@@ -214,5 +215,17 @@ func isProviderAuthFailure(err error) bool {
 			return true
 		}
 	}
-	return false
+	return authStatusPattern.MatchString(lower)
+}
+
+// authStatusPattern matches auth-related HTTP status codes on their own, not
+// as digits inside an order ID such as WD00000401 or 114-4561234-4010403.
+var authStatusPattern = regexp.MustCompile(`(?:^|[^a-z0-9\-]|http)(?:401|403|456)(?:[^a-z0-9\-]|$)`)
+
+// cookieFileFor returns the cookie file setting that provider's fix hint uses.
+func (o MultiRunOptions) cookieFileFor(provider string) string {
+	if provider == targets.ProviderHomeDepot {
+		return o.HomeDepotCookieFile
+	}
+	return o.CookieFile
 }

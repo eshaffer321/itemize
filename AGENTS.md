@@ -2,7 +2,7 @@
 
 **Last Updated:** June 2026
 
-CLI + API server that syncs Walmart, Costco, Amazon, and Target purchases into Monarch:
+CLI + API server that syncs Walmart, Costco, Amazon, Target, and Home Depot purchases into Monarch:
 matches each order to its Monarch transaction, categorizes items with OpenAI, and splits
 the transaction by category. Local single-user tool — not a SaaS, extension, or real-time service.
 
@@ -66,7 +66,7 @@ Layered, with the domain core kept dependency-free. Flow: **CLI → application 
 internal/
   application/sync/   orchestrator + per-provider handlers (walmart, costco, amazon, simple)
   domain/             pure logic: categorizer/ (pluggable LLM backend), matcher/ (fuzzy), splitter/ (splits + tax)
-  adapters/           providers/ (walmart, costco, amazon, target) and clients/ (Monarch, backends.go, llmerr/, llmretry/, openai/, anthropic/, claudecli/)
+  adapters/           providers/ (walmart, costco, amazon, target, homedepot) and clients/ (Monarch, backends.go, llmerr/, llmretry/, openai/, anthropic/, claudecli/)
   infrastructure/     config/, storage/ (SQLite + goose migrations), logging/ (slog)
   cli/                flag parsing + output
 ```

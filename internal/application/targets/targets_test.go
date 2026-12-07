@@ -16,7 +16,7 @@ func TestParseFilter_Validation(t *testing.T) {
 		_, err := ParseFilter("costc", "", false)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `unknown target "costc"`)
-		assert.Contains(t, err.Error(), "costco, walmart, amazon, target")
+		assert.Contains(t, err.Error(), "costco, walmart, amazon, target, homedepot")
 	})
 
 	t.Run("rejects core name when allowCore is false", func(t *testing.T) {
@@ -82,11 +82,13 @@ func TestResolve_ZeroConfigDiscoveryAndSkips(t *testing.T) {
 	assert.Equal(t, "Amazon (wife)", runnable[2].DisplayName)
 	assert.Equal(t, "wife", runnable[2].Account)
 
-	require.Len(t, skipped, 2)
+	require.Len(t, skipped, 3)
 	assert.Equal(t, ProviderWalmart, skipped[0].Provider)
 	assert.Equal(t, SkipDisabled, skipped[0].Reason)
 	assert.Equal(t, ProviderTarget, skipped[1].Provider)
 	assert.Equal(t, SkipNotConfigured, skipped[1].Reason)
+	assert.Equal(t, ProviderHomeDepot, skipped[2].Provider)
+	assert.Equal(t, SkipNotConfigured, skipped[2].Reason)
 }
 
 func TestResolve_ExplicitTargetsAndConfigPrecedence(t *testing.T) {
@@ -119,8 +121,8 @@ func TestResolve_ExplicitTargetsAndConfigPrecedence(t *testing.T) {
 	assert.Equal(t, "Target (default)", runnable[2].DisplayName)
 	assert.True(t, runnable[2].Configured)
 
-	// Costco and Walmart were unconfigured and not explicit -> skipped
-	require.Len(t, skipped, 2)
+	// Costco, Walmart, and Home Depot were unconfigured and not explicit -> skipped
+	require.Len(t, skipped, 3)
 	assert.Equal(t, ProviderCostco, skipped[0].Provider)
 	assert.Equal(t, SkipNotConfigured, skipped[0].Reason)
 }
@@ -188,8 +190,9 @@ func TestResolve_CookieFileAndAccountNameAndDisplayAccount(t *testing.T) {
 	assert.Equal(t, "default", runnable[1].DisplayAccount())
 	assert.Equal(t, "Target (partner)", runnable[2].DisplayName)
 	assert.Equal(t, "partner", runnable[2].DisplayAccount())
-	require.Len(t, skipped, 1)
+	require.Len(t, skipped, 2)
 	assert.Equal(t, ProviderCostco, skipped[0].Provider)
+	assert.Equal(t, ProviderHomeDepot, skipped[1].Provider)
 
 	// Invalid account name in config.yaml returns error
 	badCfg := &config.Config{}
@@ -197,4 +200,53 @@ func TestResolve_CookieFileAndAccountNameAndDisplayAccount(t *testing.T) {
 	_, _, err = Resolve(badCfg, Discovery{}, Filter{}, nil, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid amazon account name")
+}
+
+func TestResolve_HomeDepot(t *testing.T) {
+	t.Run("runnable when cookies present, honoring config limits", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Providers.HomeDepot.LookbackDays = 21
+		cfg.Providers.HomeDepot.MaxOrders = 3
+		runnable, _, err := Resolve(cfg, Discovery{HasHomeDepot: true}, Filter{}, nil, nil)
+		require.NoError(t, err)
+		var hd *Target
+		for i := range runnable {
+			if runnable[i].Provider == ProviderHomeDepot {
+				hd = &runnable[i]
+			}
+		}
+		require.NotNil(t, hd)
+		assert.Equal(t, "Home Depot", hd.DisplayName)
+		assert.Equal(t, 21, hd.LookbackDays)
+		assert.Equal(t, 3, hd.MaxOrders)
+	})
+
+	t.Run("skipped when disabled", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Providers.HomeDepot.Enabled = boolPtr(false)
+		_, skipped, err := Resolve(cfg, Discovery{HasHomeDepot: true}, Filter{}, nil, nil)
+		require.NoError(t, err)
+		assert.Contains(t, skipped, SkippedTarget{Provider: ProviderHomeDepot, DisplayName: "Home Depot", Reason: SkipDisabled})
+	})
+
+	t.Run("skipped when cookies missing", func(t *testing.T) {
+		_, skipped, err := Resolve(&config.Config{}, Discovery{}, Filter{}, nil, nil)
+		require.NoError(t, err)
+		found := false
+		for _, s := range skipped {
+			if s.Provider == ProviderHomeDepot {
+				found = true
+				assert.Equal(t, SkipNotConfigured, s.Reason)
+				assert.Contains(t, s.Detail, "homedepot-api")
+			}
+		}
+		assert.True(t, found)
+	})
+
+	t.Run("filter accepts homedepot but no accounts", func(t *testing.T) {
+		_, err := ParseFilter("homedepot", "", false)
+		require.NoError(t, err)
+		_, err = ParseFilter("homedepot:main", "", false)
+		require.Error(t, err)
+	})
 }

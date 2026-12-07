@@ -12,6 +12,7 @@ require (
 	github.com/getsentry/sentry-go v0.36.0
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/google/uuid v1.6.0
+	github.com/keithah/homedepot-go v0.2.0
 	github.com/pressly/goose/v3 v3.30.2
 	github.com/stretchr/testify v1.12.1
 	github.com/zalando/go-keyring v0.2.8
