@@ -137,7 +137,7 @@ func (o *Orchestrator) processAmazonReturns(
 		if processed.Processed {
 			result.RefundProcessedCount++
 			o.recordSuccessWithResult(refund, processed.Transaction, processed.Splits, 1, opts.DryRun, processed, nil)
-			o.warnLeftBehind(claims.settle(used, true, false, refund.GetID()), refund.GetID())
+			o.warnLeftBehind(opts.DryRun, claims.settle(used, true, false, refund.GetID()), refund.GetID())
 			o.persistReview(processed.Review)
 			refundReport := buildOrderReportFromHandlerResult(refund, processed, nil, categoryNameLookup(monarchCategories))
 			refundReport.OrderID = record.OrderID
@@ -170,7 +170,7 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	processed, skipReason, err := o.amazonHandler.ProcessRefundGroup(groupCtx, refunds, transactions, used, catCategories, monarchCategories, opts.DryRun)
 	// The members share the credits: nothing tells which one belongs to which.
 	defer func() {
-		o.warnLeftBehind(claims.settle(used, err == nil && skipReason == "", false, memberIDs...), memberIDs...)
+		o.warnLeftBehind(opts.DryRun, claims.settle(used, err == nil && skipReason == "" && len(processed) == len(records), false, memberIDs...), memberIDs...)
 	}()
 	if err != nil {
 		result.ErrorCount++

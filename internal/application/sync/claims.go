@@ -182,8 +182,10 @@ func (c *TransactionClaims) settle(used map[string]bool, matched, hasRefunds boo
 					}
 				}
 			}
-			for _, orders := range c.held {
-				delete(orders, orderID)
+			if hasRefunds || !c.hasUnresolvedRefund(orderID) {
+				for _, orders := range c.held {
+					delete(orders, orderID)
+				}
 			}
 		}
 	}
@@ -202,6 +204,18 @@ func (c *TransactionClaims) settle(used map[string]bool, matched, hasRefunds boo
 	}
 	sort.Strings(left)
 	return left
+}
+
+// hasUnresolvedRefund reports whether an order may still get a refund credit that
+// replaces one of its own.
+func (c *TransactionClaims) hasUnresolvedRefund(orderID string) bool {
+	for transactionID := range c.refunds[orderID] {
+		res, known := c.resolved[recordedKey{orderID, transactionID}]
+		if known && res.state != resolutionFound {
+			return true
+		}
+	}
+	return false
 }
 
 // load reads which orders are synced and, the first time, what they own. Later
@@ -454,8 +468,8 @@ func (o *Orchestrator) resolveRecords(
 			}
 			matches[i], usedBy[i] = match, used
 			days := daysApart(r.record, match)
-			if onlyOneWithNotes(match, r, gone) {
-				days = -1 // notes say more than dates
+			if carriesNotes(match, r.record) {
+				days -= 1000 // notes say more than dates, which decide between equal notes
 			}
 			if days < bestDays {
 				best, bestDays = i, days
@@ -562,8 +576,8 @@ func (c *TransactionClaims) firstOfTied(gone []recordedTransaction, matches []*m
 		if matches[i] == nil || matches[i].ID != match.ID || daysApart(r.record, match) != daysApart(gone[best].record, match) {
 			continue
 		}
-		if onlyOneWithNotes(match, r, gone) {
-			return i, nil
+		if carriesNotes(match, gone[best].record) && !carriesNotes(match, r.record) {
+			continue
 		}
 		orders = append(orders, r.record.OrderID)
 		if !seen[r.record.TransactionID] {
@@ -614,14 +628,6 @@ func otherThan(orderID string, orderIDs []string) string {
 // carriesNotes reports whether a transaction has the notes written for a record.
 func carriesNotes(transaction *monarch.Transaction, record *storage.ProcessingRecord) bool {
 	return record.MonarchNotes != "" && strings.TrimSpace(transaction.Notes) == strings.TrimSpace(record.MonarchNotes)
-}
-
-// onlyOneWithNotes reports whether r is the only vanished transaction whose notes
-// match carries. Purchases of the same item have the same notes.
-func onlyOneWithNotes(match *monarch.Transaction, r recordedTransaction, gone []recordedTransaction) bool {
-	return carriesNotes(match, r.record) && !slices.ContainsFunc(gone, func(other recordedTransaction) bool {
-		return other.record.TransactionID != r.record.TransactionID && carriesNotes(match, other.record)
-	})
 }
 
 // datedByTransaction replaces the order date with the date of the recorded
@@ -984,8 +990,8 @@ func (o *Orchestrator) reportHolding(claims *TransactionClaims, opts Options, re
 }
 
 // warnLeftBehind says that a re-match changed nothing on the earlier transactions.
-func (o *Orchestrator) warnLeftBehind(transactionIDs []string, orderIDs ...string) {
-	if len(transactionIDs) > 0 {
+func (o *Orchestrator) warnLeftBehind(dryRun bool, transactionIDs []string, orderIDs ...string) {
+	if !dryRun && len(transactionIDs) > 0 {
 		o.logger.Warn("Order moved to another transaction; the earlier one keeps its category, notes and splits. `itemize undo` restores both if it has a snapshot of the earlier one; otherwise correct that one in Monarch",
 			"order_ids", orderIDs, "earlier_transactions", transactionIDs)
 	}

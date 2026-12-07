@@ -535,20 +535,14 @@ func findPostedReplacement(
 	if len(candidates) == 1 {
 		return candidates[0], false
 	}
-	if record.MonarchNotes != "" {
-		var noteMatch *monarch.Transaction
-		for _, candidate := range candidates {
-			if strings.TrimSpace(candidate.Notes) != strings.TrimSpace(record.MonarchNotes) {
-				continue
-			}
-			if noteMatch != nil {
-				return nil, true
-			}
-			noteMatch = candidate
+	var withNotes []*monarch.Transaction
+	for _, candidate := range candidates {
+		if carriesNotes(candidate, record) {
+			withNotes = append(withNotes, candidate)
 		}
-		if noteMatch != nil {
-			return noteMatch, false
-		}
+	}
+	if len(withNotes) > 0 {
+		candidates = withNotes // purchases of the same item have the same notes
 	}
 
 	closest, tied := candidates[0], false

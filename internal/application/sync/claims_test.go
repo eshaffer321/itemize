@@ -1,10 +1,13 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1456,6 +1459,14 @@ func TestClaims_EqualNotesDoNotDecide(t *testing.T) {
 		assert.Equal(t, "TX-A", f.owner("A"))
 		assert.Equal(t, "TX-B", f.owner("B"))
 	})
+	t.Run("both replacements carry them", func(t *testing.T) {
+		f := setup(t, 3)
+		f.addTx("TX-A", 0, false)
+		f.txSvc.txns["TX-A"].Notes = f.txSvc.txns["TX-B"].Notes
+		f.sync(Options{}, f.order("B", 3), f.order("A", 0))
+		assert.Equal(t, "TX-A", f.owner("A"))
+		assert.Equal(t, "TX-B", f.owner("B"))
+	})
 	t.Run("equally close", func(t *testing.T) {
 		f := setup(t, 0)
 		res := f.sync(Options{}, f.order("A", 0), f.order("B", 0))
@@ -1512,4 +1523,75 @@ func TestClaims_SecondaryGuessIsCheckedAgain(t *testing.T) {
 	f.sync(Options{Claims: claims})
 	assert.True(t, claims.owners["POSTED"]["OLD"])
 	assert.False(t, claims.owners["GUESS"]["OLD"])
+}
+
+// A dry run moves nothing, so there is nothing to correct in Monarch.
+func TestClaims_DryRunDoesNotWarnAboutEarlierTransaction(t *testing.T) {
+	for _, dryRun := range []bool{true, false} {
+		f := newClaimFixture(t)
+		f.addTx("TX-1", 0, false)
+		f.sync(Options{}, f.order("A", 3))
+		f.addTx("TX-2", 3, false)
+		var logs bytes.Buffer
+		f.orch.logger = slog.New(slog.NewTextHandler(&logs, nil))
+		f.sync(Options{Force: true, DryRun: dryRun}, f.order("A", 3))
+		assert.Equal(t, !dryRun, strings.Contains(logs.String(), "Order moved to another transaction"))
+	}
+}
+
+// An order whose notes a transaction carries comes before one with other notes,
+// even if a third order has the same notes.
+func TestClaims_NotesRankOrders(t *testing.T) {
+	type vanished struct {
+		day  int
+		item string
+	}
+	for name, tt := range map[string]struct {
+		orders map[string]vanished
+		day    int
+		want   string
+	}{
+		"same notes too far away":   {map[string]vanished{"A": {-5, "Drill"}, "B": {-3, "Saw"}, "C": {4, "Drill"}}, -2, "A"},
+		"closest of the same notes": {map[string]vanished{"A": {0, "Drill"}, "B": {3, "Saw"}, "C": {1, "Drill"}}, 3, "C"},
+		"otherwise tied":            {map[string]vanished{"A": {-5, "Drill"}, "B": {-5, "Saw"}, "C": {4, "Drill"}}, -4, "A"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newClaimFixture(t)
+			for id, v := range tt.orders {
+				f.addTx("PENDING-"+id, v.day, true)
+				f.saveSynced(id, "PENDING-"+id, v.day)
+				record, err := f.store.GetRecord(id)
+				require.NoError(t, err)
+				record.Status, record.MonarchNotes = provisionalStatus, v.item
+				require.NoError(t, f.store.SaveRecord(record))
+			}
+			for id := range tt.orders {
+				delete(f.txSvc.txns, "PENDING-"+id)
+			}
+			f.addTx("TX", tt.day, false)
+			f.txSvc.txns["TX"].Notes = "Drill"
+			claims := NewTransactionClaims()
+			f.sync(Options{Claims: claims})
+			assert.Equal(t, map[string]bool{tt.want: true}, claims.owners["TX"])
+		})
+	}
+}
+
+// A re-match without refunds keeps the earlier credit, so also what may replace it.
+func TestClaims_ForceKeepsHoldsOfRefundCredit(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("TX", 0, false)
+	f.saveSynced("A", "TX", 0)
+	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+		OrderID: "A", TransactionID: "CREDIT", Role: storage.OrderTransactionRoleRefund, Amount: 20,
+	}))
+	for _, id := range []string{"CREDIT-1", "CREDIT-2"} {
+		f.addTx(id, 1, false)
+		f.txSvc.txns[id].Amount = 20
+	}
+	claims := NewTransactionClaims()
+	f.sync(Options{Force: true, Claims: claims}, f.order("A", 0))
+	used := claims.usedFor("B")
+	assert.True(t, used["CREDIT-1"])
+	assert.True(t, used["CREDIT-2"])
 }

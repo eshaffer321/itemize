@@ -255,17 +255,20 @@ func TestProcessAmazonReturnsGroupPreservesCacheSourceNeedsReviewAndThreshold(t 
 	assert.Equal(t, 0.46, result.OrderReports[0].ReviewThreshold)
 }
 
-// If a refund's new match cannot be saved, its record still names the earlier credit.
-func TestProcessAmazonReturnsKeepsEarlierCreditWhenSaveFails(t *testing.T) {
+// A refund gives up its earlier credit only once its new match is saved.
+func TestProcessAmazonReturnsReleasesEarlierCreditOnlyWhenSaved(t *testing.T) {
 	now := time.Date(2026, time.July, 17, 15, 30, 0, 0, time.UTC)
 	issuedAt := time.Date(2026, time.July, 3, 0, 0, 0, 0, time.UTC)
-	for _, count := range []int{1, 2} {
+	for _, tt := range []struct {
+		count   int
+		saveErr error
+	}{{1, nil}, {2, nil}, {1, errors.New("disk full")}, {2, errors.New("disk full")}} {
 		var records []amazonprovider.ReturnRecord
 		var transactions []*monarch.Transaction
 		claims := NewTransactionClaims()
 		repo := storage.NewMockRepository()
-		repo.SaveRecordErr = errors.New("disk full")
-		for _, id := range []string{"1", "2"}[:count] {
+		repo.SaveRecordErr = tt.saveErr
+		for _, id := range []string{"1", "2"}[:tt.count] {
 			records = append(records, amazonprovider.ReturnRecord{
 				OrderID: "112-1111111-2222222", RMAID: "RMA" + id, RefundAmount: 14.41, HasRefundTotal: true, RefundIssuedAt: &issuedAt,
 				Items: []amazonprovider.ReturnedItem{{ASIN: "B0CUP", Name: "Cup", Price: 13.59}},
@@ -282,10 +285,10 @@ func TestProcessAmazonReturnsKeepsEarlierCreditWhenSaveFails(t *testing.T) {
 		}
 		result := &Result{}
 		orchestrator.processAmazonReturns(context.Background(), records, transactions, claims, []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{LookbackDays: 14, Force: true}, now, result)
-		require.Equal(t, count, result.RefundProcessedCount)
+		require.Equal(t, tt.count, result.RefundProcessedCount)
 		used := claims.usedFor()
-		for _, id := range []string{"1", "2"}[:count] {
-			assert.True(t, used["earlier-"+id])
+		for _, id := range []string{"1", "2"}[:tt.count] {
+			assert.Equal(t, tt.saveErr != nil, used["earlier-"+id])
 			assert.True(t, used["new-"+id])
 		}
 	}
