@@ -792,6 +792,37 @@ func TestClient_TimeoutAndProvider(t *testing.T) {
 		require.NotNil(t, bare.httpClient.CheckRedirect)
 	})
 
+	t.Run("SetTimeout enforces credential-redirect guard ahead of injected CheckRedirect", func(t *testing.T) {
+		var customCalls int
+		callerClient := &http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				customCalls++
+				return nil
+			},
+		}
+		c := NewClient("sk-secret")
+		c.SetHTTPClient(callerClient)
+		c.SetTimeout(120 * time.Second)
+
+		initialReq, err := http.NewRequest(http.MethodGet, "https://api.example.com/v1/models", nil)
+		require.NoError(t, err)
+
+		// HTTPS -> HTTP downgrade must be blocked before calling injected callback.
+		downgradeReq, err := http.NewRequest(http.MethodGet, "http://api.example.com/v1/models", nil)
+		require.NoError(t, err)
+		downgradeErr := c.httpClient.CheckRedirect(downgradeReq, []*http.Request{initialReq})
+		require.Error(t, downgradeErr)
+		assert.Contains(t, downgradeErr.Error(), "https to non-https")
+		assert.Equal(t, 0, customCalls)
+
+		// Same-origin HTTPS redirect passes guard and invokes injected callback.
+		sameOriginReq, err := http.NewRequest(http.MethodGet, "https://api.example.com/v2/models", nil)
+		require.NoError(t, err)
+		require.NoError(t, c.httpClient.CheckRedirect(sameOriginReq, []*http.Request{initialReq}))
+		assert.Equal(t, 1, customCalls)
+	})
+
 	t.Run("WithProvider propagates provider label to HTTP API errors", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")

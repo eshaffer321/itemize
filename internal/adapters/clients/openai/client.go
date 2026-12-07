@@ -59,8 +59,9 @@ func (c *Client) SetHTTPClient(httpClient *http.Client) {
 }
 
 // SetTimeout updates the underlying HTTP client timeout while preserving any
-// existing HTTP client configuration (such as a custom Transport) and ensuring
-// redirect safety remains enforced. Non-positive timeouts are ignored.
+// existing HTTP client configuration (such as a custom Transport or
+// CheckRedirect callback) and ensuring the adapter's credential-redirect guard
+// runs before any caller callback. Non-positive timeouts are ignored.
 func (c *Client) SetTimeout(timeout time.Duration) {
 	if c == nil || timeout <= 0 {
 		return
@@ -71,8 +72,16 @@ func (c *Client) SetTimeout(timeout time.Duration) {
 	}
 	copied := *c.httpClient
 	copied.Timeout = timeout
-	if copied.CheckRedirect == nil {
-		copied.CheckRedirect = newHTTPClient(c.apiKey, timeout).CheckRedirect
+	origCheck := copied.CheckRedirect
+	apiKey := c.apiKey
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := checkSafeRedirect(apiKey, req, via); err != nil {
+			return err
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		return nil
 	}
 	c.httpClient = &copied
 }
@@ -169,28 +178,32 @@ func newHTTPClient(apiKey string, timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errors.New("stopped after 10 redirects")
-			}
-			// Never forward Referer on redirects so query params on a custom
-			// OPENAI_BASE_URL cannot leak to another origin.
-			req.Header.Del("Referer")
-			if len(via) > 0 {
-				credentialed := apiKey != "" || hasRequestCredentials(via[0], req)
-				if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
-					!strings.EqualFold(req.URL.Scheme, "https") {
-					if credentialed {
-						return errors.New("refusing to redirect credential-bearing OpenAI request from https to non-https")
-					}
-					return errors.New("refusing to redirect OpenAI request from https to non-https")
-				}
-				if credentialed && !sameOrigin(via[0].URL, req.URL) {
-					return errors.New("refusing to redirect credential-bearing OpenAI request to a different origin")
-				}
-			}
-			return nil
+			return checkSafeRedirect(apiKey, req, via)
 		},
 	}
+}
+
+func checkSafeRedirect(apiKey string, req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	// Never forward Referer on redirects so query params on a custom
+	// OPENAI_BASE_URL cannot leak to another origin.
+	req.Header.Del("Referer")
+	if len(via) > 0 {
+		credentialed := apiKey != "" || hasRequestCredentials(via[0], req)
+		if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
+			!strings.EqualFold(req.URL.Scheme, "https") {
+			if credentialed {
+				return errors.New("refusing to redirect credential-bearing OpenAI request from https to non-https")
+			}
+			return errors.New("refusing to redirect OpenAI request from https to non-https")
+		}
+		if credentialed && !sameOrigin(via[0].URL, req.URL) {
+			return errors.New("refusing to redirect credential-bearing OpenAI request to a different origin")
+		}
+	}
+	return nil
 }
 
 func hasRequestCredentials(initial, next *http.Request) bool {
