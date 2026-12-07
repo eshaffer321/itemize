@@ -120,8 +120,7 @@ func TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates(t *
 	cfg := &config.Config{}
 	var buf bytes.Buffer
 
-	var wifeSawPersonalTx bool
-	var costcoSawAmazonTx bool
+	var costcoClaims, personalClaims, wifeClaims *sync.TransactionClaims
 
 	res, err := RunMultiSyncWithDeps(
 		context.Background(),
@@ -138,17 +137,16 @@ func TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates(t *
 			Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 				return sync.PreflightSummary{TotalCategories: 40, EligibleCategories: 30}, nil
 			},
-			RunTarget: func(_ context.Context, target targets.Target, sharedUsedTxIDs map[string]bool) (*sync.Result, error) {
+			RunTarget: func(_ context.Context, target targets.Target, claims *sync.TransactionClaims) (*sync.Result, error) {
 				switch target.DisplayName {
 				case "Costco":
-					costcoSawAmazonTx = sharedUsedTxIDs["tx_amz_1"]
-					sharedUsedTxIDs["tx_costco_1"] = true
+					costcoClaims = claims
 					return &sync.Result{ProcessedCount: 1}, nil
 				case "Amazon (personal)":
-					sharedUsedTxIDs["tx_amz_1"] = true
+					personalClaims = claims
 					return &sync.Result{ProcessedCount: 2}, nil
 				case "Amazon (wife)":
-					wifeSawPersonalTx = sharedUsedTxIDs["tx_amz_1"]
+					wifeClaims = claims
 					return &sync.Result{ProcessedCount: 1}, nil
 				default:
 					return nil, errors.New("unexpected target")
@@ -159,8 +157,9 @@ func TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates(t *
 	)
 
 	require.NoError(t, err)
-	assert.True(t, wifeSawPersonalTx, "second account of same provider must share usedTransactionIDs")
-	assert.False(t, costcoSawAmazonTx, "different providers keep independent usedTransactionIDs maps")
+	require.NotNil(t, personalClaims)
+	assert.Same(t, personalClaims, wifeClaims, "accounts of one provider must share their claims")
+	assert.NotSame(t, personalClaims, costcoClaims, "different providers keep independent claims")
 	assert.Equal(t, 4, res.TotalProcessed)
 	assert.Contains(t, buf.String(), "Combined Sync Summary (DRY-RUN)")
 }
@@ -186,7 +185,7 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
 				},
-				RunTarget: func(_ context.Context, _ targets.Target, _ map[string]bool) (*sync.Result, error) {
+				RunTarget: func(_ context.Context, _ targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
 					return &sync.Result{
 						RunID:          7,
 						ProcessedCount: 1,
@@ -257,7 +256,7 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
 				},
-				RunTarget: func(_ context.Context, target targets.Target, _ map[string]bool) (*sync.Result, error) {
+				RunTarget: func(_ context.Context, target targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
 					if target.Provider == "walmart" {
 						return nil, errors.New("walmart session cookie expired")
 					}
@@ -336,7 +335,7 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
 				},
-				RunTarget: func(_ context.Context, target targets.Target, _ map[string]bool) (*sync.Result, error) {
+				RunTarget: func(_ context.Context, target targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
 					cancel()
 					return &sync.Result{
 						RunID:          11,
@@ -380,7 +379,7 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 					return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil
 				},
-				RunTarget: func(_ context.Context, _ targets.Target, _ map[string]bool) (*sync.Result, error) {
+				RunTarget: func(_ context.Context, _ targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
 					return &sync.Result{ProcessedCount: 1}, nil
 				},
 			},

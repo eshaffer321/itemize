@@ -86,6 +86,8 @@ type integTxService struct {
 	splits     map[string][]*monarch.TransactionSplit
 	categories []*monarch.TransactionCategory
 	calls      []string
+	redirects  map[string]string // pending ID -> posted ID, followed by Get
+	getErrs    map[string]error  // failures returned by Get
 }
 
 func (s *integTxService) Query() monarch.TransactionQueryBuilder {
@@ -97,6 +99,12 @@ func (s *integTxService) Query() monarch.TransactionQueryBuilder {
 }
 
 func (s *integTxService) Get(_ context.Context, id string) (*monarch.TransactionDetails, error) {
+	if err := s.getErrs[id]; err != nil {
+		return nil, err
+	}
+	if posted, ok := s.redirects[id]; ok {
+		id = posted
+	}
 	tx, ok := s.txns[id]
 	if !ok {
 		return nil, monarch.ErrNotFound
@@ -312,9 +320,9 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		assert.Equal(t, 1, applyRes.TransactionsRestored)
 		assert.True(t, applyRes.LocalStateReset)
 		assert.False(t, store.IsProcessed("ORD-INT-1"))
-		claimed, err := store.ClaimedTransactionIDs("")
+		claims, err := store.TransactionClaims()
 		require.NoError(t, err)
-		assert.False(t, claimed["TXN-1"])
+		assert.Empty(t, claims)
 
 		assert.Equal(t, "cat-uncat", txSvc.txns["TXN-1"].Category.ID)
 		assert.Equal(t, "initial note", txSvc.txns["TXN-1"].Notes)
@@ -585,7 +593,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 			ctx,
 			records,
 			[]*monarch.Transaction{txSvc.txns["TXN-R1"], txSvc.txns["TXN-R2"]},
-			map[string]bool{},
+			NewTransactionClaims(),
 			[]categorizer.Category{{ID: "cat-home", Name: "Home"}},
 			amzCats,
 			Options{DryRun: false, LookbackDays: 14},

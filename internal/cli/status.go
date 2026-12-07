@@ -652,9 +652,13 @@ func formatOrderDetail(out io.Writer, detail OrderDetailReport) error {
 			if cat == "" {
 				cat = txn.CategoryID
 			}
+			role := txn.Role
+			if txn.SupersededAt != "" {
+				role += " (superseded)"
+			}
 			_, _ = fmt.Fprintf(tw, "  %s\t%s\t$%.2f\t%s\t%s\n",
 				txn.TransactionID,
-				txn.Role,
+				role,
 				txn.Amount,
 				cat,
 				formatRunTimestamp(txn.ObservedAt),

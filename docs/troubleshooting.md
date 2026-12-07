@@ -61,7 +61,7 @@ itemize amazon -account default -order-id 112-1234567-8901234 -force
 itemize walmart -days 7 -force
 ```
 
-See [deduplication-safety.md](deduplication-safety.md) before running broad `-force` syncs.
+See [deduplication-safety.md](deduplication-safety.md) before running broad `-force` syncs. It also explains the messages about a transaction that [belongs to another order](deduplication-safety.md#transaction-ownership).
 
 ---
 

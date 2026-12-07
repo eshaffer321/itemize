@@ -37,7 +37,7 @@ func (o *Orchestrator) processAmazonReturns(
 	ctx context.Context,
 	returns []amazonprovider.ReturnRecord,
 	transactions []*monarch.Transaction,
-	usedTxnIDs map[string]bool,
+	claims *TransactionClaims,
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
 	opts Options,
@@ -81,13 +81,15 @@ func (o *Orchestrator) processAmazonReturns(
 			return
 		}
 		if len(group.records) > 1 {
-			o.processAmazonRefundGroup(ctx, group.key, group.records, transactions, usedTxnIDs, catCategories, monarchCategories, opts, result)
+			o.processAmazonRefundGroup(ctx, group.key, group.records, transactions, claims, catCategories, monarchCategories, opts, result)
 			continue
 		}
 		record := group.records[0]
 		refund := amazonprovider.NewRefundOrder(record)
 		refundCtx := withAuditContext(ctx, refund.GetID(), opts.DryRun)
-		processed, err := o.amazonHandler.ProcessRefund(refundCtx, refund, transactions, usedTxnIDs, catCategories, monarchCategories, opts.DryRun)
+		used := claims.usedFor(refund.GetID())
+		processed, err := o.amazonHandler.ProcessRefund(refundCtx, refund, transactions, used, catCategories, monarchCategories, opts.DryRun)
+		o.warnLeftBehind(claims.settle(used, err == nil && processed.Processed, false, refund.GetID()), refund.GetID())
 		if err != nil {
 			result.ErrorCount++
 			wrapped := fmt.Errorf("amazon refund %s (order %s, $%.2f): %w", record.RMAID, record.OrderID, record.RefundAmount, err)
@@ -147,18 +149,24 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	groupKey string,
 	records []amazonprovider.ReturnRecord,
 	transactions []*monarch.Transaction,
-	usedTxnIDs map[string]bool,
+	claims *TransactionClaims,
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
 	opts Options,
 	result *Result,
 ) {
 	refunds := make([]*amazonprovider.RefundOrder, 0, len(records))
+	memberIDs := make([]string, 0, len(records))
 	for _, record := range records {
-		refunds = append(refunds, amazonprovider.NewRefundOrder(record))
+		refund := amazonprovider.NewRefundOrder(record)
+		refunds = append(refunds, refund)
+		memberIDs = append(memberIDs, refund.GetID())
 	}
 	groupCtx := withAuditContext(ctx, "amazon-refund-group:"+groupKey, opts.DryRun)
-	processed, skipReason, err := o.amazonHandler.ProcessRefundGroup(groupCtx, refunds, transactions, usedTxnIDs, catCategories, monarchCategories, opts.DryRun)
+	used := claims.usedFor(memberIDs...)
+	processed, skipReason, err := o.amazonHandler.ProcessRefundGroup(groupCtx, refunds, transactions, used, catCategories, monarchCategories, opts.DryRun)
+	// The members share the credits: nothing tells which one belongs to which.
+	o.warnLeftBehind(claims.settle(used, err == nil && skipReason == "", false, memberIDs...), memberIDs...)
 	if err != nil {
 		result.ErrorCount++
 		wrapped := fmt.Errorf("amazon refund group %s: %w", groupKey, err)
@@ -213,10 +221,6 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	catNames := categoryNameLookup(monarchCategories)
 	var groupMetaJSON string
 	if !opts.DryRun {
-		memberIDs := make([]string, len(refunds))
-		for i, r := range refunds {
-			memberIDs[i] = r.GetID()
-		}
 		if rawMeta, err := json.Marshal(map[string]any{
 			"refund_group_id":  "amazon-refund-group:" + groupKey,
 			"member_order_ids": memberIDs,

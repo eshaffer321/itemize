@@ -1,0 +1,155 @@
+package storage
+
+import (
+	"database/sql"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/pressly/goose/v3"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// claimedBy returns "transaction" or "transaction/role" for each claim of an order.
+func claimedBy(t *testing.T, repo Repository, orderID string) []string {
+	t.Helper()
+	claims, err := repo.TransactionClaims()
+	require.NoError(t, err)
+	var got []string
+	for _, c := range claims {
+		if c.OrderID != orderID {
+			continue
+		}
+		id := c.TransactionID
+		if c.Role != "" {
+			id += "/" + c.Role
+		}
+		got = append(got, id)
+	}
+	return got
+}
+
+func TestTransactionClaims(t *testing.T) {
+	sqlite, err := NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+	require.NoError(t, err)
+	defer func() { _ = sqlite.Close() }()
+
+	for name, repo := range map[string]Repository{"sqlite": sqlite, "mock": NewMockRepository()} {
+		t.Run(name, func(t *testing.T) {
+			realRun, err := repo.StartSyncRun("Amazon", 30, false)
+			require.NoError(t, err)
+			dryRun, err := repo.StartSyncRun("Amazon", 30, true)
+			require.NoError(t, err)
+			save := func(orderID, status, txnID string) {
+				require.NoError(t, repo.SaveRecord(&ProcessingRecord{
+					OrderID: orderID, Provider: "Amazon", Status: status, DryRun: status == "dry-run",
+					TransactionID: txnID, OrderDate: time.Now(), ProcessedAt: time.Now(),
+				}))
+			}
+			row := func(runID int64, orderID, txnID, role string) OrderTransaction {
+				return OrderTransaction{RunID: runID, OrderID: orderID, TransactionID: txnID, Role: role}
+			}
+			add := func(txn OrderTransaction) { require.NoError(t, repo.SaveOrderTransaction(&txn)) }
+
+			save("multi", "success", "m1")
+			add(row(realRun, "multi", "m1", "matched"))
+			add(row(realRun, "multi", "m2", "refund"))
+			add(row(0, "multi", "m3", "refund")) // run tracking failed
+			add(row(dryRun, "multi", "preview", "matched"))
+			save("pending", "provisional", "p1")
+			save("failed", "failed", "f1")
+			add(row(realRun, "failed", "f2", "matched"))
+			save("preview", "dry-run", "d1")
+			assert.Equal(t, []string{"m1", "m2/refund", "m3/refund"}, claimedBy(t, repo, "multi"))
+			assert.Equal(t, []string{"p1"}, claimedBy(t, repo, "pending"))
+			assert.Empty(t, claimedBy(t, repo, "failed"))
+			assert.Empty(t, claimedBy(t, repo, "preview"))
+
+			// A pending transaction posts under a new ID.
+			save("multi", "success", "m1-posted")
+			posted := row(realRun, "multi", "m1-posted", "posted_replacement")
+			require.NoError(t, repo.RetargetOrderTransaction("m1", &posted))
+			assert.Equal(t, []string{"m1-posted", "m2/refund", "m3/refund"}, claimedBy(t, repo, "multi"))
+
+			// Matched again: without refunds the earlier credits stay, with refunds they go.
+			save("multi", "success", "n1")
+			require.NoError(t, repo.ReplaceOrderTransactions("multi", []OrderTransaction{row(realRun, "multi", "n1", "matched")}))
+			assert.Equal(t, []string{"n1", "m2/refund", "m3/refund"}, claimedBy(t, repo, "multi"))
+			require.NoError(t, repo.ReplaceOrderTransactions("multi", []OrderTransaction{
+				row(realRun, "multi", "n1", "matched"), row(realRun, "multi", "n2", "refund"),
+			}))
+			assert.Equal(t, []string{"n1", "n2/refund"}, claimedBy(t, repo, "multi"))
+
+			// Undone and synced again: only the new match counts. History stays.
+			require.NoError(t, repo.MarkOrderReverted("multi", "undo"))
+			save("multi", "success", "z1")
+			assert.Equal(t, []string{"z1"}, claimedBy(t, repo, "multi"))
+			rows, err := repo.GetOrderTransactions("multi")
+			require.NoError(t, err)
+			assert.Len(t, rows, 8)
+			for _, r := range rows {
+				assert.NotEmpty(t, r.SupersededAt, r.TransactionID)
+			}
+		})
+	}
+}
+
+// Earlier versions never marked rows as out of date, so the migration has to.
+func TestMigration_MarksOutOfDateOrderTransactions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "itemize.db")
+	store, err := NewStorage(path)
+	require.NoError(t, err)
+	require.NoError(t, goose.DownTo(store.db, "migrations", 15))
+	exec := func(query string, args ...any) {
+		_, err := store.db.Exec(query, args...)
+		require.NoError(t, err, query)
+	}
+	for id := 1; id <= 9; id++ {
+		exec(`INSERT INTO sync_runs (id, provider, dry_run) VALUES (?, 'Walmart', ?)`, id, id == 9)
+	}
+	record := func(orderID, status, txnID string) {
+		exec(`INSERT INTO processing_records (order_id, provider, status, transaction_id, dry_run) VALUES (?, 'Walmart', ?, ?, 0)`,
+			orderID, status, sql.NullString{String: txnID, Valid: txnID != ""})
+	}
+	row := func(runID int, orderID, txnID, role string) {
+		exec(`INSERT INTO order_transactions (run_id, order_id, transaction_id, role, observed_at) VALUES (?, ?, ?, ?, ?)`,
+			runID, orderID, txnID, role, time.Date(2026, 1, runID, 0, 0, 0, 0, time.UTC).Format("2006-01-02 15:04:05"))
+	}
+
+	record("undone", "reverted", "u1")
+	row(1, "undone", "u1", "matched")
+
+	record("resynced", "success", "r2") // undone between runs 1 and 3
+	row(1, "resynced", "r1", "matched")
+	row(1, "resynced", "r1-credit", "refund")
+	exec(`INSERT INTO processing_attempts (order_id, status, created_at) VALUES ('resynced', 'reverted', '2026-01-02 00:00:00')`)
+	row(3, "resynced", "r2", "matched")
+
+	record("forced", "success", "f2")
+	row(1, "forced", "f1", "matched")
+	row(1, "forced", "f-credit", "refund")
+	row(2, "forced", "f2", "matched")
+	row(9, "forced", "f-preview", "matched")
+
+	record("posted", "success", "p-posted")
+	row(1, "posted", "p-pending", "matched")
+	row(1, "posted", "p-credit", "refund")
+	row(2, "posted", "p-posted", "posted_replacement")
+
+	record("split", "success", "s1-posted")
+	row(1, "split", "s1", "reconciled")
+	row(1, "split", "s2", "reconciled")
+	row(2, "split", "s1-posted", "posted_replacement")
+	row(3, "split", "s1-posted", "posted_replacement")
+	require.NoError(t, store.Close())
+
+	store, err = NewStorage(path)
+	require.NoError(t, err)
+	defer func() { _ = store.Close() }()
+	assert.Empty(t, claimedBy(t, store, "undone"))
+	assert.Equal(t, []string{"r2"}, claimedBy(t, store, "resynced"))
+	assert.Equal(t, []string{"f2", "f-credit/refund"}, claimedBy(t, store, "forced"))
+	assert.Equal(t, []string{"p-posted", "p-credit/refund"}, claimedBy(t, store, "posted"))
+	assert.Equal(t, []string{"s1-posted", "s2/reconciled"}, claimedBy(t, store, "split"))
+}

@@ -367,7 +367,7 @@ func TestOrchestratorReview_AmazonReturns_SkipEditAndQuit(t *testing.T) {
 	llm.response = `{"categorizations":[{"item_name":"x","category_id":"groc","category_name":"Groceries","confidence":0.40}]}`
 
 	var res Result
-	orch.processAmazonReturns(context.Background(), returns, txns, map[string]bool{}, reviewTestCatList, reviewTestMonarchCats, opts, issued3, &res)
+	orch.processAmazonReturns(context.Background(), returns, txns, NewTransactionClaims(), reviewTestCatList, reviewTestMonarchCats, opts, issued3, &res)
 
 	assert.Equal(t, 1, res.RefundProcessedCount)
 	assert.Equal(t, 2, res.RefundSkippedCount)
@@ -415,7 +415,7 @@ func TestOrchestratorReview_AmazonRefundGroup_EditUnifiesCategoriesAndSkipRollsB
 		}
 		orch.configureReview(opts)
 		var res Result
-		orch.processAmazonReturns(context.Background(), returns, txns, map[string]bool{}, reviewTestCatList, reviewTestMonarchCats, opts, issued, &res)
+		orch.processAmazonReturns(context.Background(), returns, txns, NewTransactionClaims(), reviewTestCatList, reviewTestMonarchCats, opts, issued, &res)
 
 		assert.Zero(t, res.RefundProcessedCount)
 		assert.Equal(t, 2, res.RefundSkippedCount)
@@ -462,7 +462,7 @@ func TestOrchestratorReview_AmazonRefundGroup_EditUnifiesCategoriesAndSkipRollsB
 		}
 		orch.configureReview(opts)
 		var res Result
-		orch.processAmazonReturns(context.Background(), returns, txns, map[string]bool{}, reviewTestCatList, reviewTestMonarchCats, opts, issued, &res)
+		orch.processAmazonReturns(context.Background(), returns, txns, NewTransactionClaims(), reviewTestCatList, reviewTestMonarchCats, opts, issued, &res)
 
 		assert.Equal(t, 2, res.RefundProcessedCount)
 		require.NotNil(t, hm.updatedParam)

@@ -116,6 +116,7 @@ in `config.go`, register in `internal/cli/providers.go`, add a handler in
 
 - **"No matching transaction found"** — orders ≤5 days old queue as `pending` in `unmatched_orders` while bank feeds lag; orders >5 days old surface as stale warnings in sync summaries and `itemize doctor` (inspect/dismiss via `./itemize unmatched`). Use `-verbose` to see match scoring.
 - **"Order already processed"** — expected; dedup working. `-force` to reprocess.
+- **One transaction, one order** — `TransactionClaims` (`internal/application/sync/claims.go`) resolves what synced orders own before matching new ones. Handlers must skip IDs in `usedTxnIDs` and add the ones they match. See `docs/deduplication-safety.md`.
 - **Provider auth** — Walmart cookies in `~/.walmart-api/cookies.json`; Costco creds saved by costco-go; Target logins in `~/.itemize/target/session-<account>.json` (renewed before each run; the refresh token rotates, so a saved login must not stay in use in a browser).
 - **DB reset** — back up and delete `monarch_sync.db`; migrations (goose) re-run on startup.
 

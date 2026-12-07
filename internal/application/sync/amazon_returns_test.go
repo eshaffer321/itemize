@@ -68,7 +68,7 @@ func TestProcessAmazonReturnsIncludesCalendarDayAtLookbackBoundary(t *testing.T)
 	}
 	result := &Result{}
 
-	orchestrator.processAmazonReturns(context.Background(), records, transactions, map[string]bool{}, []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{DryRun: true, LookbackDays: 14}, now, result)
+	orchestrator.processAmazonReturns(context.Background(), records, transactions, NewTransactionClaims(), []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{DryRun: true, LookbackDays: 14}, now, result)
 
 	assert.Equal(t, 1, result.RefundProcessedCount)
 	assert.Equal(t, 0, result.RefundSkippedCount)
@@ -103,7 +103,7 @@ func TestProcessAmazonReturnsMatchesCardPortionOfSplitTenderRefund(t *testing.T)
 	}
 	result := &Result{}
 
-	orchestrator.processAmazonReturns(context.Background(), records, transactions, map[string]bool{}, []categorizer.Category{{ID: "home", Name: "Home Spending"}}, nil, Options{LookbackDays: 14}, now, result)
+	orchestrator.processAmazonReturns(context.Background(), records, transactions, NewTransactionClaims(), []categorizer.Category{{ID: "home", Name: "Home Spending"}}, nil, Options{LookbackDays: 14}, now, result)
 
 	assert.Equal(t, 2, result.RefundProcessedCount)
 	assert.Equal(t, 0, result.RefundSkippedCount)
@@ -139,7 +139,7 @@ func TestProcessAmazonReturnsGroupsIndistinguishableCredits(t *testing.T) {
 	}
 	result := &Result{}
 
-	orchestrator.processAmazonReturns(context.Background(), records, transactions, map[string]bool{}, []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{LookbackDays: 14}, now, result)
+	orchestrator.processAmazonReturns(context.Background(), records, transactions, NewTransactionClaims(), []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{LookbackDays: 14}, now, result)
 
 	assert.Equal(t, 2, result.RefundProcessedCount)
 	assert.Equal(t, 0, result.RefundSkippedCount)
@@ -164,7 +164,7 @@ func TestProcessAmazonReturnsLeavesUnmatchedRefundUntouched(t *testing.T) {
 	orchestrator := &Orchestrator{amazonHandler: handler, logger: slog.Default()}
 	result := &Result{}
 
-	orchestrator.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{record}, nil, map[string]bool{}, nil, nil, Options{DryRun: true, LookbackDays: 14}, now, result)
+	orchestrator.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{record}, nil, NewTransactionClaims(), nil, nil, Options{DryRun: true, LookbackDays: 14}, now, result)
 
 	assert.Equal(t, 1, result.RefundSkippedCount)
 	assert.Zero(t, result.ErrorCount)
@@ -186,14 +186,14 @@ func TestProcessAmazonReturnsReportsCategorizationAndGroupCardinalityFailures(t 
 	orchestrator := &Orchestrator{amazonHandler: handler, logger: slog.Default()}
 
 	singleResult := &Result{}
-	orchestrator.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{makeRecord("DsingleRRMA", "B0SINGLE")}, []*monarch.Transaction{transaction}, map[string]bool{}, nil, nil, Options{DryRun: true, LookbackDays: 14}, now, singleResult)
+	orchestrator.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{makeRecord("DsingleRRMA", "B0SINGLE")}, []*monarch.Transaction{transaction}, NewTransactionClaims(), nil, nil, Options{DryRun: true, LookbackDays: 14}, now, singleResult)
 	assert.Equal(t, 1, singleResult.ErrorCount)
 	require.Len(t, singleResult.Errors, 1)
 	assert.Contains(t, singleResult.Errors[0].Error(), "categorizer unavailable")
 
 	groupResult := &Result{}
 	records := []amazonprovider.ReturnRecord{makeRecord("DoneRRMA", "B0ONE"), makeRecord("DtwoRRMA", "B0TWO")}
-	orchestrator.processAmazonReturns(context.Background(), records, []*monarch.Transaction{transaction}, map[string]bool{}, nil, nil, Options{DryRun: true, LookbackDays: 14}, now, groupResult)
+	orchestrator.processAmazonReturns(context.Background(), records, []*monarch.Transaction{transaction}, NewTransactionClaims(), nil, nil, Options{DryRun: true, LookbackDays: 14}, now, groupResult)
 	assert.Equal(t, 2, groupResult.RefundSkippedCount)
 	assert.Zero(t, groupResult.ErrorCount)
 }
@@ -205,8 +205,8 @@ func TestProcessAmazonReturnsHonorsFiltersAndNilGuards(t *testing.T) {
 	orchestrator := &Orchestrator{logger: slog.Default()}
 	result := &Result{}
 
-	orchestrator.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{record}, nil, map[string]bool{}, nil, nil, Options{OrderID: "different", LookbackDays: 14}, now, result)
-	orchestrator.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{record}, nil, map[string]bool{}, nil, nil, Options{OrderID: "order", LookbackDays: 14}, now, result)
+	orchestrator.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{record}, nil, NewTransactionClaims(), nil, nil, Options{OrderID: "different", LookbackDays: 14}, now, result)
+	orchestrator.processAmazonReturns(context.Background(), []amazonprovider.ReturnRecord{record}, nil, NewTransactionClaims(), nil, nil, Options{OrderID: "order", LookbackDays: 14}, now, result)
 	orchestrator.processAmazonReturns(context.Background(), nil, nil, nil, nil, nil, Options{}, now, nil)
 
 	assert.Zero(t, result.RefundProcessedCount)
@@ -245,7 +245,7 @@ func TestProcessAmazonReturnsGroupPreservesCacheSourceNeedsReviewAndThreshold(t 
 	}
 	result := &Result{ReviewThreshold: 0.46}
 
-	orchestrator.processAmazonReturns(context.Background(), records, transactions, map[string]bool{}, []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{DryRun: true, LookbackDays: 14}, now, result)
+	orchestrator.processAmazonReturns(context.Background(), records, transactions, NewTransactionClaims(), []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{DryRun: true, LookbackDays: 14}, now, result)
 
 	assert.Equal(t, 2, result.RefundProcessedCount)
 	assert.Equal(t, 2, result.Sources.Cache)

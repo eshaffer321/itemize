@@ -127,7 +127,7 @@ Examples:
 type MultiSyncDeps struct {
 	Discover  func(cfg *config.Config) (targets.Discovery, error)
 	Preflight func(ctx context.Context) (sync.PreflightSummary, error)
-	RunTarget func(ctx context.Context, target targets.Target, sharedUsedTxIDs map[string]bool) (*sync.Result, error)
+	RunTarget func(ctx context.Context, target targets.Target, claims *sync.TransactionClaims) (*sync.Result, error)
 }
 
 // RunMultiSyncCommand resolves targets, runs upfront Monarch preflight, executes
@@ -156,7 +156,7 @@ func RunMultiSyncCommand(
 				EligibleCategories: len(eligible),
 			}, nil
 		},
-		RunTarget: func(tctx context.Context, target targets.Target, sharedUsedTxIDs map[string]bool) (*sync.Result, error) {
+		RunTarget: func(tctx context.Context, target targets.Target, claims *sync.TransactionClaims) (*sync.Result, error) {
 			provider, err := createProviderForTarget(tctx, cfg, rootLogger, target)
 			if err != nil {
 				return nil, err
@@ -180,14 +180,14 @@ func RunMultiSyncCommand(
 			}
 
 			opts := sync.Options{
-				DryRun:                   flags.DryRun,
-				LookbackDays:             target.LookbackDays,
-				MaxOrders:                target.MaxOrders,
-				Force:                    flags.Force,
-				Verbose:                  flags.Verbose,
-				Owner:                    configuredOwner,
-				Account:                  target.DisplayAccount(),
-				SharedUsedTransactionIDs: sharedUsedTxIDs,
+				DryRun:       flags.DryRun,
+				LookbackDays: target.LookbackDays,
+				MaxOrders:    target.MaxOrders,
+				Force:        flags.Force,
+				Verbose:      flags.Verbose,
+				Owner:        configuredOwner,
+				Account:      target.DisplayAccount(),
+				Claims:       claims,
 			}
 			if !flags.JSON {
 				opts.FetchCallback = func(summary sync.FetchSummary) {
@@ -252,17 +252,15 @@ func RunMultiSyncWithDeps(
 		FprintMultiSyncHeader(out, flags.DryRun, runnable)
 	}
 
-	// Share used Monarch transaction IDs across multiple accounts of the same
-	// provider so two accounts cannot match the same Monarch transaction in one run
-	// (including during -dry-run before SQLite records are committed).
-	usedByProvider := make(map[string]map[string]bool)
+	// Accounts of one provider share their claims on Monarch transactions, so two
+	// of them cannot match the same one in one run (including during -dry-run,
+	// which commits no SQLite records).
+	claimsByProvider := make(map[string]*sync.TransactionClaims)
 	runTargetFn := func(tctx context.Context, target targets.Target) (*sync.Result, error) {
-		shared := usedByProvider[target.Provider]
-		if shared == nil {
-			shared = make(map[string]bool)
-			usedByProvider[target.Provider] = shared
+		if claimsByProvider[target.Provider] == nil {
+			claimsByProvider[target.Provider] = sync.NewTransactionClaims()
 		}
-		return deps.RunTarget(tctx, target, shared)
+		return deps.RunTarget(tctx, target, claimsByProvider[target.Provider])
 	}
 
 	var cookieFile string

@@ -83,6 +83,7 @@ type Store interface {
 	GetRecord(orderID string) (*storage.ProcessingRecord, error)
 	GetLatestProcessedRecord(provider string) (*storage.ProcessingRecord, error)
 	GetOrderTransactions(orderID string) ([]storage.OrderTransaction, error)
+	TransactionClaims() ([]storage.TransactionClaim, error)
 	GetTransactionSnapshots(orderID string) ([]storage.TransactionSnapshot, error)
 	MarkSnapshotsReverted(orderID string) error
 	MarkOrderReverted(orderID, note string) error
@@ -104,6 +105,7 @@ const (
 	ActionLegacyNoSnapshot     ActionKind = "legacy_no_snapshot"
 	ActionMissingInMonarch     ActionKind = "missing_in_monarch"
 	ActionCannotRestoreDeleted ActionKind = "cannot_restore_deleted"
+	ActionOwnedByOtherOrder    ActionKind = "owned_by_other_order"
 )
 
 // FieldChange describes a single field mutation planned in Monarch.
@@ -279,8 +281,13 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 		plan.Warnings = append(plan.Warnings, groupWarning)
 	}
 
+	others, err := s.otherOwners(append([]string{record.OrderID}, relatedOrderIDs...))
+	if err != nil {
+		return nil, err
+	}
+
 	if len(snapshots) > 0 {
-		if err := s.planFromSnapshots(ctx, snapshots, plan); err != nil {
+		if err := s.planFromSnapshots(ctx, snapshots, others, plan); err != nil {
 			return nil, err
 		}
 		return plan, nil
@@ -290,13 +297,65 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load order transactions for %q: %w", record.OrderID, err)
 	}
-	if err := s.planLegacy(ctx, record, orderTxns, plan); err != nil {
+	if err := s.planLegacy(ctx, record, orderTxns, others, plan); err != nil {
 		return nil, err
 	}
 	return plan, nil
 }
 
-func (s *Service) planFromSnapshots(ctx context.Context, snapshots []storage.TransactionSnapshot, plan *Plan) error {
+// otherOwners maps each Monarch transaction to the synced orders that own it,
+// leaving out the orders being undone.
+func (s *Service) otherOwners(undoing []string) (map[string][]string, error) {
+	claims, err := s.Store.TransactionClaims()
+	if err != nil {
+		return nil, fmt.Errorf("load transactions claimed by other orders: %w", err)
+	}
+	skip := make(map[string]bool, len(undoing))
+	for _, id := range undoing {
+		skip[id] = true
+	}
+	owners := make(map[string][]string)
+	for _, claim := range claims {
+		if !skip[claim.OrderID] {
+			owners[claim.TransactionID] = append(owners[claim.TransactionID], claim.OrderID)
+		}
+	}
+	return owners, nil
+}
+
+// ownersOf returns the owners of a live transaction. Another order's claim can
+// still be stored under the pending ID that Monarch redirected from.
+func ownersOf(others map[string][]string, liveID, recordedID string) []string {
+	if owners := others[liveID]; len(owners) > 0 {
+		return owners
+	}
+	return others[recordedID]
+}
+
+// ownedByOtherAction leaves a transaction alone that another order owns. This
+// happens when the order's pending transaction posted as one that another order
+// matched, or when -force moved the order to a different transaction.
+func ownedByOtherAction(role, recordedID string, liveTx *monarch.Transaction, owners []string) TransactionAction {
+	action := TransactionAction{
+		Kind:                ActionOwnedByOtherOrder,
+		Role:                role,
+		TransactionID:       recordedID,
+		TargetTransactionID: liveTx.ID,
+		Amount:              liveTx.Amount,
+		Warnings: []string{
+			fmt.Sprintf("Transaction %s belongs to order %s and will be left unchanged.", liveTx.ID, strings.Join(owners, ", ")),
+		},
+	}
+	if liveTx.Merchant != nil {
+		action.MerchantName = liveTx.Merchant.Name
+	}
+	if !liveTx.Date.IsZero() {
+		action.Date = liveTx.Date.Format("2006-01-02")
+	}
+	return action
+}
+
+func (s *Service) planFromSnapshots(ctx context.Context, snapshots []storage.TransactionSnapshot, others map[string][]string, plan *Plan) error {
 	var restorable []storage.TransactionSnapshot
 	var deleted []storage.TransactionSnapshot
 	for _, snap := range snapshots {
@@ -328,7 +387,7 @@ func (s *Service) planFromSnapshots(ctx context.Context, snapshots []storage.Tra
 
 	seenLiveIDs := make(map[string]bool, len(ordered))
 	for _, snap := range ordered {
-		action, err := s.buildSnapshotAction(ctx, snap, len(deleted), deletedTagIDs)
+		action, err := s.buildSnapshotAction(ctx, snap, others, len(deleted), deletedTagIDs)
 		if err != nil {
 			return err
 		}
@@ -366,6 +425,7 @@ func (s *Service) planFromSnapshots(ctx context.Context, snapshots []storage.Tra
 func (s *Service) buildSnapshotAction(
 	ctx context.Context,
 	snap storage.TransactionSnapshot,
+	others map[string][]string,
 	deletedCount int,
 	deletedTagIDs []string,
 ) (TransactionAction, error) {
@@ -398,6 +458,9 @@ func (s *Service) buildSnapshotAction(
 	}
 
 	liveTx := details.Transaction
+	if owners := ownersOf(others, liveTx.ID, snap.TransactionID); len(owners) > 0 {
+		return ownedByOtherAction(snap.Role, snap.TransactionID, liveTx, owners), nil
+	}
 	liveSplits, err := s.Monarch.GetSplits(ctx, liveTx.ID)
 	if err != nil {
 		return TransactionAction{}, clients.WrapMonarchError(fmt.Sprintf("fetch splits for Monarch transaction %s", liveTx.ID), err)
@@ -481,6 +544,7 @@ func (s *Service) planLegacy(
 	ctx context.Context,
 	record *storage.ProcessingRecord,
 	orderTxns []storage.OrderTransaction,
+	others map[string][]string,
 	plan *Plan,
 ) error {
 	plan.Warnings = append(plan.Warnings, fmt.Sprintf(
@@ -547,6 +611,10 @@ func (s *Service) planLegacy(
 			continue
 		}
 		seenLive[liveTx.ID] = true
+		if owners := ownersOf(others, liveTx.ID, txnID); len(owners) > 0 {
+			plan.Actions = append(plan.Actions, ownedByOtherAction("matched", txnID, liveTx, owners))
+			continue
+		}
 
 		liveSplits, err := s.Monarch.GetSplits(ctx, liveTx.ID)
 		if err != nil {
@@ -795,7 +863,9 @@ func collectLegacyTransactionIDs(record *storage.ProcessingRecord, orderTxns []s
 	}
 	add(record.TransactionID)
 	for _, ot := range orderTxns {
-		add(ot.TransactionID)
+		if ot.SupersededAt == "" {
+			add(ot.TransactionID)
+		}
 	}
 	return ids
 }

@@ -12,6 +12,41 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-07: An order could take a Monarch transaction that another order owned
+
+**Description:**
+With two orders of the same amount within 5 days, one order's category and notes could overwrite the other's transaction, for every provider:
+- A new order whose transaction had not posted took the transaction of a synced order, or the posted transaction that replaced its pending one under a new ID.
+- After `itemize undo` or a `-force` re-match, the transaction an order had given up stayed reserved and blocked its rightful order.
+- When a pending transaction disappeared without a redirect, its order could take the posted transaction of another order, or one with the opposite sign. The other order was then stuck.
+- `itemize undo` changed a transaction that had come to belong to another order.
+- `itemize sync -force` could not re-match orders from a retailer's second or later account.
+
+**Test Case:**
+- `TestClaims_*` and `TestFindPostedReplacement_ComparesSignedAmounts` (`internal/application/sync/claims_test.go`)
+- `TestPrepareClaims_ReservesEveryOtherOrdersCharges` (`internal/application/sync/order_filter_test.go`)
+- `TestTransactionClaims` and `TestMigration_MarksOutOfDateOrderTransactions` (`internal/infrastructure/storage/claims_test.go`)
+
+**Root Cause:**
+- `reserveClaimedTransactions` released the transactions of every fetched order, and orders were matched one by one in the provider's order, usually newest first. An older order reserved its transaction too late.
+- Claims were a plain set of transaction IDs. Releasing one order's claim also released any other order's claim on the same ID.
+- `order_transactions` rows were only ever added, so out-of-date ones still counted.
+
+**Fix Applied:**
+- `order_transactions` has a `superseded_at` column, set on undo, on a re-match, and when a pending transaction posts under a new ID. Migration 16 also sets it on existing rows that are out of date.
+- `TransactionClaims` (`internal/application/sync/claims.go`) tracks owners by order. Before any order is matched, it finds the current transaction of every fetched synced order and of the retailer's other recent orders that may have had a pending one, across accounts. Lookups by ID come first; transactions that are gone then look for a replacement near their own date among those nobody owns. A replacement that is as close or closer to the date of an unsynced order is left alone, even with `-force`, unless the unsynced orders can match without it. `docs/deduplication-safety.md` lists the limits.
+- If Monarch cannot be read, or no single replacement can be chosen yet, the possible replacements are kept from other orders. The sync names the order that keeps them, even if it was not fetched.
+- `-force` releases only the transactions of the order being matched. It does not restore the one it leaves behind; the sync logs a warning, and `itemize undo` restores both.
+- `itemize undo` leaves transactions that another order owns unchanged (`owned_by_other_order`).
+- `itemize undo` also removes the order's resolved entry in `unmatched_orders`, so the order can be listed and dismissed as unmatched again.
+
+**Behavior Change:**
+- Orders that cannot be resolved are listed as skipped with the `itemize undo` command that fixes them. This includes orders for which an earlier version recorded the same transaction twice.
+- When several posted transactions could replace a pending one, the one closest to the pending transaction's date is used (the order date if that is unknown). Before, the order stayed pending. A tie is still left alone, and so is a transaction that fits a new order as well or better.
+- `-force` no longer swaps two orders that hold each other's transactions. Undo both, then sync again.
+
+---
+
 ### 2026-12-06: Stale-job cleanup released a provider lock its worker still held
 
 **Description:**

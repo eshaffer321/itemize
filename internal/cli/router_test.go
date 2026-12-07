@@ -1664,7 +1664,7 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 					Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 						return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil
 					},
-					RunTarget: func(_ context.Context, _ targets.Target, _ map[string]bool) (*sync.Result, error) {
+					RunTarget: func(_ context.Context, _ targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
 						cancel()
 						return &sync.Result{ProcessedCount: 1}, nil
 					},

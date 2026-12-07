@@ -124,6 +124,10 @@ func (o *Orchestrator) queryAllMonarchTransactions(ctx context.Context, start, e
 	return all, nil
 }
 
+// monarchBufferDays extends the transaction window before the order window, for
+// date matching.
+const monarchBufferDays = 7
+
 // fetchMonarchTransactions fetches and filters transactions from Monarch
 func (o *Orchestrator) fetchMonarchTransactions(ctx context.Context, opts Options) ([]*monarch.Transaction, error) {
 	o.logger.Debug("Fetching Monarch transactions")
@@ -132,12 +136,12 @@ func (o *Orchestrator) fetchMonarchTransactions(ctx context.Context, opts Option
 	startDate := endDate.AddDate(0, 0, -opts.LookbackDays)
 
 	request := map[string]any{
-		"start_date": startDate.AddDate(0, 0, -7).Format("2006-01-02"),
+		"start_date": startDate.AddDate(0, 0, -monarchBufferDays).Format("2006-01-02"),
 		"end_date":   endDate.Format("2006-01-02"),
 		"page_size":  monarchPageSize,
 	}
 	started := time.Now()
-	allTransactions, err := o.queryAllMonarchTransactions(ctx, startDate.AddDate(0, 0, -7), endDate) // Add buffer for date matching
+	allTransactions, err := o.queryAllMonarchTransactions(ctx, startDate.AddDate(0, 0, -monarchBufferDays), endDate)
 	if err != nil {
 		o.logProviderFetch("monarch_transactions", request, nil, err, time.Since(started), 0, 0)
 		return nil, clients.WrapMonarchError("fetch Monarch transactions", err)
