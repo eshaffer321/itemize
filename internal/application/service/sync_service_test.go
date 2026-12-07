@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -215,22 +216,9 @@ func TestSyncService_IsJobStale_RunningJob_NotStale(t *testing.T) {
 }
 
 func TestSyncService_MarkStaleJobsAsFailed_MarksStaleJobs(t *testing.T) {
-	svc := NewSyncService(nil, nil, nil, testLogger(), nil)
-
-	// Add a stale job
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	svc.jobsMutex.Lock()
-	svc.jobs["stale-job"] = &SyncJob{
-		ID:         "stale-job",
-		Provider:   "walmart",
-		Status:     StatusRunning,
-		StartedAt:  time.Now().Add(-3 * time.Hour),
-		Progress:   SyncProgress{LastUpdate: time.Now().Add(-35 * time.Minute)},
-		cancelFunc: cancel,
-	}
-	svc.jobsMutex.Unlock()
+	svc, fetches := newBlockingSyncService()
+	jobID, worker := startBlockedSync(t, svc, fetches)
+	backdateJob(svc, jobID)
 
 	// Mark stale jobs
 	marked := svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour)
@@ -238,20 +226,189 @@ func TestSyncService_MarkStaleJobsAsFailed_MarksStaleJobs(t *testing.T) {
 	assert.Equal(t, 1, marked)
 
 	// Verify job was marked as failed
-	job, err := svc.GetSyncJob("stale-job")
-	assert.NoError(t, err)
-	assert.Equal(t, StatusFailed, job.Status)
-	assert.NotNil(t, job.CompletedAt)
-	assert.NotNil(t, job.Error)
-	assert.Contains(t, job.Error.Error(), "stale")
+	job, err := svc.GetSyncJob(jobID)
+	require.NoError(t, err)
+	assertStaleFailure(t, job)
 
-	// Verify context was cancelled
-	select {
-	case <-ctx.Done():
-		// Expected
-	default:
-		t.Error("context should have been cancelled")
+	// Verify the worker's context was cancelled
+	assert.ErrorIs(t, worker.ctx.Err(), context.Canceled)
+
+	// A second pass must not mark the same job again
+	assert.Equal(t, 0, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
+
+	worker.finish <- context.Canceled
+	waitForProviderUnlock(t, svc)
+}
+
+// A stale worker may still be writing to Monarch, so its provider stays locked
+// until that worker exits, and its exit must release only its own lock.
+func TestSyncService_MarkStaleJobsAsFailed_KeepsProviderLockedUntilWorkerExits(t *testing.T) {
+	svc, fetches := newBlockingSyncService()
+	staleID, staleWorker := startBlockedSync(t, svc, fetches)
+	backdateJob(svc, staleID)
+	require.Equal(t, 1, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
+
+	_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.Error(t, err, "replacement started while the stale worker was still running")
+	assert.Contains(t, err.Error(), "sync already running for provider: walmart")
+
+	// Once the stale worker exits, a replacement can start and holds the lock itself.
+	staleWorker.finish <- context.Canceled
+	waitForProviderUnlock(t, svc)
+	_, replacement := startBlockedSync(t, svc, fetches)
+	_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.Error(t, err, "replacement did not hold the provider lock")
+
+	replacement.finish <- nil
+	waitForProviderUnlock(t, svc)
+}
+
+// Unlocking twice is a fatal runtime error that kills the whole process, so on
+// regression this test aborts the test binary instead of failing an assertion.
+func TestSyncService_MarkStaleJobsAsFailed_WorkerExitDoesNotDoubleUnlock(t *testing.T) {
+	svc, fetches := newBlockingSyncService()
+	jobID, worker := startBlockedSync(t, svc, fetches)
+	backdateJob(svc, jobID)
+	require.Equal(t, 1, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
+
+	// Give the worker time to exit before touching the lock from the test, which
+	// could otherwise hide a second unlock.
+	worker.finish <- context.Canceled
+	time.Sleep(50 * time.Millisecond)
+	waitForProviderUnlock(t, svc)
+}
+
+// A worker that outlives CancelSync or the stale check must not change the
+// terminal state that was already reported.
+func TestSyncService_LateWorkerUpdatesDoNotOverwriteTerminalStatus(t *testing.T) {
+	terminate := map[string]func(*testing.T, *SyncService, string){
+		"stale": func(t *testing.T, svc *SyncService, jobID string) {
+			backdateJob(svc, jobID)
+			require.Equal(t, 1, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
+		},
+		"cancelled": func(t *testing.T, svc *SyncService, jobID string) {
+			require.NoError(t, svc.CancelSync(jobID))
+		},
 	}
+	for name, end := range terminate {
+		t.Run(name+"/worker completes successfully", func(t *testing.T) {
+			svc, fetches := newBlockingSyncService()
+			jobID, worker := startBlockedSync(t, svc, fetches)
+			end(t, svc, jobID)
+			want, err := svc.GetSyncJob(jobID)
+			require.NoError(t, err)
+
+			worker.finish <- nil
+			waitForProviderUnlock(t, svc)
+
+			got, err := svc.GetSyncJob(jobID)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+		})
+
+		updates := map[string]func(*SyncService, string){
+			"status": func(svc *SyncService, jobID string) {
+				svc.updateJobStatus(jobID, StatusRunning, SyncProgress{CurrentPhase: "fetching_orders"})
+			},
+			"progress": func(svc *SyncService, jobID string) {
+				svc.updateJobProgress(jobID, appsync.ProgressUpdate{Phase: "processing_orders", TotalOrders: 5})
+			},
+			"failure": func(svc *SyncService, jobID string) {
+				svc.failJob(jobID, errors.New("late failure"))
+			},
+		}
+		for updateName, update := range updates {
+			t.Run(name+"/late "+updateName, func(t *testing.T) {
+				svc, fetches := newBlockingSyncService()
+				jobID, worker := startBlockedSync(t, svc, fetches)
+				end(t, svc, jobID)
+				want, err := svc.GetSyncJob(jobID)
+				require.NoError(t, err)
+
+				update(svc, jobID)
+
+				got, err := svc.GetSyncJob(jobID)
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+
+				worker.finish <- context.Canceled
+				waitForProviderUnlock(t, svc)
+			})
+		}
+	}
+}
+
+// blockedFetch is a sync worker parked inside FetchOrders. It ignores context
+// cancellation, like a hung worker, until the test sends its result on finish.
+type blockedFetch struct {
+	ctx    context.Context
+	finish chan error
+}
+
+type blockingProvider struct {
+	providers.OrderProvider
+	fetches chan blockedFetch
+}
+
+func (p *blockingProvider) Name() string        { return "walmart" }
+func (p *blockingProvider) DisplayName() string { return "Walmart" }
+
+func (p *blockingProvider) FetchOrders(ctx context.Context, _ providers.FetchOptions) ([]providers.Order, error) {
+	fetch := blockedFetch{ctx: ctx, finish: make(chan error, 1)}
+	p.fetches <- fetch
+	return nil, <-fetch.finish
+}
+
+func newBlockingSyncService() (*SyncService, chan blockedFetch) {
+	fetches := make(chan blockedFetch, 2)
+	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &blockingProvider{fetches: fetches}, nil
+		},
+	})
+	return svc, fetches
+}
+
+// startBlockedSync starts a sync and waits until its worker is inside FetchOrders.
+func startBlockedSync(t *testing.T, svc *SyncService, fetches <-chan blockedFetch) (string, blockedFetch) {
+	t.Helper()
+	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, err)
+	select {
+	case fetch := <-fetches:
+		return jobID, fetch
+	case <-time.After(5 * time.Second):
+		t.Fatal("sync worker never reached FetchOrders")
+		return "", blockedFetch{}
+	}
+}
+
+func backdateJob(svc *SyncService, jobID string) {
+	svc.jobsMutex.Lock()
+	defer svc.jobsMutex.Unlock()
+	svc.jobs[jobID].StartedAt = time.Now().Add(-3 * time.Hour)
+	svc.jobs[jobID].Progress.LastUpdate = time.Now().Add(-35 * time.Minute)
+}
+
+func assertStaleFailure(t *testing.T, job *SyncJob) {
+	t.Helper()
+	assert.Equal(t, StatusFailed, job.Status)
+	assert.Equal(t, "failed", job.Progress.CurrentPhase)
+	assert.NotNil(t, job.CompletedAt)
+	require.Error(t, job.Error)
+	assert.Contains(t, job.Error.Error(), "stale")
+}
+
+// waitForProviderUnlock waits for the running worker to release the provider.
+func waitForProviderUnlock(t *testing.T, svc *SyncService) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if !svc.tryLockProvider("walmart") {
+			return false
+		}
+		svc.unlockProvider("walmart")
+		return true
+	}, 5*time.Second, 5*time.Millisecond)
 }
 
 func TestSyncService_MarkStaleJobsAsFailed_SkipsHealthyJobs(t *testing.T) {

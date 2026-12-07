@@ -12,6 +12,34 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-06: Stale-job cleanup released a provider lock its worker still held
+
+**Description:**
+`SyncService.MarkStaleJobsAsFailed` cancelled a stale job and released its provider lock at once, while the worker (`runSyncJob`) was still running and released the lock again on exit. With no replacement job, the second release was `fatal error: sync: unlock of unlocked mutex`, which kills `itemize serve`. With a replacement job, the provider could have two syncs racing on Monarch transactions, and the old worker's exit released the replacement's lock. Separately, a worker that finished after its job was marked stale or cancelled overwrote that status, for example from `failed` to `completed`. Every provider was affected.
+
+**Test Case:**
+- `TestSyncService_MarkStaleJobsAsFailed_KeepsProviderLockedUntilWorkerExits` (`internal/application/service/sync_service_test.go`)
+- `TestSyncService_MarkStaleJobsAsFailed_WorkerExitDoesNotDoubleUnlock` (`internal/application/service/sync_service_test.go`)
+- `TestSyncService_LateWorkerUpdatesDoNotOverwriteTerminalStatus` (`internal/application/service/sync_service_test.go`)
+
+**Root Cause:**
+- The stale check and the worker both released the same mutex, with no record of which job held it. The `TryLock` guard in `releaseProviderLockUnsafe` did not check ownership either.
+- Worker updates (`updateJobStatus`, `updateJobProgress`, `completeJob`, `failJob`) did not check whether the job had already ended.
+- The existing stale-job test built a job by hand with no worker, so the second release never ran.
+
+**Fix Applied:**
+- Removed `releaseProviderLockUnsafe`. Only `runSyncJob` releases the provider lock, when the worker exits.
+- Worker updates now leave completed, failed, and cancelled jobs unchanged.
+- `TestSyncService_MarkStaleJobsAsFailed_MarksStaleJobs` now runs against a real worker.
+
+**Behavior Change:**
+A stale worker that ignores cancellation and never returns keeps its provider locked until the server restarts. New syncs for that provider are rejected with "sync already running" instead of running alongside it.
+
+**Verification:**
+- Before the fix, the replacement sync was accepted, the worker's exit aborted the test binary with the fatal error, and late updates changed ended jobs. All three tests pass after it; `go vet ./...` and `go test -p 1 -race ./...` pass.
+
+---
+
 ### 2026-12-06: OpenRouter chat completions timed out at 30s on large receipts
 
 **Description:**

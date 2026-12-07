@@ -28,6 +28,12 @@ const (
 	StatusCancelled SyncStatus = "cancelled"
 )
 
+// isTerminal reports whether a job has ended. Updates from a worker that outlives
+// CancelSync or MarkStaleJobsAsFailed must not change a terminal job.
+func (s SyncStatus) isTerminal() bool {
+	return s == StatusCompleted || s == StatusFailed || s == StatusCancelled
+}
+
 // Job staleness thresholds
 const (
 	// DefaultJobStaleThreshold is how long a job can go without progress updates
@@ -261,7 +267,8 @@ func (s *SyncService) CancelSync(jobID string) error {
 	return nil
 }
 
-// runSyncJob executes the sync job in a background goroutine.
+// runSyncJob executes the sync job in a background goroutine. It owns the
+// provider lock taken by StartSync and is the only place that releases it.
 func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
 	defer s.unlockProvider(job.Provider)
 
@@ -328,7 +335,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
 
 	if err != nil {
 		if ctx.Err() == context.Canceled {
-			// Already marked as cancelled in CancelSync
+			// Already marked by CancelSync or MarkStaleJobsAsFailed
 			return
 		}
 		s.failJob(job.ID, err)
@@ -344,7 +351,7 @@ func (s *SyncService) updateJobStatus(jobID string, status SyncStatus, progress 
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
-	if job, exists := s.jobs[jobID]; exists {
+	if job, exists := s.jobs[jobID]; exists && !job.Status.isTerminal() {
 		job.Status = status
 		job.Progress = progress
 	}
@@ -355,7 +362,7 @@ func (s *SyncService) updateJobProgress(jobID string, update appsync.ProgressUpd
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
-	if job, exists := s.jobs[jobID]; exists {
+	if job, exists := s.jobs[jobID]; exists && !job.Status.isTerminal() {
 		job.Progress.CurrentPhase = update.Phase
 		job.Progress.TotalOrders = update.TotalOrders
 		job.Progress.ProcessedOrders = update.ProcessedOrders
@@ -370,7 +377,7 @@ func (s *SyncService) completeJob(jobID string, result *appsync.Result) {
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
-	if job, exists := s.jobs[jobID]; exists {
+	if job, exists := s.jobs[jobID]; exists && !job.Status.isTerminal() {
 		now := time.Now()
 		job.Status = StatusCompleted
 		job.CompletedAt = &now
@@ -400,7 +407,7 @@ func (s *SyncService) failJob(jobID string, err error) {
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
-	if job, exists := s.jobs[jobID]; exists {
+	if job, exists := s.jobs[jobID]; exists && !job.Status.isTerminal() {
 		now := time.Now()
 		job.Status = StatusFailed
 		job.CompletedAt = &now
@@ -427,7 +434,9 @@ func (s *SyncService) tryLockProvider(provider string) bool {
 	return s.providerLocks[provider].TryLock()
 }
 
-// unlockProvider releases the lock for a provider.
+// unlockProvider releases the lock for a provider. Only the holder may call it:
+// unlocking an unlocked mutex is a fatal error, and unlocking on behalf of
+// another job would let two syncs run for the same provider.
 func (s *SyncService) unlockProvider(provider string) {
 	s.locksMutex.Lock()
 	defer s.locksMutex.Unlock()
@@ -458,7 +467,7 @@ func (s *SyncService) CleanupOldJobs(maxAge time.Duration) int {
 
 	for id, job := range s.jobs {
 		// Only remove completed jobs
-		if job.Status == StatusCompleted || job.Status == StatusFailed || job.Status == StatusCancelled {
+		if job.Status.isTerminal() {
 			if job.CompletedAt != nil && job.CompletedAt.Before(cutoff) {
 				delete(s.jobs, id)
 				removed++
@@ -482,6 +491,10 @@ func (s *SyncService) CleanupOldJobs(maxAge time.Duration) int {
 // - The goroutine panicked and never updated the job status
 // - The job is genuinely stuck (infinite loop, deadlock, etc.)
 // - The server restarted and orphaned in-memory job state
+//
+// The provider lock is not released here. The worker may still be writing to
+// Monarch, so only runSyncJob releases it, when the worker exits. A worker that
+// never returns keeps its provider locked until the server restarts.
 func (s *SyncService) MarkStaleJobsAsFailed(staleThreshold, maxDuration time.Duration) int {
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
@@ -523,9 +536,6 @@ func (s *SyncService) MarkStaleJobsAsFailed(staleThreshold, maxDuration time.Dur
 			job.Progress.CurrentPhase = "failed"
 			job.Progress.LastUpdate = now
 
-			// Release the provider lock
-			s.releaseProviderLockUnsafe(job.Provider)
-
 			s.logger.Warn("marked stale job as failed",
 				"job_id", id,
 				"provider", job.Provider,
@@ -539,23 +549,6 @@ func (s *SyncService) MarkStaleJobsAsFailed(staleThreshold, maxDuration time.Dur
 	}
 
 	return marked
-}
-
-// releaseProviderLockUnsafe releases a provider lock without acquiring locksMutex.
-// MUST only be called while holding jobsMutex to avoid races.
-func (s *SyncService) releaseProviderLockUnsafe(provider string) {
-	s.locksMutex.Lock()
-	defer s.locksMutex.Unlock()
-
-	if lock, exists := s.providerLocks[provider]; exists {
-		// TryLock then Unlock ensures we don't panic if already unlocked
-		if lock.TryLock() {
-			lock.Unlock()
-		} else {
-			// Lock is held, so unlock it
-			lock.Unlock()
-		}
-	}
 }
 
 // IsJobStale checks if a specific job is considered stale.
