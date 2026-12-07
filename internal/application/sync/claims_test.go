@@ -1595,3 +1595,72 @@ func TestClaims_ForceKeepsHoldsOfRefundCredit(t *testing.T) {
 	assert.True(t, used["CREDIT-1"])
 	assert.True(t, used["CREDIT-2"])
 }
+
+// Monarch has dates only, so the time of an order does not bring it closer.
+func TestClaims_TimeOfDayDoesNotBreakTie(t *testing.T) {
+	f := newClaimFixture(t)
+	for hour, id := range []string{"A", "B"} {
+		f.addTx("PENDING-"+id, 0, true)
+		f.saveSynced(id, "PENDING-"+id, 0) // no snapshot, so the order date counts
+		record, err := f.store.GetRecord(id)
+		require.NoError(t, err)
+		record.Status, record.OrderDate = provisionalStatus, record.OrderDate.Add(time.Duration(9+hour)*time.Hour)
+		require.NoError(t, f.store.SaveRecord(record))
+		delete(f.txSvc.txns, "PENDING-"+id)
+	}
+	f.addTx("TX", 1, false)
+	claims := NewTransactionClaims()
+	f.sync(Options{Claims: claims})
+	assert.Empty(t, claims.owners["TX"])
+}
+
+// The holds of the main transaction end with the re-match, whatever its refund does.
+func TestClaims_ForceReleasesHoldsOfMainTransaction(t *testing.T) {
+	f := newClaimFixture(t)
+	f.vanish(map[string]int{"A": 0})
+	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+		OrderID: "A", TransactionID: "CREDIT", Role: storage.OrderTransactionRoleRefund, Amount: 20,
+	}))
+	f.addTx("TX-1", 1, false)
+	f.addTx("TX-2", 1, false)
+	f.sync(Options{Force: true}, f.order("A", 0), f.order("B", 2))
+	assert.NotEqual(t, "PENDING-A", f.owner("A"))
+	assert.NotEmpty(t, f.owner("B"))
+}
+
+// -force only reconciles a contested order, so it keeps its other transactions.
+func TestClaims_ForceReconcileKeepsSecondaryTransaction(t *testing.T) {
+	f := newClaimFixture(t)
+	f.vanish(map[string]int{"A": 0})
+	f.addTx("SECOND", 0, false)
+	f.txSvc.txns["SECOND"].Amount = -50
+	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+		OrderID: "A", TransactionID: "SECOND", Role: "reconciled", Amount: -50,
+	}))
+	f.addTx("TX-A", -3, false)
+	f.addTx("TX-NEW", 3, false)
+	claims := NewTransactionClaims()
+	f.sync(Options{Force: true, Claims: claims}, f.order("A", 0), f.order("NEW", 3))
+	require.True(t, claims.contested["A"])
+	require.Equal(t, "TX-A", f.owner("A"))
+	assert.True(t, claims.owners["SECOND"]["A"])
+}
+
+// A reconciliation that failed settles nothing for the next account.
+func TestClaims_GuessIsCheckedAgainAfterFailedReconciliation(t *testing.T) {
+	f := newClaimFixture(t)
+	f.vanish(map[string]int{"A": 0})
+	f.addTx("GUESS", 1, false)
+	claims := NewTransactionClaims()
+	f.orch.storage = failingSaves{f.store, "A"}
+	f.prov.orders = []providers.Order{f.order("A", 0)}
+	res, err := f.orch.Run(context.Background(), Options{LookbackDays: 14, Claims: claims})
+	require.NoError(t, err)
+	require.NotEmpty(t, res.Errors)
+	f.orch.storage = f.store
+
+	f.addTx("POSTED", 2, false)
+	f.txSvc.redirects["PENDING-A"] = "POSTED"
+	f.sync(Options{Claims: claims})
+	assert.True(t, claims.owners["POSTED"]["A"])
+}

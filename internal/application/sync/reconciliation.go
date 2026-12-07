@@ -580,13 +580,10 @@ func replacementCandidates(
 	return candidates
 }
 
-// daysApart returns the days between a record's date and a transaction, or 0 if
-// either date is unknown.
-func daysApart(record *storage.ProcessingRecord, transaction *monarch.Transaction) float64 {
-	if record.OrderDate.IsZero() || transaction.Date.IsZero() {
-		return 0
-	}
-	return math.Abs(transaction.Date.Sub(record.OrderDate).Hours() / 24)
+// daysApart returns the whole days between a record's date and a transaction, or 0
+// if either date is unknown.
+func daysApart(record *storage.ProcessingRecord, transaction *monarch.Transaction) int {
+	return calendarDays(record.OrderDate, transaction.Date.Time)
 }
 
 func transactionDetailsByID(

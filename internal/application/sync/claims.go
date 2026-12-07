@@ -29,7 +29,8 @@ type TransactionClaims struct {
 
 	// held maps a transaction to the synced orders it may belong to while
 	// Monarch cannot say. Other orders must not take it until that is settled.
-	held map[string]map[string]bool
+	// heldAsRefund has those that may replace a refund credit.
+	held, heldAsRefund map[string]map[string]bool
 
 	// resolved is where each transaction recorded for a synced order is now.
 	resolved map[recordedKey]resolution
@@ -55,8 +56,8 @@ type TransactionClaims struct {
 	// replace equally well, while there are not enough replacements.
 	tied map[string][]string
 
-	// processed has the orders that a run matched or reconciled, or tried to.
-	// unsaved has those among them whose new match could not be saved in full.
+	// processed has the orders that a run went through without an error. unsaved has
+	// those whose new match could not be saved in full.
 	processed, unsaved map[string]bool
 
 	// holding lists the recorded transactions that keep others from being matched
@@ -182,8 +183,8 @@ func (c *TransactionClaims) settle(used map[string]bool, matched, hasRefunds boo
 					}
 				}
 			}
-			if hasRefunds || !c.hasUnresolvedRefund(orderID) {
-				for _, orders := range c.held {
+			for transactionID, orders := range c.held {
+				if hasRefunds || !c.heldAsRefund[transactionID][orderID] {
 					delete(orders, orderID)
 				}
 			}
@@ -204,18 +205,6 @@ func (c *TransactionClaims) settle(used map[string]bool, matched, hasRefunds boo
 	}
 	sort.Strings(left)
 	return left
-}
-
-// hasUnresolvedRefund reports whether an order may still get a refund credit that
-// replaces one of its own.
-func (c *TransactionClaims) hasUnresolvedRefund(orderID string) bool {
-	for transactionID := range c.refunds[orderID] {
-		res, known := c.resolved[recordedKey{orderID, transactionID}]
-		if known && res.state != resolutionFound {
-			return true
-		}
-	}
-	return false
 }
 
 // load reads which orders are synced and, the first time, what they own. Later
@@ -362,7 +351,8 @@ func (o *Orchestrator) resolveRecords(
 	transactions []*monarch.Transaction,
 	dryRun bool,
 ) error {
-	claims.held, claims.holding = make(map[string]map[string]bool), nil
+	claims.held, claims.heldAsRefund = make(map[string]map[string]bool), make(map[string]map[string]bool)
+	claims.holding = nil
 	if o.reconciliationClient == nil {
 		return nil
 	}
@@ -448,7 +438,7 @@ func (o *Orchestrator) resolveRecords(
 	claims.tied = make(map[string][]string)
 	for len(gone) > 0 {
 		matches, usedBy := make([]*monarch.Transaction, len(gone)), make([]map[string]bool, len(gone))
-		best, bestDays := -1, math.Inf(1)
+		best, bestDays := -1, math.MaxInt
 		for i, r := range gone {
 			used := claims.taken()
 			for id := range claims.tied {
@@ -928,6 +918,9 @@ func (c *TransactionClaims) hold(r recordedTransaction, transactions []*monarch.
 	for _, candidate := range replacementCandidates(r.record, transactions, nil, true) {
 		if len(c.owners[candidate.ID]) == 0 {
 			addTo(c.held, candidate.ID, r.record.OrderID)
+			if r.row != nil && r.row.Role == storage.OrderTransactionRoleRefund {
+				addTo(c.heldAsRefund, candidate.ID, r.record.OrderID)
+			}
 			holds = true
 		}
 	}

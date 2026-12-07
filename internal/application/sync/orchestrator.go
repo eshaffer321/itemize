@@ -338,10 +338,12 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 
 		used := claims.usedFor(order.GetID())
 		processed, skipped, report, err := o.processOrderWithReport(ctx, order, providerTransactions, used, catCategories, monarchCategories, opts)
-		// Without -force, a synced order is only reconciled and keeps what it owns.
-		left := claims.settle(used, opts.Force && processed && err == nil, report != nil && len(report.Refunds) > 0, order.GetID())
+		// Without -force, or if contested, a synced order is only reconciled and keeps
+		// what it owns.
+		rematched := opts.Force && !claims.contested[order.GetID()] && processed && err == nil
+		left := claims.settle(used, rematched, report != nil && len(report.Refunds) > 0, order.GetID())
 		o.warnLeftBehind(opts.DryRun, left, order.GetID())
-		claims.processed[order.GetID()] = true
+		claims.processed[order.GetID()] = err == nil
 		if report != nil {
 			claims.reported[recordedKey{orderID: order.GetID()}] = true
 			o.recordOrderReport(result, opts, *report)

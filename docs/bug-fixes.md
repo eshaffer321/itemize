@@ -42,7 +42,7 @@ With two orders of the same amount within 5 days, one order's category and notes
 
 **Behavior Change:**
 - Orders that cannot be resolved are listed with the reason and, unless the sync only has to try again or wait, the command that fixes them. This includes orders for which an earlier version recorded the same transaction twice.
-- When several posted transactions could replace a pending one, the one closest to the pending transaction's date is used (the order date if that is unknown). Before, the order stayed pending. A tie is still left alone, and so is a transaction that fits a new order as well or better.
+- When several posted transactions could replace a pending one, those with the notes that the sync wrote come first. Among them, or if there are none, the one closest to the pending transaction's date is used (the order date if that is unknown). Before, the order stayed pending. A tie is still left alone, and so is a transaction that fits a new order as well or better.
 - `-force` no longer swaps two orders that hold each other's transactions. Undo both, then sync again.
 
 **Commit:** Included in the pull request for this fix.
