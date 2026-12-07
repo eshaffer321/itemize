@@ -122,7 +122,11 @@ func (o *Orchestrator) finishRecoveredSplit(ctx context.Context, order providers
 			return fmt.Errorf("mark owner change for undo: %w", err)
 		}
 	}
-	o.ensureReconciledMetadata(ctx, record, transaction)
+	// Recovery never runs again once the order is recorded, so a review flag,
+	// owner or tag that could not be written must stop it here.
+	if _, err := o.ensureReconciledMetadata(ctx, record, transaction); err != nil {
+		return fmt.Errorf("finish recovered split: %w", err)
+	}
 	if err := o.storage.SaveRecord(record); err != nil {
 		return fmt.Errorf("save recovered record: %w", err)
 	}

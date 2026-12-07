@@ -28,6 +28,14 @@ type splitTxService struct {
 	getSplitsErr     error
 	afterGetSplits   func() // runs once, after the next read
 	lostSplitReply   error
+	updateErr        error
+}
+
+func (s *splitTxService) Update(ctx context.Context, id string, params *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
+	if s.updateErr != nil {
+		return nil, s.updateErr
+	}
+	return s.integTxService.Update(ctx, id, params)
 }
 
 func (s *splitTxService) Query() monarch.TransactionQueryBuilder {
@@ -424,4 +432,22 @@ func TestRun_RecoveryKeepsReviewDecision(t *testing.T) {
 		assert.Equal(t, "success", f.record(t).Status)
 		assert.True(t, f.credit.NeedsReview)
 	})
+}
+
+// If the review flag cannot be written, the order is not recorded as synced:
+// a success record would stop every later sync from flagging it.
+func TestRun_RecoveryMetadataFailureIsRetried(t *testing.T) {
+	f := newInterruptedSplit(t, "0.1", nil)
+	f.credit.NeedsReview = false
+	f.txSvc.updateErr = errors.New("unavailable")
+
+	res := f.run(t, Options{})
+	assert.Equal(t, 1, res.ErrorCount)
+	assert.Nil(t, f.record(t))
+
+	f.txSvc.updateErr = nil
+	assert.Equal(t, 1, f.run(t, Options{}).ProcessedCount)
+	assert.Equal(t, "success", f.record(t).Status)
+	assert.True(t, f.credit.NeedsReview)
+	assert.NotContains(t, f.txSvc.calls, "update_splits:CREDIT")
 }

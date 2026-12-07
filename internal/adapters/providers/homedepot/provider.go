@@ -130,6 +130,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	orders := make([]providers.Order, 0, len(summaries))
 	var skipped []string
+	purchases := 0 // refunds must not hide that every purchase failed
 	seen := make(map[string]bool, len(summaries))
 	attempted := 0
 	for _, summary := range summaries {
@@ -230,6 +231,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			continue
 		}
 		orders = append(orders, order)
+		purchases++
 	}
 
 	if len(skipped) > 0 {
@@ -237,7 +239,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			slog.Int("skipped", len(skipped)),
 			slog.Int("fetched", len(orders)),
 			slog.Any("order_refs", skipped))
-		if len(orders) == 0 {
+		if purchases == 0 {
 			return nil, fmt.Errorf("failed to fetch any home depot order details (%d skipped)", len(skipped))
 		}
 	}

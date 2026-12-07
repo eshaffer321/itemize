@@ -243,3 +243,18 @@ func TestProvider_UnreadableRefundDoesNotFailFetch(t *testing.T) {
 		detailErrSeq: map[string][]error{"WN1": {errors.New("unknown orderOrigin")}},
 	}))
 }
+
+// A refund that reads fine must not hide that every purchase failed: the sync
+// would otherwise report success while skipping all of them.
+func TestProvider_RefundDoesNotHideFailedPurchases(t *testing.T) {
+	_, err := newTestProvider(&mockClient{
+		summaries: []hdgo.OrderSummary{onlineReturn("WN1", "2026-01-20", -165), onlineReturn("WN2", "2026-01-21", 50), onlineReturn("WN3", "2026-01-22", 60)},
+		details:   map[string]hdgo.OrderDetail{"WN1": twoLineReturn()},
+		detailErrs: map[string]error{
+			"WN2": errors.New("detail failed"),
+			"WN3": errors.New("detail failed"),
+		},
+	}).FetchOrders(context.Background(), providers.FetchOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to fetch any home depot order details")
+}

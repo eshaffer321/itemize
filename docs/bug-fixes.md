@@ -12,6 +12,33 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-07: Review fixes for Home Depot refunds: a hidden fetch failure, overwritten splits, and an unflagged recovered order
+
+**Description:**
+- If every Home Depot purchase failed to load but one refund loaded, the sync reported success.
+- When a pending transaction vanished, a posted transaction of the same amount and date was adopted even if it already had other splits, and its splits were replaced by the order's. Those splits could be the user's or another order's.
+- A recovered split was recorded as synced even if its review flag, owner or tags could not be written. Later syncs then skipped it, so the order was never flagged.
+
+**Test Case:**
+- `TestProvider_RefundDoesNotHideFailedPurchases` (`internal/adapters/providers/homedepot/refund_test.go`)
+- `TestProcessOrder_PostedFallbackWithOtherSplitsMakesNoWrite` (`internal/application/sync/reconciliation_test.go`)
+- `TestRun_RecoveryMetadataFailureIsRetried` (`internal/application/sync/split_recovery_test.go`)
+
+**Root Cause:**
+- `FetchOrders` decided that every order failed from `len(orders) == 0`, and refunds count as orders.
+- `findPostedReplacement` skips split children but not split parents, and reconciliation replays the cached state onto whatever it returns.
+- `ensureReconciledMetadata` only logged its write failures.
+
+**Fix Applied:**
+- `FetchOrders` returns an error when orders were skipped and no purchase was fetched, whatever the refunds did.
+- A replacement found by amount and date that already has splits is used only if they are the order's own. Otherwise the order stays provisional, nothing is written, and the transaction stays free for other orders.
+- `ensureReconciledMetadata` returns its failures. Recovery stops before saving the record when one occurs, so the next sync recovers the order again (it never rewrites splits). Reconciliation of recorded orders still only logs them, as before. A split child that no longer exists is still skipped, not a failure.
+
+**Verification:**
+- The three tests failed before the fix and pass after it; `go vet ./...` and `go test ./... -race` pass.
+
+---
+
 ### 2026-12-07: `-provider "Home Depot"` hid orders, and Home Depot fetch panicked without a client
 
 **Description:**
