@@ -32,6 +32,7 @@ If the sync stopped before it logged whether the order needs review, the recover
 **Remaining Limits:**
 - Undo works only after another sync has recovered the order, so the order must be within that sync's `-days` window. `-force` skips recovery.
 - Amazon and Walmart orders are not recovered, because they can span several transactions.
+- An order whose splits differ is skipped on every sync, even if the first match was wrong and its real transaction posts later. If the first match was wrong, run that provider's command with `-force -order-id ORDER_ID` to match it again. Without `-order-id`, `-force` reprocesses every order in the window. Undo then restores both transactions, so check its preview: it would also remove your splits from the first one.
 - Nothing can be recovered if the local database could not log the split request.
 
 ---

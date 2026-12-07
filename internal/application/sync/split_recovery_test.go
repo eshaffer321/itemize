@@ -26,6 +26,7 @@ type splitTxService struct {
 	hideSplitParents bool
 	getErr           error
 	getSplitsErr     error
+	getSplitsOK      int // reads that succeed before getSplitsErr
 	lostSplitReply   error
 }
 
@@ -52,7 +53,10 @@ func (s *splitTxService) Get(ctx context.Context, id string) (*monarch.Transacti
 
 func (s *splitTxService) GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error) {
 	if s.getSplitsErr != nil {
-		return nil, s.getSplitsErr
+		if s.getSplitsOK == 0 {
+			return nil, s.getSplitsErr
+		}
+		s.getSplitsOK--
 	}
 	return s.integTxService.GetSplits(ctx, id)
 }
@@ -267,6 +271,22 @@ func TestRun_RecoveryReadFailureStopsOrder(t *testing.T) {
 			assert.Nil(t, f.record(t))
 		})
 	}
+}
+
+// A failure after the order was recovered is reported, and the next run finishes it.
+func TestRun_RecoveryReportsLateFailure(t *testing.T) {
+	f := newInterruptedSplit(t, "0.95", nil)
+	f.txSvc.getSplitsErr, f.txSvc.getSplitsOK = errors.New("unavailable"), 1
+
+	res := f.run(t, Options{})
+	assert.Equal(t, 1, res.ErrorCount)
+	require.Len(t, res.OrderReports, 1)
+	assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
+	assert.Equal(t, "provisional", f.record(t).Status)
+
+	f.txSvc.getSplitsErr = nil
+	assert.Equal(t, 1, f.run(t, Options{}).ProcessedCount)
+	assert.Equal(t, "success", f.record(t).Status)
 }
 
 func TestRun_RecoveryDryRunWritesNothing(t *testing.T) {

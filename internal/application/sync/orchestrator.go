@@ -196,11 +196,20 @@ func (o *Orchestrator) processOrderWithReport(
 		if recovered != nil {
 			o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.TransactionID)
 			_, processed, skipped, report, err := o.reconcileStoredOrder(ctx, order, recovered, providerTransactions, usedTransactionIDs, monarchCategories, opts.DryRun)
+			if report == nil && err != nil {
+				report = &OrderReport{
+					OrderID:    order.GetID(),
+					OrderDate:  order.GetDate(),
+					OrderTotal: order.GetTotal(),
+					Outcome:    OutcomeError,
+					Reason:     err.Error(),
+				}
+			}
 			return processed, skipped, report, err
 		}
 		if userSplit != nil {
 			usedTransactionIDs[userSplit.ID] = true
-			o.logger.Warn("Splits differ from the ones itemize sent; leaving them alone", "order_id", order.GetID(), "transaction_id", userSplit.ID)
+			o.logger.Warn("Splits differ from the ones itemize sent; skipping the order. If this is the wrong transaction, rerun this provider with -force and -order-id", "order_id", order.GetID(), "transaction_id", userSplit.ID)
 			result := &handlers.ProcessResult{Transaction: userSplit, Skipped: true, SkipReason: "transaction already has splits"}
 			return o.handleResult(order, result, nil, monarchCategories, opts)
 		}
