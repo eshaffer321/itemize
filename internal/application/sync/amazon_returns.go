@@ -247,10 +247,11 @@ func (o *Orchestrator) processAmazonRefundGroup(
 				ReviewThreshold: threshold,
 				Splits: []SplitReport{{
 					Items: []ItemReport{{
-						Source:      c.Source,
-						CacheSource: c.CacheSource,
-						Confidence:  c.Confidence,
-						NeedsReview: c.NeedsReview,
+						Source:            c.Source,
+						CacheSource:       c.CacheSource,
+						Confidence:        c.Confidence,
+						ConfidenceUnknown: c.ConfidenceUnknown,
+						NeedsReview:       c.NeedsReview,
 					}},
 				}},
 			}, &result.Sources)

@@ -2,6 +2,7 @@ package clients
 
 import (
 	"log/slog"
+	"math"
 
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -72,7 +73,7 @@ func (c *StorageCache) GetEntry(key string) (categorizer.CachedEntry, bool) {
 		CategoryID: entry.CategoryID,
 		Source:     entry.Source,
 	}
-	if entry.Confidence != nil {
+	if entry.Confidence != nil && !math.IsNaN(*entry.Confidence) && !math.IsInf(*entry.Confidence, 0) {
 		out.Confidence = *entry.Confidence
 		out.HasConfidence = true
 	}

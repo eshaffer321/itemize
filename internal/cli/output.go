@@ -294,18 +294,31 @@ func formatItemLine(item sync.ItemReport, st outputStyler, threshold float64) st
 	if item.Source == categorizer.SourceNone {
 		return base + " " + st.wrap(ansiYellow, "[unassigned]")
 	}
-	if item.Source == categorizer.SourceLLM && (item.NeedsReview || item.Confidence < threshold) {
-		badge := fmt.Sprintf("[%s, ?%.2f]", item.Source, item.Confidence)
+	if item.Source == categorizer.SourceLLM && (item.NeedsReview || item.ConfidenceUnknown || item.Confidence < threshold) {
+		badge := formatReviewBadge(item.Source, item.Confidence, item.ConfidenceUnknown)
 		return base + " " + st.wrap(ansiYellow, badge)
 	}
-	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && (item.NeedsReview || item.Confidence < threshold) {
-		badge := fmt.Sprintf("[cache:llm, ?%.2f]", item.Confidence)
+	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && (item.NeedsReview || item.ConfidenceUnknown || item.Confidence < threshold) {
+		badge := formatReviewBadge("cache:llm", item.Confidence, item.ConfidenceUnknown)
 		return base + " " + st.wrap(ansiYellow, badge)
 	}
 	if item.NeedsReview {
 		return base + " " + st.wrap(ansiYellow, fmt.Sprintf("[%s]", item.Source))
 	}
 	return base + " " + st.wrap(ansiDim, fmt.Sprintf("[%s]", item.Source))
+}
+
+func formatReviewBadge(sourceLabel string, confidence float64, confidenceUnknown bool) string {
+	if confidenceUnknown || math.IsNaN(confidence) || math.IsInf(confidence, 0) {
+		return fmt.Sprintf("[%s, review]", sourceLabel)
+	}
+	clamped := confidence
+	if clamped < 0 {
+		clamped = 0
+	} else if clamped > 1 {
+		clamped = 1
+	}
+	return fmt.Sprintf("[%s, review · %.0f%%]", sourceLabel, clamped*100)
 }
 
 func formatSplitMeta(items []sync.ItemReport) string {

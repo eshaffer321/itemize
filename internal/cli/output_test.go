@@ -82,8 +82,8 @@ func TestRenderOrderReport_DryRunAndLiveDensityAndLowConfidence(t *testing.T) {
 	assert.Contains(t, dryOut, "Groceries")
 	assert.Contains(t, dryOut, "(7 items: 5 llm, 2 cache)")
 	assert.Contains(t, dryOut, "- Milk (x2) $5.00 [cache]")
-	assert.Contains(t, dryOut, "- Mystery Spice $3.00 [llm, ?0.62]")
-	assert.Contains(t, dryOut, "- Repeat Mystery $3.00 [cache:llm, ?0.51]")
+	assert.Contains(t, dryOut, "- Mystery Spice $3.00 [llm, review · 62%]")
+	assert.Contains(t, dryOut, "- Repeat Mystery $3.00 [cache:llm, review · 51%]")
 	assert.NotContains(t, dryOut, "+2 more")
 
 	// Live run without -verbose caps at 5 items with (+2 more).
@@ -329,9 +329,16 @@ func TestRenderAndSummary_UnassignedNeedsReviewAndCustomThreshold(t *testing.T) 
 	out := buf.String()
 	assert.Contains(t, out, "(4 items: 2 llm, 1 cache, 1 unassigned)")
 	assert.Contains(t, out, "- Confident Mid $10.00 [llm]")
-	assert.Contains(t, out, "- Explicit Abstain $10.00 [llm, ?0.60]")
-	assert.Contains(t, out, "- Cached Abstain $10.00 [cache:llm, ?0.60]")
+	assert.Contains(t, out, "- Explicit Abstain $10.00 [llm, review · 60%]")
+	assert.Contains(t, out, "- Cached Abstain $10.00 [cache:llm, review · 60%]")
 	assert.Contains(t, out, "- No Backend Match $10.00 [unassigned]")
+
+	// Unknown confidence omits the numeric score instead of printing a misleading 0.00.
+	plainSt := outputStyler{color: false}
+	assert.Equal(t, "- Whole Milk $19.14 [cache:llm, review]",
+		formatItemLine(sync.ItemReport{Name: "Whole Milk", Price: 19.14, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, ConfidenceUnknown: true}, plainSt, 0.75))
+	assert.Equal(t, "- Unknown LLM $5.00 [llm, review]",
+		formatItemLine(sync.ItemReport{Name: "Unknown LLM", Price: 5.00, Source: categorizer.SourceLLM, ConfidenceUnknown: true}, plainSt, 0.75))
 
 	// Verify yellow color wrapping when color styler is enabled.
 	yellowSt := outputStyler{color: true}

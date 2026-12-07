@@ -431,11 +431,12 @@ func TestOrchestratorReview_AmazonRefundGroup_EditUnifiesCategoriesAndSkipRollsB
 	t.Run("interactive edit unifies disagreeing categories and saves per-item overrides", func(t *testing.T) {
 		store := storage.NewMockRepository()
 		// Seed different initial cached categories so the two items initially disagree!
+		conf := 0.9
 		require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
-			CacheKey: "cable a", ItemName: "Cable A", CategoryID: "elec", CategoryName: "Electronics", Source: storage.CacheSourceLLM,
+			CacheKey: "cable a", ItemName: "Cable A", CategoryID: "elec", CategoryName: "Electronics", Source: storage.CacheSourceLLM, Confidence: &conf,
 		}))
 		require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
-			CacheKey: "snack b", ItemName: "Snack B", CategoryID: "groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM,
+			CacheKey: "snack b", ItemName: "Snack B", CategoryID: "groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM, Confidence: &conf,
 		}))
 		llm := &stubLLMChat{}
 		hm := &stubHandlerMonarch{}

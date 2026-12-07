@@ -49,7 +49,7 @@ func IsLowConfidence(cat ItemCategorization, threshold float64) bool {
 	default:
 		return false
 	}
-	return cat.NeedsReview || cat.Confidence < threshold || strings.TrimSpace(cat.CategoryID) == ""
+	return cat.NeedsReview || cat.ConfidenceUnknown || cat.Confidence < threshold || strings.TrimSpace(cat.CategoryID) == ""
 }
 
 // HasLowConfidenceLLM reports whether any item was categorized by the LLM (or
@@ -75,13 +75,14 @@ func NormalizeItemName(name string) string {
 
 // ItemCategorization represents the categorization result for a single item
 type ItemCategorization struct {
-	ItemName     string  `json:"item_name"`
-	CategoryID   string  `json:"category_id"`
-	CategoryName string  `json:"category_name"`
-	Confidence   float64 `json:"confidence"`
-	NeedsReview  bool    `json:"needs_review,omitempty"`
-	Source       string  `json:"source,omitempty"`
-	CacheSource  string  `json:"cache_source,omitempty"`
+	ItemName          string  `json:"item_name"`
+	CategoryID        string  `json:"category_id"`
+	CategoryName      string  `json:"category_name"`
+	Confidence        float64 `json:"confidence"`
+	ConfidenceUnknown bool    `json:"confidence_unknown,omitempty"`
+	NeedsReview       bool    `json:"needs_review,omitempty"`
+	Source            string  `json:"source,omitempty"`
+	CacheSource       string  `json:"cache_source,omitempty"`
 }
 
 // CategorizationResult contains all categorization results
@@ -313,6 +314,7 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 	var uncachedItems []Item
 	var uncachedIndices []int
 	staleIndices := make(map[int]bool)
+	legacyFallbacks := make(map[int]ItemCategorization)
 	for i, item := range items {
 		// 1. Deterministic user rules take precedence over cache and LLM.
 		if cat, matched := matchRule(c.rules, item, categoryByName); matched {
@@ -332,10 +334,15 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 			if pc, ok := c.cache.(ProvenanceCache); ok {
 				if entry, found := pc.GetEntry(normalizedName); found {
 					if cat, exists := categoryByID[entry.CategoryID]; exists {
-						result.Categorizations[i] = cachedItemCategorization(item.Name, cat, entry)
-						continue
+						cached := cachedItemCategorization(item.Name, cat, entry)
+						if !isUnscoredLLMCacheEntry(entry) || !c.canRescoreLegacyCache() {
+							result.Categorizations[i] = cached
+							continue
+						}
+						legacyFallbacks[i] = cached
+					} else {
+						staleIndices[i] = true
 					}
-					staleIndices[i] = true
 				}
 			} else if categoryID, found := c.cache.Get(normalizedName); found {
 				if cat, exists := categoryByID[categoryID]; exists {
@@ -380,10 +387,16 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		AllowExplicitReview: c.AllowExplicitReview(),
 		MaxBatchSize:        c.maxBatchSize,
 	})
-	if err != nil {
-		return nil, fmt.Errorf("LLM categorization failed: %w", err)
-	}
-	if resp == nil {
+	if err != nil || resp == nil {
+		if len(legacyFallbacks) == len(uncachedIndices) {
+			for _, origIdx := range uncachedIndices {
+				result.Categorizations[origIdx] = legacyFallbacks[origIdx]
+			}
+			return result, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("LLM categorization failed: %w", err)
+		}
 		return nil, fmt.Errorf("LLM categorization failed: no response from backend")
 	}
 
@@ -513,16 +526,36 @@ func cachedItemCategorization(itemName string, cat Category, entry CachedEntry) 
 		} else {
 			// Legacy LLM rows written before confidence tracking remain unconfirmed.
 			out.Confidence = 0
+			out.ConfidenceUnknown = true
 		}
 	}
 	return out
 }
 
+func isUnscoredLLMCacheEntry(entry CachedEntry) bool {
+	if entry.HasConfidence {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(entry.Source)) {
+	case "", SourceUser, SourceLearned:
+		return false
+	default:
+		return true
+	}
+}
+
+func (c *Categorizer) canRescoreLegacyCache() bool {
+	if c.backend == nil {
+		return false
+	}
+	return !strings.EqualFold(strings.TrimSpace(c.backend.Info().Provider), "rules-only")
+}
+
 func clampConfidence(conf float64) float64 {
-	if conf < 0 {
+	if math.IsNaN(conf) || conf < 0 {
 		return 0
 	}
-	if conf > 1 {
+	if math.IsInf(conf, 1) || conf > 1 {
 		return 1
 	}
 	return conf
