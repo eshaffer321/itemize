@@ -113,6 +113,10 @@ func (p *Provider) DisplayName() string { return "Home Depot" }
 // toward that error: one that cannot be read is only a warning. All returned
 // errors are sanitized (see SanitizeError).
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+	if p.client == nil {
+		return nil, fmt.Errorf("home depot client not initialized")
+	}
+
 	p.logger.Info("fetching orders",
 		slog.Time("start_date", opts.StartDate),
 		slog.Time("end_date", opts.EndDate),

@@ -12,6 +12,28 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-07: `-provider "Home Depot"` hid orders, and Home Depot fetch panicked without a client
+
+**Description:**
+`itemize status -provider "Home Depot"` showed the latest run but no pending, provisional, or failed orders, and `itemize history -provider "Home Depot"` showed no orders. Separately, `FetchOrders` on a Home Depot provider with no client panicked instead of returning an error.
+
+**Test Case:**
+- `TestProviderFilter_HomeDepotDisplayNameFindsOrders` (`internal/cli/status_test.go`)
+- `TestProvider_FetchOrders_NilClient` (`internal/adapters/providers/homedepot/provider_test.go`)
+
+**Root Cause:**
+- Runs are stored under the display name (`Home Depot`) and orders under the key (`homedepot`). Only the run filter normalized the `-provider` value.
+- `GetOrderDetails` and `HealthCheck` checked for a nil client; `FetchOrders` did not.
+
+**Fix Applied:**
+- The order filters in `status` and `history` now use the same `providerKey` normalization as the run filter. An empty value still means no filter.
+- `FetchOrders` returns "home depot client not initialized" when there is no client.
+
+**Verification:**
+- Both tests failed before the fix and pass after it; `go vet ./...` and `go test ./... -race` pass.
+
+---
+
 ### 2026-12-07: A split could not be finished or undone after an interrupted sync
 
 **Description:**

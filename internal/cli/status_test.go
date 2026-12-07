@@ -590,3 +590,38 @@ func TestRunStatusCommand_HomeDepotFilterFindsRun(t *testing.T) {
 		require.Len(t, report.LastRuns, 1, filter)
 	}
 }
+
+// Runs are stored as "Home Depot" but orders as "homedepot"; either spelling of
+// the filter must find both.
+func TestProviderFilter_HomeDepotDisplayNameFindsOrders(t *testing.T) {
+	store := newTestSQLiteStorage(t)
+	now := time.Now()
+	for _, status := range []string{"pending", "provisional", "failed"} {
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "HD-" + status, Provider: "homedepot", OrderDate: now, ProcessedAt: now, Status: status,
+		}))
+	}
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "WM-failed", Provider: "walmart", OrderDate: now, ProcessedAt: now, Status: "failed",
+	}))
+
+	for filter, want := range map[string]struct{ failed, history int }{
+		"homedepot":  {failed: 1, history: 3},
+		"Home Depot": {failed: 1, history: 3},
+		"":           {failed: 2, history: 4},
+	} {
+		t.Run("filter="+filter, func(t *testing.T) {
+			var out bytes.Buffer
+			require.NoError(t, RunStatusCommand(store, StatusFlags{Provider: filter, Days: 30, JSON: true}, &out))
+			var status StatusReport
+			require.NoError(t, json.Unmarshal(out.Bytes(), &status))
+			assert.Equal(t, StatusCounts{Pending: 1, Provisional: 1, Failed: want.failed}, status.Counts)
+
+			out.Reset()
+			require.NoError(t, RunHistoryCommand(store, HistoryFlags{Provider: filter, Limit: 10, JSON: true}, &out))
+			var history HistoryReport
+			require.NoError(t, json.Unmarshal(out.Bytes(), &history))
+			assert.Len(t, history.Orders, want.history)
+		})
+	}
+}

@@ -233,6 +233,13 @@ func TestProvider_HealthCheck_NilClient(t *testing.T) {
 	assert.Contains(t, err.Error(), "not initialized")
 }
 
+func TestProvider_FetchOrders_NilClient(t *testing.T) {
+	p := newProvider(nil, nil)
+	_, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not initialized")
+}
+
 func TestSummaryRef(t *testing.T) {
 	cases := []struct {
 		name string

@@ -102,7 +102,7 @@ A credit that posts more than 5 days from the return date stays unmatched. If tw
 
 itemize matches orders to Monarch transactions by substring on the merchant name. The Home Depot provider's `DisplayName()` is `"Home Depot"`, which case-insensitively substring-matches Monarch's canonical `"The Home Depot"` (verified against a live account). A merchant left as a raw bank string without the space (e.g. `"HOMEDEPOT.COM"`) will not match; rename it to "The Home Depot" in Monarch.
 
-The provider key used in rules (`provider: homedepot`), `-provider` filters, and stored sync history is `homedepot`.
+The provider key used in rules (`provider: homedepot`), `-provider` filters, and stored orders is `homedepot`. Sync runs are stored under the display name, `Home Depot`; `itemize status` and `itemize history` accept either spelling for `-provider`.
 
 If your bank labels Home Depot differently in Monarch (e.g. `"HD SUPPLY"`), file an issue and we'll add an alias mechanism.
 
