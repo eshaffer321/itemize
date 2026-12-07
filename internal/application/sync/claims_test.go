@@ -1427,3 +1427,89 @@ func TestClaims_FailedSaveLeavesOrderUnmatched(t *testing.T) {
 	require.NotNil(t, entry)
 	assert.Equal(t, storage.UnmatchedStateOpen, entry.State)
 }
+
+// Two purchases of the same item have the same notes, so only dates tell them apart.
+func TestClaims_EqualNotesDoNotDecide(t *testing.T) {
+	setup := func(t *testing.T, dayB int) *claimFixture {
+		f := newClaimFixture(t)
+		f.vanish(map[string]int{"A": 0, "B": dayB})
+		for _, id := range []string{"A", "B"} {
+			record, err := f.store.GetRecord(id)
+			require.NoError(t, err)
+			record.MonarchNotes = "Tools:\n- Drill $110.00"
+			require.NoError(t, f.store.SaveRecord(record))
+		}
+		f.addTx("TX-B", dayB, false)
+		f.txSvc.txns["TX-B"].Notes = "Tools:\n- Drill $110.00"
+		return f
+	}
+	t.Run("closer order", func(t *testing.T) {
+		f := setup(t, 3)
+		f.sync(Options{}, f.order("A", 0), f.order("B", 3))
+		assert.Equal(t, "PENDING-A", f.owner("A"))
+		assert.Equal(t, "TX-B", f.owner("B"))
+	})
+	t.Run("each has a replacement", func(t *testing.T) {
+		f := setup(t, 3)
+		f.addTx("TX-A", 0, false)
+		f.sync(Options{}, f.order("A", 0), f.order("B", 3))
+		assert.Equal(t, "TX-A", f.owner("A"))
+		assert.Equal(t, "TX-B", f.owner("B"))
+	})
+	t.Run("equally close", func(t *testing.T) {
+		f := setup(t, 0)
+		res := f.sync(Options{}, f.order("A", 0), f.order("B", 0))
+		assert.Equal(t, "PENDING-A", f.owner("A"))
+		assert.Equal(t, "PENDING-B", f.owner("B"))
+		assert.Contains(t, reportFor(t, res, "A").Reason, "may belong to it or to order B")
+	})
+}
+
+// The separate transactions can belong to other new orders.
+func TestClaims_SumIsExpectedWhenOthersNeedTheCharges(t *testing.T) {
+	f := newClaimFixture(t)
+	f.vanish(map[string]int{"OLD": 0})
+	f.addTx("TX", 3, false)
+	orders := []providers.Order{f.order("OLD", 0), chargedOrder{f.order("NEW", 3), []float64{60, 50}, nil}}
+	for id, amount := range map[string]float64{"60": 60, "50": 50} {
+		f.addTx("TX-"+id, 3, false)
+		f.txSvc.txns["TX-"+id].Amount = -amount
+		order := f.order("NEW-"+id, 3).(*mockSimpleOrder)
+		order.total = amount
+		orders = append(orders, order)
+	}
+	f.sync(Options{}, orders...)
+	assert.Equal(t, "PENDING-OLD", f.owner("OLD"))
+}
+
+// An order fetched again can have other charges than before.
+func TestClaims_RefetchedOrderHasItsNewCharges(t *testing.T) {
+	f := newClaimFixture(t)
+	f.vanish(map[string]int{"OLD": 0})
+	f.addTx("TX", 3, false)
+	claims := NewTransactionClaims()
+	f.sync(Options{Claims: claims, DryRun: true}, f.order("OLD", 0), chargedOrder{f.order("NEW", 3), []float64{110}, nil})
+	require.False(t, claims.owners["TX"]["OLD"])
+	f.sync(Options{Claims: claims, DryRun: true}, chargedOrder{f.order("NEW", 3), []float64{100}, nil})
+	assert.True(t, claims.owners["TX"]["OLD"])
+}
+
+// Reconciling an order does not save a guess about its other transactions.
+func TestClaims_SecondaryGuessIsCheckedAgain(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("MAIN", 0, false)
+	f.saveSynced("OLD", "MAIN", 0)
+	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+		OrderID: "OLD", TransactionID: "SECOND", Role: "reconciled", Amount: -110,
+	}))
+	f.addTx("GUESS", 1, false)
+	claims := NewTransactionClaims()
+	f.sync(Options{Claims: claims}, f.order("OLD", 0))
+	require.True(t, claims.owners["GUESS"]["OLD"])
+
+	f.addTx("POSTED", 2, false)
+	f.txSvc.redirects["SECOND"] = "POSTED"
+	f.sync(Options{Claims: claims})
+	assert.True(t, claims.owners["POSTED"]["OLD"])
+	assert.False(t, claims.owners["GUESS"]["OLD"])
+}

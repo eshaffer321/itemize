@@ -45,6 +45,8 @@ With two orders of the same amount within 5 days, one order's category and notes
 - When several posted transactions could replace a pending one, the one closest to the pending transaction's date is used (the order date if that is unknown). Before, the order stayed pending. A tie is still left alone, and so is a transaction that fits a new order as well or better.
 - `-force` no longer swaps two orders that hold each other's transactions. Undo both, then sync again.
 
+**Commit:** Included in the pull request for this fix.
+
 ---
 
 ### 2026-12-06: Stale-job cleanup released a provider lock its worker still held

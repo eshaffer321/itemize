@@ -284,7 +284,9 @@ func TestProcessAmazonReturnsKeepsEarlierCreditWhenSaveFails(t *testing.T) {
 		orchestrator.processAmazonReturns(context.Background(), records, transactions, claims, []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{LookbackDays: 14, Force: true}, now, result)
 		require.Equal(t, count, result.RefundProcessedCount)
 		used := claims.usedFor()
-		assert.True(t, used["earlier-1"])
-		assert.True(t, used["new-1"])
+		for _, id := range []string{"1", "2"}[:count] {
+			assert.True(t, used["earlier-"+id])
+			assert.True(t, used["new-"+id])
+		}
 	}
 }

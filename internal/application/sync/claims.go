@@ -290,6 +290,7 @@ func (o *Orchestrator) prepareClaims(
 		if unmatched == nil || unmatched.State != storage.UnmatchedStateDismissed {
 			same := func(other providers.Order) bool { return other.GetID() == id }
 			claims.unsynced = append(slices.DeleteFunc(claims.unsynced, same), order)
+			delete(claims.charges, id)
 		}
 	}
 	oldest := o.nowTime().AddDate(0, 0, -opts.LookbackDays-monarchBufferDays).Add(-provisionalMargin)
@@ -358,8 +359,8 @@ func (o *Orchestrator) resolveRecords(
 		}
 		// A pending transaction can post between the runs of two accounts.
 		known, ok := claims.resolved[r.key()]
-		if ok && known.inferred && !claims.processed[r.record.OrderID] {
-			// Nothing was written yet, so check the guess again.
+		if ok && known.inferred && (r.row != nil || !claims.processed[r.record.OrderID]) {
+			// Only reconciling an order's main transaction settles a guess.
 			delete(claims.owners[known.transaction.ID], r.record.OrderID)
 			ok = false
 		}
@@ -453,7 +454,7 @@ func (o *Orchestrator) resolveRecords(
 			}
 			matches[i], usedBy[i] = match, used
 			days := daysApart(r.record, match)
-			if carriesNotes(match, r.record) {
+			if onlyOneWithNotes(match, r, gone) {
 				days = -1 // notes say more than dates
 			}
 			if days < bestDays {
@@ -561,7 +562,7 @@ func (c *TransactionClaims) firstOfTied(gone []recordedTransaction, matches []*m
 		if matches[i] == nil || matches[i].ID != match.ID || daysApart(r.record, match) != daysApart(gone[best].record, match) {
 			continue
 		}
-		if carriesNotes(match, r.record) {
+		if onlyOneWithNotes(match, r, gone) {
 			return i, nil
 		}
 		orders = append(orders, r.record.OrderID)
@@ -613,6 +614,14 @@ func otherThan(orderID string, orderIDs []string) string {
 // carriesNotes reports whether a transaction has the notes written for a record.
 func carriesNotes(transaction *monarch.Transaction, record *storage.ProcessingRecord) bool {
 	return record.MonarchNotes != "" && strings.TrimSpace(transaction.Notes) == strings.TrimSpace(record.MonarchNotes)
+}
+
+// onlyOneWithNotes reports whether r is the only vanished transaction whose notes
+// match carries. Purchases of the same item have the same notes.
+func onlyOneWithNotes(match *monarch.Transaction, r recordedTransaction, gone []recordedTransaction) bool {
+	return carriesNotes(match, r.record) && !slices.ContainsFunc(gone, func(other recordedTransaction) bool {
+		return other.record.TransactionID != r.record.TransactionID && carriesNotes(match, other.record)
+	})
 }
 
 // datedByTransaction replaces the order date with the date of the recorded
@@ -748,18 +757,22 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 }
 
 // withoutNeedlessSums leaves out the sum of an order's charges if each charge can
-// get a transaction of its own.
+// get a transaction that no other order needs.
 func withoutNeedlessSums(charges []expectedCharge, transactions []*monarch.Transaction) []expectedCharge {
 	var needed []expectedCharge
 	for _, e := range charges {
 		if e.sum {
-			var separate []expectedCharge
+			var all, ofOthers []expectedCharge
 			for _, other := range charges {
-				if other.orderID == e.orderID && !other.sum {
-					separate = append(separate, other)
+				if other.sum {
+					continue
+				}
+				all = append(all, other)
+				if other.orderID != e.orderID {
+					ofOthers = append(ofOthers, other)
 				}
 			}
-			if mostMatches(separate, transactions) == len(separate) {
+			if mostMatches(all, transactions)-mostMatches(ofOthers, transactions) == len(all)-len(ofOthers) {
 				continue
 			}
 		}
@@ -973,7 +986,7 @@ func (o *Orchestrator) reportHolding(claims *TransactionClaims, opts Options, re
 // warnLeftBehind says that a re-match changed nothing on the earlier transactions.
 func (o *Orchestrator) warnLeftBehind(transactionIDs []string, orderIDs ...string) {
 	if len(transactionIDs) > 0 {
-		o.logger.Warn("Order moved to another transaction; the earlier one keeps its category, notes and splits until `itemize undo` restores both",
+		o.logger.Warn("Order moved to another transaction; the earlier one keeps its category, notes and splits. `itemize undo` restores both if it has a snapshot of the earlier one; otherwise correct that one in Monarch",
 			"order_ids", orderIDs, "earlier_transactions", transactionIDs)
 	}
 }
