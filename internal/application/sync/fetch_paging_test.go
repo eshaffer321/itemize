@@ -41,8 +41,10 @@ func newPagedMonarchClientWithShift(t *testing.T, total int, calls *int, shift b
 			_ = json.Unmarshal(body, &req)
 			results := []map[string]any{}
 			startAt := req.Variables.Offset
+			reportedTotal := total
 			if shift && startAt > 0 {
 				startAt--
+				reportedTotal = total + 1
 			}
 			for i := startAt; i < total && i < startAt+req.Variables.Limit; i++ {
 				results = append(results, map[string]any{
@@ -53,7 +55,7 @@ func newPagedMonarchClientWithShift(t *testing.T, total int, calls *int, shift b
 				})
 			}
 			out, _ := json.Marshal(map[string]any{"data": map[string]any{"allTransactions": map[string]any{
-				"totalCount": total,
+				"totalCount": reportedTotal,
 				"results":    results,
 			}}})
 			hdr := make(http.Header)
@@ -115,9 +117,28 @@ func TestOrchestrator_FetchMonarchTransactions_DeduplicatesAcrossPages(t *testin
 
 	txs, err := orch.fetchMonarchTransactions(context.Background(), Options{LookbackDays: 60})
 	require.NoError(t, err)
+	assert.Equal(t, 3, calls)
+	assert.Len(t, txs, 1000)
 	seen := map[string]bool{}
 	for _, tx := range txs {
 		assert.False(t, seen[tx.ID], "duplicate transaction %s", tx.ID)
 		seen[tx.ID] = true
 	}
+	for i := 0; i < 1000; i++ {
+		assert.True(t, seen[fmt.Sprintf("tx-%d", i)], "missing transaction tx-%d", i)
+	}
+}
+
+func TestOrchestrator_FetchMonarchTransactions_StopsAtMaxPages(t *testing.T) {
+	calls := 0
+	mClient := newPagedMonarchClient(t, (maxMonarchPages+2)*monarchPageSize, &calls)
+
+	mockProvider := new(MockProvider)
+	mockProvider.On("DisplayName").Return("Walmart").Maybe()
+	orch := NewOrchestrator(mockProvider, &clients.Clients{Monarch: mClient}, nil, reconciliationTestLogger())
+
+	txs, err := orch.fetchMonarchTransactions(context.Background(), Options{LookbackDays: 60})
+	require.NoError(t, err)
+	assert.Equal(t, maxMonarchPages, calls)
+	assert.Len(t, txs, maxMonarchPages*monarchPageSize)
 }
