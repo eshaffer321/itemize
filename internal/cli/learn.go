@@ -115,7 +115,7 @@ func ParseLearnFlags(args []string, errOut io.Writer) (LearnFlags, error) {
 	fs.SetOutput(errOut)
 	fs.IntVar(&flags.Days, "days", 30, "Look back this many days of processed orders")
 	fs.BoolVar(&flags.DryRun, "dry-run", false, "Show what would be learned without saving")
-	fs.StringVar(&flags.Provider, "provider", "", "Only consider one provider (walmart, costco, amazon, target)")
+	fs.StringVar(&flags.Provider, "provider", "", "Only consider one provider (walmart, costco, amazon, target, homedepot)")
 	fs.BoolVar(&flags.Yes, "yes", false, "Apply without the confirmation prompt")
 	fs.BoolVar(&flags.IncludeMultiItem, "include-multi-item", false, "Also learn from whole-order recategorizations of multi-item orders")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose debug logging")

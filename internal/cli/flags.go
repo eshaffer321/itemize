@@ -50,7 +50,7 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
 	fs.StringVar(&flags.OrderID, "order-id", "", "Process only this specific order ID (limits blast radius)")
 	fs.StringVar(&flags.Account, "account", "", "Amazon cookie account name (overrides AMAZON_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
-	fs.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit Amazon cookie file (overrides AMAZON_COOKIE_FILE)")
+	fs.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit cookie file for amazon (overrides AMAZON_COOKIE_FILE) or homedepot (overrides HOMEDEPOT_COOKIE_FILE)")
 	fs.BoolVar(&flags.ListAccounts, "list-accounts", false, "List saved Amazon cookie accounts and exit")
 	fs.StringVar(&flags.ImportBrowserProfile, "import-browser-profile", "", "Import Amazon cookies from this Chromium/Playwright browser profile and exit")
 	fs.StringVar(&flags.PlaywrightRoot, "playwright-root", "", "Directory containing node_modules/playwright for Amazon cookie import")
@@ -132,7 +132,7 @@ Advanced authentication:
   -import-browser-profile string
                             Import cookies from a specific Chromium/Playwright profile
   -playwright-root string   Directory containing node_modules/playwright
-  -cookie-file string       Explicit Amazon cookie file
+  -cookie-file string       Explicit Amazon or Home Depot cookie file
   -headless                 Run profile import headlessly
   -skip-auth-check          Skip validation after importing cookies
 

@@ -289,7 +289,7 @@ its local deduplication state so it can be re-synced without -force.
 
 Flags:
   -last            Revert the most recently processed non-dry-run order
-  -provider name   Filter -last to a specific provider (walmart, costco, amazon, target)
+  -provider name   Filter -last to a specific provider (walmart, costco, amazon, target, homedepot)
   -dry-run         Preview planned Monarch and database changes without writing
   -yes             Apply changes without an interactive confirmation prompt
   -verbose         Enable verbose debug logging

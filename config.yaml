@@ -59,6 +59,16 @@ providers:
     # account_owners:
     #   default: "Shared"
 
+  homedepot:
+    enabled: true
+    rate_limit: 1s        # pause between order-detail requests (rate-limited requests also back off and retry)
+    lookback_days: 14     # used by `itemize sync`
+    max_orders: 0
+    # Optional override; empty means ~/.homedepot-api/cookies.json.
+    cookie_file: "${HOMEDEPOT_COOKIE_FILE}"
+    # Optional Monarch transaction owner (saved to ~/.itemize/owners.yaml by `itemize owners set`):
+    # owner: ""
+
 # Monarch API configuration (browser session cookie — see README)
 monarch:
   cookie: "${MONARCH_COOKIE}"

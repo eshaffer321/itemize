@@ -509,3 +509,12 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 		assert.NotContains(t, joined, sensitive, "sensitive value %q must be scrubbed", sensitive)
 	}
 }
+
+func TestScrubEvent_RedactsHomeDepotOrderIDs(t *testing.T) {
+	for _, id := range []string{"WN00000001", "wn00000001", "WD00000000", "H0100-123456", "hd-instore-100-7-2026-02-03-1234"} {
+		event := &sentry.Event{Exception: []sentry.Exception{{Value: "failed to fetch order " + id + ": home depot order " + id + " not found"}}}
+		got := scrubEvent(event, nil).Exception[0].Value
+		assert.NotContains(t, got, id)
+		assert.Contains(t, got, "not found")
+	}
+}

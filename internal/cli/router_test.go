@@ -697,7 +697,7 @@ func TestRouter_Undo(t *testing.T) {
 }
 
 func TestRouter_ProviderSyncAndValidation(t *testing.T) {
-	for _, provider := range []string{"costco", "walmart", "amazon", "target"} {
+	for _, provider := range []string{"costco", "walmart", "amazon", "target", "homedepot"} {
 		t.Run("standard sync "+provider, func(t *testing.T) {
 			var gotProvider string
 			var gotFlags SyncFlags

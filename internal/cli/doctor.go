@@ -247,6 +247,8 @@ func checkConcreteProvider(
 		return checkAmazonDoctor(ctx, cfg, target, offline, baseLogger)
 	case targets.ProviderTarget:
 		return checkTargetDoctor(ctx, target, offline, baseLogger)
+	case targets.ProviderHomeDepot:
+		return checkHomeDepotDoctor(ctx, cfg, offline, baseLogger)
 	default:
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
@@ -354,6 +356,29 @@ func checkWalmartDoctor(ctx context.Context, cfg *config.Config, offline bool, b
 			Detail: cleanProviderError(targets.ProviderWalmart, err),
 			Fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
 		}
+	}
+	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}
+}
+
+func checkHomeDepotDoctor(ctx context.Context, cfg *config.Config, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
+	cookieFile := strings.TrimSpace(cfg.Providers.HomeDepot.CookieFile)
+	fix := targets.FixCommand(targets.ProviderHomeDepot, "", cookieFile)
+	ok, detail := HasHomeDepotCredentials(cfg)
+	if !ok {
+		return doctor.ProviderOutcome{Status: doctor.StatusFail, Detail: detail, Fix: fix}
+	}
+	if offline {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusOK,
+			Detail: fmt.Sprintf("cookies file present (%s, offline)", detail),
+		}
+	}
+	provider, err := NewHomeDepotProviderWithLogger(cfg, baseLogger)
+	if err != nil {
+		return doctor.ProviderOutcome{Status: doctor.StatusFail, Detail: cleanProviderError(targets.ProviderHomeDepot, err), Fix: fix}
+	}
+	if err := provider.HealthCheck(ctx); err != nil {
+		return doctor.ProviderOutcome{Status: doctor.StatusFail, Detail: cleanProviderError(targets.ProviderHomeDepot, err), Fix: fix}
 	}
 	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}
 }
@@ -473,6 +498,8 @@ func cleanProviderError(provider string, err error) string {
 	}
 	msg = strings.TrimPrefix(msg, "health check failed: ")
 	msg = strings.TrimPrefix(msg, "walmart health check failed: ")
+	msg = strings.TrimPrefix(msg, "home depot health check failed: ")
+	msg = strings.TrimPrefix(msg, "failed to create Home Depot client: ")
 	return msg
 }
 

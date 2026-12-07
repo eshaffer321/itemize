@@ -2,7 +2,7 @@ package dto
 
 // StartSyncRequest is the request body for starting a sync.
 type StartSyncRequest struct {
-	Provider     string `json:"provider"`          // "walmart", "costco", "amazon", "target"
+	Provider     string `json:"provider"`          // "walmart", "costco", "amazon", "target", "homedepot"
 	Account      string `json:"account,omitempty"` // Optional: saved account name ("amazon" and "target")
 	DryRun       bool   `json:"dry_run"`           // Preview mode
 	LookbackDays int    `json:"lookback_days"`     // How many days to look back (default 14)

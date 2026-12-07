@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	hdgo "github.com/fnziman/homedepot-go"
+	hdgo "github.com/keithah/homedepot-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -15,18 +15,25 @@ import (
 
 // mockClient implements the hdClient interface with configurable behavior.
 type mockClient struct {
-	listErr        error
-	summaries      []hdgo.OrderSummary
-	details        map[string]hdgo.OrderDetail // keyed by summary orderNumber or transactionId
-	detailErrs     map[string]error
-	healthErr      error
-	listCalls      int
-	getOrderCalls  int
-	healthCalls    int
+	listErr       error
+	summaries     []hdgo.OrderSummary
+	details       map[string]hdgo.OrderDetail // keyed by summary orderNumber or transactionId
+	detailErrs    map[string]error
+	detailErrSeq  map[string][]error            // consumed one per call before falling back to details/detailErrs
+	detailSeq     map[string][]hdgo.OrderDetail // consumed one per call before falling back to details
+	healthErr     error
+	listCalls     int
+	listStart     time.Time
+	listEnd       time.Time
+	getOrderCalls int
+	healthCalls   int
+
+	keepEmptyDetails bool // return details without items as they are
 }
 
-func (m *mockClient) ListOrders(_ context.Context, _, _ time.Time) ([]hdgo.OrderSummary, error) {
+func (m *mockClient) ListOrders(_ context.Context, start, end time.Time) ([]hdgo.OrderSummary, error) {
 	m.listCalls++
+	m.listStart, m.listEnd = start, end
 	if m.listErr != nil {
 		return nil, m.listErr
 	}
@@ -36,13 +43,32 @@ func (m *mockClient) ListOrders(_ context.Context, _, _ time.Time) ([]hdgo.Order
 func (m *mockClient) GetOrder(_ context.Context, s hdgo.OrderSummary) (hdgo.OrderDetail, error) {
 	m.getOrderCalls++
 	key := summaryKey(s)
+	if seq := m.detailErrSeq[key]; len(seq) > 0 {
+		m.detailErrSeq[key] = seq[1:]
+		if seq[0] != nil {
+			return hdgo.OrderDetail{}, seq[0]
+		}
+	}
 	if err := m.detailErrs[key]; err != nil {
 		return hdgo.OrderDetail{}, err
 	}
+	if seq := m.detailSeq[key]; len(seq) > 0 {
+		m.detailSeq[key] = seq[1:]
+		return m.withItems(seq[0]), nil
+	}
 	if d, ok := m.details[key]; ok {
-		return d, nil
+		return m.withItems(d), nil
 	}
 	return hdgo.OrderDetail{}, errors.New("no fixture for " + key)
+}
+
+// withItems gives fixtures that don't care about items one sample line, since
+// the provider rejects charged orders without any.
+func (m *mockClient) withItems(d hdgo.OrderDetail) hdgo.OrderDetail {
+	if !m.keepEmptyDetails && len(d.AllLineItems()) == 0 {
+		d.FulfillmentGroups = []hdgo.FulfillmentGroup{{LineItems: []hdgo.LineItem{{Description: "Sample Item", CurrentQuantity: 1}}}}
+	}
+	return d
 }
 
 func (m *mockClient) HealthCheck(_ context.Context) error {
@@ -76,7 +102,7 @@ func TestProvider_Capabilities(t *testing.T) {
 func TestProvider_FetchOrders_HappyPath(t *testing.T) {
 	summaries := []hdgo.OrderSummary{
 		{OrderOrigin: "online", OrderNumbers: []string{"WD-000-0001"}, SalesDate: "2026-07-01T00:00:00Z", TotalAmount: 42.99},
-		{OrderOrigin: "instore", StoreNumber: "0000", TransactionID: "TXN-000-0001", SalesDate: "2026-07-02T00:00:00Z", TotalAmount: 27.50},
+		{OrderOrigin: "instore", StoreNumber: "0000", RegisterNumber: "01", TransactionID: "TXN-000-0001", SalesDate: "2026-07-02T00:00:00Z", TotalAmount: 27.50},
 	}
 	details := map[string]hdgo.OrderDetail{
 		"WD-000-0001": {
@@ -95,7 +121,7 @@ func TestProvider_FetchOrders_HappyPath(t *testing.T) {
 		},
 	}
 	m := &mockClient{summaries: summaries, details: details}
-	p := newProvider(m, nil)
+	p := newTestProvider(m)
 
 	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, -1, 0),
@@ -111,22 +137,22 @@ func TestProvider_FetchOrders_HappyPath(t *testing.T) {
 	assert.Equal(t, "WD-000-0001", orders[0].GetID())
 	assert.InDelta(t, 42.99, orders[0].GetTotal(), 0.001)
 
-	// Second order — in-store — uses composite ID because orderNumber is empty.
-	assert.Equal(t, "hd-instore-0000-TXN-000-0001", orders[1].GetID())
+	// Second order — in-store — uses the full receipt identity because orderNumber is empty.
+	assert.Equal(t, "hd-instore-0000-01-2026-07-02-TXN-000-0001", orders[1].GetID())
 	assert.InDelta(t, 27.50, orders[1].GetTotal(), 0.001)
 }
 
 func TestProvider_FetchOrders_MaxOrdersCap(t *testing.T) {
 	summaries := []hdgo.OrderSummary{
-		{OrderOrigin: "online", OrderNumbers: []string{"A"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"B"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"C"}},
+		{OrderOrigin: "online", OrderNumbers: []string{"A"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"B"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"C"}, TotalAmount: 10},
 	}
 	details := map[string]hdgo.OrderDetail{
 		"A": {OrderNumber: "A"}, "B": {OrderNumber: "B"}, "C": {OrderNumber: "C"},
 	}
 	m := &mockClient{summaries: summaries, details: details}
-	p := newProvider(m, nil)
+	p := newTestProvider(m)
 
 	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, -1, 0),
@@ -140,20 +166,21 @@ func TestProvider_FetchOrders_MaxOrdersCap(t *testing.T) {
 }
 
 func TestProvider_FetchOrders_ListError(t *testing.T) {
-	m := &mockClient{listErr: errors.New("boom")}
-	p := newProvider(m, nil)
+	m := &mockClient{listErr: &hdgo.APIError{StatusCode: 502, Body: "boom"}}
+	p := newTestProvider(m)
 
 	_, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "boom")
+	assert.Contains(t, err.Error(), "status 502")
+	assert.NotContains(t, err.Error(), "boom")
 	assert.Equal(t, 0, m.getOrderCalls)
 }
 
 func TestProvider_FetchOrders_SkipsFailedDetail(t *testing.T) {
 	summaries := []hdgo.OrderSummary{
-		{OrderOrigin: "online", OrderNumbers: []string{"OK"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"BAD"}},
-		{OrderOrigin: "online", OrderNumbers: []string{"ALSO_OK"}},
+		{OrderOrigin: "online", OrderNumbers: []string{"OK"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"BAD"}, TotalAmount: 10},
+		{OrderOrigin: "online", OrderNumbers: []string{"ALSO_OK"}, TotalAmount: 10},
 	}
 	m := &mockClient{
 		summaries: summaries,
@@ -163,7 +190,7 @@ func TestProvider_FetchOrders_SkipsFailedDetail(t *testing.T) {
 		},
 		detailErrs: map[string]error{"BAD": errors.New("detail failed")},
 	}
-	p := newProvider(m, nil)
+	p := newTestProvider(m)
 
 	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
 	require.NoError(t, err)
@@ -175,7 +202,7 @@ func TestProvider_FetchOrders_ContextCancelled(t *testing.T) {
 	cancel() // pre-cancel
 
 	m := &mockClient{summaries: []hdgo.OrderSummary{{OrderNumbers: []string{"X"}, OrderOrigin: "online"}}}
-	p := newProvider(m, nil)
+	p := newTestProvider(m)
 
 	orders, err := p.FetchOrders(ctx, providers.FetchOptions{})
 	require.Error(t, err)
@@ -185,17 +212,18 @@ func TestProvider_FetchOrders_ContextCancelled(t *testing.T) {
 
 func TestProvider_HealthCheck(t *testing.T) {
 	m := &mockClient{}
-	p := newProvider(m, nil)
+	p := newTestProvider(m)
 	assert.NoError(t, p.HealthCheck(context.Background()))
 	assert.Equal(t, 1, m.healthCalls)
 }
 
 func TestProvider_HealthCheck_Error(t *testing.T) {
-	m := &mockClient{healthErr: errors.New("nope")}
-	p := newProvider(m, nil)
+	m := &mockClient{healthErr: &hdgo.AuthError{StatusCode: 401, Body: "nope"}}
+	p := newTestProvider(m)
 	err := p.HealthCheck(context.Background())
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "nope")
+	assert.Contains(t, err.Error(), "auth failed")
+	assert.NotContains(t, err.Error(), "nope", "response bodies must not leak into errors")
 }
 
 func TestProvider_HealthCheck_NilClient(t *testing.T) {
@@ -203,13 +231,6 @@ func TestProvider_HealthCheck_NilClient(t *testing.T) {
 	err := p.HealthCheck(context.Background())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not initialized")
-}
-
-func TestProvider_GetOrderDetails_NotSupported(t *testing.T) {
-	p := newProvider(&mockClient{}, nil)
-	_, err := p.GetOrderDetails(context.Background(), "WD-000-0001")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "not supported")
 }
 
 func TestSummaryRef(t *testing.T) {

@@ -169,6 +169,12 @@ When Walmart splits a single order across multiple deliveries or card charges, `
 
 ---
 
+## Home Depot
+
+Home Depot uses browser cookie replay: export your logged-in homedepot.com cookies to `~/.homedepot-api/cookies.json` (or set `HOMEDEPOT_COOKIE_FILE`). Online orders and in-store receipts are both synced. Full walkthrough, config, and troubleshooting: [docs/homedepot-specifics.md](homedepot-specifics.md).
+
+---
+
 ## AI login (OpenRouter and ChatGPT)
 
 For 1-click browser sign-in without provisioning a developer API key manually, `itemize` supports OAuth PKCE logins stored in your OS keyring (with a `0600` JSON file fallback on macOS and Linux; Windows requires the OS keyring):

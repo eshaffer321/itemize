@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	hdgo "github.com/fnziman/homedepot-go"
+	hdgo "github.com/keithah/homedepot-go"
 	"github.com/stretchr/testify/assert"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -20,10 +20,10 @@ func TestOrder_GetID_OnlineUsesOrderNumber(t *testing.T) {
 
 func TestOrder_GetID_InstoreUsesComposite(t *testing.T) {
 	o := &Order{
-		summary: hdgo.OrderSummary{StoreNumber: "0100", TransactionID: "TXN-42", OrderOrigin: "instore"},
+		summary: hdgo.OrderSummary{StoreNumber: "0100", RegisterNumber: "07", SalesDate: "2026-07-02T15:04:05Z", TransactionID: "TXN-42", OrderOrigin: "instore"},
 		detail:  hdgo.OrderDetail{OrderNumber: "", OrderOrigin: "instore"},
 	}
-	assert.Equal(t, "hd-instore-0100-TXN-42", o.GetID())
+	assert.Equal(t, "hd-instore-0100-07-2026-07-02-TXN-42", o.GetID())
 }
 
 func TestOrder_GetID_EmptyWhenNoIdentifier(t *testing.T) {
@@ -94,7 +94,7 @@ func TestOrder_GetItems_FlattensAcrossFulfillmentGroups(t *testing.T) {
 
 func TestOrder_GetProviderName(t *testing.T) {
 	o := &Order{}
-	assert.Equal(t, "Home Depot", o.GetProviderName())
+	assert.Equal(t, "homedepot", o.GetProviderName(), "must equal the CLI/rule provider key, like walmart")
 }
 
 func TestOrder_GetRawData(t *testing.T) {

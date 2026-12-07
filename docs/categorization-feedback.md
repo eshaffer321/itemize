@@ -70,7 +70,7 @@ itemize learn -include-multi-item            # opt in to whole-order evidence
 | :--- | :--- | :--- |
 | `-days` | `30` | Look back over orders processed in the last N days |
 | `-dry-run` | `false` | Print proposals; write nothing |
-| `-provider` | all | `walmart`, `costco`, `amazon`, `target` |
+| `-provider` | all | `walmart`, `costco`, `amazon`, `target`, `homedepot` |
 | `-yes` | `false` | Skip the `[y/N]` prompt. Without a terminal and without `-yes` (or `-dry-run`) the command errors before any network call |
 | `-include-multi-item` | `false` | Also learn when a whole multi-item order/split was recategorized |
 
