@@ -308,7 +308,7 @@ func (h *AmazonHandler) ProcessOrder(
 			"provider_charge_sum", validation.BankChargesSum,
 			"expected", validation.ExpectedSum)
 
-		discovered, discoverErr := h.discoverMonarchTransactions(order, validation, monarchTxns, usedTxnIDs, bankCharges)
+		discovered, discoverErr := h.discoverMonarchTransactions(order, validation, nonBankAmount, monarchTxns, usedTxnIDs, bankCharges)
 		if discoverErr != nil {
 			h.logWarn("Charge validation failed and Monarch discovery found no match",
 				"order_id", order.GetID(),
@@ -606,45 +606,25 @@ func (h *AmazonHandler) matchReportedCharges(
 //
 // When nonBankAmount > 0, GetNonBankAmount includes both real payment
 // reductions (gift cards, Visa points) and non-reducing entries (promotional
-// credits/rewards). Rather than guess between ExpectedSum and order.GetTotal(),
-// discovery checks both targets and skips if both match ambiguously.
+// credits/rewards). Because subset discovery cannot know whether the true bank
+// total is ExpectedSum or order.GetTotal() while charges are still missing,
+// discovery is skipped until Amazon reports all card charges.
 func (h *AmazonHandler) discoverMonarchTransactions(
 	order AmazonOrder,
 	validation *validator.ChargeValidation,
+	nonBankAmount float64,
 	monarchTxns []*monarch.Transaction,
 	usedTxnIDs map[string]bool,
 	bankCharges []float64,
 ) ([]*monarch.Transaction, error) {
-	runSearch := func(targetOrder providers.Order) ([]*monarch.Transaction, error) {
-		if validation.BankChargesSum < targetOrder.GetTotal() {
-			return h.matcher.FindSubsetByTotalIncludingAll(targetOrder, monarchTxns, usedTxnIDs, bankCharges)
-		}
-		return h.matcher.FindSubsetByTotalIncluding(targetOrder, monarchTxns, usedTxnIDs, bankCharges)
+	if nonBankAmount > 0 {
+		return nil, fmt.Errorf("skipping Monarch-side discovery with non-bank amount $%.2f (expected bank total is ambiguous between $%.2f and $%.2f)",
+			nonBankAmount, validation.ExpectedSum, order.GetTotal())
 	}
-
-	hasDistinctExpected := validation.ExpectedSum > 0 && math.Abs(validation.ExpectedSum-order.GetTotal()) > 0.005
-	if !hasDistinctExpected {
-		return runSearch(order)
+	if validation.BankChargesSum < order.GetTotal() {
+		return h.matcher.FindSubsetByTotalIncludingAll(order, monarchTxns, usedTxnIDs, bankCharges)
 	}
-
-	expectedOrder := &bankChargeOrder{
-		Order:      order,
-		bankCharge: validation.ExpectedSum,
-	}
-	expectedMatches, expectedErr := runSearch(expectedOrder)
-	fullMatches, fullErr := runSearch(order)
-
-	switch {
-	case expectedErr == nil && fullErr == nil:
-		return nil, fmt.Errorf("ambiguous non-bank discovery: subsets match both bank total $%.2f and order total $%.2f",
-			validation.ExpectedSum, order.GetTotal())
-	case expectedErr == nil:
-		return expectedMatches, nil
-	case fullErr == nil:
-		return fullMatches, nil
-	default:
-		return nil, expectedErr
-	}
+	return h.matcher.FindSubsetByTotalIncluding(order, monarchTxns, usedTxnIDs, bankCharges)
 }
 
 func sumMatchedTransactions(txns []*monarch.Transaction) float64 {
