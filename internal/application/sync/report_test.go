@@ -168,6 +168,10 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 		p := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "payment pending"}, nil, catNames, freshNow)
 		assert.Equal(t, OutcomePending, p.Outcome)
 
+		pPosting := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAwaitingPosting}, nil, catNames, staleNow)
+		assert.Equal(t, OutcomePending, pPosting.Outcome)
+		assert.Equal(t, handlers.SkipReasonAwaitingPosting, pPosting.Reason)
+
 		s := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "transaction already has splits"}, nil, catNames, freshNow)
 		assert.Equal(t, OutcomeSkipped, s.Outcome)
 

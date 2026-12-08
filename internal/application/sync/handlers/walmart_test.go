@@ -615,11 +615,12 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_DoesNotConsolidatePendingTran
 	monarchClient := &walmartTestMonarch{}
 	handler := createTestWalmartHandler(t, splitter, consolidator, monarchClient)
 
+	usedTxnIDs := make(map[string]bool)
 	result, err := handler.ProcessOrder(
 		context.Background(),
 		order,
 		txns,
-		make(map[string]bool),
+		usedTxnIDs,
 		nil,
 		nil,
 		false,
@@ -627,11 +628,42 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_DoesNotConsolidatePendingTran
 
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
-	assert.Equal(t, "payment pending", result.SkipReason)
+	assert.Equal(t, SkipReasonAwaitingPosting, result.SkipReason)
+	assert.Empty(t, usedTxnIDs, "pending multi-delivery order must not claim transactions")
 	assert.Empty(t, consolidator.receivedTransactions)
 	assert.Empty(t, splitter.calls)
 	assert.False(t, monarchClient.updateCalled)
 	assert.False(t, monarchClient.updateSplitsCaled)
+}
+
+func TestWalmartHandler_ProcessOrder_MultiDelivery_AggregateFallbackPendingDoesNotLeakUsedTxnIDs(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	order := &walmartTestOrder{
+		id:             "ORDER-AGG-PENDING",
+		date:           orderDate,
+		total:          100.00,
+		subtotal:       95.00,
+		tax:            5.00,
+		items:          []providers.OrderItem{&walmartTestItem{name: "Item", price: 95.00, quantity: 1}},
+		charges:        []float64{60.00, 40.00},
+		isMultiDeliver: true,
+	}
+	// Bank re-split the $100 order into $70 + $30 (one pending), triggering subset fallback.
+	txns := []*monarch.Transaction{
+		{ID: "agg-1", Amount: -70.00, Date: walmartToMonarchDate(orderDate), Pending: false},
+		{ID: "agg-2", Amount: -30.00, Date: walmartToMonarchDate(orderDate.AddDate(0, 0, 1)), Pending: true},
+	}
+	consolidator := &walmartTestConsolidator{}
+	handler := createTestWalmartHandler(t, &walmartTestSplitter{}, consolidator, &walmartTestMonarch{})
+	usedTxnIDs := make(map[string]bool)
+
+	result, err := handler.ProcessOrder(context.Background(), order, txns, usedTxnIDs, nil, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, result.Skipped)
+	assert.Equal(t, SkipReasonAwaitingPosting, result.SkipReason)
+	assert.Empty(t, usedTxnIDs, "pending aggregate fallback must not claim transactions")
+	assert.Empty(t, consolidator.receivedTransactions)
 }
 
 func TestWalmartHandler_ProcessOrder_MultiDelivery_FallsBackToAggregateTransaction(t *testing.T) {

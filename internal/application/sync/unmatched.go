@@ -77,7 +77,7 @@ func IsPermanentSkipReason(reason string) bool {
 func IsUnmatchedSkipReason(reason string) bool {
 	r := strings.TrimSpace(reason)
 	switch {
-	case r == "payment pending":
+	case r == "payment pending" || r == handlers.SkipReasonAwaitingPosting:
 		return true
 	case r == "no matching transaction found":
 		return true

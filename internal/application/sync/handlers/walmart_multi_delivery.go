@@ -66,19 +66,22 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		return result, nil
 	}
 
-	// Extract matched transactions
+	// Extract matched transactions without claiming usedTxnIDs until we confirm
+	// none are pending (a skipped pending order must not lock transactions).
 	var matchedTxns []*monarch.Transaction
 	for _, match := range multiResult.Matches {
 		matchedTxns = append(matchedTxns, match.Transaction)
-		usedTxnIDs[match.Transaction.ID] = true
 	}
 	if hasPendingTransaction(matchedTxns) {
 		result.Skipped = true
-		result.SkipReason = "payment pending"
+		result.SkipReason = SkipReasonAwaitingPosting
 		h.logInfo("Waiting for all Walmart charges to post before consolidation",
 			"order_id", order.GetID(),
 			"transaction_count", len(matchedTxns))
 		return result, nil
+	}
+	for _, tx := range matchedTxns {
+		usedTxnIDs[tx.ID] = true
 	}
 
 	h.logInfo("Matched all transactions for multi-delivery order",
@@ -147,20 +150,16 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 		return nil, nil
 	}
 
-	for _, txn := range matchedTxns {
-		usedTxnIDs[txn.ID] = true
-	}
-
 	if len(matchedTxns) == 1 {
 		recoveryTxns := interruptedConsolidationTransactions(matchedTxns[0], partialMatches, charges, ledgerTotal)
 		if len(recoveryTxns) > 1 {
 			if hasPendingTransaction(recoveryTxns) {
-				return &ProcessResult{Skipped: true, SkipReason: "payment pending"}, nil
+				return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
 			}
 			if h.consolidator == nil {
 				return nil, fmt.Errorf("interrupted consolidation found %d undeleted transactions but consolidator is not configured", len(recoveryTxns)-1)
 			}
-			for _, txn := range recoveryTxns[1:] {
+			for _, txn := range recoveryTxns {
 				usedTxnIDs[txn.ID] = true
 			}
 			h.logInfo("Resuming interrupted multi-delivery consolidation",
@@ -189,6 +188,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 			return res, nil
 		}
 
+		usedTxnIDs[matchedTxns[0].ID] = true
 		h.logInfo("Matched multi-delivery order by aggregate ledger total",
 			"order_id", order.GetID(),
 			"ledger_charge_count", len(charges),
@@ -201,7 +201,10 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 		return nil, fmt.Errorf("aggregate match found %d transactions but consolidator is not configured", len(matchedTxns))
 	}
 	if hasPendingTransaction(matchedTxns) {
-		return &ProcessResult{Skipped: true, SkipReason: "payment pending"}, nil
+		return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
+	}
+	for _, txn := range matchedTxns {
+		usedTxnIDs[txn.ID] = true
 	}
 
 	h.logInfo("Matched multi-delivery order by aggregate transaction subset",

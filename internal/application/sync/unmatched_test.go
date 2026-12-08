@@ -207,6 +207,7 @@ func TestUnmatchedHelpers_RetryCommandAndSkipClassification(t *testing.T) {
 	assert.Equal(t, "itemize costco -days 10", FormatRetryCommand("costco", "ignored", 10))
 
 	assert.True(t, IsUnmatchedSkipReason("payment pending"))
+	assert.True(t, IsUnmatchedSkipReason(handlers.SkipReasonAwaitingPosting))
 	assert.True(t, IsUnmatchedSkipReason("no matching transaction found"))
 	assert.True(t, IsUnmatchedSkipReason("no matching transaction found for ledger amount"))
 	assert.True(t, IsUnmatchedSkipReason("could not find all transactions: expected 2, found 0"))
