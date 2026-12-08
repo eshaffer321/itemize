@@ -73,7 +73,7 @@ If Monarch applied an order's splits but the sync stopped before it recorded the
 Only a saved order record linked an order to its splits. The split request that itemize logs before each write was never read back.
 
 **Fix Applied:**
-Before matching an unrecorded order, sync looks for a split it started for that order and reads the transaction from Monarch. If the amounts, categories and notes are the ones itemize sent, it records the order without categorizing or splitting again, and undo works from then on. If they differ, the splits are treated as yours and the order is skipped. If Monarch cannot be read, the order fails and the next sync tries again.
+Before matching an unrecorded order, sync looks for a split it started for that order and reads the transaction from Monarch. If the amounts, categories and notes are the ones itemize sent, it records the order without categorizing or splitting again, and undo works from then on. If they differ, the splits are treated as yours and the order is skipped. If Monarch cannot be read, the order fails and the next sync tries again. A dry run, too, counts a recovered transaction as that order's, so no other order recovers it in the same run (`TestRun_DryRunRecoveryClaimsSkippedTransaction`).
 
 **Behavior Change:**
 If the sync stopped before it logged whether the order needs review, the recovered order is marked for review (unless `review_low_confidence` is off).
@@ -81,7 +81,7 @@ If the sync stopped before it logged whether the order needs review, the recover
 **Remaining Limits:**
 - Undo works only after another sync has recovered the order, so the order must be within that sync's `-days` window. `-force` skips recovery.
 - If the recovered transaction is still pending and you edit its splits before it posts, the next sync after it posts restores itemize's splits, as for any pending order.
-- An order waits for a later sync if another order reserved its transaction in the same run. With several accounts of one retailer, `itemize sync` can repeat this every time. Sync the order's account on its own with the provider's command and `-account`.
+- An order waits for a later sync if another order reserved its transaction in the same run. With several accounts of one retailer, `itemize sync` can repeat this every time. If the other order's match was never saved (a dry run, or a match whose record failed to save), sync the order's account on its own with the provider's command and `-account`. If the other order recorded the transaction, that does not help: recovery and matching both leave a recorded transaction alone. Check in Monarch which order the transaction belongs to; if it is not the other order's, `itemize undo` that order, then sync again.
 - Amazon and Walmart orders are not recovered, because they can span several transactions.
 - An order whose splits differ is skipped on every sync, even if the first match was wrong and its real transaction posts later. Categorize or split that transaction by hand in Monarch. `-force` is not a reliable way out: it picks the closest date, which can be the same transaction again. If it does move the order, undo also restores the first transaction and removes your splits from it.
 - Splits you made yourself count as itemize's if their amounts, categories and notes are all the same as in a request that itemize logged but never completed. Monarch does not say who made a split.

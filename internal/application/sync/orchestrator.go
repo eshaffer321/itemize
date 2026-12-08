@@ -181,6 +181,7 @@ func (o *Orchestrator) processOrderWithReport(
 		recovered, notOurs, err := o.findStartedSplit(ctx, order, usedTransactionIDs)
 		if err == nil && recovered != nil {
 			usedTransactionIDs[recovered.transaction.ID] = true
+			delete(o.skippedSplits, recovered.transaction.ID) // now this order's, also in a dry run
 			record := o.recoveredRecord(order, recovered)
 			if !opts.DryRun {
 				err = o.finishRecoveredSplit(ctx, order, recovered, record)

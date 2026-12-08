@@ -451,3 +451,31 @@ func TestRun_RecoveryMetadataFailureIsRetried(t *testing.T) {
 	assert.True(t, f.credit.NeedsReview)
 	assert.NotContains(t, f.txSvc.calls, "update_splits:CREDIT")
 }
+
+// In a dry run, a transaction recovered for one order must not stay open to a
+// third order because an earlier order was only skipped on it.
+func TestRun_DryRunRecoveryClaimsSkippedTransaction(t *testing.T) {
+	f := newInterruptedSplit(t, "0.95", func(f *interruptedSplit) { f.txSvc.hideSplitParents = false })
+	original := f.prov.orders[0].(*mockSimpleOrder)
+	newer, third := *original, *original
+	newer.id, third.id = "homedepot-refund:WN2", "homedepot-refund:WN3"
+	f.prov.orders = []providers.Order{&newer, original, &third}
+
+	// WN3 has the same logged split as the interrupted order.
+	snaps, err := f.store.GetTransactionSnapshots(interruptedOrderID)
+	require.NoError(t, err)
+	calls, err := f.store.GetAPICallsByOrderID(interruptedOrderID)
+	require.NoError(t, err)
+	for _, snap := range snaps {
+		snap.ID, snap.OrderID = 0, third.id
+		require.NoError(t, f.store.SaveTransactionSnapshot(&snap))
+	}
+	for _, call := range calls {
+		call.OrderID = third.id
+		require.NoError(t, f.store.LogAPICall(&call))
+	}
+
+	res := f.run(t, Options{DryRun: true})
+	assert.Equal(t, 1, res.ProcessedCount)
+	assert.Empty(t, f.txSvc.calls)
+}
