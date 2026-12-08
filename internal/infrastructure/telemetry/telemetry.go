@@ -19,7 +19,9 @@ import (
 const (
 	sentryPlaceholder  = "SENTRY_DSN_PLACEHOLDER"
 	posthogPlaceholder = "POSTHOG_API_KEY_PLACEHOLDER"
-	telemetryModule    = "github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
+	repoModulePrefix   = "github.com/eshaffer321/itemize/"
+	telemetryModule    = repoModulePrefix + "internal/infrastructure/telemetry"
+	flushTimeout       = 2 * time.Second
 )
 
 // Public client-side ingestion keys (overrideable at build time via -ldflags).
@@ -157,18 +159,50 @@ func Init() func() {
 	_, _ = fmt.Fprintln(os.Stderr, "Telemetry enabled. Set ITEMIZE_NO_TELEMETRY=1 to opt out. See https://github.com/eshaffer321/itemize#telemetry")
 
 	return func() {
-		if phClient != nil {
-			phClient.Flush(2 * time.Second)
-		}
+		var sentryFlush func(time.Duration) bool
 		if sentryOK {
-			sentry.Flush(2 * time.Second)
+			sentryFlush = sentry.Flush
 		}
+		flushBackends(flushTimeout, phClient, sentryFlush)
 		stateMu.Lock()
 		if activePostHog == phClient {
 			activePostHog = nil
 		}
 		activeInstallID = ""
 		stateMu.Unlock()
+	}
+}
+
+// flushBackends flushes PostHog and Sentry concurrently under a single shared
+// deadline so shutdown never exceeds timeout even when both backends stall.
+func flushBackends(timeout time.Duration, ph *posthogClient, flushSentry func(time.Duration) bool) {
+	var wg gosync.WaitGroup
+	if ph != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ph.Flush(timeout)
+		}()
+	}
+	if flushSentry != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			flushSentry(timeout)
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
 	}
 }
 
@@ -431,8 +465,8 @@ func scrubEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 func scrubStacktrace(st *sentry.Stacktrace) {
 	for i := range st.Frames {
 		frame := &st.Frames[i]
-		frame.Filename = scrubFramePath(frame.Filename)
-		frame.AbsPath = scrubFramePath(frame.AbsPath)
+		frame.Filename = scrubFramePath(frame.Filename, frame.Module)
+		frame.AbsPath = scrubFramePath(frame.AbsPath, frame.Module)
 		if frame.Module == telemetryModule || strings.HasSuffix(frame.Filename, "internal/infrastructure/telemetry/telemetry.go") {
 			frame.InApp = false
 		}
@@ -440,21 +474,34 @@ func scrubStacktrace(st *sentry.Stacktrace) {
 }
 
 // scrubFramePath strips local workstation/absolute path prefixes from stack
-// frames while preserving repo-relative Go paths (cmd/, internal/, pkg/) and
-// already-relative paths so Sentry groups issues consistently across worktrees
-// and never stores OS usernames or local directory structure.
-func scrubFramePath(p string) string {
+// frames while preserving repo-relative Go paths (cmd/, internal/, pkg/) only
+// when the frame's module confirms the repository boundary. Already-relative
+// paths stay unchanged, and all other absolute paths collapse to a basename-only
+// placeholder so OS usernames and clone directories never reach Sentry.
+func scrubFramePath(p, module string) string {
 	if p == "" {
 		return p
 	}
 	normalized := filepath.ToSlash(p)
-	for _, anchor := range []string{"/cmd/", "/internal/", "/pkg/"} {
-		if idx := strings.Index(normalized, anchor); idx >= 0 {
-			return normalized[idx+1:]
+	base := filepath.Base(normalized)
+
+	if strings.HasPrefix(module, repoModulePrefix) {
+		pkgRel := strings.TrimPrefix(module, repoModulePrefix)
+		candidate := pkgRel + "/" + base
+		if normalized == candidate || strings.HasSuffix(normalized, "/"+candidate) {
+			return candidate
+		}
+	} else if module == "main" {
+		if idx := strings.LastIndex(normalized, "/cmd/"); idx >= 0 {
+			suffix := normalized[idx+len("/cmd/"):]
+			if strings.Count(suffix, "/") == 1 {
+				return "cmd/" + suffix
+			}
 		}
 	}
+
 	if homePathPattern.MatchString(normalized) || strings.HasPrefix(normalized, "/") || filepath.IsAbs(p) || isWindowsAbsPath(normalized) {
-		return "[path]/" + filepath.Base(normalized)
+		return "[path]/" + base
 	}
 	return p
 }

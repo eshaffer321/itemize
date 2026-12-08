@@ -311,6 +311,20 @@ func TestScrubEvent_StripsGraphQLContextAndStacktraceHomePaths(t *testing.T) {
 							Function: "helper",
 							InApp:    false,
 						},
+						{
+							Filename: "/Users/me/cmd/itemize/internal/cli/x.go",
+							AbsPath:  "/Users/me/cmd/itemize/internal/cli/x.go",
+							Module:   "github.com/eshaffer321/itemize/internal/cli",
+							Function: "run",
+							InApp:    true,
+						},
+						{
+							Filename: "/Users/me/cmd/foo/internal/bar/other.go",
+							AbsPath:  "/Users/me/cmd/foo/internal/bar/other.go",
+							Module:   "example.org/other/internal/bar",
+							Function: "do",
+							InApp:    false,
+						},
 					},
 				},
 			},
@@ -323,7 +337,7 @@ func TestScrubEvent_StripsGraphQLContextAndStacktraceHomePaths(t *testing.T) {
 	assert.Contains(t, result.Contexts, "os", "non-sensitive runtime context should be preserved")
 
 	frames := result.Exception[0].Stacktrace.Frames
-	require.Len(t, frames, 6)
+	require.Len(t, frames, 8)
 	assert.Equal(t, "internal/cli/router.go", frames[0].Filename)
 	assert.Equal(t, "internal/cli/router.go", frames[0].AbsPath)
 	assert.Equal(t, "cmd/itemize/main.go", frames[1].Filename)
@@ -335,6 +349,10 @@ func TestScrubEvent_StripsGraphQLContextAndStacktraceHomePaths(t *testing.T) {
 	assert.Equal(t, "[path]/client.go", frames[4].AbsPath)
 	assert.Equal(t, "vendor/example.org/sdk/helper.go", frames[5].Filename)
 	assert.Equal(t, "vendor/example.org/sdk/helper.go", frames[5].AbsPath)
+	assert.Equal(t, "internal/cli/x.go", frames[6].Filename, "ancestor cmd/ directory must not leak ahead of the real internal/ module boundary")
+	assert.Equal(t, "internal/cli/x.go", frames[6].AbsPath)
+	assert.Equal(t, "[path]/other.go", frames[7].Filename, "third-party module paths must reduce to basename only")
+	assert.Equal(t, "[path]/other.go", frames[7].AbsPath)
 }
 
 type recordingTransport struct {
@@ -768,6 +786,59 @@ func TestInstallID_ConcurrentFirstCreationPublishesSingleWinner(t *testing.T) {
 	for i, got := range results {
 		assert.Equal(t, persisted, got, "worker %d must observe the single published install ID", i)
 	}
+}
+
+func TestInstallID_RejectsNonRegularDirectoryAndFallsBackToEphemeral(t *testing.T) {
+	dirPath := filepath.Join(t.TempDir(), "not-a-file")
+	require.NoError(t, os.MkdirAll(dirPath, 0o700))
+	t.Setenv(installIDEnvVar, dirPath)
+
+	id1 := loadOrCreateInstallID()
+	id2 := loadOrCreateInstallID()
+	_, err := uuid.Parse(id1)
+	require.NoError(t, err)
+	_, err = uuid.Parse(id2)
+	require.NoError(t, err)
+	assert.NotEqual(t, id1, id2, "non-regular ID path should return ephemeral UUIDs without failing or overwriting")
+}
+
+type blockingRoundTripper struct {
+	release chan struct{}
+}
+
+func (b *blockingRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	select {
+	case <-b.release:
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(`{"status":1}`)),
+		Header:     make(http.Header),
+	}, nil
+}
+
+func TestFlushBackends_UsesSingleSharedDeadline(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	ph := newPostHogClient("phc_test_key", "https://us.i.posthog.com", uuid.NewString(), &http.Client{
+		Transport: &blockingRoundTripper{release: release},
+	})
+	ph.Capture("command_run", map[string]any{"command": "doctor"})
+
+	budget := 100 * time.Millisecond
+	slowSentry := func(d time.Duration) bool {
+		time.Sleep(d)
+		return false
+	}
+
+	start := time.Now()
+	flushBackends(budget, ph, slowSentry)
+	elapsed := time.Since(start)
+
+	assert.Less(t, elapsed, 180*time.Millisecond, "PostHog and Sentry must flush concurrently under one shared deadline, not sequentially")
 }
 
 func TestInit_ReleaseLifecycleAndPlaceholders(t *testing.T) {

@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,8 +11,9 @@ import (
 )
 
 const (
-	installIDEnvVar   = "ITEMIZE_TELEMETRY_ID_FILE"
-	installIDFilename = "telemetry_id"
+	installIDEnvVar      = "ITEMIZE_TELEMETRY_ID_FILE"
+	installIDFilename    = "telemetry_id"
+	maxInstallIDFileSize = 64 // UUIDv4 is 36 bytes plus optional newline/whitespace
 )
 
 // DefaultInstallIDPath returns the path used to persist the anonymous install
@@ -30,34 +32,64 @@ func DefaultInstallIDPath() (string, error) {
 // loadOrCreateInstallID loads a persistent random UUIDv4 from disk or creates
 // one on first enabled telemetry run. It never derives an ID from user, host,
 // or account data, coordinates concurrent first-run creation so only one ID is
-// published, and falls back to an ephemeral UUID if disk access fails.
+// published, rejects non-regular files without blocking, and falls back to an
+// ephemeral UUID if disk access fails.
 func loadOrCreateInstallID() string {
 	path, err := DefaultInstallIDPath()
 	if err != nil {
 		return uuid.NewString()
 	}
 
-	data, readErr := os.ReadFile(path)
-	if readErr == nil {
-		if id := parseAnonymousUUID(string(data)); id != "" {
-			return id
+	existingID, exists, regular := readBoundedInstallID(path)
+	if exists {
+		if !regular {
+			// Non-regular file (e.g. FIFO, directory, symlink) or unreadable:
+			// never block startup or overwrite; use an ephemeral UUID.
+			return uuid.NewString()
 		}
-		// Existing file is corrupt; replace atomically.
+		if existingID != "" {
+			return existingID
+		}
+		// Existing regular file is corrupt; replace atomically.
 		id := uuid.NewString()
 		_ = writeInstallIDReplace(path, id)
 		return id
 	}
 
 	id := uuid.NewString()
-	if !errors.Is(readErr, os.ErrNotExist) {
-		return id
-	}
-
 	published, err := publishInstallIDExclusive(path, id)
 	if err == nil && published != "" {
 		return published
 	}
 	return id
+}
+
+// readBoundedInstallID checks path with Lstat to ensure it is a regular file
+// before opening, and reads at most maxInstallIDFileSize bytes so startup can
+// never block on a FIFO or unbounded file.
+func readBoundedInstallID(path string) (id string, exists bool, regular bool) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, false
+		}
+		return "", true, false
+	}
+	if !info.Mode().IsRegular() {
+		return "", true, false
+	}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return "", true, false
+	}
+	defer func() { _ = f.Close() }()
+
+	buf, err := io.ReadAll(io.LimitReader(f, maxInstallIDFileSize))
+	if err != nil {
+		return "", true, false
+	}
+	return parseAnonymousUUID(string(buf)), true, true
 }
 
 func parseAnonymousUUID(raw string) string {
@@ -88,12 +120,14 @@ func publishInstallIDExclusive(path, id string) (string, error) {
 		return id, nil
 	}
 	if errors.Is(linkErr, os.ErrExist) {
-		if data, err := os.ReadFile(path); err == nil {
-			if existing := parseAnonymousUUID(string(data)); existing != "" {
-				return existing, nil
-			}
+		existing, _, regular := readBoundedInstallID(path)
+		if existing != "" {
+			return existing, nil
 		}
-		// Concurrent winner left invalid content; fall through to atomic replace.
+		if !regular {
+			return id, nil
+		}
+		// Concurrent winner left invalid content in a regular file; fall through to atomic replace.
 	}
 
 	// Fallback for filesystems without hard-link support or corrupt existing file.

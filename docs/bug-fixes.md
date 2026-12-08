@@ -46,6 +46,9 @@ Auditing live Sentry data alongside `internal/infrastructure/telemetry` uncovere
 **Verification:**
 - All new regression tests failed prior to the fix and pass after it; `go test ./... -race` and `go build ./cmd/itemize/` pass.
 
+**Commit Reference:**
+- PR [#214](https://github.com/eshaffer321/itemize/pull/214) (`21f2513`)
+
 ---
 
 ### 2026-12-08: Amazon subset discovery stole unrelated orders' charges, ignored `nonBankAmount`/asymmetric dates, leaked pending `usedTxnIDs`, and ignored single-charge dates
