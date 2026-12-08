@@ -189,32 +189,26 @@ func buildOrderReportAt(
 		return report
 	}
 	if res.Skipped {
+		skipReason := strings.TrimSpace(res.SkipReason)
 		switch {
-		case res.SkipReason == handlers.SkipReasonUser || res.SkipReason == handlers.SkipReasonQuit:
+		case skipReason == handlers.SkipReasonUser || skipReason == handlers.SkipReasonQuit:
 			report.Outcome = OutcomeSkippedByUser
-			report.Reason = res.SkipReason
-		case res.SkipReason == "payment pending" || res.SkipReason == handlers.SkipReasonAwaitingPosting:
-			report.Outcome = OutcomePending
-			report.Reason = res.SkipReason
-		case IsPermanentSkipReason(res.SkipReason):
+			report.Reason = skipReason
+		case IsPermanentSkipReason(skipReason):
 			report.Outcome = OutcomeSkipped
-			report.Reason = res.SkipReason
-		case IsUnmatchedSkipReason(res.SkipReason):
+			report.Reason = skipReason
+		case IsUnmatchedSkipReason(skipReason):
 			age := OrderAgeDays(order.GetDate(), now)
 			if IsOrderStale(order.GetDate(), now) {
 				report.Outcome = OutcomeUnmatched
-				report.Reason = fmt.Sprintf("%s (%dd old)", res.SkipReason, age)
+				report.Reason = fmt.Sprintf("%s (%dd old)", skipReason, age)
 			} else {
 				report.Outcome = OutcomePending
-				if age > 0 {
-					report.Reason = fmt.Sprintf("awaiting Monarch transaction (%dd old)", age)
-				} else {
-					report.Reason = "awaiting Monarch transaction"
-				}
+				report.Reason = formatFreshPendingReason(skipReason, age)
 			}
 		default:
 			report.Outcome = OutcomeError
-			report.Reason = res.SkipReason
+			report.Reason = skipReason
 		}
 		return report
 	}
@@ -268,6 +262,20 @@ func buildOrderReportAt(
 		report.Refunds = append(report.Refunds, buildInlineRefundReport(order, refund, catNames))
 	}
 	return report
+}
+
+func formatFreshPendingReason(skipReason string, age int) string {
+	switch {
+	case skipReason == "no matching transaction found",
+		skipReason == "no matching transaction found for ledger amount",
+		strings.HasPrefix(skipReason, "could not find all transactions:"):
+		if age > 0 {
+			return fmt.Sprintf("awaiting Monarch transaction (%dd old)", age)
+		}
+		return "awaiting Monarch transaction"
+	default:
+		return skipReason
+	}
 }
 
 func buildInlineRefundReport(order providers.Order, refund handlers.RefundProcessResult, catNames map[string]string) OrderReport {

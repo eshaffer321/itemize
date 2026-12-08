@@ -1851,3 +1851,46 @@ func TestClaims_UndoLeavesPostedTransactionASecondaryClaimRedirectsTo(t *testing
 	assert.Equal(t, undo.ActionOwnedByOtherOrder, plan.Actions[0].Kind)
 	assert.Empty(t, f.txSvc.calls)
 }
+
+func TestClaims_ResolutionWaitingMessages(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	orch := &Orchestrator{now: func() time.Time { return now }}
+
+	t.Run("fresh waiting order explains missing matched transaction", func(t *testing.T) {
+		rec := &storage.ProcessingRecord{OrderID: "112-FRESH", OrderDate: now.AddDate(0, 0, -2)}
+		outcome, reason := orch.unresolvedReason(rec, resolution{state: resolutionWaiting})
+		assert.Equal(t, OutcomePending, outcome)
+		assert.Equal(t, "previously matched transaction missing in Monarch; awaiting posted replacement", reason)
+	})
+
+	t.Run("stale waiting order includes undo hint", func(t *testing.T) {
+		rec := &storage.ProcessingRecord{OrderID: "112-9781574-1779414", OrderDate: now.AddDate(0, 0, -11)}
+		outcome, reason := orch.unresolvedReason(rec, resolution{state: resolutionWaiting})
+		assert.Equal(t, OutcomePending, outcome)
+		assert.Equal(t, "previously matched transaction missing in Monarch; if canceled or changed, run `itemize undo 112-9781574-1779414`, then sync again", reason)
+	})
+
+	t.Run("reportHolding formats main and secondary waiting records clearly", func(t *testing.T) {
+		claims := NewTransactionClaims()
+		mainRec := &storage.ProcessingRecord{OrderID: "ORD-MAIN", OrderDate: now.AddDate(0, 0, -2), OrderTotal: 38.77, TransactionID: "tx-main"}
+		secRec := &storage.ProcessingRecord{OrderID: "ORD-SEC", OrderDate: now.AddDate(0, 0, -10), OrderTotal: 50.00, TransactionID: "tx-ref"}
+		secRow := &storage.OrderTransaction{OrderID: "ORD-SEC", TransactionID: "tx-ref", Role: storage.OrderTransactionRoleRefund, Amount: 12.00}
+
+		claims.resolved[recordedKey{orderID: "ORD-MAIN", transactionID: "tx-main"}] = resolution{state: resolutionWaiting}
+		claims.resolved[recordedKey{orderID: "ORD-SEC", transactionID: "tx-ref"}] = resolution{state: resolutionWaiting}
+		addTo(claims.held, "cand-1", "ORD-MAIN")
+		addTo(claims.held, "cand-2", "ORD-SEC")
+		claims.holding = []recordedTransaction{
+			{record: mainRec, orderDate: mainRec.OrderDate},
+			{record: secRec, row: secRow, orderDate: secRec.OrderDate},
+		}
+
+		res := &Result{}
+		orch.reportHolding(claims, Options{}, res)
+		require.Len(t, res.OrderReports, 2)
+		assert.Equal(t, OutcomePending, res.OrderReports[0].Outcome)
+		assert.Equal(t, "previously matched transaction missing in Monarch; awaiting posted replacement (until this is settled, other orders cannot match what may be its transaction)", res.OrderReports[0].Reason)
+		assert.Equal(t, OutcomePending, res.OrderReports[1].Outcome)
+		assert.Equal(t, "refund transaction tx-ref: previously matched transaction missing in Monarch; if canceled or changed, run `itemize undo ORD-SEC`, then sync again (until this is settled, other orders cannot match what may be its transaction)", res.OrderReports[1].Reason)
+	})
+}

@@ -399,3 +399,87 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 		assert.Contains(t, payload.Error.Message, "db locked")
 	})
 }
+
+func TestFprintCombinedSyncSummary_ShowsUnmatchedColumnWhenPresent(t *testing.T) {
+	t.Run("includes UNMATCHED column and 5-dash skipped rows when unmatched orders exist", func(t *testing.T) {
+		var buf bytes.Buffer
+		multiRes := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{
+				{
+					Target: targets.Target{Provider: "costco", DisplayName: "Costco"},
+					Result: &sync.Result{ProcessedCount: 1, SkippedCount: 2},
+				},
+				{
+					Target: targets.Target{Provider: "amazon", Account: "wife", DisplayName: "Amazon (wife)"},
+					Result: &sync.Result{ProcessedCount: 0, PendingCount: 4, UnmatchedCount: 2, SkippedCount: 29},
+				},
+				{
+					Target: targets.Target{Provider: "walmart", DisplayName: "Walmart"},
+					Err:    errors.New("cookies expired"),
+				},
+			},
+			Skipped: []targets.SkippedTarget{
+				{Provider: "target", DisplayName: "Target", Reason: targets.SkipNotConfigured},
+			},
+			TotalProcessed: 1,
+			TotalPending:   4,
+			TotalUnmatched: 2,
+			TotalSkipped:   25,
+			FailedTargets:  1,
+		}
+
+		FprintCombinedSyncSummary(&buf, multiRes, nil, false)
+		got := buf.String()
+
+		assert.Contains(t, got, "TARGET              PROCESSED  PENDING  UNMATCHED  SKIPPED  ERRORS  STATUS")
+		assert.Contains(t, got, "Amazon (wife)               0        4          2       23       0  ok")
+		assert.Contains(t, got, "Walmart                     0        0          0        0       0  error: cookies expired")
+		assert.Contains(t, got, "Target                      -        -          -        -       -  skipped (not configured)")
+		assert.Contains(t, got, "Totals: Processed=1 Pending=4 Unmatched=2 Skipped=25 Errors=0 (1 target failed)")
+	})
+
+	t.Run("falls back to per-target UnmatchedCount when TotalUnmatched is unset", func(t *testing.T) {
+		var buf bytes.Buffer
+		multiRes := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{
+				{
+					Target: targets.Target{Provider: "amazon", Account: "wife", DisplayName: "Amazon (wife)"},
+					Result: &sync.Result{PendingCount: 1, UnmatchedCount: 1, SkippedCount: 3},
+				},
+			},
+			TotalPending: 1,
+			TotalSkipped: 1,
+		}
+
+		FprintCombinedSyncSummary(&buf, multiRes, nil, false)
+		got := buf.String()
+
+		assert.Contains(t, got, "UNMATCHED")
+		assert.Contains(t, got, "Amazon (wife)               0        1          1        1       0  ok")
+		assert.Contains(t, got, "Totals: Processed=0 Pending=1 Unmatched=1 Skipped=1 Errors=0")
+	})
+
+	t.Run("omits UNMATCHED column when no target has unmatched orders", func(t *testing.T) {
+		var buf bytes.Buffer
+		multiRes := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{
+				{
+					Target: targets.Target{Provider: "costco", DisplayName: "Costco"},
+					Result: &sync.Result{ProcessedCount: 1, SkippedCount: 2},
+				},
+			},
+			Skipped: []targets.SkippedTarget{
+				{Provider: "target", DisplayName: "Target", Reason: targets.SkipNotConfigured},
+			},
+			TotalProcessed: 1,
+			TotalSkipped:   2,
+		}
+
+		FprintCombinedSyncSummary(&buf, multiRes, nil, false)
+		got := buf.String()
+
+		assert.NotContains(t, got, "UNMATCHED")
+		assert.Contains(t, got, "TARGET              PROCESSED  PENDING  SKIPPED  ERRORS  STATUS")
+		assert.Contains(t, got, "Target                      -        -        -       -  skipped (not configured)")
+	})
+}

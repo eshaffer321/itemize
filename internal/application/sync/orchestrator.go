@@ -70,7 +70,7 @@ func (o *Orchestrator) handleResult(
 				return false, true, &report, nil
 			}
 			if report.Outcome == OutcomeUnmatched {
-				o.logger.Warn("Order unmatched past grace window", "order_id", order.GetID(), "reason", result.SkipReason)
+				o.logger.Info("Order unmatched past grace window", "order_id", order.GetID(), "reason", result.SkipReason)
 			} else {
 				o.logger.Info("Order awaiting Monarch transaction", "order_id", order.GetID(), "reason", result.SkipReason)
 			}
