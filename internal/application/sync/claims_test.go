@@ -1796,3 +1796,21 @@ func TestUnresolvedReason_RematchCommandFitsProvider(t *testing.T) {
 		}
 	}
 }
+
+// Undoing one of two orders whose pending transactions redirect to one posted
+// transaction leaves it unchanged: it may be the other order's.
+func TestClaims_UndoLeavesPostedTransactionSharedByRedirects(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING-A", 0, true)
+	f.sync(Options{}, f.order("A", 0))
+	f.addTx("PENDING-B", 1, true)
+	f.sync(Options{}, f.order("B", 1))
+	f.post("PENDING-A", "POSTED", 1, true)
+	delete(f.txSvc.txns, "PENDING-B")
+	f.txSvc.redirects["PENDING-B"] = "POSTED"
+
+	plan := f.undo("B")
+	require.Len(t, plan.Actions, 1)
+	assert.Equal(t, undo.ActionOwnedByOtherOrder, plan.Actions[0].Kind)
+	assert.Empty(t, f.txSvc.calls)
+}
