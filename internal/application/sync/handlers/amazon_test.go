@@ -1377,6 +1377,44 @@ func TestAmazonHandler_UnmatchedAndDiscoveryMissLogAtInfoNotWarn(t *testing.T) {
 			assert.GreaterOrEqual(t, infoCount, 1, "unmatched Amazon order should still emit INFO diagnostics")
 		})
 	}
+
+	t.Run("overcharge discovery miss preserves WARN with discovery_error", func(t *testing.T) {
+		logs := &testCapturingLogHandler{}
+		handler := NewAmazonHandler(
+			matcher.NewMatcher(matcher.DefaultConfig()),
+			&mockConsolidator{},
+			&mockSplitter{},
+			&mockMonarch{},
+			slog.New(logs),
+		)
+		order := &mockAmazonOrder{
+			id:          "112-OVERCHARGE-WARN",
+			date:        orderDate,
+			total:       55.31,
+			items:       []providers.OrderItem{&mockItem{name: "Item", price: 55.31}},
+			bankCharges: []float64{59.36},
+		}
+
+		res, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, false)
+		require.NoError(t, err)
+		assert.True(t, res.Skipped)
+
+		var warnCount int
+		var sawDiscoveryError bool
+		for _, r := range logs.records {
+			if r.Level == slog.LevelWarn {
+				warnCount++
+				r.Attrs(func(a slog.Attr) bool {
+					if a.Key == "discovery_error" && a.Value.String() != "" {
+						sawDiscoveryError = true
+					}
+					return true
+				})
+			}
+		}
+		assert.Equal(t, 1, warnCount, "unexpected overcharge discovery miss should preserve WARN log")
+		assert.True(t, sawDiscoveryError, "WARN log should include discovery_error detail")
+	})
 }
 
 // Regression: when an order has nonBankAmount > 0, GetNonBankAmount lumps

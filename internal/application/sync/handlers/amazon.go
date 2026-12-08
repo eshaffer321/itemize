@@ -310,7 +310,11 @@ func (h *AmazonHandler) ProcessOrder(
 
 		discovered, discoverErr := h.discoverMonarchTransactions(order, validation, nonBankAmount, monarchTxns, usedTxnIDs, bankCharges)
 		if discoverErr != nil {
-			h.logInfo("Charge validation failed and Monarch discovery found no match",
+			logFn := h.logInfo
+			if validation.Difference > 0 {
+				logFn = h.logWarn
+			}
+			logFn("Charge validation failed and Monarch discovery found no match",
 				"order_id", order.GetID(),
 				"reason", validation.Reason,
 				"bank_sum", validation.BankChargesSum,
