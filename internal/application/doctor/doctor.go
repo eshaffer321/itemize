@@ -214,6 +214,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Repo
 
 	// Build provider slots in deterministic provider order (Costco, Walmart, Amazon, Target)
 	// interleaving runnable targets and skipped providers in canonical provider order.
+	hasAmazonShadowDefault := hasDuplicateAmazonDefault(cfg, runnable)
 	for _, provider := range targets.AllProviders {
 		for _, target := range runnable {
 			if target.Provider != provider {
@@ -222,7 +223,11 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Repo
 			t := target
 			tasks = append(tasks, scheduledCheck{
 				run: func() CheckResult {
-					return runProviderCheck(ctx, cfg, deps, t, opts.Offline, timeout)
+					res := runProviderCheck(ctx, cfg, deps, t, opts.Offline, timeout)
+					if hasAmazonShadowDefault && t.Provider == targets.ProviderAmazon && t.Account == "" {
+						annotateAmazonShadowDefault(&res)
+					}
+					return res
 				},
 			})
 		}
@@ -603,6 +608,38 @@ func runProviderCheck(
 	}
 	res.DurationMs = time.Since(started).Milliseconds()
 	return res
+}
+
+func hasDuplicateAmazonDefault(cfg *config.Config, runnable []targets.Target) bool {
+	if cfg != nil && strings.TrimSpace(cfg.Providers.Amazon.CookieFile) != "" {
+		return false
+	}
+	var hasLegacy, hasNamedDefault bool
+	for _, t := range runnable {
+		if t.Provider != targets.ProviderAmazon || !t.Configured {
+			continue
+		}
+		switch t.Account {
+		case "":
+			hasLegacy = true
+		case "default":
+			hasNamedDefault = true
+		}
+	}
+	return hasLegacy && hasNamedDefault
+}
+
+func annotateAmazonShadowDefault(res *CheckResult) {
+	const dupNote = "legacy ~/.amazon-go/cookies.json duplicates cookies-default.json"
+	if res.Detail == "" {
+		res.Detail = dupNote
+	} else {
+		res.Detail += " · " + dupNote
+	}
+	if res.Status == StatusOK {
+		res.Status = StatusWarn
+	}
+	res.Fix = "remove stale ~/.amazon-go/cookies.json"
 }
 
 // fixCookieFile returns the configured cookie-file override relevant to a

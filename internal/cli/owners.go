@@ -448,7 +448,7 @@ func collectOwnerTargets(cfg *config.Config, discover func(*config.Config) (targ
 			Provider:        t.Provider,
 			ConfigAccount:   cfgAcct,
 			Key:             key,
-			DisplayName:     t.DisplayName,
+			DisplayName:     targets.FormatDisplayName(t.Provider, cfgAcct),
 			ConfiguredOwner: cfg.ResolveOwner(t.Provider, t.Account),
 		})
 	}

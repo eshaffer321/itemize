@@ -250,3 +250,31 @@ func TestResolve_HomeDepot(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+func TestResolve_AmazonDuplicateDefaultLabel(t *testing.T) {
+	t.Run("disambiguates legacy cookies.json when cookies-default.json also exists", func(t *testing.T) {
+		runnable, _, err := Resolve(&config.Config{}, Discovery{
+			AmazonAccounts: []string{"", "default", "wife"},
+		}, Filter{}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnable, 3)
+
+		assert.Equal(t, "", runnable[0].Account)
+		assert.Equal(t, "Amazon (cookies.json)", runnable[0].DisplayName)
+		assert.Equal(t, "default", runnable[1].Account)
+		assert.Equal(t, "Amazon (default)", runnable[1].DisplayName)
+		assert.Equal(t, "wife", runnable[2].Account)
+		assert.Equal(t, "Amazon (wife)", runnable[2].DisplayName)
+	})
+
+	t.Run("keeps Amazon (default) when only one default file exists", func(t *testing.T) {
+		for _, accts := range [][]string{{""}, {"default"}} {
+			runnable, _, err := Resolve(&config.Config{}, Discovery{
+				AmazonAccounts: accts,
+			}, Filter{}, nil, nil)
+			require.NoError(t, err)
+			require.Len(t, runnable, 1)
+			assert.Equal(t, "Amazon (default)", runnable[0].DisplayName)
+		}
+	})
+}
