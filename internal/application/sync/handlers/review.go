@@ -16,11 +16,12 @@ import (
 // is considered worth a human look (used by -review-low).
 const LowConfidenceThreshold = 0.75
 
-// Skip reasons produced by interactive review. They are not errors: the order
-// stays unprocessed so a later run can pick it up again.
+// Skip reasons produced by interactive review and multi-charge posting waits.
+// They are not errors: the order stays unprocessed so a later run can pick it up again.
 const (
-	SkipReasonUser = "skipped by user"
-	SkipReasonQuit = "review quit by user"
+	SkipReasonUser            = "skipped by user"
+	SkipReasonQuit            = "review quit by user"
+	SkipReasonAwaitingPosting = "waiting for pending charges to post"
 )
 
 // ReviewAction is the user's decision about a proposed categorization.

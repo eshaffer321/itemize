@@ -443,3 +443,21 @@ func TestMatcher_FindMultipleMatchesWithDates_ZeroDateFallsBackToOrderDate(t *te
 	assert.Nil(t, result.Matches[0])
 	assert.Equal(t, "near", result.Matches[1].Transaction.ID)
 }
+
+func TestMatcher_FindMultipleMatchesWithDates_OneCentFloatPrecisionTolerance(t *testing.T) {
+	m := NewMatcher(Config{AmountTolerance: 0.01, DateTolerance: 5})
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "penny-diff", date: orderDate, total: 1.00}
+
+	// math.Abs(1.00 - 0.99) == 0.010000000000000009 in float64; validateMultiMatchSum
+	// must apply the same epsilon as findBestMatchForAmount.
+	transactions := []*monarch.Transaction{
+		{ID: "tx-99c", Amount: -0.99, Date: monarch.Date{Time: orderDate}},
+	}
+
+	result, err := m.FindMultipleMatchesWithDates(order, transactions, map[string]bool{},
+		[]float64{1.00}, []time.Time{orderDate})
+	require.NoError(t, err)
+	require.True(t, result.AllFound)
+	assert.Equal(t, "tx-99c", result.Matches[0].Transaction.ID)
+}

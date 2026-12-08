@@ -250,9 +250,6 @@ func (h *AmazonHandler) ProcessOrder(
 	switch {
 	case reportedTxns != nil:
 		matchedTxns = reportedTxns
-		for _, t := range matchedTxns {
-			usedTxnIDs[t.ID] = true
-		}
 		if validation.Valid {
 			h.logDebug("Matched reported charges",
 				"order_id", order.GetID(),
@@ -303,22 +300,23 @@ func (h *AmazonHandler) ProcessOrder(
 	default:
 		// Provider charges don't reconcile with the order total (common for
 		// multi-shipment orders where later charges post after the provider
-		// visited the order details page). Search Monarch for a subset that sums
-		// to the order total and includes at least one charge Amazon reported
-		// for this order, so unrelated orders' charges can't fill the total.
+		// visited the order details page, or exchange orders where Amazon lists
+		// a replacement charge under the original order). Search Monarch for a
+		// subset summing to the expected bank charge total.
 		h.logDebug("Provider charges incomplete, attempting Monarch-side discovery",
 			"order_id", order.GetID(),
 			"provider_charge_sum", validation.BankChargesSum,
 			"expected", validation.ExpectedSum)
 
-		discovered, discoverErr := h.matcher.FindSubsetByTotalIncluding(order, monarchTxns, usedTxnIDs, bankCharges)
+		discovered, discoverErr := h.discoverMonarchTransactions(order, validation, nonBankAmount, monarchTxns, usedTxnIDs, bankCharges)
 		if discoverErr != nil {
 			h.logWarn("Charge validation failed and Monarch discovery found no match",
 				"order_id", order.GetID(),
 				"reason", validation.Reason,
 				"bank_sum", validation.BankChargesSum,
 				"expected", validation.ExpectedSum,
-				"difference", validation.Difference)
+				"difference", validation.Difference,
+				"discovery_error", discoverErr.Error())
 			result.Skipped = true
 			result.SkipReason = validation.Reason
 			return result, nil
@@ -326,9 +324,6 @@ func (h *AmazonHandler) ProcessOrder(
 
 		matchedTxns = discovered
 		monarchDiscovered = true
-		for _, t := range matchedTxns {
-			usedTxnIDs[t.ID] = true
-		}
 		h.logInfo("Monarch-side discovery found matching transactions",
 			"order_id", order.GetID(),
 			"count", len(matchedTxns))
@@ -339,13 +334,19 @@ func (h *AmazonHandler) ProcessOrder(
 	// unstable transaction history that cannot be reconciled by a single stored
 	// transaction ID. Single pending charges remain safe to categorize
 	// provisionally and are reconciled by the orchestrator after posting.
+	// Return before claiming usedTxnIDs so a skipped pending order does not lock
+	// transactions across the sync run.
 	if len(matchedTxns) > 1 && hasPendingTransaction(matchedTxns) {
 		result.Skipped = true
-		result.SkipReason = "payment pending"
+		result.SkipReason = SkipReasonAwaitingPosting
 		h.logInfo("Waiting for all Amazon charges to post before consolidation",
 			"order_id", order.GetID(),
 			"transaction_count", len(matchedTxns))
 		return result, nil
+	}
+
+	for _, t := range matchedTxns {
+		usedTxnIDs[t.ID] = true
 	}
 
 	// Step 5: Consolidate multi-transaction matches. When reviewing
@@ -354,7 +355,14 @@ func (h *AmazonHandler) ProcessOrder(
 	result.MatchedTransactionCount = len(matchedTxns)
 	deferConsolidation := h.reviewing() && len(matchedTxns) > 1 && consolidatedTxn == nil
 	consolidate := func() error {
-		consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, order, dryRun)
+		consolidationOrder := providers.Order(order)
+		if bankTotal := sumMatchedTransactions(matchedTxns); bankTotal > 0 {
+			consolidationOrder = &bankChargeOrder{
+				Order:      order,
+				bankCharge: bankTotal,
+			}
+		}
+		consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, consolidationOrder, dryRun)
 		if err != nil {
 			return fmt.Errorf("consolidation error: %w", err)
 		}
@@ -384,10 +392,10 @@ func (h *AmazonHandler) ProcessOrder(
 	var chargeAmount float64
 	var allocationTotal float64
 	if monarchDiscovered {
-		chargeAmount = order.GetTotal()
 		for _, t := range matchedTxns {
 			allocationTotal += math.Abs(t.Amount)
 		}
+		chargeAmount = allocationTotal
 	} else {
 		chargeAmount = validation.BankChargesSum
 		if len(bankCharges) == 1 {
@@ -537,6 +545,22 @@ func (h *AmazonHandler) matchReportedCharges(
 	bankCharges []float64,
 ) ([]*monarch.Transaction, int, error) {
 	if len(bankCharges) == 1 {
+		chargeDates := order.GetFinalChargeDates()
+		if len(chargeDates) > 0 && !chargeDates[0].IsZero() && bankCharges[0] > 0 {
+			multiResult, err := h.matcher.FindMultipleMatchesWithDates(order, monarchTxns, usedTxnIDs, bankCharges, chargeDates)
+			if err != nil {
+				return nil, 0, fmt.Errorf("match error: %w", err)
+			}
+			if !multiResult.AllFound || len(multiResult.Matches) == 0 || multiResult.Matches[0] == nil {
+				return nil, 0, nil
+			}
+			tx := multiResult.Matches[0].Transaction
+			h.logDebug("Matched single transaction",
+				"order_id", order.GetID(),
+				"transaction_id", tx.ID,
+				"amount", math.Abs(tx.Amount))
+			return []*monarch.Transaction{tx}, 1, nil
+		}
 		// Match on the bank charge rather than the order total, which can differ
 		// for gift card, points, and discount adjustments.
 		matchOrder := &bankChargeOrder{
@@ -570,6 +594,47 @@ func (h *AmazonHandler) matchReportedCharges(
 		matched = append(matched, match.Transaction)
 	}
 	return matched, found, nil
+}
+
+// discoverMonarchTransactions runs Monarch-side subset discovery when Amazon's
+// reported bank charges don't reconcile with the order total.
+//
+// For undercharges, every charge Amazon already reported must appear in the
+// subset (FindSubsetByTotalIncludingAll). For overcharges (e.g. an exchange
+// replacement charge listed under the original order), at least one reported
+// charge must anchor the subset (FindSubsetByTotalIncluding).
+//
+// When nonBankAmount > 0, GetNonBankAmount includes both real payment
+// reductions (gift cards, Visa points) and non-reducing entries (promotional
+// credits/rewards). Because subset discovery cannot know whether the true bank
+// total is ExpectedSum or order.GetTotal() while charges are still missing,
+// discovery is skipped until Amazon reports all card charges.
+func (h *AmazonHandler) discoverMonarchTransactions(
+	order AmazonOrder,
+	validation *validator.ChargeValidation,
+	nonBankAmount float64,
+	monarchTxns []*monarch.Transaction,
+	usedTxnIDs map[string]bool,
+	bankCharges []float64,
+) ([]*monarch.Transaction, error) {
+	if nonBankAmount > 0 {
+		return nil, fmt.Errorf("skipping Monarch-side discovery with non-bank amount $%.2f (expected bank total is ambiguous between $%.2f and $%.2f)",
+			nonBankAmount, validation.ExpectedSum, order.GetTotal())
+	}
+	if validation.BankChargesSum < order.GetTotal() {
+		return h.matcher.FindSubsetByTotalIncludingAll(order, monarchTxns, usedTxnIDs, bankCharges)
+	}
+	return h.matcher.FindSubsetByTotalIncluding(order, monarchTxns, usedTxnIDs, bankCharges)
+}
+
+func sumMatchedTransactions(txns []*monarch.Transaction) float64 {
+	total := 0.0
+	for _, t := range txns {
+		if t != nil {
+			total += math.Abs(t.Amount)
+		}
+	}
+	return math.Round(total*100) / 100
 }
 
 // bankChargeOrder wraps an order to return the bank charge amount for matching

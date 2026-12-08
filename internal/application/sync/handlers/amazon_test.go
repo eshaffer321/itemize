@@ -80,11 +80,13 @@ func (m *mockItem) GetCategory() string    { return "" }
 
 // mockConsolidator implements TransactionConsolidator
 type mockConsolidator struct {
-	result *ConsolidationResult
-	err    error
+	result    *ConsolidationResult
+	err       error
+	lastOrder providers.Order
 }
 
 func (m *mockConsolidator) ConsolidateTransactions(ctx context.Context, transactions []*monarch.Transaction, order providers.Order, dryRun bool) (*ConsolidationResult, error) {
+	m.lastOrder = order
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -462,11 +464,12 @@ func TestAmazonHandler_ProcessOrder_DoesNotConsolidatePendingMultiChargeTransact
 		nil,
 	)
 
+	usedTxnIDs := make(map[string]bool)
 	result, err := handler.ProcessOrder(
 		context.Background(),
 		order,
 		monarchTxns,
-		make(map[string]bool),
+		usedTxnIDs,
 		nil,
 		nil,
 		false,
@@ -474,7 +477,8 @@ func TestAmazonHandler_ProcessOrder_DoesNotConsolidatePendingMultiChargeTransact
 
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
-	assert.Equal(t, "payment pending", result.SkipReason)
+	assert.Equal(t, SkipReasonAwaitingPosting, result.SkipReason)
+	assert.Empty(t, usedTxnIDs, "pending multi-charge order must not claim transactions")
 	assert.Nil(t, splitter.lastOrder, "pending feed rows must not be consolidated or categorized")
 	assert.False(t, monarchClient.updateCalled)
 	assert.False(t, monarchClient.updateSplitsCalled)
@@ -1175,6 +1179,241 @@ func TestAmazonHandler_ProcessOrder_LateShipmentChargeMatchesByChargeDate(t *tes
 	assert.False(t, result.Skipped, "skip reason: %s", result.SkipReason)
 	assert.True(t, usedTxnIDs["late"])
 	assert.True(t, usedTxnIDs["early"])
+}
+
+// Regression: single-charge Amazon orders that ship more than 5 days after the
+// order date must also match using Amazon's reported charge date.
+func TestAmazonHandler_ProcessOrder_SingleChargeLateShipmentMatchesByChargeDate(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	chargeDate := orderDate.AddDate(0, 0, 7)
+	order := &mockAmazonOrder{
+		id:          "112-SINGLE-LATE",
+		date:        orderDate,
+		total:       45.00,
+		subtotal:    42.45,
+		tax:         2.55,
+		items:       []providers.OrderItem{&mockItem{name: "Toy Set", price: 42.45}},
+		bankCharges: []float64{45.00},
+		chargeDates: []time.Time{chargeDate},
+	}
+	lateTxn := &monarch.Transaction{ID: "single-late", Amount: -45.00, Date: toMonarchDate(chargeDate)}
+	monarchClient := &mockMonarch{}
+	handler := NewAmazonHandler(
+		matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}),
+		&mockConsolidator{},
+		&mockSplitter{categoryID: "toys", notes: "Toys:\n- Toy Set $45.00"},
+		monarchClient,
+		nil,
+	)
+	usedTxnIDs := make(map[string]bool)
+
+	result, err := handler.ProcessOrder(context.Background(), order, []*monarch.Transaction{lateTxn}, usedTxnIDs, nil, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, result.Processed, "skip reason: %s", result.SkipReason)
+	assert.Equal(t, []string{"single-late"}, monarchClient.updatedIDs)
+	assert.True(t, usedTxnIDs["single-late"])
+
+	// When no transaction falls near either orderDate or chargeDate, skip cleanly.
+	unmatched, err := handler.ProcessOrder(
+		context.Background(),
+		order,
+		[]*monarch.Transaction{{ID: "too-far", Amount: -45.00, Date: toMonarchDate(chargeDate.AddDate(0, 0, 10))}},
+		make(map[string]bool),
+		nil, nil, false,
+	)
+	require.NoError(t, err)
+	assert.True(t, unmatched.Skipped)
+	assert.Equal(t, "no matching transaction found", unmatched.SkipReason)
+
+	// One-cent tolerance on the dated single-charge path ($1.00 vs -$0.99 has
+	// float64 diff 0.010000000000000009, which must still pass).
+	pennyOrder := &mockAmazonOrder{
+		id:          "112-SINGLE-PENNY",
+		date:        orderDate,
+		total:       1.00,
+		subtotal:    1.00,
+		items:       []providers.OrderItem{&mockItem{name: "Sticker", price: 1.00}},
+		bankCharges: []float64{1.00},
+		chargeDates: []time.Time{orderDate},
+	}
+	pennyMonarch := &mockMonarch{}
+	pennyHandler := NewAmazonHandler(
+		matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}),
+		&mockConsolidator{},
+		&mockSplitter{categoryID: "toys", notes: "Toys:\n- Sticker $1.00"},
+		pennyMonarch,
+		nil,
+	)
+	pennyRes, err := pennyHandler.ProcessOrder(
+		context.Background(),
+		pennyOrder,
+		[]*monarch.Transaction{{ID: "penny-tx", Amount: -0.99, Date: toMonarchDate(orderDate)}},
+		make(map[string]bool),
+		nil, nil, false,
+	)
+	require.NoError(t, err)
+	assert.True(t, pennyRes.Processed, "skip reason: %s", pennyRes.SkipReason)
+	assert.Equal(t, []string{"penny-tx"}, pennyMonarch.updatedIDs)
+}
+
+// Regression: order 112-9102277-9319441 ($209.79 total) had $132.43 + $38.15
+// charged with $39.21 unshipped. Undercharge Monarch discovery must require ALL
+// reported charges instead of dropping $38.15 and stealing $61.46 + $15.89 from
+// unrelated orders to hit $209.78.
+func TestAmazonHandler_ProcessOrder_UnderchargeDiscoveryRequiresAllReportedCharges(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	order := &mockAmazonOrder{
+		id:          "112-9102277-9319441",
+		date:        orderDate,
+		total:       209.79,
+		subtotal:    201.91,
+		tax:         11.88,
+		items:       []providers.OrderItem{&mockItem{name: "Unicorn Toys", price: 201.91}},
+		bankCharges: []float64{38.15, 132.43},
+	}
+	monarchTxns := []*monarch.Transaction{
+		{ID: "own-1", Amount: -132.43, Date: toMonarchDate(orderDate.AddDate(0, 0, 1))},
+		{ID: "own-2", Amount: -38.15, Date: toMonarchDate(orderDate.AddDate(0, 0, 4))},
+		{ID: "other-1", Amount: -61.46, Date: toMonarchDate(orderDate.AddDate(0, 0, 4))},
+		{ID: "other-2", Amount: -15.89, Date: toMonarchDate(orderDate.AddDate(0, 0, 5))},
+	}
+	monarchClient := &mockMonarch{}
+	handler := NewAmazonHandler(
+		matcher.NewMatcher(matcher.DefaultConfig()),
+		&mockConsolidator{},
+		&mockSplitter{categoryID: "toys", notes: "Toys"},
+		monarchClient,
+		nil,
+	)
+	usedTxnIDs := make(map[string]bool)
+
+	result, err := handler.ProcessOrder(context.Background(), order, monarchTxns, usedTxnIDs, nil, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, result.Skipped)
+	assert.Contains(t, result.SkipReason, "missing $39.21")
+	assert.Empty(t, usedTxnIDs)
+	assert.False(t, monarchClient.updateCalled)
+}
+
+// Regression: when an order has nonBankAmount > 0, GetNonBankAmount lumps
+// genuine payment reductions (gift cards/points) with non-reducing entries
+// (promotional credits/rewards). While card charges are incomplete, subset
+// discovery must skip instead of guessing between orderTotal-nonBankAmount and
+// orderTotal (which could consolidate an unrelated debit when the real second
+// charge has not posted yet). Once Amazon reports all card charges, normal
+// matching + consolidation must pass the matched bank total to ConsolidateTransactions.
+func TestAmazonHandler_ProcessOrder_DiscoveryRespectsNonBankAmount(t *testing.T) {
+	orderDate := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+
+	t.Run("skips discovery when nonBankAmount > 0 and second charge is missing", func(t *testing.T) {
+		// $120 order with a non-reducing $20 promo entry and $60 charged so far;
+		// the real second $60 charge is missing, while an unrelated $40 debit exists.
+		order := &mockAmazonOrder{
+			id:            "112-NONBANK-MISSING-SECOND",
+			date:          orderDate,
+			total:         120.00,
+			subtotal:      113.21,
+			tax:           6.79,
+			items:         []providers.OrderItem{&mockItem{name: "Item A", price: 60.00}, &mockItem{name: "Item B", price: 53.21}},
+			bankCharges:   []float64{60.00},
+			nonBankAmount: 20.00,
+		}
+		monarchTxns := []*monarch.Transaction{
+			{ID: "own-60", Amount: -60.00, Date: toMonarchDate(orderDate)},
+			{ID: "unrelated-40", Amount: -40.00, Date: toMonarchDate(orderDate.AddDate(0, 0, 1))},
+		}
+		consolidator := &mockConsolidator{}
+		monarchClient := &mockMonarch{}
+		handler := NewAmazonHandler(
+			matcher.NewMatcher(matcher.DefaultConfig()),
+			consolidator,
+			&mockSplitter{categoryID: "toys", notes: "Toys"},
+			monarchClient,
+			nil,
+		)
+		usedTxnIDs := make(map[string]bool)
+
+		result, err := handler.ProcessOrder(context.Background(), order, monarchTxns, usedTxnIDs, nil, nil, false)
+
+		require.NoError(t, err)
+		assert.True(t, result.Skipped)
+		assert.Contains(t, result.SkipReason, "missing $40.00")
+		assert.Empty(t, usedTxnIDs)
+		assert.Nil(t, consolidator.lastOrder)
+		assert.False(t, monarchClient.updateCalled)
+	})
+
+	t.Run("validated multi-charge gift card order passes bank total to consolidator", func(t *testing.T) {
+		order := &mockAmazonOrder{
+			id:            "112-POINTS-CONSOLIDATE",
+			date:          orderDate,
+			total:         120.00,
+			subtotal:      113.21,
+			tax:           6.79,
+			items:         []providers.OrderItem{&mockItem{name: "Item A", price: 60.00}, &mockItem{name: "Item B", price: 53.21}},
+			bankCharges:   []float64{60.00, 40.00},
+			nonBankAmount: 20.00,
+		}
+		monarchTxns := []*monarch.Transaction{
+			{ID: "own-1", Amount: -60.00, Date: toMonarchDate(orderDate)},
+			{ID: "own-2", Amount: -40.00, Date: toMonarchDate(orderDate.AddDate(0, 0, 2))},
+		}
+		consolidated := &monarch.Transaction{ID: "own-1", Amount: -100.00, Date: toMonarchDate(orderDate)}
+		consolidator := &mockConsolidator{result: &ConsolidationResult{ConsolidatedTransaction: consolidated}}
+		handler := NewAmazonHandler(
+			matcher.NewMatcher(matcher.DefaultConfig()),
+			consolidator,
+			&mockSplitter{categoryID: "toys", notes: "Toys"},
+			&mockMonarch{},
+			nil,
+		)
+		usedTxnIDs := make(map[string]bool)
+
+		result, err := handler.ProcessOrder(context.Background(), order, monarchTxns, usedTxnIDs, nil, nil, false)
+
+		require.NoError(t, err)
+		assert.True(t, result.Processed, "skip reason: %s", result.SkipReason)
+		assert.True(t, usedTxnIDs["own-1"])
+		assert.True(t, usedTxnIDs["own-2"])
+		require.NotNil(t, consolidator.lastOrder)
+		assert.InDelta(t, 100.00, consolidator.lastOrder.GetTotal(), 0.001, "consolidator must receive bank total, not full order total")
+		assert.InDelta(t, 100.00, result.Allocations.TotalAllocated, 0.001)
+	})
+}
+
+// Regression: when Monarch-side discovery finds a subset containing a pending
+// transaction, skipping must not leave those transactions claimed in usedTxnIDs.
+func TestAmazonHandler_ProcessOrder_DiscoveredPendingDoesNotLeakUsedTxnIDs(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	order := &mockAmazonOrder{
+		id:          "112-DISCOVERED-PENDING",
+		date:        orderDate,
+		total:       209.79,
+		items:       []providers.OrderItem{&mockItem{name: "Toys", price: 209.79}},
+		bankCharges: []float64{38.15, 132.43},
+	}
+	monarchTxns := []*monarch.Transaction{
+		{ID: "own-1", Amount: -132.43, Date: toMonarchDate(orderDate.AddDate(0, 0, 1))},
+		{ID: "own-2", Amount: -38.15, Date: toMonarchDate(orderDate.AddDate(0, 0, 4))},
+		{ID: "own-3-pending", Amount: -39.21, Date: toMonarchDate(orderDate.AddDate(0, 0, 6)), Pending: true},
+	}
+	handler := NewAmazonHandler(
+		matcher.NewMatcher(matcher.DefaultConfig()),
+		&mockConsolidator{},
+		&mockSplitter{categoryID: "toys", notes: "Toys"},
+		&mockMonarch{},
+		nil,
+	)
+	usedTxnIDs := make(map[string]bool)
+
+	result, err := handler.ProcessOrder(context.Background(), order, monarchTxns, usedTxnIDs, nil, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, result.Skipped)
+	assert.Equal(t, SkipReasonAwaitingPosting, result.SkipReason)
+	assert.Empty(t, usedTxnIDs, "pending discovered order must not claim transactions")
 }
 
 func TestAmazonHandler_LowConfidenceLLM_SetsNeedsReviewTrue(t *testing.T) {

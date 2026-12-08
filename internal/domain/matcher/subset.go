@@ -13,6 +13,11 @@ import (
 // charges can post several days after the order date.
 const subsetDateTolerance = 10
 
+// subsetMaxDaysBefore allows minor timezone/posting skew where a bank feed row
+// is dated shortly before the UTC order date, without pulling in unrelated
+// transactions from days earlier.
+const subsetMaxDaysBefore = 2
+
 // FindSubsetByTotal finds a subset of Monarch transactions whose absolute amounts
 // sum to the order total. Used as a fallback when the Amazon provider cannot
 // discover all bank charges from the order's transaction page (e.g. when
@@ -26,19 +31,57 @@ func (m *Matcher) FindSubsetByTotal(
 	monarchTxns []*monarch.Transaction,
 	usedTxnIDs map[string]bool,
 ) ([]*monarch.Transaction, error) {
-	return m.FindSubsetByTotalIncluding(order, monarchTxns, usedTxnIDs, nil)
+	return m.findSubset(order, monarchTxns, usedTxnIDs, nil)
 }
 
 // FindSubsetByTotalIncluding is FindSubsetByTotal restricted to subsets that
 // contain at least one transaction matching one of requiredAmounts. Callers pass
-// the charges the provider already attributes to this order so that discovery
-// cannot assemble the total purely from other orders' charges that happen to
-// sum to it. A nil or empty requiredAmounts applies no restriction.
+// the charges the provider already attributes to this order when the provider
+// reported extra charges (e.g. an exchange replacement charge listed under the
+// original order) so discovery can select the order's own charge without
+// assembling the total purely from unrelated orders. A nil or empty
+// requiredAmounts applies no restriction.
 func (m *Matcher) FindSubsetByTotalIncluding(
 	order providers.Order,
 	monarchTxns []*monarch.Transaction,
 	usedTxnIDs map[string]bool,
 	requiredAmounts []float64,
+) ([]*monarch.Transaction, error) {
+	var accept func([]*monarch.Transaction) bool
+	if len(requiredAmounts) > 0 {
+		accept = func(subset []*monarch.Transaction) bool {
+			return containsAnyAmount(subset, requiredAmounts, m.config.AmountTolerance)
+		}
+	}
+	return m.findSubset(order, monarchTxns, usedTxnIDs, accept)
+}
+
+// FindSubsetByTotalIncludingAll is FindSubsetByTotal restricted to subsets that
+// contain a distinct transaction matching every amount in requiredAmounts
+// (respecting multiplicity). Used for undercharge discovery where the provider
+// reported a strict subset of the order's bank charges so discovery cannot drop
+// one of the order's known charges and steal unrelated orders' transactions to
+// hit the order total. A nil or empty requiredAmounts applies no restriction.
+func (m *Matcher) FindSubsetByTotalIncludingAll(
+	order providers.Order,
+	monarchTxns []*monarch.Transaction,
+	usedTxnIDs map[string]bool,
+	requiredAmounts []float64,
+) ([]*monarch.Transaction, error) {
+	var accept func([]*monarch.Transaction) bool
+	if len(requiredAmounts) > 0 {
+		accept = func(subset []*monarch.Transaction) bool {
+			return containsAllAmounts(subset, requiredAmounts, m.config.AmountTolerance)
+		}
+	}
+	return m.findSubset(order, monarchTxns, usedTxnIDs, accept)
+}
+
+func (m *Matcher) findSubset(
+	order providers.Order,
+	monarchTxns []*monarch.Transaction,
+	usedTxnIDs map[string]bool,
+	accept func([]*monarch.Transaction) bool,
 ) ([]*monarch.Transaction, error) {
 	target := order.GetTotal()
 	if target <= 0 {
@@ -47,7 +90,8 @@ func (m *Matcher) FindSubsetByTotalIncluding(
 
 	orderDate := order.GetDate()
 
-	// Collect purchase candidates within the date window
+	// Collect purchase candidates within the asymmetric date window:
+	// [orderDate - subsetMaxDaysBefore, orderDate + subsetDateTolerance].
 	var candidates []*monarch.Transaction
 	for _, txn := range monarchTxns {
 		if usedTxnIDs[txn.ID] {
@@ -56,8 +100,8 @@ func (m *Matcher) FindSubsetByTotalIncluding(
 		if txn.Amount >= 0 { // skip refunds/credits
 			continue
 		}
-		days := math.Abs(txn.Date.Time.Sub(orderDate).Hours() / 24)
-		if days > subsetDateTolerance {
+		daysAfterOrder := txn.Date.Time.Sub(orderDate).Hours() / 24
+		if daysAfterOrder < -subsetMaxDaysBefore || daysAfterOrder > subsetDateTolerance {
 			continue
 		}
 		// A charge larger than the total can't be part of a subset summing to it.
@@ -76,12 +120,6 @@ func (m *Matcher) FindSubsetByTotalIncluding(
 	})
 
 	// Brute-force subset search — n is always small (typically 1–5)
-	var accept func([]*monarch.Transaction) bool
-	if len(requiredAmounts) > 0 {
-		accept = func(subset []*monarch.Transaction) bool {
-			return containsAnyAmount(subset, requiredAmounts, m.config.AmountTolerance)
-		}
-	}
 	matches := subsetSummingTo(candidates, target, m.config.AmountTolerance, accept)
 	if matches == nil {
 		return nil, fmt.Errorf("no combination of Monarch transactions sums to order total $%.2f", target)
@@ -169,4 +207,40 @@ func containsAnyAmount(txns []*monarch.Transaction, amounts []float64, tolerance
 		}
 	}
 	return false
+}
+
+// containsAllAmounts reports whether txns contains a distinct transaction
+// matching every entry in amounts within tolerance (respecting multiplicity).
+// Uses augmenting-path bipartite matching so repeated amounts run in polynomial
+// time instead of backtracking through permutations.
+func containsAllAmounts(txns []*monarch.Transaction, amounts []float64, tolerance float64) bool {
+	if len(txns) < len(amounts) {
+		return false
+	}
+	const epsilon = 0.0000001
+	matchedTxn := make([]int, len(txns))
+	for j := range matchedTxn {
+		matchedTxn[j] = -1
+	}
+	var augment func(amountIdx int, visited []bool) bool
+	augment = func(amountIdx int, visited []bool) bool {
+		target := amounts[amountIdx]
+		for j, t := range txns {
+			if visited[j] || math.Abs(math.Abs(t.Amount)-target) > tolerance+epsilon {
+				continue
+			}
+			visited[j] = true
+			if matchedTxn[j] == -1 || augment(matchedTxn[j], visited) {
+				matchedTxn[j] = amountIdx
+				return true
+			}
+		}
+		return false
+	}
+	for i := range amounts {
+		if !augment(i, make([]bool, len(txns))) {
+			return false
+		}
+	}
+	return true
 }

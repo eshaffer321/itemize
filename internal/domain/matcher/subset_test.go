@@ -98,3 +98,136 @@ func TestFindSubsetByTotalIncluding_PrefersChargesClosestToOrderDate(t *testing.
 	require.Len(t, matches, 1)
 	assert.Equal(t, "own", matches[0].ID)
 }
+
+// Regression: order 112-9102277-9319441 ($209.79 total) had two reported charges
+// ($132.43 + $38.15 = $170.58) with $39.21 unshipped. Discovery using "contains any"
+// dropped $38.15 and paired $132.43 with two unrelated orders' charges ($61.46 + $15.89
+// = $209.78, within $0.01 tolerance).
+func TestFindSubsetByTotalIncludingAll_RequiresEveryReportedCharge(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "112-9102277-9319441", date: orderDate, total: 209.79}
+	m := NewMatcher(DefaultConfig())
+
+	t.Run("rejects subset that drops one reported charge and steals other orders", func(t *testing.T) {
+		transactions := []*monarch.Transaction{
+			{ID: "own-1", Amount: -132.43, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}},
+			{ID: "own-2", Amount: -38.15, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 4)}},
+			{ID: "other-1", Amount: -61.46, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 4)}},
+			{ID: "other-2", Amount: -15.89, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 5)}},
+		}
+
+		matches, err := m.FindSubsetByTotalIncludingAll(order, transactions, map[string]bool{}, []float64{38.15, 132.43})
+
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+	})
+
+	t.Run("accepts subset once missing charge arrives alongside all reported charges", func(t *testing.T) {
+		transactions := []*monarch.Transaction{
+			{ID: "own-1", Amount: -132.43, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}},
+			{ID: "own-2", Amount: -38.15, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 4)}},
+			{ID: "own-3", Amount: -39.21, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 7)}},
+			{ID: "other-1", Amount: -61.46, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 4)}},
+			{ID: "other-2", Amount: -15.89, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 5)}},
+		}
+
+		matches, err := m.FindSubsetByTotalIncludingAll(order, transactions, map[string]bool{}, []float64{38.15, 132.43})
+
+		require.NoError(t, err)
+		require.Len(t, matches, 3)
+		assert.ElementsMatch(t, []string{"own-1", "own-2", "own-3"}, []string{matches[0].ID, matches[1].ID, matches[2].ID})
+	})
+
+	t.Run("enforces multiplicity for duplicate reported charge amounts", func(t *testing.T) {
+		dupOrder := &mockOrder{id: "dup-charges", date: orderDate, total: 30.00}
+		onlyOneTen := []*monarch.Transaction{
+			{ID: "ten-1", Amount: -10.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "twenty", Amount: -20.00, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err := m.FindSubsetByTotalIncludingAll(dupOrder, onlyOneTen, map[string]bool{}, []float64{10.00, 10.00})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+
+		threeTens := []*monarch.Transaction{
+			{ID: "ten-1", Amount: -10.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "ten-2", Amount: -10.00, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}},
+			{ID: "ten-3", Amount: -10.00, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 2)}},
+			{ID: "twenty", Amount: -20.00, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err = m.FindSubsetByTotalIncludingAll(dupOrder, threeTens, map[string]bool{}, []float64{10.00, 10.00})
+		require.NoError(t, err)
+		require.Len(t, matches, 3)
+		assert.ElementsMatch(t, []string{"ten-1", "ten-2", "ten-3"}, []string{matches[0].ID, matches[1].ID, matches[2].ID})
+	})
+}
+
+func TestFindSubsetByTotalIncluding_RejectsTransactionsTooFarBeforeOrderDate(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "asymmetric-window", date: orderDate, total: 100.00}
+	m := NewMatcher(DefaultConfig())
+
+	t.Run("rejects charge dated 7 days before order", func(t *testing.T) {
+		transactions := []*monarch.Transaction{
+			{ID: "own", Amount: -60.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "too-early", Amount: -40.00, Date: monarch.Date{Time: orderDate.AddDate(0, 0, -7)}},
+		}
+
+		matches, err := m.FindSubsetByTotalIncludingAll(order, transactions, map[string]bool{}, []float64{60.00})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+	})
+
+	t.Run("allows 1-2 day pre-order timezone skew", func(t *testing.T) {
+		transactions := []*monarch.Transaction{
+			{ID: "own", Amount: -60.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "skewed", Amount: -40.00, Date: monarch.Date{Time: orderDate.AddDate(0, 0, -1)}},
+		}
+
+		matches, err := m.FindSubsetByTotalIncludingAll(order, transactions, map[string]bool{}, []float64{60.00})
+		require.NoError(t, err)
+		require.Len(t, matches, 2)
+		assert.ElementsMatch(t, []string{"own", "skewed"}, []string{matches[0].ID, matches[1].ID})
+	})
+
+	t.Run("FindSubsetByTotal matches without required amounts and rejects single txn when multiple charges required", func(t *testing.T) {
+		single := []*monarch.Transaction{
+			{ID: "full", Amount: -100.00, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, single, map[string]bool{})
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		assert.Equal(t, "full", matches[0].ID)
+
+		matches, err = m.FindSubsetByTotalIncludingAll(order, single, map[string]bool{}, []float64{60.00, 40.00})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+	})
+}
+
+func TestContainsAllAmounts_BipartiteMatching(t *testing.T) {
+	t.Run("handles many equal required amounts with trailing unmatchable amount in polynomial time", func(t *testing.T) {
+		txns := make([]*monarch.Transaction, 20)
+		for i := range txns {
+			txns[i] = &monarch.Transaction{ID: fmt.Sprintf("t-%d", i), Amount: -1.00}
+		}
+		required := make([]float64, 19)
+		for i := 0; i < 18; i++ {
+			required[i] = 1.00
+		}
+		required[18] = 1.50
+
+		assert.False(t, containsAllAmounts(txns, required, 0.01))
+	})
+
+	t.Run("augments earlier tolerance match so both required amounts pair distinctly", func(t *testing.T) {
+		txns := []*monarch.Transaction{
+			{ID: "exact-10", Amount: -10.00},
+			{ID: "plus-2c", Amount: -10.02},
+		}
+		// 10.01 initially pairs with 10.00; 10.00 must augment 10.01 -> 10.02.
+		assert.True(t, containsAllAmounts(txns, []float64{10.01, 10.00}, 0.01))
+	})
+}

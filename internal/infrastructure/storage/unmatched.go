@@ -116,7 +116,11 @@ func (s *Storage) RecordUnmatchedOrder(entry *UnmatchedOrder) error {
 			item_count = excluded.item_count,
 			items_summary = excluded.items_summary,
 			reason = excluded.reason,
-			match_diagnostics_json = COALESCE(excluded.match_diagnostics_json, unmatched_orders.match_diagnostics_json),
+			match_diagnostics_json = CASE
+				WHEN excluded.match_diagnostics_json IS NOT NULL THEN excluded.match_diagnostics_json
+				WHEN excluded.reason = unmatched_orders.reason THEN unmatched_orders.match_diagnostics_json
+				ELSE NULL
+			END,
 			attempt_count = unmatched_orders.attempt_count + 1,
 			last_seen_at = excluded.last_seen_at
 		WHERE unmatched_orders.state = 'open'

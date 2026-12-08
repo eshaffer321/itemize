@@ -205,10 +205,11 @@ func (m *Matcher) validateMultiMatchSum(result *MultiMatchResult) error {
 		requestedSum += amount
 	}
 
-	// Compare with tolerance
+	// Compare with tolerance (including floating-point epsilon matching findBestMatchForAmount)
 	diff := math.Abs(matchedSum - requestedSum)
+	const epsilon = 0.0000001
 
-	if diff > m.config.AmountTolerance {
+	if diff > m.config.AmountTolerance+epsilon {
 		return fmt.Errorf(
 			"matched sum $%.2f does not match requested amounts $%.2f (diff: $%.2f, tolerance: $%.2f)",
 			matchedSum, requestedSum, diff, m.config.AmountTolerance,

@@ -193,7 +193,7 @@ func buildOrderReportAt(
 		case res.SkipReason == handlers.SkipReasonUser || res.SkipReason == handlers.SkipReasonQuit:
 			report.Outcome = OutcomeSkippedByUser
 			report.Reason = res.SkipReason
-		case res.SkipReason == "payment pending":
+		case res.SkipReason == "payment pending" || res.SkipReason == handlers.SkipReasonAwaitingPosting:
 			report.Outcome = OutcomePending
 			report.Reason = res.SkipReason
 		case IsPermanentSkipReason(res.SkipReason):

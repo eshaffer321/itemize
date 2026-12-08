@@ -12,6 +12,51 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-08: Amazon subset discovery stole unrelated orders' charges, ignored `nonBankAmount`/asymmetric dates, leaked pending `usedTxnIDs`, and ignored single-charge dates
+
+**Description:**
+Investigating two 6-day-old multi-shipment Amazon orders (`112-4358006-2805839` and `112-9102277-9319441`) uncovered several matching and state-tracking bugs:
+1. For undercharged order `112-9102277-9319441` (`$209.79` total, `$132.43 + $38.15` charged, `$39.21` still unshipped), running `-order-id 112-9102277-9319441` caused Monarch-side discovery (`FindSubsetByTotalIncluding`) to drop Amazon's known `$38.15` charge and falsely pair `$132.43` with two unrelated orders' charges (`$61.46` from `112-5274904-2567468` and `$15.89` from `112-7627499-2799460` = `$209.78`, within `$0.01`).
+2. `FindSubsetByTotalIncluding` also searched for `order.GetTotal()` instead of `order.GetTotal() - nonBankAmount` on partial points/gift-card orders, and used a symmetric `±10d` date window that allowed pulling in transactions up to 10 days before the order was placed.
+3. Both `AmazonHandler` and `WalmartHandler` mutated `usedTxnIDs[tx.ID] = true` before checking `hasPendingTransaction(matchedTxns)`, so skipped pending multi-charge orders leaked claims into `claims.owners` for the rest of the sync run.
+4. `AmazonHandler.matchReportedCharges` only passed `GetFinalChargeDates()` for multi-charge orders (`len(bankCharges) > 1`), leaving single-charge Amazon orders that ship >5 days after the order date unmatched.
+5. Multi-charge orders whose transactions were all matched in Monarch (only waiting for pending bank-feed rows to settle before consolidation) reported the generic `"payment pending"` skip reason, making them indistinguishable in `Stale Unmatched Orders` from orders Amazon had not charged yet.
+
+**Test Case:**
+- `TestFindSubsetByTotalIncludingAll_RequiresEveryReportedCharge` (`internal/domain/matcher/subset_test.go`)
+- `TestFindSubsetByTotalIncluding_RejectsTransactionsTooFarBeforeOrderDate` (`internal/domain/matcher/subset_test.go`)
+- `TestContainsAllAmounts_BipartiteMatching` (`internal/domain/matcher/subset_test.go`)
+- `TestMatcher_FindMultipleMatchesWithDates_OneCentFloatPrecisionTolerance` (`internal/domain/matcher/multi_test.go`)
+- `TestAmazonHandler_ProcessOrder_UnderchargeDiscoveryRequiresAllReportedCharges` (`internal/application/sync/handlers/amazon_test.go`)
+- `TestAmazonHandler_ProcessOrder_DiscoveryRespectsNonBankAmount` (`internal/application/sync/handlers/amazon_test.go`)
+- `TestAmazonHandler_ProcessOrder_DiscoveredPendingDoesNotLeakUsedTxnIDs` (`internal/application/sync/handlers/amazon_test.go`)
+- `TestAmazonHandler_ProcessOrder_DoesNotConsolidatePendingMultiChargeTransactions` (`internal/application/sync/handlers/amazon_test.go`)
+- `TestAmazonHandler_ProcessOrder_SingleChargeLateShipmentMatchesByChargeDate` (`internal/application/sync/handlers/amazon_test.go`)
+- `TestWalmartHandler_ProcessOrder_MultiDelivery_DoesNotConsolidatePendingTransactions` (`internal/application/sync/handlers/walmart_test.go`)
+- `TestWalmartHandler_ProcessOrder_MultiDelivery_AggregateFallbackPendingDoesNotLeakUsedTxnIDs` (`internal/application/sync/handlers/walmart_test.go`)
+- `TestUnmatchedHelpers_RetryCommandAndSkipClassification` (`internal/application/sync/unmatched_test.go`)
+- `TestBuildOrderReportFromHandlerResult_AllPaths` (`internal/application/sync/report_test.go`)
+- `TestUnmatchedOrders_SQLite` / `TestUnmatchedOrders_MockRepository` (`internal/infrastructure/storage/unmatched_test.go`)
+
+**Root Cause:**
+- `FindSubsetByTotalIncluding` used `containsAnyAmount` (necessary for overcharge/exchange cases where an extra replacement charge is listed under the original order), which was too loose for undercharge discovery where every reported charge belongs to the order.
+- `findSubset` used `math.Abs(days) > 10` instead of an asymmetric window (`[-2d, +10d]`) and `AmazonHandler` ignored `validation.ExpectedSum` during discovery and passed `order` (full order total) to `ConsolidateTransactions`.
+- `usedTxnIDs` was populated prior to the `hasPendingTransaction` early return in `amazon.go` and `walmart_multi_delivery.go`.
+- `matchReportedCharges` branched on `len(bankCharges) == 1` to call `FindMatch`, bypassing `FindMultipleMatchesWithDates` and `GetFinalChargeDates()`; `validateMultiMatchSum` omitted floating-point `epsilon` when comparing against `AmountTolerance`.
+- `RecordUnmatchedOrder` retained obsolete `match_diagnostics_json` across reason transitions via `COALESCE`.
+
+**Fix Applied:**
+- Added `Matcher.FindSubsetByTotalIncludingAll` (`internal/domain/matcher/subset.go`) using polynomial-time augmenting-path bipartite matching to enforce 1-to-1 matching of every reported charge (with multiplicity), and tightened the subset discovery date window to `[-2d, +10d]` around `orderDate`.
+- Updated `AmazonHandler` (`internal/application/sync/handlers/amazon.go`) to use `FindSubsetByTotalIncludingAll` on undercharges, preserve `FindSubsetByTotalIncluding` on overcharges/exchanges, skip Monarch-side subset discovery whenever `nonBankAmount > 0` (since `GetNonBankAmount` cannot distinguish payment reductions from non-reducing promotional/rewards entries while charges are still incomplete), pass the matched bank-charge sum to `ConsolidateTransactions`, and defer `usedTxnIDs` claiming until after the `hasPendingTransaction` check.
+- Updated `AmazonHandler.matchReportedCharges` to use `FindMultipleMatchesWithDates` when a single charge has a known `GetFinalChargeDates()` entry, and added floating-point `epsilon` to `Matcher.validateMultiMatchSum` (`internal/domain/matcher/multi.go`).
+- Updated `WalmartHandler` (`internal/application/sync/handlers/walmart_multi_delivery.go`) to defer `usedTxnIDs` claiming until after `hasPendingTransaction` checks.
+- Added `handlers.SkipReasonAwaitingPosting` (`"waiting for pending charges to post"`) for pending multi-charge consolidation waits, wired it into `IsUnmatchedSkipReason` (`internal/application/sync/unmatched.go`) and `buildOrderReportAt` (`internal/application/sync/report.go`), and updated `RecordUnmatchedOrder` (`internal/infrastructure/storage/unmatched.go` and `mock.go`) to clear obsolete diagnostics when an unmatched order's reason changes.
+
+**Verification:**
+- All new regression tests failed before the fix and pass after it; `go test ./... -race`, `go vet ./...`, `golangci-lint run`, and `go build ./cmd/itemize/` pass.
+
+---
+
 ### 2026-12-08: Split-fulfillment Walmart orders logged false duplicate warnings and could slip past the `IsActive` guard
 
 **Description:**
