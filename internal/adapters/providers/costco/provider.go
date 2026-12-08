@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode"
 
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -466,21 +467,73 @@ func classifyTender(tender costcogo.Tender) tenderKind {
 			return tenderBankCard
 		}
 	}
+	if hasAbbreviatedCardLabel(description) || hasAbbreviatedCardLabel(typeName) {
+		return tenderBankCard
+	}
 	return tenderUnknown
+}
+
+func hasAbbreviatedCardLabel(label string) bool {
+	tokens := strings.FieldsFunc(strings.ToUpper(label), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
+	if len(tokens) == 0 {
+		return false
+	}
+	switch tokens[0] {
+	case "VI", "MC", "AX", "DS", "DB":
+	default:
+		return false
+	}
+	if len(tokens) == 1 {
+		return true
+	}
+	switch tokens[1] {
+	case "ACCT", "ACCOUNT", "CARD", "CREDIT":
+		return true
+	default:
+		return isAllDigits(tokens[1])
+	}
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsDigit(r) {
+			return false
+		}
+	}
+	return true
 }
 
 func formatTenderLabel(tender costcogo.Tender) string {
 	desc := strings.TrimSpace(tender.TenderDescription)
 	typeName := strings.TrimSpace(tender.TenderTypeName)
+	var label string
 	switch {
 	case desc != "" && typeName != "" && !strings.EqualFold(desc, typeName):
-		return fmt.Sprintf("%s (%s)", desc, typeName)
+		label = fmt.Sprintf("%s (%s)", desc, typeName)
 	case desc != "":
-		return desc
+		label = desc
 	case typeName != "":
-		return typeName
+		label = typeName
 	default:
-		return "<empty>"
+		label = "<empty>"
+	}
+
+	code := strings.TrimSpace(tender.TenderTypeCode)
+	subCode := strings.TrimSpace(tender.TenderSubTypeCode)
+	switch {
+	case code != "" && subCode != "":
+		return fmt.Sprintf("%s [code=%s/%s]", label, code, subCode)
+	case code != "":
+		return fmt.Sprintf("%s [code=%s]", label, code)
+	case subCode != "":
+		return fmt.Sprintf("%s [subtype=%s]", label, subCode)
+	default:
+		return label
 	}
 }
 

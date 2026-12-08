@@ -12,6 +12,27 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-08: Costco `"VI Acct #"` and other abbreviated card tenders logged as unrecognized
+
+**Description:**
+Costco receipts with abbreviated card tender labels such as `"VI Acct #"` (Visa Account, commonly emitted on fuel and warehouse receipts) were classified as `tenderUnknown`. On single-tender receipts this produced false-positive `unrecognized Costco receipt tender` warnings; on mixed-tender receipts combining `"VI Acct #"` with a non-card tender (such as Executive Rebate, Shop Card, or Cash) it left `cardTotal == 0` and fell back to the full receipt total instead of pro-rating to the card charge.
+
+**Test Case:**
+- `TestConvertReceipt_AbbreviatedCardTenders` (`internal/adapters/providers/costco/provider_test.go`)
+- `TestFormatTenderLabel` (`internal/adapters/providers/costco/provider_test.go`)
+
+**Root Cause:**
+`classifyTender` in `internal/adapters/providers/costco/provider.go` only matched spelled-out card network names (`VISA`, `MASTERCARD`, `DEBIT`, `DISCOVER`, `AMEX`, `AMERICAN EXPRESS`), missing abbreviated POS labels like `"VI Acct #"`. Additionally, `formatTenderLabel` omitted `TenderTypeCode` and `TenderSubTypeCode` when logging unrecognized tenders.
+
+**Fix Applied:**
+- Added `hasAbbreviatedCardLabel` in `internal/adapters/providers/costco/provider.go` to classify standalone or account/card/credit/numeric-qualified 2-letter card network prefixes (`VI`, `MC`, `AX`, `DS`, `DB`) as `tenderBankCard` after checking `nonCardTerms`, avoiding substring false positives on unrelated words.
+- Updated `formatTenderLabel` to append `TenderTypeCode` / `TenderSubTypeCode` when present so future unrecognized tenders include all identifying Costco fields in warning logs.
+
+**Verification:**
+- New regression tests failed before the fix and pass after it; `go vet ./...`, `gofmt -s -l`, and `go test -race ./...` pass.
+
+---
+
 ### 2026-12-07: An order could take a Monarch transaction that another order owned
 
 **Description:**

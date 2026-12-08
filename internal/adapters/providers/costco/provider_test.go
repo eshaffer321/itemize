@@ -1025,6 +1025,242 @@ func TestConvertReceipt_PartialRebateAndShopCard(t *testing.T) {
 	})
 }
 
+func TestConvertReceipt_AbbreviatedCardTenders(t *testing.T) {
+	t.Run("abbreviated card tenders are recognized without warning", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			tender costcogo.Tender
+		}{
+			{
+				name:   "VI Acct # (fuel/warehouse Visa)",
+				tender: costcogo.Tender{TenderDescription: "VI Acct #", AmountTender: 48.87},
+			},
+			{
+				name:   "lowercase vi acct #",
+				tender: costcogo.Tender{TenderDescription: "vi acct #", AmountTender: 48.87},
+			},
+			{
+				name:   "VI ACCT #1234",
+				tender: costcogo.Tender{TenderDescription: "VI ACCT #1234", AmountTender: 48.87},
+			},
+			{
+				name:   "VI #1234",
+				tender: costcogo.Tender{TenderDescription: "VI #1234", AmountTender: 48.87},
+			},
+			{
+				name:   "MC *5678",
+				tender: costcogo.Tender{TenderDescription: "MC *5678", AmountTender: 48.87},
+			},
+			{
+				name:   "VI ACCOUNT",
+				tender: costcogo.Tender{TenderDescription: "VI ACCOUNT", AmountTender: 48.87},
+			},
+			{
+				name:   "VI CARD",
+				tender: costcogo.Tender{TenderDescription: "VI CARD", AmountTender: 48.87},
+			},
+			{
+				name:   "VI CREDIT",
+				tender: costcogo.Tender{TenderDescription: "VI CREDIT", AmountTender: 48.87},
+			},
+			{
+				name:   "VI Acct.",
+				tender: costcogo.Tender{TenderDescription: "VI Acct.", AmountTender: 48.87},
+			},
+			{
+				name:   "VI Acct#1234 without space",
+				tender: costcogo.Tender{TenderDescription: "VI Acct#1234", AmountTender: 48.87},
+			},
+			{
+				name:   "VI-ACCT",
+				tender: costcogo.Tender{TenderDescription: "VI-ACCT", AmountTender: 48.87},
+			},
+			{
+				name:   "standalone VI",
+				tender: costcogo.Tender{TenderDescription: "VI", AmountTender: 48.87},
+			},
+			{
+				name:   "MC Acct #",
+				tender: costcogo.Tender{TenderDescription: "MC Acct #", AmountTender: 48.87},
+			},
+			{
+				name:   "AX Acct #",
+				tender: costcogo.Tender{TenderDescription: "AX Acct #", AmountTender: 48.87},
+			},
+			{
+				name:   "DS Acct #",
+				tender: costcogo.Tender{TenderDescription: "DS Acct #", AmountTender: 48.87},
+			},
+			{
+				name:   "DB Acct #",
+				tender: costcogo.Tender{TenderDescription: "DB Acct #", AmountTender: 48.87},
+			},
+			{
+				name:   "TenderTypeName-only VI Acct #",
+				tender: costcogo.Tender{TenderTypeName: "VI Acct #", AmountTender: 48.87},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := &captureLogHandler{}
+				provider := NewProvider(nil, slog.New(handler))
+				receipt := &costcogo.Receipt{
+					TransactionBarcode: "21134321029612612051614",
+					TransactionDate:    "2026-12-05",
+					Total:              48.87,
+					SubTotal:           48.87,
+					Taxes:              0.00,
+					TenderArray:        []costcogo.Tender{tc.tender},
+				}
+
+				order := provider.convertReceipt(receipt, false)
+				assert.False(t, order.nonCardOnly)
+				assert.InDelta(t, 48.87, order.GetTotal(), 0.001)
+				assert.False(t, handler.hasLevel(slog.LevelWarn), "expected no warning for recognized card tender %q", tc.name)
+			})
+		}
+	})
+
+	t.Run("mixed tender with VI Acct # and executive rebate pro-rates to card amount", func(t *testing.T) {
+		handler := &captureLogHandler{}
+		provider := NewProvider(nil, slog.New(handler))
+		receipt := &costcogo.Receipt{
+			TransactionBarcode: "MIXED_VI_ACCT",
+			TransactionDate:    "2026-12-05",
+			Total:              100.00,
+			SubTotal:           90.00,
+			Taxes:              10.00,
+			ItemArray: []costcogo.ReceiptItem{
+				{ItemNumber: "111", ItemDescription01: "ITEM A", Amount: 90.00, Unit: 1, ItemUnitPriceAmount: 90.00},
+			},
+			TenderArray: []costcogo.Tender{
+				{TenderDescription: "VI Acct #", AmountTender: 60.00},
+				{TenderDescription: "EXEC REBATE", AmountTender: 40.00},
+			},
+		}
+
+		order := provider.convertReceipt(receipt, true)
+		assert.False(t, order.nonCardOnly)
+		assert.InDelta(t, 60.00, order.GetTotal(), 0.001)
+		assert.InDelta(t, 54.00, order.GetSubtotal(), 0.001)
+		assert.InDelta(t, 6.00, order.GetTax(), 0.001)
+		require.Len(t, order.GetItems(), 1)
+		assert.InDelta(t, 54.00, order.GetItems()[0].GetPrice(), 0.001)
+		assert.False(t, handler.hasLevel(slog.LevelWarn))
+	})
+
+	t.Run("abbreviated non-card tenders still classify as non-card", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			tender costcogo.Tender
+		}{
+			{
+				name:   "VI GIFT CARD",
+				tender: costcogo.Tender{TenderDescription: "VI GIFT CARD", AmountTender: 50.00},
+			},
+			{
+				name:   "MC REWARD",
+				tender: costcogo.Tender{TenderDescription: "MC REWARD", AmountTender: 50.00},
+			},
+			{
+				name:   "VI SHOP CARD",
+				tender: costcogo.Tender{TenderDescription: "VI SHOP CARD", AmountTender: 50.00},
+			},
+			{
+				name:   "VI ACCT REBATE (non-card precedence over VI ACCT)",
+				tender: costcogo.Tender{TenderDescription: "VI ACCT REBATE", AmountTender: 50.00},
+			},
+			{
+				name:   "VI Acct # with GIFT CARD TenderTypeName",
+				tender: costcogo.Tender{TenderDescription: "VI Acct #", TenderTypeName: "GIFT CARD", AmountTender: 50.00},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				handler := &captureLogHandler{}
+				provider := NewProvider(nil, slog.New(handler))
+				receipt := &costcogo.Receipt{
+					TransactionBarcode: "NONCARD_ABBREV",
+					TransactionDate:    "2026-12-05",
+					Total:              50.00,
+					SubTotal:           50.00,
+					TenderArray:        []costcogo.Tender{tc.tender},
+				}
+
+				order := provider.convertReceipt(receipt, false)
+				assert.True(t, order.nonCardOnly)
+				assert.Equal(t, 0.0, order.GetTotal())
+				assert.False(t, handler.hasLevel(slog.LevelWarn))
+			})
+		}
+	})
+
+	t.Run("unrelated words containing card abbreviations stay unrecognized", func(t *testing.T) {
+		for _, desc := range []string{"SERVICE ACCT #", "DIVIDEND", "VI MYSTERY"} {
+			t.Run(desc, func(t *testing.T) {
+				handler := &captureLogHandler{}
+				provider := NewProvider(nil, slog.New(handler))
+				receipt := &costcogo.Receipt{
+					TransactionBarcode: "UNKNOWN_SUBSTR",
+					TransactionDate:    "2026-12-05",
+					Total:              50.00,
+					SubTotal:           50.00,
+					TenderArray: []costcogo.Tender{{
+						TenderDescription: desc,
+						TenderTypeCode:    "099",
+						AmountTender:      50.00,
+					}},
+				}
+
+				order := provider.convertReceipt(receipt, false)
+				assert.False(t, order.nonCardOnly)
+				assert.InDelta(t, 50.00, order.GetTotal(), 0.001)
+				warns := handler.findByLevel(slog.LevelWarn)
+				require.Len(t, warns, 1, "expected warning for unrecognized tender %q", desc)
+				assert.Equal(t, []string{desc + " [code=099]"}, warns[0].attrs["tenders"])
+			})
+		}
+	})
+}
+
+func TestFormatTenderLabel(t *testing.T) {
+	assert.Equal(t, "COSTCO PAY (WALLET)", formatTenderLabel(costcogo.Tender{
+		TenderDescription: "COSTCO PAY",
+		TenderTypeName:    "WALLET",
+	}))
+	assert.Equal(t, "COSTCO PAY", formatTenderLabel(costcogo.Tender{
+		TenderDescription: "COSTCO PAY",
+		TenderTypeName:    "costco pay",
+	}))
+	assert.Equal(t, "WALLET", formatTenderLabel(costcogo.Tender{
+		TenderDescription: "   ",
+		TenderTypeName:    "WALLET",
+	}))
+	assert.Equal(t, "COSTCO PAY (WALLET) [code=099/CP]", formatTenderLabel(costcogo.Tender{
+		TenderDescription: "COSTCO PAY",
+		TenderTypeName:    "WALLET",
+		TenderTypeCode:    "099",
+		TenderSubTypeCode: "CP",
+	}))
+	assert.Equal(t, "MYSTERY [code=099]", formatTenderLabel(costcogo.Tender{
+		TenderDescription: "MYSTERY",
+		TenderTypeCode:    "099",
+	}))
+	assert.Equal(t, "MYSTERY [subtype=XX]", formatTenderLabel(costcogo.Tender{
+		TenderDescription: "MYSTERY",
+		TenderSubTypeCode: "XX",
+	}))
+	assert.Equal(t, "<empty> [code=099]", formatTenderLabel(costcogo.Tender{
+		TenderTypeCode: "099",
+	}))
+	assert.Equal(t, "<empty>", formatTenderLabel(costcogo.Tender{
+		TenderDescription: "  ",
+		TenderTypeName:    "\t",
+	}))
+}
+
 type fakeCostcoClient struct {
 	receipts *costcogo.ReceiptsWithCountsResponse
 	details  map[string]*costcogo.Receipt
