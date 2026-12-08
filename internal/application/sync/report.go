@@ -238,6 +238,9 @@ func buildOrderReportAt(
 	}
 
 	report.Outcome = OutcomeProcessed
+	if order.GetTotal() < 0 {
+		report.Outcome = OutcomeRefund // the provider reports returns as separate orders
+	}
 	if res.Transaction != nil {
 		report.TransactionID = res.Transaction.ID
 		report.TransactionAmount = res.Transaction.Amount

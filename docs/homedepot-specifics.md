@@ -54,7 +54,7 @@ itemize doctor -providers homedepot             # check the cookie file and sess
 
 Home Depot also works with `POST /api/sync` (`"provider": "homedepot"`) under `itemize serve`, and with `itemize owners set homedepot <owner>`.
 
-`-order-id` searches the last ~24 months of purchase history for a matching online order number or in-store ID (as shown in sync output), then fetches only that order.
+`-order-id` searches the last ~24 months of purchase history for a matching online order number, in-store ID, or refund ID (as shown in sync output), then fetches only that order. Monarch transactions are still limited by `-days` (default 14), so raise it for older orders.
 
 Config via `config.yaml`:
 
@@ -82,11 +82,27 @@ Both flow through the same categorizer + splitter downstream.
 
 **Pro (B2B) accounts** work too. They label in-store receipts with the store name (e.g. `"#0100, Sample Store"`) instead of `"instore"` and return store/register/transaction numbers as JSON numbers; homedepot-go handles both.
 
+## Refunds
+
+Order history lists each return as its own entry with a negative total. itemize syncs it as a separate order: it matches the return to a Monarch credit (±$0.01, ±5 days of the return date) and categorizes or splits the credit by the returned items. Like a purchase, this replaces the category and notes already on the credit; `itemize undo` restores them.
+
+Refund IDs start with `homedepot-refund:`, followed by the order number (online) or the receipt ID (in-store). Use that ID with `-order-id` to process one refund; the plain order number selects the purchase. Refunds count toward `-max`.
+
+Online returns reuse the purchase's order number, and their details describe the original order. A fully returned order reports a $0 grand total and $0 line prices, so itemize matches the purchase by its order-history total and prices returned lines from `returnedTotalPrice`. Home Depot can list one return twice, under the store and under the online store; itemize processes it once.
+
+itemize skips a refund with a warning, and leaves the credit for you to categorize, when it cannot tell which items the refund covers:
+
+- The online order has several returns. Home Depot reports returned items for the whole order, not for each refund. If the first refund had not been matched before the second return, categorize both by hand.
+- The returned items and their tax do not add up to the refund, for example because the receipt is missing a line. Shipping counts only when all of it was refunded, and the tax must fit the returned items' share of the order's tax.
+- The in-store receipt is an exchange.
+
+A credit that posts more than 5 days from the return date stays unmatched. If two refunds of the same amount are within 5 days of each other and only one credit has posted, the newer refund can take the older one's credit; check both in Monarch.
+
 ## Merchant matching
 
 itemize matches orders to Monarch transactions by substring on the merchant name. The Home Depot provider's `DisplayName()` is `"Home Depot"`, which case-insensitively substring-matches Monarch's canonical `"The Home Depot"` (verified against a live account). A merchant left as a raw bank string without the space (e.g. `"HOMEDEPOT.COM"`) will not match; rename it to "The Home Depot" in Monarch.
 
-The provider key used in rules (`provider: homedepot`), `-provider` filters, and stored sync history is `homedepot`.
+The provider key used in rules (`provider: homedepot`), `-provider` filters, and stored orders is `homedepot`. Sync runs are stored under the display name, `Home Depot`; `itemize status` and `itemize history` accept either spelling for `-provider`.
 
 If your bank labels Home Depot differently in Monarch (e.g. `"HD SUPPLY"`), file an issue and we'll add an alias mechanism.
 
@@ -95,7 +111,8 @@ If your bank labels Home Depot differently in Monarch (e.g. `"HD SUPPLY"`), file
 - **24-month history cap.** Home Depot's API only returns roughly the last 24 months regardless of `-days`. Older orders are unreachable.
 - **No programmatic login.** homedepot.com is Akamai-protected and blocks headless browsers. Cookie replay works; automated login does not.
 - **MFA step-up invalidates the cookie.** Any MFA event on your account (new-device flag, quarterly re-verify, etc.) invalidates the exported cookies. Symptom: `home depot auth failed (status 401)`; the sync stops on the first auth failure. Fix: re-export cookies from a fresh logged-in session.
-- **Refunds are not synced yet.** `SupportsRefunds()` is false; returns stay as originally split. Order history lists each return as its own entry with a negative total (online returns reuse the original order number); itemize skips those entries. A fully returned online order reports a $0 grand total and $0 line prices, so itemize uses the order-history total (the original charge) to match it and prices each returned line from its `returnedTotalPrice`.
+- **Some refunds are skipped** with a warning; see [Refunds](#refunds).
+- **In-store exchanges are skipped** with a warning when the receipt has both purchased and returned items. Split these by hand.
 - **Cancelled orders are skipped** (whole-order statuses such as "Canceled"); they were never charged. Pro accounts leave the order-history status empty and report a $0 total, so itemize also checks the order detail's status and skips any order with nothing charged. Fully cancelled lines inside an otherwise charged order are dropped before categorization.
 - **Partially returned orders are skipped** with a warning. Their details list only the kept items, so a split would not add up to the original charge. Split these by hand. Fully returned orders keep their original items and are processed.
 - **Ship-date charges.** Home Depot may charge an online order when it ships. The matcher looks within ±5 days of the order date, so a backordered or scheduled-delivery order can stay unmatched.

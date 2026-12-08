@@ -1079,6 +1079,13 @@ func (m *MockRepository) SaveTransactionSnapshot(snapshot *TransactionSnapshot) 
 				if rec, ok := m.records[snapshot.OrderID]; ok && !rec.DryRun && (rec.Status == "success" || rec.Status == "provisional") {
 					preserve = true
 				}
+				for _, call := range m.apiCalls {
+					if call.OrderID == snapshot.OrderID && call.TransactionID == snapshot.TransactionID &&
+						call.RunID == list[i].RunID && !call.DryRun && call.Phase == "intent" &&
+						(call.Method == "Transactions.Update" || call.Method == "Transactions.UpdateSplits") {
+						preserve = true
+					}
+				}
 			}
 			if preserve {
 				if snapshot.WasSplit {
@@ -1086,6 +1093,9 @@ func (m *MockRepository) SaveTransactionSnapshot(snapshot *TransactionSnapshot) 
 				}
 				if snapshot.OwnerModified {
 					list[i].OwnerModified = true
+				}
+				if snapshot.WasConsolidated {
+					list[i].Role, list[i].WasConsolidated = copied.Role, true
 				}
 			} else {
 				copied.ID = list[i].ID

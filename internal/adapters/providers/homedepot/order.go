@@ -55,6 +55,12 @@ func summaryID(s hdgo.OrderSummary) string {
 	return fmt.Sprintf("hd-instore-%s-%s-%s-%s", store, register, day, txn)
 }
 
+// isOnlineOrder reports whether the summary has an order number. In-store
+// receipts are identified by store, register, date and transaction instead.
+func isOnlineOrder(s hdgo.OrderSummary) bool {
+	return len(s.OrderNumbers) > 0 && strings.TrimSpace(s.OrderNumbers[0]) != ""
+}
+
 // normalizeSaleDate reduces Home Depot's salesDate (RFC3339, millisecond, or
 // date-only) to YYYY-MM-DD so the same receipt always yields the same ID.
 func normalizeSaleDate(raw string) string {

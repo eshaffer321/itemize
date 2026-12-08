@@ -94,7 +94,7 @@ func TestProvider_NameAndDisplayName(t *testing.T) {
 func TestProvider_Capabilities(t *testing.T) {
 	p := newProvider(&mockClient{}, nil)
 	assert.False(t, p.SupportsDeliveryTips())
-	assert.False(t, p.SupportsRefunds())
+	assert.True(t, p.SupportsRefunds())
 	assert.True(t, p.SupportsBulkFetch())
 	assert.Equal(t, time.Second, p.GetRateLimit())
 }
@@ -229,6 +229,13 @@ func TestProvider_HealthCheck_Error(t *testing.T) {
 func TestProvider_HealthCheck_NilClient(t *testing.T) {
 	p := newProvider(nil, nil)
 	err := p.HealthCheck(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not initialized")
+}
+
+func TestProvider_FetchOrders_NilClient(t *testing.T) {
+	p := newProvider(nil, nil)
+	_, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not initialized")
 }

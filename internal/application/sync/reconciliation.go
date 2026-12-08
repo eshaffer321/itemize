@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -181,6 +182,27 @@ func (o *Orchestrator) reconcileStoredOrder(
 	if compareErr != nil {
 		return true, false, false, nil, compareErr
 	}
+	if resolved.inferred && transaction.HasSplits && !stateMatches {
+		// Only the amount and date tie this transaction to the order, and its
+		// splits are someone else's: the user's or another order's. Leave it
+		// to them, and keep waiting for this order's own transaction.
+		delete(usedTransactionIDs, transaction.ID)
+		if o.claims != nil {
+			delete(o.claims.owners[transaction.ID], order.GetID())
+		}
+		o.logger.Warn("Posted transaction of the same amount already has other splits; leaving cached categorization provisional",
+			"order_id", order.GetID(),
+			"transaction_id", record.TransactionID,
+			"candidate_transaction_id", transaction.ID)
+		r := OrderReport{
+			OrderID:    order.GetID(),
+			OrderDate:  order.GetDate(),
+			OrderTotal: order.GetTotal(),
+			Outcome:    OutcomePending,
+			Reason:     "posted replacement already has other splits",
+		}
+		return true, false, true, &r, nil
+	}
 
 	ownerModified := false
 	if !stateMatches && !dryRun {
@@ -188,7 +210,8 @@ func (o *Orchestrator) reconcileStoredOrder(
 			return true, false, false, nil, applyErr
 		}
 	} else if stateMatches && (redirected || record.Status == provisionalStatus) && !dryRun {
-		ownerModified = o.ensureReconciledMetadata(ctx, record, transaction)
+		// Failures are logged; the order is still reconciled, as before.
+		ownerModified, _ = o.ensureReconciledMetadata(ctx, record, transaction)
 	}
 
 	if !dryRun {
@@ -272,6 +295,7 @@ func (o *Orchestrator) syncMetaForTransaction(record *storage.ProcessingRecord, 
 	if meta.RecordSnapshot == nil || record == nil || transaction == nil {
 		return meta
 	}
+	meta.RequireSnapshot = true // one write; the record is unchanged, so the next sync retries
 	origRecorder := meta.RecordSnapshot
 	isReplacement := transaction.ID != record.TransactionID
 	meta.RecordSnapshot = func(ctx context.Context, snap handlers.TransactionSnapshotData) error {
@@ -374,13 +398,13 @@ func (o *Orchestrator) ensureReconciledMetadata(
 	ctx context.Context,
 	record *storage.ProcessingRecord,
 	transaction *monarch.Transaction,
-) bool {
+) (bool, error) {
 	if record == nil || transaction == nil {
-		return false
+		return false, nil
 	}
 	// Already-split read-only reconciled records (SplitCount > 0 with no Splits/CategoryID) make no mutations.
 	if len(record.Splits) == 0 && record.CategoryID == "" && (record.SplitCount > 0 || record.MonarchNotes == "") {
-		return false
+		return false, nil
 	}
 
 	hasValidCategory := len(record.Splits) > 0 || record.CategoryID != ""
@@ -388,6 +412,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 	needsReviewUpdate := transaction.NeedsReview != expectedNeedsReview
 	needsOwnerUpdate := o.syncMeta.OwnerUserID != nil && !handlers.OwnerMatches(transaction.OwnedByUser, o.syncMeta.OwnerUserID)
 	ownerModified := false
+	var failures []error
 
 	var desiredTags []string
 	var parentChanged bool
@@ -407,6 +432,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 			params.OwnerUserID = &ownerID
 		}
 		if err := o.reconciliationClient.UpdateTransaction(ctx, transaction.ID, params); err != nil {
+			failures = append(failures, err)
 			o.logger.Warn("Failed to reconcile metadata on posted transaction",
 				"order_id", record.OrderID,
 				"transaction_id", transaction.ID,
@@ -419,6 +445,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 
 	if parentChanged {
 		if err := o.reconciliationClient.SetTransactionTags(ctx, transaction.ID, desiredTags...); err != nil {
+			failures = append(failures, err)
 			o.logger.Warn("Failed to apply sync tag to posted transaction",
 				"order_id", record.OrderID,
 				"transaction_id", transaction.ID,
@@ -428,16 +455,17 @@ func (o *Orchestrator) ensureReconciledMetadata(
 	}
 
 	if len(record.Splits) == 0 || (!expectedNeedsReview && len(desiredTags) == 0 && o.syncMeta.OwnerUserID == nil) {
-		return ownerModified
+		return ownerModified, errors.Join(failures...)
 	}
 
 	splits, err := o.reconciliationClient.GetSplits(ctx, transaction.ID)
 	if err != nil {
+		failures = append(failures, err)
 		o.logger.Warn("Failed to load split children for posted metadata sync",
 			"order_id", record.OrderID,
 			"transaction_id", transaction.ID,
 			"error", err)
-		return ownerModified
+		return ownerModified, errors.Join(failures...)
 	}
 	for _, child := range splits {
 		if child == nil || strings.TrimSpace(child.ID) == "" {
@@ -445,6 +473,9 @@ func (o *Orchestrator) ensureReconciledMetadata(
 		}
 		childDetails, getErr := o.reconciliationClient.GetTransaction(ctx, child.ID)
 		if getErr != nil || childDetails == nil || childDetails.Transaction == nil {
+			if getErr != nil && !errors.Is(getErr, monarch.ErrNotFound) {
+				failures = append(failures, getErr) // a vanished child cannot be retried
+			}
 			o.logger.Warn("Could not load split child details; skipping child metadata sync to preserve existing tags",
 				"order_id", record.OrderID,
 				"transaction_id", child.ID,
@@ -464,6 +495,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 				childParams.OwnerUserID = &ownerID
 			}
 			if err := o.reconciliationClient.UpdateTransaction(ctx, child.ID, childParams); err != nil {
+				failures = append(failures, err)
 				o.logger.Warn("Failed to reconcile metadata on posted split child",
 					"order_id", record.OrderID,
 					"transaction_id", child.ID,
@@ -476,6 +508,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 			childTags, childChanged := handlers.MergeTagIDs(childDetails.Tags, desiredTags...)
 			if childChanged {
 				if err := o.reconciliationClient.SetTransactionTags(ctx, child.ID, childTags...); err != nil {
+					failures = append(failures, err)
 					o.logger.Warn("Failed to apply tags to posted split child",
 						"order_id", record.OrderID,
 						"transaction_id", child.ID,
@@ -484,7 +517,7 @@ func (o *Orchestrator) ensureReconciledMetadata(
 			}
 		}
 	}
-	return ownerModified
+	return ownerModified, errors.Join(failures...)
 }
 
 func recordCategorizations(record *storage.ProcessingRecord) []categorizer.ItemCategorization {

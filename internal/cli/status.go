@@ -243,7 +243,7 @@ func RunStatusCommand(repo StatusRepository, flags StatusFlags, out io.Writer) e
 	}
 
 	pendingRes, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  flags.Provider,
+		Provider:  providerKey(flags.Provider),
 		Status:    "pending",
 		DaysBack:  flags.Days,
 		Limit:     maxHistoryLimit,
@@ -255,7 +255,7 @@ func RunStatusCommand(repo StatusRepository, flags StatusFlags, out io.Writer) e
 	}
 
 	provisionalRes, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  flags.Provider,
+		Provider:  providerKey(flags.Provider),
 		Status:    "provisional",
 		DaysBack:  flags.Days,
 		Limit:     maxHistoryLimit,
@@ -267,7 +267,7 @@ func RunStatusCommand(repo StatusRepository, flags StatusFlags, out io.Writer) e
 	}
 
 	failedRes, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  flags.Provider,
+		Provider:  providerKey(flags.Provider),
 		Status:    "failed",
 		DaysBack:  flags.Days,
 		Limit:     maxHistoryLimit,
@@ -309,7 +309,7 @@ func RunHistoryCommand(repo StatusRepository, flags HistoryFlags, out io.Writer)
 	}
 
 	res, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  flags.Provider,
+		Provider:  providerKey(flags.Provider),
 		Status:    flags.Status,
 		Search:    flags.Search,
 		DaysBack:  flags.Days,
@@ -394,7 +394,8 @@ func renderOrderDetail(repo StatusRepository, orderID string, asJSON bool, out i
 }
 
 // providerKey reduces a provider's display name or key to its key: runs are
-// stored as "Home Depot", but -provider takes "homedepot".
+// stored as "Home Depot", orders as "homedepot", and -provider accepts either.
+// An empty name stays empty, which means no filter.
 func providerKey(name string) string {
 	return strings.ToLower(strings.ReplaceAll(name, " ", ""))
 }

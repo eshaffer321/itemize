@@ -57,6 +57,172 @@ With two orders of the same amount within 5 days, one order's category and notes
 
 ---
 
+### 2026-12-07: Review fixes for Home Depot refunds: a hidden fetch failure, overwritten splits, and an unflagged recovered order
+
+**Description:**
+- If every Home Depot purchase failed to load but one refund loaded, the sync reported success.
+- When a pending transaction vanished, a posted transaction of the same amount and date was adopted even if it already had other splits, and its splits were replaced by the order's. Those splits could be the user's or another order's.
+- A recovered split was recorded as synced even if its review flag, owner or tags could not be written. Later syncs then skipped it, so the order was never flagged.
+
+**Test Case:**
+- `TestProvider_RefundDoesNotHideFailedPurchases` (`internal/adapters/providers/homedepot/refund_test.go`)
+- `TestProcessOrder_PostedFallbackWithOtherSplitsMakesNoWrite` (`internal/application/sync/reconciliation_test.go`)
+- `TestRun_RecoveryMetadataFailureIsRetried` (`internal/application/sync/split_recovery_test.go`)
+
+**Root Cause:**
+- `FetchOrders` decided that every order failed from `len(orders) == 0`, and refunds count as orders.
+- `findPostedReplacement` skips split children but not split parents, and reconciliation replays the cached state onto whatever it returns.
+- `ensureReconciledMetadata` only logged its write failures.
+
+**Fix Applied:**
+- `FetchOrders` returns an error when orders were skipped and no purchase was fetched, whatever the refunds did.
+- A replacement found by amount and date that already has splits is used only if they are the order's own. Otherwise the order stays provisional, nothing is written, and the transaction stays free for other orders.
+- `ensureReconciledMetadata` returns its failures. Recovery stops before saving the record when one occurs, so the next sync recovers the order again (it never rewrites splits). Reconciliation of recorded orders still only logs them, as before. A split child that no longer exists is still skipped, not a failure.
+
+**Verification:**
+- The three tests failed before the fix and pass after it; `go vet ./...` and `go test ./... -race` pass.
+
+---
+
+### 2026-12-07: `-provider "Home Depot"` hid orders, and Home Depot fetch panicked without a client
+
+**Description:**
+`itemize status -provider "Home Depot"` showed the latest run but no pending, provisional, or failed orders, and `itemize history -provider "Home Depot"` showed no orders. Separately, `FetchOrders` on a Home Depot provider with no client panicked instead of returning an error.
+
+**Test Case:**
+- `TestProviderFilter_HomeDepotDisplayNameFindsOrders` (`internal/cli/status_test.go`)
+- `TestProvider_FetchOrders_NilClient` (`internal/adapters/providers/homedepot/provider_test.go`)
+
+**Root Cause:**
+- Runs are stored under the display name (`Home Depot`) and orders under the key (`homedepot`). Only the run filter normalized the `-provider` value.
+- `GetOrderDetails` and `HealthCheck` checked for a nil client; `FetchOrders` did not.
+
+**Fix Applied:**
+- The order filters in `status` and `history` now use the same `providerKey` normalization as the run filter. An empty value still means no filter.
+- `FetchOrders` returns "home depot client not initialized" when there is no client.
+
+**Verification:**
+- Both tests failed before the fix and pass after it; `go vet ./...` and `go test ./... -race` pass.
+
+---
+
+### 2026-12-07: A split could not be finished or undone after an interrupted sync
+
+**Description:**
+If Monarch applied an order's splits but the sync stopped before it recorded the order, `itemize undo` rejected the order. The next sync did not recognize its own splits: it skipped the order, reported no matching transaction, or split another transaction of the same amount.
+
+**Test Case:**
+- `internal/application/sync/split_recovery_test.go`
+
+**Root Cause:**
+Only a saved order record linked an order to its splits. The split request that itemize logs before each write was never read back.
+
+**Fix Applied:**
+Before matching an unrecorded order, sync looks for a split it started for that order and reads the transaction from Monarch. If the amounts, categories and notes are the ones itemize sent, it records the order without categorizing or splitting again, and undo works from then on. If they differ, the splits are treated as yours and the order is skipped. If Monarch cannot be read, the order fails and the next sync tries again. A dry run, too, counts a recovered transaction as that order's, so no other order recovers it in the same run (`TestRun_DryRunRecoveryClaimsSkippedTransaction`).
+
+**Behavior Change:**
+If the sync stopped before it logged whether the order needs review, the recovered order is marked for review (unless `review_low_confidence` is off).
+
+**Remaining Limits:**
+- Undo works only after another sync has recovered the order, so the order must be within that sync's `-days` window. `-force` skips recovery.
+- If the recovered transaction is still pending and you edit its splits before it posts, the next sync after it posts restores itemize's splits, as for any pending order.
+- An order waits for a later sync if another order reserved its transaction in the same run. With several accounts of one retailer, `itemize sync` can repeat this every time. If the other order's match was never saved (a dry run, or a match whose record failed to save), sync the order's account on its own with the provider's command and `-account`. If the other order recorded the transaction, that does not help: recovery and matching both leave a recorded transaction alone. Check in Monarch which order the transaction belongs to; if it is not the other order's, `itemize undo` that order, then sync again.
+- Amazon and Walmart orders are not recovered, because they can span several transactions.
+- An order whose splits differ is skipped on every sync, even if the first match was wrong and its real transaction posts later. Categorize or split that transaction by hand in Monarch. `-force` is not a reliable way out: it picks the closest date, which can be the same transaction again. If it does move the order, undo also restores the first transaction and removes your splits from it.
+- Splits you made yourself count as itemize's if their amounts, categories and notes are all the same as in a request that itemize logged but never completed. Monarch does not say who made a split.
+- Nothing can be recovered if the local database could not log the split request.
+
+---
+
+### 2026-12-07: A vanished pending transaction could be replaced by the wrong one
+
+**Description:**
+When a pending transaction disappeared from Monarch, itemize looked for a posted transaction of the same size to replace it. It accepted one with the opposite sign (a charge for a refund) and one that was already reserved for another order, then wrote the order's category and notes to it. All providers were affected.
+
+**Test Case:**
+- `TestFindPostedReplacement_SkipsOppositeSignAndUsed` (`internal/application/sync/refund_order_test.go`)
+
+**Root Cause:**
+`matchesRecordedAmount` compared absolute amounts, and `findPostedReplacement` ignored transactions already in use.
+
+**Fix Applied:**
+Replacement matching compares signed amounts and never picks a transaction in use. If a used and an unused transaction both fit, the order stays pending unless its notes identify the unused one. It can stay pending until you handle it by hand.
+
+**Remaining Limit:**
+A synced order that is fetched in the same run but processed later is not reserved yet, so its transaction can still be taken by another order of the same amount.
+
+---
+
+### 2026-12-07: A retry could replace the original values that undo restores
+
+**Description:**
+If a run changed a Monarch transaction but stopped before it recorded the order (for example, Walmart charges were merged and categorization then failed), the next run matched the same transaction again and saved its current category and notes as the original ones. Those were itemize's own values, so `itemize undo` could no longer restore yours. All providers were affected.
+
+**Test Case:**
+- `TestSaveTransactionSnapshot_KeepsBaselineOnceWriteStarted` (`internal/infrastructure/storage/snapshot_test.go`)
+- `TestSaveTransactionSnapshot_KeptBaselineBecomesConsolidated` (`internal/infrastructure/storage/snapshot_test.go`)
+- `TestRun_RetryKeepsOriginalSnapshot` (`internal/application/sync/refund_order_test.go`)
+- `TestConsolidator_RetryKeepsSnapshotFromBeforeMerge` (`internal/application/sync/consolidator_test.go`)
+
+**Root Cause:**
+`SaveTransactionSnapshot` refreshed any snapshot whose order was not recorded as synced, assuming that the earlier run had changed nothing.
+
+**Fix Applied:**
+itemize logs each category, notes, amount or split update before it starts, now also when it merges charges. If the run that took the snapshot started a write to that transaction, the snapshot is kept. If it did not, the snapshot is refreshed as before.
+
+**Behavior Change:**
+The snapshot is also kept when the write failed, because a failed request may still have taken effect. If you edit the transaction between the failed run and the retry, undo restores the values from before the failed run.
+
+**Remaining Limit:**
+If the local database cannot log the update either, the retry still refreshes the snapshot.
+
+---
+
+### 2026-12-07: Monarch was updated even when the undo snapshot could not be saved
+
+**Description:**
+Before changing a transaction, itemize saves its original category, notes and tags so that `itemize undo` can restore them. If saving failed, itemize logged a warning and changed the transaction anyway, so undo could not restore it.
+
+**Test Case:**
+- `TestApply_SnapshotFailure` (`internal/application/sync/handlers/monarch_sync_test.go`)
+- `TestApplyCachedState_SnapshotFailureStopsWrite` (`internal/application/sync/refund_order_test.go`)
+
+**Root Cause:**
+`ApplySingleTransaction` and `ApplySplitTransaction` treated a snapshot error as a warning.
+
+**Fix Applied:**
+For Costco, Target and Home Depot, both return the error before writing to Monarch. The order is reported as failed and retried on the next sync (after `-force` on an order that was already synced, use `-force` again). The same applies, for every provider, when a synced order is reapplied to its posted transaction.
+
+**Remaining Limit:**
+New Amazon and Walmart orders still log a warning and continue. Their charges may already have been consolidated, and stopping then would leave the order half done.
+
+---
+
+### 2026-12-07: Home Depot in-store items had a price of $0
+
+**Description:**
+Every line on a Home Depot Pro in-store receipt was read with a unit price and total of $0. A receipt with items in several categories put the whole charge in one category and $0 in the others. Receipts with a single category were not affected.
+
+**Test Case:**
+- `TestGetOrder_ParsesInstoreReceiptPrices` (homedepot-go, `pro_accounts_test.go`)
+- `TestProvider_InstoreExchangePurchaseIsSkipped` (`internal/adapters/providers/homedepot/refund_test.go`)
+
+**Root Cause:**
+In-store receipts price lines with `netUnitPrice` and `pretaxTotal`. homedepot-go read only `unitPrice` and `totalPrice`, which those receipts omit.
+
+**Fix Applied:**
+- homedepot-go falls back to `netUnitPrice` and `pretaxTotal` when `unitPrice` and `totalPrice` are absent.
+- With real prices, returned lines on an exchange receipt are negative, which the splitter cannot represent. The provider skips those receipts with a warning.
+
+**Behavior Change:**
+In-store receipts already synced keep their old splits. To redo one, run `itemize undo <id>`, then `itemize homedepot -order-id <id> -days N`, with N large enough to reach the Monarch transaction (the default is 14).
+
+**Verification:**
+- The homedepot-go test failed with prices of 0 before the fix and passes after it.
+- A live dry run over two years of Pro history (online orders, in-store receipts, and returns) wrote nothing to Monarch; every proposed amount added up to its transaction.
+
+---
+
 ### 2026-12-06: Legacy LLM cache rows printed `[cache:llm, ?0.00]` and stayed stuck in review forever
 
 **Description:**

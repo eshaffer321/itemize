@@ -494,6 +494,51 @@ func TestProcessOrder_AmbiguousPostedFallbackMakesNoWrite(t *testing.T) {
 	assert.Equal(t, "missing-pending", record.TransactionID)
 }
 
+// A posted transaction that already has other splits is someone else's: the
+// user's, or another order's. Replaying the cached splits would overwrite them.
+func TestProcessOrder_PostedFallbackWithOtherSplitsMakesNoWrite(t *testing.T) {
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+	order := reconciliationTestOrder("ORDER-SPLIT-FALLBACK", orderDate, 42.17)
+	store := storage.NewMockRepository()
+	store.AddRecord(&storage.ProcessingRecord{
+		OrderID:           order.GetID(),
+		Provider:          "Amazon",
+		TransactionID:     "missing-pending",
+		OrderDate:         orderDate,
+		ProcessedAt:       orderDate,
+		TransactionAmount: -42.17,
+		Status:            "provisional",
+		SplitCount:        2,
+		Splits: []storage.SplitDetail{
+			{CategoryID: "tools", Amount: -30, Notes: "Tools"},
+			{CategoryID: "home", Amount: -12.17, Notes: "Home"},
+		},
+	})
+	posted := &monarch.Transaction{ID: "posted-split", Amount: -42.17, Date: monarch.Date{Time: orderDate}, HasSplits: true}
+	client := &reconciliationTestClient{
+		getErr: monarch.ErrNotFound,
+		splitsByID: map[string][]*monarch.TransactionSplit{"posted-split": {
+			{CategoryID: "groceries", Amount: -40, Notes: "mine"},
+			{CategoryID: "gifts", Amount: -2.17, Notes: "mine"},
+		}},
+	}
+	orch := &Orchestrator{storage: store, reconciliationClient: client, logger: reconciliationTestLogger()}
+	used := make(map[string]bool)
+
+	processed, skipped, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, used, nil, nil, Options{})
+
+	require.NoError(t, err)
+	assert.False(t, processed)
+	assert.True(t, skipped)
+	assert.Empty(t, client.updatedSplitsID)
+	assert.Empty(t, client.updatedTransactionID)
+	assert.False(t, used["posted-split"], "the transaction stays free for the order it belongs to")
+	record, getErr := store.GetRecord(order.GetID())
+	require.NoError(t, getErr)
+	assert.Equal(t, "provisional", record.Status)
+	assert.Equal(t, "missing-pending", record.TransactionID)
+}
+
 func TestProcessOrder_RepairsSameIDTemporaryCategoryButNotOtherCategories(t *testing.T) {
 	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
 	order := reconciliationTestOrder("ORDER-SAME-ID-TEMP", orderDate, 25.75)

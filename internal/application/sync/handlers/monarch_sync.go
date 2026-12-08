@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strings"
 
@@ -30,6 +31,11 @@ type SyncMetadataConfig struct {
 	// RecordSnapshot, when set, persists the pre-mutation Monarch transaction
 	// state before ApplySingleTransaction or ApplySplitTransaction writes.
 	RecordSnapshot SnapshotRecorder
+	// RequireSnapshot stops the write when RecordSnapshot fails, because undo
+	// could not restore the transaction. Set it only where nothing was written
+	// for the order yet: stopping after charges were consolidated would leave
+	// the order half done. Otherwise a failure is only logged.
+	RequireSnapshot bool
 }
 
 // TransactionSnapshotData captures a Monarch transaction's state before itemize mutates it.
@@ -232,6 +238,9 @@ func ApplySingleTransaction(
 	if cfg.RecordSnapshot != nil {
 		snap := BuildTransactionSnapshot(orderID, tx, "", false, cfg.OwnerUserID != nil)
 		if err := cfg.RecordSnapshot(ctx, snap); err != nil {
+			if cfg.RequireSnapshot {
+				return fmt.Errorf("save snapshot of transaction %s for undo, nothing was written: %w", tx.ID, err)
+			}
 			logSyncWarn(logger, "Failed to record pre-sync transaction snapshot",
 				"order_id", orderID,
 				"transaction_id", tx.ID,
@@ -298,6 +307,9 @@ func ApplySplitTransaction(
 	if cfg.RecordSnapshot != nil {
 		snap := BuildTransactionSnapshot(orderID, tx, "", true, cfg.OwnerUserID != nil)
 		if err := cfg.RecordSnapshot(ctx, snap); err != nil {
+			if cfg.RequireSnapshot {
+				return fmt.Errorf("save snapshot of transaction %s for undo, nothing was written: %w", tx.ID, err)
+			}
 			logSyncWarn(logger, "Failed to record pre-sync split transaction snapshot",
 				"order_id", orderID,
 				"transaction_id", tx.ID,
