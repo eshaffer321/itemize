@@ -1814,3 +1814,40 @@ func TestClaims_UndoLeavesPostedTransactionSharedByRedirects(t *testing.T) {
 	assert.Equal(t, undo.ActionOwnedByOtherOrder, plan.Actions[0].Kind)
 	assert.Empty(t, f.txSvc.calls)
 }
+
+// Undoing an order whose transaction kept its ID must still leave it alone when
+// another order's pending transaction has since posted as it.
+func TestClaims_UndoLeavesUnchangedTransactionAnotherPendingPostedAs(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("POSTED", 0, false)
+	f.sync(Options{}, f.order("A", 0))
+	require.Equal(t, "POSTED", f.owner("A"))
+	f.addTx("PENDING-B", 1, true)
+	f.sync(Options{}, f.order("B", 1))
+	require.Equal(t, "PENDING-B", f.owner("B"))
+	delete(f.txSvc.txns, "PENDING-B")
+	f.txSvc.redirects["PENDING-B"] = "POSTED"
+
+	plan := f.undo("A")
+	require.Len(t, plan.Actions, 1)
+	assert.Equal(t, undo.ActionOwnedByOtherOrder, plan.Actions[0].Kind)
+	assert.Empty(t, f.txSvc.calls)
+}
+
+// A synced order's secondary transaction, such as a pending refund credit, can
+// post as the same transaction as another order's pending one.
+func TestClaims_UndoLeavesPostedTransactionASecondaryClaimRedirectsTo(t *testing.T) {
+	f := newClaimFixture(t)
+	f.addTx("PENDING-A", 0, true)
+	f.sync(Options{}, f.order("A", 0))
+	f.addTx("SALE", -3, false)
+	f.saveSynced("OLD", "SALE", -3)
+	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: 110}))
+	f.post("PENDING-A", "POSTED", 1, true)
+	f.txSvc.redirects["CREDIT-PENDING"] = "POSTED"
+
+	plan := f.undo("A")
+	require.Len(t, plan.Actions, 1)
+	assert.Equal(t, undo.ActionOwnedByOtherOrder, plan.Actions[0].Kind)
+	assert.Empty(t, f.txSvc.calls)
+}

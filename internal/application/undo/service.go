@@ -306,8 +306,9 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 // ownership has what the orders other than those being undone own.
 type ownership struct {
 	byTransaction map[string][]string
-	// pending has the transactions of provisional orders, whose pending ones
-	// Monarch may now redirect to a posted transaction.
+	// pending has the transactions that may still be pending, so Monarch may
+	// now redirect them to a posted one: those of provisional orders and the
+	// secondary ones, such as refund credits, of any synced order.
 	pending map[string][]string
 	live    map[string]string // pending ID -> where Monarch redirects it, once looked up
 }
@@ -329,7 +330,7 @@ func (s *Service) otherOwners(undoing []string) (*ownership, error) {
 			continue
 		}
 		o.byTransaction[claim.TransactionID] = append(o.byTransaction[claim.TransactionID], claim.OrderID)
-		if claim.Status == "provisional" {
+		if claim.Status == "provisional" || claim.Role != "" {
 			o.pending[claim.TransactionID] = append(o.pending[claim.TransactionID], claim.OrderID)
 		}
 	}
@@ -338,15 +339,17 @@ func (s *Service) otherOwners(undoing []string) (*ownership, error) {
 
 // ownersOf returns the owners of a live transaction. Another order's claim can
 // still be stored under the pending ID that Monarch redirected from: the one
-// this order recorded, or, when Monarch redirected this order's transaction,
-// another pending one that now redirects to the same posted transaction.
+// this order recorded, or another pending one that now redirects to the same
+// transaction.
 func (s *Service) ownersOf(ctx context.Context, o *ownership, liveID, recordedID string) ([]string, error) {
 	if owners := o.byTransaction[liveID]; len(owners) > 0 {
 		return owners, nil
 	}
-	if owners := o.byTransaction[recordedID]; len(owners) > 0 || liveID == recordedID {
+	if owners := o.byTransaction[recordedID]; len(owners) > 0 {
 		return owners, nil
 	}
+	// Even a transaction that kept its ID may be what another order's pending
+	// one posted as.
 	var owners []string
 	pendingIDs := make([]string, 0, len(o.pending))
 	for id := range o.pending {
