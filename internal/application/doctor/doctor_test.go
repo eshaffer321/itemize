@@ -515,3 +515,88 @@ func TestRun_ZeroAPIKeyLLMDisplayAndFixHints(t *testing.T) {
 		assert.Contains(t, report.Checks[0].Detail, "auth store: file (/tmp/custom/credentials.json)")
 	})
 }
+
+func TestRun_AmazonLegacyCookiesShadowsDefault(t *testing.T) {
+	filter, err := targets.ParseFilter("amazon", "", true)
+	require.NoError(t, err)
+
+	t.Run("warns on legacy cookies.json when cookies-default.json also exists", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			Discover: func(_ *config.Config) (targets.Discovery, error) {
+				return targets.Discovery{
+					AmazonAccounts: []string{"", "default"},
+				}, nil
+			},
+			CheckProvider: func(_ context.Context, _ *config.Config, target targets.Target, _ bool) ProviderOutcome {
+				if target.Account == "" {
+					return ProviderOutcome{Status: StatusOK, Detail: "cookies file present (~/.amazon-go/cookies.json, offline)"}
+				}
+				return ProviderOutcome{Status: StatusOK, Detail: "cookies file present (~/.amazon-go/cookies-default.json, offline)"}
+			},
+		}, Options{Filter: filter, Offline: true})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 2)
+
+		assert.Equal(t, "Amazon (cookies.json)", report.Checks[0].Name)
+		assert.Equal(t, StatusWarn, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "duplicates cookies-default.json")
+		assert.Contains(t, report.Checks[0].Fix, "~/.amazon-go/cookies.json")
+		assert.False(t, report.HasFailures())
+
+		assert.Equal(t, "Amazon (default)", report.Checks[1].Name)
+		assert.Equal(t, StatusOK, report.Checks[1].Status)
+		assert.Empty(t, report.Checks[1].Fix)
+	})
+
+	t.Run("keeps failure status and clarifies fix when legacy cookies.json fails auth", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			Discover: func(_ *config.Config) (targets.Discovery, error) {
+				return targets.Discovery{
+					AmazonAccounts: []string{"", "default"},
+				}, nil
+			},
+			CheckProvider: func(_ context.Context, _ *config.Config, target targets.Target, _ bool) ProviderOutcome {
+				if target.Account == "" {
+					return ProviderOutcome{
+						Status: StatusFail,
+						Detail: "Amazon rejected the saved cookies or opened a sign-in page",
+						Fix:    targets.FixCommand(targets.ProviderAmazon, "", ""),
+					}
+				}
+				return ProviderOutcome{Status: StatusOK, Detail: "valid"}
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 2)
+
+		assert.Equal(t, "Amazon (cookies.json)", report.Checks[0].Name)
+		assert.Equal(t, StatusFail, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "Amazon rejected the saved cookies")
+		assert.Contains(t, report.Checks[0].Detail, "duplicates cookies-default.json")
+		assert.Equal(t, "remove stale ~/.amazon-go/cookies.json", report.Checks[0].Fix)
+		assert.True(t, report.HasFailures())
+
+		assert.Equal(t, "Amazon (default)", report.Checks[1].Name)
+		assert.Equal(t, StatusOK, report.Checks[1].Status)
+	})
+
+	t.Run("does not warn when only legacy cookies.json exists", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			Discover: func(_ *config.Config) (targets.Discovery, error) {
+				return targets.Discovery{
+					AmazonAccounts: []string{""},
+				}, nil
+			},
+			CheckProvider: func(_ context.Context, _ *config.Config, _ targets.Target, _ bool) ProviderOutcome {
+				return ProviderOutcome{Status: StatusOK, Detail: "valid"}
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+
+		assert.Equal(t, "Amazon (default)", report.Checks[0].Name)
+		assert.Equal(t, StatusOK, report.Checks[0].Status)
+		assert.NotContains(t, report.Checks[0].Detail, "duplicates")
+		assert.Empty(t, report.Checks[0].Fix)
+	})
+}

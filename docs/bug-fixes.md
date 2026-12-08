@@ -12,6 +12,29 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-08: Legacy `~/.amazon-go/cookies.json` collided with `cookies-default.json` as a duplicate `Amazon (default)` target
+
+**Description:**
+When both `~/.amazon-go/cookies.json` (unnamed legacy default) and `~/.amazon-go/cookies-default.json` (created via `itemize amazon setup -account default`) existed on disk, `itemize sync` and `itemize doctor` ran both targets under the identical display name `Amazon (default)`. This made an expired legacy cookie file followed by a working `cookies-default.json` look like a mysterious failed attempt and automatic retry of the same account.
+
+**Test Case:**
+- `TestResolve_AmazonDuplicateDefaultLabel` (`internal/application/targets/targets_test.go`)
+- `TestRun_AmazonLegacyCookiesShadowsDefault` (`internal/application/doctor/doctor_test.go`)
+- `TestRunOwnersList` (`internal/cli/owners_test.go`)
+
+**Root Cause:**
+`ListAllAmazonAccounts` discovers both `""` (`cookies.json`) and `"default"` (`cookies-default.json`), and `FormatDisplayName` mapped both to `"Amazon (default)"`. `itemize doctor` also did not warn when both default cookie files existed simultaneously.
+
+**Fix Applied:**
+- In `targets.Resolve`, when both `""` and `"default"` are present for Amazon (without a custom `cookie_file`), the unnamed legacy target is labeled `Amazon (cookies.json)` so it is visually distinct from `Amazon (default)`.
+- In `doctor.Run`, when both configured default Amazon cookie files exist, the legacy `cookies.json` check appends `legacy ~/.amazon-go/cookies.json duplicates cookies-default.json`, upgrades an `ok` status to `warn`, and points `Fix` directly to `remove stale ~/.amazon-go/cookies.json`.
+- In `collectOwnerTargets` (`internal/cli/owners.go`), format the deduplicated owner row display name from `cfgAcct` so `itemize owners` still shows `Amazon (default)` for `amazon:default`.
+
+**Verification:**
+- All three tests failed before the fix and pass after it; `go vet ./...` and `go test ./... -race` pass.
+
+---
+
 ### 2026-12-08: Costco `"VI Acct #"` and other abbreviated card tenders logged as unrecognized
 
 **Description:**

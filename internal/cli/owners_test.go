@@ -71,6 +71,8 @@ func TestRunOwnersList(t *testing.T) {
 	assert.Contains(t, txt, "amazon:wife")
 	assert.Contains(t, txt, "invalid")
 	assert.Equal(t, 1, strings.Count(txt, "amazon:default"), "empty and explicit default Amazon accounts must deduplicate to one row")
+	assert.Contains(t, txt, "Amazon (default)")
+	assert.NotContains(t, txt, "Amazon (cookies.json)")
 }
 
 func TestRunOwnersSet_NonInteractiveAndClear(t *testing.T) {

@@ -352,13 +352,19 @@ func Resolve(
 				})
 				continue
 			}
+			hasDuplicateDefault := strings.TrimSpace(cfg.Providers.Amazon.CookieFile) == "" &&
+				containsString(accounts, "") && containsString(accounts, "default")
 			for _, acct := range accounts {
+				displayName := FormatDisplayName(provider, acct)
+				if acct == "" && hasDuplicateDefault {
+					displayName = "Amazon (cookies.json)"
+				}
 				if filter.excludesAccount(provider, acct) {
 					if len(filter.Include) == 0 {
 						skipped = append(skipped, SkippedTarget{
 							Provider:    provider,
 							Account:     acct,
-							DisplayName: FormatDisplayName(provider, acct),
+							DisplayName: displayName,
 							Reason:      SkipExcluded,
 						})
 					}
@@ -368,7 +374,7 @@ func Resolve(
 				runnable = append(runnable, Target{
 					Provider:           provider,
 					Account:            acct,
-					DisplayName:        FormatDisplayName(provider, acct),
+					DisplayName:        displayName,
 					LookbackDays:       lookbackDays,
 					MaxOrders:          maxOrders,
 					Explicit:           accountsExplicit,
