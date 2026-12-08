@@ -27,6 +27,7 @@ type SimpleHandler struct {
 
 // SetSyncMetadata configures NeedsReview and optional sync-tag behavior.
 func (h *SimpleHandler) SetSyncMetadata(cfg SyncMetadataConfig) {
+	cfg.RequireSnapshot = true // each order has one transaction and one write
 	h.syncMeta = cfg
 }
 
@@ -108,7 +109,11 @@ func (h *SimpleHandler) ProcessOrder(
 	}
 
 	// Step 3: Categorize and create splits
-	splitRes, outcome, skip, err := h.splitForApply(ctx, h.splitter, order, transaction, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+	kind := ReviewKindOrder
+	if order.GetTotal() < 0 {
+		kind = ReviewKindRefund
+	}
+	splitRes, outcome, skip, err := h.splitForApply(ctx, h.splitter, order, transaction, catCategories, monarchCategories, kind, dryRun)
 	if err != nil {
 		return nil, err
 	}

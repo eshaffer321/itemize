@@ -113,6 +113,9 @@ type Orchestrator struct {
 	runID                int64 // Current sync run ID for API logging
 	quit                 bool  // set when the user quits interactive review
 	now                  func() time.Time
+	// skippedSplits holds the transactions that this run reserved only because an
+	// order was skipped on them. The order that split them can still recover them.
+	skippedSplits map[string]bool
 }
 
 // NewOrchestrator creates a new sync orchestrator

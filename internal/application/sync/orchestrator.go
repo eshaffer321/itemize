@@ -176,6 +176,42 @@ func (o *Orchestrator) processOrderWithReport(
 			}
 			return false, true, &r, nil
 		}
+
+		// An earlier run may have split a transaction without recording the order.
+		recovered, notOurs, err := o.findStartedSplit(ctx, order, usedTransactionIDs)
+		if err == nil && recovered != nil {
+			usedTransactionIDs[recovered.transaction.ID] = true
+			delete(o.skippedSplits, recovered.transaction.ID) // now this order's, also in a dry run
+			record := o.recoveredRecord(order, recovered)
+			if !opts.DryRun {
+				err = o.finishRecoveredSplit(ctx, order, recovered, record)
+			}
+			if err == nil {
+				o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.transaction.ID)
+				r := buildReconciledRecordReport(order, record, recovered.transaction, categoryNameLookup(monarchCategories))
+				r.ReviewThreshold = o.reviewThreshold()
+				return true, false, &r, nil
+			}
+		}
+		if err != nil {
+			r := OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+				Outcome:    OutcomeError,
+				Reason:     fmt.Sprintf("recover interrupted split: %v", err),
+			}
+			return false, false, &r, fmt.Errorf("recover interrupted split: %w", err)
+		}
+		if notOurs != nil {
+			if !usedTransactionIDs[notOurs.ID] {
+				usedTransactionIDs[notOurs.ID] = true
+				o.markSkippedSplit(notOurs)
+			}
+			o.logger.Warn("Cannot confirm that itemize made these splits; leaving them alone and skipping the order", "order_id", order.GetID(), "transaction_id", notOurs.ID)
+			result := &handlers.ProcessResult{Transaction: notOurs, Skipped: true, SkipReason: "transaction already has splits"}
+			return o.handleResult(order, result, nil, monarchCategories, opts)
+		}
 	}
 
 	// Use Amazon handler for Amazon orders (uses pro-rata allocation)
@@ -196,6 +232,9 @@ func (o *Orchestrator) processOrderWithReport(
 	if o.simpleHandler != nil {
 		o.logger.Debug("Using Simple handler for order", "order_id", order.GetID())
 		result, err := o.simpleHandler.ProcessOrder(ctx, order, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
+		if err == nil && result.Skipped && result.SkipReason == "transaction already has splits" {
+			o.markSkippedSplit(result.Transaction)
+		}
 		return o.handleResult(order, result, err, monarchCategories, opts)
 	}
 
@@ -284,6 +323,7 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	)
 
 	o.quit = false
+	o.skippedSplits = make(map[string]bool)
 	o.configureReview(opts)
 
 	// 1. Start sync run tracking before external fetches so fetch logs are tied to a run.
