@@ -308,33 +308,15 @@ func (h *AmazonHandler) ProcessOrder(
 			"provider_charge_sum", validation.BankChargesSum,
 			"expected", validation.ExpectedSum)
 
-		discoveryOrder := providers.Order(order)
-		if validation.ExpectedSum > 0 && math.Abs(validation.ExpectedSum-order.GetTotal()) > 0.005 {
-			discoveryOrder = &bankChargeOrder{
-				Order:      order,
-				bankCharge: validation.ExpectedSum,
-			}
-		}
-
-		var discovered []*monarch.Transaction
-		var discoverErr error
-		if validation.Difference < 0 {
-			// Undercharge: every charge Amazon already reported belongs to this
-			// order and must remain in the subset so discovery cannot drop a
-			// known charge and assemble the total from unrelated orders.
-			discovered, discoverErr = h.matcher.FindSubsetByTotalIncludingAll(discoveryOrder, monarchTxns, usedTxnIDs, bankCharges)
-		} else {
-			// Overcharge (e.g. an exchange replacement charge listed under the
-			// original order): at least one reported charge must anchor the subset.
-			discovered, discoverErr = h.matcher.FindSubsetByTotalIncluding(discoveryOrder, monarchTxns, usedTxnIDs, bankCharges)
-		}
+		discovered, discoverErr := h.discoverMonarchTransactions(order, validation, monarchTxns, usedTxnIDs, bankCharges)
 		if discoverErr != nil {
 			h.logWarn("Charge validation failed and Monarch discovery found no match",
 				"order_id", order.GetID(),
 				"reason", validation.Reason,
 				"bank_sum", validation.BankChargesSum,
 				"expected", validation.ExpectedSum,
-				"difference", validation.Difference)
+				"difference", validation.Difference,
+				"discovery_error", discoverErr.Error())
 			result.Skipped = true
 			result.SkipReason = validation.Reason
 			return result, nil
@@ -373,7 +355,14 @@ func (h *AmazonHandler) ProcessOrder(
 	result.MatchedTransactionCount = len(matchedTxns)
 	deferConsolidation := h.reviewing() && len(matchedTxns) > 1 && consolidatedTxn == nil
 	consolidate := func() error {
-		consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, order, dryRun)
+		consolidationOrder := providers.Order(order)
+		if bankTotal := sumMatchedTransactions(matchedTxns); bankTotal > 0 {
+			consolidationOrder = &bankChargeOrder{
+				Order:      order,
+				bankCharge: bankTotal,
+			}
+		}
+		consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, consolidationOrder, dryRun)
 		if err != nil {
 			return fmt.Errorf("consolidation error: %w", err)
 		}
@@ -605,6 +594,67 @@ func (h *AmazonHandler) matchReportedCharges(
 		matched = append(matched, match.Transaction)
 	}
 	return matched, found, nil
+}
+
+// discoverMonarchTransactions runs Monarch-side subset discovery when Amazon's
+// reported bank charges don't reconcile with the order total.
+//
+// For undercharges, every charge Amazon already reported must appear in the
+// subset (FindSubsetByTotalIncludingAll). For overcharges (e.g. an exchange
+// replacement charge listed under the original order), at least one reported
+// charge must anchor the subset (FindSubsetByTotalIncluding).
+//
+// When nonBankAmount > 0, GetNonBankAmount includes both real payment
+// reductions (gift cards, Visa points) and non-reducing entries (promotional
+// credits/rewards). Rather than guess between ExpectedSum and order.GetTotal(),
+// discovery checks both targets and skips if both match ambiguously.
+func (h *AmazonHandler) discoverMonarchTransactions(
+	order AmazonOrder,
+	validation *validator.ChargeValidation,
+	monarchTxns []*monarch.Transaction,
+	usedTxnIDs map[string]bool,
+	bankCharges []float64,
+) ([]*monarch.Transaction, error) {
+	runSearch := func(targetOrder providers.Order) ([]*monarch.Transaction, error) {
+		if validation.BankChargesSum < targetOrder.GetTotal() {
+			return h.matcher.FindSubsetByTotalIncludingAll(targetOrder, monarchTxns, usedTxnIDs, bankCharges)
+		}
+		return h.matcher.FindSubsetByTotalIncluding(targetOrder, monarchTxns, usedTxnIDs, bankCharges)
+	}
+
+	hasDistinctExpected := validation.ExpectedSum > 0 && math.Abs(validation.ExpectedSum-order.GetTotal()) > 0.005
+	if !hasDistinctExpected {
+		return runSearch(order)
+	}
+
+	expectedOrder := &bankChargeOrder{
+		Order:      order,
+		bankCharge: validation.ExpectedSum,
+	}
+	expectedMatches, expectedErr := runSearch(expectedOrder)
+	fullMatches, fullErr := runSearch(order)
+
+	switch {
+	case expectedErr == nil && fullErr == nil:
+		return nil, fmt.Errorf("ambiguous non-bank discovery: subsets match both bank total $%.2f and order total $%.2f",
+			validation.ExpectedSum, order.GetTotal())
+	case expectedErr == nil:
+		return expectedMatches, nil
+	case fullErr == nil:
+		return fullMatches, nil
+	default:
+		return nil, expectedErr
+	}
+}
+
+func sumMatchedTransactions(txns []*monarch.Transaction) float64 {
+	total := 0.0
+	for _, t := range txns {
+		if t != nil {
+			total += math.Abs(t.Amount)
+		}
+	}
+	return math.Round(total*100) / 100
 }
 
 // bankChargeOrder wraps an order to return the bank charge amount for matching

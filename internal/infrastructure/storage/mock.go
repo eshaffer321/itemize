@@ -1334,7 +1334,7 @@ func (m *MockRepository) RecordUnmatchedOrder(entry *UnmatchedOrder) error {
 		account = existing.Account
 	}
 	diag := entry.MatchDiagnosticsJSON
-	if diag == "" && !entry.ResetDismissed {
+	if diag == "" && !entry.ResetDismissed && entry.Reason == existing.Reason {
 		diag = existing.MatchDiagnosticsJSON
 	}
 	m.unmatchedOrders[id] = UnmatchedOrder{

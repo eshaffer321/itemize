@@ -25,28 +25,32 @@ Investigating two 6-day-old multi-shipment Amazon orders (`112-4358006-2805839` 
 **Test Case:**
 - `TestFindSubsetByTotalIncludingAll_RequiresEveryReportedCharge` (`internal/domain/matcher/subset_test.go`)
 - `TestFindSubsetByTotalIncluding_RejectsTransactionsTooFarBeforeOrderDate` (`internal/domain/matcher/subset_test.go`)
+- `TestContainsAllAmounts_BipartiteMatching` (`internal/domain/matcher/subset_test.go`)
+- `TestMatcher_FindMultipleMatchesWithDates_OneCentFloatPrecisionTolerance` (`internal/domain/matcher/multi_test.go`)
 - `TestAmazonHandler_ProcessOrder_UnderchargeDiscoveryRequiresAllReportedCharges` (`internal/application/sync/handlers/amazon_test.go`)
 - `TestAmazonHandler_ProcessOrder_DiscoveryRespectsNonBankAmount` (`internal/application/sync/handlers/amazon_test.go`)
 - `TestAmazonHandler_ProcessOrder_DiscoveredPendingDoesNotLeakUsedTxnIDs` (`internal/application/sync/handlers/amazon_test.go`)
-- `TestAmazonHandler_ProcessOrder_MultiChargePendingSkipsConsolidation` (`internal/application/sync/handlers/amazon_test.go`)
+- `TestAmazonHandler_ProcessOrder_DoesNotConsolidatePendingMultiChargeTransactions` (`internal/application/sync/handlers/amazon_test.go`)
 - `TestAmazonHandler_ProcessOrder_SingleChargeLateShipmentMatchesByChargeDate` (`internal/application/sync/handlers/amazon_test.go`)
 - `TestWalmartHandler_ProcessOrder_MultiDelivery_DoesNotConsolidatePendingTransactions` (`internal/application/sync/handlers/walmart_test.go`)
 - `TestWalmartHandler_ProcessOrder_MultiDelivery_AggregateFallbackPendingDoesNotLeakUsedTxnIDs` (`internal/application/sync/handlers/walmart_test.go`)
 - `TestUnmatchedHelpers_RetryCommandAndSkipClassification` (`internal/application/sync/unmatched_test.go`)
-- `TestBuildOrderReportFromHandlerResult` (`internal/application/sync/report_test.go`)
+- `TestBuildOrderReportFromHandlerResult_AllPaths` (`internal/application/sync/report_test.go`)
+- `TestUnmatchedOrders_SQLite` / `TestUnmatchedOrders_Mock` (`internal/infrastructure/storage/unmatched_test.go`)
 
 **Root Cause:**
 - `FindSubsetByTotalIncluding` used `containsAnyAmount` (necessary for overcharge/exchange cases where an extra replacement charge is listed under the original order), which was too loose for undercharge discovery where every reported charge belongs to the order.
-- `findSubset` used `math.Abs(days) > 10` instead of an asymmetric window (`[-2d, +10d]`) and `AmazonHandler` passed `order` instead of `validation.ExpectedSum` when `nonBankAmount > 0`.
+- `findSubset` used `math.Abs(days) > 10` instead of an asymmetric window (`[-2d, +10d]`) and `AmazonHandler` ignored `validation.ExpectedSum` during discovery and passed `order` (full order total) to `ConsolidateTransactions`.
 - `usedTxnIDs` was populated prior to the `hasPendingTransaction` early return in `amazon.go` and `walmart_multi_delivery.go`.
-- `matchReportedCharges` branched on `len(bankCharges) == 1` to call `FindMatch`, bypassing `FindMultipleMatchesWithDates` and `GetFinalChargeDates()`.
+- `matchReportedCharges` branched on `len(bankCharges) == 1` to call `FindMatch`, bypassing `FindMultipleMatchesWithDates` and `GetFinalChargeDates()`; `validateMultiMatchSum` omitted floating-point `epsilon` when comparing against `AmountTolerance`.
+- `RecordUnmatchedOrder` retained obsolete `match_diagnostics_json` across reason transitions via `COALESCE`.
 
 **Fix Applied:**
-- Added `Matcher.FindSubsetByTotalIncludingAll` (`internal/domain/matcher/subset.go`) enforcing 1-to-1 matching of every reported charge (with multiplicity), and tightened the subset discovery date window to `[-2d, +10d]` around `orderDate`.
-- Updated `AmazonHandler.ProcessOrder` (`internal/application/sync/handlers/amazon.go`) to use `FindSubsetByTotalIncludingAll` on undercharges (`validation.Difference < 0`), keep `FindSubsetByTotalIncluding` on overcharges/exchanges, target `validation.ExpectedSum` when `nonBankAmount > 0`, and defer `usedTxnIDs` claiming until after the `hasPendingTransaction` check.
-- Updated `AmazonHandler.matchReportedCharges` to use `FindMultipleMatchesWithDates` when a single charge has a known `GetFinalChargeDates()` entry.
+- Added `Matcher.FindSubsetByTotalIncludingAll` (`internal/domain/matcher/subset.go`) using polynomial-time augmenting-path bipartite matching to enforce 1-to-1 matching of every reported charge (with multiplicity), and tightened the subset discovery date window to `[-2d, +10d]` around `orderDate`.
+- Updated `AmazonHandler` (`internal/application/sync/handlers/amazon.go`) to use `FindSubsetByTotalIncludingAll` on undercharges, preserve `FindSubsetByTotalIncluding` on overcharges/exchanges, evaluate both `validation.ExpectedSum` and `order.GetTotal()` when `nonBankAmount > 0` (skipping if both match ambiguously), pass the matched bank-charge sum to `ConsolidateTransactions`, and defer `usedTxnIDs` claiming until after the `hasPendingTransaction` check.
+- Updated `AmazonHandler.matchReportedCharges` to use `FindMultipleMatchesWithDates` when a single charge has a known `GetFinalChargeDates()` entry, and added floating-point `epsilon` to `Matcher.validateMultiMatchSum` (`internal/domain/matcher/multi.go`).
 - Updated `WalmartHandler` (`internal/application/sync/handlers/walmart_multi_delivery.go`) to defer `usedTxnIDs` claiming until after `hasPendingTransaction` checks.
-- Added `handlers.SkipReasonAwaitingPosting` (`"waiting for pending charges to post"`) for pending multi-charge consolidation waits and wired it into `IsUnmatchedSkipReason` (`internal/application/sync/unmatched.go`) and `buildOrderReportAt` (`internal/application/sync/report.go`).
+- Added `handlers.SkipReasonAwaitingPosting` (`"waiting for pending charges to post"`) for pending multi-charge consolidation waits, wired it into `IsUnmatchedSkipReason` (`internal/application/sync/unmatched.go`) and `buildOrderReportAt` (`internal/application/sync/report.go`), and updated `RecordUnmatchedOrder` (`internal/infrastructure/storage/unmatched.go` and `mock.go`) to clear obsolete diagnostics when an unmatched order's reason changes.
 
 **Verification:**
 - All new regression tests failed before the fix and pass after it; `go test ./... -race`, `go vet ./...`, `golangci-lint run`, and `go build ./cmd/itemize/` pass.

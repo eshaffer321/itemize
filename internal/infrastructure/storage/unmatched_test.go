@@ -73,6 +73,43 @@ func runUnmatchedRepositorySuite(t *testing.T, newRepo func(t *testing.T) Reposi
 		assert.Equal(t, "no matching transaction found for ledger amount", got2.Reason)
 		assert.Equal(t, `{"candidate_count":1}`, got2.MatchDiagnosticsJSON)
 		assert.InDelta(t, 74.19, got2.ExpectedAmount, 0.001)
+
+		// Re-recording with the same reason and empty diagnostics preserves diagnostics.
+		t3 := t2.Add(time.Hour)
+		require.NoError(t, repo.RecordUnmatchedOrder(&UnmatchedOrder{
+			OrderID:        "ORD-100",
+			Provider:       "walmart",
+			OrderDate:      orderDate,
+			OrderTotal:     84.19,
+			ExpectedAmount: 74.19,
+			ItemCount:      4,
+			ItemsSummary:   "Milk, Eggs (+2 more)",
+			Reason:         "no matching transaction found for ledger amount",
+			FirstSeenAt:    t3,
+			LastSeenAt:     t3,
+		}))
+		got3, err := repo.GetUnmatchedOrder("ORD-100")
+		require.NoError(t, err)
+		assert.Equal(t, `{"candidate_count":1}`, got3.MatchDiagnosticsJSON)
+
+		// Switching to a different reason without diagnostics clears obsolete diagnostics.
+		t4 := t3.Add(time.Hour)
+		require.NoError(t, repo.RecordUnmatchedOrder(&UnmatchedOrder{
+			OrderID:        "ORD-100",
+			Provider:       "walmart",
+			OrderDate:      orderDate,
+			OrderTotal:     84.19,
+			ExpectedAmount: 74.19,
+			ItemCount:      4,
+			ItemsSummary:   "Milk, Eggs (+2 more)",
+			Reason:         "waiting for pending charges to post",
+			FirstSeenAt:    t4,
+			LastSeenAt:     t4,
+		}))
+		got4, err := repo.GetUnmatchedOrder("ORD-100")
+		require.NoError(t, err)
+		assert.Equal(t, "waiting for pending charges to post", got4.Reason)
+		assert.Empty(t, got4.MatchDiagnosticsJSON, "obsolete diagnostics must clear when reason changes")
 	})
 
 	t.Run("dismissed state preserved on re-record unless ResetDismissed", func(t *testing.T) {
