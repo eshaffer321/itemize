@@ -34,6 +34,7 @@ type Config struct {
 	ChatGPT        ChatGPTConfig       `yaml:"chatgpt"`
 	OpenRouter     OpenRouterConfig    `yaml:"openrouter"`
 	Anthropic      AnthropicConfig     `yaml:"anthropic"`
+	Gemini         GeminiConfig        `yaml:"gemini"`
 	ClaudeCLI      ClaudeCLIConfig     `yaml:"claude_cli"`
 	Categorizer    CategorizerConfig   `yaml:"categorizer"`
 	Storage        StorageConfig       `yaml:"storage"`
@@ -111,6 +112,12 @@ type AnthropicConfig struct {
 	Model  string `yaml:"model"`
 }
 
+// GeminiConfig holds Google AI Studio (Gemini) API configuration.
+type GeminiConfig struct {
+	APIKey string `yaml:"api_key"`
+	Model  string `yaml:"model"`
+}
+
 // ClaudeCLIConfig holds local Claude CLI subprocess configuration.
 type ClaudeCLIConfig struct {
 	Binary string `yaml:"binary"`
@@ -119,8 +126,9 @@ type ClaudeCLIConfig struct {
 
 // CategorizerConfig selects which LLM backend the categorizer uses and how
 // items are categorized. Provider may be "openai", "openai-decisions",
-// "chatgpt", "openrouter", "anthropic", "claude-cli", or "" (auto-detect from
-// configured API keys, custom OpenAI base_url, or saved auth-store credentials).
+// "chatgpt", "openrouter", "anthropic", "gemini", "claude-cli", "ollama",
+// "lmstudio", or "" (auto-detect from configured API keys, custom OpenAI
+// base_url, or saved auth-store credentials).
 type CategorizerConfig struct {
 	Provider           string               `yaml:"provider"`
 	CacheEnabled       *bool                `yaml:"cache_enabled"`
@@ -427,6 +435,10 @@ func LoadFromEnv() *Config {
 			APIKey: firstNonEmpty(os.Getenv("ANTHROPIC_API_KEY"), os.Getenv("CLAUDE_API_KEY")),
 			Model:  getEnv("ANTHROPIC_MODEL", "claude-haiku-4-5"),
 		},
+		Gemini: GeminiConfig{
+			APIKey: strings.TrimSpace(os.Getenv("GEMINI_API_KEY")),
+			Model:  strings.TrimSpace(os.Getenv("GEMINI_MODEL")),
+		},
 		ClaudeCLI: ClaudeCLIConfig{
 			Binary: strings.TrimSpace(os.Getenv("CLAUDE_CLI_BINARY")),
 			Model:  strings.TrimSpace(os.Getenv("CLAUDE_CLI_MODEL")),
@@ -484,7 +496,7 @@ func LoadOrEnv() *Config {
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
 // Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, OPENAI_DECISIONS_MODEL,
 // OPENAI_BASE_URL, CHATGPT_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL,
-// ANTHROPIC_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
+// ANTHROPIC_MODEL, GEMINI_API_KEY, GEMINI_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
 // CATEGORIZER_PROVIDER, CATEGORIZER_REVIEW_THRESHOLD, CATEGORIZER_EXPLICIT_REVIEW,
 // MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR, MONARCH_REVIEW_LOW_CONFIDENCE, and
 // MONARCH_INCLUDE_ORDER_LINKS environment variables override config.yaml values.
@@ -526,6 +538,12 @@ func LoadOrEnv_WithPath(path string) *Config {
 		}
 		if val, ok := os.LookupEnv("ANTHROPIC_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.Anthropic.Model = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("GEMINI_API_KEY"); ok && strings.TrimSpace(val) != "" {
+			cfg.Gemini.APIKey = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("GEMINI_MODEL"); ok && strings.TrimSpace(val) != "" {
+			cfg.Gemini.Model = strings.TrimSpace(val)
 		}
 		if val, ok := os.LookupEnv("CLAUDE_CLI_BINARY"); ok && strings.TrimSpace(val) != "" {
 			cfg.ClaudeCLI.Binary = strings.TrimSpace(val)

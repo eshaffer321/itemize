@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"strings"
+	"time"
 
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -20,11 +21,15 @@ const (
 	providerChatGPT               = "chatgpt"
 	providerOpenRouter            = "openrouter"
 	providerAnthropic             = "anthropic"
+	providerGemini                = "gemini"
 	providerClaudeCLI             = "claude-cli"
 	providerOllama                = "ollama"
 	providerLMStudio              = "lmstudio"
 	defaultAnthropicModel         = "claude-haiku-4-5"
 	defaultClaudeCLIModel         = defaultAnthropicModel
+	defaultGeminiModel            = "gemini-3.5-flash-lite"
+	defaultGeminiBaseURL          = "https://generativelanguage.googleapis.com/v1beta/openai"
+	geminiChatTimeout             = 120 * time.Second
 	bothKeysWarningMsg            = "both OPENAI_API_KEY and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
 	baseURLAndAnthropicWarningMsg = "both OPENAI_BASE_URL and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
 
@@ -340,6 +345,8 @@ func errMissingKey(provider string) error {
 		return fmt.Errorf("CATEGORIZER_PROVIDER=chatgpt but ChatGPT session is not set — run 'itemize auth login chatgpt'")
 	case providerOpenRouter:
 		return fmt.Errorf("CATEGORIZER_PROVIDER=openrouter but OpenRouter API key is not set — run 'itemize auth login openrouter' or set OPENROUTER_API_KEY")
+	case providerGemini:
+		return fmt.Errorf("CATEGORIZER_PROVIDER=gemini but GEMINI_API_KEY is not set")
 	default:
 		return fmt.Errorf("missing API key for provider %q", provider)
 	}
@@ -349,7 +356,7 @@ func errMissingKey(provider string) error {
 var ErrNoLLMConfigured = errors.New("no LLM API key configured")
 
 func errNoLLMKeyConfigured() error {
-	return fmt.Errorf("%w — set OPENAI_API_KEY, ANTHROPIC_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli", ErrNoLLMConfigured)
+	return fmt.Errorf("%w — set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli", ErrNoLLMConfigured)
 }
 
 func modelOrDefault(model, fallback string) string {

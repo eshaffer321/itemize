@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -178,13 +179,13 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 	t.Run("unknown provider preserves telemetry error phrase and lists valid providers", func(t *testing.T) {
 		clearLLMEnv(t)
 		cfg := &config.Config{
-			Categorizer: config.CategorizerConfig{Provider: "gemini"},
+			Categorizer: config.CategorizerConfig{Provider: "unknown-provider"},
 		}
 		backend, _, fixHint, err := SelectBackend(cfg, discardLogger())
 		require.Error(t, err)
 		assert.Nil(t, backend)
 		assert.Contains(t, err.Error(), "unknown categorizer provider")
-		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openrouter, openai-decisions, claude-cli, ollama, lmstudio")
+		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openrouter, gemini, openai-decisions, claude-cli, ollama, lmstudio")
 		assert.Contains(t, fixHint, "CATEGORIZER_PROVIDER")
 	})
 }
@@ -1356,5 +1357,182 @@ func TestResolveBackendWithStore_OpenRouter(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, "", diag.OnlineDetail())
 		assert.Nil(t, diag.OnlineWarnings())
+	})
+}
+
+func TestSelectBackend_Gemini(t *testing.T) {
+	newStore := func(t *testing.T) credentials.Store {
+		t.Helper()
+		return credentials.NewStore(credentials.StoreOptions{
+			FilePath:  filepath.Join(t.TempDir(), "credentials.json"),
+			ForceFile: true,
+			GOOS:      "linux",
+		})
+	}
+
+	t.Run("explicit gemini without key returns actionable error and fixHint", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "gemini"},
+		}
+		res, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.Error(t, err)
+		assert.Nil(t, res.Backend)
+		assert.Contains(t, err.Error(), "GEMINI_API_KEY")
+		assert.Contains(t, res.FixHint, "GEMINI_API_KEY")
+		assert.Contains(t, res.FixHint, "aistudio.google.com")
+	})
+
+	t.Run("enforces env > config.yaml > store key precedence and GEMINI_MODEL > config.yaml > Record.Model > gemini-3.5-flash-lite", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-store-key",
+			BaseURL:  "https://custom-gemini.example.com/v1beta/openai",
+			Model:    "gemini-flash-lite-latest",
+		}))
+
+		// 1. Store record selected when env and config are unset; uses Record.Model and Record.BaseURL.
+		resStore, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, resStore.Source)
+		assert.Equal(t, "gemini", resStore.Backend.Info().Provider)
+		assert.Equal(t, "gemini-flash-lite-latest", resStore.Backend.Info().Model)
+		assert.Equal(t, "https://custom-gemini.example.com/v1beta/openai", resStore.Backend.Endpoint())
+		detail, err := resStore.Backend.CheckOffline()
+		require.NoError(t, err)
+		assert.Equal(t, "key configured (offline)", detail)
+
+		// 2. Empty Record.Model defaults to gemini-3.5-flash-lite and default endpoint is hidden from Endpoint().
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-store-key",
+		}))
+		resDefaultModel, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, defaultGeminiModel, resDefaultModel.Backend.Info().Model)
+		assert.Equal(t, "", resDefaultModel.Backend.Endpoint())
+
+		// 3. config.yaml overrides store key & model (and uses defaultGeminiBaseURL, not stored BaseURL).
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-store-key",
+			BaseURL:  "https://custom-gemini.example.com/v1beta/openai",
+			Model:    "gemini-flash-lite-latest",
+		}))
+		cfg := &config.Config{
+			FromConfigFile: true,
+			Gemini: config.GeminiConfig{
+				APIKey: "AIza-yaml-key",
+				Model:  "gemini-3.5-flash-lite",
+			},
+		}
+		resCfg, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceConfig, resCfg.Source)
+		assert.Equal(t, "gemini-3.5-flash-lite", resCfg.Backend.Info().Model)
+		assert.Equal(t, "", resCfg.Backend.Endpoint())
+
+		// 4. GEMINI_API_KEY and GEMINI_MODEL env override config.yaml and store and use 120s HTTP timeout.
+		t.Setenv("GEMINI_API_KEY", "AIza-env-key")
+		t.Setenv("GEMINI_MODEL", "gemini-flash-lite-latest")
+		resEnv, err := ResolveBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, resEnv.Source)
+		assert.Equal(t, "gemini-flash-lite-latest", resEnv.Backend.Info().Model)
+		assert.Equal(t, "", resEnv.Backend.Endpoint())
+		diag, ok := resEnv.Backend.(*chatDiagnosticBackend)
+		require.True(t, ok)
+		oaClient, ok := diag.raw.(*openaiclient.Client)
+		require.True(t, ok)
+		assert.Equal(t, defaultGeminiBaseURL, oaClient.BaseURL())
+		assert.Equal(t, 120*time.Second, oaClient.HTTPTimeout())
+	})
+
+	t.Run("rejects unencrypted remote Record.BaseURL for stored gemini key", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-store-key",
+			BaseURL:  "http://remote.example.com/v1beta/openai",
+		}))
+
+		res, err := ResolveBackendWithStore(&config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "gemini"},
+		}, store, discardLogger())
+		require.Error(t, err)
+		assert.Nil(t, res.Backend)
+		assert.Contains(t, err.Error(), "invalid saved gemini base URL")
+		assert.Contains(t, err.Error(), "GEMINI_API_KEY")
+		assert.NotContains(t, err.Error(), "OPENAI_API_KEY")
+	})
+
+	t.Run("auto-detect ranks env GEMINI_API_KEY above store credentials and below env OPENROUTER/ANTHROPIC/OPENAI", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-store-key",
+		}))
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenRouter,
+			Kind:     credentials.KindOAuthPKCE,
+			APIKey:   "sk-or-v1-store",
+		}))
+
+		// Both in store without active provider -> openrouter ranks before gemini.
+		resBothStore, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "openrouter", resBothStore.Backend.Info().Provider)
+		require.NotEmpty(t, resBothStore.Warnings)
+
+		// Active provider in store selects gemini over openrouter.
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderGemini))
+		resActiveStore, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "gemini", resActiveStore.Backend.Info().Provider)
+		assert.Equal(t, CredentialSourceAuthStore, resActiveStore.Source)
+
+		// Env GEMINI_API_KEY outranks config.yaml OpenRouter and store credentials.
+		t.Setenv("GEMINI_API_KEY", "AIza-env-key")
+		resEnvGemini, err := ResolveBackendWithStore(&config.Config{
+			FromConfigFile: true,
+			OpenRouter:     config.OpenRouterConfig{APIKey: "sk-or-v1-yaml"},
+		}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, resEnvGemini.Source)
+		assert.Equal(t, "gemini", resEnvGemini.Backend.Info().Provider)
+
+		// Env ANTHROPIC_API_KEY outranks env GEMINI_API_KEY.
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+		resEnvBoth, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "anthropic", resEnvBoth.Backend.Info().Provider)
+		require.NotEmpty(t, resEnvBoth.Warnings)
+	})
+
+	t.Run("spec IsConfigured and Build without store work cleanly", func(t *testing.T) {
+		clearLLMEnv(t)
+		spec, ok := findBackendSpec(backendSpecs, providerGemini)
+		require.True(t, ok)
+		assert.False(t, spec.IsConfigured(&config.Config{}))
+		assert.True(t, spec.IsConfigured(&config.Config{Gemini: config.GeminiConfig{APIKey: "AIza-cfg"}}))
+
+		_, _, err := spec.Build(&config.Config{}, discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "GEMINI_API_KEY")
+
+		b, _, err := spec.Build(&config.Config{Gemini: config.GeminiConfig{APIKey: "AIza-cfg"}}, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "gemini", b.Info().Provider)
+		assert.Equal(t, defaultGeminiModel, b.Info().Model)
 	})
 }

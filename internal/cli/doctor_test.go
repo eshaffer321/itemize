@@ -159,6 +159,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("OPENAI_BASE_URL", "")
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -259,6 +261,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("OPENAI_BASE_URL", "")
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
@@ -278,7 +282,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 
 		out.Reset()
 		unknownReport, err := RunDoctorCommand(context.Background(), &config.Config{
-			Categorizer: config.CategorizerConfig{Provider: "gemini"},
+			Categorizer: config.CategorizerConfig{Provider: "unknown-provider"},
 		}, DoctorFlags{
 			Providers: "categorizer",
 			Offline:   true,
@@ -299,6 +303,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("OPENAI_BASE_URL", "")
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
@@ -336,6 +342,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 			"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
 			"CHATGPT_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
 			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
+			"GEMINI_API_KEY", "GEMINI_MODEL",
 			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
 		} {
 			t.Setenv(k, "")
@@ -411,6 +418,93 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		assert.Contains(t, reportFail.Checks[0].Fix, "itemize auth login openrouter")
 		assert.NotContains(t, out.String(), "sk-or-v1-doctor-secret")
 	})
+
+	t.Run("gemini doctor validates GET /models, parses array-wrapped errors, and never leaks secret", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
+		for _, k := range []string{
+			"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
+			"CHATGPT_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
+			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
+			"GEMINI_API_KEY", "GEMINI_MODEL",
+			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
+		} {
+			t.Setenv(k, "")
+		}
+
+		var statusCode atomic.Int32
+		statusCode.Store(http.StatusOK)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1beta/openai/models" {
+				http.NotFound(w, r)
+				return
+			}
+			assert.Equal(t, "Bearer AIza-doctor-secret", r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			if code := int(statusCode.Load()); code != http.StatusOK {
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, `[{"error":{"code":400,"message":"API key not valid.","status":"INVALID_ARGUMENT"}}]`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"models/gemini-3.5-flash-lite"}]}`)
+		}))
+		defer srv.Close()
+
+		credPath := filepath.Join(t.TempDir(), "credentials.json")
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
+		require.NoError(t, os.WriteFile(credPath, []byte(`{
+  "active_provider": "gemini",
+  "records": {
+    "gemini": {
+      "provider": "gemini",
+      "kind": "api_key",
+      "api_key": "AIza-doctor-secret",
+      "base_url": "`+srv.URL+`/v1beta/openai"
+    }
+  }
+}`), 0o600))
+
+		// Offline check passes without network calls and hides the secret.
+		var out bytes.Buffer
+		reportOffline, err := RunDoctorCommand(context.Background(), &config.Config{}, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, reportOffline.HasFailures())
+		assert.Equal(t, doctor.StatusOK, reportOffline.Checks[0].Status)
+		assert.Contains(t, reportOffline.Checks[0].Detail, "gemini (gemini-3.5-flash-lite)")
+		assert.NotContains(t, out.String(), "AIza-doctor-secret")
+
+		// Online check succeeds against GET /v1beta/openai/models.
+		out.Reset()
+		reportOK, err := RunDoctorCommand(context.Background(), &config.Config{}, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, reportOK.HasFailures())
+		assert.Equal(t, doctor.StatusOK, reportOK.Checks[0].Status)
+		assert.Contains(t, reportOK.Checks[0].Detail, "gemini (gemini-3.5-flash-lite)")
+		assert.NotContains(t, out.String(), "AIza-doctor-secret")
+
+		// Array-wrapped Google error payload unwraps cleanly and returns actionable fix hint.
+		statusCode.Store(http.StatusBadRequest)
+		out.Reset()
+		reportFail, err := RunDoctorCommand(context.Background(), &config.Config{}, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, reportFail.HasFailures())
+		assert.Contains(t, reportFail.Checks[0].Detail, "Gemini API error")
+		assert.Contains(t, reportFail.Checks[0].Detail, "API key not valid.")
+		assert.Contains(t, reportFail.Checks[0].Fix, "GEMINI_API_KEY")
+		assert.NotContains(t, out.String(), "AIza-doctor-secret")
+	})
 }
 
 func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
@@ -428,6 +522,8 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 		t.Setenv("OPENROUTER_MODEL", "")
 		t.Setenv("ANTHROPIC_API_KEY", "")
 		t.Setenv("CLAUDE_API_KEY", "")
+		t.Setenv("GEMINI_API_KEY", "")
+		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		credPath := filepath.Join(t.TempDir(), "credentials.json")

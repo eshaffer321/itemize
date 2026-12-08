@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -173,7 +174,7 @@ func TestStorageCache_PreservesProvenanceAndConfidence(t *testing.T) {
 		CacheKey: "confirmed item", ItemName: "Confirmed Item",
 		CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceUser,
 	}))
-	// Legacy LLM entry with nil confidence is conservatively unconfirmed (HasConfidence=false -> 0).
+	// Legacy LLM entry with nil confidence is automatically re-scored when a backend is available.
 	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
 		CacheKey: "legacy llm", ItemName: "Legacy LLM",
 		CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM,
@@ -182,6 +183,7 @@ func TestStorageCache_PreservesProvenanceAndConfidence(t *testing.T) {
 	chat := &stubChatClient{
 		resp: categorizer.CategorizationResult{
 			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Legacy LLM", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.94},
 				{ItemName: "Mystery Item", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.54},
 			},
 		},
@@ -189,28 +191,44 @@ func TestStorageCache_PreservesProvenanceAndConfidence(t *testing.T) {
 	categories := []categorizer.Category{{ID: "cat_groc", Name: "Groceries"}}
 	cat := categorizer.NewCategorizer(chat, cache, "gpt-6-luna")
 
-	// First call misses for Mystery Item, hits for Confirmed Item & Legacy LLM.
+	// First call hits Confirmed Item, re-scores Legacy LLM, and classifies Mystery Item.
 	res1, err := cat.CategorizeItems(context.Background(), []categorizer.Item{
 		{Name: "Confirmed Item", Price: 3},
 		{Name: "Legacy LLM", Price: 4},
 		{Name: "Mystery Item", Price: 5},
 	}, categories)
 	require.NoError(t, err)
+	assert.Equal(t, 1, chat.calls)
 	assert.Equal(t, categorizer.SourceUser, res1.Categorizations[0].CacheSource)
 	assert.InDelta(t, 1.0, res1.Categorizations[0].Confidence, 1e-6)
-	assert.Equal(t, categorizer.SourceLLM, res1.Categorizations[1].CacheSource)
-	assert.InDelta(t, 0.0, res1.Categorizations[1].Confidence, 1e-6)
+	assert.Equal(t, categorizer.SourceLLM, res1.Categorizations[1].Source)
+	assert.InDelta(t, 0.94, res1.Categorizations[1].Confidence, 1e-6)
 	assert.Equal(t, categorizer.SourceLLM, res1.Categorizations[2].Source)
 	assert.InDelta(t, 0.54, res1.Categorizations[2].Confidence, 1e-6)
 
-	// Second call hits cache for Mystery Item and preserves 0.54 + CacheSource=llm.
+	// Second call hits cache for BOTH Legacy LLM (now healed at 0.94) and Mystery Item (0.54).
 	res2, err := cat.CategorizeItems(context.Background(), []categorizer.Item{
+		{Name: "Legacy LLM", Price: 4},
 		{Name: "Mystery Item", Price: 5},
 	}, categories)
 	require.NoError(t, err)
 	assert.Equal(t, 1, chat.calls)
 	assert.Equal(t, categorizer.SourceCache, res2.Categorizations[0].Source)
 	assert.Equal(t, categorizer.SourceLLM, res2.Categorizations[0].CacheSource)
-	assert.InDelta(t, 0.54, res2.Categorizations[0].Confidence, 1e-6)
+	assert.InDelta(t, 0.94, res2.Categorizations[0].Confidence, 1e-6)
+	assert.False(t, categorizer.IsLowConfidence(res2.Categorizations[0], categorizer.LowConfidenceThreshold))
+	assert.Equal(t, categorizer.SourceCache, res2.Categorizations[1].Source)
+	assert.Equal(t, categorizer.SourceLLM, res2.Categorizations[1].CacheSource)
+	assert.InDelta(t, 0.54, res2.Categorizations[1].Confidence, 1e-6)
 	assert.True(t, categorizer.HasLowConfidenceLLM(res2.Categorizations, categorizer.LowConfidenceThreshold))
+
+	// NaN / Inf stored confidences are treated as unknown (HasConfidence=false).
+	nanVal := math.NaN()
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey: "corrupt nan", ItemName: "Corrupt NaN",
+		CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceLLM, Confidence: &nanVal,
+	}))
+	nanEntry, ok := cache.GetEntry("corrupt nan")
+	require.True(t, ok)
+	assert.False(t, nanEntry.HasConfidence)
 }

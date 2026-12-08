@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,6 +50,7 @@ func clearLLMEnv(t *testing.T) {
 		"CHATGPT_MODEL",
 		"OPENROUTER_API_KEY", "OPENROUTER_MODEL",
 		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
+		"GEMINI_API_KEY", "GEMINI_MODEL",
 		"CATEGORIZER_PROVIDER", "CATEGORIZER_REVIEW_THRESHOLD", "CATEGORIZER_EXPLICIT_REVIEW",
 		"CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
 	} {
@@ -130,7 +132,7 @@ func TestNewChatClient_ExplicitAnthropic_MissingKey(t *testing.T) {
 func TestNewChatClient_UnknownProvider(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
-		Categorizer: config.CategorizerConfig{Provider: "gemini"},
+		Categorizer: config.CategorizerConfig{Provider: "unknown-provider"},
 	}
 
 	_, _, err := newTestChatClient(cfg, discardLogger())
@@ -627,4 +629,34 @@ func TestNewChatClient_ExplicitOpenRouter(t *testing.T) {
 	assert.True(t, ok, "expected openrouter client")
 	assert.Equal(t, openrouterclient.DefaultBaseURL, orClient.BaseURL())
 	assert.Equal(t, "anthropic/claude-haiku-4.5", model)
+}
+
+func TestNewChatClient_ExplicitGemini(t *testing.T) {
+	clearLLMEnv(t)
+	cfg := &config.Config{
+		Gemini:      config.GeminiConfig{APIKey: "AIza-test", Model: "gemini-flash-lite-latest"},
+		Categorizer: config.CategorizerConfig{Provider: "gemini"},
+	}
+
+	client, model, err := newTestChatClient(cfg, discardLogger())
+	require.NoError(t, err)
+	oaClient, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
+	require.True(t, ok, "expected openai-compat client")
+	assert.Equal(t, defaultGeminiBaseURL, oaClient.BaseURL())
+	assert.Equal(t, 120*time.Second, oaClient.HTTPTimeout())
+	assert.Equal(t, "gemini-flash-lite-latest", model)
+}
+
+func TestNewChatClient_AutoDetect_GeminiOnly(t *testing.T) {
+	clearLLMEnv(t)
+	cfg := &config.Config{
+		Gemini: config.GeminiConfig{APIKey: "AIza-test"},
+	}
+
+	client, model, err := newTestChatClient(cfg, discardLogger())
+	require.NoError(t, err)
+	oaClient, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
+	require.True(t, ok, "expected openai-compat client")
+	assert.Equal(t, defaultGeminiBaseURL, oaClient.BaseURL())
+	assert.Equal(t, defaultGeminiModel, model)
 }

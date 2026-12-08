@@ -57,6 +57,29 @@ With two orders of the same amount within 5 days, one order's category and notes
 
 ---
 
+### 2026-12-06: Legacy LLM cache rows printed `[cache:llm, ?0.00]` and stayed stuck in review forever
+
+**Description:**
+After migration `00015_add_cache_confidence.go` added a nullable `confidence` column to `item_category_cache`, pre-existing `source='llm'` cache entries (such as `WHOLE MILK`, `GREEK YOGURT`, and `REGULAR GAS`) had `confidence = NULL`. During sync, those rows printed `[cache:llm, ?0.00]` right next to the item's dollar price (looking like a broken `$0.00` price or `0%` confidence), triggered Monarch `NeedsReview = true`, and never self-healed because cache hits bypassed the LLM.
+
+**Test Case:**
+- `TestCategorizer_RescoresLegacyUnscoredLLMCacheEntries` (`internal/domain/categorizer/categorizer_test.go`)
+- `TestStorageCache_PreservesProvenanceAndConfidence` (`internal/adapters/clients/cache_test.go`)
+- `TestRenderOrderReport_DryRunAndLiveDensityAndLowConfidence` & `TestRenderAndSummary_UnassignedNeedsReviewAndCustomThreshold` (`internal/cli/output_test.go`)
+
+**Root Cause:**
+`cachedItemCategorization` in `internal/domain/categorizer/categorizer.go` collapsed missing confidence (`HasConfidence == false`) into `Confidence = 0` and treated the legacy row as a permanent cache hit, and `formatItemLine` in `internal/cli/output.go` rendered low-confidence badges as `[cache:llm, ?%.2f]`.
+
+**Fix Applied:**
+- Automatically re-score legacy `source='llm'` cache rows with `HasConfidence == false` once via the configured LLM backend (excluding `nil` and `rules-only` backends) in `internal/domain/categorizer/categorizer.go`, writing the real confidence back into `item_category_cache` while never overwriting `user`/`learned` entries or re-scoring genuine `0.0` confidence entries. Falls back to the cached category if the LLM backend errors on an all-cached batch.
+- Tracked `ConfidenceUnknown` on `ItemCategorization` and `sync.ItemReport` (and guarded `StorageCache.GetEntry` against `NaN`/`Inf` values) so fallback offline/`rules-only` legacy rows are explicitly distinguished from scored `0.0`.
+- Updated CLI review badges in `internal/cli/output.go` from cryptic `[llm, ?0.62]` / `[cache:llm, ?0.00]` to `[llm, review · 62%]` / `[cache:llm, review · 51%]`, omitting the percentage (`[cache:llm, review]`) when confidence is unknown.
+
+**Verification:**
+- New TDD tests failed before the fix and pass under `go test ./... -race` and `go vet ./...`.
+
+---
+
 ### 2026-12-06: Stale-job cleanup released a provider lock its worker still held
 
 **Description:**
