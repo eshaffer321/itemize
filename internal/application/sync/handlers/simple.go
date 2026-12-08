@@ -85,7 +85,7 @@ func (h *SimpleHandler) ProcessOrder(
 
 		result.Skipped = true
 		result.SkipReason = "no matching transaction found"
-		h.logWarn("No matching transaction found", "order_id", order.GetID())
+		h.logInfo("No matching transaction found", "order_id", order.GetID())
 		return result, nil
 	}
 
@@ -281,6 +281,12 @@ func notesMatchOrderItems(txns []*monarch.Transaction, items []providers.OrderIt
 func (h *SimpleHandler) logDebug(msg string, args ...any) {
 	if h.logger != nil {
 		h.logger.Debug(msg, args...)
+	}
+}
+
+func (h *SimpleHandler) logInfo(msg string, args ...any) {
+	if h.logger != nil {
+		h.logger.Info(msg, args...)
 	}
 }
 

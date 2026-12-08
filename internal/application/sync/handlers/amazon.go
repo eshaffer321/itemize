@@ -196,7 +196,7 @@ func (h *AmazonHandler) ProcessOrder(
 				"order_id", order.GetID(),
 				"order_total", order.GetTotal())
 			result.Skipped = true
-			result.SkipReason = "payment pending"
+			result.SkipReason = SkipReasonNotCharged
 			return result, nil
 		case errors.Is(err, amazonprovider.ErrGiftCardOrder):
 			h.logInfo("Order paid entirely with gift cards/points — no bank transaction to match",
@@ -272,7 +272,7 @@ func (h *AmazonHandler) ProcessOrder(
 		result.SkipReason = "no matching transaction found"
 		result.ExpectedAmount = bankCharges[0]
 		result.MatchDiagnosticsJSON = BuildMatchDiagnostics(order.GetID(), order.GetDate(), bankCharges[0], monarchTxns, usedTxnIDs)
-		h.logWarn("No matching transaction found",
+		h.logInfo("No matching transaction found",
 			"order_id", order.GetID(),
 			"expected_amount", bankCharges[0])
 		return result, nil
@@ -280,7 +280,7 @@ func (h *AmazonHandler) ProcessOrder(
 	case validation.Valid && reportedFound > 0:
 		// Some of the order's charges are in Monarch; the rest have not posted yet.
 		result.Skipped = true
-		result.SkipReason = "payment pending"
+		result.SkipReason = FormatPartialChargesSkipReason(reportedFound, len(bankCharges))
 		h.logInfo("Waiting for remaining Amazon charges to post",
 			"order_id", order.GetID(),
 			"expected", len(bankCharges),
@@ -291,7 +291,7 @@ func (h *AmazonHandler) ProcessOrder(
 		result.Skipped = true
 		result.SkipReason = fmt.Sprintf("could not find all transactions: expected %d, found %d",
 			len(bankCharges), reportedFound)
-		h.logWarn("Not all transactions found",
+		h.logInfo("Not all transactions found",
 			"order_id", order.GetID(),
 			"expected", len(bankCharges),
 			"found", reportedFound)
@@ -310,7 +310,7 @@ func (h *AmazonHandler) ProcessOrder(
 
 		discovered, discoverErr := h.discoverMonarchTransactions(order, validation, nonBankAmount, monarchTxns, usedTxnIDs, bankCharges)
 		if discoverErr != nil {
-			h.logWarn("Charge validation failed and Monarch discovery found no match",
+			h.logInfo("Charge validation failed and Monarch discovery found no match",
 				"order_id", order.GetID(),
 				"reason", validation.Reason,
 				"bank_sum", validation.BankChargesSum,

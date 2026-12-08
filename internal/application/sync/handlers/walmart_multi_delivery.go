@@ -57,9 +57,13 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		// Count actual non-nil matches (len(Matches) includes nil entries for index alignment)
 		foundCount := countFoundMatches(multiResult.Matches)
 		result.Skipped = true
-		result.SkipReason = fmt.Sprintf("could not find all transactions: expected %d, found %d",
-			len(charges), foundCount)
-		h.logWarn("Not all transactions found",
+		if foundCount > 0 {
+			result.SkipReason = FormatPartialChargesSkipReason(foundCount, len(charges))
+		} else {
+			result.SkipReason = fmt.Sprintf("could not find all transactions: expected %d, found %d",
+				len(charges), foundCount)
+		}
+		h.logInfo("Not all transactions found",
 			"order_id", order.GetID(),
 			"expected", len(charges),
 			"found", foundCount)

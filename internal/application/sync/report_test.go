@@ -165,12 +165,17 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 		freshNow := order.GetDate().AddDate(0, 0, 2)
 		staleNow := order.GetDate().AddDate(0, 0, 8)
 
-		p := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "payment pending"}, nil, catNames, freshNow)
+		p := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonNotCharged}, nil, catNames, freshNow)
 		assert.Equal(t, OutcomePending, p.Outcome)
+		assert.Equal(t, handlers.SkipReasonNotCharged, p.Reason)
 
-		pPosting := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAwaitingPosting}, nil, catNames, staleNow)
-		assert.Equal(t, OutcomePending, pPosting.Outcome)
-		assert.Equal(t, handlers.SkipReasonAwaitingPosting, pPosting.Reason)
+		pPostingFresh := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAwaitingPosting}, nil, catNames, freshNow)
+		assert.Equal(t, OutcomePending, pPostingFresh.Outcome)
+		assert.Equal(t, handlers.SkipReasonAwaitingPosting, pPostingFresh.Reason)
+
+		pPostingStale := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAwaitingPosting}, nil, catNames, staleNow)
+		assert.Equal(t, OutcomeUnmatched, pPostingStale.Outcome)
+		assert.Equal(t, handlers.SkipReasonAwaitingPosting+" (8d old)", pPostingStale.Reason)
 
 		s := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "transaction already has splits"}, nil, catNames, freshNow)
 		assert.Equal(t, OutcomeSkipped, s.Outcome)
@@ -187,6 +192,70 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 		assert.Equal(t, OutcomeError, e.Outcome)
 		assert.Equal(t, "boom", e.Reason)
 	})
+}
+
+func TestBuildOrderReportAt_StaleWaitingReasonsEscalateToUnmatched(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	order := &reportTestOrder{id: "112-4358006-2805839", date: orderDate, total: 220.18}
+	freshNow := orderDate.AddDate(0, 0, 2)
+	staleNow := orderDate.AddDate(0, 0, 6)
+
+	// Stale SkipReasonAwaitingPosting, SkipReasonNotCharged, partial charges, undercharge,
+	// and legacy "payment pending" must escalate to OutcomeUnmatched so Totals, table
+	// UNMATCHED, and Stale Unmatched Orders agree.
+	stalePosting := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAwaitingPosting}, nil, nil, staleNow)
+	assert.Equal(t, OutcomeUnmatched, stalePosting.Outcome)
+	assert.Equal(t, handlers.SkipReasonAwaitingPosting+" (6d old)", stalePosting.Reason)
+
+	staleNotCharged := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "  " + handlers.SkipReasonNotCharged + "  "}, nil, nil, staleNow)
+	assert.Equal(t, OutcomeUnmatched, staleNotCharged.Outcome)
+	assert.Equal(t, handlers.SkipReasonNotCharged+" (6d old)", staleNotCharged.Reason)
+
+	stalePartial := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.FormatPartialChargesSkipReason(1, 2)}, nil, nil, staleNow)
+	assert.Equal(t, OutcomeUnmatched, stalePartial.Outcome)
+	assert.Equal(t, "1 of 2 charges in Monarch; waiting for the rest (6d old)", stalePartial.Reason)
+
+	underchargeReason := "only $170.58 of $209.79 billed; $39.21 remaining"
+	staleUndercharge := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: underchargeReason}, nil, nil, staleNow)
+	assert.Equal(t, OutcomeUnmatched, staleUndercharge.Outcome)
+	assert.Equal(t, underchargeReason+" (6d old)", staleUndercharge.Reason)
+
+	staleLegacyPending := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "payment pending"}, nil, nil, staleNow)
+	assert.Equal(t, OutcomeUnmatched, staleLegacyPending.Outcome)
+	assert.Contains(t, staleLegacyPending.Reason, "(6d old)")
+
+	// Fresh descriptive reasons remain OutcomePending with their specific reason preserved.
+	freshPosting := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAwaitingPosting}, nil, nil, freshNow)
+	assert.Equal(t, OutcomePending, freshPosting.Outcome)
+	assert.Equal(t, handlers.SkipReasonAwaitingPosting, freshPosting.Reason)
+
+	freshNotCharged := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonNotCharged}, nil, nil, freshNow)
+	assert.Equal(t, OutcomePending, freshNotCharged.Outcome)
+	assert.Equal(t, handlers.SkipReasonNotCharged, freshNotCharged.Reason)
+
+	freshPartial := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.FormatPartialChargesSkipReason(1, 2)}, nil, nil, freshNow)
+	assert.Equal(t, OutcomePending, freshPartial.Outcome)
+	assert.Equal(t, "1 of 2 charges in Monarch; waiting for the rest", freshPartial.Reason)
+
+	freshUndercharge := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: underchargeReason}, nil, nil, freshNow)
+	assert.Equal(t, OutcomePending, freshUndercharge.Outcome)
+	assert.Equal(t, underchargeReason, freshUndercharge.Reason)
+
+	// Fresh multi-charge 0-found keeps the calm generic "awaiting Monarch transaction" phrasing.
+	freshMultiMiss := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "could not find all transactions: expected 2, found 0"}, nil, nil, freshNow)
+	assert.Equal(t, OutcomePending, freshMultiMiss.Outcome)
+	assert.Equal(t, "awaiting Monarch transaction (2d old)", freshMultiMiss.Reason)
+
+	// Same-day order omits "(0d old)" suffix.
+	sameDayMiss := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: "could not find all transactions: expected 2, found 0"}, nil, nil, orderDate)
+	assert.Equal(t, OutcomePending, sameDayMiss.Outcome)
+	assert.Equal(t, "awaiting Monarch transaction", sameDayMiss.Reason)
+
+	// Exact 5-day grace boundary (orderDate == StaleCutoff) stays OutcomePending.
+	exactBoundary := orderDate.AddDate(0, 0, StaleUnmatchedDays)
+	atBoundary := buildOrderReportAt(order, &handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAwaitingPosting}, nil, nil, exactBoundary)
+	assert.Equal(t, OutcomePending, atBoundary.Outcome)
+	assert.Equal(t, handlers.SkipReasonAwaitingPosting, atBoundary.Reason)
 }
 
 func TestBuildReconciledRecordReport_ResolvesCategoryNameFromMonarchList(t *testing.T) {

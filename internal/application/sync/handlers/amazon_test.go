@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -276,7 +277,26 @@ func TestAmazonHandler_ProcessOrder_InvalidCharges(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
-	assert.Contains(t, result.SkipReason, "less than expected")
+	assert.Equal(t, "only $52.55 of $103.27 billed; $50.72 remaining", result.SkipReason)
+}
+
+func TestAmazonHandler_ProcessOrder_PaymentPendingNotYetCharged(t *testing.T) {
+	order := &mockAmazonOrder{
+		id:             "unbilled-order",
+		date:           time.Now(),
+		total:          18.65,
+		items:          []providers.OrderItem{&mockItem{name: "Book", price: 18.65}},
+		bankChargesErr: amazonprovider.ErrPaymentPending,
+	}
+	handler := NewAmazonHandler(
+		matcher.NewMatcher(matcher.DefaultConfig()),
+		nil, nil, nil, nil,
+	)
+
+	result, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	assert.True(t, result.Skipped)
+	assert.Equal(t, SkipReasonNotCharged, result.SkipReason)
 }
 
 func TestAmazonHandler_ProcessOrder_MissingTransactions(t *testing.T) {
@@ -312,7 +332,7 @@ func TestAmazonHandler_ProcessOrder_MissingTransactions(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
 	// One of two charges matched, so the other has not posted yet.
-	assert.Equal(t, "payment pending", result.SkipReason)
+	assert.Equal(t, FormatPartialChargesSkipReason(1, 2), result.SkipReason)
 }
 
 // Regression: order 112-3421348-5157859 split into $13.77 + $19.48 card charges.
@@ -343,7 +363,7 @@ func TestAmazonHandler_ProcessOrder_PartialMultiChargeMatchIsPending(t *testing.
 
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
-	assert.Equal(t, "payment pending", result.SkipReason)
+	assert.Equal(t, FormatPartialChargesSkipReason(1, 2), result.SkipReason)
 	assert.False(t, usedTxnIDs["posted"], "a pending order must not claim transactions")
 	assert.Nil(t, splitter.lastOrder)
 	assert.False(t, monarchClient.updateCalled)
@@ -433,7 +453,7 @@ func TestAmazonHandler_ProcessOrder_DiscoveryIgnoresSubsetsWithoutOrderCharge(t 
 
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
-	assert.Contains(t, result.SkipReason, "exceed expected")
+	assert.Equal(t, "billed $59.36 exceeds expected $55.31 by $4.05", result.SkipReason)
 	assert.Empty(t, usedTxnIDs, "unrelated transactions must not be claimed")
 }
 
@@ -1292,9 +1312,71 @@ func TestAmazonHandler_ProcessOrder_UnderchargeDiscoveryRequiresAllReportedCharg
 
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
-	assert.Contains(t, result.SkipReason, "missing $39.21")
+	assert.Equal(t, "only $170.58 of $209.79 billed; $39.21 remaining", result.SkipReason)
 	assert.Empty(t, usedTxnIDs)
 	assert.False(t, monarchClient.updateCalled)
+}
+
+type testCapturingLogHandler struct {
+	records []slog.Record
+}
+
+func (h *testCapturingLogHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+func (h *testCapturingLogHandler) Handle(_ context.Context, r slog.Record) error {
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+func (h *testCapturingLogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *testCapturingLogHandler) WithGroup(_ string) slog.Handler      { return h }
+
+func TestAmazonHandler_UnmatchedAndDiscoveryMissLogAtInfoNotWarn(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name        string
+		total       float64
+		bankCharges []float64
+	}{
+		{name: "single charge no match", total: 42.00, bankCharges: []float64{42.00}},
+		{name: "multi charge zero matches", total: 50.00, bankCharges: []float64{20.00, 30.00}},
+		{name: "undercharge discovery miss", total: 209.79, bankCharges: []float64{132.43, 38.15}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &testCapturingLogHandler{}
+			handler := NewAmazonHandler(
+				matcher.NewMatcher(matcher.DefaultConfig()),
+				&mockConsolidator{},
+				&mockSplitter{},
+				&mockMonarch{},
+				slog.New(logs),
+			)
+			order := &mockAmazonOrder{
+				id:          "112-LOG-LEVEL",
+				date:        orderDate,
+				total:       tc.total,
+				items:       []providers.OrderItem{&mockItem{name: "Item", price: tc.total}},
+				bankCharges: tc.bankCharges,
+			}
+
+			res, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, false)
+			require.NoError(t, err)
+			assert.True(t, res.Skipped)
+
+			var warnCount, infoCount int
+			for _, r := range logs.records {
+				if r.Level >= slog.LevelWarn {
+					warnCount++
+				}
+				if r.Level == slog.LevelInfo {
+					infoCount++
+				}
+			}
+			assert.Equal(t, 0, warnCount, "unmatched Amazon order should not emit WARN logs")
+			assert.GreaterOrEqual(t, infoCount, 1, "unmatched Amazon order should still emit INFO diagnostics")
+		})
+	}
 }
 
 // Regression: when an order has nonBankAmount > 0, GetNonBankAmount lumps
@@ -1339,7 +1421,7 @@ func TestAmazonHandler_ProcessOrder_DiscoveryRespectsNonBankAmount(t *testing.T)
 
 		require.NoError(t, err)
 		assert.True(t, result.Skipped)
-		assert.Contains(t, result.SkipReason, "missing $40.00")
+		assert.Equal(t, "only $60.00 of $100.00 billed; $40.00 remaining", result.SkipReason)
 		assert.Empty(t, usedTxnIDs)
 		assert.Nil(t, consolidator.lastOrder)
 		assert.False(t, monarchClient.updateCalled)

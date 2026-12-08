@@ -12,6 +12,43 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-08: Combined sync summary dropped `UNMATCHED` counts, stale waiting orders contradicted `Totals: Unmatched`, and unmatched orders emitted duplicate `[WARN]` noise
+
+**Description:**
+Reviewing a live multi-account Amazon sync (`itemize sync`) surfaced four reporting and UX bugs:
+1. `fprintCombinedSyncSummaryAt` (`internal/cli/sync_all.go`) subtracted `UnmatchedCount` from `SKIPPED` (`SkippedCount - PendingCount - UnmatchedCount`) without rendering an `UNMATCHED` column, so per-target rows summed to fewer orders than fetched (e.g. `0 + 5 + 23 + 0 = 28` for 29 fetched orders) before `Totals:` appended `Unmatched=1`.
+2. `buildOrderReportAt` (`internal/application/sync/report.go`) kept `"payment pending"` and `handlers.SkipReasonAwaitingPosting` as `OutcomePending` even past the 5-day grace window, while `orchestrator.go` still recorded them in `unmatched_orders` via `IsUnmatchedSkipReason`. As a result, a 6-day-old multi-charge order (`112-4358006-2805839`) caused `Totals: Unmatched=1` (and `-json` `action_required.unmatched`) to contradict `Stale Unmatched Orders (2 >5d old)` immediately below it.
+3. Expected unmatched orders and discovery misses emitted `[WARN]` logs to `stderr` from both handlers (`amazon.go`, `walmart.go`, `walmart_multi_delivery.go`, `simple.go`) and `orchestrator.go:73` right above the formatted inline `⚠ unmatched:` report, repeating the same 109-character validation string up to 4 times per run and warning even on fresh (<5d) or dismissed orders.
+4. Waiting/mismatch messages were confusing or misleading: `validator.ValidateCharges` called Amazon's unbilled total `"bank charges (...)"`, `SkipReasonAwaitingPosting` stuttered `"pending: waiting for pending charges to post"`, uncharged and partially-matched multi-charge Amazon orders both collapsed to bare `"pending"`, and `claims.go`'s `"awaiting posted transaction"` did not explain that a previously matched Monarch transaction had disappeared.
+
+**Test Case:**
+- `TestFprintCombinedSyncSummary_ShowsUnmatchedColumnWhenPresent` (`internal/cli/sync_all_test.go`)
+- `TestBuildOrderReportAt_StaleWaitingReasonsEscalateToUnmatched` (`internal/application/sync/report_test.go`)
+- `TestUnmatchedSync_NoWarnLogsForExpectedUnmatchedOrders` (`internal/application/sync/unmatched_test.go`)
+- `TestAmazonHandler_UnmatchedAndDiscoveryMissLogAtInfoNotWarn` (`internal/application/sync/handlers/amazon_test.go`)
+- `TestWalmartHandler_UnmatchedPathsLogAtInfoNotWarn` (`internal/application/sync/handlers/walmart_test.go`)
+- `TestIsUnderchargeReason` (`internal/domain/validator/charges_test.go`)
+- `TestPartialChargesSkipReason` (`internal/application/sync/handlers/skip_reasons_test.go`)
+- `TestAmazonHandler_ProcessOrder_PaymentPendingNotYetCharged` (`internal/application/sync/handlers/amazon_test.go`)
+- `TestClaims_ResolutionWaitingMessages` (`internal/application/sync/claims_test.go`)
+- `TestRenderOrderReport_PendingReasons` (`internal/cli/output_test.go`)
+
+**Root Cause:**
+- `fprintCombinedSyncSummaryAt` omitted an `UNMATCHED` column while excluding `UnmatchedCount` from `SKIPPED`.
+- `buildOrderReportAt` had a special-case branch for `"payment pending"` and `SkipReasonAwaitingPosting` ahead of `IsUnmatchedSkipReason`, diverging from `orchestrator.go`, `itemize unmatched`, and `itemize doctor`.
+- Handlers logged unmatched/discovery-miss diagnostics at `WARN` without grace-window or dismissal context, and `orchestrator.go:73` logged a second `WARN` right before CLI rendering.
+
+**Fix Applied:**
+- Added a conditional `UNMATCHED` column (with aligned 5-dash skipped-target rows and consistent `Totals:` fallback) to `fprintCombinedSyncSummaryAt` (`internal/cli/sync_all.go`).
+- Unified `buildOrderReportAt` (`internal/application/sync/report.go`) so all `IsUnmatchedSkipReason` reasons follow the same 5-day grace window (`OutcomePending` when fresh while preserving descriptive reasons and keeping `"awaiting Monarch transaction"` for generic lookup misses; `OutcomeUnmatched` when stale).
+- Downgraded expected unmatched/discovery-miss logs in `amazon.go`, `walmart.go`, `walmart_multi_delivery.go`, `simple.go` (adding `logInfo`), and `orchestrator.go:73` from `WARN` to `INFO` so CLI `stderr` stays quiet while `monarch_sync.log`, `itemize serve`, and `-verbose` keep full structured diagnostics.
+- Clarified waiting/validation copy across `internal/domain/validator/charges.go` (adding `IsUnderchargeReason`), `internal/application/sync/handlers/skip_reasons.go` (`SkipReasonNotCharged`, updated `SkipReasonAwaitingPosting`, `FormatPartialChargesSkipReason`/`IsPartialChargesSkipReason`), `internal/application/sync/claims.go`, and `docs/deduplication-safety.md`.
+
+**Verification:**
+- New regression tests failed before the fix and pass after it; `go test ./... -race`, `go vet ./...`, and `go build -o itemize ./cmd/itemize/` pass.
+
+---
+
 ### 2026-12-08: Amazon subset discovery stole unrelated orders' charges, ignored `nonBankAmount`/asymmetric dates, leaked pending `usedTxnIDs`, and ignored single-charge dates
 
 **Description:**

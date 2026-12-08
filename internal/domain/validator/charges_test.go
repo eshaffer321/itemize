@@ -87,8 +87,8 @@ func TestValidateCharges_InvalidMissingCharge(t *testing.T) {
 	assert.Equal(t, 52.55, result.BankChargesSum)
 	assert.Equal(t, 103.27, result.ExpectedSum)
 	assert.InDelta(t, -50.72, result.Difference, 0.01)
-	assert.Contains(t, result.Reason, "less than expected")
-	assert.Contains(t, result.Reason, "hasn't posted")
+	assert.Equal(t, "only $52.55 of $103.27 billed; $50.72 remaining", result.Reason)
+	assert.True(t, IsUnderchargeReason(result.Reason))
 }
 
 func TestValidateCharges_InvalidExtraCharge(t *testing.T) {
@@ -103,7 +103,8 @@ func TestValidateCharges_InvalidExtraCharge(t *testing.T) {
 	assert.Equal(t, 150.00, result.BankChargesSum)
 	assert.Equal(t, 100.00, result.ExpectedSum)
 	assert.InDelta(t, 50.00, result.Difference, 0.01)
-	assert.Contains(t, result.Reason, "exceed expected")
+	assert.Equal(t, "billed $150.00 exceeds expected $100.00 by $50.00", result.Reason)
+	assert.False(t, IsUnderchargeReason(result.Reason))
 }
 
 func TestValidateCharges_InvalidJustOutsideTolerance(t *testing.T) {
@@ -127,7 +128,8 @@ func TestValidateCharges_EmptyCharges(t *testing.T) {
 
 	assert.False(t, result.Valid)
 	assert.Equal(t, 0.0, result.BankChargesSum)
-	assert.Contains(t, result.Reason, "less than expected")
+	assert.Equal(t, "only $0.00 of $100.00 billed; $100.00 remaining", result.Reason)
+	assert.True(t, IsUnderchargeReason(result.Reason))
 }
 
 func TestValidateCharges_ZeroOrderTotal(t *testing.T) {
@@ -226,12 +228,30 @@ func TestValidateCharges_ReasonMessages(t *testing.T) {
 		result := ValidateCharges([]float64{50.00}, 100.00, 0.0)
 		assert.Contains(t, result.Reason, "$50.00")
 		assert.Contains(t, result.Reason, "$100.00")
-		assert.Contains(t, result.Reason, "missing")
+		assert.Contains(t, result.Reason, "billed")
+		assert.Contains(t, result.Reason, "remaining")
 	})
 
 	t.Run("extra charge has helpful message", func(t *testing.T) {
 		result := ValidateCharges([]float64{150.00}, 100.00, 0.0)
-		assert.Contains(t, result.Reason, "exceed")
+		assert.Contains(t, result.Reason, "exceeds")
 		assert.Contains(t, result.Reason, "$50.00")
 	})
+}
+
+func TestIsUnderchargeReason(t *testing.T) {
+	under := ValidateCharges([]float64{132.43, 38.15}, 209.79, 0.0)
+	assert.True(t, IsUnderchargeReason(under.Reason))
+	assert.True(t, IsUnderchargeReason(under.Reason+" (6d old)"))
+
+	zero := ValidateCharges(nil, 50.00, 0.0)
+	assert.True(t, IsUnderchargeReason(zero.Reason))
+
+	// Legacy persisted phrasing stays recognized.
+	assert.True(t, IsUnderchargeReason("bank charges ($10.00) are less than expected ($20.00) - missing $10.00, likely a charge hasn't posted yet"))
+
+	over := ValidateCharges([]float64{150.00}, 100.00, 0.0)
+	assert.False(t, IsUnderchargeReason(over.Reason))
+	assert.False(t, IsUnderchargeReason(""))
+	assert.False(t, IsUnderchargeReason("no matching transaction found"))
 }
