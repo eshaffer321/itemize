@@ -419,7 +419,9 @@ func (s *Storage) MarkSnapshotsReverted(orderID string) error {
 }
 
 // MarkOrderReverted marks an order's processing record as 'reverted', appends an
-// audit entry to processing_attempts, and marks active snapshots as reverted.
+// audit entry to processing_attempts, and marks active snapshots as reverted and
+// transaction associations as superseded. It removes a resolved unmatched entry, so
+// that the order can be listed as unmatched again.
 func (s *Storage) MarkOrderReverted(orderID, note string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -541,6 +543,14 @@ func (s *Storage) MarkOrderReverted(orderID, note string) error {
 		SET reverted_at = ?
 		WHERE order_id = ? AND reverted_at IS NULL
 	`, now, orderID); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(supersedeOrderTransactions, orderID); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(`DELETE FROM unmatched_orders WHERE order_id = ? AND state = ?`, orderID, UnmatchedStateResolved); err != nil {
 		return err
 	}
 

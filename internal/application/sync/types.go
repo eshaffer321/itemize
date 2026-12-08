@@ -33,16 +33,16 @@ type ProgressCallback func(update ProgressUpdate)
 
 // Options holds sync configuration
 type Options struct {
-	DryRun                   bool
-	LookbackDays             int
-	MaxOrders                int
-	Force                    bool
-	Verbose                  bool
-	OrderID                  string             // If set, only process this specific order (for testing)
-	SharedUsedTransactionIDs map[string]bool    // Optional shared transaction reservation map across multi-account runs
-	ProgressCallback         ProgressCallback   // Optional callback for progress updates
-	FetchCallback            func(FetchSummary) // Optional callback fired once orders & Monarch data are loaded
-	OrderCallback            func(OrderReport)  // Optional callback fired as each order/refund finishes
+	DryRun           bool
+	LookbackDays     int
+	MaxOrders        int
+	Force            bool
+	Verbose          bool
+	OrderID          string             // If set, only process this specific order (for testing)
+	Claims           *TransactionClaims // Optional: share with the runs of a retailer's other accounts
+	ProgressCallback ProgressCallback   // Optional callback for progress updates
+	FetchCallback    func(FetchSummary) // Optional callback fired once orders & Monarch data are loaded
+	OrderCallback    func(OrderReport)  // Optional callback fired as each order/refund finishes
 
 	// Reviewer, when set, is consulted before each categorization is written
 	// to Monarch (interactive review). It is supplied by the CLI so this
@@ -110,8 +110,9 @@ type Orchestrator struct {
 	reconciliationClient transactionReconciliationClient
 	storage              storage.Repository // Interface instead of concrete type
 	logger               *slog.Logger
-	runID                int64 // Current sync run ID for API logging
-	quit                 bool  // set when the user quits interactive review
+	runID                int64              // Current sync run ID for API logging
+	claims               *TransactionClaims // transaction ownership during Run
+	quit                 bool               // set when the user quits interactive review
 	now                  func() time.Time
 	// skippedSplits holds the transactions that this run reserved only because an
 	// order was skipped on them. The order that split them can still recover them.

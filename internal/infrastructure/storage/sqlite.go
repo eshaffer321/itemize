@@ -555,17 +555,21 @@ func (s *Storage) GetAttemptsByOrderID(orderID string) ([]ProcessingAttempt, err
 	return attempts, rows.Err()
 }
 
-// SaveOrderTransaction records a Monarch transaction associated with an order.
-func (s *Storage) SaveOrderTransaction(txn *OrderTransaction) error {
-	if txn == nil {
-		return nil
-	}
-	query := `
+// supersedeOrderTransactions marks an order's current associations as out of date.
+const supersedeOrderTransactions = `
+	UPDATE order_transactions SET superseded_at = CURRENT_TIMESTAMP
+	WHERE order_id = ? AND superseded_at IS NULL`
+
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
+func insertOrderTransaction(db sqlExecer, txn *OrderTransaction) error {
+	_, err := db.Exec(`
 		INSERT INTO order_transactions
 		(run_id, order_id, transaction_id, role, amount, category_id, category_name, notes)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`
-	_, err := s.db.Exec(query,
+	`,
 		nullInt64(txn.RunID),
 		txn.OrderID,
 		txn.TransactionID,
@@ -578,11 +582,79 @@ func (s *Storage) SaveOrderTransaction(txn *OrderTransaction) error {
 	return err
 }
 
-// GetOrderTransactions retrieves Monarch transaction associations for an order.
+// SaveOrderTransaction records a Monarch transaction associated with an order.
+func (s *Storage) SaveOrderTransaction(txn *OrderTransaction) error {
+	if txn == nil {
+		return nil
+	}
+	return insertOrderTransaction(s.db, txn)
+}
+
+// ReplaceOrderTransactions records what an order owns after it was matched
+// (again) and marks its earlier associations as superseded. Earlier refund
+// credits are kept when txns has none.
+func (s *Storage) ReplaceOrderTransactions(orderID string, txns []OrderTransaction) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	query, args := supersedeOrderTransactions, []any{orderID}
+	if !hasRefund(txns) {
+		query += ` AND role != ?`
+		args = append(args, OrderTransactionRoleRefund)
+	}
+	if _, err := tx.Exec(query, args...); err != nil {
+		return err
+	}
+	for i := range txns {
+		txn := txns[i]
+		txn.OrderID = orderID
+		if err := insertOrderTransaction(tx, &txn); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// RetargetOrderTransaction records txn in place of oldTxnID, which Monarch
+// replaced, and leaves the order's other associations as they are.
+func (s *Storage) RetargetOrderTransaction(oldTxnID string, txn *OrderTransaction) error {
+	if txn == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(supersedeOrderTransactions+` AND transaction_id IN (?, ?)`,
+		txn.OrderID, oldTxnID, txn.TransactionID); err != nil {
+		return err
+	}
+	if err := insertOrderTransaction(tx, txn); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func hasRefund(txns []OrderTransaction) bool {
+	for _, txn := range txns {
+		if txn.Role == OrderTransactionRoleRefund {
+			return true
+		}
+	}
+	return false
+}
+
+// GetOrderTransactions retrieves Monarch transaction associations for an order,
+// including superseded ones.
 func (s *Storage) GetOrderTransactions(orderID string) ([]OrderTransaction, error) {
 	query := `
 		SELECT id, COALESCE(run_id, 0), order_id, transaction_id, role, amount,
-		       category_id, category_name, notes, observed_at
+		       category_id, category_name, notes, observed_at, superseded_at
 		FROM order_transactions
 		WHERE order_id = ?
 		ORDER BY id ASC
@@ -596,7 +668,7 @@ func (s *Storage) GetOrderTransactions(orderID string) ([]OrderTransaction, erro
 	var txns []OrderTransaction
 	for rows.Next() {
 		var txn OrderTransaction
-		var categoryID, categoryName, notes sql.NullString
+		var categoryID, categoryName, notes, supersededAt sql.NullString
 		if err := rows.Scan(
 			&txn.ID,
 			&txn.RunID,
@@ -608,6 +680,7 @@ func (s *Storage) GetOrderTransactions(orderID string) ([]OrderTransaction, erro
 			&categoryName,
 			&notes,
 			&txn.ObservedAt,
+			&supersededAt,
 		); err != nil {
 			return nil, err
 		}
@@ -620,6 +693,7 @@ func (s *Storage) GetOrderTransactions(orderID string) ([]OrderTransaction, erro
 		if notes.Valid {
 			txn.Notes = notes.String
 		}
+		txn.SupersededAt = supersededAt.String
 		txns = append(txns, txn)
 	}
 	return txns, rows.Err()
@@ -694,36 +768,40 @@ func (s *Storage) IsProcessed(orderID string) bool {
 	return err == nil && count > 0
 }
 
-// ClaimedTransactionIDs returns the Monarch transaction IDs claimed by other
-// synced orders: each record's main transaction plus every transaction a real
-// run associated with it (all charges of a multi-charge order).
-func (s *Storage) ClaimedTransactionIDs(excludeOrderID string) (map[string]bool, error) {
-	query := `
-		SELECT transaction_id FROM processing_records
+// TransactionClaims returns every Monarch transaction that a synced order
+// currently owns: the one its record names plus its other current associations
+// (refund credits, already-split rows).
+func (s *Storage) TransactionClaims() ([]TransactionClaim, error) {
+	rows, err := s.db.Query(`
+		SELECT order_id, COALESCE(provider, ''), status, transaction_id, ''
+		FROM processing_records
 		WHERE dry_run = 0 AND status IN ('success', 'provisional')
-		  AND order_id != ? AND COALESCE(transaction_id, '') != ''
+		  AND COALESCE(transaction_id, '') != ''
 		UNION
-		SELECT ot.transaction_id FROM order_transactions ot
-		JOIN sync_runs sr ON sr.id = ot.run_id
+		SELECT pr.order_id, COALESCE(pr.provider, ''), pr.status, ot.transaction_id, ot.role
+		FROM order_transactions ot
 		JOIN processing_records pr ON pr.order_id = ot.order_id
-		WHERE sr.dry_run = 0 AND pr.dry_run = 0 AND pr.status IN ('success', 'provisional')
-		  AND ot.order_id != ?
-	`
-	rows, err := s.db.Query(query, excludeOrderID, excludeOrderID)
+		LEFT JOIN sync_runs sr ON sr.id = ot.run_id
+		WHERE pr.dry_run = 0 AND pr.status IN ('success', 'provisional')
+		  AND ot.superseded_at IS NULL AND COALESCE(sr.dry_run, 0) = 0
+		  AND ot.transaction_id NOT IN ('', COALESCE(pr.transaction_id, ''))
+		  AND (COALESCE(pr.transaction_id, '') = '' OR ot.role NOT IN ('matched', 'posted_replacement'))
+		ORDER BY 1, 5, 4
+	`)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	claimed := make(map[string]bool)
+	var claims []TransactionClaim
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var c TransactionClaim
+		if err := rows.Scan(&c.OrderID, &c.Provider, &c.Status, &c.TransactionID, &c.Role); err != nil {
 			return nil, err
 		}
-		claimed[id] = true
+		claims = append(claims, c)
 	}
-	return claimed, rows.Err()
+	return claims, rows.Err()
 }
 
 // StartSyncRun records the start of a sync run

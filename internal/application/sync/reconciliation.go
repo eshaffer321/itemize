@@ -40,9 +40,7 @@ func (o *Orchestrator) reconcileStoredOrder(
 	monarchCategories []*monarch.TransactionCategory,
 	dryRun bool,
 ) (handled, processed, skipped bool, report *OrderReport, err error) {
-	if record == nil ||
-		record.DryRun ||
-		(record.Status != "success" && record.Status != provisionalStatus) {
+	if !isSynced(record) {
 		return false, false, false, nil, nil
 	}
 	if o.reconciliationClient == nil || record.TransactionID == "" {
@@ -56,72 +54,73 @@ func (o *Orchestrator) reconcileStoredOrder(
 		return true, false, true, &r, nil
 	}
 
-	details := transactionDetailsByID(providerTransactions, record.TransactionID)
-	var getErr error
-	if details == nil {
-		// The list snapshot no longer contains the stored ID. Monarch's Get
-		// endpoint follows pending rows to their posted replacements.
-		details, getErr = o.reconciliationClient.GetTransaction(ctx, record.TransactionID)
+	unresolved := func(outcome OrderOutcome, reason string) (bool, bool, bool, *OrderReport, error) {
+		return true, false, true, &OrderReport{
+			OrderID:    order.GetID(),
+			OrderDate:  order.GetDate(),
+			OrderTotal: order.GetTotal(),
+			Outcome:    outcome,
+			Reason:     reason,
+		}, nil
 	}
-	if getErr != nil && !errors.Is(getErr, monarch.ErrNotFound) {
+	resolved, claims, err := o.resolutionFor(ctx, record, providerTransactions, usedTransactionIDs, dryRun)
+	if err != nil {
+		return true, false, false, nil, err
+	}
+	switch resolved.state {
+	case resolutionReadFailed:
 		// A read failure must not fall through to normal processing, which would
 		// repeat the LLM call and risk a second mutation. Keep the cached state
 		// unchanged and retry reconciliation on the next sync.
 		o.logger.Warn("Could not resolve cached Monarch transaction; will retry",
 			"order_id", order.GetID(),
 			"transaction_id", record.TransactionID,
-			"error", getErr)
-		r := OrderReport{
-			OrderID:    order.GetID(),
-			OrderDate:  order.GetDate(),
-			OrderTotal: order.GetTotal(),
-			Outcome:    OutcomeSkipped,
-			Reason:     "could not resolve cached Monarch transaction; will retry",
-		}
-		return true, false, true, &r, nil
+			"error", resolved.err)
+		return unresolved(o.unresolvedReason(record, resolved))
+	case resolutionContested:
+		o.logger.Warn("Pending transaction replacement may belong to another order; leaving both unmatched",
+			"order_id", order.GetID(),
+			"transaction_id", resolved.transaction.ID,
+			"other_order", resolved.rival)
+		return unresolved(o.unresolvedReason(record, resolved))
+	case resolutionAmbiguous:
+		o.logger.Warn("Pending transaction replacement is ambiguous; leaving cached categorization provisional",
+			"order_id", order.GetID(),
+			"transaction_id", record.TransactionID,
+			"amount", record.TransactionAmount)
+		return unresolved(o.unresolvedReason(record, resolved))
+	case resolutionWaiting:
+		o.logger.Debug("Pending transaction has no posted replacement yet",
+			"order_id", order.GetID(),
+			"transaction_id", record.TransactionID)
+		return unresolved(o.unresolvedReason(record, resolved))
 	}
 
-	fallback := false
-	if getErr != nil || details == nil || details.Transaction == nil {
-		fallback = true
-		replacement, ambiguous := findPostedReplacement(record, providerTransactions, usedTransactionIDs)
-		if ambiguous {
-			o.logger.Warn("Pending transaction replacement is ambiguous; leaving cached categorization provisional",
-				"order_id", order.GetID(),
-				"transaction_id", record.TransactionID,
-				"amount", record.TransactionAmount)
-			r := OrderReport{
-				OrderID:    order.GetID(),
-				OrderDate:  order.GetDate(),
-				OrderTotal: order.GetTotal(),
-				Outcome:    OutcomePending,
-				Reason:     "pending replacement is ambiguous",
-			}
-			return true, false, true, &r, nil
-		}
-		if replacement == nil {
-			o.logger.Debug("Pending transaction has no posted replacement yet",
-				"order_id", order.GetID(),
-				"transaction_id", record.TransactionID)
-			r := OrderReport{
-				OrderID:    order.GetID(),
-				OrderDate:  order.GetDate(),
-				OrderTotal: order.GetTotal(),
-				Outcome:    OutcomePending,
-				Reason:     "awaiting posted transaction",
-			}
-			return true, false, true, &r, nil
-		}
-		details = &monarch.TransactionDetails{Transaction: replacement}
+	transaction := resolved.transaction
+	others := claims.otherOwners(order.GetID(), transaction.ID)
+	if len(others) == 0 {
+		// An order that was not looked up can still be recorded with the pending ID.
+		others = claims.otherOwners(order.GetID(), record.TransactionID)
 	}
-
-	transaction := details.Transaction
+	if len(others) > 0 {
+		o.logger.Warn("Monarch transaction belongs to another order; leaving it unchanged",
+			"order_id", order.GetID(),
+			"recorded_transaction_id", record.TransactionID,
+			"transaction_id", transaction.ID,
+			"other_orders", others)
+		if resolved.state == resolutionConflict {
+			return unresolved(o.unresolvedReason(record, resolved))
+		}
+		return unresolved(OutcomeSkipped, fmt.Sprintf("transaction %s is also recorded for order %s; %s",
+			transaction.ID, strings.Join(others, ", "), undoHint(append([]string{order.GetID()}, others...)...)))
+	}
 	if !matchesRecordedAmount(record, transaction) {
 		mismatchErr := fmt.Errorf(
-			"resolved Monarch transaction amount %.2f does not match cached amount %.2f for order %s",
+			"resolved Monarch transaction amount %.2f does not match cached amount %.2f for order %s; %s",
 			transaction.Amount,
 			record.TransactionAmount,
 			order.GetID(),
+			undoHint(order.GetID()),
 		)
 		r := OrderReport{
 			OrderID:    order.GetID(),
@@ -183,11 +182,14 @@ func (o *Orchestrator) reconcileStoredOrder(
 	if compareErr != nil {
 		return true, false, false, nil, compareErr
 	}
-	if fallback && transaction.HasSplits && !stateMatches {
+	if resolved.inferred && transaction.HasSplits && !stateMatches {
 		// Only the amount and date tie this transaction to the order, and its
 		// splits are someone else's: the user's or another order's. Leave it
 		// to them, and keep waiting for this order's own transaction.
 		delete(usedTransactionIDs, transaction.ID)
+		if o.claims != nil {
+			delete(o.claims.owners[transaction.ID], order.GetID())
+		}
 		o.logger.Warn("Posted transaction of the same amount already has other splits; leaving cached categorization provisional",
 			"order_id", order.GetID(),
 			"transaction_id", record.TransactionID,
@@ -233,7 +235,7 @@ func (o *Orchestrator) reconcileStoredOrder(
 			}
 		}
 		o.resolveUnmatched(order.GetID(), transaction.ID, o.nowTime())
-		if saveErr := o.storage.SaveOrderTransaction(&storage.OrderTransaction{
+		if saveErr := o.storage.RetargetOrderTransaction(record.TransactionID, &storage.OrderTransaction{
 			RunID:         o.runID,
 			OrderID:       order.GetID(),
 			TransactionID: transaction.ID,
@@ -550,57 +552,71 @@ func recordCategorizations(record *storage.ProcessingRecord) []categorizer.ItemC
 	return cats
 }
 
-// findPostedReplacement returns the posted transaction that replaced a record's
-// vanished one, or nil, and whether the choice was ambiguous. It never returns a
-// used transaction. Used ones still count as candidates: that one belongs to
-// another order does not prove that the other belongs to this one.
+// findPostedReplacement looks for the posted transaction that replaced a
+// record's pending one when Monarch does not say. Transactions in use are
+// skipped. If several remain, the one that carries the order's notes wins, then
+// the one closest to the record's date. A tie is ambiguous.
 func findPostedReplacement(
 	record *storage.ProcessingRecord,
 	transactions []*monarch.Transaction,
 	usedTransactionIDs map[string]bool,
 ) (*monarch.Transaction, bool) {
-	var candidates []*monarch.Transaction
-	for _, transaction := range transactions {
-		if transaction == nil || transaction.Pending || transaction.IsSplitTransaction {
-			continue
-		}
-		if !matchesRecordedAmount(record, transaction) {
-			continue
-		}
-		if !record.OrderDate.IsZero() && !transaction.Date.IsZero() {
-			days := math.Abs(transaction.Date.Sub(record.OrderDate).Hours() / 24)
-			if days > 5 {
-				continue
-			}
-		}
-		candidates = append(candidates, transaction)
-	}
-
-	unlessUsed := func(transaction *monarch.Transaction) *monarch.Transaction {
-		if usedTransactionIDs[transaction.ID] {
-			return nil
-		}
-		return transaction
+	candidates := replacementCandidates(record, transactions, usedTransactionIDs, false)
+	if len(candidates) == 0 {
+		return nil, false
 	}
 	if len(candidates) == 1 {
-		return unlessUsed(candidates[0]), false
+		return candidates[0], false
 	}
-	if record.MonarchNotes != "" {
-		var noteMatch *monarch.Transaction
-		for _, candidate := range candidates {
-			if strings.TrimSpace(candidate.Notes) != strings.TrimSpace(record.MonarchNotes) {
-				continue
-			}
-			if noteMatch != nil {
-				return nil, true
-			}
-			noteMatch = candidate
-		}
-		if noteMatch != nil {
-			return unlessUsed(noteMatch), false
+	var withNotes []*monarch.Transaction
+	for _, candidate := range candidates {
+		if carriesNotes(candidate, record) {
+			withNotes = append(withNotes, candidate)
 		}
 	}
-	return nil, len(candidates) > 1
+	if len(withNotes) > 0 {
+		candidates = withNotes // purchases of the same item have the same notes
+	}
+
+	closest, tied := candidates[0], false
+	for _, candidate := range candidates[1:] {
+		switch diff := daysApart(record, candidate) - daysApart(record, closest); {
+		case diff < 0:
+			closest, tied = candidate, false
+		case diff == 0:
+			tied = true
+		}
+	}
+	if tied {
+		return nil, true
+	}
+	return closest, false
+}
+
+// replacementCandidates returns the transactions not in use that have the
+// record's amount and are within 5 days of its date. Pending ones are optional.
+func replacementCandidates(
+	record *storage.ProcessingRecord,
+	transactions []*monarch.Transaction,
+	usedTransactionIDs map[string]bool,
+	includePending bool,
+) []*monarch.Transaction {
+	var candidates []*monarch.Transaction
+	for _, transaction := range transactions {
+		if transaction == nil || (transaction.Pending && !includePending) || transaction.IsSplitTransaction || usedTransactionIDs[transaction.ID] {
+			continue
+		}
+		if matchesRecordedAmount(record, transaction) && daysApart(record, transaction) <= 5 {
+			candidates = append(candidates, transaction)
+		}
+	}
+	return candidates
+}
+
+// daysApart returns the whole days between a record's date and a transaction, or 0
+// if either date is unknown.
+func daysApart(record *storage.ProcessingRecord, transaction *monarch.Transaction) int {
+	return calendarDays(record.OrderDate, transaction.Date.Time)
 }
 
 func transactionDetailsByID(

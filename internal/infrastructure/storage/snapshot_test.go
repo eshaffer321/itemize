@@ -128,15 +128,17 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 				RunID:         runID,
 				OrderID:       "ORD-1",
 				TransactionID: "TXN-2",
-				Role:          "matched",
+				Role:          "reconciled",
 				Amount:        -15.00,
 			}))
 			require.True(t, repo.IsProcessed("ORD-1"))
 
-			claimed, err := repo.ClaimedTransactionIDs("OTHER")
+			claims, err := repo.TransactionClaims()
 			require.NoError(t, err)
-			assert.True(t, claimed["TXN-1"])
-			assert.True(t, claimed["TXN-2"])
+			assert.Equal(t, []TransactionClaim{
+				{OrderID: "ORD-1", Provider: "Walmart", Status: "success", TransactionID: "TXN-1"},
+				{OrderID: "ORD-1", Provider: "Walmart", Status: "success", TransactionID: "TXN-2", Role: "reconciled"},
+			}, claims)
 
 			// MarkOrderReverted on unknown order errors.
 			require.Error(t, repo.MarkOrderReverted("NOPE", "revert"))
@@ -151,10 +153,9 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 			assert.Equal(t, "reverted", rec.Status)
 			assert.Equal(t, "reverted via unit test", rec.ErrorMessage)
 
-			claimedAfter, err := repo.ClaimedTransactionIDs("OTHER")
+			claimsAfter, err := repo.TransactionClaims()
 			require.NoError(t, err)
-			assert.False(t, claimedAfter["TXN-1"])
-			assert.False(t, claimedAfter["TXN-2"])
+			assert.Empty(t, claimsAfter)
 
 			attempts, err := repo.GetAttemptsByOrderID("ORD-1")
 			require.NoError(t, err)
@@ -189,6 +190,7 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 				Status:        "success",
 			}))
 			assert.True(t, repo.IsProcessed("ORD-1"))
+			assert.Equal(t, []string{"TXN-1"}, claimedBy(t, repo, "ORD-1"), "the undone match stays released")
 			snapsAfterResync, err := repo.GetTransactionSnapshots("ORD-1")
 			require.NoError(t, err)
 			require.Len(t, snapsAfterResync, 1)

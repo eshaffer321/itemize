@@ -64,6 +64,23 @@ type OrderTransaction struct {
 	CategoryName  string  `json:"category_name,omitempty"`
 	Notes         string  `json:"notes,omitempty"`
 	ObservedAt    string  `json:"observed_at,omitempty"`
+	// SupersededAt is set once the order no longer owns the transaction: the
+	// order was undone or matched again, or the transaction posted under a new ID.
+	SupersededAt string `json:"superseded_at,omitempty"`
+}
+
+// OrderTransactionRoleRefund marks a refund credit that belongs to a purchase.
+const OrderTransactionRoleRefund = "refund"
+
+// TransactionClaim is one Monarch transaction that a synced order owns.
+type TransactionClaim struct {
+	OrderID       string
+	Provider      string
+	Status        string // "success" or "provisional"
+	TransactionID string
+	// Role is empty for the transaction named by the order's record, otherwise
+	// the role of the order_transactions row.
+	Role string
 }
 
 // OrderItem represents an item in the order

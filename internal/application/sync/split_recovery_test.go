@@ -323,7 +323,9 @@ func TestRun_RecoveryLeavesReservedTransaction(t *testing.T) {
 	other.ID = "OTHER"
 	f.txSvc.txns["OTHER"] = &other
 
-	res := f.run(t, Options{SharedUsedTransactionIDs: map[string]bool{"CREDIT": true}})
+	claims := NewTransactionClaims()
+	claims.claim("other-order", "CREDIT")
+	res := f.run(t, Options{Claims: claims})
 	assert.Equal(t, 1, res.SkippedCount)
 	assert.Empty(t, f.txSvc.calls)
 	assert.Nil(t, f.record(t))

@@ -134,27 +134,27 @@ func TestApplyCachedState_SnapshotFailureStopsWrite(t *testing.T) {
 }
 
 // When a pending transaction disappears, its posted replacement must have the
-// same sign and must not already be in use. A used transaction still counts
-// when deciding whether the choice is ambiguous.
+// same sign and must not already be in use. Among free candidates, notes take
+// precedence over date, and ties are ambiguous.
 func TestFindPostedReplacement_SkipsOppositeSignAndUsed(t *testing.T) {
 	date := time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC)
 	tx := func(id string, amount float64, notes string) *monarch.Transaction {
 		return &monarch.Transaction{ID: id, Amount: amount, Notes: notes, Date: monarch.Date{Time: date}}
 	}
-	charge, other, credit := tx("charge", -110, ""), tx("other-refund", 110, ""), tx("credit", 110, "")
-	noted, otherNoted := tx("credit", 110, "Drill"), tx("other-refund", 110, "Drill")
+	charge, other, credit, credit2 := tx("charge", -110, ""), tx("other-refund", 110, ""), tx("credit", 110, ""), tx("credit-2", 110, "")
+	noted, noted2 := tx("credit", 110, "Drill"), tx("credit-2", 110, "Drill")
 	tests := map[string]struct {
 		transactions []*monarch.Transaction
 		want         *monarch.Transaction
 		ambiguous    bool
 	}{
-		"opposite sign":               {[]*monarch.Transaction{charge}, nil, false},
-		"only candidate is used":      {[]*monarch.Transaction{other}, nil, false},
-		"only candidate is free":      {[]*monarch.Transaction{charge, credit}, credit, false},
-		"used and free candidate":     {[]*monarch.Transaction{other, credit}, nil, true},
-		"notes identify the free one": {[]*monarch.Transaction{other, noted}, noted, false},
-		"notes identify the used one": {[]*monarch.Transaction{otherNoted, credit}, nil, false},
-		"notes identify both of them": {[]*monarch.Transaction{otherNoted, noted}, nil, true},
+		"opposite sign":                 {[]*monarch.Transaction{charge}, nil, false},
+		"only candidate is used":        {[]*monarch.Transaction{other}, nil, false},
+		"only candidate is free":        {[]*monarch.Transaction{charge, credit}, credit, false},
+		"used candidate is skipped":     {[]*monarch.Transaction{other, credit}, credit, false},
+		"two free candidates tie":       {[]*monarch.Transaction{credit, credit2}, nil, true},
+		"notes identify one free match": {[]*monarch.Transaction{credit2, noted}, noted, false},
+		"notes identify both free ones": {[]*monarch.Transaction{noted, noted2}, nil, true},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

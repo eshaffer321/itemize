@@ -190,7 +190,8 @@ func (o *Orchestrator) recordPending(order providers.Order, reason string) {
 	}
 }
 
-// recordSuccessWithResult records a successful processing with optional handler result and multi-delivery info
+// recordSuccessWithResult records a successful processing with optional handler result and multi-delivery info.
+// It reports whether the record was saved.
 func (o *Orchestrator) recordSuccessWithResult(
 	order providers.Order,
 	transaction *monarch.Transaction,
@@ -199,7 +200,7 @@ func (o *Orchestrator) recordSuccessWithResult(
 	dryRun bool,
 	result *handlers.ProcessResult,
 	multiDeliveryInfo *storage.MultiDeliveryInfo,
-) {
+) bool {
 	if o.storage != nil {
 		itemsToRecord := order.GetItems()
 		if result != nil && len(result.RecordedItems) > 0 {
@@ -262,13 +263,28 @@ func (o *Orchestrator) recordSuccessWithResult(
 
 		o.populateRecordAudit(order, record)
 
+		if o.claims != nil {
+			delete(o.claims.unsaved, order.GetID())
+		}
+		if o.claims != nil && result != nil {
+			for _, refund := range result.Refunds {
+				if refund.Transaction != nil {
+					addTo(o.claims.refunds, order.GetID(), refund.Transaction.ID)
+				}
+			}
+		}
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save success record", "order_id", order.GetID(), "error", err)
+			if o.claims != nil {
+				o.claims.unsaved[order.GetID()] = true
+			}
+			return false // what the order owns must agree with its record
 		}
 		if !dryRun {
 			o.recordOrderTransactions(order, record, result)
 		}
 	}
+	return true
 }
 
 func (o *Orchestrator) populateRecordAudit(order providers.Order, record *storage.ProcessingRecord) {
@@ -283,58 +299,46 @@ func (o *Orchestrator) populateRecordAudit(order providers.Order, record *storag
 	}
 }
 
+// recordOrderTransactions saves what the order owns now, in place of what an
+// earlier match recorded.
 func (o *Orchestrator) recordOrderTransactions(order providers.Order, record *storage.ProcessingRecord, result *handlers.ProcessResult) {
 	if o.storage == nil || result == nil {
 		return
 	}
+	var txns []storage.OrderTransaction
+	add := func(txn *monarch.Transaction, role, categoryID, categoryName, notes string) {
+		txns = append(txns, storage.OrderTransaction{
+			RunID:         o.runID,
+			OrderID:       order.GetID(),
+			TransactionID: txn.ID,
+			Role:          role,
+			Amount:        txn.Amount,
+			CategoryID:    categoryID,
+			CategoryName:  categoryName,
+			Notes:         notes,
+		})
+	}
 	if len(result.ReconciledTransactions) > 0 {
 		for _, txn := range result.ReconciledTransactions {
-			if txn == nil {
+			if txn != nil {
+				add(txn, "reconciled", "", "", txn.Notes)
+			}
+		}
+	} else {
+		if result.Transaction != nil {
+			add(result.Transaction, "matched", record.CategoryID, record.CategoryName, record.MonarchNotes)
+		}
+		for _, refund := range result.Refunds {
+			if refund.Transaction == nil || (result.Transaction != nil && refund.Transaction.ID == result.Transaction.ID) {
 				continue
 			}
-			if err := o.storage.SaveOrderTransaction(&storage.OrderTransaction{
-				RunID:         o.runID,
-				OrderID:       order.GetID(),
-				TransactionID: txn.ID,
-				Role:          "reconciled",
-				Amount:        txn.Amount,
-				Notes:         txn.Notes,
-			}); err != nil {
-				o.logger.Error("Failed to save reconciled order transaction", "order_id", order.GetID(), "transaction_id", txn.ID, "error", err)
-			}
-		}
-		return
-	}
-	if result.Transaction != nil {
-		if err := o.storage.SaveOrderTransaction(&storage.OrderTransaction{
-			RunID:         o.runID,
-			OrderID:       order.GetID(),
-			TransactionID: result.Transaction.ID,
-			Role:          "matched",
-			Amount:        result.Transaction.Amount,
-			CategoryID:    record.CategoryID,
-			CategoryName:  record.CategoryName,
-			Notes:         record.MonarchNotes,
-		}); err != nil {
-			o.logger.Error("Failed to save order transaction", "order_id", order.GetID(), "transaction_id", result.Transaction.ID, "error", err)
+			add(refund.Transaction, storage.OrderTransactionRoleRefund, "", "", refund.Transaction.Notes)
 		}
 	}
-	for _, refund := range result.Refunds {
-		if refund.Transaction == nil {
-			continue
-		}
-		if result.Transaction != nil && refund.Transaction.ID == result.Transaction.ID {
-			continue
-		}
-		if err := o.storage.SaveOrderTransaction(&storage.OrderTransaction{
-			RunID:         o.runID,
-			OrderID:       order.GetID(),
-			TransactionID: refund.Transaction.ID,
-			Role:          "refund",
-			Amount:        refund.Transaction.Amount,
-			Notes:         refund.Transaction.Notes,
-		}); err != nil {
-			o.logger.Error("Failed to save refund order transaction", "order_id", order.GetID(), "transaction_id", refund.Transaction.ID, "error", err)
+	if err := o.storage.ReplaceOrderTransactions(order.GetID(), txns); err != nil {
+		o.logger.Error("Failed to save order transactions", "order_id", order.GetID(), "error", err)
+		if o.claims != nil {
+			o.claims.unsaved[order.GetID()] = true
 		}
 	}
 }

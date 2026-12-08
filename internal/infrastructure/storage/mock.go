@@ -122,6 +122,39 @@ func (m *MockRepository) SaveOrderTransaction(txn *OrderTransaction) error {
 	return nil
 }
 
+// supersede marks the order's current associations that match as out of date.
+func (m *MockRepository) supersede(orderID string, match func(OrderTransaction) bool) {
+	for i, txn := range m.orderTxns[orderID] {
+		if txn.SupersededAt == "" && match(txn) {
+			m.orderTxns[orderID][i].SupersededAt = time.Now().UTC().Format(time.RFC3339)
+		}
+	}
+}
+
+// ReplaceOrderTransactions records what an order owns after it was matched (again).
+func (m *MockRepository) ReplaceOrderTransactions(orderID string, txns []OrderTransaction) error {
+	keepRefunds := !hasRefund(txns)
+	m.supersede(orderID, func(txn OrderTransaction) bool {
+		return !keepRefunds || txn.Role != OrderTransactionRoleRefund
+	})
+	for _, txn := range txns {
+		txn.OrderID = orderID
+		m.orderTxns[orderID] = append(m.orderTxns[orderID], txn)
+	}
+	return nil
+}
+
+// RetargetOrderTransaction records txn in place of oldTxnID.
+func (m *MockRepository) RetargetOrderTransaction(oldTxnID string, txn *OrderTransaction) error {
+	if txn == nil {
+		return nil
+	}
+	m.supersede(txn.OrderID, func(old OrderTransaction) bool {
+		return old.TransactionID == oldTxnID || old.TransactionID == txn.TransactionID
+	})
+	return m.SaveOrderTransaction(txn)
+}
+
 // GetOrderTransactions retrieves Monarch transaction associations for an order.
 func (m *MockRepository) GetOrderTransactions(orderID string) ([]OrderTransaction, error) {
 	txns := m.orderTxns[orderID]
@@ -153,25 +186,41 @@ func (m *MockRepository) IsProcessed(orderID string) bool {
 	return record.Status == "success" && !record.DryRun
 }
 
-// ClaimedTransactionIDs returns transaction IDs of other synced orders' records
-// and their real-run order transactions.
-func (m *MockRepository) ClaimedTransactionIDs(excludeOrderID string) (map[string]bool, error) {
-	claimed := make(map[string]bool)
+// TransactionClaims returns every transaction that a synced order currently owns.
+func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
+	var claims []TransactionClaim
 	for orderID, record := range m.records {
-		if orderID == excludeOrderID || record.DryRun ||
-			(record.Status != "success" && record.Status != "provisional") {
+		if record.DryRun || (record.Status != "success" && record.Status != "provisional") {
 			continue
 		}
-		if record.TransactionID != "" {
-			claimed[record.TransactionID] = true
+		claim := TransactionClaim{OrderID: orderID, Provider: record.Provider, Status: record.Status}
+		seen := map[string]bool{"": true}
+		add := func(txnID, role string) {
+			if !seen[txnID] {
+				seen[txnID] = true
+				claim.TransactionID, claim.Role = txnID, role
+				claims = append(claims, claim)
+			}
 		}
+		add(record.TransactionID, "")
 		for _, txn := range m.orderTxns[orderID] {
-			if run, ok := m.syncRuns[txn.RunID]; ok && !run.dryRun {
-				claimed[txn.TransactionID] = true
+			leftover := record.TransactionID != "" && (txn.Role == "matched" || txn.Role == "posted_replacement")
+			if run, ok := m.syncRuns[txn.RunID]; txn.SupersededAt == "" && !leftover && (!ok || !run.dryRun) {
+				add(txn.TransactionID, txn.Role)
 			}
 		}
 	}
-	return claimed, nil
+	sort.Slice(claims, func(i, j int) bool {
+		a, b := claims[i], claims[j]
+		if a.OrderID != b.OrderID {
+			return a.OrderID < b.OrderID
+		}
+		if a.Role != b.Role {
+			return a.Role < b.Role
+		}
+		return a.TransactionID < b.TransactionID
+	})
+	return claims, nil
 }
 
 // GetStats returns mock statistics
@@ -1181,6 +1230,10 @@ func (m *MockRepository) MarkOrderReverted(orderID, note string) error {
 		}
 	}
 	m.snapshots[orderID] = list
+	m.supersede(orderID, func(OrderTransaction) bool { return true })
+	if m.unmatchedOrders[orderID].State == UnmatchedStateResolved {
+		delete(m.unmatchedOrders, orderID)
+	}
 	return nil
 }
 

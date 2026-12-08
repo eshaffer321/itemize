@@ -56,9 +56,15 @@ func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Ord
 	if err != nil {
 		return nil, nil, fmt.Errorf("load logged Monarch calls: %w", err)
 	}
-	claimed, err := o.storage.ClaimedTransactionIDs(order.GetID())
+	claims, err := o.storage.TransactionClaims()
 	if err != nil {
 		return nil, nil, fmt.Errorf("load transactions claimed by other orders: %w", err)
+	}
+	claimed := make(map[string]bool, len(claims))
+	for _, claim := range claims {
+		if claim.OrderID != order.GetID() {
+			claimed[claim.TransactionID] = true
+		}
 	}
 
 	var notOurs *monarch.Transaction

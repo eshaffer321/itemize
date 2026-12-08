@@ -27,7 +27,17 @@ type OrderRepository interface {
 	// SaveOrderTransaction records a Monarch transaction associated with an order.
 	SaveOrderTransaction(txn *OrderTransaction) error
 
-	// GetOrderTransactions retrieves Monarch transaction associations for an order.
+	// ReplaceOrderTransactions records what an order owns after it was matched
+	// (again) and marks its earlier associations as superseded. Earlier refund
+	// credits are kept when txns has none.
+	ReplaceOrderTransactions(orderID string, txns []OrderTransaction) error
+
+	// RetargetOrderTransaction records txn in place of oldTxnID, which Monarch
+	// replaced, and leaves the order's other associations as they are.
+	RetargetOrderTransaction(oldTxnID string, txn *OrderTransaction) error
+
+	// GetOrderTransactions retrieves Monarch transaction associations for an
+	// order, including superseded ones.
 	GetOrderTransactions(orderID string) ([]OrderTransaction, error)
 
 	// ListRecentRecords returns successful, non-dry-run records processed since
@@ -40,10 +50,9 @@ type OrderRepository interface {
 	// IsProcessed checks if an order has been successfully processed (non-dry-run)
 	IsProcessed(orderID string) bool
 
-	// ClaimedTransactionIDs returns the Monarch transaction IDs that other
-	// synced orders (success or provisional, non-dry-run) already claimed,
-	// leaving out excludeOrderID's own.
-	ClaimedTransactionIDs(excludeOrderID string) (map[string]bool, error)
+	// TransactionClaims returns every Monarch transaction that a synced order
+	// (success or provisional, non-dry-run) currently owns, ordered by order ID.
+	TransactionClaims() ([]TransactionClaim, error)
 
 	// GetStats returns aggregate statistics
 	GetStats() (*Stats, error)
@@ -219,7 +228,9 @@ type SnapshotRepository interface {
 	MarkSnapshotsReverted(orderID string) error
 
 	// MarkOrderReverted marks an order's processing record as 'reverted', appends an
-	// audit entry to processing_attempts, and marks active snapshots as reverted.
+	// audit entry to processing_attempts, and marks active snapshots as reverted and
+	// transaction associations as superseded. It removes a resolved unmatched entry,
+	// so that the order can be listed as unmatched again.
 	MarkOrderReverted(orderID, note string) error
 
 	// GetLatestProcessedRecord returns the most recent non-dry-run record with status

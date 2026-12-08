@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
-	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
@@ -89,8 +88,8 @@ func (o *Orchestrator) handleResult(
 	}
 	if result.Processed {
 		// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
-		o.recordSuccessWithResult(order, result.Transaction, result.Splits, 0, opts.DryRun, result, nil)
-		if !opts.DryRun {
+		saved := o.recordSuccessWithResult(order, result.Transaction, result.Splits, 0, opts.DryRun, result, nil)
+		if saved && !opts.DryRun {
 			txID := ""
 			if result.Transaction != nil {
 				txID = result.Transaction.ID
@@ -128,8 +127,10 @@ func (o *Orchestrator) processOrderWithReport(
 
 	// A pending transaction may be replaced by a different posted transaction
 	// ID. Resolve and verify the stored Monarch state before applying the
-	// order-level deduplication guard.
-	if !opts.Force && o.storage != nil {
+	// order-level deduplication guard. -force skips this, except for an order
+	// whose transaction is or may be another order's: that is reported, not decided.
+	contested := o.claims != nil && o.claims.contested[order.GetID()]
+	if (!opts.Force || contested) && o.storage != nil {
 		record, err := o.storage.GetRecord(order.GetID())
 		if err != nil {
 			r := OrderReport{
@@ -181,6 +182,9 @@ func (o *Orchestrator) processOrderWithReport(
 		recovered, notOurs, err := o.findStartedSplit(ctx, order, usedTransactionIDs)
 		if err == nil && recovered != nil {
 			usedTransactionIDs[recovered.transaction.ID] = true
+			if o.claims != nil {
+				o.claims.claim(order.GetID(), recovered.transaction.ID)
+			}
 			delete(o.skippedSplits, recovered.transaction.ID) // now this order's, also in a dry run
 			record := o.recoveredRecord(order, recovered)
 			if !opts.DryRun {
@@ -248,63 +252,6 @@ func (o *Orchestrator) processOrderWithReport(
 		Reason:     "no handler available",
 	}
 	return false, true, &r, nil
-}
-
-// reserveClaimedTransactions marks the Monarch transactions that other synced
-// orders own as used before matching begins. Orders fetched in the current run
-// are left unreserved so they reconcile normally (or re-match when -force is set),
-// while any stored order NOT fetched in this run — such as orders belonging to
-// another account of the same retailer, orders excluded by -order-id, or older
-// orders outside the current lookback/max window — keeps its Monarch transactions
-// protected against accidental re-claiming.
-func (o *Orchestrator) reserveClaimedTransactions(
-	orders []providers.Order,
-	amazonReturns []amazonprovider.ReturnRecord,
-	opts Options,
-	used map[string]bool,
-) error {
-	if o.storage == nil {
-		return nil
-	}
-	claimed, err := o.storage.ClaimedTransactionIDs(opts.OrderID)
-	if err != nil {
-		return fmt.Errorf("load transactions claimed by other orders: %w", err)
-	}
-	if len(claimed) == 0 {
-		return nil
-	}
-
-	unreserveOrder := func(orderID string) {
-		if rec, err := o.storage.GetRecord(orderID); err == nil && rec != nil && !rec.DryRun && rec.TransactionID != "" {
-			delete(claimed, rec.TransactionID)
-		}
-		if txns, err := o.storage.GetOrderTransactions(orderID); err == nil {
-			for _, ot := range txns {
-				delete(claimed, ot.TransactionID)
-			}
-		}
-	}
-
-	for _, ord := range orders {
-		if opts.OrderID != "" && ord.GetID() != opts.OrderID {
-			continue
-		}
-		unreserveOrder(ord.GetID())
-	}
-	for _, ret := range amazonReturns {
-		if opts.OrderID != "" && ret.OrderID != opts.OrderID && ret.RMAID != opts.OrderID {
-			continue
-		}
-		unreserveOrder(amazonprovider.NewRefundOrder(ret).GetID())
-	}
-
-	for id := range claimed {
-		used[id] = true
-	}
-	if len(claimed) > 0 {
-		o.logger.Debug("Reserved transactions claimed by other orders", "count", len(claimed))
-	}
-	return nil
 }
 
 // Run executes the sync process for the configured provider
@@ -413,14 +360,13 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	// 5. Process orders
-	usedTransactionIDs := opts.SharedUsedTransactionIDs
-	if usedTransactionIDs == nil {
-		usedTransactionIDs = make(map[string]bool)
-	}
-	if err := o.reserveClaimedTransactions(orders, amazonReturns, opts, usedTransactionIDs); err != nil {
+	claims, err := o.prepareClaims(ctx, orders, providerTransactions, opts)
+	if err != nil {
 		o.completeFailedRun(1)
 		return nil, err
 	}
+	o.claims = claims
+	defer func() { o.claims = nil }()
 
 	for i, order := range orders {
 		if opts.OrderID != "" && order.GetID() != opts.OrderID {
@@ -433,8 +379,16 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 
 		o.logger.Debug("Processing order", "index", i+1, "total", len(orders))
 
-		processed, skipped, report, err := o.processOrderWithReport(ctx, order, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts)
+		used := claims.usedFor(order.GetID())
+		processed, skipped, report, err := o.processOrderWithReport(ctx, order, providerTransactions, used, catCategories, monarchCategories, opts)
+		// Without -force, or if contested, a synced order is only reconciled and keeps
+		// what it owns.
+		rematched := opts.Force && !claims.contested[order.GetID()] && processed && err == nil
+		left := claims.settle(used, rematched, report != nil && len(report.Refunds) > 0, order.GetID())
+		o.warnLeftBehind(opts.DryRun, left, order.GetID())
+		claims.processed[order.GetID()] = err == nil
 		if report != nil {
+			claims.reported[recordedKey{orderID: order.GetID()}] = true
 			o.recordOrderReport(result, opts, *report)
 		}
 		if err != nil {
@@ -460,7 +414,11 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	if returnsErr == nil && len(amazonReturns) > 0 && !o.quit {
-		o.processAmazonReturns(ctx, amazonReturns, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts, time.Now(), result)
+		o.processAmazonReturns(ctx, amazonReturns, providerTransactions, claims, catCategories, monarchCategories, opts, time.Now(), result)
+	}
+
+	if o.storage != nil {
+		o.reportHolding(claims, opts, result)
 	}
 
 	result.Quit = o.quit
