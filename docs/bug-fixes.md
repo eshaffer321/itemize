@@ -12,6 +12,38 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-08: Split-fulfillment Walmart orders logged false duplicate warnings and could slip past the `IsActive` guard
+
+**Description:**
+Walmart's `PurchaseHistoryV2` endpoint returns one `orderGroups` entry per fulfillment group (for example, an order with both store delivery and shipped items appears as two entries sharing `orderId` with distinct `groupId` values). `Provider.FetchOrders` logged `[WARN] duplicate order summary returned by Walmart; using first occurrence` on every sync for split-fulfillment orders and kept only the first entry's `IsActive` flag. If a delivered (`isActive: false`) group appeared before a still-preparing (`isActive: true`) group for the same order, itemize would fetch and process the order while only the delivered group had a settled charge in `getOrderLedger`—causing `WalmartHandler` to treat the smaller partial charge as a gift-card split across all items and record the order as processed before later shipments charged.
+
+**Test Case:**
+- `TestProvider_FetchOrders_MultiGroupSplitOrder_ActiveThenInactive_NoWarn` (`internal/adapters/providers/walmart/provider_test.go`)
+- `TestProvider_FetchOrders_MultiGroupSplitOrder_InactiveThenActive_SkipsOrder` (`internal/adapters/providers/walmart/provider_test.go`)
+- `TestProvider_FetchOrders_MultiGroupSplitOrder_AllInactive_FetchesOnceAndCountsOnceAgainstMax` (`internal/adapters/providers/walmart/provider_test.go`)
+- `TestProvider_FetchOrders_DuplicateSameGroupID_WarnsAndMergesActive` (`internal/adapters/providers/walmart/provider_test.go`)
+- `TestProvider_FetchOrders_MixedDistinctAndRepeatedGroupIDs_WarnsOnRepeatedGroup` (`internal/adapters/providers/walmart/provider_test.go`)
+- `TestProvider_FetchOrders_BlankGroupIDDuplicatesAndBackfill` (`internal/adapters/providers/walmart/provider_test.go`)
+- `TestProvider_FetchOrders_ConflictingInStoreFlag_Warns` (`internal/adapters/providers/walmart/provider_test.go`)
+- `TestProvider_FetchOrders_EmptyOrderID_SkippedWithWarn` (`internal/adapters/providers/walmart/provider_test.go`)
+
+**Root Cause:**
+`dedupeOrderSummariesByID` in `internal/adapters/providers/walmart/provider.go` collapsed entries solely by `OrderID`, discarded all subsequent entries (including their `IsActive` state and non-empty `GroupID`), and logged every repeated `OrderID` as a `WARN` duplicate regardless of `GroupID`. Live verification against `getOrder` and `getOrderLedger` confirmed that `GetOrderWithGroup` returns all fulfillment groups and the full order total regardless of which `groupId` is passed, while `getOrderLedger` only includes settled charges for shipped/delivered groups.
+
+**Fix Applied:**
+- Replaced `dedupeOrderSummariesByID` with `collapseOrderSummaries` in `internal/adapters/providers/walmart/provider.go`:
+  - Preserves first-seen order for deterministic `-max` truncation and skips blank `OrderID` entries with `WARN`.
+  - Merges `IsActive` across all entries for the same `OrderID` (`existing || next`) so any active fulfillment group defers the entire order regardless of response ordering.
+  - Tracks seen `GroupID`s per `OrderID`: distinct non-empty `GroupID`s collapse at `DEBUG` as normal multi-group orders; repeated or blank `GroupID`s emit `WARN` (backfilling a non-empty `GroupID` when the first entry was blank); conflicting `IN_STORE` flags emit `WARN`.
+
+**Remaining Limits:**
+- `FetchOrders` still queries a single page of `PurchaseHistoryV2` with `walmart-client-go`'s default `Limit: 10` `orderGroups` and does not follow `NextPageCursor`; multi-group orders consume multiple slots out of 10, and a split order straddling the page boundary will not see its second group.
+
+**Verification:**
+- All new regression tests failed before the fix and pass after it (`internal/adapters/providers/walmart` coverage 85.1%); `go vet ./...`, `gofmt`, `go build ./...`, and `go test ./... -race` pass.
+
+---
+
 ### 2026-12-08: Legacy `~/.amazon-go/cookies.json` collided with `cookies-default.json` as a duplicate `Amazon (default)` target
 
 **Description:**
