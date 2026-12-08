@@ -2,8 +2,15 @@ package telemetry
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,92 +18,127 @@ import (
 	itemsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/version"
 	"github.com/getsentry/sentry-go"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+func ownedErrorEvent(ev *sentry.Event) *sentry.Event {
+	if ev.Tags == nil {
+		ev.Tags = map[string]string{}
+	}
+	ev.Tags["telemetry_kind"] = "error"
+	return ev
+}
+
 func TestScrubEvent_StripsTokenLikeExtras(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		Extra: map[string]interface{}{
 			"api_key":   "sk-abc123def456ghi789jkl012mno345p", // looks like a token
 			"processed": 3,                                    // safe int
 			"provider":  "walmart",                            // safe short string
 		},
-	}
+	})
 
 	result := scrubEvent(event, nil)
-
+	require.NotNil(t, result)
 	assert.NotContains(t, result.Extra, "api_key", "token-like string should be stripped from extras")
 	assert.Equal(t, 3, result.Extra["processed"], "safe int should be preserved")
 	assert.Equal(t, "walmart", result.Extra["provider"], "safe short string should be preserved")
 }
 
 func TestScrubEvent_StripsTokenLikeTags(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		Tags: map[string]string{
 			"provider":     "amazon",
 			"leaked_token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9abc", // jwt-like
 		},
-	}
+	})
 
 	result := scrubEvent(event, nil)
-
+	require.NotNil(t, result)
 	assert.Equal(t, "amazon", result.Tags["provider"], "safe tag should be preserved")
 	assert.NotContains(t, result.Tags, "leaked_token", "token-like tag value should be stripped")
 }
 
 func TestScrubEvent_ClearsUserAndRequest(t *testing.T) {
-	event := &sentry.Event{
-		User: sentry.User{
-			Email: "user@example.com",
-			ID:    "12345",
-		},
-		Request: &sentry.Request{
-			URL: "https://api.example.com",
-			Headers: map[string]string{
-				"Authorization": "Bearer secret",
+	anonID := uuid.NewString()
+
+	t.Run("strips non-UUID user ID and PII fields", func(t *testing.T) {
+		event := ownedErrorEvent(&sentry.Event{
+			User: sentry.User{
+				Email:     "user@example.com",
+				ID:        "12345",
+				Username:  "alice",
+				IPAddress: "203.0.113.1",
 			},
-		},
-	}
+			Request: &sentry.Request{
+				URL: "https://api.example.com",
+				Headers: map[string]string{
+					"Authorization": "Bearer secret",
+				},
+			},
+		})
 
-	result := scrubEvent(event, nil)
+		result := scrubEvent(event, nil)
+		require.NotNil(t, result)
+		assert.Empty(t, result.User.Email, "user email should be cleared")
+		assert.Empty(t, result.User.ID, "non-UUID user ID should be cleared")
+		assert.Empty(t, result.User.Username, "username should be cleared")
+		assert.Empty(t, result.User.IPAddress, "IP address should be cleared")
+		assert.Nil(t, result.Request, "request should be nil")
+	})
 
-	assert.Empty(t, result.User.Email, "user email should be cleared")
-	assert.Empty(t, result.User.ID, "user ID should be cleared")
-	assert.Nil(t, result.Request, "request should be nil")
+	t.Run("preserves valid anonymous UUID while clearing other user fields", func(t *testing.T) {
+		event := ownedErrorEvent(&sentry.Event{
+			User: sentry.User{
+				ID:    anonID,
+				Email: "user@example.com",
+			},
+		})
+
+		result := scrubEvent(event, nil)
+		require.NotNil(t, result)
+		assert.Equal(t, anonID, result.User.ID)
+		assert.Empty(t, result.User.Email)
+	})
 }
 
 func TestScrubEvent_PreservesShortAlphanumericStrings(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		Extra: map[string]interface{}{
 			"dry_run":  "false",
 			"provider": "costco",
 			"stage":    "sync",
 		},
-	}
+	})
 
 	result := scrubEvent(event, nil)
-
+	require.NotNil(t, result)
 	assert.Equal(t, "false", result.Extra["dry_run"])
 	assert.Equal(t, "costco", result.Extra["provider"])
 	assert.Equal(t, "sync", result.Extra["stage"])
 }
 
 func TestScrubEvent_StripsExactly20CharStrings(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		Extra: map[string]interface{}{
 			"borderline": "abcdefghij1234567890", // exactly 20 chars — should be stripped
 			"safe":       "abcdefghij123456789",  // 19 chars — should pass
 		},
-	}
+	})
 
 	result := scrubEvent(event, nil)
-
+	require.NotNil(t, result)
 	assert.NotContains(t, result.Extra, "borderline", "20-char alphanumeric string should be stripped")
 	assert.Contains(t, result.Extra, "safe", "19-char string should be preserved")
 }
 
 func TestIsEnabled_RespectsOptOutEnvVars(t *testing.T) {
+	orig := version.Version
+	t.Cleanup(func() { version.Version = orig })
+	version.Version = "0.28.0"
+
 	t.Run("ITEMIZE_NO_TELEMETRY", func(t *testing.T) {
 		t.Setenv("ITEMIZE_NO_TELEMETRY", "1")
 		assert.False(t, IsEnabled())
@@ -108,38 +150,61 @@ func TestIsEnabled_RespectsOptOutEnvVars(t *testing.T) {
 	})
 }
 
+func TestIsEnabled_DisabledOnDevBuildsByDefault(t *testing.T) {
+	orig := version.Version
+	t.Cleanup(func() { version.Version = orig })
+
+	t.Setenv("ITEMIZE_NO_TELEMETRY", "")
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("ITEMIZE_TELEMETRY_DEV", "")
+
+	version.Version = "dev"
+	assert.False(t, IsEnabled(), "dev builds must not send telemetry by default")
+
+	version.Version = ""
+	assert.False(t, IsEnabled(), "empty version builds must not send telemetry by default")
+
+	t.Setenv("ITEMIZE_TELEMETRY_DEV", "1")
+	version.Version = "dev"
+	assert.True(t, IsEnabled(), "ITEMIZE_TELEMETRY_DEV=1 should opt dev builds into telemetry")
+
+	t.Setenv("ITEMIZE_TELEMETRY_DEV", "")
+	version.Version = "0.28.0"
+	assert.True(t, IsEnabled(), "tagged release builds should have telemetry enabled by default")
+}
+
 func TestScrubEvent_RedactsTokenLikeExceptionValues(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		Exception: []sentry.Exception{
 			{Type: "AuthError", Value: "request failed: token abc123def456ghi789jkl"},
 			{Type: "NotFoundError", Value: "order not found"},
 		},
-	}
+	})
 
 	result := scrubEvent(event, nil)
-
+	require.NotNil(t, result)
 	assert.Equal(t, "request failed: token [redacted]", result.Exception[0].Value, "token substring in exception value should be redacted while preserving context")
 	assert.Equal(t, "NotFoundError", result.Exception[1].Type, "exception type should be preserved")
 	assert.Equal(t, "order not found", result.Exception[1].Value, "short exception value should be preserved")
 }
 
 func TestScrubEvent_RedactsCookieStyleExceptionValues(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		Exception: []sentry.Exception{
 			{Type: "AuthError", Value: "walmart request failed, Cookie: auth_token=eyJhbGciOiJIUzI1NiJ9.abc; path=/"},
 			{Type: "ParseError", Value: "unexpected end of JSON input"},
 		},
-	}
+	})
 
 	result := scrubEvent(event, nil)
-
+	require.NotNil(t, result)
 	assert.Contains(t, result.Exception[0].Value, "auth_token=[redacted]", "cookie value should be redacted while keeping the cookie name")
 	assert.NotContains(t, result.Exception[0].Value, "eyJhbGciOiJIUzI1NiJ9", "raw cookie value must not survive scrubbing")
 	assert.Equal(t, "unexpected end of JSON input", result.Exception[1].Value, "exception values without cookies should be untouched")
 }
 
 func TestScrubEvent_WipesBreadcrumbData(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		Breadcrumbs: []*sentry.Breadcrumb{
 			{
 				Message: "fetching orders",
@@ -149,20 +214,127 @@ func TestScrubEvent_WipesBreadcrumbData(t *testing.T) {
 				},
 			},
 		},
-	}
+	})
 
 	result := scrubEvent(event, nil)
-
+	require.NotNil(t, result)
 	assert.Nil(t, result.Breadcrumbs[0].Data, "breadcrumb data should be wiped")
 	assert.Equal(t, "fetching orders", result.Breadcrumbs[0].Message, "breadcrumb message should be preserved")
 }
 
-func TestIsEnabled_FalseWhenDSNIsPlaceholder(t *testing.T) {
-	// The real dsn const in this package is set; this test verifies the logic
-	// by calling the unexported check directly via the exported function.
-	// Since dsn is the real value in tests too, we just verify the env-var path.
-	t.Setenv("ITEMIZE_NO_TELEMETRY", "1")
-	require.False(t, IsEnabled())
+func TestScrubEvent_DropsUnownedMonarchGoEventsWithGraphQLContext(t *testing.T) {
+	// Simulates monarch-go calling sentry.CaptureException(err) directly on the
+	// global hub without telemetry_kind and with raw GraphQL mutation variables.
+	event := &sentry.Event{
+		Tags: map[string]string{
+			"graphql.operation": "UpdateTransactionSplit",
+		},
+		Contexts: map[string]sentry.Context{
+			"graphql": {
+				"query": "mutation UpdateTransactionSplit($input: UpdateTransactionSplitInput!) { ... }",
+				"variables": map[string]any{
+					"transactionId": "txn_123456789",
+					"amount":        -42.50,
+					"notes":         "Walmart groceries",
+				},
+			},
+		},
+		Exception: []sentry.Exception{
+			{Type: "*errors.errorString", Value: "not authenticated"},
+		},
+	}
+
+	result := scrubEvent(event, nil)
+	assert.Nil(t, result, "events not emitted through telemetry.CaptureError must be dropped")
+}
+
+func TestScrubEvent_StripsGraphQLContextAndStacktraceHomePaths(t *testing.T) {
+	event := &sentry.Event{
+		Tags: map[string]string{
+			"telemetry_kind": "error",
+			"error_kind":     "unexpected",
+		},
+		Contexts: map[string]sentry.Context{
+			"graphql": {
+				"query":     "mutation Split { ... }",
+				"variables": map[string]any{"amount": -99.99},
+			},
+			"os": {
+				"name": "darwin",
+			},
+		},
+		Exception: []sentry.Exception{
+			{
+				Type:  "*fmt.wrapError",
+				Value: "sqlite database is locked",
+				Stacktrace: &sentry.Stacktrace{
+					Frames: []sentry.Frame{
+						{
+							Filename: "/Users/erickshaffer/.gemini/antigravity/worktrees/itemize/issue147_fix/internal/cli/router.go",
+							AbsPath:  "/Users/erickshaffer/.gemini/antigravity/worktrees/itemize/issue147_fix/internal/cli/router.go",
+							Module:   "github.com/eshaffer321/itemize/internal/cli",
+							Function: "(*Router).runMultiSync",
+							InApp:    true,
+						},
+						{
+							Filename: "/Users/hermes/src/itemize/.claude/worktrees/ebay-provider-2f46bf/cmd/itemize/main.go",
+							AbsPath:  "/Users/hermes/src/itemize/.claude/worktrees/ebay-provider-2f46bf/cmd/itemize/main.go",
+							Module:   "main",
+							Function: "main",
+							InApp:    true,
+						},
+						{
+							Filename: "/Users/erickshaffer/code/itemize/internal/infrastructure/telemetry/telemetry.go",
+							AbsPath:  "/Users/erickshaffer/code/itemize/internal/infrastructure/telemetry/telemetry.go",
+							Module:   "github.com/eshaffer321/itemize/internal/infrastructure/telemetry",
+							Function: "func1",
+							InApp:    true,
+						},
+						{
+							Filename: "/home/alice/custom-script.go",
+							AbsPath:  "/home/alice/custom-script.go",
+							Module:   "other",
+							Function: "run",
+							InApp:    false,
+						},
+						{
+							Filename: "/work/alice/modules/example.org/sdk/client.go",
+							AbsPath:  "/work/alice/modules/example.org/sdk/client.go",
+							Module:   "example.org/sdk",
+							Function: "Do",
+							InApp:    false,
+						},
+						{
+							Filename: "vendor/example.org/sdk/helper.go",
+							AbsPath:  "vendor/example.org/sdk/helper.go",
+							Module:   "example.org/sdk",
+							Function: "helper",
+							InApp:    false,
+						},
+					},
+				},
+			},
+		},
+	}
+
+	result := scrubEvent(event, nil)
+	require.NotNil(t, result)
+	assert.NotContains(t, result.Contexts, "graphql", "graphql context must always be stripped")
+	assert.Contains(t, result.Contexts, "os", "non-sensitive runtime context should be preserved")
+
+	frames := result.Exception[0].Stacktrace.Frames
+	require.Len(t, frames, 6)
+	assert.Equal(t, "internal/cli/router.go", frames[0].Filename)
+	assert.Equal(t, "internal/cli/router.go", frames[0].AbsPath)
+	assert.Equal(t, "cmd/itemize/main.go", frames[1].Filename)
+	assert.Equal(t, "cmd/itemize/main.go", frames[1].AbsPath)
+	assert.Equal(t, "internal/infrastructure/telemetry/telemetry.go", frames[2].Filename)
+	assert.False(t, frames[2].InApp, "telemetry wrapper frames should not be marked InApp so Sentry picks the real caller as culprit")
+	assert.Equal(t, "[path]/custom-script.go", frames[3].Filename)
+	assert.Equal(t, "[path]/client.go", frames[4].Filename)
+	assert.Equal(t, "[path]/client.go", frames[4].AbsPath)
+	assert.Equal(t, "vendor/example.org/sdk/helper.go", frames[5].Filename)
+	assert.Equal(t, "vendor/example.org/sdk/helper.go", frames[5].AbsPath)
 }
 
 type recordingTransport struct {
@@ -180,80 +352,115 @@ func (r *recordingTransport) Flush(_ time.Duration) bool              { return t
 func (r *recordingTransport) FlushWithContext(_ context.Context) bool { return true }
 func (r *recordingTransport) Close()                                  {}
 
-func TestCaptureSync_RecordsTagsAndExtras(t *testing.T) {
+func (r *recordingTransport) Events() []*sentry.Event {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]*sentry.Event, len(r.events))
+	copy(out, r.events)
+	return out
+}
+
+type recordingPostHogTransport struct {
+	mu       sync.Mutex
+	events   []posthogCapturePayload
+	requests []*http.Request
+}
+
+func (r *recordingPostHogTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return nil, err
+	}
+	var payload posthogCapturePayload
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return &http.Response{
+			StatusCode: http.StatusBadRequest,
+			Body:       io.NopCloser(strings.NewReader("bad json")),
+			Header:     make(http.Header),
+		}, nil
+	}
+	r.mu.Lock()
+	r.requests = append(r.requests, req)
+	r.events = append(r.events, payload)
+	r.mu.Unlock()
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(`{"status":1}`)),
+		Header:     make(http.Header),
+	}, nil
+}
+
+func (r *recordingPostHogTransport) Events() []posthogCapturePayload {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]posthogCapturePayload, len(r.events))
+	copy(out, r.events)
+	return out
+}
+
+func (r *recordingPostHogTransport) Requests() []*http.Request {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]*http.Request, len(r.requests))
+	copy(out, r.requests)
+	return out
+}
+
+func setupTelemetryTestBackends(t *testing.T) (*recordingTransport, *recordingPostHogTransport, string, func()) {
+	t.Helper()
+
+	origVersion := version.Version
+	origKey := posthogAPIKey
+	origHost := posthogHost
+	t.Cleanup(func() {
+		version.Version = origVersion
+		posthogAPIKey = origKey
+		posthogHost = origHost
+		_ = sentry.Init(sentry.ClientOptions{})
+		stateMu.Lock()
+		activeInstallID = ""
+		activePostHog = nil
+		stateMu.Unlock()
+	})
+
+	version.Version = "0.28.0"
 	t.Setenv("ITEMIZE_NO_TELEMETRY", "")
 	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("ITEMIZE_TELEMETRY_DEV", "")
 
-	transport := &recordingTransport{}
+	idPath := filepath.Join(t.TempDir(), ".itemize", "telemetry_id")
+	t.Setenv(installIDEnvVar, idPath)
+
+	sentryTransport := &recordingTransport{}
 	require.NoError(t, sentry.Init(sentry.ClientOptions{
-		Dsn:       "https://public@example.com/1",
-		Transport: transport,
+		Dsn:        "https://public@example.com/1",
+		Transport:  sentryTransport,
+		BeforeSend: scrubEvent,
 	}))
-	t.Cleanup(func() {
-		_ = sentry.Init(sentry.ClientOptions{})
-	})
+
+	phTransport := &recordingPostHogTransport{}
+	installID := loadOrCreateInstallID()
+	phClient := newPostHogClient("phc_test_project_key", "https://us.i.posthog.com", installID, &http.Client{Transport: phTransport})
+
+	stateMu.Lock()
+	activeInstallID = installID
+	activePostHog = phClient
+	stateMu.Unlock()
+
+	flush := func() {
+		phClient.Flush(2 * time.Second)
+	}
+	return sentryTransport, phTransport, installID, flush
+}
+
+func TestCaptureSyncWithMeta_SendsToPostHogOnly(t *testing.T) {
+	sentryTransport, phServer, installID, flush := setupTelemetryTestBackends(t)
 
 	// Nil result is a safe no-op.
 	CaptureSync("walmart", itemsync.Options{DryRun: true}, nil)
-	assert.Empty(t, transport.events)
-
-	CaptureSync("walmart", itemsync.Options{
-		DryRun:       true,
-		LookbackDays: 14,
-		MaxOrders:    5,
-		Force:        true,
-	}, &itemsync.Result{
-		ProcessedCount: 3,
-		SkippedCount:   2,
-		ErrorCount:     1,
-	})
-
-	require.Len(t, transport.events, 1)
-	ev := transport.events[0]
-	assert.Equal(t, "sync_complete", ev.Message)
-	assert.Equal(t, "walmart", ev.Tags["provider"])
-	assert.Equal(t, "true", ev.Tags["dry_run"])
-	assert.Equal(t, "sync_complete", ev.Tags["event_type"])
-	assert.Equal(t, 3, ev.Extra["processed"])
-	assert.Equal(t, 2, ev.Extra["skipped"])
-	assert.Equal(t, 1, ev.Extra["errors"])
-	assert.Equal(t, 14, ev.Extra["lookback_days"])
-	assert.Equal(t, 5, ev.Extra["max_orders"])
-	assert.Equal(t, true, ev.Extra["force"])
-}
-
-func TestReleaseAndEnvironmentName(t *testing.T) {
-	orig := version.Version
-	t.Cleanup(func() {
-		version.Version = orig
-	})
-
-	version.Version = "dev"
-	assert.Equal(t, "itemize@dev", releaseName())
-	assert.Equal(t, "dev", environmentName())
-
-	version.Version = ""
-	assert.Equal(t, "itemize@dev", releaseName())
-	assert.Equal(t, "dev", environmentName())
-
-	version.Version = "v1.5.0"
-	assert.Equal(t, "itemize@v1.5.0", releaseName())
-	assert.Equal(t, "release", environmentName())
-}
-
-func TestCaptureSyncWithMeta_RecordsAndSurvivesScrub(t *testing.T) {
-	t.Setenv("ITEMIZE_NO_TELEMETRY", "")
-	t.Setenv("DO_NOT_TRACK", "")
-
-	transport := &recordingTransport{}
-	require.NoError(t, sentry.Init(sentry.ClientOptions{
-		Dsn:        "https://public@example.com/1",
-		Transport:  transport,
-		BeforeSend: scrubEvent,
-	}))
-	t.Cleanup(func() {
-		_ = sentry.Init(sentry.ClientOptions{})
-	})
+	flush()
+	assert.Empty(t, phServer.Events())
+	assert.Empty(t, sentryTransport.Events())
 
 	CaptureSyncWithMeta("amazon", itemsync.Options{
 		DryRun:       false,
@@ -285,56 +492,67 @@ func TestCaptureSyncWithMeta_RecordsAndSurvivesScrub(t *testing.T) {
 		HasSyncTag:   true,
 		HasOwner:     true,
 	})
+	flush()
 
-	require.Len(t, transport.events, 1)
-	ev := transport.events[0]
-	assert.Equal(t, "sync_complete", ev.Message)
-	assert.Equal(t, "usage", ev.Tags["telemetry_kind"])
-	assert.Equal(t, "sync_complete", ev.Tags["event_type"])
-	assert.Equal(t, "amazon", ev.Tags["provider"])
-	assert.Equal(t, "false", ev.Tags["dry_run"])
-	assert.Equal(t, "sync", ev.Tags["invocation"])
-	assert.Equal(t, "anthropic", ev.Tags["llm_provider"])
-	assert.Equal(t, "true", ev.Tags["interactive"])
-	assert.Equal(t, "true", ev.Tags["review_low"])
-	assert.Equal(t, "true", ev.Tags["cache_enabled"])
-	assert.Equal(t, "true", ev.Tags["has_rules"])
-	assert.Equal(t, "true", ev.Tags["has_sync_tag"])
-	assert.Equal(t, "true", ev.Tags["has_owner"])
+	assert.Empty(t, sentryTransport.Events(), "usage events must never be sent to Sentry")
 
-	assert.Equal(t, 4, ev.Extra["processed"])
-	assert.Equal(t, 3, ev.Extra["skipped"])
-	assert.Equal(t, 1, ev.Extra["pending"])
-	assert.Equal(t, 2, ev.Extra["refunds_processed"])
-	assert.Equal(t, 1, ev.Extra["refunds_skipped"])
-	assert.Equal(t, 0, ev.Extra["errors"])
-	assert.Equal(t, true, ev.Extra["quit"])
-	assert.Equal(t, 5, ev.Extra["source_llm"])
-	assert.Equal(t, 6, ev.Extra["source_cache"])
-	assert.Equal(t, 2, ev.Extra["source_rules"])
-	assert.Equal(t, 1, ev.Extra["source_user"])
-	assert.Equal(t, 2, ev.Extra["source_low_confidence"])
+	events := phServer.Events()
+	require.Len(t, events, 1)
+	reqs := phServer.Requests()
+	require.Len(t, reqs, 1)
+	assert.Equal(t, http.MethodPost, reqs[0].Method)
+	assert.Equal(t, "https://us.i.posthog.com/capture/", reqs[0].URL.String())
+	assert.Equal(t, "application/json", reqs[0].Header.Get("Content-Type"))
+
+	ev := events[0]
+	assert.Equal(t, "phc_test_project_key", ev.APIKey)
+	assert.Equal(t, "sync_complete", ev.Event)
+	assert.Equal(t, installID, ev.DistinctID)
+	assert.Equal(t, false, ev.Properties["$process_person_profile"])
+	assert.NotContains(t, ev.Properties, "$geoip_disable")
+	assert.Equal(t, "0.28.0", ev.Properties["version"])
+	assert.Equal(t, "release", ev.Properties["environment"])
+	assert.Equal(t, runtime.GOOS, ev.Properties["os"])
+	assert.Equal(t, runtime.GOARCH, ev.Properties["arch"])
+
+	assert.Equal(t, "amazon", ev.Properties["provider"])
+	assert.Equal(t, false, ev.Properties["dry_run"])
+	assert.Equal(t, "sync", ev.Properties["invocation"])
+	assert.Equal(t, "anthropic", ev.Properties["llm_provider"])
+	assert.Equal(t, true, ev.Properties["interactive"])
+	assert.Equal(t, true, ev.Properties["review_low"])
+	assert.Equal(t, true, ev.Properties["cache_enabled"])
+	assert.Equal(t, true, ev.Properties["has_rules"])
+	assert.Equal(t, true, ev.Properties["has_sync_tag"])
+	assert.Equal(t, true, ev.Properties["has_owner"])
+
+	// JSON numbers decode to float64.
+	assert.Equal(t, float64(4), ev.Properties["processed"])
+	assert.Equal(t, float64(3), ev.Properties["skipped"])
+	assert.Equal(t, float64(1), ev.Properties["pending"])
+	assert.Equal(t, float64(2), ev.Properties["refunds_processed"])
+	assert.Equal(t, float64(1), ev.Properties["refunds_skipped"])
+	assert.Equal(t, float64(0), ev.Properties["errors"])
+	assert.Equal(t, float64(7), ev.Properties["lookback_days"])
+	assert.Equal(t, float64(10), ev.Properties["max_orders"])
+	assert.Equal(t, false, ev.Properties["force"])
+	assert.Equal(t, true, ev.Properties["quit"])
+	assert.Equal(t, float64(5), ev.Properties["source_llm"])
+	assert.Equal(t, float64(6), ev.Properties["source_cache"])
+	assert.Equal(t, float64(2), ev.Properties["source_rules"])
+	assert.Equal(t, float64(1), ev.Properties["source_user"])
+	assert.Equal(t, float64(2), ev.Properties["source_low_confidence"])
 }
 
-func TestCaptureCommand_RecordsAndRespectsGuardrails(t *testing.T) {
-	t.Setenv("ITEMIZE_NO_TELEMETRY", "")
-	t.Setenv("DO_NOT_TRACK", "")
-
-	transport := &recordingTransport{}
-	require.NoError(t, sentry.Init(sentry.ClientOptions{
-		Dsn:        "https://public@example.com/1",
-		Transport:  transport,
-		BeforeSend: scrubEvent,
-	}))
-	t.Cleanup(func() {
-		_ = sentry.Init(sentry.ClientOptions{})
-	})
+func TestCaptureCommand_SendsToPostHogOnlyWithGuardrails(t *testing.T) {
+	sentryTransport, phServer, installID, flush := setupTelemetryTestBackends(t)
 
 	// Empty command is a safe no-op.
 	CaptureCommand("   ", CommandMeta{})
-	assert.Empty(t, transport.events)
+	flush()
+	assert.Empty(t, phServer.Events())
 
-	// Reserved tags cannot be overwritten.
+	// Reserved keys cannot be overwritten and sensitive values are dropped.
 	CaptureCommand("doctor", CommandMeta{
 		Tags: map[string]string{
 			"command":        "evil",
@@ -342,33 +560,110 @@ func TestCaptureCommand_RecordsAndRespectsGuardrails(t *testing.T) {
 			"telemetry_kind": "evil",
 			"json":           "true",
 			"empty":          "",
+			"secret_tag":     "sk-abc123def456ghi789jkl012",
 		},
 		Extras: map[string]any{
-			"ok":     4,
-			"warn":   1,
-			"failed": 0,
+			"ok":                      4,
+			"warn":                    1,
+			"failed":                  0,
+			"home_path":               "/Users/erick/cookies.json",
+			"$process_person_profile": true,
 		},
 	})
+	flush()
 
-	require.Len(t, transport.events, 1)
-	ev := transport.events[0]
-	assert.Equal(t, "command_run", ev.Message)
-	assert.Equal(t, "doctor", ev.Tags["command"])
-	assert.Equal(t, "command_run", ev.Tags["event_type"])
-	assert.Equal(t, "usage", ev.Tags["telemetry_kind"])
-	assert.Equal(t, "true", ev.Tags["json"])
-	assert.NotContains(t, ev.Tags, "empty")
-	assert.Equal(t, 4, ev.Extra["ok"])
-	assert.Equal(t, 1, ev.Extra["warn"])
-	assert.Equal(t, 0, ev.Extra["failed"])
+	assert.Empty(t, sentryTransport.Events(), "command_run must never be sent to Sentry")
+
+	events := phServer.Events()
+	require.Len(t, events, 1)
+	reqs := phServer.Requests()
+	require.Len(t, reqs, 1)
+	assert.Equal(t, http.MethodPost, reqs[0].Method)
+	assert.Equal(t, "https://us.i.posthog.com/capture/", reqs[0].URL.String())
+	assert.Equal(t, "application/json", reqs[0].Header.Get("Content-Type"))
+
+	ev := events[0]
+	assert.Equal(t, "command_run", ev.Event)
+	assert.Equal(t, installID, ev.DistinctID)
+	assert.Equal(t, "doctor", ev.Properties["command"])
+	assert.Equal(t, "true", ev.Properties["json"])
+	assert.Equal(t, float64(4), ev.Properties["ok"])
+	assert.Equal(t, float64(1), ev.Properties["warn"])
+	assert.Equal(t, float64(0), ev.Properties["failed"])
+	assert.Equal(t, false, ev.Properties["$process_person_profile"])
+	assert.NotContains(t, ev.Properties, "empty")
+	assert.NotContains(t, ev.Properties, "secret_tag")
+	assert.NotContains(t, ev.Properties, "home_path")
+	assert.NotContains(t, ev.Properties, "event_type")
+	assert.NotContains(t, ev.Properties, "telemetry_kind")
 
 	// Opt-out disables CaptureCommand.
 	t.Setenv("ITEMIZE_NO_TELEMETRY", "1")
 	CaptureCommand("serve", CommandMeta{})
-	assert.Len(t, transport.events, 1)
+	flush()
+	assert.Len(t, phServer.Events(), 1)
 }
 
-func TestClassifyErrorKind_AndCaptureError(t *testing.T) {
+func TestCaptureError_OnlySendsUnexpectedToSentryAndCountsAllInPostHog(t *testing.T) {
+	sentryTransport, phServer, installID, flush := setupTelemetryTestBackends(t)
+
+	// Nil error is a safe no-op.
+	CaptureError(nil, "walmart", "sync")
+	flush()
+	assert.Empty(t, sentryTransport.Events())
+	assert.Empty(t, phServer.Events())
+
+	// Expected user-side errors must NOT create Sentry Issues, but DO emit
+	// low-cardinality command_error counts (without error text) to PostHog.
+	CaptureError(fmt.Errorf("sync failed: %w", itemsync.ErrMonarchAuth), "walmart", "sync")
+	CaptureError(errors.New("amazon auth check failed: Amazon rejected the saved cookies"), "amazon", "sync")
+	CaptureError(errors.New("no LLM API key configured"), "walmart", "init")
+	CaptureError(context.Canceled, "walmart", "sync")
+	flush()
+
+	assert.Empty(t, sentryTransport.Events(), "expected auth/config/canceled errors must not be sent to Sentry")
+
+	// Unexpected errors MUST be sent to Sentry (with anonymous UUID User.ID)
+	// AND counted in PostHog.
+	CaptureError(errors.New("sqlite database is locked"), "walmart", "sync")
+	flush()
+
+	sentryEvents := sentryTransport.Events()
+	require.Len(t, sentryEvents, 1)
+	assert.Equal(t, "unexpected", sentryEvents[0].Tags["error_kind"])
+	assert.Equal(t, "error", sentryEvents[0].Tags["telemetry_kind"])
+	assert.Equal(t, "walmart", sentryEvents[0].Tags["provider"])
+	assert.Equal(t, "sync", sentryEvents[0].Tags["stage"])
+	assert.Equal(t, installID, sentryEvents[0].User.ID)
+
+	phEvents := phServer.Events()
+	require.Len(t, phEvents, 5)
+	gotKinds := make([]any, 0, len(phEvents))
+	for _, ev := range phEvents {
+		assert.Equal(t, "command_error", ev.Event)
+		assert.Equal(t, installID, ev.DistinctID)
+		assert.NotContains(t, ev.Properties, "message", "raw error messages must never be sent to PostHog")
+		assert.NotContains(t, ev.Properties, "error", "raw error messages must never be sent to PostHog")
+		gotKinds = append(gotKinds, ev.Properties["error_kind"])
+	}
+	assert.ElementsMatch(t, []any{"monarch_auth", "provider_auth", "config", "canceled", "unexpected"}, gotKinds)
+
+	// Non-retail provider errors (e.g. serve port 4560) must not misclassify as provider_auth.
+	CaptureError(errors.New("listen tcp :4560: bind: address already in use"), "serve", "serve")
+	flush()
+	require.Len(t, sentryTransport.Events(), 2)
+	assert.Equal(t, "unexpected", sentryTransport.Events()[1].Tags["error_kind"])
+
+	// Opt-out disables CaptureError and CaptureSyncWithMeta.
+	t.Setenv("ITEMIZE_NO_TELEMETRY", "1")
+	CaptureError(errors.New("boom"), "walmart", "sync")
+	CaptureSyncWithMeta("walmart", itemsync.Options{}, &itemsync.Result{ProcessedCount: 1}, SyncMeta{})
+	flush()
+	assert.Len(t, sentryTransport.Events(), 2)
+	assert.Len(t, phServer.Events(), 6)
+}
+
+func TestClassifyErrorKind(t *testing.T) {
 	assert.Equal(t, "", ClassifyErrorKind(nil))
 	assert.Equal(t, "canceled", ClassifyErrorKind(context.Canceled))
 	assert.Equal(t, "canceled", ClassifyErrorKind(fmt.Errorf("wrapped: %w", context.DeadlineExceeded)))
@@ -387,58 +682,158 @@ func TestClassifyErrorKind_AndCaptureError(t *testing.T) {
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New("monarch preflight failed: 0 eligible expense categories found")))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`unknown Monarch owner "Jane"`)))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`ambiguous Monarch owner "Alex"`)))
+}
 
+func TestReleaseAndEnvironmentName(t *testing.T) {
+	orig := version.Version
+	t.Cleanup(func() {
+		version.Version = orig
+	})
+
+	version.Version = "dev"
+	assert.Equal(t, "itemize@dev", releaseName())
+	assert.Equal(t, "dev", environmentName())
+
+	version.Version = ""
+	assert.Equal(t, "itemize@dev", releaseName())
+	assert.Equal(t, "dev", environmentName())
+
+	version.Version = "v1.5.0"
+	assert.Equal(t, "itemize@v1.5.0", releaseName())
+	assert.Equal(t, "release", environmentName())
+}
+
+func TestInstallID_PersistsAndRespectsDisabledInit(t *testing.T) {
+	orig := version.Version
+	t.Cleanup(func() { version.Version = orig })
+
+	idPath := filepath.Join(t.TempDir(), ".itemize", "telemetry_id")
+	t.Setenv(installIDEnvVar, idPath)
 	t.Setenv("ITEMIZE_NO_TELEMETRY", "")
 	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("ITEMIZE_TELEMETRY_DEV", "")
 
-	transport := &recordingTransport{}
-	require.NoError(t, sentry.Init(sentry.ClientOptions{
-		Dsn:        "https://public@example.com/1",
-		Transport:  transport,
-		BeforeSend: scrubEvent,
-	}))
+	// Disabled dev build Init() must not create the telemetry_id file.
+	version.Version = "dev"
+	flush := Init()
+	flush()
+	_, err := os.Stat(idPath)
+	assert.True(t, os.IsNotExist(err), "Init() on disabled build must not create telemetry_id")
+
+	// First load creates a valid UUIDv4 with 0600 permissions.
+	id1 := loadOrCreateInstallID()
+	_, parseErr := uuid.Parse(id1)
+	require.NoError(t, parseErr)
+
+	info, err := os.Stat(idPath)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+
+	// Second load returns the exact same ID.
+	id2 := loadOrCreateInstallID()
+	assert.Equal(t, id1, id2)
+
+	// Corrupt file content is safely regenerated with a fresh valid UUID.
+	require.NoError(t, os.WriteFile(idPath, []byte("not-a-uuid\n"), 0o600))
+	id3 := loadOrCreateInstallID()
+	_, parseErr = uuid.Parse(id3)
+	require.NoError(t, parseErr)
+	assert.NotEqual(t, id1, id3)
+}
+
+func TestInstallID_ConcurrentFirstCreationPublishesSingleWinner(t *testing.T) {
+	idPath := filepath.Join(t.TempDir(), ".itemize", "telemetry_id")
+	t.Setenv(installIDEnvVar, idPath)
+
+	const workers = 16
+	start := make(chan struct{})
+	results := make([]string, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			results[idx] = loadOrCreateInstallID()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	persistedRaw, err := os.ReadFile(idPath)
+	require.NoError(t, err)
+	persisted := parseAnonymousUUID(string(persistedRaw))
+	require.NotEmpty(t, persisted)
+
+	for i, got := range results {
+		assert.Equal(t, persisted, got, "worker %d must observe the single published install ID", i)
+	}
+}
+
+func TestInit_ReleaseLifecycleAndPlaceholders(t *testing.T) {
+	origVersion := version.Version
+	origDSN := dsn
+	origKey := posthogAPIKey
+	origHost := posthogHost
 	t.Cleanup(func() {
+		version.Version = origVersion
+		dsn = origDSN
+		posthogAPIKey = origKey
+		posthogHost = origHost
 		_ = sentry.Init(sentry.ClientOptions{})
 	})
 
-	// Nil error is a safe no-op.
-	CaptureError(nil, "walmart", "sync")
-	assert.Empty(t, transport.events)
+	idPath := filepath.Join(t.TempDir(), ".itemize", "telemetry_id")
+	t.Setenv(installIDEnvVar, idPath)
+	t.Setenv("ITEMIZE_NO_TELEMETRY", "")
+	t.Setenv("DO_NOT_TRACK", "")
+	t.Setenv("ITEMIZE_TELEMETRY_DEV", "")
+	version.Version = "0.28.0"
 
-	CaptureError(fmt.Errorf("sync failed: %w", itemsync.ErrMonarchAuth), "walmart", "sync")
-	require.Len(t, transport.events, 1)
-	ev := transport.events[0]
-	assert.Equal(t, "walmart", ev.Tags["provider"])
-	assert.Equal(t, "sync", ev.Tags["stage"])
-	assert.Equal(t, "monarch_auth", ev.Tags["error_kind"])
-	assert.Equal(t, "error", ev.Tags["telemetry_kind"])
+	// When both Sentry and PostHog are unconfigured placeholders, IsEnabled is false.
+	dsn = sentryPlaceholder
+	posthogAPIKey = posthogPlaceholder
+	assert.False(t, IsEnabled())
 
-	// Non-retail provider errors (e.g. serve port 4560) must not misclassify as provider_auth.
-	CaptureError(errors.New("listen tcp :4560: bind: address already in use"), "serve", "serve")
-	require.Len(t, transport.events, 2)
-	assert.Equal(t, "unexpected", transport.events[1].Tags["error_kind"])
+	// With PostHog configured only, Init initializes PostHog, creates telemetry_id, and flushes cleanly.
+	posthogAPIKey = "phc_test_key"
+	posthogHost = "https://us.i.posthog.com"
+	assert.True(t, IsEnabled())
+	flush := Init()
+	id, ph := currentTelemetryState()
+	assert.NotEmpty(t, id)
+	assert.NotNil(t, ph)
+	flush()
+	idAfter, phAfter := currentTelemetryState()
+	assert.Empty(t, idAfter)
+	assert.Nil(t, phAfter)
+}
 
-	// Opt-out disables CaptureError and CaptureSyncWithMeta.
-	t.Setenv("ITEMIZE_NO_TELEMETRY", "1")
-	CaptureError(errors.New("boom"), "walmart", "sync")
-	CaptureSyncWithMeta("walmart", itemsync.Options{}, &itemsync.Result{ProcessedCount: 1}, SyncMeta{})
-	assert.Len(t, transport.events, 2)
+func TestPostHogClient_FlushAndNilSafety(t *testing.T) {
+	var nilClient *posthogClient
+	nilClient.Capture("sync_complete", map[string]any{"provider": "walmart"})
+	nilClient.Flush(10 * time.Millisecond)
+
+	// Unconfigured client safely ignores events.
+	empty := newPostHogClient("", "", "id", nil)
+	empty.Capture("sync_complete", map[string]any{"provider": "walmart"})
+	empty.Flush(10 * time.Millisecond)
 }
 
 func TestScrubEvent_StripsServerName(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		ServerName: "Erick-MacBook-Pro.local",
-		Message:    "sync_complete",
-	}
+		Message:    "unexpected error",
+	})
 
 	result := scrubEvent(event, nil)
-
+	require.NotNil(t, result)
 	assert.Empty(t, result.ServerName, "hostname must be stripped so real user/machine names never leak")
-	assert.Equal(t, "sync_complete", result.Message)
+	assert.Equal(t, "unexpected error", result.Message)
 }
 
 func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
-	event := &sentry.Event{
+	event := ownedErrorEvent(&sentry.Event{
 		Message: "failed for erick@example.com at /Users/erick/.amazon-go/cookies-wife.json",
 		Tags: map[string]string{
 			"safe_tag":   "walmart",
@@ -470,9 +865,10 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 				Value: `save learned category for "Organic Dog Food 40lb" failed; sync tag "My Secret Tag" missing; rule "cat litter" invalid`,
 			},
 		},
-	}
+	})
 
 	result := scrubEvent(event, nil)
+	require.NotNil(t, result)
 
 	assert.NotContains(t, result.Message, "erick@example.com")
 	assert.NotContains(t, result.Message, "/Users/erick")
@@ -512,7 +908,7 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 
 func TestScrubEvent_RedactsHomeDepotOrderIDs(t *testing.T) {
 	for _, id := range []string{"WN00000001", "wn00000001", "WD00000000", "H0100-123456", "hd-instore-100-7-2026-02-03-1234"} {
-		event := &sentry.Event{Exception: []sentry.Exception{{Value: "failed to fetch order " + id + ": home depot order " + id + " not found"}}}
+		event := ownedErrorEvent(&sentry.Event{Exception: []sentry.Exception{{Value: "failed to fetch order " + id + ": home depot order " + id + " not found"}}})
 		got := scrubEvent(event, nil).Exception[0].Value
 		assert.NotContains(t, got, id)
 		assert.Contains(t, got, "not found")

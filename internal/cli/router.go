@@ -417,10 +417,6 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		}
 		return ExitCodeOK
 	case "auth":
-		flush := r.deps.InitTelemetry()
-		defer flush()
-		r.deps.CaptureCommand("auth", telemetry.CommandMeta{})
-
 		cfg := r.deps.LoadConfig()
 		rootLogger, cleanup := r.deps.NewLogger(cfg, HasVerboseFlag(rest))
 		defer cleanup()

@@ -294,6 +294,8 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `NO_COLOR` | Set to any non-empty value to disable ANSI colors in CLI output |
 | `ITEMIZE_NO_TELEMETRY` | Set to `1` (or any non-empty value) to disable anonymous telemetry |
 | `DO_NOT_TRACK` | Set to `1` to disable anonymous telemetry |
+| `ITEMIZE_TELEMETRY_DEV` | Set to `1` to opt local `dev` builds into telemetry (disabled by default on `dev` builds) |
+| `ITEMIZE_TELEMETRY_ID_FILE` | Override anonymous install ID file path (default `~/.itemize/telemetry_id`) |
 
 ---
 
@@ -328,23 +330,30 @@ itemize serve -port 8080
 
 ## Telemetry
 
-`itemize` sends anonymous usage and error telemetry via Sentry so regressions, command adoption, and broken retailer integrations surface quickly. Identity fields, machine hostnames (`server_name`), IP capture (`SendDefaultPII: false`), request bodies, breadcrumbs, emails, home paths, HTTP auth headers, order IDs, quoted user values, and token/cookie substrings in error strings are stripped or redacted before transmission.
+On tagged release builds, `itemize` splits telemetry cleanly into two channels:
 
-**Sent:**
-- Release version and build environment (`dev` vs `release`)
+- **PostHog (anonymous usage & DAU):** Tracks feature/provider adoption and daily active installs using a random UUIDv4 generated once and stored at `~/.itemize/telemetry_id` (`0600`). Events are processed anonymously (`$process_person_profile: false`) with raw client IPs discarded server-side while keeping coarse country-level GeoIP.
+- **Sentry (unexpected errors only):** Receives redacted exceptions strictly when `error_kind == "unexpected"` (expected user-side `monarch_auth`, `provider_auth`, `config`, and `canceled` failures are never sent to Sentry). Before transmission, `BeforeSend` drops any event not explicitly emitted by `itemize` (blocking direct library captures such as `monarch-go` GraphQL contexts) and strips hostnames (`server_name`), IP capture (`SendDefaultPII: false`), request bodies, breadcrumbs, `graphql` context, stacktrace home-directory prefixes, emails, HTTP auth headers, order IDs, quoted user values, and token/cookie substrings.
+
+Local `dev` builds disable telemetry by default (set `ITEMIZE_TELEMETRY_DEV=1` to opt in while testing).
+
+**Sent to PostHog (usage):**
+- Random anonymous install ID (`~/.itemize/telemetry_id`, never derived from user/machine/account info), release version, build environment, OS, architecture, and coarse GeoIP country (raw IPs discarded in PostHog project settings)
 - Commands run (`sync`, single-provider sync, `serve`, first `/api/*` route group per server process, online `doctor` with `-json` and `ok`/`warn`/`failed`/`skipped` counts, and `learn` with `-dry-run`/`-yes`/`-include-multi-item` and allowlisted provider filter)
 - Provider (`walmart`, `costco`, `amazon`, `target`, `homedepot`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `openai-decisions` / `chatgpt` / `openrouter` / `anthropic` / `gemini` / `claude-cli` / `ollama` / `lmstudio`)
 - Sync feature/config flags: `dry_run`, `force`, `interactive`, `review_low`, `quit`, `cache_enabled`, `has_rules`, `has_sync_tag`, `has_owner`, and numeric `lookback_days` / `max_orders`
 - Outcome and categorization-source counts: `processed`, `pending`, `skipped`, `refunds_processed`, `refunds_skipped`, `errors`, `source_llm`, `source_cache`, `source_rules`, `source_user`, `source_low_confidence`
-- Classified error kind (`monarch_auth`, `provider_auth`, `config`, `canceled`, `unexpected`) and scrubbed error message when a command fails
-- OS and Go runtime version (added by the Sentry Go SDK)
+- Low-cardinality `command_error` counts (`provider`, `stage`, `error_kind` only — never error message text)
+
+**Sent to Sentry (unexpected errors only):**
+- Random anonymous install ID (for `Users Impacted` counts only), release version, environment, OS/Go runtime version, provider, stage, and scrubbed unexpected exception/stacktrace
 
 **Never sent:**
 - `MONARCH_COOKIE`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or retailer tokens/cookies
 - Machine hostnames (`server_name`), email addresses, or Costco login credentials
-- Account names, owner names, tag names, rule patterns, item names, categories, or cookie file paths
-- Order IDs, transaction IDs, HTTP request payloads/IPs, or dollar amounts
-- Offline/local utility and credential commands (`doctor -offline`, `cache`, `owners`, `undo`, `amazon setup`, `target set-session`, `target refresh`, `-h`/`version`) never send telemetry
+- Account names, owner names, tag names, rule patterns, item names, categories, or local/cookie file paths
+- Order IDs, transaction IDs, GraphQL query variables, HTTP request payloads, or dollar amounts
+- Offline/local utility and credential commands (`auth`, `doctor -offline`, `cache`, `owners`, `undo`, `amazon setup`, `target set-session`, `target refresh`, `-h`/`version`) never send telemetry
 
 **Opt out:**
 

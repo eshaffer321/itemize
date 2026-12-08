@@ -5,9 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
+	gosync "sync"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
@@ -15,9 +16,31 @@ import (
 	"github.com/getsentry/sentry-go"
 )
 
-// dsn is the Sentry project DSN. It is intentionally public — Sentry DSNs are
-// client-side keys rate-limited at the project level.
-const dsn = "https://dd8d38ecea079b123faf44cbf4d9d3bf@o4509941888122880.ingest.us.sentry.io/4511661709197312"
+const (
+	sentryPlaceholder  = "SENTRY_DSN_PLACEHOLDER"
+	posthogPlaceholder = "POSTHOG_API_KEY_PLACEHOLDER"
+	telemetryModule    = "github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
+)
+
+// Public client-side ingestion keys (overrideable at build time via -ldflags).
+var (
+	// dsn is the Sentry project DSN for unexpected error reporting only.
+	dsn = "https://dd8d38ecea079b123faf44cbf4d9d3bf@o4509941888122880.ingest.us.sentry.io/4511661709197312"
+
+	// posthogAPIKey is the public PostHog project write key ("phc_...") for
+	// anonymous usage & DAU analytics.
+	posthogAPIKey = "phc_w3Vs3Vs4ShPF7Nhu5HVAjh7i3Dx8Pzqn99RpHvzpWjjN"
+
+	// posthogHost is the PostHog ingestion host (US: https://us.i.posthog.com,
+	// EU: https://eu.i.posthog.com).
+	posthogHost = "https://us.i.posthog.com"
+)
+
+var (
+	stateMu         gosync.RWMutex
+	activeInstallID string
+	activePostHog   *posthogClient
+)
 
 // tokenPattern matches whole values (extras, tags) that look like API keys.
 var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_\-]{20,}$`)
@@ -41,7 +64,20 @@ var (
 	householdListPattern = regexp.MustCompile(`(?i)(household members\s*)\((?:[^()]|\([^)]*\))*\)`)
 )
 
+func isSentryConfigured() bool {
+	v := strings.TrimSpace(dsn)
+	return v != "" && v != sentryPlaceholder
+}
+
+func isPostHogConfigured() bool {
+	v := strings.TrimSpace(posthogAPIKey)
+	h := strings.TrimSpace(posthogHost)
+	return v != "" && v != posthogPlaceholder && h != ""
+}
+
 // IsEnabled reports whether telemetry is active for this run.
+// Telemetry is disabled when opted out (ITEMIZE_NO_TELEMETRY or DO_NOT_TRACK=1)
+// and on local dev builds unless ITEMIZE_TELEMETRY_DEV=1 is explicitly set.
 func IsEnabled() bool {
 	if os.Getenv("ITEMIZE_NO_TELEMETRY") != "" {
 		return false
@@ -49,53 +85,97 @@ func IsEnabled() bool {
 	if os.Getenv("DO_NOT_TRACK") == "1" {
 		return false
 	}
-	return dsn != "SENTRY_DSN_PLACEHOLDER" && dsn != ""
+	if environmentName() == "dev" && os.Getenv("ITEMIZE_TELEMETRY_DEV") != "1" {
+		return false
+	}
+	return isSentryConfigured() || isPostHogConfigured()
+}
+
+func releaseVersion() string {
+	v := strings.TrimSpace(version.Version)
+	if v == "" || v == "dev" {
+		return "dev"
+	}
+	return v
 }
 
 // releaseName returns the Sentry release string from build-time version metadata.
 func releaseName() string {
-	v := strings.TrimSpace(version.Version)
-	if v == "" || v == "dev" {
-		return "itemize@dev"
-	}
-	return "itemize@" + v
+	return "itemize@" + releaseVersion()
 }
 
-// environmentName returns the Sentry environment ("dev" for local builds, "release" for tagged builds).
+// environmentName returns the telemetry environment ("dev" for local builds, "release" for tagged builds).
 func environmentName() string {
-	v := strings.TrimSpace(version.Version)
-	if v == "" || v == "dev" {
+	if releaseVersion() == "dev" {
 		return "dev"
 	}
 	return "release"
 }
 
-// Init initialises Sentry and returns a flush function that must be deferred by
-// the caller. If telemetry is disabled it returns a no-op and prints nothing.
+// Init initialises error telemetry (Sentry) and anonymous usage telemetry
+// (PostHog), returning a flush function that must be deferred by the caller.
+// If telemetry is disabled it returns a no-op and prints nothing.
 func Init() func() {
 	if !IsEnabled() {
 		return func() {}
 	}
 
-	err := sentry.Init(sentry.ClientOptions{
-		Dsn:              dsn,
-		Release:          releaseName(),
-		Environment:      environmentName(),
-		BeforeSend:       scrubEvent,
-		TracesSampleRate: 0,
-		// Explicitly opt out of attaching PII like IP addresses.
-		SendDefaultPII: false,
-	})
-	if err != nil {
-		// Non-fatal: telemetry failure must never break the CLI.
+	installID := loadOrCreateInstallID()
+	var (
+		sentryOK bool
+		phClient *posthogClient
+	)
+
+	if isSentryConfigured() {
+		err := sentry.Init(sentry.ClientOptions{
+			Dsn:              dsn,
+			Release:          releaseName(),
+			Environment:      environmentName(),
+			BeforeSend:       scrubEvent,
+			TracesSampleRate: 0,
+			// Explicitly opt out of attaching PII like IP addresses.
+			SendDefaultPII: false,
+		})
+		if err == nil {
+			sentryOK = true
+		}
+	}
+
+	if isPostHogConfigured() {
+		phClient = newPostHogClient(posthogAPIKey, posthogHost, installID, nil)
+	}
+
+	if !sentryOK && phClient == nil {
 		return func() {}
 	}
+
+	stateMu.Lock()
+	activeInstallID = installID
+	activePostHog = phClient
+	stateMu.Unlock()
 
 	_, _ = fmt.Fprintln(os.Stderr, "Telemetry enabled. Set ITEMIZE_NO_TELEMETRY=1 to opt out. See https://github.com/eshaffer321/itemize#telemetry")
 
 	return func() {
-		sentry.Flush(2 * time.Second)
+		if phClient != nil {
+			phClient.Flush(2 * time.Second)
+		}
+		if sentryOK {
+			sentry.Flush(2 * time.Second)
+		}
+		stateMu.Lock()
+		if activePostHog == phClient {
+			activePostHog = nil
+		}
+		activeInstallID = ""
+		stateMu.Unlock()
 	}
+}
+
+func currentTelemetryState() (installID string, ph *posthogClient) {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return activeInstallID, activePostHog
 }
 
 // SyncMeta carries safe, low-cardinality feature and backend signals for sync_complete events.
@@ -116,81 +196,88 @@ type CommandMeta struct {
 	Extras map[string]any
 }
 
-// CaptureSync records a successful (or dry-run) sync as a Sentry message event
-// so the dashboard shows usage broken down by provider and flag combination.
+// CaptureSync records a successful (or dry-run) sync to usage analytics (PostHog).
 func CaptureSync(provider string, opts sync.Options, result *sync.Result) {
 	CaptureSyncWithMeta(provider, opts, result, SyncMeta{})
 }
 
-// CaptureSyncWithMeta records a sync_complete usage event enriched with SyncMeta.
+// CaptureSyncWithMeta records a sync_complete usage event enriched with SyncMeta
+// to PostHog (never to Sentry).
 func CaptureSyncWithMeta(provider string, opts sync.Options, result *sync.Result, meta SyncMeta) {
 	if !IsEnabled() || result == nil {
 		return
 	}
-	sentry.WithScope(func(scope *sentry.Scope) {
-		scope.SetTag("provider", provider)
-		scope.SetTag("dry_run", strconv.FormatBool(opts.DryRun))
-		scope.SetTag("event_type", "sync_complete")
-		scope.SetTag("telemetry_kind", "usage")
-		if meta.Invocation != "" {
-			scope.SetTag("invocation", meta.Invocation)
-		}
-		if meta.LLMProvider != "" {
-			scope.SetTag("llm_provider", meta.LLMProvider)
-		}
-		scope.SetTag("interactive", strconv.FormatBool(meta.Interactive))
-		scope.SetTag("review_low", strconv.FormatBool(meta.ReviewLow))
-		scope.SetTag("cache_enabled", strconv.FormatBool(meta.CacheEnabled))
-		scope.SetTag("has_rules", strconv.FormatBool(meta.HasRules))
-		scope.SetTag("has_sync_tag", strconv.FormatBool(meta.HasSyncTag))
-		scope.SetTag("has_owner", strconv.FormatBool(meta.HasOwner))
+	_, ph := currentTelemetryState()
+	if ph == nil {
+		return
+	}
 
-		scope.SetExtra("processed", result.ProcessedCount)
-		scope.SetExtra("skipped", result.SkippedCount)
-		scope.SetExtra("errors", result.ErrorCount)
-		scope.SetExtra("lookback_days", opts.LookbackDays)
-		scope.SetExtra("max_orders", opts.MaxOrders)
-		scope.SetExtra("force", opts.Force)
-		scope.SetExtra("pending", result.PendingCount)
-		scope.SetExtra("refunds_processed", result.RefundProcessedCount)
-		scope.SetExtra("refunds_skipped", result.RefundSkippedCount)
-		scope.SetExtra("quit", result.Quit)
-		scope.SetExtra("source_llm", result.Sources.LLM)
-		scope.SetExtra("source_cache", result.Sources.Cache)
-		scope.SetExtra("source_rules", result.Sources.Rules)
-		scope.SetExtra("source_user", result.Sources.User)
-		scope.SetExtra("source_low_confidence", result.Sources.LowConfidence)
-		sentry.CaptureMessage("sync_complete")
-	})
+	props := map[string]any{
+		"provider":              provider,
+		"dry_run":               opts.DryRun,
+		"interactive":           meta.Interactive,
+		"review_low":            meta.ReviewLow,
+		"cache_enabled":         meta.CacheEnabled,
+		"has_rules":             meta.HasRules,
+		"has_sync_tag":          meta.HasSyncTag,
+		"has_owner":             meta.HasOwner,
+		"processed":             result.ProcessedCount,
+		"skipped":               result.SkippedCount,
+		"errors":                result.ErrorCount,
+		"lookback_days":         opts.LookbackDays,
+		"max_orders":            opts.MaxOrders,
+		"force":                 opts.Force,
+		"pending":               result.PendingCount,
+		"refunds_processed":     result.RefundProcessedCount,
+		"refunds_skipped":       result.RefundSkippedCount,
+		"quit":                  result.Quit,
+		"source_llm":            result.Sources.LLM,
+		"source_cache":          result.Sources.Cache,
+		"source_rules":          result.Sources.Rules,
+		"source_user":           result.Sources.User,
+		"source_low_confidence": result.Sources.LowConfidence,
+	}
+	if meta.Invocation != "" {
+		props["invocation"] = meta.Invocation
+	}
+	if meta.LLMProvider != "" {
+		props["llm_provider"] = meta.LLMProvider
+	}
+
+	ph.Capture("sync_complete", props)
 }
 
-// CaptureCommand records an anonymous command_run usage event.
+// CaptureCommand records an anonymous command_run usage event to PostHog
+// (never to Sentry).
 func CaptureCommand(command string, meta CommandMeta) {
 	command = strings.TrimSpace(command)
 	if !IsEnabled() || command == "" {
 		return
 	}
-	sentry.WithScope(func(scope *sentry.Scope) {
-		for k, v := range meta.Tags {
-			if k == "" || v == "" {
-				continue
-			}
-			if k == "command" || k == "event_type" || k == "telemetry_kind" {
-				continue
-			}
-			scope.SetTag(k, v)
+	_, ph := currentTelemetryState()
+	if ph == nil {
+		return
+	}
+
+	props := make(map[string]any, len(meta.Tags)+len(meta.Extras)+1)
+	for k, v := range meta.Tags {
+		if k == "" || v == "" {
+			continue
 		}
-		scope.SetTag("command", command)
-		scope.SetTag("event_type", "command_run")
-		scope.SetTag("telemetry_kind", "usage")
-		for k, v := range meta.Extras {
-			if k == "" {
-				continue
-			}
-			scope.SetExtra(k, v)
+		if k == "command" || k == "event_type" || k == "telemetry_kind" {
+			continue
 		}
-		sentry.CaptureMessage("command_run")
-	})
+		props[k] = v
+	}
+	for k, v := range meta.Extras {
+		if k == "" || k == "command" || k == "event_type" || k == "telemetry_kind" {
+			continue
+		}
+		props[k] = v
+	}
+	props["command"] = command
+
+	ph.Capture("command_run", props)
 }
 
 // ClassifyErrorKind categorizes an error into a low-cardinality error_kind tag.
@@ -249,15 +336,37 @@ func isRetailProvider(provider string) bool {
 	}
 }
 
-// CaptureError records a fatal error with the provider and stage it occurred in.
+// CaptureError records a low-cardinality command_error event in PostHog (no
+// error text) and reports unexpected errors only to Sentry.
 func CaptureError(err error, provider, stage string) {
 	if !IsEnabled() || err == nil {
 		return
 	}
+
+	kind := ClassifyErrorKindForProvider(err, provider)
+	installID, ph := currentTelemetryState()
+
+	if ph != nil {
+		ph.Capture("command_error", map[string]any{
+			"provider":   provider,
+			"stage":      stage,
+			"error_kind": kind,
+		})
+	}
+
+	// Only unexpected errors belong in Sentry Issues; expected user-side auth,
+	// config, and cancellation failures are tracked as counts in PostHog.
+	if kind != "unexpected" {
+		return
+	}
+
 	sentry.WithScope(func(scope *sentry.Scope) {
+		if installID != "" {
+			scope.SetUser(sentry.User{ID: installID})
+		}
 		scope.SetTag("provider", provider)
 		scope.SetTag("stage", stage)
-		scope.SetTag("error_kind", ClassifyErrorKindForProvider(err, provider))
+		scope.SetTag("error_kind", kind)
 		scope.SetTag("telemetry_kind", "error")
 		sentry.CaptureException(err)
 	})
@@ -267,10 +376,23 @@ func CaptureError(err error, provider, stage string) {
 // before an event leaves the process. Multiple independent passes are applied
 // so that a gap in one layer is caught by another.
 func scrubEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
-	// Layer 1: strip identity, hostname, and request context entirely.
-	event.User = sentry.User{}
+	if event == nil {
+		return nil
+	}
+
+	// Gate: drop any event not explicitly emitted through telemetry.CaptureError
+	// (e.g. third-party libraries like monarch-go calling sentry.CaptureException
+	// directly on the global hub with raw GraphQL variables).
+	if event.Tags["telemetry_kind"] != "error" {
+		return nil
+	}
+
+	// Layer 1: strip identity (keeping only a valid anonymous UUID if present),
+	// hostname, request context, and sensitive GraphQL context.
+	event.User = sentry.User{ID: parseAnonymousUUID(event.User.ID)}
 	event.Request = nil
 	event.ServerName = ""
+	delete(event.Contexts, "graphql")
 
 	// Layer 2: scrub Extras — drop any string value containing tokens, cookies, headers, emails, or paths.
 	for k, v := range event.Extra {
@@ -286,13 +408,15 @@ func scrubEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 		}
 	}
 
-	// Layer 4: scrub message and exception values for credentials, headers,
-	// emails, local paths, order IDs, and quoted user values.
+	// Layer 4: scrub message, exception values, and stacktrace frame paths.
 	if event.Message != "" {
 		event.Message = scrubText(event.Message)
 	}
 	for i := range event.Exception {
 		event.Exception[i].Value = scrubText(event.Exception[i].Value)
+		if event.Exception[i].Stacktrace != nil {
+			scrubStacktrace(event.Exception[i].Stacktrace)
+		}
 	}
 
 	// Layer 5: wipe breadcrumb data — breadcrumbs can carry arbitrary key/value
@@ -302,6 +426,45 @@ func scrubEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 	}
 
 	return event
+}
+
+func scrubStacktrace(st *sentry.Stacktrace) {
+	for i := range st.Frames {
+		frame := &st.Frames[i]
+		frame.Filename = scrubFramePath(frame.Filename)
+		frame.AbsPath = scrubFramePath(frame.AbsPath)
+		if frame.Module == telemetryModule || strings.HasSuffix(frame.Filename, "internal/infrastructure/telemetry/telemetry.go") {
+			frame.InApp = false
+		}
+	}
+}
+
+// scrubFramePath strips local workstation/absolute path prefixes from stack
+// frames while preserving repo-relative Go paths (cmd/, internal/, pkg/) and
+// already-relative paths so Sentry groups issues consistently across worktrees
+// and never stores OS usernames or local directory structure.
+func scrubFramePath(p string) string {
+	if p == "" {
+		return p
+	}
+	normalized := filepath.ToSlash(p)
+	for _, anchor := range []string{"/cmd/", "/internal/", "/pkg/"} {
+		if idx := strings.Index(normalized, anchor); idx >= 0 {
+			return normalized[idx+1:]
+		}
+	}
+	if homePathPattern.MatchString(normalized) || strings.HasPrefix(normalized, "/") || filepath.IsAbs(p) || isWindowsAbsPath(normalized) {
+		return "[path]/" + filepath.Base(normalized)
+	}
+	return p
+}
+
+func isWindowsAbsPath(slashPath string) bool {
+	if len(slashPath) < 3 || slashPath[1] != ':' || slashPath[2] != '/' {
+		return false
+	}
+	c := slashPath[0]
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
 }
 
 func hasSensitiveValue(s string) bool {

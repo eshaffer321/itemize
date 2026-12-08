@@ -12,6 +12,42 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-08: Telemetry leaked `monarch-go` GraphQL contexts & stacktrace paths, fired on `itemize auth` and `dev` builds, and polluted Sentry Issues with usage events
+
+**Description:**
+Auditing live Sentry data alongside `internal/infrastructure/telemetry` uncovered several privacy and signal-quality bugs:
+1. `monarch-go/v2` calls `sentry.CaptureException(err)` directly on the global hub on failed GraphQL requests, attaching `scope.SetContext("graphql", {"query": ..., "variables": ...})`. Because `scrubEvent` never checked event ownership or `event.Contexts`, every failed Monarch call double-reported to Sentry and risked leaking GraphQL mutation variables (transaction IDs, split amounts, notes).
+2. `scrubEvent` scrubbed home paths from messages, tags, and extras, but left local workstation/worktree paths intact in `Exception[i].Stacktrace.Frames[j].Filename` / `AbsPath` on non-`-trimpath` builds — leaking OS usernames and splitting identical errors across different worktrees into duplicate Sentry issues.
+3. `CaptureError` called `sentry.CaptureException` inside `internal/infrastructure/telemetry` with `InApp: true` frames, setting Sentry's culprit to `telemetry in func1` on most issues, and filed expected user errors (`monarch_auth`, `provider_auth`, `config`, `canceled`) as Sentry Issues.
+4. `itemize auth` initialized telemetry and emitted `command_run` before help/flag parsing, contradicting docs that credential and `-h` commands never emit telemetry.
+5. `IsEnabled()` fired on local `dev` builds by default and stuffed numeric usage metrics into unindexed Sentry `Extra` blobs via `CaptureMessage`, making ~85% of Sentry Issues noise while remaining unaggregable.
+
+**Test Case:**
+- `TestScrubEvent_DropsUnownedMonarchGoEventsWithGraphQLContext` (`internal/infrastructure/telemetry/telemetry_test.go`)
+- `TestScrubEvent_StripsGraphQLContextAndStacktraceHomePaths` (`internal/infrastructure/telemetry/telemetry_test.go`)
+- `TestIsEnabled_DisabledOnDevBuildsByDefault` (`internal/infrastructure/telemetry/telemetry_test.go`)
+- `TestCaptureError_OnlySendsUnexpectedToSentryAndCountsAllInPostHog` (`internal/infrastructure/telemetry/telemetry_test.go`)
+- `TestCaptureSyncWithMeta_SendsToPostHogOnly` (`internal/infrastructure/telemetry/telemetry_test.go`)
+- `TestCaptureCommand_SendsToPostHogOnlyWithGuardrails` (`internal/infrastructure/telemetry/telemetry_test.go`)
+- `TestInstallID_PersistsAndRespectsDisabledInit` (`internal/infrastructure/telemetry/telemetry_test.go`)
+- `TestRouter_JSONOutputAndExitCodes/auth_command_routes_through_RunAuth,_maps_usage_errors,_and_never_initializes_telemetry` (`internal/cli/router_test.go`)
+
+**Root Cause:**
+- `scrubEvent` did not gate on `telemetry_kind == "error"`, did not strip `event.Contexts["graphql"]`, and did not normalize stacktrace frame paths or mark telemetry wrapper frames `InApp = false`.
+- `CaptureSync` / `CaptureCommand` emitted Sentry `CaptureMessage` events instead of routing usage to a product analytics backend, and `IsEnabled()` did not gate out `dev` builds.
+- `Router.Run` initialized telemetry unconditionally in `case "auth":`.
+
+**Fix Applied:**
+- Split telemetry into **Sentry for unexpected errors only** (`error_kind == "unexpected"`) and a zero-dependency **PostHog Capture API client** (`internal/infrastructure/telemetry/posthog.go`) with a persistent random anonymous install ID (`~/.itemize/telemetry_id`, `internal/infrastructure/telemetry/install_id.go`) and `$process_person_profile: false` for accurate DAU/WAU and natively aggregable usage properties (`sync_complete`, `command_run`, and low-cardinality `command_error` counts without raw error text).
+- Hardened `scrubEvent` (`internal/infrastructure/telemetry/telemetry.go`) to drop any event missing `telemetry_kind == "error"`, strip `event.Contexts["graphql"]`, normalize stacktrace frame `Filename`/`AbsPath` prefixes, mark telemetry wrapper frames `InApp = false`, and only preserve valid anonymous UUIDs in `event.User.ID`.
+- Disabled telemetry by default on `dev` builds (`ITEMIZE_TELEMETRY_DEV=1` to opt in) and removed telemetry initialization from `case "auth":` in `internal/cli/router.go`.
+- Updated `README.md`, `SECURITY.md`, and `docs/configuration.md` to document the Sentry + PostHog split accurately.
+
+**Verification:**
+- All new regression tests failed prior to the fix and pass after it; `go test ./... -race` and `go build ./cmd/itemize/` pass.
+
+---
+
 ### 2026-12-08: Amazon subset discovery stole unrelated orders' charges, ignored `nonBankAmount`/asymmetric dates, leaked pending `usedTxnIDs`, and ignored single-charge dates
 
 **Description:**

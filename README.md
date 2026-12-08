@@ -205,7 +205,7 @@ Create an optional `./config.yaml` in your working directory to add deterministi
 
 ## Telemetry
 
-`itemize` collects anonymous usage and error data via Sentry (release version, build environment, commands run, provider, LLM backend, boolean feature flags, outcome/categorization-source counts, classified redacted errors, and OS/Go version) to understand feature usage and surface regressions. Credentials, machine hostnames, email addresses, account/owner/tag/rule/item names, file paths, order/transaction IDs, and dollar amounts are never sent, and offline/local utility and credential setup commands emit nothing. See [full telemetry details](docs/configuration.md#telemetry).
+On tagged release builds, `itemize` collects anonymous usage analytics via PostHog (random install ID in `~/.itemize/telemetry_id` for DAU/WAU, release version, commands run, provider, LLM backend, boolean feature flags, outcome/categorization-source counts, low-cardinality error kinds, OS/arch, and coarse country-level GeoIP with raw IPs discarded) and unexpected crash/error reports via Sentry (redacted unexpected errors only — expected auth/config/cancellation failures are never sent to Sentry). Credentials, machine hostnames, email addresses, account/owner/tag/rule/item names, local file paths, order/transaction IDs, GraphQL payloads, and dollar amounts are never sent, local `dev` builds are disabled by default (`ITEMIZE_TELEMETRY_DEV=1` to opt in), and offline/local utility and credential commands emit nothing. See [full telemetry details](docs/configuration.md#telemetry).
 
 Opt out at any time:
 
