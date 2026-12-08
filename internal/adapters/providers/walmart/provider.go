@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -82,21 +83,39 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		return nil, fmt.Errorf("failed to fetch walmart orders: %w", err)
 	}
 
-	orderSummaries, duplicates := dedupeOrderSummariesByID(resp.Data.OrderHistoryV2.OrderGroups)
-	for _, orderID := range duplicates {
-		p.logger.Warn("duplicate order summary returned by Walmart; using first occurrence",
-			slog.String("order_id", orderID))
+	collapsed := collapseOrderSummaries(resp.Data.OrderHistoryV2.OrderGroups)
+	if collapsed.emptyOrderIDCount > 0 {
+		p.logger.Warn("skipping Walmart order summaries with empty order ID",
+			slog.Int("count", collapsed.emptyOrderIDCount))
 	}
-	completedSummaries := make([]walmartclient.OrderSummary, 0, len(orderSummaries))
-	for _, summary := range orderSummaries {
-		if summary.IsActive {
+	completedSummaries := make([]walmartclient.OrderSummary, 0, len(collapsed.orders))
+	for _, entry := range collapsed.orders {
+		if entry.distinctGroupCount > 1 {
+			p.logger.Debug("collapsed multi-group Walmart order summary",
+				slog.String("order_id", entry.summary.OrderID),
+				slog.Int("group_count", entry.distinctGroupCount),
+				slog.Bool("is_active", entry.summary.IsActive))
+		}
+		for _, dupGroupID := range entry.duplicateGroupIDs {
+			attrs := []any{slog.String("order_id", entry.summary.OrderID)}
+			if dupGroupID != "" {
+				attrs = append(attrs, slog.String("group_id", dupGroupID))
+			}
+			p.logger.Warn("duplicate order summary returned by Walmart; collapsing duplicate", attrs...)
+		}
+		if entry.inStoreConflict {
+			p.logger.Warn("conflicting fulfillment types for Walmart order summary; using first occurrence",
+				slog.String("order_id", entry.summary.OrderID),
+				slog.String("fulfillment_type", entry.summary.FulfillmentType))
+		}
+		if entry.summary.IsActive {
 			p.logger.Debug("skipping active Walmart order before detail fetch",
-				slog.String("order_id", summary.OrderID))
+				slog.String("order_id", entry.summary.OrderID))
 			continue
 		}
-		completedSummaries = append(completedSummaries, summary)
+		completedSummaries = append(completedSummaries, entry.summary)
 	}
-	orderSummaries = completedSummaries
+	orderSummaries := completedSummaries
 	if opts.MaxOrders > 0 && len(orderSummaries) > opts.MaxOrders {
 		orderSummaries = orderSummaries[:opts.MaxOrders]
 	}
@@ -136,25 +155,92 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	return providerOrders, nil
 }
 
-func dedupeOrderSummariesByID(orderSummaries []walmartclient.OrderSummary) ([]walmartclient.OrderSummary, []string) {
+type collapsedOrderSummary struct {
+	summary            walmartclient.OrderSummary
+	distinctGroupCount int
+	duplicateGroupIDs  []string
+	inStoreConflict    bool
+}
+
+type collapseOrderResult struct {
+	orders            []collapsedOrderSummary
+	emptyOrderIDCount int
+}
+
+// collapseOrderSummaries collapses Walmart purchase-history orderGroups entries
+// by OrderID while preserving first-seen order. Distinct non-empty GroupIDs
+// under the same OrderID represent normal split-fulfillment groups (e.g. store
+// delivery plus shipping); repeated or blank GroupIDs are recorded as genuine
+// duplicates. An order is marked IsActive if any of its groups is active.
+func collapseOrderSummaries(orderSummaries []walmartclient.OrderSummary) collapseOrderResult {
 	if len(orderSummaries) == 0 {
-		return nil, nil
+		return collapseOrderResult{}
 	}
 
-	deduped := make([]walmartclient.OrderSummary, 0, len(orderSummaries))
-	seen := make(map[string]bool, len(orderSummaries))
-	var duplicates []string
+	orders := make([]collapsedOrderSummary, 0, len(orderSummaries))
+	seenGroups := make([]map[string]bool, 0, len(orderSummaries))
+	indexByOrderID := make(map[string]int, len(orderSummaries))
+	emptyOrderIDCount := 0
 
-	for _, summary := range orderSummaries {
-		if seen[summary.OrderID] {
-			duplicates = append(duplicates, summary.OrderID)
+	for _, raw := range orderSummaries {
+		orderID := strings.TrimSpace(raw.OrderID)
+		if orderID == "" {
+			emptyOrderIDCount++
 			continue
 		}
-		seen[summary.OrderID] = true
-		deduped = append(deduped, summary)
+
+		groupID := strings.TrimSpace(raw.GroupID)
+		if idx, exists := indexByOrderID[orderID]; exists {
+			entry := &orders[idx]
+			groups := seenGroups[idx]
+
+			entry.summary.IsActive = entry.summary.IsActive || raw.IsActive
+			if (entry.summary.FulfillmentType == "IN_STORE") != (raw.FulfillmentType == "IN_STORE") {
+				entry.inStoreConflict = true
+			}
+
+			switch {
+			case groupID == "":
+				entry.duplicateGroupIDs = append(entry.duplicateGroupIDs, "")
+			case entry.summary.GroupID == "":
+				// First occurrence had no group ID; backfill this one and warn
+				// because we cannot confirm the earlier blank entry was distinct.
+				entry.summary.GroupID = groupID
+				groups[groupID] = true
+				entry.distinctGroupCount++
+				entry.duplicateGroupIDs = append(entry.duplicateGroupIDs, groupID)
+			case groups[groupID]:
+				entry.duplicateGroupIDs = append(entry.duplicateGroupIDs, groupID)
+			default:
+				groups[groupID] = true
+				entry.distinctGroupCount++
+			}
+			continue
+		}
+
+		summary := raw
+		summary.OrderID = orderID
+		summary.GroupID = groupID
+
+		groups := make(map[string]bool, 2)
+		distinctCount := 0
+		if groupID != "" {
+			groups[groupID] = true
+			distinctCount = 1
+		}
+
+		indexByOrderID[orderID] = len(orders)
+		orders = append(orders, collapsedOrderSummary{
+			summary:            summary,
+			distinctGroupCount: distinctCount,
+		})
+		seenGroups = append(seenGroups, groups)
 	}
 
-	return deduped, duplicates
+	return collapseOrderResult{
+		orders:            orders,
+		emptyOrderIDCount: emptyOrderIDCount,
+	}
 }
 
 // GetOrderDetails fetches full details for a specific order
