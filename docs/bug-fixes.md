@@ -36,7 +36,7 @@ Investigating two 6-day-old multi-shipment Amazon orders (`112-4358006-2805839` 
 - `TestWalmartHandler_ProcessOrder_MultiDelivery_AggregateFallbackPendingDoesNotLeakUsedTxnIDs` (`internal/application/sync/handlers/walmart_test.go`)
 - `TestUnmatchedHelpers_RetryCommandAndSkipClassification` (`internal/application/sync/unmatched_test.go`)
 - `TestBuildOrderReportFromHandlerResult_AllPaths` (`internal/application/sync/report_test.go`)
-- `TestUnmatchedOrders_SQLite` / `TestUnmatchedOrders_Mock` (`internal/infrastructure/storage/unmatched_test.go`)
+- `TestUnmatchedOrders_SQLite` / `TestUnmatchedOrders_MockRepository` (`internal/infrastructure/storage/unmatched_test.go`)
 
 **Root Cause:**
 - `FindSubsetByTotalIncluding` used `containsAnyAmount` (necessary for overcharge/exchange cases where an extra replacement charge is listed under the original order), which was too loose for undercharge discovery where every reported charge belongs to the order.
