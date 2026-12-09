@@ -8,7 +8,7 @@ paths:
 exclude:
   - "**/testdata/**"
   - "examples/**"
-mode: warning
+mode: error
 ---
 
 Evaluate whether all production behavior changes, bug fixes, schema migrations, and shipped runtime config changes in this PR are backed by non-tautological behavioral tests in `*_test.go`.
