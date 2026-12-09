@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -206,12 +207,17 @@ func TestUnmatchedHelpers_RetryCommandAndSkipClassification(t *testing.T) {
 	assert.Equal(t, "itemize target -account default -days 10", FormatRetryCommand("target", "default", 10))
 	assert.Equal(t, "itemize costco -days 10", FormatRetryCommand("costco", "ignored", 10))
 
+	assert.True(t, IsUnmatchedSkipReason(handlers.SkipReasonNotCharged))
 	assert.True(t, IsUnmatchedSkipReason("payment pending"))
 	assert.True(t, IsUnmatchedSkipReason(handlers.SkipReasonAwaitingPosting))
+	assert.True(t, IsUnmatchedSkipReason("waiting for pending charges to post"))
+	assert.True(t, IsUnmatchedSkipReason(handlers.FormatPartialChargesSkipReason(1, 2)))
 	assert.True(t, IsUnmatchedSkipReason("no matching transaction found"))
 	assert.True(t, IsUnmatchedSkipReason("no matching transaction found for ledger amount"))
 	assert.True(t, IsUnmatchedSkipReason("could not find all transactions: expected 2, found 0"))
+	assert.True(t, IsUnmatchedSkipReason("only $10.00 of $20.00 billed; $10.00 remaining"))
 	assert.True(t, IsUnmatchedSkipReason("bank charges ($10.00) are less than expected ($20.00) - missing $10.00, likely a charge hasn't posted yet"))
+	assert.False(t, IsUnmatchedSkipReason("billed $30.00 exceeds expected $20.00 by $10.00"))
 	assert.False(t, IsUnmatchedSkipReason("bank charges ($30.00) exceed expected ($20.00) by $10.00 - possible duplicate or extra charge"))
 
 	assert.Equal(t, 0, OrderAgeDays(time.Time{}, time.Now()))
@@ -226,4 +232,86 @@ func TestUnmatchedHelpers_RetryCommandAndSkipClassification(t *testing.T) {
 	assert.Contains(t, summary, "…")
 	assert.Contains(t, summary, "(+1 more)")
 	assert.Empty(t, SummarizeOrderItems(nil))
+}
+
+type capturingLogHandler struct {
+	records []slog.Record
+}
+
+func (h *capturingLogHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
+func (h *capturingLogHandler) Handle(_ context.Context, r slog.Record) error {
+	h.records = append(h.records, r.Clone())
+	return nil
+}
+func (h *capturingLogHandler) WithAttrs(_ []slog.Attr) slog.Handler { return h }
+func (h *capturingLogHandler) WithGroup(_ string) slog.Handler      { return h }
+
+func (h *capturingLogHandler) countAt(level slog.Level) int {
+	n := 0
+	for _, r := range h.records {
+		if r.Level == level {
+			n++
+		}
+	}
+	return n
+}
+
+func (h *capturingLogHandler) countAtOrAbove(level slog.Level) int {
+	n := 0
+	for _, r := range h.records {
+		if r.Level >= level {
+			n++
+		}
+	}
+	return n
+}
+
+func TestUnmatchedSync_NoWarnLogsForExpectedUnmatchedOrders(t *testing.T) {
+	store := storage.NewMockRepository()
+	hm := &stubHandlerMonarch{}
+	orch := newReviewTestOrchestrator(store, &stubLLMChat{}, hm, nil)
+
+	logs := &capturingLogHandler{}
+	logger := slog.New(logs)
+	orch.logger = logger
+	orch.simpleHandler = handlers.NewSimpleHandler(orch.matcher, orch.splitter, hm, logger)
+
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+	order := &mockSimpleOrder{
+		id:           "ORD-NO-WARN",
+		date:         orderDate,
+		total:        55.00,
+		subtotal:     55.00,
+		providerName: "Costco",
+	}
+
+	// Fresh (2d old) unmatched order must not emit WARN logs, while keeping INFO diagnostics.
+	orch.now = func() time.Time { return orderDate.AddDate(0, 0, 2) }
+	_, _, rep, err := orch.processOrderWithReport(context.Background(), order, nil, map[string]bool{}, reviewTestCatList, reviewTestMonarchCats, Options{Account: "default"})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomePending, rep.Outcome)
+	assert.Equal(t, 0, logs.countAtOrAbove(slog.LevelWarn), "fresh unmatched order should not emit WARN logs")
+	assert.GreaterOrEqual(t, logs.countAt(slog.LevelInfo), 1, "fresh unmatched order should still emit INFO diagnostics")
+
+	// Stale (8d old) unmatched order must not emit WARN logs either (CLI renders inline + stale summary).
+	logs.records = nil
+	orch.now = func() time.Time { return orderDate.AddDate(0, 0, 8) }
+	_, _, rep, err = orch.processOrderWithReport(context.Background(), order, nil, map[string]bool{}, reviewTestCatList, reviewTestMonarchCats, Options{Account: "default"})
+	require.NoError(t, err)
+	assert.Equal(t, OutcomeUnmatched, rep.Outcome)
+	assert.Equal(t, 0, logs.countAtOrAbove(slog.LevelWarn), "stale unmatched order should log at INFO, not WARN")
+	assert.GreaterOrEqual(t, logs.countAt(slog.LevelInfo), 1, "stale unmatched order should still emit INFO diagnostics")
+
+	// Unexpected non-unmatched skip (becomes OutcomeError) must still emit WARN.
+	logs.records = nil
+	_, _, errRep, skipErr := orch.handleResult(
+		order,
+		&handlers.ProcessResult{Skipped: true, SkipReason: "billed $80.00 exceeds expected $55.00 by $25.00"},
+		nil,
+		reviewTestMonarchCats,
+		Options{Account: "default"},
+	)
+	require.Error(t, skipErr)
+	assert.Equal(t, OutcomeError, errRep.Outcome)
+	assert.GreaterOrEqual(t, logs.countAtOrAbove(slog.LevelWarn), 1, "unexpected skip errors must still log WARN")
 }

@@ -108,7 +108,7 @@ func (h *WalmartHandler) ProcessOrder(
 			h.logInfo("Skipping order - not yet charged", "order_id", order.GetID())
 			result := &ProcessResult{}
 			result.Skipped = true
-			result.SkipReason = "payment pending"
+			result.SkipReason = SkipReasonNotCharged
 			return result, nil
 		}
 		if strings.Contains(err.Error(), "no positive charges found") && len(refundCharges) > 0 {
@@ -232,7 +232,7 @@ func (h *WalmartHandler) processWithOrderTotal(
 		result.SkipReason = "no matching transaction found"
 		result.ExpectedAmount = order.GetTotal()
 		result.MatchDiagnosticsJSON = BuildMatchDiagnostics(order.GetID(), order.GetDate(), order.GetTotal(), monarchTxns, usedTxnIDs)
-		h.logWarn("No matching transaction found",
+		h.logInfo("No matching transaction found",
 			"order_id", order.GetID(),
 			"expected_amount", order.GetTotal())
 		return result, nil
@@ -278,7 +278,7 @@ func (h *WalmartHandler) processWithLedgerAmount(
 		result.SkipReason = "no matching transaction found for ledger amount"
 		result.ExpectedAmount = ledgerAmount
 		result.MatchDiagnosticsJSON = BuildMatchDiagnostics(order.GetID(), order.GetDate(), ledgerAmount, monarchTxns, usedTxnIDs)
-		h.logWarn("No matching transaction found for ledger amount",
+		h.logInfo("No matching transaction found for ledger amount",
 			"order_id", order.GetID(),
 			"ledger_amount", ledgerAmount)
 		return result, nil

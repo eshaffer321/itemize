@@ -432,17 +432,34 @@ func fprintCombinedSyncSummaryAt(w io.Writer, res *sync.MultiRunResult, store st
 		}
 	}
 
-	_, _ = fmt.Fprintf(w, "  %-*s  %9s  %7s  %7s  %6s  %s\n",
-		targetWidth, "TARGET", "PROCESSED", "PENDING", "SKIPPED", "ERRORS", "STATUS")
+	totalUnmatched := res.TotalUnmatched
+	if totalUnmatched == 0 {
+		for _, tr := range res.Targets {
+			if tr.Result != nil {
+				totalUnmatched += tr.Result.UnmatchedCount
+			}
+		}
+	}
+	showUnmatched := totalUnmatched > 0
+
+	if showUnmatched {
+		_, _ = fmt.Fprintf(w, "  %-*s  %9s  %7s  %9s  %7s  %6s  %s\n",
+			targetWidth, "TARGET", "PROCESSED", "PENDING", "UNMATCHED", "SKIPPED", "ERRORS", "STATUS")
+	} else {
+		_, _ = fmt.Fprintf(w, "  %-*s  %9s  %7s  %7s  %6s  %s\n",
+			targetWidth, "TARGET", "PROCESSED", "PENDING", "SKIPPED", "ERRORS", "STATUS")
+	}
 
 	for _, tr := range res.Targets {
 		processed := 0
 		pending := 0
+		unmatched := 0
 		skipped := 0
 		errCount := 0
 		if tr.Result != nil {
 			processed = tr.Result.ProcessedCount
 			pending = tr.Result.PendingCount
+			unmatched = tr.Result.UnmatchedCount
 			skipped = tr.Result.SkippedCount - tr.Result.PendingCount - tr.Result.UnmatchedCount
 			if skipped < 0 {
 				skipped = 0
@@ -458,22 +475,32 @@ func fprintCombinedSyncSummaryAt(w io.Writer, res *sync.MultiRunResult, store st
 			statusText = st.wrap(ansiYellow, fmt.Sprintf("%d order %s", errCount, pluralize(errCount, "error", "errors")))
 		}
 
-		_, _ = fmt.Fprintf(w, "  %-*s  %9d  %7d  %7d  %6d  %s\n",
-			targetWidth, tr.Target.DisplayName, processed, pending, skipped, errCount, statusText)
+		if showUnmatched {
+			_, _ = fmt.Fprintf(w, "  %-*s  %9d  %7d  %9d  %7d  %6d  %s\n",
+				targetWidth, tr.Target.DisplayName, processed, pending, unmatched, skipped, errCount, statusText)
+		} else {
+			_, _ = fmt.Fprintf(w, "  %-*s  %9d  %7d  %7d  %6d  %s\n",
+				targetWidth, tr.Target.DisplayName, processed, pending, skipped, errCount, statusText)
+		}
 	}
 
 	for _, sk := range res.Skipped {
 		status := fmt.Sprintf("skipped (%s)", sk.Reason)
-		_, _ = fmt.Fprintf(w, "  %-*s  %9s  %7s  %7s  %6s  %s\n",
-			targetWidth, sk.DisplayName, "-", "-", "-", "-", st.wrap(ansiDim, status))
+		if showUnmatched {
+			_, _ = fmt.Fprintf(w, "  %-*s  %9s  %7s  %9s  %7s  %6s  %s\n",
+				targetWidth, sk.DisplayName, "-", "-", "-", "-", "-", st.wrap(ansiDim, status))
+		} else {
+			_, _ = fmt.Fprintf(w, "  %-*s  %9s  %7s  %7s  %6s  %s\n",
+				targetWidth, sk.DisplayName, "-", "-", "-", "-", st.wrap(ansiDim, status))
+		}
 	}
 
 	totalsParts := []string{
 		fmt.Sprintf("Processed=%d", res.TotalProcessed),
 		fmt.Sprintf("Pending=%d", res.TotalPending),
 	}
-	if res.TotalUnmatched > 0 {
-		totalsParts = append(totalsParts, fmt.Sprintf("Unmatched=%d", res.TotalUnmatched))
+	if showUnmatched {
+		totalsParts = append(totalsParts, fmt.Sprintf("Unmatched=%d", totalUnmatched))
 	}
 	totalsParts = append(totalsParts,
 		fmt.Sprintf("Skipped=%d", res.TotalSkipped),

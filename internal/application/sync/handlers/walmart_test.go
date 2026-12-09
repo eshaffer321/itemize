@@ -268,7 +268,7 @@ func TestWalmartHandler_ProcessOrder_PendingOrder_Skipped(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, result.Processed)
 	assert.True(t, result.Skipped)
-	assert.Equal(t, "payment pending", result.SkipReason)
+	assert.Equal(t, SkipReasonNotCharged, result.SkipReason)
 }
 
 func TestWalmartHandler_ProcessOrder_LedgerError_FallbackToOrderTotal(t *testing.T) {
@@ -821,7 +821,7 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_MissingTransaction(t *testing
 	require.NoError(t, err)
 	assert.False(t, result.Processed)
 	assert.True(t, result.Skipped)
-	assert.Contains(t, result.SkipReason, "could not find all transactions")
+	assert.Equal(t, FormatPartialChargesSkipReason(1, 2), result.SkipReason)
 }
 
 func TestWalmartHandler_ProcessOrder_MultiDelivery_ErrorMessageReportsActualFoundCount(t *testing.T) {
@@ -855,10 +855,16 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_ErrorMessageReportsActualFoun
 
 	require.NoError(t, err)
 	assert.True(t, result.Skipped)
-	// The bug was reporting "expected 2, found 2" because len(Matches) includes nil entries
-	// The fix should report the actual count of non-nil matches
-	assert.Contains(t, result.SkipReason, "expected 2, found 1",
-		"Error message should report actual found count (1), not slice length (2). Got: %s", result.SkipReason)
+	// The bug was reporting "expected 2, found 2" because len(Matches) includes nil entries.
+	// The fix reports the actual count of non-nil matches.
+	assert.Equal(t, FormatPartialChargesSkipReason(1, 2), result.SkipReason,
+		"Skip reason should report actual found count (1 of 2), not slice length (2). Got: %s", result.SkipReason)
+
+	// Zero matches retains the explicit expected/found count.
+	zeroRes, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, true)
+	require.NoError(t, err)
+	assert.True(t, zeroRes.Skipped)
+	assert.Equal(t, "could not find all transactions: expected 2, found 0", zeroRes.SkipReason)
 }
 
 // =============================================================================
@@ -1303,4 +1309,75 @@ func TestWalmartHandler_RefundOnlyAndInlineRefund_NeedsReviewAndSyncTag(t *testi
 		require.NotNil(t, mc.lastUpdateParams.NeedsReview)
 		assert.True(t, *mc.lastUpdateParams.NeedsReview)
 	})
+}
+
+func TestWalmartHandler_UnmatchedPathsLogAtInfoNotWarn(t *testing.T) {
+	orderDate := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name  string
+		order *walmartTestOrder
+		txns  []*monarch.Transaction
+	}{
+		{
+			name: "single charge no match by order total",
+			order: &walmartTestOrder{
+				id:      "WM-LOG-1",
+				date:    orderDate,
+				total:   50.00,
+				charges: []float64{50.00},
+			},
+		},
+		{
+			name: "single charge no match by ledger amount",
+			order: &walmartTestOrder{
+				id:      "WM-LOG-2",
+				date:    orderDate,
+				total:   75.00,
+				charges: []float64{50.00},
+			},
+		},
+		{
+			name: "multi delivery missing charges",
+			order: &walmartTestOrder{
+				id:             "WM-LOG-3",
+				date:           orderDate,
+				total:          150.00,
+				charges:        []float64{80.00, 70.00},
+				isMultiDeliver: true,
+			},
+			txns: []*monarch.Transaction{
+				{ID: "txn-1", Amount: -80.00, Date: walmartToMonarchDate(orderDate)},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			logs := &testCapturingLogHandler{}
+			handler := NewWalmartHandler(
+				matcher.NewMatcher(matcher.DefaultConfig()),
+				&walmartTestConsolidator{},
+				&walmartTestSplitter{},
+				&walmartTestMonarch{},
+				slog.New(logs),
+			)
+
+			res, err := handler.ProcessOrder(context.Background(), tc.order, tc.txns, make(map[string]bool), nil, nil, false)
+			require.NoError(t, err)
+			assert.True(t, res.Skipped)
+
+			var warnCount, infoCount int
+			for _, r := range logs.records {
+				if r.Level >= slog.LevelWarn {
+					warnCount++
+				}
+				if r.Level == slog.LevelInfo {
+					infoCount++
+				}
+			}
+			assert.Equal(t, 0, warnCount, "unmatched Walmart order should not emit WARN logs")
+			assert.GreaterOrEqual(t, infoCount, 1, "unmatched Walmart order should still emit INFO diagnostics")
+		})
+	}
 }

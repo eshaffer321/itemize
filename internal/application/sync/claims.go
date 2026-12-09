@@ -1071,9 +1071,9 @@ func (o *Orchestrator) unresolvedReason(record *storage.ProcessingRecord, res re
 			res.transaction.ID, undoHint(record.OrderID))
 	}
 	if IsOrderStale(record.OrderDate, o.nowTime()) {
-		return OutcomePending, "awaiting posted transaction; if the charge was canceled or changed, " + undoHint(record.OrderID) + " to match the order afresh"
+		return OutcomePending, "previously matched transaction missing in Monarch; if canceled or changed, " + undoHint(record.OrderID)
 	}
-	return OutcomePending, "awaiting posted transaction"
+	return OutcomePending, "previously matched transaction missing in Monarch; awaiting posted replacement"
 }
 
 // resolutionFor returns where a synced order's transaction is now, looking it up

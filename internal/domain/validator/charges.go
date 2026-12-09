@@ -8,6 +8,13 @@ package validator
 import (
 	"fmt"
 	"math"
+	"strings"
+)
+
+const (
+	underchargePrefix       = "only $"
+	underchargeBilledMarker = " billed; "
+	legacyUnderchargeMarker = "likely a charge hasn't posted yet"
 )
 
 // ChargeValidation contains the result of validating order charges.
@@ -84,10 +91,10 @@ func ValidateCharges(bankCharges []float64, orderTotal, nonBankAmount float64) *
 	// Validation failed - determine reason
 	var reason string
 	if diff < 0 {
-		reason = fmt.Sprintf("bank charges ($%.2f) are less than expected ($%.2f) - missing $%.2f, likely a charge hasn't posted yet",
-			bankSum, expectedSum, -diff)
+		reason = fmt.Sprintf("%s%.2f of $%.2f%s$%.2f remaining",
+			underchargePrefix, bankSum, expectedSum, underchargeBilledMarker, -diff)
 	} else {
-		reason = fmt.Sprintf("bank charges ($%.2f) exceed expected ($%.2f) by $%.2f - possible duplicate or extra charge",
+		reason = fmt.Sprintf("billed $%.2f exceeds expected $%.2f by $%.2f",
 			bankSum, expectedSum, diff)
 	}
 
@@ -98,6 +105,16 @@ func ValidateCharges(bankCharges []float64, orderTotal, nonBankAmount float64) *
 		Difference:     diff,
 		Reason:         reason,
 	}
+}
+
+// IsUnderchargeReason reports whether reason describes a retailer undercharge
+// (remaining amount not yet billed), including legacy stored wording.
+func IsUnderchargeReason(reason string) bool {
+	r := strings.TrimSpace(reason)
+	if strings.HasPrefix(r, underchargePrefix) && strings.Contains(r, underchargeBilledMarker) {
+		return true
+	}
+	return strings.Contains(r, legacyUnderchargeMarker)
 }
 
 // ValidateChargesSimple is a convenience function for orders without non-bank payments.

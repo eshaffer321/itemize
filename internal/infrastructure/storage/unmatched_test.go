@@ -102,13 +102,13 @@ func runUnmatchedRepositorySuite(t *testing.T, newRepo func(t *testing.T) Reposi
 			ExpectedAmount: 74.19,
 			ItemCount:      4,
 			ItemsSummary:   "Milk, Eggs (+2 more)",
-			Reason:         "waiting for pending charges to post",
+			Reason:         "waiting for all charges to post before merging",
 			FirstSeenAt:    t4,
 			LastSeenAt:     t4,
 		}))
 		got4, err := repo.GetUnmatchedOrder("ORD-100")
 		require.NoError(t, err)
-		assert.Equal(t, "waiting for pending charges to post", got4.Reason)
+		assert.Equal(t, "waiting for all charges to post before merging", got4.Reason)
 		assert.Empty(t, got4.MatchDiagnosticsJSON, "obsolete diagnostics must clear when reason changes")
 	})
 

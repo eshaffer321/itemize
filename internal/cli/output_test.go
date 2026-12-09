@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -354,4 +355,44 @@ func TestRenderAndSummary_UnassignedNeedsReviewAndCustomThreshold(t *testing.T) 
 		Sources:         sync.SourceCounts{Unassigned: 2, LowConfidence: 1},
 	}, nil, true, true)
 	assert.Contains(t, buf.String(), "Categorization: 0 llm · 0 cache · 0 rules · 2 unassigned (1 for review / <0.46)")
+}
+
+func TestRenderOrderReport_PendingReasons(t *testing.T) {
+	date := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+
+	t.Run("SkipReasonNotCharged renders explicit reason", func(t *testing.T) {
+		var buf bytes.Buffer
+		RenderOrderReport(&buf, sync.OrderReport{
+			OrderID:    "112-7892131-5507415",
+			OrderDate:  date,
+			OrderTotal: 18.65,
+			Outcome:    sync.OutcomePending,
+			Reason:     handlers.SkipReasonNotCharged,
+		}, false, false)
+		assert.Contains(t, buf.String(), "2026-12-04 · Order 112-7892131-5507415 ($18.65) · pending: not yet charged")
+	})
+
+	t.Run("SkipReasonAwaitingPosting avoids pending stutter", func(t *testing.T) {
+		var buf bytes.Buffer
+		RenderOrderReport(&buf, sync.OrderReport{
+			OrderID:    "112-7627499-2799460",
+			OrderDate:  date,
+			OrderTotal: 34.96,
+			Outcome:    sync.OutcomePending,
+			Reason:     handlers.SkipReasonAwaitingPosting,
+		}, false, false)
+		assert.Contains(t, buf.String(), "2026-12-04 · Order 112-7627499-2799460 ($34.96) · pending: waiting for all charges to post before merging")
+	})
+
+	t.Run("legacy payment pending still renders bare pending", func(t *testing.T) {
+		var buf bytes.Buffer
+		RenderOrderReport(&buf, sync.OrderReport{
+			OrderID:    "112-LEGACY",
+			OrderDate:  date,
+			OrderTotal: 10.00,
+			Outcome:    sync.OutcomePending,
+			Reason:     "payment pending",
+		}, false, false)
+		assert.Equal(t, "\n2026-12-04 · Order 112-LEGACY ($10.00) · pending\n", buf.String())
+	})
 }
