@@ -259,7 +259,7 @@ func (h *AmazonHandler) ProcessOrder(
 	}
 	if resumed == nil && chargesCoverOrder && reportedTxns == nil && len(bankCharges) > 1 {
 		if mergedTxn := h.findMergedTransaction(order, monarchTxns, usedTxnIDs, bankCharges); mergedTxn != nil {
-			skip, checkErr := checkUnrecordedMerge(h.logger, h.matcher, order, mergedTxn, monarchTxns, usedTxnIDs, order.GetFinalChargeDates())
+			skip, checkErr := checkUnrecordedMerge(h.logger, h.matcher, order, mergedTxn, monarchTxns, usedTxnIDs, bankCharges, order.GetFinalChargeDates())
 			if checkErr != nil {
 				return nil, checkErr
 			}
@@ -654,18 +654,15 @@ func (h *AmazonHandler) matchReportedCharges(
 
 // findMergedTransaction looks for a transaction that an earlier sync merged
 // this order's charges into: unclaimed, with a merge note listing the order's
-// charges to the cent, carrying their total and dated from the first charge.
-// It returns the closest by date, or nil.
+// charges to the cent, carrying their total and dated from the note's first
+// charge. It returns the closest by date, or nil.
 func (h *AmazonHandler) findMergedTransaction(
 	order AmazonOrder,
 	monarchTxns []*monarch.Transaction,
 	usedTxnIDs map[string]bool,
 	bankCharges []float64,
 ) *monarch.Transaction {
-	var firstChargeDate []time.Time
-	if chargeDates := order.GetFinalChargeDates(); len(chargeDates) > 0 {
-		firstChargeDate = chargeDates[:1]
-	}
+	chargeDates := order.GetFinalChargeDates()
 	var best *matcher.MatchResult
 	for _, t := range monarchTxns {
 		if t == nil {
@@ -674,6 +671,10 @@ func (h *AmazonHandler) findMergedTransaction(
 		charges, ok := mergeNoteCharges(t.Notes)
 		if !ok || !sameCharges(charges, bankCharges) {
 			continue
+		}
+		var firstChargeDate []time.Time
+		if dates := datesInNoteOrder(charges, bankCharges, chargeDates); dates != nil {
+			firstChargeDate = dates[:1]
 		}
 		match, err := h.matcher.FindMultipleMatchesWithDates(order, []*monarch.Transaction{t}, usedTxnIDs, []float64{sumCharges(charges)}, firstChargeDate)
 		if err != nil || !match.AllFound {

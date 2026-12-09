@@ -618,3 +618,70 @@ func TestAmazonHandler_SplitFailureAfterMerge_RecordsMergedTransaction(t *testin
 	require.ErrorIs(t, err, failure)
 	assert.False(t, errors.As(err, &unfinished))
 }
+
+// Regression (#217, review): the merge note lists the charges in merge order,
+// which can differ from the order Amazon reports them in. Each leftover is
+// looked for near its own charge's date, not the date of the charge Amazon
+// lists in the same position.
+func TestAmazonHandler_UnrecordedMerge_ChargeDatesFollowTheNote(t *testing.T) {
+	day0 := time.Now().AddDate(0, 0, -25)
+	order := &mockAmazonOrder{
+		id: "112-REORDERED", date: day0, total: 100, subtotal: 100,
+		bankCharges: []float64{20, 50, 30},
+		chargeDates: []time.Time{day0.AddDate(0, 0, 20), day0, day0.AddDate(0, 0, 10)},
+		items: []providers.OrderItem{
+			&mockItem{name: "Milk", price: 40},
+			&mockItem{name: "Charger", price: 60},
+		},
+	}
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote([]float64{50, 30, 20}), Date: toMonarchDate(day0)}
+	leftover := &monarch.Transaction{ID: "t20", Amount: -20, Date: toMonarchDate(day0.AddDate(0, 0, 20))}
+	e := newMergeEnv()
+
+	res, err := e.amazon().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, leftover}, map[string]bool{}, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "t20")
+	assert.Empty(t, e.mon.updateSplits, "not split while a possible leftover remains")
+}
+
+// Regression (#217, review): when Walmart's ledger can't be read, the order
+// falls back to its total, which matches the merged transaction. A recorded
+// merge is finished first.
+func TestWalmartHandler_LedgerError_StillFinishesRecordedMerge(t *testing.T) {
+	now := time.Now()
+	order, txns := walmartThreeChargeOrder(now)
+	e := newMergeEnv("t20")
+	res, err := e.walmart().ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+	merge := assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
+
+	e.merger.undeletable = nil
+	order.chargesErr = errors.New("ledger unavailable")
+	res, err = e.walmart().ProcessOrder(nextSync(merge, e.merger.merged, txns[2]), order, []*monarch.Transaction{e.merger.merged, txns[2]}, map[string]bool{}, rvCategories, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, res.Processed, res.SkipReason)
+	require.Len(t, e.merger.calls, 2)
+	assert.Equal(t, []string{"t50", "t20"}, e.merger.calls[1])
+	assert.Equal(t, []string{"t50"}, e.mon.updateSplits)
+}
+
+// Review (#217): the merged total alone doesn't show that the merge reached
+// Monarch: the update that sets it also writes the merge note. Without that
+// note, recorded charges are not deleted.
+func TestWalmartHandler_RecordedMergeWithoutMergeNote_DeletesNothing(t *testing.T) {
+	now := time.Now()
+	order, txns := walmartThreeChargeOrder(now)
+	corrected := &monarch.Transaction{ID: "t50", Amount: -100, Notes: "fixed by hand", Date: walmartToMonarchDate(now)}
+	e := newMergeEnv()
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100}
+
+	res, err := e.walmart().ProcessOrder(nextSync(merge, corrected, txns[1], txns[2]), order, []*monarch.Transaction{corrected, txns[1], txns[2]}, map[string]bool{}, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "t30")
+	assert.Empty(t, e.merger.calls)
+	assert.Empty(t, e.mon.updateSplits)
+}

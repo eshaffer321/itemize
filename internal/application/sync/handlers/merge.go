@@ -17,6 +17,9 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
+// mergeNotePrefix starts every MergeNote.
+const mergeNotePrefix = "Multi-delivery order ("
+
 // MergeNote is the note on a transaction that several charges were merged
 // into. It lists the charges' amounts in merge order; the first charge's
 // transaction is the one kept.
@@ -167,7 +170,27 @@ func recordedMerge(ctx context.Context, used map[string]bool) ([]*monarch.Transa
 		}
 		set = append(set, txn)
 	}
+	if len(set) > 1 && !strings.HasPrefix(merged.Notes, mergeNotePrefix) && !hasSplits(set) {
+		// The update that gives the merged transaction its total also writes the
+		// merge note. Without the note, the total may have come from elsewhere.
+		// (A split overwrites the note; the handler leaves a split set alone.)
+		leftovers := make([]string, 0, len(set)-1)
+		for _, txn := range set[1:] {
+			leftovers = append(leftovers, txn.ID)
+		}
+		return nil, fmt.Errorf("transaction %s carries the merged total but not the merge note an earlier sync wrote, so itemize won't delete %s: check them in Monarch, delete those that are leftovers counted twice, and sync again",
+			merged.ID, strings.Join(leftovers, ", "))
+	}
 	return set, nil
+}
+
+func hasSplits(txns []*monarch.Transaction) bool {
+	for _, txn := range txns {
+		if txn != nil && txn.HasSplits {
+			return true
+		}
+	}
+	return false
 }
 
 // holdMergeIfSplit skips the order when a transaction of its unfinished merge
@@ -202,9 +225,9 @@ func holdMergeIfSplit(logger *slog.Logger, orderID string, used map[string]bool,
 // and date. If any match the note's other charges, it holds them all for this
 // run and returns an error naming them for the user to check; if one of them
 // already has splits, it skips the order as already split. It returns nil,
-// nil when merged is no merge or none match. chargeDates, when it has a date
-// for each charge in the note, widens the date window as in
-// matcher.FindMultipleMatchesWithDates.
+// nil when merged is no merge or none match. charges and chargeDates, the
+// provider's charges and their dates when it knows them, widen the date
+// window for each leftover as in matcher.FindMultipleMatchesWithDates.
 func checkUnrecordedMerge(
 	logger *slog.Logger,
 	m *matcher.Matcher,
@@ -212,6 +235,7 @@ func checkUnrecordedMerge(
 	merged *monarch.Transaction,
 	txns []*monarch.Transaction,
 	used map[string]bool,
+	providerCharges []float64,
 	chargeDates []time.Time,
 ) (*ProcessResult, error) {
 	if merged == nil {
@@ -222,8 +246,8 @@ func checkUnrecordedMerge(
 		return nil, nil
 	}
 	var leftoverDates []time.Time
-	if len(chargeDates) == len(charges) {
-		leftoverDates = chargeDates[1:]
+	if dates := datesInNoteOrder(charges, providerCharges, chargeDates); dates != nil {
+		leftoverDates = dates[1:]
 	}
 	exclude := make(map[string]bool, len(used)+1)
 	maps.Copy(exclude, used)
@@ -254,6 +278,31 @@ func checkUnrecordedMerge(
 	}
 	return nil, fmt.Errorf("transaction %s carries this order's merge of %d charges, and %s match its other charges by amount and date. Nothing records which charges that merge left undeleted, so itemize won't delete them: check each in Monarch, delete those that are leftovers counted twice, and sync again",
 		merged.ID, len(charges), strings.Join(possible, ", "))
+}
+
+// datesInNoteOrder returns the dates of providerCharges in the order of
+// noteCharges, which list the same charges to the cent in merge order. A
+// repeated amount takes the dates in turn. It returns nil when the dates are
+// unknown or the charges don't pair up.
+func datesInNoteOrder(noteCharges, providerCharges []float64, dates []time.Time) []time.Time {
+	if len(dates) != len(providerCharges) || len(noteCharges) != len(providerCharges) {
+		return nil
+	}
+	taken := make([]bool, len(providerCharges))
+	ordered := make([]time.Time, len(noteCharges))
+	for i, charge := range noteCharges {
+		found := false
+		for j, provided := range providerCharges {
+			if !taken[j] && sameAmount(charge, provided) {
+				taken[j], ordered[i], found = true, dates[j], true
+				break
+			}
+		}
+		if !found {
+			return nil
+		}
+	}
+	return ordered
 }
 
 // sameAmount reports whether a and b are the same amount to the cent,

@@ -97,11 +97,29 @@ func (m *MockRepository) SaveRecord(record *ProcessingRecord) error {
 	if existing, ok := m.records[record.OrderID]; ok &&
 		(existing.Status == "success" || existing.Status == "provisional") &&
 		!existing.DryRun &&
-		(record.DryRun || (record.Status != "success" && record.Status != "provisional")) {
+		(record.DryRun || (record.Status != "success" && record.Status != "provisional")) &&
+		(record.DryRun || record.Status != "failed" || !keepsUnfinishedMerge(record)) {
 		return nil
 	}
 	m.records[record.OrderID] = &copied
 	return nil
+}
+
+func keepsUnfinishedMerge(record *ProcessingRecord) bool {
+	info, err := record.GetMultiDeliveryInfo()
+	return err == nil && info != nil && info.UnfinishedMerge
+}
+
+// UnfinishedMergeOrderIDs returns the orders whose record keeps an unfinished merge.
+func (m *MockRepository) UnfinishedMergeOrderIDs() ([]string, error) {
+	var ids []string
+	for id, record := range m.records {
+		if keepsUnfinishedMerge(record) {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 // GetAttemptsByOrderID retrieves append-only attempts for an order.

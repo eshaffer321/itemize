@@ -54,6 +54,11 @@ type OrderRepository interface {
 	// (success or provisional, non-dry-run) currently owns, ordered by order ID.
 	TransactionClaims() ([]TransactionClaim, error)
 
+	// UnfinishedMergeOrderIDs returns the orders whose record keeps an
+	// unfinished merge of their charges (MultiDeliveryInfo.UnfinishedMerge),
+	// ordered by order ID.
+	UnfinishedMergeOrderIDs() ([]string, error)
+
 	// GetStats returns aggregate statistics
 	GetStats() (*Stats, error)
 

@@ -319,7 +319,38 @@ func (o *Orchestrator) prepareClaims(
 		}
 		records = append(records, record)
 	}
-	return claims, o.resolveRecords(ctx, claims, records, transactions, opts.DryRun)
+	if err := o.resolveRecords(ctx, claims, records, transactions, opts.DryRun); err != nil {
+		return nil, err
+	}
+	return claims, o.holdUnfinishedMerges(claims)
+}
+
+// holdUnfinishedMerges holds the transactions of every recorded unfinished
+// merge for the order it belongs to, fetched or not. A failed record claims
+// nothing, so without the hold another order could match a leftover charge
+// before the merge is finished. One that another order already owns is left
+// to that order: the merged order's next sync reports it.
+func (o *Orchestrator) holdUnfinishedMerges(claims *TransactionClaims) error {
+	orderIDs, err := o.storage.UnfinishedMergeOrderIDs()
+	if err != nil {
+		return fmt.Errorf("load unfinished merges: %w", err)
+	}
+	for _, orderID := range orderIDs {
+		record, err := o.storage.GetRecord(orderID)
+		if err != nil {
+			return fmt.Errorf("load unfinished merge of order %s: %w", orderID, err)
+		}
+		info := storedUnfinishedMerge(record)
+		if info == nil || !o.isOwnProvider(record.Provider) {
+			continue
+		}
+		for _, id := range append([]string{info.ConsolidatedTransactionID}, info.UndeletedTransactionIDs...) {
+			if len(claims.otherOwners(orderID, id)) == 0 {
+				addTo(claims.held, id, orderID)
+			}
+		}
+	}
+	return nil
 }
 
 // isOwnProvider compares a stored provider name, which can be a key

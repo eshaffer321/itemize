@@ -10,6 +10,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
@@ -270,4 +271,120 @@ func TestKeepUnfinishedMerge_UnreadableRecordIsNotOverwritten(t *testing.T) {
 	require.NotNil(t, info)
 	assert.True(t, info.UnfinishedMerge)
 	assert.Equal(t, []string{"t20"}, info.UndeletedTransactionIDs)
+}
+
+// otherOrder is a $20 Amazon order charged the same day as the recorded
+// leftover t20, for an item the categorizer knows.
+func (e *unfinishedMergeEnv) otherOrder() providers.Order {
+	date := e.txSvc.txns["t20"].Date.Time
+	return amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+		ID: "112-OTHER", Date: date, Total: 20, Subtotal: 20,
+		Items:        []*amazonprovider.ParsedOrderItem{{Name: "Milk", Price: 20, Quantity: 1}},
+		Transactions: []*amazonprovider.ParsedTransaction{{Date: date, Amount: 20, Type: "charge", Last4: "1234"}},
+	}, nil)
+}
+
+// run processes orders the way Orchestrator.Run does, with claims shared
+// across them, and returns each order's error.
+func (e *unfinishedMergeEnv) run(t *testing.T, opts Options, orders ...providers.Order) map[string]error {
+	t.Helper()
+	ctx := context.Background()
+	opts.LookbackDays = 14
+	var listed []*monarch.Transaction
+	for _, id := range []string{"t50", "t30", "t20", "u20"} {
+		if tx := e.txSvc.txns[id]; tx != nil {
+			listed = append(listed, tx)
+		}
+	}
+	claims, err := e.orch.prepareClaims(ctx, orders, listed, opts)
+	require.NoError(t, err)
+	e.orch.claims = claims
+	defer func() { e.orch.claims = nil }()
+	catCategories := []categorizer.Category{{ID: "cat-groc", Name: "Groceries"}, {ID: "cat-elec", Name: "Electronics"}}
+	errs := make(map[string]error)
+	for _, order := range orders {
+		used := claims.usedFor(order.GetID())
+		processed, _, report, err := e.orch.processOrderWithReport(ctx, order, listed, used, catCategories, e.cats, opts)
+		rematched := opts.Force && !claims.contested[order.GetID()] && processed && err == nil
+		claims.settle(used, rematched, report != nil && len(report.Refunds) > 0, order.GetID())
+		claims.processed[order.GetID()] = err == nil
+		errs[order.GetID()] = err
+	}
+	return errs
+}
+
+// Regression (#217, review): a failed record claims nothing, so another order
+// could match a recorded leftover, here without the merged order even being
+// fetched. Recorded charges are held for their order.
+func TestUnfinishedMerge_RecordedChargesHeldFromOtherOrders(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	require.Error(t, e.sync(t, Options{}))
+	e.txSvc.calls = nil
+
+	errs := e.run(t, Options{}, e.otherOrder())
+
+	require.NoError(t, errs["112-OTHER"])
+	assert.NotContains(t, e.txSvc.calls, "update:t20")
+	assert.False(t, e.store.IsProcessed("112-OTHER"))
+}
+
+// Regression (#217, review): skipping the merged order in review releases the
+// transactions it matched, but its recorded charges stay held.
+func TestUnfinishedMerge_HeldThroughReviewSkip(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	require.Error(t, e.sync(t, Options{}))
+	e.txSvc.undeletable = nil
+	e.txSvc.calls = nil
+	e.orch.amazonHandler.SetReviewer(func(_ context.Context, req handlers.ReviewRequest) (handlers.ReviewDecision, error) {
+		if req.Order.GetID() == "112-MERGE" {
+			return handlers.ReviewDecision{Action: handlers.ReviewSkip}, nil
+		}
+		return handlers.ReviewDecision{Action: handlers.ReviewApprove}, nil
+	}, handlers.ReviewPolicy{})
+
+	errs := e.run(t, Options{}, e.order, e.otherOrder())
+
+	require.NoError(t, errs["112-MERGE"])
+	require.NoError(t, errs["112-OTHER"])
+	assert.NotContains(t, e.txSvc.calls, "update:t20")
+	assert.Contains(t, e.txSvc.txns, "t20", "skipped, so not deleted either")
+	assert.False(t, e.store.IsProcessed("112-OTHER"))
+}
+
+// Regression (#217, review): a -force run that merges a synced order's charges
+// and fails partway records the merge over the order's success.
+func TestUnfinishedMerge_ForceOverSuccessRecordsMerge(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	require.NoError(t, e.store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: e.order.GetID(), Provider: "Amazon", TransactionID: "t0", OrderDate: e.order.GetDate(), ProcessedAt: time.Now(), Status: "success",
+	}))
+
+	require.Error(t, e.sync(t, Options{Force: true}))
+
+	record, info := e.record(t)
+	assert.Equal(t, "failed", record.Status)
+	require.NotNil(t, info)
+	assert.Equal(t, []string{"t20"}, info.UndeletedTransactionIDs)
+
+	e.txSvc.undeletable = nil
+	require.NoError(t, e.sync(t, Options{Force: true}))
+	assert.Equal(t, []string{"t30", "t20"}, e.txSvc.deleted)
+}
+
+// A recorded charge that a synced order owns stays that order's: holding it
+// would keep the owner from matching its own transaction again under -force.
+func TestHoldUnfinishedMerges_LeavesChargesOtherOrdersOwn(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	require.Error(t, e.sync(t, Options{}))
+	require.NoError(t, e.store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "112-OTHER", Provider: "Amazon", TransactionID: "t20", OrderDate: e.order.GetDate(), ProcessedAt: time.Now(), Status: "success",
+	}))
+
+	claims, err := e.orch.prepareClaims(context.Background(), nil, nil, Options{LookbackDays: 14})
+	require.NoError(t, err)
+
+	assert.False(t, claims.usedFor("112-OTHER")["t20"], "the owner can still match it")
+	assert.True(t, claims.usedFor("112-OTHER")["t50"], "the merged transaction is held from others")
+	assert.True(t, claims.usedFor(e.order.GetID())["t20"], "the merged order sees another order owns it")
+	assert.False(t, claims.usedFor(e.order.GetID())["t50"], "its own hold doesn't block it")
 }

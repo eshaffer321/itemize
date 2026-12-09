@@ -122,6 +122,15 @@ func (h *WalmartHandler) ProcessOrder(
 		h.logWarn("Failed to get ledger charges, falling back to order total",
 			"order_id", order.GetID(),
 			"error", err)
+		// The order total would match a merged transaction: finish a recorded
+		// merge first, so its leftovers don't stay behind.
+		recorded, recordErr := recordedMerge(ctx, usedTxnIDs)
+		if recordErr != nil {
+			return nil, recordErr
+		}
+		if recorded != nil {
+			return h.finishRecordedMerge(ctx, order, recorded, usedTxnIDs, catCategories, monarchCategories, dryRun)
+		}
 		return h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
 

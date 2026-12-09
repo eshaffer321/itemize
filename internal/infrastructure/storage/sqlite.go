@@ -299,6 +299,11 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 		processing_records.status IN ('success', 'provisional')
 		AND processing_records.dry_run = 0
 		AND (excluded.dry_run = 1 OR excluded.status NOT IN ('success', 'provisional'))
+		-- A failure that left an unfinished merge (a -force run) must be kept:
+		-- the next sync finishes the merge from it.
+		AND NOT (excluded.dry_run = 0 AND excluded.status = 'failed'
+			AND COALESCE(CASE WHEN json_valid(excluded.multi_delivery_data)
+				THEN json_extract(excluded.multi_delivery_data, '$.unfinished_merge') END, 0) = 1)
 	)
 	`
 
@@ -758,6 +763,30 @@ func (s *Storage) GetStats() (*Stats, error) {
 	}
 
 	return stats, nil
+}
+
+// UnfinishedMergeOrderIDs returns the orders whose record keeps an unfinished
+// merge of their charges, ordered by order ID.
+func (s *Storage) UnfinishedMergeOrderIDs() ([]string, error) {
+	rows, err := s.db.Query(`
+		SELECT order_id FROM processing_records
+		WHERE COALESCE(CASE WHEN json_valid(multi_delivery_data)
+			THEN json_extract(multi_delivery_data, '$.unfinished_merge') END, 0) = 1
+		ORDER BY order_id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 // IsProcessed checks if an order has already been successfully processed (non-dry-run)

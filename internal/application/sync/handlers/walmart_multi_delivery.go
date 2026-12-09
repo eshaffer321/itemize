@@ -219,7 +219,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 	if len(matchedTxns) == 1 {
 		// The match may be a merge of the order's charges that nothing records
 		// (it predates the record, or the database was reset).
-		skip, err := checkUnrecordedMerge(h.logger, h.matcher, order, matchedTxns[0], monarchTxns, usedTxnIDs, nil)
+		skip, err := checkUnrecordedMerge(h.logger, h.matcher, order, matchedTxns[0], monarchTxns, usedTxnIDs, nil, nil)
 		if err != nil {
 			return nil, err
 		}

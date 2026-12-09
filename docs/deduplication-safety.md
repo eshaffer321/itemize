@@ -48,7 +48,8 @@ if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns..
 - This check happens **even if database tracking is missing**
 - Cannot be bypassed, not even with `-force` (built-in safety)
 - Only the split transaction stays reserved for the run, except for an unfinished merge (Walmart
-  and Amazon). There the merged transaction stays reserved along with the charges the failed sync
+  and Amazon). Its recorded transactions are held from other orders from the start of every
+  sync until the merge is finished (`holdUnfinishedMerges`). There the merged transaction stays reserved along with the charges the failed sync
   recorded as undeleted, or, when nothing was recorded, the transactions that match the merge
   note's other charges by amount and date. Itemize also logs a warning naming them as possible
   leftovers: a deletion that failed earlier can leave a charge counted twice next to the merged
