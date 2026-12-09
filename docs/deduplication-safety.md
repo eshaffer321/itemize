@@ -22,7 +22,7 @@ func (s *Storage) IsProcessed(orderID string) bool {
 - Checks `order_id` + `status='success'` before processing
 - Can be bypassed with `--force` flag
 
-**Used at:** `internal/sync/orchestrator.go:67`
+**Used at:** `processOrderWithReport` in `internal/application/sync/orchestrator.go`
 ```go
 if !opts.Force && o.storage != nil && o.storage.IsProcessed(order.GetID()) {
     o.logger.Info("Skipping already processed order", "order_id", order.GetID())
@@ -31,20 +31,38 @@ if !opts.Force && o.storage != nil && o.storage.IsProcessed(order.GetID()) {
 ```
 
 ### Layer 2: Monarch Transaction State (Safety Net)
-**Location:** `internal/sync/orchestrator.go:114-119`
+**Location:** `skipIfAlreadySplit` in `internal/application/sync/handlers/already_split.go`
 
 ```go
-// Check if already has splits
-if match.HasSplits {
-    o.logger.Info("Transaction already has splits", "transaction_id", match.ID)
-    return false, true, nil // Skipped
+if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns...); skip != nil {
+    return skip, nil // Skipped: "transaction already has splits"
 }
 ```
 
 **What it does:**
-- Checks if the matched Monarch transaction already has splits applied
+- Checks if any matched Monarch transaction already has splits applied
+- Every handler (Simple, Walmart, Amazon) calls it right after matching, **before** claiming,
+  interactive review, consolidating multi-charge orders, or writing anything. That includes
+  Walmart's aggregate fallback, interrupted-consolidation recovery, and refund credits.
 - This check happens **even if database tracking is missing**
-- Cannot be bypassed (built-in safety)
+- Cannot be bypassed, not even with `-force` (built-in safety)
+- Only the split transaction stays reserved for the run; the orchestrator marks it so the order
+  that made those splits can still recover them (`markSkippedSplit`)
+- A Walmart order whose purchase is already split skips its refunds too. A split refund credit
+  is skipped on its own and leaves the purchase alone.
+
+**When it fires:** Monarch's transaction list often leaves out a split transaction's parent and
+returns only the split rows, which itemize filters out. When that happens a previously split
+order finds no match and is reported as unmatched instead of "transaction already has splits".
+Either way nothing is written. Layer 2 catches the cases where Monarch does list the parent with
+`HasSplits: true`.
+
+**Limit:** an order whose items all fall in one category is applied as a category change, not
+splits, so its transaction has `HasSplits: false`. Re-running it after a database reset re-applies
+the same category and notes; it does not create splits.
+
+**Tests:** `internal/application/sync/handlers/already_split_test.go` and
+`TestSimpleHandler_ProcessOrder_TransactionAlreadyHasSplits_Skipped`.
 
 ## What Happens If You Nuke the Database?
 
@@ -69,9 +87,8 @@ if match.HasSplits {
 
 4. **HasSplits Check (Layer 2) - SUCCEEDS** ✅
    ```go
-   if match.HasSplits {  // Returns TRUE (transaction already split)
-       return false, true, nil // SKIPPED
-   }
+   skipIfAlreadySplit(...) // finds HasSplits: true on a matched transaction
+   // → Skipped: "transaction already has splits"
    ```
    - ✅ Layer 2 protection kicks in
    - **Transaction is skipped**

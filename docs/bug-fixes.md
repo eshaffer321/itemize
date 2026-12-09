@@ -12,6 +12,39 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-08: Walmart and Amazon syncs overwrote transactions that already had splits
+
+**Description:**
+Dedup layer 2 (`docs/deduplication-safety.md`) promises that a matched Monarch transaction that already has splits is never touched, even with `-force` or after a database reset. Only `SimpleHandler` (Costco, Target, Home Depot) still checked. `WalmartHandler` and `AmazonHandler` matched an already-split transaction and then rewrote it (`UpdateSplits` / `UpdateTransaction`). For multi-charge orders they first consolidated it: the consolidator updates the primary's amount before it looks at the extras' splits. Interactive review prompted for these orders too. Triggers: a database reset, `-force`, a run that split a transaction but crashed before recording the order, or a transaction the user split by hand, whenever Monarch's transaction list includes the split parent. Monarch often leaves split parents out of the list. A dry run against a fresh database on 2026-12-08 reported two previously split Walmart orders as unmatched, not re-split, so the trigger is narrower than the documented contract implied.
+
+**Test Case:**
+- `TestWalmartHandler_AlreadySplit_SingleTransactionPaths` (order total, gift-card ledger amount, ledger fallback, aggregate single match)
+- `TestWalmartHandler_AlreadySplit_MultiDeliverySkipsBeforeConsolidation`
+- `TestWalmartHandler_AlreadySplit_AggregateSubsetSkipsBeforeConsolidation`
+- `TestWalmartHandler_AlreadySplit_InterruptedConsolidationIsNotResumed`
+- `TestWalmartHandler_AlreadySplit_RefundOnlyCreditIsNotRewritten`
+- `TestWalmartHandler_AlreadySplit_PurchaseSkipsWholeOrderIncludingRefund`
+- `TestWalmartHandler_AlreadySplit_RefundCreditLeavesProcessedPurchase`
+- `TestAmazonHandler_AlreadySplit_SingleCharge`
+- `TestAmazonHandler_AlreadySplit_MultiChargeSkipsBeforeConsolidation`
+- `TestAlreadySplit_ReviewerIsNeverPrompted`
+  (all in `internal/application/sync/handlers/already_split_test.go`)
+- `TestHandleResult_AlreadySplit_MarksSkippedSplitForAnyHandler` (`internal/application/sync/unmatched_test.go`)
+
+**Root Cause:**
+Refactor `642fdc7` (2025-12-22) moved order processing from `Orchestrator.categorizeAndApplySplits`, which held the `HasSplits` check, into per-provider handlers. Only `SimpleHandler` got a copy. The test that covered the check sat in `TestOrchestrator_processOrder`, which had been skipped with `t.Skip` since 2025-11-26, so nothing failed.
+
+**Fix Applied:**
+- Added `skipIfAlreadySplit` and `IsAlreadySplit` (`internal/application/sync/handlers/already_split.go`) and `handlers.SkipReasonAlreadySplit`. Every handler calls `skipIfAlreadySplit` right after matching, before claiming, review, consolidation or writes: `SimpleHandler`; Walmart single-transaction apply, multi-delivery, aggregate subset and interrupted-consolidation recovery; Amazon after its pending check. Only the split transaction stays reserved for the run.
+- Walmart refunds: a split refund credit is skipped and the rest of the order goes on. A refund-only order whose credits are all split is skipped as already split. An already-split purchase skips the whole order, refunds included.
+- `Orchestrator.handleHandlerResult` marks the skipped split transaction (`markSkippedSplit`) for every handler, not only Simple, so the order that made those splits can still recover them.
+- Removed the permanently skipped `orchestrator_process_test.go` stub; updated `docs/deduplication-safety.md` with the real check sites.
+
+**Verification:**
+- All new tests failed before the fix (writes, consolidation or review prompts on split transactions) and pass after it.
+
+---
+
 ### 2026-12-08: Telemetry leaked `monarch-go` GraphQL contexts & stacktrace paths, fired on `itemize auth` and `dev` builds, and polluted Sentry Issues with usage events
 
 **Description:**

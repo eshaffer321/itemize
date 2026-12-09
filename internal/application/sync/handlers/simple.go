@@ -100,12 +100,8 @@ func (h *SimpleHandler) ProcessOrder(
 	)
 
 	// Step 2: Check if transaction already has splits
-	if transaction.HasSplits {
-		h.logDebug("Transaction already has splits", "transaction_id", transaction.ID)
-		result.Transaction = transaction
-		result.Skipped = true
-		result.SkipReason = "transaction already has splits"
-		return result, nil
+	if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, transaction); skip != nil {
+		return skip, nil
 	}
 
 	// Step 3: Categorize and create splits

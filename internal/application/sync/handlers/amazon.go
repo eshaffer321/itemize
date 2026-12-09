@@ -348,6 +348,9 @@ func (h *AmazonHandler) ProcessOrder(
 			"transaction_count", len(matchedTxns))
 		return result, nil
 	}
+	if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns...); skip != nil {
+		return skip, nil
+	}
 
 	for _, t := range matchedTxns {
 		usedTxnIDs[t.ID] = true

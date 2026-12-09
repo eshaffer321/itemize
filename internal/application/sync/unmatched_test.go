@@ -315,3 +315,27 @@ func TestUnmatchedSync_NoWarnLogsForExpectedUnmatchedOrders(t *testing.T) {
 	assert.Equal(t, OutcomeError, errRep.Outcome)
 	assert.GreaterOrEqual(t, logs.countAtOrAbove(slog.LevelWarn), 1, "unexpected skip errors must still log WARN")
 }
+
+// Every handler's already-split skip, not only SimpleHandler's, must reserve
+// the transaction for split recovery and leave the order unrecorded.
+func TestHandleResult_AlreadySplit_MarksSkippedSplitForAnyHandler(t *testing.T) {
+	store := storage.NewMockRepository()
+	orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, &reconciliationTestClient{detailsByID: map[string]*monarch.TransactionDetails{}})
+	order := &mockSimpleOrder{id: "ORD-ALREADY-SPLIT", date: time.Now(), total: 50, providerName: "Walmart"}
+	split := &monarch.Transaction{ID: "txn-split", Amount: -50, HasSplits: true}
+
+	processed, skipped, rep, err := orch.handleHandlerResult(
+		order,
+		&handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAlreadySplit, Transaction: split},
+		nil,
+		reviewTestMonarchCats,
+		Options{},
+	)
+
+	require.NoError(t, err)
+	assert.False(t, processed)
+	assert.True(t, skipped)
+	assert.Equal(t, OutcomeSkipped, rep.Outcome)
+	assert.True(t, orch.skippedSplits["txn-split"], "a later order that made these splits must still be able to recover them")
+	assert.False(t, store.IsProcessed("ORD-ALREADY-SPLIT"))
+}

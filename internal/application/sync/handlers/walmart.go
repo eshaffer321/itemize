@@ -140,7 +140,9 @@ func (h *WalmartHandler) ProcessOrder(
 		h.logWarn("Ledger returned no bank charges, falling back to order total", "order_id", order.GetID())
 		result, err = h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
-	if err == nil && IsUserSkip(result) {
+	if err == nil && (IsUserSkip(result) || IsAlreadySplit(result)) {
+		// An already-split purchase means this order was synced before (or split
+		// by hand): its refunds are left alone too.
 		return result, nil
 	}
 	if err != nil || len(refundCharges) == 0 || len(refundItems) == 0 {
@@ -150,7 +152,7 @@ func (h *WalmartHandler) ProcessOrder(
 		return result, err
 	}
 
-	refundResults, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
 	var refundSkip *reviewSkipError
 	if errors.As(refundErr, &refundSkip) {
 		h.logInfo("Refund skipped during review", "order_id", order.GetID(), "reason", refundSkip.res.SkipReason)
@@ -170,14 +172,12 @@ func (h *WalmartHandler) ProcessOrder(
 		return result, nil
 	}
 	result.Refunds = refundResults
-	if result.Skipped {
+	if result.Skipped && len(refundResults) > 0 {
 		result.Skipped = false
 		result.SkipReason = ""
 		result.Processed = true
-		if len(refundResults) > 0 {
-			copyPrimaryRefundToResult(result, refundResults[0])
-			result.RecordedItems = scaleRefundItems(refundItems, refundResults[0].Amount)
-		}
+		copyPrimaryRefundToResult(result, refundResults[0])
+		result.RecordedItems = scaleRefundItems(refundItems, refundResults[0].Amount)
 	}
 	return result, nil
 }
@@ -308,6 +308,9 @@ func (h *WalmartHandler) applySingleTransaction(
 	monarchCategories []*monarch.TransactionCategory,
 	dryRun bool,
 ) (*ProcessResult, error) {
+	if skip := skipIfAlreadySplit(h.logger, order.GetID(), used, tx); skip != nil {
+		return skip, nil
+	}
 	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, tx, catCategories, monarchCategories, dryRun)
 	if err == nil && IsUserSkip(res) {
 		releaseTransactions(used, tx)

@@ -84,6 +84,9 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 			"transaction_count", len(matchedTxns))
 		return result, nil
 	}
+	if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns...); skip != nil {
+		return skip, nil
+	}
 	for _, tx := range matchedTxns {
 		usedTxnIDs[tx.ID] = true
 	}
@@ -160,6 +163,9 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 			if hasPendingTransaction(recoveryTxns) {
 				return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
 			}
+			if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, recoveryTxns...); skip != nil {
+				return skip, nil
+			}
 			if h.consolidator == nil {
 				return nil, fmt.Errorf("interrupted consolidation found %d undeleted transactions but consolidator is not configured", len(recoveryTxns)-1)
 			}
@@ -206,6 +212,9 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 	}
 	if hasPendingTransaction(matchedTxns) {
 		return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
+	}
+	if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns...); skip != nil {
+		return skip, nil
 	}
 	for _, txn := range matchedTxns {
 		usedTxnIDs[txn.ID] = true

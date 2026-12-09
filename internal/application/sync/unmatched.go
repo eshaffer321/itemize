@@ -65,7 +65,7 @@ func FormatRetryCommand(provider, account string, days int) string {
 // bank transaction should ever be matched (e.g. 100% gift card/points).
 func IsPermanentSkipReason(reason string) bool {
 	switch strings.TrimSpace(reason) {
-	case "transaction already has splits",
+	case handlers.SkipReasonAlreadySplit,
 		"paid entirely with gift cards/points":
 		return true
 	default:
