@@ -16,7 +16,7 @@ exclude:
 - **Wrong-transaction overwrites & `-force` / error-path fallthroughs**: Flag `-force` paths that can claim another order's transaction or decide a `contested` order instead of reporting it; flag error paths that still mark `processing_records` as `success`, resolve `unmatched_orders`, or persist interactive review overrides after a failed Monarch write.
 - **Cross-account & conflict integrity**: Flag live cross-account state leaks, order-dependent conflict resolution, or broken user-facing recovery commands printed when pending/posted conflicts occur.
 - **Snapshot & undo safety**: Flag Monarch writes in `ApplySingleTransaction` / `ApplySplitTransaction` that bypass pre-mutation snapshot recording (`BuildTransactionSnapshot` / `RecordSnapshot` / `RequireSnapshot`), or `undo` paths that mutate a transaction currently owned by another order (`ActionOwnedByOtherOrder`).
-- **Dry-run isolation**: `-dry-run` MUST NEVER write to Monarch, mark `processing_records` as `success`, resolve `unmatched_orders`, or mutate `item_category_cache`.
+- **Dry-run isolation**: `-dry-run` MUST NEVER write to Monarch, record `transaction_snapshots`, mark `processing_records` as `success`, or write/resolve `unmatched_orders`. (Updating `item_category_cache` with categorizations or saved interactive review choices via `persistReview` is intentional during `-dry-run`, provided `user > learned > llm` precedence is preserved and skipped interactive orders roll back unreviewed LLM guesses.)
 - **Learn precedence**: `internal/application/learn/` must write learned categories exclusively through `UpsertCachedCategoryPreserving` so `user` overrides are never downgraded to `learned`.
 
 ## Explicitly Do NOT Flag
