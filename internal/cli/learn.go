@@ -84,15 +84,7 @@ func learnStdinIsTerminal(r io.Reader) bool {
 }
 
 // HasVerboseFlag scans subcommand args for -verbose / --verbose before FlagSet parsing.
-func HasVerboseFlag(args []string) bool {
-	for _, a := range args {
-		switch a {
-		case "-verbose", "--verbose", "-verbose=true", "--verbose=true", "-verbose=1", "--verbose=1":
-			return true
-		}
-	}
-	return false
-}
+func HasVerboseFlag(args []string) bool { return scanBoolFlag(nil, args, "verbose", false) }
 
 // LearnFlags holds parsed CLI flags for `itemize learn`.
 type LearnFlags struct {
@@ -103,6 +95,7 @@ type LearnFlags struct {
 	IncludeMultiItem bool
 	Verbose          bool
 	JSON             bool
+	jsonHint         bool
 }
 
 // ParseLearnFlags parses and validates CLI flags for `itemize learn`.
@@ -119,18 +112,20 @@ func ParseLearnFlags(args []string, errOut io.Writer) (LearnFlags, error) {
 	fs.BoolVar(&flags.Yes, "yes", false, "Apply without the confirmation prompt")
 	fs.BoolVar(&flags.IncludeMultiItem, "include-multi-item", false, "Also learn from whole-order recategorizations of multi-item orders")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose debug logging")
-	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
-	if err := fs.Parse(args); err != nil {
+	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON output on stdout")
+	err := fs.Parse(args)
+	flags.jsonHint = resolveFlagJSON(fs, args, flags.JSON, err)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return LearnFlags{}, err
 		}
-		return LearnFlags{}, asUsageError(fmt.Errorf("learn: %w", err))
+		return flags, asUsageError(fmt.Errorf("learn: %w", err))
 	}
 	if fs.NArg() > 0 {
-		return LearnFlags{}, asUsageError(fmt.Errorf("learn: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
+		return flags, asUsageError(fmt.Errorf("learn: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	if flags.Days <= 0 {
-		return LearnFlags{}, asUsageError(fmt.Errorf("learn: -days must be positive"))
+		return flags, asUsageError(fmt.Errorf("learn: -days must be positive"))
 	}
 	flags.Provider = strings.TrimSpace(flags.Provider)
 	return flags, nil

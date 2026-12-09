@@ -99,7 +99,7 @@ func RunOwnersCommand(
 	case "clear", "unset":
 		return runOwnersClear(deps, rest, out)
 	default:
-		return fmt.Errorf("owners: unknown subcommand %q (expected list, set, or clear)", sub)
+		return asUsageError(fmt.Errorf("owners: unknown subcommand %q (expected list, set, or clear)", sub))
 	}
 }
 
@@ -113,7 +113,7 @@ func runOwnersList(ctx context.Context, deps OwnersDeps, args []string, out io.W
 		return nil
 	}
 	if len(posArgs) > 0 {
-		return fmt.Errorf("owners list: unexpected arguments: %s", strings.Join(posArgs, " "))
+		return asUsageError(fmt.Errorf("owners list: unexpected arguments: %s", strings.Join(posArgs, " ")))
 	}
 
 	cfg, err := resolveOwnersConfig(deps, ownersPath)
@@ -182,7 +182,7 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 		return nil
 	}
 	if len(posArgs) > 2 {
-		return fmt.Errorf("owners set: expected [target] [owner], got %d arguments", len(posArgs))
+		return asUsageError(fmt.Errorf("owners set: expected [target] [owner], got %d arguments", len(posArgs)))
 	}
 
 	cfg, err := resolveOwnersConfig(deps, ownersPath)
@@ -354,7 +354,7 @@ func runOwnersClear(deps OwnersDeps, args []string, out io.Writer) error {
 		return nil
 	}
 	if len(posArgs) != 1 {
-		return fmt.Errorf("owners clear: expected 1 argument <target> (e.g. amazon:wife)")
+		return asUsageError(fmt.Errorf("owners clear: expected 1 argument <target> (e.g. amazon:wife)"))
 	}
 
 	cfg, err := resolveOwnersConfig(deps, ownersPath)
@@ -385,7 +385,7 @@ func parseOwnersFlags(name, defaultPath string, args []string) (string, []string
 		if errors.Is(err, flag.ErrHelp) {
 			return "", nil, true, nil
 		}
-		return "", nil, false, fmt.Errorf("%s: %w", name, err)
+		return "", nil, false, asUsageError(fmt.Errorf("%s: %w", name, err))
 	}
 	return *filePath, fs.Args(), false, nil
 }
@@ -488,10 +488,10 @@ func collectOwnerTargets(cfg *config.Config, discover func(*config.Config) (targ
 func parseOwnerTargetSpec(cfg *config.Config, specStr string) (ownerTargetRow, error) {
 	specs, err := targets.ParseSpecs(specStr, false)
 	if err != nil {
-		return ownerTargetRow{}, err
+		return ownerTargetRow{}, asUsageError(err)
 	}
 	if len(specs) != 1 {
-		return ownerTargetRow{}, fmt.Errorf("expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", specStr)
+		return ownerTargetRow{}, asUsageError(fmt.Errorf("expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", specStr))
 	}
 	spec := specs[0]
 	if !spec.HasAccount {

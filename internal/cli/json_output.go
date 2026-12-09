@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"strings"
 	"time"
@@ -270,23 +271,10 @@ type AmazonListAccountsJSONOutput struct {
 	Accounts []AmazonAccountJSON `json:"accounts"`
 }
 
-// HasJSONFlag scans subcommand args for -json / --json before FlagSet parsing.
-func HasJSONFlag(args []string) bool {
-	enabled := false
-	for _, a := range args {
-		switch {
-		case a == "-json", a == "--json":
-			enabled = true
-		case strings.HasPrefix(a, "-json="):
-			v := strings.ToLower(strings.TrimPrefix(a, "-json="))
-			enabled = v != "false" && v != "0" && v != "f"
-		case strings.HasPrefix(a, "--json="):
-			v := strings.ToLower(strings.TrimPrefix(a, "--json="))
-			enabled = v != "false" && v != "0" && v != "f"
-		}
-	}
-	return enabled
-}
+// HasJSONFlag scans args for -json / --json when no parsed FlagSet is available
+// (e.g. errors before a subcommand parser runs). Commands with registered flags
+// use resolveFlagJSON via the same scanBoolFlag engine.
+func HasJSONFlag(args []string) bool { return scanBoolFlag(nil, args, "json", true) }
 
 type usageError struct {
 	err error
@@ -314,6 +302,28 @@ type jsonWrittenError struct {
 
 func (e *jsonWrittenError) Error() string { return e.err.Error() }
 func (e *jsonWrittenError) Unwrap() error { return e.err }
+
+type jsonModeError struct {
+	err     error
+	enabled bool
+}
+
+func (e *jsonModeError) Error() string { return e.err.Error() }
+func (e *jsonModeError) Unwrap() error { return e.err }
+
+func wrapJSONMode(err *error, enabled *bool) {
+	if *err != nil && !errors.Is(*err, flag.ErrHelp) {
+		*err = &jsonModeError{err: *err, enabled: *enabled}
+	}
+}
+
+func jsonErrorEnabled(err error, fallbackArgs []string) bool {
+	var jme *jsonModeError
+	if errors.As(err, &jme) {
+		return jme.enabled
+	}
+	return HasJSONFlag(fallbackArgs)
+}
 
 func newEmptyActionRequired() SyncActionRequired {
 	return SyncActionRequired{

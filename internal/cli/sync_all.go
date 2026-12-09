@@ -33,6 +33,7 @@ type MultiSyncFlags struct {
 	Verbose      bool
 	FailFast     bool
 	JSON         bool
+	jsonHint     bool
 }
 
 // ParseMultiSyncFlags parses CLI arguments for `itemize sync`.
@@ -59,7 +60,7 @@ func ParseMultiSyncFlags(args []string, errOut io.Writer) (MultiSyncFlags, error
 	fs.BoolVar(&flags.ReviewLow, "review-low", false, "Like -interactive, but only prompt for orders with a low-confidence LLM item")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Enable debug diagnostics on stderr")
 	fs.BoolVar(&flags.FailFast, "fail-fast", false, "Stop on first target error instead of continuing remaining targets")
-	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
+	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON output on stdout")
 	fs.StringVar(&orderID, "order-id", "", "Not supported on itemize sync; use single-provider command")
 
 	fs.Usage = func() {
@@ -91,14 +92,16 @@ Examples:
 `)
 	}
 
-	if err := fs.Parse(args); err != nil {
-		return MultiSyncFlags{}, err
+	err := fs.Parse(args)
+	flags.jsonHint = resolveFlagJSON(fs, args, flags.JSON, err)
+	if err != nil {
+		return flags, err
 	}
 	if fs.NArg() > 0 {
-		return MultiSyncFlags{}, fmt.Errorf("unexpected positional arguments (%s); use -providers <list> to filter targets", strings.Join(fs.Args(), " "))
+		return flags, fmt.Errorf("unexpected positional arguments (%s); use -providers <list> to filter targets", strings.Join(fs.Args(), " "))
 	}
 	if strings.TrimSpace(orderID) != "" {
-		return MultiSyncFlags{}, fmt.Errorf("-order-id is only supported on single-provider commands (run 'itemize <provider> -order-id %s')", orderID)
+		return flags, fmt.Errorf("-order-id is only supported on single-provider commands (run 'itemize <provider> -order-id %s')", orderID)
 	}
 
 	fs.Visit(func(f *flag.Flag) {
@@ -113,10 +116,10 @@ Examples:
 	})
 
 	if flags.DaysOverride != nil && *flags.DaysOverride <= 0 {
-		return MultiSyncFlags{}, fmt.Errorf("-days must be greater than 0 (got %d)", *flags.DaysOverride)
+		return flags, fmt.Errorf("-days must be greater than 0 (got %d)", *flags.DaysOverride)
 	}
 	if flags.MaxOverride != nil && *flags.MaxOverride < 0 {
-		return MultiSyncFlags{}, fmt.Errorf("-max cannot be negative (got %d)", *flags.MaxOverride)
+		return flags, fmt.Errorf("-max cannot be negative (got %d)", *flags.MaxOverride)
 	}
 
 	return flags, nil

@@ -12,6 +12,33 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-09: CLI usage exit codes, provider `-cookie-file` scoping, cache help, and JSON/verbose flag detection (issue #224)
+
+**Description:**
+Several CLI contract defects had drifted across `internal/cli/`:
+1. Non-empty `-cookie-file` on Walmart, Costco, or Target fell through to mutating `cfg.Providers.Amazon.CookieFile`, an empty `-cookie-file=` override cleared an existing configured path, and non-Amazon provider error paths forwarded `cfg.Providers.Amazon.CookieFile` to error formatting.
+2. `doctor` flag/filter errors bypassed the `-json` error contract and returned exit 1 instead of `ExitCodeUsage` (2); `undo` and `owners` argument/target syntax errors also returned exit 1 instead of exit 2.
+3. `cache -h`, `cache --help`, and `cache help` were rejected as unknown subcommands and opened SQLite first.
+4. `HasJSONFlag` and `HasVerboseFlag` diverged on repeated/boolean spellings and did not stop at `--`; raw `HasJSONFlag` scans mistook `--` or `-json` consumed as a string flag's value for a terminator or flag; Go's default `flag.BoolVar` clobbered prior `-json` state on repeated malformed values; and `auth` passed `HasVerboseFlag` to `NewLogger` even though `auth` does not support `-verbose`, allowing malformed or flag-like `-model` values to promote logging to debug.
+
+**Test Case:**
+- `internal/cli/issue224_test.go` (`TestIssue224CLIContracts`, `TestIssue224BooleanSpellings`, `TestIssue224ProductionArgumentErrors`, `TestIssue224DoctorJSONParseError`, `TestIssue224DoctorPositionalBoundary`, `TestIssue224SupportedCookieFiles`, `TestDoctorMalformedRepeatedJSONFlag`, `TestDoctorJSONHintRespectsFlagValues`, `TestProviderJSONHintRespectsFlagValues`, `TestReviewHistoryJSONFlagValue`, `TestReviewOwnersMalformedTargetIsUsage`, `TestReviewProviderCookieErrorContext`, `TestIssue224AuthLoginParseErrorPreservesJSONMode`, `TestIssue224VerboseFlagSafetyAndAuthLogger`, `TestIssue224JSONHintAfterConsumedTerminatorAcrossCommands`, `TestIssue224UnmatchedStorageInitPreservesJSONMode`)
+- Updated `internal/cli/router_test.go` doctor usage exit-code assertions (`ExitCodeUsage`).
+
+**Root Cause:**
+Each CLI command added ad-hoc flag scanning and error printing rather than sharing a single flag-aware JSON mode resolver and exit-code error printer, while provider routing lacked explicit `-cookie-file` presence tracking and defaulted cookie-file writes/error hints to Amazon.
+
+**Fix Applied:**
+- Tracked `-cookie-file` presence (`SyncFlags.CookieFileSet`), rejected unsupported providers before loading config, scoped non-empty overrides to Amazon/Home Depot, and used `providerCookieFile(cfg, providerName)` on provider error paths.
+- Classified `doctor`, `undo`, `owners`, and `auth` flag/argument/target syntax errors as `usageError` and unified CLI stderr error printing behind `errorCodef`/`errorf` in `internal/cli/router.go`.
+- Handled `cache -h`, `--help`, and `help` via `PrintUsage` before storage initialization in `internal/cli/router.go`.
+- Unified boolean flag scanning into one parameterized `scanBoolFlag(fs, args, name, defaultOnInvalid)` (`defaultOnInvalid` true only for JSON, never for verbose), disabled verbose logger promotion on `auth`, consolidated flag/positional splitting on `parseFlagsAndPositionals` across `auth`, `status`, `history`, and `unmatched dismiss`, deferred `unmatched` SQLite initialization until after flag parsing so storage errors retain parsed JSON mode, and shared `preservingBoolFlag`, `resolveFlagJSON`, and `jsonModeError` across all JSON-capable commands.
+
+**Verification:**
+- All regression tests failed before their fixes and pass with `go test -race ./...`, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
 ### 2026-12-08: Walmart and Amazon syncs overwrote transactions that already had splits
 
 **Description:**
