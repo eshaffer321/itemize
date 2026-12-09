@@ -733,8 +733,10 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_ResumesInterruptedConsolidati
 		{ID: "undeleted-extra", Amount: -64.22, Date: walmartToMonarchDate(orderDate)},
 	}
 	usedTxnIDs := make(map[string]bool)
+	// The interrupted sync recorded which charge its merge left undeleted.
+	ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "partially-consolidated", Undeleted: []string{"undeleted-extra"}, Total: 70.28}, txns)
 
-	result, err := handler.ProcessOrder(context.Background(), order, txns, usedTxnIDs, nil, nil, true)
+	result, err := handler.ProcessOrder(ctx, order, txns, usedTxnIDs, nil, nil, true)
 
 	require.NoError(t, err)
 	assert.True(t, result.Processed)

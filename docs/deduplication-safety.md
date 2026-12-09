@@ -47,12 +47,12 @@ if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns..
   credits.
 - This check happens **even if database tracking is missing**
 - Cannot be bypassed, not even with `-force` (built-in safety)
-- Only the split transaction stays reserved for the run, except in Walmart's interrupted-merge
-  recovery. There the primary carries the order's merge note, and the other transactions match its
-  original charges by amount and date. All stay reserved, as on the resume path. Itemize also logs a
-  warning naming them as possible leftovers: a deletion that failed earlier can leave a charge
-  counted twice next to the merged amount, but a match by amount and date can also be an unrelated
-  charge, so check each in Monarch before deleting it. Itemize won't clean up a set with splits.
+- Only the split transaction stays reserved for the run, except for an unfinished merge (Walmart
+  and Amazon). There the merged transaction stays reserved along with the charges the failed sync
+  recorded as undeleted, or, when nothing was recorded, the transactions that match the merge
+  note's other charges by amount and date. Itemize also logs a warning naming them as possible
+  leftovers: a deletion that failed earlier can leave a charge counted twice next to the merged
+  amount, so check each in Monarch before deleting it. Itemize won't clean up a set with splits.
   The orchestrator marks the split transaction (`markSkippedSplit`) so that, if a Costco, Target
   or Home Depot order made those splits, it can still recover them
 - A Walmart order whose purchase is already split skips its refunds too. A split refund credit

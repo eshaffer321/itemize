@@ -40,7 +40,7 @@ Based on independent code review, the following critical improvements were incor
 
 ### Important Fix #5: Partial Consolidation Failure Handling
 **Problem:** No recovery if update succeeds but delete fails.
-**Solution (as built, #217):** The handler stops with an error naming the undeleted transactions, and nothing is stored. The merged transaction keeps its merge note, which lists the merged charges, so the next sync deletes the leftovers before splitting.
+**Solution (as built, #217):** The handler stops with an error naming the undeleted transactions, before categorizing, so the merged transaction keeps its merge note. The orchestrator stores the merged transaction's ID and the undeleted IDs with the failed order (`multi_delivery_data`, `unfinished_merge`). The next sync deletes those of them that Monarch still has, by ID, then splits the merged transaction. A recorded ID missing from the run's transaction list is looked up in Monarch, and taken as deleted only when Monarch reports it not found. The same record covers a failed update of the first transaction (every other charge is recorded, and the merge is redone if the update never landed) and a split that failed after the merge finished. When nothing is recorded (an older merge, or a reset database), itemize names the transactions that match the merge note's other charges by amount and date, and deletes none of them.
 
 ### Important Fix #6: Comprehensive Test Coverage
 **Added test cases for:** Malformed ledger data, sum mismatches, user manual edits, duplicate match prevention.

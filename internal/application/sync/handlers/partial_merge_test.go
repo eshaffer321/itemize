@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 // reports in FailedDeletions.
 type mergeFake struct {
 	undeletable map[string]bool
+	updateErr   error // returned before anything changes, like a failed update of the first transaction
 	calls       [][]string
 	totals      []float64
 	merged      *monarch.Transaction
@@ -36,6 +38,9 @@ func (f *mergeFake) ConsolidateTransactions(_ context.Context, txns []*monarch.T
 	}
 	f.calls = append(f.calls, ids)
 	f.totals = append(f.totals, order.GetTotal())
+	if f.updateErr != nil {
+		return nil, f.updateErr
+	}
 
 	merged := *txns[0]
 	if !strings.HasPrefix(merged.Notes, "Multi-delivery order (") {
@@ -93,9 +98,9 @@ func (e *mergeEnv) leftovers(txns []*monarch.Transaction) []*monarch.Transaction
 }
 
 // assertStoppedAfterPartialMerge checks that a handler whose merge left
-// charges undeleted reports it and writes nothing more to Monarch, so the
-// merged transaction keeps the merge note a later sync resumes from.
-func assertStoppedAfterPartialMerge(t *testing.T, e *mergeEnv, res *ProcessResult, err error, merged string, undeleted ...string) {
+// charges undeleted reports exactly which, for the orchestrator to record, and
+// writes nothing more to Monarch. It returns the merge to record.
+func assertStoppedAfterPartialMerge(t *testing.T, e *mergeEnv, res *ProcessResult, err error, merged string, undeleted ...string) UnfinishedMerge {
 	t.Helper()
 	require.Error(t, err)
 	assert.Nil(t, res)
@@ -103,8 +108,19 @@ func assertStoppedAfterPartialMerge(t *testing.T, e *mergeEnv, res *ProcessResul
 	for _, id := range undeleted {
 		assert.Contains(t, err.Error(), id)
 	}
+	var unfinished *UnfinishedMergeError
+	require.ErrorAs(t, err, &unfinished)
+	assert.Equal(t, merged, unfinished.Merged)
+	assert.Equal(t, undeleted, unfinished.Undeleted)
 	assert.Empty(t, e.mon.updateTxn, "no category or notes write over the merge note")
 	assert.Empty(t, e.mon.updateSplits, "no split of a half-merged transaction")
+	return unfinished.UnfinishedMerge
+}
+
+// nextSync is the context the orchestrator gives the handler on the sync after
+// one that recorded merge: present are the merge's transactions Monarch still has.
+func nextSync(merge UnfinishedMerge, present ...*monarch.Transaction) context.Context {
+	return WithUnfinishedMerge(context.Background(), merge, present)
 }
 
 var mergeItems = []providers.OrderItem{
@@ -154,13 +170,14 @@ func TestWalmartHandler_PartialMerge_StopsAndNextSyncFinishesIt(t *testing.T) {
 
 	res, err := e.walmart().ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
 
-	assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
+	merge := assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
 	assert.Zero(t, e.cat.calls, "nothing is categorized against a half-merged transaction")
+	assert.InDelta(t, 100, merge.Total, 0.001)
 
 	// Next sync: Monarch has the merged $100 transaction and the $20 leftover.
 	e.merger.undeletable = nil
 	used := map[string]bool{}
-	res, err = e.walmart().ProcessOrder(context.Background(), order, []*monarch.Transaction{e.merger.merged, txns[2]}, used, rvCategories, nil, false)
+	res, err = e.walmart().ProcessOrder(nextSync(merge, e.merger.merged, txns[2]), order, []*monarch.Transaction{e.merger.merged, txns[2]}, used, rvCategories, nil, false)
 
 	require.NoError(t, err)
 	assert.True(t, res.Processed)
@@ -194,11 +211,12 @@ func TestWalmartHandler_PartialAggregateMerge_StopsAndNextSyncFinishesIt(t *test
 
 	require.Len(t, e.merger.calls, 1)
 	require.Len(t, e.merger.failed, 1)
-	assertStoppedAfterPartialMerge(t, e, res, err, e.merger.merged.ID, e.merger.failed...)
+	merge := assertStoppedAfterPartialMerge(t, e, res, err, e.merger.merged.ID, e.merger.failed...)
 
 	leftover := e.leftovers(txns)
 	e.merger.undeletable = nil
-	res, err = e.walmart().ProcessOrder(context.Background(), order, append([]*monarch.Transaction{e.merger.merged}, leftover...), map[string]bool{}, rvCategories, nil, false)
+	present := append([]*monarch.Transaction{e.merger.merged}, leftover...)
+	res, err = e.walmart().ProcessOrder(nextSync(merge, present...), order, present, map[string]bool{}, rvCategories, nil, false)
 
 	require.NoError(t, err)
 	assert.True(t, res.Processed)
@@ -213,17 +231,71 @@ func TestWalmartHandler_PartialMergeDuringResume_Stops(t *testing.T) {
 	order, txns := walmartThreeChargeOrder(now)
 	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.charges), Date: walmartToMonarchDate(now)}
 	e := newMergeEnv("t20")
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100}
 
-	res, err := e.walmart().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, txns[2]}, map[string]bool{}, rvCategories, nil, false)
+	res, err := e.walmart().ProcessOrder(nextSync(merge, merged, txns[2]), order, []*monarch.Transaction{merged, txns[2]}, map[string]bool{}, rvCategories, nil, false)
 
 	require.Len(t, e.merger.calls, 1)
 	assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
 }
 
-// The first charge's transaction became the merged one, so a transaction that
-// matches the first charge now can only be unrelated and must not be deleted
-// as a leftover.
-func TestWalmartHandler_ResumeLeavesMatchForFirstChargeAlone(t *testing.T) {
+// Regression (#217, review): the recorded leftover was deleted after all, and
+// an unrelated charge for the same amount from the same store is in Monarch.
+// Only recorded charges are deleted, so the merged transaction is split and
+// the unrelated charge is left alone.
+func TestWalmartHandler_RecordedMerge_DeletesOnlyRecordedCharges(t *testing.T) {
+	now := time.Now()
+	order, _ := walmartThreeChargeOrder(now)
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.charges), Date: walmartToMonarchDate(now)}
+	unrelated := &monarch.Transaction{ID: "unrelated-20", Amount: -20, Date: walmartToMonarchDate(now.AddDate(0, 0, 2))}
+	e := newMergeEnv()
+	used := map[string]bool{}
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100}
+
+	res, err := e.walmart().ProcessOrder(nextSync(merge, merged), order, []*monarch.Transaction{merged, unrelated}, used, rvCategories, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, res.Processed, res.SkipReason)
+	assert.Empty(t, e.merger.calls, "nothing left to delete")
+	assert.Equal(t, []string{"t50"}, e.mon.updateSplits)
+	assert.False(t, used["unrelated-20"])
+}
+
+// Regression (#217, review): Walmart's aggregate fallback can merge a charge
+// that posted up to 10 days after the order, past the 5-day window the old
+// resume searched. The recorded IDs find it wherever it is.
+func TestWalmartHandler_AggregateLeftoverPastMatchWindow_IsFinishedFromRecord(t *testing.T) {
+	now := time.Now().AddDate(0, 0, -12)
+	order := &walmartTestOrder{
+		id: "W-LATE", date: now, total: 100, subtotal: 92, tax: 8, isMultiDeliver: true,
+		charges: []float64{60, 40}, // the bank charged $70 + $30 instead
+		items:   mergeItems,
+	}
+	txns := []*monarch.Transaction{
+		{ID: "b70", Amount: -70, Date: walmartToMonarchDate(now)},
+		{ID: "b30", Amount: -30, Date: walmartToMonarchDate(now.AddDate(0, 0, 8))},
+	}
+	e := newMergeEnv("b30")
+
+	res, err := e.walmart().ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+
+	require.Len(t, e.merger.calls, 1)
+	merge := assertStoppedAfterPartialMerge(t, e, res, err, "b70", "b30")
+
+	e.merger.undeletable = nil
+	res, err = e.walmart().ProcessOrder(nextSync(merge, e.merger.merged, txns[1]), order, []*monarch.Transaction{e.merger.merged, txns[1]}, map[string]bool{}, rvCategories, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, res.Processed, res.SkipReason)
+	require.Len(t, e.merger.calls, 2)
+	assert.Equal(t, []string{"b70", "b30"}, e.merger.calls[1])
+	assert.Equal(t, []string{"b70"}, e.mon.updateSplits)
+}
+
+// Without a record (the merge predates it, or the database was reset),
+// itemize can only match the merge note's other charges by amount and date.
+// It names them for the user to check and deletes nothing.
+func TestWalmartHandler_UnrecordedMerge_ReportsPossibleLeftovers(t *testing.T) {
 	now := time.Now()
 	order, txns := walmartThreeChargeOrder(now)
 	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.charges), Date: walmartToMonarchDate(now)}
@@ -233,11 +305,108 @@ func TestWalmartHandler_ResumeLeavesMatchForFirstChargeAlone(t *testing.T) {
 
 	res, err := e.walmart().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, unrelated, txns[2]}, used, rvCategories, nil, false)
 
-	require.NoError(t, err)
-	assert.True(t, res.Processed)
-	require.Len(t, e.merger.calls, 1)
-	assert.Equal(t, []string{"t50", "t20"}, e.merger.calls[0])
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "t20")
+	assert.NotContains(t, err.Error(), "unrelated-50", "the first charge's transaction became the merged one")
+	assert.Empty(t, e.merger.calls, "nothing is deleted on a guess")
+	assert.Empty(t, e.mon.updateSplits)
+	assert.True(t, used["t50"])
+	assert.True(t, used["t20"], "held for the run, so no other order splits it")
 	assert.False(t, used["unrelated-50"])
+}
+
+// A merge that finished, with nothing recorded, is split.
+func TestWalmartHandler_UnrecordedFinishedMerge_IsSplit(t *testing.T) {
+	now := time.Now()
+	order, _ := walmartThreeChargeOrder(now)
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.charges), Date: walmartToMonarchDate(now)}
+	e := newMergeEnv()
+
+	res, err := e.walmart().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged}, map[string]bool{}, rvCategories, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, res.Processed, res.SkipReason)
+	assert.Empty(t, e.merger.calls)
+	assert.Equal(t, []string{"t50"}, e.mon.updateSplits)
+}
+
+// The update of the first transaction failed, perhaps after reaching Monarch.
+// Every other charge is recorded as undeleted: the next sync deletes them if
+// the update landed, and otherwise merges the charges again.
+func TestWalmartHandler_FailedMergeUpdate_IsFinishedOrRedone(t *testing.T) {
+	now := time.Now()
+	order, txns := walmartThreeChargeOrder(now)
+	e := newMergeEnv()
+	e.merger.updateErr = errors.New("gateway timeout")
+
+	res, err := e.walmart().ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+
+	merge := assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t30", "t20")
+	assert.ErrorIs(t, err, e.merger.updateErr)
+	e.merger.updateErr = nil
+
+	t.Run("update landed", func(t *testing.T) {
+		e := newMergeEnv()
+		landed := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.charges), Date: txns[0].Date}
+		res, err := e.walmart().ProcessOrder(nextSync(merge, landed, txns[1], txns[2]), order, []*monarch.Transaction{landed, txns[1], txns[2]}, map[string]bool{}, rvCategories, nil, false)
+		require.NoError(t, err)
+		assert.True(t, res.Processed, res.SkipReason)
+		assert.Equal(t, [][]string{{"t50", "t30", "t20"}}, e.merger.calls)
+	})
+	t.Run("update lost", func(t *testing.T) {
+		e := newMergeEnv()
+		res, err := e.walmart().ProcessOrder(nextSync(merge, txns...), order, txns, map[string]bool{}, rvCategories, nil, false)
+		require.NoError(t, err)
+		assert.True(t, res.Processed, res.SkipReason)
+		assert.Equal(t, [][]string{{"t50", "t30", "t20"}}, e.merger.calls)
+		assert.InDelta(t, 100, e.merger.totals[0], 0.001)
+	})
+}
+
+// A split that fails after the merge finished records the merged transaction,
+// so the next sync splits it by ID.
+func TestWalmartHandler_SplitFailureAfterMerge_RecordsMergedTransaction(t *testing.T) {
+	now := time.Now()
+	order, txns := walmartThreeChargeOrder(now)
+	e := newMergeEnv()
+	failure := errors.New("splits rejected")
+	h := NewWalmartHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), e.merger, splitter.NewSplitter(e.cat), &failingSplits{rvMonarch: e.mon, err: failure}, nil)
+
+	res, err := h.ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.ErrorIs(t, err, failure)
+	var unfinished *UnfinishedMergeError
+	require.ErrorAs(t, err, &unfinished)
+	assert.Equal(t, UnfinishedMerge{Merged: "t50", Total: 100}, unfinished.UnfinishedMerge)
+}
+
+// A recorded leftover that another order now claims is not deleted.
+func TestWalmartHandler_RecordedChargeClaimedByAnotherOrder_Stops(t *testing.T) {
+	now := time.Now()
+	order, txns := walmartThreeChargeOrder(now)
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.charges), Date: walmartToMonarchDate(now)}
+	e := newMergeEnv()
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100}
+
+	res, err := e.walmart().ProcessOrder(nextSync(merge, merged, txns[2]), order, []*monarch.Transaction{merged, txns[2]}, map[string]bool{"t20": true}, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "t20")
+	assert.Empty(t, e.merger.calls)
+	assert.Empty(t, e.mon.updateSplits)
+}
+
+type failingSplits struct {
+	*rvMonarch
+	err error
+}
+
+func (f *failingSplits) UpdateSplits(context.Context, string, []*monarch.TransactionSplit) error {
+	return f.err
 }
 
 // Regression (#217): the same partial merge for an Amazon order.
@@ -248,13 +417,13 @@ func TestAmazonHandler_PartialMerge_StopsAndNextSyncFinishesIt(t *testing.T) {
 
 	res, err := e.amazon().ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
 
-	assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
+	merge := assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
 	assert.Zero(t, e.cat.calls, "nothing is categorized against a half-merged transaction")
 
 	// Next sync: Monarch has the merged $100 transaction and the $20 leftover.
 	e.merger.undeletable = nil
 	used := map[string]bool{}
-	res, err = e.amazon().ProcessOrder(context.Background(), order, []*monarch.Transaction{e.merger.merged, txns[2]}, used, rvCategories, nil, false)
+	res, err = e.amazon().ProcessOrder(nextSync(merge, e.merger.merged, txns[2]), order, []*monarch.Transaction{e.merger.merged, txns[2]}, used, rvCategories, nil, false)
 
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -307,7 +476,7 @@ func TestAmazonHandler_FinishedMergeIsSplitOnNextSync(t *testing.T) {
 	assert.True(t, used["t50"])
 }
 
-func TestAmazonHandler_ResumeLeavesMatchForFirstChargeAlone(t *testing.T) {
+func TestAmazonHandler_UnrecordedMerge_ReportsPossibleLeftovers(t *testing.T) {
 	now := time.Now()
 	order, txns := amazonThreeChargeOrder(now)
 	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
@@ -317,12 +486,49 @@ func TestAmazonHandler_ResumeLeavesMatchForFirstChargeAlone(t *testing.T) {
 
 	res, err := e.amazon().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, unrelated, txns[2]}, used, rvCategories, nil, false)
 
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "t20")
+	assert.NotContains(t, err.Error(), "unrelated-50")
+	assert.Empty(t, e.merger.calls, "nothing is deleted on a guess")
+	assert.Empty(t, e.mon.updateSplits)
+	assert.True(t, used["t20"])
+	assert.False(t, used["unrelated-50"])
+}
+
+func TestAmazonHandler_RecordedMerge_DeletesOnlyRecordedCharges(t *testing.T) {
+	now := time.Now()
+	order, _ := amazonThreeChargeOrder(now)
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
+	unrelated := &monarch.Transaction{ID: "unrelated-20", Amount: -20, Date: toMonarchDate(now.AddDate(0, 0, 2))}
+	e := newMergeEnv()
+	used := map[string]bool{}
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100}
+
+	res, err := e.amazon().ProcessOrder(nextSync(merge, merged), order, []*monarch.Transaction{merged, unrelated}, used, rvCategories, nil, false)
+
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	assert.True(t, res.Processed, res.SkipReason)
-	require.Len(t, e.merger.calls, 1)
-	assert.Equal(t, []string{"t50", "t20"}, e.merger.calls[0])
-	assert.False(t, used["unrelated-50"])
+	assert.Empty(t, e.merger.calls)
+	assert.Equal(t, []string{"t50"}, e.mon.updateSplits)
+	assert.False(t, used["unrelated-20"])
+}
+
+// Regression (#217, review): the merge note lists Monarch's amounts, which
+// can be a cent off Amazon's reported charges. The merge is still found.
+func TestAmazonHandler_MergeNoteACentOff_IsStillFound(t *testing.T) {
+	now := time.Now()
+	order, _ := amazonThreeChargeOrder(now)
+	merged := &monarch.Transaction{ID: "t50", Amount: -100.01, Notes: MergeNote([]float64{50.01, 30, 20}), Date: toMonarchDate(now)}
+	e := newMergeEnv()
+
+	res, err := e.amazon().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged}, map[string]bool{}, rvCategories, nil, false)
+
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	assert.True(t, res.Processed, res.SkipReason)
+	assert.Equal(t, []string{"t50"}, e.mon.updateSplits)
 }
 
 // Review of a resumed merge previews the merged transaction, which already
@@ -339,7 +545,9 @@ func TestAmazonHandler_ResumeReviewPreviewsMergedTotal(t *testing.T) {
 		return ReviewDecision{Action: ReviewApprove}, nil
 	}, ReviewPolicy{})
 
-	res, err := h.ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, txns[2]}, map[string]bool{}, rvCategories, nil, false)
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100}
+
+	res, err := h.ProcessOrder(nextSync(merge, merged, txns[2]), order, []*monarch.Transaction{merged, txns[2]}, map[string]bool{}, rvCategories, nil, false)
 
 	require.NoError(t, err)
 	require.NotNil(t, res)
@@ -364,4 +572,49 @@ func TestAmazonHandler_OtherOrdersMergeIsNotResumed(t *testing.T) {
 	assert.Equal(t, "could not find all transactions: expected 3, found 0", res.SkipReason)
 	assert.Empty(t, e.merger.calls)
 	assert.Empty(t, used)
+}
+
+// The merged transaction of a recorded merge was split by hand. Itemize
+// leaves it alone and holds the recorded charges for the run.
+func TestWalmartHandler_RecordedMergeAlreadySplit_HoldsAndSkips(t *testing.T) {
+	now := time.Now()
+	order, txns := walmartThreeChargeOrder(now)
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, HasSplits: true, Date: walmartToMonarchDate(now)}
+	e := newMergeEnv()
+	used := map[string]bool{}
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100}
+
+	res, err := e.walmart().ProcessOrder(nextSync(merge, merged, txns[2]), order, []*monarch.Transaction{merged, txns[2]}, used, rvCategories, nil, false)
+
+	require.NoError(t, err)
+	assert.True(t, IsAlreadySplit(res))
+	assert.Empty(t, e.merger.calls)
+	assert.Empty(t, e.mon.updateSplits)
+	assert.True(t, used["t50"])
+	assert.True(t, used["t20"])
+}
+
+func TestAmazonHandler_SplitFailureAfterMerge_RecordsMergedTransaction(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	e := newMergeEnv()
+	failure := errors.New("splits rejected")
+	h := NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), e.merger, splitter.NewSplitter(e.cat), &failingSplits{rvMonarch: e.mon, err: failure}, nil)
+
+	res, err := h.ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.ErrorIs(t, err, failure)
+	var unfinished *UnfinishedMergeError
+	require.ErrorAs(t, err, &unfinished)
+	assert.Equal(t, UnfinishedMerge{Merged: "t50", Total: 100}, unfinished.UnfinishedMerge)
+
+	// A failure before anything was merged records nothing.
+	single, singleTxns := amazonThreeChargeOrder(now)
+	single.bankCharges = []float64{100}
+	single.chargeDates = nil
+	_, err = h.ProcessOrder(context.Background(), single, []*monarch.Transaction{{ID: "t100", Amount: -100, Date: singleTxns[0].Date}}, map[string]bool{}, rvCategories, nil, false)
+	require.ErrorIs(t, err, failure)
+	assert.False(t, errors.As(err, &unfinished))
 }

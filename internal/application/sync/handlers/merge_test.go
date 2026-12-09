@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,21 +41,50 @@ func TestMergeCharges_ReturnsConsolidatorError(t *testing.T) {
 
 	assert.ErrorIs(t, err, failure)
 	assert.Nil(t, merged)
+	var unfinished *UnfinishedMergeError
+	assert.False(t, errors.As(err, &unfinished), "with no transactions there is no merge to record")
 }
 
-// A transaction with a merge note is an unfinished merge for this order only
-// if it carries the order's total. A near-total match is someone else's.
-func TestUnfinishedMerge_RequiresOrderTotal(t *testing.T) {
+// A recorded merge is resumed only while the merged transaction carries the
+// merged total: otherwise the merge never reached Monarch.
+func TestRecordedMerge_RequiresMergedTotal(t *testing.T) {
 	now := time.Now()
 	order, txns := amazonThreeChargeOrder(now)
 	primary := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
-	m := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100.05}
 
-	assert.Nil(t, unfinishedMerge(m, order, primary, txns, map[string]bool{}, 100.05, nil))
+	set, err := recordedMerge(nextSync(merge, primary, txns[1], txns[2]), map[string]bool{})
+	require.NoError(t, err)
+	assert.Nil(t, set)
 
-	set := unfinishedMerge(m, order, primary, txns, map[string]bool{}, 100, nil)
+	merge.Total = 100
+	set, err = recordedMerge(nextSync(merge, primary, txns[1], txns[2]), map[string]bool{})
+	require.NoError(t, err)
 	require.Len(t, set, 3)
 	assert.Equal(t, []string{"t50", "t30", "t20"}, []string{set[0].ID, set[1].ID, set[2].ID})
+
+	set, err = recordedMerge(nextSync(merge, primary, txns[1], txns[2]), map[string]bool{"t50": true})
+	require.NoError(t, err)
+	assert.Nil(t, set, "the merged transaction is another order's now")
+
+	set, err = recordedMerge(context.Background(), map[string]bool{})
+	require.NoError(t, err)
+	assert.Nil(t, set, "nothing recorded")
+}
+
+func TestUnfinishedMergeError(t *testing.T) {
+	partial := &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}}}
+	assert.Contains(t, partial.Error(), "could not delete t30, t20")
+	assert.NoError(t, partial.Unwrap())
+
+	failure := errors.New("update failed")
+	wrapped := &UnfinishedMergeError{Err: failure}
+	assert.Equal(t, "update failed", wrapped.Error())
+	assert.ErrorIs(t, wrapped, failure)
+
+	assert.Same(t, partial, failedAfterMerge(&monarch.Transaction{ID: "x"}, partial), "not wrapped twice")
+	assert.NoError(t, failedAfterMerge(&monarch.Transaction{ID: "x"}, nil))
+	assert.Same(t, failure, failedAfterMerge(nil, failure))
 }
 
 // An old transaction that happens to carry the same merge note is outside the

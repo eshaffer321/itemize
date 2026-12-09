@@ -133,8 +133,10 @@ func convertSplitsWithDetails(splits []*monarch.TransactionSplit, res *handlers.
 // Recording and audit trail functions for the sync orchestrator.
 // These handle persisting processing results and API call logs to storage.
 
-// recordError records a processing error to storage
-func (o *Orchestrator) recordError(order providers.Order, errorMsg string, result *handlers.ProcessResult) {
+// recordError records a processing error to storage. merge is the unfinished
+// merge the failure left, if any; otherwise the order keeps the one its record
+// already has.
+func (o *Orchestrator) recordError(order providers.Order, errorMsg string, result *handlers.ProcessResult, merge *handlers.UnfinishedMerge) {
 	if o.storage != nil {
 		record := &storage.ProcessingRecord{
 			RunID:         o.runID,
@@ -158,6 +160,10 @@ func (o *Orchestrator) recordError(order providers.Order, errorMsg string, resul
 			record.MonarchNotes = result.MonarchNotes
 		}
 		o.populateRecordAudit(order, record)
+		if err := o.keepUnfinishedMerge(record, merge); err != nil {
+			o.logger.Error("Not saving error record, which could lose the order's unfinished merge", "order_id", order.GetID(), "error", err)
+			return
+		}
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save error record", "order_id", order.GetID(), "error", err)
 		}
@@ -184,6 +190,10 @@ func (o *Orchestrator) recordPending(order providers.Order, reason string) {
 			Items:         convertOrderItems(order.GetItems()),
 		}
 		o.populateRecordAudit(order, record)
+		if err := o.keepUnfinishedMerge(record, nil); err != nil {
+			o.logger.Error("Not saving pending record, which could lose the order's unfinished merge", "order_id", order.GetID(), "error", err)
+			return
+		}
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save pending record", "order_id", order.GetID(), "error", err)
 		}
@@ -262,6 +272,13 @@ func (o *Orchestrator) recordSuccessWithResult(
 		}
 
 		o.populateRecordAudit(order, record)
+		if dryRun {
+			// A dry run changed nothing in Monarch, so an unfinished merge is still there.
+			if err := o.keepUnfinishedMerge(record, nil); err != nil {
+				o.logger.Error("Not saving dry-run record, which could lose the order's unfinished merge", "order_id", order.GetID(), "error", err)
+				return false
+			}
+		}
 
 		if o.claims != nil {
 			delete(o.claims.unsaved, order.GetID())

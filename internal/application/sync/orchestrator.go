@@ -2,12 +2,14 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -27,7 +29,12 @@ func (o *Orchestrator) handleResult(
 	if err != nil {
 		o.logger.Error("Handler error", "order_id", order.GetID(), "error", err)
 		if !opts.DryRun {
-			o.recordError(order, err.Error(), nil)
+			var unfinished *handlers.UnfinishedMergeError
+			var merge *handlers.UnfinishedMerge
+			if errors.As(err, &unfinished) {
+				merge = &unfinished.UnfinishedMerge
+			}
+			o.recordError(order, err.Error(), nil, merge)
 		}
 		return false, false, &report, err
 	}
@@ -82,7 +89,7 @@ func (o *Orchestrator) handleResult(
 		}
 		o.logger.Warn("Order skipped", "order_id", order.GetID(), "reason", result.SkipReason)
 		if !opts.DryRun {
-			o.recordError(order, result.SkipReason, result)
+			o.recordError(order, result.SkipReason, result, nil)
 		}
 		return false, false, &report, fmt.Errorf("skipped: %s", result.SkipReason)
 	}
@@ -130,8 +137,11 @@ func (o *Orchestrator) processOrderWithReport(
 	// order-level deduplication guard. -force skips this, except for an order
 	// whose transaction is or may be another order's: that is reported, not decided.
 	contested := o.claims != nil && o.claims.contested[order.GetID()]
+	var stored *storage.ProcessingRecord
+	storedLoaded := false
 	if (!opts.Force || contested) && o.storage != nil {
 		record, err := o.storage.GetRecord(order.GetID())
+		stored, storedLoaded = record, err == nil
 		if err != nil {
 			r := OrderReport{
 				OrderID:    order.GetID(),
@@ -215,6 +225,28 @@ func (o *Orchestrator) processOrderWithReport(
 			o.logger.Warn("Cannot confirm that itemize made these splits; leaving them alone and skipping the order", "order_id", order.GetID(), "transaction_id", notOurs.ID)
 			result := &handlers.ProcessResult{Transaction: notOurs, Skipped: true, SkipReason: handlers.SkipReasonAlreadySplit}
 			return o.handleResult(order, result, nil, monarchCategories, opts)
+		}
+	}
+
+	// An earlier sync may have merged the order's charges and failed before
+	// splitting it. -force does not skip this: the merge is in Monarch either way.
+	if o.storage != nil {
+		var err error
+		if !storedLoaded {
+			stored, err = o.storage.GetRecord(order.GetID())
+		}
+		if err == nil {
+			ctx, err = o.withUnfinishedMerge(ctx, order, stored, providerTransactions)
+		}
+		if err != nil {
+			r := OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+				Outcome:    OutcomeError,
+				Reason:     fmt.Sprintf("load unfinished merge: %v", err),
+			}
+			return false, false, &r, fmt.Errorf("load unfinished merge: %w", err)
 		}
 	}
 

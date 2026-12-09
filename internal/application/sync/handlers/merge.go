@@ -2,9 +2,12 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,9 +18,8 @@ import (
 )
 
 // MergeNote is the note on a transaction that several charges were merged
-// into. It lists the charges' amounts in merge order. The first charge's
-// transaction is the one kept, so after an unfinished merge the note tells a
-// later sync which charges it still has to delete.
+// into. It lists the charges' amounts in merge order; the first charge's
+// transaction is the one kept.
 func MergeNote(amounts []float64) string {
 	formatted := make([]string, len(amounts))
 	for i, amount := range amounts {
@@ -48,43 +50,176 @@ func mergeNoteCharges(note string) ([]float64, bool) {
 	return amounts, true
 }
 
+// UnfinishedMerge is a merge of an order's charges that a sync did not see
+// through to the order's split. Merged is the transaction that carries Total
+// once the merge reaches Monarch, and Undeleted are the charges merged into it
+// that may still be in Monarch.
+type UnfinishedMerge struct {
+	Merged    string
+	Undeleted []string
+	Total     float64
+}
+
+// UnfinishedMergeError is an order's failure after its charges may have been
+// merged. The orchestrator records the merge with the failed order, and the
+// next sync finishes it by these IDs (see WithUnfinishedMerge). Err is the
+// failure, unless it is only that charges could not be deleted.
+type UnfinishedMergeError struct {
+	UnfinishedMerge
+	Err error
+}
+
+func (e *UnfinishedMergeError) Error() string {
+	if e.Err != nil && len(e.Undeleted) > 0 {
+		return fmt.Sprintf("%v; if the merge into transaction %s reached Monarch, the next sync deletes %s", e.Err, e.Merged, strings.Join(e.Undeleted, ", "))
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return fmt.Sprintf("merged charges into transaction %s but could not delete %s, so Monarch counts those charges twice until the next sync deletes them",
+		e.Merged, strings.Join(e.Undeleted, ", "))
+}
+
+func (e *UnfinishedMergeError) Unwrap() error { return e.Err }
+
+type unfinishedMergeKey struct{}
+
+type recordedMergeState struct {
+	merge   UnfinishedMerge
+	present map[string]*monarch.Transaction
+}
+
+// WithUnfinishedMerge passes a handler the unfinished merge recorded with the
+// order's last failure, and present: those of its transactions that Monarch
+// still has. A recorded charge not in present has been deleted.
+func WithUnfinishedMerge(ctx context.Context, merge UnfinishedMerge, present []*monarch.Transaction) context.Context {
+	state := recordedMergeState{merge: merge, present: make(map[string]*monarch.Transaction, len(present))}
+	for _, txn := range present {
+		if txn != nil {
+			state.present[txn.ID] = txn
+		}
+	}
+	return context.WithValue(ctx, unfinishedMergeKey{}, state)
+}
+
 // mergeCharges merges txns into the first of them and returns the merged
-// transaction. A charge that could not be deleted is an error: Monarch then
-// counts it twice, and splitting the merged transaction would overwrite the
-// merge note that a later sync finishes the merge from.
+// transaction. Any failure is an *UnfinishedMergeError: when the merge did not
+// delete every other charge, Monarch counts those twice, and the next sync
+// must delete exactly them before splitting the merged transaction.
 func mergeCharges(ctx context.Context, c TransactionConsolidator, txns []*monarch.Transaction, order providers.Order, dryRun bool) (*monarch.Transaction, error) {
+	total := math.Abs(order.GetTotal())
 	result, err := c.ConsolidateTransactions(ctx, txns, order, dryRun)
 	if err != nil {
-		return nil, err
+		if len(txns) == 0 {
+			return nil, err
+		}
+		// The update of the first transaction may have reached Monarch even
+		// though the call failed, so every other charge may still be there.
+		undeleted := make([]string, 0, len(txns)-1)
+		for _, txn := range txns[1:] {
+			undeleted = append(undeleted, txn.ID)
+		}
+		return nil, &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: txns[0].ID, Undeleted: undeleted, Total: total}, Err: err}
 	}
 	if len(result.FailedDeletions) > 0 {
-		return nil, fmt.Errorf("merged charges into transaction %s but could not delete %s, so Monarch counts those charges twice until they are deleted",
-			result.ConsolidatedTransaction.ID, strings.Join(result.FailedDeletions, ", "))
+		return nil, &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{
+			Merged: result.ConsolidatedTransaction.ID, Undeleted: result.FailedDeletions, Total: total,
+		}}
 	}
 	return result.ConsolidatedTransaction, nil
 }
 
-// unfinishedMerge returns primary followed by the transactions that an earlier
-// merge into it still has to delete, or nil when primary is not a merge for
-// total. The merge note lists the merged charges in order and the first one
-// became primary, so the leftovers are the unclaimed transactions that match
-// the others. chargeDates, when it has a date for each charge in the note,
-// widens the date window as in matcher.FindMultipleMatchesWithDates.
-func unfinishedMerge(
-	m *matcher.Matcher,
-	order providers.Order,
-	primary *monarch.Transaction,
-	txns []*monarch.Transaction,
-	used map[string]bool,
-	total float64,
-	chargeDates []time.Time,
-) []*monarch.Transaction {
-	if primary == nil || math.Abs(math.Abs(primary.Amount)-math.Abs(total)) > 0.01 {
+// failedAfterMerge records merged with a failure that came after its merge
+// finished, so the next sync splits merged by ID rather than looking for the
+// charges that went into it.
+func failedAfterMerge(merged *monarch.Transaction, err error) error {
+	var unfinished *UnfinishedMergeError
+	if err == nil || merged == nil || errors.As(err, &unfinished) {
+		return err
+	}
+	return &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: merged.ID, Total: math.Abs(merged.Amount)}, Err: err}
+}
+
+// recordedMerge returns the order's recorded unfinished merge to finish: the
+// merged transaction followed by those of its undeleted charges that Monarch
+// still has. It returns nil when nothing was recorded, or when the merged
+// transaction is gone, claimed, or does not carry the merged total because the
+// merge never reached Monarch. A recorded charge that is claimed is an error:
+// another order now owns it, so deleting it could remove that order's
+// transaction.
+func recordedMerge(ctx context.Context, used map[string]bool) ([]*monarch.Transaction, error) {
+	state, ok := ctx.Value(unfinishedMergeKey{}).(recordedMergeState)
+	if !ok {
+		return nil, nil
+	}
+	merged := state.present[state.merge.Merged]
+	if merged == nil || used[merged.ID] || !sameAmount(merged.Amount, state.merge.Total) {
+		return nil, nil
+	}
+	set := []*monarch.Transaction{merged}
+	for _, id := range state.merge.Undeleted {
+		txn := state.present[id]
+		if txn == nil || txn.ID == merged.ID {
+			continue
+		}
+		if used[id] {
+			return nil, fmt.Errorf("charge %s, merged into transaction %s by an earlier sync, is now matched to another order; check both in Monarch", id, merged.ID)
+		}
+		set = append(set, txn)
+	}
+	return set, nil
+}
+
+// holdMergeIfSplit skips the order when a transaction of its unfinished merge
+// already has splits. It holds the whole set for this run: a wrongly held
+// charge only goes unmatched, while a released leftover could be split for
+// another order.
+func holdMergeIfSplit(logger *slog.Logger, orderID string, used map[string]bool, set []*monarch.Transaction) *ProcessResult {
+	skip := skipIfAlreadySplit(logger, orderID, used, set...)
+	if skip == nil {
 		return nil
 	}
-	charges, ok := mergeNoteCharges(primary.Notes)
-	if !ok || len(charges) < 2 {
-		return nil
+	leftovers := make([]string, 0, len(set)-1)
+	for i, txn := range set {
+		used[txn.ID] = true
+		if i > 0 {
+			leftovers = append(leftovers, txn.ID)
+		}
+	}
+	if logger != nil && len(leftovers) > 0 {
+		logger.Warn("Merged multi-delivery charge already has splits, so itemize is leaving it alone; these charges may be leftovers counted twice: check each in Monarch and delete only true duplicates",
+			"order_id", orderID,
+			"merged_transaction_id", set[0].ID,
+			"possible_leftover_transaction_ids", leftovers)
+	}
+	return skip
+}
+
+// checkUnrecordedMerge handles merged, a transaction matched to the order,
+// when nothing records a merge of the order's charges (the merge predates the
+// record, or the database was reset). If merged carries a merge note and its
+// total, itemize won't delete charges it can only match to the note by amount
+// and date. If any match the note's other charges, it holds them all for this
+// run and returns an error naming them for the user to check; if one of them
+// already has splits, it skips the order as already split. It returns nil,
+// nil when merged is no merge or none match. chargeDates, when it has a date
+// for each charge in the note, widens the date window as in
+// matcher.FindMultipleMatchesWithDates.
+func checkUnrecordedMerge(
+	logger *slog.Logger,
+	m *matcher.Matcher,
+	order providers.Order,
+	merged *monarch.Transaction,
+	txns []*monarch.Transaction,
+	used map[string]bool,
+	chargeDates []time.Time,
+) (*ProcessResult, error) {
+	if merged == nil {
+		return nil, nil
+	}
+	charges, ok := mergeNoteCharges(merged.Notes)
+	if !ok || len(charges) < 2 || !sameAmount(merged.Amount, sumCharges(charges)) {
+		return nil, nil
 	}
 	var leftoverDates []time.Time
 	if len(chargeDates) == len(charges) {
@@ -92,16 +227,54 @@ func unfinishedMerge(
 	}
 	exclude := make(map[string]bool, len(used)+1)
 	maps.Copy(exclude, used)
-	exclude[primary.ID] = true
-	leftovers, err := m.FindMultipleMatchesWithDates(order, txns, exclude, charges[1:], leftoverDates)
+	exclude[merged.ID] = true
+	matches, err := m.FindMultipleMatchesWithDates(order, txns, exclude, charges[1:], leftoverDates)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("look for charges left by the merge into transaction %s: %w", merged.ID, err)
 	}
-	set := []*monarch.Transaction{primary}
-	for _, match := range leftovers.Matches {
+	set := []*monarch.Transaction{merged}
+	var possible []string
+	for _, match := range matches.Matches {
 		if match != nil {
 			set = append(set, match.Transaction)
+			possible = append(possible, match.Transaction.ID)
 		}
 	}
-	return set
+	if len(possible) == 0 {
+		return nil, nil
+	}
+	if hasPendingTransaction(set) {
+		return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
+	}
+	if skip := holdMergeIfSplit(logger, order.GetID(), used, set); skip != nil {
+		return skip, nil
+	}
+	for _, txn := range set {
+		used[txn.ID] = true
+	}
+	return nil, fmt.Errorf("transaction %s carries this order's merge of %d charges, and %s match its other charges by amount and date. Nothing records which charges that merge left undeleted, so itemize won't delete them: check each in Monarch, delete those that are leftovers counted twice, and sync again",
+		merged.ID, len(charges), strings.Join(possible, ", "))
+}
+
+// sameAmount reports whether a and b are the same amount to the cent,
+// ignoring sign.
+func sameAmount(a, b float64) bool {
+	return math.Abs(math.Abs(a)-math.Abs(b)) <= 0.01+1e-9
+}
+
+// sameCharges reports whether a and b are the same charges to the cent, in
+// any order.
+func sameCharges(a, b []float64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	x, y := slices.Clone(a), slices.Clone(b)
+	slices.Sort(x)
+	slices.Sort(y)
+	for i := range x {
+		if !sameAmount(x[i], y[i]) {
+			return false
+		}
+	}
+	return true
 }

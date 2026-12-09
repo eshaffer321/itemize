@@ -25,31 +25,44 @@ Two gaps also kept a retry from repairing such a merge:
 - `TestWalmartHandler_PartialMerge_StopsAndNextSyncFinishesIt`
 - `TestWalmartHandler_PartialAggregateMerge_StopsAndNextSyncFinishesIt`
 - `TestWalmartHandler_PartialMergeDuringResume_Stops`
-- `TestWalmartHandler_ResumeLeavesMatchForFirstChargeAlone`
+- `TestWalmartHandler_RecordedMerge_DeletesOnlyRecordedCharges`
+- `TestWalmartHandler_AggregateLeftoverPastMatchWindow_IsFinishedFromRecord`
+- `TestWalmartHandler_UnrecordedMerge_ReportsPossibleLeftovers`
+- `TestWalmartHandler_UnrecordedFinishedMerge_IsSplit`
+- `TestWalmartHandler_FailedMergeUpdate_IsFinishedOrRedone`
+- `TestWalmartHandler_SplitFailureAfterMerge_RecordsMergedTransaction`
+- `TestWalmartHandler_RecordedChargeClaimedByAnotherOrder_Stops`
+- `TestWalmartHandler_RecordedMergeAlreadySplit_HoldsAndSkips`
 - `TestAmazonHandler_PartialMerge_StopsAndNextSyncFinishesIt`
 - `TestAmazonHandler_PartialMergeAfterReview_Stops`
 - `TestAmazonHandler_FinishedMergeIsSplitOnNextSync`
-- `TestAmazonHandler_ResumeLeavesMatchForFirstChargeAlone`
+- `TestAmazonHandler_UnrecordedMerge_ReportsPossibleLeftovers`
+- `TestAmazonHandler_RecordedMerge_DeletesOnlyRecordedCharges`
+- `TestAmazonHandler_MergeNoteACentOff_IsStillFound`
 - `TestAmazonHandler_ResumeReviewPreviewsMergedTotal`
+- `TestAmazonHandler_SplitFailureAfterMerge_RecordsMergedTransaction`
 - `TestAmazonHandler_OtherOrdersMergeIsNotResumed` (a guard, which passed before the fix too)
   (all in `internal/application/sync/handlers/partial_merge_test.go`)
-- `TestMergeNoteCharges` (`internal/application/sync/handlers/merge_test.go`)
+- `TestMergeNoteCharges`, `TestRecordedMerge_RequiresMergedTotal`, `TestUnfinishedMergeError` (`internal/application/sync/handlers/merge_test.go`)
+- `TestUnfinishedMerge_RecordedAndFinishedByID`, `TestUnfinishedMerge_LeftoverMissingFromListIsLookedUp`, `TestUnfinishedMerge_UnrelatedSameAmountChargeIsLeftAlone`, `TestUnfinishedMerge_FinishedUnderForce`, `TestRecordPending_KeepsUnfinishedMerge`, `TestKeepUnfinishedMerge_UnreadableRecordIsNotOverwritten` (`internal/application/sync/unfinished_merge_test.go`: SQLite and the real consolidator)
 
 **Root Cause:**
-`ConsolidateTransactions` accepts a partial merge and leaves `FailedDeletions` to the caller. None of the four callers handled it: Walmart's per-charge merge, aggregate-subset merge and interrupted-merge recovery, and Amazon's merge.
+`ConsolidateTransactions` accepts a partial merge and leaves `FailedDeletions` to the caller. None of the four callers handled it: Walmart's per-charge merge, aggregate-subset merge and interrupted-merge recovery, and Amazon's merge. Nothing recorded which charges a merge had left, so recovery could only guess them by amount and date.
 
 **Fix Applied:**
-- Every merge now goes through `mergeCharges` (`internal/application/sync/handlers/merge.go`). When `FailedDeletions` is non-empty, it returns an error naming the merged transaction and the undeleted ones. The handler stops before categorizing, so the merge note survives. The orchestrator records the order as `failed`; a failed record claims no transactions and is retried on the next sync.
-- The merge note format moved to `handlers.MergeNote`, which the consolidator now uses, next to its parser `mergeNoteCharges`. The note lists the merged charges in order, and the first one became the merged transaction. So `unfinishedMerge` reads the leftovers from the note itself: unclaimed transactions that match the note's other charges by amount and date.
-- Walmart uses `unfinishedMerge` in place of `interruptedConsolidationTransactions`. It now recognizes aggregate-subset merges, and it no longer deletes a match for the first charge.
-- Amazon: when a multi-charge order's reported charges cover the order but aren't all found, `findUnfinishedMerge` looks for an unclaimed transaction that carries this order's merge note and total. The order then goes through the usual pending and already-split checks and finishes the merge using the merged total (not the merged total plus the leftovers). Then it is allocated and split by its reported charges. Review previews the merged transaction.
-- Nothing new is stored. The merge note in Monarch records the unfinished merge, and it survives a database reset.
+- Every merge now goes through `mergeCharges` (`internal/application/sync/handlers/merge.go`). Any failure is an `UnfinishedMergeError` naming the merged transaction and the charges that may still be in Monarch: the undeleted ones, or every other charge when the update of the first transaction failed (it may have landed anyway). The handler stops before categorizing, so the merge note survives. A split that fails after the merge finished is an `UnfinishedMergeError` too, with no charges left to delete.
+- The orchestrator stores that merge with the failed order, in `multi_delivery_data` (`unfinished_merge`, `consolidated_transaction_id`, `undeleted_transaction_ids`, `merged_total`; no migration). A failed record still claims no transactions and is retried. Later failures, pending records and dry runs keep the stored merge, and are not saved when the stored record cannot be read; only a real success replaces it.
+- On the next sync, before calling the handler (and under `-force` too), the orchestrator looks up each recorded transaction: in the run's list, or by ID in Monarch. Only a not-found answer counts as deleted; any other error stops the order with the record intact. Walmart (`finishRecordedMerge`) and Amazon then delete exactly the recorded charges Monarch still has and split the merged transaction. A recorded charge that another order now claims stops the order. The resume only runs while the merged transaction carries the recorded total; otherwise the merge never reached Monarch, and the charges are matched and merged afresh.
+- With nothing recorded (a merge from before this fix, or a reset database), `checkUnrecordedMerge` looks for transactions matching the merge note's other charges by amount and date. If any match, it holds them for the run and stops with an error naming them for the user to check; it deletes nothing. If none match, the merged transaction is split. This replaces Walmart's resume from 2026-07-22 (#76), which deleted such matches, and in the process stops it from treating a match for the first charge as a leftover.
+- Amazon finds an unrecorded merged transaction by a merge note whose charges match the order's reported charges to the cent, in any order, since the note lists Monarch's amounts. It is allocated by the merged total.
+- The merge note format moved to `handlers.MergeNote`, which the consolidator now uses, next to its parser `mergeNoteCharges`.
 
 **Remaining Limit:**
-An Amazon merge made by Monarch-side discovery (reported charges that don't add up to the order total) still isn't resumed, because there is no reliable total to look for. A partial merge of that kind now fails and is skipped on later runs. It is never recorded as `success`.
+- Without a record, Walmart's check for leftovers of an aggregate-subset merge searches the 5-day match window, while that merge can take a charge up to 10 days after the order. Such a leftover can go unnoticed and the merged transaction be split. Merges made since this fix are recorded, so this only affects older merges and reset databases.
+- An unrecorded Amazon merge made by Monarch-side discovery (reported charges that don't add up to the order total) isn't found, because there is no reliable total to look for. A partial merge of that kind made since this fix is recorded and finished by ID.
 
 **Verification:**
-- The new tests failed before the fix and pass after it. Before the fix: no error on a partial merge, the unrelated first-charge match was deleted, and Amazon skipped the resume.
+- The new tests failed before the fix and pass after it. Mutating each new guard (claimed recorded charge, lookup of a missing charge, dry-run and pending records keeping the merge, cent tolerance, already-split hold, the orchestrator handing the record over, Amazon recording a split failure, the merged-total check) fails a test.
 - `go test ./... -race`, `go vet ./...` and `make lint` pass.
 
 ---
