@@ -312,10 +312,11 @@ func TestWalmartHandler_AlreadySplit_InterruptedMergeWarnsAboutLeftoverCharges(t
 		items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 95, quantity: 1}},
 		charges: charges,
 	}
-	// A failed deletion left the $40 charge behind; the merged primary was then split.
+	// The merged primary was split, and a $40 charge matching one of the
+	// original charges is still listed: a failed deletion, or an unrelated charge.
 	txns := []*monarch.Transaction{
 		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: multiDeliveryConsolidationNote(charges), HasSplits: true},
-		{ID: "leftover", Amount: -40, Date: walmartToMonarchDate(orderDate)},
+		{ID: "txn-extra-40", Amount: -40, Date: walmartToMonarchDate(orderDate)},
 	}
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
@@ -326,7 +327,8 @@ func TestWalmartHandler_AlreadySplit_InterruptedMergeWarnsAboutLeftoverCharges(t
 
 	assertAlreadySplitSkip(t, result, err, "primary")
 	assert.Contains(t, logs.String(), "level=WARN", "a possibly double-counted leftover charge needs the user's attention")
-	assert.Contains(t, logs.String(), "leftover", "the warning names the leftover charge")
+	// Matched only by amount and date, so it's named as a charge to check, not one to delete.
+	assert.Contains(t, logs.String(), "possible_leftover_transaction_ids=[txn-extra-40]", "the warning names the charge to check")
 }
 
 func TestAmazonHandler_AlreadySplit_SingleCharge(t *testing.T) {

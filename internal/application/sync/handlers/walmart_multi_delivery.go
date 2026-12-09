@@ -164,22 +164,24 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 				return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
 			}
 			if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, recoveryTxns...); skip != nil {
-				// Unlike ordinary siblings, every transaction here is this order's:
-				// the primary already carries the merged amount and the rest are
-				// its undeleted charges. Keep them all from other orders this run.
-				leftovers := make([]string, 0, len(recoveryTxns)-1)
+				// The primary carries this order's merge note. The rest only match
+				// its original charges by amount and date: undeleted charges, or
+				// unrelated ones. Hold them all this run, as the resume path does:
+				// a wrongly held charge only goes unmatched, while a released
+				// leftover could be split for another order.
+				candidates := make([]string, 0, len(recoveryTxns)-1)
 				for i, txn := range recoveryTxns {
 					usedTxnIDs[txn.ID] = true
 					if i > 0 {
-						leftovers = append(leftovers, txn.ID)
+						candidates = append(candidates, txn.ID)
 					}
 				}
-				// The leftover charges may now be counted twice, next to the merged
-				// amount. Itemize won't touch a set with splits, so say so.
-				h.logWarn("Interrupted multi-delivery merge left charges in Monarch, but the set already has splits, so itemize is leaving it alone; delete leftover charges that duplicate the merged amount",
+				// A real leftover is counted twice next to the merged amount, and
+				// itemize won't touch a set with splits, so the user has to check.
+				h.logWarn("Merged multi-delivery charge already has splits, so itemize is leaving it alone; these charges match the original ones by amount and date and may be leftovers counted twice: check each in Monarch and delete only true duplicates",
 					"order_id", order.GetID(),
 					"merged_transaction_id", recoveryTxns[0].ID,
-					"leftover_transaction_ids", leftovers)
+					"possible_leftover_transaction_ids", candidates)
 				return skip, nil
 			}
 			if h.consolidator == nil {
