@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
 	"github.com/stretchr/testify/assert"
@@ -1845,13 +1847,30 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 		assert.Equal(t, "Jane", payload.Accounts[1].Owner)
 	})
 
-	t.Run("auth command routes through RunAuth and maps usage errors to ExitCodeUsage", func(t *testing.T) {
+	t.Run("auth command routes through RunAuth, maps usage errors, and never initializes telemetry", func(t *testing.T) {
+		initCount := 0
+		cmdCount := 0
+		store := credentials.NewStore(credentials.StoreOptions{
+			Keyring:  credentials.NewMemoryKeyring(),
+			FilePath: filepath.Join(t.TempDir(), "credentials.json"),
+			GOOS:     "darwin",
+		})
 		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				initCount++
+				return func() {}
+			},
+			CaptureCommand: func(_ string, _ telemetry.CommandMeta) {
+				cmdCount++
+			},
 			RunAuth: func(runCtx context.Context, cfg *config.Config, logger *slog.Logger, args []string, out, errOut io.Writer) error {
-				return RunAuthCommand(runCtx, cfg, AuthDeps{}, logger, args, out, errOut)
+				return RunAuthCommand(runCtx, cfg, AuthDeps{Store: store}, logger, args, out, errOut)
 			},
 		})
-		code, _, _ := runTestCLI(t, r, []string{"auth", "login"}, "")
+		code, _, _ := runTestCLI(t, r, []string{"auth", "-h"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+
+		code, _, _ = runTestCLI(t, r, []string{"auth", "login"}, "")
 		assert.Equal(t, ExitCodeUsage, code)
 
 		code, stdout, stderr := runTestCLI(t, r, []string{"auth", "status", "-json"}, "")
@@ -1860,6 +1879,8 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 		var payload AuthStatusJSON
 		require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
 		assert.True(t, payload.OK)
+		assert.Equal(t, 0, initCount, "auth credential command must not initialize telemetry")
+		assert.Equal(t, 0, cmdCount, "auth credential command must not emit CaptureCommand")
 	})
 }
 
