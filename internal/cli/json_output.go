@@ -271,7 +271,9 @@ type AmazonListAccountsJSONOutput struct {
 	Accounts []AmazonAccountJSON `json:"accounts"`
 }
 
-// HasJSONFlag scans subcommand args for -json / --json before FlagSet parsing.
+// HasJSONFlag is an early-error hint where callers cannot receive parsed flags,
+// including delegated commands and parsers that fail before returning options.
+// Commands with registered flag metadata should prefer flagJSONHint.
 func HasJSONFlag(args []string) bool { return scanBoolFlag(args, "json") }
 
 // scanBoolFlag is an early-error hint, not a full parser: it scans through

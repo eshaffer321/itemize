@@ -199,7 +199,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return 0
 	case "cache":
 		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
-			_, _ = fmt.Fprintln(stdout, "Usage: itemize cache <list|delete|clear|suggest-rules>")
+			PrintUsage(stdout)
 			return ExitCodeOK
 		}
 		cfg := r.deps.LoadConfig()
@@ -453,7 +453,16 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if isUsageError(err) {
 				code = ExitCodeUsage
 			}
-			if HasJSONFlag(rest) {
+			// Auth returns parsed JSON mode when available; the fallback handles
+			// errors before its subcommand parser can report that mode.
+			var jsonErr *authJSONError
+			jsonEnabled := false
+			if errors.As(err, &jsonErr) {
+				jsonEnabled = jsonErr.enabled
+			} else {
+				jsonEnabled = HasJSONFlag(rest)
+			}
+			if jsonEnabled {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "auth",

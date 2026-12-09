@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -271,4 +272,48 @@ func TestReviewEmptyCookieOverridePreservesConfiguredPath(t *testing.T) {
 			assert.Equal(t, ExitCodeOK, code)
 		})
 	}
+}
+
+func TestReviewAuthJSONAfterConsumedTerminator(t *testing.T) {
+	r := newTestRouter(t, RouterDeps{RunAuth: RunAuthWithConfig})
+	code, out, _ := runTestCLI(t, r, []string{"auth", "login", "bogus", "-model", "--", "-json"}, "")
+	assert.Equal(t, ExitCodeUsage, code)
+	var payload CommandErrorJSONOutput
+	if assert.NoError(t, json.Unmarshal([]byte(out), &payload)) {
+		assert.Equal(t, "auth", payload.Command)
+		assert.False(t, payload.OK)
+	}
+}
+
+func TestReviewProviderCookieErrorContext(t *testing.T) {
+	for _, tc := range []struct{ provider, expected string }{
+		{"amazon", "amazon-path.json"},
+		{"homedepot", "configured cookie_file"},
+		{"walmart", "Walmart browser cookies"},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Providers.Amazon.CookieFile = "/tmp/amazon-path.json"
+			cfg.Providers.HomeDepot.CookieFile = "/tmp/hd-path.json"
+			r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }, RunProviderSync: func(context.Context, *config.Config, *slog.Logger, string, string, SyncFlags, io.Reader, io.Writer) (*sync.Result, error) {
+				return nil, errors.New("401 unauthorized")
+			}})
+			_, out, _ := runTestCLI(t, r, []string{tc.provider, "-json"}, "")
+			var payload ProviderSyncJSONOutput
+			if assert.NoError(t, json.Unmarshal([]byte(out), &payload)) && assert.NotNil(t, payload.Error) {
+				assert.Contains(t, payload.Error.Fix, tc.expected)
+				if tc.provider != "amazon" {
+					assert.NotContains(t, payload.Error.Fix, "amazon-path.json")
+				}
+			}
+		})
+	}
+}
+
+func TestReviewAuthJSONFalseWhenModelValueLooksLikeFlag(t *testing.T) {
+	r := newTestRouter(t, RouterDeps{RunAuth: RunAuthWithConfig})
+	code, out, stderr := runTestCLI(t, r, []string{"auth", "login", "bogus", "-json=false", "-model", "-json"}, "")
+	assert.Equal(t, ExitCodeUsage, code)
+	assert.Empty(t, out)
+	assert.Contains(t, stderr, "unknown provider")
 }

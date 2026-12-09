@@ -65,6 +65,14 @@ type AuthLogoutJSON struct {
 	Provider string `json:"provider"`
 }
 
+type authJSONError struct {
+	err     error
+	enabled bool
+}
+
+func (e *authJSONError) Error() string { return e.err.Error() }
+func (e *authJSONError) Unwrap() error { return e.err }
+
 // RunAuthWithConfig runs `itemize auth` using production store, browser,
 // and registered OAuth login providers (ChatGPT SIWC and OpenRouter PKCE).
 func RunAuthWithConfig(
@@ -286,7 +294,7 @@ func runAuthLogin(
 	resolveBackend func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error),
 	args []string,
 	out, errOut io.Writer,
-) error {
+) (resultErr error) {
 	var noBrowser bool
 	var model string
 	var jsonOut bool
@@ -301,6 +309,11 @@ func runAuthLogin(
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if resultErr != nil {
+			resultErr = &authJSONError{err: resultErr, enabled: jsonOut}
+		}
+	}()
 	if len(pos) == 0 {
 		return newUsageError("auth login: <provider> is required")
 	}
