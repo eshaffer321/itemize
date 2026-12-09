@@ -56,6 +56,11 @@ func (f doctorJSONFlag) Set(value string) error {
 	return nil
 }
 
+func flagConsumesValue(f *flag.Flag) bool {
+	b, isBool := f.Value.(interface{ IsBoolFlag() bool })
+	return !isBool || !b.IsBoolFlag()
+}
+
 // flagJSONHint is a best-effort hint after an early parse error. Known
 // non-boolean flags consume their next argument, even when it is "--" or
 // "-json". Unknown flags are treated as having no separate value.
@@ -76,8 +81,7 @@ func flagJSONHint(fs *flag.FlagSet, args []string) bool {
 		if f == nil || hasValue {
 			continue
 		}
-		b, isBool := f.Value.(interface{ IsBoolFlag() bool })
-		if (!isBool || !b.IsBoolFlag()) && i+1 < len(args) {
+		if flagConsumesValue(f) && i+1 < len(args) {
 			i++
 		}
 	}

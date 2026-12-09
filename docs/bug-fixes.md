@@ -2035,3 +2035,7 @@ The early-error JSON hint mistook `--` consumed as a flag value for the flag ter
 ### Provider JSON detection after flag values
 
 Provider parse errors used the same early JSON scan and could mistake a consumed `--` for a terminator. Reuse the registered-flag hint so values are skipped consistently for provider commands.
+
+### Review follow-ups: history, owner targets, and cookie overrides
+
+History error reporting mistook a consumed flag value for the terminator, malformed owner targets were not classified as usage errors, and an empty cookie-file override cleared an existing configured path. Use the registered-flag hint for history, classify target syntax errors as usage errors, and retain configured cookie paths for explicitly empty overrides.

@@ -488,10 +488,10 @@ func collectOwnerTargets(cfg *config.Config, discover func(*config.Config) (targ
 func parseOwnerTargetSpec(cfg *config.Config, specStr string) (ownerTargetRow, error) {
 	specs, err := targets.ParseSpecs(specStr, false)
 	if err != nil {
-		return ownerTargetRow{}, err
+		return ownerTargetRow{}, asUsageError(err)
 	}
 	if len(specs) != 1 {
-		return ownerTargetRow{}, fmt.Errorf("expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", specStr)
+		return ownerTargetRow{}, asUsageError(fmt.Errorf("expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", specStr))
 	}
 	spec := specs[0]
 	if !spec.HasAccount {

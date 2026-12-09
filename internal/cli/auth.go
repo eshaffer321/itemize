@@ -449,10 +449,7 @@ func parseFlagsAndPositionals(fs *flag.FlagSet, args []string) ([]string, error)
 			if !strings.Contains(arg, "=") {
 				name := strings.TrimLeft(arg, "-")
 				if f := fs.Lookup(name); f != nil {
-					type boolFlagger interface {
-						IsBoolFlag() bool
-					}
-					if bf, ok := f.Value.(boolFlagger); !ok || !bf.IsBoolFlag() {
+					if flagConsumesValue(f) {
 						if i+1 < len(args) {
 							i++
 							flagArgs = append(flagArgs, args[i])

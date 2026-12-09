@@ -44,6 +44,7 @@ type HistoryFlags struct {
 	Search   string
 	JSON     bool
 	OrderID  string
+	jsonHint bool
 }
 
 // StatusReport is the structured payload for `itemize status -json`.
@@ -195,17 +196,19 @@ Flags:
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(reorderLeadingPositional(args)); err != nil {
-		return HistoryFlags{}, err
+	ordered := reorderLeadingPositional(args)
+	flags.jsonHint = flagJSONHint(fs, ordered)
+	if err := fs.Parse(ordered); err != nil {
+		return flags, err
 	}
 	if flags.Days < 0 {
-		return HistoryFlags{}, fmt.Errorf("history: -days must be >= 0")
+		return flags, fmt.Errorf("history: -days must be >= 0")
 	}
 	if flags.Limit <= 0 || flags.Limit > maxHistoryLimit {
-		return HistoryFlags{}, fmt.Errorf("history: -limit must be between 1 and %d", maxHistoryLimit)
+		return flags, fmt.Errorf("history: -limit must be between 1 and %d", maxHistoryLimit)
 	}
 	if fs.NArg() > 1 {
-		return HistoryFlags{}, fmt.Errorf("history: expected at most 1 order ID, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
+		return flags, fmt.Errorf("history: expected at most 1 order ID, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
 	}
 	if fs.NArg() == 1 {
 		flags.OrderID = strings.TrimSpace(fs.Arg(0))

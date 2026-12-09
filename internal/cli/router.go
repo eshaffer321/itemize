@@ -274,7 +274,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if errors.Is(err, flag.ErrHelp) {
 				return ExitCodeOK
 			}
-			if HasJSONFlag(rest) {
+			if flags.jsonHint {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "history",
@@ -323,7 +323,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				_ = writeJSON(stdout, CommandErrorJSONOutput{OK: false, Command: "doctor", Timestamp: time.Now().UTC().Format(time.RFC3339), Error: classifyCLIError(asUsageError(err), "", "", "", "flags")})
 			} else {
 				_, _ = io.Copy(stderr, &parseOutput)
-				_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+				return usageErrorf(stderr, err)
 			}
 			return ExitCodeUsage
 		}
@@ -419,8 +419,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				return ExitCodeAuth
 			}
 			if isUsageError(err) {
-				_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-				return ExitCodeUsage
+				return usageErrorf(stderr, err)
 			}
 			return errorf(stderr, "%v", err)
 		}
@@ -436,8 +435,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				return ExitCodeAuth
 			}
 			if isUsageError(err) {
-				_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-				return ExitCodeUsage
+				return usageErrorf(stderr, err)
 			}
 			return errorf(stderr, "%v", err)
 		}
@@ -633,9 +631,9 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		return failProviderMsg(ExitCodeUsage, "", "", "", "-cookie-file is only supported for the amazon and homedepot providers")
 	}
 	cfg := r.deps.LoadConfig()
-	if flags.CookieFileSet && providerName == "homedepot" {
+	if flags.CookieFile != "" && providerName == "homedepot" {
 		cfg.Providers.HomeDepot.CookieFile = flags.CookieFile
-	} else if flags.CookieFileSet && providerName == "amazon" {
+	} else if flags.CookieFile != "" && providerName == "amazon" {
 		cfg.Providers.Amazon.CookieFile = flags.CookieFile
 	}
 	rootLogger, cleanup := r.deps.NewLogger(cfg, flags.Verbose)
@@ -855,6 +853,11 @@ func unwrapStagedError(err error) error {
 		return se.err
 	}
 	return err
+}
+
+func usageErrorf(stderr io.Writer, err error) int {
+	_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
+	return ExitCodeUsage
 }
 
 func errorf(stderr io.Writer, format string, args ...any) int {

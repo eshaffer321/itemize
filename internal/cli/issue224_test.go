@@ -115,7 +115,15 @@ func TestIssue224SupportedCookieFiles(t *testing.T) {
 					LoadConfig: func() *config.Config { return cfg },
 					RunProviderSync: func(_ context.Context, actual *config.Config, _ *slog.Logger, p, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 						called = true
-						assert.Equal(t, value, providerCookieFile(actual, p))
+						want := value
+						if want == "" {
+							if p == "amazon" {
+								want = "amazon-original"
+							} else {
+								want = "home-original"
+							}
+						}
+						assert.Equal(t, want, providerCookieFile(actual, p))
 						return nil, nil
 					},
 				})
@@ -226,6 +234,41 @@ func TestProviderJSONHintRespectsFlagValues(t *testing.T) {
 			} else {
 				assert.Empty(t, out)
 			}
+		})
+	}
+}
+
+func TestReviewHistoryJSONFlagValue(t *testing.T) {
+	r := newTestRouter(t, RouterDeps{})
+	code, out, _ := runTestCLI(t, r, []string{"history", "-search", "--", "-json", "-limit=0"}, "")
+	assert.Equal(t, ExitCodeUsage, code)
+	var payload CommandErrorJSONOutput
+	if assert.NoError(t, json.Unmarshal([]byte(out), &payload)) {
+		assert.Equal(t, "history", payload.Command)
+	}
+}
+
+func TestReviewOwnersMalformedTargetIsUsage(t *testing.T) {
+	r := newTestRouter(t, RouterDeps{RunOwners: func(ctx context.Context, cfg *config.Config, _ *slog.Logger, args []string, in io.Reader, out io.Writer) error {
+		return RunOwnersCommand(ctx, OwnersDeps{Config: cfg, OwnersPath: "/tmp/owners-test.yaml"}, args, in, out)
+	}})
+	code, _, _ := runTestCLI(t, r, []string{"owners", "clear", "amazon:"}, "")
+	assert.Equal(t, ExitCodeUsage, code)
+}
+
+func TestReviewEmptyCookieOverridePreservesConfiguredPath(t *testing.T) {
+	for _, provider := range []string{"amazon", "homedepot"} {
+		t.Run(provider, func(t *testing.T) {
+			cfg := &config.Config{}
+			cfg.Providers.Amazon.CookieFile = "amazon-original"
+			cfg.Providers.HomeDepot.CookieFile = "home-original"
+			expected := providerCookieFile(cfg, provider)
+			r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }, RunProviderSync: func(_ context.Context, got *config.Config, _ *slog.Logger, p, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				assert.Equal(t, expected, providerCookieFile(got, p))
+				return nil, nil
+			}})
+			code, _, _ := runTestCLI(t, r, []string{provider, "-cookie-file="}, "")
+			assert.Equal(t, ExitCodeOK, code)
 		})
 	}
 }
