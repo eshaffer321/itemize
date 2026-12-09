@@ -9,74 +9,122 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMemoryCache_GetSet(t *testing.T) {
+func TestMemoryCache_GetSetEntry(t *testing.T) {
 	cache := NewMemoryCache()
 
-	// Test Set and Get
-	cache.Set("milk", "cat_1")
+	cache.SetEntry("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna", 0.82)
 
-	value, found := cache.Get("milk")
+	entry, found := cache.GetEntry("milk")
 	assert.True(t, found)
-	assert.Equal(t, "cat_1", value)
+	assert.Equal(t, CachedEntry{CategoryID: "cat_1", Source: SourceLLM, Confidence: 0.82, HasConfidence: true}, entry)
 
-	// Test Get non-existent
-	value, found = cache.Get("bread")
+	entry, found = cache.GetEntry("bread")
 	assert.False(t, found)
-	assert.Empty(t, value)
+	assert.Equal(t, CachedEntry{}, entry)
+}
+
+func TestMemoryCache_SetEntryClampsConfidence(t *testing.T) {
+	cache := NewMemoryCache()
+
+	cache.SetEntry("over", "Over", "cat_1", "Groceries", "gpt-6-luna", 1.7)
+	cache.SetEntry("under", "Under", "cat_1", "Groceries", "gpt-6-luna", -0.3)
+
+	over, _ := cache.GetEntry("over")
+	under, _ := cache.GetEntry("under")
+	assert.Equal(t, 1.0, over.Confidence)
+	assert.Equal(t, 0.0, under.Confidence)
+}
+
+func TestMemoryCache_SetEntryPreservesConfirmedEntries(t *testing.T) {
+	for _, source := range []string{SourceUser, SourceLearned} {
+		t.Run(source, func(t *testing.T) {
+			cache := NewMemoryCache()
+			confirmed := CachedEntry{CategoryID: "cat_user", Source: source, Confidence: 1.0, HasConfidence: true}
+			cache.store["milk"] = confirmed
+
+			cache.SetEntry("milk", "Milk", "cat_llm", "Snacks", "gpt-6-luna", 0.99)
+
+			entry, found := cache.GetEntry("milk")
+			require.True(t, found)
+			assert.Equal(t, confirmed, entry, "an LLM guess must never clobber a confirmed entry")
+		})
+	}
+}
+
+func TestMemoryCache_SetEntryOverwritesLLMEntries(t *testing.T) {
+	cache := NewMemoryCache()
+	cache.SetEntry("milk", "Milk", "cat_old", "Snacks", "gpt-6-luna", 0.40)
+
+	cache.SetEntry("milk", "Milk", "cat_new", "Groceries", "gpt-6-luna", 0.91)
+
+	entry, found := cache.GetEntry("milk")
+	require.True(t, found)
+	assert.Equal(t, "cat_new", entry.CategoryID)
+	assert.InDelta(t, 0.91, entry.Confidence, 1e-9)
+}
+
+func TestMemoryCache_ReplaceStaleEntryOverwritesConfirmedEntries(t *testing.T) {
+	cache := NewMemoryCache()
+	cache.store["milk"] = CachedEntry{CategoryID: "cat_retired", Source: SourceUser, Confidence: 1.0, HasConfidence: true}
+
+	cache.ReplaceStaleEntry("milk", "Milk", "cat_active", "Groceries", "gpt-6-luna", 0.77)
+
+	entry, found := cache.GetEntry("milk")
+	require.True(t, found)
+	assert.Equal(t, CachedEntry{CategoryID: "cat_active", Source: SourceLLM, Confidence: 0.77, HasConfidence: true}, entry)
 }
 
 func TestMemoryCache_Clear(t *testing.T) {
 	cache := NewMemoryCache()
 
-	// Add items
-	cache.Set("milk", "cat_1")
-	cache.Set("bread", "cat_1")
+	cache.SetEntry("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna", 0.9)
+	cache.SetEntry("bread", "Bread", "cat_1", "Groceries", "gpt-6-luna", 0.9)
 
 	assert.Equal(t, 2, cache.Size())
 
-	// Clear cache
 	cache.Clear()
 
 	assert.Equal(t, 0, cache.Size())
 
-	// Verify items are gone
-	_, found := cache.Get("milk")
+	_, found := cache.GetEntry("milk")
 	assert.False(t, found)
 }
 
 func TestMemoryCache_Concurrent(t *testing.T) {
 	cache := NewMemoryCache()
 
-	// Test concurrent access
 	var wg sync.WaitGroup
 	numGoroutines := 100
 
-	wg.Add(numGoroutines * 2)
+	wg.Add(numGoroutines * 3)
 
-	// Writers
 	for i := 0; i < numGoroutines; i++ {
 		go func(id int) {
 			defer wg.Done()
 			key := fmt.Sprintf("key_%d", id)
-			value := fmt.Sprintf("value_%d", id)
-			cache.Set(key, value)
+			cache.SetEntry(key, key, fmt.Sprintf("value_%d", id), "", "gpt-6-luna", 0.9)
 		}(i)
 	}
 
-	// Readers
 	for i := 0; i < numGoroutines; i++ {
 		go func(id int) {
 			defer wg.Done()
 			key := fmt.Sprintf("key_%d", id)
-			// May or may not find the value depending on timing
-			cache.Get(key)
+			cache.ReplaceStaleEntry(key, key, fmt.Sprintf("healed_%d", id), "", "gpt-6-luna", 0.8)
+		}(i)
+	}
+
+	for i := 0; i < numGoroutines; i++ {
+		go func(id int) {
+			defer wg.Done()
+			// May or may not find the value depending on timing.
+			cache.GetEntry(fmt.Sprintf("key_%d", id))
 		}(i)
 	}
 
 	wg.Wait()
 
-	// Verify at least some items were cached
-	assert.Greater(t, cache.Size(), 0)
+	assert.Equal(t, numGoroutines, cache.Size())
 }
 
 func TestMemoryCache_Size(t *testing.T) {
@@ -84,42 +132,13 @@ func TestMemoryCache_Size(t *testing.T) {
 
 	assert.Equal(t, 0, cache.Size())
 
-	cache.Set("item1", "cat1")
+	cache.SetEntry("item1", "Item 1", "cat1", "", "gpt-6-luna", 0.9)
 	assert.Equal(t, 1, cache.Size())
 
-	cache.Set("item2", "cat2")
+	cache.SetEntry("item2", "Item 2", "cat2", "", "gpt-6-luna", 0.9)
 	assert.Equal(t, 2, cache.Size())
 
 	// Overwrite existing
-	cache.Set("item1", "cat3")
+	cache.SetEntry("item1", "Item 1", "cat3", "", "gpt-6-luna", 0.9)
 	assert.Equal(t, 2, cache.Size())
-}
-
-func TestMemoryCache_Integration(t *testing.T) {
-	cache := NewMemoryCache()
-
-	// Simulate categorization caching
-	items := []string{
-		"great value milk",
-		"bounty paper towels",
-		"iphone charger",
-	}
-
-	categories := []string{
-		"cat_groceries",
-		"cat_household",
-		"cat_electronics",
-	}
-
-	// Cache mappings
-	cache.Set(items[0], categories[0])
-	cache.Set(items[1], categories[1])
-	cache.Set(items[2], categories[2])
-
-	// Verify all cached correctly
-	for i, item := range items {
-		value, found := cache.Get(item)
-		require.True(t, found, "Item %s should be cached", item)
-		assert.Equal(t, categories[i], value)
-	}
 }

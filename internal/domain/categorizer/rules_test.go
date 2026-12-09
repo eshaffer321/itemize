@@ -78,8 +78,8 @@ func TestCategorizer_RulesTakePrecedenceOverCacheAndLLM(t *testing.T) {
 	}
 
 	// Only items[2] and items[4] should consult the cache.
-	mockCache.On("Get", "ks bath tissue").Return("cat_groc", true)
-	mockCache.On("Get", "lego star wars set").Return("", false)
+	mockCache.On("GetEntry", "ks bath tissue").Return(confirmedEntry("cat_groc"), true)
+	mockCache.On("GetEntry", "lego star wars set").Return(CachedEntry{}, false)
 
 	// Only items[4] should hit the LLM.
 	llmResp := CategorizationResult{
@@ -98,7 +98,7 @@ func TestCategorizer_RulesTakePrecedenceOverCacheAndLLM(t *testing.T) {
 	})).Return(&ChatCompletionResponse{
 		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
 	}, nil)
-	mockCache.On("Set", "lego star wars set", "cat_toys").Return()
+	mockCache.On("SetEntry", "lego star wars set", "LEGO Star Wars Set", "cat_toys", "Toys", "gpt-4o-mini", 0.96).Return()
 
 	result, err := cat.CategorizeItems(ctx, items, categories)
 	require.NoError(t, err)
@@ -138,7 +138,7 @@ func TestCategorizer_RuleWithUnknownMonarchCategoryFallsThrough(t *testing.T) {
 	items := []Item{{Name: "Dog Food", Price: 25.00}}
 	categories := []Category{{ID: "cat_pets", Name: "Pets"}}
 
-	mockCache.On("Get", "dog food").Return("cat_pets", true)
+	mockCache.On("GetEntry", "dog food").Return(confirmedEntry("cat_pets"), true)
 
 	result, err := cat.CategorizeItems(ctx, items, categories)
 	require.NoError(t, err)

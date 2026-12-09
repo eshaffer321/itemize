@@ -90,19 +90,6 @@ type CategorizationResult struct {
 	Categorizations []ItemCategorization `json:"categorizations"`
 }
 
-// Cache interface for category mappings
-type Cache interface {
-	Get(key string) (string, bool)
-	Set(key string, value string)
-}
-
-// RichCache is an optional extension of Cache that also stores display and
-// provenance metadata for persistent caches (e.g., SQLite).
-type RichCache interface {
-	Cache
-	SetDetailed(key, itemName, categoryID, categoryName, model string)
-}
-
 // CachedEntry captures a cached category mapping along with provenance and
 // confidence so unconfirmed model guesses do not masquerade as confirmed hits.
 type CachedEntry struct {
@@ -112,25 +99,17 @@ type CachedEntry struct {
 	HasConfidence bool
 }
 
-// ProvenanceCache is an optional extension of Cache that preserves entry
-// source ("user", "learned", "llm") and model confidence across cache hits.
-type ProvenanceCache interface {
-	Cache
+// Cache stores category mappings keyed by normalized item name, preserving
+// entry source ("user", "learned", "llm") and model confidence.
+type Cache interface {
+	// GetEntry returns the entry stored under key.
 	GetEntry(key string) (CachedEntry, bool)
+	// SetEntry records an LLM categorization and its confidence. It must not
+	// overwrite an existing user or learned entry.
 	SetEntry(key, itemName, categoryID, categoryName, model string, confidence float64)
-}
-
-// StaleCacheHealer is an optional extension of Cache implemented by persistent
-// caches so an entry whose Monarch category was deleted or disabled can be
-// replaced once the LLM assigns an active category (even if the stale row had
-// user/learned provenance).
-type StaleCacheHealer interface {
-	ReplaceStale(key, itemName, categoryID, categoryName, model string)
-}
-
-// StaleConfidenceHealer extends StaleCacheHealer to also persist the
-// replacement LLM guess's confidence score.
-type StaleConfidenceHealer interface {
+	// ReplaceStaleEntry overwrites an entry whose Monarch category was deleted
+	// or disabled, including a user or learned one, with an active LLM
+	// categorization so the stale ID stops forcing LLM calls.
 	ReplaceStaleEntry(key, itemName, categoryID, categoryName, model string, confidence float64)
 }
 
@@ -331,31 +310,17 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 		// 2. Check cache and verify the cached category still exists in Monarch.
 		normalizedName := c.normalizeItemName(item.Name)
 		if c.cache != nil {
-			if pc, ok := c.cache.(ProvenanceCache); ok {
-				if entry, found := pc.GetEntry(normalizedName); found {
-					if cat, exists := categoryByID[entry.CategoryID]; exists {
-						cached := cachedItemCategorization(item.Name, cat, entry)
-						if !isUnscoredLLMCacheEntry(entry) || !c.canRescoreLegacyCache() {
-							result.Categorizations[i] = cached
-							continue
-						}
-						legacyFallbacks[i] = cached
-					} else {
-						staleIndices[i] = true
+			if entry, found := c.cache.GetEntry(normalizedName); found {
+				if cat, exists := categoryByID[entry.CategoryID]; exists {
+					cached := cachedItemCategorization(item.Name, cat, entry)
+					if !isUnscoredLLMCacheEntry(entry) || !c.canRescoreLegacyCache() {
+						result.Categorizations[i] = cached
+						continue
 					}
+					legacyFallbacks[i] = cached
+				} else {
+					staleIndices[i] = true
 				}
-			} else if categoryID, found := c.cache.Get(normalizedName); found {
-				if cat, exists := categoryByID[categoryID]; exists {
-					result.Categorizations[i] = ItemCategorization{
-						ItemName:     item.Name,
-						CategoryID:   cat.ID,
-						CategoryName: cat.Name,
-						Confidence:   1.0, // Legacy Cache implementations have no provenance; preserve confirmed behavior.
-						Source:       SourceCache,
-					}
-					continue
-				}
-				staleIndices[i] = true
 			}
 		}
 
@@ -495,22 +460,10 @@ func (c *Categorizer) CategorizeItems(ctx context.Context, items []Item, categor
 	if c.cache != nil {
 		for _, w := range pendingWrites {
 			if w.stale {
-				if healer, ok := c.cache.(StaleConfidenceHealer); ok {
-					healer.ReplaceStaleEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel, w.confidence)
-					continue
-				}
-				if healer, ok := c.cache.(StaleCacheHealer); ok {
-					healer.ReplaceStale(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel)
-					continue
-				}
+				c.cache.ReplaceStaleEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel, w.confidence)
+				continue
 			}
-			if pc, ok := c.cache.(ProvenanceCache); ok {
-				pc.SetEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel, w.confidence)
-			} else if rich, ok := c.cache.(RichCache); ok {
-				rich.SetDetailed(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel)
-			} else {
-				c.cache.Set(w.normalizedName, w.categoryID)
-			}
+			c.cache.SetEntry(w.normalizedName, w.itemName, w.categoryID, w.categoryName, cacheModel, w.confidence)
 		}
 	}
 

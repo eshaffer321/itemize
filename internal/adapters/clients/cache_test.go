@@ -93,22 +93,49 @@ func TestStorageCache_PersistsAcrossCategorizerInstances(t *testing.T) {
 func TestStorageCache_GracefullyHandlesStorageErrors(t *testing.T) {
 	cache := NewStorageCache(&failingCacheRepo{err: errors.New("db locked")}, discardLogger())
 
-	val, ok := cache.Get("milk")
+	entry, ok := cache.GetEntry("milk")
 	assert.False(t, ok)
-	assert.Empty(t, val)
+	assert.Equal(t, categorizer.CachedEntry{}, entry)
 
-	// Set and SetDetailed must not panic on storage error.
-	cache.Set("milk", "cat_1")
-	cache.SetDetailed("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
+	// Writes must not panic on storage error.
+	cache.SetEntry("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna", 0.9)
+	cache.ReplaceStaleEntry("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna", 0.9)
 
 	// Nil logger & nil repo safety.
 	nilRepoCache := NewStorageCache(nil, nil)
-	val, ok = nilRepoCache.Get("milk")
+	entry, ok = nilRepoCache.GetEntry("milk")
 	assert.False(t, ok)
-	assert.Empty(t, val)
-	nilRepoCache.SetDetailed("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
-	nilRepoCache.ReplaceStale("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
-	cache.ReplaceStale("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna")
+	assert.Equal(t, categorizer.CachedEntry{}, entry)
+	nilRepoCache.SetEntry("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna", 0.9)
+	nilRepoCache.ReplaceStaleEntry("milk", "Milk", "cat_1", "Groceries", "gpt-6-luna", 0.9)
+}
+
+func TestStorageCache_WritesKeepProvenance(t *testing.T) {
+	repo := storage.NewMockRepository()
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey: "confirmed milk", ItemName: "Confirmed Milk",
+		CategoryID: "cat_user", CategoryName: "Groceries", Source: storage.CacheSourceUser,
+	}))
+	cache := NewStorageCache(repo, discardLogger())
+
+	// SetEntry stores an LLM guess with its confidence...
+	cache.SetEntry("new item", "New Item", "cat_llm", "Snacks", "gpt-6-luna", 0.61)
+	entry, ok := cache.GetEntry("new item")
+	require.True(t, ok)
+	assert.Equal(t, categorizer.CachedEntry{CategoryID: "cat_llm", Source: storage.CacheSourceLLM, Confidence: 0.61, HasConfidence: true}, entry)
+
+	// ...but never overwrites a confirmed entry.
+	cache.SetEntry("confirmed milk", "Confirmed Milk", "cat_llm", "Snacks", "gpt-6-luna", 0.99)
+	entry, ok = cache.GetEntry("confirmed milk")
+	require.True(t, ok)
+	assert.Equal(t, "cat_user", entry.CategoryID)
+	assert.Equal(t, storage.CacheSourceUser, entry.Source)
+
+	// ReplaceStaleEntry does overwrite it, and records the replacement's confidence.
+	cache.ReplaceStaleEntry("confirmed milk", "Confirmed Milk", "cat_active", "Groceries", "gpt-6-luna", 0.73)
+	entry, ok = cache.GetEntry("confirmed milk")
+	require.True(t, ok)
+	assert.Equal(t, categorizer.CachedEntry{CategoryID: "cat_active", Source: storage.CacheSourceLLM, Confidence: 0.73, HasConfidence: true}, entry)
 }
 
 func TestStorageCache_SelfHealsDeletedMonarchCategoryEvenWhenUserOrLearned(t *testing.T) {

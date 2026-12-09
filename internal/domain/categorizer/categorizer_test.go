@@ -27,18 +27,30 @@ func (m *MockChatClient) CreateChatCompletion(ctx context.Context, request ChatC
 	return nil, args.Error(1)
 }
 
-// MockCache for testing
+// MockCache is a testify mock of the Cache port production caches implement.
 type MockCache struct {
 	mock.Mock
 }
 
-func (m *MockCache) Get(key string) (string, bool) {
+var _ Cache = (*MockCache)(nil)
+
+func (m *MockCache) GetEntry(key string) (CachedEntry, bool) {
 	args := m.Called(key)
-	return args.String(0), args.Bool(1)
+	return args.Get(0).(CachedEntry), args.Bool(1)
 }
 
-func (m *MockCache) Set(key string, value string) {
-	m.Called(key, value)
+func (m *MockCache) SetEntry(key, itemName, categoryID, categoryName, model string, confidence float64) {
+	m.Called(key, itemName, categoryID, categoryName, model, confidence)
+}
+
+func (m *MockCache) ReplaceStaleEntry(key, itemName, categoryID, categoryName, model string, confidence float64) {
+	m.Called(key, itemName, categoryID, categoryName, model, confidence)
+}
+
+// confirmedEntry builds a user-confirmed cache entry, the provenance a person
+// assigns when they recategorize an item in Monarch.
+func confirmedEntry(categoryID string) CachedEntry {
+	return CachedEntry{CategoryID: categoryID, Source: SourceUser, Confidence: 1.0, HasConfidence: true}
 }
 
 func TestCategorizer_CategorizeItems_Success(t *testing.T) {
@@ -64,9 +76,9 @@ func TestCategorizer_CategorizeItems_Success(t *testing.T) {
 	}
 
 	// Mock cache misses
-	mockCache.On("Get", "great value milk").Return("", false)
-	mockCache.On("Get", "bounty paper towels").Return("", false)
-	mockCache.On("Get", "iphone charger").Return("", false)
+	mockCache.On("GetEntry", "great value milk").Return(CachedEntry{}, false)
+	mockCache.On("GetEntry", "bounty paper towels").Return(CachedEntry{}, false)
+	mockCache.On("GetEntry", "iphone charger").Return(CachedEntry{}, false)
 
 	// Expected OpenAI response
 	openAIResponse := CategorizationResult{
@@ -99,10 +111,10 @@ func TestCategorizer_CategorizeItems_Success(t *testing.T) {
 		},
 	}, nil)
 
-	// Mock cache sets
-	mockCache.On("Set", "great value milk", "cat_1").Return()
-	mockCache.On("Set", "bounty paper towels", "cat_2").Return()
-	mockCache.On("Set", "iphone charger", "cat_3").Return()
+	// Mock cache writes: LLM guesses are stored with their model and confidence.
+	mockCache.On("SetEntry", "great value milk", "Great Value Milk", "cat_1", "Groceries", "gpt-4o-mini", 0.95).Return()
+	mockCache.On("SetEntry", "bounty paper towels", "Bounty Paper Towels", "cat_2", "Household", "gpt-4o-mini", 0.90).Return()
+	mockCache.On("SetEntry", "iphone charger", "iPhone Charger", "cat_3", "Electronics", "gpt-4o-mini", 0.98).Return()
 
 	// Execute
 	result, err := categorizer.CategorizeItems(ctx, items, categories)
@@ -139,9 +151,9 @@ func TestCategorizer_CategorizeItems_WithCache(t *testing.T) {
 		{ID: "cat_2", Name: "Household"},
 	}
 
-	// Mock cache hits
-	mockCache.On("Get", "great value milk").Return("cat_1", true)
-	mockCache.On("Get", "bounty paper towels").Return("cat_2", true)
+	// Mock confirmed cache hits
+	mockCache.On("GetEntry", "great value milk").Return(confirmedEntry("cat_1"), true)
+	mockCache.On("GetEntry", "bounty paper towels").Return(confirmedEntry("cat_2"), true)
 
 	// Execute - should not call OpenAI
 	result, err := categorizer.CategorizeItems(ctx, items, categories)
@@ -154,7 +166,9 @@ func TestCategorizer_CategorizeItems_WithCache(t *testing.T) {
 	assert.Equal(t, "Great Value Milk", result.Categorizations[0].ItemName)
 	assert.Equal(t, "cat_1", result.Categorizations[0].CategoryID)
 	assert.Equal(t, "Groceries", result.Categorizations[0].CategoryName)
-	assert.Equal(t, float64(1.0), result.Categorizations[0].Confidence) // Cached items have 100% confidence
+	assert.Equal(t, float64(1.0), result.Categorizations[0].Confidence) // Confirmed cache hits have 100% confidence
+	assert.Equal(t, SourceCache, result.Categorizations[0].Source)
+	assert.Equal(t, SourceUser, result.Categorizations[0].CacheSource)
 
 	// Verify OpenAI was NOT called
 	mockClient.AssertNotCalled(t, "CreateChatCompletion")
@@ -180,9 +194,9 @@ func TestCategorizer_CategorizeItems_PartialCache(t *testing.T) {
 		{ID: "cat_3", Name: "Electronics"},
 	}
 
-	// Mock cache - one hit, one miss
-	mockCache.On("Get", "great value milk").Return("cat_1", true)
-	mockCache.On("Get", "iphone charger").Return("", false)
+	// Mock cache - one confirmed hit, one miss
+	mockCache.On("GetEntry", "great value milk").Return(confirmedEntry("cat_1"), true)
+	mockCache.On("GetEntry", "iphone charger").Return(CachedEntry{}, false)
 
 	// Expected OpenAI response for uncached item only
 	openAIResponse := CategorizationResult{
@@ -210,8 +224,8 @@ func TestCategorizer_CategorizeItems_PartialCache(t *testing.T) {
 		},
 	}, nil)
 
-	// Mock cache set for new item
-	mockCache.On("Set", "iphone charger", "cat_3").Return()
+	// Mock cache write for new item
+	mockCache.On("SetEntry", "iphone charger", "iPhone Charger", "cat_3", "Electronics", "gpt-5.4-nano", 0.98).Return()
 
 	// Execute
 	result, err := categorizer.CategorizeItems(ctx, items, categories)
@@ -270,7 +284,7 @@ func TestCategorizer_CategorizeItems_OpenAIError(t *testing.T) {
 	}
 
 	// Mock cache miss
-	mockCache.On("Get", "test item").Return("", false)
+	mockCache.On("GetEntry", "test item").Return(CachedEntry{}, false)
 
 	// Mock OpenAI error
 	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(nil, assert.AnError)
@@ -389,9 +403,9 @@ func TestCategorizer_CategorizeItems_PreservesInputOrderOnPartialCache(t *testin
 		{ID: "cat_3", Name: "Electronics"},
 	}
 
-	mockCache.On("Get", "iphone charger").Return("", false)
-	mockCache.On("Get", "great value milk").Return("cat_1", true)
-	mockCache.On("Get", "bounty paper towels").Return("", false)
+	mockCache.On("GetEntry", "iphone charger").Return(CachedEntry{}, false)
+	mockCache.On("GetEntry", "great value milk").Return(confirmedEntry("cat_1"), true)
+	mockCache.On("GetEntry", "bounty paper towels").Return(CachedEntry{}, false)
 
 	llmResp := CategorizationResult{
 		Categorizations: []ItemCategorization{
@@ -406,8 +420,8 @@ func TestCategorizer_CategorizeItems_PreservesInputOrderOnPartialCache(t *testin
 		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
 	}, nil)
 
-	mockCache.On("Set", "iphone charger", "cat_3").Return()
-	mockCache.On("Set", "bounty paper towels", "cat_2").Return()
+	mockCache.On("SetEntry", "iphone charger", "iPhone Charger", "cat_3", "Electronics", "gpt-4o-mini", 0.98).Return()
+	mockCache.On("SetEntry", "bounty paper towels", "Bounty Paper Towels", "cat_2", "Household", "gpt-4o-mini", 0.92).Return()
 
 	result, err := cat.CategorizeItems(ctx, items, categories)
 	require.NoError(t, err)
@@ -438,8 +452,8 @@ func TestCategorizer_CategorizeItems_IgnoresStaleCachedCategoryID(t *testing.T) 
 		{ID: "cat_1", Name: "Groceries"},
 	}
 
-	// Cache returns an ID that no longer exists in Monarch categories.
-	mockCache.On("Get", "great value milk").Return("deleted_cat_999", true)
+	// Cache returns a confirmed entry whose ID no longer exists in Monarch categories.
+	mockCache.On("GetEntry", "great value milk").Return(confirmedEntry("deleted_cat_999"), true)
 
 	llmResp := CategorizationResult{
 		Categorizations: []ItemCategorization{
@@ -452,16 +466,19 @@ func TestCategorizer_CategorizeItems_IgnoresStaleCachedCategoryID(t *testing.T) 
 	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
 		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
 	}, nil)
-	mockCache.On("Set", "great value milk", "cat_1").Return()
+	// The stale entry is replaced (even though it was confirmed), never written through SetEntry.
+	mockCache.On("ReplaceStaleEntry", "great value milk", "Great Value Milk", "cat_1", "Groceries", "gpt-4o-mini", 0.95).Return()
 
 	result, err := cat.CategorizeItems(ctx, items, categories)
 	require.NoError(t, err)
 	require.Len(t, result.Categorizations, 1)
 	assert.Equal(t, "cat_1", result.Categorizations[0].CategoryID)
 	assert.Equal(t, "Groceries", result.Categorizations[0].CategoryName)
+	assert.Equal(t, SourceLLM, result.Categorizations[0].Source)
 
 	mockClient.AssertExpectations(t)
 	mockCache.AssertExpectations(t)
+	mockCache.AssertNotCalled(t, "SetEntry", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 }
 
 func TestCategorizer_CategorizeItems_CachesUnderOriginalInputItemName(t *testing.T) {
@@ -478,7 +495,7 @@ func TestCategorizer_CategorizeItems_CachesUnderOriginalInputItemName(t *testing
 		{ID: "cat_1", Name: "Groceries"},
 	}
 
-	mockCache.On("Get", "great value milk (1 gal)").Return("", false)
+	mockCache.On("GetEntry", "great value milk (1 gal)").Return(CachedEntry{}, false)
 
 	// LLM shortens the item name in its JSON response.
 	llmResp := CategorizationResult{
@@ -492,7 +509,7 @@ func TestCategorizer_CategorizeItems_CachesUnderOriginalInputItemName(t *testing
 	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
 		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
 	}, nil)
-	mockCache.On("Set", "great value milk (1 gal)", "cat_1").Return()
+	mockCache.On("SetEntry", "great value milk (1 gal)", "Great Value Milk (1 Gal)", "cat_1", "Groceries", "gpt-4o-mini", 0.95).Return()
 
 	result, err := cat.CategorizeItems(ctx, items, categories)
 	require.NoError(t, err)
@@ -561,9 +578,9 @@ func TestCategorizer_CategorizeItems_HandlesShortAndInvalidLLMResponses(t *testi
 		{ID: "cat_1", Name: "Groceries"},
 	}
 
-	mockCache.On("Get", "milk").Return("", false)
-	mockCache.On("Get", "unknown gadget").Return("", false)
-	mockCache.On("Get", "omitted item").Return("", false)
+	mockCache.On("GetEntry", "milk").Return(CachedEntry{}, false)
+	mockCache.On("GetEntry", "unknown gadget").Return(CachedEntry{}, false)
+	mockCache.On("GetEntry", "omitted item").Return(CachedEntry{}, false)
 
 	// Entry 0 has wrong ID but valid name (recovers via name);
 	// Entry 1 has invalid ID and unknown name (zeros ID, skipped from cache);
@@ -580,7 +597,7 @@ func TestCategorizer_CategorizeItems_HandlesShortAndInvalidLLMResponses(t *testi
 	mockClient.On("CreateChatCompletion", ctx, mock.Anything).Return(&ChatCompletionResponse{
 		Choices: []Choice{{Message: Message{Content: string(respJSON)}}},
 	}, nil)
-	mockCache.On("Set", "milk", "cat_1").Return()
+	mockCache.On("SetEntry", "milk", "Milk", "cat_1", "Groceries", "gpt-4o-mini", 0.9).Return()
 
 	result, err := cat.CategorizeItems(ctx, items, categories)
 	require.NoError(t, err)
@@ -617,37 +634,26 @@ func TestHasLowConfidenceLLM(t *testing.T) {
 	}, LowConfidenceThreshold))
 }
 
+// recordingStaleCache serves fixed entries and records every write as
+// "key=categoryID" so tests can tell ordinary writes from stale replacements.
 type recordingStaleCache struct {
-	getFn        func(key string) (string, bool)
-	setCalls     []string
-	staleCalls   []string
-	detailedData map[string]string
+	entries    map[string]CachedEntry
+	setCalls   []string
+	staleCalls []string
 }
 
-func (r *recordingStaleCache) Get(key string) (string, bool) {
-	if r.getFn != nil {
-		return r.getFn(key)
-	}
-	return "", false
+var _ Cache = (*recordingStaleCache)(nil)
+
+func (r *recordingStaleCache) GetEntry(key string) (CachedEntry, bool) {
+	entry, ok := r.entries[key]
+	return entry, ok
 }
 
-func (r *recordingStaleCache) Set(key, value string) {
-	r.setCalls = append(r.setCalls, key+"="+value)
-}
-
-func (r *recordingStaleCache) SetDetailed(key, _, categoryID, _, _ string) {
-	if r.detailedData == nil {
-		r.detailedData = make(map[string]string)
-	}
-	r.detailedData[key] = categoryID
+func (r *recordingStaleCache) SetEntry(key, _, categoryID, _, _ string, _ float64) {
 	r.setCalls = append(r.setCalls, key+"="+categoryID)
 }
 
-func (r *recordingStaleCache) ReplaceStale(key, _, categoryID, _, _ string) {
-	if r.detailedData == nil {
-		r.detailedData = make(map[string]string)
-	}
-	r.detailedData[key] = categoryID
+func (r *recordingStaleCache) ReplaceStaleEntry(key, _, categoryID, _, _ string, _ float64) {
 	r.staleCalls = append(r.staleCalls, key+"="+categoryID)
 }
 
@@ -739,15 +745,10 @@ func TestCategorizer_CategorizeItems_ChunksMixedWithRulesCacheAndStaleCache(t *t
 	require.NoError(t, err)
 
 	cache := &recordingStaleCache{
-		getFn: func(key string) (string, bool) {
-			switch key {
-			case "cached milk", "cached bread":
-				return "cat_groc", true
-			case "stale item":
-				return "deleted_cat", true
-			default:
-				return "", false
-			}
+		entries: map[string]CachedEntry{
+			"cached milk":  confirmedEntry("cat_groc"),
+			"cached bread": confirmedEntry("cat_groc"),
+			"stale item":   confirmedEntry("deleted_cat"),
 		},
 	}
 
@@ -994,8 +995,8 @@ func TestCategorizer_FewShotPromptInjection(t *testing.T) {
 				{ItemName: "LLM Ignored", CategoryID: "cat_pets", CategoryName: "Pets", Source: SourceLLM, HitCount: 10},
 			},
 		}
-		cache.On("Get", "organic oat milk").Return("", false)
-		cache.On("Set", "organic oat milk", "cat_groc").Return()
+		cache.On("GetEntry", "organic oat milk").Return(CachedEntry{}, false)
+		cache.On("SetEntry", "organic oat milk", "Organic Oat Milk", "cat_groc", "Groceries", "gpt-4o-mini", 0.94).Return()
 
 		cat := NewCategorizer(client, cache, "gpt-4o-mini")
 		cat.SetPromptHints([]string{"Always put plant milk in Groceries."})
@@ -1082,7 +1083,6 @@ func TestCategorizer_PreservesLowConfidenceForCachedLLMGuesses(t *testing.T) {
 		"cached unconfirmed low-confidence LLM guess must still trigger low-confidence review")
 
 	// Threshold sensitivity: a 0.80 LLM guess passes 0.75, fails 0.85, while confirmed user entry always passes.
-	cache.Set("confirmed soap", "cat_home")
 	assert.False(t, HasLowConfidenceLLM([]ItemCategorization{
 		{ItemName: "Confirmed Soap", CategoryID: "cat_home", Source: SourceCache, CacheSource: SourceUser, Confidence: 1.0},
 		{ItemName: "Learned Detergent", CategoryID: "cat_home", Source: SourceCache, CacheSource: SourceLearned, Confidence: 1.0},
@@ -1115,7 +1115,7 @@ func TestCategorizer_MemoryCacheHealsStaleConfirmedEntry(t *testing.T) {
 	}}
 
 	cache := NewMemoryCache()
-	cache.Set("retired category item", "deleted-cat")
+	cache.store["retired category item"] = confirmedEntry("deleted-cat")
 
 	// Ordinary SetEntry still refuses to overwrite a valid user entry.
 	cache.SetEntry("retired category item", "Retired Category Item", "cat_active", "Home & Garden", "gpt-6-luna", 0.99)
@@ -1245,17 +1245,19 @@ func TestCategorizer_BackendContractThresholdCacheAndReviewFlags(t *testing.T) {
 		require.Len(t, res.Categorizations, 3)
 
 		assert.Equal(t, 1, cache.Size(), "only confident non-review item should be cached")
-		_, cachedMilk := cache.Get("whole milk")
+		milk, cachedMilk := cache.GetEntry("whole milk")
 		assert.True(t, cachedMilk)
-		_, cachedAbstain := cache.Get("abstained fallback")
+		assert.Equal(t, SourceLLM, milk.Source)
+		assert.InDelta(t, 0.92, milk.Confidence, 1e-9)
+		_, cachedAbstain := cache.GetEntry("abstained fallback")
 		assert.False(t, cachedAbstain)
-		_, cachedEmpty := cache.Get("completely empty")
+		_, cachedEmpty := cache.GetEntry("completely empty")
 		assert.False(t, cachedEmpty)
 	})
 
 	t.Run("nil backend errors only when uncached items remain", func(t *testing.T) {
 		cache := NewMemoryCache()
-		cache.Set("milk", "cat_groc")
+		cache.store["milk"] = confirmedEntry("cat_groc")
 		cat := NewCategorizer(nil, cache, "")
 		assert.Equal(t, DefaultModel, cat.Model)
 
