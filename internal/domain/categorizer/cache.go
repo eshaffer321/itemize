@@ -11,25 +11,13 @@ type MemoryCache struct {
 	store map[string]CachedEntry
 }
 
-var (
-	_ ProvenanceCache       = (*MemoryCache)(nil)
-	_ StaleConfidenceHealer = (*MemoryCache)(nil)
-)
+var _ Cache = (*MemoryCache)(nil)
 
 // NewMemoryCache creates a new memory cache
 func NewMemoryCache() *MemoryCache {
 	return &MemoryCache{
 		store: make(map[string]CachedEntry),
 	}
-}
-
-// Get retrieves a category ID from cache
-func (c *MemoryCache) Get(key string) (string, bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	entry, found := c.store[key]
-	return entry.CategoryID, found
 }
 
 // GetEntry retrieves the full cached entry with provenance and confidence.
@@ -39,19 +27,6 @@ func (c *MemoryCache) GetEntry(key string) (CachedEntry, bool) {
 
 	entry, found := c.store[key]
 	return entry, found
-}
-
-// Set stores a confirmed category mapping in cache.
-func (c *MemoryCache) Set(key string, value string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	c.store[key] = CachedEntry{
-		CategoryID:    value,
-		Source:        SourceUser,
-		Confidence:    1.0,
-		HasConfidence: true,
-	}
 }
 
 // SetEntry stores an LLM categorization along with its model confidence,
