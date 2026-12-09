@@ -457,18 +457,18 @@ func TestRouter_Doctor(t *testing.T) {
 		assert.Contains(t, stderr, "Error: boom")
 	})
 
-	t.Run("help exits 0 and invalid flag or positional arg exits 1", func(t *testing.T) {
+	t.Run("help exits 0 and invalid flag or positional arg exits 2", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, _, stderr := runTestCLI(t, r, []string{"doctor", "-h"}, "")
 		assert.Equal(t, 0, code)
 		assert.Contains(t, stderr, "itemize doctor [flags]")
 
 		code, _, stderr = runTestCLI(t, r, []string{"doctor", "-bogus"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "Error:")
 
 		code, _, stderr = runTestCLI(t, r, []string{"doctor", "extra"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "unexpected positional arguments")
 	})
 }
@@ -1464,7 +1464,7 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 		})
 
 		code, _, stderr := runTestCLI(t, r, []string{"doctor", "-providers", "bogus"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "Error:")
 
 		code, _, stderr = runTestCLI(t, r, []string{"sync", "-providers", "amazon:bad/name"}, "")

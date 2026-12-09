@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -271,18 +272,29 @@ type AmazonListAccountsJSONOutput struct {
 }
 
 // HasJSONFlag scans subcommand args for -json / --json before FlagSet parsing.
-func HasJSONFlag(args []string) bool {
+func HasJSONFlag(args []string) bool { return scanBoolFlag(args, "json") }
+
+// scanBoolFlag is an early-error hint, not a full parser: it scans through
+// positional values because some commands accept flags after positionals.
+// Parsed flag values remain authoritative after successful parsing.
+func scanBoolFlag(args []string, name string) bool {
 	enabled := false
-	for _, a := range args {
-		switch {
-		case a == "-json", a == "--json":
+	for _, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg == "-"+name || arg == "--"+name {
 			enabled = true
-		case strings.HasPrefix(a, "-json="):
-			v := strings.ToLower(strings.TrimPrefix(a, "-json="))
-			enabled = v != "false" && v != "0" && v != "f"
-		case strings.HasPrefix(a, "--json="):
-			v := strings.ToLower(strings.TrimPrefix(a, "--json="))
-			enabled = v != "false" && v != "0" && v != "f"
+			continue
+		}
+		for _, prefix := range []string{"-" + name + "=", "--" + name + "="} {
+			if strings.HasPrefix(arg, prefix) {
+				if value, err := strconv.ParseBool(strings.TrimPrefix(arg, prefix)); err == nil {
+					enabled = value
+				} else {
+					enabled = true // Preserve structured reporting for malformed boolean requests.
+				}
+			}
 		}
 	}
 	return enabled

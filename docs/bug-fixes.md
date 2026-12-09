@@ -2019,3 +2019,19 @@ Explanation of why the bug occurred.
 - Memory leaks
 - Inefficient queries
 - N+1 problems
+
+## CLI usage and provider cookie-file handling (issue #224)
+
+Provider routing applied non-Amazon cookie overrides to Amazon configuration, while several command usage errors and help requests bypassed their intended exit and output contracts. Explicitly track cookie-file flag presence, scope its use to supported providers, classify usage errors, and share boolean flag detection for early errors.
+
+### Doctor malformed repeated JSON flag
+
+Go’s boolean flag setter overwrote a previously valid `-json` value when a later value was malformed. Preserve the last successfully parsed value so usage errors retain the requested output format, and make the flag zero value safe when help renders defaults.
+
+### Doctor JSON detection after flag values
+
+The early-error JSON hint mistook `--` consumed as a flag value for the flag terminator. Use doctor’s registered flag metadata to skip consumed values while retaining the real terminator and positional boundary.
+
+### Provider JSON detection after flag values
+
+Provider parse errors used the same early JSON scan and could mistake a consumed `--` for a terminator. Reuse the registered-flag hint so values are skipped consistently for provider commands.

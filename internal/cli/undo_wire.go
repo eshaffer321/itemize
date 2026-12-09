@@ -20,7 +20,7 @@ func RunUndoWithConfig(ctx context.Context, cfg *config.Config, logger *slog.Log
 	}
 	parsed, err := parseUndoArgs(args)
 	if err != nil {
-		return err
+		return asUsageError(err)
 	}
 	if parsed.help {
 		printUndoUsage(out)

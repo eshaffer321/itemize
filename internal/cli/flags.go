@@ -19,6 +19,7 @@ type SyncFlags struct {
 	OrderID              string
 	Account              string
 	CookieFile           string
+	CookieFileSet        bool
 	ListAccounts         bool
 	ImportBrowserProfile string
 	PlaywrightRoot       string
@@ -28,6 +29,7 @@ type SyncFlags struct {
 	Interactive          bool
 	ReviewLow            bool
 	JSON                 bool
+	jsonHint             bool
 }
 
 // ParseSyncFlags parses common sync flags from args using an isolated FlagSet.
@@ -90,9 +92,15 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 		_, _ = fmt.Fprintln(errOut, "  AMAZON_COOKIE_FILE         Explicit amazon-go cookie file (optional)")
 	}
 
+	flags.jsonHint = flagJSONHint(fs, args)
 	if err := fs.Parse(args); err != nil {
-		return SyncFlags{}, err
+		return flags, err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cookie-file" {
+			flags.CookieFileSet = true
+		}
+	})
 	flags.ExtraArgs = fs.Args()
 	return flags, nil
 }
