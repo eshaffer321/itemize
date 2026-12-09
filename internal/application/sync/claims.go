@@ -31,6 +31,9 @@ type TransactionClaims struct {
 	// Monarch cannot say. Other orders must not take it until that is settled.
 	// heldAsRefund has those that may replace a refund credit.
 	held, heldAsRefund map[string]map[string]bool
+	// merging has the transactions held for an unfinished merge, which are
+	// known by ID: no other order holds them as a guess.
+	merging map[string]bool
 
 	// resolved is where each transaction recorded for a synced order is now.
 	resolved map[recordedKey]resolution
@@ -72,12 +75,14 @@ type recordedKey struct{ orderID, transactionID string }
 // NewTransactionClaims returns an empty set that the first run fills from storage.
 func NewTransactionClaims() *TransactionClaims {
 	return &TransactionClaims{
-		owners:   make(map[string]map[string]bool),
-		refunds:  make(map[string]map[string]bool),
-		held:     make(map[string]map[string]bool),
-		resolved: make(map[recordedKey]resolution),
-		reported: make(map[recordedKey]bool),
-		charges:  make(map[string][]expectedCharge),
+		owners:       make(map[string]map[string]bool),
+		refunds:      make(map[string]map[string]bool),
+		held:         make(map[string]map[string]bool),
+		heldAsRefund: make(map[string]map[string]bool),
+		merging:      make(map[string]bool),
+		resolved:     make(map[recordedKey]resolution),
+		reported:     make(map[recordedKey]bool),
+		charges:      make(map[string][]expectedCharge),
 
 		contested:      make(map[string]bool),
 		chargesUnknown: make(map[string]bool),
@@ -319,17 +324,32 @@ func (o *Orchestrator) prepareClaims(
 		}
 		records = append(records, record)
 	}
+	claims.resetHolds()
+	// Before replacements are inferred, so none is a recorded charge.
+	if err := o.holdUnfinishedMerges(claims); err != nil {
+		return nil, err
+	}
 	if err := o.resolveRecords(ctx, claims, records, transactions, opts.DryRun); err != nil {
 		return nil, err
 	}
-	return claims, o.holdUnfinishedMerges(claims)
+	return claims, nil
+}
+
+// resetHolds forgets what an earlier run held: each run works it out again.
+func (c *TransactionClaims) resetHolds() {
+	c.held, c.heldAsRefund = make(map[string]map[string]bool), make(map[string]map[string]bool)
+	c.merging = make(map[string]bool)
+	c.holding = nil
 }
 
 // holdUnfinishedMerges holds the transactions of every recorded unfinished
-// merge for the order it belongs to, fetched or not. A failed record claims
-// nothing, so without the hold another order could match a leftover charge
-// before the merge is finished. One that another order already owns is left
-// to that order: the merged order's next sync reports it.
+// merge for the order it belongs to, fetched or not: the merged transaction,
+// the charges left to delete, and what the order owned while it was synced,
+// such as refund credits (a -force run that leaves a merge unfinished turns a
+// success into a failure). A failed record claims nothing, so without the hold
+// another order could match one, or take it as a replacement, before the merge
+// is finished. One that another order owns is left to that order: the merged
+// order's next sync reports it.
 func (o *Orchestrator) holdUnfinishedMerges(claims *TransactionClaims) error {
 	orderIDs, err := o.storage.UnfinishedMergeOrderIDs()
 	if err != nil {
@@ -344,9 +364,26 @@ func (o *Orchestrator) holdUnfinishedMerges(claims *TransactionClaims) error {
 		if info == nil || !o.isOwnProvider(record.Provider) {
 			continue
 		}
-		for _, id := range append([]string{info.ConsolidatedTransactionID}, info.UndeletedTransactionIDs...) {
-			if len(claims.otherOwners(orderID, id)) == 0 {
-				addTo(claims.held, id, orderID)
+		rows, err := o.storage.GetOrderTransactions(orderID)
+		if err != nil {
+			return fmt.Errorf("load transactions of order %s: %w", orderID, err)
+		}
+		refunds := make(map[string]bool)
+		ids := append([]string{info.ConsolidatedTransactionID}, info.UndeletedTransactionIDs...)
+		for _, row := range rows {
+			if row.SupersededAt == "" && row.TransactionID != "" {
+				ids = append(ids, row.TransactionID)
+				refunds[row.TransactionID] = row.Role == storage.OrderTransactionRoleRefund
+			}
+		}
+		for _, id := range ids {
+			if len(claims.otherOwners(orderID, id)) > 0 {
+				continue
+			}
+			addTo(claims.held, id, orderID)
+			claims.merging[id] = true
+			if refunds[id] {
+				addTo(claims.heldAsRefund, id, orderID)
 			}
 		}
 	}
@@ -383,8 +420,6 @@ func (o *Orchestrator) resolveRecords(
 	transactions []*monarch.Transaction,
 	dryRun bool,
 ) error {
-	claims.held, claims.heldAsRefund = make(map[string]map[string]bool), make(map[string]map[string]bool)
-	claims.holding = nil
 	if o.reconciliationClient == nil {
 		return nil
 	}
@@ -997,7 +1032,7 @@ func (o *Orchestrator) setResolution(claims *TransactionClaims, r recordedTransa
 func (c *TransactionClaims) hold(r recordedTransaction, transactions []*monarch.Transaction) {
 	holds := false
 	for _, candidate := range replacementCandidates(r.record, transactions, nil, true) {
-		if len(c.owners[candidate.ID]) == 0 {
+		if len(c.owners[candidate.ID]) == 0 && !c.merging[candidate.ID] {
 			addTo(c.held, candidate.ID, r.record.OrderID)
 			if r.row != nil && r.row.Role == storage.OrderTransactionRoleRefund {
 				addTo(c.heldAsRefund, candidate.ID, r.record.OrderID)

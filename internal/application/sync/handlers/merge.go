@@ -146,8 +146,9 @@ func failedAfterMerge(merged *monarch.Transaction, err error) error {
 // recordedMerge returns the order's recorded unfinished merge to finish: the
 // merged transaction followed by those of its undeleted charges that Monarch
 // still has. It returns nil when nothing was recorded, or when the merged
-// transaction is gone, claimed, or does not carry the merged total because the
-// merge never reached Monarch. A recorded charge that is claimed is an error:
+// transaction is gone, claimed, or does not carry the merged total: the update
+// may never have landed, or the amount was changed since, so the order is
+// matched afresh. A recorded charge that is claimed is an error:
 // another order now owns it, so deleting it could remove that order's
 // transaction.
 func recordedMerge(ctx context.Context, used map[string]bool) ([]*monarch.Transaction, error) {
@@ -246,7 +247,7 @@ func checkUnrecordedMerge(
 		return nil, nil
 	}
 	// Each leftover is looked for near every date its charge can have, and
-	// every match is a possible leftover.
+	// every transaction that fits is a possible leftover.
 	candidates := chargeDateCandidates(charges, providerCharges, chargeDates)
 	exclude := make(map[string]bool, len(used)+1)
 	maps.Copy(exclude, used)
@@ -255,11 +256,15 @@ func checkUnrecordedMerge(
 	var possible []string
 	for i, charge := range charges[1:] {
 		for _, date := range searchDates(candidates, i+1) {
-			matches, err := m.FindMultipleMatchesWithDates(order, txns, exclude, []float64{charge}, []time.Time{date})
-			if err != nil {
-				return nil, fmt.Errorf("look for charges left by the merge into transaction %s: %w", merged.ID, err)
-			}
-			if match := matches.Matches[0]; match != nil {
+			for {
+				matches, err := m.FindMultipleMatchesWithDates(order, txns, exclude, []float64{charge}, []time.Time{date})
+				if err != nil {
+					return nil, fmt.Errorf("look for charges left by the merge into transaction %s: %w", merged.ID, err)
+				}
+				match := matches.Matches[0]
+				if match == nil {
+					break
+				}
 				exclude[match.Transaction.ID] = true
 				set = append(set, match.Transaction)
 				possible = append(possible, match.Transaction.ID)

@@ -762,3 +762,82 @@ func TestAmazonHandler_UnrecordedMerge_RepeatedAmountLeftoversAreEachFound(t *te
 	assert.Contains(t, err.Error(), "and t30a, t30b match", "each named once")
 	assert.Empty(t, e.mon.updateSplits)
 }
+
+// Review (#217): a pairing to the cent exists only if $50 pairs with $49.99;
+// pairing it with $50.01 first leaves the rest unpaired. The $20 leftover is
+// still looked for near its own date.
+func TestAmazonHandler_UnrecordedMerge_PairingNeedsTheWholeSet(t *testing.T) {
+	day0 := time.Now().AddDate(0, 0, -25)
+	order := &mockAmazonOrder{
+		id: "112-WHOLE-SET", date: day0, total: 120.01, subtotal: 120.01,
+		bankCharges: []float64{50.01, 49.99, 20},
+		chargeDates: []time.Time{day0.AddDate(0, 0, 10), day0, day0.AddDate(0, 0, 20)},
+		items: []providers.OrderItem{
+			&mockItem{name: "Milk", price: 60.01},
+			&mockItem{name: "Charger", price: 60},
+		},
+	}
+	merged := &monarch.Transaction{ID: "t50", Amount: -120.01, Notes: MergeNote([]float64{50, 50.01, 20}), Date: toMonarchDate(day0)}
+	leftover := &monarch.Transaction{ID: "t20", Amount: -20, Date: toMonarchDate(day0.AddDate(0, 0, 20))}
+	e := newMergeEnv()
+
+	res, err := e.amazon().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, leftover}, map[string]bool{}, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "t20")
+	assert.Empty(t, e.mon.updateSplits)
+}
+
+// Review (#217): the note can't say which of two $50 charges is left, so the
+// leftover is looked for near both of their dates.
+func TestAmazonHandler_UnrecordedMerge_RepeatedAmountIsLookedForNearEachDate(t *testing.T) {
+	day0 := time.Now().AddDate(0, 0, -25)
+	order := &mockAmazonOrder{
+		id: "112-TWO-FIFTIES", date: day0, total: 120, subtotal: 120,
+		bankCharges: []float64{20, 50, 50},
+		chargeDates: []time.Time{day0.AddDate(0, 0, 10), day0.AddDate(0, 0, 20), day0},
+		items: []providers.OrderItem{
+			&mockItem{name: "Milk", price: 60},
+			&mockItem{name: "Charger", price: 60},
+		},
+	}
+	merged := &monarch.Transaction{ID: "t50", Amount: -120, Notes: MergeNote([]float64{50, 50, 20}), Date: toMonarchDate(day0)}
+	leftover := &monarch.Transaction{ID: "t50b", Amount: -50, Date: toMonarchDate(day0.AddDate(0, 0, 20))}
+	e := newMergeEnv()
+
+	res, err := e.amazon().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, leftover}, map[string]bool{}, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "t50b")
+	assert.Empty(t, e.mon.updateSplits)
+}
+
+// Review (#217): two transactions fit the same note charge in its date
+// window. Either may be the leftover, so both are held and named.
+func TestAmazonHandler_UnrecordedMerge_EveryPossibleLeftoverIsNamed(t *testing.T) {
+	day0 := time.Now().AddDate(0, 0, -10)
+	order := &mockAmazonOrder{
+		id: "112-TWO-CANDIDATES", date: day0, total: 100, subtotal: 100,
+		bankCharges: []float64{50, 30, 20},
+		chargeDates: []time.Time{day0, day0.AddDate(0, 0, 1), day0.AddDate(0, 0, 2)},
+		items: []providers.OrderItem{
+			&mockItem{name: "Milk", price: 40},
+			&mockItem{name: "Charger", price: 60},
+		},
+	}
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote([]float64{50, 30, 20}), Date: toMonarchDate(day0)}
+	closer := &monarch.Transaction{ID: "t30a", Amount: -30, Date: toMonarchDate(day0.AddDate(0, 0, 1))}
+	farther := &monarch.Transaction{ID: "t30b", Amount: -30, Date: toMonarchDate(day0.AddDate(0, 0, 3))}
+	used := map[string]bool{}
+	e := newMergeEnv()
+
+	res, err := e.amazon().ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, closer, farther}, used, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Contains(t, err.Error(), "and t30a, t30b match")
+	assert.True(t, used["t30b"], "held from later orders this run")
+	assert.Empty(t, e.mon.updateSplits)
+}

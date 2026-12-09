@@ -46,7 +46,8 @@ func TestMergeCharges_ReturnsConsolidatorError(t *testing.T) {
 }
 
 // A recorded merge is resumed only while the merged transaction carries the
-// merged total: otherwise the merge never reached Monarch.
+// merged total: otherwise the update may never have landed, or the amount
+// was changed since.
 func TestRecordedMerge_RequiresMergedTotal(t *testing.T) {
 	now := time.Now()
 	order, txns := amazonThreeChargeOrder(now)

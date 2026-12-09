@@ -388,3 +388,64 @@ func TestHoldUnfinishedMerges_LeavesChargesOtherOrdersOwn(t *testing.T) {
 	assert.True(t, claims.usedFor(e.order.GetID())["t20"], "the merged order sees another order owns it")
 	assert.False(t, claims.usedFor(e.order.GetID())["t50"], "its own hold doesn't block it")
 }
+
+// Regression (#217, review): a synced order whose transaction is gone from
+// Monarch has a replacement inferred by amount and date. It must not infer a
+// recorded leftover of an unfinished merge, even when the merged order isn't
+// fetched: the hold is in place before inference.
+func TestUnfinishedMerge_RecordedLeftoverIsNotInferredAsReplacement(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	require.Error(t, e.sync(t, Options{}))
+	e.txSvc.calls = nil
+	other := e.otherOrder()
+	require.NoError(t, e.store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: other.GetID(), Provider: "Amazon", TransactionID: "gone20", TransactionAmount: -20,
+		OrderDate: other.GetDate(), ProcessedAt: time.Now(), OrderTotal: 20, Status: "success",
+	}))
+
+	claims, err := e.orch.prepareClaims(context.Background(), []providers.Order{other}, []*monarch.Transaction{e.txSvc.txns["t50"], e.txSvc.txns["t20"]}, Options{LookbackDays: 14})
+	require.NoError(t, err)
+	res := claims.resolved[recordedKey{orderID: other.GetID(), transactionID: "gone20"}]
+	if res.transaction != nil {
+		assert.NotEqual(t, "t20", res.transaction.ID, "the leftover isn't inferred as its replacement")
+	}
+	assert.False(t, claims.owners["t20"][other.GetID()])
+	assert.True(t, claims.usedFor(other.GetID())["t20"], "held for the merged order")
+	assert.False(t, claims.usedFor(e.order.GetID())["t20"], "the merged order can still finish its merge")
+
+	e.run(t, Options{}, other)
+	record, err := e.store.GetRecord(other.GetID())
+	require.NoError(t, err)
+	assert.Equal(t, "gone20", record.TransactionID, "no replacement saved")
+	assert.NotContains(t, e.txSvc.calls, "update:t20")
+}
+
+// Regression (#217, review): a -force run that leaves an unfinished merge
+// turns the order's success record into a failed one, which claims nothing.
+// The order's refund credits stay held for it until the merge is finished.
+func TestUnfinishedMerge_RefundCreditsStayHeld(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	orderID := e.order.GetID()
+	require.NoError(t, e.store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: orderID, Provider: "Amazon", TransactionID: "t0", OrderDate: e.order.GetDate(), ProcessedAt: time.Now(), Status: "success",
+	}))
+	require.NoError(t, e.store.ReplaceOrderTransactions(orderID, []storage.OrderTransaction{
+		{RunID: e.orch.runID, OrderID: orderID, TransactionID: "t0", Role: "matched", Amount: -100},
+		{RunID: e.orch.runID, OrderID: orderID, TransactionID: "r-old", Role: storage.OrderTransactionRoleRefund, Amount: 5},
+	}))
+	require.NoError(t, e.store.ReplaceOrderTransactions(orderID, []storage.OrderTransaction{
+		{RunID: e.orch.runID, OrderID: orderID, TransactionID: "t0", Role: "matched", Amount: -100},
+		{RunID: e.orch.runID, OrderID: orderID, TransactionID: "r5", Role: storage.OrderTransactionRoleRefund, Amount: 5},
+	}))
+	require.Error(t, e.sync(t, Options{Force: true}))
+	record, _ := e.record(t)
+	require.Equal(t, "failed", record.Status)
+
+	claims, err := e.orch.prepareClaims(context.Background(), nil, nil, Options{LookbackDays: 14})
+	require.NoError(t, err)
+
+	assert.True(t, claims.usedFor("112-OTHER")["r5"], "another order can't take the refund credit")
+	assert.False(t, claims.usedFor(orderID)["r5"])
+	assert.True(t, claims.heldAsRefund["r5"][orderID], "kept through a match without refunds, as storage keeps it")
+	assert.False(t, claims.usedFor("112-OTHER")["r-old"], "a superseded credit isn't the order's any more")
+}
