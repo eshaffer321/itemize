@@ -157,7 +157,37 @@ func TestWalmartHandler_AlreadySplit_InterruptedConsolidationIsNotResumed(t *tes
 	assert.Empty(t, consolidator.receivedTransactions, "must not delete the leftover charge")
 	assert.Zero(t, monarchClient.updateCount)
 	assert.Zero(t, monarchClient.updateSplitsCount)
-	assert.Equal(t, map[string]bool{"primary": true}, used)
+	assert.Equal(t, map[string]bool{"primary": true, "extra": true}, used,
+		"the leftover charge belongs to this order's interrupted merge; no other order may take it")
+}
+
+func TestWalmartHandler_AlreadySplit_InterruptedConsolidationReservesMergedPrimary(t *testing.T) {
+	orderDate := time.Now()
+	charges := []float64{60, 40}
+	order := &walmartTestOrder{
+		id: "W-RESUME-SPLIT-EXTRA", date: orderDate, total: 100, subtotal: 95, tax: 5, isMultiDeliver: true,
+		items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 95, quantity: 1}},
+		charges: charges,
+	}
+	// The primary already carries the merged amount but no splits; the leftover
+	// charge is the split one.
+	txns := []*monarch.Transaction{
+		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: multiDeliveryConsolidationNote(charges)},
+		{ID: "split-extra", Amount: -40, Date: walmartToMonarchDate(orderDate), HasSplits: true},
+	}
+	consolidator := &walmartTestConsolidator{result: &ConsolidationResult{ConsolidatedTransaction: &monarch.Transaction{ID: "primary", Amount: -100}}}
+	monarchClient := &walmartTestMonarch{}
+	handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "groceries"}, consolidator, monarchClient)
+	used := map[string]bool{}
+
+	result, err := handler.ProcessOrder(context.Background(), order, txns, used, nil, nil, false)
+
+	assertAlreadySplitSkip(t, result, err, "split-extra")
+	assert.Empty(t, consolidator.receivedTransactions)
+	assert.Zero(t, monarchClient.updateCount)
+	assert.Zero(t, monarchClient.updateSplitsCount)
+	assert.Equal(t, map[string]bool{"primary": true, "split-extra": true}, used,
+		"the primary already carries this order's merged amount, so a later order must not match it")
 }
 
 func TestWalmartHandler_AlreadySplit_RefundOnlyCreditIsNotRewritten(t *testing.T) {
@@ -238,6 +268,38 @@ func TestWalmartHandler_AlreadySplit_RefundCreditLeavesProcessedPurchase(t *test
 	require.Len(t, monarchClient.updateCalls, 1)
 	assert.Equal(t, "purchase", monarchClient.updateCalls[0].id)
 	assert.Zero(t, monarchClient.updateSplitsCount)
+}
+
+func TestWalmartHandler_AlreadySplit_UnmatchedPurchaseWithSplitRefundStaysUnmatched(t *testing.T) {
+	orderDate := time.Now()
+	order := &walmartTestOrder{
+		id: "W-NO-PURCHASE", date: orderDate, total: 50, subtotal: 45, tax: 5,
+		items:         []providers.OrderItem{&walmartTestItem{name: "Milk", price: 45, quantity: 1}},
+		charges:       []float64{50},
+		refundCharges: []float64{5.58},
+		refundItems:   []providers.OrderItem{&walmartTestItem{name: "Milk", price: 5, quantity: 1}},
+	}
+	// No purchase transaction in Monarch; only the refund credit, already split.
+	txns := []*monarch.Transaction{
+		{ID: "split-refund", Amount: 5.58, Date: walmartToMonarchDate(orderDate.AddDate(0, 0, 1)), HasSplits: true},
+	}
+	monarchClient := &walmartTestMonarch{}
+	splitter := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
+	handler := createTestWalmartHandler(t, splitter, nil, monarchClient)
+	used := map[string]bool{}
+
+	result, err := handler.ProcessOrder(context.Background(), order, txns, used, nil, nil, false)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.True(t, result.Skipped)
+	assert.False(t, result.Processed, "a skipped split refund must not turn the order into a processed one")
+	assert.Equal(t, "no matching transaction found", result.SkipReason)
+	assert.Empty(t, result.Refunds)
+	assert.Zero(t, monarchClient.updateCount)
+	assert.Zero(t, monarchClient.updateSplitsCount)
+	assert.Empty(t, splitter.calls)
+	assert.Equal(t, map[string]bool{"split-refund": true}, used)
 }
 
 func TestAmazonHandler_AlreadySplit_SingleCharge(t *testing.T) {

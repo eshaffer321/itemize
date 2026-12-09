@@ -164,6 +164,12 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 				return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
 			}
 			if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, recoveryTxns...); skip != nil {
+				// Unlike ordinary siblings, every transaction here is this order's:
+				// the primary already carries the merged amount and the rest are
+				// its undeleted charges. Keep them all from other orders this run.
+				for _, txn := range recoveryTxns {
+					usedTxnIDs[txn.ID] = true
+				}
 				return skip, nil
 			}
 			if h.consolidator == nil {

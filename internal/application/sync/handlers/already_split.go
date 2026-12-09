@@ -13,7 +13,9 @@ import (
 //
 // It returns nil when no transaction is split. Otherwise it reserves only the
 // first split transaction for this run (unsplit siblings stay free, as with a
-// single-transaction match) and returns the skip result for it.
+// single-transaction match) and returns the skip result for it. A caller whose
+// other transactions are already this order's, such as an interrupted merge,
+// reserves those itself.
 func skipIfAlreadySplit(logger *slog.Logger, orderID string, used map[string]bool, txns ...*monarch.Transaction) *ProcessResult {
 	for _, tx := range txns {
 		if tx == nil || !tx.HasSplits {

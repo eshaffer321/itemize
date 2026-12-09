@@ -283,11 +283,12 @@ func TestSimpleHandler_ProcessOrder_TransactionAlreadyHasSplits_Skipped(t *testi
 		{ID: "txn-1", Amount: -50.00, Date: simpleToMonarchDate(orderDate), HasSplits: true},
 	}
 
+	used := make(map[string]bool)
 	result, err := handler.ProcessOrder(
 		context.Background(),
 		order,
 		txns,
-		make(map[string]bool),
+		used,
 		nil, nil,
 		true,
 	)
@@ -295,7 +296,8 @@ func TestSimpleHandler_ProcessOrder_TransactionAlreadyHasSplits_Skipped(t *testi
 	require.NoError(t, err)
 	assert.False(t, result.Processed)
 	assert.True(t, result.Skipped)
-	assert.Contains(t, result.SkipReason, "already has splits")
+	assert.Equal(t, SkipReasonAlreadySplit, result.SkipReason)
+	assert.Equal(t, map[string]bool{"txn-1": true}, used, "the split transaction stays reserved for this run")
 }
 
 // =============================================================================

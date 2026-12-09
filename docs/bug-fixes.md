@@ -22,6 +22,8 @@ Dedup layer 2 (`docs/deduplication-safety.md`) promises that a matched Monarch t
 - `TestWalmartHandler_AlreadySplit_MultiDeliverySkipsBeforeConsolidation`
 - `TestWalmartHandler_AlreadySplit_AggregateSubsetSkipsBeforeConsolidation`
 - `TestWalmartHandler_AlreadySplit_InterruptedConsolidationIsNotResumed`
+- `TestWalmartHandler_AlreadySplit_InterruptedConsolidationReservesMergedPrimary`
+- `TestWalmartHandler_AlreadySplit_UnmatchedPurchaseWithSplitRefundStaysUnmatched`
 - `TestWalmartHandler_AlreadySplit_RefundOnlyCreditIsNotRewritten`
 - `TestWalmartHandler_AlreadySplit_PurchaseSkipsWholeOrderIncludingRefund`
 - `TestWalmartHandler_AlreadySplit_RefundCreditLeavesProcessedPurchase`
@@ -29,15 +31,15 @@ Dedup layer 2 (`docs/deduplication-safety.md`) promises that a matched Monarch t
 - `TestAmazonHandler_AlreadySplit_MultiChargeSkipsBeforeConsolidation`
 - `TestAlreadySplit_ReviewerIsNeverPrompted`
   (all in `internal/application/sync/handlers/already_split_test.go`)
-- `TestHandleResult_AlreadySplit_MarksSkippedSplitForAnyHandler` (`internal/application/sync/unmatched_test.go`)
+- `TestProcessOrder_AmazonAlreadySplit_ReservesForRecoveryAndWritesNothing` (`internal/application/sync/unmatched_test.go`)
 
 **Root Cause:**
 Refactor `642fdc7` (2025-12-22) moved order processing from `Orchestrator.categorizeAndApplySplits`, which held the `HasSplits` check, into per-provider handlers. Only `SimpleHandler` got a copy. The test that covered the check sat in `TestOrchestrator_processOrder`, which had been skipped with `t.Skip` since 2025-11-26, so nothing failed.
 
 **Fix Applied:**
-- Added `skipIfAlreadySplit` and `IsAlreadySplit` (`internal/application/sync/handlers/already_split.go`) and `handlers.SkipReasonAlreadySplit`. Every handler calls `skipIfAlreadySplit` right after matching, before claiming, review, consolidation or writes: `SimpleHandler`; Walmart single-transaction apply, multi-delivery, aggregate subset and interrupted-consolidation recovery; Amazon after its pending check. Only the split transaction stays reserved for the run.
+- Added `skipIfAlreadySplit` and `IsAlreadySplit` (`internal/application/sync/handlers/already_split.go`) and `handlers.SkipReasonAlreadySplit`. Every handler calls `skipIfAlreadySplit` right after matching, before claiming, review, consolidation or writes: `SimpleHandler`; Walmart single-transaction apply, multi-delivery, aggregate subset and interrupted-consolidation recovery; Amazon after its pending check. Only the split transaction stays reserved for the run, except in Walmart's interrupted-merge recovery, where the whole set already belongs to the order and stays reserved.
 - Walmart refunds: a split refund credit is skipped and the rest of the order goes on. A refund-only order whose credits are all split is skipped as already split. An already-split purchase skips the whole order, refunds included.
-- `Orchestrator.handleHandlerResult` marks the skipped split transaction (`markSkippedSplit`) for every handler, not only Simple, so the order that made those splits can still recover them.
+- `Orchestrator.handleHandlerResult` marks the skipped split transaction (`markSkippedSplit`) for every handler, not only Simple, so a single-transaction order that made those splits can still recover them. Walmart and Amazon orders interrupted after splitting are now skipped rather than re-split; `docs/deduplication-safety.md` documents this limit.
 - Removed the permanently skipped `orchestrator_process_test.go` stub; updated `docs/deduplication-safety.md` with the real check sites.
 
 **Verification:**

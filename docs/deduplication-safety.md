@@ -46,8 +46,10 @@ if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns..
   Walmart's aggregate fallback, interrupted-consolidation recovery, and refund credits.
 - This check happens **even if database tracking is missing**
 - Cannot be bypassed, not even with `-force` (built-in safety)
-- Only the split transaction stays reserved for the run; the orchestrator marks it so the order
-  that made those splits can still recover them (`markSkippedSplit`)
+- Only the split transaction stays reserved for the run, except in Walmart's interrupted-merge
+  recovery, where every transaction in the set already belongs to the order and all stay reserved.
+  The orchestrator marks the split transaction (`markSkippedSplit`) so that, if a Costco, Target
+  or Home Depot order made those splits, it can still recover them
 - A Walmart order whose purchase is already split skips its refunds too. A split refund credit
   is skipped on its own and leaves the purchase alone.
 
@@ -56,6 +58,13 @@ returns only the split rows, which itemize filters out. When that happens a prev
 order finds no match and is reported as unmatched instead of "transaction already has splits".
 Either way nothing is written. Layer 2 catches the cases where Monarch does list the parent with
 `HasSplits: true`.
+
+**Limit (interrupted runs):** a Walmart or Amazon run that wrote splits but stopped before
+recording the order is skipped as "transaction already has splits" on later runs. Itemize can't tell
+its own unrecorded splits from splits it must not touch. Split recovery (`findStartedSplit`)
+confirms its own splits only for single-transaction providers. For a Walmart order, any refund
+that run hadn't reached yet is skipped too. The splits stay as written. To redo the order, remove
+its splits in Monarch and sync again.
 
 **Limit:** an order whose items all fall in one category is applied as a category change, not
 splits, so its transaction has `HasSplits: false`. Re-running it after a database reset re-applies

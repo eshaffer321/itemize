@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
@@ -316,26 +317,31 @@ func TestUnmatchedSync_NoWarnLogsForExpectedUnmatchedOrders(t *testing.T) {
 	assert.GreaterOrEqual(t, logs.countAtOrAbove(slog.LevelWarn), 1, "unexpected skip errors must still log WARN")
 }
 
-// Every handler's already-split skip, not only SimpleHandler's, must reserve
-// the transaction for split recovery and leave the order unrecorded.
-func TestHandleResult_AlreadySplit_MarksSkippedSplitForAnyHandler(t *testing.T) {
+// An already-split skip from the Amazon or Walmart handler, not only from
+// SimpleHandler, must reserve the transaction for split recovery, write nothing
+// and leave the order unrecorded. This drives the real handler dispatch.
+func TestProcessOrder_AmazonAlreadySplit_ReservesForRecoveryAndWritesNothing(t *testing.T) {
 	store := storage.NewMockRepository()
-	orch := newReviewTestOrchestrator(store, &stubLLMChat{}, &stubHandlerMonarch{}, &reconciliationTestClient{detailsByID: map[string]*monarch.TransactionDetails{}})
-	order := &mockSimpleOrder{id: "ORD-ALREADY-SPLIT", date: time.Now(), total: 50, providerName: "Walmart"}
-	split := &monarch.Transaction{ID: "txn-split", Amount: -50, HasSplits: true}
+	hm := &stubHandlerMonarch{}
+	orch := newReviewTestOrchestrator(store, &stubLLMChat{}, hm, nil)
+	orderDate := time.Now().UTC().Truncate(24 * time.Hour)
+	order := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+		ID: "112-ALREADY-SPLIT", Date: orderDate, Total: 50, Subtotal: 50,
+		Items:        []*amazonprovider.ParsedOrderItem{{Name: "Organic Milk", Price: 50, Quantity: 1}},
+		Transactions: []*amazonprovider.ParsedTransaction{{Date: orderDate, Amount: 50, Type: "charge", Last4: "1234"}},
+	}, nil)
+	txns := []*monarch.Transaction{{ID: "txn-split", Amount: -50, Date: monarch.Date{Time: orderDate}, HasSplits: true, Merchant: &monarch.Merchant{Name: "Amazon"}}}
+	used := map[string]bool{}
 
-	processed, skipped, rep, err := orch.handleHandlerResult(
-		order,
-		&handlers.ProcessResult{Skipped: true, SkipReason: handlers.SkipReasonAlreadySplit, Transaction: split},
-		nil,
-		reviewTestMonarchCats,
-		Options{},
-	)
+	processed, skipped, rep, err := orch.processOrderWithReport(context.Background(), order, txns, used, reviewTestCatList, reviewTestMonarchCats, Options{})
 
 	require.NoError(t, err)
 	assert.False(t, processed)
 	assert.True(t, skipped)
 	assert.Equal(t, OutcomeSkipped, rep.Outcome)
+	assert.Equal(t, handlers.SkipReasonAlreadySplit, rep.Reason)
+	assert.True(t, used["txn-split"])
 	assert.True(t, orch.skippedSplits["txn-split"], "a later order that made these splits must still be able to recover them")
-	assert.False(t, store.IsProcessed("ORD-ALREADY-SPLIT"))
+	assert.Empty(t, hm.updatedTxnID, "must not write to the split transaction")
+	assert.False(t, store.IsProcessed("112-ALREADY-SPLIT"))
 }
