@@ -167,9 +167,19 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 				// Unlike ordinary siblings, every transaction here is this order's:
 				// the primary already carries the merged amount and the rest are
 				// its undeleted charges. Keep them all from other orders this run.
-				for _, txn := range recoveryTxns {
+				leftovers := make([]string, 0, len(recoveryTxns)-1)
+				for i, txn := range recoveryTxns {
 					usedTxnIDs[txn.ID] = true
+					if i > 0 {
+						leftovers = append(leftovers, txn.ID)
+					}
 				}
+				// The leftover charges may now be counted twice, next to the merged
+				// amount. Itemize won't touch a set with splits, so say so.
+				h.logWarn("Interrupted multi-delivery merge left charges in Monarch, but the set already has splits, so itemize is leaving it alone; delete leftover charges that duplicate the merged amount",
+					"order_id", order.GetID(),
+					"merged_transaction_id", recoveryTxns[0].ID,
+					"leftover_transaction_ids", leftovers)
 				return skip, nil
 			}
 			if h.consolidator == nil {

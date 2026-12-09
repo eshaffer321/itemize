@@ -48,6 +48,8 @@ if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns..
 - Cannot be bypassed, not even with `-force` (built-in safety)
 - Only the split transaction stays reserved for the run, except in Walmart's interrupted-merge
   recovery, where every transaction in the set already belongs to the order and all stay reserved.
+  There itemize also logs a warning naming the leftover charges: a deletion that failed earlier can
+  leave one counted twice next to the merged amount, and itemize won't clean up a set with splits.
   The orchestrator marks the split transaction (`markSkippedSplit`) so that, if a Costco, Target
   or Home Depot order made those splits, it can still recover them
 - A Walmart order whose purchase is already split skips its refunds too. A split refund credit

@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -300,6 +302,31 @@ func TestWalmartHandler_AlreadySplit_UnmatchedPurchaseWithSplitRefundStaysUnmatc
 	assert.Zero(t, monarchClient.updateSplitsCount)
 	assert.Empty(t, splitter.calls)
 	assert.Equal(t, map[string]bool{"split-refund": true}, used)
+}
+
+func TestWalmartHandler_AlreadySplit_InterruptedMergeWarnsAboutLeftoverCharges(t *testing.T) {
+	orderDate := time.Now()
+	charges := []float64{60, 40}
+	order := &walmartTestOrder{
+		id: "W-LEFTOVER", date: orderDate, total: 100, subtotal: 95, tax: 5, isMultiDeliver: true,
+		items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 95, quantity: 1}},
+		charges: charges,
+	}
+	// A failed deletion left the $40 charge behind; the merged primary was then split.
+	txns := []*monarch.Transaction{
+		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: multiDeliveryConsolidationNote(charges), HasSplits: true},
+		{ID: "leftover", Amount: -40, Date: walmartToMonarchDate(orderDate)},
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	handler := NewWalmartHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}),
+		&walmartTestConsolidator{}, &walmartTestSplitter{categoryID: "groceries"}, &walmartTestMonarch{}, logger)
+
+	result, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+
+	assertAlreadySplitSkip(t, result, err, "primary")
+	assert.Contains(t, logs.String(), "level=WARN", "a possibly double-counted leftover charge needs the user's attention")
+	assert.Contains(t, logs.String(), "leftover", "the warning names the leftover charge")
 }
 
 func TestAmazonHandler_AlreadySplit_SingleCharge(t *testing.T) {
