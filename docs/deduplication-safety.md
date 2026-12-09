@@ -43,7 +43,8 @@ if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns..
 - Checks if any matched Monarch transaction already has splits applied
 - Every handler (Simple, Walmart, Amazon) calls it right after matching, **before** claiming,
   interactive review, consolidating multi-charge orders, or writing anything. That includes
-  Walmart's aggregate fallback, interrupted-consolidation recovery, and refund credits.
+  Walmart's aggregate fallback, the resume of an unfinished merge (Walmart and Amazon), and refund
+  credits.
 - This check happens **even if database tracking is missing**
 - Cannot be bypassed, not even with `-force` (built-in safety)
 - Only the split transaction stays reserved for the run, except in Walmart's interrupted-merge

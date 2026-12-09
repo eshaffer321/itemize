@@ -40,7 +40,7 @@ Based on independent code review, the following critical improvements were incor
 
 ### Important Fix #5: Partial Consolidation Failure Handling
 **Problem:** No recovery if update succeeds but delete fails.
-**Solution:** Return failed deletion IDs, store in database, log for manual cleanup.
+**Solution (as built, #217):** The handler stops with an error naming the undeleted transactions, and nothing is stored. The merged transaction keeps its merge note, which lists the merged charges, so the next sync deletes the leftovers before splitting.
 
 ### Important Fix #6: Comprehensive Test Coverage
 **Added test cases for:** Malformed ledger data, sum mismatches, user manual edits, duplicate match prevention.

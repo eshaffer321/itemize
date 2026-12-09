@@ -12,6 +12,48 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-09: A partly failed multi-delivery merge was split and recorded as success, overstating the order in Monarch (#217)
+
+**Description:**
+To merge a multi-charge Walmart or Amazon order, the consolidator raises the first charge's transaction to the order total, gives it a merge note, and deletes the other charges. When a delete failed, `ConsolidateTransactions` returned the undeleted IDs in `FailedDeletions` with a nil error, and no handler read them. The handler split the merged transaction, overwrote the merge note and recorded `success`. Charges of $50, $30 and $20 became $100 plus the undeleted $20, so Monarch showed $120 for a $100 order, and later syncs skipped the order as already processed. Only the log had a warning.
+
+Two gaps also kept a retry from repairing such a merge:
+- **Walmart.** Its resume of an unfinished merge (2026-07-22, #76) recognized only a merge note built from the ledger charges. A merge from the aggregate-subset fallback lists the bank amounts instead, so it would have been split again without its leftover being deleted. The resume also treated a match for the first charge as a leftover, although that charge's transaction had become the merged one, so it could delete an unrelated transaction of that amount.
+- **Amazon.** It had no resume. Once an order's charges were merged, it skipped the order on every run, whether the merge had left a charge undeleted or had finished and only the split had failed.
+
+**Test Case:**
+- `TestWalmartHandler_PartialMerge_StopsAndNextSyncFinishesIt`
+- `TestWalmartHandler_PartialAggregateMerge_StopsAndNextSyncFinishesIt`
+- `TestWalmartHandler_PartialMergeDuringResume_Stops`
+- `TestWalmartHandler_ResumeLeavesMatchForFirstChargeAlone`
+- `TestAmazonHandler_PartialMerge_StopsAndNextSyncFinishesIt`
+- `TestAmazonHandler_PartialMergeAfterReview_Stops`
+- `TestAmazonHandler_FinishedMergeIsSplitOnNextSync`
+- `TestAmazonHandler_ResumeLeavesMatchForFirstChargeAlone`
+- `TestAmazonHandler_ResumeReviewPreviewsMergedTotal`
+- `TestAmazonHandler_OtherOrdersMergeIsNotResumed` (a guard, which passed before the fix too)
+  (all in `internal/application/sync/handlers/partial_merge_test.go`)
+- `TestMergeNoteCharges` (`internal/application/sync/handlers/merge_test.go`)
+
+**Root Cause:**
+`ConsolidateTransactions` accepts a partial merge and leaves `FailedDeletions` to the caller. None of the four callers handled it: Walmart's per-charge merge, aggregate-subset merge and interrupted-merge recovery, and Amazon's merge.
+
+**Fix Applied:**
+- Every merge now goes through `mergeCharges` (`internal/application/sync/handlers/merge.go`). When `FailedDeletions` is non-empty, it returns an error naming the merged transaction and the undeleted ones. The handler stops before categorizing, so the merge note survives. The orchestrator records the order as `failed`; a failed record claims no transactions and is retried on the next sync.
+- The merge note format moved to `handlers.MergeNote`, which the consolidator now uses, next to its parser `mergeNoteCharges`. The note lists the merged charges in order, and the first one became the merged transaction. So `unfinishedMerge` reads the leftovers from the note itself: unclaimed transactions that match the note's other charges by amount and date.
+- Walmart uses `unfinishedMerge` in place of `interruptedConsolidationTransactions`. It now recognizes aggregate-subset merges, and it no longer deletes a match for the first charge.
+- Amazon: when a multi-charge order's reported charges cover the order but aren't all found, `findUnfinishedMerge` looks for an unclaimed transaction that carries this order's merge note and total. The order then goes through the usual pending and already-split checks and finishes the merge using the merged total (not the merged total plus the leftovers). Then it is allocated and split by its reported charges. Review previews the merged transaction.
+- Nothing new is stored. The merge note in Monarch records the unfinished merge, and it survives a database reset.
+
+**Remaining Limit:**
+An Amazon merge made by Monarch-side discovery (reported charges that don't add up to the order total) still isn't resumed, because there is no reliable total to look for. A partial merge of that kind now fails and is skipped on later runs. It is never recorded as `success`.
+
+**Verification:**
+- The new tests failed before the fix and pass after it. Before the fix: no error on a partial merge, the unrelated first-charge match was deleted, and Amazon skipped the resume.
+- `go test ./... -race`, `go vet ./...` and `make lint` pass.
+
+---
+
 ### 2026-12-08: Walmart and Amazon syncs overwrote transactions that already had splits
 
 **Description:**

@@ -318,7 +318,7 @@ func TestReview_WalmartRecovery_SkipLeavesOrderResumable(t *testing.T) {
 	now := time.Now()
 	// Primary already carries the consolidated total and the multi-delivery
 	// note; an undeleted original is still present: an interrupted consolidation.
-	primary := &monarch.Transaction{ID: "a", Amount: -150, Notes: multiDeliveryConsolidationNote(order.charges), Date: walmartToMonarchDate(now)}
+	primary := &monarch.Transaction{ID: "a", Amount: -150, Notes: MergeNote(order.charges), Date: walmartToMonarchDate(now)}
 	leftover := &monarch.Transaction{ID: "b", Amount: -70, Date: walmartToMonarchDate(now)}
 	used := map[string]bool{}
 	res, err := h.ProcessOrder(context.Background(), order, []*monarch.Transaction{primary, leftover}, used, rvCategories, nil, false)

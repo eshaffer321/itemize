@@ -246,8 +246,21 @@ func (h *AmazonHandler) ProcessOrder(
 			return nil, err
 		}
 	}
+	// An earlier sync may have merged these charges and stopped before the
+	// split, or before deleting every merged charge.
+	var resumed []*monarch.Transaction
+	if chargesCoverOrder && reportedTxns == nil && len(bankCharges) > 1 {
+		resumed = h.findUnfinishedMerge(order, monarchTxns, usedTxnIDs, bankCharges)
+	}
 
 	switch {
+	case resumed != nil:
+		matchedTxns = resumed
+		h.logInfo("Resuming unfinished multi-delivery merge",
+			"order_id", order.GetID(),
+			"merged_transaction_id", resumed[0].ID,
+			"undeleted_count", len(resumed)-1)
+
 	case reportedTxns != nil:
 		matchedTxns = reportedTxns
 		if validation.Valid {
@@ -361,19 +374,26 @@ func (h *AmazonHandler) ProcessOrder(
 	// skip/quit never leaves merged or deleted transactions behind.
 	result.MatchedTransactionCount = len(matchedTxns)
 	deferConsolidation := h.reviewing() && len(matchedTxns) > 1 && consolidatedTxn == nil
+	mergeTotal := sumMatchedTransactions(matchedTxns)
+	var preview *monarch.Transaction // what review shows before the merge; nil sums matchedTxns
+	if resumed != nil {
+		// The merged transaction already carries the total; the rest are leftovers.
+		mergeTotal = math.Abs(resumed[0].Amount)
+		preview = resumed[0]
+	}
 	consolidate := func() error {
 		consolidationOrder := providers.Order(order)
-		if bankTotal := sumMatchedTransactions(matchedTxns); bankTotal > 0 {
+		if mergeTotal > 0 {
 			consolidationOrder = &bankChargeOrder{
 				Order:      order,
-				bankCharge: bankTotal,
+				bankCharge: mergeTotal,
 			}
 		}
-		consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, consolidationOrder, dryRun)
+		merged, err := mergeCharges(ctx, h.consolidator, matchedTxns, consolidationOrder, dryRun)
 		if err != nil {
 			return fmt.Errorf("consolidation error: %w", err)
 		}
-		consolidatedTxn = consolidationResult.ConsolidatedTransaction
+		consolidatedTxn = merged
 		h.logInfo("Consolidated transactions",
 			"order_id", order.GetID(),
 			"consolidated_id", consolidatedTxn.ID,
@@ -443,7 +463,7 @@ func (h *AmazonHandler) ProcessOrder(
 	var splitRes *splitter.SplitResult
 	var outcome *ReviewOutcome
 	if deferConsolidation {
-		approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, allocatedOrder, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+		approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, allocatedOrder, matchedTxns, preview, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
 		if reviewErr != nil {
 			return nil, reviewErr
 		}
@@ -601,6 +621,39 @@ func (h *AmazonHandler) matchReportedCharges(
 		matched = append(matched, match.Transaction)
 	}
 	return matched, found, nil
+}
+
+// findUnfinishedMerge looks for a transaction that an earlier sync merged this
+// order's charges into without finishing the order: it is unclaimed, carries
+// their merge note and total, and dates from the first charge. It returns that
+// transaction followed by any charges the merge did not delete, or nil.
+func (h *AmazonHandler) findUnfinishedMerge(
+	order AmazonOrder,
+	monarchTxns []*monarch.Transaction,
+	usedTxnIDs map[string]bool,
+	bankCharges []float64,
+) []*monarch.Transaction {
+	note := MergeNote(bankCharges)
+	var candidates []*monarch.Transaction
+	for _, t := range monarchTxns {
+		if t != nil && t.Notes == note {
+			candidates = append(candidates, t)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	total := sumCharges(bankCharges)
+	chargeDates := order.GetFinalChargeDates()
+	var firstChargeDate []time.Time
+	if len(chargeDates) > 0 {
+		firstChargeDate = chargeDates[:1]
+	}
+	match, err := h.matcher.FindMultipleMatchesWithDates(order, candidates, usedTxnIDs, []float64{total}, firstChargeDate)
+	if err != nil || !match.AllFound {
+		return nil
+	}
+	return unfinishedMerge(h.matcher, order, match.Matches[0].Transaction, monarchTxns, usedTxnIDs, total, chargeDates)
 }
 
 // discoverMonarchTransactions runs Monarch-side subset discovery when Amazon's
