@@ -4,7 +4,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -272,38 +271,10 @@ type AmazonListAccountsJSONOutput struct {
 	Accounts []AmazonAccountJSON `json:"accounts"`
 }
 
-// HasJSONFlag is an early-error hint where callers cannot receive parsed flags,
-// including delegated commands and parsers that fail before returning options.
-// Commands with registered flag metadata should prefer resolveFlagJSON.
-func HasJSONFlag(args []string) bool { return scanBoolFlag(args, "json", true) }
-
-// scanBoolFlag is an early-error hint, not a full parser: it scans through
-// positional values because some commands accept flags after positionals.
-// When defaultOnInvalid is true, malformed "=value" forms count as enabled
-// so "-json=invalid" still emits a structured JSON error.
-// Parsed flag values remain authoritative after successful parsing.
-func scanBoolFlag(args []string, name string, defaultOnInvalid bool) bool {
-	enabled := false
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == "-"+name || arg == "--"+name {
-			enabled = true
-			continue
-		}
-		for _, prefix := range []string{"-" + name + "=", "--" + name + "="} {
-			if strings.HasPrefix(arg, prefix) {
-				if value, err := strconv.ParseBool(strings.TrimPrefix(arg, prefix)); err == nil {
-					enabled = value
-				} else if defaultOnInvalid {
-					enabled = true
-				}
-			}
-		}
-	}
-	return enabled
-}
+// HasJSONFlag scans args for -json / --json when no parsed FlagSet is available
+// (e.g. errors before a subcommand parser runs). Commands with registered flags
+// use resolveFlagJSON via the same scanBoolFlag engine.
+func HasJSONFlag(args []string) bool { return scanBoolFlag(nil, args, "json", true) }
 
 type usageError struct {
 	err error

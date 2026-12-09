@@ -1,12 +1,12 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestIssue224CLIContracts(t *testing.T) {
@@ -65,11 +66,6 @@ func TestIssue224CLIContracts(t *testing.T) {
 			assert.Contains(t, out, "Usage:")
 		})
 	}
-	t.Run("RunCacheCommand direct help without repo", func(t *testing.T) {
-		var out bytes.Buffer
-		assert.NoError(t, RunCacheCommand(nil, []string{"-h"}, &out))
-		assert.Contains(t, out.String(), "Usage:")
-	})
 	t.Run("unmatched dismiss help", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{
 			RunUnmatched: func(_ *config.Config, args []string, out io.Writer) error {
@@ -240,6 +236,7 @@ func TestDoctorJSONHintRespectsFlagValues(t *testing.T) {
 		{"consumed double dash", []string{"-providers", "--", "-timeout=bad", "-json"}, true},
 		{"consumed json", []string{"-timeout=bad", "-providers", "-json"}, false},
 		{"real terminator", []string{"-timeout=bad", "--", "-json"}, false},
+		{"positional boundary", []string{"-timeout=bad", "extra", "-json"}, false},
 		{"last false", []string{"-providers", "--", "-timeout=bad", "-json", "-json=false"}, false},
 		{"double dash flag", []string{"--exclude", "--", "--timeout=bad", "--json"}, true},
 	} {
@@ -422,7 +419,7 @@ func TestIssue224AuthLoginParseErrorPreservesJSONMode(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newTestRouter(t, RouterDeps{RunAuth: RunAuthWithConfig})
 			code, out, stderr := runTestCLI(t, r, tc.args, "")
-			assert.NotEqual(t, ExitCodeOK, code)
+			assert.Equal(t, ExitCodeUsage, code)
 			if tc.wantJSON {
 				var payload CommandErrorJSONOutput
 				if assert.NoError(t, json.Unmarshal([]byte(out), &payload)) {
@@ -433,6 +430,14 @@ func TestIssue224AuthLoginParseErrorPreservesJSONMode(t *testing.T) {
 				assert.Empty(t, out)
 				assert.NotEmpty(t, stderr)
 			}
+		})
+	}
+	for _, sub := range []string{"status", "login", "logout"} {
+		t.Run("auth "+sub+" help exits 0", func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{RunAuth: RunAuthWithConfig})
+			code, out, _ := runTestCLI(t, r, []string{"auth", sub, "-h"}, "")
+			assert.Equal(t, ExitCodeOK, code)
+			assert.Empty(t, out)
 		})
 	}
 }
@@ -500,5 +505,61 @@ func TestIssue224JSONHintAfterConsumedTerminatorAcrossCommands(t *testing.T) {
 				assert.NotEmpty(t, stderr)
 			}
 		})
+	}
+}
+
+func TestIssue224UnmatchedStorageInitPreservesJSONMode(t *testing.T) {
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+	cfg := &config.Config{}
+	cfg.Storage.DatabasePath = filepath.Join(blocker, "monarch_sync.db")
+
+	r := newTestRouter(t, RouterDeps{
+		LoadConfig:   func() *config.Config { return cfg },
+		RunUnmatched: defaultRunUnmatched,
+	})
+
+	code, out, _ := runTestCLI(t, r, []string{"unmatched", "dismiss", "ORD-1", "-reason", "--", "-json"}, "")
+	assert.Equal(t, ExitCodeError, code)
+	var payload CommandErrorJSONOutput
+	if assert.NoError(t, json.Unmarshal([]byte(out), &payload)) {
+		assert.Equal(t, "unmatched", payload.Command)
+		assert.False(t, payload.OK)
+		assert.NotNil(t, payload.Error)
+		assert.Contains(t, payload.Error.Message, "failed to initialize storage")
+	}
+
+	code, out, stderr := runTestCLI(t, r, []string{"unmatched", "dismiss", "ORD-1", "-reason", "-json"}, "")
+	assert.Equal(t, ExitCodeError, code)
+	assert.Empty(t, out)
+	assert.Contains(t, stderr, "failed to initialize storage")
+
+	for _, args := range [][]string{
+		{"unmatched", "list", "-provider", "walmart", "-json"},
+		{"unmatched", "clear", "-provider", "walmart", "-json"},
+	} {
+		code, out, _ = runTestCLI(t, r, args, "")
+		assert.Equal(t, ExitCodeError, code, args)
+		var subPayload CommandErrorJSONOutput
+		if assert.NoError(t, json.Unmarshal([]byte(out), &subPayload), args) {
+			assert.Equal(t, "unmatched", subPayload.Command)
+			assert.False(t, subPayload.OK)
+			assert.NotNil(t, subPayload.Error)
+			assert.Contains(t, subPayload.Error.Message, "failed to initialize storage")
+		}
+	}
+
+	okCfg := &config.Config{}
+	okCfg.Storage.DatabasePath = filepath.Join(t.TempDir(), "unmatched.db")
+	rOK := newTestRouter(t, RouterDeps{
+		LoadConfig:   func() *config.Config { return okCfg },
+		RunUnmatched: defaultRunUnmatched,
+	})
+	code, out, _ = runTestCLI(t, rOK, []string{"unmatched", "list", "-json"}, "")
+	assert.Equal(t, ExitCodeOK, code)
+	var listPayload UnmatchedListJSONOutput
+	if assert.NoError(t, json.Unmarshal([]byte(out), &listPayload)) {
+		assert.True(t, listPayload.OK)
+		assert.Equal(t, "unmatched", listPayload.Command)
 	}
 }

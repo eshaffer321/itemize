@@ -963,13 +963,13 @@ func resolveCacheReviewThreshold(cfg *config.Config) float64 {
 }
 
 func defaultRunUnmatched(cfg *config.Config, args []string, out io.Writer) error {
-	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
-	if err != nil {
-		return fmt.Errorf("failed to initialize storage: %w", err)
-	}
-	defer func() { _ = store.Close() }()
-
-	return RunUnmatchedCommand(store, args, out)
+	return runUnmatchedWithOpener(func() (storage.UnmatchedOrderRepository, func(), error) {
+		store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to initialize storage: %w", err)
+		}
+		return store, func() { _ = store.Close() }, nil
+	}, args, out, time.Now())
 }
 
 func defaultRunStatus(cfg *config.Config, flags StatusFlags, out io.Writer) error {

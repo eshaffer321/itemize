@@ -99,11 +99,24 @@ func runUnmatchedCommandAt(
 	out io.Writer,
 	now time.Time,
 ) error {
+	return runUnmatchedWithOpener(func() (storage.UnmatchedOrderRepository, func(), error) {
+		if repo == nil {
+			return nil, nil, fmt.Errorf("unmatched: storage repository is not configured")
+		}
+		return repo, func() {}, nil
+	}, args, out, now)
+}
+
+type unmatchedRepoOpener func() (storage.UnmatchedOrderRepository, func(), error)
+
+func runUnmatchedWithOpener(
+	openRepo unmatchedRepoOpener,
+	args []string,
+	out io.Writer,
+	now time.Time,
+) error {
 	if out == nil {
 		out = io.Discard
-	}
-	if repo == nil {
-		return fmt.Errorf("unmatched: storage repository is not configured")
 	}
 	if now.IsZero() {
 		now = time.Now()
@@ -124,17 +137,17 @@ func runUnmatchedCommandAt(
 		printUnmatchedUsage(out)
 		return nil
 	case "list":
-		return runUnmatchedList(repo, rest, out, now)
+		return runUnmatchedList(openRepo, rest, out, now)
 	case "dismiss":
-		return runUnmatchedDismiss(repo, rest, out, now)
+		return runUnmatchedDismiss(openRepo, rest, out, now)
 	case "clear":
-		return runUnmatchedClear(repo, rest, out, now)
+		return runUnmatchedClear(openRepo, rest, out, now)
 	default:
 		return asUsageError(fmt.Errorf("unmatched: unknown subcommand %q (expected list, dismiss, or clear)", sub))
 	}
 }
 
-func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) (resultErr error) {
+func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer, now time.Time) (resultErr error) {
 	fs := flag.NewFlagSet("unmatched list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	staleOnly := fs.Bool("stale", false, "Show only stale open orders (>5 days old)")
@@ -179,6 +192,12 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 		filter.Account = acct
 		filter.HasAccount = hasAcct
 	}
+
+	repo, closeRepo, err := openRepo()
+	if err != nil {
+		return err
+	}
+	defer closeRepo()
 
 	entries, err := repo.ListUnmatchedOrders(filter)
 	if err != nil {
@@ -331,7 +350,7 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 	return nil
 }
 
-func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) (resultErr error) {
+func runUnmatchedDismiss(openRepo unmatchedRepoOpener, args []string, out io.Writer, now time.Time) (resultErr error) {
 	fs := flag.NewFlagSet("unmatched dismiss", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	reason := fs.String("reason", "", "Optional reason for dismissing this unmatched order")
@@ -355,6 +374,12 @@ func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, o
 	}
 
 	orderID := strings.TrimSpace(posArgs[0])
+	repo, closeRepo, err := openRepo()
+	if err != nil {
+		return err
+	}
+	defer closeRepo()
+
 	updated, err := repo.DismissUnmatchedOrder(orderID, *reason, now)
 	if err != nil {
 		return fmt.Errorf("unmatched dismiss: %w", err)
@@ -376,7 +401,7 @@ func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, o
 	return nil
 }
 
-func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) (resultErr error) {
+func runUnmatchedClear(openRepo unmatchedRepoOpener, args []string, out io.Writer, now time.Time) (resultErr error) {
 	fs := flag.NewFlagSet("unmatched clear", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	olderThan := fs.String("older-than", fmt.Sprintf("%dd", sync.StaleUnmatchedDays), "Dismiss open unmatched orders older than N days (e.g. 5d, 30d, or 30)")
@@ -419,6 +444,12 @@ func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out
 		filter.Account = acct
 		filter.HasAccount = hasAcct
 	}
+
+	repo, closeRepo, err := openRepo()
+	if err != nil {
+		return err
+	}
+	defer closeRepo()
 
 	count, err := repo.DismissUnmatchedOrders(filter, *reason, now)
 	if err != nil {

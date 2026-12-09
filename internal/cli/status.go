@@ -153,20 +153,19 @@ Flags:
 		fs.PrintDefaults()
 	}
 
-	ordered := reorderLeadingPositional(args)
-	err := fs.Parse(ordered)
-	flags.jsonHint = resolveFlagJSON(fs, ordered, flags.JSON, err)
+	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	flags.jsonHint = resolveFlagJSON(fs, flagArgs, flags.JSON, err)
 	if err != nil {
 		return flags, err
 	}
 	if flags.Days < 0 {
 		return flags, fmt.Errorf("status: -days must be >= 0")
 	}
-	if fs.NArg() > 1 {
-		return flags, fmt.Errorf("status: expected at most 1 order ID, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
+	if len(pos) > 1 {
+		return flags, fmt.Errorf("status: expected at most 1 order ID, got %d (%s)", len(pos), strings.Join(pos, " "))
 	}
-	if fs.NArg() == 1 {
-		flags.OrderID = strings.TrimSpace(fs.Arg(0))
+	if len(pos) == 1 {
+		flags.OrderID = strings.TrimSpace(pos[0])
 	}
 	flags.Provider = strings.TrimSpace(flags.Provider)
 	return flags, nil
@@ -200,9 +199,8 @@ Flags:
 		fs.PrintDefaults()
 	}
 
-	ordered := reorderLeadingPositional(args)
-	err := fs.Parse(ordered)
-	flags.jsonHint = resolveFlagJSON(fs, ordered, flags.JSON, err)
+	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	flags.jsonHint = resolveFlagJSON(fs, flagArgs, flags.JSON, err)
 	if err != nil {
 		return flags, err
 	}
@@ -212,28 +210,16 @@ Flags:
 	if flags.Limit <= 0 || flags.Limit > maxHistoryLimit {
 		return flags, fmt.Errorf("history: -limit must be between 1 and %d", maxHistoryLimit)
 	}
-	if fs.NArg() > 1 {
-		return flags, fmt.Errorf("history: expected at most 1 order ID, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
+	if len(pos) > 1 {
+		return flags, fmt.Errorf("history: expected at most 1 order ID, got %d (%s)", len(pos), strings.Join(pos, " "))
 	}
-	if fs.NArg() == 1 {
-		flags.OrderID = strings.TrimSpace(fs.Arg(0))
+	if len(pos) == 1 {
+		flags.OrderID = strings.TrimSpace(pos[0])
 	}
 	flags.Provider = strings.TrimSpace(flags.Provider)
 	flags.Status = strings.TrimSpace(flags.Status)
 	flags.Search = strings.TrimSpace(flags.Search)
 	return flags, nil
-}
-
-// reorderLeadingPositional lets users pass `<order-id>` either before or after
-// flags (e.g. `itemize status ORD-123 -json` and `itemize status -json ORD-123`).
-func reorderLeadingPositional(args []string) []string {
-	if len(args) > 1 && !strings.HasPrefix(args[0], "-") {
-		reordered := make([]string, 0, len(args))
-		reordered = append(reordered, args[1:]...)
-		reordered = append(reordered, args[0])
-		return reordered
-	}
-	return args
 }
 
 // RunStatusCommand executes `itemize status` against repo and writes output to out.

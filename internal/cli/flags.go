@@ -41,34 +41,53 @@ func trimFlagDashes(arg string) string {
 	return strings.TrimPrefix(name, "-")
 }
 
-// flagJSONHint is a best-effort hint after an early parse error. Known
-// non-boolean flags consume their next argument, even when it is "--" or
-// "-json". Unknown flags are treated as having no separate value.
-func flagJSONHint(fs *flag.FlagSet, args []string) bool {
-	var jsonArgs []string
+// scanBoolFlag scans args for boolean flag name.
+// When fs is non-nil, known non-boolean flags consume their next argument
+// (preventing values like "--" or "-json" from being misinterpreted) and
+// scanning stops at the first non-flag positional. When fs is nil, scanning
+// continues across positionals because delegated commands can mix flags and
+// positionals; "--" always terminates scanning.
+// When defaultOnInvalid is true, malformed "=value" forms count as enabled
+// so "-json=invalid" still emits a structured JSON error.
+func scanBoolFlag(fs *flag.FlagSet, args []string, name string, defaultOnInvalid bool) bool {
+	enabled := false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
+		if arg == "--" {
 			break
 		}
-		name, _, hasValue := strings.Cut(trimFlagDashes(arg), "=")
-		f := fs.Lookup(name)
-		if name == "json" {
-			jsonArgs = append(jsonArgs, arg)
+		if fs != nil && (arg == "-" || !strings.HasPrefix(arg, "-")) {
+			break
 		}
-		if f == nil || hasValue {
+		if arg == "-"+name || arg == "--"+name {
+			enabled = true
 			continue
 		}
-		if flagConsumesValue(f) && i+1 < len(args) {
+		matched := false
+		for _, prefix := range []string{"-" + name + "=", "--" + name + "="} {
+			if strings.HasPrefix(arg, prefix) {
+				matched = true
+				if value, err := strconv.ParseBool(strings.TrimPrefix(arg, prefix)); err == nil {
+					enabled = value
+				} else if defaultOnInvalid {
+					enabled = true
+				}
+				break
+			}
+		}
+		if matched || fs == nil || !strings.HasPrefix(arg, "-") || arg == "-" || strings.Contains(arg, "=") {
+			continue
+		}
+		if f := fs.Lookup(trimFlagDashes(arg)); f != nil && flagConsumesValue(f) && i+1 < len(args) {
 			i++
 		}
 	}
-	return HasJSONFlag(jsonArgs)
+	return enabled
 }
 
 // resolveFlagJSON returns the effective JSON mode after fs.Parse(args):
 // the parsed flag value when parsing succeeded or accepted any -json flag,
-// and flagJSONHint when parsing failed before any -json flag was accepted.
+// and a flag-aware scan when parsing failed before any -json flag was accepted.
 func resolveFlagJSON(fs *flag.FlagSet, args []string, parsed bool, parseErr error) bool {
 	if parseErr == nil {
 		return parsed
@@ -82,7 +101,7 @@ func resolveFlagJSON(fs *flag.FlagSet, args []string, parsed bool, parseErr erro
 	if jsonSet {
 		return parsed
 	}
-	return flagJSONHint(fs, args)
+	return scanBoolFlag(fs, args, "json", true)
 }
 
 // parseFlagsAndPositionals separates flags and positional arguments so flags may

@@ -84,7 +84,7 @@ func learnStdinIsTerminal(r io.Reader) bool {
 }
 
 // HasVerboseFlag scans subcommand args for -verbose / --verbose before FlagSet parsing.
-func HasVerboseFlag(args []string) bool { return scanBoolFlag(args, "verbose", false) }
+func HasVerboseFlag(args []string) bool { return scanBoolFlag(nil, args, "verbose", false) }
 
 // LearnFlags holds parsed CLI flags for `itemize learn`.
 type LearnFlags struct {

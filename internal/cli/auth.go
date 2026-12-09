@@ -168,7 +168,10 @@ func runAuthStatus(
 	err := fs.Parse(args)
 	jsonMode = resolveFlagJSON(fs, args, jsonOut, err)
 	if err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return asUsageError(err)
 	}
 	if fs.NArg() > 0 {
 		return newUsageError("auth status: unexpected arguments: %s", strings.Join(fs.Args(), " "))
@@ -309,7 +312,10 @@ func runAuthLogin(
 	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
 	jsonMode = resolveFlagJSON(fs, flagArgs, jsonOut, err)
 	if err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return asUsageError(err)
 	}
 	if len(pos) == 0 {
 		return newUsageError("auth login: <provider> is required")
@@ -423,7 +429,10 @@ func runAuthLogout(
 	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
 	jsonMode = resolveFlagJSON(fs, flagArgs, jsonOut, err)
 	if err != nil {
-		return err
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return asUsageError(err)
 	}
 	if len(pos) == 0 {
 		return newUsageError("auth logout: <provider> is required")
