@@ -198,7 +198,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		}
 		return 0
 	case "cache":
-		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help") {
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
 			PrintUsage(stdout)
 			return ExitCodeOK
 		}
@@ -220,7 +220,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if isUsageError(err) {
 				code = ExitCodeUsage
 			}
-			if HasJSONFlag(rest) {
+			if jsonErrorEnabled(err, rest) {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "unmatched",
@@ -229,8 +229,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				})
 				return code
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return code
+			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
 	case "status":
@@ -239,7 +238,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if errors.Is(err, flag.ErrHelp) {
 				return ExitCodeOK
 			}
-			if HasJSONFlag(rest) {
+			if flags.jsonHint {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "status",
@@ -248,8 +247,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				})
 				return ExitCodeUsage
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return ExitCodeUsage
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
 		}
 		cfg := r.deps.LoadConfig()
 		_, cleanup := r.deps.NewLogger(cfg, false)
@@ -283,8 +281,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				})
 				return ExitCodeUsage
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return ExitCodeUsage
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
 		}
 		cfg := r.deps.LoadConfig()
 		_, cleanup := r.deps.NewLogger(cfg, false)
@@ -310,22 +307,16 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			_, _ = io.Copy(stderr, &parseOutput)
 			return ExitCodeOK
 		}
-		jsonEnabled := flags.JSON
-		// Prefer the last successfully parsed value. The scan is only a hint
-		// when parsing failed before any JSON flag was accepted.
-		if err != nil && !isUsageError(err) && !flags.jsonSet {
-			jsonEnabled = flags.jsonHint
-		} else if err == nil {
+		if err == nil {
 			_, err = targets.ParseFilter(flags.Providers, flags.Exclude, true)
 		}
 		if err != nil {
-			if jsonEnabled {
+			if flags.jsonHint {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{OK: false, Command: "doctor", Timestamp: time.Now().UTC().Format(time.RFC3339), Error: classifyCLIError(asUsageError(err), "", "", "", "flags")})
-			} else {
-				_, _ = io.Copy(stderr, &parseOutput)
-				return usageErrorf(stderr, err)
+				return ExitCodeUsage
 			}
-			return ExitCodeUsage
+			_, _ = io.Copy(stderr, &parseOutput)
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
 		}
 		if !flags.Offline {
 			flush := r.deps.InitTelemetry()
@@ -367,12 +358,11 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if errors.Is(err, flag.ErrHelp) {
 				return ExitCodeOK
 			}
-			if HasJSONFlag(rest) {
+			if learnFlags.jsonHint {
 				_ = writeJSON(stdout, buildLearnErrorJSONOutput(LearnFlags{JSON: true}, err, time.Now()))
 				return ExitCodeUsage
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return ExitCodeUsage
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
 		}
 		emitTelemetry := learnFlags.DryRun || learnFlags.Yes || (!learnFlags.JSON && r.deps.IsTerminal(stdin))
 		if emitTelemetry {
@@ -399,8 +389,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				FprintSyncError(stderr, "", "", "", "", err)
 				return ExitCodeAuth
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return code
+			return errorCodef(code, stderr, "%v", err)
 		}
 		if emitTelemetry {
 			r.deps.CaptureCommand("learn", telemetry.CommandMeta{
@@ -418,10 +407,11 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				FprintSyncError(stderr, "", "", "", "", err)
 				return ExitCodeAuth
 			}
+			code := ExitCodeError
 			if isUsageError(err) {
-				return usageErrorf(stderr, err)
+				code = ExitCodeUsage
 			}
-			return errorf(stderr, "%v", err)
+			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
 	case "owners":
@@ -434,15 +424,16 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				FprintSyncError(stderr, "", "", "", "", err)
 				return ExitCodeAuth
 			}
+			code := ExitCodeError
 			if isUsageError(err) {
-				return usageErrorf(stderr, err)
+				code = ExitCodeUsage
 			}
-			return errorf(stderr, "%v", err)
+			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
 	case "auth":
 		cfg := r.deps.LoadConfig()
-		rootLogger, cleanup := r.deps.NewLogger(cfg, HasVerboseFlag(rest))
+		rootLogger, cleanup := r.deps.NewLogger(cfg, false)
 		defer cleanup()
 
 		if err := r.deps.RunAuth(ctx, cfg, rootLogger, rest, stdout, stderr); err != nil {
@@ -453,16 +444,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if isUsageError(err) {
 				code = ExitCodeUsage
 			}
-			// Auth returns parsed JSON mode when available; the fallback handles
-			// errors before its subcommand parser can report that mode.
-			var jsonErr *authJSONError
-			jsonEnabled := false
-			if errors.As(err, &jsonErr) {
-				jsonEnabled = jsonErr.enabled
-			} else {
-				jsonEnabled = HasJSONFlag(rest)
-			}
-			if jsonEnabled {
+			if jsonErrorEnabled(err, rest) {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "auth",
@@ -471,8 +453,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				})
 				return code
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return code
+			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
 	case "costco", "walmart", "amazon", "target", "homedepot":
@@ -490,12 +471,11 @@ func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reade
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitCodeOK
 		}
-		if HasJSONFlag(rest) {
+		if flags.jsonHint {
 			_ = writeJSON(stdout, buildMultiSyncErrorJSONOutput(MultiSyncFlags{JSON: true}, "", err, time.Now()))
 			return ExitCodeUsage
 		}
-		_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-		return ExitCodeUsage
+		return errorCodef(ExitCodeUsage, stderr, "%v", err)
 	}
 	if err := ValidateReviewFlags(SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun, JSON: flags.JSON}, r.deps.IsTerminal(stdin)); err != nil {
 		code := ExitCodeError
@@ -506,16 +486,14 @@ func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reade
 			_ = writeJSON(stdout, buildMultiSyncErrorJSONOutput(flags, "", err, time.Now()))
 			return code
 		}
-		_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-		return code
+		return errorCodef(code, stderr, "%v", err)
 	}
 	if _, err := targets.ParseFilter(flags.Providers, flags.Exclude, false); err != nil {
 		if flags.JSON {
 			_ = writeJSON(stdout, buildMultiSyncErrorJSONOutput(flags, "", err, time.Now()))
 			return ExitCodeUsage
 		}
-		_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-		return ExitCodeUsage
+		return errorCodef(ExitCodeUsage, stderr, "%v", err)
 	}
 
 	flush := r.deps.InitTelemetry()
@@ -624,8 +602,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(providerName, account, owner, flags, cookieFile, errors.New(msg), time.Now()))
 			return code
 		}
-		_, _ = fmt.Fprintf(stderr, "Error: %s\n", msg)
-		return code
+		return errorCodef(code, stderr, "%s", msg)
 	}
 
 	if err := ValidateReviewFlags(flags, r.deps.IsTerminal(stdin)); err != nil {
@@ -864,14 +841,13 @@ func unwrapStagedError(err error) error {
 	return err
 }
 
-func usageErrorf(stderr io.Writer, err error) int {
-	_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-	return ExitCodeUsage
+func errorCodef(code int, stderr io.Writer, format string, args ...any) int {
+	_, _ = fmt.Fprintf(stderr, "Error: "+format+"\n", args...)
+	return code
 }
 
 func errorf(stderr io.Writer, format string, args ...any) int {
-	_, _ = fmt.Fprintf(stderr, "Error: "+format+"\n", args...)
-	return 1
+	return errorCodef(ExitCodeError, stderr, format, args...)
 }
 
 func buildSyncTelemetryMeta(cfg *config.Config, invocation, provider, account string, flags SyncFlags) telemetry.SyncMeta {

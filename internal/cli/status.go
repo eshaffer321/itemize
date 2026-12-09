@@ -33,6 +33,7 @@ type StatusFlags struct {
 	Days     int
 	JSON     bool
 	OrderID  string
+	jsonHint bool
 }
 
 // HistoryFlags holds parsed CLI flags for `itemize history`.
@@ -136,7 +137,7 @@ func ParseStatusFlags(args []string, errOut io.Writer) (StatusFlags, error) {
 	fs.SetOutput(errOut)
 	fs.StringVar(&flags.Provider, "provider", "", "Filter by provider (e.g. walmart, costco, amazon, target, homedepot)")
 	fs.IntVar(&flags.Days, "days", defaultStatusDays, "Lookback window in days for orders (0 = all time)")
-	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
+	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON output on stdout")
 
 	fs.Usage = func() {
 		_, _ = fmt.Fprint(errOut, `Usage:
@@ -152,14 +153,17 @@ Flags:
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(reorderLeadingPositional(args)); err != nil {
-		return StatusFlags{}, err
+	ordered := reorderLeadingPositional(args)
+	err := fs.Parse(ordered)
+	flags.jsonHint = resolveFlagJSON(fs, ordered, flags.JSON, err)
+	if err != nil {
+		return flags, err
 	}
 	if flags.Days < 0 {
-		return StatusFlags{}, fmt.Errorf("status: -days must be >= 0")
+		return flags, fmt.Errorf("status: -days must be >= 0")
 	}
 	if fs.NArg() > 1 {
-		return StatusFlags{}, fmt.Errorf("status: expected at most 1 order ID, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
+		return flags, fmt.Errorf("status: expected at most 1 order ID, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
 	}
 	if fs.NArg() == 1 {
 		flags.OrderID = strings.TrimSpace(fs.Arg(0))
@@ -181,7 +185,7 @@ func ParseHistoryFlags(args []string, errOut io.Writer) (HistoryFlags, error) {
 	fs.IntVar(&flags.Days, "days", 0, "Lookback window in days (0 = all time)")
 	fs.IntVar(&flags.Limit, "limit", defaultHistoryLimit, "Maximum number of orders to display (1-500)")
 	fs.StringVar(&flags.Search, "search", "", "Filter by order ID substring")
-	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
+	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON output on stdout")
 
 	fs.Usage = func() {
 		_, _ = fmt.Fprint(errOut, `Usage:
@@ -197,8 +201,9 @@ Flags:
 	}
 
 	ordered := reorderLeadingPositional(args)
-	flags.jsonHint = flagJSONHint(fs, ordered)
-	if err := fs.Parse(ordered); err != nil {
+	err := fs.Parse(ordered)
+	flags.jsonHint = resolveFlagJSON(fs, ordered, flags.JSON, err)
+	if err != nil {
 		return flags, err
 	}
 	if flags.Days < 0 {

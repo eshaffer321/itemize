@@ -2,6 +2,7 @@ package cli
 
 import (
 	"errors"
+	"flag"
 	"fmt"
 	"strconv"
 	"strings"
@@ -273,13 +274,15 @@ type AmazonListAccountsJSONOutput struct {
 
 // HasJSONFlag is an early-error hint where callers cannot receive parsed flags,
 // including delegated commands and parsers that fail before returning options.
-// Commands with registered flag metadata should prefer flagJSONHint.
-func HasJSONFlag(args []string) bool { return scanBoolFlag(args, "json") }
+// Commands with registered flag metadata should prefer resolveFlagJSON.
+func HasJSONFlag(args []string) bool { return scanBoolFlag(args, "json", true) }
 
 // scanBoolFlag is an early-error hint, not a full parser: it scans through
 // positional values because some commands accept flags after positionals.
+// When defaultOnInvalid is true, malformed "=value" forms count as enabled
+// so "-json=invalid" still emits a structured JSON error.
 // Parsed flag values remain authoritative after successful parsing.
-func scanBoolFlag(args []string, name string) bool {
+func scanBoolFlag(args []string, name string, defaultOnInvalid bool) bool {
 	enabled := false
 	for _, arg := range args {
 		if arg == "--" {
@@ -293,8 +296,8 @@ func scanBoolFlag(args []string, name string) bool {
 			if strings.HasPrefix(arg, prefix) {
 				if value, err := strconv.ParseBool(strings.TrimPrefix(arg, prefix)); err == nil {
 					enabled = value
-				} else {
-					enabled = true // Preserve structured reporting for malformed boolean requests.
+				} else if defaultOnInvalid {
+					enabled = true
 				}
 			}
 		}
@@ -328,6 +331,28 @@ type jsonWrittenError struct {
 
 func (e *jsonWrittenError) Error() string { return e.err.Error() }
 func (e *jsonWrittenError) Unwrap() error { return e.err }
+
+type jsonModeError struct {
+	err     error
+	enabled bool
+}
+
+func (e *jsonModeError) Error() string { return e.err.Error() }
+func (e *jsonModeError) Unwrap() error { return e.err }
+
+func wrapJSONMode(err *error, enabled *bool) {
+	if *err != nil && !errors.Is(*err, flag.ErrHelp) {
+		*err = &jsonModeError{err: *err, enabled: *enabled}
+	}
+}
+
+func jsonErrorEnabled(err error, fallbackArgs []string) bool {
+	var jme *jsonModeError
+	if errors.As(err, &jme) {
+		return jme.enabled
+	}
+	return HasJSONFlag(fallbackArgs)
+}
 
 func newEmptyActionRequired() SyncActionRequired {
 	return SyncActionRequired{

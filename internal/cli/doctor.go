@@ -32,60 +32,8 @@ type DoctorFlags struct {
 	Offline   bool
 	Timeout   time.Duration
 	JSON      bool
-	jsonSet   bool
 	jsonHint  bool
 	Verbose   bool
-}
-
-// doctorJSONFlag retains the last valid setting when a repeated value is malformed.
-type doctorJSONFlag struct{ value *bool }
-
-func (f doctorJSONFlag) String() string {
-	if f.value == nil {
-		return "false"
-	}
-	return strconv.FormatBool(*f.value)
-}
-func (f doctorJSONFlag) IsBoolFlag() bool { return true }
-func (f doctorJSONFlag) Set(value string) error {
-	parsed, err := strconv.ParseBool(value)
-	if err != nil {
-		return err
-	}
-	*f.value = parsed
-	return nil
-}
-
-func flagConsumesValue(f *flag.Flag) bool {
-	b, isBool := f.Value.(interface{ IsBoolFlag() bool })
-	return !isBool || !b.IsBoolFlag()
-}
-
-// flagJSONHint is a best-effort hint after an early parse error. Known
-// non-boolean flags consume their next argument, even when it is "--" or
-// "-json". Unknown flags are treated as having no separate value.
-func flagJSONHint(fs *flag.FlagSet, args []string) bool {
-	var jsonArgs []string
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" || arg == "-" || !strings.HasPrefix(arg, "-") {
-			break
-		}
-		name := strings.TrimPrefix(arg, "-")
-		name = strings.TrimPrefix(name, "-")
-		name, _, hasValue := strings.Cut(name, "=")
-		f := fs.Lookup(name)
-		if name == "json" {
-			jsonArgs = append(jsonArgs, arg)
-		}
-		if f == nil || hasValue {
-			continue
-		}
-		if flagConsumesValue(f) && i+1 < len(args) {
-			i++
-		}
-	}
-	return HasJSONFlag(jsonArgs)
 }
 
 // ParseDoctorFlags parses flags passed to `itemize doctor`.
@@ -100,7 +48,7 @@ func ParseDoctorFlags(args []string, errOut io.Writer) (DoctorFlags, error) {
 	fs.StringVar(&flags.Exclude, "exclude", "", "Comma-separated checks to skip (e.g. walmart,amazon:old)")
 	fs.BoolVar(&flags.Offline, "offline", false, "Skip network calls; inspect config, SQLite, rules, and local credentials only")
 	fs.DurationVar(&flags.Timeout, "timeout", doctor.DefaultTimeout, "Per-check timeout")
-	fs.Var(doctorJSONFlag{value: &flags.JSON}, "json", "Emit structured JSON report on stdout")
+	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON report on stdout")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Enable debug diagnostics on stderr")
 
 	fs.Usage = func() {
@@ -115,13 +63,8 @@ Flags:
 		fs.PrintDefaults()
 	}
 
-	flags.jsonHint = flagJSONHint(fs, args)
 	err := fs.Parse(args)
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "json" {
-			flags.jsonSet = true
-		}
-	})
+	flags.jsonHint = resolveFlagJSON(fs, args, flags.JSON, err)
 	if err != nil {
 		return flags, err
 	}

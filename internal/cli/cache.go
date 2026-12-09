@@ -43,6 +43,9 @@ func RunCacheCommandWithOptions(repo storage.CategoryCacheRepository, opts Cache
 	subArgs := args[1:]
 
 	switch subcmd {
+	case "-h", "--help", "help":
+		PrintUsage(out)
+		return nil
 	case "list":
 		return runCacheList(repo, subArgs, opts.ReviewThreshold, out)
 	case "delete":

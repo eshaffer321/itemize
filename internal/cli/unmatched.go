@@ -134,15 +134,22 @@ func runUnmatchedCommandAt(
 	}
 }
 
-func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) error {
+func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) (resultErr error) {
 	fs := flag.NewFlagSet("unmatched list", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	staleOnly := fs.Bool("stale", false, "Show only stale open orders (>5 days old)")
 	showAll := fs.Bool("all", false, "Include dismissed and resolved orders")
 	providerSpec := fs.String("provider", "", "Filter by provider or target (e.g. walmart, amazon:wife)")
 	limit := fs.Int("limit", 200, "Maximum entries to display")
-	asJSON := fs.Bool("json", false, "Emit structured JSON output on stdout")
-	if err := fs.Parse(args); err != nil {
+	var asJSON bool
+	fs.Var(preservingBoolFlag{value: &asJSON}, "json", "Emit structured JSON output on stdout")
+
+	jsonMode := false
+	defer wrapJSONMode(&resultErr, &jsonMode)
+
+	err := fs.Parse(args)
+	jsonMode = resolveFlagJSON(fs, args, asJSON, err)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUnmatchedUsage(out)
 			return nil
@@ -201,7 +208,7 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 		}
 	}
 
-	if *asJSON {
+	if asJSON {
 		summary := UnmatchedSummaryJSON{Total: len(entries)}
 		orders := make([]UnmatchedOrderJSON, 0, len(entries))
 		for _, e := range entries {
@@ -324,39 +331,23 @@ func runUnmatchedList(repo storage.UnmatchedOrderRepository, args []string, out 
 	return nil
 }
 
-func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) error {
-	// Support flags either before or after <order-id>.
-	var flagArgs, posArgs []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "-h" || a == "--help" {
-			printUnmatchedUsage(out)
-			return nil
-		}
-		if strings.HasPrefix(a, "-reason=") || strings.HasPrefix(a, "--reason=") {
-			flagArgs = append(flagArgs, a)
-			continue
-		}
-		if a == "-reason" || a == "--reason" {
-			flagArgs = append(flagArgs, a)
-			if i+1 < len(args) {
-				i++
-				flagArgs = append(flagArgs, args[i])
-			}
-			continue
-		}
-		if strings.HasPrefix(a, "-") {
-			flagArgs = append(flagArgs, a)
-			continue
-		}
-		posArgs = append(posArgs, a)
-	}
-
+func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) (resultErr error) {
 	fs := flag.NewFlagSet("unmatched dismiss", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	reason := fs.String("reason", "", "Optional reason for dismissing this unmatched order")
-	asJSON := fs.Bool("json", false, "Emit structured JSON output on stdout")
-	if err := fs.Parse(flagArgs); err != nil {
+	var asJSON bool
+	fs.Var(preservingBoolFlag{value: &asJSON}, "json", "Emit structured JSON output on stdout")
+
+	jsonMode := false
+	defer wrapJSONMode(&resultErr, &jsonMode)
+
+	posArgs, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	jsonMode = resolveFlagJSON(fs, flagArgs, asJSON, err)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUnmatchedUsage(out)
+			return nil
+		}
 		return asUsageError(fmt.Errorf("unmatched dismiss: %w", err))
 	}
 	if len(posArgs) != 1 {
@@ -371,7 +362,7 @@ func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, o
 	if !updated {
 		return fmt.Errorf("no open unmatched order found with ID %q", orderID)
 	}
-	if *asJSON {
+	if asJSON {
 		return writeJSON(out, UnmatchedDismissJSONOutput{
 			OK:        true,
 			Command:   "unmatched",
@@ -385,14 +376,21 @@ func runUnmatchedDismiss(repo storage.UnmatchedOrderRepository, args []string, o
 	return nil
 }
 
-func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) error {
+func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out io.Writer, now time.Time) (resultErr error) {
 	fs := flag.NewFlagSet("unmatched clear", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	olderThan := fs.String("older-than", fmt.Sprintf("%dd", sync.StaleUnmatchedDays), "Dismiss open unmatched orders older than N days (e.g. 5d, 30d, or 30)")
 	providerSpec := fs.String("provider", "", "Filter by provider or target (e.g. walmart, amazon:wife)")
 	reason := fs.String("reason", "cleared via CLI", "Reason recorded on dismissed entries")
-	asJSON := fs.Bool("json", false, "Emit structured JSON output on stdout")
-	if err := fs.Parse(args); err != nil {
+	var asJSON bool
+	fs.Var(preservingBoolFlag{value: &asJSON}, "json", "Emit structured JSON output on stdout")
+
+	jsonMode := false
+	defer wrapJSONMode(&resultErr, &jsonMode)
+
+	err := fs.Parse(args)
+	jsonMode = resolveFlagJSON(fs, args, asJSON, err)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUnmatchedUsage(out)
 			return nil
@@ -426,7 +424,7 @@ func runUnmatchedClear(repo storage.UnmatchedOrderRepository, args []string, out
 	if err != nil {
 		return fmt.Errorf("unmatched clear: %w", err)
 	}
-	if *asJSON {
+	if asJSON {
 		return writeJSON(out, UnmatchedClearJSONOutput{
 			OK:             true,
 			Command:        "unmatched",

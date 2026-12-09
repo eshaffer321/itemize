@@ -65,14 +65,6 @@ type AuthLogoutJSON struct {
 	Provider string `json:"provider"`
 }
 
-type authJSONError struct {
-	err     error
-	enabled bool
-}
-
-func (e *authJSONError) Error() string { return e.err.Error() }
-func (e *authJSONError) Unwrap() error { return e.err }
-
 // RunAuthWithConfig runs `itemize auth` using production store, browser,
 // and registered OAuth login providers (ChatGPT SIWC and OpenRouter PKCE).
 func RunAuthWithConfig(
@@ -164,12 +156,18 @@ func runAuthStatus(
 	resolveBackend func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error),
 	args []string,
 	out, errOut io.Writer,
-) error {
+) (resultErr error) {
 	var jsonOut bool
 	fs := flag.NewFlagSet("auth status", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON output on stdout")
-	if err := fs.Parse(args); err != nil {
+	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
+
+	jsonMode := false
+	defer wrapJSONMode(&resultErr, &jsonMode)
+
+	err := fs.Parse(args)
+	jsonMode = resolveFlagJSON(fs, args, jsonOut, err)
+	if err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
@@ -303,17 +301,16 @@ func runAuthLogin(
 	fs.SetOutput(errOut)
 	fs.BoolVar(&noBrowser, "no-browser", false, "Print login URL instead of launching a browser")
 	fs.StringVar(&model, "model", "", "Default model override for this provider")
-	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON output on stdout")
+	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
 
-	pos, err := parseFlagsAndPositionals(fs, args)
+	jsonMode := false
+	defer wrapJSONMode(&resultErr, &jsonMode)
+
+	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	jsonMode = resolveFlagJSON(fs, flagArgs, jsonOut, err)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if resultErr != nil {
-			resultErr = &authJSONError{err: resultErr, enabled: jsonOut}
-		}
-	}()
 	if len(pos) == 0 {
 		return newUsageError("auth login: <provider> is required")
 	}
@@ -414,13 +411,17 @@ func runAuthLogout(
 	svc *authsvc.Service,
 	args []string,
 	out, errOut io.Writer,
-) error {
+) (resultErr error) {
 	var jsonOut bool
 	fs := flag.NewFlagSet("auth logout", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.BoolVar(&jsonOut, "json", false, "Emit structured JSON output on stdout")
+	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
 
-	pos, err := parseFlagsAndPositionals(fs, args)
+	jsonMode := false
+	defer wrapJSONMode(&resultErr, &jsonMode)
+
+	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	jsonMode = resolveFlagJSON(fs, flagArgs, jsonOut, err)
 	if err != nil {
 		return err
 	}
@@ -443,45 +444,6 @@ func runAuthLogout(
 	}
 	_, _ = fmt.Fprintf(out, "Removed saved credentials for %s\n", provider)
 	return nil
-}
-
-// parseFlagsAndPositionals separates flags and positional arguments so flags may
-// appear either before or after `<provider>`.
-func parseFlagsAndPositionals(fs *flag.FlagSet, args []string) ([]string, error) {
-	var flagArgs []string
-	var pos []string
-
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" {
-			pos = append(pos, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(arg, "-") && arg != "-" {
-			flagArgs = append(flagArgs, arg)
-			if !strings.Contains(arg, "=") {
-				name := strings.TrimLeft(arg, "-")
-				if f := fs.Lookup(name); f != nil {
-					if flagConsumesValue(f) {
-						if i+1 < len(args) {
-							i++
-							flagArgs = append(flagArgs, args[i])
-						}
-					}
-				}
-			}
-			continue
-		}
-		pos = append(pos, arg)
-	}
-
-	if err := fs.Parse(flagArgs); err != nil {
-		return nil, err
-	}
-	if fs.NArg() > 0 {
-		pos = append(pos, fs.Args()...)
-	}
-	return pos, nil
 }
 
 func printAuthUsage(w io.Writer) {

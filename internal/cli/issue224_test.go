@@ -1,15 +1,18 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
+	"path/filepath"
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -29,10 +32,12 @@ func TestIssue224CLIContracts(t *testing.T) {
 		for _, arg := range []string{"-cookie-file=x", "--cookie-file="} {
 			t.Run(provider+arg, func(t *testing.T) {
 				cfg := &config.Config{}
+				cfg.Providers.Amazon.CookieFile = "/tmp/amazon-existing.json"
 				r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }})
-				code, _, _ := runTestCLI(t, r, []string{provider, arg}, "")
+				code, _, stderr := runTestCLI(t, r, []string{provider, arg}, "")
 				assert.Equal(t, ExitCodeUsage, code)
-				assert.Empty(t, cfg.Providers.Amazon.CookieFile)
+				assert.Contains(t, stderr, "-cookie-file is only supported for the amazon and homedepot providers")
+				assert.Equal(t, "/tmp/amazon-existing.json", cfg.Providers.Amazon.CookieFile)
 			})
 		}
 	}
@@ -52,11 +57,28 @@ func TestIssue224CLIContracts(t *testing.T) {
 			assert.Equal(t, ExitCodeUsage, code)
 		})
 	}
-	t.Run("cache help", func(t *testing.T) {
-		r := newTestRouter(t, RouterDeps{})
-		code, out, _ := runTestCLI(t, r, []string{"cache", "--help"}, "")
+	for _, helpArg := range []string{"-h", "--help", "help"} {
+		t.Run("cache "+helpArg, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{})
+			code, out, _ := runTestCLI(t, r, []string{"cache", helpArg}, "")
+			assert.Equal(t, ExitCodeOK, code)
+			assert.Contains(t, out, "Usage:")
+		})
+	}
+	t.Run("RunCacheCommand direct help without repo", func(t *testing.T) {
+		var out bytes.Buffer
+		assert.NoError(t, RunCacheCommand(nil, []string{"-h"}, &out))
+		assert.Contains(t, out.String(), "Usage:")
+	})
+	t.Run("unmatched dismiss help", func(t *testing.T) {
+		r := newTestRouter(t, RouterDeps{
+			RunUnmatched: func(_ *config.Config, args []string, out io.Writer) error {
+				return RunUnmatchedCommand(storage.NewMockRepository(), args, out)
+			},
+		})
+		code, out, _ := runTestCLI(t, r, []string{"unmatched", "dismiss", "-h"}, "")
 		assert.Equal(t, ExitCodeOK, code)
-		assert.Contains(t, out, "Usage:")
+		assert.Contains(t, out, "itemize unmatched")
 	})
 }
 
@@ -79,9 +101,34 @@ func TestIssue224BooleanSpellings(t *testing.T) {
 
 func TestIssue224ProductionArgumentErrors(t *testing.T) {
 	r := newTestRouter(t, RouterDeps{RunUndo: RunUndoWithConfig, RunOwners: RunOwnersWithConfig})
-	for _, args := range [][]string{{"undo", "-unknown"}, {"owners", "clear"}, {"owners", "list", "-unknown"}} {
+	for _, args := range [][]string{
+		{"undo", "-unknown"},
+		{"owners", "bogus"},
+		{"owners", "clear"},
+		{"owners", "set", "costco", "Erick", "extra"},
+		{"owners", "list", "-unknown"},
+	} {
 		code, _, _ := runTestCLI(t, r, args, "")
 		assert.Equal(t, ExitCodeUsage, code, args)
+	}
+
+	for _, command := range []string{"undo", "owners"} {
+		t.Run(command+" runtime and auth classification unchanged", func(t *testing.T) {
+			authErr := func(context.Context, *config.Config, *slog.Logger, []string, io.Reader, io.Writer) error {
+				return errors.New("401 unauthorized: monarch cookie expired")
+			}
+			rAuth := newTestRouter(t, RouterDeps{RunUndo: authErr, RunOwners: authErr})
+			code, _, _ := runTestCLI(t, rAuth, []string{command}, "")
+			assert.Equal(t, ExitCodeAuth, code)
+
+			runErr := func(context.Context, *config.Config, *slog.Logger, []string, io.Reader, io.Writer) error {
+				return errors.New("sqlite disk error")
+			}
+			rRun := newTestRouter(t, RouterDeps{RunUndo: runErr, RunOwners: runErr})
+			code, _, stderr := runTestCLI(t, rRun, []string{command}, "")
+			assert.Equal(t, ExitCodeError, code)
+			assert.Contains(t, stderr, "sqlite disk error")
+		})
 	}
 }
 
@@ -231,7 +278,10 @@ func TestProviderJSONHintRespectsFlagValues(t *testing.T) {
 			assert.Equal(t, ExitCodeUsage, code)
 			if tc.json {
 				var payload ProviderSyncJSONOutput
-				assert.NoError(t, json.Unmarshal([]byte(out), &payload))
+				if assert.NoError(t, json.Unmarshal([]byte(out), &payload)) {
+					assert.False(t, payload.OK)
+					assert.Equal(t, "homedepot", payload.Command)
+				}
 			} else {
 				assert.Empty(t, out)
 			}
@@ -250,8 +300,9 @@ func TestReviewHistoryJSONFlagValue(t *testing.T) {
 }
 
 func TestReviewOwnersMalformedTargetIsUsage(t *testing.T) {
+	ownersPath := filepath.Join(t.TempDir(), "owners-test.yaml")
 	r := newTestRouter(t, RouterDeps{RunOwners: func(ctx context.Context, cfg *config.Config, _ *slog.Logger, args []string, in io.Reader, out io.Writer) error {
-		return RunOwnersCommand(ctx, OwnersDeps{Config: cfg, OwnersPath: "/tmp/owners-test.yaml"}, args, in, out)
+		return RunOwnersCommand(ctx, OwnersDeps{Config: cfg, OwnersPath: ownersPath}, args, in, out)
 	}})
 	code, _, _ := runTestCLI(t, r, []string{"owners", "clear", "amazon:"}, "")
 	assert.Equal(t, ExitCodeUsage, code)
@@ -286,15 +337,50 @@ func TestReviewAuthJSONAfterConsumedTerminator(t *testing.T) {
 }
 
 func TestReviewProviderCookieErrorContext(t *testing.T) {
-	for _, tc := range []struct{ provider, expected string }{
-		{"amazon", "amazon-path.json"},
-		{"homedepot", "configured cookie_file"},
-		{"walmart", "Walmart browser cookies"},
+	for _, tc := range []struct {
+		name         string
+		provider     string
+		amazonCookie string
+		hdCookie     string
+		expected     string
+		notExpected  []string
+	}{
+		{
+			name:         "amazon uses configured amazon path",
+			provider:     "amazon",
+			amazonCookie: "/tmp/amazon-path.json",
+			hdCookie:     "/tmp/hd-path.json",
+			expected:     "amazon-path.json",
+		},
+		{
+			name:         "homedepot with configured path uses configured hint",
+			provider:     "homedepot",
+			amazonCookie: "",
+			hdCookie:     "/tmp/hd-path.json",
+			expected:     "configured cookie_file",
+			notExpected:  []string{"amazon-path.json"},
+		},
+		{
+			name:         "homedepot without configured path ignores amazon cookie path",
+			provider:     "homedepot",
+			amazonCookie: "/tmp/amazon-path.json",
+			hdCookie:     "",
+			expected:     "~/.homedepot-api/cookies.json",
+			notExpected:  []string{"configured cookie_file", "amazon-path.json"},
+		},
+		{
+			name:         "walmart ignores amazon cookie path",
+			provider:     "walmart",
+			amazonCookie: "/tmp/amazon-path.json",
+			hdCookie:     "/tmp/hd-path.json",
+			expected:     "Walmart browser cookies",
+			notExpected:  []string{"amazon-path.json"},
+		},
 	} {
-		t.Run(tc.provider, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{}
-			cfg.Providers.Amazon.CookieFile = "/tmp/amazon-path.json"
-			cfg.Providers.HomeDepot.CookieFile = "/tmp/hd-path.json"
+			cfg.Providers.Amazon.CookieFile = tc.amazonCookie
+			cfg.Providers.HomeDepot.CookieFile = tc.hdCookie
 			r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }, RunProviderSync: func(context.Context, *config.Config, *slog.Logger, string, string, SyncFlags, io.Reader, io.Writer) (*sync.Result, error) {
 				return nil, errors.New("401 unauthorized")
 			}})
@@ -302,8 +388,8 @@ func TestReviewProviderCookieErrorContext(t *testing.T) {
 			var payload ProviderSyncJSONOutput
 			if assert.NoError(t, json.Unmarshal([]byte(out), &payload)) && assert.NotNil(t, payload.Error) {
 				assert.Contains(t, payload.Error.Fix, tc.expected)
-				if tc.provider != "amazon" {
-					assert.NotContains(t, payload.Error.Fix, "amazon-path.json")
+				for _, absent := range tc.notExpected {
+					assert.NotContains(t, payload.Error.Fix, absent)
 				}
 			}
 		})
@@ -316,4 +402,103 @@ func TestReviewAuthJSONFalseWhenModelValueLooksLikeFlag(t *testing.T) {
 	assert.Equal(t, ExitCodeUsage, code)
 	assert.Empty(t, out)
 	assert.Contains(t, stderr, "unknown provider")
+}
+
+func TestIssue224AuthLoginParseErrorPreservesJSONMode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantJSON bool
+	}{
+		{"consumed double dash then json then unknown", []string{"auth", "login", "bogus", "-model", "--", "-json", "-unknown"}, true},
+		{"consumed double dash then unknown then json", []string{"auth", "login", "bogus", "-model", "--", "-unknown", "-json"}, true},
+		{"repeated malformed json preserves true", []string{"auth", "login", "bogus", "-json", "-json=bad"}, true},
+		{"repeated malformed json preserves false", []string{"auth", "login", "bogus", "-json", "-json=false", "-json=bad"}, false},
+		{"model consumes json before unknown flag", []string{"auth", "login", "bogus", "-model", "-json", "-unknown"}, false},
+		{"real double dash stops json flag", []string{"auth", "login", "bogus", "--", "-json"}, false},
+		{"auth status parse error with json", []string{"auth", "status", "-unknown", "-json"}, true},
+		{"auth logout parse error with json", []string{"auth", "logout", "bogus", "-unknown", "-json"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{RunAuth: RunAuthWithConfig})
+			code, out, stderr := runTestCLI(t, r, tc.args, "")
+			assert.NotEqual(t, ExitCodeOK, code)
+			if tc.wantJSON {
+				var payload CommandErrorJSONOutput
+				if assert.NoError(t, json.Unmarshal([]byte(out), &payload)) {
+					assert.Equal(t, "auth", payload.Command)
+					assert.False(t, payload.OK)
+				}
+			} else {
+				assert.Empty(t, out)
+				assert.NotEmpty(t, stderr)
+			}
+		})
+	}
+}
+
+func TestIssue224VerboseFlagSafetyAndAuthLogger(t *testing.T) {
+	assert.False(t, HasVerboseFlag([]string{"-verbose=bad"}))
+	assert.False(t, HasVerboseFlag([]string{"--verbose=invalid"}))
+	assert.False(t, HasVerboseFlag([]string{"-verbose", "-verbose=false", "-verbose=bad"}))
+	assert.True(t, HasJSONFlag([]string{"-json=bad"}))
+
+	for _, modelVal := range []string{"-verbose", "-verbose=bad", "--verbose=true"} {
+		t.Run("auth login model "+modelVal+" does not enable debug logging", func(t *testing.T) {
+			gotVerbose := false
+			r := newTestRouter(t, RouterDeps{
+				NewLogger: func(_ *config.Config, verbose bool) (*slog.Logger, func()) {
+					gotVerbose = verbose
+					return slog.New(slog.NewTextHandler(io.Discard, nil)), func() {}
+				},
+				RunAuth: RunAuthWithConfig,
+			})
+			_, _, _ = runTestCLI(t, r, []string{"auth", "login", "bogus", "-model", modelVal}, "")
+			assert.False(t, gotVerbose)
+		})
+	}
+}
+
+func TestIssue224JSONHintAfterConsumedTerminatorAcrossCommands(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantCode int
+		wantCmd  string
+		wantJSON bool
+	}{
+		{"status consumed double dash", []string{"status", "-provider", "--", "-json", "-days=-1"}, ExitCodeUsage, "status", true},
+		{"status consumed json", []string{"status", "-provider", "-json", "-days=-1"}, ExitCodeUsage, "status", false},
+		{"learn consumed double dash", []string{"learn", "-provider", "--", "-json", "-days=0"}, ExitCodeUsage, "learn", true},
+		{"learn consumed json", []string{"learn", "-provider", "-json", "-days=0"}, ExitCodeUsage, "learn", false},
+		{"sync consumed double dash", []string{"sync", "-providers", "--", "-json", "-days=0"}, ExitCodeUsage, "sync", true},
+		{"sync consumed json", []string{"sync", "-providers", "-json", "-days=0"}, ExitCodeUsage, "sync", false},
+		{"unmatched list consumed double dash", []string{"unmatched", "list", "-provider", "--", "-json", "-limit=bad"}, ExitCodeUsage, "unmatched", true},
+		{"unmatched list consumed json", []string{"unmatched", "list", "-provider", "-json", "-limit=bad"}, ExitCodeUsage, "unmatched", false},
+		{"unmatched dismiss consumed double dash", []string{"unmatched", "dismiss", "NOPE", "-reason", "--", "-json"}, ExitCodeError, "unmatched", true},
+		{"unmatched dismiss consumed json", []string{"unmatched", "dismiss", "NOPE", "-reason", "-json"}, ExitCodeError, "unmatched", false},
+		{"unmatched dismiss parse error with json", []string{"unmatched", "dismiss", "NOPE", "-unknown", "-json"}, ExitCodeUsage, "unmatched", true},
+		{"unmatched clear consumed double dash", []string{"unmatched", "clear", "-provider", "--", "-json", "-older-than=bad"}, ExitCodeUsage, "unmatched", true},
+		{"unmatched clear parse error with json", []string{"unmatched", "clear", "-unknown", "-json"}, ExitCodeUsage, "unmatched", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{
+				RunUnmatched: func(_ *config.Config, args []string, out io.Writer) error {
+					return RunUnmatchedCommand(storage.NewMockRepository(), args, out)
+				},
+			})
+			code, out, stderr := runTestCLI(t, r, tc.args, "")
+			assert.Equal(t, tc.wantCode, code)
+			if tc.wantJSON {
+				var raw map[string]any
+				if assert.NoError(t, json.Unmarshal([]byte(out), &raw)) {
+					assert.Equal(t, tc.wantCmd, raw["command"])
+					assert.Equal(t, false, raw["ok"])
+				}
+			} else {
+				assert.Empty(t, out)
+				assert.NotEmpty(t, stderr)
+			}
+		})
+	}
 }
