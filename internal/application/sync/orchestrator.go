@@ -47,7 +47,7 @@ func (o *Orchestrator) handleResult(
 		return false, true, &report, nil
 	}
 	if result.Skipped {
-		if result.SkipReason == "transaction already has splits" {
+		if handlers.IsAlreadySplit(result) {
 			o.logger.Debug("Order skipped (already has splits)", "order_id", order.GetID())
 			if !opts.DryRun {
 				txID := ""
@@ -213,7 +213,7 @@ func (o *Orchestrator) processOrderWithReport(
 				o.markSkippedSplit(notOurs)
 			}
 			o.logger.Warn("Cannot confirm that itemize made these splits; leaving them alone and skipping the order", "order_id", order.GetID(), "transaction_id", notOurs.ID)
-			result := &handlers.ProcessResult{Transaction: notOurs, Skipped: true, SkipReason: "transaction already has splits"}
+			result := &handlers.ProcessResult{Transaction: notOurs, Skipped: true, SkipReason: handlers.SkipReasonAlreadySplit}
 			return o.handleResult(order, result, nil, monarchCategories, opts)
 		}
 	}
@@ -222,24 +222,21 @@ func (o *Orchestrator) processOrderWithReport(
 	if amazonOrder, ok := handlers.AsAmazonOrder(order); ok && o.amazonHandler != nil {
 		o.logger.Debug("Using Amazon handler for order", "order_id", order.GetID())
 		result, err := o.amazonHandler.ProcessOrder(ctx, amazonOrder, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		return o.handleResult(order, result, err, monarchCategories, opts)
+		return o.handleHandlerResult(order, result, err, monarchCategories, opts)
 	}
 
 	// Use Walmart handler for Walmart orders (handles multi-delivery and gift cards)
 	if walmartOrder, ok := handlers.AsWalmartOrder(order); ok && o.walmartHandler != nil {
 		o.logger.Debug("Using Walmart handler for order", "order_id", order.GetID())
 		result, err := o.walmartHandler.ProcessOrder(ctx, walmartOrder, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		return o.handleResult(order, result, err, monarchCategories, opts)
+		return o.handleHandlerResult(order, result, err, monarchCategories, opts)
 	}
 
 	// Use Simple handler for all other providers (Costco, etc.)
 	if o.simpleHandler != nil {
 		o.logger.Debug("Using Simple handler for order", "order_id", order.GetID())
 		result, err := o.simpleHandler.ProcessOrder(ctx, order, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		if err == nil && result.Skipped && result.SkipReason == "transaction already has splits" {
-			o.markSkippedSplit(result.Transaction)
-		}
-		return o.handleResult(order, result, err, monarchCategories, opts)
+		return o.handleHandlerResult(order, result, err, monarchCategories, opts)
 	}
 
 	// No handler available (testing mode without clients)
@@ -252,6 +249,23 @@ func (o *Orchestrator) processOrderWithReport(
 		Reason:     "no handler available",
 	}
 	return false, true, &r, nil
+}
+
+// handleHandlerResult is handleResult for a provider handler's result. A
+// handler matches only transactions no other order holds, so one it skipped as
+// already split is reserved only because of the skip: the order that made the
+// splits can still recover it this run.
+func (o *Orchestrator) handleHandlerResult(
+	order providers.Order,
+	result *handlers.ProcessResult,
+	err error,
+	monarchCategories []*monarch.TransactionCategory,
+	opts Options,
+) (bool, bool, *OrderReport, error) {
+	if err == nil && handlers.IsAlreadySplit(result) {
+		o.markSkippedSplit(result.Transaction)
+	}
+	return o.handleResult(order, result, err, monarchCategories, opts)
 }
 
 // Run executes the sync process for the configured provider

@@ -75,7 +75,7 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 		result.SkipReason = "refund item not identified"
 		return result, nil
 	}
-	refunds, err := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+	refunds, splitCredit, err := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
 	var refundSkip *reviewSkipError
 	if errors.As(err, &refundSkip) {
 		return refundSkip.res, nil
@@ -84,6 +84,10 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 		result.Skipped = true
 		result.SkipReason = err.Error()
 		return result, nil
+	}
+	if len(refunds) == 0 && splitCredit != nil {
+		// Every credit already has splits: nothing was written.
+		return &ProcessResult{Transaction: splitCredit, Skipped: true, SkipReason: SkipReasonAlreadySplit}, nil
 	}
 	result.Processed = true
 	result.Refunds = refunds
@@ -94,26 +98,35 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 	return result, nil
 }
 
-func (h *WalmartHandler) processRefundCharges(ctx context.Context, order WalmartOrder, monarchTxns []*monarch.Transaction, usedTxnIDs map[string]bool, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory, refundCharges []float64, refundItems []providers.OrderItem, dryRun bool) ([]RefundProcessResult, error) {
-	refunds := make([]RefundProcessResult, 0, len(refundCharges))
+// processRefundCharges matches and categorizes each refund credit. A credit
+// that already has splits is left alone and stays reserved; the first one is
+// returned as splitCredit.
+func (h *WalmartHandler) processRefundCharges(ctx context.Context, order WalmartOrder, monarchTxns []*monarch.Transaction, usedTxnIDs map[string]bool, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory, refundCharges []float64, refundItems []providers.OrderItem, dryRun bool) (refunds []RefundProcessResult, splitCredit *monarch.Transaction, err error) {
+	refunds = make([]RefundProcessResult, 0, len(refundCharges))
 	for _, amount := range refundCharges {
 		refundOrder := newRefundOrderView(order, amount, refundItems)
 		matchResult, err := h.matcher.FindMatch(refundOrder, monarchTxns, usedTxnIDs)
 		if err != nil {
-			return refunds, fmt.Errorf("refund match error: %w", err)
+			return refunds, splitCredit, fmt.Errorf("refund match error: %w", err)
 		}
 		if matchResult == nil {
-			return refunds, fmt.Errorf("no matching refund transaction found for amount %.2f", amount)
+			return refunds, splitCredit, fmt.Errorf("no matching refund transaction found for amount %.2f", amount)
 		}
 		usedTxnIDs[matchResult.Transaction.ID] = true
 		h.logInfo("Matched refund transaction", "order_id", order.GetID(), "transaction_id", matchResult.Transaction.ID, "refund_amount", amount, "date_diff_days", matchResult.DateDiff)
+		if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchResult.Transaction); skip != nil {
+			if splitCredit == nil {
+				splitCredit = skip.Transaction
+			}
+			continue
+		}
 		refundResult, err := h.categorizeAndApplySplits(ctx, ReviewKindRefund, refundOrder, matchResult.Transaction, catCategories, monarchCategories, dryRun)
 		if err != nil {
-			return refunds, fmt.Errorf("refund %w", err)
+			return refunds, splitCredit, fmt.Errorf("refund %w", err)
 		}
 		if IsUserSkip(refundResult) {
 			releaseTransactions(usedTxnIDs, matchResult.Transaction)
-			return refunds, &reviewSkipError{res: refundResult}
+			return refunds, splitCredit, &reviewSkipError{res: refundResult}
 		}
 		refunds = append(refunds, RefundProcessResult{
 			Amount:           amount,
@@ -127,7 +140,7 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 			Review:           refundResult.Review,
 		})
 	}
-	return refunds, nil
+	return refunds, splitCredit, nil
 }
 
 type refundOrderView struct {

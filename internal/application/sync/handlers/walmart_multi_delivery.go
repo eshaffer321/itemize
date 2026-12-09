@@ -84,6 +84,9 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 			"transaction_count", len(matchedTxns))
 		return result, nil
 	}
+	if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns...); skip != nil {
+		return skip, nil
+	}
 	for _, tx := range matchedTxns {
 		usedTxnIDs[tx.ID] = true
 	}
@@ -160,6 +163,27 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 			if hasPendingTransaction(recoveryTxns) {
 				return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
 			}
+			if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, recoveryTxns...); skip != nil {
+				// The primary carries this order's merge note. The rest only match
+				// its original charges by amount and date: undeleted charges, or
+				// unrelated ones. Hold them all this run, as the resume path does:
+				// a wrongly held charge only goes unmatched, while a released
+				// leftover could be split for another order.
+				candidates := make([]string, 0, len(recoveryTxns)-1)
+				for i, txn := range recoveryTxns {
+					usedTxnIDs[txn.ID] = true
+					if i > 0 {
+						candidates = append(candidates, txn.ID)
+					}
+				}
+				// A real leftover is counted twice next to the merged amount, and
+				// itemize won't touch a set with splits, so the user has to check.
+				h.logWarn("Merged multi-delivery charge already has splits, so itemize is leaving it alone; these charges match the original ones by amount and date and may be leftovers counted twice: check each in Monarch and delete only true duplicates",
+					"order_id", order.GetID(),
+					"merged_transaction_id", recoveryTxns[0].ID,
+					"possible_leftover_transaction_ids", candidates)
+				return skip, nil
+			}
 			if h.consolidator == nil {
 				return nil, fmt.Errorf("interrupted consolidation found %d undeleted transactions but consolidator is not configured", len(recoveryTxns)-1)
 			}
@@ -206,6 +230,9 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 	}
 	if hasPendingTransaction(matchedTxns) {
 		return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
+	}
+	if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns...); skip != nil {
+		return skip, nil
 	}
 	for _, txn := range matchedTxns {
 		usedTxnIDs[txn.ID] = true
