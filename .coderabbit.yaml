@@ -1,22 +1,22 @@
-# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# yaml-language-server: $schema=https://www.coderabbit.ai/integrations/schema.v3.json
+version: 3
+inheritance: false
 reviews:
-  profile: chill
-  path_filters:
-    - "!dist/**"
-    - "!coverage.*"
-  path_instructions:
-    - path: "internal/domain/**"
-      instructions: "Domain layer must stay pure: flag any HTTP, DB, file I/O, or wall-clock (time.Now) imports or calls."
-    - path: "internal/application/sync/**"
-      instructions: "itemize is a single-user local CLI backed by a local SQLite database. Focus on Monarch write-safety bugs, wrong-transaction overwrites, -force/error-path fallthroughs, live cross-account state leaks, order-dependent conflict resolution, and broken user-facing recovery commands. Do not flag -dry-run cross-account timing races as Major/data-integrity issues, do not propose secondary SQLite fallback writes to recover from a failed local SQLite write when Known limits already document local DB write failures, and respect existing design boundaries (e.g., Amazon refund groups intentionally omit 1:1 order_transactions rows)."
-    - path: "internal/infrastructure/storage/**"
-      instructions: "Verify deduplication safety (processing_records, order_transactions, unmatched_orders), goose SQLite migration safety, and user > learned > llm cache source precedence."
-    - path: "internal/infrastructure/storage/migrations/**"
-      instructions: "Focus on idempotency, real historical schemas, and preventing data loss on upgraded databases. Do not flag Major issues or require defensive SQL for rare partial local-SQLite write failures (where one insert in a run fails while another succeeds); treat those as accepted risk for a single-user local CLI. Down migrations only need schema rollback, not historical data reconstruction."
-    - path: "**/*_test.go"
-      instructions: "Focus on test isolation, race safety, and missing edge cases; ignore minor naming or style nits."
-knowledge_base:
-  code_guidelines:
-    enabled: true
-    filePatterns:
-      - "**/AGENTS.md"
+  behavior:
+    profile: chill
+    path_filters:
+      - "!dist/**"
+      - "!coverage.*"
+      - "!go.sum"
+      - "!**/testdata/**"
+      - "!vendor/**"
+      - "!*.sarif"
+      - "!gosec-report.json"
+      - "!*.db"
+      - "!*.sqlite*"
+    code_guidelines:
+      enabled: true
+      filePatterns:
+        - "**/AGENTS.md"
+fun:
+  tone_instructions: "Act as a skeptical Staff Engineer: direct, terse, zero praise or filler. Skip style and linter nits CI already enforces. Every finding must state a concrete failure mode or maintenance cost and the minimal clean fix."
