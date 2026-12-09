@@ -32,6 +32,7 @@ type DoctorFlags struct {
 	Offline   bool
 	Timeout   time.Duration
 	JSON      bool
+	jsonHint  bool
 	Verbose   bool
 }
 
@@ -47,7 +48,7 @@ func ParseDoctorFlags(args []string, errOut io.Writer) (DoctorFlags, error) {
 	fs.StringVar(&flags.Exclude, "exclude", "", "Comma-separated checks to skip (e.g. walmart,amazon:old)")
 	fs.BoolVar(&flags.Offline, "offline", false, "Skip network calls; inspect config, SQLite, rules, and local credentials only")
 	fs.DurationVar(&flags.Timeout, "timeout", doctor.DefaultTimeout, "Per-check timeout")
-	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON report on stdout")
+	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON report on stdout")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Enable debug diagnostics on stderr")
 
 	fs.Usage = func() {
@@ -62,11 +63,13 @@ Flags:
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(args); err != nil {
-		return DoctorFlags{}, err
+	err := fs.Parse(args)
+	flags.jsonHint = resolveFlagJSON(fs, args, flags.JSON, err)
+	if err != nil {
+		return flags, err
 	}
 	if fs.NArg() > 0 {
-		return DoctorFlags{}, fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+		return flags, asUsageError(fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " ")))
 	}
 	return flags, nil
 }

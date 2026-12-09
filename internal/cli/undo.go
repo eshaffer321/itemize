@@ -149,7 +149,7 @@ func RunUndoCommand(ctx context.Context, deps UndoDeps, args []string, in io.Rea
 	}
 	parsed, err := parseUndoArgs(args)
 	if err != nil {
-		return err
+		return asUsageError(err)
 	}
 	if parsed.help {
 		printUndoUsage(out)

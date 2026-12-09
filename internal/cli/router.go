@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"flag"
@@ -197,6 +198,10 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		}
 		return 0
 	case "cache":
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
+			PrintUsage(stdout)
+			return ExitCodeOK
+		}
 		cfg := r.deps.LoadConfig()
 		_, cleanup := r.deps.NewLogger(cfg, false)
 		defer cleanup()
@@ -215,7 +220,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if isUsageError(err) {
 				code = ExitCodeUsage
 			}
-			if HasJSONFlag(rest) {
+			if jsonErrorEnabled(err, rest) {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "unmatched",
@@ -224,8 +229,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				})
 				return code
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return code
+			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
 	case "status":
@@ -234,7 +238,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if errors.Is(err, flag.ErrHelp) {
 				return ExitCodeOK
 			}
-			if HasJSONFlag(rest) {
+			if flags.jsonHint {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "status",
@@ -243,8 +247,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				})
 				return ExitCodeUsage
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return ExitCodeUsage
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
 		}
 		cfg := r.deps.LoadConfig()
 		_, cleanup := r.deps.NewLogger(cfg, false)
@@ -269,7 +272,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if errors.Is(err, flag.ErrHelp) {
 				return ExitCodeOK
 			}
-			if HasJSONFlag(rest) {
+			if flags.jsonHint {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "history",
@@ -278,8 +281,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				})
 				return ExitCodeUsage
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return ExitCodeUsage
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
 		}
 		cfg := r.deps.LoadConfig()
 		_, cleanup := r.deps.NewLogger(cfg, false)
@@ -299,15 +301,22 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		}
 		return ExitCodeOK
 	case "doctor":
-		flags, err := ParseDoctorFlags(rest, stderr)
-		if err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				return 0
-			}
-			return errorf(stderr, "%v", err)
+		var parseOutput bytes.Buffer
+		flags, err := ParseDoctorFlags(rest, &parseOutput)
+		if errors.Is(err, flag.ErrHelp) {
+			_, _ = io.Copy(stderr, &parseOutput)
+			return ExitCodeOK
 		}
-		if _, err := targets.ParseFilter(flags.Providers, flags.Exclude, true); err != nil {
-			return errorf(stderr, "%v", err)
+		if err == nil {
+			_, err = targets.ParseFilter(flags.Providers, flags.Exclude, true)
+		}
+		if err != nil {
+			if flags.jsonHint {
+				_ = writeJSON(stdout, CommandErrorJSONOutput{OK: false, Command: "doctor", Timestamp: time.Now().UTC().Format(time.RFC3339), Error: classifyCLIError(asUsageError(err), "", "", "", "flags")})
+				return ExitCodeUsage
+			}
+			_, _ = io.Copy(stderr, &parseOutput)
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
 		}
 		if !flags.Offline {
 			flush := r.deps.InitTelemetry()
@@ -349,12 +358,11 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if errors.Is(err, flag.ErrHelp) {
 				return ExitCodeOK
 			}
-			if HasJSONFlag(rest) {
+			if learnFlags.jsonHint {
 				_ = writeJSON(stdout, buildLearnErrorJSONOutput(LearnFlags{JSON: true}, err, time.Now()))
 				return ExitCodeUsage
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return ExitCodeUsage
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
 		}
 		emitTelemetry := learnFlags.DryRun || learnFlags.Yes || (!learnFlags.JSON && r.deps.IsTerminal(stdin))
 		if emitTelemetry {
@@ -381,8 +389,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				FprintSyncError(stderr, "", "", "", "", err)
 				return ExitCodeAuth
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return code
+			return errorCodef(code, stderr, "%v", err)
 		}
 		if emitTelemetry {
 			r.deps.CaptureCommand("learn", telemetry.CommandMeta{
@@ -400,7 +407,11 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				FprintSyncError(stderr, "", "", "", "", err)
 				return ExitCodeAuth
 			}
-			return errorf(stderr, "%v", err)
+			code := ExitCodeError
+			if isUsageError(err) {
+				code = ExitCodeUsage
+			}
+			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
 	case "owners":
@@ -413,12 +424,16 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				FprintSyncError(stderr, "", "", "", "", err)
 				return ExitCodeAuth
 			}
-			return errorf(stderr, "%v", err)
+			code := ExitCodeError
+			if isUsageError(err) {
+				code = ExitCodeUsage
+			}
+			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
 	case "auth":
 		cfg := r.deps.LoadConfig()
-		rootLogger, cleanup := r.deps.NewLogger(cfg, HasVerboseFlag(rest))
+		rootLogger, cleanup := r.deps.NewLogger(cfg, false)
 		defer cleanup()
 
 		if err := r.deps.RunAuth(ctx, cfg, rootLogger, rest, stdout, stderr); err != nil {
@@ -429,7 +444,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if isUsageError(err) {
 				code = ExitCodeUsage
 			}
-			if HasJSONFlag(rest) {
+			if jsonErrorEnabled(err, rest) {
 				_ = writeJSON(stdout, CommandErrorJSONOutput{
 					OK:        false,
 					Command:   "auth",
@@ -438,8 +453,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 				})
 				return code
 			}
-			_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-			return code
+			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
 	case "costco", "walmart", "amazon", "target", "homedepot":
@@ -457,12 +471,11 @@ func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reade
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitCodeOK
 		}
-		if HasJSONFlag(rest) {
+		if flags.jsonHint {
 			_ = writeJSON(stdout, buildMultiSyncErrorJSONOutput(MultiSyncFlags{JSON: true}, "", err, time.Now()))
 			return ExitCodeUsage
 		}
-		_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-		return ExitCodeUsage
+		return errorCodef(ExitCodeUsage, stderr, "%v", err)
 	}
 	if err := ValidateReviewFlags(SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun, JSON: flags.JSON}, r.deps.IsTerminal(stdin)); err != nil {
 		code := ExitCodeError
@@ -473,16 +486,14 @@ func (r *Router) runMultiSync(ctx context.Context, rest []string, stdin io.Reade
 			_ = writeJSON(stdout, buildMultiSyncErrorJSONOutput(flags, "", err, time.Now()))
 			return code
 		}
-		_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-		return code
+		return errorCodef(code, stderr, "%v", err)
 	}
 	if _, err := targets.ParseFilter(flags.Providers, flags.Exclude, false); err != nil {
 		if flags.JSON {
 			_ = writeJSON(stdout, buildMultiSyncErrorJSONOutput(flags, "", err, time.Now()))
 			return ExitCodeUsage
 		}
-		_, _ = fmt.Fprintf(stderr, "Error: %v\n", err)
-		return ExitCodeUsage
+		return errorCodef(ExitCodeUsage, stderr, "%v", err)
 	}
 
 	flush := r.deps.InitTelemetry()
@@ -572,7 +583,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitCodeOK
 		}
-		if HasJSONFlag(flagArgs) {
+		if flags.jsonHint {
 			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(providerName, "", "", SyncFlags{JSON: true}, "", err, time.Now()))
 		}
 		return ExitCodeUsage
@@ -591,8 +602,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(providerName, account, owner, flags, cookieFile, errors.New(msg), time.Now()))
 			return code
 		}
-		_, _ = fmt.Fprintf(stderr, "Error: %s\n", msg)
-		return code
+		return errorCodef(code, stderr, "%s", msg)
 	}
 
 	if err := ValidateReviewFlags(flags, r.deps.IsTerminal(stdin)); err != nil {
@@ -603,17 +613,20 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		return failProvider(code, "", "", "", err)
 	}
 
+	if flags.CookieFileSet && providerName != "amazon" && providerName != "homedepot" {
+		return failProviderMsg(ExitCodeUsage, "", "", "", "-cookie-file is only supported for the amazon and homedepot providers")
+	}
 	cfg := r.deps.LoadConfig()
 	if flags.CookieFile != "" && providerName == "homedepot" {
 		cfg.Providers.HomeDepot.CookieFile = flags.CookieFile
-	} else if flags.CookieFile != "" {
+	} else if flags.CookieFile != "" && providerName == "amazon" {
 		cfg.Providers.Amazon.CookieFile = flags.CookieFile
 	}
 	rootLogger, cleanup := r.deps.NewLogger(cfg, flags.Verbose)
 	defer cleanup()
 
 	if providerName != "amazon" && len(flags.ExtraArgs) > 0 {
-		return failProviderMsg(ExitCodeUsage, "", "", cfg.Providers.Amazon.CookieFile, "Unexpected positional arguments are only supported for the amazon provider")
+		return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Unexpected positional arguments are only supported for the amazon provider")
 	}
 
 	amazonAccount := ""
@@ -624,10 +637,10 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			amazonAccount, err = ResolveAmazonAccount(cfg, flags.Account, flags.ExtraArgs)
 		}
 		if err != nil {
-			return failProviderMsg(ExitCodeUsage, "", "", cfg.Providers.Amazon.CookieFile, "Invalid Amazon account arguments: %v", err)
+			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Invalid Amazon account arguments: %v", err)
 		}
 		if !targets.IsValidAccountName(amazonAccount) {
-			return failProviderMsg(ExitCodeUsage, "", "", cfg.Providers.Amazon.CookieFile, "Invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", amazonAccount)
+			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", amazonAccount)
 		}
 	}
 
@@ -635,11 +648,11 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if providerName == "target" {
 		targetAccount = ResolveTargetAccount(cfg, flags.Account)
 		if !targets.IsValidAccountName(targetAccount) {
-			return failProviderMsg(ExitCodeUsage, "", "", cfg.Providers.Amazon.CookieFile, "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
+			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
 		}
 	}
 	if providerName != "amazon" && providerName != "target" && flags.Account != "" {
-		return failProviderMsg(ExitCodeUsage, "", "", cfg.Providers.Amazon.CookieFile, "-account is only supported for the amazon and target providers")
+		return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "-account is only supported for the amazon and target providers")
 	}
 
 	switch targetSubcommand {
@@ -663,17 +676,17 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if flags.ListAccounts {
 		if providerName != "amazon" {
 			if flags.JSON {
-				return failProviderMsg(ExitCodeUsage, "", "", cfg.Providers.Amazon.CookieFile, "-list-accounts is only supported for the amazon provider")
+				return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon provider")
 			}
 			_, _ = fmt.Fprintln(stdout, "-list-accounts is only supported for the amazon provider")
 			return ExitCodeUsage
 		}
 		if len(flags.ExtraArgs) > 0 {
-			return failProviderMsg(ExitCodeUsage, "", "", cfg.Providers.Amazon.CookieFile, "-list-accounts does not accept account arguments; use -account when syncing")
+			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "-list-accounts does not accept account arguments; use -account when syncing")
 		}
 		accounts, err := r.deps.ListAmazonAccounts(cfg)
 		if err != nil {
-			return failProviderMsg(ExitCodeError, "", "", cfg.Providers.Amazon.CookieFile, "Failed to list Amazon accounts: %v", err)
+			return failProviderMsg(ExitCodeError, "", "", providerCookieFile(cfg, providerName), "Failed to list Amazon accounts: %v", err)
 		}
 		if flags.JSON {
 			items := make([]AmazonAccountJSON, 0, len(accounts))
@@ -689,7 +702,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 				Action:   "list_accounts",
 				Accounts: items,
 			}); err != nil {
-				return failProvider(ExitCodeError, "", "", cfg.Providers.Amazon.CookieFile, err)
+				return failProvider(ExitCodeError, "", "", providerCookieFile(cfg, providerName), err)
 			}
 			return ExitCodeOK
 		}
@@ -738,7 +751,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if flags.ImportBrowserProfile != "" {
 		if providerName != "amazon" {
 			if flags.JSON {
-				return failProvider(ExitCodeUsage, "", "", cfg.Providers.Amazon.CookieFile, errors.New("-import-browser-profile is only supported for the amazon provider"))
+				return failProvider(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), errors.New("-import-browser-profile is only supported for the amazon provider"))
 			}
 			_, _ = fmt.Fprintln(stdout, "-import-browser-profile is only supported for the amazon provider")
 			return ExitCodeUsage
@@ -828,9 +841,13 @@ func unwrapStagedError(err error) error {
 	return err
 }
 
-func errorf(stderr io.Writer, format string, args ...any) int {
+func errorCodef(code int, stderr io.Writer, format string, args ...any) int {
 	_, _ = fmt.Fprintf(stderr, "Error: "+format+"\n", args...)
-	return 1
+	return code
+}
+
+func errorf(stderr io.Writer, format string, args ...any) int {
+	return errorCodef(ExitCodeError, stderr, format, args...)
 }
 
 func buildSyncTelemetryMeta(cfg *config.Config, invocation, provider, account string, flags SyncFlags) telemetry.SyncMeta {
@@ -946,13 +963,13 @@ func resolveCacheReviewThreshold(cfg *config.Config) float64 {
 }
 
 func defaultRunUnmatched(cfg *config.Config, args []string, out io.Writer) error {
-	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
-	if err != nil {
-		return fmt.Errorf("failed to initialize storage: %w", err)
-	}
-	defer func() { _ = store.Close() }()
-
-	return RunUnmatchedCommand(store, args, out)
+	return runUnmatchedWithOpener(func() (storage.UnmatchedOrderRepository, func(), error) {
+		store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("failed to initialize storage: %w", err)
+		}
+		return store, func() { _ = store.Close() }, nil
+	}, args, out, time.Now())
 }
 
 func defaultRunStatus(cfg *config.Config, flags StatusFlags, out io.Writer) error {

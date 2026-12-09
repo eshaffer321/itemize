@@ -33,6 +33,7 @@ type StatusFlags struct {
 	Days     int
 	JSON     bool
 	OrderID  string
+	jsonHint bool
 }
 
 // HistoryFlags holds parsed CLI flags for `itemize history`.
@@ -44,6 +45,7 @@ type HistoryFlags struct {
 	Search   string
 	JSON     bool
 	OrderID  string
+	jsonHint bool
 }
 
 // StatusReport is the structured payload for `itemize status -json`.
@@ -135,7 +137,7 @@ func ParseStatusFlags(args []string, errOut io.Writer) (StatusFlags, error) {
 	fs.SetOutput(errOut)
 	fs.StringVar(&flags.Provider, "provider", "", "Filter by provider (e.g. walmart, costco, amazon, target, homedepot)")
 	fs.IntVar(&flags.Days, "days", defaultStatusDays, "Lookback window in days for orders (0 = all time)")
-	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
+	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON output on stdout")
 
 	fs.Usage = func() {
 		_, _ = fmt.Fprint(errOut, `Usage:
@@ -151,17 +153,19 @@ Flags:
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(reorderLeadingPositional(args)); err != nil {
-		return StatusFlags{}, err
+	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	flags.jsonHint = resolveFlagJSON(fs, flagArgs, flags.JSON, err)
+	if err != nil {
+		return flags, err
 	}
 	if flags.Days < 0 {
-		return StatusFlags{}, fmt.Errorf("status: -days must be >= 0")
+		return flags, fmt.Errorf("status: -days must be >= 0")
 	}
-	if fs.NArg() > 1 {
-		return StatusFlags{}, fmt.Errorf("status: expected at most 1 order ID, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
+	if len(pos) > 1 {
+		return flags, fmt.Errorf("status: expected at most 1 order ID, got %d (%s)", len(pos), strings.Join(pos, " "))
 	}
-	if fs.NArg() == 1 {
-		flags.OrderID = strings.TrimSpace(fs.Arg(0))
+	if len(pos) == 1 {
+		flags.OrderID = strings.TrimSpace(pos[0])
 	}
 	flags.Provider = strings.TrimSpace(flags.Provider)
 	return flags, nil
@@ -180,7 +184,7 @@ func ParseHistoryFlags(args []string, errOut io.Writer) (HistoryFlags, error) {
 	fs.IntVar(&flags.Days, "days", 0, "Lookback window in days (0 = all time)")
 	fs.IntVar(&flags.Limit, "limit", defaultHistoryLimit, "Maximum number of orders to display (1-500)")
 	fs.StringVar(&flags.Search, "search", "", "Filter by order ID substring")
-	fs.BoolVar(&flags.JSON, "json", false, "Emit structured JSON output on stdout")
+	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON output on stdout")
 
 	fs.Usage = func() {
 		_, _ = fmt.Fprint(errOut, `Usage:
@@ -195,37 +199,27 @@ Flags:
 		fs.PrintDefaults()
 	}
 
-	if err := fs.Parse(reorderLeadingPositional(args)); err != nil {
-		return HistoryFlags{}, err
+	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	flags.jsonHint = resolveFlagJSON(fs, flagArgs, flags.JSON, err)
+	if err != nil {
+		return flags, err
 	}
 	if flags.Days < 0 {
-		return HistoryFlags{}, fmt.Errorf("history: -days must be >= 0")
+		return flags, fmt.Errorf("history: -days must be >= 0")
 	}
 	if flags.Limit <= 0 || flags.Limit > maxHistoryLimit {
-		return HistoryFlags{}, fmt.Errorf("history: -limit must be between 1 and %d", maxHistoryLimit)
+		return flags, fmt.Errorf("history: -limit must be between 1 and %d", maxHistoryLimit)
 	}
-	if fs.NArg() > 1 {
-		return HistoryFlags{}, fmt.Errorf("history: expected at most 1 order ID, got %d (%s)", fs.NArg(), strings.Join(fs.Args(), " "))
+	if len(pos) > 1 {
+		return flags, fmt.Errorf("history: expected at most 1 order ID, got %d (%s)", len(pos), strings.Join(pos, " "))
 	}
-	if fs.NArg() == 1 {
-		flags.OrderID = strings.TrimSpace(fs.Arg(0))
+	if len(pos) == 1 {
+		flags.OrderID = strings.TrimSpace(pos[0])
 	}
 	flags.Provider = strings.TrimSpace(flags.Provider)
 	flags.Status = strings.TrimSpace(flags.Status)
 	flags.Search = strings.TrimSpace(flags.Search)
 	return flags, nil
-}
-
-// reorderLeadingPositional lets users pass `<order-id>` either before or after
-// flags (e.g. `itemize status ORD-123 -json` and `itemize status -json ORD-123`).
-func reorderLeadingPositional(args []string) []string {
-	if len(args) > 1 && !strings.HasPrefix(args[0], "-") {
-		reordered := make([]string, 0, len(args))
-		reordered = append(reordered, args[1:]...)
-		reordered = append(reordered, args[0])
-		return reordered
-	}
-	return args
 }
 
 // RunStatusCommand executes `itemize status` against repo and writes output to out.
