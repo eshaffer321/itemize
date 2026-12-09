@@ -44,6 +44,10 @@ Two gaps also kept a retry from repairing such a merge:
 - `TestAmazonHandler_ResumeReviewPreviewsMergedTotal`
 - `TestAmazonHandler_SplitFailureAfterMerge_RecordsMergedTransaction`
 - `TestAmazonHandler_UnrecordedMerge_ChargeDatesFollowTheNote`
+- `TestAmazonHandler_UnrecordedMerge_CentApartReorderedChargesAreFound`
+- `TestAmazonHandler_UnrecordedMerge_AmbiguousChargeIsLookedForNearEachDate`
+- `TestAmazonHandler_UnrecordedMerge_RepeatedAmountLeftoversAreEachFound`
+- `TestChargeDateCandidates` (`handlers/merge_test.go`)
 - `TestAmazonHandler_OtherOrdersMergeIsNotResumed` (a guard, which passed before the fix too)
   (all in `internal/application/sync/handlers/partial_merge_test.go`)
 - `TestMergeNoteCharges`, `TestRecordedMerge_RequiresMergedTotal`, `TestUnfinishedMergeError` (`internal/application/sync/handlers/merge_test.go`)
@@ -59,7 +63,7 @@ Two gaps also kept a retry from repairing such a merge:
 - Before any order is matched, `holdUnfinishedMerges` holds every recorded merge's transactions for its order (`TransactionClaims.held`, read through `UnfinishedMergeOrderIDs`), whether that order was fetched or not. Other orders can't match a leftover in the meantime, and a review skip of the merged order doesn't release them. A charge another order already owns is left to that order. Later failures, pending records and dry runs keep the stored merge, and are not saved when the stored record cannot be read; only a real success replaces it.
 - On the next sync, before calling the handler (and under `-force` too), the orchestrator looks up each recorded transaction: in the run's list, or by ID in Monarch. Only a not-found answer counts as deleted; any other error stops the order with the record intact. Walmart (`finishRecordedMerge`) and Amazon then delete exactly the recorded charges Monarch still has and split the merged transaction. A recorded charge that another order now claims stops the order. The resume only runs while the merged transaction carries the recorded total; otherwise the merge never reached Monarch, and the charges are matched and merged afresh. Charges are deleted only while it also carries the merge note, which the same update writes. Walmart's fallback to the order total, used when its ledger can't be read, finishes a recorded merge first.
 - With nothing recorded (a merge from before this fix, or a reset database), `checkUnrecordedMerge` looks for transactions matching the merge note's other charges by amount and date. If any match, it holds them for the run and stops with an error naming them for the user to check; it deletes nothing. If none match, the merged transaction is split. This replaces Walmart's resume from 2026-07-22 (#76), which deleted such matches, and in the process stops it from treating a match for the first charge as a leftover.
-- Amazon finds an unrecorded merged transaction by a merge note whose charges match the order's reported charges to the cent, in any order, since the note lists Monarch's amounts. Each charge's date is paired with it in the note's order before searching. The merged transaction is allocated by the merged total.
+- Amazon finds an unrecorded merged transaction by a merge note whose charges match the order's reported charges to the cent, in any order, since the note lists Monarch's amounts. Each of the note's charges is looked for near every provider charge date it can pair with to the cent, exact-cent pairs first. The note lists Monarch's amounts, which can be a cent off and in another order, so a pairing can be ambiguous. Every transaction those searches find is a possible leftover. The merged transaction is allocated by the merged total.
 - The merge note format moved to `handlers.MergeNote`, which the consolidator now uses, next to its parser `mergeNoteCharges`.
 
 **Remaining Limit:**
@@ -67,7 +71,7 @@ Two gaps also kept a retry from repairing such a merge:
 - An unrecorded Amazon merge made by Monarch-side discovery (reported charges that don't add up to the order total) isn't found, because there is no reliable total to look for. A partial merge of that kind made since this fix is recorded and finished by ID.
 
 **Verification:**
-- The new tests failed before the fix and pass after it. Mutating each new guard (claimed recorded charge, lookup of a missing charge, dry-run and pending records keeping the merge, cent tolerance, already-split hold, the orchestrator handing the record over, Amazon recording a split failure, the merged-total check, the hold for other orders and its owner exception, the success-overwrite exception, note-order dates, the ledger fallback, the merge-note check) fails a test.
+- The new tests failed before the fix and pass after it. Mutating each new guard (claimed recorded charge, lookup of a missing charge, dry-run and pending records keeping the merge, cent tolerance, already-split hold, the orchestrator handing the record over, Amazon recording a split failure, the merged-total check, the hold for other orders and its owner exception, the success-overwrite exception, note-order dates and their ambiguous pairings, the ledger fallback, the merge-note check) fails a test.
 - `go test ./... -race`, `go vet ./...` and `make lint` pass.
 
 ---

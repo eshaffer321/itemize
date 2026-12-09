@@ -672,16 +672,15 @@ func (h *AmazonHandler) findMergedTransaction(
 		if !ok || !sameCharges(charges, bankCharges) {
 			continue
 		}
-		var firstChargeDate []time.Time
-		if dates := datesInNoteOrder(charges, bankCharges, chargeDates); dates != nil {
-			firstChargeDate = dates[:1]
-		}
-		match, err := h.matcher.FindMultipleMatchesWithDates(order, []*monarch.Transaction{t}, usedTxnIDs, []float64{sumCharges(charges)}, firstChargeDate)
-		if err != nil || !match.AllFound {
-			continue
-		}
-		if best == nil || match.Matches[0].DateDiff < best.DateDiff {
-			best = match.Matches[0]
+		// Dated from the note's first charge, near any date that charge can have.
+		for _, date := range searchDates(chargeDateCandidates(charges, bankCharges, chargeDates), 0) {
+			match, err := h.matcher.FindMultipleMatchesWithDates(order, []*monarch.Transaction{t}, usedTxnIDs, []float64{sumCharges(charges)}, []time.Time{date})
+			if err != nil || !match.AllFound {
+				continue
+			}
+			if best == nil || match.Matches[0].DateDiff < best.DateDiff {
+				best = match.Matches[0]
+			}
 		}
 	}
 	if best == nil {

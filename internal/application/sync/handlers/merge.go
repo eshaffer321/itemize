@@ -225,8 +225,8 @@ func holdMergeIfSplit(logger *slog.Logger, orderID string, used map[string]bool,
 // and date. If any match the note's other charges, it holds them all for this
 // run and returns an error naming them for the user to check; if one of them
 // already has splits, it skips the order as already split. It returns nil,
-// nil when merged is no merge or none match. charges and chargeDates, the
-// provider's charges and their dates when it knows them, widen the date
+// nil when merged is no merge or none match. providerCharges and chargeDates,
+// the provider's charges and their dates when it knows them, widen the date
 // window for each leftover as in matcher.FindMultipleMatchesWithDates.
 func checkUnrecordedMerge(
 	logger *slog.Logger,
@@ -245,23 +245,25 @@ func checkUnrecordedMerge(
 	if !ok || len(charges) < 2 || !sameAmount(merged.Amount, sumCharges(charges)) {
 		return nil, nil
 	}
-	var leftoverDates []time.Time
-	if dates := datesInNoteOrder(charges, providerCharges, chargeDates); dates != nil {
-		leftoverDates = dates[1:]
-	}
+	// Each leftover is looked for near every date its charge can have, and
+	// every match is a possible leftover.
+	candidates := chargeDateCandidates(charges, providerCharges, chargeDates)
 	exclude := make(map[string]bool, len(used)+1)
 	maps.Copy(exclude, used)
 	exclude[merged.ID] = true
-	matches, err := m.FindMultipleMatchesWithDates(order, txns, exclude, charges[1:], leftoverDates)
-	if err != nil {
-		return nil, fmt.Errorf("look for charges left by the merge into transaction %s: %w", merged.ID, err)
-	}
 	set := []*monarch.Transaction{merged}
 	var possible []string
-	for _, match := range matches.Matches {
-		if match != nil {
-			set = append(set, match.Transaction)
-			possible = append(possible, match.Transaction.ID)
+	for i, charge := range charges[1:] {
+		for _, date := range searchDates(candidates, i+1) {
+			matches, err := m.FindMultipleMatchesWithDates(order, txns, exclude, []float64{charge}, []time.Time{date})
+			if err != nil {
+				return nil, fmt.Errorf("look for charges left by the merge into transaction %s: %w", merged.ID, err)
+			}
+			if match := matches.Matches[0]; match != nil {
+				exclude[match.Transaction.ID] = true
+				set = append(set, match.Transaction)
+				possible = append(possible, match.Transaction.ID)
+			}
 		}
 	}
 	if len(possible) == 0 {
@@ -280,29 +282,61 @@ func checkUnrecordedMerge(
 		merged.ID, len(charges), strings.Join(possible, ", "))
 }
 
-// datesInNoteOrder returns the dates of providerCharges in the order of
-// noteCharges, which list the same charges to the cent in merge order. A
-// repeated amount takes the dates in turn. It returns nil when the dates are
-// unknown or the charges don't pair up.
-func datesInNoteOrder(noteCharges, providerCharges []float64, dates []time.Time) []time.Time {
-	if len(dates) != len(providerCharges) || len(noteCharges) != len(providerCharges) {
+// chargeDateCandidates returns, for each of noteCharges, the dates of the
+// providerCharges it can be: those it pairs with in some one-to-one pairing of
+// the two lists to the cent. The note lists Monarch's amounts in merge order,
+// which can differ from the provider's by a cent and in order, so a charge can
+// have several. An exact-cent pair's date comes first. It returns nil when the
+// dates are unknown or the charges don't pair up.
+func chargeDateCandidates(noteCharges, providerCharges []float64, dates []time.Time) [][]time.Time {
+	if len(dates) != len(providerCharges) || !sameCharges(noteCharges, providerCharges) {
 		return nil
 	}
-	taken := make([]bool, len(providerCharges))
-	ordered := make([]time.Time, len(noteCharges))
+	candidates := make([][]time.Time, len(noteCharges))
 	for i, charge := range noteCharges {
-		found := false
+		var exact, near []time.Time
 		for j, provided := range providerCharges {
-			if !taken[j] && sameAmount(charge, provided) {
-				taken[j], ordered[i], found = true, dates[j], true
-				break
+			if !sameAmount(charge, provided) || !sameCharges(without(noteCharges, i), without(providerCharges, j)) {
+				continue
+			}
+			if cents(charge) == cents(provided) {
+				exact = appendNewTime(exact, dates[j])
+			} else {
+				near = appendNewTime(near, dates[j])
 			}
 		}
-		if !found {
-			return nil
+		for _, date := range near {
+			exact = appendNewTime(exact, date)
+		}
+		candidates[i] = exact
+	}
+	return candidates
+}
+
+// searchDates returns the dates to look for the note's charge i near: its
+// candidates, or none (the order date only) when they are unknown.
+func searchDates(candidates [][]time.Time, i int) []time.Time {
+	if candidates == nil {
+		return []time.Time{{}}
+	}
+	return candidates[i]
+}
+
+func without(values []float64, i int) []float64 {
+	return append(slices.Clone(values[:i]), values[i+1:]...)
+}
+
+func cents(amount float64) int64 {
+	return int64(math.Round(math.Abs(amount) * 100))
+}
+
+func appendNewTime(dates []time.Time, date time.Time) []time.Time {
+	for _, d := range dates {
+		if d.Equal(date) {
+			return dates
 		}
 	}
-	return ordered
+	return append(dates, date)
 }
 
 // sameAmount reports whether a and b are the same amount to the cent,

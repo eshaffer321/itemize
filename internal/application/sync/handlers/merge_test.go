@@ -105,3 +105,29 @@ func TestAmazonHandler_MergeOutsideDateWindowIsNotResumed(t *testing.T) {
 	assert.Empty(t, e.mon.updateSplits)
 	assert.Empty(t, used)
 }
+
+func TestChargeDateCandidates(t *testing.T) {
+	d0, d1, d2 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 11, 0, 0, 0, 0, time.UTC), time.Date(2026, 1, 21, 0, 0, 0, 0, time.UTC)
+	tests := []struct {
+		name     string
+		note     []float64
+		provider []float64
+		dates    []time.Time
+		want     [][]time.Time
+	}{
+		{"reordered, exact", []float64{50, 30, 20}, []float64{20, 50, 30}, []time.Time{d2, d0, d1}, [][]time.Time{{d0}, {d1}, {d2}}},
+		{"a cent apart: exact date first, then the other it can pair with", []float64{50, 49.99, 20}, []float64{49.99, 50, 20}, []time.Time{d2, d0, d1}, [][]time.Time{{d0, d2}, {d2, d0}, {d1}}},
+		{"only a cent off", []float64{50.01, 30}, []float64{30, 50}, []time.Time{d1, d0}, [][]time.Time{{d0}, {d1}}},
+		{"pairs only one way", []float64{50, 49.99}, []float64{50.01, 50}, []time.Time{d0, d1}, [][]time.Time{{d0}, {d1}}},
+		{"repeated amount takes both dates", []float64{50, 50}, []float64{50, 50}, []time.Time{d0, d1}, [][]time.Time{{d0, d1}, {d0, d1}}},
+		{"same date listed once", []float64{50, 50}, []float64{50, 50}, []time.Time{d0, d0}, [][]time.Time{{d0}, {d0}}},
+		{"don't pair up", []float64{50, 30}, []float64{50, 25}, []time.Time{d0, d1}, nil},
+		{"dates unknown", []float64{50, 30}, []float64{50, 30}, nil, nil},
+		{"fewer charges", []float64{50, 30}, []float64{80}, []time.Time{d0}, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, chargeDateCandidates(tt.note, tt.provider, tt.dates))
+		})
+	}
+}
