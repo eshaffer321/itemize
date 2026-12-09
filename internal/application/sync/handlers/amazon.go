@@ -272,17 +272,13 @@ func (h *AmazonHandler) ProcessOrder(
 
 	switch {
 	case resumed != nil:
-		if skip := holdMergeIfSplit(h.logger, order.GetID(), usedTxnIDs, resumed); skip != nil {
+		if skip := beginRecordedMerge(h.logger, order.GetID(), usedTxnIDs, resumed); skip != nil {
 			return skip, nil
 		}
 		matchedTxns = resumed
 		if len(resumed) == 1 {
 			merged = resumed[0]
 		}
-		h.logInfo("Finishing unfinished multi-delivery merge",
-			"order_id", order.GetID(),
-			"merged_transaction_id", resumed[0].ID,
-			"undeleted_count", len(resumed)-1)
 
 	case reportedTxns != nil:
 		matchedTxns = reportedTxns

@@ -187,6 +187,7 @@ func TestUnmatchedLifecycle_DismissedAndGiftCardSkip(t *testing.T) {
 		gcOrder,
 		&handlers.ProcessResult{Skipped: true, SkipReason: "paid entirely with gift cards/points"},
 		nil,
+		nil,
 		reviewTestMonarchCats,
 		Options{},
 	)
@@ -307,6 +308,7 @@ func TestUnmatchedSync_NoWarnLogsForExpectedUnmatchedOrders(t *testing.T) {
 	_, _, errRep, skipErr := orch.handleResult(
 		order,
 		&handlers.ProcessResult{Skipped: true, SkipReason: "billed $80.00 exceeds expected $55.00 by $25.00"},
+		nil,
 		nil,
 		reviewTestMonarchCats,
 		Options{Account: "default"},

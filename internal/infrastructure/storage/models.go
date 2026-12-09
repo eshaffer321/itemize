@@ -44,6 +44,11 @@ type ProcessingRecord struct {
 
 	// MatchDiagnosticsJSON captures why matching did or did not happen.
 	MatchDiagnosticsJSON string `json:"match_diagnostics_json,omitempty"`
+
+	// ReplacesProcessedAt is not stored. On a failed record that keeps an
+	// unfinished merge, it is the ProcessedAt of the success record its writer
+	// loaded: SaveRecord lets it replace that success, and no other.
+	ReplacesProcessedAt time.Time `json:"-"`
 }
 
 // ProcessingAttempt is an append-only snapshot of each attempt to process an order.
@@ -151,6 +156,27 @@ func (r *ProcessingRecord) GetMultiDeliveryInfo() (*MultiDeliveryInfo, error) {
 		return nil, err
 	}
 	return &info, nil
+}
+
+// KeepsUnfinishedMerge reports whether the record keeps an unfinished merge of
+// the order's charges (MultiDeliveryInfo.UnfinishedMerge).
+func (r *ProcessingRecord) KeepsUnfinishedMerge() bool {
+	info, err := r.GetMultiDeliveryInfo()
+	return err == nil && info != nil && info.UnfinishedMerge
+}
+
+// replacesSuccess reports whether record may replace a real success record
+// that was processed at storedProcessedAt. A record that doesn't finish the
+// order never does, except a failure that keeps an unfinished merge (a -force
+// run): the next sync finishes the merge from it. Even that one replaces only
+// the success its writer loaded, so a run that loaded the order earlier
+// doesn't overwrite a success another run saved since.
+func replacesSuccess(record *ProcessingRecord, storedProcessedAt time.Time) bool {
+	if !record.DryRun && (record.Status == "success" || record.Status == "provisional") {
+		return true
+	}
+	return !record.DryRun && record.Status == "failed" && record.KeepsUnfinishedMerge() &&
+		!record.ReplacesProcessedAt.IsZero() && record.ReplacesProcessedAt.Equal(storedProcessedAt)
 }
 
 // Stats contains enhanced statistics

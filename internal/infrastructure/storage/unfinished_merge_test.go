@@ -22,8 +22,9 @@ func unfinishedMergeRecord(t *testing.T, orderID, status string, dryRun bool) *P
 }
 
 // A -force run that merges a synced order's charges and fails partway must
-// record the unfinished merge, so it replaces the order's success. Ordinary
-// failures and dry runs still don't.
+// record the unfinished merge, so it replaces the order's success: the one it
+// loaded, not a newer one another run saved meanwhile. Ordinary failures and
+// dry runs still don't.
 func TestSaveRecord_UnfinishedMergeFailureReplacesSuccess(t *testing.T) {
 	stores := map[string]Repository{"sqlite": nil, "mock": NewMockRepository()}
 	for name, store := range stores {
@@ -47,7 +48,29 @@ func TestSaveRecord_UnfinishedMergeFailureReplacesSuccess(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "success", record.Status, "an ordinary failure doesn't replace a success")
 
-			require.NoError(t, store.SaveRecord(unfinishedMergeRecord(t, "A", "failed", false)))
+			loaded := record.ProcessedAt
+			unaware := unfinishedMergeRecord(t, "A", "failed", false)
+			require.NoError(t, store.SaveRecord(unaware))
+			record, err = store.GetRecord("A")
+			require.NoError(t, err)
+			assert.Equal(t, "success", record.Status, "a writer that loaded no success doesn't replace one")
+
+			stale := unfinishedMergeRecord(t, "A", "failed", false)
+			stale.ReplacesProcessedAt = loaded.Add(-time.Hour)
+			require.NoError(t, store.SaveRecord(stale))
+			record, err = store.GetRecord("A")
+			require.NoError(t, err)
+			assert.Equal(t, "success", record.Status, "nor one that loaded an earlier success")
+
+			plain := &ProcessingRecord{OrderID: "A", Provider: "Amazon", OrderDate: time.Now(), ProcessedAt: time.Now(), Status: "failed", ReplacesProcessedAt: loaded}
+			require.NoError(t, store.SaveRecord(plain))
+			record, err = store.GetRecord("A")
+			require.NoError(t, err)
+			assert.Equal(t, "success", record.Status, "a failure that keeps no merge never replaces a success")
+
+			replacing := unfinishedMergeRecord(t, "A", "failed", false)
+			replacing.ReplacesProcessedAt = loaded
+			require.NoError(t, store.SaveRecord(replacing))
 			record, err = store.GetRecord("A")
 			require.NoError(t, err)
 			assert.Equal(t, "failed", record.Status)

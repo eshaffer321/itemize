@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"math"
 	"strings"
 	"testing"
@@ -120,7 +122,7 @@ func assertStoppedAfterPartialMerge(t *testing.T, e *mergeEnv, res *ProcessResul
 // nextSync is the context the orchestrator gives the handler on the sync after
 // one that recorded merge: present are the merge's transactions Monarch still has.
 func nextSync(merge UnfinishedMerge, present ...*monarch.Transaction) context.Context {
-	return WithUnfinishedMerge(context.Background(), merge, present)
+	return WithUnfinishedMerge(context.Background(), merge, byID(present...))
 }
 
 var mergeItems = []providers.OrderItem{
@@ -840,4 +842,55 @@ func TestAmazonHandler_UnrecordedMerge_EveryPossibleLeftoverIsNamed(t *testing.T
 	assert.Contains(t, err.Error(), "and t30a, t30b match")
 	assert.True(t, used["t30b"], "held from later orders this run")
 	assert.Empty(t, e.mon.updateSplits)
+}
+
+// Review (#217): a possible leftover that is still pending means nothing is
+// written yet, but the posted ones found with it stay reserved, so a later
+// order can't match them this run.
+func TestAmazonHandler_UnrecordedMerge_PendingCandidateStillReservesTheSet(t *testing.T) {
+	day0 := time.Now().AddDate(0, 0, -10)
+	order := &mockAmazonOrder{
+		id: "112-PENDING-CANDIDATE", date: day0, total: 100, subtotal: 100,
+		bankCharges: []float64{50, 30, 20},
+		chargeDates: []time.Time{day0, day0.AddDate(0, 0, 1), day0.AddDate(0, 0, 2)},
+		items: []providers.OrderItem{
+			&mockItem{name: "Milk", price: 40},
+			&mockItem{name: "Charger", price: 60},
+		},
+	}
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote([]float64{50, 30, 20}), Date: toMonarchDate(day0)}
+	posted30 := &monarch.Transaction{ID: "t30", Amount: -30, Date: toMonarchDate(day0.AddDate(0, 0, 1))}
+	posted20 := &monarch.Transaction{ID: "t20", Amount: -20, Date: toMonarchDate(day0.AddDate(0, 0, 2))}
+	pending30 := &monarch.Transaction{ID: "p30", Amount: -30, Pending: true, Date: toMonarchDate(day0.AddDate(0, 0, 3))}
+	used := map[string]bool{}
+	e := newMergeEnv()
+	var logs bytes.Buffer
+	handler := NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), e.merger, splitter.NewSplitter(e.cat), e.mon,
+		slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+
+	res, err := handler.ProcessOrder(context.Background(), order, []*monarch.Transaction{merged, posted30, posted20, pending30}, used, rvCategories, nil, false)
+
+	require.NoError(t, err)
+	require.NotNil(t, res)
+	assert.Equal(t, SkipReasonAwaitingPosting, res.SkipReason)
+	for _, id := range []string{"t50", "t30", "t20", "p30"} {
+		assert.True(t, used[id], "%s reserved", id)
+	}
+	for _, id := range []string{"t50", "t30", "t20", "p30"} {
+		assert.Contains(t, logs.String(), id, "the warning names the merged transaction and every possible leftover")
+	}
+	assert.Empty(t, e.mon.updateSplits)
+	assert.Empty(t, e.merger.calls)
+}
+
+// byID maps each transaction's ID to it, as the orchestrator passes the
+// recorded transactions Monarch still has.
+func byID(txns ...*monarch.Transaction) map[string]*monarch.Transaction {
+	m := make(map[string]*monarch.Transaction, len(txns))
+	for _, txn := range txns {
+		if txn != nil {
+			m[txn.ID] = txn
+		}
+	}
+	return m
 }

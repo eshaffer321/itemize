@@ -20,6 +20,11 @@ import (
 // mergeNotePrefix starts every MergeNote.
 const mergeNotePrefix = "Multi-delivery order ("
 
+// IsMergeNote reports whether note is a merge note, as MergeNote writes them.
+func IsMergeNote(note string) bool {
+	return strings.HasPrefix(note, mergeNotePrefix)
+}
+
 // MergeNote is the note on a transaction that several charges were merged
 // into. It lists the charges' amounts in merge order; the first charge's
 // transaction is the one kept.
@@ -93,13 +98,15 @@ type recordedMergeState struct {
 }
 
 // WithUnfinishedMerge passes a handler the unfinished merge recorded with the
-// order's last failure, and present: those of its transactions that Monarch
-// still has. A recorded charge not in present has been deleted.
-func WithUnfinishedMerge(ctx context.Context, merge UnfinishedMerge, present []*monarch.Transaction) context.Context {
+// order's last failure, and present: each of its recorded IDs that Monarch
+// still has, mapped to that transaction as it is now (a pending one that
+// posted since carries its new ID). A recorded charge not in present has been
+// deleted.
+func WithUnfinishedMerge(ctx context.Context, merge UnfinishedMerge, present map[string]*monarch.Transaction) context.Context {
 	state := recordedMergeState{merge: merge, present: make(map[string]*monarch.Transaction, len(present))}
-	for _, txn := range present {
+	for id, txn := range present {
 		if txn != nil {
-			state.present[txn.ID] = txn
+			state.present[id] = txn
 		}
 	}
 	return context.WithValue(ctx, unfinishedMergeKey{}, state)
@@ -157,21 +164,28 @@ func recordedMerge(ctx context.Context, used map[string]bool) ([]*monarch.Transa
 		return nil, nil
 	}
 	merged := state.present[state.merge.Merged]
-	if merged == nil || used[merged.ID] || !sameAmount(merged.Amount, state.merge.Total) {
+	if merged == nil || used[merged.ID] {
 		return nil, nil
 	}
 	set := []*monarch.Transaction{merged}
+	inSet := map[string]bool{merged.ID: true}
 	for _, id := range state.merge.Undeleted {
 		txn := state.present[id]
-		if txn == nil || txn.ID == merged.ID {
+		if txn == nil || inSet[txn.ID] {
 			continue
 		}
-		if used[id] {
-			return nil, fmt.Errorf("charge %s, merged into transaction %s by an earlier sync, is now matched to another order; check both in Monarch", id, merged.ID)
-		}
+		inSet[txn.ID] = true
 		set = append(set, txn)
 	}
-	if len(set) > 1 && !strings.HasPrefix(merged.Notes, mergeNotePrefix) && !hasSplits(set) {
+	if !SameAmount(merged.Amount, state.merge.Total) {
+		return nil, changedMerge(merged, set[1:], state.merge.Total)
+	}
+	for _, txn := range set[1:] {
+		if used[txn.ID] {
+			return nil, fmt.Errorf("charge %s, merged into transaction %s by an earlier sync, is now matched to another order; check both in Monarch", txn.ID, merged.ID)
+		}
+	}
+	if len(set) > 1 && !IsMergeNote(merged.Notes) && !hasSplits(set) {
 		// The update that gives the merged transaction its total also writes the
 		// merge note. Without the note, the total may have come from elsewhere.
 		// (A split overwrites the note; the handler leaves a split set alone.)
@@ -183,6 +197,26 @@ func recordedMerge(ctx context.Context, used map[string]bool) ([]*monarch.Transa
 			merged.ID, strings.Join(leftovers, ", "))
 	}
 	return set, nil
+}
+
+// changedMerge is recordedMerge's answer when the merged transaction no longer
+// carries the merged total. If it still carries this merge's note, the update
+// landed and the amount was changed since: leftovers still in Monarch are
+// counted twice, and matching afresh could leave them behind and overwrite the
+// record of them, so it's an error until they are deleted or the note is taken
+// off. Otherwise the update never landed, nothing is counted twice, and the
+// order is matched afresh.
+func changedMerge(merged *monarch.Transaction, leftovers []*monarch.Transaction, total float64) error {
+	noteCharges, ok := mergeNoteCharges(merged.Notes)
+	if len(leftovers) == 0 || !ok || !SameAmount(sumCharges(noteCharges), total) {
+		return nil
+	}
+	ids := make([]string, 0, len(leftovers))
+	for _, txn := range leftovers {
+		ids = append(ids, txn.ID)
+	}
+	return fmt.Errorf("transaction %s carries the merge note an earlier sync wrote but $%.2f, not the merged total $%.2f, and %s from that merge are still in Monarch: delete those counted twice and sync again, or take the merge note off %s to match the order afresh",
+		merged.ID, math.Abs(merged.Amount), total, strings.Join(ids, ", "), merged.ID)
 }
 
 func hasSplits(txns []*monarch.Transaction) bool {
@@ -219,6 +253,23 @@ func holdMergeIfSplit(logger *slog.Logger, orderID string, used map[string]bool,
 	return skip
 }
 
+// beginRecordedMerge starts finishing a recorded merge, set being the merged
+// transaction followed by the charges left to delete. If one of them already
+// has splits it holds the set and returns the skip; otherwise it logs that the
+// merge is being finished and returns nil.
+func beginRecordedMerge(logger *slog.Logger, orderID string, used map[string]bool, set []*monarch.Transaction) *ProcessResult {
+	if skip := holdMergeIfSplit(logger, orderID, used, set); skip != nil {
+		return skip
+	}
+	if logger != nil {
+		logger.Info("Finishing unfinished multi-delivery merge",
+			"order_id", orderID,
+			"merged_transaction_id", set[0].ID,
+			"undeleted_count", len(set)-1)
+	}
+	return nil
+}
+
 // checkUnrecordedMerge handles merged, a transaction matched to the order,
 // when nothing records a merge of the order's charges (the merge predates the
 // record, or the database was reset). If merged carries a merge note and its
@@ -243,7 +294,7 @@ func checkUnrecordedMerge(
 		return nil, nil
 	}
 	charges, ok := mergeNoteCharges(merged.Notes)
-	if !ok || len(charges) < 2 || !sameAmount(merged.Amount, sumCharges(charges)) {
+	if !ok || len(charges) < 2 || !SameAmount(merged.Amount, sumCharges(charges)) {
 		return nil, nil
 	}
 	// Each leftover is looked for near every date its charge can have, and
@@ -274,14 +325,22 @@ func checkUnrecordedMerge(
 	if len(possible) == 0 {
 		return nil, nil
 	}
+	// Reserved for the run whatever happens next, so no later order matches a
+	// possible leftover.
+	for _, txn := range set {
+		used[txn.ID] = true
+	}
 	if hasPendingTransaction(set) {
+		if logger != nil {
+			logger.Warn("Transactions match the other charges of this order's earlier merge; holding them until all have posted, then itemize will ask you to check them",
+				"order_id", order.GetID(),
+				"merged_transaction_id", merged.ID,
+				"possible_leftovers", possible)
+		}
 		return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
 	}
 	if skip := holdMergeIfSplit(logger, order.GetID(), used, set); skip != nil {
 		return skip, nil
-	}
-	for _, txn := range set {
-		used[txn.ID] = true
 	}
 	return nil, fmt.Errorf("transaction %s carries this order's merge of %d charges, and %s match its other charges by amount and date. Nothing records which charges that merge left undeleted, so itemize won't delete them: check each in Monarch, delete those that are leftovers counted twice, and sync again",
 		merged.ID, len(charges), strings.Join(possible, ", "))
@@ -301,7 +360,7 @@ func chargeDateCandidates(noteCharges, providerCharges []float64, dates []time.T
 	for i, charge := range noteCharges {
 		var exact, near []time.Time
 		for j, provided := range providerCharges {
-			if !sameAmount(charge, provided) || !sameCharges(without(noteCharges, i), without(providerCharges, j)) {
+			if !SameAmount(charge, provided) || !sameCharges(without(noteCharges, i), without(providerCharges, j)) {
 				continue
 			}
 			if cents(charge) == cents(provided) {
@@ -344,9 +403,9 @@ func appendNewTime(dates []time.Time, date time.Time) []time.Time {
 	return append(dates, date)
 }
 
-// sameAmount reports whether a and b are the same amount to the cent,
+// SameAmount reports whether a and b are the same amount to the cent,
 // ignoring sign.
-func sameAmount(a, b float64) bool {
+func SameAmount(a, b float64) bool {
 	return math.Abs(math.Abs(a)-math.Abs(b)) <= 0.01+1e-9
 }
 
@@ -360,7 +419,7 @@ func sameCharges(a, b []float64) bool {
 	slices.Sort(x)
 	slices.Sort(y)
 	for i := range x {
-		if !sameAmount(x[i], y[i]) {
+		if !SameAmount(x[i], y[i]) {
 			return false
 		}
 	}

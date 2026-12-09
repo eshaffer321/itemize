@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -298,14 +299,20 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 	WHERE NOT (
 		processing_records.status IN ('success', 'provisional')
 		AND processing_records.dry_run = 0
-		AND (excluded.dry_run = 1 OR excluded.status NOT IN ('success', 'provisional'))
-		-- A failure that left an unfinished merge (a -force run) must be kept:
-		-- the next sync finishes the merge from it.
-		AND NOT (excluded.dry_run = 0 AND excluded.status = 'failed'
-			AND COALESCE(CASE WHEN json_valid(excluded.multi_delivery_data)
-				THEN json_extract(excluded.multi_delivery_data, '$.unfinished_merge') END, 0) = 1)
+		AND NOT ? -- replacesSuccess
 	)
 	`
+
+	// Read under the write lock the attempt insert took, so no other run can
+	// save the order between this check and the upsert.
+	replaces := true
+	var storedProcessedAt time.Time
+	switch err := tx.QueryRow(`SELECT processed_at FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedProcessedAt); {
+	case err == nil:
+		replaces = replacesSuccess(record, storedProcessedAt)
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
 
 	if _, err := tx.Exec(query,
 		record.OrderID,
@@ -333,6 +340,7 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 		nullString(record.OrderFeesJSON),
 		nullString(record.RawOrderJSON),
 		nullString(record.MatchDiagnosticsJSON),
+		replaces,
 	); err != nil {
 		return err
 	}

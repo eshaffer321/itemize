@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -205,8 +204,7 @@ func (c *Consolidator) updatePrimaryTransaction(
 ) (*monarch.Transaction, error) {
 	// Build consolidation note
 	note := c.buildConsolidationNote(allTransactions)
-	if math.Abs(math.Abs(primary.Amount)-math.Abs(order.GetTotal())) <= 0.01 &&
-		strings.HasPrefix(primary.Notes, "Multi-delivery order (") {
+	if handlers.SameAmount(primary.Amount, order.GetTotal()) && handlers.IsMergeNote(primary.Notes) {
 		// A prior update may have reached Monarch even if its HTTP response timed
 		// out. Preserve the original charge audit note while deleting leftovers.
 		note = primary.Notes

@@ -146,7 +146,7 @@ func (h *WalmartHandler) finishRecordedMerge(
 	if hasPendingTransaction(set) {
 		return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
 	}
-	if skip := holdMergeIfSplit(h.logger, order.GetID(), usedTxnIDs, set); skip != nil {
+	if skip := beginRecordedMerge(h.logger, order.GetID(), usedTxnIDs, set); skip != nil {
 		return skip, nil
 	}
 	if len(set) > 1 && h.consolidator == nil {
@@ -156,10 +156,6 @@ func (h *WalmartHandler) finishRecordedMerge(
 		usedTxnIDs[txn.ID] = true
 	}
 	merged := set[0]
-	h.logInfo("Finishing unfinished multi-delivery merge",
-		"order_id", order.GetID(),
-		"merged_transaction_id", merged.ID,
-		"undeleted_count", len(set)-1)
 
 	// The merged transaction already carries the total, so it is the preview.
 	// Skipping leaves the order unprocessed, with its merge still recorded.

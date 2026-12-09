@@ -45,6 +45,68 @@ func TestMergeCharges_ReturnsConsolidatorError(t *testing.T) {
 	assert.False(t, errors.As(err, &unfinished), "with no transactions there is no merge to record")
 }
 
+// Review (#217): the merge's update landed (the merged transaction carries its
+// note) but the amount was changed since, while recorded leftovers are still
+// in Monarch, counted twice. Matching afresh could leave them behind and
+// overwrite the record of them, so the order stops until they're settled:
+// deleted, or kept by taking the merge note off.
+func TestRecordedMerge_ChangedAmountWithLeftoversStops(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100}
+	changed := &monarch.Transaction{ID: "t50", Amount: -90, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
+
+	set, err := recordedMerge(nextSync(merge, changed, txns[1], txns[2]), map[string]bool{})
+	require.Error(t, err)
+	assert.Nil(t, set)
+	for _, id := range []string{"t50", "t30", "t20"} {
+		assert.Contains(t, err.Error(), id)
+	}
+
+	set, err = recordedMerge(nextSync(merge, changed), map[string]bool{})
+	require.NoError(t, err)
+	assert.Nil(t, set, "no leftover left: the order is matched afresh")
+
+	unnoted := *changed
+	unnoted.Notes = ""
+	set, err = recordedMerge(nextSync(merge, &unnoted, txns[1], txns[2]), map[string]bool{})
+	require.NoError(t, err)
+	assert.Nil(t, set, "without the note the update never landed, so nothing is counted twice")
+}
+
+// A recorded charge that posted under a new ID is resumed under that ID, and
+// checked against the orders that took it under that ID.
+func TestRecordedMerge_FollowsRedirectedCharges(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	primary := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100}
+	posted := *txns[2]
+	posted.ID = "t20b"
+	present := map[string]*monarch.Transaction{"t50": primary, "t30": txns[1], "t20": &posted}
+
+	set, err := recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), map[string]bool{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"t50", "t30", "t20b"}, transactionIDs(set))
+
+	_, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), map[string]bool{"t20b": true})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "t20b")
+
+	present["t30"] = &posted
+	set, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), map[string]bool{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"t50", "t20b"}, transactionIDs(set), "two recorded IDs that lead to one transaction delete it once")
+}
+
+func transactionIDs(txns []*monarch.Transaction) []string {
+	ids := make([]string, 0, len(txns))
+	for _, txn := range txns {
+		ids = append(ids, txn.ID)
+	}
+	return ids
+}
+
 // A recorded merge is resumed only while the merged transaction carries the
 // merged total: otherwise the update may never have landed, or the amount
 // was changed since.

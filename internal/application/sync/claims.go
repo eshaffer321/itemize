@@ -326,7 +326,7 @@ func (o *Orchestrator) prepareClaims(
 	}
 	claims.resetHolds()
 	// Before replacements are inferred, so none is a recorded charge.
-	if err := o.holdUnfinishedMerges(claims); err != nil {
+	if err := o.holdUnfinishedMerges(ctx, claims, transactions); err != nil {
 		return nil, err
 	}
 	if err := o.resolveRecords(ctx, claims, records, transactions, opts.DryRun); err != nil {
@@ -350,7 +350,7 @@ func (c *TransactionClaims) resetHolds() {
 // another order could match one, or take it as a replacement, before the merge
 // is finished. One that another order owns is left to that order: the merged
 // order's next sync reports it.
-func (o *Orchestrator) holdUnfinishedMerges(claims *TransactionClaims) error {
+func (o *Orchestrator) holdUnfinishedMerges(ctx context.Context, claims *TransactionClaims, transactions []*monarch.Transaction) error {
 	orderIDs, err := o.storage.UnfinishedMergeOrderIDs()
 	if err != nil {
 		return fmt.Errorf("load unfinished merges: %w", err)
@@ -377,13 +377,24 @@ func (o *Orchestrator) holdUnfinishedMerges(claims *TransactionClaims) error {
 			}
 		}
 		for _, id := range ids {
-			if len(claims.otherOwners(orderID, id)) > 0 {
-				continue
+			// A pending transaction that posted since is held under both IDs.
+			txn, err := o.currentTransaction(ctx, id, transactions)
+			if err != nil {
+				return fmt.Errorf("check transaction %s of order %s's unfinished merge: %w", id, orderID, err)
 			}
-			addTo(claims.held, id, orderID)
-			claims.merging[id] = true
-			if refunds[id] {
-				addTo(claims.heldAsRefund, id, orderID)
+			heldIDs := []string{id}
+			if txn != nil && txn.ID != id {
+				heldIDs = append(heldIDs, txn.ID)
+			}
+			for _, heldID := range heldIDs {
+				if len(claims.otherOwners(orderID, heldID)) > 0 {
+					continue
+				}
+				addTo(claims.held, heldID, orderID)
+				claims.merging[heldID] = true
+				if refunds[id] {
+					addTo(claims.heldAsRefund, heldID, orderID)
+				}
 			}
 		}
 	}

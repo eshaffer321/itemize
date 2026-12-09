@@ -136,7 +136,10 @@ func convertSplitsWithDetails(splits []*monarch.TransactionSplit, res *handlers.
 // recordError records a processing error to storage. merge is the unfinished
 // merge the failure left, if any; otherwise the order keeps the one its record
 // already has.
-func (o *Orchestrator) recordError(order providers.Order, errorMsg string, result *handlers.ProcessResult, merge *handlers.UnfinishedMerge) {
+// stored is the order's record as it was loaded before the handler ran, or
+// nil: a failure that keeps an unfinished merge may replace that record if it
+// is a success, but not a success another run saved since.
+func (o *Orchestrator) recordError(order providers.Order, errorMsg string, result *handlers.ProcessResult, merge *handlers.UnfinishedMerge, stored *storage.ProcessingRecord) {
 	if o.storage != nil {
 		record := &storage.ProcessingRecord{
 			RunID:         o.runID,
@@ -163,6 +166,9 @@ func (o *Orchestrator) recordError(order providers.Order, errorMsg string, resul
 		if err := o.keepUnfinishedMerge(record, merge); err != nil {
 			o.logger.Error("Not saving error record, which could lose the order's unfinished merge", "order_id", order.GetID(), "error", err)
 			return
+		}
+		if isSynced(stored) {
+			record.ReplacesProcessedAt = stored.ProcessedAt
 		}
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save error record", "order_id", order.GetID(), "error", err)

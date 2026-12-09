@@ -321,7 +321,7 @@ func TestReview_WalmartRecovery_SkipLeavesOrderResumable(t *testing.T) {
 	primary := &monarch.Transaction{ID: "a", Amount: -150, Notes: MergeNote(order.charges), Date: walmartToMonarchDate(now)}
 	leftover := &monarch.Transaction{ID: "b", Amount: -70, Date: walmartToMonarchDate(now)}
 	used := map[string]bool{}
-	ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "a", Undeleted: []string{"b"}, Total: 150}, []*monarch.Transaction{primary, leftover})
+	ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "a", Undeleted: []string{"b"}, Total: 150}, byID(primary, leftover))
 	res, err := h.ProcessOrder(ctx, order, []*monarch.Transaction{primary, leftover}, used, rvCategories, nil, false)
 	require.NoError(t, err)
 	assert.True(t, IsUserSkip(res))

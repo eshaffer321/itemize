@@ -13,11 +13,11 @@ import (
 
 // storedUnfinishedMerge returns the unfinished merge record keeps, or nil.
 func storedUnfinishedMerge(record *storage.ProcessingRecord) *storage.MultiDeliveryInfo {
-	if record == nil {
+	if record == nil || !record.KeepsUnfinishedMerge() {
 		return nil
 	}
-	info, err := record.GetMultiDeliveryInfo()
-	if err != nil || info == nil || !info.UnfinishedMerge || info.ConsolidatedTransactionID == "" {
+	info, _ := record.GetMultiDeliveryInfo()
+	if info.ConsolidatedTransactionID == "" {
 		return nil
 	}
 	return info
@@ -68,14 +68,14 @@ func (o *Orchestrator) withUnfinishedMerge(
 		return ctx, nil
 	}
 	ids := append([]string{info.ConsolidatedTransactionID}, info.UndeletedTransactionIDs...)
-	present := make([]*monarch.Transaction, 0, len(ids))
+	present := make(map[string]*monarch.Transaction, len(ids))
 	for _, id := range ids {
 		txn, err := o.currentTransaction(ctx, id, transactions)
 		if err != nil {
 			return ctx, fmt.Errorf("check transaction %s of the unfinished merge into %s: %w", id, info.ConsolidatedTransactionID, err)
 		}
 		if txn != nil {
-			present = append(present, txn)
+			present[id] = txn
 		}
 	}
 	o.logger.Debug("Found unfinished multi-delivery merge",
@@ -91,27 +91,28 @@ func (o *Orchestrator) withUnfinishedMerge(
 	return handlers.WithUnfinishedMerge(ctx, merge, present), nil
 }
 
-// currentTransaction returns transaction id from this run's list, or from
-// Monarch when the list does not have it. It returns nil when Monarch has no
-// transaction under that ID.
+// currentTransaction returns the transaction recorded as id as it is now:
+// from this run's list or, when the list lacks it, from Monarch, whose Get
+// follows a pending transaction to the one that replaced it when it posted
+// (so the result can carry another ID). It returns nil when Monarch has no
+// transaction for id.
 func (o *Orchestrator) currentTransaction(ctx context.Context, id string, transactions []*monarch.Transaction) (*monarch.Transaction, error) {
-	for _, txn := range transactions {
-		if txn != nil && txn.ID == id {
-			return txn, nil
+	details := transactionDetailsByID(transactions, id)
+	if details == nil {
+		if o.reconciliationClient == nil {
+			return nil, errors.New("no Monarch client to look it up")
+		}
+		var err error
+		details, err = o.reconciliationClient.GetTransaction(ctx, id)
+		if errors.Is(err, monarch.ErrNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
 		}
 	}
-	if o.reconciliationClient == nil {
-		return nil, errors.New("no Monarch client to look it up")
-	}
-	details, err := o.reconciliationClient.GetTransaction(ctx, id)
-	if errors.Is(err, monarch.ErrNotFound) {
+	if details == nil {
 		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if details == nil || details.Transaction == nil || details.ID != id {
-		return nil, fmt.Errorf("monarch returned no transaction %s", id)
 	}
 	return details.Transaction, nil
 }

@@ -666,7 +666,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 			false,
 		)
 		require.NoError(t, err)
-		_, _, _, err = orch.handleResult(wOrder, procRes, nil, cats, Options{DryRun: false})
+		_, _, _, err = orch.handleResult(wOrder, procRes, nil, nil, cats, Options{DryRun: false})
 		require.NoError(t, err)
 
 		snaps, err := store.GetTransactionSnapshots("WM-ORD-1")
