@@ -20,6 +20,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -271,4 +272,23 @@ func TestCLI_CrossProcessLockContention(t *testing.T) {
 	code := r.Run(context.Background(), []string{"walmart"}, strings.NewReader(""), &out, &errOut)
 	assert.Equal(t, ExitCodeAuth, code, "after helper exit, live sync should pass locking and reach Monarch auth; stderr=%s", errOut.String())
 	assert.NotContains(t, errOut.String(), "another itemize process is already running")
+}
+
+func TestFprintSyncError_LockConflictWithAuthKeywordSuppressesAuthFixAndDoctorTip(t *testing.T) {
+	var errOut bytes.Buffer
+	lockErr := &procguard.LockedError{
+		LockPath: "/tmp/monarch_sync.db.lock",
+		Holder: procguard.Holder{
+			PID:       4242,
+			Operation: "amazon:session",
+		},
+	}
+
+	FprintSyncError(&errOut, "", "walmart", "", "", lockErr)
+
+	got := errOut.String()
+	assert.Contains(t, got, "Error: another itemize process is already running (amazon:session, pid 4242)")
+	assert.NotContains(t, got, "Fix:")
+	assert.NotContains(t, got, "Tip:")
+	assert.NotContains(t, got, "itemize doctor")
 }

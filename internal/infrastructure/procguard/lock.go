@@ -20,7 +20,14 @@ import (
 // ErrLocked indicates another itemize process holds the exclusive database lock.
 var ErrLocked = errors.New("another itemize process is already running")
 
-const maxHolderBytes = 4096
+const (
+	// holderMetadataOffset leaves byte 0 reserved for the Windows LockFileEx
+	// byte-range lock so contending processes can read holder metadata starting
+	// at byte 1 without hitting ERROR_LOCK_VIOLATION.
+	holderMetadataOffset = 1
+	maxHolderBytes       = 4096
+	maxSymlinkDepth      = 40
+)
 
 // Holder identifies the process currently holding the database lock.
 type Holder struct {
@@ -57,9 +64,8 @@ func (e *LockedError) Unwrap() error {
 // Guard represents a held cross-process database lock. Release is safe to call
 // multiple times or on a nil receiver.
 type Guard struct {
-	once     sync.Once
-	file     *os.File
-	lockPath string
+	once sync.Once
+	file *os.File
 }
 
 // Release unlocks and closes the lock file. The lock file is left on disk so
@@ -88,7 +94,7 @@ func LockPathForDatabase(dbPath string) (string, bool, error) {
 
 func lockPathForDatabase(dbPath, goos string) (string, bool, error) {
 	trimmed := strings.TrimSpace(dbPath)
-	if trimmed == "" || strings.EqualFold(trimmed, ":memory:") {
+	if trimmed == "" || trimmed == ":memory:" {
 		return "", false, nil
 	}
 
@@ -100,7 +106,7 @@ func lockPathForDatabase(dbPath, goos string) (string, bool, error) {
 	}
 
 	base, query, hasQuery := strings.Cut(trimmed, "?")
-	if hasQuery {
+	if isFileURI && hasQuery {
 		if vals, err := url.ParseQuery(query); err == nil && strings.EqualFold(vals.Get("mode"), "memory") {
 			return "", false, nil
 		}
@@ -108,7 +114,7 @@ func lockPathForDatabase(dbPath, goos string) (string, bool, error) {
 
 	if isFileURI {
 		raw := base[len("file:"):]
-		if raw == "" || strings.EqualFold(raw, ":memory:") {
+		if raw == "" || raw == ":memory:" {
 			return "", false, nil
 		}
 		if strings.HasPrefix(raw, "//") {
@@ -128,68 +134,75 @@ func lockPathForDatabase(dbPath, goos string) (string, bool, error) {
 	}
 
 	base = strings.TrimSpace(base)
-	if base == "" || strings.EqualFold(base, ":memory:") {
+	if base == "" || base == ":memory:" {
 		return "", false, nil
 	}
 
-	absDB, err := filepath.Abs(filepath.Clean(base))
-	if err != nil {
-		return "", false, fmt.Errorf("resolve database path %q: %w", dbPath, err)
+	rawAbs := base
+	if !filepath.IsAbs(base) {
+		cwd, err := os.Getwd()
+		if err != nil {
+			return "", false, fmt.Errorf("resolve working directory for %q: %w", dbPath, err)
+		}
+		rawAbs = cwd + string(filepath.Separator) + base
 	}
-	resolvedDB := resolveTargetPath(absDB)
+	resolvedDB := resolveTargetPath(rawAbs, 0)
 	return resolvedDB + ".lock", true, nil
 }
 
-// resolveTargetPath canonicalizes symlinks in absPath so a symlinked DB file
-// (or a new DB file under a symlinked directory) maps to the same lock file as
-// the real database path.
-func resolveTargetPath(absPath string) string {
-	cur := absPath
-	for depth := 0; depth < 40; depth++ {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
-			return resolved
-		}
-		// Handle a dangling symlink at the leaf (e.g., alias.db -> real.db before
-		// real.db has been created).
-		info, lstatErr := os.Lstat(cur)
-		if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			target, readErr := os.Readlink(cur)
-			if readErr != nil {
-				break
-			}
-			if !filepath.IsAbs(target) {
-				baseDir := filepath.Dir(cur)
-				if resolvedDir, dirErr := filepath.EvalSymlinks(baseDir); dirErr == nil {
-					baseDir = resolvedDir
-				}
-				target = filepath.Join(baseDir, target)
-			}
-			cur = filepath.Clean(target)
-			continue
-		}
-		break
+// resolveTargetPath resolves symlinks component-by-component before collapsing
+// ".." segments so paths like root/link/../db.sqlite resolve to the exact file
+// SQLite opens, including when the database file does not exist yet.
+func resolveTargetPath(rawAbs string, depth int) string {
+	if depth >= maxSymlinkDepth {
+		return filepath.Clean(rawAbs)
+	}
+	if resolved, err := filepath.EvalSymlinks(rawAbs); err == nil {
+		return resolved
 	}
 
-	// File does not exist yet: resolve the deepest existing ancestor directory
-	// and re-attach the missing suffix components.
-	var suffix []string
-	dir := cur
-	for {
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return cur
-		}
-		suffix = append(suffix, filepath.Base(dir))
-		dir = parent
-		if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
-			parts := make([]string, 0, 1+len(suffix))
-			parts = append(parts, resolvedDir)
-			for i := len(suffix) - 1; i >= 0; i-- {
-				parts = append(parts, suffix[i])
-			}
-			return filepath.Join(parts...)
+	vol := filepath.VolumeName(rawAbs)
+	rest := rawAbs[len(vol):]
+	cur := vol
+	if len(rest) > 0 && os.IsPathSeparator(rest[0]) {
+		cur += string(filepath.Separator)
+	}
+	if cur != "" {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			cur = resolved
 		}
 	}
+
+	segments := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == '/' || r == filepath.Separator
+	})
+	for i, seg := range segments {
+		if seg == "." {
+			continue
+		}
+		if seg == ".." {
+			cur = filepath.Dir(cur)
+			continue
+		}
+		next := filepath.Join(cur, seg)
+		if resolved, err := filepath.EvalSymlinks(next); err == nil {
+			cur = resolved
+			continue
+		}
+		if info, lstatErr := os.Lstat(next); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if target, readErr := os.Readlink(next); readErr == nil {
+				if !filepath.IsAbs(target) {
+					target = cur + string(filepath.Separator) + target
+				}
+				if i+1 < len(segments) {
+					target = target + string(filepath.Separator) + strings.Join(segments[i+1:], string(filepath.Separator))
+				}
+				return resolveTargetPath(target, depth+1)
+			}
+		}
+		cur = next
+	}
+	return filepath.Clean(cur)
 }
 
 // TryAcquire acquires a non-blocking exclusive cross-process lock for dbPath.
@@ -204,9 +217,18 @@ func TryAcquire(dbPath, operation string) (*Guard, error) {
 		return &Guard{}, nil
 	}
 
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := openLockFile(lockPath)
 	if err != nil {
 		return nil, fmt.Errorf("open database lock file %s: %w", lockPath, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat database lock file %s: %w", lockPath, err)
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("database lock path %s is not a regular file", lockPath)
 	}
 
 	if err := TryLockFile(f); err != nil {
@@ -228,10 +250,7 @@ func TryAcquire(dbPath, operation string) (*Guard, error) {
 		StartedAt: time.Now().UTC(),
 	})
 
-	return &Guard{
-		file:     f,
-		lockPath: lockPath,
-	}, nil
+	return &Guard{file: f}, nil
 }
 
 func writeHolderMetadata(f *os.File, holder Holder) {
@@ -239,18 +258,19 @@ func writeHolderMetadata(f *os.File, holder Holder) {
 	if err != nil {
 		return
 	}
+	buf := make([]byte, 0, holderMetadataOffset+len(data)+1)
+	buf = append(buf, '\n')
+	buf = append(buf, data...)
+	buf = append(buf, '\n')
 	if err := f.Truncate(0); err == nil {
 		if _, err := f.Seek(0, io.SeekStart); err == nil {
-			_, _ = f.Write(append(data, '\n'))
+			_, _ = f.Write(buf)
 		}
 	}
 }
 
 func readHolderMetadata(f *os.File) Holder {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return Holder{}
-	}
-	data, err := io.ReadAll(io.LimitReader(f, maxHolderBytes))
+	data, err := io.ReadAll(io.NewSectionReader(f, holderMetadataOffset, maxHolderBytes))
 	if err != nil || len(data) == 0 {
 		return Holder{}
 	}

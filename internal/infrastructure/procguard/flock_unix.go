@@ -8,6 +8,10 @@ import (
 	"syscall"
 )
 
+func openLockFile(lockPath string) (*os.File, error) {
+	return os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+}
+
 // LockFile acquires a blocking exclusive advisory lock on f.
 func LockFile(f *os.File) error {
 	for {

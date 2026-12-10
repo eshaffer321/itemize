@@ -524,6 +524,9 @@ func FprintSyncError(w io.Writer, prefix, provider, account, cookieFile string, 
 	} else {
 		_, _ = fmt.Fprintf(w, "Error: %v\n", err)
 	}
+	if errors.Is(err, procguard.ErrLocked) {
+		return
+	}
 
 	var fix string
 	switch {
@@ -540,7 +543,7 @@ func FprintSyncError(w io.Writer, prefix, provider, account, cookieFile string, 
 	if fix != "" {
 		_, _ = fmt.Fprintf(w, "  %s %s\n", st.wrap(ansiBold, "Fix:"), fix)
 	}
-	if !errors.Is(err, procguard.ErrLocked) && !strings.Contains(err.Error(), "itemize doctor") {
+	if !strings.Contains(err.Error(), "itemize doctor") {
 		_, _ = fmt.Fprintf(w, "  %s run 'itemize doctor' to check Monarch and all provider logins\n", st.wrap(ansiBold, "Tip:"))
 	}
 }

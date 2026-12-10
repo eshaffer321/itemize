@@ -81,12 +81,11 @@ func TestProcguardHelperProcess(t *testing.T) {
 }
 
 func TestLockPathForDatabase(t *testing.T) {
-	t.Run("skips empty and in-memory SQLite paths", func(t *testing.T) {
+	t.Run("skips empty and exact case-sensitive in-memory SQLite paths", func(t *testing.T) {
 		for _, path := range []string{
 			"",
 			"   ",
 			":memory:",
-			":MEMORY:",
 			":memory:?cache=shared",
 			"file::memory:?cache=shared",
 			"file:testdb?mode=memory&cache=shared",
@@ -98,6 +97,23 @@ func TestLockPathForDatabase(t *testing.T) {
 			assert.False(t, ok, "path=%q", path)
 			assert.Empty(t, got, "path=%q", path)
 		}
+
+		// Uppercase :MEMORY: and non-file: ?mode=memory open persistent files on disk
+		// in SQLite / modernc.org/sqlite and must remain locked.
+		dir := t.TempDir()
+		resolvedDir, err := filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
+
+		gotUpper, ok, err := LockPathForDatabase(":MEMORY:")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.True(t, strings.HasSuffix(gotUpper, ":MEMORY:.lock"), "got=%q", gotUpper)
+
+		plainWithModeQuery := filepath.Join(dir, "disk.db") + "?mode=memory"
+		gotDisk, ok, err := LockPathForDatabase(plainWithModeQuery)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, filepath.Join(resolvedDir, "disk.db.lock"), gotDisk)
 	})
 
 	t.Run("normalizes relative paths, query params, and file URIs to same lock path", func(t *testing.T) {
@@ -155,10 +171,12 @@ func TestLockPathForDatabase(t *testing.T) {
 		assert.True(t, strings.HasSuffix(filepath.ToSlash(gotWinTriple), "C:/tmp/itemize.db.lock"), "got=%q", gotWinTriple)
 
 		// On non-Windows hosts, /C:/... stays an absolute Unix path.
-		gotUnixDriveLike, ok, err := lockPathForDatabase("file:/C:/tmp/itemize.db", "linux")
-		require.NoError(t, err)
-		assert.True(t, ok)
-		assert.Equal(t, "/C:/tmp/itemize.db.lock", filepath.ToSlash(gotUnixDriveLike))
+		if runtime.GOOS != "windows" {
+			gotUnixDriveLike, ok, err := lockPathForDatabase("file:/C:/tmp/itemize.db", "linux")
+			require.NoError(t, err)
+			assert.True(t, ok)
+			assert.Equal(t, "/C:/tmp/itemize.db.lock", filepath.ToSlash(gotUnixDriveLike))
+		}
 
 		_, _, err = LockPathForDatabase("file://%zz/bad.db")
 		require.Error(t, err)
@@ -204,17 +222,38 @@ func TestLockPathForDatabase(t *testing.T) {
 		require.ErrorIs(t, err, ErrLocked)
 		guardFuture.Release()
 
-		// 3. New DB inside a symlinked parent directory.
+		// 3. New DB inside a symlinked parent directory, including ".." traversal through a symlink.
+		nestedDir := filepath.Join(realDir, "nested")
+		require.NoError(t, os.MkdirAll(nestedDir, 0o700))
 		linkDir := filepath.Join(root, "linkdir")
 		require.NoError(t, os.Symlink(realDir, linkDir))
+		nestedLink := filepath.Join(root, "nestedlink")
+		require.NoError(t, os.Symlink(nestedDir, nestedLink))
+
 		viaReal := filepath.Join(realDir, "fresh.db")
 		viaLink := filepath.Join(linkDir, "fresh.db")
+		viaDotDot := nestedLink + string(filepath.Separator) + ".." + string(filepath.Separator) + "fresh.db"
 
 		guardDir, err := TryAcquire(viaReal, "walmart")
 		require.NoError(t, err)
 		_, err = TryAcquire(viaLink, "sync")
 		require.ErrorIs(t, err, ErrLocked)
+		_, err = TryAcquire(viaDotDot, "undo")
+		require.ErrorIs(t, err, ErrLocked)
 		guardDir.Release()
+
+		// 4. Symlinked lock sidecar must be refused without modifying the target file.
+		victim := filepath.Join(root, "victim.txt")
+		require.NoError(t, os.WriteFile(victim, []byte("keep-intact"), 0o600))
+		guardedDB := filepath.Join(realDir, "protected.db")
+		require.NoError(t, os.Symlink(victim, guardedDB+".lock"))
+
+		_, err = TryAcquire(guardedDB, "walmart")
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrLocked))
+		gotVictim, readErr := os.ReadFile(victim)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep-intact", string(gotVictim))
 	})
 }
 
