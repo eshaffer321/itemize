@@ -10,7 +10,7 @@ exclude:
   - "internal/infrastructure/storage/mock.go"
   - "**/testdata/**"
   - "examples/**"
-mode: warning
+mode: error
 ---
 
 Evaluate the pull request holistically across all changed production files for architectural AI slop and coherence drift.
@@ -24,4 +24,4 @@ FAIL if the PR introduces any concrete instance of:
 
 ## Output & Pass Criteria
 - **FAIL**: List each violation with exact `file:line` references for the changed code AND (for pattern drift/duplication) the existing repo counterpart, plus the concrete failure mode or maintenance cost and minimal fix.
-- **PASS**: Pass if no concrete violations exist. Do NOT fail on style, formatting, linter-owned diagnostics, narrow consumer-side interfaces around external I/O/SDKs (e.g., `undo.MonarchAPI`, `learn.Store`, `hdClient`), or documented single-user design boundaries (e.g., Amazon refund groups omitting 1:1 `order_transactions` rows).
+- **PASS**: Pass if no concrete violations exist. Do NOT fail on style, formatting, linter-owned diagnostics, narrow consumer-side interfaces around external I/O/SDKs (e.g., `undo.MonarchAPI`, `learn.Store`, `hdClient`), documented single-user design boundaries (e.g., Amazon refund groups omitting 1:1 `order_transactions` rows), or untouched pre-existing legacy counterparts unless this PR modifies them or introduces a new duplicate of them. Do NOT propose (even as non-blocking observations) adding redundant branches or checks already enforced upstream by callers.
