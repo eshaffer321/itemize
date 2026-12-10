@@ -412,4 +412,19 @@ func TestApply_NilLoggerWarningPathsDoNotPanic(t *testing.T) {
 		assert.True(t, mc.updateSplitsCaled)
 		assert.True(t, mc.updateCalled)
 	})
+
+	t.Run("ApplySingleTransaction and ApplySplitTransaction with nil logger and optional snapshot failure", func(t *testing.T) {
+		mc := &simpleTestMonarch{}
+		cfg := SyncMetadataConfig{
+			RequireSnapshot: false,
+			RecordSnapshot: func(context.Context, TransactionSnapshotData) error {
+				return errors.New("snapshot store unavailable")
+			},
+		}
+		require.NoError(t, ApplySingleTransaction(ctx, mc, tx, nil, false, cfg, nil, "ORD-SNAP-1"))
+		assert.True(t, mc.updateCalled)
+
+		require.NoError(t, ApplySplitTransaction(ctx, mc, tx, splits, false, cfg, nil, "ORD-SNAP-2"))
+		assert.True(t, mc.updateSplitsCaled)
+	})
 }

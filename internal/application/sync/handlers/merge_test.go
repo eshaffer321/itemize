@@ -58,14 +58,15 @@ func TestRecordedMerge_ChangedAmountWithLeftoversStops(t *testing.T) {
 	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100}
 	changed := &monarch.Transaction{ID: "t50", Amount: -90, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
 
-	set, err := recordedMerge(recordedState(merge, changed, txns[1], txns[2]), nil, map[string]bool{})
+	discard := slog.New(slog.DiscardHandler)
+	set, err := recordedMerge(recordedState(merge, changed, txns[1], txns[2]), discard, map[string]bool{})
 	require.Error(t, err)
 	assert.Nil(t, set)
 	for _, id := range []string{"t50", "t30", "t20"} {
 		assert.Contains(t, err.Error(), id)
 	}
 
-	set, err = recordedMerge(recordedState(merge, changed), nil, map[string]bool{})
+	set, err = recordedMerge(recordedState(merge, changed), discard, map[string]bool{})
 	require.NoError(t, err)
 	assert.Nil(t, set, "no leftover left: the order is matched afresh")
 
@@ -112,7 +113,7 @@ func TestRecordedMerge_ChangedLeftoverStops(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100, Amounts: tc.amounts}
-			set, err := recordedMerge(recordedState(merge, merged, txns[1], tc.t20), nil, map[string]bool{})
+			set, err := recordedMerge(recordedState(merge, merged, txns[1], tc.t20), slog.New(slog.DiscardHandler), map[string]bool{})
 			require.Error(t, err)
 			assert.Nil(t, set)
 			assert.Contains(t, err.Error(), "t20")
@@ -121,7 +122,7 @@ func TestRecordedMerge_ChangedLeftoverStops(t *testing.T) {
 	}
 
 	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100, Amounts: recorded}
-	set, err := recordedMerge(recordedState(merge, merged, txns[1], with(-20.004)), nil, map[string]bool{})
+	set, err := recordedMerge(recordedState(merge, merged, txns[1], with(-20.004)), slog.New(slog.DiscardHandler), map[string]bool{})
 	require.NoError(t, err)
 	assert.Len(t, set, 3, "unchanged to the cent: resumed")
 }
@@ -156,7 +157,7 @@ func TestRecordedMerge_CreditPrimaryStops(t *testing.T) {
 		"none left":      {credit},
 	} {
 		t.Run(name, func(t *testing.T) {
-			set, err := recordedMerge(recordedState(merge, present...), nil, map[string]bool{})
+			set, err := recordedMerge(recordedState(merge, present...), slog.New(slog.DiscardHandler), map[string]bool{})
 			require.Error(t, err)
 			assert.Nil(t, set)
 			assert.Contains(t, err.Error(), "t50")
@@ -176,16 +177,17 @@ func TestRecordedMerge_FollowsRedirectedCharges(t *testing.T) {
 	posted.ID = "t20b"
 	present := map[string]*monarch.Transaction{"t50": primary, "t30": txns[1], "t20": &posted}
 
-	set, err := recordedMerge(recordedMergeState{merge: merge, present: present}, nil, map[string]bool{})
+	discard := slog.New(slog.DiscardHandler)
+	set, err := recordedMerge(recordedMergeState{merge: merge, present: present}, discard, map[string]bool{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"t50", "t30", "t20b"}, transactionIDs(set))
 
-	_, err = recordedMerge(recordedMergeState{merge: merge, present: present}, nil, map[string]bool{"t20b": true})
+	_, err = recordedMerge(recordedMergeState{merge: merge, present: present}, discard, map[string]bool{"t20b": true})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "t20b")
 
 	present["t30"] = &posted
-	set, err = recordedMerge(recordedMergeState{merge: merge, present: present}, nil, map[string]bool{})
+	set, err = recordedMerge(recordedMergeState{merge: merge, present: present}, discard, map[string]bool{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"t50", "t20b"}, transactionIDs(set), "two recorded IDs that lead to one transaction delete it once")
 }
@@ -199,17 +201,18 @@ func TestRecordedMerge_RequiresMergedTotal(t *testing.T) {
 	primary := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
 	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100.05}
 
-	set, err := recordedMerge(recordedState(merge, primary, txns[1], txns[2]), nil, map[string]bool{})
+	discard := slog.New(slog.DiscardHandler)
+	set, err := recordedMerge(recordedState(merge, primary, txns[1], txns[2]), discard, map[string]bool{})
 	require.NoError(t, err)
 	assert.Nil(t, set)
 
 	merge.Total = 100
-	set, err = recordedMerge(recordedState(merge, primary, txns[1], txns[2]), nil, map[string]bool{})
+	set, err = recordedMerge(recordedState(merge, primary, txns[1], txns[2]), discard, map[string]bool{})
 	require.NoError(t, err)
 	require.Len(t, set, 3)
 	assert.Equal(t, []string{"t50", "t30", "t20"}, []string{set[0].ID, set[1].ID, set[2].ID})
 
-	set, err = recordedMerge(recordedState(merge, primary, txns[1], txns[2]), nil, map[string]bool{"t50": true})
+	set, err = recordedMerge(recordedState(merge, primary, txns[1], txns[2]), discard, map[string]bool{"t50": true})
 	require.Error(t, err, "the merge into a transaction another order now owns is not dropped silently")
 	assert.Nil(t, set)
 	for _, id := range []string{"t50", "t30", "t20"} {
@@ -218,24 +221,24 @@ func TestRecordedMerge_RequiresMergedTotal(t *testing.T) {
 
 	unnoted := *primary
 	unnoted.Notes = "Groceries: Milk"
-	set, err = recordedMerge(recordedState(merge, &unnoted, txns[1], txns[2]), nil, map[string]bool{"t50": true})
+	set, err = recordedMerge(recordedState(merge, &unnoted, txns[1], txns[2]), discard, map[string]bool{"t50": true})
 	require.Error(t, err, "the other order may have overwritten the merge note on the merged total")
 	assert.Nil(t, set)
 
 	other := *primary
 	other.Amount = -50
-	set, err = recordedMerge(recordedState(merge, &other, txns[1], txns[2]), nil, map[string]bool{"t50": true})
+	set, err = recordedMerge(recordedState(merge, &other, txns[1], txns[2]), discard, map[string]bool{"t50": true})
 	require.Error(t, err, "a claimed transaction that still carries the merge note is reported")
 	assert.Nil(t, set)
 
 	unmerged := *primary
 	unmerged.Amount = -50
 	unmerged.Notes = ""
-	set, err = recordedMerge(recordedState(merge, &unmerged, txns[1], txns[2]), nil, map[string]bool{"t50": true})
+	set, err = recordedMerge(recordedState(merge, &unmerged, txns[1], txns[2]), discard, map[string]bool{"t50": true})
 	require.NoError(t, err)
 	assert.Nil(t, set, "with neither the merged total nor the merge note, the update may never have landed")
 
-	set, err = recordedMerge(recordedMergeState{}, nil, map[string]bool{})
+	set, err = recordedMerge(recordedMergeState{}, discard, map[string]bool{})
 	require.NoError(t, err)
 	assert.Nil(t, set, "nothing recorded")
 }
