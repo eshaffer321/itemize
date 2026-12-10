@@ -1,55 +1,63 @@
 package config
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
 
+func isolateConfigHome(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("ITEMIZE_OWNERS_FILE", "")
+	return dir
+}
+
 func TestLoadFromYAML(t *testing.T) {
-	// Test loading from config.yaml - find it relative to project root
-	// Try common locations
-	configPaths := []string{
-		"../../../config.yaml", // From internal/infrastructure/config
-		"../../config.yaml",    // If directory structure changes
-		"config.yaml",          // From root
-	}
-
-	var cfg *Config
-	var err error
-	found := false
-
-	for _, path := range configPaths {
-		cfg, err = Load(path)
-		if err == nil {
-			found = true
-			break
-		}
-	}
-
-	if !found {
-		t.Skip("config.yaml not found in expected locations")
-	}
-
+	configPath, err := filepath.Abs(filepath.Join("..", "..", "..", "config.yaml"))
 	require.NoError(t, err)
-	assert.NotNil(t, cfg)
+
+	raw, err := os.ReadFile(configPath)
+	require.NoError(t, err, "checked-in config.yaml must exist at repo root")
+
+	// Reject any dead or typoed YAML keys in the checked-in config.yaml.
+	var strictCfg Config
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	require.NoError(t, dec.Decode(&strictCfg), "checked-in config.yaml must contain only live Config fields")
+
+	cfg, err := Load(configPath)
+	require.NoError(t, err)
+	require.NotNil(t, cfg)
+	assert.True(t, cfg.FromConfigFile)
 	assert.Equal(t, "monarch_sync.db", cfg.Storage.DatabasePath)
 	assert.Equal(t, "gpt-6-luna", cfg.OpenAI.Model)
+	assert.Equal(t, "claude-haiku-4-5", cfg.Anthropic.Model)
+	assert.Equal(t, "#4A90D9", cfg.Monarch.SyncTagColor)
+	assert.True(t, cfg.Monarch.IsReviewLowConfidenceEnabled())
+	assert.True(t, cfg.Monarch.IsIncludeOrderLinksEnabled())
+	assert.True(t, cfg.Providers.Walmart.IsEnabled())
+	assert.Equal(t, 14, cfg.Providers.Walmart.LookbackDays)
+	assert.Equal(t, "1s", cfg.Providers.HomeDepot.RateLimit)
+	hdRate, err := cfg.Providers.HomeDepot.RateLimitDuration()
+	require.NoError(t, err)
+	assert.Equal(t, time.Second, hdRate)
+	assert.Equal(t, "info", cfg.Observability.Logging.Level)
+	assert.Equal(t, "json", cfg.Observability.Logging.Format)
+	assert.Equal(t, "monarch_sync.log", cfg.Observability.Logging.FilePath)
 }
 
 func TestLoadFromEnv(t *testing.T) {
-	// Set environment variables
-	os.Setenv("MONARCH_DB_PATH", "test.db")
-	os.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
-	os.Setenv("OPENAI_API_KEY", "test-key")
-	defer func() {
-		os.Unsetenv("MONARCH_DB_PATH")
-		os.Unsetenv("MONARCH_COOKIE")
-		os.Unsetenv("OPENAI_API_KEY")
-	}()
+	t.Setenv("MONARCH_DB_PATH", "test.db")
+	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
+	t.Setenv("OPENAI_API_KEY", "test-key")
 
 	cfg := LoadFromEnv()
 	assert.NotNil(t, cfg)
@@ -59,9 +67,8 @@ func TestLoadFromEnv(t *testing.T) {
 }
 
 func TestLoadFromEnv_Defaults(t *testing.T) {
-	// Clear environment variables
-	os.Unsetenv("MONARCH_DB_PATH")
-	os.Unsetenv("OPENAI_MODEL")
+	t.Setenv("MONARCH_DB_PATH", "")
+	t.Setenv("OPENAI_MODEL", "")
 
 	cfg := LoadFromEnv()
 	assert.NotNil(t, cfg)
@@ -70,25 +77,28 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 }
 
 func TestLoadOrEnv(t *testing.T) {
-	// Test that LoadOrEnv tries YAML first, falls back to env
+	isolateConfigHome(t)
+	t.Setenv("MONARCH_DB_PATH", "")
+	t.Chdir(t.TempDir())
+
+	// Test that LoadOrEnv falls back cleanly to env defaults when config.yaml is absent
 	cfg := LoadOrEnv()
-	assert.NotNil(t, cfg)
+	require.NotNil(t, cfg)
+	assert.Empty(t, cfg.LoadWarning)
 	assert.Equal(t, "monarch_sync.db", cfg.Storage.DatabasePath)
 }
 
 func TestLoadOrEnv_FallbackToEnv(t *testing.T) {
-	// Test fallback when config file doesn't exist
-	os.Setenv("MONARCH_DB_PATH", "fallback.db")
-	defer os.Unsetenv("MONARCH_DB_PATH")
+	isolateConfigHome(t)
+	t.Setenv("MONARCH_DB_PATH", "fallback.db")
 
-	// Try to load from non-existent file
-	cfg := LoadOrEnv_WithPath("nonexistent.yaml")
-	assert.NotNil(t, cfg)
+	cfg := LoadOrEnv_WithPath(filepath.Join(t.TempDir(), "nonexistent.yaml"))
+	require.NotNil(t, cfg)
+	assert.Empty(t, cfg.LoadWarning)
 	assert.Equal(t, "fallback.db", cfg.Storage.DatabasePath)
 }
 
 func TestEnvVarExpansion(t *testing.T) {
-	// Create temp config file with env vars
 	tmpDir := t.TempDir()
 	configPath := filepath.Join(tmpDir, "config.yaml")
 
@@ -102,13 +112,8 @@ monarch:
 	err := os.WriteFile(configPath, []byte(configContent), 0600)
 	require.NoError(t, err)
 
-	// Set env vars
-	os.Setenv("TEST_DB_PATH", "expanded.db")
-	os.Setenv("TEST_MONARCH_COOKIE", "sessionid=expanded")
-	defer func() {
-		os.Unsetenv("TEST_DB_PATH")
-		os.Unsetenv("TEST_MONARCH_COOKIE")
-	}()
+	t.Setenv("TEST_DB_PATH", "expanded.db")
+	t.Setenv("TEST_MONARCH_COOKIE", "sessionid=expanded")
 
 	cfg, err := Load(configPath)
 	require.NoError(t, err)
@@ -225,7 +230,7 @@ func TestCategorizerConfig_CacheEnabledDefaultsTrue(t *testing.T) {
 }
 
 func TestLoadOrEnv_EnvOverridesLoggingConfigYAML(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := isolateConfigHome(t)
 	configPath := filepath.Join(tmpDir, "config.yaml")
 
 	content := `
@@ -286,7 +291,8 @@ func TestLoadFromEnv_TargetEnvVars(t *testing.T) {
 }
 
 func TestLoad_EnvExpansionHandlesQuotesInCookieAndLoadWarningOnMalformedYAML(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := isolateConfigHome(t)
+	t.Setenv("MONARCH_COOKIE", "")
 	configPath := filepath.Join(tmpDir, "config.yaml")
 
 	content := `
@@ -315,7 +321,8 @@ func TestMonarchConfig_SyncTagAndReviewLowConfidence(t *testing.T) {
 	var zero MonarchConfig
 	assert.True(t, zero.IsReviewLowConfidenceEnabled())
 
-	tmpDir := t.TempDir()
+	tmpDir := isolateConfigHome(t)
+	t.Setenv("MONARCH_COOKIE", "")
 	configPath := filepath.Join(tmpDir, "config.yaml")
 	content := `
 monarch:
@@ -358,8 +365,7 @@ func TestMonarchConfig_IncludeOrderLinks(t *testing.T) {
 	var zero MonarchConfig
 	assert.True(t, zero.IsIncludeOrderLinksEnabled())
 
-	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	tmpDir := isolateConfigHome(t)
 	configPath := filepath.Join(tmpDir, "config.yaml")
 	content := `
 monarch:
@@ -438,7 +444,7 @@ providers:
 }
 
 func TestConfig_ZeroAPIKeyLLMSettingsAndEnvOverrides(t *testing.T) {
-	tmpDir := t.TempDir()
+	tmpDir := isolateConfigHome(t)
 	configPath := filepath.Join(tmpDir, "config.yaml")
 	content := `
 storage:
@@ -519,8 +525,7 @@ func TestCategorizerConfig_MaxFewShotExamplesYAML(t *testing.T) {
 }
 
 func TestCategorizerBackendConfig_YAMLAndEnvOverrides(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	tmpDir := isolateConfigHome(t)
 
 	t.Run("valid YAML fields and env overrides", func(t *testing.T) {
 		p := filepath.Join(tmpDir, "valid.yaml")
@@ -625,8 +630,7 @@ categorizer:
 }
 
 func TestLoadOrEnv_EnvOverridesAPIKeysOverConfigYAML(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	tmpDir := isolateConfigHome(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 openai:
@@ -653,8 +657,7 @@ anthropic:
 }
 
 func TestChatGPTConfig_YAMLAndEnvOverride(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	tmpDir := isolateConfigHome(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 chatgpt:
@@ -679,8 +682,7 @@ categorizer:
 }
 
 func TestOpenRouterConfig_YAMLAndEnvOverride(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	tmpDir := isolateConfigHome(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 openrouter:
@@ -711,8 +713,7 @@ categorizer:
 }
 
 func TestGeminiConfig_YAMLAndEnvOverride(t *testing.T) {
-	tmpDir := t.TempDir()
-	t.Setenv("HOME", tmpDir)
+	tmpDir := isolateConfigHome(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 gemini:
@@ -740,4 +741,85 @@ categorizer:
 	fromEnv := LoadFromEnv()
 	assert.Equal(t, "AIza-env-key", fromEnv.Gemini.APIKey)
 	assert.Equal(t, "gemini-flash-lite-latest", fromEnv.Gemini.Model)
+}
+
+func TestLoadOrEnv_MonarchCookieEnvOverridesConfigYAML(t *testing.T) {
+	tmpDir := isolateConfigHome(t)
+	p := filepath.Join(tmpDir, "config.yaml")
+	content := `
+monarch:
+  cookie: "sessionid=yaml; csrftoken=yaml"
+`
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+
+	t.Run("unset env keeps config.yaml cookie", func(t *testing.T) {
+		t.Setenv("MONARCH_COOKIE", "")
+		cfg := LoadOrEnv_WithPath(p)
+		assert.Empty(t, cfg.LoadWarning)
+		assert.Equal(t, "sessionid=yaml; csrftoken=yaml", cfg.Monarch.Cookie)
+	})
+
+	t.Run("whitespace-only env keeps config.yaml cookie", func(t *testing.T) {
+		t.Setenv("MONARCH_COOKIE", "   \t  ")
+		cfg := LoadOrEnv_WithPath(p)
+		assert.Empty(t, cfg.LoadWarning)
+		assert.Equal(t, "sessionid=yaml; csrftoken=yaml", cfg.Monarch.Cookie)
+	})
+
+	t.Run("explicit MONARCH_COOKIE env overrides config.yaml cookie and trims whitespace", func(t *testing.T) {
+		envCookie := `sessionid=env; g_state={"i_l":0}; csrftoken="xyz\123"`
+		t.Setenv("MONARCH_COOKIE", "  "+envCookie+"  ")
+
+		cfg := LoadOrEnv_WithPath(p)
+		assert.Empty(t, cfg.LoadWarning)
+		assert.Equal(t, envCookie, cfg.Monarch.Cookie)
+		assert.Equal(t, envCookie, cfg.GetAPIKey(cfg.Monarch.Cookie, "MONARCH_COOKIE"))
+
+		fromEnv := LoadFromEnv()
+		assert.Equal(t, envCookie, fromEnv.Monarch.Cookie)
+	})
+}
+
+func TestLoad_IgnoresRemovedLegacyYAMLFields(t *testing.T) {
+	tmpDir := isolateConfigHome(t)
+	p := filepath.Join(tmpDir, "legacy.yaml")
+	content := `
+providers:
+  walmart:
+    enabled: true
+    rate_limit: 2s
+    lookback_days: 10
+    debug: true
+  costco:
+    enabled: true
+    rate_limit: 2s
+    debug: false
+    email: "member@example.com"
+    password: "legacy-unused-password"
+  amazon:
+    enabled: true
+    rate_limit: 1s
+    debug: false
+  target:
+    enabled: true
+    rate_limit: 3s
+    debug: false
+observability:
+  logging:
+    level: "warn"
+    format: "json"
+  metrics:
+    enabled: true
+    port: 9090
+  tracing:
+    enabled: false
+    endpoint: "localhost:4317"
+`
+	require.NoError(t, os.WriteFile(p, []byte(content), 0o600))
+
+	cfg, err := Load(p)
+	require.NoError(t, err)
+	assert.Equal(t, 10, cfg.Providers.Walmart.LookbackDays)
+	assert.Equal(t, "member@example.com", cfg.Providers.Costco.Email)
+	assert.Equal(t, "warn", cfg.Observability.Logging.Level)
 }

@@ -4,32 +4,25 @@
 providers:
   walmart:
     enabled: true
-    rate_limit: 2s
     lookback_days: 14
     max_orders: 0  # 0 = no limit
-    debug: false
     # Optional Monarch transaction owner (saved to ~/.itemize/owners.yaml by `itemize owners set`):
     # owner: "Shared"
   
   costco:
     enabled: true
-    rate_limit: 2s
     lookback_days: 14
     max_orders: 0
-    debug: false
     # Costco-specific settings (set via environment variables)
     email: "${COSTCO_EMAIL}"
-    password: "${COSTCO_PASSWORD}"
     warehouse_number: "${COSTCO_WAREHOUSE}"
     # Optional Monarch transaction owner (saved to ~/.itemize/owners.yaml by `itemize owners set`):
     # owner: "Shared"
 
   amazon:
     enabled: true
-    rate_limit: 1s
     lookback_days: 14
     max_orders: 0
-    debug: false
     account_name: "${AMAZON_ACCOUNT_NAME}"
     cookie_file: "${AMAZON_COOKIE_FILE}"
     # Optional explicit account list for `itemize sync` and `itemize doctor`
@@ -45,10 +38,8 @@ providers:
 
   target:
     enabled: true
-    rate_limit: 3s
     lookback_days: 14
     max_orders: 0
-    debug: false
     account_name: "${TARGET_ACCOUNT_NAME}"
     # Optional explicit account list for `itemize sync` and `itemize doctor`
     # (defaults to auto-discovering saved sessions under ~/.itemize/target):
@@ -97,8 +88,9 @@ claude_cli:
   model: "${CLAUDE_CLI_MODEL}"
 
 # Categorizer backend selection.
-# Leave provider empty to auto-detect from configured API keys or custom openai.base_url.
-# Set to "openai", "openai-decisions", "anthropic", or "claude-cli" to force a specific backend.
+# Leave provider empty to auto-detect from configured API keys, custom openai.base_url, or saved auth-store credentials.
+# Set to "openai", "openai-decisions", "chatgpt", "openrouter", "anthropic", "gemini",
+# "claude-cli", "ollama", or "lmstudio" to force a specific backend.
 categorizer:
   provider: "${CATEGORIZER_PROVIDER}"
   # review_threshold: 0.75  # Optional override in (0, 1] (CATEGORIZER_REVIEW_THRESHOLD; defaults: 0.46/0.70 for openai-decisions, 0.75 for chat)
@@ -113,12 +105,4 @@ observability:
   logging:
     level: "info"
     format: "json"
-    file_path: "monarch_sync.log"  # Logs to both stdout and this file
-  
-  metrics:
-    enabled: true
-    port: 9090
-  
-  tracing:
-    enabled: false
-    endpoint: "localhost:4317"
+    file_path: "monarch_sync.log"  # Logs to both stderr and this file

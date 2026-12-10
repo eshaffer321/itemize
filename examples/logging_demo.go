@@ -4,9 +4,6 @@
 package main
 
 import (
-	"log/slog"
-	"os"
-
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 )
@@ -43,7 +40,10 @@ func main() {
 	// Example error
 	storageLogger.Error("Failed to save record", "error", "database locked")
 
-	// Debug example (won't show unless LOG_LEVEL=debug)
-	debugLogger := slog.New(logging.NewMavenHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})).With("system", "debug")
+	// Debug example with an explicit debug-level logger (in CLI commands, pass -verbose or LOG_LEVEL=debug)
+	debugLogger := logging.NewLoggerWithSystem(config.LoggingConfig{
+		Level:  "debug",
+		Format: "maven",
+	}, "debug")
 	debugLogger.Debug("Detailed trace information", "step", 1, "state", "initialized")
 }
