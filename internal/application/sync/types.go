@@ -10,7 +10,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
-	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -179,15 +178,15 @@ func NewOrchestrator(
 		if spl != nil && consolidator != nil {
 			orch.amazonHandler = handlers.NewAmazonHandler(
 				transactionMatcher,
-				&consolidatorAdapter{consolidator},
-				&splitterAdapter{spl},
+				consolidator,
+				spl,
 				mAdapter,
 				logger,
 			)
 			orch.walmartHandler = handlers.NewWalmartHandler(
 				transactionMatcher,
-				&consolidatorAdapter{consolidator},
-				&splitterAdapter{spl},
+				consolidator,
+				spl,
 				mAdapter,
 				logger,
 			)
@@ -195,7 +194,7 @@ func NewOrchestrator(
 		if spl != nil {
 			orch.simpleHandler = handlers.NewSimpleHandler(
 				transactionMatcher,
-				&splitterAdapter{spl},
+				spl,
 				mAdapter,
 				logger,
 			)
@@ -282,47 +281,6 @@ func (o *Orchestrator) applySyncMetadataConfig() {
 	if o.simpleHandler != nil {
 		o.simpleHandler.SetSyncMetadata(o.syncMeta)
 	}
-}
-
-// consolidatorAdapter wraps Consolidator to implement handlers.TransactionConsolidator
-type consolidatorAdapter struct {
-	consolidator *Consolidator
-}
-
-func (a *consolidatorAdapter) ConsolidateTransactions(ctx context.Context, transactions []*monarch.Transaction, order providers.Order, dryRun bool) (*handlers.ConsolidationResult, error) {
-	result, err := a.consolidator.ConsolidateTransactions(ctx, transactions, order, dryRun)
-	if err != nil {
-		return nil, err
-	}
-	return &handlers.ConsolidationResult{
-		ConsolidatedTransaction: result.ConsolidatedTransaction,
-		FailedDeletions:         result.FailedDeletions,
-	}, nil
-}
-
-// splitterAdapter wraps splitter.Splitter to implement handlers.CategorySplitter
-type splitterAdapter struct {
-	splitter *splitter.Splitter
-}
-
-func (a *splitterAdapter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
-	return a.splitter.CreateSplits(ctx, order, transaction, catCategories, monarchCategories)
-}
-
-func (a *splitterAdapter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
-	return a.splitter.GetSingleCategoryInfo(ctx, order, categories)
-}
-
-func (a *splitterAdapter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
-	return a.splitter.SplitOrder(ctx, order, transaction, catCategories, monarchCategories)
-}
-
-func (a *splitterAdapter) BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error) {
-	return a.splitter.BuildSplitResult(order, transaction, items, categorizations)
-}
-
-func (a *splitterAdapter) IncludeOrderLinks() bool {
-	return a.splitter.IncludeOrderLinks()
 }
 
 func syncMonarchRetryPolicy() clients.MonarchRetryPolicy {

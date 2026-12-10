@@ -70,8 +70,8 @@ func newReviewTestOrchestrator(store storage.Repository, llm *stubLLMChat, hm *s
 	cat := categorizer.NewCategorizer(llm, catCache, "test-model")
 	spl := splitter.NewSplitter(cat)
 	m := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
-	simple := handlers.NewSimpleHandler(m, &splitterAdapter{spl}, hm, logger)
-	amazon := handlers.NewAmazonHandler(m, nil, &splitterAdapter{spl}, hm, logger)
+	simple := handlers.NewSimpleHandler(m, spl, hm, logger)
+	amazon := handlers.NewAmazonHandler(m, nil, spl, hm, logger)
 	return &Orchestrator{
 		splitter:             spl,
 		matcher:              m,
@@ -499,7 +499,7 @@ func TestNewOrchestrator_PropagatesCategorizerReviewThreshold(t *testing.T) {
 
 	// Replace simpleHandler monarch client with stub to avoid real HTTP calls, keeping syncMeta from NewOrchestrator.
 	hm := &stubHandlerMonarch{}
-	orch.simpleHandler = handlers.NewSimpleHandler(orch.matcher, &splitterAdapter{orch.splitter}, hm, reconciliationTestLogger())
+	orch.simpleHandler = handlers.NewSimpleHandler(orch.matcher, orch.splitter, hm, reconciliationTestLogger())
 	orch.applySyncMetadataConfig()
 
 	prompted := false
