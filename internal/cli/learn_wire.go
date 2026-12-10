@@ -21,11 +21,11 @@ func RunLearnWithConfig(ctx context.Context, cfg *config.Config, logger *slog.Lo
 	}
 	defer func() { _ = store.Close() }()
 
-	monarchClient, err := clients.NewMonarchOnly(cfg, logger)
+	monarchClient, err := clients.NewMonarchClient(cfg, logger)
 	if err != nil {
 		return err
 	}
-	rules, err := clients.CompileRules(cfg.Categorizer.Rules)
+	rules, err := clients.CompileCategorizerRules(cfg.Categorizer.Rules)
 	if err != nil {
 		return fmt.Errorf("invalid categorizer rules: %w", err)
 	}

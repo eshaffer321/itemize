@@ -12,6 +12,31 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-09: Missing Anthropic redirect/cleartext/error-sanitization guards and duplicated HTTP security primitives (issue #219)
+
+**Description:**
+URL validation, redirect hygiene, endpoint redaction, loopback detection, and transport error sanitization were copy-pasted with diverging behavior across HTTP client packages—and completely missing in `internal/adapters/clients/anthropic/client.go`:
+1. `anthropic.Client` constructed a bare `&http.Client` with no redirect policy. Unlike `Authorization`, Go's `net/http` does not strip `x-api-key` on cross-origin redirects, allowing a custom endpoint redirect to leak `x-api-key` or downgrade HTTPS to HTTP.
+2. `anthropic.Client` performed no non-loopback cleartext `http://` check, concatenated paths/queries directly onto `c.baseURL`, and returned unsanitized `*url.Error` values containing query credentials and raw redirect `Location` headers.
+3. Redirect guards, cleartext checks, `sanitizeTransportError`, `FormatEndpoint`, and `IsLoopbackHost` were duplicated across `openai`, `openrouter`, `localprobe`, `oauth`, `clients`, and `api` with diverging invalid-URL and recursion behavior, alongside dead legacy client entrypoints and one-line pass-through aliases.
+
+**Test Case:**
+- `internal/adapters/clients/anthropic/client_test.go` (`TestClient_HTTPSecurity`: cross-origin `x-api-key` redirect rejection, HTTPS-to-HTTP downgrade rejection, same-origin redirect `Referer` stripping, non-loopback `http://` rejection before dialing, invalid-scheme credential redaction, transport/Location error sanitization, and percent-encoded path + query preservation)
+- `internal/adapters/clients/httpsec/httpsec_test.go` (`TestIsLoopbackHost`, `TestWrapSafeClientAndCheckSafeRedirect`, `TestSecureEndpointURL`, `TestFormatEndpoint`, `TestSanitizeTransportError`)
+
+**Root Cause:**
+Each new HTTP adapter copied or omitted URL and redirect safety helpers instead of sharing a single transport security package.
+
+**Fix Applied:**
+- Added `internal/adapters/clients/httpsec` providing `IsLoopbackHost` (`netip.ParseAddr().Unmap()`), `NewSafeClient`/`WrapSafeClient`/`CheckSafeRedirect` (guarding `Authorization`, `x-api-key`, and URL userinfo; blocking HTTPS downgrades; stripping `Referer`), `SecureEndpointURL` (blocking non-loopback cleartext `http://` and preserving percent-encoded paths), `FormatEndpoint` (consistent `<invalid endpoint>` redaction), and recursive `SanitizeTransportError` (with `Location header` scrubbing).
+- Wired `anthropic`, `openai`, `openrouter`, `localprobe`, `oauth`, `clients`, and `api` through `httpsec`.
+- Removed dead legacy entrypoints (`NewClients`, `NewClientsWithCache`, `SelectLLM`, `HealthCheckLLM`, `unwrapLLMClient`) and pass-through aliases (`NewMonarchOnly`, `CompileRules`, `FilterMonarchCategories`), migrating callers and tests to `NewClientsWithOptions`, `SelectBackend`, `NewMonarchClient`, `CompileCategorizerRules`, and `EligibleCategories`.
+
+**Verification:**
+- `TestClient_HTTPSecurity` failed before the fix (following cross-origin redirects with `x-api-key`, downgrading HTTPS→HTTP, dialing cleartext remote URLs, and leaking credentials in transport errors) and passes after it alongside `go test -race ./...`, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
 ### 2026-12-09: Localhost CSRF on `/api/sync` writes, broken `SyncHandler` 409 error codes, and `TransactionsHandler` contract drift (issue #218)
 
 **Description:**

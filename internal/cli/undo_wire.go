@@ -36,7 +36,7 @@ func RunUndoWithConfig(ctx context.Context, cfg *config.Config, logger *slog.Log
 	}
 	defer func() { _ = store.Close() }()
 
-	monarchClient, err := clients.NewMonarchOnly(cfg, logger)
+	monarchClient, err := clients.NewMonarchClient(cfg, logger)
 	if err != nil {
 		return err
 	}

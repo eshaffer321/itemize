@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/handlers"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
 	"github.com/eshaffer321/itemize/internal/application/service"
@@ -60,12 +61,7 @@ func (c Config) ListenAddr() string {
 
 // IsLoopbackHost reports whether host resolves syntactically to a loopback target.
 func IsLoopbackHost(host string) bool {
-	h := normalizeHost(host)
-	if strings.EqualFold(h, "localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(h)
-	return err == nil && addr.Unmap().IsLoopback()
+	return httpsec.IsLoopbackHost(normalizeHost(host))
 }
 
 // Server is the HTTP API server.

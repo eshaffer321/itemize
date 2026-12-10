@@ -8,13 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
@@ -46,7 +46,7 @@ func NewClientWithBaseURL(apiKey, baseURL string) *Client {
 	return &Client{
 		apiKey:     trimmedKey,
 		baseURL:    strings.TrimRight(trimmedURL, "/"),
-		httpClient: newHTTPClient(trimmedKey, 30*time.Second),
+		httpClient: httpsec.NewSafeClient(30*time.Second, "OpenAI", trimmedKey != ""),
 	}
 }
 
@@ -66,24 +66,9 @@ func (c *Client) SetTimeout(timeout time.Duration) {
 	if c == nil || timeout <= 0 {
 		return
 	}
-	if c.httpClient == nil {
-		c.httpClient = newHTTPClient(c.apiKey, timeout)
-		return
-	}
-	copied := *c.httpClient
-	copied.Timeout = timeout
-	origCheck := copied.CheckRedirect
-	apiKey := c.apiKey
-	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := checkSafeRedirect(apiKey, req, via); err != nil {
-			return err
-		}
-		if origCheck != nil {
-			return origCheck(req, via)
-		}
-		return nil
-	}
-	c.httpClient = &copied
+	wrapped := httpsec.WrapSafeClient(c.httpClient, timeout, "OpenAI", c.apiKey != "")
+	wrapped.Timeout = timeout
+	c.httpClient = wrapped
 }
 
 // WithTimeout updates the underlying HTTP client timeout while preserving the
@@ -174,79 +159,6 @@ func (c *Client) applyExtraHeaders(req *http.Request) {
 	}
 }
 
-func newHTTPClient(apiKey string, timeout time.Duration) *http.Client {
-	return &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return checkSafeRedirect(apiKey, req, via)
-		},
-	}
-}
-
-func checkSafeRedirect(apiKey string, req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
-	}
-	// Never forward Referer on redirects so query params on a custom
-	// OPENAI_BASE_URL cannot leak to another origin.
-	req.Header.Del("Referer")
-	if len(via) > 0 {
-		credentialed := apiKey != "" || hasRequestCredentials(via[0], req)
-		if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
-			!strings.EqualFold(req.URL.Scheme, "https") {
-			if credentialed {
-				return errors.New("refusing to redirect credential-bearing OpenAI request from https to non-https")
-			}
-			return errors.New("refusing to redirect OpenAI request from https to non-https")
-		}
-		if credentialed && !sameOrigin(via[0].URL, req.URL) {
-			return errors.New("refusing to redirect credential-bearing OpenAI request to a different origin")
-		}
-	}
-	return nil
-}
-
-func hasRequestCredentials(initial, next *http.Request) bool {
-	if initial != nil {
-		if (initial.URL != nil && initial.URL.User != nil) || initial.Header.Get("Authorization") != "" {
-			return true
-		}
-	}
-	if next != nil {
-		if (next.URL != nil && next.URL.User != nil) || next.Header.Get("Authorization") != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	if !strings.EqualFold(a.Scheme, b.Scheme) {
-		return false
-	}
-	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
-		return false
-	}
-	return normalizedPort(a) == normalizedPort(b)
-}
-
-func normalizedPort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		return "443"
-	case "http":
-		return "80"
-	default:
-		return ""
-	}
-}
-
 // BaseURL returns the normalized base URL targeted by this client.
 func (c *Client) BaseURL() string {
 	if c == nil {
@@ -277,7 +189,7 @@ func (c *Client) Endpoint() string {
 	if c == nil || c.IsDefaultEndpoint() {
 		return ""
 	}
-	return sanitizeEndpointURL(c.baseURL)
+	return httpsec.FormatEndpoint(c.baseURL)
 }
 
 // CheckOffline verifies local client configuration without making network requests.
@@ -292,23 +204,6 @@ func (c *Client) CheckOffline() (string, error) {
 		return "custom endpoint configured (offline)", nil
 	}
 	return "", errors.New("OPENAI_API_KEY is not set")
-}
-
-func sanitizeEndpointURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return ""
-	}
-	cleaned := url.URL{
-		Scheme: strings.ToLower(u.Scheme),
-		Host:   u.Host,
-		Path:   strings.TrimRight(u.Path, "/"),
-	}
-	return cleaned.String()
 }
 
 // isReasoningModel reports whether model is a GPT-5-or-later reasoning model,
@@ -348,7 +243,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(requestBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", sanitizeTransportError(err))
+		return nil, fmt.Errorf("failed to create request: %w", httpsec.SanitizeTransportError(err))
 	}
 	c.applyExtraHeaders(req)
 	req.Header.Set("Content-Type", "application/json")
@@ -358,7 +253,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to make request: %w", sanitizeTransportError(err))
+		return nil, fmt.Errorf("failed to make request: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -387,7 +282,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", sanitizeTransportError(err))
+		return fmt.Errorf("failed to create request: %w", httpsec.SanitizeTransportError(err))
 	}
 	c.applyExtraHeaders(req)
 	if c.apiKey != "" {
@@ -396,7 +291,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to make request: %w", sanitizeTransportError(err))
+		return fmt.Errorf("failed to make request: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -411,74 +306,11 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 }
 
 func (c *Client) endpointURL(suffix string) (string, error) {
-	u, err := url.Parse(c.baseURL)
-	if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
-		return "", errors.New("invalid OPENAI_BASE_URL: must be an http:// or https:// URL with a host")
-	}
-	if strings.EqualFold(u.Scheme, "http") && !IsLoopbackHost(u.Hostname()) {
-		if c.apiKey != "" {
-			return "", errors.New("refusing to send OPENAI_API_KEY over unencrypted http:// OPENAI_BASE_URL — use https:// or remove OPENAI_API_KEY for keyless local endpoints")
-		}
-		if u.User != nil || u.RawQuery != "" {
-			return "", errors.New("refusing to send credentials or query parameters over unencrypted http:// OPENAI_BASE_URL — use https:// for remote endpoints")
-		}
-	}
-	escapedBase := strings.TrimRight(u.EscapedPath(), "/")
-	u.RawPath = escapedBase + suffix
-	u.Path = strings.TrimRight(u.Path, "/") + suffix
-	u.Fragment = ""
-	return u.String(), nil
-}
-
-// IsLoopbackHost reports whether host is localhost or a loopback IP literal.
-func IsLoopbackHost(host string) bool {
-	h := strings.TrimSpace(host)
-	if strings.EqualFold(h, "localhost") {
-		return true
-	}
-	ip := net.ParseIP(h)
-	return ip != nil && ip.IsLoopback()
-}
-
-func sanitizeTransportError(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.URL != "" {
-		inner := sanitizeInnerTransportError(urlErr.Err)
-		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
-			cleaned := url.URL{
-				Scheme: parsed.Scheme,
-				Host:   parsed.Host,
-				Path:   parsed.Path,
-			}
-			return &url.Error{
-				Op:  urlErr.Op,
-				URL: cleaned.String(),
-				Err: inner,
-			}
-		}
-		return &url.Error{
-			Op:  urlErr.Op,
-			URL: "<redacted>",
-			Err: inner,
-		}
-	}
-	return err
-}
-
-func sanitizeInnerTransportError(err error) error {
-	if err == nil {
-		return nil
-	}
-	// Preserve timeout/cancellation and typed network errors, while scrubbing
-	// raw redirect Location headers that may carry query credentials.
-	if strings.Contains(strings.ToLower(err.Error()), "location header") {
-		return errors.New("invalid redirect Location header")
-	}
-	var nested *url.Error
-	if errors.As(err, &nested) {
-		return sanitizeTransportError(nested)
-	}
-	return err
+	return httpsec.SecureEndpointURL(c.baseURL, suffix, httpsec.EndpointOptions{
+		Label:       "OPENAI_BASE_URL",
+		SecretLabel: "OPENAI_API_KEY",
+		HasSecret:   c.apiKey != "",
+	})
 }
 
 func parseAPIError(statusCode int, headers http.Header, body []byte) error {

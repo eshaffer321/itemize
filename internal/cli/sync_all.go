@@ -153,7 +153,7 @@ func RunMultiSyncCommand(
 			if err != nil {
 				return sync.PreflightSummary{}, err
 			}
-			eligible := sync.FilterMonarchCategories(cats, serviceClients.ExcludeCategories)
+			eligible := clients.EligibleCategories(cats, serviceClients.ExcludeCategories)
 			return sync.PreflightSummary{
 				TotalCategories:    len(cats),
 				EligibleCategories: len(eligible),

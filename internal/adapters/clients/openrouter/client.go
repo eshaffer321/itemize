@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -96,8 +97,8 @@ func NewClientWithOptions(apiKey string, opts ClientOptions) *Client {
 	if model == "" {
 		model = DefaultModel
 	}
-	keyHTTPClient := wrapSafeHTTPClient(opts.HTTPClient, trimmedKey != "", defaultKeyCheckTimeout)
-	chatHTTPClient := wrapSafeHTTPClient(opts.HTTPClient, trimmedKey != "", defaultChatTimeout)
+	keyHTTPClient := httpsec.WrapSafeClient(opts.HTTPClient, defaultKeyCheckTimeout, "OpenRouter", trimmedKey != "")
+	chatHTTPClient := httpsec.WrapSafeClient(opts.HTTPClient, defaultChatTimeout, "OpenRouter", trimmedKey != "")
 	oa := openaiclient.NewClientWithBaseURL(trimmedKey, baseURL).WithHeaders(attributionHeaders())
 	oa.SetHTTPClient(chatHTTPClient)
 	return &Client{
@@ -126,89 +127,6 @@ func applyAttributionHeaders(req *http.Request) {
 	req.Header.Set("HTTP-Referer", AppReferer)
 	req.Header.Set("X-OpenRouter-Title", AppTitle)
 	req.Header.Set("X-Title", AppTitle)
-}
-
-func wrapSafeHTTPClient(supplied *http.Client, credentialed bool, timeout time.Duration) *http.Client {
-	if supplied == nil {
-		return newSafeHTTPClient(credentialed, timeout)
-	}
-	copied := *supplied
-	origCheck := supplied.CheckRedirect
-	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if err := enforceSafeRedirect(credentialed, req, via); err != nil {
-			return err
-		}
-		if origCheck != nil {
-			return origCheck(req, via)
-		}
-		return nil
-	}
-	return &copied
-}
-
-func newSafeHTTPClient(credentialed bool, timeout time.Duration) *http.Client {
-	return &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return enforceSafeRedirect(credentialed, req, via)
-		},
-	}
-}
-
-func enforceSafeRedirect(credentialed bool, req *http.Request, via []*http.Request) error {
-	if len(via) >= 10 {
-		return errors.New("stopped after 10 redirects")
-	}
-	req.Header.Del("Referer")
-	if len(via) > 0 {
-		hasCreds := credentialed || hasRequestCredentials(via[0], req)
-		if strings.EqualFold(via[len(via)-1].URL.Scheme, "https") &&
-			!strings.EqualFold(req.URL.Scheme, "https") {
-			if hasCreds {
-				return errors.New("refusing to redirect credential-bearing OpenRouter request from https to non-https")
-			}
-			return errors.New("refusing to redirect OpenRouter request from https to non-https")
-		}
-		if hasCreds && !sameOrigin(via[0].URL, req.URL) {
-			return errors.New("refusing to redirect credential-bearing OpenRouter request to a different origin")
-		}
-	}
-	return nil
-}
-
-func hasRequestCredentials(initial, next *http.Request) bool {
-	for _, r := range []*http.Request{initial, next} {
-		if r == nil {
-			continue
-		}
-		if (r.URL != nil && r.URL.User != nil) || r.Header.Get("Authorization") != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func sameOrigin(a, b *url.URL) bool {
-	if a == nil || b == nil {
-		return false
-	}
-	return strings.EqualFold(a.Scheme, b.Scheme) &&
-		strings.EqualFold(a.Hostname(), b.Hostname()) &&
-		normalizedPort(a) == normalizedPort(b)
-}
-
-func normalizedPort(u *url.URL) string {
-	if p := u.Port(); p != "" {
-		return p
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "https":
-		return "443"
-	case "http":
-		return "80"
-	default:
-		return ""
-	}
 }
 
 // BaseURL returns the normalized base URL targeted by this client.
@@ -241,16 +159,7 @@ func (c *Client) Endpoint() string {
 	if c == nil || c.IsDefaultEndpoint() {
 		return ""
 	}
-	u, err := url.Parse(strings.TrimSpace(c.baseURL))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return ""
-	}
-	cleaned := url.URL{
-		Scheme: strings.ToLower(u.Scheme),
-		Host:   u.Host,
-		Path:   strings.TrimRight(u.Path, "/"),
-	}
-	return cleaned.String()
+	return httpsec.FormatEndpoint(c.baseURL)
 }
 
 // CheckOffline verifies local OpenRouter configuration without making network requests.
@@ -279,21 +188,21 @@ func (c *Client) CheckKey(ctx context.Context) (*KeyInfo, error) {
 	if c.apiKey == "" {
 		return nil, errors.New("OpenRouter API key is not set — run 'itemize auth login openrouter' or set OPENROUTER_API_KEY")
 	}
-	endpoint, err := secureEndpointURL(c.baseURL, "/key", true)
+	endpoint, err := openRouterEndpointURL(c.baseURL, "/key")
 	if err != nil {
 		return nil, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create OpenRouter key check request: %w", sanitizeTransportError(err))
+		return nil, fmt.Errorf("failed to create OpenRouter key check request: %w", httpsec.SanitizeTransportError(err))
 	}
 	applyAttributionHeaders(req)
 	req.Header.Set("Authorization", "Bearer "+c.apiKey)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to check OpenRouter key: %w", sanitizeTransportError(err))
+		return nil, fmt.Errorf("failed to check OpenRouter key: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -557,50 +466,11 @@ func parseJSONCode(raw json.RawMessage) string {
 	return trimmed
 }
 
-func secureEndpointURL(baseURL, suffix string, hasSecret bool) (string, error) {
-	u, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
-		return "", errors.New("invalid OpenRouter base URL: must be an http:// or https:// URL with a host")
-	}
-	if strings.EqualFold(u.Scheme, "http") && !openaiclient.IsLoopbackHost(u.Hostname()) {
-		if hasSecret {
-			return "", errors.New("refusing to send OpenRouter credentials over unencrypted http:// — use https://")
-		}
-		if u.User != nil || u.RawQuery != "" {
-			return "", errors.New("refusing to send credentials or query parameters over unencrypted http:// — use https://")
-		}
-	}
-	escapedBase := strings.TrimRight(u.EscapedPath(), "/")
-	u.RawPath = escapedBase + suffix
-	u.Path = strings.TrimRight(u.Path, "/") + suffix
-	u.Fragment = ""
-	return u.String(), nil
-}
-
-func sanitizeTransportError(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) && urlErr.URL != "" {
-		inner := urlErr.Err
-		if inner != nil && strings.Contains(strings.ToLower(inner.Error()), "location header") {
-			inner = errors.New("invalid redirect Location header")
-		}
-		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil {
-			cleaned := url.URL{
-				Scheme: parsed.Scheme,
-				Host:   parsed.Host,
-				Path:   parsed.Path,
-			}
-			return &url.Error{
-				Op:  urlErr.Op,
-				URL: cleaned.String(),
-				Err: inner,
-			}
-		}
-		return &url.Error{
-			Op:  urlErr.Op,
-			URL: "<redacted>",
-			Err: inner,
-		}
-	}
-	return err
+func openRouterEndpointURL(baseURL, suffix string) (string, error) {
+	return httpsec.SecureEndpointURL(baseURL, suffix, httpsec.EndpointOptions{
+		Label:              "OpenRouter base URL",
+		SecretLabel:        "OpenRouter credentials",
+		HasSecret:          true,
+		DisallowRemoteHTTP: true,
+	})
 }

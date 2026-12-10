@@ -11,6 +11,7 @@ import (
 
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
 	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	openrouterclient "github.com/eshaffer321/itemize/internal/adapters/clients/openrouter"
@@ -561,11 +562,13 @@ func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, l
 	}
 	baseURL := defaultGeminiBaseURL
 	if baseURLRaw != "" {
-		normalized, _, urlErr := resolveOpenAIBaseURL(baseURLRaw, true)
+		normalized, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
+			Label:       fmt.Sprintf("saved %s base URL (Record.BaseURL)", providerGemini),
+			SecretLabel: "GEMINI_API_KEY",
+			HasSecret:   true,
+		})
 		if urlErr != nil {
-			reason := strings.TrimPrefix(urlErr.Error(), "invalid OPENAI_BASE_URL: ")
-			reason = strings.ReplaceAll(reason, "OPENAI_API_KEY", "GEMINI_API_KEY")
-			return nil, nil, "", fmt.Errorf("invalid saved %s base URL (Record.BaseURL): %s", providerGemini, reason)
+			return nil, nil, "", urlErr
 		}
 		baseURL = normalized
 	}
@@ -619,12 +622,14 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 	if baseURLRaw == "" {
 		baseURLRaw = defaultBaseURL
 	}
-	baseURL, _, urlErr := resolveOpenAIBaseURL(baseURLRaw, false)
+	label := "OPENAI_BASE_URL"
+	if baseURLSource == CredentialSourceAuthStore {
+		label = fmt.Sprintf("saved %s base URL (Record.BaseURL)", provider)
+	}
+	baseURL, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
+		Label: label,
+	})
 	if urlErr != nil {
-		if baseURLSource == CredentialSourceAuthStore {
-			reason := strings.TrimPrefix(urlErr.Error(), "invalid OPENAI_BASE_URL: ")
-			return nil, nil, "", fmt.Errorf("invalid saved %s base URL (Record.BaseURL): %s", provider, reason)
-		}
 		return nil, nil, "", urlErr
 	}
 
@@ -699,7 +704,7 @@ func (b *chatDiagnosticBackend) Endpoint() string {
 	}
 	if r, ok := b.raw.(baseURLReporter); ok {
 		if baseURL := r.BaseURL(); IsCustomOpenAIBaseURL(baseURL) {
-			return FormatEndpointForDisplay(baseURL)
+			return httpsec.FormatEndpoint(baseURL)
 		}
 	}
 	return ""
@@ -764,13 +769,6 @@ func (b *chatDiagnosticBackend) OnlineWarnings() []string {
 		return r.OnlineWarnings()
 	}
 	return nil
-}
-
-func (b *chatDiagnosticBackend) unwrapLLMClient() LLMClient {
-	if b == nil {
-		return nil
-	}
-	return b.raw
 }
 
 // SelectBackend resolves the configured categorization backend, any non-fatal

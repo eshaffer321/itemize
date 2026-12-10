@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/url"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 )
 
 const browserLaunchGracePeriod = 300 * time.Millisecond
@@ -98,11 +99,7 @@ func validateBrowserURL(raw string) (string, error) {
 	case "https":
 		return trimmed, nil
 	case "http":
-		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-		if host == "localhost" {
-			return trimmed, nil
-		}
-		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		if httpsec.IsLoopbackHost(u.Hostname()) {
 			return trimmed, nil
 		}
 		return "", fmt.Errorf("refusing to open non-loopback http:// URL in browser")

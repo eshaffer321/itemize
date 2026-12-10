@@ -77,7 +77,7 @@ func ConfigureReviewFromConfig(opts *sync.Options, flags SyncFlags, cfgRules []c
 	if !flags.Interactive && !flags.ReviewLow {
 		return false
 	}
-	rules, err := clients.CompileRules(cfgRules)
+	rules, err := clients.CompileCategorizerRules(cfgRules)
 	if err != nil && logger != nil {
 		logger.Warn("Could not compile categorization rules for review warnings", "error", err)
 	}

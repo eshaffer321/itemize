@@ -549,6 +549,11 @@ func TestClient_EndpointAndCheckOffline(t *testing.T) {
 		assert.Equal(t, "key configured (offline)", detail)
 	})
 
+	t.Run("invalid custom endpoint returns redacted placeholder", func(t *testing.T) {
+		c := NewClientWithBaseURL("sk-custom", "http://user:secret@host:notaport/v1")
+		assert.Equal(t, "<invalid endpoint>", c.Endpoint())
+	})
+
 	t.Run("nil client is safe", func(t *testing.T) {
 		var c *Client
 		assert.False(t, c.IsDefaultEndpoint())

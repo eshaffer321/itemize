@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	"github.com/eshaffer321/itemize/internal/application/auth"
@@ -87,10 +88,7 @@ func NewSIWCAuthProvider(opts SIWCOptions) *SIWCAuthProvider {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = newHTTPClient("siwc", 30*time.Second)
-	}
+	httpClient := httpsec.WrapSafeClient(opts.HTTPClient, 30*time.Second, "OpenAI", true)
 	return &SIWCAuthProvider{
 		authBaseURL: authBaseURL,
 		apiBaseURL:  apiBaseURL,
@@ -335,18 +333,12 @@ func NewSIWCClient(opts SIWCOptions) *SIWCClient {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	httpClient := opts.HTTPClient
-	if httpClient == nil {
-		httpClient = newHTTPClient("siwc", 30*time.Second)
+	httpClient := httpsec.WrapSafeClient(opts.HTTPClient, 30*time.Second, "OpenAI", true)
+	streamBase := opts.StreamHTTPClient
+	if streamBase == nil {
+		streamBase = opts.HTTPClient
 	}
-	streamClient := opts.StreamHTTPClient
-	if streamClient == nil {
-		if opts.HTTPClient != nil {
-			streamClient = opts.HTTPClient
-		} else {
-			streamClient = newHTTPClient("siwc", 120*time.Second)
-		}
-	}
+	streamClient := httpsec.WrapSafeClient(streamBase, 120*time.Second, "OpenAI", true)
 	return &SIWCClient{
 		store:            opts.Store,
 		model:            strings.TrimSpace(opts.Model),
@@ -374,7 +366,7 @@ func (c *SIWCClient) Endpoint() string {
 		u.Fragment == "" {
 		return ""
 	}
-	return sanitizeEndpointURL(c.apiBaseURL)
+	return httpsec.FormatEndpoint(c.apiBaseURL)
 }
 
 // CheckOffline validates local SIWC credentials and required scopes without network calls.
@@ -502,7 +494,7 @@ func (c *SIWCClient) doResponsesRequest(ctx context.Context, token string, bodyB
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to create responses request: %w", sanitizeTransportError(err))
+		return "", 0, fmt.Errorf("failed to create responses request: %w", httpsec.SanitizeTransportError(err))
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
@@ -510,7 +502,7 @@ func (c *SIWCClient) doResponsesRequest(ctx context.Context, token string, bodyB
 
 	resp, err := c.streamHTTPClient.Do(httpReq)
 	if err != nil {
-		return "", 0, fmt.Errorf("failed to make responses request: %w", sanitizeTransportError(err))
+		return "", 0, fmt.Errorf("failed to make responses request: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -696,9 +688,7 @@ func postSIWCTokenRequest(ctx context.Context, httpClient *http.Client, authBase
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if httpClient == nil {
-		httpClient = newHTTPClient("siwc", 30*time.Second)
-	}
+	httpClient = httpsec.WrapSafeClient(httpClient, 30*time.Second, "OpenAI", true)
 	endpoint, err := siwcEndpointURL(authBaseURL, siwcTokenPath, true)
 	if err != nil {
 		return siwcTokenResponse{}, err
@@ -706,14 +696,14 @@ func postSIWCTokenRequest(ctx context.Context, httpClient *http.Client, authBase
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {
-		return siwcTokenResponse{}, fmt.Errorf("create ChatGPT token request: %w", sanitizeTransportError(err))
+		return siwcTokenResponse{}, fmt.Errorf("create ChatGPT token request: %w", httpsec.SanitizeTransportError(err))
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return siwcTokenResponse{}, fmt.Errorf("ChatGPT token request failed: %w", sanitizeTransportError(err))
+		return siwcTokenResponse{}, fmt.Errorf("ChatGPT token request failed: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

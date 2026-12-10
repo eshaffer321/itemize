@@ -302,7 +302,6 @@ func TestChatDiagnosticBackend_StructuralDelegationAndRetries(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "proxy token configured (offline)", detail)
 		assert.Equal(t, 1, raw.offlineCalls)
-		assert.Same(t, raw, backend.unwrapLLMClient())
 		require.NoError(t, backend.HealthCheck(context.Background()))
 	})
 
@@ -358,14 +357,13 @@ func TestChatDiagnosticBackend_StructuralDelegationAndRetries(t *testing.T) {
 	t.Run("nil safety", func(t *testing.T) {
 		var nilBackend *chatDiagnosticBackend
 		assert.Equal(t, "", nilBackend.Endpoint())
-		assert.Nil(t, nilBackend.unwrapLLMClient())
 		_, err := nilBackend.CheckOffline()
 		require.Error(t, err)
 		require.Error(t, nilBackend.HealthCheck(context.Background()))
 	})
 }
 
-func TestCategorizerFixHint_AndHealthCheckLLM(t *testing.T) {
+func TestCategorizerFixHint_AndBackendHealthCheck(t *testing.T) {
 	t.Run("CategorizerFixHint covers all branches", func(t *testing.T) {
 		clearLLMEnv(t)
 		assert.Contains(t, CategorizerFixHint(nil), "OPENAI_API_KEY")
@@ -389,7 +387,7 @@ func TestCategorizerFixHint_AndHealthCheckLLM(t *testing.T) {
 		}), "valid http:// or https:// URL")
 	})
 
-	t.Run("HealthCheckLLM delegates to SelectBackend", func(t *testing.T) {
+	t.Run("SelectBackend HealthCheck verifies custom OpenAI endpoint", func(t *testing.T) {
 		clearLLMEnv(t)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/v1/models", r.URL.Path)
@@ -401,11 +399,12 @@ func TestCategorizerFixHint_AndHealthCheckLLM(t *testing.T) {
 		cfg := &config.Config{
 			OpenAI: config.OpenAIConfig{BaseURL: srv.URL + "/v1", Model: "local-model"},
 		}
-		provider, model, warnings, err := HealthCheckLLM(t.Context(), cfg)
+		backend, warnings, _, err := SelectBackend(cfg, discardLogger())
 		require.NoError(t, err)
-		assert.Equal(t, "openai", provider)
-		assert.Equal(t, "local-model", model)
+		assert.Equal(t, "openai", backend.Info().Provider)
+		assert.Equal(t, "local-model", backend.Info().Model)
 		assert.Empty(t, warnings)
+		require.NoError(t, backend.HealthCheck(t.Context()))
 	})
 }
 
@@ -431,14 +430,6 @@ func TestSelectBackend_OpenAIDecisions(t *testing.T) {
 		detail, err := backend.CheckOffline()
 		require.NoError(t, err)
 		assert.Equal(t, "key configured (offline)", detail)
-
-		// SelectLLM returns clear guidance for non-ChatClient backends.
-		p, m, llmClient, _, err := SelectLLM(cfg)
-		require.Error(t, err)
-		assert.Nil(t, llmClient)
-		assert.Equal(t, "openai-decisions", p)
-		assert.Equal(t, "gpt-6-luna", m)
-		assert.Contains(t, err.Error(), "SelectBackend")
 	})
 
 	t.Run("explicit_review false switches DefaultReviewThreshold to 0.70 and custom base URL honors OPENAI_DECISIONS_MODEL", func(t *testing.T) {
