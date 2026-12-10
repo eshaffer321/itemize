@@ -524,7 +524,7 @@ func FprintSyncError(w io.Writer, prefix, provider, account, cookieFile string, 
 	} else {
 		_, _ = fmt.Fprintf(w, "Error: %v\n", err)
 	}
-	if errors.Is(err, procguard.ErrLocked) {
+	if errors.Is(err, procguard.ErrLocked) || sync.IsProviderBlockedFailure(err) {
 		return
 	}
 

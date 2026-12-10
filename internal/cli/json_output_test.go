@@ -2,9 +2,11 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	amazongo "github.com/eshaffer321/amazon-go"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -203,6 +205,59 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 			Errors:     []error{errors.New("order 123: unexpected parse failure")},
 		}
 		assert.Equal(t, ExitCodeError, exitCodeForProviderSync(res, "walmart"))
+	})
+
+	t.Run("Amazon ErrSignInRequired vs ErrBlocked exit codes and JSON auth_errors", func(t *testing.T) {
+		signInErr := fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired)
+		blockedErr := fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked)
+
+		assert.Equal(t, ExitCodeAuth, exitCodeForError(signInErr, "amazon"))
+		assert.Equal(t, ExitCodeError, exitCodeForError(blockedErr, "amazon"))
+
+		signInSE := classifyCLIError(signInErr, "amazon", "wife", "", "sync")
+		require.NotNil(t, signInSE)
+		assert.Equal(t, "provider_auth", signInSE.Kind)
+		assert.Equal(t, "itemize amazon setup -account wife", signInSE.Fix)
+
+		blockedSE := classifyCLIError(blockedErr, "amazon", "wife", "", "sync")
+		require.NotNil(t, blockedSE)
+		assert.Equal(t, "provider_blocked", blockedSE.Kind)
+		assert.Empty(t, blockedSE.Fix)
+
+		blockedMulti := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{
+				{
+					Target: targets.Target{Provider: "amazon", Account: "wife", DisplayName: "Amazon (wife)", Configured: true},
+					Err:    blockedErr,
+				},
+			},
+			FailedTargets: 1,
+		}
+		assert.Equal(t, ExitCodeError, exitCodeForMultiSync(blockedMulti))
+		blockedOut, err := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{DryRun: true, JSON: true}, blockedMulti, nil, now, time.Second)
+		require.NoError(t, err)
+		assert.Empty(t, blockedOut.ActionRequired.AuthErrors)
+		require.Len(t, blockedOut.Targets, 1)
+		require.NotNil(t, blockedOut.Targets[0].Error)
+		assert.Equal(t, "provider_blocked", blockedOut.Targets[0].Error.Kind)
+		assert.Empty(t, blockedOut.Targets[0].Error.Fix)
+
+		signInMulti := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{
+				{
+					Target:  targets.Target{Provider: "amazon", Account: "wife", DisplayName: "Amazon (wife)", Configured: true},
+					Err:     signInErr,
+					FixHint: "itemize amazon setup -account wife",
+				},
+			},
+			FailedTargets: 1,
+		}
+		assert.Equal(t, ExitCodeAuth, exitCodeForMultiSync(signInMulti))
+		signInOut, err := buildMultiSyncJSONOutput(cfg, MultiSyncFlags{DryRun: true, JSON: true}, signInMulti, nil, now, time.Second)
+		require.NoError(t, err)
+		require.Len(t, signInOut.ActionRequired.AuthErrors, 1)
+		assert.Equal(t, "provider_auth", signInOut.ActionRequired.AuthErrors[0].Kind)
+		assert.Equal(t, "itemize amazon setup -account wife", signInOut.ActionRequired.AuthErrors[0].Fix)
 	})
 
 	t.Run("provider error containing monarch auth yields ExitCodeAuth", func(t *testing.T) {

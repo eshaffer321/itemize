@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -388,6 +390,337 @@ func TestProvider_HealthCheckRewordsExpiredCookieError(t *testing.T) {
 	assert.NotContains(t, err.Error(), "cookies are expired")
 }
 
+func TestProvider_HealthCheckPreservesSignInAndBlockedSentinels(t *testing.T) {
+	t.Run("sign-in sentinel preserves errors.Is and rewords expired cookies", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			healthErr: fmt.Errorf("authentication failed: cookies are expired: %w", amazongo.ErrSignInRequired),
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		err := provider.HealthCheck(context.Background())
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, amazongo.ErrSignInRequired)
+		assert.True(t, IsSignInRequiredError(err))
+		assert.False(t, IsBlockedError(err))
+		assert.Contains(t, err.Error(), "amazon auth check failed:")
+		assert.Contains(t, err.Error(), "Amazon rejected the saved cookies or opened a sign-in page")
+		assert.Contains(t, err.Error(), "itemize amazon setup -account wife")
+		assert.NotContains(t, err.Error(), "cookies are expired")
+	})
+
+	t.Run("blocked sentinel does not claim auth failure or suggest setup", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			healthErr: fmt.Errorf("health check failed: unexpected status 503: %w", amazongo.ErrBlocked),
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		err := provider.HealthCheck(context.Background())
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, amazongo.ErrBlocked)
+		assert.True(t, IsBlockedError(err))
+		assert.False(t, IsSignInRequiredError(err))
+		assert.NotContains(t, err.Error(), "amazon auth check failed")
+		assert.NotContains(t, err.Error(), "itemize amazon setup")
+	})
+
+	t.Run("per-request HTTP timeout does not claim auth failure or suggest setup", func(t *testing.T) {
+		timeoutErr := fmt.Errorf("health check failed: %w", &url.Error{
+			Op:  "Get",
+			URL: "https://www.amazon.com/your-orders/orders",
+			Err: context.DeadlineExceeded,
+		})
+		client := &fakeAmazonClient{healthErr: timeoutErr}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		err := provider.HealthCheck(context.Background())
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.NotContains(t, err.Error(), "amazon auth check failed")
+		assert.NotContains(t, err.Error(), "itemize amazon setup")
+	})
+}
+
+func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
+	threeOrders := []*amazongo.Order{
+		{ID: "114-0000000-0000001", Date: time.Now(), Total: 10},
+		{ID: "114-0000000-0000002", Date: time.Now(), Total: 20},
+		{ID: "114-0000000-0000003", Date: time.Now(), Total: 30},
+	}
+
+	t.Run("ErrSignInRequired stops after 1 call and skips SaveCookies", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			orders: threeOrders,
+			fetchTransactionsErrByID: map[string]error{
+				"114-0000000-0000001": fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired),
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+
+		require.Error(t, err)
+		assert.Nil(t, orders)
+		assert.ErrorIs(t, err, amazongo.ErrSignInRequired)
+		assert.True(t, IsSignInRequiredError(err))
+		assert.False(t, IsBlockedError(err))
+		assert.Contains(t, err.Error(), "amazon auth check failed:")
+		assert.Contains(t, err.Error(), "itemize amazon setup -account wife")
+		assert.Equal(t, map[string]int{"114-0000000-0000001": 1}, client.transactionFetches)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("ErrBlocked stops after 1 call and skips SaveCookies", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			orders: threeOrders,
+			fetchTransactionsErrByID: map[string]error{
+				"114-0000000-0000001": fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked),
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+
+		require.Error(t, err)
+		assert.Nil(t, orders)
+		assert.ErrorIs(t, err, amazongo.ErrBlocked)
+		assert.True(t, IsBlockedError(err))
+		assert.False(t, IsSignInRequiredError(err))
+		assert.NotContains(t, err.Error(), "amazon auth check failed")
+		assert.NotContains(t, err.Error(), "itemize amazon setup")
+		assert.Equal(t, map[string]int{"114-0000000-0000001": 1}, client.transactionFetches)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("context.Canceled mid-loop aborts immediately instead of marking orders unavailable", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			orders: threeOrders,
+			fetchTransactionsErrByID: map[string]error{
+				"114-0000000-0000001": context.Canceled,
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+
+		require.Error(t, err)
+		assert.Nil(t, orders)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, map[string]int{"114-0000000-0000001": 1}, client.transactionFetches)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("canceled context between orders stops before fetching next order", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &fakeAmazonClient{
+			orders: threeOrders,
+			onFetchTransactions: func(orderID string) {
+				if orderID == "114-0000000-0000001" {
+					cancel()
+				}
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		require.Error(t, err)
+		assert.Nil(t, orders)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, map[string]int{"114-0000000-0000001": 1}, client.transactionFetches)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("per-request HTTP timeout with live ctx degrades per order instead of aborting FetchOrders", func(t *testing.T) {
+		perRequestTimeout := fmt.Errorf("failed to fetch transactions: %w", &url.Error{
+			Op:  "Get",
+			URL: "https://www.amazon.com/cpe/yourpayments/transactions",
+			Err: context.DeadlineExceeded,
+		})
+		client := &fakeAmazonClient{
+			orders: threeOrders[:2],
+			fetchTransactionsErrByID: map[string]error{
+				"114-0000000-0000001": perRequestTimeout,
+			},
+			transactionsByOrderID: map[string][]*amazongo.Transaction{
+				"114-0000000-0000002": {{Amount: 20, LastFour: "1211", Status: "Completed"}},
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		require.NoError(t, err)
+		require.Len(t, orders, 2)
+		assert.Equal(t, map[string]int{
+			"114-0000000-0000001": 1,
+			"114-0000000-0000002": 1,
+		}, client.transactionFetches)
+		assert.True(t, client.cookiesSaved)
+
+		_, err1 := orders[0].(*Order).GetFinalCharges()
+		assert.ErrorIs(t, err1, ErrTransactionsUnavailable)
+		assert.ErrorIs(t, err1, context.DeadlineExceeded)
+
+		charges2, err2 := orders[1].(*Order).GetFinalCharges()
+		require.NoError(t, err2)
+		assert.Equal(t, []float64{20}, charges2)
+	})
+
+	t.Run("expired caller ctx deadline aborts FetchOrders immediately before HealthCheck", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		client := &fakeAmazonClient{
+			orders: threeOrders,
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		require.Error(t, err)
+		assert.Nil(t, orders)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.False(t, client.healthChecked)
+		assert.Empty(t, client.transactionFetches)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("cancellation during sole order transaction fetch aborts without saving cookies", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &fakeAmazonClient{
+			orders: threeOrders[:1],
+			onFetchTransactions: func(string) {
+				cancel()
+			},
+			transactionsByOrderID: map[string][]*amazongo.Transaction{
+				"114-0000000-0000001": {{Amount: 10, LastFour: "1211", Status: "Completed"}},
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, orders)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("non-sentinel error after context cancel still aborts with ctx.Err", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &fakeAmazonClient{
+			orders: threeOrders,
+			onFetchTransactions: func(orderID string) {
+				if orderID == "114-0000000-0000001" {
+					cancel()
+				}
+			},
+			fetchTransactionsErrByID: map[string]error{
+				"114-0000000-0000001": errors.New("connection reset while canceling"),
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		require.Error(t, err)
+		assert.Nil(t, orders)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, map[string]int{"114-0000000-0000001": 1}, client.transactionFetches)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("client.FetchOrders returning non-fatal error wraps with prefix", func(t *testing.T) {
+		cause := errors.New("unexpected upstream EOF")
+		client := &fakeAmazonClient{fetchOrdersErr: cause}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		_, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, cause)
+		assert.Contains(t, err.Error(), "failed to fetch Amazon orders")
+		assert.False(t, IsSignInRequiredError(err))
+		assert.False(t, IsBlockedError(err))
+	})
+
+	t.Run("client.FetchOrders returning ErrSignInRequired or ErrBlocked wraps cleanly", func(t *testing.T) {
+		signInClient := &fakeAmazonClient{
+			fetchOrdersErr: fmt.Errorf("failed to fetch order details: %w", amazongo.ErrSignInRequired),
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, signInClient)
+		_, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, amazongo.ErrSignInRequired)
+		assert.Contains(t, err.Error(), "itemize amazon setup -account wife")
+		assert.False(t, signInClient.cookiesSaved)
+
+		blockedClient := &fakeAmazonClient{
+			fetchOrdersErr: fmt.Errorf("failed to fetch order details: %w", amazongo.ErrBlocked),
+		}
+		provider = NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, blockedClient)
+		_, err = provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, amazongo.ErrBlocked)
+		assert.NotContains(t, err.Error(), "itemize amazon setup")
+		assert.False(t, blockedClient.cookiesSaved)
+	})
+}
+
+func TestProvider_GetOrderDetailsFailsFastOnSignInAndBlocked(t *testing.T) {
+	t.Run("expired caller ctx aborts before FetchOrder", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		client := &fakeAmazonClient{}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		order, err := provider.GetOrderDetails(ctx, "114-1")
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, order)
+		assert.Empty(t, client.detailOrderID)
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("FetchOrder returns ErrBlocked", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			fetchOrderErr: fmt.Errorf("robot check: %w", amazongo.ErrBlocked),
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		order, err := provider.GetOrderDetails(context.Background(), "114-1")
+		require.Error(t, err)
+		assert.Nil(t, order)
+		assert.ErrorIs(t, err, amazongo.ErrBlocked)
+		assert.NotContains(t, err.Error(), "itemize amazon setup")
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("FetchTransactions returns ErrSignInRequired", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			detailOrder:          &amazongo.Order{ID: "114-1", Date: time.Now(), Total: 10},
+			fetchTransactionsErr: fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired),
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		order, err := provider.GetOrderDetails(context.Background(), "114-1")
+		require.Error(t, err)
+		assert.Nil(t, order)
+		assert.ErrorIs(t, err, amazongo.ErrSignInRequired)
+		assert.Contains(t, err.Error(), "itemize amazon setup -account wife")
+		assert.False(t, client.cookiesSaved)
+	})
+
+	t.Run("FetchTransactions returns ErrBlocked", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			detailOrder:          &amazongo.Order{ID: "114-1", Date: time.Now(), Total: 10},
+			fetchTransactionsErr: fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked),
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		order, err := provider.GetOrderDetails(context.Background(), "114-1")
+		require.Error(t, err)
+		assert.Nil(t, order)
+		assert.ErrorIs(t, err, amazongo.ErrBlocked)
+		assert.NotContains(t, err.Error(), "itemize amazon setup")
+		assert.False(t, client.cookiesSaved)
+	})
+}
+
 func TestProvider_GetOrderDetailsFetchesOrderWithTransactions(t *testing.T) {
 	client := &fakeAmazonClient{
 		detailOrder: &amazongo.Order{
@@ -525,19 +858,21 @@ func TestLoginCommandUsesExplicitCookieFile(t *testing.T) {
 }
 
 type fakeAmazonClient struct {
-	orders                []*amazongo.Order
-	transactionsByOrderID map[string][]*amazongo.Transaction
-	fetchOrdersErr        error
-	fetchTransactionsErr  error
-	fetchOptions          amazongo.FetchOptions
-	detailOrderID         string
-	detailOrder           *amazongo.Order
-	fetchOrderErr         error
-	healthChecked         bool
-	healthErr             error
-	cookiesSaved          bool
-	saveCookiesErr        error
-	transactionFetches    map[string]int
+	orders                   []*amazongo.Order
+	transactionsByOrderID    map[string][]*amazongo.Transaction
+	fetchOrdersErr           error
+	fetchTransactionsErr     error
+	fetchTransactionsErrByID map[string]error
+	onFetchTransactions      func(orderID string)
+	fetchOptions             amazongo.FetchOptions
+	detailOrderID            string
+	detailOrder              *amazongo.Order
+	fetchOrderErr            error
+	healthChecked            bool
+	healthErr                error
+	cookiesSaved             bool
+	saveCookiesErr           error
+	transactionFetches       map[string]int
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -582,6 +917,12 @@ func (f *fakeAmazonClient) FetchTransactions(_ context.Context, orderID string) 
 		f.transactionFetches = make(map[string]int)
 	}
 	f.transactionFetches[orderID]++
+	if f.onFetchTransactions != nil {
+		f.onFetchTransactions(orderID)
+	}
+	if err := f.fetchTransactionsErrByID[orderID]; err != nil {
+		return nil, err
+	}
 	if orderID == "failing-order" {
 		return nil, errors.New("transactions unavailable")
 	}

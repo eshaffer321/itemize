@@ -335,6 +335,9 @@ func ClassifyErrorKindForProvider(err error, provider string) string {
 	if sync.IsMonarchAuthError(err) {
 		return "monarch_auth"
 	}
+	if sync.IsProviderBlockedFailure(err) {
+		return "provider_blocked"
+	}
 	lower := strings.ToLower(err.Error())
 	configMarkers := []string{
 		"not set",
@@ -393,7 +396,8 @@ func CaptureError(err error, provider, stage string) {
 	}
 
 	// Only unexpected errors belong in Sentry Issues; expected user-side auth,
-	// config, and cancellation failures are tracked as counts in PostHog.
+	// blocked, lock-conflict, config, and cancellation failures are tracked as
+	// counts in PostHog.
 	if kind != "unexpected" {
 		return
 	}

@@ -3,11 +3,13 @@ package cli
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"testing"
 	"time"
 
+	amazongo "github.com/eshaffer321/amazon-go"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -193,6 +195,28 @@ func TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip(t 
 		out := buf.String()
 		assert.Contains(t, out, "Error: Sync failed: sqlite database is locked")
 		assert.NotContains(t, out, "Fix:")
+		assert.Contains(t, out, "Tip: run 'itemize doctor'")
+	})
+
+	t.Run("Amazon blocked failure omits Fix and doctor Tip", func(t *testing.T) {
+		var buf bytes.Buffer
+		blockedErr := fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked)
+		FprintSyncError(&buf, "Sync failed", "amazon", "wife", "", blockedErr)
+
+		out := buf.String()
+		assert.Contains(t, out, "Error: Sync failed:")
+		assert.NotContains(t, out, "Fix:")
+		assert.NotContains(t, out, "Tip:")
+	})
+
+	t.Run("Amazon sign-in failure with transaction-fetch text still prints setup Fix and Tip", func(t *testing.T) {
+		var buf bytes.Buffer
+		signInErr := fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired)
+		FprintSyncError(&buf, "Sync failed", "amazon", "wife", "", signInErr)
+
+		out := buf.String()
+		assert.Contains(t, out, "Error: Sync failed:")
+		assert.Contains(t, out, "Fix: itemize amazon setup -account wife")
 		assert.Contains(t, out, "Tip: run 'itemize doctor'")
 	})
 }

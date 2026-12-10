@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 )
 
@@ -178,6 +179,13 @@ func RunMulti(
 	return multi, nil
 }
 
+// IsProviderBlockedFailure reports whether err indicates a retail provider
+// throttled or blocked requests (for example, a robot-check/captcha page or
+// HTTP 503) where waiting and retrying, not re-authenticating, is the fix.
+func IsProviderBlockedFailure(err error) bool {
+	return amazonprovider.IsBlockedError(err)
+}
+
 // IsProviderAuthFailure reports whether err looks like a retail provider
 // authentication or missing-credential error (never Monarch or cancellation).
 func IsProviderAuthFailure(err error) bool {
@@ -187,6 +195,15 @@ func IsProviderAuthFailure(err error) bool {
 func isProviderAuthFailure(err error) bool {
 	if err == nil || IsMonarchAuthError(err) {
 		return false
+	}
+	// Check typed provider sentinels before string heuristics: amazon-go wraps
+	// transaction errors with "failed to fetch transactions: %w", which would
+	// otherwise collide with the Monarch exclusion substring below.
+	if amazonprovider.IsBlockedError(err) {
+		return false
+	}
+	if amazonprovider.IsSignInRequiredError(err) {
+		return true
 	}
 	lower := strings.ToLower(err.Error())
 	// Do not suggest provider re-auth when Monarch itself or context cancellation failed.
