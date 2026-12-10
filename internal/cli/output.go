@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -522,6 +523,9 @@ func FprintSyncError(w io.Writer, prefix, provider, account, cookieFile string, 
 		_, _ = fmt.Fprintf(w, "Error: %s: %v\n", prefix, err)
 	} else {
 		_, _ = fmt.Fprintf(w, "Error: %v\n", err)
+	}
+	if errors.Is(err, procguard.ErrLocked) {
+		return
 	}
 
 	var fix string

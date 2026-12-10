@@ -72,8 +72,11 @@ temp/
 # Database files
 *.db
 *.db.backup
+*.db.lock
 *.sqlite
+*.sqlite.lock
 *.sqlite3
+*.sqlite3.lock
 
 # Redis dump
 dump.rdb

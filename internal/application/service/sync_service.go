@@ -15,6 +15,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -164,6 +165,26 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		return "", fmt.Errorf("%w for provider: %s", ErrSyncAlreadyRunning, req.Provider)
 	}
 
+	// Live syncs also hold the cross-process database lock so CLI/cron runs,
+	// `itemize undo`, and other `itemize serve` jobs cannot mutate Monarch or
+	// SQLite concurrently.
+	var procLock *procguard.Guard
+	if !req.DryRun && s.cfg != nil {
+		op := "serve:" + req.Provider
+		if req.Account != "" {
+			op += ":" + req.Account
+		}
+		var err error
+		procLock, err = procguard.TryAcquire(s.cfg.Storage.DatabasePath, op)
+		if err != nil {
+			s.unlockProvider(req.Provider)
+			if errors.Is(err, procguard.ErrLocked) {
+				return "", fmt.Errorf("%w: %w", ErrSyncAlreadyRunning, err)
+			}
+			return "", fmt.Errorf("acquire sync lock: %w", err)
+		}
+	}
+
 	// Create job ID
 	jobID := s.generateJobID(req.Provider)
 
@@ -191,7 +212,7 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	s.jobsMutex.Unlock()
 
 	// Start background goroutine
-	go s.runSyncJob(jobCtx, job)
+	go s.runSyncJob(jobCtx, job, procLock)
 
 	if s.logger != nil {
 		s.logger.Info("sync job started",
@@ -287,12 +308,15 @@ func (s *SyncService) CancelSync(jobID string) error {
 }
 
 // runSyncJob executes the sync job in a background goroutine. It owns the
-// provider lock taken by StartSync and is the only place that releases it.
-func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob) {
-	// Deferred calls run in reverse: the lock is released before the record
-	// becomes removable, so cleanup cannot drop a job that still holds it.
+// provider and cross-process locks taken by StartSync and is the only place
+// that releases them.
+func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *procguard.Guard) {
+	// Deferred calls run in reverse: release the cross-process lock before the
+	// in-process provider mutex and before the job becomes removable, so neither
+	// a waiting caller nor cleanup observes a half-released job.
 	defer s.markWorkerExited(job.ID)
 	defer s.unlockProvider(job.Provider)
+	defer procLock.Release()
 
 	// Update status to running
 	s.updateJobStatus(job.ID, StatusRunning, SyncProgress{
