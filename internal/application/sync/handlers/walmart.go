@@ -66,6 +66,9 @@ func NewWalmartHandler(
 	monarch MonarchClient,
 	logger *slog.Logger,
 ) *WalmartHandler {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &WalmartHandler{
 		matcher:      matcher,
 		consolidator: consolidator,
@@ -113,27 +116,27 @@ func (h *WalmartHandler) ProcessOrder(
 	if err != nil && recorded == nil {
 		// Check if this is a pending order (not yet charged)
 		if strings.Contains(err.Error(), "payment pending") && len(refundCharges) == 0 {
-			h.logInfo("Skipping order - not yet charged", "order_id", order.GetID())
+			h.logger.Info("Skipping order - not yet charged", "order_id", order.GetID())
 			result := &ProcessResult{}
 			result.Skipped = true
 			result.SkipReason = SkipReasonNotCharged
 			return result, nil
 		}
 		if strings.Contains(err.Error(), "no positive charges found") && len(refundCharges) > 0 {
-			h.logInfo("Processing refund-only order",
+			h.logger.Info("Processing refund-only order",
 				"order_id", order.GetID(),
 				"refund_count", len(refundCharges),
 				"refunds", refundCharges)
 			return h.processRefundOnlyOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
 		}
 		// For other ledger errors, fall through to regular matching using order total
-		h.logWarn("Failed to get ledger charges, falling back to order total",
+		h.logger.Warn("Failed to get ledger charges, falling back to order total",
 			"order_id", order.GetID(),
 			"error", err)
 		return h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
 
-	h.logDebug("Got bank charges",
+	h.logger.Debug("Got bank charges",
 		"order_id", order.GetID(),
 		"charges", bankCharges,
 		"charge_count", len(bankCharges))
@@ -147,7 +150,7 @@ func (h *WalmartHandler) ProcessOrder(
 	case len(bankCharges) == 1:
 		result, err = h.processSingleChargeOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, bankCharges[0], dryRun)
 	default:
-		h.logWarn("Ledger returned no bank charges, falling back to order total", "order_id", order.GetID())
+		h.logger.Warn("Ledger returned no bank charges, falling back to order total", "order_id", order.GetID())
 		result, err = h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
 	if err == nil && (IsUserSkip(result) || IsAlreadySplit(result) || awaitingPosting(result)) {
@@ -160,7 +163,7 @@ func (h *WalmartHandler) ProcessOrder(
 	}
 	if err != nil || len(refundCharges) == 0 || len(refundItems) == 0 {
 		if err == nil && len(refundCharges) > 0 && len(refundItems) == 0 {
-			h.logInfo("Skipping refund without item-level Walmart detail", "order_id", order.GetID())
+			h.logger.Info("Skipping refund without item-level Walmart detail", "order_id", order.GetID())
 		}
 		return result, err
 	}
@@ -168,7 +171,7 @@ func (h *WalmartHandler) ProcessOrder(
 	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
 	var refundSkip *reviewSkipError
 	if errors.As(refundErr, &refundSkip) {
-		h.logInfo("Refund skipped during review", "order_id", order.GetID(), "reason", refundSkip.res.SkipReason)
+		h.logger.Info("Refund skipped during review", "order_id", order.GetID(), "reason", refundSkip.res.SkipReason)
 		if !result.Processed {
 			return refundSkip.res, nil
 		}
@@ -179,7 +182,7 @@ func (h *WalmartHandler) ProcessOrder(
 		return result, nil
 	}
 	if refundErr != nil {
-		h.logWarn("Failed to process refund charges",
+		h.logger.Warn("Failed to process refund charges",
 			"order_id", order.GetID(),
 			"error", refundErr)
 		return result, nil
@@ -210,7 +213,7 @@ func (h *WalmartHandler) processSingleChargeOrder(
 
 	const epsilon = 0.01 // Allow 1 cent difference for floating point
 	if math.Abs(bankCharge-orderTotal) > epsilon {
-		h.logInfo("Using ledger amount for matching (differs from order total)",
+		h.logger.Info("Using ledger amount for matching (differs from order total)",
 			"order_id", order.GetID(),
 			"order_total", orderTotal,
 			"ledger_charge", bankCharge,
@@ -245,7 +248,7 @@ func (h *WalmartHandler) processWithOrderTotal(
 		result.SkipReason = "no matching transaction found"
 		result.ExpectedAmount = order.GetTotal()
 		result.MatchDiagnosticsJSON = BuildMatchDiagnostics(order.GetID(), order.GetDate(), order.GetTotal(), monarchTxns, usedTxnIDs)
-		h.logInfo("No matching transaction found",
+		h.logger.Info("No matching transaction found",
 			"order_id", order.GetID(),
 			"expected_amount", order.GetTotal())
 		return result, nil
@@ -253,7 +256,7 @@ func (h *WalmartHandler) processWithOrderTotal(
 
 	usedTxnIDs[matchResult.Transaction.ID] = true
 
-	h.logDebug("Matched transaction",
+	h.logger.Debug("Matched transaction",
 		"order_id", order.GetID(),
 		"transaction_id", matchResult.Transaction.ID,
 		"amount", math.Abs(matchResult.Transaction.Amount),
@@ -291,7 +294,7 @@ func (h *WalmartHandler) processWithLedgerAmount(
 		result.SkipReason = "no matching transaction found for ledger amount"
 		result.ExpectedAmount = ledgerAmount
 		result.MatchDiagnosticsJSON = BuildMatchDiagnostics(order.GetID(), order.GetDate(), ledgerAmount, monarchTxns, usedTxnIDs)
-		h.logInfo("No matching transaction found for ledger amount",
+		h.logger.Info("No matching transaction found for ledger amount",
 			"order_id", order.GetID(),
 			"ledger_amount", ledgerAmount)
 		return result, nil
@@ -299,7 +302,7 @@ func (h *WalmartHandler) processWithLedgerAmount(
 
 	usedTxnIDs[matchResult.Transaction.ID] = true
 
-	h.logDebug("Matched transaction using ledger amount",
+	h.logger.Debug("Matched transaction using ledger amount",
 		"order_id", order.GetID(),
 		"transaction_id", matchResult.Transaction.ID,
 		"ledger_amount", ledgerAmount,
@@ -381,13 +384,13 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 			if err := ApplySingleTransaction(ctx, h.monarch, transaction, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 				return nil, fmt.Errorf("update transaction error: %w", err)
 			}
-			h.logDebug("Updated transaction category",
+			h.logger.Debug("Updated transaction category",
 				"order_id", order.GetID(),
 				"transaction_id", transaction.ID,
 				"category_id", categoryID,
 				"needs_review", needsReview)
 		} else {
-			h.logDebug("[DRY RUN] Would update transaction category",
+			h.logger.Debug("[DRY RUN] Would update transaction category",
 				"order_id", order.GetID(),
 				"category_id", categoryID)
 		}
@@ -398,13 +401,13 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 			if err := ApplySplitTransaction(ctx, h.monarch, transaction, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 				return nil, fmt.Errorf("update splits error: %w", err)
 			}
-			h.logDebug("Applied splits",
+			h.logger.Debug("Applied splits",
 				"order_id", order.GetID(),
 				"transaction_id", transaction.ID,
 				"split_count", len(splitRes.Splits),
 				"needs_review", needsReview)
 		} else {
-			h.logDebug("[DRY RUN] Would apply splits",
+			h.logger.Debug("[DRY RUN] Would apply splits",
 				"order_id", order.GetID(),
 				"split_count", len(splitRes.Splits))
 		}
@@ -444,23 +447,4 @@ func AsWalmartOrder(order providers.Order) (WalmartOrder, bool) {
 		return nil, false
 	}
 	return walmartOrder, true
-}
-
-// Nil-safe logging helpers
-func (h *WalmartHandler) logDebug(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Debug(msg, args...)
-	}
-}
-
-func (h *WalmartHandler) logInfo(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Info(msg, args...)
-	}
-}
-
-func (h *WalmartHandler) logWarn(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Warn(msg, args...)
-	}
 }

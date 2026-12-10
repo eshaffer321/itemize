@@ -227,6 +227,9 @@ func ApplySingleTransaction(
 	if client == nil || tx == nil {
 		return nil
 	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	if params == nil {
 		params = &monarch.UpdateTransactionParams{}
 	}
@@ -241,7 +244,7 @@ func ApplySingleTransaction(
 			if cfg.RequireSnapshot {
 				return fmt.Errorf("save snapshot of transaction %s for undo, nothing was written: %w", tx.ID, err)
 			}
-			logSyncWarn(logger, "Failed to record pre-sync transaction snapshot",
+			logger.Warn("Failed to record pre-sync transaction snapshot",
 				"order_id", orderID,
 				"transaction_id", tx.ID,
 				"error", err)
@@ -255,7 +258,7 @@ func ApplySingleTransaction(
 		merged, changed := MergeTagIDs(tx.Tags, cfg.SyncTagID)
 		if changed {
 			if err := client.SetTransactionTags(ctx, tx.ID, merged...); err != nil {
-				logSyncWarn(logger, "Failed to apply sync tag to transaction",
+				logger.Warn("Failed to apply sync tag to transaction",
 					"order_id", orderID,
 					"transaction_id", tx.ID,
 					"tag_id", cfg.SyncTagID,
@@ -291,6 +294,9 @@ func ApplySplitTransaction(
 	if client == nil || tx == nil {
 		return nil
 	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	splitsToWrite := splits
 	if cfg.OwnerUserID != nil && len(splits) > 0 {
 		splitsToWrite = make([]*monarch.TransactionSplit, len(splits))
@@ -310,7 +316,7 @@ func ApplySplitTransaction(
 			if cfg.RequireSnapshot {
 				return fmt.Errorf("save snapshot of transaction %s for undo, nothing was written: %w", tx.ID, err)
 			}
-			logSyncWarn(logger, "Failed to record pre-sync split transaction snapshot",
+			logger.Warn("Failed to record pre-sync split transaction snapshot",
 				"order_id", orderID,
 				"transaction_id", tx.ID,
 				"error", err)
@@ -328,7 +334,7 @@ func ApplySplitTransaction(
 		parentParams.OwnerUserID = &ownerID
 	}
 	if err := client.UpdateTransaction(ctx, tx.ID, parentParams); err != nil {
-		logSyncWarn(logger, "Failed to update review state on split transaction",
+		logger.Warn("Failed to update review state on split transaction",
 			"order_id", orderID,
 			"transaction_id", tx.ID,
 			"needs_review", needsReview,
@@ -338,7 +344,7 @@ func ApplySplitTransaction(
 	desiredTags, parentTagsChanged := MergeTagIDs(tx.Tags, cfg.SyncTagID)
 	if parentTagsChanged {
 		if err := client.SetTransactionTags(ctx, tx.ID, desiredTags...); err != nil {
-			logSyncWarn(logger, "Failed to apply sync tag to split parent transaction",
+			logger.Warn("Failed to apply sync tag to split parent transaction",
 				"order_id", orderID,
 				"transaction_id", tx.ID,
 				"tag_id", cfg.SyncTagID,
@@ -352,7 +358,7 @@ func ApplySplitTransaction(
 
 	childSplits, err := client.GetSplits(ctx, tx.ID)
 	if err != nil {
-		logSyncWarn(logger, "Failed to load split children for metadata sync",
+		logger.Warn("Failed to load split children for metadata sync",
 			"order_id", orderID,
 			"transaction_id", tx.ID,
 			"error", err)
@@ -374,7 +380,7 @@ func ApplySplitTransaction(
 				childParams.OwnerUserID = &ownerID
 			}
 			if err := client.UpdateTransaction(ctx, child.ID, childParams); err != nil {
-				logSyncWarn(logger, "Failed to update metadata on split child transaction",
+				logger.Warn("Failed to update metadata on split child transaction",
 					"order_id", orderID,
 					"transaction_id", child.ID,
 					"parent_transaction_id", tx.ID,
@@ -383,7 +389,7 @@ func ApplySplitTransaction(
 		}
 		if len(desiredTags) > 0 {
 			if err := client.SetTransactionTags(ctx, child.ID, desiredTags...); err != nil {
-				logSyncWarn(logger, "Failed to apply tags to split child transaction",
+				logger.Warn("Failed to apply tags to split child transaction",
 					"order_id", orderID,
 					"transaction_id", child.ID,
 					"parent_transaction_id", tx.ID,
@@ -393,10 +399,4 @@ func ApplySplitTransaction(
 	}
 
 	return nil
-}
-
-func logSyncWarn(logger *slog.Logger, msg string, args ...any) {
-	if logger != nil {
-		logger.Warn(msg, args...)
-	}
 }

@@ -23,7 +23,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 ) (*ProcessResult, error) {
 	result := &ProcessResult{}
 
-	h.logInfo("Processing multi-delivery order",
+	h.logger.Info("Processing multi-delivery order",
 		"order_id", order.GetID(),
 		"charge_count", len(charges),
 		"charges", charges)
@@ -61,7 +61,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 			result.SkipReason = fmt.Sprintf("could not find all transactions: expected %d, found %d",
 				len(charges), foundCount)
 		}
-		h.logInfo("Not all transactions found",
+		h.logger.Info("Not all transactions found",
 			"order_id", order.GetID(),
 			"expected", len(charges),
 			"found", foundCount)
@@ -77,7 +77,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 	if hasPendingTransaction(matchedTxns) {
 		result.Skipped = true
 		result.SkipReason = SkipReasonAwaitingPosting
-		h.logInfo("Waiting for all Walmart charges to post before consolidation",
+		h.logger.Info("Waiting for all Walmart charges to post before consolidation",
 			"order_id", order.GetID(),
 			"transaction_count", len(matchedTxns))
 		return result, nil
@@ -89,7 +89,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		usedTxnIDs[tx.ID] = true
 	}
 
-	h.logInfo("Matched all transactions for multi-delivery order",
+	h.logger.Info("Matched all transactions for multi-delivery order",
 		"order_id", order.GetID(),
 		"transaction_count", len(matchedTxns))
 
@@ -109,7 +109,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		return nil, fmt.Errorf("consolidation error: %w", err)
 	}
 
-	h.logInfo("Consolidated transactions",
+	h.logger.Info("Consolidated transactions",
 		"order_id", order.GetID(),
 		"consolidated_id", consolidatedTxn.ID,
 		"original_count", len(matchedTxns))
@@ -197,7 +197,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 
 	matchedTxns, err := h.matcher.FindSubsetByTotal(matchOrder, monarchTxns, usedTxnIDs)
 	if err != nil {
-		h.logDebug("No aggregate transaction fallback match",
+		h.logger.Debug("No aggregate transaction fallback match",
 			"order_id", order.GetID(),
 			"ledger_total", ledgerTotal,
 			"error", err)
@@ -216,7 +216,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 		}
 
 		usedTxnIDs[matchedTxns[0].ID] = true
-		h.logInfo("Matched multi-delivery order by aggregate ledger total",
+		h.logger.Info("Matched multi-delivery order by aggregate ledger total",
 			"order_id", order.GetID(),
 			"ledger_charge_count", len(charges),
 			"ledger_total", ledgerTotal,
@@ -237,7 +237,7 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 		usedTxnIDs[txn.ID] = true
 	}
 
-	h.logInfo("Matched multi-delivery order by aggregate transaction subset",
+	h.logger.Info("Matched multi-delivery order by aggregate transaction subset",
 		"order_id", order.GetID(),
 		"ledger_charge_count", len(charges),
 		"ledger_total", ledgerTotal,

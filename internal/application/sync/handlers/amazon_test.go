@@ -1975,3 +1975,24 @@ func countSubstring(haystack, needle string) int {
 	}
 	return count
 }
+
+func TestNewAmazonHandler_NilLoggerNormalizesAndLogsSafely(t *testing.T) {
+	handler := NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, &mockSplitter{}, &mockMonarch{}, nil)
+	require.NotNil(t, handler.logger)
+
+	order := &mockAmazonOrder{
+		id:          "AMZ-NIL-LOGGER",
+		date:        time.Now(),
+		total:       42.10,
+		subtotal:    42.10,
+		items:       []providers.OrderItem{&mockItem{name: "USB Cable", price: 42.10}},
+		bankCharges: []float64{42.10},
+	}
+	res, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	assert.False(t, res.Processed)
+	assert.True(t, res.Skipped)
+	assert.Equal(t, "no matching transaction found", res.SkipReason)
+	assert.Nil(t, res.Transaction)
+	assert.Equal(t, 42.10, res.ExpectedAmount)
+}

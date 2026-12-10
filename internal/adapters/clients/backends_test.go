@@ -264,8 +264,8 @@ func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 				Name:         "jev",
 				AutoDetect:   true,
 				IsConfigured: func(*config.Config) bool { return true },
-				Build: func(_ *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-					return newChatDiagnosticBackend("jev", "jev-latest", &stubLLMClient{}, logger, true), nil, nil
+				Build: func(_ *config.Config, _ credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+					return newChatDiagnosticBackend("jev", "jev-latest", &stubLLMClient{}, logger, true), nil, CredentialSourceConfig, nil
 				},
 				FixHint: func(*config.Config) string { return "set TYPESAFE_API_KEY" },
 			},
@@ -273,8 +273,8 @@ func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 				Name:         "clef",
 				AutoDetect:   true,
 				IsConfigured: func(*config.Config) bool { return true },
-				Build: func(_ *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-					return newChatDiagnosticBackend("clef", "clef-flash", &stubLLMClient{}, logger, true), nil, nil
+				Build: func(_ *config.Config, _ credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+					return newChatDiagnosticBackend("clef", "clef-flash", &stubLLMClient{}, logger, true), nil, CredentialSourceConfig, nil
 				},
 			},
 		}
@@ -960,7 +960,7 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 		spec, ok := findBackendSpec(backendSpecs, providerChatGPT)
 		require.True(t, ok)
 		assert.False(t, spec.IsConfigured(&config.Config{}))
-		_, _, err := spec.Build(&config.Config{}, discardLogger())
+		_, _, _, err := spec.Build(&config.Config{}, nil, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "itemize auth login chatgpt")
 	})
@@ -1214,8 +1214,9 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 		require.True(t, ok)
 		assert.False(t, spec.IsConfigured(&config.Config{}))
 		t.Setenv("OPENAI_MODEL", "llama3.2:latest")
-		b, _, err := spec.Build(&config.Config{}, discardLogger())
+		b, _, source, err := spec.Build(&config.Config{}, nil, discardLogger())
 		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, source)
 		assert.Equal(t, "ollama", b.Info().Provider)
 		assert.Equal(t, "http://localhost:11434/v1", b.Endpoint())
 		assert.Equal(t, CredentialSourceEnv, effectiveCredentialSource(providerOllama, &config.Config{}, nil))
@@ -1361,12 +1362,13 @@ func TestResolveBackendWithStore_OpenRouter(t *testing.T) {
 		assert.False(t, spec.IsConfigured(&config.Config{}))
 		assert.True(t, spec.IsConfigured(&config.Config{OpenRouter: config.OpenRouterConfig{APIKey: "sk-or-v1-cfg"}}))
 
-		_, _, err := spec.Build(&config.Config{}, discardLogger())
+		_, _, _, err := spec.Build(&config.Config{}, nil, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "itemize auth login openrouter")
 
-		b, _, err := spec.Build(&config.Config{OpenRouter: config.OpenRouterConfig{APIKey: "sk-or-v1-cfg"}}, discardLogger())
+		b, _, source, err := spec.Build(&config.Config{OpenRouter: config.OpenRouterConfig{APIKey: "sk-or-v1-cfg"}}, nil, discardLogger())
 		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceConfig, source)
 		diag, ok := b.(*chatDiagnosticBackend)
 		require.True(t, ok)
 		assert.Equal(t, "", diag.OnlineDetail())
@@ -1540,13 +1542,87 @@ func TestSelectBackend_Gemini(t *testing.T) {
 		assert.False(t, spec.IsConfigured(&config.Config{}))
 		assert.True(t, spec.IsConfigured(&config.Config{Gemini: config.GeminiConfig{APIKey: "AIza-cfg"}}))
 
-		_, _, err := spec.Build(&config.Config{}, discardLogger())
+		_, _, _, err := spec.Build(&config.Config{}, nil, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "GEMINI_API_KEY")
 
-		b, _, err := spec.Build(&config.Config{Gemini: config.GeminiConfig{APIKey: "AIza-cfg"}}, discardLogger())
+		b, _, source, err := spec.Build(&config.Config{Gemini: config.GeminiConfig{APIKey: "AIza-cfg"}}, nil, discardLogger())
 		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceConfig, source)
 		assert.Equal(t, "gemini", b.Info().Provider)
 		assert.Equal(t, defaultGeminiModel, b.Info().Model)
+	})
+}
+
+func TestBackendSpecs_AllHaveBuild(t *testing.T) {
+	for _, spec := range backendSpecs {
+		t.Run(spec.Name, func(t *testing.T) {
+			assert.NotEmpty(t, spec.Name)
+			assert.NotNil(t, spec.Build, "every backendSpecs entry must have a non-nil Build")
+		})
+	}
+}
+
+func TestResolveBackendWithStore_ClaudeCLISource(t *testing.T) {
+	t.Run("resolves env source when CATEGORIZER_PROVIDER=claude-cli is set in env", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("CATEGORIZER_PROVIDER", "claude-cli")
+
+		res, err := ResolveBackendWithStore(&config.Config{}, nil, discardLogger())
+		require.NoError(t, err)
+		require.NotNil(t, res.Backend)
+		assert.Equal(t, providerClaudeCLI, res.Backend.Info().Provider)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+	})
+
+	t.Run("resolves config source when claude-cli is configured only in config", func(t *testing.T) {
+		clearLLMEnv(t)
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
+		}
+
+		res, err := ResolveBackendWithStore(cfg, nil, discardLogger())
+		require.NoError(t, err)
+		require.NotNil(t, res.Backend)
+		assert.Equal(t, providerClaudeCLI, res.Backend.Info().Provider)
+		assert.Equal(t, CredentialSourceConfig, res.Source)
+	})
+
+	t.Run("resolves env source when CLAUDE_CLI_BINARY or CLAUDE_CLI_MODEL comes from env", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			envVar string
+			val    string
+		}{
+			{name: "CLAUDE_CLI_BINARY", envVar: "CLAUDE_CLI_BINARY", val: "/usr/local/bin/claude"},
+			{name: "CLAUDE_CLI_MODEL", envVar: "CLAUDE_CLI_MODEL", val: "claude-sonnet-4-5"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				clearLLMEnv(t)
+				t.Setenv(tc.envVar, tc.val)
+				cfg := &config.Config{
+					Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
+				}
+
+				res, err := ResolveBackendWithStore(cfg, nil, discardLogger())
+				require.NoError(t, err)
+				require.NotNil(t, res.Backend)
+				assert.Equal(t, providerClaudeCLI, res.Backend.Info().Provider)
+				assert.Equal(t, CredentialSourceEnv, res.Source)
+			})
+		}
+	})
+
+	t.Run("spec.Build handles nil config cleanly", func(t *testing.T) {
+		clearLLMEnv(t)
+		spec, ok := findBackendSpec(backendSpecs, providerClaudeCLI)
+		require.True(t, ok)
+
+		b, warnings, source, err := spec.Build(nil, nil, discardLogger())
+		require.NoError(t, err)
+		assert.Empty(t, warnings)
+		assert.Equal(t, CredentialSourceConfig, source)
+		assert.Equal(t, providerClaudeCLI, b.Info().Provider)
+		assert.Equal(t, defaultClaudeCLIModel, b.Info().Model)
 	})
 }

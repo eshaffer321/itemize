@@ -258,12 +258,10 @@ func changedMerge(logger *slog.Logger, merged *monarch.Transaction, leftovers []
 	ids := transactionIDs(leftovers)
 	noteCharges, ok := mergeNoteCharges(merged.Notes)
 	if !ok || !SameAmount(sumCharges(noteCharges), total) {
-		if logger != nil {
-			logger.Warn("Merged transaction carries neither the merged total nor the merge note of an earlier unfinished merge; matching the order afresh. If the note was taken off by hand, check that the recorded charges aren't counted twice",
-				"merged_transaction_id", merged.ID,
-				"merged_total", total,
-				"recorded_charges", ids)
-		}
+		logger.Warn("Merged transaction carries neither the merged total nor the merge note of an earlier unfinished merge; matching the order afresh. If the note was taken off by hand, check that the recorded charges aren't counted twice",
+			"merged_transaction_id", merged.ID,
+			"merged_total", total,
+			"recorded_charges", ids)
 		return nil
 	}
 	return fmt.Errorf("transaction %s carries the merge note an earlier sync wrote but $%.2f, not the merged total $%.2f, and %s from that merge are still in Monarch: delete those counted twice and sync again, or take the merge note off %s to match the order afresh",
@@ -297,7 +295,7 @@ func holdMergeIfSplit(logger *slog.Logger, orderID string, used map[string]bool,
 		used[txn.ID] = true
 	}
 	leftovers := transactionIDs(set[1:])
-	if logger != nil && len(leftovers) > 0 {
+	if len(leftovers) > 0 {
 		logger.Warn("Merged multi-delivery charge already has splits, so itemize is leaving it alone; these charges may be leftovers counted twice: check each in Monarch and delete only true duplicates",
 			"order_id", orderID,
 			"merged_transaction_id", set[0].ID,
@@ -314,12 +312,10 @@ func beginRecordedMerge(logger *slog.Logger, orderID string, used map[string]boo
 	if skip := holdMergeIfSplit(logger, orderID, used, set); skip != nil {
 		return skip
 	}
-	if logger != nil {
-		logger.Info("Finishing unfinished multi-delivery merge",
-			"order_id", orderID,
-			"merged_transaction_id", set[0].ID,
-			"undeleted_count", len(set)-1)
-	}
+	logger.Info("Finishing unfinished multi-delivery merge",
+		"order_id", orderID,
+		"merged_transaction_id", set[0].ID,
+		"undeleted_count", len(set)-1)
 	return nil
 }
 
@@ -384,12 +380,10 @@ func checkUnrecordedMerge(
 		used[txn.ID] = true
 	}
 	if hasPendingTransaction(set) {
-		if logger != nil {
-			logger.Warn("Transactions match the other charges of this order's earlier merge; holding them until all have posted, then itemize will ask you to check them",
-				"order_id", order.GetID(),
-				"merged_transaction_id", merged.ID,
-				"possible_leftovers", possible)
-		}
+		logger.Warn("Transactions match the other charges of this order's earlier merge; holding them until all have posted, then itemize will ask you to check them",
+			"order_id", order.GetID(),
+			"merged_transaction_id", merged.ID,
+			"possible_leftovers", possible)
 		return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
 	}
 	if skip := holdMergeIfSplit(logger, order.GetID(), used, set); skip != nil {

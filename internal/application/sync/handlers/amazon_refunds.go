@@ -125,7 +125,7 @@ func (h *AmazonHandler) ProcessRefund(
 	usedTxnIDs[transaction.ID] = true
 	result.Transaction = transaction
 	result.Processed = true
-	h.logInfo("Categorized Amazon refund",
+	h.logger.Info("Categorized Amazon refund",
 		"order_id", record.OrderID,
 		"rma_id", record.RMAID,
 		"transaction_id", transaction.ID,
@@ -341,7 +341,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 			Review:                  rev,
 		})
 	}
-	h.logInfo("Categorized indistinguishable Amazon refund group",
+	h.logger.Info("Categorized indistinguishable Amazon refund group",
 		"refund_count", len(refunds),
 		"refund_amount", bankAmount,
 		"issued_date", issuedDate,

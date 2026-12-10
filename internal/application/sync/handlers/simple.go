@@ -38,6 +38,9 @@ func NewSimpleHandler(
 	monarch MonarchClient,
 	logger *slog.Logger,
 ) *SimpleHandler {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &SimpleHandler{
 		matcher:  matcher,
 		splitter: splitter,
@@ -76,7 +79,7 @@ func (h *SimpleHandler) ProcessOrder(
 			result.Transaction = reconciled[0]
 			result.ReconciledTransactions = reconciled
 			result.MonarchNotes = "Reconciled already-split Monarch transactions"
-			h.logWarn("Order already appears split in Monarch",
+			h.logger.Warn("Order already appears split in Monarch",
 				"order_id", order.GetID(),
 				"transaction_count", len(reconciled),
 				"expected_amount", order.GetTotal())
@@ -85,14 +88,14 @@ func (h *SimpleHandler) ProcessOrder(
 
 		result.Skipped = true
 		result.SkipReason = "no matching transaction found"
-		h.logInfo("No matching transaction found", "order_id", order.GetID())
+		h.logger.Info("No matching transaction found", "order_id", order.GetID())
 		return result, nil
 	}
 
 	transaction := matchResult.Transaction
 	usedTxnIDs[transaction.ID] = true
 
-	h.logDebug("Matched transaction",
+	h.logger.Debug("Matched transaction",
 		"order_id", order.GetID(),
 		"transaction_id", transaction.ID,
 		"amount", math.Abs(transaction.Amount),
@@ -145,7 +148,7 @@ func (h *SimpleHandler) applySingleCategory(
 	dryRun bool,
 	result *ProcessResult,
 ) (*ProcessResult, error) {
-	h.logDebug("Single category detected - updating transaction category", "order_id", order.GetID())
+	h.logger.Debug("Single category detected - updating transaction category", "order_id", order.GetID())
 
 	// Populate audit trail fields
 	result.CategoryID = categoryID
@@ -166,13 +169,13 @@ func (h *SimpleHandler) applySingleCategory(
 		if err := ApplySingleTransaction(ctx, h.monarch, transaction, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 			return nil, fmt.Errorf("update transaction error: %w", err)
 		}
-		h.logDebug("Updated transaction category",
+		h.logger.Debug("Updated transaction category",
 			"order_id", order.GetID(),
 			"transaction_id", transaction.ID,
 			"category_id", categoryID,
 			"needs_review", needsReview)
 	} else {
-		h.logDebug("[DRY RUN] Would update transaction category",
+		h.logger.Debug("[DRY RUN] Would update transaction category",
 			"order_id", order.GetID(),
 			"category_id", categoryID)
 	}
@@ -191,7 +194,7 @@ func (h *SimpleHandler) applyMultiCategorySplits(
 	dryRun bool,
 	result *ProcessResult,
 ) (*ProcessResult, error) {
-	h.logDebug("Multiple categories detected - creating splits",
+	h.logger.Debug("Multiple categories detected - creating splits",
 		"order_id", order.GetID(),
 		"split_count", len(splits))
 
@@ -204,7 +207,7 @@ func (h *SimpleHandler) applyMultiCategorySplits(
 			categoryName = split.Notes[:colonIdx]
 		}
 
-		h.logDebug("Split details",
+		h.logger.Debug("Split details",
 			"split_index", i+1,
 			"category_id", split.CategoryID,
 			"category_name", categoryName,
@@ -218,13 +221,13 @@ func (h *SimpleHandler) applyMultiCategorySplits(
 		if err := ApplySplitTransaction(ctx, h.monarch, transaction, splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 			return nil, fmt.Errorf("update splits error: %w", err)
 		}
-		h.logDebug("Applied splits",
+		h.logger.Debug("Applied splits",
 			"order_id", order.GetID(),
 			"transaction_id", transaction.ID,
 			"split_count", len(splits),
 			"needs_review", needsReview)
 	} else {
-		h.logDebug("[DRY RUN] Would apply splits",
+		h.logger.Debug("[DRY RUN] Would apply splits",
 			"order_id", order.GetID(),
 			"split_count", len(splits))
 	}
@@ -271,23 +274,4 @@ func notesMatchOrderItems(txns []*monarch.Transaction, items []providers.OrderIt
 		}
 	}
 	return matches >= 1
-}
-
-// Nil-safe logging helpers
-func (h *SimpleHandler) logDebug(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Debug(msg, args...)
-	}
-}
-
-func (h *SimpleHandler) logInfo(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Info(msg, args...)
-	}
-}
-
-func (h *SimpleHandler) logWarn(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Warn(msg, args...)
-	}
 }

@@ -22,11 +22,9 @@ func skipIfAlreadySplit(logger *slog.Logger, orderID string, used map[string]boo
 		return nil
 	}
 	used[tx.ID] = true
-	if logger != nil {
-		logger.Debug("Transaction already has splits; leaving the order alone",
-			"order_id", orderID,
-			"transaction_id", tx.ID)
-	}
+	logger.Debug("Transaction already has splits; leaving the order alone",
+		"order_id", orderID,
+		"transaction_id", tx.ID)
 	return &ProcessResult{Transaction: tx, Skipped: true, SkipReason: SkipReasonAlreadySplit}
 }
 

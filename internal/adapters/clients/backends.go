@@ -52,8 +52,7 @@ type BackendSpec struct {
 	AutoDetect            bool
 	IsConfigured          func(cfg *config.Config) bool
 	IsConfiguredWithStore func(cfg *config.Config, store credentials.Store) bool
-	Build                 func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error)
-	BuildWithStore        func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error)
+	Build                 func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error)
 	FixHint               func(cfg *config.Config) string
 }
 
@@ -78,12 +77,8 @@ var backendSpecs = []BackendSpec{
 			_, isCustom, err := resolveOpenAIBaseURL(openBaseURLRaw, false)
 			return isCustom || err != nil
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			b, warnings, _, err := buildOpenAIBackendWithSource(cfg, nil, logger)
-			return b, warnings, err
-		},
-		BuildWithStore: buildOpenAIBackendWithSource,
-		FixHint:        openAIFixHint,
+		Build:   buildOpenAIBackendWithSource,
+		FixHint: openAIFixHint,
 	},
 	{
 		Name:       providerAnthropic,
@@ -95,11 +90,7 @@ var backendSpecs = []BackendSpec{
 			anthKey, _, _ := anthropicConfigWithStore(cfg, store)
 			return anthKey != ""
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			b, warnings, _, err := buildAnthropicBackendWithSource(cfg, nil, logger)
-			return b, warnings, err
-		},
-		BuildWithStore: buildAnthropicBackendWithSource,
+		Build: buildAnthropicBackendWithSource,
 		FixHint: func(*config.Config) string {
 			return `export ANTHROPIC_API_KEY="sk-ant-..."`
 		},
@@ -114,11 +105,7 @@ var backendSpecs = []BackendSpec{
 			rec := lookupStoreRecord(store, credentials.ProviderChatGPT)
 			return rec != nil && rec.HasSecret()
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			b, warnings, _, err := buildChatGPTBackendWithSource(cfg, nil, logger)
-			return b, warnings, err
-		},
-		BuildWithStore: buildChatGPTBackendWithSource,
+		Build: buildChatGPTBackendWithSource,
 		FixHint: func(*config.Config) string {
 			return "run 'itemize auth login chatgpt' (or set OPENAI_API_KEY with CATEGORIZER_PROVIDER=openai or unset)"
 		},
@@ -133,11 +120,7 @@ var backendSpecs = []BackendSpec{
 			key, _, _, rec := openRouterConfigWithStore(cfg, store)
 			return key != "" || (rec != nil && rec.HasSecret())
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			b, warnings, _, err := buildOpenRouterBackendWithSource(cfg, nil, logger)
-			return b, warnings, err
-		},
-		BuildWithStore: buildOpenRouterBackendWithSource,
+		Build: buildOpenRouterBackendWithSource,
 		FixHint: func(*config.Config) string {
 			return "run 'itemize auth login openrouter' or set OPENROUTER_API_KEY"
 		},
@@ -152,11 +135,7 @@ var backendSpecs = []BackendSpec{
 			key, _, _, _ := geminiConfigWithStore(cfg, store)
 			return key != ""
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			b, warnings, _, err := buildGeminiBackendWithSource(cfg, nil, logger)
-			return b, warnings, err
-		},
-		BuildWithStore: buildGeminiBackendWithSource,
+		Build: buildGeminiBackendWithSource,
 		FixHint: func(*config.Config) string {
 			return `export GEMINI_API_KEY="AIza..." (create a free key at https://aistudio.google.com/apikey)`
 		},
@@ -168,12 +147,8 @@ var backendSpecs = []BackendSpec{
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			b, warnings, _, err := buildOpenAIDecisionsBackendWithSource(cfg, nil, logger)
-			return b, warnings, err
-		},
-		BuildWithStore: buildOpenAIDecisionsBackendWithSource,
-		FixHint:        openAIFixHint,
+		Build:   buildOpenAIDecisionsBackendWithSource,
+		FixHint: openAIFixHint,
 	},
 	{
 		Name:       providerClaudeCLI,
@@ -181,7 +156,7 @@ var backendSpecs = []BackendSpec{
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
+		Build: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 			if cfg == nil {
 				cfg = &config.Config{}
 			}
@@ -189,7 +164,8 @@ var backendSpecs = []BackendSpec{
 			cliModelVal, _ := firstEnvOrConfig(cfg.ClaudeCLI.Model, "CLAUDE_CLI_MODEL")
 			cliModel := modelOrDefault(cliModelVal, defaultClaudeCLIModel)
 			raw := claudecliclient.NewClient(strings.TrimSpace(binary))
-			return newChatDiagnosticBackend(providerClaudeCLI, cliModel, raw, logger, false), nil, nil
+			source := effectiveCredentialSource(providerClaudeCLI, cfg, store)
+			return newChatDiagnosticBackend(providerClaudeCLI, cliModel, raw, logger, false), nil, source, nil
 		},
 		FixHint: func(*config.Config) string {
 			return `install Claude Code CLI and run 'claude auth login' (or set CLAUDE_CLI_BINARY)`
@@ -204,11 +180,7 @@ var backendSpecs = []BackendSpec{
 		IsConfiguredWithStore: func(_ *config.Config, store credentials.Store) bool {
 			return isLocalStoreRecordConfigured(lookupStoreRecord(store, credentials.ProviderOllama))
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			b, warnings, _, err := buildLocalBackendWithSource(providerOllama, localprobe.DefaultOllamaBaseURL, cfg, nil, logger)
-			return b, warnings, err
-		},
-		BuildWithStore: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+		Build: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 			return buildLocalBackendWithSource(providerOllama, localprobe.DefaultOllamaBaseURL, cfg, store, logger)
 		},
 		FixHint: func(*config.Config) string {
@@ -224,11 +196,7 @@ var backendSpecs = []BackendSpec{
 		IsConfiguredWithStore: func(_ *config.Config, store credentials.Store) bool {
 			return isLocalStoreRecordConfigured(lookupStoreRecord(store, credentials.ProviderLMStudio))
 		},
-		Build: func(cfg *config.Config, logger *slog.Logger) (DiagnosticBackend, []string, error) {
-			b, warnings, _, err := buildLocalBackendWithSource(providerLMStudio, localprobe.DefaultLMStudioBaseURL, cfg, nil, logger)
-			return b, warnings, err
-		},
-		BuildWithStore: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+		Build: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 			return buildLocalBackendWithSource(providerLMStudio, localprobe.DefaultLMStudioBaseURL, cfg, store, logger)
 		},
 		FixHint: func(*config.Config) string {
@@ -823,7 +791,7 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 			}, fmt.Errorf("unknown categorizer provider %q (valid: %s)", configured, strings.Join(backendSpecNames(specs), ", "))
 		}
 		hint := callFixHint(spec, cfg)
-		b, buildWarnings, source, buildErr := buildSpecWithStoreAndSource(spec, cfg, snapStore, logger)
+		b, buildWarnings, source, buildErr := spec.Build(cfg, snapStore, logger)
 		if buildErr != nil {
 			if snap != nil && snap.firstErr != nil && strings.Contains(buildErr.Error(), "is not set") {
 				return BackendResolution{
@@ -860,7 +828,7 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 		selected := ranked[0]
 		warnings := multiProviderWarnings(ranked, cfg, nil)
 		hint := callFixHint(selected, cfg)
-		b, buildWarnings, source, buildErr := buildSpecWithStoreAndSource(selected, cfg, snapStore, logger)
+		b, buildWarnings, source, buildErr := selected.Build(cfg, snapStore, logger)
 		warnings = append(warnings, buildWarnings...)
 		if buildErr != nil {
 			return BackendResolution{
@@ -880,7 +848,7 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 		if active, err := snap.GetActive(context.Background()); err == nil && active != "" {
 			if spec, ok := findBackendSpec(specs, active); ok && specIsConfiguredWithStore(spec, cfg, snap) {
 				hint := callFixHint(spec, cfg)
-				b, buildWarnings, source, buildErr := buildSpecWithStoreAndSource(spec, cfg, snap, logger)
+				b, buildWarnings, source, buildErr := spec.Build(cfg, snap, logger)
 				if buildErr != nil {
 					return BackendResolution{
 						Warnings: buildWarnings,
@@ -906,7 +874,7 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 			selected := storeMatched[0]
 			warnings := multiProviderWarnings(storeMatched, cfg, snap)
 			hint := callFixHint(selected, cfg)
-			b, buildWarnings, source, buildErr := buildSpecWithStoreAndSource(selected, cfg, snap, logger)
+			b, buildWarnings, source, buildErr := selected.Build(cfg, snap, logger)
 			warnings = append(warnings, buildWarnings...)
 			if buildErr != nil {
 				return BackendResolution{
@@ -942,21 +910,6 @@ func specIsConfiguredWithStore(spec BackendSpec, cfg *config.Config, store crede
 		return spec.IsConfigured(cfg)
 	}
 	return false
-}
-
-func buildSpecWithStoreAndSource(spec BackendSpec, cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
-	if spec.BuildWithStore != nil {
-		return spec.BuildWithStore(cfg, store, logger)
-	}
-	b, warnings, err := spec.Build(cfg, logger)
-	if err != nil {
-		return nil, warnings, "", err
-	}
-	return b, warnings, directCredentialSource(spec.Name, cfg), nil
-}
-
-func directCredentialSource(provider string, cfg *config.Config) string {
-	return effectiveCredentialSource(provider, cfg, nil)
 }
 
 func effectiveCredentialSource(provider string, cfg *config.Config, store credentials.Store) string {

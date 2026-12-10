@@ -166,6 +166,9 @@ func NewAmazonHandler(
 	monarch MonarchClient,
 	logger *slog.Logger,
 ) *AmazonHandler {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &AmazonHandler{
 		matcher:      matcher,
 		consolidator: consolidator,
@@ -205,14 +208,14 @@ func (h *AmazonHandler) ProcessOrder(
 	if err != nil && resumed == nil {
 		switch {
 		case errors.Is(err, amazonprovider.ErrPaymentPending):
-			h.logInfo("Order payment pending (not yet shipped)",
+			h.logger.Info("Order payment pending (not yet shipped)",
 				"order_id", order.GetID(),
 				"order_total", order.GetTotal())
 			result.Skipped = true
 			result.SkipReason = SkipReasonNotCharged
 			return result, nil
 		case errors.Is(err, amazonprovider.ErrGiftCardOrder):
-			h.logInfo("Order paid entirely with gift cards/points — no bank transaction to match",
+			h.logger.Info("Order paid entirely with gift cards/points — no bank transaction to match",
 				"order_id", order.GetID(),
 				"order_total", order.GetTotal())
 			result.Skipped = true
@@ -223,7 +226,7 @@ func (h *AmazonHandler) ProcessOrder(
 		}
 	}
 
-	h.logDebug("Got bank charges",
+	h.logger.Debug("Got bank charges",
 		"order_id", order.GetID(),
 		"charges", bankCharges,
 		"charge_count", len(bankCharges))
@@ -234,7 +237,7 @@ func (h *AmazonHandler) ProcessOrder(
 		return nil, fmt.Errorf("failed to get non-bank amount: %w", err)
 	}
 
-	h.logDebug("Got non-bank amount",
+	h.logger.Debug("Got non-bank amount",
 		"order_id", order.GetID(),
 		"non_bank_amount", nonBankAmount)
 
@@ -285,18 +288,18 @@ func (h *AmazonHandler) ProcessOrder(
 	case reportedTxns != nil:
 		matchedTxns = reportedTxns
 		if validation.Valid {
-			h.logDebug("Matched reported charges",
+			h.logger.Debug("Matched reported charges",
 				"order_id", order.GetID(),
 				"transaction_count", len(matchedTxns))
 		} else {
-			h.logInfo("Matched reported card charges that differ from order total",
+			h.logger.Info("Matched reported card charges that differ from order total",
 				"order_id", order.GetID(),
 				"bank_sum", validation.BankChargesSum,
 				"expected", validation.ExpectedSum,
 				"difference", validation.Difference)
 		}
 		if len(matchedTxns) > 1 {
-			h.logInfo("Matched all transactions for multi-delivery order",
+			h.logger.Info("Matched all transactions for multi-delivery order",
 				"order_id", order.GetID(),
 				"transaction_count", len(matchedTxns))
 		}
@@ -306,7 +309,7 @@ func (h *AmazonHandler) ProcessOrder(
 		result.SkipReason = "no matching transaction found"
 		result.ExpectedAmount = bankCharges[0]
 		result.MatchDiagnosticsJSON = BuildMatchDiagnostics(order.GetID(), order.GetDate(), bankCharges[0], monarchTxns, usedTxnIDs)
-		h.logInfo("No matching transaction found",
+		h.logger.Info("No matching transaction found",
 			"order_id", order.GetID(),
 			"expected_amount", bankCharges[0])
 		return result, nil
@@ -315,7 +318,7 @@ func (h *AmazonHandler) ProcessOrder(
 		// Some of the order's charges are in Monarch; the rest have not posted yet.
 		result.Skipped = true
 		result.SkipReason = FormatPartialChargesSkipReason(reportedFound, len(bankCharges))
-		h.logInfo("Waiting for remaining Amazon charges to post",
+		h.logger.Info("Waiting for remaining Amazon charges to post",
 			"order_id", order.GetID(),
 			"expected", len(bankCharges),
 			"found", reportedFound)
@@ -325,7 +328,7 @@ func (h *AmazonHandler) ProcessOrder(
 		result.Skipped = true
 		result.SkipReason = fmt.Sprintf("could not find all transactions: expected %d, found %d",
 			len(bankCharges), reportedFound)
-		h.logInfo("Not all transactions found",
+		h.logger.Info("Not all transactions found",
 			"order_id", order.GetID(),
 			"expected", len(bankCharges),
 			"found", reportedFound)
@@ -337,16 +340,16 @@ func (h *AmazonHandler) ProcessOrder(
 		// visited the order details page, or exchange orders where Amazon lists
 		// a replacement charge under the original order). Search Monarch for a
 		// subset summing to the expected bank charge total.
-		h.logDebug("Provider charges incomplete, attempting Monarch-side discovery",
+		h.logger.Debug("Provider charges incomplete, attempting Monarch-side discovery",
 			"order_id", order.GetID(),
 			"provider_charge_sum", validation.BankChargesSum,
 			"expected", validation.ExpectedSum)
 
 		discovered, discoverErr := h.discoverMonarchTransactions(order, validation, nonBankAmount, monarchTxns, usedTxnIDs, bankCharges)
 		if discoverErr != nil {
-			logFn := h.logInfo
+			logFn := h.logger.Info
 			if validation.Difference > 0 {
-				logFn = h.logWarn
+				logFn = h.logger.Warn
 			}
 			logFn("Charge validation failed and Monarch discovery found no match",
 				"order_id", order.GetID(),
@@ -362,7 +365,7 @@ func (h *AmazonHandler) ProcessOrder(
 
 		matchedTxns = discovered
 		monarchDiscovered = true
-		h.logInfo("Monarch-side discovery found matching transactions",
+		h.logger.Info("Monarch-side discovery found matching transactions",
 			"order_id", order.GetID(),
 			"count", len(matchedTxns))
 	}
@@ -377,7 +380,7 @@ func (h *AmazonHandler) ProcessOrder(
 	if len(matchedTxns) > 1 && hasPendingTransaction(matchedTxns) {
 		result.Skipped = true
 		result.SkipReason = SkipReasonAwaitingPosting
-		h.logInfo("Waiting for all Amazon charges to post before consolidation",
+		h.logger.Info("Waiting for all Amazon charges to post before consolidation",
 			"order_id", order.GetID(),
 			"transaction_count", len(matchedTxns))
 		return result, nil
@@ -416,7 +419,7 @@ func (h *AmazonHandler) ProcessOrder(
 		}
 		consolidatedTxn = mergedTxn
 		merged = mergedTxn
-		h.logInfo("Consolidated transactions",
+		h.logger.Info("Consolidated transactions",
 			"order_id", order.GetID(),
 			"consolidated_id", consolidatedTxn.ID,
 			"original_count", len(matchedTxns))
@@ -473,7 +476,7 @@ func (h *AmazonHandler) ProcessOrder(
 
 	result.Allocations = allocResult
 
-	h.logDebug("Allocated costs",
+	h.logger.Debug("Allocated costs",
 		"order_id", order.GetID(),
 		"multiplier", allocResult.Multiplier,
 		"total_allocated", allocResult.TotalAllocated,
@@ -547,7 +550,7 @@ func (h *AmazonHandler) ProcessOrder(
 			if categoryID != "" {
 				params.CategoryID = &categoryID
 			} else {
-				h.logWarn("Skipping category update — no valid Monarch category ID returned by LLM",
+				h.logger.Warn("Skipping category update — no valid Monarch category ID returned by LLM",
 					"order_id", order.GetID(),
 					"transaction_id", consolidatedTxn.ID,
 					"category_name", result.CategoryName)
@@ -555,13 +558,13 @@ func (h *AmazonHandler) ProcessOrder(
 			if err := ApplySingleTransaction(ctx, h.monarch, consolidatedTxn, params, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 				return nil, fmt.Errorf("update transaction error: %w", err)
 			}
-			h.logDebug("Updated transaction notes",
+			h.logger.Debug("Updated transaction notes",
 				"order_id", order.GetID(),
 				"transaction_id", consolidatedTxn.ID,
 				"category_id", categoryID,
 				"needs_review", needsReview)
 		} else {
-			h.logDebug("[DRY RUN] Would update transaction",
+			h.logger.Debug("[DRY RUN] Would update transaction",
 				"order_id", order.GetID(),
 				"category_id", categoryID)
 		}
@@ -572,13 +575,13 @@ func (h *AmazonHandler) ProcessOrder(
 			if err := ApplySplitTransaction(ctx, h.monarch, consolidatedTxn, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
 				return nil, fmt.Errorf("update splits error: %w", err)
 			}
-			h.logDebug("Applied splits",
+			h.logger.Debug("Applied splits",
 				"order_id", order.GetID(),
 				"transaction_id", consolidatedTxn.ID,
 				"split_count", len(splitRes.Splits),
 				"needs_review", needsReview)
 		} else {
-			h.logDebug("[DRY RUN] Would apply splits",
+			h.logger.Debug("[DRY RUN] Would apply splits",
 				"order_id", order.GetID(),
 				"split_count", len(splitRes.Splits))
 		}
@@ -609,7 +612,7 @@ func (h *AmazonHandler) matchReportedCharges(
 				return nil, 0, nil
 			}
 			tx := multiResult.Matches[0].Transaction
-			h.logDebug("Matched single transaction",
+			h.logger.Debug("Matched single transaction",
 				"order_id", order.GetID(),
 				"transaction_id", tx.ID,
 				"amount", math.Abs(tx.Amount))
@@ -628,7 +631,7 @@ func (h *AmazonHandler) matchReportedCharges(
 		if matchResult == nil {
 			return nil, 0, nil
 		}
-		h.logDebug("Matched single transaction",
+		h.logger.Debug("Matched single transaction",
 			"order_id", order.GetID(),
 			"transaction_id", matchResult.Transaction.ID,
 			"amount", math.Abs(matchResult.Transaction.Amount))
@@ -804,23 +807,4 @@ func AsAmazonOrder(order providers.Order) (AmazonOrder, bool) {
 		return nil, false
 	}
 	return amazonOrder, true
-}
-
-// Nil-safe logging helpers
-func (h *AmazonHandler) logDebug(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Debug(msg, args...)
-	}
-}
-
-func (h *AmazonHandler) logInfo(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Info(msg, args...)
-	}
-}
-
-func (h *AmazonHandler) logWarn(msg string, args ...any) {
-	if h.logger != nil {
-		h.logger.Warn(msg, args...)
-	}
 }
