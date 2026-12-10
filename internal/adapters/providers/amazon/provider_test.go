@@ -256,21 +256,27 @@ func TestProvider_FetchOrdersUsesAmazonGoClientAndTransactions(t *testing.T) {
 	assert.True(t, client.cookiesSaved)
 }
 
-func TestProvider_FetchOrdersKeepsOrderWhenTransactionsFail(t *testing.T) {
+func TestProvider_FetchOrdersDistinguishesFailedAndEmptyTransactions(t *testing.T) {
 	client := &fakeAmazonClient{
 		orders: []*amazongo.Order{
-			{ID: "114-0000000-0000000", Date: time.Now(), Total: 50},
+			{ID: "failing-order", Date: time.Now(), Total: 50},
+			{ID: "unbilled-order", Date: time.Now(), Total: 30},
 		},
-		fetchTransactionsErr: errors.New("transactions unavailable"),
 	}
 	provider := NewProviderWithClient(nil, nil, client)
 
 	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
-
 	require.NoError(t, err)
-	require.Len(t, orders, 1)
-	amazonOrder := orders[0].(*Order)
-	charges, err := amazonOrder.GetFinalCharges()
+	require.Len(t, orders, 2)
+
+	failed := orders[0].(*Order)
+	charges, err := failed.GetFinalCharges()
+	assert.Nil(t, charges)
+	assert.ErrorContains(t, err, "transactions unavailable")
+	assert.NotErrorIs(t, err, ErrPaymentPending)
+
+	unbilled := orders[1].(*Order)
+	charges, err = unbilled.GetFinalCharges()
 	assert.Nil(t, charges)
 	assert.ErrorIs(t, err, ErrPaymentPending)
 }

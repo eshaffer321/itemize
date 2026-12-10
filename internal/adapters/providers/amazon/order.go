@@ -21,9 +21,10 @@ var ErrGiftCardOrder = errors.New("no bank charges found (order paid entirely wi
 
 // Order wraps a ParsedOrder to implement the providers.Order interface
 type Order struct {
-	parsedOrder *ParsedOrder
-	items       []providers.OrderItem
-	logger      *slog.Logger
+	parsedOrder     *ParsedOrder
+	items           []providers.OrderItem
+	logger          *slog.Logger
+	transactionsErr error
 }
 
 // NewOrder creates a new Order adapter from a ParsedOrder
@@ -105,6 +106,9 @@ func (o *Order) GetOrderReference() string {
 // Returns multiple charges for multi-shipment orders
 // Filters out non-bank transactions like gift cards, points, etc.
 func (o *Order) GetFinalCharges() ([]float64, error) {
+	if o.transactionsErr != nil {
+		return nil, o.transactionsErr
+	}
 	if len(o.parsedOrder.Transactions) == 0 {
 		// No transactions at all - order hasn't been charged yet (awaiting shipment)
 		return nil, ErrPaymentPending

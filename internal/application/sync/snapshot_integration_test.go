@@ -2,10 +2,12 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
+	amazongo "github.com/eshaffer321/amazon-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
@@ -713,4 +715,75 @@ func (w *integWalmartOrder) IsMultiDelivery() (bool, error)       { return false
 func (w *integWalmartOrder) GetRefundCharges() ([]float64, error) { return w.refundCharges, nil }
 func (w *integWalmartOrder) GetRefundItems() ([]providers.OrderItem, error) {
 	return w.refundItems, nil
+}
+
+// transactionFailureClient only supports the methods the bulk order fetch uses.
+type transactionFailureClient struct {
+	orders []*amazongo.Order
+	err    error
+}
+
+func (c transactionFailureClient) FetchOrders(context.Context, amazongo.FetchOptions) ([]*amazongo.Order, error) {
+	return c.orders, nil
+}
+
+func (c transactionFailureClient) FetchOrderWithTransactions(context.Context, string) (*amazongo.Order, []*amazongo.Transaction, error) {
+	return nil, nil, errors.New("unexpected single-order fetch")
+}
+
+func (c transactionFailureClient) FetchTransactions(_ context.Context, id string) ([]*amazongo.Transaction, error) {
+	if id == c.orders[0].ID {
+		return nil, c.err
+	}
+	return nil, nil
+}
+
+func (transactionFailureClient) HealthCheck() error { return nil }
+func (transactionFailureClient) SaveCookies() error { return nil }
+
+func TestRun_AmazonTransactionFetchFailureIsNotPending(t *testing.T) {
+	ctx := context.Background()
+	date := time.Now().Add(-24 * time.Hour)
+	fetchErr := errors.New("request failed")
+	client := transactionFailureClient{
+		orders: []*amazongo.Order{
+			{ID: "failed-fetch", Date: date, Total: 50},
+			{ID: "unbilled", Date: date, Total: 30},
+		},
+		err: fetchErr,
+	}
+	logger := reconciliationTestLogger()
+	orders, err := amazonprovider.NewProviderWithClient(logger, nil, client).FetchOrders(ctx, providers.FetchOptions{})
+	require.NoError(t, err)
+
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	// Use the fetched orders without running the independent Amazon returns fetch.
+	prov := &integProvider{name: "amazon", display: "Amazon", orders: orders}
+	orch := NewOrchestrator(prov, &clients.Clients{
+		Monarch: &monarch.Client{Transactions: &integTxService{categories: []*monarch.TransactionCategory{
+			{ID: "cat-books", Name: "Books", Group: &monarch.CategoryGroup{Type: "expense"}},
+		}}},
+		Categorizer: categorizer.NewCategorizer(&stubLLMChat{}, nil, "test-model"),
+	}, store, logger)
+
+	res, err := orch.Run(ctx, Options{LookbackDays: 7, Account: "default"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, res.ErrorCount)
+	assert.Equal(t, 1, res.PendingCount)
+	require.Len(t, res.Errors, 1)
+	assert.ErrorIs(t, res.Errors[0], fetchErr)
+	require.Len(t, res.OrderReports, 2)
+	assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
+	assert.Contains(t, res.OrderReports[0].Reason, "Amazon transactions unavailable")
+	assert.Equal(t, OutcomePending, res.OrderReports[1].Outcome)
+
+	failed, err := store.GetUnmatchedOrder("failed-fetch")
+	require.NoError(t, err)
+	assert.Nil(t, failed)
+	pending, err := store.GetUnmatchedOrder("unbilled")
+	require.NoError(t, err)
+	require.NotNil(t, pending)
+	assert.Equal(t, storage.UnmatchedStateOpen, pending.State)
 }

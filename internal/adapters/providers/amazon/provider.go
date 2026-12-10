@@ -166,10 +166,15 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			p.logger.Warn("failed to fetch Amazon transactions",
 				slog.String("order_id", amazonOrder.ID),
 				slog.String("error", err.Error()))
+			// An incomplete response cannot be used to match charges.
+			transactions = nil
 		}
 
-		parsedOrder := convertGoOrder(amazonOrder, transactions)
-		orders = append(orders, NewOrder(parsedOrder, p.logger))
+		order := NewOrder(convertGoOrder(amazonOrder, transactions), p.logger)
+		if err != nil {
+			order.transactionsErr = fmt.Errorf("Amazon transactions unavailable: %w", err)
+		}
+		orders = append(orders, order)
 	}
 
 	p.logger.Info("processed orders", slog.Int("count", len(orders)))

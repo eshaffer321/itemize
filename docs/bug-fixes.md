@@ -12,6 +12,16 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-10: Failed Amazon transaction fetches looked like unbilled orders
+
+**Description:** A failed bulk fetch of one order's transactions was logged, but the order was passed to sync without charge data. Sync then marked it as "not yet charged" and added it to the pending unmatched orders list.
+
+**Test Case:** `TestProvider_FetchOrdersDistinguishesFailedAndEmptyTransactions` and `TestRun_AmazonTransactionFetchFailureIsNotPending` exercise a failed fetch and a successful empty fetch in the same batch. The integration test checks the sync error count and the SQLite unmatched-orders table.
+
+**Root Cause and Fix:** The Amazon order adapter now keeps the fetch error alongside the order and returns it when sync asks for final charges. Sync uses its existing order-error path and continues with the other orders. A successful empty result still means "not yet charged."
+
+**Reference:** [#246](https://github.com/eshaffer321/itemize/issues/246), step 1.
+
 ### 2026-12-10: `go install` release binaries reported `dev` version and disabled telemetry
 
 **Description:**
