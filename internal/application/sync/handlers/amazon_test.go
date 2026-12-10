@@ -1118,7 +1118,7 @@ func TestAllocatedAmazonOrderSplitsDoNotAddTaxTwice(t *testing.T) {
 	}}}
 	realSplitter := splitter.NewSplitter(categorizer)
 
-	splits, err := realSplitter.CreateSplits(
+	res, err := realSplitter.SplitOrder(
 		context.Background(),
 		allocatedOrder,
 		&monarch.Transaction{ID: "txn", Amount: -148.84},
@@ -1126,6 +1126,7 @@ func TestAllocatedAmazonOrderSplitsDoNotAddTaxTwice(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
+	splits := res.Splits
 	require.Len(t, splits, 2)
 
 	amountsByCategory := make(map[string]float64, len(splits))
