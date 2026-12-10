@@ -293,3 +293,42 @@ func TestString(t *testing.T) {
 		assert.Equal(t, "itemize dev-build (commit unknown, built unknown)", String())
 	})
 }
+
+func TestInit(t *testing.T) {
+	origVer, origCommit, origDate := Version, Commit, Date
+	t.Cleanup(func() {
+		Version, Commit, Date = origVer, origCommit, origDate
+	})
+
+	t.Run("Init keeps local test build as dev", func(t *testing.T) {
+		Version, Commit, Date = "dev", "unknown", "unknown"
+		Init()
+		assert.Equal(t, "dev", Version)
+	})
+
+	t.Run("initFromBuildInfo applies tagged go install metadata", func(t *testing.T) {
+		Version, Commit, Date = "dev", "unknown", "unknown"
+		initFromBuildInfo(func() (*debug.BuildInfo, bool) {
+			return &debug.BuildInfo{
+				Main: debug.Module{
+					Path:    "github.com/eshaffer321/itemize",
+					Version: "v0.31.0",
+					Sum:     "h1:somehash=",
+				},
+			}, true
+		})
+		assert.Equal(t, "0.31.0", Version)
+		assert.Equal(t, "unknown", Commit)
+		assert.Equal(t, "unknown", Date)
+	})
+
+	t.Run("initFromBuildInfo leaves globals untouched when unavailable", func(t *testing.T) {
+		Version, Commit, Date = "dev", "unknown", "unknown"
+		initFromBuildInfo(func() (*debug.BuildInfo, bool) {
+			return nil, false
+		})
+		assert.Equal(t, "dev", Version)
+		assert.Equal(t, "unknown", Commit)
+		assert.Equal(t, "unknown", Date)
+	})
+}

@@ -24,13 +24,15 @@ Binaries installed via `go install github.com/eshaffer321/itemize/cmd/itemize@la
 `internal/version/version.go` relied solely on `-ldflags` injection and never inspected `runtime/debug.ReadBuildInfo()` for module version metadata stamped on `go install` module-cache builds.
 
 **Fix Applied:**
-- Added `init()` and `resolveBuildInfo` / `isTaggedModuleVersion` in `internal/version/version.go` using `runtime/debug.ReadBuildInfo()`:
+- Added `Init()` (called from `cmd/itemize/main.go` before `cli.Run`) and `resolveBuildInfo` / `isTaggedModuleVersion` in `internal/version/version.go` using `runtime/debug.ReadBuildInfo()`:
   - When `Version` is still `"dev"`, `bi.Main.Replace == nil`, no `vcs` / `vcs.revision` build settings are present, `bi.Main.Sum != ""` (distinguishing module-cache `go install` builds from local `go build`/`make build` checkouts even when checked out on a git tag), and `bi.Main.Version` is a clean tagged semver (excluding Go pseudo-versions and `+dirty`), `Version` resolves to the tag without the leading `v` (matching GoReleaser).
   - Populates `Commit` (with `-dirty` when `vcs.modified == "true"`) and `Date` from `vcs.revision` / `vcs.time` when still `"unknown"`.
   - Updated `version.String()` to omit `(commit unknown, built unknown)` on `go install` release builds while preserving `dev-build` formatting for local builds.
 
 **Verification:**
 - `go test ./internal/version/... ./internal/infrastructure/telemetry/... -v -race`, full `go test ./... -race`, `make check-fmt`, `make vet`, and local `go build` version check pass.
+
+**Commit:** PR #243
 
 ---
 

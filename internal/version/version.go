@@ -28,8 +28,14 @@ var (
 	pseudoVersionSuffixRe = regexp.MustCompile(`(?:^|\.)\d{14}-[0-9a-f]{12}$`)
 )
 
-func init() {
-	if bi, ok := debug.ReadBuildInfo(); ok {
+// Init populates Version, Commit, and Date from embedded build info when
+// they were not already overridden at link time. Call once at startup from main.
+func Init() {
+	initFromBuildInfo(debug.ReadBuildInfo)
+}
+
+func initFromBuildInfo(read func() (*debug.BuildInfo, bool)) {
+	if bi, ok := read(); ok {
 		Version, Commit, Date = resolveBuildInfo(Version, Commit, Date, bi)
 	}
 }
