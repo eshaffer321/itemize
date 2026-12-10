@@ -87,6 +87,7 @@ func (m *walmartTestItem) GetCategory() string    { return "" }
 
 // walmartTestSplitter implements CategorySplitter
 type walmartTestSplitter struct {
+	splitResultDefaults
 	splits     []*monarch.TransactionSplit
 	categoryID string
 	notes      string
@@ -102,7 +103,7 @@ type walmartSplitterCall struct {
 	itemNames         []string
 }
 
-func (m *walmartTestSplitter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
+func (m *walmartTestSplitter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -119,11 +120,10 @@ func (m *walmartTestSplitter) CreateSplits(ctx context.Context, order providers.
 		itemTotal:         itemTotal,
 		itemNames:         itemNames,
 	})
-	return m.splits, nil
-}
-
-func (m *walmartTestSplitter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
-	return m.categoryID, m.notes, nil
+	if m.splits != nil {
+		return &splitter.SplitResult{Splits: m.splits}, nil
+	}
+	return &splitter.SplitResult{CategoryID: m.categoryID, Notes: m.notes}, nil
 }
 
 // walmartTestMonarch implements MonarchClient

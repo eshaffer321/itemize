@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -45,10 +46,27 @@ type ConsolidationResult struct {
 	FailedDeletions         []string
 }
 
-// CategorySplitter creates transaction splits from categorized items
+// CategorySplitter categorizes an order's items and builds its Monarch splits
+// or single-category update. *splitter.Splitter implements it.
 type CategorySplitter interface {
-	CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error)
-	GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error)
+	// SplitOrder categorizes the order's items and returns the splits or
+	// single-category metadata with per-item provenance.
+	SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error)
+	// BuildSplitResult re-splits already-categorized items without calling the
+	// categorizer, e.g. after a review edit or a deferred consolidation.
+	BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error)
+	// IncludeOrderLinks reports whether notes append the order link footer.
+	IncludeOrderLinks() bool
+}
+
+// extractCategoryNameFromNotes returns the notes' first header ("Groceries:"
+// -> "Groceries"). SplitResult leaves CategoryName empty for unassigned and
+// mixed orders, so callers fall back to the header to record a category name.
+func extractCategoryNameFromNotes(notes string) string {
+	if idx := strings.Index(notes, ":"); idx > 0 {
+		return strings.TrimSpace(notes[:idx])
+	}
+	return ""
 }
 
 // MonarchClient provides access to Monarch API
@@ -503,7 +521,7 @@ func (h *AmazonHandler) ProcessOrder(
 		if err := consolidate(); err != nil {
 			return nil, err
 		}
-		splitRes, err = buildSplitResult(h.splitter, allocatedOrder, consolidatedTxn, approved.items, approved.categorizations)
+		splitRes, err = h.splitter.BuildSplitResult(allocatedOrder, consolidatedTxn, approved.items, approved.categorizations)
 		if err != nil {
 			return nil, err
 		}

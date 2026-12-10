@@ -21,13 +21,15 @@ import (
 
 type failingRefundSplitter struct{}
 
-func (failingRefundSplitter) CreateSplits(context.Context, providers.Order, *monarch.Transaction, []categorizer.Category, []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
+func (failingRefundSplitter) SplitOrder(context.Context, providers.Order, *monarch.Transaction, []categorizer.Category, []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
 	return nil, errors.New("categorizer unavailable")
 }
 
-func (failingRefundSplitter) GetSingleCategoryInfo(context.Context, providers.Order, []categorizer.Category) (string, string, error) {
-	return "", "", errors.New("categorizer unavailable")
+func (failingRefundSplitter) BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error) {
+	return splitter.BuildSplitResult(order, transaction, items, categorizations)
 }
+
+func (failingRefundSplitter) IncludeOrderLinks() bool { return true }
 
 func TestFetchAmazonReturnsUsesProviderCapability(t *testing.T) {
 	records := []amazonprovider.ReturnRecord{{RMAID: "DfetchRRMA", RefundAmount: 12.34}}

@@ -59,21 +59,21 @@ func (m *simpleTestItem) GetCategory() string    { return "" }
 
 // simpleTestSplitter implements CategorySplitter
 type simpleTestSplitter struct {
+	splitResultDefaults
 	splits     []*monarch.TransactionSplit
 	categoryID string
 	notes      string
 	err        error
 }
 
-func (m *simpleTestSplitter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
+func (m *simpleTestSplitter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
 	if m.err != nil {
 		return nil, m.err
 	}
-	return m.splits, nil
-}
-
-func (m *simpleTestSplitter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
-	return m.categoryID, m.notes, nil
+	if m.splits != nil {
+		return &splitter.SplitResult{Splits: m.splits}, nil
+	}
+	return &splitter.SplitResult{CategoryID: m.categoryID, Notes: m.notes}, nil
 }
 
 // simpleTestMonarch implements MonarchClient
@@ -513,21 +513,12 @@ func TestSimpleHandler_ProcessOrder_TransactionAlreadyUsed(t *testing.T) {
 	assert.Contains(t, result.SkipReason, "no matching transaction")
 }
 
-// richTestSplitter implements RichCategorySplitter for testing provenance-driven NeedsReview.
+// richTestSplitter returns a fixed SplitResult, including per-item provenance,
+// for testing provenance-driven NeedsReview.
 type richTestSplitter struct {
+	splitResultDefaults
 	splitResult *splitter.SplitResult
 	err         error
-}
-
-func (r *richTestSplitter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
-	if r.err != nil {
-		return nil, r.err
-	}
-	return r.splitResult.Splits, nil
-}
-
-func (r *richTestSplitter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
-	return r.splitResult.CategoryID, r.splitResult.Notes, r.err
 }
 
 func (r *richTestSplitter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
