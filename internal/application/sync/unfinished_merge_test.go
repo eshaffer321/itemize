@@ -106,7 +106,6 @@ func newUnfinishedMergeEnv(t *testing.T) *unfinishedMergeEnv {
 	// As Run does, so Monarch calls are logged under the run.
 	orch.runID = runID
 	orch.consolidator.SetRunID(runID)
-	orch.monarchAdapter.runID = runID
 
 	return &unfinishedMergeEnv{
 		orch:  orch,
