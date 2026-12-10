@@ -290,6 +290,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, drySnaps)
 		assert.Empty(t, txSvc.calls)
+		assert.False(t, store.IsProcessed("ORD-INT-1"))
 
 		// 2. Live sync captures pre-mutation snapshot and updates Monarch.
 		liveRes, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 7, Owner: "Bob"})
@@ -536,13 +537,27 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		}
 
 		orch := NewOrchestrator(prov, svcClients, store, reconciliationTestLogger())
-		_, err = orch.Run(ctx, Options{DryRun: false, LookbackDays: 7})
+		firstRes, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 7})
 		require.NoError(t, err)
+		assert.Equal(t, 1, firstRes.ProcessedCount)
+		assert.True(t, store.IsProcessed("ORD-FORCE-INT"))
 		assert.Equal(t, "cat-groc", txSvc.txns["TXN-F"].Category.ID)
 
-		// Force re-sync after Monarch already holds itemize's synced values.
-		_, err = orch.Run(ctx, Options{DryRun: false, LookbackDays: 7, Force: true})
+		// Repeat non-force run skips already processed orders with zero Monarch writes.
+		callsBeforeSkip := len(txSvc.calls)
+		skipRes, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 7, Force: false})
 		require.NoError(t, err)
+		assert.Equal(t, 0, skipRes.ProcessedCount)
+		assert.Equal(t, 1, skipRes.SkippedCount)
+		require.Len(t, skipRes.OrderReports, 1)
+		assert.Equal(t, OutcomeSkippedProcessed, skipRes.OrderReports[0].Outcome)
+		assert.Len(t, txSvc.calls, callsBeforeSkip)
+
+		// Force re-sync after Monarch already holds itemize's synced values.
+		forceRes, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 7, Force: true})
+		require.NoError(t, err)
+		assert.Equal(t, 1, forceRes.ProcessedCount)
+		assert.Equal(t, 0, forceRes.SkippedCount)
 
 		undoSvc := &undo.Service{Monarch: undo.MonarchAdapter{Client: mClient}, Store: store}
 		plan, err := undoSvc.Plan(ctx, undo.Options{OrderID: "ORD-FORCE-INT"})

@@ -82,46 +82,6 @@ func TestSyncStatus_String(t *testing.T) {
 	assert.Equal(t, "cancelled", string(StatusCancelled))
 }
 
-func TestSyncRequest_Defaults(t *testing.T) {
-	req := SyncRequest{
-		Provider: "walmart",
-	}
-
-	// Default values should be zero values
-	assert.False(t, req.DryRun)
-	assert.Equal(t, 0, req.LookbackDays)
-	assert.Equal(t, 0, req.MaxOrders)
-	assert.False(t, req.Force)
-	assert.False(t, req.Verbose)
-	assert.Empty(t, req.OrderID)
-}
-
-func TestSyncProgress_Initial(t *testing.T) {
-	progress := SyncProgress{
-		CurrentPhase: "fetching_orders",
-	}
-
-	assert.Equal(t, "fetching_orders", progress.CurrentPhase)
-	assert.Equal(t, 0, progress.TotalOrders)
-	assert.Equal(t, 0, progress.ProcessedOrders)
-	assert.Equal(t, 0, progress.SkippedOrders)
-	assert.Equal(t, 0, progress.ErroredOrders)
-}
-
-func TestSyncJob_Initial(t *testing.T) {
-	job := SyncJob{
-		ID:       "test-job-123",
-		Provider: "walmart",
-		Status:   StatusPending,
-	}
-
-	assert.Equal(t, "test-job-123", job.ID)
-	assert.Equal(t, "walmart", job.Provider)
-	assert.Equal(t, StatusPending, job.Status)
-	assert.Nil(t, job.Result)
-	assert.Nil(t, job.Error)
-}
-
 // Helper to create a test logger
 func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))

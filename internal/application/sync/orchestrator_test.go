@@ -12,7 +12,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
-	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -196,97 +195,6 @@ func TestOrchestrator_Run_FetchOrdersError(t *testing.T) {
 	mockProvider.AssertExpectations(t)
 }
 
-// TestOrchestrator_Run_DryRun tests that dry run mode doesn't make changes
-func TestOrchestrator_Run_DryRun(t *testing.T) {
-	// Arrange
-	mockProvider := new(MockProvider)
-	mockProvider.On("DisplayName").Return("TestProvider")
-	mockOrder := new(MockOrder)
-
-	mockOrder.On("GetID").Return("order123")
-	mockOrder.On("GetDate").Return(time.Now())
-	mockOrder.On("GetTotal").Return(100.0)
-	mockOrder.On("GetSubtotal").Return(90.0)
-	mockOrder.On("GetTax").Return(10.0)
-	mockOrder.On("GetTip").Return(0.0)
-	mockOrder.On("GetFees").Return(0.0)
-	mockOrder.On("GetItems").Return([]providers.OrderItem{})
-	mockOrder.On("GetProviderName").Return("TestProvider")
-	mockOrder.On("GetRawData").Return(nil)
-
-	orders := []providers.Order{mockOrder}
-	mockProvider.On("FetchOrders", mock.Anything, mock.Anything).Return(orders, nil)
-
-	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	orchestrator := NewOrchestrator(mockProvider, nil, nil, logger)
-
-	opts := Options{
-		DryRun:       true,
-		LookbackDays: 7,
-		MaxOrders:    0,
-		Force:        false,
-	}
-
-	// Act
-	result, err := orchestrator.Run(context.Background(), opts)
-
-	// Assert
-	assert.NoError(t, err)
-	assert.NotNil(t, result)
-	// With current stub implementation, we expect 0 processed
-	// This test will be updated once we implement the full logic
-	mockProvider.AssertExpectations(t)
-}
-
-// TestOptions_Validation tests that options are validated
-func TestOptions_Validation(t *testing.T) {
-	tests := []struct {
-		name    string
-		opts    Options
-		wantErr bool
-	}{
-		{
-			name: "valid options",
-			opts: Options{
-				DryRun:       false,
-				LookbackDays: 7,
-				MaxOrders:    10,
-			},
-			wantErr: false,
-		},
-		{
-			name: "valid dry run",
-			opts: Options{
-				DryRun:       true,
-				LookbackDays: 30,
-			},
-			wantErr: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// For now, just verify the Options struct can be created
-			assert.NotNil(t, tt.opts)
-		})
-	}
-}
-
-// TestResult_Initialization tests that Result is properly initialized
-func TestResult_Initialization(t *testing.T) {
-	result := &Result{
-		ProcessedCount: 5,
-		SkippedCount:   2,
-		ErrorCount:     1,
-		Errors:         []error{errors.New("test error")},
-	}
-
-	assert.Equal(t, 5, result.ProcessedCount)
-	assert.Equal(t, 2, result.SkippedCount)
-	assert.Equal(t, 1, result.ErrorCount)
-	assert.Len(t, result.Errors, 1)
-}
-
 // TestNewOrchestrator tests orchestrator creation
 func TestNewOrchestrator(t *testing.T) {
 	mockProvider := new(MockProvider)
@@ -301,102 +209,15 @@ func TestNewOrchestrator(t *testing.T) {
 	assert.Equal(t, logger, orchestrator.logger)
 }
 
-// TestOrchestrator_MatchesTransactions will test transaction matching
-// This will be implemented once we have the full orchestrator logic
-func TestOrchestrator_MatchesTransactions(t *testing.T) {
-	t.Skip("Will be implemented after orchestrator logic is complete")
-
-	// TODO: Test that:
-	// - Orders are matched to correct transactions
-	// - Date tolerance works correctly
-	// - Amount tolerance works correctly
-	// - Already matched transactions are not reused
-}
-
-// TestOrchestrator_CreatesCorrectSplits will test split creation
-// This will be implemented once we have the full orchestrator logic
-func TestOrchestrator_CreatesCorrectSplits(t *testing.T) {
-	t.Skip("Will be implemented after orchestrator logic is complete")
-
-	// TODO: Test that:
-	// - Items are categorized correctly
-	// - Splits sum to transaction total
-	// - Tax is distributed proportionally
-	// - Notes contain item details
-}
-
-// TestOrchestrator_HandlesAlreadyProcessed will test skip logic
-func TestOrchestrator_HandlesAlreadyProcessed(t *testing.T) {
-	t.Skip("Will be implemented after orchestrator logic is complete")
-
-	// TODO: Test that:
-	// - Already processed orders are skipped (unless force=true)
-	// - Force flag causes reprocessing
-	// - Skipped count is incremented correctly
-}
-
-// TestOrchestrator_MaxOrders will test max orders limit
-func TestOrchestrator_MaxOrders(t *testing.T) {
-	t.Skip("Will be implemented after orchestrator logic is complete")
-
-	// TODO: Test that:
-	// - Only MaxOrders orders are processed when set
-	// - All orders are processed when MaxOrders=0
-}
-
-// Integration test placeholder - will need real dependencies
-func TestOrchestrator_Integration(t *testing.T) {
-	t.Skip("Integration test - requires real clients and storage")
-
-	// TODO: Full end-to-end test with:
-	// - Real storage (test database)
-	// - Mock HTTP clients for APIs
-	// - Full flow from fetch to split
-}
-
-// MockMonarchClient is a mock for testing
-type MockMonarchClient struct {
-	mock.Mock
-}
-
-// MockTransactionsService is a mock for testing
-type MockTransactionsService struct {
-	mock.Mock
-}
-
-// MockTransactionQuery is a mock for testing
-type MockTransactionQuery struct {
-	mock.Mock
-}
-
-func (m *MockTransactionQuery) Between(start, end time.Time) *MockTransactionQuery {
-	m.Called(start, end)
-	return m
-}
-
-func (m *MockTransactionQuery) Limit(limit int) *MockTransactionQuery {
-	m.Called(limit)
-	return m
-}
-
-func (m *MockTransactionQuery) Execute(ctx context.Context) (*monarch.TransactionList, error) {
-	args := m.Called(ctx)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
-	}
-	return args.Get(0).(*monarch.TransactionList), args.Error(1)
-}
-
 // TestOrchestrator_fetchOrders tests the order fetching functionality
 func TestOrchestrator_fetchOrders(t *testing.T) {
 	tests := []struct {
-		name            string
-		opts            Options
-		mockOrders      []providers.Order
-		mockErr         error
-		expectErr       bool
-		expectOrders    int
-		expectStartDays int
+		name         string
+		opts         Options
+		mockOrders   []providers.Order
+		mockErr      error
+		expectErr    bool
+		expectOrders int
 	}{
 		{
 			name: "successful fetch with default lookback",
@@ -407,10 +228,9 @@ func TestOrchestrator_fetchOrders(t *testing.T) {
 			mockOrders: []providers.Order{
 				&MockOrder{},
 			},
-			mockErr:         nil,
-			expectErr:       false,
-			expectOrders:    1,
-			expectStartDays: 7,
+			mockErr:      nil,
+			expectErr:    false,
+			expectOrders: 1,
 		},
 		{
 			name: "successful fetch with 30 day lookback",
@@ -422,10 +242,9 @@ func TestOrchestrator_fetchOrders(t *testing.T) {
 				&MockOrder{},
 				&MockOrder{},
 			},
-			mockErr:         nil,
-			expectErr:       false,
-			expectOrders:    2,
-			expectStartDays: 30,
+			mockErr:      nil,
+			expectErr:    false,
+			expectOrders: 2,
 		},
 		{
 			name: "fetch returns error",
@@ -452,21 +271,39 @@ func TestOrchestrator_fetchOrders(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// Arrange
+			var gotOpts providers.FetchOptions
 			mockProvider := new(MockProvider)
-			mockProvider.On("FetchOrders", mock.Anything, mock.Anything).Return(tt.mockOrders, tt.mockErr)
+			mockProvider.On("FetchOrders", mock.Anything, mock.AnythingOfType("providers.FetchOptions")).
+				Run(func(args mock.Arguments) {
+					gotOpts = args.Get(1).(providers.FetchOptions)
+				}).
+				Return(tt.mockOrders, tt.mockErr)
 
 			logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 			orchestrator := NewOrchestrator(mockProvider, nil, nil, logger)
 
 			// Act
+			before := time.Now()
 			orders, err := orchestrator.fetchOrders(context.Background(), tt.opts)
+			after := time.Now()
 
 			// Assert
+			assert.Equal(t, tt.opts.MaxOrders, gotOpts.MaxOrders)
+			assert.True(t, gotOpts.IncludeDetails)
+			assert.False(t, gotOpts.EndDate.Before(before), "expected EndDate %v >= %v", gotOpts.EndDate, before)
+			assert.False(t, gotOpts.EndDate.After(after), "expected EndDate %v <= %v", gotOpts.EndDate, after)
+			wantStartMin := before.AddDate(0, 0, -tt.opts.LookbackDays)
+			wantStartMax := after.AddDate(0, 0, -tt.opts.LookbackDays)
+			assert.False(t, gotOpts.StartDate.Before(wantStartMin), "expected StartDate %v >= %v", gotOpts.StartDate, wantStartMin)
+			assert.False(t, gotOpts.StartDate.After(wantStartMax), "expected StartDate %v <= %v", gotOpts.StartDate, wantStartMax)
+
 			if tt.expectErr {
-				assert.Error(t, err)
+				require.Error(t, err)
+				assert.ErrorIs(t, err, tt.mockErr)
+				assert.Contains(t, err.Error(), "failed to fetch orders")
 				assert.Nil(t, orders)
 			} else {
-				assert.NoError(t, err)
+				require.NoError(t, err)
 				assert.NotNil(t, orders)
 				assert.Len(t, orders, tt.expectOrders)
 			}
