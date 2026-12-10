@@ -1,5 +1,10 @@
 package dto
 
+import (
+	"encoding/json"
+	"net/http"
+)
+
 // APIError represents a structured error response.
 // All error responses from the API use this format for consistency.
 type APIError struct {
@@ -9,10 +14,12 @@ type APIError struct {
 
 // Common error codes
 const (
-	ErrCodeNotFound      = "not_found"
-	ErrCodeBadRequest    = "bad_request"
-	ErrCodeInternalError = "internal_error"
-	ErrCodeValidation    = "validation_error"
+	ErrCodeNotFound             = "not_found"
+	ErrCodeBadRequest           = "bad_request"
+	ErrCodeForbidden            = "forbidden"
+	ErrCodeUnsupportedMediaType = "unsupported_media_type"
+	ErrCodeInternalError        = "internal_error"
+	ErrCodeValidation           = "validation_error"
 )
 
 // NewAPIError creates a new APIError with the given code and message.
@@ -33,6 +40,16 @@ func BadRequestError(message string) APIError {
 	return NewAPIError(ErrCodeBadRequest, message)
 }
 
+// ForbiddenError creates a forbidden error response.
+func ForbiddenError(message string) APIError {
+	return NewAPIError(ErrCodeForbidden, message)
+}
+
+// UnsupportedMediaTypeError creates an unsupported media type error response.
+func UnsupportedMediaTypeError(message string) APIError {
+	return NewAPIError(ErrCodeUnsupportedMediaType, message)
+}
+
 // InternalError creates an internal server error response.
 func InternalError() APIError {
 	return NewAPIError(ErrCodeInternalError, "an internal error occurred")
@@ -41,4 +58,16 @@ func InternalError() APIError {
 // ValidationError creates a validation error response.
 func ValidationError(message string) APIError {
 	return NewAPIError(ErrCodeValidation, message)
+}
+
+// WriteJSON writes a JSON response with the given status code.
+func WriteJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+// WriteError writes a structured APIError JSON response with the given status code.
+func WriteError(w http.ResponseWriter, status int, err APIError) {
+	WriteJSON(w, status, err)
 }

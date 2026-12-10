@@ -23,7 +23,7 @@ func TestSyncService_StartSync_MissingProvider(t *testing.T) {
 		Provider: "",
 	})
 
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidSyncRequest)
 	assert.Contains(t, err.Error(), "invalid provider")
 }
 
@@ -36,7 +36,7 @@ func TestSyncService_StartSync_UnknownProvider(t *testing.T) {
 		Provider: "unknown",
 	})
 
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrInvalidSyncRequest)
 	assert.Contains(t, err.Error(), "invalid provider")
 }
 
@@ -45,7 +45,7 @@ func TestSyncService_GetSyncJob_NotFound(t *testing.T) {
 
 	_, err := svc.GetSyncJob("non-existent")
 
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrJobNotFound)
 	assert.Contains(t, err.Error(), "not found")
 }
 
@@ -70,7 +70,7 @@ func TestSyncService_CancelSync_NotFound(t *testing.T) {
 
 	err := svc.CancelSync("non-existent")
 
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrJobNotFound)
 	assert.Contains(t, err.Error(), "not found")
 }
 
@@ -249,7 +249,7 @@ func TestSyncService_MarkStaleJobsAsFailed_KeepsProviderLockedUntilWorkerExits(t
 	require.Equal(t, 1, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
 
 	_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
-	require.Error(t, err, "replacement started while the stale worker was still running")
+	require.ErrorIs(t, err, ErrSyncAlreadyRunning, "replacement started while the stale worker was still running")
 	assert.Contains(t, err.Error(), "sync already running for provider: walmart")
 
 	// Once the stale worker exits, a replacement can start and holds the lock itself.
@@ -484,7 +484,7 @@ func TestSyncService_CleanupOldJobs_RemovesOldCompletedJobs(t *testing.T) {
 
 	// Verify job was removed
 	_, err := svc.GetSyncJob("old-job")
-	assert.Error(t, err)
+	assert.ErrorIs(t, err, ErrJobNotFound)
 	assert.Contains(t, err.Error(), "not found")
 }
 
@@ -586,14 +586,14 @@ func TestSyncService_MultiAccountForwardingAndProviderLevelLock(t *testing.T) {
 			Provider: "costco",
 			Account:  "wife",
 		})
-		require.Error(t, err)
+		require.ErrorIs(t, err, ErrInvalidSyncRequest)
 		assert.Contains(t, err.Error(), "does not support account selection")
 
 		_, err = svc.StartSync(context.Background(), SyncRequest{
 			Provider: "amazon",
 			Account:  "../bad",
 		})
-		require.Error(t, err)
+		require.ErrorIs(t, err, ErrInvalidSyncRequest)
 		assert.Contains(t, err.Error(), "invalid account name")
 	})
 
@@ -630,7 +630,7 @@ func TestSyncService_MultiAccountForwardingAndProviderLevelLock(t *testing.T) {
 			Account:  "wife",
 			DryRun:   true,
 		})
-		require.Error(t, conflictErr)
+		require.ErrorIs(t, conflictErr, ErrSyncAlreadyRunning)
 		assert.Contains(t, conflictErr.Error(), "sync already running for provider: amazon")
 
 		job, err := svc.GetSyncJob(jobID)
@@ -662,4 +662,44 @@ func TestSyncService_MultiAccountForwardingAndProviderLevelLock(t *testing.T) {
 		assert.Equal(t, []string{"personal", "wife"}, gotAccounts)
 		mu.Unlock()
 	})
+}
+
+func TestSyncService_CancelSync_SentinelErrorsAndNilLogger(t *testing.T) {
+	started := make(chan struct{}, 1)
+	svc := NewSyncService(&config.Config{}, nil, nil, nil, map[string]ProviderFactory{
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			started <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+
+	require.ErrorIs(t, svc.CancelSync("missing-id"), ErrJobNotFound)
+
+	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, err)
+	<-started
+
+	require.NoError(t, svc.CancelSync(jobID))
+	require.ErrorIs(t, svc.CancelSync(jobID), ErrJobNotCancellable)
+	waitForProviderUnlock(t, svc)
+}
+
+func TestSyncService_StartSync_TrimsProviderWhitespace(t *testing.T) {
+	done := make(chan struct{}, 1)
+	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			done <- struct{}{}
+			return nil, errors.New("stop")
+		},
+	})
+
+	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "  walmart  ", DryRun: true})
+	require.NoError(t, err)
+	<-done
+
+	job, err := svc.GetSyncJob(jobID)
+	require.NoError(t, err)
+	assert.Equal(t, "walmart", job.Provider)
+	waitForProviderUnlock(t, svc)
 }
