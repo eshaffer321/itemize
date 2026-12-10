@@ -26,6 +26,7 @@ Flag code that solves an already-solved problem in a divergent way instead of re
 ## 2. Hollow Abstractions & Over-Engineering
 - Flag producer-side single-implementation interfaces over internal/pure structs that have neither multiple concrete implementations nor an external I/O test seam. Narrow consumer-side interfaces around external SDKs/storage (e.g., `undo.MonarchAPI`, `learn.Store`, `hdClient`, `categorizer.Backend`) are idiomatic and MUST NOT be flagged.
 - Flag pass-through wrapper structs, factory layers, or option-forwarding helpers that add indirection without isolating an I/O boundary, translating errors, or enforcing an invariant.
+- When you own every implementation of an interface, change the interface and update every implementation and test fake. Don't add an optional extension interface with a type-assertion fallback. Flag `if x, ok := impl.(richerInterface); ok { ... }` branches with a fallback path when every implementation, test fakes included, lives in this repo (e.g. `handlers.CategorySplitter`); external SDK or stdlib capability checks are fine.
 - Flag defensive boilerplate for states already impossible by Go types or upstream invariants, or multi-tenant/enterprise concurrency machinery unnecessary for a single-user local CLI backed by local SQLite.
 
 ## 3. Signal-to-Noise ("AI Voice")
