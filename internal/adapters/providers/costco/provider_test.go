@@ -104,53 +104,76 @@ func TestCostcoOrderItem_Methods(t *testing.T) {
 }
 
 func TestConvertReceipt_DateParsing(t *testing.T) {
-	logger := slog.Default()
-	provider := NewProvider(nil, logger)
+	provider := NewProvider(nil, slog.Default())
 
-	// Test data with different date formats
 	testCases := []struct {
-		name            string
-		transactionDate string
-		transactionTime string
-		expectValid     bool
+		name                string
+		transactionDate     string
+		transactionDateTime string
+		expectFallback      bool
+		wantDate            time.Time
 	}{
 		{
 			name:            "Valid ISO date",
 			transactionDate: "2025-09-05",
-			transactionTime: "",
-			expectValid:     true,
+			wantDate:        time.Date(2025, 9, 5, 0, 0, 0, 0, time.UTC),
 		},
 		{
-			name:            "Invalid date with datetime",
-			transactionDate: "",
-			transactionTime: "2025-09-05T13:23:00",
-			expectValid:     true,
+			name:                "Empty date with valid datetime",
+			transactionDate:     "",
+			transactionDateTime: "2025-09-05T13:23:00",
+			wantDate:            time.Date(2025, 9, 5, 13, 23, 0, 0, time.UTC),
 		},
 		{
-			name:            "Both invalid",
-			transactionDate: "invalid",
-			transactionTime: "invalid",
-			expectValid:     false,
+			name:                "Malformed date with valid datetime",
+			transactionDate:     "not-a-date",
+			transactionDateTime: "2025-09-05T13:23:00",
+			wantDate:            time.Date(2025, 9, 5, 13, 23, 0, 0, time.UTC),
+		},
+		{
+			name:                "TransactionDate takes precedence over distinct TransactionDateTime",
+			transactionDate:     "2025-09-05",
+			transactionDateTime: "2025-10-12T13:23:00",
+			wantDate:            time.Date(2025, 9, 5, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:                "Both invalid falls back to current time",
+			transactionDate:     "invalid",
+			transactionDateTime: "invalid",
+			expectFallback:      true,
+		},
+		{
+			name:           "Both empty falls back to current time",
+			expectFallback: true,
 		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			// This would require mocking the costco client types
-			// For now, just verify the provider exists
-			require.NotNil(t, provider)
+			receipt := &costcogo.Receipt{
+				TransactionBarcode:  "TEST-DATE",
+				TransactionDate:     tc.transactionDate,
+				TransactionDateTime: tc.transactionDateTime,
+				Total:               10.00,
+				SubTotal:            10.00,
+			}
+
+			before := time.Now()
+			order := provider.convertReceipt(receipt, false)
+			after := time.Now()
+
+			require.NotNil(t, order)
+			got := order.GetDate()
+			assert.False(t, got.IsZero())
+			if tc.expectFallback {
+				assert.False(t, got.Before(before), "expected fallback date %v >= %v", got, before)
+				assert.False(t, got.After(after), "expected fallback date %v <= %v", got, after)
+				return
+			}
+			assert.True(t, got.Equal(tc.wantDate), "expected %v, got %v", tc.wantDate, got)
+			assert.Equal(t, time.UTC, got.Location())
 		})
 	}
-}
-
-func TestProvider_FetchOrders_Integration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("Skipping integration test")
-	}
-
-	// This test would require a real Costco client
-	// It's here as a placeholder for integration testing
-	t.Skip("Integration test requires real Costco credentials")
 }
 
 func TestProvider_NewProvider(t *testing.T) {
@@ -165,11 +188,6 @@ func TestProvider_NewProvider(t *testing.T) {
 	provider2 := NewProvider(nil, customLogger)
 	assert.NotNil(t, provider2)
 	assert.NotNil(t, provider2.logger)
-}
-
-func TestProvider_FetchOrders_Context(t *testing.T) {
-	// Skip this test as it requires a real client
-	t.Skip("Test requires a mock Costco client")
 }
 
 // TestConvertReceipt_DiscountNetting tests that discount line items are properly netted

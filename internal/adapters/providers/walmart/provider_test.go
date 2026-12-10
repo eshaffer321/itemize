@@ -2,6 +2,7 @@ package walmart
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -68,11 +69,13 @@ type detailCall struct {
 type fakeWalmartClient struct {
 	summaries   []walmartclient.OrderSummary
 	historyErr  error
+	historyReqs []walmartclient.PurchaseHistoryRequest
 	detailErr   error
 	detailCalls []detailCall
 }
 
-func (f *fakeWalmartClient) GetPurchaseHistory(_ context.Context, _ walmartclient.PurchaseHistoryRequest) (*walmartclient.PurchaseHistoryResponse, error) {
+func (f *fakeWalmartClient) GetPurchaseHistory(_ context.Context, req walmartclient.PurchaseHistoryRequest) (*walmartclient.PurchaseHistoryResponse, error) {
+	f.historyReqs = append(f.historyReqs, req)
 	if f.historyErr != nil {
 		return nil, f.historyErr
 	}
@@ -489,7 +492,36 @@ func TestProvider_GetOrderDetails(t *testing.T) {
 
 // TestProvider_HealthCheck tests health check functionality
 func TestProvider_HealthCheck(t *testing.T) {
-	t.Skip("Skipping until we have a mock walmart client")
+	t.Run("succeeds with 7-day purchase history window", func(t *testing.T) {
+		client := &fakeWalmartClient{}
+		provider := newProvider(client, nil)
 
-	// TODO: Test with mock client that succeeds/fails
+		before := time.Now()
+		err := provider.HealthCheck(context.Background())
+		after := time.Now()
+
+		require.NoError(t, err)
+		require.Len(t, client.historyReqs, 1)
+		req := client.historyReqs[0]
+		require.NotNil(t, req.MinTimestamp)
+		require.NotNil(t, req.MaxTimestamp)
+		assert.Greater(t, *req.MaxTimestamp, *req.MinTimestamp)
+		assert.GreaterOrEqual(t, *req.MaxTimestamp, before.Unix())
+		assert.LessOrEqual(t, *req.MaxTimestamp, after.Unix())
+		assert.GreaterOrEqual(t, *req.MinTimestamp, before.AddDate(0, 0, -7).Unix())
+		assert.LessOrEqual(t, *req.MinTimestamp, after.AddDate(0, 0, -7).Unix())
+	})
+
+	t.Run("wraps client error", func(t *testing.T) {
+		wantErr := errors.New("upstream unavailable")
+		client := &fakeWalmartClient{historyErr: wantErr}
+		provider := newProvider(client, nil)
+
+		err := provider.HealthCheck(context.Background())
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, wantErr)
+		assert.Contains(t, err.Error(), "walmart health check failed")
+		require.Len(t, client.historyReqs, 1)
+	})
 }
