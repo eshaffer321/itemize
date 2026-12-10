@@ -182,10 +182,8 @@ type ProvidersConfig struct {
 // WalmartConfig holds Walmart-specific settings
 type WalmartConfig struct {
 	Enabled      *bool  `yaml:"enabled"`
-	RateLimit    string `yaml:"rate_limit"`
 	LookbackDays int    `yaml:"lookback_days"`
 	MaxOrders    int    `yaml:"max_orders"`
-	Debug        bool   `yaml:"debug"`
 	Owner        string `yaml:"owner,omitempty"`
 }
 
@@ -200,12 +198,9 @@ func (c WalmartConfig) IsEnabled() bool {
 // CostcoConfig holds Costco-specific settings
 type CostcoConfig struct {
 	Enabled         *bool  `yaml:"enabled"`
-	RateLimit       string `yaml:"rate_limit"`
 	LookbackDays    int    `yaml:"lookback_days"`
 	MaxOrders       int    `yaml:"max_orders"`
-	Debug           bool   `yaml:"debug"`
 	Email           string `yaml:"email"`
-	Password        string `yaml:"password"`
 	WarehouseNumber string `yaml:"warehouse_number"`
 	Owner           string `yaml:"owner,omitempty"`
 }
@@ -221,10 +216,8 @@ func (c CostcoConfig) IsEnabled() bool {
 // AmazonConfig holds Amazon-specific settings
 type AmazonConfig struct {
 	Enabled       *bool             `yaml:"enabled"`
-	RateLimit     string            `yaml:"rate_limit"`
 	LookbackDays  int               `yaml:"lookback_days"`
 	MaxOrders     int               `yaml:"max_orders"`
-	Debug         bool              `yaml:"debug"`
 	AccountName   string            `yaml:"account_name"`             // Single-account default (optional)
 	Accounts      []string          `yaml:"accounts"`                 // Explicit multi-account list for itemize sync / doctor (optional)
 	CookieFile    string            `yaml:"cookie_file"`              // Optional amazon-go cookie file
@@ -243,10 +236,8 @@ func (c AmazonConfig) IsEnabled() bool {
 // TargetConfig holds Target-specific settings
 type TargetConfig struct {
 	Enabled       *bool             `yaml:"enabled"`
-	RateLimit     string            `yaml:"rate_limit"`
 	LookbackDays  int               `yaml:"lookback_days"`
 	MaxOrders     int               `yaml:"max_orders"`
-	Debug         bool              `yaml:"debug"`
 	AccountName   string            `yaml:"account_name"`             // Single-account default (optional)
 	Accounts      []string          `yaml:"accounts"`                 // Explicit multi-account list for itemize sync / doctor (optional)
 	Owner         string            `yaml:"owner,omitempty"`          // Optional default Monarch owner for Target orders
@@ -306,7 +297,7 @@ type ObservabilityConfig struct {
 type LoggingConfig struct {
 	Level    string `yaml:"level"`
 	Format   string `yaml:"format"`
-	FilePath string `yaml:"file_path"` // Optional: path to log file (logs to both stdout and file)
+	FilePath string `yaml:"file_path"` // Optional: path to log file (logs to both stderr and file)
 }
 
 // Load reads and parses the config file
@@ -412,7 +403,7 @@ func LoadFromEnv() *Config {
 			DatabasePath: getEnv("MONARCH_DB_PATH", "monarch_sync.db"),
 		},
 		Monarch: MonarchConfig{
-			Cookie:              os.Getenv("MONARCH_COOKIE"),
+			Cookie:              strings.TrimSpace(os.Getenv("MONARCH_COOKIE")),
 			SyncTag:             strings.TrimSpace(os.Getenv("MONARCH_SYNC_TAG")),
 			SyncTagColor:        strings.TrimSpace(os.Getenv("MONARCH_SYNC_TAG_COLOR")),
 			ReviewLowConfidence: getEnvBoolPtr("MONARCH_REVIEW_LOW_CONFIDENCE"),
@@ -494,12 +485,14 @@ func LoadOrEnv() *Config {
 }
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
-// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_MODEL, OPENAI_DECISIONS_MODEL,
-// OPENAI_BASE_URL, CHATGPT_MODEL, OPENROUTER_API_KEY, OPENROUTER_MODEL,
-// ANTHROPIC_MODEL, GEMINI_API_KEY, GEMINI_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
+// Explicit LOG_LEVEL, LOG_FORMAT, OPENAI_API_KEY (OPENAI_APIKEY), OPENAI_MODEL,
+// OPENAI_DECISIONS_MODEL, OPENAI_BASE_URL, CHATGPT_MODEL, OPENROUTER_API_KEY,
+// OPENROUTER_MODEL, ANTHROPIC_API_KEY (CLAUDE_API_KEY), ANTHROPIC_MODEL,
+// GEMINI_API_KEY, GEMINI_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
 // CATEGORIZER_PROVIDER, CATEGORIZER_REVIEW_THRESHOLD, CATEGORIZER_EXPLICIT_REVIEW,
-// MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR, MONARCH_REVIEW_LOW_CONFIDENCE, and
-// MONARCH_INCLUDE_ORDER_LINKS environment variables override config.yaml values.
+// MONARCH_COOKIE, MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR,
+// MONARCH_REVIEW_LOW_CONFIDENCE, and MONARCH_INCLUDE_ORDER_LINKS environment
+// variables override config.yaml values.
 // HOMEDEPOT_COOKIE_FILE applies only when config.yaml sets no Home Depot cookie_file.
 // If path exists on disk but fails to parse, LoadWarning is recorded on the
 // returned Config instead of silently hiding the broken file.
@@ -559,6 +552,9 @@ func LoadOrEnv_WithPath(path string) *Config {
 			cfg.Categorizer.ReviewThreshold = nil
 			appendLoadWarning(cfg, fmt.Sprintf("invalid %s: %v", path, valErr))
 			_, _ = fmt.Fprintf(os.Stderr, "Warning: %v (ignoring invalid review_threshold)\n", valErr)
+		}
+		if val, ok := os.LookupEnv("MONARCH_COOKIE"); ok && strings.TrimSpace(val) != "" {
+			cfg.Monarch.Cookie = strings.TrimSpace(val)
 		}
 		if val, ok := os.LookupEnv("MONARCH_SYNC_TAG"); ok && strings.TrimSpace(val) != "" {
 			cfg.Monarch.SyncTag = strings.TrimSpace(val)

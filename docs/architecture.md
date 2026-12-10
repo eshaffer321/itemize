@@ -1,283 +1,229 @@
 # Architecture
 
-**Last Updated:** October 2024
+**Last Updated:** December 2026
 **Status:** Current implementation
 
 ## Overview
 
-The Monarch Sync Backend follows a **layered architecture** pattern with clear separation of concerns. This structure emerged from refactoring a flat directory layout that made it difficult to understand where components belonged.
+`itemize` follows a **layered architecture** with a dependency-free domain core. Entry points (`internal/cli/` and `internal/api/`) call application services (`internal/application/`), which coordinate pure domain logic (`internal/domain/`), external integrations (`internal/adapters/`), and technical foundations (`internal/infrastructure/`).
 
 ## Directory Structure
 
 ```
 internal/
-├── application/         # Workflow orchestration
-│   ├── sync/           # Main sync orchestrator + optional ReviewFunc hook
-│   └── learn/          # Feedback loop from manual Monarch category edits
-├── domain/             # Business logic (pure functions)
-│   ├── categorizer/    # AI-powered categorization + deterministic rules
-│   ├── learn/          # Pure diff detection between recorded & current categories
-│   ├── matcher/        # Transaction matching
-│   └── splitter/       # Transaction splitting + pure BuildSplitResult
-├── adapters/           # External system integrations
-│   ├── providers/      # Retailer APIs
-│   │   ├── costco/     # Costco implementation
-│   │   ├── walmart/    # Walmart implementation
-│   │   └── types.go    # Common interfaces
-│   └── clients/        # API client builders
-├── infrastructure/     # Technical foundations
-│   ├── config/         # Configuration management
-│   ├── storage/        # SQLite persistence
-│   └── logging/        # Structured logging
-└── cli/                # Command-line interface
+├── api/                         # Local HTTP server (`itemize serve`)
+│   ├── dto/                     # Request/response/error DTOs
+│   ├── handlers/                # Health, sync, orders, transactions, runs, items, ledgers, stats
+│   ├── middleware/              # Loopback CORS/CSRF guard and structured request logging
+│   └── server.go                # HTTP router and server lifecycle
+├── application/                 # Workflow orchestration & use-case services
+│   ├── auth/                    # AI provider OAuth / credential login & status flows
+│   ├── doctor/                  # Offline and online diagnostics across Monarch, LLM, rules, storage, providers
+│   ├── learn/                   # Feedback loop importing manual Monarch category edits into cache
+│   ├── owners/                  # Household transaction-owner resolution and validation
+│   ├── service/                 # Background sync job manager used by the HTTP API
+│   ├── sync/                    # Sync orchestrator, transaction claims, consolidation, reconciliation, unmatched queue
+│   │   └── handlers/            # Per-provider handlers (walmart, amazon, simple for costco/target/homedepot)
+│   ├── targets/                 # Multi-provider/account target discovery and filtering
+│   └── undo/                    # Snapshot-based Monarch transaction rollback
+├── domain/                      # Pure business logic (no I/O, DB, HTTP, logging, or wall-clock calls)
+│   ├── allocator/               # Pro-rata cost/tax allocation math
+│   ├── categorizer/             # Categorizer orchestration, rules, cache, few-shot examples, Backend/ChatBackend ports
+│   ├── learn/                   # Pure diff detection between recorded & current Monarch categories
+│   ├── matcher/                 # Single-, multi-, and subset-sum fuzzy transaction matching
+│   ├── splitter/                # Category grouping, proportional tax splitting, and Monarch note formatting
+│   └── validator/               # Charge-sum validation
+├── adapters/                    # External system integrations
+│   ├── providers/               # Retailer order providers
+│   │   ├── types.go             # Common OrderProvider, Order, and OrderItem interfaces
+│   │   ├── walmart/             # Walmart provider (orders, ledgers, multi-delivery, refunds)
+│   │   ├── costco/              # Costco provider (online orders & warehouse receipts)
+│   │   ├── amazon/              # Amazon provider (multi-account orders & returns)
+│   │   ├── target/              # Target provider (multi-account sessions & partial charges)
+│   │   └── homedepot/           # Home Depot provider (cookie-replay order history)
+│   └── clients/                 # Monarch and pluggable LLM backends
+│       ├── clients.go           # Monarch client builder, category filtering, client bundle wiring
+│       ├── backends.go          # Registry (`backendSpecs`) & resolver for all 9 LLM backends
+│       ├── cache.go             # SQLite-backed categorizer.Cache adapter
+│       ├── retry.go             # RetryingChatClient wrapper
+│       ├── httpsec/             # Shared loopback checks, safe redirect policy, URL redaction, error sanitization
+│       ├── llmerr/              # Normalized LLM API errors, retryability, Retry-After parsing
+│       ├── llmretry/            # Context-aware exponential backoff helper
+│       ├── localprobe/          # Loopback discovery for local Ollama and LM Studio servers
+│       ├── oauth/               # PKCE and loopback OAuth browser helpers
+│       ├── openai/              # OpenAI Chat, Decisions API, ChatGPT SIWC Responses, and OpenAI-compatible clients
+│       ├── openrouter/          # OpenRouter OAuth PKCE & chat client
+│       ├── anthropic/           # Anthropic Claude Messages API client
+│       └── claudecli/           # Local `claude -p` CLI subprocess client
+├── infrastructure/              # Technical foundations
+│   ├── config/                  # YAML + env configuration loading and owners-file overlay/editing
+│   ├── credentials/             # OS keyring + 0600 JSON file fallback store for AI credentials
+│   ├── logging/                 # Structured `slog` loggers (stderr + optional uncolored file sink)
+│   ├── storage/                 # SQLite persistence, deduplication, snapshots, cache, unmatched queue
+│   │   └── migrations/          # Embedded SQL and Go goose schema migrations
+│   └── telemetry/               # Anonymous PostHog usage events and scrubbed Sentry error reporting
+├── cli/                         # CLI command router, flag parsing, provider wiring, human & JSON output
+└── version/                     # Build version/commit/date metadata
 ```
 
 ## Layers
 
-### 1. Application Layer (`internal/application/`)
+### 1. Entry Points (`internal/cli/`, `internal/api/`)
 
-**Purpose:** Orchestrates the sync workflow by coordinating between domain logic, adapters, and infrastructure.
+- **`internal/cli/`** — Command router (`router.go`), flag parsing (`flags.go`, `usage.go`), provider construction (`providers.go`), interactive review prompts (`review.go`), and human/JSON output (`output.go`, `json_output.go`).
+- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService` and `infrastructure/storage`, with loopback-only CSRF/CORS enforcement (`middleware/cors.go`) and structured request logging (`middleware/logging.go`).
 
-**Key Component:**
-- `sync/orchestrator.go` - Main workflow coordinator
+### 2. Application Layer (`internal/application/`)
 
-**Responsibilities:**
-- Coordinate order fetching
-- Match orders with transactions
-- Categorize items
-- Create transaction splits
-- Handle errors and logging
+Orchestrates workflows by coordinating domain logic, adapters, and infrastructure:
 
-**Dependencies:** Domain, Adapters, Infrastructure, CLI
+- **`sync/`** — `Orchestrator` (`orchestrator.go`), multi-target runner (`multi.go`), Monarch preflight fetching (`fetch.go`), one-transaction-per-order ownership (`claims.go`), multi-delivery consolidation (`consolidator.go`), pending-to-posted reconciliation (`reconciliation.go`), unmatched order queue (`unmatched.go`), and per-provider handlers (`handlers/walmart.go`, `handlers/amazon.go`, `handlers/simple.go`).
+- **`service/`** — In-process async sync job coordinator (`sync_service.go`) for `itemize serve`.
+- **`auth/`** — Interactive and programmatic AI credential login/logout/status (`service.go`).
+- **`doctor/`** — Parallel offline/online diagnostics (`doctor.go`) across SQLite, Monarch, LLM backend, rules, and all discovered retail accounts.
+- **`learn/`** — Scans processed orders in Monarch for manual category corrections and persists them into `item_category_cache` as `learned`.
+- **`owners/`** — Household owner lookup and validation against Monarch household members.
+- **`targets/`** — Resolves enabled retail providers/accounts and applies `-providers` / `-exclude` filters.
+- **`undo/`** — Restores pre-mutation Monarch transaction snapshots (`service.go`) without overwriting transactions owned by other orders.
 
-### 2. Domain Layer (`internal/domain/`)
+**Dependencies:** Domain, Adapters, Infrastructure.
 
-**Purpose:** Contains pure business logic with no external dependencies.
+### 3. Domain Layer (`internal/domain/`)
 
-**Components:**
+Contains pure business logic with **no external dependencies** (no HTTP, SQL, filesystem I/O, logging, or wall-clock calls). Only `internal/adapters/providers` interfaces, sibling `internal/domain/*` packages, and `monarch-go/v2` value structs are imported.
 
-- **`categorizer/`** - AI-powered item categorization
-  - `categorizer.go` - Core categorization logic
-  - `openai_client.go` - OpenAI API integration
-  - `cache.go` - In-memory category cache
+- **`allocator/`** — Pro-rata cent-exact allocation math (`prorata.go`).
+- **`categorizer/`** — `Categorizer` (`categorizer.go`), narrow `Backend` port (`backend.go`), `ChatBackend` adapter (`chat_backend.go`), deterministic rules (`rules.go`), in-memory cache (`cache.go`), few-shot example selection (`examples.go`), and rule suggestions (`suggest.go`). Precedence: deterministic rules → persistent cache (`user > learned > llm`) → LLM backend.
+- **`learn/`** — Pure diffing between recorded splits/categories and current Monarch state (`learn.go`).
+- **`matcher/`** — Fuzzy transaction matching by amount (±$0.01) and date (±5 days), multi-charge matching, and subset-sum matching (`matcher.go`, `multi.go`, `subset.go`).
+- **`splitter/`** — Groups categorized items, distributes tax proportionally with cent-exact rounding, skips synthetic splits for single-category orders, and formats Monarch notes/order links (`splitter.go`).
+- **`validator/`** — Charge-sum validation against order totals (`charges.go`).
 
-- **`matcher/`** - Fuzzy transaction matching
-  - `matcher.go` - Matching algorithm
-  - Handles amount tolerance, date ranges, confidence scoring
+### 4. Adapters Layer (`internal/adapters/`)
 
-- **`splitter/`** - Transaction split creation
-  - `splitter.go` - Split logic with tax distribution
-  - Groups items by category
+Integrates with external retail and AI APIs behind domain/application interfaces:
 
-**Key Principle:** Domain layer has **NO external dependencies**. It works with interfaces (like `providers.Order`) but doesn't know about HTTP, databases, or specific retailer implementations.
+- **`providers/`** — Implements `OrderProvider` (`types.go`) for all 5 retailers: `walmart`, `costco`, `amazon`, `target`, and `homedepot`.
+- **`clients/`** — Builds the Monarch client (`clients.go`, `monarch-go/v2`) and registers all **9 LLM categorization backends** in `backendSpecs` (`backends.go`), resolved with `env > config.yaml > auth store` precedence:
+  1. `openai` — OpenAI Chat Completions (`openai/client.go`) or custom `OPENAI_BASE_URL`
+  2. `openai-decisions` — OpenAI Decisions API (`openai/decisions.go`)
+  3. `chatgpt` — Sign in with ChatGPT subscription OAuth + Responses API (`openai/siwc.go`, `openai/responses.go`)
+  4. `openrouter` — OpenRouter API key or OAuth PKCE (`openrouter/`)
+  5. `anthropic` — Anthropic Claude Messages API (`anthropic/`)
+  6. `gemini` — Google AI Studio via OpenAI-compatible endpoint (`openai/client.go`)
+  7. `claude-cli` — Local `claude -p` CLI subprocess (`claudecli/`)
+  8. `ollama` — Local Ollama server (`localprobe/` + `openai/client.go`, default `http://localhost:11434/v1`)
+  9. `lmstudio` — Local LM Studio server (`localprobe/` + `openai/client.go`, default `http://localhost:1234/v1`)
 
-**Dependencies:** None (pure logic)
+  Shared HTTP redirect/cleartext/redaction guards live in `httpsec/`, LLM error classification in `llmerr/`, retries in `llmretry/` and `retry.go`, and OAuth/PKCE helpers in `oauth/`.
 
-### 3. Adapters Layer (`internal/adapters/`)
+**Dependencies:** Domain, Infrastructure.
 
-**Purpose:** Integrations with external systems.
+### 5. Infrastructure Layer (`internal/infrastructure/`)
 
-**Components:**
+Technical foundations at the bottom of the dependency graph:
 
-- **`providers/`** - Retailer order fetching
-  - `types.go` - `OrderProvider` interface definition
-  - `costco/` - Costco API implementation
-  - `walmart/` - Walmart API implementation
-
-- **`clients/`** - API client initialization
-  - `clients.go` - Builds Monarch and OpenAI clients with config
-
-**Responsibilities:**
-- Fetch orders from retailer APIs
-- Provide uniform interface to application layer
-- Handle provider-specific authentication and data formats
-
-**Dependencies:** Infrastructure (for config, logging)
-
-### 4. Infrastructure Layer (`internal/infrastructure/`)
-
-**Purpose:** Technical foundations needed by the application.
-
-**Components:**
-
-- **`config/`** - Configuration management
-  - Loads from YAML or environment variables
-  - Supports multiple API key variants (`OPENAI_API_KEY` or `OPENAI_APIKEY`)
-
-- **`storage/`** - SQLite persistence
-  - Processing history
-  - Duplicate prevention
-  - Audit trail
-  - Automatic schema migration
-
-- **`logging/`** - Structured logging
-  - slog wrapper
-  - JSON or text format
-
-**Dependencies:** None (leaf nodes)
-
-### 5. CLI Layer (`internal/cli/`)
-
-**Purpose:** User interface and command parsing.
-
-**Components:**
-- `flags.go` - Command-line flag parsing
-- `output.go` - User-facing output formatting
-- `providers.go` - Provider initialization from config
-
-**Dependencies:** Application layer (entry point)
+- **`config/`** — Loads `config.yaml` and environment overrides (`config.go`), plus comment-preserving `~/.itemize/owners.yaml` overlay/editing (`owner_edit.go`).
+- **`credentials/`** — OS keyring storage (`zalando/go-keyring`) with a locked `0600` JSON file fallback and secret redaction (`Record.LogValue()` / `Record.Redacted()`).
+- **`logging/`** — `slog`-based Maven and JSON handlers writing to `stderr` plus an optional uncolored log file (`logger.go`, `maven_handler.go`).
+- **`storage/`** — SQLite persistence (`modernc.org/sqlite`) with embedded SQL and Go goose migrations (`migrations/`), deduplication (`processing_records`, `order_transactions`), `item_category_cache`, `unmatched_orders`, and `transaction_snapshots`.
+- **`telemetry/`** — Anonymous PostHog usage telemetry (`posthog.go`, `install_id.go`) and scrubbed Sentry unexpected-error capture (`telemetry.go`).
 
 ## Dependency Flow
 
 ```
-┌──────────────────────────────────────────────────┐
-│                  CLI Layer                        │
-│           (internal/cli/)                         │
-└────────────────────┬─────────────────────────────┘
-                     │
-                     ▼
-┌──────────────────────────────────────────────────┐
-│            Application Layer                      │
-│       (internal/application/sync/)                │
-└─────┬──────────┬────────────┬──────────┬─────────┘
-      │          │            │          │
-      ▼          ▼            ▼          ▼
-┌─────────┐ ┌────────┐  ┌──────────┐ ┌──────────┐
-│ Domain  │ │Adapters│  │Infrastructure│ │   CLI    │
-│ (pure)  │ │        │  │          │ │          │
-└─────────┘ └────┬───┘  └──────────┘ └──────────┘
-                 │
-                 └──────> Infrastructure (for config)
+┌───────────────────────────┐   ┌───────────────────────────┐
+│        CLI Layer          │   │        API Layer          │
+│     (internal/cli/)       │   │     (internal/api/)       │
+└─────────────┬─────────────┘   └─────────────┬─────────────┘
+              └───────────────┬───────────────┘
+                              ▼
+┌───────────────────────────────────────────────────────────┐
+│                    Application Layer                      │
+│  (internal/application/{sync,service,auth,doctor,...})    │
+└──────────────┬──────────────┬──────────────┬──────────────┘
+               ▼              ▼              ▼
+        ┌────────────┐ ┌────────────┐ ┌────────────────┐
+        │   Domain   │ │  Adapters  │ │ Infrastructure │
+        │   (pure)   │ │            │ │                │
+        └────────────┘ └─────┬──────┘ └────────────────┘
+                             │                 ▲
+                             └─────────────────┘
+                       (config, credentials, logging)
 ```
 
-### Key Principles:
+### Key Principles
 
-1. **Domain has no dependencies** - Pure business logic
-2. **Application coordinates** - Orchestrates workflow
-3. **Adapters talk to external systems** - Can use infrastructure
-4. **Infrastructure is foundational** - No dependencies
-5. **CLI is the entry point** - Uses application layer
+1. **Domain stays pure** — Pure business logic with no HTTP, DB, file I/O, logging, or clock calls.
+2. **Application coordinates** — Orchestrates sync, undo, learn, doctor, auth, and HTTP jobs.
+3. **Adapters isolate external systems** — Retail providers, Monarch SDK, and all 9 LLM backends sit behind narrow consumer interfaces.
+4. **Infrastructure is foundational** — Config, credentials, logging, SQLite/goose storage, and telemetry have no upward dependencies.
+5. **CLI and API are thin entry points** — Flag/HTTP parsing and response formatting delegate to `internal/application/`.
 
 ## Data Flow
 
-### Example: Syncing a Walmart Order
+### Example: Syncing a Retail Order
 
 ```
-1. CLI parses flags
-   └─> internal/cli/flags.go
+1. CLI routes command and parses flags
+   └─> internal/cli/router.go, internal/cli/flags.go
 
-2. CLI creates provider
-   └─> internal/cli/providers.go
-       └─> adapters/providers/walmart/
+2. CLI builds provider and clients
+   └─> internal/cli/providers.go -> internal/adapters/providers/<retailer>/
+   └─> internal/adapters/clients/clients.go, backends.go
 
-3. CLI calls orchestrator
-   └─> application/sync/orchestrator.go
+3. CLI invokes sync orchestrator
+   └─> internal/application/sync/orchestrator.go
 
-4. Orchestrator fetches orders
-   └─> adapters/providers/walmart/provider.go
-       └─> walmart-api client (external package)
+4. Orchestrator prefetches Monarch categories/transactions and checks claims
+   └─> internal/application/sync/fetch.go, claims.go
+       └─> monarch-go/v2 SDK
 
-5. Orchestrator matches orders
-   └─> domain/matcher/matcher.go
-       └─> Uses Monarch transactions (via clients)
+5. Orchestrator fetches orders from retailer provider
+   └─> internal/adapters/providers/<retailer>/provider.go
 
-6. Orchestrator categorizes items
-   └─> domain/categorizer/categorizer.go
-       └─> Calls OpenAI API (via clients)
-       └─> Checks cache first
+6. Handler matches order to Monarch transaction(s)
+   └─> internal/domain/matcher/matcher.go
 
-7. Orchestrator creates splits
-   └─> domain/splitter/splitter.go
-       └─> Groups items by category
-       └─> Distributes tax proportionally
+7. Handler categorizes items (rules -> SQLite cache -> configured LLM backend)
+   └─> internal/domain/categorizer/categorizer.go
+       └─> internal/adapters/clients/backends.go -> concrete LLM adapter
 
-8. Orchestrator updates Monarch
-   └─> adapters/clients/clients.go (Monarch client)
-       └─> monarchmoney-go SDK (external package)
+8. Handler builds category splits and proportional tax allocation
+   └─> internal/domain/splitter/splitter.go
 
-9. Orchestrator saves to database
-   └─> infrastructure/storage/storage.go
-       └─> SQLite persistence
+9. Handler records pre-mutation snapshot and updates Monarch
+   └─> internal/infrastructure/storage/snapshots.go
+   └─> internal/adapters/clients/clients.go -> monarch-go/v2 SDK
+
+10. Orchestrator persists processing record and order-transaction claims
+   └─> internal/infrastructure/storage/sqlite.go
 ```
 
 ## Adding a New Provider
 
-See [adding-providers.md](adding-providers.md) for detailed guide.
-
-Quick steps:
-1. Create `internal/adapters/providers/newprovider/`
-2. Implement `OrderProvider` interface from `types.go`
-3. Add config in `internal/infrastructure/config/config.go`
-4. Register in `internal/cli/providers.go`
-
-## Design Decisions
-
-### Why Layered Architecture?
-
-The original flat structure (`internal/categorizer/`, `internal/matcher/`, `internal/sync/`, etc.) made it unclear:
-- Where new features should go
-- What depends on what
-- Which components can be tested in isolation
-
-The layered structure provides:
-- **Clear mental model** - "This is business logic" vs "This talks to external APIs"
-- **Intuitive placement** - Easy to know where new code belongs
-- **Testability** - Domain layer has no dependencies, easy to test
-- **Maintainability** - Clear boundaries prevent tangled dependencies
-
-### Why Not Hexagonal/Ports & Adapters?
-
-We considered full hexagonal architecture but chose simpler layered approach because:
-- Smaller codebase doesn't need full hexagonal complexity
-- Layered architecture is more familiar to most developers
-- Still achieves main goals (testability, clear boundaries)
-- Can evolve to hexagonal later if needed
-
-### Interface-Driven Design
-
-Even though we don't use full hexagonal, we extensively use interfaces:
-- `OrderProvider` - Allows any retailer implementation
-- `Order` / `OrderItem` - Uniform order representation
-- `OpenAIClient` - Allows mocking in tests
-- `Cache` - Allows different cache implementations
-
-This provides flexibility without full hexagonal overhead.
+See [adding-providers.md](adding-providers.md) for the full walkthrough. Quick steps:
+1. Implement `providers.OrderProvider` in `internal/adapters/providers/<name>/`
+2. Add a config struct in `internal/infrastructure/config/config.go`
+3. Register wiring in `internal/cli/providers.go` and `internal/application/targets/`
+4. Route to `SimpleHandler` or add a specialized handler in `internal/application/sync/handlers/`
 
 ## Migration History
 
-**October 2024:** Refactored from flat structure to layered architecture.
-- Moved `internal/categorizer/` → `internal/domain/categorizer/`
-- Moved `internal/matcher/` → `internal/domain/matcher/`
-- Moved `internal/splitter/` → `internal/domain/splitter/`
-- Moved `internal/sync/` → `internal/application/sync/`
-- Moved `internal/observability/` → `internal/infrastructure/logging/`
-- Moved `internal/storage/` → `internal/infrastructure/storage/`
-- Moved `internal/config/` → `internal/infrastructure/config/`
-- Created `internal/adapters/` for external integrations
-- Moved `internal/providers/` → `internal/adapters/providers/`
-- Moved `internal/clients/` → `internal/adapters/clients/`
-- Moved CLI from `cmd/itemize/cli/` → `internal/cli/`
-
-**Key Improvements:**
-- Fixed broken module paths and imports
-- Added automatic database schema migration
-- Fixed API client initialization to support `OPENAI_APIKEY` variant
-- All tests passing after refactor
-- Both Walmart and Costco providers verified working end-to-end
+**October 2024:** Refactored from the original flat layout (`internal/categorizer/`, `internal/matcher/`, `internal/sync/`, etc.) to the current layered architecture (`internal/domain/`, `internal/application/`, `internal/adapters/`, `internal/infrastructure/`, `internal/cli/`). Subsequent milestones added Amazon, Target, and Home Depot providers, the local HTTP API (`internal/api/`), goose migrations, snapshot undo, manual-correction learning, household owners, OS keyring credentials, and the 9-backend pluggable LLM registry.
 
 ## Testing Strategy
 
-See [testing.md](testing.md) for detailed testing guidelines.
-
-**Key Principles:**
-- **Domain layer:** Unit tests with no mocks (pure functions)
-- **Application layer:** Integration tests with mock adapters
-- **Adapters:** Can skip real API tests in CI, test interfaces
-- **TDD approach:** Write test first, watch it fail, implement, watch it pass
+See [testing.md](testing.md) for detailed guidelines:
+- **Domain layer:** Pure unit tests without mocks or external I/O.
+- **Application layer:** Integration and handler tests with fakes/in-memory SQLite.
+- **Adapters & infrastructure:** Unit tests with `httptest.Server`, `t.TempDir()`, and isolated env via `t.Setenv`.
+- **Bug fixes:** Mandatory TDD — write a failing regression test first, fix, run `go test ./... -race`, and log in `docs/bug-fixes.md`.
 
 ## Further Reading
 
-- [CLAUDE.md](../CLAUDE.md) - Development methodology and TDD practices
-- [adding-providers.md](adding-providers.md) - Guide to adding new retailers
-- [testing.md](testing.md) - Testing strategy and guidelines
-- [deduplication-safety.md](deduplication-safety.md) - How duplicate prevention works
+- [AGENTS.md](../AGENTS.md) — Condensed codebase map and agent engineering conventions
+- [configuration.md](configuration.md) — Configuration, CLI flags, environment variables, and LLM backends
+- [adding-providers.md](adding-providers.md) — Guide to adding new retailers
+- [testing.md](testing.md) — Testing strategy and guidelines
+- [deduplication-safety.md](deduplication-safety.md) — Two-layer deduplication and claim ownership invariants

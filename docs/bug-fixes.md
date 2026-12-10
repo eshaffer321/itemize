@@ -12,6 +12,33 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-10: Inverted `MONARCH_COOKIE` env precedence, always-skipping `TestLoadFromYAML`, host `$HOME` leakage, and dead config fields (issue #220)
+
+**Description:**
+Configuration loading, config tests, `config.yaml`, and core repository docs had drifted from the live codebase:
+1. `LoadOrEnv_WithPath` (`internal/infrastructure/config/config.go`) applied environment overrides over `config.yaml` for LLM API keys/models/URLs and `MONARCH_SYNC_TAG`, but omitted `MONARCH_COOKIE`. When `config.yaml` set a non-empty `monarch.cookie`, an explicit `MONARCH_COOKIE` environment variable was silently ignored because downstream callers fell back to YAML-first `Config.GetAPIKey`.
+2. `TestLoadFromYAML` (`internal/infrastructure/config/config_test.go`) passed relative `..` paths (`"../../../config.yaml"`, `"../../config.yaml"`) to `config.Load`, which `validateConfigPath` explicitly rejects, causing `TestLoadFromYAML` to call `t.Skip` on every `go test ./...` run and never validate the checked-in `config.yaml`.
+3. Multiple tests in `internal/infrastructure/config/config_test.go` and `homedepot_test.go` called `LoadOrEnv` / `LoadOrEnv_WithPath` without isolating `HOME` and `ITEMIZE_OWNERS_FILE` (reading or failing on the host's `~/.itemize/owners.yaml`) and mutated process env with raw `os.Setenv` / `os.Unsetenv` instead of `t.Setenv`.
+4. `config.yaml` and `config.go` still carried 9 unwired provider fields (`rate_limit` and `debug` for Walmart, Costco, Amazon, Target, plus `costco.password`) and phantom `observability.metrics` / `observability.tracing` YAML blocks, while `config.go`, `config.yaml`, `AGENTS.md`, `docs/architecture.md`, `docs/configuration.md`, and `examples/logging_demo.go` had stale or contradictory comments/docs.
+
+**Test Case:**
+- `internal/infrastructure/config/config_test.go` (`TestLoadFromYAML` resolving repo-root `config.yaml` via `filepath.Abs` with `yaml.Decoder.KnownFields(true)` and no `t.Skip`; `TestLoadOrEnv_MonarchCookieEnvOverridesConfigYAML`; `TestLoad_IgnoresRemovedLegacyYAMLFields`; `isolateConfigHome` across all `LoadOrEnv*` tests)
+- `internal/infrastructure/config/homedepot_test.go` (`TestLoadOrEnv_HomeDepotCookieFileEnvFillsUnsetConfig` using `isolateConfigHome`)
+
+**Root Cause:**
+`MONARCH_COOKIE` was never added to `LoadOrEnv_WithPath`'s override block when other env overrides were introduced; `TestLoadFromYAML` was written before `validateConfigPath` blocked relative `..` paths and hid the failure behind `t.Skip`; and dead config fields accumulated without a strict schema check on the checked-in `config.yaml`.
+
+**Fix Applied:**
+- Added `MONARCH_COOKIE` env override (trimmed, ignoring blank values) to `LoadOrEnv_WithPath`, trimmed `MONARCH_COOKIE` in `LoadFromEnv`, and updated `LoadOrEnv_WithPath`'s docstring to list `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `MONARCH_COOKIE`.
+- Removed the 9 unread provider struct/YAML fields (keeping live `HomeDepotConfig.RateLimit`) and phantom `observability.metrics`/`tracing` YAML blocks, plus the dead `Costco.Password`/`COSTCO_PASSWORD` references in `internal/cli/providers_test.go`.
+- Fixed `TestLoadFromYAML` to resolve repo-root `config.yaml` via `filepath.Abs`, decode it with `KnownFields(true)` so dead keys fail loudly, and validate parsed fields; migrated all `os.Setenv`/`os.Unsetenv` calls in `config_test.go` to `t.Setenv` and isolated `HOME` + `ITEMIZE_OWNERS_FILE` via `isolateConfigHome(t)`.
+- Updated `config.go` (`FilePath` comment), `config.yaml` comments, `examples/logging_demo.go`, `AGENTS.md`, `docs/architecture.md`, and `docs/configuration.md` to reflect `stderr` logging, `MONARCH_COOKIE` precedence, all 5 retail providers, all 9 LLM backends, and the current package layout.
+
+**Verification:**
+- `TestLoadFromYAML` and `TestLoadOrEnv_MonarchCookieEnvOverridesConfigYAML` failed before the fix and pass after it, including with `HOME=""` and a read-only `HOME`, alongside `go test -race ./...`, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
 ### 2026-12-09: Missing Anthropic redirect/cleartext/error-sanitization guards and duplicated HTTP security primitives (issue #219)
 
 **Description:**
