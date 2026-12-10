@@ -1,5 +1,10 @@
 package dto
 
+import (
+	"encoding/json"
+	"net/http"
+)
+
 // APIError represents a structured error response.
 // All error responses from the API use this format for consistency.
 type APIError struct {
@@ -53,4 +58,16 @@ func InternalError() APIError {
 // ValidationError creates a validation error response.
 func ValidationError(message string) APIError {
 	return NewAPIError(ErrCodeValidation, message)
+}
+
+// WriteJSON writes a JSON response with the given status code.
+func WriteJSON(w http.ResponseWriter, status int, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(data)
+}
+
+// WriteError writes a structured APIError JSON response with the given status code.
+func WriteError(w http.ResponseWriter, status int, err APIError) {
+	WriteJSON(w, status, err)
 }

@@ -684,3 +684,22 @@ func TestSyncService_CancelSync_SentinelErrorsAndNilLogger(t *testing.T) {
 	require.ErrorIs(t, svc.CancelSync(jobID), ErrJobNotCancellable)
 	waitForProviderUnlock(t, svc)
 }
+
+func TestSyncService_StartSync_TrimsProviderWhitespace(t *testing.T) {
+	done := make(chan struct{}, 1)
+	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			done <- struct{}{}
+			return nil, errors.New("stop")
+		},
+	})
+
+	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "  walmart  ", DryRun: true})
+	require.NoError(t, err)
+	<-done
+
+	job, err := svc.GetSyncJob(jobID)
+	require.NoError(t, err)
+	assert.Equal(t, "walmart", job.Provider)
+	waitForProviderUnlock(t, svc)
+}

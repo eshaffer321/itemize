@@ -118,26 +118,22 @@ func (s *Server) setupMiddleware() {
 	s.router.Use(middleware.CORS(corsConfig))
 }
 
-// effectiveAllowedOrigins combines configured AllowedOrigins with same-origin
-// loopback URLs for the server's configured port so a local UI served on the
-// same port is allowed without hardcoding ports.
+// effectiveAllowedOrigins combines configured AllowedOrigins with the exact
+// same-origin loopback URL for the server's configured bind host and port.
+// Unbound loopback aliases (such as [::1] or localhost when bound to 127.0.0.1)
+// are intentionally excluded because a separate local process can bind them.
 func (s *Server) effectiveAllowedOrigins() []string {
-	origins := make([]string, 0, len(s.config.AllowedOrigins)+4)
+	origins := make([]string, 0, len(s.config.AllowedOrigins)+1)
 	origins = append(origins, s.config.AllowedOrigins...)
 	if s.config.Port <= 0 || !IsLoopbackHost(s.config.Host) {
 		return origins
 	}
 
-	port := strconv.Itoa(s.config.Port)
-	origins = append(origins,
-		"http://127.0.0.1:"+port,
-		"http://localhost:"+port,
-		"http://[::1]:"+port,
-	)
 	host := normalizeHost(s.config.Host)
-	if host != "127.0.0.1" && !strings.EqualFold(host, "localhost") && host != "::1" {
-		origins = append(origins, "http://"+net.JoinHostPort(host, port))
+	if strings.EqualFold(host, "localhost") {
+		host = "localhost"
 	}
+	origins = append(origins, "http://"+net.JoinHostPort(host, strconv.Itoa(s.config.Port)))
 	return origins
 }
 

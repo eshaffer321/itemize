@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
 	"net/http"
 	"strconv"
 
@@ -21,14 +20,12 @@ func NewBase(repo storage.Repository) *Base {
 
 // WriteJSON writes a JSON response with the given status code.
 func (b *Base) WriteJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data)
+	dto.WriteJSON(w, status, data)
 }
 
 // WriteError writes an error response with the given status code.
 func (b *Base) WriteError(w http.ResponseWriter, status int, err dto.APIError) {
-	b.WriteJSON(w, status, err)
+	dto.WriteError(w, status, err)
 }
 
 // ParseIntParam parses an integer query parameter with a default value.

@@ -1,7 +1,6 @@
 package middleware
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -61,7 +60,7 @@ func CORS(cfg CORSConfig) func(http.Handler) http.Handler {
 
 			if !isSafeMethod(r.Method) {
 				if len(origins) > 1 || (len(origins) == 1 && !originAllowed) {
-					writeForbidden(w)
+					dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("cross-origin request forbidden"))
 					return
 				}
 				// Allowlisted origins (e.g. localhost dev UI talking to 127.0.0.1) may
@@ -70,7 +69,7 @@ func CORS(cfg CORSConfig) func(http.Handler) http.Handler {
 				if len(origins) == 0 {
 					fetchSites := r.Header.Values("Sec-Fetch-Site")
 					if len(fetchSites) > 1 || (len(fetchSites) == 1 && !isAllowedFetchSite(fetchSites[0])) {
-						writeForbidden(w)
+						dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("cross-origin request forbidden"))
 						return
 					}
 				}
@@ -92,10 +91,4 @@ func isAllowedFetchSite(val string) bool {
 	default:
 		return false
 	}
-}
-
-func writeForbidden(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusForbidden)
-	_ = json.NewEncoder(w).Encode(dto.ForbiddenError("cross-origin request forbidden"))
 }
