@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -82,6 +83,10 @@ func (g *Guard) Release() {
 // LockPathForDatabase resolves the canonical lock file path for a SQLite path
 // or file: URI. It returns ok=false for empty or in-memory SQLite databases.
 func LockPathForDatabase(dbPath string) (string, bool, error) {
+	return lockPathForDatabase(dbPath, runtime.GOOS)
+}
+
+func lockPathForDatabase(dbPath, goos string) (string, bool, error) {
 	trimmed := strings.TrimSpace(dbPath)
 	if trimmed == "" || strings.EqualFold(trimmed, ":memory:") {
 		return "", false, nil
@@ -112,13 +117,13 @@ func LockPathForDatabase(dbPath string) (string, bool, error) {
 				return "", false, fmt.Errorf("parse database URI %q: %w", dbPath, err)
 			}
 			base = u.Path
-			if len(base) >= 3 && base[0] == '/' && isASCIIAlpha(base[1]) && base[2] == ':' {
-				base = base[1:]
-			}
 		} else if unescaped, err := url.PathUnescape(raw); err == nil {
 			base = unescaped
 		} else {
 			base = raw
+		}
+		if goos == "windows" && len(base) >= 3 && base[0] == '/' && isASCIIAlpha(base[1]) && base[2] == ':' {
+			base = base[1:]
 		}
 	}
 

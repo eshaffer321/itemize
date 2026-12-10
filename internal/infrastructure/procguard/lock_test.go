@@ -145,10 +145,20 @@ func TestLockPathForDatabase(t *testing.T) {
 		assert.True(t, ok)
 		assert.Equal(t, filepath.Join(resolvedDir, "my db.sqlite.lock"), got)
 
-		gotWin, ok, err := LockPathForDatabase("file:///C:/tmp/itemize.db")
+		gotWinTriple, ok, err := lockPathForDatabase("file:///C:/tmp/itemize.db", "windows")
 		require.NoError(t, err)
 		assert.True(t, ok)
-		assert.True(t, strings.HasSuffix(filepath.ToSlash(gotWin), "C:/tmp/itemize.db.lock"), "got=%q", gotWin)
+		gotWinSingle, ok, err := lockPathForDatabase("file:/C:/tmp/itemize.db", "windows")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, gotWinTriple, gotWinSingle)
+		assert.True(t, strings.HasSuffix(filepath.ToSlash(gotWinTriple), "C:/tmp/itemize.db.lock"), "got=%q", gotWinTriple)
+
+		// On non-Windows hosts, /C:/... stays an absolute Unix path.
+		gotUnixDriveLike, ok, err := lockPathForDatabase("file:/C:/tmp/itemize.db", "linux")
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, "/C:/tmp/itemize.db.lock", filepath.ToSlash(gotUnixDriveLike))
 
 		_, _, err = LockPathForDatabase("file://%zz/bad.db")
 		require.Error(t, err)
