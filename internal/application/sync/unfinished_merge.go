@@ -22,30 +22,19 @@ func storedUnfinishedMerge(record *storage.ProcessingRecord) *storage.MultiDeliv
 	return info
 }
 
-// keepUnfinishedMerge sets the unfinished merge on record, a record that does
-// not finish the order: a failure, a pending order or a dry run. merge is the
-// one this run left, if any. Otherwise the merge the order's stored record
-// keeps carries over, so the next sync can still finish it by ID. An error
-// means the stored record could not be read, and record must not replace it.
-func (o *Orchestrator) keepUnfinishedMerge(record *storage.ProcessingRecord, merge *handlers.UnfinishedMerge) error {
-	var info *storage.MultiDeliveryInfo
-	if merge != nil {
-		info = &storage.MultiDeliveryInfo{
-			UnfinishedMerge:           true,
-			ConsolidatedTransactionID: merge.Merged,
-			UndeletedTransactionIDs:   merge.Undeleted,
-			UndeletedAmounts:          merge.Amounts,
-			MergedTotal:               merge.Total,
-		}
-	} else {
-		stored, err := o.storage.GetRecord(record.OrderID)
-		if err != nil {
-			return fmt.Errorf("load the order's record to keep its unfinished merge: %w", err)
-		}
-		info = storedUnfinishedMerge(stored)
-	}
-	if info == nil {
+// setUnfinishedMerge records merge, the unfinished merge this run left, on
+// record, a failure. With no merge, a merge the order's stored record keeps
+// carries over in SaveRecord (storage.keptMultiDeliveryData).
+func setUnfinishedMerge(record *storage.ProcessingRecord, merge *handlers.UnfinishedMerge) error {
+	if merge == nil {
 		return nil
+	}
+	info := &storage.MultiDeliveryInfo{
+		UnfinishedMerge:           true,
+		ConsolidatedTransactionID: merge.Merged,
+		UndeletedTransactionIDs:   merge.Undeleted,
+		UndeletedAmounts:          merge.Amounts,
+		MergedTotal:               merge.Total,
 	}
 	if err := record.SetMultiDeliveryInfo(info); err != nil {
 		return fmt.Errorf("set unfinished merge: %w", err)
@@ -68,25 +57,16 @@ func (o *Orchestrator) withUnfinishedMerge(
 		return ctx, nil
 	}
 	ids := append([]string{info.ConsolidatedTransactionID}, info.UndeletedTransactionIDs...)
-	lookup := func(ctx context.Context, list []*monarch.Transaction) (map[string]*monarch.Transaction, error) {
-		present := make(map[string]*monarch.Transaction, len(ids))
-		for _, id := range ids {
-			details, err := o.transactionByID(ctx, id, list)
-			if err != nil {
-				return nil, fmt.Errorf("check transaction %s of the unfinished merge into %s: %w", id, info.ConsolidatedTransactionID, err)
-			}
-			if details != nil && details.Transaction != nil {
-				present[id] = details.Transaction
-			}
+	present := make(map[string]*monarch.Transaction, len(ids))
+	for _, id := range ids {
+		details, err := o.transactionByID(ctx, id, transactions)
+		if err != nil {
+			return ctx, fmt.Errorf("check transaction %s of the unfinished merge into %s: %w", id, info.ConsolidatedTransactionID, err)
 		}
-		return present, nil
+		if details != nil && details.Transaction != nil {
+			present[id] = details.Transaction
+		}
 	}
-	present, err := lookup(ctx, transactions)
-	if err != nil {
-		return ctx, err
-	}
-	// The check before deleting reads Monarch, not this run's list.
-	refresh := func(ctx context.Context) (map[string]*monarch.Transaction, error) { return lookup(ctx, nil) }
 	o.logger.Debug("Found unfinished multi-delivery merge",
 		"order_id", order.GetID(),
 		"merged_transaction_id", info.ConsolidatedTransactionID,
@@ -98,5 +78,5 @@ func (o *Orchestrator) withUnfinishedMerge(
 		Total:     info.MergedTotal,
 		Amounts:   info.UndeletedAmounts,
 	}
-	return handlers.WithUnfinishedMerge(ctx, merge, present, refresh), nil
+	return handlers.WithUnfinishedMerge(ctx, merge, present), nil
 }

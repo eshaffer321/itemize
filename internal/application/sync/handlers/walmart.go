@@ -150,9 +150,12 @@ func (h *WalmartHandler) ProcessOrder(
 		h.logWarn("Ledger returned no bank charges, falling back to order total", "order_id", order.GetID())
 		result, err = h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
-	if err == nil && (IsUserSkip(result) || IsAlreadySplit(result)) {
+	if err == nil && (IsUserSkip(result) || IsAlreadySplit(result) || awaitingPosting(result)) {
 		// An already-split purchase means this order was synced before (or split
-		// by hand): its refunds are left alone too.
+		// by hand): its refunds are left alone too. A purchase waiting for a
+		// charge to post, such as an unfinished merge, gets its refunds when it
+		// posts: a refund now would save the order as a success first, erasing a
+		// recorded merge while a leftover is still counted twice.
 		return result, nil
 	}
 	if err != nil || len(refundCharges) == 0 || len(refundItems) == 0 {

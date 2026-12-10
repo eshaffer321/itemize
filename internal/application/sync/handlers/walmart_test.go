@@ -734,7 +734,7 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_ResumesInterruptedConsolidati
 	}
 	usedTxnIDs := make(map[string]bool)
 	// The interrupted sync recorded which charge its merge left undeleted.
-	ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "partially-consolidated", Undeleted: []string{"undeleted-extra"}, Total: 70.28}, byID(txns...), nil)
+	ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "partially-consolidated", Undeleted: []string{"undeleted-extra"}, Total: 70.28}, byID(txns...))
 
 	result, err := handler.ProcessOrder(ctx, order, txns, usedTxnIDs, nil, nil, true)
 
@@ -1406,7 +1406,7 @@ func TestWalmartHandler_WithoutConsolidator_MergesNothing(t *testing.T) {
 			items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 65.00, quantity: 1}},
 			charges: []float64{6.06, 64.22},
 		}
-		ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "partially-consolidated", Undeleted: []string{"undeleted-extra"}, Total: 70.28}, byID(txns...), nil)
+		ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "partially-consolidated", Undeleted: []string{"undeleted-extra"}, Total: 70.28}, byID(txns...))
 
 		result, err := walmartHandlerWithoutConsolidator(monarchClient).ProcessOrder(ctx, order, txns, map[string]bool{}, nil, nil, false)
 

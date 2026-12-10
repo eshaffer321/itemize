@@ -159,9 +159,6 @@ func (h *WalmartHandler) finishRecordedMerge(
 		return skip, nil
 	}
 	ctx = withApproved(ctx, approved)
-	if err := h.recheckRecordedMerge(ctx, h.logger, usedTxnIDs, set); err != nil {
-		return nil, err
-	}
 
 	if len(set) > 1 {
 		mergeOrder := &ledgerAmountOrder{Order: order, ledgerAmount: math.Abs(merged.Amount)}

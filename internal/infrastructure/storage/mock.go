@@ -95,13 +95,33 @@ func (m *MockRepository) SaveRecord(record *ProcessingRecord) error {
 	copied := *record
 	m.attempts[record.OrderID] = append(m.attempts[record.OrderID], ProcessingAttempt{ProcessingRecord: copied})
 	existing, ok := m.records[record.OrderID]
-	if ok && finishesOrder(existing) && !replacesSuccess(record, existing.ProcessedAt) {
-		return refusedSave(record, true, false)
+	if ok && finishesOrder(existing) && !replacesSuccess(record) {
+		return nil
 	}
 	if ok {
 		copied.MultiDeliveryData = keptMultiDeliveryData(record, existing.MultiDeliveryData)
 	}
 	m.records[record.OrderID] = &copied
+	return nil
+}
+
+// ClearUnfinishedMerge forgets the unfinished merge into mergedID that the
+// order's record keeps.
+func (m *MockRepository) ClearUnfinishedMerge(orderID, mergedID string) error {
+	record, ok := m.records[orderID]
+	if !ok {
+		return nil
+	}
+	info, err := record.GetMultiDeliveryInfo()
+	if err != nil || info == nil || !info.UnfinishedMerge || info.ConsolidatedTransactionID != mergedID {
+		return nil
+	}
+	info.UnfinishedMerge = false
+	cleared := *record
+	if err := cleared.SetMultiDeliveryInfo(info); err != nil {
+		return err
+	}
+	m.records[orderID] = &cleared
 	return nil
 }
 

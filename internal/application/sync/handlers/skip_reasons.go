@@ -76,3 +76,8 @@ func parsePositiveDigits(s string) (int, bool) {
 	n, err := strconv.Atoi(s)
 	return n, err == nil && n > 0
 }
+
+// awaitingPosting reports whether res skips the order until a charge posts.
+func awaitingPosting(res *ProcessResult) bool {
+	return res != nil && res.Skipped && res.SkipReason == SkipReasonAwaitingPosting
+}

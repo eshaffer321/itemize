@@ -59,6 +59,11 @@ type OrderRepository interface {
 	// ordered by order ID.
 	UnfinishedMergeOrderIDs() ([]string, error)
 
+	// ClearUnfinishedMerge forgets the unfinished merge into mergedID that the
+	// order's record keeps, keeping the record itself. A merge into another
+	// transaction is left alone.
+	ClearUnfinishedMerge(orderID, mergedID string) error
+
 	// GetStats returns aggregate statistics
 	GetStats() (*Stats, error)
 

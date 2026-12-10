@@ -22,9 +22,8 @@ func unfinishedMergeRecord(t *testing.T, orderID, status string, dryRun bool) *P
 }
 
 // A -force run that merges a synced order's charges and fails partway must
-// record the unfinished merge, so it replaces the order's success: the one it
-// loaded, not a newer one another run saved meanwhile. Ordinary failures and
-// dry runs still don't.
+// record the unfinished merge, so it replaces the order's success. Ordinary
+// failures and dry runs still don't.
 func TestSaveRecord_UnfinishedMergeFailureReplacesSuccess(t *testing.T) {
 	stores := map[string]Repository{"sqlite": nil, "mock": NewMockRepository()}
 	for name, store := range stores {
@@ -48,35 +47,7 @@ func TestSaveRecord_UnfinishedMergeFailureReplacesSuccess(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, "success", record.Status, "an ordinary failure doesn't replace a success")
 
-			loaded := record.ProcessedAt
-			// A refused unfinished merge is an error: the attempt keeps it, but no
-			// active record does, so the caller must report the charges it left.
-			unaware := unfinishedMergeRecord(t, "A", "failed", false)
-			require.ErrorIs(t, store.SaveRecord(unaware), ErrNewerSuccess)
-			record, err = store.GetRecord("A")
-			require.NoError(t, err)
-			assert.Equal(t, "success", record.Status, "a writer that loaded no success doesn't replace one")
-
-			stale := unfinishedMergeRecord(t, "A", "failed", false)
-			stale.ReplacesProcessedAt = loaded.Add(-time.Hour)
-			require.ErrorIs(t, store.SaveRecord(stale), ErrNewerSuccess)
-			record, err = store.GetRecord("A")
-			require.NoError(t, err)
-			assert.Equal(t, "success", record.Status, "nor one that loaded an earlier success")
-			attempts, err := store.GetAttemptsByOrderID("A")
-			require.NoError(t, err)
-			require.NotEmpty(t, attempts)
-			assert.True(t, attempts[len(attempts)-1].KeepsUnfinishedMerge(), "the refused attempt is kept in history")
-
-			plain := &ProcessingRecord{OrderID: "A", Provider: "Amazon", OrderDate: time.Now(), ProcessedAt: time.Now(), Status: "failed", ReplacesProcessedAt: loaded}
-			require.NoError(t, store.SaveRecord(plain))
-			record, err = store.GetRecord("A")
-			require.NoError(t, err)
-			assert.Equal(t, "success", record.Status, "a failure that keeps no merge never replaces a success")
-
-			replacing := unfinishedMergeRecord(t, "A", "failed", false)
-			replacing.ReplacesProcessedAt = loaded
-			require.NoError(t, store.SaveRecord(replacing))
+			require.NoError(t, store.SaveRecord(unfinishedMergeRecord(t, "A", "failed", false)))
 			record, err = store.GetRecord("A")
 			require.NoError(t, err)
 			assert.Equal(t, "failed", record.Status)
@@ -84,6 +55,40 @@ func TestSaveRecord_UnfinishedMergeFailureReplacesSuccess(t *testing.T) {
 			require.NoError(t, err)
 			require.NotNil(t, info)
 			assert.Equal(t, []string{"t20"}, info.UndeletedTransactionIDs)
+		})
+	}
+}
+
+// Review of #230 (F3): a sync clears a recorded merge that has nothing left in
+// Monarch. It clears only the merge it looked at: one into another
+// transaction, recorded since, is kept.
+func TestClearUnfinishedMerge(t *testing.T) {
+	stores := map[string]Repository{"sqlite": nil, "mock": NewMockRepository()}
+	for name, store := range stores {
+		t.Run(name, func(t *testing.T) {
+			if store == nil {
+				s, err := NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = s.Close() })
+				store = s
+			}
+			require.NoError(t, store.SaveRecord(unfinishedMergeRecord(t, "A", "failed", false)))
+
+			require.NoError(t, store.ClearUnfinishedMerge("A", "t99"))
+			ids, err := store.UnfinishedMergeOrderIDs()
+			require.NoError(t, err)
+			assert.Equal(t, []string{"A"}, ids, "a merge into another transaction is kept")
+
+			require.NoError(t, store.ClearUnfinishedMerge("A", "t50"))
+			ids, err = store.UnfinishedMergeOrderIDs()
+			require.NoError(t, err)
+			assert.Empty(t, ids)
+			record, err := store.GetRecord("A")
+			require.NoError(t, err)
+			assert.Equal(t, "failed", record.Status, "the record is kept")
+			assert.False(t, record.KeepsUnfinishedMerge())
+
+			require.NoError(t, store.ClearUnfinishedMerge("missing", "t50"))
 		})
 	}
 }
@@ -161,4 +166,20 @@ func TestSaveRecord_KeepsStoredUnfinishedMerge(t *testing.T) {
 			assert.Nil(t, undeleted(), "a real success finishes the merge")
 		})
 	}
+}
+
+// Migration 00004 backfills status but leaves processed_at nullable and
+// dry_run unfilled, so a legacy row can carry NULLs there; saving over it must
+// still work.
+func TestSaveRecord_OverLegacyRowWithNulls(t *testing.T) {
+	s, err := NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = s.Close() })
+	_, err = s.db.Exec(`INSERT INTO processing_records (order_id, provider, processed_at, status, dry_run) VALUES ('L', 'Walmart', NULL, 'unknown', NULL)`)
+	require.NoError(t, err)
+
+	require.NoError(t, s.SaveRecord(&ProcessingRecord{OrderID: "L", Provider: "Walmart", OrderDate: time.Now(), ProcessedAt: time.Now(), Status: "failed"}))
+	var status string
+	require.NoError(t, s.db.QueryRow(`SELECT status FROM processing_records WHERE order_id = 'L'`).Scan(&status))
+	assert.Equal(t, "failed", status)
 }

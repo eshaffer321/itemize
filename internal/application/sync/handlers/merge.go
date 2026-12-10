@@ -99,21 +99,15 @@ type unfinishedMergeKey struct{}
 type recordedMergeState struct {
 	merge   UnfinishedMerge
 	present map[string]*monarch.Transaction
-	refresh RefreshFunc
 }
-
-// RefreshFunc reads a recorded merge's transactions from Monarch again, keyed
-// like WithUnfinishedMerge's present, for a check right before they are
-// deleted.
-type RefreshFunc func(ctx context.Context) (map[string]*monarch.Transaction, error)
 
 // WithUnfinishedMerge passes a handler the unfinished merge recorded with the
 // order's last failure, and present: each of its recorded IDs that Monarch
 // still has, mapped to that transaction as it is now (a pending one that
 // posted since carries its new ID). A recorded charge not in present, or nil
 // there, has been deleted.
-func WithUnfinishedMerge(ctx context.Context, merge UnfinishedMerge, present map[string]*monarch.Transaction, refresh RefreshFunc) context.Context {
-	return context.WithValue(ctx, unfinishedMergeKey{}, recordedMergeState{merge: merge, present: present, refresh: refresh})
+func WithUnfinishedMerge(ctx context.Context, merge UnfinishedMerge, present map[string]*monarch.Transaction) context.Context {
+	return context.WithValue(ctx, unfinishedMergeKey{}, recordedMergeState{merge: merge, present: present})
 }
 
 // recordedMergeFrom returns the unfinished merge WithUnfinishedMerge passed in
@@ -183,14 +177,15 @@ func failedAfterMerge(merged *monarch.Transaction, err error) error {
 // recordedMerge returns state's recorded unfinished merge to finish: the
 // merged transaction followed by those of its undeleted charges that Monarch
 // still has. It returns nil when nothing was recorded, or when the merged
-// transaction is gone, claimed, or does not carry the merged total: the update
-// may never have landed, or the amount was changed since, so the order is
-// matched afresh. A recorded charge that is claimed is an error:
-// another order now owns it, so deleting it could remove that order's
-// transaction.
+// transaction is gone or does not carry the merged total: the update may never
+// have landed, or the amount was changed since, so the order is matched
+// afresh. A recorded transaction that another order now owns is an error:
+// deleting a claimed charge could remove that order's transaction, and a
+// claimed merged transaction that still carries this merge would leave its
+// leftovers unreported.
 func recordedMerge(state recordedMergeState, logger *slog.Logger, used map[string]bool) ([]*monarch.Transaction, error) {
 	merged := state.present[state.merge.Merged]
-	if merged == nil || used[merged.ID] {
+	if merged == nil {
 		return nil, nil
 	}
 	set := []*monarch.Transaction{merged}
@@ -205,15 +200,22 @@ func recordedMerge(state recordedMergeState, logger *slog.Logger, used map[strin
 		set = append(set, txn)
 		recordedIDs = append(recordedIDs, id)
 	}
+	if used[merged.ID] {
+		if !SameAmount(merged.Amount, state.merge.Total) && !IsMergeNote(merged.Notes) {
+			return nil, nil // the update may never have landed: the charge is the other order's
+		}
+		leftovers := ""
+		if len(set) > 1 {
+			leftovers = ", whose leftovers " + strings.Join(transactionIDs(set[1:]), ", ") + " may still be counted twice"
+		}
+		return nil, fmt.Errorf("transaction %s, which an earlier sync merged this order's charges into, is now matched to another order, so itemize won't finish that merge%s: check them in Monarch",
+			merged.ID, leftovers)
+	}
 	if merged.Amount >= 0 {
 		// Merged charges are a purchase: a credit isn't the merge itemize made.
 		leftovers := ""
 		if len(set) > 1 {
-			ids := make([]string, 0, len(set)-1)
-			for _, txn := range set[1:] {
-				ids = append(ids, txn.ID)
-			}
-			leftovers = " or delete " + strings.Join(ids, ", ")
+			leftovers = " or delete " + strings.Join(transactionIDs(set[1:]), ", ")
 		}
 		return nil, fmt.Errorf("transaction %s, which an earlier sync merged this order's charges into, is now a credit of $%.2f, not a charge, so itemize won't finish that merge%s: check it in Monarch",
 			merged.ID, merged.Amount, leftovers)
@@ -234,12 +236,8 @@ func recordedMerge(state recordedMergeState, logger *slog.Logger, used map[strin
 		// The update that gives the merged transaction its total also writes the
 		// merge note. Without the note, the total may have come from elsewhere.
 		// (A split overwrites the note; the handler leaves a split set alone.)
-		leftovers := make([]string, 0, len(set)-1)
-		for _, txn := range set[1:] {
-			leftovers = append(leftovers, txn.ID)
-		}
 		return nil, fmt.Errorf("transaction %s carries the merged total but not the merge note an earlier sync wrote, so itemize won't delete %s: check them in Monarch, delete those that are leftovers counted twice, and sync again",
-			merged.ID, strings.Join(leftovers, ", "))
+			merged.ID, strings.Join(transactionIDs(set[1:]), ", "))
 	}
 	return set, nil
 }
@@ -257,10 +255,7 @@ func changedMerge(logger *slog.Logger, merged *monarch.Transaction, leftovers []
 	if len(leftovers) == 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(leftovers))
-	for _, txn := range leftovers {
-		ids = append(ids, txn.ID)
-	}
+	ids := transactionIDs(leftovers)
 	noteCharges, ok := mergeNoteCharges(merged.Notes)
 	if !ok || !SameAmount(sumCharges(noteCharges), total) {
 		if logger != nil {
@@ -298,13 +293,10 @@ func holdMergeIfSplit(logger *slog.Logger, orderID string, used map[string]bool,
 	if skip == nil {
 		return nil
 	}
-	leftovers := make([]string, 0, len(set)-1)
-	for i, txn := range set {
+	for _, txn := range set {
 		used[txn.ID] = true
-		if i > 0 {
-			leftovers = append(leftovers, txn.ID)
-		}
 	}
+	leftovers := transactionIDs(set[1:])
 	if logger != nil && len(leftovers) > 0 {
 		logger.Warn("Merged multi-delivery charge already has splits, so itemize is leaving it alone; these charges may be leftovers counted twice: check each in Monarch and delete only true duplicates",
 			"order_id", orderID,
@@ -456,54 +448,6 @@ func signedCents(amount float64) int64 {
 	return int64(math.Round(amount * 100))
 }
 
-// recheckRecordedMerge reads set, a recorded merge to finish, from Monarch
-// again after an interactive review, which can take any time, so that the
-// charges deleted are the ones that were checked: recordedMerge must accept
-// them again, with the same IDs, amounts to the cent, splits and pending
-// state (sameTransactions), or the order stops, keeping the record. Other
-// fields, such as the account, are not compared. It does nothing without a
-// review, a leftover to delete, or a way to read Monarch again.
-func (r *reviewer) recheckRecordedMerge(ctx context.Context, logger *slog.Logger, used map[string]bool, set []*monarch.Transaction) error {
-	state := recordedMergeFrom(ctx)
-	if !r.reviewing() || len(set) < 2 || state.refresh == nil {
-		return nil
-	}
-	present, err := state.refresh(ctx)
-	if err != nil {
-		return fmt.Errorf("read the unfinished merge into %s again after review: %w", set[0].ID, err)
-	}
-	others := make(map[string]bool, len(used)) // set is held for this order by now
-	for id, isUsed := range used {
-		others[id] = isUsed
-	}
-	for _, txn := range set {
-		delete(others, txn.ID)
-	}
-	fresh, err := recordedMerge(recordedMergeState{merge: state.merge, present: present}, logger, others)
-	if err != nil {
-		return err
-	}
-	if !sameTransactions(fresh, set) {
-		return fmt.Errorf("the unfinished merge into %s changed in Monarch during review, so itemize won't finish it now: sync again", set[0].ID)
-	}
-	return nil
-}
-
-// sameTransactions reports whether a and b are the same transactions, in the
-// same order, with the same amounts to the cent, splits and pending state.
-func sameTransactions(a, b []*monarch.Transaction) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i].ID != b[i].ID || signedCents(a[i].Amount) != signedCents(b[i].Amount) ||
-			a[i].HasSplits != b[i].HasSplits || a[i].Pending != b[i].Pending {
-			return false
-		}
-	}
-	return true
-}
-
 func cents(amount float64) int64 {
 	return int64(math.Round(math.Abs(amount) * 100))
 }
@@ -538,4 +482,13 @@ func sameCharges(a, b []float64) bool {
 		}
 	}
 	return true
+}
+
+// transactionIDs returns the IDs of txns, in order.
+func transactionIDs(txns []*monarch.Transaction) []string {
+	ids := make([]string, 0, len(txns))
+	for _, txn := range txns {
+		ids = append(ids, txn.ID)
+	}
+	return ids
 }

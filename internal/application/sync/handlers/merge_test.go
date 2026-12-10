@@ -190,14 +190,6 @@ func TestRecordedMerge_FollowsRedirectedCharges(t *testing.T) {
 	assert.Equal(t, []string{"t50", "t20b"}, transactionIDs(set), "two recorded IDs that lead to one transaction delete it once")
 }
 
-func transactionIDs(txns []*monarch.Transaction) []string {
-	ids := make([]string, 0, len(txns))
-	for _, txn := range txns {
-		ids = append(ids, txn.ID)
-	}
-	return ids
-}
-
 // A recorded merge is resumed only while the merged transaction carries the
 // merged total: otherwise the update may never have landed, or the amount
 // was changed since.
@@ -218,8 +210,30 @@ func TestRecordedMerge_RequiresMergedTotal(t *testing.T) {
 	assert.Equal(t, []string{"t50", "t30", "t20"}, []string{set[0].ID, set[1].ID, set[2].ID})
 
 	set, err = recordedMerge(recordedState(merge, primary, txns[1], txns[2]), nil, map[string]bool{"t50": true})
+	require.Error(t, err, "the merge into a transaction another order now owns is not dropped silently")
+	assert.Nil(t, set)
+	for _, id := range []string{"t50", "t30", "t20"} {
+		assert.Contains(t, err.Error(), id)
+	}
+
+	unnoted := *primary
+	unnoted.Notes = "Groceries: Milk"
+	set, err = recordedMerge(recordedState(merge, &unnoted, txns[1], txns[2]), nil, map[string]bool{"t50": true})
+	require.Error(t, err, "the other order may have overwritten the merge note on the merged total")
+	assert.Nil(t, set)
+
+	other := *primary
+	other.Amount = -50
+	set, err = recordedMerge(recordedState(merge, &other, txns[1], txns[2]), nil, map[string]bool{"t50": true})
+	require.Error(t, err, "a claimed transaction that still carries the merge note is reported")
+	assert.Nil(t, set)
+
+	unmerged := *primary
+	unmerged.Amount = -50
+	unmerged.Notes = ""
+	set, err = recordedMerge(recordedState(merge, &unmerged, txns[1], txns[2]), nil, map[string]bool{"t50": true})
 	require.NoError(t, err)
-	assert.Nil(t, set, "the merged transaction is another order's now")
+	assert.Nil(t, set, "with neither the merged total nor the merge note, the update may never have landed")
 
 	set, err = recordedMerge(recordedMergeState{}, nil, map[string]bool{})
 	require.NoError(t, err)

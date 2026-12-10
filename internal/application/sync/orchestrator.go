@@ -15,13 +15,10 @@ import (
 
 // handleResult processes the result from a provider handler and records success/error
 // Returns (processed, skipped, report, error)
-// handleResult records the handler's outcome. stored is the order's record as
-// it was loaded before the handler ran, or nil.
 func (o *Orchestrator) handleResult(
 	order providers.Order,
 	result *handlers.ProcessResult,
 	err error,
-	stored *storage.ProcessingRecord,
 	monarchCategories []*monarch.TransactionCategory,
 	opts Options,
 ) (bool, bool, *OrderReport, error) {
@@ -37,7 +34,7 @@ func (o *Orchestrator) handleResult(
 			if errors.As(err, &unfinished) {
 				merge = &unfinished.UnfinishedMerge
 			}
-			o.recordError(order, err.Error(), nil, merge, stored)
+			o.recordError(order, err.Error(), nil, merge)
 		}
 		return false, false, &report, err
 	}
@@ -92,7 +89,7 @@ func (o *Orchestrator) handleResult(
 		}
 		o.logger.Warn("Order skipped", "order_id", order.GetID(), "reason", result.SkipReason)
 		if !opts.DryRun {
-			o.recordError(order, result.SkipReason, result, nil, stored)
+			o.recordError(order, result.SkipReason, result, nil)
 		}
 		return false, false, &report, fmt.Errorf("skipped: %s", result.SkipReason)
 	}
@@ -228,21 +225,21 @@ func (o *Orchestrator) processOrderWithReport(
 	if amazonOrder, ok := handlers.AsAmazonOrder(order); ok && o.amazonHandler != nil {
 		o.logger.Debug("Using Amazon handler for order", "order_id", order.GetID())
 		result, err := o.amazonHandler.ProcessOrder(ctx, amazonOrder, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		return o.handleHandlerResult(order, result, err, stored, monarchCategories, opts)
+		return o.handleHandlerResult(order, result, err, monarchCategories, opts)
 	}
 
 	// Use Walmart handler for Walmart orders (handles multi-delivery and gift cards)
 	if walmartOrder, ok := handlers.AsWalmartOrder(order); ok && o.walmartHandler != nil {
 		o.logger.Debug("Using Walmart handler for order", "order_id", order.GetID())
 		result, err := o.walmartHandler.ProcessOrder(ctx, walmartOrder, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		return o.handleHandlerResult(order, result, err, stored, monarchCategories, opts)
+		return o.handleHandlerResult(order, result, err, monarchCategories, opts)
 	}
 
 	// Use Simple handler for all other providers (Costco, etc.)
 	if o.simpleHandler != nil {
 		o.logger.Debug("Using Simple handler for order", "order_id", order.GetID())
 		result, err := o.simpleHandler.ProcessOrder(ctx, order, providerTransactions, usedTransactionIDs, catCategories, monarchCategories, opts.DryRun)
-		return o.handleHandlerResult(order, result, err, stored, monarchCategories, opts)
+		return o.handleHandlerResult(order, result, err, monarchCategories, opts)
 	}
 
 	// No handler available (testing mode without clients)
@@ -303,7 +300,7 @@ func (o *Orchestrator) recoverStartedSplit(
 		}
 		o.logger.Warn("Cannot confirm that itemize made these splits; leaving them alone and skipping the order", "order_id", order.GetID(), "transaction_id", notOurs.ID)
 		result := &handlers.ProcessResult{Transaction: notOurs, Skipped: true, SkipReason: handlers.SkipReasonAlreadySplit}
-		processed, skipped, r, err := o.handleResult(order, result, nil, stored, monarchCategories, opts)
+		processed, skipped, r, err := o.handleResult(order, result, nil, monarchCategories, opts)
 		return true, processed, skipped, r, err
 	}
 	return false, false, false, nil, nil
@@ -321,10 +318,11 @@ func (o *Orchestrator) processClaimedOrder(
 	opts Options,
 ) (bool, bool, *OrderReport, error) {
 	used := claims.usedFor(order.GetID())
+	merging := claims.holdsMerge(order.GetID())
 	processed, skipped, report, err := o.processOrderWithReport(ctx, order, transactions, used, catCategories, monarchCategories, opts)
 	// Without -force, or if contested, a synced order is only reconciled and keeps
-	// what it owns.
-	rematched := opts.Force && !claims.contested[order.GetID()] && processed && err == nil
+	// what it owns. Finishing a recorded merge settles the order like a rematch.
+	rematched := processed && err == nil && (opts.Force && !claims.contested[order.GetID()] || merging)
 	left := claims.settle(used, rematched, report != nil && len(report.Refunds) > 0, order.GetID())
 	o.warnLeftBehind(opts.DryRun, left, order.GetID())
 	claims.processed[order.GetID()] = err == nil
@@ -342,14 +340,13 @@ func (o *Orchestrator) handleHandlerResult(
 	order providers.Order,
 	result *handlers.ProcessResult,
 	err error,
-	stored *storage.ProcessingRecord,
 	monarchCategories []*monarch.TransactionCategory,
 	opts Options,
 ) (bool, bool, *OrderReport, error) {
 	if err == nil && handlers.IsAlreadySplit(result) {
 		o.markSkippedSplit(result.Transaction)
 	}
-	return o.handleResult(order, result, err, stored, monarchCategories, opts)
+	return o.handleResult(order, result, err, monarchCategories, opts)
 }
 
 // Run executes the sync process for the configured provider

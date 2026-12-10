@@ -30,8 +30,6 @@ type mergeTxService struct {
 	// splitThenFail applies splits and then reports an error, as when the
 	// response is lost after Monarch applied them.
 	splitThenFail bool
-	// beforeDelete runs before each delete.
-	beforeDelete func(id string)
 }
 
 func (s *mergeTxService) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
@@ -54,9 +52,6 @@ func (s *mergeTxService) Update(ctx context.Context, id string, params *monarch.
 }
 
 func (s *mergeTxService) Delete(ctx context.Context, id string) error {
-	if s.beforeDelete != nil {
-		s.beforeDelete(id)
-	}
 	if s.undeletable[id] {
 		return errors.New("bad gateway")
 	}
@@ -280,22 +275,25 @@ func (s *unreadableRecords) GetRecord(string) (*storage.ProcessingRecord, error)
 	return nil, s.err
 }
 
-// A record that would replace the order's stored one is not saved when the
-// stored one can't be read, so its unfinished merge isn't lost.
-func TestKeepUnfinishedMerge_UnreadableRecordIsNotOverwritten(t *testing.T) {
+// The stored unfinished merge carries over inside SaveRecord's own write, so a
+// failure, a pending record or a dry run keeps it even when the recorder can't
+// read the stored record first.
+func TestSaveRecord_KeepsUnfinishedMergeWithoutReadingIt(t *testing.T) {
 	e := newUnfinishedMergeEnv(t)
 	require.Error(t, e.sync(t, Options{}))
 	e.orch.storage = &unreadableRecords{Repository: e.store, err: errors.New("database is locked")}
 
-	e.orch.recordError(e.order, "again", nil, nil, nil)
-	e.orch.recordPending(e.order, "awaiting posting")
-	e.orch.recordSuccessWithResult(e.order, e.txSvc.txns["t50"], nil, 0, true, nil, nil)
-
-	record, info := e.record(t)
-	assert.Equal(t, "failed", record.Status)
-	require.NotNil(t, info)
-	assert.True(t, info.UnfinishedMerge)
-	assert.Equal(t, []string{"t20"}, info.UndeletedTransactionIDs)
+	for name, save := range map[string]func(){
+		"failure": func() { e.orch.recordError(e.order, "again", nil, nil) },
+		"pending": func() { e.orch.recordPending(e.order, "awaiting posting") },
+		"dry run": func() { e.orch.recordSuccessWithResult(e.order, e.txSvc.txns["t50"], nil, 0, true, nil, nil) },
+	} {
+		save()
+		_, info := e.record(t)
+		require.NotNil(t, info, name)
+		assert.True(t, info.UnfinishedMerge, name)
+		assert.Equal(t, []string{"t20"}, info.UndeletedTransactionIDs, name)
+	}
 }
 
 // otherOrder is a $20 Amazon order charged the same day as the recorded
@@ -440,6 +438,40 @@ func TestUnfinishedMerge_RecordedLeftoverIsNotInferredAsReplacement(t *testing.T
 	assert.NotContains(t, e.txSvc.calls, "update:t20")
 }
 
+// Review of #230 (F5): finishing a merge settles the order as a -force rematch
+// does. What the merge held for the order but the order didn't take, such as
+// the transaction it was matched to before the -force run, is released for
+// the run's other orders.
+func TestUnfinishedMerge_FinishedMergeReleasesItsHolds(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	orderID := e.order.GetID()
+	require.NoError(t, e.store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: orderID, Provider: "Amazon", TransactionID: "t0", OrderDate: e.order.GetDate(), ProcessedAt: time.Now(), Status: "success",
+	}))
+	require.NoError(t, e.store.ReplaceOrderTransactions(orderID, []storage.OrderTransaction{
+		{RunID: e.orch.runID, OrderID: orderID, TransactionID: "t0", Role: "matched", Amount: -100},
+	}))
+	require.Error(t, e.sync(t, Options{Force: true}))
+	e.txSvc.undeletable = nil
+
+	ctx := context.Background()
+	opts := Options{LookbackDays: 14}
+	listed := []*monarch.Transaction{e.txSvc.txns["t50"], e.txSvc.txns["t20"]}
+	claims, err := e.orch.prepareClaims(ctx, []providers.Order{e.order}, listed, opts)
+	require.NoError(t, err)
+	require.True(t, claims.usedFor("112-OTHER")["t0"], "held while the merge is unfinished")
+	e.orch.claims = claims
+	defer func() { e.orch.claims = nil }()
+	catCategories := []categorizer.Category{{ID: "cat-groc", Name: "Groceries"}, {ID: "cat-elec", Name: "Electronics"}}
+
+	processed, _, _, err := e.orch.processClaimedOrder(ctx, claims, e.order, listed, catCategories, e.cats, opts)
+
+	require.NoError(t, err)
+	require.True(t, processed)
+	assert.False(t, claims.usedFor("112-OTHER")["t0"], "released once the merge is finished")
+	assert.True(t, claims.usedFor("112-OTHER")["t50"], "the order owns its merged transaction")
+}
+
 // Regression (#217, review): a -force run that leaves an unfinished merge
 // turns the order's success record into a failed one, which claims nothing.
 // The order's refund credits stay held for it until the merge is finished.
@@ -550,31 +582,6 @@ func TestUnfinishedMerge_SplitWithLeftoversIsNotRecorded(t *testing.T) {
 	require.NotNil(t, info)
 	assert.Equal(t, []string{"t20"}, info.UndeletedTransactionIDs)
 	assert.Contains(t, e.txSvc.txns, "t20", "nothing deleted while the merged transaction has splits")
-}
-
-// Review (#217): two runs load the same unfinished merge. One finishes it and
-// saves a success; the other then fails and must not overwrite that success
-// with the merge it loaded.
-func TestUnfinishedMerge_StaleRunDoesNotOverwriteNewerSuccess(t *testing.T) {
-	e := newUnfinishedMergeEnv(t)
-	require.Error(t, e.sync(t, Options{}))
-	e.txSvc.beforeDelete = func(string) {
-		// The other run finishes the merge while this one is deleting.
-		require.NoError(t, e.store.SaveRecord(&storage.ProcessingRecord{
-			OrderID: e.order.GetID(), Provider: "Amazon", TransactionID: "t50", OrderDate: e.order.GetDate(), ProcessedAt: time.Now(), Status: "success",
-		}))
-	}
-
-	var logs bytes.Buffer
-	e.orch.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError}))
-
-	require.Error(t, e.sync(t, Options{}))
-
-	record, _ := e.record(t)
-	assert.Equal(t, "success", record.Status)
-	assert.Equal(t, "t50", record.TransactionID)
-	assert.Contains(t, logs.String(), "t20", "the charges this run's merge left are reported, since no record keeps them")
-	assert.Contains(t, logs.String(), "Another run finished this order")
 }
 
 // Review (#217): Monarch's Get follows a recorded ID to the transaction that
@@ -752,21 +759,93 @@ func TestUnfinishedMerge_SplitThatLandedIsRecordedUnderForce(t *testing.T) {
 	assert.NotContains(t, e.txSvc.calls, "update_splits:t50", "the split isn't written again")
 }
 
-// Review (#217): claims are shared across providers in one sync, and so are
-// an unfinished merge's holds: another provider's orders can't match its
-// transactions either.
-func TestHoldUnfinishedMerges_HoldsAnotherProvidersMerge(t *testing.T) {
+// Review of #230 (F3): each provider holds only its own unfinished merges.
+// Another provider's orders don't match that provider's charges, and a failed
+// lookup of one of its charges would stop this provider's run.
+func TestHoldUnfinishedMerges_LeavesAnotherProvidersMerge(t *testing.T) {
 	e := newUnfinishedMergeEnv(t)
 	record := &storage.ProcessingRecord{OrderID: "W-1", Provider: "Walmart", OrderDate: e.order.GetDate(), ProcessedAt: time.Now(), Status: "failed"}
 	require.NoError(t, record.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{UnfinishedMerge: true, ConsolidatedTransactionID: "t50", UndeletedTransactionIDs: []string{"t20"}, MergedTotal: 70}))
 	require.NoError(t, e.store.SaveRecord(record))
+	e.txSvc.getErrs = map[string]error{"t50": errors.New("bad gateway"), "t20": errors.New("bad gateway")}
 
-	claims, err := e.orch.prepareClaims(context.Background(), nil, []*monarch.Transaction{e.txSvc.txns["t50"], e.txSvc.txns["t20"]}, Options{LookbackDays: 14})
+	claims, err := e.orch.prepareClaims(context.Background(), nil, nil, Options{LookbackDays: 14})
 	require.NoError(t, err)
 
-	assert.True(t, claims.usedFor(e.order.GetID())["t20"], "an Amazon order can't take the Walmart merge's leftover")
-	assert.True(t, claims.usedFor(e.order.GetID())["t50"])
-	assert.False(t, claims.usedFor("W-1")["t20"], "the Walmart order's own hold doesn't block it")
+	assert.False(t, claims.usedFor(e.order.GetID())["t20"])
+	assert.False(t, claims.usedFor(e.order.GetID())["t50"])
+}
+
+// Review of #230 (F3): a recorded merge with nothing left in Monarch (the
+// merged transaction and every recorded leftover are gone, as when the user
+// cleaned up by hand) is cleared, so it no longer holds anything or makes
+// every run look it up. While anything is left, or in a dry run, it stays.
+func TestHoldUnfinishedMerges_ClearsAMergeWithNothingLeft(t *testing.T) {
+	for name, tc := range map[string]struct {
+		gone   []string
+		credit bool // the order still has a refund credit in Monarch
+		dryRun bool
+		kept   bool
+	}{
+		"nothing left":           {gone: []string{"t50", "t20"}},
+		"only the refund credit": {gone: []string{"t50", "t20"}, credit: true},
+		"dry run":                {gone: []string{"t50", "t20"}, dryRun: true, kept: true},
+		"leftover left":          {gone: []string{"t50"}, kept: true},
+		"merged left":            {gone: []string{"t20"}, kept: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newUnfinishedMergeEnv(t)
+			require.Error(t, e.sync(t, Options{}))
+			for _, id := range tc.gone {
+				delete(e.txSvc.txns, id)
+			}
+			if tc.credit {
+				e.txSvc.txns["r5"] = &monarch.Transaction{ID: "r5", Amount: 5, Date: monarch.Date{Time: e.order.GetDate()}}
+				require.NoError(t, e.store.ReplaceOrderTransactions(e.order.GetID(), []storage.OrderTransaction{
+					{RunID: e.orch.runID, OrderID: e.order.GetID(), TransactionID: "r5", Role: storage.OrderTransactionRoleRefund, Amount: 5},
+				}))
+			}
+
+			_, err := e.orch.prepareClaims(context.Background(), nil, nil, Options{LookbackDays: 14, DryRun: tc.dryRun})
+			require.NoError(t, err)
+
+			ids, err := e.store.UnfinishedMergeOrderIDs()
+			require.NoError(t, err)
+			if tc.kept {
+				assert.Equal(t, []string{e.order.GetID()}, ids)
+			} else {
+				assert.Empty(t, ids)
+				record, _ := e.record(t)
+				assert.Equal(t, "failed", record.Status)
+			}
+		})
+	}
+}
+
+// Review of #230 (F3): only a sync that fetches the order finishes its merge,
+// so one whose order is older than the sync window would hold its charges
+// unseen. Each run warns about it, naming what is left and how to finish it.
+func TestHoldUnfinishedMerges_WarnsAboutAMergeOutsideTheWindow(t *testing.T) {
+	e := newUnfinishedMergeEnv(t) // the order is 3 days old
+	require.Error(t, e.sync(t, Options{}))
+	var logs bytes.Buffer
+	e.orch.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+
+	_, err := e.orch.prepareClaims(context.Background(), nil, nil, Options{LookbackDays: 14})
+	require.NoError(t, err)
+	_, err = e.orch.prepareClaims(context.Background(), []providers.Order{e.order}, nil, Options{LookbackDays: 1})
+	require.NoError(t, err)
+	_, err = e.orch.prepareClaims(context.Background(), nil, nil, Options{})
+	require.NoError(t, err)
+	assert.NotContains(t, logs.String(), e.order.GetID(), "no warning inside the window, for a fetched order, or without a window")
+
+	claims, err := e.orch.prepareClaims(context.Background(), nil, nil, Options{LookbackDays: 1})
+	require.NoError(t, err)
+	out := logs.String()
+	for _, want := range []string{e.order.GetID(), "t50", "t20", "-days"} {
+		assert.Contains(t, out, want)
+	}
+	assert.True(t, claims.usedFor(e.otherOrder().GetID())["t20"], "its charges are still held")
 }
 
 // Review (#217): the record keeps each leftover's amount, and a leftover that
@@ -793,33 +872,4 @@ func TestUnfinishedMerge_CorrectedLeftoverIsNotDeleted(t *testing.T) {
 			assert.True(t, info.UnfinishedMerge)
 		})
 	}
-}
-
-// Review (#217): the next sync reads the recorded merge from Monarch again
-// after an interactive review, so a leftover corrected while the review was
-// open isn't deleted.
-func TestUnfinishedMerge_LeftoverCorrectedDuringReviewIsNotDeleted(t *testing.T) {
-	e := newUnfinishedMergeEnv(t)
-	require.Error(t, e.sync(t, Options{}))
-	e.txSvc.undeletable = nil
-
-	reviewed := false
-	review := func(context.Context, handlers.ReviewRequest) (handlers.ReviewDecision, error) {
-		reviewed = true
-		corrected := *e.txSvc.txns["t20"]
-		corrected.Amount = 20
-		e.txSvc.txns["t20"] = &corrected
-		return handlers.ReviewDecision{Action: handlers.ReviewApprove}, nil
-	}
-
-	opts := Options{Reviewer: review}
-	e.orch.configureReview(opts) // as Run does
-	require.Error(t, e.sync(t, opts))
-
-	assert.True(t, reviewed)
-	assert.Equal(t, []string{"t30"}, e.txSvc.deleted, "t20 is left for the user")
-	assert.Empty(t, e.txSvc.splits)
-	_, info := e.record(t)
-	require.NotNil(t, info)
-	assert.True(t, info.UnfinishedMerge)
 }

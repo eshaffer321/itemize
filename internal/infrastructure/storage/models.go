@@ -2,7 +2,6 @@ package storage
 
 import (
 	"encoding/json"
-	"errors"
 	"time"
 )
 
@@ -45,11 +44,6 @@ type ProcessingRecord struct {
 
 	// MatchDiagnosticsJSON captures why matching did or did not happen.
 	MatchDiagnosticsJSON string `json:"match_diagnostics_json,omitempty"`
-
-	// ReplacesProcessedAt is not stored. On a failed record that keeps an
-	// unfinished merge, it is the ProcessedAt of the success record its writer
-	// loaded: SaveRecord lets it replace that success, and no other.
-	ReplacesProcessedAt time.Time `json:"-"`
 }
 
 // ProcessingAttempt is an append-only snapshot of each attempt to process an order.
@@ -167,39 +161,18 @@ func (r *ProcessingRecord) KeepsUnfinishedMerge() bool {
 	return err == nil && info != nil && info.UnfinishedMerge
 }
 
-// replacesSuccess reports whether record may replace a real success record
-// that was processed at storedProcessedAt. A record that doesn't finish the
-// order never does, except a failure that keeps an unfinished merge (a -force
-// run): the next sync finishes the merge from it. Even that one replaces only
-// the success its writer loaded, so a run that loaded the order earlier
-// doesn't overwrite a success another run saved since.
-func replacesSuccess(record *ProcessingRecord, storedProcessedAt time.Time) bool {
-	if finishesOrder(record) {
-		return true
-	}
-	return failedWithMerge(record) &&
-		!record.ReplacesProcessedAt.IsZero() && record.ReplacesProcessedAt.Equal(storedProcessedAt)
+// replacesSuccess reports whether record may replace a real success record.
+// A record that doesn't finish the order never does, except a failure that
+// keeps an unfinished merge (a -force run): the next sync finishes the merge
+// from it.
+func replacesSuccess(record *ProcessingRecord) bool {
+	return finishesOrder(record) || failedWithMerge(record)
 }
 
 // failedWithMerge reports whether record is a real failure that keeps an
 // unfinished merge: the only record besides a success that may replace one.
 func failedWithMerge(record *ProcessingRecord) bool {
 	return !record.DryRun && record.Status == "failed" && record.KeepsUnfinishedMerge()
-}
-
-// ErrNewerSuccess is returned by SaveRecord for a failure that keeps an
-// unfinished merge but doesn't replace the success another run saved since its
-// writer loaded the order. The attempt is kept; no active record keeps the
-// merge, so the caller must report what it left in Monarch.
-var ErrNewerSuccess = errors.New("another run saved a success for the order since this run loaded it")
-
-// refusedSave returns ErrNewerSuccess when record, a failure that keeps an
-// unfinished merge, is not saved over a stored real success.
-func refusedSave(record *ProcessingRecord, storedSuccess, replaces bool) error {
-	if storedSuccess && !replaces && failedWithMerge(record) {
-		return ErrNewerSuccess
-	}
-	return nil
 }
 
 // finishesOrder reports whether record is a real success, which settles the

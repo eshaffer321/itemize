@@ -2,7 +2,6 @@ package sync
 
 import (
 	"encoding/json"
-	"errors"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -137,10 +136,7 @@ func convertSplitsWithDetails(splits []*monarch.TransactionSplit, res *handlers.
 // recordError records a processing error to storage. merge is the unfinished
 // merge the failure left, if any; otherwise the order keeps the one its record
 // already has.
-// stored is the order's record as it was loaded before the handler ran, or
-// nil: a failure that keeps an unfinished merge may replace that record if it
-// is a success, but not a success another run saved since.
-func (o *Orchestrator) recordError(order providers.Order, errorMsg string, result *handlers.ProcessResult, merge *handlers.UnfinishedMerge, stored *storage.ProcessingRecord) {
+func (o *Orchestrator) recordError(order providers.Order, errorMsg string, result *handlers.ProcessResult, merge *handlers.UnfinishedMerge) {
 	if o.storage != nil {
 		record := &storage.ProcessingRecord{
 			RunID:         o.runID,
@@ -164,22 +160,11 @@ func (o *Orchestrator) recordError(order providers.Order, errorMsg string, resul
 			record.MonarchNotes = result.MonarchNotes
 		}
 		o.populateRecordAudit(order, record)
-		if err := o.keepUnfinishedMerge(record, merge); err != nil {
+		if err := setUnfinishedMerge(record, merge); err != nil {
 			o.logger.Error("Not saving error record, which could lose the order's unfinished merge", "order_id", order.GetID(), "error", err)
 			return
 		}
-		if isSynced(stored) {
-			record.ReplacesProcessedAt = stored.ProcessedAt
-		}
-		err := o.storage.SaveRecord(record)
-		switch {
-		case errors.Is(err, storage.ErrNewerSuccess) && merge != nil:
-			// No record keeps this run's merge: name what it may have left.
-			o.logger.Error("Another run finished this order while this run was merging its charges, so no record keeps the charges this run's merge may have left in Monarch: check them",
-				"order_id", order.GetID(), "merged_transaction_id", merge.Merged, "undeleted_transaction_ids", merge.Undeleted)
-		case errors.Is(err, storage.ErrNewerSuccess):
-			o.logger.Warn("Another run finished this order since this run loaded it; its record is kept", "order_id", order.GetID())
-		case err != nil:
+		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save error record", "order_id", order.GetID(), "error", err)
 		}
 	}
@@ -205,10 +190,6 @@ func (o *Orchestrator) recordPending(order providers.Order, reason string) {
 			Items:         convertOrderItems(order.GetItems()),
 		}
 		o.populateRecordAudit(order, record)
-		if err := o.keepUnfinishedMerge(record, nil); err != nil {
-			o.logger.Error("Not saving pending record, which could lose the order's unfinished merge", "order_id", order.GetID(), "error", err)
-			return
-		}
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save pending record", "order_id", order.GetID(), "error", err)
 		}
@@ -287,13 +268,6 @@ func (o *Orchestrator) recordSuccessWithResult(
 		}
 
 		o.populateRecordAudit(order, record)
-		if dryRun {
-			// A dry run changed nothing in Monarch, so an unfinished merge is still there.
-			if err := o.keepUnfinishedMerge(record, nil); err != nil {
-				o.logger.Error("Not saving dry-run record, which could lose the order's unfinished merge", "order_id", order.GetID(), "error", err)
-				return false
-			}
-		}
 
 		if o.claims != nil {
 			delete(o.claims.unsaved, order.GetID())

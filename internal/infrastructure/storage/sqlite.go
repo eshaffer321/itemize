@@ -304,18 +304,11 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 	`
 
 	// Read under the write lock the attempt insert took, so no other run can
-	// save the order between this check and the upsert.
-	replaces := true
-	storedSuccess := false
+	// save the order between this read and the upsert.
 	multiDelivery := record.MultiDeliveryData
-	var storedProcessedAt time.Time
 	var storedMultiDelivery sql.NullString
-	var storedStatus string
-	var storedDryRun bool
-	switch err := tx.QueryRow(`SELECT processed_at, multi_delivery_data, status, dry_run FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedProcessedAt, &storedMultiDelivery, &storedStatus, &storedDryRun); {
+	switch err := tx.QueryRow(`SELECT multi_delivery_data FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedMultiDelivery); {
 	case err == nil:
-		replaces = replacesSuccess(record, storedProcessedAt)
-		storedSuccess = finishesOrder(&ProcessingRecord{Status: storedStatus, DryRun: storedDryRun})
 		multiDelivery = keptMultiDeliveryData(record, storedMultiDelivery.String)
 	case !errors.Is(err, sql.ErrNoRows):
 		return err
@@ -347,15 +340,12 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 		nullString(record.OrderFeesJSON),
 		nullString(record.RawOrderJSON),
 		nullString(record.MatchDiagnosticsJSON),
-		replaces,
+		replacesSuccess(record),
 	); err != nil {
 		return err
 	}
 
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	return refusedSave(record, storedSuccess, replaces)
+	return tx.Commit()
 }
 
 // GetRecord retrieves an enhanced record by order ID
@@ -805,6 +795,18 @@ func (s *Storage) UnfinishedMergeOrderIDs() ([]string, error) {
 		ids = append(ids, id)
 	}
 	return ids, rows.Err()
+}
+
+// ClearUnfinishedMerge forgets the unfinished merge into mergedID that the
+// order's record keeps.
+func (s *Storage) ClearUnfinishedMerge(orderID, mergedID string) error {
+	_, err := s.db.Exec(`
+		UPDATE processing_records
+		SET multi_delivery_data = json_remove(multi_delivery_data, '$.unfinished_merge')
+		WHERE order_id = ? AND json_valid(multi_delivery_data)
+			AND json_extract(multi_delivery_data, '$.consolidated_transaction_id') = ?
+	`, orderID, mergedID)
+	return err
 }
 
 // IsProcessed checks if an order has already been successfully processed (non-dry-run)

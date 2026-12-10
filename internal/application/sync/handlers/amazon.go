@@ -191,9 +191,18 @@ func (h *AmazonHandler) ProcessOrder(
 	var merged *monarch.Transaction
 	defer func() { err = failedAfterMerge(merged, err) }()
 
+	// An earlier sync may have merged the order's charges and stopped before
+	// the split, or before deleting every merged charge. resumed is the merged
+	// transaction followed by the charges left to delete. Finishing it needs
+	// none of Amazon's charge data, so a missing answer doesn't skip it.
+	resumed, err := recordedMerge(recordedMergeFrom(ctx), h.logger, usedTxnIDs)
+	if err != nil {
+		return nil, err
+	}
+
 	// Step 1: Get bank charges
 	bankCharges, err := order.GetFinalCharges()
-	if err != nil {
+	if err != nil && resumed == nil {
 		switch {
 		case errors.Is(err, amazonprovider.ErrPaymentPending):
 			h.logInfo("Order payment pending (not yet shipped)",
@@ -221,7 +230,7 @@ func (h *AmazonHandler) ProcessOrder(
 
 	// Step 2: Get non-bank amount (points, gift cards, etc.)
 	nonBankAmount, err := order.GetNonBankAmount()
-	if err != nil {
+	if err != nil && resumed == nil {
 		return nil, fmt.Errorf("failed to get non-bank amount: %w", err)
 	}
 
@@ -242,16 +251,6 @@ func (h *AmazonHandler) ProcessOrder(
 	// hit the bank. Overcharges happen when a discount shown on the order is
 	// not applied to the card charge.
 	chargesCoverOrder := validation.Valid || validation.Difference > 0
-	// An earlier sync may have merged the order's charges and stopped before
-	// the split, or before deleting every merged charge. resumed is the merged
-	// transaction followed by the charges left to delete.
-	resumed, err := recordedMerge(recordedMergeFrom(ctx), h.logger, usedTxnIDs)
-	if err != nil {
-		return nil, err
-	}
-	// resumed can become an unrecorded merge below; only a recorded one is
-	// finished by ID, so only it is read again after a review.
-	recorded := resumed
 	var reportedTxns []*monarch.Transaction
 	reportedFound := 0
 	if resumed == nil && chargesCoverOrder {
@@ -497,9 +496,6 @@ func (h *AmazonHandler) ProcessOrder(
 		}
 		if skip != nil {
 			return skip, nil
-		}
-		if err := h.recheckRecordedMerge(ctx, h.logger, usedTxnIDs, recorded); err != nil {
-			return nil, err
 		}
 		if err := consolidate(); err != nil {
 			return nil, err
