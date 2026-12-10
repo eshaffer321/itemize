@@ -728,3 +728,24 @@ func TestSimpleHandler_OrderLinkCompatibility(t *testing.T) {
 		assert.False(t, monarchClient.updateSplitsCaled)
 	})
 }
+
+func TestNewSimpleHandler_NilLoggerNormalizesAndLogsSafely(t *testing.T) {
+	handler := NewSimpleHandler(matcher.NewMatcher(matcher.DefaultConfig()), &simpleTestSplitter{}, &simpleTestMonarch{}, nil)
+	require.NotNil(t, handler.logger)
+
+	order := &simpleTestOrder{
+		id:           "SIMPLE-NIL-LOGGER",
+		date:         time.Now(),
+		total:        24.50,
+		subtotal:     24.50,
+		providerName: "Costco",
+		items:        []providers.OrderItem{&simpleTestItem{name: "Coffee", price: 24.50, quantity: 1}},
+	}
+	res, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	assert.False(t, res.Processed)
+	assert.True(t, res.Skipped)
+	assert.Equal(t, "no matching transaction found", res.SkipReason)
+	assert.Nil(t, res.Transaction)
+	assert.Equal(t, 24.50, res.ExpectedAmount)
+}

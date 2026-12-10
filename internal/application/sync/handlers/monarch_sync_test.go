@@ -373,7 +373,7 @@ func TestApply_RecordsPreMutationSnapshotBeforeWrites(t *testing.T) {
 func TestApply_SnapshotFailure(t *testing.T) {
 	ctx, errDisk := context.Background(), errors.New("disk full")
 	cfg := SyncMetadataConfig{RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return errDisk }}
-	simple := &SimpleHandler{}
+	simple := NewSimpleHandler(nil, nil, nil, nil)
 	simple.SetSyncMetadata(cfg)
 	tx := &monarch.Transaction{ID: "txn-1", Amount: 110}
 	splits := []*monarch.TransactionSplit{{CategoryID: "a", Amount: 60}, {CategoryID: "b", Amount: 50}}
@@ -388,4 +388,28 @@ func TestApply_SnapshotFailure(t *testing.T) {
 	require.NoError(t, ApplySplitTransaction(ctx, mc, tx, splits, false, cfg, nil, "ORD-1"))
 	assert.True(t, mc.updateCalled)
 	assert.True(t, mc.updateSplitsCaled)
+}
+
+func TestApply_NilLoggerWarningPathsDoNotPanic(t *testing.T) {
+	ctx := context.Background()
+	tx := &monarch.Transaction{ID: "txn-warn", Amount: -45.00}
+	splits := []*monarch.TransactionSplit{{CategoryID: "a", Amount: -25}, {CategoryID: "b", Amount: -20}}
+
+	t.Run("ApplySingleTransaction with nil logger and failing tag write", func(t *testing.T) {
+		mc := &simpleTestMonarch{setTagsErr: errors.New("tag api down")}
+		cfg := SyncMetadataConfig{SyncTagID: "tag-sync"}
+		require.NoError(t, ApplySingleTransaction(ctx, mc, tx, nil, false, cfg, nil, "ORD-WARN-1"))
+		assert.True(t, mc.updateCalled)
+	})
+
+	t.Run("ApplySplitTransaction with nil logger and failing metadata/tag/GetSplits writes", func(t *testing.T) {
+		mc := &simpleTestMonarch{
+			setTagsErr:   errors.New("tag api down"),
+			getSplitsErr: errors.New("splits fetch down"),
+		}
+		cfg := SyncMetadataConfig{SyncTagID: "tag-sync"}
+		require.NoError(t, ApplySplitTransaction(ctx, mc, tx, splits, true, cfg, nil, "ORD-WARN-2"))
+		assert.True(t, mc.updateSplitsCaled)
+		assert.True(t, mc.updateCalled)
+	})
 }

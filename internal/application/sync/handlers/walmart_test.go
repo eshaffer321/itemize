@@ -1436,3 +1436,24 @@ func TestWalmartHandler_WithoutConsolidator_MergesNothing(t *testing.T) {
 		assert.False(t, monarchClient.updateSplitsCaled)
 	})
 }
+
+func TestNewWalmartHandler_NilLoggerNormalizesAndLogsSafely(t *testing.T) {
+	handler := NewWalmartHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, &walmartTestSplitter{}, &walmartTestMonarch{}, nil)
+	require.NotNil(t, handler.logger)
+
+	order := &walmartTestOrder{
+		id:       "WMT-NIL-LOGGER",
+		date:     time.Now(),
+		total:    31.25,
+		subtotal: 31.25,
+		items:    []providers.OrderItem{&walmartTestItem{name: "Paper Towels", price: 31.25, quantity: 1}},
+		charges:  []float64{31.25},
+	}
+	res, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	assert.False(t, res.Processed)
+	assert.True(t, res.Skipped)
+	assert.Equal(t, "no matching transaction found", res.SkipReason)
+	assert.Nil(t, res.Transaction)
+	assert.Equal(t, 31.25, res.ExpectedAmount)
+}

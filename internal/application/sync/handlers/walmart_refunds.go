@@ -33,7 +33,7 @@ func (h *WalmartHandler) getRefundItems(order WalmartOrder, refundCount int) []p
 	}
 	items, err := refundOrder.GetRefundItems()
 	if err != nil {
-		h.logWarn("Failed to get refunded Walmart items", "order_id", order.GetID(), "error", err)
+		h.logger.Warn("Failed to get refunded Walmart items", "order_id", order.GetID(), "error", err)
 		return nil
 	}
 	return items
@@ -48,18 +48,18 @@ func (h *WalmartHandler) getRefundCharges(order WalmartOrder) []float64 {
 	refunds, err := refundOrder.GetRefundCharges()
 	if err != nil {
 		if strings.Contains(err.Error(), "payment pending") {
-			h.logDebug("No refund charges available for pending order",
+			h.logger.Debug("No refund charges available for pending order",
 				"order_id", order.GetID())
 			return nil
 		}
-		h.logWarn("Failed to get refund charges",
+		h.logger.Warn("Failed to get refund charges",
 			"order_id", order.GetID(),
 			"error", err)
 		return nil
 	}
 
 	if len(refunds) > 0 {
-		h.logInfo("Got refund charges",
+		h.logger.Info("Got refund charges",
 			"order_id", order.GetID(),
 			"refund_count", len(refunds),
 			"refunds", refunds)
@@ -113,7 +113,7 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 			return refunds, splitCredit, fmt.Errorf("no matching refund transaction found for amount %.2f", amount)
 		}
 		usedTxnIDs[matchResult.Transaction.ID] = true
-		h.logInfo("Matched refund transaction", "order_id", order.GetID(), "transaction_id", matchResult.Transaction.ID, "refund_amount", amount, "date_diff_days", matchResult.DateDiff)
+		h.logger.Info("Matched refund transaction", "order_id", order.GetID(), "transaction_id", matchResult.Transaction.ID, "refund_amount", amount, "date_diff_days", matchResult.DateDiff)
 		if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchResult.Transaction); skip != nil {
 			if splitCredit == nil {
 				splitCredit = skip.Transaction

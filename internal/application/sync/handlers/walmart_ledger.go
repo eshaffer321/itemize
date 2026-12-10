@@ -18,13 +18,13 @@ func (h *WalmartHandler) saveLedgerIfAvailable(order WalmartOrder) {
 	// Try to get the raw ledger from the concrete type
 	walmartOrder, ok := order.(*walmartprovider.Order)
 	if !ok {
-		h.logDebug("Cannot save ledger - order is not a Walmart provider order")
+		h.logger.Debug("Cannot save ledger - order is not a Walmart provider order")
 		return
 	}
 
 	rawLedger := walmartOrder.GetRawLedger()
 	if rawLedger == nil {
-		h.logDebug("Cannot save ledger - no ledger data available")
+		h.logger.Debug("Cannot save ledger - no ledger data available")
 		return
 	}
 
@@ -33,11 +33,11 @@ func (h *WalmartHandler) saveLedgerIfAvailable(order WalmartOrder) {
 
 	// Save it
 	if err := h.ledgerStorage.SaveLedger(ledgerData, h.syncRunID); err != nil {
-		h.logWarn("Failed to save ledger data",
+		h.logger.Warn("Failed to save ledger data",
 			"order_id", order.GetID(),
 			"error", err)
 	} else {
-		h.logDebug("Saved ledger data",
+		h.logger.Debug("Saved ledger data",
 			"order_id", order.GetID(),
 			"charge_count", ledgerData.ChargeCount)
 	}
@@ -69,7 +69,7 @@ func (h *WalmartHandler) convertToLedgerData(orderID string, rawLedger interface
 	// This avoids importing the walmart client in handlers
 	rawJSON, err := json.Marshal(rawLedger)
 	if err != nil {
-		h.logWarn("Failed to marshal ledger JSON", "error", err)
+		h.logger.Warn("Failed to marshal ledger JSON", "error", err)
 		return ledgerData
 	}
 	ledgerData.RawJSON = string(rawJSON)
@@ -77,7 +77,7 @@ func (h *WalmartHandler) convertToLedgerData(orderID string, rawLedger interface
 	// Parse for payment method extraction
 	var parsed walmartLedger
 	if err := json.Unmarshal(rawJSON, &parsed); err != nil {
-		h.logWarn("Failed to parse ledger JSON", "error", err)
+		h.logger.Warn("Failed to parse ledger JSON", "error", err)
 		return ledgerData
 	}
 
