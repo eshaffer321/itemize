@@ -87,6 +87,13 @@ func LockPathForDatabase(dbPath string) (string, bool, error) {
 		return "", false, nil
 	}
 
+	isFileURI := len(trimmed) >= len("file:") && strings.EqualFold(trimmed[:len("file:")], "file:")
+	if isFileURI {
+		// SQLite ignores URI fragments (#...) on file: URIs, whereas '#' is a
+		// literal filename character on plain paths.
+		trimmed, _, _ = strings.Cut(trimmed, "#")
+	}
+
 	base, query, hasQuery := strings.Cut(trimmed, "?")
 	if hasQuery {
 		if vals, err := url.ParseQuery(query); err == nil && strings.EqualFold(vals.Get("mode"), "memory") {
@@ -94,7 +101,7 @@ func LockPathForDatabase(dbPath string) (string, bool, error) {
 		}
 	}
 
-	if len(base) >= len("file:") && strings.EqualFold(base[:len("file:")], "file:") {
+	if isFileURI {
 		raw := base[len("file:"):]
 		if raw == "" || strings.EqualFold(raw, ":memory:") {
 			return "", false, nil
@@ -124,7 +131,60 @@ func LockPathForDatabase(dbPath string) (string, bool, error) {
 	if err != nil {
 		return "", false, fmt.Errorf("resolve database path %q: %w", dbPath, err)
 	}
-	return absDB + ".lock", true, nil
+	resolvedDB := resolveTargetPath(absDB)
+	return resolvedDB + ".lock", true, nil
+}
+
+// resolveTargetPath canonicalizes symlinks in absPath so a symlinked DB file
+// (or a new DB file under a symlinked directory) maps to the same lock file as
+// the real database path.
+func resolveTargetPath(absPath string) string {
+	cur := absPath
+	for depth := 0; depth < 40; depth++ {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			return resolved
+		}
+		// Handle a dangling symlink at the leaf (e.g., alias.db -> real.db before
+		// real.db has been created).
+		info, lstatErr := os.Lstat(cur)
+		if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			target, readErr := os.Readlink(cur)
+			if readErr != nil {
+				break
+			}
+			if !filepath.IsAbs(target) {
+				baseDir := filepath.Dir(cur)
+				if resolvedDir, dirErr := filepath.EvalSymlinks(baseDir); dirErr == nil {
+					baseDir = resolvedDir
+				}
+				target = filepath.Join(baseDir, target)
+			}
+			cur = filepath.Clean(target)
+			continue
+		}
+		break
+	}
+
+	// File does not exist yet: resolve the deepest existing ancestor directory
+	// and re-attach the missing suffix components.
+	var suffix []string
+	dir := cur
+	for {
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return cur
+		}
+		suffix = append(suffix, filepath.Base(dir))
+		dir = parent
+		if resolvedDir, err := filepath.EvalSymlinks(dir); err == nil {
+			parts := make([]string, 0, 1+len(suffix))
+			parts = append(parts, resolvedDir)
+			for i := len(suffix) - 1; i >= 0; i-- {
+				parts = append(parts, suffix[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
 }
 
 // TryAcquire acquires a non-blocking exclusive cross-process lock for dbPath.

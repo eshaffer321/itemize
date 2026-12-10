@@ -102,29 +102,48 @@ func TestLockPathForDatabase(t *testing.T) {
 
 	t.Run("normalizes relative paths, query params, and file URIs to same lock path", func(t *testing.T) {
 		dir := t.TempDir()
+		resolvedDir, err := filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
 		plain := filepath.Join(dir, "monarch_sync.db")
-		want := plain + ".lock"
+		want := filepath.Join(resolvedDir, "monarch_sync.db.lock")
 
 		for _, input := range []string{
 			plain,
 			plain + "?_time_format=sqlite",
 			"file:" + plain + "?_time_format=sqlite",
-			"file://" + filepath.ToSlash(plain) + "?cache=shared",
+			"file:" + plain + "#one",
+			"file:" + plain + "#two",
+			"file://" + filepath.ToSlash(plain) + "?cache=shared#frag",
 		} {
 			got, ok, err := LockPathForDatabase(input)
 			require.NoError(t, err, "input=%q", input)
 			assert.True(t, ok, "input=%q", input)
 			assert.Equal(t, want, got, "input=%q", input)
 		}
+
+		// URI fragments on in-memory file: URIs must not disable memory detection.
+		gotMem, ok, err := LockPathForDatabase("file:testdb?mode=memory#frag")
+		require.NoError(t, err)
+		assert.False(t, ok)
+		assert.Empty(t, gotMem)
+
+		// Plain filesystem paths preserve literal '#' characters.
+		literalHash := filepath.Join(dir, "budget#1.db")
+		gotHash, ok, err := LockPathForDatabase(literalHash)
+		require.NoError(t, err)
+		assert.True(t, ok)
+		assert.Equal(t, filepath.Join(resolvedDir, "budget#1.db.lock"), gotHash)
 	})
 
 	t.Run("unescapes file URI paths and handles malformed URIs", func(t *testing.T) {
 		dir := t.TempDir()
+		resolvedDir, err := filepath.EvalSymlinks(dir)
+		require.NoError(t, err)
 		spaced := filepath.Join(dir, "my db.sqlite")
 		got, ok, err := LockPathForDatabase("file:" + strings.ReplaceAll(spaced, " ", "%20") + "?_time_format=sqlite")
 		require.NoError(t, err)
 		assert.True(t, ok)
-		assert.Equal(t, spaced+".lock", got)
+		assert.Equal(t, filepath.Join(resolvedDir, "my db.sqlite.lock"), got)
 
 		gotWin, ok, err := LockPathForDatabase("file:///C:/tmp/itemize.db")
 		require.NoError(t, err)
@@ -137,7 +156,55 @@ func TestLockPathForDatabase(t *testing.T) {
 		gotRaw, ok, err := LockPathForDatabase("file:" + filepath.Join(dir, "raw%zz.db"))
 		require.NoError(t, err)
 		assert.True(t, ok)
-		assert.Equal(t, filepath.Join(dir, "raw%zz.db.lock"), gotRaw)
+		assert.Equal(t, filepath.Join(resolvedDir, "raw%zz.db.lock"), gotRaw)
+	})
+
+	t.Run("resolves database file symlinks, dangling symlinks, and symlinked parent directories", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		root := t.TempDir()
+		realDir := filepath.Join(root, "real")
+		require.NoError(t, os.MkdirAll(realDir, 0o700))
+
+		// 1. Existing database file symlink.
+		realDB := filepath.Join(realDir, "monarch_sync.db")
+		require.NoError(t, os.WriteFile(realDB, nil, 0o600))
+		aliasDB := filepath.Join(root, "alias.db")
+		require.NoError(t, os.Symlink(realDB, aliasDB))
+
+		guard, err := TryAcquire(realDB, "walmart")
+		require.NoError(t, err)
+		_, err = TryAcquire(aliasDB, "costco")
+		require.ErrorIs(t, err, ErrLocked)
+		guard.Release()
+
+		// 2. Dangling symlinks (absolute and relative) before target DB file exists.
+		futureDB := filepath.Join(realDir, "future.db")
+		danglingAbs := filepath.Join(root, "dangling-abs.db")
+		require.NoError(t, os.Symlink(futureDB, danglingAbs))
+		danglingRel := filepath.Join(root, "dangling-rel.db")
+		require.NoError(t, os.Symlink(filepath.Join("real", "future.db"), danglingRel))
+
+		guardFuture, err := TryAcquire(futureDB, "sync")
+		require.NoError(t, err)
+		_, err = TryAcquire(danglingAbs, "undo")
+		require.ErrorIs(t, err, ErrLocked)
+		_, err = TryAcquire(danglingRel, "undo")
+		require.ErrorIs(t, err, ErrLocked)
+		guardFuture.Release()
+
+		// 3. New DB inside a symlinked parent directory.
+		linkDir := filepath.Join(root, "linkdir")
+		require.NoError(t, os.Symlink(realDir, linkDir))
+		viaReal := filepath.Join(realDir, "fresh.db")
+		viaLink := filepath.Join(linkDir, "fresh.db")
+
+		guardDir, err := TryAcquire(viaReal, "walmart")
+		require.NoError(t, err)
+		_, err = TryAcquire(viaLink, "sync")
+		require.ErrorIs(t, err, ErrLocked)
+		guardDir.Release()
 	})
 }
 

@@ -766,6 +766,7 @@ func TestSyncService_CrossInstanceLiveLockExclusion(t *testing.T) {
 		j, getErr := svcB.GetSyncJob(dryJob)
 		return getErr == nil && j.Status == StatusFailed
 	}, 2*time.Second, 10*time.Millisecond)
+	waitForProviderUnlock(t, svcB)
 
 	// Cancelling the active job releases the cross-process lock once its worker exits.
 	require.NoError(t, svcA.CancelSync(jobA))
