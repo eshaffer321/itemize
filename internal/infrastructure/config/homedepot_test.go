@@ -71,7 +71,7 @@ providers:
 }
 
 func TestLoadOrEnv_HomeDepotCookieFileEnvFillsUnsetConfig(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	isolateConfigHome(t)
 	t.Setenv("HOMEDEPOT_COOKIE_FILE", " /tmp/env.json ")
 	path := filepath.Join(t.TempDir(), "config.yaml")
 

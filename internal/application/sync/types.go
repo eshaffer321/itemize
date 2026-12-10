@@ -3,7 +3,6 @@ package sync
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -14,7 +13,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
-	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -101,7 +99,6 @@ type Orchestrator struct {
 	amazonHandler   *handlers.AmazonHandler
 	walmartHandler  *handlers.WalmartHandler
 	simpleHandler   *handlers.SimpleHandler
-	monarchAdapter  *monarchAdapter
 	tagClient       monarchTagClient
 	householdClient monarchHouseholdClient
 	syncMeta        handlers.SyncMetadataConfig
@@ -122,16 +119,16 @@ type Orchestrator struct {
 // NewOrchestrator creates a new sync orchestrator
 func NewOrchestrator(
 	provider providers.OrderProvider,
-	clients *clients.Clients,
+	serviceClients *clients.Clients,
 	store storage.Repository,
 	logger *slog.Logger,
 ) *Orchestrator {
 	// Create splitter with categorizer from clients (if available)
 	var spl *splitter.Splitter
-	if clients != nil && clients.Categorizer != nil {
-		spl = splitter.NewSplitter(clients.Categorizer)
-		if clients.IncludeOrderLinks != nil {
-			spl.SetIncludeOrderLinks(*clients.IncludeOrderLinks)
+	if serviceClients != nil && serviceClients.Categorizer != nil {
+		spl = splitter.NewSplitter(serviceClients.Categorizer)
+		if serviceClients.IncludeOrderLinks != nil {
+			spl.SetIncludeOrderLinks(*serviceClients.IncludeOrderLinks)
 		}
 	}
 
@@ -144,89 +141,65 @@ func NewOrchestrator(
 
 	// Create consolidator (if clients available)
 	var consolidator *Consolidator
-	if clients != nil && clients.Monarch != nil {
-		consolidator = NewConsolidator(clients.Monarch, logger, store, 0)
-	}
-
-	var mAdapter *monarchAdapter
-	if clients != nil && clients.Monarch != nil {
-		mAdapter = &monarchAdapter{
-			client:  clients.Monarch,
-			storage: store,
-			logger:  logger,
-		}
-	}
-
-	// Create Amazon handler (if all dependencies available)
-	var amazonHandler *handlers.AmazonHandler
-	if clients != nil && clients.Monarch != nil && spl != nil && consolidator != nil {
-		amazonHandler = handlers.NewAmazonHandler(
-			transactionMatcher,
-			&consolidatorAdapter{consolidator},
-			&splitterAdapter{spl},
-			mAdapter,
-			logger,
-		)
-	}
-
-	// Create Walmart handler (if all dependencies available)
-	var walmartHandler *handlers.WalmartHandler
-	if clients != nil && clients.Monarch != nil && spl != nil && consolidator != nil {
-		walmartHandler = handlers.NewWalmartHandler(
-			transactionMatcher,
-			&consolidatorAdapter{consolidator},
-			&splitterAdapter{spl},
-			mAdapter,
-			logger,
-		)
-	}
-
-	// Create Simple handler for providers without special handling (Costco, etc.)
-	var simpleHandler *handlers.SimpleHandler
-	if clients != nil && clients.Monarch != nil && spl != nil {
-		simpleHandler = handlers.NewSimpleHandler(
-			transactionMatcher,
-			&splitterAdapter{spl},
-			mAdapter,
-			logger,
-		)
+	if serviceClients != nil && serviceClients.Monarch != nil {
+		consolidator = NewConsolidator(serviceClients.Monarch, logger, store, 0)
 	}
 
 	var syncMeta handlers.SyncMetadataConfig
-	if clients != nil {
-		syncMeta.ReviewLowConfidence = clients.ReviewLowConfidence
-		if clients.ReviewThreshold > 0 {
-			syncMeta.ReviewThreshold = clients.ReviewThreshold
-		} else if clients.Categorizer != nil {
-			syncMeta.ReviewThreshold = clients.Categorizer.ReviewThreshold()
+	if serviceClients != nil {
+		syncMeta.ReviewLowConfidence = serviceClients.ReviewLowConfidence
+		if serviceClients.ReviewThreshold > 0 {
+			syncMeta.ReviewThreshold = serviceClients.ReviewThreshold
+		} else if serviceClients.Categorizer != nil {
+			syncMeta.ReviewThreshold = serviceClients.Categorizer.ReviewThreshold()
 		}
 	}
 
-	var tagClient monarchTagClient
-	var householdClient monarchHouseholdClient
-	var recClient transactionReconciliationClient
-	if mAdapter != nil {
-		tagClient = mAdapter
-		householdClient = mAdapter
-		recClient = mAdapter
+	orch := &Orchestrator{
+		provider:     provider,
+		clients:      serviceClients,
+		splitter:     spl,
+		matcher:      transactionMatcher,
+		consolidator: consolidator,
+		syncMeta:     syncMeta,
+		storage:      store,
+		logger:       logger,
 	}
 
-	orch := &Orchestrator{
-		provider:             provider,
-		clients:              clients,
-		splitter:             spl,
-		matcher:              transactionMatcher,
-		consolidator:         consolidator,
-		amazonHandler:        amazonHandler,
-		walmartHandler:       walmartHandler,
-		simpleHandler:        simpleHandler,
-		monarchAdapter:       mAdapter,
-		tagClient:            tagClient,
-		householdClient:      householdClient,
-		syncMeta:             syncMeta,
-		reconciliationClient: recClient,
-		storage:              store,
-		logger:               logger,
+	if serviceClients != nil && serviceClients.Monarch != nil {
+		mAdapter := clients.NewMonarchAdapter(serviceClients.Monarch, clients.MonarchAdapterOptions{
+			Logger:      logger,
+			RetryPolicy: syncMonarchRetryPolicy(),
+			OnCall:      orch.logMonarchAPICall,
+		})
+		orch.tagClient = mAdapter
+		orch.householdClient = mAdapter
+		orch.reconciliationClient = mAdapter
+
+		if spl != nil && consolidator != nil {
+			orch.amazonHandler = handlers.NewAmazonHandler(
+				transactionMatcher,
+				&consolidatorAdapter{consolidator},
+				&splitterAdapter{spl},
+				mAdapter,
+				logger,
+			)
+			orch.walmartHandler = handlers.NewWalmartHandler(
+				transactionMatcher,
+				&consolidatorAdapter{consolidator},
+				&splitterAdapter{spl},
+				mAdapter,
+				logger,
+			)
+		}
+		if spl != nil {
+			orch.simpleHandler = handlers.NewSimpleHandler(
+				transactionMatcher,
+				&splitterAdapter{spl},
+				mAdapter,
+				logger,
+			)
+		}
 	}
 	if store != nil {
 		orch.syncMeta.RecordSnapshot = orch.recordTransactionSnapshot
@@ -352,182 +325,56 @@ func (a *splitterAdapter) IncludeOrderLinks() bool {
 	return a.splitter.IncludeOrderLinks()
 }
 
-// monarchAdapter wraps monarch.Client to implement handlers.MonarchClient
-type monarchAdapter struct {
-	client  *monarch.Client
-	storage storage.Repository
-	logger  *slog.Logger
-	runID   int64
+func syncMonarchRetryPolicy() clients.MonarchRetryPolicy {
+	return clients.MonarchRetryPolicy{
+		UpdateTransaction:  2,
+		SetTransactionTags: 2,
+		ListTags:           2,
+		CreateTag:          2,
+		GetHousehold:       2,
+	}
 }
 
-func (a *monarchAdapter) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
-	update := func() error {
-		a.logAPICallIntent(ctx, id, "Transactions.Update", params)
-		start := time.Now()
-		updated, err := a.client.Transactions.Update(ctx, id, params)
-		a.logAPICallCompletion(ctx, id, "Transactions.Update", updated, err, time.Since(start))
-		return err
+func (o *Orchestrator) logMonarchAPICall(ctx context.Context, event clients.MonarchCallEvent) {
+	if o == nil || o.storage == nil {
+		return
 	}
-
-	err := update()
-	if err == nil || !isRetryableMonarchError(ctx, err) {
-		return err
-	}
-	if a.logger != nil {
-		a.logger.Warn("Transient transaction update failed; retrying",
-			"transaction_id", id,
-			"attempt", 1,
-			"error", err)
-	}
-	return update()
-}
-
-func (a *monarchAdapter) GetTransaction(ctx context.Context, id string) (*monarch.TransactionDetails, error) {
-	start := time.Now()
-	transaction, err := a.client.Transactions.Get(ctx, id)
-	a.logAPICallCompletion(ctx, id, "Transactions.Get", transaction, err, time.Since(start))
-	return transaction, err
-}
-
-func (a *monarchAdapter) GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error) {
-	start := time.Now()
-	splits, err := a.client.Transactions.GetSplits(ctx, id)
-	a.logAPICallCompletion(ctx, id, "Transactions.GetSplits", splits, err, time.Since(start))
-	return splits, err
-}
-
-func (a *monarchAdapter) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
-	a.logAPICallIntent(ctx, id, "Transactions.UpdateSplits", splits)
-	start := time.Now()
-	err := a.client.Transactions.UpdateSplits(ctx, id, splits)
-	response := map[string]any{"ok": err == nil, "split_count": len(splits)}
-	a.logAPICallCompletion(ctx, id, "Transactions.UpdateSplits", response, err, time.Since(start))
-	return err
-}
-
-func (a *monarchAdapter) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
-	if a.client == nil || a.client.Tags == nil {
-		return nil
-	}
-	setTags := func() error {
-		req := map[string]any{"tagIds": tagIDs}
-		a.logAPICallIntent(ctx, id, "Tags.SetTransactionTags", req)
-		start := time.Now()
-		err := a.client.Tags.SetTransactionTags(ctx, id, tagIDs...)
-		resp := map[string]any{"ok": err == nil, "tag_count": len(tagIDs)}
-		a.logAPICallCompletion(ctx, id, "Tags.SetTransactionTags", resp, err, time.Since(start))
-		return err
-	}
-
-	err := setTags()
-	if err == nil || !isRetryableMonarchError(ctx, err) {
-		return err
-	}
-	if a.logger != nil {
-		a.logger.Warn("Transient transaction tag update failed; retrying",
-			"transaction_id", id,
-			"attempt", 1,
-			"error", err)
-	}
-	return setTags()
-}
-
-func (a *monarchAdapter) ListTags(ctx context.Context) ([]*monarch.Tag, error) {
-	if a.client == nil || a.client.Tags == nil {
-		return nil, fmt.Errorf("monarch tags service is not configured")
-	}
-	list := func() ([]*monarch.Tag, error) {
-		return a.client.Tags.List(ctx)
-	}
-	tags, err := list()
-	if err == nil || !isRetryableMonarchError(ctx, err) {
-		return tags, err
-	}
-	if a.logger != nil {
-		a.logger.Warn("Transient tag list fetch failed; retrying", "attempt", 1, "error", err)
-	}
-	return list()
-}
-
-func (a *monarchAdapter) CreateTag(ctx context.Context, name, color string) (*monarch.Tag, error) {
-	if a.client == nil || a.client.Tags == nil {
-		return nil, fmt.Errorf("monarch tags service is not configured")
-	}
-	if color == "" {
-		color = config.DefaultSyncTagColor
-	}
-	create := func() (*monarch.Tag, error) {
-		req := map[string]any{"name": name, "color": color}
-		a.logAPICallIntent(ctx, "", "Tags.Create", req)
-		start := time.Now()
-		tag, err := a.client.Tags.Create(ctx, name, color)
-		a.logAPICallCompletion(ctx, "", "Tags.Create", tag, err, time.Since(start))
-		return tag, err
-	}
-	tag, err := create()
-	if err == nil || !isRetryableMonarchError(ctx, err) {
-		return tag, err
-	}
-	if a.logger != nil {
-		a.logger.Warn("Transient tag creation failed; retrying", "tag_name", name, "attempt", 1, "error", err)
-	}
-	return create()
-}
-
-func (a *monarchAdapter) GetHousehold(ctx context.Context) (*monarch.Household, error) {
-	if a.client == nil || a.client.Household == nil {
-		return nil, fmt.Errorf("monarch household service is not configured")
-	}
-	get := func() (*monarch.Household, error) {
-		return a.client.Household.Get(ctx)
-	}
-	hh, err := get()
-	if err == nil || !isRetryableMonarchError(ctx, err) {
-		return hh, err
-	}
-	if a.logger != nil {
-		a.logger.Warn("Transient household fetch failed; retrying", "attempt", 1, "error", err)
-	}
-	return get()
-}
-
-func (a *monarchAdapter) logAPICallIntent(ctx context.Context, transactionID, method string, request any) {
-	a.logAPICallPhase(ctx, transactionID, method, "intent", request, nil, nil, 0)
-}
-
-func (a *monarchAdapter) logAPICallCompletion(ctx context.Context, transactionID, method string, response any, callErr error, duration time.Duration) {
-	a.logAPICallPhase(ctx, transactionID, method, "completed", nil, response, callErr, duration)
-}
-
-func (a *monarchAdapter) logAPICallPhase(ctx context.Context, transactionID, method, phase string, request, response any, callErr error, duration time.Duration) {
-	if a == nil || a.storage == nil {
+	// Tags.List and Household.Get are recorded in provider_fetch_logs rather than api_calls.
+	switch event.Method {
+	case "Transactions.Update",
+		"Transactions.Get",
+		"Transactions.GetSplits",
+		"Transactions.UpdateSplits",
+		"Tags.SetTransactionTags",
+		"Tags.Create":
+	default:
 		return
 	}
 
-	requestJSON, _ := json.Marshal(request)
-	responseJSON, _ := json.Marshal(response)
+	requestJSON, _ := json.Marshal(event.Request)
+	responseJSON, _ := json.Marshal(event.Response)
 	errText := ""
-	if callErr != nil {
-		errText = callErr.Error()
+	if event.Err != nil {
+		errText = event.Err.Error()
 	}
 
 	call := &storage.APICall{
-		RunID:         a.runID,
+		RunID:         o.runID,
 		OrderID:       auditOrderID(ctx),
-		TransactionID: transactionID,
-		Phase:         phase,
-		Method:        method,
+		TransactionID: event.TransactionID,
+		Phase:         event.Phase,
+		Method:        event.Method,
 		RequestJSON:   string(requestJSON),
 		ResponseJSON:  string(responseJSON),
 		Error:         errText,
-		DurationMs:    duration.Milliseconds(),
+		DurationMs:    event.Duration.Milliseconds(),
 		DryRun:        auditDryRun(ctx),
 	}
-	if err := a.storage.LogAPICall(call); err != nil && a.logger != nil {
-		a.logger.Warn("Failed to log Monarch API call",
+	if err := o.storage.LogAPICall(call); err != nil && o.logger != nil {
+		o.logger.Warn("Failed to log Monarch API call",
 			"order_id", call.OrderID,
-			"transaction_id", transactionID,
-			"method", method,
+			"transaction_id", event.TransactionID,
+			"method", event.Method,
 			"error", err)
 	}
 }

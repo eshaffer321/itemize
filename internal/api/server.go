@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/handlers"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
 	"github.com/eshaffer321/itemize/internal/application/service"
@@ -60,12 +61,7 @@ func (c Config) ListenAddr() string {
 
 // IsLoopbackHost reports whether host resolves syntactically to a loopback target.
 func IsLoopbackHost(host string) bool {
-	h := normalizeHost(host)
-	if strings.EqualFold(h, "localhost") {
-		return true
-	}
-	addr, err := netip.ParseAddr(h)
-	return err == nil && addr.Unmap().IsLoopback()
+	return httpsec.IsLoopbackHost(normalizeHost(host))
 }
 
 // Server is the HTTP API server.
@@ -108,16 +104,57 @@ func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncSer
 
 // setupMiddleware configures global middleware.
 func (s *Server) setupMiddleware() {
-	// CORS
+	s.router.Use(middleware.Logging(s.logger))
+
 	corsConfig := middleware.CORSConfig{
 		AllowedOrigins: s.config.AllowedOrigins,
 		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
+		SameOrigin:     s.sameOrigin,
 	}
 	s.router.Use(middleware.CORS(corsConfig))
+}
 
-	// Request logging
-	s.router.Use(middleware.Logging(s.logger))
+// sameOrigin returns the canonical HTTP origin for the server's bound loopback
+// address, or empty when binding non-loopback or before an ephemeral port binds.
+// Unbound loopback aliases (such as [::1] or localhost when bound to 127.0.0.1)
+// are never derived because a separate local process can bind them.
+func (s *Server) sameOrigin() string {
+	if !IsLoopbackHost(s.config.Host) {
+		return ""
+	}
+	if s.config.Port > 0 {
+		return canonicalLoopbackOrigin(s.config.Host, s.config.Port)
+	}
+	addr := s.BoundAddr()
+	if addr == "" {
+		return ""
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return ""
+	}
+	return canonicalLoopbackOrigin(host, port)
+}
+
+func canonicalLoopbackOrigin(host string, port int) string {
+	h := normalizeHost(host)
+	if strings.EqualFold(h, "localhost") {
+		h = "localhost"
+	} else if addr, err := netip.ParseAddr(h); err == nil {
+		h = addr.Unmap().String()
+	}
+	if port == 80 {
+		if strings.Contains(h, ":") {
+			return "http://[" + h + "]"
+		}
+		return "http://" + h
+	}
+	return "http://" + net.JoinHostPort(h, strconv.Itoa(port))
 }
 
 // setupRoutes configures all API routes.

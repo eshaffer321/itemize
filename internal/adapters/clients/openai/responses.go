@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
@@ -319,9 +319,7 @@ func FetchSIWCModels(ctx context.Context, httpClient *http.Client, baseURL, acce
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if httpClient == nil {
-		httpClient = newHTTPClient(accessToken, 30*time.Second)
-	}
+	httpClient = httpsec.WrapSafeClient(httpClient, 30*time.Second, "OpenAI", strings.TrimSpace(accessToken) != "")
 	endpoint, err := siwcEndpointURL(baseURL, "/models", accessToken != "")
 	if err != nil {
 		return nil, err
@@ -329,7 +327,7 @@ func FetchSIWCModels(ctx context.Context, httpClient *http.Client, baseURL, acce
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create models request: %w", sanitizeTransportError(err))
+		return nil, fmt.Errorf("failed to create models request: %w", httpsec.SanitizeTransportError(err))
 	}
 	if strings.TrimSpace(accessToken) != "" {
 		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(accessToken))
@@ -337,7 +335,7 @@ func FetchSIWCModels(ctx context.Context, httpClient *http.Client, baseURL, acce
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch models: %w", sanitizeTransportError(err))
+		return nil, fmt.Errorf("failed to fetch models: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -424,17 +422,10 @@ func siwcEndpointURL(baseURL, suffix string, hasSecret bool) (string, error) {
 	if trimmed == "" {
 		trimmed = DefaultBaseURL
 	}
-	u, err := url.Parse(strings.TrimRight(trimmed, "/"))
-	if err != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
-		return "", errors.New("invalid OpenAI endpoint URL: must be an http:// or https:// URL with a host")
-	}
-	if strings.EqualFold(u.Scheme, "http") && !IsLoopbackHost(u.Hostname()) {
-		if hasSecret {
-			return "", errors.New("refusing to send ChatGPT credentials over unencrypted http:// endpoint")
-		}
-		return "", errors.New("refusing to connect over unencrypted http:// endpoint")
-	}
-	u.Path = strings.TrimRight(u.Path, "/") + suffix
-	u.Fragment = ""
-	return u.String(), nil
+	return httpsec.SecureEndpointURL(trimmed, suffix, httpsec.EndpointOptions{
+		Label:              "OpenAI endpoint URL",
+		SecretLabel:        "ChatGPT credentials",
+		HasSecret:          hasSecret,
+		DisallowRemoteHTTP: true,
+	})
 }

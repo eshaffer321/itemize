@@ -1,53 +1,111 @@
 package middleware_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"os"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
 )
 
 func TestLogging(t *testing.T) {
-	t.Run("logs request and passes through", func(t *testing.T) {
-		logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
+	type logEntry struct {
+		Level      string `json:"level"`
+		Msg        string `json:"msg"`
+		Method     string `json:"method"`
+		Path       string `json:"path"`
+		Status     int    `json:"status"`
+		DurationMs *int64 `json:"duration_ms"`
+		RemoteAddr string `json:"remote_addr"`
+	}
 
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte("OK"))
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		handler    http.HandlerFunc
+		wantStatus int
+		wantBody   string
+	}{
+		{
+			name:   "explicit 200 logs request and passes body through",
+			method: http.MethodGet,
+			path:   "/test",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("OK"))
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   "OK",
+		},
+		{
+			name:   "captures non-200 status codes",
+			method: http.MethodPost,
+			path:   "/notfound",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusNotFound)
+			},
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:   "implicit 200 when handler writes body without WriteHeader",
+			method: http.MethodGet,
+			path:   "/implicit",
+			handler: func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte("hello"))
+			},
+			wantStatus: http.StatusOK,
+			wantBody:   "hello",
+		},
+		{
+			name:       "implicit 200 when handler returns without writing",
+			method:     http.MethodGet,
+			path:       "/empty",
+			handler:    func(w http.ResponseWriter, r *http.Request) {},
+			wantStatus: http.StatusOK,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, nil))
+			wrapped := middleware.Logging(logger)(tc.handler)
+
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+
+			wrapped.ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantStatus, rec.Code)
+			assert.Equal(t, tc.wantBody, rec.Body.String())
+
+			raw := strings.TrimSpace(buf.String())
+			require.NotEmpty(t, raw)
+			lines := strings.Split(raw, "\n")
+			require.Len(t, lines, 1)
+
+			var entry logEntry
+			require.NoError(t, json.Unmarshal([]byte(lines[0]), &entry))
+			assert.Equal(t, "INFO", entry.Level)
+			assert.Equal(t, "http request", entry.Msg)
+			assert.Equal(t, tc.method, entry.Method)
+			assert.Equal(t, tc.path, entry.Path)
+			assert.Equal(t, tc.wantStatus, entry.Status)
+			require.NotNil(t, entry.DurationMs)
+			assert.GreaterOrEqual(t, *entry.DurationMs, int64(0))
+			assert.NotEmpty(t, entry.RemoteAddr)
+			assert.Equal(t, req.RemoteAddr, entry.RemoteAddr)
 		})
-
-		wrapped := middleware.Logging(logger)(handler)
-
-		req := httptest.NewRequest(http.MethodGet, "/test", nil)
-		rec := httptest.NewRecorder()
-
-		wrapped.ServeHTTP(rec, req)
-
-		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.Equal(t, "OK", rec.Body.String())
-	})
-
-	t.Run("captures non-200 status codes", func(t *testing.T) {
-		logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
-
-		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusNotFound)
-		})
-
-		wrapped := middleware.Logging(logger)(handler)
-
-		req := httptest.NewRequest(http.MethodGet, "/notfound", nil)
-		rec := httptest.NewRecorder()
-
-		wrapped.ServeHTTP(rec, req)
-
-		assert.Equal(t, http.StatusNotFound, rec.Code)
-	})
+	}
 }
 
 func TestCORS(t *testing.T) {
@@ -103,4 +161,229 @@ func TestDefaultCORSConfig(t *testing.T) {
 	assert.Contains(t, cfg.AllowedOrigins, "http://localhost:3000")
 	assert.Contains(t, cfg.AllowedMethods, "GET")
 	assert.Contains(t, cfg.AllowedHeaders, "Content-Type")
+}
+
+func TestCORS_StateChangingCrossOriginProtection(t *testing.T) {
+	cfg := middleware.CORSConfig{
+		AllowedOrigins: []string{"http://localhost:3000"},
+		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders: []string{"Content-Type"},
+	}
+
+	t.Run("rejects unsafe methods from disallowed or cross-site sources before handler runs", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			method       string
+			origins      []string
+			secFetchSite []string
+		}{
+			{
+				name:    "POST with disallowed Origin",
+				method:  http.MethodPost,
+				origins: []string{"https://evil.example"},
+			},
+			{
+				name:    "PUT with disallowed Origin",
+				method:  http.MethodPut,
+				origins: []string{"https://evil.example"},
+			},
+			{
+				name:    "PATCH with disallowed Origin",
+				method:  http.MethodPatch,
+				origins: []string{"https://evil.example"},
+			},
+			{
+				name:    "DELETE with disallowed Origin",
+				method:  http.MethodDelete,
+				origins: []string{"https://evil.example"},
+			},
+			{
+				name:    "POST with null Origin",
+				method:  http.MethodPost,
+				origins: []string{"null"},
+			},
+			{
+				name:    "POST with empty Origin header",
+				method:  http.MethodPost,
+				origins: []string{""},
+			},
+			{
+				name:    "POST with multiple Origin headers including allowed one",
+				method:  http.MethodPost,
+				origins: []string{"http://localhost:3000", "https://evil.example"},
+			},
+			{
+				name:         "POST with disallowed Origin even when Sec-Fetch-Site claims same-origin",
+				method:       http.MethodPost,
+				origins:      []string{"https://evil.example"},
+				secFetchSite: []string{"same-origin"},
+			},
+			{
+				name:         "POST without Origin and Sec-Fetch-Site cross-site",
+				method:       http.MethodPost,
+				secFetchSite: []string{"cross-site"},
+			},
+			{
+				name:         "DELETE without Origin and Sec-Fetch-Site cross-site",
+				method:       http.MethodDelete,
+				secFetchSite: []string{"cross-site"},
+			},
+			{
+				name:         "POST without Origin and Sec-Fetch-Site same-site",
+				method:       http.MethodPost,
+				secFetchSite: []string{"same-site"},
+			},
+			{
+				name:         "POST without Origin and multiple Sec-Fetch-Site headers",
+				method:       http.MethodPost,
+				secFetchSite: []string{"same-origin", "cross-site"},
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				called := false
+				wrapped := middleware.CORS(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					called = true
+					w.WriteHeader(http.StatusOK)
+				}))
+
+				req := httptest.NewRequest(tc.method, "/api/sync", nil)
+				for _, o := range tc.origins {
+					req.Header.Add("Origin", o)
+				}
+				for _, sfs := range tc.secFetchSite {
+					req.Header.Add("Sec-Fetch-Site", sfs)
+				}
+				rec := httptest.NewRecorder()
+
+				wrapped.ServeHTTP(rec, req)
+
+				assert.False(t, called, "next handler must not execute on rejected cross-origin request")
+				assert.Equal(t, http.StatusForbidden, rec.Code)
+				assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+
+				var apiErr dto.APIError
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+				assert.Equal(t, dto.ErrCodeForbidden, apiErr.Code)
+				assert.NotEmpty(t, apiErr.Message)
+			})
+		}
+	})
+
+	t.Run("allows unsafe methods from non-browser clients and allowlisted origins", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			method       string
+			origin       string
+			secFetchSite string
+			wantACAO     string
+		}{
+			{
+				name:   "POST without Origin or Sec-Fetch-Site (non-browser client)",
+				method: http.MethodPost,
+			},
+			{
+				name:   "DELETE without Origin or Sec-Fetch-Site (non-browser client)",
+				method: http.MethodDelete,
+			},
+			{
+				name:         "POST without Origin and Sec-Fetch-Site same-origin",
+				method:       http.MethodPost,
+				secFetchSite: "same-origin",
+			},
+			{
+				name:         "POST without Origin and Sec-Fetch-Site none",
+				method:       http.MethodPost,
+				secFetchSite: "none",
+			},
+			{
+				name:     "POST from allowlisted Origin",
+				method:   http.MethodPost,
+				origin:   "http://localhost:3000",
+				wantACAO: "http://localhost:3000",
+			},
+			{
+				name:         "POST from allowlisted dev Origin with Sec-Fetch-Site cross-site (localhost -> 127.0.0.1)",
+				method:       http.MethodPost,
+				origin:       "http://localhost:3000",
+				secFetchSite: "cross-site",
+				wantACAO:     "http://localhost:3000",
+			},
+			{
+				name:     "DELETE from allowlisted Origin",
+				method:   http.MethodDelete,
+				origin:   "http://localhost:3000",
+				wantACAO: "http://localhost:3000",
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				called := false
+				wrapped := middleware.CORS(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					called = true
+					w.WriteHeader(http.StatusAccepted)
+				}))
+
+				req := httptest.NewRequest(tc.method, "/api/sync", nil)
+				if tc.origin != "" {
+					req.Header.Set("Origin", tc.origin)
+				}
+				if tc.secFetchSite != "" {
+					req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+				}
+				rec := httptest.NewRecorder()
+
+				wrapped.ServeHTTP(rec, req)
+
+				assert.True(t, called)
+				assert.Equal(t, http.StatusAccepted, rec.Code)
+				assert.Equal(t, tc.wantACAO, rec.Header().Get("Access-Control-Allow-Origin"))
+			})
+		}
+	})
+
+	t.Run("safe methods with disallowed origin still omit ACAO without returning 403", func(t *testing.T) {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			called := false
+			wrapped := middleware.CORS(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				called = true
+				w.WriteHeader(http.StatusOK)
+			}))
+
+			req := httptest.NewRequest(method, "/api/orders", nil)
+			req.Header.Set("Origin", "https://evil.example")
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			rec := httptest.NewRecorder()
+
+			wrapped.ServeHTTP(rec, req)
+
+			assert.True(t, called)
+			assert.Equal(t, http.StatusOK, rec.Code)
+			assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+		}
+	})
+
+	t.Run("admits SameOrigin on unsafe methods without emitting cross-origin CORS headers", func(t *testing.T) {
+		sameOriginCfg := cfg
+		sameOriginCfg.SameOrigin = func() string { return "http://127.0.0.1:8085" }
+
+		called := false
+		wrapped := middleware.CORS(sameOriginCfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusAccepted)
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", nil)
+		req.Header.Set("Origin", "http://127.0.0.1:8085")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+
+		wrapped.ServeHTTP(rec, req)
+
+		assert.True(t, called)
+		assert.Equal(t, http.StatusAccepted, rec.Code)
+		assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+	})
 }

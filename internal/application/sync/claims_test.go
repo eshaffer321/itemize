@@ -96,7 +96,7 @@ func (f *claimFixture) sync(opts Options, orders ...providers.Order) *Result {
 func (f *claimFixture) undo(orderID string) *undo.Plan {
 	f.t.Helper()
 	f.txSvc.calls = nil
-	svc := &undo.Service{Monarch: undo.MonarchAdapter{Client: f.client}, Store: f.store}
+	svc := &undo.Service{Monarch: clients.NewMonarchAdapter(f.client, clients.MonarchAdapterOptions{}), Store: f.store}
 	plan, err := svc.Plan(context.Background(), undo.Options{OrderID: orderID})
 	require.NoError(f.t, err)
 	_, err = svc.Apply(context.Background(), plan)

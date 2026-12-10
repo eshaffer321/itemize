@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
@@ -36,6 +38,7 @@ func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
 	t.Run("rejects account on costco or invalid account name with 400 Bad Request", func(t *testing.T) {
 		body := bytes.NewBufferString(`{"provider":"costco","account":"wife","dry_run":true}`)
 		req := httptest.NewRequest(http.MethodPost, "/api/sync", body)
+		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 
 		h.StartSync(rec, req)
@@ -43,6 +46,7 @@ func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
 
 		badAcct := bytes.NewBufferString(`{"provider":"amazon","account":"../bad","dry_run":true}`)
 		req2 := httptest.NewRequest(http.MethodPost, "/api/sync", badAcct)
+		req2.Header.Set("Content-Type", "application/json")
 		rec2 := httptest.NewRecorder()
 		h.StartSync(rec2, req2)
 		assert.Equal(t, http.StatusBadRequest, rec2.Code)
@@ -51,6 +55,7 @@ func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
 	t.Run("accepts account on amazon and returns it in start and status responses", func(t *testing.T) {
 		body := bytes.NewBufferString(`{"provider":"amazon","account":"wife","dry_run":true,"lookback_days":7}`)
 		req := httptest.NewRequest(http.MethodPost, "/api/sync", body)
+		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 
 		h.StartSync(rec, req)
@@ -82,4 +87,253 @@ func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
 		assert.Equal(t, "amazon", jobResp.Provider)
 		assert.Equal(t, "wife", jobResp.Account)
 	})
+}
+
+func withJobIDParam(req *http.Request, jobID string) *http.Request {
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("jobId", jobID)
+	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+}
+
+func TestSyncHandler_ContentTypeEnforcement(t *testing.T) {
+	factoryCalled := make(chan struct{}, 1)
+	svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			select {
+			case factoryCalled <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("intentional test stop")
+		},
+	})
+	h := NewSyncHandler(svc)
+
+	t.Run("rejects non-JSON Content-Type with 415 and never starts sync", func(t *testing.T) {
+		for _, ct := range []string{
+			"",
+			"text/plain",
+			"text/plain; charset=utf-8",
+			"application/x-www-form-urlencoded",
+			"multipart/form-data; boundary=abc",
+			";;;",
+		} {
+			t.Run("content_type="+ct, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+				if ct != "" {
+					req.Header.Set("Content-Type", ct)
+				}
+				rec := httptest.NewRecorder()
+
+				h.StartSync(rec, req)
+
+				assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+				var apiErr dto.APIError
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+				assert.Equal(t, dto.ErrCodeUnsupportedMediaType, apiErr.Code)
+				assert.Empty(t, svc.ListAllSyncJobs(), "rejected request must not start a sync job")
+			})
+		}
+
+		select {
+		case <-factoryCalled:
+			t.Fatal("provider factory must not be called for non-JSON requests")
+		default:
+		}
+	})
+
+	t.Run("accepts application/json with charset parameter", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		rec := httptest.NewRecorder()
+
+		h.StartSync(rec, req)
+
+		require.Equal(t, http.StatusAccepted, rec.Code)
+		var resp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, "walmart", resp.Provider)
+
+		<-factoryCalled
+		require.Eventually(t, func() bool {
+			j, err := svc.GetSyncJob(resp.JobID)
+			return err == nil && j.Status == service.StatusFailed
+		}, time.Second, 10*time.Millisecond)
+	})
+}
+
+func TestSyncHandler_ErrorStatusCodes(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("intentional test stop")
+		},
+	})
+	h := NewSyncHandler(svc)
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	})
+
+	t.Run("StartSync returns 400 Bad Request for malformed JSON, empty provider, and unknown provider", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			body        string
+			wantMessage string
+		}{
+			{name: "malformed JSON", body: `{not-json`, wantMessage: "invalid request body"},
+			{name: "empty provider", body: `{"provider":"   "}`, wantMessage: "provider is required"},
+			{name: "unknown provider", body: `{"provider":"unknown","dry_run":true}`, wantMessage: "invalid provider"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+
+				h.StartSync(rec, req)
+
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				var apiErr dto.APIError
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+				assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+				assert.Contains(t, apiErr.Message, tc.wantMessage)
+			})
+		}
+	})
+
+	t.Run("GetSyncStatus and CancelSync return 400 for empty job ID and 404 for missing job ID", func(t *testing.T) {
+		emptyGetReq := httptest.NewRequest(http.MethodGet, "/api/sync/", nil)
+		emptyGetRec := httptest.NewRecorder()
+		h.GetSyncStatus(emptyGetRec, emptyGetReq)
+		assert.Equal(t, http.StatusBadRequest, emptyGetRec.Code)
+
+		missingGetReq := withJobIDParam(httptest.NewRequest(http.MethodGet, "/api/sync/does-not-exist", nil), "does-not-exist")
+		missingGetRec := httptest.NewRecorder()
+		h.GetSyncStatus(missingGetRec, missingGetReq)
+		assert.Equal(t, http.StatusNotFound, missingGetRec.Code)
+		var getErr dto.APIError
+		require.NoError(t, json.NewDecoder(missingGetRec.Body).Decode(&getErr))
+		assert.Equal(t, dto.ErrCodeNotFound, getErr.Code)
+
+		emptyDelReq := httptest.NewRequest(http.MethodDelete, "/api/sync/", nil)
+		emptyDelRec := httptest.NewRecorder()
+		h.CancelSync(emptyDelRec, emptyDelReq)
+		assert.Equal(t, http.StatusBadRequest, emptyDelRec.Code)
+
+		req := withJobIDParam(httptest.NewRequest(http.MethodDelete, "/api/sync/does-not-exist", nil), "does-not-exist")
+		rec := httptest.NewRecorder()
+
+		h.CancelSync(rec, req)
+
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeNotFound, apiErr.Code)
+	})
+
+	t.Run("StartSync returns 409 on active lock conflict and CancelSync returns 200 then 409 on terminal state", func(t *testing.T) {
+		// Start first job and wait until worker holds provider lock.
+		req1 := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		req1.Header.Set("Content-Type", "application/json")
+		rec1 := httptest.NewRecorder()
+		h.StartSync(rec1, req1)
+		require.Equal(t, http.StatusAccepted, rec1.Code)
+
+		var startResp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(rec1.Body).Decode(&startResp))
+		<-started
+
+		// Second concurrent start for same provider must return 409 sync_conflict.
+		req2 := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		h.StartSync(rec2, req2)
+		assert.Equal(t, http.StatusConflict, rec2.Code)
+		var conflictErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec2.Body).Decode(&conflictErr))
+		assert.Equal(t, "sync_conflict", conflictErr.Code)
+
+		// Cancel running job returns 200 OK.
+		cancelReq := withJobIDParam(httptest.NewRequest(http.MethodDelete, "/api/sync/"+startResp.JobID, nil), startResp.JobID)
+		cancelRec := httptest.NewRecorder()
+		h.CancelSync(cancelRec, cancelReq)
+		assert.Equal(t, http.StatusOK, cancelRec.Code)
+
+		// Cancelling an already-cancelled job returns 409 cancel_failed.
+		cancelReq2 := withJobIDParam(httptest.NewRequest(http.MethodDelete, "/api/sync/"+startResp.JobID, nil), startResp.JobID)
+		cancelRec2 := httptest.NewRecorder()
+		h.CancelSync(cancelRec2, cancelReq2)
+		assert.Equal(t, http.StatusConflict, cancelRec2.Code)
+		var cancelErr dto.APIError
+		require.NoError(t, json.NewDecoder(cancelRec2.Body).Decode(&cancelErr))
+		assert.Equal(t, "cancel_failed", cancelErr.Code)
+
+		// Wait until worker releases the provider lock before test returns.
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, time.Second, 10*time.Millisecond)
+	})
+}
+
+func TestSyncHandler_CrossProcessLockConflictReturns409AndAllowsDryRun(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+	started := make(chan struct{}, 2)
+	svc := service.NewSyncService(&config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}, nil, nil, nil, map[string]service.ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			started <- struct{}{}
+			return nil, errors.New("intentional test stop")
+		},
+	})
+	h := NewSyncHandler(svc)
+
+	externalLock, err := procguard.TryAcquire(dbPath, "walmart")
+	require.NoError(t, err)
+	defer externalLock.Release()
+
+	// Live sync fails fast with 409 sync_conflict naming the external holder.
+	liveReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":false}`))
+	liveReq.Header.Set("Content-Type", "application/json")
+	liveRec := httptest.NewRecorder()
+	h.StartSync(liveRec, liveReq)
+	require.Equal(t, http.StatusConflict, liveRec.Code)
+
+	var conflictErr dto.APIError
+	require.NoError(t, json.NewDecoder(liveRec.Body).Decode(&conflictErr))
+	assert.Equal(t, "sync_conflict", conflictErr.Code)
+	assert.Contains(t, conflictErr.Message, "walmart")
+
+	// Dry-run sync is not blocked by the external live database lock.
+	dryReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+	dryReq.Header.Set("Content-Type", "application/json")
+	dryRec := httptest.NewRecorder()
+	h.StartSync(dryRec, dryReq)
+	require.Equal(t, http.StatusAccepted, dryRec.Code)
+	<-started
+	require.Eventually(t, func() bool {
+		return len(svc.ListActiveSyncJobs()) == 0
+	}, time.Second, 10*time.Millisecond)
+
+	// Once the external lock is released, live sync succeeds.
+	externalLock.Release()
+	require.Eventually(t, func() bool {
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":false}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.StartSync(rec, req)
+		return rec.Code == http.StatusAccepted
+	}, time.Second, 10*time.Millisecond)
+	<-started
+	require.Eventually(t, func() bool {
+		return len(svc.ListActiveSyncJobs()) == 0
+	}, time.Second, 10*time.Millisecond)
 }

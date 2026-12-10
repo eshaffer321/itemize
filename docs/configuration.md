@@ -10,7 +10,7 @@
 
 `itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`), enforcing strict **`env > config.yaml > auth store`** precedence for AI credentials:
 
-1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `MONARCH_COOKIE`) are read via `${VAR}` placeholders in `config.yaml` or client key lookups.
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `MONARCH_COOKIE`, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `COSTCO_EMAIL`, `COSTCO_WAREHOUSE`, `AMAZON_ACCOUNT_NAME`, `AMAZON_COOKIE_FILE`, `TARGET_ACCOUNT_NAME`, and `HOMEDEPOT_COOKIE_FILE`) are read via `${VAR}` placeholders in `config.yaml` or fallback lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
 3. **Local AI credential store fallback:** When neither environment variables nor `config.yaml` configures an LLM backend, `itemize` checks credentials saved in the local AI credential store (`itemize auth status`).
 4. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
@@ -29,27 +29,21 @@
 providers:
   walmart:
     enabled: true
-    rate_limit: 2s
     lookback_days: 14
     max_orders: 0               # 0 = all orders in window
-    debug: false
 
   costco:
     enabled: true
-    rate_limit: 2s
     lookback_days: 14
     max_orders: 0
-    debug: false
     # Only set email/warehouse_number after ~/.costco/tokens.json exists (see docs/providers.md#costco):
     # email: "${COSTCO_EMAIL}"
     # warehouse_number: "${COSTCO_WAREHOUSE}"
 
   amazon:
     enabled: true
-    rate_limit: 1s
     lookback_days: 14
     max_orders: 0
-    debug: false
     account_name: "${AMAZON_ACCOUNT_NAME}"
     cookie_file: "${AMAZON_COOKIE_FILE}"
     # Optional explicit account list for `itemize sync` and `itemize doctor`
@@ -60,14 +54,19 @@ providers:
 
   target:
     enabled: true
-    rate_limit: 3s
     lookback_days: 14
     max_orders: 0
-    debug: false
     account_name: "${TARGET_ACCOUNT_NAME}"
     # Optional explicit account list (defaults to ~/.itemize/target/session-*.json):
     # accounts:
     #   - default
+
+  homedepot:
+    enabled: true
+    rate_limit: 1s              # pause between order-detail requests
+    lookback_days: 14
+    max_orders: 0
+    cookie_file: "${HOMEDEPOT_COOKIE_FILE}"
 
 monarch:
   cookie: "${MONARCH_COOKIE}"
@@ -102,7 +101,7 @@ claude_cli:
   model: "${CLAUDE_CLI_MODEL}"          # optional model override (default: "claude-haiku-4-5")
 
 categorizer:
-  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "openai-decisions" | "chatgpt" | "openrouter" | "anthropic" | "gemini" | "claude-cli" | "" (auto-detect)
+  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "openai-decisions" | "chatgpt" | "openrouter" | "anthropic" | "gemini" | "claude-cli" | "ollama" | "lmstudio" | "" (auto-detect)
   review_threshold: 0.75                # optional override in (0, 1]; defaults: 0.46 (openai-decisions w/ explicit review), 0.70 (without), 0.75 (chat)
   explicit_review: true                 # optional override allowing backend explicit abstain/needs-review choices
   cache_enabled: true                   # persist item -> category mappings in SQLite
@@ -128,7 +127,7 @@ observability:
   logging:
     level: "info"                       # debug | info | warn | error
     format: "text"                      # text | json
-    file_path: ""                       # optional log file path (writes to both stdout and file)
+    file_path: ""                       # optional log file path (writes to both stderr and file)
 ```
 
 ---
@@ -254,7 +253,7 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 
 | Variable | Description |
 | :--- | :--- |
-| `MONARCH_COOKIE` | Required Monarch session cookie (`sessionid=...; csrftoken=...`) copied from `app.monarch.com` |
+| `MONARCH_COOKIE` | Required Monarch session cookie (`sessionid=...; csrftoken=...`) copied from `app.monarch.com` (overrides `config.yaml`) |
 | `OPENAI_API_KEY` (`OPENAI_APIKEY`) | OpenAI API key (optional when targeting a custom local `OPENAI_BASE_URL`) |
 | `OPENAI_BASE_URL` | Custom OpenAI-compatible endpoint (e.g. `http://localhost:11434/v1` for Ollama, LM Studio, or OpenRouter; overrides `config.yaml`) |
 | `OPENAI_MODEL` | OpenAI model override (default `gpt-6-luna`; overrides `config.yaml`) |
@@ -266,7 +265,7 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `ANTHROPIC_MODEL` | Anthropic model override (default `claude-haiku-4-5`; overrides `config.yaml`) |
 | `GEMINI_API_KEY` | Google AI Studio (Gemini) API key; overrides `config.yaml` and saved auth-store credentials |
 | `GEMINI_MODEL` | Gemini model override (default `gemini-3.5-flash-lite`; overrides `config.yaml` and stored model) |
-| `CATEGORIZER_PROVIDER` | Force `openai`, `openai-decisions`, `chatgpt`, `openrouter`, `anthropic`, `gemini`, or `claude-cli` (overrides `config.yaml`) |
+| `CATEGORIZER_PROVIDER` | Force `openai`, `openai-decisions`, `chatgpt`, `openrouter`, `anthropic`, `gemini`, `claude-cli`, `ollama`, or `lmstudio` (overrides `config.yaml`) |
 | `CATEGORIZER_REVIEW_THRESHOLD` | Override low-confidence review threshold in `(0, 1]` (defaults: `0.46` / `0.70` for `openai-decisions`, `0.75` for chat; overrides `config.yaml`) |
 | `CATEGORIZER_EXPLICIT_REVIEW` | `true`/`false` to enable or disable explicit backend abstain/review choices (overrides `config.yaml`) |
 | `CLAUDE_CLI_MODEL` | Model override for `claude-cli` backend (default `claude-haiku-4-5`, or `default` to omit `--model`; overrides `config.yaml`) |

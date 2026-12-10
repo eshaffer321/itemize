@@ -16,6 +16,7 @@ import (
 	"time"
 
 	itemsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/version"
 	"github.com/getsentry/sentry-go"
 	"github.com/google/uuid"
@@ -685,6 +686,8 @@ func TestClassifyErrorKind(t *testing.T) {
 	assert.Equal(t, "", ClassifyErrorKind(nil))
 	assert.Equal(t, "canceled", ClassifyErrorKind(context.Canceled))
 	assert.Equal(t, "canceled", ClassifyErrorKind(fmt.Errorf("wrapped: %w", context.DeadlineExceeded)))
+	assert.Equal(t, "lock_conflict", ClassifyErrorKind(&procguard.LockedError{Holder: procguard.Holder{PID: 123, Operation: "walmart"}}))
+	assert.Equal(t, "lock_conflict", ClassifyErrorKindForProvider(fmt.Errorf("undo: %w", procguard.ErrLocked), "walmart"))
 	assert.Equal(t, "monarch_auth", ClassifyErrorKind(fmt.Errorf("sync failed: %w", itemsync.ErrMonarchAuth)))
 	assert.Equal(t, "provider_auth", ClassifyErrorKind(errors.New("walmart session cookie expired")))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New("no LLM API key configured")))

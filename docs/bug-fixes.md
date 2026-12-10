@@ -12,6 +12,116 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-10: Missing cross-process lock between CLI/cron/undo and `itemize serve` (issue #223)
+
+**Description:**
+Deduplication and locking did not exclude overlapping processes mutating the same SQLite database and Monarch account:
+1. `SyncService` (`internal/application/service/sync_service.go`) held only an in-process per-provider `sync.Mutex`.
+2. CLI single-provider sync (`itemize <provider>`), multi-provider sync (`itemize sync`), and `itemize undo` executed directly against SQLite and Monarch without acquiring any cross-process lock.
+3. Because `TransactionClaims` snapshots SQLite at sync start and Monarch fetch → match → split → record spans remote API calls, an overlapping cron/CLI sync, `itemize undo`, or `itemize serve` job could observe the same unprocessed order and mutate the same Monarch transaction concurrently.
+
+**Test Case:**
+- `internal/application/service/sync_service_test.go` (`TestSyncService_CrossInstanceLiveLockExclusion`, `TestSyncService_LiveLockMetadataWithAccountAndIOErrorReleasesProviderMutex`)
+- `internal/infrastructure/procguard/lock_test.go` (`TestLockPathForDatabase`, `TestLockedError_Formatting`, `TestTryAcquire_ContentionMetadataAndRelease`, `TestTryAcquire_InvalidLockDirectoryReturnsError`, `TestTryAcquire_CorruptOrEmptyHolderMetadataFallsBackCleanly`, `TestLockFile_BlockingSerializesHolders`, `TestTryAcquire_MultiProcessContentionAndRelease`)
+- `internal/api/handlers/sync_test.go` (`TestSyncHandler_CrossProcessLockConflictReturns409AndAllowsDryRun`)
+- `internal/cli/lock_contention_test.go` (`TestCLI_CrossProcessLockContention`)
+- `internal/infrastructure/telemetry/telemetry_test.go` (`TestClassifyErrorKind`)
+
+**Root Cause:**
+Cross-process file locking existed only inside `internal/infrastructure/credentials` for credential files and was never shared or wired into live sync or undo entry points.
+
+**Fix Applied:**
+- Added `internal/infrastructure/procguard` (`flock_unix.go`, `flock_windows.go`, `lock.go`) providing shared cross-platform OS file locking (`LockFile`, `TryLockFile`, `UnlockFile` with Unix `EINTR` retry and Windows byte-0 `LockFileEx` compatibility, storing holder metadata from byte offset 1) and non-blocking database-keyed `TryAcquire(dbPath, operation)` returning `*LockedError` (wrapping `ErrLocked`) with holder PID and operation while refusing symlinked/non-regular `.lock` files. Lock path normalization resolves symlinks component-by-component before collapsing `..` (including dangling symlinks and symlinked parent directories), handles case-sensitive `:memory:` and `file:` URI queries/fragments/Windows drive prefixes, and returns a no-op guard for empty or in-memory SQLite paths.
+- Refactored `internal/infrastructure/credentials/flock.go` to reuse `procguard.LockFile`/`UnlockFile`, removing duplicate OS syscall files.
+- Wired `procguard.TryAcquire` into live (non-dry-run) `SyncService.StartSync`/`runSyncJob` (releasing the cross-process lock before the in-process provider mutex when the worker exits and mapping contention to `ErrSyncAlreadyRunning` → HTTP `409 Conflict`), `defaultRunProviderSync`, `defaultRunMultiSync`, and `RunUndoWithConfig`, leaving dry-run and read-only commands (`status`, `history`, `doctor`, `-dry-run`) unblocked.
+- Classified `procguard.ErrLocked` as `lock_conflict` in `telemetry.ClassifyErrorKindForProvider` (avoiding Sentry noise and giving `-json` a structured error kind), returned early on `procguard.ErrLocked` in `FprintSyncError` so auth fix hints and the `itemize doctor` tip are omitted, and ignored `*.db.lock` sidecar files in `.gitignore`.
+
+**Verification:**
+- `TestSyncService_CrossInstanceLiveLockExclusion` failed before the fix and passes alongside all new multi-process and unit tests under `go test -race ./...`, cross-OS builds, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
+### 2026-12-10: Inverted `MONARCH_COOKIE` env precedence, always-skipping `TestLoadFromYAML`, host `$HOME` leakage, and dead config fields (issue #220)
+
+**Description:**
+Configuration loading, config tests, `config.yaml`, and core repository docs had drifted from the live codebase:
+1. `LoadOrEnv_WithPath` (`internal/infrastructure/config/config.go`) applied environment overrides over `config.yaml` for LLM API keys/models/URLs and `MONARCH_SYNC_TAG`, but omitted `MONARCH_COOKIE`. When `config.yaml` set a non-empty `monarch.cookie`, an explicit `MONARCH_COOKIE` environment variable was silently ignored because downstream callers fell back to YAML-first `Config.GetAPIKey`.
+2. `TestLoadFromYAML` (`internal/infrastructure/config/config_test.go`) passed relative `..` paths (`"../../../config.yaml"`, `"../../config.yaml"`) to `config.Load`, which `validateConfigPath` explicitly rejects, causing `TestLoadFromYAML` to call `t.Skip` on every `go test ./...` run and never validate the checked-in `config.yaml`.
+3. Multiple tests in `internal/infrastructure/config/config_test.go` and `homedepot_test.go` called `LoadOrEnv` / `LoadOrEnv_WithPath` without isolating `HOME` and `ITEMIZE_OWNERS_FILE` (reading or failing on the host's `~/.itemize/owners.yaml`) and mutated process env with raw `os.Setenv` / `os.Unsetenv` instead of `t.Setenv`.
+4. `config.yaml` and `config.go` still carried 9 unwired provider fields (`rate_limit` and `debug` for Walmart, Costco, Amazon, Target, plus `costco.password`) and phantom `observability.metrics` / `observability.tracing` YAML blocks, while `config.go`, `config.yaml`, `AGENTS.md`, `docs/architecture.md`, `docs/configuration.md`, and `examples/logging_demo.go` had stale or contradictory comments/docs.
+
+**Test Case:**
+- `internal/infrastructure/config/config_test.go` (`TestLoadFromYAML` resolving repo-root `config.yaml` via `filepath.Abs` with `yaml.Decoder.KnownFields(true)` and no `t.Skip`; `TestLoadOrEnv_MonarchCookieEnvOverridesConfigYAML`; `TestLoad_IgnoresRemovedLegacyYAMLFields`; `isolateConfigHome` across all `LoadOrEnv*` tests)
+- `internal/infrastructure/config/homedepot_test.go` (`TestLoadOrEnv_HomeDepotCookieFileEnvFillsUnsetConfig` using `isolateConfigHome`)
+
+**Root Cause:**
+`MONARCH_COOKIE` was never added to `LoadOrEnv_WithPath`'s override block when other env overrides were introduced; `TestLoadFromYAML` was written before `validateConfigPath` blocked relative `..` paths and hid the failure behind `t.Skip`; and dead config fields accumulated without a strict schema check on the checked-in `config.yaml`.
+
+**Fix Applied:**
+- Added `MONARCH_COOKIE` env override (trimmed, ignoring blank values) to `LoadOrEnv_WithPath`, trimmed `MONARCH_COOKIE` in `LoadFromEnv`, and updated `LoadOrEnv_WithPath`'s docstring to list `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `MONARCH_COOKIE`.
+- Removed the 9 unread provider struct/YAML fields (keeping live `HomeDepotConfig.RateLimit`) and phantom `observability.metrics`/`tracing` YAML blocks, plus the dead `Costco.Password`/`COSTCO_PASSWORD` references in `internal/cli/providers_test.go`.
+- Fixed `TestLoadFromYAML` to resolve repo-root `config.yaml` via `filepath.Abs`, decode it with `KnownFields(true)` so dead keys fail loudly, and validate parsed fields; migrated all `os.Setenv`/`os.Unsetenv` calls in `config_test.go` to `t.Setenv` and isolated `HOME` + `ITEMIZE_OWNERS_FILE` via `isolateConfigHome(t)`.
+- Updated `config.go` (`FilePath` comment), `config.yaml` comments, `examples/logging_demo.go`, `AGENTS.md`, `docs/architecture.md`, and `docs/configuration.md` to reflect `stderr` logging, `MONARCH_COOKIE` precedence, all 5 retail providers, all 9 LLM backends, and the current package layout.
+
+**Verification:**
+- `TestLoadFromYAML` and `TestLoadOrEnv_MonarchCookieEnvOverridesConfigYAML` failed before the fix and pass after it, including with `HOME=""` and a read-only `HOME`, alongside `go test -race ./...`, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
+### 2026-12-09: Missing Anthropic redirect/cleartext/error-sanitization guards and duplicated HTTP security primitives (issue #219)
+
+**Description:**
+URL validation, redirect hygiene, endpoint redaction, loopback detection, and transport error sanitization were copy-pasted with diverging behavior across HTTP client packages—and completely missing in `internal/adapters/clients/anthropic/client.go`:
+1. `anthropic.Client` constructed a bare `&http.Client` with no redirect policy. Unlike `Authorization`, Go's `net/http` does not strip `x-api-key` on cross-origin redirects, allowing a custom endpoint redirect to leak `x-api-key` or downgrade HTTPS to HTTP.
+2. `anthropic.Client` performed no non-loopback cleartext `http://` check, concatenated paths/queries directly onto `c.baseURL`, and returned unsanitized `*url.Error` values containing query credentials and raw redirect `Location` headers.
+3. Redirect guards, cleartext checks, `sanitizeTransportError`, `FormatEndpoint`, and `IsLoopbackHost` were duplicated across `openai`, `openrouter`, `localprobe`, `oauth`, `clients`, and `api` with diverging invalid-URL and recursion behavior, alongside dead legacy client entrypoints and one-line pass-through aliases.
+
+**Test Case:**
+- `internal/adapters/clients/anthropic/client_test.go` (`TestClient_HTTPSecurity`: cross-origin `x-api-key` redirect rejection, HTTPS-to-HTTP downgrade rejection, same-origin redirect `Referer` stripping, non-loopback `http://` rejection before dialing, invalid-scheme credential redaction, transport/Location error sanitization, and percent-encoded path + query preservation)
+- `internal/adapters/clients/httpsec/httpsec_test.go` (`TestIsLoopbackHost`, `TestWrapSafeClientAndCheckSafeRedirect`, `TestSecureEndpointURL`, `TestFormatEndpoint`, `TestSanitizeTransportError`)
+
+**Root Cause:**
+Each new HTTP adapter copied or omitted URL and redirect safety helpers instead of sharing a single transport security package.
+
+**Fix Applied:**
+- Added `internal/adapters/clients/httpsec` providing `IsLoopbackHost` (`netip.ParseAddr().Unmap()`), `NewSafeClient`/`WrapSafeClient`/`CheckSafeRedirect` (guarding `Authorization`, `x-api-key`, and URL userinfo; blocking HTTPS downgrades; stripping `Referer`), `SecureEndpointURL` (blocking non-loopback cleartext `http://` and preserving percent-encoded paths), `FormatEndpoint` (consistent `<invalid endpoint>` redaction), and recursive `SanitizeTransportError` (with `Location header` scrubbing).
+- Wired `anthropic`, `openai`, `openrouter`, `localprobe`, `oauth`, `clients`, and `api` through `httpsec`.
+- Removed dead legacy entrypoints (`NewClients`, `NewClientsWithCache`, `SelectLLM`, `HealthCheckLLM`, `unwrapLLMClient`) and pass-through aliases (`NewMonarchOnly`, `CompileRules`, `FilterMonarchCategories`), migrating callers and tests to `NewClientsWithOptions`, `SelectBackend`, `NewMonarchClient`, `CompileCategorizerRules`, and `EligibleCategories`.
+
+**Verification:**
+- `TestClient_HTTPSecurity` failed before the fix (following cross-origin redirects with `x-api-key`, downgrading HTTPS→HTTP, dialing cleartext remote URLs, and leaking credentials in transport errors) and passes after it alongside `go test -race ./...`, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
+### 2026-12-09: Localhost CSRF on `/api/sync` writes, broken `SyncHandler` 409 error codes, and `TransactionsHandler` contract drift (issue #218)
+
+**Description:**
+Several security and HTTP contract defects existed in `internal/api/` and `internal/application/service/sync_service.go`:
+1. `middleware.CORS` withheld CORS headers for disallowed `Origin` values but still invoked `next.ServeHTTP`, and `SyncHandler.StartSync` decoded JSON without checking `Content-Type: application/json`. A third-party web page could issue a CORS simple request (`POST /api/sync` with `Content-Type: text/plain`) without preflight and trigger a live Monarch sync, or issue cross-origin `DELETE /api/sync/{jobId}` requests.
+2. `SyncHandler.StartSync` mapped every `SyncService.StartSync` error to `409 Conflict` (`sync_conflict`), including unknown/invalid provider validation errors (should be `400 Bad Request`). `SyncHandler.CancelSync` mapped every `SyncService.CancelSync` error to `409 Conflict` (`cancel_failed`), including unknown job IDs (should be `404 Not Found`). `SyncService.CancelSync` also dereferenced `s.logger` without a nil guard.
+3. `TransactionsHandler` duplicated `Base.WriteJSON`/`Base.WriteError` instead of embedding `*Base`, compared `err == monarch.ErrNotFound` instead of `errors.Is`, and forwarded unclamped `limit`, `offset`, and `days_back` query parameters straight to Monarch.
+
+**Test Case:**
+- `internal/api/middleware/middleware_test.go` (`TestCORS_StateChangingCrossOriginProtection`)
+- `internal/api/handlers/sync_test.go` (`TestSyncHandler_ContentTypeEnforcement`, `TestSyncHandler_ErrorStatusCodes`)
+- `internal/api/handlers/transactions_test.go` (`TestTransactionsHandler_List_ClampsQueryParams`, `TestTransactionsHandler_List_FilteringMappingAndErrors`, `TestTransactionsHandler_Get`)
+- `internal/api/server_test.go` (`TestServer_SyncCSRFAndStatusCodes`)
+- `internal/application/service/sync_service_test.go` (`TestSyncService_CancelSync_SentinelErrorsAndNilLogger` and `errors.Is` sentinel assertions)
+
+**Root Cause:**
+`middleware.CORS` only managed response headers and did not enforce cross-origin rejection on unsafe HTTP methods; `SyncService` returned uncategorized `fmt.Errorf` strings so `SyncHandler` fell back to `409`; `TransactionsHandler` pre-dated `*Base` embedding and omitted query-param bounds and error-chain unwrapping.
+
+**Fix Applied:**
+- Enforced cross-origin protection in `middleware.CORS` (`internal/api/middleware/cors.go`) rejecting unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`, etc.) with `403 Forbidden` (`dto.ErrCodeForbidden`) via shared `dto.WriteJSON`/`dto.WriteError` (also backing `handlers.Base`) when `Origin` is disallowed/duplicated/empty or when `Origin` is absent and `Sec-Fetch-Site` is not `same-origin`/`none`, and admitted the server's canonical bound loopback origin (handling expanded IPv6, HTTP port 80, and ephemeral port 0 via `Server.sameOrigin` in `internal/api/server.go`) without granting cross-origin CORS headers or trusting unbound loopback aliases.
+- Enforced `Content-Type: application/json` media type validation via `mime.ParseMediaType` in `SyncHandler.StartSync` (`415 Unsupported Media Type`, `dto.ErrCodeUnsupportedMediaType`).
+- Added sentinel errors (`ErrInvalidSyncRequest`, `ErrSyncAlreadyRunning`, `ErrJobNotFound`, `ErrJobNotCancellable`) and nil-logger guard in `SyncService` (`internal/application/service/sync_service.go`), and mapped them via `errors.Is` in `SyncHandler` (`400`, `404`, `409`, `500`), removing duplicated account validation from `SyncHandler`.
+- Embedded `*Base` in `TransactionsHandler`, replaced `err == monarch.ErrNotFound` with `errors.Is`, and clamped `limit` (`[1..500]`, default `50`), `offset` (`>= 0`), and `days_back` (`[1..365]`, default `30`).
+
+**Verification:**
+- All new regression tests failed before the fixes and pass with `go test -race ./...`, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
 ### 2026-12-09: CLI usage exit codes, provider `-cookie-file` scoping, cache help, and JSON/verbose flag detection (issue #224)
 
 **Description:**

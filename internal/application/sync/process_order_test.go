@@ -1,12 +1,15 @@
 package sync
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -166,17 +169,19 @@ func createTestOrchestrator(t *testing.T) *Orchestrator {
 
 func TestMonarchAdapter_LogAPICallIncludesOrderAndTransaction(t *testing.T) {
 	store := storage.NewMockRepository()
-	adapter := &monarchAdapter{
+	orch := &Orchestrator{
 		storage: store,
 		runID:   42,
 	}
 
 	ctx := withAuditContext(context.Background(), "ORDER-AUDIT", false)
-	adapter.logAPICallCompletion(ctx, "txn-123", "Transactions.UpdateSplits",
-		map[string]any{"ok": true},
-		nil,
-		150*time.Millisecond,
-	)
+	orch.logMonarchAPICall(ctx, clients.MonarchCallEvent{
+		Phase:         clients.MonarchCallPhaseCompleted,
+		Method:        "Transactions.UpdateSplits",
+		TransactionID: "txn-123",
+		Response:      map[string]any{"ok": true},
+		Duration:      150 * time.Millisecond,
+	})
 
 	calls, err := store.GetAPICallsByOrderID("ORDER-AUDIT")
 	require.NoError(t, err)
@@ -189,18 +194,66 @@ func TestMonarchAdapter_LogAPICallIncludesOrderAndTransaction(t *testing.T) {
 	assert.Equal(t, int64(150), calls[0].DurationMs)
 	assert.False(t, calls[0].DryRun)
 	assert.Contains(t, calls[0].ResponseJSON, "ok")
+
+	t.Run("preserves dry-run metadata and handles audit storage failure gracefully", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		dryStore := storage.NewMockRepository()
+		dryOrch := &Orchestrator{
+			storage: dryStore,
+			logger:  slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})),
+			runID:   55,
+		}
+		dryCtx := withAuditContext(context.Background(), "ORDER-DRY", true)
+		dryOrch.logMonarchAPICall(dryCtx, clients.MonarchCallEvent{
+			Phase:         clients.MonarchCallPhaseCompleted,
+			Method:        "Transactions.Get",
+			TransactionID: "txn-dry",
+			Response:      map[string]any{"id": "txn-dry"},
+			Duration:      10 * time.Millisecond,
+		})
+		dryCalls, err := dryStore.GetAPICallsByOrderID("ORDER-DRY")
+		require.NoError(t, err)
+		require.Len(t, dryCalls, 1)
+		assert.True(t, dryCalls[0].DryRun)
+		assert.Equal(t, int64(55), dryCalls[0].RunID)
+
+		dryStore.LogAPICallErr = errors.New("sqlite locked")
+		txSvc := &mockMonarchClient{}
+		wired := NewOrchestrator(nil, &clients.Clients{
+			Monarch: &monarch.Client{Transactions: txSvc},
+		}, dryStore, slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+		wired.runID = 56
+		amount := -12.34
+		notes := "still succeeds"
+		err = wired.reconciliationClient.UpdateTransaction(dryCtx, "txn-err-audit", &monarch.UpdateTransactionParams{Amount: &amount, Notes: &notes})
+		require.NoError(t, err, "audit storage error must not fail the Monarch call")
+		assert.Equal(t, 1, txSvc.updateCalled)
+		assert.Contains(t, logBuf.String(), "Failed to log Monarch API call")
+		assert.Contains(t, logBuf.String(), "sqlite locked")
+	})
 }
 
 func TestMonarchAdapter_LogAPICallRecordsIntentAndCompletion(t *testing.T) {
 	store := storage.NewMockRepository()
-	adapter := &monarchAdapter{
+	orch := &Orchestrator{
 		storage: store,
 		runID:   99,
 	}
 
 	ctx := withAuditContext(context.Background(), "ORDER-INTENT", false)
-	adapter.logAPICallIntent(ctx, "txn-intent", "Transactions.Update", map[string]any{"category": "groceries"})
-	adapter.logAPICallCompletion(ctx, "txn-intent", "Transactions.Update", map[string]any{"id": "txn-intent"}, nil, 25*time.Millisecond)
+	orch.logMonarchAPICall(ctx, clients.MonarchCallEvent{
+		Phase:         clients.MonarchCallPhaseIntent,
+		Method:        "Transactions.Update",
+		TransactionID: "txn-intent",
+		Request:       map[string]any{"category": "groceries"},
+	})
+	orch.logMonarchAPICall(ctx, clients.MonarchCallEvent{
+		Phase:         clients.MonarchCallPhaseCompleted,
+		Method:        "Transactions.Update",
+		TransactionID: "txn-intent",
+		Response:      map[string]any{"id": "txn-intent"},
+		Duration:      25 * time.Millisecond,
+	})
 
 	calls, err := store.GetAPICallsByOrderID("ORDER-INTENT")
 	require.NoError(t, err)
@@ -220,16 +273,18 @@ func TestMonarchAdapter_UpdateTransactionRetriesRetryableError(t *testing.T) {
 			nil,
 		},
 	}
-	adapter := &monarchAdapter{
-		client:  &monarch.Client{Transactions: transactions},
-		storage: store,
-		logger:  slog.New(slog.NewTextHandler(os.Stderr, nil)),
-		runID:   100,
-	}
+	orch := NewOrchestrator(
+		nil,
+		&clients.Clients{Monarch: &monarch.Client{Transactions: transactions}},
+		store,
+		slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	)
+	// Simulate Run() assigning runID after NewOrchestrator constructs the shared adapter.
+	orch.runID = 100
 
 	amount := -24.38
 	notes := "Personal Care/Toiletries"
-	err := adapter.UpdateTransaction(
+	err := orch.reconciliationClient.UpdateTransaction(
 		withAuditContext(context.Background(), "ORDER-RETRY", false),
 		"txn-retry",
 		&monarch.UpdateTransactionParams{Amount: &amount, Notes: &notes},
@@ -241,9 +296,11 @@ func TestMonarchAdapter_UpdateTransactionRetriesRetryableError(t *testing.T) {
 	calls, callErr := store.GetAPICallsByOrderID("ORDER-RETRY")
 	require.NoError(t, callErr)
 	require.Len(t, calls, 4)
+	assert.Equal(t, int64(100), calls[0].RunID)
 	assert.Equal(t, "intent", calls[0].Phase)
 	assert.Equal(t, "completed", calls[1].Phase)
 	assert.Contains(t, calls[1].Error, "502")
+	assert.Equal(t, int64(100), calls[2].RunID)
 	assert.Equal(t, "intent", calls[2].Phase)
 	assert.Equal(t, "completed", calls[3].Phase)
 	assert.Empty(t, calls[3].Error)
@@ -253,13 +310,16 @@ func TestMonarchAdapter_UpdateTransactionDoesNotRetryPermanentError(t *testing.T
 	transactions := &mockMonarchClient{
 		updateError: monarch.NewError("INVALID_REQUEST", "invalid category"),
 	}
-	adapter := &monarchAdapter{
-		client: &monarch.Client{Transactions: transactions},
-	}
+	orch := NewOrchestrator(
+		nil,
+		&clients.Clients{Monarch: &monarch.Client{Transactions: transactions}},
+		nil,
+		nil,
+	)
 
 	amount := -24.38
 	notes := "Personal Care/Toiletries"
-	err := adapter.UpdateTransaction(
+	err := orch.reconciliationClient.UpdateTransaction(
 		context.Background(),
 		"txn-permanent",
 		&monarch.UpdateTransactionParams{Amount: &amount, Notes: &notes},
@@ -549,25 +609,26 @@ func TestMonarchAdapter_TagOperationsAndRetry(t *testing.T) {
 			nil,
 		},
 	}
-	adapter := &monarchAdapter{
-		client:  &monarch.Client{Tags: tagSvc},
-		storage: store,
-		logger:  reconciliationTestLogger(),
-		runID:   77,
-	}
+	orch := NewOrchestrator(
+		nil,
+		&clients.Clients{Monarch: &monarch.Client{Tags: tagSvc}},
+		store,
+		reconciliationTestLogger(),
+	)
+	orch.runID = 77
 
 	ctx := withAuditContext(context.Background(), "ORDER-TAG-RETRY", false)
 
-	tags, err := adapter.ListTags(ctx)
+	tags, err := orch.tagClient.ListTags(ctx)
 	require.NoError(t, err)
 	require.Len(t, tags, 1)
 
-	created, err := adapter.CreateTag(ctx, "itemized", "")
+	created, err := orch.tagClient.CreateTag(ctx, "itemized", "")
 	require.NoError(t, err)
 	assert.Equal(t, "new-tag", created.ID)
 	assert.NotEmpty(t, created.Color)
 
-	err = adapter.SetTransactionTags(ctx, "txn-tag-1", "user-tag", "new-tag")
+	err = orch.reconciliationClient.SetTransactionTags(ctx, "txn-tag-1", "user-tag", "new-tag")
 	require.NoError(t, err)
 	assert.Equal(t, 2, tagSvc.setCalls, "should retry transient 502 once")
 	assert.Equal(t, "txn-tag-1", tagSvc.lastSetID)
@@ -575,7 +636,7 @@ func TestMonarchAdapter_TagOperationsAndRetry(t *testing.T) {
 
 	calls, err := store.GetAPICallsByOrderID("ORDER-TAG-RETRY")
 	require.NoError(t, err)
-	assert.Len(t, calls, 6, "2 for CreateTag + 4 for two SetTransactionTags attempts")
+	assert.Len(t, calls, 6, "2 for CreateTag + 4 for two SetTransactionTags attempts (ListTags uses provider_fetch_logs)")
 }
 
 type retryTagService struct {
@@ -606,7 +667,7 @@ func (r *retryTagService) SetTransactionTags(context.Context, string, ...string)
 }
 
 func TestMonarchAdapter_ListAndCreateTagRetryAndNilGuard(t *testing.T) {
-	nilAdapter := &monarchAdapter{}
+	nilAdapter := clients.NewMonarchAdapter(nil, clients.MonarchAdapterOptions{})
 	_, err := nilAdapter.ListTags(context.Background())
 	require.Error(t, err)
 	_, err = nilAdapter.CreateTag(context.Background(), "itemized", "")
@@ -623,17 +684,19 @@ func TestMonarchAdapter_ListAndCreateTagRetryAndNilGuard(t *testing.T) {
 			nil,
 		},
 	}
-	adapter := &monarchAdapter{
-		client: &monarch.Client{Tags: svc},
-		logger: reconciliationTestLogger(),
-	}
+	orch := NewOrchestrator(
+		nil,
+		&clients.Clients{Monarch: &monarch.Client{Tags: svc}},
+		nil,
+		reconciliationTestLogger(),
+	)
 
-	tags, err := adapter.ListTags(context.Background())
+	tags, err := orch.tagClient.ListTags(context.Background())
 	require.NoError(t, err)
 	require.Len(t, tags, 1)
 	assert.Equal(t, 2, svc.listCalls)
 
-	created, err := adapter.CreateTag(context.Background(), "itemized", "#123456")
+	created, err := orch.tagClient.CreateTag(context.Background(), "itemized", "#123456")
 	require.NoError(t, err)
 	assert.Equal(t, "t-created", created.ID)
 	assert.Equal(t, 2, svc.createCalls)
@@ -710,23 +773,30 @@ func (r *retryHouseholdService) Get(context.Context) (*monarch.Household, error)
 }
 
 func TestMonarchAdapter_GetHouseholdRetryAndNilGuard(t *testing.T) {
-	nilAdapter := &monarchAdapter{}
+	nilAdapter := clients.NewMonarchAdapter(nil, clients.MonarchAdapterOptions{})
 	_, err := nilAdapter.GetHousehold(context.Background())
 	require.Error(t, err)
 
+	store := storage.NewMockRepository()
 	svc := &retryHouseholdService{
 		errs: []error{
 			monarch.WrapError(monarch.ErrServerError, "SERVER_ERROR", "server error: 502 (Bad Gateway)"),
 			nil,
 		},
 	}
-	adapter := &monarchAdapter{
-		client: &monarch.Client{Household: svc},
-		logger: reconciliationTestLogger(),
-	}
+	orch := NewOrchestrator(
+		nil,
+		&clients.Clients{Monarch: &monarch.Client{Household: svc}},
+		store,
+		reconciliationTestLogger(),
+	)
 
-	hh, err := adapter.GetHousehold(context.Background())
+	ctx := withAuditContext(context.Background(), "ORDER-HH", false)
+	hh, err := orch.householdClient.GetHousehold(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "hh-1", hh.ID)
 	assert.Equal(t, 2, svc.calls)
+	calls, err := store.GetAPICallsByOrderID("ORDER-HH")
+	require.NoError(t, err)
+	assert.Empty(t, calls, "Household.Get uses provider_fetch_logs rather than api_calls")
 }

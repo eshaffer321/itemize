@@ -1013,6 +1013,170 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 	})
 }
 
+func TestSIWC_SuppliedHTTPClientRedirectSafety(t *testing.T) {
+	t.Run("token exchange with supplied HTTPClient rejects cross-origin 307 and allows same-origin 307", func(t *testing.T) {
+		var evilHits atomic.Int32
+		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"access_token":"stolen","scope":"chatgpt.tokens.use.direct"}`)
+		}))
+		defer evilSrv.Close()
+
+		crossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, evilSrv.URL+siwcTokenPath, http.StatusTemporaryRedirect)
+		}))
+		defer crossSrv.Close()
+
+		supplied := &http.Client{Timeout: 5 * time.Second}
+		pCross := NewSIWCAuthProvider(SIWCOptions{
+			AuthBaseURL: crossSrv.URL,
+			HTTPClient:  supplied,
+		})
+		_, err := pCross.exchangeAuthorizationCode(context.Background(), "cid", "code", "verifier", "http://127.0.0.1:9999/auth/callback", "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+		assert.Equal(t, int32(0), evilHits.Load(), "cross-origin redirect target must not be contacted")
+
+		_, err = postSIWCTokenRequest(context.Background(), supplied, crossSrv.URL, url.Values{"grant_type": {"refresh_token"}})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+		assert.Equal(t, int32(0), evilHits.Load(), "postSIWCTokenRequest must block cross-origin redirect on supplied client")
+
+		var redirected atomic.Bool
+		sameSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == siwcTokenPath {
+				redirected.Store(true)
+				http.Redirect(w, r, "/oauth/token-v2", http.StatusTemporaryRedirect)
+				return
+			}
+			assert.Equal(t, "/oauth/token-v2", r.URL.Path)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"access_token":"tok-ok","refresh_token":"ref-ok","expires_in":3600,"scope":"openid chatgpt.tokens.use.direct"}`)
+		}))
+		defer sameSrv.Close()
+
+		pSame := NewSIWCAuthProvider(SIWCOptions{
+			AuthBaseURL: sameSrv.URL,
+			HTTPClient:  supplied,
+		})
+		rec, err := pSame.exchangeAuthorizationCode(context.Background(), "cid", "code", "verifier", "http://127.0.0.1:9999/auth/callback", "")
+		require.NoError(t, err)
+		assert.True(t, redirected.Load(), "expected same-origin redirect to occur")
+		assert.Equal(t, "tok-ok", rec.AccessToken)
+	})
+
+	t.Run("Responses streaming with supplied StreamHTTPClient rejects cross-origin 307 and allows same-origin 307", func(t *testing.T) {
+		var evilHits atomic.Int32
+		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer evilSrv.Close()
+
+		crossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, evilSrv.URL+"/v1/responses", http.StatusTemporaryRedirect)
+		}))
+		defer crossSrv.Close()
+
+		store := newTestCredStore(t)
+		now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+		require.NoError(t, store.Set(context.Background(), credentials.Record{
+			Provider:    credentials.ProviderChatGPT,
+			Kind:        credentials.KindOAuthPKCE,
+			AccessToken: "siwc-secret-token",
+			Scopes:      []string{siwcScopeDirect},
+			Model:       "gpt-6-luna",
+			ExpiresAt:   now.Add(1 * time.Hour),
+		}))
+
+		suppliedStream := &http.Client{Timeout: 5 * time.Second}
+		cCross := NewSIWCClient(SIWCOptions{
+			APIBaseURL:       crossSrv.URL + "/v1",
+			Store:            store,
+			StreamHTTPClient: suppliedStream,
+			Now:              func() time.Time { return now },
+		})
+		_, err := cCross.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "gpt-6-luna",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+		assert.Equal(t, int32(0), evilHits.Load(), "cross-origin streaming redirect target must not be contacted")
+
+		var redirected atomic.Bool
+		sameSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/responses" {
+				redirected.Store(true)
+				http.Redirect(w, r, "/v2/responses", http.StatusTemporaryRedirect)
+				return
+			}
+			assert.Equal(t, "/v2/responses", r.URL.Path)
+			assert.Equal(t, "Bearer siwc-secret-token", r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
+		}))
+		defer sameSrv.Close()
+
+		cSame := NewSIWCClient(SIWCOptions{
+			APIBaseURL:       sameSrv.URL + "/v1",
+			Store:            store,
+			StreamHTTPClient: suppliedStream,
+			Now:              func() time.Time { return now },
+		})
+		resp, err := cSame.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "gpt-6-luna",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		assert.True(t, redirected.Load(), "expected same-origin streaming redirect to occur")
+		require.Len(t, resp.Choices, 1)
+		assert.Equal(t, "ok", resp.Choices[0].Message.Content)
+	})
+
+	t.Run("FetchSIWCModels with supplied httpClient rejects cross-origin redirect and allows same-origin redirect", func(t *testing.T) {
+		var evilHits atomic.Int32
+		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			evilHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6-luna","visibility":"list"}]}`)
+		}))
+		defer evilSrv.Close()
+
+		crossSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, evilSrv.URL+"/v1/models", http.StatusFound)
+		}))
+		defer crossSrv.Close()
+
+		supplied := &http.Client{Timeout: 5 * time.Second}
+		_, err := FetchSIWCModels(context.Background(), supplied, crossSrv.URL+"/v1", "siwc-secret-token")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+		assert.Equal(t, int32(0), evilHits.Load(), "cross-origin model fetch target must not be contacted")
+
+		var redirected atomic.Bool
+		sameSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				redirected.Store(true)
+				http.Redirect(w, r, "/v2/models", http.StatusFound)
+				return
+			}
+			assert.Equal(t, "/v2/models", r.URL.Path)
+			assert.Equal(t, "Bearer siwc-secret-token", r.Header.Get("Authorization"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"models":[{"slug":"gpt-6-luna","visibility":"list"}]}`)
+		}))
+		defer sameSrv.Close()
+
+		models, err := FetchSIWCModels(context.Background(), supplied, sameSrv.URL+"/v1", "siwc-secret-token")
+		require.NoError(t, err)
+		assert.True(t, redirected.Load(), "expected same-origin model redirect to occur")
+		require.Len(t, models, 1)
+		assert.Equal(t, "gpt-6-luna", models[0].Slug)
+	})
+}
+
 type faultySetStore struct {
 	inner              credentials.Store
 	failSet            atomic.Bool

@@ -9,6 +9,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	undosvc "github.com/eshaffer321/itemize/internal/application/undo"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -30,19 +31,27 @@ func RunUndoWithConfig(ctx context.Context, cfg *config.Config, logger *slog.Log
 		return fmt.Errorf("undo: stdin is not a terminal; pass -yes to apply without confirmation or -dry-run to preview")
 	}
 
+	if !parsed.dryRun {
+		lock, err := procguard.TryAcquire(cfg.Storage.DatabasePath, "undo")
+		if err != nil {
+			return fmt.Errorf("undo: %w", err)
+		}
+		defer lock.Release()
+	}
+
 	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
 	if err != nil {
 		return fmt.Errorf("initialize storage: %w", err)
 	}
 	defer func() { _ = store.Close() }()
 
-	monarchClient, err := clients.NewMonarchOnly(cfg, logger)
+	monarchClient, err := clients.NewMonarchClient(cfg, logger)
 	if err != nil {
 		return err
 	}
 
 	svc := &undosvc.Service{
-		Monarch: undosvc.MonarchAdapter{Client: monarchClient},
+		Monarch: clients.NewMonarchAdapter(monarchClient, clients.MonarchAdapterOptions{Logger: logger}),
 		Store:   store,
 		Logger:  logger,
 	}

@@ -28,56 +28,6 @@ type MonarchAPI interface {
 	SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error
 }
 
-// MonarchAdapter wraps *monarch.Client to implement MonarchAPI.
-type MonarchAdapter struct {
-	Client *monarch.Client
-}
-
-// GetTransaction implements MonarchAPI.
-func (a MonarchAdapter) GetTransaction(ctx context.Context, id string) (*monarch.TransactionDetails, error) {
-	if a.Client == nil || a.Client.Transactions == nil {
-		return nil, errors.New("monarch transactions client is not configured")
-	}
-	return a.Client.Transactions.Get(ctx, id)
-}
-
-// GetSplits implements MonarchAPI.
-func (a MonarchAdapter) GetSplits(ctx context.Context, id string) ([]*monarch.TransactionSplit, error) {
-	if a.Client == nil || a.Client.Transactions == nil {
-		return nil, errors.New("monarch transactions client is not configured")
-	}
-	return a.Client.Transactions.GetSplits(ctx, id)
-}
-
-// UpdateTransaction implements MonarchAPI.
-func (a MonarchAdapter) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
-	if a.Client == nil || a.Client.Transactions == nil {
-		return errors.New("monarch transactions client is not configured")
-	}
-	_, err := a.Client.Transactions.Update(ctx, id, params)
-	return err
-}
-
-// UpdateSplits implements MonarchAPI.
-func (a MonarchAdapter) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
-	if a.Client == nil || a.Client.Transactions == nil {
-		return errors.New("monarch transactions client is not configured")
-	}
-	return a.Client.Transactions.UpdateSplits(ctx, id, splits)
-}
-
-// SetTransactionTags implements MonarchAPI, normalizing nil to an empty non-nil slice
-// so Monarch clears tags with [] rather than null.
-func (a MonarchAdapter) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
-	if a.Client == nil || a.Client.Tags == nil {
-		return nil
-	}
-	if tagIDs == nil {
-		tagIDs = []string{}
-	}
-	return a.Client.Tags.SetTransactionTags(ctx, id, tagIDs...)
-}
-
 // Store is the narrow storage slice needed by the undo service.
 type Store interface {
 	GetRecord(orderID string) (*storage.ProcessingRecord, error)

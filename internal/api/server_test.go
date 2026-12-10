@@ -1,7 +1,10 @@
 package api_test
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -14,8 +17,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/application/service"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -285,5 +291,350 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 		}
 		wg.Wait()
 		assert.Equal(t, int32(1), calls.Load())
+	})
+}
+
+func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
+	newSyncTestServer := func(t *testing.T, port int, factory service.ProviderFactory) (*api.Server, *service.SyncService) {
+		t.Helper()
+		repo := storage.NewMockRepository()
+		logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+		svc := service.NewSyncService(&config.Config{}, nil, repo, logger, map[string]service.ProviderFactory{
+			"walmart": factory,
+		})
+		cfg := api.DefaultConfig()
+		cfg.Port = port
+		return api.NewServer(cfg, repo, svc, nil, logger), svc
+	}
+
+	t.Run("rejects cross-origin simple POST /api/sync with text/plain, logs 403, and never starts sync", func(t *testing.T) {
+		var calls atomic.Int32
+		var logBuf bytes.Buffer
+		repo := storage.NewMockRepository()
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+		svc := service.NewSyncService(&config.Config{}, nil, repo, logger, map[string]service.ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				calls.Add(1)
+				return nil, errors.New("should not run")
+			},
+		})
+		cfg := api.DefaultConfig()
+		cfg.Port = 8085
+		server := api.NewServer(cfg, repo, svc, nil, logger)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Content-Type", "text/plain")
+		rec := httptest.NewRecorder()
+
+		server.Router().ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		assert.Equal(t, int32(0), calls.Load())
+		assert.Empty(t, svc.ListAllSyncJobs())
+		assert.Contains(t, logBuf.String(), "status=403")
+	})
+
+	t.Run("rejects non-JSON POST /api/sync without Origin with 415 and never starts sync", func(t *testing.T) {
+		var calls atomic.Int32
+		server, svc := newSyncTestServer(t, 8085, func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			calls.Add(1)
+			return nil, errors.New("should not run")
+		})
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+		req.Header.Set("Content-Type", "text/plain")
+		rec := httptest.NewRecorder()
+
+		server.Router().ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+		assert.Equal(t, int32(0), calls.Load())
+		assert.Empty(t, svc.ListAllSyncJobs())
+	})
+
+	t.Run("rejects cross-origin DELETE /api/sync/{jobId} without cancelling active job", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		server, svc := newSyncTestServer(t, 8085, func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("done")
+		})
+		t.Cleanup(func() {
+			select {
+			case <-release:
+			default:
+				close(release)
+			}
+		})
+
+		// Start legitimate same-origin loopback sync.
+		startReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		startReq.Header.Set("Origin", "http://127.0.0.1:8085")
+		startReq.Header.Set("Content-Type", "application/json")
+		startRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(startRec, startReq)
+		require.Equal(t, http.StatusAccepted, startRec.Code)
+
+		var startResp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(startRec.Body).Decode(&startResp))
+		<-started
+
+		// Cross-origin DELETE must be rejected with 403 and leave the job running.
+		delReq := httptest.NewRequest(http.MethodDelete, "/api/sync/"+startResp.JobID, nil)
+		delReq.Header.Set("Origin", "https://evil.example")
+		delRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(delRec, delReq)
+		assert.Equal(t, http.StatusForbidden, delRec.Code)
+
+		job, err := svc.GetSyncJob(startResp.JobID)
+		require.NoError(t, err)
+		assert.Equal(t, service.StatusRunning, job.Status)
+
+		close(release)
+		require.Eventually(t, func() bool {
+			j, err := svc.GetSyncJob(startResp.JobID)
+			return err == nil && j.Status == service.StatusFailed
+		}, time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("allows bound same-origin loopback and configured dev origins for POST /api/sync", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			origin       string
+			secFetchSite string
+			wantACAO     string
+		}{
+			{name: "same-origin 127.0.0.1 (no cross-origin ACAO)", origin: "http://127.0.0.1:8085", secFetchSite: "same-origin", wantACAO: ""},
+			{name: "configured dev origin with cross-site fetch metadata", origin: "http://localhost:3000", secFetchSite: "cross-site", wantACAO: "http://localhost:3000"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				done := make(chan struct{}, 1)
+				server, svc := newSyncTestServer(t, 8085, func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+					done <- struct{}{}
+					return nil, errors.New("done")
+				})
+
+				req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+				req.Header.Set("Origin", tc.origin)
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+
+				server.Router().ServeHTTP(rec, req)
+
+				require.Equal(t, http.StatusAccepted, rec.Code)
+				assert.Equal(t, tc.wantACAO, rec.Header().Get("Access-Control-Allow-Origin"))
+				<-done
+				require.Eventually(t, func() bool {
+					return len(svc.ListActiveSyncJobs()) == 0
+				}, time.Second, 10*time.Millisecond)
+			})
+		}
+	})
+
+	t.Run("does not trust unbound loopback aliases on the same port", func(t *testing.T) {
+		var calls atomic.Int32
+		server, svc := newSyncTestServer(t, 8085, func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			calls.Add(1)
+			return nil, errors.New("should not run")
+		})
+
+		for _, alias := range []string{"http://[::1]:8085", "http://localhost:8085"} {
+			t.Run(alias, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+				req.Header.Set("Origin", alias)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+
+				server.Router().ServeHTTP(rec, req)
+
+				assert.Equal(t, http.StatusForbidden, rec.Code)
+				assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+			})
+		}
+		assert.Equal(t, int32(0), calls.Load())
+		assert.Empty(t, svc.ListAllSyncJobs())
+	})
+
+	t.Run("returns 400 for invalid provider and 404 for unknown job cancel", func(t *testing.T) {
+		server, _ := newSyncTestServer(t, 8085, func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return nil, errors.New("unused")
+		})
+
+		badReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"nope","dry_run":true}`))
+		badReq.Header.Set("Content-Type", "application/json")
+		badRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(badRec, badReq)
+		assert.Equal(t, http.StatusBadRequest, badRec.Code)
+
+		delReq := httptest.NewRequest(http.MethodDelete, "/api/sync/missing-job", nil)
+		delRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(delRec, delReq)
+		assert.Equal(t, http.StatusNotFound, delRec.Code)
+	})
+
+	t.Run("derives same-origin strictly per bound loopback host and skips non-loopback or zero port", func(t *testing.T) {
+		for _, tc := range []struct {
+			name           string
+			host           string
+			port           int
+			allowedOrigin  string
+			rejectedOrigin string
+		}{
+			{
+				name:           "IPv6 loopback allows [::1] and rejects 127.0.0.1",
+				host:           "::1",
+				port:           8085,
+				allowedOrigin:  "http://[::1]:8085",
+				rejectedOrigin: "http://127.0.0.1:8085",
+			},
+			{
+				name:           "expanded IPv6 loopback canonicalizes to [::1]",
+				host:           "0:0:0:0:0:0:0:1",
+				port:           8085,
+				allowedOrigin:  "http://[::1]:8085",
+				rejectedOrigin: "http://[0:0:0:0:0:0:0:1]:8085",
+			},
+			{
+				name:           "IPv4-mapped IPv6 loopback canonicalizes to 127.0.0.1",
+				host:           "::ffff:127.0.0.1",
+				port:           8085,
+				allowedOrigin:  "http://127.0.0.1:8085",
+				rejectedOrigin: "http://[::1]:8085",
+			},
+			{
+				name:           "HTTP default port 80 omits :80 for IPv4 loopback",
+				host:           "127.0.0.1",
+				port:           80,
+				allowedOrigin:  "http://127.0.0.1",
+				rejectedOrigin: "http://127.0.0.1:80",
+			},
+			{
+				name:           "HTTP default port 80 omits :80 for IPv6 loopback",
+				host:           "::1",
+				port:           80,
+				allowedOrigin:  "http://[::1]",
+				rejectedOrigin: "http://[::1]:80",
+			},
+			{
+				name:           "localhost bind allows localhost and rejects 127.0.0.1",
+				host:           "LOCALHOST",
+				port:           8085,
+				allowedOrigin:  "http://localhost:8085",
+				rejectedOrigin: "http://127.0.0.1:8085",
+			},
+			{
+				name:           "alternate IPv4 loopback allows 127.0.0.2 and rejects 127.0.0.1",
+				host:           "127.0.0.2",
+				port:           8085,
+				allowedOrigin:  "http://127.0.0.2:8085",
+				rejectedOrigin: "http://127.0.0.1:8085",
+			},
+			{
+				name:           "wildcard non-loopback does not auto-allow 0.0.0.0",
+				host:           "0.0.0.0",
+				port:           8085,
+				rejectedOrigin: "http://0.0.0.0:8085",
+			},
+			{
+				name:           "zero port before Start derives no same-origin entry",
+				host:           "127.0.0.1",
+				port:           0,
+				rejectedOrigin: "http://127.0.0.1:0",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				repo := storage.NewMockRepository()
+				logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+				done := make(chan struct{}, 1)
+				svc := service.NewSyncService(&config.Config{}, nil, repo, logger, map[string]service.ProviderFactory{
+					"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+						done <- struct{}{}
+						return nil, errors.New("stop")
+					},
+				})
+				srv := api.NewServer(api.Config{Host: tc.host, Port: tc.port}, repo, svc, nil, logger)
+
+				rejReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+				rejReq.Header.Set("Origin", tc.rejectedOrigin)
+				rejReq.Header.Set("Content-Type", "application/json")
+				rejRec := httptest.NewRecorder()
+				srv.Router().ServeHTTP(rejRec, rejReq)
+				assert.Equal(t, http.StatusForbidden, rejRec.Code)
+				assert.Empty(t, rejRec.Header().Get("Access-Control-Allow-Origin"))
+
+				if tc.allowedOrigin != "" {
+					okReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+					okReq.Header.Set("Origin", tc.allowedOrigin)
+					okReq.Header.Set("Content-Type", "application/json")
+					okRec := httptest.NewRecorder()
+					srv.Router().ServeHTTP(okRec, okReq)
+					require.Equal(t, http.StatusAccepted, okRec.Code)
+					assert.Empty(t, okRec.Header().Get("Access-Control-Allow-Origin"))
+					<-done
+					require.Eventually(t, func() bool {
+						return len(svc.ListActiveSyncJobs()) == 0
+					}, time.Second, 10*time.Millisecond)
+				}
+			})
+		}
+	})
+
+	t.Run("admits actual canonical same-origin after Start binds an OS-assigned port 0", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+		done := make(chan struct{}, 1)
+		svc := service.NewSyncService(&config.Config{}, nil, repo, logger, map[string]service.ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				done <- struct{}{}
+				return nil, errors.New("stop")
+			},
+		})
+		srv := api.NewServer(api.Config{Host: "127.0.0.1", Port: 0}, repo, svc, nil, logger)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.Start()
+		}()
+		require.Eventually(t, func() bool {
+			return srv.BoundAddr() != ""
+		}, 2*time.Second, 10*time.Millisecond)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+			<-errCh
+		})
+
+		sameOrigin := "http://" + srv.BoundAddr()
+		okReq, err := http.NewRequest(http.MethodPost, sameOrigin+"/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		require.NoError(t, err)
+		okReq.Header.Set("Origin", sameOrigin)
+		okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+		okReq.Header.Set("Content-Type", "application/json")
+		okResp, err := http.DefaultClient.Do(okReq)
+		require.NoError(t, err)
+		defer okResp.Body.Close()
+
+		require.Equal(t, http.StatusAccepted, okResp.StatusCode)
+		assert.Empty(t, okResp.Header.Get("Access-Control-Allow-Origin"))
+		<-done
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, time.Second, 10*time.Millisecond)
+
+		evilReq, err := http.NewRequest(http.MethodPost, sameOrigin+"/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+		require.NoError(t, err)
+		evilReq.Header.Set("Origin", "https://evil.example")
+		evilReq.Header.Set("Content-Type", "application/json")
+		evilResp, err := http.DefaultClient.Do(evilReq)
+		require.NoError(t, err)
+		defer evilResp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, evilResp.StatusCode)
 	})
 }

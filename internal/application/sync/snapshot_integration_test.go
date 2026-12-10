@@ -290,6 +290,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		require.NoError(t, err)
 		assert.Empty(t, drySnaps)
 		assert.Empty(t, txSvc.calls)
+		assert.False(t, store.IsProcessed("ORD-INT-1"))
 
 		// 2. Live sync captures pre-mutation snapshot and updates Monarch.
 		liveRes, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 7, Owner: "Bob"})
@@ -312,7 +313,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		assert.True(t, snaps[0].OwnerModified)
 
 		// 3. Undo restores original Monarch state and resets local dedup state.
-		undoSvc := &undo.Service{Monarch: undo.MonarchAdapter{Client: mClient}, Store: store}
+		undoSvc := &undo.Service{Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}), Store: store}
 		plan, err := undoSvc.Plan(ctx, undo.Options{OrderID: "ORD-INT-1"})
 		require.NoError(t, err)
 		applyRes, err := undoSvc.Apply(ctx, plan)
@@ -403,7 +404,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		assert.Len(t, txSvc.splits["TXN-SP"], 2)
 
 		txSvc.calls = nil
-		undoSvc := &undo.Service{Monarch: undo.MonarchAdapter{Client: mClient}, Store: store}
+		undoSvc := &undo.Service{Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}), Store: store}
 		plan, err := undoSvc.Plan(ctx, undo.Options{Last: true, Provider: "costco"})
 		require.NoError(t, err)
 		assert.Equal(t, "ORD-SPLIT-INT", plan.OrderID)
@@ -482,7 +483,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, 1, res2.ProcessedCount)
 
-		undoSvc := &undo.Service{Monarch: undo.MonarchAdapter{Client: mClient}, Store: store}
+		undoSvc := &undo.Service{Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}), Store: store}
 		plan, err := undoSvc.Plan(ctx, undo.Options{OrderID: "ORD-PEND-INT"})
 		require.NoError(t, err)
 		require.Len(t, plan.Actions, 1)
@@ -536,15 +537,29 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		}
 
 		orch := NewOrchestrator(prov, svcClients, store, reconciliationTestLogger())
-		_, err = orch.Run(ctx, Options{DryRun: false, LookbackDays: 7})
+		firstRes, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 7})
 		require.NoError(t, err)
+		assert.Equal(t, 1, firstRes.ProcessedCount)
+		assert.True(t, store.IsProcessed("ORD-FORCE-INT"))
 		assert.Equal(t, "cat-groc", txSvc.txns["TXN-F"].Category.ID)
 
-		// Force re-sync after Monarch already holds itemize's synced values.
-		_, err = orch.Run(ctx, Options{DryRun: false, LookbackDays: 7, Force: true})
+		// Repeat non-force run skips already processed orders with zero Monarch writes.
+		callsBeforeSkip := len(txSvc.calls)
+		skipRes, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 7, Force: false})
 		require.NoError(t, err)
+		assert.Equal(t, 0, skipRes.ProcessedCount)
+		assert.Equal(t, 1, skipRes.SkippedCount)
+		require.Len(t, skipRes.OrderReports, 1)
+		assert.Equal(t, OutcomeSkippedProcessed, skipRes.OrderReports[0].Outcome)
+		assert.Len(t, txSvc.calls, callsBeforeSkip)
 
-		undoSvc := &undo.Service{Monarch: undo.MonarchAdapter{Client: mClient}, Store: store}
+		// Force re-sync after Monarch already holds itemize's synced values.
+		forceRes, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 7, Force: true})
+		require.NoError(t, err)
+		assert.Equal(t, 1, forceRes.ProcessedCount)
+		assert.Equal(t, 0, forceRes.SkippedCount)
+
+		undoSvc := &undo.Service{Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}), Store: store}
 		plan, err := undoSvc.Plan(ctx, undo.Options{OrderID: "ORD-FORCE-INT"})
 		require.NoError(t, err)
 		_, err = undoSvc.Apply(ctx, plan)
@@ -604,7 +619,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		assert.Equal(t, "cat-home", txSvc.txns["TXN-R1"].Category.ID)
 		assert.Equal(t, "cat-home", txSvc.txns["TXN-R2"].Category.ID)
 
-		undoSvc := &undo.Service{Monarch: undo.MonarchAdapter{Client: mClient}, Store: store}
+		undoSvc := &undo.Service{Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}), Store: store}
 		plan, err := undoSvc.Plan(ctx, undo.Options{OrderID: "amazon-refund:RMA1"})
 		require.NoError(t, err)
 		assert.True(t, plan.HasSnapshots)
@@ -675,7 +690,7 @@ func TestSnapshotAndUndo_EndToEndWithSQLite(t *testing.T) {
 		assert.Equal(t, storage.SnapshotRoleMatched, snaps[0].Role)
 		assert.Equal(t, storage.SnapshotRoleRefund, snaps[1].Role)
 
-		undoSvc := &undo.Service{Monarch: undo.MonarchAdapter{Client: mClient}, Store: store}
+		undoSvc := &undo.Service{Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}), Store: store}
 		plan, err := undoSvc.Plan(ctx, undo.Options{OrderID: "WM-ORD-1"})
 		require.NoError(t, err)
 		applyRes, err := undoSvc.Apply(ctx, plan)

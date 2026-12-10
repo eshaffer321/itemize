@@ -8,6 +8,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -261,7 +262,7 @@ func (c *Consolidator) updatePrimaryTransaction(
 		if err == nil {
 			break
 		}
-		if attempt == maxAttempts || !isRetryableMonarchError(ctx, err) {
+		if attempt == maxAttempts || !clients.IsRetryableMonarchError(ctx, err) {
 			return nil, fmt.Errorf("failed to update transaction %s: %w", primary.ID, err)
 		}
 		c.logger.Warn("Transient transaction update failed; retrying",
@@ -294,7 +295,7 @@ func (c *Consolidator) updatePrimaryTransaction(
 			if tagErr == nil {
 				break
 			}
-			if attempt == maxAttempts || !isRetryableMonarchError(ctx, tagErr) {
+			if attempt == maxAttempts || !clients.IsRetryableMonarchError(ctx, tagErr) {
 				return nil, fmt.Errorf("failed to preserve tags on consolidated transaction %s: %w", primary.ID, tagErr)
 			}
 			c.logger.Warn("Transient consolidated tag update failed; retrying",

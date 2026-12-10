@@ -379,9 +379,6 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 		if o.consolidator != nil {
 			o.consolidator.SetRunID(o.runID)
 		}
-		if o.monarchAdapter != nil {
-			o.monarchAdapter.runID = o.runID
-		}
 		// Set up ledger storage for Walmart handler
 		if o.walmartHandler != nil {
 			o.walmartHandler.SetLedgerStorage(&ledgerStorageAdapter{repo: o.storage}, o.runID)

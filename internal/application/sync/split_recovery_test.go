@@ -198,7 +198,7 @@ func TestRun_RecoversInterruptedSplit(t *testing.T) {
 			assert.Len(t, record.Splits, 2)
 
 			ctx := context.Background()
-			svc := &undo.Service{Monarch: undo.MonarchAdapter{Client: f.client}, Store: f.store}
+			svc := &undo.Service{Monarch: clients.NewMonarchAdapter(f.client, clients.MonarchAdapterOptions{}), Store: f.store}
 			plan, err := svc.Plan(ctx, undo.Options{OrderID: interruptedOrderID})
 			require.NoError(t, err)
 			_, err = svc.Apply(ctx, plan)

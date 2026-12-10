@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmretry"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
@@ -58,7 +59,7 @@ func NewAuthProvider(opts AuthOptions) *AuthProvider {
 	// Treat the PKCE code+verifier exchange POST as credential-bearing so
 	// cross-origin redirects can never forward the code or code_verifier, even
 	// when a caller supplies a custom HTTPClient.
-	httpClient := wrapSafeHTTPClient(opts.HTTPClient, true, 30*time.Second)
+	httpClient := httpsec.WrapSafeClient(opts.HTTPClient, 30*time.Second, "OpenRouter", true)
 	return &AuthProvider{
 		authBaseURL: authBaseURL,
 		apiBaseURL:  apiBaseURL,
@@ -218,7 +219,7 @@ func callbackURLWithState(redirectURI, state string) (string, error) {
 }
 
 func (p *AuthProvider) buildAuthorizeURL(callbackURL, challenge string) (string, error) {
-	base, err := secureEndpointURL(p.authBaseURL, "", true)
+	base, err := openRouterEndpointURL(p.authBaseURL, "")
 	if err != nil {
 		return "", err
 	}
@@ -238,7 +239,7 @@ func (p *AuthProvider) buildAuthorizeURL(callbackURL, challenge string) (string,
 }
 
 func (p *AuthProvider) exchangeAuthorizationCode(ctx context.Context, code, codeVerifier, selectedModel string) (credentials.Record, error) {
-	endpoint, err := secureEndpointURL(p.apiBaseURL, openRouterExchangePath, true)
+	endpoint, err := openRouterEndpointURL(p.apiBaseURL, openRouterExchangePath)
 	if err != nil {
 		return credentials.Record{}, err
 	}
@@ -258,14 +259,14 @@ func (p *AuthProvider) exchangeAuthorizationCode(ctx context.Context, code, code
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return credentials.Record{}, fmt.Errorf("create OpenRouter token exchange request: %w", sanitizeTransportError(err))
+		return credentials.Record{}, fmt.Errorf("create OpenRouter token exchange request: %w", httpsec.SanitizeTransportError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	applyAttributionHeaders(req)
 
 	resp, err := p.httpClient.Do(req)
 	if err != nil {
-		return credentials.Record{}, fmt.Errorf("OpenRouter code exchange failed: %w", sanitizeTransportError(err))
+		return credentials.Record{}, fmt.Errorf("OpenRouter code exchange failed: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -619,8 +620,8 @@ func TestService_EdgeCasesAndApplyFailures(t *testing.T) {
 		assert.Contains(t, quoted, "...")
 	})
 
-	t.Run("MonarchAdapter handles nil client and SetTransactionTags empty slice", func(t *testing.T) {
-		adapter := MonarchAdapter{}
+	t.Run("shared MonarchAdapter handles nil client, nil tags, and no write retries", func(t *testing.T) {
+		adapter := clients.NewMonarchAdapter(nil, clients.MonarchAdapterOptions{})
 		_, err := adapter.GetTransaction(ctx, "1")
 		require.Error(t, err)
 		_, err = adapter.GetSplits(ctx, "1")
@@ -628,5 +629,38 @@ func TestService_EdgeCasesAndApplyFailures(t *testing.T) {
 		require.Error(t, adapter.UpdateTransaction(ctx, "1", &monarch.UpdateTransactionParams{}))
 		require.Error(t, adapter.UpdateSplits(ctx, "1", nil))
 		require.NoError(t, adapter.SetTransactionTags(ctx, "1"))
+
+		// Verify undo's MonarchAdapter wiring does not silently retry failed writes
+		// and passes a non-nil empty tag slice when clearing tags.
+		var gotTagSlice []string
+		tagCalls := 0
+		retryableErr := monarch.WrapError(monarch.ErrServerError, "SERVER_ERROR", "server error: 502 (Bad Gateway)")
+		tagAdapter := clients.NewMonarchAdapter(&monarch.Client{
+			Tags: &undoStubTagService{
+				setFn: func(_ context.Context, _ string, tagIDs ...string) error {
+					tagCalls++
+					gotTagSlice = tagIDs
+					return retryableErr
+				},
+			},
+		}, clients.MonarchAdapterOptions{})
+
+		err = tagAdapter.SetTransactionTags(ctx, "txn-undo")
+		require.ErrorIs(t, err, monarch.ErrServerError)
+		assert.Equal(t, 1, tagCalls, "undo must not expand write retries")
+		assert.NotNil(t, gotTagSlice, "nil tags must be normalized to non-nil empty slice")
+		assert.Empty(t, gotTagSlice)
 	})
+}
+
+type undoStubTagService struct {
+	setFn func(ctx context.Context, id string, tagIDs ...string) error
+}
+
+func (s *undoStubTagService) List(context.Context) ([]*monarch.Tag, error) { return nil, nil }
+func (s *undoStubTagService) Create(context.Context, string, string) (*monarch.Tag, error) {
+	return nil, nil
+}
+func (s *undoStubTagService) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
+	return s.setFn(ctx, id, tagIDs...)
 }

@@ -16,11 +16,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
@@ -47,14 +47,15 @@ func NewClient(apiKey string) *Client {
 
 // NewClientWithBaseURL creates an Anthropic client targeting baseURL (falling back to the default Anthropic endpoint when empty).
 func NewClientWithBaseURL(apiKey, baseURL string) *Client {
-	if strings.TrimSpace(baseURL) == "" {
-		baseURL = defaultBaseURL
+	trimmedURL := strings.TrimSpace(baseURL)
+	if trimmedURL == "" {
+		trimmedURL = defaultBaseURL
 	}
 	return &Client{
 		apiKey:     apiKey,
-		baseURL:    strings.TrimRight(baseURL, "/"),
+		baseURL:    strings.TrimRight(trimmedURL, "/"),
 		apiVersion: defaultAPIVersion,
-		httpClient: &http.Client{Timeout: defaultClientTimeout},
+		httpClient: httpsec.NewSafeClient(defaultClientTimeout, "Anthropic", strings.TrimSpace(apiKey) != ""),
 	}
 }
 
@@ -64,24 +65,20 @@ func (c *Client) Endpoint() string {
 	if c == nil {
 		return ""
 	}
-	trimmed := strings.TrimSpace(c.baseURL)
-	if trimmed == "" {
-		return ""
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "<invalid endpoint>"
-	}
-	cleaned := url.URL{
-		Scheme: strings.ToLower(u.Scheme),
-		Host:   u.Host,
-		Path:   strings.TrimRight(u.Path, "/"),
-	}
-	out := cleaned.String()
+	out := httpsec.FormatEndpoint(c.baseURL)
 	if strings.EqualFold(out, defaultBaseURL) {
 		return ""
 	}
 	return out
+}
+
+func (c *Client) endpointURL(suffix string) (string, error) {
+	return httpsec.SecureEndpointURL(c.baseURL, suffix, httpsec.EndpointOptions{
+		Label:              "Anthropic base URL",
+		SecretLabel:        "Anthropic API key",
+		HasSecret:          strings.TrimSpace(c.apiKey) != "",
+		DisallowRemoteHTTP: true,
+	})
 }
 
 // CheckOffline verifies that an Anthropic API key is configured without making
@@ -99,6 +96,11 @@ func (c *Client) CheckOffline() (string, error) {
 // CreateChatCompletion translates the request to Anthropic's Messages API,
 // posts it, and returns the response in the categorizer's vocabulary.
 func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.ChatCompletionRequest) (*categorizer.ChatCompletionResponse, error) {
+	endpoint, err := c.endpointURL("/messages")
+	if err != nil {
+		return nil, err
+	}
+
 	msgReq, prefilled := buildMessagesRequest(request)
 
 	requestBody, err := json.Marshal(msgReq)
@@ -106,9 +108,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/messages", bytes.NewBuffer(requestBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(requestBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to create request: %w", httpsec.SanitizeTransportError(err))
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("x-api-key", c.apiKey)
@@ -116,7 +118,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to make request: %w", err)
+		return nil, fmt.Errorf("failed to make request: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -135,16 +137,24 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 
 // HealthCheck verifies API key validity with a zero-token GET /models?limit=1 request.
 func (c *Client) HealthCheck(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/models?limit=1", nil)
+	endpoint, err := c.endpointURL("/models")
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
+		return err
 	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create request: %w", httpsec.SanitizeTransportError(err))
+	}
+	q := req.URL.Query()
+	q.Set("limit", "1")
+	req.URL.RawQuery = q.Encode()
 	req.Header.Set("x-api-key", c.apiKey)
 	req.Header.Set("anthropic-version", c.apiVersion)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to make request: %w", err)
+		return fmt.Errorf("failed to make request: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

@@ -94,7 +94,6 @@ func TestResolveAmazonAccount_RejectsPositionalAccountWhenFlagSet(t *testing.T) 
 func TestNewCostcoProviderWithLogger_MissingSavedConfigReturnsNotConfigured(t *testing.T) {
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", t.TempDir())
 	t.Setenv("COSTCO_EMAIL", "")
-	t.Setenv("COSTCO_PASSWORD", "")
 	t.Setenv("COSTCO_WAREHOUSE", "")
 
 	provider, err := NewCostcoProviderWithLogger(&config.Config{}, nil)
@@ -108,7 +107,6 @@ func TestNewCostcoProviderWithLogger_MissingSavedConfigFallsBackToAppConfig(t *t
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", t.TempDir())
 	cfg := &config.Config{}
 	cfg.Providers.Costco.Email = "member@example.com"
-	cfg.Providers.Costco.Password = "secret"
 	cfg.Providers.Costco.WarehouseNumber = "847"
 
 	provider, err := NewCostcoProviderWithLogger(cfg, nil)

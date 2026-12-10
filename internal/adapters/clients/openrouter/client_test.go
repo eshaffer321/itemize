@@ -62,6 +62,11 @@ func TestClient_DefaultsOfflineAndEndpoint(t *testing.T) {
 		})
 		assert.False(t, c.IsDefaultEndpoint())
 		assert.Equal(t, "https://proxy.example.com/api/v1", c.Endpoint())
+
+		bad := NewClientWithOptions("sk-or-v1-test", ClientOptions{
+			BaseURL: "http://user:secret@host:notaport/api/v1",
+		})
+		assert.Equal(t, "<invalid endpoint>", bad.Endpoint())
 	})
 
 	t.Run("rejects non-loopback plain HTTP", func(t *testing.T) {
@@ -396,8 +401,9 @@ func TestClient_ChatErrorTranslation(t *testing.T) {
 }
 
 func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
-	t.Run("newSafeHTTPClient strips Referer, enforces same-origin, and blocks https->http downgrade", func(t *testing.T) {
-		hc := newSafeHTTPClient(true, 0)
+	t.Run("client enforces redirect safety and preserves caller CheckRedirect", func(t *testing.T) {
+		c := NewClient("sk-or-v1-test")
+		hc := c.httpClient
 		require.NotNil(t, hc.CheckRedirect)
 
 		reqURL, _ := url.Parse("https://openrouter.ai/api/v1/key")
@@ -426,10 +432,6 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "10 redirects")
 
-		assert.Equal(t, "80", normalizedPort(&url.URL{Scheme: "http"}))
-		assert.Equal(t, "", normalizedPort(&url.URL{Scheme: "ftp"}))
-		assert.False(t, sameOrigin(nil, reqURL))
-
 		// Supplied HTTPClient preserves caller policy and still enforces OpenRouter redirect safety.
 		callerErr := errors.New("caller stricter check")
 		supplied := &http.Client{
@@ -437,14 +439,14 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 				return callerErr
 			},
 		}
-		wrapped := wrapSafeHTTPClient(supplied, true, 0)
-		assert.ErrorIs(t, wrapped.CheckRedirect(nextSame, via), callerErr)
-		err = wrapped.CheckRedirect(nextOther, via)
+		wrappedClient := NewClientWithOptions("sk-or-v1-test", ClientOptions{HTTPClient: supplied})
+		assert.ErrorIs(t, wrappedClient.httpClient.CheckRedirect(nextSame, via), callerErr)
+		err = wrappedClient.httpClient.CheckRedirect(nextOther, via)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "different origin")
 	})
 
-	t.Run("CreateChatCompletion rejects non-loopback plain HTTP and secureEndpointURL preserves encoded slashes", func(t *testing.T) {
+	t.Run("CreateChatCompletion rejects non-loopback plain HTTP and preserves encoded slashes", func(t *testing.T) {
 		c := NewClientWithOptions("sk-or-v1-secret", ClientOptions{
 			BaseURL: "http://remote.example.com/api/v1",
 		})
@@ -455,7 +457,7 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		assert.Contains(t, err.Error(), "unencrypted http://")
 		assert.NotContains(t, err.Error(), "sk-or-v1-secret")
 
-		u, err := secureEndpointURL("https://proxy.example.com/tenant%2Fblue/api/v1/", "/key", true)
+		u, err := openRouterEndpointURL("https://proxy.example.com/tenant%2Fblue/api/v1/", "/key")
 		require.NoError(t, err)
 		assert.Equal(t, "https://proxy.example.com/tenant%2Fblue/api/v1/key", u)
 	})
@@ -542,24 +544,28 @@ func TestClient_RedirectSafetyAndDiagnosticsEdges(t *testing.T) {
 		assert.Equal(t, "key valid ($10.00 key limit remaining)", paidC.OnlineDetail())
 	})
 
-	t.Run("sanitizeTransportError strips query strings and invalid redirect locations", func(t *testing.T) {
-		errWithQuery := &url.Error{
-			Op:  "Get",
-			URL: "https://openrouter.ai/api/v1/key?token=secret",
-			Err: errors.New("dial error"),
-		}
-		sanitized := sanitizeTransportError(errWithQuery)
-		assert.NotContains(t, sanitized.Error(), "secret")
-		assert.Contains(t, sanitized.Error(), "https://openrouter.ai/api/v1/key")
+	t.Run("CheckKey sanitizes query strings and invalid redirect locations in transport errors", func(t *testing.T) {
+		closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedURL := closedSrv.URL
+		closedSrv.Close()
 
-		errLoc := &url.Error{
-			Op:  "Get",
-			URL: "https://openrouter.ai/api/v1/key",
-			Err: errors.New("failed to parse Location header \"http://bad?code=secret\""),
-		}
-		sanitizedLoc := sanitizeTransportError(errLoc)
-		assert.NotContains(t, sanitizedLoc.Error(), "secret")
-		assert.Contains(t, sanitizedLoc.Error(), "invalid redirect Location header")
+		c := NewClientWithOptions("sk-or-v1-test", ClientOptions{BaseURL: closedURL + "/api/v1?token=secret"})
+		_, err := c.CheckKey(context.Background())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secret")
+		assert.Contains(t, err.Error(), "/api/v1/key")
+
+		badLocSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "/%zz?code=secret")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer badLocSrv.Close()
+
+		cLoc := NewClientWithOptions("sk-or-v1-test", ClientOptions{BaseURL: badLocSrv.URL + "/api/v1"})
+		_, err = cLoc.CheckKey(context.Background())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secret")
+		assert.Contains(t, err.Error(), "invalid redirect Location header")
 	})
 
 	t.Run("parseOpenRouterAPIError handles top-level message and string codes", func(t *testing.T) {

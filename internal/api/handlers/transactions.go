@@ -1,7 +1,7 @@
 package handlers
 
 import (
-	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -11,63 +11,69 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
+const (
+	defaultTransactionLimit    = 50
+	maxTransactionLimit        = 500
+	defaultTransactionDaysBack = 30
+	maxTransactionDaysBack     = 365
+)
+
 // TransactionsHandler handles transaction-related HTTP requests.
 type TransactionsHandler struct {
+	*Base
 	monarchClient *monarch.Client
 }
 
 // NewTransactionsHandler creates a new transactions handler.
 func NewTransactionsHandler(monarchClient *monarch.Client) *TransactionsHandler {
 	return &TransactionsHandler{
+		Base:          &Base{},
 		monarchClient: monarchClient,
 	}
 }
 
-// writeJSON writes a JSON response with the given status code.
-func (h *TransactionsHandler) writeJSON(w http.ResponseWriter, status int, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(data)
-}
-
-// writeError writes an error response with the given status code.
-func (h *TransactionsHandler) writeError(w http.ResponseWriter, status int, err dto.APIError) {
-	h.writeJSON(w, status, err)
-}
-
 // List handles GET /api/transactions - returns paginated list of transactions from Monarch.
 func (h *TransactionsHandler) List(w http.ResponseWriter, r *http.Request) {
-	// Parse query parameters
-	limit := ParseIntParam(r, "limit", 50)
+	limit := ParseIntParam(r, "limit", defaultTransactionLimit)
+	if limit <= 0 {
+		limit = defaultTransactionLimit
+	} else if limit > maxTransactionLimit {
+		limit = maxTransactionLimit
+	}
+
 	offset := ParseIntParam(r, "offset", 0)
+	if offset < 0 {
+		offset = 0
+	}
+
+	daysBack := ParseIntParam(r, "days_back", defaultTransactionDaysBack)
+	if daysBack <= 0 {
+		daysBack = defaultTransactionDaysBack
+	} else if daysBack > maxTransactionDaysBack {
+		daysBack = maxTransactionDaysBack
+	}
+
 	search := r.URL.Query().Get("search")
-	daysBack := ParseIntParam(r, "days_back", 30) // Default to last 30 days
 	pendingOnly := ParseBoolParam(r, "pending", false)
 
-	// Build query
 	query := h.monarchClient.Transactions.Query()
 
-	// Set date range
 	endDate := time.Now()
 	startDate := endDate.AddDate(0, 0, -daysBack)
 	query = query.Between(startDate, endDate)
 
-	// Apply search filter if provided
 	if search != "" {
 		query = query.Search(search)
 	}
 
-	// Apply pagination
 	query = query.Limit(limit).Offset(offset)
 
-	// Execute query
 	result, err := query.Execute(r.Context())
 	if err != nil {
-		h.writeError(w, http.StatusInternalServerError, dto.InternalError())
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
 
-	// Filter pending if requested
 	transactions := result.Transactions
 	if pendingOnly {
 		filtered := make([]*monarch.Transaction, 0)
@@ -79,7 +85,6 @@ func (h *TransactionsHandler) List(w http.ResponseWriter, r *http.Request) {
 		transactions = filtered
 	}
 
-	// Convert to response
 	response := dto.TransactionListResponse{
 		Transactions: make([]dto.TransactionResponse, 0, len(transactions)),
 		TotalCount:   result.TotalCount,
@@ -92,30 +97,29 @@ func (h *TransactionsHandler) List(w http.ResponseWriter, r *http.Request) {
 		response.Transactions = append(response.Transactions, toTransactionResponse(txn))
 	}
 
-	h.writeJSON(w, http.StatusOK, response)
+	h.WriteJSON(w, http.StatusOK, response)
 }
 
 // Get handles GET /api/transactions/{id} - returns a single transaction with details.
 func (h *TransactionsHandler) Get(w http.ResponseWriter, r *http.Request) {
 	transactionID := chi.URLParam(r, "id")
 	if transactionID == "" {
-		h.writeError(w, http.StatusBadRequest, dto.BadRequestError("transaction ID is required"))
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("transaction ID is required"))
 		return
 	}
 
-	// Fetch transaction details
 	details, err := h.monarchClient.Transactions.Get(r.Context(), transactionID)
 	if err != nil {
-		if err == monarch.ErrNotFound {
-			h.writeError(w, http.StatusNotFound, dto.NotFoundError("transaction"))
+		if errors.Is(err, monarch.ErrNotFound) {
+			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("transaction"))
 			return
 		}
-		h.writeError(w, http.StatusInternalServerError, dto.InternalError())
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
 
 	response := toTransactionDetailResponse(details)
-	h.writeJSON(w, http.StatusOK, response)
+	h.WriteJSON(w, http.StatusOK, response)
 }
 
 // toTransactionResponse converts a Monarch transaction to an API response.
