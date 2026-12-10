@@ -4,7 +4,7 @@ Thanks for your interest in contributing to `itemize`.
 
 ## Build from source
 
-`go.mod` targets Go `1.26.11` (Go 1.21+ downloads the required toolchain automatically when `GOTOOLCHAIN=auto`, the default).
+`go.mod` targets Go `1.26.12` (Go 1.21+ downloads the required toolchain automatically when `GOTOOLCHAIN=auto`, the default).
 
 ```bash
 git clone https://github.com/eshaffer321/itemize
