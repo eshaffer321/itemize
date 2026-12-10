@@ -17,28 +17,22 @@ import (
 	openrouterclient "github.com/eshaffer321/itemize/internal/adapters/clients/openrouter"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
-
-func unwrapRetryingChatClient(t *testing.T, client categorizer.ChatClient) categorizer.ChatClient {
-	t.Helper()
-	retrying, ok := client.(*RetryingChatClient)
-	require.True(t, ok, "expected *RetryingChatClient")
-	return retrying.Unwrap()
-}
 
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-func newTestChatClient(cfg *config.Config, logger *slog.Logger) (categorizer.ChatClient, string, error) {
-	_, model, client, warnings, err := SelectLLM(cfg)
+func selectTestChatBackend(t *testing.T, cfg *config.Config, logger *slog.Logger) (LLMClient, categorizer.BackendInfo, []string, error) {
+	t.Helper()
+	backend, warnings, _, err := SelectBackend(cfg, logger)
 	if err != nil {
-		return nil, "", err
+		return nil, categorizer.BackendInfo{}, warnings, err
 	}
-	for _, w := range warnings {
-		logger.Warn(w)
-	}
-	return NewRetryingChatClient(client, logger), model, nil
+	diag, ok := backend.(*chatDiagnosticBackend)
+	require.True(t, ok, "expected *chatDiagnosticBackend")
+	return diag.raw, backend.Info(), warnings, nil
 }
 
 // clearLLMEnv removes env vars that SelectBackend/SelectLLM consults and isolates
@@ -60,165 +54,165 @@ func clearLLMEnv(t *testing.T) {
 	t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
 }
 
-func TestNewChatClient_ExplicitOpenAI(t *testing.T) {
+func TestSelectBackend_ExplicitOpenAI(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		OpenAI:      config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 		Categorizer: config.CategorizerConfig{Provider: "openai"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
+	_, ok := raw.(*openaiclient.Client)
 	assert.True(t, ok, "expected openai client")
-	assert.Equal(t, "gpt-test", model)
+	assert.Equal(t, "gpt-test", info.Model)
 }
 
-func TestNewChatClient_ExplicitOpenAI_MissingKey(t *testing.T) {
+func TestSelectBackend_ExplicitOpenAI_MissingKey(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Categorizer: config.CategorizerConfig{Provider: "openai"},
 	}
 
-	_, _, err := newTestChatClient(cfg, discardLogger())
+	_, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "OPENAI_API_KEY")
 }
 
-func TestNewChatClient_ExplicitAnthropic(t *testing.T) {
+func TestSelectBackend_ExplicitAnthropic(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Anthropic:   config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
+	_, ok := raw.(*anthropicclient.Client)
 	assert.True(t, ok, "expected anthropic client")
-	assert.Equal(t, "claude-test", model)
+	assert.Equal(t, "claude-test", info.Model)
 }
 
-func TestNewChatClient_ExplicitAnthropic_DefaultsModelWhenMissing(t *testing.T) {
+func TestSelectBackend_ExplicitAnthropic_DefaultsModelWhenMissing(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Anthropic:   config.AnthropicConfig{APIKey: "anth-key"},
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
+	_, ok := raw.(*anthropicclient.Client)
 	assert.True(t, ok, "expected anthropic client")
-	assert.Equal(t, defaultAnthropicModel, model)
+	assert.Equal(t, defaultAnthropicModel, info.Model)
 }
 
-func TestNewChatClient_ExplicitAnthropic_MissingKey(t *testing.T) {
+func TestSelectBackend_ExplicitAnthropic_MissingKey(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
 	}
 
-	_, _, err := newTestChatClient(cfg, discardLogger())
+	_, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "ANTHROPIC_API_KEY")
 }
 
-func TestNewChatClient_UnknownProvider(t *testing.T) {
+func TestSelectBackend_UnknownProvider(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Categorizer: config.CategorizerConfig{Provider: "unknown-provider"},
 	}
 
-	_, _, err := newTestChatClient(cfg, discardLogger())
+	_, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "unknown categorizer provider")
 }
 
-func TestNewChatClient_AutoDetect_OpenAIOnly(t *testing.T) {
+func TestSelectBackend_AutoDetect_OpenAIOnly(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
+	_, ok := raw.(*openaiclient.Client)
 	assert.True(t, ok)
-	assert.Equal(t, "gpt-test", model)
+	assert.Equal(t, "gpt-test", info.Model)
 }
 
-func TestNewChatClient_AutoDetect_AnthropicOnly(t *testing.T) {
+func TestSelectBackend_AutoDetect_AnthropicOnly(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
+	_, ok := raw.(*anthropicclient.Client)
 	assert.True(t, ok)
-	assert.Equal(t, "claude-test", model)
+	assert.Equal(t, "claude-test", info.Model)
 }
 
-func TestNewChatClient_AutoDetect_AnthropicOnly_DefaultsModelWhenMissing(t *testing.T) {
+func TestSelectBackend_AutoDetect_AnthropicOnly_DefaultsModelWhenMissing(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
+	_, ok := raw.(*anthropicclient.Client)
 	assert.True(t, ok)
-	assert.Equal(t, defaultAnthropicModel, model)
+	assert.Equal(t, defaultAnthropicModel, info.Model)
 }
 
-func TestNewChatClient_AutoDetect_BothKeysPrefersOpenAI(t *testing.T) {
+func TestSelectBackend_AutoDetect_BothKeysPrefersOpenAI(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		OpenAI:    config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
+	_, ok := raw.(*openaiclient.Client)
 	assert.True(t, ok, "both keys set without explicit provider should default to openai")
-	assert.Equal(t, "gpt-test", model)
+	assert.Equal(t, "gpt-test", info.Model)
 }
 
-func TestNewChatClient_AutoDetect_NoKeys(t *testing.T) {
+func TestSelectBackend_AutoDetect_NoKeys(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{}
 
-	_, _, err := newTestChatClient(cfg, discardLogger())
+	_, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no LLM API key configured")
 }
 
-func TestNewChatClient_CaseInsensitiveProvider(t *testing.T) {
+func TestSelectBackend_CaseInsensitiveProvider(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Anthropic:   config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 		Categorizer: config.CategorizerConfig{Provider: "  Anthropic  "},
 	}
 
-	client, _, err := newTestChatClient(cfg, discardLogger())
+	raw, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
 
 	require.NoError(t, err)
-	_, ok := unwrapRetryingChatClient(t, client).(*anthropicclient.Client)
+	_, ok := raw.(*anthropicclient.Client)
 	assert.True(t, ok)
 }
 
@@ -260,7 +254,49 @@ func TestNewMonarchClient_MissingCookie(t *testing.T) {
 	assert.Contains(t, err.Error(), "MONARCH_TOKEN is no longer supported")
 }
 
-func TestNewClientsWithCache_InvalidRulesFailFast(t *testing.T) {
+func TestNewMonarchClient_DoesNotRequireLLMKey(t *testing.T) {
+	clearLLMEnv(t)
+	t.Setenv("MONARCH_COOKIE", "")
+
+	_, err := NewMonarchClient(&config.Config{}, discardLogger())
+	assert.Error(t, err, "missing MONARCH_COOKIE fails")
+
+	client, err := NewMonarchClient(&config.Config{
+		Monarch: config.MonarchConfig{Cookie: "sessionid=abc; csrftoken=xyz"},
+	}, discardLogger())
+	require.NoError(t, err)
+	assert.NotNil(t, client)
+}
+
+func TestCompileCategorizerRules(t *testing.T) {
+	rules, err := CompileCategorizerRules([]config.CategorizationRule{
+		{Contains: "dog food", Category: "Pets"},
+	})
+	require.NoError(t, err)
+	require.Len(t, rules, 1)
+	cat, ok := categorizer.FindRule(rules, categorizer.Item{Name: "Kirkland Dog Food"})
+	assert.True(t, ok)
+	assert.Equal(t, "pets", cat)
+}
+
+func TestEligibleCategories(t *testing.T) {
+	cats := []*monarch.TransactionCategory{
+		nil,
+		{ID: "dis", Name: "Old", IsDisabled: true},
+		{ID: "inc", Name: "Paycheck", Group: &monarch.CategoryGroup{Type: "income", Name: "Income"}},
+		{ID: "xfr", Name: "Transfer", Group: &monarch.CategoryGroup{Type: "transfer", Name: "Transfers"}},
+		{ID: "exc", Name: "Uncategorized", Group: &monarch.CategoryGroup{Type: "expense", Name: "Other"}},
+		{ID: "groc", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense", Name: " Food "}},
+		{ID: "pets", Name: "Pets"},
+	}
+	got := EligibleCategories(cats, []string{"  uncategorized "})
+	assert.Equal(t, []categorizer.Category{
+		{ID: "groc", Name: "Groceries", GroupName: "Food"},
+		{ID: "pets", Name: "Pets", GroupName: ""},
+	}, got)
+}
+
+func TestNewClientsWithOptions_InvalidRulesFailFast(t *testing.T) {
 	clearLLMEnv(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{
@@ -272,12 +308,12 @@ func TestNewClientsWithCache_InvalidRulesFailFast(t *testing.T) {
 		},
 	}
 
-	_, err := NewClientsWithCache(cfg, nil)
+	_, err := NewClientsWithOptions(cfg, ClientOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid categorizer rules")
 }
 
-func TestNewClientsWithCache_WiresRulesAndExcludeCategories(t *testing.T) {
+func TestNewClientsWithOptions_WiresRulesAndExcludeCategories(t *testing.T) {
 	clearLLMEnv(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{
@@ -291,13 +327,13 @@ func TestNewClientsWithCache_WiresRulesAndExcludeCategories(t *testing.T) {
 		},
 	}
 
-	c, err := NewClientsWithCache(cfg, nil)
+	c, err := NewClientsWithOptions(cfg, ClientOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"[TEMP] Amazon"}, c.ExcludeCategories)
 	assert.NotNil(t, c.Categorizer)
 }
 
-func TestNewClientsWithCache_WiresMaxFewShotExamples(t *testing.T) {
+func TestNewClientsWithOptions_WiresMaxFewShotExamples(t *testing.T) {
 	clearLLMEnv(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 
@@ -305,7 +341,7 @@ func TestNewClientsWithCache_WiresMaxFewShotExamples(t *testing.T) {
 		cfg := &config.Config{
 			OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 		}
-		c, err := NewClientsWithCache(cfg, nil)
+		c, err := NewClientsWithOptions(cfg, ClientOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, categorizer.DefaultMaxFewShotExamples, c.Categorizer.MaxFewShotExamples())
 	})
@@ -318,7 +354,7 @@ func TestNewClientsWithCache_WiresMaxFewShotExamples(t *testing.T) {
 				MaxFewShotExamples: &zero,
 			},
 		}
-		c, err := NewClientsWithCache(cfg, nil)
+		c, err := NewClientsWithOptions(cfg, ClientOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 0, c.Categorizer.MaxFewShotExamples())
 	})
@@ -331,20 +367,20 @@ func TestNewClientsWithCache_WiresMaxFewShotExamples(t *testing.T) {
 				MaxFewShotExamples: &custom,
 			},
 		}
-		c, err := NewClientsWithCache(cfg, nil)
+		c, err := NewClientsWithOptions(cfg, ClientOptions{})
 		require.NoError(t, err)
 		assert.Equal(t, 8, c.Categorizer.MaxFewShotExamples())
 	})
 }
 
-func TestNewClients_DefaultMemoryCache(t *testing.T) {
+func TestNewClientsWithOptions_DefaultMemoryCache(t *testing.T) {
 	clearLLMEnv(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{
 		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 	}
 
-	c, err := NewClients(cfg)
+	c, err := NewClientsWithOptions(cfg, ClientOptions{})
 	require.NoError(t, err)
 	assert.NotNil(t, c.Monarch)
 	assert.NotNil(t, c.Categorizer)
@@ -353,33 +389,33 @@ func TestNewClients_DefaultMemoryCache(t *testing.T) {
 
 	disabled := false
 	cfg.Monarch.IncludeOrderLinks = &disabled
-	cDisabled, err := NewClients(cfg)
+	cDisabled, err := NewClientsWithOptions(cfg, ClientOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, cDisabled.IncludeOrderLinks)
 	assert.False(t, *cDisabled.IncludeOrderLinks)
 }
 
-func TestSelectLLM_ReturnsWarningsWhenBothKeysSet(t *testing.T) {
+func TestSelectBackend_ReturnsWarningsWhenBothKeysSet(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		OpenAI:    config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 	}
 
-	provider, model, client, warnings, err := SelectLLM(cfg)
+	raw, info, warnings, err := selectTestChatBackend(t, cfg, discardLogger())
 	require.NoError(t, err)
-	assert.Equal(t, "openai", provider)
-	assert.Equal(t, "gpt-test", model)
-	assert.NotNil(t, client)
+	assert.Equal(t, "openai", info.Provider)
+	assert.Equal(t, "gpt-test", info.Model)
+	assert.NotNil(t, raw)
 	require.Len(t, warnings, 1)
 	assert.Contains(t, warnings[0], "CATEGORIZER_PROVIDER")
 
-	_, _, _, err = HealthCheckLLM(t.Context(), &config.Config{})
+	_, _, _, err = SelectBackend(&config.Config{}, discardLogger())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no LLM API key configured")
 }
 
-func TestNewClients_WiresMonarchSyncTagAndReviewSettings(t *testing.T) {
+func TestNewClientsWithOptions_WiresMonarchSyncTagAndReviewSettings(t *testing.T) {
 	clearLLMEnv(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	t.Setenv("MONARCH_SYNC_TAG", "")
@@ -394,7 +430,7 @@ func TestNewClients_WiresMonarchSyncTagAndReviewSettings(t *testing.T) {
 		},
 	}
 
-	c, err := NewClients(cfg)
+	c, err := NewClientsWithOptions(cfg, ClientOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, "itemized", c.SyncTag)
 	assert.Equal(t, config.DefaultSyncTagColor, c.SyncTagColor)
@@ -425,7 +461,7 @@ func TestWrapMonarchError_AndIsMonarchAuthError(t *testing.T) {
 	assert.Contains(t, serverErr.Error(), "failed to load Monarch categories")
 }
 
-func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
+func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	t.Run("auto-detect selects openai when custom OPENAI_BASE_URL is set without API key", func(t *testing.T) {
 		clearLLMEnv(t)
 		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1/")
@@ -433,12 +469,12 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 			OpenAI: config.OpenAIConfig{Model: "llama3.2"},
 		}
 
-		provider, model, client, warnings, err := SelectLLM(cfg)
+		raw, info, warnings, err := selectTestChatBackend(t, cfg, discardLogger())
 		require.NoError(t, err)
-		assert.Equal(t, "openai", provider)
-		assert.Equal(t, "llama3.2", model)
+		assert.Equal(t, "openai", info.Provider)
+		assert.Equal(t, "llama3.2", info.Model)
 		assert.Empty(t, warnings)
-		oa, ok := client.(*openaiclient.Client)
+		oa, ok := raw.(*openaiclient.Client)
 		require.True(t, ok)
 		assert.Equal(t, "http://localhost:11434/v1", oa.BaseURL())
 	})
@@ -450,12 +486,12 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 			Categorizer: config.CategorizerConfig{Provider: "openai"},
 		}
 
-		provider, model, client, warnings, err := SelectLLM(cfg)
+		raw, info, warnings, err := selectTestChatBackend(t, cfg, discardLogger())
 		require.NoError(t, err)
-		assert.Equal(t, "openai", provider)
-		assert.Equal(t, "qwen2.5", model)
+		assert.Equal(t, "openai", info.Provider)
+		assert.Equal(t, "qwen2.5", info.Model)
 		assert.Empty(t, warnings)
-		oa, ok := client.(*openaiclient.Client)
+		oa, ok := raw.(*openaiclient.Client)
 		require.True(t, ok)
 		assert.Equal(t, "http://127.0.0.1:1234/v1", oa.BaseURL())
 	})
@@ -467,7 +503,7 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 			Categorizer: config.CategorizerConfig{Provider: "openai"},
 		}
 
-		_, _, _, _, err := SelectLLM(cfg)
+		_, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "OPENAI_API_KEY")
 	})
@@ -478,7 +514,7 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 			OpenAI: config.OpenAIConfig{BaseURL: "ftp://user:supersecret@gateway.example/v1?api_key=leakme"},
 		}
 
-		_, _, _, _, err := SelectLLM(cfg)
+		_, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid OPENAI_BASE_URL")
 		assert.NotContains(t, err.Error(), "supersecret")
@@ -494,7 +530,7 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 			},
 		}
 
-		_, _, _, _, err := SelectLLM(cfg)
+		_, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "unencrypted http://")
 	})
@@ -506,10 +542,10 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 			Anthropic: config.AnthropicConfig{APIKey: "anth-key"},
 		}
 
-		provider, model, _, warnings, err := SelectLLM(cfg)
+		_, info, warnings, err := selectTestChatBackend(t, cfg, discardLogger())
 		require.NoError(t, err)
-		assert.Equal(t, "openai", provider)
-		assert.Equal(t, "llama3.2", model)
+		assert.Equal(t, "openai", info.Provider)
+		assert.Equal(t, "llama3.2", info.Model)
 		require.Len(t, warnings, 1)
 		assert.Contains(t, warnings[0], "OPENAI_BASE_URL")
 		assert.Contains(t, warnings[0], "CATEGORIZER_PROVIDER=anthropic")
@@ -521,12 +557,12 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 			Categorizer: config.CategorizerConfig{Provider: "  Claude-CLI  "},
 		}
 
-		provider, model, client, warnings, err := SelectLLM(cfg)
+		raw, info, warnings, err := selectTestChatBackend(t, cfg, discardLogger())
 		require.NoError(t, err)
-		assert.Equal(t, "claude-cli", provider)
-		assert.Equal(t, defaultClaudeCLIModel, model)
+		assert.Equal(t, "claude-cli", info.Provider)
+		assert.Equal(t, defaultClaudeCLIModel, info.Model)
 		assert.Empty(t, warnings)
-		cc, ok := client.(*claudecliclient.Client)
+		cc, ok := raw.(*claudecliclient.Client)
 		require.True(t, ok)
 		assert.Equal(t, claudecliclient.DefaultBinary, cc.Binary())
 	})
@@ -541,21 +577,17 @@ func TestSelectLLM_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 			Anthropic: config.AnthropicConfig{APIKey: "sk-anth"},
 		}
 
-		provider, model, client, warnings, err := SelectLLM(cfg)
+		raw, info, warnings, err := selectTestChatBackend(t, cfg, discardLogger())
 		require.NoError(t, err)
-		assert.Equal(t, "claude-cli", provider)
-		assert.Equal(t, "sonnet", model)
+		assert.Equal(t, "claude-cli", info.Provider)
+		assert.Equal(t, "sonnet", info.Model)
 		assert.Empty(t, warnings)
-		cc, ok := client.(*claudecliclient.Client)
+		cc, ok := raw.(*claudecliclient.Client)
 		require.True(t, ok)
 		assert.Equal(t, "/opt/bin/claude", cc.Binary())
 	})
 
-	t.Run("FormatEndpointForDisplay scrubs userinfo and query params", func(t *testing.T) {
-		assert.Equal(t, "http://localhost:11434/v1", FormatEndpointForDisplay("http://user:secret@localhost:11434/v1/?api_key=abc#frag"))
-		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("user:secret@localhost:11434/v1"))
-		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("localhost:11434/v1?api_key=abc"))
-		assert.Equal(t, "<invalid endpoint>", FormatEndpointForDisplay("http://user:secret@host:notaport/v1"))
+	t.Run("IsCustomOpenAIBaseURL distinguishes custom from default OpenAI endpoints", func(t *testing.T) {
 		assert.True(t, IsCustomOpenAIBaseURL("http://localhost:11434/v1"))
 		assert.False(t, IsCustomOpenAIBaseURL("https://api.openai.com/v1/"))
 		assert.False(t, IsCustomOpenAIBaseURL(""))
@@ -616,47 +648,47 @@ func TestNewClientsWithOptions_WiresDecisionsAndReviewThreshold(t *testing.T) {
 	})
 }
 
-func TestNewChatClient_ExplicitOpenRouter(t *testing.T) {
+func TestSelectBackend_ExplicitOpenRouter(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		OpenRouter:  config.OpenRouterConfig{APIKey: "sk-or-v1-test", Model: "anthropic/claude-haiku-4.5"},
 		Categorizer: config.CategorizerConfig{Provider: "openrouter"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 	require.NoError(t, err)
-	orClient, ok := unwrapRetryingChatClient(t, client).(*openrouterclient.Client)
+	orClient, ok := raw.(*openrouterclient.Client)
 	assert.True(t, ok, "expected openrouter client")
 	assert.Equal(t, openrouterclient.DefaultBaseURL, orClient.BaseURL())
-	assert.Equal(t, "anthropic/claude-haiku-4.5", model)
+	assert.Equal(t, "anthropic/claude-haiku-4.5", info.Model)
 }
 
-func TestNewChatClient_ExplicitGemini(t *testing.T) {
+func TestSelectBackend_ExplicitGemini(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Gemini:      config.GeminiConfig{APIKey: "AIza-test", Model: "gemini-flash-lite-latest"},
 		Categorizer: config.CategorizerConfig{Provider: "gemini"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 	require.NoError(t, err)
-	oaClient, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
+	oaClient, ok := raw.(*openaiclient.Client)
 	require.True(t, ok, "expected openai-compat client")
 	assert.Equal(t, defaultGeminiBaseURL, oaClient.BaseURL())
 	assert.Equal(t, 120*time.Second, oaClient.HTTPTimeout())
-	assert.Equal(t, "gemini-flash-lite-latest", model)
+	assert.Equal(t, "gemini-flash-lite-latest", info.Model)
 }
 
-func TestNewChatClient_AutoDetect_GeminiOnly(t *testing.T) {
+func TestSelectBackend_AutoDetect_GeminiOnly(t *testing.T) {
 	clearLLMEnv(t)
 	cfg := &config.Config{
 		Gemini: config.GeminiConfig{APIKey: "AIza-test"},
 	}
 
-	client, model, err := newTestChatClient(cfg, discardLogger())
+	raw, info, _, err := selectTestChatBackend(t, cfg, discardLogger())
 	require.NoError(t, err)
-	oaClient, ok := unwrapRetryingChatClient(t, client).(*openaiclient.Client)
+	oaClient, ok := raw.(*openaiclient.Client)
 	require.True(t, ok, "expected openai-compat client")
 	assert.Equal(t, defaultGeminiBaseURL, oaClient.BaseURL())
-	assert.Equal(t, defaultGeminiModel, model)
+	assert.Equal(t, defaultGeminiModel, info.Model)
 }

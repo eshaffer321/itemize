@@ -170,7 +170,7 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 			if err != nil {
 				return doctor.MonarchStatus{}, fmt.Errorf("monarch API rejected session or failed: %w", err)
 			}
-			eligible := sync.FilterMonarchCategories(cats, cfg.Categorizer.ExcludeCategories)
+			eligible := clients.EligibleCategories(cats, cfg.Categorizer.ExcludeCategories)
 			var household *monarch.Household
 			if cfg.HasAnyOwnerConfigured() {
 				hh, hhErr := mClient.Household.Get(ctx)

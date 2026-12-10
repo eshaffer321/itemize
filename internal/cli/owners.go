@@ -48,7 +48,7 @@ func RunOwnersWithConfig(
 		OwnersPath: ownersPath,
 		Config:     cfg,
 		GetHousehold: func(hctx context.Context, c *config.Config) (*monarch.Household, error) {
-			mClient, err := clients.NewMonarchOnly(c, logger)
+			mClient, err := clients.NewMonarchClient(c, logger)
 			if err != nil {
 				return nil, err
 			}

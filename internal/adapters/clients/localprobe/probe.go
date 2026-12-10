@@ -25,7 +25,7 @@ import (
 	"syscall"
 	"time"
 
-	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 )
 
 // Kind identifies a supported local LLM server runtime.
@@ -156,13 +156,13 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, srv.ProbeURL, nil)
 	if err != nil {
-		srv.Err = fmt.Errorf("failed to build probe request: %w", sanitizeTransportError(err))
+		srv.Err = fmt.Errorf("failed to build probe request: %w", httpsec.SanitizeTransportError(err))
 		return srv
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		srv.Err = sanitizeTransportError(err)
+		srv.Err = httpsec.SanitizeTransportError(err)
 		return srv
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -311,7 +311,7 @@ func parseLoopbackURL(raw string) (*url.URL, error) {
 	if u.User != nil {
 		return nil, errors.New("must not include userinfo credentials")
 	}
-	if !openaiclient.IsLoopbackHost(u.Hostname()) {
+	if !httpsec.IsLoopbackHost(u.Hostname()) {
 		return nil, fmt.Errorf("refusing non-loopback host %q", u.Hostname())
 	}
 	return u, nil
@@ -564,25 +564,4 @@ func hasCapability(caps []string, target string) bool {
 		}
 	}
 	return false
-}
-
-func sanitizeTransportError(err error) error {
-	var urlErr *url.Error
-	if errors.As(err, &urlErr) {
-		cleanedURL := "<redacted>"
-		if parsed, parseErr := url.Parse(urlErr.URL); parseErr == nil && parsed.Scheme != "" && parsed.Host != "" {
-			cleaned := url.URL{
-				Scheme: parsed.Scheme,
-				Host:   parsed.Host,
-				Path:   parsed.Path,
-			}
-			cleanedURL = cleaned.String()
-		}
-		return &url.Error{
-			Op:  urlErr.Op,
-			URL: cleanedURL,
-			Err: urlErr.Err,
-		}
-	}
-	return err
 }

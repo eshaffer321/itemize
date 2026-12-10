@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
@@ -121,16 +121,6 @@ type ClientOptions struct {
 	Logger *slog.Logger
 }
 
-func NewClients(cfg *config.Config) (*Clients, error) {
-	return NewClientsWithOptions(cfg, ClientOptions{})
-}
-
-// NewClientsWithCache builds Monarch and categorizer clients, using cache when
-// non-nil (falling back to an in-memory cache otherwise).
-func NewClientsWithCache(cfg *config.Config, cache categorizer.Cache) (*Clients, error) {
-	return NewClientsWithOptions(cfg, ClientOptions{Cache: cache})
-}
-
 // NewClientsWithOptions builds Monarch and categorizer clients with optional
 // persistent cache and structured logger injection.
 func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, error) {
@@ -220,6 +210,38 @@ func CompileCategorizerRules(cfgRules []config.CategorizationRule) ([]categorize
 	return categorizer.CompileRules(specs)
 }
 
+// EligibleCategories filters Monarch categories down to active, non-excluded
+// expense categories (dropping income/transfer groups) suitable for retail item
+// categorization. Same rules the sync orchestrator applies.
+func EligibleCategories(categories []*monarch.TransactionCategory, excluded []string) []categorizer.Category {
+	excludeSet := make(map[string]struct{}, len(excluded))
+	for _, name := range excluded {
+		if key := strings.ToLower(strings.TrimSpace(name)); key != "" {
+			excludeSet[key] = struct{}{}
+		}
+	}
+
+	result := make([]categorizer.Category, 0, len(categories))
+	for _, cat := range categories {
+		if cat == nil || cat.IsDisabled {
+			continue
+		}
+		var groupName string
+		if cat.Group != nil {
+			groupType := strings.ToLower(strings.TrimSpace(cat.Group.Type))
+			if groupType == "income" || groupType == "transfer" {
+				continue
+			}
+			groupName = strings.TrimSpace(cat.Group.Name)
+		}
+		if _, isExcluded := excludeSet[strings.ToLower(strings.TrimSpace(cat.Name))]; isExcluded {
+			continue
+		}
+		result = append(result, categorizer.Category{ID: cat.ID, Name: cat.Name, GroupName: groupName})
+	}
+	return result
+}
+
 // NewMonarchClient authenticates with a browser-copied session cookie. Monarch
 // no longer accepts the legacy bearer token (MONARCH_TOKEN), so a cookie is
 // required. See README for how to copy MONARCH_COOKIE.
@@ -237,26 +259,6 @@ func NewMonarchClient(cfg *config.Config, baseLogger *slog.Logger) (*monarch.Cli
 	return monarch.NewClientWithCookie(cookie)
 }
 
-// SelectLLM resolves the configured LLM provider, model, concrete client, and any
-// non-fatal selection warnings without making network calls.
-//
-// Selection is delegated to SelectBackend and unwrapped for legacy ChatClient/LLMClient callers.
-func SelectLLM(cfg *config.Config) (provider, model string, client LLMClient, warnings []string, err error) {
-	backend, warnings, _, err := SelectBackend(cfg, nil)
-	if err != nil {
-		return "", "", nil, warnings, err
-	}
-	info := backend.Info()
-	type llmUnwrapper interface {
-		unwrapLLMClient() LLMClient
-	}
-	u, ok := backend.(llmUnwrapper)
-	if !ok || u.unwrapLLMClient() == nil {
-		return info.Provider, info.Model, nil, warnings, fmt.Errorf("provider %q does not implement legacy LLMClient (use SelectBackend)", info.Provider)
-	}
-	return info.Provider, info.Model, u.unwrapLLMClient(), warnings, nil
-}
-
 // ValidateOpenAIBaseURL validates an optional OPENAI_BASE_URL value without
 // echoing raw credential-bearing inputs in errors.
 func ValidateOpenAIBaseURL(raw string) error {
@@ -270,67 +272,30 @@ func IsCustomOpenAIBaseURL(raw string) bool {
 	return err == nil && isCustom
 }
 
-// FormatEndpointForDisplay returns a sanitized URL string (without embedded
-// userinfo, query parameters, or fragments) suitable for diagnostic output.
-func FormatEndpointForDisplay(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "<invalid endpoint>"
-	}
-	cleaned := url.URL{
-		Scheme: strings.ToLower(u.Scheme),
-		Host:   u.Host,
-		Path:   strings.TrimRight(u.Path, "/"),
-	}
-	return cleaned.String()
-}
-
 func resolveOpenAIBaseURL(raw string, hasAPIKey bool) (normalized string, isCustom bool, err error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", false, nil
 	}
-	u, parseErr := url.Parse(trimmed)
-	if parseErr != nil || (strings.ToLower(u.Scheme) != "http" && strings.ToLower(u.Scheme) != "https") || u.Host == "" {
+	normalized, err = httpsec.SecureEndpointURL(trimmed, "", httpsec.EndpointOptions{
+		Label:       "OPENAI_BASE_URL",
+		SecretLabel: "OPENAI_API_KEY",
+		HasSecret:   hasAPIKey,
+	})
+	if err != nil {
+		return "", false, err
+	}
+	u, parseErr := url.Parse(normalized)
+	if parseErr != nil {
 		return "", false, errors.New("invalid OPENAI_BASE_URL: must be an http:// or https:// URL with a host")
 	}
-	if strings.EqualFold(u.Scheme, "http") && !openaiclient.IsLoopbackHost(u.Hostname()) {
-		if hasAPIKey {
-			return "", false, errors.New("invalid OPENAI_BASE_URL: refusing to send OPENAI_API_KEY over unencrypted http:// — use https:// or unset OPENAI_API_KEY for keyless local endpoints")
-		}
-		if u.User != nil || u.RawQuery != "" {
-			return "", false, errors.New("invalid OPENAI_BASE_URL: refusing to send credentials or query parameters over unencrypted http:// — use https:// for remote endpoints")
-		}
-	}
-	cleaned := *u
-	cleaned.Scheme = strings.ToLower(cleaned.Scheme)
-	cleaned.Path = strings.TrimRight(cleaned.Path, "/")
-	cleaned.Fragment = ""
-	normalized = cleaned.String()
 	isDefault := strings.EqualFold(u.Scheme, "https") &&
 		strings.EqualFold(u.Host, "api.openai.com") &&
 		strings.TrimRight(u.Path, "/") == "/v1" &&
+		u.User == nil &&
 		u.RawQuery == "" &&
 		u.Fragment == ""
 	return normalized, !isDefault, nil
-}
-
-// HealthCheckLLM resolves the configured LLM backend and performs a zero-token
-// API health check to confirm key validity.
-func HealthCheckLLM(ctx context.Context, cfg *config.Config) (provider, model string, warnings []string, err error) {
-	backend, warnings, _, err := SelectBackend(cfg, nil)
-	if err != nil {
-		return "", "", warnings, err
-	}
-	info := backend.Info()
-	if err := backend.HealthCheck(ctx); err != nil {
-		return info.Provider, info.Model, warnings, err
-	}
-	return info.Provider, info.Model, warnings, nil
 }
 
 func errMissingKey(provider string) error {

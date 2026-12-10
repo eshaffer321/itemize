@@ -189,7 +189,7 @@ func (o *Orchestrator) fetchCategories(ctx context.Context) ([]categorizer.Categ
 		return nil, nil, clients.WrapMonarchError("load Monarch categories", err)
 	}
 
-	catCategories := FilterMonarchCategories(categories, o.clients.ExcludeCategories)
+	catCategories := clients.EligibleCategories(categories, o.clients.ExcludeCategories)
 	o.logger.Debug("Loaded categories",
 		"total", len(categories),
 		"eligible", len(catCategories),
@@ -324,12 +324,6 @@ func findMonarchTagByName(tags []*monarch.Tag, target string) *monarch.Tag {
 		}
 	}
 	return ciMatch
-}
-
-// FilterMonarchCategories filters Monarch categories down to active, non-excluded
-// expense categories suitable for retail item categorization.
-func FilterMonarchCategories(categories []*monarch.TransactionCategory, excluded []string) []categorizer.Category {
-	return clients.EligibleCategories(categories, excluded)
 }
 
 type orderFetchSummary struct {

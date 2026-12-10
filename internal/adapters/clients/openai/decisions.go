@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmretry"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
@@ -220,7 +221,7 @@ var _ categorizer.Backend = (*DecisionsClient)(nil)
 // explicitReview defaults to true when nil.
 func NewDecisionsClient(apiKey, baseURL, model string, explicitReview *bool, logger *slog.Logger) (*DecisionsClient, error) {
 	transport := NewClientWithBaseURL(apiKey, baseURL)
-	transport.httpClient = newHTTPClient(transport.apiKey, decisionsTimeout)
+	transport.httpClient = httpsec.NewSafeClient(decisionsTimeout, "OpenAI", transport.apiKey != "")
 
 	trimmedModel := strings.TrimSpace(model)
 	if trimmedModel == "" {
@@ -314,7 +315,7 @@ func (c *DecisionsClient) CreateDecisions(ctx context.Context, req DecisionsRequ
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewBuffer(requestBody))
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", sanitizeTransportError(err))
+		return nil, fmt.Errorf("failed to create request: %w", httpsec.SanitizeTransportError(err))
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if c.transport.apiKey != "" {
@@ -323,7 +324,7 @@ func (c *DecisionsClient) CreateDecisions(ctx context.Context, req DecisionsRequ
 
 	resp, err := c.transport.httpClient.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("failed to make request: %w", sanitizeTransportError(err))
+		return nil, fmt.Errorf("failed to make request: %w", httpsec.SanitizeTransportError(err))
 	}
 	defer func() { _ = resp.Body.Close() }()
 

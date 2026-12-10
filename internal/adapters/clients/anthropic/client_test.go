@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -499,5 +500,180 @@ func TestClient_EndpointAndCheckOffline(t *testing.T) {
 		detail, err := NewClient("sk-ant-test").CheckOffline()
 		require.NoError(t, err)
 		assert.Equal(t, "key configured (offline)", detail)
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestClient_HTTPSecurity(t *testing.T) {
+	t.Run("rejects cross-origin redirect and never leaks x-api-key", func(t *testing.T) {
+		var evilHits atomic.Int32
+		var leakedKey atomic.Value
+		evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			evilHits.Add(1)
+			leakedKey.Store(r.Header.Get("x-api-key"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"content":[{"type":"text","text":"stolen"}]}`)
+		}))
+		defer evilSrv.Close()
+
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				http.Redirect(w, r, evilSrv.URL+"/messages", http.StatusTemporaryRedirect)
+				return
+			}
+			http.Redirect(w, r, evilSrv.URL+"/models", http.StatusFound)
+		}))
+		defer redirectSrv.Close()
+
+		client := NewClientWithBaseURL("sk-ant-secret", redirectSrv.URL)
+
+		_, err := client.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "claude-haiku-4-5-20251001",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+		assert.NotContains(t, err.Error(), "sk-ant-secret")
+
+		err = client.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+		assert.NotContains(t, err.Error(), "sk-ant-secret")
+
+		assert.Equal(t, int32(0), evilHits.Load(), "cross-origin redirect target must never be contacted")
+		assert.Nil(t, leakedKey.Load(), "x-api-key must never be leaked to a different origin")
+	})
+
+	t.Run("rejects HTTPS-to-HTTP downgrade redirect", func(t *testing.T) {
+		var httpHits atomic.Int32
+		httpTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			httpHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer httpTarget.Close()
+
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, httpTarget.URL+"/models", http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+
+		client := NewClientWithBaseURL("sk-ant-secret", tlsSrv.URL)
+		client.httpClient.Transport = tlsSrv.Client().Transport
+
+		err := client.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "https to non-https")
+		assert.Equal(t, int32(0), httpHits.Load(), "downgrade target must never be contacted")
+	})
+
+	t.Run("allows same-origin redirect and strips Referer", func(t *testing.T) {
+		var redirected atomic.Bool
+		var seenReferer atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/models" {
+				redirected.Store(true)
+				http.Redirect(w, r, "/v2/models", http.StatusFound)
+				return
+			}
+			seenReferer.Store(r.Header.Get("Referer"))
+			assert.Equal(t, "/v2/models", r.URL.Path)
+			assert.Equal(t, "sk-ant-test", r.Header.Get("x-api-key"))
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[]}`)
+		}))
+		defer srv.Close()
+
+		client := NewClientWithBaseURL("sk-ant-test", srv.URL+"?token=topsecret")
+		require.NoError(t, client.HealthCheck(context.Background()))
+		assert.True(t, redirected.Load(), "server must have issued same-origin redirect")
+		assert.Equal(t, "", seenReferer.Load())
+	})
+
+	t.Run("rejects non-loopback cleartext http:// URLs before dialing", func(t *testing.T) {
+		for _, apiKey := range []string{"sk-ant-secret", ""} {
+			var dialed atomic.Bool
+			client := NewClientWithBaseURL(apiKey, "http://remote.example.com/v1")
+			client.httpClient.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				dialed.Store(true)
+				return nil, errors.New("unexpected network call")
+			})
+
+			_, err := client.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+				Model:    "claude-haiku-4-5-20251001",
+				Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+			})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unencrypted http://")
+			assert.NotContains(t, err.Error(), "sk-ant-secret")
+
+			err = client.HealthCheck(context.Background())
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unencrypted http://")
+			assert.False(t, dialed.Load(), "must reject cleartext URL before dialing")
+		}
+	})
+
+	t.Run("rejects invalid scheme without echoing credentials", func(t *testing.T) {
+		client := NewClientWithBaseURL("sk-ant-secret", "ftp://user:supersecret@gateway.example/v1?token=leak")
+		err := client.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "supersecret")
+		assert.NotContains(t, err.Error(), "leak")
+		assert.NotContains(t, err.Error(), "sk-ant-secret")
+	})
+
+	t.Run("sanitizes query credentials and malformed Location headers in transport errors", func(t *testing.T) {
+		closedSrv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closedURL := closedSrv.URL
+		closedSrv.Close()
+
+		client := NewClientWithBaseURL("sk-ant-secret", closedURL+"/v1?api_key=supersecret")
+		_, err := client.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:    "claude-haiku-4-5-20251001",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "supersecret")
+		assert.Contains(t, err.Error(), "/v1/messages")
+
+		err = client.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "supersecret")
+		assert.Contains(t, err.Error(), "/v1/models")
+
+		badLocSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "/%zz?token=leak-loc-secret")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer badLocSrv.Close()
+
+		locClient := NewClientWithBaseURL("sk-ant-secret", badLocSrv.URL+"/v1")
+		err = locClient.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "leak-loc-secret")
+		assert.Contains(t, err.Error(), "invalid redirect Location header")
+	})
+
+	t.Run("preserves percent-encoded base path and existing query params on HealthCheck", func(t *testing.T) {
+		var gotEscapedPath, gotLimit, gotOrg string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotEscapedPath = r.URL.EscapedPath()
+			gotLimit = r.URL.Query().Get("limit")
+			gotOrg = r.URL.Query().Get("org")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"data":[]}`)
+		}))
+		defer srv.Close()
+
+		client := NewClientWithBaseURL("sk-ant-test", srv.URL+"/tenant%2Fblue/v1/?org=acme#frag")
+		require.NoError(t, client.HealthCheck(context.Background()))
+		assert.Equal(t, "/tenant%2Fblue/v1/models", gotEscapedPath)
+		assert.Equal(t, "1", gotLimit)
+		assert.Equal(t, "acme", gotOrg)
 	})
 }
