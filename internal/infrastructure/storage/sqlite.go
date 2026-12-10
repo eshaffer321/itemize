@@ -773,6 +773,33 @@ func (s *Storage) GetStats() (*Stats, error) {
 	return stats, nil
 }
 
+// FailedOrderTotals returns the latest failed orders that have no open or
+// dismissed unmatched row. The existing claims path handles open rows.
+func (s *Storage) FailedOrderTotals(provider, failureMarker string) ([]FailedOrderTotal, error) {
+	rows, err := s.db.Query(`
+		SELECT r.order_id, r.order_date, r.order_total FROM processing_records r
+		WHERE LOWER(r.provider) = LOWER(?) AND r.status = 'failed' AND r.dry_run = 0
+		  AND instr(r.error_message, ?) = 1
+		  AND NOT EXISTS (
+			SELECT 1 FROM unmatched_orders u WHERE u.order_id = r.order_id AND u.state IN ('open', 'dismissed')
+		  )
+		ORDER BY r.order_id
+	`, provider, failureMarker)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var totals []FailedOrderTotal
+	for rows.Next() {
+		var total FailedOrderTotal
+		if err := rows.Scan(&total.OrderID, &total.OrderDate, &total.OrderTotal); err != nil {
+			return nil, err
+		}
+		totals = append(totals, total)
+	}
+	return totals, rows.Err()
+}
+
 // UnfinishedMergeOrderIDs returns the orders whose record keeps an unfinished
 // merge of their charges, ordered by order ID.
 func (s *Storage) UnfinishedMergeOrderIDs() ([]string, error) {

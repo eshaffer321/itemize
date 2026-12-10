@@ -54,6 +54,10 @@ type OrderRepository interface {
 	// (success or provisional, non-dry-run) currently owns, ordered by order ID.
 	TransactionClaims() ([]TransactionClaim, error)
 
+	// FailedOrderTotals returns unsynced order totals with a matching stored
+	// failure marker, excluding dismissed or already-tracked unmatched rows.
+	FailedOrderTotals(provider, failureMarker string) ([]FailedOrderTotal, error)
+
 	// UnfinishedMergeOrderIDs returns the orders whose record keeps an
 	// unfinished merge of their charges (MultiDeliveryInfo.UnfinishedMerge),
 	// ordered by order ID.

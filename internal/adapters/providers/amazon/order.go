@@ -19,6 +19,9 @@ var ErrPaymentPending = errors.New("payment pending: order has not been charged 
 // no bank transaction exists in Monarch to match against.
 var ErrGiftCardOrder = errors.New("no bank charges found (order paid entirely with gift cards/points)")
 
+// TransactionsUnavailable marks stored transaction-fetch failures as distinct from unbilled orders.
+const TransactionsUnavailable = "Amazon transactions unavailable"
+
 // Order wraps a ParsedOrder to implement the providers.Order interface
 type Order struct {
 	parsedOrder     *ParsedOrder

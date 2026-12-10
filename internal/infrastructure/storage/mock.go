@@ -125,6 +125,23 @@ func (m *MockRepository) ClearUnfinishedMerge(orderID, mergedID string) error {
 	return nil
 }
 
+// FailedOrderTotals returns failed order totals not represented by unmatched rows.
+func (m *MockRepository) FailedOrderTotals(provider, failureMarker string) ([]FailedOrderTotal, error) {
+	var totals []FailedOrderTotal
+	for _, r := range m.records {
+		if r.DryRun || r.Status != "failed" || !strings.EqualFold(r.Provider, provider) || !strings.HasPrefix(r.ErrorMessage, failureMarker) {
+			continue
+		}
+		state := m.unmatchedOrders[r.OrderID].State
+		if state == UnmatchedStateOpen || state == UnmatchedStateDismissed {
+			continue
+		}
+		totals = append(totals, FailedOrderTotal{OrderID: r.OrderID, OrderDate: r.OrderDate, OrderTotal: r.OrderTotal})
+	}
+	sort.Slice(totals, func(i, j int) bool { return totals[i].OrderID < totals[j].OrderID })
+	return totals, nil
+}
+
 // UnfinishedMergeOrderIDs returns the orders whose record keeps an unfinished merge.
 func (m *MockRepository) UnfinishedMergeOrderIDs() ([]string, error) {
 	var ids []string

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	amazongo "github.com/eshaffer321/amazon-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
@@ -686,6 +687,51 @@ func TestClaims_VanishedChargeDoesNotTakeNewerOrdersTransaction(t *testing.T) {
 		assert.Equal(t, "TX", f.owner("OLD"))
 		assert.Equal(t, "TX-2", f.owner("NEW"))
 	})
+}
+
+// A previously failed Amazon fetch still competes with a vanished charge when
+// a later sync does not fetch the failed order.
+func TestClaims_VanishedChargeContestedByPriorAmazonFetchFailure(t *testing.T) {
+	f := newClaimFixture(t)
+	ctx := context.Background()
+	f.prov.name, f.prov.display = "amazon", "Amazon"
+	old := f.order("OLD", 0).(*mockSimpleOrder)
+	old.providerName = "amazon"
+	f.addTx("PENDING", 0, true)
+	f.txSvc.txns["PENDING"].Merchant.Name = "Amazon"
+	f.sync(Options{}, old)
+	require.Equal(t, "PENDING", f.owner("OLD"))
+
+	client := transactionFailureClient{
+		orders: []*amazongo.Order{{ID: "NEW", Date: f.date.AddDate(0, 0, 3), Total: 110}},
+		err:    errors.New("request failed"),
+	}
+	orders, err := amazonprovider.NewProviderWithClient(reconciliationTestLogger(), nil, client).FetchOrders(ctx, providers.FetchOptions{})
+	require.NoError(t, err)
+	f.prov.orders = orders
+	res, err := f.orch.Run(ctx, Options{LookbackDays: 14})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.ErrorCount)
+	unmatched, err := f.store.GetUnmatchedOrder("NEW")
+	require.NoError(t, err)
+	require.Nil(t, unmatched, "a failed read isn't a pending payment")
+
+	f.post("PENDING", "POSTED", 3, false)
+	f.txSvc.txns["POSTED"].Merchant.Name = "Amazon"
+	res = f.sync(Options{}, old)
+	assert.Contains(t, reportFor(t, res, "OLD").Reason, "order NEW")
+	assert.Equal(t, "PENDING", f.owner("OLD"))
+	assert.Empty(t, f.txSvc.calls, "do not categorize the competing charge")
+	assert.Contains(t, reportFor(t, res, "OLD").Reason, "whose charge lookup failed")
+
+	// When the provider can read the rival again, its current amounts take
+	// precedence over the historic fallback. Its order total is not a charge.
+	recovered := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+		ID: "NEW", Date: f.date.AddDate(0, 0, 3), Total: 110,
+		Transactions: []*amazonprovider.ParsedTransaction{{Type: "charge", Amount: 45, Last4: "0123"}, {Type: "charge", Amount: 65}},
+	}, nil)
+	f.sync(Options{}, old, recovered)
+	assert.Equal(t, "POSTED", f.owner("OLD"))
 }
 
 func TestClaims_InferredReplacementOfUnfetchedOrderIsReported(t *testing.T) {

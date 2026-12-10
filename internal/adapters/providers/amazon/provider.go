@@ -172,7 +172,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 		order := NewOrder(convertGoOrder(amazonOrder, transactions), p.logger)
 		if err != nil {
-			order.transactionsErr = fmt.Errorf("Amazon transactions unavailable: %w", err)
+			order.transactionsErr = fmt.Errorf("%s: %w", TransactionsUnavailable, err)
 		}
 		orders = append(orders, order)
 	}

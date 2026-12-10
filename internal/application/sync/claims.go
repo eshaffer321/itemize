@@ -42,10 +42,11 @@ type TransactionClaims struct {
 	// those the user dismissed as never matching.
 	unsynced []providers.Order
 
-	// unmatched has the charges of orders that earlier syncs left unmatched. They
-	// stand in for those that were not fetched.
-	unmatched []expectedCharge
-	charges   map[string][]expectedCharge // by order ID, for those looked up
+	// unmatched has the charges of unsynced orders found in storage. They stand
+	// in for those that were not fetched.
+	unmatched          []expectedCharge
+	failedChargeOrders map[string]bool
+	charges            map[string][]expectedCharge // by order ID, for those looked up
 
 	// chargesUnknown has the orders whose charges could not be read in this run.
 	// The next run tries again.
@@ -104,16 +105,17 @@ const (
 
 // resolution is the outcome of looking up one recorded transaction.
 type resolution struct {
-	state       resolutionState
-	transaction *monarch.Transaction // set when found, contested or in conflict
-	alsoUndo    []string             // ambiguous orders that hold the same candidates
-	takenBy     []string             // the owners, when in conflict
-	shared      bool                 // in conflict because other orders' pending transactions redirect to it too
-	inferred    bool                 // found by amount and date, not by ID
-	rival       string               // the other order, when contested
-	rivalSynced bool                 // the rival's own transaction is gone too
-	canRematch  bool                 // set when ambiguous and undo lets the order match a candidate
-	err         error                // set when the read failed
+	state            resolutionState
+	transaction      *monarch.Transaction // set when found, contested or in conflict
+	alsoUndo         []string             // ambiguous orders that hold the same candidates
+	takenBy          []string             // the owners, when in conflict
+	shared           bool                 // in conflict because other orders' pending transactions redirect to it too
+	inferred         bool                 // found by amount and date, not by ID
+	rival            string               // the other order, when contested
+	rivalFetchFailed bool
+	rivalSynced      bool  // the rival's own transaction is gone too
+	canRematch       bool  // set when ambiguous and undo lets the order match a candidate
+	err              error // set when the read failed
 }
 
 func addTo(sets map[string]map[string]bool, key, value string) {
@@ -296,10 +298,27 @@ func (o *Orchestrator) prepareClaims(
 			})
 		}
 	}
+	claims.failedChargeOrders = nil
+	if o.isOwnProvider("amazon") {
+		// The Amazon handler wraps this failure once before recording it.
+		failures, err := o.storage.FailedOrderTotals("amazon", "failed to get bank charges: "+amazonprovider.TransactionsUnavailable+": ")
+		if err != nil {
+			return nil, fmt.Errorf("load failed Amazon transaction fetches: %w", err)
+		}
+		claims.failedChargeOrders = make(map[string]bool, len(failures))
+		for _, failure := range failures {
+			charge := expectedCharge{orderID: failure.OrderID, amounts: []float64{failure.OrderTotal}, dates: []time.Time{failure.OrderDate}}
+			if slices.ContainsFunc(transactions, func(tx *monarch.Transaction) bool { return tx != nil && charge.fits(tx) }) {
+				claims.unmatched = append(claims.unmatched, charge)
+				claims.failedChargeOrders[failure.OrderID] = true
+			}
+		}
+	}
 	fetched := make(map[string]bool, len(orders))
 	for _, order := range orders {
 		id := order.GetID()
 		fetched[id] = true
+		delete(claims.failedChargeOrders, id) // use this run's order, not its old failure
 		if synced[id] {
 			continue
 		}
@@ -681,6 +700,7 @@ func (o *Orchestrator) resolveRecords(
 			}
 			if rival := claims.rivalFor(r, candidate, transactions); rival != "" {
 				res.state, res.transaction, res.rival = resolutionContested, candidate, rival
+				res.rivalFetchFailed = claims.failedChargeOrders[rival]
 				break
 			}
 			if !candidate.Pending && calendarDays(r.orderDate, candidate.Date.Time) <= 5 {
@@ -1201,6 +1221,10 @@ func (o *Orchestrator) unresolvedReason(record *storage.ProcessingRecord, res re
 		}
 		return OutcomeSkipped, reason + undoHint(append([]string{record.OrderID}, res.alsoUndo...)...)
 	case resolutionContested:
+		if res.rivalFetchFailed {
+			return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s, whose charge lookup failed; sync again including order %s before assuming whose charge it is",
+				res.transaction.ID, res.rival, res.rival)
+		}
 		if res.rivalSynced {
 			return OutcomeSkipped, fmt.Sprintf("its pending transaction is gone, and %s may belong to it or to order %s, whose transaction is gone too; this settles when the other charge posts. If one of the orders was canceled, run `itemize undo %s` or `itemize undo %s` for that one, then sync again",
 				res.transaction.ID, res.rival, record.OrderID, res.rival)

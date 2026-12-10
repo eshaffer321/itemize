@@ -46,6 +46,13 @@ type ProcessingRecord struct {
 	MatchDiagnosticsJSON string `json:"match_diagnostics_json,omitempty"`
 }
 
+// FailedOrderTotal is charge-competition evidence, not a pending payment.
+type FailedOrderTotal struct {
+	OrderID    string
+	OrderDate  time.Time
+	OrderTotal float64
+}
+
 // ProcessingAttempt is an append-only snapshot of each attempt to process an order.
 type ProcessingAttempt struct {
 	ProcessingRecord
