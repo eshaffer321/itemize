@@ -21,6 +21,11 @@ const (
 // itemize never overwrites existing splits, not even with -force.
 const SkipReasonAlreadySplit = "transaction already has splits"
 
+// SkipReasonTransactionsUnavailable marks an order whose payment transactions
+// could not be fetched from the retailer. Unlike the waiting reasons above it
+// is an order-level fetch error, never recorded as pending or unmatched.
+const SkipReasonTransactionsUnavailable = "transactions unavailable"
+
 // FormatPartialChargesSkipReason describes a multi-charge order where some,
 // but not all, reported charges were matched in Monarch.
 func FormatPartialChargesSkipReason(found, expected int) string {

@@ -257,11 +257,37 @@ func TestProvider_FetchOrdersUsesAmazonGoClientAndTransactions(t *testing.T) {
 }
 
 func TestProvider_FetchOrdersKeepsOrderWhenTransactionsFail(t *testing.T) {
+	cause := errors.New("temporary transactions parse error")
 	client := &fakeAmazonClient{
 		orders: []*amazongo.Order{
 			{ID: "114-0000000-0000000", Date: time.Now(), Total: 50},
 		},
-		fetchTransactionsErr: errors.New("transactions unavailable"),
+		fetchTransactionsErr: cause,
+	}
+	provider := NewProviderWithClient(nil, nil, client)
+
+	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	amazonOrder := orders[0].(*Order)
+	charges, err := amazonOrder.GetFinalCharges()
+	assert.Nil(t, charges)
+	assert.ErrorIs(t, err, ErrTransactionsUnavailable)
+	assert.ErrorIs(t, err, cause)
+	assert.NotErrorIs(t, err, ErrPaymentPending)
+
+	nonBank, err := amazonOrder.GetNonBankAmount()
+	assert.Zero(t, nonBank)
+	assert.ErrorIs(t, err, ErrTransactionsUnavailable)
+	assert.ErrorIs(t, err, cause)
+}
+
+func TestProvider_FetchOrdersGenuineEmptyTransactionsStillReturnsPending(t *testing.T) {
+	client := &fakeAmazonClient{
+		orders: []*amazongo.Order{
+			{ID: "114-0000000-0000001", Date: time.Now(), Total: 50},
+		},
 	}
 	provider := NewProviderWithClient(nil, nil, client)
 
@@ -273,6 +299,11 @@ func TestProvider_FetchOrdersKeepsOrderWhenTransactionsFail(t *testing.T) {
 	charges, err := amazonOrder.GetFinalCharges()
 	assert.Nil(t, charges)
 	assert.ErrorIs(t, err, ErrPaymentPending)
+	assert.NotErrorIs(t, err, ErrTransactionsUnavailable)
+
+	nonBank, err := amazonOrder.GetNonBankAmount()
+	require.NoError(t, err)
+	assert.Zero(t, nonBank)
 }
 
 func TestProvider_FetchOrdersReturnsHealthCheckError(t *testing.T) {
@@ -367,8 +398,10 @@ func TestProvider_GetOrderDetailsFetchesOrderWithTransactions(t *testing.T) {
 			Tax:      1.23,
 			Items:    []*amazongo.OrderItem{{Name: "Notebook", Price: 11.11, Quantity: 1}},
 		},
-		detailTransactions: []*amazongo.Transaction{
-			{Amount: 12.34, LastFour: "1211", Status: "Completed"},
+		transactionsByOrderID: map[string][]*amazongo.Transaction{
+			"114-9733092-9360267": {
+				{Amount: 12.34, LastFour: "1211", Status: "Completed"},
+			},
 		},
 	}
 	provider := NewProviderWithClient(nil, nil, client)
@@ -382,6 +415,44 @@ func TestProvider_GetOrderDetailsFetchesOrderWithTransactions(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, []float64{12.34}, charges)
 	assert.True(t, client.cookiesSaved)
+}
+
+func TestProvider_GetOrderDetailsPreservesNonFatalTransactionsError(t *testing.T) {
+	cause := errors.New("temporary transactions parse error")
+	client := &fakeAmazonClient{
+		detailOrder: &amazongo.Order{
+			ID:    "114-9733092-9360268",
+			Date:  time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC),
+			Total: 25.00,
+		},
+		fetchTransactionsErr: cause,
+	}
+	provider := NewProviderWithClient(nil, nil, client)
+
+	order, err := provider.GetOrderDetails(context.Background(), "114-9733092-9360268")
+
+	require.NoError(t, err)
+	require.NotNil(t, order)
+	charges, err := order.(*Order).GetFinalCharges()
+	assert.Nil(t, charges)
+	assert.ErrorIs(t, err, ErrTransactionsUnavailable)
+	assert.ErrorIs(t, err, cause)
+	assert.NotErrorIs(t, err, ErrPaymentPending)
+
+	// Genuine empty transactions on GetOrderDetails still reports ErrPaymentPending.
+	emptyClient := &fakeAmazonClient{
+		detailOrder: &amazongo.Order{
+			ID:    "114-9733092-9360269",
+			Date:  time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC),
+			Total: 25.00,
+		},
+	}
+	emptyProvider := NewProviderWithClient(nil, nil, emptyClient)
+	emptyOrder, err := emptyProvider.GetOrderDetails(context.Background(), "114-9733092-9360269")
+	require.NoError(t, err)
+	_, err = emptyOrder.(*Order).GetFinalCharges()
+	assert.ErrorIs(t, err, ErrPaymentPending)
+	assert.NotErrorIs(t, err, ErrTransactionsUnavailable)
 }
 
 func TestProvider_SaveCookiesTreatsPersistenceFailureAsRecoverable(t *testing.T) {
@@ -461,8 +532,7 @@ type fakeAmazonClient struct {
 	fetchOptions          amazongo.FetchOptions
 	detailOrderID         string
 	detailOrder           *amazongo.Order
-	detailTransactions    []*amazongo.Transaction
-	fetchOrderWithTxErr   error
+	fetchOrderErr         error
 	healthChecked         bool
 	healthErr             error
 	cookiesSaved          bool
@@ -497,9 +567,9 @@ func (f *fakeAmazonClient) FetchOrders(_ context.Context, opts amazongo.FetchOpt
 	return f.orders, f.fetchOrdersErr
 }
 
-func (f *fakeAmazonClient) FetchOrderWithTransactions(_ context.Context, orderID string) (*amazongo.Order, []*amazongo.Transaction, error) {
+func (f *fakeAmazonClient) FetchOrder(_ context.Context, orderID string) (*amazongo.Order, error) {
 	f.detailOrderID = orderID
-	return f.detailOrder, f.detailTransactions, f.fetchOrderWithTxErr
+	return f.detailOrder, f.fetchOrderErr
 }
 
 func (f *fakeAmazonClient) SaveCookies() error {

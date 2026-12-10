@@ -423,9 +423,10 @@ func (f *failingSplits) UpdateSplits(context.Context, string, []*monarch.Transac
 // doesn't skip the merge, as it doesn't for Walmart's ledger.
 func TestAmazonHandler_RecordedMergeIsFinishedWithoutProviderCharges(t *testing.T) {
 	for name, err := range map[string]error{
-		"payment pending": amazonprovider.ErrPaymentPending,
-		"gift cards only": amazonprovider.ErrGiftCardOrder,
-		"read error":      errors.New("parse transactions"),
+		"payment pending":          amazonprovider.ErrPaymentPending,
+		"gift cards only":          amazonprovider.ErrGiftCardOrder,
+		"transactions unavailable": amazonprovider.ErrTransactionsUnavailable,
+		"read error":               errors.New("parse transactions"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			now := time.Now()

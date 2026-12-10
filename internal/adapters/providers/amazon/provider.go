@@ -22,7 +22,7 @@ var chromeVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+$`)
 
 type amazonClient interface {
 	FetchOrders(ctx context.Context, opts amazongo.FetchOptions) ([]*amazongo.Order, error)
-	FetchOrderWithTransactions(ctx context.Context, orderID string) (*amazongo.Order, []*amazongo.Transaction, error)
+	FetchOrder(ctx context.Context, orderID string) (*amazongo.Order, error)
 	FetchTransactions(ctx context.Context, orderID string) ([]*amazongo.Transaction, error)
 	HealthCheck() error
 	SaveCookies() error
@@ -161,15 +161,11 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			continue
 		}
 
-		transactions, err := client.FetchTransactions(ctx, amazonOrder.ID)
+		order, err := p.buildOrderWithTransactions(ctx, client, amazonOrder)
 		if err != nil {
-			p.logger.Warn("failed to fetch Amazon transactions",
-				slog.String("order_id", amazonOrder.ID),
-				slog.String("error", err.Error()))
+			return nil, err
 		}
-
-		parsedOrder := convertGoOrder(amazonOrder, transactions)
-		orders = append(orders, NewOrder(parsedOrder, p.logger))
+		orders = append(orders, order)
 	}
 
 	p.logger.Info("processed orders", slog.Int("count", len(orders)))
@@ -185,16 +181,35 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		return nil, err
 	}
 
-	amazonOrder, transactions, err := client.FetchOrderWithTransactions(ctx, orderID)
+	amazonOrder, err := client.FetchOrder(ctx, orderID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch Amazon order %q: %w", orderID, err)
 	}
 	if amazonOrder == nil {
 		return nil, fmt.Errorf("amazon order %q not found", orderID)
 	}
+
+	order, err := p.buildOrderWithTransactions(ctx, client, amazonOrder)
+	if err != nil {
+		return nil, err
+	}
 	p.saveCookies(client)
 
-	return NewOrder(convertGoOrder(amazonOrder, transactions), p.logger), nil
+	return order, nil
+}
+
+func (p *Provider) buildOrderWithTransactions(ctx context.Context, client amazonClient, amazonOrder *amazongo.Order) (*Order, error) {
+	transactions, err := client.FetchTransactions(ctx, amazonOrder.ID)
+	if err != nil {
+		p.logger.Warn("failed to fetch Amazon transactions",
+			slog.String("order_id", amazonOrder.ID),
+			slog.String("error", err.Error()))
+		transactions = nil
+	}
+
+	parsedOrder := convertGoOrder(amazonOrder, transactions)
+	parsedOrder.TransactionsErr = err
+	return NewOrder(parsedOrder, p.logger), nil
 }
 
 // SupportsDeliveryTips returns whether Amazon supports delivery tips.

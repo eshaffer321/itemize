@@ -313,6 +313,25 @@ func TestAmazonHandler_ProcessOrder_PaymentPendingNotYetCharged(t *testing.T) {
 	assert.Equal(t, SkipReasonNotCharged, result.SkipReason)
 }
 
+func TestAmazonHandler_ProcessOrder_TransactionsUnavailable(t *testing.T) {
+	order := &mockAmazonOrder{
+		id:             "tx-fetch-failed-order",
+		date:           time.Now(),
+		total:          42.50,
+		items:          []providers.OrderItem{&mockItem{name: "Book", price: 42.50}},
+		bankChargesErr: fmt.Errorf("%w: %w", amazonprovider.ErrTransactionsUnavailable, errors.New("upstream parse glitch")),
+	}
+	handler := NewAmazonHandler(
+		matcher.NewMatcher(matcher.DefaultConfig()),
+		nil, nil, nil, nil,
+	)
+
+	result, err := handler.ProcessOrder(context.Background(), order, nil, make(map[string]bool), nil, nil, false)
+	require.NoError(t, err)
+	assert.True(t, result.Skipped)
+	assert.Equal(t, SkipReasonTransactionsUnavailable, result.SkipReason)
+}
+
 func TestAmazonHandler_ProcessOrder_MissingTransactions(t *testing.T) {
 	order := &mockAmazonOrder{
 		id:            "test-order",

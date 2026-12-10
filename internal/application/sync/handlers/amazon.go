@@ -225,6 +225,14 @@ func (h *AmazonHandler) ProcessOrder(
 	bankCharges, err := order.GetFinalCharges()
 	if err != nil && resumed == nil {
 		switch {
+		case errors.Is(err, amazonprovider.ErrTransactionsUnavailable):
+			h.logger.Warn("Order transactions unavailable; skipping without marking pending",
+				"order_id", order.GetID(),
+				"order_total", order.GetTotal(),
+				"error", err)
+			result.Skipped = true
+			result.SkipReason = SkipReasonTransactionsUnavailable
+			return result, nil
 		case errors.Is(err, amazonprovider.ErrPaymentPending):
 			h.logger.Info("Order payment pending (not yet shipped)",
 				"order_id", order.GetID(),

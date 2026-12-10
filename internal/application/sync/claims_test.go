@@ -861,6 +861,7 @@ func TestClaims_RivalIsComparedByCardCharge(t *testing.T) {
 		"one of several charges":     {200, []float64{90, 110}, nil, "PENDING"},
 		"other charge":               {110, []float64{50}, nil, "TX"},
 		"not charged yet":            {110, nil, amazonprovider.ErrPaymentPending, "PENDING"},
+		"transactions unavailable":   {110, nil, amazonprovider.ErrTransactionsUnavailable, "PENDING"},
 		"paid by gift card":          {110, nil, amazonprovider.ErrGiftCardOrder, "TX"},
 		"paid by gift card, Walmart": {110, nil, errors.New("no positive charges found (order may be fully refunded or paid entirely with gift card)"), "TX"},
 	} {

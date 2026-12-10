@@ -1,10 +1,13 @@
 package amazon
 
 import (
+	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestOrder_GetFinalCharges_FilterNonBankTransactions(t *testing.T) {
@@ -106,6 +109,40 @@ func TestOrder_GetFinalCharges_NilTransactions_ReturnsPending(t *testing.T) {
 	assert.Error(t, err, "Should return error when no transactions")
 	assert.Nil(t, charges)
 	assert.ErrorIs(t, err, ErrPaymentPending, "Should return ErrPaymentPending for orders not yet charged")
+}
+
+func TestOrder_GetFinalChargesAndNonBankAmount_TransactionsUnavailable(t *testing.T) {
+	cause := errors.New("upstream HTML parse glitch")
+	parsedOrder := &ParsedOrder{
+		ID:              "114-1234567-8901234",
+		Date:            time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+		Total:           42.50,
+		TransactionsErr: cause,
+	}
+
+	order := NewOrder(parsedOrder, nil)
+
+	charges, err := order.GetFinalCharges()
+	require.Error(t, err)
+	assert.Nil(t, charges)
+	assert.ErrorIs(t, err, ErrTransactionsUnavailable)
+	assert.ErrorIs(t, err, cause)
+	assert.NotErrorIs(t, err, ErrPaymentPending)
+
+	nonBank, err := order.GetNonBankAmount()
+	require.Error(t, err)
+	assert.Zero(t, nonBank)
+	assert.ErrorIs(t, err, ErrTransactionsUnavailable)
+	assert.ErrorIs(t, err, cause)
+
+	isMulti, err := order.IsMultiDelivery()
+	require.Error(t, err)
+	assert.False(t, isMulti)
+	assert.ErrorIs(t, err, ErrTransactionsUnavailable)
+
+	rawJSON, err := json.Marshal(order.GetRawData())
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawJSON), "TransactionsErr")
 }
 
 func TestOrder_GetFinalCharges_SkipsRefunds(t *testing.T) {

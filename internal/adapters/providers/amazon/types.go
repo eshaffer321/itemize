@@ -11,15 +11,16 @@ type ParsedShipment struct {
 
 // ParsedOrder is the internal representation used by itemize's Amazon handler.
 type ParsedOrder struct {
-	ID           string
-	Date         time.Time
-	Total        float64
-	Subtotal     float64
-	Tax          float64
-	Shipping     float64
-	Items        []*ParsedOrderItem
-	Shipments    []*ParsedShipment
-	Transactions []*ParsedTransaction
+	ID              string
+	Date            time.Time
+	Total           float64
+	Subtotal        float64
+	Tax             float64
+	Shipping        float64
+	Items           []*ParsedOrderItem
+	Shipments       []*ParsedShipment
+	Transactions    []*ParsedTransaction
+	TransactionsErr error `json:"-"`
 }
 
 // ParsedOrderItem is the internal representation of an order item.
