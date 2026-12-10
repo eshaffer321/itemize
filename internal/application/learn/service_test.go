@@ -480,7 +480,69 @@ func TestPlan_BatchQueryAvoidsNPlusOneGetTransactionCalls(t *testing.T) {
 	assert.ErrorContains(t, err, "query transactions")
 }
 
+type learnStubTxService struct {
+	queryFn func(ctx context.Context, start, end time.Time, offset, limit int) (*monarch.TransactionList, error)
+}
+
+func (s *learnStubTxService) Query() monarch.TransactionQueryBuilder {
+	return &learnStubQueryBuilder{queryFn: s.queryFn}
+}
+func (s *learnStubTxService) Get(context.Context, string) (*monarch.TransactionDetails, error) {
+	return nil, monarch.ErrNotFound
+}
+func (s *learnStubTxService) Create(context.Context, *monarch.CreateTransactionParams) (*monarch.Transaction, error) {
+	return nil, nil
+}
+func (s *learnStubTxService) Update(context.Context, string, *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
+	return nil, nil
+}
+func (s *learnStubTxService) Delete(context.Context, string) error { return nil }
+func (s *learnStubTxService) GetSummary(context.Context) (*monarch.TransactionSummary, error) {
+	return nil, nil
+}
+func (s *learnStubTxService) GetSplits(context.Context, string) ([]*monarch.TransactionSplit, error) {
+	return nil, nil
+}
+func (s *learnStubTxService) UpdateSplits(context.Context, string, []*monarch.TransactionSplit) error {
+	return nil
+}
+func (s *learnStubTxService) Categories() monarch.TransactionCategoryService { return nil }
+
+type learnStubQueryBuilder struct {
+	start, end time.Time
+	limit      int
+	offset     int
+	queryFn    func(ctx context.Context, start, end time.Time, offset, limit int) (*monarch.TransactionList, error)
+}
+
+func (b *learnStubQueryBuilder) Between(start, end time.Time) monarch.TransactionQueryBuilder {
+	b.start, b.end = start, end
+	return b
+}
+func (b *learnStubQueryBuilder) WithAccounts(...string) monarch.TransactionQueryBuilder   { return b }
+func (b *learnStubQueryBuilder) WithCategories(...string) monarch.TransactionQueryBuilder { return b }
+func (b *learnStubQueryBuilder) WithTags(...string) monarch.TransactionQueryBuilder       { return b }
+func (b *learnStubQueryBuilder) WithMinAmount(float64) monarch.TransactionQueryBuilder    { return b }
+func (b *learnStubQueryBuilder) WithMaxAmount(float64) monarch.TransactionQueryBuilder    { return b }
+func (b *learnStubQueryBuilder) Search(string) monarch.TransactionQueryBuilder            { return b }
+func (b *learnStubQueryBuilder) Limit(limit int) monarch.TransactionQueryBuilder {
+	b.limit = limit
+	return b
+}
+func (b *learnStubQueryBuilder) Offset(offset int) monarch.TransactionQueryBuilder {
+	b.offset = offset
+	return b
+}
+func (b *learnStubQueryBuilder) Stream(context.Context) (<-chan *monarch.Transaction, <-chan error) {
+	return nil, nil
+}
+func (b *learnStubQueryBuilder) Execute(ctx context.Context) (*monarch.TransactionList, error) {
+	return b.queryFn(ctx, b.start, b.end, b.offset, b.limit)
+}
+
 func TestPaginateTransactions(t *testing.T) {
+	start := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 4, 30, 0, 0, 0, 0, time.UTC)
 	pages := []*monarch.TransactionList{
 		{
 			Transactions: []*monarch.Transaction{
@@ -501,24 +563,42 @@ func TestPaginateTransactions(t *testing.T) {
 		},
 	}
 	var offsets []int
-	got, err := paginateTransactions(context.Background(), func(_ context.Context, offset, _ int) (*monarch.TransactionList, error) {
-		offsets = append(offsets, offset)
-		return pages[len(offsets)-1], nil
-	})
+	var adapter MonarchAPI = clients.NewMonarchAdapter(&monarch.Client{
+		Transactions: &learnStubTxService{
+			queryFn: func(_ context.Context, gotStart, gotEnd time.Time, offset, _ int) (*monarch.TransactionList, error) {
+				assert.True(t, gotStart.Equal(start))
+				assert.True(t, gotEnd.Equal(end))
+				offsets = append(offsets, offset)
+				return pages[len(offsets)-1], nil
+			},
+		},
+	}, clients.MonarchAdapterOptions{})
+
+	got, err := adapter.QueryTransactions(context.Background(), start, end)
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, []string{"p1", "p2"}, []string{got[0].ID, got[1].ID})
 	assert.Equal(t, []int{0, 3, 4}, offsets)
 
-	nilGot, err := paginateTransactions(context.Background(), func(context.Context, int, int) (*monarch.TransactionList, error) {
-		return nil, nil
-	})
+	nilAdapter := clients.NewMonarchAdapter(&monarch.Client{
+		Transactions: &learnStubTxService{
+			queryFn: func(context.Context, time.Time, time.Time, int, int) (*monarch.TransactionList, error) {
+				return nil, nil
+			},
+		},
+	}, clients.MonarchAdapterOptions{})
+	nilGot, err := nilAdapter.QueryTransactions(context.Background(), start, end)
 	require.NoError(t, err)
 	assert.Empty(t, nilGot)
 
-	_, err = paginateTransactions(context.Background(), func(context.Context, int, int) (*monarch.TransactionList, error) {
-		return nil, errors.New("boom")
-	})
+	errAdapter := clients.NewMonarchAdapter(&monarch.Client{
+		Transactions: &learnStubTxService{
+			queryFn: func(context.Context, time.Time, time.Time, int, int) (*monarch.TransactionList, error) {
+				return nil, errors.New("boom")
+			},
+		},
+	}, clients.MonarchAdapterOptions{})
+	_, err = errAdapter.QueryTransactions(context.Background(), start, end)
 	assert.ErrorContains(t, err, "boom")
 }
 
