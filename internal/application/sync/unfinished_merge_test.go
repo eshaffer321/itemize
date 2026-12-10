@@ -719,3 +719,28 @@ func TestUnfinishedMerge_NoMonarchClientKeepsTheRecord(t *testing.T) {
 	require.NotNil(t, info)
 	assert.Equal(t, []string{"t20"}, info.UndeletedTransactionIDs)
 }
+
+// Review (#217): -force skips split recovery, but a split that landed for an
+// unfinished merge is still recognized: the handler would skip the order as
+// already split, and its holds would stay forever. A split that isn't the one
+// itemize logged sending is still left alone.
+func TestUnfinishedMerge_SplitThatLandedIsRecordedUnderForce(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	e.txSvc.undeletable = nil
+	e.txSvc.splitThenFail = true
+	require.Error(t, e.sync(t, Options{Force: true}))
+	_, info := e.record(t)
+	require.NotNil(t, info)
+	require.True(t, info.UnfinishedMerge)
+	require.Empty(t, info.UndeletedTransactionIDs)
+
+	e.txSvc.splitThenFail = false
+	e.txSvc.calls = nil
+	require.NoError(t, e.sync(t, Options{Force: true}))
+
+	record, info := e.record(t)
+	assert.Equal(t, "success", record.Status)
+	assert.Equal(t, "t50", record.TransactionID)
+	assert.True(t, info == nil || !info.UnfinishedMerge, "the merge is finished")
+	assert.NotContains(t, e.txSvc.calls, "update_splits:t50", "the split isn't written again")
+}

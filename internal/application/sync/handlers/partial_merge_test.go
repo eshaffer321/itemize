@@ -669,6 +669,41 @@ func TestWalmartHandler_LedgerError_StillFinishesRecordedMerge(t *testing.T) {
 	assert.Equal(t, []string{"t50"}, e.mon.updateSplits)
 }
 
+// Review (#217): whatever Walmart's ledger reports on the next sync (one
+// charge now, none, or only refunds), a recorded merge is finished first. A
+// match by another route would succeed and overwrite the record of the
+// charges the merge left behind.
+func TestWalmartHandler_RecordedMergeIsFinishedOnEveryRoute(t *testing.T) {
+	for name, ledger := range map[string]func(o *walmartTestOrder){
+		"one charge": func(o *walmartTestOrder) { o.charges = []float64{100} },
+		"no charges": func(o *walmartTestOrder) { o.charges = nil },
+		"refunds only": func(o *walmartTestOrder) {
+			o.charges = nil
+			o.chargesErr = errors.New("no positive charges found")
+			o.refundCharges = []float64{5}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			now := time.Now()
+			order, txns := walmartThreeChargeOrder(now)
+			e := newMergeEnv("t20")
+			res, err := e.walmart().ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+			merge := assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
+
+			e.merger.undeletable = nil
+			ledger(order)
+			res, err = e.walmart().ProcessOrder(nextSync(merge, e.merger.merged, txns[2]), order, []*monarch.Transaction{e.merger.merged, txns[2]}, map[string]bool{}, rvCategories, nil, false)
+
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			assert.True(t, res.Processed, res.SkipReason)
+			require.Len(t, e.merger.calls, 2)
+			assert.Equal(t, []string{"t50", "t20"}, e.merger.calls[1])
+			assert.Equal(t, []string{"t50"}, e.mon.updateSplits)
+		})
+	}
+}
+
 // Review (#217): the merged total alone doesn't show that the merge reached
 // Monarch: the update that sets it also writes the merge note. Without that
 // note, recorded charges are not deleted.

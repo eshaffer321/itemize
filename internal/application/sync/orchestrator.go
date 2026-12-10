@@ -192,42 +192,8 @@ func (o *Orchestrator) processOrderWithReport(
 		}
 
 		// An earlier run may have split a transaction without recording the order.
-		recovered, notOurs, err := o.findStartedSplit(ctx, order, stored, usedTransactionIDs)
-		if err == nil && recovered != nil {
-			usedTransactionIDs[recovered.transaction.ID] = true
-			if o.claims != nil {
-				o.claims.claim(order.GetID(), recovered.transaction.ID)
-			}
-			delete(o.skippedSplits, recovered.transaction.ID) // now this order's, also in a dry run
-			record := o.recoveredRecord(order, recovered)
-			if !opts.DryRun {
-				err = o.finishRecoveredSplit(ctx, order, recovered, record)
-			}
-			if err == nil {
-				o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.transaction.ID)
-				r := buildReconciledRecordReport(order, record, recovered.transaction, categoryNameLookup(monarchCategories))
-				r.ReviewThreshold = o.reviewThreshold()
-				return true, false, &r, nil
-			}
-		}
-		if err != nil {
-			r := OrderReport{
-				OrderID:    order.GetID(),
-				OrderDate:  order.GetDate(),
-				OrderTotal: order.GetTotal(),
-				Outcome:    OutcomeError,
-				Reason:     fmt.Sprintf("recover interrupted split: %v", err),
-			}
-			return false, false, &r, fmt.Errorf("recover interrupted split: %w", err)
-		}
-		if notOurs != nil {
-			if !usedTransactionIDs[notOurs.ID] {
-				usedTransactionIDs[notOurs.ID] = true
-				o.markSkippedSplit(notOurs)
-			}
-			o.logger.Warn("Cannot confirm that itemize made these splits; leaving them alone and skipping the order", "order_id", order.GetID(), "transaction_id", notOurs.ID)
-			result := &handlers.ProcessResult{Transaction: notOurs, Skipped: true, SkipReason: handlers.SkipReasonAlreadySplit}
-			return o.handleResult(order, result, nil, stored, monarchCategories, opts)
+		if handled, processed, skipped, r, err := o.recoverStartedSplit(ctx, order, stored, usedTransactionIDs, monarchCategories, opts); handled {
+			return processed, skipped, r, err
 		}
 	}
 
@@ -237,6 +203,14 @@ func (o *Orchestrator) processOrderWithReport(
 		var err error
 		if !storedLoaded {
 			stored, err = o.storage.GetRecord(order.GetID())
+		}
+		// -force skips split recovery, but not for the split of an unfinished
+		// merge that landed: the handler would skip the order as already split
+		// and its holds would stay. Only the split itemize logged is accepted.
+		if err == nil && opts.Force && !contested && storedUnfinishedMerge(stored) != nil {
+			if handled, processed, skipped, r, recErr := o.recoverStartedSplit(ctx, order, stored, usedTransactionIDs, monarchCategories, opts); handled {
+				return processed, skipped, r, recErr
+			}
 		}
 		if err == nil {
 			ctx, err = o.withUnfinishedMerge(ctx, order, stored, providerTransactions)
@@ -284,6 +258,58 @@ func (o *Orchestrator) processOrderWithReport(
 		Reason:     "no handler available",
 	}
 	return false, true, &r, nil
+}
+
+// recoverStartedSplit recovers a split an earlier run made without recording
+// the order, or one that landed while the run got an error (findStartedSplit).
+// handled reports that it decided the order; the rest is the order's outcome.
+func (o *Orchestrator) recoverStartedSplit(
+	ctx context.Context,
+	order providers.Order,
+	stored *storage.ProcessingRecord,
+	usedTransactionIDs map[string]bool,
+	monarchCategories []*monarch.TransactionCategory,
+	opts Options,
+) (bool, bool, bool, *OrderReport, error) {
+	recovered, notOurs, err := o.findStartedSplit(ctx, order, stored, usedTransactionIDs)
+	if err == nil && recovered != nil {
+		usedTransactionIDs[recovered.transaction.ID] = true
+		if o.claims != nil {
+			o.claims.claim(order.GetID(), recovered.transaction.ID)
+		}
+		delete(o.skippedSplits, recovered.transaction.ID) // now this order's, also in a dry run
+		record := o.recoveredRecord(order, recovered)
+		if !opts.DryRun {
+			err = o.finishRecoveredSplit(ctx, order, recovered, record)
+		}
+		if err == nil {
+			o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.transaction.ID)
+			r := buildReconciledRecordReport(order, record, recovered.transaction, categoryNameLookup(monarchCategories))
+			r.ReviewThreshold = o.reviewThreshold()
+			return true, true, false, &r, nil
+		}
+	}
+	if err != nil {
+		r := OrderReport{
+			OrderID:    order.GetID(),
+			OrderDate:  order.GetDate(),
+			OrderTotal: order.GetTotal(),
+			Outcome:    OutcomeError,
+			Reason:     fmt.Sprintf("recover interrupted split: %v", err),
+		}
+		return true, false, false, &r, fmt.Errorf("recover interrupted split: %w", err)
+	}
+	if notOurs != nil {
+		if !usedTransactionIDs[notOurs.ID] {
+			usedTransactionIDs[notOurs.ID] = true
+			o.markSkippedSplit(notOurs)
+		}
+		o.logger.Warn("Cannot confirm that itemize made these splits; leaving them alone and skipping the order", "order_id", order.GetID(), "transaction_id", notOurs.ID)
+		result := &handlers.ProcessResult{Transaction: notOurs, Skipped: true, SkipReason: handlers.SkipReasonAlreadySplit}
+		processed, skipped, r, err := o.handleResult(order, result, nil, stored, monarchCategories, opts)
+		return true, processed, skipped, r, err
+	}
+	return false, false, false, nil, nil
 }
 
 // processClaimedOrder processes one order of the run against the run's claims,

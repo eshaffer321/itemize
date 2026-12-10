@@ -28,14 +28,6 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		"charge_count", len(charges),
 		"charges", charges)
 
-	recorded, err := recordedMerge(ctx, h.logger, usedTxnIDs)
-	if err != nil {
-		return nil, err
-	}
-	if recorded != nil {
-		return h.finishRecordedMerge(ctx, order, recorded, usedTxnIDs, catCategories, monarchCategories, dryRun)
-	}
-
 	// Find matching transactions for each charge
 	multiResult, err := h.matcher.FindMultipleMatches(order, monarchTxns, usedTxnIDs, charges)
 	if err != nil {

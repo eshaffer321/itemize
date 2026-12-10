@@ -97,12 +97,20 @@ func (h *WalmartHandler) ProcessOrder(
 		}
 	}()
 
+	// A recorded unfinished merge is finished whatever the ledger reports now:
+	// the merge is in Monarch, and a match by any other route would overwrite
+	// the record of the charges it left behind.
+	recorded, err := recordedMerge(ctx, h.logger, usedTxnIDs)
+	if err != nil {
+		return nil, err
+	}
+
 	// Step 1: Get bank charges from ledger
 	bankCharges, err := order.GetFinalCharges()
 	refundCharges := h.getRefundCharges(order)
 	refundItems := h.getRefundItems(order, len(refundCharges))
 
-	if err != nil {
+	if err != nil && recorded == nil {
 		// Check if this is a pending order (not yet charged)
 		if strings.Contains(err.Error(), "payment pending") && len(refundCharges) == 0 {
 			h.logInfo("Skipping order - not yet charged", "order_id", order.GetID())
@@ -122,15 +130,6 @@ func (h *WalmartHandler) ProcessOrder(
 		h.logWarn("Failed to get ledger charges, falling back to order total",
 			"order_id", order.GetID(),
 			"error", err)
-		// The order total would match a merged transaction: finish a recorded
-		// merge first, so its leftovers don't stay behind.
-		recorded, recordErr := recordedMerge(ctx, h.logger, usedTxnIDs)
-		if recordErr != nil {
-			return nil, recordErr
-		}
-		if recorded != nil {
-			return h.finishRecordedMerge(ctx, order, recorded, usedTxnIDs, catCategories, monarchCategories, dryRun)
-		}
 		return h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
 
@@ -141,6 +140,8 @@ func (h *WalmartHandler) ProcessOrder(
 
 	var result *ProcessResult
 	switch {
+	case recorded != nil:
+		result, err = h.finishRecordedMerge(ctx, order, recorded, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	case len(bankCharges) > 1:
 		result, err = h.processMultiDeliveryOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, bankCharges, dryRun)
 	case len(bankCharges) == 1:
