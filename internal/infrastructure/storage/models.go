@@ -114,6 +114,15 @@ type MultiDeliveryInfo struct {
 	OriginalTransactionIDs    []string  `json:"original_transaction_ids"`
 	ChargeAmounts             []float64 `json:"charge_amounts"`
 	ConsolidatedTransactionID string    `json:"consolidated_transaction_id"`
+
+	// UnfinishedMerge marks a failed order whose charges were merged into
+	// ConsolidatedTransactionID, giving it MergedTotal, without the order being
+	// split. The next sync deletes those of UndeletedTransactionIDs that Monarch
+	// still has, by ID, and splits the merged transaction.
+	UnfinishedMerge         bool               `json:"unfinished_merge,omitempty"`
+	UndeletedTransactionIDs []string           `json:"undeleted_transaction_ids,omitempty"`
+	UndeletedAmounts        map[string]float64 `json:"undeleted_amounts,omitempty"` // each undeleted charge's signed amount when merged
+	MergedTotal             float64            `json:"merged_total,omitempty"`
 }
 
 // SetMultiDeliveryInfo serializes multi-delivery metadata to JSON for storage
@@ -143,6 +152,47 @@ func (r *ProcessingRecord) GetMultiDeliveryInfo() (*MultiDeliveryInfo, error) {
 		return nil, err
 	}
 	return &info, nil
+}
+
+// KeepsUnfinishedMerge reports whether the record keeps an unfinished merge of
+// the order's charges (MultiDeliveryInfo.UnfinishedMerge).
+func (r *ProcessingRecord) KeepsUnfinishedMerge() bool {
+	info, err := r.GetMultiDeliveryInfo()
+	return err == nil && info != nil && info.UnfinishedMerge
+}
+
+// replacesSuccess reports whether record may replace a real success record.
+// A record that doesn't finish the order never does, except a failure that
+// keeps an unfinished merge (a -force run): the next sync finishes the merge
+// from it.
+func replacesSuccess(record *ProcessingRecord) bool {
+	return finishesOrder(record) || failedWithMerge(record)
+}
+
+// failedWithMerge reports whether record is a real failure that keeps an
+// unfinished merge: the only record besides a success that may replace one.
+func failedWithMerge(record *ProcessingRecord) bool {
+	return !record.DryRun && record.Status == "failed" && record.KeepsUnfinishedMerge()
+}
+
+// finishesOrder reports whether record is a real success, which settles the
+// order and anything a failed sync of it left to do.
+func finishesOrder(record *ProcessingRecord) bool {
+	return !record.DryRun && (record.Status == "success" || record.Status == "provisional")
+}
+
+// keptMultiDeliveryData returns the multi-delivery data to store with record
+// over a stored record whose data is storedData. A stored unfinished merge is
+// replaced only by a real success, which finished it, or by a record with an
+// unfinished merge of its own. SaveRecord applies this inside its write, so a
+// run that loaded the order before another run recorded the merge, and saves
+// without it, doesn't erase it.
+func keptMultiDeliveryData(record *ProcessingRecord, storedData string) string {
+	stored := &ProcessingRecord{MultiDeliveryData: storedData}
+	if !stored.KeepsUnfinishedMerge() || finishesOrder(record) || record.KeepsUnfinishedMerge() {
+		return record.MultiDeliveryData
+	}
+	return storedData
 }
 
 // Stats contains enhanced statistics

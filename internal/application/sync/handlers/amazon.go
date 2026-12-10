@@ -184,12 +184,25 @@ func (h *AmazonHandler) ProcessOrder(
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
 	dryRun bool,
-) (*ProcessResult, error) {
+) (_ *ProcessResult, err error) {
 	result := &ProcessResult{}
+	// merged is set once the order's charges are merged in Monarch, so a later
+	// failure records it for the next sync to split by ID.
+	var merged *monarch.Transaction
+	defer func() { err = failedAfterMerge(merged, err) }()
+
+	// An earlier sync may have merged the order's charges and stopped before
+	// the split, or before deleting every merged charge. resumed is the merged
+	// transaction followed by the charges left to delete. Finishing it needs
+	// none of Amazon's charge data, so a missing answer doesn't skip it.
+	resumed, err := recordedMerge(recordedMergeFrom(ctx), h.logger, usedTxnIDs)
+	if err != nil {
+		return nil, err
+	}
 
 	// Step 1: Get bank charges
 	bankCharges, err := order.GetFinalCharges()
-	if err != nil {
+	if err != nil && resumed == nil {
 		switch {
 		case errors.Is(err, amazonprovider.ErrPaymentPending):
 			h.logInfo("Order payment pending (not yet shipped)",
@@ -217,7 +230,7 @@ func (h *AmazonHandler) ProcessOrder(
 
 	// Step 2: Get non-bank amount (points, gift cards, etc.)
 	nonBankAmount, err := order.GetNonBankAmount()
-	if err != nil {
+	if err != nil && resumed == nil {
 		return nil, fmt.Errorf("failed to get non-bank amount: %w", err)
 	}
 
@@ -240,14 +253,35 @@ func (h *AmazonHandler) ProcessOrder(
 	chargesCoverOrder := validation.Valid || validation.Difference > 0
 	var reportedTxns []*monarch.Transaction
 	reportedFound := 0
-	if chargesCoverOrder {
+	if resumed == nil && chargesCoverOrder {
 		reportedTxns, reportedFound, err = h.matchReportedCharges(order, monarchTxns, usedTxnIDs, bankCharges)
 		if err != nil {
 			return nil, err
 		}
 	}
+	if resumed == nil && chargesCoverOrder && reportedTxns == nil && len(bankCharges) > 1 {
+		if mergedTxn := h.findMergedTransaction(order, monarchTxns, usedTxnIDs, bankCharges); mergedTxn != nil {
+			skip, checkErr := checkUnrecordedMerge(h.logger, h.matcher, order, mergedTxn, monarchTxns, usedTxnIDs, bankCharges, order.GetFinalChargeDates())
+			if checkErr != nil {
+				return nil, checkErr
+			}
+			if skip != nil {
+				return skip, nil
+			}
+			resumed = []*monarch.Transaction{mergedTxn}
+		}
+	}
 
 	switch {
+	case resumed != nil:
+		if skip := beginRecordedMerge(h.logger, order.GetID(), usedTxnIDs, resumed); skip != nil {
+			return skip, nil
+		}
+		matchedTxns = resumed
+		if len(resumed) == 1 {
+			merged = resumed[0]
+		}
+
 	case reportedTxns != nil:
 		matchedTxns = reportedTxns
 		if validation.Valid {
@@ -361,19 +395,27 @@ func (h *AmazonHandler) ProcessOrder(
 	// skip/quit never leaves merged or deleted transactions behind.
 	result.MatchedTransactionCount = len(matchedTxns)
 	deferConsolidation := h.reviewing() && len(matchedTxns) > 1 && consolidatedTxn == nil
+	mergeTotal := sumMatchedTransactions(matchedTxns)
+	var preview *monarch.Transaction // what review shows before the merge; nil sums matchedTxns
+	if resumed != nil {
+		// The merged transaction already carries the total; the rest are leftovers.
+		mergeTotal = math.Abs(resumed[0].Amount)
+		preview = resumed[0]
+	}
 	consolidate := func() error {
 		consolidationOrder := providers.Order(order)
-		if bankTotal := sumMatchedTransactions(matchedTxns); bankTotal > 0 {
+		if mergeTotal > 0 {
 			consolidationOrder = &bankChargeOrder{
 				Order:      order,
-				bankCharge: bankTotal,
+				bankCharge: mergeTotal,
 			}
 		}
-		consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, consolidationOrder, dryRun)
+		mergedTxn, err := mergeCharges(ctx, h.consolidator, matchedTxns, consolidationOrder, dryRun)
 		if err != nil {
 			return fmt.Errorf("consolidation error: %w", err)
 		}
-		consolidatedTxn = consolidationResult.ConsolidatedTransaction
+		consolidatedTxn = mergedTxn
+		merged = mergedTxn
 		h.logInfo("Consolidated transactions",
 			"order_id", order.GetID(),
 			"consolidated_id", consolidatedTxn.ID,
@@ -398,12 +440,17 @@ func (h *AmazonHandler) ProcessOrder(
 	// per-shipment breakdown when available.
 	var chargeAmount float64
 	var allocationTotal float64
-	if monarchDiscovered {
+	switch {
+	case resumed != nil:
+		// The merged transaction carries the total; the rest are leftovers.
+		chargeAmount = mergeTotal
+		allocationTotal = mergeTotal
+	case monarchDiscovered:
 		for _, t := range matchedTxns {
 			allocationTotal += math.Abs(t.Amount)
 		}
 		chargeAmount = allocationTotal
-	} else {
+	default:
 		chargeAmount = validation.BankChargesSum
 		if len(bankCharges) == 1 {
 			chargeAmount = bankCharges[0]
@@ -443,7 +490,7 @@ func (h *AmazonHandler) ProcessOrder(
 	var splitRes *splitter.SplitResult
 	var outcome *ReviewOutcome
 	if deferConsolidation {
-		approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, allocatedOrder, matchedTxns, nil, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+		approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, allocatedOrder, matchedTxns, preview, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
 		if reviewErr != nil {
 			return nil, reviewErr
 		}
@@ -601,6 +648,43 @@ func (h *AmazonHandler) matchReportedCharges(
 		matched = append(matched, match.Transaction)
 	}
 	return matched, found, nil
+}
+
+// findMergedTransaction looks for a transaction that an earlier sync merged
+// this order's charges into: unclaimed, with a merge note listing the order's
+// charges to the cent, carrying their total and dated from the note's first
+// charge. It returns the closest by date, or nil.
+func (h *AmazonHandler) findMergedTransaction(
+	order AmazonOrder,
+	monarchTxns []*monarch.Transaction,
+	usedTxnIDs map[string]bool,
+	bankCharges []float64,
+) *monarch.Transaction {
+	chargeDates := order.GetFinalChargeDates()
+	var best *matcher.MatchResult
+	for _, t := range monarchTxns {
+		if t == nil {
+			continue
+		}
+		charges, ok := mergeNoteCharges(t.Notes)
+		if !ok || !sameCharges(charges, bankCharges) {
+			continue
+		}
+		// Dated from the note's first charge, near any date that charge can have.
+		for _, date := range searchDates(chargeDateCandidates(charges, bankCharges, chargeDates), 0) {
+			match, err := h.matcher.FindMultipleMatchesWithDates(order, []*monarch.Transaction{t}, usedTxnIDs, []float64{sumCharges(charges)}, []time.Time{date})
+			if err != nil || !match.AllFound {
+				continue
+			}
+			if best == nil || match.Matches[0].DateDiff < best.DateDiff {
+				best = match.Matches[0]
+			}
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	return best.Transaction
 }
 
 // discoverMonarchTransactions runs Monarch-side subset discovery when Amazon's

@@ -481,3 +481,20 @@ func TestRun_DryRunRecoveryClaimsSkippedTransaction(t *testing.T) {
 	assert.Equal(t, 1, res.ProcessedCount)
 	assert.Empty(t, f.txSvc.calls)
 }
+
+// -force skips split recovery for an ordinary order: it is matched afresh
+// (here its split parent is missing from the list, so it waits as pending),
+// and the split is neither recovered nor written again. Only the split of an
+// unfinished merge is recognized under -force.
+func TestRun_ForceSkipsRecoveryOfOrdinaryOrder(t *testing.T) {
+	f := newInterruptedSplit(t, "0.95", nil)
+
+	res := f.run(t, Options{Force: true})
+
+	assert.Zero(t, res.ProcessedCount)
+	assert.NotContains(t, f.txSvc.calls, "update_splits:CREDIT")
+	record := f.record(t)
+	require.NotNil(t, record)
+	assert.Equal(t, "pending", record.Status)
+	assert.Empty(t, record.TransactionID, "not recovered onto the split credit")
+}

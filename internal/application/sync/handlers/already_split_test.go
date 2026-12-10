@@ -145,7 +145,7 @@ func TestWalmartHandler_AlreadySplit_InterruptedConsolidationIsNotResumed(t *tes
 	// The primary already carries the consolidated amount and note, and has
 	// splits; one extra charge was never deleted.
 	txns := []*monarch.Transaction{
-		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: multiDeliveryConsolidationNote(charges), HasSplits: true},
+		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: MergeNote(charges), HasSplits: true},
 		{ID: "extra", Amount: -40, Date: walmartToMonarchDate(orderDate)},
 	}
 	consolidator := &walmartTestConsolidator{result: &ConsolidationResult{ConsolidatedTransaction: &monarch.Transaction{ID: "primary", Amount: -100}}}
@@ -174,7 +174,7 @@ func TestWalmartHandler_AlreadySplit_InterruptedConsolidationReservesMergedPrima
 	// The primary already carries the merged amount but no splits; the leftover
 	// charge is the split one.
 	txns := []*monarch.Transaction{
-		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: multiDeliveryConsolidationNote(charges)},
+		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: MergeNote(charges)},
 		{ID: "split-extra", Amount: -40, Date: walmartToMonarchDate(orderDate), HasSplits: true},
 	}
 	consolidator := &walmartTestConsolidator{result: &ConsolidationResult{ConsolidatedTransaction: &monarch.Transaction{ID: "primary", Amount: -100}}}
@@ -315,7 +315,7 @@ func TestWalmartHandler_AlreadySplit_InterruptedMergeWarnsAboutLeftoverCharges(t
 	// The merged primary was split, and a $40 charge matching one of the
 	// original charges is still listed: a failed deletion, or an unrelated charge.
 	txns := []*monarch.Transaction{
-		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: multiDeliveryConsolidationNote(charges), HasSplits: true},
+		{ID: "primary", Amount: -100, Date: walmartToMonarchDate(orderDate), Notes: MergeNote(charges), HasSplits: true},
 		{ID: "txn-extra-40", Amount: -40, Date: walmartToMonarchDate(orderDate)},
 	}
 	var logs bytes.Buffer

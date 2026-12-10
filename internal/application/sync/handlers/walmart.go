@@ -97,12 +97,20 @@ func (h *WalmartHandler) ProcessOrder(
 		}
 	}()
 
+	// A recorded unfinished merge is finished whatever the ledger reports now:
+	// the merge is in Monarch, and a match by any other route would overwrite
+	// the record of the charges it left behind.
+	recorded, err := recordedMerge(recordedMergeFrom(ctx), h.logger, usedTxnIDs)
+	if err != nil {
+		return nil, err
+	}
+
 	// Step 1: Get bank charges from ledger
 	bankCharges, err := order.GetFinalCharges()
 	refundCharges := h.getRefundCharges(order)
 	refundItems := h.getRefundItems(order, len(refundCharges))
 
-	if err != nil {
+	if err != nil && recorded == nil {
 		// Check if this is a pending order (not yet charged)
 		if strings.Contains(err.Error(), "payment pending") && len(refundCharges) == 0 {
 			h.logInfo("Skipping order - not yet charged", "order_id", order.GetID())
@@ -132,6 +140,8 @@ func (h *WalmartHandler) ProcessOrder(
 
 	var result *ProcessResult
 	switch {
+	case recorded != nil:
+		result, err = h.finishRecordedMerge(ctx, order, recorded, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	case len(bankCharges) > 1:
 		result, err = h.processMultiDeliveryOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, bankCharges, dryRun)
 	case len(bankCharges) == 1:
@@ -140,9 +150,12 @@ func (h *WalmartHandler) ProcessOrder(
 		h.logWarn("Ledger returned no bank charges, falling back to order total", "order_id", order.GetID())
 		result, err = h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
-	if err == nil && (IsUserSkip(result) || IsAlreadySplit(result)) {
+	if err == nil && (IsUserSkip(result) || IsAlreadySplit(result) || awaitingPosting(result)) {
 		// An already-split purchase means this order was synced before (or split
-		// by hand): its refunds are left alone too.
+		// by hand): its refunds are left alone too. A purchase waiting for a
+		// charge to post, such as an unfinished merge, gets its refunds when it
+		// posts: a refund now would save the order as a success first, erasing a
+		// recorded merge while a leftover is still counted twice.
 		return result, nil
 	}
 	if err != nil || len(refundCharges) == 0 || len(refundItems) == 0 {

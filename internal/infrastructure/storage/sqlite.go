@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -298,9 +299,20 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 	WHERE NOT (
 		processing_records.status IN ('success', 'provisional')
 		AND processing_records.dry_run = 0
-		AND (excluded.dry_run = 1 OR excluded.status NOT IN ('success', 'provisional'))
+		AND NOT ? -- replacesSuccess
 	)
 	`
+
+	// Read under the write lock the attempt insert took, so no other run can
+	// save the order between this read and the upsert.
+	multiDelivery := record.MultiDeliveryData
+	var storedMultiDelivery sql.NullString
+	switch err := tx.QueryRow(`SELECT multi_delivery_data FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedMultiDelivery); {
+	case err == nil:
+		multiDelivery = keptMultiDeliveryData(record, storedMultiDelivery.String)
+	case !errors.Is(err, sql.ErrNoRows):
+		return err
+	}
 
 	if _, err := tx.Exec(query,
 		record.OrderID,
@@ -321,13 +333,14 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 		record.DryRun,
 		string(itemsJSON),
 		string(splitsJSON),
-		record.MultiDeliveryData,
+		multiDelivery,
 		nullString(record.MonarchNotes),
 		nullString(record.CategoryID),
 		nullString(record.CategoryName),
 		nullString(record.OrderFeesJSON),
 		nullString(record.RawOrderJSON),
 		nullString(record.MatchDiagnosticsJSON),
+		replacesSuccess(record),
 	); err != nil {
 		return err
 	}
@@ -758,6 +771,42 @@ func (s *Storage) GetStats() (*Stats, error) {
 	}
 
 	return stats, nil
+}
+
+// UnfinishedMergeOrderIDs returns the orders whose record keeps an unfinished
+// merge of their charges, ordered by order ID.
+func (s *Storage) UnfinishedMergeOrderIDs() ([]string, error) {
+	rows, err := s.db.Query(`
+		SELECT order_id FROM processing_records
+		WHERE COALESCE(CASE WHEN json_valid(multi_delivery_data)
+			THEN json_extract(multi_delivery_data, '$.unfinished_merge') END, 0) = 1
+		ORDER BY order_id
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// ClearUnfinishedMerge forgets the unfinished merge into mergedID that the
+// order's record keeps.
+func (s *Storage) ClearUnfinishedMerge(orderID, mergedID string) error {
+	_, err := s.db.Exec(`
+		UPDATE processing_records
+		SET multi_delivery_data = json_remove(multi_delivery_data, '$.unfinished_merge')
+		WHERE order_id = ? AND json_valid(multi_delivery_data)
+			AND json_extract(multi_delivery_data, '$.consolidated_transaction_id') = ?
+	`, orderID, mergedID)
+	return err
 }
 
 // IsProcessed checks if an order has already been successfully processed (non-dry-run)

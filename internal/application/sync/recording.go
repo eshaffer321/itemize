@@ -133,8 +133,10 @@ func convertSplitsWithDetails(splits []*monarch.TransactionSplit, res *handlers.
 // Recording and audit trail functions for the sync orchestrator.
 // These handle persisting processing results and API call logs to storage.
 
-// recordError records a processing error to storage
-func (o *Orchestrator) recordError(order providers.Order, errorMsg string, result *handlers.ProcessResult) {
+// recordError records a processing error to storage. merge is the unfinished
+// merge the failure left, if any; otherwise the order keeps the one its record
+// already has.
+func (o *Orchestrator) recordError(order providers.Order, errorMsg string, result *handlers.ProcessResult, merge *handlers.UnfinishedMerge) {
 	if o.storage != nil {
 		record := &storage.ProcessingRecord{
 			RunID:         o.runID,
@@ -158,6 +160,10 @@ func (o *Orchestrator) recordError(order providers.Order, errorMsg string, resul
 			record.MonarchNotes = result.MonarchNotes
 		}
 		o.populateRecordAudit(order, record)
+		if err := setUnfinishedMerge(record, merge); err != nil {
+			o.logger.Error("Not saving error record, which could lose the order's unfinished merge", "order_id", order.GetID(), "error", err)
+			return
+		}
 		if err := o.storage.SaveRecord(record); err != nil {
 			o.logger.Error("Failed to save error record", "order_id", order.GetID(), "error", err)
 		}

@@ -43,15 +43,19 @@ if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, matchedTxns..
 - Checks if any matched Monarch transaction already has splits applied
 - Every handler (Simple, Walmart, Amazon) calls it right after matching, **before** claiming,
   interactive review, consolidating multi-charge orders, or writing anything. That includes
-  Walmart's aggregate fallback, interrupted-consolidation recovery, and refund credits.
+  Walmart's aggregate fallback, the resume of an unfinished merge (Walmart and Amazon), and refund
+  credits.
 - This check happens **even if database tracking is missing**
 - Cannot be bypassed, not even with `-force` (built-in safety)
-- Only the split transaction stays reserved for the run, except in Walmart's interrupted-merge
-  recovery. There the primary carries the order's merge note, and the other transactions match its
-  original charges by amount and date. All stay reserved, as on the resume path. Itemize also logs a
-  warning naming them as possible leftovers: a deletion that failed earlier can leave a charge
-  counted twice next to the merged amount, but a match by amount and date can also be an unrelated
-  charge, so check each in Monarch before deleting it. Itemize won't clean up a set with splits.
+- Only the split transaction stays reserved for the run, except for an unfinished merge (Walmart
+  and Amazon). Its recorded transactions, and the order's active `order_transactions` rows, are
+  held from other orders from the start of every sync, before replacements are inferred, until
+  the merge is finished (`holdUnfinishedMerges`); a pending one that posted since is held under
+  its posted ID too. There the merged transaction stays reserved along with the charges the failed sync
+  recorded as undeleted, or, when nothing was recorded, the transactions that match the merge
+  note's other charges by amount and date. Itemize also logs a warning naming them as possible
+  leftovers: a deletion that failed earlier can leave a charge counted twice next to the merged
+  amount, so check each in Monarch before deleting it. Itemize won't clean up a set with splits.
   The orchestrator marks the split transaction (`markSkippedSplit`) so that, if a Costco, Target
   or Home Depot order made those splits, it can still recover them
 - A Walmart order whose purchase is already split skips its refunds too. A split refund credit

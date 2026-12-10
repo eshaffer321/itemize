@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -34,16 +33,24 @@ type recoveredSplit struct {
 // to another one. Otherwise both are nil and the order is processed as usual.
 //
 // Amazon and Walmart orders can span several transactions, which one logged
-// split cannot restore, so they are left out.
-func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Order, usedTransactionIDs map[string]bool) (*recoveredSplit, *monarch.Transaction, error) {
+// split cannot restore, so they are left out. The exception is an order whose
+// stored record keeps an unfinished merge with nothing left to delete: its
+// charges are merged into one transaction, and only a split of that one is
+// looked for. Leftovers are deleted before a split is sent, so a split that
+// reported an error leaves such a record.
+func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Order, stored *storage.ProcessingRecord, usedTransactionIDs map[string]bool) (*recoveredSplit, *monarch.Transaction, error) {
 	if o.reconciliationClient == nil {
 		return nil, nil, nil
 	}
-	if _, ok := handlers.AsAmazonOrder(order); ok {
-		return nil, nil, nil
-	}
-	if _, ok := handlers.AsWalmartOrder(order); ok {
-		return nil, nil, nil
+	onlyMerged := ""
+	_, amazon := handlers.AsAmazonOrder(order)
+	_, walmart := handlers.AsWalmartOrder(order)
+	if amazon || walmart {
+		merge := storedUnfinishedMerge(stored)
+		if merge == nil || len(merge.UndeletedTransactionIDs) > 0 {
+			return nil, nil, nil
+		}
+		onlyMerged = merge.ConsolidatedTransactionID
 	}
 	snapshots, err := o.storage.GetTransactionSnapshots(order.GetID())
 	if err != nil {
@@ -69,14 +76,14 @@ func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Ord
 
 	var notOurs *monarch.Transaction
 	for _, snapshot := range snapshots {
+		if onlyMerged != "" && snapshot.TransactionID != onlyMerged {
+			continue
+		}
 		started := startedSplits(calls, snapshot)
 		if len(started) == 0 {
 			continue
 		}
-		details, err := o.reconciliationClient.GetTransaction(ctx, snapshot.TransactionID)
-		if errors.Is(err, monarch.ErrNotFound) {
-			continue
-		}
+		details, err := o.transactionByID(ctx, snapshot.TransactionID, nil)
 		if err != nil {
 			return nil, nil, fmt.Errorf("check started split on transaction %s: %w", snapshot.TransactionID, err)
 		}

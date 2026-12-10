@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
@@ -44,7 +43,6 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 			catCategories,
 			monarchCategories,
 			charges,
-			multiResult.Matches,
 			dryRun,
 		)
 		if aggregateErr != nil {
@@ -106,12 +104,10 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 	ctx = withApproved(ctx, approved)
 
 	// Consolidate transactions into one
-	consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, order, dryRun)
+	consolidatedTxn, err := mergeCharges(ctx, h.consolidator, matchedTxns, order, dryRun)
 	if err != nil {
 		return nil, fmt.Errorf("consolidation error: %w", err)
 	}
-
-	consolidatedTxn := consolidationResult.ConsolidatedTransaction
 
 	h.logInfo("Consolidated transactions",
 		"order_id", order.GetID(),
@@ -121,9 +117,61 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 	// Categorize and apply splits to consolidated transaction
 	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, consolidatedTxn, catCategories, monarchCategories, dryRun)
 	if err != nil {
-		return nil, err
+		return nil, failedAfterMerge(consolidatedTxn, err)
 	}
 	res.MatchedTransactionCount = len(matchedTxns)
+	return res, nil
+}
+
+// finishRecordedMerge finishes the merge an earlier sync recorded for the
+// order: it deletes the recorded charges Monarch still has, then splits the
+// merged transaction. set is the merged transaction followed by those charges.
+func (h *WalmartHandler) finishRecordedMerge(
+	ctx context.Context,
+	order WalmartOrder,
+	set []*monarch.Transaction,
+	usedTxnIDs map[string]bool,
+	catCategories []categorizer.Category,
+	monarchCategories []*monarch.TransactionCategory,
+	dryRun bool,
+) (*ProcessResult, error) {
+	if hasPendingTransaction(set) {
+		return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
+	}
+	if skip := beginRecordedMerge(h.logger, order.GetID(), usedTxnIDs, set); skip != nil {
+		return skip, nil
+	}
+	if len(set) > 1 && h.consolidator == nil {
+		return nil, fmt.Errorf("unfinished merge left %d charges to delete but consolidator is not configured", len(set)-1)
+	}
+	for _, txn := range set {
+		usedTxnIDs[txn.ID] = true
+	}
+	merged := set[0]
+
+	// The merged transaction already carries the total, so it is the preview.
+	// Skipping leaves the order unprocessed, with its merge still recorded.
+	approved, skip, err := h.reviewBeforeConsolidation(ctx, h.splitter, order, set, merged, usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
+	if err != nil {
+		return nil, err
+	}
+	if skip != nil {
+		return skip, nil
+	}
+	ctx = withApproved(ctx, approved)
+
+	if len(set) > 1 {
+		mergeOrder := &ledgerAmountOrder{Order: order, ledgerAmount: math.Abs(merged.Amount)}
+		merged, err = mergeCharges(ctx, h.consolidator, set, mergeOrder, dryRun)
+		if err != nil {
+			return nil, fmt.Errorf("finish unfinished merge: %w", err)
+		}
+	}
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, merged, catCategories, monarchCategories, dryRun)
+	if err != nil {
+		return nil, failedAfterMerge(merged, err)
+	}
+	res.MatchedTransactionCount = len(set)
 	return res, nil
 }
 
@@ -135,7 +183,6 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 	catCategories []categorizer.Category,
 	monarchCategories []*monarch.TransactionCategory,
 	charges []float64,
-	partialMatches []*matcher.MatchResult,
 	dryRun bool,
 ) (*ProcessResult, error) {
 	ledgerTotal := sumCharges(charges)
@@ -158,62 +205,14 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 	}
 
 	if len(matchedTxns) == 1 {
-		recoveryTxns := interruptedConsolidationTransactions(matchedTxns[0], partialMatches, charges, ledgerTotal)
-		if len(recoveryTxns) > 1 {
-			if hasPendingTransaction(recoveryTxns) {
-				return &ProcessResult{Skipped: true, SkipReason: SkipReasonAwaitingPosting}, nil
-			}
-			if skip := skipIfAlreadySplit(h.logger, order.GetID(), usedTxnIDs, recoveryTxns...); skip != nil {
-				// The primary carries this order's merge note. The rest only match
-				// its original charges by amount and date: undeleted charges, or
-				// unrelated ones. Hold them all this run, as the resume path does:
-				// a wrongly held charge only goes unmatched, while a released
-				// leftover could be split for another order.
-				candidates := make([]string, 0, len(recoveryTxns)-1)
-				for i, txn := range recoveryTxns {
-					usedTxnIDs[txn.ID] = true
-					if i > 0 {
-						candidates = append(candidates, txn.ID)
-					}
-				}
-				// A real leftover is counted twice next to the merged amount, and
-				// itemize won't touch a set with splits, so the user has to check.
-				h.logWarn("Merged multi-delivery charge already has splits, so itemize is leaving it alone; these charges match the original ones by amount and date and may be leftovers counted twice: check each in Monarch and delete only true duplicates",
-					"order_id", order.GetID(),
-					"merged_transaction_id", recoveryTxns[0].ID,
-					"possible_leftover_transaction_ids", candidates)
-				return skip, nil
-			}
-			if h.consolidator == nil {
-				return nil, fmt.Errorf("interrupted consolidation found %d undeleted transactions but consolidator is not configured", len(recoveryTxns)-1)
-			}
-			for _, txn := range recoveryTxns {
-				usedTxnIDs[txn.ID] = true
-			}
-			h.logInfo("Resuming interrupted multi-delivery consolidation",
-				"order_id", order.GetID(),
-				"consolidated_id", matchedTxns[0].ID,
-				"undeleted_count", len(recoveryTxns)-1)
-			// The primary already carries the consolidated amount, so it is the
-			// preview. Skipping leaves the order unprocessed and resumable.
-			approved, skip, reviewErr := h.reviewBeforeConsolidation(ctx, h.splitter, order, recoveryTxns, matchedTxns[0], usedTxnIDs, catCategories, monarchCategories, ReviewKindOrder, dryRun)
-			if reviewErr != nil {
-				return nil, reviewErr
-			}
-			if skip != nil {
-				return skip, nil
-			}
-			ctx = withApproved(ctx, approved)
-			consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, recoveryTxns, matchOrder, dryRun)
-			if err != nil {
-				return nil, fmt.Errorf("interrupted consolidation recovery error: %w", err)
-			}
-			res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
-			if err != nil {
-				return nil, err
-			}
-			res.MatchedTransactionCount = len(recoveryTxns)
-			return res, nil
+		// The match may be a merge of the order's charges that nothing records
+		// (it predates the record, or the database was reset).
+		skip, err := checkUnrecordedMerge(h.logger, h.matcher, order, matchedTxns[0], monarchTxns, usedTxnIDs, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		if skip != nil {
+			return skip, nil
 		}
 
 		usedTxnIDs[matchedTxns[0].ID] = true
@@ -253,50 +252,17 @@ func (h *WalmartHandler) processMultiDeliveryAggregateFallback(
 	}
 	ctx = withApproved(ctx, approved)
 
-	consolidationResult, err := h.consolidator.ConsolidateTransactions(ctx, matchedTxns, matchOrder, dryRun)
+	merged, err := mergeCharges(ctx, h.consolidator, matchedTxns, matchOrder, dryRun)
 	if err != nil {
 		return nil, fmt.Errorf("aggregate fallback consolidation error: %w", err)
 	}
 
-	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, consolidationResult.ConsolidatedTransaction, catCategories, monarchCategories, dryRun)
+	res, err := h.categorizeAndApplySplits(ctx, ReviewKindOrder, order, merged, catCategories, monarchCategories, dryRun)
 	if err != nil {
-		return nil, err
+		return nil, failedAfterMerge(merged, err)
 	}
 	res.MatchedTransactionCount = len(matchedTxns)
 	return res, nil
-}
-
-func interruptedConsolidationTransactions(
-	primary *monarch.Transaction,
-	partialMatches []*matcher.MatchResult,
-	charges []float64,
-	ledgerTotal float64,
-) []*monarch.Transaction {
-	if primary == nil || math.Abs(math.Abs(primary.Amount)-math.Abs(ledgerTotal)) > 0.01 {
-		return nil
-	}
-	if primary.Notes != multiDeliveryConsolidationNote(charges) {
-		return nil
-	}
-
-	transactions := []*monarch.Transaction{primary}
-	seen := map[string]bool{primary.ID: true}
-	for _, match := range partialMatches {
-		if match == nil || match.Transaction == nil || seen[match.Transaction.ID] {
-			continue
-		}
-		seen[match.Transaction.ID] = true
-		transactions = append(transactions, match.Transaction)
-	}
-	return transactions
-}
-
-func multiDeliveryConsolidationNote(charges []float64) string {
-	formatted := make([]string, len(charges))
-	for i, charge := range charges {
-		formatted[i] = fmt.Sprintf("$%.2f", math.Abs(charge))
-	}
-	return fmt.Sprintf("Multi-delivery order (%d charges: %s)", len(charges), strings.Join(formatted, ", "))
 }
 
 func countFoundMatches(matches []*matcher.MatchResult) int {

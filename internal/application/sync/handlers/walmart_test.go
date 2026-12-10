@@ -733,8 +733,10 @@ func TestWalmartHandler_ProcessOrder_MultiDelivery_ResumesInterruptedConsolidati
 		{ID: "undeleted-extra", Amount: -64.22, Date: walmartToMonarchDate(orderDate)},
 	}
 	usedTxnIDs := make(map[string]bool)
+	// The interrupted sync recorded which charge its merge left undeleted.
+	ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "partially-consolidated", Undeleted: []string{"undeleted-extra"}, Total: 70.28}, byID(txns...))
 
-	result, err := handler.ProcessOrder(context.Background(), order, txns, usedTxnIDs, nil, nil, true)
+	result, err := handler.ProcessOrder(ctx, order, txns, usedTxnIDs, nil, nil, true)
 
 	require.NoError(t, err)
 	assert.True(t, result.Processed)
@@ -1380,4 +1382,57 @@ func TestWalmartHandler_UnmatchedPathsLogAtInfoNotWarn(t *testing.T) {
 			assert.GreaterOrEqual(t, infoCount, 1, "unmatched Walmart order should still emit INFO diagnostics")
 		})
 	}
+}
+
+// walmartHandlerWithoutConsolidator is a Walmart handler that can't merge
+// transactions (an untyped nil, so the handler sees no consolidator).
+func walmartHandlerWithoutConsolidator(monarchClient *walmartTestMonarch) *WalmartHandler {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	return NewWalmartHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), nil,
+		&walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}, monarchClient, logger)
+}
+
+// Without a consolidator, neither a recorded merge with charges left to delete
+// nor an aggregate match of several charges can be finished: the order fails
+// and nothing is split.
+func TestWalmartHandler_WithoutConsolidator_MergesNothing(t *testing.T) {
+	orderDate := time.Now()
+	t.Run("recorded merge", func(t *testing.T) {
+		monarchClient := &walmartTestMonarch{}
+		consolidated := &monarch.Transaction{ID: "partially-consolidated", Amount: -70.28, Notes: MergeNote([]float64{6.06, 64.22}), Date: walmartToMonarchDate(orderDate)}
+		txns := []*monarch.Transaction{consolidated, {ID: "undeleted-extra", Amount: -64.22, Date: walmartToMonarchDate(orderDate)}}
+		order := &walmartTestOrder{
+			id: "NO-CONSOLIDATOR-RESUME", date: orderDate, total: 70.28, subtotal: 65.00, tax: 5.28,
+			items:   []providers.OrderItem{&walmartTestItem{name: "Item", price: 65.00, quantity: 1}},
+			charges: []float64{6.06, 64.22},
+		}
+		ctx := WithUnfinishedMerge(context.Background(), UnfinishedMerge{Merged: "partially-consolidated", Undeleted: []string{"undeleted-extra"}, Total: 70.28}, byID(txns...))
+
+		result, err := walmartHandlerWithoutConsolidator(monarchClient).ProcessOrder(ctx, order, txns, map[string]bool{}, nil, nil, false)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "consolidator is not configured")
+		assert.Nil(t, result)
+		assert.False(t, monarchClient.updateSplitsCaled)
+	})
+	t.Run("aggregate match", func(t *testing.T) {
+		monarchClient := &walmartTestMonarch{}
+		order := &walmartTestOrder{
+			id: "NO-CONSOLIDATOR-AGGREGATE", date: orderDate, total: 75.61, subtotal: 70.00, tax: 5.61,
+			items:          []providers.OrderItem{&walmartTestItem{name: "Item", price: 70.00, quantity: 1}},
+			charges:        []float64{0.01, 4.08, 71.52},
+			isMultiDeliver: true,
+		}
+		txns := []*monarch.Transaction{
+			{ID: "txn-75-60", Amount: -75.60, Date: walmartToMonarchDate(orderDate)},
+			{ID: "txn-0-01", Amount: -0.01, Date: walmartToMonarchDate(orderDate)},
+		}
+
+		result, err := walmartHandlerWithoutConsolidator(monarchClient).ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "consolidator is not configured")
+		assert.Nil(t, result)
+		assert.False(t, monarchClient.updateSplitsCaled)
+	})
 }

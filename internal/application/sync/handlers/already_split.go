@@ -17,17 +17,25 @@ import (
 // other transactions are already this order's, such as an interrupted merge,
 // reserves those itself.
 func skipIfAlreadySplit(logger *slog.Logger, orderID string, used map[string]bool, txns ...*monarch.Transaction) *ProcessResult {
+	tx := firstSplit(txns)
+	if tx == nil {
+		return nil
+	}
+	used[tx.ID] = true
+	if logger != nil {
+		logger.Debug("Transaction already has splits; leaving the order alone",
+			"order_id", orderID,
+			"transaction_id", tx.ID)
+	}
+	return &ProcessResult{Transaction: tx, Skipped: true, SkipReason: SkipReasonAlreadySplit}
+}
+
+// firstSplit returns the first of txns that already carries splits, or nil.
+func firstSplit(txns []*monarch.Transaction) *monarch.Transaction {
 	for _, tx := range txns {
-		if tx == nil || !tx.HasSplits {
-			continue
+		if tx != nil && tx.HasSplits {
+			return tx
 		}
-		used[tx.ID] = true
-		if logger != nil {
-			logger.Debug("Transaction already has splits; leaving the order alone",
-				"order_id", orderID,
-				"transaction_id", tx.ID)
-		}
-		return &ProcessResult{Transaction: tx, Skipped: true, SkipReason: SkipReasonAlreadySplit}
 	}
 	return nil
 }

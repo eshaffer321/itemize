@@ -94,14 +94,47 @@ func (m *MockRepository) SaveRecord(record *ProcessingRecord) error {
 	// Deep copy to avoid test mutations
 	copied := *record
 	m.attempts[record.OrderID] = append(m.attempts[record.OrderID], ProcessingAttempt{ProcessingRecord: copied})
-	if existing, ok := m.records[record.OrderID]; ok &&
-		(existing.Status == "success" || existing.Status == "provisional") &&
-		!existing.DryRun &&
-		(record.DryRun || (record.Status != "success" && record.Status != "provisional")) {
+	existing, ok := m.records[record.OrderID]
+	if ok && finishesOrder(existing) && !replacesSuccess(record) {
 		return nil
+	}
+	if ok {
+		copied.MultiDeliveryData = keptMultiDeliveryData(record, existing.MultiDeliveryData)
 	}
 	m.records[record.OrderID] = &copied
 	return nil
+}
+
+// ClearUnfinishedMerge forgets the unfinished merge into mergedID that the
+// order's record keeps.
+func (m *MockRepository) ClearUnfinishedMerge(orderID, mergedID string) error {
+	record, ok := m.records[orderID]
+	if !ok {
+		return nil
+	}
+	info, err := record.GetMultiDeliveryInfo()
+	if err != nil || info == nil || !info.UnfinishedMerge || info.ConsolidatedTransactionID != mergedID {
+		return nil
+	}
+	info.UnfinishedMerge = false
+	cleared := *record
+	if err := cleared.SetMultiDeliveryInfo(info); err != nil {
+		return err
+	}
+	m.records[orderID] = &cleared
+	return nil
+}
+
+// UnfinishedMergeOrderIDs returns the orders whose record keeps an unfinished merge.
+func (m *MockRepository) UnfinishedMergeOrderIDs() ([]string, error) {
+	var ids []string
+	for id, record := range m.records {
+		if record.KeepsUnfinishedMerge() {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids, nil
 }
 
 // GetAttemptsByOrderID retrieves append-only attempts for an order.
