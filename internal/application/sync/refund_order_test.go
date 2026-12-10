@@ -118,7 +118,7 @@ func TestApplyCachedState_SnapshotFailureStopsWrite(t *testing.T) {
 	txSvc := &integTxService{txns: map[string]*monarch.Transaction{"POSTED": {ID: "POSTED", Amount: 110}}, splits: map[string][]*monarch.TransactionSplit{}}
 	orch := &Orchestrator{
 		logger:               reconciliationTestLogger(),
-		reconciliationClient: &monarchAdapter{client: &monarch.Client{Transactions: txSvc}},
+		reconciliationClient: clients.NewMonarchAdapter(&monarch.Client{Transactions: txSvc}, clients.MonarchAdapterOptions{}),
 	}
 	orch.syncMeta.RecordSnapshot = func(context.Context, handlers.TransactionSnapshotData) error { return errDisk }
 	for name, record := range map[string]*storage.ProcessingRecord{
