@@ -10,8 +10,8 @@ github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
 github.com/eshaffer321/amazon-go v0.5.0 h1:9/NZpZ55afx9OM9+ymaTUVU0oscLABlvHpIAyBViM5M=
 github.com/eshaffer321/amazon-go v0.5.0/go.mod h1:4nXAvyIk9EvcAAe/oTA66izwLdu0LAoyEp3A24nAaBs=
-github.com/eshaffer321/costco-go v0.3.15 h1:s8sBUcYSfhG7zMWvUzjMt0AXWQugWI7ZafzmILOeOK0=
-github.com/eshaffer321/costco-go v0.3.15/go.mod h1:VsTrDdU3pQd1FRJbry3ROO2sCNf87LQBLFR//uxr+4Q=
+github.com/eshaffer321/costco-go v0.3.16 h1:pOk/ObYCVftLh+7mW/blZhLE9imoxW7odAjGfv/Rqwo=
+github.com/eshaffer321/costco-go v0.3.16/go.mod h1:VsTrDdU3pQd1FRJbry3ROO2sCNf87LQBLFR//uxr+4Q=
 github.com/eshaffer321/monarch-go/v2 v2.3.0 h1:Zesq/JIuCCrKMlOv8nzm1QBzBLpH3Gtxh2SsD76Tcms=
 github.com/eshaffer321/monarch-go/v2 v2.3.0/go.mod h1:0rdAjSetvYQ8wGkUdg4BsqN8jTMhJ4TbHAr6qhAzSk4=
 github.com/eshaffer321/walmart-client-go/v2 v2.2.1 h1:FT6VAzEC6SNdQm7r2Mr26Q8/cREDj5vlTGBHVp2W1lw=
