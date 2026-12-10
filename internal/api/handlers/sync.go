@@ -2,6 +2,8 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
+	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -10,7 +12,6 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
-	"github.com/eshaffer321/itemize/internal/application/targets"
 )
 
 // SyncHandler handles sync-related HTTP requests.
@@ -29,34 +30,29 @@ func NewSyncHandler(syncService *service.SyncService) *SyncHandler {
 
 // StartSync handles POST /api/sync - starts a new sync job.
 func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		h.WriteError(w, http.StatusUnsupportedMediaType, dto.UnsupportedMediaTypeError("Content-Type must be application/json"))
+		return
+	}
+
 	var req dto.StartSyncRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
 		return
 	}
 
-	// Validate request
 	req.Provider = strings.TrimSpace(req.Provider)
 	req.Account = strings.TrimSpace(req.Account)
 	if req.Provider == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("provider is required"))
 		return
 	}
-	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("account is only supported for amazon and target providers"))
-		return
-	}
-	if !targets.IsValidAccountName(req.Account) {
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid account name: use only letters, numbers, dashes, and underscores"))
-		return
-	}
 
-	// Set defaults
 	if req.LookbackDays <= 0 {
 		req.LookbackDays = 14
 	}
 
-	// Convert to service request
 	serviceReq := service.SyncRequest{
 		Provider:     req.Provider,
 		Account:      req.Account,
@@ -68,17 +64,22 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 		OrderID:      req.OrderID,
 	}
 
-	// Start sync
 	jobID, err := h.syncService.StartSync(r.Context(), serviceReq)
 	if err != nil {
-		h.WriteError(w, http.StatusConflict, dto.APIError{
-			Code:    "sync_conflict",
-			Message: err.Error(),
-		})
+		switch {
+		case errors.Is(err, service.ErrInvalidSyncRequest):
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
+		case errors.Is(err, service.ErrSyncAlreadyRunning):
+			h.WriteError(w, http.StatusConflict, dto.APIError{
+				Code:    "sync_conflict",
+				Message: err.Error(),
+			})
+		default:
+			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		}
 		return
 	}
 
-	// Return job ID
 	response := dto.StartSyncResponse{
 		JobID:    jobID,
 		Provider: req.Provider,
@@ -99,7 +100,11 @@ func (h *SyncHandler) GetSyncStatus(w http.ResponseWriter, r *http.Request) {
 
 	job, err := h.syncService.GetSyncJob(jobID)
 	if err != nil {
-		h.WriteError(w, http.StatusNotFound, dto.NotFoundError("sync job"))
+		if errors.Is(err, service.ErrJobNotFound) {
+			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("sync job"))
+			return
+		}
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
 
@@ -148,10 +153,17 @@ func (h *SyncHandler) CancelSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.syncService.CancelSync(jobID); err != nil {
-		h.WriteError(w, http.StatusConflict, dto.APIError{
-			Code:    "cancel_failed",
-			Message: err.Error(),
-		})
+		switch {
+		case errors.Is(err, service.ErrJobNotFound):
+			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("sync job"))
+		case errors.Is(err, service.ErrJobNotCancellable):
+			h.WriteError(w, http.StatusConflict, dto.APIError{
+				Code:    "cancel_failed",
+				Message: err.Error(),
+			})
+		default:
+			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		}
 		return
 	}
 

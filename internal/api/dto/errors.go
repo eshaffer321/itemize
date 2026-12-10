@@ -9,10 +9,12 @@ type APIError struct {
 
 // Common error codes
 const (
-	ErrCodeNotFound      = "not_found"
-	ErrCodeBadRequest    = "bad_request"
-	ErrCodeInternalError = "internal_error"
-	ErrCodeValidation    = "validation_error"
+	ErrCodeNotFound             = "not_found"
+	ErrCodeBadRequest           = "bad_request"
+	ErrCodeForbidden            = "forbidden"
+	ErrCodeUnsupportedMediaType = "unsupported_media_type"
+	ErrCodeInternalError        = "internal_error"
+	ErrCodeValidation           = "validation_error"
 )
 
 // NewAPIError creates a new APIError with the given code and message.
@@ -31,6 +33,16 @@ func NotFoundError(resource string) APIError {
 // BadRequestError creates a bad request error response.
 func BadRequestError(message string) APIError {
 	return NewAPIError(ErrCodeBadRequest, message)
+}
+
+// ForbiddenError creates a forbidden error response.
+func ForbiddenError(message string) APIError {
+	return NewAPIError(ErrCodeForbidden, message)
+}
+
+// UnsupportedMediaTypeError creates an unsupported media type error response.
+func UnsupportedMediaTypeError(message string) APIError {
+	return NewAPIError(ErrCodeUnsupportedMediaType, message)
 }
 
 // InternalError creates an internal server error response.

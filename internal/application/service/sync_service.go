@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -15,6 +16,15 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+)
+
+// Sentinel errors for SyncService operations so callers (such as HTTP handlers)
+// can classify validation, not-found, and conflict failures via errors.Is.
+var (
+	ErrInvalidSyncRequest = errors.New("invalid sync request")
+	ErrSyncAlreadyRunning = errors.New("sync already running")
+	ErrJobNotFound        = errors.New("job not found")
+	ErrJobNotCancellable  = errors.New("job cannot be cancelled")
 )
 
 // SyncStatus represents the current state of a sync job.
@@ -135,23 +145,23 @@ func NewSyncService(
 // Background sync jobs use context.Background() to avoid being cancelled when
 // the HTTP request completes. Use CancelSync() to cancel a running job.
 func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, error) {
+	req.Provider = strings.TrimSpace(req.Provider)
 	req.Account = strings.TrimSpace(req.Account)
 
-	// Validate provider
 	if !s.isValidProvider(req.Provider) {
-		return "", fmt.Errorf("invalid provider: %s", req.Provider)
+		return "", fmt.Errorf("%w: invalid provider: %s", ErrInvalidSyncRequest, req.Provider)
 	}
 	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
-		return "", fmt.Errorf("provider %s does not support account selection", req.Provider)
+		return "", fmt.Errorf("%w: provider %s does not support account selection", ErrInvalidSyncRequest, req.Provider)
 	}
 	if !targets.IsValidAccountName(req.Account) {
-		return "", fmt.Errorf("invalid account name %q: use only letters, numbers, dashes, and underscores", req.Account)
+		return "", fmt.Errorf("%w: invalid account name %q: use only letters, numbers, dashes, and underscores", ErrInvalidSyncRequest, req.Account)
 	}
 
-	// Check if provider is already running a sync (locked per-provider so two
-	// accounts of the same retailer cannot race on Monarch transactions).
+	// Lock per-provider so two accounts of the same retailer cannot race on
+	// Monarch transactions.
 	if !s.tryLockProvider(req.Provider) {
-		return "", fmt.Errorf("sync already running for provider: %s", req.Provider)
+		return "", fmt.Errorf("%w for provider: %s", ErrSyncAlreadyRunning, req.Provider)
 	}
 
 	// Create job ID
@@ -203,7 +213,7 @@ func (s *SyncService) GetSyncJob(jobID string) (*SyncJob, error) {
 
 	job, exists := s.jobs[jobID]
 	if !exists {
-		return nil, fmt.Errorf("job not found: %s", jobID)
+		return nil, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
 	}
 
 	return cloneSyncJob(job), nil
@@ -256,11 +266,11 @@ func (s *SyncService) CancelSync(jobID string) error {
 
 	job, exists := s.jobs[jobID]
 	if !exists {
-		return fmt.Errorf("job not found: %s", jobID)
+		return fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
 	}
 
 	if job.Status != StatusPending && job.Status != StatusRunning {
-		return fmt.Errorf("job cannot be cancelled: status=%s", job.Status)
+		return fmt.Errorf("%w: status=%s", ErrJobNotCancellable, job.Status)
 	}
 
 	job.cancelFunc()
@@ -270,7 +280,9 @@ func (s *SyncService) CancelSync(jobID string) error {
 	job.Progress.CurrentPhase = "cancelled"
 	job.Progress.LastUpdate = now
 
-	s.logger.Info("sync job cancelled", "job_id", jobID)
+	if s.logger != nil {
+		s.logger.Info("sync job cancelled", "job_id", jobID)
+	}
 	return nil
 }
 

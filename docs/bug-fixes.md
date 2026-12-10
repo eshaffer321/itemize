@@ -12,6 +12,35 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-09: Localhost CSRF on `/api/sync` writes, broken `SyncHandler` 409 error codes, and `TransactionsHandler` contract drift (issue #218)
+
+**Description:**
+Several security and HTTP contract defects existed in `internal/api/` and `internal/application/service/sync_service.go`:
+1. `middleware.CORS` withheld CORS headers for disallowed `Origin` values but still invoked `next.ServeHTTP`, and `SyncHandler.StartSync` decoded JSON without checking `Content-Type: application/json`. A third-party web page could issue a CORS simple request (`POST /api/sync` with `Content-Type: text/plain`) without preflight and trigger a live Monarch sync, or issue cross-origin `DELETE /api/sync/{jobId}` requests.
+2. `SyncHandler.StartSync` mapped every `SyncService.StartSync` error to `409 Conflict` (`sync_conflict`), including unknown/invalid provider validation errors (should be `400 Bad Request`). `SyncHandler.CancelSync` mapped every `SyncService.CancelSync` error to `409 Conflict` (`cancel_failed`), including unknown job IDs (should be `404 Not Found`). `SyncService.CancelSync` also dereferenced `s.logger` without a nil guard.
+3. `TransactionsHandler` duplicated `Base.WriteJSON`/`Base.WriteError` instead of embedding `*Base`, compared `err == monarch.ErrNotFound` instead of `errors.Is`, and forwarded unclamped `limit`, `offset`, and `days_back` query parameters straight to Monarch.
+
+**Test Case:**
+- `internal/api/middleware/middleware_test.go` (`TestCORS_StateChangingCrossOriginProtection`)
+- `internal/api/handlers/sync_test.go` (`TestSyncHandler_ContentTypeEnforcement`, `TestSyncHandler_ErrorStatusCodes`)
+- `internal/api/handlers/transactions_test.go` (`TestTransactionsHandler_List_ClampsQueryParams`, `TestTransactionsHandler_List_FilteringMappingAndErrors`, `TestTransactionsHandler_Get`)
+- `internal/api/server_test.go` (`TestServer_SyncCSRFAndStatusCodes`)
+- `internal/application/service/sync_service_test.go` (`TestSyncService_CancelSync_SentinelErrorsAndNilLogger` and `errors.Is` sentinel assertions)
+
+**Root Cause:**
+`middleware.CORS` only managed response headers and did not enforce cross-origin rejection on unsafe HTTP methods; `SyncService` returned uncategorized `fmt.Errorf` strings so `SyncHandler` fell back to `409`; `TransactionsHandler` pre-dated `*Base` embedding and omitted query-param bounds and error-chain unwrapping.
+
+**Fix Applied:**
+- Enforced cross-origin protection in `middleware.CORS` (`internal/api/middleware/cors.go`) rejecting unsafe methods (`POST`, `PUT`, `PATCH`, `DELETE`, etc.) with `403 Forbidden` (`dto.ErrCodeForbidden`) when `Origin` is disallowed/duplicated/empty or when `Origin` is absent and `Sec-Fetch-Site` is not `same-origin`/`none`, and derived same-origin loopback allowlist entries from the configured server port in `Server.effectiveAllowedOrigins` (`internal/api/server.go`).
+- Enforced `Content-Type: application/json` media type validation via `mime.ParseMediaType` in `SyncHandler.StartSync` (`415 Unsupported Media Type`, `dto.ErrCodeUnsupportedMediaType`).
+- Added sentinel errors (`ErrInvalidSyncRequest`, `ErrSyncAlreadyRunning`, `ErrJobNotFound`, `ErrJobNotCancellable`) and nil-logger guard in `SyncService` (`internal/application/service/sync_service.go`), and mapped them via `errors.Is` in `SyncHandler` (`400`, `404`, `409`, `500`), removing duplicated account validation from `SyncHandler`.
+- Embedded `*Base` in `TransactionsHandler`, replaced `err == monarch.ErrNotFound` with `errors.Is`, and clamped `limit` (`[1..500]`, default `50`), `offset` (`>= 0`), and `days_back` (`[1..365]`, default `30`).
+
+**Verification:**
+- All new regression tests failed before the fixes and pass with `go test -race ./...`, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
 ### 2026-12-09: CLI usage exit codes, provider `-cookie-file` scoping, cache help, and JSON/verbose flag detection (issue #224)
 
 **Description:**
