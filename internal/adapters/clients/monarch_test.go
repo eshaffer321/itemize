@@ -289,13 +289,19 @@ func TestMonarchAdapter_SetTransactionTagsWirePayload(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
-		require.NoError(t, err)
+		if !assert.NoError(t, err) {
+			http.Error(w, "read request body failed", http.StatusBadRequest)
+			return
+		}
 		var gqlReq struct {
 			Variables struct {
 				Input capturedInput `json:"input"`
 			} `json:"variables"`
 		}
-		require.NoError(t, json.Unmarshal(body, &gqlReq))
+		if !assert.NoError(t, json.Unmarshal(body, &gqlReq)) {
+			http.Error(w, "decode request body failed", http.StatusBadRequest)
+			return
+		}
 		captured = append(captured, gqlReq.Variables.Input)
 
 		w.Header().Set("Content-Type", "application/json")
@@ -725,6 +731,12 @@ func TestMonarchAdapter_OnCallAuditEventsAcrossRetries(t *testing.T) {
 		Transactions: &stubTxService{
 			updateFn: func(_ context.Context, id string, _ *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
 				updateAttempt++
+				// Intent must already be recorded before each write attempt dispatches.
+				require.NotEmpty(t, events)
+				last := events[len(events)-1]
+				assert.Equal(t, MonarchCallPhaseIntent, last.Phase)
+				assert.Equal(t, "Transactions.Update", last.Method)
+				assert.Equal(t, id, last.TransactionID)
 				if updateAttempt == 1 {
 					return nil, retryableErr
 				}
@@ -736,7 +748,13 @@ func TestMonarchAdapter_OnCallAuditEventsAcrossRetries(t *testing.T) {
 			getSplitsFn: func(context.Context, string) ([]*monarch.TransactionSplit, error) {
 				return []*monarch.TransactionSplit{{ID: "s1"}}, nil
 			},
-			updateSplitsFn: func(context.Context, string, []*monarch.TransactionSplit) error {
+			updateSplitsFn: func(_ context.Context, id string, _ []*monarch.TransactionSplit) error {
+				// Split recovery relies on the intent record existing before Monarch receives the write.
+				require.NotEmpty(t, events)
+				last := events[len(events)-1]
+				assert.Equal(t, MonarchCallPhaseIntent, last.Phase)
+				assert.Equal(t, "Transactions.UpdateSplits", last.Method)
+				assert.Equal(t, id, last.TransactionID)
 				return nil
 			},
 		},
@@ -792,7 +810,7 @@ func TestMonarchAdapter_QueryTransactionsPaginationAndFiltering(t *testing.T) {
 				nil,
 			},
 			HasMore:    true,
-			NextOffset: 3,
+			NextOffset: 500,
 		},
 		{
 			Transactions: []*monarch.Transaction{{ID: "p2"}},
@@ -822,7 +840,7 @@ func TestMonarchAdapter_QueryTransactionsPaginationAndFiltering(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, []string{"p1", "p2"}, []string{got[0].ID, got[1].ID})
-	assert.Equal(t, []int{0, 3, 4}, offsets)
+	assert.Equal(t, []int{0, 500, 501}, offsets)
 	assert.Equal(t, []int{monarchQueryPageLimit, monarchQueryPageLimit, monarchQueryPageLimit}, limits)
 
 	t.Run("nil list terminates cleanly", func(t *testing.T) {

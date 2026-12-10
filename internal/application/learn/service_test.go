@@ -551,7 +551,7 @@ func TestPaginateTransactions(t *testing.T) {
 				nil,
 			},
 			HasMore:    true,
-			NextOffset: 3,
+			NextOffset: 500,
 		},
 		{
 			Transactions: []*monarch.Transaction{{ID: "p2"}},
@@ -578,7 +578,7 @@ func TestPaginateTransactions(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 2)
 	assert.Equal(t, []string{"p1", "p2"}, []string{got[0].ID, got[1].ID})
-	assert.Equal(t, []int{0, 3, 4}, offsets)
+	assert.Equal(t, []int{0, 500, 501}, offsets)
 
 	nilAdapter := clients.NewMonarchAdapter(&monarch.Client{
 		Transactions: &learnStubTxService{
