@@ -95,9 +95,8 @@ func (m *MockRepository) SaveRecord(record *ProcessingRecord) error {
 	copied := *record
 	m.attempts[record.OrderID] = append(m.attempts[record.OrderID], ProcessingAttempt{ProcessingRecord: copied})
 	existing, ok := m.records[record.OrderID]
-	if ok && (existing.Status == "success" || existing.Status == "provisional") &&
-		!existing.DryRun && !replacesSuccess(record, existing.ProcessedAt) {
-		return nil
+	if ok && finishesOrder(existing) && !replacesSuccess(record, existing.ProcessedAt) {
+		return refusedSave(record, true, false)
 	}
 	if ok {
 		copied.MultiDeliveryData = keptMultiDeliveryData(record, existing.MultiDeliveryData)

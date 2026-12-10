@@ -2,6 +2,7 @@ package storage
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -175,8 +176,29 @@ func replacesSuccess(record *ProcessingRecord, storedProcessedAt time.Time) bool
 	if finishesOrder(record) {
 		return true
 	}
-	return !record.DryRun && record.Status == "failed" && record.KeepsUnfinishedMerge() &&
+	return failedWithMerge(record) &&
 		!record.ReplacesProcessedAt.IsZero() && record.ReplacesProcessedAt.Equal(storedProcessedAt)
+}
+
+// failedWithMerge reports whether record is a real failure that keeps an
+// unfinished merge: the only record besides a success that may replace one.
+func failedWithMerge(record *ProcessingRecord) bool {
+	return !record.DryRun && record.Status == "failed" && record.KeepsUnfinishedMerge()
+}
+
+// ErrNewerSuccess is returned by SaveRecord for a failure that keeps an
+// unfinished merge but doesn't replace the success another run saved since its
+// writer loaded the order. The attempt is kept; no active record keeps the
+// merge, so the caller must report what it left in Monarch.
+var ErrNewerSuccess = errors.New("another run saved a success for the order since this run loaded it")
+
+// refusedSave returns ErrNewerSuccess when record, a failure that keeps an
+// unfinished merge, is not saved over a stored real success.
+func refusedSave(record *ProcessingRecord, storedSuccess, replaces bool) error {
+	if storedSuccess && !replaces && failedWithMerge(record) {
+		return ErrNewerSuccess
+	}
+	return nil
 }
 
 // finishesOrder reports whether record is a real success, which settles the

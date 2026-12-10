@@ -1,9 +1,11 @@
 package sync
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"path/filepath"
 	"testing"
 	"time"
@@ -563,11 +565,16 @@ func TestUnfinishedMerge_StaleRunDoesNotOverwriteNewerSuccess(t *testing.T) {
 		}))
 	}
 
+	var logs bytes.Buffer
+	e.orch.logger = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelError}))
+
 	require.Error(t, e.sync(t, Options{}))
 
 	record, _ := e.record(t)
 	assert.Equal(t, "success", record.Status)
 	assert.Equal(t, "t50", record.TransactionID)
+	assert.Contains(t, logs.String(), "t20", "the charges this run's merge left are reported, since no record keeps them")
+	assert.Contains(t, logs.String(), "Another run finished this order")
 }
 
 // Review (#217): Monarch's Get follows a recorded ID to the transaction that

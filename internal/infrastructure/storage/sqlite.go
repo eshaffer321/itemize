@@ -306,12 +306,16 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 	// Read under the write lock the attempt insert took, so no other run can
 	// save the order between this check and the upsert.
 	replaces := true
+	storedSuccess := false
 	multiDelivery := record.MultiDeliveryData
 	var storedProcessedAt time.Time
 	var storedMultiDelivery sql.NullString
-	switch err := tx.QueryRow(`SELECT processed_at, multi_delivery_data FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedProcessedAt, &storedMultiDelivery); {
+	var storedStatus string
+	var storedDryRun bool
+	switch err := tx.QueryRow(`SELECT processed_at, multi_delivery_data, status, dry_run FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedProcessedAt, &storedMultiDelivery, &storedStatus, &storedDryRun); {
 	case err == nil:
 		replaces = replacesSuccess(record, storedProcessedAt)
+		storedSuccess = finishesOrder(&ProcessingRecord{Status: storedStatus, DryRun: storedDryRun})
 		multiDelivery = keptMultiDeliveryData(record, storedMultiDelivery.String)
 	case !errors.Is(err, sql.ErrNoRows):
 		return err
@@ -348,7 +352,10 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 		return err
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return refusedSave(record, storedSuccess, replaces)
 }
 
 // GetRecord retrieves an enhanced record by order ID

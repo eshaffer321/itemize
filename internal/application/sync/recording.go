@@ -2,6 +2,7 @@ package sync
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -170,7 +171,15 @@ func (o *Orchestrator) recordError(order providers.Order, errorMsg string, resul
 		if isSynced(stored) {
 			record.ReplacesProcessedAt = stored.ProcessedAt
 		}
-		if err := o.storage.SaveRecord(record); err != nil {
+		err := o.storage.SaveRecord(record)
+		switch {
+		case errors.Is(err, storage.ErrNewerSuccess) && merge != nil:
+			// No record keeps this run's merge: name what it may have left.
+			o.logger.Error("Another run finished this order while this run was merging its charges, so no record keeps the charges this run's merge may have left in Monarch: check them",
+				"order_id", order.GetID(), "merged_transaction_id", merge.Merged, "undeleted_transaction_ids", merge.Undeleted)
+		case errors.Is(err, storage.ErrNewerSuccess):
+			o.logger.Warn("Another run finished this order since this run loaded it; its record is kept", "order_id", order.GetID())
+		case err != nil:
 			o.logger.Error("Failed to save error record", "order_id", order.GetID(), "error", err)
 		}
 	}

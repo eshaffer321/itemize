@@ -49,18 +49,24 @@ func TestSaveRecord_UnfinishedMergeFailureReplacesSuccess(t *testing.T) {
 			assert.Equal(t, "success", record.Status, "an ordinary failure doesn't replace a success")
 
 			loaded := record.ProcessedAt
+			// A refused unfinished merge is an error: the attempt keeps it, but no
+			// active record does, so the caller must report the charges it left.
 			unaware := unfinishedMergeRecord(t, "A", "failed", false)
-			require.NoError(t, store.SaveRecord(unaware))
+			require.ErrorIs(t, store.SaveRecord(unaware), ErrNewerSuccess)
 			record, err = store.GetRecord("A")
 			require.NoError(t, err)
 			assert.Equal(t, "success", record.Status, "a writer that loaded no success doesn't replace one")
 
 			stale := unfinishedMergeRecord(t, "A", "failed", false)
 			stale.ReplacesProcessedAt = loaded.Add(-time.Hour)
-			require.NoError(t, store.SaveRecord(stale))
+			require.ErrorIs(t, store.SaveRecord(stale), ErrNewerSuccess)
 			record, err = store.GetRecord("A")
 			require.NoError(t, err)
 			assert.Equal(t, "success", record.Status, "nor one that loaded an earlier success")
+			attempts, err := store.GetAttemptsByOrderID("A")
+			require.NoError(t, err)
+			require.NotEmpty(t, attempts)
+			assert.True(t, attempts[len(attempts)-1].KeepsUnfinishedMerge(), "the refused attempt is kept in history")
 
 			plain := &ProcessingRecord{OrderID: "A", Provider: "Amazon", OrderDate: time.Now(), ProcessedAt: time.Now(), Status: "failed", ReplacesProcessedAt: loaded}
 			require.NoError(t, store.SaveRecord(plain))
