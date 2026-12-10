@@ -110,16 +110,17 @@ type RefreshFunc func(ctx context.Context) (map[string]*monarch.Transaction, err
 // WithUnfinishedMerge passes a handler the unfinished merge recorded with the
 // order's last failure, and present: each of its recorded IDs that Monarch
 // still has, mapped to that transaction as it is now (a pending one that
-// posted since carries its new ID). A recorded charge not in present has been
-// deleted.
+// posted since carries its new ID). A recorded charge not in present, or nil
+// there, has been deleted.
 func WithUnfinishedMerge(ctx context.Context, merge UnfinishedMerge, present map[string]*monarch.Transaction, refresh RefreshFunc) context.Context {
-	state := recordedMergeState{merge: merge, present: make(map[string]*monarch.Transaction, len(present)), refresh: refresh}
-	for id, txn := range present {
-		if txn != nil {
-			state.present[id] = txn
-		}
-	}
-	return context.WithValue(ctx, unfinishedMergeKey{}, state)
+	return context.WithValue(ctx, unfinishedMergeKey{}, recordedMergeState{merge: merge, present: present, refresh: refresh})
+}
+
+// recordedMergeFrom returns the unfinished merge WithUnfinishedMerge passed in
+// ctx, or the zero state, which records nothing.
+func recordedMergeFrom(ctx context.Context) recordedMergeState {
+	state, _ := ctx.Value(unfinishedMergeKey{}).(recordedMergeState)
+	return state
 }
 
 // mergeCharges merges txns into the first of them and returns the merged
@@ -179,7 +180,7 @@ func failedAfterMerge(merged *monarch.Transaction, err error) error {
 	return &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: merged.ID, Total: math.Abs(merged.Amount)}, Err: err}
 }
 
-// recordedMerge returns the order's recorded unfinished merge to finish: the
+// recordedMerge returns state's recorded unfinished merge to finish: the
 // merged transaction followed by those of its undeleted charges that Monarch
 // still has. It returns nil when nothing was recorded, or when the merged
 // transaction is gone, claimed, or does not carry the merged total: the update
@@ -187,11 +188,7 @@ func failedAfterMerge(merged *monarch.Transaction, err error) error {
 // matched afresh. A recorded charge that is claimed is an error:
 // another order now owns it, so deleting it could remove that order's
 // transaction.
-func recordedMerge(ctx context.Context, logger *slog.Logger, used map[string]bool) ([]*monarch.Transaction, error) {
-	state, ok := ctx.Value(unfinishedMergeKey{}).(recordedMergeState)
-	if !ok {
-		return nil, nil
-	}
+func recordedMerge(state recordedMergeState, logger *slog.Logger, used map[string]bool) ([]*monarch.Transaction, error) {
 	merged := state.present[state.merge.Merged]
 	if merged == nil || used[merged.ID] {
 		return nil, nil
@@ -233,7 +230,7 @@ func recordedMerge(ctx context.Context, logger *slog.Logger, used map[string]boo
 				txn.ID, merged.ID, change)
 		}
 	}
-	if len(set) > 1 && !IsMergeNote(merged.Notes) && !hasSplits(set) {
+	if len(set) > 1 && !IsMergeNote(merged.Notes) && firstSplit(set) == nil {
 		// The update that gives the merged transaction its total also writes the
 		// merge note. Without the note, the total may have come from elsewhere.
 		// (A split overwrites the note; the handler leaves a split set alone.)
@@ -290,15 +287,6 @@ func changedCharge(leftover *monarch.Transaction, amounts map[string]float64, re
 		return fmt.Sprintf("$%.2f, not the $%.2f it was when merged", math.Abs(leftover.Amount), math.Abs(was))
 	}
 	return ""
-}
-
-func hasSplits(txns []*monarch.Transaction) bool {
-	for _, txn := range txns {
-		if txn != nil && txn.HasSplits {
-			return true
-		}
-	}
-	return false
 }
 
 // holdMergeIfSplit skips the order when a transaction of its unfinished merge
@@ -470,12 +458,14 @@ func signedCents(amount float64) int64 {
 
 // recheckRecordedMerge reads set, a recorded merge to finish, from Monarch
 // again after an interactive review, which can take any time, so that the
-// charges deleted are the ones that were checked. Any change since stops the
-// order, keeping the record. It does nothing without a review, a leftover to
-// delete, or a way to read Monarch again.
+// charges deleted are the ones that were checked: recordedMerge must accept
+// them again, with the same IDs, amounts to the cent, splits and pending
+// state (sameTransactions), or the order stops, keeping the record. Other
+// fields, such as the account, are not compared. It does nothing without a
+// review, a leftover to delete, or a way to read Monarch again.
 func (r *reviewer) recheckRecordedMerge(ctx context.Context, logger *slog.Logger, used map[string]bool, set []*monarch.Transaction) error {
-	state, ok := ctx.Value(unfinishedMergeKey{}).(recordedMergeState)
-	if !r.reviewing() || len(set) < 2 || !ok || state.refresh == nil {
+	state := recordedMergeFrom(ctx)
+	if !r.reviewing() || len(set) < 2 || state.refresh == nil {
 		return nil
 	}
 	present, err := state.refresh(ctx)
@@ -489,7 +479,7 @@ func (r *reviewer) recheckRecordedMerge(ctx context.Context, logger *slog.Logger
 	for _, txn := range set {
 		delete(others, txn.ID)
 	}
-	fresh, err := recordedMerge(WithUnfinishedMerge(ctx, state.merge, present, nil), logger, others)
+	fresh, err := recordedMerge(recordedMergeState{merge: state.merge, present: present}, logger, others)
 	if err != nil {
 		return err
 	}

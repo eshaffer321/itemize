@@ -126,6 +126,11 @@ func nextSync(merge UnfinishedMerge, present ...*monarch.Transaction) context.Co
 	return WithUnfinishedMerge(context.Background(), merge, byID(present...), nil)
 }
 
+// recordedState is the unfinished merge nextSync passes, for recordedMerge.
+func recordedState(merge UnfinishedMerge, present ...*monarch.Transaction) recordedMergeState {
+	return recordedMergeState{merge: merge, present: byID(present...)}
+}
+
 var mergeItems = []providers.OrderItem{
 	&walmartTestItem{name: "Milk", price: 40, quantity: 1},
 	&walmartTestItem{name: "Charger", price: 52, quantity: 1},

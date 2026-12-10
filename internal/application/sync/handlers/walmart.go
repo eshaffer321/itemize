@@ -100,7 +100,7 @@ func (h *WalmartHandler) ProcessOrder(
 	// A recorded unfinished merge is finished whatever the ledger reports now:
 	// the merge is in Monarch, and a match by any other route would overwrite
 	// the record of the charges it left behind.
-	recorded, err := recordedMerge(ctx, h.logger, usedTxnIDs)
+	recorded, err := recordedMerge(recordedMergeFrom(ctx), h.logger, usedTxnIDs)
 	if err != nil {
 		return nil, err
 	}

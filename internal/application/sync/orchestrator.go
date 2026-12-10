@@ -190,28 +190,25 @@ func (o *Orchestrator) processOrderWithReport(
 			}
 			return false, true, &r, nil
 		}
-
-		// An earlier run may have split a transaction without recording the order.
-		if handled, processed, skipped, r, err := o.recoverStartedSplit(ctx, order, stored, usedTransactionIDs, monarchCategories, opts); handled {
-			return processed, skipped, r, err
-		}
 	}
 
-	// An earlier sync may have merged the order's charges and failed before
-	// splitting it. -force does not skip this: the merge is in Monarch either way.
 	if o.storage != nil {
 		var err error
 		if !storedLoaded {
 			stored, err = o.storage.GetRecord(order.GetID())
 		}
-		// -force skips split recovery, but not for the split of an unfinished
-		// merge that landed: the handler would skip the order as already split
-		// and its holds would stay. Only the split itemize logged is accepted.
-		if err == nil && opts.Force && !contested && storedUnfinishedMerge(stored) != nil {
+		// An earlier run may have split a transaction without recording the
+		// order. -force skips this, but not for a contested order, nor for the
+		// split of an unfinished merge that landed: the handler would skip the
+		// order as already split and its holds would stay. Only the split itemize
+		// logged is accepted.
+		if err == nil && (!opts.Force || contested || storedUnfinishedMerge(stored) != nil) {
 			if handled, processed, skipped, r, recErr := o.recoverStartedSplit(ctx, order, stored, usedTransactionIDs, monarchCategories, opts); handled {
 				return processed, skipped, r, recErr
 			}
 		}
+		// An earlier sync may have merged the order's charges and failed before
+		// splitting it. -force does not skip this: the merge is in Monarch either way.
 		if err == nil {
 			ctx, err = o.withUnfinishedMerge(ctx, order, stored, providerTransactions)
 		}
