@@ -125,9 +125,10 @@ type MultiDeliveryInfo struct {
 	// ConsolidatedTransactionID, giving it MergedTotal, without the order being
 	// split. The next sync deletes those of UndeletedTransactionIDs that Monarch
 	// still has, by ID, and splits the merged transaction.
-	UnfinishedMerge         bool     `json:"unfinished_merge,omitempty"`
-	UndeletedTransactionIDs []string `json:"undeleted_transaction_ids,omitempty"`
-	MergedTotal             float64  `json:"merged_total,omitempty"`
+	UnfinishedMerge         bool               `json:"unfinished_merge,omitempty"`
+	UndeletedTransactionIDs []string           `json:"undeleted_transaction_ids,omitempty"`
+	UndeletedAmounts        map[string]float64 `json:"undeleted_amounts,omitempty"` // each undeleted charge's signed amount when merged
+	MergedTotal             float64            `json:"merged_total,omitempty"`
 }
 
 // SetMultiDeliveryInfo serializes multi-delivery metadata to JSON for storage

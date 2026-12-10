@@ -768,3 +768,29 @@ func TestHoldUnfinishedMerges_HoldsAnotherProvidersMerge(t *testing.T) {
 	assert.True(t, claims.usedFor(e.order.GetID())["t50"])
 	assert.False(t, claims.usedFor("W-1")["t20"], "the Walmart order's own hold doesn't block it")
 }
+
+// Review (#217): the record keeps each leftover's amount, and a leftover that
+// Monarch has since corrected, into a credit or to another amount, isn't
+// deleted by the next sync.
+func TestUnfinishedMerge_CorrectedLeftoverIsNotDeleted(t *testing.T) {
+	for name, corrected := range map[string]float64{"credit": 20, "another amount": -15} {
+		t.Run(name, func(t *testing.T) {
+			e := newUnfinishedMergeEnv(t)
+			require.Error(t, e.sync(t, Options{}))
+			_, info := e.record(t)
+			require.NotNil(t, info)
+			assert.Equal(t, map[string]float64{"t20": -20}, info.UndeletedAmounts)
+
+			e.txSvc.undeletable = nil
+			e.txSvc.txns["t20"].Amount = corrected
+
+			require.Error(t, e.sync(t, Options{}))
+
+			assert.Equal(t, []string{"t30"}, e.txSvc.deleted, "t20 is left for the user")
+			assert.Empty(t, e.txSvc.splits)
+			_, info = e.record(t)
+			require.NotNil(t, info)
+			assert.True(t, info.UnfinishedMerge)
+		})
+	}
+}

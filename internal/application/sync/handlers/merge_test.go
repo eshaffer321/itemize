@@ -84,6 +84,62 @@ func TestRecordedMerge_ChangedAmountWithLeftoversStops(t *testing.T) {
 	}
 }
 
+// Review (#217): a recorded leftover is deleted by ID only while it is still
+// the charge that went into the merged transaction: the amount recorded with
+// the merge, or, for a merge recorded without amounts, at least a charge. A
+// leftover corrected since is left for the user to reconcile.
+func TestRecordedMerge_ChangedLeftoverStops(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
+	recorded := map[string]float64{"t30": -30, "t20": -20}
+	with := func(amount float64) *monarch.Transaction {
+		changed := *txns[2]
+		changed.Amount = amount
+		return &changed
+	}
+
+	for name, tc := range map[string]struct {
+		amounts map[string]float64
+		t20     *monarch.Transaction
+	}{
+		"now a credit":                    {recorded, with(20)},
+		"now a credit, no amounts stored": {nil, with(20)},
+		"now zero, no amounts stored":     {nil, with(0)},
+		"another amount":                  {recorded, with(-15)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100, Amounts: tc.amounts}
+			set, err := recordedMerge(nextSync(merge, merged, txns[1], tc.t20), nil, map[string]bool{})
+			require.Error(t, err)
+			assert.Nil(t, set)
+			assert.Contains(t, err.Error(), "t20")
+			assert.NotContains(t, err.Error(), "t30")
+		})
+	}
+
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100, Amounts: recorded}
+	set, err := recordedMerge(nextSync(merge, merged, txns[1], with(-20.004)), nil, map[string]bool{})
+	require.NoError(t, err)
+	assert.Len(t, set, 3, "unchanged to the cent: resumed")
+}
+
+// Review (#217): a merge that fails records the amount of each charge it may
+// have left, for the next sync to check before deleting it.
+func TestMergeCharges_RecordsLeftoverAmounts(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+
+	_, err := mergeCharges(context.Background(), &mockConsolidator{err: errors.New("update failed")}, txns, order, false)
+	var unfinished *UnfinishedMergeError
+	require.ErrorAs(t, err, &unfinished)
+	assert.Equal(t, map[string]float64{"t30": -30, "t20": -20}, unfinished.Amounts)
+
+	_, err = mergeCharges(context.Background(), &mergeFake{undeletable: map[string]bool{"t20": true}}, txns, order, false)
+	require.ErrorAs(t, err, &unfinished)
+	assert.Equal(t, map[string]float64{"t20": -20}, unfinished.Amounts)
+}
+
 // Review (#217): a recorded merged transaction that Monarch now shows as a
 // credit isn't the purchase itemize merged. The merge isn't resumed, with or
 // without leftovers, and the order stops with the transaction named.

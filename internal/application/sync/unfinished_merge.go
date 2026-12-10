@@ -34,6 +34,7 @@ func (o *Orchestrator) keepUnfinishedMerge(record *storage.ProcessingRecord, mer
 			UnfinishedMerge:           true,
 			ConsolidatedTransactionID: merge.Merged,
 			UndeletedTransactionIDs:   merge.Undeleted,
+			UndeletedAmounts:          merge.Amounts,
 			MergedTotal:               merge.Total,
 		}
 	} else {
@@ -86,6 +87,7 @@ func (o *Orchestrator) withUnfinishedMerge(
 		Merged:    info.ConsolidatedTransactionID,
 		Undeleted: info.UndeletedTransactionIDs,
 		Total:     info.MergedTotal,
+		Amounts:   info.UndeletedAmounts,
 	}
 	return handlers.WithUnfinishedMerge(ctx, merge, present), nil
 }

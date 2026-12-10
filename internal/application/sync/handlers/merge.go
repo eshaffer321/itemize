@@ -66,6 +66,10 @@ type UnfinishedMerge struct {
 	Merged    string
 	Undeleted []string
 	Total     float64
+	// Amounts maps each of Undeleted to its signed amount when merged, so the
+	// next sync deletes it only if it is still that charge. Nil for a merge
+	// recorded without them.
+	Amounts map[string]float64
 }
 
 // UnfinishedMergeError is an order's failure after its charges may have been
@@ -129,14 +133,33 @@ func mergeCharges(ctx context.Context, c TransactionConsolidator, txns []*monarc
 		for _, txn := range txns[1:] {
 			undeleted = append(undeleted, txn.ID)
 		}
-		return nil, &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: txns[0].ID, Undeleted: undeleted, Total: total}, Err: err}
+		return nil, &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{
+			Merged: txns[0].ID, Undeleted: undeleted, Total: total, Amounts: chargeAmounts(txns, undeleted),
+		}, Err: err}
 	}
 	if len(result.FailedDeletions) > 0 {
 		return nil, &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{
 			Merged: result.ConsolidatedTransaction.ID, Undeleted: result.FailedDeletions, Total: total,
+			Amounts: chargeAmounts(txns, result.FailedDeletions),
 		}}
 	}
 	return result.ConsolidatedTransaction, nil
+}
+
+// chargeAmounts maps each of ids to the signed amount of the transaction in
+// txns with that ID.
+func chargeAmounts(txns []*monarch.Transaction, ids []string) map[string]float64 {
+	byID := make(map[string]float64, len(txns))
+	for _, txn := range txns {
+		byID[txn.ID] = txn.Amount
+	}
+	amounts := make(map[string]float64, len(ids))
+	for _, id := range ids {
+		if amount, ok := byID[id]; ok {
+			amounts[id] = amount
+		}
+	}
+	return amounts
 }
 
 // failedAfterMerge records merged with a failure that came after its merge
@@ -169,6 +192,7 @@ func recordedMerge(ctx context.Context, logger *slog.Logger, used map[string]boo
 	}
 	set := []*monarch.Transaction{merged}
 	inSet := map[string]bool{merged.ID: true}
+	var recordedIDs []string // of set[1:], which may have posted under new IDs
 	for _, id := range state.merge.Undeleted {
 		txn := state.present[id]
 		if txn == nil || inSet[txn.ID] {
@@ -176,6 +200,7 @@ func recordedMerge(ctx context.Context, logger *slog.Logger, used map[string]boo
 		}
 		inSet[txn.ID] = true
 		set = append(set, txn)
+		recordedIDs = append(recordedIDs, id)
 	}
 	if merged.Amount >= 0 {
 		// Merged charges are a purchase: a credit isn't the merge itemize made.
@@ -193,9 +218,13 @@ func recordedMerge(ctx context.Context, logger *slog.Logger, used map[string]boo
 	if !SameAmount(merged.Amount, state.merge.Total) {
 		return nil, changedMerge(logger, merged, set[1:], state.merge.Total)
 	}
-	for _, txn := range set[1:] {
+	for i, txn := range set[1:] {
 		if used[txn.ID] {
 			return nil, fmt.Errorf("charge %s, merged into transaction %s by an earlier sync, is now matched to another order; check both in Monarch", txn.ID, merged.ID)
+		}
+		if change := changedCharge(txn, state.merge.Amounts, recordedIDs[i]); change != "" {
+			return nil, fmt.Errorf("charge %s, merged into transaction %s by an earlier sync, is now %s, so itemize won't delete it: reconcile it in Monarch (delete it if it is still counted twice) and sync again",
+				txn.ID, merged.ID, change)
 		}
 	}
 	if len(set) > 1 && !IsMergeNote(merged.Notes) && !hasSplits(set) {
@@ -241,6 +270,20 @@ func changedMerge(logger *slog.Logger, merged *monarch.Transaction, leftovers []
 	}
 	return fmt.Errorf("transaction %s carries the merge note an earlier sync wrote but $%.2f, not the merged total $%.2f, and %s from that merge are still in Monarch: delete those counted twice and sync again, or take the merge note off %s to match the order afresh",
 		merged.ID, math.Abs(merged.Amount), total, strings.Join(ids, ", "), merged.ID)
+}
+
+// changedCharge describes how leftover, recorded as recordedID, is no longer
+// the charge that went into the merged transaction, or returns "" if it still
+// is: a charge of the amount recorded with the merge, to the cent, or any
+// charge when no amount was recorded.
+func changedCharge(leftover *monarch.Transaction, amounts map[string]float64, recordedID string) string {
+	if leftover.Amount >= 0 {
+		return fmt.Sprintf("a credit of $%.2f", leftover.Amount)
+	}
+	if was, ok := amounts[recordedID]; ok && math.Abs(leftover.Amount-was) > 0.01+1e-9 {
+		return fmt.Sprintf("$%.2f, not the $%.2f it was when merged", math.Abs(leftover.Amount), math.Abs(was))
+	}
+	return ""
 }
 
 func hasSplits(txns []*monarch.Transaction) bool {
