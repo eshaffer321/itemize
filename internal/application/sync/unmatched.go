@@ -66,7 +66,7 @@ func FormatRetryCommand(provider, account string, days int) string {
 func IsPermanentSkipReason(reason string) bool {
 	switch strings.TrimSpace(reason) {
 	case handlers.SkipReasonAlreadySplit,
-		"paid entirely with gift cards/points":
+		handlers.SkipReasonAmazonGiftCardOnly:
 		return true
 	default:
 		return false

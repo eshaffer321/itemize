@@ -773,8 +773,9 @@ func (s *Storage) GetStats() (*Stats, error) {
 	return stats, nil
 }
 
-// FailedOrderTotals returns the latest failed orders that have no open or
-// dismissed unmatched row. The existing claims path handles open rows.
+// FailedOrderTotals reads the latest live failures even after a dry run
+// overwrites the summary. The claims path already handles open unmatched
+// rows, and dismissed rows must not compete.
 func (s *Storage) FailedOrderTotals(provider, failureMarker string) ([]FailedOrderTotal, error) {
 	rows, err := s.db.Query(`
 		SELECT r.order_id, r.order_date, r.order_total FROM processing_records r
@@ -783,8 +784,18 @@ func (s *Storage) FailedOrderTotals(provider, failureMarker string) ([]FailedOrd
 		  AND NOT EXISTS (
 			SELECT 1 FROM unmatched_orders u WHERE u.order_id = r.order_id AND u.state IN ('open', 'dismissed')
 		  )
-		ORDER BY r.order_id
-	`, provider, failureMarker)
+		UNION ALL
+		SELECT a.order_id, a.order_date, a.order_total FROM processing_records r
+		JOIN processing_attempts a ON a.id = (
+			SELECT id FROM processing_attempts WHERE order_id = r.order_id AND dry_run = 0 ORDER BY id DESC LIMIT 1
+		)
+		WHERE LOWER(r.provider) = LOWER(?) AND r.dry_run = 1
+		  AND a.status = 'failed' AND instr(a.error_message, ?) = 1
+		  AND NOT EXISTS (
+			SELECT 1 FROM unmatched_orders u WHERE u.order_id = r.order_id AND u.state IN ('open', 'dismissed')
+		  )
+		ORDER BY order_id
+	`, provider, failureMarker, provider, failureMarker)
 	if err != nil {
 		return nil, err
 	}

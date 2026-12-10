@@ -22,6 +22,9 @@ var ErrGiftCardOrder = errors.New("no bank charges found (order paid entirely wi
 // TransactionsUnavailable marks stored transaction-fetch failures as distinct from unbilled orders.
 const TransactionsUnavailable = "Amazon transactions unavailable"
 
+// IsTransactionFetchFailure reports a per-order bulk transaction read failure.
+func (o *Order) IsTransactionFetchFailure() bool { return o.transactionsErr != nil }
+
 // Order wraps a ParsedOrder to implement the providers.Order interface
 type Order struct {
 	parsedOrder     *ParsedOrder

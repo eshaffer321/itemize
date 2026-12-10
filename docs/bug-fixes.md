@@ -18,7 +18,7 @@ Each bug fix entry should include:
 
 **Test Case:** `TestProvider_FetchOrdersDistinguishesFailedAndEmptyTransactions` and `TestRun_AmazonTransactionFetchFailureIsNotPending` exercise a failed fetch and a successful empty fetch in the same batch. The integration test checks the sync error count and the SQLite unmatched-orders table.
 
-**Root Cause and Fix:** The Amazon order adapter now keeps the fetch error alongside the order and returns it when sync asks for final charges. Sync uses its existing order-error path and continues with the other orders. A successful empty result still means "not yet charged." Reconciliation also uses the stored failed order total as competing evidence in later runs that do not fetch that order, without creating a pending entry. `TestClaims_VanishedChargeContestedByPriorAmazonFetchFailure` shows that this prevents adoption of a competing posted transaction and that a fresh successful fetch takes precedence.
+**Root Cause and Fix:** The Amazon order adapter now keeps the fetch error alongside the order and returns it when sync asks for final charges. Sync uses its existing order-error path and continues with the other orders. A successful empty result still means "not yet charged." Reconciliation also uses the stored failed order total as competing evidence in later runs that do not fetch that order, without creating a pending entry. `TestClaims_VanishedChargeContestedByPriorAmazonFetchFailure` shows that this prevents adoption of a competing posted transaction even after a successful dry run. Only a live outcome, such as a confirmed gift-card-only payment, retires the historical evidence.
 
 **Reference:** [#246](https://github.com/eshaffer321/itemize/issues/246), step 1.
 

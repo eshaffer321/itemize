@@ -16,6 +16,9 @@ const (
 	partialChargesSuffix = " charges in Monarch; waiting for the rest"
 )
 
+// SkipReasonAmazonGiftCardOnly means there is no bank charge to match.
+const SkipReasonAmazonGiftCardOnly = "paid entirely with gift cards/points"
+
 // SkipReasonAlreadySplit marks an order whose matched Monarch transaction
 // already carries splits. Unlike the waiting reasons above it is permanent:
 // itemize never overwrites existing splits, not even with -force.

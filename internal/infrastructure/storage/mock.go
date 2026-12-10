@@ -129,7 +129,19 @@ func (m *MockRepository) ClearUnfinishedMerge(orderID, mergedID string) error {
 func (m *MockRepository) FailedOrderTotals(provider, failureMarker string) ([]FailedOrderTotal, error) {
 	var totals []FailedOrderTotal
 	for _, r := range m.records {
-		if r.DryRun || r.Status != "failed" || !strings.EqualFold(r.Provider, provider) || !strings.HasPrefix(r.ErrorMessage, failureMarker) {
+		if !strings.EqualFold(r.Provider, provider) {
+			continue
+		}
+		if r.DryRun {
+			attempts := m.attempts[r.OrderID]
+			for i := len(attempts) - 1; i >= 0; i-- {
+				if !attempts[i].DryRun {
+					r = &attempts[i].ProcessingRecord
+					break
+				}
+			}
+		}
+		if r.DryRun || r.Status != "failed" || !strings.HasPrefix(r.ErrorMessage, failureMarker) {
 			continue
 		}
 		state := m.unmatchedOrders[r.OrderID].State

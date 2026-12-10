@@ -716,6 +716,19 @@ func TestClaims_VanishedChargeContestedByPriorAmazonFetchFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, unmatched, "a failed read isn't a pending payment")
 
+	// A preview of NEW can see a matching charge but must not settle it.
+	f.addTx("PREVIEW", 3, false)
+	f.txSvc.txns["PREVIEW"].Merchant.Name = "Amazon"
+	previewed := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+		ID: "NEW", Date: f.date.AddDate(0, 0, 3), Total: 110, Subtotal: 110,
+		Items:        []*amazonprovider.ParsedOrderItem{{Name: "Drill", Price: 110, Quantity: 1}},
+		Transactions: []*amazonprovider.ParsedTransaction{{Type: "charge", Amount: 110, Last4: "0123"}},
+	}, nil)
+	preview := f.sync(Options{DryRun: true}, previewed)
+	require.Equal(t, 1, preview.ProcessedCount)
+	assert.Empty(t, f.txSvc.calls, "preview does not change Monarch")
+	delete(f.txSvc.txns, "PREVIEW")
+
 	f.post("PENDING", "POSTED", 3, false)
 	f.txSvc.txns["POSTED"].Merchant.Name = "Amazon"
 	res = f.sync(Options{}, old)
@@ -724,13 +737,26 @@ func TestClaims_VanishedChargeContestedByPriorAmazonFetchFailure(t *testing.T) {
 	assert.Empty(t, f.txSvc.calls, "do not categorize the competing charge")
 	assert.Contains(t, reportFor(t, res, "OLD").Reason, "whose charge lookup failed")
 
-	// When the provider can read the rival again, its current amounts take
-	// precedence over the historic fallback. Its order total is not a charge.
-	recovered := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+	// If NEW is fetched and still fails, the report must retain that reason
+	// rather than telling the user to dismiss a nonexistent unmatched row.
+	f.prov.orders = append(orders, old)
+	res, err = f.orch.Run(ctx, Options{LookbackDays: 14})
+	require.NoError(t, err)
+	require.Equal(t, 1, res.ErrorCount)
+	assert.Contains(t, reportFor(t, res, "OLD").Reason, "whose charge lookup failed")
+	assert.NotContains(t, reportFor(t, res, "OLD").Reason, "unmatched dismiss")
+	assert.Empty(t, f.txSvc.calls)
+
+	// A fully non-bank payment must also clear the old evidence for subsequent runs.
+	giftCardOnly := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
 		ID: "NEW", Date: f.date.AddDate(0, 0, 3), Total: 110,
-		Transactions: []*amazonprovider.ParsedTransaction{{Type: "charge", Amount: 45, Last4: "0123"}, {Type: "charge", Amount: 65}},
+		Transactions: []*amazonprovider.ParsedTransaction{{Type: "charge", Amount: 110}},
 	}, nil)
-	f.sync(Options{}, old, recovered)
+	f.sync(Options{DryRun: true}, giftCardOnly)
+	f.sync(Options{}, old)
+	require.Equal(t, "PENDING", f.owner("OLD"), "gift-card preview is not durable")
+	f.sync(Options{}, giftCardOnly)
+	f.sync(Options{}, old)
 	assert.Equal(t, "POSTED", f.owner("OLD"))
 }
 

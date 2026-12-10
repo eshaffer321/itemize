@@ -66,6 +66,9 @@ func (o *Orchestrator) handleResult(
 			return false, true, &report, nil
 		}
 		if IsPermanentSkipReason(result.SkipReason) {
+			if !opts.DryRun && result.SkipReason == handlers.SkipReasonAmazonGiftCardOnly && o.recordSkipped(order, result.SkipReason) {
+				o.resolveUnmatched(order.GetID(), "", now)
+			}
 			o.logger.Info("Order skipped (no bank transaction expected)", "order_id", order.GetID(), "reason", result.SkipReason)
 			return false, true, &report, nil
 		}

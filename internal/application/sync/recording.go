@@ -196,6 +196,25 @@ func (o *Orchestrator) recordPending(order providers.Order, reason string) {
 	}
 }
 
+// recordSkipped retires an earlier failure after a confirmed non-bank payment.
+func (o *Orchestrator) recordSkipped(order providers.Order, reason string) bool {
+	if o.storage == nil {
+		return false
+	}
+	record := &storage.ProcessingRecord{
+		RunID: o.runID, OrderID: order.GetID(), Provider: order.GetProviderName(),
+		OrderDate: order.GetDate(), OrderTotal: order.GetTotal(), ProcessedAt: time.Now(),
+		Status: "skipped", ErrorMessage: reason,
+		ItemCount: len(order.GetItems()), Items: convertOrderItems(order.GetItems()),
+	}
+	o.populateRecordAudit(order, record)
+	if err := o.storage.SaveRecord(record); err != nil {
+		o.logger.Error("Failed to save skipped order", "order_id", order.GetID(), "error", err)
+		return false
+	}
+	return true
+}
+
 // recordSuccessWithResult records a successful processing with optional handler result and multi-delivery info.
 // It reports whether the record was saved.
 func (o *Orchestrator) recordSuccessWithResult(

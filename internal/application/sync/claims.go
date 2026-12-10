@@ -298,14 +298,13 @@ func (o *Orchestrator) prepareClaims(
 			})
 		}
 	}
-	claims.failedChargeOrders = nil
+	claims.failedChargeOrders = make(map[string]bool)
 	if o.isOwnProvider("amazon") {
 		// The Amazon handler wraps this failure once before recording it.
 		failures, err := o.storage.FailedOrderTotals("amazon", "failed to get bank charges: "+amazonprovider.TransactionsUnavailable+": ")
 		if err != nil {
 			return nil, fmt.Errorf("load failed Amazon transaction fetches: %w", err)
 		}
-		claims.failedChargeOrders = make(map[string]bool, len(failures))
 		for _, failure := range failures {
 			charge := expectedCharge{orderID: failure.OrderID, amounts: []float64{failure.OrderTotal}, dates: []time.Time{failure.OrderDate}}
 			if slices.ContainsFunc(transactions, func(tx *monarch.Transaction) bool { return tx != nil && charge.fits(tx) }) {
@@ -319,6 +318,9 @@ func (o *Orchestrator) prepareClaims(
 		id := order.GetID()
 		fetched[id] = true
 		delete(claims.failedChargeOrders, id) // use this run's order, not its old failure
+		if amazonOrder, ok := order.(*amazonprovider.Order); ok && amazonOrder.IsTransactionFetchFailure() {
+			claims.failedChargeOrders[id] = true
+		}
 		if synced[id] {
 			continue
 		}

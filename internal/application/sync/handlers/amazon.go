@@ -237,7 +237,7 @@ func (h *AmazonHandler) ProcessOrder(
 				"order_id", order.GetID(),
 				"order_total", order.GetTotal())
 			result.Skipped = true
-			result.SkipReason = "paid entirely with gift cards/points"
+			result.SkipReason = SkipReasonAmazonGiftCardOnly
 			return result, nil
 		default:
 			return nil, fmt.Errorf("failed to get bank charges: %w", err)
