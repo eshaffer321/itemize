@@ -21,13 +21,15 @@ import (
 
 type failingRefundSplitter struct{}
 
-func (failingRefundSplitter) CreateSplits(context.Context, providers.Order, *monarch.Transaction, []categorizer.Category, []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
+func (failingRefundSplitter) SplitOrder(context.Context, providers.Order, *monarch.Transaction, []categorizer.Category, []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
 	return nil, errors.New("categorizer unavailable")
 }
 
-func (failingRefundSplitter) GetSingleCategoryInfo(context.Context, providers.Order, []categorizer.Category) (string, string, error) {
-	return "", "", errors.New("categorizer unavailable")
+func (failingRefundSplitter) BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error) {
+	return splitter.BuildSplitResult(order, transaction, items, categorizations)
 }
+
+func (failingRefundSplitter) IncludeOrderLinks() bool { return true }
 
 func TestFetchAmazonReturnsUsesProviderCapability(t *testing.T) {
 	records := []amazonprovider.ReturnRecord{{RMAID: "DfetchRRMA", RefundAmount: 12.34}}
@@ -63,7 +65,7 @@ func TestProcessAmazonReturnsIncludesCalendarDayAtLookbackBoundary(t *testing.T)
 	transactionMatcher := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
 	spl := splitter.NewSplitter(&mockCategorizer{categoryID: "kid-needs", categoryName: "Kid Needs"})
 	orchestrator := &Orchestrator{
-		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, &mockSplitterAdapter{splitter: spl}, &processOrderTestMonarch{}, slog.Default()),
+		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, spl, &processOrderTestMonarch{}, slog.Default()),
 		logger:        slog.Default(),
 	}
 	result := &Result{}
@@ -97,7 +99,7 @@ func TestProcessAmazonReturnsMatchesCardPortionOfSplitTenderRefund(t *testing.T)
 	transactionMatcher := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
 	spl := splitter.NewSplitter(&mockCategorizer{categoryID: "home", categoryName: "Home Spending"})
 	orchestrator := &Orchestrator{
-		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, &mockSplitterAdapter{splitter: spl}, &processOrderTestMonarch{}, slog.Default()),
+		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, spl, &processOrderTestMonarch{}, slog.Default()),
 		logger:        slog.Default(),
 		storage:       storage.NewMockRepository(),
 	}
@@ -133,7 +135,7 @@ func TestProcessAmazonReturnsGroupsIndistinguishableCredits(t *testing.T) {
 	transactionMatcher := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
 	spl := splitter.NewSplitter(&mockCategorizer{categoryID: "kid-needs", categoryName: "Kid Needs"})
 	orchestrator := &Orchestrator{
-		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, &mockSplitterAdapter{splitter: spl}, &processOrderTestMonarch{}, slog.Default()),
+		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, spl, &processOrderTestMonarch{}, slog.Default()),
 		logger:        slog.Default(),
 		storage:       storage.NewMockRepository(),
 	}
@@ -238,7 +240,7 @@ func TestProcessAmazonReturnsGroupPreservesCacheSourceNeedsReviewAndThreshold(t 
 	transactionMatcher := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
 
 	orchestrator := &Orchestrator{
-		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, &splitterAdapter{spl}, &processOrderTestMonarch{}, slog.Default()),
+		amazonHandler: handlers.NewAmazonHandler(transactionMatcher, nil, spl, &processOrderTestMonarch{}, slog.Default()),
 		syncMeta:      handlers.SyncMetadataConfig{ReviewThreshold: 0.46},
 		logger:        slog.Default(),
 		storage:       storage.NewMockRepository(),
@@ -280,7 +282,7 @@ func TestProcessAmazonReturnsReleasesEarlierCreditOnlyWhenSaved(t *testing.T) {
 		}
 		spl := splitter.NewSplitter(&mockCategorizer{categoryID: "kid-needs", categoryName: "Kid Needs"})
 		orchestrator := &Orchestrator{
-			amazonHandler: handlers.NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), nil, &mockSplitterAdapter{splitter: spl}, &processOrderTestMonarch{}, slog.Default()),
+			amazonHandler: handlers.NewAmazonHandler(matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5}), nil, spl, &processOrderTestMonarch{}, slog.Default()),
 			logger:        slog.Default(), storage: repo, claims: claims,
 		}
 		result := &Result{}

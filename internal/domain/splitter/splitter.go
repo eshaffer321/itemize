@@ -22,11 +22,10 @@ type BuildOptions struct {
 	IncludeOrderLinks bool
 }
 
-// Splitter creates transaction splits from categorized orders
+// Splitter creates transaction splits from categorized orders. It holds no
+// per-order state, so one Splitter is safely shared across handlers.
 type Splitter struct {
 	categorizer       Categorizer
-	lastResult        *categorizer.CategorizationResult // Cache last categorization
-	lastOrderID       string                            // Track which order was cached
 	includeOrderLinks bool
 }
 
@@ -150,7 +149,7 @@ func BuildSplitResultWithOptions(
 	}
 
 	if groupCount == 0 {
-		// Nothing categorized (e.g. no items): preserve legacy behavior.
+		// Nothing categorized (e.g. no items): no splits and no category.
 		return out, nil
 	}
 	orderRef := resolveOrderFooter(order, opts)
@@ -271,57 +270,6 @@ func formatGroupedNotes(orderItems []providers.OrderItem, categorizations []cate
 		sections = append(sections, formatCategoryGroupNotes(g.header, g.itemDetails))
 	}
 	return strings.Join(sections, "\n\n")
-}
-
-// CreateSplits creates transaction splits for a multi-category order
-//
-// Returns:
-//   - nil, nil: Single category detected - caller should update transaction category instead
-//   - splits, nil: Multiple categories - splits ready to apply
-//   - nil, error: Error occurred during categorization or split creation
-//
-// For single-category orders, the caller should use Monarch's Update API to set
-// the category and notes rather than creating splits.
-func (s *Splitter) CreateSplits(
-	ctx context.Context,
-	order providers.Order,
-	transaction *monarch.Transaction,
-	categories []categorizer.Category,
-	monarchCategories []*monarch.TransactionCategory,
-) ([]*monarch.TransactionSplit, error) {
-	// Convert items for categorization
-	items := toCategorizerItems(order)
-
-	// Get categories from AI (or use cache if same order)
-	var result *categorizer.CategorizationResult
-	if s.lastOrderID == order.GetID() && s.lastResult != nil {
-		// Use cached result
-		result = s.lastResult
-	} else {
-		// Fetch new categorization
-		var err error
-		result, err = s.categorizer.CategorizeItems(ctx, items, categories)
-		if err != nil {
-			return nil, err
-		}
-		// Cache the result
-		s.lastResult = result
-		s.lastOrderID = order.GetID()
-	}
-
-	// Group items by category to detect single vs multi-category.
-	// Cap at len(items): if the LLM returned extra entries (hallucination), only
-	// the first N entries map to real items, and those are all that matter.
-	groupCount, hasUnassigned := classifyCategoryGroups(len(items), result.Categorizations)
-
-	// If only one category (or any unassigned items), return nil so caller updates
-	// transaction notes/review state instead of creating invalid Monarch splits.
-	if groupCount <= 1 || hasUnassigned {
-		return nil, nil
-	}
-
-	// Multiple categories - create splits
-	return buildMultiCategorySplits(order, transaction, result.Categorizations, s.buildOptions())
 }
 
 // buildMultiCategorySplits creates splits for orders with multiple categories.
@@ -455,49 +403,4 @@ func buildMultiCategorySplits(
 // roundTo2 rounds a float64 to 2 decimal places
 func roundTo2(x float64) float64 {
 	return math.Round(x*100) / 100
-}
-
-// GetSingleCategoryInfo extracts category and notes for single-category orders
-// This should only be called after CreateSplits returns nil (indicating single category)
-// It uses the cached categorization result from CreateSplits to avoid duplicate AI calls
-func (s *Splitter) GetSingleCategoryInfo(
-	ctx context.Context,
-	order providers.Order,
-	categories []categorizer.Category,
-) (categoryID string, notes string, err error) {
-	// Use cached result if available (should be from CreateSplits call)
-	var result *categorizer.CategorizationResult
-	if s.lastOrderID == order.GetID() && s.lastResult != nil {
-		result = s.lastResult
-	} else {
-		// Fallback: categorize if not cached (shouldn't happen in normal flow)
-		items := toCategorizerItems(order)
-		result, err = s.categorizer.CategorizeItems(ctx, items, categories)
-		if err != nil {
-			return "", "", err
-		}
-	}
-
-	if len(result.Categorizations) == 0 {
-		return "", "", fmt.Errorf("no categorizations returned")
-	}
-
-	orderItems := order.GetItems()
-	orderRef := resolveOrderFooter(order, s.buildOptions())
-	groupCount, hasUnassigned := classifyCategoryGroups(len(orderItems), result.Categorizations)
-	if groupCount > 1 {
-		return "", appendOrderFooter(formatGroupedNotes(orderItems, result.Categorizations), orderRef), nil
-	}
-	if hasUnassigned {
-		return "", appendOrderFooter(formatSingleCategoryNotes(orderItems, "Unassigned"), orderRef), nil
-	}
-
-	// Get the single category ID (all items should have same category)
-	categoryID = result.Categorizations[0].CategoryID
-	categoryName := result.Categorizations[0].CategoryName
-
-	// Build item details for notes with prices
-	notes = appendOrderFooter(formatSingleCategoryNotes(orderItems, categoryName), orderRef)
-
-	return categoryID, notes, nil
 }

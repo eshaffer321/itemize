@@ -124,19 +124,6 @@ func (m *processOrderTestMonarch) SetTransactionTags(ctx context.Context, id str
 	return nil
 }
 
-// mockSplitterAdapter implements handlers.CategorySplitter for testing
-type mockSplitterAdapter struct {
-	splitter *splitter.Splitter
-}
-
-func (a *mockSplitterAdapter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
-	return a.splitter.CreateSplits(ctx, order, transaction, catCategories, monarchCategories)
-}
-
-func (a *mockSplitterAdapter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
-	return a.splitter.GetSingleCategoryInfo(ctx, order, categories)
-}
-
 // createTestOrchestrator creates an orchestrator with mocked dependencies
 func createTestOrchestrator(t *testing.T) *Orchestrator {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
@@ -154,7 +141,7 @@ func createTestOrchestrator(t *testing.T) *Orchestrator {
 	// Create SimpleHandler for the orchestrator
 	simpleHandler := handlers.NewSimpleHandler(
 		transactionMatcher,
-		&mockSplitterAdapter{spl},
+		spl,
 		&processOrderTestMonarch{},
 		logger,
 	)

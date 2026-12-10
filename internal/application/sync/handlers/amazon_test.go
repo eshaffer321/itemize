@@ -103,8 +103,19 @@ func (m *mockConsolidator) ConsolidateTransactions(ctx context.Context, transact
 	return nil, nil
 }
 
+// splitResultDefaults gives a test splitter the real splitter's re-split
+// behavior with order links enabled.
+type splitResultDefaults struct{}
+
+func (splitResultDefaults) BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error) {
+	return splitter.BuildSplitResult(order, transaction, items, categorizations)
+}
+
+func (splitResultDefaults) IncludeOrderLinks() bool { return true }
+
 // mockSplitter implements CategorySplitter
 type mockSplitter struct {
+	splitResultDefaults
 	splits            []*monarch.TransactionSplit
 	categoryID        string
 	notes             string
@@ -114,16 +125,19 @@ type mockSplitter struct {
 	notesByOrder      map[string]string
 }
 
-func (m *mockSplitter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
+func (m *mockSplitter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {
 	m.lastOrder = order
-	return m.splits, m.err
-}
-
-func (m *mockSplitter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
-	if categoryID, ok := m.categoryIDByOrder[order.GetID()]; ok {
-		return categoryID, m.notesByOrder[order.GetID()], m.err
+	if m.err != nil {
+		return nil, m.err
 	}
-	return m.categoryID, m.notes, m.err
+	if m.splits != nil {
+		return &splitter.SplitResult{Splits: m.splits}, nil
+	}
+	categoryID, notes := m.categoryID, m.notes
+	if id, ok := m.categoryIDByOrder[order.GetID()]; ok {
+		categoryID, notes = id, m.notesByOrder[order.GetID()]
+	}
+	return &splitter.SplitResult{CategoryID: categoryID, Notes: notes}, nil
 }
 
 // mockMonarch implements MonarchClient
@@ -888,11 +902,12 @@ func TestAmazonHandler_ProcessRefundHandlesNoMatchAndCategorizationFailures(t *t
 	temporary := &monarch.TransactionCategory{ID: "temp-amazon", Name: "[TEMP] Amazon"}
 	transactions := []*monarch.Transaction{{ID: "credit", Amount: 9.99, Date: toMonarchDate(issuedAt), Category: temporary}}
 	t.Run("splitter error", func(t *testing.T) {
-		handler := NewAmazonHandler(transactionMatcher, nil, &mockSplitter{err: errors.New("categorizer unavailable")}, &mockMonarch{}, nil)
+		unavailable := errors.New("categorizer unavailable")
+		handler := NewAmazonHandler(transactionMatcher, nil, &mockSplitter{err: unavailable}, &mockMonarch{}, nil)
 		result, err := handler.ProcessRefund(context.Background(), refund, transactions, map[string]bool{}, nil, nil, false)
 		assert.Nil(t, result)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "split creation")
+		require.ErrorIs(t, err, unavailable)
+		assert.EqualError(t, err, "amazon refund categorizer unavailable")
 	})
 
 	t.Run("invalid category", func(t *testing.T) {
@@ -1103,7 +1118,7 @@ func TestAllocatedAmazonOrderSplitsDoNotAddTaxTwice(t *testing.T) {
 	}}}
 	realSplitter := splitter.NewSplitter(categorizer)
 
-	splits, err := realSplitter.CreateSplits(
+	res, err := realSplitter.SplitOrder(
 		context.Background(),
 		allocatedOrder,
 		&monarch.Transaction{ID: "txn", Amount: -148.84},
@@ -1111,6 +1126,7 @@ func TestAllocatedAmazonOrderSplitsDoNotAddTaxTwice(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
+	splits := res.Splits
 	require.Len(t, splits, 2)
 
 	amountsByCategory := make(map[string]float64, len(splits))
@@ -1824,16 +1840,6 @@ func (m *amazonOrderWithRef) GetOrderReference() string {
 type configurableLinkSplitter struct {
 	real              *splitter.Splitter
 	includeOrderLinks bool
-}
-
-func (c *configurableLinkSplitter) CreateSplits(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) ([]*monarch.TransactionSplit, error) {
-	c.real.SetIncludeOrderLinks(c.includeOrderLinks)
-	return c.real.CreateSplits(ctx, order, transaction, catCategories, monarchCategories)
-}
-
-func (c *configurableLinkSplitter) GetSingleCategoryInfo(ctx context.Context, order providers.Order, categories []categorizer.Category) (string, string, error) {
-	c.real.SetIncludeOrderLinks(c.includeOrderLinks)
-	return c.real.GetSingleCategoryInfo(ctx, order, categories)
 }
 
 func (c *configurableLinkSplitter) SplitOrder(ctx context.Context, order providers.Order, transaction *monarch.Transaction, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory) (*splitter.SplitResult, error) {

@@ -2,6 +2,7 @@ package splitter
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
 	"time"
@@ -65,59 +66,6 @@ func (m *mockCategorizer) CategorizeItems(ctx context.Context, items []categoriz
 	return m.result, m.err
 }
 
-// TestSplitter_SingleCategory_ShouldNotSplit tests that single-category orders return nil (no split needed)
-func TestSplitter_SingleCategory_ShouldNotSplit(t *testing.T) {
-	// Arrange: Create order with all items in same category (Groceries)
-	order := &mockOrder{
-		id:       "ORDER123",
-		date:     time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC),
-		total:    110.00,
-		subtotal: 100.00,
-		tax:      10.00,
-		items: []providers.OrderItem{
-			&mockOrderItem{name: "Milk", price: 3.99, quantity: 1},
-			&mockOrderItem{name: "Bread", price: 2.50, quantity: 2},
-			&mockOrderItem{name: "Eggs", price: 4.00, quantity: 1},
-		},
-	}
-
-	transaction := &monarch.Transaction{
-		ID:     "TXN123",
-		Amount: -110.00, // Negative for purchase
-	}
-
-	categories := []categorizer.Category{
-		{ID: "cat_groceries", Name: "Groceries"},
-		{ID: "cat_electronics", Name: "Electronics"},
-	}
-
-	monarchCategories := []*monarch.TransactionCategory{
-		{ID: "cat_groceries", Name: "Groceries"},
-		{ID: "cat_electronics", Name: "Electronics"},
-	}
-
-	// Mock categorizer that returns all items as Groceries
-	mockCat := &mockCategorizer{
-		result: &categorizer.CategorizationResult{
-			Categorizations: []categorizer.ItemCategorization{
-				{ItemName: "Milk", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
-				{ItemName: "Bread", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
-				{ItemName: "Eggs", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
-			},
-		},
-	}
-
-	splitter := NewSplitter(mockCat)
-
-	// Act: Create splits
-	ctx := context.Background()
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
-
-	// Assert: Should return nil (no splits needed for single category)
-	require.NoError(t, err)
-	assert.Nil(t, splits, "Single-category order should return nil splits")
-}
-
 // TestSplitter_TwoCategories tests splitting into two categories
 func TestSplitter_TwoCategories(t *testing.T) {
 	// Arrange: Create order with items in two categories (Groceries + Electronics)
@@ -166,10 +114,11 @@ func TestSplitter_TwoCategories(t *testing.T) {
 
 	// Act: Create splits
 	ctx := context.Background()
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
+	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
 
 	// Assert: Should create 2 splits
 	require.NoError(t, err)
+	splits := res.Splits
 	require.NotNil(t, splits, "Multi-category order should create splits")
 	assert.Len(t, splits, 2, "Should create 2 splits for 2 categories")
 
@@ -235,10 +184,11 @@ func TestSplitter_ThreeCategories(t *testing.T) {
 
 	// Act
 	ctx := context.Background()
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
+	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
 
 	// Assert
 	require.NoError(t, err)
+	splits := res.Splits
 	require.NotNil(t, splits)
 	assert.Len(t, splits, 3, "Should create 3 splits for 3 categories")
 
@@ -293,10 +243,11 @@ func TestSplitter_NegativeAmount(t *testing.T) {
 
 	// Act
 	ctx := context.Background()
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
+	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
 
 	// Assert
 	require.NoError(t, err)
+	splits := res.Splits
 	require.NotNil(t, splits)
 	assert.Len(t, splits, 2)
 
@@ -358,10 +309,11 @@ func TestSplitter_ItemDetailsInNotes(t *testing.T) {
 
 	// Act
 	ctx := context.Background()
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
+	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
 
 	// Assert
 	require.NoError(t, err)
+	splits := res.Splits
 	require.NotNil(t, splits)
 
 	// Find the Groceries split and verify notes format
@@ -389,66 +341,6 @@ func TestSplitter_ItemDetailsInNotes(t *testing.T) {
 	}
 	require.NotNil(t, electronicsSplit, "Should have an Electronics split")
 	assert.Contains(t, electronicsSplit.Notes, "USB Cable (x3)", "Should show quantity for items > 1")
-}
-
-// TestSplitter_CachedCategorization tests that categorization is cached and reused
-func TestSplitter_CachedCategorization(t *testing.T) {
-	// Arrange: Order with single category
-	order := &mockOrder{
-		id:       "ORDER_CACHE",
-		date:     time.Date(2024, 2, 5, 0, 0, 0, 0, time.UTC),
-		total:    55.00,
-		subtotal: 50.00,
-		tax:      5.00,
-		items: []providers.OrderItem{
-			&mockOrderItem{name: "Milk", price: 3.00, quantity: 1},
-			&mockOrderItem{name: "Bread", price: 2.50, quantity: 1},
-		},
-	}
-
-	transaction := &monarch.Transaction{
-		ID:     "TXN_CACHE",
-		Amount: -55.00,
-	}
-
-	categories := []categorizer.Category{
-		{ID: "cat_groceries", Name: "Groceries"},
-	}
-
-	monarchCategories := []*monarch.TransactionCategory{
-		{ID: "cat_groceries", Name: "Groceries"},
-	}
-
-	mockCat := &mockCategorizer{
-		result: &categorizer.CategorizationResult{
-			Categorizations: []categorizer.ItemCategorization{
-				{ItemName: "Milk", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
-				{ItemName: "Bread", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
-			},
-		},
-	}
-
-	splitter := NewSplitter(mockCat)
-	ctx := context.Background()
-
-	// Act: Call CreateSplits (should categorize)
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
-	require.NoError(t, err)
-	assert.Nil(t, splits, "Single category should return nil")
-
-	// Call GetSingleCategoryInfo (should use cache, not categorize again)
-	categoryID, notes, err := splitter.GetSingleCategoryInfo(ctx, order, categories)
-
-	// Assert
-	require.NoError(t, err)
-	assert.Equal(t, "cat_groceries", categoryID)
-	assert.Contains(t, notes, "Groceries:")
-	assert.Contains(t, notes, "Milk")
-	assert.Contains(t, notes, "Bread")
-
-	// The key assertion: only 1 call to categorizer (not 2)
-	// Note: Due to mock structure, we can't directly count, but the cache is tested via code inspection
-	// In production, this would save an expensive AI API call
 }
 
 // TestSplitter_RoundingAdjustment tests that splits sum exactly to transaction amount
@@ -500,10 +392,11 @@ func TestSplitter_RoundingAdjustment(t *testing.T) {
 	ctx := context.Background()
 
 	// Act
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
+	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
 
 	// Assert
 	require.NoError(t, err)
+	splits := res.Splits
 	require.NotNil(t, splits)
 	assert.Len(t, splits, 3)
 
@@ -566,10 +459,11 @@ func TestSplitter_NotesFormatting(t *testing.T) {
 	ctx := context.Background()
 
 	// Act
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
+	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
 
 	// Assert
 	require.NoError(t, err)
+	splits := res.Splits
 	require.NotNil(t, splits)
 	assert.Len(t, splits, 2)
 
@@ -635,12 +529,15 @@ func TestSplitter_SingleCategoryNoteFormatting(t *testing.T) {
 	splitter := NewSplitter(mockCat)
 	ctx := context.Background()
 
-	// Act: Get single category info
-	categoryID, notes, err := splitter.GetSingleCategoryInfo(ctx, order, categories)
+	// Act
+	res, err := splitter.SplitOrder(ctx, order, &monarch.Transaction{ID: "TXN_SINGLE_NOTES", Amount: -33.00}, categories, nil)
 
 	// Assert
 	require.NoError(t, err)
-	assert.Equal(t, "cat_groceries", categoryID)
+	assert.Nil(t, res.Splits)
+	assert.Equal(t, "cat_groceries", res.CategoryID)
+	assert.Equal(t, "Groceries", res.CategoryName)
+	notes := res.Notes
 
 	// Verify new format for single-category notes
 	assert.Contains(t, notes, "Groceries:\n", "Should have category header with newline")
@@ -692,10 +589,11 @@ func TestSplitter_RoundingAdjustment_LargeDiscrepancy(t *testing.T) {
 	ctx := context.Background()
 
 	// Act
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
+	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
 
 	// Assert
 	require.NoError(t, err)
+	splits := res.Splits
 	require.NotNil(t, splits)
 	assert.Len(t, splits, 2)
 
@@ -779,10 +677,11 @@ func TestSplitter_RoundingToTwoDecimals(t *testing.T) {
 	ctx := context.Background()
 
 	// Act
-	splits, err := splitter.CreateSplits(ctx, order, transaction, categories, monarchCategories)
+	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
 
 	// Assert
 	require.NoError(t, err)
+	splits := res.Splits
 	require.NotNil(t, splits)
 	assert.Len(t, splits, 3)
 
@@ -845,7 +744,7 @@ func TestSplitter_ForwardsRetailerCategoryAndProviderToCategorizer(t *testing.T)
 	}
 
 	s := NewSplitter(capCat)
-	_, err := s.CreateSplits(context.Background(), order, tx, cats, nil)
+	_, err := s.SplitOrder(context.Background(), order, tx, cats, nil)
 	require.NoError(t, err)
 
 	require.Len(t, capCat.capturedItems, 2)
@@ -915,7 +814,19 @@ func TestSplitter_SplitOrder_SingleAndMultiCategoryWithProvenance(t *testing.T) 
 	})
 }
 
-func TestSplitter_CreateSplitsAndSingleInfo_UnassignedSafety(t *testing.T) {
+func TestSplitter_SplitOrder_ReturnsCategorizerError(t *testing.T) {
+	unavailable := errors.New("categorizer unavailable")
+	order := &mockOrder{
+		id:    "ORD-ERR",
+		total: 5.00,
+		items: []providers.OrderItem{&mockOrderItem{name: "Milk", price: 5.00, quantity: 1}},
+	}
+	res, err := NewSplitter(&mockCategorizer{err: unavailable}).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "T", Amount: -5.00}, nil, nil)
+	assert.Nil(t, res)
+	assert.ErrorIs(t, err, unavailable)
+}
+
+func TestSplitter_SplitOrder_UnassignedSafety(t *testing.T) {
 	tx := &monarch.Transaction{ID: "TXN-UNASSIGNED", Amount: -15.00}
 	cats := []categorizer.Category{
 		{ID: "cat_groc", Name: "Groceries"},
@@ -936,16 +847,12 @@ func TestSplitter_CreateSplitsAndSingleInfo_UnassignedSafety(t *testing.T) {
 				},
 			},
 		}
-		sp := NewSplitter(capCat)
-		splits, err := sp.CreateSplits(context.Background(), order, tx, cats, nil)
+		res, err := NewSplitter(capCat).SplitOrder(context.Background(), order, tx, cats, nil)
 		require.NoError(t, err)
-		assert.Nil(t, splits)
-
-		catID, notes, err := sp.GetSingleCategoryInfo(context.Background(), order, cats)
-		require.NoError(t, err)
-		assert.Empty(t, catID)
-		assert.Contains(t, notes, "Unassigned:\n")
-		assert.Contains(t, notes, "- Mystery $15.00")
+		assert.Nil(t, res.Splits)
+		assert.Empty(t, res.CategoryID)
+		assert.Empty(t, res.CategoryName)
+		assert.Equal(t, "Unassigned:\n- Mystery $15.00", res.Notes)
 	})
 
 	t.Run("mixed mapped and unassigned returns nil splits and grouped notes", func(t *testing.T) {
@@ -967,17 +874,12 @@ func TestSplitter_CreateSplitsAndSingleInfo_UnassignedSafety(t *testing.T) {
 				},
 			},
 		}
-		sp := NewSplitter(capCat)
-		splits, err := sp.CreateSplits(context.Background(), order, tx, cats, nil)
+		res, err := NewSplitter(capCat).SplitOrder(context.Background(), order, tx, cats, nil)
 		require.NoError(t, err)
-		assert.Nil(t, splits, "CreateSplits must never emit a split with empty CategoryID")
-
-		catID, notes, err := sp.GetSingleCategoryInfo(context.Background(), order, cats)
-		require.NoError(t, err)
-		assert.Empty(t, catID)
-		assert.Contains(t, notes, "Groceries:")
-		assert.Contains(t, notes, "Unassigned:")
-		assert.Contains(t, notes, "- Mystery $10.00")
+		assert.Nil(t, res.Splits, "SplitOrder must never emit a split with empty CategoryID")
+		assert.Empty(t, res.CategoryID)
+		assert.Empty(t, res.CategoryName)
+		assert.Equal(t, "Groceries:\n- Milk $5.00\n\nUnassigned:\n- Mystery $10.00", res.Notes)
 	})
 }
 
@@ -1020,7 +922,8 @@ func TestSplitter_SetIncludeOrderLinks_ControlsAllMethods(t *testing.T) {
 		assert.NotContains(t, res.Splits[1].Notes, "target.com")
 	})
 
-	t.Run("CreateSplits and GetSingleCategoryInfo respect SetIncludeOrderLinks", func(t *testing.T) {
+	t.Run("SplitOrder and BuildSplitResult respect SetIncludeOrderLinks", func(t *testing.T) {
+		const footer = "\n\nhttps://www.target.com/orders/912002749053897"
 		singleCat := &capturingCategorizer{
 			result: &categorizer.CategorizationResult{
 				Categorizations: []categorizer.ItemCategorization{
@@ -1030,17 +933,15 @@ func TestSplitter_SetIncludeOrderLinks_ControlsAllMethods(t *testing.T) {
 			},
 		}
 		sp := NewSplitter(singleCat)
-		splits, err := sp.CreateSplits(context.Background(), order, tx, cats, nil)
+		singleOn, err := sp.SplitOrder(context.Background(), order, tx, cats, nil)
 		require.NoError(t, err)
-		assert.Nil(t, splits)
-		_, notesOn, err := sp.GetSingleCategoryInfo(context.Background(), order, cats)
-		require.NoError(t, err)
-		assert.Contains(t, notesOn, "\n\nhttps://www.target.com/orders/912002749053897")
+		assert.Nil(t, singleOn.Splits)
+		assert.Equal(t, "Groceries:\n- Milk $5.00\n- Dog Food $10.00"+footer, singleOn.Notes)
 
 		sp.SetIncludeOrderLinks(false)
-		_, notesOff, err := sp.GetSingleCategoryInfo(context.Background(), order, cats)
+		singleOff, err := sp.BuildSplitResult(order, tx, singleOn.Items, singleOn.Categorizations)
 		require.NoError(t, err)
-		assert.NotContains(t, notesOff, "target.com")
+		assert.Equal(t, "Groceries:\n- Milk $5.00\n- Dog Food $10.00", singleOff.Notes)
 
 		multiCat := &capturingCategorizer{
 			result: &categorizer.CategorizationResult{
@@ -1051,15 +952,16 @@ func TestSplitter_SetIncludeOrderLinks_ControlsAllMethods(t *testing.T) {
 			},
 		}
 		spMulti := NewSplitter(multiCat)
-		splitsOn, err := spMulti.CreateSplits(context.Background(), order, tx, cats, nil)
+		multiOn, err := spMulti.SplitOrder(context.Background(), order, tx, cats, nil)
 		require.NoError(t, err)
-		require.Len(t, splitsOn, 2)
-		assert.Contains(t, splitsOn[0].Notes, "\n\nhttps://www.target.com/orders/912002749053897")
+		require.Len(t, multiOn.Splits, 2)
+		assert.Equal(t, "Groceries:\n- Milk $5.00"+footer, multiOn.Splits[0].Notes)
 
 		spMulti.SetIncludeOrderLinks(false)
-		splitsOff, err := spMulti.CreateSplits(context.Background(), order, tx, cats, nil)
+		multiOff, err := spMulti.BuildSplitResult(order, tx, multiOn.Items, multiOn.Categorizations)
 		require.NoError(t, err)
-		require.Len(t, splitsOff, 2)
-		assert.NotContains(t, splitsOff[0].Notes, "target.com")
+		require.Len(t, multiOff.Splits, 2)
+		assert.Equal(t, "Groceries:\n- Milk $5.00", multiOff.Splits[0].Notes)
+		assert.Equal(t, "Pets:\n- Dog Food $10.00", multiOff.Splits[1].Notes)
 	})
 }

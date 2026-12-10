@@ -230,7 +230,7 @@ func (r *reviewer) gate(
 		outcome.EditedItems = edited
 		outcome.EvictItems = evict
 		if len(edited) > 0 {
-			final, err = buildSplitResult(splitterImpl, order, tx, res.Items, normalized)
+			final, err = splitterImpl.BuildSplitResult(order, tx, res.Items, normalized)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("re-split after edit: %w", err)
 			}
@@ -334,7 +334,7 @@ func (r *reviewer) reviewBeforeConsolidation(
 	if preview == nil {
 		preview = previewTransaction(matched)
 	}
-	res, err := splitOrderWithDetails(ctx, splitterImpl, order, preview, catCategories, monarchCategories)
+	res, err := splitterImpl.SplitOrder(ctx, order, preview, catCategories, monarchCategories)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -364,10 +364,10 @@ func (r *reviewer) splitForApply(
 	dryRun bool,
 ) (res *splitter.SplitResult, outcome *ReviewOutcome, skip *ProcessResult, err error) {
 	if approved := approvedFrom(ctx); approved != nil {
-		res, err = buildSplitResult(splitterImpl, order, tx, approved.items, approved.categorizations)
+		res, err = splitterImpl.BuildSplitResult(order, tx, approved.items, approved.categorizations)
 		return res, approved.review, nil, err
 	}
-	res, err = splitOrderWithDetails(ctx, splitterImpl, order, tx, catCategories, monarchCategories)
+	res, err = splitterImpl.SplitOrder(ctx, order, tx, catCategories, monarchCategories)
 	if err != nil {
 		return nil, nil, nil, err
 	}

@@ -110,6 +110,10 @@ logger.Debug("Processing order", "id", order.ID)
 ```
 Debug = diagnostics, Info = normal ops, Warn = recoverable, Error = needs attention.
 
+**Change interfaces you own in place.** When you own every implementation of an interface,
+change the interface and update every implementation and test fake. Don't add an optional
+extension interface with a type-assertion fallback.
+
 **Never bypass dedup casually.** SQLite tracks processed orders to prevent duplicate splits.
 `-force` is the only override and only when intentional — see `docs/deduplication-safety.md`.
 

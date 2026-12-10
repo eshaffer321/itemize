@@ -196,7 +196,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 	}
 
 	for i, refund := range refunds {
-		splitRes, err := splitOrderWithDetails(ctx, h.splitter, refund, candidates[0], catCategories, monarchCategories)
+		splitRes, err := h.splitter.SplitOrder(ctx, refund, candidates[0], catCategories, monarchCategories)
 		if err != nil {
 			return nil, "", fmt.Errorf("amazon refund group categorization failed: %w", err)
 		}
@@ -253,7 +253,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 			Amount: totalCredit,
 			Date:   candidates[0].Date,
 		}
-		groupSplit, err := buildSplitResult(h.splitter, groupView, previewTx, flatItems, flatCats)
+		groupSplit, err := h.splitter.BuildSplitResult(groupView, previewTx, flatItems, flatCats)
 		if err != nil {
 			return nil, "", fmt.Errorf("amazon refund group preview failed: %w", err)
 		}
@@ -301,7 +301,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 		noteLines = append(noteLines, fmt.Sprintf("- Returned: %s (ASIN %s)", record.Items[0].Name, record.Items[0].ASIN))
 	}
 	noteLines = append(noteLines, "- Amazon identifies the return group; the bank feed does not identify the individual credit-to-item mapping.")
-	if includeOrderLinksEnabled(h.splitter) {
+	if h.splitter.IncludeOrderLinks() {
 		if refs := collectOrderReferences(refunds); len(refs) > 0 {
 			noteLines = append(noteLines, "", strings.Join(refs, "\n"))
 		}

@@ -324,10 +324,16 @@ rm monarch_sync.db
 - No more fake splits or 1¢ hacks
 
 ### Implementation Details
-Created new **Splitter package** (`internal/splitter/`):
-- `CreateSplits()`: Returns `nil` for single category, splits for multi-category
-- `GetSingleCategoryInfo()`: Extracts category/notes using cached categorization
-- **Caching optimization**: Avoids duplicate AI calls when processing single-category orders
+Created new **Splitter package** (now `internal/domain/splitter/`):
+- `SplitOrder()`: Categorizes the items once and returns a `SplitResult`: `Splits` for a
+  multi-category order, or `CategoryID`/`CategoryName`/`Notes` and no splits for a
+  single-category, unassigned, or mixed mapped+unassigned order
+- `BuildSplitResult()`: Re-splits already-categorized items without another AI call (review
+  edits, deferred consolidation)
+
+Originally this was `CreateSplits()` + `GetSingleCategoryInfo()`, with a per-order
+categorization cache on the shared `Splitter` to avoid a second AI call. The stateless
+`SplitOrder()` replaced both (#225).
 
 **Orchestrator changes** (`internal/sync/orchestrator.go:121-206`):
 - Handles both single and multi-category paths
@@ -337,12 +343,10 @@ Created new **Splitter package** (`internal/splitter/`):
 ### Test Coverage Status
 
 #### ✅ Completed Tests (Splitter Package)
-- `TestSplitter_SingleCategory_ShouldNotSplit` - Returns nil for single category
 - `TestSplitter_TwoCategories` - Basic 2-way split
 - `TestSplitter_ThreeCategories` - 3+ categories with tax distribution
 - `TestSplitter_NegativeAmount` - Returns/refunds (positive amounts)
 - `TestSplitter_ItemDetailsInNotes` - Quantity formatting (x2, x3)
-- `TestSplitter_CachedCategorization` - Verifies caching works
 - `TestSplitter_RoundingAdjustment` - Splits sum to transaction amount
 - `TestSplitter_RoundingAdjustment_LargeDiscrepancy` - Handles awkward tax rates
 

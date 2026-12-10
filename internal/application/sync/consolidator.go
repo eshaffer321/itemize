@@ -116,12 +116,6 @@ func (c *Consolidator) saveConsolidationSnapshot(orderID string, tx *monarch.Tra
 	}
 }
 
-// ConsolidationResult contains the result of consolidating transactions
-type ConsolidationResult struct {
-	ConsolidatedTransaction *monarch.Transaction
-	FailedDeletions         []string // Transaction IDs that failed to delete
-}
-
 // ConsolidateTransactions merges multiple transactions into one
 // - Updates first transaction with total amount
 // - Adds note explaining consolidation
@@ -132,7 +126,7 @@ func (c *Consolidator) ConsolidateTransactions(
 	transactions []*monarch.Transaction,
 	order providers.Order,
 	dryRun bool,
-) (*ConsolidationResult, error) {
+) (*handlers.ConsolidationResult, error) {
 	// Validate inputs
 	if len(transactions) == 0 {
 		return nil, fmt.Errorf("no transactions to consolidate")
@@ -140,7 +134,7 @@ func (c *Consolidator) ConsolidateTransactions(
 
 	if len(transactions) == 1 {
 		c.logger.Warn("Single transaction provided to consolidator (no consolidation needed)")
-		return &ConsolidationResult{
+		return &handlers.ConsolidationResult{
 			ConsolidatedTransaction: transactions[0],
 			FailedDeletions:         nil,
 		}, nil
@@ -181,7 +175,7 @@ func (c *Consolidator) ConsolidateTransactions(
 		// Caller will handle failed deletions
 	}
 
-	result := &ConsolidationResult{
+	result := &handlers.ConsolidationResult{
 		ConsolidatedTransaction: updated,
 		FailedDeletions:         failedDeletions,
 	}
