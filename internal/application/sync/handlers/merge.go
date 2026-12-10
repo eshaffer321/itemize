@@ -177,6 +177,19 @@ func recordedMerge(ctx context.Context, logger *slog.Logger, used map[string]boo
 		inSet[txn.ID] = true
 		set = append(set, txn)
 	}
+	if merged.Amount >= 0 {
+		// Merged charges are a purchase: a credit isn't the merge itemize made.
+		leftovers := ""
+		if len(set) > 1 {
+			ids := make([]string, 0, len(set)-1)
+			for _, txn := range set[1:] {
+				ids = append(ids, txn.ID)
+			}
+			leftovers = " or delete " + strings.Join(ids, ", ")
+		}
+		return nil, fmt.Errorf("transaction %s, which an earlier sync merged this order's charges into, is now a credit of $%.2f, not a charge, so itemize won't finish that merge%s: check it in Monarch",
+			merged.ID, merged.Amount, leftovers)
+	}
 	if !SameAmount(merged.Amount, state.merge.Total) {
 		return nil, changedMerge(logger, merged, set[1:], state.merge.Total)
 	}

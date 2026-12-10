@@ -84,6 +84,29 @@ func TestRecordedMerge_ChangedAmountWithLeftoversStops(t *testing.T) {
 	}
 }
 
+// Review (#217): a recorded merged transaction that Monarch now shows as a
+// credit isn't the purchase itemize merged. The merge isn't resumed, with or
+// without leftovers, and the order stops with the transaction named.
+func TestRecordedMerge_CreditPrimaryStops(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	credit := &monarch.Transaction{ID: "t50", Amount: 100, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100}
+
+	for name, present := range map[string][]*monarch.Transaction{
+		"with leftovers": {credit, txns[1], txns[2]},
+		"none left":      {credit},
+	} {
+		t.Run(name, func(t *testing.T) {
+			set, err := recordedMerge(nextSync(merge, present...), nil, map[string]bool{})
+			require.Error(t, err)
+			assert.Nil(t, set)
+			assert.Contains(t, err.Error(), "t50")
+			assert.Contains(t, err.Error(), "credit")
+		})
+	}
+}
+
 // A recorded charge that posted under a new ID is resumed under that ID, and
 // checked against the orders that took it under that ID.
 func TestRecordedMerge_FollowsRedirectedCharges(t *testing.T) {

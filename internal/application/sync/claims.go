@@ -343,7 +343,8 @@ func (c *TransactionClaims) resetHolds() {
 }
 
 // holdUnfinishedMerges holds the transactions of every recorded unfinished
-// merge for the order it belongs to, fetched or not: the merged transaction,
+// merge for the order it belongs to, fetched or not, and whatever its provider
+// (claims are shared across the providers of one sync): the merged transaction,
 // the charges left to delete, and what the order owned while it was synced,
 // such as refund credits (a -force run that leaves a merge unfinished turns a
 // success into a failure). A failed record claims nothing, so without the hold
@@ -361,7 +362,7 @@ func (o *Orchestrator) holdUnfinishedMerges(ctx context.Context, claims *Transac
 			return fmt.Errorf("load unfinished merge of order %s: %w", orderID, err)
 		}
 		info := storedUnfinishedMerge(record)
-		if info == nil || !o.isOwnProvider(record.Provider) {
+		if info == nil {
 			continue
 		}
 		rows, err := o.storage.GetOrderTransactions(orderID)
@@ -378,13 +379,13 @@ func (o *Orchestrator) holdUnfinishedMerges(ctx context.Context, claims *Transac
 		}
 		for _, id := range ids {
 			// A pending transaction that posted since is held under both IDs.
-			txn, err := o.currentTransaction(ctx, id, transactions)
+			details, err := o.transactionByID(ctx, id, transactions)
 			if err != nil {
 				return fmt.Errorf("check transaction %s of order %s's unfinished merge: %w", id, orderID, err)
 			}
 			heldIDs := []string{id}
-			if txn != nil && txn.ID != id {
-				heldIDs = append(heldIDs, txn.ID)
+			if details != nil && details.Transaction != nil && details.ID != id {
+				heldIDs = append(heldIDs, details.ID)
 			}
 			for _, heldID := range heldIDs {
 				if len(claims.otherOwners(orderID, heldID)) > 0 {
@@ -479,15 +480,9 @@ func (o *Orchestrator) resolveRecords(
 	}
 	var redirects []redirect
 	for _, r := range recorded {
-		details := transactionDetailsByID(transactions, r.record.TransactionID)
-		var err error
-		if details == nil {
-			// The list snapshot does not contain the stored ID. Monarch's Get
-			// endpoint follows pending rows to their posted replacements.
-			details, err = o.reconciliationClient.GetTransaction(ctx, r.record.TransactionID)
-		}
+		details, err := o.transactionByID(ctx, r.record.TransactionID, transactions)
 		switch {
-		case err != nil && !errors.Is(err, monarch.ErrNotFound):
+		case err != nil:
 			unread = append(unread, o.datedByTransaction(r))
 			o.setResolution(claims, r, resolution{state: resolutionReadFailed, err: err}, dryRun)
 			if r.row == nil {
@@ -495,7 +490,7 @@ func (o *Orchestrator) resolveRecords(
 				// keep it from another order's charge.
 				claims.contested[r.record.OrderID] = true
 			}
-		case err != nil || details == nil || details.Transaction == nil:
+		case details == nil || details.Transaction == nil:
 			gone = append(gone, o.datedByTransaction(r))
 		case details.ID != r.record.TransactionID:
 			redirects = append(redirects, redirect{r, details.Transaction})
@@ -1196,11 +1191,7 @@ func (o *Orchestrator) resolutionFor(
 // that ID now, reconciliation waits for the next sync to look again.
 func (o *Orchestrator) refreshed(ctx context.Context, res resolution, transactions []*monarch.Transaction) resolution {
 	id := res.transaction.ID
-	details := transactionDetailsByID(transactions, id)
-	var err error
-	if details == nil && o.reconciliationClient != nil {
-		details, err = o.reconciliationClient.GetTransaction(ctx, id)
-	}
+	details, err := o.transactionByID(ctx, id, transactions)
 	switch {
 	case err != nil:
 	case details == nil || details.Transaction == nil || details.ID != id:

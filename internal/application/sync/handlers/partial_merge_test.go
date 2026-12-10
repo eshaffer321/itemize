@@ -704,6 +704,24 @@ func TestWalmartHandler_RecordedMergeIsFinishedOnEveryRoute(t *testing.T) {
 	}
 }
 
+// Review (#217): the recorded merged transaction turned into a credit. The
+// next sync deletes none of the recorded leftovers and splits nothing.
+func TestWalmartHandler_RecordedMergeOnACredit_DeletesNothing(t *testing.T) {
+	now := time.Now()
+	order, txns := walmartThreeChargeOrder(now)
+	credit := &monarch.Transaction{ID: "t50", Amount: 100, Notes: MergeNote([]float64{50, 30, 20}), Date: walmartToMonarchDate(now)}
+	e := newMergeEnv()
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100}
+
+	res, err := e.walmart().ProcessOrder(nextSync(merge, credit, txns[2]), order, []*monarch.Transaction{credit, txns[2]}, map[string]bool{}, rvCategories, nil, false)
+
+	require.Error(t, err)
+	assert.Nil(t, res)
+	assert.Empty(t, e.merger.calls)
+	assert.Empty(t, e.mon.updateSplits)
+	assert.Empty(t, e.mon.updateTxn)
+}
+
 // Review (#217): the merged total alone doesn't show that the merge reached
 // Monarch: the update that sets it also writes the merge note. Without that
 // note, recorded charges are not deleted.

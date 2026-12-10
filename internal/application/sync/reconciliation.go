@@ -619,6 +619,24 @@ func daysApart(record *storage.ProcessingRecord, transaction *monarch.Transactio
 	return calendarDays(record.OrderDate, transaction.Date.Time)
 }
 
+// transactionByID looks up transaction id: in this run's list or, when the
+// list lacks it, in Monarch, whose Get follows a pending transaction to the one
+// that replaced it when it posted (so the result can carry another ID). It
+// returns nil, and no error, when Monarch has no transaction for id.
+func (o *Orchestrator) transactionByID(ctx context.Context, id string, transactions []*monarch.Transaction) (*monarch.TransactionDetails, error) {
+	if details := transactionDetailsByID(transactions, id); details != nil {
+		return details, nil
+	}
+	if o.reconciliationClient == nil {
+		return nil, errors.New("no Monarch client to look it up")
+	}
+	details, err := o.reconciliationClient.GetTransaction(ctx, id)
+	if errors.Is(err, monarch.ErrNotFound) {
+		return nil, nil
+	}
+	return details, err
+}
+
 func transactionDetailsByID(
 	transactions []*monarch.Transaction,
 	transactionID string,

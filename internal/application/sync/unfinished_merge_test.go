@@ -744,3 +744,20 @@ func TestUnfinishedMerge_SplitThatLandedIsRecordedUnderForce(t *testing.T) {
 	assert.True(t, info == nil || !info.UnfinishedMerge, "the merge is finished")
 	assert.NotContains(t, e.txSvc.calls, "update_splits:t50", "the split isn't written again")
 }
+
+// Review (#217): claims are shared across providers in one sync, and so are
+// an unfinished merge's holds: another provider's orders can't match its
+// transactions either.
+func TestHoldUnfinishedMerges_HoldsAnotherProvidersMerge(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	record := &storage.ProcessingRecord{OrderID: "W-1", Provider: "Walmart", OrderDate: e.order.GetDate(), ProcessedAt: time.Now(), Status: "failed"}
+	require.NoError(t, record.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{UnfinishedMerge: true, ConsolidatedTransactionID: "t50", UndeletedTransactionIDs: []string{"t20"}, MergedTotal: 70}))
+	require.NoError(t, e.store.SaveRecord(record))
+
+	claims, err := e.orch.prepareClaims(context.Background(), nil, []*monarch.Transaction{e.txSvc.txns["t50"], e.txSvc.txns["t20"]}, Options{LookbackDays: 14})
+	require.NoError(t, err)
+
+	assert.True(t, claims.usedFor(e.order.GetID())["t20"], "an Amazon order can't take the Walmart merge's leftover")
+	assert.True(t, claims.usedFor(e.order.GetID())["t50"])
+	assert.False(t, claims.usedFor("W-1")["t20"], "the Walmart order's own hold doesn't block it")
+}

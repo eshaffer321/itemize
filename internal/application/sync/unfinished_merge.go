@@ -2,7 +2,6 @@ package sync
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -70,12 +69,12 @@ func (o *Orchestrator) withUnfinishedMerge(
 	ids := append([]string{info.ConsolidatedTransactionID}, info.UndeletedTransactionIDs...)
 	present := make(map[string]*monarch.Transaction, len(ids))
 	for _, id := range ids {
-		txn, err := o.currentTransaction(ctx, id, transactions)
+		details, err := o.transactionByID(ctx, id, transactions)
 		if err != nil {
 			return ctx, fmt.Errorf("check transaction %s of the unfinished merge into %s: %w", id, info.ConsolidatedTransactionID, err)
 		}
-		if txn != nil {
-			present[id] = txn
+		if details != nil && details.Transaction != nil {
+			present[id] = details.Transaction
 		}
 	}
 	o.logger.Debug("Found unfinished multi-delivery merge",
@@ -89,30 +88,4 @@ func (o *Orchestrator) withUnfinishedMerge(
 		Total:     info.MergedTotal,
 	}
 	return handlers.WithUnfinishedMerge(ctx, merge, present), nil
-}
-
-// currentTransaction returns the transaction recorded as id as it is now:
-// from this run's list or, when the list lacks it, from Monarch, whose Get
-// follows a pending transaction to the one that replaced it when it posted
-// (so the result can carry another ID). It returns nil when Monarch has no
-// transaction for id.
-func (o *Orchestrator) currentTransaction(ctx context.Context, id string, transactions []*monarch.Transaction) (*monarch.Transaction, error) {
-	details := transactionDetailsByID(transactions, id)
-	if details == nil {
-		if o.reconciliationClient == nil {
-			return nil, errors.New("no Monarch client to look it up")
-		}
-		var err error
-		details, err = o.reconciliationClient.GetTransaction(ctx, id)
-		if errors.Is(err, monarch.ErrNotFound) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
-		}
-	}
-	if details == nil {
-		return nil, nil
-	}
-	return details.Transaction, nil
 }
