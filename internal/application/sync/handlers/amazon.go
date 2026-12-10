@@ -245,7 +245,7 @@ func (h *AmazonHandler) ProcessOrder(
 	// An earlier sync may have merged the order's charges and stopped before
 	// the split, or before deleting every merged charge. resumed is the merged
 	// transaction followed by the charges left to delete.
-	resumed, err := recordedMerge(ctx, usedTxnIDs)
+	resumed, err := recordedMerge(ctx, h.logger, usedTxnIDs)
 	if err != nil {
 		return nil, err
 	}

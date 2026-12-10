@@ -1,8 +1,10 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -56,22 +58,30 @@ func TestRecordedMerge_ChangedAmountWithLeftoversStops(t *testing.T) {
 	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100}
 	changed := &monarch.Transaction{ID: "t50", Amount: -90, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
 
-	set, err := recordedMerge(nextSync(merge, changed, txns[1], txns[2]), map[string]bool{})
+	set, err := recordedMerge(nextSync(merge, changed, txns[1], txns[2]), nil, map[string]bool{})
 	require.Error(t, err)
 	assert.Nil(t, set)
 	for _, id := range []string{"t50", "t30", "t20"} {
 		assert.Contains(t, err.Error(), id)
 	}
 
-	set, err = recordedMerge(nextSync(merge, changed), map[string]bool{})
+	set, err = recordedMerge(nextSync(merge, changed), nil, map[string]bool{})
 	require.NoError(t, err)
 	assert.Nil(t, set, "no leftover left: the order is matched afresh")
 
+	// Without the note, the update is taken as never landed, and the order is
+	// matched afresh. The note may have been taken off by hand, though, so the
+	// recorded charges are named for the user to check.
 	unnoted := *changed
 	unnoted.Notes = ""
-	set, err = recordedMerge(nextSync(merge, &unnoted, txns[1], txns[2]), map[string]bool{})
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	set, err = recordedMerge(nextSync(merge, &unnoted, txns[1], txns[2]), logger, map[string]bool{})
 	require.NoError(t, err)
-	assert.Nil(t, set, "without the note the update never landed, so nothing is counted twice")
+	assert.Nil(t, set)
+	for _, id := range []string{"t50", "t30", "t20"} {
+		assert.Contains(t, logs.String(), id)
+	}
 }
 
 // A recorded charge that posted under a new ID is resumed under that ID, and
@@ -85,16 +95,16 @@ func TestRecordedMerge_FollowsRedirectedCharges(t *testing.T) {
 	posted.ID = "t20b"
 	present := map[string]*monarch.Transaction{"t50": primary, "t30": txns[1], "t20": &posted}
 
-	set, err := recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), map[string]bool{})
+	set, err := recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), nil, map[string]bool{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"t50", "t30", "t20b"}, transactionIDs(set))
 
-	_, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), map[string]bool{"t20b": true})
+	_, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), nil, map[string]bool{"t20b": true})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "t20b")
 
 	present["t30"] = &posted
-	set, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), map[string]bool{})
+	set, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), nil, map[string]bool{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"t50", "t20b"}, transactionIDs(set), "two recorded IDs that lead to one transaction delete it once")
 }
@@ -116,21 +126,21 @@ func TestRecordedMerge_RequiresMergedTotal(t *testing.T) {
 	primary := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote(order.bankCharges), Date: toMonarchDate(now)}
 	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100.05}
 
-	set, err := recordedMerge(nextSync(merge, primary, txns[1], txns[2]), map[string]bool{})
+	set, err := recordedMerge(nextSync(merge, primary, txns[1], txns[2]), nil, map[string]bool{})
 	require.NoError(t, err)
 	assert.Nil(t, set)
 
 	merge.Total = 100
-	set, err = recordedMerge(nextSync(merge, primary, txns[1], txns[2]), map[string]bool{})
+	set, err = recordedMerge(nextSync(merge, primary, txns[1], txns[2]), nil, map[string]bool{})
 	require.NoError(t, err)
 	require.Len(t, set, 3)
 	assert.Equal(t, []string{"t50", "t30", "t20"}, []string{set[0].ID, set[1].ID, set[2].ID})
 
-	set, err = recordedMerge(nextSync(merge, primary, txns[1], txns[2]), map[string]bool{"t50": true})
+	set, err = recordedMerge(nextSync(merge, primary, txns[1], txns[2]), nil, map[string]bool{"t50": true})
 	require.NoError(t, err)
 	assert.Nil(t, set, "the merged transaction is another order's now")
 
-	set, err = recordedMerge(context.Background(), map[string]bool{})
+	set, err = recordedMerge(context.Background(), nil, map[string]bool{})
 	require.NoError(t, err)
 	assert.Nil(t, set, "nothing recorded")
 }

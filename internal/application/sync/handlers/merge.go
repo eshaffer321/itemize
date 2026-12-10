@@ -158,7 +158,7 @@ func failedAfterMerge(merged *monarch.Transaction, err error) error {
 // matched afresh. A recorded charge that is claimed is an error:
 // another order now owns it, so deleting it could remove that order's
 // transaction.
-func recordedMerge(ctx context.Context, used map[string]bool) ([]*monarch.Transaction, error) {
+func recordedMerge(ctx context.Context, logger *slog.Logger, used map[string]bool) ([]*monarch.Transaction, error) {
 	state, ok := ctx.Value(unfinishedMergeKey{}).(recordedMergeState)
 	if !ok {
 		return nil, nil
@@ -178,7 +178,7 @@ func recordedMerge(ctx context.Context, used map[string]bool) ([]*monarch.Transa
 		set = append(set, txn)
 	}
 	if !SameAmount(merged.Amount, state.merge.Total) {
-		return nil, changedMerge(merged, set[1:], state.merge.Total)
+		return nil, changedMerge(logger, merged, set[1:], state.merge.Total)
 	}
 	for _, txn := range set[1:] {
 		if used[txn.ID] {
@@ -204,16 +204,27 @@ func recordedMerge(ctx context.Context, used map[string]bool) ([]*monarch.Transa
 // landed and the amount was changed since: leftovers still in Monarch are
 // counted twice, and matching afresh could leave them behind and overwrite the
 // record of them, so it's an error until they are deleted or the note is taken
-// off. Otherwise the update never landed, nothing is counted twice, and the
-// order is matched afresh.
-func changedMerge(merged *monarch.Transaction, leftovers []*monarch.Transaction, total float64) error {
-	noteCharges, ok := mergeNoteCharges(merged.Notes)
-	if len(leftovers) == 0 || !ok || !SameAmount(sumCharges(noteCharges), total) {
+// off. Without the note, the update is taken as never landed (it writes the
+// note) and the order is matched afresh, which merges the charges again if
+// they are all still there. The note may have been taken off by hand, so any
+// recorded charge still in Monarch is named for the user to check.
+func changedMerge(logger *slog.Logger, merged *monarch.Transaction, leftovers []*monarch.Transaction, total float64) error {
+	if len(leftovers) == 0 {
 		return nil
 	}
 	ids := make([]string, 0, len(leftovers))
 	for _, txn := range leftovers {
 		ids = append(ids, txn.ID)
+	}
+	noteCharges, ok := mergeNoteCharges(merged.Notes)
+	if !ok || !SameAmount(sumCharges(noteCharges), total) {
+		if logger != nil {
+			logger.Warn("Merged transaction carries neither the merged total nor the merge note of an earlier unfinished merge; matching the order afresh. If the note was taken off by hand, check that the recorded charges aren't counted twice",
+				"merged_transaction_id", merged.ID,
+				"merged_total", total,
+				"recorded_charges", ids)
+		}
+		return nil
 	}
 	return fmt.Errorf("transaction %s carries the merge note an earlier sync wrote but $%.2f, not the merged total $%.2f, and %s from that merge are still in Monarch: delete those counted twice and sync again, or take the merge note off %s to match the order afresh",
 		merged.ID, math.Abs(merged.Amount), total, strings.Join(ids, ", "), merged.ID)

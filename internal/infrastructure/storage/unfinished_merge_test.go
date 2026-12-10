@@ -105,3 +105,54 @@ func TestUnfinishedMergeOrderIDs(t *testing.T) {
 		})
 	}
 }
+
+// Review (#217): a run that loaded the order before another run recorded an
+// unfinished merge can save a record without it (pending, an ordinary failure,
+// a dry run). The stored merge is kept inside the write, so it survives every
+// write but a real success; a record with an unfinished merge of its own
+// replaces it.
+func TestSaveRecord_KeepsStoredUnfinishedMerge(t *testing.T) {
+	stores := map[string]Repository{"sqlite": nil, "mock": NewMockRepository()}
+	for name, store := range stores {
+		t.Run(name, func(t *testing.T) {
+			if store == nil {
+				s, err := NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = s.Close() })
+				store = s
+			}
+			require.NoError(t, store.SaveRecord(unfinishedMergeRecord(t, "A", "failed", false)))
+			undeleted := func() []string {
+				t.Helper()
+				record, err := store.GetRecord("A")
+				require.NoError(t, err)
+				info, err := record.GetMultiDeliveryInfo()
+				require.NoError(t, err)
+				if info == nil || !info.UnfinishedMerge {
+					return nil
+				}
+				return info.UndeletedTransactionIDs
+			}
+
+			for _, stale := range []*ProcessingRecord{
+				{OrderID: "A", Provider: "Amazon", OrderDate: time.Now(), ProcessedAt: time.Now(), Status: "pending"},
+				{OrderID: "A", Provider: "Amazon", OrderDate: time.Now(), ProcessedAt: time.Now(), Status: "failed", ErrorMessage: "timeout"},
+				{OrderID: "A", Provider: "Amazon", TransactionID: "t50", OrderDate: time.Now(), ProcessedAt: time.Now(), Status: "success", DryRun: true},
+			} {
+				require.NoError(t, store.SaveRecord(stale))
+				assert.Equal(t, []string{"t20"}, undeleted(), "a %s record (dry run %t) keeps the stored merge", stale.Status, stale.DryRun)
+				ids, err := store.UnfinishedMergeOrderIDs()
+				require.NoError(t, err)
+				assert.Equal(t, []string{"A"}, ids)
+			}
+
+			newer := unfinishedMergeRecord(t, "A", "failed", false)
+			require.NoError(t, newer.SetMultiDeliveryInfo(&MultiDeliveryInfo{UnfinishedMerge: true, ConsolidatedTransactionID: "t50", UndeletedTransactionIDs: []string{"t30"}, MergedTotal: 100}))
+			require.NoError(t, store.SaveRecord(newer))
+			assert.Equal(t, []string{"t30"}, undeleted(), "a record's own unfinished merge replaces the stored one")
+
+			require.NoError(t, store.SaveRecord(&ProcessingRecord{OrderID: "A", Provider: "Amazon", TransactionID: "t50", OrderDate: time.Now(), ProcessedAt: time.Now(), Status: "success"}))
+			assert.Nil(t, undeleted(), "a real success finishes the merge")
+		})
+	}
+}

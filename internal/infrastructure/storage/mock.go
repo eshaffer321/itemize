@@ -94,10 +94,13 @@ func (m *MockRepository) SaveRecord(record *ProcessingRecord) error {
 	// Deep copy to avoid test mutations
 	copied := *record
 	m.attempts[record.OrderID] = append(m.attempts[record.OrderID], ProcessingAttempt{ProcessingRecord: copied})
-	if existing, ok := m.records[record.OrderID]; ok &&
-		(existing.Status == "success" || existing.Status == "provisional") &&
+	existing, ok := m.records[record.OrderID]
+	if ok && (existing.Status == "success" || existing.Status == "provisional") &&
 		!existing.DryRun && !replacesSuccess(record, existing.ProcessedAt) {
 		return nil
+	}
+	if ok {
+		copied.MultiDeliveryData = keptMultiDeliveryData(record, existing.MultiDeliveryData)
 	}
 	m.records[record.OrderID] = &copied
 	return nil

@@ -28,7 +28,7 @@ func (h *WalmartHandler) processMultiDeliveryOrder(
 		"charge_count", len(charges),
 		"charges", charges)
 
-	recorded, err := recordedMerge(ctx, usedTxnIDs)
+	recorded, err := recordedMerge(ctx, h.logger, usedTxnIDs)
 	if err != nil {
 		return nil, err
 	}

@@ -124,7 +124,7 @@ func (h *WalmartHandler) ProcessOrder(
 			"error", err)
 		// The order total would match a merged transaction: finish a recorded
 		// merge first, so its leftovers don't stay behind.
-		recorded, recordErr := recordedMerge(ctx, usedTxnIDs)
+		recorded, recordErr := recordedMerge(ctx, h.logger, usedTxnIDs)
 		if recordErr != nil {
 			return nil, recordErr
 		}

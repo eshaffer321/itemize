@@ -306,10 +306,13 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 	// Read under the write lock the attempt insert took, so no other run can
 	// save the order between this check and the upsert.
 	replaces := true
+	multiDelivery := record.MultiDeliveryData
 	var storedProcessedAt time.Time
-	switch err := tx.QueryRow(`SELECT processed_at FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedProcessedAt); {
+	var storedMultiDelivery sql.NullString
+	switch err := tx.QueryRow(`SELECT processed_at, multi_delivery_data FROM processing_records WHERE order_id = ?`, record.OrderID).Scan(&storedProcessedAt, &storedMultiDelivery); {
 	case err == nil:
 		replaces = replacesSuccess(record, storedProcessedAt)
+		multiDelivery = keptMultiDeliveryData(record, storedMultiDelivery.String)
 	case !errors.Is(err, sql.ErrNoRows):
 		return err
 	}
@@ -333,7 +336,7 @@ func (s *Storage) SaveRecord(record *ProcessingRecord) error {
 		record.DryRun,
 		string(itemsJSON),
 		string(splitsJSON),
-		record.MultiDeliveryData,
+		multiDelivery,
 		nullString(record.MonarchNotes),
 		nullString(record.CategoryID),
 		nullString(record.CategoryName),

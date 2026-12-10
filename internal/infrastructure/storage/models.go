@@ -172,11 +172,31 @@ func (r *ProcessingRecord) KeepsUnfinishedMerge() bool {
 // the success its writer loaded, so a run that loaded the order earlier
 // doesn't overwrite a success another run saved since.
 func replacesSuccess(record *ProcessingRecord, storedProcessedAt time.Time) bool {
-	if !record.DryRun && (record.Status == "success" || record.Status == "provisional") {
+	if finishesOrder(record) {
 		return true
 	}
 	return !record.DryRun && record.Status == "failed" && record.KeepsUnfinishedMerge() &&
 		!record.ReplacesProcessedAt.IsZero() && record.ReplacesProcessedAt.Equal(storedProcessedAt)
+}
+
+// finishesOrder reports whether record is a real success, which settles the
+// order and anything a failed sync of it left to do.
+func finishesOrder(record *ProcessingRecord) bool {
+	return !record.DryRun && (record.Status == "success" || record.Status == "provisional")
+}
+
+// keptMultiDeliveryData returns the multi-delivery data to store with record
+// over a stored record whose data is storedData. A stored unfinished merge is
+// replaced only by a real success, which finished it, or by a record with an
+// unfinished merge of its own. SaveRecord applies this inside its write, so a
+// run that loaded the order before another run recorded the merge, and saves
+// without it, doesn't erase it.
+func keptMultiDeliveryData(record *ProcessingRecord, storedData string) string {
+	stored := &ProcessingRecord{MultiDeliveryData: storedData}
+	if !stored.KeepsUnfinishedMerge() || finishesOrder(record) || record.KeepsUnfinishedMerge() {
+		return record.MultiDeliveryData
+	}
+	return storedData
 }
 
 // Stats contains enhanced statistics
