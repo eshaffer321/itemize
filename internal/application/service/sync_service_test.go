@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -702,4 +704,146 @@ func TestSyncService_StartSync_TrimsProviderWhitespace(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "walmart", job.Provider)
 	waitForProviderUnlock(t, svc)
+}
+
+func TestSyncService_CrossInstanceLiveLockExclusion(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+
+	startedA := make(chan struct{}, 1)
+	releaseA := make(chan struct{})
+	svcA := NewSyncService(cfg, nil, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			startedA <- struct{}{}
+			select {
+			case <-releaseA:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("stop A")
+		},
+	})
+
+	startedB := make(chan string, 4)
+	svcB := NewSyncService(cfg, nil, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			startedB <- "walmart"
+			return nil, errors.New("stop B")
+		},
+		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			startedB <- "costco"
+			return nil, errors.New("stop B")
+		},
+	})
+	t.Cleanup(func() {
+		select {
+		case <-releaseA:
+		default:
+			close(releaseA)
+		}
+	})
+
+	jobA, err := svcA.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: false})
+	require.NoError(t, err)
+	<-startedA
+
+	// A separate SyncService targeting the same database must fail fast on live syncs.
+	_, err = svcB.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: false})
+	require.ErrorIs(t, err, ErrSyncAlreadyRunning)
+	require.ErrorIs(t, err, procguard.ErrLocked)
+	assert.Contains(t, err.Error(), "serve:walmart")
+
+	_, err = svcB.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: false})
+	require.ErrorIs(t, err, ErrSyncAlreadyRunning)
+	require.ErrorIs(t, err, procguard.ErrLocked)
+
+	// Dry-run syncs must not be blocked by the live database lock.
+	dryJob, err := svcB.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, err)
+	assert.Equal(t, "walmart", <-startedB)
+	require.Eventually(t, func() bool {
+		j, getErr := svcB.GetSyncJob(dryJob)
+		return getErr == nil && j.Status == StatusFailed
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Cancelling the active job releases the cross-process lock once its worker exits.
+	require.NoError(t, svcA.CancelSync(jobA))
+	waitForProviderUnlock(t, svcA)
+
+	jobB, err := svcB.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: false})
+	require.NoError(t, err)
+	assert.Equal(t, "walmart", <-startedB)
+	require.Eventually(t, func() bool {
+		j, getErr := svcB.GetSyncJob(jobB)
+		return getErr == nil && j.Status == StatusFailed
+	}, 2*time.Second, 10*time.Millisecond)
+	waitForProviderUnlock(t, svcB)
+}
+
+func TestSyncService_LiveLockMetadataWithAccountAndIOErrorReleasesProviderMutex(t *testing.T) {
+	t.Run("records account in lock holder metadata", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, testLogger(), map[string]ProviderFactory{
+			"amazon": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("stop")
+			},
+		})
+		t.Cleanup(func() { close(release) })
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{
+			Provider: "amazon",
+			Account:  "wife",
+			DryRun:   false,
+		})
+		require.NoError(t, err)
+		<-started
+
+		_, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		var locked *procguard.LockedError
+		require.ErrorAs(t, lockErr, &locked)
+		assert.Equal(t, "serve:amazon:wife", locked.Holder.Operation)
+
+		require.NoError(t, svc.CancelSync(jobID))
+		require.Eventually(t, func() bool {
+			g, err := procguard.TryAcquire(dbPath, "sync")
+			if err != nil {
+				return false
+			}
+			g.Release()
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("lock open I/O failure unlocks provider mutex and does not masquerade as conflict", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: filepath.Join(blocker, "monarch_sync.db")},
+		}, nil, nil, testLogger(), map[string]ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				return nil, errors.New("should not run")
+			},
+		})
+
+		_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: false})
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrSyncAlreadyRunning))
+		assert.Contains(t, err.Error(), "acquire sync lock")
+
+		// Provider mutex must have been released on the error path.
+		require.True(t, svc.tryLockProvider("walmart"))
+		svc.unlockProvider("walmart")
+	})
 }

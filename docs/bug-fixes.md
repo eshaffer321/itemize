@@ -12,6 +12,35 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-10: Missing cross-process lock between CLI/cron/undo and `itemize serve` (issue #223)
+
+**Description:**
+Deduplication and locking did not exclude overlapping processes mutating the same SQLite database and Monarch account:
+1. `SyncService` (`internal/application/service/sync_service.go`) held only an in-process per-provider `sync.Mutex`.
+2. CLI single-provider sync (`itemize <provider>`), multi-provider sync (`itemize sync`), and `itemize undo` executed directly against SQLite and Monarch without acquiring any cross-process lock.
+3. Because `TransactionClaims` snapshots SQLite at sync start and Monarch fetch → match → split → record spans remote API calls, an overlapping cron/CLI sync, `itemize undo`, or `itemize serve` job could observe the same unprocessed order and mutate the same Monarch transaction concurrently.
+
+**Test Case:**
+- `internal/application/service/sync_service_test.go` (`TestSyncService_CrossInstanceLiveLockExclusion`, `TestSyncService_LiveLockMetadataWithAccountAndIOErrorReleasesProviderMutex`)
+- `internal/infrastructure/procguard/lock_test.go` (`TestLockPathForDatabase`, `TestLockedError_Formatting`, `TestTryAcquire_ContentionMetadataAndRelease`, `TestTryAcquire_InvalidLockDirectoryReturnsError`, `TestTryAcquire_CorruptOrEmptyHolderMetadataFallsBackCleanly`, `TestLockFile_BlockingSerializesHolders`, `TestTryAcquire_MultiProcessContentionAndRelease`)
+- `internal/api/handlers/sync_test.go` (`TestSyncHandler_CrossProcessLockConflictReturns409AndAllowsDryRun`)
+- `internal/cli/lock_contention_test.go` (`TestCLI_CrossProcessLockContention`)
+- `internal/infrastructure/telemetry/telemetry_test.go` (`TestClassifyErrorKind`)
+
+**Root Cause:**
+Cross-process file locking existed only inside `internal/infrastructure/credentials` for credential files and was never shared or wired into live sync or undo entry points.
+
+**Fix Applied:**
+- Added `internal/infrastructure/procguard` (`flock_unix.go`, `flock_windows.go`, `lock.go`) providing shared cross-platform OS file locking (`LockFile`, `TryLockFile`, `UnlockFile` with Unix `EINTR` retry and Windows `LockFileEx` at a high byte offset so holder metadata remains readable) and non-blocking database-keyed `TryAcquire(dbPath, operation)` returning `*LockedError` (wrapping `ErrLocked`) with holder PID and operation. Lock path normalization resolves symlinks (including dangling symlinks and symlinked parent directories), strips SQLite `file:` URI queries/fragments and Windows drive prefixes, and returns a no-op guard for empty or in-memory SQLite paths.
+- Refactored `internal/infrastructure/credentials/flock.go` to reuse `procguard.LockFile`/`UnlockFile`, removing duplicate OS syscall files.
+- Wired `procguard.TryAcquire` into live (non-dry-run) `SyncService.StartSync`/`runSyncJob` (releasing the cross-process lock before the in-process provider mutex when the worker exits and mapping contention to `ErrSyncAlreadyRunning` → HTTP `409 Conflict`), `defaultRunProviderSync`, `defaultRunMultiSync`, and `RunUndoWithConfig`, leaving dry-run and read-only commands (`status`, `history`, `doctor`, `-dry-run`) unblocked.
+- Classified `procguard.ErrLocked` as `lock_conflict` in `telemetry.ClassifyErrorKindForProvider` (avoiding Sentry noise and giving `-json` a structured error kind), omitted the irrelevant `itemize doctor` hint on lock errors in `FprintSyncError`, and ignored `*.db.lock` sidecar files in `.gitignore`.
+
+**Verification:**
+- `TestSyncService_CrossInstanceLiveLockExclusion` failed before the fix and passes alongside all new multi-process and unit tests under `go test -race ./...`, cross-OS builds, `make check-fmt`, `make lint`, and `make vet`.
+
+---
+
 ### 2026-12-10: Inverted `MONARCH_COOKIE` env precedence, always-skipping `TestLoadFromYAML`, host `$HOME` leakage, and dead config fields (issue #220)
 
 **Description:**

@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -539,7 +540,7 @@ func FprintSyncError(w io.Writer, prefix, provider, account, cookieFile string, 
 	if fix != "" {
 		_, _ = fmt.Fprintf(w, "  %s %s\n", st.wrap(ansiBold, "Fix:"), fix)
 	}
-	if !strings.Contains(err.Error(), "itemize doctor") {
+	if !errors.Is(err, procguard.ErrLocked) && !strings.Contains(err.Error(), "itemize doctor") {
 		_, _ = fmt.Fprintf(w, "  %s run 'itemize doctor' to check Monarch and all provider logins\n", st.wrap(ansiBold, "Tip:"))
 	}
 }

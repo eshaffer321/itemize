@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/version"
 	"github.com/getsentry/sentry-go"
 )
@@ -327,6 +328,9 @@ func ClassifyErrorKindForProvider(err error, provider string) string {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return "canceled"
+	}
+	if errors.Is(err, procguard.ErrLocked) {
+		return "lock_conflict"
 	}
 	if sync.IsMonarchAuthError(err) {
 		return "monarch_auth"

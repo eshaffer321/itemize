@@ -1,12 +1,11 @@
-//go:build !windows
-
 package credentials
 
 import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
+
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 func lockFileCrossProcess(path string) (func(), error) {
@@ -19,12 +18,12 @@ func lockFileCrossProcess(path string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", lockPath, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+	if err := procguard.LockFile(f); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("lock file %s: %w", lockPath, err)
 	}
 	return func() {
-		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = procguard.UnlockFile(f)
 		_ = f.Close()
 	}, nil
 }

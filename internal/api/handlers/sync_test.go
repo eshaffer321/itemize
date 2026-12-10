@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
@@ -279,4 +281,59 @@ func TestSyncHandler_ErrorStatusCodes(t *testing.T) {
 			return len(svc.ListActiveSyncJobs()) == 0
 		}, time.Second, 10*time.Millisecond)
 	})
+}
+
+func TestSyncHandler_CrossProcessLockConflictReturns409AndAllowsDryRun(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+	started := make(chan struct{}, 2)
+	svc := service.NewSyncService(&config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}, nil, nil, nil, map[string]service.ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			started <- struct{}{}
+			return nil, errors.New("intentional test stop")
+		},
+	})
+	h := NewSyncHandler(svc)
+
+	externalLock, err := procguard.TryAcquire(dbPath, "walmart")
+	require.NoError(t, err)
+	defer externalLock.Release()
+
+	// Live sync fails fast with 409 sync_conflict naming the external holder.
+	liveReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":false}`))
+	liveReq.Header.Set("Content-Type", "application/json")
+	liveRec := httptest.NewRecorder()
+	h.StartSync(liveRec, liveReq)
+	require.Equal(t, http.StatusConflict, liveRec.Code)
+
+	var conflictErr dto.APIError
+	require.NoError(t, json.NewDecoder(liveRec.Body).Decode(&conflictErr))
+	assert.Equal(t, "sync_conflict", conflictErr.Code)
+	assert.Contains(t, conflictErr.Message, "walmart")
+
+	// Dry-run sync is not blocked by the external live database lock.
+	dryReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+	dryReq.Header.Set("Content-Type", "application/json")
+	dryRec := httptest.NewRecorder()
+	h.StartSync(dryRec, dryReq)
+	require.Equal(t, http.StatusAccepted, dryRec.Code)
+	<-started
+	require.Eventually(t, func() bool {
+		return len(svc.ListActiveSyncJobs()) == 0
+	}, time.Second, 10*time.Millisecond)
+
+	// Once the external lock is released, live sync succeeds.
+	externalLock.Release()
+	require.Eventually(t, func() bool {
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":false}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.StartSync(rec, req)
+		return rec.Code == http.StatusAccepted
+	}, time.Second, 10*time.Millisecond)
+	<-started
+	require.Eventually(t, func() bool {
+		return len(svc.ListActiveSyncJobs()) == 0
+	}, time.Second, 10*time.Millisecond)
 }

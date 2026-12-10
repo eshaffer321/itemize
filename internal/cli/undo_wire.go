@@ -9,6 +9,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	undosvc "github.com/eshaffer321/itemize/internal/application/undo"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -28,6 +29,14 @@ func RunUndoWithConfig(ctx context.Context, cfg *config.Config, logger *slog.Log
 	}
 	if !parsed.dryRun && !parsed.yes && !isReaderTerminal(in) {
 		return fmt.Errorf("undo: stdin is not a terminal; pass -yes to apply without confirmation or -dry-run to preview")
+	}
+
+	if !parsed.dryRun {
+		lock, err := procguard.TryAcquire(cfg.Storage.DatabasePath, "undo")
+		if err != nil {
+			return fmt.Errorf("undo: %w", err)
+		}
+		defer lock.Release()
 	}
 
 	store, err := storage.NewStorage(cfg.Storage.DatabasePath)

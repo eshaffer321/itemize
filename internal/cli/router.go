@@ -19,6 +19,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
 	"github.com/eshaffer321/itemize/internal/version"
@@ -999,6 +1000,14 @@ func defaultRunMultiSync(
 	rootLogger *slog.Logger,
 	out io.Writer,
 ) (*sync.MultiRunResult, error) {
+	if !flags.DryRun {
+		lock, err := procguard.TryAcquire(cfg.Storage.DatabasePath, "sync")
+		if err != nil {
+			return nil, &stagedError{stage: "lock", err: err}
+		}
+		defer lock.Release()
+	}
+
 	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
 	if err != nil {
 		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize storage: %w", err)}
@@ -1086,6 +1095,18 @@ func defaultRunProviderSync(
 	in io.Reader,
 	out io.Writer,
 ) (*sync.Result, error) {
+	if !flags.DryRun {
+		op := providerName
+		if account != "" {
+			op += ":" + account
+		}
+		lock, err := procguard.TryAcquire(cfg.Storage.DatabasePath, op)
+		if err != nil {
+			return nil, &stagedError{stage: "lock", err: err}
+		}
+		defer lock.Release()
+	}
+
 	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
 	if err != nil {
 		return nil, &stagedError{stage: "init", err: fmt.Errorf("failed to initialize storage: %w", err)}
