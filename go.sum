@@ -8,8 +8,8 @@ github.com/daslicious/target-go v0.1.2 h1:2mgbneyQE40IpQ1CWujCDiVBN45lI73NJFi+Rs
 github.com/daslicious/target-go v0.1.2/go.mod h1:TcfBvr8q3AT0HBPZ5cd6t+Rkw5DoH4UGo4jyMyVEDhg=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=
 github.com/dustin/go-humanize v1.1.0/go.mod h1:hc1CvRkJMsgxqjmjMQF3QNRAZBwY8AXBAzKYoSX9sFI=
-github.com/eshaffer321/amazon-go v0.5.0 h1:9/NZpZ55afx9OM9+ymaTUVU0oscLABlvHpIAyBViM5M=
-github.com/eshaffer321/amazon-go v0.5.0/go.mod h1:4nXAvyIk9EvcAAe/oTA66izwLdu0LAoyEp3A24nAaBs=
+github.com/eshaffer321/amazon-go v0.6.0 h1:FLxmgOQYZZciYZ9H3p99YjRjDu9LY2iUjYH1v+UZl1Y=
+github.com/eshaffer321/amazon-go v0.6.0/go.mod h1:4nXAvyIk9EvcAAe/oTA66izwLdu0LAoyEp3A24nAaBs=
 github.com/eshaffer321/costco-go v0.3.16 h1:pOk/ObYCVftLh+7mW/blZhLE9imoxW7odAjGfv/Rqwo=
 github.com/eshaffer321/costco-go v0.3.16/go.mod h1:VsTrDdU3pQd1FRJbry3ROO2sCNf87LQBLFR//uxr+4Q=
 github.com/eshaffer321/monarch-go/v2 v2.3.0 h1:Zesq/JIuCCrKMlOv8nzm1QBzBLpH3Gtxh2SsD76Tcms=

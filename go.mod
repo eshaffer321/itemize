@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/PuerkitoBio/goquery v1.14.0
 	github.com/daslicious/target-go v0.1.2
-	github.com/eshaffer321/amazon-go v0.5.0
+	github.com/eshaffer321/amazon-go v0.6.0
 	github.com/eshaffer321/costco-go v0.3.16
 	github.com/eshaffer321/monarch-go/v2 v2.3.0
 	github.com/eshaffer321/walmart-client-go/v2 v2.2.1
