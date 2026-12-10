@@ -382,7 +382,7 @@ func savedOpenAIKeyMatchesEndpoint(effectiveBaseURLRaw, savedBaseURLRaw string) 
 	}
 	return strings.EqualFold(u1.Scheme, u2.Scheme) &&
 		strings.EqualFold(u1.Host, u2.Host) &&
-		u1.Path == u2.Path &&
+		u1.EscapedPath() == u2.EscapedPath() &&
 		u1.RawQuery == u2.RawQuery
 }
 

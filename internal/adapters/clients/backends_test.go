@@ -792,6 +792,29 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 		require.NoError(t, checkErr)
 		assert.Equal(t, "custom endpoint configured (offline)", detailMismatch)
 		assert.Equal(t, CredentialSourceEnv, resMismatch.Source)
+
+		// Saved key must bind to EscapedPath so percent-encoded separators cannot cross-match decoded paths.
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-encoded-proxy",
+			BaseURL:  "https://my-proxy.example/tenant%2Fblue/v1",
+		}))
+		t.Setenv("OPENAI_BASE_URL", "https://my-proxy.example/tenant%2Fblue/v1/")
+		resEncMatch, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		detailEncMatch, checkErr := resEncMatch.Backend.CheckOffline()
+		require.NoError(t, checkErr)
+		assert.Equal(t, "key configured (offline)", detailEncMatch)
+		assert.Equal(t, CredentialSourceAuthStore, resEncMatch.Source)
+
+		t.Setenv("OPENAI_BASE_URL", "https://my-proxy.example/tenant/blue/v1")
+		resEncMismatch, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		detailEncMismatch, checkErr := resEncMismatch.Backend.CheckOffline()
+		require.NoError(t, checkErr)
+		assert.Equal(t, "custom endpoint configured (offline)", detailEncMismatch)
+		assert.Equal(t, CredentialSourceEnv, resEncMismatch.Source)
 	})
 
 	t.Run("openai-decisions ignores stored chat Model fallback on default endpoint", func(t *testing.T) {
