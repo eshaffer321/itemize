@@ -111,30 +111,54 @@ func (s *Server) setupMiddleware() {
 	s.router.Use(middleware.Logging(s.logger))
 
 	corsConfig := middleware.CORSConfig{
-		AllowedOrigins: s.effectiveAllowedOrigins(),
+		AllowedOrigins: s.config.AllowedOrigins,
 		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
+		SameOrigin:     s.sameOrigin,
 	}
 	s.router.Use(middleware.CORS(corsConfig))
 }
 
-// effectiveAllowedOrigins combines configured AllowedOrigins with the exact
-// same-origin loopback URL for the server's configured bind host and port.
+// sameOrigin returns the canonical HTTP origin for the server's bound loopback
+// address, or empty when binding non-loopback or before an ephemeral port binds.
 // Unbound loopback aliases (such as [::1] or localhost when bound to 127.0.0.1)
-// are intentionally excluded because a separate local process can bind them.
-func (s *Server) effectiveAllowedOrigins() []string {
-	origins := make([]string, 0, len(s.config.AllowedOrigins)+1)
-	origins = append(origins, s.config.AllowedOrigins...)
-	if s.config.Port <= 0 || !IsLoopbackHost(s.config.Host) {
-		return origins
+// are never derived because a separate local process can bind them.
+func (s *Server) sameOrigin() string {
+	if !IsLoopbackHost(s.config.Host) {
+		return ""
 	}
+	if s.config.Port > 0 {
+		return canonicalLoopbackOrigin(s.config.Host, s.config.Port)
+	}
+	addr := s.BoundAddr()
+	if addr == "" {
+		return ""
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 {
+		return ""
+	}
+	return canonicalLoopbackOrigin(host, port)
+}
 
-	host := normalizeHost(s.config.Host)
-	if strings.EqualFold(host, "localhost") {
-		host = "localhost"
+func canonicalLoopbackOrigin(host string, port int) string {
+	h := normalizeHost(host)
+	if strings.EqualFold(h, "localhost") {
+		h = "localhost"
+	} else if addr, err := netip.ParseAddr(h); err == nil {
+		h = addr.Unmap().String()
 	}
-	origins = append(origins, "http://"+net.JoinHostPort(host, strconv.Itoa(s.config.Port)))
-	return origins
+	if port == 80 {
+		if strings.Contains(h, ":") {
+			return "http://[" + h + "]"
+		}
+		return "http://" + h
+	}
+	return "http://" + net.JoinHostPort(h, strconv.Itoa(port))
 }
 
 // setupRoutes configures all API routes.

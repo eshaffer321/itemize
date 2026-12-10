@@ -309,4 +309,26 @@ func TestCORS_StateChangingCrossOriginProtection(t *testing.T) {
 			assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
 		}
 	})
+
+	t.Run("admits SameOrigin on unsafe methods without emitting cross-origin CORS headers", func(t *testing.T) {
+		sameOriginCfg := cfg
+		sameOriginCfg.SameOrigin = func() string { return "http://127.0.0.1:8085" }
+
+		called := false
+		wrapped := middleware.CORS(sameOriginCfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusAccepted)
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", nil)
+		req.Header.Set("Origin", "http://127.0.0.1:8085")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+
+		wrapped.ServeHTTP(rec, req)
+
+		assert.True(t, called)
+		assert.Equal(t, http.StatusAccepted, rec.Code)
+		assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+	})
 }

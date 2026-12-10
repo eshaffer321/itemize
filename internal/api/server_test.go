@@ -407,9 +407,10 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 			name         string
 			origin       string
 			secFetchSite string
+			wantACAO     string
 		}{
-			{name: "same-origin 127.0.0.1", origin: "http://127.0.0.1:8085", secFetchSite: "same-origin"},
-			{name: "configured dev origin with cross-site fetch metadata", origin: "http://localhost:3000", secFetchSite: "cross-site"},
+			{name: "same-origin 127.0.0.1 (no cross-origin ACAO)", origin: "http://127.0.0.1:8085", secFetchSite: "same-origin", wantACAO: ""},
+			{name: "configured dev origin with cross-site fetch metadata", origin: "http://localhost:3000", secFetchSite: "cross-site", wantACAO: "http://localhost:3000"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				done := make(chan struct{}, 1)
@@ -427,7 +428,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 				server.Router().ServeHTTP(rec, req)
 
 				require.Equal(t, http.StatusAccepted, rec.Code)
-				assert.Equal(t, tc.origin, rec.Header().Get("Access-Control-Allow-Origin"))
+				assert.Equal(t, tc.wantACAO, rec.Header().Get("Access-Control-Allow-Origin"))
 				<-done
 				require.Eventually(t, func() bool {
 					return len(svc.ListActiveSyncJobs()) == 0
@@ -493,6 +494,34 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 				rejectedOrigin: "http://127.0.0.1:8085",
 			},
 			{
+				name:           "expanded IPv6 loopback canonicalizes to [::1]",
+				host:           "0:0:0:0:0:0:0:1",
+				port:           8085,
+				allowedOrigin:  "http://[::1]:8085",
+				rejectedOrigin: "http://[0:0:0:0:0:0:0:1]:8085",
+			},
+			{
+				name:           "IPv4-mapped IPv6 loopback canonicalizes to 127.0.0.1",
+				host:           "::ffff:127.0.0.1",
+				port:           8085,
+				allowedOrigin:  "http://127.0.0.1:8085",
+				rejectedOrigin: "http://[::1]:8085",
+			},
+			{
+				name:           "HTTP default port 80 omits :80 for IPv4 loopback",
+				host:           "127.0.0.1",
+				port:           80,
+				allowedOrigin:  "http://127.0.0.1",
+				rejectedOrigin: "http://127.0.0.1:80",
+			},
+			{
+				name:           "HTTP default port 80 omits :80 for IPv6 loopback",
+				host:           "::1",
+				port:           80,
+				allowedOrigin:  "http://[::1]",
+				rejectedOrigin: "http://[::1]:80",
+			},
+			{
 				name:           "localhost bind allows localhost and rejects 127.0.0.1",
 				host:           "LOCALHOST",
 				port:           8085,
@@ -513,7 +542,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 				rejectedOrigin: "http://0.0.0.0:8085",
 			},
 			{
-				name:           "zero port derives no same-origin entry",
+				name:           "zero port before Start derives no same-origin entry",
 				host:           "127.0.0.1",
 				port:           0,
 				rejectedOrigin: "http://127.0.0.1:0",
@@ -537,6 +566,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 				rejRec := httptest.NewRecorder()
 				srv.Router().ServeHTTP(rejRec, rejReq)
 				assert.Equal(t, http.StatusForbidden, rejRec.Code)
+				assert.Empty(t, rejRec.Header().Get("Access-Control-Allow-Origin"))
 
 				if tc.allowedOrigin != "" {
 					okReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
@@ -545,7 +575,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 					okRec := httptest.NewRecorder()
 					srv.Router().ServeHTTP(okRec, okReq)
 					require.Equal(t, http.StatusAccepted, okRec.Code)
-					assert.Equal(t, tc.allowedOrigin, okRec.Header().Get("Access-Control-Allow-Origin"))
+					assert.Empty(t, okRec.Header().Get("Access-Control-Allow-Origin"))
 					<-done
 					require.Eventually(t, func() bool {
 						return len(svc.ListActiveSyncJobs()) == 0
@@ -553,5 +583,58 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("admits actual canonical same-origin after Start binds an OS-assigned port 0", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+		done := make(chan struct{}, 1)
+		svc := service.NewSyncService(&config.Config{}, nil, repo, logger, map[string]service.ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				done <- struct{}{}
+				return nil, errors.New("stop")
+			},
+		})
+		srv := api.NewServer(api.Config{Host: "127.0.0.1", Port: 0}, repo, svc, nil, logger)
+
+		errCh := make(chan error, 1)
+		go func() {
+			errCh <- srv.Start()
+		}()
+		require.Eventually(t, func() bool {
+			return srv.BoundAddr() != ""
+		}, 2*time.Second, 10*time.Millisecond)
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(ctx)
+			<-errCh
+		})
+
+		sameOrigin := "http://" + srv.BoundAddr()
+		okReq, err := http.NewRequest(http.MethodPost, sameOrigin+"/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		require.NoError(t, err)
+		okReq.Header.Set("Origin", sameOrigin)
+		okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+		okReq.Header.Set("Content-Type", "application/json")
+		okResp, err := http.DefaultClient.Do(okReq)
+		require.NoError(t, err)
+		defer okResp.Body.Close()
+
+		require.Equal(t, http.StatusAccepted, okResp.StatusCode)
+		assert.Empty(t, okResp.Header.Get("Access-Control-Allow-Origin"))
+		<-done
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, time.Second, 10*time.Millisecond)
+
+		evilReq, err := http.NewRequest(http.MethodPost, sameOrigin+"/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+		require.NoError(t, err)
+		evilReq.Header.Set("Origin", "https://evil.example")
+		evilReq.Header.Set("Content-Type", "application/json")
+		evilResp, err := http.DefaultClient.Do(evilReq)
+		require.NoError(t, err)
+		defer evilResp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, evilResp.StatusCode)
 	})
 }

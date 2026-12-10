@@ -12,6 +12,10 @@ type CORSConfig struct {
 	AllowedOrigins []string
 	AllowedMethods []string
 	AllowedHeaders []string
+	// SameOrigin optionally returns the server's own canonical origin. Matching
+	// origins are admitted on state-changing requests without emitting cross-origin
+	// CORS response headers.
+	SameOrigin func() string
 }
 
 // DefaultCORSConfig returns sensible defaults for local development.
@@ -59,7 +63,8 @@ func CORS(cfg CORSConfig) func(http.Handler) http.Handler {
 			}
 
 			if !isSafeMethod(r.Method) {
-				if len(origins) > 1 || (len(origins) == 1 && !originAllowed) {
+				isSameOrigin := origin != "" && cfg.SameOrigin != nil && origin == cfg.SameOrigin()
+				if len(origins) > 1 || (len(origins) == 1 && !originAllowed && !isSameOrigin) {
 					dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("cross-origin request forbidden"))
 					return
 				}
