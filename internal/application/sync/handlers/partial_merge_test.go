@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"strings"
@@ -122,7 +123,7 @@ func assertStoppedAfterPartialMerge(t *testing.T, e *mergeEnv, res *ProcessResul
 // nextSync is the context the orchestrator gives the handler on the sync after
 // one that recorded merge: present are the merge's transactions Monarch still has.
 func nextSync(merge UnfinishedMerge, present ...*monarch.Transaction) context.Context {
-	return WithUnfinishedMerge(context.Background(), merge, byID(present...))
+	return WithUnfinishedMerge(context.Background(), merge, byID(present...), nil)
 }
 
 var mergeItems = []providers.OrderItem{
@@ -946,4 +947,118 @@ func byID(txns ...*monarch.Transaction) map[string]*monarch.Transaction {
 		}
 	}
 	return m
+}
+
+// Review (#217): an interactive review can take any time, so a recorded merge
+// is read from Monarch again once it's approved, and finished only if nothing
+// changed: what is deleted is what was checked.
+func TestRecordedMerge_RecheckedAfterReview(t *testing.T) {
+	now := time.Now()
+	for name, run := range map[string]func(ctx context.Context, e *mergeEnv, merged *monarch.Transaction, txns []*monarch.Transaction, review ReviewFunc) (*ProcessResult, error){
+		"walmart": func(ctx context.Context, e *mergeEnv, merged *monarch.Transaction, txns []*monarch.Transaction, review ReviewFunc) (*ProcessResult, error) {
+			order, _ := walmartThreeChargeOrder(now)
+			h := e.walmart()
+			h.SetReviewer(review, ReviewPolicy{})
+			return h.ProcessOrder(ctx, order, txns, map[string]bool{}, rvCategories, nil, false)
+		},
+		"amazon": func(ctx context.Context, e *mergeEnv, merged *monarch.Transaction, txns []*monarch.Transaction, review ReviewFunc) (*ProcessResult, error) {
+			order, _ := amazonThreeChargeOrder(now)
+			h := e.amazon()
+			h.SetReviewer(review, ReviewPolicy{})
+			return h.ProcessOrder(ctx, order, txns, map[string]bool{}, rvCategories, nil, false)
+		},
+	} {
+		for _, changed := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s changed=%v", name, changed), func(t *testing.T) {
+				merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote([]float64{50, 30, 20}), Date: toMonarchDate(now)}
+				leftover := &monarch.Transaction{ID: "t20", Amount: -20, Date: toMonarchDate(now.AddDate(0, 0, 2))}
+				merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100, Amounts: map[string]float64{"t20": -20}}
+				e := newMergeEnv()
+				reviewed, refreshedAfter := false, false
+				refresh := func(context.Context) (map[string]*monarch.Transaction, error) {
+					refreshedAfter = reviewed
+					now := *leftover
+					if reviewed && changed {
+						now.Amount = 20 // corrected into a credit while the review was open
+					}
+					return byID(merged, &now), nil
+				}
+				review := func(context.Context, ReviewRequest) (ReviewDecision, error) {
+					reviewed = true
+					return ReviewDecision{Action: ReviewApprove}, nil
+				}
+				ctx := WithUnfinishedMerge(context.Background(), merge, byID(merged, leftover), refresh)
+
+				res, err := run(ctx, e, merged, []*monarch.Transaction{merged, leftover}, review)
+
+				require.True(t, reviewed)
+				assert.True(t, refreshedAfter, "read again after the review")
+				if changed {
+					require.Error(t, err)
+					assert.Contains(t, err.Error(), "t20")
+					assert.Nil(t, res)
+					assert.Empty(t, e.merger.calls, "nothing deleted")
+					assert.Empty(t, e.mon.updateSplits)
+					return
+				}
+				require.NoError(t, err)
+				assert.True(t, res.Processed, res.SkipReason)
+				require.Len(t, e.merger.calls, 1)
+				assert.Equal(t, []string{"t50", "t20"}, e.merger.calls[0])
+			})
+		}
+	}
+}
+
+// Review (#217): any change to the recorded merge during review stops the
+// order, not only one the checks before a merge would refuse: a leftover
+// deleted or split meanwhile means the reviewed proposal is not what would be
+// written. Without a review, the merge isn't read again.
+func TestRecordedMerge_RecheckStopsOnAnyChange(t *testing.T) {
+	now := time.Now()
+	order, _ := walmartThreeChargeOrder(now)
+	merged := &monarch.Transaction{ID: "t50", Amount: -100, Notes: MergeNote([]float64{50, 30, 20}), Date: toMonarchDate(now)}
+	leftover := &monarch.Transaction{ID: "t20", Amount: -20, Date: toMonarchDate(now.AddDate(0, 0, 2))}
+	merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t20"}, Total: 100, Amounts: map[string]float64{"t20": -20}}
+	split := *leftover
+	split.HasSplits = true
+
+	for name, after := range map[string]map[string]*monarch.Transaction{
+		"leftover deleted": byID(merged),
+		"leftover split":   byID(merged, &split),
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newMergeEnv()
+			h := e.walmart()
+			h.SetReviewer(func(context.Context, ReviewRequest) (ReviewDecision, error) {
+				return ReviewDecision{Action: ReviewApprove}, nil
+			}, ReviewPolicy{})
+			refresh := func(context.Context) (map[string]*monarch.Transaction, error) { return after, nil }
+			ctx := WithUnfinishedMerge(context.Background(), merge, byID(merged, leftover), refresh)
+
+			res, err := h.ProcessOrder(ctx, order, []*monarch.Transaction{merged, leftover}, map[string]bool{}, rvCategories, nil, false)
+
+			require.Error(t, err)
+			assert.Nil(t, res)
+			assert.Empty(t, e.merger.calls)
+			assert.Empty(t, e.mon.updateSplits)
+		})
+	}
+
+	t.Run("no review", func(t *testing.T) {
+		e := newMergeEnv()
+		reads := 0
+		refresh := func(context.Context) (map[string]*monarch.Transaction, error) {
+			reads++
+			return byID(merged), nil
+		}
+		ctx := WithUnfinishedMerge(context.Background(), merge, byID(merged, leftover), refresh)
+
+		res, err := e.walmart().ProcessOrder(ctx, order, []*monarch.Transaction{merged, leftover}, map[string]bool{}, rvCategories, nil, false)
+
+		require.NoError(t, err)
+		assert.True(t, res.Processed, res.SkipReason)
+		assert.Zero(t, reads)
+		require.Len(t, e.merger.calls, 1)
+	})
 }

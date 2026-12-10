@@ -249,6 +249,7 @@ func (h *AmazonHandler) ProcessOrder(
 	if err != nil {
 		return nil, err
 	}
+	recorded := resumed // finished by ID, so read again after a review (recheckRecordedMerge)
 	var reportedTxns []*monarch.Transaction
 	reportedFound := 0
 	if resumed == nil && chargesCoverOrder {
@@ -494,6 +495,9 @@ func (h *AmazonHandler) ProcessOrder(
 		}
 		if skip != nil {
 			return skip, nil
+		}
+		if err := h.recheckRecordedMerge(ctx, h.logger, usedTxnIDs, recorded); err != nil {
+			return nil, err
 		}
 		if err := consolidate(); err != nil {
 			return nil, err

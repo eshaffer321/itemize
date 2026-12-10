@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -84,10 +83,7 @@ func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Ord
 		if len(started) == 0 {
 			continue
 		}
-		details, err := o.reconciliationClient.GetTransaction(ctx, snapshot.TransactionID)
-		if errors.Is(err, monarch.ErrNotFound) {
-			continue
-		}
+		details, err := o.transactionByID(ctx, snapshot.TransactionID, nil)
 		if err != nil {
 			return nil, nil, fmt.Errorf("check started split on transaction %s: %w", snapshot.TransactionID, err)
 		}

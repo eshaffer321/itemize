@@ -107,6 +107,8 @@ func TestRecordedMerge_ChangedLeftoverStops(t *testing.T) {
 		"now a credit, no amounts stored": {nil, with(20)},
 		"now zero, no amounts stored":     {nil, with(0)},
 		"another amount":                  {recorded, with(-15)},
+		"a cent more":                     {recorded, with(-20.01)},
+		"a cent less":                     {recorded, with(-19.99)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			merge := UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}, Total: 100, Amounts: tc.amounts}
@@ -174,16 +176,16 @@ func TestRecordedMerge_FollowsRedirectedCharges(t *testing.T) {
 	posted.ID = "t20b"
 	present := map[string]*monarch.Transaction{"t50": primary, "t30": txns[1], "t20": &posted}
 
-	set, err := recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), nil, map[string]bool{})
+	set, err := recordedMerge(WithUnfinishedMerge(context.Background(), merge, present, nil), nil, map[string]bool{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"t50", "t30", "t20b"}, transactionIDs(set))
 
-	_, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), nil, map[string]bool{"t20b": true})
+	_, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present, nil), nil, map[string]bool{"t20b": true})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "t20b")
 
 	present["t30"] = &posted
-	set, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present), nil, map[string]bool{})
+	set, err = recordedMerge(WithUnfinishedMerge(context.Background(), merge, present, nil), nil, map[string]bool{})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"t50", "t20b"}, transactionIDs(set), "two recorded IDs that lead to one transaction delete it once")
 }

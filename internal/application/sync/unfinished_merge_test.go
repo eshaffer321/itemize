@@ -794,3 +794,32 @@ func TestUnfinishedMerge_CorrectedLeftoverIsNotDeleted(t *testing.T) {
 		})
 	}
 }
+
+// Review (#217): the next sync reads the recorded merge from Monarch again
+// after an interactive review, so a leftover corrected while the review was
+// open isn't deleted.
+func TestUnfinishedMerge_LeftoverCorrectedDuringReviewIsNotDeleted(t *testing.T) {
+	e := newUnfinishedMergeEnv(t)
+	require.Error(t, e.sync(t, Options{}))
+	e.txSvc.undeletable = nil
+
+	reviewed := false
+	review := func(context.Context, handlers.ReviewRequest) (handlers.ReviewDecision, error) {
+		reviewed = true
+		corrected := *e.txSvc.txns["t20"]
+		corrected.Amount = 20
+		e.txSvc.txns["t20"] = &corrected
+		return handlers.ReviewDecision{Action: handlers.ReviewApprove}, nil
+	}
+
+	opts := Options{Reviewer: review}
+	e.orch.configureReview(opts) // as Run does
+	require.Error(t, e.sync(t, opts))
+
+	assert.True(t, reviewed)
+	assert.Equal(t, []string{"t30"}, e.txSvc.deleted, "t20 is left for the user")
+	assert.Empty(t, e.txSvc.splits)
+	_, info := e.record(t)
+	require.NotNil(t, info)
+	assert.True(t, info.UnfinishedMerge)
+}

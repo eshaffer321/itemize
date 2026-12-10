@@ -99,15 +99,21 @@ type unfinishedMergeKey struct{}
 type recordedMergeState struct {
 	merge   UnfinishedMerge
 	present map[string]*monarch.Transaction
+	refresh RefreshFunc
 }
+
+// RefreshFunc reads a recorded merge's transactions from Monarch again, keyed
+// like WithUnfinishedMerge's present, for a check right before they are
+// deleted.
+type RefreshFunc func(ctx context.Context) (map[string]*monarch.Transaction, error)
 
 // WithUnfinishedMerge passes a handler the unfinished merge recorded with the
 // order's last failure, and present: each of its recorded IDs that Monarch
 // still has, mapped to that transaction as it is now (a pending one that
 // posted since carries its new ID). A recorded charge not in present has been
 // deleted.
-func WithUnfinishedMerge(ctx context.Context, merge UnfinishedMerge, present map[string]*monarch.Transaction) context.Context {
-	state := recordedMergeState{merge: merge, present: make(map[string]*monarch.Transaction, len(present))}
+func WithUnfinishedMerge(ctx context.Context, merge UnfinishedMerge, present map[string]*monarch.Transaction, refresh RefreshFunc) context.Context {
+	state := recordedMergeState{merge: merge, present: make(map[string]*monarch.Transaction, len(present)), refresh: refresh}
 	for id, txn := range present {
 		if txn != nil {
 			state.present[id] = txn
@@ -274,13 +280,13 @@ func changedMerge(logger *slog.Logger, merged *monarch.Transaction, leftovers []
 
 // changedCharge describes how leftover, recorded as recordedID, is no longer
 // the charge that went into the merged transaction, or returns "" if it still
-// is: a charge of the amount recorded with the merge, to the cent, or any
+// is: a charge of the amount recorded with the merge, in whole cents, or any
 // charge when no amount was recorded.
 func changedCharge(leftover *monarch.Transaction, amounts map[string]float64, recordedID string) string {
 	if leftover.Amount >= 0 {
 		return fmt.Sprintf("a credit of $%.2f", leftover.Amount)
 	}
-	if was, ok := amounts[recordedID]; ok && math.Abs(leftover.Amount-was) > 0.01+1e-9 {
+	if was, ok := amounts[recordedID]; ok && signedCents(leftover.Amount) != signedCents(was) {
 		return fmt.Sprintf("$%.2f, not the $%.2f it was when merged", math.Abs(leftover.Amount), math.Abs(was))
 	}
 	return ""
@@ -455,6 +461,57 @@ func searchDates(candidates [][]time.Time, i int) []time.Time {
 
 func without(values []float64, i int) []float64 {
 	return append(slices.Clone(values[:i]), values[i+1:]...)
+}
+
+// signedCents rounds amount to whole cents, keeping its sign.
+func signedCents(amount float64) int64 {
+	return int64(math.Round(amount * 100))
+}
+
+// recheckRecordedMerge reads set, a recorded merge to finish, from Monarch
+// again after an interactive review, which can take any time, so that the
+// charges deleted are the ones that were checked. Any change since stops the
+// order, keeping the record. It does nothing without a review, a leftover to
+// delete, or a way to read Monarch again.
+func (r *reviewer) recheckRecordedMerge(ctx context.Context, logger *slog.Logger, used map[string]bool, set []*monarch.Transaction) error {
+	state, ok := ctx.Value(unfinishedMergeKey{}).(recordedMergeState)
+	if !r.reviewing() || len(set) < 2 || !ok || state.refresh == nil {
+		return nil
+	}
+	present, err := state.refresh(ctx)
+	if err != nil {
+		return fmt.Errorf("read the unfinished merge into %s again after review: %w", set[0].ID, err)
+	}
+	others := make(map[string]bool, len(used)) // set is held for this order by now
+	for id, isUsed := range used {
+		others[id] = isUsed
+	}
+	for _, txn := range set {
+		delete(others, txn.ID)
+	}
+	fresh, err := recordedMerge(WithUnfinishedMerge(ctx, state.merge, present, nil), logger, others)
+	if err != nil {
+		return err
+	}
+	if !sameTransactions(fresh, set) {
+		return fmt.Errorf("the unfinished merge into %s changed in Monarch during review, so itemize won't finish it now: sync again", set[0].ID)
+	}
+	return nil
+}
+
+// sameTransactions reports whether a and b are the same transactions, in the
+// same order, with the same amounts to the cent, splits and pending state.
+func sameTransactions(a, b []*monarch.Transaction) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || signedCents(a[i].Amount) != signedCents(b[i].Amount) ||
+			a[i].HasSplits != b[i].HasSplits || a[i].Pending != b[i].Pending {
+			return false
+		}
+	}
+	return true
 }
 
 func cents(amount float64) int64 {

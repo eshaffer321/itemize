@@ -68,16 +68,25 @@ func (o *Orchestrator) withUnfinishedMerge(
 		return ctx, nil
 	}
 	ids := append([]string{info.ConsolidatedTransactionID}, info.UndeletedTransactionIDs...)
-	present := make(map[string]*monarch.Transaction, len(ids))
-	for _, id := range ids {
-		details, err := o.transactionByID(ctx, id, transactions)
-		if err != nil {
-			return ctx, fmt.Errorf("check transaction %s of the unfinished merge into %s: %w", id, info.ConsolidatedTransactionID, err)
+	lookup := func(ctx context.Context, list []*monarch.Transaction) (map[string]*monarch.Transaction, error) {
+		present := make(map[string]*monarch.Transaction, len(ids))
+		for _, id := range ids {
+			details, err := o.transactionByID(ctx, id, list)
+			if err != nil {
+				return nil, fmt.Errorf("check transaction %s of the unfinished merge into %s: %w", id, info.ConsolidatedTransactionID, err)
+			}
+			if details != nil && details.Transaction != nil {
+				present[id] = details.Transaction
+			}
 		}
-		if details != nil && details.Transaction != nil {
-			present[id] = details.Transaction
-		}
+		return present, nil
 	}
+	present, err := lookup(ctx, transactions)
+	if err != nil {
+		return ctx, err
+	}
+	// The check before deleting reads Monarch, not this run's list.
+	refresh := func(ctx context.Context) (map[string]*monarch.Transaction, error) { return lookup(ctx, nil) }
 	o.logger.Debug("Found unfinished multi-delivery merge",
 		"order_id", order.GetID(),
 		"merged_transaction_id", info.ConsolidatedTransactionID,
@@ -89,5 +98,5 @@ func (o *Orchestrator) withUnfinishedMerge(
 		Total:     info.MergedTotal,
 		Amounts:   info.UndeletedAmounts,
 	}
-	return handlers.WithUnfinishedMerge(ctx, merge, present), nil
+	return handlers.WithUnfinishedMerge(ctx, merge, present, refresh), nil
 }
