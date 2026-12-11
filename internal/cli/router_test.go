@@ -265,7 +265,7 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 			code, stdout, stderr := runTestCLI(t, r, []string{command}, "")
 			assert.Equal(t, ExitCodeOK, code)
 			var want bytes.Buffer
-			PrintUsage(&want)
+			require.NoError(t, PrintUsage(&want))
 			assert.Equal(t, want.String(), stdout)
 			assert.Empty(t, stderr)
 		})

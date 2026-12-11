@@ -20,7 +20,7 @@ Each bug fix entry should include:
 
 **Root Cause:** The top-level switch lacked a help case, so the help forms fell through to the unknown-provider branch, which returned the general error code.
 
-**Fix Applied:** Dispatch the three help forms to `PrintUsage` and exit 0 without loading config. Return the usage error code for unknown commands.
+**Fix Applied:** Dispatch the three help forms to `PrintUsage` and exit 0 without loading config. Return the usage error code for unknown commands. Propagate usage write failures for help commands with the general error exit code instead of reporting success. Assert the complete help text and cover a failing output writer in the router tests.
 
 **Reference:** #255.
 

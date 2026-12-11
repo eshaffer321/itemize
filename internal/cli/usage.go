@@ -7,11 +7,11 @@ import (
 
 // PrintUsage writes the top-level itemize CLI usage and environment variable
 // reference to w.
-func PrintUsage(w io.Writer) {
+func PrintUsage(w io.Writer) error {
 	if w == nil {
-		return
+		return nil
 	}
-	_, _ = fmt.Fprint(w, `Usage: itemize <command> [flags]
+	_, err := fmt.Fprint(w, `Usage: itemize <command> [flags]
 
 Commands:
   sync        Sync all enabled and configured providers & accounts
@@ -138,4 +138,5 @@ Exit Codes:
   2   Invalid CLI flag or usage error
   3   Authentication failure (expired MONARCH_COOKIE or retailer session) on sync/learn/undo/owners
 `)
+	return err
 }

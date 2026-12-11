@@ -171,7 +171,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	}
 
 	if len(args) == 0 {
-		PrintUsage(stdout)
+		_ = PrintUsage(stdout)
 		return 1
 	}
 
@@ -179,7 +179,9 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 
 	switch command {
 	case "help", "-h", "--help":
-		PrintUsage(stdout)
+		if err := PrintUsage(stdout); err != nil {
+			return errorf(stderr, "could not write usage: %v", err)
+		}
 		return ExitCodeOK
 	case "version", "-version", "--version":
 		_, _ = fmt.Fprintln(stdout, r.deps.VersionString())
@@ -203,7 +205,9 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return 0
 	case "cache":
 		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
-			PrintUsage(stdout)
+			if err := PrintUsage(stdout); err != nil {
+				return errorf(stderr, "could not write usage: %v", err)
+			}
 			return ExitCodeOK
 		}
 		cfg := r.deps.LoadConfig()
@@ -464,7 +468,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		return r.runProvider(ctx, command, rest, stdin, stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stdout, "Unknown provider: %s\n", command)
-		PrintUsage(stdout)
+		_ = PrintUsage(stdout)
 		return ExitCodeUsage
 	}
 }
