@@ -144,6 +144,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 
 ### LLM backend selection
 
+- **`itemize init` (recommended interactive setup):** Auto-detects locally running Ollama/LM Studio servers, supports 1-click ChatGPT (SIWC) and OpenRouter OAuth login, and validates Anthropic, OpenAI, or Google AI Studio API keys before saving to the OS keyring or `0600` file credential store (pass `-no-browser` on headless hosts).
 - Only `OPENAI_API_KEY` (or `OPENAI_APIKEY`) or custom `OPENAI_BASE_URL` (`openai.base_url`) set -> uses OpenAI / OpenAI-compatible endpoint (default model `gpt-6-luna`). When targeting a custom `OPENAI_BASE_URL` (such as Ollama at `http://localhost:11434/v1`, LM Studio, or llama.cpp), `OPENAI_API_KEY` is optional; set `OPENAI_MODEL` to the local model name.
 - Only `ANTHROPIC_API_KEY` (or `CLAUDE_API_KEY`) set -> uses Anthropic Claude (default model `claude-haiku-4-5`).
 - Both OpenAI and Anthropic configured -> defaults to OpenAI unless `CATEGORIZER_PROVIDER=anthropic` (or `categorizer.provider: "anthropic"`) is set.
@@ -156,7 +157,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
   - **Data-use note:** On the Google AI Studio free tier, prompts and responses (receipt item names) may be used by Google to improve its products. Enable paid billing in Google AI Studio if you want Google's paid-tier data-handling terms (prompts not used for training).
   - **Google AI Pro / Ultra subscribers:** Eligible subscribers receive monthly Google Cloud / AI developer credits that can offset paid-tier Gemini API usage if you opt out of the free tier.
 - `CATEGORIZER_PROVIDER=openai-decisions` (or `categorizer.provider: "openai-decisions"`) -> uses OpenAI's Decisions API (`POST /v1/decisions`, default model `gpt-6-luna`, overridable via `OPENAI_DECISIONS_MODEL` / `openai.decisions_model`) with per-item choice probabilities and explicit review support. Review threshold defaults to `0.46` when explicit review is enabled (`0.70` when `categorizer.explicit_review: false`, vs `0.75` on chat backends); override with `categorizer.review_threshold` or `CATEGORIZER_REVIEW_THRESHOLD`.
-- `CATEGORIZER_PROVIDER=claude-cli` (or `categorizer.provider: "claude-cli"`) -> invokes your locally installed `claude` CLI (`claude -p --output-format json`) with zero API keys required (uses your local Claude Code sign-in; override model with `CLAUDE_CLI_MODEL` or binary with `CLAUDE_CLI_BINARY`).
+- `CATEGORIZER_PROVIDER=claude-cli` (or `categorizer.provider: "claude-cli"`) -> invokes your locally installed `claude` CLI (`claude -p --output-format json`) with zero API keys required (uses your local Claude Code sign-in; override model with `CLAUDE_CLI_MODEL` or binary with `CLAUDE_CLI_BINARY`). Note: this advanced/explicit-opt-in mode relies on your local `claude` CLI login and is subject to Anthropic's Claude Code Terms of Service (use `ANTHROPIC_API_KEY` for standard API billing).
 - Override models per run with `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, or `CLAUDE_CLI_MODEL`.
 
 > [!NOTE]
@@ -194,6 +195,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize unmatched [list\|dismiss\|clear] [-json]` | Inspect, dismiss, or clear unmatched orders awaiting Monarch charges |
 | `itemize learn [flags]` | Import manual category corrections from Monarch into the local cache (`-json` supported) |
 | `itemize owners [list\|set\|clear]` | List or assign Monarch household transaction owners per provider/account |
+| `itemize init [-no-browser]` | Interactively verify and save an AI provider credential (`ollama`, `lmstudio`, `chatgpt`, `openrouter`, `anthropic`, `openai`, `gemini`) |
 | `itemize auth [status\|login\|logout]` | Inspect, log in to, or remove local AI provider credentials (`-json` supported) |
 | `itemize serve [-port 8080] [-verbose]` | Run the local HTTP sync API server |
 | `itemize version` (or `-version`, `--version`) | Print build version, commit, and timestamp (populated on release binaries) |
@@ -338,7 +340,7 @@ Local `dev` builds disable telemetry by default (set `ITEMIZE_TELEMETRY_DEV=1` t
 
 **Sent to PostHog (usage):**
 - Random anonymous install ID (`~/.itemize/telemetry_id`, never derived from user/machine/account info), release version, build environment, OS, architecture, and coarse GeoIP country (raw IPs discarded in PostHog project settings)
-- Commands run (`sync`, single-provider sync, `serve`, first `/api/*` route group per server process, online `doctor` with `-json` and `ok`/`warn`/`failed`/`skipped` counts, and `learn` with `-dry-run`/`-yes`/`-include-multi-item` and allowlisted provider filter)
+- Commands run (`init` with allowlisted `provider` and `outcome` tags only — never Sentry errors; `sync`; single-provider sync; `serve`; first `/api/*` route group per server process; online `doctor` with `-json` and `ok`/`warn`/`failed`/`skipped` counts; and `learn` with `-dry-run`/`-yes`/`-include-multi-item` and allowlisted provider filter)
 - Provider (`walmart`, `costco`, `amazon`, `target`, `homedepot`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `openai-decisions` / `chatgpt` / `openrouter` / `anthropic` / `gemini` / `claude-cli` / `ollama` / `lmstudio`)
 - Sync feature/config flags: `dry_run`, `force`, `interactive`, `review_low`, `quit`, `cache_enabled`, `has_rules`, `has_sync_tag`, `has_owner`, and numeric `lookback_days` / `max_orders`
 - Outcome and categorization-source counts: `processed`, `pending`, `skipped`, `refunds_processed`, `refunds_skipped`, `errors`, `source_llm`, `source_cache`, `source_rules`, `source_user`, `source_low_confidence`

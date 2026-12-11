@@ -14,6 +14,9 @@ the transaction by category. Local single-user tool — not a SaaS, extension, o
 # Build
 go build -o itemize ./cmd/itemize/
 
+# Interactive AI setup wizard
+./itemize init
+
 # Check Monarch, LLM, rules, SQLite, and all configured/saved provider logins
 ./itemize doctor
 ./itemize doctor -offline
@@ -49,7 +52,7 @@ go test ./internal/domain/categorizer/... -v   # single package
 
 Reads `config.yaml` or env vars (`env > config.yaml > auth store` precedence for LLM backends; explicit env vars such as `MONARCH_COOKIE` override `config.yaml`):
 - `MONARCH_COOKIE` — required: a browser-copied Monarch session cookie (`sessionid=...; csrftoken=...`). The old `MONARCH_TOKEN` bearer token no longer works and is not read.
-- LLM categorizer — supports **9 backends** (`internal/adapters/clients/backends.go`); configure one via env, `config.yaml`, or `itemize auth login`:
+- LLM categorizer — supports **9 backends** (`internal/adapters/clients/backends.go`); configure one via `itemize init`, env, `config.yaml`, or `itemize auth login`:
   - `openai` — `OPENAI_API_KEY` (also `OPENAI_APIKEY`), optional `OPENAI_MODEL` (default `gpt-6-luna`), and optional `OPENAI_BASE_URL` (for OpenAI-compatible endpoints; `OPENAI_API_KEY` is optional when a custom `OPENAI_BASE_URL` is set)
   - `openai-decisions` — explicit `CATEGORIZER_PROVIDER=openai-decisions` using OpenAI Decisions API, optional `OPENAI_DECISIONS_MODEL` (default `gpt-6-luna`)
   - `chatgpt` — Sign in with ChatGPT subscription OAuth (`itemize auth login chatgpt`), optional `CHATGPT_MODEL`
