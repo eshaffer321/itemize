@@ -869,7 +869,7 @@ func TestClient_TimeoutAndProvider(t *testing.T) {
 
 	t.Run("HealthCheck records OnlineModels from OpenAI-compatible data array and clears stale lists", func(t *testing.T) {
 		var payload atomic.Value
-		payload.Store(`{"object":"list","data":[{"id":"qwen2.5:latest"},{"id":"  "},{"id":"llama3.2"}]}`)
+		payload.Store(`{"object":"list","data":[{"id":"qwen2.5:latest"},{"id":"  "},{"id":"llama3.2"},{"id":"llama3.2"}]}`)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/models" {
 				_, _ = io.WriteString(w, payload.Load().(string))

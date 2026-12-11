@@ -572,14 +572,54 @@ func loopbackDialControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recommended string, capsKnown bool, err error) {
+// ParseOpenAIModels parses the model IDs from an OpenAI-compatible /v1/models
+// JSON response body (`{"data":[{"id":"..."}]}`), trimming whitespace, skipping
+// blanks, and deduplicating while preserving first-seen order.
+func ParseOpenAIModels(body []byte) ([]string, error) {
+	return parseOpenAIModels(body, "OpenAI-compatible")
+}
+
+func parseOpenAIModels(body []byte, label string) ([]string, error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
+		return nil, fmt.Errorf("invalid JSON response: %w", err)
 	}
+	dataRaw, ok := raw["data"]
+	if !ok {
+		return nil, fmt.Errorf("unexpected %s response: missing data field", label)
+	}
+	if len(bytes.TrimSpace(dataRaw)) == 0 || bytes.Equal(bytes.TrimSpace(dataRaw), []byte("null")) {
+		return nil, nil
+	}
+	var entries []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(dataRaw, &entries); err != nil {
+		return nil, fmt.Errorf("invalid %s data field: %w", label, err)
+	}
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		id := strings.TrimSpace(entry.ID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
 
+func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recommended string, capsKnown bool, err error) {
 	switch kind {
 	case KindOllama:
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return nil, nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
+		}
 		modelsRaw, ok := raw["models"]
 		if !ok {
 			return nil, nil, "", false, errors.New("unexpected Ollama response: missing models field")
@@ -631,31 +671,9 @@ func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recomm
 		return out, nonCompletion, recommended, capsKnown, nil
 
 	case KindLMStudio:
-		dataRaw, ok := raw["data"]
-		if !ok {
-			return nil, nil, "", false, errors.New("unexpected LM Studio response: missing data field")
-		}
-		if len(bytes.TrimSpace(dataRaw)) == 0 || bytes.Equal(bytes.TrimSpace(dataRaw), []byte("null")) {
-			return nil, nil, "", false, nil
-		}
-		var entries []struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(dataRaw, &entries); err != nil {
-			return nil, nil, "", false, fmt.Errorf("invalid LM Studio data field: %w", err)
-		}
-		out := make([]string, 0, len(entries))
-		seen := make(map[string]struct{}, len(entries))
-		for _, entry := range entries {
-			id := strings.TrimSpace(entry.ID)
-			if id == "" {
-				continue
-			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			out = append(out, id)
+		out, err := parseOpenAIModels(body, "LM Studio")
+		if err != nil {
+			return nil, nil, "", false, err
 		}
 		if len(out) > 0 {
 			recommended = out[0]

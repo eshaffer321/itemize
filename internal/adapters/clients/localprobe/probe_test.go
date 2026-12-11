@@ -686,6 +686,31 @@ func TestValidateLoopbackURL(t *testing.T) {
 	}
 }
 
+func TestParseOpenAIModels(t *testing.T) {
+	t.Run("trims blanks and deduplicates preserving order", func(t *testing.T) {
+		got, err := ParseOpenAIModels([]byte(`{"object":"list","data":[{"id":" qwen2.5:latest "},{"id":"  "},{"id":"llama3.2"},{"id":"qwen2.5:latest"}]}`))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"qwen2.5:latest", "llama3.2"}, got)
+	})
+
+	t.Run("handles null data array", func(t *testing.T) {
+		got, err := ParseOpenAIModels([]byte(`{"data":null}`))
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("errors on missing data field and invalid JSON or field type", func(t *testing.T) {
+		_, err := ParseOpenAIModels([]byte(`{"status":"ok"}`))
+		require.ErrorContains(t, err, "missing data field")
+
+		_, err = ParseOpenAIModels([]byte(`not-json`))
+		require.ErrorContains(t, err, "invalid JSON")
+
+		_, err = ParseOpenAIModels([]byte(`{"data":"bad"}`))
+		require.ErrorContains(t, err, "invalid OpenAI-compatible data field")
+	})
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

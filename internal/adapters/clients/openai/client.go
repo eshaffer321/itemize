@@ -17,6 +17,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
@@ -306,10 +307,10 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	if resp.StatusCode != http.StatusOK {
 		return parseAPIErrorForProvider(c.providerName(), resp.StatusCode, resp.Header, body)
 	}
-	models, hasModels := parseOpenAIModelList(body)
+	models, parseErr := localprobe.ParseOpenAIModels(body)
 	c.modelsMu.Lock()
 	c.lastModels = models
-	c.hasLastModels = hasModels
+	c.hasLastModels = parseErr == nil
 	c.modelsMu.Unlock()
 	return nil
 }
@@ -328,32 +329,6 @@ func (c *Client) OnlineModels() ([]string, bool) {
 	out := make([]string, len(c.lastModels))
 	copy(out, c.lastModels)
 	return out, true
-}
-
-func parseOpenAIModelList(body []byte) ([]string, bool) {
-	var parsed struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, false
-	}
-	trimmedData := bytes.TrimSpace(parsed.Data)
-	if len(trimmedData) == 0 || bytes.Equal(trimmedData, []byte("null")) {
-		return nil, false
-	}
-	var entries []struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(trimmedData, &entries); err != nil {
-		return nil, false
-	}
-	models := make([]string, 0, len(entries))
-	for _, entry := range entries {
-		if trimmed := strings.TrimSpace(entry.ID); trimmed != "" {
-			models = append(models, trimmed)
-		}
-	}
-	return models, true
 }
 
 func (c *Client) endpointURL(suffix string) (string, error) {
