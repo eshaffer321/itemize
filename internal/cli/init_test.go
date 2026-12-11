@@ -611,7 +611,7 @@ func TestRunInitCommand_ShadowWarningsAndNextSteps(t *testing.T) {
 				name:     "monarch missing, retailer ready",
 				cookie:   "",
 				hasCost:  true,
-				wantText: "Next: export MONARCH_COOKIE",
+				wantText: "Next: export MONARCH_COOKIE (from app.monarch.com) and run 'itemize doctor'.",
 			},
 			{
 				name:     "monarch ready, retailer missing",
