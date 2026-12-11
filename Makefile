@@ -25,7 +25,7 @@ GREEN=\033[0;32m
 YELLOW=\033[1;33m
 NC=\033[0m # No Color
 
-.PHONY: all build clean test coverage fmt check-fmt check-fmt-staged lint vet deps help install-tools install-hooks pre-commit pre-commit-local release version run-costco
+.PHONY: all build clean test coverage fmt check-fmt check-fmt-staged check-docs lint vet deps help install-tools install-hooks pre-commit pre-commit-local release version run-costco
 
 ## help: Display this help message
 help:
@@ -107,6 +107,12 @@ check-fmt-staged:
 		echo "$(YELLOW)No staged Go files to check.$(NC)"; \
 	fi
 	@echo "$(GREEN)Staged formatting check passed!$(NC)"
+
+## check-docs: Verify active non-design docs only reference existing repo paths and imports
+check-docs:
+	@echo "$(GREEN)Checking documentation paths...$(NC)"
+	$(GOTEST) -run '^TestDocPaths' ./internal/ci
+	@echo "$(GREEN)Documentation path check passed!$(NC)"
 
 ## lint: Run golangci-lint (pinned version, same as CI) using the repo config
 lint:

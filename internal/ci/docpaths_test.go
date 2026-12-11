@@ -1,0 +1,388 @@
+package ci_test
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+)
+
+// historicalDocs lists non-design Markdown files under docs/ that intentionally
+// record point-in-time evaluations, historical fixes, or companion-repo notes
+// whose referenced paths may no longer exist in this repository.
+var historicalDocs = map[string]bool{
+	"docs/bug-fixes.md":                       true,
+	"docs/decisions-api-evaluation.md":        true,
+	"docs/LOGGER_ROLLOUT.md":                  true,
+	"docs/costco-go-logger-injection.md":      true,
+	"docs/walmart-client-logger-injection.md": true,
+}
+
+const (
+	currentModulePrefix = "github.com/eshaffer321/itemize/"
+	legacyModuleName    = "github.com/eshaffer321/monarchmoney-sync-backend"
+)
+
+var (
+	// Matches repo-relative paths rooted at internal/, cmd/, scripts/, or docs/
+	// with an optional ./ prefix. Brace lists like {a,b} may contain commas,
+	// while commas outside braces terminate the match. The preceding character
+	// (if any) must not be part of a larger identifier or path (so external
+	// module paths like github.com/eshaffer321/costco-go/cmd/costco-cli are not
+	// matched here).
+	localPathPattern = regexp.MustCompile(`(^|[^A-Za-z0-9_./-])(\./)?((?:internal|cmd|scripts|docs)/(?:[A-Za-z0-9_./<>\[\]*:-]|\{[A-Za-z0-9_.,-]+\})+)`)
+
+	// Matches Go module import references for this repository (excluding web URLs).
+	itemizeImportPattern = regexp.MustCompile(`(^|[^A-Za-z0-9_./:-])github\.com/eshaffer321/itemize/([A-Za-z0-9_./<>{}\[\]*@-]+)`)
+
+	// Matches Markdown links [label](target).
+	markdownLinkPattern = regexp.MustCompile(`\[[^\]]*\]\(([^)\s]+)\)`)
+
+	// Matches optional :line or :start-end suffixes on file paths.
+	lineSuffixPattern = regexp.MustCompile(`:\d+(?:-\d+)?$`)
+
+	// Matches braced path lists such as internal/adapters/clients/{openai,anthropic}.
+	braceGroupPattern = regexp.MustCompile(`^(.*)\{([^{}]+)\}(.*)$`)
+
+	webURLPattern = regexp.MustCompile(`https?://[^\s)\]>"'` + "`" + `]+`)
+)
+
+type docPathFinding struct {
+	DocPath string
+	Line    int
+	Ref     string
+	Reason  string
+}
+
+func (f docPathFinding) String() string {
+	return fmt.Sprintf("%s:%d: %s (%s)", f.DocPath, f.Line, f.Ref, f.Reason)
+}
+
+// TestDocPaths_ActiveDocs fails when any active (non-design, non-historical)
+// documentation file references a repo path, Go import, or relative Markdown
+// link that does not exist.
+func TestDocPaths_ActiveDocs(t *testing.T) {
+	root := repoRoot(t)
+
+	docs, err := collectActiveDocs(root)
+	if err != nil {
+		t.Fatalf("collect active docs: %v", err)
+	}
+	if len(docs) == 0 {
+		t.Fatal("expected at least one active documentation file to check")
+	}
+
+	var findings []docPathFinding
+	for _, relPath := range docs {
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(relPath)))
+		if err != nil {
+			t.Fatalf("read %s: %v", relPath, err)
+		}
+		findings = append(findings, checkDocContent(root, relPath, string(data))...)
+	}
+
+	if len(findings) > 0 {
+		var b strings.Builder
+		b.WriteString("active docs contain broken repo paths or imports:\n")
+		for _, f := range findings {
+			b.WriteString("  - ")
+			b.WriteString(f.String())
+			b.WriteByte('\n')
+		}
+		t.Fatal(b.String())
+	}
+}
+
+func TestDocPaths_Scanner(t *testing.T) {
+	root := t.TempDir()
+	mustMkdirAll(t, filepath.Join(root, "internal/adapters/providers/homedepot"))
+	mustMkdirAll(t, filepath.Join(root, "internal/adapters/clients/openai"))
+	mustMkdirAll(t, filepath.Join(root, "internal/adapters/clients/anthropic"))
+	mustMkdirAll(t, filepath.Join(root, "cmd/itemize"))
+	mustMkdirAll(t, filepath.Join(root, "docs"))
+	mustWriteFile(t, filepath.Join(root, "internal/adapters/providers/types.go"), "package providers\n")
+	mustWriteFile(t, filepath.Join(root, "internal/adapters/providers/homedepot/provider.go"), "package homedepot\n")
+	mustWriteFile(t, filepath.Join(root, "docs/providers.md"), "# Providers\n")
+
+	t.Run("accepts valid paths, imports, placeholders, external modules, and URLs", func(t *testing.T) {
+		content := strings.Join([]string{
+			"# Valid Doc",
+			"See `internal/adapters/providers/types.go:10-20` and `internal/adapters/providers/<name>/`.",
+			"Clients: `internal/adapters/clients/{openai,anthropic}`.",
+			"Install: `go install github.com/eshaffer321/itemize/cmd/itemize@latest`.",
+			"Test: `go test ./internal/adapters/providers/homedepot/... -v`.",
+			"External: `go install github.com/eshaffer321/costco-go/cmd/costco-cli@latest`.",
+			"Web URL: https://github.com/eshaffer321/itemize/releases",
+			"Link: [Providers](providers.md#homedepot) and [Types](../internal/adapters/providers/types.go).",
+			"```go",
+			`import "github.com/eshaffer321/itemize/internal/adapters/providers"`,
+			"// markdown-like text inside code fence: [x](not-a-file.md)",
+			"```",
+		}, "\n")
+
+		findings := checkDocContent(root, "docs/guide.md", content)
+		if len(findings) != 0 {
+			t.Fatalf("expected no findings, got %v", findings)
+		}
+	})
+
+	t.Run("flags missing paths, placeholder roots, legacy module, bad imports, and broken links", func(t *testing.T) {
+		content := strings.Join([]string{
+			"Old provider dir: `internal/providers/<name>/`",
+			"Old file with lines: `internal/storage/storage.go:305-309`",
+			"Old cmd: `go run cmd/sync/main.go`",
+			"Legacy module: `github.com/eshaffer321/monarchmoney-sync-backend/internal/providers`",
+			"Missing import: `github.com/eshaffer321/itemize/internal/processor`",
+			"Missing brace entry: `internal/adapters/clients/{openai,missing}`",
+			"Comma-separated paths: internal/missing_one,internal/missing_two",
+			"Broken link: [Gone](design-migrations.md)",
+			"Broken parent link: [Missing](../internal/nonexistent.go)",
+		}, "\n")
+
+		findings := checkDocContent(root, "docs/guide.md", content)
+		wantRefs := []string{
+			"internal/providers",
+			"internal/storage/storage.go",
+			"cmd/sync/main.go",
+			legacyModuleName,
+			currentModulePrefix + "internal/processor",
+			"internal/adapters/clients/missing",
+			"internal/missing_one",
+			"internal/missing_two",
+			"design-migrations.md",
+			"../internal/nonexistent.go",
+		}
+
+		if len(findings) != len(wantRefs) {
+			t.Fatalf("expected %d findings, got %d: %v", len(wantRefs), len(findings), findings)
+		}
+		for i, want := range wantRefs {
+			if findings[i].Ref != want {
+				t.Errorf("finding[%d].Ref = %q, want %q (full: %s)", i, findings[i].Ref, want, findings[i])
+			}
+		}
+	})
+
+	t.Run("collectActiveDocs skips design docs, historical docs, and symlinks", func(t *testing.T) {
+		mustWriteFile(t, filepath.Join(root, "AGENTS.md"), "# Agents\n")
+		mustWriteFile(t, filepath.Join(root, "docs/design-future.md"), "# Design\n")
+		mustWriteFile(t, filepath.Join(root, "docs/bug-fixes.md"), "# Bugs\n")
+		mustWriteFile(t, filepath.Join(root, "docs/testing.md"), "# Testing\n")
+		if err := os.Symlink("AGENTS.md", filepath.Join(root, "CLAUDE.md")); err != nil {
+			t.Fatalf("create symlink: %v", err)
+		}
+
+		got, err := collectActiveDocs(root)
+		if err != nil {
+			t.Fatalf("collectActiveDocs: %v", err)
+		}
+		want := []string{"AGENTS.md", "docs/providers.md", "docs/testing.md"}
+		if strings.Join(got, ",") != strings.Join(want, ",") {
+			t.Fatalf("collectActiveDocs = %v, want %v", got, want)
+		}
+	})
+}
+
+func collectActiveDocs(root string) ([]string, error) {
+	var docs []string
+
+	rootEntries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, err
+	}
+	for _, entry := range rootEntries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(root, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		docs = append(docs, entry.Name())
+	}
+
+	docsDir := filepath.Join(root, "docs")
+	docEntries, err := os.ReadDir(docsDir)
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, entry := range docEntries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, "design-") {
+			continue
+		}
+		rel := "docs/" + name
+		if historicalDocs[rel] {
+			continue
+		}
+		docs = append(docs, rel)
+	}
+
+	sort.Strings(docs)
+	return docs, nil
+}
+
+func checkDocContent(root, docPath, content string) []docPathFinding {
+	var findings []docPathFinding
+	inFence := false
+
+	lines := strings.Split(content, "\n")
+	for idx, line := range lines {
+		lineNum := idx + 1
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "```") {
+			inFence = !inFence
+			continue
+		}
+
+		if strings.Contains(line, legacyModuleName) {
+			findings = append(findings, docPathFinding{
+				DocPath: docPath,
+				Line:    lineNum,
+				Ref:     legacyModuleName,
+				Reason:  "obsolete Go module path",
+			})
+		}
+
+		// Strip full web URLs so GitHub release/badge/issue links aren't misread as Go imports or repo paths.
+		lineWithoutURLs := stripWebURLs(line)
+
+		for _, m := range itemizeImportPattern.FindAllStringSubmatch(lineWithoutURLs, -1) {
+			sub := cleanRefToken(m[2])
+			if at := strings.IndexByte(sub, '@'); at >= 0 {
+				sub = sub[:at]
+			}
+			for _, candidate := range expandPathCandidates(sub) {
+				if !pathExists(root, candidate) {
+					findings = append(findings, docPathFinding{
+						DocPath: docPath,
+						Line:    lineNum,
+						Ref:     currentModulePrefix + candidate,
+						Reason:  "Go import path does not exist",
+					})
+				}
+			}
+		}
+
+		for _, m := range localPathPattern.FindAllStringSubmatch(lineWithoutURLs, -1) {
+			raw := cleanRefToken(m[3])
+			for _, candidate := range expandPathCandidates(raw) {
+				if !pathExists(root, candidate) {
+					findings = append(findings, docPathFinding{
+						DocPath: docPath,
+						Line:    lineNum,
+						Ref:     candidate,
+						Reason:  "repo path does not exist",
+					})
+				}
+			}
+		}
+
+		if !inFence {
+			docDir := filepath.Dir(filepath.FromSlash(docPath))
+			for _, m := range markdownLinkPattern.FindAllStringSubmatch(line, -1) {
+				target := m[1]
+				if strings.HasPrefix(target, "http://") ||
+					strings.HasPrefix(target, "https://") ||
+					strings.HasPrefix(target, "mailto:") ||
+					strings.HasPrefix(target, "#") {
+					continue
+				}
+				if hash := strings.IndexByte(target, '#'); hash >= 0 {
+					target = target[:hash]
+				}
+				if target == "" {
+					continue
+				}
+				resolved := filepath.Clean(filepath.Join(root, docDir, filepath.FromSlash(target)))
+				if _, err := os.Stat(resolved); err != nil {
+					findings = append(findings, docPathFinding{
+						DocPath: docPath,
+						Line:    lineNum,
+						Ref:     target,
+						Reason:  "relative Markdown link target does not exist",
+					})
+				}
+			}
+		}
+	}
+
+	return findings
+}
+
+func stripWebURLs(line string) string {
+	return webURLPattern.ReplaceAllString(line, " ")
+}
+
+func cleanRefToken(raw string) string {
+	s := strings.TrimRight(raw, ".,:;)]\"'`*")
+	s = lineSuffixPattern.ReplaceAllString(s, "")
+	s = strings.TrimSuffix(s, "/...")
+	s = strings.TrimRight(s, "/")
+	return s
+}
+
+// expandPathCandidates expands brace groups (e.g. a/{b,c}) and truncates any
+// trailing placeholder segment (e.g. internal/adapters/providers/<name> ->
+// internal/adapters/providers) so concrete prefix directories are still verified.
+func expandPathCandidates(p string) []string {
+	if p == "" {
+		return nil
+	}
+	if m := braceGroupPattern.FindStringSubmatch(p); m != nil {
+		prefix, items, suffix := m[1], m[2], m[3]
+		var out []string
+		for _, item := range strings.Split(items, ",") {
+			item = strings.TrimSpace(item)
+			if item == "" || item == "..." {
+				continue
+			}
+			out = append(out, expandPathCandidates(prefix+item+suffix)...)
+		}
+		return out
+	}
+
+	parts := strings.Split(p, "/")
+	var concrete []string
+	for _, part := range parts {
+		if part == "" || part == "..." || strings.ContainsAny(part, "<>[]*{}") {
+			break
+		}
+		concrete = append(concrete, part)
+	}
+	if len(concrete) == 0 {
+		return nil
+	}
+	return []string{strings.Join(concrete, "/")}
+}
+
+func pathExists(root, relSlashPath string) bool {
+	if relSlashPath == "" {
+		return true
+	}
+	_, err := os.Stat(filepath.Join(root, filepath.FromSlash(relSlashPath)))
+	return err == nil
+}
+
+func mustMkdirAll(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+}
+
+func mustWriteFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
