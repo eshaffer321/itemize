@@ -85,7 +85,7 @@ Build the binary and run safe live smoke checks (real LLM categorization, **no M
 ```bash
 go build -o itemize ./cmd/itemize/
 ./itemize doctor
-./itemize homedepot -dry-run -days 14 -verbose
+./itemize <name> -dry-run -days 14 -verbose
 ```
 
 Finally, document credential setup and provider behavior in [providers.md](providers.md), [README.md](../README.md), and (if the retailer has notable quirks) a provider-specific note like [homedepot-specifics.md](homedepot-specifics.md).

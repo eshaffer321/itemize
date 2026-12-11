@@ -41,6 +41,9 @@ var (
 	// Matches Markdown links [label](target).
 	markdownLinkPattern = regexp.MustCompile(`\[[^\]]*\]\(([^)\s]+)\)`)
 
+	// Matches reference-style Markdown link definitions: [label]: destination.
+	markdownRefDefPattern = regexp.MustCompile(`^\s{0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?`)
+
 	// Matches optional :line or :start-end suffixes on file paths.
 	lineSuffixPattern = regexp.MustCompile(`:\d+(?:-\d+)?$`)
 
@@ -117,10 +120,20 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"External: `go install github.com/eshaffer321/costco-go/cmd/costco-cli@latest`.",
 			"Web URL: https://github.com/eshaffer321/itemize/releases",
 			"Link: [Providers](providers.md#homedepot) and [Types](../internal/adapters/providers/types.go).",
+			"Reference link: [Ref Providers][prov-ref]",
+			"[prov-ref]: providers.md#homedepot",
 			"```go",
 			`import "github.com/eshaffer321/itemize/internal/adapters/providers"`,
-			"// markdown-like text inside code fence: [x](not-a-file.md)",
+			"// markdown-like text inside backtick fence: [x](not-a-file.md)",
 			"```",
+			"~~~markdown",
+			"[y](also-not-a-file.md)",
+			"~~~",
+			"````markdown",
+			"```",
+			"[z](nested-fence-not-a-file.md)",
+			"```",
+			"````",
 		}, "\n")
 
 		findings := checkDocContent(root, "docs/guide.md", content)
@@ -140,6 +153,8 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"Comma-separated paths: internal/missing_one,internal/missing_two",
 			"Broken link: [Gone](design-migrations.md)",
 			"Broken parent link: [Missing](../internal/nonexistent.go)",
+			"Broken ref link: [Gone Ref][gone-ref]",
+			"[gone-ref]: missing-ref.md#section",
 		}, "\n")
 
 		findings := checkDocContent(root, "docs/guide.md", content)
@@ -154,6 +169,7 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"internal/missing_two",
 			"design-migrations.md",
 			"../internal/nonexistent.go",
+			"missing-ref.md",
 		}
 
 		if len(findings) != len(wantRefs) {
@@ -233,16 +249,17 @@ func collectActiveDocs(root string) ([]string, error) {
 
 func checkDocContent(root, docPath, content string) []docPathFinding {
 	var findings []docPathFinding
-	inFence := false
+	var fenceChar byte
+	fenceLen := 0
 
 	lines := strings.Split(content, "\n")
 	for idx, line := range lines {
 		lineNum := idx + 1
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			inFence = !inFence
+		if nextChar, nextLen, isFence := updateFenceState(line, fenceChar, fenceLen); isFence {
+			fenceChar, fenceLen = nextChar, nextLen
 			continue
 		}
+		inFence := fenceLen > 0
 
 		if strings.Contains(line, legacyModuleName) {
 			findings = append(findings, docPathFinding{
@@ -290,33 +307,79 @@ func checkDocContent(root, docPath, content string) []docPathFinding {
 		if !inFence {
 			docDir := filepath.Dir(filepath.FromSlash(docPath))
 			for _, m := range markdownLinkPattern.FindAllStringSubmatch(line, -1) {
-				target := m[1]
-				if strings.HasPrefix(target, "http://") ||
-					strings.HasPrefix(target, "https://") ||
-					strings.HasPrefix(target, "mailto:") ||
-					strings.HasPrefix(target, "#") {
-					continue
+				if finding, ok := checkRelativeMarkdownTarget(root, docDir, docPath, lineNum, m[1]); ok {
+					findings = append(findings, finding)
 				}
-				if hash := strings.IndexByte(target, '#'); hash >= 0 {
-					target = target[:hash]
-				}
-				if target == "" {
-					continue
-				}
-				resolved := filepath.Clean(filepath.Join(root, docDir, filepath.FromSlash(target)))
-				if _, err := os.Stat(resolved); err != nil {
-					findings = append(findings, docPathFinding{
-						DocPath: docPath,
-						Line:    lineNum,
-						Ref:     target,
-						Reason:  "relative Markdown link target does not exist",
-					})
+			}
+			if m := markdownRefDefPattern.FindStringSubmatch(line); m != nil {
+				if finding, ok := checkRelativeMarkdownTarget(root, docDir, docPath, lineNum, m[1]); ok {
+					findings = append(findings, finding)
 				}
 			}
 		}
 	}
 
 	return findings
+}
+
+func checkRelativeMarkdownTarget(root, docDir, docPath string, lineNum int, rawTarget string) (docPathFinding, bool) {
+	target := rawTarget
+	if strings.HasPrefix(target, "http://") ||
+		strings.HasPrefix(target, "https://") ||
+		strings.HasPrefix(target, "mailto:") ||
+		strings.HasPrefix(target, "#") {
+		return docPathFinding{}, false
+	}
+	if hash := strings.IndexByte(target, '#'); hash >= 0 {
+		target = target[:hash]
+	}
+	if target == "" {
+		return docPathFinding{}, false
+	}
+	resolved := filepath.Clean(filepath.Join(root, docDir, filepath.FromSlash(target)))
+	if _, err := os.Stat(resolved); err != nil {
+		return docPathFinding{
+			DocPath: docPath,
+			Line:    lineNum,
+			Ref:     target,
+			Reason:  "relative Markdown link target does not exist",
+		}, true
+	}
+	return docPathFinding{}, false
+}
+
+// updateFenceState tracks CommonMark fenced code blocks by marker character
+// ('`' or '~') and opening run length so tilde fences and nested fences of
+// different lengths are handled accurately.
+func updateFenceState(line string, currentChar byte, currentLen int) (byte, int, bool) {
+	trimmed := strings.TrimLeft(line, " \t")
+	if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return currentChar, currentLen, false
+	}
+	ch := trimmed[0]
+	runLen := 0
+	for runLen < len(trimmed) && trimmed[runLen] == ch {
+		runLen++
+	}
+	if runLen < 3 {
+		return currentChar, currentLen, false
+	}
+	rest := strings.TrimSpace(trimmed[runLen:])
+
+	if currentLen == 0 {
+		// CommonMark forbids backticks in the info string of a backtick code fence.
+		if ch == '`' && strings.ContainsRune(rest, '`') {
+			return currentChar, currentLen, false
+		}
+		return ch, runLen, true
+	}
+
+	// A closing fence must use the same character, be at least as long as the
+	// opening fence, and have only optional trailing whitespace.
+	if ch == currentChar && runLen >= currentLen && rest == "" {
+		return 0, 0, true
+	}
+	return currentChar, currentLen, false
 }
 
 func stripWebURLs(line string) string {

@@ -139,7 +139,7 @@ Only live (`dry_run = 0`) `success` rows satisfy `IsProcessed()`, while `provisi
 **Why this design?**
 - Allows retrying failed and awaiting-charge orders automatically
 - Dry-run runs never mark an order as processed or overwrite an existing live `success`/`provisional` record
-- Only actual live runs claim transactions or skip reprocessing
+- Only live (`dry_run = 0`) `success`/`provisional` records claim transactions or prevent future runs (including `-dry-run`) from reprocessing an order
 
 ## Force Flag Behavior
 
@@ -190,7 +190,7 @@ Use a `-days` window that reaches back to the orders. `itemize undo` never chang
 ## Safety Recommendations
 
 ### ✅ Safe Operations
-- Delete database and re-run sync (Layer 2 protects already-split parent transactions)
+- Back up, delete the database, and re-run sync (Layer 2 protects already-split parent transactions; resetting SQLite clears `TransactionClaims` ownership for unsplit single-category transactions, `item_category_cache`, and `itemize undo` snapshots)
 - Use `-force` flag (Layer 2 still protects, and other orders' claimed transactions stay protected)
 - Re-process `dry-run`, `pending`, or `failed` orders
 
