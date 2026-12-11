@@ -174,13 +174,13 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		if err := PrintUsage(stdout); err != nil {
 			return errorf(stderr, "could not write usage: %v", err)
 		}
-		return ExitCodeError
+		return ExitCodeUsage
 	}
 
 	command, rest := args[0], args[1:]
 
 	switch command {
-	case "help", "-h", "--help":
+	case "help", "-h", "-help", "--help":
 		if err := PrintUsage(stdout); err != nil {
 			return errorf(stderr, "could not write usage: %v", err)
 		}
@@ -206,7 +206,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		}
 		return 0
 	case "cache":
-		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "-help" || rest[0] == "--help" || rest[0] == "help") {
 			if err := PrintUsage(stdout); err != nil {
 				return errorf(stderr, "could not write usage: %v", err)
 			}

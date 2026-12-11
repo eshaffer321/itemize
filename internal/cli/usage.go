@@ -53,7 +53,7 @@ Commands:
               List or assign Monarch transaction owners to provider accounts
   auth [status|login|logout]
               Manage local AI provider credentials in the OS keyring or fallback file
-  help        Print this usage (also: -h, --help)
+  help        Print this usage (also: -h, -help, --help)
   version     Print version, commit, and build date (also: -version, --version)
 
 Status / History Flags:

@@ -226,18 +226,18 @@ func runTestCLI(t *testing.T, r *Router, args []string, stdin string) (int, stri
 }
 
 func TestRouter_TopLevelDispatch(t *testing.T) {
-	t.Run("empty args prints usage and exits 1", func(t *testing.T) {
+	t.Run("empty args prints usage and exits 2", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, stdout, stderr := runTestCLI(t, r, nil, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
 		assert.Empty(t, stderr)
 	})
 
-	t.Run("empty slice prints usage and exits 1", func(t *testing.T) {
+	t.Run("empty slice prints usage and exits 2", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, stdout, stderr := runTestCLI(t, r, []string{}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
 		assert.Empty(t, stderr)
 	})
@@ -254,12 +254,16 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 		})
 	}
 
-	for _, command := range []string{"help", "-h", "--help"} {
+	for _, command := range []string{"help", "-h", "-help", "--help"} {
 		t.Run("top-level help "+command, func(t *testing.T) {
 			r := newTestRouter(t, RouterDeps{
 				LoadConfig: func() *config.Config {
 					t.Fatal("top-level help must not load config")
 					return nil
+				},
+				InitTelemetry: func() func() {
+					t.Fatal("top-level help must not initialize telemetry")
+					return func() {}
 				},
 			})
 			code, stdout, stderr := runTestCLI(t, r, []string{command}, "")
@@ -274,7 +278,7 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 				"\n  serve ", "\n  amazon ", "\n  costco ", "\n  walmart ",
 				"\n  target ", "\n  homedepot ", "\n  cache list ", "\n  unmatched ",
 				"\n  learn ", "\n  undo ", "\n  owners ", "\n  auth ",
-				"\n  help ", "\n  version ",
+				"\n  help        Print this usage (also: -h, -help, --help)\n", "\n  version ",
 				"\n  -provider name", "\n  -host string", "\n  -dry-run ",
 			} {
 				assert.Contains(t, stdout, entry)
@@ -300,7 +304,9 @@ func (failingUsageWriter) Write([]byte) (int, error) {
 }
 
 func TestRouter_TopLevelHelpWriteFailure(t *testing.T) {
-	for _, command := range []string{"help", "-h", "--help"} {
+	assert.NoError(t, PrintUsage(nil))
+
+	for _, command := range []string{"help", "-h", "-help", "--help"} {
 		t.Run(command, func(t *testing.T) {
 			r := newTestRouter(t, RouterDeps{
 				LoadConfig: func() *config.Config {
@@ -326,6 +332,7 @@ func TestRouter_OtherUsageWriteFailures(t *testing.T) {
 		{"unknown command", []string{"bogus"}},
 		{"cache help", []string{"cache", "help"}},
 		{"cache -h", []string{"cache", "-h"}},
+		{"cache -help", []string{"cache", "-help"}},
 		{"cache --help", []string{"cache", "--help"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -466,7 +473,7 @@ func TestRouter_Serve(t *testing.T) {
 
 	t.Run("usage output documents -host flag", func(t *testing.T) {
 		var buf bytes.Buffer
-		PrintUsage(&buf)
+		require.NoError(t, PrintUsage(&buf))
 		assert.Contains(t, buf.String(), "-host")
 	})
 }
@@ -1218,11 +1225,11 @@ func TestRouter_NilContextAndStreams(t *testing.T) {
 	// Should not panic with nil ctx, stdin, stdout, stderr.
 	//nolint:staticcheck // intentionally testing nil context handling
 	code := r.Run(nil, nil, nil, nil, nil)
-	assert.Equal(t, 1, code)
+	assert.Equal(t, ExitCodeUsage, code)
 
-	// Package-level cli.Run with empty args returns 1 without panicking.
+	// Package-level cli.Run with empty args returns ExitCodeUsage without panicking.
 	var out bytes.Buffer
-	assert.Equal(t, 1, Run(context.Background(), nil, nil, &out, &out))
+	assert.Equal(t, ExitCodeUsage, Run(context.Background(), nil, nil, &out, &out))
 	assert.Contains(t, out.String(), "Usage: itemize <command> [flags]")
 }
 

@@ -196,6 +196,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize owners [list\|set\|clear]` | List or assign Monarch household transaction owners per provider/account |
 | `itemize auth [status\|login\|logout]` | Inspect, log in to, or remove local AI provider credentials (`-json` supported) |
 | `itemize serve [-port 8080] [-verbose]` | Run the local HTTP sync API server |
+| `itemize help` (or `-h`, `-help`, `--help`) | Print CLI usage, commands, flags, environment variables, and exit codes |
 | `itemize version` (or `-version`, `--version`) | Print build version, commit, and timestamp (populated on release binaries) |
 
 ### Sync flags
