@@ -798,8 +798,21 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 				FixHint: "enter a valid Anthropic API key from https://platform.claude.com/settings/keys",
 			}, errors.New("missing Anthropic API key")
 		}
+		baseURLRaw := strings.TrimSpace(rec.BaseURL)
+		if baseURLRaw != "" {
+			if _, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
+				Label:              "Anthropic base URL",
+				SecretLabel:        "Anthropic API key",
+				HasSecret:          true,
+				DisallowRemoteHTTP: true,
+			}); urlErr != nil {
+				return BackendResolution{
+					FixHint: "verify the saved Anthropic base URL",
+				}, urlErr
+			}
+		}
 		model := modelOrDefault(rec.Model, defaultAnthropicModel)
-		raw := anthropicclient.NewClientWithBaseURL(apiKey, strings.TrimSpace(rec.BaseURL))
+		raw := anthropicclient.NewClientWithBaseURL(apiKey, baseURLRaw)
 		return BackendResolution{
 			Backend: newChatDiagnosticBackend(providerAnthropic, model, raw, logger, true),
 			FixHint: "verify your Anthropic API key at https://platform.claude.com/settings/keys",
@@ -816,9 +829,22 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 				FixHint: "run 'itemize auth login openrouter' or enter a valid OpenRouter API key",
 			}, errors.New("missing OpenRouter API key")
 		}
+		baseURLRaw := strings.TrimSpace(rec.BaseURL)
+		if baseURLRaw != "" {
+			if _, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
+				Label:              "OpenRouter base URL",
+				SecretLabel:        "OpenRouter API key",
+				HasSecret:          true,
+				DisallowRemoteHTTP: true,
+			}); urlErr != nil {
+				return BackendResolution{
+					FixHint: "verify the saved OpenRouter base URL",
+				}, urlErr
+			}
+		}
 		model := modelOrDefault(rec.Model, openrouterclient.DefaultModel)
 		raw := openrouterclient.NewClientWithOptions(apiKey, openrouterclient.ClientOptions{
-			BaseURL: strings.TrimSpace(rec.BaseURL),
+			BaseURL: baseURLRaw,
 			Model:   model,
 			Logger:  logger,
 		})

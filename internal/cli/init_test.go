@@ -754,7 +754,7 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		assert.Contains(t, out.String(), "Could not open browser")
 		assert.Contains(t, out.String(), "API key cannot be empty or contain control characters.")
 
-		// Non-EOF ReadSecret error surfaces as InitOutcomeFailed.
+		// Non-EOF ReadSecret error surfaces as InitOutcomeFailed and preserves selected provider.
 		depsErr, _, _ := makeInitDeps(t, store, svc, "3\n2\n", nil)
 		depsErr.ReadSecret = func(string) (string, error) {
 			return "", errors.New("broken tty")
@@ -762,6 +762,26 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		res, err = RunInitCommand(t.Context(), depsErr, nil, []string{"-no-browser"})
 		require.Error(t, err)
 		assert.Equal(t, InitOutcomeFailed, res.Outcome)
+		assert.Equal(t, credentials.ProviderOpenAI, res.Provider)
+	})
+
+	t.Run("manual local URL remains available even when a local server is discovered", func(t *testing.T) {
+		store, svc := newTestInitStoreAndService(t)
+		deps, _, _ := makeInitDeps(t, store, svc, "1\nm\nhttp://127.0.0.1:2345/v1\nmy-model\n", nil)
+		deps.ProbeLocal = func(context.Context) []localprobe.Server {
+			return []localprobe.Server{{
+				Kind: localprobe.KindOllama, Name: "Ollama",
+				BaseURL: localprobe.DefaultOllamaBaseURL, Models: []string{"llama3.2"},
+				RecommendedModel: "llama3.2", Reachable: true,
+			}}
+		}
+		res, err := RunInitCommand(t.Context(), deps, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, InitOutcomeConfigured, res.Outcome)
+		rec, gErr := store.Get(t.Context(), credentials.ProviderOllama)
+		require.NoError(t, gErr)
+		assert.Equal(t, "http://127.0.0.1:2345/v1", rec.BaseURL)
+		assert.Equal(t, "my-model", rec.Model)
 	})
 
 	t.Run("OAuth back and quit on failure leave store clean", func(t *testing.T) {

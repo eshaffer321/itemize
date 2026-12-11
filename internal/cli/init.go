@@ -81,6 +81,7 @@ const (
 	outcomeSaved
 	outcomeBack
 	outcomeQuit
+	outcomeManual
 )
 
 type apiKeyProviderSpec struct {
@@ -495,15 +496,38 @@ func (w *initWizard) runLocalFlow(servers *[]localprobe.Server) (credentials.Rec
 		srv := usable[0]
 		if len(usable) > 1 {
 			picked, outcome, pErr := w.pickLocalServer(usable)
-			if pErr != nil || outcome != outcomeSaved {
+			if pErr != nil {
 				return credentials.Record{}, outcome, pErr
+			}
+			if outcome == outcomeManual {
+				rec, mOutcome, mErr := w.runManualLocalFlow()
+				if mErr != nil || mOutcome == outcomeQuit || mOutcome == outcomeSaved {
+					return rec, mOutcome, mErr
+				}
+				if mOutcome == outcomeBack {
+					continue
+				}
+				continue
+			}
+			if outcome != outcomeSaved {
+				return credentials.Record{}, outcome, nil
 			}
 			srv = picked
 		}
 
 		model, outcome, mErr := w.pickLocalModel(srv)
-		if mErr != nil || outcome != outcomeSaved {
+		if mErr != nil {
 			return credentials.Record{}, outcome, mErr
+		}
+		if outcome == outcomeManual {
+			rec, mOutcome, manErr := w.runManualLocalFlow()
+			if manErr != nil || mOutcome == outcomeQuit || mOutcome == outcomeSaved {
+				return rec, mOutcome, manErr
+			}
+			continue
+		}
+		if outcome != outcomeSaved {
+			return credentials.Record{}, outcome, nil
 		}
 
 		rec := credentials.Record{
@@ -548,12 +572,15 @@ func (w *initWizard) pickLocalServer(usable []localprobe.Server) (localprobe.Ser
 		for i, srv := range usable {
 			w.printf("  %d. %s (%s)\n", i+1, formatTerminalSafe(srv.Name), formatTerminalSafe(suggestedDiscoveryModel(srv)))
 		}
-		w.printf("  [b] Back  [q] Quit\n")
-		choice, err := w.promptLine(fmt.Sprintf("Select [1-%d, b, q]: ", len(usable)))
+		w.printf("  [m] Enter local URL & model manually  [b] Back  [q] Quit\n")
+		choice, err := w.promptLine(fmt.Sprintf("Select [1-%d, m, b, q]: ", len(usable)))
 		if err != nil {
 			return localprobe.Server{}, outcomeNone, err
 		}
 		lower := strings.ToLower(strings.TrimSpace(choice))
+		if lower == "m" {
+			return localprobe.Server{}, outcomeManual, nil
+		}
 		if lower == "b" {
 			return localprobe.Server{}, outcomeBack, nil
 		}
@@ -581,12 +608,15 @@ func (w *initWizard) pickLocalModel(srv localprobe.Server) (string, initOutcomeK
 				w.printf("  %d. %s\n", i+1, formatTerminalSafe(m))
 			}
 		}
-		choice, err := w.promptLine(fmt.Sprintf("Model [%s] ([b] Back, [q] Quit): ", formatTerminalSafe(recModel)))
+		choice, err := w.promptLine(fmt.Sprintf("Model [%s] ([m] Manual URL, [b] Back, [q] Quit): ", formatTerminalSafe(recModel)))
 		if err != nil {
 			return "", outcomeNone, err
 		}
 		trimmed := strings.TrimSpace(choice)
 		lower := strings.ToLower(trimmed)
+		if lower == "m" {
+			return "", outcomeManual, nil
+		}
 		if lower == "b" {
 			return "", outcomeBack, nil
 		}
@@ -749,7 +779,7 @@ func (w *initWizard) runAPIKeyFlow() (credentials.Record, initOutcomeKind, error
 		if !w.noBrowser && w.openBrowser != nil {
 			ans, bErr := w.promptLine("Open in browser? [y/N]: ")
 			if bErr != nil {
-				return credentials.Record{}, outcomeNone, bErr
+				return credentials.Record{Provider: spec.provider}, outcomeNone, bErr
 			}
 			if strings.EqualFold(strings.TrimSpace(ans), "y") || strings.EqualFold(strings.TrimSpace(ans), "yes") {
 				if openErr := w.openBrowser(w.ctx, spec.keysURL); openErr != nil {
@@ -764,14 +794,14 @@ func (w *initWizard) runAPIKeyFlow() (credentials.Record, initOutcomeKind, error
 				if isCancelOrEOF(sErr) {
 					return credentials.Record{}, outcomeQuit, nil
 				}
-				return credentials.Record{}, outcomeNone, sErr
+				return credentials.Record{Provider: spec.provider}, outcomeNone, sErr
 			}
 			key := strings.TrimSpace(rawKey)
 			if key == "" || hasControlChars(key) {
 				w.printf("API key cannot be empty or contain control characters.\n")
 				action, pErr := w.promptRetryBackQuit()
 				if pErr != nil {
-					return credentials.Record{}, outcomeNone, pErr
+					return credentials.Record{Provider: spec.provider}, outcomeNone, pErr
 				}
 				if action == outcomeBack {
 					break
@@ -975,6 +1005,8 @@ func detectShadowOverrides(cfg *config.Config, saved credentials.Record, lookupE
 		}
 	}
 
+	// LoadOrEnv copies env overrides directly onto cfg fields, so raw YAML presence
+	// cannot be distinguished while the corresponding env var is set.
 	if cfg != nil && cfg.FromConfigFile {
 		if p := strings.TrimSpace(cfg.Categorizer.Provider); p != "" && !strings.EqualFold(p, saved.Provider) && !envSet("CATEGORIZER_PROVIDER") {
 			addYAML("categorizer.provider")
@@ -1131,43 +1163,15 @@ func readSecretWithReader(ctx context.Context, in io.Reader, fallbackReader *buf
 	}
 	if f, ok := in.(*os.File); ok {
 		if fd, ok := fileFD(f); ok && term.IsTerminal(fd) {
-			oldState, stateErr := term.GetState(fd)
-			// Clear ECHO before writing the prompt so fast pastes/scripts cannot
-			// race ahead of term.ReadPassword's goroutine setup.
-			disableTerminalEcho(fd)
-			if out != nil && prompt != "" {
-				_, _ = fmt.Fprint(out, prompt)
+			secret, err := readTerminalSecretPlatform(ctx, fd, func() {
+				if out != nil && prompt != "" {
+					_, _ = fmt.Fprint(out, prompt)
+				}
+			})
+			if out != nil {
+				_, _ = fmt.Fprintln(out)
 			}
-			type secretResult struct {
-				val []byte
-				err error
-			}
-			ch := make(chan secretResult, 1)
-			go func() {
-				val, err := term.ReadPassword(fd)
-				ch <- secretResult{val: val, err: err}
-			}()
-			select {
-			case <-ctx.Done():
-				if stateErr == nil {
-					_ = term.Restore(fd, oldState)
-				}
-				if out != nil {
-					_, _ = fmt.Fprintln(out)
-				}
-				return "", ctx.Err()
-			case res := <-ch:
-				if stateErr == nil {
-					_ = term.Restore(fd, oldState)
-				}
-				if out != nil {
-					_, _ = fmt.Fprintln(out)
-				}
-				if res.err != nil {
-					return "", res.err
-				}
-				return string(res.val), nil
-			}
+			return secret, err
 		}
 	}
 	if out != nil && prompt != "" {
