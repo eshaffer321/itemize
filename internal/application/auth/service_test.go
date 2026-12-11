@@ -907,3 +907,73 @@ func (s *ctxCancelCheckingStore) SetActiveRecord(ctx context.Context, rec creden
 	}
 	return s.Store.(activeRecordSetter).SetActiveRecord(ctx, rec)
 }
+
+type nonAtomicStore struct {
+	credentials.Store
+}
+
+func TestService_SaveActiveRecord(t *testing.T) {
+	t.Run("atomically saves and activates credential record", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-old",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOpenAI))
+
+		err := svc.SaveActiveRecord(t.Context(), credentials.Record{
+			Provider: "  Anthropic ",
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-new",
+			Model:    "claude-haiku-4-5",
+		})
+		require.NoError(t, err)
+
+		active, err := store.GetActive(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, credentials.ProviderAnthropic, active)
+
+		rec, err := store.Get(t.Context(), credentials.ProviderAnthropic)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-ant-new", rec.APIKey)
+		assert.Equal(t, "claude-haiku-4-5", rec.Model)
+		assert.False(t, rec.UpdatedAt.IsZero())
+	})
+
+	t.Run("canceled context leaves store untouched", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOpenAI))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := svc.SaveActiveRecord(ctx, credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-test",
+		})
+		require.ErrorIs(t, err, context.Canceled)
+
+		active, aErr := store.GetActive(t.Context())
+		require.NoError(t, aErr)
+		assert.Equal(t, credentials.ProviderOpenAI, active)
+		_, gErr := store.Get(t.Context(), credentials.ProviderGemini)
+		assert.ErrorIs(t, gErr, credentials.ErrNotFound)
+	})
+
+	t.Run("rejects empty provider and non-atomic store", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		err := svc.SaveActiveRecord(t.Context(), credentials.Record{Kind: credentials.KindAPIKey, APIKey: "sk-x"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "provider cannot be empty")
+
+		nonAtomicSvc := NewService(nonAtomicStore{Store: store}, nil)
+		err = nonAtomicSvc.SaveActiveRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-x",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not support atomic save")
+	})
+}

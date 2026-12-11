@@ -610,6 +610,28 @@ func doctorStatusIconAndColor(st outputStyler, status doctor.Status) (string, st
 	}
 }
 
+func checkLLMRecord(
+	ctx context.Context,
+	rec credentials.Record,
+	logger *slog.Logger,
+	probeOpts localprobe.Options,
+) (doctor.LLMStatus, error) {
+	res, err := clients.ResolveRecordBackend(rec, logger)
+	if err != nil {
+		return doctor.LLMStatus{FixHint: res.FixHint}, err
+	}
+	info := res.Backend.Info()
+	status := doctor.LLMStatus{
+		Provider:         info.Provider,
+		Model:            info.Model,
+		Endpoint:         res.Backend.Endpoint(),
+		FixHint:          res.FixHint,
+		Warnings:         res.Warnings,
+		CredentialSource: res.Source,
+	}
+	return checkOnlineLLMHealth(ctx, res, status, probeOpts)
+}
+
 func checkOnlineLLMHealth(
 	ctx context.Context,
 	res clients.BackendResolution,

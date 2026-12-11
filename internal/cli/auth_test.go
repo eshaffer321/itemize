@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/oauth"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -346,4 +347,31 @@ func TestRunAuthCommand_StatusGeminiRedaction(t *testing.T) {
 	assert.Equal(t, "auth_store", payload.EffectiveBackend.Source)
 	require.Len(t, payload.Credentials, 1)
 	assert.True(t, payload.Credentials[0].HasSecret)
+}
+
+func TestRunAuthCommand_StatusErrNoLLMConfiguredSuppression(t *testing.T) {
+	clearCLIAuthLLMEnv(t)
+	store := credentials.NewStore(credentials.StoreOptions{
+		Keyring:  credentials.NewMemoryKeyring(),
+		FilePath: filepath.Join(t.TempDir(), "creds.json"),
+		GOOS:     "darwin",
+	})
+
+	var out, errOut bytes.Buffer
+	deps := AuthDeps{
+		Store: store,
+		ResolveBackend: func(*config.Config, credentials.Store, *slog.Logger) (clients.BackendResolution, error) {
+			return clients.BackendResolution{}, clients.ErrNoLLMConfigured
+		},
+	}
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"status"}, &out, &errOut))
+	assert.Contains(t, out.String(), "Effective backend: not configured\n")
+	assert.NotContains(t, out.String(), "not configured (")
+
+	out.Reset()
+	deps.ResolveBackend = func(*config.Config, credentials.Store, *slog.Logger) (clients.BackendResolution, error) {
+		return clients.BackendResolution{}, errors.New("corrupt credential store")
+	}
+	require.NoError(t, RunAuthCommand(t.Context(), &config.Config{}, deps, nil, []string{"status"}, &out, &errOut))
+	assert.Contains(t, out.String(), "Effective backend: not configured (corrupt credential store)")
 }

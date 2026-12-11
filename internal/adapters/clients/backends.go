@@ -520,6 +520,18 @@ func geminiConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey,
 	return apiKey, keySource, baseURL, rec
 }
 
+func resolveGeminiBaseURL(baseURLRaw string) (string, error) {
+	trimmed := strings.TrimSpace(baseURLRaw)
+	if trimmed == "" {
+		return defaultGeminiBaseURL, nil
+	}
+	return httpsec.SecureEndpointURL(trimmed, "", httpsec.EndpointOptions{
+		Label:       fmt.Sprintf("saved %s base URL (Record.BaseURL)", providerGemini),
+		SecretLabel: "GEMINI_API_KEY",
+		HasSecret:   true,
+	})
+}
+
 func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -528,17 +540,9 @@ func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, l
 	if apiKey == "" {
 		return nil, nil, "", errMissingKey(providerGemini)
 	}
-	baseURL := defaultGeminiBaseURL
-	if baseURLRaw != "" {
-		normalized, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
-			Label:       fmt.Sprintf("saved %s base URL (Record.BaseURL)", providerGemini),
-			SecretLabel: "GEMINI_API_KEY",
-			HasSecret:   true,
-		})
-		if urlErr != nil {
-			return nil, nil, "", urlErr
-		}
-		baseURL = normalized
+	baseURL, urlErr := resolveGeminiBaseURL(baseURLRaw)
+	if urlErr != nil {
+		return nil, nil, "", urlErr
 	}
 	storeModel := ""
 	if rec != nil {
@@ -757,6 +761,129 @@ func SelectBackendWithStore(cfg *config.Config, store credentials.Store, logger 
 // effective credential precedence source ("env", "config", or "auth_store").
 func ResolveBackendWithStore(cfg *config.Config, store credentials.Store, logger *slog.Logger) (BackendResolution, error) {
 	return resolveBackendFromSpecsWithStore(backendSpecs, cfg, store, logger)
+}
+
+// ResolveRecordBackend constructs a DiagnosticBackend strictly from rec without
+// reading process environment variables or config.yaml. It is used to verify
+// candidate credentials before saving them to credentials.Store.
+func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendResolution, error) {
+	provider := strings.ToLower(strings.TrimSpace(rec.Provider))
+	switch provider {
+	case providerOpenAI:
+		apiKey := strings.TrimSpace(rec.APIKey)
+		baseURLRaw := strings.TrimSpace(rec.BaseURL)
+		baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(baseURLRaw, apiKey != "")
+		if urlErr != nil {
+			return BackendResolution{
+				FixHint: "verify the OpenAI base URL is a valid http:// or https:// URL",
+			}, urlErr
+		}
+		if apiKey == "" && !isCustomBaseURL {
+			return BackendResolution{
+				FixHint: "enter a valid OpenAI API key from https://platform.openai.com/api-keys",
+			}, errors.New("OpenAI API key is required")
+		}
+		model := modelOrDefault(rec.Model, categorizer.DefaultModel)
+		raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL)
+		return BackendResolution{
+			Backend: newChatDiagnosticBackend(providerOpenAI, model, raw, logger, apiKey != ""),
+			FixHint: "verify your OpenAI API key at https://platform.openai.com/api-keys",
+			Source:  CredentialSourceAuthStore,
+		}, nil
+
+	case providerAnthropic:
+		apiKey := strings.TrimSpace(rec.APIKey)
+		if apiKey == "" {
+			return BackendResolution{
+				FixHint: "enter a valid Anthropic API key from https://platform.claude.com/settings/keys",
+			}, errors.New("Anthropic API key is required")
+		}
+		model := modelOrDefault(rec.Model, defaultAnthropicModel)
+		raw := anthropicclient.NewClientWithBaseURL(apiKey, strings.TrimSpace(rec.BaseURL))
+		return BackendResolution{
+			Backend: newChatDiagnosticBackend(providerAnthropic, model, raw, logger, true),
+			FixHint: "verify your Anthropic API key at https://platform.claude.com/settings/keys",
+			Source:  CredentialSourceAuthStore,
+		}, nil
+
+	case providerOpenRouter:
+		apiKey := strings.TrimSpace(rec.APIKey)
+		if apiKey == "" {
+			apiKey = strings.TrimSpace(rec.AccessToken)
+		}
+		if apiKey == "" {
+			return BackendResolution{
+				FixHint: "run 'itemize auth login openrouter' or enter a valid OpenRouter API key",
+			}, errors.New("OpenRouter API key is required")
+		}
+		model := modelOrDefault(rec.Model, openrouterclient.DefaultModel)
+		raw := openrouterclient.NewClientWithOptions(apiKey, openrouterclient.ClientOptions{
+			BaseURL: strings.TrimSpace(rec.BaseURL),
+			Model:   model,
+			Logger:  logger,
+		})
+		return BackendResolution{
+			Backend: newChatDiagnosticBackend(providerOpenRouter, model, raw, logger, true),
+			FixHint: "verify your OpenRouter key or run 'itemize auth login openrouter'",
+			Source:  CredentialSourceAuthStore,
+		}, nil
+
+	case providerGemini:
+		apiKey := strings.TrimSpace(rec.APIKey)
+		if apiKey == "" {
+			return BackendResolution{
+				FixHint: "enter a valid Google AI Studio API key from https://aistudio.google.com/apikey",
+			}, errors.New("Gemini API key is required")
+		}
+		baseURL, urlErr := resolveGeminiBaseURL(rec.BaseURL)
+		if urlErr != nil {
+			return BackendResolution{
+				FixHint: "verify the saved Gemini base URL",
+			}, urlErr
+		}
+		model := modelOrDefault(rec.Model, defaultGeminiModel)
+		raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL).
+			WithTimeout(geminiChatTimeout).
+			WithProvider("Gemini")
+		return BackendResolution{
+			Backend: newChatDiagnosticBackend(providerGemini, model, raw, logger, true),
+			FixHint: "verify your Google AI Studio API key at https://aistudio.google.com/apikey",
+			Source:  CredentialSourceAuthStore,
+		}, nil
+
+	case providerOllama, providerLMStudio:
+		baseURLRaw := strings.TrimSpace(rec.BaseURL)
+		if baseURLRaw == "" {
+			if provider == providerOllama {
+				baseURLRaw = localprobe.DefaultOllamaBaseURL
+			} else {
+				baseURLRaw = localprobe.DefaultLMStudioBaseURL
+			}
+		}
+		baseURL, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
+			Label: fmt.Sprintf("saved %s base URL (Record.BaseURL)", provider),
+		})
+		if urlErr != nil {
+			return BackendResolution{
+				FixHint: fmt.Sprintf("enter a valid local %s URL", provider),
+			}, urlErr
+		}
+		model := strings.TrimSpace(rec.Model)
+		if model == "" {
+			return BackendResolution{
+				FixHint: fmt.Sprintf("enter a local model name for %s", provider),
+			}, fmt.Errorf("%s requires a local model name", provider)
+		}
+		raw := openaiclient.NewClientWithBaseURL("", baseURL)
+		return BackendResolution{
+			Backend: newChatDiagnosticBackend(provider, model, raw, logger, false),
+			FixHint: fmt.Sprintf("verify %s is running and serving model %q", baseURL, model),
+			Source:  CredentialSourceAuthStore,
+		}, nil
+
+	default:
+		return BackendResolution{}, fmt.Errorf("unsupported credential provider %q for direct validation", strings.TrimSpace(rec.Provider))
+	}
 }
 
 // CategorizerFixHint returns an actionable troubleshooting hint for the
@@ -1123,5 +1250,5 @@ func unknownProviderFixHint(specs []BackendSpec) string {
 }
 
 func defaultAutoDetectFixHint() string {
-	return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli`
+	return `run 'itemize init' (or 'itemize auth login chatgpt' / 'itemize auth login openrouter', or set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_BASE_URL)`
 }

@@ -462,6 +462,8 @@ func TestSIWCClient_ErrorHandlingAndCheckOffline(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "subscription_sharing_user_not_eligible")
 		assert.Contains(t, err.Error(), "OPENAI_API_KEY")
+		assert.Contains(t, err.Error(), "itemize init")
+		assert.NotContains(t, err.Error(), "claude-cli")
 	})
 
 	t.Run("CheckOffline and Endpoint", func(t *testing.T) {

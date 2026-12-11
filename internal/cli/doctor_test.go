@@ -20,6 +20,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1036,5 +1037,90 @@ func TestCheckAmazonDoctor_BlockedVsSignInFixHint(t *testing.T) {
 		outcome := checkAmazonDoctor(context.Background(), cfg, target, false, nil)
 		assert.Equal(t, doctor.StatusFail, outcome.Status)
 		assert.Contains(t, outcome.Fix, "itemize amazon setup")
+	})
+}
+
+func TestCheckLLMRecord(t *testing.T) {
+	t.Run("validates candidate record independently of exported OPENAI_API_KEY", func(t *testing.T) {
+		clearCLIAuthLLMEnv(t)
+		t.Setenv("OPENAI_API_KEY", "sk-valid-exported-key")
+
+		var seenKey atomic.Value
+		gemSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenKey.Store(r.Header.Get("Authorization"))
+			if r.Header.Get("Authorization") != "Bearer AIza-good" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":{"message":"invalid key"}}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"data":[{"id":"gemini-3.5-flash-lite"}]}`)
+		}))
+		defer gemSrv.Close()
+
+		_, err := checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-bad",
+			BaseURL:  gemSrv.URL + "/v1beta/openai",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Equal(t, "Bearer AIza-bad", seenKey.Load())
+
+		status, err := checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-good",
+			BaseURL:  gemSrv.URL + "/v1beta/openai",
+		}, nil, localprobe.Options{})
+		require.NoError(t, err)
+		assert.Equal(t, "gemini", status.Provider)
+		assert.Equal(t, "Bearer AIza-good", seenKey.Load())
+	})
+
+	t.Run("validates local Ollama record via checkOnlineLLMHealth", func(t *testing.T) {
+		clearCLIAuthLLMEnv(t)
+		var modelsJSON atomic.Value
+		modelsJSON.Store(`{"models":[{"name":"llama3.2:latest"}]}`)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"llama3.2:latest"}]}`)
+			case "/api/tags":
+				_, _ = io.WriteString(w, modelsJSON.Load().(string))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		status, err := checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  srv.URL + "/v1",
+			Model:    "llama3.2",
+		}, nil, localprobe.Options{})
+		require.NoError(t, err)
+		assert.Empty(t, status.Warnings)
+
+		status, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  srv.URL + "/v1",
+			Model:    "missing-model",
+		}, nil, localprobe.Options{})
+		require.NoError(t, err)
+		require.Len(t, status.Warnings, 1)
+		assert.Contains(t, status.Warnings[0], "not found on Ollama")
+
+		modelsJSON.Store(`{"models":[]}`)
+		_, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  srv.URL + "/v1",
+			Model:    "llama3.2",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no models pulled")
 	})
 }

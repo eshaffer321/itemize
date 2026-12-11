@@ -114,6 +114,37 @@ func (s *Service) Store() credentials.Store {
 	return s.store
 }
 
+// SaveActiveRecord atomically persists rec and activates its provider in the
+// underlying store. It returns an error if ctx is canceled, rec.Provider is
+// empty, or the store does not support atomic save-and-activate.
+func (s *Service) SaveActiveRecord(ctx context.Context, rec credentials.Record) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	key := normalizeProvider(rec.Provider)
+	if key == "" {
+		return errors.New("provider cannot be empty")
+	}
+	rec.Provider = key
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = time.Now().UTC()
+	}
+	atomicStore, ok := s.store.(activeRecordSetter)
+	if !ok {
+		return errors.New("credential store does not support atomic save and activation")
+	}
+	if err := atomicStore.SetActiveRecord(ctx, rec); err != nil {
+		return err
+	}
+	if s.logger != nil {
+		s.logger.Info("saved AI credential", "provider", rec.Provider, "store", s.store.BackendName())
+	}
+	return nil
+}
+
 // RegisterProvider registers a concrete AuthProvider by its normalized Name().
 func (s *Service) RegisterProvider(p AuthProvider) {
 	if p == nil {

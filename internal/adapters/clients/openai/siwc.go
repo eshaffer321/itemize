@@ -34,7 +34,7 @@ const (
 	siwcRequestedScopes = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"
 	siwcAgentNameHint   = "itemize"
 	siwcRefreshSkew     = 60 * time.Second
-	siwcFallbackHint    = "set OPENAI_API_KEY (with CATEGORIZER_PROVIDER=openai or unset) or use CATEGORIZER_PROVIDER=claude-cli"
+	siwcFallbackHint    = "run 'itemize init' (or 'itemize auth login openrouter', or set OPENAI_API_KEY with CATEGORIZER_PROVIDER=openai or unset)"
 )
 
 // SIWCOptions configures SIWCAuthProvider and SIWCClient for production and tests.

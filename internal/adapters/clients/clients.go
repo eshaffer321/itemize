@@ -321,7 +321,7 @@ func errMissingKey(provider string) error {
 var ErrNoLLMConfigured = errors.New("no LLM API key configured")
 
 func errNoLLMKeyConfigured() error {
-	return fmt.Errorf("%w — set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli", ErrNoLLMConfigured)
+	return fmt.Errorf("%w — run 'itemize init' (or 'itemize auth login chatgpt' / 'itemize auth login openrouter', or set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_BASE_URL)", ErrNoLLMConfigured)
 }
 
 func modelOrDefault(model, fallback string) string {
