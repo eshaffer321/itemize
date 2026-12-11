@@ -8,7 +8,7 @@
 
 ## Precedence and working directory
 
-`itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`), enforcing strict **`env > config.yaml > auth store`** precedence for AI credentials:
+`itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`), enforcing strict **`env > config.yaml > credential store`** precedence for both Monarch (`MONARCH_COOKIE` > `monarch.cookie` > `itemize connect monarch`) and AI backends:
 
 1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `MONARCH_COOKIE`, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `AGY_CLI_BINARY`, `AGY_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `COSTCO_EMAIL`, `COSTCO_WAREHOUSE`, `AMAZON_ACCOUNT_NAME`, `AMAZON_COOKIE_FILE`, `TARGET_ACCOUNT_NAME`, and `HOMEDEPOT_COOKIE_FILE`) are read via `${VAR}` placeholders in `config.yaml` or fallback lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
@@ -185,8 +185,10 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | :--- | :--- |
 | `itemize sync [flags]` | Sync all enabled and configured providers and discovered accounts |
 | `itemize <walmart\|costco\|amazon\|target\|homedepot> [flags]` | Sync a single retailer (`amazon <acct>` is shorthand for `amazon -account <acct>`) |
-| `itemize doctor [flags]` | Validate SQLite, `MONARCH_COOKIE`, LLM key, rules, and retailer sessions |
-| `itemize amazon setup -account <name>` | Create `~/.itemize/amazon/<name>`, open Chromium for sign-in, and save cookies |
+| `itemize doctor [flags]` | Validate SQLite, Monarch session, LLM backend, rules, and retailer sessions |
+| `itemize connect <target> [flags]` | Guided browser sign-in (`monarch`, `amazon`) via pure-Go `--remote-debugging-pipe` CDP (zero Playwright); supports `-account`, `-browser`, `-paste` (`monarch`), `-timeout`, `-json` |
+| `itemize disconnect <target> [flags]` | Remove saved credentials for `monarch` or an `amazon` account (`-account`, `-json`) |
+| `itemize amazon setup -account <name>` | Transitional alias for `itemize connect amazon -account <name>` |
 | `itemize amazon returns -account <name>` | Print Amazon's return/refund ledger as JSON (does not write to Monarch) |
 | `itemize target set-session -account <name>` | Save a `target.com` session from a DevTools `Copy as cURL` piped on `stdin` |
 | `itemize target refresh -account <name>` | Force-renew a saved Target login now (syncs renew automatically) |
@@ -261,7 +263,7 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 
 | Variable | Description |
 | :--- | :--- |
-| `MONARCH_COOKIE` | Required Monarch session cookie (`sessionid=...; csrftoken=...`) copied from `app.monarch.com` (overrides `config.yaml`) |
+| `MONARCH_COOKIE` | Optional Monarch session cookie override (`session_id=...; csrftoken=...`); overrides `config.yaml` and saved `itemize connect monarch` keyring credentials |
 | `OPENAI_API_KEY` (`OPENAI_APIKEY`) | OpenAI API key (optional when targeting a custom local `OPENAI_BASE_URL`) |
 | `OPENAI_BASE_URL` | Custom OpenAI-compatible endpoint (e.g. `http://localhost:11434/v1` for Ollama, LM Studio, or OpenRouter; overrides `config.yaml`) |
 | `OPENAI_MODEL` | OpenAI model override (default `gpt-6-luna`; overrides `config.yaml`) |
@@ -362,7 +364,7 @@ Local `dev` builds disable telemetry by default (set `ITEMIZE_TELEMETRY_DEV=1` t
 - Machine hostnames (`server_name`), email addresses, or Costco login credentials
 - Account names, owner names, tag names, rule patterns, item names, categories, or local/cookie file paths
 - Order IDs, transaction IDs, GraphQL query variables, HTTP request payloads, or dollar amounts
-- Offline/local utility and credential commands (`auth`, `doctor -offline`, `cache`, `owners`, `undo`, `amazon setup`, `target set-session`, `target refresh`, `-h`/`version`) never send telemetry
+- Offline/local utility and credential commands (`auth`, `connect`, `disconnect`, `doctor -offline`, `cache`, `owners`, `undo`, `amazon setup`, `target set-session`, `target refresh`, `-h`/`version`) never send telemetry
 
 **Opt out:**
 

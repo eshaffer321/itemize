@@ -1,0 +1,460 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+)
+
+const (
+	maxConnectPasteBytes  = 1 << 20 // 1 MiB
+	connectCleanupTimeout = 5 * time.Second
+)
+
+// ConnectDeps supplies injectable dependencies for `itemize connect` and `itemize disconnect`.
+type ConnectDeps struct {
+	Store      credentials.Store
+	Service    *appconnect.Service
+	IsTerminal func(r io.Reader) bool
+}
+
+// ConnectJSONOutput is the structured JSON output for `itemize connect <target> -json`.
+type ConnectJSONOutput struct {
+	OK         bool                          `json:"ok"`
+	Command    string                        `json:"command"`
+	Connection *appconnect.ConnectionSummary `json:"connection"`
+}
+
+// DisconnectJSONOutput is the structured JSON output for `itemize disconnect <target> -json`.
+type DisconnectJSONOutput struct {
+	OK      bool   `json:"ok"`
+	Command string `json:"command"`
+	Target  string `json:"target"`
+	Account string `json:"account,omitempty"`
+}
+
+func newDefaultConnectService(cfg *config.Config, store credentials.Store, logger *slog.Logger) *appconnect.Service {
+	if store == nil {
+		store = credentials.DefaultStore(logger)
+	}
+	svc := appconnect.NewService(logger)
+	svc.Register(connectadapter.NewMonarchConnector(cfg, store, logger))
+	svc.Register(connectadapter.NewAmazonConnector(cfg, logger))
+	return svc
+}
+
+func withConnectSignals(ctx context.Context, svc *appconnect.Service) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	cleanup := func() {
+		stopSig()
+		if svc != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), connectCleanupTimeout)
+			defer cancel()
+			_ = svc.CancelAllFlows(cleanupCtx)
+		}
+	}
+	return sigCtx, cleanup
+}
+
+// RunConnectWithConfig executes `itemize connect <target>` with production dependencies.
+func RunConnectWithConfig(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	args []string,
+	in io.Reader,
+	out, errOut io.Writer,
+) error {
+	store := credentials.DefaultStore(logger)
+	svc := newDefaultConnectService(cfg, store, logger)
+	return RunConnectCommand(ctx, cfg, ConnectDeps{
+		Store:      store,
+		Service:    svc,
+		IsTerminal: isReaderTerminal,
+	}, logger, args, in, out, errOut)
+}
+
+// RunDisconnectWithConfig executes `itemize disconnect <target>` with production dependencies.
+func RunDisconnectWithConfig(
+	ctx context.Context,
+	cfg *config.Config,
+	logger *slog.Logger,
+	args []string,
+	out, errOut io.Writer,
+) error {
+	store := credentials.DefaultStore(logger)
+	svc := newDefaultConnectService(cfg, store, logger)
+	return RunDisconnectCommand(ctx, cfg, ConnectDeps{
+		Store:   store,
+		Service: svc,
+	}, logger, args, out, errOut)
+}
+
+// RunConnectCommand executes `itemize connect <target> [flags]`.
+func RunConnectCommand(
+	ctx context.Context,
+	cfg *config.Config,
+	deps ConnectDeps,
+	logger *slog.Logger,
+	args []string,
+	in io.Reader,
+	out, errOut io.Writer,
+) (resultErr error) {
+	if in == nil {
+		in = strings.NewReader("")
+	}
+	if out == nil {
+		out = io.Discard
+	}
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+
+	var (
+		account     string
+		browserPath string
+		pasteMode   bool
+		timeout     time.Duration
+		jsonOut     bool
+	)
+
+	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon)")
+	fs.StringVar(&browserPath, "browser", "", "Path to a Chromium-family browser binary")
+	fs.BoolVar(&pasteMode, "paste", false, "Read Cookie header or DevTools 'Copy as cURL' from stdin instead of opening a browser")
+	fs.DurationVar(&timeout, "timeout", appconnect.DefaultFlowTimeout, "Maximum time to wait for sign-in")
+	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
+	fs.Usage = func() { printConnectUsage(errOut) }
+
+	jsonMode := false
+	defer wrapJSONMode(&resultErr, &jsonMode)
+
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help" || args[0] == "help") {
+		printConnectUsage(out)
+		return flag.ErrHelp
+	}
+
+	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	jsonMode = resolveFlagJSON(fs, flagArgs, jsonOut, err)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return asUsageError(err)
+	}
+	if len(pos) == 0 {
+		printConnectUsage(errOut)
+		return newUsageError("connect: <target> is required (available: monarch, amazon)")
+	}
+	if len(pos) > 1 {
+		return newUsageError("connect: unexpected positional arguments: %s", strings.Join(pos[1:], " "))
+	}
+	if timeout <= 0 {
+		return newUsageError("connect: -timeout must be positive")
+	}
+	if pasteMode && strings.TrimSpace(browserPath) != "" {
+		return newUsageError("connect: cannot combine -paste with -browser")
+	}
+
+	target := strings.ToLower(strings.TrimSpace(pos[0]))
+	svc := deps.Service
+	if svc == nil {
+		svc = newDefaultConnectService(cfg, deps.Store, logger)
+	}
+	isTerm := deps.IsTerminal
+	if isTerm == nil {
+		isTerm = isReaderTerminal
+	}
+
+	var pasteInput string
+	if pasteMode {
+		// Validate target & paste support before blocking on stdin.
+		if err := validateConnectPasteTarget(svc, target, account); err != nil {
+			return err
+		}
+		if isTerm(in) {
+			_, _ = fmt.Fprintln(errOut, "Paste your Cookie header or DevTools 'Copy as cURL' command, then press Ctrl-D:")
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(in, maxConnectPasteBytes+1))
+		if readErr != nil {
+			return fmt.Errorf("read pasted credential input: %w", readErr)
+		}
+		if len(raw) > maxConnectPasteBytes {
+			return fmt.Errorf("pasted input exceeds %d bytes", maxConnectPasteBytes)
+		}
+		pasteInput = string(raw)
+		if strings.TrimSpace(pasteInput) == "" {
+			return newUsageError("connect: -paste requires non-empty input on stdin")
+		}
+	}
+
+	statusOut := out
+	if jsonOut {
+		statusOut = errOut
+	}
+
+	sigCtx, cleanup := withConnectSignals(ctx, svc)
+	defer cleanup()
+
+	req := appconnect.Request{
+		Target:      target,
+		Account:     strings.TrimSpace(account),
+		BrowserPath: strings.TrimSpace(browserPath),
+		PasteInput:  pasteInput,
+		Timeout:     timeout,
+		OnStatus: func(ev appconnect.StatusEvent) {
+			if ev.Message == "" || ev.State == appconnect.StateCompleted {
+				return
+			}
+			_, _ = fmt.Fprintln(statusOut, ev.Message)
+		},
+	}
+
+	snap, err := svc.Start(sigCtx, req)
+	if err != nil {
+		return classifyConnectStartError(err)
+	}
+	summary, err := svc.Wait(sigCtx, snap.ID)
+	if err != nil {
+		return err
+	}
+
+	if jsonOut {
+		return writeJSON(out, ConnectJSONOutput{
+			OK:         true,
+			Command:    "connect",
+			Connection: summary,
+		})
+	}
+	return writeConnectSummary(out, summary)
+}
+
+// RunDisconnectCommand executes `itemize disconnect <target> [-account <name>] [-json]`.
+func RunDisconnectCommand(
+	ctx context.Context,
+	cfg *config.Config,
+	deps ConnectDeps,
+	logger *slog.Logger,
+	args []string,
+	out, errOut io.Writer,
+) (resultErr error) {
+	if out == nil {
+		out = io.Discard
+	}
+	if errOut == nil {
+		errOut = io.Discard
+	}
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+
+	var (
+		account string
+		jsonOut bool
+	)
+	fs := flag.NewFlagSet("disconnect", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon)")
+	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
+	fs.Usage = func() { printDisconnectUsage(errOut) }
+
+	jsonMode := false
+	defer wrapJSONMode(&resultErr, &jsonMode)
+
+	if len(args) > 0 && (args[0] == "-h" || args[0] == "-help" || args[0] == "--help" || args[0] == "help") {
+		printDisconnectUsage(out)
+		return flag.ErrHelp
+	}
+
+	pos, flagArgs, err := parseFlagsAndPositionals(fs, args)
+	jsonMode = resolveFlagJSON(fs, flagArgs, jsonOut, err)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return asUsageError(err)
+	}
+	if len(pos) == 0 {
+		printDisconnectUsage(errOut)
+		return newUsageError("disconnect: <target> is required (available: monarch, amazon)")
+	}
+	if len(pos) > 1 {
+		return newUsageError("disconnect: unexpected positional arguments: %s", strings.Join(pos[1:], " "))
+	}
+
+	target := strings.ToLower(strings.TrimSpace(pos[0]))
+	acct := strings.TrimSpace(account)
+	svc := deps.Service
+	if svc == nil {
+		svc = newDefaultConnectService(cfg, deps.Store, logger)
+	}
+
+	if err := svc.Disconnect(ctx, target, acct); err != nil {
+		return classifyConnectStartError(err)
+	}
+
+	resolvedAcct := acct
+	if target == connectadapter.TargetAmazon && resolvedAcct == "" {
+		resolvedAcct = "default"
+	}
+
+	if jsonOut {
+		return writeJSON(out, DisconnectJSONOutput{
+			OK:      true,
+			Command: "disconnect",
+			Target:  target,
+			Account: resolvedAcct,
+		})
+	}
+	if resolvedAcct != "" {
+		_, err = fmt.Fprintf(out, "Disconnected %s (%s).\n", target, resolvedAcct)
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Disconnected %s.\n", target)
+	return err
+}
+
+func validateConnectPasteTarget(svc *appconnect.Service, target, account string) error {
+	for _, desc := range svc.Targets(context.Background()) {
+		if desc.Name == target {
+			if !desc.SupportsPaste {
+				return asUsageError(fmt.Errorf("%w: %s", appconnect.ErrPasteUnsupported, target))
+			}
+			if !desc.SupportsAccounts && strings.TrimSpace(account) != "" {
+				return asUsageError(appconnect.ErrAccountUnsupported)
+			}
+			return nil
+		}
+	}
+	return asUsageError(fmt.Errorf("%w: %q (available: monarch, amazon)", appconnect.ErrUnknownTarget, target))
+}
+
+func classifyConnectStartError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, appconnect.ErrUnknownTarget) ||
+		errors.Is(err, appconnect.ErrPasteUnsupported) ||
+		errors.Is(err, appconnect.ErrAccountUnsupported) ||
+		errors.Is(err, appconnect.ErrAccountRequired) ||
+		strings.Contains(strings.ToLower(err.Error()), "invalid amazon account name") ||
+		strings.Contains(strings.ToLower(err.Error()), "cannot combine -paste with -browser") {
+		return asUsageError(err)
+	}
+	return err
+}
+
+func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
+	if s == nil {
+		return nil
+	}
+	var label string
+	if s.Account != "" {
+		label = fmt.Sprintf("%s (%s)", s.Target, s.Account)
+	} else {
+		label = s.Target
+	}
+	if s.StorageLocation != "" {
+		if _, err := fmt.Fprintf(out, "Connected %s [%s: %s].\n", label, s.StorageBackend, s.StorageLocation); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(out, "Connected %s [%s].\n", label, s.StorageBackend); err != nil {
+			return err
+		}
+	}
+	if cats, ok := s.Details["categories"].(int); ok && cats > 0 {
+		if _, err := fmt.Fprintf(out, "Verified live Monarch session (%d categories).\n", cats); err != nil {
+			return err
+		}
+	}
+	if cookies, ok := s.Details["cookies"].(int); ok && cookies > 0 && s.Target == connectadapter.TargetAmazon {
+		if _, err := fmt.Fprintf(out, "Saved %d Amazon cookies.\n", cookies); err != nil {
+			return err
+		}
+	}
+	if s.ShadowWarning != "" {
+		if _, err := fmt.Fprintf(out, "Warning: %s\n", s.ShadowWarning); err != nil {
+			return err
+		}
+	}
+	switch s.Target {
+	case connectadapter.TargetMonarch:
+		_, err := fmt.Fprintln(out, "Next: run 'itemize doctor' to verify Monarch and your providers.")
+		return err
+	case connectadapter.TargetAmazon:
+		acct := s.Account
+		if acct == "" {
+			acct = "default"
+		}
+		_, err := fmt.Fprintf(out, "Next: test safely with:\n  itemize amazon -account %s -dry-run -days 14 -max 1\n", acct)
+		return err
+	default:
+		return nil
+	}
+}
+
+func printConnectUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `Usage:
+  itemize connect <target> [flags]
+
+Guides human-in-the-loop sign-in using your locally installed Chromium browser
+(Chrome, Brave, Edge, Chromium, Arc, or Vivaldi) with zero Playwright/Node
+dependencies, validates the session live, and saves it securely.
+
+Targets:
+  monarch   Sign in to app.monarch.com and save session cookie to OS keyring (or 0600 file fallback)
+  amazon    Sign in to amazon.com in a persistent profile and save cookies to ~/.amazon-go/
+
+Flags:
+  -account string   Account name for multi-account targets (amazon defaults to "default")
+  -browser string   Explicit path to a Chromium-family browser binary
+  -paste            Read Cookie header or DevTools 'Copy as cURL' from stdin (monarch)
+  -timeout duration Maximum wait time for sign-in (default 5m)
+  -json             Emit structured JSON output on stdout (progress routed to stderr)
+
+Examples:
+  itemize connect monarch
+  pbpaste | itemize connect monarch -paste
+  itemize connect amazon -account default
+  itemize connect amazon -account wife
+`)
+}
+
+func printDisconnectUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `Usage:
+  itemize disconnect <target> [flags]
+
+Removes saved session credentials for a connected target. For Amazon, only the
+cookie snapshot (~/.amazon-go/cookies-<account>.json) is deleted; the browser
+profile under ~/.itemize/amazon/<account> is preserved for faster re-login.
+
+Targets:
+  monarch   Remove saved Monarch session from OS keyring / fallback file
+  amazon    Remove saved Amazon cookie file for -account (default: "default")
+
+Flags:
+  -account string   Account name for multi-account targets (default "default" for amazon)
+  -json             Emit structured JSON output on stdout
+`)
+}

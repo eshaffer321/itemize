@@ -99,6 +99,14 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunAuth call")
 			return nil
 		},
+		RunConnect: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _, _ io.Writer) error {
+			t.Fatalf("unexpected RunConnect call")
+			return nil
+		},
+		RunDisconnect: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _, _ io.Writer) error {
+			t.Fatalf("unexpected RunDisconnect call")
+			return nil
+		},
 		RunTargetRefresh: func(_ context.Context, _ *config.Config, _ bool, _ string, _ io.Writer) error {
 			t.Fatalf("unexpected RunTargetRefresh call")
 			return nil
@@ -115,7 +123,7 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected ListAmazonAccounts call")
 			return nil, nil
 		},
-		RunAmazonSetup: func(_ *config.Config, _ AmazonImportOptions) error {
+		RunAmazonSetup: func(_ context.Context, _ *config.Config, _ AmazonImportOptions) error {
 			t.Fatalf("unexpected RunAmazonSetup call")
 			return nil
 		},
@@ -123,7 +131,7 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunAmazonReturns call")
 			return nil
 		},
-		RunAmazonImport: func(_ *config.Config, _ AmazonImportOptions) error {
+		RunAmazonImport: func(_ context.Context, _ *config.Config, _ AmazonImportOptions) error {
 			t.Fatalf("unexpected RunAmazonImport call")
 			return nil
 		},
@@ -192,6 +200,12 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunAuth != nil {
 		deps.RunAuth = override.RunAuth
+	}
+	if override.RunConnect != nil {
+		deps.RunConnect = override.RunConnect
+	}
+	if override.RunDisconnect != nil {
+		deps.RunDisconnect = override.RunDisconnect
 	}
 	if override.RunTargetRefresh != nil {
 		deps.RunTargetRefresh = override.RunTargetRefresh
@@ -1000,7 +1014,7 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		} {
 			var gotOpts AmazonImportOptions
 			r := newTestRouter(t, RouterDeps{
-				RunAmazonSetup: func(_ *config.Config, opts AmazonImportOptions) error {
+				RunAmazonSetup: func(_ context.Context, _ *config.Config, opts AmazonImportOptions) error {
 					gotOpts = opts
 					return nil
 				},
@@ -1095,7 +1109,7 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 	t.Run("amazon -import-browser-profile and non-amazon rejection", func(t *testing.T) {
 		var gotOpts AmazonImportOptions
 		r := newTestRouter(t, RouterDeps{
-			RunAmazonImport: func(_ *config.Config, opts AmazonImportOptions) error {
+			RunAmazonImport: func(_ context.Context, _ *config.Config, opts AmazonImportOptions) error {
 				gotOpts = opts
 				return nil
 			},
@@ -1115,7 +1129,7 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		// Import error stays on terminal stderr without sending telemetry.
 		capCalled := false
 		rErr := newTestRouter(t, RouterDeps{
-			RunAmazonImport: func(_ *config.Config, _ AmazonImportOptions) error {
+			RunAmazonImport: func(_ context.Context, _ *config.Config, _ AmazonImportOptions) error {
 				return errors.New("profile missing")
 			},
 			CaptureError: func(_ error, _, _ string) {

@@ -104,17 +104,17 @@ itemize sync -dry-run
 
 ---
 
-## Phase 2: Unified Guided Auth for Monarch & Retailers (`#148`)
+## Phase 2: Unified Guided Auth for Monarch & Retailers (`#148`, `#270`, `#271`)
 
-Replace manual DevTools cookie/cURL extraction with a unified `itemize connect <target>` (also invoked by `itemize init` and `itemize serve` UI):
+Replace manual DevTools cookie/cURL extraction and Playwright/Node dependencies with a unified `itemize connect <target>` backed by a pure-Go `--remote-debugging-pipe` CDP engine (`internal/adapters/browserauth/`, zero TCP sockets, zero Playwright; full specification in [docs/design-guided-browser-connect.md](design-guided-browser-connect.md)):
 
 | Target | Current Friction | Guided Replacement | Special Constraints |
 | :--- | :--- | :--- | :--- |
-| **Monarch** | Copy `MONARCH_COOKIE` from DevTools GraphQL | Playwright browser login to `app.monarch.com` -> extract `sessionid` + `csrftoken` -> validate via `monarch.GetCategories` | Handle 2FA/passkeys interactively in visible browser; store in `credentials` store |
-| **Amazon** | Already works (`itemize amazon setup`) | Reuse directly (`itemize connect amazon -account <name>`) | Keep multi-account support |
-| **Target** | Open Incognito -> copy `history` as cURL -> `pbpaste \| itemize target set-session` | Launch **ephemeral/incognito** Playwright context to `target.com/orders`, capture the `history` request headers/tokens automatically, close without signing out | **Critical:** Target rotates refresh tokens on every use; must never persist a reusable browser profile that stays open or auto-refreshes |
-| **Walmart** | Install `walmart` CLI -> copy `getOrder` cURL -> `walmart -init` | Capture `getOrder` cookies/headers in Playwright and write `~/.walmart-api/cookies.json` directly from `itemize` | Guard against bot challenges; expose status in `itemize doctor` |
-| **Costco** | Install `costco-cli` -> copy `oauth2/v2.0/token` JSON response | Capture `signin.costco.com` token response in Playwright and save `~/.costco/tokens.json` | Respect existing `costco-go` token schema (~90d refresh token) |
+| **Monarch** (Wave 1, `#270`) | Copy `MONARCH_COOKIE` from DevTools GraphQL | Ephemeral pure-Go pipe CDP login to `app.monarch.com` -> extract `session_id` + `csrftoken` -> validate via `Categories.List` (plus `-paste` fallback) | Handle 2FA/passkeys interactively in visible browser; store in `credentials.Store` (`KindSessionCookie`) |
+| **Amazon** (Wave 1, `#270`) | Required Node + Playwright (~150 MB Chromium) | Persistent pure-Go pipe CDP login (`itemize connect amazon -account <name>`, keeping `amazon setup` as transitional alias) | Keep multi-account `~/.itemize/amazon/<account>` profiles and atomic `0600` `~/.amazon-go/` cookies |
+| **Target** (Wave 2, `#271`) | Open Incognito -> copy `history` as cURL -> `pbpaste \| itemize target set-session` | Launch **ephemeral** pure-Go pipe CDP context to `target.com/orders`, capture the `history` request headers/tokens via `Network.enable` (no `Runtime.enable`), close without signing out | **Critical:** Target rotates refresh tokens on every use; must never persist a reusable browser profile that stays open or auto-refreshes |
+| **Walmart** (Wave 2, `#271`) | Install `walmart` CLI -> copy `getOrder` cURL -> `walmart -init` | Capture cookies in pure-Go pipe CDP and write `~/.walmart-api/cookies.json` directly from `itemize` | Guard against bot challenges; expose status in `itemize doctor` |
+| **Costco** (Wave 2, `#271`) | Install `costco-cli` -> copy `oauth2/v2.0/token` JSON response | Capture `signin.costco.com` token response in pure-Go pipe CDP and save `~/.costco/tokens.json` | Respect existing `costco-go` token schema (~90d refresh token) |
 
 ---
 
@@ -131,7 +131,7 @@ Replace manual DevTools cookie/cURL extraction with a unified `itemize connect <
                                   | HTTP/JSON on 127.0.0.1 (+ CORS/token)
 +---------------------------------v---------------------------------+
 | Shared Go Core (`itemize`)                                        |
-|  - Auth flows (SIWC, OpenRouter PKCE, Playwright `connect`)       |
+|  - Auth flows (SIWC, OpenRouter PKCE, pure-Go CDP `connect`)      |
 |  - Sync Orchestrator, Providers (Walmart/Costco/Amazon/Target)    |
 |  - Pure Domain (`matcher`, `allocator`, `splitter`, `rules`)      |
 |  - SQLite (`monarch_sync.db`: dedup, snapshots/undo, item cache)  |
@@ -162,6 +162,6 @@ Replace manual DevTools cookie/cURL extraction with a unified `itemize connect <
 1. **Benchmark small/local models before making them defaults (`#147`):** Test Gemini Nano (~3B), Apple `FoundationModels` (~3B), and `openrouter/free` models on the 100–200 item Walmart/Costco/Amazon/Target dataset alongside `#147`, paying special attention to terse Costco receipt abbreviations (`KS BATH TISSUE`, `KS ORG EGGS`).
 2. **Verify SIWC Responses API structured output:** Confirm `text.format` JSON schema enforcement and SSE error formats against live `https://api.openai.com/v1/responses` with a `dynamic_agent_client` token.
 3. **Keychain vs. headless Linux / Docker:** Ensure credential lookup degrades cleanly to `0600` files and env vars without blocking or prompting on headless servers/cron.
-4. **Playwright footprint for non-CLI desktop users:** Decide whether `itemize connect` downloads Playwright/Chromium on demand or uses an already-installed system Chrome/Edge (`channel: "chrome"`) to avoid a ~150 MB extra browser download for non-tech users.
+4. **Zero-Playwright browser footprint (resolved in `#270`):** `itemize connect` drives the user's already-installed Chromium-family browser (Chrome, Brave, Edge, Chromium, Arc, Vivaldi) via stdlib `--remote-debugging-pipe` CDP (zero Node.js, zero ~150 MB Chromium download, zero TCP sockets), with `-browser <path>` and `-paste` fallbacks.
 5. **Security & Privacy:** Never write OAuth tokens, refresh tokens, `MONARCH_COOKIE`, or `sk-or-v1-...` keys to logs (`slog`), `config.yaml` examples, SQLite `api_calls`, or Sentry telemetry.
 6. **Subprocess Prompt-Injection Hardening (`agy -p`):** Add a test with a crafted item description instructing the model to read or edit a local file, verifying that the restrictive mode + tool-disablement flags prevent any tool execution.
