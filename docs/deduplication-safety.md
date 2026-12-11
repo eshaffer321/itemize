@@ -218,18 +218,14 @@ Use a `-days` window that reaches back to the orders. `itemize undo` never chang
 ./itemize walmart -days 14 -verbose
 ```
 
-### Test 2: Monarch State Protection
+### Test 2: Monarch State Protection (Isolated Database)
+Run against a temporary directory and SQLite path so your live database (and any scheduled sync jobs) are never touched:
 ```bash
-# Stop any running sync/serve jobs, then back up to a unique timestamped file before removing
-backup="monarch_sync.db.bak.$(date +%Y%m%d-%H%M%S)"
-cp -p monarch_sync.db "$backup" && rm monarch_sync.db
-
-# Dry-run against the fresh database to verify Layer 2 skips already-split parent transactions
-./itemize walmart -dry-run -days 14 -verbose
-
-# Restore your original database (preserves TransactionClaims, cache, and undo snapshots)
-mv "$backup" monarch_sync.db
+tmpdir="$(mktemp -d)"
+(cd "$tmpdir" && MONARCH_DB_PATH="$tmpdir/test.db" itemize walmart -dry-run -days 14 -verbose)
+rm -rf "$tmpdir"
 ```
+> If your normal setup relies on `config.yaml` rather than environment variables (`MONARCH_COOKIE` and your LLM backend), copy `config.yaml` into `$tmpdir` and point `storage.database_path` at `$tmpdir/test.db` before running. Transactions that Monarch returns with `HasSplits: true` are skipped by Layer 2.
 
 ### Test 3: Force Flag
 ```bash

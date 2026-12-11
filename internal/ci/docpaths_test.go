@@ -125,6 +125,10 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"Link: [Providers](providers.md#homedepot) and [Types](../internal/adapters/providers/types.go).",
 			"Code-label link: [`internal/adapters/providers/types.go`](../internal/adapters/providers/types.go).",
 			"Inline code example link: `[label](target-not-a-file.md)` and `` `[ref-code]: missing-code.md` ``.",
+			"Double backslash before code span: \\\\`[not-a-link](even-bs-not-a-file.md)`",
+			"Multiline code span: `",
+			"[multiline-label](multiline-not-a-file.md)",
+			"`",
 			`Titled link: [Providers](providers.md "Retailer guide") and [Angle](<providers.md>).`,
 			"Reference link: [Ref Providers][prov-ref]",
 			"[prov-ref]: providers.md#homedepot",
@@ -160,6 +164,7 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"Broken link: [Gone](design-migrations.md)",
 			`Broken titled link: [Gone Titled](missing-titled.md "Guide")`,
 			"Broken parent link: [Missing](../internal/nonexistent.go)",
+			"Escaped backticks: \\`[Gone Escaped](missing-escaped.md)\\`",
 			"Escaping link to existing file outside checkout: [Escape](../../outside.md)",
 			"Escaping repo path: `internal/../../outside.md`",
 			"Broken ref link: [Gone Ref][gone-ref]",
@@ -179,6 +184,7 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"design-migrations.md",
 			"missing-titled.md",
 			"../internal/nonexistent.go",
+			"missing-escaped.md",
 			"../../outside.md",
 			"internal/../../outside.md",
 			"missing-ref.md",
@@ -200,7 +206,10 @@ func TestDocPaths_Scanner(t *testing.T) {
 		mustWriteFile(t, filepath.Join(root, "docs/bug-fixes.md"), "# Bugs\n")
 		mustWriteFile(t, filepath.Join(root, "docs/testing.md"), "# Testing\n")
 		if err := os.Symlink("AGENTS.md", filepath.Join(root, "CLAUDE.md")); err != nil {
-			t.Fatalf("create symlink: %v", err)
+			t.Fatalf("create root symlink: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(outer, "outside.md"), filepath.Join(root, "docs/linked.md")); err != nil {
+			t.Fatalf("create docs symlink: %v", err)
 		}
 
 		got, err := collectActiveDocs(root)
@@ -225,11 +234,11 @@ func collectActiveDocs(root string) ([]string, error) {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
 			continue
 		}
-		info, err := os.Lstat(filepath.Join(root, entry.Name()))
+		symlink, err := isSymlink(filepath.Join(root, entry.Name()))
 		if err != nil {
 			return nil, err
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		if symlink {
 			continue
 		}
 		docs = append(docs, entry.Name())
@@ -242,6 +251,13 @@ func collectActiveDocs(root string) ([]string, error) {
 	}
 	for _, entry := range docEntries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		symlink, err := isSymlink(filepath.Join(docsDir, entry.Name()))
+		if err != nil {
+			return nil, err
+		}
+		if symlink {
 			continue
 		}
 		name := entry.Name()
@@ -259,12 +275,22 @@ func collectActiveDocs(root string) ([]string, error) {
 	return docs, nil
 }
 
+func isSymlink(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	return info.Mode()&os.ModeSymlink != 0, nil
+}
+
 func checkDocContent(root, docPath, content string) []docPathFinding {
 	var findings []docPathFinding
+	lines := strings.Split(content, "\n")
+	strippedLines := stripNonFencedInlineCodeSpans(lines)
+
 	var fenceChar byte
 	fenceLen := 0
 
-	lines := strings.Split(content, "\n")
 	for idx, line := range lines {
 		lineNum := idx + 1
 		if nextChar, nextLen, isFence := updateFenceState(line, fenceChar, fenceLen); isFence {
@@ -318,7 +344,7 @@ func checkDocContent(root, docPath, content string) []docPathFinding {
 
 		if !inFence {
 			docDir := filepath.Dir(filepath.FromSlash(docPath))
-			lineWithoutCodeSpans := stripInlineCodeSpans(line)
+			lineWithoutCodeSpans := strippedLines[idx]
 			for _, m := range markdownLinkPattern.FindAllStringSubmatch(lineWithoutCodeSpans, -1) {
 				dest := m[1]
 				if dest == "" {
@@ -376,34 +402,80 @@ func checkRelativeMarkdownTarget(root, docDir, docPath string, lineNum int, rawT
 	return docPathFinding{}, false
 }
 
-// stripInlineCodeSpans replaces CommonMark inline backtick code spans with
-// spaces so literal link syntax inside inline code (e.g. `[label](target.md)`)
-// is not treated as a Markdown link while preserving links whose labels contain
-// inline code (e.g. [`path`](../path)).
-func stripInlineCodeSpans(line string) string {
+// stripNonFencedInlineCodeSpans blanks CommonMark inline code spans (including
+// multiline spans within a paragraph) across non-fenced lines while preserving
+// line boundaries and ignoring backslash-escaped opening backticks. This keeps
+// literal link syntax inside inline code (e.g. `[label](target.md)`) out of
+// Markdown-link scans while preserving links whose labels contain inline code
+// (e.g. [`path`](../path)).
+func stripNonFencedInlineCodeSpans(lines []string) []string {
+	out := make([]string, len(lines))
+	copy(out, lines)
+
+	var fenceChar byte
+	fenceLen := 0
+	paraStart := -1
+
+	flushParagraph := func(end int) {
+		if paraStart < 0 || paraStart >= end {
+			paraStart = -1
+			return
+		}
+		joined := strings.Join(lines[paraStart:end], "\n")
+		stripped := stripInlineCodeSpansPreservingNewlines(joined)
+		parts := strings.Split(stripped, "\n")
+		copy(out[paraStart:end], parts)
+		paraStart = -1
+	}
+
+	for i, line := range lines {
+		if nextChar, nextLen, isFence := updateFenceState(line, fenceChar, fenceLen); isFence {
+			flushParagraph(i)
+			fenceChar, fenceLen = nextChar, nextLen
+			continue
+		}
+		if fenceLen > 0 || strings.TrimSpace(line) == "" {
+			flushParagraph(i)
+			continue
+		}
+		if paraStart < 0 {
+			paraStart = i
+		}
+	}
+	flushParagraph(len(lines))
+	return out
+}
+
+func stripInlineCodeSpansPreservingNewlines(text string) string {
 	var b strings.Builder
-	b.Grow(len(line))
-	for i := 0; i < len(line); {
-		if line[i] != '`' {
-			b.WriteByte(line[i])
+	b.Grow(len(text))
+	for i := 0; i < len(text); {
+		if text[i] != '`' {
+			b.WriteByte(text[i])
+			i++
+			continue
+		}
+		if isEscapedByBackslash(text, i) {
+			b.WriteByte('`')
 			i++
 			continue
 		}
 		runEnd := i
-		for runEnd < len(line) && line[runEnd] == '`' {
+		for runEnd < len(text) && text[runEnd] == '`' {
 			runEnd++
 		}
 		tickLen := runEnd - i
 
 		// Find the matching closing backtick run of exact length tickLen.
+		// Inside a code span, backslashes are literal in CommonMark.
 		closeStart := -1
-		for j := runEnd; j < len(line); {
-			if line[j] != '`' {
+		for j := runEnd; j < len(text); {
+			if text[j] != '`' {
 				j++
 				continue
 			}
 			k := j
-			for k < len(line) && line[k] == '`' {
+			for k < len(text) && text[k] == '`' {
 				k++
 			}
 			if k-j == tickLen {
@@ -413,18 +485,29 @@ func stripInlineCodeSpans(line string) string {
 			j = k
 		}
 		if closeStart < 0 {
-			// Unmatched backtick run: keep verbatim.
-			b.WriteString(line[i:runEnd])
+			b.WriteString(text[i:runEnd])
 			i = runEnd
 			continue
 		}
 		spanEnd := closeStart + tickLen
 		for k := i; k < spanEnd; k++ {
-			b.WriteByte(' ')
+			if text[k] == '\n' {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
 		}
 		i = spanEnd
 	}
 	return b.String()
+}
+
+func isEscapedByBackslash(s string, idx int) bool {
+	backslashes := 0
+	for i := idx - 1; i >= 0 && s[i] == '\\'; i-- {
+		backslashes++
+	}
+	return backslashes%2 == 1
 }
 
 // updateFenceState tracks CommonMark fenced code blocks by marker character
