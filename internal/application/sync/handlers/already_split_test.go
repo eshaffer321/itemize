@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -197,7 +199,7 @@ func TestWalmartHandler_AlreadySplit_RefundOnlyCreditIsNotRewritten(t *testing.T
 	returned := []providers.OrderItem{&walmartTestItem{name: "Returned item", price: 15, quantity: 1}}
 	order := &walmartTestOrder{
 		id: "W-REFUND", date: orderDate, total: 15, subtotal: 15, items: returned,
-		chargesErr:    errors.New("no positive charges found (order may be fully refunded or paid entirely with gift card)"),
+		chargesErr:    fmt.Errorf("%w (order may be fully refunded or paid entirely with gift card)", walmartprovider.ErrNoPositiveCharges),
 		refundCharges: []float64{15},
 		refundItems:   returned,
 	}

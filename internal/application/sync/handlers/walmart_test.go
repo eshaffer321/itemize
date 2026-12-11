@@ -3,12 +3,14 @@ package handlers
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
@@ -247,28 +249,71 @@ func TestWalmartHandler_ProcessOrder_SingleCharge_Success(t *testing.T) {
 }
 
 func TestWalmartHandler_ProcessOrder_PendingOrder_Skipped(t *testing.T) {
-	handler := createTestWalmartHandler(t, nil, nil, nil)
-
-	order := &walmartTestOrder{
-		id:         "ORDER-PENDING",
-		date:       time.Now(),
-		total:      50.00,
-		chargesErr: errors.New("order not yet charged (payment pending)"),
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "unwrapped sentinel",
+			err:  walmartprovider.ErrPaymentPending,
+		},
+		{
+			name: "wrapped sentinel",
+			err:  fmt.Errorf("order not yet charged (%w)", walmartprovider.ErrPaymentPending),
+		},
 	}
 
-	result, err := handler.ProcessOrder(
-		context.Background(),
-		order,
-		nil,
-		make(map[string]bool),
-		nil, nil,
-		true,
-	)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := createTestWalmartHandler(t, nil, nil, nil)
 
-	require.NoError(t, err)
-	assert.False(t, result.Processed)
-	assert.True(t, result.Skipped)
-	assert.Equal(t, SkipReasonNotCharged, result.SkipReason)
+			order := &walmartTestOrder{
+				id:         "ORDER-PENDING",
+				date:       time.Now(),
+				total:      50.00,
+				chargesErr: tt.err,
+			}
+
+			result, err := handler.ProcessOrder(
+				context.Background(),
+				order,
+				nil,
+				make(map[string]bool),
+				nil, nil,
+				true,
+			)
+
+			require.NoError(t, err)
+			assert.False(t, result.Processed)
+			assert.True(t, result.Skipped)
+			assert.Equal(t, SkipReasonNotCharged, result.SkipReason)
+		})
+	}
+
+	t.Run("plain string error without sentinel falls back to order total", func(t *testing.T) {
+		splitter := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
+		monarchClient := &walmartTestMonarch{}
+		handler := createTestWalmartHandler(t, splitter, nil, monarchClient)
+
+		orderDate := time.Now()
+		order := &walmartTestOrder{
+			id:         "ORDER-PENDING-TEXT-ONLY",
+			date:       orderDate,
+			total:      50.00,
+			subtotal:   45.00,
+			tax:        5.00,
+			items:      []providers.OrderItem{&walmartTestItem{name: "Item", price: 45.00, quantity: 1}},
+			chargesErr: errors.New("order not yet charged (payment pending)"),
+		}
+		txns := []*monarch.Transaction{
+			{ID: "txn-fallback", Amount: -50.00, Date: walmartToMonarchDate(orderDate)},
+		}
+
+		result, err := handler.ProcessOrder(context.Background(), order, txns, make(map[string]bool), nil, nil, true)
+		require.NoError(t, err)
+		assert.True(t, result.Processed)
+		assert.False(t, result.Skipped)
+	})
 }
 
 func TestWalmartHandler_ProcessOrder_LedgerError_FallbackToOrderTotal(t *testing.T) {
@@ -425,44 +470,91 @@ func TestWalmartHandler_ProcessOrder_CategorizesIdentifiedRefundItemOnly(t *test
 }
 
 func TestWalmartHandler_ProcessOrder_ProcessesRefundOnlyLedger(t *testing.T) {
-	splitter := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
-	monarchClient := &walmartTestMonarch{}
-	handler := createTestWalmartHandler(t, splitter, nil, monarchClient)
-
-	orderDate := time.Now()
-	order := &walmartTestOrder{
-		id:            "ORDER-FULL-REFUND",
-		date:          orderDate,
-		total:         15.00,
-		subtotal:      15.00,
-		items:         []providers.OrderItem{&walmartTestItem{name: "Returned item", price: 15.00, quantity: 1}},
-		chargesErr:    errors.New("no positive charges found (order may be fully refunded or paid entirely with gift card)"),
-		refundCharges: []float64{15.00},
-		refundItems:   []providers.OrderItem{&walmartTestItem{name: "Returned item", price: 15.00, quantity: 1}},
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{
+			name: "unwrapped sentinel",
+			err:  walmartprovider.ErrNoPositiveCharges,
+		},
+		{
+			name: "wrapped sentinel",
+			err:  fmt.Errorf("%w (order may be fully refunded or paid entirely with gift card)", walmartprovider.ErrNoPositiveCharges),
+		},
 	}
 
-	txns := []*monarch.Transaction{
-		{ID: "refund-only-txn", Amount: 15.00, Date: walmartToMonarchDate(orderDate)},
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			splitter := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
+			monarchClient := &walmartTestMonarch{}
+			handler := createTestWalmartHandler(t, splitter, nil, monarchClient)
+
+			orderDate := time.Now()
+			order := &walmartTestOrder{
+				id:            "ORDER-FULL-REFUND",
+				date:          orderDate,
+				total:         15.00,
+				subtotal:      15.00,
+				items:         []providers.OrderItem{&walmartTestItem{name: "Returned item", price: 15.00, quantity: 1}},
+				chargesErr:    tt.err,
+				refundCharges: []float64{15.00},
+				refundItems:   []providers.OrderItem{&walmartTestItem{name: "Returned item", price: 15.00, quantity: 1}},
+			}
+
+			txns := []*monarch.Transaction{
+				{ID: "refund-only-txn", Amount: 15.00, Date: walmartToMonarchDate(orderDate)},
+			}
+
+			usedTxnIDs := make(map[string]bool)
+
+			result, err := handler.ProcessOrder(
+				context.Background(),
+				order,
+				txns,
+				usedTxnIDs,
+				nil, nil,
+				false,
+			)
+
+			require.NoError(t, err)
+			assert.True(t, result.Processed)
+			assert.False(t, result.Skipped)
+			assert.True(t, usedTxnIDs["refund-only-txn"])
+			require.Len(t, result.Refunds, 1)
+			assert.Equal(t, "refund-only-txn", result.Transaction.ID)
+			assert.Equal(t, 1, monarchClient.updateCount)
+		})
 	}
 
-	usedTxnIDs := make(map[string]bool)
+	t.Run("plain string error without sentinel falls back to order total", func(t *testing.T) {
+		splitter := &walmartTestSplitter{categoryID: "groceries", notes: "Groceries"}
+		monarchClient := &walmartTestMonarch{}
+		handler := createTestWalmartHandler(t, splitter, nil, monarchClient)
 
-	result, err := handler.ProcessOrder(
-		context.Background(),
-		order,
-		txns,
-		usedTxnIDs,
-		nil, nil,
-		false,
-	)
+		orderDate := time.Now()
+		order := &walmartTestOrder{
+			id:            "ORDER-REFUND-TEXT-ONLY",
+			date:          orderDate,
+			total:         15.00,
+			subtotal:      15.00,
+			items:         []providers.OrderItem{&walmartTestItem{name: "Returned item", price: 15.00, quantity: 1}},
+			chargesErr:    errors.New("no positive charges found"),
+			refundCharges: []float64{15.00},
+			refundItems:   []providers.OrderItem{&walmartTestItem{name: "Returned item", price: 15.00, quantity: 1}},
+		}
+		txns := []*monarch.Transaction{
+			{ID: "refund-only-txn", Amount: 15.00, Date: walmartToMonarchDate(orderDate)},
+			{ID: "purchase-txn", Amount: -15.00, Date: walmartToMonarchDate(orderDate)},
+		}
 
-	require.NoError(t, err)
-	assert.True(t, result.Processed)
-	assert.False(t, result.Skipped)
-	assert.True(t, usedTxnIDs["refund-only-txn"])
-	require.Len(t, result.Refunds, 1)
-	assert.Equal(t, "refund-only-txn", result.Transaction.ID)
-	assert.Equal(t, 1, monarchClient.updateCount)
+		usedTxnIDs := make(map[string]bool)
+		result, err := handler.ProcessOrder(context.Background(), order, txns, usedTxnIDs, nil, nil, false)
+		require.NoError(t, err)
+		assert.True(t, result.Processed)
+		assert.Equal(t, "purchase-txn", result.Transaction.ID)
+		assert.Empty(t, result.Refunds)
+	})
 }
 
 func TestWalmartHandler_ProcessOrder_ProcessesRefundWhenPurchaseAlreadyConsolidated(t *testing.T) {
@@ -1255,7 +1347,7 @@ func TestWalmartHandler_RefundOnlyAndInlineRefund_NeedsReviewAndSyncTag(t *testi
 			id:            "ORDER-WM-REFUND-ONLY",
 			date:          orderDate,
 			total:         0,
-			chargesErr:    errors.New("no positive charges found"),
+			chargesErr:    walmartprovider.ErrNoPositiveCharges,
 			refundCharges: []float64{-15.00},
 			refundItems:   []providers.OrderItem{&walmartTestItem{name: "Returned Toy", price: 15.00, quantity: 1}},
 		}

@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/undo"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -857,13 +858,15 @@ func TestClaims_RivalIsComparedByCardCharge(t *testing.T) {
 		err     error
 		want    string
 	}{
-		"part paid by gift card":     {120, []float64{110}, nil, "PENDING"},
-		"one of several charges":     {200, []float64{90, 110}, nil, "PENDING"},
-		"other charge":               {110, []float64{50}, nil, "TX"},
-		"not charged yet":            {110, nil, amazonprovider.ErrPaymentPending, "PENDING"},
-		"transactions unavailable":   {110, nil, amazonprovider.ErrTransactionsUnavailable, "PENDING"},
-		"paid by gift card":          {110, nil, amazonprovider.ErrGiftCardOrder, "TX"},
-		"paid by gift card, Walmart": {110, nil, errors.New("no positive charges found (order may be fully refunded or paid entirely with gift card)"), "TX"},
+		"part paid by gift card":                  {120, []float64{110}, nil, "PENDING"},
+		"one of several charges":                  {200, []float64{90, 110}, nil, "PENDING"},
+		"other charge":                            {110, []float64{50}, nil, "TX"},
+		"not charged yet":                         {110, nil, amazonprovider.ErrPaymentPending, "PENDING"},
+		"transactions unavailable":                {110, nil, amazonprovider.ErrTransactionsUnavailable, "PENDING"},
+		"paid by gift card":                       {110, nil, amazonprovider.ErrGiftCardOrder, "TX"},
+		"paid by gift card, Walmart":              {110, nil, walmartprovider.ErrNoPositiveCharges, "TX"},
+		"paid by gift card, Walmart wrapped":      {110, nil, fmt.Errorf("%w (order may be fully refunded or paid entirely with gift card)", walmartprovider.ErrNoPositiveCharges), "TX"},
+		"plain no-positive-charges text, unknown": {110, nil, errors.New("no positive charges found"), "PENDING"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newClaimFixture(t)
@@ -1740,10 +1743,16 @@ func TestClaims_TwoRedirectsToOnePostedTransactionBlockBoth(t *testing.T) {
 }
 
 // refundOnlyWalmartOrder reports refunds and no charges, as Walmart does.
-type refundOnlyWalmartOrder struct{ *integWalmartOrder }
+type refundOnlyWalmartOrder struct {
+	*integWalmartOrder
+	chargesErr error
+}
 
 func (w *refundOnlyWalmartOrder) GetFinalCharges() ([]float64, error) {
-	return nil, errors.New("no positive charges found in ledger")
+	if w.chargesErr != nil {
+		return nil, w.chargesErr
+	}
+	return nil, fmt.Errorf("%w (in ledger)", walmartprovider.ErrNoPositiveCharges)
 }
 
 // A Walmart refund that the handler will match is a credit that other orders
@@ -1758,8 +1767,9 @@ func TestChargesOf_IncludesWalmartRefundCredit(t *testing.T) {
 	credit := &monarch.Transaction{ID: "CREDIT", Amount: 20, Date: monarch.Date{Time: date.AddDate(0, 0, 2)}}
 
 	for name, order := range map[string]providers.Order{
-		"refund only": &refundOnlyWalmartOrder{base},
-		"with charge": &integWalmartOrder{mockSimpleOrder: base.mockSimpleOrder, charges: []float64{50}, refundCharges: base.refundCharges, refundItems: base.refundItems},
+		"refund only (unwrapped sentinel)": &refundOnlyWalmartOrder{integWalmartOrder: base, chargesErr: walmartprovider.ErrNoPositiveCharges},
+		"refund only (wrapped sentinel)":   &refundOnlyWalmartOrder{integWalmartOrder: base},
+		"with charge":                      &integWalmartOrder{mockSimpleOrder: base.mockSimpleOrder, charges: []float64{50}, refundCharges: base.refundCharges, refundItems: base.refundItems},
 	} {
 		t.Run(name, func(t *testing.T) {
 			charges, known := chargesOf(order)
@@ -1773,7 +1783,7 @@ func TestChargesOf_IncludesWalmartRefundCredit(t *testing.T) {
 	}
 
 	// Without item detail the handler leaves the refund alone, so nothing competes.
-	noItems := &refundOnlyWalmartOrder{&integWalmartOrder{mockSimpleOrder: base.mockSimpleOrder, refundCharges: base.refundCharges}}
+	noItems := &refundOnlyWalmartOrder{integWalmartOrder: &integWalmartOrder{mockSimpleOrder: base.mockSimpleOrder, refundCharges: base.refundCharges}}
 	charges, known := chargesOf(noItems)
 	assert.True(t, known)
 	assert.Empty(t, charges)

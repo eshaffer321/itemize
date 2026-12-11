@@ -1,16 +1,21 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -63,24 +68,27 @@ func TestWalmartHandler_ConvertToLedgerDataAndSaveLedger(t *testing.T) {
 	handler.SetLedgerStorage(storage, 42)
 	assert.Equal(t, int64(42), handler.syncRunID)
 
-	rawLedger := map[string]any{
-		"OrderID": "WM-123",
-		"PaymentMethods": []map[string]any{
+	chargedAt := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	rawLedger := &walmartclient.OrderLedger{
+		OrderID: "WM-123",
+		PaymentMethods: []walmartclient.PaymentMethodCharges{
 			{
-				"PaymentType":  "CREDITCARD",
-				"CardType":     "VISA",
-				"LastFour":     "1234",
-				"FinalCharges": []float64{25.50, -5.00},
-				"ChargedDates": []time.Time{time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)},
-				"TotalCharged": 20.50,
+				PaymentType:  "CREDITCARD",
+				CardType:     "VISA",
+				LastFour:     "1234",
+				FinalCharges: []float64{25.50, -5.00},
+				ChargedDates: []time.Time{chargedAt},
+				TotalCharged: 20.50,
 			},
 			{
-				"PaymentType":  "GIFTCARD",
-				"FinalCharges": []float64{10.00},
-				"TotalCharged": 10.00,
+				PaymentType:  "GIFTCARD",
+				FinalCharges: []float64{10.00},
+				TotalCharged: 10.00,
 			},
 		},
 	}
+	wantRawJSON, err := json.Marshal(rawLedger)
+	require.NoError(t, err)
 
 	data := handler.convertToLedgerData("WM-123", rawLedger)
 	require.NotNil(t, data)
@@ -92,19 +100,34 @@ func TestWalmartHandler_ConvertToLedgerDataAndSaveLedger(t *testing.T) {
 	assert.True(t, data.HasRefunds)
 	assert.Equal(t, "CREDITCARD,GIFTCARD", data.PaymentMethodTypes)
 	require.Len(t, data.PaymentMethods, 2)
+	assert.Equal(t, "CREDITCARD", data.PaymentMethods[0].PaymentType)
 	assert.Equal(t, "VISA", data.PaymentMethods[0].CardType)
 	assert.Equal(t, "1234", data.PaymentMethods[0].CardLastFour)
-	assert.NotEmpty(t, data.RawJSON)
+	assert.Equal(t, []float64{25.50, -5.00}, data.PaymentMethods[0].FinalCharges)
+	assert.Equal(t, []time.Time{chargedAt}, data.PaymentMethods[0].ChargedDates)
+	assert.InDelta(t, 20.50, data.PaymentMethods[0].TotalCharged, 0.001)
+	assert.Equal(t, string(wantRawJSON), data.RawJSON)
 
-	// Unmarshal mismatch (non-object JSON) returns partial LedgerData safely.
-	badParsed := handler.convertToLedgerData("WM-BAD", "not-an-object")
-	assert.Equal(t, "WM-BAD", badParsed.OrderID)
-	assert.Empty(t, badParsed.PaymentMethods)
+	// Mutating the source ledger does not alias persisted slices.
+	rawLedger.PaymentMethods[0].FinalCharges[0] = 999.99
+	assert.Equal(t, 25.50, data.PaymentMethods[0].FinalCharges[0])
 
-	// Unmarshalable value (chan) returns early without panicking.
-	unmarshalable := handler.convertToLedgerData("WM-CHAN", make(chan int))
-	assert.Equal(t, "WM-CHAN", unmarshalable.OrderID)
+	// Nil ledger returns partial LedgerData safely.
+	nilData := handler.convertToLedgerData("WM-NIL", nil)
+	assert.Equal(t, "WM-NIL", nilData.OrderID)
+	assert.Empty(t, nilData.PaymentMethods)
+	assert.Empty(t, nilData.RawJSON)
+
+	// Non-JSON-marshalable float (NaN) logs warning and returns early without panicking.
+	unmarshalable := handler.convertToLedgerData("WM-NAN", &walmartclient.OrderLedger{
+		OrderID: "WM-NAN",
+		PaymentMethods: []walmartclient.PaymentMethodCharges{
+			{PaymentType: "CREDITCARD", TotalCharged: math.NaN()},
+		},
+	})
+	assert.Equal(t, "WM-NAN", unmarshalable.OrderID)
 	assert.Empty(t, unmarshalable.RawJSON)
+	assert.Empty(t, unmarshalable.PaymentMethods)
 
 	// saveLedgerIfAvailable edge cases: non-walmartprovider order and zero-value provider order (nil raw ledger).
 	handler.saveLedgerIfAvailable(&walmartTestOrder{id: "NON-PROVIDER"})
@@ -168,9 +191,54 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	assert.Equal(t, 1.0, zeroQtyItem.GetQuantity())
 	assert.Equal(t, 5.00, zeroQtyItem.GetUnitPrice())
 
-	// getRefundCharges pending & error branches
-	assert.Nil(t, handler.getRefundCharges(&walmartTestOrder{id: "P1", refundsErr: errors.New("payment pending")}))
-	assert.Nil(t, handler.getRefundCharges(&walmartTestOrder{id: "P2", refundsErr: errors.New("network error")}))
+	// getRefundCharges pending & error branches: verify log level distinguishes ErrPaymentPending from other errors.
+	refundErrCases := []struct {
+		name      string
+		err       error
+		wantLog   string
+		forbidLog string
+		wantLevel string
+	}{
+		{
+			name:      "unwrapped ErrPaymentPending logs debug",
+			err:       walmartprovider.ErrPaymentPending,
+			wantLog:   "No refund charges available for pending order",
+			forbidLog: "Failed to get refund charges",
+			wantLevel: "level=DEBUG",
+		},
+		{
+			name:      "wrapped ErrPaymentPending logs debug",
+			err:       fmt.Errorf("order not yet charged (%w)", walmartprovider.ErrPaymentPending),
+			wantLog:   "No refund charges available for pending order",
+			forbidLog: "Failed to get refund charges",
+			wantLevel: "level=DEBUG",
+		},
+		{
+			name:      "plain payment pending text logs warn",
+			err:       errors.New("payment pending"),
+			wantLog:   "Failed to get refund charges",
+			forbidLog: "No refund charges available for pending order",
+			wantLevel: "level=WARN",
+		},
+		{
+			name:      "network error logs warn",
+			err:       errors.New("network error"),
+			wantLog:   "Failed to get refund charges",
+			forbidLog: "No refund charges available for pending order",
+			wantLevel: "level=WARN",
+		},
+	}
+	for _, tc := range refundErrCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			logHandler := NewWalmartHandler(nil, nil, nil, nil, slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			assert.Nil(t, logHandler.getRefundCharges(&walmartTestOrder{id: "P1", refundsErr: tc.err}))
+			logs := logBuf.String()
+			assert.Contains(t, logs, tc.wantLevel)
+			assert.Contains(t, logs, tc.wantLog)
+			assert.NotContains(t, logs, tc.forbidLog)
+		})
+	}
 
 	// getRefundItems edge cases: count != 1, non-supporting order, error from GetRefundItems
 	assert.Nil(t, handler.getRefundItems(baseOrder, 2))

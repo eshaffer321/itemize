@@ -153,8 +153,8 @@ func TestOrder_GetFinalCharges(t *testing.T) {
 		}
 
 		_, err := order.GetFinalCharges()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "payment pending")
+		require.ErrorIs(t, err, ErrPaymentPending)
+		assert.Equal(t, "order not yet charged (payment pending)", err.Error())
 	})
 
 	t.Run("completed in-store order falls back to its credit-card total when ledger is empty", func(t *testing.T) {
@@ -230,6 +230,7 @@ func TestOrder_GetFinalCharges(t *testing.T) {
 				}
 
 				_, err := order.GetFinalCharges()
+				require.ErrorIs(t, err, ErrPaymentPending)
 				require.ErrorContains(t, err, "payment pending")
 			})
 		}
@@ -263,8 +264,8 @@ func TestOrder_GetFinalCharges(t *testing.T) {
 		}
 
 		_, err := order.GetFinalCharges()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no positive charges found")
+		require.ErrorIs(t, err, ErrNoPositiveCharges)
+		assert.Equal(t, "no positive charges found (order may be fully refunded or paid entirely with gift card)", err.Error())
 	})
 
 	t.Run("filters negative charge amounts (refunds)", func(t *testing.T) {
@@ -311,6 +312,20 @@ func TestOrder_GetFinalCharges(t *testing.T) {
 		refunds, err := order.GetRefundCharges()
 		require.NoError(t, err)
 		assert.Equal(t, []float64{50.00, 5.58}, refunds, "should return credit-card refunds as positive Monarch credit amounts")
+	})
+
+	t.Run("GetRefundCharges returns ErrPaymentPending when ledger has no payment methods", func(t *testing.T) {
+		order := &Order{
+			walmartOrder: &walmartclient.Order{ID: "TEST003-PENDING"},
+			ledgerCache: &walmartclient.OrderLedger{
+				OrderID:        "TEST003-PENDING",
+				PaymentMethods: []walmartclient.PaymentMethodCharges{},
+			},
+		}
+
+		_, err := order.GetRefundCharges()
+		require.ErrorIs(t, err, ErrPaymentPending)
+		assert.Equal(t, "order not yet charged (payment pending)", err.Error())
 	})
 
 	t.Run("filters zero charge amounts", func(t *testing.T) {
@@ -380,8 +395,8 @@ func TestOrder_GetFinalCharges(t *testing.T) {
 		}
 
 		_, err := order.GetFinalCharges()
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "no positive charges found")
+		require.ErrorIs(t, err, ErrNoPositiveCharges)
+		assert.Equal(t, "no positive charges found (order may be fully refunded or paid entirely with gift card)", err.Error())
 	})
 
 	t.Run("filters gift card payments (only returns credit card)", func(t *testing.T) {

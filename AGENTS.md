@@ -118,6 +118,8 @@ Debug = diagnostics, Info = normal ops, Warn = recoverable, Error = needs attent
 change the interface and update every implementation and test fake. Don't add an optional
 extension interface with a type-assertion fallback.
 
+**Don't branch on `err.Error()` text.** Use sentinel errors and `errors.Is`.
+
 **Never bypass dedup casually.** SQLite tracks processed orders to prevent duplicate splits.
 `-force` is the only override and only when intentional — see `docs/deduplication-safety.md`.
 

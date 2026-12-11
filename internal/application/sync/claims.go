@@ -12,6 +12,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -911,7 +912,7 @@ func chargesOf(order providers.Order) ([]expectedCharge, bool) {
 					}
 				}
 			}
-		case errors.Is(err, amazonprovider.ErrGiftCardOrder) || strings.Contains(err.Error(), "no positive charges found"):
+		case errors.Is(err, amazonprovider.ErrGiftCardOrder) || errors.Is(err, walmartprovider.ErrNoPositiveCharges):
 			amounts = nil
 		default:
 			known = false

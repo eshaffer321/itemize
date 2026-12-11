@@ -14,6 +14,13 @@ import (
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 )
 
+// ErrPaymentPending indicates a Walmart order ledger has no payment entries yet.
+var ErrPaymentPending = errors.New("payment pending")
+
+// ErrNoPositiveCharges indicates a Walmart order ledger has no positive
+// credit-card charges (for example, fully refunded or paid entirely with gift cards).
+var ErrNoPositiveCharges = errors.New("no positive charges found")
+
 // Order wraps a Walmart order and implements providers.Order interface
 type Order struct {
 	walmartOrder *walmartclient.Order
@@ -233,7 +240,7 @@ func (o *Order) GetFinalCharges() ([]float64, error) {
 			}
 			return []float64{charge}, nil
 		}
-		return nil, fmt.Errorf("order not yet charged (payment pending)")
+		return nil, fmt.Errorf("order not yet charged (%w)", ErrPaymentPending)
 	}
 
 	// Collect positive charges from credit card payment methods only
@@ -262,7 +269,7 @@ func (o *Order) GetFinalCharges() ([]float64, error) {
 	}
 
 	if len(positiveCharges) == 0 {
-		return nil, fmt.Errorf("no positive charges found (order may be fully refunded or paid entirely with gift card)")
+		return nil, fmt.Errorf("%w (order may be fully refunded or paid entirely with gift card)", ErrNoPositiveCharges)
 	}
 
 	return positiveCharges, nil
@@ -294,7 +301,7 @@ func (o *Order) GetRefundCharges() ([]float64, error) {
 	}
 
 	if len(ledger.PaymentMethods) == 0 {
-		return nil, fmt.Errorf("order not yet charged (payment pending)")
+		return nil, fmt.Errorf("order not yet charged (%w)", ErrPaymentPending)
 	}
 
 	var refunds []float64

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
@@ -32,12 +31,6 @@ type WalmartOrderWithRefunds interface {
 type WalmartOrderWithRefundItems interface {
 	WalmartOrder
 	GetRefundItems() ([]providers.OrderItem, error)
-}
-
-// WalmartOrderWithLedger extends WalmartOrder with ledger access for persistence
-type WalmartOrderWithLedger interface {
-	WalmartOrder
-	GetRawLedger() interface{} // Returns *walmartclient.OrderLedger but using interface{} to avoid import
 }
 
 // WalmartHandler processes Walmart orders with multi-delivery and gift card support
@@ -115,14 +108,14 @@ func (h *WalmartHandler) ProcessOrder(
 
 	if err != nil && recorded == nil {
 		// Check if this is a pending order (not yet charged)
-		if strings.Contains(err.Error(), "payment pending") && len(refundCharges) == 0 {
+		if errors.Is(err, walmartprovider.ErrPaymentPending) && len(refundCharges) == 0 {
 			h.logger.Info("Skipping order - not yet charged", "order_id", order.GetID())
 			result := &ProcessResult{}
 			result.Skipped = true
 			result.SkipReason = SkipReasonNotCharged
 			return result, nil
 		}
-		if strings.Contains(err.Error(), "no positive charges found") && len(refundCharges) > 0 {
+		if errors.Is(err, walmartprovider.ErrNoPositiveCharges) && len(refundCharges) > 0 {
 			h.logger.Info("Processing refund-only order",
 				"order_id", order.GetID(),
 				"refund_count", len(refundCharges),
