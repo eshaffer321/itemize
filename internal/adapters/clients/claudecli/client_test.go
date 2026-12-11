@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/cliutil"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
@@ -207,6 +208,18 @@ func TestCreateChatCompletion_Errors(t *testing.T) {
 		})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no prompt messages")
+	})
+
+	t.Run("root JSON array reply is rejected", func(t *testing.T) {
+		c := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return []byte(`{"type":"result","is_error":false,"result":"[{\"item_name\":\"Milk\"}]"}`), nil, nil
+		})
+		_, err := c.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:          "claude-haiku-4-5",
+			ResponseFormat: &categorizer.ResponseFormat{Type: "json_object"},
+			Messages:       []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.ErrorIs(t, err, cliutil.ErrNoJSONObject)
 	})
 
 	t.Run("auth failure JSON envelope with non-zero exit", func(t *testing.T) {

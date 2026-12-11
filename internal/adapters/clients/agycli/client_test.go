@@ -1026,6 +1026,8 @@ func TestSubprocessExecution_WithFakeBinaryScript(t *testing.T) {
 	statusCountFile := filepath.Join(tmpDir, "status-count.txt")
 
 	expectedStrippedKeys := []string{
+		"MONARCH_COOKIE",
+		"MONARCH_TOKEN",
 		"GEMINI_API_KEY",
 		"GOOGLE_API_KEY",
 		"OPENAI_API_KEY",
@@ -1042,7 +1044,7 @@ func TestSubprocessExecution_WithFakeBinaryScript(t *testing.T) {
 
 	script := `#!/bin/sh
 set -eu
-for key in GEMINI_API_KEY GOOGLE_API_KEY OPENAI_API_KEY OPENAI_APIKEY ANTHROPIC_API_KEY CLAUDE_API_KEY OPENROUTER_API_KEY; do
+for key in MONARCH_COOKIE MONARCH_TOKEN GEMINI_API_KEY GOOGLE_API_KEY OPENAI_API_KEY OPENAI_APIKEY ANTHROPIC_API_KEY CLAUDE_API_KEY OPENROUTER_API_KEY; do
   val=$(eval "printf '%s' \"\${$key:-}\"")
   if [ -n "$val" ]; then
     printf '{"conversation_id":"err","status":"ERROR","error":"leaked %s"}\n' "$key"

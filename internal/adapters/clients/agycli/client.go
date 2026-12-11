@@ -8,8 +8,8 @@
 // For CWE-1427 prompt-injection defense against untrusted retailer item names,
 // every invocation passes session-only `--settings` JSON pinning strict tool
 // permissions and wildcard deny rules alongside `--disable-slash-commands`,
-// `--sandbox`, an isolated empty temp working directory, and stripped LLM API
-// key environment variables.
+// `--sandbox`, an isolated empty temp working directory, and stripped Monarch
+// and LLM API key environment variables.
 package agycli
 
 import (
@@ -34,6 +34,8 @@ const (
 	defaultTimeout       = 2 * time.Minute
 	defaultHealthTimeout = 15 * time.Second
 	defaultAuthCacheTTL  = 5 * time.Minute
+	cliLabel             = "agy CLI"
+	installHint          = "install Google Antigravity CLI ('agy') or set AGY_CLI_BINARY"
 
 	// Session-only --settings lockbox verified against agy v1.5.28.
 	// Uses "agentMode":"" + "toolPermission":"strict" + wildcard deny rules
@@ -44,6 +46,8 @@ const (
 )
 
 var strippedEnvKeys = []string{
+	"MONARCH_COOKIE",
+	"MONARCH_TOKEN",
 	"GEMINI_API_KEY",
 	"GOOGLE_API_KEY",
 	"OPENAI_API_KEY",
@@ -122,8 +126,8 @@ func (c *Client) resolveBinary() (string, error) {
 		DefaultBinary,
 		c.lookPath,
 		true,
-		"agy CLI",
-		"install Google Antigravity CLI ('agy') or set AGY_CLI_BINARY",
+		cliLabel,
+		installHint,
 	)
 }
 
@@ -225,7 +229,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 			return nil, fmt.Errorf("agy CLI timed out: %w", runCtxErr)
 		}
 		if errors.Is(cmdErr, exec.ErrNotFound) {
-			return nil, fmt.Errorf("agy CLI binary %q not found in PATH — install Google Antigravity CLI ('agy') or set AGY_CLI_BINARY", c.binary)
+			return nil, cliutil.BinaryNotFoundError(cliLabel, c.binary, installHint)
 		}
 	}
 
@@ -308,31 +312,13 @@ func (c *Client) checkAuth(ctx context.Context, binPath string) error {
 		return fmt.Errorf("agy CLI health check timed out: %w", runCtxErr)
 	}
 	if errors.Is(cmdErr, exec.ErrNotFound) {
-		return fmt.Errorf("agy CLI binary %q not found in PATH — install Google Antigravity CLI ('agy') or set AGY_CLI_BINARY", c.binary)
+		return cliutil.BinaryNotFoundError(cliLabel, c.binary, installHint)
 	}
 
 	// Older agy versions may not support `login --status`; inspect `--version`
 	// to report an explicit unsupported-auth-check error without falsely passing.
 	if cliutil.IsUnsupportedSubcommandError(stdout, stderr, "login", "--status", "-status") {
-		verOut, verErrOut, verErr := runCmd(runCtx, binPath, []string{"--version"}, "")
-		if verErr != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if runCtxErr := runCtx.Err(); runCtxErr != nil {
-				return fmt.Errorf("agy CLI health check timed out: %w", runCtxErr)
-			}
-			detail := cliutil.FirstNonEmptyTrimmed(string(verErrOut), string(verOut))
-			if detail != "" {
-				return fmt.Errorf("agy CLI auth check unsupported and version check failed: %s", cliutil.TruncateForError(detail, 200))
-			}
-			return fmt.Errorf("agy CLI auth check unsupported and version check failed: %w", verErr)
-		}
-		version := strings.TrimSpace(string(verOut))
-		if version != "" {
-			return fmt.Errorf("agy CLI (%s) does not support 'agy login --status'; authentication check unsupported — upgrade Antigravity CLI", version)
-		}
-		return errors.New("agy CLI does not support 'agy login --status'; authentication check unsupported — upgrade Antigravity CLI")
+		return cliutil.UnsupportedAuthCheckError(ctx, runCtx, runCmd, binPath, cliLabel, "agy login --status", "Antigravity CLI")
 	}
 
 	// Never echo stdout here because `agy login --status` may print the user's Google email.

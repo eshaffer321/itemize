@@ -2,6 +2,7 @@ package cliutil
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -130,6 +131,26 @@ func TestExtractJSONObject(t *testing.T) {
 			name: "stray opening brace and prose quote on prior line still recover json object",
 			raw:  "Note: { see 12\" ruler\n{\"categorizations\":[{\"item_name\":\"Cup {Large} \\\"XL\\\"\"}]}",
 			want: `{"categorizations":[{"item_name":"Cup {Large} \"XL\""}]}`,
+		},
+		{
+			name: "stray opening brace and prose quote on same line still recover json object",
+			raw:  `Note: { see 12" ruler: {"categorizations":[]}`,
+			want: `{"categorizations":[]}`,
+		},
+		{
+			name: "stray opening brace followed by unclosed quoted text on same line still recovers json object",
+			raw:  `Note: { "unclosed quote {"categorizations":[]}`,
+			want: `{"categorizations":[]}`,
+		},
+		{
+			name: "repeated valid-looking prefixes fall back cleanly to linear stack recovery",
+			raw:  strings.Repeat(`{"a":`, 5000) + `{"ok":true}`,
+			want: `{"ok":true}`,
+		},
+		{
+			name: "repeated valid-looking prefixes with prose quote and newline stay linear and recover",
+			raw:  strings.Repeat(`{"a":`, 5000) + "12\" ruler\n{\"ok\":true}",
+			want: `{"ok":true}`,
 		},
 	}
 
@@ -311,4 +332,60 @@ func TestIsUnsupportedSubcommandError(t *testing.T) {
 	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("keyring error: unrecognized credential format"), "login", "--status"))
 	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("error: unknown flag: --unrelated"), "login", "--status"))
 	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("Error: not signed in; run 'agy login' to sign in"), "login", "--status"))
+}
+
+func TestBinaryNotFoundError(t *testing.T) {
+	err := BinaryNotFoundError("agy CLI", "agy", "install agy")
+	require.Error(t, err)
+	assert.Equal(t, `agy CLI binary "agy" not found in PATH — install agy`, err.Error())
+}
+
+func TestUnsupportedAuthCheckError(t *testing.T) {
+	t.Run("includes version when version probe succeeds", func(t *testing.T) {
+		err := UnsupportedAuthCheckError(context.Background(), context.Background(), func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			assert.Equal(t, []string{"--version"}, args)
+			return []byte("1.2.3\n"), nil, nil
+		}, "/bin/tool", "tool CLI", "tool auth status", "Tool CLI")
+		require.Error(t, err)
+		assert.Equal(t, "tool CLI (1.2.3) does not support 'tool auth status'; authentication check unsupported — upgrade Tool CLI", err.Error())
+	})
+
+	t.Run("omits version parens when stdout is blank", func(t *testing.T) {
+		err := UnsupportedAuthCheckError(context.Background(), context.Background(), func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return []byte("   \n"), nil, nil
+		}, "/bin/tool", "tool CLI", "tool auth status", "Tool CLI")
+		require.Error(t, err)
+		assert.Equal(t, "tool CLI does not support 'tool auth status'; authentication check unsupported — upgrade Tool CLI", err.Error())
+	})
+
+	t.Run("reports version probe stderr detail and raw error fallback", func(t *testing.T) {
+		err := UnsupportedAuthCheckError(context.Background(), context.Background(), func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return nil, []byte("broken binary"), errors.New("exit status 1")
+		}, "/bin/tool", "tool CLI", "tool auth status", "Tool CLI")
+		require.Error(t, err)
+		assert.Equal(t, "tool CLI auth check unsupported and version check failed: broken binary", err.Error())
+
+		err = UnsupportedAuthCheckError(context.Background(), context.Background(), func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return nil, nil, errors.New("exit status 2")
+		}, "/bin/tool", "tool CLI", "tool auth status", "Tool CLI")
+		require.Error(t, err)
+		assert.Equal(t, "tool CLI auth check unsupported and version check failed: exit status 2", err.Error())
+	})
+
+	t.Run("propagates parent cancel and runCtx timeout", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		err := UnsupportedAuthCheckError(canceledCtx, canceledCtx, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return nil, nil, context.Canceled
+		}, "/bin/tool", "tool CLI", "tool auth status", "Tool CLI")
+		require.ErrorIs(t, err, context.Canceled)
+
+		expiredRunCtx, expCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer expCancel()
+		err = UnsupportedAuthCheckError(context.Background(), expiredRunCtx, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return nil, nil, context.DeadlineExceeded
+		}, "/bin/tool", "tool CLI", "tool auth status", "Tool CLI")
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Contains(t, err.Error(), "tool CLI health check timed out")
+	})
 }

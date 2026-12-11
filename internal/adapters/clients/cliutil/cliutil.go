@@ -27,7 +27,13 @@ const (
 	// OfflineFoundDetail is the uniform offline doctor detail returned when a
 	// local CLI executable is resolved on PATH.
 	OfflineFoundDetail = "CLI found (offline)"
+
+	minRecoveryScanSteps = 64 * 1024
+	recoveryScanFactor   = 4
 )
+
+// Runner executes a local CLI binary and returns its stdout, stderr, and error.
+type Runner func(ctx context.Context, binary string, args []string, stdin string) (stdout, stderr []byte, err error)
 
 // ErrNoJSONObject indicates that a CLI reply did not contain a valid JSON object.
 var ErrNoJSONObject = errors.New("response did not contain a valid JSON object")
@@ -77,6 +83,12 @@ func RunCommand(ctx context.Context, binary string, args []string, stdin string,
 	return stdout.Bytes(), stderr.Bytes(), err
 }
 
+// BinaryNotFoundError formats a consistent actionable error when a local CLI
+// executable cannot be found in PATH.
+func BinaryNotFoundError(label, binary, installHint string) error {
+	return fmt.Errorf("%s binary %q not found in PATH — %s", label, binary, installHint)
+}
+
 // ResolveBinary resolves binary (falling back to defaultBinary when blank) via
 // lookPath (defaulting to exec.LookPath). When abs is true, relative lookup
 // paths are canonicalized against the caller's cwd so they remain valid if the
@@ -91,7 +103,7 @@ func ResolveBinary(binary, defaultBinary string, lookPath func(string) (string, 
 	}
 	resolved, err := lookPath(bin)
 	if err != nil {
-		return "", fmt.Errorf("%s binary %q not found in PATH — %s", label, bin, installHint)
+		return "", BinaryNotFoundError(label, bin, installHint)
 	}
 	if abs && !filepath.IsAbs(resolved) {
 		absPath, absErr := filepath.Abs(resolved)
@@ -101,6 +113,35 @@ func ResolveBinary(binary, defaultBinary string, lookPath func(string) (string, 
 		resolved = absPath
 	}
 	return resolved, nil
+}
+
+// UnsupportedAuthCheckError probes `<binary> --version` when an auth-status
+// subcommand is unrecognized and returns an explicit upgrade error rather than
+// falsely reporting authentication success.
+func UnsupportedAuthCheckError(
+	ctx, runCtx context.Context,
+	runCmd Runner,
+	binPath, label, authSubcommand, upgradeTarget string,
+) error {
+	verOut, verErrOut, verErr := runCmd(runCtx, binPath, []string{"--version"}, "")
+	if verErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if runCtxErr := runCtx.Err(); runCtxErr != nil {
+			return fmt.Errorf("%s health check timed out: %w", label, runCtxErr)
+		}
+		detail := FirstNonEmptyTrimmed(string(verErrOut), string(verOut))
+		if detail != "" {
+			return fmt.Errorf("%s auth check unsupported and version check failed: %s", label, TruncateForError(detail, 200))
+		}
+		return fmt.Errorf("%s auth check unsupported and version check failed: %w", label, verErr)
+	}
+	version := strings.TrimSpace(string(verOut))
+	if version != "" {
+		return fmt.Errorf("%s (%s) does not support '%s'; authentication check unsupported — upgrade %s", label, version, authSubcommand, upgradeTarget)
+	}
+	return fmt.Errorf("%s does not support '%s'; authentication check unsupported — upgrade %s", label, authSubcommand, upgradeTarget)
 }
 
 // ExtractJSONObject normalizes a model reply into a standalone JSON object,
@@ -151,9 +192,12 @@ type braceSpan struct {
 	end   int
 }
 
-// findFirstJSONObject locates the first valid balanced JSON object in s using
-// a single linear O(N) stack pass so malformed replies with many stray '{'
-// characters cannot cause quadratic rescanning.
+// findFirstJSONObject locates the first valid balanced JSON object in s.
+// It first performs a bounded candidate scan (starting only at '{' followed by
+// optional whitespace and '"' or '}') so a stray '{' and quote on the same line
+// cannot mask a valid JSON object later on that line. If pathological repeated
+// prefixes exhaust the linear step budget, it falls back to a single-pass O(N)
+// stack scan.
 func findFirstJSONObject(s string) (string, bool) {
 	trimmed := strings.TrimSpace(s)
 	if json.Valid([]byte(trimmed)) {
@@ -162,7 +206,86 @@ func findFirstJSONObject(s string) (string, bool) {
 		}
 		return "", false
 	}
+	if strings.IndexByte(trimmed, '}') < 0 {
+		return "", false
+	}
 
+	budget := max(len(trimmed)*recoveryScanFactor, minRecoveryScanSteps)
+	for start := 0; start < len(trimmed) && budget > 0; start++ {
+		if trimmed[start] != '{' || !isLikelyJSONObjectStart(trimmed, start) {
+			continue
+		}
+		end, ok := findMatchingBraceBounded(trimmed, start, &budget)
+		if !ok {
+			continue
+		}
+		candidate := trimmed[start : end+1]
+		if json.Valid([]byte(candidate)) {
+			return candidate, true
+		}
+	}
+
+	if budget <= 0 {
+		return findFirstJSONObjectStack(trimmed)
+	}
+	return "", false
+}
+
+func isLikelyJSONObjectStart(s string, braceIdx int) bool {
+	for i := braceIdx + 1; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '\t', '\n', '\r':
+			continue
+		case '"', '}':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func findMatchingBraceBounded(s string, start int, budget *int) (int, bool) {
+	depth := 0
+	inString := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		if *budget <= 0 {
+			return -1, false
+		}
+		*budget--
+
+		ch := s[i]
+		if inString {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inString = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				return i, true
+			}
+		}
+	}
+	return -1, false
+}
+
+func findFirstJSONObjectStack(trimmed string) (string, bool) {
 	var stack []int
 	var spans []braceSpan
 	inString := false
@@ -172,9 +295,6 @@ func findFirstJSONObject(s string) (string, bool) {
 		ch := trimmed[i]
 		if inString {
 			if ch == '\n' || ch == '\r' {
-				// Unescaped raw newlines are illegal inside RFC 8259 JSON strings,
-				// so a stray quote after a stray '{' in prose cannot swallow a
-				// subsequent valid JSON object on a later line.
 				inString = false
 				escaped = false
 				continue

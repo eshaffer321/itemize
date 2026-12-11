@@ -410,6 +410,12 @@ func TestParseMessagesResponse_ExtractsJSONWhenNotPrefilled(t *testing.T) {
 			want:     `{"categorizations":[]}`,
 		},
 		{
+			name:     "stray opening brace and quote on same line before valid json",
+			text:     `Note: { see 12" ruler: {"categorizations":[]}`,
+			wantJSON: true,
+			want:     `{"categorizations":[]}`,
+		},
+		{
 			name:     "root json array is rejected",
 			text:     `[{"item_name":"Milk"}]`,
 			wantJSON: true,

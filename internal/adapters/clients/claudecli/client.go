@@ -31,6 +31,8 @@ const (
 	defaultTimeout       = 2 * time.Minute
 	defaultHealthTimeout = 15 * time.Second
 	disableHooksSettings = `{"disableAllHooks":true}`
+	cliLabel             = "claude CLI"
+	installHint          = "install Claude Code or set CLAUDE_CLI_BINARY"
 )
 
 // Client invokes a local Claude CLI binary to fulfill categorizer.ChatClient.
@@ -92,7 +94,7 @@ func (c *Client) resolveBinary() (string, error) {
 	if c == nil {
 		return "", errors.New("claude CLI client is nil")
 	}
-	return cliutil.ResolveBinary(c.binary, DefaultBinary, c.lookPath, false, "claude CLI", "install Claude Code or set CLAUDE_CLI_BINARY")
+	return cliutil.ResolveBinary(c.binary, DefaultBinary, c.lookPath, false, cliLabel, installHint)
 }
 
 // CreateChatCompletion invokes `claude -p --output-format json` and returns the
@@ -129,7 +131,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 			return nil, fmt.Errorf("claude CLI timed out: %w", runCtxErr)
 		}
 		if errors.Is(cmdErr, exec.ErrNotFound) {
-			return nil, fmt.Errorf("claude CLI binary %q not found in PATH — install Claude Code or set CLAUDE_CLI_BINARY", c.binary)
+			return nil, cliutil.BinaryNotFoundError(cliLabel, c.binary, installHint)
 		}
 	}
 
@@ -208,25 +210,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	// only to include the installed version in an explicit unsupported-auth-check error
 	// rather than falsely reporting authentication success.
 	if cmdErr != nil && cliutil.IsUnsupportedSubcommandError(stdout, stderr, "auth", "status", "--json") {
-		verOut, verErrOut, verErr := runCmd(runCtx, binPath, []string{"--version"}, "")
-		if verErr != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			if runCtxErr := runCtx.Err(); runCtxErr != nil {
-				return fmt.Errorf("claude CLI health check timed out: %w", runCtxErr)
-			}
-			detail := cliutil.FirstNonEmptyTrimmed(string(verErrOut), string(verOut))
-			if detail != "" {
-				return fmt.Errorf("claude CLI auth check unsupported and version check failed: %s", detail)
-			}
-			return fmt.Errorf("claude CLI auth check unsupported and version check failed: %w", verErr)
-		}
-		version := strings.TrimSpace(string(verOut))
-		if version != "" {
-			return fmt.Errorf("claude CLI (%s) does not support 'claude auth status --json'; authentication check unsupported — upgrade Claude Code CLI", version)
-		}
-		return errors.New("claude CLI does not support 'claude auth status --json'; authentication check unsupported — upgrade Claude Code CLI")
+		return cliutil.UnsupportedAuthCheckError(ctx, runCtx, runCmd, binPath, cliLabel, "claude auth status --json", "Claude Code CLI")
 	}
 
 	if cmdErr != nil {
