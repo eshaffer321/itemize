@@ -6,7 +6,7 @@ import (
 	"context"
 	"io"
 	"os"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -82,6 +82,16 @@ func TestReadSecretFD_AndPlatformReader(t *testing.T) {
 			_ = w.Close()
 		}()
 
+		ready := make(chan struct{})
+		var readyOnce atomic.Bool
+		origPoll := beforeSecretPoll
+		beforeSecretPoll = func() {
+			if readyOnce.CompareAndSwap(false, true) {
+				close(ready)
+			}
+		}
+		t.Cleanup(func() { beforeSecretPoll = origPoll })
+
 		ctx, cancel := context.WithCancel(t.Context())
 		type result struct {
 			secret string
@@ -93,7 +103,11 @@ func TestReadSecretFD_AndPlatformReader(t *testing.T) {
 			done <- result{secret: s, err: rErr}
 		}()
 
-		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-ready:
+		case <-time.After(2 * time.Second):
+			t.Fatal("readSecretFD did not reach poll loop")
+		}
 		cancel()
 
 		select {
@@ -113,20 +127,28 @@ func TestReadSecretFD_AndPlatformReader(t *testing.T) {
 			_ = w.Close()
 		}()
 
-		var promptMu sync.Mutex
-		promptCalled := false
-		_, err = w.Write([]byte("sk-platform\n"))
-		require.NoError(t, err)
+		var promptCalled atomic.Bool
+		type result struct {
+			secret string
+			err    error
+		}
+		done := make(chan result, 1)
+		go func() {
+			got, rErr := readTerminalSecretPlatform(t.Context(), int(r.Fd()), func() {
+				promptCalled.Store(true)
+				_, wErr := w.Write([]byte("sk-platform\n"))
+				require.NoError(t, wErr)
+			})
+			done <- result{secret: got, err: rErr}
+		}()
 
-		got, err := readTerminalSecretPlatform(t.Context(), int(r.Fd()), func() {
-			promptMu.Lock()
-			promptCalled = true
-			promptMu.Unlock()
-		})
-		require.NoError(t, err)
-		assert.Equal(t, "sk-platform", got)
-		promptMu.Lock()
-		assert.True(t, promptCalled)
-		promptMu.Unlock()
+		select {
+		case res := <-done:
+			require.NoError(t, res.err)
+			assert.True(t, promptCalled.Load())
+			assert.Equal(t, "sk-platform", res.secret)
+		case <-time.After(2 * time.Second):
+			t.Fatal("readTerminalSecretPlatform blocked before firing prompt")
+		}
 	})
 }

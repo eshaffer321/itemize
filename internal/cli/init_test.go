@@ -13,7 +13,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
@@ -23,6 +25,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/term"
 )
 
 func newTestInitStoreAndService(t *testing.T) (credentials.Store, *authsvc.Service) {
@@ -414,7 +417,7 @@ func TestRunInitCommand_APIKeyFlows(t *testing.T) {
 				subChoice:   "1",
 				browserAns:  "y",
 				secret:      "  sk-ant-secret-123  ",
-				wantURL:     anthropicKeysURL,
+				wantURL:     clients.AnthropicKeysURL,
 				wantBrowser: true,
 			},
 			{
@@ -423,7 +426,7 @@ func TestRunInitCommand_APIKeyFlows(t *testing.T) {
 				subChoice:  "2",
 				browserAns: "",
 				secret:     "sk-openai-secret-456",
-				wantURL:    openAIKeysURL,
+				wantURL:    clients.OpenAIKeysURL,
 			},
 			{
 				name:           "gemini",
@@ -431,7 +434,7 @@ func TestRunInitCommand_APIKeyFlows(t *testing.T) {
 				subChoice:      "3",
 				browserAns:     "n",
 				secret:         "AIza-gemini-secret-789",
-				wantURL:        geminiKeysURL,
+				wantURL:        clients.GeminiKeysURL,
 				wantDisclosure: true,
 			},
 		} {
@@ -697,20 +700,80 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		assert.True(t, isUsageError(err))
 	})
 
-	t.Run("readSecretFromTerminal fallback and fileFD edge cases", func(t *testing.T) {
+	t.Run("readSecretWithReader fallback and fileFD edge cases", func(t *testing.T) {
 		var out bytes.Buffer
-		secret, err := readSecretFromTerminal(t.Context(), strings.NewReader("sk-fallback\n"), &out, "Key: ")
+		secret, err := readSecretWithReader(t.Context(), strings.NewReader("sk-fallback\n"), nil, &out, "Key: ")
 		require.NoError(t, err)
 		assert.Equal(t, "sk-fallback", secret)
 		assert.Equal(t, "Key: ", out.String())
 
 		cctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		_, err = readSecretFromTerminal(cctx, strings.NewReader("sk-x\n"), &out, "Key: ")
+		_, err = readSecretWithReader(cctx, strings.NewReader("sk-x\n"), nil, &out, "Key: ")
 		assert.ErrorIs(t, err, context.Canceled)
 
 		_, ok := fileFD(nil)
 		assert.False(t, ok)
+	})
+
+	t.Run("readTerminalSecretFallback enforces prompt ordering, restores state, and honors cancellation", func(t *testing.T) {
+		savedState := &term.State{}
+		restored := false
+		prompted := make(chan struct{})
+		got, err := readTerminalSecretFallback(
+			t.Context(),
+			func() { close(prompted) },
+			func() (*term.State, error) { return savedState, nil },
+			func(s *term.State) error {
+				assert.Same(t, savedState, s)
+				restored = true
+				return nil
+			},
+			func() ([]byte, error) {
+				<-prompted
+				return []byte("sk-fb"), nil
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-fb", got)
+		assert.True(t, restored)
+
+		// Cancellation unblocks select and restores terminal state.
+		cctx, cancel := context.WithCancel(t.Context())
+		unblock := make(chan struct{})
+		defer close(unblock)
+		entered := make(chan struct{})
+		var cancelRestored atomic.Bool
+		done := make(chan error, 1)
+		go func() {
+			_, rErr := readTerminalSecretFallback(
+				cctx,
+				func() { close(entered) },
+				func() (*term.State, error) { return savedState, nil },
+				func(*term.State) error {
+					cancelRestored.Store(true)
+					return nil
+				},
+				func() ([]byte, error) {
+					<-unblock
+					return nil, nil
+				},
+			)
+			done <- rErr
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("fallback prompt did not fire")
+		}
+		cancel()
+		select {
+		case cErr := <-done:
+			assert.ErrorIs(t, cErr, context.Canceled)
+			assert.True(t, cancelRestored.Load())
+		case <-time.After(2 * time.Second):
+			t.Fatal("readTerminalSecretFallback did not cancel promptly")
+		}
 	})
 
 	t.Run("local subflows cover LM Studio 0-models hint, server/model back/quit/validation", func(t *testing.T) {
@@ -822,103 +885,41 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		assert.Equal(t, "custom", providerDisplayName("custom"))
 	})
 
-	t.Run("detectShadowOverrides covers all provider model env and yaml overrides", func(t *testing.T) {
-		cases := []struct {
-			name          string
-			saved         credentials.Record
-			expectedModel string
-			cfg           *config.Config
-			env           map[string]string
-			wantEnv       []string
-			wantYAML      []string
-		}{
-			{
-				name:     "anthropic env + yaml",
-				saved:    credentials.Record{Provider: credentials.ProviderAnthropic, Model: "claude-haiku-4-5"},
-				cfg:      &config.Config{FromConfigFile: true, Anthropic: config.AnthropicConfig{Model: "claude-sonnet-4-5"}},
-				env:      map[string]string{},
-				wantYAML: []string{"anthropic.model"},
-			},
-			{
-				name:    "anthropic env model",
-				saved:   credentials.Record{Provider: credentials.ProviderAnthropic, Model: "claude-haiku-4-5"},
-				env:     map[string]string{"ANTHROPIC_MODEL": "claude-opus-4"},
-				wantEnv: []string{"ANTHROPIC_MODEL"},
-			},
-			{
-				name:          "anthropic api key empty saved model still flags ANTHROPIC_MODEL override",
-				saved:         credentials.Record{Provider: credentials.ProviderAnthropic},
-				expectedModel: "claude-haiku-4-5",
-				env:           map[string]string{"ANTHROPIC_MODEL": "claude-opus-4"},
-				wantEnv:       []string{"ANTHROPIC_MODEL"},
-			},
-			{
-				name:     "gemini yaml + env",
-				saved:    credentials.Record{Provider: credentials.ProviderGemini, Model: "gemini-3.5-flash-lite"},
-				cfg:      &config.Config{FromConfigFile: true, Gemini: config.GeminiConfig{Model: "gemini-pro"}},
-				env:      map[string]string{"GEMINI_API_KEY": "AIza-env"},
-				wantEnv:  []string{"GEMINI_API_KEY"},
-				wantYAML: []string{"gemini.model"},
-			},
-			{
-				name:    "gemini env model",
-				saved:   credentials.Record{Provider: credentials.ProviderGemini, Model: "gemini-3.5-flash-lite"},
-				env:     map[string]string{"GEMINI_MODEL": "gemini-other"},
-				wantEnv: []string{"GEMINI_MODEL"},
-			},
-			{
-				name:     "openrouter env + yaml",
-				saved:    credentials.Record{Provider: credentials.ProviderOpenRouter, Model: "openrouter/free"},
-				cfg:      &config.Config{FromConfigFile: true, OpenRouter: config.OpenRouterConfig{APIKey: "sk-or-yaml", Model: "paid/model"}},
-				env:      map[string]string{"OPENROUTER_MODEL": "other/model"},
-				wantEnv:  []string{"OPENROUTER_MODEL"},
-				wantYAML: []string{"openrouter.api_key"},
-			},
-			{
-				name:    "chatgpt env + yaml",
-				saved:   credentials.Record{Provider: credentials.ProviderChatGPT, Model: "gpt-5.4-mini"},
-				cfg:     &config.Config{FromConfigFile: true, ChatGPT: config.ChatGPTConfig{Model: "gpt-5.4"}},
-				env:     map[string]string{"CHATGPT_MODEL": "gpt-6-luna"},
-				wantEnv: []string{"CHATGPT_MODEL"},
-			},
-			{
-				name:     "chatgpt yaml only",
-				saved:    credentials.Record{Provider: credentials.ProviderChatGPT, Model: "gpt-5.4-mini"},
-				cfg:      &config.Config{FromConfigFile: true, ChatGPT: config.ChatGPTConfig{Model: "gpt-5.4"}},
-				env:      map[string]string{},
-				wantYAML: []string{"chatgpt.model"},
-			},
-			{
-				name:     "openai yaml model + base url",
-				saved:    credentials.Record{Provider: credentials.ProviderOpenAI, Model: "gpt-6-luna"},
-				cfg:      &config.Config{FromConfigFile: true, OpenAI: config.OpenAIConfig{Model: "gpt-5", BaseURL: "http://localhost:11434/v1"}},
-				env:      map[string]string{},
-				wantYAML: []string{"openai.base_url", "openai.model"},
-			},
-			{
-				name:     "local ollama yaml base_url override",
-				saved:    credentials.Record{Provider: credentials.ProviderOllama, BaseURL: "http://localhost:11434/v1", Model: "llama3.2:latest"},
-				cfg:      &config.Config{FromConfigFile: true, OpenAI: config.OpenAIConfig{BaseURL: "http://localhost:22434/v1"}},
-				env:      map[string]string{},
-				wantYAML: []string{"openai.base_url"},
-			},
-			{
-				name:    "explicit matching CATEGORIZER_PROVIDER excludes unrelated provider env keys",
-				saved:   credentials.Record{Provider: credentials.ProviderOpenAI, Model: "gpt-6-luna"},
-				env:     map[string]string{"CATEGORIZER_PROVIDER": "openai", "ANTHROPIC_API_KEY": "sk-ant-unrelated", "OPENAI_API_KEY": "sk-oa-env"},
-				wantEnv: []string{"OPENAI_API_KEY"},
-			},
+	t.Run("InspectRecordShadow integrates via printShadowWarning without recommending unset for matching local URL", func(t *testing.T) {
+		store, svc := newTestInitStoreAndService(t)
+		t.Setenv("CATEGORIZER_PROVIDER", "ollama")
+		t.Setenv("OPENAI_BASE_URL", "HTTP://LOCALHOST:11434/v1/")
+		t.Setenv("OPENAI_MODEL", "qwen2.5")
+
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "ollama"},
+			OpenAI:      config.OpenAIConfig{BaseURL: "HTTP://LOCALHOST:11434/v1/", Model: "qwen2.5"},
 		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				gotEnv, gotYAML := detectShadowOverrides(tc.cfg, tc.saved, tc.expectedModel, func(k string) (string, bool) {
-					v, ok := tc.env[k]
-					return v, ok
-				})
-				assert.Equal(t, tc.wantEnv, gotEnv)
-				assert.Equal(t, tc.wantYAML, gotYAML)
-			})
+		deps, out, _ := makeInitDeps(t, store, svc, "1\n1\n", nil)
+		deps.Config = cfg
+		deps.LookupEnv = osLookupEnvTestMap(map[string]string{
+			"CATEGORIZER_PROVIDER": "ollama",
+			"OPENAI_BASE_URL":      "HTTP://LOCALHOST:11434/v1/",
+			"OPENAI_MODEL":         "qwen2.5",
+		})
+		deps.ProbeLocal = func(context.Context) []localprobe.Server {
+			return []localprobe.Server{{
+				Kind:             localprobe.KindOllama,
+				Name:             "Ollama",
+				BaseURL:          localprobe.DefaultOllamaBaseURL,
+				Models:           []string{"llama3.2:latest"},
+				RecommendedModel: "llama3.2:latest",
+				Reachable:        true,
+			}}
 		}
+		res, err := RunInitCommand(t.Context(), deps, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, InitOutcomeConfigured, res.Outcome)
+		text := out.String()
+		assert.Contains(t, text, "shadowed by ollama (qwen2.5)")
+		assert.Contains(t, text, "Run: unset OPENAI_MODEL")
+		assert.NotContains(t, text, "OPENAI_BASE_URL")
+		_ = clients.CredentialSourceAuthStore
 	})
 
 	t.Run("pickLocalModel filters non-completion models and escapes model IDs in terminal output", func(t *testing.T) {
@@ -964,6 +965,7 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		deps, out, _ := makeInitDeps(t, store, svc, "1\n1\n", nil)
 		deps.Config = &config.Config{
 			FromConfigFile: true,
+			Categorizer:    config.CategorizerConfig{Provider: "ollama"},
 			OpenAI:         config.OpenAIConfig{BaseURL: "http://localhost:22434/v1"},
 		}
 		deps.ProbeLocal = func(context.Context) []localprobe.Server {
@@ -984,8 +986,24 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		assert.Contains(t, text, "openai.base_url")
 	})
 
-	t.Run("FallbackCleanupError after commit prints warning banner and completes setup", func(t *testing.T) {
-		baseStore, _ := newTestInitStoreAndService(t)
+	t.Run("FallbackCleanupError after commit prints warning banner, reports keyring, and completes setup for API key and OAuth", func(t *testing.T) {
+		// Simulate prior fallback file state so store.Info() alone would report BackendFile,
+		// verifying FallbackCleanupError reports keyring (the actual destination of the new write).
+		kr := credentials.NewMemoryKeyring()
+		fallbackPath := filepath.Join(t.TempDir(), "credentials.json")
+		baseStore := credentials.NewStore(credentials.StoreOptions{
+			Keyring:  kr,
+			FilePath: fallbackPath,
+			GOOS:     "darwin",
+		})
+		kr.SetSetErr(errors.New("temporary keyring outage"))
+		require.NoError(t, baseStore.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-old-fallback",
+		}))
+		kr.SetSetErr(nil)
+
 		wrapStore := &initCleanupErrStore{
 			Store: baseStore,
 			err: &credentials.FallbackCleanupError{
@@ -999,8 +1017,43 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, InitOutcomeConfigured, res.Outcome)
 		assert.Contains(t, out.String(), "retire superseded fallback file copy")
-		assert.Contains(t, out.String(), "Saved openai")
+		assert.Contains(t, out.String(), "Saved openai in keyring")
+		assert.NotContains(t, out.String(), fallbackPath)
+
+		// OAuth path also completes with warning and reports keyring on FallbackCleanupError.
+		wrapOR := &initCleanupErrStore{
+			Store: baseStore,
+			err: &credentials.FallbackCleanupError{
+				Provider: credentials.ProviderOpenRouter,
+				Err:      errors.New("chmod read-only"),
+			},
+		}
+		svcOR := authsvc.NewService(wrapOR, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		svcOR.RegisterProvider(&failingCLIAuthProvider{
+			name: credentials.ProviderOpenRouter,
+			waitFn: func(context.Context) (credentials.Record, error) {
+				return credentials.Record{
+					Provider:    credentials.ProviderOpenRouter,
+					Kind:        credentials.KindOAuthPKCE,
+					AccessToken: "sk-or-cleanup",
+				}, nil
+			},
+		})
+		depsOR, outOR, _ := makeInitDeps(t, wrapOR, svcOR, "2\n", nil)
+		resOR, errOR := RunInitCommand(t.Context(), depsOR, nil, []string{"-no-browser"})
+		require.NoError(t, errOR)
+		assert.Equal(t, InitOutcomeConfigured, resOR.Outcome)
+		assert.Equal(t, credentials.ProviderOpenRouter, resOR.Provider)
+		assert.Contains(t, outOR.String(), "retire superseded fallback file copy")
+		assert.Contains(t, outOR.String(), "Saved openrouter in keyring")
 	})
+}
+
+func osLookupEnvTestMap(m map[string]string) func(string) (string, bool) {
+	return func(k string) (string, bool) {
+		v, ok := m[k]
+		return v, ok
+	}
 }
 
 type initCleanupErrStore struct {

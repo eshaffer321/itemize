@@ -649,6 +649,8 @@ func (s *fallbackStore) setLocked(ctx context.Context, rec Record) error {
 	return nil
 }
 
+var beforeKeyringSharedLock func()
+
 // SetActiveRecord stores rec and sets it as the active provider atomically
 // under the store lock, rolling back if activation fails.
 func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
@@ -685,6 +687,9 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, errors.New("keyring disabled"))
 	}
 
+	if beforeKeyringSharedLock != nil {
+		beforeKeyringSharedLock()
+	}
 	unlockShared, lockErr := s.lockKeyringShared()
 	if lockErr != nil {
 		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", lockErr)

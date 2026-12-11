@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
@@ -25,6 +26,20 @@ const (
 	CredentialSourceEnv       = "env"
 	CredentialSourceConfig    = "config"
 	CredentialSourceAuthStore = "auth_store"
+
+	// Provider API key setup URLs shared across backend hints and interactive setup.
+	AnthropicKeysURL = "https://platform.claude.com/settings/keys"
+	OpenAIKeysURL    = "https://platform.openai.com/api-keys"
+	GeminiKeysURL    = "https://aistudio.google.com/apikey"
+)
+
+var (
+	errMissingOpenAIAPIKey = errors.New("missing OpenAI API key")
+
+	openAIKeyEnvVars     = []string{"OPENAI_API_KEY", "OPENAI_APIKEY"}
+	anthropicKeyEnvVars  = []string{"ANTHROPIC_API_KEY", "CLAUDE_API_KEY"}
+	openRouterKeyEnvVars = []string{"OPENROUTER_API_KEY"}
+	geminiKeyEnvVars     = []string{"GEMINI_API_KEY"}
 )
 
 // DiagnosticBackend extends categorizer.Backend with operational status and
@@ -50,6 +65,10 @@ type BackendResolution struct {
 type BackendSpec struct {
 	Name                  string
 	AutoDetect            bool
+	APIKeyEnvVars         []string
+	ModelEnvVar           string
+	APIKeyYAMLKey         string
+	ModelYAMLKey          string
 	IsConfigured          func(cfg *config.Config) bool
 	IsConfiguredWithStore func(cfg *config.Config, store credentials.Store) bool
 	Build                 func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error)
@@ -62,8 +81,12 @@ type BackendSpec struct {
 // credential source (env > config.yaml > auth store) and then table order.
 var backendSpecs = []BackendSpec{
 	{
-		Name:       providerOpenAI,
-		AutoDetect: true,
+		Name:          providerOpenAI,
+		AutoDetect:    true,
+		APIKeyEnvVars: openAIKeyEnvVars,
+		ModelEnvVar:   "OPENAI_MODEL",
+		APIKeyYAMLKey: "openai.api_key",
+		ModelYAMLKey:  "openai.model",
 		IsConfigured: func(cfg *config.Config) bool {
 			return hasOpenAIConfigOrEnv(cfg)
 		},
@@ -83,8 +106,12 @@ var backendSpecs = []BackendSpec{
 		FixHint:         openAIFixHint,
 	},
 	{
-		Name:       providerAnthropic,
-		AutoDetect: true,
+		Name:          providerAnthropic,
+		AutoDetect:    true,
+		APIKeyEnvVars: anthropicKeyEnvVars,
+		ModelEnvVar:   "ANTHROPIC_MODEL",
+		APIKeyYAMLKey: "anthropic.api_key",
+		ModelYAMLKey:  "anthropic.model",
 		IsConfigured: func(cfg *config.Config) bool {
 			return anthropicAPIKey(cfg) != ""
 		},
@@ -99,8 +126,10 @@ var backendSpecs = []BackendSpec{
 		},
 	},
 	{
-		Name:       providerChatGPT,
-		AutoDetect: true,
+		Name:         providerChatGPT,
+		AutoDetect:   true,
+		ModelEnvVar:  "CHATGPT_MODEL",
+		ModelYAMLKey: "chatgpt.model",
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
@@ -114,8 +143,12 @@ var backendSpecs = []BackendSpec{
 		},
 	},
 	{
-		Name:       providerOpenRouter,
-		AutoDetect: true,
+		Name:          providerOpenRouter,
+		AutoDetect:    true,
+		APIKeyEnvVars: openRouterKeyEnvVars,
+		ModelEnvVar:   "OPENROUTER_MODEL",
+		APIKeyYAMLKey: "openrouter.api_key",
+		ModelYAMLKey:  "openrouter.model",
 		IsConfigured: func(cfg *config.Config) bool {
 			return openRouterAPIKey(cfg) != ""
 		},
@@ -130,8 +163,12 @@ var backendSpecs = []BackendSpec{
 		},
 	},
 	{
-		Name:       providerGemini,
-		AutoDetect: true,
+		Name:          providerGemini,
+		AutoDetect:    true,
+		APIKeyEnvVars: geminiKeyEnvVars,
+		ModelEnvVar:   "GEMINI_MODEL",
+		APIKeyYAMLKey: "gemini.api_key",
+		ModelYAMLKey:  "gemini.model",
 		IsConfigured: func(cfg *config.Config) bool {
 			return geminiAPIKey(cfg) != ""
 		},
@@ -142,7 +179,7 @@ var backendSpecs = []BackendSpec{
 		Build:           buildGeminiBackendWithSource,
 		BuildFromRecord: buildGeminiBackendFromRecord,
 		FixHint: func(*config.Config) string {
-			return `export GEMINI_API_KEY="AIza..." (create a free key at https://aistudio.google.com/apikey)`
+			return fmt.Sprintf(`export GEMINI_API_KEY="AIza..." (create a free key at %s)`, GeminiKeysURL)
 		},
 	},
 	// "openai-decisions" is explicit opt-in via CATEGORIZER_PROVIDER=openai-decisions.
@@ -177,8 +214,10 @@ var backendSpecs = []BackendSpec{
 		},
 	},
 	{
-		Name:       providerOllama,
-		AutoDetect: false,
+		Name:         providerOllama,
+		AutoDetect:   false,
+		ModelEnvVar:  "OPENAI_MODEL",
+		ModelYAMLKey: "openai.model",
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
@@ -196,8 +235,10 @@ var backendSpecs = []BackendSpec{
 		},
 	},
 	{
-		Name:       providerLMStudio,
-		AutoDetect: false,
+		Name:         providerLMStudio,
+		AutoDetect:   false,
+		ModelEnvVar:  "OPENAI_MODEL",
+		ModelYAMLKey: "openai.model",
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
@@ -321,7 +362,7 @@ func openAIConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey,
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	apiKey, keySource = firstEnvOrConfig(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY")
+	apiKey, keySource = firstEnvOrConfig(cfg.OpenAI.APIKey, openAIKeyEnvVars...)
 	baseURLRaw, baseURLSource = firstEnvOrConfig(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL")
 	if store != nil {
 		rec = lookupStoreRecord(store, credentials.ProviderOpenAI)
@@ -339,6 +380,18 @@ func openAIConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey,
 	return apiKey, keySource, baseURLRaw, baseURLSource, rec
 }
 
+func normalizedEndpointsMatch(a, b string) bool {
+	u1, err1 := url.Parse(strings.TrimSpace(a))
+	u2, err2 := url.Parse(strings.TrimSpace(b))
+	if err1 != nil || err2 != nil || u1.Scheme == "" || u2.Scheme == "" || u1.Host == "" || u2.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u1.Scheme, u2.Scheme) &&
+		strings.EqualFold(u1.Host, u2.Host) &&
+		strings.TrimRight(u1.EscapedPath(), "/") == strings.TrimRight(u2.EscapedPath(), "/") &&
+		u1.RawQuery == u2.RawQuery
+}
+
 func savedOpenAIKeyMatchesEndpoint(effectiveBaseURLRaw, savedBaseURLRaw string) bool {
 	effNorm, effCustom, effErr := resolveOpenAIBaseURL(effectiveBaseURLRaw, false)
 	if effErr != nil {
@@ -354,22 +407,14 @@ func savedOpenAIKeyMatchesEndpoint(effectiveBaseURLRaw, savedBaseURLRaw string) 
 	if !effCustom || !savedCustom {
 		return false
 	}
-	u1, err1 := url.Parse(effNorm)
-	u2, err2 := url.Parse(savedNorm)
-	if err1 != nil || err2 != nil {
-		return false
-	}
-	return strings.EqualFold(u1.Scheme, u2.Scheme) &&
-		strings.EqualFold(u1.Host, u2.Host) &&
-		u1.EscapedPath() == u2.EscapedPath() &&
-		u1.RawQuery == u2.RawQuery
+	return normalizedEndpointsMatch(effNorm, savedNorm)
 }
 
 func anthropicConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource, baseURL string, rec *credentials.Record) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	apiKey, keySource = firstEnvOrConfig(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+	apiKey, keySource = firstEnvOrConfig(cfg.Anthropic.APIKey, anthropicKeyEnvVars...)
 	if store != nil {
 		rec = lookupStoreRecord(store, credentials.ProviderAnthropic)
 		if apiKey == "" && rec != nil && strings.TrimSpace(rec.APIKey) != "" {
@@ -389,11 +434,11 @@ func newOpenAIBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (Di
 		return nil, "verify the OpenAI base URL is a valid http:// or https:// URL", urlErr
 	}
 	if apiKey == "" && !isCustomBaseURL {
-		return nil, "enter a valid OpenAI API key from https://platform.openai.com/api-keys", errors.New("missing OpenAI API key")
+		return nil, "enter a valid OpenAI API key from " + OpenAIKeysURL, errMissingOpenAIAPIKey
 	}
 	raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL)
 	return newChatDiagnosticBackend(providerOpenAI, modelOrDefault(model, categorizer.DefaultModel), raw, logger, apiKey != ""),
-		"verify your OpenAI API key at https://platform.openai.com/api-keys", nil
+		"verify your OpenAI API key at " + OpenAIKeysURL, nil
 }
 
 func buildOpenAIBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -409,7 +454,7 @@ func buildOpenAIBackendWithSource(cfg *config.Config, store credentials.Store, l
 	model := resolveModelPrecedence(cfg, "OPENAI_MODEL", cfg.OpenAI.Model, storeModel, categorizer.DefaultModel)
 	b, _, err := newOpenAIBackend(openKey, openBaseURLRaw, model, logger)
 	if err != nil {
-		if openKey == "" && strings.Contains(err.Error(), "missing OpenAI API key") {
+		if openKey == "" && errors.Is(err, errMissingOpenAIAPIKey) {
 			return nil, nil, "", errMissingKey(providerOpenAI)
 		}
 		return nil, nil, "", err
@@ -452,7 +497,7 @@ func buildOpenAIDecisionsBackendWithSource(cfg *config.Config, store credentials
 
 func newAnthropicBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (DiagnosticBackend, string, error) {
 	if apiKey == "" {
-		return nil, "enter a valid Anthropic API key from https://platform.claude.com/settings/keys", errors.New("missing Anthropic API key")
+		return nil, "enter a valid Anthropic API key from " + AnthropicKeysURL, errors.New("missing Anthropic API key")
 	}
 	if baseURLRaw != "" {
 		if _, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
@@ -466,7 +511,7 @@ func newAnthropicBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) 
 	}
 	raw := anthropicclient.NewClientWithBaseURL(apiKey, baseURLRaw)
 	return newChatDiagnosticBackend(providerAnthropic, modelOrDefault(model, defaultAnthropicModel), raw, logger, true),
-		"verify your Anthropic API key at https://platform.claude.com/settings/keys", nil
+		"verify your Anthropic API key at " + AnthropicKeysURL, nil
 }
 
 func buildAnthropicBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -514,7 +559,7 @@ func openRouterConfigWithStore(cfg *config.Config, store credentials.Store) (api
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	apiKey, keySource = firstEnvOrConfig(cfg.OpenRouter.APIKey, "OPENROUTER_API_KEY")
+	apiKey, keySource = firstEnvOrConfig(cfg.OpenRouter.APIKey, openRouterKeyEnvVars...)
 	if store != nil {
 		rec = lookupStoreRecord(store, credentials.ProviderOpenRouter)
 		if apiKey == "" && rec != nil {
@@ -589,7 +634,7 @@ func geminiConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey,
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	apiKey, keySource = firstEnvOrConfig(cfg.Gemini.APIKey, "GEMINI_API_KEY")
+	apiKey, keySource = firstEnvOrConfig(cfg.Gemini.APIKey, geminiKeyEnvVars...)
 	if store != nil {
 		rec = lookupStoreRecord(store, credentials.ProviderGemini)
 		if apiKey == "" && rec != nil {
@@ -619,7 +664,7 @@ func resolveGeminiBaseURL(baseURLRaw string) (string, error) {
 
 func newGeminiBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (DiagnosticBackend, string, error) {
 	if apiKey == "" {
-		return nil, "enter a valid Google AI Studio API key from https://aistudio.google.com/apikey", errors.New("missing Gemini API key")
+		return nil, "enter a valid Google AI Studio API key from " + GeminiKeysURL, errors.New("missing Gemini API key")
 	}
 	baseURL, urlErr := resolveGeminiBaseURL(baseURLRaw)
 	if urlErr != nil {
@@ -629,7 +674,7 @@ func newGeminiBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (Di
 		WithTimeout(geminiChatTimeout).
 		WithProvider("Gemini")
 	return newChatDiagnosticBackend(providerGemini, modelOrDefault(model, defaultGeminiModel), raw, logger, true),
-		"verify your Google AI Studio API key at https://aistudio.google.com/apikey", nil
+		"verify your Google AI Studio API key at " + GeminiKeysURL, nil
 }
 
 func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -1223,7 +1268,7 @@ func openAIConfigInputs(cfg *config.Config) (apiKey, baseURLRaw string) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	apiKey, _ = firstEnvOrConfig(cfg.OpenAI.APIKey, "OPENAI_API_KEY", "OPENAI_APIKEY")
+	apiKey, _ = firstEnvOrConfig(cfg.OpenAI.APIKey, openAIKeyEnvVars...)
 	baseURLRaw, _ = firstEnvOrConfig(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL")
 	return apiKey, baseURLRaw
 }
@@ -1232,7 +1277,7 @@ func anthropicAPIKey(cfg *config.Config) string {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	key, _ := firstEnvOrConfig(cfg.Anthropic.APIKey, "ANTHROPIC_API_KEY", "CLAUDE_API_KEY")
+	key, _ := firstEnvOrConfig(cfg.Anthropic.APIKey, anthropicKeyEnvVars...)
 	return key
 }
 
@@ -1240,7 +1285,7 @@ func openRouterAPIKey(cfg *config.Config) string {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	key, _ := firstEnvOrConfig(cfg.OpenRouter.APIKey, "OPENROUTER_API_KEY")
+	key, _ := firstEnvOrConfig(cfg.OpenRouter.APIKey, openRouterKeyEnvVars...)
 	return key
 }
 
@@ -1248,7 +1293,7 @@ func geminiAPIKey(cfg *config.Config) string {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	key, _ := firstEnvOrConfig(cfg.Gemini.APIKey, "GEMINI_API_KEY")
+	key, _ := firstEnvOrConfig(cfg.Gemini.APIKey, geminiKeyEnvVars...)
 	return key
 }
 
@@ -1272,4 +1317,227 @@ func unknownProviderFixHint(specs []BackendSpec) string {
 
 func defaultAutoDetectFixHint() string {
 	return `run 'itemize init' (or 'itemize auth login chatgpt' / 'itemize auth login openrouter', or set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, or OPENAI_BASE_URL)`
+}
+
+// ShadowStatus describes whether active env/config settings override a saved credential record.
+type ShadowStatus struct {
+	Shadowed          bool
+	EffectiveProvider string
+	EffectiveModel    string
+	EffectiveEndpoint string
+	EffectiveSource   string
+	ResolveErr        error
+	EnvVars           []string
+	YAMLKeys          []string
+}
+
+// InspectRecordShadow resolves the active backend using cfg and store and checks
+// whether env vars or config.yaml settings shadow saved (and expectedModel).
+func InspectRecordShadow(
+	cfg *config.Config,
+	store credentials.Store,
+	saved credentials.Record,
+	expectedModel string,
+	lookupEnv func(string) (string, bool),
+) ShadowStatus {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
+	trimmedExpectedModel := strings.TrimSpace(expectedModel)
+
+	res, rErr := ResolveBackendWithStore(cfg, store, nil)
+	var out ShadowStatus
+	out.ResolveErr = rErr
+	out.EffectiveSource = res.Source
+
+	var endpointShadowed bool
+	if res.Backend != nil {
+		info := res.Backend.Info()
+		out.EffectiveProvider = info.Provider
+		out.EffectiveModel = info.Model
+		out.EffectiveEndpoint = res.Backend.Endpoint()
+	}
+
+	if isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" {
+		if rawEffURL := effectiveLocalEndpointForShadow(cfg, saved, lookupEnv); rawEffURL != "" {
+			endpointShadowed = !normalizedEndpointsMatch(saved.BaseURL, rawEffURL)
+		}
+	}
+
+	shadowed := rErr != nil ||
+		res.Backend == nil ||
+		out.EffectiveProvider != saved.Provider ||
+		(trimmedExpectedModel != "" && strings.TrimSpace(out.EffectiveModel) != trimmedExpectedModel) ||
+		endpointShadowed
+	if !shadowed && !isLocalSaved && res.Source != CredentialSourceAuthStore {
+		shadowed = true
+	}
+	if !shadowed {
+		return out
+	}
+
+	out.Shadowed = true
+	out.EnvVars, out.YAMLKeys = collectShadowOverrides(cfg, saved, trimmedExpectedModel, lookupEnv)
+	return out
+}
+
+func effectiveLocalEndpointForShadow(cfg *config.Config, saved credentials.Record, lookupEnv func(string) (string, bool)) string {
+	defaultURL := localprobe.DefaultOllamaBaseURL
+	if saved.Provider == credentials.ProviderLMStudio {
+		defaultURL = localprobe.DefaultLMStudioBaseURL
+	}
+	raw := ""
+	if v, ok := lookupEnv("OPENAI_BASE_URL"); ok && strings.TrimSpace(v) != "" {
+		raw = strings.TrimSpace(v)
+	} else if cfg != nil && strings.TrimSpace(cfg.OpenAI.BaseURL) != "" {
+		raw = strings.TrimSpace(cfg.OpenAI.BaseURL)
+	} else if strings.TrimSpace(saved.BaseURL) != "" {
+		raw = strings.TrimSpace(saved.BaseURL)
+	} else {
+		raw = defaultURL
+	}
+	norm, err := httpsec.SecureEndpointURL(raw, "", httpsec.EndpointOptions{Label: "local base URL"})
+	if err == nil {
+		return norm
+	}
+	return raw
+}
+
+func specCfgValues(spec BackendSpec, cfg *config.Config) (apiKey, model string) {
+	if cfg == nil {
+		return "", ""
+	}
+	switch spec.Name {
+	case providerOpenAI:
+		return cfg.OpenAI.APIKey, cfg.OpenAI.Model
+	case providerAnthropic:
+		return cfg.Anthropic.APIKey, cfg.Anthropic.Model
+	case providerChatGPT:
+		return "", cfg.ChatGPT.Model
+	case providerOpenRouter:
+		return cfg.OpenRouter.APIKey, cfg.OpenRouter.Model
+	case providerGemini:
+		return cfg.Gemini.APIKey, cfg.Gemini.Model
+	case providerOllama, providerLMStudio:
+		return "", cfg.OpenAI.Model
+	default:
+		return "", ""
+	}
+}
+
+func collectShadowOverrides(cfg *config.Config, saved credentials.Record, expectedModel string, lookupEnv func(string) (string, bool)) (envVars, yamlKeys []string) {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	envVal := func(name string) (string, bool) {
+		v, ok := lookupEnv(name)
+		if !ok {
+			return "", false
+		}
+		trimmed := strings.TrimSpace(v)
+		return trimmed, trimmed != ""
+	}
+	envSet := func(names ...string) bool {
+		for _, n := range names {
+			if _, ok := envVal(n); ok {
+				return true
+			}
+		}
+		return false
+	}
+	addEnv := func(name string) {
+		if !slices.Contains(envVars, name) {
+			envVars = append(envVars, name)
+		}
+	}
+	addYAML := func(key string) {
+		if !slices.Contains(yamlKeys, key) {
+			yamlKeys = append(yamlKeys, key)
+		}
+	}
+
+	isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
+	targetModel := strings.TrimSpace(expectedModel)
+	if targetModel == "" {
+		targetModel = strings.TrimSpace(saved.Model)
+	}
+
+	explicitProvider := ""
+	if v, ok := envVal("CATEGORIZER_PROVIDER"); ok {
+		explicitProvider = v
+		if !strings.EqualFold(v, saved.Provider) {
+			addEnv("CATEGORIZER_PROVIDER")
+		}
+	} else if cfg != nil && cfg.FromConfigFile && strings.TrimSpace(cfg.Categorizer.Provider) != "" {
+		explicitProvider = strings.TrimSpace(cfg.Categorizer.Provider)
+	}
+	explicitMatchesSaved := strings.EqualFold(explicitProvider, saved.Provider)
+
+	// 1. Env overrides derived from backendSpecs single source of truth.
+	for _, spec := range backendSpecs {
+		if !explicitMatchesSaved || spec.Name == saved.Provider {
+			for _, envName := range spec.APIKeyEnvVars {
+				if envSet(envName) {
+					addEnv(envName)
+				}
+			}
+		}
+		if spec.Name == saved.Provider && spec.ModelEnvVar != "" {
+			if v, ok := envVal(spec.ModelEnvVar); ok && targetModel != "" && v != targetModel {
+				addEnv(spec.ModelEnvVar)
+			}
+		}
+	}
+
+	// OpenAI base URL affects both providerOpenAI and local backends (Ollama/LM Studio).
+	if v, ok := envVal("OPENAI_BASE_URL"); ok {
+		if !explicitMatchesSaved {
+			if isLocalSaved {
+				if !normalizedEndpointsMatch(saved.BaseURL, v) {
+					addEnv("OPENAI_BASE_URL")
+				}
+			} else if ValidateOpenAIBaseURL(v) != nil || IsCustomOpenAIBaseURL(v) {
+				addEnv("OPENAI_BASE_URL")
+			}
+		} else if isLocalSaved && !normalizedEndpointsMatch(saved.BaseURL, v) {
+			addEnv("OPENAI_BASE_URL")
+		} else if saved.Provider == providerOpenAI && (ValidateOpenAIBaseURL(v) != nil || IsCustomOpenAIBaseURL(v)) {
+			addEnv("OPENAI_BASE_URL")
+		}
+	}
+
+	// 2. config.yaml overrides derived from backendSpecs (only when env does not already mask the field).
+	if cfg != nil && cfg.FromConfigFile {
+		if p := strings.TrimSpace(cfg.Categorizer.Provider); p != "" && !strings.EqualFold(p, saved.Provider) && !envSet("CATEGORIZER_PROVIDER") {
+			addYAML("categorizer.provider")
+		}
+		if (!explicitMatchesSaved || saved.Provider == providerOpenAI || isLocalSaved) &&
+			strings.TrimSpace(cfg.OpenAI.BaseURL) != "" && !envSet("OPENAI_BASE_URL") {
+			bu := strings.TrimSpace(cfg.OpenAI.BaseURL)
+			if isLocalSaved {
+				if !normalizedEndpointsMatch(saved.BaseURL, bu) {
+					addYAML("openai.base_url")
+				}
+			} else if ValidateOpenAIBaseURL(bu) != nil || IsCustomOpenAIBaseURL(bu) {
+				addYAML("openai.base_url")
+			}
+		}
+		for _, spec := range backendSpecs {
+			cfgKey, cfgModel := specCfgValues(spec, cfg)
+			if spec.APIKeyYAMLKey != "" && (!explicitMatchesSaved || spec.Name == saved.Provider) &&
+				strings.TrimSpace(cfgKey) != "" && !envSet(spec.APIKeyEnvVars...) {
+				addYAML(spec.APIKeyYAMLKey)
+			}
+			if spec.Name == saved.Provider && spec.ModelYAMLKey != "" && spec.ModelEnvVar != "" && !envSet(spec.ModelEnvVar) {
+				m := strings.TrimSpace(cfgModel)
+				ignoreDefaultOpenAIForLocal := isLocalSaved && m == categorizer.DefaultModel
+				if m != "" && !ignoreDefaultOpenAIForLocal && targetModel != "" && m != targetModel {
+					addYAML(spec.ModelYAMLKey)
+				}
+			}
+		}
+	}
+
+	return envVars, yamlKeys
 }

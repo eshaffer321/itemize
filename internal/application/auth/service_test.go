@@ -1014,6 +1014,38 @@ func TestService_SaveActiveRecord(t *testing.T) {
 
 		_ = svc
 	})
+
+	t.Run("OAuth StartLogin and Login preserve committed record and completed state on FallbackCleanupError", func(t *testing.T) {
+		var logBuf syncSafeBuffer
+		_, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		cleanupErr := &credentials.FallbackCleanupError{
+			Provider: credentials.ProviderOpenRouter,
+			Err:      errors.New("chmod read-only"),
+		}
+		wrapSvc := NewService(&cleanupErrStore{Store: store, cleanupErr: cleanupErr}, slog.New(slog.NewTextHandler(&logBuf, nil)))
+		wrapSvc.RegisterProvider(&fakeAuthProvider{
+			name:        credentials.ProviderOpenRouter,
+			displayName: "OpenRouter",
+		})
+
+		flow, err := wrapSvc.StartLogin(t.Context(), credentials.ProviderOpenRouter, LoginOptions{})
+		require.NoError(t, err)
+		rec, waitErr := flow.Wait(t.Context())
+		var gotCleanup *credentials.FallbackCleanupError
+		require.ErrorAs(t, waitErr, &gotCleanup)
+		assert.Equal(t, credentials.ProviderOpenRouter, rec.Provider)
+		assert.Equal(t, "access-secret-123", rec.AccessToken)
+		assert.Contains(t, logBuf.String(), "store=keyring")
+
+		snap, sErr := wrapSvc.FlowStatus(flow.ID)
+		require.NoError(t, sErr)
+		assert.Equal(t, "completed", snap.State)
+
+		status, loginErr := wrapSvc.Login(t.Context(), credentials.ProviderOpenRouter, LoginOptions{NoBrowser: true})
+		require.ErrorAs(t, loginErr, &gotCleanup)
+		assert.Equal(t, credentials.ProviderOpenRouter, status.Provider)
+		assert.True(t, status.HasSecret)
+	})
 }
 
 type syncSafeBuffer struct {

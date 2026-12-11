@@ -392,6 +392,8 @@ func (f *FileStore) setActiveRecordWithMeta(ctx context.Context, rec Record, met
 	})
 }
 
+var beforeFileCrossProcessLock func()
+
 func (f *FileStore) mutatePayload(ctx context.Context, update func(payload *fileCredentialsPayload) error) error {
 	if f.goos == osWindows {
 		return ErrWindowsFileFallbackUnsupported
@@ -405,6 +407,9 @@ func (f *FileStore) mutatePayload(ctx context.Context, update func(payload *file
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if beforeFileCrossProcessLock != nil {
+		beforeFileCrossProcessLock()
+	}
 	unlockProc, err := lockFileCrossProcess(f.path)
 	if err != nil {
 		return err

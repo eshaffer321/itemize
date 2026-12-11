@@ -1791,6 +1791,143 @@ func TestResolveRecordBackend(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("newOpenAIBackend returns sentinel errMissingOpenAIAPIKey without key or custom baseURL", func(t *testing.T) {
+		_, _, err := newOpenAIBackend("", "", "", discardLogger())
+		require.ErrorIs(t, err, errMissingOpenAIAPIKey)
+	})
+}
+
+func TestInspectRecordShadow_AndCollectOverrides(t *testing.T) {
+	t.Run("collectShadowOverrides covers provider model env and yaml overrides from backendSpecs", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			saved         credentials.Record
+			expectedModel string
+			cfg           *config.Config
+			env           map[string]string
+			wantEnv       []string
+			wantYAML      []string
+		}{
+			{
+				name:     "anthropic env + yaml",
+				saved:    credentials.Record{Provider: credentials.ProviderAnthropic, Model: "claude-haiku-4-5"},
+				cfg:      &config.Config{FromConfigFile: true, Anthropic: config.AnthropicConfig{Model: "claude-sonnet-4-5"}},
+				env:      map[string]string{},
+				wantYAML: []string{"anthropic.model"},
+			},
+			{
+				name:    "anthropic env model",
+				saved:   credentials.Record{Provider: credentials.ProviderAnthropic, Model: "claude-haiku-4-5"},
+				env:     map[string]string{"ANTHROPIC_MODEL": "claude-opus-4"},
+				wantEnv: []string{"ANTHROPIC_MODEL"},
+			},
+			{
+				name:          "anthropic api key empty saved model still flags ANTHROPIC_MODEL override",
+				saved:         credentials.Record{Provider: credentials.ProviderAnthropic},
+				expectedModel: "claude-haiku-4-5",
+				env:           map[string]string{"ANTHROPIC_MODEL": "claude-opus-4"},
+				wantEnv:       []string{"ANTHROPIC_MODEL"},
+			},
+			{
+				name:     "gemini yaml + env",
+				saved:    credentials.Record{Provider: credentials.ProviderGemini, Model: "gemini-3.5-flash-lite"},
+				cfg:      &config.Config{FromConfigFile: true, Gemini: config.GeminiConfig{Model: "gemini-pro"}},
+				env:      map[string]string{"GEMINI_API_KEY": "AIza-env"},
+				wantEnv:  []string{"GEMINI_API_KEY"},
+				wantYAML: []string{"gemini.model"},
+			},
+			{
+				name:    "gemini env model",
+				saved:   credentials.Record{Provider: credentials.ProviderGemini, Model: "gemini-3.5-flash-lite"},
+				env:     map[string]string{"GEMINI_MODEL": "gemini-other"},
+				wantEnv: []string{"GEMINI_MODEL"},
+			},
+			{
+				name:     "openrouter env + yaml",
+				saved:    credentials.Record{Provider: credentials.ProviderOpenRouter, Model: "openrouter/free"},
+				cfg:      &config.Config{FromConfigFile: true, OpenRouter: config.OpenRouterConfig{APIKey: "sk-or-yaml", Model: "paid/model"}},
+				env:      map[string]string{"OPENROUTER_MODEL": "other/model"},
+				wantEnv:  []string{"OPENROUTER_MODEL"},
+				wantYAML: []string{"openrouter.api_key"},
+			},
+			{
+				name:    "chatgpt env + yaml",
+				saved:   credentials.Record{Provider: credentials.ProviderChatGPT, Model: "gpt-5.4-mini"},
+				cfg:     &config.Config{FromConfigFile: true, ChatGPT: config.ChatGPTConfig{Model: "gpt-5.4"}},
+				env:     map[string]string{"CHATGPT_MODEL": "gpt-6-luna"},
+				wantEnv: []string{"CHATGPT_MODEL"},
+			},
+			{
+				name:     "chatgpt yaml only",
+				saved:    credentials.Record{Provider: credentials.ProviderChatGPT, Model: "gpt-5.4-mini"},
+				cfg:      &config.Config{FromConfigFile: true, ChatGPT: config.ChatGPTConfig{Model: "gpt-5.4"}},
+				env:      map[string]string{},
+				wantYAML: []string{"chatgpt.model"},
+			},
+			{
+				name:     "openai yaml model + base url",
+				saved:    credentials.Record{Provider: credentials.ProviderOpenAI, Model: "gpt-6-luna"},
+				cfg:      &config.Config{FromConfigFile: true, OpenAI: config.OpenAIConfig{Model: "gpt-5", BaseURL: "http://localhost:11434/v1"}},
+				env:      map[string]string{},
+				wantYAML: []string{"openai.base_url", "openai.model"},
+			},
+			{
+				name:     "local ollama yaml base_url override",
+				saved:    credentials.Record{Provider: credentials.ProviderOllama, BaseURL: "http://localhost:11434/v1", Model: "llama3.2:latest"},
+				cfg:      &config.Config{FromConfigFile: true, OpenAI: config.OpenAIConfig{BaseURL: "http://localhost:22434/v1"}},
+				env:      map[string]string{},
+				wantYAML: []string{"openai.base_url"},
+			},
+			{
+				name:    "explicit matching CATEGORIZER_PROVIDER excludes unrelated provider env keys",
+				saved:   credentials.Record{Provider: credentials.ProviderOpenAI, Model: "gpt-6-luna"},
+				env:     map[string]string{"CATEGORIZER_PROVIDER": "openai", "ANTHROPIC_API_KEY": "sk-ant-unrelated", "OPENAI_API_KEY": "sk-oa-env"},
+				wantEnv: []string{"OPENAI_API_KEY"},
+			},
+			{
+				name:    "explicit local ollama with identical OPENAI_BASE_URL and differing OPENAI_MODEL omits OPENAI_BASE_URL",
+				saved:   credentials.Record{Provider: credentials.ProviderOllama, BaseURL: "http://localhost:11434/v1", Model: "llama3.2:latest"},
+				env:     map[string]string{"CATEGORIZER_PROVIDER": "ollama", "OPENAI_BASE_URL": "HTTP://LOCALHOST:11434/v1/", "OPENAI_MODEL": "qwen2.5"},
+				wantEnv: []string{"OPENAI_MODEL"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotEnv, gotYAML := collectShadowOverrides(tc.cfg, tc.saved, tc.expectedModel, func(k string) (string, bool) {
+					v, ok := tc.env[k]
+					return v, ok
+				})
+				assert.Equal(t, tc.wantEnv, gotEnv)
+				assert.Equal(t, tc.wantYAML, gotYAML)
+			})
+		}
+	})
+
+	t.Run("InspectRecordShadow detects URL query/escaped-path differences and ignores matching local URL", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := credentials.NewStore(credentials.StoreOptions{Keyring: credentials.NewMemoryKeyring()})
+		saved := credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  "https://localhost:11434/tenant%2Fa/v1?profile=a",
+			Model:    "llama3.2:latest",
+		}
+		require.NoError(t, store.Set(t.Context(), saved))
+		require.NoError(t, store.SetActive(t.Context(), saved.Provider))
+
+		// Identical normalized endpoint even via OPENAI_BASE_URL (source=env) is NOT shadowed when provider & model match.
+		t.Setenv("CATEGORIZER_PROVIDER", "ollama")
+		t.Setenv("OPENAI_BASE_URL", "HTTPS://LOCALHOST:11434/tenant%2Fa/v1/?profile=a")
+		noShadow := InspectRecordShadow(&config.Config{}, store, saved, "llama3.2:latest", nil)
+		assert.False(t, noShadow.Shadowed)
+
+		// Different query or escaped path IS shadowed even when scheme+host match.
+		t.Setenv("OPENAI_BASE_URL", "https://localhost:11434/tenant/a/v1?profile=b")
+		shadowed := InspectRecordShadow(&config.Config{}, store, saved, "llama3.2:latest", nil)
+		assert.True(t, shadowed.Shadowed)
+		assert.Equal(t, []string{"OPENAI_BASE_URL"}, shadowed.EnvVars)
+	})
 }
 
 func TestDefaultNoLLMHints_LeadWithInit(t *testing.T) {

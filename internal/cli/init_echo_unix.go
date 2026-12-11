@@ -13,6 +13,8 @@ import (
 	"golang.org/x/term"
 )
 
+var beforeSecretPoll func()
+
 // readTerminalSecretPlatform disables terminal ECHO synchronously before printing
 // the prompt, delegates to readSecretFD for cancellable reads with a single
 // terminal-mode owner, and restores the saved state only after the reader returns.
@@ -23,7 +25,12 @@ func readTerminalSecretPlatform(ctx context.Context, fd int, writePrompt func())
 		next.Lflag &^= unix.ECHO
 		next.Lflag |= unix.ICANON | unix.ISIG
 		next.Iflag |= unix.ICRNL
-		_ = unix.IoctlSetTermios(fd, ioctlWriteTermios, &next)
+		if setErr := unix.IoctlSetTermios(fd, ioctlWriteTermios, &next); setErr != nil {
+			if stateErr == nil {
+				_ = term.Restore(fd, oldState)
+			}
+			return "", setErr
+		}
 	}
 	if stateErr == nil {
 		defer func() {
@@ -76,6 +83,9 @@ func readSecretFD(ctx context.Context, fd int) (string, error) {
 		for {
 			if err := ctx.Err(); err != nil {
 				return "", err
+			}
+			if beforeSecretPoll != nil {
+				beforeSecretPoll()
 			}
 			_, pErr := unix.Poll(pollFds, -1)
 			if pErr == syscall.EINTR {

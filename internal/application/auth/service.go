@@ -136,17 +136,17 @@ func (s *Service) SaveActiveRecord(ctx context.Context, rec credentials.Record) 
 	if !ok {
 		return errors.New("credential store does not support atomic save and activation")
 	}
-	if err := atomicStore.SetActiveRecord(ctx, rec); err != nil {
-		var cleanupErr *credentials.FallbackCleanupError
-		if errors.As(err, &cleanupErr) && s.logger != nil {
-			s.logger.Info("saved AI credential", "provider", rec.Provider, "store", s.store.BackendName())
+	err := atomicStore.SetActiveRecord(ctx, rec)
+	var cleanupErr *credentials.FallbackCleanupError
+	committed := err == nil || errors.As(err, &cleanupErr)
+	if committed && s.logger != nil {
+		storeName := s.store.BackendName()
+		if cleanupErr != nil {
+			storeName = credentials.BackendKeyring
 		}
-		return err
+		s.logger.Info("saved AI credential", "provider", rec.Provider, "store", storeName)
 	}
-	if s.logger != nil {
-		s.logger.Info("saved AI credential", "provider", rec.Provider, "store", s.store.BackendName())
-	}
-	return nil
+	return err
 }
 
 // RegisterProvider registers a concrete AuthProvider by its normalized Name().
@@ -370,7 +370,8 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 		writeCtx, writeCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		writeErr := atomicStore.SetActiveRecord(writeCtx, rec)
 		writeCancel()
-		if writeErr != nil {
+		var cleanupErr *credentials.FallbackCleanupError
+		if writeErr != nil && !errors.As(writeErr, &cleanupErr) {
 			return credentials.Record{}, s.markFlowFailedOrCanceled(tf, writeErr)
 		}
 
@@ -380,9 +381,13 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 		tf.mu.Unlock()
 		s.pruneTerminalFlows()
 		if s.logger != nil {
-			s.logger.Info("saved AI credential", "provider", rec.Provider, "store", s.store.BackendName())
+			storeName := s.store.BackendName()
+			if cleanupErr != nil {
+				storeName = credentials.BackendKeyring
+			}
+			s.logger.Info("saved AI credential", "provider", rec.Provider, "store", storeName)
 		}
-		return rec, nil
+		return rec, writeErr
 	}
 
 	return flow, nil
@@ -414,6 +419,10 @@ func (s *Service) Login(ctx context.Context, provider string, opts LoginOptions)
 
 	rec, err := flow.Wait(ctx)
 	if err != nil {
+		var cleanupErr *credentials.FallbackCleanupError
+		if errors.As(err, &cleanupErr) {
+			return rec.Redacted(time.Now().UTC()), err
+		}
 		return credentials.RedactedStatus{}, err
 	}
 	return rec.Redacted(time.Now().UTC()), nil

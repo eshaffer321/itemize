@@ -665,6 +665,16 @@ func checkOnlineLLMHealth(
 	healthErr := <-healthCh
 	srv := <-probeCh
 
+	if !srv.Reachable && strictLocalModel && kind == localprobe.KindOllama {
+		if openAISpec, ok := localprobe.EndpointSpecForBaseURL(localprobe.KindLMStudio, status.Endpoint); ok {
+			openAISpec.Name = srv.Name
+			openAISrv := localprobe.ProbeEndpoint(ctx, openAISpec, probeOpts)
+			if openAISrv.Reachable {
+				srv = openAISrv
+			}
+		}
+	}
+
 	if srv.Reachable && len(srv.Models) == 0 {
 		switch kind {
 		case localprobe.KindOllama:
@@ -686,14 +696,35 @@ func checkOnlineLLMHealth(
 		return doctor.LLMStatus{FixHint: localUnreachableFixHint(kind, status.Endpoint)}, healthErr
 	}
 	status = appendOnlineBackendMetadata(res.Backend, status)
-	if !srv.Reachable && srv.Err != nil &&
-		(status.Provider == credentials.ProviderOllama || status.Provider == credentials.ProviderLMStudio || kind == localprobe.KindLMStudio) {
-		status.Warnings = append(status.Warnings, fmt.Sprintf(
-			"could not verify configured model on %s (probe failed: %v)",
-			srv.Name, sanitizeHintText(srv.Err.Error()),
-		))
+	if !srv.Reachable {
+		if strictLocalModel {
+			errDetail := "model probe unavailable"
+			if srv.Err != nil {
+				errDetail = sanitizeHintText(srv.Err.Error())
+			}
+			return doctor.LLMStatus{
+				FixHint: fmt.Sprintf("verify %s exposes a model list at %s", srv.Name, status.Endpoint),
+			}, fmt.Errorf("could not verify model %q on %s (%s)", formatTerminalSafe(status.Model), srv.Name, errDetail)
+		}
+		if srv.Err != nil && (status.Provider == credentials.ProviderOllama || status.Provider == credentials.ProviderLMStudio || kind == localprobe.KindLMStudio) {
+			status.Warnings = append(status.Warnings, fmt.Sprintf(
+				"could not verify configured model on %s (probe failed: %v)",
+				srv.Name, sanitizeHintText(srv.Err.Error()),
+			))
+		}
+		return status, nil
 	}
-	if srv.Reachable && len(srv.Models) > 0 && !localprobe.HasModel(kind, srv.Models, status.Model) {
+	if strictLocalModel && srv.IsKnownNonCompletionModel(status.Model) {
+		selectable := srv.SelectableModels()
+		hint := "run 'ollama pull llama3.2' to pull a chat model"
+		if len(selectable) > 0 {
+			hint = fmt.Sprintf("choose a chat model on %s (%s)", srv.Name, strings.Join(formatTerminalSafeList(selectable), ", "))
+		}
+		return doctor.LLMStatus{
+			FixHint: hint,
+		}, fmt.Errorf("model %q on %s does not support chat completion", formatTerminalSafe(status.Model), srv.Name)
+	}
+	if len(srv.Models) > 0 && !localprobe.HasModel(kind, srv.Models, status.Model) {
 		safeModels := strings.Join(formatTerminalSafeList(srv.Models), ", ")
 		if strictLocalModel {
 			return doctor.LLMStatus{

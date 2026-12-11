@@ -1773,7 +1773,98 @@ func (f *failUserSetKeyring) Set(service, user, password string) error {
 }
 
 func TestStore_LockWaitCancellation(t *testing.T) {
-	t.Run("FileStore SetActiveRecord cancels after flock acquisition without overwriting state", func(t *testing.T) {
+	t.Run("FileStore Set, SetActive, and SetActiveRecord cancel after flock acquisition without overwriting state", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file fallback is unsupported on Windows")
+		}
+		for _, tc := range []struct {
+			name string
+			op   func(context.Context, *FileStore) error
+		}{
+			{
+				name: "Set",
+				op: func(ctx context.Context, fs *FileStore) error {
+					return fs.Set(ctx, Record{
+						Provider: ProviderAnthropic,
+						Kind:     KindAPIKey,
+						APIKey:   "sk-canceled",
+					})
+				},
+			},
+			{
+				name: "SetActive",
+				op: func(ctx context.Context, fs *FileStore) error {
+					return fs.SetActive(ctx, ProviderAnthropic)
+				},
+			},
+			{
+				name: "SetActiveRecord",
+				op: func(ctx context.Context, fs *FileStore) error {
+					return fs.SetActiveRecord(ctx, Record{
+						Provider: ProviderAnthropic,
+						Kind:     KindAPIKey,
+						APIKey:   "sk-canceled",
+					})
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				filePath := filepath.Join(t.TempDir(), "creds.json")
+				fs := NewFileStore(filePath)
+				require.NoError(t, fs.SetActiveRecord(t.Context(), Record{
+					Provider: ProviderOpenAI,
+					Kind:     KindAPIKey,
+					APIKey:   "sk-keep",
+				}))
+
+				unlockProc, err := lockFileCrossProcess(filePath)
+				require.NoError(t, err)
+				lockReleased := false
+				defer func() {
+					if !lockReleased {
+						unlockProc()
+					}
+				}()
+
+				entered := make(chan struct{})
+				var once sync.Once
+				origHook := beforeFileCrossProcessLock
+				beforeFileCrossProcessLock = func() {
+					once.Do(func() { close(entered) })
+				}
+				t.Cleanup(func() { beforeFileCrossProcessLock = origHook })
+
+				ctx, cancel := context.WithCancel(t.Context())
+				done := make(chan error, 1)
+				go func() {
+					done <- tc.op(ctx, fs)
+				}()
+
+				select {
+				case <-entered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("worker did not reach lockFileCrossProcess")
+				}
+				cancel()
+				unlockProc()
+				lockReleased = true
+
+				gotErr := <-done
+				require.ErrorIs(t, gotErr, context.Canceled)
+
+				active, err := fs.GetActive(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, ProviderOpenAI, active)
+				_, gErr := fs.Get(t.Context(), ProviderAnthropic)
+				assert.ErrorIs(t, gErr, ErrNotFound)
+			})
+		}
+	})
+
+	t.Run("FileStore Set and SetActive reject pre-canceled context before mutating", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file fallback is unsupported on Windows")
+		}
 		filePath := filepath.Join(t.TempDir(), "creds.json")
 		fs := NewFileStore(filePath)
 		require.NoError(t, fs.SetActiveRecord(t.Context(), Record{
@@ -1782,37 +1873,16 @@ func TestStore_LockWaitCancellation(t *testing.T) {
 			APIKey:   "sk-keep",
 		}))
 
-		unlockProc, err := lockFileCrossProcess(filePath)
-		require.NoError(t, err)
-		lockReleased := false
-		defer func() {
-			if !lockReleased {
-				unlockProc()
-			}
-		}()
-
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() {
-			done <- fs.SetActiveRecord(ctx, Record{
-				Provider: ProviderAnthropic,
-				Kind:     KindAPIKey,
-				APIKey:   "sk-canceled",
-			})
-		}()
-
-		time.Sleep(25 * time.Millisecond)
+		cctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		unlockProc()
-		lockReleased = true
 
-		gotErr := <-done
-		require.ErrorIs(t, gotErr, context.Canceled)
+		require.ErrorIs(t, fs.Set(cctx, Record{Provider: ProviderGemini, Kind: KindAPIKey, APIKey: "AIza-no"}), context.Canceled)
+		require.ErrorIs(t, fs.SetActive(cctx, ProviderGemini), context.Canceled)
 
 		active, err := fs.GetActive(t.Context())
 		require.NoError(t, err)
 		assert.Equal(t, ProviderOpenAI, active)
-		_, gErr := fs.Get(t.Context(), ProviderAnthropic)
+		_, gErr := fs.Get(t.Context(), ProviderGemini)
 		assert.ErrorIs(t, gErr, ErrNotFound)
 	})
 
@@ -1841,6 +1911,14 @@ func TestStore_LockWaitCancellation(t *testing.T) {
 			}
 		}()
 
+		entered := make(chan struct{})
+		var once sync.Once
+		origHook := beforeKeyringSharedLock
+		beforeKeyringSharedLock = func() {
+			once.Do(func() { close(entered) })
+		}
+		t.Cleanup(func() { beforeKeyringSharedLock = origHook })
+
 		ctx, cancel := context.WithCancel(t.Context())
 		done := make(chan error, 1)
 		go func() {
@@ -1851,7 +1929,11 @@ func TestStore_LockWaitCancellation(t *testing.T) {
 			})
 		}()
 
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("worker did not reach lockKeyringShared")
+		}
 		cancel()
 		unlockShared()
 		unlocked = true

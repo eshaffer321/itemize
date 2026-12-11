@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -25,7 +24,6 @@ import (
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/targets"
-	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"golang.org/x/term"
@@ -40,10 +38,6 @@ const (
 	InitOutcomeFailed = "failed"
 
 	initNotTerminalMsg = "stdin is not a terminal; run 'itemize init' in an interactive terminal or 'itemize auth login <provider>'"
-
-	anthropicKeysURL = "https://platform.claude.com/settings/keys"
-	openAIKeysURL    = "https://platform.openai.com/api-keys"
-	geminiKeysURL    = "https://aistudio.google.com/apikey"
 )
 
 // InitFlags holds parsed CLI flags for `itemize init`.
@@ -96,19 +90,19 @@ var apiKeyProviders = []apiKeyProviderSpec{
 	{
 		provider: credentials.ProviderAnthropic,
 		label:    "Anthropic (Claude)",
-		keysURL:  anthropicKeysURL,
+		keysURL:  clients.AnthropicKeysURL,
 		prompt:   "Paste Anthropic API key: ",
 	},
 	{
 		provider: credentials.ProviderOpenAI,
 		label:    "OpenAI",
-		keysURL:  openAIKeysURL,
+		keysURL:  clients.OpenAIKeysURL,
 		prompt:   "Paste OpenAI API key: ",
 	},
 	{
 		provider: credentials.ProviderGemini,
 		label:    "Google AI Studio (Gemini)",
-		keysURL:  geminiKeysURL,
+		keysURL:  clients.GeminiKeysURL,
 		prompt:   "Paste Google AI Studio API key: ",
 		note:     "Note: Google AI Studio's free tier may use prompts to improve Google products; enable paid billing for paid-tier terms.",
 	},
@@ -175,7 +169,7 @@ func RunInitWithConfig(
 		ErrOut:     errOut,
 		IsTerminal: isReaderTerminal,
 		ReadSecret: func(prompt string) (string, error) {
-			return readSecretFromTerminal(sigCtx, in, out, prompt)
+			return readSecretWithReader(sigCtx, in, nil, out, prompt)
 		},
 		LookupEnv:   os.LookupEnv,
 		Config:      cfg,
@@ -353,6 +347,7 @@ func (w *initWizard) run() (InitResult, error) {
 		var (
 			saved         credentials.Record
 			verifiedModel string
+			savedBackend  string
 			outcome       initOutcomeKind
 			runErr        error
 			lastProv      string
@@ -360,20 +355,20 @@ func (w *initWizard) run() (InitResult, error) {
 		)
 		switch action {
 		case "local":
-			saved, verifiedModel, outcome, runErr = w.runLocalFlow(&servers)
+			saved, verifiedModel, savedBackend, outcome, runErr = w.runLocalFlow(&servers)
 			lastProv = saved.Provider
 		case "chatgpt":
 			lastProv = credentials.ProviderChatGPT
-			saved, outcome, runErr = w.runOAuthFlow(credentials.ProviderChatGPT)
+			saved, savedBackend, outcome, runErr = w.runOAuthFlow(credentials.ProviderChatGPT)
 			verifiedModel = saved.Model
 			oauthPassed = outcome == outcomeSaved
 		case "openrouter":
 			lastProv = credentials.ProviderOpenRouter
-			saved, outcome, runErr = w.runOAuthFlow(credentials.ProviderOpenRouter)
+			saved, savedBackend, outcome, runErr = w.runOAuthFlow(credentials.ProviderOpenRouter)
 			verifiedModel = saved.Model
 			oauthPassed = outcome == outcomeSaved
 		case "apikey":
-			saved, verifiedModel, outcome, runErr = w.runAPIKeyFlow()
+			saved, verifiedModel, savedBackend, outcome, runErr = w.runAPIKeyFlow()
 			lastProv = saved.Provider
 		}
 
@@ -390,7 +385,7 @@ func (w *initWizard) run() (InitResult, error) {
 			continue
 		}
 
-		w.printPostSaveSummary(saved, oauthPassed, verifiedModel)
+		w.printPostSaveSummary(saved, oauthPassed, verifiedModel, savedBackend)
 		return InitResult{Provider: saved.Provider, Outcome: InitOutcomeConfigured}, nil
 	}
 }
@@ -464,32 +459,32 @@ func formatUsableServersSummary(usable []localprobe.Server) string {
 	return strings.Join(parts, ", ")
 }
 
-func (w *initWizard) runLocalFlow(servers *[]localprobe.Server) (credentials.Record, string, initOutcomeKind, error) {
+func (w *initWizard) runLocalFlow(servers *[]localprobe.Server) (credentials.Record, string, string, initOutcomeKind, error) {
 	for {
 		usable := usableLocalServers(*servers)
 		if len(usable) == 0 {
 			w.printLocalSetupHint(*servers)
 			choice, err := w.promptLine("[r] Re-check  [m] Enter local URL & model manually  [b] Back  [q] Quit: ")
 			if err != nil {
-				return credentials.Record{}, "", outcomeNone, err
+				return credentials.Record{}, "", "", outcomeNone, err
 			}
 			switch strings.ToLower(strings.TrimSpace(choice)) {
 			case "r":
 				*servers = w.probeLocal(w.ctx)
 				if w.ctx.Err() != nil {
-					return credentials.Record{}, "", outcomeQuit, nil
+					return credentials.Record{}, "", "", outcomeQuit, nil
 				}
 				continue
 			case "m":
-				rec, verModel, outcome, mErr := w.runManualLocalFlow()
+				rec, verModel, savedBackend, outcome, mErr := w.runManualLocalFlow()
 				if mErr != nil || outcome == outcomeQuit || outcome == outcomeSaved {
-					return rec, verModel, outcome, mErr
+					return rec, verModel, savedBackend, outcome, mErr
 				}
 				continue
 			case "b":
-				return credentials.Record{}, "", outcomeBack, nil
+				return credentials.Record{}, "", "", outcomeBack, nil
 			case "q":
-				return credentials.Record{}, "", outcomeQuit, nil
+				return credentials.Record{}, "", "", outcomeQuit, nil
 			default:
 				w.printf("Invalid choice %q.\n", formatTerminalSafe(choice))
 				continue
@@ -500,34 +495,34 @@ func (w *initWizard) runLocalFlow(servers *[]localprobe.Server) (credentials.Rec
 		if len(usable) > 1 {
 			picked, outcome, pErr := w.pickLocalServer(usable)
 			if pErr != nil {
-				return credentials.Record{}, "", outcome, pErr
+				return credentials.Record{}, "", "", outcome, pErr
 			}
 			if outcome == outcomeManual {
-				rec, verModel, mOutcome, mErr := w.runManualLocalFlow()
+				rec, verModel, savedBackend, mOutcome, mErr := w.runManualLocalFlow()
 				if mErr != nil || mOutcome == outcomeQuit || mOutcome == outcomeSaved {
-					return rec, verModel, mOutcome, mErr
+					return rec, verModel, savedBackend, mOutcome, mErr
 				}
 				continue
 			}
 			if outcome != outcomeSaved {
-				return credentials.Record{}, "", outcome, nil
+				return credentials.Record{}, "", "", outcome, nil
 			}
 			srv = picked
 		}
 
 		model, outcome, mErr := w.pickLocalModel(srv)
 		if mErr != nil {
-			return credentials.Record{}, "", outcome, mErr
+			return credentials.Record{}, "", "", outcome, mErr
 		}
 		if outcome == outcomeManual {
-			rec, verModel, mOutcome, manErr := w.runManualLocalFlow()
+			rec, verModel, savedBackend, mOutcome, manErr := w.runManualLocalFlow()
 			if manErr != nil || mOutcome == outcomeQuit || mOutcome == outcomeSaved {
-				return rec, verModel, mOutcome, manErr
+				return rec, verModel, savedBackend, mOutcome, manErr
 			}
 			continue
 		}
 		if outcome != outcomeSaved {
-			return credentials.Record{}, "", outcome, nil
+			return credentials.Record{}, "", "", outcome, nil
 		}
 
 		rec := credentials.Record{
@@ -536,12 +531,12 @@ func (w *initWizard) runLocalFlow(servers *[]localprobe.Server) (credentials.Rec
 			BaseURL:  srv.BaseURL,
 			Model:    model,
 		}
-		verModel, outcome, vErr := w.verifyAndSaveRecord(rec)
+		verModel, savedBackend, outcome, vErr := w.verifyAndSaveRecord(rec)
 		if vErr != nil || outcome == outcomeQuit || outcome == outcomeSaved {
-			return rec, verModel, outcome, vErr
+			return rec, verModel, savedBackend, outcome, vErr
 		}
 		if outcome == outcomeBack {
-			return credentials.Record{}, "", outcomeBack, nil
+			return credentials.Record{}, "", "", outcomeBack, nil
 		}
 		// outcomeNone means retry: re-probe so model list stays fresh.
 		*servers = w.probeLocal(w.ctx)
@@ -642,22 +637,22 @@ func (w *initWizard) pickLocalModel(srv localprobe.Server) (string, initOutcomeK
 	}
 }
 
-func (w *initWizard) runManualLocalFlow() (credentials.Record, string, initOutcomeKind, error) {
+func (w *initWizard) runManualLocalFlow() (credentials.Record, string, string, initOutcomeKind, error) {
 	for {
 		var baseURL string
 		var provider string
 		for {
 			rawURL, err := w.promptLine(fmt.Sprintf("Local base URL [%s] ([b] Back, [q] Quit): ", localprobe.DefaultOllamaBaseURL))
 			if err != nil {
-				return credentials.Record{}, "", outcomeNone, err
+				return credentials.Record{}, "", "", outcomeNone, err
 			}
 			trimmed := strings.TrimSpace(rawURL)
 			lower := strings.ToLower(trimmed)
 			if lower == "b" {
-				return credentials.Record{}, "", outcomeBack, nil
+				return credentials.Record{}, "", "", outcomeBack, nil
 			}
 			if lower == "q" {
-				return credentials.Record{}, "", outcomeQuit, nil
+				return credentials.Record{}, "", "", outcomeQuit, nil
 			}
 			if trimmed == "" {
 				trimmed = localprobe.DefaultOllamaBaseURL
@@ -675,15 +670,15 @@ func (w *initWizard) runManualLocalFlow() (credentials.Record, string, initOutco
 		for {
 			model, err := w.promptLine("Model name (e.g. llama3.2) ([b] Back, [q] Quit): ")
 			if err != nil {
-				return credentials.Record{}, "", outcomeNone, err
+				return credentials.Record{}, "", "", outcomeNone, err
 			}
 			trimmed := strings.TrimSpace(model)
 			lower := strings.ToLower(trimmed)
 			if lower == "b" {
-				return credentials.Record{}, "", outcomeBack, nil
+				return credentials.Record{}, "", "", outcomeBack, nil
 			}
 			if lower == "q" {
-				return credentials.Record{}, "", outcomeQuit, nil
+				return credentials.Record{}, "", "", outcomeQuit, nil
 			}
 			if trimmed == "" || hasControlChars(trimmed) {
 				w.printf("Enter a valid non-empty model name.\n")
@@ -695,9 +690,9 @@ func (w *initWizard) runManualLocalFlow() (credentials.Record, string, initOutco
 				BaseURL:  baseURL,
 				Model:    trimmed,
 			}
-			verModel, outcome, vErr := w.verifyAndSaveRecord(rec)
+			verModel, savedBackend, outcome, vErr := w.verifyAndSaveRecord(rec)
 			if vErr != nil || outcome == outcomeQuit || outcome == outcomeSaved || outcome == outcomeBack {
-				return rec, verModel, outcome, vErr
+				return rec, verModel, savedBackend, outcome, vErr
 			}
 			// Retry: break inner model loop so user can adjust URL or model.
 			break
@@ -731,28 +726,33 @@ func validateManualLocalURL(raw string) (normalizedURL string, provider string, 
 	return norm, credentials.ProviderOllama, nil
 }
 
-func (w *initWizard) runOAuthFlow(provider string) (credentials.Record, initOutcomeKind, error) {
+func (w *initWizard) runOAuthFlow(provider string) (credentials.Record, string, initOutcomeKind, error) {
 	for {
 		w.printf("\nStarting %s sign-in...\n", providerDisplayName(provider))
 		rec, err := runOAuthLoginFlow(w.ctx, w.svc, provider, "", w.noBrowser, w.openBrowser, w.out)
 		if err == nil {
-			return rec, outcomeSaved, nil
+			return rec, "", outcomeSaved, nil
+		}
+		var cleanupErr *credentials.FallbackCleanupError
+		if errors.As(err, &cleanupErr) {
+			w.printf("%s %s\n", w.styler.wrap(ansiYellow, "!"), sanitizeHintText(cleanupErr.Error()))
+			return rec, credentials.BackendKeyring, outcomeSaved, nil
 		}
 		if isCancelOrEOF(err) {
-			return credentials.Record{}, outcomeQuit, nil
+			return credentials.Record{}, "", outcomeQuit, nil
 		}
 		w.printf("%s Sign-in failed: %s\n", w.styler.wrap(ansiRed, "✗"), sanitizeHintText(err.Error()))
 		action, pErr := w.promptRetryBackQuit()
 		if pErr != nil {
-			return credentials.Record{}, outcomeNone, pErr
+			return credentials.Record{}, "", outcomeNone, pErr
 		}
 		if action != outcomeNone {
-			return credentials.Record{}, action, nil
+			return credentials.Record{}, "", action, nil
 		}
 	}
 }
 
-func (w *initWizard) runAPIKeyFlow() (credentials.Record, string, initOutcomeKind, error) {
+func (w *initWizard) runAPIKeyFlow() (credentials.Record, string, string, initOutcomeKind, error) {
 	for {
 		w.printf("\nSelect an API key provider:\n")
 		for i, p := range apiKeyProviders {
@@ -761,14 +761,14 @@ func (w *initWizard) runAPIKeyFlow() (credentials.Record, string, initOutcomeKin
 		w.printf("  [b] Back  [q] Quit\n")
 		choice, err := w.promptLine("Select [1-3, b, q]: ")
 		if err != nil {
-			return credentials.Record{}, "", outcomeNone, err
+			return credentials.Record{}, "", "", outcomeNone, err
 		}
 		lower := strings.ToLower(strings.TrimSpace(choice))
 		if lower == "b" {
-			return credentials.Record{}, "", outcomeBack, nil
+			return credentials.Record{}, "", "", outcomeBack, nil
 		}
 		if lower == "q" {
-			return credentials.Record{}, "", outcomeQuit, nil
+			return credentials.Record{}, "", "", outcomeQuit, nil
 		}
 		idx, convErr := strconv.Atoi(lower)
 		if convErr != nil || idx < 1 || idx > len(apiKeyProviders) {
@@ -784,7 +784,7 @@ func (w *initWizard) runAPIKeyFlow() (credentials.Record, string, initOutcomeKin
 		if !w.noBrowser && w.openBrowser != nil {
 			ans, bErr := w.promptLine("Open in browser? [y/N]: ")
 			if bErr != nil {
-				return credentials.Record{Provider: spec.provider}, "", outcomeNone, bErr
+				return credentials.Record{Provider: spec.provider}, "", "", outcomeNone, bErr
 			}
 			if strings.EqualFold(strings.TrimSpace(ans), "y") || strings.EqualFold(strings.TrimSpace(ans), "yes") {
 				if openErr := w.openBrowser(w.ctx, spec.keysURL); openErr != nil {
@@ -797,22 +797,22 @@ func (w *initWizard) runAPIKeyFlow() (credentials.Record, string, initOutcomeKin
 			rawKey, sErr := w.readSecret(spec.prompt)
 			if sErr != nil {
 				if isCancelOrEOF(sErr) {
-					return credentials.Record{}, "", outcomeQuit, nil
+					return credentials.Record{}, "", "", outcomeQuit, nil
 				}
-				return credentials.Record{Provider: spec.provider}, "", outcomeNone, sErr
+				return credentials.Record{Provider: spec.provider}, "", "", outcomeNone, sErr
 			}
 			key := strings.TrimSpace(rawKey)
 			if key == "" || hasControlChars(key) {
 				w.printf("API key cannot be empty or contain control characters.\n")
 				action, pErr := w.promptRetryBackQuit()
 				if pErr != nil {
-					return credentials.Record{Provider: spec.provider}, "", outcomeNone, pErr
+					return credentials.Record{Provider: spec.provider}, "", "", outcomeNone, pErr
 				}
 				if action == outcomeBack {
 					break
 				}
 				if action == outcomeQuit {
-					return credentials.Record{}, "", outcomeQuit, nil
+					return credentials.Record{}, "", "", outcomeQuit, nil
 				}
 				continue
 			}
@@ -822,9 +822,9 @@ func (w *initWizard) runAPIKeyFlow() (credentials.Record, string, initOutcomeKin
 				Kind:     credentials.KindAPIKey,
 				APIKey:   key,
 			}
-			verModel, outcome, vErr := w.verifyAndSaveRecord(rec)
+			verModel, savedBackend, outcome, vErr := w.verifyAndSaveRecord(rec)
 			if vErr != nil || outcome == outcomeQuit || outcome == outcomeSaved {
-				return rec, verModel, outcome, vErr
+				return rec, verModel, savedBackend, outcome, vErr
 			}
 			if outcome == outcomeBack {
 				break
@@ -833,36 +833,38 @@ func (w *initWizard) runAPIKeyFlow() (credentials.Record, string, initOutcomeKin
 	}
 }
 
-func (w *initWizard) verifyAndSaveRecord(rec credentials.Record) (string, initOutcomeKind, error) {
+func (w *initWizard) verifyAndSaveRecord(rec credentials.Record) (string, string, initOutcomeKind, error) {
 	w.printf("Verifying %s...\n", rec.Provider)
 	status, checkErr := w.checkRecord(w.ctx, rec)
 	if checkErr != nil {
 		if isCancelOrEOF(checkErr) {
-			return "", outcomeQuit, nil
+			return "", "", outcomeQuit, nil
 		}
 		w.printf("%s Verification failed: %s\n", w.styler.wrap(ansiRed, "✗"), sanitizeHintText(checkErr.Error()))
 		if strings.TrimSpace(status.FixHint) != "" {
 			w.printf("  Hint: %s\n", sanitizeHintText(status.FixHint))
 		}
 		action, pErr := w.promptRetryBackQuit()
-		return "", action, pErr
+		return "", "", action, pErr
 	}
 
+	savedBackend := ""
 	if err := w.svc.SaveActiveRecord(w.ctx, rec); err != nil {
 		if isCancelOrEOF(err) {
-			return "", outcomeQuit, nil
+			return "", "", outcomeQuit, nil
 		}
 		var cleanupErr *credentials.FallbackCleanupError
 		if errors.As(err, &cleanupErr) {
+			savedBackend = credentials.BackendKeyring
 			w.printf("%s %s\n", w.styler.wrap(ansiYellow, "!"), sanitizeHintText(cleanupErr.Error()))
 		} else {
-			return "", outcomeNone, err
+			return "", "", outcomeNone, err
 		}
 	}
 	for _, warn := range status.Warnings {
 		w.printf("%s %s\n", w.styler.wrap(ansiYellow, "!"), sanitizeHintText(warn))
 	}
-	return status.Model, outcomeSaved, nil
+	return status.Model, savedBackend, outcomeSaved, nil
 }
 
 func (w *initWizard) promptRetryBackQuit() (initOutcomeKind, error) {
@@ -884,16 +886,22 @@ func (w *initWizard) promptRetryBackQuit() (initOutcomeKind, error) {
 	}
 }
 
-func (w *initWizard) printPostSaveSummary(saved credentials.Record, oauthValidated bool, verifiedModel string) {
-	storeInfo := w.store.Info(w.ctx)
+func (w *initWizard) printPostSaveSummary(saved credentials.Record, oauthValidated bool, verifiedModel, savedBackend string) {
+	storeBackend := savedBackend
+	storePath := ""
+	if storeBackend == "" {
+		storeInfo := w.store.Info(w.ctx)
+		storeBackend = storeInfo.Backend
+		storePath = storeInfo.Path
+	}
 	modelPart := ""
 	if strings.TrimSpace(saved.Model) != "" {
 		modelPart = fmt.Sprintf(" (%s)", formatTerminalSafe(saved.Model))
 	}
-	if storeInfo.Backend == credentials.BackendFile && storeInfo.Path != "" {
-		w.printf("%s Saved %s%s in %s (%s)\n", w.styler.wrap(ansiGreen, "✓"), saved.Provider, modelPart, storeInfo.Backend, storeInfo.Path)
+	if storeBackend == credentials.BackendFile && storePath != "" {
+		w.printf("%s Saved %s%s in %s (%s)\n", w.styler.wrap(ansiGreen, "✓"), saved.Provider, modelPart, storeBackend, storePath)
 	} else {
-		w.printf("%s Saved %s%s in %s\n", w.styler.wrap(ansiGreen, "✓"), saved.Provider, modelPart, storeInfo.Backend)
+		w.printf("%s Saved %s%s in %s\n", w.styler.wrap(ansiGreen, "✓"), saved.Provider, modelPart, storeBackend)
 	}
 	if oauthValidated && saved.Provider == credentials.ProviderOpenRouter {
 		orModel := strings.TrimSpace(saved.Model)
@@ -907,237 +915,39 @@ func (w *initWizard) printPostSaveSummary(saved credentials.Record, oauthValidat
 	w.printNextStep()
 }
 
-func endpointsMatch(a, b string) bool {
-	return strings.EqualFold(httpsec.FormatEndpoint(a), httpsec.FormatEndpoint(b))
-}
-
 func (w *initWizard) printShadowWarning(saved credentials.Record, verifiedModel string) {
 	expectedModel := strings.TrimSpace(saved.Model)
 	if expectedModel == "" {
 		expectedModel = strings.TrimSpace(verifiedModel)
 	}
-	isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
-
-	res, rErr := clients.ResolveBackendWithStore(w.cfg, w.store, nil)
-	endpointShadowed := false
-	if rErr == nil && res.Backend != nil && isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" {
-		endpointShadowed = !endpointsMatch(saved.BaseURL, res.Backend.Endpoint())
-	}
-	shadowed := rErr != nil ||
-		res.Backend == nil ||
-		res.Source != clients.CredentialSourceAuthStore ||
-		res.Backend.Info().Provider != saved.Provider ||
-		(expectedModel != "" && strings.TrimSpace(res.Backend.Info().Model) != expectedModel) ||
-		endpointShadowed
-	if !shadowed {
+	shadow := clients.InspectRecordShadow(w.cfg, w.store, saved, expectedModel, w.lookupEnv)
+	if !shadow.Shadowed {
 		return
 	}
 
-	envVars, yamlKeys := detectShadowOverrides(w.cfg, saved, expectedModel, w.lookupEnv)
-	if rErr != nil {
+	if shadow.ResolveErr != nil {
 		w.printf("%s Active configuration overrides saved %s (%s)\n",
-			w.styler.wrap(ansiYellow, "!"), saved.Provider, sanitizeHintText(rErr.Error()))
-	} else if res.Backend != nil {
-		info := res.Backend.Info()
-		if endpointShadowed {
+			w.styler.wrap(ansiYellow, "!"), saved.Provider, sanitizeHintText(shadow.ResolveErr.Error()))
+	} else if shadow.EffectiveProvider != "" {
+		isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
+		if isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" && shadow.EffectiveProvider == saved.Provider &&
+			shadow.EffectiveModel == expectedModel {
 			w.printf("%s Saved %s endpoint (%s) is shadowed by %s [source: %s]\n",
-				w.styler.wrap(ansiYellow, "!"), saved.Provider, httpsec.FormatEndpoint(saved.BaseURL), httpsec.FormatEndpoint(res.Backend.Endpoint()), res.Source)
-		} else if info.Model != "" {
+				w.styler.wrap(ansiYellow, "!"), saved.Provider, httpsec.FormatEndpoint(saved.BaseURL), shadow.EffectiveEndpoint, shadow.EffectiveSource)
+		} else if shadow.EffectiveModel != "" {
 			w.printf("%s Saved %s is currently shadowed by %s (%s) [source: %s]\n",
-				w.styler.wrap(ansiYellow, "!"), saved.Provider, info.Provider, formatTerminalSafe(info.Model), res.Source)
+				w.styler.wrap(ansiYellow, "!"), saved.Provider, shadow.EffectiveProvider, formatTerminalSafe(shadow.EffectiveModel), shadow.EffectiveSource)
 		} else {
 			w.printf("%s Saved %s is currently shadowed by %s [source: %s]\n",
-				w.styler.wrap(ansiYellow, "!"), saved.Provider, info.Provider, res.Source)
+				w.styler.wrap(ansiYellow, "!"), saved.Provider, shadow.EffectiveProvider, shadow.EffectiveSource)
 		}
 	}
-	if len(envVars) > 0 {
-		w.printf("  Run: unset %s\n", strings.Join(envVars, " "))
+	if len(shadow.EnvVars) > 0 {
+		w.printf("  Run: unset %s\n", strings.Join(shadow.EnvVars, " "))
 	}
-	if len(yamlKeys) > 0 {
-		w.printf("  Update or remove in config.yaml: %s\n", strings.Join(yamlKeys, ", "))
+	if len(shadow.YAMLKeys) > 0 {
+		w.printf("  Update or remove in config.yaml: %s\n", strings.Join(shadow.YAMLKeys, ", "))
 	}
-}
-
-func detectShadowOverrides(cfg *config.Config, saved credentials.Record, expectedModel string, lookupEnv func(string) (string, bool)) (envVars []string, yamlKeys []string) {
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
-	}
-	envVal := func(name string) (string, bool) {
-		v, ok := lookupEnv(name)
-		if !ok {
-			return "", false
-		}
-		trimmed := strings.TrimSpace(v)
-		return trimmed, trimmed != ""
-	}
-	envSet := func(names ...string) bool {
-		for _, n := range names {
-			if _, ok := envVal(n); ok {
-				return true
-			}
-		}
-		return false
-	}
-
-	addEnv := func(name string) {
-		if !slices.Contains(envVars, name) {
-			envVars = append(envVars, name)
-		}
-	}
-	addYAML := func(key string) {
-		if !slices.Contains(yamlKeys, key) {
-			yamlKeys = append(yamlKeys, key)
-		}
-	}
-
-	isLocalSaved := saved.Provider == credentials.ProviderOllama || saved.Provider == credentials.ProviderLMStudio
-	targetModel := strings.TrimSpace(expectedModel)
-	if targetModel == "" {
-		targetModel = strings.TrimSpace(saved.Model)
-	}
-
-	explicitProvider := ""
-	if v, ok := envVal("CATEGORIZER_PROVIDER"); ok {
-		explicitProvider = v
-		if !strings.EqualFold(v, saved.Provider) {
-			addEnv("CATEGORIZER_PROVIDER")
-		}
-	} else if cfg != nil && cfg.FromConfigFile && strings.TrimSpace(cfg.Categorizer.Provider) != "" {
-		explicitProvider = strings.TrimSpace(cfg.Categorizer.Provider)
-	}
-	// When CATEGORIZER_PROVIDER (or config.yaml categorizer.provider) explicitly
-	// selects saved.Provider, competing keys for other providers cannot shadow it.
-	explicitMatchesSaved := strings.EqualFold(explicitProvider, saved.Provider)
-
-	if !explicitMatchesSaved {
-		for _, k := range []string{"OPENAI_API_KEY", "OPENAI_APIKEY", "ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "OPENROUTER_API_KEY", "GEMINI_API_KEY"} {
-			if envSet(k) {
-				addEnv(k)
-			}
-		}
-		if v, ok := envVal("OPENAI_BASE_URL"); ok {
-			if isLocalSaved || clients.ValidateOpenAIBaseURL(v) != nil || clients.IsCustomOpenAIBaseURL(v) {
-				addEnv("OPENAI_BASE_URL")
-			}
-		}
-	} else {
-		switch saved.Provider {
-		case credentials.ProviderOpenAI:
-			for _, k := range []string{"OPENAI_API_KEY", "OPENAI_APIKEY"} {
-				if envSet(k) {
-					addEnv(k)
-				}
-			}
-			if v, ok := envVal("OPENAI_BASE_URL"); ok && (clients.ValidateOpenAIBaseURL(v) != nil || clients.IsCustomOpenAIBaseURL(v)) {
-				addEnv("OPENAI_BASE_URL")
-			}
-		case credentials.ProviderOllama, credentials.ProviderLMStudio:
-			if envSet("OPENAI_BASE_URL") {
-				addEnv("OPENAI_BASE_URL")
-			}
-		case credentials.ProviderAnthropic:
-			for _, k := range []string{"ANTHROPIC_API_KEY", "CLAUDE_API_KEY"} {
-				if envSet(k) {
-					addEnv(k)
-				}
-			}
-		case credentials.ProviderOpenRouter:
-			if envSet("OPENROUTER_API_KEY") {
-				addEnv("OPENROUTER_API_KEY")
-			}
-		case credentials.ProviderGemini:
-			if envSet("GEMINI_API_KEY") {
-				addEnv("GEMINI_API_KEY")
-			}
-		}
-	}
-
-	switch saved.Provider {
-	case credentials.ProviderOpenAI, credentials.ProviderOllama, credentials.ProviderLMStudio:
-		if v, ok := envVal("OPENAI_MODEL"); ok && targetModel != "" && v != targetModel {
-			addEnv("OPENAI_MODEL")
-		}
-	case credentials.ProviderAnthropic:
-		if v, ok := envVal("ANTHROPIC_MODEL"); ok && targetModel != "" && v != targetModel {
-			addEnv("ANTHROPIC_MODEL")
-		}
-	case credentials.ProviderGemini:
-		if v, ok := envVal("GEMINI_MODEL"); ok && targetModel != "" && v != targetModel {
-			addEnv("GEMINI_MODEL")
-		}
-	case credentials.ProviderOpenRouter:
-		if v, ok := envVal("OPENROUTER_MODEL"); ok && targetModel != "" && v != targetModel {
-			addEnv("OPENROUTER_MODEL")
-		}
-	case credentials.ProviderChatGPT:
-		if v, ok := envVal("CHATGPT_MODEL"); ok && targetModel != "" && v != targetModel {
-			addEnv("CHATGPT_MODEL")
-		}
-	}
-
-	// LoadOrEnv copies env overrides directly onto cfg fields, so raw YAML presence
-	// cannot be distinguished while the corresponding env var is set.
-	if cfg != nil && cfg.FromConfigFile {
-		if p := strings.TrimSpace(cfg.Categorizer.Provider); p != "" && !strings.EqualFold(p, saved.Provider) && !envSet("CATEGORIZER_PROVIDER") {
-			addYAML("categorizer.provider")
-		}
-		if (!explicitMatchesSaved || saved.Provider == credentials.ProviderOpenAI) &&
-			strings.TrimSpace(cfg.OpenAI.APIKey) != "" && !envSet("OPENAI_API_KEY", "OPENAI_APIKEY") {
-			addYAML("openai.api_key")
-		}
-		if (!explicitMatchesSaved || saved.Provider == credentials.ProviderOpenAI || isLocalSaved) &&
-			strings.TrimSpace(cfg.OpenAI.BaseURL) != "" && !envSet("OPENAI_BASE_URL") {
-			bu := strings.TrimSpace(cfg.OpenAI.BaseURL)
-			if isLocalSaved {
-				if !endpointsMatch(saved.BaseURL, bu) {
-					addYAML("openai.base_url")
-				}
-			} else if clients.ValidateOpenAIBaseURL(bu) != nil || clients.IsCustomOpenAIBaseURL(bu) {
-				addYAML("openai.base_url")
-			}
-		}
-		if (!explicitMatchesSaved || saved.Provider == credentials.ProviderAnthropic) &&
-			strings.TrimSpace(cfg.Anthropic.APIKey) != "" && !envSet("ANTHROPIC_API_KEY", "CLAUDE_API_KEY") {
-			addYAML("anthropic.api_key")
-		}
-		if (!explicitMatchesSaved || saved.Provider == credentials.ProviderOpenRouter) &&
-			strings.TrimSpace(cfg.OpenRouter.APIKey) != "" && !envSet("OPENROUTER_API_KEY") {
-			addYAML("openrouter.api_key")
-		}
-		if (!explicitMatchesSaved || saved.Provider == credentials.ProviderGemini) &&
-			strings.TrimSpace(cfg.Gemini.APIKey) != "" && !envSet("GEMINI_API_KEY") {
-			addYAML("gemini.api_key")
-		}
-
-		switch saved.Provider {
-		case credentials.ProviderOpenAI:
-			if m := strings.TrimSpace(cfg.OpenAI.Model); m != "" && targetModel != "" && m != targetModel && !envSet("OPENAI_MODEL") {
-				addYAML("openai.model")
-			}
-		case credentials.ProviderOllama, credentials.ProviderLMStudio:
-			if m := strings.TrimSpace(cfg.OpenAI.Model); m != "" && m != categorizer.DefaultModel && targetModel != "" && m != targetModel && !envSet("OPENAI_MODEL") {
-				addYAML("openai.model")
-			}
-		case credentials.ProviderAnthropic:
-			if m := strings.TrimSpace(cfg.Anthropic.Model); m != "" && targetModel != "" && m != targetModel && !envSet("ANTHROPIC_MODEL") {
-				addYAML("anthropic.model")
-			}
-		case credentials.ProviderGemini:
-			if m := strings.TrimSpace(cfg.Gemini.Model); m != "" && targetModel != "" && m != targetModel && !envSet("GEMINI_MODEL") {
-				addYAML("gemini.model")
-			}
-		case credentials.ProviderOpenRouter:
-			if m := strings.TrimSpace(cfg.OpenRouter.Model); m != "" && targetModel != "" && m != targetModel && !envSet("OPENROUTER_MODEL") {
-				addYAML("openrouter.model")
-			}
-		case credentials.ProviderChatGPT:
-			if m := strings.TrimSpace(cfg.ChatGPT.Model); m != "" && targetModel != "" && m != targetModel && !envSet("CHATGPT_MODEL") {
-				addYAML("chatgpt.model")
-			}
-		}
-	}
-
-	return envVars, yamlKeys
 }
 
 func (w *initWizard) printNextStep() {
@@ -1240,10 +1050,6 @@ func readLineWithContext(ctx context.Context, r *bufio.Reader) (string, error) {
 		}
 		return strings.TrimSpace(res.line), nil
 	}
-}
-
-func readSecretFromTerminal(ctx context.Context, in io.Reader, out io.Writer, prompt string) (string, error) {
-	return readSecretWithReader(ctx, in, nil, out, prompt)
 }
 
 func readSecretWithReader(ctx context.Context, in io.Reader, fallbackReader *bufio.Reader, out io.Writer, prompt string) (string, error) {

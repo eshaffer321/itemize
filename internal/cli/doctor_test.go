@@ -1136,5 +1136,67 @@ func TestCheckLLMRecord(t *testing.T) {
 		}, nil, localprobe.Options{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no models pulled")
+
+		// Rejects known non-completion model in strict mode even when listed by Ollama.
+		modelsJSON.Store(`{"models":[{"name":"nomic-embed-text:latest","capabilities":["embedding"]},{"name":"llama3.2:latest","capabilities":["completion"]}]}`)
+		status, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  srv.URL + "/v1",
+			Model:    "nomic-embed-text",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not support chat completion")
+		assert.Contains(t, status.FixHint, "llama3.2:latest")
+	})
+
+	t.Run("strict checkLLMRecord falls back to /v1/models when /api/tags is unavailable and rejects unconfirmable servers", func(t *testing.T) {
+		clearCLIAuthLLMEnv(t)
+		var v1ModelsBody atomic.Value
+		v1ModelsBody.Store(`{"object":"list","data":[{"id":"qwen2.5:latest"}]}`)
+
+		compatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				_, _ = io.WriteString(w, v1ModelsBody.Load().(string))
+			case "/api/tags":
+				http.NotFound(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer compatSrv.Close()
+
+		// OpenAI-compatible loopback server lacking /api/tags confirms model via /v1/models.
+		status, err := checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "qwen2.5",
+		}, nil, localprobe.Options{})
+		require.NoError(t, err)
+		assert.Equal(t, "qwen2.5", status.Model)
+
+		// Rejects missing model via /v1/models fallback.
+		status, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "nonexistent",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
+
+		// Rejects when /v1/models lacks a parseable model list (unconfirmable model).
+		v1ModelsBody.Store(`{"status":"ok"}`)
+		status, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "qwen2.5",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "could not verify model")
+		assert.Contains(t, status.FixHint, "exposes a model list")
 	})
 }
