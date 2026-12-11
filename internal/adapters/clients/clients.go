@@ -12,6 +12,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -23,10 +24,12 @@ const (
 	providerAnthropic             = "anthropic"
 	providerGemini                = "gemini"
 	providerClaudeCLI             = "claude-cli"
+	providerAgyCLI                = credentials.ProviderAgyCLI
 	providerOllama                = "ollama"
 	providerLMStudio              = "lmstudio"
 	defaultAnthropicModel         = "claude-haiku-4-5"
 	defaultClaudeCLIModel         = defaultAnthropicModel
+	defaultAgyCLIModel            = "default"
 	defaultGeminiModel            = "gemini-3.5-flash-lite"
 	defaultGeminiBaseURL          = "https://generativelanguage.googleapis.com/v1beta/openai"
 	geminiChatTimeout             = 120 * time.Second

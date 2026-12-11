@@ -10,7 +10,7 @@
 
 `itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`), enforcing strict **`env > config.yaml > auth store`** precedence for AI credentials:
 
-1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `MONARCH_COOKIE`, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `COSTCO_EMAIL`, `COSTCO_WAREHOUSE`, `AMAZON_ACCOUNT_NAME`, `AMAZON_COOKIE_FILE`, `TARGET_ACCOUNT_NAME`, and `HOMEDEPOT_COOKIE_FILE`) are read via `${VAR}` placeholders in `config.yaml` or fallback lookups.
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `MONARCH_COOKIE`, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `AGY_CLI_BINARY`, `AGY_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `COSTCO_EMAIL`, `COSTCO_WAREHOUSE`, `AMAZON_ACCOUNT_NAME`, `AMAZON_COOKIE_FILE`, `TARGET_ACCOUNT_NAME`, and `HOMEDEPOT_COOKIE_FILE`) are read via `${VAR}` placeholders in `config.yaml` or fallback lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
 3. **Local AI credential store fallback:** When neither environment variables nor `config.yaml` configures an LLM backend, `itemize` checks credentials saved in the local AI credential store (`itemize auth status`).
 4. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
@@ -100,8 +100,12 @@ claude_cli:
   binary: "${CLAUDE_CLI_BINARY}"        # optional path to `claude` binary (default: "claude")
   model: "${CLAUDE_CLI_MODEL}"          # optional model override (default: "claude-haiku-4-5")
 
+agy_cli:
+  binary: "${AGY_CLI_BINARY}"           # optional path to `agy` binary (default: "agy")
+  model: "${AGY_CLI_MODEL}"             # optional model override (default: "default", omitting --model)
+
 categorizer:
-  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "openai-decisions" | "chatgpt" | "openrouter" | "anthropic" | "gemini" | "claude-cli" | "ollama" | "lmstudio" | "" (auto-detect)
+  provider: "${CATEGORIZER_PROVIDER}"   # "openai" | "openai-decisions" | "chatgpt" | "openrouter" | "anthropic" | "gemini" | "claude-cli" | "agy-cli" | "ollama" | "lmstudio" | "" (auto-detect)
   review_threshold: 0.75                # optional override in (0, 1]; defaults: 0.46 (openai-decisions w/ explicit review), 0.70 (without), 0.75 (chat)
   explicit_review: true                 # optional override allowing backend explicit abstain/needs-review choices
   cache_enabled: true                   # persist item -> category mappings in SQLite
@@ -157,7 +161,8 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
   - **Google AI Pro / Ultra subscribers:** Eligible subscribers receive monthly Google Cloud / AI developer credits that can offset paid-tier Gemini API usage if you opt out of the free tier.
 - `CATEGORIZER_PROVIDER=openai-decisions` (or `categorizer.provider: "openai-decisions"`) -> uses OpenAI's Decisions API (`POST /v1/decisions`, default model `gpt-6-luna`, overridable via `OPENAI_DECISIONS_MODEL` / `openai.decisions_model`) with per-item choice probabilities and explicit review support. Review threshold defaults to `0.46` when explicit review is enabled (`0.70` when `categorizer.explicit_review: false`, vs `0.75` on chat backends); override with `categorizer.review_threshold` or `CATEGORIZER_REVIEW_THRESHOLD`.
 - `CATEGORIZER_PROVIDER=claude-cli` (or `categorizer.provider: "claude-cli"`) -> invokes your locally installed `claude` CLI (`claude -p --output-format json`) with zero API keys required (uses your local Claude Code sign-in; override model with `CLAUDE_CLI_MODEL` or binary with `CLAUDE_CLI_BINARY`).
-- Override models per run with `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, or `CLAUDE_CLI_MODEL`.
+- `CATEGORIZER_PROVIDER=agy-cli` (or `categorizer.provider: "agy-cli"`, or an active `KindCLI` record in the credential store) -> invokes your locally installed Google Antigravity CLI (`agy --output-format json ...`) with zero developer API keys required (uses your local `agy login` session; never reads `~/.gemini/`). Prompts are piped over `stdin` (without `-p`), `agy login --status` runs as a fast fail-closed auth preflight, and every call applies CWE-1427 prompt-injection hardening (session-only `--settings` lockbox with `"toolPermission": "strict"` and wildcard `permissions.deny` rules, `--disable-slash-commands`, `--sandbox`, isolated empty temp working directory, and stripped LLM API key env vars). Model precedence: `AGY_CLI_MODEL` > `agy_cli.model` > stored `Record.Model` > `"default"` (omitting `--model`); override binary with `AGY_CLI_BINARY` / `agy_cli.binary`.
+- Override models per run with `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_MODEL`, or `AGY_CLI_MODEL`.
 
 > [!NOTE]
 > `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing. For consumer ChatGPT subscriptions (Go, Plus, Pro, Business), run `itemize auth login chatgpt` for 1-click Sign in with ChatGPT auth; for local Claude Code CLI, use `CATEGORIZER_PROVIDER=claude-cli`; or set `OPENAI_BASE_URL` to a local OpenAI-compatible server. Because `itemize` evaluates rules and `monarch_sync.db` cache hits before calling the LLM and defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), typical household syncing on developer APIs costs only a few cents per month.
@@ -265,11 +270,13 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `ANTHROPIC_MODEL` | Anthropic model override (default `claude-haiku-4-5`; overrides `config.yaml`) |
 | `GEMINI_API_KEY` | Google AI Studio (Gemini) API key; overrides `config.yaml` and saved auth-store credentials |
 | `GEMINI_MODEL` | Gemini model override (default `gemini-3.5-flash-lite`; overrides `config.yaml` and stored model) |
-| `CATEGORIZER_PROVIDER` | Force `openai`, `openai-decisions`, `chatgpt`, `openrouter`, `anthropic`, `gemini`, `claude-cli`, `ollama`, or `lmstudio` (overrides `config.yaml`) |
+| `CATEGORIZER_PROVIDER` | Force `openai`, `openai-decisions`, `chatgpt`, `openrouter`, `anthropic`, `gemini`, `claude-cli`, `agy-cli`, `ollama`, or `lmstudio` (overrides `config.yaml`) |
 | `CATEGORIZER_REVIEW_THRESHOLD` | Override low-confidence review threshold in `(0, 1]` (defaults: `0.46` / `0.70` for `openai-decisions`, `0.75` for chat; overrides `config.yaml`) |
 | `CATEGORIZER_EXPLICIT_REVIEW` | `true`/`false` to enable or disable explicit backend abstain/review choices (overrides `config.yaml`) |
 | `CLAUDE_CLI_MODEL` | Model override for `claude-cli` backend (default `claude-haiku-4-5`, or `default` to omit `--model`; overrides `config.yaml`) |
 | `CLAUDE_CLI_BINARY` | Custom path or executable name for `claude-cli` backend (default `claude`; overrides `config.yaml`) |
+| `AGY_CLI_MODEL` | Model override for `agy-cli` backend (default `default`, omitting `--model`; overrides `config.yaml` and stored model) |
+| `AGY_CLI_BINARY` | Custom path or executable name for `agy-cli` backend (default `agy`; overrides `config.yaml`) |
 | `MONARCH_DB_PATH` | SQLite database path when `config.yaml` is not used (default `monarch_sync.db`) |
 | `MONARCH_SYNC_TAG` | Optional Monarch tag applied to synced transactions (overrides `config.yaml`) |
 | `MONARCH_SYNC_TAG_COLOR` | Hex color when creating `MONARCH_SYNC_TAG` (default `#4A90D9`; overrides `config.yaml`) |
@@ -339,7 +346,7 @@ Local `dev` builds disable telemetry by default (set `ITEMIZE_TELEMETRY_DEV=1` t
 **Sent to PostHog (usage):**
 - Random anonymous install ID (`~/.itemize/telemetry_id`, never derived from user/machine/account info), release version, build environment, OS, architecture, and coarse GeoIP country (raw IPs discarded in PostHog project settings)
 - Commands run (`sync`, single-provider sync, `serve`, first `/api/*` route group per server process, online `doctor` with `-json` and `ok`/`warn`/`failed`/`skipped` counts, and `learn` with `-dry-run`/`-yes`/`-include-multi-item` and allowlisted provider filter)
-- Provider (`walmart`, `costco`, `amazon`, `target`, `homedepot`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `openai-decisions` / `chatgpt` / `openrouter` / `anthropic` / `gemini` / `claude-cli` / `ollama` / `lmstudio`)
+- Provider (`walmart`, `costco`, `amazon`, `target`, `homedepot`), invocation mode (`sync` vs `single`), and LLM backend (`openai` / `openai-decisions` / `chatgpt` / `openrouter` / `anthropic` / `gemini` / `claude-cli` / `agy-cli` / `ollama` / `lmstudio`)
 - Sync feature/config flags: `dry_run`, `force`, `interactive`, `review_low`, `quit`, `cache_enabled`, `has_rules`, `has_sync_tag`, `has_owner`, and numeric `lookback_days` / `max_orders`
 - Outcome and categorization-source counts: `processed`, `pending`, `skipped`, `refunds_processed`, `refunds_skipped`, `errors`, `source_llm`, `source_cache`, `source_rules`, `source_user`, `source_low_confidence`
 - Low-cardinality `command_error` counts (`provider`, `stage`, `error_kind` only — never error message text)

@@ -1539,12 +1539,19 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 
 		cliMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
 		}, "single", "walmart", "", SyncFlags{})
 		assert.Equal(t, "claude-cli", cliMeta.LLMProvider)
+
+		agyMeta := buildSyncTelemetryMeta(&config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+		}, "single", "walmart", "", SyncFlags{})
+		assert.Equal(t, "agy-cli", agyMeta.LLMProvider)
 
 		unknownMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "bogus"},

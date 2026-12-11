@@ -708,6 +708,8 @@ func TestClassifyErrorKind(t *testing.T) {
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New("monarch preflight failed: 0 eligible expense categories found")))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`unknown Monarch owner "Jane"`)))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`ambiguous Monarch owner "Alex"`)))
+	assert.Equal(t, "config", ClassifyErrorKind(errors.New("agy CLI is not signed in — run 'agy login'")))
+	assert.Equal(t, "config", ClassifyErrorKind(errors.New("claude CLI is not signed in — run 'claude auth login'")))
 }
 
 func TestReleaseAndEnvironmentName(t *testing.T) {

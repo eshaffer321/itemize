@@ -79,6 +79,7 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 	t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 	t.Setenv("COSTCO_EMAIL", "")
+	clearCLIAuthLLMEnv(t)
 
 	// Save an EXPIRED Target access token and verify doctor reports WARN without rotating or sleeping!
 	exp := time.Now().Add(-2 * time.Hour)
@@ -162,6 +163,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -256,6 +259,78 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		assert.Equal(t, "claude-cli (haiku)", onlineReport.Checks[0].Detail)
 	})
 
+	t.Run("agy-cli missing binary fails offline and online", func(t *testing.T) {
+		clearCLIAuthLLMEnv(t)
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+			AgyCLI:      config.AgyCLIConfig{Binary: filepath.Join(t.TempDir(), "does-not-exist-agy")},
+		}
+
+		var out bytes.Buffer
+		report, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, report.HasFailures())
+		require.Len(t, report.Checks, 1)
+		assert.Contains(t, report.Checks[0].Detail, "not found in PATH")
+		assert.Contains(t, report.Checks[0].Fix, "agy login")
+	})
+
+	t.Run("agy-cli fake signed-in and signed-out binary checks offline and online without leaking email", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script test skipped on windows")
+		}
+		clearCLIAuthLLMEnv(t)
+
+		fakeSignedIn := filepath.Join(t.TempDir(), "fake-agy-in")
+		require.NoError(t, os.WriteFile(fakeSignedIn, []byte("#!/bin/sh\nprintf 'Signed in as doctor.secret@example.com\\n'\nexit 0\n"), 0o700))
+
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+			AgyCLI:      config.AgyCLIConfig{Binary: fakeSignedIn},
+		}
+
+		var out bytes.Buffer
+		offlineReport, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, offlineReport.HasFailures())
+		assert.Equal(t, "agy-cli (default) · CLI found (offline)", offlineReport.Checks[0].Detail)
+
+		out.Reset()
+		onlineReport, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, onlineReport.HasFailures())
+		assert.Equal(t, "agy-cli (default)", onlineReport.Checks[0].Detail)
+		assert.NotContains(t, out.String(), "doctor.secret@example.com")
+
+		fakeSignedOut := filepath.Join(t.TempDir(), "fake-agy-out")
+		require.NoError(t, os.WriteFile(fakeSignedOut, []byte("#!/bin/sh\nprintf 'Signed in as doctor.secret@example.com\\n'\necho \"Error: not signed in; run 'agy login' to sign in\" >&2\nexit 1\n"), 0o700))
+		cfgOut := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+			AgyCLI:      config.AgyCLIConfig{Binary: fakeSignedOut},
+		}
+		out.Reset()
+		signedOutReport, err := RunDoctorCommand(context.Background(), cfgOut, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, signedOutReport.HasFailures())
+		assert.Contains(t, signedOutReport.Checks[0].Detail, "not signed in")
+		assert.Contains(t, signedOutReport.Checks[0].Fix, "agy login")
+		assert.NotContains(t, out.String(), "doctor.secret@example.com")
+	})
+
 	t.Run("invalid OPENAI_BASE_URL and unknown provider surface FixHint through doctor", func(t *testing.T) {
 		t.Setenv("OPENAI_API_KEY", "")
 		t.Setenv("OPENAI_APIKEY", "")
@@ -264,6 +339,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
@@ -306,6 +383,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
@@ -345,6 +424,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
 			"GEMINI_API_KEY", "GEMINI_MODEL",
 			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
+			"AGY_CLI_BINARY", "AGY_CLI_MODEL",
 		} {
 			t.Setenv(k, "")
 		}
@@ -430,6 +510,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
 			"GEMINI_API_KEY", "GEMINI_MODEL",
 			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
+			"AGY_CLI_BINARY", "AGY_CLI_MODEL",
 		} {
 			t.Setenv(k, "")
 		}
@@ -525,6 +606,8 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
