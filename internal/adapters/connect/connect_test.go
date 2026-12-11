@@ -1,0 +1,723 @@
+package connect
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	amazon "github.com/eshaffer321/amazon-go"
+	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type fakeBrowserSession struct {
+	mu          sync.Mutex
+	steps       []fakePollStep
+	stepIdx     int
+	lastStepIdx int
+	version     browserauth.BrowserVersion
+	done        chan struct{}
+	closed      atomic.Bool
+	closeErr    error
+}
+
+type fakePollStep struct {
+	targets    []browserauth.TargetInfo
+	cookies    []browserauth.Cookie
+	targetsErr error
+	cookiesErr error
+	closeNow   bool
+}
+
+func newFakeBrowserSession(ver browserauth.BrowserVersion, steps ...fakePollStep) *fakeBrowserSession {
+	return &fakeBrowserSession{
+		steps:   steps,
+		version: ver,
+		done:    make(chan struct{}),
+	}
+}
+
+func (f *fakeBrowserSession) currentStep(advance bool) fakePollStep {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.steps) == 0 {
+		return fakePollStep{}
+	}
+	idx := f.stepIdx
+	if idx >= len(f.steps) {
+		idx = len(f.steps) - 1
+	}
+	step := f.steps[idx]
+	f.lastStepIdx = idx
+	if advance && f.stepIdx < len(f.steps)-1 {
+		f.stepIdx++
+	}
+	return step
+}
+
+func (f *fakeBrowserSession) GetTargets(_ context.Context) ([]browserauth.TargetInfo, error) {
+	step := f.currentStep(true)
+	if step.closeNow {
+		_ = f.Close()
+		return nil, browserauth.ErrBrowserClosed
+	}
+	return step.targets, step.targetsErr
+}
+
+func (f *fakeBrowserSession) GetCookies(_ context.Context) ([]browserauth.Cookie, error) {
+	f.mu.Lock()
+	idx := f.lastStepIdx
+	step := f.steps[idx]
+	f.mu.Unlock()
+	return step.cookies, step.cookiesErr
+}
+
+func (f *fakeBrowserSession) Version() browserauth.BrowserVersion { return f.version }
+func (f *fakeBrowserSession) Done() <-chan struct{}               { return f.done }
+
+func (f *fakeBrowserSession) Close() error {
+	if f.closed.CompareAndSwap(false, true) {
+		close(f.done)
+	}
+	return f.closeErr
+}
+
+func newTestCredStore(t *testing.T) credentials.Store {
+	t.Helper()
+	return credentials.NewStore(credentials.StoreOptions{
+		Keyring:    credentials.NewMemoryKeyring(),
+		FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+		GOOS:       "darwin",
+		WarnWriter: io.Discard,
+	})
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+func TestMonarchConnector_CookieFilteringHostCheckRetryShadowAndPaste(t *testing.T) {
+	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+
+	t.Run("RFC 6265 specificity dedup drops app.monarch.com and expired cookies", func(t *testing.T) {
+		cookies := []browserauth.Cookie{
+			{Name: "session_id", Value: "from-root", Domain: ".monarch.com", Path: "/", Expires: float64(now.Add(24 * time.Hour).Unix())},
+			{Name: "session_id", Value: "from-dot-api", Domain: ".api.monarch.com", Path: "/", Expires: float64(now.Add(48 * time.Hour).Unix())},
+			{Name: "csrftoken", Value: "csrf-1", Domain: ".monarch.com", Path: "/", Expires: float64(now.Add(24 * time.Hour).Unix())},
+			{Name: "cf_clearance", Value: "cf-ok", Domain: ".monarch.com", Path: "/"},
+			{Name: "expired_cookie", Value: "old", Domain: ".monarch.com", Path: "/", Expires: float64(now.Add(-time.Hour).Unix())},
+			{Name: "__stripe_mid", Value: "stripe-junk", Domain: "app.monarch.com", Path: "/"},
+			{Name: "_dd_s", Value: "datadog-junk", Domain: ".app.monarch.com", Path: "/"},
+			{Name: "bad_crlf", Value: "x\r\nInjected: 1", Domain: ".monarch.com", Path: "/"},
+		}
+
+		header, exp, count, ok := buildMonarchCookieHeader(cookies, now)
+		require.True(t, ok)
+		assert.Equal(t, 3, count)
+		assert.Equal(t, "cf_clearance=cf-ok; csrftoken=csrf-1; session_id=from-dot-api", header)
+		assert.True(t, exp.Equal(now.Add(48*time.Hour)))
+		assert.NotContains(t, header, "stripe-junk")
+		assert.NotContains(t, header, "datadog-junk")
+		assert.NotContains(t, header, "expired_cookie")
+		assert.NotContains(t, header, "bad_crlf")
+	})
+
+	t.Run("browser flow ignores accounts.google.com, retries transient validation failure, saves to keyring, and warns on env vs config shadow", func(t *testing.T) {
+		t.Setenv("MONARCH_COOKIE", "")
+		store := newTestCredStore(t)
+		cfg := &config.Config{}
+
+		sess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			// Poll 1: on third-party OAuth host -> MUST be ignored even if cookies exist.
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{Type: "page", URL: "https://accounts.google.com/o/oauth2/auth"}},
+				cookies: []browserauth.Cookie{{Name: "session_id", Value: "wrong", Domain: ".api.monarch.com"}},
+			},
+			// Poll 2: on app.monarch.com/login -> MUST be ignored.
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{Type: "page", URL: "https://app.monarch.com/login"}},
+			},
+			// Poll 3: authenticated dashboard; first validation attempt returns transient error -> retried!
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{Type: "page", URL: "https://app.monarch.com/dashboard"}},
+				cookies: []browserauth.Cookie{
+					{Name: "session_id", Value: "real-sid", Domain: ".api.monarch.com", Expires: float64(now.Add(72 * time.Hour).Unix())},
+					{Name: "csrftoken", Value: "real-csrf", Domain: ".monarch.com"},
+				},
+			},
+			// Poll 4: validation succeeds.
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{Type: "page", URL: "https://app.monarch.com/dashboard"}},
+				cookies: []browserauth.Cookie{
+					{Name: "session_id", Value: "real-sid", Domain: ".api.monarch.com", Expires: float64(now.Add(72 * time.Hour).Unix())},
+					{Name: "csrftoken", Value: "real-csrf", Domain: ".monarch.com"},
+				},
+			},
+		)
+
+		var valCalls atomic.Int32
+		conn := NewMonarchConnector(cfg, store, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return now }
+		conn.launchBrowser = func(_ context.Context, opts browserauth.LaunchOptions) (browserSession, error) {
+			assert.True(t, opts.Ephemeral)
+			assert.Equal(t, monarchAppURL, opts.StartURL)
+			return sess, nil
+		}
+		conn.validateCookie = func(_ context.Context, cookie string) (int, error) {
+			assert.Contains(t, cookie, "session_id=real-sid")
+			if valCalls.Add(1) == 1 {
+				return 0, errors.New("temporary 503 during settle")
+			}
+			return 46, nil
+		}
+
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+
+		snap, err := svc.Start(t.Context(), appconnect.Request{Target: TargetMonarch})
+		require.NoError(t, err)
+		sum, err := svc.Wait(t.Context(), snap.ID)
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), valCalls.Load())
+		assert.Equal(t, credentials.BackendKeyring, sum.StorageBackend)
+		assert.Equal(t, 46, sum.Details["categories"])
+		assert.Empty(t, sum.ShadowWarning)
+		assert.True(t, sess.closed.Load())
+
+		// Verify saved in store and Status reports connected.
+		rec, err := store.Get(t.Context(), credentials.ProviderMonarch)
+		require.NoError(t, err)
+		assert.Equal(t, "csrftoken=real-csrf; session_id=real-sid", rec.SessionCookie)
+
+		st, err := conn.Status(t.Context())
+		require.NoError(t, err)
+		assert.True(t, st.Connected)
+		assert.Equal(t, clients.CredentialSourceAuthStore, st.Source)
+
+		// Disconnect removes Monarch; second Disconnect returns ErrNotConnected.
+		require.NoError(t, svc.Disconnect(t.Context(), TargetMonarch, ""))
+		assert.ErrorIs(t, svc.Disconnect(t.Context(), TargetMonarch, ""), appconnect.ErrNotConnected)
+	})
+
+	t.Run("failed validation leaves prior stored Monarch cookie untouched", func(t *testing.T) {
+		t.Setenv("MONARCH_COOKIE", "")
+		store := newTestCredStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:      credentials.ProviderMonarch,
+			Kind:          credentials.KindSessionCookie,
+			SessionCookie: "session_id=keep-existing; csrftoken=keep",
+		}))
+
+		conn := NewMonarchConnector(&config.Config{}, store, discardLogger())
+		conn.validateCookie = func(_ context.Context, _ string) (int, error) {
+			return 0, errors.New("401 unauthorized")
+		}
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+
+		snap, err := svc.Start(t.Context(), appconnect.Request{
+			Target:     TargetMonarch,
+			PasteInput: "session_id=bad-new; csrftoken=bad",
+		})
+		require.NoError(t, err)
+		_, waitErr := svc.Wait(t.Context(), snap.ID)
+		require.Error(t, waitErr)
+		assert.Contains(t, waitErr.Error(), "401 unauthorized")
+
+		rec, err := store.Get(t.Context(), credentials.ProviderMonarch)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=keep-existing; csrftoken=keep", rec.SessionCookie)
+	})
+
+	t.Run("paste mode parses raw Cookie, DevTools cURL with $'...' ANSI-C escapes, rejects CRLF, and surfaces distinct env vs config shadow warnings", func(t *testing.T) {
+		curlWithANSIC := `curl 'https://api.monarch.com/graphql' \
+  -H 'accept: */*' \
+  -H $'cookie: session_id=abc123; g_state={"i_l":0}; csrftoken=tok\'val'`
+		got, err := ParseMonarchPasteInput(curlWithANSIC)
+		require.NoError(t, err)
+		assert.Equal(t, `session_id=abc123; g_state={"i_l":0}; csrftoken=tok'val`, got)
+
+		gotRaw, err := ParseMonarchPasteInput("Cookie: session_id=raw1; csrftoken=raw2\n")
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=raw1; csrftoken=raw2", gotRaw)
+
+		_, err = ParseMonarchPasteInput("session_id=good\r\nX-Evil: header")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "CR/LF")
+
+		_, err = ParseMonarchPasteInput("curl 'https://api.monarch.com/graphql' -b $'session_id=bad\\ninjected'")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "CR/LF")
+
+		// Distinct env vs config ShadowWarning.
+		store := newTestCredStore(t)
+		cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "session_id=cfg; csrftoken=c"}}
+		conn := NewMonarchConnector(cfg, store, discardLogger())
+		conn.validateCookie = func(_ context.Context, _ string) (int, error) { return 42, nil }
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+
+		t.Setenv("MONARCH_COOKIE", "")
+		snapCfg, err := svc.Start(t.Context(), appconnect.Request{Target: TargetMonarch, PasteInput: "session_id=new1; csrftoken=c1"})
+		require.NoError(t, err)
+		sumCfg, err := svc.Wait(t.Context(), snapCfg.ID)
+		require.NoError(t, err)
+		assert.Contains(t, sumCfg.ShadowWarning, "monarch.cookie in config.yaml")
+
+		t.Setenv("MONARCH_COOKIE", "session_id=env-shadow; csrftoken=e")
+		snapEnv, err := svc.Start(t.Context(), appconnect.Request{Target: TargetMonarch, PasteInput: "session_id=new2; csrftoken=c2"})
+		require.NoError(t, err)
+		sumEnv, err := svc.Wait(t.Context(), snapEnv.ID)
+		require.NoError(t, err)
+		assert.Contains(t, sumEnv.ShadowWarning, "unset MONARCH_COOKIE")
+	})
+
+	t.Run("closing browser mid-login cancels flow cleanly and rejects -account", func(t *testing.T) {
+		store := newTestCredStore(t)
+		conn := NewMonarchConnector(&config.Config{}, store, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(browserauth.BrowserVersion{}, fakePollStep{closeNow: true}), nil
+		}
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+
+		_, err := svc.Start(t.Context(), RequestWithAccount(TargetMonarch, "wife"))
+		assert.ErrorIs(t, err, appconnect.ErrAccountUnsupported)
+
+		snap, err := svc.Start(t.Context(), appconnect.Request{Target: TargetMonarch})
+		require.NoError(t, err)
+		_, waitErr := svc.Wait(t.Context(), snap.ID)
+		require.ErrorIs(t, waitErr, context.Canceled)
+		require.ErrorIs(t, waitErr, browserauth.ErrBrowserClosed)
+		st, err := svc.FlowStatus(snap.ID)
+		require.NoError(t, err)
+		assert.Equal(t, appconnect.StateCanceled, st.State)
+	})
+}
+
+func RequestWithAccount(target, account string) appconnect.Request {
+	return appconnect.Request{Target: target, Account: account}
+}
+
+func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t *testing.T) {
+	t.Run("DeriveAmazonFingerprint normalizes HeadlessChrome/ to Chrome/ and sets OS platform", func(t *testing.T) {
+		fpMac := DeriveAmazonFingerprint(browserauth.BrowserVersion{
+			Product:   "HeadlessChrome/152.0.6778.0",
+			UserAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 HeadlessChrome/152.0.6778.0 Safari/537.36",
+		}, "darwin")
+		assert.NotContains(t, fpMac.UserAgent, "HeadlessChrome/")
+		assert.Contains(t, fpMac.UserAgent, "Chrome/152.0.6778.0")
+		assert.Equal(t, `"Chromium";v="152", "Not A(Brand";v="24"`, fpMac.SecCHUA)
+		assert.Equal(t, "?0", fpMac.SecCHUAMobile)
+		assert.Equal(t, `"macOS"`, fpMac.SecCHUAPlatform)
+
+		fpLinux := DeriveAmazonFingerprint(browserauth.BrowserVersion{
+			Product:   "Chrome/145.0.0.0",
+			UserAgent: "Mozilla/5.0 Chrome/145.0.0.0",
+		}, "linux")
+		assert.Equal(t, `"Linux"`, fpLinux.SecCHUAPlatform)
+	})
+
+	t.Run("headless mode fails fast on /ap/signin without waiting for timeout", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		profileDir := filepath.Join(home, "existing-profile")
+		require.NoError(t, os.MkdirAll(profileDir, 0o700))
+
+		conn := NewAmazonConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.launchBrowser = func(_ context.Context, opts browserauth.LaunchOptions) (browserSession, error) {
+			assert.True(t, opts.Headless)
+			assert.False(t, opts.Ephemeral)
+			return newFakeBrowserSession(
+				browserauth.BrowserVersion{Product: "HeadlessChrome/152.0.0.0"},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/ap/signin?openid=1", Title: "Amazon Sign-In"}},
+				},
+			), nil
+		}
+
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+
+		started := time.Now()
+		snap, err := svc.Start(t.Context(), appconnect.Request{
+			Target:     TargetAmazon,
+			ProfileDir: profileDir,
+			Headless:   true,
+			Timeout:    30 * time.Second,
+		})
+		require.NoError(t, err)
+		_, waitErr := svc.Wait(t.Context(), snap.ID)
+		require.Error(t, waitErr)
+		assert.Contains(t, waitErr.Error(), "Rerun without -headless")
+		assert.Less(t, time.Since(started), 2*time.Second)
+	})
+
+	t.Run("end-to-end Amazon connect filters cookies, validates, saves 0600 snapshot, and Disconnect preserves Chrome profile", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		sess := newFakeBrowserSession(
+			browserauth.BrowserVersion{
+				Product:   "Chrome/152.0.0.0",
+				UserAgent: "Mozilla/5.0 Chrome/152.0.0.0 Safari/537.36",
+			},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/your-orders/orders", Title: "Your Orders"}},
+				cookies: []browserauth.Cookie{
+					{Name: "session-id", Value: "sid-1", Domain: ".amazon.com", Path: "/", HTTPOnly: true, Secure: true},
+					{Name: "at-main", Value: "at-1", Domain: ".amazon.com", Path: "/", HTTPOnly: true, Secure: true},
+					{Name: "ubid-main", Value: "ubid-1", Domain: ".amazon.com", Path: "/"},
+					{Name: "session-token", Value: "tok-1", Domain: "www.amazon.com", Path: "/"},
+					{Name: "unrelated", Value: "drop-me", Domain: ".google.com", Path: "/"},
+				},
+			},
+		)
+
+		conn := NewAmazonConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.launchBrowser = func(_ context.Context, opts browserauth.LaunchOptions) (browserSession, error) {
+			assert.False(t, opts.Ephemeral)
+			assert.Equal(t, filepath.Join(home, ".itemize", "amazon", "default"), opts.ProfileDir)
+			return sess, nil
+		}
+		conn.validateCookies = func(cookies []*amazon.Cookie, fp amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
+			assert.Len(t, cookies, 4, "must drop non-amazon.com cookies")
+			assert.Equal(t, `"Chromium";v="152", "Not A(Brand";v="24"`, fp.SecCHUA)
+			return cookies, nil
+		}
+
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+
+		snap, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon})
+		require.NoError(t, err)
+		sum, err := svc.Wait(t.Context(), snap.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "default", sum.Account)
+		assert.Equal(t, filepath.Join(home, ".amazon-go", "cookies-default.json"), sum.StorageLocation)
+
+		info, err := os.Stat(sum.StorageLocation)
+		require.NoError(t, err)
+		if runtime.GOOS != "windows" {
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+		}
+		profileDir := filepath.Join(home, ".itemize", "amazon", "default")
+		assert.DirExists(t, profileDir)
+
+		st, err := conn.Status(t.Context())
+		require.NoError(t, err)
+		assert.True(t, st.Connected)
+		assert.Equal(t, []string{"default"}, st.Accounts)
+
+		// Disconnect removes cookie file ONLY and preserves persistent Chrome profile.
+		require.NoError(t, svc.Disconnect(t.Context(), TargetAmazon, "default"))
+		assert.NoFileExists(t, sum.StorageLocation)
+		assert.DirExists(t, profileDir)
+		assert.ErrorIs(t, svc.Disconnect(t.Context(), TargetAmazon, "default"), appconnect.ErrNotConnected)
+	})
+
+	t.Run("ReplaceAmazonCookieSnapshot refuses symlink destination and secures directory to 0700", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink/POSIX permissions test skipped on windows")
+		}
+		dir := t.TempDir()
+		realTarget := filepath.Join(dir, "victim.json")
+		require.NoError(t, os.WriteFile(realTarget, []byte("untouched"), 0o600))
+		symDest := filepath.Join(dir, "cookies-default.json")
+		require.NoError(t, os.Symlink(realTarget, symDest))
+
+		err := ReplaceAmazonCookieSnapshot(symDest, []*amazon.Cookie{
+			{Name: "session-id", Value: "x", Domain: ".amazon.com", Path: "/"},
+		}, amazon.BrowserFingerprint{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
+		got, _ := os.ReadFile(realTarget)
+		assert.Equal(t, "untouched", string(got))
+	})
+
+	t.Run("ValidateAndRefreshAmazonCookies uses private 0700 temp dir and refreshes cookies", func(t *testing.T) {
+		fp := amazon.BrowserFingerprint{
+			UserAgent:       "Mozilla/5.0 Chrome/152.0.0.0 Safari/537.36",
+			SecCHUA:         `"Chromium";v="152", "Not A(Brand";v="24"`,
+			SecCHUAMobile:   "?0",
+			SecCHUAPlatform: `"macOS"`,
+		}
+		origTransport := http.DefaultTransport
+		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header: http.Header{
+					"Set-Cookie": []string{"session-token=refreshed-tok; Path=/; Domain=.amazon.com"},
+				},
+				Body:    io.NopCloser(strings.NewReader(`<html><title>Your Orders</title></html>`)),
+				Request: req,
+			}, nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+		refreshed, err := ValidateAndRefreshAmazonCookies([]*amazon.Cookie{
+			{Name: "session-id", Value: "sid", Domain: ".amazon.com", Path: "/"},
+			{Name: "session-token", Value: "old-tok", Domain: ".amazon.com", Path: "/"},
+			{Name: "ubid-main", Value: "ubid", Domain: ".amazon.com", Path: "/"},
+			{Name: "at-main", Value: "at", Domain: ".amazon.com", Path: "/"},
+		}, fp)
+		require.NoError(t, err)
+		found := false
+		for _, c := range refreshed {
+			if c.Name == "session-token" && c.Value == "refreshed-tok" {
+				found = true
+			}
+		}
+		assert.True(t, found)
+
+		// Also verify ReplaceAmazonCookieSnapshot writes readable JSON with BrowserFingerprint.
+		dest := filepath.Join(t.TempDir(), "sub", "cookies-wife.json")
+		require.NoError(t, ReplaceAmazonCookieSnapshot(dest, refreshed, fp))
+		raw, err := os.ReadFile(dest)
+		require.NoError(t, err)
+		var cf amazon.CookieFile
+		require.NoError(t, json.Unmarshal(raw, &cf))
+		require.NotNil(t, cf.BrowserFingerprint)
+		assert.Equal(t, fp, *cf.BrowserFingerprint)
+	})
+
+	t.Run("Monarch paste edge cases, double-quoted cURL, ANSI-C escapes, and browser persistent validation failure", func(t *testing.T) {
+		gotDouble, err := ParseMonarchPasteInput(`curl "https://api.monarch.com/graphql" -H "Cookie: session_id=dbl; csrftoken=tok\"1"`)
+		require.NoError(t, err)
+		assert.Equal(t, `session_id=dbl; csrftoken=tok"1`, gotDouble)
+
+		gotBFlag, err := ParseMonarchPasteInput(`curl https://api.monarch.com/graphql --cookie='session_id=bflag; csrftoken=c'`)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=bflag; csrftoken=c", gotBFlag)
+
+		gotEscapes, err := ParseMonarchPasteInput(`curl https://api.monarch.com/graphql \
+  --header="Cookie: session_id=eqhdr; csrftoken=c"`)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=eqhdr; csrftoken=c", gotEscapes)
+
+		gotANSI, err := ParseMonarchPasteInput(`curl https://api.monarch.com/graphql -b $'session_id=\x61\u0062\t\\; csrftoken=ok'`)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=ab\t\\; csrftoken=ok", gotANSI)
+
+		for _, bad := range []string{
+			"",
+			"   ",
+			"not-a-cookie",
+			strings.Repeat("a", maxMonarchCookieBytes+1),
+			`curl 'https://api.monarch.com/graphql' -H 'accept: */*'`,
+			`curl 'unterminated`,
+			`curl "unterminated`,
+			`curl $'unterminated`,
+		} {
+			_, pErr := ParseMonarchPasteInput(bad)
+			assert.Error(t, pErr, "expected error for %q", bad[:min(len(bad), 32)])
+		}
+
+		// Persistent browser validation failure exhausts retries and leaves prior cookie intact.
+		t.Setenv("MONARCH_COOKIE", "")
+		store := newTestCredStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:      credentials.ProviderMonarch,
+			Kind:          credentials.KindSessionCookie,
+			SessionCookie: "session_id=prior; csrftoken=p",
+		}))
+		conn := NewMonarchConnector(&config.Config{}, store, discardLogger())
+		conn.pollInterval = 2 * time.Millisecond
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(
+				browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://app.monarch.com/dashboard"}},
+					cookies: []browserauth.Cookie{{Name: "session_id", Value: "bad", Domain: "api.monarch.com"}},
+				},
+			), nil
+		}
+		conn.validateCookie = func(_ context.Context, _ string) (int, error) {
+			return 0, errors.New("403 forbidden")
+		}
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+		snap, err := svc.Start(t.Context(), appconnect.Request{Target: TargetMonarch})
+		require.NoError(t, err)
+		_, waitErr := svc.Wait(t.Context(), snap.ID)
+		require.Error(t, waitErr)
+		assert.Contains(t, waitErr.Error(), "403 forbidden")
+		rec, err := store.Get(t.Context(), credentials.ProviderMonarch)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=prior; csrftoken=p", rec.SessionCookie)
+
+		assert.ErrorIs(t, conn.Disconnect(t.Context(), "extra"), appconnect.ErrAccountUnsupported)
+	})
+
+	t.Run("Amazon auth check error, skip validation, legacy cookies.json warning, path expansion, and browser close", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+
+		// Create legacy ~/.amazon-go/cookies.json to verify shadow warning and Status discovery.
+		legacyDir := filepath.Join(home, ".amazon-go")
+		require.NoError(t, os.MkdirAll(legacyDir, 0o700))
+		legacyPath := filepath.Join(legacyDir, "cookies.json")
+		require.NoError(t, os.WriteFile(legacyPath, []byte(`{"cookies":[{"name":"session-id","value":"legacy"}]}`), 0o600))
+
+		expanded, err := ExpandUserPath("~/sub/dir")
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(home, "sub", "dir"), expanded)
+
+		_, err = PrepareAmazonProfile("")
+		require.Error(t, err)
+		_, err = PrepareAmazonProfile("../evil")
+		require.Error(t, err)
+
+		conn := NewAmazonConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 2 * time.Millisecond
+
+		st, err := conn.Status(t.Context())
+		require.NoError(t, err)
+		assert.True(t, st.Connected)
+		assert.Equal(t, []string{"default"}, st.Accounts)
+
+		// Validation error wraps *AmazonAuthCheckError and does not write cookies-default.json.
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(
+				browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/gp/css/order-history", Title: "Your Orders"}},
+					cookies: []browserauth.Cookie{
+						{Name: "session-id", Value: "s", Domain: ".amazon.com"},
+						{Name: "x-main", Value: "x", Domain: ".amazon.com"},
+					},
+				},
+			), nil
+		}
+		conn.validateCookies = func(_ []*amazon.Cookie, _ amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
+			return nil, errors.New("sign-in page returned")
+		}
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+
+		snapFail, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon})
+		require.NoError(t, err)
+		_, waitErr := svc.Wait(t.Context(), snapFail.ID)
+		var authCheckErr *AmazonAuthCheckError
+		require.ErrorAs(t, waitErr, &authCheckErr)
+		assert.Contains(t, authCheckErr.Error(), "sign-in page returned")
+		assert.NoFileExists(t, filepath.Join(legacyDir, "cookies-default.json"))
+
+		// SkipValidation saves cookies-default.json and emits legacy shadow warning.
+		snapSkip, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, SkipValidation: true})
+		require.NoError(t, err)
+		sumSkip, err := svc.Wait(t.Context(), snapSkip.ID)
+		require.NoError(t, err)
+		assert.Contains(t, sumSkip.ShadowWarning, "cookies.json")
+		assert.FileExists(t, filepath.Join(legacyDir, "cookies-default.json"))
+
+		// Browser closed mid-login cancels cleanly.
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(browserauth.BrowserVersion{}, fakePollStep{closeNow: true}), nil
+		}
+		snapClose, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "wife"})
+		require.NoError(t, err)
+		_, closeErr := svc.Wait(t.Context(), snapClose.ID)
+		require.ErrorIs(t, closeErr, context.Canceled)
+		require.ErrorIs(t, closeErr, browserauth.ErrBrowserClosed)
+
+		// Invalid account name rejected by NormalizeAccount and Disconnect.
+		_, err = svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "../bad"})
+		require.Error(t, err)
+		assert.Error(t, conn.Disconnect(t.Context(), "../bad"))
+
+		// Explicit -cookie-file normalizes to file: key distinct from "default", and Windows fingerprint platform works.
+		explicitFile := filepath.Join(t.TempDir(), "custom-amz.json")
+		normKey, err := conn.NormalizeAccount(appconnect.Request{Target: TargetAmazon, CookieFile: explicitFile})
+		require.NoError(t, err)
+		assert.Equal(t, "file:"+filepath.Clean(explicitFile), normKey)
+		fpWin := DeriveAmazonFingerprint(browserauth.BrowserVersion{
+			UserAgent: "Mozilla/5.0 Chromium/150.0.0.0",
+		}, "windows")
+		assert.Equal(t, `"Windows"`, fpWin.SecCHUAPlatform)
+		assert.Contains(t, fpWin.SecCHUA, `"150"`)
+
+		// Missing profile dir fails cleanly in Connect.
+		snapBadDir, err := svc.Start(t.Context(), appconnect.Request{
+			Target:     TargetAmazon,
+			ProfileDir: filepath.Join(t.TempDir(), "does-not-exist"),
+		})
+		require.NoError(t, err)
+		_, badDirErr := svc.Wait(t.Context(), snapBadDir.ID)
+		require.Error(t, badDirErr)
+		assert.Contains(t, badDirErr.Error(), "invalid profile dir")
+
+		// Poll loop tolerates transient sign-in page and missing cookies before orders appear.
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(
+				browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+				fakePollStep{targetsErr: errors.New("transient cdp blip")},
+				fakePollStep{targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/ap/signin"}}},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/gp/css/order-history", Title: "Your Orders"}},
+					cookies: []browserauth.Cookie{{Name: "session-id", Value: "only-sid", Domain: ".amazon.com"}},
+				},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/gp/css/order-history", Title: "Your Orders"}},
+					cookies: []browserauth.Cookie{
+						{Name: "session-id", Value: "full-sid", Domain: ".amazon.com"},
+						{Name: "at-main", Value: "full-at", Domain: ".amazon.com"},
+					},
+				},
+			), nil
+		}
+		snapPoll, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "polltest", SkipValidation: true})
+		require.NoError(t, err)
+		sumPoll, err := svc.Wait(t.Context(), snapPoll.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "polltest", sumPoll.Account)
+		assert.Equal(t, 2, sumPoll.Details["cookies"])
+
+		// Launch error propagates cleanly.
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return nil, browserauth.ErrBrowserNotFound
+		}
+		snapNoBrowser, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "nobrowser"})
+		require.NoError(t, err)
+		_, noBrowserErr := svc.Wait(t.Context(), snapNoBrowser.ID)
+		require.ErrorIs(t, noBrowserErr, browserauth.ErrBrowserNotFound)
+
+		// Disconnect refuses symlink target.
+		if runtime.GOOS != "windows" {
+			symTarget := filepath.Join(t.TempDir(), "real.json")
+			require.NoError(t, os.WriteFile(symTarget, []byte("{}"), 0o600))
+			symCookie := filepath.Join(legacyDir, "cookies-symacct.json")
+			require.NoError(t, os.Symlink(symTarget, symCookie))
+			err = conn.Disconnect(t.Context(), "symacct")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "symlink")
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}

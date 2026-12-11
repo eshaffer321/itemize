@@ -1,0 +1,621 @@
+package connect
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	amazon "github.com/eshaffer321/amazon-go"
+	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+)
+
+const (
+	TargetAmazon         = "amazon"
+	defaultAmazonAccount = "default"
+	amazonOrdersURL      = "https://www.amazon.com/gp/css/order-history?disableCsd=no-js"
+)
+
+// AmazonAuthCheckError wraps a validation failure returned by Amazon's live
+// HealthCheck after cookies were harvested from the browser.
+type AmazonAuthCheckError struct {
+	Err error
+}
+
+func (e *AmazonAuthCheckError) Error() string { return e.Err.Error() }
+func (e *AmazonAuthCheckError) Unwrap() error { return e.Err }
+
+// AmazonConnector guides Amazon sign-in in a persistent isolated Chromium
+// profile (~/.itemize/amazon/<account>), derives BrowserFingerprint from CDP
+// Browser.getVersion (no Runtime.enable), validates via amazon-go HealthCheck,
+// and atomically saves cookies to ~/.amazon-go/cookies-<account>.json.
+type AmazonConnector struct {
+	cfg             *config.Config
+	logger          *slog.Logger
+	launchBrowser   func(ctx context.Context, opts browserauth.LaunchOptions) (browserSession, error)
+	validateCookies func(cookies []*amazon.Cookie, fp amazon.BrowserFingerprint) ([]*amazon.Cookie, error)
+	pollInterval    time.Duration
+	goos            string
+}
+
+// NewAmazonConnector constructs an AmazonConnector.
+func NewAmazonConnector(cfg *config.Config, logger *slog.Logger) *AmazonConnector {
+	return &AmazonConnector{
+		cfg:             cfg,
+		logger:          logger,
+		launchBrowser:   defaultLaunchBrowser,
+		validateCookies: ValidateAndRefreshAmazonCookies,
+		pollInterval:    defaultPollInterval,
+		goos:            runtime.GOOS,
+	}
+}
+
+func (c *AmazonConnector) Descriptor() appconnect.TargetDescriptor {
+	return appconnect.TargetDescriptor{
+		Name:             TargetAmazon,
+		DisplayName:      "Amazon",
+		SupportsAccounts: true,
+		SupportsPaste:    false,
+	}
+}
+
+func (c *AmazonConnector) NormalizeAccount(req appconnect.Request) (string, error) {
+	account := strings.TrimSpace(req.Account)
+	if account != "" {
+		if !targets.IsValidAccountName(account) {
+			return "", fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
+		}
+		return account, nil
+	}
+	cookieFile := strings.TrimSpace(req.CookieFile)
+	if cookieFile == "" && c.cfg != nil && strings.TrimSpace(req.ProfileDir) != "" {
+		cookieFile = strings.TrimSpace(c.cfg.Providers.Amazon.CookieFile)
+	}
+	if cookieFile != "" || strings.TrimSpace(req.ProfileDir) != "" {
+		dest, err := AmazonCookieDestination(cookieFile, "")
+		if err != nil {
+			return "", err
+		}
+		return "file:" + filepath.Clean(dest), nil
+	}
+	return defaultAmazonAccount, nil
+}
+
+func (c *AmazonConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
+	accounts, err := discoverAmazonAccounts(c.cfg)
+	if err != nil {
+		return appconnect.TargetStatus{}, err
+	}
+	return appconnect.TargetStatus{
+		Connected: len(accounts) > 0,
+		Accounts:  accounts,
+		Source:    "file",
+	}, nil
+}
+
+func (c *AmazonConnector) Connect(
+	ctx context.Context,
+	req appconnect.Request,
+	emit func(state, msg string),
+	commit appconnect.CommitFunc,
+) (*appconnect.ConnectionSummary, error) {
+	account := strings.TrimSpace(req.Account)
+	cookieFile := strings.TrimSpace(req.CookieFile)
+	if cookieFile == "" && c.cfg != nil {
+		cookieFile = strings.TrimSpace(c.cfg.Providers.Amazon.CookieFile)
+	}
+
+	var (
+		profileDir string
+		err        error
+	)
+	if strings.TrimSpace(req.ProfileDir) != "" {
+		profileDir, err = ExpandUserPath(req.ProfileDir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve Amazon profile dir: %w", err)
+		}
+		if info, statErr := os.Stat(profileDir); statErr != nil || !info.IsDir() {
+			if statErr == nil {
+				statErr = errors.New("not a directory")
+			}
+			return nil, fmt.Errorf("invalid profile dir %q: %w", profileDir, statErr)
+		}
+	} else {
+		if account == "" {
+			account = defaultAmazonAccount
+		}
+		profileDir, err = PrepareAmazonProfile(account)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	destination, err := AmazonCookieDestination(cookieFile, account)
+	if err != nil {
+		return nil, err
+	}
+
+	shadowWarning := ""
+	if account == defaultAmazonAccount && cookieFile == "" {
+		shadowWarning = amazonLegacyDefaultWarning(destination)
+	}
+
+	emit(appconnect.StateStarting, "Launching browser for Amazon sign-in...")
+	sess, err := c.launchBrowser(ctx, browserauth.LaunchOptions{
+		BinaryPath: req.BrowserPath,
+		StartURL:   amazonOrdersURL,
+		ProfileDir: profileDir,
+		Ephemeral:  false,
+		Headless:   req.Headless,
+		Logger:     c.logger,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = sess.Close() }()
+
+	emit(appconnect.StateWaitingForLogin, "Sign in to Amazon in the browser window. Itemize will continue automatically once Your Orders loads...")
+
+	interval := c.pollInterval
+	if interval <= 0 {
+		interval = defaultPollInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	var (
+		harvested []*amazon.Cookie
+		pageTitle string
+	)
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-sess.Done():
+			return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+		case <-ticker.C:
+		}
+
+		pageTargets, tErr := sess.GetTargets(ctx)
+		if tErr != nil {
+			if isSessionClosed(sess, tErr) {
+				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+			}
+			continue
+		}
+
+		if req.Headless && hasAmazonSignInPage(pageTargets) {
+			return nil, errors.New("browser profile is not logged into Amazon (redirected to sign-in). Rerun without -headless to sign in interactively")
+		}
+		title, onOrders := findAmazonOrdersPage(pageTargets)
+		if !onOrders {
+			continue
+		}
+
+		rawCookies, cErr := sess.GetCookies(ctx)
+		if cErr != nil {
+			if isSessionClosed(sess, cErr) {
+				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+			}
+			continue
+		}
+		filtered := filterAmazonCookies(rawCookies)
+		if !hasEssentialAmazonCookies(filtered) {
+			continue
+		}
+
+		harvested = filtered
+		pageTitle = title
+		break
+	}
+
+	fp := DeriveAmazonFingerprint(sess.Version(), c.goos)
+	cookiesToSave := harvested
+	if !req.SkipValidation {
+		emit(appconnect.StateValidating, "Validating Amazon session...")
+		refreshed, valErr := c.validateCookies(harvested, fp)
+		if valErr != nil {
+			return nil, &AmazonAuthCheckError{Err: valErr}
+		}
+		cookiesToSave = refreshed
+	}
+
+	if err := commit(func(_ context.Context) error {
+		return ReplaceAmazonCookieSnapshot(destination, cookiesToSave, fp)
+	}); err != nil {
+		return nil, fmt.Errorf("failed to save Amazon cookies: %w", err)
+	}
+
+	_ = sess.Close()
+	return &appconnect.ConnectionSummary{
+		Target:          TargetAmazon,
+		Account:         account,
+		StorageBackend:  "file",
+		StorageLocation: destination,
+		ShadowWarning:   shadowWarning,
+		Details: map[string]any{
+			"cookies":     len(cookiesToSave),
+			"title":       pageTitle,
+			"profile_dir": profileDir,
+		},
+	}, nil
+}
+
+func (c *AmazonConnector) Disconnect(_ context.Context, account string) error {
+	account = strings.TrimSpace(account)
+	if account == "" {
+		account = defaultAmazonAccount
+	}
+	if !targets.IsValidAccountName(account) {
+		return fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
+	}
+	path, err := AmazonCookieDestination("", account)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return appconnect.ErrNotConnected
+		}
+		return fmt.Errorf("inspect Amazon cookie file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink Amazon cookie file %q", path)
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove Amazon cookie file: %w", err)
+	}
+	return nil
+}
+
+// PrepareAmazonProfile creates and secures (~/.itemize/amazon/<account>, 0700)
+// for a persistent isolated Chromium profile.
+func PrepareAmazonProfile(account string) (string, error) {
+	if account == "" {
+		return "", errors.New("amazon setup requires -account <name>")
+	}
+	if !targets.IsValidAccountName(account) {
+		return "", fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("failed to get home directory: %w", err)
+	}
+	profileDir := filepath.Join(homeDir, ".itemize", "amazon", account)
+	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+		return "", fmt.Errorf("failed to create Amazon browser profile %q: %w", profileDir, err)
+	}
+	// #nosec G302 -- browser profile contains sensitive session state; 0700 is intentional.
+	if err := os.Chmod(profileDir, 0o700); err != nil {
+		return "", fmt.Errorf("failed to secure Amazon browser profile %q: %w", profileDir, err)
+	}
+	return profileDir, nil
+}
+
+// AmazonCookieDestination resolves the target cookie file path for an Amazon account.
+func AmazonCookieDestination(cookieFile, account string) (string, error) {
+	if strings.TrimSpace(cookieFile) != "" {
+		return cookieFile, nil
+	}
+	if strings.TrimSpace(account) != "" {
+		path, err := amazon.CookiePathForAccount(account)
+		if err != nil {
+			return "", fmt.Errorf("failed to resolve Amazon account cookie file: %w", err)
+		}
+		return path, nil
+	}
+	path, err := amazon.DefaultCookiePath()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve default Amazon cookie file: %w", err)
+	}
+	return path, nil
+}
+
+// DomainMatchesAmazon reports whether a cookie domain belongs to Amazon US.
+func DomainMatchesAmazon(domain string) bool {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	return d == "amazon.com" || d == ".amazon.com" ||
+		d == "www.amazon.com" || d == ".www.amazon.com"
+}
+
+// ExpandUserPath resolves a leading ~/ prefix and returns an absolute path.
+func ExpandUserPath(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		path = filepath.Join(home, path[2:])
+	}
+	return filepath.Abs(path)
+}
+
+// DeriveAmazonFingerprint builds an amazon-go BrowserFingerprint from CDP
+// Browser.getVersion metadata without calling Runtime.enable. It normalizes
+// "HeadlessChrome/" -> "Chrome/" and derives OS-aware Sec-CH-UA-Platform.
+func DeriveAmazonFingerprint(ver browserauth.BrowserVersion, goos string) amazon.BrowserFingerprint {
+	ua := strings.ReplaceAll(strings.TrimSpace(ver.UserAgent), "HeadlessChrome/", "Chrome/")
+	major := extractChromiumMajorVersion(ver.Product)
+	if major == "" {
+		major = extractChromiumMajorVersion(ua)
+	}
+	secCHUA := ""
+	if major != "" {
+		secCHUA = fmt.Sprintf(`"Chromium";v="%s", "Not A(Brand";v="24"`, major)
+	}
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	platform := `"macOS"`
+	switch goos {
+	case "linux":
+		platform = `"Linux"`
+	case "windows":
+		platform = `"Windows"`
+	}
+	return amazon.BrowserFingerprint{
+		UserAgent:       ua,
+		SecCHUA:         secCHUA,
+		SecCHUAMobile:   "?0",
+		SecCHUAPlatform: platform,
+	}
+}
+
+func extractChromiumMajorVersion(s string) string {
+	for _, token := range []string{"HeadlessChrome/", "Chrome/", "Chromium/"} {
+		idx := strings.Index(s, token)
+		if idx < 0 {
+			continue
+		}
+		rest := s[idx+len(token):]
+		dot := strings.IndexByte(rest, '.')
+		if dot > 0 {
+			return rest[:dot]
+		}
+	}
+	return ""
+}
+
+// ValidateAndRefreshAmazonCookies verifies cookies via amazon-go HealthCheck
+// inside a private 0700 temp directory (eliminating CWE-377 /tmp TOCTOU) and
+// returns the refreshed cookie snapshot.
+func ValidateAndRefreshAmazonCookies(cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
+	tmpDir, err := os.MkdirTemp("", "itemize-amazon-auth-*")
+	if err != nil {
+		return nil, fmt.Errorf("failed to create temporary Amazon auth directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	// #nosec G302 -- temp dir holds transient Amazon cookies during validation; 0700 is intentional.
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		return nil, fmt.Errorf("failed to secure temporary Amazon auth directory: %w", err)
+	}
+	tempPath := filepath.Join(tmpDir, "cookies.json")
+
+	opts := []amazon.Option{
+		amazon.WithAutoSave(false),
+		amazon.WithCookieFile(tempPath),
+	}
+	if fingerprint != (amazon.BrowserFingerprint{}) {
+		opts = append(opts, amazon.WithBrowserFingerprint(fingerprint))
+	}
+	client, err := amazon.NewClient(opts...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create Amazon validation client: %w", err)
+	}
+	client.CookieStore().Replace(cookies)
+	client.CookieStore().SetBrowserFingerprint(fingerprint)
+	if err := client.HealthCheck(); err != nil {
+		return nil, err
+	}
+	if err := client.SaveCookies(); err != nil {
+		return nil, fmt.Errorf("failed to save refreshed Amazon cookies: %w", err)
+	}
+	// #nosec G304 -- tempPath is inside a private 0700 MkdirTemp directory created above.
+	data, err := os.ReadFile(tempPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read refreshed Amazon cookies: %w", err)
+	}
+	var refreshed amazon.CookieFile
+	if err := json.Unmarshal(data, &refreshed); err != nil {
+		return nil, fmt.Errorf("failed to parse refreshed Amazon cookies: %w", err)
+	}
+	return refreshed.Cookies, nil
+}
+
+// ReplaceAmazonCookieSnapshot atomically writes an Amazon cookie snapshot to
+// destination with 0700 parent directory permissions, symlink refusal, and 0600
+// file permissions, without pre-removing temporary files.
+func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) error {
+	dir := filepath.Dir(destination)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("failed to create Amazon cookie directory: %w", err)
+	}
+	// #nosec G302 -- cookie directory holds sensitive Amazon session snapshots; 0700 is intentional.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return fmt.Errorf("failed to secure Amazon cookie directory: %w", err)
+	}
+
+	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink Amazon cookie destination %q", destination)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect Amazon cookie destination %q: %w", destination, lstatErr)
+	}
+
+	tmpDir, err := os.MkdirTemp(dir, ".itemize-amazon-cookies-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary Amazon cookie staging directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	// #nosec G302 -- staging directory holds transient Amazon cookies; 0700 is intentional.
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		return fmt.Errorf("failed to secure temporary Amazon cookie staging directory: %w", err)
+	}
+
+	tempPath := filepath.Join(tmpDir, "cookies.json")
+	store, err := amazon.NewCookieStore(tempPath)
+	if err != nil {
+		return fmt.Errorf("failed to create isolated Amazon cookie store: %w", err)
+	}
+	store.Replace(cookies)
+	store.SetBrowserFingerprint(fingerprint)
+	if err := store.Save(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tempPath, 0o600); err != nil {
+		return fmt.Errorf("failed to secure temporary Amazon cookie file: %w", err)
+	}
+	if err := os.Rename(tempPath, destination); err != nil {
+		return fmt.Errorf("failed to replace Amazon cookie file: %w", err)
+	}
+	return nil
+}
+
+func filterAmazonCookies(raw []browserauth.Cookie) []*amazon.Cookie {
+	out := make([]*amazon.Cookie, 0, len(raw))
+	for _, ck := range raw {
+		if ck.Name == "" || ck.Value == "" || !DomainMatchesAmazon(ck.Domain) {
+			continue
+		}
+		out = append(out, &amazon.Cookie{
+			Name:     ck.Name,
+			Value:    ck.Value,
+			Domain:   ck.Domain,
+			Path:     ck.Path,
+			Expires:  int64(ck.Expires),
+			Secure:   ck.Secure,
+			HttpOnly: ck.HTTPOnly,
+		})
+	}
+	return out
+}
+
+func hasEssentialAmazonCookies(cookies []*amazon.Cookie) bool {
+	var hasSessionID, hasAuth bool
+	for _, ck := range cookies {
+		if ck == nil || strings.TrimSpace(ck.Value) == "" {
+			continue
+		}
+		switch ck.Name {
+		case "session-id":
+			hasSessionID = true
+		case "at-main", "x-main":
+			hasAuth = true
+		}
+	}
+	return hasSessionID && hasAuth
+}
+
+func hasAmazonSignInPage(pageTargets []browserauth.TargetInfo) bool {
+	for _, t := range pageTargets {
+		if t.Type != "page" {
+			continue
+		}
+		u, err := url.Parse(strings.TrimSpace(t.URL))
+		if err != nil || !isAmazonHost(u.Hostname()) {
+			continue
+		}
+		path := strings.ToLower(u.Path)
+		if strings.HasPrefix(path, "/ap/signin") ||
+			strings.HasPrefix(path, "/ap/mfa") ||
+			strings.HasPrefix(path, "/ap/cvf") ||
+			strings.Contains(strings.ToLower(t.Title), "amazon sign-in") {
+			return true
+		}
+	}
+	return false
+}
+
+func findAmazonOrdersPage(pageTargets []browserauth.TargetInfo) (title string, ok bool) {
+	for _, t := range pageTargets {
+		if t.Type != "page" {
+			continue
+		}
+		u, err := url.Parse(strings.TrimSpace(t.URL))
+		if err != nil || !isAmazonHost(u.Hostname()) {
+			continue
+		}
+		path := strings.ToLower(u.Path)
+		if strings.HasPrefix(path, "/ap/signin") ||
+			strings.HasPrefix(path, "/ap/mfa") ||
+			strings.HasPrefix(path, "/ap/cvf") {
+			continue
+		}
+		if strings.Contains(path, "/order-history") || strings.Contains(path, "/your-orders") {
+			return t.Title, true
+		}
+	}
+	return "", false
+}
+
+func isAmazonHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "www.amazon.com" || h == "amazon.com"
+}
+
+func amazonLegacyDefaultWarning(defaultDest string) string {
+	legacyPath, err := amazon.DefaultCookiePath()
+	if err != nil || filepath.Clean(legacyPath) == filepath.Clean(defaultDest) {
+		return ""
+	}
+	if _, statErr := os.Stat(legacyPath); statErr != nil {
+		return ""
+	}
+	if _, statErr := os.Stat(defaultDest); statErr == nil {
+		return ""
+	}
+	return fmt.Sprintf("legacy %s also exists alongside cookies-default.json; run 'itemize doctor' to verify and remove stale cookies.json if unused", legacyPath)
+}
+
+func discoverAmazonAccounts(cfg *config.Config) ([]string, error) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get home directory: %w", err)
+	}
+	cookieDir := filepath.Join(homeDir, ".amazon-go")
+	entries, err := os.ReadDir(cookieDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read Amazon cookie directory: %w", err)
+	}
+	var accounts []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if strings.HasPrefix(name, "cookies-") && strings.HasSuffix(name, ".json") {
+			acct := strings.TrimSuffix(strings.TrimPrefix(name, "cookies-"), ".json")
+			if acct != "" && targets.IsValidAccountName(acct) {
+				accounts = append(accounts, acct)
+			}
+		}
+	}
+	sort.Strings(accounts)
+	if len(accounts) == 0 {
+		defaultPath := filepath.Join(cookieDir, "cookies.json")
+		if cfg != nil && strings.TrimSpace(cfg.Providers.Amazon.CookieFile) != "" {
+			defaultPath = strings.TrimSpace(cfg.Providers.Amazon.CookieFile)
+		}
+		if info, statErr := os.Stat(defaultPath); statErr == nil && !info.IsDir() && info.Size() > 0 {
+			accounts = append(accounts, defaultAmazonAccount)
+		}
+	}
+	return accounts, nil
+}
