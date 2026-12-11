@@ -1056,6 +1056,63 @@ func osLookupEnvTestMap(m map[string]string) func(string) (string, bool) {
 	}
 }
 
+func TestValidateManualLocalURL(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		raw      string
+		wantURL  string
+		wantProv string
+		wantErr  string
+	}{
+		{
+			name:     "default ollama port",
+			raw:      "http://localhost:11434/v1/",
+			wantURL:  "http://localhost:11434/v1",
+			wantProv: credentials.ProviderOllama,
+		},
+		{
+			name:     "lmstudio port 1234",
+			raw:      "http://127.0.0.1:1234/v1",
+			wantURL:  "http://127.0.0.1:1234/v1",
+			wantProv: credentials.ProviderLMStudio,
+		},
+		{
+			name:     "non-1234 custom loopback port defaults to ollama",
+			raw:      "http://localhost:8080/v1/",
+			wantURL:  "http://localhost:8080/v1",
+			wantProv: credentials.ProviderOllama,
+		},
+		{
+			name:     "loopback ipv4 custom port defaults to ollama",
+			raw:      "http://127.0.0.1:9000/v1",
+			wantURL:  "http://127.0.0.1:9000/v1",
+			wantProv: credentials.ProviderOllama,
+		},
+		{
+			name:    "rejects non-loopback host",
+			raw:     "https://api.example.com/v1",
+			wantErr: "must be localhost or a loopback IP",
+		},
+		{
+			name:    "rejects userinfo credentials",
+			raw:     "http://user:pass@localhost:11434/v1",
+			wantErr: "must not include userinfo",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotURL, gotProv, err := validateManualLocalURL(tc.raw)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantURL, gotURL)
+			assert.Equal(t, tc.wantProv, gotProv)
+		})
+	}
+}
+
 type initCleanupErrStore struct {
 	credentials.Store
 	err error

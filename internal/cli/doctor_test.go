@@ -1152,22 +1152,37 @@ func TestCheckLLMRecord(t *testing.T) {
 
 	t.Run("strict checkLLMRecord falls back to /v1/models when /api/tags is unavailable and rejects unconfirmable servers", func(t *testing.T) {
 		clearCLIAuthLLMEnv(t)
-		var v1ModelsBody atomic.Value
+		var (
+			tagsHits     atomic.Int32
+			v1ModelsHits atomic.Int32
+			tagsStatus   atomic.Int32
+			tagsBody     atomic.Value
+			v1ModelsBody atomic.Value
+		)
+		tagsStatus.Store(http.StatusNotFound)
+		tagsBody.Store("")
 		v1ModelsBody.Store(`{"object":"list","data":[{"id":"qwen2.5:latest"}]}`)
 
 		compatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/v1/models":
+				v1ModelsHits.Add(1)
 				_, _ = io.WriteString(w, v1ModelsBody.Load().(string))
 			case "/api/tags":
-				http.NotFound(w, r)
+				tagsHits.Add(1)
+				st := int(tagsStatus.Load())
+				if st != http.StatusOK {
+					w.WriteHeader(st)
+					return
+				}
+				_, _ = io.WriteString(w, tagsBody.Load().(string))
 			default:
 				http.NotFound(w, r)
 			}
 		}))
 		defer compatSrv.Close()
 
-		// OpenAI-compatible loopback server lacking /api/tags confirms model via /v1/models.
+		// 1. OpenAI-compatible loopback server lacking /api/tags confirms model via /v1/models fallback.
 		status, err := checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
@@ -1176,8 +1191,10 @@ func TestCheckLLMRecord(t *testing.T) {
 		}, nil, localprobe.Options{})
 		require.NoError(t, err)
 		assert.Equal(t, "qwen2.5", status.Model)
+		assert.Equal(t, int32(1), tagsHits.Load())
+		assert.Equal(t, int32(2), v1ModelsHits.Load(), "expected HealthCheck + /v1/models fallback probe")
 
-		// Rejects missing model via /v1/models fallback.
+		// 2. Rejects missing model via /v1/models fallback.
 		status, err = checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
@@ -1187,7 +1204,18 @@ func TestCheckLLMRecord(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not found")
 
-		// Rejects when /v1/models lacks a parseable model list (unconfirmable model).
+		// 3. Rejects empty model list discovered via /v1/models fallback.
+		v1ModelsBody.Store(`{"object":"list","data":[]}`)
+		_, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "qwen2.5",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "no models pulled")
+
+		// 4. Rejects and preserves Ollama probe error when /v1/models fallback is also unparseable.
 		v1ModelsBody.Store(`{"status":"ok"}`)
 		status, err = checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
@@ -1197,6 +1225,49 @@ func TestCheckLLMRecord(t *testing.T) {
 		}, nil, localprobe.Options{})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "could not verify model")
+		assert.Contains(t, err.Error(), "unexpected HTTP status 404")
 		assert.Contains(t, status.FixHint, "exposes a model list")
+
+		// 5. Native /api/tags result takes precedence over /v1/models and never runs fallback probe.
+		tagsStatus.Store(http.StatusOK)
+		tagsBody.Store(`{"models":[{"name":"llama3.2:latest"}]}`)
+		v1ModelsBody.Store(`{"object":"list","data":[{"id":"other-only"}]}`)
+		v1ModelsHits.Store(0)
+
+		status, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "llama3.2",
+		}, nil, localprobe.Options{})
+		require.NoError(t, err)
+		assert.Equal(t, "llama3.2", status.Model)
+		assert.Equal(t, int32(1), v1ModelsHits.Load(), "reachable /api/tags must not invoke /v1/models fallback probe")
+
+		_, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "other-only",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found on Ollama")
+
+		// 6. Non-strict mode used by doctor does not invoke strict fallback and returns warning only.
+		tagsStatus.Store(http.StatusNotFound)
+		v1ModelsBody.Store(`{"object":"list","data":[{"id":"qwen2.5:latest"}]}`)
+		v1ModelsHits.Store(0)
+		res, resErr := clients.ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "qwen2.5",
+		}, nil)
+		require.NoError(t, resErr)
+		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), localprobe.Options{}, false)
+		require.NoError(t, warnErr)
+		assert.Equal(t, int32(1), v1ModelsHits.Load())
+		require.Len(t, warnStatus.Warnings, 1)
+		assert.Contains(t, warnStatus.Warnings[0], "unexpected HTTP status 404")
 	})
 }

@@ -161,30 +161,47 @@ func RunInitWithConfig(
 	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stopSig()
 
-	store := credentials.DefaultStore(logger)
-	svc := newDefaultAuthService(store, logger)
-	deps := InitDeps{
-		In:         in,
-		Out:        out,
-		ErrOut:     errOut,
-		IsTerminal: isReaderTerminal,
-		ReadSecret: func(prompt string) (string, error) {
-			return readSecretWithReader(sigCtx, in, nil, out, prompt)
-		},
-		LookupEnv:   os.LookupEnv,
-		Config:      cfg,
-		Store:       store,
-		AuthService: svc,
-		ProbeLocal: func(c context.Context) []localprobe.Server {
-			return localprobe.Discover(c, localprobe.Options{})
-		},
-		OpenBrowser: oauth.OpenBrowser,
-		CheckLLMRecord: func(c context.Context, rec credentials.Record) (doctor.LLMStatus, error) {
-			return checkLLMRecord(c, rec, logger, localprobe.Options{})
-		},
-		DiscoverTargets: DiscoverTargets,
+	return RunInitCommand(sigCtx, InitDeps{
+		In:     in,
+		Out:    out,
+		ErrOut: errOut,
+		Config: cfg,
+	}, logger, args)
+}
+
+func applyInitDepDefaults(deps InitDeps, logger *slog.Logger) InitDeps {
+	if deps.Config == nil {
+		deps.Config = &config.Config{}
 	}
-	return RunInitCommand(sigCtx, deps, logger, args)
+	if deps.AuthService != nil {
+		deps.Store = deps.AuthService.Store()
+	}
+	if deps.Store == nil {
+		deps.Store = credentials.DefaultStore(logger)
+	}
+	if deps.AuthService == nil {
+		deps.AuthService = newDefaultAuthService(deps.Store, logger)
+	}
+	if deps.LookupEnv == nil {
+		deps.LookupEnv = os.LookupEnv
+	}
+	if deps.ProbeLocal == nil {
+		deps.ProbeLocal = func(c context.Context) []localprobe.Server {
+			return localprobe.Discover(c, localprobe.Options{})
+		}
+	}
+	if deps.OpenBrowser == nil {
+		deps.OpenBrowser = oauth.OpenBrowser
+	}
+	if deps.CheckLLMRecord == nil {
+		deps.CheckLLMRecord = func(c context.Context, rec credentials.Record) (doctor.LLMStatus, error) {
+			return checkLLMRecord(c, rec, logger, localprobe.Options{})
+		}
+	}
+	if deps.DiscoverTargets == nil {
+		deps.DiscoverTargets = DiscoverTargets
+	}
+	return deps
 }
 
 // RunInitCommand executes the interactive AI setup wizard using deps.
@@ -226,62 +243,23 @@ func RunInitCommand(
 		return InitResult{Outcome: InitOutcomeFailed}, errors.New(initNotTerminalMsg)
 	}
 
-	cfg := deps.Config
-	if cfg == nil {
-		cfg = &config.Config{}
-	}
-	svc := deps.AuthService
-	store := deps.Store
-	if svc != nil {
-		store = svc.Store()
-	}
-	if store == nil {
-		store = credentials.DefaultStore(logger)
-	}
-	if svc == nil {
-		svc = newDefaultAuthService(store, logger)
-	}
-
-	lookupEnv := deps.LookupEnv
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
-	}
-	probeLocal := deps.ProbeLocal
-	if probeLocal == nil {
-		probeLocal = func(c context.Context) []localprobe.Server {
-			return localprobe.Discover(c, localprobe.Options{})
-		}
-	}
-	openBrowser := deps.OpenBrowser
-	if openBrowser == nil {
-		openBrowser = oauth.OpenBrowser
-	}
-	checkRecord := deps.CheckLLMRecord
-	if checkRecord == nil {
-		checkRecord = func(c context.Context, rec credentials.Record) (doctor.LLMStatus, error) {
-			return checkLLMRecord(c, rec, logger, localprobe.Options{})
-		}
-	}
-	discoverTargets := deps.DiscoverTargets
-	if discoverTargets == nil {
-		discoverTargets = DiscoverTargets
-	}
+	deps = applyInitDepDefaults(deps, logger)
 
 	w := &initWizard{
 		ctx:             ctx,
-		cfg:             cfg,
-		store:           store,
-		svc:             svc,
+		cfg:             deps.Config,
+		store:           deps.Store,
+		svc:             deps.AuthService,
 		in:              in,
 		reader:          bufio.NewReader(in),
 		out:             out,
 		styler:          newOutputStyler(out),
 		readSecret:      deps.ReadSecret,
-		lookupEnv:       lookupEnv,
-		probeLocal:      probeLocal,
-		openBrowser:     openBrowser,
-		checkRecord:     checkRecord,
-		discoverTargets: discoverTargets,
+		lookupEnv:       deps.LookupEnv,
+		probeLocal:      deps.ProbeLocal,
+		openBrowser:     deps.OpenBrowser,
+		checkRecord:     deps.CheckLLMRecord,
+		discoverTargets: deps.DiscoverTargets,
 		noBrowser:       flags.NoBrowser,
 	}
 	if w.readSecret == nil {
