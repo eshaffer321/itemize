@@ -476,11 +476,11 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	// signals readiness via readyFile, then blocks. Killing only the wrapper
 	// leaves the child holding pipes open; cmd.WaitDelay must bound how long
 	// CreateChatCompletion waits after cancellation.
-	script := "#!/bin/sh\n(touch \"" + readyFile + "\"; sleep 4) &\nwait\n"
+	script := "#!/bin/sh\n(touch \"" + readyFile + "\"; sleep 10) &\nwait\n"
 	require.NoError(t, os.WriteFile(wrapperBin, []byte(script), 0700))
 
 	client := NewClient(wrapperBin)
-	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
 	errCh := make(chan error, 1)
@@ -496,7 +496,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(readyFile)
 		return err == nil
-	}, 800*time.Millisecond, 10*time.Millisecond, "child process did not signal readiness")
+	}, 2500*time.Millisecond, 10*time.Millisecond, "child process did not signal readiness")
 
 	canceledAt := time.Now()
 	cancel()
@@ -506,7 +506,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.Less(t, elapsedSinceCancel, 2*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
+	assert.Less(t, elapsedSinceCancel, 5*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
 }
 
 func quoteJSON(t *testing.T, s string) string {

@@ -22,7 +22,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/cliutil"
@@ -64,7 +64,9 @@ type Client struct {
 	lookPath          func(string) (string, error)
 	runCmd            func(ctx context.Context, binary string, args []string, stdin string) (stdout, stderr []byte, err error)
 	now               func() time.Time
-	authVerifiedUntil atomic.Int64
+	authMu            sync.Mutex
+	authGen           uint64
+	authVerifiedUntil time.Time
 }
 
 // NewClient creates an Antigravity CLI client targeting binary (defaults to "agy" when empty).
@@ -149,20 +151,35 @@ func (c *Client) nowTime() time.Time {
 }
 
 func (c *Client) isAuthFresh() bool {
-	until := c.authVerifiedUntil.Load()
-	return until > 0 && c.nowTime().UnixNano() < until
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return !c.authVerifiedUntil.IsZero() && c.nowTime().Before(c.authVerifiedUntil)
 }
 
-func (c *Client) markAuthVerified() {
+func (c *Client) authGeneration() uint64 {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	return c.authGen
+}
+
+func (c *Client) markAuthVerifiedIfCurrent(gen uint64) {
 	ttl := c.authCacheTTL
 	if ttl <= 0 {
 		ttl = defaultAuthCacheTTL
 	}
-	c.authVerifiedUntil.Store(c.nowTime().Add(ttl).UnixNano())
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if c.authGen != gen {
+		return
+	}
+	c.authVerifiedUntil = c.nowTime().Add(ttl)
 }
 
 func (c *Client) clearAuthVerified() {
-	c.authVerifiedUntil.Store(0)
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	c.authGen++
+	c.authVerifiedUntil = time.Time{}
 }
 
 func (c *Client) cmdRunner() func(ctx context.Context, binary string, args []string, stdin string) ([]byte, []byte, error) {
@@ -194,11 +211,12 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	}
 
 	if !c.isAuthFresh() {
+		gen := c.authGeneration()
 		if err := c.checkAuth(ctx, binPath); err != nil {
 			c.clearAuthVerified()
 			return nil, err
 		}
-		c.markAuthVerified()
+		c.markAuthVerifiedIfCurrent(gen)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -220,10 +238,12 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 		if runCtxErr := runCtx.Err(); runCtxErr != nil {
 			// If the user logged out mid-TTL, surface the non-retryable auth error
 			// immediately so RetryingChatClient does not hang across retry attempts.
+			gen := c.authGeneration()
 			if authErr := c.checkAuth(ctx, binPath); authErr != nil {
+				c.clearAuthVerified()
 				return nil, authErr
 			}
-			c.markAuthVerified()
+			c.markAuthVerifiedIfCurrent(gen)
 			return nil, fmt.Errorf("agy CLI timed out: %w", runCtxErr)
 		}
 		if errors.Is(cmdErr, exec.ErrNotFound) {
@@ -234,6 +254,15 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	content, err := parseCompletionOutput(stdout, stderr, cmdErr)
 	if err != nil {
 		c.clearAuthVerified()
+		// Also re-check auth when agy's native --print-timeout fires before runCtx.
+		if ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "timeout") {
+			gen := c.authGeneration()
+			if authErr := c.checkAuth(ctx, binPath); authErr != nil {
+				c.clearAuthVerified()
+				return nil, authErr
+			}
+			c.markAuthVerifiedIfCurrent(gen)
+		}
 		return nil, err
 	}
 
@@ -294,7 +323,7 @@ func (c *Client) checkAuth(ctx context.Context, binPath string) error {
 
 	// Older agy versions may not support `login --status`; inspect `--version`
 	// to report an explicit unsupported-auth-check error without falsely passing.
-	if cliutil.IsUnsupportedSubcommandError(stdout, stderr) {
+	if cliutil.IsUnsupportedSubcommandError(stdout, stderr, "login", "--status", "status") {
 		verOut, verErrOut, verErr := runCmd(runCtx, binPath, []string{"--version"}, "")
 		if verErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {

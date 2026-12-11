@@ -57,6 +57,16 @@ func TestExtractJSONObject(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "json array of objects is rejected instead of extracting first element",
+			raw:     `[{"item_name":"Milk","category_id":"g1"}]`,
+			wantErr: true,
+		},
+		{
+			name:    "fenced json array of objects is rejected",
+			raw:     "```json\n[{\"item_name\":\"Milk\",\"category_id\":\"g1\"}]\n```",
+			wantErr: true,
+		},
+		{
 			name:    "plain prose without json",
 			raw:     "Sorry, I cannot help with that.",
 			wantErr: true,
@@ -127,23 +137,27 @@ func TestWithDefaultTimeout(t *testing.T) {
 	})
 
 	t.Run("uses configured duration when positive", func(t *testing.T) {
-		gotCtx, cancel := WithDefaultTimeout(context.Background(), 200*time.Millisecond, time.Minute)
+		configured := 200 * time.Millisecond
+		before := time.Now()
+		gotCtx, cancel := WithDefaultTimeout(context.Background(), configured, time.Minute)
+		after := time.Now()
 		defer cancel()
 		deadline, ok := gotCtx.Deadline()
 		require.True(t, ok)
-		remaining := time.Until(deadline)
-		assert.Greater(t, remaining, 50*time.Millisecond)
-		assert.LessOrEqual(t, remaining, 250*time.Millisecond)
+		assert.False(t, deadline.Before(before.Add(configured)), "deadline must be >= before + configured")
+		assert.False(t, deadline.After(after.Add(configured)), "deadline must be <= after + configured")
 	})
 
 	t.Run("falls back when configured is non-positive", func(t *testing.T) {
-		gotCtx, cancel := WithDefaultTimeout(context.Background(), 0, 150*time.Millisecond)
+		fallback := 150 * time.Millisecond
+		before := time.Now()
+		gotCtx, cancel := WithDefaultTimeout(context.Background(), 0, fallback)
+		after := time.Now()
 		defer cancel()
 		deadline, ok := gotCtx.Deadline()
 		require.True(t, ok)
-		remaining := time.Until(deadline)
-		assert.Greater(t, remaining, 20*time.Millisecond)
-		assert.LessOrEqual(t, remaining, 200*time.Millisecond)
+		assert.False(t, deadline.Before(before.Add(fallback)), "deadline must be >= before + fallback")
+		assert.False(t, deadline.After(after.Add(fallback)), "deadline must be <= after + fallback")
 	})
 }
 
@@ -179,11 +193,13 @@ func TestTruncateForError(t *testing.T) {
 }
 
 func TestIsUnsupportedSubcommandError(t *testing.T) {
-	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("error: unknown command 'auth'")))
-	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("Error: unknown flag: --status")))
-	assert.True(t, IsUnsupportedSubcommandError([]byte("flag provided but not defined: -status"), nil))
-	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("unrecognized option --status")))
+	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("error: unknown command 'auth'"), "auth", "status"))
+	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("Error: unknown flag: --status"), "login", "--status"))
+	assert.True(t, IsUnsupportedSubcommandError([]byte("flag provided but not defined: -status"), nil, "login", "status"))
+	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("unrecognized option --status"), "login", "--status"))
 	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("invalid option --status")))
-	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("invalid flag --status")))
-	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("Error: not signed in; run 'agy login' to sign in")))
+	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("invalid flag --status"), "--status"))
+	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("keyring error: unrecognized credential format"), "login", "--status"))
+	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("error: unknown flag: --unrelated"), "login", "--status"))
+	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("Error: not signed in; run 'agy login' to sign in"), "login", "--status"))
 }

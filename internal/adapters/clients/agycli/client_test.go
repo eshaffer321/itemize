@@ -369,6 +369,98 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 		assert.Contains(t, err.Error(), "not signed in")
 		assert.Equal(t, 3, statusCalls)
 	})
+
+	t.Run("CLI-native print timeout re-checks auth and halts retries if signed out", func(t *testing.T) {
+		signedIn := true
+		statusCalls := 0
+		inferCalls := 0
+
+		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
+				statusCalls++
+				if !signedIn {
+					return nil, []byte("Error: not signed in; run 'agy login' to sign in\n"), errors.New("exit status 1")
+				}
+				return []byte("Signed in\n"), nil, nil
+			}
+			inferCalls++
+			if inferCalls == 1 {
+				return []byte(`{"conversation_id":"c1","status":"SUCCESS","response":"ok"}`), nil, nil
+			}
+			return []byte(`{"conversation_id":"c2","status":"ERROR","response":"","error":"print timeout after 2m0s with the turn still in progress"}`), nil, errors.New("exit status 1")
+		})
+
+		req := categorizer.ChatCompletionRequest{
+			Model:    "default",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		}
+		_, err := c.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+
+		signedIn = false
+		attempts := 0
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		_, err = llmretry.DoWithOptions(context.Background(), logger, llmretry.Options{
+			MaxAttempts: 3,
+			BaseDelay:   time.Millisecond,
+			Sleep:       func(context.Context, time.Duration) error { return nil },
+		}, func(callCtx context.Context) (*categorizer.ChatCompletionResponse, error) {
+			attempts++
+			return c.CreateChatCompletion(callCtx, req)
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not signed in")
+		assert.Equal(t, 1, attempts)
+		assert.Equal(t, 2, statusCalls)
+	})
+
+	t.Run("stale auth probe does not overwrite a concurrent cache invalidation", func(t *testing.T) {
+		probeStarted := make(chan struct{})
+		releaseProbe := make(chan struct{})
+		var statusCalls atomic.Int32
+		var failHealth atomic.Bool
+
+		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
+				n := statusCalls.Add(1)
+				if n == 1 {
+					close(probeStarted)
+					<-releaseProbe
+					return []byte("Signed in\n"), nil, nil
+				}
+				if failHealth.Load() {
+					return nil, []byte("Error: not signed in\n"), errors.New("exit status 1")
+				}
+				return []byte("Signed in\n"), nil, nil
+			}
+			return []byte(`{"conversation_id":"c-gen","status":"SUCCESS","response":"ok"}`), nil, nil
+		})
+
+		req := categorizer.ChatCompletionRequest{
+			Model:    "default",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := c.CreateChatCompletion(context.Background(), req)
+			done <- err
+		}()
+
+		<-probeStarted
+		// Concurrent HealthCheck detects logout and increments generation while probe 1 is in flight.
+		failHealth.Store(true)
+		require.Error(t, c.HealthCheck(context.Background()))
+
+		close(releaseProbe)
+		require.NoError(t, <-done)
+
+		// Cache must remain invalidated so the next call re-probes auth rather than skipping it.
+		assert.False(t, c.isAuthFresh())
+		_, err := c.CreateChatCompletion(context.Background(), req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not signed in")
+		assert.Equal(t, int32(3), statusCalls.Load())
+	})
 }
 
 func TestCreateChatCompletion_PreflightMemoizationConcurrentSafe(t *testing.T) {
@@ -979,8 +1071,9 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 
 	client := NewClient(wrapperBin)
 	// Warm auth preflight first so the cancellation deadline applies strictly to inference.
+	gen := client.authGeneration()
 	require.NoError(t, client.HealthCheck(context.Background()))
-	client.markAuthVerified()
+	client.markAuthVerifiedIfCurrent(gen)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()

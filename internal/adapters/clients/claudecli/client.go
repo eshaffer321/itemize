@@ -220,7 +220,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	// Older Claude CLI versions may not support `auth status`; inspect `--version`
 	// only to include the installed version in an explicit unsupported-auth-check error
 	// rather than falsely reporting authentication success.
-	if cmdErr != nil && cliutil.IsUnsupportedSubcommandError(stdout, stderr) {
+	if cmdErr != nil && cliutil.IsUnsupportedSubcommandError(stdout, stderr, "auth", "status", "--json") {
 		verOut, verErrOut, verErr := runCmd(runCtx, binPath, []string{"--version"}, "")
 		if verErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {

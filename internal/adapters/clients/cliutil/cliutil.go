@@ -24,18 +24,28 @@ var ErrNoJSONObject = errors.New("response did not contain a valid JSON object")
 
 // ExtractJSONObject normalizes a model reply into a standalone JSON object,
 // handling raw JSON, markdown code fences (```json ... ```), and brief prose
-// surrounding a JSON object.
+// surrounding a JSON object. Complete non-object JSON values (such as a root
+// JSON array) are rejected rather than scanning inside them for nested objects.
 func ExtractJSONObject(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", ErrNoJSONObject
 	}
 
-	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
-		return trimmed, nil
+	if json.Valid([]byte(trimmed)) {
+		if strings.HasPrefix(trimmed, "{") {
+			return trimmed, nil
+		}
+		return "", ErrNoJSONObject
 	}
 
 	if stripped, ok := stripMarkdownCodeFence(trimmed); ok {
+		if json.Valid([]byte(stripped)) {
+			if strings.HasPrefix(stripped, "{") {
+				return stripped, nil
+			}
+			return "", ErrNoJSONObject
+		}
 		if candidate, found := findFirstJSONObject(stripped); found {
 			return candidate, nil
 		}
@@ -124,16 +134,33 @@ func findMatchingBrace(s string, start int) (int, bool) {
 
 // IsUnsupportedSubcommandError reports whether CLI output indicates an
 // unrecognized subcommand, option, or flag (used when older CLI versions lack
-// a zero-token auth-status subcommand).
-func IsUnsupportedSubcommandError(stdout, stderr []byte) bool {
+// a zero-token auth-status subcommand). When expectedTokens are supplied, at
+// least one token must also appear in the output so unrelated diagnostics do
+// not trigger the version-check fallback.
+func IsUnsupportedSubcommandError(stdout, stderr []byte, expectedTokens ...string) bool {
 	combined := strings.ToLower(string(stderr) + "\n" + string(stdout))
-	return strings.Contains(combined, "unknown command") ||
+	matchedDiagnostic := strings.Contains(combined, "unknown command") ||
 		strings.Contains(combined, "unknown option") ||
 		strings.Contains(combined, "unknown flag") ||
 		strings.Contains(combined, "flag provided but not defined") ||
-		strings.Contains(combined, "unrecognized") ||
+		strings.Contains(combined, "unrecognized command") ||
+		strings.Contains(combined, "unrecognized option") ||
+		strings.Contains(combined, "unrecognized flag") ||
+		strings.Contains(combined, "unrecognized argument") ||
 		strings.Contains(combined, "invalid option") ||
 		strings.Contains(combined, "invalid flag")
+	if !matchedDiagnostic {
+		return false
+	}
+	if len(expectedTokens) == 0 {
+		return true
+	}
+	for _, token := range expectedTokens {
+		if t := strings.ToLower(strings.TrimSpace(token)); t != "" && strings.Contains(combined, t) {
+			return true
+		}
+	}
+	return false
 }
 
 // WithDefaultTimeout attaches a timeout derived from configured (or fallback
