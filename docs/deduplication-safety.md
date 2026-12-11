@@ -190,11 +190,13 @@ Use a `-days` window that reaches back to the orders. `itemize undo` never chang
 ## Safety Recommendations
 
 ### ✅ Safe Operations
-- Back up, delete the database, and re-run sync (Layer 2 protects already-split parent transactions; resetting SQLite clears `TransactionClaims` ownership for unsplit single-category transactions, `item_category_cache`, and `itemize undo` snapshots)
-- Use `-force` flag (Layer 2 still protects, and other orders' claimed transactions stay protected)
+- Use `-force` flag (Layer 2 still protects already-split parent transactions, and other orders' claimed transactions stay protected)
 - Re-process `dry-run`, `pending`, or `failed` orders
 
 ### ⚠️ Caution Required
+- Deleting `monarch_sync.db` and re-running sync:
+  - Always back up `monarch_sync.db` first so you can restore it if needed
+  - Layer 2 protects already-split parent transactions, but resetting SQLite clears `TransactionClaims` ownership for unsplit single-category transactions (a later order with the same amount and date window could match an unsplit transaction), `item_category_cache`, and `itemize undo` snapshots
 - Manually deleting splits in Monarch, then re-running sync:
   - Layer 2 won't detect (no splits = looks processable)
   - Layer 1 will still skip if the DB record has `status = 'success'`

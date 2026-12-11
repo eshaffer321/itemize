@@ -38,8 +38,9 @@ var (
 	// Matches Go module import references for this repository (excluding web URLs).
 	itemizeImportPattern = regexp.MustCompile(`(^|[^A-Za-z0-9_./:-])github\.com/eshaffer321/itemize/([A-Za-z0-9_./<>{}\[\]*@-]+)`)
 
-	// Matches Markdown links [label](target).
-	markdownLinkPattern = regexp.MustCompile(`\[[^\]]*\]\(([^)\s]+)\)`)
+	// Matches inline Markdown links [label](destination) with optional angle
+	// brackets and optional CommonMark link title.
+	markdownLinkPattern = regexp.MustCompile(`\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^)\s]+))(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)`)
 
 	// Matches reference-style Markdown link definitions: [label]: destination.
 	markdownRefDefPattern = regexp.MustCompile(`^\s{0,3}\[[^\]]+\]:\s*<?([^\s>]+)>?`)
@@ -120,6 +121,7 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"External: `go install github.com/eshaffer321/costco-go/cmd/costco-cli@latest`.",
 			"Web URL: https://github.com/eshaffer321/itemize/releases",
 			"Link: [Providers](providers.md#homedepot) and [Types](../internal/adapters/providers/types.go).",
+			`Titled link: [Providers](providers.md "Retailer guide") and [Angle](<providers.md>).`,
 			"Reference link: [Ref Providers][prov-ref]",
 			"[prov-ref]: providers.md#homedepot",
 			"```go",
@@ -152,6 +154,7 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"Missing brace entry: `internal/adapters/clients/{openai,missing}`",
 			"Comma-separated paths: internal/missing_one,internal/missing_two",
 			"Broken link: [Gone](design-migrations.md)",
+			`Broken titled link: [Gone Titled](missing-titled.md "Guide")`,
 			"Broken parent link: [Missing](../internal/nonexistent.go)",
 			"Broken ref link: [Gone Ref][gone-ref]",
 			"[gone-ref]: missing-ref.md#section",
@@ -168,6 +171,7 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"internal/missing_one",
 			"internal/missing_two",
 			"design-migrations.md",
+			"missing-titled.md",
 			"../internal/nonexistent.go",
 			"missing-ref.md",
 		}
@@ -307,7 +311,11 @@ func checkDocContent(root, docPath, content string) []docPathFinding {
 		if !inFence {
 			docDir := filepath.Dir(filepath.FromSlash(docPath))
 			for _, m := range markdownLinkPattern.FindAllStringSubmatch(line, -1) {
-				if finding, ok := checkRelativeMarkdownTarget(root, docDir, docPath, lineNum, m[1]); ok {
+				dest := m[1]
+				if dest == "" {
+					dest = m[2]
+				}
+				if finding, ok := checkRelativeMarkdownTarget(root, docDir, docPath, lineNum, dest); ok {
 					findings = append(findings, finding)
 				}
 			}
@@ -323,7 +331,10 @@ func checkDocContent(root, docPath, content string) []docPathFinding {
 }
 
 func checkRelativeMarkdownTarget(root, docDir, docPath string, lineNum int, rawTarget string) (docPathFinding, bool) {
-	target := rawTarget
+	target := strings.TrimSpace(rawTarget)
+	if len(target) >= 2 && target[0] == '<' && target[len(target)-1] == '>' {
+		target = target[1 : len(target)-1]
+	}
 	if strings.HasPrefix(target, "http://") ||
 		strings.HasPrefix(target, "https://") ||
 		strings.HasPrefix(target, "mailto:") ||
