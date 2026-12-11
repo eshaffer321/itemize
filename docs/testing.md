@@ -49,9 +49,6 @@ make lint
 # Run go vet
 make vet
 
-# Verify active non-design docs only reference existing paths and imports
-make check-docs
-
 # Run the full local pre-commit bar (format, lint, vet, race tests)
 make pre-commit
 ```
@@ -106,7 +103,7 @@ Every bug fix follows strict red-green TDD:
 
 GitHub Actions ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)) runs automatically on pushes and pull requests to `main` and `develop`:
 
-- **Lint:** `make check-fmt`, `make lint` (pinned `golangci-lint` from [`Makefile`](../Makefile)), and `make check-docs`.
+- **Lint:** `make check-fmt` and `make lint` (pinned `golangci-lint` from [`Makefile`](../Makefile)).
 - **govulncheck:** Scans Go dependencies for known vulnerabilities.
 - **Module Integrity:** Verifies `go mod verify` and checks that `go.mod` / `go.sum` are tidy.
 - **Test:** Runs `go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...` and uploads coverage to Codecov.
