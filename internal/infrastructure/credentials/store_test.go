@@ -2,6 +2,7 @@ package credentials
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1378,10 +1379,17 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		err := s.Set(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-kr-partial"})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "retire superseded fallback file copy")
+		var cleanupErr *FallbackCleanupError
+		require.ErrorAs(t, err, &cleanupErr)
+		assert.Equal(t, ProviderOpenAI, cleanupErr.Provider)
+		require.Error(t, cleanupErr.Unwrap())
 
 		actErr := s.SetActiveRecord(ctx, Record{Provider: ProviderOpenAI, Kind: KindAPIKey, APIKey: "sk-kr-act-partial"})
 		require.Error(t, actErr)
 		assert.Contains(t, actErr.Error(), "retire superseded fallback file copy")
+		var actCleanupErr *FallbackCleanupError
+		require.ErrorAs(t, actErr, &actCleanupErr)
+		assert.Equal(t, ProviderOpenAI, actCleanupErr.Provider)
 
 		// Restore permissions and retry: succeeds and retires stale file copy so outage does not resurrect sk-old-file.
 		require.NoError(t, os.Chmod(dir, 0o700))
@@ -1624,14 +1632,14 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		credPath := filepath.Join(t.TempDir(), "stale-clear.json")
 		fs := NewFileStore(credPath)
 		t1 := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
-		require.NoError(t, fs.setActiveWithMeta(fileActiveMeta{
+		require.NoError(t, fs.setActiveWithMeta(ctx, fileActiveMeta{
 			Provider:  ProviderOpenAI,
 			UpdatedAt: t1,
 			Seq:       2,
 			WriteID:   "obs-id-2",
 		}))
 		// Another process advances the file active selection to Anthropic (Seq=3, WriteID=new-id-3).
-		require.NoError(t, fs.setActiveWithMeta(fileActiveMeta{
+		require.NoError(t, fs.setActiveWithMeta(ctx, fileActiveMeta{
 			Provider:  ProviderAnthropic,
 			UpdatedAt: t1.Add(time.Minute),
 			Seq:       3,
@@ -1762,4 +1770,99 @@ func (f *failUserSetKeyring) Set(service, user, password string) error {
 		return f.failErr
 	}
 	return f.Keyring.Set(service, user, password)
+}
+
+func TestStore_LockWaitCancellation(t *testing.T) {
+	t.Run("FileStore SetActiveRecord cancels after flock acquisition without overwriting state", func(t *testing.T) {
+		filePath := filepath.Join(t.TempDir(), "creds.json")
+		fs := NewFileStore(filePath)
+		require.NoError(t, fs.SetActiveRecord(t.Context(), Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-keep",
+		}))
+
+		unlockProc, err := lockFileCrossProcess(filePath)
+		require.NoError(t, err)
+		lockReleased := false
+		defer func() {
+			if !lockReleased {
+				unlockProc()
+			}
+		}()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- fs.SetActiveRecord(ctx, Record{
+				Provider: ProviderAnthropic,
+				Kind:     KindAPIKey,
+				APIKey:   "sk-canceled",
+			})
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+		unlockProc()
+		lockReleased = true
+
+		gotErr := <-done
+		require.ErrorIs(t, gotErr, context.Canceled)
+
+		active, err := fs.GetActive(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, active)
+		_, gErr := fs.Get(t.Context(), ProviderAnthropic)
+		assert.ErrorIs(t, gErr, ErrNotFound)
+	})
+
+	t.Run("fallbackStore SetActiveRecord cancels after keyring lock without mutating keyring", func(t *testing.T) {
+		dir := t.TempDir()
+		s := NewStore(StoreOptions{
+			Keyring:         NewMemoryKeyring(),
+			FilePath:        filepath.Join(dir, "creds.json"),
+			KeyringLockPath: filepath.Join(dir, "keyring"),
+			WarnWriter:      io.Discard,
+			GOOS:            "darwin",
+		}).(*fallbackStore)
+
+		require.NoError(t, s.SetActiveRecord(t.Context(), Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-kr-keep",
+		}))
+
+		unlockShared, err := s.lockKeyringShared()
+		require.NoError(t, err)
+		unlocked := false
+		defer func() {
+			if !unlocked {
+				unlockShared()
+			}
+		}()
+
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error, 1)
+		go func() {
+			done <- s.SetActiveRecord(ctx, Record{
+				Provider: ProviderGemini,
+				Kind:     KindAPIKey,
+				APIKey:   "AIza-canceled",
+			})
+		}()
+
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+		unlockShared()
+		unlocked = true
+
+		gotErr := <-done
+		require.ErrorIs(t, gotErr, context.Canceled)
+
+		active, err := s.GetActive(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, active)
+		_, gErr := s.Get(t.Context(), ProviderGemini)
+		assert.ErrorIs(t, gErr, ErrNotFound)
+	})
 }

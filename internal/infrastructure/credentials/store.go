@@ -58,6 +58,24 @@ const (
 // ErrNotFound indicates that no credential exists for the requested provider.
 var ErrNotFound = errors.New("credential not found")
 
+// FallbackCleanupError indicates the credential was saved to the OS keyring,
+// but retiring the superseded fallback file copy failed (for example, due to a
+// malformed or read-only fallback file). Callers may treat the save as
+// committed while surfacing the cleanup warning so subsequent reads aren't
+// blocked silently.
+type FallbackCleanupError struct {
+	Provider string
+	Err      error
+}
+
+func (e *FallbackCleanupError) Error() string {
+	return fmt.Sprintf("saved credential for %q in keyring, but failed to retire superseded fallback file copy: %v", e.Provider, e.Err)
+}
+
+func (e *FallbackCleanupError) Unwrap() error {
+	return e.Err
+}
+
 const (
 	keyringIndexUser      = "index"
 	keyringActiveUser     = "active"
@@ -624,7 +642,7 @@ func (s *fallbackStore) setLocked(ctx context.Context, rec Record) error {
 	if s.file != nil && s.goos != osWindows {
 		if retireErr := s.file.retireRecordIfSuperseded(key, rec); retireErr != nil {
 			unlockShared()
-			return fmt.Errorf("saved credential for %q in keyring, but failed to retire superseded fallback file copy: %w", key, retireErr)
+			return &FallbackCleanupError{Provider: key, Err: retireErr}
 		}
 	}
 	unlockShared()
@@ -636,6 +654,11 @@ func (s *fallbackStore) setLocked(ctx context.Context, rec Record) error {
 func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 
 	key := normalizeProvider(rec.Provider)
 	if key == "" {
@@ -659,7 +682,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	if s.shouldUseFileDirectLocked() {
 		rec.WriteSeq, _ = s.nextWriteSeqLocked(ctx, key, "", ErrKeyringNotFound)
 		activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
-		return s.writeActiveRecordToFileLocked(rec, activeMeta, errors.New("keyring disabled"))
+		return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, errors.New("keyring disabled"))
 	}
 
 	unlockShared, lockErr := s.lockKeyringShared()
@@ -668,7 +691,13 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		rec.SupersedesKeyring = true
 		activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
 		activeMeta.SupersedesKeyring = true
-		return s.writeActiveRecordToFileLocked(rec, activeMeta, lockErr)
+		return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, lockErr)
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			unlockShared()
+			return err
+		}
 	}
 
 	prevRaw, prevGetErr := s.keyring.Get(ServiceName, providerKeyringUser(key))
@@ -679,7 +708,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 			rec.SupersedesKeyring = true
 			activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
 			activeMeta.SupersedesKeyring = true
-			return s.writeActiveRecordToFileLocked(rec, activeMeta, prevGetErr)
+			return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, prevGetErr)
 		}
 		return fmt.Errorf("read existing credential for %q: %w", key, prevGetErr)
 	}
@@ -702,7 +731,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		unlockShared()
 		rec.ObservedFileWriteID = ""
 		activeMeta.SupersedesKeyring = krActiveUnreadable
-		return s.writeActiveRecordToFileLocked(rec, activeMeta, setErr)
+		return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, setErr)
 	}
 
 	prevIdx, idxErr := s.loadKeyringIndexLocked()
@@ -723,7 +752,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		}
 		rec.ObservedFileWriteID = ""
 		activeMeta.SupersedesKeyring = krActiveUnreadable
-		return s.writeActiveRecordToFileLocked(rec, activeMeta, idxErr)
+		return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, idxErr)
 	}
 
 	if actErr := s.saveKeyringActiveLocked(key, activeTS, activeSeq, obsFileActiveID); actErr != nil {
@@ -743,7 +772,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		if s.file != nil && s.goos != osWindows {
 			rec.ObservedFileWriteID = ""
 			activeMeta.SupersedesKeyring = krActiveUnreadable
-			return s.writeActiveRecordToFileLocked(rec, activeMeta, actErr)
+			return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, actErr)
 		}
 		return actErr
 	}
@@ -751,7 +780,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	if s.file != nil && s.goos != osWindows {
 		if retireErr := s.file.retireRecordIfSuperseded(key, rec); retireErr != nil {
 			unlockShared()
-			return fmt.Errorf("saved credential for %q in keyring, but failed to retire superseded fallback file copy: %w", key, retireErr)
+			return &FallbackCleanupError{Provider: key, Err: retireErr}
 		}
 	}
 	unlockShared()
@@ -1342,14 +1371,14 @@ func (s *fallbackStore) writeRecordToFileLocked(ctx context.Context, rec Record,
 	return nil
 }
 
-func (s *fallbackStore) writeActiveRecordToFileLocked(rec Record, meta fileActiveMeta, cause error) error {
+func (s *fallbackStore) writeActiveRecordToFileLocked(ctx context.Context, rec Record, meta fileActiveMeta, cause error) error {
 	if s.goos == osWindows {
 		return fmt.Errorf("%w: keyring error: %v", ErrWindowsFileFallbackUnsupported, cause)
 	}
 	if s.file == nil {
 		return fmt.Errorf("keyring unavailable (%w) and credentials file path could not be resolved", cause)
 	}
-	if err := s.file.setActiveRecordWithMeta(rec, meta); err != nil {
+	if err := s.file.setActiveRecordWithMeta(ctx, rec, meta); err != nil {
 		return err
 	}
 	s.usedFile = true
@@ -1359,14 +1388,14 @@ func (s *fallbackStore) writeActiveRecordToFileLocked(rec Record, meta fileActiv
 	return nil
 }
 
-func (s *fallbackStore) setActiveFileLocked(_ context.Context, meta fileActiveMeta, cause error) error {
+func (s *fallbackStore) setActiveFileLocked(ctx context.Context, meta fileActiveMeta, cause error) error {
 	if s.goos == osWindows {
 		return fmt.Errorf("%w: keyring error: %v", ErrWindowsFileFallbackUnsupported, cause)
 	}
 	if s.file == nil {
 		return fmt.Errorf("keyring unavailable (%w) and credentials file path could not be resolved", cause)
 	}
-	if err := s.file.setActiveWithMeta(meta); err != nil {
+	if err := s.file.setActiveWithMeta(ctx, meta); err != nil {
 		return err
 	}
 	s.usedFile = true

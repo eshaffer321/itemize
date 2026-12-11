@@ -629,7 +629,13 @@ func TestRunInitCommand_ShadowWarningsAndNextSteps(t *testing.T) {
 				name:     "discovery error degrades gracefully",
 				cookie:   "sessionid=a; csrftoken=b",
 				discErr:  errors.New("disk error"),
-				wantText: "Next: connect a retailer",
+				wantText: "Next: run 'itemize doctor' to verify setup.",
+			},
+			{
+				name:     "monarch missing and discovery error avoids bogus retailer prompt",
+				cookie:   "",
+				discErr:  errors.New("disk error"),
+				wantText: "Next: export MONARCH_COOKIE (from app.monarch.com) and run 'itemize doctor'.",
 			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -679,6 +685,7 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 			Out:        &out,
 			ErrOut:     &errOut,
 			IsTerminal: func(io.Reader) bool { return true },
+			ProbeLocal: func(context.Context) []localprobe.Server { return nil },
 		}, nil, nil)
 		require.NoError(t, err)
 		assert.Equal(t, InitOutcomeCanceled, res.Outcome)
@@ -786,6 +793,11 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 
 	t.Run("OAuth back and quit on failure leave store clean", func(t *testing.T) {
 		store, svc := newTestInitStoreAndService(t)
+		require.NoError(t, svc.SaveActiveRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-keep",
+		}))
 		svc.RegisterProvider(&failingCLIAuthProvider{
 			name: credentials.ProviderOpenRouter,
 			waitFn: func(context.Context) (credentials.Record, error) {
@@ -796,18 +808,29 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		res, err := RunInitCommand(t.Context(), deps, nil, []string{"-no-browser"})
 		require.NoError(t, err)
 		assert.Equal(t, InitOutcomeCanceled, res.Outcome)
+
+		active, aErr := store.GetActive(t.Context())
+		require.NoError(t, aErr)
+		assert.Equal(t, credentials.ProviderOpenAI, active)
+		kept, gErr := store.Get(t.Context(), credentials.ProviderOpenAI)
+		require.NoError(t, gErr)
+		assert.Equal(t, "sk-keep", kept.APIKey)
+		_, orErr := store.Get(t.Context(), credentials.ProviderOpenRouter)
+		assert.ErrorIs(t, orErr, credentials.ErrNotFound)
+
 		assert.Equal(t, "OpenRouter", providerDisplayName(credentials.ProviderOpenRouter))
 		assert.Equal(t, "custom", providerDisplayName("custom"))
 	})
 
 	t.Run("detectShadowOverrides covers all provider model env and yaml overrides", func(t *testing.T) {
 		cases := []struct {
-			name     string
-			saved    credentials.Record
-			cfg      *config.Config
-			env      map[string]string
-			wantEnv  []string
-			wantYAML []string
+			name          string
+			saved         credentials.Record
+			expectedModel string
+			cfg           *config.Config
+			env           map[string]string
+			wantEnv       []string
+			wantYAML      []string
 		}{
 			{
 				name:     "anthropic env + yaml",
@@ -821,6 +844,13 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 				saved:   credentials.Record{Provider: credentials.ProviderAnthropic, Model: "claude-haiku-4-5"},
 				env:     map[string]string{"ANTHROPIC_MODEL": "claude-opus-4"},
 				wantEnv: []string{"ANTHROPIC_MODEL"},
+			},
+			{
+				name:          "anthropic api key empty saved model still flags ANTHROPIC_MODEL override",
+				saved:         credentials.Record{Provider: credentials.ProviderAnthropic},
+				expectedModel: "claude-haiku-4-5",
+				env:           map[string]string{"ANTHROPIC_MODEL": "claude-opus-4"},
+				wantEnv:       []string{"ANTHROPIC_MODEL"},
 			},
 			{
 				name:     "gemini yaml + env",
@@ -865,10 +895,23 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 				env:      map[string]string{},
 				wantYAML: []string{"openai.base_url", "openai.model"},
 			},
+			{
+				name:     "local ollama yaml base_url override",
+				saved:    credentials.Record{Provider: credentials.ProviderOllama, BaseURL: "http://localhost:11434/v1", Model: "llama3.2:latest"},
+				cfg:      &config.Config{FromConfigFile: true, OpenAI: config.OpenAIConfig{BaseURL: "http://localhost:22434/v1"}},
+				env:      map[string]string{},
+				wantYAML: []string{"openai.base_url"},
+			},
+			{
+				name:    "explicit matching CATEGORIZER_PROVIDER excludes unrelated provider env keys",
+				saved:   credentials.Record{Provider: credentials.ProviderOpenAI, Model: "gpt-6-luna"},
+				env:     map[string]string{"CATEGORIZER_PROVIDER": "openai", "ANTHROPIC_API_KEY": "sk-ant-unrelated", "OPENAI_API_KEY": "sk-oa-env"},
+				wantEnv: []string{"OPENAI_API_KEY"},
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				gotEnv, gotYAML := detectShadowOverrides(tc.cfg, tc.saved, func(k string) (string, bool) {
+				gotEnv, gotYAML := detectShadowOverrides(tc.cfg, tc.saved, tc.expectedModel, func(k string) (string, bool) {
 					v, ok := tc.env[k]
 					return v, ok
 				})
@@ -877,4 +920,100 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("pickLocalModel filters non-completion models and escapes model IDs in terminal output", func(t *testing.T) {
+		store, svc := newTestInitStoreAndService(t)
+		dirtyModel := "\x1b[31mllama3.2:3b\x1b[0m"
+		deps, out, _ := makeInitDeps(t, store, svc, "1\nnomic-embed-text:latest\n1\n", nil)
+		deps.ProbeLocal = func(context.Context) []localprobe.Server {
+			return []localprobe.Server{{
+				Kind:                localprobe.KindOllama,
+				Name:                "Ollama",
+				BaseURL:             localprobe.DefaultOllamaBaseURL,
+				Models:              []string{"nomic-embed-text:latest", dirtyModel},
+				NonCompletionModels: []string{"nomic-embed-text:latest"},
+				RecommendedModel:    dirtyModel,
+				CapabilitiesKnown:   true,
+				Reachable:           true,
+			}}
+		}
+		res, err := RunInitCommand(t.Context(), deps, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, InitOutcomeConfigured, res.Outcome)
+		text := out.String()
+		assert.Contains(t, text, "does not support chat completion")
+		assert.NotContains(t, text, "\x1b[31m")
+		assert.Contains(t, text, "\\x1b[31mllama3.2:3b\\x1b[0m")
+
+		saved, gErr := store.Get(t.Context(), credentials.ProviderOllama)
+		require.NoError(t, gErr)
+		assert.Equal(t, dirtyModel, saved.Model)
+
+		// Re-run with saved ANSI model active to verify Current: banner escapes it too.
+		deps2, out2, _ := makeInitDeps(t, store, svc, "q\n", nil)
+		deps2.ProbeLocal = func(context.Context) []localprobe.Server { return nil }
+		res2, err2 := RunInitCommand(t.Context(), deps2, nil, nil)
+		require.NoError(t, err2)
+		assert.Equal(t, InitOutcomeCanceled, res2.Outcome)
+		assert.Contains(t, out2.String(), `Current: ollama ("\x1b[31mllama3.2:3b\x1b[0m")`)
+		assert.NotContains(t, out2.String(), "\x1b[31m")
+	})
+
+	t.Run("printShadowWarning warns when YAML openai.base_url overrides saved local endpoint with matching models", func(t *testing.T) {
+		store, svc := newTestInitStoreAndService(t)
+		deps, out, _ := makeInitDeps(t, store, svc, "1\n1\n", nil)
+		deps.Config = &config.Config{
+			FromConfigFile: true,
+			OpenAI:         config.OpenAIConfig{BaseURL: "http://localhost:22434/v1"},
+		}
+		deps.ProbeLocal = func(context.Context) []localprobe.Server {
+			return []localprobe.Server{{
+				Kind:             localprobe.KindOllama,
+				Name:             "Ollama",
+				BaseURL:          localprobe.DefaultOllamaBaseURL,
+				Models:           []string{"llama3.2:latest"},
+				RecommendedModel: "llama3.2:latest",
+				Reachable:        true,
+			}}
+		}
+		res, err := RunInitCommand(t.Context(), deps, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, InitOutcomeConfigured, res.Outcome)
+		text := out.String()
+		assert.Contains(t, text, "Saved ollama endpoint")
+		assert.Contains(t, text, "openai.base_url")
+	})
+
+	t.Run("FallbackCleanupError after commit prints warning banner and completes setup", func(t *testing.T) {
+		baseStore, _ := newTestInitStoreAndService(t)
+		wrapStore := &initCleanupErrStore{
+			Store: baseStore,
+			err: &credentials.FallbackCleanupError{
+				Provider: credentials.ProviderOpenAI,
+				Err:      errors.New("chmod read-only"),
+			},
+		}
+		svc := authsvc.NewService(wrapStore, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		deps, out, _ := makeInitDeps(t, wrapStore, svc, "3\n2\n", []string{"sk-oa-cleanup"})
+		res, err := RunInitCommand(t.Context(), deps, nil, []string{"-no-browser"})
+		require.NoError(t, err)
+		assert.Equal(t, InitOutcomeConfigured, res.Outcome)
+		assert.Contains(t, out.String(), "retire superseded fallback file copy")
+		assert.Contains(t, out.String(), "Saved openai")
+	})
+}
+
+type initCleanupErrStore struct {
+	credentials.Store
+	err error
+}
+
+func (s *initCleanupErrStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
+	type activeSetter interface {
+		SetActiveRecord(context.Context, credentials.Record) error
+	}
+	if err := s.Store.(activeSetter).SetActiveRecord(ctx, rec); err != nil {
+		return err
+	}
+	return s.err
 }

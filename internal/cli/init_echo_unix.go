@@ -14,9 +14,8 @@ import (
 )
 
 // readTerminalSecretPlatform disables terminal ECHO synchronously before printing
-// the prompt, polls fd alongside a ctx-triggered self-pipe so Ctrl+C cancels
-// immediately without a background reader mutating terminal state after return,
-// and treats a zero-byte read (Ctrl+D at an empty line) as io.EOF.
+// the prompt, delegates to readSecretFD for cancellable reads with a single
+// terminal-mode owner, and restores the saved state only after the reader returns.
 func readTerminalSecretPlatform(ctx context.Context, fd int, writePrompt func()) (string, error) {
 	oldState, stateErr := term.GetState(fd)
 	if termios, err := unix.IoctlGetTermios(fd, ioctlReadTermios); err == nil {
@@ -36,17 +35,36 @@ func readTerminalSecretPlatform(ctx context.Context, fd int, writePrompt func())
 		writePrompt()
 	}
 
+	return readSecretFD(ctx, fd)
+}
+
+// readSecretFD polls fd alongside a ctx-triggered self-pipe so cancellation
+// wakes immediately without leaving a concurrent reader behind, and treats a
+// zero-byte read (Ctrl+D at an empty canonical line) as io.EOF.
+func readSecretFD(ctx context.Context, fd int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	rPipe, wPipe, pipeErr := os.Pipe()
-	var stopWatch func() bool
-	if pipeErr == nil {
-		stopWatch = context.AfterFunc(ctx, func() {
-			_ = wPipe.Close()
-		})
-		defer func() {
-			stopWatch()
-			_ = rPipe.Close()
-			_ = wPipe.Close()
-		}()
+	if pipeErr != nil {
+		return "", pipeErr
+	}
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = wPipe.Close()
+	})
+	defer func() {
+		stopWatch()
+		_ = rPipe.Close()
+		_ = wPipe.Close()
+	}()
+
+	pipeFD := rPipe.Fd()
+	if pipeFD > uintptr(math.MaxInt32) || fd > math.MaxInt32 {
+		return "", io.ErrUnexpectedEOF
+	}
+	pollFds := []unix.PollFd{
+		{Fd: int32(fd), Events: unix.POLLIN},
+		{Fd: int32(pipeFD), Events: unix.POLLIN},
 	}
 
 	var ret []byte
@@ -55,33 +73,24 @@ func readTerminalSecretPlatform(ctx context.Context, fd int, writePrompt func())
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		if pipeErr == nil {
-			pipeFD := rPipe.Fd()
-			if pipeFD <= uintptr(math.MaxInt32) && fd <= math.MaxInt32 {
-				pollFds := []unix.PollFd{
-					{Fd: int32(fd), Events: unix.POLLIN},
-					{Fd: int32(pipeFD), Events: unix.POLLIN},
-				}
-				for {
-					if err := ctx.Err(); err != nil {
-						return "", err
-					}
-					_, pErr := unix.Poll(pollFds, -1)
-					if pErr == syscall.EINTR {
-						continue
-					}
-					if pErr != nil {
-						return "", pErr
-					}
-					break
-				}
-				if pollFds[1].Revents != 0 || ctx.Err() != nil {
-					if err := ctx.Err(); err != nil {
-						return "", err
-					}
-					return "", context.Canceled
-				}
+		for {
+			if err := ctx.Err(); err != nil {
+				return "", err
 			}
+			_, pErr := unix.Poll(pollFds, -1)
+			if pErr == syscall.EINTR {
+				continue
+			}
+			if pErr != nil {
+				return "", pErr
+			}
+			break
+		}
+		if pollFds[1].Revents != 0 || ctx.Err() != nil {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			return "", context.Canceled
 		}
 
 		n, readErr := unix.Read(fd, buf[:])

@@ -48,15 +48,49 @@ const (
 
 // Server describes the discovery result for a single local LLM server.
 type Server struct {
-	Kind              Kind
-	Name              string
-	ProbeURL          string
-	BaseURL           string
-	Models            []string
-	RecommendedModel  string
-	CapabilitiesKnown bool
-	Reachable         bool
-	Err               error
+	Kind                Kind
+	Name                string
+	ProbeURL            string
+	BaseURL             string
+	Models              []string
+	NonCompletionModels []string
+	RecommendedModel    string
+	CapabilitiesKnown   bool
+	Reachable           bool
+	Err                 error
+}
+
+// SelectableModels returns discovered models excluding entries explicitly marked
+// by the server as non-completion (e.g. embedding-only models).
+func (s Server) SelectableModels() []string {
+	if !s.CapabilitiesKnown || len(s.NonCompletionModels) == 0 {
+		return append([]string(nil), s.Models...)
+	}
+	out := make([]string, 0, len(s.Models))
+	for _, m := range s.Models {
+		if !s.IsKnownNonCompletionModel(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// IsKnownNonCompletionModel reports whether model was explicitly advertised by
+// the server without completion capability.
+func (s Server) IsKnownNonCompletionModel(model string) bool {
+	if !s.CapabilitiesKnown {
+		return false
+	}
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return false
+	}
+	for _, m := range s.NonCompletionModels {
+		if m == trimmed || (s.Kind == KindOllama && !strings.Contains(trimmed, ":") && m == trimmed+":latest") {
+			return true
+		}
+	}
+	return false
 }
 
 // EndpointSpec configures a loopback endpoint to probe.
@@ -182,7 +216,7 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 		return srv
 	}
 
-	models, recommended, capsKnown, err := parseModels(spec.Kind, body)
+	models, nonCompletion, recommended, capsKnown, err := parseModels(spec.Kind, body)
 	if err != nil {
 		srv.Err = err
 		return srv
@@ -190,6 +224,7 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 
 	srv.Reachable = true
 	srv.Models = models
+	srv.NonCompletionModels = nonCompletion
 	srv.RecommendedModel = recommended
 	srv.CapabilitiesKnown = capsKnown
 	return srv
@@ -464,20 +499,20 @@ func loopbackDialControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-func parseModels(kind Kind, body []byte) (models []string, recommended string, capsKnown bool, err error) {
+func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recommended string, capsKnown bool, err error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
+		return nil, nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
 	}
 
 	switch kind {
 	case KindOllama:
 		modelsRaw, ok := raw["models"]
 		if !ok {
-			return nil, "", false, errors.New("unexpected Ollama response: missing models field")
+			return nil, nil, "", false, errors.New("unexpected Ollama response: missing models field")
 		}
 		if len(bytes.TrimSpace(modelsRaw)) == 0 || bytes.Equal(bytes.TrimSpace(modelsRaw), []byte("null")) {
-			return nil, "", false, nil
+			return nil, nil, "", false, nil
 		}
 		var entries []struct {
 			Name         string   `json:"name"`
@@ -485,7 +520,7 @@ func parseModels(kind Kind, body []byte) (models []string, recommended string, c
 			Capabilities []string `json:"capabilities"`
 		}
 		if err := json.Unmarshal(modelsRaw, &entries); err != nil {
-			return nil, "", false, fmt.Errorf("invalid Ollama models field: %w", err)
+			return nil, nil, "", false, fmt.Errorf("invalid Ollama models field: %w", err)
 		}
 		out := make([]string, 0, len(entries))
 		seen := make(map[string]struct{}, len(entries))
@@ -513,26 +548,28 @@ func parseModels(kind Kind, body []byte) (models []string, recommended string, c
 				}
 			case len(entry.Capabilities) == 0 && fallback == "":
 				fallback = id
+			case len(entry.Capabilities) > 0:
+				nonCompletion = append(nonCompletion, id)
 			}
 		}
 		if recommended == "" {
 			recommended = fallback
 		}
-		return out, recommended, capsKnown, nil
+		return out, nonCompletion, recommended, capsKnown, nil
 
 	case KindLMStudio:
 		dataRaw, ok := raw["data"]
 		if !ok {
-			return nil, "", false, errors.New("unexpected LM Studio response: missing data field")
+			return nil, nil, "", false, errors.New("unexpected LM Studio response: missing data field")
 		}
 		if len(bytes.TrimSpace(dataRaw)) == 0 || bytes.Equal(bytes.TrimSpace(dataRaw), []byte("null")) {
-			return nil, "", false, nil
+			return nil, nil, "", false, nil
 		}
 		var entries []struct {
 			ID string `json:"id"`
 		}
 		if err := json.Unmarshal(dataRaw, &entries); err != nil {
-			return nil, "", false, fmt.Errorf("invalid LM Studio data field: %w", err)
+			return nil, nil, "", false, fmt.Errorf("invalid LM Studio data field: %w", err)
 		}
 		out := make([]string, 0, len(entries))
 		seen := make(map[string]struct{}, len(entries))
@@ -550,10 +587,10 @@ func parseModels(kind Kind, body []byte) (models []string, recommended string, c
 		if len(out) > 0 {
 			recommended = out[0]
 		}
-		return out, recommended, false, nil
+		return out, nil, recommended, false, nil
 
 	default:
-		return nil, "", false, fmt.Errorf("unsupported local server kind %q", kind)
+		return nil, nil, "", false, fmt.Errorf("unsupported local server kind %q", kind)
 	}
 }
 

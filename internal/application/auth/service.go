@@ -137,6 +137,10 @@ func (s *Service) SaveActiveRecord(ctx context.Context, rec credentials.Record) 
 		return errors.New("credential store does not support atomic save and activation")
 	}
 	if err := atomicStore.SetActiveRecord(ctx, rec); err != nil {
+		var cleanupErr *credentials.FallbackCleanupError
+		if errors.As(err, &cleanupErr) && s.logger != nil {
+			s.logger.Info("saved AI credential", "provider", rec.Provider, "store", s.store.BackendName())
+		}
 		return err
 	}
 	if s.logger != nil {

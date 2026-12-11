@@ -555,6 +555,11 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		assert.True(t, res.Reachable)
 		assert.NoError(t, res.Err)
 		assert.Equal(t, []string{"laya:latest", "nomic-embed-text:latest", "llama3.2:3b"}, res.Models)
+		assert.Equal(t, []string{"laya:latest", "nomic-embed-text:latest"}, res.NonCompletionModels)
+		assert.Equal(t, []string{"llama3.2:3b"}, res.SelectableModels())
+		assert.True(t, res.IsKnownNonCompletionModel("laya:latest"))
+		assert.True(t, res.IsKnownNonCompletionModel("nomic-embed-text"))
+		assert.False(t, res.IsKnownNonCompletionModel("llama3.2:3b"))
 		assert.Equal(t, "llama3.2:3b", res.RecommendedModel)
 		assert.True(t, res.CapabilitiesKnown)
 	})
@@ -577,6 +582,9 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		assert.True(t, res.Reachable)
 		assert.NoError(t, res.Err)
 		assert.Equal(t, []string{"nomic-embed-text:latest"}, res.Models)
+		assert.Equal(t, []string{"nomic-embed-text:latest"}, res.NonCompletionModels)
+		assert.Empty(t, res.SelectableModels())
+		assert.True(t, res.IsKnownNonCompletionModel("nomic-embed-text:latest"))
 		assert.Equal(t, "", res.RecommendedModel)
 		assert.True(t, res.CapabilitiesKnown)
 	})
@@ -599,8 +607,20 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		}, Options{})
 		assert.True(t, res.Reachable)
 		assert.NoError(t, res.Err)
+		assert.Empty(t, res.NonCompletionModels)
+		assert.Equal(t, []string{"nomic-embed-text:latest", "llama3.2:3b"}, res.SelectableModels())
+		assert.False(t, res.IsKnownNonCompletionModel("nomic-embed-text:latest"))
 		assert.Equal(t, "llama3.2:3b", res.RecommendedModel)
 		assert.True(t, res.CapabilitiesKnown)
+	})
+
+	t.Run("unknown capabilities keep all models selectable", func(t *testing.T) {
+		srv := Server{
+			Kind:   KindLMStudio,
+			Models: []string{"qwen2.5-7b"},
+		}
+		assert.Equal(t, []string{"qwen2.5-7b"}, srv.SelectableModels())
+		assert.False(t, srv.IsKnownNonCompletionModel("qwen2.5-7b"))
 	})
 }
 

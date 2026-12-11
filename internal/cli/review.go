@@ -19,6 +19,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"golang.org/x/term"
 )
 
 // maxPickList caps how many category matches are listed at once.
@@ -50,14 +51,11 @@ func isReaderTerminal(r io.Reader) bool {
 	if !ok {
 		return false
 	}
-	info, err := f.Stat()
-	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+	fd, ok := fileFD(f)
+	if !ok {
 		return false
 	}
-	if null, nerr := os.Stat(os.DevNull); nerr == nil && os.SameFile(info, null) {
-		return false
-	}
-	return true
+	return term.IsTerminal(fd)
 }
 
 // ConfigureReview installs the terminal reviewer on opts when -interactive or

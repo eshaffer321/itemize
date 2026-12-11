@@ -53,6 +53,7 @@ type BackendSpec struct {
 	IsConfigured          func(cfg *config.Config) bool
 	IsConfiguredWithStore func(cfg *config.Config, store credentials.Store) bool
 	Build                 func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error)
+	BuildFromRecord       func(rec credentials.Record, logger *slog.Logger) (DiagnosticBackend, string, error)
 	FixHint               func(cfg *config.Config) string
 }
 
@@ -77,8 +78,9 @@ var backendSpecs = []BackendSpec{
 			_, isCustom, err := resolveOpenAIBaseURL(openBaseURLRaw, false)
 			return isCustom || err != nil
 		},
-		Build:   buildOpenAIBackendWithSource,
-		FixHint: openAIFixHint,
+		Build:           buildOpenAIBackendWithSource,
+		BuildFromRecord: buildOpenAIBackendFromRecord,
+		FixHint:         openAIFixHint,
 	},
 	{
 		Name:       providerAnthropic,
@@ -87,10 +89,11 @@ var backendSpecs = []BackendSpec{
 			return anthropicAPIKey(cfg) != ""
 		},
 		IsConfiguredWithStore: func(cfg *config.Config, store credentials.Store) bool {
-			anthKey, _, _ := anthropicConfigWithStore(cfg, store)
+			anthKey, _, _, _ := anthropicConfigWithStore(cfg, store)
 			return anthKey != ""
 		},
-		Build: buildAnthropicBackendWithSource,
+		Build:           buildAnthropicBackendWithSource,
+		BuildFromRecord: buildAnthropicBackendFromRecord,
 		FixHint: func(*config.Config) string {
 			return `export ANTHROPIC_API_KEY="sk-ant-..."`
 		},
@@ -120,7 +123,8 @@ var backendSpecs = []BackendSpec{
 			key, _, _, rec := openRouterConfigWithStore(cfg, store)
 			return key != "" || (rec != nil && rec.HasSecret())
 		},
-		Build: buildOpenRouterBackendWithSource,
+		Build:           buildOpenRouterBackendWithSource,
+		BuildFromRecord: buildOpenRouterBackendFromRecord,
 		FixHint: func(*config.Config) string {
 			return "run 'itemize auth login openrouter' or set OPENROUTER_API_KEY"
 		},
@@ -135,7 +139,8 @@ var backendSpecs = []BackendSpec{
 			key, _, _, _ := geminiConfigWithStore(cfg, store)
 			return key != ""
 		},
-		Build: buildGeminiBackendWithSource,
+		Build:           buildGeminiBackendWithSource,
+		BuildFromRecord: buildGeminiBackendFromRecord,
 		FixHint: func(*config.Config) string {
 			return `export GEMINI_API_KEY="AIza..." (create a free key at https://aistudio.google.com/apikey)`
 		},
@@ -183,6 +188,9 @@ var backendSpecs = []BackendSpec{
 		Build: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 			return buildLocalBackendWithSource(providerOllama, localprobe.DefaultOllamaBaseURL, cfg, store, logger)
 		},
+		BuildFromRecord: func(rec credentials.Record, logger *slog.Logger) (DiagnosticBackend, string, error) {
+			return buildLocalBackendFromRecord(providerOllama, localprobe.DefaultOllamaBaseURL, rec, logger)
+		},
 		FixHint: func(*config.Config) string {
 			return localBackendFixHint
 		},
@@ -198,6 +206,9 @@ var backendSpecs = []BackendSpec{
 		},
 		Build: func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 			return buildLocalBackendWithSource(providerLMStudio, localprobe.DefaultLMStudioBaseURL, cfg, store, logger)
+		},
+		BuildFromRecord: func(rec credentials.Record, logger *slog.Logger) (DiagnosticBackend, string, error) {
+			return buildLocalBackendFromRecord(providerLMStudio, localprobe.DefaultLMStudioBaseURL, rec, logger)
 		},
 		FixHint: func(*config.Config) string {
 			return localBackendFixHint
@@ -354,7 +365,7 @@ func savedOpenAIKeyMatchesEndpoint(effectiveBaseURLRaw, savedBaseURLRaw string) 
 		u1.RawQuery == u2.RawQuery
 }
 
-func anthropicConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource string, rec *credentials.Record) {
+func anthropicConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource, baseURL string, rec *credentials.Record) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
@@ -364,9 +375,25 @@ func anthropicConfigWithStore(cfg *config.Config, store credentials.Store) (apiK
 		if apiKey == "" && rec != nil && strings.TrimSpace(rec.APIKey) != "" {
 			apiKey = strings.TrimSpace(rec.APIKey)
 			keySource = CredentialSourceAuthStore
+			if strings.TrimSpace(rec.BaseURL) != "" {
+				baseURL = strings.TrimSpace(rec.BaseURL)
+			}
 		}
 	}
-	return apiKey, keySource, rec
+	return apiKey, keySource, baseURL, rec
+}
+
+func newOpenAIBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(baseURLRaw, apiKey != "")
+	if urlErr != nil {
+		return nil, "verify the OpenAI base URL is a valid http:// or https:// URL", urlErr
+	}
+	if apiKey == "" && !isCustomBaseURL {
+		return nil, "enter a valid OpenAI API key from https://platform.openai.com/api-keys", errors.New("missing OpenAI API key")
+	}
+	raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL)
+	return newChatDiagnosticBackend(providerOpenAI, modelOrDefault(model, categorizer.DefaultModel), raw, logger, apiKey != ""),
+		"verify your OpenAI API key at https://platform.openai.com/api-keys", nil
 }
 
 func buildOpenAIBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -375,26 +402,27 @@ func buildOpenAIBackendWithSource(cfg *config.Config, store credentials.Store, l
 	}
 	openKey, keySource, openBaseURLRaw, baseURLSource, rec := openAIConfigWithStore(cfg, store)
 
-	baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(openBaseURLRaw, openKey != "")
-	if urlErr != nil {
-		return nil, nil, "", urlErr
-	}
-	if openKey == "" && !isCustomBaseURL {
-		return nil, nil, "", errMissingKey(providerOpenAI)
-	}
-
-	source := keySource
-	if openKey == "" {
-		source = baseURLSource
-	}
-
 	storeModel := ""
 	if rec != nil {
 		storeModel = rec.Model
 	}
 	model := resolveModelPrecedence(cfg, "OPENAI_MODEL", cfg.OpenAI.Model, storeModel, categorizer.DefaultModel)
-	raw := openaiclient.NewClientWithBaseURL(openKey, baseURL)
-	return newChatDiagnosticBackend(providerOpenAI, model, raw, logger, openKey != ""), nil, source, nil
+	b, _, err := newOpenAIBackend(openKey, openBaseURLRaw, model, logger)
+	if err != nil {
+		if openKey == "" && strings.Contains(err.Error(), "missing OpenAI API key") {
+			return nil, nil, "", errMissingKey(providerOpenAI)
+		}
+		return nil, nil, "", err
+	}
+	source := keySource
+	if openKey == "" {
+		source = baseURLSource
+	}
+	return b, nil, source, nil
+}
+
+func buildOpenAIBackendFromRecord(rec credentials.Record, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	return newOpenAIBackend(strings.TrimSpace(rec.APIKey), strings.TrimSpace(rec.BaseURL), rec.Model, logger)
 }
 
 func buildOpenAIDecisionsBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -422,11 +450,30 @@ func buildOpenAIDecisionsBackendWithSource(cfg *config.Config, store credentials
 	return client, nil, source, nil
 }
 
+func newAnthropicBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	if apiKey == "" {
+		return nil, "enter a valid Anthropic API key from https://platform.claude.com/settings/keys", errors.New("missing Anthropic API key")
+	}
+	if baseURLRaw != "" {
+		if _, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
+			Label:              "Anthropic base URL",
+			SecretLabel:        "Anthropic API key",
+			HasSecret:          true,
+			DisallowRemoteHTTP: true,
+		}); urlErr != nil {
+			return nil, "verify the saved Anthropic base URL", urlErr
+		}
+	}
+	raw := anthropicclient.NewClientWithBaseURL(apiKey, baseURLRaw)
+	return newChatDiagnosticBackend(providerAnthropic, modelOrDefault(model, defaultAnthropicModel), raw, logger, true),
+		"verify your Anthropic API key at https://platform.claude.com/settings/keys", nil
+}
+
 func buildAnthropicBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	anthKey, keySource, rec := anthropicConfigWithStore(cfg, store)
+	anthKey, keySource, baseURLRaw, rec := anthropicConfigWithStore(cfg, store)
 	if anthKey == "" {
 		return nil, nil, "", errMissingKey(providerAnthropic)
 	}
@@ -435,8 +482,15 @@ func buildAnthropicBackendWithSource(cfg *config.Config, store credentials.Store
 		storeModel = rec.Model
 	}
 	model := resolveModelPrecedence(cfg, "ANTHROPIC_MODEL", cfg.Anthropic.Model, storeModel, defaultAnthropicModel)
-	raw := anthropicclient.NewClient(anthKey)
-	return newChatDiagnosticBackend(providerAnthropic, model, raw, logger, true), nil, keySource, nil
+	b, _, err := newAnthropicBackend(anthKey, baseURLRaw, model, logger)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return b, nil, keySource, nil
+}
+
+func buildAnthropicBackendFromRecord(rec credentials.Record, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	return newAnthropicBackend(strings.TrimSpace(rec.APIKey), strings.TrimSpace(rec.BaseURL), rec.Model, logger)
 }
 
 func buildChatGPTBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
@@ -479,6 +533,30 @@ func openRouterConfigWithStore(cfg *config.Config, store credentials.Store) (api
 	return apiKey, keySource, baseURL, rec
 }
 
+func newOpenRouterBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	if apiKey == "" {
+		return nil, "run 'itemize auth login openrouter' or enter a valid OpenRouter API key", errors.New("missing OpenRouter API key")
+	}
+	if baseURLRaw != "" {
+		if _, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
+			Label:              "OpenRouter base URL",
+			SecretLabel:        "OpenRouter API key",
+			HasSecret:          true,
+			DisallowRemoteHTTP: true,
+		}); urlErr != nil {
+			return nil, "verify the saved OpenRouter base URL", urlErr
+		}
+	}
+	resolvedModel := modelOrDefault(model, openrouterclient.DefaultModel)
+	raw := openrouterclient.NewClientWithOptions(apiKey, openrouterclient.ClientOptions{
+		BaseURL: baseURLRaw,
+		Model:   resolvedModel,
+		Logger:  logger,
+	})
+	return newChatDiagnosticBackend(providerOpenRouter, resolvedModel, raw, logger, true),
+		"verify your OpenRouter key or run 'itemize auth login openrouter'", nil
+}
+
 func buildOpenRouterBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -492,12 +570,19 @@ func buildOpenRouterBackendWithSource(cfg *config.Config, store credentials.Stor
 		storeModel = rec.Model
 	}
 	model := resolveModelPrecedence(cfg, "OPENROUTER_MODEL", cfg.OpenRouter.Model, storeModel, openrouterclient.DefaultModel)
-	raw := openrouterclient.NewClientWithOptions(apiKey, openrouterclient.ClientOptions{
-		BaseURL: baseURL,
-		Model:   model,
-		Logger:  logger,
-	})
-	return newChatDiagnosticBackend(providerOpenRouter, model, raw, logger, true), nil, keySource, nil
+	b, _, err := newOpenRouterBackend(apiKey, baseURL, model, logger)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return b, nil, keySource, nil
+}
+
+func buildOpenRouterBackendFromRecord(rec credentials.Record, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	apiKey := strings.TrimSpace(rec.APIKey)
+	if apiKey == "" {
+		apiKey = strings.TrimSpace(rec.AccessToken)
+	}
+	return newOpenRouterBackend(apiKey, strings.TrimSpace(rec.BaseURL), rec.Model, logger)
 }
 
 func geminiConfigWithStore(cfg *config.Config, store credentials.Store) (apiKey, keySource, baseURL string, rec *credentials.Record) {
@@ -532,6 +617,21 @@ func resolveGeminiBaseURL(baseURLRaw string) (string, error) {
 	})
 }
 
+func newGeminiBackend(apiKey, baseURLRaw, model string, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	if apiKey == "" {
+		return nil, "enter a valid Google AI Studio API key from https://aistudio.google.com/apikey", errors.New("missing Gemini API key")
+	}
+	baseURL, urlErr := resolveGeminiBaseURL(baseURLRaw)
+	if urlErr != nil {
+		return nil, "verify the saved Gemini base URL", urlErr
+	}
+	raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL).
+		WithTimeout(geminiChatTimeout).
+		WithProvider("Gemini")
+	return newChatDiagnosticBackend(providerGemini, modelOrDefault(model, defaultGeminiModel), raw, logger, true),
+		"verify your Google AI Studio API key at https://aistudio.google.com/apikey", nil
+}
+
 func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -540,19 +640,20 @@ func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, l
 	if apiKey == "" {
 		return nil, nil, "", errMissingKey(providerGemini)
 	}
-	baseURL, urlErr := resolveGeminiBaseURL(baseURLRaw)
-	if urlErr != nil {
-		return nil, nil, "", urlErr
-	}
 	storeModel := ""
 	if rec != nil {
 		storeModel = rec.Model
 	}
 	model := resolveModelPrecedence(cfg, "GEMINI_MODEL", cfg.Gemini.Model, storeModel, defaultGeminiModel)
-	raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL).
-		WithTimeout(geminiChatTimeout).
-		WithProvider("Gemini")
-	return newChatDiagnosticBackend(providerGemini, model, raw, logger, true), nil, keySource, nil
+	b, _, err := newGeminiBackend(apiKey, baseURLRaw, model, logger)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return b, nil, keySource, nil
+}
+
+func buildGeminiBackendFromRecord(rec credentials.Record, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	return newGeminiBackend(strings.TrimSpace(rec.APIKey), strings.TrimSpace(rec.BaseURL), rec.Model, logger)
 }
 
 const localBackendFixHint = "set OPENAI_MODEL=<local-model> (or openai.model in config.yaml)"
@@ -564,6 +665,25 @@ func isLocalStoreRecordConfigured(rec *credentials.Record) bool {
 	return rec.Kind == credentials.KindLocal ||
 		strings.TrimSpace(rec.Model) != "" ||
 		strings.TrimSpace(rec.BaseURL) != ""
+}
+
+func newLocalBackend(provider, defaultBaseURL, baseURLRaw, baseURLLabel, model string, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	if baseURLRaw == "" {
+		baseURLRaw = defaultBaseURL
+	}
+	baseURL, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
+		Label: baseURLLabel,
+	})
+	if urlErr != nil {
+		return nil, fmt.Sprintf("enter a valid local %s URL", provider), urlErr
+	}
+	trimmedModel := strings.TrimSpace(model)
+	if trimmedModel == "" {
+		return nil, fmt.Sprintf("enter a local model name for %s", provider), fmt.Errorf("%s requires a local model name", provider)
+	}
+	raw := openaiclient.NewClientWithBaseURL("", baseURL)
+	return newChatDiagnosticBackend(provider, trimmedModel, raw, logger, false),
+		fmt.Sprintf("verify %s is running and serving model %q", baseURL, trimmedModel), nil
 }
 
 // buildLocalBackendWithSource constructs a keyless OpenAI-compatible client for
@@ -591,18 +711,9 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 		baseURLRaw = strings.TrimSpace(rec.BaseURL)
 		baseURLSource = CredentialSourceAuthStore
 	}
-	if baseURLRaw == "" {
-		baseURLRaw = defaultBaseURL
-	}
 	label := "OPENAI_BASE_URL"
 	if baseURLSource == CredentialSourceAuthStore {
 		label = fmt.Sprintf("saved %s base URL (Record.BaseURL)", provider)
-	}
-	baseURL, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
-		Label: label,
-	})
-	if urlErr != nil {
-		return nil, nil, "", urlErr
 	}
 
 	storeModel := ""
@@ -614,9 +725,22 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 		return nil, nil, "", fmt.Errorf("CATEGORIZER_PROVIDER=%s requires a local model name — %s", provider, localBackendFixHint)
 	}
 
-	source := effectiveCredentialSource(provider, cfg, store)
-	raw := openaiclient.NewClientWithBaseURL("", baseURL)
-	return newChatDiagnosticBackend(provider, model, raw, logger, false), nil, source, nil
+	b, _, err := newLocalBackend(provider, defaultBaseURL, baseURLRaw, label, model, logger)
+	if err != nil {
+		return nil, nil, "", err
+	}
+	return b, nil, effectiveCredentialSource(provider, cfg, store), nil
+}
+
+func buildLocalBackendFromRecord(provider, defaultBaseURL string, rec credentials.Record, logger *slog.Logger) (DiagnosticBackend, string, error) {
+	return newLocalBackend(
+		provider,
+		defaultBaseURL,
+		strings.TrimSpace(rec.BaseURL),
+		fmt.Sprintf("saved %s base URL (Record.BaseURL)", provider),
+		rec.Model,
+		logger,
+	)
 }
 
 func resolveLocalModelPrecedence(cfg *config.Config, storeModel string) string {
@@ -764,152 +888,23 @@ func ResolveBackendWithStore(cfg *config.Config, store credentials.Store, logger
 }
 
 // ResolveRecordBackend constructs a DiagnosticBackend strictly from rec without
-// reading process environment variables or config.yaml. It is used to verify
-// candidate credentials before saving them to credentials.Store.
+// reading process environment variables or config.yaml, routing through
+// backendSpecs so client construction, URL validation, and defaults share one source.
 func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendResolution, error) {
 	provider := strings.ToLower(strings.TrimSpace(rec.Provider))
-	switch provider {
-	case providerOpenAI:
-		apiKey := strings.TrimSpace(rec.APIKey)
-		baseURLRaw := strings.TrimSpace(rec.BaseURL)
-		baseURL, isCustomBaseURL, urlErr := resolveOpenAIBaseURL(baseURLRaw, apiKey != "")
-		if urlErr != nil {
-			return BackendResolution{
-				FixHint: "verify the OpenAI base URL is a valid http:// or https:// URL",
-			}, urlErr
-		}
-		if apiKey == "" && !isCustomBaseURL {
-			return BackendResolution{
-				FixHint: "enter a valid OpenAI API key from https://platform.openai.com/api-keys",
-			}, errors.New("missing OpenAI API key")
-		}
-		model := modelOrDefault(rec.Model, categorizer.DefaultModel)
-		raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL)
-		return BackendResolution{
-			Backend: newChatDiagnosticBackend(providerOpenAI, model, raw, logger, apiKey != ""),
-			FixHint: "verify your OpenAI API key at https://platform.openai.com/api-keys",
-			Source:  CredentialSourceAuthStore,
-		}, nil
-
-	case providerAnthropic:
-		apiKey := strings.TrimSpace(rec.APIKey)
-		if apiKey == "" {
-			return BackendResolution{
-				FixHint: "enter a valid Anthropic API key from https://platform.claude.com/settings/keys",
-			}, errors.New("missing Anthropic API key")
-		}
-		baseURLRaw := strings.TrimSpace(rec.BaseURL)
-		if baseURLRaw != "" {
-			if _, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
-				Label:              "Anthropic base URL",
-				SecretLabel:        "Anthropic API key",
-				HasSecret:          true,
-				DisallowRemoteHTTP: true,
-			}); urlErr != nil {
-				return BackendResolution{
-					FixHint: "verify the saved Anthropic base URL",
-				}, urlErr
-			}
-		}
-		model := modelOrDefault(rec.Model, defaultAnthropicModel)
-		raw := anthropicclient.NewClientWithBaseURL(apiKey, baseURLRaw)
-		return BackendResolution{
-			Backend: newChatDiagnosticBackend(providerAnthropic, model, raw, logger, true),
-			FixHint: "verify your Anthropic API key at https://platform.claude.com/settings/keys",
-			Source:  CredentialSourceAuthStore,
-		}, nil
-
-	case providerOpenRouter:
-		apiKey := strings.TrimSpace(rec.APIKey)
-		if apiKey == "" {
-			apiKey = strings.TrimSpace(rec.AccessToken)
-		}
-		if apiKey == "" {
-			return BackendResolution{
-				FixHint: "run 'itemize auth login openrouter' or enter a valid OpenRouter API key",
-			}, errors.New("missing OpenRouter API key")
-		}
-		baseURLRaw := strings.TrimSpace(rec.BaseURL)
-		if baseURLRaw != "" {
-			if _, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
-				Label:              "OpenRouter base URL",
-				SecretLabel:        "OpenRouter API key",
-				HasSecret:          true,
-				DisallowRemoteHTTP: true,
-			}); urlErr != nil {
-				return BackendResolution{
-					FixHint: "verify the saved OpenRouter base URL",
-				}, urlErr
-			}
-		}
-		model := modelOrDefault(rec.Model, openrouterclient.DefaultModel)
-		raw := openrouterclient.NewClientWithOptions(apiKey, openrouterclient.ClientOptions{
-			BaseURL: baseURLRaw,
-			Model:   model,
-			Logger:  logger,
-		})
-		return BackendResolution{
-			Backend: newChatDiagnosticBackend(providerOpenRouter, model, raw, logger, true),
-			FixHint: "verify your OpenRouter key or run 'itemize auth login openrouter'",
-			Source:  CredentialSourceAuthStore,
-		}, nil
-
-	case providerGemini:
-		apiKey := strings.TrimSpace(rec.APIKey)
-		if apiKey == "" {
-			return BackendResolution{
-				FixHint: "enter a valid Google AI Studio API key from https://aistudio.google.com/apikey",
-			}, errors.New("missing Gemini API key")
-		}
-		baseURL, urlErr := resolveGeminiBaseURL(rec.BaseURL)
-		if urlErr != nil {
-			return BackendResolution{
-				FixHint: "verify the saved Gemini base URL",
-			}, urlErr
-		}
-		model := modelOrDefault(rec.Model, defaultGeminiModel)
-		raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL).
-			WithTimeout(geminiChatTimeout).
-			WithProvider("Gemini")
-		return BackendResolution{
-			Backend: newChatDiagnosticBackend(providerGemini, model, raw, logger, true),
-			FixHint: "verify your Google AI Studio API key at https://aistudio.google.com/apikey",
-			Source:  CredentialSourceAuthStore,
-		}, nil
-
-	case providerOllama, providerLMStudio:
-		baseURLRaw := strings.TrimSpace(rec.BaseURL)
-		if baseURLRaw == "" {
-			if provider == providerOllama {
-				baseURLRaw = localprobe.DefaultOllamaBaseURL
-			} else {
-				baseURLRaw = localprobe.DefaultLMStudioBaseURL
-			}
-		}
-		baseURL, urlErr := httpsec.SecureEndpointURL(baseURLRaw, "", httpsec.EndpointOptions{
-			Label: fmt.Sprintf("saved %s base URL (Record.BaseURL)", provider),
-		})
-		if urlErr != nil {
-			return BackendResolution{
-				FixHint: fmt.Sprintf("enter a valid local %s URL", provider),
-			}, urlErr
-		}
-		model := strings.TrimSpace(rec.Model)
-		if model == "" {
-			return BackendResolution{
-				FixHint: fmt.Sprintf("enter a local model name for %s", provider),
-			}, fmt.Errorf("%s requires a local model name", provider)
-		}
-		raw := openaiclient.NewClientWithBaseURL("", baseURL)
-		return BackendResolution{
-			Backend: newChatDiagnosticBackend(provider, model, raw, logger, false),
-			FixHint: fmt.Sprintf("verify %s is running and serving model %q", baseURL, model),
-			Source:  CredentialSourceAuthStore,
-		}, nil
-
-	default:
+	spec, ok := findBackendSpec(backendSpecs, provider)
+	if !ok || spec.BuildFromRecord == nil {
 		return BackendResolution{}, fmt.Errorf("unsupported credential provider %q for direct validation", strings.TrimSpace(rec.Provider))
 	}
+	b, fixHint, err := spec.BuildFromRecord(rec, logger)
+	if err != nil {
+		return BackendResolution{FixHint: fixHint}, err
+	}
+	return BackendResolution{
+		Backend: b,
+		FixHint: fixHint,
+		Source:  CredentialSourceAuthStore,
+	}, nil
 }
 
 // CategorizerFixHint returns an actionable troubleshooting hint for the
@@ -1077,7 +1072,7 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 		}
 		return CredentialSourceConfig
 	case providerAnthropic:
-		_, keySource, _ := anthropicConfigWithStore(cfg, store)
+		_, keySource, _, _ := anthropicConfigWithStore(cfg, store)
 		if keySource != "" {
 			return keySource
 		}

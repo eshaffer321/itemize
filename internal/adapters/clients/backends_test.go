@@ -1743,6 +1743,54 @@ func TestResolveRecordBackend(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("anthropic store record honors BaseURL consistently across SelectBackendWithStore and ResolveRecordBackend", func(t *testing.T) {
+		clearLLMEnv(t)
+		var healthHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				healthHits.Add(1)
+				_, _ = w.Write([]byte(`{"data":[]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		baseURL := srv.URL + "/v1"
+		rec := credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-test",
+			BaseURL:  baseURL,
+		}
+		store := credentials.NewStore(credentials.StoreOptions{Keyring: credentials.NewMemoryKeyring()})
+		require.NoError(t, store.Set(t.Context(), rec))
+		require.NoError(t, store.SetActive(t.Context(), rec.Provider))
+
+		directRes, err := ResolveRecordBackend(rec, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, baseURL, directRes.Backend.Endpoint())
+		require.NoError(t, directRes.Backend.HealthCheck(t.Context()))
+
+		storeRes, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, baseURL, storeRes.Backend.Endpoint())
+		require.NoError(t, storeRes.Backend.HealthCheck(t.Context()))
+		assert.Equal(t, CredentialSourceAuthStore, storeRes.Source)
+		assert.Equal(t, int32(2), healthHits.Load())
+	})
+
+	t.Run("backendSpecs BuildFromRecord table matches supported providers", func(t *testing.T) {
+		for _, spec := range backendSpecs {
+			switch spec.Name {
+			case providerOpenAI, providerAnthropic, providerOpenRouter, providerGemini, providerOllama, providerLMStudio:
+				assert.NotNil(t, spec.BuildFromRecord, "spec %s should register BuildFromRecord", spec.Name)
+			case providerChatGPT, providerOpenAIDecisions, providerClaudeCLI:
+				assert.Nil(t, spec.BuildFromRecord)
+			}
+		}
+	})
 }
 
 func TestDefaultNoLLMHints_LeadWithInit(t *testing.T) {

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -271,6 +272,10 @@ func TestConfigureReview(t *testing.T) {
 func TestStdinIsTerminal_NotATTYInTests(t *testing.T) {
 	assert.False(t, StdinIsTerminal(), "go test does not attach a terminal to stdin")
 	assert.False(t, isReaderTerminal(strings.NewReader("x")))
+	if f, err := os.Open("/dev/zero"); err == nil {
+		defer f.Close()
+		assert.False(t, isReaderTerminal(f), "non-TTY character device must not be treated as a terminal")
+	}
 	assert.True(t, HasVerboseFlag([]string{"-days", "7", "-verbose"}))
 	assert.True(t, HasVerboseFlag([]string{"--verbose=1"}))
 	assert.False(t, HasVerboseFlag([]string{"-days", "7"}))

@@ -912,6 +912,18 @@ type nonAtomicStore struct {
 	credentials.Store
 }
 
+type cleanupErrStore struct {
+	credentials.Store
+	cleanupErr error
+}
+
+func (s *cleanupErrStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
+	if err := s.Store.(activeRecordSetter).SetActiveRecord(ctx, rec); err != nil {
+		return err
+	}
+	return s.cleanupErr
+}
+
 func TestService_SaveActiveRecord(t *testing.T) {
 	t.Run("atomically saves and activates credential record", func(t *testing.T) {
 		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
@@ -976,4 +988,48 @@ func TestService_SaveActiveRecord(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "does not support atomic save")
 	})
+
+	t.Run("accepts nil context, propagates FallbackCleanupError after logging saved credential", func(t *testing.T) {
+		var logBuf syncSafeBuffer
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		cleanupErr := &credentials.FallbackCleanupError{
+			Provider: credentials.ProviderOpenAI,
+			Err:      errors.New("chmod read-only"),
+		}
+		wrapSvc := NewService(&cleanupErrStore{Store: store, cleanupErr: cleanupErr}, slog.New(slog.NewTextHandler(&logBuf, nil)))
+
+		//nolint:staticcheck // intentionally testing nil context fallback
+		err := wrapSvc.SaveActiveRecord(nil, credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-saved-despite-cleanup",
+		})
+		var gotCleanup *credentials.FallbackCleanupError
+		require.ErrorAs(t, err, &gotCleanup)
+		assert.Contains(t, logBuf.String(), "saved AI credential")
+
+		gotRec, gErr := store.Get(t.Context(), credentials.ProviderOpenAI)
+		require.NoError(t, gErr)
+		assert.Equal(t, "sk-saved-despite-cleanup", gotRec.APIKey)
+
+		_ = svc
+	})
+}
+
+type syncSafeBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *syncSafeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *syncSafeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
 }

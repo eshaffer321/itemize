@@ -16,6 +16,7 @@ import (
 	"time"
 
 	targetgo "github.com/daslicious/target-go"
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -1109,9 +1110,22 @@ func TestCheckLLMRecord(t *testing.T) {
 			BaseURL:  srv.URL + "/v1",
 			Model:    "missing-model",
 		}, nil, localprobe.Options{})
-		require.NoError(t, err)
-		require.Len(t, status.Warnings, 1)
-		assert.Contains(t, status.Warnings[0], "not found on Ollama")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found on Ollama")
+		assert.Contains(t, status.FixHint, "llama3.2:latest")
+
+		// Non-strict mode used by doctor continues to surface a warning rather than failing.
+		res, resErr := clients.ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  srv.URL + "/v1",
+			Model:    "missing-model",
+		}, nil)
+		require.NoError(t, resErr)
+		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), localprobe.Options{}, false)
+		require.NoError(t, warnErr)
+		require.Len(t, warnStatus.Warnings, 1)
+		assert.Contains(t, warnStatus.Warnings[0], "not found on Ollama")
 
 		modelsJSON.Store(`{"models":[]}`)
 		_, err = checkLLMRecord(t.Context(), credentials.Record{

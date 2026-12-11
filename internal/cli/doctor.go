@@ -198,15 +198,7 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 				}
 				return doctor.LLMStatus{FixHint: fixHint}, err
 			}
-			info := res.Backend.Info()
-			status := doctor.LLMStatus{
-				Provider:         info.Provider,
-				Model:            info.Model,
-				Endpoint:         res.Backend.Endpoint(),
-				FixHint:          res.FixHint,
-				Warnings:         res.Warnings,
-				CredentialSource: res.Source,
-			}
+			status := llmStatusFromResolution(res)
 			storeInfo := store.Info(ctx)
 			if storeInfo.Backend == credentials.BackendFile {
 				creds, listErr := store.List(ctx)
@@ -225,7 +217,7 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 				status.OfflineDetail = detail
 				return status, nil
 			}
-			return checkOnlineLLMHealth(ctx, res, status, probeOpts)
+			return checkOnlineLLMHealth(ctx, res, status, probeOpts, false)
 		},
 		Discover: DiscoverTargets,
 		CheckProvider: func(ctx context.Context, cfg *config.Config, target targets.Target, offline bool) doctor.ProviderOutcome {
@@ -610,6 +602,18 @@ func doctorStatusIconAndColor(st outputStyler, status doctor.Status) (string, st
 	}
 }
 
+func llmStatusFromResolution(res clients.BackendResolution) doctor.LLMStatus {
+	info := res.Backend.Info()
+	return doctor.LLMStatus{
+		Provider:         info.Provider,
+		Model:            info.Model,
+		Endpoint:         res.Backend.Endpoint(),
+		FixHint:          res.FixHint,
+		Warnings:         res.Warnings,
+		CredentialSource: res.Source,
+	}
+}
+
 func checkLLMRecord(
 	ctx context.Context,
 	rec credentials.Record,
@@ -620,16 +624,8 @@ func checkLLMRecord(
 	if err != nil {
 		return doctor.LLMStatus{FixHint: res.FixHint}, err
 	}
-	info := res.Backend.Info()
-	status := doctor.LLMStatus{
-		Provider:         info.Provider,
-		Model:            info.Model,
-		Endpoint:         res.Backend.Endpoint(),
-		FixHint:          res.FixHint,
-		Warnings:         res.Warnings,
-		CredentialSource: res.Source,
-	}
-	return checkOnlineLLMHealth(ctx, res, status, probeOpts)
+	status := llmStatusFromResolution(res)
+	return checkOnlineLLMHealth(ctx, res, status, probeOpts, true)
 }
 
 func checkOnlineLLMHealth(
@@ -637,6 +633,7 @@ func checkOnlineLLMHealth(
 	res clients.BackendResolution,
 	status doctor.LLMStatus,
 	probeOpts localprobe.Options,
+	strictLocalModel bool,
 ) (doctor.LLMStatus, error) {
 	kind, isLocal := detectLocalBackendKind(status.Provider, status.Endpoint)
 	if !isLocal {
@@ -697,9 +694,15 @@ func checkOnlineLLMHealth(
 		))
 	}
 	if srv.Reachable && len(srv.Models) > 0 && !localprobe.HasModel(kind, srv.Models, status.Model) {
+		safeModels := strings.Join(formatTerminalSafeList(srv.Models), ", ")
+		if strictLocalModel {
+			return doctor.LLMStatus{
+				FixHint: fmt.Sprintf("choose an available model on %s (%s)", srv.Name, safeModels),
+			}, fmt.Errorf("model %q not found on %s (available: %s)", formatTerminalSafe(status.Model), srv.Name, safeModels)
+		}
 		status.Warnings = append(status.Warnings, fmt.Sprintf(
 			"configured model %q not found on %s (available: %s)",
-			status.Model, srv.Name, strings.Join(formatTerminalSafeList(srv.Models), ", "),
+			status.Model, srv.Name, safeModels,
 		))
 	}
 	return status, nil
