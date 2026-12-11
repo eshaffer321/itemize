@@ -697,15 +697,13 @@ func validateManualLocalURL(raw string) (normalizedURL string, provider string, 
 
 func (w *initWizard) runOAuthFlow(provider string) (credentials.Record, string, initOutcomeKind, error) {
 	for {
-		w.printf("\nStarting %s sign-in...\n", providerDisplayName(provider))
+		w.printf("\nStarting %s sign-in...\n", w.oauthDisplayName(provider))
 		rec, err := runOAuthLoginFlow(w.ctx, w.svc, provider, "", w.noBrowser, w.openBrowser, w.out)
 		if err == nil {
 			return rec, "", outcomeSaved, nil
 		}
-		var cleanupErr *credentials.FallbackCleanupError
-		if errors.As(err, &cleanupErr) {
-			w.printf("%s %s\n", w.styler.wrap(ansiYellow, "!"), sanitizeHintText(cleanupErr.Error()))
-			return rec, credentials.BackendKeyring, outcomeSaved, nil
+		if savedBackend, ok := w.handleSaveCleanupErr(err); ok {
+			return rec, savedBackend, outcomeSaved, nil
 		}
 		if isCancelOrEOF(err) {
 			return credentials.Record{}, "", outcomeQuit, nil
@@ -822,11 +820,8 @@ func (w *initWizard) verifyAndSaveRecord(rec credentials.Record) (string, string
 		if isCancelOrEOF(err) {
 			return "", "", outcomeQuit, nil
 		}
-		var cleanupErr *credentials.FallbackCleanupError
-		if errors.As(err, &cleanupErr) {
-			savedBackend = credentials.BackendKeyring
-			w.printf("%s %s\n", w.styler.wrap(ansiYellow, "!"), sanitizeHintText(cleanupErr.Error()))
-		} else {
+		var ok bool
+		if savedBackend, ok = w.handleSaveCleanupErr(err); !ok {
 			return "", "", outcomeNone, err
 		}
 	}
@@ -979,15 +974,23 @@ func (w *initWizard) printf(format string, args ...any) {
 	_, _ = fmt.Fprintf(w.out, format, args...)
 }
 
-func providerDisplayName(provider string) string {
-	switch provider {
-	case credentials.ProviderChatGPT:
-		return "ChatGPT"
-	case credentials.ProviderOpenRouter:
-		return "OpenRouter"
-	default:
-		return provider
+func (w *initWizard) handleSaveCleanupErr(err error) (string, bool) {
+	if !credentials.IsFallbackCleanupError(err) {
+		return "", false
 	}
+	w.printf("%s %s\n", w.styler.wrap(ansiYellow, "!"), sanitizeHintText(err.Error()))
+	return credentials.BackendKeyring, true
+}
+
+func (w *initWizard) oauthDisplayName(provider string) string {
+	if w != nil && w.svc != nil {
+		if p, ok := w.svc.Provider(provider); ok {
+			if name := strings.TrimSpace(p.DisplayName()); name != "" {
+				return name
+			}
+		}
+	}
+	return provider
 }
 
 func isCancelOrEOF(err error) bool {

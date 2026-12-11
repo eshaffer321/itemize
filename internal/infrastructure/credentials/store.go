@@ -76,6 +76,13 @@ func (e *FallbackCleanupError) Unwrap() error {
 	return e.Err
 }
 
+// IsFallbackCleanupError reports whether err represents a committed keyring
+// save whose superseded fallback-file cleanup failed.
+func IsFallbackCleanupError(err error) bool {
+	var cleanupErr *FallbackCleanupError
+	return errors.As(err, &cleanupErr)
+}
+
 const (
 	keyringIndexUser      = "index"
 	keyringActiveUser     = "active"

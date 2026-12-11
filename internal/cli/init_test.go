@@ -381,12 +381,18 @@ func TestRunInitCommand_OAuthFlows(t *testing.T) {
 }
 
 type failingCLIAuthProvider struct {
-	name   string
-	waitFn func(context.Context) (credentials.Record, error)
+	name        string
+	displayName string
+	waitFn      func(context.Context) (credentials.Record, error)
 }
 
-func (f *failingCLIAuthProvider) Name() string        { return f.name }
-func (f *failingCLIAuthProvider) DisplayName() string { return f.name }
+func (f *failingCLIAuthProvider) Name() string { return f.name }
+func (f *failingCLIAuthProvider) DisplayName() string {
+	if f.displayName != "" {
+		return f.displayName
+	}
+	return f.name
+}
 func (f *failingCLIAuthProvider) StartLogin(context.Context, authsvc.LoginOptions) (*authsvc.PendingFlow, error) {
 	return &authsvc.PendingFlow{
 		Provider: f.name,
@@ -800,15 +806,17 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 			APIKey:   "sk-keep",
 		}))
 		svc.RegisterProvider(&failingCLIAuthProvider{
-			name: credentials.ProviderOpenRouter,
+			name:        credentials.ProviderOpenRouter,
+			displayName: "OpenRouter (OAuth PKCE)",
 			waitFn: func(context.Context) (credentials.Record, error) {
 				return credentials.Record{}, errors.New("oauth failed")
 			},
 		})
-		deps, _, _ := makeInitDeps(t, store, svc, "2\nb\n2\nq\n", nil)
+		deps, out, _ := makeInitDeps(t, store, svc, "2\nb\n2\nq\n", nil)
 		res, err := RunInitCommand(t.Context(), deps, nil, []string{"-no-browser"})
 		require.NoError(t, err)
 		assert.Equal(t, InitOutcomeCanceled, res.Outcome)
+		assert.Contains(t, out.String(), "Starting OpenRouter (OAuth PKCE) sign-in...")
 
 		active, aErr := store.GetActive(t.Context())
 		require.NoError(t, aErr)
@@ -819,8 +827,9 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		_, orErr := store.Get(t.Context(), credentials.ProviderOpenRouter)
 		assert.ErrorIs(t, orErr, credentials.ErrNotFound)
 
-		assert.Equal(t, "OpenRouter", providerDisplayName(credentials.ProviderOpenRouter))
-		assert.Equal(t, "custom", providerDisplayName("custom"))
+		w := &initWizard{svc: svc}
+		assert.Equal(t, "OpenRouter (OAuth PKCE)", w.oauthDisplayName(credentials.ProviderOpenRouter))
+		assert.Equal(t, "custom", w.oauthDisplayName("custom"))
 	})
 
 	t.Run("InspectRecordShadow integrates via printShadowWarning without recommending unset for matching local URL", func(t *testing.T) {
