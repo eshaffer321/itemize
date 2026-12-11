@@ -1132,6 +1132,9 @@ func readSecretWithReader(ctx context.Context, in io.Reader, fallbackReader *buf
 	if f, ok := in.(*os.File); ok {
 		if fd, ok := fileFD(f); ok && term.IsTerminal(fd) {
 			oldState, stateErr := term.GetState(fd)
+			// Clear ECHO before writing the prompt so fast pastes/scripts cannot
+			// race ahead of term.ReadPassword's goroutine setup.
+			disableTerminalEcho(fd)
 			if out != nil && prompt != "" {
 				_, _ = fmt.Fprint(out, prompt)
 			}
