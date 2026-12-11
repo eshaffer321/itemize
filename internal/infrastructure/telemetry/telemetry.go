@@ -216,7 +216,7 @@ func currentTelemetryState() (installID string, ph *posthogClient) {
 // SyncMeta carries safe, low-cardinality feature and backend signals for sync_complete events.
 type SyncMeta struct {
 	Invocation   string // "sync" or "single"
-	LLMProvider  string // "openai", "openai-decisions", "chatgpt", "openrouter", "anthropic", "gemini", "claude-cli", "ollama", "lmstudio", or "unknown"
+	LLMProvider  string // "openai", "openai-decisions", "chatgpt", "openrouter", "anthropic", "gemini", "claude-cli", "agy-cli", "ollama", "lmstudio", or "unknown"
 	Interactive  bool
 	ReviewLow    bool
 	CacheEnabled bool
@@ -356,6 +356,7 @@ func ClassifyErrorKindForProvider(err error, provider string) string {
 		"ambiguous monarch owner",
 		"invalid openai_base_url",
 		"not found in path",
+		"not signed in",
 	}
 	for _, marker := range configMarkers {
 		if strings.Contains(lower, marker) {

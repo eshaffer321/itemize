@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/cliutil"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -280,9 +281,9 @@ func parseMessagesResponse(body []byte, prefilled, wantJSON bool) (*categorizer.
 	if prefilled {
 		text = "{" + text
 	} else if wantJSON {
-		extracted, err := extractJSONObject(text)
+		extracted, err := cliutil.ExtractJSONObject(text)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("anthropic %w", err)
 		}
 		text = extracted
 	}
@@ -376,100 +377,4 @@ func isDigits(s string) bool {
 		}
 	}
 	return true
-}
-
-func extractJSONObject(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("anthropic response did not contain a valid JSON object")
-	}
-
-	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
-		return trimmed, nil
-	}
-
-	if stripped, ok := stripMarkdownCodeFence(trimmed); ok {
-		if strings.HasPrefix(stripped, "{") && json.Valid([]byte(stripped)) {
-			return stripped, nil
-		}
-		if candidate, found := scanJSONObject(stripped); found {
-			return candidate, nil
-		}
-	}
-
-	if candidate, found := scanJSONObject(trimmed); found {
-		return candidate, nil
-	}
-
-	return "", errors.New("anthropic response did not contain a valid JSON object")
-}
-
-func scanJSONObject(s string) (string, bool) {
-	for start := 0; start < len(s); start++ {
-		if s[start] != '{' {
-			continue
-		}
-		end, ok := findMatchingBrace(s, start)
-		if !ok {
-			continue
-		}
-		candidate := s[start : end+1]
-		if json.Valid([]byte(candidate)) {
-			return candidate, true
-		}
-	}
-	return "", false
-}
-
-func stripMarkdownCodeFence(s string) (string, bool) {
-	start := strings.Index(s, "```")
-	if start < 0 {
-		return "", false
-	}
-	rest := s[start+3:]
-	nl := strings.IndexByte(rest, '\n')
-	if nl < 0 {
-		return "", false
-	}
-	body := rest[nl+1:]
-	end := strings.Index(body, "```")
-	if end < 0 {
-		return "", false
-	}
-	return strings.TrimSpace(body[:end]), true
-}
-
-func findMatchingBrace(s string, start int) (int, bool) {
-	depth := 0
-	inString := false
-	escaped := false
-	for i := start; i < len(s); i++ {
-		ch := s[i]
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				inString = false
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			inString = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-		}
-	}
-	return -1, false
 }

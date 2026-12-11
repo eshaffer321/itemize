@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	agycliclient "github.com/eshaffer321/itemize/internal/adapters/clients/agycli"
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
 	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
@@ -169,6 +170,20 @@ var backendSpecs = []BackendSpec{
 		},
 		FixHint: func(*config.Config) string {
 			return `install Claude Code CLI and run 'claude auth login' (or set CLAUDE_CLI_BINARY)`
+		},
+	},
+	{
+		Name:       providerAgyCLI,
+		AutoDetect: false,
+		IsConfigured: func(*config.Config) bool {
+			return false
+		},
+		IsConfiguredWithStore: func(_ *config.Config, store credentials.Store) bool {
+			return isCLIStoreRecord(lookupStoreRecord(store, credentials.ProviderAgyCLI))
+		},
+		Build: buildAgyCLIBackendWithSource,
+		FixHint: func(*config.Config) string {
+			return `install Google Antigravity CLI ('agy') and run 'agy login' (or set AGY_CLI_BINARY)`
 		},
 	},
 	{
@@ -553,6 +568,44 @@ func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, l
 
 const localBackendFixHint = "set OPENAI_MODEL=<local-model> (or openai.model in config.yaml)"
 
+func getStoreRecordStrict(store credentials.Store, provider string) (*credentials.Record, error) {
+	if store == nil {
+		return nil, nil
+	}
+	rec, err := store.Get(context.Background(), provider)
+	if err != nil {
+		if errors.Is(err, credentials.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s credential store: %w", provider, err)
+	}
+	return rec, nil
+}
+
+func isCLIStoreRecord(rec *credentials.Record) bool {
+	return rec != nil && rec.Kind == credentials.KindCLI
+}
+
+func buildAgyCLIBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	rec, err := getStoreRecordStrict(store, credentials.ProviderAgyCLI)
+	if err != nil {
+		return nil, nil, "", err
+	}
+
+	binary, _ := firstEnvOrConfig(cfg.AgyCLI.Binary, "AGY_CLI_BINARY")
+	storeModel := ""
+	if isCLIStoreRecord(rec) {
+		storeModel = rec.Model
+	}
+	model := resolveModelPrecedence(cfg, "AGY_CLI_MODEL", cfg.AgyCLI.Model, storeModel, defaultAgyCLIModel)
+	source := effectiveCredentialSource(providerAgyCLI, cfg, store)
+	raw := agycliclient.NewClient(strings.TrimSpace(binary))
+	return newChatDiagnosticBackend(providerAgyCLI, model, raw, logger, false), nil, source, nil
+}
+
 func isLocalStoreRecordConfigured(rec *credentials.Record) bool {
 	if rec == nil {
 		return false
@@ -570,16 +623,9 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	var rec *credentials.Record
-	if store != nil {
-		var getErr error
-		rec, getErr = store.Get(context.Background(), provider)
-		if getErr != nil {
-			if !errors.Is(getErr, credentials.ErrNotFound) {
-				return nil, nil, "", fmt.Errorf("read %s credential store: %w", provider, getErr)
-			}
-			rec = nil
-		}
+	rec, err := getStoreRecordStrict(store, provider)
+	if err != nil {
+		return nil, nil, "", err
 	}
 
 	baseURLRaw, baseURLSource := firstEnvOrConfig(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL")
@@ -948,6 +994,18 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 			return CredentialSourceEnv
 		}
 		return CredentialSourceConfig
+	case providerAgyCLI:
+		if _, src := firstEnvOrConfig("", "CATEGORIZER_PROVIDER", "AGY_CLI_BINARY", "AGY_CLI_MODEL"); src == CredentialSourceEnv {
+			return CredentialSourceEnv
+		}
+		if cfg == nil || (strings.TrimSpace(cfg.Categorizer.Provider) == "" &&
+			strings.TrimSpace(cfg.AgyCLI.Binary) == "" &&
+			strings.TrimSpace(cfg.AgyCLI.Model) == "") {
+			if isCLIStoreRecord(lookupStoreRecord(store, credentials.ProviderAgyCLI)) {
+				return CredentialSourceAuthStore
+			}
+		}
+		return CredentialSourceConfig
 	case providerOllama, providerLMStudio:
 		if _, envSrc := firstEnvOrConfig("", "OPENAI_BASE_URL"); envSrc == CredentialSourceEnv {
 			return CredentialSourceEnv
@@ -965,10 +1023,7 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 }
 
 func lookupStoreRecord(store credentials.Store, provider string) *credentials.Record {
-	if store == nil {
-		return nil
-	}
-	rec, err := store.Get(context.Background(), provider)
+	rec, err := getStoreRecordStrict(store, provider)
 	if err != nil {
 		return nil
 	}
@@ -1123,5 +1178,5 @@ func unknownProviderFixHint(specs []BackendSpec) string {
 }
 
 func defaultAutoDetectFixHint() string {
-	return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli`
+	return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli|agy-cli`
 }

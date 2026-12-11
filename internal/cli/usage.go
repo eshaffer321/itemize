@@ -113,11 +113,13 @@ Environment Variables:
   ANTHROPIC_API_KEY            Anthropic Claude API key
   GEMINI_API_KEY               Google AI Studio (Gemini) API key
   GEMINI_MODEL                 Gemini model override (default gemini-3.5-flash-lite)
-  CATEGORIZER_PROVIDER         Force backend: 'openai', 'openai-decisions', 'chatgpt', 'openrouter', 'anthropic', 'gemini', or 'claude-cli'
+  CATEGORIZER_PROVIDER         Force backend: 'openai', 'openai-decisions', 'chatgpt', 'openrouter', 'anthropic', 'gemini', 'claude-cli', 'agy-cli', 'ollama', or 'lmstudio'
   CATEGORIZER_REVIEW_THRESHOLD Override low-confidence threshold in (0, 1]
   CATEGORIZER_EXPLICIT_REVIEW  Enable/disable explicit review choices ('true'/'false')
   CLAUDE_CLI_MODEL             Model override for CATEGORIZER_PROVIDER=claude-cli
   CLAUDE_CLI_BINARY            Custom binary path for CATEGORIZER_PROVIDER=claude-cli
+  AGY_CLI_MODEL                Model override for CATEGORIZER_PROVIDER=agy-cli
+  AGY_CLI_BINARY               Custom binary path for CATEGORIZER_PROVIDER=agy-cli
   ITEMIZE_DISABLE_KEYCHAIN     Set to 1 to skip OS keyring and use file credential store
   ITEMIZE_CREDENTIALS_FILE     Override fallback credentials file path (default ~/.itemize/credentials.json)
   ITEMIZE_AUTH_DIR             Override auth metadata directory (default ~/.itemize/auth)
