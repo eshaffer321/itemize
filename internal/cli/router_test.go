@@ -254,10 +254,25 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 		})
 	}
 
-	t.Run("unknown provider prints message and usage and exits 1", func(t *testing.T) {
+	for _, command := range []string{"help", "-h", "--help"} {
+		t.Run("top-level help "+command, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{
+				LoadConfig: func() *config.Config {
+					t.Fatal("top-level help must not load config")
+					return nil
+				},
+			})
+			code, stdout, stderr := runTestCLI(t, r, []string{command}, "")
+			assert.Equal(t, ExitCodeOK, code)
+			assert.True(t, strings.HasPrefix(stdout, "Usage: itemize <command> [flags]"))
+			assert.Empty(t, stderr)
+		})
+	}
+
+	t.Run("unknown provider prints message and usage and exits 2", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, stdout, stderr := runTestCLI(t, r, []string{"bogus"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stdout, "Unknown provider: bogus\n")
 		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
 		assert.Empty(t, stderr)

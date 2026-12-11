@@ -12,6 +12,20 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-11: Top-level help reported as an unknown provider (issue #255)
+
+**Description:** `itemize help`, `itemize -h`, and `itemize --help` printed an error and exited 1. Unknown commands also exited 1 instead of the documented usage error code 2.
+
+**Test Case:** `internal/cli/router_test.go` (`TestRouter_TopLevelDispatch`).
+
+**Root Cause:** The top-level switch lacked a help case, so the help forms fell through to the unknown-provider branch, which returned the general error code.
+
+**Fix Applied:** Dispatch the three help forms to `PrintUsage` and exit 0 without loading config. Return the usage error code for unknown commands.
+
+**Reference:** #255.
+
+---
+
 ### 2026-12-10: Amazon transaction-fetch failures and mid-run sign-in/throttling reported as "not yet charged" (issue #246)
 
 **Description:**

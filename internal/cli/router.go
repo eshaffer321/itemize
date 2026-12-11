@@ -178,6 +178,9 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	command, rest := args[0], args[1:]
 
 	switch command {
+	case "help", "-h", "--help":
+		PrintUsage(stdout)
+		return ExitCodeOK
 	case "version", "-version", "--version":
 		_, _ = fmt.Fprintln(stdout, r.deps.VersionString())
 		return 0
@@ -462,7 +465,7 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	default:
 		_, _ = fmt.Fprintf(stdout, "Unknown provider: %s\n", command)
 		PrintUsage(stdout)
-		return 1
+		return ExitCodeUsage
 	}
 }
 
