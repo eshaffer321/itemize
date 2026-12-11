@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -232,15 +234,141 @@ func TestCreateChatCompletion_DefaultModelOmitsModelFlagAndHandlesMultiTurn(t *t
 	assert.Equal(t, "System 1\n\nSystem 2\n\nuser:\nFirst\n\nassistant:\nSecond\n\nuser:\nThird", capturedStdin)
 }
 
-func TestBuildInvocation_DefaultTimeoutFallback(t *testing.T) {
-	args, prompt, err := buildInvocation(categorizer.ChatCompletionRequest{
-		Model:    "default",
-		Messages: []categorizer.Message{{Role: "user", Content: "Categorize Eggs"}},
-	}, 0)
-	require.NoError(t, err)
+func TestBuildArgs_DefaultTimeoutFallback(t *testing.T) {
+	args := buildArgs("default", 0)
 	assertHardenedInvocation(t, args)
-	assert.Equal(t, "Categorize Eggs", prompt)
 	assert.Contains(t, args, defaultTimeout.String())
+	assert.NotContains(t, args, "--model")
+}
+
+func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *testing.T) {
+	t.Run("re-checks auth after TTL expires and fails fast if signed out", func(t *testing.T) {
+		now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+		signedIn := true
+		statusCalls := 0
+		inferCalls := 0
+
+		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
+				statusCalls++
+				if !signedIn {
+					return nil, []byte("Error: not signed in; run 'agy login' to sign in\n"), errors.New("exit status 1")
+				}
+				return []byte("Signed in\n"), nil, nil
+			}
+			inferCalls++
+			return []byte(`{"conversation_id":"conv-ttl","status":"SUCCESS","response":"ok"}`), nil, nil
+		})
+		c.now = func() time.Time { return now }
+
+		req := categorizer.ChatCompletionRequest{
+			Model:    "default",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		}
+		_, err := c.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, 1, statusCalls)
+		assert.Equal(t, 1, inferCalls)
+
+		// Within TTL -> memoized.
+		now = now.Add(4 * time.Minute)
+		_, err = c.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, 1, statusCalls)
+		assert.Equal(t, 2, inferCalls)
+
+		// Past TTL and logged out -> fails fast without spawning inference.
+		now = now.Add(2 * time.Minute)
+		signedIn = false
+		_, err = c.CreateChatCompletion(context.Background(), req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not signed in")
+		assert.Equal(t, 2, statusCalls)
+		assert.Equal(t, 2, inferCalls, "inference must not be spawned after TTL expiry detects sign-out")
+	})
+
+	t.Run("mid-TTL logout on inference timeout surfaces non-retryable auth error without retrying", func(t *testing.T) {
+		signedIn := true
+		statusCalls := 0
+		inferCalls := 0
+
+		c := newMockClient(nil, func(ctx context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
+				statusCalls++
+				if !signedIn {
+					return nil, []byte("Error: not signed in; run 'agy login' to sign in\n"), errors.New("exit status 1")
+				}
+				return []byte("Signed in\n"), nil, nil
+			}
+			inferCalls++
+			if inferCalls == 1 {
+				return []byte(`{"conversation_id":"c1","status":"SUCCESS","response":"ok"}`), nil, nil
+			}
+			// Simulate agy hanging on OAuth callback after mid-session logout.
+			<-ctx.Done()
+			return nil, nil, ctx.Err()
+		})
+		c.timeout = 15 * time.Millisecond
+
+		req := categorizer.ChatCompletionRequest{
+			Model:    "default",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		}
+		_, err := c.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, 1, statusCalls)
+
+		// User logs out while auth cache is still fresh.
+		signedIn = false
+		attempts := 0
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		_, err = llmretry.DoWithOptions(context.Background(), logger, llmretry.Options{
+			MaxAttempts: 3,
+			BaseDelay:   time.Millisecond,
+			Sleep:       func(context.Context, time.Duration) error { return nil },
+		}, func(callCtx context.Context) (*categorizer.ChatCompletionResponse, error) {
+			attempts++
+			return c.CreateChatCompletion(callCtx, req)
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not signed in")
+		assert.False(t, llmretry.IsRetryable(err))
+		assert.Equal(t, 1, attempts, "mid-TTL logout timeout must stop retries immediately")
+		assert.Equal(t, 2, statusCalls)
+		assert.Equal(t, 2, inferCalls)
+	})
+
+	t.Run("failed HealthCheck invalidates cached auth verification", func(t *testing.T) {
+		signedIn := true
+		statusCalls := 0
+		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
+				statusCalls++
+				if !signedIn {
+					return nil, []byte("Error: not signed in\n"), errors.New("exit status 1")
+				}
+				return []byte("Signed in\n"), nil, nil
+			}
+			return []byte(`{"conversation_id":"c1","status":"SUCCESS","response":"ok"}`), nil, nil
+		})
+		req := categorizer.ChatCompletionRequest{
+			Model:    "default",
+			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
+		}
+		_, err := c.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, 1, statusCalls)
+
+		signedIn = false
+		require.Error(t, c.HealthCheck(context.Background()))
+		assert.Equal(t, 2, statusCalls)
+
+		// Next CreateChatCompletion must re-check auth rather than using stale cache.
+		_, err = c.CreateChatCompletion(context.Background(), req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not signed in")
+		assert.Equal(t, 3, statusCalls)
+	})
 }
 
 func TestCreateChatCompletion_PreflightMemoizationConcurrentSafe(t *testing.T) {
@@ -475,16 +603,17 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 		assert.Contains(t, err.Error(), "timed out")
 	})
 
-	t.Run("context deadline propagates to --print-timeout", func(t *testing.T) {
+	t.Run("context deadline propagates to --print-timeout after checkAuth time", func(t *testing.T) {
 		var capturedArgs []string
 		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
-			if len(args) == 2 && args[0] == "login" {
+			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
+				time.Sleep(80 * time.Millisecond)
 				return nil, nil, nil
 			}
 			capturedArgs = append([]string(nil), args...)
 			return []byte(`{"conversation_id":"c-dl","status":"SUCCESS","response":"ok"}`), nil, nil
 		})
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 		defer cancel()
 		_, err := c.CreateChatCompletion(ctx, categorizer.ChatCompletionRequest{
 			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
@@ -495,8 +624,8 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 		require.GreaterOrEqual(t, idx, 0)
 		d, parseErr := time.ParseDuration(capturedArgs[idx+1])
 		require.NoError(t, parseErr)
-		assert.LessOrEqual(t, d, 30*time.Second)
-		assert.Greater(t, d, 10*time.Second)
+		assert.LessOrEqual(t, d, 450*time.Millisecond, "--print-timeout must subtract preflight duration")
+		assert.Greater(t, d, time.Duration(0))
 	})
 }
 
@@ -522,7 +651,7 @@ func TestHealthCheck(t *testing.T) {
 		assert.NotContains(t, err.Error(), "secret.person@example.com")
 	})
 
-	t.Run("non-zero exit with non-standard stderr preserves detail without echoing stdout email", func(t *testing.T) {
+	t.Run("non-zero exit with non-standard stderr preserves probe failure without echoing stdout email", func(t *testing.T) {
 		c := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
 			return []byte("secret.person@example.com\n"),
 				[]byte("keyring unavailable"),
@@ -530,9 +659,29 @@ func TestHealthCheck(t *testing.T) {
 		})
 		err := c.HealthCheck(context.Background())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not signed in")
-		assert.Contains(t, err.Error(), "run 'agy login'")
+		assert.Contains(t, err.Error(), "auth check failed")
 		assert.Contains(t, err.Error(), "keyring unavailable")
+		assert.NotContains(t, err.Error(), "not signed in")
+		assert.NotContains(t, err.Error(), "secret.person@example.com")
+	})
+
+	t.Run("subprocess setup and launch failures with empty stderr preserve underlying error instead of sign-out", func(t *testing.T) {
+		cSetup := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return nil, nil, errors.New("create isolated agy working directory: no such file or directory")
+		})
+		err := cSetup.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "auth check failed")
+		assert.Contains(t, err.Error(), "create isolated agy working directory")
+		assert.NotContains(t, err.Error(), "not signed in")
+
+		cStdoutEmail := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return []byte("Signed in as secret.person@example.com\n"), nil, errors.New("exit status 1")
+		})
+		err = cStdoutEmail.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "auth check failed")
+		assert.NotContains(t, err.Error(), "not signed in")
 		assert.NotContains(t, err.Error(), "secret.person@example.com")
 	})
 
@@ -831,7 +980,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	client := NewClient(wrapperBin)
 	// Warm auth preflight first so the cancellation deadline applies strictly to inference.
 	require.NoError(t, client.HealthCheck(context.Background()))
-	client.authVerified.Store(true)
+	client.markAuthVerified()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -859,4 +1008,58 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Less(t, elapsedSinceCancel, 5*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
+}
+
+func TestSubprocessExecution_RelativeBinaryPathAndSetupErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test skipped on windows")
+	}
+
+	t.Run("relative binary path resolves before isolated cmd.Dir switch", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		binDir := filepath.Join(tmpDir, "bin")
+		require.NoError(t, os.MkdirAll(binDir, 0o700))
+		relBin := filepath.Join(".", "bin", "fake-agy")
+		script := `#!/bin/sh
+if [ "${1:-}" = "login" ] && [ "${2:-}" = "--status" ]; then
+  exit 0
+fi
+printf '{"conversation_id":"conv-rel","status":"SUCCESS","response":"{\\"ok\\":true}"}\n'
+`
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, "fake-agy"), []byte(script), 0o700))
+
+		t.Chdir(tmpDir)
+		client := NewClient(relBin)
+		detail, err := client.CheckOffline()
+		require.NoError(t, err)
+		assert.Equal(t, "CLI found (offline)", detail)
+		require.NoError(t, client.HealthCheck(context.Background()))
+
+		resp, err := client.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
+			Model:          "default",
+			ResponseFormat: &categorizer.ResponseFormat{Type: "json_object"},
+			Messages:       []categorizer.Message{{Role: "user", Content: "hi"}},
+		})
+		require.NoError(t, err)
+		require.Len(t, resp.Choices, 1)
+		assert.JSONEq(t, `{"ok":true}`, resp.Choices[0].Message.Content)
+	})
+
+	t.Run("clean exit code 1 with empty output reports sign-out, while broken TMPDIR preserves setup error", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		silentBin := filepath.Join(tmpDir, "silent-exit1-agy")
+		require.NoError(t, os.WriteFile(silentBin, []byte("#!/bin/sh\nexit 1\n"), 0o700))
+
+		client := NewClient(silentBin)
+		err := client.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not signed in")
+		assert.Contains(t, err.Error(), "run 'agy login'")
+
+		t.Setenv("TMPDIR", filepath.Join(tmpDir, "nonexistent-tmp"))
+		err = client.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "create isolated agy working directory")
+		assert.NotContains(t, err.Error(), "not signed in")
+	})
 }

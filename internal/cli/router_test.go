@@ -1532,16 +1532,7 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 	})
 
 	t.Run("selects claude-cli and falls back to unknown on invalid provider", func(t *testing.T) {
-		t.Setenv("OPENAI_API_KEY", "")
-		t.Setenv("OPENAI_APIKEY", "")
-		t.Setenv("OPENAI_BASE_URL", "")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
-		t.Setenv("AGY_CLI_BINARY", "")
-		t.Setenv("AGY_CLI_MODEL", "")
-		t.Setenv("CATEGORIZER_PROVIDER", "")
+		clearCLIAuthLLMEnv(t)
 
 		cliMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},

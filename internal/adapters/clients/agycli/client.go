@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -34,6 +35,7 @@ const (
 
 	defaultTimeout       = 2 * time.Minute
 	defaultHealthTimeout = 15 * time.Second
+	defaultAuthCacheTTL  = 5 * time.Minute
 
 	// Session-only --settings lockbox verified against agy v1.5.28.
 	// Uses "agentMode":"" + "toolPermission":"strict" + wildcard deny rules
@@ -55,12 +57,14 @@ var strippedEnvKeys = []string{
 
 // Client invokes a local Antigravity CLI binary to fulfill categorizer.ChatClient.
 type Client struct {
-	binary        string
-	timeout       time.Duration
-	healthTimeout time.Duration
-	lookPath      func(string) (string, error)
-	runCmd        func(ctx context.Context, binary string, args []string, stdin string) (stdout, stderr []byte, err error)
-	authVerified  atomic.Bool
+	binary            string
+	timeout           time.Duration
+	healthTimeout     time.Duration
+	authCacheTTL      time.Duration
+	lookPath          func(string) (string, error)
+	runCmd            func(ctx context.Context, binary string, args []string, stdin string) (stdout, stderr []byte, err error)
+	now               func() time.Time
+	authVerifiedUntil atomic.Int64
 }
 
 // NewClient creates an Antigravity CLI client targeting binary (defaults to "agy" when empty).
@@ -73,8 +77,10 @@ func NewClient(binary string) *Client {
 		binary:        bin,
 		timeout:       defaultTimeout,
 		healthTimeout: defaultHealthTimeout,
+		authCacheTTL:  defaultAuthCacheTTL,
 		lookPath:      exec.LookPath,
 		runCmd:        defaultRunCmd,
+		now:           time.Now,
 	}
 }
 
@@ -123,7 +129,40 @@ func (c *Client) resolveBinary() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("agy CLI binary %q not found in PATH — install Google Antigravity CLI ('agy') or set AGY_CLI_BINARY", bin)
 	}
+	// Resolve relative paths against the caller's cwd before defaultRunCmd
+	// switches cmd.Dir to an isolated empty temp directory.
+	if !filepath.IsAbs(resolved) {
+		abs, absErr := filepath.Abs(resolved)
+		if absErr != nil {
+			return "", fmt.Errorf("resolve agy CLI binary %q: %w", bin, absErr)
+		}
+		resolved = abs
+	}
 	return resolved, nil
+}
+
+func (c *Client) nowTime() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
+func (c *Client) isAuthFresh() bool {
+	until := c.authVerifiedUntil.Load()
+	return until > 0 && c.nowTime().UnixNano() < until
+}
+
+func (c *Client) markAuthVerified() {
+	ttl := c.authCacheTTL
+	if ttl <= 0 {
+		ttl = defaultAuthCacheTTL
+	}
+	c.authVerifiedUntil.Store(c.nowTime().Add(ttl).UnixNano())
+}
+
+func (c *Client) clearAuthVerified() {
+	c.authVerifiedUntil.Store(0)
 }
 
 func (c *Client) cmdRunner() func(ctx context.Context, binary string, args []string, stdin string) ([]byte, []byte, error) {
@@ -136,9 +175,9 @@ func (c *Client) cmdRunner() func(ctx context.Context, binary string, args []str
 // CreateChatCompletion invokes `agy --output-format json ...` with the prompt
 // on stdin and returns the assistant response in the categorizer's shape.
 //
-// On the first call for a Client, it runs a fast `agy login --status` preflight
-// (memoized after success) so signed-out users fail immediately instead of
-// hanging 60 seconds waiting for an interactive OAuth callback.
+// It runs a fast `agy login --status` preflight (cached for a bounded TTL and
+// invalidated on errors/timeouts) so signed-out users fail immediately instead
+// of hanging 60 seconds waiting for an interactive OAuth callback.
 func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.ChatCompletionRequest) (*categorizer.ChatCompletionResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -149,32 +188,42 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 		return nil, err
 	}
 
-	printTimeout := effectiveTimeout(ctx, c.timeout, defaultTimeout)
-	args, prompt, err := buildInvocation(request, printTimeout)
+	prompt, err := buildPrompt(request.Messages)
 	if err != nil {
 		return nil, err
 	}
 
-	if !c.authVerified.Load() {
+	if !c.isAuthFresh() {
 		if err := c.checkAuth(ctx, binPath); err != nil {
+			c.clearAuthVerified()
 			return nil, err
 		}
-		c.authVerified.Store(true)
+		c.markAuthVerified()
 	}
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
+	printTimeout := effectiveTimeout(ctx, c.timeout, defaultTimeout)
+	args := buildArgs(request.Model, printTimeout)
+
 	runCtx, cancel := cliutil.WithDefaultTimeout(ctx, printTimeout, defaultTimeout)
 	defer cancel()
 
 	stdout, stderr, cmdErr := c.cmdRunner()(runCtx, binPath, args, prompt)
 	if cmdErr != nil {
+		c.clearAuthVerified()
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
 		if runCtxErr := runCtx.Err(); runCtxErr != nil {
+			// If the user logged out mid-TTL, surface the non-retryable auth error
+			// immediately so RetryingChatClient does not hang across retry attempts.
+			if authErr := c.checkAuth(ctx, binPath); authErr != nil {
+				return nil, authErr
+			}
+			c.markAuthVerified()
 			return nil, fmt.Errorf("agy CLI timed out: %w", runCtxErr)
 		}
 		if errors.Is(cmdErr, exec.ErrNotFound) {
@@ -184,6 +233,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 
 	content, err := parseCompletionOutput(stdout, stderr, cmdErr)
 	if err != nil {
+		c.clearAuthVerified()
 		return nil, err
 	}
 
@@ -215,7 +265,11 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 		return err
 	}
 
-	return c.checkAuth(ctx, binPath)
+	if err := c.checkAuth(ctx, binPath); err != nil {
+		c.clearAuthVerified()
+		return err
+	}
+	return nil
 }
 
 func (c *Client) checkAuth(ctx context.Context, binPath string) error {
@@ -264,14 +318,19 @@ func (c *Client) checkAuth(ctx context.Context, binPath string) error {
 
 	// Never echo stdout here because `agy login --status` may print the user's Google email.
 	combinedLower := strings.ToLower(string(stderr) + "\n" + string(stdout))
-	stderrTrimmed := strings.TrimSpace(string(stderr))
-	if strings.Contains(combinedLower, "not signed in") ||
-		strings.Contains(combinedLower, "not logged in") ||
-		stderrTrimmed == "" {
+	if strings.Contains(combinedLower, "not signed in") || strings.Contains(combinedLower, "not logged in") {
 		return errors.New("agy CLI is not signed in — run 'agy login'")
 	}
 
-	return fmt.Errorf("agy CLI is not signed in — run 'agy login' (%s)", cliutil.TruncateForError(stderrTrimmed, 200))
+	stderrTrimmed := strings.TrimSpace(string(stderr))
+	var exitErr *exec.ExitError
+	if stderrTrimmed == "" && len(bytes.TrimSpace(stdout)) == 0 && errors.As(cmdErr, &exitErr) && exitErr.ExitCode() == 1 {
+		return errors.New("agy CLI is not signed in — run 'agy login'")
+	}
+	if stderrTrimmed != "" {
+		return fmt.Errorf("agy CLI auth check failed: %s", cliutil.TruncateForError(stderrTrimmed, 200))
+	}
+	return fmt.Errorf("agy CLI auth check failed: %w", cmdErr)
 }
 
 type cliResponse struct {
@@ -279,14 +338,6 @@ type cliResponse struct {
 	Status         string `json:"status"`
 	Response       string `json:"response"`
 	Error          string `json:"error"`
-}
-
-func buildInvocation(req categorizer.ChatCompletionRequest, printTimeout time.Duration) ([]string, string, error) {
-	prompt, err := buildPrompt(req.Messages)
-	if err != nil {
-		return nil, "", err
-	}
-	return buildArgs(req.Model, printTimeout), prompt, nil
 }
 
 func buildPrompt(messages []categorizer.Message) (string, error) {
