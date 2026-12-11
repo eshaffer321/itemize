@@ -101,7 +101,9 @@ func TestDocPaths_ActiveDocs(t *testing.T) {
 }
 
 func TestDocPaths_Scanner(t *testing.T) {
-	root := t.TempDir()
+	outer := t.TempDir()
+	mustWriteFile(t, filepath.Join(outer, "outside.md"), "# Outside checkout\n")
+	root := filepath.Join(outer, "repo")
 	mustMkdirAll(t, filepath.Join(root, "internal/adapters/providers/homedepot"))
 	mustMkdirAll(t, filepath.Join(root, "internal/adapters/clients/openai"))
 	mustMkdirAll(t, filepath.Join(root, "internal/adapters/clients/anthropic"))
@@ -121,6 +123,8 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"External: `go install github.com/eshaffer321/costco-go/cmd/costco-cli@latest`.",
 			"Web URL: https://github.com/eshaffer321/itemize/releases",
 			"Link: [Providers](providers.md#homedepot) and [Types](../internal/adapters/providers/types.go).",
+			"Code-label link: [`internal/adapters/providers/types.go`](../internal/adapters/providers/types.go).",
+			"Inline code example link: `[label](target-not-a-file.md)` and `` `[ref-code]: missing-code.md` ``.",
 			`Titled link: [Providers](providers.md "Retailer guide") and [Angle](<providers.md>).`,
 			"Reference link: [Ref Providers][prov-ref]",
 			"[prov-ref]: providers.md#homedepot",
@@ -156,6 +160,8 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"Broken link: [Gone](design-migrations.md)",
 			`Broken titled link: [Gone Titled](missing-titled.md "Guide")`,
 			"Broken parent link: [Missing](../internal/nonexistent.go)",
+			"Escaping link to existing file outside checkout: [Escape](../../outside.md)",
+			"Escaping repo path: `internal/../../outside.md`",
 			"Broken ref link: [Gone Ref][gone-ref]",
 			"[gone-ref]: missing-ref.md#section",
 		}, "\n")
@@ -173,6 +179,8 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"design-migrations.md",
 			"missing-titled.md",
 			"../internal/nonexistent.go",
+			"../../outside.md",
+			"internal/../../outside.md",
 			"missing-ref.md",
 		}
 
@@ -310,7 +318,8 @@ func checkDocContent(root, docPath, content string) []docPathFinding {
 
 		if !inFence {
 			docDir := filepath.Dir(filepath.FromSlash(docPath))
-			for _, m := range markdownLinkPattern.FindAllStringSubmatch(line, -1) {
+			lineWithoutCodeSpans := stripInlineCodeSpans(line)
+			for _, m := range markdownLinkPattern.FindAllStringSubmatch(lineWithoutCodeSpans, -1) {
 				dest := m[1]
 				if dest == "" {
 					dest = m[2]
@@ -319,7 +328,7 @@ func checkDocContent(root, docPath, content string) []docPathFinding {
 					findings = append(findings, finding)
 				}
 			}
-			if m := markdownRefDefPattern.FindStringSubmatch(line); m != nil {
+			if m := markdownRefDefPattern.FindStringSubmatch(lineWithoutCodeSpans); m != nil {
 				if finding, ok := checkRelativeMarkdownTarget(root, docDir, docPath, lineNum, m[1]); ok {
 					findings = append(findings, finding)
 				}
@@ -348,6 +357,14 @@ func checkRelativeMarkdownTarget(root, docDir, docPath string, lineNum int, rawT
 		return docPathFinding{}, false
 	}
 	resolved := filepath.Clean(filepath.Join(root, docDir, filepath.FromSlash(target)))
+	if !isWithinRoot(root, resolved) {
+		return docPathFinding{
+			DocPath: docPath,
+			Line:    lineNum,
+			Ref:     target,
+			Reason:  "relative Markdown link escapes repository root",
+		}, true
+	}
 	if _, err := os.Stat(resolved); err != nil {
 		return docPathFinding{
 			DocPath: docPath,
@@ -357,6 +374,57 @@ func checkRelativeMarkdownTarget(root, docDir, docPath string, lineNum int, rawT
 		}, true
 	}
 	return docPathFinding{}, false
+}
+
+// stripInlineCodeSpans replaces CommonMark inline backtick code spans with
+// spaces so literal link syntax inside inline code (e.g. `[label](target.md)`)
+// is not treated as a Markdown link while preserving links whose labels contain
+// inline code (e.g. [`path`](../path)).
+func stripInlineCodeSpans(line string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			b.WriteByte(line[i])
+			i++
+			continue
+		}
+		runEnd := i
+		for runEnd < len(line) && line[runEnd] == '`' {
+			runEnd++
+		}
+		tickLen := runEnd - i
+
+		// Find the matching closing backtick run of exact length tickLen.
+		closeStart := -1
+		for j := runEnd; j < len(line); {
+			if line[j] != '`' {
+				j++
+				continue
+			}
+			k := j
+			for k < len(line) && line[k] == '`' {
+				k++
+			}
+			if k-j == tickLen {
+				closeStart = j
+				break
+			}
+			j = k
+		}
+		if closeStart < 0 {
+			// Unmatched backtick run: keep verbatim.
+			b.WriteString(line[i:runEnd])
+			i = runEnd
+			continue
+		}
+		spanEnd := closeStart + tickLen
+		for k := i; k < spanEnd; k++ {
+			b.WriteByte(' ')
+		}
+		i = spanEnd
+	}
+	return b.String()
 }
 
 // updateFenceState tracks CommonMark fenced code blocks by marker character
@@ -443,8 +511,25 @@ func pathExists(root, relSlashPath string) bool {
 	if relSlashPath == "" {
 		return true
 	}
-	_, err := os.Stat(filepath.Join(root, filepath.FromSlash(relSlashPath)))
+	resolved := filepath.Clean(filepath.Join(root, filepath.FromSlash(relSlashPath)))
+	if !isWithinRoot(root, resolved) {
+		return false
+	}
+	_, err := os.Stat(resolved)
 	return err == nil
+}
+
+func isWithinRoot(root, candidate string) bool {
+	cleanRoot := filepath.Clean(root)
+	cleanCandidate := filepath.Clean(candidate)
+	rel, err := filepath.Rel(cleanRoot, cleanCandidate)
+	if err != nil {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
 }
 
 func mustMkdirAll(t *testing.T, dir string) {

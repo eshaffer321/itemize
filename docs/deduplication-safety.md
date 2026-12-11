@@ -220,13 +220,15 @@ Use a `-days` window that reaches back to the orders. `itemize undo` never chang
 
 ### Test 2: Monarch State Protection
 ```bash
-# Back up and remove database
-cp monarch_sync.db monarch_sync.db.bak
-rm monarch_sync.db
+# Stop any running sync/serve jobs, then back up to a unique timestamped file before removing
+backup="monarch_sync.db.bak.$(date +%Y%m%d-%H%M%S)"
+cp -p monarch_sync.db "$backup" && rm monarch_sync.db
 
-# Re-run sync (dry-run first to inspect)
+# Dry-run against the fresh database to verify Layer 2 skips already-split parent transactions
 ./itemize walmart -dry-run -days 14 -verbose
-# Transactions that Monarch returns with HasSplits: true are skipped by Layer 2
+
+# Restore your original database (preserves TransactionClaims, cache, and undo snapshots)
+mv "$backup" monarch_sync.db
 ```
 
 ### Test 3: Force Flag
@@ -239,5 +241,5 @@ rm monarch_sync.db
 
 **Key Takeaway:** Your budget is protected by **two independent layers**:
 
-1. **Database tracking** — Fast, tracks `success` and `provisional` records plus per-order transaction ownership in `order_transactions`, and can be reset safely.
+1. **Database tracking** — Fast, tracks `success` and `provisional` records plus per-order transaction ownership in `order_transactions`. Resetting the database clears transaction claims, the item category cache, and undo snapshots.
 2. **Monarch state check** — Built-in safety net (`skipIfAlreadySplit`) that skips matched transactions with `HasSplits: true` and cannot be bypassed with `-force`.
