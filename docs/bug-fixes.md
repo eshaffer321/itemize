@@ -2290,3 +2290,13 @@ Explanation of why the bug occurred.
 - Memory leaks
 - Inefficient queries
 - N+1 problems
+
+### 2026-12-11: CLI help omitted valid categorizer backends (issue #254)
+
+**Description:** Top-level help and provider sync help omitted Ollama and LM Studio from the `CATEGORIZER_PROVIDER` choices. Provider sync help also omitted several environment variables from the top-level reference.
+
+**Test Case:** `internal/cli/usage_environment_test.go` (`TestUsageEnvironment`) checks both help outputs against the backend registry and compares their environment sections.
+
+**Fix Applied:** Render the environment reference from one shared helper and derive the provider list from the backend registry.
+
+**Commit Reference:** See the commit adding this entry.

@@ -1008,6 +1008,11 @@ func findBackendSpec(specs []BackendSpec, name string) (BackendSpec, bool) {
 	return BackendSpec{}, false
 }
 
+// CategorizerBackendNames returns the supported provider names in selection order.
+func CategorizerBackendNames() []string {
+	return backendSpecNames(backendSpecs)
+}
+
 func backendSpecNames(specs []BackendSpec) []string {
 	names := make([]string, len(specs))
 	for i, spec := range specs {

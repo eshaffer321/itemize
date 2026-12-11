@@ -3,6 +3,9 @@ package cli
 import (
 	"fmt"
 	"io"
+	"strings"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 )
 
 // PrintUsage writes the top-level itemize CLI usage and environment variable
@@ -102,7 +105,19 @@ Advanced Amazon Authentication:
   -headless        Run Amazon browser profile import headlessly
   -skip-auth-check Skip Amazon auth validation after importing cookies
 
-Environment Variables:
+`)
+	printEnvironmentUsage(w)
+	_, _ = fmt.Fprint(w, `
+Exit Codes:
+  0   Clean success
+  1   General, config, storage, partial target/order failure, or failed doctor check
+  2   Invalid CLI flag or usage error
+  3   Authentication failure (expired MONARCH_COOKIE or retailer session) on sync/learn/undo/owners
+`)
+}
+
+func printEnvironmentUsage(w io.Writer) {
+	_, _ = fmt.Fprint(w, `Environment Variables:
   MONARCH_COOKIE               Monarch browser session cookie (required)
   OPENAI_API_KEY               OpenAI API key
   OPENAI_DECISIONS_MODEL       Model override for CATEGORIZER_PROVIDER=openai-decisions
@@ -113,7 +128,7 @@ Environment Variables:
   ANTHROPIC_API_KEY            Anthropic Claude API key
   GEMINI_API_KEY               Google AI Studio (Gemini) API key
   GEMINI_MODEL                 Gemini model override (default gemini-3.5-flash-lite)
-  CATEGORIZER_PROVIDER         Force backend: 'openai', 'openai-decisions', 'chatgpt', 'openrouter', 'anthropic', 'gemini', or 'claude-cli'
+  CATEGORIZER_PROVIDER         Force backend: '`+strings.Join(clients.CategorizerBackendNames(), "', '")+`'
   CATEGORIZER_REVIEW_THRESHOLD Override low-confidence threshold in (0, 1]
   CATEGORIZER_EXPLICIT_REVIEW  Enable/disable explicit review choices ('true'/'false')
   CLAUDE_CLI_MODEL             Model override for CATEGORIZER_PROVIDER=claude-cli
@@ -130,11 +145,5 @@ Provider-Specific Environment Variables:
   TARGET_ACCOUNT_NAME        Target session account name (optional, default 'default')
   ITEMIZE_TARGET_DIR         Where Target sessions are saved (default ~/.itemize/target)
   ITEMIZE_TARGET_DUMP_DIR    Save every Target API response here (for debugging)
-
-Exit Codes:
-  0   Clean success
-  1   General, config, storage, partial target/order failure, or failed doctor check
-  2   Invalid CLI flag or usage error
-  3   Authentication failure (expired MONARCH_COOKIE or retailer session) on sync/learn/undo/owners
 `)
 }
