@@ -1,323 +1,91 @@
 # Adding New Providers
 
-This guide explains how to add support for new stores (like Costco, Target, Amazon) to the Monarch Sync Backend.
+This guide walks through adding a new retailer provider to `itemize`. For a complete, working reference implementation, follow Home Depot across [`internal/adapters/providers/homedepot/`](../internal/adapters/providers/homedepot/), [`internal/cli/providers.go`](../internal/cli/providers.go), and [`internal/application/sync/handlers/simple.go`](../internal/application/sync/handlers/simple.go).
 
 ## Overview
 
-The system uses a provider abstraction pattern that makes it easy to add new stores. Each provider implements a common interface, allowing the core processing logic to work with any store.
+`itemize` keeps business logic in `internal/domain/` pure (no HTTP, database, filesystem, or clock calls). Retailer integrations live under `internal/adapters/providers/` behind the interfaces defined in [`internal/adapters/providers/types.go`](../internal/adapters/providers/types.go):
 
-## Step-by-Step Guide
+- `providers.OrderProvider` — fetches orders, looks up individual order details, and runs auth/health checks.
+- `providers.Order` and `providers.OrderItem` — normalize retailer orders and line items for the matcher, categorizer, and splitter.
+- `providers.OrderReferenceProvider` (optional) — exposes a clickable order URL or receipt reference (`GetOrderReference()`) appended to Monarch notes when `monarch.include_order_links` is enabled.
 
-### 1. Create Your Store's SDK
+## The 5 Steps
 
-First, you need an SDK that can fetch order data from your store. This is typically a separate repository.
+### 1. Implement `providers.OrderProvider` in `internal/adapters/providers/<name>/`
 
-Example structure for a Costco client:
-```go
-// github.com/yourusername/costco-api/costco-client/client.go
-type CostcoClient struct {
-    // Client implementation
-}
-
-func (c *CostcoClient) GetOrders() ([]Order, error) {
-    // Fetch orders from Costco
-}
-```
-
-### 2. Implement the Provider Interface
-
-Create a new provider package in `internal/providers/[storename]/`:
+Create a new adapter package under `internal/adapters/providers/<name>/` importing the module's provider interfaces:
 
 ```go
-// internal/providers/costco/provider.go
-package costco
-
-import (
-    "context"
-    "time"
-    
-    "github.com/eshaffer321/monarchmoney-sync-backend/internal/providers"
-    costcoclient "github.com/yourusername/costco-api/costco-client"
-)
-
-type Provider struct {
-    client    *costcoclient.CostcoClient
-    logger    *slog.Logger
-    rateLimit time.Duration
-}
-
-func NewProvider(client *costcoclient.CostcoClient, logger *slog.Logger) *Provider {
-    return &Provider{
-        client:    client,
-        logger:    logger.With(slog.String("provider", "costco")),
-        rateLimit: 1 * time.Second,
-    }
-}
-
-// Implement all required methods:
-func (p *Provider) Name() string { return "costco" }
-func (p *Provider) DisplayName() string { return "Costco" }
-func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) { ... }
-func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (providers.Order, error) { ... }
-func (p *Provider) SupportsDeliveryTips() bool { return false }
-func (p *Provider) SupportsRefunds() bool { return true }
-func (p *Provider) SupportsBulkFetch() bool { return true }
-func (p *Provider) GetRateLimit() time.Duration { return p.rateLimit }
-func (p *Provider) HealthCheck(ctx context.Context) error { ... }
+import "github.com/eshaffer321/itemize/internal/adapters/providers"
 ```
 
-### 3. Implement Order and OrderItem Adapters
+See [`internal/adapters/providers/homedepot/`](../internal/adapters/providers/homedepot/) for the reference layout:
 
-Create adapters that convert your store's data structures to the common interfaces:
+- `provider.go` — implements `providers.OrderProvider` over a narrow consumer-side client interface (such as `hdClient`) wrapping the retailer SDK.
+- `order.go` — implements `providers.Order`, `providers.OrderItem`, and optionally `providers.OrderReferenceProvider`.
+- `refund.go` — optional separate order adapter when the retailer emits returns/refunds as distinct entries (negative `GetTotal()`).
+- `errors.go` — sanitizes SDK/client errors so local cookie/credential paths and raw response payloads never leak into logs or telemetry.
+- `provider_test.go`, `order_test.go` — unit tests with compile-time interface assertions (`var _ providers.OrderProvider = (*Provider)(nil)`).
 
-```go
-// internal/providers/costco/order.go
-type CostcoOrder struct {
-    id           string
-    date         time.Time
-    total        float64
-    subtotal     float64
-    tax          float64
-    items        []providers.OrderItem
-    rawOrder     *costcoclient.Order
-}
+Key contracts to satisfy:
 
-func (o *CostcoOrder) GetID() string { return o.id }
-func (o *CostcoOrder) GetDate() time.Time { return o.date }
-func (o *CostcoOrder) GetTotal() float64 { return o.total }
-// ... implement all Order interface methods
+- **`Name()` vs `DisplayName()`:** `Name()` returns the lowercase CLI/config/rule identifier (for example, `"homedepot"`). `DisplayName()` returns the human-readable merchant substring used by `fetchMonarchTransactions` in [`internal/application/sync/fetch.go`](../internal/application/sync/fetch.go) to filter Monarch transactions case-insensitively (for example, `"Home Depot"` matches `"THE HOME DEPOT"`).
+- **Stable deduplication keys:** `Order.GetID()` is the primary key in SQLite `processing_records`. If in-store receipts lack a globally unique order number, build a deterministic composite key (see `summaryID` in [`internal/adapters/providers/homedepot/order.go`](../internal/adapters/providers/homedepot/order.go)) and skip summaries with incomplete identity rather than persisting an ambiguous key.
+- **Purchase vs refund signs:** Return a positive `GetTotal()` for purchases (matched to negative Monarch charges) and a negative `GetTotal()` for returns/refunds (matched to positive Monarch credits).
+- **Rate limiting and retries:** Enforce request pacing and rate-limit retries inside your provider or SDK (see `sleepContext` and `getOrderWithRetry` in [`internal/adapters/providers/homedepot/provider.go`](../internal/adapters/providers/homedepot/provider.go)). Do not assume the orchestrator throttles requests using `GetRateLimit()`.
+- **Structured logging:** Accept a `*slog.Logger` scoped with `logging.WithSystem(base, "<name>")` from [`internal/infrastructure/logging/`](../internal/infrastructure/logging/) and log by level (`Debug`/`Info`/`Warn`/`Error`). Never log raw cookies, tokens, or credentials.
 
-type CostcoOrderItem struct {
-    item *costcoclient.Item
-}
+### 2. Add a Config Struct in `internal/infrastructure/config/config.go`
 
-func (i *CostcoOrderItem) GetName() string { return i.item.Description }
-func (i *CostcoOrderItem) GetPrice() float64 { return i.item.Price * float64(i.item.Quantity) }
-// ... implement all OrderItem interface methods
-```
+Add your provider's settings to `ProvidersConfig` in [`internal/infrastructure/config/config.go`](../internal/infrastructure/config/config.go) (modeled on `HomeDepotConfig`):
 
-### 4. Register the Provider
+- Use `Enabled *bool` with an `IsEnabled()` method defaulting to `true` when omitted, plus `LookbackDays`, `MaxOrders`, optional `Owner` (or `AccountOwners` for multi-account providers), and any provider-specific settings (such as `RateLimit` or `CookieFile`).
+- Wire environment variable defaults and overrides in `LoadFromEnv()` and `LoadOrEnv_WithPath()`.
+- Add your provider to `ResolveOwner()`, `ConfiguredOwners()`, and [`internal/infrastructure/config/owner_edit.go`](../internal/infrastructure/config/owner_edit.go) so `itemize owners` works.
+- Add a documented block to [`config.yaml`](../config.yaml) and any environment variables to [`.env.example`](../.env.example) and [`docs/configuration.md`](configuration.md).
 
-Update the main application to register your provider:
+### 3. Register Wiring in `internal/cli/providers.go` (and Entry Points)
 
-```go
-// cmd/sync/main.go (or wherever providers are registered)
+Wire provider construction, credential discovery, and CLI/API dispatch:
 
-import (
-    "github.com/eshaffer321/monarchmoney-sync-backend/internal/providers/costco"
-    costcoclient "github.com/yourusername/costco-api/costco-client"
-)
+- **Factory & credential discovery:** Add `New<Name>ProviderWithLogger`, `Has<Name>Credentials`, and hook discovery into `DiscoverTargets` in [`internal/cli/providers.go`](../internal/cli/providers.go).
+- **Target resolution & multi-provider sync:** Add the provider constant and resolution rules in [`internal/application/targets/targets.go`](../internal/application/targets/targets.go) and multi-target wiring in [`internal/application/sync/multi.go`](../internal/application/sync/multi.go).
+- **CLI subcommand & flags:** Add the subcommand route in [`internal/cli/router.go`](../internal/cli/router.go), update [`internal/cli/sync_all.go`](../internal/cli/sync_all.go), [`internal/cli/usage.go`](../internal/cli/usage.go), [`internal/cli/doctor.go`](../internal/cli/doctor.go), [`internal/cli/status.go`](../internal/cli/status.go), [`internal/cli/owners.go`](../internal/cli/owners.go), and [`internal/cli/serve.go`](../internal/cli/serve.go) as applicable.
+- **Doctor & HTTP API:** Register health/credential checks in [`internal/application/doctor/doctor.go`](../internal/application/doctor/doctor.go) and allow the provider in [`internal/application/service/sync_service.go`](../internal/application/service/sync_service.go) and [`internal/api/dto/sync.go`](../internal/api/dto/sync.go).
 
-func main() {
-    // ... existing code ...
-    
-    // Register providers
-    registry := providers.NewRegistry(logger)
-    
-    // Register Walmart (existing)
-    if cfg.Providers.Walmart.Enabled {
-        walmartClient := walmartclient.NewClient()
-        walmartProvider := walmart.NewProvider(walmartClient, logger)
-        registry.Register(walmartProvider)
-    }
-    
-    // Register Costco (new)
-    if cfg.Providers.Costco.Enabled {
-        costcoClient := costcoclient.NewClient()
-        costcoProvider := costco.NewProvider(costcoClient, logger)
-        registry.Register(costcoProvider)
-    }
-}
-```
+### 4. Route Through `SimpleHandler` or Add a Handler in `internal/application/sync/handlers/`
 
-### 5. Update Configuration
+Check whether [`SimpleHandler`](../internal/application/sync/handlers/simple.go) already covers your retailer:
 
-Add your provider to the configuration:
+- **Standard one-order-to-one-transaction retailers** (such as Costco, Target, and Home Depot) need no custom handler. `Orchestrator.processOrderWithReport` in [`internal/application/sync/orchestrator.go`](../internal/application/sync/orchestrator.go) automatically routes every provider other than Walmart and Amazon to `SimpleHandler`.
+- **Complex retailers** with multi-charge splitting, post-checkout driver tips, gift-card deductions, or refund consolidation need a dedicated handler under [`internal/application/sync/handlers/`](../internal/application/sync/handlers/) (see [`walmart.go`](../internal/application/sync/handlers/walmart.go) and [`amazon.go`](../internal/application/sync/handlers/amazon.go)).
 
-```yaml
-# config.yaml
-providers:
-  costco:
-    enabled: true
-    rate_limit: 1s
-    lookback_days: 30
-    max_orders: 0
-```
+Any custom handler must preserve the sync safety invariants documented in [deduplication-safety.md](deduplication-safety.md):
 
-### 6. Handle Provider-Specific Details
+1. Skip every transaction ID already in `usedTxnIDs`, and record every transaction ID the handler claims.
+2. Call `skipIfAlreadySplit` ([`internal/application/sync/handlers/already_split.go`](../internal/application/sync/handlers/already_split.go)) right after matching and before any review prompt, consolidation, or write.
+3. Perform Monarch mutations through `ApplySingleTransaction` / `ApplySplitTransaction` ([`internal/application/sync/handlers/monarch_sync.go`](../internal/application/sync/handlers/monarch_sync.go)) so pre-mutation snapshots for `itemize undo` are recorded.
 
-Each provider may have unique characteristics:
+### 5. Test and Verify Safely
 
-#### Authentication
-- **Cookies**: Like Walmart, may need browser cookies
-- **API Keys**: Some stores provide official APIs
-- **OAuth**: Some require OAuth flows
+Write unit tests covering `FetchOrders`, `GetOrderDetails`, `HealthCheck`, order/item conversion, refund/cancellation edge cases, and error sanitization (see [`internal/adapters/providers/homedepot/provider_test.go`](../internal/adapters/providers/homedepot/provider_test.go) and [`order_test.go`](../internal/adapters/providers/homedepot/order_test.go)), plus config, target-discovery, and CLI routing tests.
 
-#### Data Differences
-- **Membership Fees**: Costco has annual fees
-- **Bulk Items**: Different quantity handling
-- **Returns**: Some providers track returns differently
-- **Categories**: Store-specific category names
+Run the local verification suite:
 
-#### Transaction Matching
-Different stores may appear differently in bank transactions:
-- Walmart: "WALMART", "WAL-MART", "WALMART.COM"
-- Costco: "COSTCO", "COSTCO WHSE", "COSTCO.COM"
-- Target: "TARGET", "TGT", "TARGET.COM"
-
-Update the matching logic if needed:
-```go
-// internal/processor/processor.go
-func containsProvider(merchant, provider string) bool {
-    switch provider {
-    case "costco":
-        return strings.Contains(merchant, "COSTCO")
-    case "target":
-        return strings.Contains(merchant, "TARGET") || strings.Contains(merchant, "TGT")
-    default:
-        return strings.Contains(merchant, strings.ToUpper(provider))
-    }
-}
-```
-
-## Example: Adding Costco Support
-
-Here's a complete example of what you'd need to add Costco support:
-
-### 1. Directory Structure
-```
-internal/providers/costco/
-├── provider.go      # Main provider implementation
-├── order.go         # Order/Item adapters
-└── provider_test.go # Tests
-```
-
-### 2. Key Implementation Points
-
-```go
-// Special handling for Costco membership fees
-func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
-    orders, err := p.client.GetOrders()
-    if err != nil {
-        return nil, err
-    }
-    
-    var result []providers.Order
-    for _, order := range orders {
-        // Filter out membership renewal "orders"
-        if order.Type == "MEMBERSHIP_RENEWAL" {
-            continue
-        }
-        
-        // Convert to common format
-        result = append(result, p.convertOrder(order))
-    }
-    
-    return result, nil
-}
-
-// Handle bulk quantities
-type CostcoOrderItem struct {
-    item *costcoclient.Item
-}
-
-func (i *CostcoOrderItem) GetName() string {
-    // Include pack size in name for clarity
-    if i.item.PackSize > 1 {
-        return fmt.Sprintf("%s (Pack of %d)", i.item.Description, i.item.PackSize)
-    }
-    return i.item.Description
-}
-```
-
-## Testing Your Provider
-
-1. **Unit Tests**: Test the provider in isolation
-```go
-func TestCostcoProvider_FetchOrders(t *testing.T) {
-    // Mock the Costco client
-    // Test order fetching
-    // Verify conversion to common format
-}
-```
-
-2. **Integration Tests**: Test with real data (if available)
-```go
-func TestCostcoProvider_Integration(t *testing.T) {
-    if testing.Short() {
-        t.Skip("skipping integration test")
-    }
-    // Test with real Costco API
-}
-```
-
-3. **Manual Testing**: Test the full flow
 ```bash
-# Run with just your provider
-go run cmd/sync/main.go --provider=costco --dry-run
+go test ./internal/adapters/providers/<name>/... -v -race
+go test ./... -race
+make check-fmt
+make lint
 ```
 
-## Common Pitfalls
+Build the binary and run safe live smoke checks (real LLM categorization, **no Monarch writes**):
 
-1. **Date Parsing**: Different stores use different date formats
-2. **Price Calculation**: Some stores include tax in item prices, others don't
-3. **Quantity Handling**: Decimal vs integer quantities
-4. **Rate Limiting**: Respect each store's API limits
-5. **Error Handling**: Some stores have flaky APIs, add retries
-
-## Provider Capabilities
-
-Different providers support different features:
-
-| Provider | Delivery Tips | Refunds | Bulk Fetch | Categories |
-|----------|--------------|---------|------------|------------|
-| Walmart  | ✅           | ❌      | ✅         | ❌         |
-| Costco   | ❌           | ✅      | ✅         | ✅         |
-| Target   | ✅           | ✅      | ✅         | ✅         |
-| Amazon   | ❌           | ✅      | ❌         | ✅         |
-
-## Observability
-
-Your provider will automatically benefit from the structured logging:
-
-```go
-// Logs will include provider context
-logger.Info("processing order",
-    slog.String("provider", "costco"),
-    slog.String("order_id", order.ID),
-    slog.Float64("amount", order.Total),
-)
+```bash
+go build -o itemize ./cmd/itemize/
+./itemize doctor
+./itemize homedepot -dry-run -days 14 -verbose
 ```
 
-## Checklist for New Provider
-
-- [ ] Create store SDK/client (separate repo)
-- [ ] Implement `OrderProvider` interface
-- [ ] Create `Order` and `OrderItem` adapters
-- [ ] Handle provider-specific quirks
-- [ ] Add configuration section
-- [ ] Register in main application
-- [ ] Write unit tests
-- [ ] Test with real data
-- [ ] Update transaction matching logic
-- [ ] Document any special requirements
-- [ ] Add to provider capabilities table
-
-## Future Enhancements
-
-As you add providers, consider:
-
-1. **Provider Plugins**: Load providers dynamically
-2. **Provider Discovery**: Auto-detect available providers
-3. **Provider Health Dashboard**: Monitor all providers
-4. **Unified Authentication**: Handle various auth methods
-5. **Provider-Specific Rules**: Custom categorization per store
-
-## Need Help?
-
-If you're adding a new provider and run into issues:
-
-1. Check existing providers for examples
-2. Review the test files for patterns
-3. Enable debug logging for detailed output
-4. File an issue with your specific challenge
+Finally, document credential setup and provider behavior in [providers.md](providers.md), [README.md](../README.md), and (if the retailer has notable quirks) a provider-specific note like [homedepot-specifics.md](homedepot-specifics.md).

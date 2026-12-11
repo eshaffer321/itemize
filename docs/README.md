@@ -19,7 +19,6 @@ For build setup, git hooks, and pull request workflow, start with [CONTRIBUTING.
 - **[Deduplication Safety](deduplication-safety.md)** — How SQLite order tracking prevents duplicate splits and safe `-force` usage.
 - **[Testing](testing.md)** — Unit test conventions, race detector usage, coverage targets, and dry-run verification.
 - **[Logging](logging.md)** — Structured `slog` conventions and log-level guidelines.
-- **[Design & Migrations](design-migrations.md)** — SQLite schema history and goose migration design.
 
 ## Provider & engineering notes
 
