@@ -404,6 +404,18 @@ func TestParseMessagesResponse_ExtractsJSONWhenNotPrefilled(t *testing.T) {
 			want:     `{"ok":true}`,
 		},
 		{
+			name:     "inch mark quote in prose before valid json",
+			text:     "The 12\" ruler:\n{\"categorizations\":[]}",
+			wantJSON: true,
+			want:     `{"categorizations":[]}`,
+		},
+		{
+			name:     "root json array is rejected",
+			text:     `[{"item_name":"Milk"}]`,
+			wantJSON: true,
+			wantErr:  "anthropic response did not contain a valid JSON object",
+		},
+		{
 			name:     "no valid json object returns error",
 			text:     "Sorry, I cannot help with that.",
 			wantJSON: true,

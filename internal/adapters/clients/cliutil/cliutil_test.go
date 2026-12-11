@@ -116,6 +116,21 @@ func TestExtractJSONObject(t *testing.T) {
 			raw:     strings.Repeat("{", 20000),
 			wantErr: true,
 		},
+		{
+			name: "inch mark quote in surrounding prose does not swallow json object",
+			raw:  "The 12\" ruler:\n{\"categorizations\":[]}",
+			want: `{"categorizations":[]}`,
+		},
+		{
+			name: "same-line quote in surrounding prose does not swallow json object",
+			raw:  `The 12" ruler {"categorizations":[]}`,
+			want: `{"categorizations":[]}`,
+		},
+		{
+			name: "stray opening brace and prose quote on prior line still recover json object",
+			raw:  "Note: { see 12\" ruler\n{\"categorizations\":[{\"item_name\":\"Cup {Large} \\\"XL\\\"\"}]}",
+			want: `{"categorizations":[{"item_name":"Cup {Large} \"XL\""}]}`,
+		},
 	}
 
 	for _, tc := range tests {

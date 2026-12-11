@@ -1,6 +1,7 @@
 // Package cliutil provides shared subprocess, binary resolution, environment,
 // timeout, and JSON response normalization helpers reused across local CLI LLM
-// adapters (claudecli and agycli).
+// adapters (claudecli and agycli), with ExtractJSONObject also shared by
+// anthropic for non-prefilled JSON responses.
 package cliutil
 
 import (
@@ -170,6 +171,14 @@ func findFirstJSONObject(s string) (string, bool) {
 	for i := 0; i < len(trimmed); i++ {
 		ch := trimmed[i]
 		if inString {
+			if ch == '\n' || ch == '\r' {
+				// Unescaped raw newlines are illegal inside RFC 8259 JSON strings,
+				// so a stray quote after a stray '{' in prose cannot swallow a
+				// subsequent valid JSON object on a later line.
+				inString = false
+				escaped = false
+				continue
+			}
 			if escaped {
 				escaped = false
 				continue
@@ -185,7 +194,9 @@ func findFirstJSONObject(s string) (string, bool) {
 		}
 		switch ch {
 		case '"':
-			inString = true
+			if len(stack) > 0 {
+				inString = true
+			}
 		case '{':
 			stack = append(stack, i)
 		case '}':

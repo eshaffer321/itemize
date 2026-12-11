@@ -376,6 +376,46 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 		assert.Equal(t, 3, statusCalls)
 	})
 
+	t.Run("JSON extraction failure invalidates cached auth while valid JSON preserves cache", func(t *testing.T) {
+		statusCalls := 0
+		inferCalls := 0
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
+				statusCalls++
+				return []byte("Signed in\n"), nil, nil
+			}
+			inferCalls++
+			if inferCalls == 1 {
+				return []byte(`{"conversation_id":"c-bad","status":"SUCCESS","response":"not json at all"}`), nil, nil
+			}
+			return []byte(`{"conversation_id":"c-ok","status":"SUCCESS","response":"{\"categorizations\":[]}"}`), nil, nil
+		})
+
+		req := categorizer.ChatCompletionRequest{
+			Model:          "default",
+			ResponseFormat: &categorizer.ResponseFormat{Type: "json_object"},
+			Messages:       []categorizer.Message{{Role: "user", Content: "hi"}},
+		}
+
+		// First call: preflight passes (statusCalls=1), then JSON extraction fails and clears auth cache.
+		_, err := c.CreateChatCompletion(context.Background(), req)
+		require.ErrorIs(t, err, cliutil.ErrNoJSONObject)
+		assert.Equal(t, 1, statusCalls)
+
+		// Second call: must re-run auth preflight (statusCalls=2) and succeed with valid JSON.
+		resp, err := c.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"categorizations":[]}`, resp.Choices[0].Message.Content)
+		assert.Equal(t, 2, statusCalls)
+
+		// Third call: valid JSON response kept auth cached, so no third status probe.
+		resp, err = c.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"categorizations":[]}`, resp.Choices[0].Message.Content)
+		assert.Equal(t, 2, statusCalls)
+		assert.Equal(t, 3, inferCalls)
+	})
+
 	t.Run("CLI-native print timeout re-checks auth and halts retries if signed out, while unrelated errors mentioning timeout do not probe auth", func(t *testing.T) {
 		signedIn := true
 		statusCalls := 0

@@ -46,7 +46,7 @@ internal/
 │       ├── backends.go          # Registry (`backendSpecs`) & resolver for all 10 LLM backends
 │       ├── cache.go             # SQLite-backed categorizer.Cache adapter
 │       ├── retry.go             # RetryingChatClient wrapper
-│       ├── cliutil/             # Shared subprocess, env, timeout, and JSON helpers for CLI backends
+│       ├── cliutil/             # Shared subprocess, env, timeout, and JSON-extraction helpers (CLI backends + anthropic)
 │       ├── httpsec/             # Shared loopback checks, safe redirect policy, URL redaction, error sanitization
 │       ├── llmerr/              # Normalized LLM API errors, retryability, Retry-After parsing
 │       ├── llmretry/            # Context-aware exponential backoff helper
@@ -118,7 +118,7 @@ Integrates with external retail and AI APIs behind domain/application interfaces
   9. `ollama` — Local Ollama server (`localprobe/` + `openai/client.go`, default `http://localhost:11434/v1`)
   10. `lmstudio` — Local LM Studio server (`localprobe/` + `openai/client.go`, default `http://localhost:1234/v1`)
 
-  Shared HTTP redirect/cleartext/redaction guards live in `httpsec/`, CLI subprocess/JSON helpers in `cliutil/`, LLM error classification in `llmerr/`, retries in `llmretry/` and `retry.go`, and OAuth/PKCE helpers in `oauth/`.
+  Shared HTTP redirect/cleartext/redaction guards live in `httpsec/`, CLI subprocess and shared JSON-extraction helpers in `cliutil/` (reused by `anthropic/`, `claudecli/`, and `agycli/`), LLM error classification in `llmerr/`, retries in `llmretry/` and `retry.go`, and OAuth/PKCE helpers in `oauth/`.
 
 **Dependencies:** Domain, Infrastructure.
 

@@ -195,12 +195,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	}
 
 	if !c.isAuthFresh() {
-		gen := c.authGeneration()
-		if err := c.checkAuth(ctx, binPath); err != nil {
-			c.clearAuthVerified()
+		if err := c.reverifyAuth(ctx, binPath); err != nil {
 			return nil, err
 		}
-		c.markAuthVerifiedIfCurrent(gen)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -222,12 +219,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 		if runCtxErr := runCtx.Err(); runCtxErr != nil {
 			// If the user logged out mid-TTL, surface the non-retryable auth error
 			// immediately so RetryingChatClient does not hang across retry attempts.
-			gen := c.authGeneration()
-			if authErr := c.checkAuth(ctx, binPath); authErr != nil {
-				c.clearAuthVerified()
+			if authErr := c.reverifyAuth(ctx, binPath); authErr != nil {
 				return nil, authErr
 			}
-			c.markAuthVerifiedIfCurrent(gen)
 			return nil, fmt.Errorf("agy CLI timed out: %w", runCtxErr)
 		}
 		if errors.Is(cmdErr, exec.ErrNotFound) {
@@ -241,12 +235,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 		// Also re-check auth when agy's native --print-timeout fires before runCtx.
 		var timeoutErr *printTimeoutError
 		if ctx.Err() == nil && errors.As(err, &timeoutErr) {
-			gen := c.authGeneration()
-			if authErr := c.checkAuth(ctx, binPath); authErr != nil {
-				c.clearAuthVerified()
+			if authErr := c.reverifyAuth(ctx, binPath); authErr != nil {
 				return nil, authErr
 			}
-			c.markAuthVerifiedIfCurrent(gen)
 		}
 		return nil, err
 	}
@@ -254,6 +245,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	if request.ResponseFormat != nil && request.ResponseFormat.Type == "json_object" {
 		extracted, extractErr := cliutil.ExtractJSONObject(content)
 		if extractErr != nil {
+			c.clearAuthVerified()
 			return nil, fmt.Errorf("agy CLI %w", extractErr)
 		}
 		content = extracted
@@ -283,6 +275,19 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 		c.clearAuthVerified()
 		return err
 	}
+	return nil
+}
+
+// reverifyAuth runs a generation-guarded `agy login --status` probe, clearing
+// cached auth on failure and refreshing the TTL only if no concurrent
+// invalidation advanced the generation while the probe was in flight.
+func (c *Client) reverifyAuth(ctx context.Context, binPath string) error {
+	gen := c.authGeneration()
+	if err := c.checkAuth(ctx, binPath); err != nil {
+		c.clearAuthVerified()
+		return err
+	}
+	c.markAuthVerifiedIfCurrent(gen)
 	return nil
 }
 
