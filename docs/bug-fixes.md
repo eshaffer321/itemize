@@ -12,6 +12,19 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-11: Package cli tests could pass or fail based on shell credential variables (issue #253)
+
+**Description:**
+`internal/cli` tests called `config.LoadFromEnv`, which reads credentials from the process environment, with no isolation in place. `GEMINI_API_KEY=fake go test ./internal/cli/` failed doctor tests (`doctor_test.go:124-125`, expected 3 providers configured, actual 2). Any shell credential variable could leak into test assertions or the keychain, so results depended on the developer's environment.
+
+**Test Case:**
+`internal/cli/main_test.go`: `TestMain` unsets every environment variable `config.LoadFromEnv` reads (all 40: provider API keys and models, Monarch session cookie and database path, retailer account names, cookie files and sync knobs, logging), disables the OS keychain, and points the credentials file and auth directory at a temp dir before any test runs. Reproduced first with `GEMINI_API_KEY=fake`; passes after with the full fake-credential set.
+
+**Fix Applied:**
+Test-only change: new `TestMain` in `internal/cli/main_test.go`. `go test ./internal/cli/` passes with `GEMINI_API_KEY=fake OPENAI_API_KEY=fake ANTHROPIC_API_KEY=fake MONARCH_COOKIE=fake OPENROUTER_API_KEY=fake CATEGORIZER_PROVIDER=gemini`.
+
+**Commit:** test/253-isolate-cli-credentials
+
 ### 2026-12-10: Amazon transaction-fetch failures and mid-run sign-in/throttling reported as "not yet charged" (issue #246)
 
 **Description:**
