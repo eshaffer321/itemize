@@ -171,8 +171,10 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	}
 
 	if len(args) == 0 {
-		_ = PrintUsage(stdout)
-		return 1
+		if err := PrintUsage(stdout); err != nil {
+			return errorf(stderr, "could not write usage: %v", err)
+		}
+		return ExitCodeError
 	}
 
 	command, rest := args[0], args[1:]
@@ -467,8 +469,12 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	case "costco", "walmart", "amazon", "target", "homedepot":
 		return r.runProvider(ctx, command, rest, stdin, stdout, stderr)
 	default:
-		_, _ = fmt.Fprintf(stdout, "Unknown provider: %s\n", command)
-		_ = PrintUsage(stdout)
+		if _, err := fmt.Fprintf(stdout, "Unknown provider: %s\n", command); err != nil {
+			return errorf(stderr, "could not write usage: %v", err)
+		}
+		if err := PrintUsage(stdout); err != nil {
+			return errorf(stderr, "could not write usage: %v", err)
+		}
 		return ExitCodeUsage
 	}
 }
