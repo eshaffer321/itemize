@@ -281,7 +281,7 @@ func TestRunInitCommand_LocalFlows(t *testing.T) {
 		assert.Equal(t, InitOutcomeConfigured, res.Outcome)
 		assert.Equal(t, credentials.ProviderOllama, res.Provider)
 		assert.Equal(t, 2, probeCount)
-		assert.Contains(t, out.String(), "must be localhost or a loopback IP")
+		assert.Contains(t, out.String(), "refusing non-loopback host")
 		rec, err := store.Get(t.Context(), credentials.ProviderOllama)
 		require.NoError(t, err)
 		assert.Equal(t, "llama3.2", rec.Model)
@@ -1101,7 +1101,7 @@ func TestValidateManualLocalURL(t *testing.T) {
 		{
 			name:    "rejects non-loopback host",
 			raw:     "https://api.example.com/v1",
-			wantErr: "must be localhost or a loopback IP",
+			wantErr: "refusing non-loopback host",
 		},
 		{
 			name:    "rejects userinfo credentials",

@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"math"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
@@ -26,7 +25,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
-	"golang.org/x/term"
 )
 
 const (
@@ -680,15 +678,8 @@ func (w *initWizard) runManualLocalFlow() (credentials.Record, string, string, i
 
 func validateManualLocalURL(raw string) (normalizedURL string, provider string, err error) {
 	trimmed := strings.TrimSpace(raw)
-	u, parseErr := url.Parse(trimmed)
-	if parseErr != nil || u.Hostname() == "" {
-		return "", "", errors.New("invalid local URL: must be an http:// or https:// loopback URL")
-	}
-	if u.User != nil {
-		return "", "", errors.New("invalid local URL: must not include userinfo credentials")
-	}
-	if !httpsec.IsLoopbackHost(u.Hostname()) {
-		return "", "", fmt.Errorf("invalid local URL: host %q must be localhost or a loopback IP", formatTerminalSafe(u.Hostname()))
+	if err := localprobe.ValidateLoopbackURL(trimmed, "local URL"); err != nil {
+		return "", "", err
 	}
 	norm, secErr := httpsec.SecureEndpointURL(trimmed, "", httpsec.EndpointOptions{
 		Label:              "local base URL",
@@ -1034,17 +1025,19 @@ func readSecretWithReader(ctx context.Context, in io.Reader, fallbackReader *buf
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if f, ok := in.(*os.File); ok {
-		if fd, ok := fileFD(f); ok && term.IsTerminal(fd) {
-			secret, err := readTerminalSecretPlatform(ctx, fd, func() {
-				if out != nil && prompt != "" {
-					_, _ = fmt.Fprint(out, prompt)
+	if isReaderTerminal(in) {
+		if f, ok := in.(*os.File); ok {
+			if fd, ok := fileFD(f); ok {
+				secret, err := readTerminalSecretPlatform(ctx, fd, func() {
+					if out != nil && prompt != "" {
+						_, _ = fmt.Fprint(out, prompt)
+					}
+				})
+				if out != nil {
+					_, _ = fmt.Fprintln(out)
 				}
-			})
-			if out != nil {
-				_, _ = fmt.Fprintln(out)
+				return secret, err
 			}
-			return secret, err
 		}
 	}
 	if out != nil && prompt != "" {

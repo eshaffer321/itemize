@@ -661,6 +661,31 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 	})
 }
 
+func TestValidateLoopbackURL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{name: "valid localhost http", raw: "http://localhost:11434/v1"},
+		{name: "valid loopback ipv4 https", raw: "https://127.0.0.1:8080/v1"},
+		{name: "empty url", raw: "   ", wantErr: "empty URL"},
+		{name: "non-http scheme", raw: "ftp://localhost:11434/v1", wantErr: "must be an http:// or https:// URL with a host"},
+		{name: "userinfo rejected", raw: "http://user:pass@localhost:11434/v1", wantErr: "must not include userinfo credentials"},
+		{name: "non-loopback host rejected", raw: "https://api.example.com/v1", wantErr: "refusing non-loopback host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateLoopbackURL(tc.raw, "local URL")
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

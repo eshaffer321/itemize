@@ -168,12 +168,12 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 		BaseURL:  strings.TrimSpace(spec.BaseURL),
 	}
 
-	if err := validateLoopbackURL(srv.ProbeURL, "probe URL"); err != nil {
+	if err := ValidateLoopbackURL(srv.ProbeURL, "probe URL"); err != nil {
 		srv.Err = err
 		return srv
 	}
 	if srv.BaseURL != "" {
-		if err := validateLoopbackURL(srv.BaseURL, "base URL"); err != nil {
+		if err := ValidateLoopbackURL(srv.BaseURL, "base URL"); err != nil {
 			srv.Err = err
 			return srv
 		}
@@ -244,7 +244,7 @@ func ProbeOllamaModelCapabilities(ctx context.Context, baseURL, model string, op
 		return nil, false
 	}
 	showURL := strings.TrimSuffix(spec.ProbeURL, "/api/tags") + "/api/show"
-	if err := validateLoopbackURL(showURL, "show URL"); err != nil {
+	if err := ValidateLoopbackURL(showURL, "show URL"); err != nil {
 		return nil, false
 	}
 
@@ -423,7 +423,9 @@ func parseLoopbackURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func validateLoopbackURL(raw, label string) error {
+// ValidateLoopbackURL verifies that raw parses cleanly as an http:// or
+// https:// URL on a loopback host with no userinfo credentials.
+func ValidateLoopbackURL(raw, label string) error {
 	if _, err := parseLoopbackURL(raw); err != nil {
 		return fmt.Errorf("invalid %s: %w", label, err)
 	}
