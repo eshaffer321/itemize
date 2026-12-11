@@ -19,6 +19,10 @@ var ErrPaymentPending = errors.New("payment pending: order has not been charged 
 // no bank transaction exists in Monarch to match against.
 var ErrGiftCardOrder = errors.New("no bank charges found (order paid entirely with gift cards/points)")
 
+// ErrTransactionsUnavailable indicates fetching the order's payment transactions
+// failed, so its charges are unknown and must not be reported as not yet charged.
+var ErrTransactionsUnavailable = errors.New("order transactions unavailable")
+
 // Order wraps a ParsedOrder to implement the providers.Order interface
 type Order struct {
 	parsedOrder *ParsedOrder
@@ -105,6 +109,9 @@ func (o *Order) GetOrderReference() string {
 // Returns multiple charges for multi-shipment orders
 // Filters out non-bank transactions like gift cards, points, etc.
 func (o *Order) GetFinalCharges() ([]float64, error) {
+	if o.parsedOrder.TransactionsErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrTransactionsUnavailable, o.parsedOrder.TransactionsErr)
+	}
 	if len(o.parsedOrder.Transactions) == 0 {
 		// No transactions at all - order hasn't been charged yet (awaiting shipment)
 		return nil, ErrPaymentPending
@@ -190,6 +197,9 @@ func isBankCharge(tx *ParsedTransaction) bool {
 // (Amazon Visa points, gift cards, promotional credits, etc.)
 // These won't appear in Monarch as they aren't actual bank transactions
 func (o *Order) GetNonBankAmount() (float64, error) {
+	if o.parsedOrder.TransactionsErr != nil {
+		return 0, fmt.Errorf("%w: %w", ErrTransactionsUnavailable, o.parsedOrder.TransactionsErr)
+	}
 	var nonBankTotal float64
 	for _, tx := range o.parsedOrder.Transactions {
 		// Skip refunds, pending entries, and non-positive amounts

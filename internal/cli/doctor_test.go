@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -972,5 +973,68 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 		check := runCategorizerDoctor(t, &config.Config{}, false, localprobe.Options{})
 		assert.Equal(t, doctor.StatusFail, check.Status)
 		assert.Contains(t, check.Fix, "ollama serve")
+	})
+}
+
+type doctorRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f doctorRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestCheckAmazonDoctor_BlockedVsSignInFixHint(t *testing.T) {
+	cookieFile := filepath.Join(t.TempDir(), "cookies-wife.json")
+	cookieData := `{"cookies":[` +
+		`{"name":"session-id","value":"s","domain":".amazon.com","path":"/"},` +
+		`{"name":"session-token","value":"t","domain":".amazon.com","path":"/"},` +
+		`{"name":"ubid-main","value":"u","domain":".amazon.com","path":"/"},` +
+		`{"name":"at-main","value":"a","domain":".amazon.com","path":"/"}` +
+		`]}`
+	require.NoError(t, os.WriteFile(cookieFile, []byte(cookieData), 0o600))
+
+	cfg := &config.Config{}
+	cfg.Providers.Amazon.CookieFile = cookieFile
+	target := targets.Target{
+		Provider:    targets.ProviderAmazon,
+		Account:     "",
+		DisplayName: "Amazon",
+		Configured:  true,
+	}
+
+	t.Run("robot check emits wait/retry fix instead of re-auth", func(t *testing.T) {
+		orig := http.DefaultTransport
+		http.DefaultTransport = doctorRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`<html><title>Robot Check</title><input id="captchacharacters"></html>`)),
+				Request:    req,
+			}, nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = orig })
+
+		outcome := checkAmazonDoctor(context.Background(), cfg, target, false, nil)
+		assert.Equal(t, doctor.StatusFail, outcome.Status)
+		assert.NotContains(t, outcome.Detail, "amazon auth check failed")
+		assert.NotContains(t, outcome.Detail, "itemize amazon setup")
+		assert.NotContains(t, outcome.Fix, "itemize amazon setup")
+		assert.Contains(t, strings.ToLower(outcome.Fix), "retry")
+	})
+
+	t.Run("sign-in page emits amazon setup fix", func(t *testing.T) {
+		orig := http.DefaultTransport
+		http.DefaultTransport = doctorRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`<html><title>Amazon Sign-In</title><input id="ap_email"></html>`)),
+				Request:    req,
+			}, nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = orig })
+
+		outcome := checkAmazonDoctor(context.Background(), cfg, target, false, nil)
+		assert.Equal(t, doctor.StatusFail, outcome.Status)
+		assert.Contains(t, outcome.Fix, "itemize amazon setup")
 	})
 }

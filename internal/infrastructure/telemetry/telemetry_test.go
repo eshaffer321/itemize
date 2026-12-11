@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	amazongo "github.com/eshaffer321/amazon-go"
 	itemsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/version"
@@ -635,12 +636,13 @@ func TestCaptureError_OnlySendsUnexpectedToSentryAndCountsAllInPostHog(t *testin
 	// Expected user-side errors must NOT create Sentry Issues, but DO emit
 	// low-cardinality command_error counts (without error text) to PostHog.
 	CaptureError(fmt.Errorf("sync failed: %w", itemsync.ErrMonarchAuth), "walmart", "sync")
-	CaptureError(errors.New("amazon auth check failed: Amazon rejected the saved cookies"), "amazon", "sync")
+	CaptureError(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired), "amazon", "sync")
+	CaptureError(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked), "amazon", "sync")
 	CaptureError(errors.New("no LLM API key configured"), "walmart", "init")
 	CaptureError(context.Canceled, "walmart", "sync")
 	flush()
 
-	assert.Empty(t, sentryTransport.Events(), "expected auth/config/canceled errors must not be sent to Sentry")
+	assert.Empty(t, sentryTransport.Events(), "expected auth/blocked/config/canceled errors must not be sent to Sentry")
 
 	// Unexpected errors MUST be sent to Sentry (with anonymous UUID User.ID)
 	// AND counted in PostHog.
@@ -656,7 +658,7 @@ func TestCaptureError_OnlySendsUnexpectedToSentryAndCountsAllInPostHog(t *testin
 	assert.Equal(t, installID, sentryEvents[0].User.ID)
 
 	phEvents := phServer.Events()
-	require.Len(t, phEvents, 5)
+	require.Len(t, phEvents, 6)
 	gotKinds := make([]any, 0, len(phEvents))
 	for _, ev := range phEvents {
 		assert.Equal(t, "command_error", ev.Event)
@@ -665,7 +667,7 @@ func TestCaptureError_OnlySendsUnexpectedToSentryAndCountsAllInPostHog(t *testin
 		assert.NotContains(t, ev.Properties, "error", "raw error messages must never be sent to PostHog")
 		gotKinds = append(gotKinds, ev.Properties["error_kind"])
 	}
-	assert.ElementsMatch(t, []any{"monarch_auth", "provider_auth", "config", "canceled", "unexpected"}, gotKinds)
+	assert.ElementsMatch(t, []any{"monarch_auth", "provider_auth", "provider_blocked", "config", "canceled", "unexpected"}, gotKinds)
 
 	// Non-retail provider errors (e.g. serve port 4560) must not misclassify as provider_auth.
 	CaptureError(errors.New("listen tcp :4560: bind: address already in use"), "serve", "serve")
@@ -679,7 +681,7 @@ func TestCaptureError_OnlySendsUnexpectedToSentryAndCountsAllInPostHog(t *testin
 	CaptureSyncWithMeta("walmart", itemsync.Options{}, &itemsync.Result{ProcessedCount: 1}, SyncMeta{})
 	flush()
 	assert.Len(t, sentryTransport.Events(), 2)
-	assert.Len(t, phServer.Events(), 6)
+	assert.Len(t, phServer.Events(), 7)
 }
 
 func TestClassifyErrorKind(t *testing.T) {
@@ -690,6 +692,9 @@ func TestClassifyErrorKind(t *testing.T) {
 	assert.Equal(t, "lock_conflict", ClassifyErrorKindForProvider(fmt.Errorf("undo: %w", procguard.ErrLocked), "walmart"))
 	assert.Equal(t, "monarch_auth", ClassifyErrorKind(fmt.Errorf("sync failed: %w", itemsync.ErrMonarchAuth)))
 	assert.Equal(t, "provider_auth", ClassifyErrorKind(errors.New("walmart session cookie expired")))
+	assert.Equal(t, "provider_auth", ClassifyErrorKindForProvider(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired), "amazon"))
+	assert.Equal(t, "provider_blocked", ClassifyErrorKindForProvider(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked), "amazon"))
+	assert.Equal(t, "provider_blocked", ClassifyErrorKind(fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked)))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New("no LLM API key configured")))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New("learn: stdin is not a terminal")))
 	assert.Equal(t, "unexpected", ClassifyErrorKind(errors.New("sqlite database is locked")))

@@ -411,10 +411,14 @@ func checkAmazonDoctor(ctx context.Context, cfg *config.Config, target targets.T
 		}
 	}
 	if err := provider.HealthCheck(ctx); err != nil {
+		fix := targets.FixCommand(targets.ProviderAmazon, target.Account, cfg.Providers.Amazon.CookieFile)
+		if sync.IsProviderBlockedFailure(err) {
+			fix = "wait a few minutes and retry"
+		}
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: cleanProviderError(targets.ProviderAmazon, err),
-			Fix:    targets.FixCommand(targets.ProviderAmazon, target.Account, cfg.Providers.Amazon.CookieFile),
+			Fix:    fix,
 		}
 	}
 	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}

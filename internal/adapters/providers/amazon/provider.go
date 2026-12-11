@@ -4,6 +4,7 @@ package amazon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -16,13 +17,52 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 )
 
+// IsSignInRequiredError reports whether err indicates Amazon rejected the
+// session and requires re-authentication.
+func IsSignInRequiredError(err error) bool {
+	return errors.Is(err, amazongo.ErrSignInRequired)
+}
+
+// IsBlockedError reports whether err indicates Amazon throttled or blocked
+// the request (such as a robot-check/captcha page, HTTP 503, or exhausted 429s).
+func IsBlockedError(err error) bool {
+	return errors.Is(err, amazongo.ErrBlocked)
+}
+
+// FatalFetchError returns a non-nil error when err represents an Amazon
+// sign-in requirement, throttling/block, or caller cancellation/deadline so
+// callers abort the sync instead of degrading to per-order or non-order errors.
+// Per-request HTTP timeouts while ctx is still live return nil.
+func FatalFetchError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if IsSignInRequiredError(err) || IsBlockedError(err) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if ctxErr := contextErr(ctx); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return err
+		}
+		return ctxErr
+	}
+	return nil
+}
+
+func contextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
 // validProfilePattern matches alphanumeric, dash, and underscore characters only.
 var validProfilePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 var chromeVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+$`)
 
 type amazonClient interface {
 	FetchOrders(ctx context.Context, opts amazongo.FetchOptions) ([]*amazongo.Order, error)
-	FetchOrderWithTransactions(ctx context.Context, orderID string) (*amazongo.Order, []*amazongo.Transaction, error)
+	FetchOrder(ctx context.Context, orderID string) (*amazongo.Order, error)
 	FetchTransactions(ctx context.Context, orderID string) ([]*amazongo.Transaction, error)
 	HealthCheck() error
 	SaveCookies() error
@@ -131,6 +171,10 @@ func (p *Provider) DisplayName() string {
 
 // FetchOrders fetches orders from Amazon within the specified date range.
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
+
 	p.logger.Info("fetching orders",
 		slog.Time("start_date", opts.StartDate),
 		slog.Time("end_date", opts.EndDate),
@@ -142,7 +186,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		return nil, err
 	}
 	if err := client.HealthCheck(); err != nil {
-		return nil, p.authCheckError(err)
+		return nil, p.healthCheckError(ctx, err)
 	}
 
 	amazonOrders, err := client.FetchOrders(ctx, amazongo.FetchOptions{
@@ -152,7 +196,10 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		IncludeDetails: opts.IncludeDetails,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch Amazon orders: %w", err)
+		return nil, p.wrapClientError(ctx, "failed to fetch Amazon orders", err)
+	}
+	if err := contextErr(ctx); err != nil {
+		return nil, err
 	}
 
 	orders := make([]providers.Order, 0, len(amazonOrders))
@@ -161,15 +208,11 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			continue
 		}
 
-		transactions, err := client.FetchTransactions(ctx, amazonOrder.ID)
+		order, err := p.buildOrderWithTransactions(ctx, client, amazonOrder)
 		if err != nil {
-			p.logger.Warn("failed to fetch Amazon transactions",
-				slog.String("order_id", amazonOrder.ID),
-				slog.String("error", err.Error()))
+			return nil, err
 		}
-
-		parsedOrder := convertGoOrder(amazonOrder, transactions)
-		orders = append(orders, NewOrder(parsedOrder, p.logger))
+		orders = append(orders, order)
 	}
 
 	p.logger.Info("processed orders", slog.Int("count", len(orders)))
@@ -180,21 +223,53 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 // GetOrderDetails fetches details for a specific order.
 func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (providers.Order, error) {
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
+
 	client, err := p.getClient()
 	if err != nil {
 		return nil, err
 	}
 
-	amazonOrder, transactions, err := client.FetchOrderWithTransactions(ctx, orderID)
+	amazonOrder, err := client.FetchOrder(ctx, orderID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch Amazon order %q: %w", orderID, err)
+		return nil, p.wrapClientError(ctx, fmt.Sprintf("failed to fetch Amazon order %q", orderID), err)
 	}
 	if amazonOrder == nil {
 		return nil, fmt.Errorf("amazon order %q not found", orderID)
 	}
+
+	order, err := p.buildOrderWithTransactions(ctx, client, amazonOrder)
+	if err != nil {
+		return nil, err
+	}
 	p.saveCookies(client)
 
-	return NewOrder(convertGoOrder(amazonOrder, transactions), p.logger), nil
+	return order, nil
+}
+
+func (p *Provider) buildOrderWithTransactions(ctx context.Context, client amazonClient, amazonOrder *amazongo.Order) (*Order, error) {
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
+
+	transactions, err := client.FetchTransactions(ctx, amazonOrder.ID)
+	if err != nil {
+		if fatalErr := p.fatalFetchError(ctx, err); fatalErr != nil {
+			return nil, fatalErr
+		}
+		p.logger.Warn("failed to fetch Amazon transactions",
+			slog.String("order_id", amazonOrder.ID),
+			slog.String("error", err.Error()))
+		transactions = nil
+	} else if ctxErr := contextErr(ctx); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	parsedOrder := convertGoOrder(amazonOrder, transactions)
+	parsedOrder.TransactionsErr = err
+	return NewOrder(parsedOrder, p.logger), nil
 }
 
 // SupportsDeliveryTips returns whether Amazon supports delivery tips.
@@ -230,7 +305,7 @@ func (p *Provider) HealthCheck(ctx context.Context) error {
 		return err
 	}
 	if err := client.HealthCheck(); err != nil {
-		return p.authCheckError(err)
+		return p.healthCheckError(ctx, err)
 	}
 	return nil
 }
@@ -331,12 +406,67 @@ func (p *Provider) loginCommand() string {
 	return fmt.Sprintf("run 'itemize amazon setup%s' to authenticate", accountArg)
 }
 
+// wrappedError presents a user-facing message while keeping the original
+// upstream sentinel reachable via errors.Is / errors.As.
+type wrappedError struct {
+	msg   string
+	cause error
+}
+
+func (e *wrappedError) Error() string { return e.msg }
+func (e *wrappedError) Unwrap() error { return e.cause }
+
 func (p *Provider) authCheckError(err error) error {
 	message := err.Error()
 	if strings.Contains(strings.ToLower(message), "cookies are expired") {
 		message = "Amazon rejected the saved cookies or opened a sign-in page"
 	}
-	return fmt.Errorf("amazon auth check failed: %s. %s", message, p.loginCommand())
+	return &wrappedError{
+		msg:   fmt.Sprintf("amazon auth check failed: %s. %s", message, p.loginCommand()),
+		cause: err,
+	}
+}
+
+func (p *Provider) blockedError(err error) error {
+	return &wrappedError{
+		msg:   "Amazon is throttling or blocking requests; wait a few minutes and retry",
+		cause: err,
+	}
+}
+
+func (p *Provider) fatalFetchError(ctx context.Context, err error) error {
+	fatal := FatalFetchError(ctx, err)
+	if fatal == nil {
+		return nil
+	}
+	switch {
+	case IsSignInRequiredError(fatal):
+		return p.authCheckError(fatal)
+	case IsBlockedError(fatal):
+		return p.blockedError(fatal)
+	default:
+		return fatal
+	}
+}
+
+func (p *Provider) healthCheckError(ctx context.Context, err error) error {
+	if fatalErr := p.fatalFetchError(ctx, err); fatalErr != nil {
+		return fatalErr
+	}
+	// Go's net/http timeoutError matches context.DeadlineExceeded even when the
+	// caller context is still active; surface timeouts directly rather than
+	// blaming saved cookies.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return p.authCheckError(err)
+}
+
+func (p *Provider) wrapClientError(ctx context.Context, prefix string, err error) error {
+	if fatalErr := p.fatalFetchError(ctx, err); fatalErr != nil {
+		return fatalErr
+	}
+	return fmt.Errorf("%s: %w", prefix, err)
 }
 
 func convertGoOrder(order *amazongo.Order, transactions []*amazongo.Transaction) *ParsedOrder {

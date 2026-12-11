@@ -3,8 +3,10 @@ package sync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
+	amazongo "github.com/eshaffer321/amazon-go"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -179,4 +181,57 @@ func TestIsProviderAuthFailure_StatusCodesMatchOnlyStandalone(t *testing.T) {
 	for _, msg := range []string{"401", "HTTP 401", "status=403", "status: 456, retry", "(HTTP 401)", `{"code":403}`, "http_401", "HTTP401"} {
 		assert.True(t, IsProviderAuthFailure(errors.New(msg)), msg)
 	}
+}
+
+func TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings(t *testing.T) {
+	// Exact amazon-go v0.6.0 error shape collides with the Monarch exclusion
+	// substring "failed to fetch transactions"; the sentinel must win.
+	signInErr := fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired)
+	assert.True(t, IsProviderAuthFailure(signInErr))
+	assert.False(t, IsProviderBlockedFailure(signInErr))
+
+	// Blocked errors must never trigger provider re-auth, even if wrapped with
+	// transaction-fetch text or auth-like keywords.
+	blockedErr := fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked)
+	assert.False(t, IsProviderAuthFailure(blockedErr))
+	assert.True(t, IsProviderBlockedFailure(blockedErr))
+
+	blockedWithAuthWord := fmt.Errorf("amazon auth rejected status 403: %w", amazongo.ErrBlocked)
+	assert.False(t, IsProviderAuthFailure(blockedWithAuthWord))
+	assert.True(t, IsProviderBlockedFailure(blockedWithAuthWord))
+
+	// RunMulti continues to the next target on both, setting FixHint only for ErrSignInRequired.
+	runnable := []targets.Target{
+		{Provider: targets.ProviderAmazon, Account: "wife", DisplayName: "Amazon (wife)", Configured: true},
+		{Provider: targets.ProviderWalmart, DisplayName: "Walmart", Configured: true},
+	}
+	preflight := func(_ context.Context) (PreflightSummary, error) {
+		return PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil
+	}
+
+	signInRes, err := RunMulti(context.Background(), runnable, nil, preflight,
+		func(_ context.Context, target targets.Target) (*Result, error) {
+			if target.Provider == targets.ProviderAmazon {
+				return nil, signInErr
+			}
+			return &Result{ProcessedCount: 1}, nil
+		}, MultiRunOptions{})
+	require.NoError(t, err)
+	require.Len(t, signInRes.Targets, 2)
+	assert.Equal(t, 1, signInRes.FailedTargets)
+	assert.Equal(t, 1, signInRes.TotalProcessed)
+	assert.Equal(t, "itemize amazon setup -account wife", signInRes.Targets[0].FixHint)
+
+	blockedRes, err := RunMulti(context.Background(), runnable, nil, preflight,
+		func(_ context.Context, target targets.Target) (*Result, error) {
+			if target.Provider == targets.ProviderAmazon {
+				return nil, blockedErr
+			}
+			return &Result{ProcessedCount: 2}, nil
+		}, MultiRunOptions{})
+	require.NoError(t, err)
+	require.Len(t, blockedRes.Targets, 2)
+	assert.Equal(t, 1, blockedRes.FailedTargets)
+	assert.Equal(t, 2, blockedRes.TotalProcessed)
+	assert.Empty(t, blockedRes.Targets[0].FixHint)
 }

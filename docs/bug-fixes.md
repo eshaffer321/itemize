@@ -12,6 +12,37 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-10: Amazon transaction-fetch failures and mid-run sign-in/throttling reported as "not yet charged" (issue #246)
+
+**Description:**
+When Amazon failed to return an order's transactions page—either because `FetchTransactions` returned an error that `itemize` dropped, or because Amazon served a sign-in/MFA or robot-check/throttled page mid-run—`Order.GetFinalCharges()` saw zero transactions and returned `ErrPaymentPending`. `AmazonHandler.ProcessOrder` turned that into `SkipReasonNotCharged`, and the orchestrator recorded the order in `unmatched_orders` and `processing_records` (`status="pending"`), producing false "not yet charged" / stale unmatched warnings instead of reporting a transaction-fetch failure or aborting on session/throttling errors. Additionally, `amazon-go v0.6.0` wraps transaction errors with `"failed to fetch transactions: %w"`, colliding with the Monarch exclusion substring in `isProviderAuthFailure`.
+
+**Test Case:**
+- `internal/adapters/providers/amazon/order_test.go` (`TestOrder_GetFinalChargesAndNonBankAmount_TransactionsUnavailable`)
+- `internal/adapters/providers/amazon/provider_test.go` (`TestProvider_FetchOrdersKeepsOrderWhenTransactionsFail`, `TestProvider_FetchOrdersGenuineEmptyTransactionsStillReturnsPending`, `TestProvider_GetOrderDetailsPreservesNonFatalTransactionsError`, `TestProvider_HealthCheckPreservesSignInAndBlockedSentinels`, `TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors`, `TestProvider_GetOrderDetailsFailsFastOnSignInAndBlocked`)
+- `internal/adapters/providers/amazon/returns_test.go` (`TestAttachRefundTenders_AbortsOnFatalAndContinuesOnTransient`)
+- `internal/application/sync/handlers/amazon_test.go` (`TestAmazonHandler_ProcessOrder_TransactionsUnavailable`), `internal/application/sync/handlers/partial_merge_test.go` (`TestAmazonHandler_RecordedMergeIsFinishedWithoutProviderCharges`), and `internal/application/sync/claims_test.go` (`TestClaims_RivalIsComparedByCardCharge`)
+- `internal/application/sync/amazon_transactions_test.go` (`TestOrchestrator_Run_AmazonTransactionsErrorVsEmptyPending`, `TestOrchestrator_Run_AbortsOnFatalAmazonReturnErrorAndDegradesNonFatal`)
+- `internal/application/sync/multi_test.go` (`TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings`)
+- `internal/infrastructure/telemetry/telemetry_test.go` (`TestCaptureError_OnlySendsUnexpectedToSentryAndCountsAllInPostHog`, `TestClassifyErrorKind`)
+- `internal/cli/output_test.go`, `internal/cli/json_output_test.go`, `internal/cli/doctor_test.go` (`TestCheckAmazonDoctor_BlockedVsSignInFixHint`)
+
+**Root Cause:**
+1. `Provider.FetchOrders` logged and dropped `client.FetchTransactions` errors, and `Provider.GetOrderDetails` relied on upstream `FetchOrderWithTransactions` which swallowed non-auth/non-block transaction errors as empty transactions.
+2. `Provider` error wrapping used `fmt.Errorf("%s", ...)` without preserving `Unwrap()` for `amazongo.ErrSignInRequired` / `amazongo.ErrBlocked`, and neither `FetchOrders`, `GetOrderDetails`, `HealthCheck`, nor `attachRefundTenders` distinguished fatal session/throttling/cancellation errors from per-order failures.
+3. `isProviderAuthFailure` relied on string heuristics where `"failed to fetch transactions"` suppressed `ErrSignInRequired`, and no `provider_blocked` classification existed to avoid misleading re-auth prompts or Sentry noise on Amazon throttling.
+
+**Fix Applied:**
+- Added `ParsedOrder.TransactionsErr error` (`json:"-"`) and `ErrTransactionsUnavailable` (checked first in `Order.GetFinalCharges()` and `Order.GetNonBankAmount()`), `SkipReasonTransactionsUnavailable = "transactions unavailable"`, and shared `buildOrderWithTransactions` across `FetchOrders` and `GetOrderDetails` (replacing `FetchOrderWithTransactions` with `FetchOrder` on `amazonClient`).
+- Handled `ErrTransactionsUnavailable` in `AmazonHandler.ProcessOrder` inside `if err != nil && resumed == nil` (preserving `#217` unfinished-merge completion and `TransactionClaims` rival protection), routing through the existing `OutcomeError` + `recordError` + `ErrorCount++` path without writing `unmatched_orders` or `pending` records.
+- Added `%w`/`Unwrap()`-preserving error wrapping (`authCheckError`, `blockedError`, `fatalFetchError`, `wrapClientError`, `healthCheckError`) plus exported `IsSignInRequiredError` and `IsBlockedError` across `HealthCheck`, `FetchOrders`, `GetOrderDetails`, and `attachRefundTenders`, aborting loops immediately without saving cookies on sign-in, blocked, or context-canceled errors and aborting `Orchestrator.Run` on fatal Amazon return-fetch errors.
+- Added `sync.IsProviderBlockedFailure`, checked Amazon sentinels before string heuristics in `isProviderAuthFailure`, classified `provider_blocked` as a non-Sentry expected kind in `telemetry.ClassifyErrorKindForProvider` and `docs/configuration.md`, returned early without re-auth `Fix:`/`Tip:` in `FprintSyncError`, and emitted a wait/retry fix in `checkAmazonDoctor` when blocked.
+
+**Verification:**
+- `go test -race ./...`, `go vet ./...`, `make lint`, `make check-fmt`, and patch coverage check pass.
+
+---
+
 ### 2026-12-10: `go install` release binaries reported `dev` version and disabled telemetry
 
 **Description:**

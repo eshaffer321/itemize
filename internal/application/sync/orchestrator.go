@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -445,6 +446,10 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 
 	amazonReturns, returnsErr := o.fetchAmazonReturns(ctx)
 	if returnsErr != nil {
+		if fatalErr := amazonprovider.FatalFetchError(ctx, returnsErr); fatalErr != nil {
+			o.completeFailedRun(1)
+			return nil, fatalErr
+		}
 		result.ErrorCount++
 		result.Errors = append(result.Errors, returnsErr)
 		result.NonOrderErrors = append(result.NonOrderErrors, returnsErr)

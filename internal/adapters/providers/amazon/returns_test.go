@@ -1,9 +1,12 @@
 package amazon
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -439,7 +442,7 @@ func TestAttachRefundTendersAssignsOrderRefundRowsToReturns(t *testing.T) {
 		record("failing-order", "failing", 5.00, &oct3),
 	}
 
-	provider.attachRefundTenders(context.Background(), returns)
+	require.NoError(t, provider.attachRefundTenders(context.Background(), returns))
 
 	byRMA := map[string]ReturnRecord{}
 	for _, r := range returns {
@@ -465,6 +468,184 @@ func TestAttachRefundTendersAssignsOrderRefundRowsToReturns(t *testing.T) {
 		"split-order": 1, "late-row-order": 1, "two-returns-order": 1, "same-day-order": 1,
 		"mismatch-order": 1, "no-refund-order": 1, "failing-order": 1,
 	}, client.transactionFetches)
+}
+
+func TestAttachRefundTenders_AbortsOnFatalAndContinuesOnTransient(t *testing.T) {
+	oct3 := time.Date(2026, time.October, 3, 0, 0, 0, 0, time.UTC)
+	makeReturns := func() []ReturnRecord {
+		return []ReturnRecord{
+			{OrderID: "order-1", RMAID: "RMA1", RefundAmount: 10.00, HasRefundTotal: true, RefundIssuedAt: &oct3},
+			{OrderID: "order-2", RMAID: "RMA2", RefundAmount: 20.00, HasRefundTotal: true, RefundIssuedAt: &oct3},
+			{OrderID: "order-3", RMAID: "RMA3", RefundAmount: 30.00, HasRefundTotal: true, RefundIssuedAt: &oct3},
+		}
+	}
+
+	for name, tc := range map[string]struct {
+		err         error
+		wantTarget  error
+		wantSignIn  bool
+		wantBlocked bool
+	}{
+		"sign-in required": {
+			err:        fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrSignInRequired),
+			wantTarget: amazongo.ErrSignInRequired,
+			wantSignIn: true,
+		},
+		"blocked": {
+			err:         fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked),
+			wantTarget:  amazongo.ErrBlocked,
+			wantBlocked: true,
+		},
+		"context canceled": {
+			err:        context.Canceled,
+			wantTarget: context.Canceled,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := &fakeAmazonClient{
+				fetchTransactionsErrByID: map[string]error{"order-1": tc.err},
+				transactionsByOrderID: map[string][]*amazongo.Transaction{
+					"order-2": {{Date: oct3, Amount: 20.00, LastFour: "4242", IsRefund: true}},
+					"order-3": {{Date: oct3, Amount: 30.00, LastFour: "4242", IsRefund: true}},
+				},
+			}
+			provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+			returns := makeReturns()
+
+			err := provider.attachRefundTenders(context.Background(), returns)
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tc.wantTarget)
+			assert.Equal(t, tc.wantSignIn, IsSignInRequiredError(err))
+			assert.Equal(t, tc.wantBlocked, IsBlockedError(err))
+			assert.Equal(t, map[string]int{"order-1": 1}, client.transactionFetches)
+			assert.Empty(t, returns[1].RefundTenders)
+			assert.Empty(t, returns[2].RefundTenders)
+		})
+	}
+
+	t.Run("pre-canceled context aborts even when no returns need tender enrichment", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		client := &fakeAmazonClient{}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+		pendingOnly := []ReturnRecord{{OrderID: "order-pending", RMAID: "RMAP"}}
+
+		err := provider.attachRefundTenders(ctx, pendingOnly)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, client.transactionFetches)
+	})
+
+	t.Run("pre-canceled context aborts before fetching any refund transactions", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		client := &fakeAmazonClient{}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		err := provider.attachRefundTenders(ctx, makeReturns())
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, client.transactionFetches)
+	})
+
+	t.Run("per-request HTTP timeout with live ctx degrades and enriches orders 2 and 3", func(t *testing.T) {
+		perRequestTimeout := fmt.Errorf("failed to fetch transactions: %w", &url.Error{
+			Op:  "Get",
+			URL: "https://www.amazon.com/cpe/yourpayments/transactions",
+			Err: context.DeadlineExceeded,
+		})
+		client := &fakeAmazonClient{
+			fetchTransactionsErrByID: map[string]error{"order-1": perRequestTimeout},
+			transactionsByOrderID: map[string][]*amazongo.Transaction{
+				"order-2": {{Date: oct3, Amount: 20.00, LastFour: "4242", IsRefund: true}},
+				"order-3": {{Date: oct3, Amount: 30.00, LastFour: "4242", IsRefund: true}},
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+		returns := makeReturns()
+
+		err := provider.attachRefundTenders(context.Background(), returns)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"order-1": 1, "order-2": 1, "order-3": 1}, client.transactionFetches)
+		assert.Empty(t, returns[0].RefundTenders)
+		require.Len(t, returns[1].RefundTenders, 1)
+		require.Len(t, returns[2].RefundTenders, 1)
+	})
+
+	t.Run("cancellation during last refund transaction fetch aborts before attaching tenders", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &fakeAmazonClient{
+			onFetchTransactions: func(string) {
+				cancel()
+			},
+			transactionsByOrderID: map[string][]*amazongo.Transaction{
+				"order-1": {{Date: oct3, Amount: 10.00, LastFour: "4242", IsRefund: true}},
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+		returns := makeReturns()[:1]
+
+		err := provider.attachRefundTenders(ctx, returns)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, returns[0].RefundTenders)
+	})
+
+	t.Run("non-fatal error on order 1 still enriches orders 2 and 3", func(t *testing.T) {
+		client := &fakeAmazonClient{
+			fetchTransactionsErrByID: map[string]error{"order-1": errors.New("temporary glitch")},
+			transactionsByOrderID: map[string][]*amazongo.Transaction{
+				"order-2": {{Date: oct3, Amount: 20.00, LastFour: "4242", IsRefund: true}},
+				"order-3": {{Date: oct3, Amount: 30.00, LastFour: "4242", IsRefund: true}},
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+		returns := makeReturns()
+
+		err := provider.attachRefundTenders(context.Background(), returns)
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"order-1": 1, "order-2": 1, "order-3": 1}, client.transactionFetches)
+		assert.Empty(t, returns[0].RefundTenders)
+		require.Len(t, returns[1].RefundTenders, 1)
+		require.Len(t, returns[2].RefundTenders, 1)
+	})
+}
+
+func TestProvider_FetchReturnsPropagatesFatalAttachRefundTenderError(t *testing.T) {
+	cookieFile := filepath.Join(t.TempDir(), "cookies-wife.json")
+	writeAmazonCookieFile(t, cookieFile, []*amazongo.Cookie{
+		{Name: "session-id", Value: "saved-session", Domain: ".amazon.com", Path: "/"},
+	})
+
+	orig := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		body := returnHistoryFixture
+		if req.URL.Path == "/spr/returns/cart" {
+			amount := "$11.36"
+			if req.URL.Query().Get("orderId") == "112-3333333-4444444" {
+				amount = "$165.95"
+			}
+			body = fmt.Sprintf(`<html><body><div>%s refund issued on Jul 3, 2026</div></body></html>`, amount)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(bytes.NewBufferString(body)),
+			Request:    req,
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = orig })
+
+	client := &fakeAmazonClient{
+		fetchTransactionsErrByID: map[string]error{
+			"112-1111111-2222222": fmt.Errorf("failed to fetch transactions: %w", amazongo.ErrBlocked),
+		},
+	}
+	provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife", CookieFile: cookieFile}, client)
+
+	records, err := provider.FetchReturns(context.Background())
+	require.Error(t, err)
+	assert.Nil(t, records)
+	assert.ErrorIs(t, err, amazongo.ErrBlocked)
+	assert.True(t, IsBlockedError(err))
+	assert.Equal(t, map[string]int{"112-1111111-2222222": 1}, client.transactionFetches)
 }
 
 func TestRefundOrder_GetOrderReference(t *testing.T) {

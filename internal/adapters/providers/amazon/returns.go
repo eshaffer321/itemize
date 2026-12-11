@@ -186,7 +186,9 @@ func (p *Provider) FetchReturns(ctx context.Context) ([]ReturnRecord, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch Amazon returns: %w", err)
 	}
-	p.attachRefundTenders(ctx, returns)
+	if err := p.attachRefundTenders(ctx, returns); err != nil {
+		return nil, err
+	}
 	return returns, nil
 }
 
@@ -194,7 +196,11 @@ func (p *Provider) FetchReturns(ctx context.Context) ([]ReturnRecord, error) {
 // payment methods. The Return Center reports only a refund total; the order's
 // payment transactions list the per-tender credits. A return is left without a
 // breakdown whenever its refund rows cannot be identified with certainty.
-func (p *Provider) attachRefundTenders(ctx context.Context, returns []ReturnRecord) {
+// Fatal session, block, or cancellation errors abort immediately.
+func (p *Provider) attachRefundTenders(ctx context.Context, returns []ReturnRecord) error {
+	if err := contextErr(ctx); err != nil {
+		return err
+	}
 	byOrder := make(map[string][]int)
 	orderIDs := make([]string, 0)
 	for i := range returns {
@@ -207,21 +213,33 @@ func (p *Provider) attachRefundTenders(ctx context.Context, returns []ReturnReco
 		byOrder[returns[i].OrderID] = append(byOrder[returns[i].OrderID], i)
 	}
 	if len(orderIDs) == 0 {
-		return
+		return nil
 	}
 	client, err := p.getClient()
 	if err != nil {
+		if ctxErr := contextErr(ctx); ctxErr != nil {
+			return ctxErr
+		}
 		p.logger.Warn("refund tender breakdown unavailable", slog.String("error", err.Error()))
-		return
+		return nil
 	}
 
 	for _, orderID := range orderIDs {
+		if err := contextErr(ctx); err != nil {
+			return err
+		}
 		transactions, err := client.FetchTransactions(ctx, orderID)
 		if err != nil {
+			if fatalErr := p.fatalFetchError(ctx, err); fatalErr != nil {
+				return fatalErr
+			}
 			p.logger.Warn("failed to fetch Amazon refund transactions",
 				slog.String("order_id", orderID),
 				slog.String("error", err.Error()))
 			continue
+		}
+		if err := contextErr(ctx); err != nil {
+			return err
 		}
 		tenders := make([]RefundTender, 0)
 		for _, tx := range transactions {
@@ -263,6 +281,7 @@ func (p *Provider) attachRefundTenders(ctx context.Context, returns []ReturnReco
 			}
 		}
 	}
+	return nil
 }
 
 func tendersTotal(tenders []RefundTender, want float64) bool {
