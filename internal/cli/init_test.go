@@ -409,12 +409,12 @@ func TestRunInitCommand_APIKeyFlows(t *testing.T) {
 			wantBrowser    bool
 		}{
 			{
-				name:       "anthropic",
-				provider:   credentials.ProviderAnthropic,
-				subChoice:  "1",
-				browserAns: "y",
-				secret:     "  sk-ant-secret-123  ",
-				wantURL:    anthropicKeysURL,
+				name:        "anthropic",
+				provider:    credentials.ProviderAnthropic,
+				subChoice:   "1",
+				browserAns:  "y",
+				secret:      "  sk-ant-secret-123  ",
+				wantURL:     anthropicKeysURL,
 				wantBrowser: true,
 			},
 			{
@@ -825,11 +825,11 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 				wantYAML: []string{"openrouter.api_key"},
 			},
 			{
-				name:     "chatgpt env + yaml",
-				saved:    credentials.Record{Provider: credentials.ProviderChatGPT, Model: "gpt-5.4-mini"},
-				cfg:      &config.Config{FromConfigFile: true, ChatGPT: config.ChatGPTConfig{Model: "gpt-5.4"}},
-				env:      map[string]string{"CHATGPT_MODEL": "gpt-6-luna"},
-				wantEnv:  []string{"CHATGPT_MODEL"},
+				name:    "chatgpt env + yaml",
+				saved:   credentials.Record{Provider: credentials.ProviderChatGPT, Model: "gpt-5.4-mini"},
+				cfg:     &config.Config{FromConfigFile: true, ChatGPT: config.ChatGPTConfig{Model: "gpt-5.4"}},
+				env:     map[string]string{"CHATGPT_MODEL": "gpt-6-luna"},
+				wantEnv: []string{"CHATGPT_MODEL"},
 			},
 			{
 				name:     "chatgpt yaml only",

@@ -781,7 +781,7 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 		if apiKey == "" && !isCustomBaseURL {
 			return BackendResolution{
 				FixHint: "enter a valid OpenAI API key from https://platform.openai.com/api-keys",
-			}, errors.New("OpenAI API key is required")
+			}, errors.New("missing OpenAI API key")
 		}
 		model := modelOrDefault(rec.Model, categorizer.DefaultModel)
 		raw := openaiclient.NewClientWithBaseURL(apiKey, baseURL)
@@ -796,7 +796,7 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 		if apiKey == "" {
 			return BackendResolution{
 				FixHint: "enter a valid Anthropic API key from https://platform.claude.com/settings/keys",
-			}, errors.New("Anthropic API key is required")
+			}, errors.New("missing Anthropic API key")
 		}
 		model := modelOrDefault(rec.Model, defaultAnthropicModel)
 		raw := anthropicclient.NewClientWithBaseURL(apiKey, strings.TrimSpace(rec.BaseURL))
@@ -814,7 +814,7 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 		if apiKey == "" {
 			return BackendResolution{
 				FixHint: "run 'itemize auth login openrouter' or enter a valid OpenRouter API key",
-			}, errors.New("OpenRouter API key is required")
+			}, errors.New("missing OpenRouter API key")
 		}
 		model := modelOrDefault(rec.Model, openrouterclient.DefaultModel)
 		raw := openrouterclient.NewClientWithOptions(apiKey, openrouterclient.ClientOptions{
@@ -833,7 +833,7 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 		if apiKey == "" {
 			return BackendResolution{
 				FixHint: "enter a valid Google AI Studio API key from https://aistudio.google.com/apikey",
-			}, errors.New("Gemini API key is required")
+			}, errors.New("missing Gemini API key")
 		}
 		baseURL, urlErr := resolveGeminiBaseURL(rec.BaseURL)
 		if urlErr != nil {

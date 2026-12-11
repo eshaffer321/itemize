@@ -1724,11 +1724,11 @@ func TestResolveRecordBackend(t *testing.T) {
 			rec     credentials.Record
 			wantErr string
 		}{
-			{name: "openai empty", rec: credentials.Record{Provider: "openai"}, wantErr: "OpenAI API key is required"},
+			{name: "openai empty", rec: credentials.Record{Provider: "openai"}, wantErr: "missing OpenAI API key"},
 			{name: "openai bad url", rec: credentials.Record{Provider: "openai", BaseURL: "not-a-url"}, wantErr: "invalid OPENAI_BASE_URL"},
-			{name: "anthropic empty", rec: credentials.Record{Provider: "anthropic"}, wantErr: "Anthropic API key is required"},
-			{name: "openrouter empty", rec: credentials.Record{Provider: "openrouter"}, wantErr: "OpenRouter API key is required"},
-			{name: "gemini empty", rec: credentials.Record{Provider: "gemini"}, wantErr: "Gemini API key is required"},
+			{name: "anthropic empty", rec: credentials.Record{Provider: "anthropic"}, wantErr: "missing Anthropic API key"},
+			{name: "openrouter empty", rec: credentials.Record{Provider: "openrouter"}, wantErr: "missing OpenRouter API key"},
+			{name: "gemini empty", rec: credentials.Record{Provider: "gemini"}, wantErr: "missing Gemini API key"},
 			{name: "gemini remote http", rec: credentials.Record{Provider: "gemini", APIKey: "AIza", BaseURL: "http://remote.example.com/v1"}, wantErr: "invalid saved gemini base URL"},
 			{name: "ollama missing model", rec: credentials.Record{Provider: "ollama"}, wantErr: "requires a local model name"},
 			{name: "ollama remote http with query", rec: credentials.Record{Provider: "ollama", BaseURL: "http://remote.example.com/v1?x=1", Model: "m"}, wantErr: "invalid saved ollama base URL"},
