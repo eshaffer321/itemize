@@ -267,6 +267,18 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 			var want bytes.Buffer
 			require.NoError(t, PrintUsage(&want))
 			assert.Equal(t, want.String(), stdout)
+			// Pin the documented command and flag entries independently of PrintUsage.
+			for _, entry := range []string{
+				"\nCommands:\n",
+				"\n  sync ", "\n  status ", "\n  history ", "\n  doctor ",
+				"\n  serve ", "\n  amazon ", "\n  costco ", "\n  walmart ",
+				"\n  target ", "\n  homedepot ", "\n  cache list ", "\n  unmatched ",
+				"\n  learn ", "\n  undo ", "\n  owners ", "\n  auth ",
+				"\n  help ", "\n  version ",
+				"\n  -provider name", "\n  -host string", "\n  -dry-run ",
+			} {
+				assert.Contains(t, stdout, entry)
+			}
 			assert.Empty(t, stderr)
 		})
 	}
@@ -302,6 +314,54 @@ func TestRouter_TopLevelHelpWriteFailure(t *testing.T) {
 			assert.Contains(t, stderr.String(), "usage output unavailable")
 		})
 	}
+}
+
+func TestRouter_OtherUsageWriteFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"empty args", nil},
+		{"empty slice", []string{}},
+		{"unknown command", []string{"bogus"}},
+		{"cache help", []string{"cache", "help"}},
+		{"cache -h", []string{"cache", "-h"}},
+		{"cache --help", []string{"cache", "--help"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{
+				LoadConfig: func() *config.Config {
+					t.Fatal("usage must not load config")
+					return nil
+				},
+			})
+			var stderr bytes.Buffer
+			code := r.Run(context.Background(), tc.args, strings.NewReader(""), failingUsageWriter{}, &stderr)
+			assert.Equal(t, ExitCodeError, code)
+			assert.Contains(t, stderr.String(), "usage output unavailable")
+		})
+	}
+}
+
+type failAfterUnknownHeaderWriter struct {
+	buf bytes.Buffer
+}
+
+func (w *failAfterUnknownHeaderWriter) Write(p []byte) (int, error) {
+	if w.buf.Len() > 0 {
+		return 0, errors.New("usage output unavailable")
+	}
+	return w.buf.Write(p)
+}
+
+func TestRouter_UnknownCommandUsageWriteFailure(t *testing.T) {
+	r := newTestRouter(t, RouterDeps{})
+	var stdout failAfterUnknownHeaderWriter
+	var stderr bytes.Buffer
+	code := r.Run(context.Background(), []string{"bogus"}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, ExitCodeError, code)
+	assert.Equal(t, "Unknown provider: bogus\n", stdout.buf.String())
+	assert.Contains(t, stderr.String(), "usage output unavailable")
 }
 
 func TestRouter_Serve(t *testing.T) {
