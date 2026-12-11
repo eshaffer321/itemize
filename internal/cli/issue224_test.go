@@ -58,7 +58,7 @@ func TestIssue224CLIContracts(t *testing.T) {
 			assert.Equal(t, ExitCodeUsage, code)
 		})
 	}
-	for _, helpArg := range []string{"-h", "--help", "help"} {
+	for _, helpArg := range []string{"-h", "-help", "--help", "help"} {
 		t.Run("cache "+helpArg, func(t *testing.T) {
 			r := newTestRouter(t, RouterDeps{})
 			code, out, _ := runTestCLI(t, r, []string{"cache", helpArg}, "")

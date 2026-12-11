@@ -171,13 +171,20 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	}
 
 	if len(args) == 0 {
-		PrintUsage(stdout)
-		return 1
+		if err := PrintUsage(stdout); err != nil {
+			return errorf(stderr, "could not write usage: %v", err)
+		}
+		return ExitCodeUsage
 	}
 
 	command, rest := args[0], args[1:]
 
 	switch command {
+	case "help", "-h", "-help", "--help":
+		if err := PrintUsage(stdout); err != nil {
+			return errorf(stderr, "could not write usage: %v", err)
+		}
+		return ExitCodeOK
 	case "version", "-version", "--version":
 		_, _ = fmt.Fprintln(stdout, r.deps.VersionString())
 		return 0
@@ -199,8 +206,10 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 		}
 		return 0
 	case "cache":
-		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "--help" || rest[0] == "help") {
-			PrintUsage(stdout)
+		if len(rest) > 0 && (rest[0] == "-h" || rest[0] == "-help" || rest[0] == "--help" || rest[0] == "help") {
+			if err := PrintUsage(stdout); err != nil {
+				return errorf(stderr, "could not write usage: %v", err)
+			}
 			return ExitCodeOK
 		}
 		cfg := r.deps.LoadConfig()
@@ -460,9 +469,13 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 	case "costco", "walmart", "amazon", "target", "homedepot":
 		return r.runProvider(ctx, command, rest, stdin, stdout, stderr)
 	default:
-		_, _ = fmt.Fprintf(stdout, "Unknown provider: %s\n", command)
-		PrintUsage(stdout)
-		return 1
+		if _, err := fmt.Fprintf(stdout, "Unknown provider: %s\n", command); err != nil {
+			return errorf(stderr, "could not write usage: %v", err)
+		}
+		if err := PrintUsage(stdout); err != nil {
+			return errorf(stderr, "could not write usage: %v", err)
+		}
+		return ExitCodeUsage
 	}
 }
 

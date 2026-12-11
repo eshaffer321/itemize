@@ -227,18 +227,18 @@ func runTestCLI(t *testing.T, r *Router, args []string, stdin string) (int, stri
 }
 
 func TestRouter_TopLevelDispatch(t *testing.T) {
-	t.Run("empty args prints usage and exits 1", func(t *testing.T) {
+	t.Run("empty args prints usage and exits 2", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, stdout, stderr := runTestCLI(t, r, nil, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
 		assert.Empty(t, stderr)
 	})
 
-	t.Run("empty slice prints usage and exits 1", func(t *testing.T) {
+	t.Run("empty slice prints usage and exits 2", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, stdout, stderr := runTestCLI(t, r, []string{}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
 		assert.Empty(t, stderr)
 	})
@@ -255,14 +255,121 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 		})
 	}
 
-	t.Run("unknown provider prints message and usage and exits 1", func(t *testing.T) {
+	for _, command := range []string{"help", "-h", "-help", "--help"} {
+		t.Run("top-level help "+command, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{
+				LoadConfig: func() *config.Config {
+					t.Fatal("top-level help must not load config")
+					return nil
+				},
+				InitTelemetry: func() func() {
+					t.Fatal("top-level help must not initialize telemetry")
+					return func() {}
+				},
+			})
+			code, stdout, stderr := runTestCLI(t, r, []string{command}, "")
+			assert.Equal(t, ExitCodeOK, code)
+			var want bytes.Buffer
+			require.NoError(t, PrintUsage(&want))
+			assert.Equal(t, want.String(), stdout)
+			// Pin the documented command and flag entries independently of PrintUsage.
+			for _, entry := range []string{
+				"\nCommands:\n",
+				"\n  sync ", "\n  status ", "\n  history ", "\n  doctor ",
+				"\n  serve ", "\n  amazon ", "\n  costco ", "\n  walmart ",
+				"\n  target ", "\n  homedepot ", "\n  cache list ", "\n  unmatched ",
+				"\n  learn ", "\n  undo ", "\n  owners ", "\n  auth ",
+				"\n  help        Print this usage (also: -h, -help, --help)\n", "\n  version ",
+				"\n  -provider name", "\n  -host string", "\n  -dry-run ",
+			} {
+				assert.Contains(t, stdout, entry)
+			}
+			assert.Empty(t, stderr)
+		})
+	}
+
+	t.Run("unknown provider prints message and usage and exits 2", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, stdout, stderr := runTestCLI(t, r, []string{"bogus"}, "")
-		assert.Equal(t, 1, code)
+		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stdout, "Unknown provider: bogus\n")
 		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
 		assert.Empty(t, stderr)
 	})
+}
+
+type failingUsageWriter struct{}
+
+func (failingUsageWriter) Write([]byte) (int, error) {
+	return 0, errors.New("usage output unavailable")
+}
+
+func TestRouter_TopLevelHelpWriteFailure(t *testing.T) {
+	assert.NoError(t, PrintUsage(nil))
+
+	for _, command := range []string{"help", "-h", "-help", "--help"} {
+		t.Run(command, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{
+				LoadConfig: func() *config.Config {
+					t.Fatal("top-level help must not load config")
+					return nil
+				},
+			})
+			var stderr bytes.Buffer
+			code := r.Run(context.Background(), []string{command}, strings.NewReader(""), failingUsageWriter{}, &stderr)
+			assert.Equal(t, ExitCodeError, code)
+			assert.Contains(t, stderr.String(), "usage output unavailable")
+		})
+	}
+}
+
+func TestRouter_OtherUsageWriteFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"empty args", nil},
+		{"empty slice", []string{}},
+		{"unknown command", []string{"bogus"}},
+		{"cache help", []string{"cache", "help"}},
+		{"cache -h", []string{"cache", "-h"}},
+		{"cache -help", []string{"cache", "-help"}},
+		{"cache --help", []string{"cache", "--help"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{
+				LoadConfig: func() *config.Config {
+					t.Fatal("usage must not load config")
+					return nil
+				},
+			})
+			var stderr bytes.Buffer
+			code := r.Run(context.Background(), tc.args, strings.NewReader(""), failingUsageWriter{}, &stderr)
+			assert.Equal(t, ExitCodeError, code)
+			assert.Contains(t, stderr.String(), "usage output unavailable")
+		})
+	}
+}
+
+type failAfterUnknownHeaderWriter struct {
+	buf bytes.Buffer
+}
+
+func (w *failAfterUnknownHeaderWriter) Write(p []byte) (int, error) {
+	if w.buf.Len() > 0 {
+		return 0, errors.New("usage output unavailable")
+	}
+	return w.buf.Write(p)
+}
+
+func TestRouter_UnknownCommandUsageWriteFailure(t *testing.T) {
+	r := newTestRouter(t, RouterDeps{})
+	var stdout failAfterUnknownHeaderWriter
+	var stderr bytes.Buffer
+	code := r.Run(context.Background(), []string{"bogus"}, strings.NewReader(""), &stdout, &stderr)
+	assert.Equal(t, ExitCodeError, code)
+	assert.Equal(t, "Unknown provider: bogus\n", stdout.buf.String())
+	assert.Contains(t, stderr.String(), "usage output unavailable")
 }
 
 func TestRouter_Serve(t *testing.T) {
@@ -367,7 +474,7 @@ func TestRouter_Serve(t *testing.T) {
 
 	t.Run("usage output documents -host flag", func(t *testing.T) {
 		var buf bytes.Buffer
-		PrintUsage(&buf)
+		require.NoError(t, PrintUsage(&buf))
 		assert.Contains(t, buf.String(), "-host")
 	})
 }
@@ -1119,11 +1226,11 @@ func TestRouter_NilContextAndStreams(t *testing.T) {
 	// Should not panic with nil ctx, stdin, stdout, stderr.
 	//nolint:staticcheck // intentionally testing nil context handling
 	code := r.Run(nil, nil, nil, nil, nil)
-	assert.Equal(t, 1, code)
+	assert.Equal(t, ExitCodeUsage, code)
 
-	// Package-level cli.Run with empty args returns 1 without panicking.
+	// Package-level cli.Run with empty args returns ExitCodeUsage without panicking.
 	var out bytes.Buffer
-	assert.Equal(t, 1, Run(context.Background(), nil, nil, &out, &out))
+	assert.Equal(t, ExitCodeUsage, Run(context.Background(), nil, nil, &out, &out))
 	assert.Contains(t, out.String(), "Usage: itemize <command> [flags]")
 }
 

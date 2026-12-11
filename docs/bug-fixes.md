@@ -12,6 +12,20 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-11: Top-level help reported as an unknown provider (issue #255)
+
+**Description:** `itemize help`, `itemize -h`, `itemize -help`, and `itemize --help` printed an error and exited 1. Bare `itemize` (no arguments) and unknown commands also exited 1 instead of the documented usage error code 2.
+
+**Test Case:** `internal/cli/router_test.go` (`TestRouter_TopLevelDispatch`, `TestRouter_TopLevelHelpWriteFailure`, `TestRouter_OtherUsageWriteFailures`, `TestRouter_UnknownCommandUsageWriteFailure`, `TestRouter_NilContextAndStreams`) and `internal/cli/issue224_test.go` (`TestIssue224CLIContracts`).
+
+**Root Cause:** The top-level switch lacked a help case, so the help forms fell through to the unknown-provider branch, which—along with the empty-arguments branch—returned the general error code instead of `ExitCodeUsage`.
+
+**Fix Applied:** Dispatch `help`, `-h`, `-help`, and `--help` (and `cache -help`) to `PrintUsage` and exit 0 without loading config or initializing telemetry. Return `ExitCodeUsage` (2) for both empty arguments and unknown commands. Propagate usage write failures for help, empty-argument, and unknown-command paths with `ExitCodeError` (1), including failure after writing the unknown-command header. Assert the complete help text and its documented command entries independently, and cover all top-level and cache help aliases with a failing output writer.
+
+**Reference:** #255.
+
+---
+
 ### 2026-12-10: Amazon transaction-fetch failures and mid-run sign-in/throttling reported as "not yet charged" (issue #246)
 
 **Description:**
