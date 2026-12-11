@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
@@ -513,7 +514,7 @@ func TestReview_WalmartRefundOnlySetsRecordedItemsToRefundItemsOnly(t *testing.T
 	refundItem := &walmartTestItem{name: "Returned Toy", price: 15, quantity: 1}
 	order := &walmartTestOrder{
 		id: "W-REF-ONLY", date: now, total: 80, subtotal: 80,
-		chargesErr: errors.New("no positive charges found"),
+		chargesErr: walmartprovider.ErrNoPositiveCharges,
 		items: []providers.OrderItem{
 			&walmartTestItem{name: "Milk", price: 65, quantity: 1},
 			refundItem,

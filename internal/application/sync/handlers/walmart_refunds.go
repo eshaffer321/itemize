@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -47,7 +47,7 @@ func (h *WalmartHandler) getRefundCharges(order WalmartOrder) []float64 {
 
 	refunds, err := refundOrder.GetRefundCharges()
 	if err != nil {
-		if strings.Contains(err.Error(), "payment pending") {
+		if errors.Is(err, walmartprovider.ErrPaymentPending) {
 			h.logger.Debug("No refund charges available for pending order",
 				"order_id", order.GetID())
 			return nil

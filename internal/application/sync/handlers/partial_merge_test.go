@@ -12,6 +12,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
@@ -718,7 +719,7 @@ func TestWalmartHandler_RecordedMergeIsFinishedOnEveryRoute(t *testing.T) {
 		"no charges": func(o *walmartTestOrder) { o.charges = nil },
 		"refunds only": func(o *walmartTestOrder) {
 			o.charges = nil
-			o.chargesErr = errors.New("no positive charges found")
+			o.chargesErr = walmartprovider.ErrNoPositiveCharges
 			o.refundCharges = []float64{5}
 		},
 	} {
