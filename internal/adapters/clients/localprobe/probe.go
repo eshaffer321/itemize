@@ -48,15 +48,49 @@ const (
 
 // Server describes the discovery result for a single local LLM server.
 type Server struct {
-	Kind              Kind
-	Name              string
-	ProbeURL          string
-	BaseURL           string
-	Models            []string
-	RecommendedModel  string
-	CapabilitiesKnown bool
-	Reachable         bool
-	Err               error
+	Kind                Kind
+	Name                string
+	ProbeURL            string
+	BaseURL             string
+	Models              []string
+	NonCompletionModels []string
+	RecommendedModel    string
+	CapabilitiesKnown   bool
+	Reachable           bool
+	Err                 error
+}
+
+// SelectableModels returns discovered models excluding entries explicitly marked
+// by the server as non-completion (e.g. embedding-only models).
+func (s Server) SelectableModels() []string {
+	if !s.CapabilitiesKnown || len(s.NonCompletionModels) == 0 {
+		return append([]string(nil), s.Models...)
+	}
+	out := make([]string, 0, len(s.Models))
+	for _, m := range s.Models {
+		if !s.IsKnownNonCompletionModel(m) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// IsKnownNonCompletionModel reports whether model was explicitly advertised by
+// the server without completion capability.
+func (s Server) IsKnownNonCompletionModel(model string) bool {
+	if !s.CapabilitiesKnown {
+		return false
+	}
+	trimmed := strings.TrimSpace(model)
+	if trimmed == "" {
+		return false
+	}
+	for _, m := range s.NonCompletionModels {
+		if m == trimmed || (s.Kind == KindOllama && !strings.Contains(trimmed, ":") && m == trimmed+":latest") {
+			return true
+		}
+	}
+	return false
 }
 
 // EndpointSpec configures a loopback endpoint to probe.
@@ -124,9 +158,6 @@ func ProbeEndpoint(ctx context.Context, spec EndpointSpec, opts Options) Server 
 }
 
 func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupIP lookupIPFunc) Server {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	srv := Server{
 		Kind:     spec.Kind,
 		Name:     displayName(spec.Kind, spec.Name),
@@ -134,17 +165,95 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 		BaseURL:  strings.TrimSpace(spec.BaseURL),
 	}
 
-	if err := validateLoopbackURL(srv.ProbeURL, "probe URL"); err != nil {
+	if err := ValidateLoopbackURL(srv.ProbeURL, "probe URL"); err != nil {
 		srv.Err = err
 		return srv
 	}
 	if srv.BaseURL != "" {
-		if err := validateLoopbackURL(srv.BaseURL, "base URL"); err != nil {
+		if err := ValidateLoopbackURL(srv.BaseURL, "base URL"); err != nil {
 			srv.Err = err
 			return srv
 		}
 	}
 
+	body, err := fetchProbeBody(ctx, http.MethodGet, srv.ProbeURL, nil, opts, lookupIP)
+	if err != nil {
+		srv.Err = err
+		return srv
+	}
+
+	models, nonCompletion, recommended, capsKnown, err := parseModels(spec.Kind, body)
+	if err != nil {
+		srv.Err = err
+		return srv
+	}
+
+	srv.Reachable = true
+	srv.Models = models
+	srv.NonCompletionModels = nonCompletion
+	srv.RecommendedModel = recommended
+	srv.CapabilitiesKnown = capsKnown
+	return srv
+}
+
+// ProbeOllamaModelCapabilities queries Ollama's native POST /api/show endpoint
+// for model and returns its declared capabilities when present (useful when
+// older Ollama releases omit capabilities from /api/tags). Returns (nil, false)
+// when capabilities cannot be determined.
+func ProbeOllamaModelCapabilities(ctx context.Context, baseURL, model string, opts Options) ([]string, bool) {
+	trimmedModel := strings.TrimSpace(model)
+	if trimmedModel == "" {
+		return nil, false
+	}
+	spec, ok := EndpointSpecForBaseURL(KindOllama, baseURL)
+	if !ok {
+		return nil, false
+	}
+	showURL := strings.TrimSuffix(spec.ProbeURL, "/api/tags") + "/api/show"
+	if err := ValidateLoopbackURL(showURL, "show URL"); err != nil {
+		return nil, false
+	}
+
+	reqBody, err := json.Marshal(struct {
+		Model string `json:"model"`
+	}{Model: trimmedModel})
+	if err != nil {
+		return nil, false
+	}
+
+	body, err := fetchProbeBody(ctx, http.MethodPost, showURL, reqBody, opts, nil)
+	if err != nil {
+		return nil, false
+	}
+
+	var parsed struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, false
+	}
+	caps := make([]string, 0, len(parsed.Capabilities))
+	for _, rawCap := range parsed.Capabilities {
+		if trimmed := strings.ToLower(strings.TrimSpace(rawCap)); trimmed != "" {
+			caps = append(caps, trimmed)
+		}
+	}
+	if len(caps) == 0 {
+		return nil, false
+	}
+	return caps, true
+}
+
+func fetchProbeBody(
+	ctx context.Context,
+	method, targetURL string,
+	reqBody []byte,
+	opts Options,
+	lookupIP lookupIPFunc,
+) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultTimeout
@@ -154,45 +263,36 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, srv.ProbeURL, nil)
+	var bodyReader io.Reader
+	if reqBody != nil {
+		bodyReader = bytes.NewReader(reqBody)
+	}
+	req, err := http.NewRequestWithContext(probeCtx, method, targetURL, bodyReader)
 	if err != nil {
-		srv.Err = fmt.Errorf("failed to build probe request: %w", httpsec.SanitizeTransportError(err))
-		return srv
+		return nil, fmt.Errorf("failed to build probe request: %w", httpsec.SanitizeTransportError(err))
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		srv.Err = httpsec.SanitizeTransportError(err)
-		return srv
+		return nil, httpsec.SanitizeTransportError(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		srv.Err = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
-		return srv
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes+1))
 	if err != nil {
-		srv.Err = fmt.Errorf("failed to read probe response: %w", err)
-		return srv
+		return nil, fmt.Errorf("failed to read probe response: %w", err)
 	}
 	if len(body) > maxProbeBodyBytes {
-		srv.Err = errors.New("probe response exceeded 1 MiB limit")
-		return srv
+		return nil, errors.New("probe response exceeded 1 MiB limit")
 	}
-
-	models, recommended, capsKnown, err := parseModels(spec.Kind, body)
-	if err != nil {
-		srv.Err = err
-		return srv
-	}
-
-	srv.Reachable = true
-	srv.Models = models
-	srv.RecommendedModel = recommended
-	srv.CapabilitiesKnown = capsKnown
-	return srv
+	return body, nil
 }
 
 // DetectKindFromBaseURL identifies Ollama (:11434) or LM Studio (:1234) when
@@ -317,7 +417,9 @@ func parseLoopbackURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func validateLoopbackURL(raw, label string) error {
+// ValidateLoopbackURL verifies that raw parses cleanly as an http:// or
+// https:// URL on a loopback host with no userinfo credentials.
+func ValidateLoopbackURL(raw, label string) error {
 	if _, err := parseLoopbackURL(raw); err != nil {
 		return fmt.Errorf("invalid %s: %w", label, err)
 	}
@@ -464,20 +566,60 @@ func loopbackDialControl(_, address string, _ syscall.RawConn) error {
 	return nil
 }
 
-func parseModels(kind Kind, body []byte) (models []string, recommended string, capsKnown bool, err error) {
+// ParseOpenAIModels parses the model IDs from an OpenAI-compatible /v1/models
+// JSON response body (`{"data":[{"id":"..."}]}`), trimming whitespace, skipping
+// blanks, and deduplicating while preserving first-seen order.
+func ParseOpenAIModels(body []byte) ([]string, error) {
+	return parseOpenAIModels(body, "OpenAI-compatible")
+}
+
+func parseOpenAIModels(body []byte, label string) ([]string, error) {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
+		return nil, fmt.Errorf("invalid JSON response: %w", err)
 	}
+	dataRaw, ok := raw["data"]
+	if !ok {
+		return nil, fmt.Errorf("unexpected %s response: missing data field", label)
+	}
+	if len(bytes.TrimSpace(dataRaw)) == 0 || bytes.Equal(bytes.TrimSpace(dataRaw), []byte("null")) {
+		return nil, nil
+	}
+	var entries []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(dataRaw, &entries); err != nil {
+		return nil, fmt.Errorf("invalid %s data field: %w", label, err)
+	}
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		id := strings.TrimSpace(entry.ID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
 
+func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recommended string, capsKnown bool, err error) {
 	switch kind {
 	case KindOllama:
+		var raw map[string]json.RawMessage
+		if err := json.Unmarshal(body, &raw); err != nil {
+			return nil, nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
+		}
 		modelsRaw, ok := raw["models"]
 		if !ok {
-			return nil, "", false, errors.New("unexpected Ollama response: missing models field")
+			return nil, nil, "", false, errors.New("unexpected Ollama response: missing models field")
 		}
 		if len(bytes.TrimSpace(modelsRaw)) == 0 || bytes.Equal(bytes.TrimSpace(modelsRaw), []byte("null")) {
-			return nil, "", false, nil
+			return nil, nil, "", false, nil
 		}
 		var entries []struct {
 			Name         string   `json:"name"`
@@ -485,7 +627,7 @@ func parseModels(kind Kind, body []byte) (models []string, recommended string, c
 			Capabilities []string `json:"capabilities"`
 		}
 		if err := json.Unmarshal(modelsRaw, &entries); err != nil {
-			return nil, "", false, fmt.Errorf("invalid Ollama models field: %w", err)
+			return nil, nil, "", false, fmt.Errorf("invalid Ollama models field: %w", err)
 		}
 		out := make([]string, 0, len(entries))
 		seen := make(map[string]struct{}, len(entries))
@@ -513,47 +655,27 @@ func parseModels(kind Kind, body []byte) (models []string, recommended string, c
 				}
 			case len(entry.Capabilities) == 0 && fallback == "":
 				fallback = id
+			case len(entry.Capabilities) > 0:
+				nonCompletion = append(nonCompletion, id)
 			}
 		}
 		if recommended == "" {
 			recommended = fallback
 		}
-		return out, recommended, capsKnown, nil
+		return out, nonCompletion, recommended, capsKnown, nil
 
 	case KindLMStudio:
-		dataRaw, ok := raw["data"]
-		if !ok {
-			return nil, "", false, errors.New("unexpected LM Studio response: missing data field")
-		}
-		if len(bytes.TrimSpace(dataRaw)) == 0 || bytes.Equal(bytes.TrimSpace(dataRaw), []byte("null")) {
-			return nil, "", false, nil
-		}
-		var entries []struct {
-			ID string `json:"id"`
-		}
-		if err := json.Unmarshal(dataRaw, &entries); err != nil {
-			return nil, "", false, fmt.Errorf("invalid LM Studio data field: %w", err)
-		}
-		out := make([]string, 0, len(entries))
-		seen := make(map[string]struct{}, len(entries))
-		for _, entry := range entries {
-			id := strings.TrimSpace(entry.ID)
-			if id == "" {
-				continue
-			}
-			if _, dup := seen[id]; dup {
-				continue
-			}
-			seen[id] = struct{}{}
-			out = append(out, id)
+		out, err := parseOpenAIModels(body, "LM Studio")
+		if err != nil {
+			return nil, nil, "", false, err
 		}
 		if len(out) > 0 {
 			recommended = out[0]
 		}
-		return out, recommended, false, nil
+		return out, nil, recommended, false, nil
 
 	default:
-		return nil, "", false, fmt.Errorf("unsupported local server kind %q", kind)
+		return nil, nil, "", false, fmt.Errorf("unsupported local server kind %q", kind)
 	}
 }
 

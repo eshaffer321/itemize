@@ -514,6 +514,12 @@ func TestHelpers_DetectKind_EndpointSpec_HasModel(t *testing.T) {
 	assert.Equal(t, "http://localhost:11434/tenant%2Fa/api/tags", encodedOllama.ProbeURL)
 	assert.Equal(t, "http://localhost:11434/tenant%2Fa/v1", encodedOllama.BaseURL)
 
+	// Unauthenticated probe URLs strip query parameters (e.g. ?token=secret) while keeping escaped paths.
+	encodedLMQuery, ok := EndpointSpecForBaseURL(KindLMStudio, "http://localhost:1234/tenant%2Fa/v1?token=secret")
+	require.True(t, ok)
+	assert.Equal(t, "http://localhost:1234/tenant%2Fa/v1/models", encodedLMQuery.ProbeURL)
+	assert.Equal(t, "http://localhost:1234/tenant%2Fa/v1", encodedLMQuery.BaseURL)
+
 	_, ok = EndpointSpecForBaseURL(Kind("other"), "http://localhost:1234/v1")
 	assert.False(t, ok)
 
@@ -555,6 +561,11 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		assert.True(t, res.Reachable)
 		assert.NoError(t, res.Err)
 		assert.Equal(t, []string{"laya:latest", "nomic-embed-text:latest", "llama3.2:3b"}, res.Models)
+		assert.Equal(t, []string{"laya:latest", "nomic-embed-text:latest"}, res.NonCompletionModels)
+		assert.Equal(t, []string{"llama3.2:3b"}, res.SelectableModels())
+		assert.True(t, res.IsKnownNonCompletionModel("laya:latest"))
+		assert.True(t, res.IsKnownNonCompletionModel("nomic-embed-text"))
+		assert.False(t, res.IsKnownNonCompletionModel("llama3.2:3b"))
 		assert.Equal(t, "llama3.2:3b", res.RecommendedModel)
 		assert.True(t, res.CapabilitiesKnown)
 	})
@@ -577,6 +588,9 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		assert.True(t, res.Reachable)
 		assert.NoError(t, res.Err)
 		assert.Equal(t, []string{"nomic-embed-text:latest"}, res.Models)
+		assert.Equal(t, []string{"nomic-embed-text:latest"}, res.NonCompletionModels)
+		assert.Empty(t, res.SelectableModels())
+		assert.True(t, res.IsKnownNonCompletionModel("nomic-embed-text:latest"))
 		assert.Equal(t, "", res.RecommendedModel)
 		assert.True(t, res.CapabilitiesKnown)
 	})
@@ -599,8 +613,101 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		}, Options{})
 		assert.True(t, res.Reachable)
 		assert.NoError(t, res.Err)
+		assert.Empty(t, res.NonCompletionModels)
+		assert.Equal(t, []string{"nomic-embed-text:latest", "llama3.2:3b"}, res.SelectableModels())
+		assert.False(t, res.IsKnownNonCompletionModel("nomic-embed-text:latest"))
 		assert.Equal(t, "llama3.2:3b", res.RecommendedModel)
 		assert.True(t, res.CapabilitiesKnown)
+	})
+
+	t.Run("unknown capabilities keep all models selectable", func(t *testing.T) {
+		srv := Server{
+			Kind:   KindLMStudio,
+			Models: []string{"qwen2.5-7b"},
+		}
+		assert.Equal(t, []string{"qwen2.5-7b"}, srv.SelectableModels())
+		assert.False(t, srv.IsKnownNonCompletionModel("qwen2.5-7b"))
+	})
+
+	t.Run("ProbeOllamaModelCapabilities queries POST /api/show and handles missing capabilities", func(t *testing.T) {
+		var body atomic.Value
+		body.Store(`{"capabilities":["embedding"]}`)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/show" {
+				_, _ = w.Write([]byte(body.Load().(string)))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		caps, ok := ProbeOllamaModelCapabilities(context.Background(), srv.URL+"/v1", "nomic-embed-text:latest", Options{})
+		require.True(t, ok)
+		assert.Equal(t, []string{"embedding"}, caps)
+
+		body.Store(`{"capabilities":["Completion","Tools"]}`)
+		caps, ok = ProbeOllamaModelCapabilities(context.Background(), srv.URL+"/v1", "llama3.2:latest", Options{})
+		require.True(t, ok)
+		assert.Equal(t, []string{"completion", "tools"}, caps)
+
+		body.Store(`{"modelfile":"FROM llama3.2"}`)
+		caps, ok = ProbeOllamaModelCapabilities(context.Background(), srv.URL+"/v1", "llama3.2:latest", Options{})
+		assert.False(t, ok)
+		assert.Nil(t, caps)
+
+		caps, ok = ProbeOllamaModelCapabilities(context.Background(), "https://example.com/v1", "llama3.2:latest", Options{})
+		assert.False(t, ok)
+		assert.Nil(t, caps)
+	})
+}
+
+func TestValidateLoopbackURL(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		wantErr string
+	}{
+		{name: "valid localhost http", raw: "http://localhost:11434/v1"},
+		{name: "valid loopback ipv4 https", raw: "https://127.0.0.1:8080/v1"},
+		{name: "empty url", raw: "   ", wantErr: "empty URL"},
+		{name: "non-http scheme", raw: "ftp://localhost:11434/v1", wantErr: "must be an http:// or https:// URL with a host"},
+		{name: "userinfo rejected", raw: "http://user:pass@localhost:11434/v1", wantErr: "must not include userinfo credentials"},
+		{name: "non-loopback host rejected", raw: "https://api.example.com/v1", wantErr: "refusing non-loopback host"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateLoopbackURL(tc.raw, "local URL")
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestParseOpenAIModels(t *testing.T) {
+	t.Run("trims blanks and deduplicates preserving order", func(t *testing.T) {
+		got, err := ParseOpenAIModels([]byte(`{"object":"list","data":[{"id":" qwen2.5:latest "},{"id":"  "},{"id":"llama3.2"},{"id":"qwen2.5:latest"}]}`))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"qwen2.5:latest", "llama3.2"}, got)
+	})
+
+	t.Run("handles null data array", func(t *testing.T) {
+		got, err := ParseOpenAIModels([]byte(`{"data":null}`))
+		require.NoError(t, err)
+		assert.Nil(t, got)
+	})
+
+	t.Run("errors on missing data field and invalid JSON or field type", func(t *testing.T) {
+		_, err := ParseOpenAIModels([]byte(`{"status":"ok"}`))
+		require.ErrorContains(t, err, "missing data field")
+
+		_, err = ParseOpenAIModels([]byte(`not-json`))
+		require.ErrorContains(t, err, "invalid JSON")
+
+		_, err = ParseOpenAIModels([]byte(`{"data":"bad"}`))
+		require.ErrorContains(t, err, "invalid OpenAI-compatible data field")
 	})
 }
 

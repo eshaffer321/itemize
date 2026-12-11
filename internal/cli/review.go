@@ -19,6 +19,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"golang.org/x/term"
 )
 
 // maxPickList caps how many category matches are listed at once.
@@ -39,8 +40,8 @@ func ValidateReviewFlags(flags SyncFlags, isTTY bool) error {
 	return nil
 }
 
-// StdinIsTerminal reports whether stdin is an interactive terminal. /dev/null
-// is a character device but not a terminal, so it is excluded explicitly.
+// StdinIsTerminal reports whether stdin is an interactive terminal;
+// term.IsTerminal rejects non-terminal character devices such as /dev/null.
 func StdinIsTerminal() bool {
 	return isReaderTerminal(os.Stdin)
 }
@@ -50,14 +51,11 @@ func isReaderTerminal(r io.Reader) bool {
 	if !ok {
 		return false
 	}
-	info, err := f.Stat()
-	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+	fd, ok := fileFD(f)
+	if !ok {
 		return false
 	}
-	if null, nerr := os.Stat(os.DevNull); nerr == nil && os.SameFile(info, null) {
-		return false
-	}
-	return true
+	return term.IsTerminal(fd)
 }
 
 // ConfigureReview installs the terminal reviewer on opts when -interactive or

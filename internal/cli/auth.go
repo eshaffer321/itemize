@@ -65,6 +65,18 @@ type AuthLogoutJSON struct {
 	Provider string `json:"provider"`
 }
 
+func newDefaultAuthService(store credentials.Store, logger *slog.Logger) *authsvc.Service {
+	svc := authsvc.NewService(store, logger)
+	svc.RegisterProvider(openaiclient.NewSIWCAuthProvider(openaiclient.SIWCOptions{
+		Store:  store,
+		Logger: logger,
+	}))
+	svc.RegisterProvider(openrouterclient.NewAuthProvider(openrouterclient.AuthOptions{
+		Logger: logger,
+	}))
+	return svc
+}
+
 // RunAuthWithConfig runs `itemize auth` using production store, browser,
 // and registered OAuth login providers (ChatGPT SIWC and OpenRouter PKCE).
 func RunAuthWithConfig(
@@ -75,14 +87,7 @@ func RunAuthWithConfig(
 	out, errOut io.Writer,
 ) error {
 	store := credentials.DefaultStore(logger)
-	svc := authsvc.NewService(store, logger)
-	svc.RegisterProvider(openaiclient.NewSIWCAuthProvider(openaiclient.SIWCOptions{
-		Store:  store,
-		Logger: logger,
-	}))
-	svc.RegisterProvider(openrouterclient.NewAuthProvider(openrouterclient.AuthOptions{
-		Logger: logger,
-	}))
+	svc := newDefaultAuthService(store, logger)
 	return RunAuthCommand(ctx, cfg, AuthDeps{Store: store, Service: svc}, logger, args, out, errOut)
 }
 
@@ -183,6 +188,7 @@ func runAuthStatus(
 	}
 
 	var eff EffectiveBackendJSON
+	var resolveErr error
 	if res, rErr := resolveBackend(cfg, store, nil); rErr == nil && res.Backend != nil {
 		info := res.Backend.Info()
 		eff = EffectiveBackendJSON{
@@ -192,6 +198,7 @@ func runAuthStatus(
 			Source:   res.Source,
 		}
 	} else if rErr != nil {
+		resolveErr = rErr
 		eff = EffectiveBackendJSON{Error: rErr.Error()}
 	}
 
@@ -239,7 +246,7 @@ func runAuthStatus(
 				writeln("OpenRouter tier note: paid model selected (requires OpenRouter credits at https://openrouter.ai/settings/credits; free option: openrouter/free).")
 			}
 		}
-	} else if eff.Error != "" && !strings.Contains(eff.Error, "no LLM API key configured") {
+	} else if eff.Error != "" && !errors.Is(resolveErr, clients.ErrNoLLMConfigured) {
 		writef("Effective backend: not configured (%s)\n", eff.Error)
 	} else {
 		writef("Effective backend: not configured\n")
@@ -336,34 +343,7 @@ func runAuthLogin(
 	if jsonOut {
 		promptOut = errOut
 	}
-	flow, err := svc.StartLogin(ctx, provider, authsvc.LoginOptions{
-		Model:       strings.TrimSpace(model),
-		NoBrowser:   noBrowser,
-		OpenBrowser: openBrowser,
-	})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if flow.Cancel != nil {
-			flow.Cancel()
-		}
-	}()
-
-	if flow.AuthURL != "" {
-		browserConfirmed := false
-		if !noBrowser && openBrowser != nil {
-			if openErr := openBrowser(ctx, flow.AuthURL); openErr == nil {
-				browserConfirmed = true
-			}
-		}
-		if _, promptErr := fmt.Fprintf(promptOut, "Open this URL in your browser to sign in:\n  %s\n", flow.AuthURL); promptErr != nil && !browserConfirmed {
-			flow.Cancel()
-			return fmt.Errorf("write sign-in prompt: %w", promptErr)
-		}
-	}
-
-	rec, err := flow.Wait(ctx)
+	rec, err := runOAuthLoginFlow(ctx, svc, provider, strings.TrimSpace(model), noBrowser, openBrowser, promptOut)
 	if err != nil {
 		return err
 	}
@@ -468,6 +448,48 @@ func printAuthUsage(w io.Writer) {
 
 func newUsageError(format string, args ...any) error {
 	return &usageError{err: fmt.Errorf(format, args...)}
+}
+
+func runOAuthLoginFlow(
+	ctx context.Context,
+	svc *authsvc.Service,
+	provider string,
+	model string,
+	noBrowser bool,
+	openBrowser func(ctx context.Context, targetURL string) error,
+	promptOut io.Writer,
+) (credentials.Record, error) {
+	if promptOut == nil {
+		promptOut = io.Discard
+	}
+	flow, err := svc.StartLogin(ctx, provider, authsvc.LoginOptions{
+		Model:       strings.TrimSpace(model),
+		NoBrowser:   noBrowser,
+		OpenBrowser: openBrowser,
+	})
+	if err != nil {
+		return credentials.Record{}, err
+	}
+	defer func() {
+		if flow.Cancel != nil {
+			flow.Cancel()
+		}
+	}()
+
+	if flow.AuthURL != "" {
+		browserConfirmed := false
+		if !noBrowser && openBrowser != nil {
+			if openErr := openBrowser(ctx, flow.AuthURL); openErr == nil {
+				browserConfirmed = true
+			}
+		}
+		if _, promptErr := fmt.Fprintf(promptOut, "Open this URL in your browser to sign in:\n  %s\n", flow.AuthURL); promptErr != nil && !browserConfirmed {
+			flow.Cancel()
+			return credentials.Record{}, fmt.Errorf("write sign-in prompt: %w", promptErr)
+		}
+	}
+
+	return flow.Wait(ctx)
 }
 
 // isAuthHelpError reports whether err is flag.ErrHelp (exported for router handling).

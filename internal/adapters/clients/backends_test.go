@@ -3,6 +3,7 @@ package clients
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -1630,6 +1631,354 @@ func TestResolveBackendWithStore_ClaudeCLISource(t *testing.T) {
 	})
 }
 
+func TestResolveRecordBackend(t *testing.T) {
+	t.Run("ignores live process env vars when resolving candidate record", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("OPENAI_API_KEY", "sk-live-env-should-not-leak")
+		t.Setenv("OPENAI_MODEL", "gpt-env-override")
+		t.Setenv("OPENAI_BASE_URL", "https://env.example.com/v1")
+		t.Setenv("CATEGORIZER_PROVIDER", "openai")
+		t.Setenv("ANTHROPIC_MODEL", "claude-env-override")
+
+		var seenAnthKey atomic.Value
+		anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenAnthKey.Store(r.Header.Get("x-api-key"))
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-haiku-4-5"}]}`))
+		}))
+		defer anthSrv.Close()
+
+		res, err := ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-candidate",
+			BaseURL:  anthSrv.URL + "/v1",
+		}, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, res.Source)
+		assert.Equal(t, providerAnthropic, res.Backend.Info().Provider)
+		assert.Equal(t, defaultAnthropicModel, res.Backend.Info().Model)
+		require.NoError(t, res.Backend.HealthCheck(t.Context()))
+		assert.Equal(t, "sk-ant-candidate", seenAnthKey.Load())
+	})
+
+	t.Run("constructs openai, openrouter, gemini, ollama, and lmstudio backends strictly from record", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("OPENAI_API_KEY", "sk-unrelated-env")
+
+		oaRes, err := ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-oa-cand",
+		}, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, providerOpenAI, oaRes.Backend.Info().Provider)
+		assert.Equal(t, categorizer.DefaultModel, oaRes.Backend.Info().Model)
+
+		orRes, err := ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderOpenRouter,
+			Kind:     credentials.KindOAuthPKCE,
+			APIKey:   "sk-or-cand",
+		}, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, providerOpenRouter, orRes.Backend.Info().Provider)
+		assert.Equal(t, openrouterclient.DefaultModel, orRes.Backend.Info().Model)
+
+		gemRes, err := ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-cand",
+		}, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, providerGemini, gemRes.Backend.Info().Provider)
+		assert.Equal(t, defaultGeminiModel, gemRes.Backend.Info().Model)
+
+		var seenLocalAuth atomic.Value
+		localSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seenLocalAuth.Store(r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"data":[{"id":"llama3.2:latest"}]}`))
+		}))
+		defer localSrv.Close()
+
+		ollRes, err := ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  localSrv.URL + "/v1",
+			Model:    "llama3.2:latest",
+		}, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, providerOllama, ollRes.Backend.Info().Provider)
+		assert.Equal(t, "llama3.2:latest", ollRes.Backend.Info().Model)
+		require.NoError(t, ollRes.Backend.HealthCheck(t.Context()))
+		assert.Empty(t, seenLocalAuth.Load(), "local record must never forward exported OPENAI_API_KEY")
+
+		lmsRes, err := ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderLMStudio,
+			Kind:     credentials.KindLocal,
+			Model:    "qwen2.5",
+		}, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, providerLMStudio, lmsRes.Backend.Info().Provider)
+		assert.Equal(t, "http://localhost:1234/v1", lmsRes.Backend.Endpoint())
+	})
+
+	t.Run("validates missing keys, invalid URLs, missing local models, and unsupported providers", func(t *testing.T) {
+		clearLLMEnv(t)
+		for _, tc := range []struct {
+			name    string
+			rec     credentials.Record
+			wantErr string
+		}{
+			{name: "openai empty", rec: credentials.Record{Provider: "openai"}, wantErr: "missing OpenAI API key"},
+			{name: "openai bad url", rec: credentials.Record{Provider: "openai", BaseURL: "not-a-url"}, wantErr: "invalid OPENAI_BASE_URL"},
+			{name: "anthropic empty", rec: credentials.Record{Provider: "anthropic"}, wantErr: "missing Anthropic API key"},
+			{name: "anthropic remote http", rec: credentials.Record{Provider: "anthropic", APIKey: "sk-ant", BaseURL: "http://remote.example.com/v1"}, wantErr: "invalid Anthropic base URL"},
+			{name: "openrouter empty", rec: credentials.Record{Provider: "openrouter"}, wantErr: "missing OpenRouter API key"},
+			{name: "openrouter remote http", rec: credentials.Record{Provider: "openrouter", APIKey: "sk-or", BaseURL: "http://remote.example.com/v1"}, wantErr: "invalid OpenRouter base URL"},
+			{name: "gemini empty", rec: credentials.Record{Provider: "gemini"}, wantErr: "missing Gemini API key"},
+			{name: "gemini remote http", rec: credentials.Record{Provider: "gemini", APIKey: "AIza", BaseURL: "http://remote.example.com/v1"}, wantErr: "invalid saved gemini base URL"},
+			{name: "ollama missing model", rec: credentials.Record{Provider: "ollama"}, wantErr: "requires a local model name"},
+			{name: "ollama remote http with query", rec: credentials.Record{Provider: "ollama", BaseURL: "http://remote.example.com/v1?x=1", Model: "m"}, wantErr: "invalid saved ollama base URL"},
+			{name: "unsupported", rec: credentials.Record{Provider: "claude-cli"}, wantErr: "unsupported credential provider"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ResolveRecordBackend(tc.rec, discardLogger())
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+			})
+		}
+	})
+
+	t.Run("anthropic store record honors BaseURL consistently across SelectBackendWithStore and ResolveRecordBackend", func(t *testing.T) {
+		clearLLMEnv(t)
+		var healthHits atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				healthHits.Add(1)
+				_, _ = w.Write([]byte(`{"data":[]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		baseURL := srv.URL + "/v1"
+		rec := credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-test",
+			BaseURL:  baseURL,
+		}
+		store := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+		})
+		require.NoError(t, store.Set(t.Context(), rec))
+		require.NoError(t, store.SetActive(t.Context(), rec.Provider))
+
+		directRes, err := ResolveRecordBackend(rec, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, baseURL, directRes.Backend.Endpoint())
+		assert.Equal(t, baseURL, directRes.ConnectionURL)
+		require.NoError(t, directRes.Backend.HealthCheck(t.Context()))
+
+		storeRes, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, baseURL, storeRes.Backend.Endpoint())
+		assert.Equal(t, baseURL, storeRes.ConnectionURL)
+		require.NoError(t, storeRes.Backend.HealthCheck(t.Context()))
+		assert.Equal(t, CredentialSourceAuthStore, storeRes.Source)
+		assert.Equal(t, int32(2), healthHits.Load())
+	})
+
+	t.Run("backendSpecs BuildFromRecord table matches supported providers", func(t *testing.T) {
+		for _, spec := range backendSpecs {
+			switch spec.Name {
+			case providerOpenAI, providerAnthropic, providerOpenRouter, providerGemini, providerOllama, providerLMStudio:
+				assert.NotNil(t, spec.BuildFromRecord, "spec %s should register BuildFromRecord", spec.Name)
+			case providerChatGPT, providerOpenAIDecisions, providerClaudeCLI, providerAgyCLI:
+				assert.Nil(t, spec.BuildFromRecord)
+			}
+		}
+	})
+
+	t.Run("newOpenAIBackend returns sentinel errMissingOpenAIAPIKey without key or custom baseURL", func(t *testing.T) {
+		_, _, err := newOpenAIBackend("", "", "", discardLogger())
+		require.ErrorIs(t, err, errMissingOpenAIAPIKey)
+	})
+}
+
+func TestInspectRecordShadow_AndCollectOverrides(t *testing.T) {
+	t.Run("collectShadowOverrides covers provider model env and yaml overrides from backendSpecs", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			saved         credentials.Record
+			expectedModel string
+			cfg           *config.Config
+			env           map[string]string
+			wantEnv       []string
+			wantYAML      []string
+		}{
+			{
+				name:     "anthropic env + yaml",
+				saved:    credentials.Record{Provider: credentials.ProviderAnthropic, Model: "claude-haiku-4-5"},
+				cfg:      &config.Config{FromConfigFile: true, Anthropic: config.AnthropicConfig{Model: "claude-sonnet-4-5"}},
+				env:      map[string]string{},
+				wantYAML: []string{"anthropic.model"},
+			},
+			{
+				name:    "anthropic env model",
+				saved:   credentials.Record{Provider: credentials.ProviderAnthropic, Model: "claude-haiku-4-5"},
+				env:     map[string]string{"ANTHROPIC_MODEL": "claude-opus-4"},
+				wantEnv: []string{"ANTHROPIC_MODEL"},
+			},
+			{
+				name:          "anthropic api key empty saved model still flags ANTHROPIC_MODEL override",
+				saved:         credentials.Record{Provider: credentials.ProviderAnthropic},
+				expectedModel: "claude-haiku-4-5",
+				env:           map[string]string{"ANTHROPIC_MODEL": "claude-opus-4"},
+				wantEnv:       []string{"ANTHROPIC_MODEL"},
+			},
+			{
+				name:     "gemini yaml + env",
+				saved:    credentials.Record{Provider: credentials.ProviderGemini, Model: "gemini-3.5-flash-lite"},
+				cfg:      &config.Config{FromConfigFile: true, Gemini: config.GeminiConfig{Model: "gemini-pro"}},
+				env:      map[string]string{"GEMINI_API_KEY": "AIza-env"},
+				wantEnv:  []string{"GEMINI_API_KEY"},
+				wantYAML: []string{"gemini.model"},
+			},
+			{
+				name:    "gemini env model",
+				saved:   credentials.Record{Provider: credentials.ProviderGemini, Model: "gemini-3.5-flash-lite"},
+				env:     map[string]string{"GEMINI_MODEL": "gemini-other"},
+				wantEnv: []string{"GEMINI_MODEL"},
+			},
+			{
+				name:     "openrouter env + yaml",
+				saved:    credentials.Record{Provider: credentials.ProviderOpenRouter, Model: "openrouter/free"},
+				cfg:      &config.Config{FromConfigFile: true, OpenRouter: config.OpenRouterConfig{APIKey: "sk-or-yaml", Model: "paid/model"}},
+				env:      map[string]string{"OPENROUTER_MODEL": "other/model"},
+				wantEnv:  []string{"OPENROUTER_MODEL"},
+				wantYAML: []string{"openrouter.api_key"},
+			},
+			{
+				name:    "chatgpt env + yaml",
+				saved:   credentials.Record{Provider: credentials.ProviderChatGPT, Model: "gpt-5.4-mini"},
+				cfg:     &config.Config{FromConfigFile: true, ChatGPT: config.ChatGPTConfig{Model: "gpt-5.4"}},
+				env:     map[string]string{"CHATGPT_MODEL": "gpt-6-luna"},
+				wantEnv: []string{"CHATGPT_MODEL"},
+			},
+			{
+				name:     "chatgpt yaml only",
+				saved:    credentials.Record{Provider: credentials.ProviderChatGPT, Model: "gpt-5.4-mini"},
+				cfg:      &config.Config{FromConfigFile: true, ChatGPT: config.ChatGPTConfig{Model: "gpt-5.4"}},
+				env:      map[string]string{},
+				wantYAML: []string{"chatgpt.model"},
+			},
+			{
+				name:     "openai yaml model + base url",
+				saved:    credentials.Record{Provider: credentials.ProviderOpenAI, Model: "gpt-6-luna"},
+				cfg:      &config.Config{FromConfigFile: true, OpenAI: config.OpenAIConfig{Model: "gpt-5", BaseURL: "http://localhost:11434/v1"}},
+				env:      map[string]string{},
+				wantYAML: []string{"openai.base_url", "openai.model"},
+			},
+			{
+				name:     "local ollama yaml base_url override",
+				saved:    credentials.Record{Provider: credentials.ProviderOllama, BaseURL: "http://localhost:11434/v1", Model: "llama3.2:latest"},
+				cfg:      &config.Config{FromConfigFile: true, OpenAI: config.OpenAIConfig{BaseURL: "http://localhost:22434/v1"}},
+				env:      map[string]string{},
+				wantYAML: []string{"openai.base_url"},
+			},
+			{
+				name:    "explicit matching CATEGORIZER_PROVIDER excludes unrelated provider env keys",
+				saved:   credentials.Record{Provider: credentials.ProviderOpenAI, Model: "gpt-6-luna"},
+				env:     map[string]string{"CATEGORIZER_PROVIDER": "openai", "ANTHROPIC_API_KEY": "sk-ant-unrelated", "OPENAI_API_KEY": "sk-oa-env"},
+				wantEnv: []string{"OPENAI_API_KEY"},
+			},
+			{
+				name:    "explicit local ollama with identical OPENAI_BASE_URL and differing OPENAI_MODEL omits OPENAI_BASE_URL",
+				saved:   credentials.Record{Provider: credentials.ProviderOllama, BaseURL: "http://localhost:11434/v1", Model: "llama3.2:latest"},
+				env:     map[string]string{"CATEGORIZER_PROVIDER": "ollama", "OPENAI_BASE_URL": "HTTP://LOCALHOST:11434/v1/", "OPENAI_MODEL": "qwen2.5"},
+				wantEnv: []string{"OPENAI_MODEL"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotEnv, gotYAML := collectShadowOverrides(tc.cfg, tc.saved, tc.expectedModel, func(k string) (string, bool) {
+					v, ok := tc.env[k]
+					return v, ok
+				})
+				assert.Equal(t, tc.wantEnv, gotEnv)
+				assert.Equal(t, tc.wantYAML, gotYAML)
+			})
+		}
+	})
+
+	t.Run("InspectRecordShadow detects URL query/escaped-path differences and auto-detect OPENAI_BASE_URL shadowing", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+		})
+		saved := credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  "https://localhost:11434/tenant%2Fa/v1?profile=a",
+			Model:    "llama3.2:latest",
+		}
+		require.NoError(t, store.Set(t.Context(), saved))
+		require.NoError(t, store.SetActive(t.Context(), saved.Provider))
+
+		// Verify ConnectionURL preserves escaped path & query while Endpoint() is redacted.
+		recRes, err := ResolveRecordBackend(saved, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, saved.BaseURL, recRes.ConnectionURL)
+		assert.Equal(t, "https://localhost:11434/tenant/a/v1", recRes.Backend.Endpoint())
+
+		// Without explicit CATEGORIZER_PROVIDER, matching OPENAI_BASE_URL still switches auto-detection to openai and MUST be reported.
+		t.Setenv("OPENAI_BASE_URL", "https://localhost:11434/tenant%2Fa/v1?profile=a")
+		autoShadow := InspectRecordShadow(&config.Config{}, store, saved, "llama3.2:latest", nil)
+		assert.True(t, autoShadow.Shadowed)
+		assert.Equal(t, providerOpenAI, autoShadow.EffectiveProvider)
+		assert.Equal(t, []string{"OPENAI_BASE_URL"}, autoShadow.EnvVars)
+
+		// Matching YAML openai.base_url without explicit provider is also reported.
+		t.Setenv("OPENAI_BASE_URL", "")
+		yamlShadow := InspectRecordShadow(&config.Config{
+			FromConfigFile: true,
+			OpenAI:         config.OpenAIConfig{BaseURL: "https://localhost:11434/tenant%2Fa/v1?profile=a"},
+		}, store, saved, "llama3.2:latest", nil)
+		assert.True(t, yamlShadow.Shadowed)
+		assert.Equal(t, []string{"openai.base_url"}, yamlShadow.YAMLKeys)
+
+		// Identical normalized endpoint via OPENAI_BASE_URL (source=env) is NOT shadowed when CATEGORIZER_PROVIDER=ollama & model match.
+		t.Setenv("CATEGORIZER_PROVIDER", "ollama")
+		t.Setenv("OPENAI_BASE_URL", "HTTPS://LOCALHOST:11434/tenant%2Fa/v1/?profile=a")
+		noShadow := InspectRecordShadow(&config.Config{}, store, saved, "llama3.2:latest", nil)
+		assert.False(t, noShadow.Shadowed)
+
+		// Different query or escaped path IS shadowed even when scheme+host match.
+		t.Setenv("OPENAI_BASE_URL", "https://localhost:11434/tenant/a/v1?profile=b")
+		shadowed := InspectRecordShadow(&config.Config{}, store, saved, "llama3.2:latest", nil)
+		assert.True(t, shadowed.Shadowed)
+		assert.Equal(t, []string{"OPENAI_BASE_URL"}, shadowed.EnvVars)
+	})
+}
+
+func TestDefaultNoLLMHints_LeadWithInit(t *testing.T) {
+	clearLLMEnv(t)
+	_, _, fixHint, err := SelectBackend(nil, discardLogger())
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrNoLLMConfigured)
+	assert.Contains(t, err.Error(), "itemize init")
+	assert.NotContains(t, err.Error(), "claude-cli")
+	assert.Contains(t, fixHint, "itemize init")
+	assert.NotContains(t, fixHint, "claude-cli")
+}
+
 func TestSelectBackend_AgyCLI(t *testing.T) {
 	newStore := func(t *testing.T) credentials.Store {
 		t.Helper()
@@ -1687,7 +2036,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 		// Without active provider, AutoDetect: false prevents passive auto-detection.
 		_, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
 		require.ErrorIs(t, err, ErrNoLLMConfigured)
-		assert.Contains(t, err.Error(), "CATEGORIZER_PROVIDER=claude-cli|agy-cli")
+		assert.Contains(t, err.Error(), "itemize init")
 
 		// Wrong Kind in store is not treated as configured even if active.
 		require.NoError(t, store.Set(t.Context(), credentials.Record{

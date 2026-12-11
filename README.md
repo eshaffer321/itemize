@@ -111,21 +111,13 @@ Sign in at `https://app.monarch.com`, open **DevTools -> Network**, select any r
 ```bash
 export MONARCH_COOKIE="sessionid=...; csrftoken=..."
 
-# Configure one LLM backend (auto-detected from API keys or OPENAI_BASE_URL):
-export OPENAI_API_KEY="sk-..."
-# or Anthropic API:
-export ANTHROPIC_API_KEY="sk-ant-..."
-# or local Claude Code CLI (no API key required; uses your signed-in `claude` CLI):
-export CATEGORIZER_PROVIDER="claude-cli"
-# or local OpenAI-compatible server such as Ollama / LM Studio (no API key required;
-# unset any previous OPENAI_API_KEY / OPENAI_APIKEY and remove openai.api_key from config.yaml
-# so an unrelated OpenAI key isn't sent, or set a key issued for that custom endpoint):
-unset OPENAI_API_KEY OPENAI_APIKEY
-export OPENAI_BASE_URL="http://localhost:11434/v1"
-export OPENAI_MODEL="llama3.2"
+# Guided AI setup (local Ollama / LM Studio, ChatGPT sign-in, OpenRouter free tier, or API keys):
+itemize init
 ```
 
-> **Note:** `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing, which is separate from consumer ChatGPT Plus or Claude Pro web subscriptions. If you prefer not to configure a developer API key, set `CATEGORIZER_PROVIDER=claude-cli` to invoke your locally installed `claude` CLI, or set `OPENAI_BASE_URL` to a local OpenAI-compatible server (Ollama, LM Studio, llama.cpp). When using pay-as-you-go APIs, `itemize` defaults to fast, low-cost models (`gpt-6-luna` / `claude-haiku-4-5`), evaluates local rules first, and caches recurring items in `monarch_sync.db`, so typical household usage costs only a few cents per month.
+Prefer non-interactive setup or env vars? Run `itemize auth login chatgpt`, `itemize auth login openrouter`, or export an API key / local endpoint directly (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_BASE_URL` + `OPENAI_MODEL`).
+
+> **Note:** `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing, which is separate from consumer ChatGPT Plus or Claude Pro web subscriptions. If you prefer not to configure a paid developer API key, run `itemize init` to connect a local Ollama / LM Studio model, sign in with ChatGPT (`itemize auth login chatgpt`), use OpenRouter's free tier (`itemize auth login openrouter`), or use a Google AI Studio key (`GEMINI_API_KEY`). Because `itemize` evaluates local rules first and caches recurring items in `monarch_sync.db`, typical household usage on paid APIs costs only a few cents per month.
 
 ### 2. Connect at least one retailer
 
@@ -205,7 +197,7 @@ Create an optional `./config.yaml` in your working directory to add deterministi
 
 ## Telemetry
 
-On tagged release builds, `itemize` collects anonymous usage analytics via PostHog (random install ID in `~/.itemize/telemetry_id` for DAU/WAU, release version, commands run, provider, LLM backend, boolean feature flags, outcome/categorization-source counts, low-cardinality error kinds, OS/arch, and coarse country-level GeoIP with raw IPs discarded) and unexpected crash/error reports via Sentry (redacted unexpected errors only — expected auth/config/cancellation failures are never sent to Sentry). Credentials, machine hostnames, email addresses, account/owner/tag/rule/item names, local file paths, order/transaction IDs, GraphQL payloads, and dollar amounts are never sent, local `dev` builds are disabled by default (`ITEMIZE_TELEMETRY_DEV=1` to opt in), and offline/local utility and credential commands emit nothing. See [full telemetry details](docs/configuration.md#telemetry).
+On tagged release builds, `itemize` collects anonymous usage analytics via PostHog (random install ID in `~/.itemize/telemetry_id` for DAU/WAU, release version, commands run including `init` with allowlisted `provider` and `outcome` only, provider, LLM backend, boolean feature flags, outcome/categorization-source counts, low-cardinality error kinds, OS/arch, and coarse country-level GeoIP with raw IPs discarded) and unexpected crash/error reports via Sentry (redacted unexpected errors only — expected auth/config/cancellation failures and `init` errors are never sent to Sentry). Credentials, machine hostnames, email addresses, account/owner/tag/rule/item names, local file paths, order/transaction IDs, GraphQL payloads, and dollar amounts are never sent, local `dev` builds are disabled by default (`ITEMIZE_TELEMETRY_DEV=1` to opt in), and offline/local utility and credential commands (`auth`, `doctor -offline`, `cache`, `owners`, `undo`) emit nothing. See [full telemetry details](docs/configuration.md#telemetry).
 
 Opt out at any time:
 

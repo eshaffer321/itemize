@@ -321,7 +321,7 @@ func (f *FileStore) retireRecordIfSuperseded(key string, replacement Record) err
 	return f.saveLocked(payload)
 }
 
-func (f *FileStore) Set(_ context.Context, rec Record) error {
+func (f *FileStore) Set(ctx context.Context, rec Record) error {
 	key := normalizeProvider(rec.Provider)
 	if key == "" {
 		return errors.New("provider cannot be empty")
@@ -331,7 +331,7 @@ func (f *FileStore) Set(_ context.Context, rec Record) error {
 		rec.UpdatedAt = f.now().UTC()
 	}
 
-	return f.mutatePayload(func(payload *fileCredentialsPayload) error {
+	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
 		if payload.Records == nil {
 			payload.Records = make(map[string]Record)
 		}
@@ -349,11 +349,11 @@ func (f *FileStore) Set(_ context.Context, rec Record) error {
 	})
 }
 
-func (f *FileStore) SetActiveRecord(_ context.Context, rec Record) error {
-	return f.setActiveRecordWithMeta(rec, fileActiveMeta{})
+func (f *FileStore) SetActiveRecord(ctx context.Context, rec Record) error {
+	return f.setActiveRecordWithMeta(ctx, rec, fileActiveMeta{})
 }
 
-func (f *FileStore) setActiveRecordWithMeta(rec Record, meta fileActiveMeta) error {
+func (f *FileStore) setActiveRecordWithMeta(ctx context.Context, rec Record, meta fileActiveMeta) error {
 	key := normalizeProvider(rec.Provider)
 	if key == "" {
 		return errors.New("provider cannot be empty")
@@ -366,7 +366,7 @@ func (f *FileStore) setActiveRecordWithMeta(rec Record, meta fileActiveMeta) err
 		rec.UpdatedAt = meta.UpdatedAt
 	}
 
-	return f.mutatePayload(func(payload *fileCredentialsPayload) error {
+	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
 		if payload.Records == nil {
 			payload.Records = make(map[string]Record)
 		}
@@ -392,7 +392,9 @@ func (f *FileStore) setActiveRecordWithMeta(rec Record, meta fileActiveMeta) err
 	})
 }
 
-func (f *FileStore) mutatePayload(update func(payload *fileCredentialsPayload) error) error {
+var beforeFileCrossProcessLock func()
+
+func (f *FileStore) mutatePayload(ctx context.Context, update func(payload *fileCredentialsPayload) error) error {
 	if f.goos == osWindows {
 		return ErrWindowsFileFallbackUnsupported
 	}
@@ -405,11 +407,20 @@ func (f *FileStore) mutatePayload(update func(payload *fileCredentialsPayload) e
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if beforeFileCrossProcessLock != nil {
+		beforeFileCrossProcessLock()
+	}
 	unlockProc, err := lockFileCrossProcess(f.path)
 	if err != nil {
 		return err
 	}
 	defer unlockProc()
+
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
 
 	payload, err := f.loadOrEmptyLocked()
 	if err != nil {
@@ -671,15 +682,15 @@ func (f *FileStore) getActiveMetaHint() (uint64, string) {
 	return meta.Seq, meta.WriteID
 }
 
-func (f *FileStore) SetActive(_ context.Context, provider string) error {
-	return f.setActiveWithMeta(fileActiveMeta{Provider: provider})
+func (f *FileStore) SetActive(ctx context.Context, provider string) error {
+	return f.setActiveWithMeta(ctx, fileActiveMeta{Provider: provider})
 }
 
-func (f *FileStore) setActiveWithMeta(meta fileActiveMeta) error {
+func (f *FileStore) setActiveWithMeta(ctx context.Context, meta fileActiveMeta) error {
 	if meta.UpdatedAt.IsZero() {
 		meta.UpdatedAt = f.now().UTC()
 	}
-	return f.mutatePayload(func(payload *fileCredentialsPayload) error {
+	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
 		if meta.Seq <= payload.ActiveSeq {
 			meta.Seq = payload.ActiveSeq + 1
 		}

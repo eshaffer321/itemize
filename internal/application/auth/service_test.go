@@ -907,3 +907,161 @@ func (s *ctxCancelCheckingStore) SetActiveRecord(ctx context.Context, rec creden
 	}
 	return s.Store.(activeRecordSetter).SetActiveRecord(ctx, rec)
 }
+
+type nonAtomicStore struct {
+	credentials.Store
+}
+
+type cleanupErrStore struct {
+	credentials.Store
+	cleanupErr error
+}
+
+func (s *cleanupErrStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
+	if err := s.Store.(activeRecordSetter).SetActiveRecord(ctx, rec); err != nil {
+		return err
+	}
+	return s.cleanupErr
+}
+
+func TestService_SaveActiveRecord(t *testing.T) {
+	t.Run("atomically saves and activates credential record", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-old",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOpenAI))
+
+		err := svc.SaveActiveRecord(t.Context(), credentials.Record{
+			Provider: "  Anthropic ",
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-new",
+			Model:    "claude-haiku-4-5",
+		})
+		require.NoError(t, err)
+
+		active, err := store.GetActive(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, credentials.ProviderAnthropic, active)
+
+		rec, err := store.Get(t.Context(), credentials.ProviderAnthropic)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-ant-new", rec.APIKey)
+		assert.Equal(t, "claude-haiku-4-5", rec.Model)
+		assert.False(t, rec.UpdatedAt.IsZero())
+	})
+
+	t.Run("canceled context leaves store untouched", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderOpenAI))
+
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		err := svc.SaveActiveRecord(ctx, credentials.Record{
+			Provider: credentials.ProviderGemini,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "AIza-test",
+		})
+		require.ErrorIs(t, err, context.Canceled)
+
+		active, aErr := store.GetActive(t.Context())
+		require.NoError(t, aErr)
+		assert.Equal(t, credentials.ProviderOpenAI, active)
+		_, gErr := store.Get(t.Context(), credentials.ProviderGemini)
+		assert.ErrorIs(t, gErr, credentials.ErrNotFound)
+	})
+
+	t.Run("rejects empty provider and non-atomic store", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		err := svc.SaveActiveRecord(t.Context(), credentials.Record{Kind: credentials.KindAPIKey, APIKey: "sk-x"})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "provider cannot be empty")
+
+		nonAtomicSvc := NewService(nonAtomicStore{Store: store}, nil)
+		err = nonAtomicSvc.SaveActiveRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-x",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not support atomic save")
+	})
+
+	t.Run("accepts nil context, propagates FallbackCleanupError after logging saved credential", func(t *testing.T) {
+		var logBuf syncSafeBuffer
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		cleanupErr := &credentials.FallbackCleanupError{
+			Provider: credentials.ProviderOpenAI,
+			Err:      errors.New("chmod read-only"),
+		}
+		wrapSvc := NewService(&cleanupErrStore{Store: store, cleanupErr: cleanupErr}, slog.New(slog.NewTextHandler(&logBuf, nil)))
+
+		//nolint:staticcheck // intentionally testing nil context fallback
+		err := wrapSvc.SaveActiveRecord(nil, credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-saved-despite-cleanup",
+		})
+		var gotCleanup *credentials.FallbackCleanupError
+		require.ErrorAs(t, err, &gotCleanup)
+		assert.Contains(t, logBuf.String(), "saved AI credential")
+
+		gotRec, gErr := store.Get(t.Context(), credentials.ProviderOpenAI)
+		require.NoError(t, gErr)
+		assert.Equal(t, "sk-saved-despite-cleanup", gotRec.APIKey)
+
+		_ = svc
+	})
+
+	t.Run("OAuth StartLogin and Login preserve committed record and completed state on FallbackCleanupError", func(t *testing.T) {
+		var logBuf syncSafeBuffer
+		_, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		cleanupErr := &credentials.FallbackCleanupError{
+			Provider: credentials.ProviderOpenRouter,
+			Err:      errors.New("chmod read-only"),
+		}
+		wrapSvc := NewService(&cleanupErrStore{Store: store, cleanupErr: cleanupErr}, slog.New(slog.NewTextHandler(&logBuf, nil)))
+		wrapSvc.RegisterProvider(&fakeAuthProvider{
+			name:        credentials.ProviderOpenRouter,
+			displayName: "OpenRouter",
+		})
+
+		flow, err := wrapSvc.StartLogin(t.Context(), credentials.ProviderOpenRouter, LoginOptions{})
+		require.NoError(t, err)
+		rec, waitErr := flow.Wait(t.Context())
+		var gotCleanup *credentials.FallbackCleanupError
+		require.ErrorAs(t, waitErr, &gotCleanup)
+		assert.Equal(t, credentials.ProviderOpenRouter, rec.Provider)
+		assert.Equal(t, "access-secret-123", rec.AccessToken)
+		assert.Contains(t, logBuf.String(), "store=keyring")
+
+		snap, sErr := wrapSvc.FlowStatus(flow.ID)
+		require.NoError(t, sErr)
+		assert.Equal(t, "completed", snap.State)
+
+		status, loginErr := wrapSvc.Login(t.Context(), credentials.ProviderOpenRouter, LoginOptions{NoBrowser: true})
+		require.ErrorAs(t, loginErr, &gotCleanup)
+		assert.Equal(t, credentials.ProviderOpenRouter, status.Provider)
+		assert.True(t, status.HasSecret)
+	})
+}
+
+type syncSafeBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+}
+
+func (b *syncSafeBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *syncSafeBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}

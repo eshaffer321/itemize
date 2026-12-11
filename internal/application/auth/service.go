@@ -114,6 +114,54 @@ func (s *Service) Store() credentials.Store {
 	return s.store
 }
 
+// SaveActiveRecord atomically persists rec and activates its provider in the
+// underlying store. It returns an error if ctx is canceled, rec.Provider is
+// empty, or the store does not support atomic save-and-activate.
+func (s *Service) SaveActiveRecord(ctx context.Context, rec credentials.Record) error {
+	_, err := s.commitActiveRecord(ctx, rec)
+	return err
+}
+
+func (s *Service) requireAtomicStore() (activeRecordSetter, error) {
+	atomicStore, ok := s.store.(activeRecordSetter)
+	if !ok {
+		return nil, errors.New("credential store does not support atomic save and activation")
+	}
+	return atomicStore, nil
+}
+
+func (s *Service) commitActiveRecord(ctx context.Context, rec credentials.Record) (committed bool, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	key := normalizeProvider(rec.Provider)
+	if key == "" {
+		return false, errors.New("provider cannot be empty")
+	}
+	rec.Provider = key
+	if rec.UpdatedAt.IsZero() {
+		rec.UpdatedAt = time.Now().UTC()
+	}
+	atomicStore, err := s.requireAtomicStore()
+	if err != nil {
+		return false, err
+	}
+	err = atomicStore.SetActiveRecord(ctx, rec)
+	isCleanup := credentials.IsFallbackCleanupError(err)
+	committed = err == nil || isCleanup
+	if committed && s.logger != nil {
+		storeName := s.store.BackendName()
+		if isCleanup {
+			storeName = credentials.BackendKeyring
+		}
+		s.logger.Info("saved AI credential", "provider", rec.Provider, "store", storeName)
+	}
+	return committed, err
+}
+
 // RegisterProvider registers a concrete AuthProvider by its normalized Name().
 func (s *Service) RegisterProvider(p AuthProvider) {
 	if p == nil {
@@ -285,9 +333,7 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 			rec.Provider = key
 		}
 
-		atomicStore, ok := s.store.(activeRecordSetter)
-		if !ok {
-			err := errors.New("credential store does not support atomic save and activation")
+		if _, err := s.requireAtomicStore(); err != nil {
 			return credentials.Record{}, s.markFlowFailedOrCanceled(tf, err)
 		}
 
@@ -333,9 +379,9 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 
 		// Once committed, decouple persistence from caller/start contexts with a bounded write timeout.
 		writeCtx, writeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		writeErr := atomicStore.SetActiveRecord(writeCtx, rec)
+		committed, writeErr := s.commitActiveRecord(writeCtx, rec)
 		writeCancel()
-		if writeErr != nil {
+		if !committed {
 			return credentials.Record{}, s.markFlowFailedOrCanceled(tf, writeErr)
 		}
 
@@ -344,10 +390,7 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 		tf.updatedAt = time.Now().UTC()
 		tf.mu.Unlock()
 		s.pruneTerminalFlows()
-		if s.logger != nil {
-			s.logger.Info("saved AI credential", "provider", rec.Provider, "store", s.store.BackendName())
-		}
-		return rec, nil
+		return rec, writeErr
 	}
 
 	return flow, nil
@@ -379,6 +422,9 @@ func (s *Service) Login(ctx context.Context, provider string, opts LoginOptions)
 
 	rec, err := flow.Wait(ctx)
 	if err != nil {
+		if credentials.IsFallbackCleanupError(err) {
+			return rec.Redacted(time.Now().UTC()), err
+		}
 		return credentials.RedactedStatus{}, err
 	}
 	return rec.Redacted(time.Now().UTC()), nil

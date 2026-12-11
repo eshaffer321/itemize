@@ -12,10 +12,12 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
@@ -24,11 +26,14 @@ const DefaultBaseURL = "https://api.openai.com/v1"
 
 // Client is the HTTP-backed OpenAI (or OpenAI-compatible) implementation of categorizer.ChatClient.
 type Client struct {
-	apiKey     string
-	httpClient *http.Client
-	baseURL    string
-	headers    http.Header
-	provider   string
+	apiKey        string
+	httpClient    *http.Client
+	baseURL       string
+	headers       http.Header
+	provider      string
+	modelsMu      sync.Mutex
+	lastModels    []string
+	hasLastModels bool
 }
 
 // NewClient creates a new OpenAI client targeting DefaultBaseURL.
@@ -302,7 +307,28 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	if resp.StatusCode != http.StatusOK {
 		return parseAPIErrorForProvider(c.providerName(), resp.StatusCode, resp.Header, body)
 	}
+	models, parseErr := localprobe.ParseOpenAIModels(body)
+	c.modelsMu.Lock()
+	c.lastModels = models
+	c.hasLastModels = parseErr == nil
+	c.modelsMu.Unlock()
 	return nil
+}
+
+// OnlineModels returns the model IDs parsed from the most recent successful
+// HealthCheck /models response, when the endpoint returned a JSON data array.
+func (c *Client) OnlineModels() ([]string, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.modelsMu.Lock()
+	defer c.modelsMu.Unlock()
+	if !c.hasLastModels {
+		return nil, false
+	}
+	out := make([]string, len(c.lastModels))
+	copy(out, c.lastModels)
+	return out, true
 }
 
 func (c *Client) endpointURL(suffix string) (string, error) {

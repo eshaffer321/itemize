@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -861,5 +862,38 @@ func TestClient_TimeoutAndProvider(t *testing.T) {
 		assert.Nil(t, c.WithProvider("Gemini"))
 		assert.Equal(t, time.Duration(0), c.HTTPTimeout())
 		assert.Equal(t, "OpenAI", c.providerName())
+		models, ok := c.OnlineModels()
+		assert.False(t, ok)
+		assert.Nil(t, models)
+	})
+
+	t.Run("HealthCheck records OnlineModels from OpenAI-compatible data array and clears stale lists", func(t *testing.T) {
+		var payload atomic.Value
+		payload.Store(`{"object":"list","data":[{"id":"qwen2.5:latest"},{"id":"  "},{"id":"llama3.2"},{"id":"llama3.2"}]}`)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" {
+				_, _ = io.WriteString(w, payload.Load().(string))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		c := NewClientWithBaseURL("", srv.URL+"/v1")
+		require.NoError(t, c.HealthCheck(context.Background()))
+		models, ok := c.OnlineModels()
+		require.True(t, ok)
+		assert.Equal(t, []string{"qwen2.5:latest", "llama3.2"}, models)
+		// Mutating returned slice must not affect client state.
+		models[0] = "tampered"
+		models2, ok2 := c.OnlineModels()
+		require.True(t, ok2)
+		assert.Equal(t, "qwen2.5:latest", models2[0])
+
+		// Non-list 200 JSON clears hasLastModels rather than retaining stale models.
+		payload.Store(`{"status":"ok"}`)
+		require.NoError(t, c.HealthCheck(context.Background()))
+		_, ok = c.OnlineModels()
+		assert.False(t, ok)
 	})
 }
