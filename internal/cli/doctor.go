@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -217,7 +218,7 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 				status.OfflineDetail = detail
 				return status, nil
 			}
-			return checkOnlineLLMHealth(ctx, res, status, probeOpts, false)
+			return checkOnlineLLMHealth(ctx, res, status, resolveLocalProbeBaseURL(ctx, res, status.Endpoint, cfg, store), probeOpts, false)
 		},
 		Discover: DiscoverTargets,
 		CheckProvider: func(ctx context.Context, cfg *config.Config, target targets.Target, offline bool) doctor.ProviderOutcome {
@@ -614,6 +615,21 @@ func llmStatusFromResolution(res clients.BackendResolution) doctor.LLMStatus {
 	}
 }
 
+func resolveLocalProbeBaseURL(ctx context.Context, res clients.BackendResolution, fallbackEndpoint string, cfg *config.Config, store credentials.Store) string {
+	if envURL := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")); envURL != "" {
+		return envURL
+	}
+	if cfg != nil && strings.TrimSpace(cfg.OpenAI.BaseURL) != "" {
+		return strings.TrimSpace(cfg.OpenAI.BaseURL)
+	}
+	if store != nil && res.Backend != nil {
+		if rec, err := store.Get(ctx, res.Backend.Info().Provider); err == nil && rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
+			return strings.TrimSpace(rec.BaseURL)
+		}
+	}
+	return fallbackEndpoint
+}
+
 func checkLLMRecord(
 	ctx context.Context,
 	rec credentials.Record,
@@ -625,17 +641,26 @@ func checkLLMRecord(
 		return doctor.LLMStatus{FixHint: res.FixHint}, err
 	}
 	status := llmStatusFromResolution(res)
-	return checkOnlineLLMHealth(ctx, res, status, probeOpts, true)
+	probeBaseURL := strings.TrimSpace(rec.BaseURL)
+	if probeBaseURL == "" {
+		probeBaseURL = status.Endpoint
+	}
+	return checkOnlineLLMHealth(ctx, res, status, probeBaseURL, probeOpts, true)
 }
 
 func checkOnlineLLMHealth(
 	ctx context.Context,
 	res clients.BackendResolution,
 	status doctor.LLMStatus,
+	probeBaseURL string,
 	probeOpts localprobe.Options,
 	strictLocalModel bool,
 ) (doctor.LLMStatus, error) {
-	kind, isLocal := detectLocalBackendKind(status.Provider, status.Endpoint)
+	targetEndpoint := strings.TrimSpace(probeBaseURL)
+	if targetEndpoint == "" {
+		targetEndpoint = status.Endpoint
+	}
+	kind, isLocal := detectLocalBackendKind(status.Provider, targetEndpoint)
 	if !isLocal {
 		if err := res.Backend.HealthCheck(ctx); err != nil {
 			return doctor.LLMStatus{FixHint: res.FixHint}, err
@@ -643,7 +668,7 @@ func checkOnlineLLMHealth(
 		return appendOnlineBackendMetadata(res.Backend, status), nil
 	}
 
-	spec, ok := localprobe.EndpointSpecForBaseURL(kind, status.Endpoint)
+	spec, ok := localprobe.EndpointSpecForBaseURL(kind, targetEndpoint)
 	if !ok {
 		if err := res.Backend.HealthCheck(ctx); err != nil {
 			return doctor.LLMStatus{FixHint: res.FixHint}, err
@@ -664,13 +689,15 @@ func checkOnlineLLMHealth(
 
 	healthErr := <-healthCh
 	srv := <-probeCh
+	matchKind := kind
 
 	if !srv.Reachable && strictLocalModel && kind == localprobe.KindOllama {
-		if openAISpec, ok := localprobe.EndpointSpecForBaseURL(localprobe.KindLMStudio, status.Endpoint); ok {
+		if openAISpec, ok := localprobe.EndpointSpecForBaseURL(localprobe.KindLMStudio, targetEndpoint); ok {
 			openAISpec.Name = srv.Name
 			openAISrv := localprobe.ProbeEndpoint(ctx, openAISpec, probeOpts)
 			if openAISrv.Reachable {
 				srv = openAISrv
+				matchKind = localprobe.KindLMStudio
 			}
 		}
 	}
@@ -724,7 +751,7 @@ func checkOnlineLLMHealth(
 			FixHint: hint,
 		}, fmt.Errorf("model %q on %s does not support chat completion", formatTerminalSafe(status.Model), srv.Name)
 	}
-	if len(srv.Models) > 0 && !localprobe.HasModel(kind, srv.Models, status.Model) {
+	if len(srv.Models) > 0 && !localprobe.HasModel(matchKind, srv.Models, status.Model) {
 		safeModels := strings.Join(formatTerminalSafeList(srv.Models), ", ")
 		if strictLocalModel {
 			return doctor.LLMStatus{

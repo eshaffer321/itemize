@@ -987,8 +987,9 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 	})
 
 	t.Run("FallbackCleanupError after commit prints warning banner, reports keyring, and completes setup for API key and OAuth", func(t *testing.T) {
-		// Simulate prior fallback file state so store.Info() alone would report BackendFile,
-		// verifying FallbackCleanupError reports keyring (the actual destination of the new write).
+		// Seed a second provider in fallback file so even after retiring OpenAI/OpenRouter,
+		// fallback file state remains on disk and baseStore.Info() keeps returning BackendFile
+		// during printPostSaveSummary (forcing init to use savedBackend instead of Info()).
 		kr := credentials.NewMemoryKeyring()
 		fallbackPath := filepath.Join(t.TempDir(), "credentials.json")
 		baseStore := credentials.NewStore(credentials.StoreOptions{
@@ -998,11 +999,17 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		})
 		kr.SetSetErr(errors.New("temporary keyring outage"))
 		require.NoError(t, baseStore.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-still-in-file",
+		}))
+		require.NoError(t, baseStore.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
 			Kind:     credentials.KindAPIKey,
 			APIKey:   "sk-old-fallback",
 		}))
 		kr.SetSetErr(nil)
+		require.Equal(t, credentials.BackendFile, baseStore.Info(t.Context()).Backend)
 
 		wrapStore := &initCleanupErrStore{
 			Store: baseStore,
@@ -1016,11 +1023,12 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		res, err := RunInitCommand(t.Context(), deps, nil, []string{"-no-browser"})
 		require.NoError(t, err)
 		assert.Equal(t, InitOutcomeConfigured, res.Outcome)
+		require.Equal(t, credentials.BackendFile, wrapStore.Info(t.Context()).Backend, "precondition: store.Info() still reports BackendFile after commit")
 		assert.Contains(t, out.String(), "retire superseded fallback file copy")
 		assert.Contains(t, out.String(), "Saved openai in keyring")
 		assert.NotContains(t, out.String(), fallbackPath)
 
-		// OAuth path also completes with warning and reports keyring on FallbackCleanupError.
+		// OAuth path also completes with warning and reports keyring while store.Info() reports BackendFile.
 		wrapOR := &initCleanupErrStore{
 			Store: baseStore,
 			err: &credentials.FallbackCleanupError{
@@ -1044,8 +1052,10 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 		require.NoError(t, errOR)
 		assert.Equal(t, InitOutcomeConfigured, resOR.Outcome)
 		assert.Equal(t, credentials.ProviderOpenRouter, resOR.Provider)
+		require.Equal(t, credentials.BackendFile, wrapOR.Info(t.Context()).Backend, "precondition: store.Info() still reports BackendFile after OAuth commit")
 		assert.Contains(t, outOR.String(), "retire superseded fallback file copy")
 		assert.Contains(t, outOR.String(), "Saved openrouter in keyring")
+		assert.NotContains(t, outOR.String(), fallbackPath)
 	})
 }
 

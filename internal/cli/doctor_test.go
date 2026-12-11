@@ -81,6 +81,7 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 	t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 	t.Setenv("COSTCO_EMAIL", "")
+	clearCLIAuthLLMEnv(t)
 
 	// Save an EXPIRED Target access token and verify doctor reports WARN without rotating or sleeping!
 	exp := time.Now().Add(-2 * time.Hour)
@@ -164,6 +165,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -258,6 +261,81 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		assert.Equal(t, "claude-cli (haiku)", onlineReport.Checks[0].Detail)
 	})
 
+	t.Run("agy-cli missing binary fails offline and online", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
+		clearCLIAuthLLMEnv(t)
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+			AgyCLI:      config.AgyCLIConfig{Binary: filepath.Join(t.TempDir(), "does-not-exist-agy")},
+		}
+
+		var out bytes.Buffer
+		report, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, report.HasFailures())
+		require.Len(t, report.Checks, 1)
+		assert.Contains(t, report.Checks[0].Detail, "not found in PATH")
+		assert.Contains(t, report.Checks[0].Fix, "agy login")
+	})
+
+	t.Run("agy-cli fake signed-in and signed-out binary checks offline and online without leaking email", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("shell script test skipped on windows")
+		}
+		clearCLIAuthLLMEnv(t)
+
+		fakeSignedIn := filepath.Join(t.TempDir(), "fake-agy-in")
+		require.NoError(t, os.WriteFile(fakeSignedIn, []byte("#!/bin/sh\nprintf 'Signed in as doctor.secret@example.com\\n'\nexit 0\n"), 0o700))
+
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+			AgyCLI:      config.AgyCLIConfig{Binary: fakeSignedIn},
+		}
+
+		var out bytes.Buffer
+		offlineReport, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, offlineReport.HasFailures())
+		assert.Equal(t, "agy-cli (default) · CLI found (offline)", offlineReport.Checks[0].Detail)
+
+		out.Reset()
+		onlineReport, err := RunDoctorCommand(context.Background(), cfg, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, onlineReport.HasFailures())
+		assert.Equal(t, "agy-cli (default)", onlineReport.Checks[0].Detail)
+		assert.NotContains(t, out.String(), "doctor.secret@example.com")
+
+		fakeSignedOut := filepath.Join(t.TempDir(), "fake-agy-out")
+		require.NoError(t, os.WriteFile(fakeSignedOut, []byte("#!/bin/sh\nprintf 'Signed in as doctor.secret@example.com\\n'\necho \"Error: not signed in; run 'agy login' to sign in\" >&2\nexit 1\n"), 0o700))
+		cfgOut := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+			AgyCLI:      config.AgyCLIConfig{Binary: fakeSignedOut},
+		}
+		out.Reset()
+		signedOutReport, err := RunDoctorCommand(context.Background(), cfgOut, DoctorFlags{
+			Providers: "categorizer",
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.True(t, signedOutReport.HasFailures())
+		assert.Contains(t, signedOutReport.Checks[0].Detail, "not signed in")
+		assert.Contains(t, signedOutReport.Checks[0].Fix, "agy login")
+		assert.NotContains(t, out.String(), "doctor.secret@example.com")
+	})
+
 	t.Run("invalid OPENAI_BASE_URL and unknown provider surface FixHint through doctor", func(t *testing.T) {
 		t.Setenv("OPENAI_API_KEY", "")
 		t.Setenv("OPENAI_APIKEY", "")
@@ -266,6 +344,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
@@ -308,6 +388,8 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
@@ -347,6 +429,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
 			"GEMINI_API_KEY", "GEMINI_MODEL",
 			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
+			"AGY_CLI_BINARY", "AGY_CLI_MODEL",
 		} {
 			t.Setenv(k, "")
 		}
@@ -432,6 +515,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
 			"GEMINI_API_KEY", "GEMINI_MODEL",
 			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
+			"AGY_CLI_BINARY", "AGY_CLI_MODEL",
 		} {
 			t.Setenv(k, "")
 		}
@@ -527,6 +611,8 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 		t.Setenv("CLAUDE_API_KEY", "")
 		t.Setenv("GEMINI_API_KEY", "")
 		t.Setenv("GEMINI_MODEL", "")
+		t.Setenv("AGY_CLI_BINARY", "")
+		t.Setenv("AGY_CLI_MODEL", "")
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
@@ -1122,7 +1208,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Model:    "missing-model",
 		}, nil)
 		require.NoError(t, resErr)
-		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), localprobe.Options{}, false)
+		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), srv.URL+"/v1", localprobe.Options{}, false)
 		require.NoError(t, warnErr)
 		require.Len(t, warnStatus.Warnings, 1)
 		assert.Contains(t, warnStatus.Warnings[0], "not found on Ollama")
@@ -1182,17 +1268,27 @@ func TestCheckLLMRecord(t *testing.T) {
 		}))
 		defer compatSrv.Close()
 
-		// 1. OpenAI-compatible loopback server lacking /api/tags confirms model via /v1/models fallback.
+		// 1. OpenAI-compatible loopback server lacking /api/tags confirms exact model ID via /v1/models fallback,
+		// and rejects unqualified alias so exact-match OpenAI-compatible servers never save an unknown alias.
 		status, err := checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "qwen2.5:latest",
+		}, nil, localprobe.Options{})
+		require.NoError(t, err)
+		assert.Equal(t, "qwen2.5:latest", status.Model)
+		assert.Equal(t, int32(1), tagsHits.Load())
+		assert.Equal(t, int32(2), v1ModelsHits.Load(), "expected HealthCheck + /v1/models fallback probe")
+
+		status, err = checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
 			Model:    "qwen2.5",
 		}, nil, localprobe.Options{})
-		require.NoError(t, err)
-		assert.Equal(t, "qwen2.5", status.Model)
-		assert.Equal(t, int32(1), tagsHits.Load())
-		assert.Equal(t, int32(2), v1ModelsHits.Load(), "expected HealthCheck + /v1/models fallback probe")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found")
 
 		// 2. Rejects missing model via /v1/models fallback.
 		status, err = checkLLMRecord(t.Context(), credentials.Record{
@@ -1264,10 +1360,35 @@ func TestCheckLLMRecord(t *testing.T) {
 			Model:    "qwen2.5",
 		}, nil)
 		require.NoError(t, resErr)
-		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), localprobe.Options{}, false)
+		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), compatSrv.URL+"/v1", localprobe.Options{}, false)
 		require.NoError(t, warnErr)
 		assert.Equal(t, int32(1), v1ModelsHits.Load())
 		require.Len(t, warnStatus.Warnings, 1)
 		assert.Contains(t, warnStatus.Warnings[0], "unexpected HTTP status 404")
+	})
+
+	t.Run("strict checkLLMRecord preserves escaped path segments when probing local endpoints", func(t *testing.T) {
+		clearCLIAuthLLMEnv(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.EscapedPath() == "/tenant%2Fa/v1/models" {
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"llama3.2:latest"}]}`)
+				return
+			}
+			if r.URL.EscapedPath() == "/tenant%2Fa/api/tags" {
+				_, _ = io.WriteString(w, `{"models":[{"name":"llama3.2:latest"}]}`)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		status, err := checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  srv.URL + "/tenant%2Fa/v1",
+			Model:    "llama3.2",
+		}, nil, localprobe.Options{})
+		require.NoError(t, err)
+		assert.Equal(t, "llama3.2", status.Model)
 	})
 }

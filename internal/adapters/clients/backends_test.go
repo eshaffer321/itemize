@@ -185,7 +185,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, backend)
 		assert.Contains(t, err.Error(), "unknown categorizer provider")
-		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openrouter, gemini, openai-decisions, claude-cli, ollama, lmstudio")
+		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openrouter, gemini, openai-decisions, claude-cli, agy-cli, ollama, lmstudio")
 		assert.Contains(t, fixHint, "CATEGORIZER_PROVIDER")
 	})
 }
@@ -1195,10 +1195,13 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 
 		brokenCreds := filepath.Join(t.TempDir(), "broken.json")
 		require.NoError(t, os.WriteFile(brokenCreds, []byte("{not-json"), 0o600))
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
-		t.Setenv("ITEMIZE_CREDENTIALS_FILE", brokenCreds)
+		brokenStore := credentials.NewStore(credentials.StoreOptions{
+			FilePath:  brokenCreds,
+			ForceFile: true,
+			GOOS:      "linux",
+		})
 
-		_, err := ResolveBackendWithStore(&config.Config{}, credentials.DefaultStore(discardLogger()), discardLogger())
+		_, err := ResolveBackendWithStore(&config.Config{}, brokenStore, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "read ollama credential store")
 	})
@@ -1786,7 +1789,7 @@ func TestResolveRecordBackend(t *testing.T) {
 			switch spec.Name {
 			case providerOpenAI, providerAnthropic, providerOpenRouter, providerGemini, providerOllama, providerLMStudio:
 				assert.NotNil(t, spec.BuildFromRecord, "spec %s should register BuildFromRecord", spec.Name)
-			case providerChatGPT, providerOpenAIDecisions, providerClaudeCLI:
+			case providerChatGPT, providerOpenAIDecisions, providerClaudeCLI, providerAgyCLI:
 				assert.Nil(t, spec.BuildFromRecord)
 			}
 		}
@@ -1939,4 +1942,190 @@ func TestDefaultNoLLMHints_LeadWithInit(t *testing.T) {
 	assert.NotContains(t, err.Error(), "claude-cli")
 	assert.Contains(t, fixHint, "itemize init")
 	assert.NotContains(t, fixHint, "claude-cli")
+}
+
+func TestSelectBackend_AgyCLI(t *testing.T) {
+	newStore := func(t *testing.T) credentials.Store {
+		t.Helper()
+		return credentials.NewStore(credentials.StoreOptions{
+			FilePath:  filepath.Join(t.TempDir(), "credentials.json"),
+			ForceFile: true,
+			GOOS:      "linux",
+		})
+	}
+
+	t.Run("explicit agy-cli checks offline binary existence and reports actionable fixHint", func(t *testing.T) {
+		clearLLMEnv(t)
+		cfgMissing := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "  Agy-CLI  "},
+			AgyCLI:      config.AgyCLIConfig{Binary: filepath.Join(t.TempDir(), "missing-agy")},
+		}
+		backend, warnings, fixHint, err := SelectBackendWithStore(cfgMissing, newStore(t), discardLogger())
+		require.NoError(t, err)
+		assert.Empty(t, warnings)
+		assert.Contains(t, fixHint, "agy login")
+		assert.Contains(t, fixHint, "AGY_CLI_BINARY")
+		assert.Equal(t, "agy-cli", backend.Info().Provider)
+		assert.Equal(t, defaultAgyCLIModel, backend.Info().Model)
+		assert.Equal(t, "", backend.Endpoint())
+		_, err = backend.CheckOffline()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found in PATH")
+
+		if runtime.GOOS == "windows" {
+			return
+		}
+		fakeBin := filepath.Join(t.TempDir(), "fake-agy")
+		require.NoError(t, os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o700))
+		cfgOK := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+			AgyCLI:      config.AgyCLIConfig{Binary: fakeBin, Model: "gemini-4-hydrogen-low"},
+		}
+		backendOK, _, _, err := SelectBackendWithStore(cfgOK, newStore(t), discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "gemini-4-hydrogen-low", backendOK.Info().Model)
+		detail, err := backendOK.CheckOffline()
+		require.NoError(t, err)
+		assert.Equal(t, "CLI found (offline)", detail)
+	})
+
+	t.Run("credentials store active KindCLI record activates agy-cli without passive auto-detect", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAgyCLI,
+			Kind:     credentials.KindCLI,
+			Model:    "gemini-store-model",
+		}))
+
+		// Without active provider, AutoDetect: false prevents passive auto-detection.
+		_, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.ErrorIs(t, err, ErrNoLLMConfigured)
+		assert.Contains(t, err.Error(), "itemize init")
+
+		// Wrong Kind in store is not treated as configured even if active.
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAgyCLI,
+			Kind:     credentials.KindAPIKey,
+			Model:    "ignored-wrong-kind",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAgyCLI))
+		_, err = ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.ErrorIs(t, err, ErrNoLLMConfigured)
+
+		// Active KindCLI record resolves agy-cli with source=auth_store and Record.Model.
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAgyCLI,
+			Kind:     credentials.KindCLI,
+			Model:    "gemini-store-model",
+		}))
+		resStore, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "agy-cli", resStore.Backend.Info().Provider)
+		assert.Equal(t, "gemini-store-model", resStore.Backend.Info().Model)
+		assert.Equal(t, CredentialSourceAuthStore, resStore.Source)
+
+		// Empty Record.Model falls back to "default".
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAgyCLI,
+			Kind:     credentials.KindCLI,
+		}))
+		resDefault, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "default", resDefault.Backend.Info().Model)
+		assert.Equal(t, CredentialSourceAuthStore, resDefault.Source)
+	})
+
+	t.Run("enforces AGY_CLI_MODEL > agy_cli.model > Record.Model > default and effectiveCredentialSource", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAgyCLI,
+			Kind:     credentials.KindCLI,
+			Model:    "store-model",
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAgyCLI))
+
+		// 1. Store record only -> auth_store + store-model.
+		res1, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceAuthStore, res1.Source)
+		assert.Equal(t, "store-model", res1.Backend.Info().Model)
+
+		// 2. config.yaml agy_cli.model overrides store model and sets source=config.
+		cfgYAML := &config.Config{
+			FromConfigFile: true,
+			AgyCLI:         config.AgyCLIConfig{Model: "yaml-model"},
+		}
+		res2, err := ResolveBackendWithStore(cfgYAML, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceConfig, res2.Source)
+		assert.Equal(t, "yaml-model", res2.Backend.Info().Model)
+
+		// 3. Explicit config.yaml agy_cli.model="default" still beats store-model when FromConfigFile=true.
+		cfgYAMLDefault := &config.Config{
+			FromConfigFile: true,
+			AgyCLI:         config.AgyCLIConfig{Model: "default"},
+		}
+		res3, err := ResolveBackendWithStore(cfgYAMLDefault, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceConfig, res3.Source)
+		assert.Equal(t, "default", res3.Backend.Info().Model)
+
+		// 4. Env AGY_CLI_MODEL overrides config.yaml and store and sets source=env.
+		t.Setenv("AGY_CLI_MODEL", "env-model")
+		res4, err := ResolveBackendWithStore(cfgYAML, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, res4.Source)
+		assert.Equal(t, "env-model", res4.Backend.Info().Model)
+	})
+
+	t.Run("env and config auto-detect win over active store agy-cli", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := newStore(t)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider: credentials.ProviderAgyCLI,
+			Kind:     credentials.KindCLI,
+		}))
+		require.NoError(t, store.SetActive(t.Context(), credentials.ProviderAgyCLI))
+
+		resCfg, err := ResolveBackendWithStore(&config.Config{
+			Anthropic: config.AnthropicConfig{APIKey: "sk-ant-yaml"},
+		}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "anthropic", resCfg.Backend.Info().Provider)
+		assert.Equal(t, CredentialSourceConfig, resCfg.Source)
+
+		t.Setenv("OPENAI_API_KEY", "sk-open-env")
+		resEnv, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, "openai", resEnv.Backend.Info().Provider)
+		assert.Equal(t, CredentialSourceEnv, resEnv.Source)
+	})
+
+	t.Run("explicit agy-cli propagates credential store read errors and Build works without store", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("CATEGORIZER_PROVIDER", "agy-cli")
+
+		brokenCreds := filepath.Join(t.TempDir(), "broken.json")
+		require.NoError(t, os.WriteFile(brokenCreds, []byte("{not-json"), 0o600))
+		brokenStore := credentials.NewStore(credentials.StoreOptions{
+			FilePath:  brokenCreds,
+			ForceFile: true,
+			GOOS:      "linux",
+		})
+
+		_, err := ResolveBackendWithStore(&config.Config{}, brokenStore, discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read agy-cli credential store")
+
+		spec, ok := findBackendSpec(backendSpecs, providerAgyCLI)
+		require.True(t, ok)
+		assert.False(t, spec.IsConfigured(&config.Config{}))
+		b, _, source, err := spec.Build(nil, nil, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, CredentialSourceEnv, source)
+		assert.Equal(t, "agy-cli", b.Info().Provider)
+		assert.Equal(t, "default", b.Info().Model)
+	})
 }

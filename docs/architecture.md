@@ -43,9 +43,10 @@ internal/
 │   │   └── homedepot/           # Home Depot provider (cookie-replay order history)
 │   └── clients/                 # Monarch and pluggable LLM backends
 │       ├── clients.go           # Monarch client builder, category filtering, client bundle wiring
-│       ├── backends.go          # Registry (`backendSpecs`) & resolver for all 9 LLM backends
+│       ├── backends.go          # Registry (`backendSpecs`) & resolver for all 10 LLM backends
 │       ├── cache.go             # SQLite-backed categorizer.Cache adapter
 │       ├── retry.go             # RetryingChatClient wrapper
+│       ├── cliutil/             # Shared subprocess, env, timeout, and JSON-extraction helpers (CLI backends + anthropic)
 │       ├── httpsec/             # Shared loopback checks, safe redirect policy, URL redaction, error sanitization
 │       ├── llmerr/              # Normalized LLM API errors, retryability, Retry-After parsing
 │       ├── llmretry/            # Context-aware exponential backoff helper
@@ -54,7 +55,8 @@ internal/
 │       ├── openai/              # OpenAI Chat, Decisions API, ChatGPT SIWC Responses, and OpenAI-compatible clients
 │       ├── openrouter/          # OpenRouter OAuth PKCE & chat client
 │       ├── anthropic/           # Anthropic Claude Messages API client
-│       └── claudecli/           # Local `claude -p` CLI subprocess client
+│       ├── claudecli/           # Local `claude -p` CLI subprocess client
+│       └── agycli/              # Local Antigravity `agy` CLI subprocess client (CWE-1427 sandboxed)
 ├── infrastructure/              # Technical foundations
 │   ├── config/                  # YAML + env configuration loading and owners-file overlay/editing
 │   ├── credentials/             # OS keyring + 0600 JSON file fallback store for AI credentials
@@ -104,7 +106,7 @@ Contains pure business logic with **no external dependencies** (no HTTP, SQL, fi
 Integrates with external retail and AI APIs behind domain/application interfaces:
 
 - **`providers/`** — Implements `OrderProvider` (`types.go`) for all 5 retailers: `walmart`, `costco`, `amazon`, `target`, and `homedepot`.
-- **`clients/`** — Builds the Monarch client (`clients.go`, `monarch-go/v2`) and registers all **9 LLM categorization backends** in `backendSpecs` (`backends.go`), resolved with `env > config.yaml > auth store` precedence:
+- **`clients/`** — Builds the Monarch client (`clients.go`, `monarch-go/v2`) and registers all **10 LLM categorization backends** in `backendSpecs` (`backends.go`), resolved with `env > config.yaml > auth store` precedence:
   1. `openai` — OpenAI Chat Completions (`openai/client.go`) or custom `OPENAI_BASE_URL`
   2. `openai-decisions` — OpenAI Decisions API (`openai/decisions.go`)
   3. `chatgpt` — Sign in with ChatGPT subscription OAuth + Responses API (`openai/siwc.go`, `openai/responses.go`)
@@ -112,10 +114,11 @@ Integrates with external retail and AI APIs behind domain/application interfaces
   5. `anthropic` — Anthropic Claude Messages API (`anthropic/`)
   6. `gemini` — Google AI Studio via OpenAI-compatible endpoint (`openai/client.go`)
   7. `claude-cli` — Local `claude -p` CLI subprocess (`claudecli/`)
-  8. `ollama` — Local Ollama server (`localprobe/` + `openai/client.go`, default `http://localhost:11434/v1`)
-  9. `lmstudio` — Local LM Studio server (`localprobe/` + `openai/client.go`, default `http://localhost:1234/v1`)
+  8. `agy-cli` — Local Antigravity `agy` CLI subprocess with CWE-1427 tool-denial sandboxing (`agycli/`)
+  9. `ollama` — Local Ollama server (`localprobe/` + `openai/client.go`, default `http://localhost:11434/v1`)
+  10. `lmstudio` — Local LM Studio server (`localprobe/` + `openai/client.go`, default `http://localhost:1234/v1`)
 
-  Shared HTTP redirect/cleartext/redaction guards live in `httpsec/`, LLM error classification in `llmerr/`, retries in `llmretry/` and `retry.go`, and OAuth/PKCE helpers in `oauth/`.
+  Shared HTTP redirect/cleartext/redaction guards live in `httpsec/`, CLI subprocess and shared JSON-extraction helpers in `cliutil/` (reused by `anthropic/`, `claudecli/`, and `agycli/`), LLM error classification in `llmerr/`, retries in `llmretry/` and `retry.go`, and OAuth/PKCE helpers in `oauth/`.
 
 **Dependencies:** Domain, Infrastructure.
 
@@ -156,7 +159,7 @@ Technical foundations at the bottom of the dependency graph:
 
 1. **Domain stays pure** — Pure business logic with no HTTP, DB, file I/O, logging, or clock calls.
 2. **Application coordinates** — Orchestrates sync, undo, learn, doctor, auth, and HTTP jobs.
-3. **Adapters isolate external systems** — Retail providers, Monarch SDK, and all 9 LLM backends sit behind narrow consumer interfaces.
+3. **Adapters isolate external systems** — Retail providers, Monarch SDK, and all 10 LLM backends sit behind narrow consumer interfaces.
 4. **Infrastructure is foundational** — Config, credentials, logging, SQLite/goose storage, and telemetry have no upward dependencies.
 5. **CLI and API are thin entry points** — Flag/HTTP parsing and response formatting delegate to `internal/application/`.
 
@@ -210,7 +213,7 @@ See [adding-providers.md](adding-providers.md) for the full walkthrough. Quick s
 
 ## Migration History
 
-**October 2024:** Refactored from the original flat layout (`internal/categorizer/`, `internal/matcher/`, `internal/sync/`, etc.) to the current layered architecture (`internal/domain/`, `internal/application/`, `internal/adapters/`, `internal/infrastructure/`, `internal/cli/`). Subsequent milestones added Amazon, Target, and Home Depot providers, the local HTTP API (`internal/api/`), goose migrations, snapshot undo, manual-correction learning, household owners, OS keyring credentials, and the 9-backend pluggable LLM registry.
+**October 2024:** Refactored from the original flat layout (`internal/categorizer/`, `internal/matcher/`, `internal/sync/`, etc.) to the current layered architecture (`internal/domain/`, `internal/application/`, `internal/adapters/`, `internal/infrastructure/`, `internal/cli/`). Subsequent milestones added Amazon, Target, and Home Depot providers, the local HTTP API (`internal/api/`), goose migrations, snapshot undo, manual-correction learning, household owners, OS keyring credentials, and the 10-backend pluggable LLM registry.
 
 ## Testing Strategy
 

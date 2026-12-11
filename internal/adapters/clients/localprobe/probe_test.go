@@ -514,6 +514,12 @@ func TestHelpers_DetectKind_EndpointSpec_HasModel(t *testing.T) {
 	assert.Equal(t, "http://localhost:11434/tenant%2Fa/api/tags", encodedOllama.ProbeURL)
 	assert.Equal(t, "http://localhost:11434/tenant%2Fa/v1", encodedOllama.BaseURL)
 
+	// Unauthenticated probe URLs strip query parameters (e.g. ?token=secret) while keeping escaped paths.
+	encodedLMQuery, ok := EndpointSpecForBaseURL(KindLMStudio, "http://localhost:1234/tenant%2Fa/v1?token=secret")
+	require.True(t, ok)
+	assert.Equal(t, "http://localhost:1234/tenant%2Fa/v1/models", encodedLMQuery.ProbeURL)
+	assert.Equal(t, "http://localhost:1234/tenant%2Fa/v1", encodedLMQuery.BaseURL)
+
 	_, ok = EndpointSpecForBaseURL(Kind("other"), "http://localhost:1234/v1")
 	assert.False(t, ok)
 

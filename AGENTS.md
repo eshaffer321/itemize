@@ -52,7 +52,7 @@ go test ./internal/domain/categorizer/... -v   # single package
 
 Reads `config.yaml` or env vars (`env > config.yaml > auth store` precedence for LLM backends; explicit env vars such as `MONARCH_COOKIE` override `config.yaml`):
 - `MONARCH_COOKIE` — required: a browser-copied Monarch session cookie (`sessionid=...; csrftoken=...`). The old `MONARCH_TOKEN` bearer token no longer works and is not read.
-- LLM categorizer — supports **9 backends** (`internal/adapters/clients/backends.go`); configure one via `itemize init`, env, `config.yaml`, or `itemize auth login`:
+- LLM categorizer — supports **10 backends** (`internal/adapters/clients/backends.go`); configure one via `itemize init`, env, `config.yaml`, or `itemize auth login`:
   - `openai` — `OPENAI_API_KEY` (also `OPENAI_APIKEY`), optional `OPENAI_MODEL` (default `gpt-6-luna`), and optional `OPENAI_BASE_URL` (for OpenAI-compatible endpoints; `OPENAI_API_KEY` is optional when a custom `OPENAI_BASE_URL` is set)
   - `openai-decisions` — explicit `CATEGORIZER_PROVIDER=openai-decisions` using OpenAI Decisions API, optional `OPENAI_DECISIONS_MODEL` (default `gpt-6-luna`)
   - `chatgpt` — Sign in with ChatGPT subscription OAuth (`itemize auth login chatgpt`), optional `CHATGPT_MODEL`
@@ -60,9 +60,10 @@ Reads `config.yaml` or env vars (`env > config.yaml > auth store` precedence for
   - `anthropic` — `ANTHROPIC_API_KEY` (also `CLAUDE_API_KEY`), optional `ANTHROPIC_MODEL` (default `claude-haiku-4-5`)
   - `gemini` — `GEMINI_API_KEY` (Google AI Studio), optional `GEMINI_MODEL` (default `gemini-3.5-flash-lite`)
   - `claude-cli` — explicit `CATEGORIZER_PROVIDER=claude-cli` (zero API key; invokes local `claude` CLI with optional `CLAUDE_CLI_MODEL` and `CLAUDE_CLI_BINARY`)
+  - `agy-cli` — explicit `CATEGORIZER_PROVIDER=agy-cli` or active `KindCLI` auth-store record (zero API key; invokes local Antigravity `agy` CLI over `stdin` with CWE-1427 session-only `--settings` tool-denial sandboxing, `agy login --status` preflight, optional `AGY_CLI_MODEL` defaulting to `"default"`, and `AGY_CLI_BINARY`)
   - `ollama` — explicit `CATEGORIZER_PROVIDER=ollama` or saved local auth-store record (default `http://localhost:11434/v1`; set model via `OPENAI_MODEL` or auth store)
   - `lmstudio` — explicit `CATEGORIZER_PROVIDER=lmstudio` or saved local auth-store record (default `http://localhost:1234/v1`; set model via `OPENAI_MODEL` or auth store)
-- `CATEGORIZER_PROVIDER` — `openai`, `openai-decisions`, `chatgpt`, `openrouter`, `anthropic`, `gemini`, `claude-cli`, `ollama`, or `lmstudio` to force a backend (auto-detected from env/config/auth store otherwise)
+- `CATEGORIZER_PROVIDER` — `openai`, `openai-decisions`, `chatgpt`, `openrouter`, `anthropic`, `gemini`, `claude-cli`, `agy-cli`, `ollama`, or `lmstudio` to force a backend (auto-detected from env/config/auth store otherwise)
 - `CATEGORIZER_REVIEW_THRESHOLD` — optional `(0, 1]` confidence threshold override (`categorizer.review_threshold`; defaults: `0.46` for `openai-decisions` with explicit review, `0.70` without, `0.75` for chat backends)
 - `CATEGORIZER_EXPLICIT_REVIEW` — optional `true`/`false` override (`categorizer.explicit_review`) controlling explicit abstain/review choices on supporting backends
 - SQLite DB auto-created at `monarch_sync.db`
@@ -78,13 +79,13 @@ internal/
                       auth/, doctor/, learn/, owners/, targets/, undo/
   domain/             pure logic: allocator/, categorizer/ (pluggable LLM backend), learn/, matcher/, splitter/, validator/
   adapters/           providers/ (walmart, costco, amazon, target, homedepot) and
-                      clients/ (Monarch, backends.go, httpsec/, llmerr/, llmretry/, localprobe/, oauth/, openai/, openrouter/, anthropic/, claudecli/)
+                      clients/ (Monarch, backends.go, cliutil/, httpsec/, llmerr/, llmretry/, localprobe/, oauth/, openai/, openrouter/, anthropic/, claudecli/, agycli/)
   infrastructure/     config/, credentials/ (OS keyring + file fallback), logging/ (slog), storage/ (SQLite + goose migrations), telemetry/
   cli/                command router, flag parsing, provider wiring, output
   version/            build metadata
 ```
 
-The categorizer depends on a narrow `categorizer.Backend` port (with `ChatBackend` wrapping `ChatClient` for chat-completions backends); concrete LLM backends live under `internal/adapters/clients/{openai,openrouter,anthropic,claudecli}` (with `openai/` covering chat, Decisions, and ChatGPT SIWC Responses, `openai` + `localprobe/` covering `ollama`/`lmstudio`, and `openai` covering Google AI Studio `gemini`; `DecisionsClient` uses `llmretry.Do` per HTTP chunk while chat/CLI clients wrap retries via `RetryingChatClient`). Shared HTTP transport security lives in `internal/adapters/clients/httpsec`, OAuth/PKCE helpers in `internal/adapters/clients/oauth`, and backend selection/diagnostics in `internal/adapters/clients/backends.go` (`SelectBackend` / `ResolveBackendWithStore` / `backendSpecs`).
+The categorizer depends on a narrow `categorizer.Backend` port (with `ChatBackend` wrapping `ChatClient` for chat-completions backends); concrete LLM backends live under `internal/adapters/clients/{openai,openrouter,anthropic,claudecli,agycli}` (with `openai/` covering chat, Decisions, and ChatGPT SIWC Responses, `openai` + `localprobe/` covering `ollama`/`lmstudio`, `openai` covering Google AI Studio `gemini`, and `cliutil/` providing shared subprocess helpers for `claudecli`/`agycli` plus shared JSON object extraction reused by `anthropic`, `claudecli`, and `agycli`; `DecisionsClient` uses `llmretry.Do` per HTTP chunk while chat/CLI clients wrap retries via `RetryingChatClient`). Shared HTTP transport security lives in `internal/adapters/clients/httpsec`, OAuth/PKCE helpers in `internal/adapters/clients/oauth`, and backend selection/diagnostics in `internal/adapters/clients/backends.go` (`SelectBackend` / `ResolveBackendWithStore` / `backendSpecs`).
 
 Key entry points:
 - Orchestrator — `internal/application/sync/orchestrator.go`
