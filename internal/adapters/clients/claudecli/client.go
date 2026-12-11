@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/cliutil"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/llmerr"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
@@ -30,8 +31,6 @@ const (
 
 	defaultTimeout       = 2 * time.Minute
 	defaultHealthTimeout = 15 * time.Second
-	defaultWaitDelay     = 5 * time.Second
-	minWaitDelay         = 100 * time.Millisecond
 	disableHooksSettings = `{"disableAllHooks":true}`
 )
 
@@ -126,7 +125,7 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 		return nil, err
 	}
 
-	runCtx, cancel := withDefaultTimeout(ctx, c.timeout, defaultTimeout)
+	runCtx, cancel := cliutil.WithDefaultTimeout(ctx, c.timeout, defaultTimeout)
 	defer cancel()
 
 	runCmd := c.runCmd
@@ -153,9 +152,9 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	}
 
 	if request.ResponseFormat != nil && request.ResponseFormat.Type == "json_object" {
-		extracted, extractErr := extractJSONObject(content)
+		extracted, extractErr := cliutil.ExtractJSONObject(content)
 		if extractErr != nil {
-			return nil, extractErr
+			return nil, fmt.Errorf("claude CLI %w", extractErr)
 		}
 		content = extracted
 	}
@@ -179,7 +178,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 		return err
 	}
 
-	runCtx, cancel := withDefaultTimeout(ctx, c.healthTimeout, defaultHealthTimeout)
+	runCtx, cancel := cliutil.WithDefaultTimeout(ctx, c.healthTimeout, defaultHealthTimeout)
 	defer cancel()
 
 	runCmd := c.runCmd
@@ -203,7 +202,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 			return errors.New("claude CLI is not signed in — run 'claude auth login'")
 		}
 		if cmdErr != nil {
-			detail := firstNonEmptyTrimmed(string(stderr), cmdErr.Error())
+			detail := cliutil.FirstNonEmptyTrimmed(string(stderr), cmdErr.Error())
 			return fmt.Errorf("claude CLI auth check exited with error: %s", detail)
 		}
 		if expStr := strings.TrimSpace(status.LoginExpiresAt); expStr != "" {
@@ -221,7 +220,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	// Older Claude CLI versions may not support `auth status`; inspect `--version`
 	// only to include the installed version in an explicit unsupported-auth-check error
 	// rather than falsely reporting authentication success.
-	if cmdErr != nil && isUnsupportedSubcommandError(stdout, stderr) {
+	if cmdErr != nil && cliutil.IsUnsupportedSubcommandError(stdout, stderr) {
 		verOut, verErrOut, verErr := runCmd(runCtx, binPath, []string{"--version"}, "")
 		if verErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -230,7 +229,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 			if runCtxErr := runCtx.Err(); runCtxErr != nil {
 				return fmt.Errorf("claude CLI health check timed out: %w", runCtxErr)
 			}
-			detail := firstNonEmptyTrimmed(string(verErrOut), string(verOut))
+			detail := cliutil.FirstNonEmptyTrimmed(string(verErrOut), string(verOut))
 			if detail != "" {
 				return fmt.Errorf("claude CLI auth check unsupported and version check failed: %s", detail)
 			}
@@ -244,7 +243,7 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	}
 
 	if cmdErr != nil {
-		detail := firstNonEmptyTrimmed(string(stderr), string(stdout))
+		detail := cliutil.FirstNonEmptyTrimmed(string(stderr), string(stdout))
 		if detail != "" {
 			return fmt.Errorf("claude CLI auth check failed: %s", detail)
 		}
@@ -334,7 +333,7 @@ func parseCompletionOutput(stdout, stderr []byte, cmdErr error) (string, error) 
 	parsed := len(trimmedOut) > 0 && json.Unmarshal(trimmedOut, &env) == nil && (env.Type != "" || env.IsError || env.Result != "" || env.APIErrorStatus != nil)
 
 	if parsed && (env.IsError || cmdErr != nil) {
-		msg := firstNonEmptyTrimmed(env.Result, string(stderr))
+		msg := cliutil.FirstNonEmptyTrimmed(env.Result, string(stderr))
 		if msg == "" && cmdErr != nil {
 			msg = cmdErr.Error()
 		}
@@ -352,7 +351,7 @@ func parseCompletionOutput(stdout, stderr []byte, cmdErr error) (string, error) 
 	}
 
 	if cmdErr != nil {
-		detail := firstNonEmptyTrimmed(string(stderr), string(trimmedOut))
+		detail := cliutil.FirstNonEmptyTrimmed(string(stderr), string(trimmedOut))
 		if detail != "" {
 			return "", fmt.Errorf("claude CLI failed: %s: %w", detail, cmdErr)
 		}
@@ -363,7 +362,7 @@ func parseCompletionOutput(stdout, stderr []byte, cmdErr error) (string, error) 
 		if len(trimmedOut) == 0 {
 			return "", errors.New("claude CLI returned empty output")
 		}
-		return "", fmt.Errorf("failed to parse claude CLI JSON response: %s", truncateForError(string(trimmedOut), 200))
+		return "", fmt.Errorf("failed to parse claude CLI JSON response: %s", cliutil.TruncateForError(string(trimmedOut), 200))
 	}
 
 	content := strings.TrimSpace(env.Result)
@@ -373,137 +372,12 @@ func parseCompletionOutput(stdout, stderr []byte, cmdErr error) (string, error) 
 	return content, nil
 }
 
-// extractJSONObject normalizes a model reply into a standalone JSON object,
-// handling raw JSON, markdown code fences (```json ... ```), and brief prose
-// around a JSON object.
-func extractJSONObject(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", errors.New("claude CLI response did not contain a valid JSON object")
-	}
-
-	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
-		return trimmed, nil
-	}
-
-	// Unwrap markdown code fences if present.
-	if stripped, ok := stripMarkdownCodeFence(trimmed); ok {
-		if strings.HasPrefix(stripped, "{") && json.Valid([]byte(stripped)) {
-			return stripped, nil
-		}
-		trimmed = stripped
-	}
-
-	// Scan for the first balanced JSON object while respecting string literals and escapes.
-	for start := 0; start < len(trimmed); start++ {
-		if trimmed[start] != '{' {
-			continue
-		}
-		end, ok := findMatchingBrace(trimmed, start)
-		if !ok {
-			continue
-		}
-		candidate := trimmed[start : end+1]
-		if json.Valid([]byte(candidate)) {
-			return candidate, nil
-		}
-	}
-
-	return "", errors.New("claude CLI response did not contain a valid JSON object")
-}
-
-func stripMarkdownCodeFence(s string) (string, bool) {
-	start := strings.Index(s, "```")
-	if start < 0 {
-		return "", false
-	}
-	rest := s[start+3:]
-	nl := strings.IndexByte(rest, '\n')
-	if nl < 0 {
-		return "", false
-	}
-	body := rest[nl+1:]
-	end := strings.LastIndex(body, "```")
-	if end < 0 {
-		return "", false
-	}
-	return strings.TrimSpace(body[:end]), true
-}
-
-func findMatchingBrace(s string, start int) (int, bool) {
-	depth := 0
-	inString := false
-	escaped := false
-	for i := start; i < len(s); i++ {
-		ch := s[i]
-		if inString {
-			if escaped {
-				escaped = false
-				continue
-			}
-			if ch == '\\' {
-				escaped = true
-				continue
-			}
-			if ch == '"' {
-				inString = false
-			}
-			continue
-		}
-		switch ch {
-		case '"':
-			inString = true
-		case '{':
-			depth++
-		case '}':
-			depth--
-			if depth == 0 {
-				return i, true
-			}
-		}
-	}
-	return -1, false
-}
-
-func isUnsupportedSubcommandError(stdout, stderr []byte) bool {
-	combined := strings.ToLower(string(stderr) + "\n" + string(stdout))
-	return strings.Contains(combined, "unknown command") ||
-		strings.Contains(combined, "unknown option") ||
-		strings.Contains(combined, "unrecognized") ||
-		strings.Contains(combined, "invalid option")
-}
-
-func withDefaultTimeout(ctx context.Context, configured, fallback time.Duration) (context.Context, context.CancelFunc) {
-	if _, hasDeadline := ctx.Deadline(); hasDeadline {
-		return ctx, func() {}
-	}
-	d := configured
-	if d <= 0 {
-		d = fallback
-	}
-	return context.WithTimeout(ctx, d)
-}
-
-func computeWaitDelay(ctx context.Context) time.Duration {
-	delay := defaultWaitDelay
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining > 0 && remaining/2 < delay {
-			delay = remaining / 2
-		}
-		if delay < minWaitDelay {
-			delay = minWaitDelay
-		}
-	}
-	return delay
-}
-
 func defaultRunCmd(ctx context.Context, binary string, args []string, stdin string) ([]byte, []byte, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.WaitDelay = computeWaitDelay(ctx)
+	cmd.WaitDelay = cliutil.ComputeWaitDelay(ctx)
 	// Strip ANTHROPIC_API_KEY so an unrelated shell API key cannot override the
 	// user's Claude CLI sign-in/subscription billing when CATEGORIZER_PROVIDER=claude-cli.
-	cmd.Env = filterEnvWithout(os.Environ(), "ANTHROPIC_API_KEY")
+	cmd.Env = cliutil.FilterEnvWithout(os.Environ(), "ANTHROPIC_API_KEY")
 	if stdin != "" {
 		cmd.Stdin = strings.NewReader(stdin)
 	}
@@ -512,43 +386,4 @@ func defaultRunCmd(ctx context.Context, binary string, args []string, stdin stri
 	cmd.Stderr = &stderr
 	err := cmd.Run()
 	return stdout.Bytes(), stderr.Bytes(), err
-}
-
-func filterEnvWithout(environ []string, excludedKeys ...string) []string {
-	out := make([]string, 0, len(environ))
-	for _, entry := range environ {
-		key, _, hasEq := strings.Cut(entry, "=")
-		if !hasEq {
-			out = append(out, entry)
-			continue
-		}
-		excluded := false
-		for _, drop := range excludedKeys {
-			if strings.EqualFold(key, drop) {
-				excluded = true
-				break
-			}
-		}
-		if !excluded {
-			out = append(out, entry)
-		}
-	}
-	return out
-}
-
-func firstNonEmptyTrimmed(values ...string) string {
-	for _, v := range values {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
-func truncateForError(s string, maxLen int) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen] + "..."
 }
