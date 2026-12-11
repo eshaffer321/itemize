@@ -8,25 +8,30 @@ This document explains how the sync system prevents duplicate processing and pro
 The system has **TWO independent layers** of deduplication protection:
 
 ### Layer 1: Database Tracking (Primary)
-**Location:** `internal/storage/storage.go:305-309`
+**Location:** `IsProcessed` in `internal/infrastructure/storage/sqlite.go`
 
 ```go
 func (s *Storage) IsProcessed(orderID string) bool {
-    query := `SELECT 1 FROM processing_records WHERE order_id = ? AND status = 'success'`
-    return err == nil
+	var count int
+	query := `SELECT COUNT(*) FROM processing_records WHERE order_id = ? AND dry_run = 0 AND status = 'success'`
+	err := s.db.QueryRow(query, orderID).Scan(&count)
+	return err == nil && count > 0
 }
 ```
 
 **What it does:**
-- Tracks successfully processed orders in SQLite database
-- Checks `order_id` + `status='success'` before processing
-- Can be bypassed with `--force` flag
+- Tracks successfully processed live orders in SQLite (`dry_run = 0` and `status = 'success'`)
+- Ignores `dry-run`, `pending`, and `failed` attempts so simulations and failures remain retryable
+- Can be bypassed with the `-force` flag (except for contested orders whose transaction ownership is ambiguous)
 
 **Used at:** `processOrderWithReport` in `internal/application/sync/orchestrator.go`
 ```go
-if !opts.Force && o.storage != nil && o.storage.IsProcessed(order.GetID()) {
-    o.logger.Info("Skipping already processed order", "order_id", order.GetID())
-    return false, true, nil // Skipped
+if (!opts.Force || contested) && o.storage != nil {
+	// Reconcile stored pending/posted transaction state first...
+	if o.storage.IsProcessed(order.GetID()) {
+		o.logger.Debug("Skipping already processed order", "order_id", order.GetID())
+		return false, true, &r, nil
+	}
 }
 ```
 
@@ -121,34 +126,36 @@ Even with a nuked database, **Layer 2 protects you** because:
 
 ## Status Tracking in Database
 
-Only `success` status prevents reprocessing:
+Only live (`dry_run = 0`) `success` rows satisfy `IsProcessed()`, while `provisional` rows stay tracked by `TransactionClaims` and are reconciled until their pending Monarch transaction posts:
 
-| Status | Count | Will Reprocess? | Why? |
-|--------|-------|----------------|------|
-| `success` | 15 | ❌ No | Already successfully processed |
-| `dry-run` | 16 | ✅ Yes | Was simulation only, not applied |
-| `failed` | 15 | ✅ Yes | Failed, can retry |
-| `no-match` | 1 | ✅ Yes | No transaction found, can retry |
+| Status | `dry_run` | Will Reprocess? | Why? |
+|--------|-----------|-----------------|------|
+| `success` | `0` | ❌ No | Already successfully processed and verified |
+| `provisional` | `0` | Reconciled | Synced against a pending transaction; checked on later syncs until it posts and finalizes to `success` |
+| `pending` | `0` | ✅ Yes | Awaiting Monarch charge or bank feed; retried on later syncs |
+| `failed` | `0` | ✅ Yes | Processing failed; retried on later syncs |
+| `dry-run` | `1` | ✅ Yes | Simulation only, never blocks real syncs or overwrites live `success`/`provisional` rows |
 
 **Why this design?**
-- Allows retrying failed orders
-- Dry-run mode doesn't mark as "processed"
-- Only actual successful splits are protected
+- Allows retrying failed and awaiting-charge orders automatically
+- Dry-run runs never mark an order as processed or overwrite an existing live `success`/`provisional` record
+- Only live (`dry_run = 0`) `success`/`provisional` records claim transactions or prevent future runs (including `-dry-run`) from reprocessing an order
 
 ## Force Flag Behavior
 
-The `--force` flag **bypasses Layer 1 only**:
+The `-force` flag **bypasses Layer 1 only** (and never decides contested ownership):
 
 ```bash
-./itemize walmart sync --force
+./itemize walmart -force
 ```
 
 **What it does:**
 - ✅ Bypasses database `IsProcessed()` check (Layer 1)
 - ❌ Does NOT bypass `HasSplits` check (Layer 2)
+- ❌ Does NOT claim another order's transaction or decide contested orders
 
 **Use case:**
-- Retry an order that's marked "success" but you want to reprocess
+- Retry an order that's marked `success` when you want to reprocess it (for example, after removing splits in Monarch)
 - Layer 2 still prevents duplicate splits on already-split transactions
 
 ## Transaction Ownership
@@ -180,218 +187,57 @@ Until such an order is settled, transactions that may be its replacement are kep
 
 Use a `-days` window that reaches back to the orders. `itemize undo` never changes a transaction that another order owns.
 
-## Migration to V2: Provider-Aware Deduplication
-
-### Current Problem (V1)
-```sql
--- V1 checks only order_id
-SELECT 1 FROM processing_records WHERE order_id = ? AND status = 'success'
-```
-
-**Issue:** If Walmart order `123` and Costco order `123` both exist, can't distinguish them.
-
-### Solution (V2)
-```sql
--- V2 checks order_id + provider
-SELECT 1 FROM processing_records_v2
-WHERE order_id = ? AND provider = ? AND status = 'success'
-```
-
-**Benefits:**
-- ✅ Tracks Walmart and Costco separately
-- ✅ Same order ID across providers won't conflict
-- ✅ More accurate deduplication
-
-### Migration Strategy
-
-**Existing 47 records will be migrated as:**
-```sql
-INSERT INTO processing_records_v2 (..., provider, ...)
-SELECT ..., 'unknown', ...
-FROM processing_records
-```
-
-**Why `provider='unknown'`?**
-- Honest: we don't know if they were Walmart or Costco
-- Safe: won't accidentally skip future orders
-- Fixable: can manually update if needed
-
-**After migration, dedupe check becomes:**
-```go
-// V1 (current)
-o.storage.IsProcessed(order.GetID())
-
-// V2 (provider-aware)
-o.storage.IsProcessed(order.GetID(), order.GetProviderName())
-```
-
-### Handling Migrated Records
-
-**Scenario:** Migrated record has `provider='unknown'` and `status='success'`
-
-1. Run Walmart sync with order ID `123`
-2. `IsProcessed('123', 'walmart')` checks: `order_id='123' AND provider='walmart'`
-3. Finds **NO MATCH** (migrated record has `provider='unknown'`)
-4. Proceeds to process order
-5. **Layer 2 protects:** If transaction already split, skipped ✅
-
-**If you want to preserve Layer 1 protection for migrated records:**
-```sql
--- Update migrated records to specific provider
-UPDATE processing_records_v2
-SET provider = 'walmart'
-WHERE provider = 'unknown' AND status = 'success';
-```
-
 ## Safety Recommendations
 
 ### ✅ Safe Operations
-- Delete database and re-run sync (Layer 2 protects)
-- Use `--force` flag (Layer 2 still protects)
-- Migrate to V2 with `provider='unknown'` (Layer 2 protects)
-- Re-process `dry-run` or `failed` orders
+- Use `-force` flag (Layer 2 still protects already-split parent transactions, and other orders' claimed transactions stay protected)
+- Re-process `dry-run`, `pending`, or `failed` orders
 
 ### ⚠️ Caution Required
-- Manually deleting splits in Monarch, then re-running sync
+- Deleting `monarch_sync.db` and re-running sync:
+  - Always back up `monarch_sync.db` first so you can restore it if needed
+  - Layer 2 protects already-split parent transactions, but resetting SQLite clears `TransactionClaims` ownership for unsplit single-category transactions (a later order with the same amount and date window could match an unsplit transaction), `item_category_cache`, and `itemize undo` snapshots
+- Manually deleting splits in Monarch, then re-running sync:
   - Layer 2 won't detect (no splits = looks processable)
-  - Layer 1 will catch if DB record exists
-  - Workaround: Delete DB record for that order first
+  - Layer 1 will still skip if the DB record has `status = 'success'`
+  - Preferred recovery: use `itemize undo <order-id>` or re-sync with `-force`
 
 ### 🚫 Dangerous (Don't Do)
-- Modifying `HasSplits` check in code
+- Modifying the `HasSplits` check in code
 - Bypassing both Layer 1 and Layer 2
-- Manually changing `status='success'` to `status='failed'` while splits still exist in Monarch
+- Manually changing `status = 'success'` to `status = 'failed'` while splits still exist in Monarch
 
 ## Testing Deduplication
 
 ### Test 1: Database Protection
 ```bash
 # Process an order
-./itemize walmart sync --dry-run=false
+./itemize walmart -days 14
 
-# Try again (should skip)
-./itemize walmart sync --dry-run=false
-# Output: "Skipping already processed order"
+# Run again (already-processed orders are skipped by Layer 1)
+./itemize walmart -days 14 -verbose
 ```
 
-### Test 2: Monarch State Protection
+### Test 2: Monarch State Protection (Isolated Database)
+Run against a temporary directory and SQLite path so your live database (and any scheduled sync jobs) are never touched:
 ```bash
-# Nuke database
-rm monarch_sync.db
-
-# Re-run sync
-./itemize walmart sync --dry-run=false
-# Output: "Transaction already has splits" (Layer 2 kicks in)
+bin="$PWD/itemize"
+if tmpdir="$(mktemp -d)"; then
+  (cd "$tmpdir" && MONARCH_DB_PATH="$tmpdir/test.db" "$bin" walmart -dry-run -days 14 -verbose)
+  rm -rf "$tmpdir"
+fi
 ```
+> If `itemize` is installed on your `PATH`, replace `"$bin"` with `itemize`. If your normal setup relies on `config.yaml` rather than environment variables (`MONARCH_COOKIE` and your LLM backend), copy `config.yaml` into `$tmpdir` and point `storage.database_path` at `$tmpdir/test.db` before running. Transactions that Monarch returns with `HasSplits: true` are skipped by Layer 2.
 
 ### Test 3: Force Flag
 ```bash
-# Force reprocess
-./itemize walmart sync --force
-# Output: "Transaction already has splits" (Layer 2 still protects)
+# Force reprocess (Layer 2 still skips already-split transactions)
+./itemize walmart -force -dry-run -days 14 -verbose
 ```
 
 ## Summary
 
 **Key Takeaway:** Your budget is protected by **two independent layers**:
 
-1. **Database tracking** - Fast, efficient, can be reset
-2. **Monarch state check** - Ultimate safety net, can't be bypassed
-
-**Even in worst case (nuked database + force flag):**
-- Monarch's `HasSplits` flag prevents duplicate splits
-- Your budget stays safe
-- System logs skipped transactions
-
-**For V2 migration:**
-- Use `provider='unknown'` for migrated records
-- Layer 2 protection ensures safety during transition
-- Optionally update provider manually after migration
-
----
-
-## Refactoring History: Single-Category Fix (2024-10-13)
-
-### Problem Fixed
-**OLD behavior (WRONG):**
-- Single-category orders created 2 fake splits (including 1¢ "Rounding adjustment")
-- Lines 379-434 in old orchestrator.go contained the hack
-- Every grocery-only order would get: Main split + 1¢ tax split (or fake adjustment)
-
-**NEW behavior (CORRECT):**
-- Single-category orders: Use `Transactions.Update()` to set category + notes (NO splits)
-- Multi-category orders: Use `Transactions.UpdateSplits()` to create proper splits
-- No more fake splits or 1¢ hacks
-
-### Implementation Details
-Created new **Splitter package** (now `internal/domain/splitter/`):
-- `SplitOrder()`: Categorizes the items once and returns a `SplitResult`: `Splits` for a
-  multi-category order, or `CategoryID`/`CategoryName`/`Notes` and no splits for a
-  single-category, unassigned, or mixed mapped+unassigned order
-- `BuildSplitResult()`: Re-splits already-categorized items without another AI call (review
-  edits, deferred consolidation)
-
-Originally this was `CreateSplits()` + `GetSingleCategoryInfo()`, with a per-order
-categorization cache on the shared `Splitter` to avoid a second AI call. The stateless
-`SplitOrder()` replaced both (#225).
-
-**Orchestrator changes** (`internal/sync/orchestrator.go:121-206`):
-- Handles both single and multi-category paths
-- Removed 164-line `createSplits()` method
-- Added nil check for test compatibility
-
-### Test Coverage Status
-
-#### ✅ Completed Tests (Splitter Package)
-- `TestSplitter_TwoCategories` - Basic 2-way split
-- `TestSplitter_ThreeCategories` - 3+ categories with tax distribution
-- `TestSplitter_NegativeAmount` - Returns/refunds (positive amounts)
-- `TestSplitter_ItemDetailsInNotes` - Quantity formatting (x2, x3)
-- `TestSplitter_RoundingAdjustment` - Splits sum to transaction amount
-- `TestSplitter_RoundingAdjustment_LargeDiscrepancy` - Handles awkward tax rates
-
-**Coverage:** 75% (internal/splitter)
-
-#### ⚠️ Skipped Tests (Orchestrator Integration)
-
-The following tests in `internal/sync/orchestrator_test.go` need updating:
-
-1. **`TestOrchestrator_processOrder`** (line 19)
-   - Status: SKIP
-   - Reason: "Requires mocking Monarch client and categorizer"
-   - **Needs:** Mock splitter + Monarch client, test both Update() and UpdateSplits() paths
-
-2. **`TestOrchestrator_MatchesTransactions`** (line 294)
-   - Status: SKIP
-   - **Needs:** Test transaction matching with ±1¢ and ±3 days tolerance
-
-3. **`TestOrchestrator_CreatesCorrectSplits`** (line 306)
-   - Status: SKIP
-   - **Needs:** End-to-end split creation test for both single/multi-category
-
-4. **`TestOrchestrator_HandlesAlreadyProcessed`** (line 317)
-   - Status: SKIP
-   - **Needs:** Test idempotency with storage and HasSplits checks
-
-5. **`TestOrchestrator_MaxOrders`** (line 327)
-   - Status: SKIP
-   - **Needs:** Test MaxOrders limit enforcement
-
-6. **`TestOrchestrator_Integration`** (line 336)
-   - Status: SKIP
-   - **Needs:** Full end-to-end test (consider VCR/replay for API calls)
-
-### Manual Testing Checklist
-Before marking refactoring complete, manually test:
-- [ ] Single-category Walmart order (should Update, not split)
-- [ ] Multi-category Walmart order (should create 2+ splits)
-- [ ] Multi-category Costco order (3+ categories)
-- [ ] Return/refund (positive amount)
-- [ ] Order with quantity > 1 items (verify notes formatting)
-- [ ] Dry-run mode
-- [ ] Re-run on already processed order (verify idempotency)
-
-### Future Enhancements
-- Add "repair" mode to consolidate old fake splits
-- Track split creation method in storage (v1 hack vs v2 proper)
-- Add metrics: single-category % vs multi-category %
+1. **Database tracking** — Fast, tracks `success` and `provisional` records plus per-order transaction ownership in `order_transactions`. Resetting the database clears transaction claims, the item category cache, and undo snapshots.
+2. **Monarch state check** — Built-in safety net (`skipIfAlreadySplit`) that skips matched transactions with `HasSplits: true` and cannot be bypassed with `-force`.

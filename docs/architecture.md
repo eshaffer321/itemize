@@ -213,7 +213,7 @@ See [adding-providers.md](adding-providers.md) for the full walkthrough. Quick s
 
 ## Migration History
 
-**October 2024:** Refactored from the original flat layout (`internal/categorizer/`, `internal/matcher/`, `internal/sync/`, etc.) to the current layered architecture (`internal/domain/`, `internal/application/`, `internal/adapters/`, `internal/infrastructure/`, `internal/cli/`). Subsequent milestones added Amazon, Target, and Home Depot providers, the local HTTP API (`internal/api/`), goose migrations, snapshot undo, manual-correction learning, household owners, OS keyring credentials, and the 10-backend pluggable LLM registry.
+**October 2024:** Refactored from the original flat package layout to the current layered architecture (`internal/domain/`, `internal/application/`, `internal/adapters/`, `internal/infrastructure/`, `internal/cli/`). Subsequent milestones added Amazon, Target, and Home Depot providers, the local HTTP API (`internal/api/`), goose migrations, snapshot undo, manual-correction learning, household owners, OS keyring credentials, and the 10-backend pluggable LLM registry.
 
 ## Testing Strategy
 

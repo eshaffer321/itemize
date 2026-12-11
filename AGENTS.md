@@ -141,4 +141,4 @@ in `config.go`, register in `internal/cli/providers.go`, add a handler in
 ## Deeper docs
 
 `docs/architecture.md` · `docs/testing.md` · `docs/adding-providers.md` ·
-`docs/deduplication-safety.md` · `docs/bug-fixes.md` · `docs/logging.md` · `docs/design-migrations.md`
+`docs/deduplication-safety.md` · `docs/bug-fixes.md` · `docs/logging.md`
