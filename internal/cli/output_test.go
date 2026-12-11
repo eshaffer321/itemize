@@ -160,7 +160,7 @@ func TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip(t 
 		out := buf.String()
 		assert.Contains(t, out, "Error: Sync failed:")
 		assert.Contains(t, out, "MONARCH_COOKIE")
-		assert.Contains(t, out, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, out, "Fix: run 'itemize connect monarch' (or copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE)")
 		assert.Contains(t, out, "Tip: run 'itemize doctor'")
 		assert.NotContains(t, out, "~/.walmart-api/cookies.json")
 	})
@@ -184,7 +184,7 @@ func TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip(t 
 
 		out := buf.String()
 		assert.Contains(t, out, "Error: monarch preflight failed:")
-		assert.Contains(t, out, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, out, "Fix: run 'itemize connect monarch' (or copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE)")
 		assert.Contains(t, out, "Tip: run 'itemize doctor'")
 	})
 

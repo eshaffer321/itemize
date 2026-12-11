@@ -23,7 +23,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
-	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
 // DoctorFlags holds parsed CLI flags for `itemize doctor`.
@@ -160,31 +159,7 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 			}, nil
 		},
 		CheckMonarch: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.MonarchStatus, error) {
-			mClient, err := clients.NewMonarchClient(cfg, baseLogger)
-			if err != nil {
-				return doctor.MonarchStatus{}, err
-			}
-			if offline {
-				return doctor.MonarchStatus{}, nil
-			}
-			cats, err := mClient.Transactions.Categories().List(ctx)
-			if err != nil {
-				return doctor.MonarchStatus{}, fmt.Errorf("monarch API rejected session or failed: %w", err)
-			}
-			eligible := clients.EligibleCategories(cats, cfg.Categorizer.ExcludeCategories)
-			var household *monarch.Household
-			if cfg.HasAnyOwnerConfigured() {
-				hh, hhErr := mClient.Household.Get(ctx)
-				if hhErr != nil {
-					return doctor.MonarchStatus{}, fmt.Errorf("failed to fetch Monarch household for configured owners: %w", hhErr)
-				}
-				household = hh
-			}
-			return doctor.MonarchStatus{
-				TotalCategories:    len(cats),
-				EligibleCategories: eligible,
-				Household:          household,
-			}, nil
+			return checkMonarchDoctorWithStore(ctx, cfg, credentials.DefaultStore(baseLogger), offline, baseLogger)
 		},
 		CheckLLM: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.LLMStatus, error) {
 			store := credentials.DefaultStore(baseLogger)
@@ -203,7 +178,16 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 			storeInfo := store.Info(ctx)
 			if storeInfo.Backend == credentials.BackendFile {
 				creds, listErr := store.List(ctx)
-				if res.Source == clients.CredentialSourceAuthStore || (listErr == nil && len(creds) > 0) {
+				hasAICreds := false
+				if listErr == nil {
+					for _, c := range creds {
+						if !credentials.IsNonAIProvider(c.Provider) && c.Kind != credentials.KindSessionCookie {
+							hasAICreds = true
+							break
+						}
+					}
+				}
+				if res.Source == clients.CredentialSourceAuthStore || hasAICreds {
 					status.CredentialStoreBackend = storeInfo.Backend
 					status.CredentialStorePath = storeInfo.Path
 				}
@@ -225,6 +209,86 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 			return checkConcreteProvider(ctx, cfg, target, offline, baseLogger)
 		},
 	}
+}
+
+func checkMonarchDoctorWithStore(
+	ctx context.Context,
+	cfg *config.Config,
+	store credentials.Store,
+	offline bool,
+	baseLogger *slog.Logger,
+) (doctor.MonarchStatus, error) {
+	res, err := clients.ResolveMonarchCookieWithStore(cfg, store)
+	if err != nil {
+		return doctor.MonarchStatus{FixHint: clients.MonarchCookieFixHint}, err
+	}
+	shadowWarning := clients.MonarchShadowWarning(ctx, res, store)
+	status := doctor.MonarchStatus{
+		CredentialSource:       res.Source,
+		CredentialStoreBackend: res.StoreInfo.Backend,
+		CredentialStorePath:    res.StoreInfo.Path,
+		ExpiresAt:              res.ExpiresAt,
+		ShadowWarning:          shadowWarning,
+		FixHint:                monarchShadowFixHint(res.Source, shadowWarning),
+	}
+	if res.Cookie == "" {
+		status.FixHint = clients.MonarchCookieSetHint
+		_, missingErr := clients.NewMonarchClientFromCookie("", baseLogger)
+		return status, missingErr
+	}
+	mClient, err := clients.NewMonarchClientFromCookie(res.Cookie, baseLogger)
+	if err != nil {
+		status.FixHint = monarchAuthFailHint(res.Source, shadowWarning)
+		return status, err
+	}
+	if offline {
+		return status, nil
+	}
+	cats, err := mClient.Transactions.Categories().List(ctx)
+	if err != nil {
+		status.FixHint = monarchAuthFailHint(res.Source, shadowWarning)
+		return status, fmt.Errorf("monarch API rejected session or failed: %w", err)
+	}
+	status.TotalCategories = len(cats)
+	status.EligibleCategories = clients.EligibleCategories(cats, cfg.Categorizer.ExcludeCategories)
+	if cfg.HasAnyOwnerConfigured() {
+		hh, hhErr := mClient.Household.Get(ctx)
+		if hhErr != nil {
+			status.FixHint = monarchAuthFailHint(res.Source, shadowWarning)
+			return status, fmt.Errorf("failed to fetch Monarch household for configured owners: %w", hhErr)
+		}
+		status.Household = hh
+	}
+	return status, nil
+}
+
+func monarchShadowFixHint(source, shadowWarning string) string {
+	if shadowWarning == "" {
+		return ""
+	}
+	switch source {
+	case clients.CredentialSourceEnv:
+		return "run 'unset MONARCH_COOKIE' to use the saved Monarch session"
+	case clients.CredentialSourceConfig:
+		return "remove monarch.cookie from config.yaml to use the saved Monarch session"
+	default:
+		return ""
+	}
+}
+
+func monarchAuthFailHint(source, shadowWarning string) string {
+	if shadowWarning != "" {
+		switch source {
+		case clients.CredentialSourceEnv:
+			return "run 'unset MONARCH_COOKIE' to use the saved credential store session, or run 'itemize connect monarch'"
+		case clients.CredentialSourceConfig:
+			return "remove monarch.cookie from config.yaml to use the saved credential store session, or run 'itemize connect monarch'"
+		}
+	}
+	if source == clients.CredentialSourceAuthStore {
+		return "run 'itemize connect monarch' to refresh your saved Monarch session"
+	}
+	return clients.MonarchCookieFixHint
 }
 
 func checkConcreteProvider(

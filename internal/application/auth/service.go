@@ -142,6 +142,9 @@ func (s *Service) commitActiveRecord(ctx context.Context, rec credentials.Record
 		return false, errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
+	if rec.Kind == credentials.KindSessionCookie || credentials.IsNonAIProvider(key) {
+		return false, fmt.Errorf("%w: %q", credentials.ErrNonAIProvider, key)
+	}
 	if rec.UpdatedAt.IsZero() {
 		rec.UpdatedAt = time.Now().UTC()
 	}
@@ -479,13 +482,20 @@ func (s *Service) Status(ctx context.Context) (AuthStatus, error) {
 			return AuthStatus{}, err
 		}
 	}
-	if creds == nil {
-		creds = []credentials.RedactedStatus{}
+	filtered := make([]credentials.RedactedStatus, 0, len(creds))
+	for _, c := range creds {
+		if c.Kind == credentials.KindSessionCookie || credentials.IsNonAIProvider(c.Provider) {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if credentials.IsNonAIProvider(active) {
+		active = ""
 	}
 	return AuthStatus{
 		Store:               info,
 		ActiveProvider:      active,
-		Credentials:         creds,
+		Credentials:         filtered,
 		RegisteredProviders: s.Providers(),
 	}, nil
 }
@@ -495,6 +505,9 @@ func (s *Service) Logout(ctx context.Context, provider string) error {
 	key := normalizeProvider(provider)
 	if key == "" {
 		return errors.New("provider cannot be empty")
+	}
+	if credentials.IsNonAIProvider(key) {
+		return fmt.Errorf("%q is not an AI provider credential; run 'itemize disconnect %s' instead", key, key)
 	}
 	if err := s.store.Delete(ctx, key); err != nil {
 		return err

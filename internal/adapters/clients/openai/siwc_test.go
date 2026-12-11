@@ -1193,6 +1193,13 @@ func (f *faultySetStore) Get(ctx context.Context, provider string) (*credentials
 	return f.inner.Get(ctx, provider)
 }
 
+func (f *faultySetStore) GetWithInfo(ctx context.Context, provider string) (*credentials.Record, credentials.StoreInfo, error) {
+	if f.failNextGet.Swap(false) {
+		return nil, credentials.StoreInfo{}, errors.New("simulated transient store read failure")
+	}
+	return f.inner.GetWithInfo(ctx, provider)
+}
+
 func (f *faultySetStore) Set(ctx context.Context, rec credentials.Record) error {
 	if f.failSet.Load() {
 		return errors.New("simulated transient store write failure")

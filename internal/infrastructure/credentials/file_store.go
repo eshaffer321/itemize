@@ -115,9 +115,14 @@ func (f *FileStore) Info(_ context.Context) StoreInfo {
 	}
 }
 
-func (f *FileStore) Get(_ context.Context, provider string) (*Record, error) {
+func (f *FileStore) Get(ctx context.Context, provider string) (*Record, error) {
+	rec, _, err := f.GetWithInfo(ctx, provider)
+	return rec, err
+}
+
+func (f *FileStore) GetWithInfo(_ context.Context, provider string) (*Record, StoreInfo, error) {
 	if f.goos == osWindows {
-		return nil, ErrWindowsFileFallbackUnsupported
+		return nil, StoreInfo{}, ErrWindowsFileFallbackUnsupported
 	}
 	pathMu := lockForFilePath(f.path)
 	pathMu.Lock()
@@ -125,7 +130,11 @@ func (f *FileStore) Get(_ context.Context, provider string) (*Record, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.getUnlocked(provider)
+	rec, err := f.getUnlocked(provider)
+	if err != nil {
+		return nil, StoreInfo{}, err
+	}
+	return rec, StoreInfo{Backend: BackendFile, Path: f.path}, nil
 }
 
 func (f *FileStore) getUnlocked(provider string) (*Record, error) {
@@ -359,6 +368,9 @@ func (f *FileStore) setActiveRecordWithMeta(ctx context.Context, rec Record, met
 		return errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
+	if isNonAIRecord(rec) {
+		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+	}
 	if meta.UpdatedAt.IsZero() {
 		meta.UpdatedAt = f.now().UTC()
 	}
@@ -551,7 +563,7 @@ func (f *FileStore) GetActive(_ context.Context) (string, error) {
 	return p, err
 }
 
-func (f *FileStore) hasState() (bool, error) {
+func (f *FileStore) hasAIState() (bool, error) {
 	if f.goos == osWindows {
 		return false, ErrWindowsFileFallbackUnsupported
 	}
@@ -568,7 +580,15 @@ func (f *FileStore) hasState() (bool, error) {
 		}
 		return false, err
 	}
-	return len(payload.Records) > 0 || normalizeProvider(payload.ActiveProvider) != "", nil
+	if active := normalizeProvider(payload.ActiveProvider); active != "" && !IsNonAIProvider(active) {
+		return true, nil
+	}
+	for _, rec := range payload.Records {
+		if !isNonAIRecord(rec) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (f *FileStore) statusSnapshot() (records []Record, active string, activeTS time.Time, activeSeq uint64, err error) {
@@ -687,6 +707,10 @@ func (f *FileStore) SetActive(ctx context.Context, provider string) error {
 }
 
 func (f *FileStore) setActiveWithMeta(ctx context.Context, meta fileActiveMeta) error {
+	key := normalizeProvider(meta.Provider)
+	if IsNonAIProvider(key) {
+		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+	}
 	if meta.UpdatedAt.IsZero() {
 		meta.UpdatedAt = f.now().UTC()
 	}
@@ -694,7 +718,7 @@ func (f *FileStore) setActiveWithMeta(ctx context.Context, meta fileActiveMeta) 
 		if meta.Seq <= payload.ActiveSeq {
 			meta.Seq = payload.ActiveSeq + 1
 		}
-		payload.ActiveProvider = normalizeProvider(meta.Provider)
+		payload.ActiveProvider = key
 		payload.ActiveUpdatedAt = meta.UpdatedAt
 		payload.ActiveSeq = meta.Seq
 		payload.ActiveWriteID = meta.WriteID

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
 	"github.com/eshaffer321/itemize/internal/application/sync"
@@ -1278,7 +1279,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 		code, _, stderr := runTestCLI(t, r, []string{"walmart", "-dry-run"}, "")
 		assert.Equal(t, ExitCodeAuth, code)
 		assert.Contains(t, stderr, "MONARCH_COOKIE")
-		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Fix: "+clients.MonarchCookieFixHint)
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
 		assert.NotContains(t, stderr, "~/.walmart-api/cookies.json")
 	})
@@ -1291,7 +1292,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 		})
 		code, _, stderr := runTestCLI(t, r, []string{"learn"}, "")
 		assert.Equal(t, ExitCodeAuth, code)
-		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Fix: "+clients.MonarchCookieFixHint)
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
 	})
 
@@ -1303,7 +1304,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 		})
 		code, _, stderr := runTestCLI(t, r, []string{"undo", "ORD-1", "-yes"}, "")
 		assert.Equal(t, ExitCodeAuth, code)
-		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Fix: "+clients.MonarchCookieFixHint)
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
 	})
 }
