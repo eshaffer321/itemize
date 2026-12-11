@@ -158,9 +158,6 @@ func ProbeEndpoint(ctx context.Context, spec EndpointSpec, opts Options) Server 
 }
 
 func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupIP lookupIPFunc) Server {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	srv := Server{
 		Kind:     spec.Kind,
 		Name:     displayName(spec.Kind, spec.Name),
@@ -179,40 +176,9 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 		}
 	}
 
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-
-	client := newProbeHTTPClient(opts.HTTPClient, timeout, lookupIP)
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, srv.ProbeURL, nil)
+	body, err := fetchProbeBody(ctx, http.MethodGet, srv.ProbeURL, nil, opts, lookupIP)
 	if err != nil {
-		srv.Err = fmt.Errorf("failed to build probe request: %w", httpsec.SanitizeTransportError(err))
-		return srv
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		srv.Err = httpsec.SanitizeTransportError(err)
-		return srv
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		srv.Err = fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
-		return srv
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes+1))
-	if err != nil {
-		srv.Err = fmt.Errorf("failed to read probe response: %w", err)
-		return srv
-	}
-	if len(body) > maxProbeBodyBytes {
-		srv.Err = errors.New("probe response exceeded 1 MiB limit")
+		srv.Err = err
 		return srv
 	}
 
@@ -255,31 +221,8 @@ func ProbeOllamaModelCapabilities(ctx context.Context, baseURL, model string, op
 		return nil, false
 	}
 
-	timeout := opts.Timeout
-	if timeout <= 0 {
-		timeout = DefaultTimeout
-	}
-	client := newProbeHTTPClient(opts.HTTPClient, timeout, nil)
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, showURL, bytes.NewReader(reqBody))
+	body, err := fetchProbeBody(ctx, http.MethodPost, showURL, reqBody, opts, nil)
 	if err != nil {
-		return nil, false
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, false
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode != http.StatusOK {
-		return nil, false
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes+1))
-	if err != nil || len(body) > maxProbeBodyBytes {
 		return nil, false
 	}
 
@@ -299,6 +242,57 @@ func ProbeOllamaModelCapabilities(ctx context.Context, baseURL, model string, op
 		return nil, false
 	}
 	return caps, true
+}
+
+func fetchProbeBody(
+	ctx context.Context,
+	method, targetURL string,
+	reqBody []byte,
+	opts Options,
+	lookupIP lookupIPFunc,
+) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
+	client := newProbeHTTPClient(opts.HTTPClient, timeout, lookupIP)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var bodyReader io.Reader
+	if reqBody != nil {
+		bodyReader = bytes.NewReader(reqBody)
+	}
+	req, err := http.NewRequestWithContext(probeCtx, method, targetURL, bodyReader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build probe request: %w", httpsec.SanitizeTransportError(err))
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, httpsec.SanitizeTransportError(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("unexpected HTTP status %d", resp.StatusCode)
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read probe response: %w", err)
+	}
+	if len(body) > maxProbeBodyBytes {
+		return nil, errors.New("probe response exceeded 1 MiB limit")
+	}
+	return body, nil
 }
 
 // DetectKindFromBaseURL identifies Ollama (:11434) or LM Studio (:1234) when
