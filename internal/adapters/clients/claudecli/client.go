@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -86,26 +85,14 @@ func (c *Client) CheckOffline() (string, error) {
 	if err := c.CheckInstalled(); err != nil {
 		return "", err
 	}
-	return "CLI found (offline)", nil
+	return cliutil.OfflineFoundDetail, nil
 }
 
 func (c *Client) resolveBinary() (string, error) {
 	if c == nil {
 		return "", errors.New("claude CLI client is nil")
 	}
-	bin := strings.TrimSpace(c.binary)
-	if bin == "" {
-		bin = DefaultBinary
-	}
-	lookPath := c.lookPath
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	resolved, err := lookPath(bin)
-	if err != nil {
-		return "", fmt.Errorf("claude CLI binary %q not found in PATH — install Claude Code or set CLAUDE_CLI_BINARY", bin)
-	}
-	return resolved, nil
+	return cliutil.ResolveBinary(c.binary, DefaultBinary, c.lookPath, false, "claude CLI", "install Claude Code or set CLAUDE_CLI_BINARY")
 }
 
 // CreateChatCompletion invokes `claude -p --output-format json` and returns the
@@ -373,17 +360,9 @@ func parseCompletionOutput(stdout, stderr []byte, cmdErr error) (string, error) 
 }
 
 func defaultRunCmd(ctx context.Context, binary string, args []string, stdin string) ([]byte, []byte, error) {
-	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.WaitDelay = cliutil.ComputeWaitDelay(ctx)
 	// Strip ANTHROPIC_API_KEY so an unrelated shell API key cannot override the
 	// user's Claude CLI sign-in/subscription billing when CATEGORIZER_PROVIDER=claude-cli.
-	cmd.Env = cliutil.FilterEnvWithout(os.Environ(), "ANTHROPIC_API_KEY")
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err := cmd.Run()
-	return stdout.Bytes(), stderr.Bytes(), err
+	return cliutil.RunCommand(ctx, binary, args, stdin, cliutil.RunOptions{
+		StripEnv: []string{"ANTHROPIC_API_KEY"},
+	})
 }

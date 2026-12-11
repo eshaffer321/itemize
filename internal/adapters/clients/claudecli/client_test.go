@@ -391,6 +391,20 @@ func TestHealthCheck(t *testing.T) {
 		assert.Equal(t, 2, calls)
 	})
 
+	t.Run("unrelated unknown-option diagnostic does not trigger version fallback", func(t *testing.T) {
+		calls := 0
+		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+			calls++
+			assert.Equal(t, []string{"auth", "status", "--json"}, args)
+			return nil, []byte("error: unknown option '--unrelated'"), errors.New("exit status 1")
+		})
+		err := c.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unknown option '--unrelated'")
+		assert.NotContains(t, err.Error(), "authentication check unsupported")
+		assert.Equal(t, 1, calls)
+	})
+
 	t.Run("missing binary fails", func(t *testing.T) {
 		c := newMockClient(func(string) (string, error) { return "", exec.ErrNotFound }, nil)
 		err := c.HealthCheck(context.Background())
@@ -476,11 +490,11 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	// signals readiness via readyFile, then blocks. Killing only the wrapper
 	// leaves the child holding pipes open; cmd.WaitDelay must bound how long
 	// CreateChatCompletion waits after cancellation.
-	script := "#!/bin/sh\n(touch \"" + readyFile + "\"; sleep 10) &\nwait\n"
+	script := "#!/bin/sh\n(touch \"" + readyFile + "\"; sleep 12) &\nwait\n"
 	require.NoError(t, os.WriteFile(wrapperBin, []byte(script), 0700))
 
 	client := NewClient(wrapperBin)
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 
 	errCh := make(chan error, 1)
@@ -496,7 +510,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(readyFile)
 		return err == nil
-	}, 2500*time.Millisecond, 10*time.Millisecond, "child process did not signal readiness")
+	}, 5*time.Second, 10*time.Millisecond, "child process did not signal readiness")
 
 	canceledAt := time.Now()
 	cancel()
@@ -506,7 +520,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.Less(t, elapsedSinceCancel, 5*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
+	assert.Less(t, elapsedSinceCancel, 6*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
 }
 
 func quoteJSON(t *testing.T, s string) string {

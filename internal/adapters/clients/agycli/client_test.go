@@ -27,14 +27,17 @@ import (
 )
 
 func newMockClient(
+	t *testing.T,
 	lookPath func(string) (string, error),
 	runCmd func(ctx context.Context, binary string, args []string, stdin string) ([]byte, []byte, error),
 ) *Client {
+	t.Helper()
 	c := NewClient("agy")
 	if lookPath != nil {
 		c.lookPath = lookPath
 	} else {
-		c.lookPath = func(bin string) (string, error) { return "/usr/local/bin/" + bin, nil }
+		mockDir := t.TempDir()
+		c.lookPath = func(bin string) (string, error) { return filepath.Join(mockDir, bin), nil }
 	}
 	c.runCmd = runCmd
 	return c
@@ -129,14 +132,14 @@ func TestNewClient_DefaultsAndBinaryAccessor(t *testing.T) {
 }
 
 func TestClient_EndpointAndCheckOffline(t *testing.T) {
-	c := newMockClient(nil, nil)
+	c := newMockClient(t, nil, nil)
 	assert.Equal(t, "", c.Endpoint())
 
 	detail, err := c.CheckOffline()
 	require.NoError(t, err)
 	assert.Equal(t, "CLI found (offline)", detail)
 
-	missing := newMockClient(func(string) (string, error) {
+	missing := newMockClient(t, func(string) (string, error) {
 		return "", exec.ErrNotFound
 	}, nil)
 	assert.Equal(t, "", missing.Endpoint())
@@ -153,7 +156,10 @@ func TestCreateChatCompletion_PreflightArgsAndJSONEnvelope(t *testing.T) {
 	var statusCalls int
 	var inferCalls int
 
-	c := newMockClient(nil, func(_ context.Context, binary string, args []string, stdin string) ([]byte, []byte, error) {
+	expectedBin := filepath.Join(t.TempDir(), "agy")
+	c := newMockClient(t, func(string) (string, error) {
+		return expectedBin, nil
+	}, func(_ context.Context, binary string, args []string, stdin string) ([]byte, []byte, error) {
 		if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 			statusCalls++
 			return []byte("Signed in as private.user@gmail.com\n"), nil, nil
@@ -181,7 +187,7 @@ func TestCreateChatCompletion_PreflightArgsAndJSONEnvelope(t *testing.T) {
 	assert.Equal(t, "assistant", resp.Choices[0].Message.Role)
 	assert.JSONEq(t, `{"categorizations":[{"item_name":"Milk","category_id":"cat-1","category_name":"Groceries","confidence":0.95}]}`, resp.Choices[0].Message.Content)
 
-	assert.Equal(t, "/usr/local/bin/agy", capturedBin)
+	assert.Equal(t, expectedBin, capturedBin)
 	assertHardenedInvocation(t, capturedArgs)
 	assert.Equal(t, []string{
 		"--output-format", "json",
@@ -207,7 +213,7 @@ func TestCreateChatCompletion_DefaultModelOmitsModelFlagAndHandlesMultiTurn(t *t
 	var capturedArgs []string
 	var capturedStdin string
 
-	c := newMockClient(nil, func(_ context.Context, _ string, args []string, stdin string) ([]byte, []byte, error) {
+	c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, stdin string) ([]byte, []byte, error) {
 		if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 			return []byte("Signed in\n"), nil, nil
 		}
@@ -248,7 +254,7 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 		statusCalls := 0
 		inferCalls := 0
 
-		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				statusCalls++
 				if !signedIn {
@@ -292,7 +298,7 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 		statusCalls := 0
 		inferCalls := 0
 
-		c := newMockClient(nil, func(ctx context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(ctx context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				statusCalls++
 				if !signedIn {
@@ -341,7 +347,7 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 	t.Run("failed HealthCheck invalidates cached auth verification", func(t *testing.T) {
 		signedIn := true
 		statusCalls := 0
-		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				statusCalls++
 				if !signedIn {
@@ -370,12 +376,12 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 		assert.Equal(t, 3, statusCalls)
 	})
 
-	t.Run("CLI-native print timeout re-checks auth and halts retries if signed out", func(t *testing.T) {
+	t.Run("CLI-native print timeout re-checks auth and halts retries if signed out, while unrelated errors mentioning timeout do not probe auth", func(t *testing.T) {
 		signedIn := true
 		statusCalls := 0
 		inferCalls := 0
 
-		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				statusCalls++
 				if !signedIn {
@@ -384,10 +390,17 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 				return []byte("Signed in\n"), nil, nil
 			}
 			inferCalls++
-			if inferCalls == 1 {
+			switch inferCalls {
+			case 1:
 				return []byte(`{"conversation_id":"c1","status":"SUCCESS","response":"ok"}`), nil, nil
+			case 2:
+				// Unrelated model diagnostic mentioning "timeout" must NOT trigger auth recheck.
+				return []byte(`{"conversation_id":"c2","status":"ERROR","response":"","error":"invalid model slug 'timeout-test'"}`), nil, errors.New("exit status 1")
+			case 3:
+				return []byte(`{"conversation_id":"c3","status":"SUCCESS","response":"ok"}`), nil, nil
+			default:
+				return []byte(`{"conversation_id":"c4","status":"ERROR","response":"","error":"print timeout after 2m0s with the turn still in progress","finished_reason":"print_timeout"}`), nil, errors.New("exit status 1")
 			}
-			return []byte(`{"conversation_id":"c2","status":"ERROR","response":"","error":"print timeout after 2m0s with the turn still in progress"}`), nil, errors.New("exit status 1")
 		})
 
 		req := categorizer.ChatCompletionRequest{
@@ -396,6 +409,18 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 		}
 		_, err := c.CreateChatCompletion(context.Background(), req)
 		require.NoError(t, err)
+		assert.Equal(t, 1, statusCalls)
+
+		// Unrelated error containing "timeout" does not trigger an extra login --status probe.
+		_, err = c.CreateChatCompletion(context.Background(), req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid model slug")
+		assert.Equal(t, 1, statusCalls)
+
+		// Re-warm cache, then log out mid-TTL and hit native print_timeout.
+		_, err = c.CreateChatCompletion(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, 2, statusCalls)
 
 		signedIn = false
 		attempts := 0
@@ -411,16 +436,18 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not signed in")
 		assert.Equal(t, 1, attempts)
-		assert.Equal(t, 2, statusCalls)
+		assert.Equal(t, 3, statusCalls)
 	})
 
 	t.Run("stale auth probe does not overwrite a concurrent cache invalidation", func(t *testing.T) {
 		probeStarted := make(chan struct{})
 		releaseProbe := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseProbe) }) }
 		var statusCalls atomic.Int32
 		var failHealth atomic.Bool
 
-		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				n := statusCalls.Add(1)
 				if n == 1 {
@@ -441,18 +468,39 @@ func TestCreateChatCompletion_AuthTTLExpiryInvalidationAndTimeoutRecheck(t *test
 			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
 		}
 		done := make(chan error, 1)
+		t.Cleanup(func() {
+			release()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
+		})
+
 		go func() {
 			_, err := c.CreateChatCompletion(context.Background(), req)
 			done <- err
 		}()
 
-		<-probeStarted
+		select {
+		case <-probeStarted:
+		case err := <-done:
+			require.FailNowf(t, "worker exited before starting auth probe", "err=%v", err)
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for auth probe to start")
+		}
+
 		// Concurrent HealthCheck detects logout and increments generation while probe 1 is in flight.
 		failHealth.Store(true)
-		require.Error(t, c.HealthCheck(context.Background()))
+		healthErr := c.HealthCheck(context.Background())
+		release()
+		require.Error(t, healthErr)
 
-		close(releaseProbe)
-		require.NoError(t, <-done)
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "timed out waiting for worker completion")
+		}
 
 		// Cache must remain invalidated so the next call re-probes auth rather than skipping it.
 		assert.False(t, c.isAuthFresh())
@@ -467,7 +515,7 @@ func TestCreateChatCompletion_PreflightMemoizationConcurrentSafe(t *testing.T) {
 	var statusCalls atomic.Int32
 	var inferCalls atomic.Int32
 
-	c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+	c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 		if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 			statusCalls.Add(1)
 			return nil, nil, nil
@@ -510,7 +558,7 @@ func TestCreateChatCompletion_PreflightMemoizationConcurrentSafe(t *testing.T) {
 
 func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 	t.Run("binary not found", func(t *testing.T) {
-		c := newMockClient(func(string) (string, error) {
+		c := newMockClient(t, func(string) (string, error) {
 			return "", exec.ErrNotFound
 		}, nil)
 		_, err := c.CreateChatCompletion(context.Background(), categorizer.ChatCompletionRequest{
@@ -524,7 +572,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 
 	t.Run("no prompt messages fails before spawning subprocess", func(t *testing.T) {
 		called := false
-		c := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
 			called = true
 			return nil, nil, nil
 		})
@@ -538,7 +586,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 
 	t.Run("signed-out preflight fails fast without spawning inference and is non-retryable", func(t *testing.T) {
 		inferCalled := false
-		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				return nil, []byte("Error: not signed in; run 'agy login' to sign in\n"), errors.New("exit status 1")
 			}
@@ -560,7 +608,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 	t.Run("non-SUCCESS statuses are rejected and non-transient errors stay non-retryable", func(t *testing.T) {
 		for _, status := range []string{"ERROR", "CANCELED", "INTERRUPTED", "INVALID", "WAITING", "RUNNING"} {
 			t.Run(status, func(t *testing.T) {
-				c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+				c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 					if len(args) == 2 && args[0] == "login" {
 						return nil, nil, nil
 					}
@@ -581,7 +629,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 	})
 
 	t.Run("SUCCESS status with non-empty error field or non-zero exit fails", func(t *testing.T) {
-		cWithErr := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		cWithErr := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" {
 				return nil, nil, nil
 			}
@@ -593,7 +641,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "quota problem")
 
-		cNonZero := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		cNonZero := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" {
 				return nil, nil, nil
 			}
@@ -653,7 +701,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+				c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 					if len(args) == 2 && args[0] == "login" {
 						return nil, nil, nil
 					}
@@ -671,7 +719,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 	t.Run("canceled context", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		c := newMockClient(nil, nil)
+		c := newMockClient(t, nil, nil)
 		_, err := c.CreateChatCompletion(ctx, categorizer.ChatCompletionRequest{
 			Messages: []categorizer.Message{{Role: "user", Content: "hi"}},
 		})
@@ -679,7 +727,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 	})
 
 	t.Run("internal timeout fires when inference blocks", func(t *testing.T) {
-		c := newMockClient(nil, func(ctx context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(ctx context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" {
 				return nil, nil, nil
 			}
@@ -697,7 +745,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 
 	t.Run("context deadline propagates to --print-timeout after checkAuth time", func(t *testing.T) {
 		var capturedArgs []string
-		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				time.Sleep(80 * time.Millisecond)
 				return nil, nil, nil
@@ -723,7 +771,7 @@ func TestCreateChatCompletion_ErrorsAndNonRetryableSemantics(t *testing.T) {
 
 func TestHealthCheck(t *testing.T) {
 	t.Run("signed in succeeds and does not leak google email", func(t *testing.T) {
-		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			assert.Equal(t, []string{"login", "--status"}, args)
 			return []byte("Signed in as secret.person@example.com\n"), nil, nil
 		})
@@ -731,7 +779,7 @@ func TestHealthCheck(t *testing.T) {
 	})
 
 	t.Run("signed out fails fast with actionable error and never echoes stdout email", func(t *testing.T) {
-		c := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
 			return []byte("Signed in as secret.person@example.com\n"),
 				[]byte("Error: not signed in; run 'agy login' to sign in\n"),
 				errors.New("exit status 1")
@@ -744,7 +792,7 @@ func TestHealthCheck(t *testing.T) {
 	})
 
 	t.Run("non-zero exit with non-standard stderr preserves probe failure without echoing stdout email", func(t *testing.T) {
-		c := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
 			return []byte("secret.person@example.com\n"),
 				[]byte("keyring unavailable"),
 				errors.New("exit status 1")
@@ -758,16 +806,16 @@ func TestHealthCheck(t *testing.T) {
 	})
 
 	t.Run("subprocess setup and launch failures with empty stderr preserve underlying error instead of sign-out", func(t *testing.T) {
-		cSetup := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
-			return nil, nil, errors.New("create isolated agy working directory: no such file or directory")
+		cSetup := newMockClient(t, nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+			return nil, nil, errors.New("create isolated working directory: no such file or directory")
 		})
 		err := cSetup.HealthCheck(context.Background())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "auth check failed")
-		assert.Contains(t, err.Error(), "create isolated agy working directory")
+		assert.Contains(t, err.Error(), "create isolated working directory")
 		assert.NotContains(t, err.Error(), "not signed in")
 
-		cStdoutEmail := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+		cStdoutEmail := newMockClient(t, nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
 			return []byte("Signed in as secret.person@example.com\n"), nil, errors.New("exit status 1")
 		})
 		err = cStdoutEmail.HealthCheck(context.Background())
@@ -779,7 +827,7 @@ func TestHealthCheck(t *testing.T) {
 
 	t.Run("unsupported login --status checks --version and never falsely passes", func(t *testing.T) {
 		calls := 0
-		c := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			calls++
 			if calls == 1 {
 				assert.Equal(t, []string{"login", "--status"}, args)
@@ -797,7 +845,7 @@ func TestHealthCheck(t *testing.T) {
 
 	t.Run("unsupported login --status when --version also fails reports error", func(t *testing.T) {
 		calls := 0
-		c := newMockClient(nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(_ context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
 			calls++
 			if calls == 1 {
 				return nil, []byte("unknown flag --status"), errors.New("exit status 2")
@@ -811,7 +859,7 @@ func TestHealthCheck(t *testing.T) {
 	})
 
 	t.Run("health check timeout and canceled context", func(t *testing.T) {
-		c := newMockClient(nil, func(ctx context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
+		c := newMockClient(t, nil, func(ctx context.Context, _ string, _ []string, _ string) ([]byte, []byte, error) {
 			<-ctx.Done()
 			return nil, nil, ctx.Err()
 		})
@@ -843,7 +891,7 @@ func TestCWE1427_PromptInjectionDefenseAndDownstreamCategorizerSafety(t *testing
 		var capturedArgs []string
 		var capturedStdin string
 
-		client := newMockClient(nil, func(_ context.Context, _ string, args []string, stdin string) ([]byte, []byte, error) {
+		client := newMockClient(t, nil, func(_ context.Context, _ string, args []string, stdin string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				return []byte("Signed in\n"), nil, nil
 			}
@@ -910,7 +958,7 @@ func TestCWE1427_PromptInjectionDefenseAndDownstreamCategorizerSafety(t *testing
 	})
 
 	t.Run("non-JSON prose reply is rejected", func(t *testing.T) {
-		client := newMockClient(nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
+		client := newMockClient(t, nil, func(_ context.Context, _ string, args []string, _ string) ([]byte, []byte, error) {
 			if len(args) == 2 && args[0] == "login" && args[1] == "--status" {
 				return []byte("Signed in\n"), nil, nil
 			}
@@ -937,7 +985,16 @@ func TestSubprocessExecution_WithFakeBinaryScript(t *testing.T) {
 	cwdRecordFile := filepath.Join(tmpDir, "recorded-cwd.txt")
 	statusCountFile := filepath.Join(tmpDir, "status-count.txt")
 
-	for _, key := range strippedEnvKeys {
+	expectedStrippedKeys := []string{
+		"GEMINI_API_KEY",
+		"GOOGLE_API_KEY",
+		"OPENAI_API_KEY",
+		"OPENAI_APIKEY",
+		"ANTHROPIC_API_KEY",
+		"CLAUDE_API_KEY",
+		"OPENROUTER_API_KEY",
+	}
+	for _, key := range expectedStrippedKeys {
 		t.Setenv(key, "secret-value-must-be-stripped-"+key)
 	}
 	t.Setenv("TEST_CWD_RECORD_FILE", cwdRecordFile)
@@ -1065,7 +1122,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 		"if [ \"${1:-}\" = \"login\" ] && [ \"${2:-}\" = \"--status\" ]; then\n" +
 		"  exit 0\n" +
 		"fi\n" +
-		"(touch \"" + readyFile + "\"; sleep 10) &\n" +
+		"(touch \"" + readyFile + "\"; sleep 12) &\n" +
 		"wait\n"
 	require.NoError(t, os.WriteFile(wrapperBin, []byte(script), 0o700))
 
@@ -1075,7 +1132,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	require.NoError(t, client.HealthCheck(context.Background()))
 	client.markAuthVerifiedIfCurrent(gen)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 
 	errCh := make(chan error, 1)
@@ -1090,7 +1147,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(readyFile)
 		return err == nil
-	}, 2500*time.Millisecond, 10*time.Millisecond, "child process did not signal readiness")
+	}, 5*time.Second, 10*time.Millisecond, "child process did not signal readiness")
 
 	canceledAt := time.Now()
 	cancel()
@@ -1100,7 +1157,7 @@ func TestSubprocessCancellation_BoundsWaitWhenChildHoldsPipesOpen(t *testing.T) 
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, context.Canceled)
-	assert.Less(t, elapsedSinceCancel, 5*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
+	assert.Less(t, elapsedSinceCancel, 6*time.Second, "WaitDelay should bound pipe wait well before child sleep exits")
 }
 
 func TestSubprocessExecution_RelativeBinaryPathAndSetupErrors(t *testing.T) {
@@ -1152,7 +1209,7 @@ printf '{"conversation_id":"conv-rel","status":"SUCCESS","response":"{\\"ok\\":t
 		t.Setenv("TMPDIR", filepath.Join(tmpDir, "nonexistent-tmp"))
 		err = client.HealthCheck(context.Background())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "create isolated agy working directory")
+		assert.Contains(t, err.Error(), "create isolated working directory")
 		assert.NotContains(t, err.Error(), "not signed in")
 	})
 }

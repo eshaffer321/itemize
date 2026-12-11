@@ -18,9 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -112,35 +110,21 @@ func (c *Client) CheckOffline() (string, error) {
 	if err := c.CheckInstalled(); err != nil {
 		return "", err
 	}
-	return "CLI found (offline)", nil
+	return cliutil.OfflineFoundDetail, nil
 }
 
 func (c *Client) resolveBinary() (string, error) {
 	if c == nil {
 		return "", errors.New("agy CLI client is nil")
 	}
-	bin := strings.TrimSpace(c.binary)
-	if bin == "" {
-		bin = DefaultBinary
-	}
-	lookPath := c.lookPath
-	if lookPath == nil {
-		lookPath = exec.LookPath
-	}
-	resolved, err := lookPath(bin)
-	if err != nil {
-		return "", fmt.Errorf("agy CLI binary %q not found in PATH — install Google Antigravity CLI ('agy') or set AGY_CLI_BINARY", bin)
-	}
-	// Resolve relative paths against the caller's cwd before defaultRunCmd
-	// switches cmd.Dir to an isolated empty temp directory.
-	if !filepath.IsAbs(resolved) {
-		abs, absErr := filepath.Abs(resolved)
-		if absErr != nil {
-			return "", fmt.Errorf("resolve agy CLI binary %q: %w", bin, absErr)
-		}
-		resolved = abs
-	}
-	return resolved, nil
+	return cliutil.ResolveBinary(
+		c.binary,
+		DefaultBinary,
+		c.lookPath,
+		true,
+		"agy CLI",
+		"install Google Antigravity CLI ('agy') or set AGY_CLI_BINARY",
+	)
 }
 
 func (c *Client) nowTime() time.Time {
@@ -255,7 +239,8 @@ func (c *Client) CreateChatCompletion(ctx context.Context, request categorizer.C
 	if err != nil {
 		c.clearAuthVerified()
 		// Also re-check auth when agy's native --print-timeout fires before runCtx.
-		if ctx.Err() == nil && strings.Contains(strings.ToLower(err.Error()), "timeout") {
+		var timeoutErr *printTimeoutError
+		if ctx.Err() == nil && errors.As(err, &timeoutErr) {
 			gen := c.authGeneration()
 			if authErr := c.checkAuth(ctx, binPath); authErr != nil {
 				c.clearAuthVerified()
@@ -323,7 +308,7 @@ func (c *Client) checkAuth(ctx context.Context, binPath string) error {
 
 	// Older agy versions may not support `login --status`; inspect `--version`
 	// to report an explicit unsupported-auth-check error without falsely passing.
-	if cliutil.IsUnsupportedSubcommandError(stdout, stderr, "login", "--status", "status") {
+	if cliutil.IsUnsupportedSubcommandError(stdout, stderr, "login", "--status", "-status") {
 		verOut, verErrOut, verErr := runCmd(runCtx, binPath, []string{"--version"}, "")
 		if verErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
@@ -367,7 +352,18 @@ type cliResponse struct {
 	Status         string `json:"status"`
 	Response       string `json:"response"`
 	Error          string `json:"error"`
+	FinishedReason string `json:"finished_reason"`
 }
+
+// printTimeoutError marks agy's native --print-timeout failure distinctly from
+// arbitrary model/CLI errors so CreateChatCompletion only re-probes auth on
+// actual print timeouts and llmretry treats signed-in timeouts as retryable.
+type printTimeoutError struct {
+	msg string
+}
+
+func (e *printTimeoutError) Error() string { return e.msg }
+func (e *printTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
 func buildPrompt(messages []categorizer.Message) (string, error) {
 	var systemParts []string
@@ -464,6 +460,13 @@ func parseCompletionOutput(stdout, stderr []byte, cmdErr error) (string, error) 
 			if detail == "" && cmdErr != nil {
 				detail = cmdErr.Error()
 			}
+			if isNativePrintTimeout(env.FinishedReason, errMsg) {
+				msg := fmt.Sprintf("agy CLI error (status %s)", status)
+				if detail != "" {
+					msg = fmt.Sprintf("agy CLI error (status %s): %s", status, cliutil.TruncateForError(detail, 200))
+				}
+				return "", &printTimeoutError{msg: msg}
+			}
 			if !isSuccess && status != "" {
 				if detail != "" {
 					return "", fmt.Errorf("agy CLI error (status %s): %s", status, cliutil.TruncateForError(detail, 200))
@@ -497,27 +500,18 @@ func parseCompletionOutput(stdout, stderr []byte, cmdErr error) (string, error) 
 	return "", fmt.Errorf("failed to parse agy CLI JSON response: %s", cliutil.TruncateForError(string(trimmedOut), 200))
 }
 
+func isNativePrintTimeout(finishedReason, errMsg string) bool {
+	if strings.EqualFold(strings.TrimSpace(finishedReason), "print_timeout") {
+		return true
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(errMsg)), "print timeout")
+}
+
 func defaultRunCmd(ctx context.Context, binary string, args []string, stdin string) ([]byte, []byte, error) {
 	// Run inside an isolated empty temp directory so workspace files and
 	// project-local .agents/hooks.json cannot be loaded by agy.
-	workDir, err := os.MkdirTemp("", "itemize-agy-*")
-	if err != nil {
-		return nil, nil, fmt.Errorf("create isolated agy working directory: %w", err)
-	}
-	defer func() {
-		_ = os.RemoveAll(workDir)
-	}()
-
-	cmd := exec.CommandContext(ctx, binary, args...)
-	cmd.Dir = workDir
-	cmd.WaitDelay = cliutil.ComputeWaitDelay(ctx)
-	cmd.Env = cliutil.FilterEnvWithout(os.Environ(), strippedEnvKeys...)
-	if stdin != "" {
-		cmd.Stdin = strings.NewReader(stdin)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	err = cmd.Run()
-	return stdout.Bytes(), stderr.Bytes(), err
+	return cliutil.RunCommand(ctx, binary, args, stdin, cliutil.RunOptions{
+		StripEnv:           strippedEnvKeys,
+		IsolatedDirPattern: "itemize-agy-*",
+	})
 }

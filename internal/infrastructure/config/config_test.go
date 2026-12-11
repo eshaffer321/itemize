@@ -33,6 +33,9 @@ func TestLoadFromYAML(t *testing.T) {
 	dec.KnownFields(true)
 	require.NoError(t, dec.Decode(&strictCfg), "checked-in config.yaml must contain only live Config fields")
 
+	t.Setenv("AGY_CLI_BINARY", "/opt/bin/agy-test")
+	t.Setenv("AGY_CLI_MODEL", "gemini-4-test")
+
 	cfg, err := Load(configPath)
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
@@ -40,8 +43,8 @@ func TestLoadFromYAML(t *testing.T) {
 	assert.Equal(t, "monarch_sync.db", cfg.Storage.DatabasePath)
 	assert.Equal(t, "gpt-6-luna", cfg.OpenAI.Model)
 	assert.Equal(t, "claude-haiku-4-5", cfg.Anthropic.Model)
-	assert.Equal(t, os.Getenv("AGY_CLI_BINARY"), cfg.AgyCLI.Binary)
-	assert.Equal(t, os.Getenv("AGY_CLI_MODEL"), cfg.AgyCLI.Model)
+	assert.Equal(t, "/opt/bin/agy-test", cfg.AgyCLI.Binary)
+	assert.Equal(t, "gemini-4-test", cfg.AgyCLI.Model)
 	assert.Equal(t, "#4A90D9", cfg.Monarch.SyncTagColor)
 	assert.True(t, cfg.Monarch.IsReviewLowConfidenceEnabled())
 	assert.True(t, cfg.Monarch.IsIncludeOrderLinksEnabled())

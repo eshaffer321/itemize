@@ -2,6 +2,11 @@ package cliutil
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,13 +42,23 @@ func TestExtractJSONObject(t *testing.T) {
 			want: `{"item":"Cup {Large} \"XL\""}`,
 		},
 		{
-			name: "unmatched opening brace before valid json",
-			raw:  "Note: { is unmatched.\n{\"item\":\"Milk\"}",
-			want: `{"item":"Milk"}`,
+			name: "unmatched opening brace before valid nested json",
+			raw:  "Note: { is unmatched.\n{\"categorizations\":[{\"item_name\":\"Bread\"}]}",
+			want: `{"categorizations":[{"item_name":"Bread"}]}`,
 		},
 		{
-			name: "non-json fence followed by valid json",
+			name: "non-json fence followed by standalone valid json object",
 			raw:  "Example:\n```sh\necho hi\n```\n{\"ok\":true}",
+			want: `{"ok":true}`,
+		},
+		{
+			name:    "non-json fence followed by json array fence is rejected",
+			raw:     "Example:\n```sh\necho hi\n```\n```json\n[{\"categorizations\":[]}]\n```",
+			wantErr: true,
+		},
+		{
+			name: "non-json fence followed by valid json object fence",
+			raw:  "Example:\n```sh\necho hi\n```\n```json\n{\"ok\":true}\n```",
 			want: `{"ok":true}`,
 		},
 		{
@@ -91,6 +106,16 @@ func TestExtractJSONObject(t *testing.T) {
 			raw:     "```json\nnot json",
 			wantErr: true,
 		},
+		{
+			name: "many stray braces before valid json remain linear time",
+			raw:  strings.Repeat("{", 20000) + "\n{\"ok\":true}",
+			want: `{"ok":true}`,
+		},
+		{
+			name:    "many stray braces without valid json fail quickly",
+			raw:     strings.Repeat("{", 20000),
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -104,6 +129,71 @@ func TestExtractJSONObject(t *testing.T) {
 			assert.JSONEq(t, tc.want, got)
 		})
 	}
+}
+
+func TestResolveBinary(t *testing.T) {
+	t.Run("resolves default when empty and canonicalizes relative path when abs=true", func(t *testing.T) {
+		var lookedUp string
+		got, err := ResolveBinary("  ", "agy", func(bin string) (string, error) {
+			lookedUp = bin
+			return filepath.Join(".", "bin", bin), nil
+		}, true, "agy CLI", "install agy")
+		require.NoError(t, err)
+		assert.Equal(t, "agy", lookedUp)
+		assert.True(t, filepath.IsAbs(got))
+		assert.Equal(t, "agy", filepath.Base(got))
+	})
+
+	t.Run("preserves relative path when abs=false and formats not-found hint", func(t *testing.T) {
+		rel := filepath.Join(".", "bin", "claude")
+		got, err := ResolveBinary(rel, "claude", func(bin string) (string, error) {
+			return bin, nil
+		}, false, "claude CLI", "install Claude Code")
+		require.NoError(t, err)
+		assert.Equal(t, rel, got)
+
+		_, err = ResolveBinary("missing-bin", "agy", func(string) (string, error) {
+			return "", exec.ErrNotFound
+		}, true, "agy CLI", "install agy")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found in PATH")
+		assert.Contains(t, err.Error(), "install agy")
+	})
+}
+
+func TestRunCommand(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test skipped on windows")
+	}
+
+	tmpDir := t.TempDir()
+	scriptPath := filepath.Join(tmpDir, "echo-env")
+	cwdFile := filepath.Join(tmpDir, "cwd.txt")
+	script := "#!/bin/sh\nset -eu\npwd > \"" + cwdFile + "\"\nprintf 'secret=%s|stdin=%s' \"${SECRET_KEY:-}\" \"$(cat)\"\n"
+	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o700))
+
+	t.Setenv("SECRET_KEY", "must-strip")
+	stdout, stderr, err := RunCommand(context.Background(), scriptPath, nil, "hello", RunOptions{
+		StripEnv:           []string{"SECRET_KEY"},
+		IsolatedDirPattern: "itemize-cliutil-test-*",
+	})
+	require.NoError(t, err)
+	assert.Empty(t, stderr)
+	assert.Equal(t, "secret=|stdin=hello", string(stdout))
+
+	cwdRaw, err := os.ReadFile(cwdFile)
+	require.NoError(t, err)
+	cwd := strings.TrimSpace(string(cwdRaw))
+	assert.Contains(t, filepath.Base(cwd), "itemize-cliutil-test-")
+	_, statErr := os.Stat(cwd)
+	assert.True(t, os.IsNotExist(statErr), "isolated working dir must be cleaned up on exit")
+
+	t.Setenv("TMPDIR", filepath.Join(tmpDir, "does-not-exist"))
+	_, _, err = RunCommand(context.Background(), scriptPath, nil, "", RunOptions{
+		IsolatedDirPattern: "itemize-cliutil-test-*",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "create isolated working directory")
 }
 
 func TestFilterEnvWithout(t *testing.T) {
@@ -195,10 +285,14 @@ func TestTruncateForError(t *testing.T) {
 func TestIsUnsupportedSubcommandError(t *testing.T) {
 	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("error: unknown command 'auth'"), "auth", "status"))
 	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("Error: unknown flag: --status"), "login", "--status"))
-	assert.True(t, IsUnsupportedSubcommandError([]byte("flag provided but not defined: -status"), nil, "login", "status"))
+	assert.True(t, IsUnsupportedSubcommandError([]byte("flag provided but not defined: -status"), nil, "login", "-status"))
 	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("unrecognized option --status"), "login", "--status"))
 	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("invalid option --status")))
 	assert.True(t, IsUnsupportedSubcommandError(nil, []byte("invalid flag --status"), "--status"))
+
+	// Must not match prefix collisions, unrelated diagnostics, or tokens on a different stream/line.
+	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("Error: unknown flag: --status-format"), "login", "--status"))
+	assert.False(t, IsUnsupportedSubcommandError([]byte("status ok\n"), []byte("Error: unknown flag: --other\n"), "login", "--status", "status"))
 	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("keyring error: unrecognized credential format"), "login", "--status"))
 	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("error: unknown flag: --unrelated"), "login", "--status"))
 	assert.False(t, IsUnsupportedSubcommandError(nil, []byte("Error: not signed in; run 'agy login' to sign in"), "login", "--status"))

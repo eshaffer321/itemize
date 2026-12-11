@@ -1,12 +1,18 @@
-// Package cliutil provides shared subprocess, environment, timeout, and JSON
-// response normalization helpers reused across local CLI LLM adapters
-// (claudecli and agycli).
+// Package cliutil provides shared subprocess, binary resolution, environment,
+// timeout, and JSON response normalization helpers reused across local CLI LLM
+// adapters (claudecli and agycli).
 package cliutil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -17,15 +23,90 @@ const (
 	DefaultWaitDelay = 5 * time.Second
 	// MinWaitDelay is the lower bound applied when a context deadline is near.
 	MinWaitDelay = 100 * time.Millisecond
+	// OfflineFoundDetail is the uniform offline doctor detail returned when a
+	// local CLI executable is resolved on PATH.
+	OfflineFoundDetail = "CLI found (offline)"
 )
 
 // ErrNoJSONObject indicates that a CLI reply did not contain a valid JSON object.
 var ErrNoJSONObject = errors.New("response did not contain a valid JSON object")
 
+// RunOptions configures subprocess execution in RunCommand.
+type RunOptions struct {
+	// StripEnv names environment variables excluded case-insensitively from cmd.Env.
+	StripEnv []string
+	// IsolatedDirPattern, when non-empty, runs the subprocess inside a fresh
+	// empty os.MkdirTemp("", IsolatedDirPattern) directory removed on return.
+	IsolatedDirPattern string
+}
+
+// RunCommand executes binary with args and optional stdin under ctx, applying
+// bounded WaitDelay, filtered environment variables, and optional isolated
+// temporary working directory cleanup.
+func RunCommand(ctx context.Context, binary string, args []string, stdin string, opts RunOptions) (stdoutBytes, stderrBytes []byte, err error) {
+	var workDir string
+	if opts.IsolatedDirPattern != "" {
+		workDir, err = os.MkdirTemp("", opts.IsolatedDirPattern)
+		if err != nil {
+			return nil, nil, fmt.Errorf("create isolated working directory: %w", err)
+		}
+		defer func() {
+			if removeErr := os.RemoveAll(workDir); removeErr != nil && err == nil {
+				err = fmt.Errorf("clean up isolated working directory: %w", removeErr)
+			}
+		}()
+	}
+
+	cmd := exec.CommandContext(ctx, binary, args...)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.WaitDelay = ComputeWaitDelay(ctx)
+	if len(opts.StripEnv) > 0 {
+		cmd.Env = FilterEnvWithout(os.Environ(), opts.StripEnv...)
+	}
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	return stdout.Bytes(), stderr.Bytes(), err
+}
+
+// ResolveBinary resolves binary (falling back to defaultBinary when blank) via
+// lookPath (defaulting to exec.LookPath). When abs is true, relative lookup
+// paths are canonicalized against the caller's cwd so they remain valid if the
+// subprocess later switches cmd.Dir.
+func ResolveBinary(binary, defaultBinary string, lookPath func(string) (string, error), abs bool, label, installHint string) (string, error) {
+	bin := strings.TrimSpace(binary)
+	if bin == "" {
+		bin = defaultBinary
+	}
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	resolved, err := lookPath(bin)
+	if err != nil {
+		return "", fmt.Errorf("%s binary %q not found in PATH — %s", label, bin, installHint)
+	}
+	if abs && !filepath.IsAbs(resolved) {
+		absPath, absErr := filepath.Abs(resolved)
+		if absErr != nil {
+			return "", fmt.Errorf("resolve %s binary %q: %w", label, bin, absErr)
+		}
+		resolved = absPath
+	}
+	return resolved, nil
+}
+
 // ExtractJSONObject normalizes a model reply into a standalone JSON object,
 // handling raw JSON, markdown code fences (```json ... ```), and brief prose
 // surrounding a JSON object. Complete non-object JSON values (such as a root
-// JSON array) are rejected rather than scanning inside them for nested objects.
+// JSON array, raw or inside a markdown fence) are rejected rather than scanning
+// inside them for nested objects.
 func ExtractJSONObject(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -39,70 +120,55 @@ func ExtractJSONObject(raw string) (string, error) {
 		return "", ErrNoJSONObject
 	}
 
-	if stripped, ok := stripMarkdownCodeFence(trimmed); ok {
-		if json.Valid([]byte(stripped)) {
-			if strings.HasPrefix(stripped, "{") {
-				return stripped, nil
+	fences := extractMarkdownCodeFences(trimmed)
+	sawNonObjectJSONFence := false
+	for _, body := range fences {
+		if json.Valid([]byte(body)) {
+			if strings.HasPrefix(body, "{") {
+				return body, nil
 			}
-			return "", ErrNoJSONObject
+			sawNonObjectJSONFence = true
+			continue
 		}
-		if candidate, found := findFirstJSONObject(stripped); found {
+		if candidate, found := findFirstJSONObject(body); found {
 			return candidate, nil
 		}
 	}
+	if sawNonObjectJSONFence {
+		return "", ErrNoJSONObject
+	}
 
-	if candidate, found := findFirstJSONObject(trimmed); found {
+	if candidate, found := findFirstJSONObject(stripMarkdownCodeFences(trimmed)); found {
 		return candidate, nil
 	}
 
 	return "", ErrNoJSONObject
 }
 
+type braceSpan struct {
+	start int
+	end   int
+}
+
+// findFirstJSONObject locates the first valid balanced JSON object in s using
+// a single linear O(N) stack pass so malformed replies with many stray '{'
+// characters cannot cause quadratic rescanning.
 func findFirstJSONObject(s string) (string, bool) {
 	trimmed := strings.TrimSpace(s)
-	if strings.HasPrefix(trimmed, "{") && json.Valid([]byte(trimmed)) {
-		return trimmed, true
+	if json.Valid([]byte(trimmed)) {
+		if strings.HasPrefix(trimmed, "{") {
+			return trimmed, true
+		}
+		return "", false
 	}
-	for start := 0; start < len(trimmed); start++ {
-		if trimmed[start] != '{' {
-			continue
-		}
-		end, ok := findMatchingBrace(trimmed, start)
-		if !ok {
-			continue
-		}
-		candidate := trimmed[start : end+1]
-		if json.Valid([]byte(candidate)) {
-			return candidate, true
-		}
-	}
-	return "", false
-}
 
-func stripMarkdownCodeFence(s string) (string, bool) {
-	start := strings.Index(s, "```")
-	if start < 0 {
-		return "", false
-	}
-	rest := s[start+3:]
-	nl := strings.IndexByte(rest, '\n')
-	if nl < 0 {
-		return "", false
-	}
-	body := rest[nl+1:]
-	end := strings.LastIndex(body, "```")
-	if end < 0 {
-		return "", false
-	}
-	return strings.TrimSpace(body[:end]), true
-}
-
-func findMatchingBrace(s string, start int) (int, bool) {
-	depth := 0
+	var stack []int
+	var spans []braceSpan
 	inString := false
 	escaped := false
-	for i := start; i < len(s); i++ {
-		ch := s[i]
+
+	for i := 0; i < len(trimmed); i++ {
+		ch := trimmed[i]
 		if inString {
 			if escaped {
 				escaped = false
@@ -121,46 +187,154 @@ func findMatchingBrace(s string, start int) (int, bool) {
 		case '"':
 			inString = true
 		case '{':
-			depth++
+			stack = append(stack, i)
 		case '}':
-			depth--
-			if depth == 0 {
-				return i, true
+			if len(stack) == 0 {
+				continue
+			}
+			start := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			spans = append(spans, braceSpan{start: start, end: i})
+		}
+	}
+
+	// Prefer earliest start and outermost span so {"a":{"b":1}} returns the full object.
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].start != spans[j].start {
+			return spans[i].start < spans[j].start
+		}
+		return spans[i].end > spans[j].end
+	})
+
+	for _, sp := range spans {
+		candidate := trimmed[sp.start : sp.end+1]
+		if json.Valid([]byte(candidate)) {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+func extractMarkdownCodeFences(s string) []string {
+	var blocks []string
+	rest := s
+	for {
+		openIdx := strings.Index(rest, "```")
+		if openIdx < 0 {
+			break
+		}
+		afterOpen := rest[openIdx+3:]
+		nl := strings.IndexByte(afterOpen, '\n')
+		if nl < 0 {
+			break
+		}
+		bodyStart := afterOpen[nl+1:]
+		closeIdx := strings.Index(bodyStart, "```")
+		if closeIdx < 0 {
+			break
+		}
+		blocks = append(blocks, strings.TrimSpace(bodyStart[:closeIdx]))
+		rest = bodyStart[closeIdx+3:]
+	}
+	return blocks
+}
+
+func stripMarkdownCodeFences(s string) string {
+	var b strings.Builder
+	rest := s
+	for {
+		openIdx := strings.Index(rest, "```")
+		if openIdx < 0 {
+			b.WriteString(rest)
+			break
+		}
+		afterOpen := rest[openIdx+3:]
+		nl := strings.IndexByte(afterOpen, '\n')
+		if nl < 0 {
+			b.WriteString(rest)
+			break
+		}
+		bodyStart := afterOpen[nl+1:]
+		closeIdx := strings.Index(bodyStart, "```")
+		if closeIdx < 0 {
+			b.WriteString(rest)
+			break
+		}
+		b.WriteString(rest[:openIdx])
+		b.WriteByte('\n')
+		rest = bodyStart[closeIdx+3:]
+	}
+	return b.String()
+}
+
+var unsupportedDiagnosticPhrases = []string{
+	"unknown command",
+	"unknown option",
+	"unknown flag",
+	"flag provided but not defined",
+	"unrecognized command",
+	"unrecognized option",
+	"unrecognized flag",
+	"unrecognized argument",
+	"invalid option",
+	"invalid flag",
+}
+
+// IsUnsupportedSubcommandError reports whether any line of stderr or stdout
+// reports an unrecognized subcommand, option, or flag (used when older CLI
+// versions lack a zero-token auth-status subcommand). When expectedTokens are
+// supplied, at least one token must appear on the SAME diagnostic line at
+// exact token boundaries (so "--status" does not match "--status-format" and
+// stdout text cannot satisfy an unrelated stderr diagnostic).
+func IsUnsupportedSubcommandError(stdout, stderr []byte, expectedTokens ...string) bool {
+	for _, stream := range [][]byte{stderr, stdout} {
+		for _, line := range strings.Split(string(stream), "\n") {
+			lower := strings.ToLower(line)
+			if !containsAnyPhrase(lower, unsupportedDiagnosticPhrases) {
+				continue
+			}
+			if len(expectedTokens) == 0 {
+				return true
+			}
+			for _, token := range expectedTokens {
+				if t := strings.ToLower(strings.TrimSpace(token)); t != "" && containsExactToken(lower, t) {
+					return true
+				}
 			}
 		}
 	}
-	return -1, false
+	return false
 }
 
-// IsUnsupportedSubcommandError reports whether CLI output indicates an
-// unrecognized subcommand, option, or flag (used when older CLI versions lack
-// a zero-token auth-status subcommand). When expectedTokens are supplied, at
-// least one token must also appear in the output so unrelated diagnostics do
-// not trigger the version-check fallback.
-func IsUnsupportedSubcommandError(stdout, stderr []byte, expectedTokens ...string) bool {
-	combined := strings.ToLower(string(stderr) + "\n" + string(stdout))
-	matchedDiagnostic := strings.Contains(combined, "unknown command") ||
-		strings.Contains(combined, "unknown option") ||
-		strings.Contains(combined, "unknown flag") ||
-		strings.Contains(combined, "flag provided but not defined") ||
-		strings.Contains(combined, "unrecognized command") ||
-		strings.Contains(combined, "unrecognized option") ||
-		strings.Contains(combined, "unrecognized flag") ||
-		strings.Contains(combined, "unrecognized argument") ||
-		strings.Contains(combined, "invalid option") ||
-		strings.Contains(combined, "invalid flag")
-	if !matchedDiagnostic {
-		return false
-	}
-	if len(expectedTokens) == 0 {
-		return true
-	}
-	for _, token := range expectedTokens {
-		if t := strings.ToLower(strings.TrimSpace(token)); t != "" && strings.Contains(combined, t) {
+func containsAnyPhrase(s string, phrases []string) bool {
+	for _, p := range phrases {
+		if strings.Contains(s, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func containsExactToken(s, token string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(token)
+		leftOK := pos == 0 || !isTokenChar(s[pos-1])
+		rightOK := end == len(s) || !isTokenChar(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = pos + 1
+	}
+}
+
+func isTokenChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
 }
 
 // WithDefaultTimeout attaches a timeout derived from configured (or fallback

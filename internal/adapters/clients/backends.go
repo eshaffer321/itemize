@@ -569,20 +569,27 @@ func buildGeminiBackendWithSource(cfg *config.Config, store credentials.Store, l
 
 const localBackendFixHint = "set OPENAI_MODEL=<local-model> (or openai.model in config.yaml)"
 
+func getStoreRecordStrict(store credentials.Store, provider string) (*credentials.Record, error) {
+	if store == nil {
+		return nil, nil
+	}
+	rec, err := store.Get(context.Background(), provider)
+	if err != nil {
+		if errors.Is(err, credentials.ErrNotFound) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s credential store: %w", provider, err)
+	}
+	return rec, nil
+}
+
 func buildAgyCLIBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	var rec *credentials.Record
-	if store != nil {
-		var getErr error
-		rec, getErr = store.Get(context.Background(), credentials.ProviderAgyCLI)
-		if getErr != nil {
-			if !errors.Is(getErr, credentials.ErrNotFound) {
-				return nil, nil, "", fmt.Errorf("read %s credential store: %w", providerAgyCLI, getErr)
-			}
-			rec = nil
-		}
+	rec, err := getStoreRecordStrict(store, credentials.ProviderAgyCLI)
+	if err != nil {
+		return nil, nil, "", err
 	}
 
 	binary, _ := firstEnvOrConfig(cfg.AgyCLI.Binary, "AGY_CLI_BINARY")
@@ -613,16 +620,9 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	var rec *credentials.Record
-	if store != nil {
-		var getErr error
-		rec, getErr = store.Get(context.Background(), provider)
-		if getErr != nil {
-			if !errors.Is(getErr, credentials.ErrNotFound) {
-				return nil, nil, "", fmt.Errorf("read %s credential store: %w", provider, getErr)
-			}
-			rec = nil
-		}
+	rec, err := getStoreRecordStrict(store, provider)
+	if err != nil {
+		return nil, nil, "", err
 	}
 
 	baseURLRaw, baseURLSource := firstEnvOrConfig(cfg.OpenAI.BaseURL, "OPENAI_BASE_URL")

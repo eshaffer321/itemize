@@ -260,6 +260,9 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 	})
 
 	t.Run("agy-cli missing binary fails offline and online", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
 		clearCLIAuthLLMEnv(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},

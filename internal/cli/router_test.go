@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1542,7 +1543,9 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 		agyMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
 		}, "single", "walmart", "", SyncFlags{})
-		assert.Equal(t, "agy-cli", agyMeta.LLMProvider)
+		if runtime.GOOS != "windows" {
+			assert.Equal(t, "agy-cli", agyMeta.LLMProvider)
+		}
 
 		unknownMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "bogus"},

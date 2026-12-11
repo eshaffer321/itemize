@@ -1195,10 +1195,13 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 
 		brokenCreds := filepath.Join(t.TempDir(), "broken.json")
 		require.NoError(t, os.WriteFile(brokenCreds, []byte("{not-json"), 0o600))
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
-		t.Setenv("ITEMIZE_CREDENTIALS_FILE", brokenCreds)
+		brokenStore := credentials.NewStore(credentials.StoreOptions{
+			FilePath:  brokenCreds,
+			ForceFile: true,
+			GOOS:      "linux",
+		})
 
-		_, err := ResolveBackendWithStore(&config.Config{}, credentials.DefaultStore(discardLogger()), discardLogger())
+		_, err := ResolveBackendWithStore(&config.Config{}, brokenStore, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "read ollama credential store")
 	})
@@ -1643,7 +1646,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 			Categorizer: config.CategorizerConfig{Provider: "  Agy-CLI  "},
 			AgyCLI:      config.AgyCLIConfig{Binary: filepath.Join(t.TempDir(), "missing-agy")},
 		}
-		backend, warnings, fixHint, err := SelectBackend(cfgMissing, discardLogger())
+		backend, warnings, fixHint, err := SelectBackendWithStore(cfgMissing, newStore(t), discardLogger())
 		require.NoError(t, err)
 		assert.Empty(t, warnings)
 		assert.Contains(t, fixHint, "agy login")
@@ -1664,7 +1667,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
 			AgyCLI:      config.AgyCLIConfig{Binary: fakeBin, Model: "gemini-4-hydrogen-low"},
 		}
-		backendOK, _, _, err := SelectBackend(cfgOK, discardLogger())
+		backendOK, _, _, err := SelectBackendWithStore(cfgOK, newStore(t), discardLogger())
 		require.NoError(t, err)
 		assert.Equal(t, "gemini-4-hydrogen-low", backendOK.Info().Model)
 		detail, err := backendOK.CheckOffline()
@@ -1791,10 +1794,13 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 
 		brokenCreds := filepath.Join(t.TempDir(), "broken.json")
 		require.NoError(t, os.WriteFile(brokenCreds, []byte("{not-json"), 0o600))
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
-		t.Setenv("ITEMIZE_CREDENTIALS_FILE", brokenCreds)
+		brokenStore := credentials.NewStore(credentials.StoreOptions{
+			FilePath:  brokenCreds,
+			ForceFile: true,
+			GOOS:      "linux",
+		})
 
-		_, err := ResolveBackendWithStore(&config.Config{}, credentials.DefaultStore(discardLogger()), discardLogger())
+		_, err := ResolveBackendWithStore(&config.Config{}, brokenStore, discardLogger())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "read agy-cli credential store")
 
