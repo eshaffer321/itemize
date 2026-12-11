@@ -1,6 +1,7 @@
 package allocator
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -133,18 +134,42 @@ func TestAllocate_AllFreeItems(t *testing.T) {
 }
 
 func TestAllocate_RoundingAdjustment(t *testing.T) {
-	// Create a scenario where rounding would cause mismatch
+	// Three equal items sharing $10.00 allocate 3.333... each, which rounds to
+	// 3.33 and leaves a one-cent remainder. Step 4 must give that cent to the
+	// largest item (the first one on a tie) so the allocations add back up.
 	items := []Item{
-		{Name: "Item A", ListPrice: 33.33},
-		{Name: "Item B", ListPrice: 33.33},
-		{Name: "Item C", ListPrice: 33.34},
+		{Name: "Item A", ListPrice: 10.00},
+		{Name: "Item B", ListPrice: 10.00},
+		{Name: "Item C", ListPrice: 10.00},
 	}
 
-	result, err := Allocate(items, 100.00)
+	result, err := Allocate(items, 10.00)
 	require.NoError(t, err)
 
-	// Total should be exactly $100.00 after rounding adjustment
-	assert.Equal(t, 100.00, result.TotalAllocated)
+	require.Len(t, result.Allocations, 3)
+	assert.Equal(t, 3.34, result.Allocations[0].AllocatedCost)
+	assert.Equal(t, 3.33, result.Allocations[1].AllocatedCost)
+	assert.Equal(t, 3.33, result.Allocations[2].AllocatedCost)
+	assert.Equal(t, 10.00, result.TotalAllocated)
+}
+
+func TestAllocate_RoundingDriftAtCapIsNotAdjusted(t *testing.T) {
+	// Thirty equal items sharing $10.00 each round from 0.333... down to 0.33,
+	// so the allocations total 9.90 and drift by 0.10. Step 4 only corrects
+	// drift below 0.10, so this remainder is left unallocated rather than
+	// being pushed onto a single item.
+	items := make([]Item, 30)
+	for i := range items {
+		items[i] = Item{Name: fmt.Sprintf("Item %d", i+1), ListPrice: 1.00}
+	}
+
+	result, err := Allocate(items, 10.00)
+	require.NoError(t, err)
+
+	for _, a := range result.Allocations {
+		assert.Equal(t, 0.33, a.AllocatedCost, a.Name)
+	}
+	assert.InDelta(t, 9.90, result.TotalAllocated, 1e-9)
 }
 
 func TestAllocate_SmallAmounts(t *testing.T) {
