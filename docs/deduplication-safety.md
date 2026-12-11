@@ -221,11 +221,13 @@ Use a `-days` window that reaches back to the orders. `itemize undo` never chang
 ### Test 2: Monarch State Protection (Isolated Database)
 Run against a temporary directory and SQLite path so your live database (and any scheduled sync jobs) are never touched:
 ```bash
-tmpdir="$(mktemp -d)"
-(cd "$tmpdir" && MONARCH_DB_PATH="$tmpdir/test.db" itemize walmart -dry-run -days 14 -verbose)
-rm -rf "$tmpdir"
+bin="$PWD/itemize"
+if tmpdir="$(mktemp -d)"; then
+  (cd "$tmpdir" && MONARCH_DB_PATH="$tmpdir/test.db" "$bin" walmart -dry-run -days 14 -verbose)
+  rm -rf "$tmpdir"
+fi
 ```
-> If your normal setup relies on `config.yaml` rather than environment variables (`MONARCH_COOKIE` and your LLM backend), copy `config.yaml` into `$tmpdir` and point `storage.database_path` at `$tmpdir/test.db` before running. Transactions that Monarch returns with `HasSplits: true` are skipped by Layer 2.
+> If `itemize` is installed on your `PATH`, replace `"$bin"` with `itemize`. If your normal setup relies on `config.yaml` rather than environment variables (`MONARCH_COOKIE` and your LLM backend), copy `config.yaml` into `$tmpdir` and point `storage.database_path` at `$tmpdir/test.db` before running. Transactions that Monarch returns with `HasSplits: true` are skipped by Layer 2.
 
 ### Test 3: Force Flag
 ```bash

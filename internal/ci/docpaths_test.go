@@ -165,6 +165,11 @@ func TestDocPaths_Scanner(t *testing.T) {
 			`Broken titled link: [Gone Titled](missing-titled.md "Guide")`,
 			"Broken parent link: [Missing](../internal/nonexistent.go)",
 			"Escaped backticks: \\`[Gone Escaped](missing-escaped.md)\\`",
+			"Stray opener `",
+			"# Interrupting Heading",
+			"[Gone After Heading](missing-after-heading.md)",
+			"stray closer `",
+			"",
 			"Escaping link to existing file outside checkout: [Escape](../../outside.md)",
 			"Escaping repo path: `internal/../../outside.md`",
 			"Broken ref link: [Gone Ref][gone-ref]",
@@ -185,6 +190,7 @@ func TestDocPaths_Scanner(t *testing.T) {
 			"missing-titled.md",
 			"../internal/nonexistent.go",
 			"missing-escaped.md",
+			"missing-after-heading.md",
 			"../../outside.md",
 			"internal/../../outside.md",
 			"missing-ref.md",
@@ -245,30 +251,36 @@ func collectActiveDocs(root string) ([]string, error) {
 	}
 
 	docsDir := filepath.Join(root, "docs")
-	docEntries, err := os.ReadDir(docsDir)
+	docsDirSymlink, err := isSymlink(docsDir)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	for _, entry := range docEntries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-			continue
-		}
-		symlink, err := isSymlink(filepath.Join(docsDir, entry.Name()))
+	if err == nil && !docsDirSymlink {
+		docEntries, err := os.ReadDir(docsDir)
 		if err != nil {
 			return nil, err
 		}
-		if symlink {
-			continue
+		for _, entry := range docEntries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+				continue
+			}
+			symlink, err := isSymlink(filepath.Join(docsDir, entry.Name()))
+			if err != nil {
+				return nil, err
+			}
+			if symlink {
+				continue
+			}
+			name := entry.Name()
+			if strings.HasPrefix(name, "design-") {
+				continue
+			}
+			rel := "docs/" + name
+			if historicalDocs[rel] {
+				continue
+			}
+			docs = append(docs, rel)
 		}
-		name := entry.Name()
-		if strings.HasPrefix(name, "design-") {
-			continue
-		}
-		rel := "docs/" + name
-		if historicalDocs[rel] {
-			continue
-		}
-		docs = append(docs, rel)
 	}
 
 	sort.Strings(docs)
@@ -438,12 +450,32 @@ func stripNonFencedInlineCodeSpans(lines []string) []string {
 			flushParagraph(i)
 			continue
 		}
+		if startsMarkdownBlock(line) {
+			flushParagraph(i)
+			// Headings and other single-line blocks are stripped independently
+			// so a stray backtick in a preceding paragraph cannot swallow them.
+			out[i] = stripInlineCodeSpansPreservingNewlines(line)
+			continue
+		}
 		if paraStart < 0 {
 			paraStart = i
 		}
 	}
 	flushParagraph(len(lines))
 	return out
+}
+
+var atxHeadingPattern = regexp.MustCompile(`^\s{0,3}#{1,6}(?:[ \t]|$)`)
+
+func startsMarkdownBlock(line string) bool {
+	if atxHeadingPattern.MatchString(line) {
+		return true
+	}
+	trimmed := strings.TrimLeft(line, " ")
+	if strings.HasPrefix(trimmed, ">") {
+		return true
+	}
+	return markdownRefDefPattern.MatchString(line)
 }
 
 func stripInlineCodeSpansPreservingNewlines(text string) string {
