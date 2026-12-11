@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
@@ -24,11 +25,14 @@ const DefaultBaseURL = "https://api.openai.com/v1"
 
 // Client is the HTTP-backed OpenAI (or OpenAI-compatible) implementation of categorizer.ChatClient.
 type Client struct {
-	apiKey     string
-	httpClient *http.Client
-	baseURL    string
-	headers    http.Header
-	provider   string
+	apiKey        string
+	httpClient    *http.Client
+	baseURL       string
+	headers       http.Header
+	provider      string
+	modelsMu      sync.Mutex
+	lastModels    []string
+	hasLastModels bool
 }
 
 // NewClient creates a new OpenAI client targeting DefaultBaseURL.
@@ -302,7 +306,54 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	if resp.StatusCode != http.StatusOK {
 		return parseAPIErrorForProvider(c.providerName(), resp.StatusCode, resp.Header, body)
 	}
+	models, hasModels := parseOpenAIModelList(body)
+	c.modelsMu.Lock()
+	c.lastModels = models
+	c.hasLastModels = hasModels
+	c.modelsMu.Unlock()
 	return nil
+}
+
+// OnlineModels returns the model IDs parsed from the most recent successful
+// HealthCheck /models response, when the endpoint returned a JSON data array.
+func (c *Client) OnlineModels() ([]string, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.modelsMu.Lock()
+	defer c.modelsMu.Unlock()
+	if !c.hasLastModels {
+		return nil, false
+	}
+	out := make([]string, len(c.lastModels))
+	copy(out, c.lastModels)
+	return out, true
+}
+
+func parseOpenAIModelList(body []byte) ([]string, bool) {
+	var parsed struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, false
+	}
+	trimmedData := bytes.TrimSpace(parsed.Data)
+	if len(trimmedData) == 0 || bytes.Equal(trimmedData, []byte("null")) {
+		return nil, false
+	}
+	var entries []struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(trimmedData, &entries); err != nil {
+		return nil, false
+	}
+	models := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if trimmed := strings.TrimSpace(entry.ID); trimmed != "" {
+			models = append(models, trimmed)
+		}
+	}
+	return models, true
 }
 
 func (c *Client) endpointURL(suffix string) (string, error) {

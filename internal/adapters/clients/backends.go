@@ -54,12 +54,13 @@ type DiagnosticBackend interface {
 }
 
 // BackendResolution describes a resolved categorization backend together with
-// its diagnostic metadata and effective credential source.
+// its diagnostic metadata, unredacted connection URL, and effective credential source.
 type BackendResolution struct {
-	Backend  DiagnosticBackend
-	Warnings []string
-	FixHint  string
-	Source   string
+	Backend       DiagnosticBackend
+	ConnectionURL string
+	Warnings      []string
+	FixHint       string
+	Source        string
 }
 
 // BackendSpec describes how to detect, build, and troubleshoot a categorization backend.
@@ -958,6 +959,40 @@ func (b *chatDiagnosticBackend) OnlineWarnings() []string {
 	return nil
 }
 
+func (b *chatDiagnosticBackend) OnlineModels() ([]string, bool) {
+	if b == nil || b.raw == nil {
+		return nil, false
+	}
+	type onlineModelsReporter interface {
+		OnlineModels() ([]string, bool)
+	}
+	if r, ok := b.raw.(onlineModelsReporter); ok {
+		return r.OnlineModels()
+	}
+	return nil, false
+}
+
+func backendConnectionURL(b DiagnosticBackend) string {
+	if b == nil {
+		return ""
+	}
+	endpoint := b.Endpoint()
+	if endpoint == "" {
+		return ""
+	}
+	if cb, ok := b.(*chatDiagnosticBackend); ok && cb.raw != nil {
+		type baseURLReporter interface {
+			BaseURL() string
+		}
+		if r, ok := cb.raw.(baseURLReporter); ok {
+			if rawURL := strings.TrimSpace(r.BaseURL()); rawURL != "" {
+				return rawURL
+			}
+		}
+	}
+	return endpoint
+}
+
 // SelectBackend resolves the configured categorization backend, any non-fatal
 // selection warnings, and an actionable fix hint (populated even on error)
 // without making network calls.
@@ -992,9 +1027,10 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 		return BackendResolution{FixHint: fixHint}, err
 	}
 	return BackendResolution{
-		Backend: b,
-		FixHint: fixHint,
-		Source:  CredentialSourceAuthStore,
+		Backend:       b,
+		ConnectionURL: backendConnectionURL(b),
+		FixHint:       fixHint,
+		Source:        CredentialSourceAuthStore,
 	}, nil
 }
 
@@ -1044,10 +1080,11 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 			}, buildErr
 		}
 		return BackendResolution{
-			Backend:  b,
-			Warnings: buildWarnings,
-			FixHint:  hint,
-			Source:   source,
+			Backend:       b,
+			ConnectionURL: backendConnectionURL(b),
+			Warnings:      buildWarnings,
+			FixHint:       hint,
+			Source:        source,
 		}, nil
 	}
 
@@ -1076,10 +1113,11 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 			}, buildErr
 		}
 		return BackendResolution{
-			Backend:  b,
-			Warnings: warnings,
-			FixHint:  hint,
-			Source:   source,
+			Backend:       b,
+			ConnectionURL: backendConnectionURL(b),
+			Warnings:      warnings,
+			FixHint:       hint,
+			Source:        source,
 		}, nil
 	}
 
@@ -1095,10 +1133,11 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 					}, buildErr
 				}
 				return BackendResolution{
-					Backend:  b,
-					Warnings: buildWarnings,
-					FixHint:  hint,
-					Source:   source,
+					Backend:       b,
+					ConnectionURL: backendConnectionURL(b),
+					Warnings:      buildWarnings,
+					FixHint:       hint,
+					Source:        source,
 				}, nil
 			}
 		}
@@ -1122,10 +1161,11 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 				}, buildErr
 			}
 			return BackendResolution{
-				Backend:  b,
-				Warnings: warnings,
-				FixHint:  hint,
-				Source:   source,
+				Backend:       b,
+				ConnectionURL: backendConnectionURL(b),
+				Warnings:      warnings,
+				FixHint:       hint,
+				Source:        source,
 			}, nil
 		}
 
@@ -1414,9 +1454,13 @@ func InspectRecordShadow(
 		out.EffectiveEndpoint = res.Backend.Endpoint()
 	}
 
-	if isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" {
-		if rawEffURL := effectiveLocalEndpointForShadow(cfg, saved, lookupEnv); rawEffURL != "" {
-			endpointShadowed = !normalizedEndpointsMatch(saved.BaseURL, rawEffURL)
+	if isLocalSaved && strings.TrimSpace(saved.BaseURL) != "" && res.Backend != nil {
+		effURL := strings.TrimSpace(res.ConnectionURL)
+		if effURL == "" {
+			effURL = out.EffectiveEndpoint
+		}
+		if effURL != "" {
+			endpointShadowed = !normalizedEndpointsMatch(saved.BaseURL, effURL)
 		}
 	}
 
@@ -1435,28 +1479,6 @@ func InspectRecordShadow(
 	out.Shadowed = true
 	out.EnvVars, out.YAMLKeys = collectShadowOverrides(cfg, saved, trimmedExpectedModel, lookupEnv)
 	return out
-}
-
-func effectiveLocalEndpointForShadow(cfg *config.Config, saved credentials.Record, lookupEnv func(string) (string, bool)) string {
-	defaultURL := localprobe.DefaultOllamaBaseURL
-	if saved.Provider == credentials.ProviderLMStudio {
-		defaultURL = localprobe.DefaultLMStudioBaseURL
-	}
-	raw := ""
-	if v, ok := lookupEnv("OPENAI_BASE_URL"); ok && strings.TrimSpace(v) != "" {
-		raw = strings.TrimSpace(v)
-	} else if cfg != nil && strings.TrimSpace(cfg.OpenAI.BaseURL) != "" {
-		raw = strings.TrimSpace(cfg.OpenAI.BaseURL)
-	} else if strings.TrimSpace(saved.BaseURL) != "" {
-		raw = strings.TrimSpace(saved.BaseURL)
-	} else {
-		raw = defaultURL
-	}
-	norm, err := httpsec.SecureEndpointURL(raw, "", httpsec.EndpointOptions{Label: "local base URL"})
-	if err == nil {
-		return norm
-	}
-	return raw
 }
 
 func specCfgValues(spec BackendSpec, cfg *config.Config) (apiKey, model string) {
@@ -1546,13 +1568,11 @@ func collectShadowOverrides(cfg *config.Config, saved credentials.Record, expect
 	}
 
 	// OpenAI base URL affects both providerOpenAI and local backends (Ollama/LM Studio).
+	// When explicitMatchesSaved is false, any custom/local base URL triggers OpenAI
+	// auto-detection ahead of the auth store even if the URL equals saved.BaseURL.
 	if v, ok := envVal("OPENAI_BASE_URL"); ok {
 		if !explicitMatchesSaved {
-			if isLocalSaved {
-				if !normalizedEndpointsMatch(saved.BaseURL, v) {
-					addEnv("OPENAI_BASE_URL")
-				}
-			} else if ValidateOpenAIBaseURL(v) != nil || IsCustomOpenAIBaseURL(v) {
+			if isLocalSaved || ValidateOpenAIBaseURL(v) != nil || IsCustomOpenAIBaseURL(v) {
 				addEnv("OPENAI_BASE_URL")
 			}
 		} else if isLocalSaved && !normalizedEndpointsMatch(saved.BaseURL, v) {
@@ -1570,7 +1590,11 @@ func collectShadowOverrides(cfg *config.Config, saved credentials.Record, expect
 		if (!explicitMatchesSaved || saved.Provider == providerOpenAI || isLocalSaved) &&
 			strings.TrimSpace(cfg.OpenAI.BaseURL) != "" && !envSet("OPENAI_BASE_URL") {
 			bu := strings.TrimSpace(cfg.OpenAI.BaseURL)
-			if isLocalSaved {
+			if !explicitMatchesSaved {
+				if isLocalSaved || ValidateOpenAIBaseURL(bu) != nil || IsCustomOpenAIBaseURL(bu) {
+					addYAML("openai.base_url")
+				}
+			} else if isLocalSaved {
 				if !normalizedEndpointsMatch(saved.BaseURL, bu) {
 					addYAML("openai.base_url")
 				}

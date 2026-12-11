@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -218,7 +218,7 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 				status.OfflineDetail = detail
 				return status, nil
 			}
-			return checkOnlineLLMHealth(ctx, res, status, resolveLocalProbeBaseURL(ctx, res, status.Endpoint, cfg, store), probeOpts, false)
+			return checkOnlineLLMHealth(ctx, res, status, probeOpts, false)
 		},
 		Discover: DiscoverTargets,
 		CheckProvider: func(ctx context.Context, cfg *config.Config, target targets.Target, offline bool) doctor.ProviderOutcome {
@@ -615,21 +615,6 @@ func llmStatusFromResolution(res clients.BackendResolution) doctor.LLMStatus {
 	}
 }
 
-func resolveLocalProbeBaseURL(ctx context.Context, res clients.BackendResolution, fallbackEndpoint string, cfg *config.Config, store credentials.Store) string {
-	if envURL := strings.TrimSpace(os.Getenv("OPENAI_BASE_URL")); envURL != "" {
-		return envURL
-	}
-	if cfg != nil && strings.TrimSpace(cfg.OpenAI.BaseURL) != "" {
-		return strings.TrimSpace(cfg.OpenAI.BaseURL)
-	}
-	if store != nil && res.Backend != nil {
-		if rec, err := store.Get(ctx, res.Backend.Info().Provider); err == nil && rec != nil && strings.TrimSpace(rec.BaseURL) != "" {
-			return strings.TrimSpace(rec.BaseURL)
-		}
-	}
-	return fallbackEndpoint
-}
-
 func checkLLMRecord(
 	ctx context.Context,
 	rec credentials.Record,
@@ -641,26 +626,17 @@ func checkLLMRecord(
 		return doctor.LLMStatus{FixHint: res.FixHint}, err
 	}
 	status := llmStatusFromResolution(res)
-	probeBaseURL := strings.TrimSpace(rec.BaseURL)
-	if probeBaseURL == "" {
-		probeBaseURL = status.Endpoint
-	}
-	return checkOnlineLLMHealth(ctx, res, status, probeBaseURL, probeOpts, true)
+	return checkOnlineLLMHealth(ctx, res, status, probeOpts, true)
 }
 
 func checkOnlineLLMHealth(
 	ctx context.Context,
 	res clients.BackendResolution,
 	status doctor.LLMStatus,
-	probeBaseURL string,
 	probeOpts localprobe.Options,
 	strictLocalModel bool,
 ) (doctor.LLMStatus, error) {
-	targetEndpoint := strings.TrimSpace(probeBaseURL)
-	if targetEndpoint == "" {
-		targetEndpoint = status.Endpoint
-	}
-	kind, isLocal := detectLocalBackendKind(status.Provider, targetEndpoint)
+	kind, isLocal := detectLocalBackendKind(status.Provider, status.Endpoint)
 	if !isLocal {
 		if err := res.Backend.HealthCheck(ctx); err != nil {
 			return doctor.LLMStatus{FixHint: res.FixHint}, err
@@ -668,6 +644,10 @@ func checkOnlineLLMHealth(
 		return appendOnlineBackendMetadata(res.Backend, status), nil
 	}
 
+	targetEndpoint := strings.TrimSpace(res.ConnectionURL)
+	if targetEndpoint == "" {
+		targetEndpoint = status.Endpoint
+	}
 	spec, ok := localprobe.EndpointSpecForBaseURL(kind, targetEndpoint)
 	if !ok {
 		if err := res.Backend.HealthCheck(ctx); err != nil {
@@ -676,8 +656,8 @@ func checkOnlineLLMHealth(
 		return appendOnlineBackendMetadata(res.Backend, status), nil
 	}
 
-	// Run backend health check and native model-list probe concurrently so a
-	// stalled /v1/models check cannot exhaust ctx before the native probe starts.
+	// Run backend health check (/v1/models) and native model-list probe concurrently
+	// so a stalled check cannot exhaust ctx before the native probe starts.
 	healthCh := make(chan error, 1)
 	probeCh := make(chan localprobe.Server, 1)
 	go func() {
@@ -689,20 +669,9 @@ func checkOnlineLLMHealth(
 
 	healthErr := <-healthCh
 	srv := <-probeCh
-	matchKind := kind
+	compatModels, hasCompatModels := backendOnlineModels(res.Backend)
 
-	if !srv.Reachable && strictLocalModel && kind == localprobe.KindOllama {
-		if openAISpec, ok := localprobe.EndpointSpecForBaseURL(localprobe.KindLMStudio, targetEndpoint); ok {
-			openAISpec.Name = srv.Name
-			openAISrv := localprobe.ProbeEndpoint(ctx, openAISpec, probeOpts)
-			if openAISrv.Reachable {
-				srv = openAISrv
-				matchKind = localprobe.KindLMStudio
-			}
-		}
-	}
-
-	if srv.Reachable && len(srv.Models) == 0 {
+	if (srv.Reachable && len(srv.Models) == 0) || (strictLocalModel && healthErr == nil && hasCompatModels && len(compatModels) == 0) {
 		switch kind {
 		case localprobe.KindOllama:
 			return doctor.LLMStatus{
@@ -723,25 +692,26 @@ func checkOnlineLLMHealth(
 		return doctor.LLMStatus{FixHint: localUnreachableFixHint(kind, status.Endpoint)}, healthErr
 	}
 	status = appendOnlineBackendMetadata(res.Backend, status)
-	if !srv.Reachable {
-		if strictLocalModel {
-			errDetail := "model probe unavailable"
-			if srv.Err != nil {
-				errDetail = sanitizeHintText(srv.Err.Error())
-			}
-			return doctor.LLMStatus{
-				FixHint: fmt.Sprintf("verify %s exposes a model list at %s", srv.Name, status.Endpoint),
-			}, fmt.Errorf("could not verify model %q on %s (%s)", formatTerminalSafe(status.Model), srv.Name, errDetail)
-		}
-		if srv.Err != nil && (status.Provider == credentials.ProviderOllama || status.Provider == credentials.ProviderLMStudio || kind == localprobe.KindLMStudio) {
+
+	if !strictLocalModel {
+		if !srv.Reachable && srv.Err != nil &&
+			(status.Provider == credentials.ProviderOllama || status.Provider == credentials.ProviderLMStudio || kind == localprobe.KindLMStudio) {
 			status.Warnings = append(status.Warnings, fmt.Sprintf(
 				"could not verify configured model on %s (probe failed: %v)",
 				srv.Name, sanitizeHintText(srv.Err.Error()),
 			))
 		}
+		if srv.Reachable && len(srv.Models) > 0 && !localprobe.HasModel(kind, srv.Models, status.Model) {
+			safeModels := strings.Join(formatTerminalSafeList(srv.Models), ", ")
+			status.Warnings = append(status.Warnings, fmt.Sprintf(
+				"configured model %q not found on %s (available: %s)",
+				status.Model, srv.Name, safeModels,
+			))
+		}
 		return status, nil
 	}
-	if strictLocalModel && srv.IsKnownNonCompletionModel(status.Model) {
+
+	if srv.Reachable && srv.IsKnownNonCompletionModel(status.Model) {
 		selectable := srv.SelectableModels()
 		hint := "run 'ollama pull llama3.2' to pull a chat model"
 		if len(selectable) > 0 {
@@ -751,19 +721,45 @@ func checkOnlineLLMHealth(
 			FixHint: hint,
 		}, fmt.Errorf("model %q on %s does not support chat completion", formatTerminalSafe(status.Model), srv.Name)
 	}
-	if len(srv.Models) > 0 && !localprobe.HasModel(matchKind, srv.Models, status.Model) {
-		safeModels := strings.Join(formatTerminalSafeList(srv.Models), ", ")
-		if strictLocalModel {
+	if kind == localprobe.KindOllama && srv.Reachable && !srv.CapabilitiesKnown {
+		if caps, capsOK := localprobe.ProbeOllamaModelCapabilities(ctx, targetEndpoint, status.Model, probeOpts); capsOK && !slices.Contains(caps, "completion") {
 			return doctor.LLMStatus{
-				FixHint: fmt.Sprintf("choose an available model on %s (%s)", srv.Name, safeModels),
-			}, fmt.Errorf("model %q not found on %s (available: %s)", formatTerminalSafe(status.Model), srv.Name, safeModels)
+				FixHint: "choose a chat completion model or run 'ollama pull llama3.2'",
+			}, fmt.Errorf("model %q on %s does not support chat completion", formatTerminalSafe(status.Model), srv.Name)
 		}
-		status.Warnings = append(status.Warnings, fmt.Sprintf(
-			"configured model %q not found on %s (available: %s)",
-			status.Model, srv.Name, safeModels,
-		))
+	}
+
+	if !hasCompatModels {
+		errDetail := "model list missing on /models response"
+		if srv.Err != nil {
+			errDetail = sanitizeHintText(srv.Err.Error())
+		}
+		return doctor.LLMStatus{
+			FixHint: fmt.Sprintf("verify %s exposes a model list at %s", srv.Name, status.Endpoint),
+		}, fmt.Errorf("could not verify model %q on %s (%s)", formatTerminalSafe(status.Model), srv.Name, errDetail)
+	}
+
+	matchKind := localprobe.KindLMStudio
+	if kind == localprobe.KindOllama && srv.Reachable {
+		matchKind = localprobe.KindOllama
+	}
+	if !localprobe.HasModel(matchKind, compatModels, status.Model) {
+		safeModels := strings.Join(formatTerminalSafeList(compatModels), ", ")
+		return doctor.LLMStatus{
+			FixHint: fmt.Sprintf("choose an available model on %s (%s)", srv.Name, safeModels),
+		}, fmt.Errorf("model %q not found on %s (available: %s)", formatTerminalSafe(status.Model), srv.Name, safeModels)
 	}
 	return status, nil
+}
+
+func backendOnlineModels(backend clients.DiagnosticBackend) ([]string, bool) {
+	type onlineModelsReporter interface {
+		OnlineModels() ([]string, bool)
+	}
+	if r, ok := backend.(onlineModelsReporter); ok {
+		return r.OnlineModels()
+	}
+	return nil, false
 }
 
 func appendOnlineBackendMetadata(backend clients.DiagnosticBackend, status doctor.LLMStatus) doctor.LLMStatus {

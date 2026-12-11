@@ -1208,7 +1208,7 @@ func TestCheckLLMRecord(t *testing.T) {
 			Model:    "missing-model",
 		}, nil)
 		require.NoError(t, resErr)
-		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), srv.URL+"/v1", localprobe.Options{}, false)
+		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), localprobe.Options{}, false)
 		require.NoError(t, warnErr)
 		require.Len(t, warnStatus.Warnings, 1)
 		assert.Contains(t, warnStatus.Warnings[0], "not found on Ollama")
@@ -1236,18 +1236,21 @@ func TestCheckLLMRecord(t *testing.T) {
 		assert.Contains(t, status.FixHint, "llama3.2:latest")
 	})
 
-	t.Run("strict checkLLMRecord falls back to /v1/models when /api/tags is unavailable and rejects unconfirmable servers", func(t *testing.T) {
+	t.Run("strict checkLLMRecord verifies configured /v1/models route, /api/show capabilities, and query-selected endpoints", func(t *testing.T) {
 		clearCLIAuthLLMEnv(t)
 		var (
 			tagsHits     atomic.Int32
 			v1ModelsHits atomic.Int32
+			showHits     atomic.Int32
 			tagsStatus   atomic.Int32
 			tagsBody     atomic.Value
 			v1ModelsBody atomic.Value
+			showBody     atomic.Value
 		)
 		tagsStatus.Store(http.StatusNotFound)
 		tagsBody.Store("")
 		v1ModelsBody.Store(`{"object":"list","data":[{"id":"qwen2.5:latest"}]}`)
+		showBody.Store(`{"capabilities":["completion"]}`)
 
 		compatSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -1262,14 +1265,17 @@ func TestCheckLLMRecord(t *testing.T) {
 					return
 				}
 				_, _ = io.WriteString(w, tagsBody.Load().(string))
+			case "/api/show":
+				showHits.Add(1)
+				_, _ = io.WriteString(w, showBody.Load().(string))
 			default:
 				http.NotFound(w, r)
 			}
 		}))
 		defer compatSrv.Close()
 
-		// 1. OpenAI-compatible loopback server lacking /api/tags confirms exact model ID via /v1/models fallback,
-		// and rejects unqualified alias so exact-match OpenAI-compatible servers never save an unknown alias.
+		// 1. OpenAI-compatible loopback server lacking /api/tags confirms exact model ID via /v1/models HealthCheck
+		//    and rejects unqualified alias without making a redundant probe request.
 		status, err := checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
@@ -1279,7 +1285,7 @@ func TestCheckLLMRecord(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "qwen2.5:latest", status.Model)
 		assert.Equal(t, int32(1), tagsHits.Load())
-		assert.Equal(t, int32(2), v1ModelsHits.Load(), "expected HealthCheck + /v1/models fallback probe")
+		assert.Equal(t, int32(1), v1ModelsHits.Load())
 
 		status, err = checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
@@ -1290,17 +1296,7 @@ func TestCheckLLMRecord(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "not found")
 
-		// 2. Rejects missing model via /v1/models fallback.
-		status, err = checkLLMRecord(t.Context(), credentials.Record{
-			Provider: credentials.ProviderOllama,
-			Kind:     credentials.KindLocal,
-			BaseURL:  compatSrv.URL + "/v1",
-			Model:    "nonexistent",
-		}, nil, localprobe.Options{})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not found")
-
-		// 3. Rejects empty model list discovered via /v1/models fallback.
+		// 2. Rejects empty model list discovered via /v1/models.
 		v1ModelsBody.Store(`{"object":"list","data":[]}`)
 		_, err = checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
@@ -1311,7 +1307,7 @@ func TestCheckLLMRecord(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "no models pulled")
 
-		// 4. Rejects and preserves Ollama probe error when /v1/models fallback is also unparseable.
+		// 3. Rejects and preserves Ollama probe error when /v1/models lacks a parseable data list.
 		v1ModelsBody.Store(`{"status":"ok"}`)
 		status, err = checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
@@ -1324,12 +1320,39 @@ func TestCheckLLMRecord(t *testing.T) {
 		assert.Contains(t, err.Error(), "unexpected HTTP status 404")
 		assert.Contains(t, status.FixHint, "exposes a model list")
 
-		// 5. Native /api/tags result takes precedence over /v1/models and never runs fallback probe.
+		// 4. Route mismatch: even when /api/tags advertises llama3.2:latest, strict check rejects if /v1/models
+		//    only advertises other-only (confirming the OpenAI-compatible route itself).
 		tagsStatus.Store(http.StatusOK)
 		tagsBody.Store(`{"models":[{"name":"llama3.2:latest"}]}`)
 		v1ModelsBody.Store(`{"object":"list","data":[{"id":"other-only"}]}`)
-		v1ModelsHits.Store(0)
+		showHits.Store(0)
 
+		_, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "llama3.2",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not found on Ollama")
+
+		// 5. Stock Ollama /api/tags omitting capabilities falls back to POST /api/show:
+		//    rejects embedding-only model and accepts completion-capable model.
+		tagsBody.Store(`{"models":[{"name":"nomic-embed-text:latest"},{"name":"llama3.2:latest"}]}`)
+		v1ModelsBody.Store(`{"object":"list","data":[{"id":"nomic-embed-text:latest"},{"id":"llama3.2:latest"}]}`)
+		showBody.Store(`{"capabilities":["embedding"]}`)
+
+		_, err = checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  compatSrv.URL + "/v1",
+			Model:    "nomic-embed-text",
+		}, nil, localprobe.Options{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "does not support chat completion")
+		assert.GreaterOrEqual(t, showHits.Load(), int32(1))
+
+		showBody.Store(`{"capabilities":["completion"]}`)
 		status, err = checkLLMRecord(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
@@ -1338,18 +1361,8 @@ func TestCheckLLMRecord(t *testing.T) {
 		}, nil, localprobe.Options{})
 		require.NoError(t, err)
 		assert.Equal(t, "llama3.2", status.Model)
-		assert.Equal(t, int32(1), v1ModelsHits.Load(), "reachable /api/tags must not invoke /v1/models fallback probe")
 
-		_, err = checkLLMRecord(t.Context(), credentials.Record{
-			Provider: credentials.ProviderOllama,
-			Kind:     credentials.KindLocal,
-			BaseURL:  compatSrv.URL + "/v1",
-			Model:    "other-only",
-		}, nil, localprobe.Options{})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not found on Ollama")
-
-		// 6. Non-strict mode used by doctor does not invoke strict fallback and returns warning only.
+		// 6. Non-strict mode used by doctor returns warning only when /api/tags is unreachable.
 		tagsStatus.Store(http.StatusNotFound)
 		v1ModelsBody.Store(`{"object":"list","data":[{"id":"qwen2.5:latest"}]}`)
 		v1ModelsHits.Store(0)
@@ -1357,14 +1370,35 @@ func TestCheckLLMRecord(t *testing.T) {
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
 			BaseURL:  compatSrv.URL + "/v1",
-			Model:    "qwen2.5",
+			Model:    "qwen2.5:latest",
 		}, nil)
 		require.NoError(t, resErr)
-		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), compatSrv.URL+"/v1", localprobe.Options{}, false)
+		warnStatus, warnErr := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), localprobe.Options{}, false)
 		require.NoError(t, warnErr)
 		assert.Equal(t, int32(1), v1ModelsHits.Load())
 		require.Len(t, warnStatus.Warnings, 1)
 		assert.Contains(t, warnStatus.Warnings[0], "unexpected HTTP status 404")
+	})
+
+	t.Run("strict checkLLMRecord supports query-authenticated local endpoints via HealthCheck OnlineModels", func(t *testing.T) {
+		clearCLIAuthLLMEnv(t)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/models" && r.URL.RawQuery == "token=secret" {
+				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen"}]}`)
+				return
+			}
+			w.WriteHeader(http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		status, err := checkLLMRecord(t.Context(), credentials.Record{
+			Provider: credentials.ProviderLMStudio,
+			Kind:     credentials.KindLocal,
+			BaseURL:  srv.URL + "/v1?token=secret",
+			Model:    "qwen",
+		}, nil, localprobe.Options{})
+		require.NoError(t, err)
+		assert.Equal(t, "qwen", status.Model)
 	})
 
 	t.Run("strict checkLLMRecord preserves escaped path segments when probing local endpoints", func(t *testing.T) {
@@ -1390,5 +1424,37 @@ func TestCheckLLMRecord(t *testing.T) {
 		}, nil, localprobe.Options{})
 		require.NoError(t, err)
 		assert.Equal(t, "llama3.2", status.Model)
+	})
+
+	t.Run("CheckLLM with CATEGORIZER_PROVIDER=anthropic ignores unrelated OPENAI_BASE_URL", func(t *testing.T) {
+		clearCLIAuthLLMEnv(t)
+		var emptyOllamaHits atomic.Int32
+		emptyOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			emptyOllamaHits.Add(1)
+			_, _ = io.WriteString(w, `{"models":[]}`)
+		}))
+		defer emptyOllama.Close()
+
+		anthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `{"data":[{"id":"claude-haiku-4-5"}]}`)
+		}))
+		defer anthSrv.Close()
+
+		t.Setenv("CATEGORIZER_PROVIDER", "anthropic")
+		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+		t.Setenv("OPENAI_BASE_URL", emptyOllama.URL+"/v1")
+
+		// Use CheckLLM health check directly against resolved backend + empty Ollama in env.
+		res, err := clients.ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderAnthropic,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-ant-test",
+			BaseURL:  anthSrv.URL,
+		}, nil)
+		require.NoError(t, err)
+		status, err := checkOnlineLLMHealth(t.Context(), res, llmStatusFromResolution(res), localprobe.Options{}, false)
+		require.NoError(t, err)
+		assert.Equal(t, "anthropic", status.Provider)
+		assert.Equal(t, int32(0), emptyOllamaHits.Load())
 	})
 }

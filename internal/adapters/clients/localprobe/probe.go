@@ -230,6 +230,77 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 	return srv
 }
 
+// ProbeOllamaModelCapabilities queries Ollama's native POST /api/show endpoint
+// for model and returns its declared capabilities when present (useful when
+// older Ollama releases omit capabilities from /api/tags). Returns (nil, false)
+// when capabilities cannot be determined.
+func ProbeOllamaModelCapabilities(ctx context.Context, baseURL, model string, opts Options) ([]string, bool) {
+	trimmedModel := strings.TrimSpace(model)
+	if trimmedModel == "" {
+		return nil, false
+	}
+	spec, ok := EndpointSpecForBaseURL(KindOllama, baseURL)
+	if !ok {
+		return nil, false
+	}
+	showURL := strings.TrimSuffix(spec.ProbeURL, "/api/tags") + "/api/show"
+	if err := validateLoopbackURL(showURL, "show URL"); err != nil {
+		return nil, false
+	}
+
+	reqBody, err := json.Marshal(struct {
+		Model string `json:"model"`
+	}{Model: trimmedModel})
+	if err != nil {
+		return nil, false
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+	client := newProbeHTTPClient(opts.HTTPClient, timeout, nil)
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodPost, showURL, bytes.NewReader(reqBody))
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxProbeBodyBytes+1))
+	if err != nil || len(body) > maxProbeBodyBytes {
+		return nil, false
+	}
+
+	var parsed struct {
+		Capabilities []string `json:"capabilities"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return nil, false
+	}
+	caps := make([]string, 0, len(parsed.Capabilities))
+	for _, rawCap := range parsed.Capabilities {
+		if trimmed := strings.ToLower(strings.TrimSpace(rawCap)); trimmed != "" {
+			caps = append(caps, trimmed)
+		}
+	}
+	if len(caps) == 0 {
+		return nil, false
+	}
+	return caps, true
+}
+
 // DetectKindFromBaseURL identifies Ollama (:11434) or LM Studio (:1234) when
 // baseURL targets a loopback http:// or https:// host.
 func DetectKindFromBaseURL(baseURL string) (Kind, bool) {

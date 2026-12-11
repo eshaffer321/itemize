@@ -628,6 +628,37 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		assert.Equal(t, []string{"qwen2.5-7b"}, srv.SelectableModels())
 		assert.False(t, srv.IsKnownNonCompletionModel("qwen2.5-7b"))
 	})
+
+	t.Run("ProbeOllamaModelCapabilities queries POST /api/show and handles missing capabilities", func(t *testing.T) {
+		var body atomic.Value
+		body.Store(`{"capabilities":["embedding"]}`)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/api/show" {
+				_, _ = w.Write([]byte(body.Load().(string)))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		caps, ok := ProbeOllamaModelCapabilities(context.Background(), srv.URL+"/v1", "nomic-embed-text:latest", Options{})
+		require.True(t, ok)
+		assert.Equal(t, []string{"embedding"}, caps)
+
+		body.Store(`{"capabilities":["Completion","Tools"]}`)
+		caps, ok = ProbeOllamaModelCapabilities(context.Background(), srv.URL+"/v1", "llama3.2:latest", Options{})
+		require.True(t, ok)
+		assert.Equal(t, []string{"completion", "tools"}, caps)
+
+		body.Store(`{"modelfile":"FROM llama3.2"}`)
+		caps, ok = ProbeOllamaModelCapabilities(context.Background(), srv.URL+"/v1", "llama3.2:latest", Options{})
+		assert.False(t, ok)
+		assert.Nil(t, caps)
+
+		caps, ok = ProbeOllamaModelCapabilities(context.Background(), "https://example.com/v1", "llama3.2:latest", Options{})
+		assert.False(t, ok)
+		assert.Nil(t, caps)
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

@@ -3,6 +3,7 @@ package clients
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -1767,18 +1768,25 @@ func TestResolveRecordBackend(t *testing.T) {
 			APIKey:   "sk-ant-test",
 			BaseURL:  baseURL,
 		}
-		store := credentials.NewStore(credentials.StoreOptions{Keyring: credentials.NewMemoryKeyring()})
+		store := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+		})
 		require.NoError(t, store.Set(t.Context(), rec))
 		require.NoError(t, store.SetActive(t.Context(), rec.Provider))
 
 		directRes, err := ResolveRecordBackend(rec, discardLogger())
 		require.NoError(t, err)
 		assert.Equal(t, baseURL, directRes.Backend.Endpoint())
+		assert.Equal(t, baseURL, directRes.ConnectionURL)
 		require.NoError(t, directRes.Backend.HealthCheck(t.Context()))
 
 		storeRes, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
 		require.NoError(t, err)
 		assert.Equal(t, baseURL, storeRes.Backend.Endpoint())
+		assert.Equal(t, baseURL, storeRes.ConnectionURL)
 		require.NoError(t, storeRes.Backend.HealthCheck(t.Context()))
 		assert.Equal(t, CredentialSourceAuthStore, storeRes.Source)
 		assert.Equal(t, int32(2), healthHits.Load())
@@ -1907,9 +1915,14 @@ func TestInspectRecordShadow_AndCollectOverrides(t *testing.T) {
 		}
 	})
 
-	t.Run("InspectRecordShadow detects URL query/escaped-path differences and ignores matching local URL", func(t *testing.T) {
+	t.Run("InspectRecordShadow detects URL query/escaped-path differences and auto-detect OPENAI_BASE_URL shadowing", func(t *testing.T) {
 		clearLLMEnv(t)
-		store := credentials.NewStore(credentials.StoreOptions{Keyring: credentials.NewMemoryKeyring()})
+		store := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+			WarnWriter: io.Discard,
+			GOOS:       "darwin",
+		})
 		saved := credentials.Record{
 			Provider: credentials.ProviderOllama,
 			Kind:     credentials.KindLocal,
@@ -1919,7 +1932,29 @@ func TestInspectRecordShadow_AndCollectOverrides(t *testing.T) {
 		require.NoError(t, store.Set(t.Context(), saved))
 		require.NoError(t, store.SetActive(t.Context(), saved.Provider))
 
-		// Identical normalized endpoint even via OPENAI_BASE_URL (source=env) is NOT shadowed when provider & model match.
+		// Verify ConnectionURL preserves escaped path & query while Endpoint() is redacted.
+		recRes, err := ResolveRecordBackend(saved, discardLogger())
+		require.NoError(t, err)
+		assert.Equal(t, saved.BaseURL, recRes.ConnectionURL)
+		assert.Equal(t, "https://localhost:11434/tenant/a/v1", recRes.Backend.Endpoint())
+
+		// Without explicit CATEGORIZER_PROVIDER, matching OPENAI_BASE_URL still switches auto-detection to openai and MUST be reported.
+		t.Setenv("OPENAI_BASE_URL", "https://localhost:11434/tenant%2Fa/v1?profile=a")
+		autoShadow := InspectRecordShadow(&config.Config{}, store, saved, "llama3.2:latest", nil)
+		assert.True(t, autoShadow.Shadowed)
+		assert.Equal(t, providerOpenAI, autoShadow.EffectiveProvider)
+		assert.Equal(t, []string{"OPENAI_BASE_URL"}, autoShadow.EnvVars)
+
+		// Matching YAML openai.base_url without explicit provider is also reported.
+		t.Setenv("OPENAI_BASE_URL", "")
+		yamlShadow := InspectRecordShadow(&config.Config{
+			FromConfigFile: true,
+			OpenAI:         config.OpenAIConfig{BaseURL: "https://localhost:11434/tenant%2Fa/v1?profile=a"},
+		}, store, saved, "llama3.2:latest", nil)
+		assert.True(t, yamlShadow.Shadowed)
+		assert.Equal(t, []string{"openai.base_url"}, yamlShadow.YAMLKeys)
+
+		// Identical normalized endpoint via OPENAI_BASE_URL (source=env) is NOT shadowed when CATEGORIZER_PROVIDER=ollama & model match.
 		t.Setenv("CATEGORIZER_PROVIDER", "ollama")
 		t.Setenv("OPENAI_BASE_URL", "HTTPS://LOCALHOST:11434/tenant%2Fa/v1/?profile=a")
 		noShadow := InspectRecordShadow(&config.Config{}, store, saved, "llama3.2:latest", nil)
