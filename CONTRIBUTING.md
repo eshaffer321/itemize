@@ -2,6 +2,15 @@
 
 Thanks for your interest in contributing to `itemize`.
 
+## Before opening a pull request
+
+`itemize` is a local, single-user CLI maintained by one person. Review bandwidth is the main constraint, so please follow these guidelines before submitting a PR:
+
+- **Discuss first:** For anything beyond a small typo or doc fix, open an issue or comment on an existing one before writing code so we can confirm scope and whether the change fits. Unsolicited pull requests—including PRs targeting existing issues without prior discussion—may be closed without review.
+- **Actually use the tool and own the diff:** Contributions should come from people who run `itemize` and understand every line they submit. You should be able to explain your changes and respond directly to review feedback.
+- **AI assistance vs. automated PRs:** Using AI coding tools is fine (see [AGENTS.md](AGENTS.md)) as long as a human who uses the tool reviews, verifies, and takes full responsibility for the entire diff. Please note in the PR description if AI tools were used. Unsolicited, fully automated, or batch-generated PRs (autonomous agent submissions / "PR farming") will be closed without review.
+- **Verify locally and show your work:** Run `make check-fmt`, `make lint`, and `go test ./... -race` before opening a PR, and describe what you actually ran (including a `-dry-run` trace or reproduction output for behavioral changes).
+
 ## Build from source
 
 `go.mod` targets Go `1.26.12` (Go 1.21+ downloads the required toolchain automatically when `GOTOOLCHAIN=auto`, the default).
