@@ -16,6 +16,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
 const (
@@ -37,6 +39,54 @@ type Runner func(ctx context.Context, binary string, args []string, stdin string
 
 // ErrNoJSONObject indicates that a CLI reply did not contain a valid JSON object.
 var ErrNoJSONObject = errors.New("response did not contain a valid JSON object")
+
+// ErrNoPromptMessages indicates that a chat request had no non-system user/assistant turns.
+var ErrNoPromptMessages = errors.New("request contained no prompt messages")
+
+// FoldMessages separates system instructions from non-system turns and folds
+// multiple non-system turns into a single prompt body. Blank messages are
+// skipped; empty non-system roles default to "user". Returns ErrNoPromptMessages
+// when no non-system turns remain.
+func FoldMessages(messages []categorizer.Message) (systemPrompt, userBody string, err error) {
+	var systemParts []string
+	var userTurns []categorizer.Message
+	for _, m := range messages {
+		content := strings.TrimSpace(m.Content)
+		if content == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(m.Role), "system") {
+			systemParts = append(systemParts, content)
+			continue
+		}
+		userTurns = append(userTurns, categorizer.Message{
+			Role:    strings.TrimSpace(m.Role),
+			Content: content,
+		})
+	}
+
+	switch len(userTurns) {
+	case 0:
+		return "", "", ErrNoPromptMessages
+	case 1:
+		userBody = userTurns[0].Content
+	default:
+		var b strings.Builder
+		for i, m := range userTurns {
+			if i > 0 {
+				b.WriteString("\n\n")
+			}
+			role := m.Role
+			if role == "" {
+				role = "user"
+			}
+			fmt.Fprintf(&b, "%s:\n%s", role, m.Content)
+		}
+		userBody = b.String()
+	}
+
+	return strings.Join(systemParts, "\n\n"), userBody, nil
+}
 
 // RunOptions configures subprocess execution in RunCommand.
 type RunOptions struct {
@@ -226,9 +276,35 @@ func findFirstJSONObject(s string) (string, bool) {
 	}
 
 	if budget <= 0 {
-		return findFirstJSONObjectStack(trimmed)
+		if candidate, found := findFirstJSONObjectStack(trimmed); found {
+			return candidate, true
+		}
+		return findFirstJSONObjectReverseBounded(trimmed, max(len(trimmed)*recoveryScanFactor, minRecoveryScanSteps))
 	}
 	return "", false
+}
+
+// findFirstJSONObjectReverseBounded scans likely JSON object starts right-to-left
+// within a linear step budget, preserving candidate-local quote state when
+// repeated unclosed prefixes exhaust the forward budget and a same-line stray
+// quote prevents stack recovery. It returns the earliest valid object found
+// before the reverse budget expires.
+func findFirstJSONObjectReverseBounded(trimmed string, budget int) (string, bool) {
+	best := ""
+	for start := len(trimmed) - 1; start >= 0 && budget > 0; start-- {
+		if trimmed[start] != '{' || !isLikelyJSONObjectStart(trimmed, start) {
+			continue
+		}
+		end, ok := findMatchingBraceBounded(trimmed, start, &budget)
+		if !ok {
+			continue
+		}
+		candidate := trimmed[start : end+1]
+		if json.Valid([]byte(candidate)) {
+			best = candidate
+		}
+	}
+	return best, best != ""
 }
 
 func isLikelyJSONObjectStart(s string, braceIdx int) bool {

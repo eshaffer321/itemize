@@ -179,8 +179,7 @@ var backendSpecs = []BackendSpec{
 			return false
 		},
 		IsConfiguredWithStore: func(_ *config.Config, store credentials.Store) bool {
-			rec := lookupStoreRecord(store, credentials.ProviderAgyCLI)
-			return rec != nil && rec.Kind == credentials.KindCLI
+			return isCLIStoreRecord(lookupStoreRecord(store, credentials.ProviderAgyCLI))
 		},
 		Build: buildAgyCLIBackendWithSource,
 		FixHint: func(*config.Config) string {
@@ -583,6 +582,10 @@ func getStoreRecordStrict(store credentials.Store, provider string) (*credential
 	return rec, nil
 }
 
+func isCLIStoreRecord(rec *credentials.Record) bool {
+	return rec != nil && rec.Kind == credentials.KindCLI
+}
+
 func buildAgyCLIBackendWithSource(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -594,7 +597,7 @@ func buildAgyCLIBackendWithSource(cfg *config.Config, store credentials.Store, l
 
 	binary, _ := firstEnvOrConfig(cfg.AgyCLI.Binary, "AGY_CLI_BINARY")
 	storeModel := ""
-	if rec != nil && rec.Kind == credentials.KindCLI {
+	if isCLIStoreRecord(rec) {
 		storeModel = rec.Model
 	}
 	model := resolveModelPrecedence(cfg, "AGY_CLI_MODEL", cfg.AgyCLI.Model, storeModel, defaultAgyCLIModel)
@@ -998,7 +1001,7 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 		if cfg == nil || (strings.TrimSpace(cfg.Categorizer.Provider) == "" &&
 			strings.TrimSpace(cfg.AgyCLI.Binary) == "" &&
 			strings.TrimSpace(cfg.AgyCLI.Model) == "") {
-			if rec := lookupStoreRecord(store, credentials.ProviderAgyCLI); rec != nil && rec.Kind == credentials.KindCLI {
+			if isCLIStoreRecord(lookupStoreRecord(store, credentials.ProviderAgyCLI)) {
 				return CredentialSourceAuthStore
 			}
 		}
@@ -1020,10 +1023,7 @@ func effectiveCredentialSource(provider string, cfg *config.Config, store creden
 }
 
 func lookupStoreRecord(store credentials.Store, provider string) *credentials.Record {
-	if store == nil {
-		return nil
-	}
-	rec, err := store.Get(context.Background(), provider)
+	rec, err := getStoreRecordStrict(store, provider)
 	if err != nil {
 		return nil
 	}
@@ -1178,5 +1178,5 @@ func unknownProviderFixHint(specs []BackendSpec) string {
 }
 
 func defaultAutoDetectFixHint() string {
-	return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli`
+	return `set OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, OPENAI_BASE_URL, or CATEGORIZER_PROVIDER=claude-cli|agy-cli`
 }

@@ -239,42 +239,9 @@ type authStatusResponse struct {
 }
 
 func buildInvocation(req categorizer.ChatCompletionRequest) ([]string, string, error) {
-	var systemParts []string
-	var userTurns []categorizer.Message
-	for _, m := range req.Messages {
-		content := strings.TrimSpace(m.Content)
-		if content == "" {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(m.Role), "system") {
-			systemParts = append(systemParts, content)
-			continue
-		}
-		userTurns = append(userTurns, categorizer.Message{
-			Role:    strings.TrimSpace(m.Role),
-			Content: content,
-		})
-	}
-
-	var prompt string
-	switch len(userTurns) {
-	case 0:
-		return nil, "", errors.New("claude CLI request contained no prompt messages")
-	case 1:
-		prompt = userTurns[0].Content
-	default:
-		var b strings.Builder
-		for i, m := range userTurns {
-			if i > 0 {
-				b.WriteString("\n\n")
-			}
-			role := m.Role
-			if role == "" {
-				role = "user"
-			}
-			fmt.Fprintf(&b, "%s:\n%s", role, m.Content)
-		}
-		prompt = b.String()
+	systemPrompt, prompt, err := cliutil.FoldMessages(req.Messages)
+	if err != nil {
+		return nil, "", fmt.Errorf("%s %w", cliLabel, err)
 	}
 
 	args := []string{
@@ -290,8 +257,8 @@ func buildInvocation(req categorizer.ChatCompletionRequest) ([]string, string, e
 	if model := strings.TrimSpace(req.Model); model != "" && !strings.EqualFold(model, "default") {
 		args = append(args, "--model", model)
 	}
-	if len(systemParts) > 0 {
-		args = append(args, "--system-prompt", strings.Join(systemParts, "\n\n"))
+	if systemPrompt != "" {
+		args = append(args, "--system-prompt", systemPrompt)
 	}
 
 	return args, prompt, nil

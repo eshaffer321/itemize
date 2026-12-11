@@ -357,46 +357,12 @@ func (e *printTimeoutError) Error() string { return e.msg }
 func (e *printTimeoutError) Unwrap() error { return context.DeadlineExceeded }
 
 func buildPrompt(messages []categorizer.Message) (string, error) {
-	var systemParts []string
-	var userTurns []categorizer.Message
-	for _, m := range messages {
-		content := strings.TrimSpace(m.Content)
-		if content == "" {
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(m.Role), "system") {
-			systemParts = append(systemParts, content)
-			continue
-		}
-		userTurns = append(userTurns, categorizer.Message{
-			Role:    strings.TrimSpace(m.Role),
-			Content: content,
-		})
+	systemPrompt, body, err := cliutil.FoldMessages(messages)
+	if err != nil {
+		return "", fmt.Errorf("%s %w", cliLabel, err)
 	}
-
-	var body string
-	switch len(userTurns) {
-	case 0:
-		return "", errors.New("agy CLI request contained no prompt messages")
-	case 1:
-		body = userTurns[0].Content
-	default:
-		var b strings.Builder
-		for i, m := range userTurns {
-			if i > 0 {
-				b.WriteString("\n\n")
-			}
-			role := m.Role
-			if role == "" {
-				role = "user"
-			}
-			fmt.Fprintf(&b, "%s:\n%s", role, m.Content)
-		}
-		body = b.String()
-	}
-
-	if len(systemParts) > 0 {
-		return strings.Join(systemParts, "\n\n") + "\n\n" + body, nil
+	if systemPrompt != "" {
+		return systemPrompt + "\n\n" + body, nil
 	}
 	return body, nil
 }

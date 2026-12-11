@@ -1687,6 +1687,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 		// Without active provider, AutoDetect: false prevents passive auto-detection.
 		_, err := ResolveBackendWithStore(&config.Config{}, store, discardLogger())
 		require.ErrorIs(t, err, ErrNoLLMConfigured)
+		assert.Contains(t, err.Error(), "CATEGORIZER_PROVIDER=claude-cli|agy-cli")
 
 		// Wrong Kind in store is not treated as configured even if active.
 		require.NoError(t, store.Set(t.Context(), credentials.Record{

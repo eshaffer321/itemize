@@ -13,6 +13,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 )
 
 func TestExtractJSONObject(t *testing.T) {
@@ -151,6 +153,16 @@ func TestExtractJSONObject(t *testing.T) {
 			name: "repeated valid-looking prefixes with prose quote and newline stay linear and recover",
 			raw:  strings.Repeat(`{"a":`, 5000) + "12\" ruler\n{\"ok\":true}",
 			want: `{"ok":true}`,
+		},
+		{
+			name: "repeated valid-looking prefixes with same-line unclosed quote recover object via bounded tail scan",
+			raw:  strings.Repeat(`{"a":`, 200) + `Note: { "unclosed quote {"categorizations":[]}`,
+			want: `{"categorizations":[]}`,
+		},
+		{
+			name: "repeated prefixes with same-line unclosed quote prefer earliest recoverable object in tail",
+			raw:  strings.Repeat(`{"a":`, 200) + `Note: { "unclosed quote {"first":1} {"second":2}`,
+			want: `{"first":1}`,
 		},
 	}
 
@@ -387,5 +399,40 @@ func TestUnsupportedAuthCheckError(t *testing.T) {
 		}, "/bin/tool", "tool CLI", "tool auth status", "Tool CLI")
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		assert.Contains(t, err.Error(), "tool CLI health check timed out")
+	})
+}
+
+func TestFoldMessages(t *testing.T) {
+	t.Run("rejects empty or system-only messages", func(t *testing.T) {
+		_, _, err := FoldMessages(nil)
+		require.ErrorIs(t, err, ErrNoPromptMessages)
+
+		_, _, err = FoldMessages([]categorizer.Message{
+			{Role: "system", Content: "Return JSON."},
+			{Role: "user", Content: "   \n\t  "},
+		})
+		require.ErrorIs(t, err, ErrNoPromptMessages)
+	})
+
+	t.Run("single user turn keeps content unwrapped and joins multiple system messages", func(t *testing.T) {
+		sys, body, err := FoldMessages([]categorizer.Message{
+			{Role: "SYSTEM", Content: "  Sys 1  "},
+			{Role: "system", Content: "Sys 2"},
+			{Role: "user", Content: "  Classify Milk  "},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "Sys 1\n\nSys 2", sys)
+		assert.Equal(t, "Classify Milk", body)
+	})
+
+	t.Run("multi-turn folds role headers and defaults blank role to user", func(t *testing.T) {
+		sys, body, err := FoldMessages([]categorizer.Message{
+			{Role: "", Content: "First"},
+			{Role: "assistant", Content: "Second"},
+			{Role: "user", Content: "Third"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "", sys)
+		assert.Equal(t, "user:\nFirst\n\nassistant:\nSecond\n\nuser:\nThird", body)
 	})
 }
