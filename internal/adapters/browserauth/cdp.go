@@ -1,0 +1,481 @@
+// Package browserauth drives a user's installed Chromium-family browser over
+// Chrome's --remote-debugging-pipe (FD 3/4 NUL-delimited JSON-RPC) without TCP
+// debug ports, Playwright, Node.js, --enable-automation, or Runtime.enable.
+package browserauth
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"sync"
+	"sync/atomic"
+)
+
+const (
+	// maxCDPMessageBytes caps any single NUL-delimited CDP pipe frame so a
+	// misbehaving peer cannot cause unbounded memory growth.
+	maxCDPMessageBytes = 64 << 20 // 64 MiB
+
+	// eventChannelBuffer bounds queued unsolicited CDP events so unread events
+	// never block pending Call responses.
+	eventChannelBuffer = 4096
+)
+
+// ErrFrameTooLarge indicates a CDP pipe message exceeded maxCDPMessageBytes.
+var ErrFrameTooLarge = errors.New("CDP pipe message exceeds maximum size")
+
+// CDPError represents a protocol-level JSON-RPC error returned by Chromium.
+type CDPError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Data    string `json:"data,omitempty"`
+}
+
+func (e *CDPError) Error() string {
+	if e.Data != "" {
+		return fmt.Sprintf("CDP error %d: %s (%s)", e.Code, e.Message, e.Data)
+	}
+	return fmt.Sprintf("CDP error %d: %s", e.Code, e.Message)
+}
+
+// Event represents an unsolicited CDP event emitted on the debugging pipe.
+type Event struct {
+	Method    string          `json:"method"`
+	SessionID string          `json:"sessionId,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+}
+
+// BrowserVersion holds the Browser.getVersion response fields.
+type BrowserVersion struct {
+	ProtocolVersion string `json:"protocolVersion"`
+	Product         string `json:"product"`
+	Revision        string `json:"revision"`
+	UserAgent       string `json:"userAgent"`
+	JSVersion       string `json:"jsVersion"`
+}
+
+// TargetInfo describes an open browser target from Target.getTargets.
+type TargetInfo struct {
+	TargetID         string `json:"targetId"`
+	Type             string `json:"type"`
+	Title            string `json:"title"`
+	URL              string `json:"url"`
+	Attached         bool   `json:"attached"`
+	BrowserContextID string `json:"browserContextId,omitempty"`
+}
+
+// Cookie represents a browser cookie returned by Storage.getCookies or Network.getAllCookies.
+type Cookie struct {
+	Name     string  `json:"name"`
+	Value    string  `json:"value"`
+	Domain   string  `json:"domain"`
+	Path     string  `json:"path"`
+	Expires  float64 `json:"expires"`
+	Size     int     `json:"size,omitempty"`
+	HTTPOnly bool    `json:"httpOnly"`
+	Secure   bool    `json:"secure"`
+	Session  bool    `json:"session"`
+	SameSite string  `json:"sameSite,omitempty"`
+}
+
+type cdpRequest struct {
+	ID        int64  `json:"id"`
+	Method    string `json:"method"`
+	Params    any    `json:"params,omitempty"`
+	SessionID string `json:"sessionId,omitempty"`
+}
+
+type cdpEnvelope struct {
+	ID        *int64          `json:"id,omitempty"`
+	Method    string          `json:"method,omitempty"`
+	SessionID string          `json:"sessionId,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	Error     *CDPError       `json:"error,omitempty"`
+}
+
+type cdpResponse struct {
+	Result json.RawMessage
+	Error  *CDPError
+	Err    error
+}
+
+// CDPClient multiplexes JSON-RPC calls and events over a NUL-delimited
+// --remote-debugging-pipe pair.
+type CDPClient struct {
+	r        io.ReadCloser
+	w        io.WriteCloser
+	maxBytes int
+
+	writeMu sync.Mutex
+
+	mu       sync.Mutex
+	pending  map[int64]chan cdpResponse
+	closed   bool
+	closeErr error
+
+	nextID        atomic.Int64
+	events        chan Event
+	droppedEvents atomic.Uint64
+	done          chan struct{}
+	closeOnce     sync.Once
+}
+
+// NewCDPClient starts a pipe-framed CDP client reading from r and writing to w.
+func NewCDPClient(r io.ReadCloser, w io.WriteCloser) *CDPClient {
+	return newCDPClientWithLimit(r, w, maxCDPMessageBytes)
+}
+
+func newCDPClientWithLimit(r io.ReadCloser, w io.WriteCloser, maxBytes int) *CDPClient {
+	if maxBytes <= 0 {
+		maxBytes = maxCDPMessageBytes
+	}
+	c := &CDPClient{
+		r:        r,
+		w:        w,
+		maxBytes: maxBytes,
+		pending:  make(map[int64]chan cdpResponse),
+		events:   make(chan Event, eventChannelBuffer),
+		done:     make(chan struct{}),
+	}
+	go c.readLoop()
+	return c
+}
+
+// Events returns a non-blocking buffered channel of unsolicited CDP events.
+// If consumers fall behind, excess events are dropped and counted via DroppedEvents
+// so pending Call responses can never deadlock.
+func (c *CDPClient) Events() <-chan Event {
+	return c.events
+}
+
+// DroppedEvents returns the number of events dropped due to a full Events buffer.
+func (c *CDPClient) DroppedEvents() uint64 {
+	return c.droppedEvents.Load()
+}
+
+// Done is closed when the pipe reader exits.
+func (c *CDPClient) Done() <-chan struct{} {
+	return c.done
+}
+
+// Call invokes a browser-level CDP method (without a target session).
+func (c *CDPClient) Call(ctx context.Context, method string, params, result any) error {
+	return c.CallSession(ctx, "", method, params, result)
+}
+
+// CallSession invokes a CDP method, optionally scoped to a flattened target sessionID.
+func (c *CDPClient) CallSession(ctx context.Context, sessionID, method string, params, result any) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	id := c.nextID.Add(1)
+	payload, err := json.Marshal(cdpRequest{
+		ID:        id,
+		Method:    method,
+		Params:    params,
+		SessionID: sessionID,
+	})
+	if err != nil {
+		return fmt.Errorf("encode CDP request %s: %w", method, err)
+	}
+	payload = append(payload, 0x00)
+
+	respCh := make(chan cdpResponse, 1)
+	c.mu.Lock()
+	if c.closed {
+		closeErr := c.effectiveCloseErrLocked()
+		c.mu.Unlock()
+		return closeErr
+	}
+	c.pending[id] = respCh
+	c.mu.Unlock()
+
+	if err := c.writeFrame(payload); err != nil {
+		c.removePending(id)
+		return fmt.Errorf("write CDP request %s: %w", method, err)
+	}
+
+	select {
+	case resp, ok := <-respCh:
+		if !ok {
+			return c.effectiveCloseErr()
+		}
+		if resp.Err != nil {
+			return resp.Err
+		}
+		if resp.Error != nil {
+			return resp.Error
+		}
+		if result != nil && len(resp.Result) > 0 {
+			if err := json.Unmarshal(resp.Result, result); err != nil {
+				return fmt.Errorf("decode CDP response %s: %w", method, err)
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		c.removePending(id)
+		return ctx.Err()
+	}
+}
+
+// BrowserVersion fetches browser product/version and User-Agent metadata.
+func (c *CDPClient) BrowserVersion(ctx context.Context) (BrowserVersion, error) {
+	var ver BrowserVersion
+	if err := c.Call(ctx, "Browser.getVersion", nil, &ver); err != nil {
+		return BrowserVersion{}, err
+	}
+	return ver, nil
+}
+
+// CloseBrowser sends a graceful Browser.close command over the debugging pipe.
+func (c *CDPClient) CloseBrowser(ctx context.Context) error {
+	return c.Call(ctx, "Browser.close", nil, nil)
+}
+
+// GetTargets lists currently open targets via browser-level Target.getTargets.
+func (c *CDPClient) GetTargets(ctx context.Context) ([]TargetInfo, error) {
+	var out struct {
+		TargetInfos []TargetInfo `json:"targetInfos"`
+	}
+	if err := c.Call(ctx, "Target.getTargets", nil, &out); err != nil {
+		return nil, err
+	}
+	return out.TargetInfos, nil
+}
+
+// AttachToTarget attaches to a target with optional flattened session routing,
+// returning the sessionId for subsequent CallSession invocations.
+func (c *CDPClient) AttachToTarget(ctx context.Context, targetID string, flatten bool) (string, error) {
+	var out struct {
+		SessionID string `json:"sessionId"`
+	}
+	err := c.Call(ctx, "Target.attachToTarget", struct {
+		TargetID string `json:"targetId"`
+		Flatten  bool   `json:"flatten"`
+	}{
+		TargetID: targetID,
+		Flatten:  flatten,
+	}, &out)
+	if err != nil {
+		return "", err
+	}
+	return out.SessionID, nil
+}
+
+// GetCookies retrieves browser cookies via browser-level Storage.getCookies
+// without attaching to pages or enabling Runtime. If Storage.getCookies is
+// rejected by an older/custom Chromium target, it falls back to flattened
+// Target.attachToTarget + Network.getAllCookies on a page target.
+func (c *CDPClient) GetCookies(ctx context.Context) ([]Cookie, error) {
+	var out struct {
+		Cookies []Cookie `json:"cookies"`
+	}
+	err := c.Call(ctx, "Storage.getCookies", nil, &out)
+	if err == nil {
+		return out.Cookies, nil
+	}
+	var cdpErr *CDPError
+	if !errors.As(err, &cdpErr) {
+		return nil, err
+	}
+
+	targets, tErr := c.GetTargets(ctx)
+	if tErr != nil {
+		return nil, err
+	}
+	for _, tgt := range targets {
+		if tgt.Type != "page" || tgt.TargetID == "" {
+			continue
+		}
+		sid, aErr := c.AttachToTarget(ctx, tgt.TargetID, true)
+		if aErr != nil || sid == "" {
+			continue
+		}
+		var netOut struct {
+			Cookies []Cookie `json:"cookies"`
+		}
+		nErr := c.CallSession(ctx, sid, "Network.getAllCookies", nil, &netOut)
+		_ = c.Call(ctx, "Target.detachFromTarget", struct {
+			SessionID string `json:"sessionId"`
+		}{SessionID: sid}, nil)
+		if nErr == nil {
+			return netOut.Cookies, nil
+		}
+	}
+	return nil, err
+}
+
+// Close closes the underlying debugging pipes and fails any in-flight calls.
+func (c *CDPClient) Close() error {
+	var closeErr error
+	c.closeOnce.Do(func() {
+		c.failAllPending(ErrBrowserClosed)
+		if c.w != nil {
+			if err := c.w.Close(); err != nil && !isClosedPipeErr(err) {
+				closeErr = err
+			}
+		}
+		if c.r != nil {
+			if err := c.r.Close(); err != nil && !isClosedPipeErr(err) && closeErr == nil {
+				closeErr = err
+			}
+		}
+	})
+	return closeErr
+}
+
+func (c *CDPClient) writeFrame(payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if c.w == nil {
+		return ErrBrowserClosed
+	}
+	for len(payload) > 0 {
+		n, err := c.w.Write(payload)
+		if err != nil {
+			return err
+		}
+		payload = payload[n:]
+	}
+	return nil
+}
+
+func (c *CDPClient) readLoop() {
+	defer close(c.done)
+	defer close(c.events)
+
+	br := bufio.NewReaderSize(c.r, 64*1024)
+	for {
+		frame, err := readNullFrame(br, c.maxBytes)
+		if err != nil {
+			if errors.Is(err, io.EOF) || isClosedPipeErr(err) {
+				c.failAllPending(ErrBrowserClosed)
+			} else {
+				c.failAllPending(err)
+			}
+			return
+		}
+		if len(frame) == 0 {
+			continue
+		}
+
+		var env cdpEnvelope
+		if err := json.Unmarshal(frame, &env); err != nil {
+			continue
+		}
+		if env.ID != nil {
+			c.deliverResponse(*env.ID, cdpResponse{
+				Result: env.Result,
+				Error:  env.Error,
+			})
+			continue
+		}
+		if env.Method != "" {
+			select {
+			case c.events <- Event{
+				Method:    env.Method,
+				SessionID: env.SessionID,
+				Params:    env.Params,
+			}:
+			default:
+				c.droppedEvents.Add(1)
+			}
+		}
+	}
+}
+
+func readNullFrame(br *bufio.Reader, maxBytes int) ([]byte, error) {
+	var buf bytes.Buffer
+	for {
+		chunk, err := br.ReadSlice(0x00)
+		if err == nil {
+			// Strip trailing NUL delimiter before checking message payload size.
+			payloadPart := chunk[:len(chunk)-1]
+			if buf.Len()+len(payloadPart) > maxBytes {
+				return nil, fmt.Errorf("%w (limit %d bytes)", ErrFrameTooLarge, maxBytes)
+			}
+			if buf.Len() == 0 {
+				out := make([]byte, len(payloadPart))
+				copy(out, payloadPart)
+				return out, nil
+			}
+			buf.Write(payloadPart)
+			return buf.Bytes(), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if buf.Len()+len(chunk) > maxBytes {
+				return nil, fmt.Errorf("%w (limit %d bytes)", ErrFrameTooLarge, maxBytes)
+			}
+			buf.Write(chunk)
+			continue
+		}
+		if errors.Is(err, io.EOF) && buf.Len() == 0 && len(chunk) == 0 {
+			return nil, io.EOF
+		}
+		return nil, err
+	}
+}
+
+func (c *CDPClient) deliverResponse(id int64, resp cdpResponse) {
+	c.mu.Lock()
+	ch, ok := c.pending[id]
+	if ok {
+		delete(c.pending, id)
+	}
+	c.mu.Unlock()
+	if ok {
+		ch <- resp
+	}
+}
+
+func (c *CDPClient) removePending(id int64) {
+	c.mu.Lock()
+	delete(c.pending, id)
+	c.mu.Unlock()
+}
+
+func (c *CDPClient) failAllPending(err error) {
+	if err == nil {
+		err = ErrBrowserClosed
+	}
+	c.mu.Lock()
+	if !c.closed {
+		c.closed = true
+		c.closeErr = err
+	}
+	pending := c.pending
+	c.pending = make(map[int64]chan cdpResponse)
+	c.mu.Unlock()
+
+	for _, ch := range pending {
+		ch <- cdpResponse{Err: err}
+	}
+}
+
+func (c *CDPClient) effectiveCloseErr() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.effectiveCloseErrLocked()
+}
+
+func (c *CDPClient) effectiveCloseErrLocked() error {
+	if c.closeErr != nil {
+		return c.closeErr
+	}
+	return ErrBrowserClosed
+}
+
+func isClosedPipeErr(err error) bool {
+	return errors.Is(err, os.ErrClosed) || errors.Is(err, io.ErrClosedPipe)
+}

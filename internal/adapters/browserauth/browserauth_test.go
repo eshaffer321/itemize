@@ -1,0 +1,650 @@
+package browserauth
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func writeNULJSON(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, 0x00)
+	_, err = w.Write(b)
+	return err
+}
+
+func TestCDPClient_PipeFramingLargePayloadsMultiplexAndOverflow(t *testing.T) {
+	// Pair 1: client writes -> peer reads.
+	peerRead, clientWrite, err := os.Pipe()
+	require.NoError(t, err)
+	// Pair 2: peer writes -> client reads.
+	clientRead, peerWrite, err := os.Pipe()
+	require.NoError(t, err)
+
+	client := NewCDPClient(clientRead, clientWrite)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = peerRead.Close()
+		_ = peerWrite.Close()
+	})
+
+	var (
+		mu      sync.Mutex
+		methods []string
+	)
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		br := bufio.NewReaderSize(peerRead, 64*1024)
+		for {
+			frame, rErr := readNullFrame(br, maxCDPMessageBytes)
+			if rErr != nil {
+				return
+			}
+			var req cdpRequest
+			if err := json.Unmarshal(frame, &req); err != nil {
+				continue
+			}
+			mu.Lock()
+			methods = append(methods, req.Method)
+			mu.Unlock()
+
+			switch req.Method {
+			case "Browser.getVersion":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"product":   "Chrome/152.0.0.0",
+						"userAgent": "Mozilla/5.0 Chrome/152.0.0.0",
+					},
+				})
+			case "Target.getTargets":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"targetInfos": []map[string]any{
+							{"targetId": "T1", "type": "page", "url": "https://app.monarch.com/dashboard", "title": "Monarch"},
+						},
+					},
+				})
+			case "Storage.getCookies":
+				// >64 KiB payload to verify multi-chunk NUL frame reassembly.
+				bigVal := strings.Repeat("x", 96*1024)
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"cookies": []map[string]any{
+							{"name": "session_id", "value": bigVal, "domain": ".api.monarch.com", "httpOnly": true, "secure": true},
+						},
+					},
+				})
+			case "Target.attachToTarget":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id":     req.ID,
+					"result": map[string]any{"sessionId": "SID-42"},
+				})
+			case "Custom.echoSession":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id":     req.ID,
+					"result": map[string]any{"echoSession": req.SessionID},
+				})
+			case "Custom.overflowAndReply":
+				// Flood > eventChannelBuffer unread events before replying to the Call.
+				for i := 0; i < eventChannelBuffer+250; i++ {
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"method": "Network.requestWillBeSent",
+						"params": map[string]any{"seq": i},
+					})
+				}
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id":     req.ID,
+					"result": map[string]any{"ok": true},
+				})
+			case "Custom.fail":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id":    req.ID,
+					"error": map[string]any{"code": -32601, "message": "method not found"},
+				})
+			case "Browser.close":
+				_ = writeNULJSON(peerWrite, map[string]any{"id": req.ID, "result": map[string]any{}})
+				return
+			}
+		}
+	}()
+
+	ctx := t.Context()
+
+	ver, err := client.BrowserVersion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "Chrome/152.0.0.0", ver.Product)
+
+	// Multiplexed concurrent Calls (including >64 KiB cookie payload & CallSession).
+	var wg sync.WaitGroup
+	var (
+		gotTargets []TargetInfo
+		gotCookies []Cookie
+		gotSID     string
+		gotEcho    struct {
+			EchoSession string `json:"echoSession"`
+		}
+		err1, err2, err3 error
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		gotTargets, err1 = client.GetTargets(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		gotCookies, err2 = client.GetCookies(ctx)
+	}()
+	go func() {
+		defer wg.Done()
+		gotSID, err3 = client.AttachToTarget(ctx, "T1", true)
+		if err3 == nil {
+			err3 = client.CallSession(ctx, gotSID, "Custom.echoSession", nil, &gotEcho)
+		}
+	}()
+	wg.Wait()
+	require.NoError(t, err1)
+	require.NoError(t, err2)
+	require.NoError(t, err3)
+	require.Len(t, gotTargets, 1)
+	assert.Equal(t, "https://app.monarch.com/dashboard", gotTargets[0].URL)
+	require.Len(t, gotCookies, 1)
+	assert.Len(t, gotCookies[0].Value, 96*1024)
+	assert.Equal(t, "SID-42", gotEcho.EchoSession)
+
+	// Unread Events() overflow MUST NOT deadlock pending Call.
+	var overflowResp struct {
+		OK bool `json:"ok"`
+	}
+	overflowCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	require.NoError(t, client.Call(overflowCtx, "Custom.overflowAndReply", nil, &overflowResp))
+	assert.True(t, overflowResp.OK)
+	assert.GreaterOrEqual(t, client.DroppedEvents(), uint64(250))
+
+	// CDP error returns typed *CDPError.
+	err = client.Call(ctx, "Custom.fail", nil, nil)
+	var cdpErr *CDPError
+	require.ErrorAs(t, err, &cdpErr)
+	assert.Equal(t, -32601, cdpErr.Code)
+	assert.Contains(t, cdpErr.Error(), "method not found")
+	assert.Contains(t, (&CDPError{Code: -32000, Message: "boom", Data: "extra"}).Error(), "extra")
+
+	// Events channel delivers queued events without losing session/method metadata.
+	select {
+	case ev := <-client.Events():
+		assert.Equal(t, "Network.requestWillBeSent", ev.Method)
+		assert.NotEmpty(t, ev.Params)
+	case <-time.After(time.Second):
+		t.Fatal("expected event from Events()")
+	}
+
+	require.NoError(t, client.CloseBrowser(ctx))
+	<-peerDone
+	require.NoError(t, client.Close())
+	<-client.Done()
+	assert.ErrorIs(t, client.Call(ctx, "Browser.getVersion", nil, nil), ErrBrowserClosed)
+
+	// Verify Runtime.enable was never called.
+	mu.Lock()
+	defer mu.Unlock()
+	for _, m := range methods {
+		assert.NotEqual(t, "Runtime.enable", m)
+	}
+}
+
+func TestCDPClient_CallRespectsContextCancellation(t *testing.T) {
+	peerRead, clientWrite, err := os.Pipe()
+	require.NoError(t, err)
+	clientRead, peerWrite, err := os.Pipe()
+	require.NoError(t, err)
+
+	client := NewCDPClient(clientRead, clientWrite)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = peerRead.Close()
+		_ = peerWrite.Close()
+	})
+
+	callCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	err = client.Call(callCtx, "Browser.getVersion", nil, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestCDPClient_FrameCapEnforced(t *testing.T) {
+	peerRead, clientWrite, err := os.Pipe()
+	require.NoError(t, err)
+	clientRead, peerWrite, err := os.Pipe()
+	require.NoError(t, err)
+
+	// Use a small 1 KiB limit to verify the exact maxBytes cap without allocating 64 MiB in CI.
+	client := newCDPClientWithLimit(clientRead, clientWrite, 1024)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = peerRead.Close()
+		_ = peerWrite.Close()
+	})
+
+	go func() {
+		br := bufio.NewReader(peerRead)
+		frame, rErr := readNullFrame(br, maxCDPMessageBytes)
+		if rErr != nil {
+			return
+		}
+		var req cdpRequest
+		_ = json.Unmarshal(frame, &req)
+		oversized := append(bytes.Repeat([]byte("a"), 2048), 0x00)
+		_, _ = peerWrite.Write(oversized)
+	}()
+
+	err = client.Call(t.Context(), "Browser.getVersion", nil, nil)
+	require.ErrorIs(t, err, ErrFrameTooLarge)
+}
+
+func TestCDPClient_GetCookiesFallbackWithoutRuntimeEnable(t *testing.T) {
+	peerRead, clientWrite, err := os.Pipe()
+	require.NoError(t, err)
+	clientRead, peerWrite, err := os.Pipe()
+	require.NoError(t, err)
+
+	client := NewCDPClient(clientRead, clientWrite)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = peerRead.Close()
+		_ = peerWrite.Close()
+	})
+
+	var methods []string
+	var mu sync.Mutex
+	go func() {
+		br := bufio.NewReader(peerRead)
+		for {
+			frame, rErr := readNullFrame(br, maxCDPMessageBytes)
+			if rErr != nil {
+				return
+			}
+			var req cdpRequest
+			_ = json.Unmarshal(frame, &req)
+			mu.Lock()
+			methods = append(methods, req.Method)
+			mu.Unlock()
+			switch req.Method {
+			case "Storage.getCookies":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id":    req.ID,
+					"error": map[string]any{"code": -32601, "message": "Storage.getCookies not supported"},
+				})
+			case "Target.getTargets":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"targetInfos": []map[string]any{{"targetId": "P1", "type": "page", "url": "https://www.amazon.com"}},
+					},
+				})
+			case "Target.attachToTarget":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id":     req.ID,
+					"result": map[string]any{"sessionId": "S-1"},
+				})
+			case "Network.getAllCookies":
+				_ = writeNULJSON(peerWrite, map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"cookies": []map[string]any{{"name": "session-id", "value": "amz-123", "domain": ".amazon.com"}},
+					},
+				})
+			case "Target.detachFromTarget":
+				_ = writeNULJSON(peerWrite, map[string]any{"id": req.ID, "result": map[string]any{}})
+			}
+		}
+	}()
+
+	cookies, err := client.GetCookies(t.Context())
+	require.NoError(t, err)
+	require.Len(t, cookies, 1)
+	assert.Equal(t, "session-id", cookies[0].Name)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Contains(t, methods, "Network.getAllCookies")
+	assert.Contains(t, methods, "Target.detachFromTarget")
+	assert.NotContains(t, methods, "Runtime.enable")
+}
+
+func TestFindChromium_DiscoveryOrderAndExplicitValidation(t *testing.T) {
+	noExec := func(string) bool { return false }
+	noLook := func(string) (string, error) { return "", errors.New("not found") }
+
+	t.Run("macOS prefers Google Chrome before Brave and Arc", func(t *testing.T) {
+		got, err := findChromiumWith("darwin", "", "/Users/test", func(p string) bool {
+			return p == "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" ||
+				p == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+		}, noLook)
+		require.NoError(t, err)
+		assert.Equal(t, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", got)
+	})
+
+	t.Run("macOS falls back to ~/Applications", func(t *testing.T) {
+		got, err := findChromiumWith("darwin", "", "/Users/test", func(p string) bool {
+			return p == "/Users/test/Applications/Arc.app/Contents/MacOS/Arc"
+		}, noLook)
+		require.NoError(t, err)
+		assert.Equal(t, "/Users/test/Applications/Arc.app/Contents/MacOS/Arc", got)
+	})
+
+	t.Run("linux checks PATH in priority order", func(t *testing.T) {
+		got, err := findChromiumWith("linux", "", "/home/test", noExec, func(name string) (string, error) {
+			if name == "chromium" {
+				return "/usr/bin/chromium", nil
+			}
+			return "", errors.New("not found")
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "/usr/bin/chromium", got)
+	})
+
+	t.Run("windows returns ErrBrowserUnsupported", func(t *testing.T) {
+		_, err := findChromiumWith("windows", "", "", noExec, noLook)
+		assert.ErrorIs(t, err, ErrBrowserUnsupported)
+	})
+
+	t.Run("explicit missing path returns ErrBrowserNotFound", func(t *testing.T) {
+		_, err := findChromiumWith("darwin", "/no/such/chrome", "", noExec, noLook)
+		assert.ErrorIs(t, err, ErrBrowserNotFound)
+	})
+
+	t.Run("none installed returns ErrBrowserNotFound", func(t *testing.T) {
+		_, err := findChromiumWith("linux", "", "", noExec, noLook)
+		assert.ErrorIs(t, err, ErrBrowserNotFound)
+	})
+}
+
+func TestBuildChromeArgs_SecurityAndAntiBotInvariants(t *testing.T) {
+	args, err := buildChromeArgs("/tmp/profile", LaunchOptions{
+		StartURL: "https://app.monarch.com",
+		Headless: true,
+	})
+	require.NoError(t, err)
+
+	joined := strings.Join(args, " ")
+	assert.Contains(t, joined, "--user-data-dir=/tmp/profile")
+	assert.Contains(t, joined, "--remote-debugging-pipe")
+	assert.Contains(t, joined, "--disable-blink-features=AutomationControlled")
+	assert.Contains(t, joined, "--headless=new")
+	assert.Contains(t, joined, "https://app.monarch.com")
+	assert.NotContains(t, joined, "--remote-debugging-port")
+	assert.NotContains(t, joined, "--enable-automation")
+	assert.NotContains(t, joined, "--remote-allow-origins")
+
+	_, err = buildChromeArgs("/tmp/profile", LaunchOptions{StartURL: "--bad-flag"})
+	require.Error(t, err)
+}
+
+func TestCleanStaleChromiumSingletons_HandlesRegularFileDeadAndLivePID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		require.NoError(t, CleanStaleChromiumSingletons(t.TempDir()))
+		return
+	}
+
+	t.Run("regular file SingletonLock returns nil via errors.Is EINVAL", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "SingletonLock"), []byte("not-a-symlink"), 0o600))
+		require.NoError(t, CleanStaleChromiumSingletons(dir))
+		assert.FileExists(t, filepath.Join(dir, "SingletonLock"))
+	})
+
+	t.Run("removes markers for dead PID and keeps markers for live PID", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.Symlink("host-999999", filepath.Join(dir, "SingletonLock")))
+		require.NoError(t, os.Symlink("/tmp/sock", filepath.Join(dir, "SingletonSocket")))
+		require.NoError(t, os.Symlink("cookie", filepath.Join(dir, "SingletonCookie")))
+
+		orig := chromiumProcessExists
+		chromiumProcessExists = func(pid int) bool { return pid == 12345 }
+		t.Cleanup(func() { chromiumProcessExists = orig })
+
+		require.NoError(t, CleanStaleChromiumSingletons(dir))
+		assert.NoFileExists(t, filepath.Join(dir, "SingletonLock"))
+		assert.NoFileExists(t, filepath.Join(dir, "SingletonSocket"))
+		assert.NoFileExists(t, filepath.Join(dir, "SingletonCookie"))
+
+		require.NoError(t, os.Symlink("host-12345", filepath.Join(dir, "SingletonLock")))
+		require.NoError(t, CleanStaleChromiumSingletons(dir))
+		assert.FileExists(t, filepath.Join(dir, "SingletonLock"))
+	})
+
+	t.Run("processExists detects current process and rejects non-positive PIDs", func(t *testing.T) {
+		assert.True(t, processExists(os.Getpid()))
+		assert.False(t, processExists(0))
+		assert.False(t, processExists(-1))
+	})
+}
+
+const helperMockChromeEnv = "ITEMIZE_TEST_MOCK_CHROME_MODE"
+
+// TestHelperMockChromiumProcess acts as a fake Chromium binary speaking CDP
+// over FD 3/4 when ITEMIZE_TEST_MOCK_CHROME_MODE is set.
+func TestHelperMockChromiumProcess(t *testing.T) {
+	mode := os.Getenv(helperMockChromeEnv)
+	if mode == "" {
+		return
+	}
+
+	switch mode {
+	case "early-exit":
+		_, _ = fmt.Fprintln(os.Stderr, "simulated chrome startup crash")
+		os.Exit(2)
+	case "hang-handshake":
+		_, _ = fmt.Fprintln(os.Stderr, "stalled before pipe ready")
+		time.Sleep(10 * time.Second)
+		os.Exit(0)
+	case "stderr-flood", "normal", "ignore-close":
+		// Verify FD 3 (in) and FD 4 (out) are wired and no forbidden flags are passed.
+		for _, arg := range os.Args {
+			if strings.HasPrefix(arg, "--remote-debugging-port") ||
+				arg == "--enable-automation" ||
+				strings.HasPrefix(arg, "--remote-allow-origins") {
+				_, _ = fmt.Fprintf(os.Stderr, "forbidden flag passed: %s\n", arg)
+				os.Exit(3)
+			}
+		}
+		if mode == "stderr-flood" {
+			// Write >256 KiB to stderr (exceeding 64 KiB pipe buffers) to verify non-blocking drain.
+			chunk := strings.Repeat("E", 4096) + "\n"
+			for i := 0; i < 70; i++ {
+				_, _ = os.Stderr.WriteString(chunk)
+			}
+			_, _ = os.Stderr.WriteString("STDERR_TAIL_SENTINEL\n")
+		}
+
+		in := os.NewFile(3, "cdp-in")
+		out := os.NewFile(4, "cdp-out")
+		br := bufio.NewReader(in)
+		for {
+			frame, err := readNullFrame(br, maxCDPMessageBytes)
+			if err != nil {
+				os.Exit(0)
+			}
+			var req cdpRequest
+			if err := json.Unmarshal(frame, &req); err != nil {
+				continue
+			}
+			switch req.Method {
+			case "Browser.getVersion":
+				_ = writeNULJSON(out, map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"product":   "Chrome/152.0.6778.0",
+						"userAgent": "Mozilla/5.0 Chrome/152.0.6778.0 Safari/537.36",
+					},
+				})
+			case "Target.getTargets":
+				_ = writeNULJSON(out, map[string]any{
+					"id": req.ID,
+					"result": map[string]any{
+						"targetInfos": []map[string]any{
+							{"targetId": "T-launch", "type": "page", "url": "https://app.monarch.com/dashboard"},
+						},
+					},
+				})
+			case "Browser.close":
+				_ = writeNULJSON(out, map[string]any{"id": req.ID, "result": map[string]any{}})
+				if mode == "ignore-close" {
+					// Stay alive until process-group SIGTERM/SIGKILL arrives.
+					time.Sleep(10 * time.Second)
+				}
+				os.Exit(0)
+			}
+		}
+	}
+}
+
+func makeMockChromeWrapper(t *testing.T, mode string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	require.NoError(t, err)
+	script := filepath.Join(t.TempDir(), "mock-chrome.sh")
+	body := fmt.Sprintf("#!/bin/sh\nexport %s=%s\nexec %q -test.run=^TestHelperMockChromiumProcess$ -- \"$@\"\n",
+		helperMockChromeEnv, mode, exe)
+	require.NoError(t, os.WriteFile(script, []byte(body), 0o700))
+	return script
+}
+
+func TestLaunch_PipeHandshakeStderrSaturationOwnsProfileAndTeardown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		_, err := Launch(t.Context(), LaunchOptions{Ephemeral: true})
+		assert.ErrorIs(t, err, ErrBrowserUnsupported)
+		return
+	}
+
+	t.Run("rejects Ephemeral with non-empty ProfileDir (ownsProfileDir guard)", func(t *testing.T) {
+		callerDir := t.TempDir()
+		marker := filepath.Join(callerDir, "keep-me")
+		require.NoError(t, os.WriteFile(marker, []byte("precious"), 0o600))
+
+		_, err := Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "normal"),
+			Ephemeral:  true,
+			ProfileDir: callerDir,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ProfileDir must be empty")
+		assert.FileExists(t, marker)
+	})
+
+	t.Run("ephemeral session creates 0700 dir, drains >256KiB stderr, and removes owned dir on Close", func(t *testing.T) {
+		sess, err := Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "stderr-flood"),
+			StartURL:   "https://app.monarch.com",
+			Ephemeral:  true,
+			ReadyWait:  5 * time.Second,
+			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "Chrome/152.0.6778.0", sess.Version().Product)
+		assert.Greater(t, sess.PID(), 0)
+		// Wait briefly for the async stderr drain goroutine to copy the final sentinel while Chrome is still alive.
+		assert.Eventually(t, func() bool {
+			return strings.Contains(sess.StderrTail(), "STDERR_TAIL_SENTINEL")
+		}, 2*time.Second, 10*time.Millisecond)
+		assert.LessOrEqual(t, len(sess.StderrTail()), defaultStderrRingSize)
+
+		targets, tErr := sess.CDP().GetTargets(t.Context())
+		require.NoError(t, tErr)
+		require.Len(t, targets, 1)
+		assert.Equal(t, "https://app.monarch.com/dashboard", targets[0].URL)
+
+		profileDir := sess.ProfileDir()
+		info, statErr := os.Stat(profileDir)
+		require.NoError(t, statErr)
+		assert.Equal(t, os.FileMode(0o700), info.Mode().Perm())
+
+		require.NoError(t, sess.Close())
+		// Close is idempotent.
+		require.NoError(t, sess.Close())
+		_, statErr = os.Stat(profileDir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("rejects persistent launch with empty ProfileDir and handles ReadyWait timeout cleanly", func(t *testing.T) {
+		_, err := Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "normal"),
+			Ephemeral:  false,
+			ProfileDir: "",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "ProfileDir is required")
+
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = Launch(canceledCtx, LaunchOptions{Ephemeral: true})
+		require.ErrorIs(t, err, context.Canceled)
+
+		_, err = Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "hang-handshake"),
+			Ephemeral:  true,
+			ReadyWait:  150 * time.Millisecond,
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pipe handshake failed")
+	})
+
+	t.Run("persistent session preserves caller ProfileDir on Close and falls back to process-group kill", func(t *testing.T) {
+		profileDir := filepath.Join(t.TempDir(), "persistent-amazon")
+		require.NoError(t, os.MkdirAll(profileDir, 0o700))
+		marker := filepath.Join(profileDir, "Preferences")
+		require.NoError(t, os.WriteFile(marker, []byte("{}"), 0o600))
+
+		sess, err := Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "ignore-close"),
+			StartURL:   "https://www.amazon.com/gp/css/order-history",
+			ProfileDir: profileDir,
+			Ephemeral:  false,
+			ReadyWait:  5 * time.Second,
+		})
+		require.NoError(t, err)
+		sess.closeGrace = 100 * time.Millisecond
+
+		require.NoError(t, sess.Close())
+		select {
+		case <-sess.Done():
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected process to exit after process-group termination")
+		}
+		assert.FileExists(t, marker, "persistent ProfileDir must never be deleted on Close")
+	})
+
+	t.Run("early exit fails immediately during ReadyWait with stderr context", func(t *testing.T) {
+		started := time.Now()
+		_, err := Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "early-exit"),
+			Ephemeral:  true,
+			ReadyWait:  15 * time.Second,
+		})
+		require.ErrorIs(t, err, ErrBrowserClosed)
+		assert.Contains(t, err.Error(), "simulated chrome startup crash")
+		assert.Less(t, time.Since(started), 3*time.Second)
+	})
+}
