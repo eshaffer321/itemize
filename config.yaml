@@ -87,10 +87,16 @@ claude_cli:
   binary: "${CLAUDE_CLI_BINARY}"
   model: "${CLAUDE_CLI_MODEL}"
 
+# Local Antigravity CLI configuration — used when CATEGORIZER_PROVIDER=agy-cli
+# (invokes your local `agy` CLI binary without an API key).
+agy_cli:
+  binary: "${AGY_CLI_BINARY}"
+  model: "${AGY_CLI_MODEL}"
+
 # Categorizer backend selection.
 # Leave provider empty to auto-detect from configured API keys, custom openai.base_url, or saved auth-store credentials.
 # Set to "openai", "openai-decisions", "chatgpt", "openrouter", "anthropic", "gemini",
-# "claude-cli", "ollama", or "lmstudio" to force a specific backend.
+# "claude-cli", "agy-cli", "ollama", or "lmstudio" to force a specific backend.
 categorizer:
   provider: "${CATEGORIZER_PROVIDER}"
   # review_threshold: 0.75  # Optional override in (0, 1] (CATEGORIZER_REVIEW_THRESHOLD; defaults: 0.46/0.70 for openai-decisions, 0.75 for chat)

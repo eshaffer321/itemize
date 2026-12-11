@@ -36,6 +36,7 @@ type Config struct {
 	Anthropic      AnthropicConfig     `yaml:"anthropic"`
 	Gemini         GeminiConfig        `yaml:"gemini"`
 	ClaudeCLI      ClaudeCLIConfig     `yaml:"claude_cli"`
+	AgyCLI         AgyCLIConfig        `yaml:"agy_cli"`
 	Categorizer    CategorizerConfig   `yaml:"categorizer"`
 	Storage        StorageConfig       `yaml:"storage"`
 	Observability  ObservabilityConfig `yaml:"observability"`
@@ -124,11 +125,17 @@ type ClaudeCLIConfig struct {
 	Model  string `yaml:"model"`
 }
 
+// AgyCLIConfig holds local Antigravity CLI subprocess configuration.
+type AgyCLIConfig struct {
+	Binary string `yaml:"binary"`
+	Model  string `yaml:"model"`
+}
+
 // CategorizerConfig selects which LLM backend the categorizer uses and how
 // items are categorized. Provider may be "openai", "openai-decisions",
-// "chatgpt", "openrouter", "anthropic", "gemini", "claude-cli", "ollama",
-// "lmstudio", or "" (auto-detect from configured API keys, custom OpenAI
-// base_url, or saved auth-store credentials).
+// "chatgpt", "openrouter", "anthropic", "gemini", "claude-cli", "agy-cli",
+// "ollama", "lmstudio", or "" (auto-detect from configured API keys, custom
+// OpenAI base_url, or saved auth-store credentials).
 type CategorizerConfig struct {
 	Provider           string               `yaml:"provider"`
 	CacheEnabled       *bool                `yaml:"cache_enabled"`
@@ -434,6 +441,10 @@ func LoadFromEnv() *Config {
 			Binary: strings.TrimSpace(os.Getenv("CLAUDE_CLI_BINARY")),
 			Model:  strings.TrimSpace(os.Getenv("CLAUDE_CLI_MODEL")),
 		},
+		AgyCLI: AgyCLIConfig{
+			Binary: strings.TrimSpace(os.Getenv("AGY_CLI_BINARY")),
+			Model:  strings.TrimSpace(os.Getenv("AGY_CLI_MODEL")),
+		},
 		Categorizer: CategorizerConfig{
 			Provider: strings.TrimSpace(os.Getenv("CATEGORIZER_PROVIDER")),
 		},
@@ -489,7 +500,8 @@ func LoadOrEnv() *Config {
 // OPENAI_DECISIONS_MODEL, OPENAI_BASE_URL, CHATGPT_MODEL, OPENROUTER_API_KEY,
 // OPENROUTER_MODEL, ANTHROPIC_API_KEY (CLAUDE_API_KEY), ANTHROPIC_MODEL,
 // GEMINI_API_KEY, GEMINI_MODEL, CLAUDE_CLI_BINARY, CLAUDE_CLI_MODEL,
-// CATEGORIZER_PROVIDER, CATEGORIZER_REVIEW_THRESHOLD, CATEGORIZER_EXPLICIT_REVIEW,
+// AGY_CLI_BINARY, AGY_CLI_MODEL, CATEGORIZER_PROVIDER,
+// CATEGORIZER_REVIEW_THRESHOLD, CATEGORIZER_EXPLICIT_REVIEW,
 // MONARCH_COOKIE, MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR,
 // MONARCH_REVIEW_LOW_CONFIDENCE, and MONARCH_INCLUDE_ORDER_LINKS environment
 // variables override config.yaml values.
@@ -543,6 +555,12 @@ func LoadOrEnv_WithPath(path string) *Config {
 		}
 		if val, ok := os.LookupEnv("CLAUDE_CLI_MODEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.ClaudeCLI.Model = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("AGY_CLI_BINARY"); ok && strings.TrimSpace(val) != "" {
+			cfg.AgyCLI.Binary = strings.TrimSpace(val)
+		}
+		if val, ok := os.LookupEnv("AGY_CLI_MODEL"); ok && strings.TrimSpace(val) != "" {
+			cfg.AgyCLI.Model = strings.TrimSpace(val)
 		}
 		if val, ok := os.LookupEnv("CATEGORIZER_PROVIDER"); ok && strings.TrimSpace(val) != "" {
 			cfg.Categorizer.Provider = strings.TrimSpace(val)

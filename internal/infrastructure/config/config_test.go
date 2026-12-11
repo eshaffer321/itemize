@@ -33,6 +33,9 @@ func TestLoadFromYAML(t *testing.T) {
 	dec.KnownFields(true)
 	require.NoError(t, dec.Decode(&strictCfg), "checked-in config.yaml must contain only live Config fields")
 
+	t.Setenv("AGY_CLI_BINARY", "/opt/bin/agy-test")
+	t.Setenv("AGY_CLI_MODEL", "gemini-4-test")
+
 	cfg, err := Load(configPath)
 	require.NoError(t, err)
 	require.NotNil(t, cfg)
@@ -40,6 +43,8 @@ func TestLoadFromYAML(t *testing.T) {
 	assert.Equal(t, "monarch_sync.db", cfg.Storage.DatabasePath)
 	assert.Equal(t, "gpt-6-luna", cfg.OpenAI.Model)
 	assert.Equal(t, "claude-haiku-4-5", cfg.Anthropic.Model)
+	assert.Equal(t, "/opt/bin/agy-test", cfg.AgyCLI.Binary)
+	assert.Equal(t, "gemini-4-test", cfg.AgyCLI.Model)
 	assert.Equal(t, "#4A90D9", cfg.Monarch.SyncTagColor)
 	assert.True(t, cfg.Monarch.IsReviewLowConfidenceEnabled())
 	assert.True(t, cfg.Monarch.IsIncludeOrderLinksEnabled())
@@ -455,6 +460,9 @@ openai:
 claude_cli:
   binary: "/usr/local/bin/claude"
   model: "haiku"
+agy_cli:
+  binary: "/usr/local/bin/agy"
+  model: "gemini-4-hydrogen-low"
 categorizer:
   provider: "openai"
 `
@@ -464,6 +472,8 @@ categorizer:
 	t.Setenv("OPENAI_BASE_URL", "")
 	t.Setenv("CLAUDE_CLI_BINARY", "")
 	t.Setenv("CLAUDE_CLI_MODEL", "")
+	t.Setenv("AGY_CLI_BINARY", "")
+	t.Setenv("AGY_CLI_MODEL", "")
 	t.Setenv("CATEGORIZER_PROVIDER", "")
 
 	cfg, err := Load(configPath)
@@ -472,26 +482,34 @@ categorizer:
 	assert.Equal(t, "http://localhost:11434/v1", cfg.OpenAI.BaseURL)
 	assert.Equal(t, "/usr/local/bin/claude", cfg.ClaudeCLI.Binary)
 	assert.Equal(t, "haiku", cfg.ClaudeCLI.Model)
+	assert.Equal(t, "/usr/local/bin/agy", cfg.AgyCLI.Binary)
+	assert.Equal(t, "gemini-4-hydrogen-low", cfg.AgyCLI.Model)
 	assert.Equal(t, "openai", cfg.Categorizer.Provider)
 
 	// Env overrides config.yaml while preserving YAML-only fields
 	t.Setenv("OPENAI_BASE_URL", "http://127.0.0.1:1234/v1")
 	t.Setenv("CLAUDE_CLI_BINARY", "/opt/bin/claude")
 	t.Setenv("CLAUDE_CLI_MODEL", "sonnet")
-	t.Setenv("CATEGORIZER_PROVIDER", "claude-cli")
+	t.Setenv("AGY_CLI_BINARY", "/opt/bin/agy")
+	t.Setenv("AGY_CLI_MODEL", "gemini-4-neon")
+	t.Setenv("CATEGORIZER_PROVIDER", "agy-cli")
 	overridden := LoadOrEnv_WithPath(configPath)
 	assert.Equal(t, "yaml-only.db", overridden.Storage.DatabasePath)
 	assert.Equal(t, "http://127.0.0.1:1234/v1", overridden.OpenAI.BaseURL)
 	assert.Equal(t, "/opt/bin/claude", overridden.ClaudeCLI.Binary)
 	assert.Equal(t, "sonnet", overridden.ClaudeCLI.Model)
-	assert.Equal(t, "claude-cli", overridden.Categorizer.Provider)
+	assert.Equal(t, "/opt/bin/agy", overridden.AgyCLI.Binary)
+	assert.Equal(t, "gemini-4-neon", overridden.AgyCLI.Model)
+	assert.Equal(t, "agy-cli", overridden.Categorizer.Provider)
 
 	// LoadFromEnv picks up the same env vars
 	fromEnv := LoadFromEnv()
 	assert.Equal(t, "http://127.0.0.1:1234/v1", fromEnv.OpenAI.BaseURL)
 	assert.Equal(t, "/opt/bin/claude", fromEnv.ClaudeCLI.Binary)
 	assert.Equal(t, "sonnet", fromEnv.ClaudeCLI.Model)
-	assert.Equal(t, "claude-cli", fromEnv.Categorizer.Provider)
+	assert.Equal(t, "/opt/bin/agy", fromEnv.AgyCLI.Binary)
+	assert.Equal(t, "gemini-4-neon", fromEnv.AgyCLI.Model)
+	assert.Equal(t, "agy-cli", fromEnv.Categorizer.Provider)
 }
 
 func TestCategorizerConfig_MaxFewShotExamplesYAML(t *testing.T) {

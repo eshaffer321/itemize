@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -1532,19 +1533,19 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 	})
 
 	t.Run("selects claude-cli and falls back to unknown on invalid provider", func(t *testing.T) {
-		t.Setenv("OPENAI_API_KEY", "")
-		t.Setenv("OPENAI_APIKEY", "")
-		t.Setenv("OPENAI_BASE_URL", "")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
-		t.Setenv("CATEGORIZER_PROVIDER", "")
+		clearCLIAuthLLMEnv(t)
 
 		cliMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
 		}, "single", "walmart", "", SyncFlags{})
 		assert.Equal(t, "claude-cli", cliMeta.LLMProvider)
+
+		agyMeta := buildSyncTelemetryMeta(&config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
+		}, "single", "walmart", "", SyncFlags{})
+		if runtime.GOOS != "windows" {
+			assert.Equal(t, "agy-cli", agyMeta.LLMProvider)
+		}
 
 		unknownMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "bogus"},

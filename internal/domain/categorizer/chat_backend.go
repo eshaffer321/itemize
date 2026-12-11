@@ -38,7 +38,7 @@ type Choice struct {
 }
 
 // ChatClient is the chat-completions adapter interface wrapped by ChatBackend.
-// Concrete implementations live in internal/adapters/clients/{openai,anthropic,claudecli}.
+// Concrete implementations live in internal/adapters/clients/{openai,openrouter,anthropic,claudecli,agycli}.
 type ChatClient interface {
 	CreateChatCompletion(ctx context.Context, request ChatCompletionRequest) (*ChatCompletionResponse, error)
 }

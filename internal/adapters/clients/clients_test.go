@@ -11,12 +11,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	agycliclient "github.com/eshaffer321/itemize/internal/adapters/clients/agycli"
 	anthropicclient "github.com/eshaffer321/itemize/internal/adapters/clients/anthropic"
 	claudecliclient "github.com/eshaffer321/itemize/internal/adapters/clients/claudecli"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	openrouterclient "github.com/eshaffer321/itemize/internal/adapters/clients/openrouter"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -47,6 +49,7 @@ func clearLLMEnv(t *testing.T) {
 		"GEMINI_API_KEY", "GEMINI_MODEL",
 		"CATEGORIZER_PROVIDER", "CATEGORIZER_REVIEW_THRESHOLD", "CATEGORIZER_EXPLICIT_REVIEW",
 		"CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
+		"AGY_CLI_BINARY", "AGY_CLI_MODEL",
 	} {
 		t.Setenv(k, "")
 	}
@@ -585,6 +588,48 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 		cc, ok := raw.(*claudecliclient.Client)
 		require.True(t, ok)
 		assert.Equal(t, "/opt/bin/claude", cc.Binary())
+	})
+
+	t.Run("explicit agy-cli requires no API key, defaults model to default, and respects overrides", func(t *testing.T) {
+		clearLLMEnv(t)
+		store := credentials.NewStore(credentials.StoreOptions{
+			FilePath:  filepath.Join(t.TempDir(), "credentials.json"),
+			ForceFile: true,
+			GOOS:      "linux",
+		})
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{Provider: "  AGY-CLI  "},
+		}
+
+		backend, warnings, _, err := SelectBackendWithStore(cfg, store, discardLogger())
+		require.NoError(t, err)
+		diag, ok := backend.(*chatDiagnosticBackend)
+		require.True(t, ok)
+		info := backend.Info()
+		assert.Equal(t, "agy-cli", info.Provider)
+		assert.Equal(t, defaultAgyCLIModel, info.Model)
+		assert.Empty(t, warnings)
+		ac, ok := diag.raw.(*agycliclient.Client)
+		require.True(t, ok)
+		assert.Equal(t, agycliclient.DefaultBinary, ac.Binary())
+
+		t.Setenv("CATEGORIZER_PROVIDER", "agy-cli")
+		t.Setenv("AGY_CLI_MODEL", "gemini-4-hydrogen-low")
+		t.Setenv("AGY_CLI_BINARY", "/opt/bin/agy")
+		backendOverride, warningsOverride, _, err := SelectBackendWithStore(&config.Config{
+			OpenAI:    config.OpenAIConfig{APIKey: "sk-open"},
+			Anthropic: config.AnthropicConfig{APIKey: "sk-anth"},
+		}, store, discardLogger())
+		require.NoError(t, err)
+		diagOverride, ok := backendOverride.(*chatDiagnosticBackend)
+		require.True(t, ok)
+		infoOverride := backendOverride.Info()
+		assert.Equal(t, "agy-cli", infoOverride.Provider)
+		assert.Equal(t, "gemini-4-hydrogen-low", infoOverride.Model)
+		assert.Empty(t, warningsOverride)
+		acOverride, ok := diagOverride.raw.(*agycliclient.Client)
+		require.True(t, ok)
+		assert.Equal(t, "/opt/bin/agy", acOverride.Binary())
 	})
 
 	t.Run("IsCustomOpenAIBaseURL distinguishes custom from default OpenAI endpoints", func(t *testing.T) {
