@@ -264,7 +264,9 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 			})
 			code, stdout, stderr := runTestCLI(t, r, []string{command}, "")
 			assert.Equal(t, ExitCodeOK, code)
-			assert.True(t, strings.HasPrefix(stdout, "Usage: itemize <command> [flags]"))
+			var want bytes.Buffer
+			PrintUsage(&want)
+			assert.Equal(t, want.String(), stdout)
 			assert.Empty(t, stderr)
 		})
 	}
@@ -277,6 +279,29 @@ func TestRouter_TopLevelDispatch(t *testing.T) {
 		assert.Contains(t, stdout, "Usage: itemize <command> [flags]")
 		assert.Empty(t, stderr)
 	})
+}
+
+type failingUsageWriter struct{}
+
+func (failingUsageWriter) Write([]byte) (int, error) {
+	return 0, errors.New("usage output unavailable")
+}
+
+func TestRouter_TopLevelHelpWriteFailure(t *testing.T) {
+	for _, command := range []string{"help", "-h", "--help"} {
+		t.Run(command, func(t *testing.T) {
+			r := newTestRouter(t, RouterDeps{
+				LoadConfig: func() *config.Config {
+					t.Fatal("top-level help must not load config")
+					return nil
+				},
+			})
+			var stderr bytes.Buffer
+			code := r.Run(context.Background(), []string{command}, strings.NewReader(""), failingUsageWriter{}, &stderr)
+			assert.Equal(t, ExitCodeError, code)
+			assert.Contains(t, stderr.String(), "usage output unavailable")
+		})
+	}
 }
 
 func TestRouter_Serve(t *testing.T) {
