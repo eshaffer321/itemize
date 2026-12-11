@@ -262,6 +262,14 @@ func TestOrchestrator_Run_AbortsOnFatalAmazonReturnErrorAndDegradesNonFatal(t *t
 		assert.Equal(t, 1, res.PendingCount, "order sync must continue when only Return Center HTTP request timed out")
 	})
 
+	t.Run("context.Canceled from FetchReturns aborts run", func(t *testing.T) {
+		orch := newEnv(t, fmt.Errorf("amazon return-history request failed: %w", context.Canceled))
+		res, err := orch.Run(ctx, Options{DryRun: false, LookbackDays: 14, Account: "personal"})
+		require.Error(t, err)
+		assert.Nil(t, res)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
 	t.Run("expired caller ctx during FetchReturns aborts run", func(t *testing.T) {
 		runCtx := &toggleDeadlineCtx{Context: context.Background()}
 		orch := newEnv(t, fmt.Errorf("amazon return-history request failed: %w", context.DeadlineExceeded))

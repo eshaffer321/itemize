@@ -584,6 +584,30 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		assert.False(t, client.cookiesSaved)
 	})
 
+	t.Run("cancellation during empty FetchOrders aborts without saving cookies", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &fakeAmazonClient{
+			onFetchOrders: func() {
+				cancel()
+			},
+		}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+
+		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Nil(t, orders)
+		assert.False(t, client.cookiesSaved)
+
+		// Empty result with a live context still succeeds and saves cookies.
+		liveClient := &fakeAmazonClient{}
+		liveProvider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, liveClient)
+		liveOrders, err := liveProvider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		require.NoError(t, err)
+		assert.Empty(t, liveOrders)
+		assert.True(t, liveClient.cookiesSaved)
+		assert.Nil(t, FatalFetchError(context.Background(), nil))
+	})
+
 	t.Run("cancellation during sole order transaction fetch aborts without saving cookies", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		client := &fakeAmazonClient{
@@ -861,6 +885,7 @@ type fakeAmazonClient struct {
 	orders                   []*amazongo.Order
 	transactionsByOrderID    map[string][]*amazongo.Transaction
 	fetchOrdersErr           error
+	onFetchOrders            func()
 	fetchTransactionsErr     error
 	fetchTransactionsErrByID map[string]error
 	onFetchTransactions      func(orderID string)
@@ -899,6 +924,9 @@ func writeAmazonCookieFile(t *testing.T, path string, cookies []*amazongo.Cookie
 
 func (f *fakeAmazonClient) FetchOrders(_ context.Context, opts amazongo.FetchOptions) ([]*amazongo.Order, error) {
 	f.fetchOptions = opts
+	if f.onFetchOrders != nil {
+		f.onFetchOrders()
+	}
 	return f.orders, f.fetchOrdersErr
 }
 

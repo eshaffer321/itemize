@@ -29,6 +29,33 @@ func IsBlockedError(err error) bool {
 	return errors.Is(err, amazongo.ErrBlocked)
 }
 
+// FatalFetchError returns a non-nil error when err represents an Amazon
+// sign-in requirement, throttling/block, or caller cancellation/deadline so
+// callers abort the sync instead of degrading to per-order or non-order errors.
+// Per-request HTTP timeouts while ctx is still live return nil.
+func FatalFetchError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if IsSignInRequiredError(err) || IsBlockedError(err) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if ctxErr := contextErr(ctx); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return err
+		}
+		return ctxErr
+	}
+	return nil
+}
+
+func contextErr(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	return ctx.Err()
+}
+
 // validProfilePattern matches alphanumeric, dash, and underscore characters only.
 var validProfilePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 var chromeVersionPattern = regexp.MustCompile(`^\d+\.\d+\.\d+\.\d+$`)
@@ -144,10 +171,8 @@ func (p *Provider) DisplayName() string {
 
 // FetchOrders fetches orders from Amazon within the specified date range.
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := contextErr(ctx); err != nil {
+		return nil, err
 	}
 
 	p.logger.Info("fetching orders",
@@ -173,6 +198,9 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	if err != nil {
 		return nil, p.wrapClientError(ctx, "failed to fetch Amazon orders", err)
 	}
+	if err := contextErr(ctx); err != nil {
+		return nil, err
+	}
 
 	orders := make([]providers.Order, 0, len(amazonOrders))
 	for _, amazonOrder := range amazonOrders {
@@ -195,10 +223,8 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 // GetOrderDetails fetches details for a specific order.
 func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (providers.Order, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := contextErr(ctx); err != nil {
+		return nil, err
 	}
 
 	client, err := p.getClient()
@@ -224,10 +250,8 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 }
 
 func (p *Provider) buildOrderWithTransactions(ctx context.Context, client amazonClient, amazonOrder *amazongo.Order) (*Order, error) {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
+	if err := contextErr(ctx); err != nil {
+		return nil, err
 	}
 
 	transactions, err := client.FetchTransactions(ctx, amazonOrder.ID)
@@ -239,10 +263,8 @@ func (p *Provider) buildOrderWithTransactions(ctx context.Context, client amazon
 			slog.String("order_id", amazonOrder.ID),
 			slog.String("error", err.Error()))
 		transactions = nil
-	} else if ctx != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
-		}
+	} else if ctxErr := contextErr(ctx); ctxErr != nil {
+		return nil, ctxErr
 	}
 
 	parsedOrder := convertGoOrder(amazonOrder, transactions)
@@ -413,20 +435,17 @@ func (p *Provider) blockedError(err error) error {
 }
 
 func (p *Provider) fatalFetchError(ctx context.Context, err error) error {
-	switch {
-	case IsSignInRequiredError(err):
-		return p.authCheckError(err)
-	case IsBlockedError(err):
-		return p.blockedError(err)
-	case errors.Is(err, context.Canceled):
-		return err
-	case ctx != nil && ctx.Err() != nil:
-		if errors.Is(err, ctx.Err()) {
-			return err
-		}
-		return ctx.Err()
-	default:
+	fatal := FatalFetchError(ctx, err)
+	if fatal == nil {
 		return nil
+	}
+	switch {
+	case IsSignInRequiredError(fatal):
+		return p.authCheckError(fatal)
+	case IsBlockedError(fatal):
+		return p.blockedError(fatal)
+	default:
+		return fatal
 	}
 }
 

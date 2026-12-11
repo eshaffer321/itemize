@@ -198,6 +198,9 @@ func (p *Provider) FetchReturns(ctx context.Context) ([]ReturnRecord, error) {
 // breakdown whenever its refund rows cannot be identified with certainty.
 // Fatal session, block, or cancellation errors abort immediately.
 func (p *Provider) attachRefundTenders(ctx context.Context, returns []ReturnRecord) error {
+	if err := contextErr(ctx); err != nil {
+		return err
+	}
 	byOrder := make(map[string][]int)
 	orderIDs := make([]string, 0)
 	for i := range returns {
@@ -214,15 +217,16 @@ func (p *Provider) attachRefundTenders(ctx context.Context, returns []ReturnReco
 	}
 	client, err := p.getClient()
 	if err != nil {
+		if ctxErr := contextErr(ctx); ctxErr != nil {
+			return ctxErr
+		}
 		p.logger.Warn("refund tender breakdown unavailable", slog.String("error", err.Error()))
 		return nil
 	}
 
 	for _, orderID := range orderIDs {
-		if ctx != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+		if err := contextErr(ctx); err != nil {
+			return err
 		}
 		transactions, err := client.FetchTransactions(ctx, orderID)
 		if err != nil {
@@ -234,10 +238,8 @@ func (p *Provider) attachRefundTenders(ctx context.Context, returns []ReturnReco
 				slog.String("error", err.Error()))
 			continue
 		}
-		if ctx != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
+		if err := contextErr(ctx); err != nil {
+			return err
 		}
 		tenders := make([]RefundTender, 0)
 		for _, tx := range transactions {

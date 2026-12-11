@@ -523,6 +523,18 @@ func TestAttachRefundTenders_AbortsOnFatalAndContinuesOnTransient(t *testing.T) 
 		})
 	}
 
+	t.Run("pre-canceled context aborts even when no returns need tender enrichment", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		client := &fakeAmazonClient{}
+		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
+		pendingOnly := []ReturnRecord{{OrderID: "order-pending", RMAID: "RMAP"}}
+
+		err := provider.attachRefundTenders(ctx, pendingOnly)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, client.transactionFetches)
+	})
+
 	t.Run("pre-canceled context aborts before fetching any refund transactions", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()

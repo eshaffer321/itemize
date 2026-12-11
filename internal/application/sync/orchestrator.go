@@ -446,18 +446,9 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 
 	amazonReturns, returnsErr := o.fetchAmazonReturns(ctx)
 	if returnsErr != nil {
-		if amazonprovider.IsSignInRequiredError(returnsErr) ||
-			amazonprovider.IsBlockedError(returnsErr) ||
-			errors.Is(returnsErr, context.Canceled) {
+		if fatalErr := amazonprovider.FatalFetchError(ctx, returnsErr); fatalErr != nil {
 			o.completeFailedRun(1)
-			return nil, returnsErr
-		}
-		if ctx != nil && ctx.Err() != nil {
-			o.completeFailedRun(1)
-			if errors.Is(returnsErr, ctx.Err()) {
-				return nil, returnsErr
-			}
-			return nil, ctx.Err()
+			return nil, fatalErr
 		}
 		result.ErrorCount++
 		result.Errors = append(result.Errors, returnsErr)
