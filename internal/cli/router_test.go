@@ -89,6 +89,10 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunOwners call")
 			return nil
 		},
+		RunInit: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _, _ io.Writer) (InitResult, error) {
+			t.Fatalf("unexpected RunInit call")
+			return InitResult{}, nil
+		},
 		RunAuth: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _, _ io.Writer) error {
 			t.Fatalf("unexpected RunAuth call")
 			return nil
@@ -180,6 +184,9 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunOwners != nil {
 		deps.RunOwners = override.RunOwners
+	}
+	if override.RunInit != nil {
+		deps.RunInit = override.RunInit
 	}
 	if override.RunAuth != nil {
 		deps.RunAuth = override.RunAuth
@@ -1881,6 +1888,73 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 		assert.True(t, payload.OK)
 		assert.Equal(t, 0, initCount, "auth credential command must not initialize telemetry")
 		assert.Equal(t, 0, cmdCount, "auth credential command must not emit CaptureCommand")
+	})
+
+	t.Run("init command enforces flags and TTY before telemetry, emits allowlisted CaptureCommand, and never calls CaptureError", func(t *testing.T) {
+		initCount := 0
+		captureErrCount := 0
+		var captured []telemetry.CommandMeta
+		var runInitResult InitResult
+		var runInitErr error
+		isTTY := false
+
+		r := newTestRouter(t, RouterDeps{
+			IsTerminal: func(io.Reader) bool { return isTTY },
+			InitTelemetry: func() func() {
+				initCount++
+				return func() {}
+			},
+			CaptureError: func(error, string, string) {
+				captureErrCount++
+			},
+			CaptureCommand: func(cmd string, meta telemetry.CommandMeta) {
+				assert.Equal(t, "init", cmd)
+				captured = append(captured, meta)
+			},
+			RunInit: func(context.Context, *config.Config, *slog.Logger, []string, io.Reader, io.Writer, io.Writer) (InitResult, error) {
+				return runInitResult, runInitErr
+			},
+		})
+
+		// 1. -h exits 0 without telemetry.
+		code, _, stderr := runTestCLI(t, r, []string{"init", "-h"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+		assert.Contains(t, stderr, "itemize init [-no-browser]")
+		assert.Zero(t, initCount)
+
+		// 2. Invalid flag and extra positional arg exit 2 without telemetry.
+		code, _, _ = runTestCLI(t, r, []string{"init", "-bogus"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		code, _, _ = runTestCLI(t, r, []string{"init", "extra"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		assert.Zero(t, initCount)
+
+		// 3. Non-TTY exits 1 without telemetry.
+		code, _, stderr = runTestCLI(t, r, []string{"init"}, "")
+		assert.Equal(t, ExitCodeError, code)
+		assert.Contains(t, stderr, initNotTerminalMsg)
+		assert.Zero(t, initCount)
+
+		// 4. TTY configured emits allowlisted provider + outcome and never CaptureError.
+		isTTY = true
+		runInitResult = InitResult{Provider: credentials.ProviderGemini, Outcome: InitOutcomeConfigured}
+		runInitErr = nil
+		code, _, _ = runTestCLI(t, r, []string{"init", "-no-browser"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+		assert.Equal(t, 1, initCount)
+		require.Len(t, captured, 1)
+		assert.Equal(t, map[string]string{"provider": "gemini", "outcome": "configured"}, captured[0].Tags)
+		assert.Zero(t, captureErrCount)
+
+		// 5. TTY failure strips non-allowlisted provider and never calls CaptureError.
+		runInitResult = InitResult{Provider: "sk-secret-value", Outcome: InitOutcomeFailed}
+		runInitErr = errors.New("verification failed")
+		code, _, stderr = runTestCLI(t, r, []string{"init"}, "")
+		assert.Equal(t, ExitCodeError, code)
+		assert.Contains(t, stderr, "verification failed")
+		require.Len(t, captured, 2)
+		assert.Equal(t, map[string]string{"outcome": "failed"}, captured[1].Tags)
+		assert.Zero(t, captureErrCount)
 	})
 }
 

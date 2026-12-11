@@ -18,6 +18,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -46,6 +47,7 @@ type RouterDeps struct {
 	RunLearn            func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
 	RunUndo             func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
 	RunOwners           func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
+	RunInit             func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out, errOut io.Writer) (InitResult, error)
 	RunAuth             func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, out, errOut io.Writer) error
 	RunTargetRefresh    func(ctx context.Context, cfg *config.Config, verbose bool, account string, out io.Writer) error
 	RunTargetSetSession func(ctx context.Context, account string, in io.Reader, out io.Writer) error
@@ -118,6 +120,9 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.RunOwners == nil {
 		deps.RunOwners = defaults.RunOwners
+	}
+	if deps.RunInit == nil {
+		deps.RunInit = defaults.RunInit
 	}
 	if deps.RunAuth == nil {
 		deps.RunAuth = defaults.RunAuth
@@ -424,6 +429,38 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			if sync.IsMonarchAuthError(err) {
 				FprintSyncError(stderr, "", "", "", "", err)
 				return ExitCodeAuth
+			}
+			code := ExitCodeError
+			if isUsageError(err) {
+				code = ExitCodeUsage
+			}
+			return errorCodef(code, stderr, "%v", err)
+		}
+		return ExitCodeOK
+	case "init":
+		if _, err := ParseInitFlags(rest, stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return ExitCodeOK
+			}
+			return errorCodef(ExitCodeUsage, stderr, "%v", err)
+		}
+		if !r.deps.IsTerminal(stdin) {
+			return errorf(stderr, "%s", initNotTerminalMsg)
+		}
+		flush := r.deps.InitTelemetry()
+		defer flush()
+
+		cfg := r.deps.LoadConfig()
+		rootLogger, cleanup := r.deps.NewLogger(cfg, false)
+		defer cleanup()
+
+		res, err := r.deps.RunInit(ctx, cfg, rootLogger, rest, stdin, stdout, stderr)
+		r.deps.CaptureCommand("init", telemetry.CommandMeta{
+			Tags: initTelemetryTags(res, err),
+		})
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return ExitCodeOK
 			}
 			code := ExitCodeError
 			if isUsageError(err) {
@@ -894,6 +931,33 @@ func learnTelemetryTags(flags LearnFlags) map[string]string {
 	return tags
 }
 
+func initTelemetryTags(res InitResult, err error) map[string]string {
+	outcome := res.Outcome
+	switch outcome {
+	case InitOutcomeConfigured, InitOutcomeCanceled, InitOutcomeFailed:
+	default:
+		if err != nil {
+			outcome = InitOutcomeFailed
+		} else {
+			outcome = InitOutcomeCanceled
+		}
+	}
+	tags := map[string]string{
+		"outcome": outcome,
+	}
+	switch p := strings.ToLower(strings.TrimSpace(res.Provider)); p {
+	case credentials.ProviderOllama,
+		credentials.ProviderLMStudio,
+		credentials.ProviderChatGPT,
+		credentials.ProviderOpenRouter,
+		credentials.ProviderAnthropic,
+		credentials.ProviderOpenAI,
+		credentials.ProviderGemini:
+		tags["provider"] = p
+	}
+	return tags
+}
+
 func defaultRouterDeps() RouterDeps {
 	return RouterDeps{
 		LoadConfig: config.LoadOrEnv,
@@ -920,6 +984,7 @@ func defaultRouterDeps() RouterDeps {
 		RunLearn:            RunLearnWithConfig,
 		RunUndo:             RunUndoWithConfig,
 		RunOwners:           RunOwnersWithConfig,
+		RunInit:             RunInitWithConfig,
 		RunAuth:             RunAuthWithConfig,
 		RunTargetRefresh:    RunTargetRefresh,
 		RunTargetSetSession: RunTargetSetSession,

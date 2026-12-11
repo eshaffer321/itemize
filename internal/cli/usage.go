@@ -51,6 +51,8 @@ Commands:
               Revert the most recently processed order
   owners [list|set|clear]
               List or assign Monarch transaction owners to provider accounts
+  init [-no-browser]
+              Interactively set up an AI categorizer provider
   auth [status|login|logout]
               Manage local AI provider credentials in the OS keyring or fallback file
   version     Print version, commit, and build date (also: -version, --version)
