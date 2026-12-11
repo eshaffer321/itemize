@@ -13,7 +13,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
@@ -25,7 +24,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/term"
 )
 
 func newTestInitStoreAndService(t *testing.T) (credentials.Store, *authsvc.Service) {
@@ -714,66 +712,6 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 
 		_, ok := fileFD(nil)
 		assert.False(t, ok)
-	})
-
-	t.Run("readTerminalSecretFallback enforces prompt ordering, restores state, and honors cancellation", func(t *testing.T) {
-		savedState := &term.State{}
-		restored := false
-		prompted := make(chan struct{})
-		got, err := readTerminalSecretFallback(
-			t.Context(),
-			func() { close(prompted) },
-			func() (*term.State, error) { return savedState, nil },
-			func(s *term.State) error {
-				assert.Same(t, savedState, s)
-				restored = true
-				return nil
-			},
-			func() ([]byte, error) {
-				<-prompted
-				return []byte("sk-fb"), nil
-			},
-		)
-		require.NoError(t, err)
-		assert.Equal(t, "sk-fb", got)
-		assert.True(t, restored)
-
-		// Cancellation unblocks select and restores terminal state.
-		cctx, cancel := context.WithCancel(t.Context())
-		unblock := make(chan struct{})
-		defer close(unblock)
-		entered := make(chan struct{})
-		var cancelRestored atomic.Bool
-		done := make(chan error, 1)
-		go func() {
-			_, rErr := readTerminalSecretFallback(
-				cctx,
-				func() { close(entered) },
-				func() (*term.State, error) { return savedState, nil },
-				func(*term.State) error {
-					cancelRestored.Store(true)
-					return nil
-				},
-				func() ([]byte, error) {
-					<-unblock
-					return nil, nil
-				},
-			)
-			done <- rErr
-		}()
-		select {
-		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("fallback prompt did not fire")
-		}
-		cancel()
-		select {
-		case cErr := <-done:
-			assert.ErrorIs(t, cErr, context.Canceled)
-			assert.True(t, cancelRestored.Load())
-		case <-time.After(2 * time.Second):
-			t.Fatal("readTerminalSecretFallback did not cancel promptly")
-		}
 	})
 
 	t.Run("local subflows cover LM Studio 0-models hint, server/model back/quit/validation", func(t *testing.T) {

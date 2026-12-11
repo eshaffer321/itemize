@@ -71,6 +71,8 @@ type BackendSpec struct {
 	ModelEnvVar           string
 	APIKeyYAMLKey         string
 	ModelYAMLKey          string
+	CfgAPIKey             func(cfg *config.Config) string
+	CfgModel              func(cfg *config.Config) string
 	IsConfigured          func(cfg *config.Config) bool
 	IsConfiguredWithStore func(cfg *config.Config, store credentials.Store) bool
 	Build                 func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (DiagnosticBackend, []string, string, error)
@@ -89,6 +91,8 @@ var backendSpecs = []BackendSpec{
 		ModelEnvVar:   "OPENAI_MODEL",
 		APIKeyYAMLKey: "openai.api_key",
 		ModelYAMLKey:  "openai.model",
+		CfgAPIKey:     func(cfg *config.Config) string { return cfg.OpenAI.APIKey },
+		CfgModel:      func(cfg *config.Config) string { return cfg.OpenAI.Model },
 		IsConfigured: func(cfg *config.Config) bool {
 			return hasOpenAIConfigOrEnv(cfg)
 		},
@@ -114,6 +118,8 @@ var backendSpecs = []BackendSpec{
 		ModelEnvVar:   "ANTHROPIC_MODEL",
 		APIKeyYAMLKey: "anthropic.api_key",
 		ModelYAMLKey:  "anthropic.model",
+		CfgAPIKey:     func(cfg *config.Config) string { return cfg.Anthropic.APIKey },
+		CfgModel:      func(cfg *config.Config) string { return cfg.Anthropic.Model },
 		IsConfigured: func(cfg *config.Config) bool {
 			return anthropicAPIKey(cfg) != ""
 		},
@@ -132,6 +138,7 @@ var backendSpecs = []BackendSpec{
 		AutoDetect:   true,
 		ModelEnvVar:  "CHATGPT_MODEL",
 		ModelYAMLKey: "chatgpt.model",
+		CfgModel:     func(cfg *config.Config) string { return cfg.ChatGPT.Model },
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
@@ -151,6 +158,8 @@ var backendSpecs = []BackendSpec{
 		ModelEnvVar:   "OPENROUTER_MODEL",
 		APIKeyYAMLKey: "openrouter.api_key",
 		ModelYAMLKey:  "openrouter.model",
+		CfgAPIKey:     func(cfg *config.Config) string { return cfg.OpenRouter.APIKey },
+		CfgModel:      func(cfg *config.Config) string { return cfg.OpenRouter.Model },
 		IsConfigured: func(cfg *config.Config) bool {
 			return openRouterAPIKey(cfg) != ""
 		},
@@ -171,6 +180,8 @@ var backendSpecs = []BackendSpec{
 		ModelEnvVar:   "GEMINI_MODEL",
 		APIKeyYAMLKey: "gemini.api_key",
 		ModelYAMLKey:  "gemini.model",
+		CfgAPIKey:     func(cfg *config.Config) string { return cfg.Gemini.APIKey },
+		CfgModel:      func(cfg *config.Config) string { return cfg.Gemini.Model },
 		IsConfigured: func(cfg *config.Config) bool {
 			return geminiAPIKey(cfg) != ""
 		},
@@ -234,6 +245,7 @@ var backendSpecs = []BackendSpec{
 		AutoDetect:   false,
 		ModelEnvVar:  "OPENAI_MODEL",
 		ModelYAMLKey: "openai.model",
+		CfgModel:     func(cfg *config.Config) string { return cfg.OpenAI.Model },
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
@@ -255,6 +267,7 @@ var backendSpecs = []BackendSpec{
 		AutoDetect:   false,
 		ModelEnvVar:  "OPENAI_MODEL",
 		ModelYAMLKey: "openai.model",
+		CfgModel:     func(cfg *config.Config) string { return cfg.OpenAI.Model },
 		IsConfigured: func(*config.Config) bool {
 			return false
 		},
@@ -1481,28 +1494,6 @@ func InspectRecordShadow(
 	return out
 }
 
-func specCfgValues(spec BackendSpec, cfg *config.Config) (apiKey, model string) {
-	if cfg == nil {
-		return "", ""
-	}
-	switch spec.Name {
-	case providerOpenAI:
-		return cfg.OpenAI.APIKey, cfg.OpenAI.Model
-	case providerAnthropic:
-		return cfg.Anthropic.APIKey, cfg.Anthropic.Model
-	case providerChatGPT:
-		return "", cfg.ChatGPT.Model
-	case providerOpenRouter:
-		return cfg.OpenRouter.APIKey, cfg.OpenRouter.Model
-	case providerGemini:
-		return cfg.Gemini.APIKey, cfg.Gemini.Model
-	case providerOllama, providerLMStudio:
-		return "", cfg.OpenAI.Model
-	default:
-		return "", ""
-	}
-}
-
 func collectShadowOverrides(cfg *config.Config, saved credentials.Record, expectedModel string, lookupEnv func(string) (string, bool)) (envVars, yamlKeys []string) {
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
@@ -1603,13 +1594,12 @@ func collectShadowOverrides(cfg *config.Config, saved credentials.Record, expect
 			}
 		}
 		for _, spec := range backendSpecs {
-			cfgKey, cfgModel := specCfgValues(spec, cfg)
-			if spec.APIKeyYAMLKey != "" && (!explicitMatchesSaved || spec.Name == saved.Provider) &&
-				strings.TrimSpace(cfgKey) != "" && !envSet(spec.APIKeyEnvVars...) {
+			if spec.APIKeyYAMLKey != "" && spec.CfgAPIKey != nil && (!explicitMatchesSaved || spec.Name == saved.Provider) &&
+				strings.TrimSpace(spec.CfgAPIKey(cfg)) != "" && !envSet(spec.APIKeyEnvVars...) {
 				addYAML(spec.APIKeyYAMLKey)
 			}
-			if spec.Name == saved.Provider && spec.ModelYAMLKey != "" && spec.ModelEnvVar != "" && !envSet(spec.ModelEnvVar) {
-				m := strings.TrimSpace(cfgModel)
+			if spec.Name == saved.Provider && spec.ModelYAMLKey != "" && spec.CfgModel != nil && spec.ModelEnvVar != "" && !envSet(spec.ModelEnvVar) {
+				m := strings.TrimSpace(spec.CfgModel(cfg))
 				ignoreDefaultOpenAIForLocal := isLocalSaved && m == categorizer.DefaultModel
 				if m != "" && !ignoreDefaultOpenAIForLocal && targetModel != "" && m != targetModel {
 					addYAML(spec.ModelYAMLKey)
