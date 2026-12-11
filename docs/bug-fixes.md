@@ -12,6 +12,19 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-11: Allocator rounding test could not fail, leaving the rounding step untested (issue #252)
+
+**Description:**
+`TestAllocate_RoundingAdjustment` (`internal/domain/allocator/prorata_test.go`) used 33.33 + 33.33 + 33.34 against 100.00. The multiplier is exactly 1, there is no remainder, and Step 4 in `prorata.go` (give the rounding remainder to the largest item) never ran: the test passed with Step 4 deleted. The cap branch of Step 4 (drift of 0.10 or more is not adjusted) had no coverage at all.
+
+**Test Case:**
+`internal/domain/allocator/prorata_test.go`: `TestAllocate_RoundingAdjustment` now splits 10.00 across three 10.00 items and asserts the literal 3.34 / 3.33 / 3.33; `TestAllocate_RoundingDriftAtCapIsNotAdjusted` (thirty 1.00 items against 10.00, drift exactly 0.10) and `TestAllocate_RoundingDriftAboveCapIsNotAdjusted` (sixty 1.00 items against 20.00, drift 0.20) pin the no-adjustment behavior.
+
+**Fix Applied:**
+Test-only change. Mutation check: with Step 4 disabled, `TestAllocate_RoundingAdjustment` fails; with the cap raised from 0.10 to 1.00, both drift tests fail. `go test ./internal/domain/allocator/` passes.
+
+**Commit:** test/252-allocator-rounding
+
 ### 2026-12-10: Amazon transaction-fetch failures and mid-run sign-in/throttling reported as "not yet charged" (issue #246)
 
 **Description:**
