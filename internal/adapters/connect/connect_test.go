@@ -125,6 +125,7 @@ func setTestHome(t *testing.T) string {
 }
 
 func TestMonarchConnector_CookieFilteringHostCheckRetryShadowAndPaste(t *testing.T) {
+	setTestHome(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	t.Run("RFC 6265 specificity dedup drops app.monarch.com, non-matching paths, and expired cookies", func(t *testing.T) {
@@ -572,6 +573,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		}
 
 		// Persistent browser validation failure exhausts retries and leaves prior cookie intact.
+		setTestHome(t)
 		t.Setenv("MONARCH_COOKIE", "")
 		store := newTestCredStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
@@ -1050,12 +1052,115 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		specialCredPath := filepath.Join(t.TempDir(), "connect-monarch.lock")
 		require.NoError(t, os.WriteFile(specialCredPath, []byte("precious-creds"), 0o600))
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", specialCredPath)
-		lease, err := acquireConnectLease("monarch:"+specialCredPath, "connect monarch")
+		lease, err := acquireResourceLease(TargetMonarch, specialCredPath, "connect monarch")
 		require.NoError(t, err)
 		lease.Release()
 		afterCred, err := os.ReadFile(specialCredPath)
 		require.NoError(t, err)
 		assert.Equal(t, "precious-creds", string(afterCred))
+
+		// 8. Default credentials path and explicit ITEMIZE_CREDENTIALS_FILE pointing at that
+		// same default path share one cross-process lease.
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", "")
+		defaultCredPath, err := credentials.DefaultCredentialsPath()
+		require.NoError(t, err)
+		defStoreA := credentials.DefaultStore(discardLogger())
+		connDefA := NewMonarchConnector(&config.Config{}, defStoreA, discardLogger())
+		leaseDefA, err := connDefA.acquireCrossProcessLease("connect monarch")
+		require.NoError(t, err)
+
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", defaultCredPath)
+		defStoreB := credentials.DefaultStore(discardLogger())
+		connDefB := NewMonarchConnector(&config.Config{}, defStoreB, discardLogger())
+		assert.ErrorIs(t, connDefB.Disconnect(t.Context(), ""), procguard.ErrLocked)
+		leaseDefA.Release()
+
+		// 9. Injected FileStore preserves lease identity independent of ITEMIZE_CREDENTIALS_FILE
+		// without probing the OS keyring.
+		explicitFile := filepath.Join(t.TempDir(), "explicit-creds.json")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "env-a.json"))
+		fsA := credentials.NewFileStore(explicitFile)
+		connExpA := NewMonarchConnector(&config.Config{}, fsA, discardLogger())
+		leaseExpA, err := connExpA.acquireCrossProcessLease("connect monarch")
+		require.NoError(t, err)
+
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "env-b.json"))
+		fsB := credentials.NewFileStore(explicitFile)
+		connExpB := NewMonarchConnector(&config.Config{}, fsB, discardLogger())
+		assert.ErrorIs(t, connExpB.Disconnect(t.Context(), ""), procguard.ErrLocked)
+		leaseExpA.Release()
+
+		// Keyring-backed fallbackStore must NOT probe the OS keyring when acquiring a lease.
+		var krCalls int
+		krStore := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    &countingKeyring{calls: &krCalls},
+			FilePath:   explicitFile,
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		})
+		connKR := NewMonarchConnector(&config.Config{}, krStore, discardLogger())
+		krLease, err := connKR.acquireCrossProcessLease("connect monarch")
+		require.NoError(t, err)
+		assert.Zero(t, krCalls, "acquireCrossProcessLease must not probe the OS keyring")
+		krLease.Release()
+
+		// 10. Amazon lease identity depends only on the canonical cookie destination,
+		// not on ITEMIZE_CREDENTIALS_FILE, and places zero lock files beside the snapshot.
+		sharedAmzDir := t.TempDir()
+		sharedAmzFile := filepath.Join(sharedAmzDir, "cookies-shared.json")
+		require.NoError(t, ReplaceAmazonCookieSnapshot(sharedAmzFile, []*amazon.Cookie{
+			{Name: "session-id", Value: "s", Domain: ".amazon.com"},
+		}, amazon.BrowserFingerprint{}))
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "env-amz-a.json"))
+		amzLease, err := acquireResourceLease(TargetAmazon, sharedAmzFile, "connect amazon")
+		require.NoError(t, err)
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "env-amz-b.json"))
+		connAmzB := NewAmazonConnector(&config.Config{
+			Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: sharedAmzFile}},
+		}, discardLogger())
+		assert.ErrorIs(t, connAmzB.Disconnect(t.Context(), ""), procguard.ErrLocked)
+		entries, err := os.ReadDir(sharedAmzDir)
+		require.NoError(t, err)
+		assert.Len(t, entries, 1, "snapshot directory must not contain lease files")
+		amzLease.Release()
+
+		// 11. Custom Amazon Disconnect refuses empty directories and non-snapshot regular files,
+		// preserving data at mistaken cookie_file paths, while still removing genuine snapshots.
+		emptyDirTarget := filepath.Join(t.TempDir(), "empty-dir")
+		require.NoError(t, os.MkdirAll(emptyDirTarget, 0o700))
+		connBadDir := NewAmazonConnector(&config.Config{
+			Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: emptyDirTarget}},
+		}, discardLogger())
+		err = connBadDir.Disconnect(t.Context(), "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "non-regular")
+		assert.DirExists(t, emptyDirTarget)
+
+		for _, tc := range []struct {
+			name    string
+			content string
+		}{
+			{"plain_text", "important personal notes"},
+			{"unrelated_json", `{"name":"my-app","version":"1.0.0"}`},
+			{"empty_object", `{}`},
+			{"empty_cookies_no_timestamp", `{"cookies":[]}`},
+			{"non_amazon_cookies", `{"cookies":[{"name":"sid","value":"1","domain":"example.com"}]}`},
+		} {
+			badFile := filepath.Join(t.TempDir(), tc.name+".json")
+			require.NoError(t, os.WriteFile(badFile, []byte(tc.content), 0o600))
+			connBadFile := NewAmazonConnector(&config.Config{
+				Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: badFile}},
+			}, discardLogger())
+			dErr := connBadFile.Disconnect(t.Context(), "")
+			require.Error(t, dErr, "case %s must be refused", tc.name)
+			assert.Contains(t, dErr.Error(), "not an Amazon cookie snapshot")
+			assert.FileExists(t, badFile, "case %s must leave file untouched", tc.name)
+		}
+
+		// Valid Amazon snapshot at custom cookie_file still disconnects cleanly.
+		require.NoError(t, connAmzB.Disconnect(t.Context(), ""))
+		assert.NoFileExists(t, sharedAmzFile)
 	})
 
 	t.Run("headless mode succeeds when authenticated Orders tab coexists with stale sign-in tab", func(t *testing.T) {
@@ -1108,4 +1213,23 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+type countingKeyring struct {
+	calls *int
+}
+
+func (k *countingKeyring) Get(_, _ string) (string, error) {
+	*k.calls++
+	return "", credentials.ErrKeyringNotFound
+}
+
+func (k *countingKeyring) Set(_, _, _ string) error {
+	*k.calls++
+	return nil
+}
+
+func (k *countingKeyring) Delete(_, _ string) error {
+	*k.calls++
+	return nil
 }

@@ -383,6 +383,10 @@ func (s *storeSnapshot) Info(ctx context.Context) credentials.StoreInfo {
 	return s.inner.Info(ctx)
 }
 
+func (s *storeSnapshot) ConfiguredFilePath() string {
+	return s.inner.ConfiguredFilePath()
+}
+
 func hasOpenAIConfigOrEnv(cfg *config.Config) bool {
 	openKey, openBaseURLRaw := openAIConfigInputs(cfg)
 	if openKey != "" {

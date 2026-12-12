@@ -77,17 +77,7 @@ func readConnectPasteInput(
 	if isTTY && writePrompt != nil {
 		writePrompt()
 	}
-	raw, err := io.ReadAll(io.LimitReader(in, int64(maxBytes)+1))
-	if err != nil {
-		return "", err
-	}
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		return "", ctxErr
-	}
-	if len(raw) > maxBytes {
-		return "", fmt.Errorf("pasted input exceeds %d bytes", maxBytes)
-	}
-	return string(raw), nil
+	return readConnectPasteBounded(ctx, in, maxBytes)
 }
 
 // readPasteFD polls fd alongside a ctx-triggered self-pipe so deadline/SIGINT

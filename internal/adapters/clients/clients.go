@@ -344,16 +344,8 @@ func MonarchShadowFixHint(res MonarchCookieResolution, shadowWarning string) str
 // MonarchAuthFailHint returns the actionable recovery hint when Monarch
 // rejects the active cookie, accounting for env/config shadowing.
 func MonarchAuthFailHint(res MonarchCookieResolution, shadowWarning string) string {
-	if shadowWarning != "" {
-		switch res.Source {
-		case CredentialSourceEnv:
-			if res.HasConfigOverride {
-				return "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved credential store session, or run 'itemize connect monarch'"
-			}
-			return "run 'unset MONARCH_COOKIE' to use the saved credential store session, or run 'itemize connect monarch'"
-		case CredentialSourceConfig:
-			return "remove monarch.cookie from config.yaml to use the saved credential store session, or run 'itemize connect monarch'"
-		}
+	if shadowHint := MonarchShadowFixHint(res, shadowWarning); shadowHint != "" {
+		return shadowHint + ", or run 'itemize connect monarch'"
 	}
 	if res.Source == CredentialSourceAuthStore {
 		return MonarchSavedSessionFixHint

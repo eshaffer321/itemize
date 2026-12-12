@@ -878,4 +878,24 @@ func TestStoreSnapshot_GetWithInfoCachesRecordAndStoreInfo(t *testing.T) {
 	require.NotNil(t, rec2)
 	assert.Equal(t, "session_id=cached; csrftoken=c", rec2.SessionCookie)
 	assert.Equal(t, info1, info2)
+	assert.Equal(t, filePath, snap.ConfiguredFilePath())
+}
+
+func TestMonarchShadowAndAuthFailHints(t *testing.T) {
+	warn := "shadowed"
+	envRes := MonarchCookieResolution{Source: CredentialSourceEnv}
+	assert.Equal(t, "run 'unset MONARCH_COOKIE' to use the saved Monarch session", MonarchShadowFixHint(envRes, warn))
+	assert.Equal(t, "run 'unset MONARCH_COOKIE' to use the saved Monarch session, or run 'itemize connect monarch'", MonarchAuthFailHint(envRes, warn))
+
+	bothRes := MonarchCookieResolution{Source: CredentialSourceEnv, HasConfigOverride: true}
+	assert.Equal(t, "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved Monarch session", MonarchShadowFixHint(bothRes, warn))
+	assert.Equal(t, "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved Monarch session, or run 'itemize connect monarch'", MonarchAuthFailHint(bothRes, warn))
+
+	cfgRes := MonarchCookieResolution{Source: CredentialSourceConfig}
+	assert.Equal(t, "remove monarch.cookie from config.yaml to use the saved Monarch session", MonarchShadowFixHint(cfgRes, warn))
+	assert.Equal(t, "remove monarch.cookie from config.yaml to use the saved Monarch session, or run 'itemize connect monarch'", MonarchAuthFailHint(cfgRes, warn))
+
+	assert.Empty(t, MonarchShadowFixHint(envRes, ""))
+	assert.Equal(t, MonarchSavedSessionFixHint, MonarchAuthFailHint(MonarchCookieResolution{Source: CredentialSourceAuthStore}, ""))
+	assert.Equal(t, MonarchCookieFixHint, MonarchAuthFailHint(envRes, ""))
 }

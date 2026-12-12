@@ -1,10 +1,12 @@
 package connect
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -73,7 +75,7 @@ func (c *AmazonConnector) Descriptor() appconnect.TargetDescriptor {
 
 func (c *AmazonConnector) NormalizeAccount(req appconnect.Request) (string, error) {
 	if req.ForDisconnect {
-		path, err := c.resolveDisconnectPath(req.Account)
+		path, _, err := c.resolveDisconnectPath(req.Account)
 		if err != nil {
 			return "", err
 		}
@@ -138,30 +140,30 @@ func (c *AmazonConnector) resolveAmazonTarget(req appconnect.Request) (normKey, 
 // remove, keeping explicit named accounts (including -account default) strictly
 // bound to cookies-<account>.json while letting unnamed disconnect target
 // cfg.Providers.Amazon.CookieFile > cookies-default.json > legacy cookies.json.
-func (c *AmazonConnector) resolveDisconnectPath(account string) (string, error) {
+func (c *AmazonConnector) resolveDisconnectPath(account string) (path string, isCustom bool, err error) {
 	acct := strings.TrimSpace(account)
-	resolved, isCustom, err := ResolveAmazonCookieFile(c.cfg, "", acct)
+	resolved, custom, err := ResolveAmazonCookieFile(c.cfg, "", acct)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	if acct != "" || isCustom {
-		return resolved, nil
+	if acct != "" || custom {
+		return resolved, custom, nil
 	}
 	namedDefault, err := AmazonCookieDestination("", defaultAmazonAccount)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if _, statErr := os.Lstat(namedDefault); statErr == nil {
-		return namedDefault, nil
+		return namedDefault, false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", fmt.Errorf("inspect Amazon cookie file: %w", statErr)
+		return "", false, fmt.Errorf("inspect Amazon cookie file: %w", statErr)
 	}
 	if _, statErr := os.Lstat(resolved); statErr == nil {
-		return resolved, nil
+		return resolved, false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", fmt.Errorf("inspect Amazon cookie file: %w", statErr)
+		return "", false, fmt.Errorf("inspect Amazon cookie file: %w", statErr)
 	}
-	return namedDefault, nil
+	return namedDefault, false, nil
 }
 
 func (c *AmazonConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
@@ -210,7 +212,7 @@ func (c *AmazonConnector) Connect(
 		}
 	}
 
-	destLease, err := acquireConnectLease("amazon:"+filepath.Clean(destination), "connect amazon")
+	destLease, err := acquireResourceLease(TargetAmazon, destination, "connect amazon")
 	if err != nil {
 		return nil, err
 	}
@@ -342,15 +344,15 @@ func (c *AmazonConnector) Connect(
 }
 
 func (c *AmazonConnector) Disconnect(_ context.Context, account string) error {
-	path, err := c.resolveDisconnectPath(account)
+	path, isCustom, err := c.resolveDisconnectPath(account)
 	if err != nil {
 		return err
 	}
 
-	// Acquire a cross-process lease in the dedicated locks directory so
-	// disconnect cannot falsely succeed while another CLI process is mid-login
-	// for the same cookie file, without placing lock files in the snapshot namespace.
-	lease, lockErr := acquireConnectLease("amazon:"+filepath.Clean(path), "disconnect amazon")
+	// Acquire a cross-process lease in ~/.itemize/locks keyed by the canonical
+	// cookie destination so disconnect cannot race a concurrent connect even when
+	// processes have different ITEMIZE_CREDENTIALS_FILE settings.
+	lease, lockErr := acquireResourceLease(TargetAmazon, path, "disconnect amazon")
 	if lockErr != nil {
 		return lockErr
 	}
@@ -366,8 +368,72 @@ func (c *AmazonConnector) Disconnect(_ context.Context, account string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("refusing to remove symlink Amazon cookie file %q", path)
 	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove non-regular Amazon cookie path %q", path)
+	}
+	if isCustom {
+		if snapErr := verifyAmazonCookieSnapshot(path, info.Size()); snapErr != nil {
+			return fmt.Errorf("refusing to remove %q: %w; remove it manually or update providers.amazon.cookie_file", path, snapErr)
+		}
+	}
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("remove Amazon cookie file: %w", err)
+	}
+	return nil
+}
+
+const maxAmazonSnapshotInspectBytes = 4 << 20 // 4 MiB
+
+// verifyAmazonCookieSnapshot ensures a custom providers.amazon.cookie_file
+// genuinely contains an Amazon cookie snapshot before disconnect deletes it.
+func verifyAmazonCookieSnapshot(path string, fileSize int64) error {
+	if fileSize > maxAmazonSnapshotInspectBytes {
+		return errors.New("file is too large to be an Amazon cookie snapshot")
+	}
+	// #nosec G304 -- path is the Lstat-verified regular file resolved for Amazon disconnect.
+	f, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("read file to verify Amazon cookie snapshot: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxAmazonSnapshotInspectBytes+1))
+	if err != nil {
+		return fmt.Errorf("read file to verify Amazon cookie snapshot: %w", err)
+	}
+	if len(data) > maxAmazonSnapshotInspectBytes {
+		return errors.New("file is too large to be an Amazon cookie snapshot")
+	}
+
+	var snap amazon.CookieFile
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&snap); err != nil {
+		return errors.New("file is not an Amazon cookie snapshot")
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("file is not an Amazon cookie snapshot")
+	}
+	if snap.Cookies == nil {
+		return errors.New("file is not an Amazon cookie snapshot (missing cookies list)")
+	}
+	if len(snap.Cookies) == 0 {
+		if snap.UpdatedAt.IsZero() {
+			return errors.New("file is not an Amazon cookie snapshot (empty cookies without updated_at)")
+		}
+		return nil
+	}
+	hasAmazonDomain := false
+	for _, ck := range snap.Cookies {
+		if ck == nil || strings.TrimSpace(ck.Name) == "" {
+			return errors.New("file is not an Amazon cookie snapshot (invalid cookie entry)")
+		}
+		if DomainMatchesAmazon(ck.Domain) {
+			hasAmazonDomain = true
+		}
+	}
+	if !hasAmazonDomain {
+		return errors.New("file is not an Amazon cookie snapshot (no Amazon cookie domains)")
 	}
 	return nil
 }

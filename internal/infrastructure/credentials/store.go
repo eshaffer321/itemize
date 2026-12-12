@@ -49,8 +49,14 @@ func IsNonAIProvider(provider string) bool {
 	return normalizeProvider(provider) == ProviderMonarch
 }
 
-func isNonAIRecord(rec Record) bool {
-	return rec.Kind == KindSessionCookie || IsNonAIProvider(rec.Provider)
+// IsNonAIRecord reports whether rec belongs to a non-AI connection (such as a
+// Monarch session cookie) that must not participate in AI provider selection.
+func IsNonAIRecord(rec Record) bool {
+	return isNonAIEntry(rec.Provider, rec.Kind)
+}
+
+func isNonAIEntry(provider string, kind AuthKind) bool {
+	return kind == KindSessionCookie || IsNonAIProvider(provider)
 }
 
 // Store backend names reported by StoreInfo and `itemize auth status`.
@@ -200,6 +206,12 @@ type RedactedStatus struct {
 	Scopes    []string  `json:"scopes,omitempty"`
 }
 
+// IsNonAI reports whether this redacted credential status belongs to a non-AI
+// connection (such as a Monarch session cookie).
+func (s RedactedStatus) IsNonAI() bool {
+	return isNonAIEntry(s.Provider, s.Kind)
+}
+
 // StoreInfo describes the credential store backend actively in use.
 type StoreInfo struct {
 	Backend string `json:"backend"`
@@ -217,6 +229,9 @@ type Store interface {
 	SetActive(ctx context.Context, provider string) error
 	BackendName() string
 	Info(ctx context.Context) StoreInfo
+	// ConfiguredFilePath returns the store's static configured file path (if any)
+	// without probing the OS keyring or performing I/O.
+	ConfiguredFilePath() string
 }
 
 // StoreOptions configures DefaultStore / NewStore behavior for production and tests.
@@ -353,6 +368,10 @@ func (s *fallbackStore) lockKeyringShared() (func(), error) {
 
 func (s *fallbackStore) BackendName() string {
 	return s.Info(context.Background()).Backend
+}
+
+func (s *fallbackStore) ConfiguredFilePath() string {
+	return s.filePath
 }
 
 func (s *fallbackStore) Info(ctx context.Context) StoreInfo {
@@ -701,7 +720,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		return errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
-	if isNonAIRecord(rec) {
+	if IsNonAIRecord(rec) {
 		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
 	}
 	activeTS := s.now().UTC()
@@ -1316,7 +1335,7 @@ func (s *fallbackStore) setActiveLocked(ctx context.Context, provider string) er
 		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
 	}
 	if key != "" {
-		if existing, _, getErr := s.getWithInfoLocked(ctx, key); getErr == nil && existing != nil && isNonAIRecord(*existing) {
+		if existing, _, getErr := s.getWithInfoLocked(ctx, key); getErr == nil && existing != nil && IsNonAIRecord(*existing) {
 			return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
 		}
 	}
@@ -1414,7 +1433,7 @@ func (s *fallbackStore) writeRecordToFileLocked(ctx context.Context, rec Record,
 	if err := s.file.Set(ctx, rec); err != nil {
 		return err
 	}
-	if !isNonAIRecord(rec) {
+	if !IsNonAIRecord(rec) {
 		s.usedFile = true
 	}
 	if rec.HasSecret() {

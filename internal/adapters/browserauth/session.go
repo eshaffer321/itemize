@@ -1,6 +1,7 @@
 package browserauth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -303,4 +304,12 @@ func (r *ringBuffer) String() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return string(r.buf)
+}
+
+func closeBrowserContext(grace time.Duration) (context.Context, context.CancelFunc) {
+	timeout := min(time.Second, grace)
+	if timeout <= 0 {
+		timeout = time.Second
+	}
+	return context.WithTimeout(context.Background(), timeout)
 }

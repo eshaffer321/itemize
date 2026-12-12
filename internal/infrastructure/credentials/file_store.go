@@ -108,6 +108,10 @@ func (f *FileStore) BackendName() string {
 	return BackendFile
 }
 
+func (f *FileStore) ConfiguredFilePath() string {
+	return f.path
+}
+
 func (f *FileStore) Info(_ context.Context) StoreInfo {
 	return StoreInfo{
 		Backend: BackendFile,
@@ -368,7 +372,7 @@ func (f *FileStore) setActiveRecordWithMeta(ctx context.Context, rec Record, met
 		return errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
-	if isNonAIRecord(rec) {
+	if IsNonAIRecord(rec) {
 		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
 	}
 	if meta.UpdatedAt.IsZero() {
@@ -584,7 +588,7 @@ func (f *FileStore) hasAIState() (bool, error) {
 		return true, nil
 	}
 	for _, rec := range payload.Records {
-		if !isNonAIRecord(rec) {
+		if !IsNonAIRecord(rec) {
 			return true, nil
 		}
 	}
@@ -716,7 +720,7 @@ func (f *FileStore) setActiveWithMeta(ctx context.Context, meta fileActiveMeta) 
 	}
 	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
 		if key != "" {
-			if existing, ok := payload.Records[key]; ok && isNonAIRecord(existing) {
+			if existing, ok := payload.Records[key]; ok && IsNonAIRecord(existing) {
 				return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
 			}
 		}

@@ -21,12 +21,6 @@ const (
 	// maxCDPMessageBytes caps any single NUL-delimited CDP pipe frame so a
 	// misbehaving peer cannot cause unbounded memory growth.
 	maxCDPMessageBytes = 64 << 20 // 64 MiB
-
-	// eventChannelBuffer and maxBufferedEventBytes together bound queued
-	// unsolicited CDP event memory to at most 16 MiB (256 * 64 KiB) so unread
-	// events can neither block Call responses nor accumulate gigabytes of RAM.
-	eventChannelBuffer    = 256
-	maxBufferedEventBytes = 64 << 10 // 64 KiB per buffered unsolicited event
 )
 
 // ErrFrameTooLarge indicates a CDP pipe message exceeded maxCDPMessageBytes.
@@ -49,13 +43,6 @@ func (e *CDPError) Error() string {
 		return fmt.Sprintf("CDP error %d: %s (%s)", e.Code, e.Message, e.Data)
 	}
 	return fmt.Sprintf("CDP error %d: %s", e.Code, e.Message)
-}
-
-// Event represents an unsolicited CDP event emitted on the debugging pipe.
-type Event struct {
-	Method    string          `json:"method"`
-	SessionID string          `json:"sessionId,omitempty"`
-	Params    json.RawMessage `json:"params,omitempty"`
 }
 
 // BrowserVersion holds the Browser.getVersion response fields.
@@ -99,12 +86,9 @@ type cdpRequest struct {
 }
 
 type cdpEnvelope struct {
-	ID        *int64          `json:"id,omitempty"`
-	Method    string          `json:"method,omitempty"`
-	SessionID string          `json:"sessionId,omitempty"`
-	Params    json.RawMessage `json:"params,omitempty"`
-	Result    json.RawMessage `json:"result,omitempty"`
-	Error     *CDPError       `json:"error,omitempty"`
+	ID     *int64          `json:"id,omitempty"`
+	Result json.RawMessage `json:"result,omitempty"`
+	Error  *CDPError       `json:"error,omitempty"`
 }
 
 type cdpResponse struct {
@@ -113,7 +97,7 @@ type cdpResponse struct {
 	Err    error
 }
 
-// CDPClient multiplexes JSON-RPC calls and events over a NUL-delimited
+// CDPClient multiplexes JSON-RPC calls over a NUL-delimited
 // --remote-debugging-pipe pair.
 type CDPClient struct {
 	r        io.ReadCloser
@@ -127,11 +111,9 @@ type CDPClient struct {
 	closed   bool
 	closeErr error
 
-	nextID        atomic.Int64
-	events        chan Event
-	droppedEvents atomic.Uint64
-	done          chan struct{}
-	closeOnce     sync.Once
+	nextID    atomic.Int64
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 // NewCDPClient starts a pipe-framed CDP client reading from r and writing to w.
@@ -149,24 +131,11 @@ func newCDPClientWithLimit(r io.ReadCloser, w io.WriteCloser, maxBytes int) *CDP
 		maxBytes: maxBytes,
 		writeSem: make(chan struct{}, 1),
 		pending:  make(map[int64]chan cdpResponse),
-		events:   make(chan Event, eventChannelBuffer),
 		done:     make(chan struct{}),
 	}
 	c.writeSem <- struct{}{}
 	go c.readLoop()
 	return c
-}
-
-// Events returns a non-blocking buffered channel of unsolicited CDP events.
-// If consumers fall behind, excess events are dropped and counted via DroppedEvents
-// so pending Call responses can never deadlock.
-func (c *CDPClient) Events() <-chan Event {
-	return c.events
-}
-
-// DroppedEvents returns the number of events dropped due to a full Events buffer.
-func (c *CDPClient) DroppedEvents() uint64 {
-	return c.droppedEvents.Load()
 }
 
 // Done is closed when the pipe reader exits.
@@ -448,7 +417,6 @@ func (c *CDPClient) isClosed() bool {
 
 func (c *CDPClient) readLoop() {
 	defer close(c.done)
-	defer close(c.events)
 
 	br := bufio.NewReaderSize(c.r, 64*1024)
 	for {
@@ -474,22 +442,6 @@ func (c *CDPClient) readLoop() {
 				Result: env.Result,
 				Error:  env.Error,
 			})
-			continue
-		}
-		if env.Method != "" {
-			if len(env.Method)+len(env.SessionID)+len(env.Params) > maxBufferedEventBytes {
-				c.droppedEvents.Add(1)
-				continue
-			}
-			select {
-			case c.events <- Event{
-				Method:    env.Method,
-				SessionID: env.SessionID,
-				Params:    env.Params,
-			}:
-			default:
-				c.droppedEvents.Add(1)
-			}
 		}
 	}
 }

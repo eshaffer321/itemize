@@ -1236,3 +1236,7 @@ func (f *faultySetStore) BackendName() string {
 func (f *faultySetStore) Info(ctx context.Context) credentials.StoreInfo {
 	return f.inner.Info(ctx)
 }
+
+func (f *faultySetStore) ConfiguredFilePath() string {
+	return f.inner.ConfiguredFilePath()
+}

@@ -181,7 +181,7 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 				hasAICreds := false
 				if listErr == nil {
 					for _, c := range creds {
-						if !credentials.IsNonAIProvider(c.Provider) && c.Kind != credentials.KindSessionCookie {
+						if !c.IsNonAI() {
 							hasAICreds = true
 							break
 						}

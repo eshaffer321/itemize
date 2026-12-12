@@ -149,57 +149,59 @@ func (c *MonarchConnector) Connect(
 }
 
 func (c *MonarchConnector) acquireCrossProcessLease(operation string) (*procguard.Guard, error) {
-	scope, err := monarchLeaseScope()
+	targetPath, err := monarchLeaseResourcePath(c.store)
 	if err != nil {
 		return nil, err
 	}
-	return acquireConnectLease(scope, operation)
+	return acquireResourceLease(TargetMonarch, targetPath, operation)
 }
 
-func monarchLeaseScope() (string, error) {
-	if envFile := strings.TrimSpace(os.Getenv("ITEMIZE_CREDENTIALS_FILE")); envFile != "" {
-		expanded, err := ExpandUserPath(envFile)
-		if err != nil {
-			return "", fmt.Errorf("expand ITEMIZE_CREDENTIALS_FILE for Monarch connect lock: %w", err)
+func monarchLeaseResourcePath(store credentials.Store) (string, error) {
+	if store != nil {
+		if path := strings.TrimSpace(store.ConfiguredFilePath()); path != "" {
+			return path, nil
 		}
-		return "monarch:" + filepath.Clean(expanded), nil
 	}
-	defFile, err := credentials.DefaultCredentialsPath()
+	defPath, err := credentials.DefaultCredentialsPath()
 	if err != nil {
-		return "", fmt.Errorf("resolve Monarch connect lock path: %w", err)
+		return "", fmt.Errorf("resolve Monarch credentials path for lock: %w", err)
 	}
-	return "monarch:" + filepath.Clean(defFile), nil
+	return defPath, nil
 }
 
-// acquireConnectLease acquires a cross-process advisory lock inside a dedicated
-// lock directory (separate from credential and cookie snapshot files, resolved
-// statically without probing the OS keyring) using a SHA-256 hash of scope.
-func acquireConnectLease(scope, operation string) (*procguard.Guard, error) {
-	lockDir, err := connectLeaseDir()
+// canonicalLeasePath normalizes a resource file path (absolute + symlink-resolved
+// parent directory) so equivalent references map to a single lease identity.
+func canonicalLeasePath(raw string) (string, error) {
+	abs, err := filepath.Abs(filepath.Clean(raw))
 	if err != nil {
-		return nil, err
+		return "", err
 	}
+	if realDir, symErr := filepath.EvalSymlinks(filepath.Dir(abs)); symErr == nil {
+		abs = filepath.Join(realDir, filepath.Base(abs))
+	}
+	return abs, nil
+}
+
+// acquireResourceLease acquires a cross-process advisory lock inside ~/.itemize/locks
+// keyed by a SHA-256 hash of namespace + canonical resourcePath. Lease files stay
+// completely separate from credential/cookie snapshots and never depend on
+// ITEMIZE_CREDENTIALS_FILE or probe the OS keyring.
+func acquireResourceLease(namespace, resourcePath, operation string) (*procguard.Guard, error) {
+	canonical, err := canonicalLeasePath(resourcePath)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize %s lock target: %w", namespace, err)
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolve home directory for connect lock: %w", err)
+	}
+	lockDir := filepath.Join(homeDir, ".itemize", "locks")
 	if err := credentials.MkdirAllDurable(lockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create connect lock directory: %w", err)
 	}
-	sum := sha256.Sum256([]byte(scope))
+	sum := sha256.Sum256([]byte(namespace + ":" + canonical))
 	lockPath := filepath.Join(lockDir, "connect-"+hex.EncodeToString(sum[:16])+".lock")
 	return procguard.TryAcquireLiteral(lockPath, operation)
-}
-
-func connectLeaseDir() (string, error) {
-	if envFile := strings.TrimSpace(os.Getenv("ITEMIZE_CREDENTIALS_FILE")); envFile != "" {
-		expanded, err := ExpandUserPath(envFile)
-		if err != nil {
-			return "", fmt.Errorf("expand ITEMIZE_CREDENTIALS_FILE for connect lock: %w", err)
-		}
-		return filepath.Join(filepath.Dir(expanded), ".itemize-connect-locks"), nil
-	}
-	defFile, err := credentials.DefaultCredentialsPath()
-	if err != nil {
-		return "", fmt.Errorf("resolve connect lock directory: %w", err)
-	}
-	return filepath.Join(filepath.Dir(defFile), "locks"), nil
 }
 
 func (c *MonarchConnector) connectPaste(

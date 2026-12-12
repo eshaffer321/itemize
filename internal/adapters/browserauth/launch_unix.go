@@ -168,11 +168,3 @@ func Launch(ctx context.Context, opts LaunchOptions) (*Session, error) {
 	}
 	return sess, nil
 }
-
-func closeBrowserContext(grace time.Duration) (context.Context, context.CancelFunc) {
-	timeout := min(time.Second, grace)
-	if timeout <= 0 {
-		timeout = time.Second
-	}
-	return context.WithTimeout(context.Background(), timeout)
-}

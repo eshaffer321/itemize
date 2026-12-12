@@ -142,7 +142,7 @@ func (s *Service) commitActiveRecord(ctx context.Context, rec credentials.Record
 		return false, errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
-	if rec.Kind == credentials.KindSessionCookie || credentials.IsNonAIProvider(key) {
+	if credentials.IsNonAIRecord(rec) {
 		return false, fmt.Errorf("%w: %q", credentials.ErrNonAIProvider, key)
 	}
 	if rec.UpdatedAt.IsZero() {
@@ -485,7 +485,7 @@ func (s *Service) Status(ctx context.Context) (AuthStatus, error) {
 	filtered := make([]credentials.RedactedStatus, 0, len(creds))
 	nonAIKeys := make(map[string]struct{})
 	for _, c := range creds {
-		if c.Kind == credentials.KindSessionCookie || credentials.IsNonAIProvider(c.Provider) {
+		if c.IsNonAI() {
 			nonAIKeys[normalizeProvider(c.Provider)] = struct{}{}
 			continue
 		}

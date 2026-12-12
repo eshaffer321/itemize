@@ -108,8 +108,8 @@ func TestCDPClient_PipeFramingLargePayloadsMultiplexAndOverflow(t *testing.T) {
 					"result": map[string]any{"echoSession": req.SessionID},
 				})
 			case "Custom.overflowAndReply":
-				// Flood > eventChannelBuffer unread events before replying to the Call.
-				for i := 0; i < eventChannelBuffer+250; i++ {
+				// Flood unsolicited CDP events before replying to the Call.
+				for i := 0; i < 500; i++ {
 					_ = writeNULJSON(peerWrite, map[string]any{
 						"method": "Network.requestWillBeSent",
 						"params": map[string]any{"seq": i},
@@ -174,7 +174,7 @@ func TestCDPClient_PipeFramingLargePayloadsMultiplexAndOverflow(t *testing.T) {
 	assert.Len(t, gotCookies[0].Value, 96*1024)
 	assert.Equal(t, "SID-42", gotEcho.EchoSession)
 
-	// Unread Events() overflow MUST NOT deadlock pending Call.
+	// Flood of unsolicited CDP events MUST NOT deadlock or disrupt pending Call.
 	var overflowResp struct {
 		OK bool `json:"ok"`
 	}
@@ -182,7 +182,6 @@ func TestCDPClient_PipeFramingLargePayloadsMultiplexAndOverflow(t *testing.T) {
 	defer cancel()
 	require.NoError(t, client.Call(overflowCtx, "Custom.overflowAndReply", nil, &overflowResp))
 	assert.True(t, overflowResp.OK)
-	assert.GreaterOrEqual(t, client.DroppedEvents(), uint64(250))
 
 	// CDP error returns typed *CDPError.
 	err = client.Call(ctx, "Custom.fail", nil, nil)
@@ -192,25 +191,14 @@ func TestCDPClient_PipeFramingLargePayloadsMultiplexAndOverflow(t *testing.T) {
 	assert.Contains(t, cdpErr.Error(), "method not found")
 	assert.Contains(t, (&CDPError{Code: -32000, Message: "boom", Data: "extra"}).Error(), "extra")
 
-	// Events channel delivers queued events without losing session/method metadata.
-	select {
-	case ev := <-client.Events():
-		assert.Equal(t, "Network.requestWillBeSent", ev.Method)
-		assert.NotEmpty(t, ev.Params)
-	case <-time.After(time.Second):
-		t.Fatal("expected event from Events()")
-	}
-
-	// Oversized unsolicited event (>maxBufferedEventBytes) is dropped without blocking Call responses.
-	droppedBefore := client.DroppedEvents()
+	// Large unsolicited event frame is silently discarded without blocking Call responses.
 	require.NoError(t, writeNULJSON(peerWrite, map[string]any{
 		"method": "Network.dataReceived",
-		"params": map[string]string{"blob": strings.Repeat("Z", maxBufferedEventBytes+1024)},
+		"params": map[string]string{"blob": strings.Repeat("Z", 65*1024)},
 	}))
 	verAfter, err := client.BrowserVersion(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "Chrome/152.0.0.0", verAfter.Product)
-	assert.Greater(t, client.DroppedEvents(), droppedBefore)
 
 	require.NoError(t, client.CloseBrowser(ctx))
 	<-peerDone
