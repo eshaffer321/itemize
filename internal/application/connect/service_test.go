@@ -63,6 +63,14 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+func (s *Service) flowStatus(flowID string) (FlowSnapshot, error) {
+	tf, ok := s.flows.Get(flowID)
+	if !ok {
+		return FlowSnapshot{}, ErrFlowNotFound
+	}
+	return tf.Snapshot(cloneFlowSnapshot), nil
+}
+
 func TestService_NormalizeAccountDedupReplacementAndFlowCap(t *testing.T) {
 	svc := NewService(discardLogger())
 
@@ -197,7 +205,7 @@ func TestService_CommitBarrierSerializesAgainstCancelFlow(t *testing.T) {
 		require.ErrorIs(t, waitErr, context.Canceled)
 		assert.False(t, writeCalled.Load(), "canceled flow must never invoke persistent commit write")
 
-		st, err := svc.FlowStatus(snap.ID)
+		st, err := svc.flowStatus(snap.ID)
 		require.NoError(t, err)
 		assert.Equal(t, StateCanceled, st.State)
 	})
@@ -357,7 +365,7 @@ func TestService_ValidationErrorsTargetsAndExpiry(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cannot combine -paste with -browser")
 
-	_, err = svc.FlowStatus("missing-id")
+	_, err = svc.flowStatus("missing-id")
 	assert.ErrorIs(t, err, ErrFlowNotFound)
 	assert.ErrorIs(t, svc.CancelFlow("missing-id"), ErrFlowNotFound)
 	_, err = svc.Disconnect(t.Context(), "amazon", "default")
@@ -370,7 +378,7 @@ func TestService_ValidationErrorsTargetsAndExpiry(t *testing.T) {
 	require.NoError(t, err)
 	_, waitErr := svc.Wait(t.Context(), snap.ID)
 	require.ErrorIs(t, waitErr, context.DeadlineExceeded)
-	st, err := svc.FlowStatus(snap.ID)
+	st, err := svc.flowStatus(snap.ID)
 	require.NoError(t, err)
 	assert.Equal(t, StateExpired, st.State)
 }
@@ -392,7 +400,7 @@ func TestService_CommitWriteFailureReportsRealErrorNotFlowTimeout(t *testing.T) 
 	require.NoError(t, err)
 	_, waitErr := svc.Wait(t.Context(), snap.ID)
 	require.ErrorIs(t, waitErr, diskErr)
-	st, err := svc.FlowStatus(snap.ID)
+	st, err := svc.flowStatus(snap.ID)
 	require.NoError(t, err)
 	assert.Equal(t, StateFailed, st.State)
 }
@@ -600,7 +608,7 @@ func TestService_TeardownSerializationWorkerCapShutdownAndCommitWait(t *testing.
 		// Start #3 must NOT have canceled flow2!
 		time.Sleep(20 * time.Millisecond)
 		assert.False(t, flow2Canceled.Load())
-		st2, err := svc.FlowStatus(s2.ID)
+		st2, err := svc.flowStatus(s2.ID)
 		require.NoError(t, err)
 		assert.NotEqual(t, StateCanceled, st2.State)
 		require.NoError(t, svc.CancelAllFlows(t.Context()))
@@ -648,7 +656,7 @@ func TestService_TeardownSerializationWorkerCapShutdownAndCommitWait(t *testing.
 			require.NoError(t, wErr)
 			// Mutating caller's returned Details map must not mutate internal snapshot.
 			sum.Details["cookies"] = 999
-			st, stErr := svc.FlowStatus(snap.ID)
+			st, stErr := svc.flowStatus(snap.ID)
 			require.NoError(t, stErr)
 			assert.Equal(t, 5, st.Connection.Details["cookies"])
 			if i == 0 {
@@ -658,11 +666,11 @@ func TestService_TeardownSerializationWorkerCapShutdownAndCommitWait(t *testing.
 		}
 
 		// Oldest finished flow was evicted, newest finished flow and still-running flow remain tracked.
-		_, err = svc.FlowStatus(firstID)
+		_, err = svc.flowStatus(firstID)
 		assert.ErrorIs(t, err, ErrFlowNotFound)
-		_, err = svc.FlowStatus(lastID)
+		_, err = svc.flowStatus(lastID)
 		require.NoError(t, err)
-		_, err = svc.FlowStatus(activeSnap.ID)
+		_, err = svc.flowStatus(activeSnap.ID)
 		require.NoError(t, err)
 
 		close(releaseActive)

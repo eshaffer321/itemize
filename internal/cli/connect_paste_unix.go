@@ -8,9 +8,7 @@ import (
 	"io"
 	"math"
 	"os"
-	"syscall"
 
-	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 )
 
@@ -72,22 +70,17 @@ func readPasteFD(ctx context.Context, fd int, maxBytes int) ([]byte, error) {
 	limit := maxBytes + 1
 	var out []byte
 	var chunk [4096]byte
-	err := pollReadFD(ctx, fd, nil, func(fd int) (bool, error) {
+	err := pollReadFD(ctx, fd, nil, func() []byte {
 		toRead := len(chunk)
 		if rem := limit - len(out); rem < toRead {
 			toRead = rem
 		}
-		n, readErr := unix.Read(fd, chunk[:toRead])
-		if readErr == syscall.EINTR || readErr == syscall.EAGAIN {
-			return false, nil
-		}
-		if readErr != nil {
-			return false, readErr
-		}
-		if n == 0 {
+		return chunk[:toRead]
+	}, func(data []byte) (bool, error) {
+		if len(data) == 0 {
 			return true, nil
 		}
-		out = append(out, chunk[:n]...)
+		out = append(out, data...)
 		return len(out) >= limit, nil
 	})
 	if err != nil {

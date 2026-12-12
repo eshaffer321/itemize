@@ -14,6 +14,7 @@ import (
 	"time"
 
 	amazongo "github.com/eshaffer321/amazon-go"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 )
 
@@ -78,12 +79,13 @@ func isValidProfile(profile string) bool {
 
 // Provider implements the OrderProvider interface for Amazon.
 type Provider struct {
-	logger      *slog.Logger
-	rateLimit   time.Duration
-	profile     string
-	cookieFile  string
-	fingerprint *amazongo.BrowserFingerprint
-	client      amazonClient
+	logger           *slog.Logger
+	rateLimit        time.Duration
+	profile          string
+	cookieFile       string
+	loadedCookieFile string
+	fingerprint      *amazongo.BrowserFingerprint
+	client           amazonClient
 }
 
 // ProviderConfig holds configuration for the Amazon provider.
@@ -357,6 +359,7 @@ func (p *Provider) getClient() (amazonClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to create Amazon client: %w", err)
 	}
+	p.loadedCookieFile = cookieFile
 	p.client = client
 	return client, nil
 }
@@ -390,6 +393,26 @@ func (p *Provider) resolveBrowserFingerprint(cookieFile string) (*amazongo.Brows
 }
 
 func (p *Provider) saveCookies(client amazonClient) {
+	cookiePath := p.loadedCookieFile
+	if cookiePath == "" {
+		cookiePath = p.cookieFile
+	}
+	if cookiePath != "" {
+		if _, dirErr := os.Stat(filepath.Dir(cookiePath)); errors.Is(dirErr, os.ErrNotExist) {
+			p.logger.Debug("skipping Amazon cookie save because cookie directory no longer exists", slog.String("path", cookiePath))
+			return
+		}
+		lease, lockErr := connectadapter.AcquireAmazonCookieLease(cookiePath, "save amazon cookies")
+		if lockErr != nil {
+			p.logger.Warn("skipping Amazon cookie save while connect/disconnect holds lease", slog.String("error", lockErr.Error()))
+			return
+		}
+		defer lease.Release()
+		if _, statErr := os.Lstat(cookiePath); errors.Is(statErr, os.ErrNotExist) {
+			p.logger.Debug("skipping Amazon cookie save because cookie snapshot was removed", slog.String("path", cookiePath))
+			return
+		}
+	}
 	if err := client.SaveCookies(); err != nil {
 		p.logger.Warn("failed to save Amazon cookies", slog.String("error", err.Error()))
 	}

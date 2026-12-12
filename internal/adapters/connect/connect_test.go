@@ -337,9 +337,6 @@ func TestMonarchConnector_CookieFilteringHostCheckRetryShadowAndPaste(t *testing
 		_, waitErr := svc.Wait(t.Context(), snap.ID)
 		require.ErrorIs(t, waitErr, context.Canceled)
 		require.ErrorIs(t, waitErr, browserauth.ErrBrowserClosed)
-		st, err := svc.FlowStatus(snap.ID)
-		require.NoError(t, err)
-		assert.Equal(t, appconnect.StateCanceled, st.State)
 	})
 }
 
@@ -1356,6 +1353,46 @@ func TestConnectLease_CrossProcessDifferentHomeAndEnv(t *testing.T) {
 	require.NoError(t, err, "child Amazon subprocess failed: %s", string(outAmz))
 	assert.Contains(t, string(outAmz), "LOCKED")
 	amzLease.Release()
+}
+
+type fallbackCleanupStore struct {
+	credentials.Store
+	cleanupErr error
+}
+
+func (f *fallbackCleanupStore) Set(ctx context.Context, rec credentials.Record) error {
+	if err := f.Store.Set(ctx, rec); err != nil {
+		return err
+	}
+	return f.cleanupErr
+}
+
+func TestMonarchConnector_FallbackCleanupWarningCommitsKeyringSession(t *testing.T) {
+	setTestHome(t)
+	t.Setenv("MONARCH_COOKIE", "")
+
+	base := newTestCredStore(t)
+	store := &fallbackCleanupStore{
+		Store: base,
+		cleanupErr: &credentials.FallbackCleanupError{
+			Provider: credentials.ProviderMonarch,
+			Err:      errors.New("permission denied removing fallback file"),
+		},
+	}
+	conn := NewMonarchConnector(&config.Config{}, store, discardLogger())
+	conn.validateCookie = func(_ context.Context, _ string) (int, error) { return 12, nil }
+
+	svc := appconnect.NewService(discardLogger())
+	svc.Register(conn)
+	snap, err := svc.Start(t.Context(), appconnect.Request{
+		Target:     TargetMonarch,
+		PasteInput: "session_id=kr-ok; csrftoken=c",
+	})
+	require.NoError(t, err)
+	sum, err := svc.Wait(t.Context(), snap.ID)
+	require.NoError(t, err)
+	assert.Equal(t, credentials.BackendKeyring, sum.StorageBackend)
+	assert.Contains(t, sum.ShadowWarning, "failed to retire superseded fallback file copy")
 }
 
 func TestConnectLeaseSubprocessHelper(t *testing.T) {

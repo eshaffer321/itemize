@@ -374,7 +374,7 @@ func MonarchShadowWarning(ctx context.Context, res MonarchCookieResolution, stor
 func NewMonarchClientFromCookie(cookie string, baseLogger *slog.Logger) (*monarch.Client, error) {
 	cookie = strings.TrimSpace(cookie)
 	if cookie == "" {
-		return nil, errMissingMonarchCookie()
+		return nil, ErrMissingMonarchCookie()
 	}
 	if baseLogger != nil {
 		return monarch.NewClient(&monarch.ClientOptions{
@@ -385,8 +385,9 @@ func NewMonarchClientFromCookie(cookie string, baseLogger *slog.Logger) (*monarc
 	return monarch.NewClientWithCookie(cookie)
 }
 
-func errMissingMonarchCookie() error {
-	return fmt.Errorf("monarch cookie not set: run 'itemize connect monarch' (or set MONARCH_COOKIE / monarch.cookie in config.yaml to your browser session cookie); MONARCH_TOKEN is no longer supported")
+// ErrMissingMonarchCookie returns the standard missing-cookie error reusing MonarchCookieSetHint.
+func ErrMissingMonarchCookie() error {
+	return fmt.Errorf("monarch cookie not set: %s (or set monarch.cookie in config.yaml); MONARCH_TOKEN is no longer supported", MonarchCookieSetHint)
 }
 
 // NewMonarchClientWithStore authenticates with a Monarch session cookie resolved
@@ -397,7 +398,7 @@ func NewMonarchClientWithStore(cfg *config.Config, store credentials.Store, base
 		return nil, err
 	}
 	if res.Cookie == "" {
-		return nil, errMissingMonarchCookie()
+		return nil, ErrMissingMonarchCookie()
 	}
 	return NewMonarchClientFromCookie(res.Cookie, baseLogger)
 }

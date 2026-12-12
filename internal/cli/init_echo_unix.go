@@ -40,9 +40,17 @@ func disableTerminalEcho(fd int) (func(), error) {
 }
 
 // pollReadFD polls fd alongside a ctx-triggered self-pipe so cancellation or
-// deadline wakes immediately without leaving a blocked reader goroutine,
-// invoking step whenever fd is readable until step returns done=true or an error.
-func pollReadFD(ctx context.Context, fd int, beforePoll func(), step func(fd int) (done bool, err error)) error {
+// deadline wakes immediately without leaving a blocked reader goroutine. On
+// each readable event it performs unix.Read into nextBuf() (retrying EINTR and
+// EAGAIN) and passes the read slice (empty on EOF) to onData until onData
+// returns done=true or an error.
+func pollReadFD(
+	ctx context.Context,
+	fd int,
+	beforePoll func(),
+	nextBuf func() []byte,
+	onData func(chunk []byte) (done bool, err error),
+) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -94,7 +102,15 @@ func pollReadFD(ctx context.Context, fd int, beforePoll func(), step func(fd int
 			}
 			return context.Canceled
 		}
-		done, err := step(fd)
+		readBuf := nextBuf()
+		n, readErr := unix.Read(fd, readBuf)
+		if readErr == syscall.EINTR || readErr == syscall.EAGAIN {
+			continue
+		}
+		if readErr != nil {
+			return readErr
+		}
+		done, err := onData(readBuf[:n])
 		if err != nil {
 			return err
 		}
@@ -127,21 +143,14 @@ func readTerminalSecretPlatform(ctx context.Context, fd int, writePrompt func())
 func readSecretFD(ctx context.Context, fd int) (string, error) {
 	var ret []byte
 	var buf [1]byte
-	err := pollReadFD(ctx, fd, beforeSecretPoll, func(fd int) (bool, error) {
-		n, readErr := unix.Read(fd, buf[:])
-		if readErr == syscall.EINTR || readErr == syscall.EAGAIN {
-			return false, nil
-		}
-		if readErr != nil {
-			return false, readErr
-		}
-		if n == 0 {
+	err := pollReadFD(ctx, fd, beforeSecretPoll, func() []byte { return buf[:] }, func(data []byte) (bool, error) {
+		if len(data) == 0 {
 			if len(ret) > 0 {
 				return true, nil
 			}
 			return false, io.EOF
 		}
-		switch buf[0] {
+		switch data[0] {
 		case '\n':
 			return true, nil
 		case '\r':
@@ -151,7 +160,7 @@ func readSecretFD(ctx context.Context, fd int) (string, error) {
 				ret = ret[:len(ret)-1]
 			}
 		default:
-			ret = append(ret, buf[0])
+			ret = append(ret, data[0])
 		}
 		return false, nil
 	})

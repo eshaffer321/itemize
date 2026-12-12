@@ -233,8 +233,7 @@ func checkMonarchDoctorWithStore(
 	}
 	if res.Cookie == "" {
 		status.FixHint = clients.MonarchCookieSetHint
-		_, missingErr := clients.NewMonarchClientFromCookie("", baseLogger)
-		return status, missingErr
+		return status, clients.ErrMissingMonarchCookie()
 	}
 	mClient, err := clients.NewMonarchClientFromCookie(res.Cookie, baseLogger)
 	if err != nil {

@@ -22,6 +22,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 const (
@@ -50,6 +51,7 @@ type AmazonConnector struct {
 	validateCookies func(cookies []*amazon.Cookie, fp amazon.BrowserFingerprint) ([]*amazon.Cookie, error)
 	pollInterval    time.Duration
 	goos            string
+	now             func() time.Time
 }
 
 // NewAmazonConnector constructs an AmazonConnector.
@@ -61,7 +63,21 @@ func NewAmazonConnector(cfg *config.Config, logger *slog.Logger) *AmazonConnecto
 		validateCookies: ValidateAndRefreshAmazonCookies,
 		pollInterval:    defaultPollInterval,
 		goos:            runtime.GOOS,
+		now:             time.Now,
 	}
+}
+
+func (c *AmazonConnector) currentTime() time.Time {
+	if c.now != nil {
+		return c.now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+// AcquireAmazonCookieLease acquires the shared cross-process advisory lease for
+// cookiePath so sync cookie persistence and connect/disconnect never race.
+func AcquireAmazonCookieLease(cookiePath, operation string) (*procguard.Guard, error) {
+	return acquireResourceLease(TargetAmazon, cookiePath, operation)
 }
 
 func (c *AmazonConnector) Descriptor() appconnect.TargetDescriptor {
@@ -312,7 +328,7 @@ func (c *AmazonConnector) Connect(
 			if len(filtered) == 0 {
 				continue
 			}
-		} else if !hasEssentialAmazonCookies(filtered, time.Now().UTC()) {
+		} else if !hasEssentialAmazonCookies(filtered, c.currentTime()) {
 			continue
 		}
 
@@ -326,6 +342,7 @@ func (c *AmazonConnector) Connect(
 	// the persistent profile lock is released before HTTP validation runs.
 	_ = sess.Close()
 
+	saveNow := c.currentTime()
 	cookiesToSave := harvested
 	if !req.SkipValidation {
 		emit(appconnect.StateValidating, "Validating Amazon session...")
@@ -333,14 +350,17 @@ func (c *AmazonConnector) Connect(
 		if valErr != nil {
 			return nil, &AmazonAuthCheckError{Err: valErr}
 		}
-		if !hasEssentialAmazonCookies(refreshed, time.Now().UTC()) {
+		saveNow = c.currentTime()
+		cookiesToSave = prepareAmazonCookies(refreshed, saveNow)
+		if !hasEssentialAmazonCookies(cookiesToSave, saveNow) {
 			return nil, &AmazonAuthCheckError{Err: errors.New("refreshed Amazon cookies are missing required unexpired auth cookies")}
 		}
-		cookiesToSave = refreshed
+	} else {
+		cookiesToSave = prepareAmazonCookies(harvested, saveNow)
 	}
 
 	if err := commit(func(_ context.Context) error {
-		return ReplaceAmazonCookieSnapshot(destination, cookiesToSave, fp)
+		return replaceAmazonCookieSnapshotAt(destination, cookiesToSave, fp, saveNow)
 	}); err != nil {
 		return nil, fmt.Errorf("failed to save Amazon cookies: %w", err)
 	}
@@ -622,15 +642,12 @@ func ValidateAndRefreshAmazonCookies(cookies []*amazon.Cookie, fingerprint amazo
 // fsync + parent-dir sync) with symlink refusal and without altering permissions
 // on pre-existing parent directories.
 func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) error {
-	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink Amazon cookie destination %q", destination)
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect Amazon cookie destination %q: %w", destination, lstatErr)
-	}
+	now := time.Now().UTC()
+	return replaceAmazonCookieSnapshotAt(destination, prepareAmazonCookies(cookies, now), fingerprint, now)
+}
 
-	nowUnix := time.Now().Unix()
+func prepareAmazonCookies(cookies []*amazon.Cookie, now time.Time) []*amazon.Cookie {
+	nowUnix := now.Unix()
 	dedup := make(map[string]*amazon.Cookie, len(cookies))
 	for _, ck := range cookies {
 		if ck == nil || (ck.Expires > 0 && ck.Expires <= nowUnix) {
@@ -652,6 +669,17 @@ func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, f
 		}
 		return valid[i].Path < valid[j].Path
 	})
+	return valid
+}
+
+func replaceAmazonCookieSnapshotAt(destination string, prepared []*amazon.Cookie, fingerprint amazon.BrowserFingerprint, now time.Time) error {
+	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink Amazon cookie destination %q", destination)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect Amazon cookie destination %q: %w", destination, lstatErr)
+	}
 
 	var fpCopy *amazon.BrowserFingerprint
 	if fingerprint != (amazon.BrowserFingerprint{}) {
@@ -659,9 +687,9 @@ func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, f
 		fpCopy = &fp
 	}
 	payload := amazon.CookieFile{
-		Cookies:            valid,
+		Cookies:            prepared,
 		BrowserFingerprint: fpCopy,
-		UpdatedAt:          time.Now().UTC(),
+		UpdatedAt:          now.UTC(),
 	}
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {

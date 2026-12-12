@@ -24,7 +24,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
-	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
 const (
@@ -96,7 +95,7 @@ func NewMonarchConnector(cfg *config.Config, store credentials.Store, logger *sl
 		logger:        logger,
 		launchBrowser: defaultLaunchBrowser,
 		validateCookie: func(ctx context.Context, cookie string) (int, error) {
-			client, err := monarch.NewClientWithCookie(cookie)
+			client, err := clients.NewMonarchClientFromCookie(cookie, logger)
 			if err != nil {
 				return 0, err
 			}
@@ -368,9 +367,18 @@ func (c *MonarchConnector) persistMonarchCookie(
 		SessionCookie: cookieHeader,
 		ExpiresAt:     expiresAt,
 	}
-	var storeInfo credentials.StoreInfo
+	var (
+		storeInfo      credentials.StoreInfo
+		cleanupWarning string
+	)
 	if err := commit(func(writeCtx context.Context) error {
 		if err := c.store.Set(writeCtx, rec); err != nil {
+			if credentials.IsFallbackCleanupError(err) {
+				// Keyring commit succeeded; only removing the superseded fallback copy failed.
+				storeInfo = credentials.StoreInfo{Backend: credentials.BackendKeyring}
+				cleanupWarning = err.Error()
+				return nil
+			}
 			return err
 		}
 		if _, info, infoErr := c.store.GetWithInfo(writeCtx, credentials.ProviderMonarch); infoErr == nil {
@@ -381,6 +389,13 @@ func (c *MonarchConnector) persistMonarchCookie(
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	if cleanupWarning != "" {
+		if shadowWarning != "" {
+			shadowWarning += "; " + cleanupWarning
+		} else {
+			shadowWarning = cleanupWarning
+		}
 	}
 
 	details := map[string]any{

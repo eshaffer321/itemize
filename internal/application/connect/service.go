@@ -389,15 +389,6 @@ func (s *Service) Wait(ctx context.Context, flowID string) (*ConnectionSummary, 
 	return nil, errors.New(snap.Error)
 }
 
-// FlowStatus returns a point-in-time snapshot of flowID.
-func (s *Service) FlowStatus(flowID string) (FlowSnapshot, error) {
-	tf, ok := s.flows.Get(flowID)
-	if !ok {
-		return FlowSnapshot{}, ErrFlowNotFound
-	}
-	return tf.Snapshot(cloneFlowSnapshot), nil
-}
-
 // CancelFlow cancels an active, non-committing flow by ID.
 func (s *Service) CancelFlow(flowID string) error {
 	tf, ok := s.flows.Get(flowID)

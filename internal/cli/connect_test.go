@@ -353,10 +353,6 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		}, nil, []string{"monarch", "-account", "bad"}, nil, io.Discard, io.Discard)
 		require.Error(t, err)
 
-		st, err := svc.FlowStatus(amzSnap.ID)
-		require.NoError(t, err)
-		assert.NotEqual(t, appconnect.StateCanceled, st.State)
-
 		close(releaseAmazon)
 		sum, err := svc.Wait(t.Context(), amzSnap.ID)
 		require.NoError(t, err)

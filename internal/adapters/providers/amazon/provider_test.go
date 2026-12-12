@@ -15,6 +15,7 @@ import (
 	"time"
 
 	amazongo "github.com/eshaffer321/amazon-go"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -963,4 +964,34 @@ func (f *fakeAmazonClient) FetchTransactions(_ context.Context, orderID string) 
 func (f *fakeAmazonClient) HealthCheck() error {
 	f.healthChecked = true
 	return f.healthErr
+}
+
+func TestProvider_SaveCookiesRespectsDisconnectLeaseAndRemovedFile(t *testing.T) {
+	cookieFile := filepath.Join(t.TempDir(), "cookies-default.json")
+	writeAmazonCookieFile(t, cookieFile, []*amazongo.Cookie{
+		{Name: "session-id", Value: "s", Domain: ".amazon.com", Path: "/"},
+	})
+
+	// 1. When a connect/disconnect lease is actively held, saveCookies skips persisting.
+	lease, err := connectadapter.AcquireAmazonCookieLease(cookieFile, "disconnect amazon")
+	require.NoError(t, err)
+	clientBusy := &fakeAmazonClient{}
+	providerBusy := NewProviderWithClient(nil, &ProviderConfig{CookieFile: cookieFile}, clientBusy)
+	providerBusy.saveCookies(clientBusy)
+	assert.False(t, clientBusy.cookiesSaved, "saveCookies must skip when connect/disconnect holds lease")
+	lease.Release()
+
+	// 2. When the cookie file still exists and no lease is held, saveCookies persists normally.
+	clientOK := &fakeAmazonClient{}
+	providerOK := NewProviderWithClient(nil, &ProviderConfig{CookieFile: cookieFile}, clientOK)
+	providerOK.saveCookies(clientOK)
+	assert.True(t, clientOK.cookiesSaved)
+
+	// 3. After disconnect removes the file, saveCookies must NOT recreate it.
+	require.NoError(t, os.Remove(cookieFile))
+	clientRemoved := &fakeAmazonClient{}
+	providerRemoved := NewProviderWithClient(nil, &ProviderConfig{CookieFile: cookieFile}, clientRemoved)
+	providerRemoved.saveCookies(clientRemoved)
+	assert.False(t, clientRemoved.cookiesSaved, "saveCookies must not resurrect a cookie snapshot removed by disconnect")
+	assert.NoFileExists(t, cookieFile)
 }

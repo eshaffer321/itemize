@@ -55,7 +55,7 @@ func ExpandUserPath(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		path = expandUserPathWithHome(path, home)
+		path = filepath.Join(home, path[2:])
 	}
 	return filepath.Abs(path)
 }
