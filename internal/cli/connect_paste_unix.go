@@ -42,24 +42,11 @@ func readConnectPasteInput(
 		}
 		fd := int(rawFD)
 		if isTTY && term.IsTerminal(fd) {
-			oldState, stateErr := term.GetState(fd)
-			if termios, err := unix.IoctlGetTermios(fd, ioctlReadTermios); err == nil {
-				next := *termios
-				next.Lflag &^= unix.ECHO
-				next.Lflag |= unix.ICANON | unix.ISIG
-				next.Iflag |= unix.ICRNL
-				if setErr := unix.IoctlSetTermios(fd, ioctlWriteTermios, &next); setErr != nil {
-					if stateErr == nil {
-						_ = term.Restore(fd, oldState)
-					}
-					return "", setErr
-				}
+			restore, err := disableTerminalEcho(fd)
+			if err != nil {
+				return "", err
 			}
-			if stateErr == nil {
-				defer func() {
-					_ = term.Restore(fd, oldState)
-				}()
-			}
+			defer restore()
 		}
 		if isTTY && writePrompt != nil {
 			writePrompt()
@@ -80,76 +67,31 @@ func readConnectPasteInput(
 	return readConnectPasteBounded(ctx, in, maxBytes)
 }
 
-// readPasteFD polls fd alongside a ctx-triggered self-pipe so deadline/SIGINT
-// wakes immediately without leaking a blocked reader goroutine.
+// readPasteFD reads bounded chunks from fd using the shared self-pipe poll loop.
 func readPasteFD(ctx context.Context, fd int, maxBytes int) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	rPipe, wPipe, err := os.Pipe()
-	if err != nil {
-		return nil, err
-	}
-	stopWatch := context.AfterFunc(ctx, func() {
-		_ = wPipe.Close()
-	})
-	defer func() {
-		stopWatch()
-		_ = rPipe.Close()
-		_ = wPipe.Close()
-	}()
-
-	pipeFD := rPipe.Fd()
-	if pipeFD > uintptr(math.MaxInt32) || fd > math.MaxInt32 {
-		return nil, io.ErrUnexpectedEOF
-	}
-	pollFds := []unix.PollFd{
-		{Fd: int32(fd), Events: unix.POLLIN},
-		{Fd: int32(pipeFD), Events: unix.POLLIN},
-	}
-
 	limit := maxBytes + 1
 	var out []byte
 	var chunk [4096]byte
-	for len(out) < limit {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		for {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			_, pErr := unix.Poll(pollFds, -1)
-			if pErr == syscall.EINTR {
-				continue
-			}
-			if pErr != nil {
-				return nil, pErr
-			}
-			break
-		}
-		if pollFds[1].Revents != 0 || ctx.Err() != nil {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			return nil, context.Canceled
-		}
-
+	err := pollReadFD(ctx, fd, nil, func(fd int) (bool, error) {
 		toRead := len(chunk)
 		if rem := limit - len(out); rem < toRead {
 			toRead = rem
 		}
 		n, readErr := unix.Read(fd, chunk[:toRead])
 		if readErr == syscall.EINTR || readErr == syscall.EAGAIN {
-			continue
+			return false, nil
 		}
 		if readErr != nil {
-			return nil, readErr
+			return false, readErr
 		}
 		if n == 0 {
-			return out, nil
+			return true, nil
 		}
 		out = append(out, chunk[:n]...)
+		return len(out) >= limit, nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

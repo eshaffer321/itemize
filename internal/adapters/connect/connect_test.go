@@ -530,15 +530,43 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		}
 		assert.True(t, found)
 
-		// Also verify ReplaceAmazonCookieSnapshot writes readable JSON with BrowserFingerprint.
+		// Also verify ReplaceAmazonCookieSnapshot persists expected cookies (retaining
+		// session cookies, dropping nil/expired entries, deduplicating identities, and
+		// sorting deterministically) alongside BrowserFingerprint.
 		dest := filepath.Join(t.TempDir(), "sub", "cookies-wife.json")
-		require.NoError(t, ReplaceAmazonCookieSnapshot(dest, refreshed, fp))
+		futureExp := time.Now().Add(24 * time.Hour).Unix()
+		pastExp := time.Now().Add(-time.Hour).Unix()
+		snapshotInput := append([]*amazon.Cookie{
+			nil,
+			{Name: "expired-cookie", Value: "gone", Domain: ".amazon.com", Path: "/", Expires: pastExp},
+			{Name: "session-cookie", Value: "keep-session", Domain: ".amazon.com", Path: "/", Expires: 0},
+			{Name: "dup-cookie", Value: "old-val", Domain: ".amazon.com", Path: "/", Expires: futureExp},
+			{Name: "dup-cookie", Value: "new-val", Domain: ".amazon.com", Path: "/", Expires: futureExp},
+		}, refreshed...)
+		require.NoError(t, ReplaceAmazonCookieSnapshot(dest, snapshotInput, fp))
 		raw, err := os.ReadFile(dest)
 		require.NoError(t, err)
 		var cf amazon.CookieFile
 		require.NoError(t, json.Unmarshal(raw, &cf))
 		require.NotNil(t, cf.BrowserFingerprint)
 		assert.Equal(t, fp, *cf.BrowserFingerprint)
+		gotCookies := make(map[string]string, len(cf.Cookies))
+		for _, ck := range cf.Cookies {
+			require.NotNil(t, ck)
+			gotCookies[ck.Name] = ck.Value
+		}
+		assert.Equal(t, map[string]string{
+			"at-main":        "at",
+			"dup-cookie":     "new-val",
+			"session-cookie": "keep-session",
+			"session-id":     "sid",
+			"session-token":  "refreshed-tok",
+			"ubid-main":      "ubid",
+		}, gotCookies)
+		assert.Len(t, cf.Cookies, 6)
+		for i := 1; i < len(cf.Cookies); i++ {
+			assert.LessOrEqual(t, cf.Cookies[i-1].Name, cf.Cookies[i].Name, "persisted cookies must be sorted deterministically")
+		}
 	})
 
 	t.Run("Monarch paste edge cases, double-quoted cURL, ANSI-C escapes, and browser persistent validation failure", func(t *testing.T) {
@@ -619,7 +647,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		legacyPath := filepath.Join(legacyDir, "cookies.json")
 		require.NoError(t, os.WriteFile(legacyPath, []byte(`{"cookies":[{"name":"session-id","value":"legacy"}]}`), 0o600))
 
-		expanded, err := ExpandUserPath("~/sub/dir")
+		expanded, err := browserauth.ExpandUserPath("~/sub/dir")
 		require.NoError(t, err)
 		assert.Equal(t, filepath.Join(home, "sub", "dir"), expanded)
 

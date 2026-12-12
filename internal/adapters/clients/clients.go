@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -378,7 +379,7 @@ func NewMonarchClientFromCookie(cookie string, baseLogger *slog.Logger) (*monarc
 	if baseLogger != nil {
 		return monarch.NewClient(&monarch.ClientOptions{
 			Cookie: cookie,
-			Logger: baseLogger.With("system", "monarch"),
+			Logger: logging.WithSystem(baseLogger, "monarch"),
 		})
 	}
 	return monarch.NewClientWithCookie(cookie)

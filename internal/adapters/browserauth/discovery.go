@@ -44,6 +44,29 @@ func FindChromium(explicit string) (string, error) {
 	return findChromiumWith(runtime.GOOS, explicit, homeDir, isExecutableFile, exec.LookPath)
 }
 
+// ExpandUserPath resolves a leading ~/ prefix against the user's home directory
+// and returns an absolute path.
+func ExpandUserPath(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(path, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		path = expandUserPathWithHome(path, home)
+	}
+	return filepath.Abs(path)
+}
+
+func expandUserPathWithHome(path, homeDir string) string {
+	if strings.HasPrefix(path, "~/") && homeDir != "" {
+		return filepath.Join(homeDir, path[2:])
+	}
+	return path
+}
+
 func findChromiumWith(
 	goos, explicit, homeDir string,
 	isExec func(string) bool,
@@ -62,10 +85,7 @@ func findChromiumWith(
 			}
 			return "", fmt.Errorf("%w: %q is not an executable browser binary on PATH", ErrBrowserNotFound, trimmed)
 		}
-		candidate := trimmed
-		if strings.HasPrefix(candidate, "~/") && homeDir != "" {
-			candidate = filepath.Join(homeDir, candidate[2:])
-		}
+		candidate := expandUserPathWithHome(trimmed, homeDir)
 		if isExec(candidate) {
 			if abs, err := filepath.Abs(candidate); err == nil {
 				return abs, nil

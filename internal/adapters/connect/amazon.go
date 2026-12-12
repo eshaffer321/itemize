@@ -204,7 +204,7 @@ func (c *AmazonConnector) Connect(
 
 	var profileDir string
 	if strings.TrimSpace(req.ProfileDir) != "" {
-		profileDir, err = ExpandUserPath(req.ProfileDir)
+		profileDir, err = browserauth.ExpandUserPath(req.ProfileDir)
 		if err != nil {
 			return nil, fmt.Errorf("resolve Amazon profile dir: %w", err)
 		}
@@ -490,7 +490,7 @@ func PrepareAmazonProfile(account string) (string, error) {
 // expanding leading ~/ prefixes consistently for all callers.
 func AmazonCookieDestination(cookieFile, account string) (string, error) {
 	if trimmed := strings.TrimSpace(cookieFile); trimmed != "" {
-		expanded, err := ExpandUserPath(trimmed)
+		expanded, err := browserauth.ExpandUserPath(trimmed)
 		if err != nil {
 			return "", fmt.Errorf("failed to expand Amazon cookie file path %q: %w", trimmed, err)
 		}
@@ -515,21 +515,6 @@ func DomainMatchesAmazon(domain string) bool {
 	d := strings.ToLower(strings.TrimSpace(domain))
 	return d == "amazon.com" || d == ".amazon.com" ||
 		d == "www.amazon.com" || d == ".www.amazon.com"
-}
-
-// ExpandUserPath resolves a leading ~/ prefix and returns an absolute path.
-func ExpandUserPath(path string) (string, error) {
-	if path == "" {
-		return "", nil
-	}
-	if strings.HasPrefix(path, "~/") {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
-		path = filepath.Join(home, path[2:])
-	}
-	return filepath.Abs(path)
 }
 
 // DeriveAmazonFingerprint builds an amazon-go BrowserFingerprint from CDP

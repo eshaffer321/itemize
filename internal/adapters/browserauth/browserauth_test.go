@@ -789,3 +789,22 @@ func TestLaunch_PipeHandshakeStderrSaturationOwnsProfileAndTeardown(t *testing.T
 		assert.Less(t, time.Since(started), 15*time.Second)
 	})
 }
+
+func TestExpandUserPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	empty, err := ExpandUserPath("")
+	require.NoError(t, err)
+	assert.Empty(t, empty)
+
+	expanded, err := ExpandUserPath("~/sub/chrome")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, "sub", "chrome"), expanded)
+
+	absInput := filepath.Join(home, "direct", "bin")
+	absOut, err := ExpandUserPath(absInput)
+	require.NoError(t, err)
+	assert.Equal(t, absInput, absOut)
+}
