@@ -90,6 +90,9 @@ func Launch(ctx context.Context, opts LaunchOptions) (*Session, error) {
 		stderrBuf:      stderrBuf,
 		done:           done,
 		closeGrace:     defaultCloseGrace,
+		groupAlive: func() bool {
+			return processGroupExists(pid)
+		},
 		killGroup: func(sigTerm bool) {
 			if sigTerm {
 				terminateProcessGroup(pid, syscall.SIGTERM)

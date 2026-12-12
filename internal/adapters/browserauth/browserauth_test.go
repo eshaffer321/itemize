@@ -200,6 +200,17 @@ func TestCDPClient_PipeFramingLargePayloadsMultiplexAndOverflow(t *testing.T) {
 		t.Fatal("expected event from Events()")
 	}
 
+	// Oversized unsolicited event (>maxBufferedEventBytes) is dropped without blocking Call responses.
+	droppedBefore := client.DroppedEvents()
+	require.NoError(t, writeNULJSON(peerWrite, map[string]any{
+		"method": "Network.dataReceived",
+		"params": map[string]string{"blob": strings.Repeat("Z", maxBufferedEventBytes+1024)},
+	}))
+	verAfter, err := client.BrowserVersion(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "Chrome/152.0.0.0", verAfter.Product)
+	assert.Greater(t, client.DroppedEvents(), droppedBefore)
+
 	require.NoError(t, client.CloseBrowser(ctx))
 	<-peerDone
 	require.NoError(t, client.Close())
@@ -338,20 +349,22 @@ func TestFindChromium_DiscoveryOrderAndExplicitValidation(t *testing.T) {
 	noLook := func(string) (string, error) { return "", errors.New("not found") }
 
 	t.Run("macOS prefers Google Chrome before Brave and Arc", func(t *testing.T) {
+		wantChrome := filepath.Join("/Applications", "Google Chrome.app/Contents/MacOS/Google Chrome")
+		wantBrave := filepath.Join("/Applications", "Brave Browser.app/Contents/MacOS/Brave Browser")
 		got, err := findChromiumWith("darwin", "", "/Users/test", func(p string) bool {
-			return p == "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser" ||
-				p == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+			return p == wantBrave || p == wantChrome
 		}, noLook)
 		require.NoError(t, err)
-		assert.Equal(t, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", got)
+		assert.Equal(t, wantChrome, got)
 	})
 
 	t.Run("macOS falls back to ~/Applications", func(t *testing.T) {
+		wantArc := filepath.Join("/Users/test", "Applications", "Arc.app/Contents/MacOS/Arc")
 		got, err := findChromiumWith("darwin", "", "/Users/test", func(p string) bool {
-			return p == "/Users/test/Applications/Arc.app/Contents/MacOS/Arc"
+			return p == wantArc
 		}, noLook)
 		require.NoError(t, err)
-		assert.Equal(t, "/Users/test/Applications/Arc.app/Contents/MacOS/Arc", got)
+		assert.Equal(t, wantArc, got)
 	})
 
 	t.Run("linux checks PATH in priority order", func(t *testing.T) {
@@ -457,6 +470,68 @@ func TestCDPClient_WriteCancellationOnStalledPipeClosesTransport(t *testing.T) {
 	err = client.CloseBrowser(closeCtx)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrBrowserClosed)
+}
+
+func TestSession_CloseVerifiesProcessGroupShutdownBeforeDeletingOwnedProfile(t *testing.T) {
+	t.Run("kills lingering group after leader exit and removes owned profile once group exits", func(t *testing.T) {
+		dir := t.TempDir()
+		done := make(chan struct{})
+		close(done) // leader already exited, child still in group
+
+		groupStillAlive := true
+		termSent := false
+		sess := &Session{
+			profileDir:     dir,
+			ownsProfileDir: true,
+			pid:            4242,
+			done:           done,
+			closeGrace:     40 * time.Millisecond,
+			groupAlive: func() bool {
+				return groupStillAlive
+			},
+			killGroup: func(sigTerm bool) {
+				if sigTerm {
+					termSent = true
+					groupStillAlive = false
+				}
+			},
+		}
+
+		require.NoError(t, sess.Close())
+		assert.True(t, termSent, "expected SIGTERM to lingering process group")
+		_, statErr := os.Stat(dir)
+		assert.ErrorIs(t, statErr, os.ErrNotExist)
+	})
+
+	t.Run("preserves owned profile and returns error when group refuses to exit", func(t *testing.T) {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "in-use")
+		require.NoError(t, os.WriteFile(marker, []byte("x"), 0o600))
+		done := make(chan struct{})
+		close(done)
+
+		killSent := false
+		sess := &Session{
+			profileDir:     dir,
+			ownsProfileDir: true,
+			pid:            4243,
+			done:           done,
+			closeGrace:     20 * time.Millisecond,
+			groupAlive:     func() bool { return true },
+			killGroup: func(sigTerm bool) {
+				if !sigTerm {
+					killSent = true
+				}
+			},
+		}
+
+		// Override the final wait by keeping test fast: waitForGroupExit takes 2s on SIGKILL path.
+		err := sess.Close()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "did not exit cleanly")
+		assert.True(t, killSent, "expected SIGKILL escalation")
+		assert.FileExists(t, marker, "owned profile must not be deleted while process group is still alive")
+	})
 }
 
 func TestCleanStaleChromiumSingletons_PortableNoOp(t *testing.T) {

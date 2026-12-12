@@ -22,9 +22,11 @@ const (
 	// misbehaving peer cannot cause unbounded memory growth.
 	maxCDPMessageBytes = 64 << 20 // 64 MiB
 
-	// eventChannelBuffer bounds queued unsolicited CDP events so unread events
-	// never block pending Call responses.
-	eventChannelBuffer = 4096
+	// eventChannelBuffer and maxBufferedEventBytes together bound queued
+	// unsolicited CDP event memory to at most 16 MiB (256 * 64 KiB) so unread
+	// events can neither block Call responses nor accumulate gigabytes of RAM.
+	eventChannelBuffer    = 256
+	maxBufferedEventBytes = 64 << 10 // 64 KiB per buffered unsolicited event
 )
 
 // ErrFrameTooLarge indicates a CDP pipe message exceeded maxCDPMessageBytes.
@@ -357,7 +359,10 @@ func (c *CDPClient) writeFrame(ctx context.Context, payload []byte) error {
 	type writeDeadliner interface {
 		SetWriteDeadline(time.Time) error
 	}
-	var stopWatch func() bool
+	var (
+		stopWatch func() bool
+		cbDone    chan struct{}
+	)
 	if wd, ok := c.w.(writeDeadliner); ok {
 		deadlineSupported := true
 		if dl, hasDL := ctx.Deadline(); hasDL {
@@ -368,24 +373,40 @@ func (c *CDPClient) writeFrame(ctx context.Context, payload []byte) error {
 			deadlineSupported = false
 		}
 		if deadlineSupported {
+			cbDone = make(chan struct{})
 			stopWatch = context.AfterFunc(ctx, func() {
+				defer close(cbDone)
 				_ = wd.SetWriteDeadline(time.Now())
 			})
 			defer func() {
-				stopWatch()
+				if !stopWatch() {
+					<-cbDone
+				}
 				_ = wd.SetWriteDeadline(time.Time{})
 			}()
 		} else {
+			cbDone = make(chan struct{})
 			stopWatch = context.AfterFunc(ctx, func() {
+				defer close(cbDone)
 				_ = c.Close()
 			})
-			defer stopWatch()
+			defer func() {
+				if !stopWatch() {
+					<-cbDone
+				}
+			}()
 		}
 	} else {
+		cbDone = make(chan struct{})
 		stopWatch = context.AfterFunc(ctx, func() {
+			defer close(cbDone)
 			_ = c.Close()
 		})
-		defer stopWatch()
+		defer func() {
+			if !stopWatch() {
+				<-cbDone
+			}
+		}()
 	}
 
 	written := 0
@@ -451,6 +472,10 @@ func (c *CDPClient) readLoop() {
 			continue
 		}
 		if env.Method != "" {
+			if len(env.Method)+len(env.SessionID)+len(env.Params) > maxBufferedEventBytes {
+				c.droppedEvents.Add(1)
+				continue
+			}
 			select {
 			case c.events <- Event{
 				Method:    env.Method,

@@ -16,7 +16,7 @@ var (
 	// ErrBrowserClosed indicates the browser closed before sign-in completed.
 	ErrBrowserClosed = errors.New("browser closed before sign-in completed")
 	// ErrBrowserUnsupported indicates guided browser login is unsupported on this OS.
-	ErrBrowserUnsupported = errors.New("guided browser connect is not supported on this OS; use -paste")
+	ErrBrowserUnsupported = errors.New("guided browser connect is not supported on this OS")
 )
 
 var macOSBrowserRelativePaths = []string{

@@ -42,6 +42,7 @@ type Session struct {
 	waitErrMu      sync.Mutex
 	waitErr        error
 	closeGrace     time.Duration
+	groupAlive     func() bool
 	killGroup      func(sigTerm bool)
 	closeOnce      sync.Once
 }
@@ -100,14 +101,14 @@ func (s *Session) Close() error {
 			ctx, cancel := closeBrowserContext(grace)
 			_ = s.cdp.CloseBrowser(ctx)
 			cancel()
-			s.waitForExit(grace)
+			s.waitForGroupExit(grace)
 		}
 
-		if !s.isExited() && s.killGroup != nil {
+		if !s.isGroupGone() && s.killGroup != nil {
 			s.killGroup(true)
-			if !s.waitForExit(min(500*time.Millisecond, grace)) {
+			if !s.waitForGroupExit(min(500*time.Millisecond, grace)) {
 				s.killGroup(false)
-				s.waitForExit(2 * time.Second)
+				s.waitForGroupExit(2 * time.Second)
 			}
 		}
 
@@ -118,12 +119,50 @@ func (s *Session) Close() error {
 		}
 
 		if s.ownsProfileDir && s.profileDir != "" {
-			if err := os.RemoveAll(s.profileDir); err != nil && closeErr == nil {
+			if !s.isGroupGone() {
+				if closeErr == nil {
+					closeErr = fmt.Errorf("browser process group %d did not exit cleanly; preserving ephemeral profile %q", s.pid, s.profileDir)
+				}
+			} else if err := os.RemoveAll(s.profileDir); err != nil && closeErr == nil {
 				closeErr = err
 			}
 		}
 	})
 	return closeErr
+}
+
+func (s *Session) isGroupGone() bool {
+	if !s.isExited() {
+		return false
+	}
+	if s.groupAlive != nil && s.groupAlive() {
+		return false
+	}
+	return true
+}
+
+func (s *Session) waitForGroupExit(timeout time.Duration) bool {
+	if s.isGroupGone() {
+		return true
+	}
+	deadline := time.Now().Add(timeout)
+	if !s.isExited() {
+		if !s.waitForExit(timeout) {
+			return false
+		}
+	}
+	if s.groupAlive == nil || !s.groupAlive() {
+		return true
+	}
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for time.Now().Before(deadline) {
+		<-ticker.C
+		if !s.groupAlive() {
+			return true
+		}
+	}
+	return !s.groupAlive()
 }
 
 func (s *Session) isExited() bool {

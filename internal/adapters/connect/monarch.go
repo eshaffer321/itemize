@@ -180,6 +180,9 @@ func (c *MonarchConnector) connectBrowser(
 		Logger:     c.logger,
 	})
 	if err != nil {
+		if errors.Is(err, browserauth.ErrBrowserUnsupported) {
+			return nil, fmt.Errorf("%w; use 'itemize connect monarch -paste' instead", err)
+		}
 		return nil, err
 	}
 	defer func() { _ = sess.Close() }()
@@ -426,6 +429,9 @@ func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (head
 	}
 
 	sid, hasSID := byName["session_id"]
+	if !hasSID || strings.TrimSpace(sid.cookie.Value) == "" {
+		sid, hasSID = byName["sessionid"]
+	}
 	if !hasSID || strings.TrimSpace(sid.cookie.Value) == "" {
 		return "", time.Time{}, 0, false
 	}

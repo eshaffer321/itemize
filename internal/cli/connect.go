@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -235,6 +236,16 @@ func RunConnectCommand(
 		statusOut = errOut
 	}
 
+	var (
+		statusMu     sync.Mutex
+		statusClosed bool
+	)
+	defer func() {
+		statusMu.Lock()
+		statusClosed = true
+		statusMu.Unlock()
+	}()
+
 	req := appconnect.Request{
 		Target:      target,
 		Account:     strings.TrimSpace(account),
@@ -243,6 +254,11 @@ func RunConnectCommand(
 		Timeout:     flowTimeout,
 		OnStatus: func(ev appconnect.StatusEvent) {
 			if ev.Message == "" || ev.State == appconnect.StateCompleted {
+				return
+			}
+			statusMu.Lock()
+			defer statusMu.Unlock()
+			if statusClosed {
 				return
 			}
 			_, _ = fmt.Fprintln(statusOut, ev.Message)

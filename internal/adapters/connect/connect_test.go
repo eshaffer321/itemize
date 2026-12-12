@@ -146,6 +146,16 @@ func TestMonarchConnector_CookieFilteringHostCheckRetryShadowAndPaste(t *testing
 		assert.NotContains(t, header, "datadog-junk")
 		assert.NotContains(t, header, "expired_cookie")
 		assert.NotContains(t, header, "bad_crlf")
+
+		// Also accept Django-style "sessionid" cookie name if Monarch sends it instead of "session_id".
+		legacyHeader, legacyExp, legacyCount, legacyOK := buildMonarchCookieHeader([]browserauth.Cookie{
+			{Name: "sessionid", Value: "dj-sid", Domain: "api.monarch.com", Path: "/", Expires: float64(now.Add(12 * time.Hour).Unix())},
+			{Name: "csrftoken", Value: "dj-csrf", Domain: ".monarch.com", Path: "/"},
+		}, now)
+		require.True(t, legacyOK)
+		assert.Equal(t, 2, legacyCount)
+		assert.Equal(t, "csrftoken=dj-csrf; sessionid=dj-sid", legacyHeader)
+		assert.True(t, legacyExp.Equal(now.Add(12*time.Hour)))
 	})
 
 	t.Run("browser flow ignores accounts.google.com, retries transient validation failure, saves to keyring, and warns on env vs config shadow", func(t *testing.T) {
@@ -804,7 +814,8 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		assert.True(t, st.Connected)
 		assert.Equal(t, []string{"default", "wife"}, st.Accounts)
 
-		// 3. Explicit -cookie-file normalizes to the same file: lock key regardless of account name.
+		// 3. Explicit -cookie-file normalizes to the same file: lock key regardless of account name,
+		// AND matches the named account's own key when pointing at ~/.amazon-go/cookies-wife.json.
 		sharedFile := filepath.Join(t.TempDir(), "shared.json")
 		k1, err := conn.NormalizeAccount(appconnect.Request{Target: TargetAmazon, Account: "wife", CookieFile: sharedFile})
 		require.NoError(t, err)
@@ -812,6 +823,33 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		require.NoError(t, err)
 		assert.Equal(t, "file:"+filepath.Clean(sharedFile), k1)
 		assert.Equal(t, k1, k2)
+
+		kNamedWife, err := conn.NormalizeAccount(appconnect.Request{Target: TargetAmazon, Account: "wife"})
+		require.NoError(t, err)
+		kExplicitWife, err := conn.NormalizeAccount(appconnect.Request{Target: TargetAmazon, CookieFile: filepath.Join(home, ".amazon-go", "cookies-wife.json")})
+		require.NoError(t, err)
+		assert.Equal(t, kNamedWife, kExplicitWife, "named account and explicit CookieFile pointing to same file must share lock key")
+
+		// Target-specific unsupported-OS errors: Monarch suggests -paste; Amazon does NOT.
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return nil, browserauth.ErrBrowserUnsupported
+		}
+		snapWinAmz, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "wincheck"})
+		require.NoError(t, err)
+		_, winAmzErr := svc.Wait(t.Context(), snapWinAmz.ID)
+		require.ErrorIs(t, winAmzErr, browserauth.ErrBrowserUnsupported)
+		assert.NotContains(t, winAmzErr.Error(), "-paste")
+
+		mConn := NewMonarchConnector(&config.Config{}, newTestCredStore(t), discardLogger())
+		mConn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return nil, browserauth.ErrBrowserUnsupported
+		}
+		svc.Register(mConn)
+		snapWinMon, err := svc.Start(t.Context(), appconnect.Request{Target: TargetMonarch})
+		require.NoError(t, err)
+		_, winMonErr := svc.Wait(t.Context(), snapWinMon.ID)
+		require.ErrorIs(t, winMonErr, browserauth.ErrBrowserUnsupported)
+		assert.Contains(t, winMonErr.Error(), "itemize connect monarch -paste")
 
 		// 4. Unnamed Disconnect removes cfg.CookieFile; named Disconnect removes cookies-wife.json.
 		require.NoError(t, svc.Disconnect(t.Context(), TargetAmazon, ""))

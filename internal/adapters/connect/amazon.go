@@ -91,6 +91,9 @@ func (c *AmazonConnector) resolveAmazonTarget(req appconnect.Request) (normKey, 
 		if dErr != nil {
 			return "", "", "", false, dErr
 		}
+		if expanded, expErr := ExpandUserPath(dest); expErr == nil && expanded != "" {
+			dest = expanded
+		}
 		return "file:" + filepath.Clean(dest), account, dest, true, nil
 	}
 	if account != "" {
@@ -98,7 +101,7 @@ func (c *AmazonConnector) resolveAmazonTarget(req appconnect.Request) (normKey, 
 		if dErr != nil {
 			return "", "", "", false, dErr
 		}
-		return account, account, dest, false, nil
+		return "file:" + filepath.Clean(dest), account, dest, false, nil
 	}
 	if strings.TrimSpace(req.ProfileDir) != "" {
 		dest, dErr := AmazonCookieDestination("", "")
@@ -111,7 +114,7 @@ func (c *AmazonConnector) resolveAmazonTarget(req appconnect.Request) (normKey, 
 	if dErr != nil {
 		return "", "", "", false, dErr
 	}
-	return defaultAmazonAccount, defaultAmazonAccount, dest, false, nil
+	return "file:" + filepath.Clean(dest), defaultAmazonAccount, dest, false, nil
 }
 
 func (c *AmazonConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
@@ -175,6 +178,9 @@ func (c *AmazonConnector) Connect(
 		Logger:     c.logger,
 	})
 	if err != nil {
+		if errors.Is(err, browserauth.ErrBrowserUnsupported) {
+			return nil, fmt.Errorf("%w (Amazon guided browser connect is supported on macOS and Linux)", err)
+		}
 		return nil, err
 	}
 	defer func() { _ = sess.Close() }()
@@ -235,6 +241,10 @@ func (c *AmazonConnector) Connect(
 	}
 
 	fp := DeriveAmazonFingerprint(sess.Version(), c.goos)
+	// Close the browser as soon as cookies and version metadata are harvested so
+	// the persistent profile lock is released before HTTP validation runs.
+	_ = sess.Close()
+
 	cookiesToSave := harvested
 	if !req.SkipValidation {
 		emit(appconnect.StateValidating, "Validating Amazon session...")
@@ -251,7 +261,6 @@ func (c *AmazonConnector) Connect(
 		return nil, fmt.Errorf("failed to save Amazon cookies: %w", err)
 	}
 
-	_ = sess.Close()
 	return &appconnect.ConnectionSummary{
 		Target:          TargetAmazon,
 		Account:         account,
