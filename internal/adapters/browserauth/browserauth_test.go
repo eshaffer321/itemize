@@ -757,7 +757,8 @@ func TestLaunch_PipeHandshakeStderrSaturationOwnsProfileAndTeardown(t *testing.T
 	})
 
 	t.Run("concurrent persistent launch on same ProfileDir fails cleanly with procguard.ErrLocked", func(t *testing.T) {
-		profileDir := filepath.Join(t.TempDir(), "contended-profile")
+		// Include '?' in directory name to verify literal path locking (not SQLite URI query parsing).
+		profileDir := filepath.Join(t.TempDir(), "Chrome?work")
 		sess, err := Launch(t.Context(), LaunchOptions{
 			BinaryPath: makeMockChromeWrapper(t, "normal"),
 			ProfileDir: profileDir,
@@ -765,6 +766,7 @@ func TestLaunch_PipeHandshakeStderrSaturationOwnsProfileAndTeardown(t *testing.T
 			ReadyWait:  15 * time.Second,
 		})
 		require.NoError(t, err)
+		assert.FileExists(t, filepath.Join(profileDir, ".itemize-profile.lock"))
 
 		_, err2 := Launch(t.Context(), LaunchOptions{
 			BinaryPath: makeMockChromeWrapper(t, "normal"),

@@ -133,7 +133,7 @@ func (s *Session) Close() error {
 			}
 		}
 
-		if s.profileGuard != nil {
+		if s.profileGuard != nil && groupGone {
 			s.profileGuard.Release()
 		}
 	})
@@ -225,10 +225,11 @@ func validateAndPrepareProfile(opts LaunchOptions) (profileDir string, owns bool
 	if mkErr := credentials.MkdirAllDurable(cleanDir, 0o700); mkErr != nil {
 		return "", false, nil, fmt.Errorf("create browser profile directory %q: %w", cleanDir, mkErr)
 	}
-	// Hold an exclusive cross-process lease on the persistent profile before
-	// inspecting or cleaning Chromium's Singleton* markers so concurrent
-	// itemize launches can never unlink another active browser's live lock.
-	guard, lockErr := procguard.TryAcquire(filepath.Join(cleanDir, ".itemize-profile"), "browser profile")
+	// Hold an exclusive cross-process lease at a literal lock path inside the
+	// persistent profile before inspecting or cleaning Chromium's Singleton*
+	// markers so concurrent itemize launches can never unlink another active
+	// browser's live lock (including paths containing '?' or '#').
+	guard, lockErr := procguard.TryAcquireLiteral(filepath.Join(cleanDir, ".itemize-profile.lock"), "browser profile")
 	if lockErr != nil {
 		return "", false, nil, fmt.Errorf("lock browser profile %q: %w", cleanDir, lockErr)
 	}

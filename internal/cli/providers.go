@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	amazongo "github.com/eshaffer321/amazon-go"
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -182,12 +181,14 @@ func NewAmazonProviderExact(cfg *config.Config, base *slog.Logger, account strin
 	amazonLogger := logging.WithSystem(base, "amazon")
 
 	cookieFile := ""
-	if account == "" && cfg != nil && strings.TrimSpace(cfg.Providers.Amazon.CookieFile) != "" {
-		expanded, err := connectadapter.ExpandUserPath(strings.TrimSpace(cfg.Providers.Amazon.CookieFile))
+	if account == "" {
+		resolved, isCustom, err := connectadapter.ResolveAmazonCookieFile(cfg, "", "")
 		if err != nil {
-			return nil, fmt.Errorf("failed to expand Amazon cookie file path: %w", err)
+			return nil, err
 		}
-		cookieFile = expanded
+		if isCustom {
+			cookieFile = resolved
+		}
 	}
 
 	providerCfg := &amazonprovider.ProviderConfig{
@@ -290,18 +291,10 @@ func ListAllAmazonAccounts(cfg *config.Config) ([]string, error) {
 	}
 
 	var accounts []string
-	if cfg != nil && strings.TrimSpace(cfg.Providers.Amazon.CookieFile) != "" {
-		expanded, expErr := connectadapter.ExpandUserPath(strings.TrimSpace(cfg.Providers.Amazon.CookieFile))
-		if expErr != nil {
-			return nil, fmt.Errorf("failed to expand Amazon cookie file path: %w", expErr)
-		}
-		if ok, _ := checkNonEmptyCredentialFile(expanded); ok {
-			accounts = append(accounts, "")
-		}
-	} else if defaultPath, err := amazongo.DefaultCookiePath(); err == nil {
-		if ok, _ := checkNonEmptyCredentialFile(defaultPath); ok {
-			accounts = append(accounts, "")
-		}
+	if defaultPath, _, err := connectadapter.ResolveAmazonCookieFile(cfg, "", ""); err != nil {
+		return nil, err
+	} else if ok, _ := checkNonEmptyCredentialFile(defaultPath); ok {
+		accounts = append(accounts, "")
 	}
 
 	accounts = append(accounts, named...)
@@ -363,20 +356,8 @@ func HasAmazonCredentials(cfg *config.Config, account string) (bool, string) {
 
 // ResolveAmazonCookiePath returns the cookie file path that would be used for account.
 func ResolveAmazonCookiePath(cfg *config.Config, account string) (string, error) {
-	if !targets.IsValidAccountName(account) {
-		return "", fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
-	}
-	if cfg != nil && strings.TrimSpace(cfg.Providers.Amazon.CookieFile) != "" && account == "" {
-		expanded, err := connectadapter.ExpandUserPath(strings.TrimSpace(cfg.Providers.Amazon.CookieFile))
-		if err != nil {
-			return "", fmt.Errorf("failed to expand Amazon cookie file path: %w", err)
-		}
-		return expanded, nil
-	}
-	if account != "" {
-		return amazongo.CookiePathForAccount(account)
-	}
-	return amazongo.DefaultCookiePath()
+	path, _, err := connectadapter.ResolveAmazonCookieFile(cfg, "", account)
+	return path, err
 }
 
 func checkNonEmptyCredentialFile(path string) (bool, string) {

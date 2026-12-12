@@ -301,6 +301,15 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		require.NoError(t, err)
 		assert.Equal(t, multiline, gotPaste)
 		assert.Contains(t, out.String(), "Connected monarch [keyring]")
+
+		// 4. Oversized paste input (> maxConnectPasteBytes) fails cleanly at the CLI boundary.
+		oversized := strings.NewReader(strings.Repeat("a", maxConnectPasteBytes+1))
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"monarch", "-paste", "-timeout", "5s"}, oversized, io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "pasted input exceeds")
 	})
 
 	t.Run("injected shared Service does not cancel unrelated active flow on failed Start", func(t *testing.T) {

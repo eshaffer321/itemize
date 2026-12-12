@@ -183,7 +183,8 @@ func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, exactNamed)
 
-	// Configured ~/ cookie_file expands consistently for unnamed account and is ignored for named accounts.
+	// Configured ~/ cookie_file expands consistently across ResolveAmazonCookiePath,
+	// ListAllAmazonAccounts discovery, and NewAmazonProviderExact provider loading.
 	cfgTilde := &config.Config{}
 	cfgTilde.Providers.Amazon.CookieFile = "~/custom-amazon.json"
 	resolvedTilde, err := ResolveAmazonCookiePath(cfgTilde, "")
@@ -192,4 +193,15 @@ func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
 	resolvedNamed, err := ResolveAmazonCookiePath(cfgTilde, "wife")
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(home, ".amazon-go", "cookies-wife.json"), resolvedNamed)
+
+	// Create a valid cookie snapshot at ~/custom-amazon.json and verify discovery + provider load.
+	require.NoError(t, os.WriteFile(resolvedTilde, []byte(`{"cookies":[{"name":"session-id","value":"s","domain":".amazon.com"}]}`), 0o600))
+	allAccounts, err := ListAllAmazonAccounts(cfgTilde)
+	require.NoError(t, err)
+	assert.Contains(t, allAccounts, "", "ListAllAmazonAccounts must discover unnamed account via expanded ~/ cookie_file")
+	hasCreds, detail := HasAmazonCredentials(cfgTilde, "")
+	assert.True(t, hasCreds, detail)
+	exactTilde, err := NewAmazonProviderExact(cfgTilde, nil, "")
+	require.NoError(t, err)
+	assert.NotNil(t, exactTilde)
 }

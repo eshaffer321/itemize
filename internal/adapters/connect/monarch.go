@@ -4,6 +4,8 @@ package connect
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -147,30 +149,57 @@ func (c *MonarchConnector) Connect(
 }
 
 func (c *MonarchConnector) acquireCrossProcessLease(operation string) (*procguard.Guard, error) {
-	lockTarget, err := monarchConnectLockTarget(c.store)
+	scope, err := monarchLeaseScope()
 	if err != nil {
 		return nil, err
 	}
-	if err := credentials.MkdirAllDurable(filepath.Dir(lockTarget), 0o700); err != nil {
-		return nil, fmt.Errorf("create Monarch connect lock directory: %w", err)
-	}
-	return procguard.TryAcquire(lockTarget, operation)
+	return acquireConnectLease(scope, operation)
 }
 
-func monarchConnectLockTarget(store credentials.Store) (string, error) {
-	if store != nil {
-		if path := strings.TrimSpace(store.Info(context.Background()).Path); path != "" {
-			return filepath.Join(filepath.Dir(path), "connect-monarch"), nil
-		}
-	}
+func monarchLeaseScope() (string, error) {
 	if envFile := strings.TrimSpace(os.Getenv("ITEMIZE_CREDENTIALS_FILE")); envFile != "" {
-		return filepath.Join(filepath.Dir(envFile), "connect-monarch"), nil
+		expanded, err := ExpandUserPath(envFile)
+		if err != nil {
+			return "", fmt.Errorf("expand ITEMIZE_CREDENTIALS_FILE for Monarch connect lock: %w", err)
+		}
+		return "monarch:" + filepath.Clean(expanded), nil
 	}
 	defFile, err := credentials.DefaultCredentialsPath()
 	if err != nil {
 		return "", fmt.Errorf("resolve Monarch connect lock path: %w", err)
 	}
-	return filepath.Join(filepath.Dir(defFile), "connect-monarch"), nil
+	return "monarch:" + filepath.Clean(defFile), nil
+}
+
+// acquireConnectLease acquires a cross-process advisory lock inside a dedicated
+// lock directory (separate from credential and cookie snapshot files, resolved
+// statically without probing the OS keyring) using a SHA-256 hash of scope.
+func acquireConnectLease(scope, operation string) (*procguard.Guard, error) {
+	lockDir, err := connectLeaseDir()
+	if err != nil {
+		return nil, err
+	}
+	if err := credentials.MkdirAllDurable(lockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create connect lock directory: %w", err)
+	}
+	sum := sha256.Sum256([]byte(scope))
+	lockPath := filepath.Join(lockDir, "connect-"+hex.EncodeToString(sum[:16])+".lock")
+	return procguard.TryAcquireLiteral(lockPath, operation)
+}
+
+func connectLeaseDir() (string, error) {
+	if envFile := strings.TrimSpace(os.Getenv("ITEMIZE_CREDENTIALS_FILE")); envFile != "" {
+		expanded, err := ExpandUserPath(envFile)
+		if err != nil {
+			return "", fmt.Errorf("expand ITEMIZE_CREDENTIALS_FILE for connect lock: %w", err)
+		}
+		return filepath.Join(filepath.Dir(expanded), ".itemize-connect-locks"), nil
+	}
+	defFile, err := credentials.DefaultCredentialsPath()
+	if err != nil {
+		return "", fmt.Errorf("resolve connect lock directory: %w", err)
+	}
+	return filepath.Join(filepath.Dir(defFile), "locks"), nil
 }
 
 func (c *MonarchConnector) connectPaste(
@@ -322,9 +351,10 @@ func (c *MonarchConnector) persistMonarchCookie(
 	cookieCount int,
 	commit appconnect.CommitFunc,
 ) (*appconnect.ConnectionSummary, error) {
-	// Determine env/config shadowing up front from configuration without
-	// depending on post-commit store reads after the write settles.
-	shadowWarning := monarchPostSaveShadowWarning(c.cfg)
+	// Determine env/config shadowing up front from configuration via the shared
+	// clients formatter without depending on post-commit store reads.
+	shadowRes, _ := clients.ResolveMonarchCookieWithStore(c.cfg, nil)
+	shadowWarning := clients.MonarchShadowWarningForResolution(shadowRes)
 
 	rec := credentials.Record{
 		Provider:      credentials.ProviderMonarch,
@@ -361,21 +391,6 @@ func (c *MonarchConnector) persistMonarchCookie(
 		ShadowWarning:   shadowWarning,
 		Details:         details,
 	}, nil
-}
-
-func monarchPostSaveShadowWarning(cfg *config.Config) string {
-	hasEnv := strings.TrimSpace(os.Getenv("MONARCH_COOKIE")) != ""
-	hasCfg := cfg != nil && strings.TrimSpace(cfg.Monarch.Cookie) != ""
-	switch {
-	case hasEnv && hasCfg:
-		return "MONARCH_COOKIE env var and monarch.cookie in config.yaml override the saved credential store session; run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved session"
-	case hasEnv:
-		return "MONARCH_COOKIE env var overrides the saved credential store session; run 'unset MONARCH_COOKIE' to use the saved session"
-	case hasCfg:
-		return "monarch.cookie in config.yaml overrides the saved credential store session; remove monarch.cookie from config.yaml to use the saved session"
-	default:
-		return ""
-	}
 }
 
 func (c *MonarchConnector) Disconnect(ctx context.Context, account string) error {

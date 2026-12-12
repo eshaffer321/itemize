@@ -1032,6 +1032,30 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 
 		close(releaseMon)
 		_, _ = svcA.Wait(t.Context(), snapA.ID)
+
+		// 6. Existing managed Amazon profile with 0755 permissions is tightened to 0700 by PrepareAmazonProfile.
+		if runtime.GOOS != "windows" {
+			existingProf := filepath.Join(home, ".itemize", "amazon", "tighten")
+			require.NoError(t, os.MkdirAll(existingProf, 0o755))
+			require.NoError(t, os.Chmod(existingProf, 0o755))
+			gotProf, err := PrepareAmazonProfile("tighten")
+			require.NoError(t, err)
+			assert.Equal(t, existingProf, gotProf)
+			profInfo, err := os.Stat(existingProf)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o700), profInfo.Mode().Perm())
+		}
+
+		// 7. Monarch lease never collides with ITEMIZE_CREDENTIALS_FILE even if named connect-monarch.lock.
+		specialCredPath := filepath.Join(t.TempDir(), "connect-monarch.lock")
+		require.NoError(t, os.WriteFile(specialCredPath, []byte("precious-creds"), 0o600))
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", specialCredPath)
+		lease, err := acquireConnectLease("monarch:"+specialCredPath, "connect monarch")
+		require.NoError(t, err)
+		lease.Release()
+		afterCred, err := os.ReadFile(specialCredPath)
+		require.NoError(t, err)
+		assert.Equal(t, "precious-creds", string(afterCred))
 	})
 
 	t.Run("headless mode succeeds when authenticated Orders tab coexists with stale sign-in tab", func(t *testing.T) {

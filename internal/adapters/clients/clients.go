@@ -41,6 +41,8 @@ const (
 	MonarchCookieFixHint = "run 'itemize connect monarch' (or copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE)"
 	// MonarchCookieSetHint is shown when no Monarch session cookie is configured.
 	MonarchCookieSetHint = `run 'itemize connect monarch' (or set MONARCH_COOKIE="session_id=...; csrftoken=...")`
+	// MonarchSavedSessionFixHint is shown when a credential-store Monarch session is expired or rejected.
+	MonarchSavedSessionFixHint = "run 'itemize connect monarch' to refresh your saved Monarch session"
 )
 
 // ErrMonarchAuth indicates that Monarch rejected the configured session cookie
@@ -304,6 +306,61 @@ func ResolveMonarchCookieWithStore(cfg *config.Config, store credentials.Store) 
 	}, nil
 }
 
+// MonarchShadowWarningForResolution formats the actionable warning when res's
+// env or config source shadows a saved credential-store Monarch session.
+func MonarchShadowWarningForResolution(res MonarchCookieResolution) string {
+	switch res.Source {
+	case CredentialSourceEnv:
+		if res.HasConfigOverride {
+			return "MONARCH_COOKIE env var and monarch.cookie in config.yaml override the saved credential store session; run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved session"
+		}
+		return "MONARCH_COOKIE env var overrides the saved credential store session; run 'unset MONARCH_COOKIE' to use the saved session"
+	case CredentialSourceConfig:
+		return "monarch.cookie in config.yaml overrides the saved credential store session; remove monarch.cookie from config.yaml to use the saved session"
+	default:
+		return ""
+	}
+}
+
+// MonarchShadowFixHint returns the actionable fix hint when a valid env or
+// config Monarch cookie shadows a saved credential-store session.
+func MonarchShadowFixHint(res MonarchCookieResolution, shadowWarning string) string {
+	if shadowWarning == "" {
+		return ""
+	}
+	switch res.Source {
+	case CredentialSourceEnv:
+		if res.HasConfigOverride {
+			return "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved Monarch session"
+		}
+		return "run 'unset MONARCH_COOKIE' to use the saved Monarch session"
+	case CredentialSourceConfig:
+		return "remove monarch.cookie from config.yaml to use the saved Monarch session"
+	default:
+		return ""
+	}
+}
+
+// MonarchAuthFailHint returns the actionable recovery hint when Monarch
+// rejects the active cookie, accounting for env/config shadowing.
+func MonarchAuthFailHint(res MonarchCookieResolution, shadowWarning string) string {
+	if shadowWarning != "" {
+		switch res.Source {
+		case CredentialSourceEnv:
+			if res.HasConfigOverride {
+				return "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved credential store session, or run 'itemize connect monarch'"
+			}
+			return "run 'unset MONARCH_COOKIE' to use the saved credential store session, or run 'itemize connect monarch'"
+		case CredentialSourceConfig:
+			return "remove monarch.cookie from config.yaml to use the saved credential store session, or run 'itemize connect monarch'"
+		}
+	}
+	if res.Source == CredentialSourceAuthStore {
+		return MonarchSavedSessionFixHint
+	}
+	return MonarchCookieFixHint
+}
+
 // MonarchShadowWarning returns an actionable warning when an env var or config.yaml
 // Monarch cookie overrides a saved Monarch session in store, or "" if no shadowing exists.
 func MonarchShadowWarning(ctx context.Context, res MonarchCookieResolution, store credentials.Store) string {
@@ -317,17 +374,7 @@ func MonarchShadowWarning(ctx context.Context, res MonarchCookieResolution, stor
 	if err != nil || rec == nil || strings.TrimSpace(rec.SessionCookie) == "" {
 		return ""
 	}
-	switch res.Source {
-	case CredentialSourceEnv:
-		if res.HasConfigOverride {
-			return "MONARCH_COOKIE env var and monarch.cookie in config.yaml override the saved credential store session; run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved session"
-		}
-		return "MONARCH_COOKIE env var overrides the saved credential store session; run 'unset MONARCH_COOKIE' to use the saved session"
-	case CredentialSourceConfig:
-		return "monarch.cookie in config.yaml overrides the saved credential store session; remove monarch.cookie from config.yaml to use the saved session"
-	default:
-		return ""
-	}
+	return MonarchShadowWarningForResolution(res)
 }
 
 // NewMonarchClientFromCookie constructs a monarch-go client from an already-resolved cookie.

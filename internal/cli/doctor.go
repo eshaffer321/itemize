@@ -229,7 +229,7 @@ func checkMonarchDoctorWithStore(
 		CredentialStorePath:    res.StoreInfo.Path,
 		ExpiresAt:              res.ExpiresAt,
 		ShadowWarning:          shadowWarning,
-		FixHint:                monarchShadowFixHint(res, shadowWarning),
+		FixHint:                clients.MonarchShadowFixHint(res, shadowWarning),
 	}
 	if res.Cookie == "" {
 		status.FixHint = clients.MonarchCookieSetHint
@@ -238,7 +238,7 @@ func checkMonarchDoctorWithStore(
 	}
 	mClient, err := clients.NewMonarchClientFromCookie(res.Cookie, baseLogger)
 	if err != nil {
-		status.FixHint = monarchAuthFailHint(res, shadowWarning)
+		status.FixHint = clients.MonarchAuthFailHint(res, shadowWarning)
 		return status, err
 	}
 	if offline {
@@ -246,7 +246,7 @@ func checkMonarchDoctorWithStore(
 	}
 	cats, err := mClient.Transactions.Categories().List(ctx)
 	if err != nil {
-		status.FixHint = monarchAuthFailHint(res, shadowWarning)
+		status.FixHint = clients.MonarchAuthFailHint(res, shadowWarning)
 		return status, fmt.Errorf("monarch API rejected session or failed: %w", err)
 	}
 	status.TotalCategories = len(cats)
@@ -254,47 +254,12 @@ func checkMonarchDoctorWithStore(
 	if cfg.HasAnyOwnerConfigured() {
 		hh, hhErr := mClient.Household.Get(ctx)
 		if hhErr != nil {
-			status.FixHint = monarchAuthFailHint(res, shadowWarning)
+			status.FixHint = clients.MonarchAuthFailHint(res, shadowWarning)
 			return status, fmt.Errorf("failed to fetch Monarch household for configured owners: %w", hhErr)
 		}
 		status.Household = hh
 	}
 	return status, nil
-}
-
-func monarchShadowFixHint(res clients.MonarchCookieResolution, shadowWarning string) string {
-	if shadowWarning == "" {
-		return ""
-	}
-	switch res.Source {
-	case clients.CredentialSourceEnv:
-		if res.HasConfigOverride {
-			return "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved Monarch session"
-		}
-		return "run 'unset MONARCH_COOKIE' to use the saved Monarch session"
-	case clients.CredentialSourceConfig:
-		return "remove monarch.cookie from config.yaml to use the saved Monarch session"
-	default:
-		return ""
-	}
-}
-
-func monarchAuthFailHint(res clients.MonarchCookieResolution, shadowWarning string) string {
-	if shadowWarning != "" {
-		switch res.Source {
-		case clients.CredentialSourceEnv:
-			if res.HasConfigOverride {
-				return "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved credential store session, or run 'itemize connect monarch'"
-			}
-			return "run 'unset MONARCH_COOKIE' to use the saved credential store session, or run 'itemize connect monarch'"
-		case clients.CredentialSourceConfig:
-			return "remove monarch.cookie from config.yaml to use the saved credential store session, or run 'itemize connect monarch'"
-		}
-	}
-	if res.Source == clients.CredentialSourceAuthStore {
-		return "run 'itemize connect monarch' to refresh your saved Monarch session"
-	}
-	return clients.MonarchCookieFixHint
 }
 
 func checkConcreteProvider(
