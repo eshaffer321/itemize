@@ -239,8 +239,11 @@ func TestMonarchConnector_CookieFilteringHostCheckRetryShadowAndPaste(t *testing
 		assert.Equal(t, clients.CredentialSourceAuthStore, st.Source)
 
 		// Disconnect removes Monarch; second Disconnect returns ErrNotConnected.
-		require.NoError(t, svc.Disconnect(t.Context(), TargetMonarch, ""))
-		assert.ErrorIs(t, svc.Disconnect(t.Context(), TargetMonarch, ""), appconnect.ErrNotConnected)
+		discMon, err := svc.Disconnect(t.Context(), TargetMonarch, "")
+		require.NoError(t, err)
+		assert.Equal(t, TargetMonarch, discMon.Target)
+		_, err = svc.Disconnect(t.Context(), TargetMonarch, "")
+		assert.ErrorIs(t, err, appconnect.ErrNotConnected)
 	})
 
 	t.Run("failed validation leaves prior stored Monarch cookie untouched", func(t *testing.T) {
@@ -455,10 +458,14 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		assert.Equal(t, []string{"default"}, st.Accounts)
 
 		// Disconnect removes cookie file ONLY and preserves persistent Chrome profile.
-		require.NoError(t, svc.Disconnect(t.Context(), TargetAmazon, "default"))
+		discAmz, err := svc.Disconnect(t.Context(), TargetAmazon, "default")
+		require.NoError(t, err)
+		assert.Equal(t, "default", discAmz.Account)
+		assert.Equal(t, sum.StorageLocation, discAmz.StorageLocation)
 		assert.NoFileExists(t, sum.StorageLocation)
 		assert.DirExists(t, profileDir)
-		assert.ErrorIs(t, svc.Disconnect(t.Context(), TargetAmazon, "default"), appconnect.ErrNotConnected)
+		_, err = svc.Disconnect(t.Context(), TargetAmazon, "default")
+		assert.ErrorIs(t, err, appconnect.ErrNotConnected)
 	})
 
 	t.Run("ReplaceAmazonCookieSnapshot refuses symlink destination and preserves existing parent dir permissions", func(t *testing.T) {
@@ -591,7 +598,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 			"",
 			"   ",
 			"not-a-cookie",
-			strings.Repeat("a", maxMonarchCookieBytes+1),
+			strings.Repeat("a", MaxPasteBytes+1),
 			`curl 'https://api.monarch.com/graphql' -H 'accept: */*'`,
 			`curl 'unterminated`,
 			`curl "unterminated`,
@@ -635,7 +642,8 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		require.NoError(t, err)
 		assert.Equal(t, "session_id=prior; csrftoken=p", rec.SessionCookie)
 
-		assert.ErrorIs(t, conn.Disconnect(t.Context(), "extra"), appconnect.ErrAccountUnsupported)
+		_, err = conn.Disconnect(t.Context(), "extra")
+		assert.ErrorIs(t, err, appconnect.ErrAccountUnsupported)
 	})
 
 	t.Run("Amazon auth check error, skip validation, legacy cookies.json warning, path expansion, and browser close", func(t *testing.T) {
@@ -714,7 +722,8 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		// Invalid account name rejected by NormalizeAccount and Disconnect.
 		_, err = svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "../bad"})
 		require.Error(t, err)
-		assert.Error(t, conn.Disconnect(t.Context(), "../bad"))
+		_, err = conn.Disconnect(t.Context(), "../bad")
+		assert.Error(t, err)
 
 		// Explicit -cookie-file normalizes to file: key distinct from "default", and Windows fingerprint platform works.
 		explicitFile := filepath.Join(t.TempDir(), "custom-amz.json")
@@ -791,7 +800,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 			require.NoError(t, os.WriteFile(symTarget, []byte("{}"), 0o600))
 			symCookie := filepath.Join(legacyDir, "cookies-symacct.json")
 			require.NoError(t, os.Symlink(symTarget, symCookie))
-			err = conn.Disconnect(t.Context(), "symacct")
+			_, err = conn.Disconnect(t.Context(), "symacct")
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "symlink")
 		}
@@ -889,11 +898,17 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		require.ErrorIs(t, winMonErr, browserauth.ErrBrowserUnsupported)
 		assert.Contains(t, winMonErr.Error(), "itemize connect monarch -paste")
 
-		// 4. Unnamed Disconnect removes cfg.CookieFile; named Disconnect removes cookies-wife.json.
-		require.NoError(t, svc.Disconnect(t.Context(), TargetAmazon, ""))
+		// 4. Unnamed Disconnect removes cfg.CookieFile (reporting empty account + exact path); named Disconnect removes cookies-wife.json.
+		discCustom, err := svc.Disconnect(t.Context(), TargetAmazon, "")
+		require.NoError(t, err)
+		assert.Empty(t, discCustom.Account)
+		assert.Equal(t, customCookie, discCustom.StorageLocation)
 		assert.NoFileExists(t, customCookie)
 		assert.FileExists(t, sumWife.StorageLocation)
-		require.NoError(t, svc.Disconnect(t.Context(), TargetAmazon, "wife"))
+		discWife, err := svc.Disconnect(t.Context(), TargetAmazon, "wife")
+		require.NoError(t, err)
+		assert.Equal(t, "wife", discWife.Account)
+		assert.Equal(t, sumWife.StorageLocation, discWife.StorageLocation)
 		assert.NoFileExists(t, sumWife.StorageLocation)
 
 		// 5. Legacy-only cookies.json: explicit named "default" must NOT delete it,
@@ -902,16 +917,21 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		legacyPath := filepath.Join(home, ".amazon-go", "cookies.json")
 		require.NoError(t, os.MkdirAll(filepath.Dir(legacyPath), 0o700))
 		require.NoError(t, os.WriteFile(legacyPath, []byte(`{"cookies":[]}`), 0o600))
-		assert.ErrorIs(t, connNoCfg.Disconnect(t.Context(), "default"), appconnect.ErrNotConnected)
+		_, err = connNoCfg.Disconnect(t.Context(), "default")
+		assert.ErrorIs(t, err, appconnect.ErrNotConnected)
 		assert.FileExists(t, legacyPath, "explicit -account default must not delete separate unnamed legacy cookies.json")
 
 		discKey, err := connNoCfg.NormalizeAccount(appconnect.Request{Target: TargetAmazon, ForDisconnect: true})
 		require.NoError(t, err)
 		assert.Equal(t, "file:"+filepath.Clean(legacyPath), discKey, "unnamed disconnect must lock legacy cookies.json")
 
-		require.NoError(t, connNoCfg.Disconnect(t.Context(), ""))
+		discLegacy, err := connNoCfg.Disconnect(t.Context(), "")
+		require.NoError(t, err)
+		assert.Empty(t, discLegacy.Account)
+		assert.Equal(t, legacyPath, discLegacy.StorageLocation)
 		assert.NoFileExists(t, legacyPath)
-		assert.ErrorIs(t, connNoCfg.Disconnect(t.Context(), ""), appconnect.ErrNotConnected)
+		_, err = connNoCfg.Disconnect(t.Context(), "")
+		assert.ErrorIs(t, err, appconnect.ErrNotConnected)
 	})
 
 	t.Run("tilde cookie_file, expired refreshed cookies, terminal transport errors, skip-auth-check, and cross-process leases", func(t *testing.T) {
@@ -978,7 +998,10 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		require.NoError(t, err)
 		assert.Equal(t, priorData, afterData, "prior cookie snapshot must remain intact on expired refreshed cookies")
 
-		require.NoError(t, svcTilde.Disconnect(t.Context(), TargetAmazon, ""))
+		discTilde, err := svcTilde.Disconnect(t.Context(), TargetAmazon, "")
+		require.NoError(t, err)
+		assert.Empty(t, discTilde.Account)
+		assert.Equal(t, expandedCustom, discTilde.StorageLocation)
 		assert.NoFileExists(t, expandedCustom)
 
 		// 3. Legacy SkipValidation saves non-empty cookies even without session-id.
@@ -1059,7 +1082,8 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		connMonB := NewMonarchConnector(&config.Config{}, mStore, discardLogger())
 		svcB := appconnect.NewService(discardLogger())
 		svcB.Register(connMonB)
-		assert.ErrorIs(t, svcB.Disconnect(t.Context(), TargetMonarch, ""), procguard.ErrLocked)
+		_, err = svcB.Disconnect(t.Context(), TargetMonarch, "")
+		assert.ErrorIs(t, err, procguard.ErrLocked)
 
 		close(releaseMon)
 		_, _ = svcA.Wait(t.Context(), snapA.ID)
@@ -1102,7 +1126,8 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", defaultCredPath)
 		defStoreB := credentials.DefaultStore(discardLogger())
 		connDefB := NewMonarchConnector(&config.Config{}, defStoreB, discardLogger())
-		assert.ErrorIs(t, connDefB.Disconnect(t.Context(), ""), procguard.ErrLocked)
+		_, err = connDefB.Disconnect(t.Context(), "")
+		assert.ErrorIs(t, err, procguard.ErrLocked)
 		leaseDefA.Release()
 
 		// 9. Injected FileStore preserves lease identity independent of ITEMIZE_CREDENTIALS_FILE
@@ -1117,7 +1142,8 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "env-b.json"))
 		fsB := credentials.NewFileStore(explicitFile)
 		connExpB := NewMonarchConnector(&config.Config{}, fsB, discardLogger())
-		assert.ErrorIs(t, connExpB.Disconnect(t.Context(), ""), procguard.ErrLocked)
+		_, err = connExpB.Disconnect(t.Context(), "")
+		assert.ErrorIs(t, err, procguard.ErrLocked)
 		leaseExpA.Release()
 
 		// Keyring-backed fallbackStore must NOT probe the OS keyring when acquiring a lease.
@@ -1148,7 +1174,8 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		connAmzB := NewAmazonConnector(&config.Config{
 			Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: sharedAmzFile}},
 		}, discardLogger())
-		assert.ErrorIs(t, connAmzB.Disconnect(t.Context(), ""), procguard.ErrLocked)
+		_, err = connAmzB.Disconnect(t.Context(), "")
+		assert.ErrorIs(t, err, procguard.ErrLocked)
 		entries, err := os.ReadDir(sharedAmzDir)
 		require.NoError(t, err)
 		for _, entry := range entries {
@@ -1165,7 +1192,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		connBadDir := NewAmazonConnector(&config.Config{
 			Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: emptyDirTarget}},
 		}, discardLogger())
-		err = connBadDir.Disconnect(t.Context(), "")
+		_, err = connBadDir.Disconnect(t.Context(), "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "non-regular")
 		assert.DirExists(t, emptyDirTarget)
@@ -1185,14 +1212,17 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 			connBadFile := NewAmazonConnector(&config.Config{
 				Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: badFile}},
 			}, discardLogger())
-			dErr := connBadFile.Disconnect(t.Context(), "")
+			_, dErr := connBadFile.Disconnect(t.Context(), "")
 			require.Error(t, dErr, "case %s must be refused", tc.name)
 			assert.Contains(t, dErr.Error(), "not an Amazon cookie snapshot")
 			assert.FileExists(t, badFile, "case %s must leave file untouched", tc.name)
 		}
 
 		// Valid Amazon snapshot at custom cookie_file still disconnects cleanly.
-		require.NoError(t, connAmzB.Disconnect(t.Context(), ""))
+		discValid, err := connAmzB.Disconnect(t.Context(), "")
+		require.NoError(t, err)
+		assert.Empty(t, discValid.Account)
+		assert.Equal(t, sharedAmzFile, discValid.StorageLocation)
 		assert.NoFileExists(t, sharedAmzFile)
 	})
 
@@ -1337,7 +1367,7 @@ func TestConnectLeaseSubprocessHelper(t *testing.T) {
 	switch mode {
 	case "monarch":
 		conn := NewMonarchConnector(&config.Config{}, credentials.NewFileStore(target), discardLogger())
-		err := conn.Disconnect(t.Context(), "")
+		_, err := conn.Disconnect(t.Context(), "")
 		if !errors.Is(err, procguard.ErrLocked) {
 			t.Fatalf("expected procguard.ErrLocked, got %v", err)
 		}
@@ -1346,7 +1376,7 @@ func TestConnectLeaseSubprocessHelper(t *testing.T) {
 		conn := NewAmazonConnector(&config.Config{
 			Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: target}},
 		}, discardLogger())
-		err := conn.Disconnect(t.Context(), "")
+		_, err := conn.Disconnect(t.Context(), "")
 		if !errors.Is(err, procguard.ErrLocked) {
 			t.Fatalf("expected procguard.ErrLocked, got %v", err)
 		}

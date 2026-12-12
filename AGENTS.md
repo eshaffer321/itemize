@@ -81,7 +81,7 @@ Layered, with the domain core kept dependency-free. Flow: **CLI / API → applic
 internal/
   api/                local HTTP server (server.go, handlers/, middleware/, dto/)
   application/        sync/ (orchestrator + handlers: walmart, amazon, simple), service/ (HTTP sync jobs),
-                      auth/, connect/, doctor/, learn/, owners/, targets/, undo/
+                      auth/, connect/, doctor/, flowtrack/, learn/, owners/, targets/, undo/
   domain/             pure logic: allocator/, categorizer/ (pluggable LLM backend), learn/, matcher/, splitter/, validator/
   adapters/           browserauth/ (pure-Go --remote-debugging-pipe CDP engine), connect/ (Monarch & Amazon connectors),
                       providers/ (walmart, costco, amazon, target, homedepot), and

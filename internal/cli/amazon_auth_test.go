@@ -47,7 +47,9 @@ func (s *stubAmazonConnectConnector) Connect(ctx context.Context, req appconnect
 	return s.summary, nil
 }
 
-func (s *stubAmazonConnectConnector) Disconnect(_ context.Context, _ string) error { return nil }
+func (s *stubAmazonConnectConnector) Disconnect(_ context.Context, _ string) (*appconnect.DisconnectSummary, error) {
+	return &appconnect.DisconnectSummary{Target: connectadapter.TargetAmazon}, nil
+}
 
 func TestRunAmazonSetup_DelegatesToConnectServiceAndWarnsOnDeprecatedPlaywrightRoot(t *testing.T) {
 	home := t.TempDir()

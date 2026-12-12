@@ -21,7 +21,6 @@ import (
 )
 
 const (
-	maxConnectPasteBytes  = 1 << 20 // 1 MiB
 	connectCleanupTimeout = 5 * time.Second
 )
 
@@ -41,10 +40,11 @@ type ConnectJSONOutput struct {
 
 // DisconnectJSONOutput is the structured JSON output for `itemize disconnect <target> -json`.
 type DisconnectJSONOutput struct {
-	OK      bool   `json:"ok"`
-	Command string `json:"command"`
-	Target  string `json:"target"`
-	Account string `json:"account,omitempty"`
+	OK              bool   `json:"ok"`
+	Command         string `json:"command"`
+	Target          string `json:"target"`
+	Account         string `json:"account,omitempty"`
+	StorageLocation string `json:"storage_location,omitempty"`
 }
 
 func newDefaultConnectService(cfg *config.Config, store credentials.Store, logger *slog.Logger) *appconnect.Service {
@@ -211,7 +211,7 @@ func RunConnectCommand(
 		}
 		pasteDeadline := time.Now().Add(timeout)
 		pasteCtx, pasteCancel := context.WithDeadline(sigCtx, pasteDeadline)
-		rawPaste, readErr := readConnectPasteInput(pasteCtx, in, isTerm(in), maxConnectPasteBytes, func() {
+		rawPaste, readErr := readConnectPasteInput(pasteCtx, in, isTerm(in), connectadapter.MaxPasteBytes, func() {
 			_, _ = fmt.Fprintf(errOut, "Paste your Cookie header or DevTools 'Copy as cURL' command (input hidden), then press %s:\n", connectPasteEOFHint)
 		})
 		pasteCancel()
@@ -345,28 +345,28 @@ func RunDisconnectCommand(
 		svc = newDefaultConnectService(cfg, deps.Store, logger)
 	}
 
-	if err := svc.Disconnect(ctx, target, acct); err != nil {
+	summary, err := svc.Disconnect(ctx, target, acct)
+	if err != nil {
 		return classifyConnectStartError(err)
-	}
-
-	resolvedAcct := acct
-	if target == connectadapter.TargetAmazon && resolvedAcct == "" {
-		resolvedAcct = "default"
 	}
 
 	if jsonOut {
 		return writeJSON(out, DisconnectJSONOutput{
-			OK:      true,
-			Command: "disconnect",
-			Target:  target,
-			Account: resolvedAcct,
+			OK:              true,
+			Command:         "disconnect",
+			Target:          summary.Target,
+			Account:         summary.Account,
+			StorageLocation: summary.StorageLocation,
 		})
 	}
-	if resolvedAcct != "" {
-		_, err = fmt.Fprintf(out, "Disconnected %s (%s).\n", target, resolvedAcct)
-		return err
+	switch {
+	case summary.Account != "":
+		_, err = fmt.Fprintf(out, "Disconnected %s (%s).\n", summary.Target, summary.Account)
+	case summary.StorageLocation != "":
+		_, err = fmt.Fprintf(out, "Disconnected %s (%s).\n", summary.Target, summary.StorageLocation)
+	default:
+		_, err = fmt.Fprintf(out, "Disconnected %s.\n", summary.Target)
 	}
-	_, err = fmt.Fprintf(out, "Disconnected %s.\n", target)
 	return err
 }
 

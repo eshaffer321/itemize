@@ -8,12 +8,14 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -43,11 +45,13 @@ func (c *cliStubConnector) Status(_ context.Context) (appconnect.TargetStatus, e
 func (c *cliStubConnector) Connect(ctx context.Context, req appconnect.Request, emit func(state, msg string), commit appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
 	return c.connectFn(ctx, req, emit, commit)
 }
-func (c *cliStubConnector) Disconnect(ctx context.Context, account string) error {
+func (c *cliStubConnector) Disconnect(ctx context.Context, account string) (*appconnect.DisconnectSummary, error) {
 	if c.disconnectFn != nil {
-		return c.disconnectFn(ctx, account)
+		if err := c.disconnectFn(ctx, account); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	return &appconnect.DisconnectSummary{Target: c.desc.Name, Account: account}, nil
 }
 
 func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *testing.T) {
@@ -302,8 +306,8 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		assert.Equal(t, multiline, gotPaste)
 		assert.Contains(t, out.String(), "Connected monarch [keyring]")
 
-		// 4. Oversized paste input (> maxConnectPasteBytes) fails cleanly at the CLI boundary.
-		oversized := strings.NewReader(strings.Repeat("a", maxConnectPasteBytes+1))
+		// 4. Oversized paste input (> connectadapter.MaxPasteBytes) fails cleanly at the CLI boundary.
+		oversized := strings.NewReader(strings.Repeat("a", connectadapter.MaxPasteBytes+1))
 		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
 			Service:    svc,
 			IsTerminal: func(io.Reader) bool { return false },
@@ -381,5 +385,45 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		assert.Contains(t, st.ShadowWarning, "monarch.cookie")
 		assert.Contains(t, st.FixHint, "unset MONARCH_COOKIE")
 		assert.Contains(t, st.FixHint, "monarch.cookie")
+	})
+
+	t.Run("unnamed Amazon disconnect JSON distinguishes custom cookie_file from named default account", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		defaultCookie := filepath.Join(home, ".amazon-go", "cookies-default.json")
+		customCookie := filepath.Join(home, "custom-amz.json")
+		validSnap := `{"cookies":[{"name":"session-id","value":"s","domain":".amazon.com","path":"/"}],"updated_at":"2026-12-12T00:00:00Z"}`
+		require.NoError(t, os.MkdirAll(filepath.Dir(defaultCookie), 0o700))
+		require.NoError(t, os.WriteFile(defaultCookie, []byte(validSnap), 0o600))
+		require.NoError(t, os.WriteFile(customCookie, []byte(validSnap), 0o600))
+
+		// 1. With cfg.Providers.Amazon.CookieFile set, unnamed disconnect removes ONLY the custom file
+		// and reports storage_location with empty account (NOT "default").
+		cfgCustom := &config.Config{
+			Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: "~/custom-amz.json"}},
+		}
+		var outCustom bytes.Buffer
+		require.NoError(t, RunDisconnectCommand(t.Context(), cfgCustom, ConnectDeps{}, nil, []string{"amazon", "-json"}, &outCustom, io.Discard))
+		var customResp DisconnectJSONOutput
+		require.NoError(t, json.Unmarshal(outCustom.Bytes(), &customResp))
+		assert.True(t, customResp.OK)
+		assert.Equal(t, "amazon", customResp.Target)
+		assert.Empty(t, customResp.Account, "custom cookie_file disconnect must not falsely claim account=default")
+		assert.Equal(t, customCookie, customResp.StorageLocation)
+		assert.NoFileExists(t, customCookie)
+		assert.FileExists(t, defaultCookie, "named default cookie snapshot must remain untouched")
+
+		// 2. Without custom cookie_file, unnamed disconnect removes cookies-default.json and reports account="default".
+		var outDefault bytes.Buffer
+		require.NoError(t, RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{}, nil, []string{"amazon", "-json"}, &outDefault, io.Discard))
+		var defaultResp DisconnectJSONOutput
+		require.NoError(t, json.Unmarshal(outDefault.Bytes(), &defaultResp))
+		assert.True(t, defaultResp.OK)
+		assert.Equal(t, "amazon", defaultResp.Target)
+		assert.Equal(t, "default", defaultResp.Account)
+		assert.Equal(t, defaultCookie, defaultResp.StorageLocation)
+		assert.NoFileExists(t, defaultCookie)
 	})
 }

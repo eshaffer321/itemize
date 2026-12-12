@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -644,7 +645,7 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 			},
 		})
 
-		total := maxTrackedTerminalFlows + 4
+		total := flowtrack.DefaultMaxTerminal + 4
 		flows := make([]*PendingFlow, 0, total)
 		for i := 0; i < total; i++ {
 			f, err := svc.StartLogin(t.Context(), "prune", LoginOptions{})
@@ -656,10 +657,7 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 			require.NoError(t, err)
 		}
 
-		svc.mu.RLock()
-		count := len(svc.flows)
-		svc.mu.RUnlock()
-		assert.LessOrEqual(t, count, maxTrackedTerminalFlows)
+		assert.LessOrEqual(t, len(svc.flows.Snapshot()), flowtrack.DefaultMaxTerminal)
 	})
 
 	t.Run("commit write ignores caller cancellation after committing transition", func(t *testing.T) {

@@ -75,7 +75,7 @@ func (c *AmazonConnector) Descriptor() appconnect.TargetDescriptor {
 
 func (c *AmazonConnector) NormalizeAccount(req appconnect.Request) (string, error) {
 	if req.ForDisconnect {
-		path, _, err := c.resolveDisconnectPath(req.Account)
+		path, _, _, err := c.resolveDisconnectPath(req.Account)
 		if err != nil {
 			return "", err
 		}
@@ -140,30 +140,33 @@ func (c *AmazonConnector) resolveAmazonTarget(req appconnect.Request) (normKey, 
 // remove, keeping explicit named accounts (including -account default) strictly
 // bound to cookies-<account>.json while letting unnamed disconnect target
 // cfg.Providers.Amazon.CookieFile > cookies-default.json > legacy cookies.json.
-func (c *AmazonConnector) resolveDisconnectPath(account string) (path string, isCustom bool, err error) {
+func (c *AmazonConnector) resolveDisconnectPath(account string) (path, resolvedAccount string, isCustom bool, err error) {
 	acct := strings.TrimSpace(account)
 	resolved, custom, err := ResolveAmazonCookieFile(c.cfg, "", acct)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
-	if acct != "" || custom {
-		return resolved, custom, nil
+	if custom {
+		return resolved, "", true, nil
+	}
+	if acct != "" {
+		return resolved, acct, false, nil
 	}
 	namedDefault, err := AmazonCookieDestination("", defaultAmazonAccount)
 	if err != nil {
-		return "", false, err
+		return "", "", false, err
 	}
 	if _, statErr := os.Lstat(namedDefault); statErr == nil {
-		return namedDefault, false, nil
+		return namedDefault, defaultAmazonAccount, false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", false, fmt.Errorf("inspect Amazon cookie file: %w", statErr)
+		return "", "", false, fmt.Errorf("inspect Amazon cookie file: %w", statErr)
 	}
 	if _, statErr := os.Lstat(resolved); statErr == nil {
-		return resolved, false, nil
+		return resolved, "", false, nil
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return "", false, fmt.Errorf("inspect Amazon cookie file: %w", statErr)
+		return "", "", false, fmt.Errorf("inspect Amazon cookie file: %w", statErr)
 	}
-	return namedDefault, false, nil
+	return namedDefault, defaultAmazonAccount, false, nil
 }
 
 func (c *AmazonConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
@@ -356,17 +359,17 @@ func (c *AmazonConnector) Connect(
 	}, nil
 }
 
-func (c *AmazonConnector) Disconnect(_ context.Context, account string) error {
-	path, isCustom, err := c.resolveDisconnectPath(account)
+func (c *AmazonConnector) Disconnect(_ context.Context, account string) (*appconnect.DisconnectSummary, error) {
+	path, resolvedAccount, isCustom, err := c.resolveDisconnectPath(account)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// Skip creating missing directories when disconnecting an account whose
 	// parent directory does not yet exist; an active Connect creates the parent
 	// directory before acquiring the same lease.
 	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
-		return appconnect.ErrNotConnected
+		return nil, appconnect.ErrNotConnected
 	}
 
 	// Acquire a cross-process lease derived from the canonical cookie destination
@@ -374,32 +377,36 @@ func (c *AmazonConnector) Disconnect(_ context.Context, account string) error {
 	// different HOME or ITEMIZE_CREDENTIALS_FILE settings.
 	lease, lockErr := acquireResourceLease(TargetAmazon, path, "disconnect amazon")
 	if lockErr != nil {
-		return lockErr
+		return nil, lockErr
 	}
 	defer lease.Release()
 
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return appconnect.ErrNotConnected
+			return nil, appconnect.ErrNotConnected
 		}
-		return fmt.Errorf("inspect Amazon cookie file: %w", err)
+		return nil, fmt.Errorf("inspect Amazon cookie file: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to remove symlink Amazon cookie file %q", path)
+		return nil, fmt.Errorf("refusing to remove symlink Amazon cookie file %q", path)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing to remove non-regular Amazon cookie path %q", path)
+		return nil, fmt.Errorf("refusing to remove non-regular Amazon cookie path %q", path)
 	}
 	if isCustom {
 		if snapErr := verifyAmazonCookieSnapshot(path, info.Size()); snapErr != nil {
-			return fmt.Errorf("refusing to remove %q: %w; remove it manually or update providers.amazon.cookie_file", path, snapErr)
+			return nil, fmt.Errorf("refusing to remove %q: %w; remove it manually or update providers.amazon.cookie_file", path, snapErr)
 		}
 	}
 	if err := os.Remove(path); err != nil {
-		return fmt.Errorf("remove Amazon cookie file: %w", err)
+		return nil, fmt.Errorf("remove Amazon cookie file: %w", err)
 	}
-	return nil
+	return &appconnect.DisconnectSummary{
+		Target:          TargetAmazon,
+		Account:         resolvedAccount,
+		StorageLocation: path,
+	}, nil
 }
 
 const maxAmazonSnapshotInspectBytes = 4 << 20 // 4 MiB

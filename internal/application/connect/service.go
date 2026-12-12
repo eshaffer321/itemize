@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/google/uuid"
 )
 
@@ -25,11 +26,10 @@ const (
 	StateCanceled        = "canceled"
 	StateExpired         = "expired"
 
-	DefaultFlowTimeout      = 5 * time.Minute
-	maxConcurrentFlows      = 4
-	maxTrackedTerminalFlows = 64
-	commitWriteTimeout      = 30 * time.Second
-	defaultReplaceWait      = 3 * time.Second
+	DefaultFlowTimeout = 5 * time.Minute
+	maxConcurrentFlows = 4
+	commitWriteTimeout = 30 * time.Second
+	defaultReplaceWait = 3 * time.Second
 )
 
 var (
@@ -112,13 +112,20 @@ type FlowSnapshot struct {
 // with a detached bounded write context (30s).
 type CommitFunc func(fn func(writeCtx context.Context) error) error
 
+// DisconnectSummary describes the exact credential artifact removed by Disconnect.
+type DisconnectSummary struct {
+	Target          string `json:"target"`
+	Account         string `json:"account,omitempty"`
+	StorageLocation string `json:"storage_location,omitempty"`
+}
+
 // Connector implements target-specific login harvesting, validation, and disconnect.
 type Connector interface {
 	Descriptor() TargetDescriptor
 	NormalizeAccount(req Request) (string, error)
 	Status(ctx context.Context) (TargetStatus, error)
 	Connect(ctx context.Context, req Request, emit func(state, msg string), commit CommitFunc) (*ConnectionSummary, error)
-	Disconnect(ctx context.Context, account string) error
+	Disconnect(ctx context.Context, account string) (*DisconnectSummary, error)
 }
 
 type flowKey struct {
@@ -126,15 +133,26 @@ type flowKey struct {
 	account string
 }
 
-type trackedFlow struct {
+type connectFlow struct {
+	*flowtrack.Flow[FlowSnapshot]
 	key  flowKey
 	done chan struct{}
+}
 
-	mu        sync.Mutex
-	snapshot  FlowSnapshot
-	cancel    context.CancelFunc
-	termErr   error
-	updatedAt time.Time
+func connectFlowTerminalInfo(cf *connectFlow) (bool, time.Time) {
+	if !isFlowDone(cf) {
+		return false, time.Time{}
+	}
+	var ts time.Time
+	cf.WithLock(func(_ *FlowSnapshot, _ *error, _ *func(), updatedAt *time.Time) {
+		ts = *updatedAt
+	})
+	return true, ts
+}
+
+func cloneFlowSnapshot(snap FlowSnapshot) FlowSnapshot {
+	snap.Connection = cloneSummary(snap.Connection)
+	return snap
 }
 
 // Service owns tracked connect flows, per-(target, account) serialization,
@@ -147,8 +165,8 @@ type Service struct {
 	mu           sync.RWMutex
 	shuttingDown bool
 	connectors   map[string]Connector
-	flows        map[string]*trackedFlow
 	keyLocks     map[flowKey]*sync.Mutex
+	flows        *flowtrack.Registry[*connectFlow]
 
 	wg sync.WaitGroup
 }
@@ -160,8 +178,8 @@ func NewService(logger *slog.Logger) *Service {
 		replaceWait: defaultReplaceWait,
 		now:         time.Now,
 		connectors:  make(map[string]Connector),
-		flows:       make(map[string]*trackedFlow),
 		keyLocks:    make(map[flowKey]*sync.Mutex),
+		flows:       flowtrack.NewRegistry[*connectFlow](flowtrack.DefaultMaxTerminal),
 	}
 }
 
@@ -271,12 +289,10 @@ func (s *Service) Start(ctx context.Context, req Request) (FlowSnapshot, error) 
 		State:     StateStarting,
 		ExpiresAt: expiresAt,
 	}
-	tf := &trackedFlow{
-		key:       key,
-		done:      make(chan struct{}),
-		snapshot:  initialSnap,
-		cancel:    flowCancel,
-		updatedAt: now,
+	tf := &connectFlow{
+		Flow: flowtrack.NewFlow(initialSnap, flowCancel, now),
+		key:  key,
+		done: make(chan struct{}),
 	}
 
 	s.mu.Lock()
@@ -285,13 +301,23 @@ func (s *Service) Start(ctx context.Context, req Request) (FlowSnapshot, error) 
 		flowCancel()
 		return FlowSnapshot{}, context.Canceled
 	}
-	if s.countActiveFlowsLocked() >= maxConcurrentFlows {
+	putErr := s.flows.PutIf(flowID, tf, func(flows map[string]*connectFlow) error {
+		active := 0
+		for _, f := range flows {
+			if !isFlowDone(f) {
+				active++
+			}
+		}
+		if active >= maxConcurrentFlows {
+			return ErrTooManyFlows
+		}
+		return nil
+	}, connectFlowTerminalInfo)
+	if putErr != nil {
 		s.mu.Unlock()
 		flowCancel()
-		return FlowSnapshot{}, ErrTooManyFlows
+		return FlowSnapshot{}, putErr
 	}
-	s.flows[flowID] = tf
-	s.pruneTerminalFlowsLocked()
 	s.wg.Add(1)
 	s.mu.Unlock()
 
@@ -312,7 +338,7 @@ func (s *Service) Wait(ctx context.Context, flowID string) (*ConnectionSummary, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	tf, ok := s.flow(flowID)
+	tf, ok := s.flows.Get(flowID)
 	if !ok {
 		return nil, ErrFlowNotFound
 	}
@@ -323,9 +349,7 @@ func (s *Service) Wait(ctx context.Context, flowID string) (*ConnectionSummary, 
 		select {
 		case <-tf.done:
 		case <-ctx.Done():
-			tf.mu.Lock()
-			state := tf.snapshot.State
-			tf.mu.Unlock()
+			state := tf.Snapshot(nil).State
 			if state != StateCommitting && state != StateCompleted {
 				return nil, ctx.Err()
 			}
@@ -342,39 +366,41 @@ func (s *Service) Wait(ctx context.Context, flowID string) (*ConnectionSummary, 
 		}
 	}
 
-	tf.mu.Lock()
-	defer tf.mu.Unlock()
-	if tf.snapshot.State == StateCompleted {
-		return cloneSummary(tf.snapshot.Connection), nil
+	var (
+		snap    FlowSnapshot
+		termErr error
+	)
+	tf.WithLock(func(s *FlowSnapshot, te *error, _ *func(), _ *time.Time) {
+		snap = cloneFlowSnapshot(*s)
+		termErr = *te
+	})
+	if snap.State == StateCompleted {
+		return snap.Connection, nil
 	}
-	if tf.termErr != nil {
-		return nil, tf.termErr
+	if termErr != nil {
+		return nil, termErr
 	}
-	if tf.snapshot.State == StateCanceled {
+	if snap.State == StateCanceled {
 		return nil, context.Canceled
 	}
-	if tf.snapshot.State == StateExpired {
+	if snap.State == StateExpired {
 		return nil, context.DeadlineExceeded
 	}
-	return nil, errors.New(tf.snapshot.Error)
+	return nil, errors.New(snap.Error)
 }
 
 // FlowStatus returns a point-in-time snapshot of flowID.
 func (s *Service) FlowStatus(flowID string) (FlowSnapshot, error) {
-	tf, ok := s.flow(flowID)
+	tf, ok := s.flows.Get(flowID)
 	if !ok {
 		return FlowSnapshot{}, ErrFlowNotFound
 	}
-	tf.mu.Lock()
-	defer tf.mu.Unlock()
-	snap := tf.snapshot
-	snap.Connection = cloneSummary(snap.Connection)
-	return snap, nil
+	return tf.Snapshot(cloneFlowSnapshot), nil
 }
 
 // CancelFlow cancels an active, non-committing flow by ID.
 func (s *Service) CancelFlow(flowID string) error {
-	tf, ok := s.flow(flowID)
+	tf, ok := s.flows.Get(flowID)
 	if !ok {
 		return ErrFlowNotFound
 	}
@@ -391,10 +417,7 @@ func (s *Service) CancelAllFlows(ctx context.Context) error {
 
 	s.mu.Lock()
 	s.shuttingDown = true
-	active := make([]*trackedFlow, 0, len(s.flows))
-	for _, tf := range s.flows {
-		active = append(active, tf)
-	}
+	active := s.flows.Snapshot()
 	s.mu.Unlock()
 
 	for _, tf := range active {
@@ -418,17 +441,17 @@ func (s *Service) CancelAllFlows(ctx context.Context) error {
 // Disconnect serializes per normalized (target, account), rejects if a matching
 // flow is committing, cancels and awaits any matching active flow, and only then
 // removes the stored credentials via Connector.Disconnect.
-func (s *Service) Disconnect(ctx context.Context, target, account string) error {
+func (s *Service) Disconnect(ctx context.Context, target, account string) (*DisconnectSummary, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	normTarget := normalizeTarget(target)
 	connector, ok := s.connector(normTarget)
 	if !ok {
-		return fmt.Errorf("%w: %q", ErrUnknownTarget, strings.TrimSpace(target))
+		return nil, fmt.Errorf("%w: %q", ErrUnknownTarget, strings.TrimSpace(target))
 	}
 
 	normKey, err := connector.NormalizeAccount(Request{
@@ -437,7 +460,7 @@ func (s *Service) Disconnect(ctx context.Context, target, account string) error 
 		ForDisconnect: true,
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	key := flowKey{target: normTarget, account: normKey}
@@ -446,89 +469,96 @@ func (s *Service) Disconnect(ctx context.Context, target, account string) error 
 	defer keyLock.Unlock()
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 
 	if err := s.cancelAndAwaitKeyFlow(ctx, key, 0); err != nil {
-		return err
+		return nil, err
 	}
 
 	disconnectAccount := displayFlowAccount(account, normKey)
-	if err := connector.Disconnect(ctx, disconnectAccount); err != nil {
-		return err
+	summary, err := connector.Disconnect(ctx, disconnectAccount)
+	if err != nil {
+		return nil, err
+	}
+	if summary == nil {
+		summary = &DisconnectSummary{Target: normTarget, Account: disconnectAccount}
+	} else if summary.Target == "" {
+		summary.Target = normTarget
 	}
 	if s.logger != nil {
-		s.logger.Info("disconnected target", "target", normTarget, "account", disconnectAccount)
+		s.logger.Info("disconnected target", "target", summary.Target, "account", summary.Account)
 	}
-	return nil
+	return summary, nil
 }
 
-func (s *Service) runFlow(flowCtx context.Context, tf *trackedFlow, connector Connector, req Request) {
+func (s *Service) runFlow(flowCtx context.Context, tf *connectFlow, connector Connector, req Request) {
 	defer s.wg.Done()
-	defer s.pruneTerminalFlows()
+	defer s.flows.Prune(connectFlowTerminalInfo)
 	defer close(tf.done)
 	defer func() {
-		tf.mu.Lock()
-		cancel := tf.cancel
-		tf.cancel = nil
-		tf.mu.Unlock()
-		if cancel != nil {
+		if cancel := tf.ClearCancel(); cancel != nil {
 			cancel()
 		}
 	}()
 
 	emit := func(state, msg string) {
-		tf.mu.Lock()
-		if isTerminalState(tf.snapshot.State) || (tf.snapshot.State == StateCommitting && state != StateCommitting) {
-			tf.mu.Unlock()
-			return
-		}
-		if state != "" {
-			tf.snapshot.State = state
-		}
-		tf.snapshot.Message = msg
-		tf.updatedAt = s.now().UTC()
-		tf.mu.Unlock()
+		emitted := false
+		tf.WithLock(func(snap *FlowSnapshot, _ *error, _ *func(), updatedAt *time.Time) {
+			if isTerminalState(snap.State) || (snap.State == StateCommitting && state != StateCommitting) {
+				return
+			}
+			if state != "" {
+				snap.State = state
+			}
+			snap.Message = msg
+			*updatedAt = s.now().UTC()
+			emitted = true
+		})
 
-		if req.OnStatus != nil {
+		if emitted && req.OnStatus != nil {
 			req.OnStatus(StatusEvent{State: state, Message: msg})
 		}
 	}
 
 	commit := func(fn func(writeCtx context.Context) error) error {
-		tf.mu.Lock()
-		switch tf.snapshot.State {
-		case StateCanceled:
-			err := tf.termErr
-			if err == nil {
-				err = context.Canceled
+		var abortErr error
+		tf.WithLock(func(snap *FlowSnapshot, te *error, _ *func(), updatedAt *time.Time) {
+			switch snap.State {
+			case StateCanceled:
+				err := *te
+				if err == nil {
+					err = context.Canceled
+				}
+				abortErr = err
+				return
+			case StateExpired:
+				err := *te
+				if err == nil {
+					err = context.DeadlineExceeded
+				}
+				abortErr = err
+				return
 			}
-			tf.mu.Unlock()
-			return err
-		case StateExpired:
-			err := tf.termErr
-			if err == nil {
-				err = context.DeadlineExceeded
+			if ctxErr := flowCtx.Err(); ctxErr != nil {
+				if errors.Is(ctxErr, context.DeadlineExceeded) {
+					snap.State = StateExpired
+				} else {
+					snap.State = StateCanceled
+				}
+				*te = ctxErr
+				snap.Error = ctxErr.Error()
+				*updatedAt = s.now().UTC()
+				abortErr = ctxErr
+				return
 			}
-			tf.mu.Unlock()
-			return err
+			snap.State = StateCommitting
+			snap.Message = "Saving credentials..."
+			*updatedAt = s.now().UTC()
+		})
+		if abortErr != nil {
+			return abortErr
 		}
-		if ctxErr := flowCtx.Err(); ctxErr != nil {
-			if errors.Is(ctxErr, context.DeadlineExceeded) {
-				tf.snapshot.State = StateExpired
-			} else {
-				tf.snapshot.State = StateCanceled
-			}
-			tf.termErr = ctxErr
-			tf.snapshot.Error = ctxErr.Error()
-			tf.updatedAt = s.now().UTC()
-			tf.mu.Unlock()
-			return ctxErr
-		}
-		tf.snapshot.State = StateCommitting
-		tf.snapshot.Message = "Saving credentials..."
-		tf.updatedAt = s.now().UTC()
-		tf.mu.Unlock()
 
 		if req.OnStatus != nil {
 			req.OnStatus(StatusEvent{State: StateCommitting, Message: "Saving credentials..."})
@@ -542,75 +572,61 @@ func (s *Service) runFlow(flowCtx context.Context, tf *trackedFlow, connector Co
 	summary, err := connector.Connect(flowCtx, req, emit, commit)
 	now := s.now().UTC()
 
-	tf.mu.Lock()
 	if err == nil {
-		tf.snapshot.State = StateCompleted
-		tf.snapshot.Message = "Connected"
-		tf.snapshot.Connection = cloneSummary(summary)
-		tf.snapshot.Error = ""
-		tf.termErr = nil
-		tf.updatedAt = now
-		tf.mu.Unlock()
+		tf.WithLock(func(snap *FlowSnapshot, te *error, _ *func(), updatedAt *time.Time) {
+			snap.State = StateCompleted
+			snap.Message = "Connected"
+			snap.Connection = cloneSummary(summary)
+			snap.Error = ""
+			*te = nil
+			*updatedAt = now
+		})
 		if req.OnStatus != nil {
 			req.OnStatus(StatusEvent{State: StateCompleted, Message: "Connected"})
 		}
 		return
 	}
 
-	if tf.snapshot.State != StateCanceled && tf.snapshot.State != StateExpired {
-		switch {
-		case tf.snapshot.State == StateCommitting:
-			tf.snapshot.State = StateFailed
-		case errors.Is(err, context.DeadlineExceeded) || errors.Is(flowCtx.Err(), context.DeadlineExceeded):
-			tf.snapshot.State = StateExpired
-			if !errors.Is(err, context.DeadlineExceeded) {
-				err = context.DeadlineExceeded
+	tf.WithLock(func(snap *FlowSnapshot, te *error, _ *func(), updatedAt *time.Time) {
+		if snap.State != StateCanceled && snap.State != StateExpired {
+			switch {
+			case snap.State == StateCommitting:
+				snap.State = StateFailed
+			case errors.Is(err, context.DeadlineExceeded) || errors.Is(flowCtx.Err(), context.DeadlineExceeded):
+				snap.State = StateExpired
+				if !errors.Is(err, context.DeadlineExceeded) {
+					err = context.DeadlineExceeded
+				}
+			case errors.Is(err, context.Canceled) || errors.Is(flowCtx.Err(), context.Canceled):
+				snap.State = StateCanceled
+			default:
+				snap.State = StateFailed
 			}
-		case errors.Is(err, context.Canceled) || errors.Is(flowCtx.Err(), context.Canceled):
-			tf.snapshot.State = StateCanceled
-		default:
-			tf.snapshot.State = StateFailed
+			*te = err
+			snap.Error = err.Error()
+			*updatedAt = now
 		}
-		tf.termErr = err
-		tf.snapshot.Error = err.Error()
-		tf.updatedAt = now
-	}
-	tf.mu.Unlock()
+	})
 }
 
 func (s *Service) cancelAndAwaitKeyFlow(ctx context.Context, key flowKey, maxWait time.Duration) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.RLock()
-	var existing *trackedFlow
-	for _, tf := range s.flows {
-		if tf.key != key {
-			continue
-		}
-		if !isFlowDone(tf) {
-			existing = tf
-			break
-		}
-	}
-	s.mu.RUnlock()
-
-	if existing == nil {
+	existing, ok := s.flows.Find(func(tf *connectFlow) bool {
+		return tf.key == key && !isFlowDone(tf)
+	})
+	if !ok {
 		return nil
 	}
 
-	existing.mu.Lock()
-	state := existing.snapshot.State
-	existing.mu.Unlock()
+	state := existing.Snapshot(nil).State
 	if state == StateCommitting {
 		return ErrFlowCommitting
 	}
 	if !isTerminalState(state) {
 		if err := s.cancelTrackedFlow(existing, context.Canceled); err != nil {
-			existing.mu.Lock()
-			state = existing.snapshot.State
-			existing.mu.Unlock()
-			if state == StateCommitting {
+			if existing.Snapshot(nil).State == StateCommitting {
 				return ErrFlowCommitting
 			}
 		}
@@ -637,29 +653,24 @@ func (s *Service) cancelAndAwaitKeyFlow(ctx context.Context, key flowKey, maxWai
 	}
 }
 
-func (s *Service) cancelTrackedFlow(tf *trackedFlow, cause error) error {
+func (s *Service) cancelTrackedFlow(tf *connectFlow, cause error) error {
 	if cause == nil {
 		cause = context.Canceled
 	}
-	tf.mu.Lock()
-	if tf.snapshot.State == StateCommitting || isTerminalState(tf.snapshot.State) {
-		tf.mu.Unlock()
+	canceled := tf.Cancel(s.now().UTC(), cause, func(snap *FlowSnapshot, cause error) bool {
+		if snap.State == StateCommitting || isTerminalState(snap.State) {
+			return false
+		}
+		if errors.Is(cause, context.DeadlineExceeded) {
+			snap.State = StateExpired
+		} else {
+			snap.State = StateCanceled
+		}
+		snap.Error = cause.Error()
+		return true
+	})
+	if !canceled {
 		return ErrFlowNotCancellable
-	}
-	if errors.Is(cause, context.DeadlineExceeded) {
-		tf.snapshot.State = StateExpired
-	} else {
-		tf.snapshot.State = StateCanceled
-	}
-	tf.termErr = cause
-	tf.snapshot.Error = cause.Error()
-	tf.updatedAt = s.now().UTC()
-	cancel := tf.cancel
-	tf.cancel = nil
-	tf.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
 	}
 	return nil
 }
@@ -669,13 +680,6 @@ func (s *Service) connector(target string) (Connector, bool) {
 	defer s.mu.RUnlock()
 	c, ok := s.connectors[target]
 	return c, ok
-}
-
-func (s *Service) flow(flowID string) (*trackedFlow, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	tf, ok := s.flows[strings.TrimSpace(flowID)]
-	return tf, ok
 }
 
 func (s *Service) keyLockFor(key flowKey) *sync.Mutex {
@@ -689,52 +693,7 @@ func (s *Service) keyLockFor(key flowKey) *sync.Mutex {
 	return mu
 }
 
-func (s *Service) countActiveFlowsLocked() int {
-	count := 0
-	for _, tf := range s.flows {
-		if !isFlowDone(tf) {
-			count++
-		}
-	}
-	return count
-}
-
-func (s *Service) pruneTerminalFlows() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pruneTerminalFlowsLocked()
-}
-
-func (s *Service) pruneTerminalFlowsLocked() {
-	if len(s.flows) <= maxTrackedTerminalFlows {
-		return
-	}
-	type terminalEntry struct {
-		id        string
-		updatedAt time.Time
-	}
-	var terminal []terminalEntry
-	for id, tf := range s.flows {
-		if !isFlowDone(tf) {
-			continue
-		}
-		tf.mu.Lock()
-		ts := tf.updatedAt
-		tf.mu.Unlock()
-		terminal = append(terminal, terminalEntry{id: id, updatedAt: ts})
-	}
-	if len(terminal) <= maxTrackedTerminalFlows {
-		return
-	}
-	sort.Slice(terminal, func(i, j int) bool {
-		return terminal[i].updatedAt.Before(terminal[j].updatedAt)
-	})
-	for i := 0; i < len(terminal)-maxTrackedTerminalFlows; i++ {
-		delete(s.flows, terminal[i].id)
-	}
-}
-
-func isFlowDone(tf *trackedFlow) bool {
+func isFlowDone(tf *connectFlow) bool {
 	select {
 	case <-tf.done:
 		return true

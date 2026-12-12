@@ -457,25 +457,29 @@ func runMonarchCheck(
 	return res
 }
 
-func formatMonarchSourceSuffix(st MonarchStatus) string {
-	switch strings.TrimSpace(st.CredentialSource) {
-	case "":
-		return ""
-	case clients.CredentialSourceAuthStore:
-		switch strings.TrimSpace(st.CredentialStoreBackend) {
-		case credentials.BackendFile:
-			if path := strings.TrimSpace(st.CredentialStorePath); path != "" {
-				return fmt.Sprintf("source: file (%s)", path)
-			}
-			return "source: file"
-		case "":
-			return "source: auth_store"
-		default:
-			return "source: " + strings.TrimSpace(st.CredentialStoreBackend)
+func formatCredentialStoreBackend(backend, path string) string {
+	b := strings.TrimSpace(backend)
+	if b == credentials.BackendFile {
+		if p := strings.TrimSpace(path); p != "" {
+			return fmt.Sprintf("file (%s)", p)
 		}
-	default:
-		return "source: " + strings.TrimSpace(st.CredentialSource)
+		return credentials.BackendFile
 	}
+	return b
+}
+
+func formatMonarchSourceSuffix(st MonarchStatus) string {
+	src := strings.TrimSpace(st.CredentialSource)
+	if src == "" {
+		return ""
+	}
+	if src == clients.CredentialSourceAuthStore {
+		if store := formatCredentialStoreBackend(st.CredentialStoreBackend, st.CredentialStorePath); store != "" {
+			return "source: " + store
+		}
+		return "source: auth_store"
+	}
+	return "source: " + src
 }
 
 func runCategorizerCheck(
@@ -545,12 +549,8 @@ func runCategorizerCheck(
 	} else if onlineDetail := strings.TrimSpace(llmStatus.OnlineDetail); onlineDetail != "" {
 		base += " · " + onlineDetail
 	}
-	if strings.TrimSpace(llmStatus.CredentialStoreBackend) == "file" {
-		if path := strings.TrimSpace(llmStatus.CredentialStorePath); path != "" {
-			base += fmt.Sprintf(" · auth store: file (%s)", path)
-		} else {
-			base += " · auth store: file"
-		}
+	if strings.TrimSpace(llmStatus.CredentialStoreBackend) == credentials.BackendFile {
+		base += " · auth store: " + formatCredentialStoreBackend(llmStatus.CredentialStoreBackend, llmStatus.CredentialStorePath)
 	}
 	if len(cfg.Categorizer.Rules) > 0 && len(ruleWarnings) == 0 {
 		if len(cfg.Categorizer.Rules) == 1 {

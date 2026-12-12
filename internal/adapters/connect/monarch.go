@@ -31,9 +31,12 @@ const (
 	TargetMonarch = "monarch"
 	monarchAppURL = "https://app.monarch.com"
 
-	defaultPollInterval   = time.Second
-	maxMonarchCookieBytes = 1 << 20 // 1 MiB paste limit
-	maxMonarchValRetries  = 3
+	// MaxPasteBytes caps pasted credential input (raw Cookie header or DevTools cURL)
+	// across CLI reading and Monarch paste parsing.
+	MaxPasteBytes = 1 << 20 // 1 MiB
+
+	defaultPollInterval  = time.Second
+	maxMonarchValRetries = 3
 )
 
 // browserSession is the narrow consumer-side boundary around browserauth.Session.
@@ -396,23 +399,31 @@ func (c *MonarchConnector) persistMonarchCookie(
 	}, nil
 }
 
-func (c *MonarchConnector) Disconnect(ctx context.Context, account string) error {
+func (c *MonarchConnector) Disconnect(ctx context.Context, account string) (*appconnect.DisconnectSummary, error) {
 	if strings.TrimSpace(account) != "" {
-		return appconnect.ErrAccountUnsupported
+		return nil, appconnect.ErrAccountUnsupported
 	}
 	lease, err := c.acquireCrossProcessLease("disconnect monarch")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer lease.Release()
 
-	if _, err := c.store.Get(ctx, credentials.ProviderMonarch); err != nil {
+	_, info, err := c.store.GetWithInfo(ctx, credentials.ProviderMonarch)
+	if err != nil {
 		if errors.Is(err, credentials.ErrNotFound) {
-			return appconnect.ErrNotConnected
+			return nil, appconnect.ErrNotConnected
 		}
-		return err
+		return nil, err
 	}
-	return c.store.Delete(ctx, credentials.ProviderMonarch)
+	if err := c.store.Delete(ctx, credentials.ProviderMonarch); err != nil {
+		return nil, err
+	}
+	summary := &appconnect.DisconnectSummary{Target: TargetMonarch}
+	if info.Backend == credentials.BackendFile && strings.TrimSpace(info.Path) != "" {
+		summary.StorageLocation = info.Path
+	}
+	return summary, nil
 }
 
 func hasAuthenticatedMonarchPage(targets []browserauth.TargetInfo) bool {
@@ -549,8 +560,8 @@ func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (head
 // quoted, double-quoted, and bash $'...' ANSI-C strings). Rejects CR/LF inside
 // the final cookie value.
 func ParseMonarchPasteInput(raw string) (string, error) {
-	if len(raw) > maxMonarchCookieBytes {
-		return "", fmt.Errorf("pasted input exceeds %d bytes", maxMonarchCookieBytes)
+	if len(raw) > MaxPasteBytes {
+		return "", fmt.Errorf("pasted input exceeds %d bytes", MaxPasteBytes)
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {

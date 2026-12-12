@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -48,12 +49,14 @@ func (f *fakeConnector) Connect(ctx context.Context, req Request, emit func(stat
 	return &ConnectionSummary{Target: f.desc.Name, Account: req.Account, StorageBackend: "file"}, nil
 }
 
-func (f *fakeConnector) Disconnect(ctx context.Context, account string) error {
+func (f *fakeConnector) Disconnect(ctx context.Context, account string) (*DisconnectSummary, error) {
 	f.disconnectHits.Add(1)
 	if f.disconnectFn != nil {
-		return f.disconnectFn(ctx, account)
+		if err := f.disconnectFn(ctx, account); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	return &DisconnectSummary{Target: f.desc.Name, Account: account}, nil
 }
 
 func discardLogger() *slog.Logger {
@@ -230,7 +233,8 @@ func TestService_CommitBarrierSerializesAgainstCancelFlow(t *testing.T) {
 		// Same-key restart and Disconnect must also reject with ErrFlowCommitting.
 		_, restartErr := svc.Start(t.Context(), Request{Target: "monarch"})
 		assert.ErrorIs(t, restartErr, ErrFlowCommitting)
-		assert.ErrorIs(t, svc.Disconnect(t.Context(), "monarch", ""), ErrFlowCommitting)
+		_, discErr := svc.Disconnect(t.Context(), "monarch", "")
+		assert.ErrorIs(t, discErr, ErrFlowCommitting)
 
 		close(finishCommit)
 		sum, waitErr := svc.Wait(t.Context(), snap.ID)
@@ -283,7 +287,9 @@ func TestService_DisconnectSerializesAgainstActiveFlowAndCancelAllWaitsForCleanu
 		require.NoError(t, err)
 		<-entered
 
-		require.NoError(t, svc.Disconnect(t.Context(), "amazon", "default"))
+		discSum, discErr := svc.Disconnect(t.Context(), "amazon", "default")
+		require.NoError(t, discErr)
+		assert.Equal(t, "default", discSum.Account)
 
 		mu.Lock()
 		defer mu.Unlock()
@@ -354,8 +360,10 @@ func TestService_ValidationErrorsTargetsAndExpiry(t *testing.T) {
 	_, err = svc.FlowStatus("missing-id")
 	assert.ErrorIs(t, err, ErrFlowNotFound)
 	assert.ErrorIs(t, svc.CancelFlow("missing-id"), ErrFlowNotFound)
-	assert.ErrorIs(t, svc.Disconnect(t.Context(), "amazon", "default"), ErrNotConnected)
-	assert.ErrorIs(t, svc.Disconnect(t.Context(), "unknown", ""), ErrUnknownTarget)
+	_, err = svc.Disconnect(t.Context(), "amazon", "default")
+	assert.ErrorIs(t, err, ErrNotConnected)
+	_, err = svc.Disconnect(t.Context(), "unknown", "")
+	assert.ErrorIs(t, err, ErrUnknownTarget)
 
 	// Short timeout transitions flow to StateExpired.
 	snap, err := svc.Start(t.Context(), Request{Target: "amazon", Account: "default", Timeout: 25 * time.Millisecond})
@@ -633,7 +641,7 @@ func TestService_TeardownSerializationWorkerCapShutdownAndCommitWait(t *testing.
 		<-activeEntered
 
 		var firstID, lastID string
-		for i := 0; i < maxTrackedTerminalFlows+2; i++ {
+		for i := 0; i < flowtrack.DefaultMaxTerminal+2; i++ {
 			snap, sErr := svc.Start(t.Context(), Request{Target: "amazon", Account: "quick"})
 			require.NoError(t, sErr)
 			sum, wErr := svc.Wait(t.Context(), snap.ID)
