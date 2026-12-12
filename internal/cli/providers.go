@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -242,63 +241,15 @@ func ResolveAmazonSetupAccount(flagAccount string, extraArgs []string) (string, 
 
 // ListAmazonAccounts returns the names of saved amazon-go cookie accounts found
 // under ~/.amazon-go (files named cookies-<account>.json).
-func ListAmazonAccounts(cfg *config.Config) ([]string, error) {
-	cookieDir, err := resolveAmazonCookieDir()
-	if err != nil {
-		return nil, err
-	}
-
-	entries, err := os.ReadDir(cookieDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to read Amazon cookie directory: %w", err)
-	}
-
-	var accounts []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, "cookies-") && strings.HasSuffix(name, ".json") {
-			account := strings.TrimSuffix(strings.TrimPrefix(name, "cookies-"), ".json")
-			if account != "" && targets.IsValidAccountName(account) {
-				accounts = append(accounts, account)
-			}
-		}
-	}
-	sort.Strings(accounts)
-	return accounts, nil
-}
-
-func resolveAmazonCookieDir() (string, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("failed to get home directory: %w", err)
-	}
-	return filepath.Join(homeDir, ".amazon-go"), nil
+func ListAmazonAccounts(_ *config.Config) ([]string, error) {
+	return connectadapter.ListAmazonAccounts()
 }
 
 // ListAllAmazonAccounts returns all discovered Amazon accounts on disk:
 // "" if the default ~/.amazon-go/cookies.json (or configured CookieFile) exists
 // and is non-empty, plus sorted named accounts from cookies-<account>.json.
 func ListAllAmazonAccounts(cfg *config.Config) ([]string, error) {
-	named, err := ListAmazonAccounts(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	var accounts []string
-	if defaultPath, _, err := connectadapter.ResolveAmazonCookieFile(cfg, "", ""); err != nil {
-		return nil, err
-	} else if ok, _ := checkNonEmptyCredentialFile(defaultPath); ok {
-		accounts = append(accounts, "")
-	}
-
-	accounts = append(accounts, named...)
-	return accounts, nil
+	return connectadapter.ListAllAmazonAccounts(cfg)
 }
 
 // HasCostcoCredentials reports whether Costco credentials or saved tokens exist,

@@ -833,10 +833,12 @@ func (f *FileStore) saveLocked(payload fileCredentialsPayload) error {
 		return fmt.Errorf("encode credentials: %w", err)
 	}
 	data = append(data, '\n')
-	return writeFileAtomic(f.path, data)
+	return WriteFileAtomic(f.path, data)
 }
 
-func writeFileAtomic(path string, data []byte) error {
+// WriteFileAtomic durably writes data to path with 0600 permissions using a
+// same-directory temp file, fsync, atomic rename, and parent-directory fsync.
+func WriteFileAtomic(path string, data []byte) error {
 	cleanPath := filepath.Clean(path)
 	dir := filepath.Dir(cleanPath)
 	if err := MkdirAllDurable(dir, 0o700); err != nil {

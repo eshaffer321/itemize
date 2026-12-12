@@ -167,10 +167,23 @@ func (c *AmazonConnector) resolveDisconnectPath(account string) (path string, is
 }
 
 func (c *AmazonConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
-	accounts, err := discoverAmazonAccounts(c.cfg)
+	all, err := ListAllAmazonAccounts(c.cfg)
 	if err != nil {
 		return appconnect.TargetStatus{}, err
 	}
+	seen := make(map[string]struct{}, len(all))
+	accounts := make([]string, 0, len(all))
+	for _, acct := range all {
+		if acct == "" {
+			acct = defaultAmazonAccount
+		}
+		if _, dup := seen[acct]; dup {
+			continue
+		}
+		seen[acct] = struct{}{}
+		accounts = append(accounts, acct)
+	}
+	sort.Strings(accounts)
 	return appconnect.TargetStatus{
 		Connected: len(accounts) > 0,
 		Accounts:  accounts,
@@ -349,9 +362,16 @@ func (c *AmazonConnector) Disconnect(_ context.Context, account string) error {
 		return err
 	}
 
-	// Acquire a cross-process lease in ~/.itemize/locks keyed by the canonical
-	// cookie destination so disconnect cannot race a concurrent connect even when
-	// processes have different ITEMIZE_CREDENTIALS_FILE settings.
+	// Skip creating missing directories when disconnecting an account whose
+	// parent directory does not yet exist; an active Connect creates the parent
+	// directory before acquiring the same lease.
+	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
+		return appconnect.ErrNotConnected
+	}
+
+	// Acquire a cross-process lease derived from the canonical cookie destination
+	// so disconnect cannot race a concurrent connect even when processes have
+	// different HOME or ITEMIZE_CREDENTIALS_FILE settings.
 	lease, lockErr := acquireResourceLease(TargetAmazon, path, "disconnect amazon")
 	if lockErr != nil {
 		return lockErr
@@ -605,15 +625,11 @@ func ValidateAndRefreshAmazonCookies(cookies []*amazon.Cookie, fingerprint amazo
 	return refreshed.Cookies, nil
 }
 
-// ReplaceAmazonCookieSnapshot atomically writes an Amazon cookie snapshot to
-// destination using a private 0700 staging directory, symlink refusal, and 0600
-// file permissions, without altering permissions on pre-existing parent dirs.
+// ReplaceAmazonCookieSnapshot durably and atomically writes an Amazon cookie
+// snapshot to destination using credentials.WriteFileAtomic (0600 permissions,
+// fsync + parent-dir sync) with symlink refusal and without altering permissions
+// on pre-existing parent directories.
 func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) error {
-	dir := filepath.Dir(destination)
-	if err := credentials.MkdirAllDurable(dir, 0o700); err != nil {
-		return fmt.Errorf("failed to create Amazon cookie directory: %w", err)
-	}
-
 	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("refusing symlink Amazon cookie destination %q", destination)
@@ -622,30 +638,44 @@ func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, f
 		return fmt.Errorf("inspect Amazon cookie destination %q: %w", destination, lstatErr)
 	}
 
-	tmpDir, err := os.MkdirTemp(dir, ".itemize-amazon-cookies-*")
-	if err != nil {
-		return fmt.Errorf("failed to create temporary Amazon cookie staging directory: %w", err)
+	nowUnix := time.Now().Unix()
+	dedup := make(map[string]*amazon.Cookie, len(cookies))
+	for _, ck := range cookies {
+		if ck == nil || (ck.Expires > 0 && ck.Expires <= nowUnix) {
+			continue
+		}
+		key := ck.Domain + "|" + ck.Path + "|" + ck.Name
+		dedup[key] = ck
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-	// #nosec G302 -- staging directory holds transient Amazon cookies; 0700 is intentional.
-	if err := os.Chmod(tmpDir, 0o700); err != nil {
-		return fmt.Errorf("failed to secure temporary Amazon cookie staging directory: %w", err)
+	valid := make([]*amazon.Cookie, 0, len(dedup))
+	for _, ck := range dedup {
+		valid = append(valid, ck)
 	}
+	sort.Slice(valid, func(i, j int) bool {
+		if valid[i].Name != valid[j].Name {
+			return valid[i].Name < valid[j].Name
+		}
+		if valid[i].Domain != valid[j].Domain {
+			return valid[i].Domain < valid[j].Domain
+		}
+		return valid[i].Path < valid[j].Path
+	})
 
-	tempPath := filepath.Join(tmpDir, "cookies.json")
-	store, err := amazon.NewCookieStore(tempPath)
+	var fpCopy *amazon.BrowserFingerprint
+	if fingerprint != (amazon.BrowserFingerprint{}) {
+		fp := fingerprint
+		fpCopy = &fp
+	}
+	payload := amazon.CookieFile{
+		Cookies:            valid,
+		BrowserFingerprint: fpCopy,
+		UpdatedAt:          time.Now().UTC(),
+	}
+	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
-		return fmt.Errorf("failed to create isolated Amazon cookie store: %w", err)
+		return fmt.Errorf("encode Amazon cookie snapshot: %w", err)
 	}
-	store.Replace(cookies)
-	store.SetBrowserFingerprint(fingerprint)
-	if err := store.Save(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tempPath, 0o600); err != nil {
-		return fmt.Errorf("failed to secure temporary Amazon cookie file: %w", err)
-	}
-	if err := os.Rename(tempPath, destination); err != nil {
+	if err := credentials.WriteFileAtomic(destination, data); err != nil {
 		return fmt.Errorf("failed to replace Amazon cookie file: %w", err)
 	}
 	return nil
@@ -761,40 +791,56 @@ func amazonLegacyDefaultWarning(defaultDest string) string {
 	return fmt.Sprintf("legacy %s also exists alongside cookies-default.json; run 'itemize doctor' to verify and remove stale cookies.json if unused", legacyPath)
 }
 
-func discoverAmazonAccounts(cfg *config.Config) ([]string, error) {
+// ListAmazonAccounts returns the sorted names of saved amazon-go cookie accounts
+// found under ~/.amazon-go (files named cookies-<account>.json).
+func ListAmazonAccounts() ([]string, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get home directory: %w", err)
 	}
 	cookieDir := filepath.Join(homeDir, ".amazon-go")
 	entries, err := os.ReadDir(cookieDir)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("read Amazon cookie directory: %w", err)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read Amazon cookie directory: %w", err)
 	}
-	seen := make(map[string]struct{})
+
 	var accounts []string
-	for _, e := range entries {
-		if e.IsDir() {
+	for _, entry := range entries {
+		if entry.IsDir() {
 			continue
 		}
-		name := e.Name()
+		name := entry.Name()
 		if strings.HasPrefix(name, "cookies-") && strings.HasSuffix(name, ".json") {
-			acct := strings.TrimSuffix(strings.TrimPrefix(name, "cookies-"), ".json")
-			if acct != "" && targets.IsValidAccountName(acct) {
-				seen[acct] = struct{}{}
-				accounts = append(accounts, acct)
+			account := strings.TrimSuffix(strings.TrimPrefix(name, "cookies-"), ".json")
+			if account != "" && targets.IsValidAccountName(account) {
+				accounts = append(accounts, account)
 			}
 		}
 	}
+	sort.Strings(accounts)
+	return accounts, nil
+}
+
+// ListAllAmazonAccounts returns all discovered Amazon accounts on disk:
+// "" if the default ~/.amazon-go/cookies.json (or configured CookieFile) exists
+// and is non-empty, followed by sorted named accounts from cookies-<account>.json.
+func ListAllAmazonAccounts(cfg *config.Config) ([]string, error) {
+	named, err := ListAmazonAccounts()
+	if err != nil {
+		return nil, err
+	}
+
+	var accounts []string
 	defaultPath, _, err := ResolveAmazonCookieFile(cfg, "", "")
 	if err != nil {
 		return nil, err
 	}
-	if _, hasDefault := seen[defaultAmazonAccount]; !hasDefault {
-		if info, statErr := os.Stat(defaultPath); statErr == nil && !info.IsDir() && info.Size() > 0 {
-			accounts = append(accounts, defaultAmazonAccount)
-		}
+	if info, statErr := os.Stat(defaultPath); statErr == nil && !info.IsDir() && info.Size() > 0 {
+		accounts = append(accounts, "")
 	}
-	sort.Strings(accounts)
+	accounts = append(accounts, named...)
 	return accounts, nil
 }

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1122,7 +1123,11 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		assert.ErrorIs(t, connAmzB.Disconnect(t.Context(), ""), procguard.ErrLocked)
 		entries, err := os.ReadDir(sharedAmzDir)
 		require.NoError(t, err)
-		assert.Len(t, entries, 1, "snapshot directory must not contain lease files")
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				assert.Equal(t, "cookies-shared.json", entry.Name(), "snapshot directory must not contain loose lease files")
+			}
+		}
 		amzLease.Release()
 
 		// 11. Custom Amazon Disconnect refuses empty directories and non-snapshot regular files,
@@ -1232,4 +1237,93 @@ func (k *countingKeyring) Set(_, _, _ string) error {
 func (k *countingKeyring) Delete(_, _ string) error {
 	*k.calls++
 	return nil
+}
+
+func TestConnectLease_CrossProcessDifferentHomeAndEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX flock cross-process lease subprocess check runs on macOS/Linux")
+	}
+
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	t.Setenv("HOME", homeA)
+	t.Setenv("USERPROFILE", homeA)
+	t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(homeA, "env-a.json"))
+
+	// 1. Monarch explicit FileStore: child process with DIFFERENT HOME and
+	// DIFFERENT ITEMIZE_CREDENTIALS_FILE must hit procguard.ErrLocked.
+	sharedCreds := filepath.Join(t.TempDir(), "shared-creds.json")
+	connMon := NewMonarchConnector(&config.Config{}, credentials.NewFileStore(sharedCreds), discardLogger())
+	monLease, err := connMon.acquireCrossProcessLease("connect monarch")
+	require.NoError(t, err)
+	defer monLease.Release()
+
+	cmdMon := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestConnectLeaseSubprocessHelper$")
+	cmdMon.Env = append(os.Environ(),
+		"GO_WANT_CONNECT_LEASE_HELPER=monarch",
+		"CONNECT_LEASE_TARGET="+sharedCreds,
+		"HOME="+homeB,
+		"USERPROFILE="+homeB,
+		"ITEMIZE_CREDENTIALS_FILE="+filepath.Join(homeB, "env-b.json"),
+	)
+	outMon, err := cmdMon.CombinedOutput()
+	require.NoError(t, err, "child Monarch subprocess failed: %s", string(outMon))
+	assert.Contains(t, string(outMon), "LOCKED")
+	monLease.Release()
+
+	// 2. Amazon custom cookie file: child process with DIFFERENT HOME, DIFFERENT
+	// ITEMIZE_CREDENTIALS_FILE, and (on macOS) different basename casing must hit procguard.ErrLocked.
+	sharedAmzDir := t.TempDir()
+	sharedAmz := filepath.Join(sharedAmzDir, "cookies-shared.json")
+	require.NoError(t, ReplaceAmazonCookieSnapshot(sharedAmz, []*amazon.Cookie{
+		{Name: "session-id", Value: "s", Domain: ".amazon.com"},
+	}, amazon.BrowserFingerprint{}))
+	amzLease, err := acquireResourceLease(TargetAmazon, sharedAmz, "connect amazon")
+	require.NoError(t, err)
+	defer amzLease.Release()
+
+	childAmzTarget := sharedAmz
+	if runtime.GOOS == "darwin" {
+		childAmzTarget = filepath.Join(sharedAmzDir, "COOKIES-SHARED.JSON")
+	}
+	cmdAmz := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestConnectLeaseSubprocessHelper$")
+	cmdAmz.Env = append(os.Environ(),
+		"GO_WANT_CONNECT_LEASE_HELPER=amazon",
+		"CONNECT_LEASE_TARGET="+childAmzTarget,
+		"HOME="+homeB,
+		"USERPROFILE="+homeB,
+		"ITEMIZE_CREDENTIALS_FILE="+filepath.Join(homeB, "env-b.json"),
+	)
+	outAmz, err := cmdAmz.CombinedOutput()
+	require.NoError(t, err, "child Amazon subprocess failed: %s", string(outAmz))
+	assert.Contains(t, string(outAmz), "LOCKED")
+	amzLease.Release()
+}
+
+func TestConnectLeaseSubprocessHelper(t *testing.T) {
+	mode := os.Getenv("GO_WANT_CONNECT_LEASE_HELPER")
+	if mode == "" {
+		return
+	}
+	target := os.Getenv("CONNECT_LEASE_TARGET")
+	switch mode {
+	case "monarch":
+		conn := NewMonarchConnector(&config.Config{}, credentials.NewFileStore(target), discardLogger())
+		err := conn.Disconnect(t.Context(), "")
+		if !errors.Is(err, procguard.ErrLocked) {
+			t.Fatalf("expected procguard.ErrLocked, got %v", err)
+		}
+		fmt.Println("LOCKED")
+	case "amazon":
+		conn := NewAmazonConnector(&config.Config{
+			Providers: config.ProvidersConfig{Amazon: config.AmazonConfig{CookieFile: target}},
+		}, discardLogger())
+		err := conn.Disconnect(t.Context(), "")
+		if !errors.Is(err, procguard.ErrLocked) {
+			t.Fatalf("expected procguard.ErrLocked, got %v", err)
+		}
+		fmt.Println("LOCKED")
+	default:
+		t.Fatalf("unknown helper mode %q", mode)
+	}
 }

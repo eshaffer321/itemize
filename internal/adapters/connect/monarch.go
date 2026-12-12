@@ -10,8 +10,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
-	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -182,24 +182,25 @@ func canonicalLeasePath(raw string) (string, error) {
 	return abs, nil
 }
 
-// acquireResourceLease acquires a cross-process advisory lock inside ~/.itemize/locks
-// keyed by a SHA-256 hash of namespace + canonical resourcePath. Lease files stay
-// completely separate from credential/cookie snapshots and never depend on
-// ITEMIZE_CREDENTIALS_FILE or probe the OS keyring.
+// acquireResourceLease acquires a cross-process advisory lock inside a dedicated
+// .itemize-locks subdirectory derived from resourcePath's canonical parent dir,
+// keyed by a SHA-256 hash of namespace + case-normalized canonical resourcePath.
+// Lease files stay separate from credential/cookie files and never depend on
+// HOME, ITEMIZE_CREDENTIALS_FILE, or probing the OS keyring.
 func acquireResourceLease(namespace, resourcePath, operation string) (*procguard.Guard, error) {
 	canonical, err := canonicalLeasePath(resourcePath)
 	if err != nil {
 		return nil, fmt.Errorf("canonicalize %s lock target: %w", namespace, err)
 	}
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return nil, fmt.Errorf("resolve home directory for connect lock: %w", err)
-	}
-	lockDir := filepath.Join(homeDir, ".itemize", "locks")
+	lockDir := filepath.Join(filepath.Dir(canonical), ".itemize-locks")
 	if err := credentials.MkdirAllDurable(lockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("create connect lock directory: %w", err)
 	}
-	sum := sha256.Sum256([]byte(namespace + ":" + canonical))
+	scopePath := canonical
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		scopePath = strings.ToLower(scopePath)
+	}
+	sum := sha256.Sum256([]byte(namespace + ":" + scopePath))
 	lockPath := filepath.Join(lockDir, "connect-"+hex.EncodeToString(sum[:16])+".lock")
 	return procguard.TryAcquireLiteral(lockPath, operation)
 }
