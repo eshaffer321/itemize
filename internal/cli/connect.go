@@ -56,17 +56,29 @@ func newDefaultConnectService(cfg *config.Config, store credentials.Store, logge
 	return svc
 }
 
-func withConnectSignals(ctx context.Context, svc *appconnect.Service) (context.Context, func()) {
+func withConnectSignals(
+	ctx context.Context,
+	svc *appconnect.Service,
+	ownsService bool,
+	flowID *string,
+) (context.Context, func()) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	sigCtx, stopSig := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	cleanup := func() {
 		stopSig()
-		if svc != nil {
+		if svc == nil {
+			return
+		}
+		if ownsService {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), connectCleanupTimeout)
 			defer cancel()
 			_ = svc.CancelAllFlows(cleanupCtx)
+			return
+		}
+		if flowID != nil && *flowID != "" {
+			_ = svc.CancelFlow(*flowID)
 		}
 	}
 	return sigCtx, cleanup
@@ -82,10 +94,8 @@ func RunConnectWithConfig(
 	out, errOut io.Writer,
 ) error {
 	store := credentials.DefaultStore(logger)
-	svc := newDefaultConnectService(cfg, store, logger)
 	return RunConnectCommand(ctx, cfg, ConnectDeps{
 		Store:      store,
-		Service:    svc,
 		IsTerminal: isReaderTerminal,
 	}, logger, args, in, out, errOut)
 }
@@ -178,6 +188,7 @@ func RunConnectCommand(
 
 	target := strings.ToLower(strings.TrimSpace(pos[0]))
 	svc := deps.Service
+	ownsService := svc == nil
 	if svc == nil {
 		svc = newDefaultConnectService(cfg, deps.Store, logger)
 	}
@@ -186,25 +197,36 @@ func RunConnectCommand(
 		isTerm = isReaderTerminal
 	}
 
+	var startedFlowID string
+	sigCtx, cleanup := withConnectSignals(ctx, svc, ownsService, &startedFlowID)
+	defer cleanup()
+
 	var pasteInput string
+	flowTimeout := timeout
 	if pasteMode {
 		// Validate target & paste support before blocking on stdin.
 		if err := validateConnectPasteTarget(svc, target, account); err != nil {
 			return err
 		}
-		if isTerm(in) {
-			_, _ = fmt.Fprintln(errOut, "Paste your Cookie header or DevTools 'Copy as cURL' command, then press Ctrl-D:")
-		}
-		raw, readErr := io.ReadAll(io.LimitReader(in, maxConnectPasteBytes+1))
+		pasteDeadline := time.Now().Add(timeout)
+		pasteCtx, pasteCancel := context.WithDeadline(sigCtx, pasteDeadline)
+		rawPaste, readErr := readConnectPasteInput(pasteCtx, in, isTerm(in), maxConnectPasteBytes, func() {
+			_, _ = fmt.Fprintln(errOut, "Paste your Cookie header or DevTools 'Copy as cURL' command (input hidden), then press Ctrl-D:")
+		})
+		pasteCancel()
 		if readErr != nil {
+			if errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+				return readErr
+			}
 			return fmt.Errorf("read pasted credential input: %w", readErr)
 		}
-		if len(raw) > maxConnectPasteBytes {
-			return fmt.Errorf("pasted input exceeds %d bytes", maxConnectPasteBytes)
-		}
-		pasteInput = string(raw)
+		pasteInput = rawPaste
 		if strings.TrimSpace(pasteInput) == "" {
 			return newUsageError("connect: -paste requires non-empty input on stdin")
+		}
+		flowTimeout = time.Until(pasteDeadline)
+		if flowTimeout <= 0 {
+			return context.DeadlineExceeded
 		}
 	}
 
@@ -213,15 +235,12 @@ func RunConnectCommand(
 		statusOut = errOut
 	}
 
-	sigCtx, cleanup := withConnectSignals(ctx, svc)
-	defer cleanup()
-
 	req := appconnect.Request{
 		Target:      target,
 		Account:     strings.TrimSpace(account),
 		BrowserPath: strings.TrimSpace(browserPath),
 		PasteInput:  pasteInput,
-		Timeout:     timeout,
+		Timeout:     flowTimeout,
 		OnStatus: func(ev appconnect.StatusEvent) {
 			if ev.Message == "" || ev.State == appconnect.StateCompleted {
 				return
@@ -234,6 +253,7 @@ func RunConnectCommand(
 	if err != nil {
 		return classifyConnectStartError(err)
 	}
+	startedFlowID = snap.ID
 	summary, err := svc.Wait(sigCtx, snap.ID)
 	if err != nil {
 		return err
@@ -403,11 +423,11 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 		_, err := fmt.Fprintln(out, "Next: run 'itemize doctor' to verify Monarch and your providers.")
 		return err
 	case connectadapter.TargetAmazon:
-		acct := s.Account
-		if acct == "" {
-			acct = "default"
+		if s.Account != "" {
+			_, err := fmt.Fprintf(out, "Next: test safely with:\n  itemize amazon -account %s -dry-run -days 14 -max 1\n", s.Account)
+			return err
 		}
-		_, err := fmt.Fprintf(out, "Next: test safely with:\n  itemize amazon -account %s -dry-run -days 14 -max 1\n", acct)
+		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize amazon -dry-run -days 14 -max 1")
 		return err
 	default:
 		return nil

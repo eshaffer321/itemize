@@ -14,6 +14,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -112,7 +113,7 @@ type CDPClient struct {
 	w        io.WriteCloser
 	maxBytes int
 
-	writeMu sync.Mutex
+	writeSem chan struct{}
 
 	mu       sync.Mutex
 	pending  map[int64]chan cdpResponse
@@ -139,10 +140,12 @@ func newCDPClientWithLimit(r io.ReadCloser, w io.WriteCloser, maxBytes int) *CDP
 		r:        r,
 		w:        w,
 		maxBytes: maxBytes,
+		writeSem: make(chan struct{}, 1),
 		pending:  make(map[int64]chan cdpResponse),
 		events:   make(chan Event, eventChannelBuffer),
 		done:     make(chan struct{}),
 	}
+	c.writeSem <- struct{}{}
 	go c.readLoop()
 	return c
 }
@@ -200,7 +203,7 @@ func (c *CDPClient) CallSession(ctx context.Context, sessionID, method string, p
 	c.pending[id] = respCh
 	c.mu.Unlock()
 
-	if err := c.writeFrame(payload); err != nil {
+	if err := c.writeFrame(ctx, payload); err != nil {
 		c.removePending(id)
 		return fmt.Errorf("write CDP request %s: %w", method, err)
 	}
@@ -334,21 +337,87 @@ func (c *CDPClient) Close() error {
 	return closeErr
 }
 
-func (c *CDPClient) writeFrame(payload []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	if c.w == nil {
-		return ErrBrowserClosed
+func (c *CDPClient) writeFrame(ctx context.Context, payload []byte) error {
+	select {
+	case <-c.writeSem:
+	case <-c.done:
+		return c.effectiveCloseErr()
+	case <-ctx.Done():
+		return ctx.Err()
 	}
+	defer func() { c.writeSem <- struct{}{} }()
+
+	if c.isClosed() || c.w == nil {
+		return c.effectiveCloseErr()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	type writeDeadliner interface {
+		SetWriteDeadline(time.Time) error
+	}
+	var stopWatch func() bool
+	if wd, ok := c.w.(writeDeadliner); ok {
+		deadlineSupported := true
+		if dl, hasDL := ctx.Deadline(); hasDL {
+			if err := wd.SetWriteDeadline(dl); err != nil {
+				deadlineSupported = false
+			}
+		} else if err := wd.SetWriteDeadline(time.Time{}); err != nil {
+			deadlineSupported = false
+		}
+		if deadlineSupported {
+			stopWatch = context.AfterFunc(ctx, func() {
+				_ = wd.SetWriteDeadline(time.Now())
+			})
+			defer func() {
+				stopWatch()
+				_ = wd.SetWriteDeadline(time.Time{})
+			}()
+		} else {
+			stopWatch = context.AfterFunc(ctx, func() {
+				_ = c.Close()
+			})
+			defer stopWatch()
+		}
+	} else {
+		stopWatch = context.AfterFunc(ctx, func() {
+			_ = c.Close()
+		})
+		defer stopWatch()
+	}
+
+	written := 0
 	for len(payload) > 0 {
 		n, err := c.w.Write(payload)
+		written += n
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				// Close the transport when cancellation interrupts a write so a
+				// subsequent caller cannot splice onto a partial NUL-delimited frame.
+				_ = c.Close()
+				return ctxErr
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				// SetWriteDeadline(dl) can fire slightly before context's timer updates ctx.Err().
+				_ = c.Close()
+				return context.DeadlineExceeded
+			}
+			if written > 0 {
+				_ = c.Close()
+			}
 			return err
 		}
 		payload = payload[n:]
 	}
 	return nil
+}
+
+func (c *CDPClient) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
 
 func (c *CDPClient) readLoop() {

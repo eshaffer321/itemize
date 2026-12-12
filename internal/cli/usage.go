@@ -103,7 +103,7 @@ Sync Flags:
 
 Advanced Amazon Authentication:
   -import-browser-profile string
-                  Import Amazon cookies from a Chromium browser profile and exit (amazon only)
+                  Import Amazon cookies from an isolated non-default Chromium profile and exit (amazon only)
   -playwright-root string
                   Deprecated no-op (Playwright is no longer required)
   -headless        Run Amazon browser profile import headlessly

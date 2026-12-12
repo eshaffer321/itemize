@@ -2033,10 +2033,22 @@ func TestMonarchSessionCookie_StorageIsolationRedactionAndGetWithInfo(t *testing
 			SessionCookie: rawCookie,
 		}), ErrNonAIProvider)
 
+		// Storing a KindSessionCookie record under another key must still block SetActive.
+		customCookieRec := Record{
+			Provider:      "custom-cookie",
+			Kind:          KindSessionCookie,
+			SessionCookie: rawCookie,
+		}
+		require.NoError(t, s.Set(ctx, customCookieRec))
+		assert.ErrorIs(t, s.SetActive(ctx, "custom-cookie"), ErrNonAIProvider)
+		require.NoError(t, s.Delete(ctx, "custom-cookie"))
+
 		// FileStore direct guards must also reject Monarch / KindSessionCookie.
-		fs := NewFileStore(filepath.Join(t.TempDir(), "direct.json"))
+		fs := newFileStoreWithOS(filepath.Join(t.TempDir(), "direct.json"), "darwin")
 		assert.ErrorIs(t, fs.SetActive(ctx, ProviderMonarch), ErrNonAIProvider)
 		assert.ErrorIs(t, fs.SetActiveRecord(ctx, monarchRec), ErrNonAIProvider)
+		require.NoError(t, fs.Set(ctx, customCookieRec))
+		assert.ErrorIs(t, fs.SetActive(ctx, "custom-cookie"), ErrNonAIProvider)
 		require.NoError(t, fs.Set(ctx, monarchRec))
 		fGot, fInfo, err := fs.GetWithInfo(ctx, ProviderMonarch)
 		require.NoError(t, err)
@@ -2056,7 +2068,7 @@ func TestMonarchSessionCookie_StorageIsolationRedactionAndGetWithInfo(t *testing
 	t.Run("Monarch record in fallback file reports BackendFile via GetWithInfo without flipping healthy AI store Info to file", func(t *testing.T) {
 		kr := NewMemoryKeyring()
 		filePath := filepath.Join(t.TempDir(), "credentials.json")
-		fs := NewFileStore(filePath)
+		fs := newFileStoreWithOS(filePath, "darwin")
 		require.NoError(t, fs.Set(ctx, Record{
 			Provider:      ProviderMonarch,
 			Kind:          KindSessionCookie,

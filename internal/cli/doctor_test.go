@@ -208,6 +208,9 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 	})
 
 	t.Run("claude-cli missing binary fails offline and online", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			clearCLIAuthLLMEnv(t)
+		}
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
@@ -231,6 +234,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("shell script test skipped on windows")
 		}
+		clearCLIAuthLLMEnv(t)
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		fakeBin := filepath.Join(t.TempDir(), "fake-claude")
 		script := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}\\n'\n"

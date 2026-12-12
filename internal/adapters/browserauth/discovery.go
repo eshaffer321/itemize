@@ -54,6 +54,14 @@ func findChromiumWith(
 	}
 
 	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		// Bare binary names must resolve strictly via PATH (preventing CWE-426/427
+		// CWD binary hijacking and preserving Go's exec.ErrDot protection).
+		if !strings.ContainsAny(trimmed, `/\`) {
+			if resolved, err := lookPath(trimmed); err == nil && resolved != "" {
+				return resolved, nil
+			}
+			return "", fmt.Errorf("%w: %q is not an executable browser binary on PATH", ErrBrowserNotFound, trimmed)
+		}
 		candidate := trimmed
 		if strings.HasPrefix(candidate, "~/") && homeDir != "" {
 			candidate = filepath.Join(homeDir, candidate[2:])
@@ -63,11 +71,6 @@ func findChromiumWith(
 				return abs, nil
 			}
 			return candidate, nil
-		}
-		if !strings.ContainsRune(trimmed, filepath.Separator) {
-			if resolved, err := lookPath(trimmed); err == nil && resolved != "" {
-				return resolved, nil
-			}
 		}
 		return "", fmt.Errorf("%w: %q is not an executable browser binary", ErrBrowserNotFound, trimmed)
 	}

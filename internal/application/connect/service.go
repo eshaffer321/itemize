@@ -52,7 +52,7 @@ type Request struct {
 	ProfileDir     string        // CLI-only (amazon -import-browser-profile); NEVER exposed in HTTP DTOs
 	CookieFile     string        // CLI-only (amazon -cookie-file); NEVER exposed in HTTP DTOs
 	Headless       bool          // CLI-only (amazon -import-browser-profile -headless)
-	PasteInput     string        // non-empty => skip browser and parse pasted Cookie/cURL/JSON
+	PasteInput     string        // non-empty => skip browser and parse pasted Cookie/cURL
 	SkipValidation bool          // CLI-only (legacy amazon -skip-auth-check)
 	Timeout        time.Duration // default 5m
 	OnStatus       func(StatusEvent)
@@ -143,10 +143,11 @@ type Service struct {
 	replaceWait time.Duration
 	now         func() time.Time
 
-	mu         sync.RWMutex
-	connectors map[string]Connector
-	flows      map[string]*trackedFlow
-	keyLocks   map[flowKey]*sync.Mutex
+	mu           sync.RWMutex
+	shuttingDown bool
+	connectors   map[string]Connector
+	flows        map[string]*trackedFlow
+	keyLocks     map[flowKey]*sync.Mutex
 
 	wg sync.WaitGroup
 }
@@ -243,6 +244,10 @@ func (s *Service) Start(ctx context.Context, req Request) (FlowSnapshot, error) 
 	keyLock.Lock()
 	defer keyLock.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return FlowSnapshot{}, err
+	}
+
 	if err := s.cancelAndAwaitKeyFlow(ctx, key, s.replaceWait); err != nil {
 		return FlowSnapshot{}, err
 	}
@@ -258,21 +263,27 @@ func (s *Service) Start(ctx context.Context, req Request) (FlowSnapshot, error) 
 	flowID := fmt.Sprintf("%s-%s", target, uuid.NewString())
 	flowCtx, flowCancel := context.WithTimeout(ctx, timeout)
 
+	initialSnap := FlowSnapshot{
+		ID:        flowID,
+		Target:    target,
+		Account:   snapshotAccount,
+		State:     StateStarting,
+		ExpiresAt: expiresAt,
+	}
 	tf := &trackedFlow{
-		key:  key,
-		done: make(chan struct{}),
-		snapshot: FlowSnapshot{
-			ID:        flowID,
-			Target:    target,
-			Account:   snapshotAccount,
-			State:     StateStarting,
-			ExpiresAt: expiresAt,
-		},
+		key:       key,
+		done:      make(chan struct{}),
+		snapshot:  initialSnap,
 		cancel:    flowCancel,
 		updatedAt: now,
 	}
 
 	s.mu.Lock()
+	if s.shuttingDown {
+		s.mu.Unlock()
+		flowCancel()
+		return FlowSnapshot{}, context.Canceled
+	}
 	if s.countActiveFlowsLocked() >= maxConcurrentFlows {
 		s.mu.Unlock()
 		flowCancel()
@@ -289,7 +300,6 @@ func (s *Service) Start(ctx context.Context, req Request) (FlowSnapshot, error) 
 		workerReq.Account = snapshotAccount
 	}
 
-	initialSnap := tf.snapshot
 	go s.runFlow(flowCtx, tf, connector, workerReq)
 
 	return initialSnap, nil
@@ -308,8 +318,21 @@ func (s *Service) Wait(ctx context.Context, flowID string) (*ConnectionSummary, 
 
 	select {
 	case <-tf.done:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	default:
+		select {
+		case <-tf.done:
+		case <-ctx.Done():
+			tf.mu.Lock()
+			state := tf.snapshot.State
+			tf.mu.Unlock()
+			if state != StateCommitting && state != StateCompleted {
+				return nil, ctx.Err()
+			}
+			// A credential commit is already in progress or completed; wait for the
+			// detached bounded commit write to finish rather than falsely reporting
+			// cancellation after persisting credentials.
+			<-tf.done
+		}
 	}
 
 	tf.mu.Lock()
@@ -359,12 +382,13 @@ func (s *Service) CancelAllFlows(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	s.mu.RLock()
+	s.mu.Lock()
+	s.shuttingDown = true
 	active := make([]*trackedFlow, 0, len(s.flows))
 	for _, tf := range s.flows {
 		active = append(active, tf)
 	}
-	s.mu.RUnlock()
+	s.mu.Unlock()
 
 	for _, tf := range active {
 		_ = s.cancelTrackedFlow(tf, context.Canceled)
@@ -391,6 +415,9 @@ func (s *Service) Disconnect(ctx context.Context, target, account string) error 
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	normTarget := normalizeTarget(target)
 	connector, ok := s.connector(normTarget)
 	if !ok {
@@ -410,6 +437,10 @@ func (s *Service) Disconnect(ctx context.Context, target, account string) error 
 	keyLock.Lock()
 	defer keyLock.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if err := s.cancelAndAwaitKeyFlow(ctx, key, 0); err != nil {
 		return err
 	}
@@ -426,6 +457,7 @@ func (s *Service) Disconnect(ctx context.Context, target, account string) error 
 
 func (s *Service) runFlow(flowCtx context.Context, tf *trackedFlow, connector Connector, req Request) {
 	defer s.wg.Done()
+	defer s.pruneTerminalFlows()
 	defer close(tf.done)
 	defer func() {
 		tf.mu.Lock()
@@ -514,7 +546,6 @@ func (s *Service) runFlow(flowCtx context.Context, tf *trackedFlow, connector Co
 		if req.OnStatus != nil {
 			req.OnStatus(StatusEvent{State: StateCompleted, Message: "Connected"})
 		}
-		s.pruneTerminalFlows()
 		return
 	}
 
@@ -537,20 +568,19 @@ func (s *Service) runFlow(flowCtx context.Context, tf *trackedFlow, connector Co
 		tf.updatedAt = now
 	}
 	tf.mu.Unlock()
-	s.pruneTerminalFlows()
 }
 
 func (s *Service) cancelAndAwaitKeyFlow(ctx context.Context, key flowKey, maxWait time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.RLock()
 	var existing *trackedFlow
 	for _, tf := range s.flows {
 		if tf.key != key {
 			continue
 		}
-		tf.mu.Lock()
-		state := tf.snapshot.State
-		tf.mu.Unlock()
-		if !isTerminalState(state) {
+		if !isFlowDone(tf) {
 			existing = tf
 			break
 		}
@@ -561,15 +591,21 @@ func (s *Service) cancelAndAwaitKeyFlow(ctx context.Context, key flowKey, maxWai
 		return nil
 	}
 
-	if err := s.cancelTrackedFlow(existing, context.Canceled); err != nil {
-		existing.mu.Lock()
-		state := existing.snapshot.State
-		existing.mu.Unlock()
-		if state == StateCommitting {
-			return ErrFlowCommitting
+	existing.mu.Lock()
+	state := existing.snapshot.State
+	existing.mu.Unlock()
+	if state == StateCommitting {
+		return ErrFlowCommitting
+	}
+	if !isTerminalState(state) {
+		if err := s.cancelTrackedFlow(existing, context.Canceled); err != nil {
+			existing.mu.Lock()
+			state = existing.snapshot.State
+			existing.mu.Unlock()
+			if state == StateCommitting {
+				return ErrFlowCommitting
+			}
 		}
-		// Already reached a terminal state concurrently; still wait for done channel
-		// so teardown is completely finished before returning.
 	}
 
 	if maxWait > 0 {
@@ -617,7 +653,6 @@ func (s *Service) cancelTrackedFlow(tf *trackedFlow, cause error) error {
 	if cancel != nil {
 		cancel()
 	}
-	s.pruneTerminalFlows()
 	return nil
 }
 
@@ -649,10 +684,7 @@ func (s *Service) keyLockFor(key flowKey) *sync.Mutex {
 func (s *Service) countActiveFlowsLocked() int {
 	count := 0
 	for _, tf := range s.flows {
-		tf.mu.Lock()
-		active := !isTerminalState(tf.snapshot.State)
-		tf.mu.Unlock()
-		if active {
+		if !isFlowDone(tf) {
 			count++
 		}
 	}
@@ -675,13 +707,13 @@ func (s *Service) pruneTerminalFlowsLocked() {
 	}
 	var terminal []terminalEntry
 	for id, tf := range s.flows {
+		if !isFlowDone(tf) {
+			continue
+		}
 		tf.mu.Lock()
-		state := tf.snapshot.State
 		ts := tf.updatedAt
 		tf.mu.Unlock()
-		if isTerminalState(state) {
-			terminal = append(terminal, terminalEntry{id: id, updatedAt: ts})
-		}
+		terminal = append(terminal, terminalEntry{id: id, updatedAt: ts})
 	}
 	if len(terminal) <= maxTrackedTerminalFlows {
 		return
@@ -691,6 +723,15 @@ func (s *Service) pruneTerminalFlowsLocked() {
 	})
 	for i := 0; i < len(terminal)-maxTrackedTerminalFlows; i++ {
 		delete(s.flows, terminal[i].id)
+	}
+}
+
+func isFlowDone(tf *trackedFlow) bool {
+	select {
+	case <-tf.done:
+		return true
+	default:
+		return false
 	}
 }
 

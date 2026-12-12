@@ -843,7 +843,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		}
 		if err := r.deps.RunAmazonSetup(ctx, cfg, AmazonImportOptions{
 			Account:        amazonAccount,
-			CookieFile:     cfg.Providers.Amazon.CookieFile,
+			CookieFile:     flags.CookieFile,
 			PlaywrightRoot: flags.PlaywrightRoot,
 			Headless:       flags.Headless,
 			SkipAuthCheck:  flags.SkipAuthCheck,
@@ -874,10 +874,14 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			_, _ = fmt.Fprintln(stdout, "-import-browser-profile is only supported for the amazon provider")
 			return ExitCodeUsage
 		}
+		importCookieFile := flags.CookieFile
+		if importCookieFile == "" && amazonAccount == "" {
+			importCookieFile = cfg.Providers.Amazon.CookieFile
+		}
 		if err := r.deps.RunAmazonImport(ctx, cfg, AmazonImportOptions{
 			ProfileDir:     flags.ImportBrowserProfile,
 			Account:        amazonAccount,
-			CookieFile:     cfg.Providers.Amazon.CookieFile,
+			CookieFile:     importCookieFile,
 			PlaywrightRoot: flags.PlaywrightRoot,
 			Headless:       flags.Headless,
 			SkipAuthCheck:  flags.SkipAuthCheck,

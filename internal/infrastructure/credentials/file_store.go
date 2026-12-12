@@ -715,6 +715,11 @@ func (f *FileStore) setActiveWithMeta(ctx context.Context, meta fileActiveMeta) 
 		meta.UpdatedAt = f.now().UTC()
 	}
 	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
+		if key != "" {
+			if existing, ok := payload.Records[key]; ok && isNonAIRecord(existing) {
+				return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+			}
+		}
 		if meta.Seq <= payload.ActiveSeq {
 			meta.Seq = payload.ActiveSeq + 1
 		}

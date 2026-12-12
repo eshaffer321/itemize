@@ -388,3 +388,278 @@ func TestService_CommitWriteFailureReportsRealErrorNotFlowTimeout(t *testing.T) 
 	require.NoError(t, err)
 	assert.Equal(t, StateFailed, st.State)
 }
+
+func TestService_TeardownSerializationWorkerCapShutdownAndCommitWait(t *testing.T) {
+	t.Run("CancelFlow while cleaning up still serializes Start, Disconnect, and active cap", func(t *testing.T) {
+		svc := NewService(discardLogger())
+		svc.replaceWait = 500 * time.Millisecond
+
+		releaseCleanup := make(chan struct{})
+		entered := make(chan string, 8)
+		var firstCleaned atomic.Bool
+		var secondEnteredBeforeCleanup atomic.Bool
+		var calls atomic.Int32
+
+		svc.Register(&fakeConnector{
+			desc: TargetDescriptor{Name: "amazon", DisplayName: "Amazon", SupportsAccounts: true},
+			normalizeFn: func(req Request) (string, error) {
+				if req.Account == "" {
+					return "default", nil
+				}
+				return req.Account, nil
+			},
+			connectFn: func(ctx context.Context, req Request, _ func(state, msg string), _ CommitFunc) (*ConnectionSummary, error) {
+				n := calls.Add(1)
+				entered <- req.Account
+				if req.Account == "acct1" && n == 1 {
+					<-ctx.Done()
+					<-releaseCleanup
+					firstCleaned.Store(true)
+					return nil, ctx.Err()
+				}
+				if req.Account == "acct1" && n > 1 {
+					if !firstCleaned.Load() {
+						secondEnteredBeforeCleanup.Store(true)
+					}
+					return &ConnectionSummary{Target: "amazon", Account: "acct1", StorageBackend: "file"}, nil
+				}
+				<-ctx.Done()
+				<-releaseCleanup
+				return nil, ctx.Err()
+			},
+		})
+
+		// Start 4 concurrent flows (at maxConcurrentFlows) and cancel all 4 while cleanup is blocked.
+		var ids []string
+		for _, acct := range []string{"acct1", "acct2", "acct3", "acct4"} {
+			snap, err := svc.Start(t.Context(), Request{Target: "amazon", Account: acct})
+			require.NoError(t, err)
+			ids = append(ids, snap.ID)
+			<-entered
+		}
+		for _, id := range ids {
+			require.NoError(t, svc.CancelFlow(id))
+		}
+
+		// Canceled-but-still-running workers must still count toward maxConcurrentFlows.
+		_, err := svc.Start(t.Context(), Request{Target: "amazon", Account: "acct5"})
+		assert.ErrorIs(t, err, ErrTooManyFlows)
+
+		// Starting acct1 again must wait until acct1's canceled worker finishes cleanup.
+		startDone := make(chan error, 1)
+		go func() {
+			snap2, sErr := svc.Start(t.Context(), Request{Target: "amazon", Account: "acct1"})
+			if sErr != nil {
+				startDone <- sErr
+				return
+			}
+			_, wErr := svc.Wait(t.Context(), snap2.ID)
+			startDone <- wErr
+		}()
+
+		// Give the replacement goroutine time to enter cancelAndAwaitKeyFlow before releasing cleanup.
+		time.Sleep(30 * time.Millisecond)
+		close(releaseCleanup)
+
+		require.NoError(t, <-startDone)
+		assert.False(t, secondEnteredBeforeCleanup.Load(), "replacement flow must not overlap still-cleaning canceled worker")
+	})
+
+	t.Run("Wait returns committed ConnectionSummary even if caller ctx cancels during commit", func(t *testing.T) {
+		svc := NewService(discardLogger())
+		inCommit := make(chan struct{})
+		finishCommit := make(chan struct{})
+
+		svc.Register(&fakeConnector{
+			desc: TargetDescriptor{Name: "monarch", DisplayName: "Monarch"},
+			connectFn: func(_ context.Context, _ Request, _ func(state, msg string), commit CommitFunc) (*ConnectionSummary, error) {
+				if err := commit(func(_ context.Context) error {
+					close(inCommit)
+					<-finishCommit
+					return nil
+				}); err != nil {
+					return nil, err
+				}
+				return &ConnectionSummary{Target: "monarch", StorageBackend: "keyring"}, nil
+			},
+		})
+
+		snap, err := svc.Start(t.Context(), Request{Target: "monarch"})
+		require.NoError(t, err)
+		<-inCommit
+
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		cancelWait()
+
+		waitDone := make(chan struct{})
+		var sum *ConnectionSummary
+		var waitErr error
+		go func() {
+			defer close(waitDone)
+			sum, waitErr = svc.Wait(waitCtx, snap.ID)
+		}()
+
+		time.Sleep(20 * time.Millisecond)
+		close(finishCommit)
+		<-waitDone
+
+		require.NoError(t, waitErr)
+		require.NotNil(t, sum)
+		assert.Equal(t, "keyring", sum.StorageBackend)
+	})
+
+	t.Run("CancelAllFlows stops admitting new workers and races safely with Start", func(t *testing.T) {
+		svc := NewService(discardLogger())
+		svc.Register(&fakeConnector{
+			desc: TargetDescriptor{Name: "monarch", DisplayName: "Monarch"},
+			connectFn: func(ctx context.Context, _ Request, _ func(state, msg string), _ CommitFunc) (*ConnectionSummary, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = svc.Start(t.Context(), Request{Target: "monarch"})
+		}()
+		go func() {
+			defer wg.Done()
+			_ = svc.CancelAllFlows(t.Context())
+		}()
+		wg.Wait()
+
+		// After shutdown, new Start calls are rejected cleanly with context.Canceled.
+		_, err := svc.Start(t.Context(), Request{Target: "monarch"})
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+
+	t.Run("expired caller ctx waiting on keyLock does not cancel replacement flow", func(t *testing.T) {
+		svc := NewService(discardLogger())
+		flow1Blocked := make(chan struct{})
+		releaseFlow1 := make(chan struct{})
+		var flow2Canceled atomic.Bool
+		flow2Started := make(chan struct{})
+		var calls atomic.Int32
+
+		svc.Register(&fakeConnector{
+			desc: TargetDescriptor{Name: "monarch", DisplayName: "Monarch"},
+			connectFn: func(ctx context.Context, _ Request, _ func(state, msg string), _ CommitFunc) (*ConnectionSummary, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					close(flow1Blocked)
+					<-releaseFlow1
+					return nil, ctx.Err()
+				}
+				close(flow2Started)
+				<-ctx.Done()
+				flow2Canceled.Store(true)
+				return nil, ctx.Err()
+			},
+		})
+
+		_, err := svc.Start(t.Context(), Request{Target: "monarch"})
+		require.NoError(t, err)
+		<-flow1Blocked
+
+		// Start #2 acquires keyLock and blocks waiting for flow1 to finish.
+		start2Done := make(chan FlowSnapshot, 1)
+		go func() {
+			s2, sErr := svc.Start(t.Context(), Request{Target: "monarch"})
+			if sErr == nil {
+				start2Done <- s2
+			}
+		}()
+		time.Sleep(20 * time.Millisecond)
+
+		// Start #3 waits on keyLock with a short timeout and expires before keyLock is released.
+		shortCtx, cancelShort := context.WithTimeout(t.Context(), 25*time.Millisecond)
+		defer cancelShort()
+		start3Err := make(chan error, 1)
+		go func() {
+			_, sErr := svc.Start(shortCtx, Request{Target: "monarch"})
+			start3Err <- sErr
+		}()
+
+		// Wait until shortCtx expires, then let flow1 finish so Start #2 launches flow2.
+		<-shortCtx.Done()
+		close(releaseFlow1)
+
+		s2 := <-start2Done
+		<-flow2Started
+		assert.ErrorIs(t, <-start3Err, context.DeadlineExceeded)
+		// Start #3 must NOT have canceled flow2!
+		time.Sleep(20 * time.Millisecond)
+		assert.False(t, flow2Canceled.Load())
+		st2, err := svc.FlowStatus(s2.ID)
+		require.NoError(t, err)
+		assert.NotEqual(t, StateCanceled, st2.State)
+		require.NoError(t, svc.CancelAllFlows(t.Context()))
+	})
+
+	t.Run("terminal history eviction keeps newest 64 finished flows, preserves running flows, and clones Details", func(t *testing.T) {
+		svc := NewService(discardLogger())
+		activeEntered := make(chan struct{})
+		releaseActive := make(chan struct{})
+
+		svc.Register(&fakeConnector{
+			desc: TargetDescriptor{Name: "amazon", DisplayName: "Amazon", SupportsAccounts: true},
+			connectFn: func(ctx context.Context, req Request, _ func(state, msg string), _ CommitFunc) (*ConnectionSummary, error) {
+				if req.Account == "long-running" {
+					close(activeEntered)
+					select {
+					case <-releaseActive:
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					return &ConnectionSummary{
+						Target:  "amazon",
+						Account: "long-running",
+						Details: map[string]any{"cookies": 10},
+					}, nil
+				}
+				return &ConnectionSummary{
+					Target:  "amazon",
+					Account: req.Account,
+					Details: map[string]any{"cookies": 5},
+				}, nil
+			},
+		})
+
+		// Keep one running flow active while completing 66 short flows.
+		activeSnap, err := svc.Start(t.Context(), Request{Target: "amazon", Account: "long-running"})
+		require.NoError(t, err)
+		<-activeEntered
+
+		var firstID, lastID string
+		for i := 0; i < maxTrackedTerminalFlows+2; i++ {
+			snap, sErr := svc.Start(t.Context(), Request{Target: "amazon", Account: "quick"})
+			require.NoError(t, sErr)
+			sum, wErr := svc.Wait(t.Context(), snap.ID)
+			require.NoError(t, wErr)
+			// Mutating caller's returned Details map must not mutate internal snapshot.
+			sum.Details["cookies"] = 999
+			st, stErr := svc.FlowStatus(snap.ID)
+			require.NoError(t, stErr)
+			assert.Equal(t, 5, st.Connection.Details["cookies"])
+			if i == 0 {
+				firstID = snap.ID
+			}
+			lastID = snap.ID
+		}
+
+		// Oldest finished flow was evicted, newest finished flow and still-running flow remain tracked.
+		_, err = svc.FlowStatus(firstID)
+		assert.ErrorIs(t, err, ErrFlowNotFound)
+		_, err = svc.FlowStatus(lastID)
+		require.NoError(t, err)
+		_, err = svc.FlowStatus(activeSnap.ID)
+		require.NoError(t, err)
+
+		close(releaseActive)
+		sum, err := svc.Wait(t.Context(), activeSnap.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 10, sum.Details["cookies"])
+	})
+}

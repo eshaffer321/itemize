@@ -516,7 +516,10 @@ func (s *fallbackStore) Get(ctx context.Context, provider string) (*Record, erro
 func (s *fallbackStore) GetWithInfo(ctx context.Context, provider string) (*Record, StoreInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.getWithInfoLocked(ctx, provider)
+}
 
+func (s *fallbackStore) getWithInfoLocked(ctx context.Context, provider string) (*Record, StoreInfo, error) {
 	key := normalizeProvider(provider)
 	if key == "" {
 		return nil, StoreInfo{}, ErrNotFound
@@ -1311,6 +1314,11 @@ func (s *fallbackStore) setActiveLocked(ctx context.Context, provider string) er
 	key := normalizeProvider(provider)
 	if IsNonAIProvider(key) {
 		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+	}
+	if key != "" {
+		if existing, _, getErr := s.getWithInfoLocked(ctx, key); getErr == nil && existing != nil && isNonAIRecord(*existing) {
+			return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+		}
 	}
 	ts := s.now().UTC()
 	meta := fileActiveMeta{

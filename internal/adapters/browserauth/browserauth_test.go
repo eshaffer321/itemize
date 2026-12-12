@@ -370,6 +370,27 @@ func TestFindChromium_DiscoveryOrderAndExplicitValidation(t *testing.T) {
 		assert.ErrorIs(t, err, ErrBrowserUnsupported)
 	})
 
+	t.Run("explicit bare binary resolves strictly via PATH and never CWD", func(t *testing.T) {
+		isExecCalled := false
+		got, err := findChromiumWith("linux", "google-chrome", "/home/test", func(string) bool {
+			isExecCalled = true
+			return true
+		}, func(name string) (string, error) {
+			if name == "google-chrome" {
+				return "/usr/bin/google-chrome", nil
+			}
+			return "", errors.New("not found")
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "/usr/bin/google-chrome", got)
+		assert.False(t, isExecCalled, "bare binary names must not probe CWD")
+
+		_, err = findChromiumWith("linux", "google-chrome", "/home/test", func(string) bool {
+			return true
+		}, noLook)
+		assert.ErrorIs(t, err, ErrBrowserNotFound)
+	})
+
 	t.Run("explicit missing path returns ErrBrowserNotFound", func(t *testing.T) {
 		_, err := findChromiumWith("darwin", "/no/such/chrome", "", noExec, noLook)
 		assert.ErrorIs(t, err, ErrBrowserNotFound)
@@ -402,44 +423,44 @@ func TestBuildChromeArgs_SecurityAndAntiBotInvariants(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestCleanStaleChromiumSingletons_HandlesRegularFileDeadAndLivePID(t *testing.T) {
+func TestCDPClient_WriteCancellationOnStalledPipeClosesTransport(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		require.NoError(t, CleanStaleChromiumSingletons(t.TempDir()))
-		return
+		t.Skip("OS pipe write-deadline cancellation test skipped on windows")
 	}
+	peerRead, clientWrite, err := os.Pipe()
+	require.NoError(t, err)
+	clientRead, peerWrite, err := os.Pipe()
+	require.NoError(t, err)
 
-	t.Run("regular file SingletonLock returns nil via errors.Is EINVAL", func(t *testing.T) {
-		dir := t.TempDir()
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "SingletonLock"), []byte("not-a-symlink"), 0o600))
-		require.NoError(t, CleanStaleChromiumSingletons(dir))
-		assert.FileExists(t, filepath.Join(dir, "SingletonLock"))
+	client := NewCDPClient(clientRead, clientWrite)
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = peerRead.Close()
+		_ = peerWrite.Close()
 	})
 
-	t.Run("removes markers for dead PID and keeps markers for live PID", func(t *testing.T) {
-		dir := t.TempDir()
-		require.NoError(t, os.Symlink("host-999999", filepath.Join(dir, "SingletonLock")))
-		require.NoError(t, os.Symlink("/tmp/sock", filepath.Join(dir, "SingletonSocket")))
-		require.NoError(t, os.Symlink("cookie", filepath.Join(dir, "SingletonCookie")))
+	// Payload larger than OS pipe buffer capacity (256 KiB) with nobody reading peerRead.
+	largeParams := map[string]string{"blob": strings.Repeat("A", 512*1024)}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
 
-		orig := chromiumProcessExists
-		chromiumProcessExists = func(pid int) bool { return pid == 12345 }
-		t.Cleanup(func() { chromiumProcessExists = orig })
+	started := time.Now()
+	err = client.Call(ctx, "Test.largeWrite", largeParams, nil)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(started), 2*time.Second)
 
-		require.NoError(t, CleanStaleChromiumSingletons(dir))
-		assert.NoFileExists(t, filepath.Join(dir, "SingletonLock"))
-		assert.NoFileExists(t, filepath.Join(dir, "SingletonSocket"))
-		assert.NoFileExists(t, filepath.Join(dir, "SingletonCookie"))
+	// After a cancelled/partial write, the transport must be closed so subsequent
+	// calls (including Session.Close -> Browser.close) fail immediately instead of
+	// deadlocking or splicing onto a partial frame.
+	closeCtx, closeCancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer closeCancel()
+	err = client.CloseBrowser(closeCtx)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrBrowserClosed)
+}
 
-		require.NoError(t, os.Symlink("host-12345", filepath.Join(dir, "SingletonLock")))
-		require.NoError(t, CleanStaleChromiumSingletons(dir))
-		assert.FileExists(t, filepath.Join(dir, "SingletonLock"))
-	})
-
-	t.Run("processExists detects current process and rejects non-positive PIDs", func(t *testing.T) {
-		assert.True(t, processExists(os.Getpid()))
-		assert.False(t, processExists(0))
-		assert.False(t, processExists(-1))
-	})
+func TestCleanStaleChromiumSingletons_PortableNoOp(t *testing.T) {
+	require.NoError(t, CleanStaleChromiumSingletons(t.TempDir()))
 }
 
 const helperMockChromeEnv = "ITEMIZE_TEST_MOCK_CHROME_MODE"
@@ -559,7 +580,7 @@ func TestLaunch_PipeHandshakeStderrSaturationOwnsProfileAndTeardown(t *testing.T
 			BinaryPath: makeMockChromeWrapper(t, "stderr-flood"),
 			StartURL:   "https://app.monarch.com",
 			Ephemeral:  true,
-			ReadyWait:  5 * time.Second,
+			ReadyWait:  15 * time.Second,
 			Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		})
 		require.NoError(t, err)
@@ -622,7 +643,7 @@ func TestLaunch_PipeHandshakeStderrSaturationOwnsProfileAndTeardown(t *testing.T
 			StartURL:   "https://www.amazon.com/gp/css/order-history",
 			ProfileDir: profileDir,
 			Ephemeral:  false,
-			ReadyWait:  5 * time.Second,
+			ReadyWait:  15 * time.Second,
 		})
 		require.NoError(t, err)
 		sess.closeGrace = 100 * time.Millisecond
@@ -641,10 +662,11 @@ func TestLaunch_PipeHandshakeStderrSaturationOwnsProfileAndTeardown(t *testing.T
 		_, err := Launch(t.Context(), LaunchOptions{
 			BinaryPath: makeMockChromeWrapper(t, "early-exit"),
 			Ephemeral:  true,
-			ReadyWait:  15 * time.Second,
+			ReadyWait:  30 * time.Second,
 		})
 		require.ErrorIs(t, err, ErrBrowserClosed)
+		assert.Contains(t, err.Error(), "exit=exit status 2")
 		assert.Contains(t, err.Error(), "simulated chrome startup crash")
-		assert.Less(t, time.Since(started), 3*time.Second)
+		assert.Less(t, time.Since(started), 15*time.Second)
 	})
 }

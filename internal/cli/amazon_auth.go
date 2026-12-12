@@ -8,7 +8,6 @@ import (
 	"os"
 	"strings"
 
-	amazon "github.com/eshaffer321/amazon-go"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -16,16 +15,15 @@ import (
 
 // AmazonImportOptions controls Amazon browser-profile cookie import and transitional `amazon setup`.
 type AmazonImportOptions struct {
-	ProfileDir         string
-	Account            string
-	CookieFile         string
-	PlaywrightRoot     string
-	Headless           bool
-	SkipAuthCheck      bool
-	BrowserFingerprint amazon.BrowserFingerprint
-	Out                io.Writer
-	ErrOut             io.Writer
-	ConnectService     *appconnect.Service
+	ProfileDir     string
+	Account        string
+	CookieFile     string
+	PlaywrightRoot string
+	Headless       bool
+	SkipAuthCheck  bool
+	Out            io.Writer
+	ErrOut         io.Writer
+	ConnectService *appconnect.Service
 }
 
 // PrepareAmazonSetup creates the persistent browser profile used for an Amazon account.
@@ -61,7 +59,7 @@ func RunAmazonBrowserProfileImport(ctx context.Context, cfg *config.Config, opts
 	if strings.TrimSpace(opts.ProfileDir) == "" {
 		return errors.New("-import-browser-profile requires a profile directory")
 	}
-	if cfg != nil && opts.CookieFile == "" {
+	if cfg != nil && opts.CookieFile == "" && strings.TrimSpace(opts.Account) == "" {
 		opts.CookieFile = cfg.Providers.Amazon.CookieFile
 	}
 	if opts.Out == nil {
@@ -75,12 +73,14 @@ func RunAmazonBrowserProfileImport(ctx context.Context, cfg *config.Config, opts
 	}
 
 	svc := opts.ConnectService
+	ownsService := svc == nil
 	if svc == nil {
 		svc = appconnect.NewService(nil)
 		svc.Register(connectadapter.NewAmazonConnector(cfg, nil))
 	}
 
-	sigCtx, cleanup := withConnectSignals(ctx, svc)
+	var startedFlowID string
+	sigCtx, cleanup := withConnectSignals(ctx, svc, ownsService, &startedFlowID)
 	defer cleanup()
 
 	snap, err := svc.Start(sigCtx, appconnect.Request{
@@ -94,6 +94,7 @@ func RunAmazonBrowserProfileImport(ctx context.Context, cfg *config.Config, opts
 	if err != nil {
 		return err
 	}
+	startedFlowID = snap.ID
 	summary, err := svc.Wait(sigCtx, snap.ID)
 	if err != nil {
 		var authErr *connectadapter.AmazonAuthCheckError

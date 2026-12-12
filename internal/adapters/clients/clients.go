@@ -254,29 +254,34 @@ func EligibleCategories(categories []*monarch.TransactionCategory, excluded []st
 
 // MonarchCookieResolution describes a resolved Monarch session cookie and its precedence source.
 type MonarchCookieResolution struct {
-	Cookie    string
-	Source    string    // CredentialSourceEnv | CredentialSourceConfig | CredentialSourceAuthStore | ""
-	ExpiresAt time.Time // populated when Source == CredentialSourceAuthStore and recorded
-	StoreInfo credentials.StoreInfo
+	Cookie            string
+	Source            string    // CredentialSourceEnv | CredentialSourceConfig | CredentialSourceAuthStore | ""
+	ExpiresAt         time.Time // populated when Source == CredentialSourceAuthStore and recorded
+	StoreInfo         credentials.StoreInfo
+	HasConfigOverride bool // true when cfg.Monarch.Cookie is also set (relevant when Source == env)
 }
 
 // ResolveMonarchCookieWithStore resolves the Monarch session cookie following
 // env (MONARCH_COOKIE) > config.yaml (monarch.cookie) > credentials.Store precedence.
 // Non-NotFound store errors fail closed rather than looking like a missing cookie.
 func ResolveMonarchCookieWithStore(cfg *config.Config, store credentials.Store) (MonarchCookieResolution, error) {
+	cfgCookie := ""
+	if cfg != nil {
+		cfgCookie = strings.TrimSpace(cfg.Monarch.Cookie)
+	}
 	if envCookie := strings.TrimSpace(os.Getenv("MONARCH_COOKIE")); envCookie != "" {
 		return MonarchCookieResolution{
-			Cookie: envCookie,
-			Source: CredentialSourceEnv,
+			Cookie:            envCookie,
+			Source:            CredentialSourceEnv,
+			HasConfigOverride: cfgCookie != "",
 		}, nil
 	}
-	if cfg != nil {
-		if cfgCookie := strings.TrimSpace(cfg.Monarch.Cookie); cfgCookie != "" {
-			return MonarchCookieResolution{
-				Cookie: cfgCookie,
-				Source: CredentialSourceConfig,
-			}, nil
-		}
+	if cfgCookie != "" {
+		return MonarchCookieResolution{
+			Cookie:            cfgCookie,
+			Source:            CredentialSourceConfig,
+			HasConfigOverride: true,
+		}, nil
 	}
 	if store == nil {
 		return MonarchCookieResolution{}, nil
@@ -314,6 +319,9 @@ func MonarchShadowWarning(ctx context.Context, res MonarchCookieResolution, stor
 	}
 	switch res.Source {
 	case CredentialSourceEnv:
+		if res.HasConfigOverride {
+			return "MONARCH_COOKIE env var and monarch.cookie in config.yaml override the saved credential store session; run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved session"
+		}
 		return "MONARCH_COOKIE env var overrides the saved credential store session; run 'unset MONARCH_COOKIE' to use the saved session"
 	case CredentialSourceConfig:
 		return "monarch.cookie in config.yaml overrides the saved credential store session; remove monarch.cookie from config.yaml to use the saved session"

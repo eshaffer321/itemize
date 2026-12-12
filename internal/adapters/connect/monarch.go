@@ -368,10 +368,29 @@ func monarchCookieDomainRank(domain string) int {
 	}
 }
 
+// cookiePathMatches implements RFC 6265 §5.1.4 path matching so cookies scoped
+// to unrelated paths (e.g. /auth) cannot shadow root-scoped / cookies sent to /graphql.
+func cookiePathMatches(reqPath, cookiePath string) bool {
+	cp := strings.TrimSpace(cookiePath)
+	if cp == "" || cp == "/" {
+		return true
+	}
+	if !strings.HasPrefix(cp, "/") {
+		return false
+	}
+	if reqPath == cp {
+		return true
+	}
+	if strings.HasPrefix(reqPath, cp) {
+		return strings.HasSuffix(cp, "/") || (len(reqPath) > len(cp) && reqPath[len(cp)] == '/')
+	}
+	return false
+}
+
 // buildMonarchCookieHeader filters browser cookies to api.monarch.com /
-// .api.monarch.com / .monarch.com, drops expired cookies, and applies
-// deterministic RFC 6265 specificity precedence (api.monarch.com >
-// .api.monarch.com > .monarch.com, longer path first).
+// .api.monarch.com / .monarch.com matching RFC 6265 §5.1.4 path rules for
+// "/graphql", drops expired cookies, and applies deterministic specificity
+// precedence (api.monarch.com > .api.monarch.com > .monarch.com, longer path first).
 func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (header string, sessionExpiry time.Time, count int, ok bool) {
 	type picked struct {
 		cookie browserauth.Cookie
@@ -381,6 +400,9 @@ func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (head
 	for _, ck := range cookies {
 		rank := monarchCookieDomainRank(ck.Domain)
 		if rank == 0 {
+			continue
+		}
+		if !cookiePathMatches("/graphql", ck.Path) {
 			continue
 		}
 		name := strings.TrimSpace(ck.Name)

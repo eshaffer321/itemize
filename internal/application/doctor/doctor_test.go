@@ -676,4 +676,22 @@ func TestRun_MonarchCredentialProvenanceShadowWarningAndFixHints(t *testing.T) {
 		assert.Contains(t, report.Checks[0].Detail, "unset MONARCH_COOKIE")
 		assert.Contains(t, report.Checks[0].Fix, "unset MONARCH_COOKIE")
 	})
+
+	t.Run("offline check warns when saved Monarch store session ExpiresAt is in the past", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					CredentialSource:       clients.CredentialSourceAuthStore,
+					CredentialStoreBackend: credentials.BackendKeyring,
+					ExpiresAt:              time.Now().UTC().Add(-time.Hour),
+				}, nil
+			},
+		}, Options{Offline: true, Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusWarn, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "saved session expired (offline)")
+		assert.Contains(t, report.Checks[0].Detail, "source: keyring")
+		assert.Contains(t, report.Checks[0].Fix, "itemize connect monarch")
+	})
 }

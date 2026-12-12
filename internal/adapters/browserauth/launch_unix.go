@@ -4,6 +4,7 @@ package browserauth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -123,14 +124,21 @@ func Launch(ctx context.Context, opts LaunchOptions) (*Session, error) {
 	ver, err := cdp.BrowserVersion(readyCtx)
 	close(stopExitWatch)
 	if err != nil {
-		exited := sess.isExited()
-		waitErr := sess.WaitErr()
-		stderrTail := sess.StderrTail()
+		if ctx.Err() == nil && !sess.isExited() && readyCtx.Err() == nil {
+			// Pipe returned EOF/EPIPE before cmd.Wait() finished reaping and
+			// draining stderr; wait briefly to observe an immediate startup exit.
+			sess.waitForExit(250 * time.Millisecond)
+		}
+		exitedBeforeClose := sess.isExited()
 		_ = sess.Close()
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if exited {
+		// Read WaitErr and StderrTail AFTER sess.Close() so cmd.Wait() has
+		// finished draining os/exec's stderr copier goroutine.
+		waitErr := sess.WaitErr()
+		stderrTail := sess.StderrTail()
+		if exitedBeforeClose || errors.Is(err, ErrBrowserClosed) || errors.Is(err, syscall.EPIPE) {
 			if stderrTail != "" {
 				return nil, fmt.Errorf("%w (exit=%v): %s", ErrBrowserClosed, waitErr, stderrTail)
 			}

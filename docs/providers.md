@@ -27,7 +27,11 @@ itemize connect monarch
 
 - **Headless / Windows / paste fallback:** Pipe a raw `Cookie` header or DevTools **Copy as cURL** request on `stdin`:
   ```bash
+  # macOS
   pbpaste | itemize connect monarch -paste
+
+  # Windows (PowerShell)
+  Get-Clipboard | itemize connect monarch -paste
   ```
 - **Disconnect:** Remove the saved Monarch credential from the credential store with `itemize disconnect monarch`.
 - **Precedence:** `MONARCH_COOKIE` env var > `monarch.cookie` in `config.yaml` > saved credential store (`itemize doctor` warns if an env var or config entry shadows a saved keyring session).
@@ -36,7 +40,9 @@ itemize connect monarch
 
 ## Amazon
 
-`itemize` uses [amazon-go](https://github.com/eshaffer321/amazon-go) as a library to fetch orders and return records. Guided sign-in launches your locally installed Chromium-family browser (Chrome, Brave, Edge, Chromium, Arc, or Vivaldi) with a persistent isolated profile — **no Node.js or Playwright installation is required** — waits while you sign in normally (including passkeys or 2FA), validates the session live, and saves the resulting cookies atomically (`0600`) to `~/.amazon-go/`.
+`itemize` uses [amazon-go](https://github.com/eshaffer321/amazon-go) as a library to fetch orders and return records. On **macOS and Linux**, guided sign-in launches your locally installed Chromium-family browser (Chrome, Brave, Edge, Chromium, Arc, or Vivaldi) with a persistent isolated profile — **no Node.js or Playwright installation is required** — waits while you sign in normally (including passkeys or 2FA), validates the session live, and saves the resulting cookies atomically (`0600`) to `~/.amazon-go/`.
+
+> **Platform note:** Guided Chromium launch is currently supported on macOS and Linux only; on Windows, `itemize connect amazon` returns an unsupported-OS error, and Amazon does not support the Monarch `-paste` fallback.
 
 ### 1. Sign in to an Amazon account
 

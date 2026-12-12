@@ -391,6 +391,11 @@ func runMonarchCheck(
 	res.Status = StatusOK
 	if offline {
 		detail := "cookie configured (offline)"
+		if st.CredentialSource == clients.CredentialSourceAuthStore && !st.ExpiresAt.IsZero() && !st.ExpiresAt.After(time.Now().UTC()) {
+			res.Status = StatusWarn
+			detail = "saved session expired (offline)"
+			res.Fix = "run 'itemize connect monarch' to refresh your saved Monarch session"
+		}
 		if sourceSuffix != "" {
 			detail += " · " + sourceSuffix
 		}

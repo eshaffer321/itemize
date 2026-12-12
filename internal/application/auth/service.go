@@ -483,13 +483,15 @@ func (s *Service) Status(ctx context.Context) (AuthStatus, error) {
 		}
 	}
 	filtered := make([]credentials.RedactedStatus, 0, len(creds))
+	nonAIKeys := make(map[string]struct{})
 	for _, c := range creds {
 		if c.Kind == credentials.KindSessionCookie || credentials.IsNonAIProvider(c.Provider) {
+			nonAIKeys[normalizeProvider(c.Provider)] = struct{}{}
 			continue
 		}
 		filtered = append(filtered, c)
 	}
-	if credentials.IsNonAIProvider(active) {
+	if _, isNonAI := nonAIKeys[normalizeProvider(active)]; isNonAI || credentials.IsNonAIProvider(active) {
 		active = ""
 	}
 	return AuthStatus{

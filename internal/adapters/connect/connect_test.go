@@ -112,14 +112,24 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-func TestMonarchConnector_CookieFilteringHostCheckRetryShadowAndPaste(t *testing.T) {
-	now := time.Date(2026, 12, 11, 16, 0, 0, 0, time.UTC)
+func setTestHome(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	return home
+}
 
-	t.Run("RFC 6265 specificity dedup drops app.monarch.com and expired cookies", func(t *testing.T) {
+func TestMonarchConnector_CookieFilteringHostCheckRetryShadowAndPaste(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("RFC 6265 specificity dedup drops app.monarch.com, non-matching paths, and expired cookies", func(t *testing.T) {
 		cookies := []browserauth.Cookie{
 			{Name: "session_id", Value: "from-root", Domain: ".monarch.com", Path: "/", Expires: float64(now.Add(24 * time.Hour).Unix())},
 			{Name: "session_id", Value: "from-dot-api", Domain: ".api.monarch.com", Path: "/", Expires: float64(now.Add(48 * time.Hour).Unix())},
-			{Name: "csrftoken", Value: "csrf-1", Domain: ".monarch.com", Path: "/", Expires: float64(now.Add(24 * time.Hour).Unix())},
+			{Name: "session_id", Value: "wrong-auth-path", Domain: "api.monarch.com", Path: "/auth", Expires: float64(now.Add(48 * time.Hour).Unix())},
+			{Name: "csrftoken", Value: "csrf-root", Domain: ".monarch.com", Path: "/", Expires: float64(now.Add(24 * time.Hour).Unix())},
+			{Name: "csrftoken", Value: "csrf-1", Domain: ".monarch.com", Path: "/graphql", Expires: float64(now.Add(24 * time.Hour).Unix())},
 			{Name: "cf_clearance", Value: "cf-ok", Domain: ".monarch.com", Path: "/"},
 			{Name: "expired_cookie", Value: "old", Domain: ".monarch.com", Path: "/", Expires: float64(now.Add(-time.Hour).Unix())},
 			{Name: "__stripe_mid", Value: "stripe-junk", Domain: "app.monarch.com", Path: "/"},
@@ -338,8 +348,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("headless mode fails fast on /ap/signin without waiting for timeout", func(t *testing.T) {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
+		home := setTestHome(t)
 		profileDir := filepath.Join(home, "existing-profile")
 		require.NoError(t, os.MkdirAll(profileDir, 0o700))
 
@@ -374,8 +383,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("end-to-end Amazon connect filters cookies, validates, saves 0600 snapshot, and Disconnect preserves Chrome profile", func(t *testing.T) {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
+		home := setTestHome(t)
 
 		sess := newFakeBrowserSession(
 			browserauth.BrowserVersion{
@@ -437,7 +445,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		assert.ErrorIs(t, svc.Disconnect(t.Context(), TargetAmazon, "default"), appconnect.ErrNotConnected)
 	})
 
-	t.Run("ReplaceAmazonCookieSnapshot refuses symlink destination and secures directory to 0700", func(t *testing.T) {
+	t.Run("ReplaceAmazonCookieSnapshot refuses symlink destination and preserves existing parent dir permissions", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlink/POSIX permissions test skipped on windows")
 		}
@@ -454,6 +462,21 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		assert.Contains(t, err.Error(), "symlink")
 		got, _ := os.ReadFile(realTarget)
 		assert.Equal(t, "untouched", string(got))
+
+		// Writing into a pre-existing 0755 directory must NOT alter its permissions.
+		sharedDir := filepath.Join(t.TempDir(), "shared")
+		require.NoError(t, os.MkdirAll(sharedDir, 0o755))
+		require.NoError(t, os.Chmod(sharedDir, 0o755))
+		sharedDest := filepath.Join(sharedDir, "cookies-shared.json")
+		require.NoError(t, ReplaceAmazonCookieSnapshot(sharedDest, []*amazon.Cookie{
+			{Name: "session-id", Value: "x", Domain: ".amazon.com", Path: "/"},
+		}, amazon.BrowserFingerprint{}))
+		dirInfo, err := os.Stat(sharedDir)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o755), dirInfo.Mode().Perm())
+		fileInfo, err := os.Stat(sharedDest)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), fileInfo.Mode().Perm())
 	})
 
 	t.Run("ValidateAndRefreshAmazonCookies uses private 0700 temp dir and refreshes cookies", func(t *testing.T) {
@@ -571,8 +594,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("Amazon auth check error, skip validation, legacy cookies.json warning, path expansion, and browser close", func(t *testing.T) {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
+		home := setTestHome(t)
 
 		// Create legacy ~/.amazon-go/cookies.json to verify shadow warning and Status discovery.
 		legacyDir := filepath.Join(home, ".amazon-go")
@@ -606,6 +628,8 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 					cookies: []browserauth.Cookie{
 						{Name: "session-id", Value: "s", Domain: ".amazon.com"},
 						{Name: "x-main", Value: "x", Domain: ".amazon.com"},
+						{Name: "ubid-main", Value: "u", Domain: ".amazon.com"},
+						{Name: "session-token", Value: "t", Domain: ".amazon.com"},
 					},
 				},
 			), nil
@@ -668,7 +692,9 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		require.Error(t, badDirErr)
 		assert.Contains(t, badDirErr.Error(), "invalid profile dir")
 
-		// Poll loop tolerates transient sign-in page and missing cookies before orders appear.
+		// Poll loop tolerates transient sign-in page, waits until at least 4 essential
+		// cookies arrive (not stopping on 2), and succeeds even when a stale sign-in tab
+		// coexists with an authenticated Orders tab in headless mode.
 		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
 			return newFakeBrowserSession(
 				browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
@@ -676,13 +702,21 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 				fakePollStep{targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/ap/signin"}}},
 				fakePollStep{
 					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/gp/css/order-history", Title: "Your Orders"}},
-					cookies: []browserauth.Cookie{{Name: "session-id", Value: "only-sid", Domain: ".amazon.com"}},
+					cookies: []browserauth.Cookie{
+						{Name: "session-id", Value: "only-2-sid", Domain: ".amazon.com"},
+						{Name: "at-main", Value: "only-2-at", Domain: ".amazon.com"},
+					},
 				},
 				fakePollStep{
-					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/gp/css/order-history", Title: "Your Orders"}},
+					targets: []browserauth.TargetInfo{
+						{Type: "page", URL: "https://www.amazon.com/ap/signin", Title: "Amazon Sign-In"},
+						{Type: "page", URL: "https://www.amazon.com/gp/css/order-history", Title: "Your Orders"},
+					},
 					cookies: []browserauth.Cookie{
 						{Name: "session-id", Value: "full-sid", Domain: ".amazon.com"},
 						{Name: "at-main", Value: "full-at", Domain: ".amazon.com"},
+						{Name: "ubid-main", Value: "full-ubid", Domain: ".amazon.com"},
+						{Name: "session-token", Value: "full-tok", Domain: ".amazon.com"},
 					},
 				},
 			), nil
@@ -692,7 +726,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		sumPoll, err := svc.Wait(t.Context(), snapPoll.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "polltest", sumPoll.Account)
-		assert.Equal(t, 2, sumPoll.Details["cookies"])
+		assert.Equal(t, 4, sumPoll.Details["cookies"])
 
 		// Launch error propagates cleanly.
 		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
@@ -713,6 +747,132 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "symlink")
 		}
+	})
+
+	t.Run("cfg CookieFile does not hijack named accounts, serializes shared explicit file, and Status/Disconnect stay consistent", func(t *testing.T) {
+		home := setTestHome(t)
+		customCookie := filepath.Join(t.TempDir(), "configured-amazon.json")
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Amazon: config.AmazonConfig{CookieFile: customCookie},
+			},
+		}
+
+		fourCookies := []browserauth.Cookie{
+			{Name: "session-id", Value: "sid", Domain: ".amazon.com"},
+			{Name: "at-main", Value: "at", Domain: ".amazon.com"},
+			{Name: "ubid-main", Value: "ubid", Domain: ".amazon.com"},
+			{Name: "session-token", Value: "tok", Domain: ".amazon.com"},
+		}
+		conn := NewAmazonConnector(cfg, discardLogger())
+		conn.pollInterval = 2 * time.Millisecond
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(
+				browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/your-orders/orders", Title: "Your Orders"}},
+					cookies: fourCookies,
+				},
+			), nil
+		}
+		conn.validateCookies = func(cookies []*amazon.Cookie, _ amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
+			return cookies, nil
+		}
+
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+
+		// 1. Named account "wife" writes ~/.amazon-go/cookies-wife.json, NOT cfg.CookieFile.
+		snapWife, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "wife"})
+		require.NoError(t, err)
+		sumWife, err := svc.Wait(t.Context(), snapWife.ID)
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(home, ".amazon-go", "cookies-wife.json"), sumWife.StorageLocation)
+		assert.FileExists(t, sumWife.StorageLocation)
+		assert.NoFileExists(t, customCookie)
+
+		// 2. Unnamed default connect writes cfg.CookieFile, and Status reports BOTH "default" and "wife".
+		snapDef, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon})
+		require.NoError(t, err)
+		sumDef, err := svc.Wait(t.Context(), snapDef.ID)
+		require.NoError(t, err)
+		assert.Equal(t, customCookie, sumDef.StorageLocation)
+		assert.FileExists(t, customCookie)
+
+		st, err := conn.Status(t.Context())
+		require.NoError(t, err)
+		assert.True(t, st.Connected)
+		assert.Equal(t, []string{"default", "wife"}, st.Accounts)
+
+		// 3. Explicit -cookie-file normalizes to the same file: lock key regardless of account name.
+		sharedFile := filepath.Join(t.TempDir(), "shared.json")
+		k1, err := conn.NormalizeAccount(appconnect.Request{Target: TargetAmazon, Account: "wife", CookieFile: sharedFile})
+		require.NoError(t, err)
+		k2, err := conn.NormalizeAccount(appconnect.Request{Target: TargetAmazon, Account: "husband", CookieFile: sharedFile})
+		require.NoError(t, err)
+		assert.Equal(t, "file:"+filepath.Clean(sharedFile), k1)
+		assert.Equal(t, k1, k2)
+
+		// 4. Unnamed Disconnect removes cfg.CookieFile; named Disconnect removes cookies-wife.json.
+		require.NoError(t, svc.Disconnect(t.Context(), TargetAmazon, ""))
+		assert.NoFileExists(t, customCookie)
+		assert.FileExists(t, sumWife.StorageLocation)
+		require.NoError(t, svc.Disconnect(t.Context(), TargetAmazon, "wife"))
+		assert.NoFileExists(t, sumWife.StorageLocation)
+
+		// 5. Legacy-only cookies.json without cfg.CookieFile is disconnected by default Disconnect.
+		connNoCfg := NewAmazonConnector(&config.Config{}, discardLogger())
+		legacyPath := filepath.Join(home, ".amazon-go", "cookies.json")
+		require.NoError(t, os.MkdirAll(filepath.Dir(legacyPath), 0o700))
+		require.NoError(t, os.WriteFile(legacyPath, []byte(`{"cookies":[]}`), 0o600))
+		require.NoError(t, connNoCfg.Disconnect(t.Context(), "default"))
+		assert.NoFileExists(t, legacyPath)
+		assert.ErrorIs(t, connNoCfg.Disconnect(t.Context(), "default"), appconnect.ErrNotConnected)
+	})
+
+	t.Run("headless mode succeeds when authenticated Orders tab coexists with stale sign-in tab", func(t *testing.T) {
+		home := setTestHome(t)
+		profileDir := filepath.Join(home, "profile-two-tabs")
+		require.NoError(t, os.MkdirAll(profileDir, 0o700))
+		destFile := filepath.Join(t.TempDir(), "headless.json")
+
+		conn := NewAmazonConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 2 * time.Millisecond
+		conn.launchBrowser = func(_ context.Context, opts browserauth.LaunchOptions) (browserSession, error) {
+			assert.True(t, opts.Headless)
+			return newFakeBrowserSession(
+				browserauth.BrowserVersion{Product: "HeadlessChrome/152.0.0.0"},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{
+						{Type: "page", URL: "https://www.amazon.com/ap/signin?stale=1", Title: "Amazon Sign-In"},
+						{Type: "page", URL: "https://www.amazon.com/your-orders/orders", Title: "Your Orders"},
+					},
+					cookies: []browserauth.Cookie{
+						{Name: "session-id", Value: "sid", Domain: ".amazon.com"},
+						{Name: "at-main", Value: "at", Domain: ".amazon.com"},
+						{Name: "ubid-main", Value: "ubid", Domain: ".amazon.com"},
+						{Name: "session-token", Value: "tok", Domain: ".amazon.com"},
+					},
+				},
+			), nil
+		}
+		conn.validateCookies = func(cookies []*amazon.Cookie, _ amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
+			return cookies, nil
+		}
+
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(conn)
+		snap, err := svc.Start(t.Context(), appconnect.Request{
+			Target:     TargetAmazon,
+			ProfileDir: profileDir,
+			CookieFile: destFile,
+			Headless:   true,
+		})
+		require.NoError(t, err)
+		sum, err := svc.Wait(t.Context(), snap.ID)
+		require.NoError(t, err)
+		assert.Equal(t, destFile, sum.StorageLocation)
+		assert.FileExists(t, destFile)
 	})
 }
 

@@ -7,14 +7,18 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -144,8 +148,21 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 			disconnectFn: func(_ context.Context, _ string) error { return nil },
 		})
 
-		// newTestRouter panics via t.Fatalf if InitTelemetry, CaptureCommand, or CaptureError is called.
+		// Explicitly override all telemetry hooks to fail the test if connect/disconnect ever emit telemetry.
 		r := newTestRouter(t, RouterDeps{
+			InitTelemetry: func() func() {
+				t.Fatalf("connect/disconnect must not call InitTelemetry")
+				return func() {}
+			},
+			CaptureCommand: func(cmd string, _ telemetry.CommandMeta) {
+				t.Fatalf("connect/disconnect must not call CaptureCommand (%q)", cmd)
+			},
+			CaptureError: func(err error, provider, stage string) {
+				t.Fatalf("connect/disconnect must not call CaptureError (%v, %s, %s)", err, provider, stage)
+			},
+			CaptureSync: func(provider string, _ SyncFlags, _ telemetry.SyncMeta, _ *sync.Result) {
+				t.Fatalf("connect/disconnect must not call CaptureSync (%s)", provider)
+			},
 			RunConnect: func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out, errOut io.Writer) error {
 				return RunConnectCommand(ctx, cfg, ConnectDeps{Service: svc, IsTerminal: func(io.Reader) bool { return false }}, logger, args, in, out, errOut)
 			},
@@ -214,8 +231,146 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		svc := appconnect.NewService(nil)
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
-		sigCtx, cleanup := withConnectSignals(ctx, svc)
+		var fid string
+		sigCtx, cleanup := withConnectSignals(ctx, svc, true, &fid)
 		assert.NotNil(t, sigCtx)
 		cleanup()
+	})
+
+	t.Run("paste mode respects timeout and cancellation on non-closing pipe and accepts multiline cURL", func(t *testing.T) {
+		var gotPaste string
+		svc := appconnect.NewService(nil)
+		svc.Register(&cliStubConnector{
+			desc: appconnect.TargetDescriptor{Name: "monarch", DisplayName: "Monarch", SupportsPaste: true},
+			connectFn: func(_ context.Context, req appconnect.Request, _ func(state, msg string), _ appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
+				gotPaste = req.PasteInput
+				return &appconnect.ConnectionSummary{Target: "monarch", StorageBackend: "keyring"}, nil
+			},
+		})
+
+		// 1. Non-closing pipe honors -timeout without hanging.
+		rPipe, wPipe, err := os.Pipe()
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = rPipe.Close()
+			_ = wPipe.Close()
+		})
+		_, err = wPipe.WriteString("session_id=partial-no-eof")
+		require.NoError(t, err)
+
+		started := time.Now()
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"monarch", "-paste", "-timeout", "80ms"}, rPipe, io.Discard, io.Discard)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(started), 2*time.Second)
+
+		// 2. Parent context cancellation stops paste read promptly.
+		rPipe2, wPipe2, err := os.Pipe()
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = rPipe2.Close()
+			_ = wPipe2.Close()
+		})
+		pCtx, pCancel := context.WithCancel(t.Context())
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			pCancel()
+		}()
+		err = RunConnectCommand(pCtx, &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"monarch", "-paste", "-timeout", "10s"}, rPipe2, io.Discard, io.Discard)
+		require.ErrorIs(t, err, context.Canceled)
+
+		// 3. Finite multiline DevTools cURL over pipe completes cleanly.
+		rPipe3, wPipe3, err := os.Pipe()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rPipe3.Close() })
+		multiline := "curl 'https://api.monarch.com/graphql' \\\n  -H 'cookie: session_id=multi; csrftoken=tok'\n"
+		go func() {
+			_, _ = wPipe3.WriteString(multiline)
+			_ = wPipe3.Close()
+		}()
+		var out bytes.Buffer
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"monarch", "-paste", "-timeout", "5s"}, rPipe3, &out, io.Discard)
+		require.NoError(t, err)
+		assert.Equal(t, multiline, gotPaste)
+		assert.Contains(t, out.String(), "Connected monarch [keyring]")
+	})
+
+	t.Run("injected shared Service does not cancel unrelated active flow on failed Start", func(t *testing.T) {
+		svc := appconnect.NewService(nil)
+		amazonRunning := make(chan struct{})
+		releaseAmazon := make(chan struct{})
+		svc.Register(&cliStubConnector{
+			desc: appconnect.TargetDescriptor{Name: "amazon", DisplayName: "Amazon", SupportsAccounts: true},
+			connectFn: func(ctx context.Context, _ appconnect.Request, _ func(state, msg string), _ appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
+				close(amazonRunning)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-releaseAmazon:
+					return &appconnect.ConnectionSummary{Target: "amazon", Account: "default", StorageBackend: "file"}, nil
+				}
+			},
+		})
+		svc.Register(&cliStubConnector{
+			desc: appconnect.TargetDescriptor{Name: "monarch", DisplayName: "Monarch", SupportsPaste: true},
+			normalizeFn: func(req appconnect.Request) (string, error) {
+				if req.Account != "" {
+					return "", appconnect.ErrAccountUnsupported
+				}
+				return "", nil
+			},
+		})
+
+		amzSnap, err := svc.Start(t.Context(), appconnect.Request{Target: "amazon", Account: "default"})
+		require.NoError(t, err)
+		<-amazonRunning
+
+		// Failing Monarch command sharing svc must NOT cancel the unrelated Amazon flow.
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"monarch", "-account", "bad"}, nil, io.Discard, io.Discard)
+		require.Error(t, err)
+
+		st, err := svc.FlowStatus(amzSnap.ID)
+		require.NoError(t, err)
+		assert.NotEqual(t, appconnect.StateCanceled, st.State)
+
+		close(releaseAmazon)
+		sum, err := svc.Wait(t.Context(), amzSnap.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "amazon", sum.Target)
+	})
+
+	t.Run("Monarch shadow hints account for both MONARCH_COOKIE and monarch.cookie when both exist", func(t *testing.T) {
+		t.Setenv("MONARCH_COOKIE", "session_id=env; csrftoken=e")
+		cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "session_id=cfg; csrftoken=c"}}
+		store := credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   t.TempDir() + "/creds.json",
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		})
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:      credentials.ProviderMonarch,
+			Kind:          credentials.KindSessionCookie,
+			SessionCookie: "session_id=saved; csrftoken=s",
+		}))
+
+		st, err := checkMonarchDoctorWithStore(t.Context(), cfg, store, true, nil)
+		require.NoError(t, err)
+		assert.Equal(t, clients.CredentialSourceEnv, st.CredentialSource)
+		assert.Contains(t, st.ShadowWarning, "unset MONARCH_COOKIE")
+		assert.Contains(t, st.ShadowWarning, "monarch.cookie")
+		assert.Contains(t, st.FixHint, "unset MONARCH_COOKIE")
+		assert.Contains(t, st.FixHint, "monarch.cookie")
 	})
 }

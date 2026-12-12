@@ -52,6 +52,7 @@ func (s *stubAmazonConnectConnector) Disconnect(_ context.Context, _ string) err
 func TestRunAmazonSetup_DelegatesToConnectServiceAndWarnsOnDeprecatedPlaywrightRoot(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 
 	stub := &stubAmazonConnectConnector{
 		summary: &appconnect.ConnectionSummary{

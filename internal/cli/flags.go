@@ -179,7 +179,7 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 	fs.StringVar(&flags.Account, "account", "", "Amazon cookie account name (overrides AMAZON_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
 	fs.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit cookie file for amazon (overrides AMAZON_COOKIE_FILE) or homedepot (overrides HOMEDEPOT_COOKIE_FILE)")
 	fs.BoolVar(&flags.ListAccounts, "list-accounts", false, "List saved Amazon cookie accounts and exit")
-	fs.StringVar(&flags.ImportBrowserProfile, "import-browser-profile", "", "Import Amazon cookies from this Chromium browser profile and exit")
+	fs.StringVar(&flags.ImportBrowserProfile, "import-browser-profile", "", "Import Amazon cookies from an isolated non-default Chromium browser profile and exit")
 	fs.StringVar(&flags.PlaywrightRoot, "playwright-root", "", "Deprecated no-op (Playwright is no longer required; will be removed in a future release)")
 	fs.BoolVar(&flags.Headless, "headless", false, "Run Amazon browser profile import headlessly")
 	fs.BoolVar(&flags.SkipAuthCheck, "skip-auth-check", false, "Skip Amazon auth validation after importing cookies")
