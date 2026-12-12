@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) · [Configuration & CLI Reference](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-**Jump to:** [Amazon](#amazon) · [Target](#target) · [Costco](#costco) · [Walmart](#walmart) · [AI login (OpenRouter & ChatGPT)](#ai-login-openrouter-and-chatgpt) · [Verify all logins](#verify-all-logins)
+**Jump to:** [Monarch (`itemize connect`)](#monarch) · [Amazon](#amazon) · [Target](#target) · [Costco](#costco) · [Walmart](#walmart) · [AI login (OpenRouter & ChatGPT)](#ai-login-openrouter-and-chatgpt) · [Verify all logins](#verify-all-logins)
 
 None of the four supported retailers offer a public personal-finance OAuth API, so `itemize` reads order history through local browser sessions or saved OAuth tokens stored under your home directory. You only need to configure the retailers you actually use; `itemize sync` and `itemize doctor` automatically discover saved accounts and skip unconfigured providers.
 
@@ -15,31 +15,53 @@ None of the four supported retailers offer a public personal-finance OAuth API, 
 
 ---
 
+## Monarch
+
+Connect Monarch directly from your locally installed Chrome, Brave, Edge, Chromium, Arc, or Vivaldi browser without copying cookies out of DevTools:
+
+```bash
+itemize connect monarch
+```
+
+`itemize` opens an isolated ephemeral browser profile over a pure-Go `--remote-debugging-pipe` (zero TCP debug ports, zero Playwright/Node dependencies), waits while you complete normal sign-in (including passkeys, 2FA, or Google Sign-In), validates the session live against Monarch's categories API, stores it in your OS keyring (with `0600` `~/.itemize/credentials.json` fallback on macOS/Linux), and closes the browser automatically.
+
+- **Headless / Windows / paste fallback:** Pipe a raw `Cookie` header or DevTools **Copy as cURL** request on `stdin`:
+  ```bash
+  # macOS
+  pbpaste | itemize connect monarch -paste
+
+  # Windows (PowerShell)
+  Get-Clipboard | itemize connect monarch -paste
+  ```
+- **Disconnect:** Remove the saved Monarch credential from the credential store with `itemize disconnect monarch`.
+- **Precedence:** `MONARCH_COOKIE` env var > `monarch.cookie` in `config.yaml` > saved credential store (`itemize doctor` warns if an env var or config entry shadows a saved keyring session).
+
+---
+
 ## Amazon
 
-`itemize` uses [amazon-go](https://github.com/eshaffer321/amazon-go) as a library to fetch orders and return records. First-time login opens a persistent Chromium profile via Playwright so you can sign in normally (including passkeys or 2FA) and saves the resulting cookies to `~/.amazon-go/`.
+`itemize` uses [amazon-go](https://github.com/eshaffer321/amazon-go) as a library to fetch orders and return records. On **macOS and Linux**, guided sign-in launches your locally installed Chromium-family browser (Chrome, Brave, Edge, Chromium, Arc, or Vivaldi) with a persistent isolated profile — **no Node.js or Playwright installation is required** — waits while you sign in normally (including passkeys or 2FA), validates the session live, and saves the resulting cookies atomically (`0600`) to `~/.amazon-go/`.
 
-### 1. Install Playwright and Chromium (once)
+> **Platform note:** Guided Chromium launch is currently supported on macOS and Linux only; on Windows, `itemize connect amazon` returns an unsupported-OS error, and Amazon does not support the Monarch `-paste` fallback.
 
-If Playwright is not already installed locally or globally, install both the package and its Chromium browser binary:
-
-```bash
-npm install playwright
-npx playwright install chromium
-```
-
-If Playwright lives in another directory, pass `-playwright-root <dir>` (where `<dir>` contains `node_modules/playwright`) to `itemize amazon setup`.
-
-### 2. Sign in to an Amazon account
+### 1. Sign in to an Amazon account
 
 ```bash
-itemize amazon setup -account default
+itemize connect amazon -account default
 ```
 
-`itemize` creates `~/.itemize/amazon/default`, opens Chromium to Amazon's order history page, waits for you to sign in, and imports the session cookies. Verify the login with a single-order dry run:
+(`itemize amazon setup -account default` remains available as a transitional alias.)
+
+`itemize` creates `~/.itemize/amazon/default` (`0700`), opens your installed Chromium browser to Amazon's order history page, waits for you to sign in, validates the session, and saves `~/.amazon-go/cookies-default.json`. Pass `-browser <path>` if your browser lives in a non-standard location. Verify the login with a single-order dry run:
 
 ```bash
 itemize amazon -account default -dry-run -days 14 -max 1
+```
+
+To remove a saved Amazon cookie file while preserving the persistent browser profile (`~/.itemize/amazon/<account>`) for faster re-login:
+
+```bash
+itemize disconnect amazon -account default
 ```
 
 ### Multiple Amazon accounts
@@ -47,7 +69,7 @@ itemize amazon -account default -dry-run -days 14 -max 1
 Households with separate Amazon logins can save as many named accounts as needed (letters, numbers, dashes, and underscores):
 
 ```bash
-itemize amazon setup -account wife
+itemize connect amazon -account wife
 itemize amazon -list-accounts            # list saved amazon-go cookie accounts
 itemize amazon -account wife -dry-run    # sync one account explicitly
 itemize amazon wife -dry-run             # positional shorthand for -account wife
@@ -61,11 +83,11 @@ itemize amazon wife -dry-run             # positional shorthand for -account wif
   ```bash
   itemize amazon returns -account default
   ```
-- Import cookies from an existing Chromium/Playwright profile directory instead of creating `~/.itemize/amazon/<account>`:
+- Import cookies from an existing Chromium profile directory instead of creating `~/.itemize/amazon/<account>`:
   ```bash
   itemize amazon -account default -import-browser-profile /path/to/profile
   ```
-  Optional flags: `-playwright-root <dir>`, `-cookie-file <path>`, `-headless`, `-skip-auth-check`.
+  Optional flags: `-cookie-file <path>`, `-headless`, `-skip-auth-check` (`-playwright-root` is retained as a deprecated no-op).
 
 ---
 

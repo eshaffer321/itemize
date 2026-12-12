@@ -11,7 +11,7 @@ import (
 func lockFileCrossProcess(path string) (func(), error) {
 	lockPath := filepath.Clean(path) + ".lock"
 	dir := filepath.Dir(lockPath)
-	if err := mkdirAllDurable(dir, 0o700); err != nil {
+	if err := MkdirAllDurable(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create lock directory %s: %w", dir, err)
 	}
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)

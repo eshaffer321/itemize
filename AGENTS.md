@@ -17,6 +17,11 @@ go build -o itemize ./cmd/itemize/
 # Interactive AI setup wizard
 ./itemize init
 
+# Guided browser sign-in for Monarch and Amazon (pure-Go CDP pipe, zero Playwright)
+./itemize connect monarch
+./itemize connect amazon -account default
+./itemize disconnect monarch
+
 # Check Monarch, LLM, rules, SQLite, and all configured/saved provider logins
 ./itemize doctor
 ./itemize doctor -offline
@@ -50,8 +55,8 @@ go test ./internal/domain/categorizer/... -v   # single package
 
 ## Configuration
 
-Reads `config.yaml` or env vars (`env > config.yaml > auth store` precedence for LLM backends; explicit env vars such as `MONARCH_COOKIE` override `config.yaml`):
-- `MONARCH_COOKIE` — required: a browser-copied Monarch session cookie (`sessionid=...; csrftoken=...`). The old `MONARCH_TOKEN` bearer token no longer works and is not read.
+Reads `config.yaml` or env vars (`env > config.yaml > credential store` precedence for Monarch and LLM backends; explicit env vars such as `MONARCH_COOKIE` override `config.yaml`):
+- Monarch session — configure via `./itemize connect monarch` (saved in `credentials.Store` under `KindSessionCookie` / `ProviderMonarch`, isolated from AI `active_provider`), `monarch.cookie` in `config.yaml`, or `MONARCH_COOKIE` env (`session_id=...; csrftoken=...`). The old `MONARCH_TOKEN` bearer token no longer works and is not read.
 - LLM categorizer — supports **10 backends** (`internal/adapters/clients/backends.go`); configure one via `itemize init`, env, `config.yaml`, or `itemize auth login`:
   - `openai` — `OPENAI_API_KEY` (also `OPENAI_APIKEY`), optional `OPENAI_MODEL` (default `gpt-6-luna`), and optional `OPENAI_BASE_URL` (for OpenAI-compatible endpoints; `OPENAI_API_KEY` is optional when a custom `OPENAI_BASE_URL` is set)
   - `openai-decisions` — explicit `CATEGORIZER_PROVIDER=openai-decisions` using OpenAI Decisions API, optional `OPENAI_DECISIONS_MODEL` (default `gpt-6-luna`)
@@ -76,9 +81,10 @@ Layered, with the domain core kept dependency-free. Flow: **CLI / API → applic
 internal/
   api/                local HTTP server (server.go, handlers/, middleware/, dto/)
   application/        sync/ (orchestrator + handlers: walmart, amazon, simple), service/ (HTTP sync jobs),
-                      auth/, doctor/, learn/, owners/, targets/, undo/
+                      auth/, connect/, doctor/, flowtrack/, learn/, owners/, targets/, undo/
   domain/             pure logic: allocator/, categorizer/ (pluggable LLM backend), learn/, matcher/, splitter/, validator/
-  adapters/           providers/ (walmart, costco, amazon, target, homedepot) and
+  adapters/           browserauth/ (pure-Go --remote-debugging-pipe CDP engine), connect/ (Monarch & Amazon connectors),
+                      providers/ (walmart, costco, amazon, target, homedepot), and
                       clients/ (Monarch, backends.go, cliutil/, httpsec/, llmerr/, llmretry/, localprobe/, oauth/, openai/, openrouter/, anthropic/, claudecli/, agycli/)
   infrastructure/     config/, credentials/ (OS keyring + file fallback), logging/ (slog), storage/ (SQLite + goose migrations), telemetry/
   cli/                command router, flag parsing, provider wiring, output

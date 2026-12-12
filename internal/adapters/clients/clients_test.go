@@ -1,9 +1,11 @@
 package clients
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -249,12 +251,17 @@ func TestNewMonarchClient_FallsBackToCookieEnv(t *testing.T) {
 func TestNewMonarchClient_MissingCookie(t *testing.T) {
 	t.Setenv("MONARCH_COOKIE", "")
 	t.Setenv("MONARCH_TOKEN", "legacy-token")
+	t.Setenv(credentials.EnvDisableKeychain, "1")
+	t.Setenv(credentials.EnvCredentialsFile, filepath.Join(t.TempDir(), "credentials.json"))
 	cfg := &config.Config{}
 
 	_, err := NewMonarchClient(cfg, nil)
 	require.Error(t, err)
+	assert.Contains(t, err.Error(), "monarch cookie not set")
+	assert.Contains(t, err.Error(), "itemize connect monarch")
 	assert.Contains(t, err.Error(), "MONARCH_COOKIE")
 	assert.Contains(t, err.Error(), "MONARCH_TOKEN is no longer supported")
+	assert.True(t, IsMonarchAuthError(err))
 }
 
 func TestNewMonarchClient_DoesNotRequireLLMKey(t *testing.T) {
@@ -265,10 +272,114 @@ func TestNewMonarchClient_DoesNotRequireLLMKey(t *testing.T) {
 	assert.Error(t, err, "missing MONARCH_COOKIE fails")
 
 	client, err := NewMonarchClient(&config.Config{
-		Monarch: config.MonarchConfig{Cookie: "sessionid=abc; csrftoken=xyz"},
+		Monarch: config.MonarchConfig{Cookie: "session_id=abc; csrftoken=xyz"},
 	}, discardLogger())
 	require.NoError(t, err)
 	assert.NotNil(t, client)
+}
+
+func TestResolveMonarchCookieWithStore_PrecedenceFailClosedAndShadowWarning(t *testing.T) {
+	ctx := context.Background()
+	exp := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
+
+	newTestStore := func(t *testing.T, kr credentials.Keyring, filePath string) credentials.Store {
+		t.Helper()
+		return credentials.NewStore(credentials.StoreOptions{
+			Keyring:    kr,
+			FilePath:   filePath,
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		})
+	}
+
+	t.Run("precedence is env > config.yaml > store", func(t *testing.T) {
+		store := newTestStore(t, credentials.NewMemoryKeyring(), filepath.Join(t.TempDir(), "creds.json"))
+		require.NoError(t, store.Set(ctx, credentials.Record{
+			Provider:      credentials.ProviderMonarch,
+			Kind:          credentials.KindSessionCookie,
+			SessionCookie: "session_id=from-store; csrftoken=s",
+			ExpiresAt:     exp,
+		}))
+
+		// 1. Store only.
+		t.Setenv("MONARCH_COOKIE", "")
+		res, err := ResolveMonarchCookieWithStore(&config.Config{}, store)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=from-store; csrftoken=s", res.Cookie)
+		assert.Equal(t, CredentialSourceAuthStore, res.Source)
+		assert.Equal(t, credentials.BackendKeyring, res.StoreInfo.Backend)
+		assert.True(t, res.ExpiresAt.Equal(exp))
+		assert.Empty(t, MonarchShadowWarning(ctx, res, store))
+
+		mClient, err := NewMonarchClientWithStore(&config.Config{}, store, discardLogger())
+		require.NoError(t, err)
+		assert.NotNil(t, mClient)
+
+		// 2. config.yaml overrides store and produces config shadow warning.
+		cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "session_id=from-cfg; csrftoken=c"}}
+		res, err = ResolveMonarchCookieWithStore(cfg, store)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=from-cfg; csrftoken=c", res.Cookie)
+		assert.Equal(t, CredentialSourceConfig, res.Source)
+		warn := MonarchShadowWarning(ctx, res, store)
+		assert.Contains(t, warn, "monarch.cookie in config.yaml")
+
+		// 3. Env overrides both config.yaml and store and produces env shadow warning.
+		t.Setenv("MONARCH_COOKIE", "session_id=from-env; csrftoken=e")
+		res, err = ResolveMonarchCookieWithStore(cfg, store)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=from-env; csrftoken=e", res.Cookie)
+		assert.Equal(t, CredentialSourceEnv, res.Source)
+		warn = MonarchShadowWarning(ctx, res, store)
+		assert.Contains(t, warn, "unset MONARCH_COOKIE")
+	})
+
+	t.Run("fails closed on corrupt credential store", func(t *testing.T) {
+		t.Setenv("MONARCH_COOKIE", "")
+		corruptPath := filepath.Join(t.TempDir(), "corrupt.json")
+		require.NoError(t, os.WriteFile(corruptPath, []byte("{not-json"), 0o600))
+		store := credentials.NewStore(credentials.StoreOptions{
+			FilePath:        corruptPath,
+			DisableKeychain: true,
+			ForceFile:       true,
+			GOOS:            "darwin",
+			WarnWriter:      io.Discard,
+		})
+
+		_, err := ResolveMonarchCookieWithStore(&config.Config{}, store)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read Monarch credential from store")
+		assert.NotContains(t, err.Error(), "monarch cookie not set")
+
+		_, err = NewMonarchClientWithStore(&config.Config{}, store, discardLogger())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "read Monarch credential from store")
+	})
+
+	t.Run("NewClientsWithOptions uses injected Store for Monarch and LLM", func(t *testing.T) {
+		clearLLMEnv(t)
+		t.Setenv("MONARCH_COOKIE", "")
+		store := newTestStore(t, credentials.NewMemoryKeyring(), filepath.Join(t.TempDir(), "creds.json"))
+		require.NoError(t, store.Set(ctx, credentials.Record{
+			Provider:      credentials.ProviderMonarch,
+			Kind:          credentials.KindSessionCookie,
+			SessionCookie: "session_id=store-client; csrftoken=tok",
+		}))
+		require.NoError(t, store.Set(ctx, credentials.Record{
+			Provider: credentials.ProviderOpenAI,
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-injected-test",
+		}))
+		require.NoError(t, store.SetActive(ctx, credentials.ProviderOpenAI))
+
+		c, err := NewClientsWithOptions(&config.Config{}, ClientOptions{
+			Logger: discardLogger(),
+			Store:  store,
+		})
+		require.NoError(t, err)
+		assert.NotNil(t, c.Monarch)
+		assert.NotNil(t, c.Categorizer)
+	})
 }
 
 func TestCompileCategorizerRules(t *testing.T) {
@@ -736,4 +847,55 @@ func TestSelectBackend_AutoDetect_GeminiOnly(t *testing.T) {
 	require.True(t, ok, "expected openai-compat client")
 	assert.Equal(t, defaultGeminiBaseURL, oaClient.BaseURL())
 	assert.Equal(t, defaultGeminiModel, info.Model)
+}
+
+func TestStoreSnapshot_GetWithInfoCachesRecordAndStoreInfo(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "credentials.json")
+	inner := credentials.NewStore(credentials.StoreOptions{
+		FilePath:   filePath,
+		ForceFile:  true,
+		GOOS:       "darwin",
+		WarnWriter: io.Discard,
+	})
+	require.NoError(t, inner.Set(t.Context(), credentials.Record{
+		Provider:      credentials.ProviderMonarch,
+		Kind:          credentials.KindSessionCookie,
+		SessionCookie: "session_id=cached; csrftoken=c",
+	}))
+
+	snap := newStoreSnapshot(inner)
+	rec1, info1, err := snap.GetWithInfo(t.Context(), credentials.ProviderMonarch)
+	require.NoError(t, err)
+	require.NotNil(t, rec1)
+	assert.Equal(t, "session_id=cached; csrftoken=c", rec1.SessionCookie)
+	assert.Equal(t, credentials.BackendFile, info1.Backend)
+	assert.Equal(t, filePath, info1.Path)
+
+	// Mutate underlying store; cached snapshot must serve the prior record and StoreInfo.
+	require.NoError(t, inner.Delete(t.Context(), credentials.ProviderMonarch))
+	rec2, info2, err := snap.GetWithInfo(t.Context(), credentials.ProviderMonarch)
+	require.NoError(t, err)
+	require.NotNil(t, rec2)
+	assert.Equal(t, "session_id=cached; csrftoken=c", rec2.SessionCookie)
+	assert.Equal(t, info1, info2)
+	assert.Equal(t, filePath, snap.ConfiguredFilePath())
+}
+
+func TestMonarchShadowAndAuthFailHints(t *testing.T) {
+	warn := "shadowed"
+	envRes := MonarchCookieResolution{Source: CredentialSourceEnv}
+	assert.Equal(t, "run 'unset MONARCH_COOKIE' to use the saved Monarch session", MonarchShadowFixHint(envRes, warn))
+	assert.Equal(t, "run 'unset MONARCH_COOKIE' to use the saved Monarch session, or run 'itemize connect monarch'", MonarchAuthFailHint(envRes, warn))
+
+	bothRes := MonarchCookieResolution{Source: CredentialSourceEnv, HasConfigOverride: true}
+	assert.Equal(t, "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved Monarch session", MonarchShadowFixHint(bothRes, warn))
+	assert.Equal(t, "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved Monarch session, or run 'itemize connect monarch'", MonarchAuthFailHint(bothRes, warn))
+
+	cfgRes := MonarchCookieResolution{Source: CredentialSourceConfig}
+	assert.Equal(t, "remove monarch.cookie from config.yaml to use the saved Monarch session", MonarchShadowFixHint(cfgRes, warn))
+	assert.Equal(t, "remove monarch.cookie from config.yaml to use the saved Monarch session, or run 'itemize connect monarch'", MonarchAuthFailHint(cfgRes, warn))
+
+	assert.Empty(t, MonarchShadowFixHint(envRes, ""))
+	assert.Equal(t, MonarchSavedSessionFixHint, MonarchAuthFailHint(MonarchCookieResolution{Source: CredentialSourceAuthStore}, ""))
+	assert.Equal(t, MonarchCookieFixHint, MonarchAuthFailHint(envRes, ""))
 }

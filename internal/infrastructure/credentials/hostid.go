@@ -62,7 +62,7 @@ func readExistingHostID(cleanPath string) (string, bool, error) {
 
 func createHostIDIfAbsent(cleanPath string, data []byte) (bool, error) {
 	dir := filepath.Dir(cleanPath)
-	if err := mkdirAllDurable(dir, 0o700); err != nil {
+	if err := MkdirAllDurable(dir, 0o700); err != nil {
 		return false, fmt.Errorf("prepare auth directory %s: %w", dir, err)
 	}
 
@@ -110,7 +110,7 @@ func createHostIDIfAbsent(cleanPath string, data []byte) (bool, error) {
 		} else if !errors.Is(lstatErr, os.ErrNotExist) {
 			return false, fmt.Errorf("stat host id file %s: %w", cleanPath, lstatErr)
 		}
-		if err := writeFileAtomic(cleanPath, data); err != nil {
+		if err := WriteFileAtomic(cleanPath, data); err != nil {
 			return false, err
 		}
 		return true, nil

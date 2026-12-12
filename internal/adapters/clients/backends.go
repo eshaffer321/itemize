@@ -292,6 +292,7 @@ var backendSpecs = []BackendSpec{
 type storeSnapshot struct {
 	inner      credentials.Store
 	records    map[string]*credentials.Record
+	infos      map[string]credentials.StoreInfo
 	active     string
 	activeRead bool
 	firstErr   error
@@ -304,6 +305,7 @@ func newStoreSnapshot(inner credentials.Store) *storeSnapshot {
 	return &storeSnapshot{
 		inner:   inner,
 		records: make(map[string]*credentials.Record),
+		infos:   make(map[string]credentials.StoreInfo),
 	}
 }
 
@@ -314,24 +316,30 @@ func (s *storeSnapshot) recordErr(err error) {
 }
 
 func (s *storeSnapshot) Get(ctx context.Context, provider string) (*credentials.Record, error) {
+	rec, _, err := s.GetWithInfo(ctx, provider)
+	return rec, err
+}
+
+func (s *storeSnapshot) GetWithInfo(ctx context.Context, provider string) (*credentials.Record, credentials.StoreInfo, error) {
 	if s == nil || s.inner == nil {
-		return nil, credentials.ErrNotFound
+		return nil, credentials.StoreInfo{}, credentials.ErrNotFound
 	}
 	key := strings.ToLower(strings.TrimSpace(provider))
 	if rec, seen := s.records[key]; seen {
 		if rec == nil {
-			return nil, credentials.ErrNotFound
+			return nil, credentials.StoreInfo{}, credentials.ErrNotFound
 		}
-		return rec, nil
+		return rec, s.infos[key], nil
 	}
-	rec, err := s.inner.Get(ctx, key)
+	rec, info, err := s.inner.GetWithInfo(ctx, key)
 	if err != nil {
 		s.recordErr(err)
 		s.records[key] = nil
-		return nil, err
+		return nil, credentials.StoreInfo{}, err
 	}
 	s.records[key] = rec
-	return rec, nil
+	s.infos[key] = info
+	return rec, info, nil
 }
 
 func (s *storeSnapshot) Set(ctx context.Context, rec credentials.Record) error {
@@ -373,6 +381,10 @@ func (s *storeSnapshot) BackendName() string {
 
 func (s *storeSnapshot) Info(ctx context.Context) credentials.StoreInfo {
 	return s.inner.Info(ctx)
+}
+
+func (s *storeSnapshot) ConfiguredFilePath() string {
+	return s.inner.ConfiguredFilePath()
 }
 
 func hasOpenAIConfigOrEnv(cfg *config.Config) bool {

@@ -1514,7 +1514,7 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 
 		// No-file fallbackStore paths return clean empty/not-found errors.
 		noFile := (&fallbackStore{keyring: NewMemoryKeyring(), goos: "linux", now: time.Now})
-		_, gErr := noFile.getFromFileLocked(ctx, ProviderOpenAI)
+		_, _, gErr := noFile.getFromFileWithInfoLocked(ctx, ProviderOpenAI)
 		assert.ErrorIs(t, gErr, ErrNotFound)
 		lRes, lErr := noFile.listFromFileLocked(ctx)
 		assert.NoError(t, lErr)
@@ -1523,10 +1523,10 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		assert.NoError(t, aErr)
 		assert.Empty(t, aRes)
 
-		// mkdirAllDurable fails cleanly if an ancestor component is a regular file.
+		// MkdirAllDurable fails cleanly if an ancestor component is a regular file.
 		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
 		require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0o600))
-		require.Error(t, mkdirAllDurable(filepath.Join(blockingFile, "sub"), 0o700))
+		require.Error(t, MkdirAllDurable(filepath.Join(blockingFile, "sub"), 0o700))
 
 		// Keyring Set after a prior outage Delete cleanly clears any leftover file tombstone.
 		kr2 := NewMemoryKeyring()
@@ -1946,5 +1946,157 @@ func TestStore_LockWaitCancellation(t *testing.T) {
 		assert.Equal(t, ProviderOpenAI, active)
 		_, gErr := s.Get(t.Context(), ProviderGemini)
 		assert.ErrorIs(t, gErr, ErrNotFound)
+	})
+}
+
+func TestMonarchSessionCookie_StorageIsolationRedactionAndGetWithInfo(t *testing.T) {
+	ctx := t.Context()
+	const rawCookie = "session_id=secret-monarch-session-xyz; csrftoken=csrf-secret-123"
+	exp := time.Date(2027, 1, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("redaction and HasSecret for SessionCookie", func(t *testing.T) {
+		rec := Record{
+			Provider:      ProviderMonarch,
+			Kind:          KindSessionCookie,
+			SessionCookie: rawCookie,
+			ExpiresAt:     exp,
+		}
+		assert.True(t, rec.HasSecret())
+		assert.True(t, IsNonAIProvider(ProviderMonarch))
+		assert.True(t, IsNonAIProvider("  MONARCH "))
+		assert.False(t, IsNonAIProvider("fakeoauth"))
+		assert.False(t, IsNonAIProvider(ProviderOpenAI))
+
+		assert.NotContains(t, rec.String(), rawCookie)
+		assert.NotContains(t, rec.String(), "secret-monarch-session-xyz")
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+		logger.Info("inspect record", "record", rec)
+		assert.NotContains(t, logBuf.String(), rawCookie)
+		assert.NotContains(t, logBuf.String(), "secret-monarch-session-xyz")
+		assert.Contains(t, logBuf.String(), "has_secret=true")
+
+		redacted := rec.Redacted(exp.Add(-time.Hour))
+		assert.Equal(t, ProviderMonarch, redacted.Provider)
+		assert.Equal(t, KindSessionCookie, redacted.Kind)
+		assert.True(t, redacted.HasSecret)
+		assert.False(t, redacted.Expired)
+	})
+
+	t.Run("Set/GetWithInfo/Delete never mutate ActiveProvider and SetActive/SetActiveRecord reject non-AI", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "credentials.json")
+		s := NewStore(StoreOptions{
+			Keyring:    kr,
+			FilePath:   filePath,
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		})
+
+		require.NoError(t, s.Set(ctx, Record{
+			Provider: ProviderOpenAI,
+			Kind:     KindAPIKey,
+			APIKey:   "sk-ai-key",
+		}))
+		require.NoError(t, s.SetActive(ctx, ProviderOpenAI))
+
+		monarchRec := Record{
+			Provider:      ProviderMonarch,
+			Kind:          KindSessionCookie,
+			SessionCookie: rawCookie,
+			ExpiresAt:     exp,
+		}
+		require.NoError(t, s.Set(ctx, monarchRec))
+
+		// Active AI provider must remain unchanged.
+		active, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, active)
+
+		got, info, err := s.GetWithInfo(ctx, ProviderMonarch)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, rawCookie, got.SessionCookie)
+		assert.Equal(t, KindSessionCookie, got.Kind)
+		assert.Equal(t, BackendKeyring, info.Backend)
+		assert.Empty(t, info.Path)
+
+		// SetActive and SetActiveRecord must reject Monarch and KindSessionCookie.
+		assert.ErrorIs(t, s.SetActive(ctx, ProviderMonarch), ErrNonAIProvider)
+		assert.ErrorIs(t, s.SetActive(ctx, "MONARCH"), ErrNonAIProvider)
+		fb := s.(*fallbackStore)
+		assert.ErrorIs(t, fb.SetActiveRecord(ctx, monarchRec), ErrNonAIProvider)
+		assert.ErrorIs(t, fb.SetActiveRecord(ctx, Record{
+			Provider:      "custom-cookie",
+			Kind:          KindSessionCookie,
+			SessionCookie: rawCookie,
+		}), ErrNonAIProvider)
+
+		// Storing a KindSessionCookie record under another key must still block SetActive.
+		customCookieRec := Record{
+			Provider:      "custom-cookie",
+			Kind:          KindSessionCookie,
+			SessionCookie: rawCookie,
+		}
+		require.NoError(t, s.Set(ctx, customCookieRec))
+		assert.ErrorIs(t, s.SetActive(ctx, "custom-cookie"), ErrNonAIProvider)
+		require.NoError(t, s.Delete(ctx, "custom-cookie"))
+
+		// FileStore direct guards must also reject Monarch / KindSessionCookie.
+		fs := newFileStoreWithOS(filepath.Join(t.TempDir(), "direct.json"), "darwin")
+		assert.ErrorIs(t, fs.SetActive(ctx, ProviderMonarch), ErrNonAIProvider)
+		assert.ErrorIs(t, fs.SetActiveRecord(ctx, monarchRec), ErrNonAIProvider)
+		require.NoError(t, fs.Set(ctx, customCookieRec))
+		assert.ErrorIs(t, fs.SetActive(ctx, "custom-cookie"), ErrNonAIProvider)
+		require.NoError(t, fs.Set(ctx, monarchRec))
+		fGot, fInfo, err := fs.GetWithInfo(ctx, ProviderMonarch)
+		require.NoError(t, err)
+		assert.Equal(t, rawCookie, fGot.SessionCookie)
+		assert.Equal(t, BackendFile, fInfo.Backend)
+		assert.Equal(t, fs.path, fInfo.Path)
+
+		// Deleting Monarch leaves AI active provider untouched.
+		require.NoError(t, s.Delete(ctx, ProviderMonarch))
+		_, _, err = s.GetWithInfo(ctx, ProviderMonarch)
+		assert.ErrorIs(t, err, ErrNotFound)
+		activeAfter, err := s.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, ProviderOpenAI, activeAfter)
+	})
+
+	t.Run("Monarch record in fallback file reports BackendFile via GetWithInfo without flipping healthy AI store Info to file", func(t *testing.T) {
+		kr := NewMemoryKeyring()
+		filePath := filepath.Join(t.TempDir(), "credentials.json")
+		fs := newFileStoreWithOS(filePath, "darwin")
+		require.NoError(t, fs.Set(ctx, Record{
+			Provider:      ProviderMonarch,
+			Kind:          KindSessionCookie,
+			SessionCookie: rawCookie,
+			ExpiresAt:     exp,
+		}))
+
+		s := NewStore(StoreOptions{
+			Keyring:    kr,
+			FilePath:   filePath,
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		})
+		// Simulate prior usedFile flag while only Monarch exists in fallback file and keyring is healthy.
+		fb := s.(*fallbackStore)
+		fb.usedFile = true
+
+		// AI store Info / StatusSnapshot must stay BackendKeyring.
+		assert.Equal(t, BackendKeyring, s.Info(ctx).Backend)
+		snapInfo, _, _, err := fb.StatusSnapshot(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, BackendKeyring, snapInfo.Backend)
+
+		// Monarch GetWithInfo accurately reports the fallback file backend and path.
+		got, gotInfo, err := s.GetWithInfo(ctx, ProviderMonarch)
+		require.NoError(t, err)
+		assert.Equal(t, rawCookie, got.SessionCookie)
+		assert.Equal(t, BackendFile, gotInfo.Backend)
+		assert.Equal(t, filePath, gotInfo.Path)
 	})
 }

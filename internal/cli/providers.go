@@ -6,12 +6,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
-	amazongo "github.com/eshaffer321/amazon-go"
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/adapters/providers/costco"
@@ -181,8 +180,14 @@ func NewAmazonProviderExact(cfg *config.Config, base *slog.Logger, account strin
 	amazonLogger := logging.WithSystem(base, "amazon")
 
 	cookieFile := ""
-	if account == "" && cfg != nil {
-		cookieFile = strings.TrimSpace(cfg.Providers.Amazon.CookieFile)
+	if account == "" {
+		resolved, isCustom, err := connectadapter.ResolveAmazonCookieFile(cfg, "", "")
+		if err != nil {
+			return nil, err
+		}
+		if isCustom {
+			cookieFile = resolved
+		}
 	}
 
 	providerCfg := &amazonprovider.ProviderConfig{
@@ -236,67 +241,15 @@ func ResolveAmazonSetupAccount(flagAccount string, extraArgs []string) (string, 
 
 // ListAmazonAccounts returns the names of saved amazon-go cookie accounts found
 // under ~/.amazon-go (files named cookies-<account>.json).
-func ListAmazonAccounts(cfg *config.Config) ([]string, error) {
-	cookieDir, err := resolveAmazonCookieDir()
-	if err != nil {
-		return nil, err
-	}
-
-	entries, err := os.ReadDir(cookieDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("failed to read Amazon cookie directory: %w", err)
-	}
-
-	var accounts []string
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if strings.HasPrefix(name, "cookies-") && strings.HasSuffix(name, ".json") {
-			account := strings.TrimSuffix(strings.TrimPrefix(name, "cookies-"), ".json")
-			if account != "" && targets.IsValidAccountName(account) {
-				accounts = append(accounts, account)
-			}
-		}
-	}
-	sort.Strings(accounts)
-	return accounts, nil
-}
-
-func resolveAmazonCookieDir() (string, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("failed to get home directory: %w", err)
-	}
-	return filepath.Join(homeDir, ".amazon-go"), nil
+func ListAmazonAccounts(_ *config.Config) ([]string, error) {
+	return connectadapter.ListAmazonAccounts()
 }
 
 // ListAllAmazonAccounts returns all discovered Amazon accounts on disk:
 // "" if the default ~/.amazon-go/cookies.json (or configured CookieFile) exists
 // and is non-empty, plus sorted named accounts from cookies-<account>.json.
 func ListAllAmazonAccounts(cfg *config.Config) ([]string, error) {
-	named, err := ListAmazonAccounts(cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	var accounts []string
-	if cfg != nil && strings.TrimSpace(cfg.Providers.Amazon.CookieFile) != "" {
-		if ok, _ := checkNonEmptyCredentialFile(strings.TrimSpace(cfg.Providers.Amazon.CookieFile)); ok {
-			accounts = append(accounts, "")
-		}
-	} else if defaultPath, err := amazongo.DefaultCookiePath(); err == nil {
-		if ok, _ := checkNonEmptyCredentialFile(defaultPath); ok {
-			accounts = append(accounts, "")
-		}
-	}
-
-	accounts = append(accounts, named...)
-	return accounts, nil
+	return connectadapter.ListAllAmazonAccounts(cfg)
 }
 
 // HasCostcoCredentials reports whether Costco credentials or saved tokens exist,
@@ -354,16 +307,8 @@ func HasAmazonCredentials(cfg *config.Config, account string) (bool, string) {
 
 // ResolveAmazonCookiePath returns the cookie file path that would be used for account.
 func ResolveAmazonCookiePath(cfg *config.Config, account string) (string, error) {
-	if !targets.IsValidAccountName(account) {
-		return "", fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
-	}
-	if cfg != nil && strings.TrimSpace(cfg.Providers.Amazon.CookieFile) != "" && account == "" {
-		return strings.TrimSpace(cfg.Providers.Amazon.CookieFile), nil
-	}
-	if account != "" {
-		return amazongo.CookiePathForAccount(account)
-	}
-	return amazongo.DefaultCookiePath()
+	path, _, err := connectadapter.ResolveAmazonCookieFile(cfg, "", account)
+	return path, err
 }
 
 func checkNonEmptyCredentialFile(path string) (bool, string) {

@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -81,11 +82,17 @@ type StorageStatus struct {
 	OldestStaleDays  int
 }
 
-// MonarchStatus summarizes Monarch connectivity and category eligibility.
+// MonarchStatus summarizes Monarch connectivity, credential provenance, and category eligibility.
 type MonarchStatus struct {
-	TotalCategories    int
-	EligibleCategories []categorizer.Category
-	Household          *monarch.Household
+	TotalCategories        int
+	EligibleCategories     []categorizer.Category
+	Household              *monarch.Household
+	CredentialSource       string
+	CredentialStoreBackend string
+	CredentialStorePath    string
+	ExpiresAt              time.Time
+	ShadowWarning          string
+	FixHint                string
 }
 
 // LLMStatus summarizes LLM provider selection and health.
@@ -364,27 +371,57 @@ func runMonarchCheck(
 	if err != nil {
 		res.Status = StatusFail
 		res.Detail = err.Error()
-		cookie := cfg.GetAPIKey(cfg.Monarch.Cookie, "MONARCH_COOKIE")
-		if cookie == "" {
-			res.Fix = clients.MonarchCookieSetHint
-		} else {
-			res.Fix = clients.MonarchCookieFixHint
+		if shadow := strings.TrimSpace(st.ShadowWarning); shadow != "" {
+			res.Detail += " · " + shadow
 		}
+		fix := strings.TrimSpace(st.FixHint)
+		if fix == "" {
+			lower := strings.ToLower(err.Error())
+			if st.CredentialSource == "" && (strings.Contains(lower, "not set") || strings.Contains(lower, "missing")) {
+				fix = clients.MonarchCookieSetHint
+			} else {
+				fix = clients.MonarchCookieFixHint
+			}
+		}
+		res.Fix = fix
 		return res
 	}
 
+	sourceSuffix := formatMonarchSourceSuffix(st)
 	res.Status = StatusOK
 	if offline {
-		res.Detail = "cookie configured (offline)"
+		detail := "cookie configured (offline)"
+		if st.CredentialSource == clients.CredentialSourceAuthStore && !st.ExpiresAt.IsZero() && !st.ExpiresAt.After(time.Now().UTC()) {
+			res.Status = StatusWarn
+			detail = "saved session expired (offline)"
+			res.Fix = clients.MonarchSavedSessionFixHint
+		}
+		if sourceSuffix != "" {
+			detail += " · " + sourceSuffix
+		}
+		if shadow := strings.TrimSpace(st.ShadowWarning); shadow != "" {
+			res.Status = StatusWarn
+			detail += " · " + shadow
+			if fix := strings.TrimSpace(st.FixHint); fix != "" {
+				res.Fix = fix
+			}
+		}
+		res.Detail = detail
 		return res
 	}
 	if len(st.EligibleCategories) == 0 {
 		res.Status = StatusFail
 		res.Detail = fmt.Sprintf("%d categories (0 eligible after exclusions)", st.TotalCategories)
+		if sourceSuffix != "" {
+			res.Detail += " · " + sourceSuffix
+		}
 		res.Fix = "check categorizer.exclude_categories in config.yaml"
 		return res
 	}
 	detail := fmt.Sprintf("%d categories (%d eligible)", st.TotalCategories, len(st.EligibleCategories))
+	if sourceSuffix != "" {
+		detail += " · " + sourceSuffix
+	}
 	configuredOwners := cfg.ConfiguredOwners()
 	if len(configuredOwners) > 0 && st.Household != nil {
 		var invalidOwners []string
@@ -397,6 +434,9 @@ func runMonarchCheck(
 		if len(invalidOwners) > 0 {
 			res.Status = StatusWarn
 			res.Detail = fmt.Sprintf("%s · invalid owner(s): %s", detail, strings.Join(invalidOwners, ", "))
+			if shadow := strings.TrimSpace(st.ShadowWarning); shadow != "" {
+				res.Detail += " · " + shadow
+			}
 			res.Fix = "run 'itemize owners set' to assign valid Monarch household owners"
 			return res
 		}
@@ -406,8 +446,40 @@ func runMonarchCheck(
 		}
 		detail += fmt.Sprintf(" · %d %s valid", len(configuredOwners), ownerWord)
 	}
+	if shadow := strings.TrimSpace(st.ShadowWarning); shadow != "" {
+		res.Status = StatusWarn
+		detail += " · " + shadow
+		if fix := strings.TrimSpace(st.FixHint); fix != "" {
+			res.Fix = fix
+		}
+	}
 	res.Detail = detail
 	return res
+}
+
+func formatCredentialStoreBackend(backend, path string) string {
+	b := strings.TrimSpace(backend)
+	if b == credentials.BackendFile {
+		if p := strings.TrimSpace(path); p != "" {
+			return fmt.Sprintf("file (%s)", p)
+		}
+		return credentials.BackendFile
+	}
+	return b
+}
+
+func formatMonarchSourceSuffix(st MonarchStatus) string {
+	src := strings.TrimSpace(st.CredentialSource)
+	if src == "" {
+		return ""
+	}
+	if src == clients.CredentialSourceAuthStore {
+		if store := formatCredentialStoreBackend(st.CredentialStoreBackend, st.CredentialStorePath); store != "" {
+			return "source: " + store
+		}
+		return "source: auth_store"
+	}
+	return "source: " + src
 }
 
 func runCategorizerCheck(
@@ -477,12 +549,8 @@ func runCategorizerCheck(
 	} else if onlineDetail := strings.TrimSpace(llmStatus.OnlineDetail); onlineDetail != "" {
 		base += " · " + onlineDetail
 	}
-	if strings.TrimSpace(llmStatus.CredentialStoreBackend) == "file" {
-		if path := strings.TrimSpace(llmStatus.CredentialStorePath); path != "" {
-			base += fmt.Sprintf(" · auth store: file (%s)", path)
-		} else {
-			base += " · auth store: file"
-		}
+	if strings.TrimSpace(llmStatus.CredentialStoreBackend) == credentials.BackendFile {
+		base += " · auth store: " + formatCredentialStoreBackend(llmStatus.CredentialStoreBackend, llmStatus.CredentialStorePath)
 	}
 	if len(cfg.Categorizer.Rules) > 0 && len(ruleWarnings) == 0 {
 		if len(cfg.Categorizer.Rules) == 1 {

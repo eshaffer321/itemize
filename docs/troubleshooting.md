@@ -67,15 +67,16 @@ See [deduplication-safety.md](deduplication-safety.md) before running broad `-fo
 
 ## Authentication and API errors
 
-### Monarch (`MONARCH_COOKIE`)
-- Monarch no longer accepts the legacy `MONARCH_TOKEN` bearer header. Sign in at `https://app.monarch.com`, open **DevTools -> Network**, select any request to `api.monarch.com/graphql`, and copy the full `Cookie` request header (`sessionid=...; csrftoken=...`) into `MONARCH_COOKIE`.
+### Monarch (`itemize connect monarch` / `MONARCH_COOKIE`)
+- Monarch no longer accepts the legacy `MONARCH_TOKEN` bearer header. Run `itemize connect monarch` to sign in via your local browser and save the session to your OS keyring (or pipe a DevTools Cookie / `Copy as cURL` via `pbpaste | itemize connect monarch -paste`).
+- If you previously exported `MONARCH_COOKIE="session_id=...; csrftoken=..."` in your shell or set `monarch.cookie` in `config.yaml`, those override the credential store — run `unset MONARCH_COOKIE` (or remove `monarch.cookie`) so `itemize` uses the refreshed keyring session. `itemize doctor` explicitly warns when shadowing is detected.
 
 ### OpenAI / Anthropic
 - Verify `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` is exported in the current shell and has active billing/credits.
 - If both keys are set in your environment, `itemize` defaults to OpenAI unless `CATEGORIZER_PROVIDER=anthropic` is set.
 
 ### Retailer sessions
-- **Amazon** (`playwright is required` or expired cookies): Ensure both `npm install playwright` and `npx playwright install chromium` have been run, then re-run `itemize amazon setup -account <name>`. See [Retailer Setup — Amazon](providers.md#amazon).
+- **Amazon** (expired cookies or missing browser): Re-run `itemize connect amazon -account <name>` (or the transitional alias `itemize amazon setup -account <name>`). Playwright/Node is no longer required; pass `-browser /path/to/chrome` to `itemize connect amazon` if your Chromium browser is in a non-standard location. See [Retailer Setup — Amazon](providers.md#amazon).
 - **Target** (`target auth check failed` or `target blocked the request`): `auth check failed` means the 180-day refresh token expired or was invalidated by signing in/out in a non-Incognito browser — repeat `itemize target set-session`. `blocked the request` means Target's bot protection triggered — wait at least an hour before retrying. See [Retailer Setup — Target](providers.md#target).
 - **Costco** (`~/.costco/tokens.json not found` or expired token): Refresh tokens last ~90 days; re-import via `costco-cli -cmd import-token`. Do not set `COSTCO_EMAIL` without a valid `~/.costco/tokens.json`. See [Retailer Setup — Costco](providers.md#costco).
 - **Walmart** (cookie expiry): Re-export a fresh `getOrder` cURL request and run `walmart -init curl.txt`. See [Retailer Setup — Walmart](providers.md#walmart).

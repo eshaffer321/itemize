@@ -98,6 +98,8 @@ func TestCLILockHelperProcess(t *testing.T) {
 
 func TestCLI_CrossProcessLockContention(t *testing.T) {
 	t.Setenv("ITEMIZE_NO_TELEMETRY", "1")
+	t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+	t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "credentials.json"))
 	t.Setenv("MONARCH_COOKIE", "")
 	t.Setenv("OPENAI_API_KEY", "")
 	t.Setenv("OPENAI_APIKEY", "")

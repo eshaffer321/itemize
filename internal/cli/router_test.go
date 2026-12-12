@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
 	"github.com/eshaffer321/itemize/internal/application/sync"
@@ -98,6 +99,14 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunAuth call")
 			return nil
 		},
+		RunConnect: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _ io.Reader, _, _ io.Writer) error {
+			t.Fatalf("unexpected RunConnect call")
+			return nil
+		},
+		RunDisconnect: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ []string, _, _ io.Writer) error {
+			t.Fatalf("unexpected RunDisconnect call")
+			return nil
+		},
 		RunTargetRefresh: func(_ context.Context, _ *config.Config, _ bool, _ string, _ io.Writer) error {
 			t.Fatalf("unexpected RunTargetRefresh call")
 			return nil
@@ -114,7 +123,7 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected ListAmazonAccounts call")
 			return nil, nil
 		},
-		RunAmazonSetup: func(_ *config.Config, _ AmazonImportOptions) error {
+		RunAmazonSetup: func(_ context.Context, _ *config.Config, _ AmazonImportOptions) error {
 			t.Fatalf("unexpected RunAmazonSetup call")
 			return nil
 		},
@@ -122,7 +131,7 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunAmazonReturns call")
 			return nil
 		},
-		RunAmazonImport: func(_ *config.Config, _ AmazonImportOptions) error {
+		RunAmazonImport: func(_ context.Context, _ *config.Config, _ AmazonImportOptions) error {
 			t.Fatalf("unexpected RunAmazonImport call")
 			return nil
 		},
@@ -191,6 +200,12 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.RunAuth != nil {
 		deps.RunAuth = override.RunAuth
+	}
+	if override.RunConnect != nil {
+		deps.RunConnect = override.RunConnect
+	}
+	if override.RunDisconnect != nil {
+		deps.RunDisconnect = override.RunDisconnect
 	}
 	if override.RunTargetRefresh != nil {
 		deps.RunTargetRefresh = override.RunTargetRefresh
@@ -999,7 +1014,7 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		} {
 			var gotOpts AmazonImportOptions
 			r := newTestRouter(t, RouterDeps{
-				RunAmazonSetup: func(_ *config.Config, opts AmazonImportOptions) error {
+				RunAmazonSetup: func(_ context.Context, _ *config.Config, opts AmazonImportOptions) error {
 					gotOpts = opts
 					return nil
 				},
@@ -1094,7 +1109,7 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 	t.Run("amazon -import-browser-profile and non-amazon rejection", func(t *testing.T) {
 		var gotOpts AmazonImportOptions
 		r := newTestRouter(t, RouterDeps{
-			RunAmazonImport: func(_ *config.Config, opts AmazonImportOptions) error {
+			RunAmazonImport: func(_ context.Context, _ *config.Config, opts AmazonImportOptions) error {
 				gotOpts = opts
 				return nil
 			},
@@ -1114,7 +1129,7 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		// Import error stays on terminal stderr without sending telemetry.
 		capCalled := false
 		rErr := newTestRouter(t, RouterDeps{
-			RunAmazonImport: func(_ *config.Config, _ AmazonImportOptions) error {
+			RunAmazonImport: func(_ context.Context, _ *config.Config, _ AmazonImportOptions) error {
 				return errors.New("profile missing")
 			},
 			CaptureError: func(_ error, _, _ string) {
@@ -1125,6 +1140,56 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		assert.Equal(t, 1, code)
 		assert.Contains(t, stderr, "Error: Amazon authentication failed: profile missing")
 		assert.False(t, capCalled)
+	})
+
+	t.Run("amazon setup and import do not let cfg CookieFile hijack named accounts", func(t *testing.T) {
+		cfgWithCookie := func() *config.Config {
+			cfg := &config.Config{}
+			cfg.Providers.Amazon.CookieFile = "/configured/default-amazon.json"
+			return cfg
+		}
+
+		// 1. Named import omits cfg.Providers.Amazon.CookieFile so it writes ~/.amazon-go/cookies-wife.json.
+		var gotImportOpts AmazonImportOptions
+		rImport := newTestRouter(t, RouterDeps{
+			LoadConfig: cfgWithCookie,
+			RunAmazonImport: func(_ context.Context, _ *config.Config, opts AmazonImportOptions) error {
+				gotImportOpts = opts
+				return nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, rImport, []string{"amazon", "-import-browser-profile", "/tmp/prof", "-account", "wife"}, "")
+		assert.Equal(t, 0, code, stderr)
+		assert.Equal(t, "wife", gotImportOpts.Account)
+		assert.Empty(t, gotImportOpts.CookieFile, "configured CookieFile must not override named account import")
+
+		// 2. Unnamed import falls back to cfg.Providers.Amazon.CookieFile.
+		gotImportOpts = AmazonImportOptions{}
+		code, _, stderr = runTestCLI(t, rImport, []string{"amazon", "-import-browser-profile", "/tmp/prof"}, "")
+		assert.Equal(t, 0, code, stderr)
+		assert.Empty(t, gotImportOpts.Account)
+		assert.Equal(t, "/configured/default-amazon.json", gotImportOpts.CookieFile)
+
+		// 3. Explicit -cookie-file overrides even when a named account is passed.
+		gotImportOpts = AmazonImportOptions{}
+		code, _, stderr = runTestCLI(t, rImport, []string{"amazon", "-import-browser-profile", "/tmp/prof", "-account", "wife", "-cookie-file", "/explicit/override.json"}, "")
+		assert.Equal(t, 0, code, stderr)
+		assert.Equal(t, "wife", gotImportOpts.Account)
+		assert.Equal(t, "/explicit/override.json", gotImportOpts.CookieFile)
+
+		// 4. amazon setup -account wife does not inherit cfg.Providers.Amazon.CookieFile.
+		var gotSetupOpts AmazonImportOptions
+		rSetup := newTestRouter(t, RouterDeps{
+			LoadConfig: cfgWithCookie,
+			RunAmazonSetup: func(_ context.Context, _ *config.Config, opts AmazonImportOptions) error {
+				gotSetupOpts = opts
+				return nil
+			},
+		})
+		code, _, stderr = runTestCLI(t, rSetup, []string{"amazon", "setup", "-account", "wife"}, "")
+		assert.Equal(t, 0, code, stderr)
+		assert.Equal(t, "wife", gotSetupOpts.Account)
+		assert.Empty(t, gotSetupOpts.CookieFile, "configured CookieFile must not override named amazon setup")
 	})
 }
 
@@ -1278,7 +1343,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 		code, _, stderr := runTestCLI(t, r, []string{"walmart", "-dry-run"}, "")
 		assert.Equal(t, ExitCodeAuth, code)
 		assert.Contains(t, stderr, "MONARCH_COOKIE")
-		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Fix: "+clients.MonarchCookieFixHint)
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
 		assert.NotContains(t, stderr, "~/.walmart-api/cookies.json")
 	})
@@ -1291,7 +1356,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 		})
 		code, _, stderr := runTestCLI(t, r, []string{"learn"}, "")
 		assert.Equal(t, ExitCodeAuth, code)
-		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Fix: "+clients.MonarchCookieFixHint)
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
 	})
 
@@ -1303,7 +1368,7 @@ func TestRouter_SyncErrorHints(t *testing.T) {
 		})
 		code, _, stderr := runTestCLI(t, r, []string{"undo", "ORD-1", "-yes"}, "")
 		assert.Equal(t, ExitCodeAuth, code)
-		assert.Contains(t, stderr, "Fix: copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE")
+		assert.Contains(t, stderr, "Fix: "+clients.MonarchCookieFixHint)
 		assert.Contains(t, stderr, "Tip: run 'itemize doctor'")
 	})
 }

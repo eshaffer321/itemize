@@ -216,19 +216,28 @@ func TryAcquire(dbPath, operation string) (*Guard, error) {
 	if !ok {
 		return &Guard{}, nil
 	}
+	return TryAcquireLiteral(lockPath, operation)
+}
 
-	f, err := openLockFile(lockPath)
+// TryAcquireLiteral acquires a non-blocking exclusive cross-process lock at the
+// exact literal filesystem path lockPath without SQLite URI/query parsing.
+func TryAcquireLiteral(lockPath, operation string) (*Guard, error) {
+	cleanPath := filepath.Clean(strings.TrimSpace(lockPath))
+	if cleanPath == "" || cleanPath == "." {
+		return &Guard{}, nil
+	}
+	f, err := openLockFile(cleanPath)
 	if err != nil {
-		return nil, fmt.Errorf("open database lock file %s: %w", lockPath, err)
+		return nil, fmt.Errorf("open lock file %s: %w", cleanPath, err)
 	}
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("stat database lock file %s: %w", lockPath, err)
+		return nil, fmt.Errorf("stat lock file %s: %w", cleanPath, err)
 	}
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, fmt.Errorf("database lock path %s is not a regular file", lockPath)
+		return nil, fmt.Errorf("lock path %s is not a regular file", cleanPath)
 	}
 
 	if err := TryLockFile(f); err != nil {
@@ -236,12 +245,12 @@ func TryAcquire(dbPath, operation string) (*Guard, error) {
 			holder := readHolderMetadata(f)
 			_ = f.Close()
 			return nil, &LockedError{
-				LockPath: lockPath,
+				LockPath: cleanPath,
 				Holder:   holder,
 			}
 		}
 		_ = f.Close()
-		return nil, fmt.Errorf("lock database file %s: %w", lockPath, err)
+		return nil, fmt.Errorf("lock file %s: %w", cleanPath, err)
 	}
 
 	writeHolderMetadata(f, Holder{

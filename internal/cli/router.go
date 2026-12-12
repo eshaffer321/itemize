@@ -49,13 +49,15 @@ type RouterDeps struct {
 	RunOwners           func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out io.Writer) error
 	RunInit             func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out, errOut io.Writer) (InitResult, error)
 	RunAuth             func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, out, errOut io.Writer) error
+	RunConnect          func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, in io.Reader, out, errOut io.Writer) error
+	RunDisconnect       func(ctx context.Context, cfg *config.Config, logger *slog.Logger, args []string, out, errOut io.Writer) error
 	RunTargetRefresh    func(ctx context.Context, cfg *config.Config, verbose bool, account string, out io.Writer) error
 	RunTargetSetSession func(ctx context.Context, account string, in io.Reader, out io.Writer) error
 	RunTargetOrders     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, flags SyncFlags, out io.Writer) error
 	ListAmazonAccounts  func(cfg *config.Config) ([]string, error)
-	RunAmazonSetup      func(cfg *config.Config, opts AmazonImportOptions) error
+	RunAmazonSetup      func(ctx context.Context, cfg *config.Config, opts AmazonImportOptions) error
 	RunAmazonReturns    func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, out io.Writer) error
-	RunAmazonImport     func(cfg *config.Config, opts AmazonImportOptions) error
+	RunAmazonImport     func(ctx context.Context, cfg *config.Config, opts AmazonImportOptions) error
 	RunProviderSync     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, providerName, account string, flags SyncFlags, in io.Reader, out io.Writer) (*sync.Result, error)
 }
 
@@ -126,6 +128,12 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.RunAuth == nil {
 		deps.RunAuth = defaults.RunAuth
+	}
+	if deps.RunConnect == nil {
+		deps.RunConnect = defaults.RunConnect
+	}
+	if deps.RunDisconnect == nil {
+		deps.RunDisconnect = defaults.RunDisconnect
 	}
 	if deps.RunTargetRefresh == nil {
 		deps.RunTargetRefresh = defaults.RunTargetRefresh
@@ -503,6 +511,60 @@ func (r *Router) Run(ctx context.Context, args []string, stdin io.Reader, stdout
 			return errorCodef(code, stderr, "%v", err)
 		}
 		return ExitCodeOK
+	case "connect":
+		cfg := r.deps.LoadConfig()
+		rootLogger, cleanup := r.deps.NewLogger(cfg, false)
+		defer cleanup()
+
+		if err := r.deps.RunConnect(ctx, cfg, rootLogger, rest, stdin, stdout, stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return ExitCodeOK
+			}
+			code := ExitCodeError
+			if isUsageError(err) {
+				code = ExitCodeUsage
+			}
+			if jsonErrorEnabled(err, rest) {
+				_ = writeJSON(stdout, CommandErrorJSONOutput{
+					OK:        false,
+					Command:   "connect",
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+					Error:     classifyCLIError(err, "", "", "", "connect"),
+				})
+				return code
+			}
+			if errors.Is(err, context.Canceled) && r.deps.IsTerminal(stdin) {
+				_, _ = fmt.Fprintln(stderr, "Canceled.")
+				return ExitCodeOK
+			}
+			return errorCodef(code, stderr, "%v", err)
+		}
+		return ExitCodeOK
+	case "disconnect":
+		cfg := r.deps.LoadConfig()
+		rootLogger, cleanup := r.deps.NewLogger(cfg, false)
+		defer cleanup()
+
+		if err := r.deps.RunDisconnect(ctx, cfg, rootLogger, rest, stdout, stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return ExitCodeOK
+			}
+			code := ExitCodeError
+			if isUsageError(err) {
+				code = ExitCodeUsage
+			}
+			if jsonErrorEnabled(err, rest) {
+				_ = writeJSON(stdout, CommandErrorJSONOutput{
+					OK:        false,
+					Command:   "disconnect",
+					Timestamp: time.Now().UTC().Format(time.RFC3339),
+					Error:     classifyCLIError(err, "", "", "", "disconnect"),
+				})
+				return code
+			}
+			return errorCodef(code, stderr, "%v", err)
+		}
+		return ExitCodeOK
 	case "costco", "walmart", "amazon", "target", "homedepot":
 		return r.runProvider(ctx, command, rest, stdin, stdout, stderr)
 	default:
@@ -779,14 +841,19 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		if flags.ImportBrowserProfile != "" {
 			return errorf(stderr, "amazon setup creates its own browser profile; omit -import-browser-profile")
 		}
-		if err := r.deps.RunAmazonSetup(cfg, AmazonImportOptions{
+		if err := r.deps.RunAmazonSetup(ctx, cfg, AmazonImportOptions{
 			Account:        amazonAccount,
-			CookieFile:     cfg.Providers.Amazon.CookieFile,
+			CookieFile:     flags.CookieFile,
 			PlaywrightRoot: flags.PlaywrightRoot,
 			Headless:       flags.Headless,
 			SkipAuthCheck:  flags.SkipAuthCheck,
 			Out:            stdout,
+			ErrOut:         stderr,
 		}); err != nil {
+			if errors.Is(err, context.Canceled) && r.deps.IsTerminal(stdin) {
+				_, _ = fmt.Fprintln(stderr, "Canceled.")
+				return ExitCodeOK
+			}
 			return errorf(stderr, "Amazon setup failed: %v", err)
 		}
 		return ExitCodeOK
@@ -807,15 +874,24 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			_, _ = fmt.Fprintln(stdout, "-import-browser-profile is only supported for the amazon provider")
 			return ExitCodeUsage
 		}
-		if err := r.deps.RunAmazonImport(cfg, AmazonImportOptions{
+		importCookieFile := flags.CookieFile
+		if importCookieFile == "" && amazonAccount == "" {
+			importCookieFile = cfg.Providers.Amazon.CookieFile
+		}
+		if err := r.deps.RunAmazonImport(ctx, cfg, AmazonImportOptions{
 			ProfileDir:     flags.ImportBrowserProfile,
 			Account:        amazonAccount,
-			CookieFile:     cfg.Providers.Amazon.CookieFile,
+			CookieFile:     importCookieFile,
 			PlaywrightRoot: flags.PlaywrightRoot,
 			Headless:       flags.Headless,
 			SkipAuthCheck:  flags.SkipAuthCheck,
 			Out:            stdout,
+			ErrOut:         stderr,
 		}); err != nil {
+			if errors.Is(err, context.Canceled) && r.deps.IsTerminal(stdin) {
+				_, _ = fmt.Fprintln(stderr, "Canceled.")
+				return ExitCodeOK
+			}
 			// Auth import failures can include local browser profile paths.
 			// Keep them on the user's terminal instead of sending telemetry.
 			return errorf(stderr, "Amazon authentication failed: %v", err)
@@ -999,6 +1075,8 @@ func defaultRouterDeps() RouterDeps {
 		RunOwners:           RunOwnersWithConfig,
 		RunInit:             RunInitWithConfig,
 		RunAuth:             RunAuthWithConfig,
+		RunConnect:          RunConnectWithConfig,
+		RunDisconnect:       RunDisconnectWithConfig,
 		RunTargetRefresh:    RunTargetRefresh,
 		RunTargetSetSession: RunTargetSetSession,
 		RunTargetOrders:     defaultRunTargetOrders,

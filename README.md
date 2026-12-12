@@ -104,18 +104,19 @@ Every [GitHub Release](https://github.com/eshaffer321/itemize/releases) includes
 
 ## Quickstart
 
-### 1. Set Monarch and LLM credentials
+### 1. Connect Monarch and set up an LLM backend
 
-Sign in at `https://app.monarch.com`, open **DevTools -> Network**, select any request to `api.monarch.com/graphql`, and copy the full `Cookie` request header (`sessionid=...; csrftoken=...`):
+Sign in to Monarch in your local Chrome, Brave, Edge, or Chromium browser (no manual DevTools copying or Playwright required) — `itemize` validates the session live and stores it in your OS keyring (or `0600` file fallback on headless Linux):
 
 ```bash
-export MONARCH_COOKIE="sessionid=...; csrftoken=..."
+# Guided Monarch browser sign-in (or pipe a DevTools Cookie/cURL via `pbpaste | itemize connect monarch -paste`):
+itemize connect monarch
 
 # Guided AI setup (local Ollama / LM Studio, ChatGPT sign-in, OpenRouter free tier, or API keys):
 itemize init
 ```
 
-Prefer non-interactive setup or env vars? Run `itemize auth login chatgpt`, `itemize auth login openrouter`, or export an API key / local endpoint directly (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_BASE_URL` + `OPENAI_MODEL`).
+Prefer env vars or non-interactive setup? Export `MONARCH_COOKIE="session_id=...; csrftoken=..."` (precedence: `MONARCH_COOKIE` env > `monarch.cookie` in `config.yaml` > credential store), and run `itemize auth login chatgpt`, `itemize auth login openrouter`, or export an API key / local endpoint directly (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, or `OPENAI_BASE_URL` + `OPENAI_MODEL`).
 
 > **Note:** `OPENAI_API_KEY` ([platform.openai.com](https://platform.openai.com)) and `ANTHROPIC_API_KEY` ([console.anthropic.com](https://console.anthropic.com)) use pay-as-you-go developer API billing, which is separate from consumer ChatGPT Plus or Claude Pro web subscriptions. If you prefer not to configure a paid developer API key, run `itemize init` to connect a local Ollama / LM Studio model, sign in with ChatGPT (`itemize auth login chatgpt`), use OpenRouter's free tier (`itemize auth login openrouter`), or use a Google AI Studio key (`GEMINI_API_KEY`). Because `itemize` evaluates local rules first and caches recurring items in `monarch_sync.db`, typical household usage on paid APIs costs only a few cents per month.
 
@@ -124,7 +125,7 @@ Prefer non-interactive setup or env vars? Run `itemize auth login chatgpt`, `ite
 Configure whichever stores you shop at (full walkthroughs in [docs/providers.md](docs/providers.md)):
 
 - **Target** (no extra dependencies): sign in inside an Incognito window, copy the `history` request on `target.com/orders` as cURL, and run `pbpaste | itemize target set-session -account default` ([details](docs/providers.md#target)).
-- **Amazon** (requires Node + Playwright Chromium once): run `npm install playwright && npx playwright install chromium`, then `itemize amazon setup -account default` ([details](docs/providers.md#amazon)).
+- **Amazon** (zero Playwright/Node required; uses your installed Chrome/Brave/Edge/Chromium): run `itemize connect amazon -account default` ([details](docs/providers.md#amazon)).
 - **Costco & Walmart**: save local session credentials under `~/.costco/` or `~/.walmart-api/cookies.json` ([Costco setup](docs/providers.md#costco) · [Walmart setup](docs/providers.md#walmart)).
 
 ### 3. Verify, preview, and sync

@@ -208,6 +208,9 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 	})
 
 	t.Run("claude-cli missing binary fails offline and online", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			clearCLIAuthLLMEnv(t)
+		}
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
@@ -231,6 +234,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("shell script test skipped on windows")
 		}
+		clearCLIAuthLLMEnv(t)
 		t.Setenv("CATEGORIZER_PROVIDER", "")
 		fakeBin := filepath.Join(t.TempDir(), "fake-claude")
 		script := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}\\n'\n"
@@ -1456,5 +1460,95 @@ func TestCheckLLMRecord(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "anthropic", status.Provider)
 		assert.Equal(t, int32(0), emptyOllamaHits.Load())
+	})
+}
+
+func TestDoctor_MonarchStoreIntegrationAndLLMIsolation(t *testing.T) {
+	t.Run("Monarch offline check reads fallback file store and reports source", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
+		t.Setenv("MONARCH_COOKIE", "")
+		credPath := filepath.Join(t.TempDir(), "credentials.json")
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
+
+		store := credentials.NewFileStore(credPath)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:      credentials.ProviderMonarch,
+			Kind:          credentials.KindSessionCookie,
+			SessionCookie: "session_id=doctor-monarch-secret; csrftoken=csrf",
+		}))
+
+		var out bytes.Buffer
+		report, err := RunDoctorCommand(t.Context(), &config.Config{}, DoctorFlags{
+			Providers: "monarch",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		assert.False(t, report.HasFailures())
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, doctor.StatusOK, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "source: file ("+credPath+")")
+		assert.NotContains(t, out.String(), "doctor-monarch-secret")
+	})
+
+	t.Run("MONARCH_COOKIE env var shadowing saved store warns in offline doctor", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
+		credPath := filepath.Join(t.TempDir(), "credentials.json")
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
+		t.Setenv("MONARCH_COOKIE", "session_id=env-override; csrftoken=env")
+
+		store := credentials.NewFileStore(credPath)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:      credentials.ProviderMonarch,
+			Kind:          credentials.KindSessionCookie,
+			SessionCookie: "session_id=saved-store; csrftoken=store",
+		}))
+
+		var out bytes.Buffer
+		report, err := RunDoctorCommand(t.Context(), &config.Config{}, DoctorFlags{
+			Providers: "monarch",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, doctor.StatusWarn, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "unset MONARCH_COOKIE")
+		assert.Contains(t, report.Checks[0].Fix, "unset MONARCH_COOKIE")
+	})
+
+	t.Run("CheckLLM does not report auth store file when fallback file contains only Monarch", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("file-backed credential fallback is unsupported on windows")
+		}
+		clearCLIAuthLLMEnv(t)
+		t.Setenv("OPENAI_API_KEY", "sk-env-openai")
+		credPath := filepath.Join(t.TempDir(), "credentials.json")
+		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
+
+		store := credentials.NewFileStore(credPath)
+		require.NoError(t, store.Set(t.Context(), credentials.Record{
+			Provider:      credentials.ProviderMonarch,
+			Kind:          credentials.KindSessionCookie,
+			SessionCookie: "session_id=monarch-only; csrftoken=csrf",
+		}))
+
+		var out bytes.Buffer
+		report, err := RunDoctorCommand(t.Context(), &config.Config{}, DoctorFlags{
+			Providers: "categorizer",
+			Offline:   true,
+			Timeout:   5 * time.Second,
+		}, nil, &out)
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, doctor.StatusOK, report.Checks[0].Status)
+		assert.NotContains(t, report.Checks[0].Detail, "auth store: file")
 	})
 }

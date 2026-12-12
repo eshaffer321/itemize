@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/google/uuid"
 )
@@ -22,8 +23,6 @@ var (
 	// ErrFlowNotFound indicates that no active or tracked login flow matches the given ID.
 	ErrFlowNotFound = errors.New("auth flow not found")
 )
-
-const maxTrackedTerminalFlows = 64
 
 // LoginOptions configures a provider login flow.
 type LoginOptions struct {
@@ -70,13 +69,19 @@ type AuthStatus struct {
 	RegisteredProviders []string                     `json:"registered_providers"`
 }
 
-type trackedFlow struct {
-	mu        sync.Mutex
-	snapshot  FlowSnapshot
-	cancel    func()
-	termErr   error
-	waiting   bool
-	updatedAt time.Time
+type authFlow struct {
+	*flowtrack.Flow[FlowSnapshot]
+	waiting bool
+}
+
+func authFlowTerminalInfo(af *authFlow) (bool, time.Time) {
+	var isTerm bool
+	var ts time.Time
+	af.WithLock(func(snap *FlowSnapshot, _ *error, _ *func(), updatedAt *time.Time) {
+		isTerm = snap.State != "pending" && snap.State != "committing"
+		ts = *updatedAt
+	})
+	return isTerm, ts
 }
 
 type activeRecordSetter interface {
@@ -93,7 +98,7 @@ type Service struct {
 	logger    *slog.Logger
 	mu        sync.RWMutex
 	providers map[string]AuthProvider
-	flows     map[string]*trackedFlow
+	flows     *flowtrack.Registry[*authFlow]
 }
 
 // NewService creates an AuthService backed by store.
@@ -105,7 +110,7 @@ func NewService(store credentials.Store, logger *slog.Logger) *Service {
 		store:     store,
 		logger:    logger,
 		providers: make(map[string]AuthProvider),
-		flows:     make(map[string]*trackedFlow),
+		flows:     flowtrack.NewRegistry[*authFlow](flowtrack.DefaultMaxTerminal),
 	}
 }
 
@@ -142,6 +147,9 @@ func (s *Service) commitActiveRecord(ctx context.Context, rec credentials.Record
 		return false, errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
+	if credentials.IsNonAIRecord(rec) {
+		return false, fmt.Errorf("%w: %q", credentials.ErrNonAIProvider, key)
+	}
 	if rec.UpdatedAt.IsZero() {
 		rec.UpdatedAt = time.Now().UTC()
 	}
@@ -239,21 +247,16 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 		})
 	}
 
-	tf := &trackedFlow{
-		snapshot: FlowSnapshot{
+	tf := &authFlow{
+		Flow: flowtrack.NewFlow(FlowSnapshot{
 			ID:       flowID,
 			Provider: key,
 			State:    "pending",
 			AuthURL:  flow.AuthURL,
-		},
-		cancel:    runCleanup,
-		updatedAt: time.Now().UTC(),
+		}, runCleanup, time.Now().UTC()),
 	}
 
-	s.mu.Lock()
-	s.flows[flowID] = tf
-	s.pruneTerminalFlowsLocked()
-	s.mu.Unlock()
+	s.flows.Put(flowID, tf, authFlowTerminalInfo)
 
 	stopFlowObs := context.AfterFunc(flowCtx, func() {
 		s.cancelTrackedFlow(tf, flowCtx.Err())
@@ -265,15 +268,29 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 
 	origWait := flow.Wait
 	flow.Wait = func(waitCtx context.Context) (credentials.Record, error) {
-		tf.mu.Lock()
-		if tf.waiting {
-			tf.mu.Unlock()
+		var (
+			alreadyWaiting bool
+			notPending     bool
+			termErr        error
+			state          string
+		)
+		tf.WithLock(func(snap *FlowSnapshot, te *error, _ *func(), _ *time.Time) {
+			if tf.waiting {
+				alreadyWaiting = true
+				return
+			}
+			if snap.State != "pending" {
+				notPending = true
+				termErr = *te
+				state = snap.State
+				return
+			}
+			tf.waiting = true
+		})
+		if alreadyWaiting {
 			return credentials.Record{}, errors.New("auth flow Wait may only be called once")
 		}
-		if tf.snapshot.State != "pending" {
-			termErr := tf.termErr
-			state := tf.snapshot.State
-			tf.mu.Unlock()
+		if notPending {
 			runCleanup()
 			if termErr != nil {
 				return credentials.Record{}, termErr
@@ -286,8 +303,6 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 			}
 			return credentials.Record{}, fmt.Errorf("auth flow %q is already %s", flowID, state)
 		}
-		tf.waiting = true
-		tf.mu.Unlock()
 
 		defer stopFlowObs()
 		defer runCleanup()
@@ -338,38 +353,42 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 		}
 
 		// Commit point: transition atomically out of "pending" to "committing"
-		// and clear tf.cancel so CancelFlow / flow.Cancel cannot abort store writes.
-		tf.mu.Lock()
-		commitCancelErr := flowCtx.Err()
-		if commitCancelErr == nil {
-			commitCancelErr = tf.termErr
-		}
-		if commitCancelErr == nil {
-			commitCancelErr = execCtx.Err()
-		}
-		if tf.snapshot.State == "canceled" || commitCancelErr != nil {
+		// and clear cancel so CancelFlow / flow.Cancel cannot abort store writes.
+		var commitAbortErr error
+		tf.WithLock(func(snap *FlowSnapshot, te *error, cancelFn *func(), updatedAt *time.Time) {
+			commitCancelErr := flowCtx.Err()
 			if commitCancelErr == nil {
-				commitCancelErr = context.Canceled
+				commitCancelErr = *te
 			}
-			if errors.Is(commitCancelErr, context.Canceled) {
-				tf.snapshot.State = "canceled"
-			} else {
-				tf.snapshot.State = "failed"
+			if commitCancelErr == nil {
+				commitCancelErr = execCtx.Err()
 			}
-			tf.termErr = commitCancelErr
-			tf.snapshot.Error = commitCancelErr.Error()
-			tf.snapshot.AuthURL = ""
-			tf.cancel = nil
-			tf.updatedAt = time.Now().UTC()
-			tf.mu.Unlock()
-			s.pruneTerminalFlows()
-			return credentials.Record{}, commitCancelErr
+			if snap.State == "canceled" || commitCancelErr != nil {
+				if commitCancelErr == nil {
+					commitCancelErr = context.Canceled
+				}
+				if errors.Is(commitCancelErr, context.Canceled) {
+					snap.State = "canceled"
+				} else {
+					snap.State = "failed"
+				}
+				*te = commitCancelErr
+				snap.Error = commitCancelErr.Error()
+				snap.AuthURL = ""
+				*cancelFn = nil
+				*updatedAt = time.Now().UTC()
+				commitAbortErr = commitCancelErr
+				return
+			}
+			snap.State = "committing"
+			snap.AuthURL = ""
+			*cancelFn = nil
+			*updatedAt = time.Now().UTC()
+		})
+		if commitAbortErr != nil {
+			s.flows.Prune(authFlowTerminalInfo)
+			return credentials.Record{}, commitAbortErr
 		}
-		tf.snapshot.State = "committing"
-		tf.snapshot.AuthURL = ""
-		tf.cancel = nil
-		tf.updatedAt = time.Now().UTC()
-		tf.mu.Unlock()
 		stopFlowObs()
 
 		if m := strings.TrimSpace(opts.Model); m != "" {
@@ -385,11 +404,11 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 			return credentials.Record{}, s.markFlowFailedOrCanceled(tf, writeErr)
 		}
 
-		tf.mu.Lock()
-		tf.snapshot.State = "completed"
-		tf.updatedAt = time.Now().UTC()
-		tf.mu.Unlock()
-		s.pruneTerminalFlows()
+		tf.WithLock(func(snap *FlowSnapshot, _ *error, _ *func(), updatedAt *time.Time) {
+			snap.State = "completed"
+			*updatedAt = time.Now().UTC()
+		})
+		s.flows.Prune(authFlowTerminalInfo)
 		return rec, writeErr
 	}
 
@@ -432,9 +451,7 @@ func (s *Service) Login(ctx context.Context, provider string, opts LoginOptions)
 
 // CancelFlow cancels an in-flight login flow by ID.
 func (s *Service) CancelFlow(flowID string) error {
-	s.mu.RLock()
-	tf, ok := s.flows[strings.TrimSpace(flowID)]
-	s.mu.RUnlock()
+	tf, ok := s.flows.Get(flowID)
 	if !ok {
 		return ErrFlowNotFound
 	}
@@ -444,15 +461,11 @@ func (s *Service) CancelFlow(flowID string) error {
 
 // FlowStatus returns the current non-secret snapshot for a tracked login flow.
 func (s *Service) FlowStatus(flowID string) (FlowSnapshot, error) {
-	s.mu.RLock()
-	tf, ok := s.flows[strings.TrimSpace(flowID)]
-	s.mu.RUnlock()
+	tf, ok := s.flows.Get(flowID)
 	if !ok {
 		return FlowSnapshot{}, ErrFlowNotFound
 	}
-	tf.mu.Lock()
-	defer tf.mu.Unlock()
-	return tf.snapshot, nil
+	return tf.Snapshot(nil), nil
 }
 
 // Status returns the current store metadata and all redacted stored credentials.
@@ -479,13 +492,22 @@ func (s *Service) Status(ctx context.Context) (AuthStatus, error) {
 			return AuthStatus{}, err
 		}
 	}
-	if creds == nil {
-		creds = []credentials.RedactedStatus{}
+	filtered := make([]credentials.RedactedStatus, 0, len(creds))
+	nonAIKeys := make(map[string]struct{})
+	for _, c := range creds {
+		if c.IsNonAI() {
+			nonAIKeys[normalizeProvider(c.Provider)] = struct{}{}
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	if _, isNonAI := nonAIKeys[normalizeProvider(active)]; isNonAI || credentials.IsNonAIProvider(active) {
+		active = ""
 	}
 	return AuthStatus{
 		Store:               info,
 		ActiveProvider:      active,
-		Credentials:         creds,
+		Credentials:         filtered,
 		RegisteredProviders: s.Providers(),
 	}, nil
 }
@@ -496,6 +518,9 @@ func (s *Service) Logout(ctx context.Context, provider string) error {
 	if key == "" {
 		return errors.New("provider cannot be empty")
 	}
+	if credentials.IsNonAIProvider(key) {
+		return fmt.Errorf("%q is not an AI provider credential; run 'itemize disconnect %s' instead", key, key)
+	}
 	if err := s.store.Delete(ctx, key); err != nil {
 		return err
 	}
@@ -505,70 +530,29 @@ func (s *Service) Logout(ctx context.Context, provider string) error {
 	return nil
 }
 
-func (s *Service) pruneTerminalFlows() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pruneTerminalFlowsLocked()
-}
-
-func (s *Service) pruneTerminalFlowsLocked() {
-	if len(s.flows) <= maxTrackedTerminalFlows {
-		return
-	}
-	type terminalEntry struct {
-		id        string
-		updatedAt time.Time
-	}
-	var terminal []terminalEntry
-	for id, tf := range s.flows {
-		tf.mu.Lock()
-		state := tf.snapshot.State
-		ts := tf.updatedAt
-		tf.mu.Unlock()
-		if state != "pending" && state != "committing" {
-			terminal = append(terminal, terminalEntry{id: id, updatedAt: ts})
-		}
-	}
-	if len(terminal) <= maxTrackedTerminalFlows {
-		return
-	}
-	sort.Slice(terminal, func(i, j int) bool {
-		return terminal[i].updatedAt.Before(terminal[j].updatedAt)
-	})
-	for i := 0; i < len(terminal)-maxTrackedTerminalFlows; i++ {
-		delete(s.flows, terminal[i].id)
-	}
-}
-
-func (s *Service) cancelTrackedFlow(tf *trackedFlow, cause error) {
+func (s *Service) cancelTrackedFlow(tf *authFlow, cause error) {
 	if cause == nil {
 		cause = context.Canceled
 	}
-	tf.mu.Lock()
-	if tf.snapshot.State != "pending" {
-		tf.mu.Unlock()
-		return
+	canceled := tf.Cancel(time.Now().UTC(), cause, func(snap *FlowSnapshot, cause error) bool {
+		if snap.State != "pending" {
+			return false
+		}
+		if errors.Is(cause, context.Canceled) {
+			snap.State = "canceled"
+		} else {
+			snap.State = "failed"
+		}
+		snap.Error = cause.Error()
+		snap.AuthURL = ""
+		return true
+	})
+	if canceled {
+		s.flows.Prune(authFlowTerminalInfo)
 	}
-	if errors.Is(cause, context.Canceled) {
-		tf.snapshot.State = "canceled"
-	} else {
-		tf.snapshot.State = "failed"
-	}
-	tf.termErr = cause
-	tf.snapshot.Error = cause.Error()
-	tf.snapshot.AuthURL = ""
-	cancel := tf.cancel
-	tf.cancel = nil
-	tf.updatedAt = time.Now().UTC()
-	tf.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	s.pruneTerminalFlows()
 }
 
-func resolveWaitFlowErr(tf *trackedFlow, flowCtx, waitCtx context.Context, err error) error {
+func resolveWaitFlowErr(tf *authFlow, flowCtx, waitCtx context.Context, err error) error {
 	if ctxErr := flowCtx.Err(); errors.Is(ctxErr, context.DeadlineExceeded) {
 		return ctxErr
 	}
@@ -578,11 +562,15 @@ func resolveWaitFlowErr(tf *trackedFlow, flowCtx, waitCtx context.Context, err e
 	return err
 }
 
-func flowCanceledOrErr(tf *trackedFlow, ctx context.Context) error {
-	tf.mu.Lock()
-	termErr := tf.termErr
-	state := tf.snapshot.State
-	tf.mu.Unlock()
+func flowCanceledOrErr(tf *authFlow, ctx context.Context) error {
+	var (
+		termErr error
+		state   string
+	)
+	tf.WithLock(func(snap *FlowSnapshot, te *error, _ *func(), _ *time.Time) {
+		termErr = *te
+		state = snap.State
+	})
 	if termErr != nil {
 		return termErr
 	}
@@ -595,26 +583,27 @@ func flowCanceledOrErr(tf *trackedFlow, ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) markFlowFailedOrCanceled(tf *trackedFlow, err error) error {
-	tf.mu.Lock()
-	if tf.termErr != nil {
-		resolved := tf.termErr
-		tf.mu.Unlock()
-		return resolved
-	}
-	if tf.snapshot.State == "canceled" || errors.Is(err, context.Canceled) {
-		tf.snapshot.State = "canceled"
-	} else {
-		tf.snapshot.State = "failed"
-	}
-	tf.termErr = err
-	tf.snapshot.Error = err.Error()
-	tf.snapshot.AuthURL = ""
-	tf.cancel = nil
-	tf.updatedAt = time.Now().UTC()
-	tf.mu.Unlock()
-	s.pruneTerminalFlows()
-	return err
+func (s *Service) markFlowFailedOrCanceled(tf *authFlow, err error) error {
+	var resolved error
+	tf.WithLock(func(snap *FlowSnapshot, te *error, cancelFn *func(), updatedAt *time.Time) {
+		if *te != nil {
+			resolved = *te
+			return
+		}
+		if snap.State == "canceled" || errors.Is(err, context.Canceled) {
+			snap.State = "canceled"
+		} else {
+			snap.State = "failed"
+		}
+		*te = err
+		snap.Error = err.Error()
+		snap.AuthURL = ""
+		*cancelFn = nil
+		*updatedAt = time.Now().UTC()
+		resolved = err
+	})
+	s.flows.Prune(authFlowTerminalInfo)
+	return resolved
 }
 
 func normalizeProvider(provider string) string {

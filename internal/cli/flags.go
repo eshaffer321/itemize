@@ -179,8 +179,8 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 	fs.StringVar(&flags.Account, "account", "", "Amazon cookie account name (overrides AMAZON_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
 	fs.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit cookie file for amazon (overrides AMAZON_COOKIE_FILE) or homedepot (overrides HOMEDEPOT_COOKIE_FILE)")
 	fs.BoolVar(&flags.ListAccounts, "list-accounts", false, "List saved Amazon cookie accounts and exit")
-	fs.StringVar(&flags.ImportBrowserProfile, "import-browser-profile", "", "Import Amazon cookies from this Chromium/Playwright browser profile and exit")
-	fs.StringVar(&flags.PlaywrightRoot, "playwright-root", "", "Directory containing node_modules/playwright for Amazon cookie import")
+	fs.StringVar(&flags.ImportBrowserProfile, "import-browser-profile", "", "Import Amazon cookies from an isolated non-default Chromium browser profile and exit")
+	fs.StringVar(&flags.PlaywrightRoot, "playwright-root", "", "Deprecated no-op (Playwright is no longer required; will be removed in a future release)")
 	fs.BoolVar(&flags.Headless, "headless", false, "Run Amazon browser profile import headlessly")
 	fs.BoolVar(&flags.SkipAuthCheck, "skip-auth-check", false, "Skip Amazon auth validation after importing cookies")
 
@@ -195,7 +195,7 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 		fs.PrintDefaults()
 		_, _ = fmt.Fprintln(errOut)
 		_, _ = fmt.Fprintln(errOut, "Environment Variables:")
-		_, _ = fmt.Fprintln(errOut, "  MONARCH_COOKIE               Monarch browser session cookie (required)")
+		_, _ = fmt.Fprintln(errOut, "  MONARCH_COOKIE               Monarch browser session cookie override (or run 'itemize connect monarch')")
 		_, _ = fmt.Fprintln(errOut, "  OPENAI_API_KEY               OpenAI API key")
 		_, _ = fmt.Fprintln(errOut, "  OPENAI_DECISIONS_MODEL       Model override for CATEGORIZER_PROVIDER=openai-decisions")
 		_, _ = fmt.Fprintln(errOut, "  OPENAI_BASE_URL              Custom OpenAI-compatible endpoint (e.g. http://localhost:11434/v1)")
@@ -216,7 +216,7 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 		_, _ = fmt.Fprintln(errOut)
 		_, _ = fmt.Fprintln(errOut, "Provider-Specific Environment Variables:")
 		_, _ = fmt.Fprintln(errOut, "  AMAZON_ACCOUNT_NAME        Amazon cookie account name (optional)")
-		_, _ = fmt.Fprintln(errOut, "                             Run 'itemize amazon -import-browser-profile <profile-dir> -account <name>' first")
+		_, _ = fmt.Fprintln(errOut, "                             Run 'itemize connect amazon -account <name>' first")
 		_, _ = fmt.Fprintln(errOut, "  AMAZON_COOKIE_FILE         Explicit amazon-go cookie file (optional)")
 	}
 
@@ -269,8 +269,8 @@ Sync options:
 
 Advanced authentication:
   -import-browser-profile string
-                            Import cookies from a specific Chromium/Playwright profile
-  -playwright-root string   Directory containing node_modules/playwright
+                            Import cookies from a specific Chromium browser profile
+  -playwright-root string   Deprecated no-op (Playwright is no longer required)
   -cookie-file string       Explicit Amazon or Home Depot cookie file
   -headless                 Run profile import headlessly
   -skip-auth-check          Skip validation after importing cookies

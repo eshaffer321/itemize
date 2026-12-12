@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -644,7 +645,7 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 			},
 		})
 
-		total := maxTrackedTerminalFlows + 4
+		total := flowtrack.DefaultMaxTerminal + 4
 		flows := make([]*PendingFlow, 0, total)
 		for i := 0; i < total; i++ {
 			f, err := svc.StartLogin(t.Context(), "prune", LoginOptions{})
@@ -656,10 +657,7 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 			require.NoError(t, err)
 		}
 
-		svc.mu.RLock()
-		count := len(svc.flows)
-		svc.mu.RUnlock()
-		assert.LessOrEqual(t, count, maxTrackedTerminalFlows)
+		assert.LessOrEqual(t, len(svc.flows.Snapshot()), flowtrack.DefaultMaxTerminal)
 	})
 
 	t.Run("commit write ignores caller cancellation after committing transition", func(t *testing.T) {
@@ -1046,6 +1044,57 @@ func TestService_SaveActiveRecord(t *testing.T) {
 		assert.Equal(t, credentials.ProviderOpenRouter, status.Provider)
 		assert.True(t, status.HasSecret)
 	})
+}
+
+func TestService_IsolatesMonarchNonAICredentials(t *testing.T) {
+	ctx := t.Context()
+	svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+	svc.RegisterProvider(&fakeAuthProvider{
+		name:        "fakeoauth",
+		displayName: "Fake OAuth",
+	})
+
+	// Seed an AI provider ("fakeoauth") and a non-AI Monarch session cookie.
+	_, err := svc.Login(ctx, "fakeoauth", LoginOptions{NoBrowser: true})
+	require.NoError(t, err)
+	require.NoError(t, store.Set(ctx, credentials.Record{
+		Provider:      credentials.ProviderMonarch,
+		Kind:          credentials.KindSessionCookie,
+		SessionCookie: "session_id=monarch-secret; csrftoken=csrf",
+		ExpiresAt:     time.Now().Add(24 * time.Hour),
+	}))
+
+	// Status must hide Monarch while keeping registered synthetic AI providers ("fakeoauth").
+	st, err := svc.Status(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, credentials.BackendKeyring, st.Store.Backend)
+	assert.Equal(t, "fakeoauth", st.ActiveProvider)
+	require.Len(t, st.Credentials, 1)
+	assert.Equal(t, "fakeoauth", st.Credentials[0].Provider)
+
+	// SaveActiveRecord must reject Monarch / KindSessionCookie.
+	err = svc.SaveActiveRecord(ctx, credentials.Record{
+		Provider:      credentials.ProviderMonarch,
+		Kind:          credentials.KindSessionCookie,
+		SessionCookie: "session_id=monarch-secret",
+	})
+	require.ErrorIs(t, err, credentials.ErrNonAIProvider)
+
+	// Logout must refuse Monarch with an actionable pointer to `itemize disconnect monarch`
+	// and must not delete the stored Monarch cookie.
+	logoutErr := svc.Logout(ctx, credentials.ProviderMonarch)
+	require.Error(t, logoutErr)
+	assert.Contains(t, logoutErr.Error(), "itemize disconnect monarch")
+
+	monarchRec, err := store.Get(ctx, credentials.ProviderMonarch)
+	require.NoError(t, err)
+	assert.Equal(t, "session_id=monarch-secret; csrftoken=csrf", monarchRec.SessionCookie)
+
+	// Unknown AI provider names and synthetic test providers still follow normal Logout path.
+	require.NoError(t, svc.Logout(ctx, "nonexistent-ai"))
+	require.NoError(t, svc.Logout(ctx, "fakeoauth"))
+	_, err = store.Get(ctx, "fakeoauth")
+	assert.ErrorIs(t, err, credentials.ErrNotFound)
 }
 
 type syncSafeBuffer struct {

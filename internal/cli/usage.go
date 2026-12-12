@@ -55,6 +55,10 @@ Commands:
               Interactively set up an AI categorizer provider
   auth [status|login|logout]
               Manage local AI provider credentials in the OS keyring or fallback file
+  connect <target> [-account <name>] [-browser <path>] [-paste] [-timeout 5m] [-json]
+              Guided browser sign-in for Monarch or Amazon (pure-Go CDP, zero Playwright)
+  disconnect <target> [-account <name>] [-json]
+              Remove saved credentials for Monarch or an Amazon account
   help        Print this usage (also: -h, -help, --help)
   version     Print version, commit, and build date (also: -version, --version)
 
@@ -99,14 +103,14 @@ Sync Flags:
 
 Advanced Amazon Authentication:
   -import-browser-profile string
-                  Import Amazon cookies from a Chromium/Playwright profile and exit (amazon only)
+                  Import Amazon cookies from an isolated non-default Chromium profile and exit (amazon only)
   -playwright-root string
-                  Directory containing node_modules/playwright for Amazon cookie import
+                  Deprecated no-op (Playwright is no longer required)
   -headless        Run Amazon browser profile import headlessly
   -skip-auth-check Skip Amazon auth validation after importing cookies
 
 Environment Variables:
-  MONARCH_COOKIE               Monarch browser session cookie (required)
+  MONARCH_COOKIE               Monarch browser session cookie override (or run 'itemize connect monarch')
   OPENAI_API_KEY               OpenAI API key
   OPENAI_DECISIONS_MODEL       Model override for CATEGORIZER_PROVIDER=openai-decisions
   OPENAI_BASE_URL              Custom OpenAI-compatible endpoint (e.g. http://localhost:11434/v1)

@@ -1,14 +1,23 @@
 package cli
 
 import (
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
 
 func TestListAmazonAccounts_ReturnsAmazonGoCookieAccounts(t *testing.T) {
 	home := t.TempDir()
@@ -182,4 +191,56 @@ func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
 	exactNamed, err := NewAmazonProviderExact(cfgWithEnv, nil, "personal")
 	require.NoError(t, err)
 	assert.NotNil(t, exactNamed)
+
+	// Configured ~/ cookie_file expands consistently across ResolveAmazonCookiePath,
+	// ListAllAmazonAccounts discovery, and NewAmazonProviderExact provider loading.
+	cfgTilde := &config.Config{}
+	cfgTilde.Providers.Amazon.CookieFile = "~/custom-amazon.json"
+	resolvedTilde, err := ResolveAmazonCookiePath(cfgTilde, "")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, "custom-amazon.json"), resolvedTilde)
+	resolvedNamed, err := ResolveAmazonCookiePath(cfgTilde, "wife")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, ".amazon-go", "cookies-wife.json"), resolvedNamed)
+
+	// Create a valid cookie snapshot at ~/custom-amazon.json and verify discovery + provider load via HealthCheck.
+	tildeSnapshot := `{"cookies":[` +
+		`{"name":"session-id","value":"tilde-custom-session","domain":".amazon.com","path":"/"},` +
+		`{"name":"at-main","value":"tilde-custom-at","domain":".amazon.com","path":"/"},` +
+		`{"name":"ubid-main","value":"tilde-custom-ubid","domain":".amazon.com","path":"/"},` +
+		`{"name":"session-token","value":"tilde-custom-token","domain":".amazon.com","path":"/"}` +
+		`]}`
+	require.NoError(t, os.WriteFile(resolvedTilde, []byte(tildeSnapshot), 0o600))
+	allAccounts, err := ListAllAmazonAccounts(cfgTilde)
+	require.NoError(t, err)
+	assert.Contains(t, allAccounts, "", "ListAllAmazonAccounts must discover unnamed account via expanded ~/ cookie_file")
+	hasCreds, detail := HasAmazonCredentials(cfgTilde, "")
+	assert.True(t, hasCreds, detail)
+
+	var capturedCookieHeader string
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		capturedCookieHeader = req.Header.Get("Cookie")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("<html><head><title>Your Orders</title></head><body>Your Orders</body></html>")),
+			Request:    req,
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	exactTilde, err := NewAmazonProviderExact(cfgTilde, nil, "")
+	require.NoError(t, err)
+	require.NotNil(t, exactTilde)
+	require.NoError(t, exactTilde.HealthCheck(t.Context()))
+	assert.Contains(t, capturedCookieHeader, "session-id=tilde-custom-session")
+	assert.Contains(t, capturedCookieHeader, "at-main=tilde-custom-at")
+
+	// Named account "wife" must NOT inherit ~/custom-amazon.json; its own cookies-wife.json lacks essential cookies.
+	capturedCookieHeader = ""
+	exactWifeWithTildeCfg, err := NewAmazonProviderExact(cfgTilde, nil, "wife")
+	require.NoError(t, err)
+	require.Error(t, exactWifeWithTildeCfg.HealthCheck(t.Context()))
+	assert.Empty(t, capturedCookieHeader, "named account must not load unnamed cfg.CookieFile")
 }

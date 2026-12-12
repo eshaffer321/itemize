@@ -108,6 +108,10 @@ func (f *FileStore) BackendName() string {
 	return BackendFile
 }
 
+func (f *FileStore) ConfiguredFilePath() string {
+	return f.path
+}
+
 func (f *FileStore) Info(_ context.Context) StoreInfo {
 	return StoreInfo{
 		Backend: BackendFile,
@@ -115,9 +119,14 @@ func (f *FileStore) Info(_ context.Context) StoreInfo {
 	}
 }
 
-func (f *FileStore) Get(_ context.Context, provider string) (*Record, error) {
+func (f *FileStore) Get(ctx context.Context, provider string) (*Record, error) {
+	rec, _, err := f.GetWithInfo(ctx, provider)
+	return rec, err
+}
+
+func (f *FileStore) GetWithInfo(_ context.Context, provider string) (*Record, StoreInfo, error) {
 	if f.goos == osWindows {
-		return nil, ErrWindowsFileFallbackUnsupported
+		return nil, StoreInfo{}, ErrWindowsFileFallbackUnsupported
 	}
 	pathMu := lockForFilePath(f.path)
 	pathMu.Lock()
@@ -125,7 +134,11 @@ func (f *FileStore) Get(_ context.Context, provider string) (*Record, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.getUnlocked(provider)
+	rec, err := f.getUnlocked(provider)
+	if err != nil {
+		return nil, StoreInfo{}, err
+	}
+	return rec, StoreInfo{Backend: BackendFile, Path: f.path}, nil
 }
 
 func (f *FileStore) getUnlocked(provider string) (*Record, error) {
@@ -359,6 +372,9 @@ func (f *FileStore) setActiveRecordWithMeta(ctx context.Context, rec Record, met
 		return errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
+	if IsNonAIRecord(rec) {
+		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+	}
 	if meta.UpdatedAt.IsZero() {
 		meta.UpdatedAt = f.now().UTC()
 	}
@@ -551,7 +567,7 @@ func (f *FileStore) GetActive(_ context.Context) (string, error) {
 	return p, err
 }
 
-func (f *FileStore) hasState() (bool, error) {
+func (f *FileStore) hasAIState() (bool, error) {
 	if f.goos == osWindows {
 		return false, ErrWindowsFileFallbackUnsupported
 	}
@@ -568,7 +584,15 @@ func (f *FileStore) hasState() (bool, error) {
 		}
 		return false, err
 	}
-	return len(payload.Records) > 0 || normalizeProvider(payload.ActiveProvider) != "", nil
+	if active := normalizeProvider(payload.ActiveProvider); active != "" && !IsNonAIProvider(active) {
+		return true, nil
+	}
+	for _, rec := range payload.Records {
+		if !IsNonAIRecord(rec) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (f *FileStore) statusSnapshot() (records []Record, active string, activeTS time.Time, activeSeq uint64, err error) {
@@ -687,14 +711,23 @@ func (f *FileStore) SetActive(ctx context.Context, provider string) error {
 }
 
 func (f *FileStore) setActiveWithMeta(ctx context.Context, meta fileActiveMeta) error {
+	key := normalizeProvider(meta.Provider)
+	if IsNonAIProvider(key) {
+		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+	}
 	if meta.UpdatedAt.IsZero() {
 		meta.UpdatedAt = f.now().UTC()
 	}
 	return f.mutatePayload(ctx, func(payload *fileCredentialsPayload) error {
+		if key != "" {
+			if existing, ok := payload.Records[key]; ok && IsNonAIRecord(existing) {
+				return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+			}
+		}
 		if meta.Seq <= payload.ActiveSeq {
 			meta.Seq = payload.ActiveSeq + 1
 		}
-		payload.ActiveProvider = normalizeProvider(meta.Provider)
+		payload.ActiveProvider = key
 		payload.ActiveUpdatedAt = meta.UpdatedAt
 		payload.ActiveSeq = meta.Seq
 		payload.ActiveWriteID = meta.WriteID
@@ -800,13 +833,15 @@ func (f *FileStore) saveLocked(payload fileCredentialsPayload) error {
 		return fmt.Errorf("encode credentials: %w", err)
 	}
 	data = append(data, '\n')
-	return writeFileAtomic(f.path, data)
+	return WriteFileAtomic(f.path, data)
 }
 
-func writeFileAtomic(path string, data []byte) error {
+// WriteFileAtomic durably writes data to path with 0600 permissions using a
+// same-directory temp file, fsync, atomic rename, and parent-directory fsync.
+func WriteFileAtomic(path string, data []byte) error {
 	cleanPath := filepath.Clean(path)
 	dir := filepath.Dir(cleanPath)
-	if err := mkdirAllDurable(dir, 0o700); err != nil {
+	if err := MkdirAllDurable(dir, 0o700); err != nil {
 		return fmt.Errorf("prepare credentials directory %s: %w", dir, err)
 	}
 
@@ -847,7 +882,10 @@ func writeFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-func mkdirAllDurable(dir string, perm os.FileMode) error {
+// MkdirAllDurable creates any missing directory components with perm, applies
+// os.Chmod strictly to directories it creates (preserving permissions on
+// pre-existing parent directories), and fsyncs each parent directory on Unix.
+func MkdirAllDurable(dir string, perm os.FileMode) error {
 	cleanDir := filepath.Clean(dir)
 	if cleanDir == "" || cleanDir == "." {
 		return nil

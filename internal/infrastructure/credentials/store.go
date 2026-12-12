@@ -23,13 +23,14 @@ import (
 type AuthKind string
 
 const (
-	KindOAuthPKCE AuthKind = "oauth_pkce"
-	KindAPIKey    AuthKind = "api_key"
-	KindLocal     AuthKind = "local"
-	KindCLI       AuthKind = "cli"
+	KindOAuthPKCE     AuthKind = "oauth_pkce"
+	KindAPIKey        AuthKind = "api_key"
+	KindLocal         AuthKind = "local"
+	KindCLI           AuthKind = "cli"
+	KindSessionCookie AuthKind = "session_cookie"
 )
 
-// Reserved provider keys across Wave 1-3 AI backends.
+// Reserved provider keys across Wave 1-3 AI backends and non-AI connections.
 const (
 	ProviderChatGPT    = "chatgpt"
 	ProviderOpenRouter = "openrouter"
@@ -39,7 +40,24 @@ const (
 	ProviderOllama     = "ollama"
 	ProviderLMStudio   = "lmstudio"
 	ProviderAgyCLI     = "agy-cli"
+	ProviderMonarch    = "monarch"
 )
+
+// IsNonAIProvider reports whether provider belongs to a non-AI connection (such as Monarch)
+// that shares the credential store without participating in AI active-provider selection.
+func IsNonAIProvider(provider string) bool {
+	return normalizeProvider(provider) == ProviderMonarch
+}
+
+// IsNonAIRecord reports whether rec belongs to a non-AI connection (such as a
+// Monarch session cookie) that must not participate in AI provider selection.
+func IsNonAIRecord(rec Record) bool {
+	return isNonAIEntry(rec.Provider, rec.Kind)
+}
+
+func isNonAIEntry(provider string, kind AuthKind) bool {
+	return kind == KindSessionCookie || IsNonAIProvider(provider)
+}
 
 // Store backend names reported by StoreInfo and `itemize auth status`.
 const (
@@ -57,6 +75,10 @@ const (
 
 // ErrNotFound indicates that no credential exists for the requested provider.
 var ErrNotFound = errors.New("credential not found")
+
+// ErrNonAIProvider indicates an attempt to activate a non-AI credential (such as Monarch)
+// as the active AI categorizer provider.
+var ErrNonAIProvider = errors.New("non-AI credential cannot be set as active AI provider")
 
 // FallbackCleanupError indicates the credential was saved to the OS keyring,
 // but retiring the superseded fallback file copy failed (for example, due to a
@@ -90,13 +112,14 @@ const (
 	osWindows             = "windows"
 )
 
-// Record stores an AI provider credential and associated non-secret metadata.
+// Record stores a provider credential and associated non-secret metadata.
 type Record struct {
 	Provider            string    `json:"provider"`
 	Kind                AuthKind  `json:"kind"`
 	AccessToken         string    `json:"access_token,omitempty"`
 	RefreshToken        string    `json:"refresh_token,omitempty"`
 	APIKey              string    `json:"api_key,omitempty"`
+	SessionCookie       string    `json:"session_cookie,omitempty"`
 	ClientID            string    `json:"client_id,omitempty"`
 	Scopes              []string  `json:"scopes,omitempty"`
 	Model               string    `json:"model,omitempty"`
@@ -126,11 +149,12 @@ func (r Record) String() string {
 	return fmt.Sprintf("Record{provider:%q, kind:%q, has_secret:%t, model:%q}", normalizeProvider(r.Provider), r.Kind, r.HasSecret(), strings.TrimSpace(r.Model))
 }
 
-// HasSecret reports whether the record carries an API key, access token, or refresh token.
+// HasSecret reports whether the record carries an API key, OAuth token, or session cookie.
 func (r Record) HasSecret() bool {
 	return strings.TrimSpace(r.AccessToken) != "" ||
 		strings.TrimSpace(r.RefreshToken) != "" ||
-		strings.TrimSpace(r.APIKey) != ""
+		strings.TrimSpace(r.APIKey) != "" ||
+		strings.TrimSpace(r.SessionCookie) != ""
 }
 
 // Redacted returns a secret-free summary of r suitable for CLI/API/JSON output.
@@ -182,15 +206,22 @@ type RedactedStatus struct {
 	Scopes    []string  `json:"scopes,omitempty"`
 }
 
+// IsNonAI reports whether this redacted credential status belongs to a non-AI
+// connection (such as a Monarch session cookie).
+func (s RedactedStatus) IsNonAI() bool {
+	return isNonAIEntry(s.Provider, s.Kind)
+}
+
 // StoreInfo describes the credential store backend actively in use.
 type StoreInfo struct {
 	Backend string `json:"backend"`
 	Path    string `json:"path,omitempty"`
 }
 
-// Store defines Itemize's local AI credential persistence contract.
+// Store defines Itemize's local credential persistence contract.
 type Store interface {
 	Get(ctx context.Context, provider string) (*Record, error)
+	GetWithInfo(ctx context.Context, provider string) (*Record, StoreInfo, error)
 	Set(ctx context.Context, rec Record) error
 	Delete(ctx context.Context, provider string) error
 	List(ctx context.Context) ([]RedactedStatus, error)
@@ -198,6 +229,9 @@ type Store interface {
 	SetActive(ctx context.Context, provider string) error
 	BackendName() string
 	Info(ctx context.Context) StoreInfo
+	// ConfiguredFilePath returns the store's static configured file path (if any)
+	// without probing the OS keyring or performing I/O.
+	ConfiguredFilePath() string
 }
 
 // StoreOptions configures DefaultStore / NewStore behavior for production and tests.
@@ -336,6 +370,10 @@ func (s *fallbackStore) BackendName() string {
 	return s.Info(context.Background()).Backend
 }
 
+func (s *fallbackStore) ConfiguredFilePath() string {
+	return s.filePath
+}
+
 func (s *fallbackStore) Info(ctx context.Context) StoreInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -373,7 +411,7 @@ func (s *fallbackStore) infoFromKeyringHealthLocked(krHealthy bool) StoreInfo {
 	}
 	if s.usedFile {
 		if s.file != nil {
-			if has, fErr := s.file.hasState(); fErr == nil && !has {
+			if has, fErr := s.file.hasAIState(); fErr == nil && !has {
 				s.usedFile = false
 				return StoreInfo{Backend: BackendKeyring}
 			}
@@ -490,20 +528,28 @@ func (s *fallbackStore) fileStatusSnapshotLocked(_ context.Context) ([]RedactedS
 }
 
 func (s *fallbackStore) Get(ctx context.Context, provider string) (*Record, error) {
+	rec, _, err := s.GetWithInfo(ctx, provider)
+	return rec, err
+}
+
+func (s *fallbackStore) GetWithInfo(ctx context.Context, provider string) (*Record, StoreInfo, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.getWithInfoLocked(ctx, provider)
+}
 
+func (s *fallbackStore) getWithInfoLocked(ctx context.Context, provider string) (*Record, StoreInfo, error) {
 	key := normalizeProvider(provider)
 	if key == "" {
-		return nil, ErrNotFound
+		return nil, StoreInfo{}, ErrNotFound
 	}
 	if s.shouldUseFileDirectLocked() {
-		return s.getFromFileLocked(ctx, key)
+		return s.getFromFileWithInfoLocked(ctx, key)
 	}
 
 	unlockShared, lockErr := s.lockKeyringShared()
 	if lockErr != nil {
-		return s.getFromFileLocked(ctx, key)
+		return s.getFromFileWithInfoLocked(ctx, key)
 	}
 	raw, err := s.keyring.Get(ServiceName, providerKeyringUser(key))
 
@@ -511,49 +557,49 @@ func (s *fallbackStore) Get(ctx context.Context, provider string) (*Record, erro
 		var krRec Record
 		if unmarshalErr := json.Unmarshal([]byte(raw), &krRec); unmarshalErr != nil {
 			unlockShared()
-			return nil, fmt.Errorf("decode keyring credential for %q: %w", key, unmarshalErr)
+			return nil, StoreInfo{}, fmt.Errorf("decode keyring credential for %q: %w", key, unmarshalErr)
 		}
 		fileExists, statErr := s.fileExistsOrErr()
 		if statErr != nil {
 			unlockShared()
-			return nil, statErr
+			return nil, StoreInfo{}, statErr
 		}
 		if fileExists {
 			unlockFile, fLockErr := s.file.lockExclusive()
 			if fLockErr != nil {
 				unlockShared()
-				return nil, fLockErr
+				return nil, StoreInfo{}, fLockErr
 			}
 			fileRec, fileTomb, fileErr := s.file.getRecordAndTombstoneUnlocked(key)
 			unlockFile()
 			if fileErr != nil {
 				unlockShared()
-				return nil, fileErr
+				return nil, StoreInfo{}, fileErr
 			}
 			if fileTomb != nil && tombstoneMasksKeyring(*fileTomb, krRec) {
 				s.reconcileTombstonedKeyringLocked(key)
 				unlockShared()
-				return nil, ErrNotFound
+				return nil, StoreInfo{}, ErrNotFound
 			}
 			if fileRec != nil && fileRecordBeatsKeyring(*fileRec, krRec) {
 				unlockShared()
-				return fileRec, nil
+				return fileRec, StoreInfo{Backend: BackendFile, Path: s.filePath}, nil
 			}
 		}
 		unlockShared()
-		return &krRec, nil
+		return &krRec, StoreInfo{Backend: BackendKeyring}, nil
 	}
 	if errors.Is(err, ErrKeyringNotFound) {
 		fileExists, statErr := s.fileExistsOrErr()
 		if statErr != nil {
 			unlockShared()
-			return nil, statErr
+			return nil, StoreInfo{}, statErr
 		}
 		if fileExists {
 			unlockFile, fLockErr := s.file.lockExclusive()
 			if fLockErr != nil {
 				unlockShared()
-				return nil, fLockErr
+				return nil, StoreInfo{}, fLockErr
 			}
 			rec, fileTomb, fileErr := s.file.getRecordAndTombstoneUnlocked(key)
 			if fileErr == nil && rec == nil && fileTomb != nil {
@@ -562,18 +608,18 @@ func (s *fallbackStore) Get(ctx context.Context, provider string) (*Record, erro
 			unlockFile()
 			unlockShared()
 			if fileErr != nil {
-				return nil, fileErr
+				return nil, StoreInfo{}, fileErr
 			}
 			if rec != nil {
-				return rec, nil
+				return rec, StoreInfo{Backend: BackendFile, Path: s.filePath}, nil
 			}
-			return nil, ErrNotFound
+			return nil, StoreInfo{}, ErrNotFound
 		}
 		unlockShared()
-		return nil, ErrNotFound
+		return nil, StoreInfo{}, ErrNotFound
 	}
 	unlockShared()
-	return s.getFromFileLocked(ctx, key)
+	return s.getFromFileWithInfoLocked(ctx, key)
 }
 
 func (s *fallbackStore) Set(ctx context.Context, rec Record) error {
@@ -674,6 +720,9 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		return errors.New("provider cannot be empty")
 	}
 	rec.Provider = key
+	if IsNonAIRecord(rec) {
+		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+	}
 	activeTS := s.now().UTC()
 	rec.WrittenAt = activeTS
 	if rec.UpdatedAt.IsZero() {
@@ -1282,6 +1331,14 @@ func (s *fallbackStore) SetActive(ctx context.Context, provider string) error {
 
 func (s *fallbackStore) setActiveLocked(ctx context.Context, provider string) error {
 	key := normalizeProvider(provider)
+	if IsNonAIProvider(key) {
+		return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+	}
+	if key != "" {
+		if existing, _, getErr := s.getWithInfoLocked(ctx, key); getErr == nil && existing != nil && IsNonAIRecord(*existing) {
+			return fmt.Errorf("%w: %q", ErrNonAIProvider, key)
+		}
+	}
 	ts := s.now().UTC()
 	meta := fileActiveMeta{
 		Provider:  key,
@@ -1336,14 +1393,14 @@ func (s *fallbackStore) shouldUseFileDirectLocked() bool {
 	return s.forceFile || s.disableKeychain || s.keyring == nil
 }
 
-func (s *fallbackStore) getFromFileLocked(ctx context.Context, key string) (*Record, error) {
+func (s *fallbackStore) getFromFileWithInfoLocked(ctx context.Context, key string) (*Record, StoreInfo, error) {
 	if s.goos == osWindows {
-		return nil, ErrWindowsFileFallbackUnsupported
+		return nil, StoreInfo{}, ErrWindowsFileFallbackUnsupported
 	}
 	if s.file == nil {
-		return nil, ErrNotFound
+		return nil, StoreInfo{}, ErrNotFound
 	}
-	return s.file.Get(ctx, key)
+	return s.file.GetWithInfo(ctx, key)
 }
 
 func (s *fallbackStore) listFromFileLocked(ctx context.Context) ([]RedactedStatus, error) {
@@ -1376,7 +1433,9 @@ func (s *fallbackStore) writeRecordToFileLocked(ctx context.Context, rec Record,
 	if err := s.file.Set(ctx, rec); err != nil {
 		return err
 	}
-	s.usedFile = true
+	if !IsNonAIRecord(rec) {
+		s.usedFile = true
+	}
 	if rec.HasSecret() {
 		s.emitFallbackWarningLocked(cause)
 	}

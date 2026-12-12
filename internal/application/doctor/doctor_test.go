@@ -7,9 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -598,5 +600,98 @@ func TestRun_AmazonLegacyCookiesShadowsDefault(t *testing.T) {
 		assert.Equal(t, StatusOK, report.Checks[0].Status)
 		assert.NotContains(t, report.Checks[0].Detail, "duplicates")
 		assert.Empty(t, report.Checks[0].Fix)
+	})
+}
+
+func TestRun_MonarchCredentialProvenanceShadowWarningAndFixHints(t *testing.T) {
+	filter, err := targets.ParseFilter("monarch", "", true)
+	require.NoError(t, err)
+
+	t.Run("keyring source appears in detail", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					TotalCategories:        46,
+					EligibleCategories:     []categorizer.Category{{ID: "1", Name: "Groceries"}},
+					CredentialSource:       clients.CredentialSourceAuthStore,
+					CredentialStoreBackend: credentials.BackendKeyring,
+				}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusOK, report.Checks[0].Status)
+		assert.Equal(t, "46 categories (1 eligible) · source: keyring", report.Checks[0].Detail)
+	})
+
+	t.Run("expired keyring session surfaces reconnect FixHint even on error", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					CredentialSource:       clients.CredentialSourceAuthStore,
+					CredentialStoreBackend: credentials.BackendKeyring,
+					FixHint:                "run 'itemize connect monarch' to refresh your saved Monarch session",
+				}, errors.New("monarch API rejected session or failed: 401 unauthorized")
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusFail, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Fix, "itemize connect monarch")
+	})
+
+	t.Run("expired MONARCH_COOKIE env var shadowing saved store surfaces unset MONARCH_COOKIE even on error", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					CredentialSource: clients.CredentialSourceEnv,
+					ShadowWarning:    "MONARCH_COOKIE env var overrides the saved credential store session; run 'unset MONARCH_COOKIE' to use the saved session",
+					FixHint:          "run 'unset MONARCH_COOKIE' to use the saved credential store session, or run 'itemize connect monarch'",
+				}, errors.New("monarch API rejected session or failed: 401 unauthorized")
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusFail, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "unset MONARCH_COOKIE")
+		assert.Contains(t, report.Checks[0].Fix, "unset MONARCH_COOKIE")
+	})
+
+	t.Run("valid MONARCH_COOKIE env var shadowing saved store warns with unset hint", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					TotalCategories:    46,
+					EligibleCategories: []categorizer.Category{{ID: "1", Name: "Groceries"}},
+					CredentialSource:   clients.CredentialSourceEnv,
+					ShadowWarning:      "MONARCH_COOKIE env var overrides the saved credential store session; run 'unset MONARCH_COOKIE' to use the saved session",
+					FixHint:            "run 'unset MONARCH_COOKIE' to use the saved Monarch session",
+				}, nil
+			},
+		}, Options{Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusWarn, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "source: env")
+		assert.Contains(t, report.Checks[0].Detail, "unset MONARCH_COOKIE")
+		assert.Contains(t, report.Checks[0].Fix, "unset MONARCH_COOKIE")
+	})
+
+	t.Run("offline check warns when saved Monarch store session ExpiresAt is in the past", func(t *testing.T) {
+		report, err := Run(context.Background(), &config.Config{}, Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+				return MonarchStatus{
+					CredentialSource:       clients.CredentialSourceAuthStore,
+					CredentialStoreBackend: credentials.BackendKeyring,
+					ExpiresAt:              time.Now().UTC().Add(-time.Hour),
+				}, nil
+			},
+		}, Options{Offline: true, Filter: filter})
+		require.NoError(t, err)
+		require.Len(t, report.Checks, 1)
+		assert.Equal(t, StatusWarn, report.Checks[0].Status)
+		assert.Contains(t, report.Checks[0].Detail, "saved session expired (offline)")
+		assert.Contains(t, report.Checks[0].Detail, "source: keyring")
+		assert.Contains(t, report.Checks[0].Fix, "itemize connect monarch")
 	})
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -36,10 +38,12 @@ const (
 	bothKeysWarningMsg            = "both OPENAI_API_KEY and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
 	baseURLAndAnthropicWarningMsg = "both OPENAI_BASE_URL and ANTHROPIC_API_KEY are set; defaulting to openai. Set CATEGORIZER_PROVIDER=anthropic to pick Claude."
 
-	// MonarchCookieFixHint is the actionable instruction shown when Monarch rejects MONARCH_COOKIE.
-	MonarchCookieFixHint = "copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE"
-	// MonarchCookieSetHint is shown when MONARCH_COOKIE is unset.
-	MonarchCookieSetHint = `export MONARCH_COOKIE="sessionid=...; csrftoken=..."`
+	// MonarchCookieFixHint is the actionable instruction shown when Monarch rejects the active session cookie.
+	MonarchCookieFixHint = "run 'itemize connect monarch' (or copy a fresh Cookie header from app.monarch.com GraphQL requests into MONARCH_COOKIE)"
+	// MonarchCookieSetHint is shown when no Monarch session cookie is configured.
+	MonarchCookieSetHint = `run 'itemize connect monarch' (or set MONARCH_COOKIE="session_id=...; csrftoken=...")`
+	// MonarchSavedSessionFixHint is shown when a credential-store Monarch session is expired or rejected.
+	MonarchSavedSessionFixHint = "run 'itemize connect monarch' to refresh your saved Monarch session"
 )
 
 // ErrMonarchAuth indicates that Monarch rejected the configured session cookie
@@ -122,10 +126,11 @@ type Clients struct {
 type ClientOptions struct {
 	Cache  categorizer.Cache
 	Logger *slog.Logger
+	Store  credentials.Store
 }
 
 // NewClientsWithOptions builds Monarch and categorizer clients with optional
-// persistent cache and structured logger injection.
+// persistent cache, credential store, and structured logger injection.
 func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, error) {
 	if cfg == nil {
 		cfg = &config.Config{}
@@ -139,12 +144,17 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 		logger = slog.Default()
 	}
 
-	mClient, err := NewMonarchClient(cfg, opts.Logger)
+	store := opts.Store
+	if store == nil {
+		store = credentials.DefaultStore(logger)
+	}
+
+	mClient, err := NewMonarchClientWithStore(cfg, store, opts.Logger)
 	if err != nil {
 		return nil, err
 	}
 
-	backend, warnings, _, err := SelectBackend(cfg, logger)
+	backend, warnings, _, err := SelectBackendWithStore(cfg, store, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -245,21 +255,159 @@ func EligibleCategories(categories []*monarch.TransactionCategory, excluded []st
 	return result
 }
 
-// NewMonarchClient authenticates with a browser-copied session cookie. Monarch
-// no longer accepts the legacy bearer token (MONARCH_TOKEN), so a cookie is
-// required. See README for how to copy MONARCH_COOKIE.
-func NewMonarchClient(cfg *config.Config, baseLogger *slog.Logger) (*monarch.Client, error) {
-	cookie := cfg.GetAPIKey(cfg.Monarch.Cookie, "MONARCH_COOKIE")
+// MonarchCookieResolution describes a resolved Monarch session cookie and its precedence source.
+type MonarchCookieResolution struct {
+	Cookie            string
+	Source            string    // CredentialSourceEnv | CredentialSourceConfig | CredentialSourceAuthStore | ""
+	ExpiresAt         time.Time // populated when Source == CredentialSourceAuthStore and recorded
+	StoreInfo         credentials.StoreInfo
+	HasConfigOverride bool // true when cfg.Monarch.Cookie is also set (relevant when Source == env)
+}
+
+// ResolveMonarchCookieWithStore resolves the Monarch session cookie following
+// env (MONARCH_COOKIE) > config.yaml (monarch.cookie) > credentials.Store precedence.
+// Non-NotFound store errors fail closed rather than looking like a missing cookie.
+func ResolveMonarchCookieWithStore(cfg *config.Config, store credentials.Store) (MonarchCookieResolution, error) {
+	cfgCookie := ""
+	if cfg != nil {
+		cfgCookie = strings.TrimSpace(cfg.Monarch.Cookie)
+	}
+	if envCookie := strings.TrimSpace(os.Getenv("MONARCH_COOKIE")); envCookie != "" {
+		return MonarchCookieResolution{
+			Cookie:            envCookie,
+			Source:            CredentialSourceEnv,
+			HasConfigOverride: cfgCookie != "",
+		}, nil
+	}
+	if cfgCookie != "" {
+		return MonarchCookieResolution{
+			Cookie:            cfgCookie,
+			Source:            CredentialSourceConfig,
+			HasConfigOverride: true,
+		}, nil
+	}
+	if store == nil {
+		return MonarchCookieResolution{}, nil
+	}
+	rec, info, err := store.GetWithInfo(context.Background(), credentials.ProviderMonarch)
+	if err != nil {
+		if errors.Is(err, credentials.ErrNotFound) {
+			return MonarchCookieResolution{}, nil
+		}
+		return MonarchCookieResolution{}, fmt.Errorf("read Monarch credential from store: %w", err)
+	}
+	if rec == nil || strings.TrimSpace(rec.SessionCookie) == "" {
+		return MonarchCookieResolution{}, nil
+	}
+	return MonarchCookieResolution{
+		Cookie:    strings.TrimSpace(rec.SessionCookie),
+		Source:    CredentialSourceAuthStore,
+		ExpiresAt: rec.ExpiresAt,
+		StoreInfo: info,
+	}, nil
+}
+
+// MonarchShadowWarningForResolution formats the actionable warning when res's
+// env or config source shadows a saved credential-store Monarch session.
+func MonarchShadowWarningForResolution(res MonarchCookieResolution) string {
+	switch res.Source {
+	case CredentialSourceEnv:
+		if res.HasConfigOverride {
+			return "MONARCH_COOKIE env var and monarch.cookie in config.yaml override the saved credential store session; run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved session"
+		}
+		return "MONARCH_COOKIE env var overrides the saved credential store session; run 'unset MONARCH_COOKIE' to use the saved session"
+	case CredentialSourceConfig:
+		return "monarch.cookie in config.yaml overrides the saved credential store session; remove monarch.cookie from config.yaml to use the saved session"
+	default:
+		return ""
+	}
+}
+
+// MonarchShadowFixHint returns the actionable fix hint when a valid env or
+// config Monarch cookie shadows a saved credential-store session.
+func MonarchShadowFixHint(res MonarchCookieResolution, shadowWarning string) string {
+	if shadowWarning == "" {
+		return ""
+	}
+	switch res.Source {
+	case CredentialSourceEnv:
+		if res.HasConfigOverride {
+			return "run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved Monarch session"
+		}
+		return "run 'unset MONARCH_COOKIE' to use the saved Monarch session"
+	case CredentialSourceConfig:
+		return "remove monarch.cookie from config.yaml to use the saved Monarch session"
+	default:
+		return ""
+	}
+}
+
+// MonarchAuthFailHint returns the actionable recovery hint when Monarch
+// rejects the active cookie, accounting for env/config shadowing.
+func MonarchAuthFailHint(res MonarchCookieResolution, shadowWarning string) string {
+	if shadowHint := MonarchShadowFixHint(res, shadowWarning); shadowHint != "" {
+		return shadowHint + ", or run 'itemize connect monarch'"
+	}
+	if res.Source == CredentialSourceAuthStore {
+		return MonarchSavedSessionFixHint
+	}
+	return MonarchCookieFixHint
+}
+
+// MonarchShadowWarning returns an actionable warning when an env var or config.yaml
+// Monarch cookie overrides a saved Monarch session in store, or "" if no shadowing exists.
+func MonarchShadowWarning(ctx context.Context, res MonarchCookieResolution, store credentials.Store) string {
+	if store == nil || (res.Source != CredentialSourceEnv && res.Source != CredentialSourceConfig) {
+		return ""
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rec, _, err := store.GetWithInfo(ctx, credentials.ProviderMonarch)
+	if err != nil || rec == nil || strings.TrimSpace(rec.SessionCookie) == "" {
+		return ""
+	}
+	return MonarchShadowWarningForResolution(res)
+}
+
+// NewMonarchClientFromCookie constructs a monarch-go client from an already-resolved cookie.
+func NewMonarchClientFromCookie(cookie string, baseLogger *slog.Logger) (*monarch.Client, error) {
+	cookie = strings.TrimSpace(cookie)
 	if cookie == "" {
-		return nil, fmt.Errorf("monarch cookie not set: set MONARCH_COOKIE (or monarch.cookie in config.yaml) to your browser session cookie; MONARCH_TOKEN is no longer supported")
+		return nil, ErrMissingMonarchCookie()
 	}
 	if baseLogger != nil {
 		return monarch.NewClient(&monarch.ClientOptions{
 			Cookie: cookie,
-			Logger: baseLogger.With("system", "monarch"),
+			Logger: logging.WithSystem(baseLogger, "monarch"),
 		})
 	}
 	return monarch.NewClientWithCookie(cookie)
+}
+
+// ErrMissingMonarchCookie returns the standard missing-cookie error reusing MonarchCookieSetHint.
+func ErrMissingMonarchCookie() error {
+	return fmt.Errorf("monarch cookie not set: %s (or set monarch.cookie in config.yaml); MONARCH_TOKEN is no longer supported", MonarchCookieSetHint)
+}
+
+// NewMonarchClientWithStore authenticates with a Monarch session cookie resolved
+// from MONARCH_COOKIE env > config.yaml > store.
+func NewMonarchClientWithStore(cfg *config.Config, store credentials.Store, baseLogger *slog.Logger) (*monarch.Client, error) {
+	res, err := ResolveMonarchCookieWithStore(cfg, store)
+	if err != nil {
+		return nil, err
+	}
+	if res.Cookie == "" {
+		return nil, ErrMissingMonarchCookie()
+	}
+	return NewMonarchClientFromCookie(res.Cookie, baseLogger)
+}
+
+// NewMonarchClient authenticates with a Monarch session cookie resolved from
+// MONARCH_COOKIE env > config.yaml > default credential store. Monarch no longer
+// accepts the legacy bearer token (MONARCH_TOKEN).
+func NewMonarchClient(cfg *config.Config, baseLogger *slog.Logger) (*monarch.Client, error) {
+	return NewMonarchClientWithStore(cfg, credentials.DefaultStore(baseLogger), baseLogger)
 }
 
 // ValidateOpenAIBaseURL validates an optional OPENAI_BASE_URL value without

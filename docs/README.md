@@ -14,6 +14,7 @@
 For build setup, git hooks, and pull request workflow, start with [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 - **[Architecture](architecture.md)** — Layered package layout (`cli -> application -> domain <- adapters -> infrastructure`) and dependency boundaries.
+- **[Guided Browser Connect Design](design-guided-browser-connect.md)** — Pure-Go `--remote-debugging-pipe` CDP engine (`browserauth`), `connect.Service` lifecycle & commit barrier, and Wave 1/2 connectors (`monarch`, `amazon`, etc.).
 - **[Categorization Backend Abstraction Plan](design-categorization-backends.md)** — Provider-agnostic `Backend` contract, `DiagnosticBackend` registry, OpenAI Decisions adapter, and future Jev/Clef/Rules-only blueprints.
 - **[Adding Providers](adding-providers.md)** — Step-by-step walkthrough for implementing `providers.OrderProvider` for a new retailer.
 - **[Deduplication Safety](deduplication-safety.md)** — How SQLite order tracking prevents duplicate splits and safe `-force` usage.
