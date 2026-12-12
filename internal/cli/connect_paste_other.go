@@ -8,6 +8,8 @@ import (
 	"io"
 )
 
+const connectPasteEOFHint = "Ctrl-D"
+
 func readConnectPasteInput(
 	ctx context.Context,
 	in io.Reader,

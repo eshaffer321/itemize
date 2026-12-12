@@ -54,6 +54,7 @@ type Request struct {
 	Headless       bool          // CLI-only (amazon -import-browser-profile -headless)
 	PasteInput     string        // non-empty => skip browser and parse pasted Cookie/cURL
 	SkipValidation bool          // CLI-only (legacy amazon -skip-auth-check)
+	ForDisconnect  bool          // internal: set by Service.Disconnect so NormalizeAccount matches Disconnect target
 	Timeout        time.Duration // default 5m
 	OnStatus       func(StatusEvent)
 }
@@ -328,10 +329,16 @@ func (s *Service) Wait(ctx context.Context, flowID string) (*ConnectionSummary, 
 			if state != StateCommitting && state != StateCompleted {
 				return nil, ctx.Err()
 			}
-			// A credential commit is already in progress or completed; wait for the
-			// detached bounded commit write to finish rather than falsely reporting
-			// cancellation after persisting credentials.
-			<-tf.done
+			// A credential commit is already in progress or completed; wait (bounded
+			// by commitWriteTimeout) for the detached commit write to settle rather
+			// than falsely reporting cancellation after persisting credentials.
+			timer := time.NewTimer(commitWriteTimeout)
+			defer timer.Stop()
+			select {
+			case <-tf.done:
+			case <-timer.C:
+				return nil, ctx.Err()
+			}
 		}
 	}
 
@@ -425,8 +432,9 @@ func (s *Service) Disconnect(ctx context.Context, target, account string) error 
 	}
 
 	normKey, err := connector.NormalizeAccount(Request{
-		Target:  normTarget,
-		Account: account,
+		Target:        normTarget,
+		Account:       account,
+		ForDisconnect: true,
 	})
 	if err != nil {
 		return err

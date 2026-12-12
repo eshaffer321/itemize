@@ -1523,10 +1523,10 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		assert.NoError(t, aErr)
 		assert.Empty(t, aRes)
 
-		// mkdirAllDurable fails cleanly if an ancestor component is a regular file.
+		// MkdirAllDurable fails cleanly if an ancestor component is a regular file.
 		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
 		require.NoError(t, os.WriteFile(blockingFile, []byte("x"), 0o600))
-		require.Error(t, mkdirAllDurable(filepath.Join(blockingFile, "sub"), 0o700))
+		require.Error(t, MkdirAllDurable(filepath.Join(blockingFile, "sub"), 0o700))
 
 		// Keyring Set after a prior outage Delete cleanly clears any leftover file tombstone.
 		kr2 := NewMemoryKeyring()

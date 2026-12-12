@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -272,6 +273,7 @@ func TestCDPClient_FrameCapEnforced(t *testing.T) {
 
 	err = client.Call(t.Context(), "Browser.getVersion", nil, nil)
 	require.ErrorIs(t, err, ErrFrameTooLarge)
+	require.ErrorIs(t, err, ErrTransportClosed)
 }
 
 func TestCDPClient_GetCookiesFallbackWithoutRuntimeEnable(t *testing.T) {
@@ -532,6 +534,28 @@ func TestSession_CloseVerifiesProcessGroupShutdownBeforeDeletingOwnedProfile(t *
 		assert.True(t, killSent, "expected SIGKILL escalation")
 		assert.FileExists(t, marker, "owned profile must not be deleted while process group is still alive")
 	})
+
+	t.Run("reports unconfirmed group exit on persistent profile without deleting caller profile", func(t *testing.T) {
+		dir := t.TempDir()
+		marker := filepath.Join(dir, "keep")
+		require.NoError(t, os.WriteFile(marker, []byte("x"), 0o600))
+		done := make(chan struct{})
+		close(done)
+
+		sess := &Session{
+			profileDir:     dir,
+			ownsProfileDir: false,
+			pid:            4244,
+			done:           done,
+			closeGrace:     20 * time.Millisecond,
+			groupAlive:     func() bool { return true },
+			killGroup:      func(bool) {},
+		}
+		err := sess.Close()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "did not exit cleanly")
+		assert.FileExists(t, marker)
+	})
 }
 
 func TestCleanStaleChromiumSingletons_PortableNoOp(t *testing.T) {
@@ -730,6 +754,36 @@ func TestLaunch_PipeHandshakeStderrSaturationOwnsProfileAndTeardown(t *testing.T
 			t.Fatal("expected process to exit after process-group termination")
 		}
 		assert.FileExists(t, marker, "persistent ProfileDir must never be deleted on Close")
+	})
+
+	t.Run("concurrent persistent launch on same ProfileDir fails cleanly with procguard.ErrLocked", func(t *testing.T) {
+		profileDir := filepath.Join(t.TempDir(), "contended-profile")
+		sess, err := Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "normal"),
+			ProfileDir: profileDir,
+			Ephemeral:  false,
+			ReadyWait:  15 * time.Second,
+		})
+		require.NoError(t, err)
+
+		_, err2 := Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "normal"),
+			ProfileDir: profileDir,
+			Ephemeral:  false,
+			ReadyWait:  5 * time.Second,
+		})
+		require.ErrorIs(t, err2, procguard.ErrLocked)
+
+		require.NoError(t, sess.Close())
+		// After Close releases the profile lease, a subsequent launch succeeds.
+		sess3, err3 := Launch(t.Context(), LaunchOptions{
+			BinaryPath: makeMockChromeWrapper(t, "normal"),
+			ProfileDir: profileDir,
+			Ephemeral:  false,
+			ReadyWait:  15 * time.Second,
+		})
+		require.NoError(t, err3)
+		require.NoError(t, sess3.Close())
 	})
 
 	t.Run("early exit fails immediately during ReadyWait with stderr context", func(t *testing.T) {

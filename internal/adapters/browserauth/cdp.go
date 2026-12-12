@@ -32,6 +32,11 @@ const (
 // ErrFrameTooLarge indicates a CDP pipe message exceeded maxCDPMessageBytes.
 var ErrFrameTooLarge = errors.New("CDP pipe message exceeds maximum size")
 
+// ErrTransportClosed indicates the CDP debugging pipe permanently closed due to
+// a non-EOF transport error (such as ErrFrameTooLarge) while the browser may
+// still be running.
+var ErrTransportClosed = errors.New("CDP debugging pipe closed")
+
 // CDPError represents a protocol-level JSON-RPC error returned by Chromium.
 type CDPError struct {
 	Code    int    `json:"code"`
@@ -452,7 +457,7 @@ func (c *CDPClient) readLoop() {
 			if errors.Is(err, io.EOF) || isClosedPipeErr(err) {
 				c.failAllPending(ErrBrowserClosed)
 			} else {
-				c.failAllPending(err)
+				c.failAllPending(fmt.Errorf("%w: %w", ErrTransportClosed, err))
 			}
 			return
 		}

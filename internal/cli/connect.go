@@ -212,7 +212,7 @@ func RunConnectCommand(
 		pasteDeadline := time.Now().Add(timeout)
 		pasteCtx, pasteCancel := context.WithDeadline(sigCtx, pasteDeadline)
 		rawPaste, readErr := readConnectPasteInput(pasteCtx, in, isTerm(in), maxConnectPasteBytes, func() {
-			_, _ = fmt.Fprintln(errOut, "Paste your Cookie header or DevTools 'Copy as cURL' command (input hidden), then press Ctrl-D:")
+			_, _ = fmt.Fprintf(errOut, "Paste your Cookie header or DevTools 'Copy as cURL' command (input hidden), then press %s:\n", connectPasteEOFHint)
 		})
 		pasteCancel()
 		if readErr != nil {

@@ -1141,6 +1141,56 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		assert.Contains(t, stderr, "Error: Amazon authentication failed: profile missing")
 		assert.False(t, capCalled)
 	})
+
+	t.Run("amazon setup and import do not let cfg CookieFile hijack named accounts", func(t *testing.T) {
+		cfgWithCookie := func() *config.Config {
+			cfg := &config.Config{}
+			cfg.Providers.Amazon.CookieFile = "/configured/default-amazon.json"
+			return cfg
+		}
+
+		// 1. Named import omits cfg.Providers.Amazon.CookieFile so it writes ~/.amazon-go/cookies-wife.json.
+		var gotImportOpts AmazonImportOptions
+		rImport := newTestRouter(t, RouterDeps{
+			LoadConfig: cfgWithCookie,
+			RunAmazonImport: func(_ context.Context, _ *config.Config, opts AmazonImportOptions) error {
+				gotImportOpts = opts
+				return nil
+			},
+		})
+		code, _, stderr := runTestCLI(t, rImport, []string{"amazon", "-import-browser-profile", "/tmp/prof", "-account", "wife"}, "")
+		assert.Equal(t, 0, code, stderr)
+		assert.Equal(t, "wife", gotImportOpts.Account)
+		assert.Empty(t, gotImportOpts.CookieFile, "configured CookieFile must not override named account import")
+
+		// 2. Unnamed import falls back to cfg.Providers.Amazon.CookieFile.
+		gotImportOpts = AmazonImportOptions{}
+		code, _, stderr = runTestCLI(t, rImport, []string{"amazon", "-import-browser-profile", "/tmp/prof"}, "")
+		assert.Equal(t, 0, code, stderr)
+		assert.Empty(t, gotImportOpts.Account)
+		assert.Equal(t, "/configured/default-amazon.json", gotImportOpts.CookieFile)
+
+		// 3. Explicit -cookie-file overrides even when a named account is passed.
+		gotImportOpts = AmazonImportOptions{}
+		code, _, stderr = runTestCLI(t, rImport, []string{"amazon", "-import-browser-profile", "/tmp/prof", "-account", "wife", "-cookie-file", "/explicit/override.json"}, "")
+		assert.Equal(t, 0, code, stderr)
+		assert.Equal(t, "wife", gotImportOpts.Account)
+		assert.Equal(t, "/explicit/override.json", gotImportOpts.CookieFile)
+
+		// 4. amazon setup -account wife does not inherit cfg.Providers.Amazon.CookieFile.
+		var gotSetupOpts AmazonImportOptions
+		rSetup := newTestRouter(t, RouterDeps{
+			LoadConfig: cfgWithCookie,
+			RunAmazonSetup: func(_ context.Context, _ *config.Config, opts AmazonImportOptions) error {
+				gotSetupOpts = opts
+				return nil
+			},
+		})
+		code, _, stderr = runTestCLI(t, rSetup, []string{"amazon", "setup", "-account", "wife"}, "")
+		assert.Equal(t, 0, code, stderr)
+		assert.Equal(t, "wife", gotSetupOpts.Account)
+		assert.Empty(t, gotSetupOpts.CookieFile, "configured CookieFile must not override named amazon setup")
+	})
 }
 
 func TestRouter_TargetSubcommands(t *testing.T) {

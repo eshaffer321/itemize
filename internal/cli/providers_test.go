@@ -182,4 +182,14 @@ func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
 	exactNamed, err := NewAmazonProviderExact(cfgWithEnv, nil, "personal")
 	require.NoError(t, err)
 	assert.NotNil(t, exactNamed)
+
+	// Configured ~/ cookie_file expands consistently for unnamed account and is ignored for named accounts.
+	cfgTilde := &config.Config{}
+	cfgTilde.Providers.Amazon.CookieFile = "~/custom-amazon.json"
+	resolvedTilde, err := ResolveAmazonCookiePath(cfgTilde, "")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, "custom-amazon.json"), resolvedTilde)
+	resolvedNamed, err := ResolveAmazonCookiePath(cfgTilde, "wife")
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(home, ".amazon-go", "cookies-wife.json"), resolvedNamed)
 }

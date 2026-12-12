@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +21,7 @@ import (
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -143,6 +146,33 @@ func (c *MonarchConnector) Connect(
 	return c.connectBrowser(ctx, req, emit, commit)
 }
 
+func (c *MonarchConnector) acquireCrossProcessLease(operation string) (*procguard.Guard, error) {
+	lockTarget, err := monarchConnectLockTarget(c.store)
+	if err != nil {
+		return nil, err
+	}
+	if err := credentials.MkdirAllDurable(filepath.Dir(lockTarget), 0o700); err != nil {
+		return nil, fmt.Errorf("create Monarch connect lock directory: %w", err)
+	}
+	return procguard.TryAcquire(lockTarget, operation)
+}
+
+func monarchConnectLockTarget(store credentials.Store) (string, error) {
+	if store != nil {
+		if path := strings.TrimSpace(store.Info(context.Background()).Path); path != "" {
+			return filepath.Join(filepath.Dir(path), "connect-monarch"), nil
+		}
+	}
+	if envFile := strings.TrimSpace(os.Getenv("ITEMIZE_CREDENTIALS_FILE")); envFile != "" {
+		return filepath.Join(filepath.Dir(envFile), "connect-monarch"), nil
+	}
+	defFile, err := credentials.DefaultCredentialsPath()
+	if err != nil {
+		return "", fmt.Errorf("resolve Monarch connect lock path: %w", err)
+	}
+	return filepath.Join(filepath.Dir(defFile), "connect-monarch"), nil
+}
+
 func (c *MonarchConnector) connectPaste(
 	ctx context.Context,
 	req appconnect.Request,
@@ -156,6 +186,12 @@ func (c *MonarchConnector) connectPaste(
 	if err != nil {
 		return nil, err
 	}
+
+	lease, err := c.acquireCrossProcessLease("connect monarch")
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Release()
 
 	emit(appconnect.StateValidating, "Validating pasted Monarch session...")
 	catCount, err := c.validateCookie(ctx, cookieHeader)
@@ -172,6 +208,12 @@ func (c *MonarchConnector) connectBrowser(
 	emit func(state, msg string),
 	commit appconnect.CommitFunc,
 ) (*appconnect.ConnectionSummary, error) {
+	lease, err := c.acquireCrossProcessLease("connect monarch")
+	if err != nil {
+		return nil, err
+	}
+	defer lease.Release()
+
 	emit(appconnect.StateStarting, "Launching browser for Monarch sign-in...")
 	sess, err := c.launchBrowser(ctx, browserauth.LaunchOptions{
 		BinaryPath: req.BrowserPath,
@@ -216,6 +258,9 @@ func (c *MonarchConnector) connectBrowser(
 			if isSessionClosed(sess, err) {
 				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
 			}
+			if errors.Is(err, browserauth.ErrTransportClosed) {
+				return nil, err
+			}
 			continue
 		}
 		if !hasAuthenticatedMonarchPage(targets) {
@@ -226,6 +271,9 @@ func (c *MonarchConnector) connectBrowser(
 		if err != nil {
 			if isSessionClosed(sess, err) {
 				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+			}
+			if errors.Is(err, browserauth.ErrTransportClosed) {
+				return nil, err
 			}
 			continue
 		}
@@ -255,43 +303,48 @@ func (c *MonarchConnector) connectBrowser(
 			continue
 		}
 
+		// Close the ephemeral browser before entering StateCommitting so Wait
+		// reports the settled credential write without blocking on teardown.
+		_ = sess.Close()
 		summary, err := c.persistMonarchCookie(ctx, cookieHeader, expiresAt, catCount, count, commit)
 		if err != nil {
 			return nil, err
 		}
-		_ = sess.Close()
 		return summary, nil
 	}
 }
 
 func (c *MonarchConnector) persistMonarchCookie(
-	ctx context.Context,
+	_ context.Context,
 	cookieHeader string,
 	expiresAt time.Time,
 	catCount int,
 	cookieCount int,
 	commit appconnect.CommitFunc,
 ) (*appconnect.ConnectionSummary, error) {
+	// Determine env/config shadowing up front from configuration without
+	// depending on post-commit store reads after the write settles.
+	shadowWarning := monarchPostSaveShadowWarning(c.cfg)
+
 	rec := credentials.Record{
 		Provider:      credentials.ProviderMonarch,
 		Kind:          credentials.KindSessionCookie,
 		SessionCookie: cookieHeader,
 		ExpiresAt:     expiresAt,
 	}
+	var storeInfo credentials.StoreInfo
 	if err := commit(func(writeCtx context.Context) error {
-		return c.store.Set(writeCtx, rec)
+		if err := c.store.Set(writeCtx, rec); err != nil {
+			return err
+		}
+		if _, info, infoErr := c.store.GetWithInfo(writeCtx, credentials.ProviderMonarch); infoErr == nil {
+			storeInfo = info
+		} else {
+			storeInfo = c.store.Info(writeCtx)
+		}
+		return nil
 	}); err != nil {
 		return nil, err
-	}
-
-	_, storeInfo, infoErr := c.store.GetWithInfo(ctx, credentials.ProviderMonarch)
-	if infoErr != nil {
-		storeInfo = c.store.Info(ctx)
-	}
-
-	shadowWarning := ""
-	if res, resErr := clients.ResolveMonarchCookieWithStore(c.cfg, c.store); resErr == nil {
-		shadowWarning = clients.MonarchShadowWarning(ctx, res, c.store)
 	}
 
 	details := map[string]any{
@@ -310,10 +363,31 @@ func (c *MonarchConnector) persistMonarchCookie(
 	}, nil
 }
 
+func monarchPostSaveShadowWarning(cfg *config.Config) string {
+	hasEnv := strings.TrimSpace(os.Getenv("MONARCH_COOKIE")) != ""
+	hasCfg := cfg != nil && strings.TrimSpace(cfg.Monarch.Cookie) != ""
+	switch {
+	case hasEnv && hasCfg:
+		return "MONARCH_COOKIE env var and monarch.cookie in config.yaml override the saved credential store session; run 'unset MONARCH_COOKIE' and remove monarch.cookie from config.yaml to use the saved session"
+	case hasEnv:
+		return "MONARCH_COOKIE env var overrides the saved credential store session; run 'unset MONARCH_COOKIE' to use the saved session"
+	case hasCfg:
+		return "monarch.cookie in config.yaml overrides the saved credential store session; remove monarch.cookie from config.yaml to use the saved session"
+	default:
+		return ""
+	}
+}
+
 func (c *MonarchConnector) Disconnect(ctx context.Context, account string) error {
 	if strings.TrimSpace(account) != "" {
 		return appconnect.ErrAccountUnsupported
 	}
+	lease, err := c.acquireCrossProcessLease("disconnect monarch")
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+
 	if _, err := c.store.Get(ctx, credentials.ProviderMonarch); err != nil {
 		if errors.Is(err, credentials.ErrNotFound) {
 			return appconnect.ErrNotConnected

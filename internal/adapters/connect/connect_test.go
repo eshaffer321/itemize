@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -22,6 +23,7 @@ import (
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -100,9 +102,11 @@ func (f *fakeBrowserSession) Close() error {
 
 func newTestCredStore(t *testing.T) credentials.Store {
 	t.Helper()
+	filePath := filepath.Join(t.TempDir(), "credentials.json")
+	t.Setenv("ITEMIZE_CREDENTIALS_FILE", filePath)
 	return credentials.NewStore(credentials.StoreOptions{
 		Keyring:    credentials.NewMemoryKeyring(),
-		FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
+		FilePath:   filePath,
 		GOOS:       "darwin",
 		WarnWriter: io.Discard,
 	})
@@ -731,7 +735,10 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 				},
 			), nil
 		}
-		snapPoll, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "polltest", SkipValidation: true})
+		conn.validateCookies = func(cookies []*amazon.Cookie, _ amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
+			return cookies, nil
+		}
+		snapPoll, err := svc.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "polltest"})
 		require.NoError(t, err)
 		sumPoll, err := svc.Wait(t.Context(), snapPoll.ID)
 		require.NoError(t, err)
@@ -858,14 +865,173 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		require.NoError(t, svc.Disconnect(t.Context(), TargetAmazon, "wife"))
 		assert.NoFileExists(t, sumWife.StorageLocation)
 
-		// 5. Legacy-only cookies.json without cfg.CookieFile is disconnected by default Disconnect.
+		// 5. Legacy-only cookies.json: explicit named "default" must NOT delete it,
+		// while unnamed "" disconnect locks the legacy cookies.json key and deletes it.
 		connNoCfg := NewAmazonConnector(&config.Config{}, discardLogger())
 		legacyPath := filepath.Join(home, ".amazon-go", "cookies.json")
 		require.NoError(t, os.MkdirAll(filepath.Dir(legacyPath), 0o700))
 		require.NoError(t, os.WriteFile(legacyPath, []byte(`{"cookies":[]}`), 0o600))
-		require.NoError(t, connNoCfg.Disconnect(t.Context(), "default"))
-		assert.NoFileExists(t, legacyPath)
 		assert.ErrorIs(t, connNoCfg.Disconnect(t.Context(), "default"), appconnect.ErrNotConnected)
+		assert.FileExists(t, legacyPath, "explicit -account default must not delete separate unnamed legacy cookies.json")
+
+		discKey, err := connNoCfg.NormalizeAccount(appconnect.Request{Target: TargetAmazon, ForDisconnect: true})
+		require.NoError(t, err)
+		assert.Equal(t, "file:"+filepath.Clean(legacyPath), discKey, "unnamed disconnect must lock legacy cookies.json")
+
+		require.NoError(t, connNoCfg.Disconnect(t.Context(), ""))
+		assert.NoFileExists(t, legacyPath)
+		assert.ErrorIs(t, connNoCfg.Disconnect(t.Context(), ""), appconnect.ErrNotConnected)
+	})
+
+	t.Run("tilde cookie_file, expired refreshed cookies, terminal transport errors, skip-auth-check, and cross-process leases", func(t *testing.T) {
+		home := setTestHome(t)
+
+		// 1. Tilde-prefixed cfg.Providers.Amazon.CookieFile expands consistently across Connect, Status, and Disconnect.
+		cfgTilde := &config.Config{
+			Providers: config.ProvidersConfig{
+				Amazon: config.AmazonConfig{CookieFile: "~/custom-amz.json"},
+			},
+		}
+		expandedCustom := filepath.Join(home, "custom-amz.json")
+		validCookies := []browserauth.Cookie{
+			{Name: "session-id", Value: "sid", Domain: ".amazon.com"},
+			{Name: "at-main", Value: "at", Domain: ".amazon.com"},
+			{Name: "ubid-main", Value: "ubid", Domain: ".amazon.com"},
+			{Name: "session-token", Value: "tok", Domain: ".amazon.com"},
+		}
+		connTilde := NewAmazonConnector(cfgTilde, discardLogger())
+		connTilde.pollInterval = 2 * time.Millisecond
+		connTilde.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(
+				browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/your-orders/orders", Title: "Your Orders"}},
+					cookies: validCookies,
+				},
+			), nil
+		}
+		connTilde.validateCookies = func(cookies []*amazon.Cookie, _ amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
+			return cookies, nil
+		}
+		svcTilde := appconnect.NewService(discardLogger())
+		svcTilde.Register(connTilde)
+		snapT, err := svcTilde.Start(t.Context(), appconnect.Request{Target: TargetAmazon})
+		require.NoError(t, err)
+		sumT, err := svcTilde.Wait(t.Context(), snapT.ID)
+		require.NoError(t, err)
+		assert.Equal(t, expandedCustom, sumT.StorageLocation)
+		assert.FileExists(t, expandedCustom)
+
+		stT, err := connTilde.Status(t.Context())
+		require.NoError(t, err)
+		assert.True(t, stT.Connected)
+		assert.Contains(t, stT.Accounts, "default")
+
+		// 2. Expired refreshed cookies fail with *AmazonAuthCheckError and preserve prior file.
+		priorData, err := os.ReadFile(expandedCustom)
+		require.NoError(t, err)
+		connTilde.validateCookies = func(_ []*amazon.Cookie, _ amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
+			return []*amazon.Cookie{
+				{Name: "session-id", Value: "sid", Domain: ".amazon.com", Expires: time.Now().Add(-time.Hour).Unix()},
+				{Name: "at-main", Value: "at", Domain: ".amazon.com"},
+				{Name: "ubid-main", Value: "ubid", Domain: ".amazon.com"},
+				{Name: "session-token", Value: "tok", Domain: ".amazon.com"},
+			}, nil
+		}
+		snapExp, err := svcTilde.Start(t.Context(), appconnect.Request{Target: TargetAmazon})
+		require.NoError(t, err)
+		_, expErr := svcTilde.Wait(t.Context(), snapExp.ID)
+		var authErr *AmazonAuthCheckError
+		require.ErrorAs(t, expErr, &authErr)
+		afterData, err := os.ReadFile(expandedCustom)
+		require.NoError(t, err)
+		assert.Equal(t, priorData, afterData, "prior cookie snapshot must remain intact on expired refreshed cookies")
+
+		require.NoError(t, svcTilde.Disconnect(t.Context(), TargetAmazon, ""))
+		assert.NoFileExists(t, expandedCustom)
+
+		// 3. Legacy SkipValidation saves non-empty cookies even without session-id.
+		skipDest := filepath.Join(t.TempDir(), "skip.json")
+		connSkip := NewAmazonConnector(&config.Config{}, discardLogger())
+		connSkip.pollInterval = 2 * time.Millisecond
+		connSkip.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(
+				browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+				fakePollStep{
+					targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.amazon.com/your-orders/orders", Title: "Your Orders"}},
+					cookies: []browserauth.Cookie{{Name: "ubid-main", Value: "only-ubid", Domain: ".amazon.com"}},
+				},
+			), nil
+		}
+		svcSkip := appconnect.NewService(discardLogger())
+		svcSkip.Register(connSkip)
+		snapS, err := svcSkip.Start(t.Context(), appconnect.Request{
+			Target:         TargetAmazon,
+			CookieFile:     skipDest,
+			SkipValidation: true,
+		})
+		require.NoError(t, err)
+		sumS, err := svcSkip.Wait(t.Context(), snapS.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 1, sumS.Details["cookies"])
+		assert.FileExists(t, skipDest)
+
+		// 4. Terminal CDP transport error (ErrTransportClosed + ErrFrameTooLarge) stops polling immediately
+		// in BOTH Monarch and Amazon connectors and surfaces ErrFrameTooLarge (NOT context.Canceled).
+		frameErr := fmt.Errorf("%w: %w", browserauth.ErrTransportClosed, browserauth.ErrFrameTooLarge)
+		connAmzErr := NewAmazonConnector(&config.Config{}, discardLogger())
+		connAmzErr.pollInterval = 2 * time.Millisecond
+		connAmzErr.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(browserauth.BrowserVersion{}, fakePollStep{targetsErr: frameErr}), nil
+		}
+		svcErr := appconnect.NewService(discardLogger())
+		svcErr.Register(connAmzErr)
+		snapAE, err := svcErr.Start(t.Context(), appconnect.Request{Target: TargetAmazon, Account: "errtest", Timeout: 10 * time.Second})
+		require.NoError(t, err)
+		_, amzWaitErr := svcErr.Wait(t.Context(), snapAE.ID)
+		require.ErrorIs(t, amzWaitErr, browserauth.ErrFrameTooLarge)
+		assert.NotErrorIs(t, amzWaitErr, context.Canceled)
+
+		mStore := newTestCredStore(t)
+		connMonErr := NewMonarchConnector(&config.Config{}, mStore, discardLogger())
+		connMonErr.pollInterval = 2 * time.Millisecond
+		connMonErr.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return newFakeBrowserSession(browserauth.BrowserVersion{}, fakePollStep{targetsErr: frameErr}), nil
+		}
+		svcErr.Register(connMonErr)
+		snapME, err := svcErr.Start(t.Context(), appconnect.Request{Target: TargetMonarch, Timeout: 10 * time.Second})
+		require.NoError(t, err)
+		_, monWaitErr := svcErr.Wait(t.Context(), snapME.ID)
+		require.ErrorIs(t, monWaitErr, browserauth.ErrFrameTooLarge)
+		assert.NotErrorIs(t, monWaitErr, context.Canceled)
+
+		// 5. Cross-process advisory lease blocks a separate Service's Disconnect while Connect holds the lease.
+		enteredMon := make(chan struct{})
+		releaseMon := make(chan struct{})
+		connMonA := NewMonarchConnector(&config.Config{}, mStore, discardLogger())
+		connMonA.pollInterval = 2 * time.Millisecond
+		connMonA.launchBrowser = func(ctx context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			close(enteredMon)
+			select {
+			case <-releaseMon:
+			case <-ctx.Done():
+			}
+			return nil, context.Canceled
+		}
+		svcA := appconnect.NewService(discardLogger())
+		svcA.Register(connMonA)
+		snapA, err := svcA.Start(t.Context(), appconnect.Request{Target: TargetMonarch})
+		require.NoError(t, err)
+		<-enteredMon
+
+		// Separate Service (simulating second CLI process) cannot disconnect while first process holds lease.
+		connMonB := NewMonarchConnector(&config.Config{}, mStore, discardLogger())
+		svcB := appconnect.NewService(discardLogger())
+		svcB.Register(connMonB)
+		assert.ErrorIs(t, svcB.Disconnect(t.Context(), TargetMonarch, ""), procguard.ErrLocked)
+
+		close(releaseMon)
+		_, _ = svcA.Wait(t.Context(), snapA.ID)
 	})
 
 	t.Run("headless mode succeeds when authenticated Orders tab coexists with stale sign-in tab", func(t *testing.T) {

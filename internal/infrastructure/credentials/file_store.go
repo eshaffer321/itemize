@@ -835,7 +835,7 @@ func (f *FileStore) saveLocked(payload fileCredentialsPayload) error {
 func writeFileAtomic(path string, data []byte) error {
 	cleanPath := filepath.Clean(path)
 	dir := filepath.Dir(cleanPath)
-	if err := mkdirAllDurable(dir, 0o700); err != nil {
+	if err := MkdirAllDurable(dir, 0o700); err != nil {
 		return fmt.Errorf("prepare credentials directory %s: %w", dir, err)
 	}
 
@@ -876,7 +876,10 @@ func writeFileAtomic(path string, data []byte) error {
 	return nil
 }
 
-func mkdirAllDurable(dir string, perm os.FileMode) error {
+// MkdirAllDurable creates any missing directory components with perm, applies
+// os.Chmod strictly to directories it creates (preserving permissions on
+// pre-existing parent directories), and fsyncs each parent directory on Unix.
+func MkdirAllDurable(dir string, perm os.FileMode) error {
 	cleanDir := filepath.Clean(dir)
 	if cleanDir == "" || cleanDir == "." {
 		return nil

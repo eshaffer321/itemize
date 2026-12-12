@@ -19,6 +19,8 @@ import (
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 const (
@@ -71,6 +73,13 @@ func (c *AmazonConnector) Descriptor() appconnect.TargetDescriptor {
 }
 
 func (c *AmazonConnector) NormalizeAccount(req appconnect.Request) (string, error) {
+	if req.ForDisconnect {
+		path, err := c.resolveDisconnectPath(req.Account)
+		if err != nil {
+			return "", err
+		}
+		return "file:" + filepath.Clean(path), nil
+	}
 	normKey, _, _, _, err := c.resolveAmazonTarget(req)
 	return normKey, err
 }
@@ -90,9 +99,6 @@ func (c *AmazonConnector) resolveAmazonTarget(req appconnect.Request) (normKey, 
 		dest, dErr := AmazonCookieDestination(cookieFile, "")
 		if dErr != nil {
 			return "", "", "", false, dErr
-		}
-		if expanded, expErr := ExpandUserPath(dest); expErr == nil && expanded != "" {
-			dest = expanded
 		}
 		return "file:" + filepath.Clean(dest), account, dest, true, nil
 	}
@@ -115,6 +121,46 @@ func (c *AmazonConnector) resolveAmazonTarget(req appconnect.Request) (normKey, 
 		return "", "", "", false, dErr
 	}
 	return "file:" + filepath.Clean(dest), defaultAmazonAccount, dest, false, nil
+}
+
+// resolveDisconnectPath resolves the exact cookie file path that Disconnect will
+// remove, keeping explicit named accounts (including -account default) strictly
+// bound to cookies-<account>.json while letting unnamed disconnect target
+// cfg.Providers.Amazon.CookieFile > cookies-default.json > legacy cookies.json.
+func (c *AmazonConnector) resolveDisconnectPath(account string) (string, error) {
+	account = strings.TrimSpace(account)
+	if account != "" && !targets.IsValidAccountName(account) {
+		return "", fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
+	}
+	if account != "" {
+		return AmazonCookieDestination("", account)
+	}
+	cfgCookieFile := ""
+	if c.cfg != nil {
+		cfgCookieFile = strings.TrimSpace(c.cfg.Providers.Amazon.CookieFile)
+	}
+	if cfgCookieFile != "" {
+		return AmazonCookieDestination(cfgCookieFile, "")
+	}
+	namedDefault, err := AmazonCookieDestination("", defaultAmazonAccount)
+	if err != nil {
+		return "", err
+	}
+	if _, statErr := os.Lstat(namedDefault); statErr == nil {
+		return namedDefault, nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect Amazon cookie file: %w", statErr)
+	}
+	legacyPath, err := AmazonCookieDestination("", "")
+	if err != nil {
+		return "", err
+	}
+	if _, statErr := os.Lstat(legacyPath); statErr == nil {
+		return legacyPath, nil
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect Amazon cookie file: %w", statErr)
+	}
+	return namedDefault, nil
 }
 
 func (c *AmazonConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
@@ -162,6 +208,15 @@ func (c *AmazonConnector) Connect(
 			return nil, err
 		}
 	}
+
+	if err := credentials.MkdirAllDurable(filepath.Dir(destination), 0o700); err != nil {
+		return nil, fmt.Errorf("failed to create Amazon cookie directory: %w", err)
+	}
+	destLease, err := procguard.TryAcquire(destination, "connect amazon")
+	if err != nil {
+		return nil, err
+	}
+	defer destLease.Release()
 
 	shadowWarning := ""
 	if account == defaultAmazonAccount && !isCustomFile {
@@ -212,6 +267,9 @@ func (c *AmazonConnector) Connect(
 			if isSessionClosed(sess, tErr) {
 				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
 			}
+			if errors.Is(tErr, browserauth.ErrTransportClosed) {
+				return nil, tErr
+			}
 			continue
 		}
 
@@ -228,10 +286,17 @@ func (c *AmazonConnector) Connect(
 			if isSessionClosed(sess, cErr) {
 				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
 			}
+			if errors.Is(cErr, browserauth.ErrTransportClosed) {
+				return nil, cErr
+			}
 			continue
 		}
 		filtered := filterAmazonCookies(rawCookies)
-		if !hasEssentialAmazonCookies(filtered) {
+		if req.SkipValidation {
+			if len(filtered) == 0 {
+				continue
+			}
+		} else if !hasEssentialAmazonCookies(filtered, time.Now().UTC()) {
 			continue
 		}
 
@@ -251,6 +316,9 @@ func (c *AmazonConnector) Connect(
 		refreshed, valErr := c.validateCookies(harvested, fp)
 		if valErr != nil {
 			return nil, &AmazonAuthCheckError{Err: valErr}
+		}
+		if !hasEssentialAmazonCookies(refreshed, time.Now().UTC()) {
+			return nil, &AmazonAuthCheckError{Err: errors.New("refreshed Amazon cookies are missing required unexpired auth cookies")}
 		}
 		cookiesToSave = refreshed
 	}
@@ -276,45 +344,20 @@ func (c *AmazonConnector) Connect(
 }
 
 func (c *AmazonConnector) Disconnect(_ context.Context, account string) error {
-	account = strings.TrimSpace(account)
-	if account != "" && !targets.IsValidAccountName(account) {
-		return fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
-	}
-	cfgCookieFile := ""
-	if c.cfg != nil {
-		cfgCookieFile = strings.TrimSpace(c.cfg.Providers.Amazon.CookieFile)
+	path, err := c.resolveDisconnectPath(account)
+	if err != nil {
+		return err
 	}
 
-	var (
-		path string
-		err  error
-	)
-	switch {
-	case account == "" && cfgCookieFile != "":
-		path = cfgCookieFile
-	case account == "" || account == defaultAmazonAccount:
-		namedDefault, dErr := AmazonCookieDestination("", defaultAmazonAccount)
-		if dErr != nil {
-			return dErr
+	// Acquire a cross-process destination lease when the parent directory exists
+	// so disconnect cannot falsely succeed while another CLI process is mid-login
+	// for the same cookie file.
+	if dirInfo, dirErr := os.Stat(filepath.Dir(path)); dirErr == nil && dirInfo.IsDir() {
+		lease, lockErr := procguard.TryAcquire(path, "disconnect amazon")
+		if lockErr != nil {
+			return lockErr
 		}
-		if _, statErr := os.Lstat(namedDefault); statErr == nil {
-			path = namedDefault
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return fmt.Errorf("inspect Amazon cookie file: %w", statErr)
-		} else if cfgCookieFile == "" {
-			legacyPath, lErr := AmazonCookieDestination("", "")
-			if lErr != nil {
-				return lErr
-			}
-			path = legacyPath
-		} else {
-			return appconnect.ErrNotConnected
-		}
-	default:
-		path, err = AmazonCookieDestination("", account)
-		if err != nil {
-			return err
-		}
+		defer lease.Release()
 	}
 
 	info, err := os.Lstat(path)
@@ -347,20 +390,21 @@ func PrepareAmazonProfile(account string) (string, error) {
 		return "", fmt.Errorf("failed to get home directory: %w", err)
 	}
 	profileDir := filepath.Join(homeDir, ".itemize", "amazon", account)
-	if err := os.MkdirAll(profileDir, 0o700); err != nil {
+	if err := credentials.MkdirAllDurable(profileDir, 0o700); err != nil {
 		return "", fmt.Errorf("failed to create Amazon browser profile %q: %w", profileDir, err)
-	}
-	// #nosec G302 -- browser profile contains sensitive session state; 0700 is intentional.
-	if err := os.Chmod(profileDir, 0o700); err != nil {
-		return "", fmt.Errorf("failed to secure Amazon browser profile %q: %w", profileDir, err)
 	}
 	return profileDir, nil
 }
 
-// AmazonCookieDestination resolves the target cookie file path for an Amazon account.
+// AmazonCookieDestination resolves the target cookie file path for an Amazon account,
+// expanding leading ~/ prefixes consistently for all callers.
 func AmazonCookieDestination(cookieFile, account string) (string, error) {
-	if strings.TrimSpace(cookieFile) != "" {
-		return cookieFile, nil
+	if trimmed := strings.TrimSpace(cookieFile); trimmed != "" {
+		expanded, err := ExpandUserPath(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("failed to expand Amazon cookie file path %q: %w", trimmed, err)
+		}
+		return expanded, nil
 	}
 	if strings.TrimSpace(account) != "" {
 		path, err := amazon.CookiePathForAccount(account)
@@ -496,7 +540,7 @@ func ValidateAndRefreshAmazonCookies(cookies []*amazon.Cookie, fingerprint amazo
 // file permissions, without altering permissions on pre-existing parent dirs.
 func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) error {
 	dir := filepath.Dir(destination)
-	if err := mkdirAllPrivate(dir, 0o700); err != nil {
+	if err := credentials.MkdirAllDurable(dir, 0o700); err != nil {
 		return fmt.Errorf("failed to create Amazon cookie directory: %w", err)
 	}
 
@@ -537,55 +581,6 @@ func ReplaceAmazonCookieSnapshot(destination string, cookies []*amazon.Cookie, f
 	return nil
 }
 
-// mkdirAllPrivate creates any missing directory components with perm and applies
-// os.Chmod strictly to directories it creates, preserving permissions on already-
-// existing parent directories (e.g. /tmp, $HOME, or shared directories).
-func mkdirAllPrivate(dir string, perm os.FileMode) error {
-	cleanDir := filepath.Clean(dir)
-	if cleanDir == "" || cleanDir == "." {
-		return nil
-	}
-	var toCreate []string
-	cur := cleanDir
-	for {
-		info, err := os.Stat(cur)
-		if err == nil {
-			if !info.IsDir() {
-				return fmt.Errorf("%s exists and is not a directory", cur)
-			}
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		toCreate = append(toCreate, cur)
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	for i := len(toCreate) - 1; i >= 0; i-- {
-		d := toCreate[i]
-		if err := os.Mkdir(d, perm); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				if info, statErr := os.Stat(d); statErr != nil || !info.IsDir() {
-					return fmt.Errorf("%s exists and is not a directory: %w", d, err)
-				}
-				continue
-			}
-			return err
-		}
-		if runtime.GOOS != "windows" {
-			// #nosec G302 -- newly created private cookie directory; 0700 is intentional.
-			if err := os.Chmod(d, perm); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 func filterAmazonCookies(raw []browserauth.Cookie) []*amazon.Cookie {
 	out := make([]*amazon.Cookie, 0, len(raw))
 	for _, ck := range raw {
@@ -607,15 +602,19 @@ func filterAmazonCookies(raw []browserauth.Cookie) []*amazon.Cookie {
 
 const minEssentialAmazonCookies = 4
 
-func hasEssentialAmazonCookies(cookies []*amazon.Cookie) bool {
+func hasEssentialAmazonCookies(cookies []*amazon.Cookie, now time.Time) bool {
 	essentialSet := make(map[string]struct{}, len(amazon.EssentialCookies()))
 	for _, name := range amazon.EssentialCookies() {
 		essentialSet[name] = struct{}{}
 	}
 	foundEssential := make(map[string]struct{}, len(essentialSet))
 	var hasSessionID, hasAuth bool
+	nowUnix := now.Unix()
 	for _, ck := range cookies {
 		if ck == nil || strings.TrimSpace(ck.Value) == "" {
+			continue
+		}
+		if ck.Expires > 0 && ck.Expires <= nowUnix {
 			continue
 		}
 		if _, ok := essentialSet[ck.Name]; ok {
@@ -719,7 +718,11 @@ func discoverAmazonAccounts(cfg *config.Config) ([]string, error) {
 	}
 	defaultPath := filepath.Join(cookieDir, "cookies.json")
 	if cfg != nil && strings.TrimSpace(cfg.Providers.Amazon.CookieFile) != "" {
-		defaultPath = strings.TrimSpace(cfg.Providers.Amazon.CookieFile)
+		expanded, expErr := ExpandUserPath(strings.TrimSpace(cfg.Providers.Amazon.CookieFile))
+		if expErr != nil {
+			return nil, fmt.Errorf("failed to expand configured Amazon cookie file: %w", expErr)
+		}
+		defaultPath = expanded
 	}
 	if _, hasDefault := seen[defaultAmazonAccount]; !hasDefault {
 		if info, statErr := os.Stat(defaultPath); statErr == nil && !info.IsDir() && info.Size() > 0 {

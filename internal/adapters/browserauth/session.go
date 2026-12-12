@@ -9,6 +9,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 const (
@@ -36,6 +39,7 @@ type Session struct {
 	version        BrowserVersion
 	profileDir     string
 	ownsProfileDir bool
+	profileGuard   *procguard.Guard
 	pid            int
 	stderrBuf      *ringBuffer
 	done           chan struct{}
@@ -118,14 +122,19 @@ func (s *Session) Close() error {
 			}
 		}
 
-		if s.ownsProfileDir && s.profileDir != "" {
-			if !s.isGroupGone() {
-				if closeErr == nil {
-					closeErr = fmt.Errorf("browser process group %d did not exit cleanly; preserving ephemeral profile %q", s.pid, s.profileDir)
-				}
-			} else if err := os.RemoveAll(s.profileDir); err != nil && closeErr == nil {
+		groupGone := s.isGroupGone()
+		if !groupGone && closeErr == nil {
+			closeErr = fmt.Errorf("browser process group %d did not exit cleanly", s.pid)
+		}
+
+		if s.ownsProfileDir && s.profileDir != "" && groupGone {
+			if err := os.RemoveAll(s.profileDir); err != nil && closeErr == nil {
 				closeErr = err
 			}
+		}
+
+		if s.profileGuard != nil {
+			s.profileGuard.Release()
 		}
 	})
 	return closeErr
@@ -191,35 +200,43 @@ func (s *Session) waitForExit(timeout time.Duration) bool {
 	}
 }
 
-func validateAndPrepareProfile(opts LaunchOptions) (profileDir string, owns bool, err error) {
+func validateAndPrepareProfile(opts LaunchOptions) (profileDir string, owns bool, profileGuard *procguard.Guard, err error) {
 	trimmedDir := strings.TrimSpace(opts.ProfileDir)
 	if opts.Ephemeral {
 		if trimmedDir != "" {
-			return "", false, errors.New("ProfileDir must be empty when Ephemeral is true")
+			return "", false, nil, errors.New("ProfileDir must be empty when Ephemeral is true")
 		}
 		dir, mkErr := os.MkdirTemp("", "itemize-browser-*")
 		if mkErr != nil {
-			return "", false, fmt.Errorf("create ephemeral browser profile: %w", mkErr)
+			return "", false, nil, fmt.Errorf("create ephemeral browser profile: %w", mkErr)
 		}
 		// #nosec G302 -- browser profile contains sensitive session cookies; 0700 is intentional.
 		if chErr := os.Chmod(dir, 0o700); chErr != nil {
 			_ = os.RemoveAll(dir)
-			return "", false, fmt.Errorf("secure ephemeral browser profile: %w", chErr)
+			return "", false, nil, fmt.Errorf("secure ephemeral browser profile: %w", chErr)
 		}
-		return dir, true, nil
+		return dir, true, nil, nil
 	}
 
 	if trimmedDir == "" {
-		return "", false, errors.New("ProfileDir is required when Ephemeral is false")
+		return "", false, nil, errors.New("ProfileDir is required when Ephemeral is false")
 	}
 	cleanDir := filepath.Clean(trimmedDir)
-	if mkErr := os.MkdirAll(cleanDir, 0o700); mkErr != nil {
-		return "", false, fmt.Errorf("create browser profile directory %q: %w", cleanDir, mkErr)
+	if mkErr := credentials.MkdirAllDurable(cleanDir, 0o700); mkErr != nil {
+		return "", false, nil, fmt.Errorf("create browser profile directory %q: %w", cleanDir, mkErr)
+	}
+	// Hold an exclusive cross-process lease on the persistent profile before
+	// inspecting or cleaning Chromium's Singleton* markers so concurrent
+	// itemize launches can never unlink another active browser's live lock.
+	guard, lockErr := procguard.TryAcquire(filepath.Join(cleanDir, ".itemize-profile"), "browser profile")
+	if lockErr != nil {
+		return "", false, nil, fmt.Errorf("lock browser profile %q: %w", cleanDir, lockErr)
 	}
 	if cleanErr := CleanStaleChromiumSingletons(cleanDir); cleanErr != nil {
-		return "", false, cleanErr
+		guard.Release()
+		return "", false, nil, cleanErr
 	}
-	return cleanDir, false, nil
+	return cleanDir, false, guard, nil
 }
 
 func buildChromeArgs(profileDir string, opts LaunchOptions) ([]string, error) {

@@ -14,6 +14,8 @@ import (
 	"golang.org/x/term"
 )
 
+const connectPasteEOFHint = "Ctrl-D"
+
 // readConnectPasteInput reads bounded pasted credential input (raw Cookie header
 // or multiline DevTools cURL) with context cancellation/deadline enforcement.
 // When reading from a real terminal, ECHO is disabled before printing the prompt

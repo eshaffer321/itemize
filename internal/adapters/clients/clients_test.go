@@ -848,3 +848,34 @@ func TestSelectBackend_AutoDetect_GeminiOnly(t *testing.T) {
 	assert.Equal(t, defaultGeminiBaseURL, oaClient.BaseURL())
 	assert.Equal(t, defaultGeminiModel, info.Model)
 }
+
+func TestStoreSnapshot_GetWithInfoCachesRecordAndStoreInfo(t *testing.T) {
+	filePath := filepath.Join(t.TempDir(), "credentials.json")
+	inner := credentials.NewStore(credentials.StoreOptions{
+		FilePath:   filePath,
+		ForceFile:  true,
+		GOOS:       "darwin",
+		WarnWriter: io.Discard,
+	})
+	require.NoError(t, inner.Set(t.Context(), credentials.Record{
+		Provider:      credentials.ProviderMonarch,
+		Kind:          credentials.KindSessionCookie,
+		SessionCookie: "session_id=cached; csrftoken=c",
+	}))
+
+	snap := newStoreSnapshot(inner)
+	rec1, info1, err := snap.GetWithInfo(t.Context(), credentials.ProviderMonarch)
+	require.NoError(t, err)
+	require.NotNil(t, rec1)
+	assert.Equal(t, "session_id=cached; csrftoken=c", rec1.SessionCookie)
+	assert.Equal(t, credentials.BackendFile, info1.Backend)
+	assert.Equal(t, filePath, info1.Path)
+
+	// Mutate underlying store; cached snapshot must serve the prior record and StoreInfo.
+	require.NoError(t, inner.Delete(t.Context(), credentials.ProviderMonarch))
+	rec2, info2, err := snap.GetWithInfo(t.Context(), credentials.ProviderMonarch)
+	require.NoError(t, err)
+	require.NotNil(t, rec2)
+	assert.Equal(t, "session_id=cached; csrftoken=c", rec2.SessionCookie)
+	assert.Equal(t, info1, info2)
+}

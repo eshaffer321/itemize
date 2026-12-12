@@ -28,13 +28,16 @@ func Launch(ctx context.Context, opts LaunchOptions) (*Session, error) {
 		return nil, err
 	}
 
-	profileDir, ownsProfileDir, err := validateAndPrepareProfile(opts)
+	profileDir, ownsProfileDir, profileGuard, err := validateAndPrepareProfile(opts)
 	if err != nil {
 		return nil, err
 	}
 	cleanupProfile := func() {
 		if ownsProfileDir && profileDir != "" {
 			_ = os.RemoveAll(profileDir)
+		}
+		if profileGuard != nil {
+			profileGuard.Release()
 		}
 	}
 
@@ -86,6 +89,7 @@ func Launch(ctx context.Context, opts LaunchOptions) (*Session, error) {
 		cdp:            cdp,
 		profileDir:     profileDir,
 		ownsProfileDir: ownsProfileDir,
+		profileGuard:   profileGuard,
 		pid:            pid,
 		stderrBuf:      stderrBuf,
 		done:           done,

@@ -12,6 +12,8 @@ import (
 	"golang.org/x/term"
 )
 
+const connectPasteEOFHint = "Ctrl-Z then Enter"
+
 func readConnectPasteInput(
 	ctx context.Context,
 	in io.Reader,
