@@ -2,6 +2,7 @@ package costco
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"testing"
@@ -1283,9 +1284,15 @@ type fakeCostcoClient struct {
 	receipts *costcogo.ReceiptsWithCountsResponse
 	details  map[string]*costcogo.Receipt
 	online   *costcogo.OnlineOrdersResponse
+
+	onlineErr   error
+	receiptsErr error
 }
 
 func (f *fakeCostcoClient) GetOnlineOrders(_ context.Context, _, _ string, _, _ int) (*costcogo.OnlineOrdersResponse, error) {
+	if f.onlineErr != nil {
+		return nil, f.onlineErr
+	}
 	if f.online != nil {
 		return f.online, nil
 	}
@@ -1293,6 +1300,9 @@ func (f *fakeCostcoClient) GetOnlineOrders(_ context.Context, _, _ string, _, _ 
 }
 
 func (f *fakeCostcoClient) GetReceipts(_ context.Context, _, _, _, _ string) (*costcogo.ReceiptsWithCountsResponse, error) {
+	if f.receiptsErr != nil {
+		return nil, f.receiptsErr
+	}
 	if f.receipts != nil {
 		return f.receipts, nil
 	}
@@ -1454,4 +1464,63 @@ func TestCostcoOrder_GetOrderReference(t *testing.T) {
 
 	var nilOrder *CostcoOrder
 	assert.Equal(t, "", nilOrder.GetOrderReference())
+}
+
+func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
+	authErr := &costcogo.AuthError{StatusCode: 401, Description: "token expired"}
+	netErr := errors.New("connection reset by peer")
+	receipts := &costcogo.ReceiptsWithCountsResponse{
+		Receipts: []costcogo.Receipt{{
+			TransactionBarcode: "VISA_001",
+			DocumentType:       "WarehouseReceipts",
+			TransactionDate:    "2026-12-01",
+			Total:              10,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA"}},
+		}},
+	}
+	online := &costcogo.OnlineOrdersResponse{
+		BCOrders: []costcogo.OnlineOrder{{OrderNumber: "ONLINE_1"}},
+	}
+	opts := providers.FetchOptions{
+		StartDate: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+	}
+
+	tests := []struct {
+		name      string
+		client    *fakeCostcoClient
+		wantCount int
+		wantErr   bool
+	}{
+		{name: "both succeed with no data returns empty and nil", client: &fakeCostcoClient{}},
+		{name: "both fail returns an error", client: &fakeCostcoClient{onlineErr: authErr, receiptsErr: authErr}, wantErr: true},
+		{name: "online fails, receipts kept", client: &fakeCostcoClient{onlineErr: netErr, receipts: receipts}, wantCount: 1},
+		{name: "receipts fail, online kept", client: &fakeCostcoClient{receiptsErr: netErr, online: online}, wantCount: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &Provider{client: tt.client, logger: slog.Default()}
+			orders, err := p.FetchOrders(context.Background(), opts)
+			if tt.wantErr {
+				require.Error(t, err)
+				assert.Empty(t, orders)
+				return
+			}
+			require.NoError(t, err)
+			assert.Len(t, orders, tt.wantCount)
+		})
+	}
+
+	t.Run("both failures stay classifiable", func(t *testing.T) {
+		p := &Provider{
+			client: &fakeCostcoClient{onlineErr: authErr, receiptsErr: netErr},
+			logger: slog.Default(),
+		}
+		_, err := p.FetchOrders(context.Background(), opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, costcogo.ErrAuth)
+		assert.ErrorIs(t, err, netErr)
+		assert.Contains(t, err.Error(), "failed to get online orders")
+		assert.Contains(t, err.Error(), "failed to get receipts")
+	})
 }

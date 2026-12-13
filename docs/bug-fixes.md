@@ -12,6 +12,20 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-13: Costco sync exits 0 with zero orders when both lookups fail (issue #275)
+
+**Description:** `Provider.FetchOrders` ran the online-order and warehouse-receipt lookups, logged each failure, and returned an empty slice with a nil error when both failed. The orchestrator treats only a non-nil error as a failed fetch, so `itemize costco` / `itemize sync` recorded zero orders and exited 0, even when the cause was an expired Costco login (which should exit `ExitCodeAuth` = 3).
+
+**Test Case:** `internal/adapters/providers/costco/provider_test.go` (`TestProvider_FetchOrders_LookupFailures`: both fail → error, one fails → the other's orders with nil error, both empty → empty and nil, joined error still matches `costcogo.ErrAuth`) and `internal/cli/json_output_test.go` (`TestExitCodeForError_CostcoBothLookupsFail`: auth failures from both lookups → exit 3, non-auth → exit 1).
+
+**Root Cause:** The two lookup errors were swallowed independently, so "both failed" was indistinguishable from "no orders in range".
+
+**Fix Applied:** When both lookups fail, `FetchOrders` returns `errors.Join(onlineErr, receiptsErr)`, which keeps both causes visible to `errors.Is` and to the existing provider-auth classification. Behavior is unchanged when only one lookup fails.
+
+**Reference:** #275.
+
+---
+
 ### 2026-12-11: Top-level help reported as an unknown provider (issue #255)
 
 **Description:** `itemize help`, `itemize -h`, `itemize -help`, and `itemize --help` printed an error and exited 1. Bare `itemize` (no arguments) and unknown commands also exited 1 instead of the documented usage error code 2.
