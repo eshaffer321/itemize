@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -35,6 +37,33 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, errFileTooLarge
 	}
 	return data, nil
+}
+
+// newPrivateCookieTempDir creates a private 0700 temporary directory (on POSIX,
+// eliminating CWE-377 /tmp TOCTOU) for transient session cookie operations,
+// optionally seeding cookies.json with mode 0600 when seed is non-nil.
+func newPrivateCookieTempDir(prefix string, seed []byte) (tmpDir, cookiePath string, cleanup func(), err error) {
+	tmpDir, err = os.MkdirTemp("", prefix)
+	if err != nil {
+		return "", "", func() {}, fmt.Errorf("create temporary cookie directory: %w", err)
+	}
+	cleanup = func() { _ = os.RemoveAll(tmpDir) }
+	if runtime.GOOS != "windows" {
+		// #nosec G302 -- temp dir holds transient session cookies during validation/sync; 0700 is intentional.
+		if err = os.Chmod(tmpDir, 0o700); err != nil {
+			cleanup()
+			return "", "", func() {}, fmt.Errorf("secure temporary cookie directory: %w", err)
+		}
+	}
+
+	cookiePath = filepath.Join(tmpDir, "cookies.json")
+	if seed != nil {
+		if err = os.WriteFile(cookiePath, seed, 0o600); err != nil {
+			cleanup()
+			return "", "", func() {}, fmt.Errorf("write temporary cookie snapshot: %w", err)
+		}
+	}
+	return tmpDir, cookiePath, cleanup, nil
 }
 
 // pollBrowserSession polls sess at interval until onCookies returns done=true

@@ -216,23 +216,9 @@ func ReadWalmartCookieSnapshot(path string) ([]byte, error) {
 // fetches, isolating each validation/sync/doctor client prevents mutating
 // ~/.walmart-api/cookies.json.
 func NewWalmartTempClient(rawSnapshot []byte, logger *slog.Logger, maxRetries int) (*walmartclient.WalmartClient, func(), error) {
-	tmpDir, err := os.MkdirTemp("", "itemize-walmart-session-*")
+	tmpDir, tempPath, cleanup, err := newPrivateCookieTempDir("itemize-walmart-session-*", rawSnapshot)
 	if err != nil {
-		return nil, func() {}, fmt.Errorf("create temporary Walmart session directory: %w", err)
-	}
-	cleanup := func() { _ = os.RemoveAll(tmpDir) }
-	if runtime.GOOS != "windows" {
-		// #nosec G302 -- temp dir holds transient Walmart cookies during validation/sync; 0700 is intentional.
-		if err := os.Chmod(tmpDir, 0o700); err != nil {
-			cleanup()
-			return nil, func() {}, fmt.Errorf("secure temporary Walmart session directory: %w", err)
-		}
-	}
-
-	tempPath := filepath.Join(tmpDir, "cookies.json")
-	if err := os.WriteFile(tempPath, rawSnapshot, 0o600); err != nil {
-		cleanup()
-		return nil, func() {}, fmt.Errorf("write temporary Walmart session snapshot: %w", err)
+		return nil, func() {}, fmt.Errorf("prepare temporary Walmart session directory: %w", err)
 	}
 
 	client, err := walmartclient.NewWalmartClient(walmartclient.ClientConfig{
@@ -300,7 +286,7 @@ func (c *WalmartConnector) connectPaste(
 		return nil, err
 	}
 
-	lease, err := acquireResourceLease(TargetWalmart, destination, "connect walmart")
+	lease, err := AcquireWalmartCookieLease(destination, "connect walmart")
 	if err != nil {
 		return nil, err
 	}
@@ -329,7 +315,7 @@ func (c *WalmartConnector) connectBrowser(
 		return nil, err
 	}
 
-	lease, err := acquireResourceLease(TargetWalmart, destination, "connect walmart")
+	lease, err := AcquireWalmartCookieLease(destination, "connect walmart")
 	if err != nil {
 		return nil, err
 	}

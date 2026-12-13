@@ -555,17 +555,11 @@ func extractChromiumMajorVersion(s string) string {
 // inside a private 0700 temp directory (eliminating CWE-377 /tmp TOCTOU) and
 // returns the refreshed cookie snapshot.
 func ValidateAndRefreshAmazonCookies(cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
-	tmpDir, err := os.MkdirTemp("", "itemize-amazon-auth-*")
+	_, tempPath, cleanup, err := newPrivateCookieTempDir("itemize-amazon-auth-*", nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary Amazon auth directory: %w", err)
+		return nil, fmt.Errorf("prepare temporary Amazon auth directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	// #nosec G302 -- temp dir holds transient Amazon cookies during validation; 0700 is intentional.
-	if err := os.Chmod(tmpDir, 0o700); err != nil {
-		return nil, fmt.Errorf("failed to secure temporary Amazon auth directory: %w", err)
-	}
-	tempPath := filepath.Join(tmpDir, "cookies.json")
+	defer cleanup()
 
 	opts := []amazon.Option{
 		amazon.WithAutoSave(false),

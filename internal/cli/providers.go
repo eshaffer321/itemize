@@ -302,7 +302,7 @@ func inspectWalmartCredentials() (ok bool, detail, fix string) {
 		case errors.Is(err, connectadapter.ErrWalmartCookieEmpty):
 			return false, fmt.Sprintf("%s is empty", display), hint
 		case errors.Is(err, connectadapter.ErrWalmartCookieSymlink):
-			return false, fmt.Sprintf("%s is a symlink (remove or move it aside before running '%s')", display, targets.FixCommand(targets.ProviderWalmart, "", "")), hint
+			return false, fmt.Sprintf("%s is a symlink", display), hint
 		case errors.Is(err, connectadapter.ErrWalmartCookieNonRegular):
 			return false, fmt.Sprintf("%s is not a regular file", display), hint
 		case errors.Is(err, connectadapter.ErrWalmartCookieTooLarge):
