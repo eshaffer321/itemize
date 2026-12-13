@@ -24,7 +24,8 @@ func TestProvider_FetchOrders_OnlyReturnsIsEmptySuccess(t *testing.T) {
 	}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	assert.Empty(t, orders)
 }
@@ -41,7 +42,8 @@ func TestProvider_FetchOrders_DeduplicatesSameID(t *testing.T) {
 	}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 	assert.Equal(t, 1, m.getOrderCalls)
@@ -81,7 +83,8 @@ func TestProvider_FetchOrders_SkipsCancelled(t *testing.T) {
 		},
 		details: map[string]hdgo.OrderDetail{"WN2": {OrderNumber: "WN2"}},
 	}
-	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 	assert.Equal(t, "WN2", orders[0].GetID())
@@ -113,7 +116,8 @@ func TestProvider_FetchOrders_MaxCountsAcceptedOrders(t *testing.T) {
 		},
 		details: map[string]hdgo.OrderDetail{"WN1": {OrderNumber: "WN1"}, "WN2": {OrderNumber: "WN2"}, "WN3": {OrderNumber: "WN3"}},
 	}
-	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{MaxOrders: 2})
+	fetchResult, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{MaxOrders: 2})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 2)
 	assert.Equal(t, "WN1", orders[0].GetID())
@@ -166,7 +170,8 @@ func TestProvider_FetchOrders_SkipsPartiallyReturnedOrders(t *testing.T) {
 			"WN3": {OrderNumber: "WN3", SubTotalAmount: 92, TaxTotalAmount: 8, GrandTotalAmount: 100.005},
 		},
 	}
-	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	var ids []string
 	for _, o := range orders {
@@ -283,7 +288,8 @@ func TestProvider_FetchOrders_SkipsOrdersCancelledInDetail(t *testing.T) {
 			"WN3": {OrderNumber: "WN3", StatusDescription: "Delivered", GrandTotalAmount: 60},
 		},
 	}
-	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 	assert.Equal(t, "WN3", orders[0].GetID())
@@ -321,7 +327,8 @@ func TestProvider_FetchOrders_NegativeZeroTotalCancelled(t *testing.T) {
 			"WN2": {OrderNumber: "WN2", GrandTotalAmount: 5},
 		},
 	}
-	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 	assert.Equal(t, "WN2", orders[0].GetID())
@@ -359,7 +366,8 @@ func TestProvider_FetchOrders_UnchargedDuplicateDoesNotHideChargedOrder(t *testi
 			{OrderNumber: "WN1", GrandTotalAmount: 42},
 		}},
 	}
-	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 	assert.InDelta(t, 42, orders[0].GetTotal(), 0.001)
@@ -376,7 +384,8 @@ func TestProvider_FetchOrders_PartiallyReturnedOrderClaimsID(t *testing.T) {
 		},
 		details: map[string]hdgo.OrderDetail{"WN1": {OrderNumber: "WN1", GrandTotalAmount: 60}},
 	}
-	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	assert.Empty(t, orders)
 }
@@ -426,7 +435,8 @@ func TestProvider_PartiallyReturnedWithoutSummaryTotal(t *testing.T) {
 			details:   map[string]hdgo.OrderDetail{"WN1": {OrderNumber: "WN1", GrandTotalAmount: 60, ReturnTotal: -40}},
 		}
 	}
-	orders, err := newTestProvider(newMock()).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(newMock()).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	assert.Empty(t, orders)
 
@@ -470,7 +480,8 @@ func TestProvider_ChargedOrderWithoutItemsIsAFailure(t *testing.T) {
 			},
 		}
 	}
-	orders, err := newTestProvider(newMock()).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(newMock()).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 1, "only the order with items is kept, even if fully returned")
 	assert.Equal(t, "WN2", orders[0].GetID())

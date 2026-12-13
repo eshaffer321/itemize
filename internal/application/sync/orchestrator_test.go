@@ -38,12 +38,18 @@ func (m *MockProvider) DisplayName() string {
 	return args.String(0)
 }
 
-func (m *MockProvider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+// FetchOrders returns whatever the test registered: a []providers.Order for the
+// common case, or a providers.FetchResult to exercise partial failures.
+func (m *MockProvider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	args := m.Called(ctx, opts)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
+	switch v := args.Get(0).(type) {
+	case nil:
+		return providers.FetchResult{}, args.Error(1)
+	case providers.FetchResult:
+		return v, args.Error(1)
+	default:
+		return providers.FetchResult{Orders: v.([]providers.Order)}, args.Error(1)
 	}
-	return args.Get(0).([]providers.Order), args.Error(1)
 }
 
 func (m *MockProvider) GetOrderDetails(ctx context.Context, orderID string) (providers.Order, error) {
@@ -284,7 +290,8 @@ func TestOrchestrator_fetchOrders(t *testing.T) {
 
 			// Act
 			before := time.Now()
-			orders, err := orchestrator.fetchOrders(context.Background(), tt.opts)
+			fetchResult, err := orchestrator.fetchOrders(context.Background(), tt.opts)
+			orders := fetchResult.Orders
 			after := time.Now()
 
 			// Assert
@@ -318,10 +325,11 @@ func TestOrchestrator_fetchOrdersUsesDirectLookupForOrderID(t *testing.T) {
 	mockProvider.On("GetOrderDetails", mock.Anything, "112-5922286-2695428").Return(order, nil)
 	orchestrator := NewOrchestrator(mockProvider, nil, nil, slog.Default())
 
-	orders, err := orchestrator.fetchOrders(context.Background(), Options{
+	fetchResult, err := orchestrator.fetchOrders(context.Background(), Options{
 		LookbackDays: 30,
 		OrderID:      "112-5922286-2695428",
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	assert.Equal(t, []providers.Order{order}, orders)
@@ -335,10 +343,11 @@ func TestOrchestrator_fetchOrdersReturnsDirectLookupError(t *testing.T) {
 		Return(nil, errors.New("session expired"))
 	orchestrator := NewOrchestrator(mockProvider, nil, nil, slog.Default())
 
-	orders, err := orchestrator.fetchOrders(context.Background(), Options{
+	fetchResult, err := orchestrator.fetchOrders(context.Background(), Options{
 		LookbackDays: 30,
 		OrderID:      "112-5922286-2695428",
 	})
+	orders := fetchResult.Orders
 
 	require.EqualError(t, err, "failed to fetch order 112-5922286-2695428: session expired")
 	assert.Nil(t, orders)
@@ -365,7 +374,8 @@ func TestOrchestrator_fetchOrders_LogsProviderFetch(t *testing.T) {
 	orchestrator := NewOrchestrator(mockProvider, nil, store, logger)
 	orchestrator.runID = 77
 
-	orders, err := orchestrator.fetchOrders(context.Background(), Options{LookbackDays: 14})
+	fetchResult, err := orchestrator.fetchOrders(context.Background(), Options{LookbackDays: 14})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 

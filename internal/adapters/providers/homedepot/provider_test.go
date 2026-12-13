@@ -123,10 +123,11 @@ func TestProvider_FetchOrders_HappyPath(t *testing.T) {
 	m := &mockClient{summaries: summaries, details: details}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, -1, 0),
 		EndDate:   time.Now(),
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	require.Len(t, orders, 2)
@@ -154,11 +155,12 @@ func TestProvider_FetchOrders_MaxOrdersCap(t *testing.T) {
 	m := &mockClient{summaries: summaries, details: details}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, -1, 0),
 		EndDate:   time.Now(),
 		MaxOrders: 2,
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	assert.Len(t, orders, 2)
@@ -192,7 +194,8 @@ func TestProvider_FetchOrders_SkipsFailedDetail(t *testing.T) {
 	}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	assert.Len(t, orders, 2, "the failed order should be skipped, not fatal")
 }
@@ -204,7 +207,8 @@ func TestProvider_FetchOrders_ContextCancelled(t *testing.T) {
 	m := &mockClient{summaries: []hdgo.OrderSummary{{OrderNumbers: []string{"X"}, OrderOrigin: "online"}}}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(ctx, providers.FetchOptions{})
+	fetchResult, err := p.FetchOrders(ctx, providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "cancelled")
 	assert.Empty(t, orders)

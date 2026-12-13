@@ -112,9 +112,9 @@ func (p *Provider) DisplayName() string { return "Home Depot" }
 // error so the sync is not reported as an empty success. Returns do not count
 // toward that error: one that cannot be read is only a warning. All returned
 // errors are sanitized (see SanitizeError).
-func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	if p.client == nil {
-		return nil, fmt.Errorf("home depot client not initialized")
+		return providers.FetchResult{}, fmt.Errorf("home depot client not initialized")
 	}
 
 	p.logger.Info("fetching orders",
@@ -125,7 +125,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	summaries, err := p.client.ListOrders(ctx, opts.StartDate, opts.EndDate)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list home depot orders: %w", SanitizeError(err))
+		return providers.FetchResult{}, fmt.Errorf("failed to list home depot orders: %w", SanitizeError(err))
 	}
 
 	orders := make([]providers.Order, 0, len(summaries))
@@ -138,7 +138,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			break
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("cancelled during order fetch: %w", SanitizeError(err))
+			return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", SanitizeError(err))
 		}
 
 		// Cancelled orders were never charged.
@@ -171,7 +171,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 		if attempted > 0 {
 			if err := p.sleep(ctx, p.rateLimit); err != nil {
-				return nil, fmt.Errorf("cancelled during order fetch: %w", SanitizeError(err))
+				return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", SanitizeError(err))
 			}
 		}
 		attempted++
@@ -180,7 +180,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		if err != nil {
 			var hdErr *Error
 			if errors.As(err, &hdErr) && hdErr.systemic() {
-				return nil, fmt.Errorf("failed to fetch home depot order details: %w", err)
+				return providers.FetchResult{}, fmt.Errorf("failed to fetch home depot order details: %w", err)
 			}
 			p.logger.Warn("failed to fetch home depot order details, skipping",
 				slog.String("order_ref", summaryRef(summary)),
@@ -240,12 +240,12 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			slog.Int("fetched", len(orders)),
 			slog.Any("order_refs", skipped))
 		if purchases == 0 {
-			return nil, fmt.Errorf("failed to fetch any home depot order details (%d skipped)", len(skipped))
+			return providers.FetchResult{}, fmt.Errorf("failed to fetch any home depot order details (%d skipped)", len(skipped))
 		}
 	}
 
 	p.logger.Info("fetched orders", slog.Int("total", len(orders)))
-	return orders, nil
+	return providers.FetchResult{Orders: orders}, nil
 }
 
 // getOrderWithRetry fetches one order's details, retrying rate-limited

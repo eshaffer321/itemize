@@ -420,10 +420,17 @@ func (o *Orchestrator) Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	// 3. Fetch orders from provider
-	orders, err := o.fetchOrders(ctx, opts)
+	fetched, err := o.fetchOrders(ctx, opts)
 	if err != nil {
 		o.completeFailedRun(1)
 		return nil, err
+	}
+	orders := fetched.Orders
+	for _, partialErr := range fetched.PartialErrors {
+		result.ErrorCount++
+		result.Errors = append(result.Errors, partialErr)
+		result.NonOrderErrors = append(result.NonOrderErrors, partialErr)
+		o.logger.Error("Provider fetch partially failed; continuing with fetched orders", "error", partialErr)
 	}
 
 	// 4c. Resolve optional Monarch transaction owner (read-only lookup, also validated in dry-run)

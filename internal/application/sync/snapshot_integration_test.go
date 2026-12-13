@@ -18,15 +18,16 @@ import (
 )
 
 type integProvider struct {
-	name    string
-	display string
-	orders  []providers.Order
+	name          string
+	display       string
+	orders        []providers.Order
+	partialErrors []error
 }
 
 func (p *integProvider) Name() string        { return p.name }
 func (p *integProvider) DisplayName() string { return p.display }
-func (p *integProvider) FetchOrders(_ context.Context, _ providers.FetchOptions) ([]providers.Order, error) {
-	return p.orders, nil
+func (p *integProvider) FetchOrders(_ context.Context, _ providers.FetchOptions) (providers.FetchResult, error) {
+	return providers.FetchResult{Orders: p.orders, PartialErrors: p.partialErrors}, nil
 }
 func (p *integProvider) GetOrderDetails(_ context.Context, id string) (providers.Order, error) {
 	for _, o := range p.orders {

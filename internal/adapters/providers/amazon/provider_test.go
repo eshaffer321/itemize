@@ -221,12 +221,13 @@ func TestProvider_FetchOrdersUsesAmazonGoClientAndTransactions(t *testing.T) {
 	}
 	provider := NewProviderWithClient(nil, nil, client)
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate:      orderDate.AddDate(0, 0, -1),
 		EndDate:        orderDate.AddDate(0, 0, 1),
 		MaxOrders:      10,
 		IncludeDetails: true,
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
@@ -269,7 +270,8 @@ func TestProvider_FetchOrdersKeepsOrderWhenTransactionsFail(t *testing.T) {
 	}
 	provider := NewProviderWithClient(nil, nil, client)
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
@@ -294,7 +296,8 @@ func TestProvider_FetchOrdersGenuineEmptyTransactionsStillReturnsPending(t *test
 	}
 	provider := NewProviderWithClient(nil, nil, client)
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
@@ -313,7 +316,8 @@ func TestProvider_FetchOrdersReturnsHealthCheckError(t *testing.T) {
 	client := &fakeAmazonClient{healthErr: errors.New("missing essential cookies")}
 	provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+	orders := fetchResult.Orders
 
 	require.Error(t, err)
 	assert.Nil(t, orders)
@@ -460,7 +464,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 
 		require.Error(t, err)
 		assert.Nil(t, orders)
@@ -482,7 +487,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 
 		require.Error(t, err)
 		assert.Nil(t, orders)
@@ -504,7 +510,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 
 		require.Error(t, err)
 		assert.Nil(t, orders)
@@ -525,7 +532,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 		require.Error(t, err)
 		assert.Nil(t, orders)
 		assert.ErrorIs(t, err, context.Canceled)
@@ -550,7 +558,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 2)
 		assert.Equal(t, map[string]int{
@@ -576,7 +585,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 		require.Error(t, err)
 		assert.Nil(t, orders)
 		assert.ErrorIs(t, err, context.DeadlineExceeded)
@@ -594,7 +604,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Nil(t, orders)
 		assert.False(t, client.cookiesSaved)
@@ -602,7 +613,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		// Empty result with a live context still succeeds and saves cookies.
 		liveClient := &fakeAmazonClient{}
 		liveProvider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, liveClient)
-		liveOrders, err := liveProvider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		liveResult, err := liveProvider.FetchOrders(context.Background(), providers.FetchOptions{IncludeDetails: true})
+		liveOrders := liveResult.Orders
 		require.NoError(t, err)
 		assert.Empty(t, liveOrders)
 		assert.True(t, liveClient.cookiesSaved)
@@ -622,7 +634,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 		require.ErrorIs(t, err, context.Canceled)
 		assert.Nil(t, orders)
 		assert.False(t, client.cookiesSaved)
@@ -643,7 +656,8 @@ func TestProvider_FetchOrdersFailsFastOnFatalTransactionErrors(t *testing.T) {
 		}
 		provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife"}, client)
 
-		orders, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		fetchResult, err := provider.FetchOrders(ctx, providers.FetchOptions{IncludeDetails: true})
+		orders := fetchResult.Orders
 		require.Error(t, err)
 		assert.Nil(t, orders)
 		assert.ErrorIs(t, err, context.Canceled)

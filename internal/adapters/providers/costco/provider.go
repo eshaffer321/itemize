@@ -65,46 +65,50 @@ func (p *Provider) DisplayName() string {
 	return "Costco"
 }
 
-// FetchOrders fetches orders within the specified date range
-func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+// FetchOrders fetches orders within the specified date range.
+//
+// One failing source (online orders or receipts) is reported in
+// FetchResult.PartialErrors next to the other source's orders, so the run can
+// still process them while exiting non-zero. Both failing is a failed fetch,
+// since reporting zero orders would hide an expired login.
+func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	p.logger.Info("fetching orders",
 		slog.Time("start_date", opts.StartDate),
 		slog.Time("end_date", opts.EndDate),
 		slog.Int("max_orders", opts.MaxOrders),
 	)
 
-	var allOrders []providers.Order
+	var result providers.FetchResult
 
-	// A single failing source degrades gracefully; both failing is a failed
-	// fetch, since reporting zero orders would hide an expired login.
 	onlineOrders, onlineErr := p.fetchOnlineOrders(ctx, opts)
 	if onlineErr != nil {
-		p.logger.Error("failed to fetch online orders", slog.String("error", onlineErr.Error()))
+		result.PartialErrors = append(result.PartialErrors, onlineErr)
 	} else {
-		allOrders = append(allOrders, onlineOrders...)
+		result.Orders = append(result.Orders, onlineOrders...)
 	}
 
 	receipts, receiptsErr := p.fetchReceipts(ctx, opts)
 	if receiptsErr != nil {
-		p.logger.Error("failed to fetch receipts", slog.String("error", receiptsErr.Error()))
+		result.PartialErrors = append(result.PartialErrors, receiptsErr)
 	} else {
-		allOrders = append(allOrders, receipts...)
+		result.Orders = append(result.Orders, receipts...)
 	}
 
 	if onlineErr != nil && receiptsErr != nil {
-		return nil, errors.Join(onlineErr, receiptsErr)
+		return providers.FetchResult{}, errors.Join(onlineErr, receiptsErr)
 	}
 
 	// Apply max orders limit if specified
-	if opts.MaxOrders > 0 && len(allOrders) > opts.MaxOrders {
-		allOrders = allOrders[:opts.MaxOrders]
+	if opts.MaxOrders > 0 && len(result.Orders) > opts.MaxOrders {
+		result.Orders = result.Orders[:opts.MaxOrders]
 	}
 
 	p.logger.Info("fetched orders",
-		slog.Int("total", len(allOrders)),
+		slog.Int("total", len(result.Orders)),
+		slog.Int("partial_errors", len(result.PartialErrors)),
 	)
 
-	return allOrders, nil
+	return result, nil
 }
 
 func (p *Provider) fetchOnlineOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {

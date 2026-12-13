@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"testing"
@@ -556,5 +557,70 @@ func TestExitCodeForError_CostcoBothLookupsFail(t *testing.T) {
 	t.Run("non-auth failures from both lookups exit 1", func(t *testing.T) {
 		err := fetchFailure(errors.New("connection reset by peer"), errors.New("connection reset by peer"))
 		assert.Equal(t, ExitCodeError, exitCodeForError(err, "costco"))
+	})
+}
+
+// Issue #283: when only one Costco lookup fails, the orchestrator records the
+// provider's partial error on the Result. The run must still exit non-zero and
+// the failure must be visible in JSON output and multi-target exit codes.
+func TestPartialFetchFailure_CostcoExitCodeAndJSON(t *testing.T) {
+	now := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	partialResult := func(cause error) *sync.Result {
+		partial := fmt.Errorf("failed to get receipts: %w", cause)
+		return &sync.Result{
+			ErrorCount:     1,
+			Errors:         []error{partial},
+			NonOrderErrors: []error{partial},
+			FetchSummary:   sync.FetchSummary{OrdersFetched: 0},
+		}
+	}
+
+	t.Run("non-auth partial failure exits 1 and is not OK", func(t *testing.T) {
+		res := partialResult(errors.New("decode receipts: unexpected shape"))
+		assert.Equal(t, ExitCodeError, exitCodeForProviderSync(res, "costco"))
+
+		out, err := buildProviderSyncJSONOutput("costco", "", "", SyncFlags{JSON: true}, res, nil, now, 0)
+		require.NoError(t, err)
+		assert.False(t, out.OK, "a zero-order run with a partial failure must not look clean")
+		require.Len(t, out.Errors, 1)
+		assert.Contains(t, out.Errors[0], "failed to get receipts")
+		assert.Empty(t, out.ActionRequired.AuthErrors)
+
+		multi := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{{
+				Target: targets.Target{Provider: "costco", DisplayName: "Costco", Configured: true},
+				Result: res,
+			}},
+			TotalOrderErrors: res.ErrorCount,
+		}
+		assert.Equal(t, ExitCodeError, exitCodeForMultiSync(multi))
+	})
+
+	t.Run("auth partial failure exits 3 and lists the auth error", func(t *testing.T) {
+		res := partialResult(&costcogo.AuthError{StatusCode: 401, Description: "token expired"})
+		require.ErrorIs(t, res.Errors[0], costcogo.ErrAuth)
+		assert.Equal(t, ExitCodeAuth, exitCodeForProviderSync(res, "costco"))
+
+		out, err := buildProviderSyncJSONOutput("costco", "", "", SyncFlags{JSON: true}, res, nil, now, 0)
+		require.NoError(t, err)
+		assert.False(t, out.OK)
+		require.Len(t, out.ActionRequired.AuthErrors, 1)
+
+		multi := &sync.MultiRunResult{
+			Targets: []sync.TargetRunResult{{
+				Target: targets.Target{Provider: "costco", DisplayName: "Costco", Configured: true},
+				Result: res,
+			}},
+			TotalOrderErrors: res.ErrorCount,
+		}
+		assert.Equal(t, ExitCodeAuth, exitCodeForMultiSync(multi))
+	})
+
+	t.Run("summary shows the failure instead of a clean empty run", func(t *testing.T) {
+		res := partialResult(errors.New("decode receipts: unexpected shape"))
+		var buf bytes.Buffer
+		FprintSyncSummary(&buf, res, nil, false, false)
+		assert.Contains(t, buf.String(), "Errors=1")
+		assert.Contains(t, buf.String(), "failed to get receipts")
 	})
 }

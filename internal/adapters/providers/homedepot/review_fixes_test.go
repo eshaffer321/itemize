@@ -100,7 +100,8 @@ func TestProvider_FetchOrders_RejectsIncompleteInstoreIdentity(t *testing.T) {
 	}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 	assert.Equal(t, "OK", orders[0].GetID())
@@ -129,7 +130,8 @@ func TestProvider_FetchOrders_AllAuthFailAborts(t *testing.T) {
 	}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.Error(t, err)
 	assert.Nil(t, orders)
 	var hdErr *Error
@@ -163,7 +165,8 @@ func TestProvider_FetchOrders_RateLimitedRetriesThenSucceeds(t *testing.T) {
 	}
 	p := newTestProvider(m)
 
-	orders, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := p.FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	assert.Len(t, orders, 3)
 	assert.Equal(t, 4, m.getOrderCalls)

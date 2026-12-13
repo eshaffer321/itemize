@@ -315,10 +315,10 @@ type blockingProvider struct {
 func (p *blockingProvider) Name() string        { return "walmart" }
 func (p *blockingProvider) DisplayName() string { return "Walmart" }
 
-func (p *blockingProvider) FetchOrders(ctx context.Context, _ providers.FetchOptions) ([]providers.Order, error) {
+func (p *blockingProvider) FetchOrders(ctx context.Context, _ providers.FetchOptions) (providers.FetchResult, error) {
 	fetch := blockedFetch{ctx: ctx, finish: make(chan error, 1)}
 	p.fetches <- fetch
-	return nil, <-fetch.finish
+	return providers.FetchResult{}, <-fetch.finish
 }
 
 func newBlockingSyncService() (*SyncService, chan blockedFetch) {

@@ -1204,12 +1204,14 @@ func defaultRunTargetOrders(
 		orders, fetchErr = provider.FetchOrder(ctx, flags.OrderID)
 	} else {
 		end := time.Now()
-		orders, fetchErr = provider.FetchOrders(ctx, providers.FetchOptions{
+		var fetched providers.FetchResult
+		fetched, fetchErr = provider.FetchOrders(ctx, providers.FetchOptions{
 			StartDate:      end.AddDate(0, 0, -flags.LookbackDays),
 			EndDate:        end,
 			MaxOrders:      flags.MaxOrders,
 			IncludeDetails: true,
 		})
+		orders = fetched.Orders
 	}
 	if fetchErr != nil {
 		return fmt.Errorf("failed to fetch Target orders: %w", fetchErr)

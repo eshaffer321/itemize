@@ -172,9 +172,9 @@ func (p *Provider) DisplayName() string {
 }
 
 // FetchOrders fetches orders from Amazon within the specified date range.
-func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	if err := contextErr(ctx); err != nil {
-		return nil, err
+		return providers.FetchResult{}, err
 	}
 
 	p.logger.Info("fetching orders",
@@ -185,10 +185,10 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	client, err := p.getClient()
 	if err != nil {
-		return nil, err
+		return providers.FetchResult{}, err
 	}
 	if err := client.HealthCheck(); err != nil {
-		return nil, p.healthCheckError(ctx, err)
+		return providers.FetchResult{}, p.healthCheckError(ctx, err)
 	}
 
 	amazonOrders, err := client.FetchOrders(ctx, amazongo.FetchOptions{
@@ -198,10 +198,10 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		IncludeDetails: opts.IncludeDetails,
 	})
 	if err != nil {
-		return nil, p.wrapClientError(ctx, "failed to fetch Amazon orders", err)
+		return providers.FetchResult{}, p.wrapClientError(ctx, "failed to fetch Amazon orders", err)
 	}
 	if err := contextErr(ctx); err != nil {
-		return nil, err
+		return providers.FetchResult{}, err
 	}
 
 	orders := make([]providers.Order, 0, len(amazonOrders))
@@ -212,7 +212,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 		order, err := p.buildOrderWithTransactions(ctx, client, amazonOrder)
 		if err != nil {
-			return nil, err
+			return providers.FetchResult{}, err
 		}
 		orders = append(orders, order)
 	}
@@ -220,7 +220,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	p.logger.Info("processed orders", slog.Int("count", len(orders)))
 	p.saveCookies(client)
 
-	return orders, nil
+	return providers.FetchResult{Orders: orders}, nil
 }
 
 // GetOrderDetails fetches details for a specific order.

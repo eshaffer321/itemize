@@ -44,7 +44,8 @@ const instoreKey = "1234"
 
 func fetchAll(t *testing.T, m *mockClient) []providers.Order {
 	t.Helper()
-	orders, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	fetchResult, err := newTestProvider(m).FetchOrders(context.Background(), providers.FetchOptions{})
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	return orders
 }

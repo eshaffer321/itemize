@@ -86,10 +86,10 @@ func (p *Provider) DisplayName() string {
 }
 
 // FetchOrders fetches orders within the specified date range
-func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	client, cleanup, err := p.openClient("walmart sync")
 	if err != nil {
-		return nil, err
+		return providers.FetchResult{}, err
 	}
 	defer cleanup()
 
@@ -112,7 +112,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	// Fetch purchase history from Walmart API
 	resp, err := client.GetPurchaseHistory(ctx, req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch walmart orders: %w", err)
+		return providers.FetchResult{}, fmt.Errorf("failed to fetch walmart orders: %w", err)
 	}
 
 	collapsed := collapseOrderSummaries(resp.Data.OrderHistoryV2.OrderGroups)
@@ -157,7 +157,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	for _, summary := range orderSummaries {
 		// Check for context cancellation before each order fetch
 		if err := ctx.Err(); err != nil {
-			return providerOrders, fmt.Errorf("cancelled during order fetch: %w", err)
+			return providers.FetchResult{Orders: providerOrders}, fmt.Errorf("cancelled during order fetch: %w", err)
 		}
 
 		// The domain order requires details even when IncludeDetails is false.
@@ -165,7 +165,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		fullOrder, err := client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
 		if err != nil {
 			if errors.Is(err, walmartclient.ErrBotChallenge) {
-				return providerOrders, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
+				return providers.FetchResult{Orders: providerOrders}, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
 			}
 			p.logger.Warn("failed to fetch order details, skipping",
 				slog.String("order_id", summary.OrderID),
@@ -184,7 +184,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	p.logger.Info("fetched orders", slog.Int("total", len(providerOrders)))
 
-	return providerOrders, nil
+	return providers.FetchResult{Orders: providerOrders}, nil
 }
 
 type collapsedOrderSummary struct {

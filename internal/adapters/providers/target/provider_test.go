@@ -111,7 +111,8 @@ func itemSummary(order providers.Order) []string {
 
 func TestFetchOrders(t *testing.T) {
 	api := fixtureAPI(t)
-	orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+	fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 
 	// The return and the July receipt are skipped without reading their details.
@@ -165,13 +166,15 @@ func TestFetchOrdersPaging(t *testing.T) {
 
 	opts := window
 	opts.IncludeDetails = false
-	orders, err := p.FetchOrders(context.Background(), opts)
+	fetchResult, err := p.FetchOrders(context.Background(), opts)
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 	assert.Equal(t, []string{"history STORE 1", "history ONLINE 1", "history ONLINE 2"}, api.calls)
 	assert.Len(t, orders, 3)
 
 	opts.MaxOrders = 2
-	orders, err = p.FetchOrders(context.Background(), opts)
+	fetchResult, err = p.FetchOrders(context.Background(), opts)
+	orders = fetchResult.Orders
 	require.NoError(t, err)
 	assert.Len(t, orders, 2)
 }
@@ -180,7 +183,8 @@ func TestFetchOrdersErrors(t *testing.T) {
 	t.Run("one bad order is skipped", func(t *testing.T) {
 		api := fixtureAPI(t)
 		api.detailErr = map[string]error{"6032-2290-0172-8918": errors.New("target: HTTP 500")}
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 1)
 		assert.Equal(t, "912002749053897", orders[0].GetID())
@@ -228,7 +232,8 @@ func splitAPI(t *testing.T) *fakeAPI {
 
 func TestOrderChargedPerShipment(t *testing.T) {
 	api := splitAPI(t)
-	orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+	fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+	orders := fetchResult.Orders
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{
@@ -266,7 +271,8 @@ func TestOrderChargedInParts(t *testing.T) {
 		// order total plus the coupon: one charge is read whole whatever its amount.
 		api := splitAPI(t)
 		api.invoices["912002800000001"] = &targetgo.InvoiceList{Invoices: []targetgo.InvoiceSummary{{ID: "2000", Type: "SHIPMENT", Date: "2026-09-21T15:00:00.000Z", Amount: 73.69}}}
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 1)
 		assert.Equal(t, "912002800000001", orders[0].GetID())
@@ -281,7 +287,8 @@ func TestOrderChargedInParts(t *testing.T) {
 			{Type: "MANUFACTURERCOUPON", SubType: "DIGITAL", TotalCharged: 1},
 			{Type: "TARGETDEBIT", SubType: "NONE", TotalCharged: 45.87},
 		}
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 2)
 		assert.InDelta(t, 45.87, orders[1].GetTotal(), 1e-9)
@@ -293,7 +300,8 @@ func TestOrderChargedInParts(t *testing.T) {
 			{Type: "GIFTCARD", TotalCharged: 10},
 			{Type: "VISA", TotalCharged: 36.87},
 		}
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 2)
 		second := orders[1]
@@ -309,7 +317,8 @@ func TestOrderChargedInParts(t *testing.T) {
 	t.Run("an unreadable invoice fails the order", func(t *testing.T) {
 		api := splitAPI(t)
 		api.detailErr = map[string]error{"2002": errors.New("target: HTTP 500")}
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		assert.Empty(t, orders, "neither charge is synced until both can be read")
 
@@ -353,7 +362,8 @@ func TestItemWithoutName(t *testing.T) {
 		api.history[targetgo.PurchaseStore][0].Orders[0].OrderLines = []targetgo.OrderLine{
 			{Item: targetgo.Item{TCIN: "54191097", Description: "Men&#39;s Crew Socks 6pk - Gray"}},
 		}
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 2)
 		assert.Equal(t, receipt, orders[0].GetID())
@@ -369,7 +379,8 @@ func TestItemWithoutName(t *testing.T) {
 		api := fixtureAPI(t)
 		api.store[receipt].OrderLines[1].Item = unnamed
 		p := NewProvider(api, nil)
-		orders, err := p.FetchOrders(context.Background(), window)
+		fetchResult, err := p.FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 1)
 		assert.Equal(t, "912002749053897", orders[0].GetID())
@@ -395,7 +406,8 @@ func TestItemWithoutName(t *testing.T) {
 		_, err := NewProvider(api, nil).GetOrderDetails(context.Background(), "912002749053897")
 		require.Error(t, err, "nothing to name it from without the history entry")
 
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 2)
 		assert.Equal(t, []string{
@@ -407,7 +419,8 @@ func TestItemWithoutName(t *testing.T) {
 	t.Run("an invoice line named from its order line", func(t *testing.T) {
 		api := splitAPI(t)
 		api.invoice["2002"].Lines[0].Item.Description = ""
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 2)
 		assert.Equal(t, []string{
@@ -424,7 +437,8 @@ func TestItemWithoutName(t *testing.T) {
 		// The charges are read from the invoices, which have every name.
 		api := splitAPI(t)
 		api.online["912002800000001"].Packages[0].OrderLines[0].Item.Description = ""
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		assert.Len(t, orders, 2)
 	})
@@ -537,7 +551,8 @@ func TestOrdersNotChargedToACardAreLeftOut(t *testing.T) {
 		api := fixtureAPI(t)
 		api.store["6032-2290-0172-8918"].PaymentTransactions = giftCard(24.42)
 		p := NewProvider(api, nil)
-		orders, err := p.FetchOrders(context.Background(), window)
+		fetchResult, err := p.FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 1)
 		assert.Equal(t, "912002749053897", orders[0].GetID())
@@ -549,7 +564,8 @@ func TestOrdersNotChargedToACardAreLeftOut(t *testing.T) {
 	t.Run("an online order paid with a gift card", func(t *testing.T) {
 		api := fixtureAPI(t)
 		api.online["912002749053897"].Payments = giftCard(35.67)
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 1)
 		assert.Equal(t, "6032-2290-0172-8918", orders[0].GetID())
@@ -565,7 +581,8 @@ func TestOrdersNotChargedToACardAreLeftOut(t *testing.T) {
 				api.history[targetgo.PurchaseOnline][0].Orders[i].Summary = targetgo.Totals{}
 			}
 		}
-		orders, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 1)
 		assert.Equal(t, "6032-2290-0172-8918", orders[0].GetID())
@@ -575,7 +592,8 @@ func TestOrdersNotChargedToACardAreLeftOut(t *testing.T) {
 		api := splitAPI(t)
 		api.invoice["2001"].Payments = []targetgo.InvoicePayment{{Type: "TARGETGIFTCARD", SubType: "NONE", TotalCharged: 25.82}}
 		p := NewProvider(api, nil)
-		orders, err := p.FetchOrders(context.Background(), window)
+		fetchResult, err := p.FetchOrders(context.Background(), window)
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		require.Len(t, orders, 1)
 		assert.Equal(t, "912002800000001-2", orders[0].GetID(), "the other charge keeps its id")

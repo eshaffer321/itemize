@@ -50,16 +50,16 @@ func (p *Provider) GetRateLimit() time.Duration { return 3 * time.Second }
 // with IncludeDetails, reads each one's items (an online order charged in parts gives one Order per
 // charge). A rejected login or a bot challenge fails the whole fetch; any other error on a single
 // order is logged and that order is left for the next run.
-func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	var orders []providers.Order
 	for _, purchaseType := range []string{targetgo.PurchaseStore, targetgo.PurchaseOnline} {
 		summaries, err := p.listSince(ctx, purchaseType, opts.StartDate)
 		if err != nil {
-			return nil, err
+			return providers.FetchResult{}, err
 		}
 		for _, s := range summaries {
 			if opts.MaxOrders > 0 && len(orders) >= opts.MaxOrders {
-				return orders, nil
+				return providers.FetchResult{Orders: orders}, nil
 			}
 			if skip := p.skipReason(s, opts); skip != "" {
 				p.logger.Debug("skipping Target order", "order_id", s.ID(), "reason", skip)
@@ -72,7 +72,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			parts, err := p.details(ctx, s, purchaseType)
 			if err != nil {
 				if fatal(err) {
-					return nil, err
+					return providers.FetchResult{}, err
 				}
 				p.logger.Error("failed to fetch Target order", "order_id", s.ID(), "error", err)
 				continue
@@ -83,7 +83,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		}
 	}
 	p.logger.Info("fetched Target orders", "count", len(orders))
-	return orders, nil
+	return providers.FetchResult{Orders: orders}, nil
 }
 
 // laterCharge matches the id of a later charge of an online order charged in parts: <order number>-<n>.
