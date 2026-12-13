@@ -7,6 +7,7 @@ import (
 	"time"
 
 	amazongo "github.com/eshaffer321/amazon-go"
+	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -531,4 +532,29 @@ func (s selectiveFailingUnmatchedRepo) ListUnmatchedOrders(filter storage.Unmatc
 		return nil, s.err
 	}
 	return s.MockRepository.ListUnmatchedOrders(filter)
+}
+
+// Issue #275: when both Costco lookups fail, Provider.FetchOrders joins the two
+// errors and the orchestrator wraps them as a failed fetch. An expired login must
+// then surface as ExitCodeAuth, not a clean zero-order exit.
+func TestExitCodeForError_CostcoBothLookupsFail(t *testing.T) {
+	fetchFailure := func(online, receipts error) error {
+		joined := errors.Join(
+			fmt.Errorf("failed to get online orders: %w", online),
+			fmt.Errorf("failed to get receipts: %w", receipts),
+		)
+		return fmt.Errorf("failed to fetch orders: %w", joined)
+	}
+
+	t.Run("auth errors from both lookups exit 3", func(t *testing.T) {
+		authErr := &costcogo.AuthError{StatusCode: 401, Description: "token expired"}
+		err := fetchFailure(authErr, authErr)
+		require.ErrorIs(t, err, costcogo.ErrAuth)
+		assert.Equal(t, ExitCodeAuth, exitCodeForError(err, "costco"))
+	})
+
+	t.Run("non-auth failures from both lookups exit 1", func(t *testing.T) {
+		err := fetchFailure(errors.New("connection reset by peer"), errors.New("connection reset by peer"))
+		assert.Equal(t, ExitCodeError, exitCodeForError(err, "costco"))
+	})
 }

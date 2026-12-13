@@ -75,21 +75,24 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	var allOrders []providers.Order
 
-	// Fetch online orders
-	onlineOrders, err := p.fetchOnlineOrders(ctx, opts)
-	if err != nil {
-		p.logger.Error("failed to fetch online orders", slog.String("error", err.Error()))
-		// Continue to try receipts even if online orders fail
+	// A single failing source degrades gracefully; both failing is a failed
+	// fetch, since reporting zero orders would hide an expired login.
+	onlineOrders, onlineErr := p.fetchOnlineOrders(ctx, opts)
+	if onlineErr != nil {
+		p.logger.Error("failed to fetch online orders", slog.String("error", onlineErr.Error()))
 	} else {
 		allOrders = append(allOrders, onlineOrders...)
 	}
 
-	// Fetch in-store receipts
-	receipts, err := p.fetchReceipts(ctx, opts)
-	if err != nil {
-		p.logger.Error("failed to fetch receipts", slog.String("error", err.Error()))
+	receipts, receiptsErr := p.fetchReceipts(ctx, opts)
+	if receiptsErr != nil {
+		p.logger.Error("failed to fetch receipts", slog.String("error", receiptsErr.Error()))
 	} else {
 		allOrders = append(allOrders, receipts...)
+	}
+
+	if onlineErr != nil && receiptsErr != nil {
+		return nil, errors.Join(onlineErr, receiptsErr)
 	}
 
 	// Apply max orders limit if specified
