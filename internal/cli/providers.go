@@ -268,11 +268,22 @@ func InspectCostcoTokens() (*costcogo.StoredTokens, error) {
 	return costcogo.LoadTokens()
 }
 
-// HasWalmartCredentials reports whether ~/.walmart-api/cookies.json passes
-// runtime snapshot metadata checks (regular, non-symlink, non-empty, <= 4 MiB).
+type walmartCredentialState struct {
+	valid      bool
+	configured bool
+	detail     string
+	fix        string
+}
+
+// HasWalmartCredentials reports whether Walmart has local credential state on
+// disk (~/.walmart-api/cookies.json). Broken on-disk paths (symlinks,
+// directories, >4 MiB files, unreadable entries) intentionally return true so
+// `itemize doctor` and `itemize sync` run the Walmart check and fail loudly
+// with actionable remediation instead of silently skipping Walmart as unconfigured
+// (matching HasCostcoCredentials).
 func HasWalmartCredentials() (bool, string) {
-	ok, detail, _ := inspectWalmartCredentials()
-	return ok, detail
+	st := inspectWalmartCredentials()
+	return st.configured, st.detail
 }
 
 func walmartFixHintForError(display string, err error) string {
@@ -288,30 +299,44 @@ func walmartFixHintForError(display string, err error) string {
 	}
 }
 
-func inspectWalmartCredentials() (ok bool, detail, fix string) {
+func providerFixHintForError(provider, account, cookieFile string, err error) string {
+	if provider == targets.ProviderWalmart {
+		display := "~/.walmart-api/cookies.json"
+		if p, pathErr := connectadapter.DefaultWalmartCookiePath(); pathErr == nil {
+			display = shortenHomePath(p)
+		}
+		return walmartFixHintForError(display, err)
+	}
+	return targets.FixCommand(provider, account, cookieFile)
+}
+
+func inspectWalmartCredentials() walmartCredentialState {
 	cookiePath, err := connectadapter.DefaultWalmartCookiePath()
 	if err != nil {
-		return false, err.Error(), targets.FixCommand(targets.ProviderWalmart, "", "")
+		return walmartCredentialState{
+			detail: err.Error(),
+			fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
+		}
 	}
 	display := shortenHomePath(cookiePath)
 	if _, err := connectadapter.InspectWalmartCookieFile(cookiePath); err != nil {
 		hint := walmartFixHintForError(display, err)
 		switch {
 		case errors.Is(err, connectadapter.ErrWalmartCookieNotFound):
-			return false, fmt.Sprintf("%s not found", display), hint
+			return walmartCredentialState{detail: fmt.Sprintf("%s not found", display), fix: hint}
 		case errors.Is(err, connectadapter.ErrWalmartCookieEmpty):
-			return false, fmt.Sprintf("%s is empty", display), hint
+			return walmartCredentialState{detail: fmt.Sprintf("%s is empty", display), fix: hint}
 		case errors.Is(err, connectadapter.ErrWalmartCookieSymlink):
-			return false, fmt.Sprintf("%s is a symlink", display), hint
+			return walmartCredentialState{configured: true, detail: fmt.Sprintf("%s is a symlink", display), fix: hint}
 		case errors.Is(err, connectadapter.ErrWalmartCookieNonRegular):
-			return false, fmt.Sprintf("%s is not a regular file", display), hint
+			return walmartCredentialState{configured: true, detail: fmt.Sprintf("%s is not a regular file", display), fix: hint}
 		case errors.Is(err, connectadapter.ErrWalmartCookieTooLarge):
-			return false, fmt.Sprintf("%s exceeds maximum size", display), hint
+			return walmartCredentialState{configured: true, detail: fmt.Sprintf("%s exceeds maximum size", display), fix: hint}
 		default:
-			return false, fmt.Sprintf("%s unreadable: %v", display, err), hint
+			return walmartCredentialState{configured: true, detail: fmt.Sprintf("%s unreadable: %v", display, err), fix: hint}
 		}
 	}
-	return true, display, ""
+	return walmartCredentialState{valid: true, configured: true, detail: display}
 }
 
 // HasAmazonCredentials reports whether the resolved Amazon cookie file for account exists and is non-empty.

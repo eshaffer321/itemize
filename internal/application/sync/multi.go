@@ -28,9 +28,12 @@ type MultiRunOptions struct {
 	// HomeDepotCookieFile is the configured Home Depot cookie file, used in
 	// Home Depot fix hints.
 	HomeDepotCookieFile string
-	OnPreflight         func(PreflightSummary)
-	OnTargetStart       func(index, total int, target targets.Target)
-	OnTargetDone        func(index, total int, res TargetRunResult)
+	// FixHintForError optionally customizes the remediation hint for a failed
+	// provider auth/credential error before falling back to targets.FixCommand.
+	FixHintForError func(target targets.Target, err error) string
+	OnPreflight     func(PreflightSummary)
+	OnTargetStart   func(index, total int, target targets.Target)
+	OnTargetDone    func(index, total int, res TargetRunResult)
 }
 
 // TargetRunResult records the outcome of running one sync target.
@@ -132,7 +135,12 @@ func RunMulti(
 			if err != nil {
 				tr.Err = err
 				if isProviderAuthFailure(err) {
-					tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
+					if opts.FixHintForError != nil {
+						tr.FixHint = opts.FixHintForError(target, err)
+					}
+					if tr.FixHint == "" {
+						tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
+					}
 				}
 				multi.FailedTargets++
 			}

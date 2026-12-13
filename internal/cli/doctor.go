@@ -357,18 +357,18 @@ func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, ba
 }
 
 func checkWalmartDoctor(ctx context.Context, cfg *config.Config, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
-	ok, detail, fix := inspectWalmartCredentials()
-	if !ok {
+	st := inspectWalmartCredentials()
+	if !st.valid {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
-			Detail: detail,
-			Fix:    fix,
+			Detail: st.detail,
+			Fix:    st.fix,
 		}
 	}
 	if offline {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusOK,
-			Detail: fmt.Sprintf("cookies file present (%s, offline)", detail),
+			Detail: fmt.Sprintf("cookies file present (%s, offline)", st.detail),
 		}
 	}
 
@@ -384,7 +384,7 @@ func checkWalmartDoctor(ctx context.Context, cfg *config.Config, offline bool, b
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: cleanProviderError(targets.ProviderWalmart, err),
-			Fix:    walmartFixHintForError(detail, err),
+			Fix:    walmartFixHintForError(st.detail, err),
 		}
 	}
 	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}

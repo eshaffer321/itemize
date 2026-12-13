@@ -502,14 +502,15 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		outcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
 		assert.Equal(t, "itemize connect walmart", outcome.Fix)
 
-		// Symlinked Walmart cookies.json is rejected consistently by HasWalmartCredentials and offline doctor.
+		// Symlinked Walmart cookies.json reports configured=true so doctor/sync do
+		// not silently skip it, and offline doctor fails loudly with a remove/move hint.
 		if runtime.GOOS != "windows" {
 			targetFile := filepath.Join(t.TempDir(), "real-walmart.json")
 			require.NoError(t, os.WriteFile(targetFile, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
 			require.NoError(t, os.Symlink(targetFile, walmartCookie))
 
 			okSym, symDetail := HasWalmartCredentials()
-			assert.False(t, okSym)
+			assert.True(t, okSym, "broken Walmart symlink must remain discoverable so doctor/sync fail loudly instead of skipping")
 			assert.Contains(t, symDetail, "symlink")
 
 			symOutcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
