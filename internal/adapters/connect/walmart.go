@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -31,7 +30,7 @@ const (
 	walmartOrderPath          = "/orchestra/orders/graphql/getOrder"
 	maxWalmartValRetries      = 3
 	walmartValTimeout         = 30 * time.Second
-	MaxWalmartCookieFileBytes = 4 << 20 // 4 MiB
+	MaxWalmartCookieFileBytes = maxCookieSnapshotBytes
 )
 
 var (
@@ -197,19 +196,12 @@ func ReadWalmartCookieSnapshot(path string) ([]byte, error) {
 	if _, err := InspectWalmartCookieFile(path); err != nil {
 		return nil, err
 	}
-	// #nosec G304 -- path is the Lstat-verified regular Walmart cookie snapshot.
-	f, err := os.Open(path)
+	data, err := readBoundedFile(path, MaxWalmartCookieFileBytes)
 	if err != nil {
-		return nil, fmt.Errorf("open Walmart cookie file: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, MaxWalmartCookieFileBytes+1))
-	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrWalmartCookieTooLarge, path, MaxWalmartCookieFileBytes)
+		}
 		return nil, fmt.Errorf("read Walmart cookie file: %w", err)
-	}
-	if len(data) > MaxWalmartCookieFileBytes {
-		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrWalmartCookieTooLarge, path, MaxWalmartCookieFileBytes)
 	}
 	if len(data) == 0 {
 		return nil, fmt.Errorf("%w (%q); run 'itemize connect walmart'", ErrWalmartCookieEmpty, path)
@@ -360,88 +352,35 @@ func (c *WalmartConnector) connectBrowser(
 
 	emit(appconnect.StateWaitingForLogin, "Sign in to Walmart in the browser window. Itemize will continue automatically once authenticated...")
 
-	interval := c.pollInterval
-	if interval <= 0 {
-		interval = defaultPollInterval
+	snap, orderCount, err := pollBrowserAndValidate(ctx, browserValidationPoll[*walmartCookieSnapshot, int]{
+		Session:     sess,
+		Interval:    c.pollInterval,
+		Target:      TargetWalmart,
+		DisplayName: "Walmart",
+		MaxRetries:  maxWalmartValRetries,
+		Emit:        emit,
+		CheckTargets: func(pageTargets []browserauth.TargetInfo) (bool, error) {
+			return hasAuthenticatedWalmartPage(pageTargets), nil
+		},
+		Extract: func(rawCookies []browserauth.Cookie) (*walmartCookieSnapshot, string, bool) {
+			now := c.currentTime()
+			selected := selectWalmartCookies(rawCookies, now)
+			if !hasRequiredWalmartCookies(selected) {
+				return nil, "", false
+			}
+			profile := deriveWalmartRequestProfile(sess.Version(), c.goos)
+			return buildWalmartCookieSnapshot(selected, "browser", profile, now), hashWalmartCookies(selected), true
+		},
+		Validate: c.validateSnapshot,
+	})
+	if err != nil {
+		return nil, err
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 
-	var (
-		lastFailedHash string
-		failedAttempts int
-		lastValErr     error
-	)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-sess.Done():
-			return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-		case <-ticker.C:
-		}
-
-		pageTargets, tErr := sess.GetTargets(ctx)
-		if tErr != nil {
-			if isSessionClosed(sess, tErr) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(tErr, browserauth.ErrTransportClosed) {
-				return nil, tErr
-			}
-			continue
-		}
-		if !hasAuthenticatedWalmartPage(pageTargets) {
-			continue
-		}
-
-		rawCookies, cErr := sess.GetCookies(ctx)
-		if cErr != nil {
-			if isSessionClosed(sess, cErr) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(cErr, browserauth.ErrTransportClosed) {
-				return nil, cErr
-			}
-			continue
-		}
-
-		now := c.currentTime()
-		selected := selectWalmartCookies(rawCookies, now)
-		if !hasRequiredWalmartCookies(selected) {
-			continue
-		}
-
-		profile := deriveWalmartRequestProfile(sess.Version(), c.goos)
-		snap := buildWalmartCookieSnapshot(selected, "browser", profile, now)
-
-		emit(appconnect.StateValidating, "Validating Walmart session...")
-		orderCount, valErr := c.validateSnapshot(ctx, snap)
-		if valErr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			cookieHash := hashWalmartCookies(selected)
-			if cookieHash == lastFailedHash {
-				failedAttempts++
-			} else {
-				lastFailedHash = cookieHash
-				failedAttempts = 1
-			}
-			lastValErr = valErr
-			if failedAttempts >= maxWalmartValRetries {
-				return nil, fmt.Errorf("walmart session validation failed: %w", lastValErr)
-			}
-			emit(appconnect.StateWaitingForLogin, "Waiting for Walmart session to settle...")
-			continue
-		}
-
-		// Close the ephemeral browser before entering StateCommitting so Wait
-		// reports the settled credential write without blocking on teardown.
-		_ = sess.Close()
-		return c.persistWalmartSnapshot(destination, snap, orderCount, commit)
-	}
+	// Close the ephemeral browser before entering StateCommitting so Wait
+	// reports the settled credential write without blocking on teardown.
+	_ = sess.Close()
+	return c.persistWalmartSnapshot(destination, snap, orderCount, commit)
 }
 
 func (c *WalmartConnector) persistWalmartSnapshot(
@@ -524,6 +463,14 @@ func (c *WalmartConnector) defaultValidateSnapshot(ctx context.Context, snap *wa
 		}
 		return 0, err
 	}
+	return ValidateWalmartHistoryResponse(resp)
+}
+
+// ValidateWalmartHistoryResponse rejects HTTP 200 GraphQL responses whose
+// orderHistoryV2 payload was omitted (walmart-client-go v2.2.1 discards
+// top-level GraphQL errors, leaving OrderGroups nil on auth/challenge failures
+// while returning a non-nil empty slice for valid zero-order accounts).
+func ValidateWalmartHistoryResponse(resp *walmartclient.PurchaseHistoryResponse) (int, error) {
 	if resp == nil || resp.Data.OrderHistoryV2.OrderGroups == nil {
 		return 0, errors.New("walmart purchase history returned no orderHistoryV2 data (session rejected or GraphQL error)")
 	}
@@ -744,92 +691,31 @@ func ParseWalmartPasteInput(raw string, now time.Time) (*walmartCookieSnapshot, 
 }
 
 func parseWalmartCurl(raw string) (map[string]string, *walmartRequestProfile, error) {
-	if looksLikeWindowsCmdCurl(raw) {
-		return nil, nil, errors.New(`detected Windows cmd cURL syntax (^" / ^); in DevTools choose 'Copy as cURL (bash)' or paste the raw Cookie header instead`)
-	}
-	tokens, err := tokenizeShellCommand(raw)
+	parsed, err := parseCurlCommand(raw)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse cURL command: %w", err)
+		return nil, nil, err
 	}
 
 	cookies := make(map[string]string)
-	headers := make(map[string]string)
-	var requestURL string
-
-	for i := 1; i < len(tokens); i++ {
-		tok := tokens[i]
-		switch {
-		case tok == "-b" || tok == "--cookie":
-			if i+1 < len(tokens) {
-				i++
-				if err := addWalmartCurlCookieArg(tokens[i], cookies); err != nil {
-					return nil, nil, err
-				}
-			}
-		case strings.HasPrefix(tok, "--cookie="):
-			if err := addWalmartCurlCookieArg(strings.TrimPrefix(tok, "--cookie="), cookies); err != nil {
-				return nil, nil, err
-			}
-		case tok == "-H" || tok == "--header":
-			if i+1 < len(tokens) {
-				i++
-				if err := addWalmartCurlHeaderArg(tokens[i], cookies, headers); err != nil {
-					return nil, nil, err
-				}
-			}
-		case strings.HasPrefix(tok, "--header="):
-			if err := addWalmartCurlHeaderArg(strings.TrimPrefix(tok, "--header="), cookies, headers); err != nil {
-				return nil, nil, err
-			}
-		case tok == "-A" || tok == "--user-agent":
-			if i+1 < len(tokens) {
-				i++
-				val := strings.TrimSpace(tokens[i])
-				if strings.ContainsAny(val, "\r\n") {
-					return nil, nil, errors.New("invalid Walmart header: contains CR/LF control characters")
-				}
-				if val != "" {
-					headers["user-agent"] = val
-				}
-			}
-		case strings.HasPrefix(tok, "--user-agent="):
-			val := strings.TrimSpace(strings.TrimPrefix(tok, "--user-agent="))
-			if strings.ContainsAny(val, "\r\n") {
-				return nil, nil, errors.New("invalid Walmart header: contains CR/LF control characters")
-			}
-			if val != "" {
-				headers["user-agent"] = val
-			}
-		case tok == "--url":
-			if i+1 < len(tokens) {
-				i++
-				if requestURL == "" {
-					requestURL = strings.TrimSpace(tokens[i])
-				}
-			}
-		case strings.HasPrefix(tok, "--url="):
-			if requestURL == "" {
-				requestURL = strings.TrimSpace(strings.TrimPrefix(tok, "--url="))
-			}
-		case isCurlValueFlag(tok):
-			// Skip the value of unrelated curl flags (e.g. -X POST, -e referer, --data-raw ...).
-			if i+1 < len(tokens) {
-				i++
-			}
-		case !strings.HasPrefix(tok, "-") && requestURL == "":
-			lower := strings.ToLower(tok)
-			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-				requestURL = tok
-			}
+	for _, ck := range parsed.Cookies {
+		if !ck.FromHeader && !strings.Contains(ck.Value, "=") {
+			continue
 		}
+		parseWalmartCookiePairs(ck.Value, cookies)
 	}
-
 	if len(cookies) == 0 {
 		return nil, nil, errors.New("no Cookie header (-H 'cookie: ...' or -b '...') found in pasted cURL command")
 	}
 
+	headers := make(map[string]string)
+	for _, h := range parsed.Headers {
+		if _, allowed := walmartRequestProfileHeaderAllowlist[h.Name]; allowed {
+			headers[h.Name] = h.Value
+		}
+	}
+
 	profile := &walmartRequestProfile{}
-	if u, parseErr := url.Parse(requestURL); parseErr == nil {
+	if u, parseErr := url.Parse(parsed.URL); parseErr == nil {
 		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
 		if host == "www.walmart.com" || host == "walmart.com" {
 			if match := walmartGetOrderHashPattern.FindStringSubmatch(u.Path); len(match) >= 2 {
@@ -844,56 +730,6 @@ func parseWalmartCurl(raw string) (map[string]string, *walmartRequestProfile, er
 		profile = nil
 	}
 	return cookies, profile, nil
-}
-
-func isCurlValueFlag(tok string) bool {
-	switch tok {
-	case "-X", "--request",
-		"-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
-		"-e", "--referer",
-		"-u", "--user",
-		"-o", "--output",
-		"-x", "--proxy",
-		"-F", "--form",
-		"-m", "--max-time",
-		"--connect-timeout",
-		"--resolve",
-		"--cacert", "--cert", "--key":
-		return true
-	default:
-		return false
-	}
-}
-
-func addWalmartCurlCookieArg(arg string, target map[string]string) error {
-	if strings.ContainsAny(arg, "\r\n") {
-		return errors.New("invalid Walmart cookie: contains CR/LF control characters")
-	}
-	if !strings.Contains(arg, "=") {
-		return nil
-	}
-	parseWalmartCookiePairs(arg, target)
-	return nil
-}
-
-func addWalmartCurlHeaderArg(arg string, cookies, headers map[string]string) error {
-	if strings.ContainsAny(arg, "\r\n") {
-		return errors.New("invalid Walmart header: contains CR/LF control characters")
-	}
-	rawName, rawVal, ok := strings.Cut(arg, ":")
-	if !ok {
-		return nil
-	}
-	name := strings.ToLower(strings.TrimSpace(rawName))
-	val := strings.TrimSpace(rawVal)
-	if name == "cookie" {
-		parseWalmartCookiePairs(val, cookies)
-		return nil
-	}
-	if _, allowed := walmartRequestProfileHeaderAllowlist[name]; allowed && val != "" {
-		headers[name] = val
-	}
-	return nil
 }
 
 func parseWalmartCookiePairs(cookieString string, target map[string]string) {

@@ -274,68 +274,43 @@ func (c *AmazonConnector) Connect(
 
 	emit(appconnect.StateWaitingForLogin, "Sign in to Amazon in the browser window. Itemize will continue automatically once Your Orders loads...")
 
-	interval := c.pollInterval
-	if interval <= 0 {
-		interval = defaultPollInterval
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	var (
-		harvested []*amazon.Cookie
+	type amazonHarvest struct {
+		cookies   []*amazon.Cookie
 		pageTitle string
-	)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-sess.Done():
-			return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-		case <-ticker.C:
-		}
-
-		pageTargets, tErr := sess.GetTargets(ctx)
-		if tErr != nil {
-			if isSessionClosed(sess, tErr) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(tErr, browserauth.ErrTransportClosed) {
-				return nil, tErr
-			}
-			continue
-		}
-
-		title, onOrders := findAmazonOrdersPage(pageTargets)
-		if !onOrders {
-			if req.Headless && hasAmazonSignInPage(pageTargets) {
-				return nil, errors.New("browser profile is not logged into Amazon (redirected to sign-in). Rerun without -headless to sign in interactively")
-			}
-			continue
-		}
-
-		rawCookies, cErr := sess.GetCookies(ctx)
-		if cErr != nil {
-			if isSessionClosed(sess, cErr) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(cErr, browserauth.ErrTransportClosed) {
-				return nil, cErr
-			}
-			continue
-		}
-		filtered := filterAmazonCookies(rawCookies)
-		if req.SkipValidation {
-			if len(filtered) == 0 {
-				continue
-			}
-		} else if !hasEssentialAmazonCookies(filtered, c.currentTime()) {
-			continue
-		}
-
-		harvested = filtered
-		pageTitle = title
-		break
 	}
+	var matchedTitle string
+	res, err := pollBrowserSession(
+		ctx,
+		sess,
+		c.pollInterval,
+		func(pageTargets []browserauth.TargetInfo) (bool, error) {
+			title, onOrders := findAmazonOrdersPage(pageTargets)
+			if !onOrders {
+				if req.Headless && hasAmazonSignInPage(pageTargets) {
+					return false, errors.New("browser profile is not logged into Amazon (redirected to sign-in). Rerun without -headless to sign in interactively")
+				}
+				return false, nil
+			}
+			matchedTitle = title
+			return true, nil
+		},
+		func(_ []browserauth.TargetInfo, rawCookies []browserauth.Cookie) (amazonHarvest, bool, error) {
+			filtered := filterAmazonCookies(rawCookies)
+			if req.SkipValidation {
+				if len(filtered) == 0 {
+					return amazonHarvest{}, false, nil
+				}
+			} else if !hasEssentialAmazonCookies(filtered, c.currentTime()) {
+				return amazonHarvest{}, false, nil
+			}
+			return amazonHarvest{cookies: filtered, pageTitle: matchedTitle}, true, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	harvested := res.cookies
+	pageTitle := res.pageTitle
 
 	fp := DeriveAmazonFingerprint(sess.Version(), c.goos)
 	// Close the browser as soon as cookies and version metadata are harvested so
@@ -404,27 +379,18 @@ func (c *AmazonConnector) Disconnect(_ context.Context, account string) (*appcon
 	}, nil
 }
 
-const maxAmazonSnapshotInspectBytes = 4 << 20 // 4 MiB
-
 // verifyAmazonCookieSnapshot ensures a custom providers.amazon.cookie_file
 // genuinely contains an Amazon cookie snapshot before disconnect deletes it.
 func verifyAmazonCookieSnapshot(path string, fileSize int64) error {
-	if fileSize > maxAmazonSnapshotInspectBytes {
+	if fileSize > maxCookieSnapshotBytes {
 		return errors.New("file is too large to be an Amazon cookie snapshot")
 	}
-	// #nosec G304 -- path is the Lstat-verified regular file resolved for Amazon disconnect.
-	f, err := os.Open(path)
+	data, err := readBoundedFile(path, maxCookieSnapshotBytes)
 	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			return errors.New("file is too large to be an Amazon cookie snapshot")
+		}
 		return fmt.Errorf("read file to verify Amazon cookie snapshot: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxAmazonSnapshotInspectBytes+1))
-	if err != nil {
-		return fmt.Errorf("read file to verify Amazon cookie snapshot: %w", err)
-	}
-	if len(data) > maxAmazonSnapshotInspectBytes {
-		return errors.New("file is too large to be an Amazon cookie snapshot")
 	}
 
 	var snap amazon.CookieFile

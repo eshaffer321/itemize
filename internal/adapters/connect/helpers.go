@@ -1,0 +1,320 @@
+package connect
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+)
+
+const maxCookieSnapshotBytes = 4 << 20 // 4 MiB
+
+var errFileTooLarge = errors.New("file exceeds maximum size")
+
+// readBoundedFile opens an already Lstat-verified regular file and reads at
+// most maxBytes, returning errFileTooLarge if the file exceeds maxBytes.
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	// #nosec G304 -- caller verified path via Lstat as a regular cookie snapshot.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errFileTooLarge
+	}
+	return data, nil
+}
+
+// pollBrowserSession polls sess at interval until onCookies returns done=true
+// or an error, handling context cancellation, browser closure, and CDP
+// transport error classification uniformly across connectors.
+func pollBrowserSession[T any](
+	ctx context.Context,
+	sess browserSession,
+	interval time.Duration,
+	checkTargets func(targets []browserauth.TargetInfo) (ready bool, err error),
+	onCookies func(targets []browserauth.TargetInfo, cookies []browserauth.Cookie) (result T, done bool, err error),
+) (T, error) {
+	var zero T
+	if interval <= 0 {
+		interval = defaultPollInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		case <-sess.Done():
+			return zero, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+		case <-ticker.C:
+		}
+
+		targets, err := sess.GetTargets(ctx)
+		if err != nil {
+			if isSessionClosed(sess, err) {
+				return zero, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+			}
+			if errors.Is(err, browserauth.ErrTransportClosed) {
+				return zero, err
+			}
+			continue
+		}
+		ready, err := checkTargets(targets)
+		if err != nil {
+			return zero, err
+		}
+		if !ready {
+			continue
+		}
+
+		cookies, err := sess.GetCookies(ctx)
+		if err != nil {
+			if isSessionClosed(sess, err) {
+				return zero, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+			}
+			if errors.Is(err, browserauth.ErrTransportClosed) {
+				return zero, err
+			}
+			continue
+		}
+
+		res, done, err := onCookies(targets, cookies)
+		if err != nil {
+			return zero, err
+		}
+		if done {
+			return res, nil
+		}
+	}
+}
+
+type browserValidationPoll[C any, V any] struct {
+	Session      browserSession
+	Interval     time.Duration
+	Target       string
+	DisplayName  string
+	MaxRetries   int
+	Emit         func(state, msg string)
+	CheckTargets func(targets []browserauth.TargetInfo) (bool, error)
+	Extract      func(cookies []browserauth.Cookie) (candidate C, retryKey string, ok bool)
+	Validate     func(ctx context.Context, candidate C) (V, error)
+}
+
+type validatedBrowserCandidate[C any, V any] struct {
+	candidate C
+	validated V
+}
+
+// pollBrowserAndValidate runs pollBrowserSession for ephemeral-profile
+// connectors that validate candidate sessions while the browser stays open,
+// retrying transient validation errors up to MaxRetries per distinct retryKey
+// (resetting the counter whenever the harvested cookie set changes).
+func pollBrowserAndValidate[C any, V any](
+	ctx context.Context,
+	cfg browserValidationPoll[C, V],
+) (C, V, error) {
+	var (
+		zeroC          C
+		zeroV          V
+		lastFailedKey  string
+		failedAttempts int
+	)
+	res, err := pollBrowserSession(
+		ctx,
+		cfg.Session,
+		cfg.Interval,
+		cfg.CheckTargets,
+		func(_ []browserauth.TargetInfo, cookies []browserauth.Cookie) (validatedBrowserCandidate[C, V], bool, error) {
+			var zero validatedBrowserCandidate[C, V]
+			cand, retryKey, ok := cfg.Extract(cookies)
+			if !ok {
+				return zero, false, nil
+			}
+			cfg.Emit(appconnect.StateValidating, fmt.Sprintf("Validating %s session...", cfg.DisplayName))
+			val, valErr := cfg.Validate(ctx, cand)
+			if valErr != nil {
+				if ctx.Err() != nil {
+					return zero, false, ctx.Err()
+				}
+				if retryKey == lastFailedKey {
+					failedAttempts++
+				} else {
+					lastFailedKey = retryKey
+					failedAttempts = 1
+				}
+				if failedAttempts >= cfg.MaxRetries {
+					return zero, false, fmt.Errorf("%s session validation failed: %w", cfg.Target, valErr)
+				}
+				cfg.Emit(appconnect.StateWaitingForLogin, fmt.Sprintf("Waiting for %s session to settle...", cfg.DisplayName))
+				return zero, false, nil
+			}
+			return validatedBrowserCandidate[C, V]{candidate: cand, validated: val}, true, nil
+		},
+	)
+	if err != nil {
+		return zeroC, zeroV, err
+	}
+	return res.candidate, res.validated, nil
+}
+
+type parsedCurlCookie struct {
+	Value      string
+	FromHeader bool
+}
+
+type parsedCurlHeader struct {
+	Name  string
+	Value string
+}
+
+type parsedCurlCommand struct {
+	URL     string
+	Cookies []parsedCurlCookie
+	Headers []parsedCurlHeader
+}
+
+// parseCurlCommand validates and tokenizes a pasted DevTools "Copy as cURL
+// (bash)" command, extracting cookies (-b/--cookie and -H 'cookie: ...'),
+// non-cookie headers (-H/--header and -A/--user-agent), and request URL while
+// rejecting Windows cmd caret syntax and CR/LF header injection.
+func parseCurlCommand(raw string) (*parsedCurlCommand, error) {
+	if looksLikeWindowsCmdCurl(raw) {
+		return nil, errors.New(`detected Windows cmd cURL syntax (^" / ^); in DevTools choose 'Copy as cURL (bash)' or paste the raw Cookie header instead`)
+	}
+	tokens, err := tokenizeShellCommand(raw)
+	if err != nil {
+		return nil, fmt.Errorf("parse cURL command: %w", err)
+	}
+
+	out := &parsedCurlCommand{}
+	addCookieArg := func(arg string) error {
+		if strings.ContainsAny(arg, "\r\n") {
+			return errors.New("invalid cookie argument in pasted cURL command: contains CR/LF control characters")
+		}
+		out.Cookies = append(out.Cookies, parsedCurlCookie{Value: arg, FromHeader: false})
+		return nil
+	}
+	addHeaderArg := func(arg string) error {
+		if strings.ContainsAny(arg, "\r\n") {
+			return errors.New("invalid header in pasted cURL command: contains CR/LF control characters")
+		}
+		rawName, rawVal, ok := strings.Cut(arg, ":")
+		if !ok {
+			return nil
+		}
+		name := strings.ToLower(strings.TrimSpace(rawName))
+		val := strings.TrimSpace(rawVal)
+		if name == "cookie" {
+			out.Cookies = append(out.Cookies, parsedCurlCookie{Value: val, FromHeader: true})
+			return nil
+		}
+		if name != "" && val != "" {
+			out.Headers = append(out.Headers, parsedCurlHeader{Name: name, Value: val})
+		}
+		return nil
+	}
+	addUserAgent := func(rawVal string) error {
+		val := strings.TrimSpace(rawVal)
+		if strings.ContainsAny(val, "\r\n") {
+			return errors.New("invalid header in pasted cURL command: contains CR/LF control characters")
+		}
+		if val != "" {
+			out.Headers = append(out.Headers, parsedCurlHeader{Name: "user-agent", Value: val})
+		}
+		return nil
+	}
+
+	for i := 1; i < len(tokens); i++ {
+		tok := tokens[i]
+		switch {
+		case tok == "-b" || tok == "--cookie":
+			if i+1 < len(tokens) {
+				i++
+				if err := addCookieArg(tokens[i]); err != nil {
+					return nil, err
+				}
+			}
+		case strings.HasPrefix(tok, "--cookie="):
+			if err := addCookieArg(strings.TrimPrefix(tok, "--cookie=")); err != nil {
+				return nil, err
+			}
+		case tok == "-H" || tok == "--header":
+			if i+1 < len(tokens) {
+				i++
+				if err := addHeaderArg(tokens[i]); err != nil {
+					return nil, err
+				}
+			}
+		case strings.HasPrefix(tok, "--header="):
+			if err := addHeaderArg(strings.TrimPrefix(tok, "--header=")); err != nil {
+				return nil, err
+			}
+		case tok == "-A" || tok == "--user-agent":
+			if i+1 < len(tokens) {
+				i++
+				if err := addUserAgent(tokens[i]); err != nil {
+					return nil, err
+				}
+			}
+		case strings.HasPrefix(tok, "--user-agent="):
+			if err := addUserAgent(strings.TrimPrefix(tok, "--user-agent=")); err != nil {
+				return nil, err
+			}
+		case tok == "--url":
+			if i+1 < len(tokens) {
+				i++
+				if out.URL == "" {
+					out.URL = strings.TrimSpace(tokens[i])
+				}
+			}
+		case strings.HasPrefix(tok, "--url="):
+			if out.URL == "" {
+				out.URL = strings.TrimSpace(strings.TrimPrefix(tok, "--url="))
+			}
+		case isCurlValueFlag(tok):
+			if i+1 < len(tokens) {
+				i++
+			}
+		case !strings.HasPrefix(tok, "-") && out.URL == "":
+			lower := strings.ToLower(tok)
+			if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+				out.URL = tok
+			}
+		}
+	}
+
+	return out, nil
+}
+
+func isCurlValueFlag(tok string) bool {
+	switch tok {
+	case "-X", "--request",
+		"-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+		"-e", "--referer",
+		"-u", "--user",
+		"-o", "--output",
+		"-x", "--proxy",
+		"-F", "--form",
+		"-m", "--max-time",
+		"--connect-timeout",
+		"--resolve",
+		"--cacert", "--cert", "--key":
+		return true
+	default:
+		return false
+	}
+}

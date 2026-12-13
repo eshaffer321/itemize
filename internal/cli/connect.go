@@ -57,7 +57,7 @@ func availableConnectTargetNames(svc *appconnect.Service) []string {
 	if svc == nil {
 		return defaultConnectTargetNames
 	}
-	descs := svc.Targets(context.Background())
+	descs := svc.TargetDescriptors()
 	names := make([]string, 0, len(descs))
 	for _, desc := range descs {
 		names = append(names, desc.Name)
@@ -397,7 +397,7 @@ func RunDisconnectCommand(
 }
 
 func validateConnectPasteTarget(svc *appconnect.Service, target, account string) error {
-	descs := svc.Targets(context.Background())
+	descs := svc.TargetDescriptors()
 	available := make([]string, 0, len(descs))
 	for _, desc := range descs {
 		available = append(available, desc.Name)

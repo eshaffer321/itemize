@@ -327,8 +327,8 @@ func (p *Provider) HealthCheck(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("walmart health check failed: %w", err)
 	}
-	if resp == nil || resp.Data.OrderHistoryV2.OrderGroups == nil {
-		return errors.New("walmart health check failed: purchase history returned no orderHistoryV2 data (session rejected or GraphQL error)")
+	if _, err := connectadapter.ValidateWalmartHistoryResponse(resp); err != nil {
+		return fmt.Errorf("walmart health check failed: %w", err)
 	}
 	return nil
 }

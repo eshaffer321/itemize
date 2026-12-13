@@ -351,87 +351,48 @@ func (c *MonarchConnector) connectBrowser(
 
 	emit(appconnect.StateWaitingForLogin, "Sign in to Monarch in the browser window. Itemize will continue automatically once authenticated...")
 
-	interval := c.pollInterval
-	if interval <= 0 {
-		interval = defaultPollInterval
+	type monarchCandidate struct {
+		cookieHeader string
+		expiresAt    time.Time
+		count        int
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	var (
-		lastFailedCookie string
-		failedAttempts   int
-		lastValErr       error
-	)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-sess.Done():
-			return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-		case <-ticker.C:
-		}
-
-		targets, err := sess.GetTargets(ctx)
-		if err != nil {
-			if isSessionClosed(sess, err) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+	cand, catCount, err := pollBrowserAndValidate(ctx, browserValidationPoll[monarchCandidate, int]{
+		Session:     sess,
+		Interval:    c.pollInterval,
+		Target:      TargetMonarch,
+		DisplayName: "Monarch",
+		MaxRetries:  maxMonarchValRetries,
+		Emit:        emit,
+		CheckTargets: func(targets []browserauth.TargetInfo) (bool, error) {
+			return hasAuthenticatedMonarchPage(targets), nil
+		},
+		Extract: func(cookies []browserauth.Cookie) (monarchCandidate, string, bool) {
+			cookieHeader, expiresAt, count, ok := buildMonarchCookieHeader(cookies, c.now().UTC())
+			if !ok {
+				return monarchCandidate{}, "", false
 			}
-			if errors.Is(err, browserauth.ErrTransportClosed) {
-				return nil, err
-			}
-			continue
-		}
-		if !hasAuthenticatedMonarchPage(targets) {
-			continue
-		}
-
-		cookies, err := sess.GetCookies(ctx)
-		if err != nil {
-			if isSessionClosed(sess, err) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(err, browserauth.ErrTransportClosed) {
-				return nil, err
-			}
-			continue
-		}
-
-		cookieHeader, expiresAt, count, ok := buildMonarchCookieHeader(cookies, c.now().UTC())
-		if !ok {
-			continue
-		}
-
-		emit(appconnect.StateValidating, "Validating Monarch session...")
-		catCount, valErr := c.validateCookie(ctx, cookieHeader)
-		if valErr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if cookieHeader == lastFailedCookie {
-				failedAttempts++
-			} else {
-				lastFailedCookie = cookieHeader
-				failedAttempts = 1
-			}
-			lastValErr = valErr
-			if failedAttempts >= maxMonarchValRetries {
-				return nil, fmt.Errorf("monarch session validation failed: %w", lastValErr)
-			}
-			emit(appconnect.StateWaitingForLogin, "Waiting for Monarch session to settle...")
-			continue
-		}
-
-		// Close the ephemeral browser before entering StateCommitting so Wait
-		// reports the settled credential write without blocking on teardown.
-		_ = sess.Close()
-		summary, err := c.persistMonarchCookie(ctx, cookieHeader, expiresAt, catCount, count, commit)
-		if err != nil {
-			return nil, err
-		}
-		return summary, nil
+			return monarchCandidate{
+				cookieHeader: cookieHeader,
+				expiresAt:    expiresAt,
+				count:        count,
+			}, cookieHeader, true
+		},
+		Validate: func(ctx context.Context, cand monarchCandidate) (int, error) {
+			return c.validateCookie(ctx, cand.cookieHeader)
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
+
+	// Close the ephemeral browser before entering StateCommitting so Wait
+	// reports the settled credential write without blocking on teardown.
+	_ = sess.Close()
+	summary, err := c.persistMonarchCookie(ctx, cand.cookieHeader, cand.expiresAt, catCount, cand.count, commit)
+	if err != nil {
+		return nil, err
+	}
+	return summary, nil
 }
 
 func (c *MonarchConnector) persistMonarchCookie(
@@ -798,47 +759,14 @@ func looksLikeWindowsCmdCurl(s string) bool {
 }
 
 func extractCookieFromCurl(raw string) (string, error) {
-	if looksLikeWindowsCmdCurl(raw) {
-		return "", errors.New(`detected Windows cmd cURL syntax (^" / ^); in DevTools choose 'Copy as cURL (bash)' or paste the raw Cookie header instead`)
-	}
-	tokens, err := tokenizeShellCommand(raw)
+	parsed, err := parseCurlCommand(raw)
 	if err != nil {
-		return "", fmt.Errorf("parse cURL command: %w", err)
+		return "", err
 	}
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
-		switch {
-		case tok == "-b" || tok == "--cookie":
-			if i+1 < len(tokens) {
-				return tokens[i+1], nil
-			}
-		case strings.HasPrefix(tok, "--cookie="):
-			return strings.TrimPrefix(tok, "--cookie="), nil
-		case tok == "-H" || tok == "--header":
-			if i+1 < len(tokens) {
-				if val, ok := parseCookieHeaderArg(tokens[i+1]); ok {
-					return val, nil
-				}
-				i++
-			}
-		case strings.HasPrefix(tok, "--header="):
-			if val, ok := parseCookieHeaderArg(strings.TrimPrefix(tok, "--header=")); ok {
-				return val, nil
-			}
-		}
+	if len(parsed.Cookies) == 0 {
+		return "", errors.New("no Cookie header (-H 'cookie: ...' or -b '...') found in pasted cURL command")
 	}
-	return "", errors.New("no Cookie header (-H 'cookie: ...' or -b '...') found in pasted cURL command")
-}
-
-func parseCookieHeaderArg(arg string) (string, bool) {
-	colon := strings.IndexByte(arg, ':')
-	if colon < 0 {
-		return "", false
-	}
-	if !strings.EqualFold(strings.TrimSpace(arg[:colon]), "cookie") {
-		return "", false
-	}
-	return strings.TrimSpace(arg[colon+1:]), true
+	return parsed.Cookies[0].Value, nil
 }
 
 // tokenizeShellCommand splits a POSIX/bash cURL command into arguments,

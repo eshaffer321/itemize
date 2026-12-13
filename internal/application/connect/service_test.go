@@ -679,3 +679,35 @@ func TestService_TeardownSerializationWorkerCapShutdownAndCommitWait(t *testing.
 		assert.Equal(t, 10, sum.Details["cookies"])
 	})
 }
+
+func TestService_TargetDescriptorsDoesNotInvokeStatus(t *testing.T) {
+	svc := NewService(discardLogger())
+	var statusCalls atomic.Int32
+	for _, name := range []string{"walmart", "monarch", "amazon"} {
+		n := name
+		svc.Register(&fakeConnector{
+			desc: TargetDescriptor{Name: n, DisplayName: n, SupportsPaste: n != "amazon"},
+			statusFn: func(_ context.Context) (TargetStatus, error) {
+				statusCalls.Add(1)
+				return TargetStatus{Connected: true}, nil
+			},
+		})
+	}
+
+	descs := svc.TargetDescriptors()
+	require.Len(t, descs, 3)
+	assert.Equal(t, []string{"amazon", "monarch", "walmart"}, []string{descs[0].Name, descs[1].Name, descs[2].Name})
+	for _, d := range descs {
+		assert.Nil(t, d.Status, "TargetDescriptors must not populate live Status")
+	}
+	assert.Zero(t, statusCalls.Load(), "TargetDescriptors must not invoke Connector.Status")
+
+	// Targets still populates live Status via Connector.Status.
+	withStatus := svc.Targets(t.Context())
+	require.Len(t, withStatus, 3)
+	assert.Equal(t, int32(3), statusCalls.Load())
+	for _, d := range withStatus {
+		require.NotNil(t, d.Status)
+		assert.True(t, d.Status.Connected)
+	}
+}

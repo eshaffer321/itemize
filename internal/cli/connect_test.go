@@ -30,6 +30,7 @@ import (
 type cliStubConnector struct {
 	desc         appconnect.TargetDescriptor
 	normalizeFn  func(req appconnect.Request) (string, error)
+	statusFn     func(ctx context.Context) (appconnect.TargetStatus, error)
 	connectFn    func(ctx context.Context, req appconnect.Request, emit func(state, msg string), commit appconnect.CommitFunc) (*appconnect.ConnectionSummary, error)
 	disconnectFn func(ctx context.Context, account string) error
 }
@@ -41,7 +42,10 @@ func (c *cliStubConnector) NormalizeAccount(req appconnect.Request) (string, err
 	}
 	return req.Account, nil
 }
-func (c *cliStubConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
+func (c *cliStubConnector) Status(ctx context.Context) (appconnect.TargetStatus, error) {
+	if c.statusFn != nil {
+		return c.statusFn(ctx)
+	}
 	return appconnect.TargetStatus{}, nil
 }
 func (c *cliStubConnector) Connect(ctx context.Context, req appconnect.Request, emit func(state, msg string), commit appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
@@ -556,5 +560,30 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		require.Error(t, err)
 		assert.True(t, isUsageError(err))
 		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+
+		// Usage-error target listing (bare connect/disconnect and -paste preflight)
+		// must never invoke Connector.Status / acquire credential-store locks.
+		guardSvc := appconnect.NewService(nil)
+		statusCalled := false
+		guardSvc.Register(&cliStubConnector{
+			desc: appconnect.TargetDescriptor{Name: "monarch", DisplayName: "Monarch", SupportsPaste: true},
+			statusFn: func(_ context.Context) (appconnect.TargetStatus, error) {
+				statusCalled = true
+				return appconnect.TargetStatus{}, nil
+			},
+		})
+		err = RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: guardSvc}, nil, nil, io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `(available: monarch)`)
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: guardSvc}, nil, nil, strings.NewReader(""), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `(available: monarch)`)
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    guardSvc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"bogus", "-paste"}, strings.NewReader("a=b"), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `(available: monarch)`)
+		assert.False(t, statusCalled, "usage-error target listing must not invoke Connector.Status")
 	})
 }
