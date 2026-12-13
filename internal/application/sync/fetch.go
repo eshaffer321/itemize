@@ -27,8 +27,10 @@ func IsMonarchAuthError(err error) bool {
 // Data fetching functions for the sync orchestrator.
 // These handle retrieving orders, transactions, and categories from external sources.
 
-// fetchOrders fetches orders from the provider based on the given options
-func (o *Orchestrator) fetchOrders(ctx context.Context, opts Options) ([]providers.Order, error) {
+// fetchOrders fetches orders from the provider based on the given options.
+// PartialErrors are failures of one source of a multi-source provider whose
+// other sources still returned orders; the caller records them on the run result.
+func (o *Orchestrator) fetchOrders(ctx context.Context, opts Options) (providers.FetchResult, error) {
 	if opts.OrderID != "" {
 		started := time.Now()
 		order, err := o.provider.GetOrderDetails(ctx, opts.OrderID)
@@ -44,9 +46,9 @@ func (o *Orchestrator) fetchOrders(ctx context.Context, opts Options) ([]provide
 			"order_id": opts.OrderID,
 		}, response, err, time.Since(started), len(orders), 0)
 		if err != nil {
-			return nil, fmt.Errorf("failed to fetch order %s: %w", opts.OrderID, err)
+			return providers.FetchResult{}, fmt.Errorf("failed to fetch order %s: %w", opts.OrderID, err)
 		}
-		return orders, nil
+		return providers.FetchResult{Orders: orders}, nil
 	}
 
 	endDate := time.Now()
@@ -64,7 +66,8 @@ func (o *Orchestrator) fetchOrders(ctx context.Context, opts Options) ([]provide
 		IncludeDetails: true,
 	}
 	started := time.Now()
-	orders, err := o.provider.FetchOrders(ctx, fetchOpts)
+	fetched, err := o.provider.FetchOrders(ctx, fetchOpts)
+	orders := fetched.Orders
 	var response any
 	if o.storage != nil {
 		response = summarizeOrdersForFetchLog(orders)
@@ -76,12 +79,12 @@ func (o *Orchestrator) fetchOrders(ctx context.Context, opts Options) ([]provide
 		"include_details": true,
 	}, response, err, time.Since(started), len(orders), 0)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch orders: %w", err)
+		return providers.FetchResult{}, fmt.Errorf("failed to fetch orders: %w", err)
 	}
 
-	o.logger.Debug("Fetched orders", "count", len(orders))
+	o.logger.Debug("Fetched orders", "count", len(orders), "partial_errors", len(fetched.PartialErrors))
 
-	return orders, nil
+	return fetched, nil
 }
 
 // monarchPageSize is the page size for Monarch transaction queries.

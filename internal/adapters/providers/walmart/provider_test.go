@@ -160,7 +160,8 @@ func TestProvider_FetchOrders_EmptyResult(t *testing.T) {
 		IncludeDetails: false,
 	}
 
-	orders, err := provider.FetchOrders(ctx, opts)
+	fetchResult, err := provider.FetchOrders(ctx, opts)
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	assert.Empty(t, orders)
@@ -175,12 +176,13 @@ func TestProvider_FetchOrders_WithMaxOrders(t *testing.T) {
 	}}
 	provider := newProvider(client, nil)
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate:      time.Now().AddDate(0, 0, -7),
 		EndDate:        time.Now(),
 		MaxOrders:      2,
 		IncludeDetails: true,
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	assert.Len(t, orders, 2)
@@ -197,11 +199,12 @@ func TestProvider_FetchOrders_SkipsActiveOrdersBeforeMax(t *testing.T) {
 	}}
 	provider := newProvider(client, nil)
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, 0, -7),
 		EndDate:   time.Now(),
 		MaxOrders: 1,
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	assert.Len(t, orders, 1)
@@ -237,10 +240,11 @@ func TestProvider_FetchOrders_StopsOnBotChallenge(t *testing.T) {
 	}
 	provider := newProvider(client, nil)
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, 0, -7),
 		EndDate:   time.Now(),
 	})
+	orders := fetchResult.Orders
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, walmartclient.ErrBotChallenge)
@@ -273,10 +277,11 @@ func TestProvider_FetchOrders_MultiGroupSplitOrder_ActiveThenInactive_NoWarn(t *
 	}}
 	provider := newProvider(client, slog.New(handler))
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, 0, -14),
 		EndDate:   time.Now(),
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	assert.Empty(t, orders)
@@ -302,10 +307,11 @@ func TestProvider_FetchOrders_MultiGroupSplitOrder_InactiveThenActive_SkipsOrder
 	}}
 	provider := newProvider(client, slog.New(handler))
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, 0, -14),
 		EndDate:   time.Now(),
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	assert.Empty(t, orders)
@@ -323,11 +329,12 @@ func TestProvider_FetchOrders_MultiGroupSplitOrder_AllInactive_FetchesOnceAndCou
 	}}
 	provider := newProvider(client, slog.New(handler))
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, 0, -14),
 		EndDate:   time.Now(),
 		MaxOrders: 2,
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	require.Len(t, orders, 2)
@@ -347,10 +354,11 @@ func TestProvider_FetchOrders_DuplicateSameGroupID_WarnsAndMergesActive(t *testi
 		}}
 		provider := newProvider(client, slog.New(handler))
 
-		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+		fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 			StartDate: time.Now().AddDate(0, 0, -14),
 			EndDate:   time.Now(),
 		})
+		orders := fetchResult.Orders
 
 		require.NoError(t, err)
 		require.Len(t, orders, 1)
@@ -370,10 +378,11 @@ func TestProvider_FetchOrders_DuplicateSameGroupID_WarnsAndMergesActive(t *testi
 		}}
 		provider := newProvider(client, slog.New(handler))
 
-		orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+		fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 			StartDate: time.Now().AddDate(0, 0, -14),
 			EndDate:   time.Now(),
 		})
+		orders := fetchResult.Orders
 
 		require.NoError(t, err)
 		assert.Empty(t, orders)
@@ -391,10 +400,11 @@ func TestProvider_FetchOrders_MixedDistinctAndRepeatedGroupIDs_WarnsOnRepeatedGr
 	}}
 	provider := newProvider(client, slog.New(handler))
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, 0, -14),
 		EndDate:   time.Now(),
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
@@ -443,10 +453,11 @@ func TestProvider_FetchOrders_BlankGroupIDDuplicatesAndBackfill(t *testing.T) {
 			client := &fakeWalmartClient{summaries: tt.summaries}
 			provider := newProvider(client, slog.New(handler))
 
-			orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+			fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 				StartDate: time.Now().AddDate(0, 0, -14),
 				EndDate:   time.Now(),
 			})
+			orders := fetchResult.Orders
 
 			require.NoError(t, err)
 			require.Len(t, orders, 1)
@@ -466,10 +477,11 @@ func TestProvider_FetchOrders_ConflictingInStoreFlag_Warns(t *testing.T) {
 	}}
 	provider := newProvider(client, slog.New(handler))
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, 0, -14),
 		EndDate:   time.Now(),
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
@@ -488,10 +500,11 @@ func TestProvider_FetchOrders_EmptyOrderID_SkippedWithWarn(t *testing.T) {
 	}}
 	provider := newProvider(client, slog.New(handler))
 
-	orders, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
+	fetchResult, err := provider.FetchOrders(context.Background(), providers.FetchOptions{
 		StartDate: time.Now().AddDate(0, 0, -14),
 		EndDate:   time.Now(),
 	})
+	orders := fetchResult.Orders
 
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
@@ -597,10 +610,11 @@ func TestProviderFromCookieFile_IsolatesSnapshotFromDisconnectAndRespectsLease(t
 
 		// Restore snapshot and confirm FetchOrders likewise never resurrects a deleted file.
 		require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
-		orders, err := p.FetchOrders(t.Context(), providers.FetchOptions{
+		fetchResult, err := p.FetchOrders(t.Context(), providers.FetchOptions{
 			StartDate: time.Now().AddDate(0, 0, -7),
 			EndDate:   time.Now(),
 		})
+		orders := fetchResult.Orders
 		require.NoError(t, err)
 		assert.Empty(t, orders)
 		_, statErr = os.Stat(cookiePath)

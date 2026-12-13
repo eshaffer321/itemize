@@ -1,6 +1,7 @@
 package costco
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -1487,29 +1488,60 @@ func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
 	}
 
 	tests := []struct {
-		name      string
-		client    *fakeCostcoClient
-		wantCount int
-		wantErr   bool
+		name        string
+		client      *fakeCostcoClient
+		wantCount   int
+		wantErr     bool
+		wantPartial []error // each PartialErrors entry must wrap the matching error
 	}{
 		{name: "both succeed with no data returns empty and nil", client: &fakeCostcoClient{}},
+		{name: "both succeed with data has no partial errors", client: &fakeCostcoClient{online: online, receipts: receipts}, wantCount: 2},
 		{name: "both fail returns an error", client: &fakeCostcoClient{onlineErr: authErr, receiptsErr: authErr}, wantErr: true},
-		{name: "online fails, receipts kept", client: &fakeCostcoClient{onlineErr: netErr, receipts: receipts}, wantCount: 1},
-		{name: "receipts fail, online kept", client: &fakeCostcoClient{receiptsErr: netErr, online: online}, wantCount: 1},
+		{name: "online fails, receipts kept", client: &fakeCostcoClient{onlineErr: netErr, receipts: receipts}, wantCount: 1, wantPartial: []error{netErr}},
+		{name: "receipts fail, online kept", client: &fakeCostcoClient{receiptsErr: netErr, online: online}, wantCount: 1, wantPartial: []error{netErr}},
+		{name: "receipts auth failure stays classifiable", client: &fakeCostcoClient{receiptsErr: authErr, online: online}, wantCount: 1, wantPartial: []error{costcogo.ErrAuth}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := &Provider{client: tt.client, logger: slog.Default()}
-			orders, err := p.FetchOrders(context.Background(), opts)
+			fetchResult, err := p.FetchOrders(context.Background(), opts)
+			orders := fetchResult.Orders
 			if tt.wantErr {
 				require.Error(t, err)
 				assert.Empty(t, orders)
+				assert.Empty(t, fetchResult.PartialErrors, "a fatal fetch must not also report partial errors")
 				return
 			}
 			require.NoError(t, err)
 			assert.Len(t, orders, tt.wantCount)
+			require.Len(t, fetchResult.PartialErrors, len(tt.wantPartial))
+			for i, want := range tt.wantPartial {
+				assert.ErrorIs(t, fetchResult.PartialErrors[i], want)
+			}
 		})
 	}
+
+	t.Run("max orders truncation keeps the partial failure", func(t *testing.T) {
+		p := &Provider{client: &fakeCostcoClient{receiptsErr: netErr, online: &costcogo.OnlineOrdersResponse{
+			BCOrders: []costcogo.OnlineOrder{{OrderNumber: "ONLINE_1"}, {OrderNumber: "ONLINE_2"}},
+		}}, logger: slog.Default()}
+		capped := opts
+		capped.MaxOrders = 1
+		fetchResult, err := p.FetchOrders(context.Background(), capped)
+		require.NoError(t, err)
+		assert.Len(t, fetchResult.Orders, 1)
+		require.Len(t, fetchResult.PartialErrors, 1)
+		assert.ErrorIs(t, fetchResult.PartialErrors[0], netErr)
+	})
+
+	t.Run("partial failures are not logged by the provider", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		p := &Provider{client: &fakeCostcoClient{receiptsErr: netErr, online: online}, logger: logger}
+		_, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		assert.NotContains(t, buf.String(), "level=ERROR", "the orchestrator is the only logger of a partial failure")
+	})
 
 	t.Run("both failures stay classifiable", func(t *testing.T) {
 		p := &Provider{

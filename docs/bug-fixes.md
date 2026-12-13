@@ -12,6 +12,20 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-13: Costco receipts-only (or online-only) lookup failure still exits 0 (issue #283)
+
+**Description:** Follow-up to #275. When only one Costco lookup failed, `Provider.FetchOrders` logged an `Error` line and returned the other source's orders with a nil error, so the run exited 0. A receipts-only failure with no online orders (receipts carry almost all Costco purchases) looked exactly like the #275 bug: exit 0, nothing synced, and the cause only in a log line.
+
+**Test Case:** `internal/adapters/providers/costco/provider_test.go` (`TestProvider_FetchOrders_LookupFailures`: one source fails → the other's orders plus one `PartialErrors` entry wrapping the cause, auth cause stays `errors.Is(costcogo.ErrAuth)`, `-max` truncation keeps the partial error, both fail → fatal error with no partials, no provider `Error` log), `internal/application/sync/partial_fetch_test.go` (`TestOrchestrator_Run_PartialFetchErrors`: partial error → `ErrorCount == 1`, fetched orders still processed, zero orders plus a partial error is not a clean run), and `internal/cli/json_output_test.go` (`TestPartialFetchFailure_CostcoExitCodeAndJSON`: exit 1, or 3 for an auth cause; JSON `ok=false` with the error listed; multi-target exit code; summary shows `Errors=1`).
+
+**Root Cause:** `FetchOrders` could only return orders or an error, so a degraded fetch had no channel to the run result and the single-source failure was reported only by a provider log line.
+
+**Fix Applied:** `providers.OrderProvider.FetchOrders` now returns a `providers.FetchResult{Orders, PartialErrors}` (changed in place; no optional interface). Costco reports a failed lookup in `PartialErrors` when the other succeeded and no longer logs it. The orchestrator records each partial error in `Result.Errors`/`NonOrderErrors`, bumps `ErrorCount`, and logs it once at `Error`, then processes the fetched orders as before; the existing exit-code, summary, and JSON paths turn that into exit 1 (exit 3 for an auth cause). Other providers return no partial errors.
+
+**Reference:** #283, follow-up to #275.
+
+---
+
 ### 2026-12-13: Costco sync exits 0 with zero orders when both lookups fail (issue #275)
 
 **Description:** `Provider.FetchOrders` ran the online-order and warehouse-receipt lookups, logged each failure, and returned an empty slice with a nil error when both failed. The orchestrator treats only a non-nil error as a failed fetch, so `itemize costco` / `itemize sync` recorded zero orders and exited 0, even when the cause was an expired Costco login (which should exit `ExitCodeAuth` = 3).
