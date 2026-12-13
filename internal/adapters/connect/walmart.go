@@ -655,30 +655,16 @@ func hashWalmartCookies(cookies map[string]string) string {
 }
 
 func deriveWalmartRequestProfile(ver browserauth.BrowserVersion, goos string) *walmartRequestProfile {
-	ua := strings.ReplaceAll(strings.TrimSpace(ver.UserAgent), "HeadlessChrome/", "Chrome/")
-	major := extractChromiumMajorVersion(ver.Product)
-	if major == "" {
-		major = extractChromiumMajorVersion(ua)
-	}
-	if goos == "" {
-		goos = runtime.GOOS
-	}
-	platform := `"macOS"`
-	switch goos {
-	case "linux":
-		platform = `"Linux"`
-	case "windows":
-		platform = `"Windows"`
-	}
+	hints := deriveChromeClientHints(ver, goos)
 	headers := map[string]string{
-		"sec-ch-ua-mobile":   "?0",
-		"sec-ch-ua-platform": platform,
+		"sec-ch-ua-mobile":   hints.SecCHUAMobile,
+		"sec-ch-ua-platform": hints.SecCHUAPlatform,
 	}
-	if ua != "" {
-		headers["user-agent"] = ua
+	if hints.UserAgent != "" {
+		headers["user-agent"] = hints.UserAgent
 	}
-	if major != "" {
-		headers["sec-ch-ua"] = fmt.Sprintf(`"Chromium";v="%s", "Not A(Brand";v="24"`, major)
+	if hints.SecCHUA != "" {
+		headers["sec-ch-ua"] = hints.SecCHUA
 	}
 	return &walmartRequestProfile{Headers: headers}
 }

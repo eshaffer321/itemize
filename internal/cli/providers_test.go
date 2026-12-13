@@ -7,9 +7,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -289,4 +292,108 @@ func TestNewWalmartProviderWithLogger_UsesIsolatedCookieSnapshot(t *testing.T) {
 	err = provider.HealthCheck(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "itemize connect walmart")
+}
+
+func TestInspectWalmartCredentials_DiagnosticsAndFixHints(t *testing.T) {
+	wantDisplay := filepath.Join("~", ".walmart-api", "cookies.json")
+	tests := []struct {
+		name           string
+		setup          func(t *testing.T, cookiePath string)
+		skipOnWindows  bool
+		wantOK         bool
+		wantDetailPart string
+		wantFix        string
+	}{
+		{
+			name:           "missing file",
+			setup:          func(_ *testing.T, _ string) {},
+			wantOK:         false,
+			wantDetailPart: "not found",
+			wantFix:        "itemize connect walmart",
+		},
+		{
+			name: "empty file",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				require.NoError(t, os.WriteFile(cookiePath, nil, 0o600))
+			},
+			wantOK:         false,
+			wantDetailPart: "is empty",
+			wantFix:        "itemize connect walmart",
+		},
+		{
+			name: "non-regular directory",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(cookiePath, 0o700))
+			},
+			wantOK:         false,
+			wantDetailPart: "is not a regular file",
+			wantFix:        "remove or move " + wantDisplay + " aside, then run 'itemize connect walmart'",
+		},
+		{
+			name: "oversized file over 4 MiB",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				oversized := make([]byte, connectadapter.MaxWalmartCookieFileBytes+1)
+				require.NoError(t, os.WriteFile(cookiePath, oversized, 0o600))
+			},
+			wantOK:         false,
+			wantDetailPart: "exceeds maximum size",
+			wantFix:        "remove " + wantDisplay + ", then run 'itemize connect walmart'",
+		},
+		{
+			name: "symlink cookie file",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				realFile := filepath.Join(t.TempDir(), "real.json")
+				require.NoError(t, os.WriteFile(realFile, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+				require.NoError(t, os.Symlink(realFile, cookiePath))
+			},
+			skipOnWindows:  true,
+			wantOK:         false,
+			wantDetailPart: "is a symlink",
+			wantFix:        "remove or move " + wantDisplay + " aside, then run 'itemize connect walmart'",
+		},
+		{
+			name: "valid regular file",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				require.NoError(t, os.WriteFile(cookiePath, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+			},
+			wantOK:         true,
+			wantDetailPart: wantDisplay,
+			wantFix:        "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipOnWindows && runtime.GOOS == "windows" {
+				t.Skip("symlink test runs on POSIX")
+			}
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+
+			cookiePath := filepath.Join(home, ".walmart-api", "cookies.json")
+			tc.setup(t, cookiePath)
+
+			ok, detail, fix := inspectWalmartCredentials()
+			assert.Equal(t, tc.wantOK, ok)
+			assert.Contains(t, detail, tc.wantDetailPart)
+			assert.Equal(t, tc.wantFix, fix)
+
+			// Verify offline doctor mirrors the exact same status, detail, and fix hint.
+			outcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
+			if tc.wantOK {
+				assert.Equal(t, doctor.StatusOK, outcome.Status)
+				assert.Contains(t, outcome.Detail, tc.wantDetailPart)
+				assert.Empty(t, outcome.Fix)
+			} else {
+				assert.Equal(t, doctor.StatusFail, outcome.Status)
+				assert.Contains(t, outcome.Detail, tc.wantDetailPart)
+				assert.Equal(t, tc.wantFix, outcome.Fix)
+			}
+		})
+	}
 }

@@ -515,4 +515,46 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 			require.NoError(t, os.Remove(walmartCookie))
 		}
 	})
+
+	t.Run("paste unknown target and missing target list registered targets dynamically", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		svc := newDefaultConnectService(&config.Config{}, credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "creds.json"),
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		}), nil)
+
+		// Paste mode on an unknown target lists all registered targets sorted alphabetically.
+		err := RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"bogus", "-paste"}, strings.NewReader("CID=c; SPID=s; auth=a"), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.ErrorIs(t, err, appconnect.ErrUnknownTarget)
+		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+
+		// Empty registry omits the "(available: ...)" suffix cleanly.
+		emptySvc := appconnect.NewService(nil)
+		err = validateConnectPasteTarget(emptySvc, "bogus", "")
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.ErrorIs(t, err, appconnect.ErrUnknownTarget)
+		assert.NotContains(t, err.Error(), "available:")
+
+		// Missing target in connect and disconnect reuses the same available-target formatter.
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, nil, strings.NewReader(""), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+
+		err = RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, nil, io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+	})
 }

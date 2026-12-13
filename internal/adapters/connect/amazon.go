@@ -519,10 +519,17 @@ func DomainMatchesAmazon(domain string) bool {
 		d == "www.amazon.com" || d == ".www.amazon.com"
 }
 
-// DeriveAmazonFingerprint builds an amazon-go BrowserFingerprint from CDP
-// Browser.getVersion metadata without calling Runtime.enable. It normalizes
-// "HeadlessChrome/" -> "Chrome/" and derives OS-aware Sec-CH-UA-Platform.
-func DeriveAmazonFingerprint(ver browserauth.BrowserVersion, goos string) amazon.BrowserFingerprint {
+type chromeClientHints struct {
+	UserAgent       string
+	SecCHUA         string
+	SecCHUAMobile   string
+	SecCHUAPlatform string
+}
+
+// deriveChromeClientHints normalizes CDP Browser.getVersion metadata
+// ("HeadlessChrome/" -> "Chrome/") and builds OS-aware Sec-CH-UA client hints
+// without calling Runtime.enable. Shared across Amazon and Walmart connectors.
+func deriveChromeClientHints(ver browserauth.BrowserVersion, goos string) chromeClientHints {
 	ua := strings.ReplaceAll(strings.TrimSpace(ver.UserAgent), "HeadlessChrome/", "Chrome/")
 	major := extractChromiumMajorVersion(ver.Product)
 	if major == "" {
@@ -542,11 +549,24 @@ func DeriveAmazonFingerprint(ver browserauth.BrowserVersion, goos string) amazon
 	case "windows":
 		platform = `"Windows"`
 	}
-	return amazon.BrowserFingerprint{
+	return chromeClientHints{
 		UserAgent:       ua,
 		SecCHUA:         secCHUA,
 		SecCHUAMobile:   "?0",
 		SecCHUAPlatform: platform,
+	}
+}
+
+// DeriveAmazonFingerprint builds an amazon-go BrowserFingerprint from CDP
+// Browser.getVersion metadata without calling Runtime.enable. It normalizes
+// "HeadlessChrome/" -> "Chrome/" and derives OS-aware Sec-CH-UA-Platform.
+func DeriveAmazonFingerprint(ver browserauth.BrowserVersion, goos string) amazon.BrowserFingerprint {
+	hints := deriveChromeClientHints(ver, goos)
+	return amazon.BrowserFingerprint{
+		UserAgent:       hints.UserAgent,
+		SecCHUA:         hints.SecCHUA,
+		SecCHUAMobile:   hints.SecCHUAMobile,
+		SecCHUAPlatform: hints.SecCHUAPlatform,
 	}
 }
 

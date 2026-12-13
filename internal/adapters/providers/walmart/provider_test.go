@@ -110,16 +110,27 @@ func (f *fakeWalmartClient) GetOrderLedger(_ context.Context, orderID string) (*
 	return &walmartclient.OrderLedger{OrderID: orderID}, nil
 }
 
+func newProvider(client walmartAPI, logger *slog.Logger) *Provider {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Provider{
+		client:    client,
+		logger:    logger,
+		rateLimit: 2 * time.Second,
+	}
+}
+
 // TestProvider_ImplementsInterface verifies Provider implements OrderProvider
 func TestProvider_ImplementsInterface(t *testing.T) {
 	var _ providers.OrderProvider = (*Provider)(nil)
 }
 
-// TestNewProvider tests provider creation
-func TestNewProvider(t *testing.T) {
+// TestNewProviderFromCookieFile tests provider creation metadata
+func TestNewProviderFromCookieFile(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
-	provider := NewProvider(nil, logger)
+	provider := NewProviderFromCookieFile("/tmp/cookies.json", logger)
 
 	assert.NotNil(t, provider)
 	assert.Equal(t, "walmart", provider.Name())
@@ -129,7 +140,7 @@ func TestNewProvider(t *testing.T) {
 
 // TestProvider_SupportsFeatures tests feature flags
 func TestProvider_SupportsFeatures(t *testing.T) {
-	provider := NewProvider(nil, nil)
+	provider := NewProviderFromCookieFile("", nil)
 
 	assert.True(t, provider.SupportsDeliveryTips(), "Walmart supports delivery tips")
 	assert.True(t, provider.SupportsRefunds(), "Walmart supports refunds")
@@ -493,7 +504,7 @@ func TestProvider_FetchOrders_EmptyOrderID_SkippedWithWarn(t *testing.T) {
 
 // TestProvider_GetOrderDetails tests fetching order details
 func TestProvider_GetOrderDetails(t *testing.T) {
-	provider := NewProvider(nil, nil)
+	provider := newProvider(nil, nil)
 
 	ctx := context.Background()
 	order, err := provider.GetOrderDetails(ctx, "test-order-123")

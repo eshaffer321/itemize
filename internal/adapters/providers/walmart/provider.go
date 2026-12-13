@@ -33,15 +33,6 @@ type Provider struct {
 	rateLimit  time.Duration
 }
 
-// NewProvider creates a new Walmart provider backed by an injected client.
-// Note: Caller is responsible for adding any scoping attributes (e.g., system="walmart")
-func NewProvider(client *walmartclient.WalmartClient, logger *slog.Logger) *Provider {
-	if client == nil {
-		return newProvider(nil, logger)
-	}
-	return newProvider(client, logger)
-}
-
 // NewProviderFromCookieFile creates a Walmart provider that loads cookiePath
 // under the shared cross-process Walmart cookie lease into an isolated 0700
 // temp snapshot per operation so walmart-client-go's unconditional Store.Save()
@@ -58,17 +49,6 @@ func NewProviderFromCookieFile(cookiePath string, logger *slog.Logger) *Provider
 		cookiePath: trimmed,
 		logger:     logger,
 		rateLimit:  2 * time.Second,
-	}
-}
-
-func newProvider(client walmartAPI, logger *slog.Logger) *Provider {
-	if logger == nil {
-		logger = slog.Default()
-	}
-	return &Provider{
-		client:    client,
-		logger:    logger,
-		rateLimit: 2 * time.Second,
 	}
 }
 

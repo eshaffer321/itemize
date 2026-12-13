@@ -275,29 +275,40 @@ func HasWalmartCredentials() (bool, string) {
 	return ok, detail
 }
 
+func walmartFixHintForError(display string, err error) string {
+	fixCmd := targets.FixCommand(targets.ProviderWalmart, "", "")
+	switch {
+	case errors.Is(err, connectadapter.ErrWalmartCookieSymlink),
+		errors.Is(err, connectadapter.ErrWalmartCookieNonRegular):
+		return fmt.Sprintf("remove or move %s aside, then run '%s'", display, fixCmd)
+	case errors.Is(err, connectadapter.ErrWalmartCookieTooLarge):
+		return fmt.Sprintf("remove %s, then run '%s'", display, fixCmd)
+	default:
+		return fixCmd
+	}
+}
+
 func inspectWalmartCredentials() (ok bool, detail, fix string) {
 	cookiePath, err := connectadapter.DefaultWalmartCookiePath()
 	if err != nil {
-		return false, err.Error(), ""
+		return false, err.Error(), targets.FixCommand(targets.ProviderWalmart, "", "")
 	}
 	display := shortenHomePath(cookiePath)
 	if _, err := connectadapter.InspectWalmartCookieFile(cookiePath); err != nil {
+		hint := walmartFixHintForError(display, err)
 		switch {
 		case errors.Is(err, connectadapter.ErrWalmartCookieNotFound):
-			return false, fmt.Sprintf("%s not found", display), ""
+			return false, fmt.Sprintf("%s not found", display), hint
 		case errors.Is(err, connectadapter.ErrWalmartCookieEmpty):
-			return false, fmt.Sprintf("%s is empty", display), ""
+			return false, fmt.Sprintf("%s is empty", display), hint
 		case errors.Is(err, connectadapter.ErrWalmartCookieSymlink):
-			return false, fmt.Sprintf("%s is a symlink (remove or move it aside before running 'itemize connect walmart')", display),
-				fmt.Sprintf("remove or move %s aside, then run 'itemize connect walmart'", display)
+			return false, fmt.Sprintf("%s is a symlink (remove or move it aside before running '%s')", display, targets.FixCommand(targets.ProviderWalmart, "", "")), hint
 		case errors.Is(err, connectadapter.ErrWalmartCookieNonRegular):
-			return false, fmt.Sprintf("%s is not a regular file", display),
-				fmt.Sprintf("remove or move %s aside, then run 'itemize connect walmart'", display)
+			return false, fmt.Sprintf("%s is not a regular file", display), hint
 		case errors.Is(err, connectadapter.ErrWalmartCookieTooLarge):
-			return false, fmt.Sprintf("%s exceeds maximum size", display),
-				fmt.Sprintf("remove %s, then run 'itemize connect walmart'", display)
+			return false, fmt.Sprintf("%s exceeds maximum size", display), hint
 		default:
-			return false, fmt.Sprintf("%s unreadable: %v", display, err), ""
+			return false, fmt.Sprintf("%s unreadable: %v", display, err), hint
 		}
 	}
 	return true, display, ""

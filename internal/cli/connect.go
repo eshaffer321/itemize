@@ -47,6 +47,31 @@ type DisconnectJSONOutput struct {
 	StorageLocation string `json:"storage_location,omitempty"`
 }
 
+var defaultConnectTargetNames = []string{
+	connectadapter.TargetAmazon,
+	connectadapter.TargetMonarch,
+	connectadapter.TargetWalmart,
+}
+
+func availableConnectTargetNames(svc *appconnect.Service) []string {
+	if svc == nil {
+		return defaultConnectTargetNames
+	}
+	descs := svc.Targets(context.Background())
+	names := make([]string, 0, len(descs))
+	for _, desc := range descs {
+		names = append(names, desc.Name)
+	}
+	return names
+}
+
+func formatAvailableTargetsSuffix(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (available: %s)", strings.Join(names, ", "))
+}
+
 func newDefaultConnectService(cfg *config.Config, store credentials.Store, logger *slog.Logger) *appconnect.Service {
 	if store == nil {
 		store = credentials.DefaultStore(logger)
@@ -176,7 +201,7 @@ func RunConnectCommand(
 	}
 	if len(pos) == 0 {
 		printConnectUsage(errOut)
-		return newUsageError("connect: <target> is required (available: monarch, amazon, walmart)")
+		return newUsageError("connect: <target> is required%s", formatAvailableTargetsSuffix(availableConnectTargetNames(deps.Service)))
 	}
 	if len(pos) > 1 {
 		return newUsageError("connect: unexpected positional arguments: %s", strings.Join(pos[1:], " "))
@@ -333,7 +358,7 @@ func RunDisconnectCommand(
 	}
 	if len(pos) == 0 {
 		printDisconnectUsage(errOut)
-		return newUsageError("disconnect: <target> is required (available: monarch, amazon, walmart)")
+		return newUsageError("disconnect: <target> is required%s", formatAvailableTargetsSuffix(availableConnectTargetNames(deps.Service)))
 	}
 	if len(pos) > 1 {
 		return newUsageError("disconnect: unexpected positional arguments: %s", strings.Join(pos[1:], " "))
@@ -386,10 +411,7 @@ func validateConnectPasteTarget(svc *appconnect.Service, target, account string)
 			return nil
 		}
 	}
-	if len(available) == 0 {
-		return asUsageError(fmt.Errorf("%w: %q", appconnect.ErrUnknownTarget, target))
-	}
-	return asUsageError(fmt.Errorf("%w: %q (available: %s)", appconnect.ErrUnknownTarget, target, strings.Join(available, ", ")))
+	return asUsageError(fmt.Errorf("%w: %q%s", appconnect.ErrUnknownTarget, target, formatAvailableTargetsSuffix(available)))
 }
 
 func classifyConnectStartError(err error) error {
