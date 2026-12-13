@@ -268,13 +268,39 @@ func InspectCostcoTokens() (*costcogo.StoredTokens, error) {
 	return costcogo.LoadTokens()
 }
 
-// HasWalmartCredentials reports whether ~/.walmart-api/cookies.json exists and is non-empty.
+// HasWalmartCredentials reports whether ~/.walmart-api/cookies.json passes
+// runtime snapshot metadata checks (regular, non-symlink, non-empty, <= 4 MiB).
 func HasWalmartCredentials() (bool, string) {
+	ok, detail, _ := inspectWalmartCredentials()
+	return ok, detail
+}
+
+func inspectWalmartCredentials() (ok bool, detail, fix string) {
 	cookiePath, err := connectadapter.DefaultWalmartCookiePath()
 	if err != nil {
-		return false, err.Error()
+		return false, err.Error(), ""
 	}
-	return checkNonEmptyCredentialFile(cookiePath)
+	display := shortenHomePath(cookiePath)
+	if _, err := connectadapter.InspectWalmartCookieFile(cookiePath); err != nil {
+		switch {
+		case errors.Is(err, connectadapter.ErrWalmartCookieNotFound):
+			return false, fmt.Sprintf("%s not found", display), ""
+		case errors.Is(err, connectadapter.ErrWalmartCookieEmpty):
+			return false, fmt.Sprintf("%s is empty", display), ""
+		case errors.Is(err, connectadapter.ErrWalmartCookieSymlink):
+			return false, fmt.Sprintf("%s is a symlink (remove or move it aside before running 'itemize connect walmart')", display),
+				fmt.Sprintf("remove or move %s aside, then run 'itemize connect walmart'", display)
+		case errors.Is(err, connectadapter.ErrWalmartCookieNonRegular):
+			return false, fmt.Sprintf("%s is not a regular file", display),
+				fmt.Sprintf("remove or move %s aside, then run 'itemize connect walmart'", display)
+		case errors.Is(err, connectadapter.ErrWalmartCookieTooLarge):
+			return false, fmt.Sprintf("%s exceeds maximum size", display),
+				fmt.Sprintf("remove %s, then run 'itemize connect walmart'", display)
+		default:
+			return false, fmt.Sprintf("%s unreadable: %v", display, err), ""
+		}
+	}
+	return true, display, ""
 }
 
 // HasAmazonCredentials reports whether the resolved Amazon cookie file for account exists and is non-empty.

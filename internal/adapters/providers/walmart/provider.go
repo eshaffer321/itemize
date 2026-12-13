@@ -4,11 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"time"
 
@@ -16,8 +14,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 )
-
-const maxWalmartCookieFileBytes = 4 << 20 // 4 MiB
 
 type walmartLedgerClient interface {
 	GetOrderLedger(context.Context, string) (*walmartclient.OrderLedger, error)
@@ -82,7 +78,7 @@ func (p *Provider) openClient(operation string) (walmartAPI, func(), error) {
 	}
 
 	if _, dirErr := os.Stat(filepath.Dir(p.cookiePath)); errors.Is(dirErr, os.ErrNotExist) {
-		return nil, func() {}, fmt.Errorf("walmart cookies not found (%s); run 'itemize connect walmart'", p.cookiePath)
+		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect walmart'", connectadapter.ErrWalmartCookieNotFound, p.cookiePath)
 	}
 
 	lease, lockErr := connectadapter.AcquireWalmartCookieLease(p.cookiePath, operation)
@@ -90,82 +86,13 @@ func (p *Provider) openClient(operation string) (walmartAPI, func(), error) {
 		return nil, func() {}, lockErr
 	}
 
-	raw, readErr := readWalmartCookieSnapshot(p.cookiePath)
+	raw, readErr := connectadapter.ReadWalmartCookieSnapshot(p.cookiePath)
 	lease.Release()
 	if readErr != nil {
 		return nil, func() {}, readErr
 	}
 
-	tmpDir, err := os.MkdirTemp("", "itemize-walmart-session-*")
-	if err != nil {
-		return nil, func() {}, fmt.Errorf("create temporary Walmart session directory: %w", err)
-	}
-	cleanup := func() { _ = os.RemoveAll(tmpDir) }
-	if runtime.GOOS != "windows" {
-		// #nosec G302 -- temp dir holds transient Walmart cookies during sync/doctor; 0700 is intentional.
-		if err := os.Chmod(tmpDir, 0o700); err != nil {
-			cleanup()
-			return nil, func() {}, fmt.Errorf("secure temporary Walmart session directory: %w", err)
-		}
-	}
-
-	tempPath := filepath.Join(tmpDir, "cookies.json")
-	if err := os.WriteFile(tempPath, raw, 0o600); err != nil {
-		cleanup()
-		return nil, func() {}, fmt.Errorf("write temporary Walmart session snapshot: %w", err)
-	}
-
-	client, err := walmartclient.NewWalmartClient(walmartclient.ClientConfig{
-		RateLimit:       2 * time.Second,
-		LedgerRateLimit: 30 * time.Second,
-		MaxRetries:      3,
-		AutoSave:        false,
-		CookieDir:       tmpDir,
-		CookieFile:      tempPath,
-		Logger:          p.logger,
-	})
-	if err != nil {
-		cleanup()
-		return nil, func() {}, fmt.Errorf("failed to create Walmart client: %w", err)
-	}
-	return client, cleanup, nil
-}
-
-func readWalmartCookieSnapshot(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("walmart cookies not found (%s); run 'itemize connect walmart'", path)
-		}
-		return nil, fmt.Errorf("inspect Walmart cookie file: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlink Walmart cookie file %q", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing non-regular Walmart cookie path %q", path)
-	}
-	if info.Size() == 0 {
-		return nil, fmt.Errorf("walmart cookie file %q is empty; run 'itemize connect walmart'", path)
-	}
-	if info.Size() > maxWalmartCookieFileBytes {
-		return nil, fmt.Errorf("walmart cookie file %q exceeds %d bytes", path, maxWalmartCookieFileBytes)
-	}
-	// #nosec G304 -- path is the Lstat-verified regular Walmart cookie snapshot.
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, fmt.Errorf("open Walmart cookie file: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxWalmartCookieFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read Walmart cookie file: %w", err)
-	}
-	if len(data) > maxWalmartCookieFileBytes {
-		return nil, fmt.Errorf("walmart cookie file %q exceeds %d bytes", path, maxWalmartCookieFileBytes)
-	}
-	return data, nil
+	return connectadapter.NewWalmartTempClient(raw, p.logger, 3)
 }
 
 // Name returns the provider identifier

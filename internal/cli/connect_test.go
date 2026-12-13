@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -495,5 +497,22 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		// Offline doctor surfaces `itemize connect walmart` when credentials are missing.
 		outcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
 		assert.Equal(t, "itemize connect walmart", outcome.Fix)
+
+		// Symlinked Walmart cookies.json is rejected consistently by HasWalmartCredentials and offline doctor.
+		if runtime.GOOS != "windows" {
+			targetFile := filepath.Join(t.TempDir(), "real-walmart.json")
+			require.NoError(t, os.WriteFile(targetFile, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+			require.NoError(t, os.Symlink(targetFile, walmartCookie))
+
+			okSym, symDetail := HasWalmartCredentials()
+			assert.False(t, okSym)
+			assert.Contains(t, symDetail, "symlink")
+
+			symOutcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
+			assert.Equal(t, doctor.StatusFail, symOutcome.Status)
+			assert.Contains(t, symOutcome.Detail, "symlink")
+			assert.Contains(t, symOutcome.Fix, "remove or move")
+			require.NoError(t, os.Remove(walmartCookie))
+		}
 	})
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -171,36 +172,102 @@ func monarchLeaseResourcePath(store credentials.Store) (string, error) {
 	return defPath, nil
 }
 
-// canonicalLeasePath normalizes a resource file path (absolute + symlink-resolved
-// deepest existing ancestor) so equivalent references map to a single lease
-// identity both before and after leaf directories are created (e.g. under macOS
-// /var -> /private/var or Linux symlinked $HOME).
+// canonicalLeasePath normalizes a resource file path by resolving symlinks on
+// the deepest existing parent directory while preserving the original leaf
+// basename. Resolving only ancestors keeps paths under symlinked roots (e.g.
+// macOS /var -> /private/var or a symlinked $HOME) mapped to one lock before
+// and after leaf directories are created, without following a rejected symlink
+// leaf into an unrelated target directory.
 func canonicalLeasePath(raw string) (string, error) {
 	abs, err := filepath.Abs(filepath.Clean(raw))
 	if err != nil {
 		return "", err
 	}
-	if realPath, symErr := filepath.EvalSymlinks(abs); symErr == nil {
-		return realPath, nil
+	parent := filepath.Dir(abs)
+	leaf := filepath.Base(abs)
+	if parent == abs {
+		return abs, nil
 	}
-	cur := abs
-	var tail []string
+	if realParent, symErr := filepath.EvalSymlinks(parent); symErr == nil {
+		return filepath.Join(realParent, leaf), nil
+	}
+	cur := parent
+	tail := []string{leaf}
 	for {
-		parent := filepath.Dir(cur)
-		if parent == cur {
+		next := filepath.Dir(cur)
+		if next == cur {
 			return abs, nil
 		}
 		tail = append(tail, filepath.Base(cur))
-		cur = parent
-		if realParent, symErr := filepath.EvalSymlinks(cur); symErr == nil {
+		cur = next
+		if realAncestor, symErr := filepath.EvalSymlinks(cur); symErr == nil {
 			parts := make([]string, 0, 1+len(tail))
-			parts = append(parts, realParent)
+			parts = append(parts, realAncestor)
 			for i := len(tail) - 1; i >= 0; i-- {
 				parts = append(parts, tail[i])
 			}
 			return filepath.Join(parts...), nil
 		}
 	}
+}
+
+// writeAtomicNoSymlink refuses symlink destinations via Lstat before delegating
+// to credentials.WriteFileAtomic (0600 permissions, fsync + parent-dir sync).
+func writeAtomicNoSymlink(destination string, data []byte, label string) error {
+	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink %s cookie destination %q", label, destination)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect %s cookie destination %q: %w", label, destination, lstatErr)
+	}
+	if err := credentials.WriteFileAtomic(destination, data); err != nil {
+		return fmt.Errorf("failed to replace %s cookie file: %w", label, err)
+	}
+	return nil
+}
+
+// removeCookieFileUnderLease safely removes a regular cookie snapshot file under
+// its cross-process advisory lease without creating missing parent directories
+// and while refusing symlinks, non-regular paths, or unverified custom files.
+func removeCookieFileUnderLease(
+	namespace, path, label, operation string,
+	verify func(path string, size int64) error,
+) error {
+	// Skip creating missing directories when disconnecting if the parent
+	// directory does not yet exist; Connect creates it before acquiring the lease.
+	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
+		return appconnect.ErrNotConnected
+	}
+
+	lease, lockErr := acquireResourceLease(namespace, path, operation)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer lease.Release()
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return appconnect.ErrNotConnected
+		}
+		return fmt.Errorf("inspect %s cookie file: %w", label, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink %s cookie file %q", label, path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove non-regular %s cookie path %q", label, path)
+	}
+	if verify != nil {
+		if err := verify(path, info.Size()); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove %s cookie file: %w", label, err)
+	}
+	return nil
 }
 
 // acquireResourceLease acquires a cross-process advisory lock inside a dedicated
@@ -527,22 +594,34 @@ func cookiePathMatches(reqPath, cookiePath string) bool {
 	return false
 }
 
-// buildMonarchCookieHeader filters browser cookies to api.monarch.com /
-// .api.monarch.com / .monarch.com matching RFC 6265 §5.1.4 path rules for
-// "/graphql", drops expired cookies, and applies deterministic specificity
-// precedence (api.monarch.com > .api.monarch.com > .monarch.com, longer path first).
-func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (header string, sessionExpiry time.Time, count int, ok bool) {
+// selectCookiesByRank filters browser cookies by domain rank and RFC 6265 §5.1.4
+// path matching across every required path in reqPaths, drops expired or
+// malformed entries, and picks the most specific entry per cookie name (higher
+// domain rank, then longer path).
+func selectCookiesByRank(
+	cookies []browserauth.Cookie,
+	now time.Time,
+	rankFn func(domain string) int,
+	reqPaths ...string,
+) map[string]browserauth.Cookie {
 	type picked struct {
 		cookie browserauth.Cookie
 		rank   int
 	}
 	byName := make(map[string]picked)
 	for _, ck := range cookies {
-		rank := monarchCookieDomainRank(ck.Domain)
+		rank := rankFn(ck.Domain)
 		if rank == 0 {
 			continue
 		}
-		if !cookiePathMatches("/graphql", ck.Path) {
+		pathOK := true
+		for _, rp := range reqPaths {
+			if !cookiePathMatches(rp, ck.Path) {
+				pathOK = false
+				break
+			}
+		}
+		if !pathOK {
 			continue
 		}
 		name := strings.TrimSpace(ck.Name)
@@ -559,21 +638,36 @@ func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (head
 				continue
 			}
 		}
+		ck.Name = name
+		ck.Value = val
 		prev, exists := byName[name]
 		if !exists || rank > prev.rank || (rank == prev.rank && len(ck.Path) > len(prev.cookie.Path)) {
 			byName[name] = picked{cookie: ck, rank: rank}
 		}
 	}
+	out := make(map[string]browserauth.Cookie, len(byName))
+	for name, p := range byName {
+		out[name] = p.cookie
+	}
+	return out
+}
+
+// buildMonarchCookieHeader filters browser cookies to api.monarch.com /
+// .api.monarch.com / .monarch.com matching RFC 6265 §5.1.4 path rules for
+// "/graphql", drops expired cookies, and applies deterministic specificity
+// precedence (api.monarch.com > .api.monarch.com > .monarch.com, longer path first).
+func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (header string, sessionExpiry time.Time, count int, ok bool) {
+	byName := selectCookiesByRank(cookies, now, monarchCookieDomainRank, "/graphql")
 
 	sid, hasSID := byName["session_id"]
-	if !hasSID || strings.TrimSpace(sid.cookie.Value) == "" {
+	if !hasSID || sid.Value == "" {
 		sid, hasSID = byName["sessionid"]
 	}
-	if !hasSID || strings.TrimSpace(sid.cookie.Value) == "" {
+	if !hasSID || sid.Value == "" {
 		return "", time.Time{}, 0, false
 	}
-	if sid.cookie.Expires > 0 {
-		sessionExpiry = time.Unix(int64(sid.cookie.Expires), 0).UTC()
+	if sid.Expires > 0 {
+		sessionExpiry = time.Unix(int64(sid.Expires), 0).UTC()
 	}
 
 	names := make([]string, 0, len(byName))
@@ -584,7 +678,7 @@ func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (head
 
 	parts := make([]string, 0, len(names))
 	for _, name := range names {
-		parts = append(parts, name+"="+strings.TrimSpace(byName[name].cookie.Value))
+		parts = append(parts, name+"="+byName[name].Value)
 	}
 	return strings.Join(parts, "; "), sessionExpiry, len(parts), true
 }
@@ -639,12 +733,68 @@ func looksLikeCurlCommand(s string) bool {
 }
 
 // looksLikeWindowsCmdCurl detects Chrome/Edge DevTools "Copy as cURL (cmd)"
-// caret-escaped syntax (^" or trailing ^ continuations), which POSIX shell
-// tokenization cannot decode losslessly.
+// caret-escaped syntax (^" or trailing ^ line continuations) strictly outside
+// Bash single-, double-, and $'...' quoted arguments so literal carets inside
+// quoted JSON payloads (such as --data-raw '{"pattern":"^"}') are not rejected.
 func looksLikeWindowsCmdCurl(s string) bool {
-	return strings.Contains(s, `^"`) ||
-		strings.Contains(s, " ^\n") ||
-		strings.Contains(s, " ^\r\n")
+	inSingle := false
+	inANSIC := false
+	inDouble := false
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inSingle:
+			if ch == '\'' {
+				inSingle = false
+			}
+		case inANSIC:
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == '\'' {
+				inANSIC = false
+			}
+		case inDouble:
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+		default:
+			switch ch {
+			case '\\':
+				if i+1 < len(s) {
+					i++
+				}
+			case '\'':
+				inSingle = true
+			case '$':
+				if i+1 < len(s) && s[i+1] == '\'' {
+					inANSIC = true
+					i++
+				}
+			case '"':
+				inDouble = true
+			case '^':
+				if i+1 < len(s) && s[i+1] == '"' {
+					return true
+				}
+				// Trailing unquoted caret line continuation (e.g. "curl ... ^\n").
+				j := i + 1
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j++
+				}
+				if j < len(s) && (s[j] == '\n' || s[j] == '\r') {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func extractCookieFromCurl(raw string) (string, error) {

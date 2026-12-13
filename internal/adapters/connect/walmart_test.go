@@ -196,30 +196,33 @@ func TestWalmartConnector_BrowserFlowHarvestsValidatesAndPersistsAtomic0600(t *t
 }
 
 func TestWalmartConnector_ValidationRetryResetAndFailure(t *testing.T) {
-	t.Run("retries transient validation failure and succeeds once session settles", func(t *testing.T) {
-		_ = setTestHome(t)
+	t.Run("resets failedAttempts when cookies change and succeeds once session settles", func(t *testing.T) {
+		home := setTestHome(t)
 		now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
 		future := float64(now.Add(24 * time.Hour).Unix())
 
+		step1 := fakePollStep{
+			targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.walmart.com/orders"}},
+			cookies: []browserauth.Cookie{
+				{Name: "CID", Value: "c1", Domain: ".www.walmart.com", Path: "/", Expires: future},
+				{Name: "SPID", Value: "s1", Domain: ".www.walmart.com", Path: "/", Expires: future},
+				{Name: "auth", Value: "a1", Domain: ".www.walmart.com", Path: "/", Expires: future},
+			},
+		}
+		step2 := fakePollStep{
+			targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.walmart.com/orders"}},
+			cookies: []browserauth.Cookie{
+				{Name: "CID", Value: "c1", Domain: ".www.walmart.com", Path: "/", Expires: future},
+				{Name: "SPID", Value: "s1", Domain: ".www.walmart.com", Path: "/", Expires: future},
+				{Name: "auth", Value: "a1", Domain: ".www.walmart.com", Path: "/", Expires: future},
+				{Name: "_px3", Value: "px-settled", Domain: ".walmart.com", Path: "/", Expires: future},
+			},
+		}
+		// Initial snapshot fails twice (2/3); changed snapshot fails once (would hit 3/3
+		// and abort if failedAttempts did not reset on snapshot change), then succeeds.
 		fakeSess := newFakeBrowserSession(
 			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
-			fakePollStep{
-				targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.walmart.com/orders"}},
-				cookies: []browserauth.Cookie{
-					{Name: "CID", Value: "c1", Domain: ".www.walmart.com", Path: "/", Expires: future},
-					{Name: "SPID", Value: "s1", Domain: ".www.walmart.com", Path: "/", Expires: future},
-					{Name: "auth", Value: "a1", Domain: ".www.walmart.com", Path: "/", Expires: future},
-				},
-			},
-			fakePollStep{
-				targets: []browserauth.TargetInfo{{Type: "page", URL: "https://www.walmart.com/orders"}},
-				cookies: []browserauth.Cookie{
-					{Name: "CID", Value: "c1", Domain: ".www.walmart.com", Path: "/", Expires: future},
-					{Name: "SPID", Value: "s1", Domain: ".www.walmart.com", Path: "/", Expires: future},
-					{Name: "auth", Value: "a1", Domain: ".www.walmart.com", Path: "/", Expires: future},
-					{Name: "_px3", Value: "px-settled", Domain: ".walmart.com", Path: "/", Expires: future},
-				},
-			},
+			step1, step1, step2, step2,
 		)
 
 		attempts := 0
@@ -229,9 +232,9 @@ func TestWalmartConnector_ValidationRetryResetAndFailure(t *testing.T) {
 		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
 			return fakeSess, nil
 		}
-		conn.validateSnapshot = func(_ context.Context, snap *walmartCookieSnapshot) (int, error) {
+		conn.validateSnapshot = func(_ context.Context, _ *walmartCookieSnapshot) (int, error) {
 			attempts++
-			if snap.Cookies["_px3"] == nil {
+			if attempts <= 3 {
 				return 0, walmartclient.ErrBotChallenge
 			}
 			return 2, nil
@@ -246,8 +249,9 @@ func TestWalmartConnector_ValidationRetryResetAndFailure(t *testing.T) {
 		)
 		require.NoError(t, err)
 		require.NotNil(t, summary)
-		assert.Equal(t, 2, attempts)
+		assert.Equal(t, 4, attempts)
 		assert.Contains(t, messages, "Waiting for Walmart session to settle...")
+		assert.FileExists(t, filepath.Join(home, ".walmart-api", "cookies.json"))
 	})
 
 	t.Run("fails after maxWalmartValRetries preserving ErrBotChallenge and existing cookies.json", func(t *testing.T) {
@@ -472,15 +476,42 @@ func TestWalmartConnector_PasteParsingAndValidation(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, snapForeign.RequestProfile)
 
-		// Windows PowerShell curl.exe with bash-style single quotes is accepted.
+		// Windows PowerShell curl.exe with bash-style single quotes is accepted for both Walmart and Monarch.
 		curlExe := `C:\Windows\System32\curl.exe 'https://www.walmart.com/orders' -b 'CID=ce; SPID=se; auth=ae'`
 		snapExe, err := ParseWalmartPasteInput(curlExe, now)
 		require.NoError(t, err)
 		assert.Equal(t, "ce", snapExe.Cookies["CID"].Value)
 
-		// Windows Chrome/Edge "Copy as cURL (cmd)" caret-escaped syntax gives an actionable error.
+		monExe1, err := ParseMonarchPasteInput(`curl.exe 'https://api.monarch.com/graphql' -b 'session_id=mon1; csrftoken=ct1'`)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=mon1; csrftoken=ct1", monExe1)
+
+		monExe2, err := ParseMonarchPasteInput(`C:\Windows\System32\curl.exe 'https://api.monarch.com/graphql' -H 'cookie: session_id=mon2; csrftoken=ct2'`)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=mon2; csrftoken=ct2", monExe2)
+
+		monExe3, err := ParseMonarchPasteInput(`/usr/bin/curl.exe 'https://api.monarch.com/graphql' -b 'session_id=mon3'`)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=mon3", monExe3)
+
+		// Quoted literal `^"` inside Bash --data-raw must NOT trip Windows cmd detection.
+		bashQuotedCaret := `curl 'https://www.walmart.com/orders' --data-raw '{"pattern":"^"}' -b 'CID=qc; SPID=qs; auth=qa'`
+		snapQuotedCaret, err := ParseWalmartPasteInput(bashQuotedCaret, now)
+		require.NoError(t, err)
+		assert.Equal(t, "qc", snapQuotedCaret.Cookies["CID"].Value)
+
+		monQuotedCaret, err := ParseMonarchPasteInput(`curl 'https://api.monarch.com/graphql' --data-raw '{"pattern":"^"}' -H 'cookie: session_id=mq; csrftoken=mt'`)
+		require.NoError(t, err)
+		assert.Equal(t, "session_id=mq; csrftoken=mt", monQuotedCaret)
+
+		// Windows Chrome/Edge "Copy as cURL (cmd)" caret-escaped syntax and caret continuations give an actionable error.
 		curlCmdWin := "curl ^\"https://www.walmart.com/orders^\" ^\r\n  -b ^\"CID=c; SPID=s; auth=a^\""
 		_, err = ParseWalmartPasteInput(curlCmdWin, now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "Copy as cURL (bash)")
+
+		curlCmdCont := "curl \"https://www.walmart.com/orders\" ^\n  -b \"CID=c; SPID=s; auth=a\""
+		_, err = ParseWalmartPasteInput(curlCmdCont, now)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "Copy as cURL (bash)")
 
@@ -609,10 +640,16 @@ func TestWalmartConnector_AccountValidationSymlinkSafetyAndLeases(t *testing.T) 
 		walmartDir := filepath.Join(home, ".walmart-api")
 		require.NoError(t, os.MkdirAll(walmartDir, 0o700))
 
-		victim := filepath.Join(t.TempDir(), "victim.txt")
+		victimDir := t.TempDir()
+		victim := filepath.Join(victimDir, "victim.txt")
 		require.NoError(t, os.WriteFile(victim, []byte("keep-me"), 0o600))
 		cookiePath := filepath.Join(walmartDir, "cookies.json")
 		require.NoError(t, os.Symlink(victim, cookiePath))
+
+		// Lock target dir read-only so Disconnect would fail with EACCES if
+		// acquireResourceLease mistakenly followed the symlink leaf.
+		require.NoError(t, os.Chmod(victimDir, 0o500))
+		t.Cleanup(func() { _ = os.Chmod(victimDir, 0o700) })
 
 		err := replaceWalmartCookieSnapshot(cookiePath, &walmartCookieSnapshot{
 			Cookies: map[string]*walmartCookieEntry{"CID": {Value: "c"}},
@@ -621,9 +658,15 @@ func TestWalmartConnector_AccountValidationSymlinkSafetyAndLeases(t *testing.T) 
 		assert.Contains(t, err.Error(), "symlink")
 
 		conn := NewWalmartConnector(discardLogger())
+		_, stErr := conn.Status(t.Context())
+		require.ErrorIs(t, stErr, ErrWalmartCookieSymlink)
+		assert.Contains(t, stErr.Error(), "remove or move")
+
 		_, err = conn.Disconnect(t.Context(), "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "symlink")
+		_, lockInTargetErr := os.Stat(filepath.Join(victimDir, ".itemize-locks"))
+		assert.True(t, errors.Is(lockInTargetErr, os.ErrNotExist), "lease must be placed beside the link, never beside the symlink target")
 
 		got, readErr := os.ReadFile(victim)
 		require.NoError(t, readErr)
@@ -635,6 +678,45 @@ func TestWalmartConnector_AccountValidationSymlinkSafetyAndLeases(t *testing.T) 
 		_, err = conn.Disconnect(t.Context(), "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "non-regular")
+	})
+
+	t.Run("InspectWalmartCookieFile and ReadWalmartCookieSnapshot enforce boundary invariants", func(t *testing.T) {
+		dir := t.TempDir()
+
+		// Missing
+		_, err := ReadWalmartCookieSnapshot(filepath.Join(dir, "missing.json"))
+		assert.ErrorIs(t, err, ErrWalmartCookieNotFound)
+
+		// Empty
+		emptyPath := filepath.Join(dir, "empty.json")
+		require.NoError(t, os.WriteFile(emptyPath, nil, 0o600))
+		_, err = ReadWalmartCookieSnapshot(emptyPath)
+		assert.ErrorIs(t, err, ErrWalmartCookieEmpty)
+
+		// Directory
+		dirPath := filepath.Join(dir, "as-dir")
+		require.NoError(t, os.MkdirAll(dirPath, 0o700))
+		_, err = ReadWalmartCookieSnapshot(dirPath)
+		assert.ErrorIs(t, err, ErrWalmartCookieNonRegular)
+
+		// Exactly MaxWalmartCookieFileBytes (4 MiB) -> accepted
+		exactPath := filepath.Join(dir, "exact.json")
+		exactData := make([]byte, MaxWalmartCookieFileBytes)
+		for i := range exactData {
+			exactData[i] = ' '
+		}
+		copy(exactData, `{"cookies":{}}`)
+		require.NoError(t, os.WriteFile(exactPath, exactData, 0o600))
+		gotExact, err := ReadWalmartCookieSnapshot(exactPath)
+		require.NoError(t, err)
+		assert.Len(t, gotExact, MaxWalmartCookieFileBytes)
+
+		// MaxWalmartCookieFileBytes + 1 -> rejected
+		overPath := filepath.Join(dir, "over.json")
+		overData := append(exactData, ' ')
+		require.NoError(t, os.WriteFile(overPath, overData, 0o600))
+		_, err = ReadWalmartCookieSnapshot(overPath)
+		assert.ErrorIs(t, err, ErrWalmartCookieTooLarge)
 	})
 
 	t.Run("cross-process lease blocks concurrent connect and disconnect", func(t *testing.T) {
@@ -770,7 +852,8 @@ func TestWalmartHelpers_PlatformFingerprintAndLiveTransportValidation(t *testing
 		assert.ErrorIs(t, err, walmartclient.ErrBotChallenge)
 	})
 
-	t.Run("inner validation timeout maps to StateFailed rather than StateExpired", func(t *testing.T) {
+	t.Run("inner validation timeout maps to non-expired failure in connect.Service while outer flow timeout returns DeadlineExceeded", func(t *testing.T) {
+		_ = setTestHome(t)
 		origTransport := http.DefaultTransport
 		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			<-req.Context().Done()
@@ -780,10 +863,42 @@ func TestWalmartHelpers_PlatformFingerprintAndLiveTransportValidation(t *testing
 
 		c := NewWalmartConnector(discardLogger())
 		c.valTimeout = 25 * time.Millisecond
-		_, err := c.defaultValidateSnapshot(t.Context(), baseSnap)
-		require.Error(t, err)
-		assert.False(t, errors.Is(err, context.DeadlineExceeded), "inner validation timeout must not wrap context.DeadlineExceeded")
-		assert.Contains(t, err.Error(), "timed out")
+
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(c)
+
+		var sawValidating bool
+		started, err := svc.Start(t.Context(), appconnect.Request{
+			Target:     TargetWalmart,
+			PasteInput: "CID=cid-live; SPID=spid-live; auth=auth-live",
+			Timeout:    5 * time.Second,
+			OnStatus: func(ev appconnect.StatusEvent) {
+				if ev.State == appconnect.StateValidating {
+					sawValidating = true
+				}
+			},
+		})
+		require.NoError(t, err)
+
+		_, waitErr := svc.Wait(t.Context(), started.ID)
+		require.Error(t, waitErr)
+		assert.True(t, sawValidating, "connect.Service should reach validating state before inner validation times out")
+		assert.False(t, errors.Is(waitErr, context.DeadlineExceeded), "inner validation timeout must not classify flow as StateExpired / context.DeadlineExceeded")
+		assert.False(t, errors.Is(waitErr, context.Canceled))
+		assert.Contains(t, waitErr.Error(), "timed out")
+
+		// Contrast: when the outer flow timeout itself expires first, connect.Service classifies it as DeadlineExceeded.
+		c.valTimeout = 5 * time.Second
+		expiredFlow, err := svc.Start(t.Context(), appconnect.Request{
+			Target:     TargetWalmart,
+			PasteInput: "CID=cid-live; SPID=spid-live; auth=auth-live",
+			Timeout:    25 * time.Millisecond,
+		})
+		require.NoError(t, err)
+
+		_, expErr := svc.Wait(t.Context(), expiredFlow.ID)
+		require.Error(t, expErr)
+		assert.ErrorIs(t, expErr, context.DeadlineExceeded, "outer flow timeout must still report context.DeadlineExceeded")
 	})
 }
 

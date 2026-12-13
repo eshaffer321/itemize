@@ -385,42 +385,17 @@ func (c *AmazonConnector) Disconnect(_ context.Context, account string) (*appcon
 		return nil, err
 	}
 
-	// Skip creating missing directories when disconnecting an account whose
-	// parent directory does not yet exist; an active Connect creates the parent
-	// directory before acquiring the same lease.
-	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
-		return nil, appconnect.ErrNotConnected
-	}
-
-	// Acquire a cross-process lease derived from the canonical cookie destination
-	// so disconnect cannot race a concurrent connect even when processes have
-	// different HOME or ITEMIZE_CREDENTIALS_FILE settings.
-	lease, lockErr := acquireResourceLease(TargetAmazon, path, "disconnect amazon")
-	if lockErr != nil {
-		return nil, lockErr
-	}
-	defer lease.Release()
-
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, appconnect.ErrNotConnected
-		}
-		return nil, fmt.Errorf("inspect Amazon cookie file: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing to remove symlink Amazon cookie file %q", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing to remove non-regular Amazon cookie path %q", path)
-	}
+	var verify func(string, int64) error
 	if isCustom {
-		if snapErr := verifyAmazonCookieSnapshot(path, info.Size()); snapErr != nil {
-			return nil, fmt.Errorf("refusing to remove %q: %w; remove it manually or update providers.amazon.cookie_file", path, snapErr)
+		verify = func(p string, size int64) error {
+			if snapErr := verifyAmazonCookieSnapshot(p, size); snapErr != nil {
+				return fmt.Errorf("refusing to remove %q: %w; remove it manually or update providers.amazon.cookie_file", p, snapErr)
+			}
+			return nil
 		}
 	}
-	if err := os.Remove(path); err != nil {
-		return nil, fmt.Errorf("remove Amazon cookie file: %w", err)
+	if err := removeCookieFileUnderLease(TargetAmazon, path, "Amazon", "disconnect amazon", verify); err != nil {
+		return nil, err
 	}
 	return &appconnect.DisconnectSummary{
 		Target:          TargetAmazon,
@@ -673,14 +648,6 @@ func prepareAmazonCookies(cookies []*amazon.Cookie, now time.Time) []*amazon.Coo
 }
 
 func replaceAmazonCookieSnapshotAt(destination string, prepared []*amazon.Cookie, fingerprint amazon.BrowserFingerprint, now time.Time) error {
-	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink Amazon cookie destination %q", destination)
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect Amazon cookie destination %q: %w", destination, lstatErr)
-	}
-
 	var fpCopy *amazon.BrowserFingerprint
 	if fingerprint != (amazon.BrowserFingerprint{}) {
 		fp := fingerprint
@@ -695,10 +662,7 @@ func replaceAmazonCookieSnapshotAt(destination string, prepared []*amazon.Cookie
 	if err != nil {
 		return fmt.Errorf("encode Amazon cookie snapshot: %w", err)
 	}
-	if err := credentials.WriteFileAtomic(destination, data); err != nil {
-		return fmt.Errorf("failed to replace Amazon cookie file: %w", err)
-	}
-	return nil
+	return writeAtomicNoSymlink(destination, data, "Amazon")
 }
 
 func filterAmazonCookies(raw []browserauth.Cookie) []*amazon.Cookie {

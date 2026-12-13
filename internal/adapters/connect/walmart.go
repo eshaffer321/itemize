@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -19,18 +20,26 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
-	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 )
 
 const (
-	TargetWalmart        = "walmart"
-	walmartOrdersURL     = "https://www.walmart.com/orders"
-	walmartHistoryPath   = "/orchestra/cph/graphql/PurchaseHistoryV2"
-	walmartOrderPath     = "/orchestra/orders/graphql/getOrder"
-	maxWalmartValRetries = 3
-	walmartValTimeout    = 30 * time.Second
+	TargetWalmart             = "walmart"
+	walmartOrdersURL          = "https://www.walmart.com/orders"
+	walmartHistoryPath        = "/orchestra/cph/graphql/PurchaseHistoryV2"
+	walmartOrderPath          = "/orchestra/orders/graphql/getOrder"
+	maxWalmartValRetries      = 3
+	walmartValTimeout         = 30 * time.Second
+	MaxWalmartCookieFileBytes = 4 << 20 // 4 MiB
+)
+
+var (
+	ErrWalmartCookieNotFound   = errors.New("walmart cookies not found")
+	ErrWalmartCookieSymlink    = errors.New("walmart cookie path is a symlink")
+	ErrWalmartCookieNonRegular = errors.New("walmart cookie path is not a regular file")
+	ErrWalmartCookieEmpty      = errors.New("walmart cookie file is empty")
+	ErrWalmartCookieTooLarge   = errors.New("walmart cookie file exceeds maximum size")
 )
 
 var (
@@ -156,20 +165,113 @@ func (c *WalmartConnector) NormalizeAccount(req appconnect.Request) (string, err
 	return "", nil
 }
 
+// InspectWalmartCookieFile validates metadata for a Walmart cookie snapshot
+// without following a leaf symlink (Lstat), enforcing identical regular,
+// non-empty, <= 4 MiB invariants across Status, discovery, doctor, and sync.
+func InspectWalmartCookieFile(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w (%s); run 'itemize connect walmart'", ErrWalmartCookieNotFound, path)
+		}
+		return nil, fmt.Errorf("inspect Walmart cookie file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w (%q): remove or move the symlink aside before running 'itemize connect walmart'", ErrWalmartCookieSymlink, path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w (%q)", ErrWalmartCookieNonRegular, path)
+	}
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("%w (%q); run 'itemize connect walmart'", ErrWalmartCookieEmpty, path)
+	}
+	if info.Size() > MaxWalmartCookieFileBytes {
+		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrWalmartCookieTooLarge, path, MaxWalmartCookieFileBytes)
+	}
+	return info, nil
+}
+
+// ReadWalmartCookieSnapshot validates path via InspectWalmartCookieFile and
+// reads the bounded snapshot bytes (up to MaxWalmartCookieFileBytes).
+func ReadWalmartCookieSnapshot(path string) ([]byte, error) {
+	if _, err := InspectWalmartCookieFile(path); err != nil {
+		return nil, err
+	}
+	// #nosec G304 -- path is the Lstat-verified regular Walmart cookie snapshot.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open Walmart cookie file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, MaxWalmartCookieFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read Walmart cookie file: %w", err)
+	}
+	if len(data) > MaxWalmartCookieFileBytes {
+		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrWalmartCookieTooLarge, path, MaxWalmartCookieFileBytes)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w (%q); run 'itemize connect walmart'", ErrWalmartCookieEmpty, path)
+	}
+	return data, nil
+}
+
+// NewWalmartTempClient materializes rawSnapshot inside a private 0700 temp
+// directory and returns an isolated walmart-client-go client plus a cleanup
+// callback that removes the temp directory. Because walmart-client-go v2.2.1
+// unconditionally saves to CookieFile on purchase history and order detail
+// fetches, isolating each validation/sync/doctor client prevents mutating
+// ~/.walmart-api/cookies.json.
+func NewWalmartTempClient(rawSnapshot []byte, logger *slog.Logger, maxRetries int) (*walmartclient.WalmartClient, func(), error) {
+	tmpDir, err := os.MkdirTemp("", "itemize-walmart-session-*")
+	if err != nil {
+		return nil, func() {}, fmt.Errorf("create temporary Walmart session directory: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	if runtime.GOOS != "windows" {
+		// #nosec G302 -- temp dir holds transient Walmart cookies during validation/sync; 0700 is intentional.
+		if err := os.Chmod(tmpDir, 0o700); err != nil {
+			cleanup()
+			return nil, func() {}, fmt.Errorf("secure temporary Walmart session directory: %w", err)
+		}
+	}
+
+	tempPath := filepath.Join(tmpDir, "cookies.json")
+	if err := os.WriteFile(tempPath, rawSnapshot, 0o600); err != nil {
+		cleanup()
+		return nil, func() {}, fmt.Errorf("write temporary Walmart session snapshot: %w", err)
+	}
+
+	client, err := walmartclient.NewWalmartClient(walmartclient.ClientConfig{
+		RateLimit:       2 * time.Second,
+		LedgerRateLimit: 30 * time.Second,
+		MaxRetries:      maxRetries,
+		AutoSave:        false,
+		CookieDir:       tmpDir,
+		CookieFile:      tempPath,
+		Logger:          logger,
+	})
+	if err != nil {
+		cleanup()
+		return nil, func() {}, fmt.Errorf("failed to create Walmart client: %w", err)
+	}
+	return client, cleanup, nil
+}
+
 func (c *WalmartConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
 	path, err := DefaultWalmartCookiePath()
 	if err != nil {
 		return appconnect.TargetStatus{}, err
 	}
-	info, err := os.Stat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	if _, err := InspectWalmartCookieFile(path); err != nil {
+		if errors.Is(err, ErrWalmartCookieNotFound) || errors.Is(err, ErrWalmartCookieEmpty) {
 			return appconnect.TargetStatus{Connected: false, Source: "file"}, nil
 		}
-		return appconnect.TargetStatus{}, fmt.Errorf("inspect Walmart cookie file: %w", err)
+		return appconnect.TargetStatus{}, err
 	}
 	return appconnect.TargetStatus{
-		Connected: !info.IsDir() && info.Size() > 0,
+		Connected: true,
 		Source:    "file",
 	}, nil
 }
@@ -376,34 +478,8 @@ func (c *WalmartConnector) Disconnect(_ context.Context, account string) (*appco
 	if err != nil {
 		return nil, err
 	}
-
-	// Skip creating missing directories when disconnecting if ~/.walmart-api
-	// does not yet exist; Connect creates the directory before acquiring the lease.
-	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
-		return nil, appconnect.ErrNotConnected
-	}
-
-	lease, lockErr := acquireResourceLease(TargetWalmart, path, "disconnect walmart")
-	if lockErr != nil {
-		return nil, lockErr
-	}
-	defer lease.Release()
-
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, appconnect.ErrNotConnected
-		}
-		return nil, fmt.Errorf("inspect Walmart cookie file: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing to remove symlink Walmart cookie file %q", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing to remove non-regular Walmart cookie path %q", path)
-	}
-	if err := os.Remove(path); err != nil {
-		return nil, fmt.Errorf("remove Walmart cookie file: %w", err)
+	if err := removeCookieFileUnderLease(TargetWalmart, path, "Walmart", "disconnect walmart", nil); err != nil {
+		return nil, err
 	}
 	return &appconnect.DisconnectSummary{
 		Target:          TargetWalmart,
@@ -416,36 +492,16 @@ func (c *WalmartConnector) defaultValidateSnapshot(ctx context.Context, snap *wa
 		return 0, errors.New("walmart cookie snapshot is empty")
 	}
 
-	tmpDir, err := os.MkdirTemp("", "itemize-walmart-auth-*")
+	raw, err := encodeWalmartCookieSnapshot(snap)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create temporary Walmart auth directory: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	if runtime.GOOS != "windows" {
-		// #nosec G302 -- temp dir holds transient Walmart cookies during validation; 0700 is intentional.
-		if err := os.Chmod(tmpDir, 0o700); err != nil {
-			return 0, fmt.Errorf("failed to secure temporary Walmart auth directory: %w", err)
-		}
+		return 0, err
 	}
 
-	tempPath := filepath.Join(tmpDir, "cookies.json")
-	if err := replaceWalmartCookieSnapshot(tempPath, snap); err != nil {
-		return 0, fmt.Errorf("failed to write temporary Walmart cookies: %w", err)
-	}
-
-	client, err := walmartclient.NewWalmartClient(walmartclient.ClientConfig{
-		CookieDir:       tmpDir,
-		CookieFile:      tempPath,
-		RateLimit:       2 * time.Second,
-		LedgerRateLimit: 30 * time.Second,
-		MaxRetries:      -1,
-		AutoSave:        false,
-		Logger:          c.logger,
-	})
+	client, cleanup, err := NewWalmartTempClient(raw, c.logger, -1)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create Walmart validation client: %w", err)
+		return 0, err
 	}
+	defer cleanup()
 
 	timeout := c.valTimeout
 	if timeout <= 0 {
@@ -474,27 +530,23 @@ func (c *WalmartConnector) defaultValidateSnapshot(ctx context.Context, snap *wa
 	return len(resp.Data.OrderHistoryV2.OrderGroups), nil
 }
 
-func replaceWalmartCookieSnapshot(destination string, snap *walmartCookieSnapshot) error {
+func encodeWalmartCookieSnapshot(snap *walmartCookieSnapshot) ([]byte, error) {
 	if snap == nil {
-		return errors.New("walmart cookie snapshot is nil")
+		return nil, errors.New("walmart cookie snapshot is nil")
 	}
-	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink Walmart cookie destination %q", destination)
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect Walmart cookie destination %q: %w", destination, lstatErr)
-	}
-
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
-		return fmt.Errorf("encode Walmart cookie snapshot: %w", err)
+		return nil, fmt.Errorf("encode Walmart cookie snapshot: %w", err)
 	}
-	data = append(data, '\n')
-	if err := credentials.WriteFileAtomic(destination, data); err != nil {
-		return fmt.Errorf("failed to replace Walmart cookie file: %w", err)
+	return append(data, '\n'), nil
+}
+
+func replaceWalmartCookieSnapshot(destination string, snap *walmartCookieSnapshot) error {
+	data, err := encodeWalmartCookieSnapshot(snap)
+	if err != nil {
+		return err
 	}
-	return nil
+	return writeAtomicNoSymlink(destination, data, "Walmart")
 }
 
 func hasAuthenticatedWalmartPage(pageTargets []browserauth.TargetInfo) bool {
@@ -559,42 +611,10 @@ func walmartCookieDomainRank(domain string) int {
 // shadowing root cookies in walmart-client-go's flat cookie map), drops expired
 // cookies, and deduplicates deterministically by domain rank then path length.
 func selectWalmartCookies(raw []browserauth.Cookie, now time.Time) map[string]string {
-	type picked struct {
-		cookie browserauth.Cookie
-		rank   int
-	}
-	byName := make(map[string]picked)
-	for _, ck := range raw {
-		rank := walmartCookieDomainRank(ck.Domain)
-		if rank == 0 {
-			continue
-		}
-		if !cookiePathMatches(walmartHistoryPath, ck.Path) || !cookiePathMatches(walmartOrderPath, ck.Path) {
-			continue
-		}
-		name := strings.TrimSpace(ck.Name)
-		val := strings.TrimSpace(ck.Value)
-		if name == "" || val == "" {
-			continue
-		}
-		if strings.ContainsAny(name, "\r\n;=") || strings.ContainsAny(val, "\r\n") {
-			continue
-		}
-		if ck.Expires > 0 {
-			exp := time.Unix(int64(ck.Expires), 0).UTC()
-			if !exp.After(now) {
-				continue
-			}
-		}
-		prev, exists := byName[name]
-		if !exists || rank > prev.rank || (rank == prev.rank && len(ck.Path) > len(prev.cookie.Path)) {
-			byName[name] = picked{cookie: ck, rank: rank}
-		}
-	}
-
+	byName := selectCookiesByRank(raw, now, walmartCookieDomainRank, walmartHistoryPath, walmartOrderPath)
 	out := make(map[string]string, len(byName))
-	for name, p := range byName {
-		out[name] = strings.TrimSpace(p.cookie.Value)
+	for name, ck := range byName {
+		out[name] = ck.Value
 	}
 	return out
 }

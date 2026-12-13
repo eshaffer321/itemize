@@ -517,6 +517,7 @@ func TestProvider_HealthCheck(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, client.historyReqs, 1)
 		req := client.historyReqs[0]
+		assert.Equal(t, 1, req.Limit)
 		require.NotNil(t, req.MinTimestamp)
 		require.NotNil(t, req.MaxTimestamp)
 		assert.Greater(t, *req.MaxTimestamp, *req.MinTimestamp)
@@ -632,6 +633,58 @@ func TestProviderFromCookieFile_IsolatesSnapshotFromDisconnectAndRespectsLease(t
 		pSym := NewProviderFromCookieFile(symPath, slog.New(slog.NewTextHandler(io.Discard, nil)))
 		err = pSym.HealthCheck(t.Context())
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "symlink")
+		assert.ErrorIs(t, err, connectadapter.ErrWalmartCookieSymlink)
+	})
+
+	t.Run("enforces empty, directory, and 4 MiB snapshot boundaries without leaking temp dirs", func(t *testing.T) {
+		tmpBase := t.TempDir()
+		t.Setenv("TMPDIR", tmpBase)
+
+		origTransport := http.DefaultTransport
+		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"orderHistoryV2":{"pageInfo":{},"orderGroups":[]}}}`)),
+				Request:    req,
+			}, nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+		cookieDir := filepath.Join(t.TempDir(), ".walmart-api")
+		require.NoError(t, os.MkdirAll(cookieDir, 0o700))
+
+		// Empty file rejected
+		emptyPath := filepath.Join(cookieDir, "empty.json")
+		require.NoError(t, os.WriteFile(emptyPath, nil, 0o600))
+		err := NewProviderFromCookieFile(emptyPath, slog.New(slog.NewTextHandler(io.Discard, nil))).HealthCheck(t.Context())
+		assert.ErrorIs(t, err, connectadapter.ErrWalmartCookieEmpty)
+
+		// Directory rejected
+		dirPath := filepath.Join(cookieDir, "dir.json")
+		require.NoError(t, os.MkdirAll(dirPath, 0o700))
+		err = NewProviderFromCookieFile(dirPath, slog.New(slog.NewTextHandler(io.Discard, nil))).HealthCheck(t.Context())
+		assert.ErrorIs(t, err, connectadapter.ErrWalmartCookieNonRegular)
+
+		// Exactly 4 MiB valid JSON -> accepted
+		exactPath := filepath.Join(cookieDir, "exact.json")
+		exact := make([]byte, connectadapter.MaxWalmartCookieFileBytes)
+		for i := range exact {
+			exact[i] = ' '
+		}
+		copy(exact, snapJSON)
+		require.NoError(t, os.WriteFile(exactPath, exact, 0o600))
+		require.NoError(t, NewProviderFromCookieFile(exactPath, slog.New(slog.NewTextHandler(io.Discard, nil))).HealthCheck(t.Context()))
+
+		// 4 MiB + 1 -> rejected
+		overPath := filepath.Join(cookieDir, "over.json")
+		require.NoError(t, os.WriteFile(overPath, append(exact, ' '), 0o600))
+		err = NewProviderFromCookieFile(overPath, slog.New(slog.NewTextHandler(io.Discard, nil))).HealthCheck(t.Context())
+		assert.ErrorIs(t, err, connectadapter.ErrWalmartCookieTooLarge)
+
+		// No leaked itemize-walmart-session-* temp directories remain.
+		matches, globErr := filepath.Glob(filepath.Join(tmpBase, "itemize-walmart-session-*"))
+		require.NoError(t, globErr)
+		assert.Empty(t, matches, "temporary Walmart session directories must be cleaned up")
 	})
 }

@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -243,4 +245,48 @@ func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, exactWifeWithTildeCfg.HealthCheck(t.Context()))
 	assert.Empty(t, capturedCookieHeader, "named account must not load unnamed cfg.CookieFile")
+}
+
+func TestNewWalmartProviderWithLogger_UsesIsolatedCookieSnapshot(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	cookieDir := filepath.Join(home, ".walmart-api")
+	cookiePath := filepath.Join(cookieDir, "cookies.json")
+	require.NoError(t, os.MkdirAll(cookieDir, 0o700))
+	snapJSON := `{"cookies":{"CID":{"value":"c1","essential":true},"SPID":{"value":"s1","essential":true},"auth":{"value":"a1","essential":true}},"request_profile":{"headers":{"user-agent":"Mozilla/5.0 Test"}}}`
+	require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
+
+	var capturedCookieHeader string
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		capturedCookieHeader = req.Header.Get("Cookie")
+		// Simulate disconnect removing cookies.json while the request is in flight.
+		_ = os.Remove(cookiePath)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"data":{"orderHistoryV2":{"pageInfo":{},"orderGroups":[]}}}`)),
+			Request:    req,
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	provider, err := NewWalmartProviderWithLogger(&config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+	require.NotNil(t, provider)
+
+	require.NoError(t, provider.HealthCheck(t.Context()))
+	assert.Contains(t, capturedCookieHeader, "CID=c1")
+	assert.Contains(t, capturedCookieHeader, "SPID=s1")
+	assert.Contains(t, capturedCookieHeader, "auth=a1")
+
+	_, statErr := os.Stat(cookiePath)
+	assert.True(t, errors.Is(statErr, os.ErrNotExist), "NewWalmartProviderWithLogger must isolate temp cookie snapshots so in-flight calls never resurrect deleted cookies.json")
+
+	// Subsequent call observes the missing cookie file cleanly with connect guidance.
+	err = provider.HealthCheck(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "itemize connect walmart")
 }

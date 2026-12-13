@@ -17,6 +17,7 @@ import (
 	targetgo "github.com/daslicious/target-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -357,12 +358,15 @@ func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, ba
 }
 
 func checkWalmartDoctor(ctx context.Context, cfg *config.Config, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
-	ok, detail := HasWalmartCredentials()
+	ok, detail, fix := inspectWalmartCredentials()
 	if !ok {
+		if fix == "" {
+			fix = targets.FixCommand(targets.ProviderWalmart, "", "")
+		}
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: detail,
-			Fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
+			Fix:    fix,
 		}
 	}
 	if offline {
@@ -381,10 +385,14 @@ func checkWalmartDoctor(ctx context.Context, cfg *config.Config, offline bool, b
 		}
 	}
 	if err := provider.HealthCheck(ctx); err != nil {
+		errFix := targets.FixCommand(targets.ProviderWalmart, "", "")
+		if errors.Is(err, connectadapter.ErrWalmartCookieSymlink) {
+			errFix = "remove or move ~/.walmart-api/cookies.json aside, then run 'itemize connect walmart'"
+		}
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: cleanProviderError(targets.ProviderWalmart, err),
-			Fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
+			Fix:    errFix,
 		}
 	}
 	return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "valid"}
