@@ -197,12 +197,9 @@ func (s *Service) Register(c Connector) {
 	s.connectors[name] = c
 }
 
-// Targets returns descriptors and live statuses for all registered targets in sorted order.
-func (s *Service) Targets(ctx context.Context) []TargetDescriptor {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+func (s *Service) sortedConnectors() []Connector {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	names := make([]string, 0, len(s.connectors))
 	for name := range s.connectors {
 		names = append(names, name)
@@ -212,7 +209,27 @@ func (s *Service) Targets(ctx context.Context) []TargetDescriptor {
 	for _, name := range names {
 		list = append(list, s.connectors[name])
 	}
-	s.mu.RUnlock()
+	return list
+}
+
+// TargetDescriptors returns static descriptors for all registered targets in
+// sorted order without invoking any connector's Status check or touching
+// credential storage.
+func (s *Service) TargetDescriptors() []TargetDescriptor {
+	list := s.sortedConnectors()
+	out := make([]TargetDescriptor, 0, len(list))
+	for _, c := range list {
+		out = append(out, c.Descriptor())
+	}
+	return out
+}
+
+// Targets returns descriptors and live statuses for all registered targets in sorted order.
+func (s *Service) Targets(ctx context.Context) []TargetDescriptor {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	list := s.sortedConnectors()
 
 	out := make([]TargetDescriptor, 0, len(list))
 	for _, c := range list {

@@ -283,6 +283,13 @@ func RunMultiSyncWithDeps(
 			return cfg.Providers.HomeDepot.CookieFile
 		}(),
 	}
+	multiOpts.FixHintForError = func(target targets.Target, err error) string {
+		cf := cookieFile
+		if target.Provider == targets.ProviderHomeDepot {
+			cf = multiOpts.HomeDepotCookieFile
+		}
+		return providerFixHintForError(target.Provider, target.Account, cf, err)
+	}
 	if !flags.JSON {
 		multiOpts.OnPreflight = func(pf sync.PreflightSummary) {
 			FprintMultiPreflight(out, pf)

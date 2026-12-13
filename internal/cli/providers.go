@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
@@ -19,7 +18,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
-	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 	hdgo "github.com/keithah/homedepot-go"
 )
 
@@ -83,29 +81,13 @@ func NewWalmartProvider(cfg *config.Config, verbose bool) (providers.OrderProvid
 
 // NewWalmartProviderWithLogger creates a Walmart provider deriving its logger from base.
 func NewWalmartProviderWithLogger(_ *config.Config, base *slog.Logger) (providers.OrderProvider, error) {
-	homeDir, err := os.UserHomeDir()
+	cookiePath, err := connectadapter.DefaultWalmartCookiePath()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get home directory: %w", err)
+		return nil, err
 	}
 
 	walmartLogger := logging.WithSystem(base, "walmart")
-
-	walmartConfig := walmartclient.ClientConfig{
-		RateLimit:       2 * time.Second,  // General rate limit for orders
-		LedgerRateLimit: 30 * time.Second, // Stricter limit for ledger API (v1.0.6)
-		MaxRetries:      3,                // Auto-retry on 429 with exponential backoff (v1.0.6)
-		AutoSave:        true,
-		CookieDir:       filepath.Join(homeDir, ".walmart-api"),
-		CookieFile:      filepath.Join(homeDir, ".walmart-api", "cookies.json"),
-		Logger:          walmartLogger,
-	}
-
-	walmartClient, err := walmartclient.NewWalmartClient(walmartConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Walmart client: %w", err)
-	}
-
-	return walmart.NewProvider(walmartClient, walmartLogger), nil
+	return walmart.NewProviderFromCookieFile(cookiePath, walmartLogger), nil
 }
 
 // NewHomeDepotProviderWithLogger creates a Home Depot provider. Auth is cookie
@@ -286,14 +268,75 @@ func InspectCostcoTokens() (*costcogo.StoredTokens, error) {
 	return costcogo.LoadTokens()
 }
 
-// HasWalmartCredentials reports whether ~/.walmart-api/cookies.json exists and is non-empty.
+type walmartCredentialState struct {
+	valid      bool
+	configured bool
+	detail     string
+	fix        string
+}
+
+// HasWalmartCredentials reports whether Walmart has local credential state on
+// disk (~/.walmart-api/cookies.json). Broken on-disk paths (symlinks,
+// directories, >4 MiB files, unreadable entries) intentionally return true so
+// `itemize doctor` and `itemize sync` run the Walmart check and fail loudly
+// with actionable remediation instead of silently skipping Walmart as unconfigured
+// (matching HasCostcoCredentials).
 func HasWalmartCredentials() (bool, string) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return false, fmt.Sprintf("failed to get home directory: %v", err)
+	st := inspectWalmartCredentials()
+	return st.configured, st.detail
+}
+
+func walmartFixHintForError(display string, err error) string {
+	fixCmd := targets.FixCommand(targets.ProviderWalmart, "", "")
+	switch {
+	case errors.Is(err, connectadapter.ErrWalmartCookieSymlink),
+		errors.Is(err, connectadapter.ErrWalmartCookieNonRegular):
+		return fmt.Sprintf("remove or move %s aside, then run '%s'", display, fixCmd)
+	case errors.Is(err, connectadapter.ErrWalmartCookieTooLarge):
+		return fmt.Sprintf("remove %s, then run '%s'", display, fixCmd)
+	default:
+		return fixCmd
 	}
-	cookiePath := filepath.Join(homeDir, ".walmart-api", "cookies.json")
-	return checkNonEmptyCredentialFile(cookiePath)
+}
+
+func providerFixHintForError(provider, account, cookieFile string, err error) string {
+	if provider == targets.ProviderWalmart {
+		display := "~/.walmart-api/cookies.json"
+		if p, pathErr := connectadapter.DefaultWalmartCookiePath(); pathErr == nil {
+			display = shortenHomePath(p)
+		}
+		return walmartFixHintForError(display, err)
+	}
+	return targets.FixCommand(provider, account, cookieFile)
+}
+
+func inspectWalmartCredentials() walmartCredentialState {
+	cookiePath, err := connectadapter.DefaultWalmartCookiePath()
+	if err != nil {
+		return walmartCredentialState{
+			detail: err.Error(),
+			fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
+		}
+	}
+	display := shortenHomePath(cookiePath)
+	if _, err := connectadapter.InspectWalmartCookieFile(cookiePath); err != nil {
+		hint := walmartFixHintForError(display, err)
+		switch {
+		case errors.Is(err, connectadapter.ErrWalmartCookieNotFound):
+			return walmartCredentialState{detail: fmt.Sprintf("%s not found", display), fix: hint}
+		case errors.Is(err, connectadapter.ErrWalmartCookieEmpty):
+			return walmartCredentialState{detail: fmt.Sprintf("%s is empty", display), fix: hint}
+		case errors.Is(err, connectadapter.ErrWalmartCookieSymlink):
+			return walmartCredentialState{configured: true, detail: fmt.Sprintf("%s is a symlink", display), fix: hint}
+		case errors.Is(err, connectadapter.ErrWalmartCookieNonRegular):
+			return walmartCredentialState{configured: true, detail: fmt.Sprintf("%s is not a regular file", display), fix: hint}
+		case errors.Is(err, connectadapter.ErrWalmartCookieTooLarge):
+			return walmartCredentialState{configured: true, detail: fmt.Sprintf("%s exceeds maximum size", display), fix: hint}
+		default:
+			return walmartCredentialState{configured: true, detail: fmt.Sprintf("%s unreadable: %v", display, err), fix: hint}
+		}
+	}
+	return walmartCredentialState{valid: true, configured: true, detail: display}
 }
 
 // HasAmazonCredentials reports whether the resolved Amazon cookie file for account exists and is non-empty.

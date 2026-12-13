@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 )
@@ -24,29 +27,52 @@ type walmartAPI interface {
 
 // Provider implements the OrderProvider interface for Walmart
 type Provider struct {
-	client    walmartAPI
-	logger    *slog.Logger
-	rateLimit time.Duration
+	client     walmartAPI
+	cookiePath string
+	logger     *slog.Logger
+	rateLimit  time.Duration
 }
 
-// NewProvider creates a new Walmart provider
-// Note: Caller is responsible for adding any scoping attributes (e.g., system="walmart")
-func NewProvider(client *walmartclient.WalmartClient, logger *slog.Logger) *Provider {
-	if client == nil {
-		return newProvider(nil, logger)
-	}
-	return newProvider(client, logger)
-}
-
-func newProvider(client walmartAPI, logger *slog.Logger) *Provider {
+// NewProviderFromCookieFile creates a Walmart provider that loads cookiePath
+// under the shared cross-process Walmart cookie lease into an isolated 0700
+// temp snapshot per operation so walmart-client-go's unconditional Store.Save()
+// never clobbers a concurrent connect or resurrects a disconnected file.
+func NewProviderFromCookieFile(cookiePath string, logger *slog.Logger) *Provider {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Provider{
-		client:    client,
-		logger:    logger,
-		rateLimit: 2 * time.Second,
+	trimmed := strings.TrimSpace(cookiePath)
+	if trimmed != "" {
+		trimmed = filepath.Clean(trimmed)
 	}
+	return &Provider{
+		cookiePath: trimmed,
+		logger:     logger,
+		rateLimit:  2 * time.Second,
+	}
+}
+
+func (p *Provider) openClient(operation string) (walmartAPI, func(), error) {
+	if p.client != nil || p.cookiePath == "" {
+		return p.client, func() {}, nil
+	}
+
+	if _, dirErr := os.Stat(filepath.Dir(p.cookiePath)); errors.Is(dirErr, os.ErrNotExist) {
+		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect walmart'", connectadapter.ErrWalmartCookieNotFound, p.cookiePath)
+	}
+
+	lease, lockErr := connectadapter.AcquireWalmartCookieLease(p.cookiePath, operation)
+	if lockErr != nil {
+		return nil, func() {}, lockErr
+	}
+
+	raw, readErr := connectadapter.ReadWalmartCookieSnapshot(p.cookiePath)
+	lease.Release()
+	if readErr != nil {
+		return nil, func() {}, readErr
+	}
+
+	return connectadapter.NewWalmartTempClient(raw, p.logger, 3)
 }
 
 // Name returns the provider identifier
@@ -61,6 +87,12 @@ func (p *Provider) DisplayName() string {
 
 // FetchOrders fetches orders within the specified date range
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+	client, cleanup, err := p.openClient("walmart sync")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
 	p.logger.Info("fetching orders",
 		slog.Time("start_date", opts.StartDate),
 		slog.Time("end_date", opts.EndDate),
@@ -78,7 +110,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	}
 
 	// Fetch purchase history from Walmart API
-	resp, err := p.client.GetPurchaseHistory(ctx, req)
+	resp, err := client.GetPurchaseHistory(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch walmart orders: %w", err)
 	}
@@ -130,7 +162,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 		// The domain order requires details even when IncludeDetails is false.
 		isInStore := summary.FulfillmentType == "IN_STORE"
-		fullOrder, err := p.client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
+		fullOrder, err := client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
 		if err != nil {
 			if errors.Is(err, walmartclient.ErrBotChallenge) {
 				return providerOrders, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
@@ -143,7 +175,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 		providerOrders = append(providerOrders, &Order{
 			walmartOrder: fullOrder,
-			client:       p.client,
+			client:       client,
 			logger:       p.logger,
 			ctx:          ctx,
 			inStore:      isInStore,
@@ -274,18 +306,28 @@ func (p *Provider) GetRateLimit() time.Duration {
 
 // HealthCheck verifies the provider is accessible
 func (p *Provider) HealthCheck(ctx context.Context) error {
+	client, cleanup, err := p.openClient("walmart doctor")
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
 	// Try to fetch recent purchase history as a health check
 	now := time.Now()
 	oneWeekAgo := now.AddDate(0, 0, -7).Unix()
 	nowTimestamp := now.Unix()
 
 	req := walmartclient.PurchaseHistoryRequest{
+		Limit:        1,
 		MinTimestamp: &oneWeekAgo,
 		MaxTimestamp: &nowTimestamp,
 	}
 
-	_, err := p.client.GetPurchaseHistory(ctx, req)
+	resp, err := client.GetPurchaseHistory(ctx, req)
 	if err != nil {
+		return fmt.Errorf("walmart health check failed: %w", err)
+	}
+	if _, err := connectadapter.ValidateWalmartHistoryResponse(resp); err != nil {
 		return fmt.Errorf("walmart health check failed: %w", err)
 	}
 	return nil

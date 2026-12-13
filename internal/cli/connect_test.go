@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -28,6 +30,7 @@ import (
 type cliStubConnector struct {
 	desc         appconnect.TargetDescriptor
 	normalizeFn  func(req appconnect.Request) (string, error)
+	statusFn     func(ctx context.Context) (appconnect.TargetStatus, error)
 	connectFn    func(ctx context.Context, req appconnect.Request, emit func(state, msg string), commit appconnect.CommitFunc) (*appconnect.ConnectionSummary, error)
 	disconnectFn func(ctx context.Context, account string) error
 }
@@ -39,7 +42,10 @@ func (c *cliStubConnector) NormalizeAccount(req appconnect.Request) (string, err
 	}
 	return req.Account, nil
 }
-func (c *cliStubConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
+func (c *cliStubConnector) Status(ctx context.Context) (appconnect.TargetStatus, error) {
+	if c.statusFn != nil {
+		return c.statusFn(ctx)
+	}
 	return appconnect.TargetStatus{}, nil
 }
 func (c *cliStubConnector) Connect(ctx context.Context, req appconnect.Request, emit func(state, msg string), commit appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
@@ -421,5 +427,164 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		assert.Equal(t, "default", defaultResp.Account)
 		assert.Equal(t, defaultCookie, defaultResp.StorageLocation)
 		assert.NoFileExists(t, defaultCookie)
+	})
+
+	t.Run("default connect service registers walmart, formats summary, rejects -account, and disconnects cleanly", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		svc := newDefaultConnectService(&config.Config{}, credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "creds.json"),
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		}), nil)
+		descs := svc.Targets(t.Context())
+		names := make([]string, 0, len(descs))
+		var walmartDesc appconnect.TargetDescriptor
+		for _, d := range descs {
+			names = append(names, d.Name)
+			if d.Name == connectadapter.TargetWalmart {
+				walmartDesc = d
+			}
+		}
+		assert.Contains(t, names, connectadapter.TargetWalmart)
+		assert.Equal(t, "Walmart", walmartDesc.DisplayName)
+		assert.False(t, walmartDesc.SupportsAccounts)
+		assert.True(t, walmartDesc.SupportsPaste)
+
+		// -account is a usage error for walmart (both browser and -paste).
+		err := RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"walmart", "-paste", "-account", "wife"}, strings.NewReader("CID=c; SPID=s; auth=a"), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+
+		// Human summary formats cookie count and safe dry-run next step.
+		var sumBuf bytes.Buffer
+		require.NoError(t, writeConnectSummary(&sumBuf, &appconnect.ConnectionSummary{
+			Target:          connectadapter.TargetWalmart,
+			StorageBackend:  "file",
+			StorageLocation: filepath.Join(home, ".walmart-api", "cookies.json"),
+			Details:         map[string]any{"cookies": 62, "orders_checked": 6},
+		}))
+		assert.Contains(t, sumBuf.String(), "Connected walmart [file:")
+		assert.Contains(t, sumBuf.String(), "Saved 62 Walmart cookies.")
+		assert.Contains(t, sumBuf.String(), "itemize walmart -dry-run -days 14 -max 1")
+
+		// Disconnect removes ~/.walmart-api/cookies.json and returns ErrNotConnected when absent.
+		walmartCookie := filepath.Join(home, ".walmart-api", "cookies.json")
+		require.NoError(t, os.MkdirAll(filepath.Dir(walmartCookie), 0o700))
+		require.NoError(t, os.WriteFile(walmartCookie, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+
+		okCreds, _ := HasWalmartCredentials()
+		assert.True(t, okCreds)
+
+		var outDisc bytes.Buffer
+		require.NoError(t, RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, []string{"walmart", "-json"}, &outDisc, io.Discard))
+		var discResp DisconnectJSONOutput
+		require.NoError(t, json.Unmarshal(outDisc.Bytes(), &discResp))
+		assert.True(t, discResp.OK)
+		assert.Equal(t, "walmart", discResp.Target)
+		assert.Empty(t, discResp.Account)
+		assert.Equal(t, walmartCookie, discResp.StorageLocation)
+		assert.NoFileExists(t, walmartCookie)
+
+		okCreds, _ = HasWalmartCredentials()
+		assert.False(t, okCreds)
+
+		err = RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, []string{"walmart"}, io.Discard, io.Discard)
+		assert.ErrorIs(t, err, appconnect.ErrNotConnected)
+
+		// Offline doctor surfaces `itemize connect walmart` when credentials are missing.
+		outcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
+		assert.Equal(t, "itemize connect walmart", outcome.Fix)
+
+		// Symlinked Walmart cookies.json reports configured=true so doctor/sync do
+		// not silently skip it, and offline doctor fails loudly with a remove/move hint.
+		if runtime.GOOS != "windows" {
+			targetFile := filepath.Join(t.TempDir(), "real-walmart.json")
+			require.NoError(t, os.WriteFile(targetFile, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+			require.NoError(t, os.Symlink(targetFile, walmartCookie))
+
+			okSym, symDetail := HasWalmartCredentials()
+			assert.True(t, okSym, "broken Walmart symlink must remain discoverable so doctor/sync fail loudly instead of skipping")
+			assert.Contains(t, symDetail, "symlink")
+
+			symOutcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
+			assert.Equal(t, doctor.StatusFail, symOutcome.Status)
+			assert.Contains(t, symOutcome.Detail, "symlink")
+			assert.Contains(t, symOutcome.Fix, "remove or move")
+			require.NoError(t, os.Remove(walmartCookie))
+		}
+	})
+
+	t.Run("paste unknown target and missing target list registered targets dynamically", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		svc := newDefaultConnectService(&config.Config{}, credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "creds.json"),
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		}), nil)
+
+		// Paste mode on an unknown target lists all registered targets sorted alphabetically.
+		err := RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"bogus", "-paste"}, strings.NewReader("CID=c; SPID=s; auth=a"), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.ErrorIs(t, err, appconnect.ErrUnknownTarget)
+		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+
+		// Empty registry omits the "(available: ...)" suffix cleanly.
+		emptySvc := appconnect.NewService(nil)
+		err = validateConnectPasteTarget(emptySvc, "bogus", "")
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.ErrorIs(t, err, appconnect.ErrUnknownTarget)
+		assert.NotContains(t, err.Error(), "available:")
+
+		// Missing target in connect and disconnect reuses the same available-target formatter.
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, nil, strings.NewReader(""), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+
+		err = RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, nil, io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+
+		// Usage-error target listing (bare connect/disconnect and -paste preflight)
+		// must never invoke Connector.Status / acquire credential-store locks.
+		guardSvc := appconnect.NewService(nil)
+		statusCalled := false
+		guardSvc.Register(&cliStubConnector{
+			desc: appconnect.TargetDescriptor{Name: "monarch", DisplayName: "Monarch", SupportsPaste: true},
+			statusFn: func(_ context.Context) (appconnect.TargetStatus, error) {
+				statusCalled = true
+				return appconnect.TargetStatus{}, nil
+			},
+		})
+		err = RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: guardSvc}, nil, nil, io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `(available: monarch)`)
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: guardSvc}, nil, nil, strings.NewReader(""), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `(available: monarch)`)
+		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    guardSvc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"bogus", "-paste"}, strings.NewReader("a=b"), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `(available: monarch)`)
+		assert.False(t, statusCalled, "usage-error target listing must not invoke Connector.Status")
 	})
 }

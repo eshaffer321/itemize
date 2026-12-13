@@ -1,5 +1,5 @@
-// Package connect implements concrete Wave 1 guided browser and paste connectors
-// (Monarch and Amazon) on top of browserauth and credentials.Store.
+// Package connect implements concrete guided browser and paste connectors
+// (Monarch, Amazon, and Walmart) on top of browserauth and credentials.Store.
 package connect
 
 import (
@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -171,17 +172,102 @@ func monarchLeaseResourcePath(store credentials.Store) (string, error) {
 	return defPath, nil
 }
 
-// canonicalLeasePath normalizes a resource file path (absolute + symlink-resolved
-// parent directory) so equivalent references map to a single lease identity.
+// canonicalLeasePath normalizes a resource file path by resolving symlinks on
+// the deepest existing parent directory while preserving the original leaf
+// basename. Resolving only ancestors keeps paths under symlinked roots (e.g.
+// macOS /var -> /private/var or a symlinked $HOME) mapped to one lock before
+// and after leaf directories are created, without following a rejected symlink
+// leaf into an unrelated target directory.
 func canonicalLeasePath(raw string) (string, error) {
 	abs, err := filepath.Abs(filepath.Clean(raw))
 	if err != nil {
 		return "", err
 	}
-	if realDir, symErr := filepath.EvalSymlinks(filepath.Dir(abs)); symErr == nil {
-		abs = filepath.Join(realDir, filepath.Base(abs))
+	parent := filepath.Dir(abs)
+	leaf := filepath.Base(abs)
+	if parent == abs {
+		return abs, nil
 	}
-	return abs, nil
+	if realParent, symErr := filepath.EvalSymlinks(parent); symErr == nil {
+		return filepath.Join(realParent, leaf), nil
+	}
+	cur := parent
+	tail := []string{leaf}
+	for {
+		next := filepath.Dir(cur)
+		if next == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = next
+		if realAncestor, symErr := filepath.EvalSymlinks(cur); symErr == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, realAncestor)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+	}
+}
+
+// writeAtomicNoSymlink refuses symlink destinations via Lstat before delegating
+// to credentials.WriteFileAtomic (0600 permissions, fsync + parent-dir sync).
+func writeAtomicNoSymlink(destination string, data []byte, label string) error {
+	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink %s cookie destination %q", label, destination)
+		}
+	} else if !errors.Is(lstatErr, os.ErrNotExist) {
+		return fmt.Errorf("inspect %s cookie destination %q: %w", label, destination, lstatErr)
+	}
+	if err := credentials.WriteFileAtomic(destination, data); err != nil {
+		return fmt.Errorf("failed to replace %s cookie file: %w", label, err)
+	}
+	return nil
+}
+
+// removeCookieFileUnderLease safely removes a regular cookie snapshot file under
+// its cross-process advisory lease without creating missing parent directories
+// and while refusing symlinks, non-regular paths, or unverified custom files.
+func removeCookieFileUnderLease(
+	namespace, path, label, operation string,
+	verify func(path string, size int64) error,
+) error {
+	// Skip creating missing directories when disconnecting if the parent
+	// directory does not yet exist; Connect creates it before acquiring the lease.
+	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
+		return appconnect.ErrNotConnected
+	}
+
+	lease, lockErr := acquireResourceLease(namespace, path, operation)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer lease.Release()
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return appconnect.ErrNotConnected
+		}
+		return fmt.Errorf("inspect %s cookie file: %w", label, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("refusing to remove symlink %s cookie file %q", label, path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to remove non-regular %s cookie path %q", label, path)
+	}
+	if verify != nil {
+		if err := verify(path, info.Size()); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove %s cookie file: %w", label, err)
+	}
+	return nil
 }
 
 // acquireResourceLease acquires a cross-process advisory lock inside a dedicated
@@ -265,87 +351,48 @@ func (c *MonarchConnector) connectBrowser(
 
 	emit(appconnect.StateWaitingForLogin, "Sign in to Monarch in the browser window. Itemize will continue automatically once authenticated...")
 
-	interval := c.pollInterval
-	if interval <= 0 {
-		interval = defaultPollInterval
+	type monarchCandidate struct {
+		cookieHeader string
+		expiresAt    time.Time
+		count        int
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	var (
-		lastFailedCookie string
-		failedAttempts   int
-		lastValErr       error
-	)
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-sess.Done():
-			return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-		case <-ticker.C:
-		}
-
-		targets, err := sess.GetTargets(ctx)
-		if err != nil {
-			if isSessionClosed(sess, err) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
+	cand, catCount, err := pollBrowserAndValidate(ctx, browserValidationPoll[monarchCandidate, int]{
+		Session:     sess,
+		Interval:    c.pollInterval,
+		Target:      TargetMonarch,
+		DisplayName: "Monarch",
+		MaxRetries:  maxMonarchValRetries,
+		Emit:        emit,
+		CheckTargets: func(targets []browserauth.TargetInfo) (bool, error) {
+			return hasAuthenticatedMonarchPage(targets), nil
+		},
+		Extract: func(cookies []browserauth.Cookie) (monarchCandidate, string, bool) {
+			cookieHeader, expiresAt, count, ok := buildMonarchCookieHeader(cookies, c.now().UTC())
+			if !ok {
+				return monarchCandidate{}, "", false
 			}
-			if errors.Is(err, browserauth.ErrTransportClosed) {
-				return nil, err
-			}
-			continue
-		}
-		if !hasAuthenticatedMonarchPage(targets) {
-			continue
-		}
-
-		cookies, err := sess.GetCookies(ctx)
-		if err != nil {
-			if isSessionClosed(sess, err) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(err, browserauth.ErrTransportClosed) {
-				return nil, err
-			}
-			continue
-		}
-
-		cookieHeader, expiresAt, count, ok := buildMonarchCookieHeader(cookies, c.now().UTC())
-		if !ok {
-			continue
-		}
-
-		emit(appconnect.StateValidating, "Validating Monarch session...")
-		catCount, valErr := c.validateCookie(ctx, cookieHeader)
-		if valErr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if cookieHeader == lastFailedCookie {
-				failedAttempts++
-			} else {
-				lastFailedCookie = cookieHeader
-				failedAttempts = 1
-			}
-			lastValErr = valErr
-			if failedAttempts >= maxMonarchValRetries {
-				return nil, fmt.Errorf("monarch session validation failed: %w", lastValErr)
-			}
-			emit(appconnect.StateWaitingForLogin, "Waiting for Monarch session to settle...")
-			continue
-		}
-
-		// Close the ephemeral browser before entering StateCommitting so Wait
-		// reports the settled credential write without blocking on teardown.
-		_ = sess.Close()
-		summary, err := c.persistMonarchCookie(ctx, cookieHeader, expiresAt, catCount, count, commit)
-		if err != nil {
-			return nil, err
-		}
-		return summary, nil
+			return monarchCandidate{
+				cookieHeader: cookieHeader,
+				expiresAt:    expiresAt,
+				count:        count,
+			}, cookieHeader, true
+		},
+		Validate: func(ctx context.Context, cand monarchCandidate) (int, error) {
+			return c.validateCookie(ctx, cand.cookieHeader)
+		},
+	})
+	if err != nil {
+		return nil, err
 	}
+
+	// Close the ephemeral browser before entering StateCommitting so Wait
+	// reports the settled credential write without blocking on teardown.
+	_ = sess.Close()
+	summary, err := c.persistMonarchCookie(ctx, cand.cookieHeader, cand.expiresAt, catCount, cand.count, commit)
+	if err != nil {
+		return nil, err
+	}
+	return summary, nil
 }
 
 func (c *MonarchConnector) persistMonarchCookie(
@@ -508,22 +555,34 @@ func cookiePathMatches(reqPath, cookiePath string) bool {
 	return false
 }
 
-// buildMonarchCookieHeader filters browser cookies to api.monarch.com /
-// .api.monarch.com / .monarch.com matching RFC 6265 §5.1.4 path rules for
-// "/graphql", drops expired cookies, and applies deterministic specificity
-// precedence (api.monarch.com > .api.monarch.com > .monarch.com, longer path first).
-func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (header string, sessionExpiry time.Time, count int, ok bool) {
+// selectCookiesByRank filters browser cookies by domain rank and RFC 6265 §5.1.4
+// path matching across every required path in reqPaths, drops expired or
+// malformed entries, and picks the most specific entry per cookie name (higher
+// domain rank, then longer path).
+func selectCookiesByRank(
+	cookies []browserauth.Cookie,
+	now time.Time,
+	rankFn func(domain string) int,
+	reqPaths ...string,
+) map[string]browserauth.Cookie {
 	type picked struct {
 		cookie browserauth.Cookie
 		rank   int
 	}
 	byName := make(map[string]picked)
 	for _, ck := range cookies {
-		rank := monarchCookieDomainRank(ck.Domain)
+		rank := rankFn(ck.Domain)
 		if rank == 0 {
 			continue
 		}
-		if !cookiePathMatches("/graphql", ck.Path) {
+		pathOK := true
+		for _, rp := range reqPaths {
+			if !cookiePathMatches(rp, ck.Path) {
+				pathOK = false
+				break
+			}
+		}
+		if !pathOK {
 			continue
 		}
 		name := strings.TrimSpace(ck.Name)
@@ -540,21 +599,36 @@ func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (head
 				continue
 			}
 		}
+		ck.Name = name
+		ck.Value = val
 		prev, exists := byName[name]
 		if !exists || rank > prev.rank || (rank == prev.rank && len(ck.Path) > len(prev.cookie.Path)) {
 			byName[name] = picked{cookie: ck, rank: rank}
 		}
 	}
+	out := make(map[string]browserauth.Cookie, len(byName))
+	for name, p := range byName {
+		out[name] = p.cookie
+	}
+	return out
+}
+
+// buildMonarchCookieHeader filters browser cookies to api.monarch.com /
+// .api.monarch.com / .monarch.com matching RFC 6265 §5.1.4 path rules for
+// "/graphql", drops expired cookies, and applies deterministic specificity
+// precedence (api.monarch.com > .api.monarch.com > .monarch.com, longer path first).
+func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (header string, sessionExpiry time.Time, count int, ok bool) {
+	byName := selectCookiesByRank(cookies, now, monarchCookieDomainRank, "/graphql")
 
 	sid, hasSID := byName["session_id"]
-	if !hasSID || strings.TrimSpace(sid.cookie.Value) == "" {
+	if !hasSID || sid.Value == "" {
 		sid, hasSID = byName["sessionid"]
 	}
-	if !hasSID || strings.TrimSpace(sid.cookie.Value) == "" {
+	if !hasSID || sid.Value == "" {
 		return "", time.Time{}, 0, false
 	}
-	if sid.cookie.Expires > 0 {
-		sessionExpiry = time.Unix(int64(sid.cookie.Expires), 0).UTC()
+	if sid.Expires > 0 {
+		sessionExpiry = time.Unix(int64(sid.Expires), 0).UTC()
 	}
 
 	names := make([]string, 0, len(byName))
@@ -565,7 +639,7 @@ func buildMonarchCookieHeader(cookies []browserauth.Cookie, now time.Time) (head
 
 	parts := make([]string, 0, len(names))
 	for _, name := range names {
-		parts = append(parts, name+"="+strings.TrimSpace(byName[name].cookie.Value))
+		parts = append(parts, name+"="+byName[name].Value)
 	}
 	return strings.Join(parts, "; "), sessionExpiry, len(parts), true
 }
@@ -602,7 +676,7 @@ func ParseMonarchPasteInput(raw string) (string, error) {
 	}
 	cookie = strings.TrimSpace(cookie)
 	if cookie == "" || !strings.Contains(cookie, "=") {
-		return "", errors.New("invalid Monarch cookie: expected 'session_id=...; csrftoken=...' or a DevTools 'Copy as cURL' command")
+		return "", errors.New("invalid Monarch cookie: expected 'session_id=...; csrftoken=...' or a DevTools 'Copy as cURL (bash)' command")
 	}
 	return cookie, nil
 }
@@ -613,48 +687,86 @@ func looksLikeCurlCommand(s string) bool {
 		return false
 	}
 	first := strings.ToLower(fields[0])
-	return first == "curl" || strings.HasSuffix(first, "/curl")
+	return first == "curl" || first == "curl.exe" ||
+		strings.HasSuffix(first, "/curl") ||
+		strings.HasSuffix(first, "/curl.exe") ||
+		strings.HasSuffix(first, `\curl.exe`)
 }
 
-func extractCookieFromCurl(raw string) (string, error) {
-	tokens, err := tokenizeShellCommand(raw)
-	if err != nil {
-		return "", fmt.Errorf("parse cURL command: %w", err)
-	}
-	for i := 0; i < len(tokens); i++ {
-		tok := tokens[i]
+// looksLikeWindowsCmdCurl detects Chrome/Edge DevTools "Copy as cURL (cmd)"
+// caret-escaped syntax (^" or trailing ^ line continuations) strictly outside
+// Bash single-, double-, and $'...' quoted arguments so literal carets inside
+// quoted JSON payloads (such as --data-raw '{"pattern":"^"}') are not rejected.
+func looksLikeWindowsCmdCurl(s string) bool {
+	inSingle := false
+	inANSIC := false
+	inDouble := false
+
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
 		switch {
-		case tok == "-b" || tok == "--cookie":
-			if i+1 < len(tokens) {
-				return tokens[i+1], nil
+		case inSingle:
+			if ch == '\'' {
+				inSingle = false
 			}
-		case strings.HasPrefix(tok, "--cookie="):
-			return strings.TrimPrefix(tok, "--cookie="), nil
-		case tok == "-H" || tok == "--header":
-			if i+1 < len(tokens) {
-				if val, ok := parseCookieHeaderArg(tokens[i+1]); ok {
-					return val, nil
-				}
+		case inANSIC:
+			if ch == '\\' && i+1 < len(s) {
 				i++
+				continue
 			}
-		case strings.HasPrefix(tok, "--header="):
-			if val, ok := parseCookieHeaderArg(strings.TrimPrefix(tok, "--header=")); ok {
-				return val, nil
+			if ch == '\'' {
+				inANSIC = false
+			}
+		case inDouble:
+			if ch == '\\' && i+1 < len(s) {
+				i++
+				continue
+			}
+			if ch == '"' {
+				inDouble = false
+			}
+		default:
+			switch ch {
+			case '\\':
+				if i+1 < len(s) {
+					i++
+				}
+			case '\'':
+				inSingle = true
+			case '$':
+				if i+1 < len(s) && s[i+1] == '\'' {
+					inANSIC = true
+					i++
+				}
+			case '"':
+				inDouble = true
+			case '^':
+				if i+1 < len(s) && s[i+1] == '"' {
+					return true
+				}
+				// Trailing unquoted caret line continuation (e.g. "curl ... ^\n").
+				j := i + 1
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j++
+				}
+				if j < len(s) && (s[j] == '\n' || s[j] == '\r') {
+					return true
+				}
 			}
 		}
 	}
-	return "", errors.New("no Cookie header (-H 'cookie: ...' or -b '...') found in pasted cURL command")
+	return false
 }
 
-func parseCookieHeaderArg(arg string) (string, bool) {
-	colon := strings.IndexByte(arg, ':')
-	if colon < 0 {
-		return "", false
+func extractCookieFromCurl(raw string) (string, error) {
+	parsed, err := parseCurlCommand(raw)
+	if err != nil {
+		return "", err
 	}
-	if !strings.EqualFold(strings.TrimSpace(arg[:colon]), "cookie") {
-		return "", false
+	if len(parsed.Cookies) == 0 {
+		return "", errors.New("no Cookie header (-H 'cookie: ...' or -b '...') found in pasted cURL command")
 	}
-	return strings.TrimSpace(arg[colon+1:]), true
+	return parsed.Cookies[0].Value, nil
 }
 
 // tokenizeShellCommand splits a POSIX/bash cURL command into arguments,

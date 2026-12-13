@@ -354,7 +354,7 @@ func classifyCLIError(err error, provider, account, cookieFile, stage string) *S
 		}
 	case "provider_auth":
 		if provider != "" {
-			fix = targets.FixCommand(provider, account, cookieFile)
+			fix = providerFixHintForError(provider, account, cookieFile, unwrapped)
 		}
 	}
 

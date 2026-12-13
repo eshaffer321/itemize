@@ -172,7 +172,7 @@ func TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip(t 
 
 		out := buf.String()
 		assert.Contains(t, out, "Error: Sync failed:")
-		assert.Contains(t, out, "Fix: save Walmart browser cookies to ~/.walmart-api/cookies.json")
+		assert.Contains(t, out, "Fix: itemize connect walmart")
 		assert.Contains(t, out, "Tip: run 'itemize doctor'")
 		assert.NotContains(t, out, "MONARCH_COOKIE")
 	})

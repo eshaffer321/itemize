@@ -186,8 +186,8 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize sync [flags]` | Sync all enabled and configured providers and discovered accounts |
 | `itemize <walmart\|costco\|amazon\|target\|homedepot> [flags]` | Sync a single retailer (`amazon <acct>` is shorthand for `amazon -account <acct>`) |
 | `itemize doctor [flags]` | Validate SQLite, Monarch session, LLM backend, rules, and retailer sessions |
-| `itemize connect <target> [flags]` | Guided browser sign-in (`monarch`, `amazon`) via pure-Go `--remote-debugging-pipe` CDP (zero Playwright); supports `-account`, `-browser`, `-paste` (`monarch`), `-timeout`, `-json` |
-| `itemize disconnect <target> [flags]` | Remove saved credentials for `monarch` or an `amazon` account (`-account`, `-json`) |
+| `itemize connect <target> [flags]` | Guided browser sign-in (`monarch`, `amazon`, `walmart`) via pure-Go `--remote-debugging-pipe` CDP (zero Playwright); supports `-account`, `-browser`, `-paste` (`monarch`, `walmart`), `-timeout`, `-json` |
+| `itemize disconnect <target> [flags]` | Remove saved credentials for `monarch`, `walmart`, or an `amazon` account (`-account`, `-json`) |
 | `itemize amazon setup -account <name>` | Transitional alias for `itemize connect amazon -account <name>` |
 | `itemize amazon returns -account <name>` | Print Amazon's return/refund ledger as JSON (does not write to Monarch) |
 | `itemize target set-session -account <name>` | Save a `target.com` session from a DevTools `Copy as cURL` piped on `stdin` |

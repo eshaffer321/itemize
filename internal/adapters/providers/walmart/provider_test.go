@@ -4,13 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -67,11 +74,12 @@ type detailCall struct {
 }
 
 type fakeWalmartClient struct {
-	summaries   []walmartclient.OrderSummary
-	historyErr  error
-	historyReqs []walmartclient.PurchaseHistoryRequest
-	detailErr   error
-	detailCalls []detailCall
+	summaries      []walmartclient.OrderSummary
+	nilOrderGroups bool
+	historyErr     error
+	historyReqs    []walmartclient.PurchaseHistoryRequest
+	detailErr      error
+	detailCalls    []detailCall
 }
 
 func (f *fakeWalmartClient) GetPurchaseHistory(_ context.Context, req walmartclient.PurchaseHistoryRequest) (*walmartclient.PurchaseHistoryResponse, error) {
@@ -80,7 +88,13 @@ func (f *fakeWalmartClient) GetPurchaseHistory(_ context.Context, req walmartcli
 		return nil, f.historyErr
 	}
 	resp := &walmartclient.PurchaseHistoryResponse{}
-	resp.Data.OrderHistoryV2.OrderGroups = f.summaries
+	if !f.nilOrderGroups {
+		if f.summaries == nil {
+			resp.Data.OrderHistoryV2.OrderGroups = []walmartclient.OrderSummary{}
+		} else {
+			resp.Data.OrderHistoryV2.OrderGroups = f.summaries
+		}
+	}
 	return resp, nil
 }
 
@@ -96,16 +110,27 @@ func (f *fakeWalmartClient) GetOrderLedger(_ context.Context, orderID string) (*
 	return &walmartclient.OrderLedger{OrderID: orderID}, nil
 }
 
+func newProvider(client walmartAPI, logger *slog.Logger) *Provider {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Provider{
+		client:    client,
+		logger:    logger,
+		rateLimit: 2 * time.Second,
+	}
+}
+
 // TestProvider_ImplementsInterface verifies Provider implements OrderProvider
 func TestProvider_ImplementsInterface(t *testing.T) {
 	var _ providers.OrderProvider = (*Provider)(nil)
 }
 
-// TestNewProvider tests provider creation
-func TestNewProvider(t *testing.T) {
+// TestNewProviderFromCookieFile tests provider creation metadata
+func TestNewProviderFromCookieFile(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
 
-	provider := NewProvider(nil, logger)
+	provider := NewProviderFromCookieFile("/tmp/cookies.json", logger)
 
 	assert.NotNil(t, provider)
 	assert.Equal(t, "walmart", provider.Name())
@@ -115,7 +140,7 @@ func TestNewProvider(t *testing.T) {
 
 // TestProvider_SupportsFeatures tests feature flags
 func TestProvider_SupportsFeatures(t *testing.T) {
-	provider := NewProvider(nil, nil)
+	provider := NewProviderFromCookieFile("", nil)
 
 	assert.True(t, provider.SupportsDeliveryTips(), "Walmart supports delivery tips")
 	assert.True(t, provider.SupportsRefunds(), "Walmart supports refunds")
@@ -479,7 +504,7 @@ func TestProvider_FetchOrders_EmptyOrderID_SkippedWithWarn(t *testing.T) {
 
 // TestProvider_GetOrderDetails tests fetching order details
 func TestProvider_GetOrderDetails(t *testing.T) {
-	provider := NewProvider(nil, nil)
+	provider := newProvider(nil, nil)
 
 	ctx := context.Background()
 	order, err := provider.GetOrderDetails(ctx, "test-order-123")
@@ -503,6 +528,7 @@ func TestProvider_HealthCheck(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, client.historyReqs, 1)
 		req := client.historyReqs[0]
+		assert.Equal(t, 1, req.Limit)
 		require.NotNil(t, req.MinTimestamp)
 		require.NotNil(t, req.MaxTimestamp)
 		assert.Greater(t, *req.MaxTimestamp, *req.MinTimestamp)
@@ -523,5 +549,153 @@ func TestProvider_HealthCheck(t *testing.T) {
 		assert.ErrorIs(t, err, wantErr)
 		assert.Contains(t, err.Error(), "walmart health check failed")
 		require.Len(t, client.historyReqs, 1)
+	})
+
+	t.Run("rejects HTTP 200 GraphQL error response with nil OrderGroups", func(t *testing.T) {
+		client := &fakeWalmartClient{nilOrderGroups: true}
+		provider := newProvider(client, nil)
+
+		err := provider.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "orderHistoryV2")
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestProviderFromCookieFile_IsolatesSnapshotFromDisconnectAndRespectsLease(t *testing.T) {
+	snapJSON := `{"cookies":{"CID":{"value":"c1","essential":true},"SPID":{"value":"s1","essential":true},"auth":{"value":"a1","essential":true}},"request_profile":{"headers":{"user-agent":"Mozilla/5.0 Test"}}}`
+
+	t.Run("HealthCheck and FetchOrders read under lease and never resurrect deleted cookies.json", func(t *testing.T) {
+		cookieDir := filepath.Join(t.TempDir(), ".walmart-api")
+		cookiePath := filepath.Join(cookieDir, "cookies.json")
+		require.NoError(t, os.MkdirAll(cookieDir, 0o700))
+		require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
+
+		origTransport := http.DefaultTransport
+		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			// Simulate `itemize disconnect walmart` deleting cookies.json while the
+			// Walmart HTTP request is already in flight.
+			_ = os.Remove(cookiePath)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"orderHistoryV2":{"pageInfo":{},"orderGroups":[]}}}`)),
+				Request:    req,
+			}, nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+		p := NewProviderFromCookieFile(cookiePath, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		require.NoError(t, p.HealthCheck(t.Context()))
+		_, statErr := os.Stat(cookiePath)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "in-flight HealthCheck must not resurrect deleted cookies.json")
+
+		// Restore snapshot and confirm FetchOrders likewise never resurrects a deleted file.
+		require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
+		orders, err := p.FetchOrders(t.Context(), providers.FetchOptions{
+			StartDate: time.Now().AddDate(0, 0, -7),
+			EndDate:   time.Now(),
+		})
+		require.NoError(t, err)
+		assert.Empty(t, orders)
+		_, statErr = os.Stat(cookiePath)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "in-flight FetchOrders must not resurrect deleted cookies.json")
+	})
+
+	t.Run("fails fast with ErrLocked when connect/disconnect holds Walmart lease", func(t *testing.T) {
+		cookieDir := filepath.Join(t.TempDir(), ".walmart-api")
+		cookiePath := filepath.Join(cookieDir, "cookies.json")
+		require.NoError(t, os.MkdirAll(cookieDir, 0o700))
+		require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
+
+		lease, err := connectadapter.AcquireWalmartCookieLease(cookiePath, "connect walmart")
+		require.NoError(t, err)
+		defer lease.Release()
+
+		p := NewProviderFromCookieFile(cookiePath, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		err = p.HealthCheck(t.Context())
+		assert.ErrorIs(t, err, procguard.ErrLocked)
+	})
+
+	t.Run("refuses missing and symlink cookie files without creating .itemize-locks", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "absent-walmart")
+		pMissing := NewProviderFromCookieFile(filepath.Join(missingDir, "cookies.json"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		err := pMissing.HealthCheck(t.Context())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "itemize connect walmart")
+		_, statErr := os.Stat(missingDir)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist))
+
+		if runtime.GOOS == "windows" {
+			return
+		}
+		symDir := filepath.Join(t.TempDir(), ".walmart-api")
+		require.NoError(t, os.MkdirAll(symDir, 0o700))
+		realFile := filepath.Join(t.TempDir(), "real.json")
+		require.NoError(t, os.WriteFile(realFile, []byte(snapJSON), 0o600))
+		symPath := filepath.Join(symDir, "cookies.json")
+		require.NoError(t, os.Symlink(realFile, symPath))
+
+		pSym := NewProviderFromCookieFile(symPath, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		err = pSym.HealthCheck(t.Context())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, connectadapter.ErrWalmartCookieSymlink)
+	})
+
+	t.Run("enforces empty, directory, and 4 MiB snapshot boundaries without leaking temp dirs", func(t *testing.T) {
+		tmpBase := t.TempDir()
+		t.Setenv("TMPDIR", tmpBase)
+
+		origTransport := http.DefaultTransport
+		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"orderHistoryV2":{"pageInfo":{},"orderGroups":[]}}}`)),
+				Request:    req,
+			}, nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+		cookieDir := filepath.Join(t.TempDir(), ".walmart-api")
+		require.NoError(t, os.MkdirAll(cookieDir, 0o700))
+
+		// Empty file rejected
+		emptyPath := filepath.Join(cookieDir, "empty.json")
+		require.NoError(t, os.WriteFile(emptyPath, nil, 0o600))
+		err := NewProviderFromCookieFile(emptyPath, slog.New(slog.NewTextHandler(io.Discard, nil))).HealthCheck(t.Context())
+		assert.ErrorIs(t, err, connectadapter.ErrWalmartCookieEmpty)
+
+		// Directory rejected
+		dirPath := filepath.Join(cookieDir, "dir.json")
+		require.NoError(t, os.MkdirAll(dirPath, 0o700))
+		err = NewProviderFromCookieFile(dirPath, slog.New(slog.NewTextHandler(io.Discard, nil))).HealthCheck(t.Context())
+		assert.ErrorIs(t, err, connectadapter.ErrWalmartCookieNonRegular)
+
+		// Exactly 4 MiB valid JSON -> accepted
+		exactPath := filepath.Join(cookieDir, "exact.json")
+		exact := make([]byte, connectadapter.MaxWalmartCookieFileBytes)
+		for i := range exact {
+			exact[i] = ' '
+		}
+		copy(exact, snapJSON)
+		require.NoError(t, os.WriteFile(exactPath, exact, 0o600))
+		require.NoError(t, NewProviderFromCookieFile(exactPath, slog.New(slog.NewTextHandler(io.Discard, nil))).HealthCheck(t.Context()))
+
+		// 4 MiB + 1 -> rejected
+		overPath := filepath.Join(cookieDir, "over.json")
+		require.NoError(t, os.WriteFile(overPath, append(exact, ' '), 0o600))
+		err = NewProviderFromCookieFile(overPath, slog.New(slog.NewTextHandler(io.Discard, nil))).HealthCheck(t.Context())
+		assert.ErrorIs(t, err, connectadapter.ErrWalmartCookieTooLarge)
+
+		// No leaked itemize-walmart-session-* temp directories remain.
+		matches, globErr := filepath.Glob(filepath.Join(tmpBase, "itemize-walmart-session-*"))
+		require.NoError(t, globErr)
+		assert.Empty(t, matches, "temporary Walmart session directories must be cleaned up")
 	})
 }

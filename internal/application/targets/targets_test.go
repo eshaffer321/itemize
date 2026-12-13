@@ -163,7 +163,7 @@ func TestFixCommand(t *testing.T) {
 	assert.Equal(t, "itemize target set-session -account default", FixCommand("target", "", ""))
 	assert.Equal(t, "itemize target set-session -account partner", FixCommand("target", "partner", ""))
 	assert.Contains(t, FixCommand("costco", "", ""), "tokens.json")
-	assert.Contains(t, FixCommand("walmart", "", ""), "cookies.json")
+	assert.Equal(t, "itemize connect walmart", FixCommand("walmart", "", ""))
 }
 
 func TestResolve_CookieFileAndAccountNameAndDisplayAccount(t *testing.T) {

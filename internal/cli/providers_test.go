@@ -1,13 +1,22 @@
 package cli
 
 import (
+	"context"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -243,4 +252,350 @@ func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
 	require.NoError(t, err)
 	require.Error(t, exactWifeWithTildeCfg.HealthCheck(t.Context()))
 	assert.Empty(t, capturedCookieHeader, "named account must not load unnamed cfg.CookieFile")
+}
+
+func TestNewWalmartProviderWithLogger_UsesIsolatedCookieSnapshot(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	cookieDir := filepath.Join(home, ".walmart-api")
+	cookiePath := filepath.Join(cookieDir, "cookies.json")
+	require.NoError(t, os.MkdirAll(cookieDir, 0o700))
+	snapJSON := `{"cookies":{"CID":{"value":"c1","essential":true},"SPID":{"value":"s1","essential":true},"auth":{"value":"a1","essential":true}},"request_profile":{"headers":{"user-agent":"Mozilla/5.0 Test"}}}`
+	require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
+
+	var capturedCookieHeader string
+	origTransport := http.DefaultTransport
+	http.DefaultTransport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		capturedCookieHeader = req.Header.Get("Cookie")
+		// Simulate disconnect removing cookies.json while the request is in flight.
+		_ = os.Remove(cookiePath)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"data":{"orderHistoryV2":{"pageInfo":{},"orderGroups":[]}}}`)),
+			Request:    req,
+		}, nil
+	})
+	t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+	provider, err := NewWalmartProviderWithLogger(&config.Config{}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	require.NoError(t, err)
+	require.NotNil(t, provider)
+
+	require.NoError(t, provider.HealthCheck(t.Context()))
+	assert.Contains(t, capturedCookieHeader, "CID=c1")
+	assert.Contains(t, capturedCookieHeader, "SPID=s1")
+	assert.Contains(t, capturedCookieHeader, "auth=a1")
+
+	_, statErr := os.Stat(cookiePath)
+	assert.True(t, errors.Is(statErr, os.ErrNotExist), "NewWalmartProviderWithLogger must isolate temp cookie snapshots so in-flight calls never resurrect deleted cookies.json")
+
+	// Subsequent call observes the missing cookie file cleanly with connect guidance.
+	err = provider.HealthCheck(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "itemize connect walmart")
+}
+
+func TestInspectWalmartCredentials_DiagnosticsAndFixHints(t *testing.T) {
+	wantDisplay := filepath.Join("~", ".walmart-api", "cookies.json")
+	tests := []struct {
+		name           string
+		setup          func(t *testing.T, cookiePath string)
+		skipOnWindows  bool
+		wantValid      bool
+		wantConfigured bool
+		wantDetailPart string
+		wantFix        string
+	}{
+		{
+			name:           "missing file",
+			setup:          func(_ *testing.T, _ string) {},
+			wantValid:      false,
+			wantConfigured: false,
+			wantDetailPart: "not found",
+			wantFix:        "itemize connect walmart",
+		},
+		{
+			name: "empty file",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				require.NoError(t, os.WriteFile(cookiePath, nil, 0o600))
+			},
+			wantValid:      false,
+			wantConfigured: false,
+			wantDetailPart: "is empty",
+			wantFix:        "itemize connect walmart",
+		},
+		{
+			name: "non-regular directory",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(cookiePath, 0o700))
+			},
+			wantValid:      false,
+			wantConfigured: true,
+			wantDetailPart: "is not a regular file",
+			wantFix:        "remove or move " + wantDisplay + " aside, then run 'itemize connect walmart'",
+		},
+		{
+			name: "oversized file over 4 MiB",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				oversized := make([]byte, connectadapter.MaxWalmartCookieFileBytes+1)
+				require.NoError(t, os.WriteFile(cookiePath, oversized, 0o600))
+			},
+			wantValid:      false,
+			wantConfigured: true,
+			wantDetailPart: "exceeds maximum size",
+			wantFix:        "remove " + wantDisplay + ", then run 'itemize connect walmart'",
+		},
+		{
+			name: "symlink cookie file",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				realFile := filepath.Join(t.TempDir(), "real.json")
+				require.NoError(t, os.WriteFile(realFile, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+				require.NoError(t, os.Symlink(realFile, cookiePath))
+			},
+			skipOnWindows:  true,
+			wantValid:      false,
+			wantConfigured: true,
+			wantDetailPart: "is a symlink",
+			wantFix:        "remove or move " + wantDisplay + " aside, then run 'itemize connect walmart'",
+		},
+		{
+			name: "valid regular file",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				require.NoError(t, os.WriteFile(cookiePath, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+			},
+			wantValid:      true,
+			wantConfigured: true,
+			wantDetailPart: wantDisplay,
+			wantFix:        "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipOnWindows && runtime.GOOS == "windows" {
+				t.Skip("symlink test runs on POSIX")
+			}
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+
+			cookiePath := filepath.Join(home, ".walmart-api", "cookies.json")
+			tc.setup(t, cookiePath)
+
+			st := inspectWalmartCredentials()
+			assert.Equal(t, tc.wantValid, st.valid)
+			assert.Equal(t, tc.wantConfigured, st.configured)
+			assert.Contains(t, st.detail, tc.wantDetailPart)
+			assert.Equal(t, tc.wantFix, st.fix)
+
+			hasCreds, hasDetail := HasWalmartCredentials()
+			assert.Equal(t, tc.wantConfigured, hasCreds)
+			assert.Contains(t, hasDetail, tc.wantDetailPart)
+
+			// Verify offline doctor mirrors the exact same status, detail, and fix hint.
+			outcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
+			if tc.wantValid {
+				assert.Equal(t, doctor.StatusOK, outcome.Status)
+				assert.Contains(t, outcome.Detail, tc.wantDetailPart)
+				assert.Empty(t, outcome.Fix)
+			} else {
+				assert.Equal(t, doctor.StatusFail, outcome.Status)
+				assert.Contains(t, outcome.Detail, tc.wantDetailPart)
+				assert.Equal(t, tc.wantFix, outcome.Fix)
+			}
+		})
+	}
+}
+
+func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *testing.T) {
+	wantDisplay := filepath.Join("~", ".walmart-api", "cookies.json")
+	cases := []struct {
+		name               string
+		setup              func(t *testing.T, cookiePath string)
+		skipOnWindows      bool
+		wantUnfilteredStat doctor.Status
+		wantExplicitStat   doctor.Status
+		wantDetailPart     string
+		wantExplicitFix    string
+	}{
+		{
+			name:               "missing file stays skipped when unfiltered",
+			setup:              func(_ *testing.T, _ string) {},
+			wantUnfilteredStat: doctor.StatusSkip,
+			wantExplicitStat:   doctor.StatusFail,
+			wantDetailPart:     "not found",
+			wantExplicitFix:    "itemize connect walmart",
+		},
+		{
+			name: "empty file stays skipped when unfiltered",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				require.NoError(t, os.WriteFile(cookiePath, nil, 0o600))
+			},
+			wantUnfilteredStat: doctor.StatusSkip,
+			wantExplicitStat:   doctor.StatusFail,
+			wantDetailPart:     "is empty",
+			wantExplicitFix:    "itemize connect walmart",
+		},
+		{
+			name: "symlink fails loudly in both unfiltered and explicit doctor with move/remove hint",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				realFile := filepath.Join(t.TempDir(), "real.json")
+				require.NoError(t, os.WriteFile(realFile, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+				require.NoError(t, os.Symlink(realFile, cookiePath))
+			},
+			skipOnWindows:      true,
+			wantUnfilteredStat: doctor.StatusFail,
+			wantExplicitStat:   doctor.StatusFail,
+			wantDetailPart:     "is a symlink",
+			wantExplicitFix:    "remove or move " + wantDisplay + " aside, then run 'itemize connect walmart'",
+		},
+		{
+			name: "non-regular directory fails loudly in both unfiltered and explicit doctor with move/remove hint",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(cookiePath, 0o700))
+			},
+			wantUnfilteredStat: doctor.StatusFail,
+			wantExplicitStat:   doctor.StatusFail,
+			wantDetailPart:     "is not a regular file",
+			wantExplicitFix:    "remove or move " + wantDisplay + " aside, then run 'itemize connect walmart'",
+		},
+		{
+			name: "oversized file fails loudly in both unfiltered and explicit doctor with remove hint",
+			setup: func(t *testing.T, cookiePath string) {
+				require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
+				oversized := make([]byte, connectadapter.MaxWalmartCookieFileBytes+1)
+				require.NoError(t, os.WriteFile(cookiePath, oversized, 0o600))
+			},
+			wantUnfilteredStat: doctor.StatusFail,
+			wantExplicitStat:   doctor.StatusFail,
+			wantDetailPart:     "exceeds maximum size",
+			wantExplicitFix:    "remove " + wantDisplay + ", then run 'itemize connect walmart'",
+		},
+	}
+
+	findWalmartCheck := func(t *testing.T, rep doctor.Report) doctor.CheckResult {
+		t.Helper()
+		for _, c := range rep.Checks {
+			if c.Key == targets.ProviderWalmart {
+				return c
+			}
+		}
+		t.Fatalf("walmart check missing from doctor report: %+v", rep.Checks)
+		return doctor.CheckResult{}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skipOnWindows && runtime.GOOS == "windows" {
+				t.Skip("symlink test runs on POSIX")
+			}
+			tmpDir := t.TempDir()
+			home := filepath.Join(tmpDir, "home")
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("ITEMIZE_TARGET_DIR", filepath.Join(tmpDir, "target"))
+			t.Setenv("COSTCO_TEST_CONFIG_PATH", filepath.Join(tmpDir, "costco"))
+			t.Setenv("COSTCO_EMAIL", "")
+			clearCLIAuthLLMEnv(t)
+
+			cookiePath := filepath.Join(home, ".walmart-api", "cookies.json")
+			tc.setup(t, cookiePath)
+
+			cfg := &config.Config{
+				Storage: config.StorageConfig{DatabasePath: filepath.Join(tmpDir, "test.db")},
+				Monarch: config.MonarchConfig{Cookie: "session_id=abc; csrftoken=def"},
+				OpenAI:  config.OpenAIConfig{APIKey: "sk-test", Model: "gpt-6-luna"},
+			}
+
+			// 1. Unfiltered `itemize doctor -offline`
+			repUnfiltered, err := RunDoctorCommand(t.Context(), cfg, DoctorFlags{
+				Offline: true,
+				Timeout: 5 * time.Second,
+			}, nil, io.Discard)
+			require.NoError(t, err)
+			wUnf := findWalmartCheck(t, repUnfiltered)
+			assert.Equal(t, tc.wantUnfilteredStat, wUnf.Status)
+			assert.Contains(t, wUnf.Detail, tc.wantDetailPart)
+			if tc.wantUnfilteredStat == doctor.StatusFail {
+				assert.True(t, repUnfiltered.HasFailures(), "broken Walmart cookie path must fail unfiltered doctor")
+				assert.Equal(t, tc.wantExplicitFix, wUnf.Fix)
+			} else {
+				assert.False(t, repUnfiltered.HasFailures())
+				assert.Empty(t, wUnf.Fix)
+			}
+
+			// 2. Explicit `itemize doctor -offline -providers walmart`
+			repExplicit, err := RunDoctorCommand(t.Context(), cfg, DoctorFlags{
+				Offline:   true,
+				Providers: "walmart",
+				Timeout:   5 * time.Second,
+			}, nil, io.Discard)
+			require.NoError(t, err)
+			wExp := findWalmartCheck(t, repExplicit)
+			assert.Equal(t, tc.wantExplicitStat, wExp.Status)
+			assert.Contains(t, wExp.Detail, tc.wantDetailPart)
+			assert.Equal(t, tc.wantExplicitFix, wExp.Fix)
+			assert.True(t, repExplicit.HasFailures())
+		})
+	}
+
+	// Verify classifyCLIError also emits actionable Walmart cookie fix hints for `itemize walmart -json`.
+	t.Run("classifyCLIError emits actionable fix hints for broken Walmart cookie errors", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		symErr := classifyCLIError(connectadapter.ErrWalmartCookieSymlink, targets.ProviderWalmart, "", "", "sync")
+		require.NotNil(t, symErr)
+		assert.Equal(t, "provider_auth", symErr.Kind)
+		assert.Equal(t, "remove or move "+wantDisplay+" aside, then run 'itemize connect walmart'", symErr.Fix)
+
+		bigErr := classifyCLIError(connectadapter.ErrWalmartCookieTooLarge, targets.ProviderWalmart, "", "", "sync")
+		require.NotNil(t, bigErr)
+		assert.Equal(t, "provider_auth", bigErr.Kind)
+		assert.Equal(t, "remove "+wantDisplay+", then run 'itemize connect walmart'", bigErr.Fix)
+	})
+
+	// Verify unfiltered `itemize sync` schedules a broken Walmart path (instead of skipping)
+	// and surfaces the actionable FixHint through RunMultiSyncWithDeps.
+	t.Run("RunMultiSyncWithDeps runs broken Walmart cookie path and surfaces actionable FixHint", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		home := filepath.Join(tmpDir, "home")
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("ITEMIZE_TARGET_DIR", filepath.Join(tmpDir, "target"))
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", filepath.Join(tmpDir, "costco"))
+		t.Setenv("COSTCO_EMAIL", "")
+
+		cookiePath := filepath.Join(home, ".walmart-api", "cookies.json")
+		require.NoError(t, os.MkdirAll(cookiePath, 0o700)) // non-regular directory works on all OSes
+
+		res, err := RunMultiSyncWithDeps(t.Context(), &config.Config{}, MultiSyncFlags{DryRun: true}, nil, MultiSyncDeps{
+			Discover: DiscoverTargets,
+			Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
+				return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil
+			},
+			RunTarget: func(_ context.Context, target targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
+				assert.Equal(t, targets.ProviderWalmart, target.Provider)
+				_, readErr := connectadapter.ReadWalmartCookieSnapshot(cookiePath)
+				return nil, readErr
+			},
+		}, io.Discard)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.HasTargetFailures(), "broken Walmart cookie path must fail sync rather than skip")
+		require.Len(t, res.Targets, 1)
+		assert.Equal(t, targets.ProviderWalmart, res.Targets[0].Target.Provider)
+		assert.ErrorIs(t, res.Targets[0].Err, connectadapter.ErrWalmartCookieNonRegular)
+		assert.Equal(t, "remove or move "+wantDisplay+" aside, then run 'itemize connect walmart'", res.Targets[0].FixHint)
+	})
 }

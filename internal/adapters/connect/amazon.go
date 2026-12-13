@@ -274,68 +274,43 @@ func (c *AmazonConnector) Connect(
 
 	emit(appconnect.StateWaitingForLogin, "Sign in to Amazon in the browser window. Itemize will continue automatically once Your Orders loads...")
 
-	interval := c.pollInterval
-	if interval <= 0 {
-		interval = defaultPollInterval
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	var (
-		harvested []*amazon.Cookie
+	type amazonHarvest struct {
+		cookies   []*amazon.Cookie
 		pageTitle string
-	)
-	for {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-sess.Done():
-			return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-		case <-ticker.C:
-		}
-
-		pageTargets, tErr := sess.GetTargets(ctx)
-		if tErr != nil {
-			if isSessionClosed(sess, tErr) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(tErr, browserauth.ErrTransportClosed) {
-				return nil, tErr
-			}
-			continue
-		}
-
-		title, onOrders := findAmazonOrdersPage(pageTargets)
-		if !onOrders {
-			if req.Headless && hasAmazonSignInPage(pageTargets) {
-				return nil, errors.New("browser profile is not logged into Amazon (redirected to sign-in). Rerun without -headless to sign in interactively")
-			}
-			continue
-		}
-
-		rawCookies, cErr := sess.GetCookies(ctx)
-		if cErr != nil {
-			if isSessionClosed(sess, cErr) {
-				return nil, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(cErr, browserauth.ErrTransportClosed) {
-				return nil, cErr
-			}
-			continue
-		}
-		filtered := filterAmazonCookies(rawCookies)
-		if req.SkipValidation {
-			if len(filtered) == 0 {
-				continue
-			}
-		} else if !hasEssentialAmazonCookies(filtered, c.currentTime()) {
-			continue
-		}
-
-		harvested = filtered
-		pageTitle = title
-		break
 	}
+	var matchedTitle string
+	res, err := pollBrowserSession(
+		ctx,
+		sess,
+		c.pollInterval,
+		func(pageTargets []browserauth.TargetInfo) (bool, error) {
+			title, onOrders := findAmazonOrdersPage(pageTargets)
+			if !onOrders {
+				if req.Headless && hasAmazonSignInPage(pageTargets) {
+					return false, errors.New("browser profile is not logged into Amazon (redirected to sign-in). Rerun without -headless to sign in interactively")
+				}
+				return false, nil
+			}
+			matchedTitle = title
+			return true, nil
+		},
+		func(_ []browserauth.TargetInfo, rawCookies []browserauth.Cookie) (amazonHarvest, bool, error) {
+			filtered := filterAmazonCookies(rawCookies)
+			if req.SkipValidation {
+				if len(filtered) == 0 {
+					return amazonHarvest{}, false, nil
+				}
+			} else if !hasEssentialAmazonCookies(filtered, c.currentTime()) {
+				return amazonHarvest{}, false, nil
+			}
+			return amazonHarvest{cookies: filtered, pageTitle: matchedTitle}, true, nil
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	harvested := res.cookies
+	pageTitle := res.pageTitle
 
 	fp := DeriveAmazonFingerprint(sess.Version(), c.goos)
 	// Close the browser as soon as cookies and version metadata are harvested so
@@ -385,42 +360,17 @@ func (c *AmazonConnector) Disconnect(_ context.Context, account string) (*appcon
 		return nil, err
 	}
 
-	// Skip creating missing directories when disconnecting an account whose
-	// parent directory does not yet exist; an active Connect creates the parent
-	// directory before acquiring the same lease.
-	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
-		return nil, appconnect.ErrNotConnected
-	}
-
-	// Acquire a cross-process lease derived from the canonical cookie destination
-	// so disconnect cannot race a concurrent connect even when processes have
-	// different HOME or ITEMIZE_CREDENTIALS_FILE settings.
-	lease, lockErr := acquireResourceLease(TargetAmazon, path, "disconnect amazon")
-	if lockErr != nil {
-		return nil, lockErr
-	}
-	defer lease.Release()
-
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, appconnect.ErrNotConnected
-		}
-		return nil, fmt.Errorf("inspect Amazon cookie file: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing to remove symlink Amazon cookie file %q", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing to remove non-regular Amazon cookie path %q", path)
-	}
+	var verify func(string, int64) error
 	if isCustom {
-		if snapErr := verifyAmazonCookieSnapshot(path, info.Size()); snapErr != nil {
-			return nil, fmt.Errorf("refusing to remove %q: %w; remove it manually or update providers.amazon.cookie_file", path, snapErr)
+		verify = func(p string, size int64) error {
+			if snapErr := verifyAmazonCookieSnapshot(p, size); snapErr != nil {
+				return fmt.Errorf("refusing to remove %q: %w; remove it manually or update providers.amazon.cookie_file", p, snapErr)
+			}
+			return nil
 		}
 	}
-	if err := os.Remove(path); err != nil {
-		return nil, fmt.Errorf("remove Amazon cookie file: %w", err)
+	if err := removeCookieFileUnderLease(TargetAmazon, path, "Amazon", "disconnect amazon", verify); err != nil {
+		return nil, err
 	}
 	return &appconnect.DisconnectSummary{
 		Target:          TargetAmazon,
@@ -429,27 +379,18 @@ func (c *AmazonConnector) Disconnect(_ context.Context, account string) (*appcon
 	}, nil
 }
 
-const maxAmazonSnapshotInspectBytes = 4 << 20 // 4 MiB
-
 // verifyAmazonCookieSnapshot ensures a custom providers.amazon.cookie_file
 // genuinely contains an Amazon cookie snapshot before disconnect deletes it.
 func verifyAmazonCookieSnapshot(path string, fileSize int64) error {
-	if fileSize > maxAmazonSnapshotInspectBytes {
+	if fileSize > maxCookieSnapshotBytes {
 		return errors.New("file is too large to be an Amazon cookie snapshot")
 	}
-	// #nosec G304 -- path is the Lstat-verified regular file resolved for Amazon disconnect.
-	f, err := os.Open(path)
+	data, err := readBoundedFile(path, maxCookieSnapshotBytes)
 	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			return errors.New("file is too large to be an Amazon cookie snapshot")
+		}
 		return fmt.Errorf("read file to verify Amazon cookie snapshot: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxAmazonSnapshotInspectBytes+1))
-	if err != nil {
-		return fmt.Errorf("read file to verify Amazon cookie snapshot: %w", err)
-	}
-	if len(data) > maxAmazonSnapshotInspectBytes {
-		return errors.New("file is too large to be an Amazon cookie snapshot")
 	}
 
 	var snap amazon.CookieFile
@@ -544,10 +485,17 @@ func DomainMatchesAmazon(domain string) bool {
 		d == "www.amazon.com" || d == ".www.amazon.com"
 }
 
-// DeriveAmazonFingerprint builds an amazon-go BrowserFingerprint from CDP
-// Browser.getVersion metadata without calling Runtime.enable. It normalizes
-// "HeadlessChrome/" -> "Chrome/" and derives OS-aware Sec-CH-UA-Platform.
-func DeriveAmazonFingerprint(ver browserauth.BrowserVersion, goos string) amazon.BrowserFingerprint {
+type chromeClientHints struct {
+	UserAgent       string
+	SecCHUA         string
+	SecCHUAMobile   string
+	SecCHUAPlatform string
+}
+
+// deriveChromeClientHints normalizes CDP Browser.getVersion metadata
+// ("HeadlessChrome/" -> "Chrome/") and builds OS-aware Sec-CH-UA client hints
+// without calling Runtime.enable. Shared across Amazon and Walmart connectors.
+func deriveChromeClientHints(ver browserauth.BrowserVersion, goos string) chromeClientHints {
 	ua := strings.ReplaceAll(strings.TrimSpace(ver.UserAgent), "HeadlessChrome/", "Chrome/")
 	major := extractChromiumMajorVersion(ver.Product)
 	if major == "" {
@@ -567,11 +515,24 @@ func DeriveAmazonFingerprint(ver browserauth.BrowserVersion, goos string) amazon
 	case "windows":
 		platform = `"Windows"`
 	}
-	return amazon.BrowserFingerprint{
+	return chromeClientHints{
 		UserAgent:       ua,
 		SecCHUA:         secCHUA,
 		SecCHUAMobile:   "?0",
 		SecCHUAPlatform: platform,
+	}
+}
+
+// DeriveAmazonFingerprint builds an amazon-go BrowserFingerprint from CDP
+// Browser.getVersion metadata without calling Runtime.enable. It normalizes
+// "HeadlessChrome/" -> "Chrome/" and derives OS-aware Sec-CH-UA-Platform.
+func DeriveAmazonFingerprint(ver browserauth.BrowserVersion, goos string) amazon.BrowserFingerprint {
+	hints := deriveChromeClientHints(ver, goos)
+	return amazon.BrowserFingerprint{
+		UserAgent:       hints.UserAgent,
+		SecCHUA:         hints.SecCHUA,
+		SecCHUAMobile:   hints.SecCHUAMobile,
+		SecCHUAPlatform: hints.SecCHUAPlatform,
 	}
 }
 
@@ -594,17 +555,11 @@ func extractChromiumMajorVersion(s string) string {
 // inside a private 0700 temp directory (eliminating CWE-377 /tmp TOCTOU) and
 // returns the refreshed cookie snapshot.
 func ValidateAndRefreshAmazonCookies(cookies []*amazon.Cookie, fingerprint amazon.BrowserFingerprint) ([]*amazon.Cookie, error) {
-	tmpDir, err := os.MkdirTemp("", "itemize-amazon-auth-*")
+	_, tempPath, cleanup, err := newPrivateCookieTempDir("itemize-amazon-auth-*", nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create temporary Amazon auth directory: %w", err)
+		return nil, fmt.Errorf("prepare temporary Amazon auth directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tmpDir) }()
-
-	// #nosec G302 -- temp dir holds transient Amazon cookies during validation; 0700 is intentional.
-	if err := os.Chmod(tmpDir, 0o700); err != nil {
-		return nil, fmt.Errorf("failed to secure temporary Amazon auth directory: %w", err)
-	}
-	tempPath := filepath.Join(tmpDir, "cookies.json")
+	defer cleanup()
 
 	opts := []amazon.Option{
 		amazon.WithAutoSave(false),
@@ -673,14 +628,6 @@ func prepareAmazonCookies(cookies []*amazon.Cookie, now time.Time) []*amazon.Coo
 }
 
 func replaceAmazonCookieSnapshotAt(destination string, prepared []*amazon.Cookie, fingerprint amazon.BrowserFingerprint, now time.Time) error {
-	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink Amazon cookie destination %q", destination)
-		}
-	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect Amazon cookie destination %q: %w", destination, lstatErr)
-	}
-
 	var fpCopy *amazon.BrowserFingerprint
 	if fingerprint != (amazon.BrowserFingerprint{}) {
 		fp := fingerprint
@@ -695,10 +642,7 @@ func replaceAmazonCookieSnapshotAt(destination string, prepared []*amazon.Cookie
 	if err != nil {
 		return fmt.Errorf("encode Amazon cookie snapshot: %w", err)
 	}
-	if err := credentials.WriteFileAtomic(destination, data); err != nil {
-		return fmt.Errorf("failed to replace Amazon cookie file: %w", err)
-	}
-	return nil
+	return writeAtomicNoSymlink(destination, data, "Amazon")
 }
 
 func filterAmazonCookies(raw []browserauth.Cookie) []*amazon.Cookie {

@@ -47,6 +47,31 @@ type DisconnectJSONOutput struct {
 	StorageLocation string `json:"storage_location,omitempty"`
 }
 
+var defaultConnectTargetNames = []string{
+	connectadapter.TargetAmazon,
+	connectadapter.TargetMonarch,
+	connectadapter.TargetWalmart,
+}
+
+func availableConnectTargetNames(svc *appconnect.Service) []string {
+	if svc == nil {
+		return defaultConnectTargetNames
+	}
+	descs := svc.TargetDescriptors()
+	names := make([]string, 0, len(descs))
+	for _, desc := range descs {
+		names = append(names, desc.Name)
+	}
+	return names
+}
+
+func formatAvailableTargetsSuffix(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" (available: %s)", strings.Join(names, ", "))
+}
+
 func newDefaultConnectService(cfg *config.Config, store credentials.Store, logger *slog.Logger) *appconnect.Service {
 	if store == nil {
 		store = credentials.DefaultStore(logger)
@@ -54,6 +79,7 @@ func newDefaultConnectService(cfg *config.Config, store credentials.Store, logge
 	svc := appconnect.NewService(logger)
 	svc.Register(connectadapter.NewMonarchConnector(cfg, store, logger))
 	svc.Register(connectadapter.NewAmazonConnector(cfg, logger))
+	svc.Register(connectadapter.NewWalmartConnector(logger))
 	return svc
 }
 
@@ -152,7 +178,7 @@ func RunConnectCommand(
 	fs.SetOutput(errOut)
 	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon)")
 	fs.StringVar(&browserPath, "browser", "", "Path to a Chromium-family browser binary")
-	fs.BoolVar(&pasteMode, "paste", false, "Read Cookie header or DevTools 'Copy as cURL' from stdin instead of opening a browser")
+	fs.BoolVar(&pasteMode, "paste", false, "Read Cookie header or DevTools 'Copy as cURL (bash)' from stdin instead of opening a browser")
 	fs.DurationVar(&timeout, "timeout", appconnect.DefaultFlowTimeout, "Maximum time to wait for sign-in")
 	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
 	fs.Usage = func() { printConnectUsage(errOut) }
@@ -175,7 +201,7 @@ func RunConnectCommand(
 	}
 	if len(pos) == 0 {
 		printConnectUsage(errOut)
-		return newUsageError("connect: <target> is required (available: monarch, amazon)")
+		return newUsageError("connect: <target> is required%s", formatAvailableTargetsSuffix(availableConnectTargetNames(deps.Service)))
 	}
 	if len(pos) > 1 {
 		return newUsageError("connect: unexpected positional arguments: %s", strings.Join(pos[1:], " "))
@@ -212,7 +238,7 @@ func RunConnectCommand(
 		pasteDeadline := time.Now().Add(timeout)
 		pasteCtx, pasteCancel := context.WithDeadline(sigCtx, pasteDeadline)
 		rawPaste, readErr := readConnectPasteInput(pasteCtx, in, isTerm(in), connectadapter.MaxPasteBytes, func() {
-			_, _ = fmt.Fprintf(errOut, "Paste your Cookie header or DevTools 'Copy as cURL' command (input hidden), then press %s:\n", connectPasteEOFHint)
+			_, _ = fmt.Fprintf(errOut, "Paste your Cookie header or DevTools 'Copy as cURL (bash)' command (input hidden), then press %s:\n", connectPasteEOFHint)
 		})
 		pasteCancel()
 		if readErr != nil {
@@ -332,7 +358,7 @@ func RunDisconnectCommand(
 	}
 	if len(pos) == 0 {
 		printDisconnectUsage(errOut)
-		return newUsageError("disconnect: <target> is required (available: monarch, amazon)")
+		return newUsageError("disconnect: <target> is required%s", formatAvailableTargetsSuffix(availableConnectTargetNames(deps.Service)))
 	}
 	if len(pos) > 1 {
 		return newUsageError("disconnect: unexpected positional arguments: %s", strings.Join(pos[1:], " "))
@@ -371,7 +397,10 @@ func RunDisconnectCommand(
 }
 
 func validateConnectPasteTarget(svc *appconnect.Service, target, account string) error {
-	for _, desc := range svc.Targets(context.Background()) {
+	descs := svc.TargetDescriptors()
+	available := make([]string, 0, len(descs))
+	for _, desc := range descs {
+		available = append(available, desc.Name)
 		if desc.Name == target {
 			if !desc.SupportsPaste {
 				return asUsageError(fmt.Errorf("%w: %s", appconnect.ErrPasteUnsupported, target))
@@ -382,7 +411,7 @@ func validateConnectPasteTarget(svc *appconnect.Service, target, account string)
 			return nil
 		}
 	}
-	return asUsageError(fmt.Errorf("%w: %q (available: monarch, amazon)", appconnect.ErrUnknownTarget, target))
+	return asUsageError(fmt.Errorf("%w: %q%s", appconnect.ErrUnknownTarget, target, formatAvailableTargetsSuffix(available)))
 }
 
 func classifyConnectStartError(err error) error {
@@ -424,9 +453,16 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 			return err
 		}
 	}
-	if cookies, ok := s.Details["cookies"].(int); ok && cookies > 0 && s.Target == connectadapter.TargetAmazon {
-		if _, err := fmt.Fprintf(out, "Saved %d Amazon cookies.\n", cookies); err != nil {
-			return err
+	if cookies, ok := s.Details["cookies"].(int); ok && cookies > 0 {
+		switch s.Target {
+		case connectadapter.TargetAmazon:
+			if _, err := fmt.Fprintf(out, "Saved %d Amazon cookies.\n", cookies); err != nil {
+				return err
+			}
+		case connectadapter.TargetWalmart:
+			if _, err := fmt.Fprintf(out, "Saved %d Walmart cookies.\n", cookies); err != nil {
+				return err
+			}
 		}
 	}
 	if s.ShadowWarning != "" {
@@ -445,6 +481,9 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 		}
 		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize amazon -dry-run -days 14 -max 1")
 		return err
+	case connectadapter.TargetWalmart:
+		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize walmart -dry-run -days 14 -max 1")
+		return err
 	default:
 		return nil
 	}
@@ -461,11 +500,12 @@ dependencies, validates the session live, and saves it securely.
 Targets:
   monarch   Sign in to app.monarch.com and save session cookie to OS keyring (or 0600 file fallback)
   amazon    Sign in to amazon.com in a persistent profile and save cookies to ~/.amazon-go/
+  walmart   Sign in to walmart.com in an ephemeral profile and save cookies to ~/.walmart-api/cookies.json
 
 Flags:
   -account string   Account name for multi-account targets (amazon defaults to "default")
   -browser string   Explicit path to a Chromium-family browser binary
-  -paste            Read Cookie header or DevTools 'Copy as cURL' from stdin (monarch)
+  -paste            Read Cookie header or DevTools 'Copy as cURL (bash)' from stdin (monarch, walmart)
   -timeout duration Maximum wait time for sign-in (default 5m)
   -json             Emit structured JSON output on stdout (progress routed to stderr)
 
@@ -474,6 +514,8 @@ Examples:
   pbpaste | itemize connect monarch -paste
   itemize connect amazon -account default
   itemize connect amazon -account wife
+  itemize connect walmart
+  pbpaste | itemize connect walmart -paste
 `)
 }
 
@@ -488,6 +530,7 @@ profile under ~/.itemize/amazon/<account> is preserved for faster re-login.
 Targets:
   monarch   Remove saved Monarch session from OS keyring / fallback file
   amazon    Remove saved Amazon cookie file for -account (default: "default")
+  walmart   Remove saved Walmart cookie file (~/.walmart-api/cookies.json)
 
 Flags:
   -account string   Account name for multi-account targets (default "default" for amazon)
