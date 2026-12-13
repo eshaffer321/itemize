@@ -56,9 +56,9 @@ Commands:
   auth [status|login|logout]
               Manage local AI provider credentials in the OS keyring or fallback file
   connect <target> [-account <name>] [-browser <path>] [-paste] [-timeout 5m] [-json]
-              Guided browser sign-in for Monarch or Amazon (pure-Go CDP, zero Playwright)
+              Guided browser sign-in for Monarch, Amazon, or Walmart (pure-Go CDP, zero Playwright)
   disconnect <target> [-account <name>] [-json]
-              Remove saved credentials for Monarch or an Amazon account
+              Remove saved credentials for Monarch, Amazon, or Walmart
   help        Print this usage (also: -h, -help, --help)
   version     Print version, commit, and build date (also: -version, --version)
 

@@ -1,5 +1,5 @@
-// Package connect implements concrete Wave 1 guided browser and paste connectors
-// (Monarch and Amazon) on top of browserauth and credentials.Store.
+// Package connect implements concrete guided browser and paste connectors
+// (Monarch, Amazon, and Walmart) on top of browserauth and credentials.Store.
 package connect
 
 import (
@@ -172,16 +172,35 @@ func monarchLeaseResourcePath(store credentials.Store) (string, error) {
 }
 
 // canonicalLeasePath normalizes a resource file path (absolute + symlink-resolved
-// parent directory) so equivalent references map to a single lease identity.
+// deepest existing ancestor) so equivalent references map to a single lease
+// identity both before and after leaf directories are created (e.g. under macOS
+// /var -> /private/var or Linux symlinked $HOME).
 func canonicalLeasePath(raw string) (string, error) {
 	abs, err := filepath.Abs(filepath.Clean(raw))
 	if err != nil {
 		return "", err
 	}
-	if realDir, symErr := filepath.EvalSymlinks(filepath.Dir(abs)); symErr == nil {
-		abs = filepath.Join(realDir, filepath.Base(abs))
+	if realPath, symErr := filepath.EvalSymlinks(abs); symErr == nil {
+		return realPath, nil
 	}
-	return abs, nil
+	cur := abs
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if realParent, symErr := filepath.EvalSymlinks(cur); symErr == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, realParent)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...), nil
+		}
+	}
 }
 
 // acquireResourceLease acquires a cross-process advisory lock inside a dedicated
@@ -602,7 +621,7 @@ func ParseMonarchPasteInput(raw string) (string, error) {
 	}
 	cookie = strings.TrimSpace(cookie)
 	if cookie == "" || !strings.Contains(cookie, "=") {
-		return "", errors.New("invalid Monarch cookie: expected 'session_id=...; csrftoken=...' or a DevTools 'Copy as cURL' command")
+		return "", errors.New("invalid Monarch cookie: expected 'session_id=...; csrftoken=...' or a DevTools 'Copy as cURL (bash)' command")
 	}
 	return cookie, nil
 }
@@ -613,10 +632,25 @@ func looksLikeCurlCommand(s string) bool {
 		return false
 	}
 	first := strings.ToLower(fields[0])
-	return first == "curl" || strings.HasSuffix(first, "/curl")
+	return first == "curl" || first == "curl.exe" ||
+		strings.HasSuffix(first, "/curl") ||
+		strings.HasSuffix(first, "/curl.exe") ||
+		strings.HasSuffix(first, `\curl.exe`)
+}
+
+// looksLikeWindowsCmdCurl detects Chrome/Edge DevTools "Copy as cURL (cmd)"
+// caret-escaped syntax (^" or trailing ^ continuations), which POSIX shell
+// tokenization cannot decode losslessly.
+func looksLikeWindowsCmdCurl(s string) bool {
+	return strings.Contains(s, `^"`) ||
+		strings.Contains(s, " ^\n") ||
+		strings.Contains(s, " ^\r\n")
 }
 
 func extractCookieFromCurl(raw string) (string, error) {
+	if looksLikeWindowsCmdCurl(raw) {
+		return "", errors.New(`detected Windows cmd cURL syntax (^" / ^); in DevTools choose 'Copy as cURL (bash)' or paste the raw Cookie header instead`)
+	}
 	tokens, err := tokenizeShellCommand(raw)
 	if err != nil {
 		return "", fmt.Errorf("parse cURL command: %w", err)

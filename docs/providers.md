@@ -164,27 +164,33 @@ itemize costco -dry-run -days 14
 
 `itemize` fetches Walmart online, pickup/delivery (including separate driver tip adjustments), and linked in-store purchases using cookies saved at `~/.walmart-api/cookies.json` via [walmart-client-go](https://github.com/eshaffer321/walmart-client-go).
 
-### 1. Install the Walmart helper CLI
+### 1. Connect your Walmart account
+
+On **macOS and Linux**, guided sign-in opens your locally installed Chromium-family browser (Chrome, Brave, Edge, Chromium, Arc, or Vivaldi) in an isolated ephemeral profile — **no external `walmart` CLI, Node.js, or Playwright installation is required**:
 
 ```bash
-go install github.com/eshaffer321/walmart-client-go/v2/cmd/walmart@latest
+itemize connect walmart
 ```
 
-### 2. Export cookies from a browser `getOrder` request
+`itemize` opens `https://www.walmart.com/orders`, waits while you sign in normally (including OTP/2FA verification), validates the harvested session live against Walmart's order history API, atomically saves `~/.walmart-api/cookies.json` (`0600`), and closes the ephemeral browser automatically. Pass `-browser <path>` if your browser lives in a non-standard location.
 
-1. Sign in at `https://www.walmart.com/orders` and open a recent order with **DevTools -> Network** open.
-2. Find the `getOrder` GraphQL request, right-click -> **Copy -> Copy as cURL (bash)**, and save it to `curl.txt`.
-3. Initialize `~/.walmart-api/cookies.json`:
-   ```bash
-   walmart -init curl.txt
-   rm curl.txt
-   ```
-   (See the [walmart-client-go README](https://github.com/eshaffer321/walmart-client-go) for troubleshooting cookie refreshes.)
+- **Headless / Windows / paste fallback:** Copy a `getOrder` or `PurchaseHistoryV2` request from DevTools (**Network -> Copy -> Copy as cURL (bash)**) or a raw `Cookie` header containing `CID`, `SPID`, and `auth`, and pipe it on `stdin`:
+  ```bash
+  # macOS
+  pbpaste | itemize connect walmart -paste
 
-Verify with a dry run:
+  # Linux (X11)
+  xclip -o -selection clipboard | itemize connect walmart -paste
+
+  # Windows (PowerShell)
+  Get-Clipboard | itemize connect walmart -paste
+  ```
+- **Disconnect:** Remove the saved Walmart cookie snapshot with `itemize disconnect walmart`.
+
+### 2. Verify with a dry run
 
 ```bash
-itemize walmart -dry-run -days 14
+itemize walmart -dry-run -days 14 -max 1
 ```
 
 When Walmart splits a single order across multiple deliveries or card charges, `itemize` consolidates the matching Monarch transactions before applying category splits and reconciles inline or standalone refunds.

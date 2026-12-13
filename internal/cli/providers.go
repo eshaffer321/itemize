@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
@@ -19,7 +18,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
-	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 	hdgo "github.com/keithah/homedepot-go"
 )
 
@@ -83,29 +81,13 @@ func NewWalmartProvider(cfg *config.Config, verbose bool) (providers.OrderProvid
 
 // NewWalmartProviderWithLogger creates a Walmart provider deriving its logger from base.
 func NewWalmartProviderWithLogger(_ *config.Config, base *slog.Logger) (providers.OrderProvider, error) {
-	homeDir, err := os.UserHomeDir()
+	cookiePath, err := connectadapter.DefaultWalmartCookiePath()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get home directory: %w", err)
+		return nil, err
 	}
 
 	walmartLogger := logging.WithSystem(base, "walmart")
-
-	walmartConfig := walmartclient.ClientConfig{
-		RateLimit:       2 * time.Second,  // General rate limit for orders
-		LedgerRateLimit: 30 * time.Second, // Stricter limit for ledger API (v1.0.6)
-		MaxRetries:      3,                // Auto-retry on 429 with exponential backoff (v1.0.6)
-		AutoSave:        true,
-		CookieDir:       filepath.Join(homeDir, ".walmart-api"),
-		CookieFile:      filepath.Join(homeDir, ".walmart-api", "cookies.json"),
-		Logger:          walmartLogger,
-	}
-
-	walmartClient, err := walmartclient.NewWalmartClient(walmartConfig)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Walmart client: %w", err)
-	}
-
-	return walmart.NewProvider(walmartClient, walmartLogger), nil
+	return walmart.NewProviderFromCookieFile(cookiePath, walmartLogger), nil
 }
 
 // NewHomeDepotProviderWithLogger creates a Home Depot provider. Auth is cookie
@@ -288,11 +270,10 @@ func InspectCostcoTokens() (*costcogo.StoredTokens, error) {
 
 // HasWalmartCredentials reports whether ~/.walmart-api/cookies.json exists and is non-empty.
 func HasWalmartCredentials() (bool, string) {
-	homeDir, err := os.UserHomeDir()
+	cookiePath, err := connectadapter.DefaultWalmartCookiePath()
 	if err != nil {
-		return false, fmt.Sprintf("failed to get home directory: %v", err)
+		return false, err.Error()
 	}
-	cookiePath := filepath.Join(homeDir, ".walmart-api", "cookies.json")
 	return checkNonEmptyCredentialFile(cookiePath)
 }
 

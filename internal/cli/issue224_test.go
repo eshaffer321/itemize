@@ -370,7 +370,7 @@ func TestReviewProviderCookieErrorContext(t *testing.T) {
 			provider:     "walmart",
 			amazonCookie: "/tmp/amazon-path.json",
 			hdCookie:     "/tmp/hd-path.json",
-			expected:     "Walmart browser cookies",
+			expected:     "itemize connect walmart",
 			notExpected:  []string{"amazon-path.json"},
 		},
 	} {

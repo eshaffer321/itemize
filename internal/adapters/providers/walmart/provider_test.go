@@ -4,13 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -67,11 +74,12 @@ type detailCall struct {
 }
 
 type fakeWalmartClient struct {
-	summaries   []walmartclient.OrderSummary
-	historyErr  error
-	historyReqs []walmartclient.PurchaseHistoryRequest
-	detailErr   error
-	detailCalls []detailCall
+	summaries      []walmartclient.OrderSummary
+	nilOrderGroups bool
+	historyErr     error
+	historyReqs    []walmartclient.PurchaseHistoryRequest
+	detailErr      error
+	detailCalls    []detailCall
 }
 
 func (f *fakeWalmartClient) GetPurchaseHistory(_ context.Context, req walmartclient.PurchaseHistoryRequest) (*walmartclient.PurchaseHistoryResponse, error) {
@@ -80,7 +88,13 @@ func (f *fakeWalmartClient) GetPurchaseHistory(_ context.Context, req walmartcli
 		return nil, f.historyErr
 	}
 	resp := &walmartclient.PurchaseHistoryResponse{}
-	resp.Data.OrderHistoryV2.OrderGroups = f.summaries
+	if !f.nilOrderGroups {
+		if f.summaries == nil {
+			resp.Data.OrderHistoryV2.OrderGroups = []walmartclient.OrderSummary{}
+		} else {
+			resp.Data.OrderHistoryV2.OrderGroups = f.summaries
+		}
+	}
 	return resp, nil
 }
 
@@ -523,5 +537,101 @@ func TestProvider_HealthCheck(t *testing.T) {
 		assert.ErrorIs(t, err, wantErr)
 		assert.Contains(t, err.Error(), "walmart health check failed")
 		require.Len(t, client.historyReqs, 1)
+	})
+
+	t.Run("rejects HTTP 200 GraphQL error response with nil OrderGroups", func(t *testing.T) {
+		client := &fakeWalmartClient{nilOrderGroups: true}
+		provider := newProvider(client, nil)
+
+		err := provider.HealthCheck(context.Background())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "orderHistoryV2")
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestProviderFromCookieFile_IsolatesSnapshotFromDisconnectAndRespectsLease(t *testing.T) {
+	snapJSON := `{"cookies":{"CID":{"value":"c1","essential":true},"SPID":{"value":"s1","essential":true},"auth":{"value":"a1","essential":true}},"request_profile":{"headers":{"user-agent":"Mozilla/5.0 Test"}}}`
+
+	t.Run("HealthCheck and FetchOrders read under lease and never resurrect deleted cookies.json", func(t *testing.T) {
+		cookieDir := filepath.Join(t.TempDir(), ".walmart-api")
+		cookiePath := filepath.Join(cookieDir, "cookies.json")
+		require.NoError(t, os.MkdirAll(cookieDir, 0o700))
+		require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
+
+		origTransport := http.DefaultTransport
+		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			// Simulate `itemize disconnect walmart` deleting cookies.json while the
+			// Walmart HTTP request is already in flight.
+			_ = os.Remove(cookiePath)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"orderHistoryV2":{"pageInfo":{},"orderGroups":[]}}}`)),
+				Request:    req,
+			}, nil
+		})
+		t.Cleanup(func() { http.DefaultTransport = origTransport })
+
+		p := NewProviderFromCookieFile(cookiePath, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		require.NoError(t, p.HealthCheck(t.Context()))
+		_, statErr := os.Stat(cookiePath)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "in-flight HealthCheck must not resurrect deleted cookies.json")
+
+		// Restore snapshot and confirm FetchOrders likewise never resurrects a deleted file.
+		require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
+		orders, err := p.FetchOrders(t.Context(), providers.FetchOptions{
+			StartDate: time.Now().AddDate(0, 0, -7),
+			EndDate:   time.Now(),
+		})
+		require.NoError(t, err)
+		assert.Empty(t, orders)
+		_, statErr = os.Stat(cookiePath)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "in-flight FetchOrders must not resurrect deleted cookies.json")
+	})
+
+	t.Run("fails fast with ErrLocked when connect/disconnect holds Walmart lease", func(t *testing.T) {
+		cookieDir := filepath.Join(t.TempDir(), ".walmart-api")
+		cookiePath := filepath.Join(cookieDir, "cookies.json")
+		require.NoError(t, os.MkdirAll(cookieDir, 0o700))
+		require.NoError(t, os.WriteFile(cookiePath, []byte(snapJSON), 0o600))
+
+		lease, err := connectadapter.AcquireWalmartCookieLease(cookiePath, "connect walmart")
+		require.NoError(t, err)
+		defer lease.Release()
+
+		p := NewProviderFromCookieFile(cookiePath, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		err = p.HealthCheck(t.Context())
+		assert.ErrorIs(t, err, procguard.ErrLocked)
+	})
+
+	t.Run("refuses missing and symlink cookie files without creating .itemize-locks", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "absent-walmart")
+		pMissing := NewProviderFromCookieFile(filepath.Join(missingDir, "cookies.json"), slog.New(slog.NewTextHandler(io.Discard, nil)))
+		err := pMissing.HealthCheck(t.Context())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "itemize connect walmart")
+		_, statErr := os.Stat(missingDir)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist))
+
+		if runtime.GOOS == "windows" {
+			return
+		}
+		symDir := filepath.Join(t.TempDir(), ".walmart-api")
+		require.NoError(t, os.MkdirAll(symDir, 0o700))
+		realFile := filepath.Join(t.TempDir(), "real.json")
+		require.NoError(t, os.WriteFile(realFile, []byte(snapJSON), 0o600))
+		symPath := filepath.Join(symDir, "cookies.json")
+		require.NoError(t, os.Symlink(realFile, symPath))
+
+		pSym := NewProviderFromCookieFile(symPath, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		err = pSym.HealthCheck(t.Context())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "symlink")
 	})
 }

@@ -79,7 +79,7 @@ See [deduplication-safety.md](deduplication-safety.md) before running broad `-fo
 - **Amazon** (expired cookies or missing browser): Re-run `itemize connect amazon -account <name>` (or the transitional alias `itemize amazon setup -account <name>`). Playwright/Node is no longer required; pass `-browser /path/to/chrome` to `itemize connect amazon` if your Chromium browser is in a non-standard location. See [Retailer Setup — Amazon](providers.md#amazon).
 - **Target** (`target auth check failed` or `target blocked the request`): `auth check failed` means the 180-day refresh token expired or was invalidated by signing in/out in a non-Incognito browser — repeat `itemize target set-session`. `blocked the request` means Target's bot protection triggered — wait at least an hour before retrying. See [Retailer Setup — Target](providers.md#target).
 - **Costco** (`~/.costco/tokens.json not found` or expired token): Refresh tokens last ~90 days; re-import via `costco-cli -cmd import-token`. Do not set `COSTCO_EMAIL` without a valid `~/.costco/tokens.json`. See [Retailer Setup — Costco](providers.md#costco).
-- **Walmart** (cookie expiry): Re-export a fresh `getOrder` cURL request and run `walmart -init curl.txt`. See [Retailer Setup — Walmart](providers.md#walmart).
+- **Walmart** (cookie expiry or HTTP 456 bot challenge): Re-run `itemize connect walmart` (or pipe a fresh DevTools `Copy as cURL (bash)` request via `pbpaste | itemize connect walmart -paste`). See [Retailer Setup — Walmart](providers.md#walmart).
 
 ---
 

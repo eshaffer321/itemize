@@ -17,9 +17,10 @@ go build -o itemize ./cmd/itemize/
 # Interactive AI setup wizard
 ./itemize init
 
-# Guided browser sign-in for Monarch and Amazon (pure-Go CDP pipe, zero Playwright)
+# Guided browser sign-in for Monarch, Amazon, and Walmart (pure-Go CDP pipe, zero Playwright)
 ./itemize connect monarch
 ./itemize connect amazon -account default
+./itemize connect walmart
 ./itemize disconnect monarch
 
 # Check Monarch, LLM, rules, SQLite, and all configured/saved provider logins
@@ -83,7 +84,7 @@ internal/
   application/        sync/ (orchestrator + handlers: walmart, amazon, simple), service/ (HTTP sync jobs),
                       auth/, connect/, doctor/, flowtrack/, learn/, owners/, targets/, undo/
   domain/             pure logic: allocator/, categorizer/ (pluggable LLM backend), learn/, matcher/, splitter/, validator/
-  adapters/           browserauth/ (pure-Go --remote-debugging-pipe CDP engine), connect/ (Monarch & Amazon connectors),
+  adapters/           browserauth/ (pure-Go --remote-debugging-pipe CDP engine), connect/ (Monarch, Amazon, & Walmart connectors),
                       providers/ (walmart, costco, amazon, target, homedepot), and
                       clients/ (Monarch, backends.go, cliutil/, httpsec/, llmerr/, llmretry/, localprobe/, oauth/, openai/, openrouter/, anthropic/, claudecli/, agycli/)
   infrastructure/     config/, credentials/ (OS keyring + file fallback), logging/ (slog), storage/ (SQLite + goose migrations), telemetry/
@@ -143,7 +144,7 @@ in `config.go`, register in `internal/cli/providers.go`, add a handler in
 - **"No matching transaction found"** — orders ≤5 days old queue as `pending` in `unmatched_orders` while bank feeds lag; orders >5 days old surface as stale warnings in sync summaries and `itemize doctor` (inspect/dismiss via `./itemize unmatched`). Use `-verbose` to see match scoring.
 - **"Order already processed"** — expected; dedup working. `-force` to reprocess.
 - **One transaction, one order** — `TransactionClaims` (`internal/application/sync/claims.go`) resolves what synced orders own before matching new ones. Handlers must skip IDs in `usedTxnIDs` and add the ones they match. See `docs/deduplication-safety.md`.
-- **Provider auth** — Walmart cookies in `~/.walmart-api/cookies.json`; Costco creds saved by costco-go; Target logins in `~/.itemize/target/session-<account>.json` (renewed before each run; the refresh token rotates, so a saved login must not stay in use in a browser).
+- **Provider auth** — Walmart cookies saved via `./itemize connect walmart` (or `-paste`) in `~/.walmart-api/cookies.json`; Costco creds saved by costco-go; Target logins in `~/.itemize/target/session-<account>.json` (renewed before each run; the refresh token rotates, so a saved login must not stay in use in a browser).
 - **DB reset** — back up and delete `monarch_sync.db`; migrations (goose) re-run on startup.
 
 ## Deeper docs

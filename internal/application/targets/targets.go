@@ -689,7 +689,7 @@ func FixCommand(provider, account, cookieFile string) string {
 	case ProviderCostco:
 		return "save Costco tokens in ~/.costco/tokens.json (via costco-go)"
 	case ProviderWalmart:
-		return "save Walmart browser cookies to ~/.walmart-api/cookies.json"
+		return "itemize connect walmart"
 	case ProviderHomeDepot:
 		if cookieFile != "" {
 			return "re-export Home Depot browser cookies to the configured cookie_file (see docs/homedepot-specifics.md)"

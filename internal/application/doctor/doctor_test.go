@@ -189,7 +189,7 @@ func TestRun_TimeoutAndExplicitUnconfiguredProviderFail(t *testing.T) {
 	// Explicit -providers walmart without credentials fails instead of skipping!
 	assert.Equal(t, StatusFail, report.Checks[1].Status)
 	assert.Contains(t, report.Checks[1].Detail, "cookies.json not found")
-	assert.Contains(t, report.Checks[1].Fix, "cookies.json")
+	assert.Equal(t, "itemize connect walmart", report.Checks[1].Fix)
 	assert.Equal(t, 2, report.Summary.Failed)
 
 	// Synchronous provider check that ignores ctx still times out promptly

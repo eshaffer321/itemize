@@ -4,13 +4,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 )
+
+const maxWalmartCookieFileBytes = 4 << 20 // 4 MiB
 
 type walmartLedgerClient interface {
 	GetOrderLedger(context.Context, string) (*walmartclient.OrderLedger, error)
@@ -24,18 +31,38 @@ type walmartAPI interface {
 
 // Provider implements the OrderProvider interface for Walmart
 type Provider struct {
-	client    walmartAPI
-	logger    *slog.Logger
-	rateLimit time.Duration
+	client     walmartAPI
+	cookiePath string
+	logger     *slog.Logger
+	rateLimit  time.Duration
 }
 
-// NewProvider creates a new Walmart provider
+// NewProvider creates a new Walmart provider backed by an injected client.
 // Note: Caller is responsible for adding any scoping attributes (e.g., system="walmart")
 func NewProvider(client *walmartclient.WalmartClient, logger *slog.Logger) *Provider {
 	if client == nil {
 		return newProvider(nil, logger)
 	}
 	return newProvider(client, logger)
+}
+
+// NewProviderFromCookieFile creates a Walmart provider that loads cookiePath
+// under the shared cross-process Walmart cookie lease into an isolated 0700
+// temp snapshot per operation so walmart-client-go's unconditional Store.Save()
+// never clobbers a concurrent connect or resurrects a disconnected file.
+func NewProviderFromCookieFile(cookiePath string, logger *slog.Logger) *Provider {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	trimmed := strings.TrimSpace(cookiePath)
+	if trimmed != "" {
+		trimmed = filepath.Clean(trimmed)
+	}
+	return &Provider{
+		cookiePath: trimmed,
+		logger:     logger,
+		rateLimit:  2 * time.Second,
+	}
 }
 
 func newProvider(client walmartAPI, logger *slog.Logger) *Provider {
@@ -47,6 +74,98 @@ func newProvider(client walmartAPI, logger *slog.Logger) *Provider {
 		logger:    logger,
 		rateLimit: 2 * time.Second,
 	}
+}
+
+func (p *Provider) openClient(operation string) (walmartAPI, func(), error) {
+	if p.client != nil || p.cookiePath == "" {
+		return p.client, func() {}, nil
+	}
+
+	if _, dirErr := os.Stat(filepath.Dir(p.cookiePath)); errors.Is(dirErr, os.ErrNotExist) {
+		return nil, func() {}, fmt.Errorf("walmart cookies not found (%s); run 'itemize connect walmart'", p.cookiePath)
+	}
+
+	lease, lockErr := connectadapter.AcquireWalmartCookieLease(p.cookiePath, operation)
+	if lockErr != nil {
+		return nil, func() {}, lockErr
+	}
+
+	raw, readErr := readWalmartCookieSnapshot(p.cookiePath)
+	lease.Release()
+	if readErr != nil {
+		return nil, func() {}, readErr
+	}
+
+	tmpDir, err := os.MkdirTemp("", "itemize-walmart-session-*")
+	if err != nil {
+		return nil, func() {}, fmt.Errorf("create temporary Walmart session directory: %w", err)
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpDir) }
+	if runtime.GOOS != "windows" {
+		// #nosec G302 -- temp dir holds transient Walmart cookies during sync/doctor; 0700 is intentional.
+		if err := os.Chmod(tmpDir, 0o700); err != nil {
+			cleanup()
+			return nil, func() {}, fmt.Errorf("secure temporary Walmart session directory: %w", err)
+		}
+	}
+
+	tempPath := filepath.Join(tmpDir, "cookies.json")
+	if err := os.WriteFile(tempPath, raw, 0o600); err != nil {
+		cleanup()
+		return nil, func() {}, fmt.Errorf("write temporary Walmart session snapshot: %w", err)
+	}
+
+	client, err := walmartclient.NewWalmartClient(walmartclient.ClientConfig{
+		RateLimit:       2 * time.Second,
+		LedgerRateLimit: 30 * time.Second,
+		MaxRetries:      3,
+		AutoSave:        false,
+		CookieDir:       tmpDir,
+		CookieFile:      tempPath,
+		Logger:          p.logger,
+	})
+	if err != nil {
+		cleanup()
+		return nil, func() {}, fmt.Errorf("failed to create Walmart client: %w", err)
+	}
+	return client, cleanup, nil
+}
+
+func readWalmartCookieSnapshot(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("walmart cookies not found (%s); run 'itemize connect walmart'", path)
+		}
+		return nil, fmt.Errorf("inspect Walmart cookie file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("refusing symlink Walmart cookie file %q", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("refusing non-regular Walmart cookie path %q", path)
+	}
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("walmart cookie file %q is empty; run 'itemize connect walmart'", path)
+	}
+	if info.Size() > maxWalmartCookieFileBytes {
+		return nil, fmt.Errorf("walmart cookie file %q exceeds %d bytes", path, maxWalmartCookieFileBytes)
+	}
+	// #nosec G304 -- path is the Lstat-verified regular Walmart cookie snapshot.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open Walmart cookie file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(f, maxWalmartCookieFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read Walmart cookie file: %w", err)
+	}
+	if len(data) > maxWalmartCookieFileBytes {
+		return nil, fmt.Errorf("walmart cookie file %q exceeds %d bytes", path, maxWalmartCookieFileBytes)
+	}
+	return data, nil
 }
 
 // Name returns the provider identifier
@@ -61,6 +180,12 @@ func (p *Provider) DisplayName() string {
 
 // FetchOrders fetches orders within the specified date range
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+	client, cleanup, err := p.openClient("walmart sync")
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
 	p.logger.Info("fetching orders",
 		slog.Time("start_date", opts.StartDate),
 		slog.Time("end_date", opts.EndDate),
@@ -78,7 +203,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	}
 
 	// Fetch purchase history from Walmart API
-	resp, err := p.client.GetPurchaseHistory(ctx, req)
+	resp, err := client.GetPurchaseHistory(ctx, req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch walmart orders: %w", err)
 	}
@@ -130,7 +255,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 		// The domain order requires details even when IncludeDetails is false.
 		isInStore := summary.FulfillmentType == "IN_STORE"
-		fullOrder, err := p.client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
+		fullOrder, err := client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
 		if err != nil {
 			if errors.Is(err, walmartclient.ErrBotChallenge) {
 				return providerOrders, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
@@ -143,7 +268,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 		providerOrders = append(providerOrders, &Order{
 			walmartOrder: fullOrder,
-			client:       p.client,
+			client:       client,
 			logger:       p.logger,
 			ctx:          ctx,
 			inStore:      isInStore,
@@ -274,19 +399,29 @@ func (p *Provider) GetRateLimit() time.Duration {
 
 // HealthCheck verifies the provider is accessible
 func (p *Provider) HealthCheck(ctx context.Context) error {
+	client, cleanup, err := p.openClient("walmart doctor")
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
 	// Try to fetch recent purchase history as a health check
 	now := time.Now()
 	oneWeekAgo := now.AddDate(0, 0, -7).Unix()
 	nowTimestamp := now.Unix()
 
 	req := walmartclient.PurchaseHistoryRequest{
+		Limit:        1,
 		MinTimestamp: &oneWeekAgo,
 		MaxTimestamp: &nowTimestamp,
 	}
 
-	_, err := p.client.GetPurchaseHistory(ctx, req)
+	resp, err := client.GetPurchaseHistory(ctx, req)
 	if err != nil {
 		return fmt.Errorf("walmart health check failed: %w", err)
+	}
+	if resp == nil || resp.Data.OrderHistoryV2.OrderGroups == nil {
+		return errors.New("walmart health check failed: purchase history returned no orderHistoryV2 data (session rejected or GraphQL error)")
 	}
 	return nil
 }

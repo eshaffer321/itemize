@@ -422,4 +422,78 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		assert.Equal(t, defaultCookie, defaultResp.StorageLocation)
 		assert.NoFileExists(t, defaultCookie)
 	})
+
+	t.Run("default connect service registers walmart, formats summary, rejects -account, and disconnects cleanly", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+
+		svc := newDefaultConnectService(&config.Config{}, credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "creds.json"),
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		}), nil)
+		descs := svc.Targets(t.Context())
+		names := make([]string, 0, len(descs))
+		var walmartDesc appconnect.TargetDescriptor
+		for _, d := range descs {
+			names = append(names, d.Name)
+			if d.Name == connectadapter.TargetWalmart {
+				walmartDesc = d
+			}
+		}
+		assert.Contains(t, names, connectadapter.TargetWalmart)
+		assert.Equal(t, "Walmart", walmartDesc.DisplayName)
+		assert.False(t, walmartDesc.SupportsAccounts)
+		assert.True(t, walmartDesc.SupportsPaste)
+
+		// -account is a usage error for walmart (both browser and -paste).
+		err := RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"walmart", "-paste", "-account", "wife"}, strings.NewReader("CID=c; SPID=s; auth=a"), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+
+		// Human summary formats cookie count and safe dry-run next step.
+		var sumBuf bytes.Buffer
+		require.NoError(t, writeConnectSummary(&sumBuf, &appconnect.ConnectionSummary{
+			Target:          connectadapter.TargetWalmart,
+			StorageBackend:  "file",
+			StorageLocation: filepath.Join(home, ".walmart-api", "cookies.json"),
+			Details:         map[string]any{"cookies": 62, "orders_checked": 6},
+		}))
+		assert.Contains(t, sumBuf.String(), "Connected walmart [file:")
+		assert.Contains(t, sumBuf.String(), "Saved 62 Walmart cookies.")
+		assert.Contains(t, sumBuf.String(), "itemize walmart -dry-run -days 14 -max 1")
+
+		// Disconnect removes ~/.walmart-api/cookies.json and returns ErrNotConnected when absent.
+		walmartCookie := filepath.Join(home, ".walmart-api", "cookies.json")
+		require.NoError(t, os.MkdirAll(filepath.Dir(walmartCookie), 0o700))
+		require.NoError(t, os.WriteFile(walmartCookie, []byte(`{"cookies":{"CID":{"value":"c"}}}`), 0o600))
+
+		okCreds, _ := HasWalmartCredentials()
+		assert.True(t, okCreds)
+
+		var outDisc bytes.Buffer
+		require.NoError(t, RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, []string{"walmart", "-json"}, &outDisc, io.Discard))
+		var discResp DisconnectJSONOutput
+		require.NoError(t, json.Unmarshal(outDisc.Bytes(), &discResp))
+		assert.True(t, discResp.OK)
+		assert.Equal(t, "walmart", discResp.Target)
+		assert.Empty(t, discResp.Account)
+		assert.Equal(t, walmartCookie, discResp.StorageLocation)
+		assert.NoFileExists(t, walmartCookie)
+
+		okCreds, _ = HasWalmartCredentials()
+		assert.False(t, okCreds)
+
+		err = RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, []string{"walmart"}, io.Discard, io.Discard)
+		assert.ErrorIs(t, err, appconnect.ErrNotConnected)
+
+		// Offline doctor surfaces `itemize connect walmart` when credentials are missing.
+		outcome := checkWalmartDoctor(t.Context(), &config.Config{}, true, nil)
+		assert.Equal(t, "itemize connect walmart", outcome.Fix)
+	})
 }
