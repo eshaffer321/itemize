@@ -197,10 +197,15 @@ func keptMultiDeliveryData(record *ProcessingRecord, storedData string) string {
 
 // Stats contains enhanced statistics
 type Stats struct {
+	WindowDays         int                      `json:"window_days"`
 	TotalProcessed     int                      `json:"total_processed"`
 	SuccessCount       int                      `json:"success_count"`
+	ProvisionalCount   int                      `json:"provisional_count"`
 	FailedCount        int                      `json:"failed_count"`
+	PendingCount       int                      `json:"pending_count"`
+	RevertedCount      int                      `json:"reverted_count"`
 	SkippedCount       int                      `json:"skipped_count"`
+	OtherCount         int                      `json:"other_count"`
 	DryRunCount        int                      `json:"dry_run_count"`
 	TotalAmount        float64                  `json:"total_amount"`
 	AverageOrderAmount float64                  `json:"average_order_amount"`
@@ -210,9 +215,10 @@ type Stats struct {
 
 // ProviderStats contains per-provider statistics
 type ProviderStats struct {
-	Count        int     `json:"count"`
-	SuccessCount int     `json:"success_count"`
-	TotalAmount  float64 `json:"total_amount"`
+	Count            int     `json:"count"`
+	SuccessCount     int     `json:"success_count"`
+	ProvisionalCount int     `json:"provisional_count"`
+	TotalAmount      float64 `json:"total_amount"`
 }
 
 // APICall represents a logged API call

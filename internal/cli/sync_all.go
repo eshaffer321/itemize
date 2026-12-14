@@ -546,16 +546,7 @@ func fprintCombinedSyncSummaryAt(w io.Writer, res *sync.MultiRunResult, store st
 
 	if store != nil {
 		FprintStaleUnmatchedSummary(w, store, staleScopesForTargets(res.Targets), now)
-
-		stats, _ := store.GetStats()
-		if stats != nil && stats.TotalProcessed > 0 {
-			successRate := float64(stats.SuccessCount) / float64(stats.TotalProcessed) * 100
-			_, _ = fmt.Fprintf(w, "\nAll-Time Stats: Orders=%d Splits=%d Amount=$%.2f Success=%.1f%%\n",
-				stats.TotalProcessed,
-				stats.TotalSplits,
-				stats.TotalAmount,
-				successRate)
-		}
+		fprintAllTimeStats(w, store)
 	}
 }
 

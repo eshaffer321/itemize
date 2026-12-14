@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -732,4 +733,115 @@ func TestAPI_Integration_ValidationAndJSONErrors(t *testing.T) {
 		require.NoError(t, json.NewDecoder(resp405.Body).Decode(&err405))
 		assert.Equal(t, dto.ErrCodeMethodNotAllowed, err405.Code)
 	})
+}
+
+func TestAPI_Integration_Stats(t *testing.T) {
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	now := time.Now().UTC()
+	records := []*storage.ProcessingRecord{
+		{
+			OrderID: "old-amz", Provider: "Amazon", TransactionID: "tx-1",
+			Status: "success", DryRun: false, OrderTotal: 100.00, SplitCount: 2,
+			OrderDate: now.AddDate(0, 0, -45), ProcessedAt: now.AddDate(0, 0, -45),
+		},
+		{
+			OrderID: "new-amz", Provider: "amazon", TransactionID: "tx-2",
+			Status: "success", DryRun: false, OrderTotal: 50.00, SplitCount: 3,
+			OrderDate: now.AddDate(0, 0, -2), ProcessedAt: now.AddDate(0, 0, -2),
+		},
+		{
+			OrderID: "new-costco", Provider: "Costco", TransactionID: "tx-3",
+			Status: "provisional", DryRun: false, OrderTotal: 80.00, SplitCount: 4,
+			OrderDate: now.AddDate(0, 0, -3), ProcessedAt: now.AddDate(0, 0, -3),
+		},
+		{
+			OrderID: "new-target", Provider: "Target", TransactionID: "tx-4",
+			Status: "failed", DryRun: false, OrderTotal: 99.00, SplitCount: 5,
+			OrderDate: now.AddDate(0, 0, -4), ProcessedAt: now.AddDate(0, 0, -4),
+		},
+		{
+			OrderID: "new-walmart-1", Provider: "walmart", TransactionID: "tx-5",
+			Status: "pending", DryRun: false, OrderTotal: 25.00, SplitCount: 1,
+			OrderDate: now.AddDate(0, 0, -5), ProcessedAt: now.AddDate(0, 0, -5),
+		},
+		{
+			OrderID: "new-walmart-2", Provider: "Walmart", TransactionID: "tx-6",
+			Status: "reverted", DryRun: false, OrderTotal: 60.00, SplitCount: 2,
+			OrderDate: now.AddDate(0, 0, -6), ProcessedAt: now.AddDate(0, 0, -6),
+		},
+		{
+			OrderID: "new-hd", Provider: "homedepot", TransactionID: "tx-7",
+			Status: "skipped", DryRun: false, OrderTotal: 15.00, SplitCount: 1,
+			OrderDate: now.AddDate(0, 0, -7), ProcessedAt: now.AddDate(0, 0, -7),
+		},
+		{
+			OrderID: "dry-1", Provider: "Amazon", TransactionID: "tx-8",
+			Status: "success", DryRun: true, OrderTotal: 500.00, SplitCount: 9,
+			OrderDate: now.AddDate(0, 0, -1), ProcessedAt: now.AddDate(0, 0, -1),
+		},
+	}
+	for _, r := range records {
+		require.NoError(t, store.SaveRecord(r))
+	}
+
+	// Default 30-day window: 25 consecutive calls produce byte-identical JSON
+	var firstBody []byte
+	for i := 0; i < 25; i++ {
+		resp, err := http.Get(ts.URL + "/api/stats")
+		require.NoError(t, err)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		if i == 0 {
+			firstBody = body
+		} else {
+			assert.Equal(t, firstBody, body, "call %d differed", i)
+		}
+	}
+
+	var stats30 dto.StatsResponse
+	require.NoError(t, json.Unmarshal(firstBody, &stats30))
+	assert.Equal(t, 30, stats30.WindowDays)
+	assert.Equal(t, 6, stats30.TotalProcessed)
+	assert.Equal(t, 1, stats30.SuccessCount)
+	assert.Equal(t, 1, stats30.ProvisionalCount)
+	assert.Equal(t, 1, stats30.FailedCount)
+	assert.Equal(t, 1, stats30.PendingCount)
+	assert.Equal(t, 1, stats30.RevertedCount)
+	assert.Equal(t, 1, stats30.SkippedCount)
+	assert.Equal(t, 1, stats30.DryRunCount)
+	assert.InDelta(t, 130.0, stats30.TotalAmount, 1e-6)
+	assert.InDelta(t, 65.0, stats30.AverageOrderAmount, 1e-6)
+	assert.Equal(t, 7, stats30.TotalSplits)
+	require.Len(t, stats30.ProviderStats, 5)
+	assert.Equal(t, []string{"amazon", "costco", "homedepot", "target", "walmart"}, []string{
+		stats30.ProviderStats[0].Provider,
+		stats30.ProviderStats[1].Provider,
+		stats30.ProviderStats[2].Provider,
+		stats30.ProviderStats[3].Provider,
+		stats30.ProviderStats[4].Provider,
+	})
+
+	// All-time via ?days_back=0
+	respAll, err := http.Get(ts.URL + "/api/stats?days_back=0")
+	require.NoError(t, err)
+	defer respAll.Body.Close()
+	require.Equal(t, http.StatusOK, respAll.StatusCode)
+	var statsAll dto.StatsResponse
+	require.NoError(t, json.NewDecoder(respAll.Body).Decode(&statsAll))
+	assert.Equal(t, 0, statsAll.WindowDays)
+	assert.Equal(t, 7, statsAll.TotalProcessed)
+	assert.Equal(t, 2, statsAll.SuccessCount)
+	assert.InDelta(t, 230.0, statsAll.TotalAmount, 1e-6)
+
+	// Invalid days_back -> 400
+	for _, q := range []string{"-1", "abc"} {
+		badResp, err := http.Get(ts.URL + "/api/stats?days_back=" + q)
+		require.NoError(t, err)
+		_ = badResp.Body.Close()
+		assert.Equal(t, http.StatusBadRequest, badResp.StatusCode, q)
+	}
 }
