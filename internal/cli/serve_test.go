@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -77,7 +79,6 @@ func TestRunServe_StorageOpenError(t *testing.T) {
 
 func TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
-	port := reserveEphemeralPort(t)
 	fetchingStarted := make(chan struct{}, 1)
 
 	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -95,7 +96,6 @@ func TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore(t *testing.T) {
 	cfg := &config.Config{
 		Storage: config.StorageConfig{DatabasePath: dbPath},
 	}
-	flags := &ServeFlags{Host: "127.0.0.1", Port: port}
 	deps := serveDeps{
 		openStorage: func(path string) (storage.Repository, error) {
 			return storage.NewStorage(path)
@@ -116,21 +116,50 @@ func TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	errCh := make(chan error, 1)
-	go func() {
-		errCh <- runServe(ctx, cfg, flags, deps)
-	}()
-
-	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	httpClient := &http.Client{Timeout: time.Second}
-	require.Eventually(t, func() bool {
-		resp, err := httpClient.Get(baseURL + "/api/sync")
-		if err != nil {
-			return false
+	var port int
+	var baseURL string
+	var errCh chan error
+
+	for attempt := range 5 {
+		port = reserveEphemeralPort(t)
+		flags := &ServeFlags{Host: "127.0.0.1", Port: port}
+		errCh = make(chan error, 1)
+		go func() {
+			errCh <- runServe(ctx, cfg, flags, deps)
+		}()
+
+		baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+		ready := false
+		var earlyErr error
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case earlyErr = <-errCh:
+			default:
+			}
+			if earlyErr != nil {
+				break
+			}
+			resp, reqErr := httpClient.Get(baseURL + "/api/sync")
+			if reqErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
 		}
-		_ = resp.Body.Close()
-		return resp.StatusCode == http.StatusOK
-	}, 5*time.Second, 20*time.Millisecond)
+		if ready {
+			break
+		}
+		if errors.Is(earlyErr, syscall.EADDRINUSE) && attempt < 4 {
+			continue
+		}
+		require.NoError(t, earlyErr)
+		t.Fatal("timed out waiting for runServe HTTP server to become ready")
+	}
 
 	// Start a live sync job that blocks inside FetchOrders until ctx is cancelled.
 	resp, err := httpClient.Post(
