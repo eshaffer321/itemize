@@ -128,4 +128,17 @@ func TestMockRepository_NegativeOffsetAndLedgerLimitClamping(t *testing.T) {
 	ledMax, err := repo.ListLedgers(LedgerFilters{Limit: 1000})
 	require.NoError(t, err)
 	assert.Equal(t, 500, ledMax.Limit)
+
+	for i := 0; i < 501; i++ {
+		require.NoError(t, repo.SaveLedger(&OrderLedger{
+			OrderID:     "ORD-BULK",
+			Provider:    "walmart",
+			LedgerState: LedgerStateCharged,
+		}))
+	}
+	ledCapped, err := repo.ListLedgers(LedgerFilters{Limit: 1000})
+	require.NoError(t, err)
+	assert.Equal(t, 500, ledCapped.Limit)
+	assert.Len(t, ledCapped.Ledgers, 500)
+	assert.Equal(t, 502, ledCapped.TotalCount)
 }

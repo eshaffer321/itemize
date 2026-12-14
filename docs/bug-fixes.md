@@ -22,7 +22,7 @@ Each bug fix entry should include:
 
 **Fix Applied:** Refactored `ParseBoolParam` to trim whitespace and use `strconv.ParseBool`, preserving `defaultVal` on invalid input; clamped `offset < 0` to `0` across handlers and storage (and `limit` in `MockRepository.ListLedgers`); added `http.MaxBytesReader` (64 KiB, `413 payload_too_large`), `DisallowUnknownFields()`, and trailing `io.EOF` checks in `SyncHandler.StartSync`, and centralized provider lowercasing plus `LookbackDays` (`1..365`, `0 -> 14`) and `MaxOrders` (`0..1000`) bounds in `SyncService.StartSync`; added `middleware.Recoverer(logger)` (with `Unwrap()` on `responseWriter` and `http.ErrAbortHandler` re-panic) and JSON `NotFound`/`MethodNotAllowed` handlers on the `chi` router; and added `ledgers_test.go` and `ListActiveSyncs`/`ListAllSyncs` tests, raising `internal/api/handlers` coverage above 80%.
 
-**Reference:** #290.
+**Reference:** #290 (PR #304).
 
 ---
 

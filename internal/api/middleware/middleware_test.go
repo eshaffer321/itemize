@@ -512,15 +512,49 @@ func TestRecoverer(t *testing.T) {
 		var buf bytes.Buffer
 		logger := slog.New(slog.NewJSONHandler(&buf, nil))
 
-		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewServer(middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusEarlyHints)
 			panic("after-early-hints")
-		}))
+		})))
+		defer srv.Close()
 
-		req := httptest.NewRequest(http.MethodGet, "/early-hints", nil)
+		resp, err := srv.Client().Get(srv.URL)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeInternalError, apiErr.Code)
+		assert.Contains(t, buf.String(), "http panic recovered")
+	})
+
+	t.Run("suppresses 500 JSON on Connection: Upgrade and on 101 Switching Protocols", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			panic("upgrade-panic")
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		req.Header.Set("Connection", "Upgrade")
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 
-		assert.Contains(t, rec.Body.String(), dto.ErrCodeInternalError)
+		assert.Empty(t, rec.Body.String())
+		assert.Contains(t, buf.String(), "http panic recovered")
+
+		buf.Reset()
+		h101 := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusSwitchingProtocols)
+			panic("switching-panic")
+		}))
+		rec101 := httptest.NewRecorder()
+		h101.ServeHTTP(rec101, httptest.NewRequest(http.MethodGet, "/ws", nil))
+
+		assert.Equal(t, http.StatusSwitchingProtocols, rec101.Code)
+		assert.Empty(t, rec101.Body.String())
+		assert.Contains(t, buf.String(), "http panic recovered")
 	})
 }

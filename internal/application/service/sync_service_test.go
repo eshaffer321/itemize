@@ -856,4 +856,22 @@ func TestSyncService_StartSync_ValidationAndNormalization(t *testing.T) {
 		_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
 		require.ErrorIs(t, err, ErrSyncAlreadyRunning)
 	})
+
+	t.Run("accepts inclusive upper bounds lookback_days=365 and max_orders=1000", func(t *testing.T) {
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{
+			Provider:     "costco",
+			DryRun:       true,
+			LookbackDays: 365,
+			MaxOrders:    1000,
+		})
+		require.NoError(t, err)
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, 365, job.Request.LookbackDays)
+		assert.Equal(t, 1000, job.Request.MaxOrders)
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(jobID)
+			return getErr == nil && j.Status == StatusFailed
+		}, time.Second, 10*time.Millisecond)
+	})
 }

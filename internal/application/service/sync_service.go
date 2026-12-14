@@ -159,7 +159,7 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		return "", fmt.Errorf("%w: invalid account name %q: use only letters, numbers, dashes, and underscores", ErrInvalidSyncRequest, req.Account)
 	}
 	if req.LookbackDays == 0 {
-		req.LookbackDays = 14
+		req.LookbackDays = targets.DefaultLookbackDays
 	} else if req.LookbackDays < 0 || req.LookbackDays > 365 {
 		return "", fmt.Errorf("%w: lookback_days must be between 1 and 365", ErrInvalidSyncRequest)
 	}
