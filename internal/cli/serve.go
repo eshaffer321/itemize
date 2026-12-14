@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -28,6 +29,15 @@ type ServeFlags struct {
 	Host    string
 	Port    int
 	Verbose bool
+	// AllowedOrigins is the parsed -allowed-origins list; it applies only when
+	// AllowedOriginsSet (an explicit -allowed-origins="" disables CORS origins).
+	AllowedOrigins      []string
+	AllowInsecureRemote bool
+	// *Set record flags given explicitly on the command line so their defaults
+	// never clobber config.yaml server: settings.
+	HostSet           bool
+	PortSet           bool
+	AllowedOriginsSet bool
 }
 
 // ParseServeFlags parses CLI flags for the serve command using an isolated FlagSet.
@@ -38,13 +48,58 @@ func ParseServeFlags(args []string, errOut io.Writer) (*ServeFlags, error) {
 		errOut = io.Discard
 	}
 	fs.SetOutput(errOut)
-	fs.StringVar(&flags.Host, "host", api.DefaultHost, "Host address to bind to")
-	fs.IntVar(&flags.Port, "port", 8080, "Port to listen on")
+	var allowedOrigins string
+	fs.StringVar(&flags.Host, "host", api.DefaultHost, "Host address to bind to (overrides server.host)")
+	fs.IntVar(&flags.Port, "port", 8080, "Port to listen on (overrides server.port)")
+	fs.StringVar(&allowedOrigins, "allowed-origins", "", "Comma-separated CORS origins; replaces defaults, empty disables (overrides ITEMIZE_API_ALLOWED_ORIGINS and server.allowed_origins)")
+	fs.BoolVar(&flags.AllowInsecureRemote, "allow-insecure-remote", false, "Allow a non-loopback -host without ITEMIZE_API_TOKEN (unauthenticated; not recommended)")
 	fs.BoolVar(&flags.Verbose, "verbose", false, "Verbose output")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "host":
+			flags.HostSet = true
+		case "port":
+			flags.PortSet = true
+		case "allowed-origins":
+			flags.AllowedOriginsSet = true
+			flags.AllowedOrigins = config.SplitCommaList(allowedOrigins)
+		}
+	})
 	return flags, nil
+}
+
+// resolveServeAPIConfig merges serve settings with precedence
+// CLI flag > env (already merged into cfg by the config loader) > config.yaml
+// server: > built-in defaults, then validates the result.
+func resolveServeAPIConfig(cfg *config.Config, flags *ServeFlags) (api.Config, error) {
+	apiCfg := api.DefaultConfig()
+
+	apiCfg.Host = flags.Host
+	if !flags.HostSet && strings.TrimSpace(cfg.Server.Host) != "" {
+		apiCfg.Host = strings.TrimSpace(cfg.Server.Host)
+	}
+	apiCfg.Port = flags.Port
+	if !flags.PortSet && cfg.Server.Port != 0 {
+		apiCfg.Port = cfg.Server.Port
+	}
+
+	switch {
+	case flags.AllowedOriginsSet:
+		apiCfg.AllowedOrigins = append([]string{}, flags.AllowedOrigins...)
+	case cfg.Server.AllowedOrigins != nil:
+		apiCfg.AllowedOrigins = append([]string{}, cfg.Server.AllowedOrigins...)
+	}
+
+	apiCfg.BearerToken = cfg.Server.APIToken
+	apiCfg.AllowInsecureRemote = flags.AllowInsecureRemote
+
+	if err := apiCfg.Validate(); err != nil {
+		return api.Config{}, err
+	}
+	return apiCfg, nil
 }
 
 const defaultServeShutdownTimeout = 30 * time.Second
@@ -81,6 +136,13 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 	defer logging.CloseLogFile()
 	slog.SetDefault(rootLogger)
 	logger := logging.WithSystem(rootLogger, "api")
+
+	// Resolve and validate API settings before opening storage or clients so a
+	// misconfigured bind (e.g. non-loopback without ITEMIZE_API_TOKEN) fails fast.
+	apiCfg, err := resolveServeAPIConfig(cfg, flags)
+	if err != nil {
+		return err
+	}
 
 	// Initialize storage
 	store, err := deps.openStorage(cfg.Storage.DatabasePath)
@@ -121,9 +183,6 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 	}
 
 	// Create API config
-	apiCfg := api.DefaultConfig()
-	apiCfg.Host = flags.Host
-	apiCfg.Port = flags.Port
 	apiCfg.OnFirstAPIRequest = func(routeGroup string) {
 		telemetry.CaptureCommand("serve_api", telemetry.CommandMeta{
 			Tags: map[string]string{"route_group": routeGroup},

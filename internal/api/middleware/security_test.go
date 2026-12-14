@@ -1,0 +1,316 @@
+package middleware_test
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/api/middleware"
+)
+
+func TestIsLoopbackRequestHost(t *testing.T) {
+	accept := []string{
+		"127.0.0.1", "127.0.0.1:8080", "127.1.2.3:1", "localhost", "LOCALHOST:65535",
+		"[::1]", "[::1]:8080", "[::ffff:127.0.0.1]:80",
+	}
+	for _, h := range accept {
+		assert.True(t, middleware.IsLoopbackRequestHost(h), "should accept %q", h)
+	}
+
+	reject := []string{
+		"", " ", "127.0.0.1 ", " 127.0.0.1", "127.0.0.1\t", "local host", "127.0.0.1\x00",
+		"localhost.", "localhost.:8080", "::1", "::1:8080", "127.0.0.1:0", "127.0.0.1:99999",
+		"127.0.0.1:", "127.0.0.1:+80", "127.0.0.1:-1", "127.0.0.1:80a", "127.0.0.1:080080",
+		"127.0.0.1@evil.example:8080", "evil.example@127.0.0.1", "127.0.0.1/evil",
+		"evil.example", "evil.example:8080", "10.0.0.1:8080", "100.64.1.2:8080", "host.ts.net:8080",
+		"[127.0.0.1]", "[::1", "[]", "[]:80", "[::1]x", "[::1]:", "[::1]:0", "[::1%25lo0]:80",
+		"127.0.0.1]", "[::1]:80:80", "l\u00f6calhost", "127.0.0.1?x", "127.0.0.1#x", "127.0.0.1\\x",
+	}
+	for _, h := range reject {
+		assert.False(t, middleware.IsLoopbackRequestHost(h), "should reject %q", h)
+	}
+}
+
+func TestLoopbackHost(t *testing.T) {
+	called := 0
+	h := middleware.LoopbackHost()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called++
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	t.Run("rejects DNS-rebound Host with 403 JSON before the handler runs", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		req.Host = "evil.example:8080"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusForbidden, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeForbidden, apiErr.Code)
+		assert.Equal(t, "host header not allowed", apiErr.Message)
+		assert.Zero(t, called)
+	})
+
+	t.Run("admits loopback Host", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		req.Host = "localhost:8080"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, 1, called)
+	})
+}
+
+// deadlineWriter records deadlines set through http.ResponseController.
+type deadlineWriter struct {
+	*httptest.ResponseRecorder
+	readDeadline, writeDeadline time.Time
+	readErr, writeErr           error
+}
+
+func (d *deadlineWriter) SetReadDeadline(t time.Time) error {
+	d.readDeadline = t
+	return d.readErr
+}
+
+func (d *deadlineWriter) SetWriteDeadline(t time.Time) error {
+	d.writeDeadline = t
+	return d.writeErr
+}
+
+func TestDeadlines(t *testing.T) {
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+
+	t.Run("sets read and write deadlines on supporting writers", func(t *testing.T) {
+		w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+		before := time.Now()
+		middleware.Deadlines(15*time.Second, 60*time.Second)(ok).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+
+		assert.Equal(t, http.StatusOK, w.Code)
+		assert.WithinDuration(t, before.Add(15*time.Second), w.readDeadline, time.Second)
+		assert.WithinDuration(t, before.Add(60*time.Second), w.writeDeadline, time.Second)
+	})
+
+	t.Run("zero durations leave deadlines untouched", func(t *testing.T) {
+		w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+		middleware.Deadlines(0, 0)(ok).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
+		assert.True(t, w.readDeadline.IsZero())
+		assert.True(t, w.writeDeadline.IsZero())
+	})
+
+	t.Run("tolerates writers without deadline support", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		middleware.Deadlines(time.Second, time.Second)(ok).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		assert.Equal(t, http.StatusOK, rec.Code)
+	})
+
+	for _, tc := range []struct {
+		name string
+		w    *deadlineWriter
+	}{
+		{"read deadline failure", &deadlineWriter{ResponseRecorder: httptest.NewRecorder(), readErr: errors.New("conn closed")}},
+		{"write deadline failure", &deadlineWriter{ResponseRecorder: httptest.NewRecorder(), writeErr: errors.New("conn closed")}},
+	} {
+		t.Run(tc.name+" returns 500 without running the handler", func(t *testing.T) {
+			called := false
+			h := middleware.Deadlines(time.Second, time.Second)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
+			h.ServeHTTP(tc.w, httptest.NewRequest(http.MethodGet, "/", nil))
+			assert.Equal(t, http.StatusInternalServerError, tc.w.Code)
+			assert.False(t, called)
+		})
+	}
+}
+
+func TestBearerAuth(t *testing.T) {
+	const token = "s3cr3t-token-0123456789"
+	called := 0
+	h := middleware.BearerAuth(token)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called++
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	serve := func(headers ...string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/orders?token="+token, nil)
+		for _, v := range headers {
+			req.Header.Add("Authorization", v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	t.Run("accepts valid bearer token with case-insensitive scheme", func(t *testing.T) {
+		for _, v := range []string{"Bearer " + token, "bearer " + token, "BEARER " + token} {
+			before := called
+			rec := serve(v)
+			assert.Equal(t, http.StatusOK, rec.Code, v)
+			assert.Equal(t, before+1, called)
+		}
+	})
+
+	rejects := map[string][]string{
+		"missing header (query-string token ignored)": nil,
+		"wrong token":             {"Bearer wrong-token-0123456789"},
+		"token prefix":            {"Bearer " + token[:len(token)-1]},
+		"token with suffix":       {"Bearer " + token + "x"},
+		"basic scheme":            {"Basic " + token},
+		"no scheme":               {token},
+		"empty token":             {"Bearer "},
+		"double space":            {"Bearer  " + token},
+		"trailing space":          {"Bearer " + token + " "},
+		"tab separator":           {"Bearer\t" + token},
+		"multiple headers":        {"Bearer " + token, "Bearer " + token},
+		"empty header":            {""},
+		"scheme only":             {"Bearer"},
+		"embedded tab in token":   {"Bearer " + token + "\tx"},
+		"embedded space in token": {"Bearer " + token + " x"},
+	}
+	for name, headers := range rejects {
+		t.Run("rejects "+name, func(t *testing.T) {
+			before := called
+			rec := serve(headers...)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+			assert.Equal(t, `Bearer realm="itemize"`, rec.Header().Get("WWW-Authenticate"))
+			assert.Equal(t, before, called)
+			assert.NotContains(t, rec.Body.String(), token)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeUnauthorized, apiErr.Code)
+			assert.Equal(t, "authentication required", apiErr.Message)
+		})
+	}
+}
+
+func TestNormalizeAllowedOrigins(t *testing.T) {
+	t.Run("nil stays nil and explicit empty stays non-nil empty", func(t *testing.T) {
+		got, err := middleware.NormalizeAllowedOrigins(nil)
+		require.NoError(t, err)
+		assert.Nil(t, got)
+
+		got, err = middleware.NormalizeAllowedOrigins([]string{})
+		require.NoError(t, err)
+		assert.NotNil(t, got)
+		assert.Empty(t, got)
+	})
+
+	t.Run("accepts and canonicalizes http, https, and custom app schemes", func(t *testing.T) {
+		got, err := middleware.NormalizeAllowedOrigins([]string{
+			"tauri://localhost",
+			"wails://wails.localhost",
+			"capacitor://localhost",
+			"https://ui.tailnet.ts.net",
+			"HTTPS://UI.Tailnet.TS.net:443",
+			"http://LocalHost:80",
+			"http://localhost:5173",
+			"https://example.com:8443",
+			"http://[::1]:80",
+			"http://[::1]:3000",
+			"  ",
+			" http://127.0.0.1:3000 ",
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"tauri://localhost",
+			"wails://wails.localhost",
+			"capacitor://localhost",
+			"https://ui.tailnet.ts.net",
+			"http://localhost",
+			"http://localhost:5173",
+			"https://example.com:8443",
+			"http://[::1]",
+			"http://[::1]:3000",
+			"http://127.0.0.1:3000",
+		}, got)
+	})
+
+	for _, bad := range []string{
+		"*", "https://*.example.com", "null", "NULL", "https://example.com/path", "https://example.com/",
+		"https://user:pass@example.com", "https://example.com?x=1", "https://example.com#frag",
+		"localhost:3000", "example.com", "https://", "://example.com", "1http://example.com",
+		"https://example.com:", "https://example.com:0", "https://example.com:70000", "https://exa mple.com",
+		"https://example.com:abc", "https://exa%41mple.com", `https://example.com\`, "mailto:me@example.com",
+	} {
+		t.Run("rejects "+bad, func(t *testing.T) {
+			_, err := middleware.NormalizeAllowedOrigins([]string{"http://localhost:3000", bad})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, middleware.ErrInvalidOrigin)
+		})
+	}
+}
+
+func TestDefaultAllowedOrigins_ReturnsFreshCopy(t *testing.T) {
+	a := middleware.DefaultAllowedOrigins()
+	a[0] = "https://mutated.example"
+	assert.Equal(t, []string{"http://localhost:3000", "http://localhost:5173"}, middleware.DefaultAllowedOrigins())
+	assert.Equal(t, middleware.DefaultAllowedOrigins(), middleware.DefaultCORSConfig().AllowedOrigins)
+}
+
+func TestCORS_VaryAndRouteAwarePreflight(t *testing.T) {
+	cfg := middleware.DefaultCORSConfig()
+	cfg.RouteExists = func(r *http.Request) bool { return r.URL.Path == "/api/orders" }
+	nextCalls := 0
+	h := middleware.CORS(cfg)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalls++
+		w.Header().Add("Vary", "Accept-Encoding")
+		http.NotFound(w, r)
+	}))
+
+	t.Run("allowed origin gets ACAO and Vary: Origin while preserving existing Vary", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		rec.Header().Add("Vary", "Accept")
+		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, "http://localhost:3000", rec.Header().Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, []string{"Accept", "Origin", "Accept-Encoding"}, rec.Header().Values("Vary"))
+	})
+
+	t.Run("Vary: Origin is emitted even without an Origin header", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/orders", nil))
+		assert.Contains(t, rec.Header().Values("Vary"), "Origin")
+		assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+	})
+
+	t.Run("OPTIONS for an existing route returns 204 with allow headers", func(t *testing.T) {
+		before := nextCalls
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodOptions, "/api/orders", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusNoContent, rec.Code)
+		assert.Equal(t, "http://localhost:3000", rec.Header().Get("Access-Control-Allow-Origin"))
+		assert.Equal(t, before, nextCalls)
+	})
+
+	t.Run("OPTIONS for an unknown route falls through without CORS allow headers", func(t *testing.T) {
+		before := nextCalls
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodOptions, "/does-not-exist", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusNotFound, rec.Code)
+		assert.Equal(t, before+1, nextCalls)
+		for _, hdr := range []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Methods", "Access-Control-Allow-Headers", "Access-Control-Allow-Credentials"} {
+			assert.Empty(t, rec.Header().Get(hdr), hdr)
+		}
+	})
+
+	t.Run("empty allowlist emits no Vary", func(t *testing.T) {
+		empty := middleware.CORS(middleware.CORSConfig{AllowedOrigins: []string{}})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		req.Header.Set("Origin", "http://localhost:3000")
+		empty.ServeHTTP(rec, req)
+		assert.Empty(t, rec.Header().Values("Vary"))
+		assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
+	})
+}

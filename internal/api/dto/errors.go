@@ -18,6 +18,7 @@ const (
 	ErrCodeMethodNotAllowed     = "method_not_allowed"
 	ErrCodeBadRequest           = "bad_request"
 	ErrCodeForbidden            = "forbidden"
+	ErrCodeUnauthorized         = "unauthorized"
 	ErrCodeUnsupportedMediaType = "unsupported_media_type"
 	ErrCodePayloadTooLarge      = "payload_too_large"
 	ErrCodeInternalError        = "internal_error"
@@ -55,6 +56,11 @@ func BadRequestError(message string) APIError {
 // ForbiddenError creates a forbidden error response.
 func ForbiddenError(message string) APIError {
 	return NewAPIError(ErrCodeForbidden, message)
+}
+
+// UnauthorizedError creates an unauthorized (401) error response.
+func UnauthorizedError(message string) APIError {
+	return NewAPIError(ErrCodeUnauthorized, message)
 }
 
 // UnsupportedMediaTypeError creates an unsupported media type error response.

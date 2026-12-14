@@ -81,8 +81,12 @@ Doctor Flags:
   -exclude list    Skip checks (e.g. walmart,amazon:old)
 
 Serve Flags:
-  -host string     Host address to bind to (default "127.0.0.1")
-  -port int        Port to listen on (default 8080)
+  -host string     Host address to bind to (default "127.0.0.1"; overrides server.host)
+  -port int        Port to listen on (default 8080; overrides server.port)
+  -allowed-origins list
+                  Comma-separated CORS origins; replaces defaults, "" disables
+  -allow-insecure-remote
+                  Allow a non-loopback -host without ITEMIZE_API_TOKEN (unauthenticated)
   -verbose         Verbose output
 
 Sync Flags:
@@ -153,6 +157,8 @@ const envHelp = `Environment Variables:
   ITEMIZE_DISABLE_KEYCHAIN     Set to 1 to skip OS keyring and use file credential store
   ITEMIZE_CREDENTIALS_FILE     Override fallback credentials file path (default ~/.itemize/credentials.json)
   ITEMIZE_AUTH_DIR             Override auth metadata directory (default ~/.itemize/auth)
+  ITEMIZE_API_TOKEN            Bearer token for 'itemize serve' /api/* (required for non-loopback -host)
+  ITEMIZE_API_ALLOWED_ORIGINS  Comma-separated CORS origins for 'itemize serve' (replaces defaults)
   ITEMIZE_NO_TELEMETRY         Set to 1 to disable anonymous usage telemetry
 
 Provider-Specific Environment Variables:

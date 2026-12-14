@@ -12,6 +12,34 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-14: `itemize serve` DNS rebinding, CORS edge cases, unauthenticated remote binds, and SSE-hostile timeouts (issue #292)
+
+**Description:** Live QA of `itemize serve` found four transport and security gaps:
+1. Nothing validated the `Host` header. A DNS-rebound `Host: evil.example:<port>` read `/api/orders` and passed `POST /api/sync` CSRF checks with a same-origin `Origin`.
+2. `Vary: Origin` was never sent. `OPTIONS /does-not-exist` returned `204` with `Access-Control-Allow-*` headers. Allowed origins were hardcoded to `localhost:3000`/`5173`.
+3. A non-loopback `-host` only logged a warning and served `/api/*` without authentication.
+4. Server-wide `ReadTimeout`/`WriteTimeout` of 15s would kill SSE streams and slow Monarch `/api/transactions` calls.
+
+**Test Case:**
+- `internal/api/middleware/security_test.go`: `TestIsLoopbackRequestHost`, `TestLoopbackHost`, `TestDeadlines`, `TestBearerAuth`, `TestNormalizeAllowedOrigins`, `TestCORS_VaryAndRouteAwarePreflight`.
+- `internal/api/server_security_test.go`: `TestServer_DNSRebindingGuard`, `TestServer_CORSRouteAwarePreflightAndVary`, `TestServer_BearerAuthRemoteBrowserFlow`, `TestServer_ConfigErrorsClassifyAsConfigTelemetry`.
+- `internal/api/server_security_internal_test.go`: `TestConfig_Validate`, `TestServer_Start_FailsClosedBeforeListen` (listen spy count 0), `TestServer_SSEStreamingOverRealTCP` (real `Server.Start()` listener).
+- `internal/cli/serve_security_test.go` and `internal/infrastructure/config/server_config_test.go`: flag > env > `config.yaml` > default precedence, including the explicit-empty origin lists.
+
+**Root Cause:** The router had no `Host` middleware. CORS short-circuited every `OPTIONS` and skipped `Vary`. `api.Config` had no token or fail-closed bind check. `http.Server` used fixed read and write timeouts instead of per-route deadlines.
+
+**Fix Applied:**
+- Added `middleware.LoopbackHost` and `IsLoopbackRequestHost` (strict RFC 3986 parsing that reuses `httpsec.IsLoopbackHost`), active on loopback binds only.
+- CORS now sends `Vary: Origin` and checks routes on `OPTIONS` (`chi.Mux.Match` with a fresh route context). Configurable origins go through `NormalizeAllowedOrigins`.
+- Added `middleware.BearerAuth`, which compares SHA-256 digests in constant time and is fed by `ITEMIZE_API_TOKEN` / `server.api_token`.
+- Added the `ErrInsecureNonLoopbackBind` and `ErrInvalidConfig` checks, which run before listen.
+- `http.Server` now uses `ReadHeaderTimeout: 10s` with no read or write timeout, and `middleware.Deadlines` applies per-route deadlines.
+- Router tests now build loopback requests instead of using `httptest`'s default `example.com` host.
+
+**Reference:** #292.
+
+---
+
 ### 2026-12-14: `itemize serve` shutdown abandons active sync jobs, default account mismatch, nil-logger panics, and unsorted job lists (issue #291)
 
 **Description:** Live QA of `itemize serve` surfaced five defects:

@@ -1,14 +1,31 @@
 package middleware
 
 import (
+	"errors"
+	"fmt"
+	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
 )
 
+// ErrInvalidOrigin is returned by NormalizeAllowedOrigins for an origin that is
+// not a plain scheme://host[:port] value.
+var ErrInvalidOrigin = errors.New("invalid allowed origin")
+
+// DefaultAllowedOrigins returns the built-in local development UI origins. It
+// returns a fresh slice on each call so callers cannot mutate a shared default.
+func DefaultAllowedOrigins() []string {
+	return []string{"http://localhost:3000", "http://localhost:5173"}
+}
+
 // CORSConfig holds CORS configuration.
 type CORSConfig struct {
+	// AllowedOrigins must already be normalized (see NormalizeAllowedOrigins);
+	// request Origin values are compared exactly.
 	AllowedOrigins []string
 	AllowedMethods []string
 	AllowedHeaders []string
@@ -16,15 +33,107 @@ type CORSConfig struct {
 	// origins are admitted on state-changing requests without emitting cross-origin
 	// CORS response headers.
 	SameOrigin func() string
+	// RouteExists optionally reports whether any non-OPTIONS route matches the
+	// request path. When it returns false, OPTIONS requests fall through to the
+	// router (404, or 401 behind auth) instead of a CORS 204 with allow headers.
+	RouteExists func(r *http.Request) bool
 }
 
 // DefaultCORSConfig returns sensible defaults for local development.
 func DefaultCORSConfig() CORSConfig {
 	return CORSConfig{
-		AllowedOrigins: []string{"http://localhost:3000", "http://localhost:5173"},
+		AllowedOrigins: DefaultAllowedOrigins(),
 		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
 	}
+}
+
+var originSchemePattern = regexp.MustCompile(`^[a-z][a-z0-9+.-]*$`)
+
+// NormalizeAllowedOrigins validates and canonicalizes configured CORS origins.
+// Each entry must be scheme://host[:port] (http, https, or a custom desktop or
+// mobile scheme such as tauri:// or wails://) with no userinfo, path, query, or
+// fragment. Wildcards and "null" are rejected. Scheme and host are lowercased,
+// default ports (:80 for http, :443 for https) are stripped, blank entries are
+// skipped, and duplicates are removed. A non-nil input always yields a non-nil
+// result so an explicit empty list stays distinguishable from "unset".
+func NormalizeAllowedOrigins(origins []string) ([]string, error) {
+	if origins == nil {
+		return nil, nil
+	}
+	out := make([]string, 0, len(origins))
+	seen := make(map[string]bool, len(origins))
+	for _, raw := range origins {
+		o := strings.TrimSpace(raw)
+		if o == "" {
+			continue
+		}
+		norm, err := normalizeOrigin(o)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	return out, nil
+}
+
+func normalizeOrigin(o string) (string, error) {
+	invalid := func(reason string) error {
+		return fmt.Errorf("%w %q: %s", ErrInvalidOrigin, o, reason)
+	}
+	if strings.Contains(o, "*") {
+		return "", invalid("wildcards are not allowed")
+	}
+	if strings.EqualFold(o, "null") {
+		return "", invalid(`"null" is not allowed`)
+	}
+	for i := 0; i < len(o); i++ {
+		if o[i] <= 0x20 || o[i] >= 0x7f {
+			return "", invalid("must not contain whitespace, control, or non-ASCII characters")
+		}
+	}
+	if strings.ContainsAny(o, "?#") {
+		return "", invalid("must not contain a query or fragment")
+	}
+	if strings.ContainsAny(o, `%\`) {
+		return "", invalid("must not contain percent-encoding or backslashes")
+	}
+	u, err := url.Parse(o)
+	if err != nil {
+		return "", invalid("not a valid URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if !originSchemePattern.MatchString(scheme) || u.Opaque != "" {
+		return "", invalid("must be scheme://host[:port]")
+	}
+	if u.User != nil {
+		return "", invalid("must not contain userinfo")
+	}
+	if u.Path != "" || u.RawPath != "" {
+		return "", invalid("must not contain a path (including a trailing slash)")
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" {
+		return "", invalid("missing host")
+	}
+	port := u.Port()
+	if strings.HasSuffix(u.Host, ":") || (port != "" && !validPort(port)) {
+		return "", invalid("port must be 1-65535")
+	}
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	host := hostname
+	if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+	if port != "" {
+		host = net.JoinHostPort(hostname, port)
+	}
+	return scheme + "://" + host, nil
 }
 
 // CORS handles CORS headers and blocks state-changing requests (methods other
@@ -42,12 +151,23 @@ func CORS(cfg CORSConfig) func(http.Handler) http.Handler {
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if len(allowedOrigins) > 0 {
+				// Responses differ by Origin whenever an allowlist exists, so shared
+				// caches must key on it. Add (never Set) preserves existing values.
+				w.Header().Add("Vary", "Origin")
+			}
+
 			origins := r.Header.Values("Origin")
 			origin := ""
 			originAllowed := false
 			if len(origins) == 1 && origins[0] != "" {
 				origin = origins[0]
 				originAllowed = allowedOrigins[origin]
+			}
+
+			if r.Method == http.MethodOptions && cfg.RouteExists != nil && !cfg.RouteExists(r) {
+				next.ServeHTTP(w, r)
+				return
 			}
 
 			if originAllowed {

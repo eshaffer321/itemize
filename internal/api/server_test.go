@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -33,10 +34,19 @@ func newTestServer(t *testing.T) (*api.Server, *storage.MockRepository) {
 	return server, repo
 }
 
+// newLoopbackRequest builds a router test request addressed to the default
+// loopback bind. httptest.NewRequest defaults Host to example.com, which the
+// DNS-rebinding guard (middleware.LoopbackHost) correctly rejects.
+func newLoopbackRequest(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.Host = "127.0.0.1:8080"
+	return req
+}
+
 func TestServer_HealthEndpoint(t *testing.T) {
 	server, _ := newTestServer(t)
 
-	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req := newLoopbackRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 
 	server.Router().ServeHTTP(rec, req)
@@ -59,7 +69,7 @@ func TestServer_OrdersEndpoints(t *testing.T) {
 			Status:    "success",
 		})
 
-		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		req := newLoopbackRequest(http.MethodGet, "/api/orders", nil)
 		rec := httptest.NewRecorder()
 
 		server.Router().ServeHTTP(rec, req)
@@ -81,7 +91,7 @@ func TestServer_OrdersEndpoints(t *testing.T) {
 			Status:    "success",
 		})
 
-		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-123", nil)
+		req := newLoopbackRequest(http.MethodGet, "/api/orders/ORDER-123", nil)
 		rec := httptest.NewRecorder()
 
 		server.Router().ServeHTTP(rec, req)
@@ -97,7 +107,7 @@ func TestServer_OrdersEndpoints(t *testing.T) {
 	t.Run("GET /api/orders/:id returns 404 for missing order", func(t *testing.T) {
 		server, _ := newTestServer(t)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/orders/MISSING", nil)
+		req := newLoopbackRequest(http.MethodGet, "/api/orders/MISSING", nil)
 		rec := httptest.NewRecorder()
 
 		server.Router().ServeHTTP(rec, req)
@@ -118,7 +128,7 @@ func TestServer_ItemsEndpoints(t *testing.T) {
 			},
 		})
 
-		req := httptest.NewRequest(http.MethodGet, "/api/items/search?q=milk", nil)
+		req := newLoopbackRequest(http.MethodGet, "/api/items/search?q=milk", nil)
 		rec := httptest.NewRecorder()
 
 		server.Router().ServeHTTP(rec, req)
@@ -134,7 +144,7 @@ func TestServer_ItemsEndpoints(t *testing.T) {
 	t.Run("GET /api/items/search returns 400 without query", func(t *testing.T) {
 		server, _ := newTestServer(t)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/items/search", nil)
+		req := newLoopbackRequest(http.MethodGet, "/api/items/search", nil)
 		rec := httptest.NewRecorder()
 
 		server.Router().ServeHTTP(rec, req)
@@ -149,7 +159,7 @@ func TestServer_RunsEndpoints(t *testing.T) {
 		runID, _ := repo.StartSyncRun("walmart", 14, false)
 		_ = repo.CompleteSyncRun(runID, 10, 8, 1, 1)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/runs", nil)
+		req := newLoopbackRequest(http.MethodGet, "/api/runs", nil)
 		rec := httptest.NewRecorder()
 
 		server.Router().ServeHTTP(rec, req)
@@ -167,7 +177,7 @@ func TestServer_RunsEndpoints(t *testing.T) {
 		runID, _ := repo.StartSyncRun("walmart", 14, false)
 		_ = repo.CompleteSyncRun(runID, 10, 8, 1, 1)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/runs/1", nil)
+		req := newLoopbackRequest(http.MethodGet, "/api/runs/1", nil)
 		rec := httptest.NewRecorder()
 
 		server.Router().ServeHTTP(rec, req)
@@ -185,7 +195,7 @@ func TestServer_CORS(t *testing.T) {
 	server, _ := newTestServer(t)
 
 	t.Run("sets CORS headers for allowed origin", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodGet, "/health", nil)
+		req := newLoopbackRequest(http.MethodGet, "/health", nil)
 		req.Header.Set("Origin", "http://localhost:3000")
 		rec := httptest.NewRecorder()
 
@@ -195,7 +205,7 @@ func TestServer_CORS(t *testing.T) {
 	})
 
 	t.Run("handles OPTIONS preflight", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodOptions, "/api/orders", nil)
+		req := newLoopbackRequest(http.MethodOptions, "/api/orders", nil)
 		req.Header.Set("Origin", "http://localhost:3000")
 		rec := httptest.NewRecorder()
 
@@ -223,12 +233,12 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 
 		// /health does not trigger.
 		rec := httptest.NewRecorder()
-		server.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		server.Router().ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/health", nil))
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.Empty(t, groups)
 
 		// OPTIONS preflight does not trigger.
-		reqOpt := httptest.NewRequest(http.MethodOptions, "/api/orders", nil)
+		reqOpt := newLoopbackRequest(http.MethodOptions, "/api/orders", nil)
 		reqOpt.Header.Set("Origin", "http://localhost:3000")
 		recOpt := httptest.NewRecorder()
 		server.Router().ServeHTTP(recOpt, reqOpt)
@@ -236,12 +246,12 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 
 		// First real /api/* request fires once with safe route group (no IDs/queries).
 		rec1 := httptest.NewRecorder()
-		server.Router().ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-123", nil))
+		server.Router().ServeHTTP(rec1, newLoopbackRequest(http.MethodGet, "/api/orders/ORDER-123", nil))
 		assert.Equal(t, []string{"orders"}, groups)
 
 		// Second /api/* request does not fire again.
 		rec2 := httptest.NewRecorder()
-		server.Router().ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/items/search?q=milk", nil))
+		server.Router().ServeHTTP(rec2, newLoopbackRequest(http.MethodGet, "/api/items/search?q=milk", nil))
 		assert.Equal(t, []string{"orders"}, groups)
 	})
 
@@ -267,7 +277,7 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 				got = group
 			})
 			rec := httptest.NewRecorder()
-			server.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			server.Router().ServeHTTP(rec, newLoopbackRequest(http.MethodGet, tc.path, nil))
 			assert.Equal(t, tc.want, got, "path %s", tc.path)
 		}
 	})
@@ -286,7 +296,7 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				rec := httptest.NewRecorder()
-				server.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/orders", nil))
+				server.Router().ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/api/orders", nil))
 			}()
 		}
 		wg.Wait()
@@ -322,7 +332,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 		cfg.Port = 8085
 		server := api.NewServer(cfg, repo, svc, nil, logger)
 
-		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+		req := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
 		req.Header.Set("Origin", "https://evil.example")
 		req.Header.Set("Content-Type", "text/plain")
 		rec := httptest.NewRecorder()
@@ -342,7 +352,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 			return nil, errors.New("should not run")
 		})
 
-		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+		req := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
 		req.Header.Set("Content-Type", "text/plain")
 		rec := httptest.NewRecorder()
 
@@ -373,7 +383,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 		})
 
 		// Start legitimate same-origin loopback sync.
-		startReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		startReq := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
 		startReq.Header.Set("Origin", "http://127.0.0.1:8085")
 		startReq.Header.Set("Content-Type", "application/json")
 		startRec := httptest.NewRecorder()
@@ -385,7 +395,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 		<-started
 
 		// Cross-origin DELETE must be rejected with 403 and leave the job running.
-		delReq := httptest.NewRequest(http.MethodDelete, "/api/sync/"+startResp.JobID, nil)
+		delReq := newLoopbackRequest(http.MethodDelete, "/api/sync/"+startResp.JobID, nil)
 		delReq.Header.Set("Origin", "https://evil.example")
 		delRec := httptest.NewRecorder()
 		server.Router().ServeHTTP(delRec, delReq)
@@ -419,7 +429,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 					return nil, errors.New("done")
 				})
 
-				req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+				req := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
 				req.Header.Set("Origin", tc.origin)
 				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
 				req.Header.Set("Content-Type", "application/json")
@@ -446,7 +456,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 
 		for _, alias := range []string{"http://[::1]:8085", "http://localhost:8085"} {
 			t.Run(alias, func(t *testing.T) {
-				req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+				req := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
 				req.Header.Set("Origin", alias)
 				req.Header.Set("Content-Type", "application/json")
 				rec := httptest.NewRecorder()
@@ -466,13 +476,13 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 			return nil, errors.New("unused")
 		})
 
-		badReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"nope","dry_run":true}`))
+		badReq := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"nope","dry_run":true}`))
 		badReq.Header.Set("Content-Type", "application/json")
 		badRec := httptest.NewRecorder()
 		server.Router().ServeHTTP(badRec, badReq)
 		assert.Equal(t, http.StatusBadRequest, badRec.Code)
 
-		delReq := httptest.NewRequest(http.MethodDelete, "/api/sync/missing-job", nil)
+		delReq := newLoopbackRequest(http.MethodDelete, "/api/sync/missing-job", nil)
 		delRec := httptest.NewRecorder()
 		server.Router().ServeHTTP(delRec, delReq)
 		assert.Equal(t, http.StatusNotFound, delRec.Code)
@@ -560,7 +570,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 				})
 				srv := api.NewServer(api.Config{Host: tc.host, Port: tc.port}, repo, svc, nil, logger)
 
-				rejReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
+				rejReq := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
 				rejReq.Header.Set("Origin", tc.rejectedOrigin)
 				rejReq.Header.Set("Content-Type", "application/json")
 				rejRec := httptest.NewRecorder()
@@ -569,7 +579,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 				assert.Empty(t, rejRec.Header().Get("Access-Control-Allow-Origin"))
 
 				if tc.allowedOrigin != "" {
-					okReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+					okReq := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
 					okReq.Header.Set("Origin", tc.allowedOrigin)
 					okReq.Header.Set("Content-Type", "application/json")
 					okRec := httptest.NewRecorder()
@@ -644,7 +654,7 @@ func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
 		server, _ := newTestServer(t)
 
 		for _, path := range []string{"/does-not-exist", "/api/does-not-exist"} {
-			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req := newLoopbackRequest(http.MethodGet, path, nil)
 			rec := httptest.NewRecorder()
 			server.Router().ServeHTTP(rec, req)
 
@@ -669,7 +679,7 @@ func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
 			{http.MethodPut, "/api/stats"},
 			{http.MethodPost, "/health"},
 		} {
-			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req := newLoopbackRequest(tc.method, tc.path, nil)
 			rec := httptest.NewRecorder()
 			server.Router().ServeHTTP(rec, req)
 
@@ -683,14 +693,14 @@ func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
 		}
 
 		// Disallowed Origin on POST /api/orders still returns 403 from CORS middleware.
-		corsReq := httptest.NewRequest(http.MethodPost, "/api/orders", nil)
+		corsReq := newLoopbackRequest(http.MethodPost, "/api/orders", nil)
 		corsReq.Header.Set("Origin", "https://evil.example")
 		corsRec := httptest.NewRecorder()
 		server.Router().ServeHTTP(corsRec, corsReq)
 		assert.Equal(t, http.StatusForbidden, corsRec.Code)
 
 		// OPTIONS /api/orders still returns 204.
-		optReq := httptest.NewRequest(http.MethodOptions, "/api/orders", nil)
+		optReq := newLoopbackRequest(http.MethodOptions, "/api/orders", nil)
 		optReq.Header.Set("Origin", "http://localhost:3000")
 		optReq.Header.Set("Access-Control-Request-Method", http.MethodGet)
 		optRec := httptest.NewRecorder()
@@ -706,7 +716,7 @@ func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
 			panic("router-boom")
 		})
 
-		req := httptest.NewRequest(http.MethodGet, "/api/panic-test", nil)
+		req := newLoopbackRequest(http.MethodGet, "/api/panic-test", nil)
 		rec := httptest.NewRecorder()
 		srv.Router().ServeHTTP(rec, req)
 

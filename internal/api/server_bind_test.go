@@ -144,10 +144,10 @@ func TestServer_Start_BindAddressAndNonLoopbackWarning(t *testing.T) {
 		assert.NotContains(t, logBuf.String(), "level=WARN")
 	})
 
-	t.Run("non-loopback 0.0.0.0 logs warning about unauthenticated binding", func(t *testing.T) {
+	t.Run("non-loopback 0.0.0.0 with -allow-insecure-remote logs warning about unauthenticated binding", func(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-		srv := NewServer(Config{Host: "0.0.0.0", Port: 8085}, storage.NewMockRepository(), nil, nil, logger)
+		srv := NewServer(Config{Host: "0.0.0.0", Port: 8085, AllowInsecureRemote: true}, storage.NewMockRepository(), nil, nil, logger)
 
 		var gotNetwork, gotAddr string
 		srv.listen = func(network, address string) (net.Listener, error) {
