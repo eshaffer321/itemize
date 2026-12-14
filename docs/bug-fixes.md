@@ -40,6 +40,25 @@ Each bug fix entry should include:
 
 ---
 
+### 2026-12-14: CLI fixtures inherit shell credentials (issue #253)
+
+Doctor's invalid OpenAI URL check could select OpenRouter when `OPENROUTER_API_KEY` was exported. An inherited `CATEGORIZER_PROVIDER` could change telemetry's backend or prevent the Target dry run from reaching the missing `session-wife.json` check. An exported `MONARCH_COOKIE` also changed offline Doctor's credential source without affecting its summary counts. Five Home Depot fixtures loaded unrelated credentials through `config.LoadFromEnv()`.
+
+**Test cases that reproduce the bug**
+
+- `TestRunDoctorCommand_ZeroAPIKeyLLMBackends/invalid_OPENAI_BASE_URL_and_unknown_provider_surface_FixHint_through_doctor` with `OPENROUTER_API_KEY=fake`.
+- `TestRouter_UpgradedTelemetry/sync_and_single-provider_populate_SyncMeta_feature_and_backend_flags` and `TestBuildSyncTelemetryMeta/env_fallbacks,_disabled_cache,_and_amazon/target_owner_resolution` with `CATEGORIZER_PROVIDER=invalid-fixture`.
+- `TestServeAndTargetProviderAccountWiring/defaultRunProviderSync_resolves_blank_Target_account_before_provider_creation` with `CATEGORIZER_PROVIDER=invalid-fixture`.
+- `TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken` with `MONARCH_COOKIE='session_id=synthetic; csrftoken=fake'`.
+
+The affected Doctor, telemetry, and serve tests now use the shared LLM environment and credential-store isolation helper before setting fixture values. Offline Doctor clears the inherited cookie and checks that the decoded Monarch result reports `source: config`. Home Depot tests construct configuration in memory.
+
+The original assertions and the new Monarch source assertion passed in three clean runs and failed in three runs with their corresponding synthetic overrides before the fix. Both environments passed afterward. The intentional cookie-shadow warning, Home Depot fixtures, and full CLI suite with fake Gemini, OpenAI, and Anthropic keys also passed.
+
+**Commit reference** [e169b39](https://github.com/eshaffer321/itemize/commit/e169b3920c29d9474592bca258463efa03ef50d9) (issue #253).
+
+---
+
 ### 2026-12-14: `itemize serve` shutdown abandons active sync jobs, default account mismatch, nil-logger panics, and unsorted job lists (issue #291)
 
 **Description:** Live QA of `itemize serve` surfaced five defects:

@@ -1564,12 +1564,7 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 	})
 
 	t.Run("sync and single-provider populate SyncMeta feature and backend flags", func(t *testing.T) {
-		t.Setenv("OPENAI_API_KEY", "")
-		t.Setenv("OPENAI_APIKEY", "")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
+		clearCLIAuthLLMEnv(t)
 		t.Setenv("MONARCH_SYNC_TAG", "")
 
 		cfg := &config.Config{
@@ -1657,15 +1652,9 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 }
 
 func TestBuildSyncTelemetryMeta(t *testing.T) {
-	t.Run("nil config falls back cleanly", func(t *testing.T) {
-		t.Setenv("OPENAI_API_KEY", "")
-		t.Setenv("OPENAI_APIKEY", "")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
-		t.Setenv("MONARCH_SYNC_TAG", "")
+	clearCLIAuthLLMEnv(t)
 
+	t.Run("nil config falls back cleanly", func(t *testing.T) {
 		meta := buildSyncTelemetryMeta(nil, "single", "walmart", "", SyncFlags{})
 		assert.Equal(t, telemetry.SyncMeta{
 			Invocation:   "single",
@@ -1676,10 +1665,6 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 
 	t.Run("env fallbacks, disabled cache, and amazon/target owner resolution", func(t *testing.T) {
 		t.Setenv("OPENAI_API_KEY", "sk-openai-test")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
 		t.Setenv("MONARCH_SYNC_TAG", "itemized")
 
 		disabled := false
@@ -1712,8 +1697,6 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 	})
 
 	t.Run("selects claude-cli and falls back to unknown on invalid provider", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
-
 		cliMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
 		}, "single", "walmart", "", SyncFlags{})

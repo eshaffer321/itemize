@@ -15,7 +15,7 @@ import (
 
 func TestNewHomeDepotProvider_ErrorsOmitCookiePath(t *testing.T) {
 	secretDir := filepath.Join(t.TempDir(), "secret-username")
-	cfg := config.LoadFromEnv()
+	cfg := &config.Config{}
 	cfg.Providers.HomeDepot.CookieFile = filepath.Join(secretDir, "cookies.json")
 
 	_, err := NewHomeDepotProviderWithLogger(cfg, nil)
@@ -27,7 +27,7 @@ func TestNewHomeDepotProvider_ErrorsOmitCookiePath(t *testing.T) {
 func TestNewHomeDepotProvider_InvalidCookieContentOmitted(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "cookies.json")
 	require.NoError(t, os.WriteFile(path, []byte(`{"not":"SECRET-COOKIE-VALUE"`), 0o600))
-	cfg := config.LoadFromEnv()
+	cfg := &config.Config{}
 	cfg.Providers.HomeDepot.CookieFile = path
 
 	_, err := NewHomeDepotProviderWithLogger(cfg, nil)
@@ -37,7 +37,7 @@ func TestNewHomeDepotProvider_InvalidCookieContentOmitted(t *testing.T) {
 }
 
 func TestNewHomeDepotProvider_InvalidRateLimit(t *testing.T) {
-	cfg := config.LoadFromEnv()
+	cfg := &config.Config{}
 	cfg.Providers.HomeDepot.RateLimit = "soon"
 	_, err := NewHomeDepotProviderWithLogger(cfg, nil)
 	require.Error(t, err)
@@ -46,8 +46,7 @@ func TestNewHomeDepotProvider_InvalidRateLimit(t *testing.T) {
 
 func TestHasHomeDepotCredentials_UsesConfiguredCookieFile(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("HOMEDEPOT_COOKIE_FILE", "")
-	cfg := config.LoadFromEnv()
+	cfg := &config.Config{}
 	ok, detail := HasHomeDepotCredentials(cfg)
 	assert.False(t, ok)
 	assert.Contains(t, detail, filepath.Join("~", ".homedepot-api", "cookies.json"))
@@ -64,7 +63,7 @@ func TestServeProviderFactory_IncludesHomeDepot(t *testing.T) {
 	_, ok := factory["homedepot"]
 	assert.True(t, ok, "POST /api/sync with provider=homedepot must be accepted")
 
-	cfg := config.LoadFromEnv()
+	cfg := &config.Config{}
 	cfg.Providers.HomeDepot.CookieFile = filepath.Join(t.TempDir(), "missing.json")
 	_, err := factory["homedepot"](context.Background(), cfg, "", false)
 	require.Error(t, err)

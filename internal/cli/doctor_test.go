@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -81,6 +82,7 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 	t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 	t.Setenv("COSTCO_EMAIL", "")
+	t.Setenv("MONARCH_COOKIE", "")
 	clearCLIAuthLLMEnv(t)
 
 	// Save an EXPIRED Target access token and verify doctor reports WARN without rotating or sleeping!
@@ -128,6 +130,11 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 	assert.Equal(t, 1, decoded.Summary.Warn)    // Target (default) expired access token
 	assert.Equal(t, 4, decoded.Summary.Skipped) // Costco, Walmart, Amazon, Home Depot not configured
 	assert.Equal(t, 0, decoded.Summary.Failed)
+	monarchIndex := slices.IndexFunc(decoded.Checks, func(check doctor.CheckResult) bool {
+		return check.Key == targets.CoreMonarch
+	})
+	require.NotEqual(t, -1, monarchIndex, "offline report must include the Monarch check")
+	assert.Contains(t, decoded.Checks[monarchIndex].Detail, "source: config")
 
 	// 3. Seed a stale unmatched order in SQLite and verify offline doctor warns on Storage!
 	st, err := storage.NewStorage(dbPath)
@@ -157,18 +164,9 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 }
 
 func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
-	t.Run("custom OPENAI_BASE_URL online and offline without API key", func(t *testing.T) {
-		t.Setenv("OPENAI_API_KEY", "")
-		t.Setenv("OPENAI_APIKEY", "")
-		t.Setenv("OPENAI_BASE_URL", "")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
-		t.Setenv("AGY_CLI_BINARY", "")
-		t.Setenv("AGY_CLI_MODEL", "")
-		t.Setenv("CATEGORIZER_PROVIDER", "")
+	clearCLIAuthLLMEnv(t)
 
+	t.Run("custom OPENAI_BASE_URL online and offline without API key", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/v1/models", r.URL.Path)
 			assert.Empty(t, r.Header.Get("Authorization"))
@@ -208,10 +206,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 	})
 
 	t.Run("claude-cli missing binary fails offline and online", func(t *testing.T) {
-		if runtime.GOOS != "windows" {
-			clearCLIAuthLLMEnv(t)
-		}
-		t.Setenv("CATEGORIZER_PROVIDER", "")
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
 			ClaudeCLI:   config.ClaudeCLIConfig{Binary: filepath.Join(t.TempDir(), "does-not-exist-claude")},
@@ -234,8 +228,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("shell script test skipped on windows")
 		}
-		clearCLIAuthLLMEnv(t)
-		t.Setenv("CATEGORIZER_PROVIDER", "")
 		fakeBin := filepath.Join(t.TempDir(), "fake-claude")
 		script := "#!/bin/sh\nprintf '{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}\\n'\n"
 		require.NoError(t, os.WriteFile(fakeBin, []byte(script), 0700))
@@ -269,7 +261,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("file-backed credential fallback is unsupported on windows")
 		}
-		clearCLIAuthLLMEnv(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
 			AgyCLI:      config.AgyCLIConfig{Binary: filepath.Join(t.TempDir(), "does-not-exist-agy")},
@@ -292,8 +283,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("shell script test skipped on windows")
 		}
-		clearCLIAuthLLMEnv(t)
-
 		fakeSignedIn := filepath.Join(t.TempDir(), "fake-agy-in")
 		require.NoError(t, os.WriteFile(fakeSignedIn, []byte("#!/bin/sh\nprintf 'Signed in as doctor.secret@example.com\\n'\nexit 0\n"), 0o700))
 
@@ -341,19 +330,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 	})
 
 	t.Run("invalid OPENAI_BASE_URL and unknown provider surface FixHint through doctor", func(t *testing.T) {
-		t.Setenv("OPENAI_API_KEY", "")
-		t.Setenv("OPENAI_APIKEY", "")
-		t.Setenv("OPENAI_BASE_URL", "")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
-		t.Setenv("AGY_CLI_BINARY", "")
-		t.Setenv("AGY_CLI_MODEL", "")
-		t.Setenv("CATEGORIZER_PROVIDER", "")
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
-		t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
-
 		var out bytes.Buffer
 		badURLReport, err := RunDoctorCommand(context.Background(), &config.Config{
 			OpenAI: config.OpenAIConfig{BaseURL: "localhost:11434/v1"},
@@ -385,18 +361,7 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("file-backed credential fallback is unsupported on windows")
 		}
-		t.Setenv("OPENAI_API_KEY", "")
-		t.Setenv("OPENAI_APIKEY", "")
-		t.Setenv("OPENAI_BASE_URL", "")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
-		t.Setenv("AGY_CLI_BINARY", "")
-		t.Setenv("AGY_CLI_MODEL", "")
-		t.Setenv("CATEGORIZER_PROVIDER", "")
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
 
 		require.NoError(t, os.WriteFile(credPath, []byte(`{
@@ -427,16 +392,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("file-backed credential fallback is unsupported on windows")
 		}
-		for _, k := range []string{
-			"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
-			"CHATGPT_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
-			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
-			"GEMINI_API_KEY", "GEMINI_MODEL",
-			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
-			"AGY_CLI_BINARY", "AGY_CLI_MODEL",
-		} {
-			t.Setenv(k, "")
-		}
 
 		var keyStatusCode atomic.Int32
 		keyStatusCode.Store(http.StatusOK)
@@ -456,7 +411,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		defer srv.Close()
 
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
 		require.NoError(t, os.WriteFile(credPath, []byte(`{
   "active_provider": "openrouter",
@@ -513,16 +467,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("file-backed credential fallback is unsupported on windows")
 		}
-		for _, k := range []string{
-			"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
-			"CHATGPT_MODEL", "OPENROUTER_API_KEY", "OPENROUTER_MODEL",
-			"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
-			"GEMINI_API_KEY", "GEMINI_MODEL",
-			"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
-			"AGY_CLI_BINARY", "AGY_CLI_MODEL",
-		} {
-			t.Setenv(k, "")
-		}
 
 		var statusCode atomic.Int32
 		statusCode.Store(http.StatusOK)
@@ -543,7 +487,6 @@ func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
 		defer srv.Close()
 
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
 		require.NoError(t, os.WriteFile(credPath, []byte(`{
   "active_provider": "gemini",
