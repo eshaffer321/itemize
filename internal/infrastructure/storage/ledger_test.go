@@ -362,9 +362,7 @@ func TestStorage_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListLedgers(%q) failed: %v", query, err)
 		}
-		if result.TotalCount != 2 {
-			t.Errorf("ListLedgers(%q): expected TotalCount 2, got %d", query, result.TotalCount)
-		}
+		assertWalmartLedgerOrderIDs(t, query, result)
 	}
 }
 
@@ -393,9 +391,24 @@ func TestMockRepository_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ListLedgers(%q) failed: %v", query, err)
 		}
-		if result.TotalCount != 2 {
-			t.Errorf("ListLedgers(%q): expected TotalCount 2, got %d", query, result.TotalCount)
-		}
+		assertWalmartLedgerOrderIDs(t, query, result)
+	}
+}
+
+func assertWalmartLedgerOrderIDs(t *testing.T, query string, result *LedgerListResult) {
+	t.Helper()
+	if result.TotalCount != 2 {
+		t.Errorf("ListLedgers(%q): expected TotalCount 2, got %d", query, result.TotalCount)
+	}
+	seen := make(map[string]bool, len(result.Ledgers))
+	for _, l := range result.Ledgers {
+		seen[l.OrderID] = true
+	}
+	if !seen["order-1"] || !seen["order-2"] {
+		t.Errorf("ListLedgers(%q): expected order-1 and order-2 in Ledgers, got %v", query, seen)
+	}
+	if seen["order-3"] {
+		t.Errorf("ListLedgers(%q): expected order-3 to be excluded, got %v", query, seen)
 	}
 }
 
