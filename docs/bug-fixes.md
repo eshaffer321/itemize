@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-14: CLI fixtures inherit shell credentials (issue #253)
+
+Doctor's invalid OpenAI URL check could select OpenRouter when `OPENROUTER_API_KEY` was exported. An inherited `CATEGORIZER_PROVIDER` could change telemetry's backend or prevent the Target dry run from reaching the missing `session-wife.json` check. An exported `MONARCH_COOKIE` also changed offline Doctor's credential source without affecting its summary counts. Five Home Depot fixtures loaded unrelated credentials through `config.LoadFromEnv()`.
+
+The affected Doctor, telemetry, and serve tests now use the shared LLM environment and credential-store isolation helper before setting fixture values. Offline Doctor clears the inherited cookie and checks that the decoded Monarch result reports `source: config`. Home Depot tests construct configuration in memory.
+
+The original assertions and the new Monarch source assertion passed in three clean runs and failed in three runs with their corresponding synthetic overrides before the fix. Both environments passed afterward. The intentional cookie-shadow warning, Home Depot fixtures, and full CLI suite with fake Gemini, OpenAI, and Anthropic keys also passed.
+
+**Reference:** #253.
+
+---
+
 ### 2026-12-14: `itemize serve` shutdown abandons active sync jobs, default account mismatch, nil-logger panics, and unsorted job lists (issue #291)
 
 **Description:** Live QA of `itemize serve` surfaced five defects:
