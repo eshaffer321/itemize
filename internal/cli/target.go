@@ -44,11 +44,6 @@ func TargetSessionPath(account string) (string, error) {
 	return targetgo.SessionPath(dir, account)
 }
 
-// ResolveTargetAccount resolves the Target account from CLI flag, config/env, or "default".
-func ResolveTargetAccount(cfg *config.Config, flagAccount string) string {
-	return targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, flagAccount)
-}
-
 // ListTargetAccounts returns the sorted account names for saved Target sessions
 // (files named session-<account>.json under TargetSessionDir).
 func ListTargetAccounts() ([]string, error) {

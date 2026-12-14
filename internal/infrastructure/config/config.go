@@ -751,10 +751,14 @@ func (c *Config) ResolveOwner(provider, account string) string {
 	acct := strings.TrimSpace(account)
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
-		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[acct]); v != "" {
+		lookupAcct := acct
+		if lookupAcct == "" {
+			lookupAcct = strings.TrimSpace(c.Providers.Amazon.AccountName)
+		}
+		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[lookupAcct]); v != "" {
 			return v
 		}
-		if acct == "" {
+		if lookupAcct == "" {
 			if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners["default"]); v != "" {
 				return v
 			}
@@ -762,6 +766,9 @@ func (c *Config) ResolveOwner(provider, account string) string {
 		return strings.TrimSpace(c.Providers.Amazon.Owner)
 	case "target":
 		lookupAcct := acct
+		if lookupAcct == "" {
+			lookupAcct = strings.TrimSpace(c.Providers.Target.AccountName)
+		}
 		if lookupAcct == "" {
 			lookupAcct = "default"
 		}

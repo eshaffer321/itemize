@@ -10,6 +10,7 @@ import (
 	"time"
 
 	targetgo "github.com/daslicious/target-go"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,10 +99,10 @@ func TestListTargetAccountsAndOpenTargetSession(t *testing.T) {
 	assert.WithinDuration(t, exp, gotExp, time.Second)
 }
 
-func TestResolveTargetAccount(t *testing.T) {
+func TestResolveTargetAccount_ViaTargetsHelper(t *testing.T) {
 	cfg := &config.Config{}
-	assert.Equal(t, "default", ResolveTargetAccount(cfg, ""))
+	assert.Equal(t, "default", targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, ""))
 	cfg.Providers.Target.AccountName = "partner"
-	assert.Equal(t, "partner", ResolveTargetAccount(cfg, ""))
-	assert.Equal(t, "override", ResolveTargetAccount(cfg, "override"))
+	assert.Equal(t, "partner", targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, ""))
+	assert.Equal(t, "override", targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, "override"))
 }

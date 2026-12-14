@@ -759,7 +759,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 
 	targetAccount := ""
 	if providerName == "target" {
-		targetAccount = ResolveTargetAccount(cfg, flags.Account)
+		targetAccount = targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, flags.Account)
 		if !targets.IsValidAccountName(targetAccount) {
 			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
 		}
@@ -1294,6 +1294,7 @@ func defaultRunProviderSync(
 	case "amazon":
 		provider, err = NewAmazonProviderWithLogger(cfg, rootLogger, account)
 	case "target":
+		account = targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, account)
 		provider, err = NewTargetProviderWithContext(ctx, cfg, rootLogger, account)
 	case "homedepot":
 		provider, err = NewHomeDepotProviderWithLogger(cfg, rootLogger)
@@ -1328,9 +1329,6 @@ func defaultRunProviderSync(
 	opts := flags.ToSyncOptions()
 	opts.Owner = configuredOwner
 	opts.Account = account
-	if providerName == "target" {
-		opts.Account = ResolveTargetAccount(cfg, account)
-	}
 	if !flags.JSON {
 		opts.FetchCallback = func(summary sync.FetchSummary) {
 			FprintFetchSummary(out, summary)
