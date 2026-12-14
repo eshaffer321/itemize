@@ -1,10 +1,12 @@
 package service
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -118,6 +120,7 @@ type SyncService struct {
 	locksMutex    sync.Mutex
 
 	// Background cleanup
+	cleanupMu   sync.Mutex
 	cleanupStop chan struct{}
 	cleanupDone chan struct{}
 }
@@ -130,6 +133,9 @@ func NewSyncService(
 	logger *slog.Logger,
 	providerFactory map[string]ProviderFactory,
 ) *SyncService {
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
 	return &SyncService{
 		cfg:             cfg,
 		clients:         clients,
@@ -144,6 +150,13 @@ func NewSyncService(
 // NormalizeProvider returns the canonical lowercase provider identifier.
 func NormalizeProvider(provider string) string {
 	return strings.ToLower(strings.TrimSpace(provider))
+}
+
+func (s *SyncService) log() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.New(slog.DiscardHandler)
 }
 
 // StartSync starts a new sync job asynchronously.
@@ -227,15 +240,13 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	// Start background goroutine
 	go s.runSyncJob(jobCtx, job, procLock)
 
-	if s.logger != nil {
-		s.logger.Info("sync job started",
-			"job_id", jobID,
-			"provider", req.Provider,
-			"account", req.Account,
-			"dry_run", req.DryRun,
-			"lookback_days", req.LookbackDays,
-		)
-	}
+	s.log().Info("sync job started",
+		"job_id", jobID,
+		"provider", req.Provider,
+		"account", req.Account,
+		"dry_run", req.DryRun,
+		"lookback_days", req.LookbackDays,
+	)
 
 	return jobID, nil
 }
@@ -264,6 +275,7 @@ func (s *SyncService) ListActiveSyncJobs() []*SyncJob {
 			active = append(active, cloneSyncJob(job))
 		}
 	}
+	sortSyncJobs(active)
 	return active
 }
 
@@ -276,7 +288,17 @@ func (s *SyncService) ListAllSyncJobs() []*SyncJob {
 	for _, job := range s.jobs {
 		jobs = append(jobs, cloneSyncJob(job))
 	}
+	sortSyncJobs(jobs)
 	return jobs
+}
+
+func sortSyncJobs(jobs []*SyncJob) {
+	slices.SortFunc(jobs, func(a, b *SyncJob) int {
+		if c := b.StartedAt.Compare(a.StartedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
 }
 
 func cloneSyncJob(job *SyncJob) *SyncJob {
@@ -314,9 +336,7 @@ func (s *SyncService) CancelSync(jobID string) error {
 	job.Progress.CurrentPhase = "cancelled"
 	job.Progress.LastUpdate = now
 
-	if s.logger != nil {
-		s.logger.Info("sync job cancelled", "job_id", jobID)
-	}
+	s.log().Info("sync job cancelled", "job_id", jobID)
 	return nil
 }
 
@@ -358,7 +378,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 	if job.Request.Verbose && s.cfg != nil {
 		syncLogger = logging.WithSystem(logging.NewLoggerWithOptions(logging.ServeOptions(s.cfg.Observability.Logging, true)), "sync")
 	} else {
-		syncLogger = logging.WithSystem(s.logger, "sync")
+		syncLogger = logging.WithSystem(s.log(), "sync")
 	}
 
 	// Create orchestrator
@@ -447,17 +467,15 @@ func (s *SyncService) completeJob(jobID string, result *appsync.Result) {
 		job.Progress.SkippedOrders = result.SkippedCount
 		job.Progress.ErroredOrders = result.ErrorCount
 		job.Progress.LastUpdate = now
-		if s.logger != nil {
-			s.logger.Info("sync job completed",
-				"job_id", jobID,
-				"provider", job.Provider,
-				"account", job.Account,
-				"total", job.Progress.TotalOrders,
-				"processed", result.ProcessedCount,
-				"skipped", result.SkippedCount,
-				"errors", result.ErrorCount,
-			)
-		}
+		s.log().Info("sync job completed",
+			"job_id", jobID,
+			"provider", job.Provider,
+			"account", job.Account,
+			"total", job.Progress.TotalOrders,
+			"processed", result.ProcessedCount,
+			"skipped", result.SkippedCount,
+			"errors", result.ErrorCount,
+		)
 	}
 }
 
@@ -475,9 +493,7 @@ func (s *SyncService) failJob(jobID string, err error) {
 			CurrentPhase: "failed",
 			LastUpdate:   now,
 		}
-		if s.logger != nil {
-			s.logger.Error("sync job failed", "job_id", jobID, "provider", job.Provider, "account", job.Account, "error", err)
-		}
+		s.log().Error("sync job failed", "job_id", jobID, "provider", job.Provider, "account", job.Account, "error", err)
 	}
 }
 
@@ -547,7 +563,7 @@ func (s *SyncService) CleanupOldJobs(maxAge time.Duration) int {
 	}
 
 	if removed > 0 {
-		s.logger.Debug("cleaned up old sync jobs", "removed", removed)
+		s.log().Debug("cleaned up old sync jobs", "removed", removed)
 	}
 
 	return removed
@@ -607,7 +623,7 @@ func (s *SyncService) MarkStaleJobsAsFailed(staleThreshold, maxDuration time.Dur
 			job.Progress.CurrentPhase = "failed"
 			job.Progress.LastUpdate = now
 
-			s.logger.Warn("marked stale job as failed",
+			s.log().Warn("marked stale job as failed",
 				"job_id", id,
 				"provider", job.Provider,
 				"reason", reason,
@@ -646,16 +662,28 @@ func (s *SyncService) IsJobStale(jobID string, staleThreshold, maxDuration time.
 //
 // The cleanup runs every checkInterval. Call StopBackgroundCleanup to stop it.
 func (s *SyncService) StartBackgroundCleanup(checkInterval time.Duration) {
-	s.cleanupStop = make(chan struct{})
-	s.cleanupDone = make(chan struct{})
+	if checkInterval <= 0 {
+		return
+	}
+
+	s.cleanupMu.Lock()
+	if s.cleanupStop != nil {
+		s.cleanupMu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	s.cleanupStop = stopCh
+	s.cleanupDone = doneCh
+	s.cleanupMu.Unlock()
 
 	go func() {
-		defer close(s.cleanupDone)
+		defer close(doneCh)
 
 		ticker := time.NewTicker(checkInterval)
 		defer ticker.Stop()
 
-		s.logger.Info("background job cleanup started",
+		s.log().Info("background job cleanup started",
 			"check_interval", checkInterval,
 			"stale_threshold", DefaultJobStaleThreshold,
 			"max_duration", DefaultJobMaxDuration,
@@ -663,20 +691,20 @@ func (s *SyncService) StartBackgroundCleanup(checkInterval time.Duration) {
 
 		for {
 			select {
-			case <-s.cleanupStop:
-				s.logger.Info("background job cleanup stopped")
+			case <-stopCh:
+				s.log().Info("background job cleanup stopped")
 				return
 			case <-ticker.C:
 				// Mark stale jobs as failed
 				staleMarked := s.MarkStaleJobsAsFailed(DefaultJobStaleThreshold, DefaultJobMaxDuration)
 				if staleMarked > 0 {
-					s.logger.Info("marked stale jobs as failed", "count", staleMarked)
+					s.log().Info("marked stale jobs as failed", "count", staleMarked)
 				}
 
 				// Clean up old completed jobs (keep for 24 hours)
 				cleaned := s.CleanupOldJobs(24 * time.Hour)
 				if cleaned > 0 {
-					s.logger.Debug("cleaned up old jobs", "count", cleaned)
+					s.log().Debug("cleaned up old jobs", "count", cleaned)
 				}
 			}
 		}
@@ -686,10 +714,17 @@ func (s *SyncService) StartBackgroundCleanup(checkInterval time.Duration) {
 // StopBackgroundCleanup stops the background cleanup goroutine.
 // This method blocks until the cleanup goroutine has fully stopped.
 func (s *SyncService) StopBackgroundCleanup() {
-	if s.cleanupStop == nil {
+	s.cleanupMu.Lock()
+	stopCh := s.cleanupStop
+	doneCh := s.cleanupDone
+	if stopCh == nil {
+		s.cleanupMu.Unlock()
 		return
 	}
+	s.cleanupStop = nil
+	s.cleanupDone = nil
+	s.cleanupMu.Unlock()
 
-	close(s.cleanupStop)
-	<-s.cleanupDone
+	close(stopCh)
+	<-doneCh
 }

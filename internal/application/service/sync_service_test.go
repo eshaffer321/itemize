@@ -875,3 +875,81 @@ func TestSyncService_StartSync_ValidationAndNormalization(t *testing.T) {
 		}, time.Second, 10*time.Millisecond)
 	})
 }
+
+func TestSyncService_NilLoggerAndIdempotentCleanup(t *testing.T) {
+	t.Run("NewSyncService with nil logger does not panic in cleanup or stale checks", func(t *testing.T) {
+		svc := NewSyncService(nil, nil, nil, nil, nil)
+		now := time.Now()
+		oldCompleted := now.Add(-48 * time.Hour)
+
+		svc.jobsMutex.Lock()
+		svc.jobs["old-completed"] = &SyncJob{
+			ID:          "old-completed",
+			Provider:    "walmart",
+			Status:      StatusCompleted,
+			StartedAt:   oldCompleted,
+			CompletedAt: &oldCompleted,
+			Progress:    SyncProgress{LastUpdate: oldCompleted},
+		}
+		svc.jobs["stale-running"] = &SyncJob{
+			ID:        "stale-running",
+			Provider:  "costco",
+			Status:    StatusRunning,
+			StartedAt: now.Add(-3 * time.Hour),
+			Progress:  SyncProgress{LastUpdate: now.Add(-2 * time.Hour)},
+		}
+		svc.jobsMutex.Unlock()
+
+		assert.Equal(t, 1, svc.CleanupOldJobs(24*time.Hour))
+		assert.Equal(t, 1, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
+
+		// Start and double-stop must not panic with nil logger.
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		svc.StartBackgroundCleanup(5 * time.Millisecond) // no-op when already running
+		svc.StopBackgroundCleanup()
+		svc.StopBackgroundCleanup() // idempotent
+	})
+
+	t.Run("zero-value SyncService is nil-safe for cleanup and stale checks", func(t *testing.T) {
+		svc := &SyncService{}
+
+		// Stop before Start is a safe no-op.
+		svc.StopBackgroundCleanup()
+		// Non-positive interval is a safe no-op.
+		svc.StartBackgroundCleanup(0)
+		svc.StartBackgroundCleanup(-time.Second)
+
+		assert.Equal(t, 0, svc.CleanupOldJobs(time.Hour))
+		assert.Equal(t, 0, svc.MarkStaleJobsAsFailed(time.Minute, time.Hour))
+
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		svc.StopBackgroundCleanup()
+		svc.StopBackgroundCleanup()
+	})
+}
+
+func TestSyncService_DeterministicJobOrdering(t *testing.T) {
+	svc := NewSyncService(nil, nil, nil, nil, nil)
+	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	svc.jobsMutex.Lock()
+	svc.jobs["job-b"] = &SyncJob{ID: "job-b", Provider: "walmart", Status: StatusRunning, StartedAt: base}
+	svc.jobs["job-a"] = &SyncJob{ID: "job-a", Provider: "costco", Status: StatusPending, StartedAt: base}
+	svc.jobs["job-newest"] = &SyncJob{ID: "job-newest", Provider: "amazon", Status: StatusRunning, StartedAt: base.Add(time.Minute)}
+	svc.jobs["job-oldest-done"] = &SyncJob{ID: "job-oldest-done", Provider: "target", Status: StatusCompleted, StartedAt: base.Add(-time.Minute)}
+	svc.jobsMutex.Unlock()
+
+	for range 20 {
+		all := svc.ListAllSyncJobs()
+		require.Len(t, all, 4)
+		assert.Equal(t, []string{"job-newest", "job-a", "job-b", "job-oldest-done"}, []string{
+			all[0].ID, all[1].ID, all[2].ID, all[3].ID,
+		})
+
+		active := svc.ListActiveSyncJobs()
+		require.Len(t, active, 3)
+		assert.Equal(t, []string{"job-newest", "job-a", "job-b"}, []string{
+			active[0].ID, active[1].ID, active[2].ID,
+		})
+	}
+}
