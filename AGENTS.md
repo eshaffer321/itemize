@@ -90,11 +90,13 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   Info = normal operation, Warn = recovered, Error = needs attention. Never log cookies, tokens or keys.
 - **Change interfaces you own in place.** Update every implementation and test fake; don't add an optional
   extension interface with a type-assertion fallback.
-- **Tests stay hermetic.** Where code reads credentials or config, set `HOME` to `t.TempDir()`,
-  `ITEMIZE_DISABLE_KEYCHAIN` to `1`, and `ITEMIZE_CREDENTIALS_FILE` to a path under `t.TempDir()` (it
-  overrides `HOME`). In `internal/cli`, `clearCLIAuthLLMEnv` does the last two and clears inherited LLM
-  keys. Fakes live in each package's `_test.go` files; the shared
-  one is `storage.MockRepository` (`internal/infrastructure/storage/mock.go`): update it when
+- **Tests stay hermetic.** Where code reads credentials, config or saved logins, set `HOME` to
+  `t.TempDir()` and `ITEMIZE_DISABLE_KEYCHAIN` to `1`. Path overrides beat `HOME`, so also point each one
+  the code reads at `t.TempDir()`: `ITEMIZE_CREDENTIALS_FILE`, `ITEMIZE_AUTH_DIR`, `ITEMIZE_TARGET_DIR`,
+  `ITEMIZE_OWNERS_FILE`, `MONARCH_DB_PATH`, `AMAZON_COOKIE_FILE`, `HOMEDEPOT_COOKIE_FILE` (all in
+  `docs/configuration.md`). In `internal/cli`, `clearCLIAuthLLMEnv` sets the keychain and credentials-file
+  ones and clears inherited LLM keys. Fakes live in each package's `_test.go` files; the shared one is
+  `storage.MockRepository` (`internal/infrastructure/storage/mock.go`): update it when
   `storage.Repository` changes.
 - **Keep help text in step.** Flags are documented in `internal/cli/usage.go` (`itemize -h`) and
   `internal/cli/flags.go` (provider `-h`). Env vars have one copy, `envHelp` in `usage.go`, which both
