@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"os"
 	"os/signal"
 	"syscall"
 	"time"
@@ -47,8 +46,34 @@ func ParseServeFlags(args []string, errOut io.Writer) (*ServeFlags, error) {
 	return flags, nil
 }
 
+const defaultServeShutdownTimeout = 30 * time.Second
+
+type serveDeps struct {
+	openStorage     func(dbPath string) (storage.Repository, error)
+	initClients     func(cfg *config.Config, opts clients.ClientOptions) (*clients.Clients, error)
+	providerFactory func(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory
+	shutdownTimeout time.Duration
+}
+
+func defaultServeDeps() serveDeps {
+	return serveDeps{
+		openStorage: func(dbPath string) (storage.Repository, error) {
+			return storage.NewStorage(dbPath)
+		},
+		initClients:     clients.NewClientsWithOptions,
+		providerFactory: newServeProviderFactory,
+		shutdownTimeout: defaultServeShutdownTimeout,
+	}
+}
+
 // RunServe runs the API server.
 func RunServe(cfg *config.Config, flags *ServeFlags) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return runServe(ctx, cfg, flags, defaultServeDeps())
+}
+
+func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps serveDeps) error {
 	// Set up unified root logger before storage/clients so all subsystems share
 	// one configuration and one file sink.
 	rootLogger := logging.NewLoggerWithOptions(logging.ServeOptions(cfg.Observability.Logging, flags.Verbose))
@@ -57,7 +82,7 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 	logger := logging.WithSystem(rootLogger, "api")
 
 	// Initialize storage
-	store, err := storage.NewStorage(cfg.Storage.DatabasePath)
+	store, err := deps.openStorage(cfg.Storage.DatabasePath)
 	if err != nil {
 		return err
 	}
@@ -69,7 +94,7 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 	if cfg.Categorizer.IsCacheEnabled() {
 		catCache = clients.NewStorageCache(store, logger)
 	}
-	serviceClients, err := clients.NewClientsWithOptions(cfg, clients.ClientOptions{
+	serviceClients, err := deps.initClients(cfg, clients.ClientOptions{
 		Cache:  catCache,
 		Logger: rootLogger,
 	})
@@ -83,7 +108,7 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 			return rootLogger
 		}
 
-		providerFactory := newServeProviderFactory(jobBaseLogger)
+		providerFactory := deps.providerFactory(jobBaseLogger)
 
 		// Create sync service
 		syncService = service.NewSyncService(cfg, serviceClients, store, rootLogger, providerFactory)
@@ -113,29 +138,6 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 	// Create and start server
 	server := api.NewServer(apiCfg, store, syncService, monarchClient, logger)
 
-	// Handle graceful shutdown
-	done := make(chan bool, 1)
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
-	go func() {
-		<-quit
-		logger.Info("received shutdown signal")
-
-		// Stop background cleanup if sync service is running
-		if syncService != nil {
-			syncService.StopBackgroundCleanup()
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-
-		if err := server.Shutdown(ctx); err != nil {
-			logger.Error("server shutdown error", slog.Any("error", err))
-		}
-		close(done)
-	}()
-
 	// Log server info
 	if syncService != nil {
 		fmt.Printf("Sync API available at http://%s/api/sync\n", apiCfg.ListenAddr())
@@ -143,14 +145,41 @@ func RunServe(cfg *config.Config, flags *ServeFlags) error {
 		fmt.Printf("Sync API disabled (client initialization failed)\n")
 	}
 
-	// Start server (blocks until shutdown)
-	if err := server.Start(); err != nil {
-		return err
-	}
+	startErrCh := make(chan error, 1)
+	go func() {
+		startErrCh <- server.Start()
+	}()
 
-	<-done
-	logger.Info("server stopped")
-	return nil
+	select {
+	case err := <-startErrCh:
+		if syncService != nil {
+			syncService.StopBackgroundCleanup()
+		}
+		return err
+	case <-ctx.Done():
+		logger.Info("received shutdown signal")
+
+		timeout := deps.shutdownTimeout
+		if timeout <= 0 {
+			timeout = defaultServeShutdownTimeout
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			logger.Error("server shutdown error", slog.Any("error", err))
+		}
+		if syncService != nil {
+			if err := syncService.Shutdown(shutdownCtx); err != nil {
+				logger.Error("sync service shutdown error", slog.Any("error", err))
+			}
+		}
+		if err := <-startErrCh; err != nil {
+			return err
+		}
+		logger.Info("server stopped")
+		return nil
+	}
 }
 
 // newServeProviderFactory returns the providers POST /api/sync accepts.

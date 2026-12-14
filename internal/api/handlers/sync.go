@@ -83,6 +83,8 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, service.ErrInvalidSyncRequest):
 			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
+		case errors.Is(err, service.ErrServiceShuttingDown):
+			h.WriteError(w, http.StatusServiceUnavailable, dto.NewAPIError("service_unavailable", err.Error()))
 		case errors.Is(err, service.ErrSyncAlreadyRunning):
 			h.WriteError(w, http.StatusConflict, dto.APIError{
 				Code:    "sync_conflict",

@@ -191,3 +191,29 @@ func TestServer_StartAndShutdown_DefaultLoopback(t *testing.T) {
 	require.NoError(t, srv.Shutdown(ctx))
 	require.NoError(t, <-errCh)
 }
+
+func TestServer_ShutdownBeforeStart(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError}))
+	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, nil, logger)
+
+	listenCalled := false
+	srv.listen = func(network, address string) (net.Listener, error) {
+		listenCalled = true
+		return net.Listen(network, address)
+	}
+
+	require.NoError(t, srv.Shutdown(context.Background()))
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Start()
+	}()
+
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Start hung after Shutdown was already called")
+	}
+	assert.False(t, listenCalled, "Start should return early without binding when already closed")
+}

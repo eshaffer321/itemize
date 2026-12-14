@@ -24,10 +24,11 @@ import (
 // Sentinel errors for SyncService operations so callers (such as HTTP handlers)
 // can classify validation, not-found, and conflict failures via errors.Is.
 var (
-	ErrInvalidSyncRequest = errors.New("invalid sync request")
-	ErrSyncAlreadyRunning = errors.New("sync already running")
-	ErrJobNotFound        = errors.New("job not found")
-	ErrJobNotCancellable  = errors.New("job cannot be cancelled")
+	ErrInvalidSyncRequest  = errors.New("invalid sync request")
+	ErrSyncAlreadyRunning  = errors.New("sync already running")
+	ErrJobNotFound         = errors.New("job not found")
+	ErrJobNotCancellable   = errors.New("job cannot be cancelled")
+	ErrServiceShuttingDown = errors.New("sync service is shutting down")
 )
 
 // SyncStatus represents the current state of a sync job.
@@ -112,8 +113,10 @@ type SyncService struct {
 	providerFactory map[string]ProviderFactory
 
 	// Job management
-	jobs      map[string]*SyncJob
-	jobsMutex sync.RWMutex
+	jobs         map[string]*SyncJob
+	jobsMutex    sync.RWMutex
+	shuttingDown bool
+	workersWG    sync.WaitGroup
 
 	// Provider-level locking (only one sync per provider at a time)
 	providerLocks map[string]*sync.Mutex
@@ -233,9 +236,17 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		workerRunning: true,
 	}
 
-	// Store job
+	// Store job and register worker atomically under jobsMutex so Shutdown cannot
+	// race with WaitGroup.Add or miss a newly accepted job.
 	s.jobsMutex.Lock()
+	if s.shuttingDown {
+		s.jobsMutex.Unlock()
+		procLock.Release()
+		s.unlockProvider(req.Provider)
+		return "", ErrServiceShuttingDown
+	}
 	s.jobs[jobID] = job
+	s.workersWG.Add(1)
 	s.jobsMutex.Unlock()
 
 	// Start background goroutine
@@ -330,15 +341,55 @@ func (s *SyncService) CancelSync(jobID string) error {
 		return fmt.Errorf("%w: status=%s", ErrJobNotCancellable, job.Status)
 	}
 
-	job.cancelFunc()
+	s.cancelJobLocked(job, time.Now())
+	return nil
+}
+
+func (s *SyncService) cancelJobLocked(job *SyncJob, now time.Time) {
+	if job.cancelFunc != nil {
+		job.cancelFunc()
+	}
 	job.Status = StatusCancelled
-	now := time.Now()
 	job.CompletedAt = &now
 	job.Progress.CurrentPhase = "cancelled"
 	job.Progress.LastUpdate = now
+	s.log().Info("sync job cancelled", "job_id", job.ID)
+}
 
-	s.log().Info("sync job cancelled", "job_id", jobID)
-	return nil
+// Shutdown marks the service as shutting down, cancels all active sync jobs,
+// stops background cleanup, and waits for active workers to finish draining
+// until ctx expires. It is safe to call multiple times.
+func (s *SyncService) Shutdown(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	now := time.Now()
+	s.jobsMutex.Lock()
+	s.shuttingDown = true
+	for _, job := range s.jobs {
+		if !job.Status.isTerminal() {
+			s.cancelJobLocked(job, now)
+		} else if job.workerRunning && job.cancelFunc != nil {
+			job.cancelFunc()
+		}
+	}
+	s.jobsMutex.Unlock()
+
+	s.StopBackgroundCleanup()
+
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		s.workersWG.Wait()
+	}()
+
+	select {
+	case <-waitDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // runSyncJob executes the sync job in a background goroutine. It owns the
@@ -346,11 +397,16 @@ func (s *SyncService) CancelSync(jobID string) error {
 // that releases them.
 func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *procguard.Guard) {
 	// Deferred calls run in reverse: release the cross-process lock before the
-	// in-process provider mutex and before the job becomes removable, so neither
-	// a waiting caller nor cleanup observes a half-released job.
+	// in-process provider mutex, before marking the worker exited, and before
+	// signaling Shutdown's WaitGroup.
+	defer s.workersWG.Done()
 	defer s.markWorkerExited(job.ID)
 	defer s.unlockProvider(job.Provider)
 	defer procLock.Release()
+
+	if ctx.Err() != nil {
+		return
+	}
 
 	// Update status to running
 	s.updateJobStatus(job.ID, StatusRunning, SyncProgress{
@@ -664,6 +720,13 @@ func (s *SyncService) IsJobStale(jobID string, staleThreshold, maxDuration time.
 // The cleanup runs every checkInterval. Call StopBackgroundCleanup to stop it.
 func (s *SyncService) StartBackgroundCleanup(checkInterval time.Duration) {
 	if checkInterval <= 0 {
+		return
+	}
+
+	s.jobsMutex.RLock()
+	shuttingDown := s.shuttingDown
+	s.jobsMutex.RUnlock()
+	if shuttingDown {
 		return
 	}
 

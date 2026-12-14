@@ -592,3 +592,24 @@ func TestSyncHandler_DefaultAccountResolution(t *testing.T) {
 		}, time.Second, 10*time.Millisecond)
 	})
 }
+
+func TestSyncHandler_StartSync_ServiceShuttingDownReturns503(t *testing.T) {
+	svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return nil, errors.New("should not run")
+		},
+	})
+	require.NoError(t, svc.Shutdown(context.Background()))
+
+	h := NewSyncHandler(svc)
+	req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	h.StartSync(rec, req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	var apiErr dto.APIError
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+	assert.Equal(t, "service_unavailable", apiErr.Code)
+}

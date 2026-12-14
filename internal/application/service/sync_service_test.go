@@ -1098,6 +1098,155 @@ func TestSyncService_DefaultAccountResolution(t *testing.T) {
 	})
 }
 
+func TestSyncService_Shutdown(t *testing.T) {
+	t.Run("drains active worker, releases procguard, is idempotent, and rejects new jobs", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		started := make(chan struct{}, 1)
+		unwound := make(chan struct{}, 1)
+
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				time.Sleep(25 * time.Millisecond)
+				close(unwound)
+				return nil, ctx.Err()
+			},
+		})
+		svc.StartBackgroundCleanup(10 * time.Millisecond)
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: false})
+		require.NoError(t, err)
+		<-started
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, svc.Shutdown(ctx))
+
+		select {
+		case <-unwound:
+		default:
+			t.Fatal("Shutdown returned before worker finished unwinding")
+		}
+
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, StatusCancelled, job.Status)
+
+		g, err := procguard.TryAcquire(dbPath, "sync")
+		require.NoError(t, err)
+		g.Release()
+
+		// Idempotent second call (including nil context).
+		require.NoError(t, svc.Shutdown(nil)) //nolint:staticcheck // intentionally testing nil context guard
+
+		_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.ErrorIs(t, err, ErrServiceShuttingDown)
+	})
+
+	t.Run("returns context.DeadlineExceeded when worker ignores cancellation", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		svc := NewSyncService(&config.Config{}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-release
+				return nil, errors.New("released")
+			},
+		})
+
+		_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.NoError(t, err)
+		<-started
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		err = svc.Shutdown(shortCtx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("pending job cancelled before worker enters factory skips factory", func(t *testing.T) {
+		factoryCalled := false
+		svc := NewSyncService(&config.Config{}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				factoryCalled = true
+				return nil, errors.New("should not run")
+			},
+		})
+
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		job := &SyncJob{
+			ID:            "pending-1",
+			Provider:      "walmart",
+			Status:        StatusPending,
+			Request:       SyncRequest{Provider: "walmart", DryRun: true},
+			cancelFunc:    cancel,
+			workerRunning: true,
+		}
+		require.True(t, svc.tryLockProvider("walmart"))
+		svc.jobsMutex.Lock()
+		svc.jobs[job.ID] = job
+		svc.workersWG.Add(1)
+		svc.jobsMutex.Unlock()
+
+		// Simulate Shutdown cancelling the pending job before runSyncJob runs.
+		require.NoError(t, svc.CancelSync(job.ID))
+		svc.runSyncJob(cancelledCtx, job, nil)
+
+		assert.False(t, factoryCalled)
+		got, err := svc.GetSyncJob(job.ID)
+		require.NoError(t, err)
+		assert.Equal(t, StatusCancelled, got.Status)
+	})
+
+	t.Run("concurrent StartSync racing with Shutdown has no races or leaked locks", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			"costco": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+
+		var wg sync.WaitGroup
+		for i := range 10 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				prov := "walmart"
+				if idx%2 == 1 {
+					prov = "costco"
+				}
+				_, err := svc.StartSync(context.Background(), SyncRequest{Provider: prov, DryRun: false})
+				if err != nil {
+					assert.True(t, errors.Is(err, ErrSyncAlreadyRunning) || errors.Is(err, ErrServiceShuttingDown), "unexpected err: %v", err)
+				}
+			}(i)
+		}
+
+		time.Sleep(2 * time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, svc.Shutdown(ctx))
+		wg.Wait()
+
+		g, err := procguard.TryAcquire(dbPath, "sync")
+		require.NoError(t, err)
+		g.Release()
+	})
+}
+
 func TestSyncService_DeterministicJobOrdering(t *testing.T) {
 	svc := NewSyncService(nil, nil, nil, nil, nil)
 	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
