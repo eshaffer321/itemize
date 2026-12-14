@@ -492,7 +492,7 @@ func resolveAmazonAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		}
 		return resolved, true, nil
 	}
-	if acct := strings.TrimSpace(cfg.Providers.Amazon.AccountName); acct != "" {
+	if acct := ResolveDefaultAccount(cfg, ProviderAmazon, ""); acct != "" {
 		if err := validateConfiguredAccounts(ProviderAmazon, []string{acct}); err != nil {
 			return nil, false, err
 		}
@@ -505,7 +505,7 @@ func resolveAmazonAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		return dedupeStrings(disc.AmazonAccounts), explicitProvider, nil
 	}
 	if explicitProvider {
-		return []string{""}, true, nil
+		return []string{ResolveDefaultAccount(nil, ProviderAmazon, "")}, true, nil
 	}
 	return nil, false, nil
 }
@@ -530,7 +530,7 @@ func resolveTargetAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		return dedupeStrings(disc.TargetAccounts), explicitProvider, nil
 	}
 	if explicitProvider {
-		return []string{"default"}, true, nil
+		return []string{ResolveDefaultAccount(cfg, ProviderTarget, "")}, true, nil
 	}
 	return nil, false, nil
 }

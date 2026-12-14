@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -166,16 +167,29 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			logger.Error("server shutdown error", slog.Any("error", err))
-		}
+		// Shut down HTTP intake/handlers and sync workers concurrently under the
+		// shared deadline so a slow HTTP handler cannot delay worker cancellation.
+		srvShutdownErrCh := make(chan error, 1)
+		go func() {
+			srvShutdownErrCh <- server.Shutdown(shutdownCtx)
+		}()
+
+		var syncShutdownErr error
 		if syncService != nil {
-			if err := syncService.Shutdown(shutdownCtx); err != nil {
-				logger.Error("sync service shutdown error", slog.Any("error", err))
+			syncShutdownErr = syncService.Shutdown(shutdownCtx)
+			if syncShutdownErr != nil {
+				logger.Error("sync service shutdown error", slog.Any("error", syncShutdownErr))
 			}
 		}
-		if err := <-startErrCh; err != nil {
-			return err
+
+		srvShutdownErr := <-srvShutdownErrCh
+		if srvShutdownErr != nil {
+			logger.Error("server shutdown error", slog.Any("error", srvShutdownErr))
+		}
+
+		startErr := <-startErrCh
+		if shutdownErr := errors.Join(startErr, srvShutdownErr, syncShutdownErr); shutdownErr != nil {
+			return shutdownErr
 		}
 		logger.Info("server stopped")
 		return nil

@@ -209,35 +209,44 @@ func TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore(t *testing.T) {
 	assert.True(t, completedAt.Valid, "sync_runs.completed_at should be recorded before store.Close()")
 }
 
+type trackingCloseRepo struct {
+	storage.Repository
+	closed *bool
+}
+
+func (r *trackingCloseRepo) Close() error {
+	*r.closed = true
+	return r.Repository.Close()
+}
+
 func TestRunServe_BindErrorStopsBackgroundCleanup(t *testing.T) {
 	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer func() { _ = occupiedLn.Close() }()
 	port := occupiedLn.Addr().(*net.TCPAddr).Port
 
-	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
-	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
-	}))
-	defer monarchSrv.Close()
-
-	monarchClient, err := monarch.NewClient(&monarch.ClientOptions{
-		BaseURL: monarchSrv.URL,
-		Cookie:  "sessionid=test",
-	})
-	require.NoError(t, err)
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "monarch_sync.db")
+	logPath := filepath.Join(tmpDir, "serve.log")
+	storeClosed := false
 
 	cfg := &config.Config{
 		Storage: config.StorageConfig{DatabasePath: dbPath},
+		Observability: config.ObservabilityConfig{
+			Logging: config.LoggingConfig{FilePath: logPath},
+		},
 	}
 	flags := &ServeFlags{Host: "127.0.0.1", Port: port}
 	deps := serveDeps{
 		openStorage: func(path string) (storage.Repository, error) {
-			return storage.NewStorage(path)
+			repo, openErr := storage.NewStorage(path)
+			if openErr != nil {
+				return nil, openErr
+			}
+			return &trackingCloseRepo{Repository: repo, closed: &storeClosed}, nil
 		},
 		initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
-			return &clients.Clients{Monarch: monarchClient}, nil
+			return &clients.Clients{}, nil
 		},
 		providerFactory: func(_ func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
 			return map[string]service.ProviderFactory{}
@@ -248,4 +257,108 @@ func TestRunServe_BindErrorStopsBackgroundCleanup(t *testing.T) {
 	err = runServe(context.Background(), cfg, flags, deps)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "server error")
+	assert.True(t, storeClosed, "storage must be closed before runServe returns")
+
+	logBytes, readErr := os.ReadFile(logPath)
+	require.NoError(t, readErr)
+	assert.Contains(t, string(logBytes), "background job cleanup stopped", "StopBackgroundCleanup must run and complete on bind failure")
+}
+
+func TestRunServe_ShutdownTimeoutReturnsDeadlineExceeded(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+	factoryEntered := make(chan struct{}, 1)
+	releaseFactory := make(chan struct{})
+	t.Cleanup(func() { close(releaseFactory) })
+
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+	deps := serveDeps{
+		openStorage: func(path string) (storage.Repository, error) {
+			return storage.NewStorage(path)
+		},
+		initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
+			return &clients.Clients{}, nil
+		},
+		providerFactory: func(_ func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
+			return map[string]service.ProviderFactory{
+				"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+					select {
+					case factoryEntered <- struct{}{}:
+					default:
+					}
+					<-releaseFactory
+					return nil, errors.New("released")
+				},
+			}
+		},
+		shutdownTimeout: 30 * time.Millisecond,
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	httpClient := &http.Client{Timeout: time.Second}
+	var port int
+	var baseURL string
+	var errCh chan error
+
+	for attempt := range 5 {
+		port = reserveEphemeralPort(t)
+		flags := &ServeFlags{Host: "127.0.0.1", Port: port}
+		errCh = make(chan error, 1)
+		go func() {
+			errCh <- runServe(ctx, cfg, flags, deps)
+		}()
+
+		baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+		ready := false
+		var earlyErr error
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case earlyErr = <-errCh:
+			default:
+			}
+			if earlyErr != nil {
+				break
+			}
+			resp, reqErr := httpClient.Get(baseURL + "/api/sync")
+			if reqErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if ready {
+			break
+		}
+		if errors.Is(earlyErr, syscall.EADDRINUSE) && attempt < 4 {
+			continue
+		}
+		require.NoError(t, earlyErr)
+		t.Fatal("timed out waiting for runServe HTTP server to become ready")
+	}
+
+	resp, err := httpClient.Post(
+		baseURL+"/api/sync",
+		"application/json",
+		bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`),
+	)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	require.Equal(t, http.StatusAccepted, resp.StatusCode)
+
+	<-factoryEntered
+	cancel()
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runServe did not time out as expected")
+	}
 }

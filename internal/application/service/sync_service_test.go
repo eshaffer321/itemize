@@ -1204,16 +1204,54 @@ func TestSyncService_Shutdown(t *testing.T) {
 		assert.Equal(t, StatusCancelled, got.Status)
 	})
 
+	t.Run("rejects same provider with ErrServiceShuttingDown while worker is draining", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		sawCancel := make(chan struct{}, 1)
+		release := make(chan struct{})
+
+		svc := NewSyncService(&config.Config{}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				close(sawCancel)
+				<-release
+				return nil, ctx.Err()
+			},
+		})
+
+		_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.NoError(t, err)
+		<-started
+
+		shutdownDone := make(chan error, 1)
+		go func() {
+			shutdownDone <- svc.Shutdown(context.Background())
+		}()
+
+		<-sawCancel
+		// Provider lock is still held by the unwinding worker, but Shutdown has
+		// already started so StartSync must return ErrServiceShuttingDown, not ErrSyncAlreadyRunning.
+		_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.ErrorIs(t, err, ErrServiceShuttingDown)
+
+		close(release)
+		require.NoError(t, <-shutdownDone)
+	})
+
 	t.Run("concurrent StartSync racing with Shutdown has no races or leaked locks", func(t *testing.T) {
 		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		started := make(chan struct{})
+		var startOnce sync.Once
 		svc := NewSyncService(&config.Config{
 			Storage: config.StorageConfig{DatabasePath: dbPath},
 		}, nil, nil, nil, map[string]ProviderFactory{
 			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				startOnce.Do(func() { close(started) })
 				<-ctx.Done()
 				return nil, ctx.Err()
 			},
 			"costco": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				startOnce.Do(func() { close(started) })
 				<-ctx.Done()
 				return nil, ctx.Err()
 			},
@@ -1235,7 +1273,7 @@ func TestSyncService_Shutdown(t *testing.T) {
 			}(i)
 		}
 
-		time.Sleep(2 * time.Millisecond)
+		<-started
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		require.NoError(t, svc.Shutdown(ctx))

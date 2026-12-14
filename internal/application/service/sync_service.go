@@ -189,6 +189,13 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		return "", fmt.Errorf("%w: max_orders must be between 0 and 1000", ErrInvalidSyncRequest)
 	}
 
+	s.jobsMutex.RLock()
+	shuttingDown := s.shuttingDown
+	s.jobsMutex.RUnlock()
+	if shuttingDown {
+		return "", ErrServiceShuttingDown
+	}
+
 	// Lock per-provider so two accounts of the same retailer cannot race on
 	// Monarch transactions.
 	if !s.tryLockProvider(req.Provider) {
@@ -364,8 +371,8 @@ func (s *SyncService) Shutdown(ctx context.Context) error {
 		ctx = context.Background()
 	}
 
-	now := time.Now()
 	s.jobsMutex.Lock()
+	now := time.Now()
 	s.shuttingDown = true
 	for _, job := range s.jobs {
 		if !job.Status.isTerminal() {
