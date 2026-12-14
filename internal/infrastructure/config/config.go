@@ -741,7 +741,6 @@ type OwnerConfigEntry struct {
 	Owner    string
 }
 
-// ResolveOwner returns the configured Monarch owner string for a provider and
 // ConfiguredAccountName returns the trimmed default account_name configured for
 // provider ("amazon" or "target"), or "" when unset.
 func ConfiguredAccountName(cfg *Config, provider string) string {

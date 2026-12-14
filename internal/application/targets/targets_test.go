@@ -284,24 +284,24 @@ func TestResolveDefaultAccount(t *testing.T) {
 		cfgWithName := &config.Config{}
 		cfgWithName.Providers.Amazon.AccountName = " wife "
 
-		assert.Equal(t, "personal", ResolveDefaultAccount(cfgWithName, ProviderAmazon, " personal "))
-		assert.Equal(t, "wife", ResolveDefaultAccount(cfgWithName, ProviderAmazon, ""))
-		assert.Equal(t, "", ResolveDefaultAccount(&config.Config{}, ProviderAmazon, ""))
-		assert.Equal(t, "", ResolveDefaultAccount(nil, ProviderAmazon, ""))
+		assert.Equal(t, "personal", config.ResolveDefaultAccount(cfgWithName, ProviderAmazon, " personal "))
+		assert.Equal(t, "wife", config.ResolveDefaultAccount(cfgWithName, ProviderAmazon, ""))
+		assert.Equal(t, "", config.ResolveDefaultAccount(&config.Config{}, ProviderAmazon, ""))
+		assert.Equal(t, "", config.ResolveDefaultAccount(nil, ProviderAmazon, ""))
 	})
 
 	t.Run("target", func(t *testing.T) {
 		cfgWithName := &config.Config{}
 		cfgWithName.Providers.Target.AccountName = " wife "
 
-		assert.Equal(t, "personal", ResolveDefaultAccount(cfgWithName, ProviderTarget, " personal "))
-		assert.Equal(t, "wife", ResolveDefaultAccount(cfgWithName, ProviderTarget, ""))
-		assert.Equal(t, "default", ResolveDefaultAccount(&config.Config{}, ProviderTarget, ""))
-		assert.Equal(t, "default", ResolveDefaultAccount(nil, ProviderTarget, ""))
+		assert.Equal(t, "personal", config.ResolveDefaultAccount(cfgWithName, ProviderTarget, " personal "))
+		assert.Equal(t, "wife", config.ResolveDefaultAccount(cfgWithName, ProviderTarget, ""))
+		assert.Equal(t, "default", config.ResolveDefaultAccount(&config.Config{}, ProviderTarget, ""))
+		assert.Equal(t, "default", config.ResolveDefaultAccount(nil, ProviderTarget, ""))
 	})
 
 	t.Run("other providers return trimmed account verbatim", func(t *testing.T) {
-		assert.Equal(t, "", ResolveDefaultAccount(&config.Config{}, ProviderWalmart, "  "))
-		assert.Equal(t, "extra", ResolveDefaultAccount(&config.Config{}, ProviderCostco, " extra "))
+		assert.Equal(t, "", config.ResolveDefaultAccount(&config.Config{}, ProviderWalmart, "  "))
+		assert.Equal(t, "extra", config.ResolveDefaultAccount(&config.Config{}, ProviderCostco, " extra "))
 	})
 }

@@ -21,12 +21,6 @@ func IsValidAccountName(account string) bool {
 	return validAccountNamePattern.MatchString(account)
 }
 
-// ResolveDefaultAccount resolves the effective account name for a single-provider
-// operation without performing disk discovery.
-func ResolveDefaultAccount(cfg *config.Config, provider, account string) string {
-	return config.ResolveDefaultAccount(cfg, provider, account)
-}
-
 const (
 	ProviderCostco  = "costco"
 	ProviderWalmart = "walmart"
@@ -468,7 +462,7 @@ func resolveAmazonAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		}
 		return resolved, true, nil
 	}
-	if acct := ResolveDefaultAccount(cfg, ProviderAmazon, ""); acct != "" {
+	if acct := config.ResolveDefaultAccount(cfg, ProviderAmazon, ""); acct != "" {
 		if err := validateConfiguredAccounts(ProviderAmazon, []string{acct}); err != nil {
 			return nil, false, err
 		}
@@ -506,7 +500,7 @@ func resolveTargetAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		return dedupeStrings(disc.TargetAccounts), explicitProvider, nil
 	}
 	if explicitProvider {
-		return []string{ResolveDefaultAccount(cfg, ProviderTarget, "")}, true, nil
+		return []string{config.ResolveDefaultAccount(cfg, ProviderTarget, "")}, true, nil
 	}
 	return nil, false, nil
 }

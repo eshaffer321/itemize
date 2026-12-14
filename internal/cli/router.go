@@ -759,7 +759,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 
 	targetAccount := ""
 	if providerName == "target" {
-		targetAccount = targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, flags.Account)
+		targetAccount = config.ResolveDefaultAccount(cfg, targets.ProviderTarget, flags.Account)
 		if !targets.IsValidAccountName(targetAccount) {
 			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
 		}
@@ -1294,7 +1294,7 @@ func defaultRunProviderSync(
 	case "amazon":
 		provider, err = NewAmazonProviderWithLogger(cfg, rootLogger, account)
 	case "target":
-		account = targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, account)
+		account = config.ResolveDefaultAccount(cfg, targets.ProviderTarget, account)
 		provider, err = NewTargetProviderWithContext(ctx, cfg, rootLogger, account)
 	case "homedepot":
 		provider, err = NewHomeDepotProviderWithLogger(cfg, rootLogger)

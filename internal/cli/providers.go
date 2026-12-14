@@ -142,7 +142,7 @@ func NewAmazonProvider(cfg *config.Config, verbose bool, account string) (*amazo
 // NewAmazonProviderWithLogger creates an Amazon provider deriving its logger from base.
 // When account is empty, cfg.Providers.Amazon.AccountName is used as a fallback.
 func NewAmazonProviderWithLogger(cfg *config.Config, base *slog.Logger, account string) (*amazonprovider.Provider, error) {
-	profile := targets.ResolveDefaultAccount(cfg, targets.ProviderAmazon, account)
+	profile := config.ResolveDefaultAccount(cfg, targets.ProviderAmazon, account)
 	return NewAmazonProviderExact(cfg, base, profile)
 }
 
@@ -190,7 +190,7 @@ func ResolveAmazonAccount(cfg *config.Config, flagAccount string, extraArgs []st
 	if flagAccount != "" {
 		return flagAccount, nil
 	}
-	return targets.ResolveDefaultAccount(cfg, targets.ProviderAmazon, ""), nil
+	return config.ResolveDefaultAccount(cfg, targets.ProviderAmazon, ""), nil
 }
 
 // ResolveAmazonSetupAccount requires the account being created to be explicit.

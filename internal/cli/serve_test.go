@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,6 +25,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/service"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -361,4 +363,64 @@ func TestRunServe_ShutdownTimeoutReturnsDeadlineExceeded(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("runServe did not time out as expected")
 	}
+}
+
+func TestServeAndTargetProviderAccountWiring(t *testing.T) {
+	t.Run("newServeProviderFactory passes amazon and target accounts verbatim", func(t *testing.T) {
+		targetDir := t.TempDir()
+		t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
+
+		cfg := &config.Config{}
+		cfg.Providers.Amazon.AccountName = "ignored-by-exact"
+		cfg.Providers.Target.AccountName = "ignored-by-factory"
+
+		factories := newServeProviderFactory(nil)
+
+		amzEmpty, err := factories["amazon"](context.Background(), cfg, "", false)
+		require.NoError(t, err)
+		assert.Equal(t, "amazon", amzEmpty.Name())
+
+		amzWife, err := factories["amazon"](context.Background(), cfg, "wife", false)
+		require.NoError(t, err)
+		assert.Equal(t, "amazon", amzWife.Name())
+
+		_, err = factories["amazon"](context.Background(), cfg, "../bad", false)
+		require.Error(t, err)
+
+		// Target factory passes account verbatim ("wife"), not cfg.Providers.Target.AccountName ("ignored-by-factory").
+		_, err = factories["target"](context.Background(), cfg, "wife", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "session-wife.json")
+	})
+
+	t.Run("createProviderForTarget resolves blank Target account via config.ResolveDefaultAccount", func(t *testing.T) {
+		targetDir := t.TempDir()
+		t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
+
+		cfg := &config.Config{}
+		cfg.Providers.Target.AccountName = "wife"
+
+		_, err := createProviderForTarget(context.Background(), cfg, slog.Default(), targets.Target{
+			Provider: targets.ProviderTarget,
+			Account:  "",
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "session-wife.json")
+	})
+
+	t.Run("defaultRunProviderSync resolves blank Target account before provider creation", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		t.Setenv("ITEMIZE_TARGET_DIR", tmpDir)
+		t.Setenv("MONARCH_COOKIE", "sessionid=test")
+		t.Setenv("OPENAI_API_KEY", "sk-test")
+
+		cfg := &config.Config{
+			Storage: config.StorageConfig{DatabasePath: filepath.Join(tmpDir, "monarch_sync.db")},
+		}
+		cfg.Providers.Target.AccountName = "wife"
+
+		_, err := defaultRunProviderSync(context.Background(), cfg, slog.Default(), "target", "", SyncFlags{DryRun: true}, bytes.NewReader(nil), io.Discard)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "session-wife.json")
+	})
 }
