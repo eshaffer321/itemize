@@ -2,11 +2,11 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,12 +26,39 @@ import (
 // DefaultHost is the default loopback address used by the API server.
 const DefaultHost = "127.0.0.1"
 
+// MinBearerTokenLength is the minimum accepted API bearer token length.
+const MinBearerTokenLength = 16
+
+// Per-route connection deadlines for ordinary (non-streaming) routes. The
+// http.Server runs without ReadTimeout/WriteTimeout so streaming routes are not
+// cut off; these are applied per route via middleware.Deadlines instead.
+const (
+	defaultRouteReadTimeout       = 15 * time.Second
+	defaultRouteWriteTimeout      = 30 * time.Second
+	transactionsRouteWriteTimeout = 60 * time.Second
+)
+
+var (
+	// ErrInsecureNonLoopbackBind is returned when the server would bind a
+	// non-loopback address without a bearer token. The message contains
+	// "not set" so telemetry classifies it as a config error.
+	ErrInsecureNonLoopbackBind = errors.New("refusing to bind API server to a non-loopback address without authentication: ITEMIZE_API_TOKEN is not set (set it, or pass -allow-insecure-remote)")
+	// ErrInvalidConfig is returned for invalid allowed origins or a malformed
+	// bearer token. Wrapped messages never include the token.
+	ErrInvalidConfig = errors.New("invalid API server config")
+)
+
 // Config holds API server configuration.
 type Config struct {
-	Host              string
-	Port              int
-	AllowedOrigins    []string
-	OnFirstAPIRequest func(routeGroup string)
+	Host           string
+	Port           int
+	AllowedOrigins []string
+	// BearerToken, when non-blank, requires "Authorization: Bearer <token>" on
+	// every /api/* route. It must never be logged.
+	BearerToken string
+	// AllowInsecureRemote permits a non-loopback bind without BearerToken.
+	AllowInsecureRemote bool
+	OnFirstAPIRequest   func(routeGroup string)
 }
 
 // DefaultConfig returns sensible defaults for the API server.
@@ -39,14 +66,44 @@ func DefaultConfig() Config {
 	return Config{
 		Host:           DefaultHost,
 		Port:           8080,
-		AllowedOrigins: []string{"http://localhost:3000", "http://localhost:5173"},
+		AllowedOrigins: middleware.DefaultAllowedOrigins(),
 	}
 }
 
+// bearerToken returns the configured token, treating whitespace-only as unset.
+func (c Config) bearerToken() string {
+	if strings.TrimSpace(c.BearerToken) == "" {
+		return ""
+	}
+	return c.BearerToken
+}
+
+// Validate checks allowed origins, the bearer token, and the fail-closed
+// non-loopback bind rule. Errors wrap ErrInvalidConfig or
+// ErrInsecureNonLoopbackBind.
+func (c Config) Validate() error {
+	if _, err := middleware.NormalizeAllowedOrigins(c.AllowedOrigins); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if tok := c.bearerToken(); tok != "" {
+		if len(tok) < MinBearerTokenLength {
+			return fmt.Errorf("%w: API token must be at least %d characters", ErrInvalidConfig, MinBearerTokenLength)
+		}
+		for i := 0; i < len(tok); i++ {
+			if tok[i] <= 0x20 || tok[i] >= 0x7f {
+				return fmt.Errorf("%w: API token must contain only printable ASCII characters without whitespace", ErrInvalidConfig)
+			}
+		}
+	} else if !IsLoopbackHost(c.Host) && !c.AllowInsecureRemote {
+		return ErrInsecureNonLoopbackBind
+	}
+	return nil
+}
+
 func normalizeHost(host string) string {
-	h := strings.TrimSpace(host)
-	if len(h) >= 2 && strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
+	h, ok := httpsec.UnwrapIPv6Brackets(host)
+	if !ok {
+		return strings.TrimSpace(host)
 	}
 	if h == "" {
 		return DefaultHost
@@ -61,13 +118,35 @@ func (c Config) ListenAddr() string {
 }
 
 // IsLoopbackHost reports whether host resolves syntactically to a loopback target.
+// An empty/blank host defaults to DefaultHost (127.0.0.1).
 func IsLoopbackHost(host string) bool {
-	return httpsec.IsLoopbackHost(normalizeHost(host))
+	if strings.TrimSpace(host) == "" {
+		return true
+	}
+	return httpsec.IsLoopbackHost(host)
+}
+
+// routeTimeouts holds the connection I/O deadlines applied by middleware.
+// The http.Server runs without ReadTimeout/WriteTimeout so intentional streams
+// (SSE) can clear their write deadline via http.ResponseController.
+type routeTimeouts struct {
+	read              time.Duration
+	write             time.Duration
+	transactionsWrite time.Duration
+}
+
+func defaultRouteTimeouts() routeTimeouts {
+	return routeTimeouts{
+		read:              defaultRouteReadTimeout,
+		write:             defaultRouteWriteTimeout,
+		transactionsWrite: transactionsRouteWriteTimeout,
+	}
 }
 
 // Server is the HTTP API server.
 type Server struct {
 	config        Config
+	timeouts      routeTimeouts
 	router        chi.Router
 	mu            sync.Mutex
 	closed        bool
@@ -78,18 +157,26 @@ type Server struct {
 	repo          storage.Repository
 	syncService   *service.SyncService
 	monarchClient *monarch.Client
+	// configErr records Validate failures found at construction so Start fails
+	// closed; the router meanwhile admits no cross-origin access.
+	configErr error
 }
 
 // NewServer creates a new API server.
 // If syncService is nil, sync endpoints will not be available.
 // If monarchClient is nil, transactions endpoints will not be available.
 func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger) *Server {
+	return newServerWithTimeouts(cfg, repo, syncService, monarchClient, logger, defaultRouteTimeouts())
+}
+
+func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, timeouts routeTimeouts) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	s := &Server{
 		config:        cfg,
+		timeouts:      timeouts,
 		router:        chi.NewRouter(),
 		listen:        net.Listen,
 		logger:        logger,
@@ -98,24 +185,68 @@ func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncSer
 		monarchClient: monarchClient,
 	}
 
+	s.configErr = cfg.Validate()
+
 	s.setupMiddleware()
 	s.setupRoutes()
 
 	return s
 }
 
-// setupMiddleware configures global middleware.
+// setupMiddleware configures global middleware. Order matters: Logging sees the
+// final status of every request; Deadlines bounds body reads and default writes
+// ahead of every middleware that can return early; LoopbackHost (loopback binds
+// only) rejects DNS-rebound Host headers before CORS/routing; CORS runs before
+// /api BearerAuth so preflights need no token and 401s carry CORS headers.
 func (s *Server) setupMiddleware() {
 	s.router.Use(middleware.Logging(s.logger))
 	s.router.Use(middleware.Recoverer(s.logger))
+	// Bound request-body reads and non-streaming writes globally, ahead of every
+	// middleware or router handler that can answer early (LoopbackHost 403, CORS
+	// 403/204, BearerAuth 401, 404/405). Intentional streaming (SSE) routes lift
+	// the write deadline via http.NewResponseController(w).SetWriteDeadline(time.Time{}).
+	s.router.Use(middleware.Deadlines(s.timeouts.read, s.timeouts.write))
 
+	if IsLoopbackHost(s.config.Host) {
+		s.router.Use(middleware.LoopbackHost())
+	}
+
+	origins, err := middleware.NormalizeAllowedOrigins(s.config.AllowedOrigins)
+	if err != nil {
+		origins = nil // fail closed; Start reports s.configErr
+	}
 	corsConfig := middleware.CORSConfig{
-		AllowedOrigins: s.config.AllowedOrigins,
+		AllowedOrigins: origins,
 		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
 		SameOrigin:     s.sameOrigin,
+		RouteExists:    s.routeExists,
 	}
 	s.router.Use(middleware.CORS(corsConfig))
+}
+
+// routeMatchMethods are the non-OPTIONS methods a preflight may target.
+var routeMatchMethods = []string{
+	http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete,
+}
+
+// routeExists reports whether any non-OPTIONS route matches the request path.
+// Each probe uses a fresh chi.RouteContext because Match mutates it; reusing
+// the request's context would corrupt URL params and routing downstream.
+func (s *Server) routeExists(r *http.Request) bool {
+	path := r.URL.RawPath
+	if path == "" {
+		path = r.URL.Path
+	}
+	if path == "" {
+		path = "/"
+	}
+	for _, method := range routeMatchMethods {
+		if s.router.Match(chi.NewRouteContext(), method, path) {
+			return true
+		}
+	}
+	return false
 }
 
 // sameOrigin returns the canonical HTTP origin for the server's bound loopback
@@ -127,7 +258,7 @@ func (s *Server) sameOrigin() string {
 		return ""
 	}
 	if s.config.Port > 0 {
-		return canonicalLoopbackOrigin(s.config.Host, s.config.Port)
+		return httpsec.CanonicalOrigin("http", normalizeHost(s.config.Host), s.config.Port, true)
 	}
 	addr := s.BoundAddr()
 	if addr == "" {
@@ -137,27 +268,11 @@ func (s *Server) sameOrigin() string {
 	if err != nil {
 		return ""
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port <= 0 {
+	port, ok := httpsec.ParsePort(portStr)
+	if !ok {
 		return ""
 	}
-	return canonicalLoopbackOrigin(host, port)
-}
-
-func canonicalLoopbackOrigin(host string, port int) string {
-	h := normalizeHost(host)
-	if strings.EqualFold(h, "localhost") {
-		h = "localhost"
-	} else if addr, err := netip.ParseAddr(h); err == nil {
-		h = addr.Unmap().String()
-	}
-	if port == 80 {
-		if strings.Contains(h, ":") {
-			return "http://[" + h + "]"
-		}
-		return "http://" + h
-	}
-	return "http://" + net.JoinHostPort(h, strconv.Itoa(port))
+	return httpsec.CanonicalOrigin("http", normalizeHost(host), port, true)
 }
 
 // setupRoutes configures all API routes.
@@ -169,15 +284,19 @@ func (s *Server) setupRoutes() {
 		dto.WriteError(w, http.StatusMethodNotAllowed, dto.MethodNotAllowedError("method not allowed"))
 	})
 
-	// Health check (no /api prefix - for load balancers)
+	// Health check (no /api prefix - for load balancers; never requires a token)
 	healthHandler := handlers.NewHealthHandler()
 	s.router.Get("/health", healthHandler.ServeHTTP)
 
 	// API routes
-	s.router.Route("/api", func(r chi.Router) {
+	s.router.Route("/api", func(api chi.Router) {
+		if tok := s.config.bearerToken(); tok != "" {
+			api.Use(middleware.BearerAuth(tok))
+		}
+		// Telemetry runs after BearerAuth so unauthenticated probes never fire it.
 		if cb := s.config.OnFirstAPIRequest; cb != nil {
 			var once sync.Once
-			r.Use(func(next http.Handler) http.Handler {
+			api.Use(func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 					if req.Method != http.MethodOptions {
 						once.Do(func() {
@@ -189,48 +308,57 @@ func (s *Server) setupRoutes() {
 			})
 		}
 
-		// Orders
-		ordersHandler := handlers.NewOrdersHandler(s.repo)
-		r.Get("/orders", ordersHandler.List)
-		r.Get("/orders/{id}", ordersHandler.Get)
+		s.setupStandardAPIRoutes(api)
 
-		// Items
-		itemsHandler := handlers.NewItemsHandler(s.repo)
-		r.Get("/items/search", itemsHandler.Search)
-
-		// Sync runs (historical)
-		runsHandler := handlers.NewRunsHandler(s.repo)
-		r.Get("/runs", runsHandler.List)
-		r.Get("/runs/{id}", runsHandler.Get)
-
-		// Stats
-		statsHandler := handlers.NewStatsHandler(s.repo)
-		r.Get("/stats", statsHandler.Get)
-
-		// Ledgers
-		ledgersHandler := handlers.NewLedgersHandler(s.repo)
-		r.Get("/ledgers", ledgersHandler.List)
-		r.Get("/ledgers/{id}", ledgersHandler.Get)
-		r.Get("/orders/{orderID}/ledger", ledgersHandler.GetByOrderID)
-		r.Get("/orders/{orderID}/ledgers", ledgersHandler.GetHistoryByOrderID)
-
-		// Sync operations (live sync jobs)
-		if s.syncService != nil {
-			syncHandler := handlers.NewSyncHandler(s.syncService)
-			r.Post("/sync", syncHandler.StartSync)
-			r.Get("/sync", syncHandler.ListAllSyncs)
-			r.Get("/sync/active", syncHandler.ListActiveSyncs)
-			r.Get("/sync/{jobId}", syncHandler.GetSyncStatus)
-			r.Delete("/sync/{jobId}", syncHandler.CancelSync)
-		}
-
-		// Transactions (Monarch)
+		// Transactions (Monarch) — slow upstream queries get a longer write deadline.
 		if s.monarchClient != nil {
-			transactionsHandler := handlers.NewTransactionsHandler(s.monarchClient)
-			r.Get("/transactions", transactionsHandler.List)
-			r.Get("/transactions/{id}", transactionsHandler.Get)
+			api.Group(func(r chi.Router) {
+				r.Use(middleware.Deadlines(0, s.timeouts.transactionsWrite))
+				transactionsHandler := handlers.NewTransactionsHandler(s.monarchClient)
+				r.Get("/transactions", transactionsHandler.List)
+				r.Get("/transactions/{id}", transactionsHandler.Get)
+			})
 		}
 	})
+}
+
+// setupStandardAPIRoutes registers the non-streaming /api routes that share the
+// default per-route deadlines.
+func (s *Server) setupStandardAPIRoutes(r chi.Router) {
+	// Orders
+	ordersHandler := handlers.NewOrdersHandler(s.repo)
+	r.Get("/orders", ordersHandler.List)
+	r.Get("/orders/{id}", ordersHandler.Get)
+
+	// Items
+	itemsHandler := handlers.NewItemsHandler(s.repo)
+	r.Get("/items/search", itemsHandler.Search)
+
+	// Sync runs (historical)
+	runsHandler := handlers.NewRunsHandler(s.repo)
+	r.Get("/runs", runsHandler.List)
+	r.Get("/runs/{id}", runsHandler.Get)
+
+	// Stats
+	statsHandler := handlers.NewStatsHandler(s.repo)
+	r.Get("/stats", statsHandler.Get)
+
+	// Ledgers
+	ledgersHandler := handlers.NewLedgersHandler(s.repo)
+	r.Get("/ledgers", ledgersHandler.List)
+	r.Get("/ledgers/{id}", ledgersHandler.Get)
+	r.Get("/orders/{orderID}/ledger", ledgersHandler.GetByOrderID)
+	r.Get("/orders/{orderID}/ledgers", ledgersHandler.GetHistoryByOrderID)
+
+	// Sync operations (live sync jobs)
+	if s.syncService != nil {
+		syncHandler := handlers.NewSyncHandler(s.syncService)
+		r.Post("/sync", syncHandler.StartSync)
+		r.Get("/sync", syncHandler.ListAllSyncs)
+		r.Get("/sync/active", syncHandler.ListActiveSyncs)
+		r.Get("/sync/{jobId}", syncHandler.GetSyncStatus)
+		r.Delete("/sync/{jobId}", syncHandler.CancelSync)
+	}
 }
 
 // Start starts the HTTP server.
@@ -238,19 +366,28 @@ func (s *Server) Start() error {
 	host := normalizeHost(s.config.Host)
 	addr := s.config.ListenAddr()
 
-	if !IsLoopbackHost(host) {
+	if s.configErr != nil {
+		return s.configErr
+	}
+	if !IsLoopbackHost(host) && s.config.bearerToken() == "" {
 		s.logger.Warn("binding API server to non-loopback address without authentication",
 			"host", host,
 			"addr", addr,
 		)
 	}
 
+	// No ReadTimeout/WriteTimeout: a server-wide ReadTimeout makes net/http's
+	// background read cancel idle streaming (SSE) requests, and WriteTimeout cuts
+	// off streams and slow Monarch queries. Global middleware bounds body reads
+	// and non-streaming writes instead, and DisableGeneralOptionsHandler ensures
+	// server-wide "OPTIONS *" requests also pass through that middleware rather
+	// than net/http's un-timed globalOptionsHandler.
 	httpSrv := &http.Server{
-		Addr:         addr,
-		Handler:      s.router,
-		ReadTimeout:  15 * time.Second,
-		WriteTimeout: 15 * time.Second,
-		IdleTimeout:  60 * time.Second,
+		Addr:                         addr,
+		Handler:                      s.router,
+		DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout:            10 * time.Second,
+		IdleTimeout:                  60 * time.Second,
 	}
 
 	s.mu.Lock()

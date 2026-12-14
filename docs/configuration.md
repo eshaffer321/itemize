@@ -132,6 +132,14 @@ observability:
     level: "info"                       # debug | info | warn | error
     format: "text"                      # text | json
     file_path: ""                       # optional log file path (writes to both stderr and file)
+
+server:                                 # `itemize serve` settings (CLI flags override)
+  host: "127.0.0.1"                     # bind address; non-loopback requires api_token (or -allow-insecure-remote)
+  port: 8080
+  allowed_origins:                      # CORS origins; replaces the localhost:3000/5173 defaults, [] disables
+    - "tauri://localhost"
+    - "https://ui.tailnet.ts.net"
+  api_token: "${ITEMIZE_API_TOKEN}"     # static bearer token for /api/* (>= 16 chars, no whitespace)
 ```
 
 ---
@@ -204,7 +212,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize owners [list\|set\|clear]` | List or assign Monarch household transaction owners per provider/account |
 | `itemize init [-no-browser]` | Interactively verify and save an AI provider credential (`ollama`, `lmstudio`, `chatgpt`, `openrouter`, `anthropic`, `openai`, `gemini`) |
 | `itemize auth [status\|login\|logout]` | Inspect, log in to, or remove local AI provider credentials (`-json` supported) |
-| `itemize serve [-port 8080] [-verbose]` | Run the local HTTP sync API server |
+| `itemize serve [-host 127.0.0.1] [-port 8080] [-allowed-origins list] [-allow-insecure-remote] [-verbose]` | Run the local HTTP sync API server (see [API server](#api-server)) |
 | `itemize help` (or `-h`, `-help`, `--help`) | Print CLI usage, commands, flags, environment variables, and exit codes |
 | `itemize version` (or `-version`, `--version`) | Print build version, commit, and timestamp (populated on release binaries) |
 
@@ -300,6 +308,8 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `ITEMIZE_DISABLE_KEYCHAIN` | Set to `1` to skip the OS keyring and use the `0600` JSON file credential store (macOS/Linux) |
 | `ITEMIZE_CREDENTIALS_FILE` | Override fallback AI credentials file path (default `~/.itemize/credentials.json`) |
 | `ITEMIZE_AUTH_DIR` | Override local auth metadata directory (default `~/.itemize/auth`) |
+| `ITEMIZE_API_TOKEN` | Static bearer token required on `itemize serve` `/api/*` routes (>= 16 printable characters, no whitespace; overrides `server.api_token`). Required for non-loopback `-host` binds |
+| `ITEMIZE_API_ALLOWED_ORIGINS` | Comma-separated CORS origins for `itemize serve` (replaces defaults; overrides `server.allowed_origins`; `-allowed-origins` overrides it). Blank is treated as unset |
 | `LOG_LEVEL` | `debug`, `info`, `warn`, or `error` (overrides `config.yaml`) |
 | `LOG_FORMAT` | `text` or `json` (overrides `config.yaml`) |
 | `NO_COLOR` | Set to any non-empty value to disable ANSI colors in CLI output |
@@ -328,14 +338,36 @@ Mappings are persisted to `~/.itemize/owners.yaml` (override with `-file <path>`
 
 ## API server
 
-`itemize serve` exposes the sync service and history store over local HTTP:
+`itemize serve` exposes the sync service and history store over HTTP. It binds `127.0.0.1:8080` by default:
 
 ```bash
-itemize serve -port 8080
+itemize serve                    # loopback only, no token needed
+itemize serve -port 8085 -verbose
 ```
 
-> [!WARNING]
-> `itemize serve` listens on `:8080` across local network interfaces without authentication middleware (CORS is restricted to `localhost:3000` and `localhost:5173`). Run it only on trusted machines or behind a local firewall.
+Settings resolve as CLI flag > environment variable > `config.yaml` `server:` > built-in default.
+
+**Loopback binds (default).** Every request must carry a loopback `Host` header (`localhost`, `127.0.0.1`, `[::1]`, with an optional port). Anything else, such as `Host: evil.example:8080`, gets `403 {"code":"forbidden"}`. This blocks DNS-rebinding attacks, where a web page points its own hostname at `127.0.0.1` to read local data. `X-Forwarded-Host` is never trusted.
+
+**CORS origins.** Browser UIs are allowed only from listed origins. The defaults are `http://localhost:3000` and `http://localhost:5173`. Setting `-allowed-origins`, `ITEMIZE_API_ALLOWED_ORIGINS`, or `server.allowed_origins` **replaces** the defaults, and `-allowed-origins=""` or `allowed_origins: []` disables cross-origin access entirely. Origins must be `scheme://host[:port]`. Custom desktop and mobile schemes are accepted. `*`, `null`, paths, queries, and userinfo are rejected at startup.
+
+```bash
+itemize serve -allowed-origins "tauri://localhost,wails://wails.localhost"   # desktop shells
+itemize serve -allowed-origins "http://localhost:5173,https://ui.tailnet.ts.net"
+```
+
+**Remote binds (Tailscale/LAN) need a bearer token.** A non-loopback `-host` (for example a Tailscale IP or `0.0.0.0`) refuses to start unless `ITEMIZE_API_TOKEN` (or `server.api_token`) is set. With a token, every `/api/*` request needs `Authorization: Bearer <token>`. Tokens in query strings are never accepted, and `GET /health` stays open. There is no `-token` flag, so the token never shows up in `ps` output. `-allow-insecure-remote` overrides the check and logs a loud warning. TLS is out of scope: put the server behind Tailscale or a reverse proxy.
+
+```bash
+export ITEMIZE_API_TOKEN="$(openssl rand -hex 32)"
+itemize serve -host 100.101.102.103 -allowed-origins "https://ui.tailnet.ts.net"
+# Pass the Authorization header via stdin so the token never appears in process arguments:
+printf 'header = "Authorization: Bearer %s"\n' "$ITEMIZE_API_TOKEN" | curl -K - http://100.101.102.103:8080/api/orders
+```
+
+A token set on a loopback bind is enforced there too. Browser preflights (`OPTIONS`) succeed without a token, and `401` responses carry CORS headers so a UI can read them. There are no `/api/auth/*` routes yet. When they land (#182), they stay loopback-only even with a valid token.
+
+**Timeouts and streaming.** The server sets `ReadHeaderTimeout: 10s` and `IdleTimeout: 60s` with no server-wide read or write timeout. Global middleware applies a 15s body-read deadline (cleared at EOF so it never cancels slow handlers) and a 30s default write deadline across all responses, including early `401`/`403`/`404` rejections. `/api/transactions` extends the write deadline to 60s for slow Monarch queries, and future streaming (SSE) routes clear the write deadline via `http.ResponseController.SetWriteDeadline(time.Time{})` so they can flush indefinitely.
 
 ---
 

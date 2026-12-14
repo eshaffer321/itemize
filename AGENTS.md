@@ -72,6 +72,7 @@ Reads `config.yaml` or env vars (`env > config.yaml > credential store` preceden
 - `CATEGORIZER_PROVIDER` — `openai`, `openai-decisions`, `chatgpt`, `openrouter`, `anthropic`, `gemini`, `claude-cli`, `agy-cli`, `ollama`, or `lmstudio` to force a backend (auto-detected from env/config/auth store otherwise)
 - `CATEGORIZER_REVIEW_THRESHOLD` — optional `(0, 1]` confidence threshold override (`categorizer.review_threshold`; defaults: `0.46` for `openai-decisions` with explicit review, `0.70` without, `0.75` for chat backends)
 - `CATEGORIZER_EXPLICIT_REVIEW` — optional `true`/`false` override (`categorizer.explicit_review`) controlling explicit abstain/review choices on supporting backends
+- API server (`itemize serve`) — `server:` block in `config.yaml` (`host`, `port`, `allowed_origins`, `api_token`). `ITEMIZE_API_TOKEN` (env > `server.api_token`) is a static bearer token for `/api/*` and is **required** for non-loopback `-host` binds (fail-closed; `-allow-insecure-remote` overrides). `ITEMIZE_API_ALLOWED_ORIGINS` / `-allowed-origins` / `server.allowed_origins` **replace** the `localhost:3000`/`5173` CORS defaults. Loopback binds reject non-loopback `Host` headers (DNS-rebinding guard).
 - SQLite DB auto-created at `monarch_sync.db`
 
 ## Architecture

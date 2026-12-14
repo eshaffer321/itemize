@@ -357,6 +357,7 @@ func ClassifyErrorKindForProvider(err error, provider string) string {
 		"invalid openai_base_url",
 		"not found in path",
 		"not signed in",
+		"invalid api server config",
 	}
 	for _, marker := range configMarkers {
 		if strings.Contains(lower, marker) {

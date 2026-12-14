@@ -12,6 +12,34 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-14: `itemize serve` DNS rebinding, CORS edge cases, unauthenticated remote binds, and SSE-hostile timeouts (issue #292)
+
+**Description:** Live QA of `itemize serve` found four transport and security gaps:
+1. Nothing validated the `Host` header. A DNS-rebound `Host: evil.example:<port>` read `/api/orders` and passed `POST /api/sync` CSRF checks with a same-origin `Origin`.
+2. `Vary: Origin` was never sent. `OPTIONS /does-not-exist` returned `204` with `Access-Control-Allow-*` headers. Allowed origins were hardcoded to `localhost:3000`/`5173`.
+3. A non-loopback `-host` only logged a warning and served `/api/*` without authentication.
+4. Server-wide `ReadTimeout`/`WriteTimeout` of 15s would kill SSE streams and slow Monarch `/api/transactions` calls.
+
+**Test Case:**
+- `internal/api/middleware/security_test.go`: `TestIsLoopbackRequestHost`, `TestLoopbackHost`, `TestDeadlines`, `TestBearerAuth`, `TestNormalizeAllowedOrigins`, `TestCORS_VaryAndRouteAwarePreflight`.
+- `internal/api/server_security_test.go`: `TestServer_DNSRebindingGuard`, `TestServer_CORSRouteAwarePreflightAndVary`, `TestServer_BearerAuthRemoteBrowserFlow`, `TestServer_ConfigErrorsClassifyAsConfigTelemetry`.
+- `internal/api/server_security_internal_test.go`: `TestConfig_Validate`, `TestServer_Start_FailsClosedBeforeListen` (listen spy count 0), `TestServer_SSEStreamingOverRealTCP` (real `Server.Start()` listener), `TestServer_RouteDeadlinesWiring`, `TestServer_UnauthenticatedSlowBodyClosedOverRealTCP`.
+- `internal/cli/serve_security_test.go` and `internal/infrastructure/config/server_config_test.go`: flag > env > `config.yaml` > default precedence, including the explicit-empty origin lists.
+
+**Root Cause:** The router had no `Host` middleware. CORS short-circuited every `OPTIONS` and skipped `Vary`. `api.Config` had no token or fail-closed bind check. `http.Server` used fixed read and write timeouts instead of per-route deadlines.
+
+**Fix Applied:**
+- Added `middleware.LoopbackHost` and `IsLoopbackRequestHost` (strict RFC 3986 parsing that reuses `httpsec.IsLoopbackHost`), active on loopback binds only.
+- CORS now sends `Vary: Origin` and checks routes on `OPTIONS` (`chi.Mux.Match` with a fresh route context). Configurable origins go through `NormalizeAllowedOrigins`.
+- Added `middleware.BearerAuth`, which compares SHA-256 digests in constant time and is fed by `ITEMIZE_API_TOKEN` / `server.api_token`.
+- Added the `ErrInsecureNonLoopbackBind` and `ErrInvalidConfig` checks, which run before listen (including failing closed on malformed `config.yaml` via `config.LoadError` so a YAML syntax error cannot silently disable `server.api_token`).
+- `http.Server` now uses `ReadHeaderTimeout: 10s` with no read or write timeout. `middleware.Deadlines` adds a global body-only read deadline (cleared at EOF so it cannot cancel `r.Context()` through net/http's background read) and a global 30s default write deadline (covering early 401/403/404 responses and standard routes), with `/api/transactions` extending write to 60s and streaming routes lifting the write deadline via `ResponseController.SetWriteDeadline(time.Time{})`. Regression tests: `TestDeadlines_RealTCPDoesNotCancelSlowHandlers`, `TestDeadlines_BoundsUnreadBodyDiscard`, `TestServer_RouteDeadlinesWiring`, and `TestServer_UnauthenticatedSlowBodyClosedOverRealTCP`.
+- Router tests now build loopback requests instead of using `httptest`'s default `example.com` host.
+
+**Reference:** #292.
+
+---
+
 ### 2026-12-14: CLI fixtures inherit shell credentials (issue #253)
 
 Doctor's invalid OpenAI URL check could select OpenRouter when `OPENROUTER_API_KEY` was exported. An inherited `CATEGORIZER_PROVIDER` could change telemetry's backend or prevent the Target dry run from reaching the missing `session-wife.json` check. An exported `MONARCH_COOKIE` also changed offline Doctor's credential source without affecting its summary counts. Five Home Depot fixtures loaded unrelated credentials through `config.LoadFromEnv()`.

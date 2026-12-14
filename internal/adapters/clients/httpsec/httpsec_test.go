@@ -35,12 +35,73 @@ func TestIsLoopbackHost(t *testing.T) {
 		{host: "10.0.0.1", want: false},
 		{host: "example.com", want: false},
 		{host: "localhost.example.com", want: false},
+		{host: "[127.0.0.1]", want: false},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.host, func(t *testing.T) {
 			assert.Equal(t, tc.want, IsLoopbackHost(tc.host))
 		})
+	}
+}
+
+func TestParsePort(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want int
+		ok   bool
+	}{
+		{"1", 1, true},
+		{"80", 80, true},
+		{"00080", 80, true},
+		{"65535", 65535, true},
+		{"", 0, false},
+		{"0", 0, false},
+		{"65536", 0, false},
+		{"080080", 0, false},
+		{"+80", 0, false},
+		{"80a", 0, false},
+	} {
+		got, ok := ParsePort(tc.in)
+		assert.Equal(t, tc.ok, ok, tc.in)
+		assert.Equal(t, tc.want, got, tc.in)
+	}
+}
+
+func TestParseStrictHostPort(t *testing.T) {
+	hostname, ok := ParseStrictHostPort("[::1]:8080")
+	assert.True(t, ok)
+	assert.Equal(t, "[::1]", hostname)
+
+	hostname, ok = ParseStrictHostPort("localhost")
+	assert.True(t, ok)
+	assert.Equal(t, "localhost", hostname)
+
+	for _, bad := range []string{"", " 127.0.0.1", "localhost.", "::1", "[127.0.0.1]", "[::1", "[::1]x", "127.0.0.1:0", "127.0.0.1@evil", "127.0.0.1/a"} {
+		_, ok := ParseStrictHostPort(bad)
+		assert.False(t, ok, "should reject %q", bad)
+	}
+}
+
+func TestCanonicalOrigin(t *testing.T) {
+	tests := []struct {
+		scheme, host string
+		port         int
+		unmapV4      bool
+		want         string
+	}{
+		{"HTTP", "LocalHost", 80, true, "http://localhost"},
+		{"https", "UI.Tailnet.TS.net", 443, false, "https://ui.tailnet.ts.net"},
+		{"http", "[0:0:0:0:0:0:0:1]", 80, false, "http://[::1]"},
+		{"http", "0:0:0:0:0:0:0:1", 3000, false, "http://[::1]:3000"},
+		{"http", "::ffff:127.0.0.1", 3000, true, "http://127.0.0.1:3000"},
+		{"http", "[::ffff:127.0.0.1]", 80, true, "http://127.0.0.1"},
+		{"http", "::ffff:127.0.0.1", 3000, false, "http://[::ffff:7f00:1]:3000"},
+		{"http", "::ffff:7f00:1", 3000, false, "http://[::ffff:7f00:1]:3000"},
+		{"tauri", "localhost", 0, false, "tauri://localhost"},
+	}
+	for _, tc := range tests {
+		assert.Equal(t, tc.want, CanonicalOrigin(tc.scheme, tc.host, tc.port, tc.unmapV4))
 	}
 }
 

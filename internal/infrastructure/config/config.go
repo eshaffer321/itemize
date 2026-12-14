@@ -40,7 +40,9 @@ type Config struct {
 	Categorizer    CategorizerConfig   `yaml:"categorizer"`
 	Storage        StorageConfig       `yaml:"storage"`
 	Observability  ObservabilityConfig `yaml:"observability"`
-	LoadWarning    string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse
+	Server         ServerConfig        `yaml:"server"`
+	LoadWarning    string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse or had non-fatal warnings
+	LoadError      error               `yaml:"-"` // Populated when config.yaml existed on disk but failed to read or parse
 	FromConfigFile bool                `yaml:"-"` // True when loaded from a YAML file on disk
 }
 
@@ -295,6 +297,17 @@ func (c HomeDepotConfig) RateLimitDuration() (time.Duration, error) {
 	return d, nil
 }
 
+// ServerConfig holds `itemize serve` API server settings.
+type ServerConfig struct {
+	Host string `yaml:"host"`
+	Port int    `yaml:"port"`
+	// AllowedOrigins replaces the built-in localhost dev origins when non-nil;
+	// an explicit empty list (allowed_origins: []) disables cross-origin access.
+	AllowedOrigins []string `yaml:"allowed_origins"`
+	// APIToken is the static bearer token for /api/* (ITEMIZE_API_TOKEN overrides).
+	APIToken string `yaml:"api_token"`
+}
+
 // ObservabilityConfig holds observability settings
 type ObservabilityConfig struct {
 	Logging LoggingConfig `yaml:"logging"`
@@ -487,6 +500,7 @@ func LoadFromEnv() *Config {
 		},
 	}
 	applyCategorizerEnvOverrides(cfg)
+	applyServerEnvOverrides(cfg)
 	return cfg
 }
 
@@ -503,8 +517,8 @@ func LoadOrEnv() *Config {
 // AGY_CLI_BINARY, AGY_CLI_MODEL, CATEGORIZER_PROVIDER,
 // CATEGORIZER_REVIEW_THRESHOLD, CATEGORIZER_EXPLICIT_REVIEW,
 // MONARCH_COOKIE, MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR,
-// MONARCH_REVIEW_LOW_CONFIDENCE, and MONARCH_INCLUDE_ORDER_LINKS environment
-// variables override config.yaml values.
+// MONARCH_REVIEW_LOW_CONFIDENCE, MONARCH_INCLUDE_ORDER_LINKS, ITEMIZE_API_TOKEN,
+// and ITEMIZE_API_ALLOWED_ORIGINS environment variables override config.yaml values.
 // HOMEDEPOT_COOKIE_FILE applies only when config.yaml sets no Home Depot cookie_file.
 // If path exists on disk but fails to parse, LoadWarning is recorded on the
 // returned Config instead of silently hiding the broken file.
@@ -590,17 +604,45 @@ func LoadOrEnv_WithPath(path string) *Config {
 			cfg.Providers.HomeDepot.CookieFile = strings.TrimSpace(os.Getenv("HOMEDEPOT_COOKIE_FILE"))
 		}
 		mergeDefaultOwnersOverlay(cfg)
+		applyServerEnvOverrides(cfg)
 		return cfg
 	}
 
 	fallback := LoadFromEnv()
 	if !errors.Is(err, os.ErrNotExist) {
-		warn := fmt.Sprintf("failed to parse %s: %v", path, err)
-		prependLoadWarning(fallback, warn)
-		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", warn)
+		fallback.LoadError = fmt.Errorf("failed to parse %s: %w", path, err)
+		prependLoadWarning(fallback, fallback.LoadError.Error())
+		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", fallback.LoadError)
 	}
 	mergeDefaultOwnersOverlay(fallback)
 	return fallback
+}
+
+// applyServerEnvOverrides applies ITEMIZE_API_TOKEN and
+// ITEMIZE_API_ALLOWED_ORIGINS (comma-separated) over config.yaml server values.
+// Blank values are treated as unset, matching every other env override.
+func applyServerEnvOverrides(cfg *Config) {
+	if cfg == nil {
+		return
+	}
+	if val := strings.TrimSpace(os.Getenv("ITEMIZE_API_TOKEN")); val != "" {
+		cfg.Server.APIToken = val
+	}
+	if val := strings.TrimSpace(os.Getenv("ITEMIZE_API_ALLOWED_ORIGINS")); val != "" {
+		cfg.Server.AllowedOrigins = SplitCommaList(val)
+	}
+}
+
+// SplitCommaList splits a comma-separated list, trimming whitespace and
+// dropping blank entries. It always returns a non-nil slice.
+func SplitCommaList(s string) []string {
+	out := []string{}
+	for _, part := range strings.Split(s, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func applyCategorizerEnvOverrides(cfg *Config) {
