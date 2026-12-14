@@ -103,7 +103,8 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
 `type: summary` or `type(scope): summary`, with `feat|fix|refactor|test|docs|chore`. Before committing:
 `make check-fmt lint` and `go test -race ./...`. Codecov wants 80% coverage on changed lines. For a
 behavior change, put a `-dry-run` trace or reproduction output in the PR (`CONTRIBUTING.md`). The repo is
-public: replace order IDs, dates, totals and item names in a trace before posting it.
+public, so post no real purchase data: replace account names, order IDs, dates, amounts and item names
+with placeholders first.
 
 ## Adding a provider
 
