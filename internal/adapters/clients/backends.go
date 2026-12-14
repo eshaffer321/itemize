@@ -1059,6 +1059,11 @@ func ResolveRecordBackend(rec credentials.Record, logger *slog.Logger) (BackendR
 	}, nil
 }
 
+// BackendNames returns every valid CATEGORIZER_PROVIDER value in priority order.
+func BackendNames() []string {
+	return backendSpecNames(backendSpecs)
+}
+
 // CategorizerFixHint returns an actionable troubleshooting hint for the
 // configured or auto-detected categorization backend.
 func CategorizerFixHint(cfg *config.Config) string {

@@ -118,6 +118,20 @@ Each bug fix entry should include:
 
 ---
 
+### 2026-12-13: Provider `-h` environment help drifted from `itemize -h` (issue #254)
+
+**Description:** The environment-variable help existed twice: as a raw string in `PrintUsage` (`internal/cli/usage.go`) and as `Fprintln` calls in `ParseSyncFlags` (`internal/cli/flags.go`, shown by `itemize walmart|costco|target|homedepot -h`). The copies drifted. Provider help omitted `ITEMIZE_DISABLE_KEYCHAIN`, `ITEMIZE_CREDENTIALS_FILE`, `ITEMIZE_AUTH_DIR` and all Target variables (even `itemize target -h`), the two copies gave different Amazon setup hints, and neither listed `OPENAI_MODEL`, `ANTHROPIC_MODEL` or `HOMEDEPOT_COOKIE_FILE`. The `CATEGORIZER_PROVIDER` choices were typed by hand in both, which is how `ollama` and `lmstudio` were missing when the issue was filed.
+
+**Test Case:** `internal/cli/usage_test.go` (`TestEnvHelp_SharedBetweenTopLevelAndProviderHelp`: the provider help's environment section must appear verbatim in top-level help; both help paths name every `clients.BackendNames()` value and the previously missing variables; neither shows the old `itemize amazon setup` hint).
+
+**Root Cause:** Two hand-maintained copies of the same help text, and a backend list not tied to `backendSpecs`.
+
+**Fix Applied:** One `envHelp` template and `writeEnvHelp` in `internal/cli/usage.go`, called by both `PrintUsage` and the `ParseSyncFlags` usage func. The `CATEGORIZER_PROVIDER` choices come from the new `clients.BackendNames()`, which reuses the `backendSpecNames(backendSpecs)` helper behind the "unknown categorizer provider" error. The shared text is the union of both copies, with the `itemize connect amazon` hint and the three missing variables added.
+
+**Reference:** #254.
+
+---
+
 ### 2026-12-13: Costco receipts-only (or online-only) lookup failure still exits 0 (issue #283)
 
 **Description:** Follow-up to #275. When only one Costco lookup failed, `Provider.FetchOrders` logged an `Error` line and returned the other source's orders with a nil error, so the run exited 0. A receipts-only failure with no online orders (receipts carry almost all Costco purchases) looked exactly like the #275 bug: exit 0, nothing synced, and the cause only in a log line.
