@@ -3,6 +3,9 @@ package cli
 import (
 	"fmt"
 	"io"
+	"strings"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 )
 
 // PrintUsage writes the top-level itemize CLI usage and environment variable
@@ -109,18 +112,38 @@ Advanced Amazon Authentication:
   -headless        Run Amazon browser profile import headlessly
   -skip-auth-check Skip Amazon auth validation after importing cookies
 
-Environment Variables:
+`)
+	if err != nil {
+		return err
+	}
+	if err := writeEnvHelp(w); err != nil {
+		return err
+	}
+	_, err = fmt.Fprint(w, `
+Exit Codes:
+  0   Clean success
+  1   General, config, storage, partial target/order failure, or failed doctor check
+  2   Invalid CLI flag or usage error
+  3   Authentication failure (expired MONARCH_COOKIE or retailer session) on sync/learn/undo/owners
+`)
+	return err
+}
+
+// envHelp's %s is filled with the valid CATEGORIZER_PROVIDER values.
+const envHelp = `Environment Variables:
   MONARCH_COOKIE               Monarch browser session cookie override (or run 'itemize connect monarch')
   OPENAI_API_KEY               OpenAI API key
+  OPENAI_MODEL                 OpenAI-compatible model override (default gpt-6-luna; also sets the ollama/lmstudio model)
   OPENAI_DECISIONS_MODEL       Model override for CATEGORIZER_PROVIDER=openai-decisions
   OPENAI_BASE_URL              Custom OpenAI-compatible endpoint (e.g. http://localhost:11434/v1)
   CHATGPT_MODEL                Model override for CATEGORIZER_PROVIDER=chatgpt
   OPENROUTER_API_KEY           OpenRouter API key (or run 'itemize auth login openrouter')
   OPENROUTER_MODEL             OpenRouter model override (default openrouter/free)
   ANTHROPIC_API_KEY            Anthropic Claude API key
+  ANTHROPIC_MODEL              Anthropic model override (default claude-haiku-4-5)
   GEMINI_API_KEY               Google AI Studio (Gemini) API key
   GEMINI_MODEL                 Gemini model override (default gemini-3.5-flash-lite)
-  CATEGORIZER_PROVIDER         Force backend: 'openai', 'openai-decisions', 'chatgpt', 'openrouter', 'anthropic', 'gemini', 'claude-cli', 'agy-cli', 'ollama', or 'lmstudio'
+  CATEGORIZER_PROVIDER         Force backend: %s
   CATEGORIZER_REVIEW_THRESHOLD Override low-confidence threshold in (0, 1]
   CATEGORIZER_EXPLICIT_REVIEW  Enable/disable explicit review choices ('true'/'false')
   CLAUDE_CLI_MODEL             Model override for CATEGORIZER_PROVIDER=claude-cli
@@ -134,17 +157,22 @@ Environment Variables:
 
 Provider-Specific Environment Variables:
   AMAZON_ACCOUNT_NAME        Amazon cookie account name (optional)
-                             Run 'itemize amazon setup -account <name>' first
+                             Run 'itemize connect amazon -account <name>' first
   AMAZON_COOKIE_FILE         Explicit amazon-go cookie file (optional)
   TARGET_ACCOUNT_NAME        Target session account name (optional, default 'default')
   ITEMIZE_TARGET_DIR         Where Target sessions are saved (default ~/.itemize/target)
   ITEMIZE_TARGET_DUMP_DIR    Save every Target API response here (for debugging)
+  HOMEDEPOT_COOKIE_FILE      Home Depot cookie file (default ~/.homedepot-api/cookies.json)
+`
 
-Exit Codes:
-  0   Clean success
-  1   General, config, storage, partial target/order failure, or failed doctor check
-  2   Invalid CLI flag or usage error
-  3   Authentication failure (expired MONARCH_COOKIE or retailer session) on sync/learn/undo/owners
-`)
+// writeEnvHelp is the single copy of the environment-variable help, shared by
+// PrintUsage and provider sync help (ParseSyncFlags).
+func writeEnvHelp(w io.Writer) error {
+	names := clients.BackendNames()
+	quoted := make([]string, len(names))
+	for i, name := range names {
+		quoted[i] = "'" + name + "'"
+	}
+	_, err := fmt.Fprintf(w, envHelp, strings.Join(quoted, ", "))
 	return err
 }
