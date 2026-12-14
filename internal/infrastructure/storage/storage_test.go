@@ -562,6 +562,13 @@ func TestStorage_ListOrders(t *testing.T) {
 		assert.Equal(t, 1, result.TotalCount)
 		assert.Equal(t, "ORDER-1", result.Orders[0].OrderID)
 	})
+
+	t.Run("clamps negative offset", func(t *testing.T) {
+		result, err := store.ListOrders(OrderFilters{Limit: -5, Offset: -5})
+		require.NoError(t, err)
+		assert.Equal(t, 50, result.Limit)
+		assert.Equal(t, 0, result.Offset)
+	})
 }
 
 func TestStorage_SearchItems(t *testing.T) {

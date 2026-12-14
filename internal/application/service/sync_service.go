@@ -141,12 +141,17 @@ func NewSyncService(
 	}
 }
 
+// NormalizeProvider returns the canonical lowercase provider identifier.
+func NormalizeProvider(provider string) string {
+	return strings.ToLower(strings.TrimSpace(provider))
+}
+
 // StartSync starts a new sync job asynchronously.
 // Note: The passed context is NOT used as the parent for the background job.
 // Background sync jobs use context.Background() to avoid being cancelled when
 // the HTTP request completes. Use CancelSync() to cancel a running job.
 func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, error) {
-	req.Provider = strings.TrimSpace(req.Provider)
+	req.Provider = NormalizeProvider(req.Provider)
 	req.Account = strings.TrimSpace(req.Account)
 
 	if !s.isValidProvider(req.Provider) {
@@ -157,6 +162,14 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	}
 	if !targets.IsValidAccountName(req.Account) {
 		return "", fmt.Errorf("%w: invalid account name %q: use only letters, numbers, dashes, and underscores", ErrInvalidSyncRequest, req.Account)
+	}
+	if req.LookbackDays == 0 {
+		req.LookbackDays = targets.DefaultLookbackDays
+	} else if req.LookbackDays < 0 || req.LookbackDays > 365 {
+		return "", fmt.Errorf("%w: lookback_days must be between 1 and 365", ErrInvalidSyncRequest)
+	}
+	if req.MaxOrders < 0 || req.MaxOrders > 1000 {
+		return "", fmt.Errorf("%w: max_orders must be between 0 and 1000", ErrInvalidSyncRequest)
 	}
 
 	// Lock per-provider so two accounts of the same retailer cannot race on

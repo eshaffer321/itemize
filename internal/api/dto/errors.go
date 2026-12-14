@@ -15,9 +15,11 @@ type APIError struct {
 // Common error codes
 const (
 	ErrCodeNotFound             = "not_found"
+	ErrCodeMethodNotAllowed     = "method_not_allowed"
 	ErrCodeBadRequest           = "bad_request"
 	ErrCodeForbidden            = "forbidden"
 	ErrCodeUnsupportedMediaType = "unsupported_media_type"
+	ErrCodePayloadTooLarge      = "payload_too_large"
 	ErrCodeInternalError        = "internal_error"
 	ErrCodeValidation           = "validation_error"
 )
@@ -33,6 +35,16 @@ func NewAPIError(code, message string) APIError {
 // NotFoundError creates a not found error response.
 func NotFoundError(resource string) APIError {
 	return NewAPIError(ErrCodeNotFound, resource+" not found")
+}
+
+// MethodNotAllowedError creates a method not allowed error response.
+func MethodNotAllowedError(message string) APIError {
+	return NewAPIError(ErrCodeMethodNotAllowed, message)
+}
+
+// PayloadTooLargeError creates a payload too large error response.
+func PayloadTooLargeError(message string) APIError {
+	return NewAPIError(ErrCodePayloadTooLarge, message)
 }
 
 // BadRequestError creates a bad request error response.

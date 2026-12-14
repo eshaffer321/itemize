@@ -387,3 +387,174 @@ func TestCORS_StateChangingCrossOriginProtection(t *testing.T) {
 		assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
 	})
 }
+
+func TestRecoverer(t *testing.T) {
+	t.Run("recovers panic, writes 500 JSON without leaking details, and logs ERROR + Logging status=500", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		panicking := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			panic("secret-boom-details")
+		})
+
+		stack := middleware.Logging(logger)(middleware.Recoverer(logger)(panicking))
+		req := httptest.NewRequest(http.MethodGet, "/boom", nil)
+		rec := httptest.NewRecorder()
+
+		stack.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+		assert.NotContains(t, rec.Body.String(), "secret-boom-details")
+		assert.NotContains(t, rec.Body.String(), "goroutine")
+
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeInternalError, apiErr.Code)
+
+		lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+		require.Len(t, lines, 2)
+
+		var panicLog struct {
+			Level string `json:"level"`
+			Msg   string `json:"msg"`
+			Panic string `json:"panic"`
+			Stack string `json:"stack"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(lines[0]), &panicLog))
+		assert.Equal(t, "ERROR", panicLog.Level)
+		assert.Equal(t, "http panic recovered", panicLog.Msg)
+		assert.Equal(t, "secret-boom-details", panicLog.Panic)
+		assert.NotEmpty(t, panicLog.Stack)
+
+		var accessLog struct {
+			Level  string `json:"level"`
+			Msg    string `json:"msg"`
+			Status int    `json:"status"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(lines[1]), &accessLog))
+		assert.Equal(t, "INFO", accessLog.Level)
+		assert.Equal(t, 500, accessLog.Status)
+	})
+
+	t.Run("re-panics http.ErrAbortHandler untouched without logging or writing", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			panic(http.ErrAbortHandler)
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/abort", nil)
+		rec := httptest.NewRecorder()
+
+		assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+			h.ServeHTTP(rec, req)
+		})
+		assert.Empty(t, buf.String())
+		assert.Empty(t, rec.Body.String())
+	})
+
+	t.Run("does not append JSON error if headers/body already committed", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("partial-ok"))
+			panic("late-panic")
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/partial", nil)
+		rec := httptest.NewRecorder()
+
+		h.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "partial-ok", rec.Body.String())
+		assert.Contains(t, buf.String(), "http panic recovered")
+	})
+
+	t.Run("supports nil logger and Unwrap via http.ResponseController", func(t *testing.T) {
+		h := middleware.Logging(slog.Default())(middleware.Recoverer(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rc := http.NewResponseController(w)
+			require.NoError(t, rc.Flush())
+			_, _ = w.Write([]byte("flushed"))
+		})))
+
+		req := httptest.NewRequest(http.MethodGet, "/flush", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, rec.Flushed)
+	})
+
+	t.Run("does not write 500 JSON when panic occurs after ResponseController.Flush", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, http.NewResponseController(w).Flush())
+			panic("post-flush-panic")
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/flush-panic", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, rec.Flushed)
+		assert.Empty(t, rec.Body.String())
+		assert.Contains(t, buf.String(), "http panic recovered")
+	})
+
+	t.Run("writes 500 JSON if panic occurs after 103 Early Hints", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		srv := httptest.NewServer(middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+			panic("after-early-hints")
+		})))
+		defer srv.Close()
+
+		resp, err := srv.Client().Get(srv.URL)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeInternalError, apiErr.Code)
+		assert.Contains(t, buf.String(), "http panic recovered")
+	})
+
+	t.Run("suppresses 500 JSON on Connection: Upgrade and on 101 Switching Protocols", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			panic("upgrade-panic")
+		}))
+		req := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		req.Header.Set("Connection", "Upgrade")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Empty(t, rec.Body.String())
+		assert.Contains(t, buf.String(), "http panic recovered")
+
+		buf.Reset()
+		h101 := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusSwitchingProtocols)
+			panic("switching-panic")
+		}))
+		rec101 := httptest.NewRecorder()
+		h101.ServeHTTP(rec101, httptest.NewRequest(http.MethodGet, "/ws", nil))
+
+		assert.Equal(t, http.StatusSwitchingProtocols, rec101.Code)
+		assert.Empty(t, rec101.Body.String())
+		assert.Contains(t, buf.String(), "http panic recovered")
+	})
+}

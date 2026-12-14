@@ -454,6 +454,9 @@ func (m *MockRepository) ListOrders(filters OrderFilters) (*OrderListResult, err
 	if limit > 500 {
 		limit = 500
 	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
+	}
 
 	// Apply pagination
 	total := len(matching)
@@ -761,8 +764,14 @@ func (m *MockRepository) ListLedgers(filters LedgerFilters) (*LedgerListResult, 
 
 	// Apply defaults
 	limit := filters.Limit
-	if limit == 0 {
+	if limit <= 0 {
 		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
 	}
 
 	// Apply pagination

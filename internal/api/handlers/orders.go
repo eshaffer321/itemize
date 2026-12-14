@@ -35,6 +35,9 @@ func (h *OrdersHandler) List(w http.ResponseWriter, r *http.Request) {
 		OrderBy:   r.URL.Query().Get("order_by"),
 		OrderDesc: ParseBoolParam(r, "order_desc", true),
 	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
+	}
 
 	// Query repository
 	result, err := h.repo.ListOrders(filters)

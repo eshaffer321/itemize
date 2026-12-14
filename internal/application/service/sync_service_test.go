@@ -808,3 +808,70 @@ func TestSyncService_LiveLockMetadataWithAccountAndIOErrorReleasesProviderMutex(
 		svc.unlockProvider("walmart")
 	})
 }
+
+func TestSyncService_StartSync_ValidationAndNormalization(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("stop")
+		},
+		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return nil, errors.New("stop")
+		},
+	})
+	t.Cleanup(func() { close(release) })
+
+	for _, tc := range []struct {
+		name string
+		req  SyncRequest
+	}{
+		{"negative lookback_days", SyncRequest{Provider: "costco", LookbackDays: -1}},
+		{"excessive lookback_days", SyncRequest{Provider: "costco", LookbackDays: 366}},
+		{"negative max_orders", SyncRequest{Provider: "costco", MaxOrders: -5}},
+		{"excessive max_orders", SyncRequest{Provider: "costco", MaxOrders: 1001}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.StartSync(context.Background(), tc.req)
+			require.ErrorIs(t, err, ErrInvalidSyncRequest)
+		})
+	}
+
+	t.Run("defaults LookbackDays=0 to 14 and normalizes provider case", func(t *testing.T) {
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "  Walmart  ", DryRun: true})
+		require.NoError(t, err)
+		<-started
+
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "walmart", job.Provider)
+		assert.Equal(t, 14, job.Request.LookbackDays)
+		assert.Equal(t, 0, job.Request.MaxOrders)
+
+		_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.ErrorIs(t, err, ErrSyncAlreadyRunning)
+	})
+
+	t.Run("accepts inclusive upper bounds lookback_days=365 and max_orders=1000", func(t *testing.T) {
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{
+			Provider:     "costco",
+			DryRun:       true,
+			LookbackDays: 365,
+			MaxOrders:    1000,
+		})
+		require.NoError(t, err)
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, 365, job.Request.LookbackDays)
+		assert.Equal(t, 1000, job.Request.MaxOrders)
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(jobID)
+			return getErr == nil && j.Status == StatusFailed
+		}, time.Second, 10*time.Millisecond)
+	})
+}

@@ -31,6 +31,9 @@ func (h *LedgersHandler) List(w http.ResponseWriter, r *http.Request) {
 		Limit:    ParseIntParam(r, "limit", 50),
 		Offset:   ParseIntParam(r, "offset", 0),
 	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
+	}
 
 	// Parse state filter
 	if state := r.URL.Query().Get("state"); state != "" {

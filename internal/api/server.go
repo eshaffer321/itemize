@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
+	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/api/handlers"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
 	"github.com/eshaffer321/itemize/internal/application/service"
@@ -105,6 +106,7 @@ func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncSer
 // setupMiddleware configures global middleware.
 func (s *Server) setupMiddleware() {
 	s.router.Use(middleware.Logging(s.logger))
+	s.router.Use(middleware.Recoverer(s.logger))
 
 	corsConfig := middleware.CORSConfig{
 		AllowedOrigins: s.config.AllowedOrigins,
@@ -159,6 +161,13 @@ func canonicalLoopbackOrigin(host string, port int) string {
 
 // setupRoutes configures all API routes.
 func (s *Server) setupRoutes() {
+	s.router.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		dto.WriteError(w, http.StatusNotFound, dto.NotFoundError("route"))
+	})
+	s.router.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		dto.WriteError(w, http.StatusMethodNotAllowed, dto.MethodNotAllowedError("method not allowed"))
+	})
+
 	// Health check (no /api prefix - for load balancers)
 	healthHandler := handlers.NewHealthHandler()
 	s.router.Get("/health", healthHandler.ServeHTTP)
