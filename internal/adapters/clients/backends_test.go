@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -187,6 +188,8 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 		assert.Nil(t, backend)
 		assert.Contains(t, err.Error(), "unknown categorizer provider")
 		assert.Contains(t, err.Error(), "openai, anthropic, chatgpt, openrouter, gemini, openai-decisions, claude-cli, agy-cli, ollama, lmstudio")
+		// BackendNames feeds the CLI help, so it must be exactly the list the resolver accepts.
+		assert.Contains(t, err.Error(), "(valid: "+strings.Join(BackendNames(), ", ")+")")
 		assert.Contains(t, fixHint, "CATEGORIZER_PROVIDER")
 	})
 }
