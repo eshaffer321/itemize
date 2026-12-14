@@ -101,12 +101,9 @@ func (c Config) Validate() error {
 }
 
 func normalizeHost(host string) string {
-	h := strings.TrimSpace(host)
-	if len(h) >= 2 && strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		inner := h[1 : len(h)-1]
-		if strings.Contains(inner, ":") {
-			h = inner
-		}
+	h, ok := httpsec.UnwrapIPv6Brackets(host)
+	if !ok {
+		return strings.TrimSpace(host)
 	}
 	if h == "" {
 		return DefaultHost
@@ -121,8 +118,12 @@ func (c Config) ListenAddr() string {
 }
 
 // IsLoopbackHost reports whether host resolves syntactically to a loopback target.
+// An empty/blank host defaults to DefaultHost (127.0.0.1).
 func IsLoopbackHost(host string) bool {
-	return httpsec.IsLoopbackHost(normalizeHost(host))
+	if strings.TrimSpace(host) == "" {
+		return true
+	}
+	return httpsec.IsLoopbackHost(host)
 }
 
 // routeTimeouts holds the connection I/O deadlines applied by middleware.
@@ -257,7 +258,7 @@ func (s *Server) sameOrigin() string {
 		return ""
 	}
 	if s.config.Port > 0 {
-		return canonicalLoopbackOrigin(s.config.Host, s.config.Port)
+		return httpsec.CanonicalOrigin("http", normalizeHost(s.config.Host), s.config.Port, true)
 	}
 	addr := s.BoundAddr()
 	if addr == "" {
@@ -267,15 +268,11 @@ func (s *Server) sameOrigin() string {
 	if err != nil {
 		return ""
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port <= 0 {
+	port, ok := httpsec.ParsePort(portStr)
+	if !ok {
 		return ""
 	}
-	return canonicalLoopbackOrigin(host, port)
-}
-
-func canonicalLoopbackOrigin(host string, port int) string {
-	return httpsec.CanonicalOrigin("http", normalizeHost(host), port)
+	return httpsec.CanonicalOrigin("http", normalizeHost(host), port, true)
 }
 
 // setupRoutes configures all API routes.

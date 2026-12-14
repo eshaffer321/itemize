@@ -15,7 +15,7 @@ import (
 // [ipv6]:port. Parsing and loopback classification are delegated to httpsec so
 // request-host validation and bind-host classification share one implementation.
 func IsLoopbackRequestHost(host string) bool {
-	hostname, _, _, ok := httpsec.ParseStrictHostPort(host)
+	hostname, ok := httpsec.ParseStrictHostPort(host)
 	return ok && httpsec.IsLoopbackHost(hostname)
 }
 

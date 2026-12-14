@@ -276,6 +276,7 @@ func TestNormalizeAllowedOrigins(t *testing.T) {
 			"http://[0:0:0:0:0:0:0:1]:3000",
 			"http://[::1]:3000",
 			"http://[::ffff:127.0.0.1]:3000",
+			"http://[::ffff:7f00:1]:3000",
 			"  ",
 			" http://127.0.0.1:3000 ",
 		})
@@ -292,8 +293,36 @@ func TestNormalizeAllowedOrigins(t *testing.T) {
 			"https://example.com:8443",
 			"http://[::1]",
 			"http://[::1]:3000",
+			"http://[::ffff:7f00:1]:3000",
 			"http://127.0.0.1:3000",
 		}, got)
+	})
+
+	t.Run("IPv4-mapped IPv6 allowlist entry does not grant access to IPv4 origin", func(t *testing.T) {
+		origins, err := middleware.NormalizeAllowedOrigins([]string{"http://[::ffff:7f00:1]:3000"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"http://[::ffff:7f00:1]:3000"}, origins)
+
+		h := middleware.CORS(middleware.CORSConfig{
+			AllowedOrigins: origins,
+			AllowedMethods: []string{"GET", "POST"},
+		})(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) }))
+
+		// Matching IPv6 origin is allowed.
+		okReq := httptest.NewRequest(http.MethodPost, "/api/sync", nil)
+		okReq.Header.Set("Origin", "http://[::ffff:7f00:1]:3000")
+		okRec := httptest.NewRecorder()
+		h.ServeHTTP(okRec, okReq)
+		assert.Equal(t, http.StatusOK, okRec.Code)
+		assert.Equal(t, "http://[::ffff:7f00:1]:3000", okRec.Header().Get("Access-Control-Allow-Origin"))
+
+		// IPv4 origin must NOT match the IPv6 allowlist entry.
+		badReq := httptest.NewRequest(http.MethodPost, "/api/sync", nil)
+		badReq.Header.Set("Origin", "http://127.0.0.1:3000")
+		badRec := httptest.NewRecorder()
+		h.ServeHTTP(badRec, badReq)
+		assert.Equal(t, http.StatusForbidden, badRec.Code)
+		assert.Empty(t, badRec.Header().Get("Access-Control-Allow-Origin"))
 	})
 
 	for _, bad := range []string{

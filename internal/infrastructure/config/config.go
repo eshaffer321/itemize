@@ -610,10 +610,9 @@ func LoadOrEnv_WithPath(path string) *Config {
 
 	fallback := LoadFromEnv()
 	if !errors.Is(err, os.ErrNotExist) {
-		fallback.LoadError = fmt.Errorf("failed to load %s: %w", path, err)
-		warn := fmt.Sprintf("failed to parse %s: %v", path, err)
-		prependLoadWarning(fallback, warn)
-		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", warn)
+		fallback.LoadError = fmt.Errorf("failed to parse %s: %w", path, err)
+		prependLoadWarning(fallback, fallback.LoadError.Error())
+		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", fallback.LoadError)
 	}
 	mergeDefaultOwnersOverlay(fallback)
 	return fallback

@@ -138,7 +138,7 @@ func normalizeOrigin(o string) (string, error) {
 			return "", invalid("port must be 1-65535")
 		}
 	}
-	return httpsec.CanonicalOrigin(scheme, hostname, portNum), nil
+	return httpsec.CanonicalOrigin(scheme, hostname, portNum, false), nil
 }
 
 // CORS handles CORS headers and blocks state-changing requests (methods other

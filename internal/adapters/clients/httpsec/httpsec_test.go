@@ -69,20 +69,16 @@ func TestParsePort(t *testing.T) {
 }
 
 func TestParseStrictHostPort(t *testing.T) {
-	hostname, port, hasPort, ok := ParseStrictHostPort("[::1]:8080")
+	hostname, ok := ParseStrictHostPort("[::1]:8080")
 	assert.True(t, ok)
 	assert.Equal(t, "[::1]", hostname)
-	assert.Equal(t, 8080, port)
-	assert.True(t, hasPort)
 
-	hostname, port, hasPort, ok = ParseStrictHostPort("localhost")
+	hostname, ok = ParseStrictHostPort("localhost")
 	assert.True(t, ok)
 	assert.Equal(t, "localhost", hostname)
-	assert.Zero(t, port)
-	assert.False(t, hasPort)
 
 	for _, bad := range []string{"", " 127.0.0.1", "localhost.", "::1", "[127.0.0.1]", "[::1", "[::1]x", "127.0.0.1:0", "127.0.0.1@evil", "127.0.0.1/a"} {
-		_, _, _, ok := ParseStrictHostPort(bad)
+		_, ok := ParseStrictHostPort(bad)
 		assert.False(t, ok, "should reject %q", bad)
 	}
 }
@@ -91,18 +87,21 @@ func TestCanonicalOrigin(t *testing.T) {
 	tests := []struct {
 		scheme, host string
 		port         int
+		unmapV4      bool
 		want         string
 	}{
-		{"HTTP", "LocalHost", 80, "http://localhost"},
-		{"https", "UI.Tailnet.TS.net", 443, "https://ui.tailnet.ts.net"},
-		{"http", "[0:0:0:0:0:0:0:1]", 80, "http://[::1]"},
-		{"http", "0:0:0:0:0:0:0:1", 3000, "http://[::1]:3000"},
-		{"http", "::ffff:127.0.0.1", 3000, "http://127.0.0.1:3000"},
-		{"http", "[::ffff:127.0.0.1]", 80, "http://127.0.0.1"},
-		{"tauri", "localhost", 0, "tauri://localhost"},
+		{"HTTP", "LocalHost", 80, true, "http://localhost"},
+		{"https", "UI.Tailnet.TS.net", 443, false, "https://ui.tailnet.ts.net"},
+		{"http", "[0:0:0:0:0:0:0:1]", 80, false, "http://[::1]"},
+		{"http", "0:0:0:0:0:0:0:1", 3000, false, "http://[::1]:3000"},
+		{"http", "::ffff:127.0.0.1", 3000, true, "http://127.0.0.1:3000"},
+		{"http", "[::ffff:127.0.0.1]", 80, true, "http://127.0.0.1"},
+		{"http", "::ffff:127.0.0.1", 3000, false, "http://[::ffff:7f00:1]:3000"},
+		{"http", "::ffff:7f00:1", 3000, false, "http://[::ffff:7f00:1]:3000"},
+		{"tauri", "localhost", 0, false, "tauri://localhost"},
 	}
 	for _, tc := range tests {
-		assert.Equal(t, tc.want, CanonicalOrigin(tc.scheme, tc.host, tc.port))
+		assert.Equal(t, tc.want, CanonicalOrigin(tc.scheme, tc.host, tc.port, tc.unmapV4))
 	}
 }
 
