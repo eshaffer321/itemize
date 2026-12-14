@@ -12,6 +12,30 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-14: `itemize serve` shutdown abandons active sync jobs, default account mismatch, nil-logger panics, and unsorted job lists (issue #291)
+
+**Description:** Live QA of `itemize serve` surfaced five defects:
+1. On `SIGINT`/`SIGTERM`, `RunServe` stopped background cleanup and HTTP intake, then closed SQLite (`defer store.Close()`) and exited without cancelling or waiting for active `SyncService` worker goroutines—risking mid-write termination, missed `sync_runs` completion writes, and unreleased `procguard` locks. `RunServe` also never called `signal.Stop`, leaked the background cleanup goroutine on early bind failure, and `api.Server.Shutdown` could race ahead of `api.Server.Start` assigning `s.httpServer`.
+2. When `POST /api/sync` omitted `account` for `amazon` or `target`, `newServeProviderFactory` fell back to config/`"default"` while `SyncService`, `StartSyncResponse`, `SyncJobResponse`, `procguard` lock metadata, `cfg.ResolveOwner`, and `opts.Account` retained `""`.
+3. `CleanupOldJobs`, `MarkStaleJobsAsFailed`, and `StartBackgroundCleanup` dereferenced `s.logger` without a nil guard, and `StopBackgroundCleanup` panicked on double-stop.
+4. `ListActiveSyncJobs` and `ListAllSyncJobs` iterated an unsorted map, producing non-deterministic ordering.
+5. `RunServe` had 0.0% test coverage.
+
+**Test Case:**
+- `internal/application/service/sync_service_test.go`: `TestSyncService_NilLoggerAndIdempotentCleanup`, `TestSyncService_DeterministicJobOrdering`, `TestSyncService_DefaultAccountResolution`, and `TestSyncService_Shutdown` (active worker drain + `procguard` release, `context.DeadlineExceeded` timeout on hung worker, pending job cancellation before factory entry, and concurrent `StartSync`/`Shutdown` under `-race`).
+- `internal/application/targets/targets_test.go`: `TestResolveDefaultAccount`.
+- `internal/api/handlers/sync_test.go`: `TestSyncHandler_DefaultAccountResolution` and `TestSyncHandler_StartSync_ServiceShuttingDownReturns503`.
+- `internal/api/server_bind_test.go`: `TestServer_ShutdownBeforeStart` and `TestServer_ShutdownDuringListen`.
+- `internal/cli/serve_test.go`: `TestRunServe_StorageOpenError`, `TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore` (verifying `sync_runs` `completed_at` and `status='completed_with_errors'` are written to SQLite and `procguard` is released before `runServe` returns), `TestRunServe_BindErrorStopsBackgroundCleanup`, and `TestRunServe_ShutdownTimeoutReturnsDeadlineExceeded`.
+
+**Root Cause:** `SyncService` lacked a shutdown barrier/WaitGroup and `Shutdown` method; `api.Server` lacked a `closed` guard before/after `listenFn`; `StartSync` did not resolve default accounts before creating the job and acquiring locks; `SyncService` did not normalize `nil` loggers or guard `cleanupStop` with a mutex; and job list methods returned map iteration order.
+
+**Fix Applied:** Added `SyncService.Shutdown(ctx)` and `ErrServiceShuttingDown` (mapped to HTTP `503 service_unavailable`) with `s.shuttingDown` / `s.workersWG.Add(1)` under `jobsMutex`, `cancelJobLocked`, and `api.Server` `closed` guard; refactored `RunServe`/`runServe` to drain `server.Shutdown` and `syncService.Shutdown` concurrently before `defer store.Close()` and stop cleanup on bind errors; extracted `targets.ResolveDefaultAccount` and `configuredAccountName` and reused them across CLI, `targets`, and `SyncService.StartSync`; normalized `nil` loggers via `slog.DiscardHandler` and guarded `StartBackgroundCleanup`/`StopBackgroundCleanup` with `cleanupMu`; and sorted job snapshots with `sortSyncJobs` (`StartedAt` desc, `ID` asc).
+
+**Reference:** #291.
+
+---
+
 ### 2026-12-14: `/api/stats` and `Storage.GetStats` mixed time windows, dropped statuses, and non-deterministic provider order (issue #289)
 
 **Description:** `GET /api/stats` and `Storage.GetStats` produced mathematically inconsistent, timezone-fragile, non-deterministic statistics with 0% test coverage: top-level totals filtered by raw `processed_at > datetime('now', '-30 days')` while `provider_stats` had no date filter; raw string comparison broke across mixed UTC/local/DST offsets and legacy Go named-zone timestamps; `pending`, `provisional`, `reverted`, and `unknown` statuses were dropped from counts while `dry_run = 1`, `failed`, `pending`, and `reverted` rows polluted `total_amount`, `average_order_amount`, and `total_splits`; `provider_stats` iterated an unsorted Go `map` with case-sensitive provider keys and swallowed SQL errors; `MockRepository.GetStats` was all-time; and the two CLI callers printed `"All-Time Stats:"` using the silently 30-day SQLite result.
@@ -67,6 +91,30 @@ Each bug fix entry should include:
 **Verification:** `go test ./... -race`, `go vet ./...`, and `go test ./internal/api/... ./internal/infrastructure/storage/... -cover -race`.
 
 **Reference:** #288.
+
+---
+
+### 2026-12-14: `itemize serve` shutdown abandons active sync jobs, default account mismatch, nil-logger panics, and unsorted job lists (issue #291)
+
+**Description:** Live QA of `itemize serve` surfaced five defects:
+1. On `SIGINT`/`SIGTERM`, `RunServe` stopped background cleanup and HTTP intake, then closed SQLite (`defer store.Close()`) and exited without cancelling or waiting for active `SyncService` worker goroutines—risking mid-write termination, missed `sync_runs` completion writes, and unreleased `procguard` locks. `RunServe` also never called `signal.Stop`, leaked the background cleanup goroutine on early bind failure, and `api.Server.Shutdown` could race ahead of `api.Server.Start` assigning `s.httpServer`.
+2. When `POST /api/sync` omitted `account` for `amazon` or `target`, `newServeProviderFactory` fell back to config/`"default"` while `SyncService`, `StartSyncResponse`, `SyncJobResponse`, `procguard` lock metadata, `cfg.ResolveOwner`, and `opts.Account` retained `""`.
+3. `CleanupOldJobs`, `MarkStaleJobsAsFailed`, and `StartBackgroundCleanup` dereferenced `s.logger` without a nil guard, and `StopBackgroundCleanup` panicked on double-stop.
+4. `ListActiveSyncJobs` and `ListAllSyncJobs` iterated an unsorted map, producing non-deterministic ordering.
+5. `RunServe` had 0.0% test coverage.
+
+**Test Case:**
+- `internal/application/service/sync_service_test.go`: `TestSyncService_NilLoggerAndIdempotentCleanup`, `TestSyncService_DeterministicJobOrdering`, `TestSyncService_DefaultAccountResolution`, and `TestSyncService_Shutdown` (active worker drain + `procguard` release, `context.DeadlineExceeded` timeout on hung worker, pending job cancellation before factory entry, and concurrent `StartSync`/`Shutdown` under `-race`).
+- `internal/application/targets/targets_test.go`: `TestResolveDefaultAccount`.
+- `internal/api/handlers/sync_test.go`: `TestSyncHandler_DefaultAccountResolution` and `TestSyncHandler_StartSync_ServiceShuttingDownReturns503`.
+- `internal/api/server_bind_test.go`: `TestServer_ShutdownBeforeStart`.
+- `internal/cli/serve_test.go`: `TestRunServe_StorageOpenError`, `TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore` (verifying `sync_runs` `completed_at` and `status='completed_with_errors'` are written to SQLite and `procguard` is released before `runServe` returns), and `TestRunServe_BindErrorStopsBackgroundCleanup`.
+
+**Root Cause:** `SyncService` lacked a shutdown barrier/WaitGroup and `Shutdown` method; `api.Server` lacked a `closed` guard before/after `listenFn`; `StartSync` did not resolve default accounts before creating the job and acquiring locks; `SyncService` did not normalize `nil` loggers or guard `cleanupStop` with a mutex; and job list methods returned map iteration order.
+
+**Fix Applied:** Added `SyncService.Shutdown(ctx)` and `ErrServiceShuttingDown` (mapped to HTTP `503 service_unavailable`) with atomic `workersWG.Add(1)` under `jobsMutex`, `cancelJobLocked`, and `api.Server` `closed` guard; refactored `RunServe`/`runServe` to drain `SyncService` after `server.Shutdown` before `defer store.Close()` and stop cleanup on bind errors; extracted `targets.ResolveDefaultAccount` and reused it across CLI and `SyncService.StartSync`; normalized `nil` loggers via `slog.DiscardHandler` and guarded `StartBackgroundCleanup`/`StopBackgroundCleanup` with `cleanupMu`; and sorted job snapshots with `sortSyncJobs` (`StartedAt` desc, `ID` asc).
+
+**Reference:** #291.
 
 ---
 

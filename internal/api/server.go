@@ -70,6 +70,7 @@ type Server struct {
 	config        Config
 	router        chi.Router
 	mu            sync.Mutex
+	closed        bool
 	httpServer    *http.Server
 	boundAddr     string
 	listen        func(network, address string) (net.Listener, error)
@@ -252,6 +253,13 @@ func (s *Server) Start() error {
 		IdleTimeout:  60 * time.Second,
 	}
 
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
+
 	listenFn := s.listen
 	if listenFn == nil {
 		listenFn = net.Listen
@@ -262,6 +270,11 @@ func (s *Server) Start() error {
 	}
 
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
 	s.httpServer = httpSrv
 	s.boundAddr = ln.Addr().String()
 	s.mu.Unlock()
@@ -287,6 +300,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down API server")
 
 	s.mu.Lock()
+	s.closed = true
 	httpSrv := s.httpServer
 	s.mu.Unlock()
 

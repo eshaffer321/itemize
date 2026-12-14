@@ -98,10 +98,10 @@ func TestListTargetAccountsAndOpenTargetSession(t *testing.T) {
 	assert.WithinDuration(t, exp, gotExp, time.Second)
 }
 
-func TestResolveTargetAccount(t *testing.T) {
+func TestResolveTargetAccount_ViaConfigHelper(t *testing.T) {
 	cfg := &config.Config{}
-	assert.Equal(t, "default", ResolveTargetAccount(cfg, ""))
+	assert.Equal(t, "default", config.ResolveDefaultAccount(cfg, "target", ""))
 	cfg.Providers.Target.AccountName = "partner"
-	assert.Equal(t, "partner", ResolveTargetAccount(cfg, ""))
-	assert.Equal(t, "override", ResolveTargetAccount(cfg, "override"))
+	assert.Equal(t, "partner", config.ResolveDefaultAccount(cfg, "target", ""))
+	assert.Equal(t, "override", config.ResolveDefaultAccount(cfg, "target", "override"))
 }

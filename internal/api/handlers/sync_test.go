@@ -525,3 +525,134 @@ func TestSyncHandler_ListActiveAndAllSyncs(t *testing.T) {
 		}, time.Second, 10*time.Millisecond)
 	})
 }
+
+func TestSyncHandler_DefaultAccountResolution(t *testing.T) {
+	t.Run("target without account returns default in StartSyncResponse and SyncJobResponse", func(t *testing.T) {
+		gotAccount := make(chan string, 1)
+		svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+			"target": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				return nil, errors.New("intentional test stop")
+			},
+		})
+		h := NewSyncHandler(svc)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"target","dry_run":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.StartSync(rec, req)
+		require.Equal(t, http.StatusAccepted, rec.Code)
+
+		var startResp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&startResp))
+		assert.Equal(t, "default", startResp.Account)
+		assert.Equal(t, "default", <-gotAccount)
+
+		require.Eventually(t, func() bool {
+			j, err := svc.GetSyncJob(startResp.JobID)
+			return err == nil && j.Status == service.StatusFailed
+		}, time.Second, 10*time.Millisecond)
+
+		statusReq := withJobIDParam(httptest.NewRequest(http.MethodGet, "/api/sync/"+startResp.JobID, nil), startResp.JobID)
+		statusRec := httptest.NewRecorder()
+		h.GetSyncStatus(statusRec, statusReq)
+		require.Equal(t, http.StatusOK, statusRec.Code)
+
+		var jobResp dto.SyncJobResponse
+		require.NoError(t, json.NewDecoder(statusRec.Body).Decode(&jobResp))
+		assert.Equal(t, startResp.Account, jobResp.Account)
+	})
+
+	t.Run("amazon with configured AccountName returns configured account in StartSyncResponse", func(t *testing.T) {
+		gotAccount := make(chan string, 1)
+		cfg := &config.Config{}
+		cfg.Providers.Amazon.AccountName = "wife"
+		svc := service.NewSyncService(cfg, nil, nil, nil, map[string]service.ProviderFactory{
+			"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				return nil, errors.New("intentional test stop")
+			},
+		})
+		h := NewSyncHandler(svc)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"amazon","dry_run":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.StartSync(rec, req)
+		require.Equal(t, http.StatusAccepted, rec.Code)
+
+		var startResp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&startResp))
+		assert.Equal(t, "wife", startResp.Account)
+		assert.Equal(t, "wife", <-gotAccount)
+
+		require.Eventually(t, func() bool {
+			j, err := svc.GetSyncJob(startResp.JobID)
+			return err == nil && j.Status == service.StatusFailed
+		}, time.Second, 10*time.Millisecond)
+	})
+}
+
+func TestSyncHandler_StartSync_ServiceShuttingDownReturns503(t *testing.T) {
+	t.Run("after Shutdown completes", func(t *testing.T) {
+		svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				return nil, errors.New("should not run")
+			},
+		})
+		require.NoError(t, svc.Shutdown(context.Background()))
+
+		h := NewSyncHandler(svc)
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		h.StartSync(rec, req)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, "service_unavailable", apiErr.Code)
+	})
+
+	t.Run("while same-provider worker is still draining during Shutdown", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		sawCancel := make(chan struct{}, 1)
+		release := make(chan struct{})
+
+		svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				close(sawCancel)
+				<-release
+				return nil, ctx.Err()
+			},
+		})
+		h := NewSyncHandler(svc)
+
+		_, err := svc.StartSync(context.Background(), service.SyncRequest{Provider: "walmart", DryRun: true})
+		require.NoError(t, err)
+		<-started
+
+		shutdownDone := make(chan error, 1)
+		go func() {
+			shutdownDone <- svc.Shutdown(context.Background())
+		}()
+
+		<-sawCancel
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		h.StartSync(rec, req)
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, "service_unavailable", apiErr.Code)
+
+		close(release)
+		require.NoError(t, <-shutdownDone)
+	})
+}

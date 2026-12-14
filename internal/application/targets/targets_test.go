@@ -278,3 +278,30 @@ func TestResolve_AmazonDuplicateDefaultLabel(t *testing.T) {
 		}
 	})
 }
+
+func TestResolveDefaultAccount(t *testing.T) {
+	t.Run("amazon", func(t *testing.T) {
+		cfgWithName := &config.Config{}
+		cfgWithName.Providers.Amazon.AccountName = " wife "
+
+		assert.Equal(t, "personal", config.ResolveDefaultAccount(cfgWithName, ProviderAmazon, " personal "))
+		assert.Equal(t, "wife", config.ResolveDefaultAccount(cfgWithName, ProviderAmazon, ""))
+		assert.Equal(t, "", config.ResolveDefaultAccount(&config.Config{}, ProviderAmazon, ""))
+		assert.Equal(t, "", config.ResolveDefaultAccount(nil, ProviderAmazon, ""))
+	})
+
+	t.Run("target", func(t *testing.T) {
+		cfgWithName := &config.Config{}
+		cfgWithName.Providers.Target.AccountName = " wife "
+
+		assert.Equal(t, "personal", config.ResolveDefaultAccount(cfgWithName, ProviderTarget, " personal "))
+		assert.Equal(t, "wife", config.ResolveDefaultAccount(cfgWithName, ProviderTarget, ""))
+		assert.Equal(t, "default", config.ResolveDefaultAccount(&config.Config{}, ProviderTarget, ""))
+		assert.Equal(t, "default", config.ResolveDefaultAccount(nil, ProviderTarget, ""))
+	})
+
+	t.Run("other providers return trimmed account verbatim", func(t *testing.T) {
+		assert.Equal(t, "", config.ResolveDefaultAccount(&config.Config{}, ProviderWalmart, "  "))
+		assert.Equal(t, "extra", config.ResolveDefaultAccount(&config.Config{}, ProviderCostco, " extra "))
+	})
+}

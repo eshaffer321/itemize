@@ -191,3 +191,66 @@ func TestServer_StartAndShutdown_DefaultLoopback(t *testing.T) {
 	require.NoError(t, srv.Shutdown(ctx))
 	require.NoError(t, <-errCh)
 }
+
+func TestServer_ShutdownBeforeStart(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError}))
+	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, nil, logger)
+
+	listenCalled := false
+	srv.listen = func(network, address string) (net.Listener, error) {
+		listenCalled = true
+		return net.Listen(network, address)
+	}
+
+	require.NoError(t, srv.Shutdown(context.Background()))
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Start()
+	}()
+
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Start hung after Shutdown was already called")
+	}
+	assert.False(t, listenCalled, "Start should return early without binding when already closed")
+}
+
+func TestServer_ShutdownDuringListen(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError}))
+	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, nil, logger)
+
+	listenEntered := make(chan struct{})
+	releaseListen := make(chan struct{})
+	realLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = realLn.Close() })
+
+	srv.listen = func(_, _ string) (net.Listener, error) {
+		close(listenEntered)
+		<-releaseListen
+		return realLn, nil
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Start()
+	}()
+
+	<-listenEntered
+	require.NoError(t, srv.Shutdown(context.Background()))
+	close(releaseListen)
+
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Server.Start hung when Shutdown ran during listen")
+	}
+
+	assert.Empty(t, srv.BoundAddr(), "BoundAddr should remain empty when Shutdown ran before listener registration")
+	_, acceptErr := realLn.Accept()
+	require.ErrorIs(t, acceptErr, net.ErrClosed, "listener should be closed by second closed guard")
+}

@@ -875,3 +875,457 @@ func TestSyncService_StartSync_ValidationAndNormalization(t *testing.T) {
 		}, time.Second, 10*time.Millisecond)
 	})
 }
+
+func TestSyncService_NilLoggerAndIdempotentCleanup(t *testing.T) {
+	t.Run("NewSyncService with nil logger does not panic in cleanup or stale checks", func(t *testing.T) {
+		svc := NewSyncService(nil, nil, nil, nil, nil)
+		now := time.Now()
+		oldCompleted := now.Add(-48 * time.Hour)
+
+		svc.jobsMutex.Lock()
+		svc.jobs["old-completed"] = &SyncJob{
+			ID:          "old-completed",
+			Provider:    "walmart",
+			Status:      StatusCompleted,
+			StartedAt:   oldCompleted,
+			CompletedAt: &oldCompleted,
+			Progress:    SyncProgress{LastUpdate: oldCompleted},
+		}
+		svc.jobs["stale-running"] = &SyncJob{
+			ID:        "stale-running",
+			Provider:  "costco",
+			Status:    StatusRunning,
+			StartedAt: now.Add(-3 * time.Hour),
+			Progress:  SyncProgress{LastUpdate: now.Add(-2 * time.Hour)},
+		}
+		svc.jobsMutex.Unlock()
+
+		assert.Equal(t, 1, svc.CleanupOldJobs(24*time.Hour))
+		assert.Equal(t, 1, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
+
+		// Start and double-stop must not panic with nil logger; second Start is a no-op.
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		firstStop := svc.cleanupStop
+		firstDone := svc.cleanupDone
+		require.NotNil(t, firstStop)
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		assert.Equal(t, firstStop, svc.cleanupStop, "second StartBackgroundCleanup must keep existing stop channel")
+		assert.Equal(t, firstDone, svc.cleanupDone, "second StartBackgroundCleanup must keep existing done channel")
+		svc.StopBackgroundCleanup()
+		svc.StopBackgroundCleanup() // idempotent
+	})
+
+	t.Run("zero-value SyncService is nil-safe for cleanup and stale checks", func(t *testing.T) {
+		svc := &SyncService{}
+
+		// Stop before Start is a safe no-op.
+		svc.StopBackgroundCleanup()
+		// Non-positive interval is a safe no-op.
+		svc.StartBackgroundCleanup(0)
+		svc.StartBackgroundCleanup(-time.Second)
+
+		assert.Equal(t, 0, svc.CleanupOldJobs(time.Hour))
+		assert.Equal(t, 0, svc.MarkStaleJobsAsFailed(time.Minute, time.Hour))
+
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		svc.StopBackgroundCleanup()
+		svc.StopBackgroundCleanup()
+	})
+}
+
+func TestSyncService_DefaultAccountResolution(t *testing.T) {
+	t.Run("amazon without AccountName preserves empty account", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		gotAccount := make(chan string, 1)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, nil, map[string]ProviderFactory{
+			"amazon": func(ctx context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("stop")
+			},
+		})
+		t.Cleanup(func() { close(release) })
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: false})
+		require.NoError(t, err)
+		<-started
+
+		assert.Equal(t, "", <-gotAccount)
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "", job.Account)
+		assert.Equal(t, "", job.Request.Account)
+
+		_, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		var locked *procguard.LockedError
+		require.ErrorAs(t, lockErr, &locked)
+		assert.Equal(t, "serve:amazon", locked.Holder.Operation)
+
+		require.NoError(t, svc.CancelSync(jobID))
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("amazon with configured AccountName resolves configured account everywhere", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		gotAccount := make(chan string, 1)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		cfg := &config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}
+		cfg.Providers.Amazon.AccountName = "wife"
+
+		svc := NewSyncService(cfg, nil, nil, nil, map[string]ProviderFactory{
+			"amazon": func(ctx context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("stop")
+			},
+		})
+		t.Cleanup(func() { close(release) })
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: false})
+		require.NoError(t, err)
+		<-started
+
+		assert.Equal(t, "wife", <-gotAccount)
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "wife", job.Account)
+		assert.Equal(t, "wife", job.Request.Account)
+
+		_, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		var locked *procguard.LockedError
+		require.ErrorAs(t, lockErr, &locked)
+		assert.Equal(t, "serve:amazon:wife", locked.Holder.Operation)
+
+		require.NoError(t, svc.CancelSync(jobID))
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("target without AccountName resolves to default everywhere", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		gotAccount := make(chan string, 1)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, nil, map[string]ProviderFactory{
+			"target": func(ctx context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("stop")
+			},
+		})
+		t.Cleanup(func() { close(release) })
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "target", DryRun: false})
+		require.NoError(t, err)
+		<-started
+
+		assert.Equal(t, "default", <-gotAccount)
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "default", job.Account)
+		assert.Equal(t, "default", job.Request.Account)
+
+		_, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		var locked *procguard.LockedError
+		require.ErrorAs(t, lockErr, &locked)
+		assert.Equal(t, "serve:target:default", locked.Holder.Operation)
+
+		require.NoError(t, svc.CancelSync(jobID))
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("target with configured AccountName resolves configured account", func(t *testing.T) {
+		gotAccount := make(chan string, 1)
+		cfg := &config.Config{}
+		cfg.Providers.Target.AccountName = "wife"
+		svc := NewSyncService(cfg, nil, nil, nil, map[string]ProviderFactory{
+			"target": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				return nil, errors.New("stop")
+			},
+		})
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "target", DryRun: true})
+		require.NoError(t, err)
+		assert.Equal(t, "wife", <-gotAccount)
+
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "wife", job.Account)
+
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("invalid configured AccountName fails fast with ErrInvalidSyncRequest", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Providers.Amazon.AccountName = "../bad"
+		svc := NewSyncService(cfg, nil, nil, nil, map[string]ProviderFactory{
+			"amazon": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				t.Fatal("factory must not be called for invalid configured account")
+				return nil, nil
+			},
+		})
+
+		_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: true})
+		require.ErrorIs(t, err, ErrInvalidSyncRequest)
+		assert.Contains(t, err.Error(), "invalid account name")
+	})
+}
+
+func TestSyncService_Shutdown(t *testing.T) {
+	t.Run("drains active worker, releases procguard, is idempotent, and rejects new jobs", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		started := make(chan struct{}, 1)
+		unwound := make(chan struct{}, 1)
+
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				time.Sleep(25 * time.Millisecond)
+				close(unwound)
+				return nil, ctx.Err()
+			},
+		})
+		svc.StartBackgroundCleanup(10 * time.Millisecond)
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: false})
+		require.NoError(t, err)
+		<-started
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, svc.Shutdown(ctx))
+
+		select {
+		case <-unwound:
+		default:
+			t.Fatal("Shutdown returned before worker finished unwinding")
+		}
+
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, StatusCancelled, job.Status)
+
+		g, err := procguard.TryAcquire(dbPath, "sync")
+		require.NoError(t, err)
+		g.Release()
+
+		// Idempotent second call (including nil context).
+		require.NoError(t, svc.Shutdown(nil)) //nolint:staticcheck // intentionally testing nil context guard
+
+		_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.ErrorIs(t, err, ErrServiceShuttingDown)
+
+		// StartBackgroundCleanup after Shutdown must be a no-op without spawning a goroutine.
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		svc.cleanupMu.Lock()
+		assert.Nil(t, svc.cleanupStop)
+		assert.Nil(t, svc.cleanupDone)
+		svc.cleanupMu.Unlock()
+	})
+
+	t.Run("returns context.DeadlineExceeded when worker ignores cancellation", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		svc := NewSyncService(&config.Config{}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-release
+				return nil, errors.New("released")
+			},
+		})
+
+		_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.NoError(t, err)
+		<-started
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		err = svc.Shutdown(shortCtx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("pending job cancelled before worker enters factory skips factory", func(t *testing.T) {
+		factoryCalled := false
+		svc := NewSyncService(&config.Config{}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				factoryCalled = true
+				return nil, errors.New("should not run")
+			},
+		})
+
+		cancelledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		job := &SyncJob{
+			ID:            "pending-1",
+			Provider:      "walmart",
+			Status:        StatusPending,
+			Request:       SyncRequest{Provider: "walmart", DryRun: true},
+			cancelFunc:    cancel,
+			workerRunning: true,
+		}
+		require.True(t, svc.tryLockProvider("walmart"))
+		svc.jobsMutex.Lock()
+		svc.jobs[job.ID] = job
+		svc.workersWG.Add(1)
+		svc.jobsMutex.Unlock()
+
+		// Simulate Shutdown cancelling the pending job before runSyncJob runs.
+		require.NoError(t, svc.CancelSync(job.ID))
+		svc.runSyncJob(cancelledCtx, job, nil)
+
+		assert.False(t, factoryCalled)
+		got, err := svc.GetSyncJob(job.ID)
+		require.NoError(t, err)
+		assert.Equal(t, StatusCancelled, got.Status)
+	})
+
+	t.Run("rejects same provider with ErrServiceShuttingDown while worker is draining", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		sawCancel := make(chan struct{}, 1)
+		release := make(chan struct{})
+
+		svc := NewSyncService(&config.Config{}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				close(sawCancel)
+				<-release
+				return nil, ctx.Err()
+			},
+		})
+
+		_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.NoError(t, err)
+		<-started
+
+		shutdownDone := make(chan error, 1)
+		go func() {
+			shutdownDone <- svc.Shutdown(context.Background())
+		}()
+
+		<-sawCancel
+		// Provider lock is still held by the unwinding worker, but Shutdown has
+		// already started so StartSync must return ErrServiceShuttingDown, not ErrSyncAlreadyRunning.
+		_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+		require.ErrorIs(t, err, ErrServiceShuttingDown)
+
+		// StartBackgroundCleanup after Shutdown must be a no-op without spawning a goroutine.
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		svc.cleanupMu.Lock()
+		assert.Nil(t, svc.cleanupStop)
+		assert.Nil(t, svc.cleanupDone)
+		svc.cleanupMu.Unlock()
+
+		close(release)
+		require.NoError(t, <-shutdownDone)
+	})
+
+	t.Run("concurrent StartSync racing with Shutdown has no races or leaked locks", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		started := make(chan struct{})
+		var startOnce sync.Once
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, nil, map[string]ProviderFactory{
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				startOnce.Do(func() { close(started) })
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			"costco": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				startOnce.Do(func() { close(started) })
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		})
+
+		var wg sync.WaitGroup
+		for i := range 10 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				prov := "walmart"
+				if idx%2 == 1 {
+					prov = "costco"
+				}
+				_, err := svc.StartSync(context.Background(), SyncRequest{Provider: prov, DryRun: false})
+				if err != nil {
+					assert.True(t, errors.Is(err, ErrSyncAlreadyRunning) || errors.Is(err, ErrServiceShuttingDown), "unexpected err: %v", err)
+				}
+			}(i)
+		}
+
+		<-started
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, svc.Shutdown(ctx))
+		wg.Wait()
+
+		g, err := procguard.TryAcquire(dbPath, "sync")
+		require.NoError(t, err)
+		g.Release()
+	})
+}
+
+func TestSyncService_DeterministicJobOrdering(t *testing.T) {
+	svc := NewSyncService(nil, nil, nil, nil, nil)
+	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+
+	svc.jobsMutex.Lock()
+	svc.jobs["job-b"] = &SyncJob{ID: "job-b", Provider: "walmart", Status: StatusRunning, StartedAt: base}
+	svc.jobs["job-a"] = &SyncJob{ID: "job-a", Provider: "costco", Status: StatusPending, StartedAt: base}
+	svc.jobs["job-newest"] = &SyncJob{ID: "job-newest", Provider: "amazon", Status: StatusRunning, StartedAt: base.Add(time.Minute)}
+	svc.jobs["job-oldest-done"] = &SyncJob{ID: "job-oldest-done", Provider: "target", Status: StatusCompleted, StartedAt: base.Add(-time.Minute)}
+	svc.jobsMutex.Unlock()
+
+	for range 20 {
+		all := svc.ListAllSyncJobs()
+		require.Len(t, all, 4)
+		assert.Equal(t, []string{"job-newest", "job-a", "job-b", "job-oldest-done"}, []string{
+			all[0].ID, all[1].ID, all[2].ID, all[3].ID,
+		})
+
+		active := svc.ListActiveSyncJobs()
+		require.Len(t, active, 3)
+		assert.Equal(t, []string{"job-newest", "job-a", "job-b"}, []string{
+			active[0].ID, active[1].ID, active[2].ID,
+		})
+	}
+}

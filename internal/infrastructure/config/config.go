@@ -741,7 +741,48 @@ type OwnerConfigEntry struct {
 	Owner    string
 }
 
-// ResolveOwner returns the configured Monarch owner string for a provider and
+// ConfiguredAccountName returns the trimmed default account_name configured for
+// provider ("amazon" or "target"), or "" when unset.
+func ConfiguredAccountName(cfg *Config, provider string) string {
+	if cfg == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "amazon":
+		return strings.TrimSpace(cfg.Providers.Amazon.AccountName)
+	case "target":
+		return strings.TrimSpace(cfg.Providers.Target.AccountName)
+	default:
+		return ""
+	}
+}
+
+// ResolveDefaultAccount resolves the effective account name for a single-provider
+// operation without performing disk discovery.
+//
+// For amazon, empty account falls back to cfg.Providers.Amazon.AccountName, or ""
+// (preserving ~/.amazon-go/cookies.json / CookieFile distinct from "default").
+// For target, empty account falls back to cfg.Providers.Target.AccountName, or "default".
+// Other providers return strings.TrimSpace(account) verbatim.
+func ResolveDefaultAccount(cfg *Config, provider, account string) string {
+	acct := strings.TrimSpace(account)
+	if acct != "" {
+		return acct
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "amazon":
+		return ConfiguredAccountName(cfg, "amazon")
+	case "target":
+		if cfgAcct := ConfiguredAccountName(cfg, "target"); cfgAcct != "" {
+			return cfgAcct
+		}
+		return "default"
+	default:
+		return ""
+	}
+}
+
+// ResolveOwner resolves the configured household owner for a provider and
 // optional account, falling back from account-specific mapping to provider
 // default. Returns "" when no owner is configured.
 func (c *Config) ResolveOwner(provider, account string) string {
@@ -751,20 +792,18 @@ func (c *Config) ResolveOwner(provider, account string) string {
 	acct := strings.TrimSpace(account)
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
-		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[acct]); v != "" {
+		lookupAcct := ResolveDefaultAccount(c, "amazon", acct)
+		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[lookupAcct]); v != "" {
 			return v
 		}
-		if acct == "" {
+		if lookupAcct == "" {
 			if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners["default"]); v != "" {
 				return v
 			}
 		}
 		return strings.TrimSpace(c.Providers.Amazon.Owner)
 	case "target":
-		lookupAcct := acct
-		if lookupAcct == "" {
-			lookupAcct = "default"
-		}
+		lookupAcct := ResolveDefaultAccount(c, "target", acct)
 		if v := strings.TrimSpace(c.Providers.Target.AccountOwners[lookupAcct]); v != "" {
 			return v
 		}
