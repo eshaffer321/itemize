@@ -3,8 +3,10 @@ package middleware_test
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -89,14 +91,38 @@ func (d *deadlineWriter) SetWriteDeadline(t time.Time) error {
 func TestDeadlines(t *testing.T) {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 
-	t.Run("sets read and write deadlines on supporting writers", func(t *testing.T) {
+	t.Run("bodyless requests get a write deadline but no read deadline", func(t *testing.T) {
 		w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
 		before := time.Now()
 		middleware.Deadlines(15*time.Second, 60*time.Second)(ok).ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/", nil))
 
 		assert.Equal(t, http.StatusOK, w.Code)
-		assert.WithinDuration(t, before.Add(15*time.Second), w.readDeadline, time.Second)
+		assert.True(t, w.readDeadline.IsZero(), "a read deadline on a bodyless request would cancel r.Context() via net/http's background read")
 		assert.WithinDuration(t, before.Add(60*time.Second), w.writeDeadline, time.Second)
+	})
+
+	t.Run("request bodies get a read deadline that is cleared at EOF", func(t *testing.T) {
+		w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+		var armedDuringRead time.Time
+		h := middleware.Deadlines(15*time.Second, 0)(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			armedDuringRead = w.readDeadline
+			_, err := io.ReadAll(r.Body)
+			require.NoError(t, err)
+			require.NoError(t, r.Body.Close())
+		}))
+		before := time.Now()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1}`)))
+		assert.WithinDuration(t, before.Add(15*time.Second), armedDuringRead, time.Second)
+		assert.True(t, w.readDeadline.IsZero(), "read deadline must be cleared once the body is consumed")
+	})
+
+	t.Run("Close without reading clears the read deadline", func(t *testing.T) {
+		w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+		h := middleware.Deadlines(15*time.Second, 0)(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			require.NoError(t, r.Body.Close())
+		}))
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("x")))
+		assert.True(t, w.readDeadline.IsZero())
 	})
 
 	t.Run("zero durations leave deadlines untouched", func(t *testing.T) {
@@ -122,7 +148,7 @@ func TestDeadlines(t *testing.T) {
 		t.Run(tc.name+" returns 500 without running the handler", func(t *testing.T) {
 			called := false
 			h := middleware.Deadlines(time.Second, time.Second)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called = true }))
-			h.ServeHTTP(tc.w, httptest.NewRequest(http.MethodGet, "/", nil))
+			h.ServeHTTP(tc.w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("x")))
 			assert.Equal(t, http.StatusInternalServerError, tc.w.Code)
 			assert.False(t, called)
 		})
@@ -313,4 +339,41 @@ func TestCORS_VaryAndRouteAwarePreflight(t *testing.T) {
 		assert.Empty(t, rec.Header().Values("Vary"))
 		assert.Empty(t, rec.Header().Get("Access-Control-Allow-Origin"))
 	})
+}
+
+// TestDeadlines_RealTCPDoesNotCancelSlowHandlers guards against the
+// background-read trap: over a real connection, a handler that runs past the
+// read deadline (e.g. a slow Monarch query) must keep a live r.Context() for
+// both bodyless GETs and POSTs whose body was fully read.
+func TestDeadlines_RealTCPDoesNotCancelSlowHandlers(t *testing.T) {
+	const readDeadline = 100 * time.Millisecond
+	ctxErr := make(chan error, 1)
+	srv := httptest.NewServer(middleware.Deadlines(readDeadline, 5*time.Second)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := io.ReadAll(r.Body); err != nil {
+			ctxErr <- err
+			return
+		}
+		time.Sleep(4 * readDeadline)
+		ctxErr <- r.Context().Err()
+		w.WriteHeader(http.StatusOK)
+	})))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		method string
+		body   io.Reader
+	}{
+		{http.MethodGet, nil},
+		{http.MethodPost, strings.NewReader(`{"provider":"walmart"}`)},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, srv.URL, tc.body)
+			require.NoError(t, err)
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+			assert.NoError(t, <-ctxErr, "r.Context() was canceled by an armed read deadline")
+		})
+	}
 }

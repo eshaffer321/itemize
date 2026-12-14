@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -105,29 +106,67 @@ func LoopbackHost() func(http.Handler) http.Handler {
 	}
 }
 
-// Deadlines sets per-request connection read and write deadlines through
+// Deadlines sets per-request connection deadlines through
 // http.ResponseController. The http.Server itself runs without ReadTimeout and
 // WriteTimeout so future streaming (SSE) routes can run unbounded; ordinary
 // routes opt into bounded deadlines with this middleware. Writers that do not
 // support deadlines (such as httptest.ResponseRecorder) are tolerated.
+//
+// The read deadline bounds request-body reads only. It is skipped for bodyless
+// requests and cleared once the body hits EOF, because net/http starts a
+// background connection read after the body is consumed: a read deadline still
+// armed then would fire mid-handler and cancel r.Context(), which is exactly
+// the server-wide ReadTimeout failure this middleware exists to avoid.
 func Deadlines(read, write time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			rc := http.NewResponseController(w)
 			now := time.Now()
-			if read > 0 {
-				if err := rc.SetReadDeadline(now.Add(read)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-					dto.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-					return
-				}
-			}
 			if write > 0 {
 				if err := rc.SetWriteDeadline(now.Add(write)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 					dto.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 					return
 				}
 			}
+			if read > 0 && r.Body != nil && r.Body != http.NoBody {
+				err := rc.SetReadDeadline(now.Add(read))
+				switch {
+				case err == nil:
+					r.Body = &deadlineBody{ReadCloser: r.Body, rc: rc}
+				case !errors.Is(err, http.ErrNotSupported):
+					dto.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+					return
+				}
+			}
 			next.ServeHTTP(w, r)
 		})
+	}
+}
+
+// deadlineBody clears the connection read deadline once the request body is
+// fully read (or fails), so the deadline never outlives the body read.
+type deadlineBody struct {
+	io.ReadCloser
+	rc      *http.ResponseController
+	cleared bool
+}
+
+func (b *deadlineBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil {
+		b.clear()
+	}
+	return n, err
+}
+
+func (b *deadlineBody) Close() error {
+	b.clear()
+	return b.ReadCloser.Close()
+}
+
+func (b *deadlineBody) clear() {
+	if !b.cleared {
+		b.cleared = true
+		_ = b.rc.SetReadDeadline(time.Time{})
 	}
 }
