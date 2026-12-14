@@ -89,6 +89,20 @@ func (d *deadlineWriter) SetWriteDeadline(t time.Time) error {
 	return d.writeErr
 }
 
+// probeBody fails reads with a timeout and records whether the read deadline
+// was still armed while Close (net/http's drain) ran.
+type probeBody struct {
+	w                *deadlineWriter
+	armedDuringClose bool
+}
+
+func (p *probeBody) Read([]byte) (int, error) { return 0, errors.New("i/o timeout") }
+
+func (p *probeBody) Close() error {
+	p.armedDuringClose = !p.w.readDeadline.IsZero()
+	return nil
+}
+
 func TestDeadlines(t *testing.T) {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 
@@ -115,6 +129,22 @@ func TestDeadlines(t *testing.T) {
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"a":1}`)))
 		assert.WithinDuration(t, before.Add(15*time.Second), armedDuringRead, time.Second)
 		assert.True(t, w.readDeadline.IsZero(), "read deadline must be cleared once the body is consumed")
+	})
+
+	t.Run("deadline stays armed through the underlying Close drain and on read errors", func(t *testing.T) {
+		w := &deadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+		body := &probeBody{w: w}
+		h := middleware.Deadlines(15*time.Second, 0)(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			_, err := r.Body.Read(make([]byte, 8))
+			require.Error(t, err)
+			assert.False(t, w.readDeadline.IsZero(), "non-EOF read error must not clear the deadline")
+			require.NoError(t, r.Body.Close())
+		}))
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.Body = body
+		h.ServeHTTP(w, req)
+		assert.True(t, body.armedDuringClose, "deadline must bound net/http's drain inside Close")
+		assert.True(t, w.readDeadline.IsZero(), "deadline cleared after Close returns")
 	})
 
 	t.Run("Close without reading clears the read deadline", func(t *testing.T) {

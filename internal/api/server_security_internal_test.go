@@ -3,6 +3,7 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -166,7 +167,10 @@ func TestServer_SSEStreamingOverRealTCP(t *testing.T) {
 	go func() { startErr <- srv.Start() }()
 	require.Eventually(t, func() bool { return srv.BoundAddr() != "" }, 5*time.Second, 10*time.Millisecond)
 	t.Cleanup(func() {
-		require.NoError(t, srv.Shutdown(t.Context()))
+		// t.Context() is already canceled when Cleanup runs; use a live context.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, srv.Shutdown(ctx))
 		require.NoError(t, <-startErr)
 	})
 

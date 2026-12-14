@@ -144,7 +144,9 @@ func Deadlines(read, write time.Duration) func(http.Handler) http.Handler {
 }
 
 // deadlineBody clears the connection read deadline once the request body is
-// fully read (or fails), so the deadline never outlives the body read.
+// fully read, so the deadline never outlives the body read. It stays armed on
+// non-EOF read errors and until the underlying Close returns, because net/http's
+// body Close drains unread bytes and that drain must stay bounded.
 type deadlineBody struct {
 	io.ReadCloser
 	rc      *http.ResponseController
@@ -153,15 +155,16 @@ type deadlineBody struct {
 
 func (b *deadlineBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	if err != nil {
+	if errors.Is(err, io.EOF) {
 		b.clear()
 	}
 	return n, err
 }
 
 func (b *deadlineBody) Close() error {
+	err := b.ReadCloser.Close()
 	b.clear()
-	return b.ReadCloser.Close()
+	return err
 }
 
 func (b *deadlineBody) clear() {
