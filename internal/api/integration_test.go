@@ -1,19 +1,26 @@
 package api_test
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -844,4 +851,180 @@ func TestAPI_Integration_Stats(t *testing.T) {
 		_ = badResp.Body.Close()
 		assert.Equal(t, http.StatusBadRequest, badResp.StatusCode, q)
 	}
+}
+
+func TestAPI_Integration_StatusDoctorProvidersCategories(t *testing.T) {
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+
+	dbPath := filepath.Join(fakeHome, "monarch_sync.db")
+	store, err := storage.NewStorage(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC().Truncate(time.Second)
+	runID, err := store.StartSyncRun("Home Depot", 14, false)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(runID, 2, 1, 0, 1))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:      "HD-INT-1",
+		Provider:     "homedepot",
+		OrderDate:    now.AddDate(0, 0, -1),
+		ProcessedAt:  now,
+		OrderTotal:   42.00,
+		Status:       "failed",
+		ErrorMessage: "no match",
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:    "HD-UNM-1",
+		Provider:   "homedepot",
+		OrderDate:  now.AddDate(0, 0, -8),
+		OrderTotal: 42.00,
+		Reason:     "no match",
+	}))
+	require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     "nails",
+		ItemName:     "Nails",
+		CategoryID:   "cat-1",
+		CategoryName: "Home Improvement",
+		Source:       "user",
+	}))
+
+	// Mock upstream Monarch server: returns categories normally, or 401 when X-Expire header toggled.
+	expireMonarch := false
+	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if expireMonarch {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"detail":"Authentication credentials were not provided."}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"categories":[
+			{"id":"cat-1","name":"Home Improvement","isDisabled":false,"group":{"id":"g1","name":"Home","type":"expense"}},
+			{"id":"cat-2","name":"Paychecks","isDisabled":false,"group":{"id":"g2","name":"Income","type":"income"}},
+			{"id":"cat-3","name":"Legacy","isDisabled":true,"group":{"id":"g1","name":"Home","type":"expense"}}
+		]}}`))
+	}))
+	t.Cleanup(monarchSrv.Close)
+
+	mClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: monarchSrv.URL,
+		Cookie:  "session_id=test",
+	})
+	require.NoError(t, err)
+
+	appCfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+		Providers: config.ProvidersConfig{
+			Costco: config.CostcoConfig{Owner: "Shared"},
+		},
+	}
+	discover := func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{
+			HasCostco:    true,
+			CostcoDetail: filepath.Join(fakeHome, ".costco", "tokens.json"),
+		}, nil
+	}
+	docDeps := doctor.Deps{
+		CheckStorage: func(_ context.Context, c *config.Config) (doctor.StorageStatus, error) {
+			return doctor.CheckStorageRepo(store, c)
+		},
+		CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (doctor.MonarchStatus, error) {
+			return doctor.MonarchStatus{}, nil
+		},
+		CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (doctor.LLMStatus, error) {
+			return doctor.LLMStatus{Provider: "openai", Model: "gpt-6-luna"}, nil
+		},
+		Discover: discover,
+		CheckProvider: func(_ context.Context, _ *config.Config, _ targets.Target, _ bool) doctor.ProviderOutcome {
+			return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "tokens present (offline)"}
+		},
+	}
+
+	server := api.NewServer(
+		api.DefaultConfig(),
+		store,
+		nil,
+		nil,
+		nil,
+		api.WithAppConfig(appCfg),
+		api.WithDoctorDeps(docDeps),
+		api.WithTargetDiscovery(discover),
+		api.WithMonarchProvider(func() (*monarch.Client, error) { return mClient, nil }),
+	)
+	ts := httptest.NewServer(server.Router())
+	t.Cleanup(ts.Close)
+
+	// 1. GET /api/status against real SQLite
+	stResp, err := http.Get(ts.URL + "/api/status?provider=Home+Depot&days=30")
+	require.NoError(t, err)
+	defer stResp.Body.Close()
+	require.Equal(t, http.StatusOK, stResp.StatusCode)
+	var stBody dto.StatusResponse
+	require.NoError(t, json.NewDecoder(stResp.Body).Decode(&stBody))
+	assert.Equal(t, 1, stBody.Counts.Failed)
+	assert.Equal(t, 1, stBody.Counts.UnmatchedOpen)
+	assert.Equal(t, 1, stBody.Counts.UnmatchedStale)
+	assert.True(t, stBody.Subsystems.StorageOK)
+	assert.True(t, stBody.Subsystems.MonarchConfigured)
+	assert.True(t, stBody.Subsystems.LLMConfigured)
+	assert.False(t, stBody.Subsystems.SyncAvailable)
+
+	// 2. GET /api/doctor reuses open SQLite repo via CheckStorageRepo and redacts HOME path
+	docResp, err := http.Get(ts.URL + "/api/doctor")
+	require.NoError(t, err)
+	defer docResp.Body.Close()
+	docBytes, err := io.ReadAll(docResp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, docResp.StatusCode)
+	assert.NotContains(t, string(docBytes), fakeHome)
+	var docBody dto.DoctorResponse
+	require.NoError(t, json.Unmarshal(docBytes, &docBody))
+	assert.True(t, docBody.Offline)
+	assert.True(t, docBody.Healthy)
+	var storageDetail string
+	for _, c := range docBody.Checks {
+		if c.Key == "storage" {
+			storageDetail = c.Detail
+		}
+	}
+	assert.Contains(t, storageDetail, "1 cached item")
+	assert.Contains(t, storageDetail, "1 stale unmatched order")
+	assert.True(t, strings.HasPrefix(storageDetail, "~/monarch_sync.db"), "expected tilde-redacted DB path, got %q", storageDetail)
+
+	// 3. GET /api/providers returns all 5 canonical providers with no HOME leaks
+	provResp, err := http.Get(ts.URL + "/api/providers")
+	require.NoError(t, err)
+	defer provResp.Body.Close()
+	provBytes, err := io.ReadAll(provResp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, provResp.StatusCode)
+	assert.NotContains(t, string(provBytes), fakeHome)
+	var provBody dto.ProvidersResponse
+	require.NoError(t, json.Unmarshal(provBytes, &provBody))
+	require.Equal(t, 5, provBody.Count)
+	assert.Equal(t, "costco", provBody.Providers[0].Provider)
+	assert.Equal(t, "Shared", provBody.Providers[0].Owner)
+	assert.Equal(t, "configured", provBody.Providers[0].Status)
+
+	// 4. GET /api/categories returns eligible + total counts, and maps expired cookie to 502 monarch_auth_failed
+	catResp, err := http.Get(ts.URL + "/api/categories?eligible=true")
+	require.NoError(t, err)
+	defer catResp.Body.Close()
+	require.Equal(t, http.StatusOK, catResp.StatusCode)
+	var catBody dto.CategoryListResponse
+	require.NoError(t, json.NewDecoder(catResp.Body).Decode(&catBody))
+	assert.Equal(t, 3, catBody.TotalCount)
+	assert.Equal(t, 1, catBody.EligibleCount)
+	require.Len(t, catBody.Categories, 1)
+	assert.Equal(t, "cat-1", catBody.Categories[0].ID)
+
+	expireMonarch = true
+	expResp, err := http.Get(ts.URL + "/api/categories")
+	require.NoError(t, err)
+	defer expResp.Body.Close()
+	assert.Equal(t, http.StatusBadGateway, expResp.StatusCode)
+	var expErr dto.APIError
+	require.NoError(t, json.NewDecoder(expResp.Body).Decode(&expErr))
+	assert.Equal(t, dto.ErrCodeMonarchAuthFailed, expErr.Code)
 }

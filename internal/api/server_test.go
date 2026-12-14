@@ -15,9 +15,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
@@ -270,6 +272,10 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 			{path: "/api/ledgers", want: "ledgers"},
 			{path: "/api/sync", want: "sync"},
 			{path: "/api/transactions", want: "transactions"},
+			{path: "/api/status?provider=walmart&days=7", want: "status"},
+			{path: "/api/doctor?offline=false&providers=monarch", want: "doctor"},
+			{path: "/api/providers", want: "providers"},
+			{path: "/api/categories?eligible=true", want: "categories"},
 			{path: "/api/unknown/123", want: "other"},
 		} {
 			var got string
@@ -731,5 +737,135 @@ func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
 		assert.Contains(t, logOut, `"level":"ERROR"`)
 		assert.Contains(t, logOut, `"msg":"http panic recovered"`)
 		assert.Contains(t, logOut, `"status":500`)
+	})
+}
+
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
+	t.Run("always mounts new routes: unconfigured Monarch returns 503 on /api/categories while /api/status returns 200", func(t *testing.T) {
+		server, _ := newTestServer(t)
+
+		// /api/categories -> 503 service_unavailable (not 404)
+		catRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(catRec, newLoopbackRequest(http.MethodGet, "/api/categories", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, catRec.Code)
+		var catErr dto.APIError
+		require.NoError(t, json.NewDecoder(catRec.Body).Decode(&catErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, catErr.Code)
+
+		// /api/doctor -> 503 service_unavailable (not 404)
+		docRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(docRec, newLoopbackRequest(http.MethodGet, "/api/doctor", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, docRec.Code)
+
+		// /api/providers -> 503 service_unavailable (not 404)
+		provRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(provRec, newLoopbackRequest(http.MethodGet, "/api/providers", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, provRec.Code)
+
+		// /api/status -> 200 with subsystems.monarch_configured=false
+		stRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(stRec, newLoopbackRequest(http.MethodGet, "/api/status", nil))
+		require.Equal(t, http.StatusOK, stRec.Code)
+		var st dto.StatusResponse
+		require.NoError(t, json.NewDecoder(stRec.Body).Decode(&st))
+		assert.True(t, st.Subsystems.StorageOK)
+		assert.False(t, st.Subsystems.MonarchConfigured)
+		assert.False(t, st.Subsystems.LLMConfigured)
+		assert.False(t, st.Subsystems.SyncAvailable)
+	})
+
+	t.Run("lazy MonarchProvider activates /api/categories and /api/status without restarting server", func(t *testing.T) {
+		var connected atomic.Bool
+		liveClient, err := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL: "https://monarch.test",
+			Cookie:  "session_id=test",
+			HTTPClient: &http.Client{
+				Transport: testRoundTripper(func(*http.Request) (*http.Response, error) {
+					body := `{"data":{"categories":[{"id":"c1","name":"Groceries","isDisabled":false,"group":{"id":"g1","name":"Food","type":"expense"}}]}}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(bytes.NewBufferString(body)),
+					}, nil
+				}),
+			},
+		})
+		require.NoError(t, err)
+
+		repo := storage.NewMockRepository()
+		srv := api.NewServer(
+			api.DefaultConfig(),
+			repo,
+			nil,
+			nil,
+			slog.New(slog.DiscardHandler),
+			api.WithAppConfig(&config.Config{}),
+			api.WithMonarchProvider(func() (*monarch.Client, error) {
+				if !connected.Load() {
+					return nil, clients.ErrMissingMonarchCookie()
+				}
+				return liveClient, nil
+			}),
+		)
+
+		// Before connect: 503 on categories, monarch_configured=false on status.
+		rec1 := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec1, newLoopbackRequest(http.MethodGet, "/api/categories", nil))
+		assert.Equal(t, http.StatusServiceUnavailable, rec1.Code)
+
+		st1 := httptest.NewRecorder()
+		srv.Router().ServeHTTP(st1, newLoopbackRequest(http.MethodGet, "/api/status", nil))
+		var statusBefore dto.StatusResponse
+		require.NoError(t, json.NewDecoder(st1.Body).Decode(&statusBefore))
+		assert.False(t, statusBefore.Subsystems.MonarchConfigured)
+
+		// Connect Monarch at runtime without restarting Server.
+		connected.Store(true)
+
+		rec2 := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec2, newLoopbackRequest(http.MethodGet, "/api/categories", nil))
+		require.Equal(t, http.StatusOK, rec2.Code)
+		var cats dto.CategoryListResponse
+		require.NoError(t, json.NewDecoder(rec2.Body).Decode(&cats))
+		assert.Equal(t, 1, cats.TotalCount)
+		assert.Equal(t, 1, cats.EligibleCount)
+
+		st2 := httptest.NewRecorder()
+		srv.Router().ServeHTTP(st2, newLoopbackRequest(http.MethodGet, "/api/status", nil))
+		var statusAfter dto.StatusResponse
+		require.NoError(t, json.NewDecoder(st2.Body).Decode(&statusAfter))
+		assert.True(t, statusAfter.Subsystems.MonarchConfigured)
+	})
+
+	t.Run("static monarchClient works as fallback when WithMonarchProvider is not set", func(t *testing.T) {
+		staticClient, err := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL: "https://monarch.test",
+			Cookie:  "session_id=test",
+			HTTPClient: &http.Client{
+				Transport: testRoundTripper(func(*http.Request) (*http.Response, error) {
+					body := `{"data":{"categories":[{"id":"c1","name":"Groceries","isDisabled":false}]}}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(bytes.NewBufferString(body)),
+					}, nil
+				}),
+			},
+		})
+		require.NoError(t, err)
+
+		srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), nil, staticClient, slog.New(slog.DiscardHandler))
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/api/categories", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var cats dto.CategoryListResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&cats))
+		assert.Equal(t, 1, cats.TotalCount)
 	})
 }

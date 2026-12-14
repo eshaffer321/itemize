@@ -15,7 +15,9 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/service"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
@@ -115,6 +117,9 @@ const defaultServeShutdownTimeout = 30 * time.Second
 type serveDeps struct {
 	openStorage     func(dbPath string) (storage.Repository, error)
 	initClients     func(cfg *config.Config, opts clients.ClientOptions) (*clients.Clients, error)
+	newMonarch      func(cfg *config.Config, logger *slog.Logger) (*monarch.Client, error)
+	doctorDeps      func(store storage.Repository, logger *slog.Logger) doctor.Deps
+	discoverTargets func(cfg *config.Config) (targets.Discovery, error)
 	providerFactory func(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory
 	shutdownTimeout time.Duration
 }
@@ -124,7 +129,18 @@ func defaultServeDeps() serveDeps {
 		openStorage: func(dbPath string) (storage.Repository, error) {
 			return storage.NewStorage(dbPath)
 		},
-		initClients:     clients.NewClientsWithOptions,
+		initClients: clients.NewClientsWithOptions,
+		newMonarch:  clients.NewMonarchClient,
+		doctorDeps: func(store storage.Repository, logger *slog.Logger) doctor.Deps {
+			d := DefaultDoctorDeps(logger)
+			// Reuse the server's already-open SQLite handle instead of calling
+			// storage.NewStorage (and re-running goose migrations) per request.
+			d.CheckStorage = func(_ context.Context, c *config.Config) (doctor.StorageStatus, error) {
+				return doctor.CheckStorageRepo(store, c)
+			}
+			return d
+		},
+		discoverTargets: DiscoverTargets,
 		providerFactory: newServeProviderFactory,
 		shutdownTimeout: defaultServeShutdownTimeout,
 	}
@@ -203,8 +219,30 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		monarchClient = serviceClients.Monarch
 	}
 
+	// Build optional server dependencies so status, doctor, providers, and
+	// categories stay mounted and Monarch-only routes work without an LLM key.
+	serverOpts := []api.ServerOption{
+		api.WithAppConfig(cfg),
+	}
+	if deps.doctorDeps != nil {
+		serverOpts = append(serverOpts, api.WithDoctorDeps(deps.doctorDeps(store, rootLogger)))
+	}
+	if deps.discoverTargets != nil {
+		serverOpts = append(serverOpts, api.WithTargetDiscovery(deps.discoverTargets))
+	}
+	if deps.newMonarch != nil {
+		serverOpts = append(serverOpts, api.WithMonarchProvider(func() (*monarch.Client, error) {
+			return deps.newMonarch(cfg, rootLogger)
+		}))
+		if monarchClient == nil {
+			if m, mErr := deps.newMonarch(cfg, rootLogger); mErr == nil {
+				monarchClient = m
+			}
+		}
+	}
+
 	// Create and start server
-	server := api.NewServer(apiCfg, store, syncService, monarchClient, logger)
+	server := api.NewServer(apiCfg, store, syncService, monarchClient, logger, serverOpts...)
 
 	// Log server info
 	if syncService != nil {
