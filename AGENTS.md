@@ -72,7 +72,7 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
 - **TDD for bug fixes.** Write a test that reproduces the bug and watch it fail. Then fix it, watch it
   pass, run the full suite, and add an entry to `docs/bug-fixes.md`. That file is over 200 KB, so don't
   read it whole: entries go newest first under `## Bug Fixes`; copy the shape of the top one
-  (`head -30 docs/bug-fixes.md`).
+  (`awk '/^### /{n++} n<2' docs/bug-fixes.md` prints the format notes and that entry).
 - **The domain stays pure.** `internal/domain/` does no HTTP, database, file, logging or clock access
   (take `time.Time` as a parameter). It imports only other domain packages, the interfaces in
   `internal/adapters/providers`, and the `monarch-go` `pkg/monarch` value types.
@@ -90,13 +90,16 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   Info = normal operation, Warn = recovered, Error = needs attention. Never log cookies, tokens or keys.
 - **Change interfaces you own in place.** Update every implementation and test fake; don't add an optional
   extension interface with a type-assertion fallback.
-- **Tests stay hermetic.** Where code reads credentials or config, `t.Setenv("HOME", t.TempDir())` and
-  `t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")`. Fakes live in each package's `_test.go` files; the shared
+- **Tests stay hermetic.** Where code reads credentials or config, set `HOME` to `t.TempDir()`,
+  `ITEMIZE_DISABLE_KEYCHAIN` to `1`, and `ITEMIZE_CREDENTIALS_FILE` to a path under `t.TempDir()` (it
+  overrides `HOME`). In `internal/cli`, `clearCLIAuthLLMEnv` does the last two and clears inherited LLM
+  keys. Fakes live in each package's `_test.go` files; the shared
   one is `storage.MockRepository` (`internal/infrastructure/storage/mock.go`): update it when
   `storage.Repository` changes.
 - **Keep help text in step.** Flags are documented in `internal/cli/usage.go` (`itemize -h`) and
   `internal/cli/flags.go` (provider `-h`). Env vars have one copy, `envHelp` in `usage.go`, which both
-  print. `docs/configuration.md` lists all of them. Update each one that lists what you change; don't copy
+  print. `itemize amazon -h` is the exception: `PrintAmazonUsage` in `flags.go` is a hand-written copy of
+  the flags, with no env vars. `docs/configuration.md` lists all of them. Update each one that lists what you change; don't copy
   them into this file.
 
 ## Commits and PRs
