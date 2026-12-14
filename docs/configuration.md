@@ -381,7 +381,6 @@ A token set on a loopback bind is enforced there too. Browser preflights (`OPTIO
 - `502 {"code":"monarch_auth_failed"}` — Monarch rejected an expired or invalid session cookie (intentionally `502` instead of `401` so UI interceptors prompt Monarch reconnect rather than logging out of the local API).
 - `502 {"code":"bad_gateway"}` — other upstream Monarch request failures (sanitized message).
 - `503 {"code":"service_unavailable"}` — required subsystem (such as Monarch credentials or provider discovery) is not yet configured.
-- `409 {"code":"conflict"}` — conflicting operation or lock state.
 
 ---
 

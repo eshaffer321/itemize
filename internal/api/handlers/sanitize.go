@@ -8,42 +8,111 @@ import (
 )
 
 var (
-	diagHeaderSecretPattern = regexp.MustCompile(`(?i)\b(authorization|x-api-key|cookie|set-cookie)\s*:\s*[^\r\n;,]+`)
+	// Single-value sensitive headers stop at line breaks, semicolons, or commas.
+	diagHeaderSecretPattern = regexp.MustCompile(`(?i)\b(authorization|x-api-key|x-csrf-?token)\s*:\s*[^\r\n;,]+`)
+	// Cookie headers are semicolon-delimited lists; redact the entire cookie list
+	// rather than stopping at the first ';', so unnamed/bot-defense cookies
+	// (e.g. _px3, cf_clearance) never leak.
+	diagCookieHeaderPattern = regexp.MustCompile(`(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n]+`)
 	diagBearerPattern       = regexp.MustCompile(`(?i)\b(bearer)\s+\S+`)
-	diagURLUserinfoPattern  = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@`)
-	diagKVSecretPattern     = regexp.MustCompile(`(?i)\b([\w\-]*(?:session|auth|token|cookie|csrf|secret|password|apikey|api_key|ubid|at-main|x-main|thd_customer)[\w\-]*)\s*=\s*([^;\s"'&,)]+)`)
-	diagProviderKeyPattern  = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{16,}|gh[po]_[A-Za-z0-9]{16,})\b`)
-	diagJWTPattern          = regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]+)?\b`)
-	diagUnixHomePattern     = regexp.MustCompile(`/(?:Users|home)/[^/\s"'` + "`" + `,;:\)]+`)
-	diagWindowsHomePattern  = regexp.MustCompile(`(?i)[A-Z]:\\Users\\[^\\\s"'` + "`" + `,;:\)]+`)
+	// Match greedily through the last '@' within the URL authority without
+	// crossing '/', '?', '#', or whitespace so passwords containing '@' are
+	// fully redacted while credential-free URLs stay intact.
+	diagURLUserinfoPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s?#]+)@`)
+	// JSON string fields whose keys name credentials or cookies.
+	diagJSONSecretPattern = regexp.MustCompile(`(?i)("[\w\-]*(?:session|auth|token|cookie|csrf|secret|password|api[-_]?key|ubid|at-main|x-main|thd_customer)[\w\-]*"\s*:\s*)"((?:\\.|[^"\\])*)"`)
+	// Unquoted or quoted key=value assignments for secrets, cookies, and tokens.
+	diagKVSecretPattern    = regexp.MustCompile(`(?i)\b([\w\-]*(?:session|auth|token|cookie|csrf|secret|password|api[-_]?key|ubid|at-main|x-main|thd_customer)[\w\-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s"'&,)]+))`)
+	diagProviderKeyPattern = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{16,}|gh[po]_[A-Za-z0-9]{16,})\b`)
+	diagJWTPattern         = regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]+)?\b`)
+	// Require a path-start left boundary so URL paths like https://host/home/v1
+	// are never rewritten as home directories.
+	diagUnixHomePattern    = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{=:,;])/(?:Users|home)/[^/\s"'` + "`" + `,;:\)\]}]+`)
+	diagWindowsHomePattern = regexp.MustCompile(`(?i)(^|[\s"'` + "`" + `(\[{=:,;])[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s"'` + "`" + `,;:\)\]}]+`)
 )
 
 // sanitizeDiagnosticText strips raw secrets (cookies, API keys, refresh tokens,
-// bearer headers, URL userinfo) and absolute user home-directory paths from
-// diagnostic messages returned by HTTP endpoints.
+// bearer/CSRF headers, JSON credential fields, URL userinfo) and absolute user
+// home-directory paths from diagnostic messages returned by HTTP endpoints.
 func sanitizeDiagnosticText(s string) string {
 	if s == "" {
 		return ""
 	}
 	out := redactHomePaths(s)
+	out = diagCookieHeaderPattern.ReplaceAllString(out, "$1: [redacted]")
 	out = diagHeaderSecretPattern.ReplaceAllString(out, "$1: [redacted]")
 	out = diagBearerPattern.ReplaceAllString(out, "$1 [redacted]")
 	out = diagURLUserinfoPattern.ReplaceAllString(out, "$1[redacted]@")
-	out = diagKVSecretPattern.ReplaceAllStringFunc(out, func(match string) string {
-		parts := diagKVSecretPattern.FindStringSubmatch(match)
+	out = diagJSONSecretPattern.ReplaceAllStringFunc(out, func(match string) string {
+		parts := diagJSONSecretPattern.FindStringSubmatch(match)
 		if len(parts) < 3 {
 			return match
 		}
-		val := parts[2]
-		// Preserve documentation placeholders like `session_id=...`.
-		if val == "..." || (strings.HasPrefix(val, "<") && strings.HasSuffix(val, ">")) {
+		if isPlaceholderSecret(parts[2]) {
 			return match
 		}
-		return parts[1] + "=[redacted]"
+		return parts[1] + `"[redacted]"`
+	})
+	out = diagKVSecretPattern.ReplaceAllStringFunc(out, func(match string) string {
+		parts := diagKVSecretPattern.FindStringSubmatch(match)
+		if len(parts) < 5 {
+			return match
+		}
+		key := parts[1]
+		switch {
+		case parts[2] != "" || strings.Contains(match, `""`):
+			if isPlaceholderSecret(parts[2]) {
+				return match
+			}
+			return key + `="[redacted]"`
+		case parts[3] != "" || strings.Contains(match, `''`):
+			if isPlaceholderSecret(parts[3]) {
+				return match
+			}
+			return key + `='[redacted]'`
+		default:
+			if isPlaceholderSecret(parts[4]) {
+				return match
+			}
+			return key + "=[redacted]"
+		}
 	})
 	out = diagProviderKeyPattern.ReplaceAllString(out, "[redacted]")
 	out = diagJWTPattern.ReplaceAllString(out, "[redacted]")
 	return out
+}
+
+// isPlaceholderSecret reports whether val is documentation placeholder syntax
+// (such as "...", "<token>", "sk-ant-...", "AIza...", or
+// "session_id=...; csrftoken=...") rather than a real credential value.
+func isPlaceholderSecret(val string) bool {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" || trimmed == "..." {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">") {
+		return true
+	}
+	if strings.HasSuffix(trimmed, "...") && len(trimmed)-3 <= 8 {
+		return true
+	}
+	if strings.Contains(trimmed, ";") {
+		parts := strings.Split(trimmed, ";")
+		sawPair := false
+		for _, part := range parts {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			_, rhs, ok := strings.Cut(p, "=")
+			if !ok || !isPlaceholderSecret(rhs) {
+				return false
+			}
+			sawPair = true
+		}
+		return sawPair
+	}
+	return false
 }
 
 func redactHomePaths(s string) string {
@@ -52,13 +121,17 @@ func redactHomePaths(s string) string {
 		homeDir = filepath.Clean(strings.TrimSpace(homeDir))
 		if homeDir != "" && homeDir != "/" && homeDir != "." {
 			out = replacePathPrefix(out, homeDir)
+			if strings.Contains(homeDir, `\`) {
+				// Also match Go %q-escaped Windows paths ("C:\\Users\\alice\\...").
+				out = replacePathPrefix(out, strings.ReplaceAll(homeDir, `\`, `\\`))
+			}
 			if slashed := filepath.ToSlash(homeDir); slashed != homeDir {
 				out = replacePathPrefix(out, slashed)
 			}
 		}
 	}
-	out = diagUnixHomePattern.ReplaceAllString(out, "~")
-	out = diagWindowsHomePattern.ReplaceAllString(out, "~")
+	out = diagUnixHomePattern.ReplaceAllString(out, "$1~")
+	out = diagWindowsHomePattern.ReplaceAllString(out, "$1~")
 	return out
 }
 
@@ -68,32 +141,51 @@ func replacePathPrefix(s, prefix string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(s))
-	rest := s
-	for {
-		idx := strings.Index(rest, prefix)
-		if idx < 0 {
-			b.WriteString(rest)
+	pos := 0
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], prefix)
+		if rel < 0 {
+			b.WriteString(s[pos:])
 			break
 		}
-		b.WriteString(rest[:idx])
-		after := rest[idx+len(prefix):]
-		if after == "" || isPathPrefixBoundary(after[0]) {
+		idx := pos + rel
+		b.WriteString(s[pos:idx])
+
+		leftOK := idx == 0 || isPathLeftBoundary(s[idx-1])
+		end := idx + len(prefix)
+		rightOK := end == len(s) || isPathRightBoundary(s[end])
+		if leftOK && rightOK {
 			b.WriteByte('~')
-			if after != "" && (after[0] == '/' || after[0] == '\\') {
-				b.WriteByte('/')
-				after = after[1:]
+			if end < len(s) {
+				switch {
+				case strings.HasPrefix(s[end:], `\\`):
+					b.WriteString(`\\`)
+					end += 2
+				case s[end] == '/' || s[end] == '\\':
+					b.WriteByte('/')
+					end++
+				}
 			}
 		} else {
 			b.WriteString(prefix)
 		}
-		rest = after
+		pos = end
 	}
 	return b.String()
 }
 
-func isPathPrefixBoundary(ch byte) bool {
+func isPathLeftBoundary(ch byte) bool {
 	switch ch {
-	case '/', '\\', ' ', '\t', '\n', '\r', '"', '\'', ')', ',', ';', ':':
+	case ' ', '\t', '\n', '\r', '"', '\'', '`', '(', '[', '{', '=', ':', ',', ';':
+		return true
+	default:
+		return false
+	}
+}
+
+func isPathRightBoundary(ch byte) bool {
+	switch ch {
+	case '/', '\\', ' ', '\t', '\n', '\r', '"', '\'', '`', ')', ']', '}', ',', ';', ':':
 		return true
 	default:
 		return false
