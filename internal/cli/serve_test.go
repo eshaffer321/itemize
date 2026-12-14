@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -66,6 +67,80 @@ func reserveEphemeralPort(t *testing.T) int {
 	return port
 }
 
+// startTestRunServe launches runServe on an ephemeral localhost port, waits for
+// /api/sync to respond 200 OK, and registers a t.Cleanup hook that cancels ctx
+// and waits for the background runServe goroutine to finish so its deferred
+// logging.CloseLogFile() cannot race with subsequent tests if a test fails early.
+func startTestRunServe(t *testing.T, cfg *config.Config, deps serveDeps, httpClient *http.Client) (string, context.CancelFunc, <-chan error) {
+	t.Helper()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("runServe goroutine did not exit during test cleanup")
+		}
+	})
+
+	for attempt := range 5 {
+		port := reserveEphemeralPort(t)
+		flags := &ServeFlags{Host: "127.0.0.1", Port: port}
+		errCh := make(chan error, 1)
+		wg.Add(1)
+		go func(f *ServeFlags, ch chan<- error) {
+			defer wg.Done()
+			ch <- runServe(ctx, cfg, f, deps)
+		}(flags, errCh)
+
+		baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+		ready := false
+		exited := false
+		var earlyErr error
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			select {
+			case earlyErr = <-errCh:
+				exited = true
+			default:
+			}
+			if exited {
+				break
+			}
+			resp, reqErr := httpClient.Get(baseURL + "/api/sync")
+			if reqErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == http.StatusOK {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if ready {
+			return baseURL, cancel, errCh
+		}
+		if errors.Is(earlyErr, syscall.EADDRINUSE) && attempt < 4 {
+			continue
+		}
+		require.NoError(t, earlyErr)
+		if exited {
+			t.Fatal("runServe exited unexpectedly without error before becoming ready")
+		}
+		t.Fatal("timed out waiting for runServe HTTP server to become ready")
+	}
+
+	t.Fatal("exhausted runServe startup retries")
+	return "", cancel, nil
+}
+
 func TestRunServe_StorageOpenError(t *testing.T) {
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
 	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
@@ -87,7 +162,7 @@ func TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
 	}))
-	defer monarchSrv.Close()
+	t.Cleanup(monarchSrv.Close)
 
 	monarchClient, err := monarch.NewClient(&monarch.ClientOptions{
 		BaseURL: monarchSrv.URL,
@@ -115,53 +190,8 @@ func TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore(t *testing.T) {
 		shutdownTimeout: 0, // exercises fallback to defaultServeShutdownTimeout
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	httpClient := &http.Client{Timeout: time.Second}
-	var port int
-	var baseURL string
-	var errCh chan error
-
-	for attempt := range 5 {
-		port = reserveEphemeralPort(t)
-		flags := &ServeFlags{Host: "127.0.0.1", Port: port}
-		errCh = make(chan error, 1)
-		go func() {
-			errCh <- runServe(ctx, cfg, flags, deps)
-		}()
-
-		baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
-		ready := false
-		var earlyErr error
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			select {
-			case earlyErr = <-errCh:
-			default:
-			}
-			if earlyErr != nil {
-				break
-			}
-			resp, reqErr := httpClient.Get(baseURL + "/api/sync")
-			if reqErr == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					ready = true
-					break
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		if ready {
-			break
-		}
-		if errors.Is(earlyErr, syscall.EADDRINUSE) && attempt < 4 {
-			continue
-		}
-		require.NoError(t, earlyErr)
-		t.Fatal("timed out waiting for runServe HTTP server to become ready")
-	}
+	baseURL, cancel, errCh := startTestRunServe(t, cfg, deps, httpClient)
 
 	// Start a live sync job that blocks inside FetchOrders until ctx is cancelled.
 	resp, err := httpClient.Post(
@@ -297,53 +327,8 @@ func TestRunServe_ShutdownTimeoutReturnsDeadlineExceeded(t *testing.T) {
 		shutdownTimeout: 30 * time.Millisecond,
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	httpClient := &http.Client{Timeout: time.Second}
-	var port int
-	var baseURL string
-	var errCh chan error
-
-	for attempt := range 5 {
-		port = reserveEphemeralPort(t)
-		flags := &ServeFlags{Host: "127.0.0.1", Port: port}
-		errCh = make(chan error, 1)
-		go func() {
-			errCh <- runServe(ctx, cfg, flags, deps)
-		}()
-
-		baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
-		ready := false
-		var earlyErr error
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			select {
-			case earlyErr = <-errCh:
-			default:
-			}
-			if earlyErr != nil {
-				break
-			}
-			resp, reqErr := httpClient.Get(baseURL + "/api/sync")
-			if reqErr == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					ready = true
-					break
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		if ready {
-			break
-		}
-		if errors.Is(earlyErr, syscall.EADDRINUSE) && attempt < 4 {
-			continue
-		}
-		require.NoError(t, earlyErr)
-		t.Fatal("timed out waiting for runServe HTTP server to become ready")
-	}
+	baseURL, cancel, errCh := startTestRunServe(t, cfg, deps, httpClient)
 
 	resp, err := httpClient.Post(
 		baseURL+"/api/sync",
@@ -354,7 +339,11 @@ func TestRunServe_ShutdownTimeoutReturnsDeadlineExceeded(t *testing.T) {
 	_ = resp.Body.Close()
 	require.Equal(t, http.StatusAccepted, resp.StatusCode)
 
-	<-factoryEntered
+	select {
+	case <-factoryEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for provider factory to start")
+	}
 	cancel()
 
 	select {
