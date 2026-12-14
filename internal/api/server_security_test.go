@@ -233,8 +233,21 @@ func TestServer_BearerAuthRemoteBrowserFlow(t *testing.T) {
 	})
 
 	t.Run("token never appears in logs", func(t *testing.T) {
-		assert.Contains(t, logBuf.String(), "status=401")
-		assert.NotContains(t, logBuf.String(), testAPIToken)
+		logBuf.Reset()
+
+		unauthReq := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		unauthReq.Header.Set("Origin", origin)
+		assert.Equal(t, http.StatusUnauthorized, serveRouter(srv, unauthReq).Code)
+
+		authReq := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		authReq.Header.Set("Origin", origin)
+		authReq.Header.Set("Authorization", "Bearer "+testAPIToken)
+		assert.Equal(t, http.StatusOK, serveRouter(srv, authReq).Code)
+
+		logs := logBuf.String()
+		assert.Contains(t, logs, "status=401")
+		assert.Contains(t, logs, "status=200")
+		assert.NotContains(t, logs, testAPIToken)
 	})
 }
 

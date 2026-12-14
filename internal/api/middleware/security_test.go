@@ -266,9 +266,14 @@ func TestNormalizeAllowedOrigins(t *testing.T) {
 			"https://ui.tailnet.ts.net",
 			"HTTPS://UI.Tailnet.TS.net:443",
 			"http://LocalHost:80",
+			"http://localhost:00080",
+			"https://example.com:00443",
+			"http://localhost:03000",
 			"http://localhost:5173",
 			"https://example.com:8443",
 			"http://[::1]:80",
+			"http://[0:0:0:0:0:0:0:1]:00080",
+			"http://[0:0:0:0:0:0:0:1]:3000",
 			"http://[::1]:3000",
 			"  ",
 			" http://127.0.0.1:3000 ",
@@ -280,6 +285,8 @@ func TestNormalizeAllowedOrigins(t *testing.T) {
 			"capacitor://localhost",
 			"https://ui.tailnet.ts.net",
 			"http://localhost",
+			"https://example.com",
+			"http://localhost:3000",
 			"http://localhost:5173",
 			"https://example.com:8443",
 			"http://[::1]",
@@ -294,6 +301,7 @@ func TestNormalizeAllowedOrigins(t *testing.T) {
 		"localhost:3000", "example.com", "https://", "://example.com", "1http://example.com",
 		"https://example.com:", "https://example.com:0", "https://example.com:70000", "https://exa mple.com",
 		"https://example.com:abc", "https://exa%41mple.com", `https://example.com\`, "mailto:me@example.com",
+		"http://[127.0.0.1]:3000", "http://[not-ipv6]:3000",
 	} {
 		t.Run("rejects "+bad, func(t *testing.T) {
 			_, err := middleware.NormalizeAllowedOrigins([]string{"http://localhost:3000", bad})

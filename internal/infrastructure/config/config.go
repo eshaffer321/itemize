@@ -41,7 +41,8 @@ type Config struct {
 	Storage        StorageConfig       `yaml:"storage"`
 	Observability  ObservabilityConfig `yaml:"observability"`
 	Server         ServerConfig        `yaml:"server"`
-	LoadWarning    string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse
+	LoadWarning    string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse or had non-fatal warnings
+	LoadError      error               `yaml:"-"` // Populated when config.yaml existed on disk but failed to read or parse
 	FromConfigFile bool                `yaml:"-"` // True when loaded from a YAML file on disk
 }
 
@@ -609,6 +610,7 @@ func LoadOrEnv_WithPath(path string) *Config {
 
 	fallback := LoadFromEnv()
 	if !errors.Is(err, os.ErrNotExist) {
+		fallback.LoadError = fmt.Errorf("failed to load %s: %w", path, err)
 		warn := fmt.Sprintf("failed to parse %s: %v", path, err)
 		prependLoadWarning(fallback, warn)
 		_, _ = fmt.Fprintf(os.Stderr, "Warning: %s (falling back to environment variables)\n", warn)

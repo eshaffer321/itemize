@@ -3,6 +3,8 @@ package cli
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,6 +13,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
 )
 
 const serveTestToken = "serve-token-0123456789"
@@ -119,6 +122,39 @@ func TestResolveServeAPIConfig_Precedence(t *testing.T) {
 	t.Run("invalid origins are rejected", func(t *testing.T) {
 		_, err := resolveServeAPIConfig(&config.Config{}, parse(t, "-allowed-origins", "*"))
 		require.ErrorIs(t, err, api.ErrInvalidConfig)
+	})
+
+	t.Run("missing config.yaml fallback remains valid on loopback", func(t *testing.T) {
+		t.Setenv("ITEMIZE_API_TOKEN", "")
+		t.Setenv("ITEMIZE_API_ALLOWED_ORIGINS", "")
+		cfg := config.LoadOrEnv_WithPath(filepath.Join(t.TempDir(), "missing.yaml"))
+		require.NoError(t, cfg.LoadError)
+		got, err := resolveServeAPIConfig(cfg, parse(t))
+		require.NoError(t, err)
+		assert.Equal(t, api.DefaultHost, got.Host)
+		assert.Empty(t, got.BearerToken)
+	})
+
+	t.Run("malformed config.yaml with server.api_token fails closed instead of starting unauthenticated", func(t *testing.T) {
+		t.Setenv("ITEMIZE_API_TOKEN", "")
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		require.NoError(t, os.WriteFile(cfgPath, []byte("server:\n  api_token: "+serveTestToken+"\nbroken: [unterminated\n"), 0o600))
+		cfg := config.LoadOrEnv_WithPath(cfgPath)
+		require.Error(t, cfg.LoadError)
+
+		_, err := resolveServeAPIConfig(cfg, parse(t))
+		require.ErrorIs(t, err, api.ErrInvalidConfig)
+		assert.Equal(t, "config", telemetry.ClassifyErrorKindForProvider(err, "serve"))
+
+		opened := false
+		deps := defaultServeDeps()
+		deps.openStorage = func(string) (storage.Repository, error) {
+			opened = true
+			return nil, errors.New("must not open storage")
+		}
+		err = runServe(context.Background(), cfg, parse(t), deps)
+		require.ErrorIs(t, err, api.ErrInvalidConfig)
+		assert.False(t, opened)
 	})
 }
 

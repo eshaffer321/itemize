@@ -361,12 +361,13 @@ itemize serve -allowed-origins "http://localhost:5173,https://ui.tailnet.ts.net"
 ```bash
 export ITEMIZE_API_TOKEN="$(openssl rand -hex 32)"
 itemize serve -host 100.101.102.103 -allowed-origins "https://ui.tailnet.ts.net"
-curl -H "Authorization: Bearer $ITEMIZE_API_TOKEN" http://100.101.102.103:8080/api/orders
+# Pass the Authorization header via stdin so the token never appears in process arguments:
+printf 'header = "Authorization: Bearer %s"\n' "$ITEMIZE_API_TOKEN" | curl -K - http://100.101.102.103:8080/api/orders
 ```
 
 A token set on a loopback bind is enforced there too. Browser preflights (`OPTIONS`) succeed without a token, and `401` responses carry CORS headers so a UI can read them. There are no `/api/auth/*` routes yet. When they land (#182), they stay loopback-only even with a valid token.
 
-**Timeouts and streaming.** The server sets `ReadHeaderTimeout: 10s` and `IdleTimeout: 60s` but no server-wide read or write timeout. Instead, every request body gets a 15s read deadline, including requests rejected with `401`, `403`, or `404`, so slow-body clients can't pin connections. Ordinary routes also get a 30s write deadline, or 60s for `/api/transactions`. That way future streaming (SSE) routes can flush indefinitely.
+**Timeouts and streaming.** The server sets `ReadHeaderTimeout: 10s` and `IdleTimeout: 60s` with no server-wide read or write timeout. Global middleware applies a 15s body-read deadline (cleared at EOF so it never cancels slow handlers) and a 30s default write deadline across all responses, including early `401`/`403`/`404` rejections. `/api/transactions` extends the write deadline to 60s for slow Monarch queries, and future streaming (SSE) routes clear the write deadline via `http.ResponseController.SetWriteDeadline(time.Time{})` so they can flush indefinitely.
 
 ---
 

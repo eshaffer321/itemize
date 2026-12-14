@@ -75,6 +75,14 @@ func ParseServeFlags(args []string, errOut io.Writer) (*ServeFlags, error) {
 // CLI flag > env (already merged into cfg by the config loader) > config.yaml
 // server: > built-in defaults, then validates the result.
 func resolveServeAPIConfig(cfg *config.Config, flags *ServeFlags) (api.Config, error) {
+	// Refuse to start with optional authentication if config.yaml existed on
+	// disk but failed to parse (e.g. a syntax error would otherwise silently
+	// drop a configured server.api_token on loopback binds). Missing-file
+	// fallback leaves LoadError nil and remains allowed.
+	if cfg != nil && cfg.LoadError != nil {
+		return api.Config{}, fmt.Errorf("%w: %w", api.ErrInvalidConfig, cfg.LoadError)
+	}
+
 	apiCfg := api.DefaultConfig()
 
 	apiCfg.Host = flags.Host

@@ -6,14 +6,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -118,15 +121,23 @@ func (b *syncBuffer) String() string {
 }
 
 // TestServer_SSEStreamingOverRealTCP proves the transport is SSE-ready: over a
-// real Server.Start() listener, a handler behind middleware.Logging can clear
-// its deadlines, flush a first frame that reaches the client before the handler
-// returns, keep streaming after an idle gap without r.Context() cancellation,
-// and Logging still records status=200. httptest.ResponseRecorder cannot catch
+// real Server.Start() listener (configured with a short default write deadline),
+// a handler behind middleware.Logging can clear its deadlines, flush a first
+// frame that reaches the client before the handler returns, keep streaming
+// past the default write deadline without r.Context() cancellation, and
+// Logging still records status=200. httptest.ResponseRecorder cannot catch
 // net/http's background-read ReadTimeout cancellation, hence real TCP.
 func TestServer_SSEStreamingOverRealTCP(t *testing.T) {
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	srv := NewServer(Config{Host: "127.0.0.1", Port: 0}, storage.NewMockRepository(), nil, nil, logger)
+	srv := newServerWithTimeouts(
+		Config{Host: "127.0.0.1", Port: 0},
+		storage.NewMockRepository(),
+		nil,
+		nil,
+		logger,
+		routeTimeouts{read: 150 * time.Millisecond, write: 150 * time.Millisecond, transactionsWrite: 300 * time.Millisecond},
+	)
 
 	firstReceived := make(chan struct{})
 	handlerDone := make(chan error, 1)
@@ -205,4 +216,154 @@ func TestServer_SSEStreamingOverRealTCP(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return strings.Contains(logs.String(), "path=/test/stream status=200")
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+// deadlineRecorder captures ResponseController deadlines set through the
+// production router middleware stack.
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.readDeadline = t
+	return nil
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.writeDeadline = t
+	return nil
+}
+
+type staticRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f staticRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func newStubMonarchClient(t *testing.T) *monarch.Client {
+	t.Helper()
+	client, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: "https://monarch.test",
+		Cookie:  "session_id=test",
+		HTTPClient: &http.Client{
+			Transport: staticRoundTripper(func(*http.Request) (*http.Response, error) {
+				body := `{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		},
+	})
+	require.NoError(t, err)
+	return client
+}
+
+// TestServer_RouteDeadlinesWiring exercises the production router wiring in
+// NewServer to verify default (30s) write deadlines on /health, /api/orders,
+// and early rejections (401/403/404), the 60s override on /api/transactions,
+// and the 15s global body-read deadline before BearerAuth rejects a POST.
+func TestServer_RouteDeadlinesWiring(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.BearerToken = validToken
+	srv := NewServer(cfg, storage.NewMockRepository(), nil, newStubMonarchClient(t), slog.New(slog.DiscardHandler))
+
+	send := func(method, target, host, token string, body io.Reader) (*deadlineRecorder, time.Time) {
+		req := httptest.NewRequest(method, target, body)
+		req.Host = host
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+		before := time.Now()
+		srv.Router().ServeHTTP(rec, req)
+		return rec, before
+	}
+
+	t.Run("/health uses default 30s write deadline and no read deadline", func(t *testing.T) {
+		rec, before := send(http.MethodGet, "/health", "127.0.0.1:8080", "", nil)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, rec.readDeadline.IsZero())
+		assert.WithinDuration(t, before.Add(defaultRouteWriteTimeout), rec.writeDeadline, 2*time.Second)
+	})
+
+	t.Run("/api/orders uses default 30s write deadline and no read deadline", func(t *testing.T) {
+		rec, before := send(http.MethodGet, "/api/orders", "127.0.0.1:8080", validToken, nil)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, rec.readDeadline.IsZero())
+		assert.WithinDuration(t, before.Add(defaultRouteWriteTimeout), rec.writeDeadline, 2*time.Second)
+	})
+
+	t.Run("/api/transactions overrides write deadline to 60s", func(t *testing.T) {
+		rec, before := send(http.MethodGet, "/api/transactions", "127.0.0.1:8080", validToken, nil)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, rec.readDeadline.IsZero())
+		assert.WithinDuration(t, before.Add(transactionsRouteWriteTimeout), rec.writeDeadline, 2*time.Second)
+	})
+
+	t.Run("early 403/404/401 responses carry the default 30s write bound", func(t *testing.T) {
+		rec403, before403 := send(http.MethodGet, "/api/orders", "evil.example:8080", "", nil)
+		assert.Equal(t, http.StatusForbidden, rec403.Code)
+		assert.WithinDuration(t, before403.Add(defaultRouteWriteTimeout), rec403.writeDeadline, 2*time.Second)
+
+		rec404, before404 := send(http.MethodGet, "/does-not-exist", "127.0.0.1:8080", "", nil)
+		assert.Equal(t, http.StatusNotFound, rec404.Code)
+		assert.WithinDuration(t, before404.Add(defaultRouteWriteTimeout), rec404.writeDeadline, 2*time.Second)
+
+		rec401, before401 := send(http.MethodGet, "/api/orders", "127.0.0.1:8080", "", nil)
+		assert.Equal(t, http.StatusUnauthorized, rec401.Code)
+		assert.WithinDuration(t, before401.Add(defaultRouteWriteTimeout), rec401.writeDeadline, 2*time.Second)
+	})
+
+	t.Run("unauthenticated POST arms the 15s body read deadline ahead of BearerAuth", func(t *testing.T) {
+		rec, before := send(http.MethodPost, "/api/orders", "127.0.0.1:8080", "", strings.NewReader(`{"a":1}`))
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.WithinDuration(t, before.Add(defaultRouteReadTimeout), rec.readDeadline, 2*time.Second)
+		assert.WithinDuration(t, before.Add(defaultRouteWriteTimeout), rec.writeDeadline, 2*time.Second)
+	})
+}
+
+// TestServer_UnauthenticatedSlowBodyClosedOverRealTCP proves the production
+// middleware ordering in NewServer/setupMiddleware places the global body read
+// deadline ahead of BearerAuth: a real-TCP client that POSTs a partial body
+// without a token gets 401 and has its connection closed shortly after the read
+// deadline rather than pinning the server indefinitely during body discard.
+func TestServer_UnauthenticatedSlowBodyClosedOverRealTCP(t *testing.T) {
+	const shortRead = 150 * time.Millisecond
+	srv := newServerWithTimeouts(
+		Config{Host: "127.0.0.1", Port: 0, BearerToken: validToken},
+		storage.NewMockRepository(),
+		nil,
+		nil,
+		slog.New(slog.DiscardHandler),
+		routeTimeouts{read: shortRead, write: 2 * time.Second, transactionsWrite: 4 * time.Second},
+	)
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- srv.Start() }()
+	require.Eventually(t, func() bool { return srv.BoundAddr() != "" }, 5*time.Second, 10*time.Millisecond)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, srv.Shutdown(ctx))
+		require.NoError(t, <-startErr)
+	})
+
+	conn, err := net.Dial("tcp", srv.BoundAddr())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	rawReq := fmt.Sprintf("POST /api/orders HTTP/1.1\r\nHost: %s\r\nContent-Length: 100000\r\n\r\npartial", srv.BoundAddr())
+	_, err = io.WriteString(conn, rawReq)
+	require.NoError(t, err)
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	start := time.Now()
+	respBytes, err := io.ReadAll(conn)
+	require.NoError(t, err, "server kept the connection open past the body read deadline")
+	assert.Contains(t, string(respBytes), "401 Unauthorized")
+	assert.Less(t, time.Since(start), 2*time.Second)
 }

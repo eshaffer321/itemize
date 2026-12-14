@@ -123,9 +123,27 @@ func IsLoopbackHost(host string) bool {
 	return httpsec.IsLoopbackHost(normalizeHost(host))
 }
 
+// routeTimeouts holds the connection I/O deadlines applied by middleware.
+// The http.Server runs without ReadTimeout/WriteTimeout so intentional streams
+// (SSE) can clear their write deadline via http.ResponseController.
+type routeTimeouts struct {
+	read              time.Duration
+	write             time.Duration
+	transactionsWrite time.Duration
+}
+
+func defaultRouteTimeouts() routeTimeouts {
+	return routeTimeouts{
+		read:              defaultRouteReadTimeout,
+		write:             defaultRouteWriteTimeout,
+		transactionsWrite: transactionsRouteWriteTimeout,
+	}
+}
+
 // Server is the HTTP API server.
 type Server struct {
 	config        Config
+	timeouts      routeTimeouts
 	router        chi.Router
 	mu            sync.Mutex
 	closed        bool
@@ -145,12 +163,17 @@ type Server struct {
 // If syncService is nil, sync endpoints will not be available.
 // If monarchClient is nil, transactions endpoints will not be available.
 func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger) *Server {
+	return newServerWithTimeouts(cfg, repo, syncService, monarchClient, logger, defaultRouteTimeouts())
+}
+
+func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, timeouts routeTimeouts) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	s := &Server{
 		config:        cfg,
+		timeouts:      timeouts,
 		router:        chi.NewRouter(),
 		listen:        net.Listen,
 		logger:        logger,
@@ -168,17 +191,18 @@ func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncSer
 }
 
 // setupMiddleware configures global middleware. Order matters: Logging sees the
-// final status of every request; LoopbackHost (loopback binds only) rejects
-// DNS-rebound Host headers before anything else runs; CORS runs before the
+// final status of every request; Deadlines bounds body reads and default writes
+// ahead of every middleware that can return early; LoopbackHost (loopback binds
+// only) rejects DNS-rebound Host headers before CORS/routing; CORS runs before
 // /api BearerAuth so preflights need no token and 401s carry CORS headers.
 func (s *Server) setupMiddleware() {
 	s.router.Use(middleware.Logging(s.logger))
 	s.router.Use(middleware.Recoverer(s.logger))
-	// Bound request-body reads globally, ahead of every middleware that can
-	// answer without reading the body (LoopbackHost, CORS, BearerAuth, 404/405).
-	// Otherwise net/http's post-handler body discard runs with no deadline and an
-	// unauthenticated client can trickle a body to pin connections forever.
-	s.router.Use(middleware.Deadlines(defaultRouteReadTimeout, 0))
+	// Bound request-body reads and non-streaming writes globally, ahead of every
+	// middleware or router handler that can answer early (LoopbackHost 403, CORS
+	// 403/204, BearerAuth 401, 404/405). Intentional streaming (SSE) routes lift
+	// the write deadline via http.NewResponseController(w).SetWriteDeadline(time.Time{}).
+	s.router.Use(middleware.Deadlines(s.timeouts.read, s.timeouts.write))
 
 	if IsLoopbackHost(s.config.Host) {
 		s.router.Use(middleware.LoopbackHost())
@@ -273,12 +297,9 @@ func (s *Server) setupRoutes() {
 		dto.WriteError(w, http.StatusMethodNotAllowed, dto.MethodNotAllowedError("method not allowed"))
 	})
 
-	// Body read deadlines are global (setupMiddleware); routes add write deadlines.
-	standardDeadlines := middleware.Deadlines(0, defaultRouteWriteTimeout)
-
 	// Health check (no /api prefix - for load balancers; never requires a token)
 	healthHandler := handlers.NewHealthHandler()
-	s.router.With(standardDeadlines).Get("/health", healthHandler.ServeHTTP)
+	s.router.Get("/health", healthHandler.ServeHTTP)
 
 	// API routes
 	s.router.Route("/api", func(api chi.Router) {
@@ -300,15 +321,12 @@ func (s *Server) setupRoutes() {
 			})
 		}
 
-		api.Group(func(r chi.Router) {
-			r.Use(standardDeadlines)
-			s.setupStandardAPIRoutes(r)
-		})
+		s.setupStandardAPIRoutes(api)
 
 		// Transactions (Monarch) — slow upstream queries get a longer write deadline.
 		if s.monarchClient != nil {
 			api.Group(func(r chi.Router) {
-				r.Use(middleware.Deadlines(0, transactionsRouteWriteTimeout))
+				r.Use(middleware.Deadlines(0, s.timeouts.transactionsWrite))
 				transactionsHandler := handlers.NewTransactionsHandler(s.monarchClient)
 				r.Get("/transactions", transactionsHandler.List)
 				r.Get("/transactions/{id}", transactionsHandler.Get)

@@ -68,12 +68,22 @@ server:
 		assert.Equal(t, []string{"wails://wails.localhost", "https://env.example"}, cfg.Server.AllowedOrigins)
 	})
 
-	t.Run("env-only fallback reads server env vars", func(t *testing.T) {
+	t.Run("env-only fallback reads server env vars and leaves LoadError nil", func(t *testing.T) {
 		t.Setenv("ITEMIZE_API_TOKEN", "env-token-0123456789")
 		t.Setenv("ITEMIZE_API_ALLOWED_ORIGINS", "tauri://localhost")
 		cfg := LoadOrEnv_WithPath(filepath.Join(tmpDir, "missing.yaml"))
+		assert.NoError(t, cfg.LoadError)
 		assert.Equal(t, "env-token-0123456789", cfg.Server.APIToken)
 		assert.Equal(t, []string{"tauri://localhost"}, cfg.Server.AllowedOrigins)
+	})
+
+	t.Run("malformed config.yaml records LoadError distinctly from missing-file fallback", func(t *testing.T) {
+		t.Setenv("ITEMIZE_API_TOKEN", "")
+		p := write(t, "server:\n  api_token: yaml-token-0123456789\nbroken: [unterminated\n")
+		cfg := LoadOrEnv_WithPath(p)
+		require.Error(t, cfg.LoadError)
+		assert.Contains(t, cfg.LoadWarning, "failed to parse")
+		assert.Empty(t, cfg.Server.APIToken)
 	})
 }
 

@@ -74,20 +74,29 @@ func IsLoopbackRequestHost(host string) bool {
 	return httpsec.IsLoopbackHost(hostname)
 }
 
-// validPort reports whether p is a base-10 TCP port in 1..65535.
-func validPort(p string) bool {
+// parsePort parses a base-10 TCP port in 1..65535 (up to 5 ASCII digits).
+func parsePort(p string) (int, bool) {
 	if p == "" || len(p) > 5 {
-		return false
+		return 0, false
 	}
 	n := 0
 	for i := 0; i < len(p); i++ {
 		c := p[i]
 		if c < '0' || c > '9' {
-			return false
+			return 0, false
 		}
 		n = n*10 + int(c-'0')
 	}
-	return n >= 1 && n <= 65535
+	if n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+
+// validPort reports whether p is a base-10 TCP port in 1..65535.
+func validPort(p string) bool {
+	_, ok := parsePort(p)
+	return ok
 }
 
 // LoopbackHost rejects requests whose Host header is not a loopback target with
