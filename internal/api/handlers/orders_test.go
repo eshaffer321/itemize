@@ -241,3 +241,71 @@ func setChiURLParam(ctx context.Context, key, value string) context.Context {
 	rctx.URLParams.Add(key, value)
 	return context.WithValue(ctx, chi.RouteCtxKey, rctx)
 }
+
+func TestOrdersHandler_UTCTimestampSerialization(t *testing.T) {
+	mst := time.FixedZone("MST", -7*3600)
+	ist := time.FixedZone("IST", 5*3600+30*60)
+
+	mstEvening := time.Date(2026, 12, 13, 21, 16, 19, 0, mst)
+	istMorning := time.Date(2026, 12, 14, 1, 15, 30, 0, ist)
+
+	repo := storage.NewMockRepository()
+	repo.AddRecord(&storage.ProcessingRecord{
+		OrderID:     "ORDER-MST",
+		Provider:    "walmart",
+		OrderDate:   time.Date(2026, 12, 13, 21, 16, 19, 0, mst),
+		ProcessedAt: mstEvening,
+		Status:      "success",
+	})
+	repo.AddRecord(&storage.ProcessingRecord{
+		OrderID:     "ORDER-IST",
+		Provider:    "costco",
+		OrderDate:   time.Date(2026, 12, 14, 1, 15, 30, 0, ist),
+		ProcessedAt: istMorning,
+		Status:      "success",
+	})
+	repo.AddRecord(&storage.ProcessingRecord{
+		OrderID:   "ORDER-ZERO",
+		Provider:  "target",
+		OrderDate: time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+		Status:    "success",
+	})
+
+	handler := handlers.NewOrdersHandler(repo)
+
+	t.Run("Get converts non-UTC ProcessedAt to UTC RFC3339 while keeping OrderDate calendar date", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-MST", nil)
+		req = req.WithContext(setChiURLParam(req.Context(), "id", "ORDER-MST"))
+		rec := httptest.NewRecorder()
+		handler.Get(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp dto.OrderResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, "2026-12-13", resp.OrderDate)
+		assert.Equal(t, "2026-12-14T04:16:19Z", resp.ProcessedAt)
+		parsed, err := time.Parse(time.RFC3339, resp.ProcessedAt)
+		require.NoError(t, err)
+		assert.True(t, parsed.Equal(mstEvening.Truncate(time.Second)))
+	})
+
+	t.Run("List converts MST, IST, and zero ProcessedAt to UTC RFC3339", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		rec := httptest.NewRecorder()
+		handler.List(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp dto.OrderListResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		byID := make(map[string]dto.OrderResponse, len(resp.Orders))
+		for _, o := range resp.Orders {
+			byID[o.OrderID] = o
+		}
+
+		assert.Equal(t, "2026-12-14T04:16:19Z", byID["ORDER-MST"].ProcessedAt)
+		assert.Equal(t, "2026-12-13", byID["ORDER-MST"].OrderDate)
+		assert.Equal(t, "2026-12-13T19:45:30Z", byID["ORDER-IST"].ProcessedAt)
+		assert.Equal(t, "2026-12-14", byID["ORDER-IST"].OrderDate)
+		assert.Equal(t, "0001-01-01T00:00:00Z", byID["ORDER-ZERO"].ProcessedAt)
+	})
+}

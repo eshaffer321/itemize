@@ -324,6 +324,81 @@ func TestStorage_ListLedgers(t *testing.T) {
 	}
 }
 
+func TestStorage_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "ledger_case_test_*.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpFile.Name())
+	tmpFile.Close()
+
+	s, err := NewStorage(tmpFile.Name())
+	if err != nil {
+		t.Fatalf("failed to create storage: %v", err)
+	}
+	defer s.Close()
+
+	for _, data := range []struct {
+		orderID  string
+		provider string
+	}{
+		{"order-1", "walmart"},
+		{"order-2", "Walmart"},
+		{"order-3", "costco"},
+	} {
+		if err := s.SaveLedger(&OrderLedger{
+			OrderID:     data.orderID,
+			Provider:    data.provider,
+			FetchedAt:   time.Now(),
+			LedgerState: LedgerStateCharged,
+			LedgerJSON:  `{}`,
+		}); err != nil {
+			t.Fatalf("failed to save ledger: %v", err)
+		}
+	}
+
+	for _, query := range []string{"walmart", "Walmart", "WALMART"} {
+		result, err := s.ListLedgers(LedgerFilters{Provider: query})
+		if err != nil {
+			t.Fatalf("ListLedgers(%q) failed: %v", query, err)
+		}
+		if result.TotalCount != 2 {
+			t.Errorf("ListLedgers(%q): expected TotalCount 2, got %d", query, result.TotalCount)
+		}
+	}
+}
+
+func TestMockRepository_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
+	mock := NewMockRepository()
+	for _, data := range []struct {
+		orderID  string
+		provider string
+	}{
+		{"order-1", "walmart"},
+		{"order-2", "Walmart"},
+		{"order-3", "costco"},
+	} {
+		if err := mock.SaveLedger(&OrderLedger{
+			OrderID:     data.orderID,
+			Provider:    data.provider,
+			FetchedAt:   time.Now(),
+			LedgerState: LedgerStateCharged,
+		}); err != nil {
+			t.Fatalf("failed to save ledger: %v", err)
+		}
+	}
+
+	for _, query := range []string{"walmart", "Walmart", "WALMART"} {
+		result, err := mock.ListLedgers(LedgerFilters{Provider: query})
+		if err != nil {
+			t.Fatalf("ListLedgers(%q) failed: %v", query, err)
+		}
+		if result.TotalCount != 2 {
+			t.Errorf("ListLedgers(%q): expected TotalCount 2, got %d", query, result.TotalCount)
+		}
+	}
+}
+
 func TestStorage_UpdateChargeMatch(t *testing.T) {
 	// Create temp DB
 	tmpFile, err := os.CreateTemp("", "ledger_match_test_*.db")

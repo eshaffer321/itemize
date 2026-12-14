@@ -357,6 +357,96 @@ func TestAPI_Integration_SearchItems(t *testing.T) {
 	})
 }
 
+func TestAPI_Integration_SearchItems_AdversarialAndWildcards(t *testing.T) {
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	adversarialRows := []struct {
+		orderID   string
+		itemsJSON any
+	}{
+		{"ADV-NULL", nil},
+		{"ADV-EMPTY", ""},
+		{"ADV-SPACES", "   "},
+		{"ADV-JSON-NULL", "null"},
+		{"ADV-CORRUPT", "{corrupt"},
+		{"ADV-OBJECT", `{"name":"NotAnArray"}`},
+		{"ADV-SCALAR", `"scalar"`},
+		{"ADV-EMPTY-ARRAY", `[]`},
+		{"ADV-MIXED-ARRAY", `[null, 123, "str", {"name":"No Price Milk"}]`},
+		{"ADV-WILDCARDS", `[{"name":"2% Milk","total_price":4.50},{"name":"Juice_Box\\Pack","total_price":6.00},{"name":"Plain Bread","total_price":2.50}]`},
+	}
+
+	for _, row := range adversarialRows {
+		_, err := store.DB().Exec(`
+			INSERT INTO processing_records (order_id, provider, order_date, status, items_json)
+			VALUES (?, 'walmart', '2026-12-13', 'success', ?)
+		`, row.orderID, row.itemsJSON)
+		require.NoError(t, err)
+	}
+
+	t.Run("GET /api/items/search?q=milk survives adversarial rows", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/items/search?q=milk")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var result dto.ItemSearchResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+		assert.Equal(t, 2, result.Count)
+
+		byName := make(map[string]dto.ItemSearchResultResponse, len(result.Items))
+		for _, item := range result.Items {
+			byName[item.ItemName] = item
+		}
+		assert.Contains(t, byName, "2% Milk")
+		assert.Contains(t, byName, "No Price Milk")
+		assert.Equal(t, 0.0, byName["No Price Milk"].ItemPrice)
+	})
+
+	t.Run("LIKE metacharacters match literally", func(t *testing.T) {
+		cases := []struct {
+			rawQuery string
+			wantName string
+		}{
+			{"%25", "2% Milk"},
+			{"_", `Juice_Box\Pack`},
+			{"%5C", `Juice_Box\Pack`},
+		}
+		for _, tc := range cases {
+			resp, err := http.Get(ts.URL + "/api/items/search?q=" + tc.rawQuery)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			var result dto.ItemSearchResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+			resp.Body.Close()
+			require.Len(t, result.Items, 1, "query %s", tc.rawQuery)
+			assert.Equal(t, tc.wantName, result.Items[0].ItemName)
+		}
+	})
+
+	t.Run("whitespace-only queries return 400 and padded query trims", func(t *testing.T) {
+		for _, rawQ := range []string{"%20%20%20", "%09%0A"} {
+			resp, err := http.Get(ts.URL + "/api/items/search?q=" + rawQ)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&apiErr))
+			resp.Body.Close()
+			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+		}
+
+		resp, err := http.Get(ts.URL + "/api/items/search?q=%20milk%20")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var result dto.ItemSearchResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&result))
+		assert.Equal(t, "milk", result.Query)
+		assert.Equal(t, 2, result.Count)
+	})
+}
+
 func TestAPI_Integration_SyncRuns(t *testing.T) {
 	ts, store, cleanup := createTestServer(t)
 	defer cleanup()
@@ -436,4 +526,132 @@ func TestAPI_Integration_CORS(t *testing.T) {
 
 	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
 	assert.Equal(t, "http://localhost:3000", resp.Header.Get("Access-Control-Allow-Origin"))
+}
+
+func TestAPI_Integration_UTCTimestamps(t *testing.T) {
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	mst := time.FixedZone("MST", -7*3600)
+	processedAt := time.Date(2026, 12, 13, 21, 16, 19, 0, mst)
+	fetchedAt := time.Date(2026, 12, 13, 13, 16, 19, 0, mst)
+
+	err := store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:     "ORDER-TZ-1",
+		Provider:    "walmart",
+		OrderDate:   time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC),
+		ProcessedAt: processedAt,
+		OrderTotal:  42.50,
+		Status:      "success",
+	})
+	require.NoError(t, err)
+
+	err = store.SaveLedger(&storage.OrderLedger{
+		OrderID:       "ORDER-TZ-1",
+		Provider:      "walmart",
+		FetchedAt:     fetchedAt,
+		LedgerState:   storage.LedgerStateCharged,
+		LedgerVersion: 1,
+		TotalCharged:  42.50,
+		ChargeCount:   1,
+		IsValid:       true,
+		Charges: []storage.LedgerCharge{
+			{
+				ChargeSequence: 1,
+				ChargeAmount:   42.50,
+				ChargeType:     "CHARGE",
+				ChargedAt:      fetchedAt,
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	_, err = store.DB().Exec(`UPDATE order_ledgers SET fetched_at = ? WHERE order_id = ?`, "2026-12-13 13:16:19-07:00", "ORDER-TZ-1")
+	require.NoError(t, err)
+
+	t.Run("GET /api/orders/{id} and GET /api/orders return UTC processed_at", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/orders/ORDER-TZ-1")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var order dto.OrderResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&order))
+		assert.Equal(t, "2026-12-13", order.OrderDate)
+		assert.Equal(t, "2026-12-14T04:16:19Z", order.ProcessedAt)
+
+		listResp, err := http.Get(ts.URL + "/api/orders")
+		require.NoError(t, err)
+		defer listResp.Body.Close()
+		require.Equal(t, http.StatusOK, listResp.StatusCode)
+
+		var list dto.OrderListResponse
+		require.NoError(t, json.NewDecoder(listResp.Body).Decode(&list))
+		require.Len(t, list.Orders, 1)
+		assert.Equal(t, "2026-12-14T04:16:19Z", list.Orders[0].ProcessedAt)
+	})
+
+	t.Run("ledger endpoints return UTC fetched_at", func(t *testing.T) {
+		endpoints := []string{
+			"/api/orders/ORDER-TZ-1/ledger",
+			"/api/ledgers/1",
+		}
+		for _, ep := range endpoints {
+			resp, err := http.Get(ts.URL + ep)
+			require.NoError(t, err)
+			var ledger dto.LedgerResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&ledger))
+			resp.Body.Close()
+			assert.Equal(t, "2026-12-13T20:16:19Z", ledger.FetchedAt, "endpoint %s", ep)
+		}
+
+		listEndpoints := []string{
+			"/api/orders/ORDER-TZ-1/ledgers",
+			"/api/ledgers",
+		}
+		for _, ep := range listEndpoints {
+			resp, err := http.Get(ts.URL + ep)
+			require.NoError(t, err)
+			var list dto.LedgerListResponse
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&list))
+			resp.Body.Close()
+			require.Len(t, list.Ledgers, 1, "endpoint %s", ep)
+			assert.Equal(t, "2026-12-13T20:16:19Z", list.Ledgers[0].FetchedAt, "endpoint %s", ep)
+		}
+	})
+}
+
+func TestAPI_Integration_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	for _, data := range []struct {
+		orderID  string
+		provider string
+	}{
+		{"ORDER-CASE-1", "walmart"},
+		{"ORDER-CASE-2", "Walmart"},
+		{"ORDER-CASE-3", "costco"},
+	} {
+		err := store.SaveLedger(&storage.OrderLedger{
+			OrderID:     data.orderID,
+			Provider:    data.provider,
+			FetchedAt:   time.Now(),
+			LedgerState: storage.LedgerStateCharged,
+		})
+		require.NoError(t, err)
+	}
+
+	for _, provider := range []string{"walmart", "Walmart", "WALMART"} {
+		resp, err := http.Get(ts.URL + "/api/ledgers?provider=" + provider)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var list dto.LedgerListResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&list))
+		resp.Body.Close()
+
+		assert.Equal(t, 2, list.TotalCount, "provider=%s", provider)
+		assert.Len(t, list.Ledgers, 2, "provider=%s", provider)
+	}
 }

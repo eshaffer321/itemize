@@ -373,3 +373,51 @@ func TestTransactionsHandler_Get(t *testing.T) {
 		assert.Equal(t, "Groceries", resp.Splits[0].Category.Name)
 	})
 }
+
+func TestTransactionsHandler_UTCTimestampSerialization(t *testing.T) {
+	mst := time.FixedZone("MST", -7*3600)
+	ist := time.FixedZone("IST", 5*3600+30*60)
+
+	createdMST := time.Date(2026, 12, 13, 21, 16, 19, 0, mst)
+	updatedIST := time.Date(2026, 12, 14, 1, 15, 30, 0, ist)
+	reviewedMST := monarch.Date{Time: time.Date(2026, 12, 13, 21, 16, 19, 0, mst)}
+
+	mClient := &monarch.Client{
+		Transactions: &stubTransactionService{
+			getFn: func(_ context.Context, id string) (*monarch.TransactionDetails, error) {
+				return &monarch.TransactionDetails{
+					Transaction: &monarch.Transaction{
+						ID:         id,
+						Date:       monarch.Date{Time: time.Date(2026, 12, 13, 21, 16, 19, 0, mst)},
+						Amount:     -42.00,
+						CreatedAt:  monarch.Date{Time: createdMST},
+						UpdatedAt:  monarch.Date{Time: updatedIST},
+						ReviewedAt: &reviewedMST,
+					},
+				}, nil
+			},
+		},
+	}
+
+	h := NewTransactionsHandler(mClient)
+	req := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-tz", nil), "txn-tz")
+	rec := httptest.NewRecorder()
+	h.Get(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp dto.TransactionDetailResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+
+	assert.Equal(t, "2026-12-13", resp.Date)
+	assert.Equal(t, "2026-12-13", resp.ReviewedAt)
+	assert.Equal(t, "2026-12-14T04:16:19Z", resp.CreatedAt)
+	assert.Equal(t, "2026-12-13T19:45:30Z", resp.UpdatedAt)
+
+	parsedCreated, err := time.Parse(time.RFC3339, resp.CreatedAt)
+	require.NoError(t, err)
+	assert.True(t, parsedCreated.Equal(createdMST.Truncate(time.Second)))
+
+	parsedUpdated, err := time.Parse(time.RFC3339, resp.UpdatedAt)
+	require.NoError(t, err)
+	assert.True(t, parsedUpdated.Equal(updatedIST.Truncate(time.Second)))
+}

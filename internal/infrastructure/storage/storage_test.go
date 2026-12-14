@@ -975,6 +975,90 @@ func TestStorage_SearchItems_WithNullItemsJSON(t *testing.T) {
 	assert.Equal(t, "Searchable Item", results[0].ItemName)
 }
 
+func TestStorage_SearchItems_AdversarialJSONAndWildcards(t *testing.T) {
+	tmpDB := createTempDB(t)
+	defer os.Remove(tmpDB)
+
+	store, err := NewStorage(tmpDB)
+	require.NoError(t, err)
+	defer store.Close()
+
+	adversarialRows := []struct {
+		orderID   string
+		itemsJSON any
+	}{
+		{"ADV-NULL", nil},
+		{"ADV-EMPTY", ""},
+		{"ADV-SPACES", "   "},
+		{"ADV-JSON-NULL", "null"},
+		{"ADV-CORRUPT", "{corrupt"},
+		{"ADV-OBJECT", `{"name":"NotAnArray"}`},
+		{"ADV-SCALAR", `"scalar"`},
+		{"ADV-EMPTY-ARRAY", `[]`},
+		{"ADV-MIXED-ARRAY", `[null, 123, "str", {"name":"No Price Milk"}]`},
+		{"ADV-WILDCARDS", `[{"name":"2% Milk","total_price":4.50},{"name":"Juice_Box\\Pack","total_price":6.00},{"name":"Plain Bread","total_price":2.50}]`},
+	}
+
+	for _, row := range adversarialRows {
+		_, err = store.db.Exec(`
+			INSERT INTO processing_records (order_id, provider, order_date, status, items_json)
+			VALUES (?, 'walmart', '2026-12-13', 'success', ?)
+		`, row.orderID, row.itemsJSON)
+		require.NoError(t, err)
+	}
+
+	t.Run("survives adversarial items_json and defaults missing price to 0", func(t *testing.T) {
+		results, err := store.SearchItems("milk", 10)
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+
+		byName := make(map[string]ItemSearchResult, len(results))
+		for _, r := range results {
+			byName[r.ItemName] = r
+		}
+		assert.Contains(t, byName, "2% Milk")
+		assert.Contains(t, byName, "No Price Milk")
+		assert.Equal(t, 0.0, byName["No Price Milk"].ItemPrice)
+	})
+
+	t.Run("escapes SQLite LIKE metacharacters", func(t *testing.T) {
+		pct, err := store.SearchItems("%", 10)
+		require.NoError(t, err)
+		require.Len(t, pct, 1)
+		assert.Equal(t, "2% Milk", pct[0].ItemName)
+
+		underscore, err := store.SearchItems("_", 10)
+		require.NoError(t, err)
+		require.Len(t, underscore, 1)
+		assert.Equal(t, `Juice_Box\Pack`, underscore[0].ItemName)
+
+		backslash, err := store.SearchItems(`\`, 10)
+		require.NoError(t, err)
+		require.Len(t, backslash, 1)
+		assert.Equal(t, `Juice_Box\Pack`, backslash[0].ItemName)
+	})
+
+	t.Run("whitespace query returns empty slice without error", func(t *testing.T) {
+		results, err := store.SearchItems("   ", 10)
+		require.NoError(t, err)
+		assert.Empty(t, results)
+	})
+}
+
+func TestMockRepository_SearchItems_WhitespaceQuery(t *testing.T) {
+	mock := NewMockRepository()
+	mock.AddRecord(&ProcessingRecord{
+		OrderID: "ORDER-SPACE",
+		Items: []OrderItem{
+			{Name: "Item   With   Spaces", TotalPrice: 1.00},
+		},
+	})
+
+	results, err := mock.SearchItems("   ", 10)
+	require.NoError(t, err)
+	assert.Empty(t, results)
+}
+
 func TestStorage_GetRecord_NonExistent(t *testing.T) {
 	tmpDB := createTempDB(t)
 	defer os.Remove(tmpDB)
