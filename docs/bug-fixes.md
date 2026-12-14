@@ -33,7 +33,7 @@ Each bug fix entry should include:
 - CORS now sends `Vary: Origin` and checks routes on `OPTIONS` (`chi.Mux.Match` with a fresh route context). Configurable origins go through `NormalizeAllowedOrigins`.
 - Added `middleware.BearerAuth`, which compares SHA-256 digests in constant time and is fed by `ITEMIZE_API_TOKEN` / `server.api_token`.
 - Added the `ErrInsecureNonLoopbackBind` and `ErrInvalidConfig` checks, which run before listen.
-- `http.Server` now uses `ReadHeaderTimeout: 10s` with no read or write timeout, and `middleware.Deadlines` applies per-route deadlines.
+- `http.Server` now uses `ReadHeaderTimeout: 10s` with no read or write timeout. `middleware.Deadlines` adds a global body-only read deadline, which is cleared at EOF so it cannot cancel `r.Context()` through net/http's background read, plus per-route write deadlines. Regression tests: `TestDeadlines_RealTCPDoesNotCancelSlowHandlers` and `TestDeadlines_BoundsUnreadBodyDiscard`.
 - Router tests now build loopback requests instead of using `httptest`'s default `example.com` host.
 
 **Reference:** #292.

@@ -73,7 +73,7 @@ internal/
 ### 1. Entry Points (`internal/cli/`, `internal/api/`)
 
 - **`internal/cli/`** — Command router (`router.go`), flag parsing (`flags.go`, `usage.go`), provider construction (`providers.go`), interactive review prompts (`review.go`), and human/JSON output (`output.go`, `json_output.go`).
-- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService` and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → LoopbackHost (loopback binds only) → CORS → `/api` BearerAuth → telemetry hook → per-route deadlines.
+- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService` and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → body read deadline → LoopbackHost (loopback binds only) → CORS → `/api` BearerAuth → telemetry hook → per-route write deadlines.
 
 ### 2. Application Layer (`internal/application/`)
 

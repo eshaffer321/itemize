@@ -366,7 +366,7 @@ curl -H "Authorization: Bearer $ITEMIZE_API_TOKEN" http://100.101.102.103:8080/a
 
 A token set on a loopback bind is enforced there too. Browser preflights (`OPTIONS`) succeed without a token, and `401` responses carry CORS headers so a UI can read them. There are no `/api/auth/*` routes yet. When they land (#182), they stay loopback-only even with a valid token.
 
-**Timeouts and streaming.** The server sets `ReadHeaderTimeout: 10s` and `IdleTimeout: 60s` but no server-wide read or write timeout. Ordinary routes get per-route deadlines instead: 15s read and 30s write, or 60s write for `/api/transactions`. That way future streaming (SSE) routes can flush indefinitely.
+**Timeouts and streaming.** The server sets `ReadHeaderTimeout: 10s` and `IdleTimeout: 60s` but no server-wide read or write timeout. Instead, every request body gets a 15s read deadline, including requests rejected with `401`, `403`, or `404`, so slow-body clients can't pin connections. Ordinary routes also get a 30s write deadline, or 60s for `/api/transactions`. That way future streaming (SSE) routes can flush indefinitely.
 
 ---
 

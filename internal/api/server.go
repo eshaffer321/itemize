@@ -174,6 +174,11 @@ func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncSer
 func (s *Server) setupMiddleware() {
 	s.router.Use(middleware.Logging(s.logger))
 	s.router.Use(middleware.Recoverer(s.logger))
+	// Bound request-body reads globally, ahead of every middleware that can
+	// answer without reading the body (LoopbackHost, CORS, BearerAuth, 404/405).
+	// Otherwise net/http's post-handler body discard runs with no deadline and an
+	// unauthenticated client can trickle a body to pin connections forever.
+	s.router.Use(middleware.Deadlines(defaultRouteReadTimeout, 0))
 
 	if IsLoopbackHost(s.config.Host) {
 		s.router.Use(middleware.LoopbackHost())
@@ -268,7 +273,8 @@ func (s *Server) setupRoutes() {
 		dto.WriteError(w, http.StatusMethodNotAllowed, dto.MethodNotAllowedError("method not allowed"))
 	})
 
-	standardDeadlines := middleware.Deadlines(defaultRouteReadTimeout, defaultRouteWriteTimeout)
+	// Body read deadlines are global (setupMiddleware); routes add write deadlines.
+	standardDeadlines := middleware.Deadlines(0, defaultRouteWriteTimeout)
 
 	// Health check (no /api prefix - for load balancers; never requires a token)
 	healthHandler := handlers.NewHealthHandler()
@@ -302,7 +308,7 @@ func (s *Server) setupRoutes() {
 		// Transactions (Monarch) — slow upstream queries get a longer write deadline.
 		if s.monarchClient != nil {
 			api.Group(func(r chi.Router) {
-				r.Use(middleware.Deadlines(defaultRouteReadTimeout, transactionsRouteWriteTimeout))
+				r.Use(middleware.Deadlines(0, transactionsRouteWriteTimeout))
 				transactionsHandler := handlers.NewTransactionsHandler(s.monarchClient)
 				r.Get("/transactions", transactionsHandler.List)
 				r.Get("/transactions/{id}", transactionsHandler.Get)

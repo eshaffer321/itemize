@@ -134,7 +134,7 @@ func TestServer_CORSRouteAwarePreflightAndVary(t *testing.T) {
 		})
 	}
 
-	t.Run("OPTIONS on a parameterized route still preflights without corrupting params", func(t *testing.T) {
+	t.Run("OPTIONS on a parameterized route is recognized as an existing route", func(t *testing.T) {
 		req := newLoopbackRequest(http.MethodOptions, "/api/orders/ORDER-123", nil)
 		req.Header.Set("Origin", "http://localhost:3000")
 		rec := serveRouter(srv, req)

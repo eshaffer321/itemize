@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -376,4 +377,32 @@ func TestDeadlines_RealTCPDoesNotCancelSlowHandlers(t *testing.T) {
 			assert.NoError(t, <-ctxErr, "r.Context() was canceled by an armed read deadline")
 		})
 	}
+}
+
+// TestDeadlines_BoundsUnreadBodyDiscard guards the slow-body DoS: when a
+// handler answers without reading the body (401/403/404), net/http discards
+// the remainder after the handler returns. The armed read deadline must bound
+// that discard so a trickling client is disconnected instead of pinning the
+// connection forever.
+func TestDeadlines_BoundsUnreadBodyDiscard(t *testing.T) {
+	const readDeadline = 150 * time.Millisecond
+	srv := httptest.NewServer(middleware.Deadlines(readDeadline, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unauthorized", http.StatusUnauthorized) // never reads the body
+	})))
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	_, err = io.WriteString(conn, "POST /api/orders HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100000\r\n\r\npartial")
+	require.NoError(t, err)
+
+	// Never send the rest of the body. The server must close the connection
+	// shortly after the read deadline rather than wait for the body forever.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	start := time.Now()
+	_, err = io.Copy(io.Discard, conn)
+	require.NoError(t, err, "server kept the connection open past the read deadline")
+	assert.Less(t, time.Since(start), 2*time.Second)
 }
