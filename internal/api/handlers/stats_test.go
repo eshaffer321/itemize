@@ -52,7 +52,7 @@ func TestStatsHandler_Get(t *testing.T) {
 			{
 				OrderID: "new-amz", Provider: "amazon", TransactionID: "tx-2",
 				Status: "success", DryRun: false, OrderTotal: 50.00, SplitCount: 3,
-				OrderDate: now.AddDate(0, 0, -2), ProcessedAt: now.AddDate(0, 0, -2),
+				OrderDate: now.AddDate(0, 0, -1), ProcessedAt: now.AddDate(0, 0, -1),
 			},
 			{
 				OrderID: "new-costco", Provider: "Costco", TransactionID: "tx-3",
@@ -151,6 +151,11 @@ func TestStatsHandler_Get(t *testing.T) {
 		var resp2 dto.StatsResponse
 		require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &resp2))
 		assert.Equal(t, 2, resp2.WindowDays)
+		assert.Equal(t, 1, resp2.TotalProcessed)
+		assert.Equal(t, 1, resp2.SuccessCount)
+		assert.Equal(t, 1, resp2.DryRunCount)
+		assert.InDelta(t, 50.0, resp2.TotalAmount, 1e-6)
+		assert.Equal(t, 3, resp2.TotalSplits)
 
 		// huge days_back does not overflow cutoff
 		reqHuge := httptest.NewRequest(http.MethodGet, "/api/stats?days_back=9223372036854775807", nil)
