@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"database/sql"
 	"fmt"
 	"sort"
 	"strings"
@@ -38,6 +39,7 @@ type MockRepository struct {
 	// Error injection for testing error paths
 	SaveRecordErr      error
 	GetRecordErr       error
+	GetStatsErr        error
 	StartSyncRunErr    error
 	CompleteSyncRunErr error
 	LogAPICallErr      error
@@ -256,44 +258,26 @@ func (m *MockRepository) TransactionClaims() ([]TransactionClaim, error) {
 	return claims, nil
 }
 
-// GetStats returns mock statistics
-func (m *MockRepository) GetStats() (*Stats, error) {
-	stats := &Stats{
-		ProviderStats: make(map[string]ProviderStats),
+// GetStats returns mock statistics. daysBack <= 0 returns all-time statistics;
+// daysBack > 0 restricts to records processed within the last N days.
+func (m *MockRepository) GetStats(daysBack int) (*Stats, error) {
+	if m.GetStatsErr != nil {
+		return nil, m.GetStatsErr
 	}
 
+	acc := newStatsAccumulator(daysBack, time.Now())
 	for _, record := range m.records {
-		stats.TotalProcessed++
-		stats.TotalAmount += record.OrderTotal
-		stats.TotalSplits += record.SplitCount
-
-		switch record.Status {
-		case "success":
-			stats.SuccessCount++
-		case "failed":
-			stats.FailedCount++
-		case "skipped":
-			stats.SkippedCount++
-		}
-		if record.DryRun {
-			stats.DryRunCount++
-		}
-
-		// Update provider stats
-		ps := stats.ProviderStats[record.Provider]
-		ps.Count++
-		ps.TotalAmount += record.OrderTotal
-		if record.Status == "success" {
-			ps.SuccessCount++
-		}
-		stats.ProviderStats[record.Provider] = ps
+		acc.add(
+			record.Provider,
+			record.Status,
+			record.DryRun,
+			record.OrderTotal,
+			record.SplitCount,
+			sql.NullTime{Time: record.ProcessedAt, Valid: !record.ProcessedAt.IsZero()},
+		)
 	}
 
-	if stats.TotalProcessed > 0 {
-		stats.AverageOrderAmount = stats.TotalAmount / float64(stats.TotalProcessed)
-	}
-
-	return stats, nil
+	return acc.finish(), nil
 }
 
 // StartSyncRun creates a new sync run and returns its ID

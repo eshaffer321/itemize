@@ -420,3 +420,44 @@ func TestRenderOrderReport_PendingReasons(t *testing.T) {
 		assert.Equal(t, "\n2026-12-04 · Order 112-LEGACY ($10.00) · pending\n", buf.String())
 	})
 }
+
+func TestFprintAllTimeStats(t *testing.T) {
+	tmp := t.TempDir() + "/stats.db"
+	store, err := storage.NewStorage(tmp)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC()
+	// 45-day-old success order (must be included in All-Time Stats)
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "old-1", Provider: "amazon", TransactionID: "tx-1",
+		Status: "success", DryRun: false, OrderTotal: 100.00, SplitCount: 2,
+		OrderDate: now.AddDate(0, 0, -45), ProcessedAt: now.AddDate(0, 0, -45),
+	}))
+	// Recent provisional order (included in Orders, Splits, Amount, and Success rate)
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "prov-1", Provider: "walmart", TransactionID: "tx-2",
+		Status: "provisional", DryRun: false, OrderTotal: 50.00, SplitCount: 1,
+		OrderDate: now.AddDate(0, 0, -2), ProcessedAt: now.AddDate(0, 0, -2),
+	}))
+	// Dry-run, failed, and reverted orders (dollars/splits excluded; failed/reverted count in TotalProcessed)
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "dry-1", Provider: "amazon", TransactionID: "tx-3",
+		Status: "success", DryRun: true, OrderTotal: 999.00, SplitCount: 9,
+		OrderDate: now.AddDate(0, 0, -1), ProcessedAt: now.AddDate(0, 0, -1),
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "fail-1", Provider: "target", TransactionID: "tx-4",
+		Status: "failed", DryRun: false, OrderTotal: 88.00, SplitCount: 3,
+		OrderDate: now.AddDate(0, 0, -1), ProcessedAt: now.AddDate(0, 0, -1),
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "rev-1", Provider: "costco", TransactionID: "tx-5",
+		Status: "reverted", DryRun: false, OrderTotal: 77.00, SplitCount: 4,
+		OrderDate: now.AddDate(0, 0, -1), ProcessedAt: now.AddDate(0, 0, -1),
+	}))
+
+	var buf bytes.Buffer
+	fprintAllTimeStats(&buf, store)
+	assert.Equal(t, "\nAll-Time Stats: Orders=4 Splits=3 Amount=$150.00 Success=50.0%\n", buf.String())
+}

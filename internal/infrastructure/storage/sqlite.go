@@ -712,65 +712,51 @@ func (s *Storage) GetOrderTransactions(orderID string) ([]OrderTransaction, erro
 	return txns, rows.Err()
 }
 
-// GetStats returns enhanced statistics
-func (s *Storage) GetStats() (*Stats, error) {
-	stats := &Stats{
-		ProviderStats: make(map[string]ProviderStats),
-	}
+// GetStats returns aggregate statistics. daysBack <= 0 returns all-time
+// statistics; daysBack > 0 restricts to records processed within the last N days.
+func (s *Storage) GetStats(daysBack int) (*Stats, error) {
+	acc := newStatsAccumulator(daysBack, time.Now())
 
-	// Overall stats
 	query := `
 	SELECT
-		COUNT(*) as total,
-		COUNT(CASE WHEN status = 'success' THEN 1 END) as success,
-		COUNT(CASE WHEN status = 'failed' THEN 1 END) as failed,
-		COUNT(CASE WHEN status = 'skipped' THEN 1 END) as skipped,
-		COUNT(CASE WHEN dry_run = 1 THEN 1 END) as dry_run,
-		COALESCE(SUM(order_total), 0) as total_amount,
-		COALESCE(AVG(order_total), 0) as avg_order,
-		COALESCE(SUM(split_count), 0) as total_splits
-	FROM processing_records
-	WHERE processed_at > datetime('now', '-30 days')
-	`
+		COALESCE(provider, ''),
+		COALESCE(status, ''),
+		COALESCE(dry_run, 0),
+		COALESCE(order_total, 0),
+		COALESCE(split_count, 0),
+		processed_at
+	FROM processing_records`
+	var args []any
+	if acc.hasCutoff {
+		query += ` WHERE processed_at IS NOT NULL AND COALESCE(julianday(processed_at) >= julianday(?), 1)`
+		args = append(args, acc.cutoff.UTC().Format(time.RFC3339Nano))
+	}
 
-	err := s.db.QueryRow(query).Scan(
-		&stats.TotalProcessed,
-		&stats.SuccessCount,
-		&stats.FailedCount,
-		&stats.SkippedCount,
-		&stats.DryRunCount,
-		&stats.TotalAmount,
-		&stats.AverageOrderAmount,
-		&stats.TotalSplits,
-	)
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { _ = rows.Close() }()
 
-	// Provider breakdown
-	provQuery := `
-	SELECT
-		provider,
-		COUNT(*) as count,
-		COALESCE(SUM(order_total), 0) as total,
-		COUNT(CASE WHEN status = 'success' THEN 1 END) as success
-	FROM processing_records
-	GROUP BY provider
-	`
-
-	rows, err := s.db.Query(provQuery)
-	if err == nil {
-		defer func() { _ = rows.Close() }()
-		for rows.Next() {
-			var provider string
-			var ps ProviderStats
-			if err := rows.Scan(&provider, &ps.Count, &ps.TotalAmount, &ps.SuccessCount); err == nil {
-				stats.ProviderStats[provider] = ps
-			}
+	for rows.Next() {
+		var (
+			provider    string
+			status      string
+			dryRun      bool
+			orderTotal  float64
+			splitCount  int
+			processedAt sql.NullTime
+		)
+		if err := rows.Scan(&provider, &status, &dryRun, &orderTotal, &splitCount, &processedAt); err != nil {
+			return nil, err
 		}
+		acc.add(provider, status, dryRun, orderTotal, splitCount, processedAt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
-	return stats, nil
+	return acc.finish(), nil
 }
 
 // UnfinishedMergeOrderIDs returns the orders whose record keeps an unfinished

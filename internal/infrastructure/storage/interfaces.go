@@ -64,8 +64,9 @@ type OrderRepository interface {
 	// transaction is left alone.
 	ClearUnfinishedMerge(orderID, mergedID string) error
 
-	// GetStats returns aggregate statistics
-	GetStats() (*Stats, error)
+	// GetStats returns aggregate statistics. daysBack <= 0 returns all-time
+	// statistics; daysBack > 0 restricts to records processed within the last N days.
+	GetStats(daysBack int) (*Stats, error)
 
 	// ListOrders returns orders matching the given filters with pagination
 	ListOrders(filters OrderFilters) (*OrderListResult, error)

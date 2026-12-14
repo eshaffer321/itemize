@@ -12,6 +12,22 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-14: `/api/stats` and `Storage.GetStats` mixed time windows, dropped statuses, and non-deterministic provider order (issue #289)
+
+**Description:** `GET /api/stats` and `Storage.GetStats` produced mathematically inconsistent, timezone-fragile, non-deterministic statistics with 0% test coverage: top-level totals filtered by raw `processed_at > datetime('now', '-30 days')` while `provider_stats` had no date filter; raw string comparison broke across mixed UTC/local/DST offsets and legacy Go named-zone timestamps; `pending`, `provisional`, `reverted`, and `unknown` statuses were dropped from counts while `dry_run = 1`, `failed`, `pending`, and `reverted` rows polluted `total_amount`, `average_order_amount`, and `total_splits`; `provider_stats` iterated an unsorted Go `map` with case-sensitive provider keys and swallowed SQL errors; `MockRepository.GetStats` was all-time; and the two CLI callers printed `"All-Time Stats:"` using the silently 30-day SQLite result.
+
+**Test Case:** `internal/infrastructure/storage/stats_test.go` (`TestGetStats_Parity` across `*Storage` and `*MockRepository`, `TestGetStats_MockErrorInjection`, `TestStorage_GetStats_ClosedDBReturnsError`, `TestStorage_GetStats_MixedTimestampsAndDST`, `TestStorage_GetStats_LegacyNullColumns`, `TestStorage_GetStats_RevertedOrderExcludesDollarsAndSplits`), `internal/cli/output_test.go` (`TestFprintAllTimeStats`), `internal/api/handlers/stats_test.go` (`TestStatsHandler_Get` — 100% statement coverage on `stats.go`), and `internal/api/integration_test.go` (`TestAPI_Integration_Stats`).
+
+**Root Cause:** `Storage.GetStats` ran two unsynchronized SQL queries with a raw string date filter only on the first query, omitted non-trivial status buckets and `dry_run`/status exclusions, ignored `provQuery` errors, and duplicated aggregation logic differently from `MockRepository.GetStats`. `StatsHandler.Get` iterated the `ProviderStats` map without sorting and exposed no `days_back` window parameter, while CLI callers lacked an all-time parameter.
+
+**Fix Applied:** Parameterized `OrderRepository.GetStats(daysBack int)` in place (`0` = all-time, `> 0` = last N days) and expanded `storage.Stats`/`ProviderStats` and `dto.StatsResponse`/`ProviderStatsResponse` with `window_days`, `pending_count`, `provisional_count`, `reverted_count`, and `other_count`. `Storage.GetStats` now scans 6 `COALESCE`-safe columns in one query using `ListRecentRecords`'s timezone/legacy-safe `julianday` filter and shares a single `statsAccumulator` helper (`internal/infrastructure/storage/stats.go`) with `MockRepository.GetStats`, isolating `dry_run` rows to `dry_run_count`, restricting dollar/split totals to non-dry-run `success`/`provisional` rows, normalizing provider keys to lowercase (`"unknown"` when empty), and propagating all SQL errors. `StatsHandler.Get` defaults `days_back` to `30`, validates `days_back` strictly (`400` on invalid/`<0`), and sorts `provider_stats` ascending by provider; CLI callers share `fprintAllTimeStats` calling `store.GetStats(0)`.
+
+**Verification:** `go test ./internal/infrastructure/storage/... -run 'Test.*Stats' -v -race`, `go test ./internal/api/handlers/... -run TestStatsHandler -v -race -cover`, `go test ./internal/api/... -run TestAPI_Integration_Stats -v -race`, `go test ./internal/cli/... -run 'TestFprint.*Stats' -v -race`, `go test ./... -race`, and `go vet ./...`.
+
+**Reference:** #289.
+
+---
+
 ### 2026-12-14: API request validation, JSON 404/405/panic responses, and handler coverage (issue #290)
 
 **Description:** Live fuzzing of `itemize serve` exposed five API robustness and coverage gaps: negative `offset` was echoed as `200 OK` (and panicked `MockRepository.ListOrders`/`ListLedgers` on negative slice indexing); `ParseBoolParam` treated any non-empty value other than `"true"`/`"1"` as `false` (flipping `order_desc=garbage` or `order_desc=TRUE` from `DESC` to `ASC`); `POST /api/sync` lacked a body-size cap, `DisallowUnknownFields()`, trailing-token EOF checks, bounds on `lookback_days`/`max_orders`, and case-insensitive provider normalization; unknown routes and wrong HTTP methods returned non-JSON 404/405 responses and handler panics were unrecovered; and `internal/api/handlers` coverage was 67.6% (below the 80% target).
