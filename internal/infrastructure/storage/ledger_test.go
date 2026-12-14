@@ -324,6 +324,94 @@ func TestStorage_ListLedgers(t *testing.T) {
 	}
 }
 
+func TestStorage_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
+	tmpFile, err := os.CreateTemp("", "ledger_case_test_*.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(tmpFile.Name())
+	tmpFile.Close()
+
+	s, err := NewStorage(tmpFile.Name())
+	if err != nil {
+		t.Fatalf("failed to create storage: %v", err)
+	}
+	defer s.Close()
+
+	for _, data := range []struct {
+		orderID  string
+		provider string
+	}{
+		{"order-1", "walmart"},
+		{"order-2", "Walmart"},
+		{"order-3", "costco"},
+	} {
+		if err := s.SaveLedger(&OrderLedger{
+			OrderID:     data.orderID,
+			Provider:    data.provider,
+			FetchedAt:   time.Now(),
+			LedgerState: LedgerStateCharged,
+			LedgerJSON:  `{}`,
+		}); err != nil {
+			t.Fatalf("failed to save ledger: %v", err)
+		}
+	}
+
+	for _, query := range []string{"walmart", "Walmart", "WALMART"} {
+		result, err := s.ListLedgers(LedgerFilters{Provider: query})
+		if err != nil {
+			t.Fatalf("ListLedgers(%q) failed: %v", query, err)
+		}
+		assertWalmartLedgerOrderIDs(t, query, result)
+	}
+}
+
+func TestMockRepository_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
+	mock := NewMockRepository()
+	for _, data := range []struct {
+		orderID  string
+		provider string
+	}{
+		{"order-1", "walmart"},
+		{"order-2", "Walmart"},
+		{"order-3", "costco"},
+	} {
+		if err := mock.SaveLedger(&OrderLedger{
+			OrderID:     data.orderID,
+			Provider:    data.provider,
+			FetchedAt:   time.Now(),
+			LedgerState: LedgerStateCharged,
+		}); err != nil {
+			t.Fatalf("failed to save ledger: %v", err)
+		}
+	}
+
+	for _, query := range []string{"walmart", "Walmart", "WALMART"} {
+		result, err := mock.ListLedgers(LedgerFilters{Provider: query})
+		if err != nil {
+			t.Fatalf("ListLedgers(%q) failed: %v", query, err)
+		}
+		assertWalmartLedgerOrderIDs(t, query, result)
+	}
+}
+
+func assertWalmartLedgerOrderIDs(t *testing.T, query string, result *LedgerListResult) {
+	t.Helper()
+	if result.TotalCount != 2 {
+		t.Errorf("ListLedgers(%q): expected TotalCount 2, got %d", query, result.TotalCount)
+	}
+	seen := make(map[string]bool, len(result.Ledgers))
+	for _, l := range result.Ledgers {
+		seen[l.OrderID] = true
+	}
+	if !seen["order-1"] || !seen["order-2"] {
+		t.Errorf("ListLedgers(%q): expected order-1 and order-2 in Ledgers, got %v", query, seen)
+	}
+	if seen["order-3"] {
+		t.Errorf("ListLedgers(%q): expected order-3 to be excluded, got %v", query, seen)
+	}
+}
+
 func TestStorage_UpdateChargeMatch(t *testing.T) {
 	// Create temp DB
 	tmpFile, err := os.CreateTemp("", "ledger_match_test_*.db")

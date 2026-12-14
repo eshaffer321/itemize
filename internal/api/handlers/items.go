@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -21,7 +22,7 @@ func NewItemsHandler(repo storage.Repository) *ItemsHandler {
 
 // Search handles GET /api/items/search - searches for items across orders.
 func (h *ItemsHandler) Search(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query().Get("q")
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
 	if query == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("search query 'q' is required"))
 		return

@@ -153,4 +153,43 @@ func TestItemsHandler_Search(t *testing.T) {
 		assert.Equal(t, 8.99, item.ItemPrice)
 		assert.Equal(t, "Personal Care", item.Category)
 	})
+
+	t.Run("returns 400 when query is whitespace only", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		handler := handlers.NewItemsHandler(repo)
+
+		for _, rawQ := range []string{"%20%20%20", "%09%0A"} {
+			req := httptest.NewRequest(http.MethodGet, "/api/items/search?q="+rawQ, nil)
+			rec := httptest.NewRecorder()
+			handler.Search(rec, req)
+
+			assert.Equal(t, http.StatusBadRequest, rec.Code)
+			var response dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
+			assert.Equal(t, dto.ErrCodeBadRequest, response.Code)
+		}
+	})
+
+	t.Run("trims surrounding whitespace and echoes trimmed query", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		repo.AddRecord(&storage.ProcessingRecord{
+			OrderID:   "ORDER-1",
+			Provider:  "walmart",
+			OrderDate: time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC),
+			Items: []storage.OrderItem{
+				{Name: "Organic Milk", TotalPrice: 5.99, Category: "Groceries"},
+			},
+		})
+		handler := handlers.NewItemsHandler(repo)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/items/search?q=%20milk%20", nil)
+		rec := httptest.NewRecorder()
+		handler.Search(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var response dto.ItemSearchResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
+		assert.Equal(t, "milk", response.Query)
+		assert.Equal(t, 1, response.Count)
+	})
 }

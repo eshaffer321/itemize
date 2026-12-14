@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -87,7 +88,7 @@ func toOrderResponse(record *storage.ProcessingRecord) dto.OrderResponse {
 		Provider:          record.Provider,
 		TransactionID:     record.TransactionID,
 		OrderDate:         record.OrderDate.Format("2006-01-02"),
-		ProcessedAt:       record.ProcessedAt.Format("2006-01-02T15:04:05Z"),
+		ProcessedAt:       record.ProcessedAt.UTC().Format(time.RFC3339),
 		OrderTotal:        record.OrderTotal,
 		OrderSubtotal:     record.OrderSubtotal,
 		OrderTax:          record.OrderTax,

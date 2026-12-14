@@ -3,6 +3,7 @@ package handlers
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -143,7 +144,7 @@ func toLedgerResponse(ledger *storage.OrderLedger) dto.LedgerResponse {
 		OrderID:            ledger.OrderID,
 		SyncRunID:          ledger.SyncRunID,
 		Provider:           ledger.Provider,
-		FetchedAt:          ledger.FetchedAt.Format("2006-01-02T15:04:05Z"),
+		FetchedAt:          ledger.FetchedAt.UTC().Format(time.RFC3339),
 		LedgerState:        string(ledger.LedgerState),
 		LedgerVersion:      ledger.LedgerVersion,
 		TotalCharged:       ledger.TotalCharged,

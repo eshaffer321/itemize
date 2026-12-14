@@ -135,8 +135,8 @@ func toTransactionResponse(txn *monarch.Transaction) dto.TransactionResponse {
 		HasSplits:       txn.HasSplits,
 		IsRecurring:     txn.IsRecurring,
 		NeedsReview:     txn.NeedsReview,
-		CreatedAt:       txn.CreatedAt.Format("2006-01-02T15:04:05Z"),
-		UpdatedAt:       txn.UpdatedAt.Format("2006-01-02T15:04:05Z"),
+		CreatedAt:       txn.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:       txn.UpdatedAt.UTC().Format(time.RFC3339),
 		Tags:            make([]dto.TagResponse, 0),
 	}
 

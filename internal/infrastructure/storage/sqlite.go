@@ -1271,6 +1271,9 @@ func escapeLikePattern(s string) string {
 
 // SearchItems searches for items across all orders using SQLite JSON functions
 func (s *Storage) SearchItems(query string, limit int) ([]ItemSearchResult, error) {
+	if strings.TrimSpace(query) == "" {
+		return []ItemSearchResult{}, nil
+	}
 	if limit <= 0 {
 		limit = 50
 	}
@@ -1278,24 +1281,33 @@ func (s *Storage) SearchItems(query string, limit int) ([]ItemSearchResult, erro
 		limit = 200
 	}
 
-	// Use SQLite's json_each to expand items array and search
+	// Use SQLite's json_each to expand items array and search.
+	// Guard json_each with json_valid + json_type='array' so invalid or non-array
+	// items_json values never raise "malformed JSON" regardless of planner order.
 	sqlQuery := `
 		SELECT
 			p.order_id,
 			p.provider,
 			COALESCE(date(p.order_date), '') as order_date,
 			json_extract(item.value, '$.name') as item_name,
-			json_extract(item.value, '$.total_price') as item_price,
+			COALESCE(json_extract(item.value, '$.total_price'), 0) as item_price,
 			json_extract(item.value, '$.category') as category
-		FROM processing_records p, json_each(p.items_json) as item
+		FROM processing_records p,
+		     json_each(CASE
+		         WHEN json_valid(p.items_json) THEN
+		             CASE WHEN json_type(p.items_json) = 'array' THEN p.items_json ELSE '[]' END
+		         ELSE '[]'
+		     END) as item
 		WHERE p.items_json IS NOT NULL
+		  AND p.items_json != ''
 		  AND p.items_json != 'null'
-		  AND json_extract(item.value, '$.name') LIKE ?
+		  AND item.type = 'object'
+		  AND json_extract(item.value, '$.name') LIKE ? ESCAPE '\'
 		ORDER BY p.order_date DESC
 		LIMIT ?
 	`
 
-	searchPattern := "%" + query + "%"
+	searchPattern := "%" + escapeLikePattern(query) + "%"
 	rows, err := s.db.Query(sqlQuery, searchPattern, limit)
 	if err != nil {
 		return nil, err
@@ -1703,7 +1715,7 @@ func (s *Storage) ListLedgers(filters LedgerFilters) (*LedgerListResult, error) 
 		args = append(args, filters.OrderID)
 	}
 	if filters.Provider != "" {
-		where += " AND provider = ?"
+		where += " AND LOWER(provider) = LOWER(?)"
 		args = append(args, filters.Provider)
 	}
 	if filters.State != "" {

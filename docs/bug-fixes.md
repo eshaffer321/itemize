@@ -12,6 +12,34 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-13: Shifted API timestamps, `/api/items/search` 500/wildcards/whitespace, and case-sensitive ledger provider filter (issue #288)
+
+**Description:** Three data and query defects discovered during live QA of `itemize serve` read endpoints:
+1. Order, ledger, and transaction responses (`processed_at`, `fetched_at`, `created_at`, `updated_at`) formatted non-UTC `time.Time` values with a hardcoded literal `Z` (`"2006-01-02T15:04:05Z"`) without `.UTC()`, shifting the represented instant by the timezone offset.
+2. `GET /api/items/search` returned HTTP 500 (`SQL logic error: malformed JSON`) when any `processing_records.items_json` row contained empty strings, corrupt JSON, valid non-array JSON (e.g., `{}` or scalar), or non-object array elements, failed `rows.Scan` on missing `$.total_price`, leaked SQLite `LIKE` wildcards (`%`, `_`, `\`), and accepted whitespace-only `?q=` values with HTTP 200.
+3. `GET /api/ledgers?provider=...` (`Storage.ListLedgers` and `MockRepository.ListLedgers`) filtered `provider` case-sensitively, unlike `ListOrders`.
+
+**Test Case:**
+- `internal/api/handlers/orders_test.go` (`TestOrdersHandler_UTCTimestampSerialization`), `internal/api/handlers/transactions_test.go` (`TestTransactionsHandler_UTCTimestampSerialization`), and `internal/api/integration_test.go` (`TestAPI_Integration_UTCTimestamps`).
+- `internal/infrastructure/storage/storage_test.go` (`TestStorage_SearchItems_AdversarialJSONAndWildcards`, `TestMockRepository_SearchItems_WhitespaceQuery`), `internal/api/handlers/items_test.go` (`TestItemsHandler_Search`), and `internal/api/integration_test.go` (`TestAPI_Integration_SearchItems_AdversarialAndWildcards`).
+- `internal/infrastructure/storage/ledger_test.go` (`TestStorage_ListLedgers_CaseInsensitiveProvider`, `TestMockRepository_ListLedgers_CaseInsensitiveProvider`) and `internal/api/integration_test.go` (`TestAPI_Integration_ListLedgers_CaseInsensitiveProvider`).
+
+**Root Cause:**
+1. Handler DTO mappers (`toOrderResponse`, `toLedgerResponse`, `toTransactionResponse`) formatted timestamps with `"2006-01-02T15:04:05Z"` instead of `.UTC().Format(time.RFC3339)` while SQLite `_time_format=sqlite` and `monarch.Date` preserve non-UTC offsets.
+2. `Storage.SearchItems` passed `p.items_json` directly to `json_each` without `json_valid`/`json_type = 'array'` or `item.type = 'object'`/`COALESCE(total_price, 0)`, omitted `escapeLikePattern` + `ESCAPE '\'`, and `ItemsHandler.Search` did not trim whitespace before checking `query == ""`.
+3. `ListLedgers` used `provider = ?` in SQLite and `l.Provider != filters.Provider` in `MockRepository`.
+
+**Fix Applied:**
+1. Updated `toOrderResponse`, `toLedgerResponse`, and `toTransactionResponse` to serialize `ProcessedAt`, `FetchedAt`, `CreatedAt`, and `UpdatedAt` via `.UTC().Format(time.RFC3339)` while leaving date-only calendar fields untouched.
+2. Guarded `json_each` in `Storage.SearchItems` with nested `CASE WHEN json_valid(p.items_json)` + `json_type(p.items_json) = 'array'`, `item.type = 'object'`, `COALESCE(json_extract(item.value, '$.total_price'), 0)`, escaped `LIKE` patterns with `escapeLikePattern` + `ESCAPE '\'`, returned early on whitespace-only queries in both `Storage.SearchItems` and `MockRepository.SearchItems`, and trimmed `q` in `ItemsHandler.Search` (returning HTTP 400 when empty).
+3. Updated `Storage.ListLedgers` to `AND LOWER(provider) = LOWER(?)` and `MockRepository.ListLedgers` to `!strings.EqualFold(l.Provider, filters.Provider)`.
+
+**Verification:** `go test ./... -race`, `go vet ./...`, and `go test ./internal/api/... ./internal/infrastructure/storage/... -cover -race`.
+
+**Reference:** #288.
+
+---
+
 ### 2026-12-13: Costco receipts-only (or online-only) lookup failure still exits 0 (issue #283)
 
 **Description:** Follow-up to #275. When only one Costco lookup failed, `Provider.FetchOrders` logged an `Error` line and returned the other source's orders with a nil error, so the run exited 0. A receipts-only failure with no online orders (receipts carry almost all Costco purchases) looked exactly like the #275 bug: exit 0, nothing synced, and the cause only in a log line.

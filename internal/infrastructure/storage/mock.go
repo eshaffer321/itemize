@@ -476,6 +476,9 @@ func (m *MockRepository) ListOrders(filters OrderFilters) (*OrderListResult, err
 
 // SearchItems searches for items across all orders
 func (m *MockRepository) SearchItems(query string, limit int) ([]ItemSearchResult, error) {
+	if strings.TrimSpace(query) == "" {
+		return []ItemSearchResult{}, nil
+	}
 	if limit == 0 {
 		limit = 50
 	}
@@ -746,7 +749,7 @@ func (m *MockRepository) ListLedgers(filters LedgerFilters) (*LedgerListResult, 
 			if filters.OrderID != "" && l.OrderID != filters.OrderID {
 				continue
 			}
-			if filters.Provider != "" && l.Provider != filters.Provider {
+			if filters.Provider != "" && !strings.EqualFold(l.Provider, filters.Provider) {
 				continue
 			}
 			if filters.State != "" && l.LedgerState != filters.State {
