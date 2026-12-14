@@ -167,6 +167,30 @@ func TestStatsHandler_Get(t *testing.T) {
 		assert.Equal(t, 7, respHuge.TotalProcessed)
 	})
 
+	t.Run("unknown status increments OtherCount with zero financial totals", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		now := time.Now().UTC()
+		require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "unk-1", Provider: "amazon", TransactionID: "tx-unk",
+			Status: "mystery", DryRun: false, OrderTotal: 42.00, SplitCount: 2,
+			OrderDate: now, ProcessedAt: now,
+		}))
+		h := handlers.NewStatsHandler(repo)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+		rec := httptest.NewRecorder()
+		h.Get(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.StatsResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, 1, resp.TotalProcessed)
+		assert.Equal(t, 1, resp.OtherCount)
+		assert.Equal(t, 0.0, resp.TotalAmount)
+		assert.Equal(t, 0.0, resp.AverageOrderAmount)
+		assert.Equal(t, 0, resp.TotalSplits)
+	})
+
 	t.Run("invalid days_back returns 400 Bad Request", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		h := handlers.NewStatsHandler(repo)
