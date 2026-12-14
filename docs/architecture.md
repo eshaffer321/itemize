@@ -14,7 +14,7 @@ internal/
 ├── api/                         # Local HTTP server (`itemize serve`)
 │   ├── dto/                     # Request/response/error DTOs
 │   ├── handlers/                # Health, sync, orders, transactions, runs, items, ledgers, stats
-│   ├── middleware/              # Loopback CORS/CSRF guard and structured request logging
+│   ├── middleware/              # Loopback CORS/CSRF guard, structured request logging, and JSON panic recovery (recoverer.go)
 │   └── server.go                # HTTP router and server lifecycle
 ├── application/                 # Workflow orchestration & use-case services
 │   ├── auth/                    # AI provider OAuth / credential login & status flows
