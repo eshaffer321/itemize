@@ -90,14 +90,16 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   Info = normal operation, Warn = recovered, Error = needs attention. Never log cookies, tokens or keys.
 - **Change interfaces you own in place.** Update every implementation and test fake; don't add an optional
   extension interface with a type-assertion fallback.
-- **Tests stay hermetic.** Where code reads credentials, config or saved logins, set `HOME` to
-  `t.TempDir()` and `ITEMIZE_DISABLE_KEYCHAIN` to `1`. Path overrides beat `HOME`, so also point each one
-  the code reads at `t.TempDir()`: `ITEMIZE_CREDENTIALS_FILE`, `ITEMIZE_AUTH_DIR`, `ITEMIZE_TARGET_DIR`,
-  `ITEMIZE_OWNERS_FILE`, `MONARCH_DB_PATH`, `AMAZON_COOKIE_FILE`, `HOMEDEPOT_COOKIE_FILE` (all in
-  `docs/configuration.md`). In `internal/cli`, `clearCLIAuthLLMEnv` sets the keychain and credentials-file
-  ones and clears inherited LLM keys. Fakes live in each package's `_test.go` files; the shared one is
-  `storage.MockRepository` (`internal/infrastructure/storage/mock.go`): update it when
-  `storage.Repository` changes.
+- **Tests never touch the developer's real logins or data.** Set `HOME` to `t.TempDir()` and
+  `ITEMIZE_DISABLE_KEYCHAIN` to `1`. Env vars beat both, so also clear inherited credentials
+  (`MONARCH_COOKIE`, LLM API keys, `CATEGORIZER_PROVIDER`) and point path overrides into `t.TempDir()`:
+  a file inside it for `ITEMIZE_CREDENTIALS_FILE`, `ITEMIZE_OWNERS_FILE`, `AMAZON_COOKIE_FILE` and
+  `HOMEDEPOT_COOKIE_FILE`; the directory itself for `ITEMIZE_AUTH_DIR` and `ITEMIZE_TARGET_DIR`.
+  `MONARCH_DB_PATH` counts only when no `config.yaml` loads; otherwise set `cfg.Storage.DatabasePath`
+  to a file under `t.TempDir()`. In `internal/cli`, `clearCLIAuthLLMEnv` clears the LLM keys and sets
+  the keychain and credentials-file vars.
+- **Fakes** live in each package's `_test.go` files. The shared one is `storage.MockRepository`
+  (`internal/infrastructure/storage/mock.go`): update it when `storage.Repository` changes.
 - **Keep help text in step.** Flags are documented in `internal/cli/usage.go` (`itemize -h`) and
   `internal/cli/flags.go` (provider `-h`). Env vars have one copy, `envHelp` in `usage.go`, which both
   print. `itemize amazon -h` is the exception: `PrintAmazonUsage` in `flags.go` is a hand-written copy of
