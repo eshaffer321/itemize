@@ -6,9 +6,11 @@ package httpsec
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -37,7 +39,11 @@ type EndpointOptions struct {
 func IsLoopbackHost(host string) bool {
 	h := strings.TrimSpace(host)
 	if len(h) >= 2 && strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
+		inner := h[1 : len(h)-1]
+		if !strings.Contains(inner, ":") {
+			return false
+		}
+		h = inner
 	}
 	if h == "" {
 		return false
@@ -47,6 +53,110 @@ func IsLoopbackHost(host string) bool {
 	}
 	addr, err := netip.ParseAddr(h)
 	return err == nil && addr.Unmap().IsLoopback()
+}
+
+// ParsePort parses a base-10 TCP port in 1..65535 (up to 5 ASCII digits).
+func ParsePort(p string) (int, bool) {
+	if p == "" || len(p) > 5 {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(p); i++ {
+		c := p[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	if n < 1 || n > 65535 {
+		return 0, false
+	}
+	return n, true
+}
+
+// ParseStrictHostPort parses an RFC 3986 HTTP Host authority of the form
+// host, host:port, [ipv6], or [ipv6]:port. Whitespace, control or non-ASCII
+// characters, userinfo, paths, zone IDs, trailing DNS dots, bracketed non-IPv6
+// literals, unbracketed IPv6 literals, and ports outside 1..65535 are rejected.
+func ParseStrictHostPort(hostPort string) (hostname string, port int, hasPort bool, ok bool) {
+	if hostPort == "" {
+		return "", 0, false, false
+	}
+	for i := 0; i < len(hostPort); i++ {
+		c := hostPort[i]
+		if c <= 0x20 || c >= 0x7f {
+			return "", 0, false, false
+		}
+		switch c {
+		case '@', '/', '\\', '?', '#', '%':
+			return "", 0, false, false
+		}
+	}
+
+	var portStr string
+	if strings.HasPrefix(hostPort, "[") {
+		end := strings.IndexByte(hostPort, ']')
+		if end < 0 {
+			return "", 0, false, false
+		}
+		inner := hostPort[1:end]
+		if !strings.Contains(inner, ":") {
+			return "", 0, false, false
+		}
+		rest := hostPort[end+1:]
+		if rest != "" {
+			if !strings.HasPrefix(rest, ":") {
+				return "", 0, false, false
+			}
+			portStr, hasPort = rest[1:], true
+		}
+		hostname = "[" + inner + "]"
+	} else {
+		switch strings.Count(hostPort, ":") {
+		case 0:
+			hostname = hostPort
+		case 1:
+			hostname, portStr, _ = strings.Cut(hostPort, ":")
+			hasPort = true
+		default:
+			return "", 0, false, false
+		}
+		if strings.ContainsAny(hostname, "[]") || strings.HasSuffix(hostname, ".") {
+			return "", 0, false, false
+		}
+	}
+	if hostname == "" || hostname == "[]" {
+		return "", 0, false, false
+	}
+	if hasPort {
+		port, ok = ParsePort(portStr)
+		if !ok {
+			return "", 0, false, false
+		}
+	}
+	return hostname, port, hasPort, true
+}
+
+// CanonicalOrigin formats scheme, host, and optional port (<= 0 omits port) into
+// a canonical browser-compatible origin string: lowercased scheme and hostname,
+// compressed and Unmap()-normalized IP literals, default ports stripped (:80 for
+// http, :443 for https), and IPv6 literals bracketed.
+func CanonicalOrigin(scheme, host string, port int) string {
+	s := strings.ToLower(strings.TrimSpace(scheme))
+	h := strings.ToLower(strings.TrimSpace(host))
+	if len(h) >= 2 && strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if addr, err := netip.ParseAddr(h); err == nil {
+		h = addr.Unmap().String()
+	}
+	if port <= 0 || (s == "http" && port == 80) || (s == "https" && port == 443) {
+		if strings.Contains(h, ":") {
+			return s + "://[" + h + "]"
+		}
+		return s + "://" + h
+	}
+	return s + "://" + net.JoinHostPort(h, strconv.Itoa(port))
 }
 
 // NewSafeClient returns an *http.Client with timeout and safe redirect enforcement.

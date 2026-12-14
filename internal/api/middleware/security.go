@@ -4,7 +4,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
@@ -13,90 +12,11 @@ import (
 
 // IsLoopbackRequestHost reports whether an HTTP request Host header value names
 // a loopback target in strict RFC 3986 form: host, host:port, [ipv6], or
-// [ipv6]:port. Whitespace, control characters, userinfo, paths, zone IDs,
-// trailing DNS dots, unbracketed IPv6, and ports outside 1..65535 are rejected
-// before delegating hostname classification to httpsec.IsLoopbackHost (which
-// trims whitespace and would otherwise be too lenient for request headers).
+// [ipv6]:port. Parsing and loopback classification are delegated to httpsec so
+// request-host validation and bind-host classification share one implementation.
 func IsLoopbackRequestHost(host string) bool {
-	if host == "" {
-		return false
-	}
-	for i := 0; i < len(host); i++ {
-		c := host[i]
-		if c <= 0x20 || c >= 0x7f {
-			return false
-		}
-		switch c {
-		case '@', '/', '\\', '?', '#', '%':
-			return false
-		}
-	}
-
-	var hostname, port string
-	hasPort := false
-	if strings.HasPrefix(host, "[") {
-		end := strings.IndexByte(host, ']')
-		if end < 0 {
-			return false
-		}
-		hostname = host[1:end]
-		if !strings.Contains(hostname, ":") {
-			return false // brackets are only valid around IPv6 literals
-		}
-		rest := host[end+1:]
-		if rest != "" {
-			if !strings.HasPrefix(rest, ":") {
-				return false
-			}
-			port, hasPort = rest[1:], true
-		}
-		hostname = "[" + hostname + "]"
-	} else {
-		switch strings.Count(host, ":") {
-		case 0:
-			hostname = host
-		case 1:
-			hostname, port, _ = strings.Cut(host, ":")
-			hasPort = true
-		default:
-			return false // unbracketed IPv6
-		}
-		if strings.ContainsAny(hostname, "[]") || strings.HasSuffix(hostname, ".") {
-			return false
-		}
-	}
-	if hostname == "" || hostname == "[]" {
-		return false
-	}
-	if hasPort && !validPort(port) {
-		return false
-	}
-	return httpsec.IsLoopbackHost(hostname)
-}
-
-// parsePort parses a base-10 TCP port in 1..65535 (up to 5 ASCII digits).
-func parsePort(p string) (int, bool) {
-	if p == "" || len(p) > 5 {
-		return 0, false
-	}
-	n := 0
-	for i := 0; i < len(p); i++ {
-		c := p[i]
-		if c < '0' || c > '9' {
-			return 0, false
-		}
-		n = n*10 + int(c-'0')
-	}
-	if n < 1 || n > 65535 {
-		return 0, false
-	}
-	return n, true
-}
-
-// validPort reports whether p is a base-10 TCP port in 1..65535.
-func validPort(p string) bool {
-	_, ok := parsePort(p)
-	return ok
+	hostname, _, _, ok := httpsec.ParseStrictHostPort(host)
+	return ok && httpsec.IsLoopbackHost(hostname)
 }
 
 // LoopbackHost rejects requests whose Host header is not a loopback target with

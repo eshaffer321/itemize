@@ -275,6 +275,7 @@ func TestNormalizeAllowedOrigins(t *testing.T) {
 			"http://[0:0:0:0:0:0:0:1]:00080",
 			"http://[0:0:0:0:0:0:0:1]:3000",
 			"http://[::1]:3000",
+			"http://[::ffff:127.0.0.1]:3000",
 			"  ",
 			" http://127.0.0.1:3000 ",
 		})

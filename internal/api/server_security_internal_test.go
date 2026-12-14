@@ -188,6 +188,7 @@ func TestServer_SSEStreamingOverRealTCP(t *testing.T) {
 	srv.mu.Lock()
 	httpSrv := srv.httpServer
 	srv.mu.Unlock()
+	assert.True(t, httpSrv.DisableGeneralOptionsHandler, "OPTIONS * must pass through router deadlines instead of globalOptionsHandler")
 	assert.Equal(t, 10*time.Second, httpSrv.ReadHeaderTimeout)
 	assert.Zero(t, httpSrv.ReadTimeout, "ReadTimeout would cancel idle SSE streams")
 	assert.Zero(t, httpSrv.WriteTimeout, "WriteTimeout would cut off SSE streams")
@@ -352,18 +353,29 @@ func TestServer_UnauthenticatedSlowBodyClosedOverRealTCP(t *testing.T) {
 		require.NoError(t, <-startErr)
 	})
 
-	conn, err := net.Dial("tcp", srv.BoundAddr())
-	require.NoError(t, err)
-	defer func() { _ = conn.Close() }()
+	for _, tc := range []struct {
+		name       string
+		requestRow string
+		wantStatus string
+	}{
+		{"unauthenticated POST /api/orders", "POST /api/orders HTTP/1.1", "401 Unauthorized"},
+		{"server-wide OPTIONS * bypasses globalOptionsHandler", "OPTIONS * HTTP/1.1", "404 Not Found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := net.Dial("tcp", srv.BoundAddr())
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
 
-	rawReq := fmt.Sprintf("POST /api/orders HTTP/1.1\r\nHost: %s\r\nContent-Length: 100000\r\n\r\npartial", srv.BoundAddr())
-	_, err = io.WriteString(conn, rawReq)
-	require.NoError(t, err)
+			rawReq := fmt.Sprintf("%s\r\nHost: %s\r\nContent-Length: 100000\r\n\r\npartial", tc.requestRow, srv.BoundAddr())
+			_, err = io.WriteString(conn, rawReq)
+			require.NoError(t, err)
 
-	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
-	start := time.Now()
-	respBytes, err := io.ReadAll(conn)
-	require.NoError(t, err, "server kept the connection open past the body read deadline")
-	assert.Contains(t, string(respBytes), "401 Unauthorized")
-	assert.Less(t, time.Since(start), 2*time.Second)
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+			start := time.Now()
+			respBytes, err := io.ReadAll(conn)
+			require.NoError(t, err, "server kept the connection open past the body read deadline")
+			assert.Contains(t, string(respBytes), tc.wantStatus)
+			assert.Less(t, time.Since(start), 2*time.Second)
+		})
+	}
 }

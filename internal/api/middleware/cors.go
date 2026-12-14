@@ -3,14 +3,13 @@ package middleware
 import (
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"regexp"
-	"strconv"
 	"strings"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 )
 
@@ -121,36 +120,25 @@ func normalizeOrigin(o string) (string, error) {
 	if hostname == "" {
 		return "", invalid("missing host")
 	}
-	addr, addrErr := netip.ParseAddr(hostname)
-	if strings.HasPrefix(u.Host, "[") && (addrErr != nil || !addr.Is6()) {
-		return "", invalid("bracketed host must be a valid IPv6 literal")
-	}
-	if addrErr == nil {
-		hostname = addr.String()
+	if strings.HasPrefix(u.Host, "[") {
+		addr, addrErr := netip.ParseAddr(hostname)
+		if addrErr != nil || !addr.Is6() {
+			return "", invalid("bracketed host must be a valid IPv6 literal")
+		}
 	}
 	port := u.Port()
 	if strings.HasSuffix(u.Host, ":") {
 		return "", invalid("port must be 1-65535")
 	}
+	var portNum int
 	if port != "" {
-		portNum, ok := parsePort(port)
+		var ok bool
+		portNum, ok = httpsec.ParsePort(port)
 		if !ok {
 			return "", invalid("port must be 1-65535")
 		}
-		if (scheme == "http" && portNum == 80) || (scheme == "https" && portNum == 443) {
-			port = ""
-		} else {
-			port = strconv.Itoa(portNum)
-		}
 	}
-	host := hostname
-	if strings.Contains(hostname, ":") {
-		host = "[" + hostname + "]"
-	}
-	if port != "" {
-		host = net.JoinHostPort(hostname, port)
-	}
-	return scheme + "://" + host, nil
+	return httpsec.CanonicalOrigin(scheme, hostname, portNum), nil
 }
 
 // CORS handles CORS headers and blocks state-changing requests (methods other

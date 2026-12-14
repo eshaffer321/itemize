@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,7 +103,10 @@ func (c Config) Validate() error {
 func normalizeHost(host string) string {
 	h := strings.TrimSpace(host)
 	if len(h) >= 2 && strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
-		h = h[1 : len(h)-1]
+		inner := h[1 : len(h)-1]
+		if strings.Contains(inner, ":") {
+			h = inner
+		}
 	}
 	if h == "" {
 		return DefaultHost
@@ -273,19 +275,7 @@ func (s *Server) sameOrigin() string {
 }
 
 func canonicalLoopbackOrigin(host string, port int) string {
-	h := normalizeHost(host)
-	if strings.EqualFold(h, "localhost") {
-		h = "localhost"
-	} else if addr, err := netip.ParseAddr(h); err == nil {
-		h = addr.Unmap().String()
-	}
-	if port == 80 {
-		if strings.Contains(h, ":") {
-			return "http://[" + h + "]"
-		}
-		return "http://" + h
-	}
-	return "http://" + net.JoinHostPort(h, strconv.Itoa(port))
+	return httpsec.CanonicalOrigin("http", normalizeHost(host), port)
 }
 
 // setupRoutes configures all API routes.
@@ -391,13 +381,16 @@ func (s *Server) Start() error {
 
 	// No ReadTimeout/WriteTimeout: a server-wide ReadTimeout makes net/http's
 	// background read cancel idle streaming (SSE) requests, and WriteTimeout cuts
-	// off streams and slow Monarch queries. Ordinary routes get per-route
-	// deadlines from middleware.Deadlines instead.
+	// off streams and slow Monarch queries. Global middleware bounds body reads
+	// and non-streaming writes instead, and DisableGeneralOptionsHandler ensures
+	// server-wide "OPTIONS *" requests also pass through that middleware rather
+	// than net/http's un-timed globalOptionsHandler.
 	httpSrv := &http.Server{
-		Addr:              addr,
-		Handler:           s.router,
-		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       60 * time.Second,
+		Addr:                         addr,
+		Handler:                      s.router,
+		DisableGeneralOptionsHandler: true,
+		ReadHeaderTimeout:            10 * time.Second,
+		IdleTimeout:                  60 * time.Second,
 	}
 
 	s.mu.Lock()
