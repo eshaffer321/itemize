@@ -16,7 +16,7 @@ go test ./internal/domain/matcher/ -run TestMatcher_ExactMatch -v
 go test -race ./...                                 # what CI runs
 make check-fmt lint                                 # CI gates; lint runs the version pinned in Makefile
 go mod tidy && git diff --exit-code go.mod go.sum   # CI fails on an untidy module
-./itemize -h                                        # every command, flag, env var and exit code
+./itemize -h                                        # commands, flags, exit codes (every env var: docs/configuration.md)
 ```
 
 `make install-hooks` makes git run fmt, lint, vet and tests before each commit.
@@ -94,14 +94,16 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   `t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")`. Fakes live in each package's `_test.go` files; the shared
   one is `storage.MockRepository` (`internal/infrastructure/storage/mock.go`): update it when
   `storage.Repository` changes.
-- **Help text has one copy.** Flags and env vars are documented in `internal/cli/usage.go` and
-  `docs/configuration.md`, not in new help strings and not in this file.
+- **Keep help text in step.** Flags and env vars are documented in `internal/cli/usage.go` (`itemize -h`),
+  `internal/cli/flags.go` (provider `-h`) and `docs/configuration.md`. Update each one that lists what you
+  change; don't copy them into this file.
 
 ## Commits and PRs
 
 `type: summary` or `type(scope): summary`, with `feat|fix|refactor|test|docs|chore`. Before committing:
 `make check-fmt lint` and `go test -race ./...`. Codecov wants 80% coverage on changed lines. For a
-behavior change, put a `-dry-run` trace in the PR when logins are available (`CONTRIBUTING.md`).
+behavior change, put a `-dry-run` trace or reproduction output in the PR (`CONTRIBUTING.md`). The repo is
+public: replace order IDs, dates, totals and item names in a trace before posting it.
 
 ## Adding a provider
 
