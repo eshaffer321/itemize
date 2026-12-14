@@ -723,23 +723,20 @@ func (s *SyncService) StartBackgroundCleanup(checkInterval time.Duration) {
 		return
 	}
 
+	s.cleanupMu.Lock()
+	defer s.cleanupMu.Unlock()
+
 	s.jobsMutex.RLock()
 	shuttingDown := s.shuttingDown
 	s.jobsMutex.RUnlock()
-	if shuttingDown {
+	if shuttingDown || s.cleanupStop != nil {
 		return
 	}
 
-	s.cleanupMu.Lock()
-	if s.cleanupStop != nil {
-		s.cleanupMu.Unlock()
-		return
-	}
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
 	s.cleanupStop = stopCh
 	s.cleanupDone = doneCh
-	s.cleanupMu.Unlock()
 
 	go func() {
 		defer close(doneCh)
@@ -779,16 +776,14 @@ func (s *SyncService) StartBackgroundCleanup(checkInterval time.Duration) {
 // This method blocks until the cleanup goroutine has fully stopped.
 func (s *SyncService) StopBackgroundCleanup() {
 	s.cleanupMu.Lock()
-	stopCh := s.cleanupStop
-	doneCh := s.cleanupDone
-	if stopCh == nil {
-		s.cleanupMu.Unlock()
+	defer s.cleanupMu.Unlock()
+
+	if s.cleanupStop == nil {
 		return
 	}
+
+	close(s.cleanupStop)
+	<-s.cleanupDone
 	s.cleanupStop = nil
 	s.cleanupDone = nil
-	s.cleanupMu.Unlock()
-
-	close(stopCh)
-	<-doneCh
 }
