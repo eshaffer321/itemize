@@ -21,43 +21,10 @@ func IsValidAccountName(account string) bool {
 	return validAccountNamePattern.MatchString(account)
 }
 
-func configuredAccountName(cfg *config.Config, provider string) string {
-	if cfg == nil {
-		return ""
-	}
-	switch provider {
-	case ProviderAmazon:
-		return strings.TrimSpace(cfg.Providers.Amazon.AccountName)
-	case ProviderTarget:
-		return strings.TrimSpace(cfg.Providers.Target.AccountName)
-	default:
-		return ""
-	}
-}
-
 // ResolveDefaultAccount resolves the effective account name for a single-provider
 // operation without performing disk discovery.
-//
-// For amazon, empty account falls back to cfg.Providers.Amazon.AccountName, or ""
-// (preserving ~/.amazon-go/cookies.json / CookieFile distinct from "default").
-// For target, empty account falls back to cfg.Providers.Target.AccountName, or "default".
-// Other providers return strings.TrimSpace(account) verbatim.
 func ResolveDefaultAccount(cfg *config.Config, provider, account string) string {
-	acct := strings.TrimSpace(account)
-	if acct != "" {
-		return acct
-	}
-	switch provider {
-	case ProviderAmazon:
-		return configuredAccountName(cfg, ProviderAmazon)
-	case ProviderTarget:
-		if cfgAcct := configuredAccountName(cfg, ProviderTarget); cfgAcct != "" {
-			return cfgAcct
-		}
-		return "default"
-	default:
-		return ""
-	}
+	return config.ResolveDefaultAccount(cfg, provider, account)
 }
 
 const (
@@ -529,7 +496,7 @@ func resolveTargetAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		}
 		return cfgAccounts, true, nil
 	}
-	if acct := configuredAccountName(cfg, ProviderTarget); acct != "" {
+	if acct := config.ConfiguredAccountName(cfg, ProviderTarget); acct != "" {
 		if err := validateConfiguredAccounts(ProviderTarget, []string{acct}); err != nil {
 			return nil, false, err
 		}

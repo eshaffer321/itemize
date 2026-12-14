@@ -448,6 +448,61 @@ providers:
 	}, cfg.ConfiguredOwners())
 }
 
+func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
+	tests := []struct {
+		name     string
+		cfg      *Config
+		provider string
+		account  string
+		want     string
+	}{
+		{
+			name: "amazon blank account uses configured AccountName",
+			cfg: func() *Config {
+				c := &Config{}
+				c.Providers.Amazon.Owner = "Shared"
+				c.Providers.Amazon.AccountName = "wife"
+				c.Providers.Amazon.AccountOwners = map[string]string{"wife": "Jane"}
+				return c
+			}(),
+			provider: "amazon",
+			account:  "",
+			want:     "Jane",
+		},
+		{
+			name: "target blank account uses configured AccountName",
+			cfg: func() *Config {
+				c := &Config{}
+				c.Providers.Target.Owner = "Shared"
+				c.Providers.Target.AccountName = "wife"
+				c.Providers.Target.AccountOwners = map[string]string{"wife": "Jane"}
+				return c
+			}(),
+			provider: "target",
+			account:  "",
+			want:     "Jane",
+		},
+		{
+			name: "target blank account without AccountName falls back to default",
+			cfg: func() *Config {
+				c := &Config{}
+				c.Providers.Target.Owner = "Shared"
+				c.Providers.Target.AccountOwners = map[string]string{"default": "Erick"}
+				return c
+			}(),
+			provider: "target",
+			account:  "",
+			want:     "Erick",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, tc.cfg.ResolveOwner(tc.provider, tc.account))
+		})
+	}
+}
+
 func TestConfig_ZeroAPIKeyLLMSettingsAndEnvOverrides(t *testing.T) {
 	tmpDir := isolateConfigHome(t)
 	configPath := filepath.Join(tmpDir, "config.yaml")
