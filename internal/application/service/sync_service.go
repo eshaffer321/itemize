@@ -173,6 +173,7 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
 		return "", fmt.Errorf("%w: provider %s does not support account selection", ErrInvalidSyncRequest, req.Provider)
 	}
+	req.Account = targets.ResolveDefaultAccount(s.cfg, req.Provider, req.Account)
 	if !targets.IsValidAccountName(req.Account) {
 		return "", fmt.Errorf("%w: invalid account name %q: use only letters, numbers, dashes, and underscores", ErrInvalidSyncRequest, req.Account)
 	}

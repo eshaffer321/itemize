@@ -94,10 +94,15 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	account := req.Account
+	if job, err := h.syncService.GetSyncJob(jobID); err == nil {
+		account = job.Account
+	}
+
 	response := dto.StartSyncResponse{
 		JobID:    jobID,
 		Provider: req.Provider,
-		Account:  req.Account,
+		Account:  account,
 		Status:   "pending",
 	}
 

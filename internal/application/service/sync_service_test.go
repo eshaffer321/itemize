@@ -928,6 +928,176 @@ func TestSyncService_NilLoggerAndIdempotentCleanup(t *testing.T) {
 	})
 }
 
+func TestSyncService_DefaultAccountResolution(t *testing.T) {
+	t.Run("amazon without AccountName preserves empty account", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		gotAccount := make(chan string, 1)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, nil, map[string]ProviderFactory{
+			"amazon": func(ctx context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("stop")
+			},
+		})
+		t.Cleanup(func() { close(release) })
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: false})
+		require.NoError(t, err)
+		<-started
+
+		assert.Equal(t, "", <-gotAccount)
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "", job.Account)
+		assert.Equal(t, "", job.Request.Account)
+
+		_, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		var locked *procguard.LockedError
+		require.ErrorAs(t, lockErr, &locked)
+		assert.Equal(t, "serve:amazon", locked.Holder.Operation)
+
+		require.NoError(t, svc.CancelSync(jobID))
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("amazon with configured AccountName resolves configured account everywhere", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		gotAccount := make(chan string, 1)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		cfg := &config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}
+		cfg.Providers.Amazon.AccountName = "wife"
+
+		svc := NewSyncService(cfg, nil, nil, nil, map[string]ProviderFactory{
+			"amazon": func(ctx context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("stop")
+			},
+		})
+		t.Cleanup(func() { close(release) })
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: false})
+		require.NoError(t, err)
+		<-started
+
+		assert.Equal(t, "wife", <-gotAccount)
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "wife", job.Account)
+		assert.Equal(t, "wife", job.Request.Account)
+
+		_, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		var locked *procguard.LockedError
+		require.ErrorAs(t, lockErr, &locked)
+		assert.Equal(t, "serve:amazon:wife", locked.Holder.Operation)
+
+		require.NoError(t, svc.CancelSync(jobID))
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("target without AccountName resolves to default everywhere", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+		gotAccount := make(chan string, 1)
+		started := make(chan struct{}, 1)
+		release := make(chan struct{})
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, nil, map[string]ProviderFactory{
+			"target": func(ctx context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("stop")
+			},
+		})
+		t.Cleanup(func() { close(release) })
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "target", DryRun: false})
+		require.NoError(t, err)
+		<-started
+
+		assert.Equal(t, "default", <-gotAccount)
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "default", job.Account)
+		assert.Equal(t, "default", job.Request.Account)
+
+		_, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		var locked *procguard.LockedError
+		require.ErrorAs(t, lockErr, &locked)
+		assert.Equal(t, "serve:target:default", locked.Holder.Operation)
+
+		require.NoError(t, svc.CancelSync(jobID))
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("target with configured AccountName resolves configured account", func(t *testing.T) {
+		gotAccount := make(chan string, 1)
+		cfg := &config.Config{}
+		cfg.Providers.Target.AccountName = "wife"
+		svc := NewSyncService(cfg, nil, nil, nil, map[string]ProviderFactory{
+			"target": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount <- account
+				return nil, errors.New("stop")
+			},
+		})
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "target", DryRun: true})
+		require.NoError(t, err)
+		assert.Equal(t, "wife", <-gotAccount)
+
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "wife", job.Account)
+
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("invalid configured AccountName fails fast with ErrInvalidSyncRequest", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Providers.Amazon.AccountName = "../bad"
+		svc := NewSyncService(cfg, nil, nil, nil, map[string]ProviderFactory{
+			"amazon": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				t.Fatal("factory must not be called for invalid configured account")
+				return nil, nil
+			},
+		})
+
+		_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: true})
+		require.ErrorIs(t, err, ErrInvalidSyncRequest)
+		assert.Contains(t, err.Error(), "invalid account name")
+	})
+}
+
 func TestSyncService_DeterministicJobOrdering(t *testing.T) {
 	svc := NewSyncService(nil, nil, nil, nil, nil)
 	base := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)

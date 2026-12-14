@@ -46,13 +46,7 @@ func TargetSessionPath(account string) (string, error) {
 
 // ResolveTargetAccount resolves the Target account from CLI flag, config/env, or "default".
 func ResolveTargetAccount(cfg *config.Config, flagAccount string) string {
-	if strings.TrimSpace(flagAccount) != "" {
-		return strings.TrimSpace(flagAccount)
-	}
-	if cfg != nil && strings.TrimSpace(cfg.Providers.Target.AccountName) != "" {
-		return strings.TrimSpace(cfg.Providers.Target.AccountName)
-	}
-	return "default"
+	return targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, flagAccount)
 }
 
 // ListTargetAccounts returns the sorted account names for saved Target sessions

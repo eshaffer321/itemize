@@ -21,6 +21,36 @@ func IsValidAccountName(account string) bool {
 	return validAccountNamePattern.MatchString(account)
 }
 
+// ResolveDefaultAccount resolves the effective account name for a single-provider
+// operation without performing disk discovery.
+//
+// For amazon, empty account falls back to cfg.Providers.Amazon.AccountName, or ""
+// (preserving ~/.amazon-go/cookies.json / CookieFile distinct from "default").
+// For target, empty account falls back to cfg.Providers.Target.AccountName, or "default".
+// Other providers return strings.TrimSpace(account) verbatim.
+func ResolveDefaultAccount(cfg *config.Config, provider, account string) string {
+	acct := strings.TrimSpace(account)
+	if acct != "" {
+		return acct
+	}
+	switch provider {
+	case ProviderAmazon:
+		if cfg != nil {
+			return strings.TrimSpace(cfg.Providers.Amazon.AccountName)
+		}
+		return ""
+	case ProviderTarget:
+		if cfg != nil {
+			if cfgAcct := strings.TrimSpace(cfg.Providers.Target.AccountName); cfgAcct != "" {
+				return cfgAcct
+			}
+		}
+		return "default"
+	default:
+		return ""
+	}
+}
+
 const (
 	ProviderCostco  = "costco"
 	ProviderWalmart = "walmart"

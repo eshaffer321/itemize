@@ -167,10 +167,10 @@ func newServeProviderFactory(jobBaseLogger func(*config.Config, bool) *slog.Logg
 			return NewCostcoProviderWithLogger(c, jobBaseLogger(c, verbose))
 		},
 		"amazon": func(_ context.Context, c *config.Config, account string, verbose bool) (providers.OrderProvider, error) {
-			return NewAmazonProviderWithLogger(c, jobBaseLogger(c, verbose), account)
+			return NewAmazonProviderExact(c, jobBaseLogger(c, verbose), account)
 		},
 		"target": func(jobCtx context.Context, c *config.Config, account string, verbose bool) (providers.OrderProvider, error) {
-			return NewTargetProviderWithContext(jobCtx, c, jobBaseLogger(c, verbose), ResolveTargetAccount(c, account))
+			return NewTargetProviderWithContext(jobCtx, c, jobBaseLogger(c, verbose), account)
 		},
 		"homedepot": func(_ context.Context, c *config.Config, _ string, verbose bool) (providers.OrderProvider, error) {
 			return NewHomeDepotProviderWithLogger(c, jobBaseLogger(c, verbose))
