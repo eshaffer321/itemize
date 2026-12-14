@@ -50,27 +50,17 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 
 	var req dto.StartSyncRequest
 	if err := dec.Decode(&req); err != nil {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			h.WriteError(w, http.StatusRequestEntityTooLarge, dto.PayloadTooLargeError("request body too large"))
-			return
-		}
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
+		h.writeSyncDecodeError(w, err)
 		return
 	}
 
 	var extra struct{}
 	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		var maxBytesErr *http.MaxBytesError
-		if errors.As(err, &maxBytesErr) {
-			h.WriteError(w, http.StatusRequestEntityTooLarge, dto.PayloadTooLargeError("request body too large"))
-			return
-		}
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
+		h.writeSyncDecodeError(w, err)
 		return
 	}
 
-	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
+	req.Provider = service.NormalizeProvider(req.Provider)
 	req.Account = strings.TrimSpace(req.Account)
 	if req.Provider == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("provider is required"))
@@ -112,6 +102,15 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.WriteJSON(w, http.StatusAccepted, response)
+}
+
+func (h *SyncHandler) writeSyncDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		h.WriteError(w, http.StatusRequestEntityTooLarge, dto.PayloadTooLargeError("request body too large"))
+		return
+	}
+	h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
 }
 
 // GetSyncStatus handles GET /api/sync/{jobId} - gets sync job status.

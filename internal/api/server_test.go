@@ -697,4 +697,29 @@ func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
 		server.Router().ServeHTTP(optRec, optReq)
 		assert.Equal(t, http.StatusNoContent, optRec.Code)
 	})
+
+	t.Run("panicking route through NewServer returns JSON 500 and logs ERROR + status=500", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+		srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), nil, nil, logger)
+		srv.Router().Get("/api/panic-test", func(w http.ResponseWriter, r *http.Request) {
+			panic("router-boom")
+		})
+
+		req := httptest.NewRequest(http.MethodGet, "/api/panic-test", nil)
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.Equal(t, "application/json", rec.Header().Get("Content-Type"))
+		assert.NotContains(t, rec.Body.String(), "router-boom")
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeInternalError, apiErr.Code)
+
+		logOut := buf.String()
+		assert.Contains(t, logOut, `"level":"ERROR"`)
+		assert.Contains(t, logOut, `"msg":"http panic recovered"`)
+		assert.Contains(t, logOut, `"status":500`)
+	})
 }

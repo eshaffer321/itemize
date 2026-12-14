@@ -141,12 +141,17 @@ func NewSyncService(
 	}
 }
 
+// NormalizeProvider returns the canonical lowercase provider identifier.
+func NormalizeProvider(provider string) string {
+	return strings.ToLower(strings.TrimSpace(provider))
+}
+
 // StartSync starts a new sync job asynchronously.
 // Note: The passed context is NOT used as the parent for the background job.
 // Background sync jobs use context.Background() to avoid being cancelled when
 // the HTTP request completes. Use CancelSync() to cancel a running job.
 func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, error) {
-	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
+	req.Provider = NormalizeProvider(req.Provider)
 	req.Account = strings.TrimSpace(req.Account)
 
 	if !s.isValidProvider(req.Provider) {
