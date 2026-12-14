@@ -21,7 +21,13 @@ func newStatsAccumulator(daysBack int, now time.Time) *statsAccumulator {
 	hasCutoff := daysBack > 0
 	if hasCutoff {
 		windowDays = daysBack
-		cutoff = now.UTC().AddDate(0, 0, -daysBack)
+		if daysBack > 365000 {
+			// Avoid int64 overflow in AddDate for huge daysBack values while
+			// preserving hasCutoff so NULL/zero timestamps remain excluded.
+			cutoff = time.Date(1, 1, 1, 0, 0, 0, 0, time.UTC)
+		} else {
+			cutoff = now.UTC().AddDate(0, 0, -daysBack)
+		}
 	}
 	return &statsAccumulator{
 		stats: &Stats{

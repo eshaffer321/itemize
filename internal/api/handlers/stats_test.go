@@ -151,6 +151,15 @@ func TestStatsHandler_Get(t *testing.T) {
 		var resp2 dto.StatsResponse
 		require.NoError(t, json.Unmarshal(rec2.Body.Bytes(), &resp2))
 		assert.Equal(t, 2, resp2.WindowDays)
+
+		// huge days_back does not overflow cutoff
+		reqHuge := httptest.NewRequest(http.MethodGet, "/api/stats?days_back=9223372036854775807", nil)
+		recHuge := httptest.NewRecorder()
+		h.Get(recHuge, reqHuge)
+		require.Equal(t, http.StatusOK, recHuge.Code)
+		var respHuge dto.StatsResponse
+		require.NoError(t, json.Unmarshal(recHuge.Body.Bytes(), &respHuge))
+		assert.Equal(t, 7, respHuge.TotalProcessed)
 	})
 
 	t.Run("invalid days_back returns 400 Bad Request", func(t *testing.T) {

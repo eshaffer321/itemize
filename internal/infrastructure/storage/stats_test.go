@@ -175,6 +175,16 @@ func TestGetStats_Parity(t *testing.T) {
 				assert.Equal(t, 9, sAll.TotalSplits)
 				assert.Equal(t, ProviderStats{Count: 2, SuccessCount: 2, TotalAmount: 150.00}, sAll.ProviderStats["amazon"])
 				assertStatsInvariants(t, sAll)
+
+				// Huge daysBack must not overflow AddDate into a future cutoff
+				for _, huge := range []int{1_000_000_000, math.MaxInt} {
+					sHuge, err := repo.GetStats(huge)
+					require.NoError(t, err)
+					assert.Equal(t, huge, sHuge.WindowDays)
+					assert.Equal(t, 8, sHuge.TotalProcessed)
+					assert.InDelta(t, 230.00, sHuge.TotalAmount, 1e-6)
+					assertStatsInvariants(t, sHuge)
+				}
 			})
 		})
 	}
