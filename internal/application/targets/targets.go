@@ -514,7 +514,7 @@ func resolveAmazonAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		return dedupeStrings(disc.AmazonAccounts), explicitProvider, nil
 	}
 	if explicitProvider {
-		return []string{ResolveDefaultAccount(nil, ProviderAmazon, "")}, true, nil
+		return []string{""}, true, nil
 	}
 	return nil, false, nil
 }

@@ -361,10 +361,7 @@ func createProviderForTarget(ctx context.Context, cfg *config.Config, rootLogger
 	case targets.ProviderAmazon:
 		return NewAmazonProviderExact(cfg, rootLogger, target.Account)
 	case targets.ProviderTarget:
-		acct := target.Account
-		if acct == "" {
-			acct = "default"
-		}
+		acct := targets.ResolveDefaultAccount(cfg, targets.ProviderTarget, target.Account)
 		return NewTargetProviderWithContext(ctx, cfg, rootLogger, acct)
 	default:
 		return nil, fmt.Errorf("unknown provider %q", target.Provider)
