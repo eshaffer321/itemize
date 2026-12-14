@@ -488,4 +488,39 @@ func TestRecoverer(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rec.Code)
 		assert.True(t, rec.Flushed)
 	})
+
+	t.Run("does not write 500 JSON when panic occurs after ResponseController.Flush", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			require.NoError(t, http.NewResponseController(w).Flush())
+			panic("post-flush-panic")
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/flush-panic", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.True(t, rec.Flushed)
+		assert.Empty(t, rec.Body.String())
+		assert.Contains(t, buf.String(), "http panic recovered")
+	})
+
+	t.Run("writes 500 JSON if panic occurs after 103 Early Hints", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := slog.New(slog.NewJSONHandler(&buf, nil))
+
+		h := middleware.Recoverer(logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusEarlyHints)
+			panic("after-early-hints")
+		}))
+
+		req := httptest.NewRequest(http.MethodGet, "/early-hints", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+
+		assert.Contains(t, rec.Body.String(), dto.ErrCodeInternalError)
+	})
 }

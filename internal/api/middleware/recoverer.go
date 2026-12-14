@@ -14,13 +14,20 @@ type recoverResponseWriter struct {
 }
 
 func (rw *recoverResponseWriter) WriteHeader(code int) {
-	rw.wroteHeader = true
+	if code >= 200 || code == http.StatusSwitchingProtocols {
+		rw.wroteHeader = true
+	}
 	rw.ResponseWriter.WriteHeader(code)
 }
 
 func (rw *recoverResponseWriter) Write(b []byte) (int, error) {
 	rw.wroteHeader = true
 	return rw.ResponseWriter.Write(b)
+}
+
+func (rw *recoverResponseWriter) Flush() {
+	rw.wroteHeader = true
+	_ = http.NewResponseController(rw.ResponseWriter).Flush()
 }
 
 func (rw *recoverResponseWriter) Unwrap() http.ResponseWriter {
