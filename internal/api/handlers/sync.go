@@ -3,6 +3,7 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"mime"
 	"net/http"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
 )
+
+const maxSyncRequestBytes = 64 << 10
 
 // SyncHandler handles sync-related HTTP requests.
 type SyncHandler struct {
@@ -36,21 +39,42 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req dto.StartSyncRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if r.Body == nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
 		return
 	}
 
-	req.Provider = strings.TrimSpace(req.Provider)
+	r.Body = http.MaxBytesReader(w, r.Body, maxSyncRequestBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	var req dto.StartSyncRequest
+	if err := dec.Decode(&req); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			h.WriteError(w, http.StatusRequestEntityTooLarge, dto.PayloadTooLargeError("request body too large"))
+			return
+		}
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
+		return
+	}
+
+	var extra struct{}
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			h.WriteError(w, http.StatusRequestEntityTooLarge, dto.PayloadTooLargeError("request body too large"))
+			return
+		}
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
+		return
+	}
+
+	req.Provider = strings.ToLower(strings.TrimSpace(req.Provider))
 	req.Account = strings.TrimSpace(req.Account)
 	if req.Provider == "" {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("provider is required"))
 		return
-	}
-
-	if req.LookbackDays <= 0 {
-		req.LookbackDays = 14
 	}
 
 	serviceReq := service.SyncRequest{

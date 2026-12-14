@@ -98,3 +98,34 @@ func TestEscapeLikePattern(t *testing.T) {
 	assert.Equal(t, `plain`, escapeLikePattern(`plain`))
 	assert.Equal(t, `a\_b\%c\\d`, escapeLikePattern(`a_b%c\d`))
 }
+
+func TestMockRepository_NegativeOffsetAndLedgerLimitClamping(t *testing.T) {
+	repo := NewMockRepository()
+	require.NoError(t, repo.SaveRecord(&ProcessingRecord{
+		OrderID:  "ORD-1",
+		Provider: "walmart",
+		Status:   "success",
+	}))
+	err := repo.SaveLedger(&OrderLedger{
+		OrderID:     "ORD-1",
+		Provider:    "walmart",
+		LedgerState: LedgerStateCharged,
+	})
+	require.NoError(t, err)
+
+	ordRes, err := repo.ListOrders(OrderFilters{Limit: -5, Offset: -5})
+	require.NoError(t, err)
+	assert.Equal(t, 50, ordRes.Limit)
+	assert.Equal(t, 0, ordRes.Offset)
+	assert.Len(t, ordRes.Orders, 1)
+
+	ledRes, err := repo.ListLedgers(LedgerFilters{Limit: -1, Offset: -5})
+	require.NoError(t, err)
+	assert.Equal(t, 50, ledRes.Limit)
+	assert.Equal(t, 0, ledRes.Offset)
+	assert.Len(t, ledRes.Ledgers, 1)
+
+	ledMax, err := repo.ListLedgers(LedgerFilters{Limit: 1000})
+	require.NoError(t, err)
+	assert.Equal(t, 500, ledMax.Limit)
+}

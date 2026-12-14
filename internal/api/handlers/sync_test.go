@@ -337,3 +337,191 @@ func TestSyncHandler_CrossProcessLockConflictReturns409AndAllowsDryRun(t *testin
 		return len(svc.ListActiveSyncJobs()) == 0
 	}, time.Second, 10*time.Millisecond)
 }
+
+func TestSyncHandler_RequestValidationHardening(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("intentional test stop")
+		},
+		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return nil, errors.New("intentional test stop")
+		},
+	})
+	h := NewSyncHandler(svc)
+	t.Cleanup(func() { close(release) })
+
+	t.Run("rejects unknown fields, trailing tokens, empty body, and nil body with 400", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+			nilB bool
+		}{
+			{name: "nil body", nilB: true},
+			{name: "empty body", body: ``},
+			{name: "unknown field", body: `{"provider":"costco","days":7}`},
+			{name: "second JSON object", body: `{"provider":"costco"}{"extra":1}`},
+			{name: "trailing null", body: `{"provider":"costco"} null`},
+			{name: "trailing junk", body: `{"provider":"costco"} junk`},
+			{name: "negative lookback_days", body: `{"provider":"costco","lookback_days":-1}`},
+			{name: "excessive lookback_days", body: `{"provider":"costco","lookback_days":366}`},
+			{name: "negative max_orders", body: `{"provider":"costco","max_orders":-5}`},
+			{name: "excessive max_orders", body: `{"provider":"costco","max_orders":1001}`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var req *http.Request
+				if tc.nilB {
+					req = httptest.NewRequest(http.MethodPost, "/api/sync", nil)
+					req.Body = nil
+				} else {
+					req = httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(tc.body))
+				}
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+
+				h.StartSync(rec, req)
+
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				var apiErr dto.APIError
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+				assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+			})
+		}
+	})
+
+	t.Run("rejects oversized body and oversized trailing payload with 413", func(t *testing.T) {
+		large := `{"provider":"costco","order_id":"` + string(bytes.Repeat([]byte("a"), 2<<20)) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(large))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.StartSync(rec, req)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, "payload_too_large", apiErr.Code)
+
+		trailing := `{"provider":"costco"}` + string(bytes.Repeat([]byte(" "), (64<<10)+10))
+		req2 := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(trailing))
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		h.StartSync(rec2, req2)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, rec2.Code)
+		var apiErr2 dto.APIError
+		require.NoError(t, json.NewDecoder(rec2.Body).Decode(&apiErr2))
+		assert.Equal(t, "payload_too_large", apiErr2.Code)
+	})
+
+	t.Run("normalizes provider case and shares lock key", func(t *testing.T) {
+		req1 := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"Walmart","dry_run":true}`))
+		req1.Header.Set("Content-Type", "application/json")
+		rec1 := httptest.NewRecorder()
+		h.StartSync(rec1, req1)
+		require.Equal(t, http.StatusAccepted, rec1.Code)
+
+		var resp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(rec1.Body).Decode(&resp))
+		assert.Equal(t, "walmart", resp.Provider)
+		<-started
+
+		req2 := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		h.StartSync(rec2, req2)
+		assert.Equal(t, http.StatusConflict, rec2.Code)
+	})
+}
+
+func TestSyncHandler_ListActiveAndAllSyncs(t *testing.T) {
+	t.Run("empty lists return [] not null", func(t *testing.T) {
+		svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{})
+		h := NewSyncHandler(svc)
+
+		activeRec := httptest.NewRecorder()
+		h.ListActiveSyncs(activeRec, httptest.NewRequest(http.MethodGet, "/api/sync/active", nil))
+		require.Equal(t, http.StatusOK, activeRec.Code)
+		assert.Contains(t, activeRec.Body.String(), `"jobs":[]`)
+
+		allRec := httptest.NewRecorder()
+		h.ListAllSyncs(allRec, httptest.NewRequest(http.MethodGet, "/api/sync", nil))
+		require.Equal(t, http.StatusOK, allRec.Code)
+		assert.Contains(t, allRec.Body.String(), `"jobs":[]`)
+	})
+
+	t.Run("lists active vs failed jobs with CompletedAt and Error projection", func(t *testing.T) {
+		walmartStarted := make(chan struct{}, 1)
+		releaseWalmart := make(chan struct{})
+		svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				walmartStarted <- struct{}{}
+				select {
+				case <-releaseWalmart:
+				case <-ctx.Done():
+				}
+				return nil, errors.New("walmart stopped")
+			},
+			"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				return nil, errors.New("costco boom")
+			},
+		})
+		h := NewSyncHandler(svc)
+		t.Cleanup(func() {
+			select {
+			case <-releaseWalmart:
+			default:
+				close(releaseWalmart)
+			}
+		})
+
+		costcoID, err := svc.StartSync(context.Background(), service.SyncRequest{Provider: "costco", DryRun: true})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			j, err := svc.GetSyncJob(costcoID)
+			return err == nil && j.Status == service.StatusFailed
+		}, time.Second, 10*time.Millisecond)
+
+		walmartID, err := svc.StartSync(context.Background(), service.SyncRequest{Provider: "walmart", DryRun: true})
+		require.NoError(t, err)
+		<-walmartStarted
+
+		activeRec := httptest.NewRecorder()
+		h.ListActiveSyncs(activeRec, httptest.NewRequest(http.MethodGet, "/api/sync/active", nil))
+		require.Equal(t, http.StatusOK, activeRec.Code)
+		var activeResp dto.ActiveSyncsResponse
+		require.NoError(t, json.NewDecoder(activeRec.Body).Decode(&activeResp))
+		assert.Equal(t, 1, activeResp.Count)
+		require.Len(t, activeResp.Jobs, 1)
+		assert.Equal(t, walmartID, activeResp.Jobs[0].JobID)
+		assert.Nil(t, activeResp.Jobs[0].CompletedAt)
+
+		allRec := httptest.NewRecorder()
+		h.ListAllSyncs(allRec, httptest.NewRequest(http.MethodGet, "/api/sync", nil))
+		require.Equal(t, http.StatusOK, allRec.Code)
+		var allResp dto.AllSyncsResponse
+		require.NoError(t, json.NewDecoder(allRec.Body).Decode(&allResp))
+		assert.Equal(t, 2, allResp.Count)
+		require.Len(t, allResp.Jobs, 2)
+
+		byID := make(map[string]dto.SyncJobResponse, len(allResp.Jobs))
+		for _, j := range allResp.Jobs {
+			byID[j.JobID] = j
+		}
+		assert.Contains(t, byID, walmartID)
+		require.Contains(t, byID, costcoID)
+		assert.NotNil(t, byID[costcoID].CompletedAt)
+		require.NotNil(t, byID[costcoID].Error)
+		assert.Contains(t, *byID[costcoID].Error, "costco boom")
+
+		close(releaseWalmart)
+		require.Eventually(t, func() bool {
+			return len(svc.ListActiveSyncJobs()) == 0
+		}, time.Second, 10*time.Millisecond)
+	})
+}

@@ -235,6 +235,68 @@ func TestOrdersHandler_Get(t *testing.T) {
 	})
 }
 
+func TestOrdersHandler_List_QueryParamHardening(t *testing.T) {
+	t.Run("clamps negative offset and limit", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		repo.AddRecord(&storage.ProcessingRecord{
+			OrderID:    "ORDER-1",
+			Provider:   "walmart",
+			OrderTotal: 10.00,
+			Status:     "success",
+		})
+		handler := handlers.NewOrdersHandler(repo)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/orders?limit=-5&offset=-5", nil)
+		rec := httptest.NewRecorder()
+
+		handler.List(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var response dto.OrderListResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
+		assert.Equal(t, 0, response.Offset)
+		assert.Equal(t, 50, response.Limit)
+		assert.Len(t, response.Orders, 1)
+	})
+
+	t.Run("invalid order_desc preserves default DESC sorting", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		repo.AddRecord(&storage.ProcessingRecord{OrderID: "LOW", Provider: "walmart", OrderTotal: 10.00})
+		repo.AddRecord(&storage.ProcessingRecord{OrderID: "HIGH", Provider: "walmart", OrderTotal: 99.00})
+		handler := handlers.NewOrdersHandler(repo)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/orders?order_by=total&order_desc=garbage", nil)
+		rec := httptest.NewRecorder()
+
+		handler.List(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var response dto.OrderListResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
+		require.Len(t, response.Orders, 2)
+		assert.Equal(t, "HIGH", response.Orders[0].OrderID)
+		assert.Equal(t, "LOW", response.Orders[1].OrderID)
+	})
+
+	t.Run("uppercase order_desc=TRUE preserves DESC sorting", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		repo.AddRecord(&storage.ProcessingRecord{OrderID: "LOW", Provider: "walmart", OrderTotal: 10.00})
+		repo.AddRecord(&storage.ProcessingRecord{OrderID: "HIGH", Provider: "walmart", OrderTotal: 99.00})
+		handler := handlers.NewOrdersHandler(repo)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/orders?order_by=total&order_desc=TRUE", nil)
+		rec := httptest.NewRecorder()
+
+		handler.List(rec, req)
+
+		assert.Equal(t, http.StatusOK, rec.Code)
+		var response dto.OrderListResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
+		require.Len(t, response.Orders, 2)
+		assert.Equal(t, "HIGH", response.Orders[0].OrderID)
+	})
+}
+
 // Helper to set chi URL param in context
 func setChiURLParam(ctx context.Context, key, value string) context.Context {
 	rctx := chi.NewRouteContext()

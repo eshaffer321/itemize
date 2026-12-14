@@ -322,6 +322,18 @@ func TestStorage_ListLedgers(t *testing.T) {
 	if result.TotalCount != 4 {
 		t.Errorf("expected total count 4, got %d", result.TotalCount)
 	}
+
+	// Negative offset and limit clamping
+	result, err = s.ListLedgers(LedgerFilters{Limit: -1, Offset: -5})
+	if err != nil {
+		t.Fatalf("failed to list with negative offset: %v", err)
+	}
+	if result.Offset != 0 {
+		t.Errorf("expected clamped offset 0, got %d", result.Offset)
+	}
+	if result.Limit != 50 {
+		t.Errorf("expected clamped limit 50, got %d", result.Limit)
+	}
 }
 
 func TestStorage_ListLedgers_CaseInsensitiveProvider(t *testing.T) {

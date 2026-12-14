@@ -73,7 +73,7 @@ internal/
 ### 1. Entry Points (`internal/cli/`, `internal/api/`)
 
 - **`internal/cli/`** — Command router (`router.go`), flag parsing (`flags.go`, `usage.go`), provider construction (`providers.go`), interactive review prompts (`review.go`), and human/JSON output (`output.go`, `json_output.go`).
-- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService` and `infrastructure/storage`, with loopback-only CSRF/CORS enforcement (`middleware/cors.go`) and structured request logging (`middleware/logging.go`).
+- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService` and `infrastructure/storage`, with loopback-only CSRF/CORS enforcement (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`).
 
 ### 2. Application Layer (`internal/application/`)
 

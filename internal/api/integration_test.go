@@ -655,3 +655,81 @@ func TestAPI_Integration_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
 		assert.Len(t, list.Ledgers, 2, "provider=%s", provider)
 	}
 }
+
+func TestAPI_Integration_ValidationAndJSONErrors(t *testing.T) {
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:    "SQLITE-LOW",
+		Provider:   "walmart",
+		OrderDate:  time.Now().UTC(),
+		OrderTotal: 12.34,
+		Status:     "success",
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:    "SQLITE-HIGH",
+		Provider:   "walmart",
+		OrderDate:  time.Now().UTC(),
+		OrderTotal: 99.99,
+		Status:     "success",
+	}))
+	require.NoError(t, store.SaveLedger(&storage.OrderLedger{
+		OrderID:     "SQLITE-HIGH",
+		Provider:    "walmart",
+		FetchedAt:   time.Now().UTC(),
+		LedgerState: storage.LedgerStateCharged,
+	}))
+
+	t.Run("real SQLite clamps negative offset/limit and preserves DESC on invalid order_desc", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/orders?limit=-5&offset=-5")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		var ordersResp dto.OrderListResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&ordersResp))
+		assert.Equal(t, 0, ordersResp.Offset)
+		assert.Equal(t, 50, ordersResp.Limit)
+		assert.Len(t, ordersResp.Orders, 2)
+
+		respSort, err := http.Get(ts.URL + "/api/orders?order_by=total&order_desc=garbage")
+		require.NoError(t, err)
+		defer respSort.Body.Close()
+		require.Equal(t, http.StatusOK, respSort.StatusCode)
+		var sortedResp dto.OrderListResponse
+		require.NoError(t, json.NewDecoder(respSort.Body).Decode(&sortedResp))
+		require.Len(t, sortedResp.Orders, 2)
+		assert.Equal(t, "SQLITE-HIGH", sortedResp.Orders[0].OrderID)
+		assert.Equal(t, "SQLITE-LOW", sortedResp.Orders[1].OrderID)
+
+		respLedgers, err := http.Get(ts.URL + "/api/ledgers?limit=-1&offset=-5")
+		require.NoError(t, err)
+		defer respLedgers.Body.Close()
+		require.Equal(t, http.StatusOK, respLedgers.StatusCode)
+		var ledgersResp dto.LedgerListResponse
+		require.NoError(t, json.NewDecoder(respLedgers.Body).Decode(&ledgersResp))
+		assert.Equal(t, 0, ledgersResp.Offset)
+		assert.Equal(t, 50, ledgersResp.Limit)
+		assert.Len(t, ledgersResp.Ledgers, 1)
+	})
+
+	t.Run("unknown routes and disallowed methods return JSON APIError", func(t *testing.T) {
+		resp404, err := http.Get(ts.URL + "/api/does-not-exist")
+		require.NoError(t, err)
+		defer resp404.Body.Close()
+		assert.Equal(t, http.StatusNotFound, resp404.StatusCode)
+		assert.Equal(t, "application/json", resp404.Header.Get("Content-Type"))
+		var err404 dto.APIError
+		require.NoError(t, json.NewDecoder(resp404.Body).Decode(&err404))
+		assert.Equal(t, dto.ErrCodeNotFound, err404.Code)
+
+		resp405, err := http.Post(ts.URL+"/api/orders", "application/json", nil)
+		require.NoError(t, err)
+		defer resp405.Body.Close()
+		assert.Equal(t, http.StatusMethodNotAllowed, resp405.StatusCode)
+		assert.Equal(t, "application/json", resp405.Header.Get("Content-Type"))
+		var err405 dto.APIError
+		require.NoError(t, json.NewDecoder(resp405.Body).Decode(&err405))
+		assert.Equal(t, dto.ErrCodeMethodNotAllowed, err405.Code)
+	})
+}

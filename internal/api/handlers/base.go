@@ -3,6 +3,7 @@ package handlers
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -43,9 +44,13 @@ func ParseIntParam(r *http.Request, name string, defaultVal int) int {
 
 // ParseBoolParam parses a boolean query parameter with a default value.
 func ParseBoolParam(r *http.Request, name string, defaultVal bool) bool {
-	val := r.URL.Query().Get(name)
+	val := strings.TrimSpace(r.URL.Query().Get(name))
 	if val == "" {
 		return defaultVal
 	}
-	return val == "true" || val == "1"
+	parsed, err := strconv.ParseBool(val)
+	if err != nil {
+		return defaultVal
+	}
+	return parsed
 }

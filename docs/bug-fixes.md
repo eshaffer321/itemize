@@ -12,6 +12,20 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-14: API request validation, JSON 404/405/panic responses, and handler coverage (issue #290)
+
+**Description:** Live fuzzing of `itemize serve` exposed five API robustness and coverage gaps: negative `offset` was echoed as `200 OK` (and panicked `MockRepository.ListOrders`/`ListLedgers` on negative slice indexing); `ParseBoolParam` treated any non-empty value other than `"true"`/`"1"` as `false` (flipping `order_desc=garbage` or `order_desc=TRUE` from `DESC` to `ASC`); `POST /api/sync` lacked a body-size cap, `DisallowUnknownFields()`, trailing-token EOF checks, bounds on `lookback_days`/`max_orders`, and case-insensitive provider normalization; unknown routes and wrong HTTP methods returned non-JSON 404/405 responses and handler panics were unrecovered; and `internal/api/handlers` coverage was 67.6% (below the 80% target).
+
+**Test Case:** `internal/api/handlers/base_test.go` (`TestParseBoolParam`), `internal/api/handlers/orders_test.go` (`TestOrdersHandler_List_QueryParamHardening`), `internal/infrastructure/storage/mock_list_orders_test.go` (`TestMockRepository_NegativeOffsetAndLedgerLimitClamping`), `internal/infrastructure/storage/storage_test.go` (`TestStorage_ListOrders/clamps_negative_offset`), `internal/infrastructure/storage/ledger_test.go` (`TestStorage_ListLedgers`), `internal/api/handlers/sync_test.go` (`TestSyncHandler_RequestValidationHardening`, `TestSyncHandler_ListActiveAndAllSyncs`), `internal/application/service/sync_service_test.go` (`TestSyncService_StartSync_ValidationAndNormalization`), `internal/api/handlers/ledgers_test.go`, `internal/api/middleware/middleware_test.go` (`TestRecoverer`), `internal/api/server_test.go` (`TestServer_JSONNotFoundAndMethodNotAllowed`), and `internal/api/integration_test.go` (`TestAPI_Integration_ValidationAndJSONErrors`).
+
+**Root Cause:** `ParseBoolParam` used a naive `val == "true" || val == "1"` check; `OrdersHandler.List`, `LedgersHandler.List`, `Storage`, and `MockRepository` did not clamp negative `offset` (and `MockRepository.ListLedgers` lacked `limit < 0`/`> 500` clamping); `SyncHandler.StartSync` decoded `r.Body` without `MaxBytesReader`, `DisallowUnknownFields`, or trailing-token checks and overwrote negative `LookbackDays` before service validation; and `chi` had no JSON `NotFound`, `MethodNotAllowed`, or panic-recovery middleware.
+
+**Fix Applied:** Refactored `ParseBoolParam` to trim whitespace and use `strconv.ParseBool`, preserving `defaultVal` on invalid input; clamped `offset < 0` to `0` across handlers and storage (and `limit` in `MockRepository.ListLedgers`); added `http.MaxBytesReader` (64 KiB, `413 payload_too_large`), `DisallowUnknownFields()`, and trailing `io.EOF` checks in `SyncHandler.StartSync`, and centralized provider lowercasing plus `LookbackDays` (`1..365`, `0 -> 14`) and `MaxOrders` (`0..1000`) bounds in `SyncService.StartSync`; added `middleware.Recoverer(logger)` (with `Unwrap()` on `responseWriter` and `http.ErrAbortHandler` re-panic) and JSON `NotFound`/`MethodNotAllowed` handlers on the `chi` router; and added `ledgers_test.go` and `ListActiveSyncs`/`ListAllSyncs` tests, raising `internal/api/handlers` coverage above 80%.
+
+**Reference:** #290.
+
+---
+
 ### 2026-12-13: Shifted API timestamps, `/api/items/search` 500/wildcards/whitespace, and case-sensitive ledger provider filter (issue #288)
 
 **Description:** Three data and query defects discovered during live QA of `itemize serve` read endpoints:

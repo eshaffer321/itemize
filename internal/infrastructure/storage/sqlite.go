@@ -1087,6 +1087,9 @@ func (s *Storage) ListOrders(filters OrderFilters) (*OrderListResult, error) {
 	if filters.Limit > 500 {
 		filters.Limit = 500
 	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
+	}
 	if filters.OrderBy == "" {
 		filters.OrderBy = "processed_at"
 	}
@@ -1704,6 +1707,9 @@ func (s *Storage) ListLedgers(filters LedgerFilters) (*LedgerListResult, error) 
 	}
 	if filters.Limit > 500 {
 		filters.Limit = 500
+	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
 	}
 
 	// Build WHERE clause

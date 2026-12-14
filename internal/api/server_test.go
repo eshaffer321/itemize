@@ -638,3 +638,63 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, evilResp.StatusCode)
 	})
 }
+
+func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
+	t.Run("404 on unknown root and api routes returns JSON dto.APIError", func(t *testing.T) {
+		server, _ := newTestServer(t)
+
+		for _, path := range []string{"/does-not-exist", "/api/does-not-exist"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			server.Router().ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusNotFound, rec.Code, "path=%s", path)
+			assert.Equal(t, "application/json", rec.Header().Get("Content-Type"), "path=%s", path)
+
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr), "path=%s", path)
+			assert.Equal(t, dto.ErrCodeNotFound, apiErr.Code)
+			assert.Equal(t, "route not found", apiErr.Message)
+		}
+	})
+
+	t.Run("405 on disallowed methods returns JSON dto.APIError while CORS 403 and OPTIONS 204 remain intact", func(t *testing.T) {
+		server, _ := newTestServer(t)
+
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodPost, "/api/orders"},
+			{http.MethodPut, "/api/stats"},
+			{http.MethodPost, "/health"},
+		} {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			server.Router().ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, "%s %s", tc.method, tc.path)
+			assert.Equal(t, "application/json", rec.Header().Get("Content-Type"), "%s %s", tc.method, tc.path)
+
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr), "%s %s", tc.method, tc.path)
+			assert.Equal(t, dto.ErrCodeMethodNotAllowed, apiErr.Code)
+			assert.Equal(t, "method not allowed", apiErr.Message)
+		}
+
+		// Disallowed Origin on POST /api/orders still returns 403 from CORS middleware.
+		corsReq := httptest.NewRequest(http.MethodPost, "/api/orders", nil)
+		corsReq.Header.Set("Origin", "https://evil.example")
+		corsRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(corsRec, corsReq)
+		assert.Equal(t, http.StatusForbidden, corsRec.Code)
+
+		// OPTIONS /api/orders still returns 204.
+		optReq := httptest.NewRequest(http.MethodOptions, "/api/orders", nil)
+		optReq.Header.Set("Origin", "http://localhost:3000")
+		optReq.Header.Set("Access-Control-Request-Method", http.MethodGet)
+		optRec := httptest.NewRecorder()
+		server.Router().ServeHTTP(optRec, optReq)
+		assert.Equal(t, http.StatusNoContent, optRec.Code)
+	})
+}
