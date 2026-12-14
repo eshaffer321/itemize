@@ -4,6 +4,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,10 +12,12 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/owners"
+	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -80,6 +83,50 @@ type StorageStatus struct {
 	PendingUnmatched int
 	StaleUnmatched   int
 	OldestStaleDays  int
+}
+
+// CheckStorageRepo inspects an already-open storage.Repository for category
+// cache and unmatched-order health without reopening SQLite or re-running
+// migrations.
+func CheckStorageRepo(repo storage.Repository, cfg *config.Config) (StorageStatus, error) {
+	if repo == nil {
+		return StorageStatus{}, errors.New("storage repository not configured")
+	}
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	entries, err := repo.ListCachedCategories("", 0)
+	if err != nil {
+		return StorageStatus{}, err
+	}
+	openUnmatched, err := repo.ListUnmatchedOrders(storage.UnmatchedFilter{
+		State: storage.UnmatchedStateOpen,
+	})
+	if err != nil {
+		return StorageStatus{}, err
+	}
+	now := time.Now().UTC()
+	pendingCount := 0
+	staleCount := 0
+	oldestStaleDays := 0
+	for _, u := range openUnmatched {
+		if appsync.IsOrderStale(u.OrderDate, now) {
+			staleCount++
+			if age := appsync.OrderAgeDays(u.OrderDate, now); age > oldestStaleDays {
+				oldestStaleDays = age
+			}
+		} else {
+			pendingCount++
+		}
+	}
+	return StorageStatus{
+		DatabasePath:     cfg.Storage.DatabasePath,
+		CachedItems:      len(entries),
+		CacheEnabled:     cfg.Categorizer.IsCacheEnabled(),
+		PendingUnmatched: pendingCount,
+		StaleUnmatched:   staleCount,
+		OldestStaleDays:  oldestStaleDays,
+	}, nil
 }
 
 // MonarchStatus summarizes Monarch connectivity, credential provenance, and category eligibility.
@@ -251,7 +298,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Repo
 					}
 					return CheckResult{
 						Group:  GroupProviders,
-						Key:    targetKey(s.Provider, s.Account),
+						Key:    targets.TargetKey(s.Provider, s.Account),
 						Name:   s.DisplayName,
 						Status: StatusSkip,
 						Detail: detail,
@@ -427,7 +474,7 @@ func runMonarchCheck(
 		var invalidOwners []string
 		for _, entry := range configuredOwners {
 			if _, err := owners.Resolve(entry.Owner, st.Household); err != nil {
-				key := targetKey(entry.Provider, entry.Account)
+				key := targets.TargetKey(entry.Provider, entry.Account)
 				invalidOwners = append(invalidOwners, fmt.Sprintf("%s=%q", key, entry.Owner))
 			}
 		}
@@ -630,7 +677,7 @@ func runProviderCheck(
 	started := time.Now()
 	res := CheckResult{
 		Group: GroupProviders,
-		Key:   targetKey(target.Provider, target.Account),
+		Key:   targets.TargetKey(target.Provider, target.Account),
 		Name:  target.DisplayName,
 	}
 
@@ -640,7 +687,7 @@ func runProviderCheck(
 		if res.Detail == "" {
 			res.Detail = "credentials not found"
 		}
-		res.Fix = targets.FixCommand(target.Provider, target.Account, fixCookieFile(cfg, target.Provider))
+		res.Fix = targets.FixCommand(target.Provider, target.Account, targets.FixCookieFile(cfg, target.Provider))
 		res.DurationMs = time.Since(started).Milliseconds()
 		return res
 	}
@@ -672,7 +719,7 @@ func runProviderCheck(
 	res.Detail = outcome.Detail
 	res.Fix = outcome.Fix
 	if res.Status == StatusFail && res.Fix == "" {
-		res.Fix = targets.FixCommand(target.Provider, target.Account, fixCookieFile(cfg, target.Provider))
+		res.Fix = targets.FixCommand(target.Provider, target.Account, targets.FixCookieFile(cfg, target.Provider))
 	}
 	res.DurationMs = time.Since(started).Milliseconds()
 	return res
@@ -708,22 +755,6 @@ func annotateAmazonShadowDefault(res *CheckResult) {
 		res.Status = StatusWarn
 	}
 	res.Fix = "remove stale ~/.amazon-go/cookies.json"
-}
-
-// fixCookieFile returns the configured cookie-file override relevant to a
-// provider's fix hint.
-func fixCookieFile(cfg *config.Config, provider string) string {
-	if provider == targets.ProviderHomeDepot {
-		return cfg.Providers.HomeDepot.CookieFile
-	}
-	return cfg.Providers.Amazon.CookieFile
-}
-
-func targetKey(provider, account string) string {
-	if account == "" {
-		return provider
-	}
-	return provider + ":" + account
 }
 
 func conciseErr(err error, timeout time.Duration) string {

@@ -19,9 +19,13 @@ const (
 	ErrCodeBadRequest           = "bad_request"
 	ErrCodeForbidden            = "forbidden"
 	ErrCodeUnauthorized         = "unauthorized"
+	ErrCodeConflict             = "conflict"
 	ErrCodeUnsupportedMediaType = "unsupported_media_type"
 	ErrCodePayloadTooLarge      = "payload_too_large"
 	ErrCodeInternalError        = "internal_error"
+	ErrCodeBadGateway           = "bad_gateway"
+	ErrCodeMonarchAuthFailed    = "monarch_auth_failed"
+	ErrCodeServiceUnavailable   = "service_unavailable"
 	ErrCodeValidation           = "validation_error"
 )
 
@@ -63,6 +67,11 @@ func UnauthorizedError(message string) APIError {
 	return NewAPIError(ErrCodeUnauthorized, message)
 }
 
+// ConflictError creates a conflict (409) error response.
+func ConflictError(message string) APIError {
+	return NewAPIError(ErrCodeConflict, message)
+}
+
 // UnsupportedMediaTypeError creates an unsupported media type error response.
 func UnsupportedMediaTypeError(message string) APIError {
 	return NewAPIError(ErrCodeUnsupportedMediaType, message)
@@ -71,6 +80,26 @@ func UnsupportedMediaTypeError(message string) APIError {
 // InternalError creates an internal server error response.
 func InternalError() APIError {
 	return NewAPIError(ErrCodeInternalError, "an internal error occurred")
+}
+
+// BadGatewayError creates a bad gateway (502) error response for upstream failures.
+func BadGatewayError(message string) APIError {
+	return NewAPIError(ErrCodeBadGateway, message)
+}
+
+// MonarchAuthFailedError creates a bad gateway (502) error response for
+// upstream Monarch authentication or expired-session failures. Intentionally
+// distinct from 401 Unauthorized (local API bearer auth).
+func MonarchAuthFailedError(message string) APIError {
+	if message == "" {
+		message = "Monarch session expired or rejected; reconnect Monarch and try again"
+	}
+	return NewAPIError(ErrCodeMonarchAuthFailed, message)
+}
+
+// ServiceUnavailableError creates a service unavailable (503) error response.
+func ServiceUnavailableError(message string) APIError {
+	return NewAPIError(ErrCodeServiceUnavailable, message)
 }
 
 // ValidationError creates a validation error response.

@@ -410,11 +410,5 @@ func DiscoverTargets(cfg *config.Config) (targets.Discovery, error) {
 // providerCookieFile returns the configured cookie file for provider's fix
 // hints: Home Depot has its own cookie_file; every other hint uses Amazon's.
 func providerCookieFile(cfg *config.Config, provider string) string {
-	if cfg == nil {
-		return ""
-	}
-	if provider == targets.ProviderHomeDepot {
-		return cfg.Providers.HomeDepot.CookieFile
-	}
-	return cfg.Providers.Amazon.CookieFile
+	return targets.FixCookieFile(cfg, provider)
 }

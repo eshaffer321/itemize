@@ -12,6 +12,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -693,5 +694,69 @@ func TestRun_MonarchCredentialProvenanceShadowWarningAndFixHints(t *testing.T) {
 		assert.Contains(t, report.Checks[0].Detail, "saved session expired (offline)")
 		assert.Contains(t, report.Checks[0].Detail, "source: keyring")
 		assert.Contains(t, report.Checks[0].Fix, "itemize connect monarch")
+	})
+}
+
+func TestCheckStorageRepo(t *testing.T) {
+	t.Run("rejects nil repository", func(t *testing.T) {
+		_, err := CheckStorageRepo(nil, &config.Config{})
+		require.Error(t, err)
+	})
+
+	t.Run("counts cached items, pending unmatched, and stale unmatched without reopening SQLite", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		now := time.Now().UTC()
+
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "organic milk",
+			ItemName:     "Organic Milk",
+			CategoryID:   "cat-1",
+			CategoryName: "Groceries",
+			Source:       "user",
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "RECENT-1",
+			Provider:   "walmart",
+			OrderDate:  now.AddDate(0, 0, -2),
+			OrderTotal: 25.00,
+			Reason:     "bank feed lag",
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "STALE-1",
+			Provider:   "costco",
+			OrderDate:  now.AddDate(0, 0, -10),
+			OrderTotal: 80.00,
+			Reason:     "no match",
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "DISMISSED-1",
+			Provider:   "costco",
+			OrderDate:  now.AddDate(0, 0, -20),
+			OrderTotal: 40.00,
+			Reason:     "no match",
+		}))
+		_, err := repo.DismissUnmatchedOrder("DISMISSED-1", "cash", now)
+		require.NoError(t, err)
+
+		cacheDisabled := false
+		cfg := &config.Config{
+			Storage:     config.StorageConfig{DatabasePath: "monarch_sync.db"},
+			Categorizer: config.CategorizerConfig{CacheEnabled: &cacheDisabled},
+		}
+
+		st, err := CheckStorageRepo(repo, cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "monarch_sync.db", st.DatabasePath)
+		assert.Equal(t, 1, st.CachedItems)
+		assert.False(t, st.CacheEnabled)
+		assert.Equal(t, 1, st.PendingUnmatched)
+		assert.Equal(t, 1, st.StaleUnmatched)
+		assert.GreaterOrEqual(t, st.OldestStaleDays, 9)
+
+		// Nil config defaults cleanly (cache enabled by default).
+		stNilCfg, err := CheckStorageRepo(repo, nil)
+		require.NoError(t, err)
+		assert.True(t, stNilCfg.CacheEnabled)
+		assert.Equal(t, 1, stNilCfg.CachedItems)
 	})
 }

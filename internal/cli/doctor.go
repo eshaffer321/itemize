@@ -124,39 +124,7 @@ func doctorDepsWithLocalProbe(baseLogger *slog.Logger, probeOpts localprobe.Opti
 				return doctor.StorageStatus{}, err
 			}
 			defer func() { _ = store.Close() }()
-
-			entries, err := store.ListCachedCategories("", 0)
-			if err != nil {
-				return doctor.StorageStatus{}, err
-			}
-			openUnmatched, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{
-				State: storage.UnmatchedStateOpen,
-			})
-			if err != nil {
-				return doctor.StorageStatus{}, err
-			}
-			now := time.Now().UTC()
-			pendingCount := 0
-			staleCount := 0
-			oldestStaleDays := 0
-			for _, u := range openUnmatched {
-				if sync.IsOrderStale(u.OrderDate, now) {
-					staleCount++
-					if age := sync.OrderAgeDays(u.OrderDate, now); age > oldestStaleDays {
-						oldestStaleDays = age
-					}
-				} else {
-					pendingCount++
-				}
-			}
-			return doctor.StorageStatus{
-				DatabasePath:     cfg.Storage.DatabasePath,
-				CachedItems:      len(entries),
-				CacheEnabled:     cfg.Categorizer.IsCacheEnabled(),
-				PendingUnmatched: pendingCount,
-				StaleUnmatched:   staleCount,
-				OldestStaleDays:  oldestStaleDays,
-			}, nil
+			return doctor.CheckStorageRepo(store, cfg)
 		},
 		CheckMonarch: func(ctx context.Context, cfg *config.Config, offline bool) (doctor.MonarchStatus, error) {
 			return checkMonarchDoctorWithStore(ctx, cfg, credentials.DefaultStore(baseLogger), offline, baseLogger)

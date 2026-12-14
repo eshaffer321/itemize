@@ -305,3 +305,38 @@ func TestResolveDefaultAccount(t *testing.T) {
 		assert.Equal(t, "extra", config.ResolveDefaultAccount(&config.Config{}, ProviderCostco, " extra "))
 	})
 }
+
+func TestProviderHelpers(t *testing.T) {
+	assert.True(t, SupportsAccounts(ProviderAmazon))
+	assert.True(t, SupportsAccounts(ProviderTarget))
+	assert.False(t, SupportsAccounts(ProviderCostco))
+	assert.False(t, SupportsAccounts(ProviderWalmart))
+	assert.False(t, SupportsAccounts(ProviderHomeDepot))
+
+	assert.Equal(t, "costco", TargetKey(ProviderCostco, ""))
+	assert.Equal(t, "amazon:wife", TargetKey(ProviderAmazon, "wife"))
+
+	cfg := &config.Config{}
+	cfg.Providers.Amazon.CookieFile = "/amz.json"
+	cfg.Providers.HomeDepot.CookieFile = "/hd.json"
+	assert.Equal(t, "/hd.json", FixCookieFile(cfg, ProviderHomeDepot))
+	assert.Equal(t, "/amz.json", FixCookieFile(cfg, ProviderAmazon))
+	assert.Equal(t, "", FixCookieFile(nil, ProviderAmazon))
+
+	disabled := false
+	cfg.Providers.Walmart.Enabled = &disabled
+	assert.False(t, IsProviderEnabled(cfg, ProviderWalmart))
+	assert.True(t, IsProviderEnabled(cfg, ProviderCostco))
+	assert.False(t, IsProviderEnabled(nil, ProviderCostco))
+	assert.False(t, IsProviderEnabled(cfg, "unknown"))
+
+	cfg.Providers.Costco.LookbackDays = 21
+	cfg.Providers.Costco.MaxOrders = 5
+	days, maxOrders := ResolveLimits(cfg, ProviderCostco, nil, nil)
+	assert.Equal(t, 21, days)
+	assert.Equal(t, 5, maxOrders)
+
+	defDays, defMax := ResolveLimits(nil, ProviderWalmart, nil, nil)
+	assert.Equal(t, DefaultLookbackDays, defDays)
+	assert.Equal(t, 0, defMax)
+}
