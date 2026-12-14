@@ -110,7 +110,7 @@ func TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore(t *testing.T) {
 				},
 			}
 		},
-		shutdownTimeout: 5 * time.Second,
+		shutdownTimeout: 0, // exercises fallback to defaultServeShutdownTimeout
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -243,7 +243,7 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		workerRunning: true,
 	}
 
-	// Store job and register worker atomically under jobsMutex so Shutdown cannot
+	// Store job and register worker under jobsMutex so Shutdown cannot
 	// race with WaitGroup.Add or miss a newly accepted job.
 	s.jobsMutex.Lock()
 	if s.shuttingDown {

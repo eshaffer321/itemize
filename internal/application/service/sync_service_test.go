@@ -903,9 +903,14 @@ func TestSyncService_NilLoggerAndIdempotentCleanup(t *testing.T) {
 		assert.Equal(t, 1, svc.CleanupOldJobs(24*time.Hour))
 		assert.Equal(t, 1, svc.MarkStaleJobsAsFailed(30*time.Minute, 2*time.Hour))
 
-		// Start and double-stop must not panic with nil logger.
+		// Start and double-stop must not panic with nil logger; second Start is a no-op.
 		svc.StartBackgroundCleanup(5 * time.Millisecond)
-		svc.StartBackgroundCleanup(5 * time.Millisecond) // no-op when already running
+		firstStop := svc.cleanupStop
+		firstDone := svc.cleanupDone
+		require.NotNil(t, firstStop)
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		assert.Equal(t, firstStop, svc.cleanupStop, "second StartBackgroundCleanup must keep existing stop channel")
+		assert.Equal(t, firstDone, svc.cleanupDone, "second StartBackgroundCleanup must keep existing done channel")
 		svc.StopBackgroundCleanup()
 		svc.StopBackgroundCleanup() // idempotent
 	})
@@ -1144,6 +1149,13 @@ func TestSyncService_Shutdown(t *testing.T) {
 
 		_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
 		require.ErrorIs(t, err, ErrServiceShuttingDown)
+
+		// StartBackgroundCleanup after Shutdown must be a no-op without spawning a goroutine.
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		svc.cleanupMu.Lock()
+		assert.Nil(t, svc.cleanupStop)
+		assert.Nil(t, svc.cleanupDone)
+		svc.cleanupMu.Unlock()
 	})
 
 	t.Run("returns context.DeadlineExceeded when worker ignores cancellation", func(t *testing.T) {
@@ -1233,6 +1245,13 @@ func TestSyncService_Shutdown(t *testing.T) {
 		// already started so StartSync must return ErrServiceShuttingDown, not ErrSyncAlreadyRunning.
 		_, err = svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
 		require.ErrorIs(t, err, ErrServiceShuttingDown)
+
+		// StartBackgroundCleanup after Shutdown must be a no-op without spawning a goroutine.
+		svc.StartBackgroundCleanup(5 * time.Millisecond)
+		svc.cleanupMu.Lock()
+		assert.Nil(t, svc.cleanupStop)
+		assert.Nil(t, svc.cleanupDone)
+		svc.cleanupMu.Unlock()
 
 		close(release)
 		require.NoError(t, <-shutdownDone)

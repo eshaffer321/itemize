@@ -21,6 +21,20 @@ func IsValidAccountName(account string) bool {
 	return validAccountNamePattern.MatchString(account)
 }
 
+func configuredAccountName(cfg *config.Config, provider string) string {
+	if cfg == nil {
+		return ""
+	}
+	switch provider {
+	case ProviderAmazon:
+		return strings.TrimSpace(cfg.Providers.Amazon.AccountName)
+	case ProviderTarget:
+		return strings.TrimSpace(cfg.Providers.Target.AccountName)
+	default:
+		return ""
+	}
+}
+
 // ResolveDefaultAccount resolves the effective account name for a single-provider
 // operation without performing disk discovery.
 //
@@ -35,15 +49,10 @@ func ResolveDefaultAccount(cfg *config.Config, provider, account string) string 
 	}
 	switch provider {
 	case ProviderAmazon:
-		if cfg != nil {
-			return strings.TrimSpace(cfg.Providers.Amazon.AccountName)
-		}
-		return ""
+		return configuredAccountName(cfg, ProviderAmazon)
 	case ProviderTarget:
-		if cfg != nil {
-			if cfgAcct := strings.TrimSpace(cfg.Providers.Target.AccountName); cfgAcct != "" {
-				return cfgAcct
-			}
+		if cfgAcct := configuredAccountName(cfg, ProviderTarget); cfgAcct != "" {
+			return cfgAcct
 		}
 		return "default"
 	default:
@@ -520,7 +529,7 @@ func resolveTargetAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		}
 		return cfgAccounts, true, nil
 	}
-	if acct := strings.TrimSpace(cfg.Providers.Target.AccountName); acct != "" {
+	if acct := configuredAccountName(cfg, ProviderTarget); acct != "" {
 		if err := validateConfiguredAccounts(ProviderTarget, []string{acct}); err != nil {
 			return nil, false, err
 		}
