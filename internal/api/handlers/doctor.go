@@ -11,6 +11,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/api/middleware"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -69,14 +70,8 @@ func (h *DoctorHandler) Get(w http.ResponseWriter, r *http.Request) {
 	runCtx, cancel := context.WithTimeout(r.Context(), timeout+doctorRunGrace)
 	defer cancel()
 
-	// Extend per-request write deadline for online probes so slow checks near
-	// timeout return structured JSON rather than a dropped connection.
-	if !offline {
-		rc := http.NewResponseController(w)
-		if err := rc.SetWriteDeadline(time.Now().Add(timeout + doctorWriteGrace)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-			return
-		}
+	if !offline && !middleware.SetWriteDeadline(w, timeout+doctorWriteGrace) {
+		return
 	}
 
 	cfg := h.cfg

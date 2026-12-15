@@ -50,10 +50,6 @@ func RunUndoWithConfig(ctx context.Context, cfg *config.Config, logger *slog.Log
 		return err
 	}
 
-	svc := &undosvc.Service{
-		Monarch: clients.NewMonarchAdapter(monarchClient, clients.MonarchAdapterOptions{Logger: logger}),
-		Store:   store,
-		Logger:  logger,
-	}
+	svc := undosvc.NewService(monarchClient, store, logger)
 	return RunUndoCommand(ctx, UndoDeps{Service: svc, Logger: logger}, args, in, out)
 }

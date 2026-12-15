@@ -280,6 +280,10 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 			{method: http.MethodGet, path: "/api/unmatched?provider=amazon:wife", want: "unmatched"},
 			{method: http.MethodPost, path: "/api/unmatched/114-3920192/dismiss", want: "unmatched"},
 			{method: http.MethodPost, path: "/api/unmatched/clear", want: "unmatched"},
+			{method: http.MethodGet, path: "/api/undo/snapshots/ORD-123", want: "undo"},
+			{method: http.MethodGet, path: "/api/undo/plan?order_id=ORD-123", want: "undo"},
+			{method: http.MethodPost, path: "/api/undo", want: "undo"},
+			{method: http.MethodPost, path: "/api/learn", want: "learn"},
 			{method: http.MethodGet, path: "/api/unknown/123", want: "other"},
 		} {
 			var got string
@@ -907,5 +911,61 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 		evilRec := httptest.NewRecorder()
 		srv.Router().ServeHTTP(evilRec, evilReq)
 		assert.Equal(t, http.StatusForbidden, evilRec.Code)
+	})
+
+	t.Run("offline undo snapshots returns 200 without Monarch while undo plan, undo apply, and learn return 503", func(t *testing.T) {
+		srv, repo := newTestServer(t) // nil Monarch provider and client
+		require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+			OrderID:       "ORD-OFFLINE",
+			Provider:      "costco",
+			TransactionID: "TXN-OFF-1",
+			Status:        "success",
+			ProcessedAt:   time.Now().UTC(),
+		}))
+		require.NoError(t, repo.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID:              "ORD-OFFLINE",
+			TransactionID:        "TXN-OFF-1",
+			Role:                 storage.SnapshotRoleMatched,
+			OriginalAmount:       -25.00,
+			OriginalMerchantName: "COSTCO",
+			OriginalCategoryID:   "cat-1",
+			CapturedAt:           time.Now().UTC(),
+		}))
+
+		// GET /api/undo/snapshots/{orderId} succeeds 200 offline.
+		snapRec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(snapRec, newLoopbackRequest(http.MethodGet, "/api/undo/snapshots/ORD-OFFLINE", nil))
+		require.Equal(t, http.StatusOK, snapRec.Code)
+		var snapResp dto.UndoSnapshotsResponse
+		require.NoError(t, json.NewDecoder(snapRec.Body).Decode(&snapResp))
+		assert.Equal(t, "ORD-OFFLINE", snapResp.OrderID)
+		assert.True(t, snapResp.HasSnapshots)
+		assert.Len(t, snapResp.Snapshots, 1)
+
+		// GET /api/undo/plan, POST /api/undo, POST /api/learn return 503 service_unavailable.
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodGet, "/api/undo/plan?order_id=ORD-OFFLINE", ""},
+			{http.MethodPost, "/api/undo", `{"order_id":"ORD-OFFLINE"}`},
+			{http.MethodPost, "/api/learn", `{}`},
+		} {
+			var body io.Reader
+			if tc.body != "" {
+				body = bytes.NewBufferString(tc.body)
+			}
+			req := newLoopbackRequest(tc.method, tc.path, body)
+			if tc.method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s %s", tc.method, tc.path)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code, "%s %s", tc.method, tc.path)
+		}
 	})
 }

@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"errors"
 	"net/http"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
@@ -39,35 +38,14 @@ func (h *CategoriesHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if h.monarchProvider == nil {
-		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch is not configured"))
-		return
-	}
-	mClient, err := h.monarchProvider()
-	if err != nil {
-		if errors.Is(err, clients.ErrMonarchNotConfigured) {
-			h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch is not configured"))
-			return
-		}
-		if clients.IsRawMonarchAuthError(err) {
-			h.WriteError(w, http.StatusBadGateway, dto.MonarchAuthFailedError(""))
-			return
-		}
-		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch client is unavailable"))
-		return
-	}
-	if mClient == nil {
-		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch is not configured"))
+	mClient, ok := h.resolveMonarchClient(w, h.monarchProvider)
+	if !ok {
 		return
 	}
 
 	rawCats, err := clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}).ListCategories(r.Context())
 	if err != nil {
-		if clients.IsRawMonarchAuthError(err) {
-			h.WriteError(w, http.StatusBadGateway, dto.MonarchAuthFailedError(""))
-			return
-		}
-		h.WriteError(w, http.StatusBadGateway, dto.BadGatewayError("failed to fetch Monarch categories"))
+		h.writeMonarchError(w, err, "failed to fetch Monarch categories")
 		return
 	}
 

@@ -664,3 +664,218 @@ func (s *undoStubTagService) Create(context.Context, string, string) (*monarch.T
 func (s *undoStubTagService) SetTransactionTags(ctx context.Context, id string, tagIDs ...string) error {
 	return s.setFn(ctx, id, tagIDs...)
 }
+
+type failingSnapshotStore struct {
+	*storage.MockRepository
+	getRecordErr    error
+	getSnapshotsErr error
+}
+
+func (f *failingSnapshotStore) GetRecord(orderID string) (*storage.ProcessingRecord, error) {
+	if f.getRecordErr != nil {
+		return nil, f.getRecordErr
+	}
+	return f.MockRepository.GetRecord(orderID)
+}
+
+func (f *failingSnapshotStore) GetTransactionSnapshots(orderID string) ([]storage.TransactionSnapshot, error) {
+	if f.getSnapshotsErr != nil {
+		return nil, f.getSnapshotsErr
+	}
+	return f.MockRepository.GetTransactionSnapshots(orderID)
+}
+
+func TestService_SentinelErrors(t *testing.T) {
+	ctx := context.Background()
+	store := storage.NewMockRepository()
+	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-DRY", Provider: "walmart", Status: "dry-run", DryRun: true, ProcessedAt: now,
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-REVERTED", Provider: "walmart", Status: "reverted", ProcessedAt: now,
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID: "ORD-FAILED", Provider: "walmart", Status: "failed", ProcessedAt: now,
+	}))
+
+	svc := &Service{Monarch: &fakeMonarch{}, Store: store}
+
+	t.Run("ErrInvalidOptions on malformed Plan and Apply inputs", func(t *testing.T) {
+		for _, opts := range []Options{
+			{},
+			{OrderID: "   "},
+			{OrderID: "ORD-1", Last: true},
+			{OrderID: "ORD-1", Provider: "walmart"},
+		} {
+			_, err := svc.Plan(ctx, opts)
+			require.ErrorIs(t, err, ErrInvalidOptions, "opts=%+v", opts)
+		}
+
+		_, err := svc.Apply(ctx, nil)
+		require.ErrorIs(t, err, ErrInvalidOptions)
+		_, err = svc.Apply(ctx, &Plan{OrderID: "   "})
+		require.ErrorIs(t, err, ErrInvalidOptions)
+	})
+
+	t.Run("ErrOrderNotFound on missing order ID and empty -last", func(t *testing.T) {
+		_, err := svc.Plan(ctx, Options{OrderID: "ORD-MISSING"})
+		require.ErrorIs(t, err, ErrOrderNotFound)
+
+		_, err = svc.Plan(ctx, Options{Last: true})
+		require.ErrorIs(t, err, ErrOrderNotFound)
+
+		_, err = svc.Plan(ctx, Options{Last: true, Provider: "costco"})
+		require.ErrorIs(t, err, ErrOrderNotFound)
+	})
+
+	t.Run("ErrNotRevertible and ErrAlreadyReverted on non-revertible statuses", func(t *testing.T) {
+		_, err := svc.Plan(ctx, Options{OrderID: "ORD-DRY"})
+		require.ErrorIs(t, err, ErrNotRevertible)
+		assert.NotErrorIs(t, err, ErrAlreadyReverted)
+
+		_, err = svc.Plan(ctx, Options{OrderID: "ORD-FAILED"})
+		require.ErrorIs(t, err, ErrNotRevertible)
+
+		_, err = svc.Plan(ctx, Options{OrderID: "ORD-REVERTED"})
+		require.ErrorIs(t, err, ErrAlreadyReverted)
+		assert.NotErrorIs(t, err, ErrNotRevertible)
+	})
+}
+
+func TestService_Snapshots(t *testing.T) {
+	now := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+
+	t.Run("works offline without Monarch for regular, legacy, and non-revertible orders", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-SNAP", Provider: "costco", TransactionID: "TXN-1", Status: "success", ProcessedAt: now,
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID:              "ORD-SNAP",
+			TransactionID:        "TXN-1",
+			Role:                 storage.SnapshotRoleMatched,
+			WasSplit:             true,
+			OriginalAmount:       -45.00,
+			OriginalDate:         "2026-11-20",
+			OriginalMerchantName: "COSTCO",
+			OriginalCategoryID:   "cat-uncat",
+			OriginalCategoryName: "Uncategorized",
+			OriginalNotes:        "before",
+			OriginalNeedsReview:  true,
+			OriginalTagIDs:       []string{"tag-1"},
+			OwnerModified:        true,
+			CapturedAt:           now,
+		}))
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-LEGACY", Provider: "walmart", TransactionID: "TXN-2", Status: "provisional", ProcessedAt: now,
+		}))
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-REVERTED", Provider: "target", TransactionID: "TXN-3", Status: "reverted", ProcessedAt: now,
+		}))
+
+		svc := &Service{Store: store} // Monarch intentionally nil
+
+		got, err := svc.Snapshots("ORD-SNAP")
+		require.NoError(t, err)
+		assert.Equal(t, "ORD-SNAP", got.OrderID)
+		assert.Equal(t, "ORD-SNAP", got.SnapshotOrderID)
+		assert.Empty(t, got.RelatedOrderIDs)
+		assert.Equal(t, "costco", got.Provider)
+		assert.Equal(t, "success", got.Status)
+		assert.True(t, got.Revertible)
+		assert.True(t, got.HasSnapshots)
+		require.Len(t, got.Snapshots, 1)
+		assert.Equal(t, "TXN-1", got.Snapshots[0].TransactionID)
+		assert.Equal(t, []string{"tag-1"}, got.Snapshots[0].OriginalTagIDs)
+
+		legacy, err := svc.Snapshots("ORD-LEGACY")
+		require.NoError(t, err)
+		assert.True(t, legacy.Revertible)
+		assert.False(t, legacy.HasSnapshots)
+		assert.NotNil(t, legacy.Snapshots)
+		assert.Empty(t, legacy.Snapshots)
+
+		reverted, err := svc.Snapshots("ORD-REVERTED")
+		require.NoError(t, err)
+		assert.False(t, reverted.Revertible)
+		assert.False(t, reverted.HasSnapshots)
+	})
+
+	t.Run("resolves Amazon refund-group snapshots stored under refund_group_id", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		const groupID = "amazon-refund-group:111-1+111-2"
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+			OrderID:              "111-1",
+			Provider:             "amazon",
+			TransactionID:        "TXN-REF-1",
+			Status:               "success",
+			ProcessedAt:          now,
+			MatchDiagnosticsJSON: `{"refund_group_id":"amazon-refund-group:111-1+111-2","member_order_ids":["111-1","111-2"]}`,
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID:              groupID,
+			TransactionID:        "TXN-REF-1",
+			Role:                 storage.SnapshotRoleRefund,
+			OriginalAmount:       25.00,
+			OriginalMerchantName: "Amazon",
+			OriginalCategoryID:   "cat-shop",
+			OriginalCategoryName: "Shopping",
+			CapturedAt:           now,
+		}))
+
+		svc := &Service{Store: store}
+		got, err := svc.Snapshots("111-1")
+		require.NoError(t, err)
+		assert.Equal(t, "111-1", got.OrderID)
+		assert.Equal(t, groupID, got.SnapshotOrderID)
+		assert.Equal(t, []string{"111-1", "111-2"}, got.RelatedOrderIDs)
+		assert.True(t, got.Revertible)
+		assert.True(t, got.HasSnapshots)
+		require.Len(t, got.Snapshots, 1)
+		assert.Equal(t, "TXN-REF-1", got.Snapshots[0].TransactionID)
+		assert.Equal(t, storage.SnapshotRoleRefund, got.Snapshots[0].Role)
+	})
+
+	t.Run("returns sentinel and storage errors appropriately", func(t *testing.T) {
+		var nilSvc *Service
+		_, err := nilSvc.Snapshots("ORD-1")
+		require.Error(t, err)
+		assert.NotErrorIs(t, err, ErrOrderNotFound)
+
+		store := storage.NewMockRepository()
+		svc := &Service{Store: store}
+		_, err = svc.Snapshots("   ")
+		require.ErrorIs(t, err, ErrInvalidOptions)
+
+		_, err = svc.Snapshots("ORD-MISSING")
+		require.ErrorIs(t, err, ErrOrderNotFound)
+
+		dbErr := errors.New("sqlite busy")
+		failRec := &Service{Store: &failingSnapshotStore{MockRepository: store, getRecordErr: dbErr}}
+		_, err = failRec.Snapshots("ORD-1")
+		require.ErrorIs(t, err, dbErr)
+		assert.NotErrorIs(t, err, ErrOrderNotFound)
+
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{OrderID: "ORD-1", Provider: "walmart", Status: "success"}))
+		failSnap := &Service{Store: &failingSnapshotStore{MockRepository: store, getSnapshotsErr: dbErr}}
+		_, err = failSnap.Snapshots("ORD-1")
+		require.ErrorIs(t, err, dbErr)
+	})
+
+	t.Run("NewService wires nil Monarch for offline Snapshots and MonarchAdapter when non-nil", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{OrderID: "ORD-NEW", Provider: "costco", Status: "success"}))
+
+		offlineSvc := NewService(nil, store, nil)
+		assert.Nil(t, offlineSvc.Monarch)
+		snap, err := offlineSvc.Snapshots("ORD-NEW")
+		require.NoError(t, err)
+		assert.Equal(t, "ORD-NEW", snap.OrderID)
+
+		liveSvc := NewService(&monarch.Client{}, store, nil)
+		assert.NotNil(t, liveSvc.Monarch)
+		assert.Equal(t, store, liveSvc.Store)
+	})
+}

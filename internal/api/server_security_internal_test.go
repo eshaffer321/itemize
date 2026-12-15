@@ -508,4 +508,44 @@ func TestServer_OnlineDoctorRequiresSameSiteOrAllowedOrigin(t *testing.T) {
 	recCatCrossSite := httptest.NewRecorder()
 	srv.Router().ServeHTTP(recCatCrossSite, reqCatCrossSite)
 	assert.Equal(t, http.StatusForbidden, recCatCrossSite.Code)
+
+	// 6. GET /api/undo/plan also enforces Origin / Fetch Metadata admission before calling Monarch,
+	// while offline GET /api/undo/snapshots/{orderId} remains readable without write admission.
+	reqUndoBadOrigin := httptest.NewRequest(http.MethodGet, "/api/undo/plan?order_id=ORD-1", nil)
+	reqUndoBadOrigin.Host = "127.0.0.1:8085"
+	reqUndoBadOrigin.Header.Set("Origin", "https://evil.example")
+	recUndoBadOrigin := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recUndoBadOrigin, reqUndoBadOrigin)
+	assert.Equal(t, http.StatusForbidden, recUndoBadOrigin.Code)
+
+	reqUndoCrossSite := httptest.NewRequest(http.MethodGet, "/api/undo/plan?order_id=ORD-1", nil)
+	reqUndoCrossSite.Host = "127.0.0.1:8085"
+	reqUndoCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	recUndoCrossSite := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recUndoCrossSite, reqUndoCrossSite)
+	assert.Equal(t, http.StatusForbidden, recUndoCrossSite.Code)
+
+	reqSnapCrossSite := httptest.NewRequest(http.MethodGet, "/api/undo/snapshots/ORD-1", nil)
+	reqSnapCrossSite.Host = "127.0.0.1:8085"
+	reqSnapCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	recSnapCrossSite := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recSnapCrossSite, reqSnapCrossSite)
+	assert.Equal(t, http.StatusNotFound, recSnapCrossSite.Code, "offline snapshots should reach handler instead of 403")
+
+	// 7. POST /api/undo and POST /api/learn reject disallowed cross-origin requests with 403.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/undo", `{"order_id":"ORD-1"}`},
+		{"/api/learn", `{}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		req.Host = "127.0.0.1:8085"
+		req.Header.Set("Origin", "https://evil.example")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code, tc.path)
+	}
 }

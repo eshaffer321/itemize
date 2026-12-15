@@ -3,12 +3,9 @@ package handlers
 import (
 	"errors"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/go-chi/chi/v5"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
@@ -16,10 +13,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
-const (
-	maxUnmatchedRequestBytes = 64 << 10
-	defaultAPIClearReason    = "cleared via API"
-)
+const defaultAPIClearReason = "cleared via API"
 
 // UnmatchedHandler handles /api/unmatched queue endpoints.
 type UnmatchedHandler struct {
@@ -113,7 +107,7 @@ func (h *UnmatchedHandler) Dismiss(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req dto.DismissUnmatchedRequest
-	if !h.DecodeJSONBody(w, r, maxUnmatchedRequestBytes, true, &req) {
+	if !h.DecodeJSONBody(w, r, maxJSONRequestBytes, true, &req) {
 		return
 	}
 
@@ -152,7 +146,7 @@ func (h *UnmatchedHandler) Clear(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req dto.ClearUnmatchedRequest
-	if !h.DecodeJSONBody(w, r, maxUnmatchedRequestBytes, true, &req) {
+	if !h.DecodeJSONBody(w, r, maxJSONRequestBytes, true, &req) {
 		return
 	}
 
@@ -182,20 +176,4 @@ func (h *UnmatchedHandler) Clear(w http.ResponseWriter, r *http.Request) {
 		Reason:         res.Reason,
 		DismissedCount: res.DismissedCount,
 	})
-}
-
-// decodePathParam extracts a chi URL parameter and percent-unescapes it when
-// chi routed on r.URL.RawPath (for example, percent-encoded colons in
-// "homedepot-refund%3AWN123456"). When RawPath is empty, chi already routed on
-// decoded r.URL.Path, so unescaping again would double-decode literal '%' signs.
-func decodePathParam(r *http.Request, key string) (string, bool) {
-	val := chi.URLParam(r, key)
-	if r.URL != nil && r.URL.RawPath != "" {
-		unescaped, err := url.PathUnescape(val)
-		if err != nil {
-			return "", false
-		}
-		return unescaped, true
-	}
-	return val, true
 }

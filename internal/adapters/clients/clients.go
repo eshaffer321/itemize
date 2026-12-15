@@ -55,9 +55,25 @@ var ErrMonarchNotConfigured = errors.New("monarch cookie not set")
 // (HTTP 401/403 or expired session) or that MONARCH_COOKIE is missing.
 var ErrMonarchAuth = errors.New("monarch session expired or rejected (MONARCH_COOKIE)")
 
+// ErrMonarchUpstream indicates a non-authentication Monarch API request failure.
+var ErrMonarchUpstream = errors.New("monarch API request failed")
+
+type monarchUpstreamError struct {
+	action string
+	err    error
+}
+
+func (e *monarchUpstreamError) Error() string {
+	return fmt.Sprintf("failed to %s: %v", e.action, e.err)
+}
+
+func (e *monarchUpstreamError) Unwrap() []error {
+	return []error{ErrMonarchUpstream, e.err}
+}
+
 // WrapMonarchError wraps an error returned by a Monarch API call so auth failures
 // carry ErrMonarchAuth (naming MONARCH_COOKIE explicitly) and non-auth failures
-// name the Monarch operation that failed.
+// carry ErrMonarchUpstream while naming the Monarch operation that failed.
 func WrapMonarchError(action string, err error) error {
 	if err == nil {
 		return nil
@@ -68,7 +84,7 @@ func WrapMonarchError(action string, err error) error {
 	if IsRawMonarchAuthError(err) {
 		return fmt.Errorf("%w: %w", ErrMonarchAuth, err)
 	}
-	return fmt.Errorf("failed to %s: %w", action, err)
+	return &monarchUpstreamError{action: action, err: err}
 }
 
 // IsRawMonarchAuthError reports whether an error returned directly by monarch-go
