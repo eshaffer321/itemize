@@ -1,10 +1,7 @@
 package handlers
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
 	"strings"
 	"time"
@@ -33,30 +30,8 @@ func NewSyncHandler(syncService *service.SyncService) *SyncHandler {
 
 // StartSync handles POST /api/sync - starts a new sync job.
 func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		h.WriteError(w, http.StatusUnsupportedMediaType, dto.UnsupportedMediaTypeError("Content-Type must be application/json"))
-		return
-	}
-
-	if r.Body == nil {
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
-		return
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, maxSyncRequestBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
 	var req dto.StartSyncRequest
-	if err := dec.Decode(&req); err != nil {
-		h.writeSyncDecodeError(w, err)
-		return
-	}
-
-	var extra struct{}
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		h.writeSyncDecodeError(w, err)
+	if !h.DecodeJSONBody(w, r, maxSyncRequestBytes, false, &req) {
 		return
 	}
 
@@ -109,15 +84,6 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.WriteJSON(w, http.StatusAccepted, response)
-}
-
-func (h *SyncHandler) writeSyncDecodeError(w http.ResponseWriter, err error) {
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
-		h.WriteError(w, http.StatusRequestEntityTooLarge, dto.PayloadTooLargeError("request body too large"))
-		return
-	}
-	h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
 }
 
 // GetSyncStatus handles GET /api/sync/{jobId} - gets sync job status.

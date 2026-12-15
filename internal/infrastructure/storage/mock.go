@@ -1488,7 +1488,7 @@ func matchesUnmatchedFilter(entry UnmatchedOrder, filter UnmatchedFilter) bool {
 	} else if a := strings.TrimSpace(filter.Account); a != "" && entry.Account != a {
 		return false
 	}
-	if !filter.OlderThan.IsZero() && !entry.OrderDate.Before(filter.OlderThan.UTC()) {
+	if !filter.OlderThan.IsZero() && (entry.OrderDate.IsZero() || !entry.OrderDate.Before(filter.OlderThan.UTC())) {
 		return false
 	}
 	return true

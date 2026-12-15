@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,49 +10,16 @@ import (
 	"text/tabwriter"
 	"time"
 
-	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/application/sync"
-	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
-	"github.com/eshaffer321/itemize/internal/application/targets"
+	appunmatched "github.com/eshaffer321/itemize/internal/application/unmatched"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
 // UnmatchedOrderJSON represents one unmatched order entry in `itemize unmatched -json`.
-type UnmatchedOrderJSON struct {
-	OrderID               string          `json:"order_id"`
-	Provider              string          `json:"provider"`
-	Account               string          `json:"account,omitempty"`
-	Target                string          `json:"target"`
-	State                 string          `json:"state"`
-	Status                string          `json:"status"`
-	Stale                 bool            `json:"stale"`
-	AgeDays               int             `json:"age_days"`
-	OrderDate             string          `json:"order_date,omitempty"`
-	OrderTotal            float64         `json:"order_total"`
-	ExpectedAmount        float64         `json:"expected_amount"`
-	ItemCount             int             `json:"item_count"`
-	ItemsSummary          string          `json:"items_summary,omitempty"`
-	AttemptCount          int             `json:"attempt_count"`
-	FirstSeenAt           string          `json:"first_seen_at,omitempty"`
-	LastSeenAt            string          `json:"last_seen_at,omitempty"`
-	Reason                string          `json:"reason,omitempty"`
-	Detail                string          `json:"detail,omitempty"`
-	Diagnostics           json.RawMessage `json:"diagnostics,omitempty"`
-	DismissedReason       string          `json:"dismissed_reason,omitempty"`
-	ResolvedAt            string          `json:"resolved_at,omitempty"`
-	ResolvedTransactionID string          `json:"resolved_transaction_id,omitempty"`
-	RetryCommand          string          `json:"retry_command,omitempty"`
-}
+type UnmatchedOrderJSON = appunmatched.Order
 
 // UnmatchedSummaryJSON summarizes unmatched order counts by state.
-type UnmatchedSummaryJSON struct {
-	Total     int `json:"total"`
-	Open      int `json:"open"`
-	Pending   int `json:"pending"`
-	Stale     int `json:"stale"`
-	Dismissed int `json:"dismissed"`
-	Resolved  int `json:"resolved"`
-}
+type UnmatchedSummaryJSON = appunmatched.Summary
 
 // UnmatchedListJSONOutput is the structured payload for `itemize unmatched [list] -json`.
 type UnmatchedListJSONOutput struct {
@@ -154,7 +120,7 @@ func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer
 	staleOnly := fs.Bool("stale", false, "Show only stale open orders (>5 days old)")
 	showAll := fs.Bool("all", false, "Include dismissed and resolved orders")
 	providerSpec := fs.String("provider", "", "Filter by provider or target (e.g. walmart, amazon:wife)")
-	limit := fs.Int("limit", 200, "Maximum entries to display")
+	limit := fs.Int("limit", appunmatched.DefaultLimit, "Maximum entries to display (0 = unlimited)")
 	var asJSON bool
 	fs.Var(preservingBoolFlag{value: &asJSON}, "json", "Emit structured JSON output on stdout")
 
@@ -173,25 +139,16 @@ func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer
 	if fs.NArg() > 0 {
 		return asUsageError(fmt.Errorf("unmatched list: unexpected arguments: %s", strings.Join(fs.Args(), " ")))
 	}
-
-	filter := storage.UnmatchedFilter{
-		State: storage.UnmatchedStateOpen,
-		Limit: *limit,
+	if *limit < 0 {
+		return asUsageError(fmt.Errorf("unmatched list: -limit must be >= 0"))
 	}
-	if *showAll {
-		filter.State = "all"
-	}
-	if *staleOnly {
-		filter.OlderThan = sync.StaleCutoff(now)
+	if *staleOnly && *showAll {
+		return asUsageError(fmt.Errorf("unmatched list: -stale cannot be combined with -all"))
 	}
 	if strings.TrimSpace(*providerSpec) != "" {
-		prov, acct, hasAcct, err := parseUnmatchedTargetSpec(*providerSpec)
-		if err != nil {
+		if _, err := appunmatched.ParseTargetSpec(*providerSpec); err != nil {
 			return asUsageError(fmt.Errorf("unmatched list: %w", err))
 		}
-		filter.Provider = prov
-		filter.Account = acct
-		filter.HasAccount = hasAcct
 	}
 
 	repo, closeRepo, err := openRepo()
@@ -200,113 +157,38 @@ func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer
 	}
 	defer closeRepo()
 
-	entries, err := repo.ListUnmatchedOrders(filter)
+	result, err := appunmatched.List(repo, appunmatched.ListOptions{
+		StaleOnly:  *staleOnly,
+		IncludeAll: *showAll,
+		Provider:   *providerSpec,
+		Limit:      *limit,
+		Now:        now,
+	})
 	if err != nil {
 		return fmt.Errorf("unmatched list: %w", err)
 	}
 
-	type retryBucket struct {
-		provider string
-		account  string
-		maxAge   int
-	}
-	var retryKeys []string
-	retries := make(map[string]*retryBucket)
-
-	for _, e := range entries {
-		age := sync.OrderAgeDays(e.OrderDate, now)
-		if e.State == storage.UnmatchedStateOpen && sync.IsOrderStale(e.OrderDate, now) {
-			key := e.Provider + ":" + e.Account
-			rb, ok := retries[key]
-			if !ok {
-				rb = &retryBucket{provider: e.Provider, account: e.Account, maxAge: age}
-				retries[key] = rb
-				retryKeys = append(retryKeys, key)
-			} else if age > rb.maxAge {
-				rb.maxAge = age
-			}
-		}
-	}
-
 	if asJSON {
-		summary := UnmatchedSummaryJSON{Total: len(entries)}
-		orders := make([]UnmatchedOrderJSON, 0, len(entries))
-		for _, e := range entries {
-			age := sync.OrderAgeDays(e.OrderDate, now)
-			isStale := e.State == storage.UnmatchedStateOpen && sync.IsOrderStale(e.OrderDate, now)
-			status := "pending"
-			switch e.State {
-			case storage.UnmatchedStateDismissed:
-				status = "dismissed"
-				summary.Dismissed++
-			case storage.UnmatchedStateResolved:
-				status = "resolved"
-				summary.Resolved++
-			default:
-				summary.Open++
-				if isStale {
-					status = "stale"
-					summary.Stale++
-				} else {
-					summary.Pending++
-				}
-			}
-
-			item := UnmatchedOrderJSON{
-				OrderID:               e.OrderID,
-				Provider:              e.Provider,
-				Account:               e.Account,
-				Target:                targets.FormatDisplayName(e.Provider, e.Account),
-				State:                 string(e.State),
-				Status:                status,
-				Stale:                 isStale,
-				AgeDays:               age,
-				OrderDate:             appstatus.FormatDate(e.OrderDate),
-				OrderTotal:            e.OrderTotal,
-				ExpectedAmount:        e.ExpectedAmount,
-				ItemCount:             e.ItemCount,
-				ItemsSummary:          e.ItemsSummary,
-				AttemptCount:          e.AttemptCount,
-				FirstSeenAt:           appstatus.FormatRFC3339UTC(e.FirstSeenAt),
-				LastSeenAt:            appstatus.FormatRFC3339UTC(e.LastSeenAt),
-				Reason:                e.Reason,
-				Detail:                formatUnmatchedDetail(e),
-				DismissedReason:       e.DismissedReason,
-				ResolvedTransactionID: e.ResolvedTransactionID,
-			}
-			if e.ResolvedAt != nil {
-				item.ResolvedAt = appstatus.FormatRFC3339UTC(*e.ResolvedAt)
-			}
-			if raw := strings.TrimSpace(e.MatchDiagnosticsJSON); raw != "" && json.Valid([]byte(raw)) {
-				item.Diagnostics = json.RawMessage(raw)
-			}
-			if isStale {
-				item.RetryCommand = sync.FormatRetryCommand(e.Provider, e.Account, sync.RetryDaysForAge(age))
-			}
-			orders = append(orders, item)
-		}
-
-		retryCmds := make([]string, 0, len(retryKeys))
-		for _, k := range retryKeys {
-			rb := retries[k]
-			retryCmds = append(retryCmds, sync.FormatRetryCommand(rb.provider, rb.account, sync.RetryDaysForAge(rb.maxAge)))
+		retryCmds := make([]string, 0, len(result.SuggestedRetries))
+		for _, r := range result.SuggestedRetries {
+			retryCmds = append(retryCmds, r.Command)
 		}
 
 		return writeJSON(out, UnmatchedListJSONOutput{
 			OK:                     true,
 			Command:                "unmatched",
 			Action:                 "list",
-			StaleOnly:              *staleOnly,
-			IncludeAll:             *showAll,
-			Provider:               strings.TrimSpace(*providerSpec),
-			Summary:                summary,
-			Orders:                 orders,
+			StaleOnly:              result.StaleOnly,
+			IncludeAll:             result.IncludeAll,
+			Provider:               result.Provider,
+			Summary:                result.Summary,
+			Orders:                 result.Orders,
 			SuggestedRetryCommands: retryCmds,
 		})
 	}
 
-	if len(entries) == 0 {
-		if *staleOnly {
+	if len(result.Orders) == 0 {
+		if result.StaleOnly {
 			_, _ = fmt.Fprintln(out, "No stale unmatched orders found.")
 		} else {
 			_, _ = fmt.Fprintln(out, "No unmatched orders found.")
@@ -316,35 +198,26 @@ func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer
 
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	_, _ = fmt.Fprintln(tw, "STATUS\tDATE\tTARGET\tORDER ID\tAMOUNT\tATTEMPTS\tDETAIL")
-	for _, e := range entries {
-		age := sync.OrderAgeDays(e.OrderDate, now)
-		status := formatUnmatchedStatus(e, age, now)
-		dateStr := ""
-		if !e.OrderDate.IsZero() {
-			dateStr = e.OrderDate.UTC().Format("2006-01-02")
-		}
-		target := targets.FormatDisplayName(e.Provider, e.Account)
-		detail := formatUnmatchedDetail(e)
+	for _, o := range result.Orders {
 		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
-			status,
-			dateStr,
-			target,
-			e.OrderID,
-			formatOrderTotal(e.OrderTotal),
-			e.AttemptCount,
-			detail,
+			formatUnmatchedStatus(o),
+			o.OrderDate,
+			o.Target,
+			o.OrderID,
+			formatOrderTotal(o.OrderTotal),
+			o.AttemptCount,
+			o.Detail,
 		)
 	}
 	if err := tw.Flush(); err != nil {
 		return err
 	}
 
-	_, _ = fmt.Fprintf(out, "\nShowing %d unmatched order(s).\n", len(entries))
-	if len(retryKeys) > 0 {
+	_, _ = fmt.Fprintf(out, "\nShowing %d unmatched order(s).\n", len(result.Orders))
+	if len(result.SuggestedRetries) > 0 {
 		_, _ = fmt.Fprintln(out, "Suggested retry commands:")
-		for _, k := range retryKeys {
-			rb := retries[k]
-			_, _ = fmt.Fprintf(out, "  %s\n", sync.FormatRetryCommand(rb.provider, rb.account, sync.RetryDaysForAge(rb.maxAge)))
+		for _, r := range result.SuggestedRetries {
+			_, _ = fmt.Fprintf(out, "  %s\n", r.Command)
 		}
 		_, _ = fmt.Fprintln(out, "Dismiss orders that will never match (e.g. unlinked card): itemize unmatched dismiss <order-id>")
 	}
@@ -381,31 +254,31 @@ func runUnmatchedDismiss(openRepo unmatchedRepoOpener, args []string, out io.Wri
 	}
 	defer closeRepo()
 
-	updated, err := repo.DismissUnmatchedOrder(orderID, *reason, now)
+	res, err := appunmatched.Dismiss(repo, orderID, *reason, now)
 	if err != nil {
+		if errors.Is(err, appunmatched.ErrOrderNotFound) || errors.Is(err, appunmatched.ErrOrderNotOpen) {
+			return fmt.Errorf("no open unmatched order found with ID %q", orderID)
+		}
 		return fmt.Errorf("unmatched dismiss: %w", err)
-	}
-	if !updated {
-		return fmt.Errorf("no open unmatched order found with ID %q", orderID)
 	}
 	if asJSON {
 		return writeJSON(out, UnmatchedDismissJSONOutput{
 			OK:        true,
 			Command:   "unmatched",
 			Action:    "dismiss",
-			OrderID:   orderID,
-			Reason:    *reason,
-			Dismissed: true,
+			OrderID:   res.OrderID,
+			Reason:    res.Reason,
+			Dismissed: res.Dismissed,
 		})
 	}
-	_, _ = fmt.Fprintf(out, "Dismissed unmatched order %s.\n", orderID)
+	_, _ = fmt.Fprintf(out, "Dismissed unmatched order %s.\n", res.OrderID)
 	return nil
 }
 
 func runUnmatchedClear(openRepo unmatchedRepoOpener, args []string, out io.Writer, now time.Time) (resultErr error) {
 	fs := flag.NewFlagSet("unmatched clear", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	olderThan := fs.String("older-than", fmt.Sprintf("%dd", sync.StaleUnmatchedDays), "Dismiss open unmatched orders older than N days (e.g. 5d, 30d, or 30)")
+	olderThan := fs.String("older-than", fmt.Sprintf("%dd", sync.StaleUnmatchedDays), "Dismiss open unmatched orders older than N days (e.g. 5d, 30d, or 0 for all)")
 	providerSpec := fs.String("provider", "", "Filter by provider or target (e.g. walmart, amazon:wife)")
 	reason := fs.String("reason", "cleared via CLI", "Reason recorded on dismissed entries")
 	var asJSON bool
@@ -431,19 +304,10 @@ func runUnmatchedClear(openRepo unmatchedRepoOpener, args []string, out io.Write
 	if err != nil {
 		return asUsageError(fmt.Errorf("unmatched clear: invalid -older-than %q: %w", *olderThan, err))
 	}
-
-	filter := storage.UnmatchedFilter{
-		State:     storage.UnmatchedStateOpen,
-		OlderThan: now.UTC().AddDate(0, 0, -days),
-	}
 	if strings.TrimSpace(*providerSpec) != "" {
-		prov, acct, hasAcct, err := parseUnmatchedTargetSpec(*providerSpec)
-		if err != nil {
+		if _, err := appunmatched.ParseTargetSpec(*providerSpec); err != nil {
 			return asUsageError(fmt.Errorf("unmatched clear: %w", err))
 		}
-		filter.Provider = prov
-		filter.Account = acct
-		filter.HasAccount = hasAcct
 	}
 
 	repo, closeRepo, err := openRepo()
@@ -452,7 +316,12 @@ func runUnmatchedClear(openRepo unmatchedRepoOpener, args []string, out io.Write
 	}
 	defer closeRepo()
 
-	count, err := repo.DismissUnmatchedOrders(filter, *reason, now)
+	res, err := appunmatched.Clear(repo, appunmatched.ClearOptions{
+		OlderThanDays: &days,
+		Provider:      *providerSpec,
+		Reason:        *reason,
+		Now:           now,
+	})
 	if err != nil {
 		return fmt.Errorf("unmatched clear: %w", err)
 	}
@@ -461,25 +330,18 @@ func runUnmatchedClear(openRepo unmatchedRepoOpener, args []string, out io.Write
 			OK:             true,
 			Command:        "unmatched",
 			Action:         "clear",
-			OlderThanDays:  days,
-			Provider:       strings.TrimSpace(*providerSpec),
-			Reason:         *reason,
-			DismissedCount: count,
+			OlderThanDays:  res.OlderThanDays,
+			Provider:       res.Provider,
+			Reason:         res.Reason,
+			DismissedCount: res.DismissedCount,
 		})
 	}
-	_, _ = fmt.Fprintf(out, "Dismissed %d unmatched order(s) older than %dd.\n", count, days)
+	if res.OlderThanDays == 0 {
+		_, _ = fmt.Fprintf(out, "Dismissed %d open unmatched order(s).\n", res.DismissedCount)
+		return nil
+	}
+	_, _ = fmt.Fprintf(out, "Dismissed %d unmatched order(s) older than %dd.\n", res.DismissedCount, res.OlderThanDays)
 	return nil
-}
-
-func parseUnmatchedTargetSpec(raw string) (provider, account string, hasAccount bool, err error) {
-	specs, err := targets.ParseSpecs(raw, false)
-	if err != nil {
-		return "", "", false, err
-	}
-	if len(specs) != 1 {
-		return "", "", false, fmt.Errorf("expected a single provider or target (e.g. walmart or amazon:wife), got %q", raw)
-	}
-	return specs[0].Name, specs[0].Account, specs[0].HasAccount, nil
 }
 
 func parseDaysSpec(raw string) (int, error) {
@@ -489,50 +351,21 @@ func parseDaysSpec(raw string) (int, error) {
 	}
 	s = strings.TrimSuffix(s, "d")
 	days, err := strconv.Atoi(s)
-	if err != nil || days < 0 {
-		return 0, fmt.Errorf("expected non-negative integer days (e.g. 5d or 30)")
+	if err != nil || days < 0 || days > appunmatched.MaxOlderThanDays {
+		return 0, fmt.Errorf("expected integer days between 0 and %d (e.g. 5d or 30)", appunmatched.MaxOlderThanDays)
 	}
 	return days, nil
 }
 
-func formatUnmatchedStatus(e storage.UnmatchedOrder, age int, now time.Time) string {
-	switch e.State {
-	case storage.UnmatchedStateDismissed:
-		return "dismissed"
-	case storage.UnmatchedStateResolved:
-		return "resolved"
+func formatUnmatchedStatus(o appunmatched.Order) string {
+	switch o.Status {
+	case "dismissed", "resolved":
+		return o.Status
+	case "stale":
+		return fmt.Sprintf("stale (%dd)", o.AgeDays)
 	default:
-		if sync.IsOrderStale(e.OrderDate, now) {
-			return fmt.Sprintf("stale (%dd)", age)
-		}
-		return fmt.Sprintf("pending (%dd)", age)
+		return fmt.Sprintf("pending (%dd)", o.AgeDays)
 	}
-}
-
-func formatUnmatchedDetail(e storage.UnmatchedOrder) string {
-	var parts []string
-	switch e.State {
-	case storage.UnmatchedStateDismissed:
-		if e.DismissedReason != "" {
-			parts = append(parts, e.DismissedReason)
-		} else {
-			parts = append(parts, e.Reason)
-		}
-	case storage.UnmatchedStateResolved:
-		if e.ResolvedTransactionID != "" {
-			parts = append(parts, "matched txn "+e.ResolvedTransactionID)
-		}
-	default:
-		if diag := handlers.SummarizeMatchDiagnostics(e.MatchDiagnosticsJSON); diag != "" {
-			parts = append(parts, diag)
-		} else if e.Reason != "" {
-			parts = append(parts, e.Reason)
-		}
-	}
-	if e.ItemsSummary != "" {
-		parts = append(parts, "["+e.ItemsSummary+"]")
-	}
-	return strings.Join(parts, " · ")
 }
 
 func printUnmatchedUsage(out io.Writer) {
