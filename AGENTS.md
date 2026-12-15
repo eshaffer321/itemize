@@ -1,155 +1,144 @@
 # AGENTS.md
 
-**Last Updated:** December 2026
+`CLAUDE.md` is a symlink to this file: edit this one. CodeRabbit reviews every PR against it
+(`.coderabbit.yaml`), so each rule here is one the reviewer enforces.
 
-CLI + API server that syncs Walmart, Costco, Amazon, Target, and Home Depot purchases into Monarch:
-matches each order to its Monarch transaction, categorizes items with a pluggable LLM backend, and splits
-the transaction by category. Local single-user tool — not a SaaS, extension, or real-time service.
-
-> This file is the single source of truth for agent guidance. `CLAUDE.md` is a symlink to it.
+**itemize** is a local, single-user Go CLI, plus a local HTTP API (`itemize serve`). It syncs Walmart,
+Costco, Amazon, Target and Home Depot orders into Monarch Money: it matches each order to its Monarch
+transaction, categorizes the items with an LLM, and splits the transaction by category.
 
 ## Commands
 
 ```bash
-# Build
 go build -o itemize ./cmd/itemize/
-
-# Interactive AI setup wizard
-./itemize init
-
-# Guided browser sign-in for Monarch, Amazon, Walmart, and Costco (pure-Go CDP pipe, zero Playwright)
-./itemize connect monarch
-./itemize connect amazon -account default
-./itemize connect walmart
-./itemize connect costco
-./itemize disconnect monarch
-
-# Check Monarch, LLM, rules, SQLite, and all configured/saved provider logins
-./itemize doctor
-./itemize doctor -offline
-
-# Inspect or dismiss unmatched orders awaiting Monarch charges
-./itemize unmatched
-./itemize unmatched list -stale
-
-# Preview or run all enabled & configured providers/accounts at once
-./itemize sync -dry-run
-./itemize sync -days 14
-
-# Preview a single provider sync — real LLM calls, NO Monarch writes. Use this to test safely.
-./itemize walmart -dry-run -days 14 -verbose
-./itemize costco  -dry-run -days 7
-
-# Apply
-./itemize walmart -days 14
-./itemize costco  -days 7 -max 10
-./itemize walmart -force          # reprocess already-processed orders
-
-# Serve
-./itemize serve -port 8085
-
-# Test
-go test ./...              # all
-go test ./... -race        # race detector (run before committing)
-go test ./... -cover       # coverage (keep 80%+)
-go test ./internal/domain/categorizer/... -v   # single package
+go test ./...                                       # ~25 s uncached; needs no logins
+go test ./internal/domain/matcher/ -run TestMatcher_ExactMatch -v
+go test -race ./...                                 # what CI runs
+make check-fmt lint                                 # CI gates; lint runs the version pinned in Makefile
+go mod tidy && git diff --exit-code go.mod go.sum   # CI fails on an untidy module
+./itemize -h                                        # commands, flags, exit codes (every env var: docs/configuration.md)
 ```
 
-## Configuration
+`make install-hooks` makes git run fmt, lint, vet and tests before each commit.
 
-Reads `config.yaml` or env vars (`env > config.yaml > credential store` precedence for Monarch and LLM backends; explicit env vars such as `MONARCH_COOKIE` override `config.yaml`):
-- Monarch session — configure via `./itemize connect monarch` (saved in `credentials.Store` under `KindSessionCookie` / `ProviderMonarch`, isolated from AI `active_provider`), `monarch.cookie` in `config.yaml`, or `MONARCH_COOKIE` env (`session_id=...; csrftoken=...`). The old `MONARCH_TOKEN` bearer token no longer works and is not read.
-- LLM categorizer — supports **10 backends** (`internal/adapters/clients/backends.go`); configure one via `itemize init`, env, `config.yaml`, or `itemize auth login`:
-  - `openai` — `OPENAI_API_KEY` (also `OPENAI_APIKEY`), optional `OPENAI_MODEL` (default `gpt-6-luna`), and optional `OPENAI_BASE_URL` (for OpenAI-compatible endpoints; `OPENAI_API_KEY` is optional when a custom `OPENAI_BASE_URL` is set)
-  - `openai-decisions` — explicit `CATEGORIZER_PROVIDER=openai-decisions` using OpenAI Decisions API, optional `OPENAI_DECISIONS_MODEL` (default `gpt-6-luna`)
-  - `chatgpt` — Sign in with ChatGPT subscription OAuth (`itemize auth login chatgpt`), optional `CHATGPT_MODEL`
-  - `openrouter` — `OPENROUTER_API_KEY` or `itemize auth login openrouter` (OAuth PKCE), optional `OPENROUTER_MODEL` (default `openrouter/free`)
-  - `anthropic` — `ANTHROPIC_API_KEY` (also `CLAUDE_API_KEY`), optional `ANTHROPIC_MODEL` (default `claude-haiku-4-5`)
-  - `gemini` — `GEMINI_API_KEY` (Google AI Studio), optional `GEMINI_MODEL` (default `gemini-3.5-flash-lite`)
-  - `claude-cli` — explicit `CATEGORIZER_PROVIDER=claude-cli` (zero API key; invokes local `claude` CLI with optional `CLAUDE_CLI_MODEL` and `CLAUDE_CLI_BINARY`)
-  - `agy-cli` — explicit `CATEGORIZER_PROVIDER=agy-cli` or active `KindCLI` auth-store record (zero API key; invokes local Antigravity `agy` CLI over `stdin` with CWE-1427 session-only `--settings` tool-denial sandboxing, `agy login --status` preflight, optional `AGY_CLI_MODEL` defaulting to `"default"`, and `AGY_CLI_BINARY`)
-  - `ollama` — explicit `CATEGORIZER_PROVIDER=ollama` or saved local auth-store record (default `http://localhost:11434/v1`; set model via `OPENAI_MODEL` or auth store)
-  - `lmstudio` — explicit `CATEGORIZER_PROVIDER=lmstudio` or saved local auth-store record (default `http://localhost:1234/v1`; set model via `OPENAI_MODEL` or auth store)
-- `CATEGORIZER_PROVIDER` — `openai`, `openai-decisions`, `chatgpt`, `openrouter`, `anthropic`, `gemini`, `claude-cli`, `agy-cli`, `ollama`, or `lmstudio` to force a backend (auto-detected from env/config/auth store otherwise)
-- `CATEGORIZER_REVIEW_THRESHOLD` — optional `(0, 1]` confidence threshold override (`categorizer.review_threshold`; defaults: `0.46` for `openai-decisions` with explicit review, `0.70` without, `0.75` for chat backends)
-- `CATEGORIZER_EXPLICIT_REVIEW` — optional `true`/`false` override (`categorizer.explicit_review`) controlling explicit abstain/review choices on supporting backends
-- API server (`itemize serve`) — `server:` block in `config.yaml` (`host`, `port`, `allowed_origins`, `api_token`). `ITEMIZE_API_TOKEN` (env > `server.api_token`) is a static bearer token for `/api/*` and is **required** for non-loopback `-host` binds (fail-closed; `-allow-insecure-remote` overrides). `ITEMIZE_API_ALLOWED_ORIGINS` / `-allowed-origins` / `server.allowed_origins` **replace** the `localhost:3000`/`5173` CORS defaults. Loopback binds reject non-loopback `Host` headers (DNS-rebinding guard).
-- SQLite DB auto-created at `monarch_sync.db`
+## Running itemize touches real data
 
-## Architecture
+The repo root holds the maintainer's live state: `monarch_sync.db` (the dedup ledger), `monarch_sync.log`
+and `.env`. Every command that opens the database first applies pending migrations, which can rewrite
+rows (for example `00016`), so even the safe commands below can change it. Saved logins are in the OS keyring, `~/.itemize/`, `~/.amazon-go/`, `~/.walmart-api/`, and `~/.costco/`.
 
-Layered, with the domain core kept dependency-free. Flow: **CLI / API → application → domain ← adapters → infrastructure.**
+- **Safe:** `./itemize doctor -offline`, `status`, `history`, `unmatched list`, and any sync with `-dry-run`
+  (real retailer and LLM calls, no Monarch writes). It still writes SQLite: the run, the category cache,
+  and each order's current record, so a failed order's status and error become `dry-run` (history keeps
+  the old attempt).
+- **Ask first:** a sync without `-dry-run` (with or without `-force`), `undo`, `learn`, `connect`,
+  `disconnect`, `auth login|logout`, `owners set|clear`, `cache delete|clear`, `unmatched dismiss|clear`.
+- **Never** delete or reset `monarch_sync.db` or its `.lock`. Without the ledger, the next sync splits
+  already-processed orders again.
+- Missing or expired logins (exit code 3): tell the user; don't work around sign-in.
 
-```
-internal/
-  api/                local HTTP server (server.go, handlers/, middleware/, dto/)
-  application/        sync/ (orchestrator + handlers: walmart, amazon, simple), service/ (HTTP sync jobs),
-                      auth/, connect/, doctor/, flowtrack/, learn/, owners/, status/, targets/, undo/, unmatched/
-  domain/             pure logic: allocator/, categorizer/ (pluggable LLM backend), learn/, matcher/, splitter/, validator/
-  adapters/           browserauth/ (pure-Go --remote-debugging-pipe CDP engine), connect/ (Monarch, Amazon, Walmart, & Costco connectors),
-                      providers/ (walmart, costco, amazon, target, homedepot), and
-                      clients/ (Monarch, backends.go, cliutil/, httpsec/, llmerr/, llmretry/, localprobe/, oauth/, openai/, openrouter/, anthropic/, claudecli/, agycli/)
-  infrastructure/     config/, credentials/ (OS keyring + file fallback), logging/ (slog), storage/ (SQLite + goose migrations), telemetry/
-  cli/                command router, flag parsing, provider wiring, output
-  version/            build metadata
-```
+## Where things live
 
-The categorizer depends on a narrow `categorizer.Backend` port (with `ChatBackend` wrapping `ChatClient` for chat-completions backends); concrete LLM backends live under `internal/adapters/clients/{openai,openrouter,anthropic,claudecli,agycli}` (with `openai/` covering chat, Decisions, and ChatGPT SIWC Responses, `openai` + `localprobe/` covering `ollama`/`lmstudio`, `openai` covering Google AI Studio `gemini`, and `cliutil/` providing shared subprocess helpers for `claudecli`/`agycli` plus shared JSON object extraction reused by `anthropic`, `claudecli`, and `agycli`; `DecisionsClient` uses `llmretry.Do` per HTTP chunk while chat/CLI clients wrap retries via `RetryingChatClient`). Shared HTTP transport security lives in `internal/adapters/clients/httpsec`, OAuth/PKCE helpers in `internal/adapters/clients/oauth`, and backend selection/diagnostics in `internal/adapters/clients/backends.go` (`SelectBackend` / `ResolveBackendWithStore` / `backendSpecs`).
+Flow: `cmd/itemize` → `internal/cli` (which also starts the `internal/api` server for `serve`) →
+`internal/application` → `internal/domain`. Under them: `internal/adapters` (retailers, Monarch, LLMs, browser sign-in) and
+`internal/infrastructure` (config, SQLite, keyring, logging, telemetry, process lock).
+Annotated tree: `docs/architecture.md`.
 
-Key entry points:
-- Orchestrator — `internal/application/sync/orchestrator.go`
-- Matcher (amount ±$0.01, date ±5 days) — `internal/domain/matcher/matcher.go`
-- Categorizer (rules, cache, backend orchestration) — `internal/domain/categorizer/categorizer.go`
-- Splitter (tax is proportional: `category_subtotal/total_subtotal * total_tax`) — `internal/domain/splitter/splitter.go`
-- Storage / dedup — `internal/infrastructure/storage/sqlite.go`
+| To change | Start in |
+|---|---|
+| Commands, flags, help text | `internal/cli/`: `router.go`, `flags.go`, `usage.go` |
+| The sync loop: fetch → match → categorize → split → write | `internal/application/sync/orchestrator.go` |
+| Per-retailer sync | `internal/application/sync/handlers/`: `walmart.go`, `amazon.go`, `simple.go` (Costco, Target, Home Depot) |
+| Which order owns which Monarch transaction | `internal/application/sync/claims.go` (`TransactionClaims`) |
+| Matching (±$0.01, ±5 days) | `internal/domain/matcher/` |
+| Categorizing (rules → cache → LLM) | `internal/domain/categorizer/` |
+| Splits and proportional tax | `internal/domain/splitter/`, `internal/domain/allocator/` |
+| LLM backends, and where their credentials come from (env > `config.yaml` > keyring) | `internal/adapters/clients/backends.go` (`backendSpecs`, `ResolveBackendWithStore`), one package per backend beside it |
+| Fetching retailer orders | `internal/adapters/providers/<retailer>/`; interfaces in `providers/types.go` |
+| Monarch API calls | `internal/adapters/clients/monarch.go` |
+| `itemize connect` browser sign-in | `internal/adapters/browserauth/`, `internal/adapters/connect/` |
+| `config.yaml` loading (tracked; secrets come in through `${ENV}` placeholders) | `internal/infrastructure/config/config.go` |
+| SQLite schema, dedup records | `internal/infrastructure/storage/` (goose migrations in `migrations/`) |
+| Undo | `internal/application/undo/` |
+| HTTP API (`itemize serve`) | `internal/api/server.go`; `middleware/`: loopback `Host` guard, bearer auth, CORS. Non-loopback binds need `ITEMIZE_API_TOKEN`: `docs/configuration.md#api-server` |
 
-## Conventions agents must follow
+The retailer and Monarch clients are separate Go modules. `eshaffer321/monarch-go`, `walmart-client-go`,
+`costco-go` and `amazon-go` share this repo's maintainer: fix API bugs there, release, then bump `go.mod`.
+`daslicious/target-go` and `keithah/homedepot-go` are third-party. To try a local checkout, use a `go.work`
+(gitignored); a local `replace` in `go.mod` breaks CI.
 
-**TDD, and it's mandatory for bug fixes.** Before fixing a bug: write a failing test that
-reproduces it, confirm it fails, then fix, then confirm green, then run the full suite, then log
-it in `docs/bug-fixes.md`. Don't fix-first.
+## Rules
 
-**Keep the domain layer pure.** No HTTP, DB, file I/O, or clock access in `internal/domain/` —
-only pure functions over interfaces (`providers.OrderProvider`, `Order`, `OrderItem`). This is
-what makes it testable without mocks.
+Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area you are changing:
+`sync-safety.md`, `domain-purity.md`, `storage-and-migrations.md`, `go-idioms.md`, `test-integrity.md`.
 
-**Log by level, not by `if verbose`.** `-verbose` sets the logger to debug; let the handler filter.
+- **TDD for bug fixes.** Write a test that reproduces the bug and watch it fail. Then fix it, watch it
+  pass, run the full suite, and add an entry to `docs/bug-fixes.md`. That file is over 200 KB, so don't
+  read it whole: entries go newest first under `## Bug Fixes`; copy the shape of the top one
+  (`awk '/^### /{n++} n<2' docs/bug-fixes.md` prints the format notes and that entry).
+- **The domain stays pure.** `internal/domain/` does no HTTP, database, file, logging or clock access
+  (take `time.Time` as a parameter). It imports only other domain packages, the interfaces in
+  `internal/adapters/providers`, and the `monarch-go` `pkg/monarch` value types.
+- **Sync safety** (the why: `docs/deduplication-safety.md`):
+  - A handler skips every transaction ID in `usedTxnIDs` and adds each one it claims.
+  - Call `skipIfAlreadySplit` after matching and before any review, consolidation or write.
+  - Write to Monarch only through `ApplySingleTransaction` / `ApplySplitTransaction`
+    (`handlers/monarch_sync.go`). They save the snapshot that `itemize undo` restores only when the config's
+    `RecordSnapshot` is set; the orchestrator sets it whenever it has a store. Set `RequireSnapshot` where
+    nothing has been written for the order yet, so a failed snapshot stops the write.
+  - `-dry-run` never writes to Monarch, saves snapshots, marks an order `success`, or changes `unmatched_orders`
+    (startup migrations aside).
+  - `-force` is the only way past dedup.
+- **Fail loudly.** A failed fetch, sign-in or write is an error, never "no orders" or "not charged yet".
+  A provider that gets only some orders returns them with `FetchResult.PartialErrors`, so the run exits non-zero.
+- **Errors:** sentinel errors with `errors.Is` / `errors.As`; never branch on `err.Error()` text.
+- **Log by level, not `if verbose`.** `-verbose` only lowers the level to Debug. Debug = diagnostics,
+  Info = normal operation, Warn = recovered, Error = needs attention. Never log cookies, tokens or keys.
+- **Change interfaces you own in place.** Update every implementation and test fake; don't add an optional
+  extension interface with a type-assertion fallback.
+- **Tests never touch the developer's real logins or data.** Call `testenv.Isolate(t)`
+  (`internal/testutil/testenv`) first in any test that loads config, credentials or the database, then set
+  the env the test needs. CI's fake env values catch only some tests that skip it (not one that reads a
+  local `config.yaml`), so don't rely on CI. Details: `docs/testing.md` ("Test Integrity & Isolation").
+- **Fakes** live in each package's `_test.go` files. The shared one is `storage.MockRepository`
+  (`internal/infrastructure/storage/mock.go`): update it when `storage.Repository` changes.
+- **Keep help text in step.** Flags are documented in `internal/cli/usage.go` (`itemize -h`) and
+  `internal/cli/flags.go` (provider `-h`). Env vars have one copy, `envHelp` in `usage.go`, which both
+  print. `itemize amazon -h` is the exception: `PrintAmazonUsage` in `flags.go` is a hand-written copy of
+  the flags, with no env vars. `docs/configuration.md` lists all of them. Update each one that lists what you change; don't copy
+  them into this file.
 
-```go
-// don't
-if opts.Verbose { logger.Info("Processing order", "id", order.ID) }
-// do
-logger.Debug("Processing order", "id", order.ID)
-```
-Debug = diagnostics, Info = normal ops, Warn = recoverable, Error = needs attention.
+## Commits and PRs
 
-**Change interfaces you own in place.** When you own every implementation of an interface,
-change the interface and update every implementation and test fake. Don't add an optional
-extension interface with a type-assertion fallback.
-
-**Don't branch on `err.Error()` text.** Use sentinel errors and `errors.Is`.
-
-**Never bypass dedup casually.** SQLite tracks processed orders to prevent duplicate splits.
-`-force` is the only override and only when intentional — see `docs/deduplication-safety.md`.
-
-**Commits:** `type: brief description` (`feat|fix|refactor|test|docs|chore`). Run `go test ./...`
-and a `-dry-run` before committing.
+`type: summary` or `type(scope): summary`, with `feat|fix|refactor|test|docs|chore`. Before committing:
+`make check-fmt lint` and `go test -race ./...`. Codecov wants 80% coverage on changed lines. For a
+behavior change, put a `-dry-run` trace or reproduction output in the PR (`CONTRIBUTING.md`). The repo is
+public, so post no real purchase data: replace account names, order IDs, dates, amounts and item names
+with placeholders first.
 
 ## Adding a provider
 
-Implement `providers.OrderProvider` in `internal/adapters/providers/<name>/`, add a config struct
-in `config.go`, register in `internal/cli/providers.go`, add a handler in
-`internal/application/sync/handlers/`, and test. Full walkthrough: `docs/adding-providers.md`.
+Follow `docs/adding-providers.md`, with Home Depot as the reference. Most retailers need no handler of their
+own: the orchestrator sends every order that isn't Walmart or Amazon to `SimpleHandler`.
 
 ## Gotchas
 
-- **"No matching transaction found"** — orders ≤5 days old queue as `pending` in `unmatched_orders` while bank feeds lag; orders >5 days old surface as stale warnings in sync summaries and `itemize doctor` (inspect/dismiss via `./itemize unmatched`). Use `-verbose` to see match scoring.
-- **"Order already processed"** — expected; dedup working. `-force` to reprocess.
-- **One transaction, one order** — `TransactionClaims` (`internal/application/sync/claims.go`) resolves what synced orders own before matching new ones. Handlers must skip IDs in `usedTxnIDs` and add the ones they match. See `docs/deduplication-safety.md`.
-- **Provider auth** — Walmart cookies saved via `./itemize connect walmart` (or `-paste`) in `~/.walmart-api/cookies.json`; Costco OAuth tokens saved via `./itemize connect costco` (or `-paste`) in `~/.costco/tokens.json` (plus `~/.costco/config.json`); Target logins in `~/.itemize/target/session-<account>.json` (renewed before each run; the refresh token rotates, so a saved login must not stay in use in a browser).
-- **DB reset** — back up and delete `monarch_sync.db`; migrations (goose) re-run on startup.
+- **"No matching transaction found"**: orders up to 5 days old wait as `pending` in `unmatched_orders` while
+  the bank feed catches up; older ones show as stale in sync summaries and `itemize doctor`
+  (`./itemize unmatched`). `-verbose` shows match scoring.
+- **"Order already processed"**: dedup working; `-force` reprocesses.
+- **Target logins** are renewed before each run and the refresh token rotates, so a login saved for itemize
+  must not stay in use in a browser.
+- **Searching:** use `rg` or `git grep`. The repo root holds a multi-MB log, the SQLite DB, a built binary,
+  `dist/`, and local agent checkouts under `.claude/worktrees/`, which plain `grep -r` reads through.
 
-## Deeper docs
+## Docs: open one only when the task needs it
 
-`docs/architecture.md` · `docs/testing.md` · `docs/adding-providers.md` ·
-`docs/deduplication-safety.md` · `docs/bug-fixes.md` · `docs/logging.md`
+- `docs/architecture.md`: annotated package tree and layer boundaries
+- `docs/deduplication-safety.md`: dedup layers, transaction claims, `-force`
+- `docs/configuration.md`: every config key and env var
+- `docs/providers.md`: retailer sign-in, and where each login is saved
+- `docs/testing.md`, `docs/logging.md`, `docs/troubleshooting.md`
+- Retailer quirks: `docs/walmart-multi-delivery.md`, `docs/homedepot-specifics.md`
+- Historical design notes, skip unless asked: `docs/design-*.md`, `docs/decisions-api-evaluation.md`,
+  `docs/LOGGER_ROLLOUT.md`, `docs/*-logger-injection.md`
