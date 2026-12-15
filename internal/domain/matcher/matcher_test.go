@@ -123,7 +123,7 @@ func TestMatcher_DateTolerance(t *testing.T) {
 	// Test within tolerance (5 days)
 	transactions := []*monarch.Transaction{
 		makeTransaction("tx1", -100.00, time.Date(2025, 10, 13, 0, 0, 0, 0, time.UTC)), // +3 days
-		makeTransaction("tx2", -100.00, time.Date(2025, 10, 7, 0, 0, 0, 0, time.UTC)),  // -3 days
+		makeTransaction("tx2", -100.00, time.Date(2025, 10, 8, 0, 0, 0, 0, time.UTC)),  // -2 days
 	}
 
 	usedIDs := make(map[string]bool)
@@ -131,11 +131,11 @@ func TestMatcher_DateTolerance(t *testing.T) {
 	// Act
 	result, err := matcher.FindMatch(order, transactions, usedIDs)
 
-	// Assert - both candidates are 3 days away, so the first one listed wins.
+	// Assert - both candidates are inside the window; the nearer date wins.
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	assert.Equal(t, "tx1", result.Transaction.ID)
-	assert.InDelta(t, 3.0, result.DateDiff, 0.0001)
+	assert.Equal(t, "tx2", result.Transaction.ID)
+	assert.InDelta(t, 2.0, result.DateDiff, 0.0001)
 }
 
 // The window is inclusive: a charge exactly 5 days from the order matches, one

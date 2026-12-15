@@ -101,7 +101,7 @@ func (m *Matcher) FindMatch(
 		}
 
 		// The amount tolerance above only gates candidates. Among those that pass,
-		// the nearest date wins and the first one listed wins a tie.
+		// the nearest date wins.
 		score := dateDiff
 
 		if score < bestScore {
