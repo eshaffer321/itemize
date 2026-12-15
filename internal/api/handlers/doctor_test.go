@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -216,20 +217,36 @@ func TestDoctorHandler_Get(t *testing.T) {
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor", nil))
 
 		require.Equal(t, http.StatusOK, rec.Code)
-		body := rec.Body.String()
-		for _, forbidden := range []string{
-			fakeHome,
-			"supersecretcookie123",
-			"csrfsecret456",
-			"bearer_secret_789",
-			"sk-proj-secretkey123456789",
-			"sk-ant-api03-secretkey123456",
-			"rt_secret_token_999",
-		} {
-			assert.NotContains(t, body, forbidden, "doctor JSON leaked %q", forbidden)
+		var resp dto.DoctorResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		require.NotEmpty(t, resp.Checks)
+
+		wantDBPath := "~/" + filepath.Join("private", "monarch_sync.db")
+		wantAmzPath := "~/" + filepath.Join(".amazon-go", "custom-cookies.json")
+		var sawDBPath, sawAmzPath bool
+		for _, c := range resp.Checks {
+			for _, field := range []string{c.Detail, c.Fix} {
+				for _, forbidden := range []string{
+					fakeHome,
+					"supersecretcookie123",
+					"csrfsecret456",
+					"bearer_secret_789",
+					"sk-proj-secretkey123456789",
+					"sk-ant-api03-secretkey123456",
+					"rt_secret_token_999",
+				} {
+					assert.NotContains(t, field, forbidden, "doctor check %q leaked %q", c.Key, forbidden)
+				}
+			}
+			if c.Key == targets.CoreStorage && strings.Contains(c.Detail, wantDBPath) {
+				sawDBPath = true
+			}
+			if c.Key == targets.ProviderAmazon && strings.Contains(c.Detail, wantAmzPath) {
+				sawAmzPath = true
+			}
 		}
-		assert.Contains(t, body, "~/"+filepath.Join("private", "monarch_sync.db"))
-		assert.Contains(t, body, "~/"+filepath.Join(".amazon-go", "custom-cookies.json"))
+		assert.True(t, sawDBPath, "expected decoded storage detail to contain %q", wantDBPath)
+		assert.True(t, sawAmzPath, "expected decoded amazon detail to contain %q", wantAmzPath)
 	})
 
 	t.Run("redacts spaced username in configured path under another user's home", func(t *testing.T) {
@@ -252,9 +269,11 @@ func TestDoctorHandler_Get(t *testing.T) {
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor?providers=storage", nil))
 
 		require.Equal(t, http.StatusOK, rec.Code)
-		body := rec.Body.String()
-		assert.NotContains(t, body, "Alice")
-		assert.NotContains(t, body, "Smith")
-		assert.Contains(t, body, "~/monarch_sync.db")
+		var resp dto.DoctorResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		require.Len(t, resp.Checks, 1)
+		assert.NotContains(t, resp.Checks[0].Detail, "Alice")
+		assert.NotContains(t, resp.Checks[0].Detail, "Smith")
+		assert.Contains(t, resp.Checks[0].Detail, "~/monarch_sync.db")
 	})
 }

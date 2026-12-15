@@ -28,12 +28,12 @@ func NewCategoriesHandler(cfg *config.Config, monarchProvider MonarchProvider) *
 
 // List handles GET /api/categories.
 func (h *CategoriesHandler) List(w http.ResponseWriter, r *http.Request) {
-	eligibleOnly, err := parseStrictBoolParam(r, "eligible", false)
+	eligibleOnly, err := ParseStrictBoolParam(r, "eligible", false)
 	if err != nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid eligible parameter: must be a boolean"))
 		return
 	}
-	includeDisabled, err := parseStrictBoolParam(r, "include_disabled", false)
+	includeDisabled, err := ParseStrictBoolParam(r, "include_disabled", false)
 	if err != nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid include_disabled parameter: must be a boolean"))
 		return

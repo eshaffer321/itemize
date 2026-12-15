@@ -51,6 +51,51 @@ func ShortenHomePath(path string) string {
 	return path
 }
 
+// HasHeaderOrKVSecret reports whether s contains a sensitive HTTP header
+// (Authorization, X-API-Key, X-CSRF-Token, Cookie/Set-Cookie) or a secret
+// key=value pair. Shared by diagnostic redaction and Sentry telemetry scrubbing.
+func HasHeaderOrKVSecret(s string) bool {
+	return diagHeaderSecretPattern.MatchString(s) ||
+		diagCookieHeaderPattern.MatchString(s) ||
+		diagKVSecretPattern.MatchString(s)
+}
+
+// RedactHeaderSecrets replaces sensitive single-value HTTP headers
+// (Authorization, X-API-Key, X-CSRF-Token) with "[redacted]".
+func RedactHeaderSecrets(s string) string {
+	return diagHeaderSecretPattern.ReplaceAllString(s, "$1: [redacted]")
+}
+
+// RedactKVSecrets replaces secret/cookie/token key=value assignments with
+// "[redacted]". When preservePlaceholders is true, documentation placeholders
+// such as "session_id=...; csrftoken=..." are left intact for CLI/HTTP hints.
+func RedactKVSecrets(s string, preservePlaceholders bool) string {
+	return diagKVSecretPattern.ReplaceAllStringFunc(s, func(match string) string {
+		parts := diagKVSecretPattern.FindStringSubmatch(match)
+		if len(parts) < 5 {
+			return match
+		}
+		key := parts[1]
+		switch {
+		case parts[2] != "" || strings.Contains(match, `""`):
+			if preservePlaceholders && isPlaceholderSecret(parts[2]) {
+				return match
+			}
+			return key + `="[redacted]"`
+		case parts[3] != "" || strings.Contains(match, `''`):
+			if preservePlaceholders && isPlaceholderSecret(parts[3]) {
+				return match
+			}
+			return key + `='[redacted]'`
+		default:
+			if preservePlaceholders && isPlaceholderSecret(parts[4]) {
+				return match
+			}
+			return key + "=[redacted]"
+		}
+	})
+}
+
 // SanitizeDiagnosticText strips raw secrets (cookies, API keys, refresh tokens,
 // bearer/CSRF headers, JSON credential fields, URL userinfo) and absolute user
 // home-directory paths from diagnostic messages returned by HTTP endpoints.
@@ -60,7 +105,7 @@ func SanitizeDiagnosticText(s string) string {
 	}
 	out := redactHomePaths(s)
 	out = diagCookieHeaderPattern.ReplaceAllString(out, "$1: [redacted]")
-	out = diagHeaderSecretPattern.ReplaceAllString(out, "$1: [redacted]")
+	out = RedactHeaderSecrets(out)
 	out = diagBearerPattern.ReplaceAllString(out, "$1 [redacted]")
 	out = diagURLUserinfoPattern.ReplaceAllString(out, "$1[redacted]@")
 	out = diagJSONSecretPattern.ReplaceAllStringFunc(out, func(match string) string {
@@ -73,30 +118,7 @@ func SanitizeDiagnosticText(s string) string {
 		}
 		return parts[1] + `"[redacted]"`
 	})
-	out = diagKVSecretPattern.ReplaceAllStringFunc(out, func(match string) string {
-		parts := diagKVSecretPattern.FindStringSubmatch(match)
-		if len(parts) < 5 {
-			return match
-		}
-		key := parts[1]
-		switch {
-		case parts[2] != "" || strings.Contains(match, `""`):
-			if isPlaceholderSecret(parts[2]) {
-				return match
-			}
-			return key + `="[redacted]"`
-		case parts[3] != "" || strings.Contains(match, `''`):
-			if isPlaceholderSecret(parts[3]) {
-				return match
-			}
-			return key + `='[redacted]'`
-		default:
-			if isPlaceholderSecret(parts[4]) {
-				return match
-			}
-			return key + "=[redacted]"
-		}
-	})
+	out = RedactKVSecrets(out, true)
 	out = diagProviderKeyPattern.ReplaceAllString(out, "[redacted]")
 	out = diagJWTPattern.ReplaceAllString(out, "[redacted]")
 	return out

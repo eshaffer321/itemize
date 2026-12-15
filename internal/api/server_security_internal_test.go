@@ -436,3 +436,61 @@ func TestServer_SlowOnlineDoctorOverRealTCP(t *testing.T) {
 	assert.Equal(t, "fail", body.Checks[0].Status)
 	assert.Contains(t, body.Checks[0].Detail, "timed out after 1s")
 }
+
+func TestServer_OnlineDoctorRequiresSameSiteOrAllowedOrigin(t *testing.T) {
+	var onlineCalls int
+	cfg := DefaultConfig()
+	cfg.AllowedOrigins = []string{"http://localhost:3000"}
+	srv := NewServer(
+		cfg,
+		storage.NewMockRepository(),
+		nil,
+		nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithAppConfig(&config.Config{}),
+		WithDoctorDeps(doctor.Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, offline bool) (doctor.MonarchStatus, error) {
+				if !offline {
+					onlineCalls++
+				}
+				return doctor.MonarchStatus{}, nil
+			},
+		}),
+	)
+
+	// 1. Disallowed cross-origin GET /api/doctor?offline=false is rejected with 403 before running probes.
+	reqBadOrigin := httptest.NewRequest(http.MethodGet, "/api/doctor?offline=false&providers=monarch", nil)
+	reqBadOrigin.Host = "127.0.0.1:8085"
+	reqBadOrigin.Header.Set("Origin", "https://evil.example")
+	recBadOrigin := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recBadOrigin, reqBadOrigin)
+	assert.Equal(t, http.StatusForbidden, recBadOrigin.Code)
+	assert.Equal(t, 0, onlineCalls, "disallowed origin must not execute online doctor probes")
+
+	// 2. Cross-site Fetch Metadata without Origin (e.g. <img> / no-cors fetch) is also rejected with 403.
+	reqCrossSite := httptest.NewRequest(http.MethodGet, "/api/doctor?offline=false&providers=monarch", nil)
+	reqCrossSite.Host = "127.0.0.1:8085"
+	reqCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCrossSite := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recCrossSite, reqCrossSite)
+	assert.Equal(t, http.StatusForbidden, recCrossSite.Code)
+	assert.Equal(t, 0, onlineCalls, "cross-site fetch metadata must not execute online doctor probes")
+
+	// 3. Allowlisted Origin is admitted and executes online probes.
+	reqAllowed := httptest.NewRequest(http.MethodGet, "/api/doctor?offline=false&providers=monarch", nil)
+	reqAllowed.Host = "127.0.0.1:8085"
+	reqAllowed.Header.Set("Origin", "http://localhost:3000")
+	recAllowed := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recAllowed, reqAllowed)
+	assert.Equal(t, http.StatusOK, recAllowed.Code)
+	assert.Equal(t, 1, onlineCalls)
+
+	// 4. Default offline GET /api/doctor remains readable without write admission.
+	reqOffline := httptest.NewRequest(http.MethodGet, "/api/doctor?providers=monarch", nil)
+	reqOffline.Host = "127.0.0.1:8085"
+	reqOffline.Header.Set("Sec-Fetch-Site", "cross-site")
+	recOffline := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recOffline, reqOffline)
+	assert.Equal(t, http.StatusOK, recOffline.Code)
+	assert.Equal(t, 1, onlineCalls)
+}

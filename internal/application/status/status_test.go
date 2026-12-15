@@ -51,12 +51,41 @@ func (f *failingRepo) ListUnmatchedOrders(filter storage.UnmatchedFilter) ([]sto
 	return f.Repository.ListUnmatchedOrders(filter)
 }
 
-func TestProviderKey(t *testing.T) {
-	assert.Equal(t, "", status.ProviderKey(""))
-	assert.Equal(t, "", status.ProviderKey("   "))
-	assert.Equal(t, "homedepot", status.ProviderKey("Home Depot"))
-	assert.Equal(t, "homedepot", status.ProviderKey("  homedepot  "))
-	assert.Equal(t, "walmart", status.ProviderKey("Walmart"))
+func TestFormatDateAndOrderSummaries(t *testing.T) {
+	assert.Equal(t, "", status.FormatDate(time.Time{}))
+	d := time.Date(2026, 12, 10, 15, 30, 0, 0, time.UTC)
+	assert.Equal(t, "2026-12-10", status.FormatDate(d))
+
+	out := status.FormatOrderSummaries(
+		[]status.OrderSummary{
+			{
+				OrderID:     "ORD-1",
+				Provider:    "walmart",
+				OrderDate:   d,
+				ProcessedAt: d,
+				OrderTotal:  19.99,
+				Status:      "failed",
+				Reason:      "raw secret",
+			},
+			{
+				OrderID:  "ORD-2",
+				Provider: "costco",
+			},
+		},
+		func(ts time.Time) string {
+			if ts.IsZero() {
+				return ""
+			}
+			return ts.UTC().Format(time.RFC3339)
+		},
+		func(r string) string { return "clean:" + r },
+	)
+	require.Len(t, out, 2)
+	assert.Equal(t, "2026-12-10", out[0].OrderDate)
+	assert.Equal(t, "2026-12-10T15:30:00Z", out[0].ProcessedAt)
+	assert.Equal(t, "clean:raw secret", out[0].Reason)
+	assert.Equal(t, "", out[1].OrderDate)
+	assert.Equal(t, "", out[1].ProcessedAt)
 }
 
 func TestBuild_ValidationAndErrors(t *testing.T) {

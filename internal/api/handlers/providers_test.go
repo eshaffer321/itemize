@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -181,11 +182,23 @@ func TestProvidersHandler_List(t *testing.T) {
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
 
 		require.Equal(t, http.StatusOK, rec.Code)
-		body := rec.Body.String()
-		assert.NotContains(t, body, fakeHome)
-		assert.NotContains(t, body, "rt_secret123")
-		assert.NotContains(t, body, "wmsecret456")
-		assert.Contains(t, body, "~/"+filepath.Join(".amazon-go", "cookies.json"))
+		var resp dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		require.Len(t, resp.Providers, 5)
+
+		var foundAmazonPath bool
+		wantAmazonPath := "~/" + filepath.Join(".amazon-go", "cookies.json")
+		for _, p := range resp.Providers {
+			for _, field := range []string{p.Detail, p.FixHint} {
+				assert.NotContains(t, field, fakeHome, "provider=%s leaked HOME", p.Provider)
+				assert.NotContains(t, field, "rt_secret123", "provider=%s leaked refresh token", p.Provider)
+				assert.NotContains(t, field, "wmsecret456", "provider=%s leaked session cookie", p.Provider)
+			}
+			if p.Provider == targets.ProviderAmazon && strings.Contains(p.Detail, wantAmazonPath) {
+				foundAmazonPath = true
+			}
+		}
+		assert.True(t, foundAmazonPath, "expected decoded Amazon detail to contain %q", wantAmazonPath)
 	})
 
 	t.Run("disabled providers validate discovered credentials and reject empty named files", func(t *testing.T) {

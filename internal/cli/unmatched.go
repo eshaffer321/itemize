@@ -11,6 +11,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -260,7 +261,7 @@ func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer
 				Status:                status,
 				Stale:                 isStale,
 				AgeDays:               age,
-				OrderDate:             formatDate(e.OrderDate),
+				OrderDate:             appstatus.FormatDate(e.OrderDate),
 				OrderTotal:            e.OrderTotal,
 				ExpectedAmount:        e.ExpectedAmount,
 				ItemCount:             e.ItemCount,

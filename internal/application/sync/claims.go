@@ -472,12 +472,19 @@ func (o *Orchestrator) reportMergeOutsideWindow(record *storage.ProcessingRecord
 		"command", fmt.Sprintf("itemize %s -days %d -order-id %s", provider, days, record.OrderID))
 }
 
+// NormalizeProviderKey normalizes a stored or user-supplied provider name
+// (for example, "Home Depot" or "  homedepot  ") to its canonical lookup key.
+// An empty or whitespace-only name returns "".
+func NormalizeProviderKey(name string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", ""))
+}
+
 // isOwnProvider compares a stored provider name, which can be a key
 // ("homedepot") or a display name ("Home Depot").
 func (o *Orchestrator) isOwnProvider(name string) bool {
-	normalize := func(s string) string { return strings.ToLower(strings.ReplaceAll(s, " ", "")) }
 	return o.provider != nil &&
-		(normalize(name) == normalize(o.provider.Name()) || normalize(name) == normalize(o.provider.DisplayName()))
+		(NormalizeProviderKey(name) == NormalizeProviderKey(o.provider.Name()) ||
+			NormalizeProviderKey(name) == NormalizeProviderKey(o.provider.DisplayName()))
 }
 
 // recordedTransaction is a transaction that a synced order owned when last seen.

@@ -88,11 +88,59 @@ type OrderSummary struct {
 	DryRun        bool
 }
 
-// ProviderKey normalizes a provider's display name or key to its canonical
-// lookup key: sync runs are stored as "Home Depot" while orders/unmatched rows
-// use "homedepot", and filters accept either. An empty name stays empty.
-func ProviderKey(name string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", ""))
+// FormattedOrderSummary is the serialized order row shared by CLI and HTTP
+// status responses.
+type FormattedOrderSummary struct {
+	OrderID       string  `json:"order_id"`
+	Provider      string  `json:"provider"`
+	OrderDate     string  `json:"order_date"`
+	ProcessedAt   string  `json:"processed_at"`
+	OrderTotal    float64 `json:"order_total"`
+	Status        string  `json:"status"`
+	Reason        string  `json:"reason,omitempty"`
+	TransactionID string  `json:"transaction_id,omitempty"`
+	DryRun        bool    `json:"dry_run,omitempty"`
+}
+
+// FormatDate formats a non-zero time as YYYY-MM-DD, returning "" for zero values.
+func FormatDate(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format("2006-01-02")
+}
+
+// FormatOrderSummaries converts OrderSummary rows into their shared JSON wire
+// representation, letting CLI and HTTP callers supply their own ProcessedAt
+// timestamp layout and optional Reason transformation.
+func FormatOrderSummaries(
+	summaries []OrderSummary,
+	formatProcessedAt func(time.Time) string,
+	formatReason func(string) string,
+) []FormattedOrderSummary {
+	out := make([]FormattedOrderSummary, 0, len(summaries))
+	for _, s := range summaries {
+		processedAt := ""
+		if formatProcessedAt != nil {
+			processedAt = formatProcessedAt(s.ProcessedAt)
+		}
+		reason := s.Reason
+		if formatReason != nil {
+			reason = formatReason(reason)
+		}
+		out = append(out, FormattedOrderSummary{
+			OrderID:       s.OrderID,
+			Provider:      s.Provider,
+			OrderDate:     FormatDate(s.OrderDate),
+			ProcessedAt:   processedAt,
+			OrderTotal:    s.OrderTotal,
+			Status:        s.Status,
+			Reason:        reason,
+			TransactionID: s.TransactionID,
+			DryRun:        s.DryRun,
+		})
+	}
+	return out
 }
 
 // Build queries repo offline and assembles a Report for opts.
@@ -105,7 +153,7 @@ func Build(repo Repository, opts Options) (Report, error) {
 	}
 
 	provider := strings.TrimSpace(opts.Provider)
-	key := ProviderKey(provider)
+	key := appsync.NormalizeProviderKey(provider)
 	now := opts.Now.UTC()
 	if opts.Now.IsZero() {
 		now = time.Now().UTC()
@@ -177,10 +225,10 @@ func Build(repo Repository, opts Options) (Report, error) {
 // LatestRunsByProvider returns the most recent sync run per provider in
 // deterministic alphabetical order, optionally filtered by providerFilter.
 func LatestRunsByProvider(runs []storage.SyncRun, providerFilter string) []ProviderRunStatus {
-	filterKey := ProviderKey(providerFilter)
+	filterKey := appsync.NormalizeProviderKey(providerFilter)
 	latest := make(map[string]storage.SyncRun)
 	for _, run := range runs {
-		key := ProviderKey(run.Provider)
+		key := appsync.NormalizeProviderKey(run.Provider)
 		if filterKey != "" && key != filterKey {
 			continue
 		}

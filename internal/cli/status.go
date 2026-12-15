@@ -10,13 +10,14 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/status"
+	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
 const (
 	defaultStatusDays   = status.DefaultDays
 	defaultHistoryLimit = 50
-	maxHistoryLimit     = status.DefaultOrderLimit
+	maxHistoryLimit     = 500
 )
 
 // StatusRepository is the subset of storage.Repository used by `itemize status`
@@ -68,17 +69,7 @@ type StatusCounts struct {
 type ProviderRunStatus = status.ProviderRunStatus
 
 // StatusOrderSummary is a concise order row for `itemize status`.
-type StatusOrderSummary struct {
-	OrderID       string  `json:"order_id"`
-	Provider      string  `json:"provider"`
-	OrderDate     string  `json:"order_date"`
-	ProcessedAt   string  `json:"processed_at"`
-	OrderTotal    float64 `json:"order_total"`
-	Status        string  `json:"status"`
-	Reason        string  `json:"reason,omitempty"`
-	TransactionID string  `json:"transaction_id,omitempty"`
-	DryRun        bool    `json:"dry_run,omitempty"`
-}
+type StatusOrderSummary = status.FormattedOrderSummary
 
 // HistoryReport is the structured payload for `itemize history -json`.
 type HistoryReport struct {
@@ -230,9 +221,9 @@ func RunStatusCommand(repo StatusRepository, flags StatusFlags, out io.Writer) e
 		Provider:          built.Provider,
 		Days:              built.Days,
 		LastRuns:          built.LastRuns,
-		PendingOrders:     toCLIStatusOrderSummaries(built.PendingOrders),
-		ProvisionalOrders: toCLIStatusOrderSummaries(built.ProvisionalOrders),
-		FailedOrders:      toCLIStatusOrderSummaries(built.FailedOrders),
+		PendingOrders:     status.FormatOrderSummaries(built.PendingOrders, formatTimestamp, nil),
+		ProvisionalOrders: status.FormatOrderSummaries(built.ProvisionalOrders, formatTimestamp, nil),
+		FailedOrders:      status.FormatOrderSummaries(built.FailedOrders, formatTimestamp, nil),
 		Counts: StatusCounts{
 			Pending:     built.Counts.Pending,
 			Provisional: built.Counts.Provisional,
@@ -257,7 +248,7 @@ func RunHistoryCommand(repo StatusRepository, flags HistoryFlags, out io.Writer)
 	}
 
 	res, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  status.ProviderKey(flags.Provider),
+		Provider:  appsync.NormalizeProviderKey(flags.Provider),
 		Status:    flags.Status,
 		Search:    flags.Search,
 		DaysBack:  flags.Days,
@@ -274,7 +265,7 @@ func RunHistoryCommand(repo StatusRepository, flags HistoryFlags, out io.Writer)
 		orders = append(orders, HistoryOrderSummary{
 			OrderID:       r.OrderID,
 			Provider:      r.Provider,
-			OrderDate:     formatDate(r.OrderDate),
+			OrderDate:     status.FormatDate(r.OrderDate),
 			ProcessedAt:   formatTimestamp(r.ProcessedAt),
 			OrderTotal:    r.OrderTotal,
 			Status:        r.Status,
@@ -339,24 +330,6 @@ func renderOrderDetail(repo StatusRepository, orderID string, asJSON bool, out i
 	}
 
 	return formatOrderDetail(out, detail)
-}
-
-func toCLIStatusOrderSummaries(summaries []status.OrderSummary) []StatusOrderSummary {
-	out := make([]StatusOrderSummary, 0, len(summaries))
-	for _, s := range summaries {
-		out = append(out, StatusOrderSummary{
-			OrderID:       s.OrderID,
-			Provider:      s.Provider,
-			OrderDate:     formatDate(s.OrderDate),
-			ProcessedAt:   formatTimestamp(s.ProcessedAt),
-			OrderTotal:    s.OrderTotal,
-			Status:        s.Status,
-			Reason:        s.Reason,
-			TransactionID: s.TransactionID,
-			DryRun:        s.DryRun,
-		})
-	}
-	return out
 }
 
 // errWriter records the first write error so multi-line renderers propagate
@@ -503,16 +476,16 @@ func renderHistoryReport(out io.Writer, report HistoryReport) error {
 func formatOrderDetail(out io.Writer, detail OrderDetailReport) error {
 	ew := &errWriter{w: out}
 	r := detail.Order
-	status := r.Status
-	if r.DryRun && status != "dry-run" {
-		status += " (dry-run)"
+	orderStatus := r.Status
+	if r.DryRun && orderStatus != "dry-run" {
+		orderStatus += " (dry-run)"
 	}
 
 	_, _ = fmt.Fprintf(ew, "Order %s\n", r.OrderID)
 	_, _ = fmt.Fprintf(ew, "  Provider:     %s\n", r.Provider)
-	_, _ = fmt.Fprintf(ew, "  Status:       %s\n", status)
+	_, _ = fmt.Fprintf(ew, "  Status:       %s\n", orderStatus)
 	if !r.OrderDate.IsZero() {
-		_, _ = fmt.Fprintf(ew, "  Order Date:   %s\n", formatDate(r.OrderDate))
+		_, _ = fmt.Fprintf(ew, "  Order Date:   %s\n", status.FormatDate(r.OrderDate))
 	}
 	if !r.ProcessedAt.IsZero() {
 		_, _ = fmt.Fprintf(ew, "  Processed At: %s\n", formatTimestamp(r.ProcessedAt))
@@ -648,13 +621,6 @@ func writeJSON(out io.Writer, v any) error {
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
-}
-
-func formatDate(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.Format("2006-01-02")
 }
 
 func formatTimestamp(t time.Time) string {

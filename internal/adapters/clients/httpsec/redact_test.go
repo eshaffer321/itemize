@@ -130,4 +130,15 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 		mixed := `MONARCH_COOKIE="session_id=realval999; csrftoken=..."`
 		assert.NotContains(t, SanitizeDiagnosticText(mixed), "realval999")
 	})
+
+	t.Run("shared header and KV helpers support strict telemetry redaction", func(t *testing.T) {
+		assert.True(t, HasHeaderOrKVSecret("Authorization: Bearer abc"))
+		assert.True(t, HasHeaderOrKVSecret("Cookie: _px3=secret"))
+		assert.True(t, HasHeaderOrKVSecret("session_id=abc123"))
+		assert.False(t, HasHeaderOrKVSecret("plain provider walmart"))
+
+		assert.Equal(t, "X-Api-Key: [redacted]", RedactHeaderSecrets("X-Api-Key: sk-live123"))
+		assert.Equal(t, `session_id="[redacted]"`, RedactKVSecrets(`session_id="..."`, false))
+		assert.Equal(t, `session_id="..."`, RedactKVSecrets(`session_id="..."`, true))
+	})
 }

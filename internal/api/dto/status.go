@@ -1,5 +1,7 @@
 package dto
 
+import "github.com/eshaffer321/itemize/internal/application/status"
+
 // StatusResponse is returned by GET /api/status.
 type StatusResponse struct {
 	Provider          string                   `json:"provider,omitempty"`
@@ -13,31 +15,10 @@ type StatusResponse struct {
 }
 
 // StatusRunResponse captures the most recent sync run for a provider.
-type StatusRunResponse struct {
-	Provider        string `json:"provider"`
-	RunID           int64  `json:"run_id"`
-	StartedAt       string `json:"started_at"`
-	CompletedAt     string `json:"completed_at,omitempty"`
-	Status          string `json:"status"`
-	DryRun          bool   `json:"dry_run"`
-	OrdersFound     int    `json:"orders_found"`
-	OrdersProcessed int    `json:"orders_processed"`
-	OrdersSkipped   int    `json:"orders_skipped"`
-	OrdersErrored   int    `json:"orders_errored"`
-}
+type StatusRunResponse = status.ProviderRunStatus
 
 // StatusOrderResponse is a concise order row in GET /api/status.
-type StatusOrderResponse struct {
-	OrderID       string  `json:"order_id"`
-	Provider      string  `json:"provider"`
-	OrderDate     string  `json:"order_date"`
-	ProcessedAt   string  `json:"processed_at"`
-	OrderTotal    float64 `json:"order_total"`
-	Status        string  `json:"status"`
-	Reason        string  `json:"reason,omitempty"`
-	TransactionID string  `json:"transaction_id,omitempty"`
-	DryRun        bool    `json:"dry_run,omitempty"`
-}
+type StatusOrderResponse = status.FormattedOrderSummary
 
 // StatusCountsResponse summarizes attention-needed order and unmatched totals.
 type StatusCountsResponse struct {

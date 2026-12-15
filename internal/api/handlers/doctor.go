@@ -48,7 +48,7 @@ func (h *DoctorHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	offline, err := parseStrictBoolParam(r, "offline", true)
+	offline, err := ParseStrictBoolParam(r, "offline", true)
 	if err != nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid offline parameter: must be a boolean"))
 		return

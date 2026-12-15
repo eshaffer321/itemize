@@ -75,10 +75,10 @@ func (h *StatusHandler) Get(w http.ResponseWriter, r *http.Request) {
 	resp := dto.StatusResponse{
 		Provider:          report.Provider,
 		Days:              report.Days,
-		LastRuns:          toStatusRunResponses(report.LastRuns),
-		PendingOrders:     toStatusOrderResponses(report.PendingOrders),
-		ProvisionalOrders: toStatusOrderResponses(report.ProvisionalOrders),
-		FailedOrders:      toStatusOrderResponses(report.FailedOrders),
+		LastRuns:          report.LastRuns,
+		PendingOrders:     status.FormatOrderSummaries(report.PendingOrders, formatRFC3339UTC, httpsec.SanitizeDiagnosticText),
+		ProvisionalOrders: status.FormatOrderSummaries(report.ProvisionalOrders, formatRFC3339UTC, httpsec.SanitizeDiagnosticText),
+		FailedOrders:      status.FormatOrderSummaries(report.FailedOrders, formatRFC3339UTC, httpsec.SanitizeDiagnosticText),
 		Counts: dto.StatusCountsResponse{
 			Pending:        report.Counts.Pending,
 			Provisional:    report.Counts.Provisional,
@@ -124,47 +124,9 @@ func (h *StatusHandler) isLLMConfigured(ctx context.Context) bool {
 	return false
 }
 
-func toStatusRunResponses(runs []status.ProviderRunStatus) []dto.StatusRunResponse {
-	out := make([]dto.StatusRunResponse, 0, len(runs))
-	for _, r := range runs {
-		out = append(out, dto.StatusRunResponse{
-			Provider:        r.Provider,
-			RunID:           r.RunID,
-			StartedAt:       r.StartedAt,
-			CompletedAt:     r.CompletedAt,
-			Status:          r.Status,
-			DryRun:          r.DryRun,
-			OrdersFound:     r.OrdersFound,
-			OrdersProcessed: r.OrdersProcessed,
-			OrdersSkipped:   r.OrdersSkipped,
-			OrdersErrored:   r.OrdersErrored,
-		})
+func formatRFC3339UTC(t time.Time) string {
+	if t.IsZero() {
+		return ""
 	}
-	return out
-}
-
-func toStatusOrderResponses(orders []status.OrderSummary) []dto.StatusOrderResponse {
-	out := make([]dto.StatusOrderResponse, 0, len(orders))
-	for _, o := range orders {
-		orderDate := ""
-		if !o.OrderDate.IsZero() {
-			orderDate = o.OrderDate.Format("2006-01-02")
-		}
-		processedAt := ""
-		if !o.ProcessedAt.IsZero() {
-			processedAt = o.ProcessedAt.UTC().Format(time.RFC3339)
-		}
-		out = append(out, dto.StatusOrderResponse{
-			OrderID:       o.OrderID,
-			Provider:      o.Provider,
-			OrderDate:     orderDate,
-			ProcessedAt:   processedAt,
-			OrderTotal:    o.OrderTotal,
-			Status:        o.Status,
-			Reason:        httpsec.SanitizeDiagnosticText(o.Reason),
-			TransactionID: o.TransactionID,
-			DryRun:        o.DryRun,
-		})
-	}
-	return out
+	return t.UTC().Format(time.RFC3339)
 }

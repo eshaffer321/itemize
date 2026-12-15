@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -562,7 +563,7 @@ func toSyncOrderJSON(r sync.OrderReport, defaultThreshold float64) SyncOrderJSON
 
 	return SyncOrderJSON{
 		OrderID:                 r.OrderID,
-		OrderDate:               formatDate(r.OrderDate),
+		OrderDate:               appstatus.FormatDate(r.OrderDate),
 		OrderTotal:              r.OrderTotal,
 		Outcome:                 string(r.Outcome),
 		Reason:                  r.Reason,
@@ -591,7 +592,7 @@ func collectOrderActionItems(
 				Account:    account,
 				AccountKey: accountKey,
 				OrderID:    r.OrderID,
-				OrderDate:  formatDate(r.OrderDate),
+				OrderDate:  appstatus.FormatDate(r.OrderDate),
 				OrderTotal: r.OrderTotal,
 				Reason:     r.Reason,
 			})
@@ -612,7 +613,7 @@ func collectReportReviewItems(
 	if r.ReviewThreshold <= 0 {
 		threshold = sync.EffectiveReviewThreshold(defaultThreshold)
 	}
-	orderDate := formatDate(r.OrderDate)
+	orderDate := appstatus.FormatDate(r.OrderDate)
 	for _, sp := range r.Splits {
 		for _, it := range sp.Items {
 			if !itemNeedsReview(it, threshold) {
@@ -689,7 +690,7 @@ func toStaleUnmatchedAlerts(items []staleUnmatchedItem) []StaleUnmatchedAlert {
 			Provider:        e.Provider,
 			Account:         e.Account,
 			Target:          targets.FormatDisplayName(e.Provider, e.Account),
-			OrderDate:       formatDate(e.OrderDate),
+			OrderDate:       appstatus.FormatDate(e.OrderDate),
 			OrderTotal:      e.OrderTotal,
 			AgeDays:         m.ageDays,
 			AttemptCount:    e.AttemptCount,

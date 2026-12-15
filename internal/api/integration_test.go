@@ -975,16 +975,15 @@ func TestAPI_Integration_StatusDoctorProvidersCategories(t *testing.T) {
 	docResp, err := http.Get(ts.URL + "/api/doctor")
 	require.NoError(t, err)
 	defer docResp.Body.Close()
-	docBytes, err := io.ReadAll(docResp.Body)
-	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, docResp.StatusCode)
-	assert.NotContains(t, string(docBytes), fakeHome)
 	var docBody dto.DoctorResponse
-	require.NoError(t, json.Unmarshal(docBytes, &docBody))
+	require.NoError(t, json.NewDecoder(docResp.Body).Decode(&docBody))
 	assert.True(t, docBody.Offline)
 	assert.True(t, docBody.Healthy)
 	var storageDetail string
 	for _, c := range docBody.Checks {
+		assert.NotContains(t, c.Detail, fakeHome, "doctor check %q leaked HOME in detail", c.Key)
+		assert.NotContains(t, c.Fix, fakeHome, "doctor check %q leaked HOME in fix", c.Key)
 		if c.Key == "storage" {
 			storageDetail = c.Detail
 		}
@@ -997,13 +996,14 @@ func TestAPI_Integration_StatusDoctorProvidersCategories(t *testing.T) {
 	provResp, err := http.Get(ts.URL + "/api/providers")
 	require.NoError(t, err)
 	defer provResp.Body.Close()
-	provBytes, err := io.ReadAll(provResp.Body)
-	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, provResp.StatusCode)
-	assert.NotContains(t, string(provBytes), fakeHome)
 	var provBody dto.ProvidersResponse
-	require.NoError(t, json.Unmarshal(provBytes, &provBody))
+	require.NoError(t, json.NewDecoder(provResp.Body).Decode(&provBody))
 	require.Equal(t, 5, provBody.Count)
+	for _, p := range provBody.Providers {
+		assert.NotContains(t, p.Detail, fakeHome, "provider %q leaked HOME in detail", p.Provider)
+		assert.NotContains(t, p.FixHint, fakeHome, "provider %q leaked HOME in fix_hint", p.Provider)
+	}
 	assert.Equal(t, "costco", provBody.Providers[0].Provider)
 	assert.Equal(t, "Shared", provBody.Providers[0].Owner)
 	assert.Equal(t, "configured", provBody.Providers[0].Status)

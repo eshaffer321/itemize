@@ -50,20 +50,16 @@ func ParseIntParam(r *http.Request, name string, defaultVal int) int {
 
 // ParseBoolParam parses a boolean query parameter with a default value.
 func ParseBoolParam(r *http.Request, name string, defaultVal bool) bool {
-	val := strings.TrimSpace(r.URL.Query().Get(name))
-	if val == "" {
-		return defaultVal
-	}
-	parsed, err := strconv.ParseBool(val)
+	parsed, err := ParseStrictBoolParam(r, name, defaultVal)
 	if err != nil {
 		return defaultVal
 	}
 	return parsed
 }
 
-// parseStrictBoolParam parses an optional boolean query parameter, returning an
+// ParseStrictBoolParam parses an optional boolean query parameter, returning an
 // error if a non-empty value is not a valid boolean.
-func parseStrictBoolParam(r *http.Request, name string, defaultVal bool) (bool, error) {
+func ParseStrictBoolParam(r *http.Request, name string, defaultVal bool) (bool, error) {
 	val := strings.TrimSpace(r.URL.Query().Get(name))
 	if val == "" {
 		return defaultVal, nil
