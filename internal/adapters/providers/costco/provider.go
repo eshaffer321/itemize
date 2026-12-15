@@ -31,26 +31,20 @@ type costcoClient interface {
 type Provider struct {
 	client    costcoClient
 	costcoCfg costcogo.Config
-	tokenPath string
 	logger    *slog.Logger
 	rateLimit time.Duration
 }
 
-// NewProviderFromTokenFile creates a Costco provider that acquires the shared
-// cross-process Costco token lease around each operation and re-validates
-// tokenPath before initializing costco-go, preventing in-flight token refreshes
-// from racing with concurrent connects or resurrecting disconnected token files.
-func NewProviderFromTokenFile(costcoCfg costcogo.Config, tokenPath string, logger *slog.Logger) *Provider {
+// NewProvider creates a Costco provider that acquires the shared cross-process
+// Costco token lease around each operation and validates the canonical token
+// file (~/.costco/tokens.json or COSTCO_TEST_CONFIG_PATH) that costco-go reads
+// and writes before initializing the SDK client.
+func NewProvider(costcoCfg costcogo.Config, logger *slog.Logger) *Provider {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	trimmed := strings.TrimSpace(tokenPath)
-	if trimmed != "" {
-		trimmed = filepath.Clean(trimmed)
-	}
 	return &Provider{
 		costcoCfg: costcoCfg,
-		tokenPath: trimmed,
 		logger:    logger,
 		rateLimit: 3 * time.Second, // Conservative rate limit for Costco
 	}
@@ -60,27 +54,28 @@ func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
 	if p.client != nil {
 		return p.client, func() {}, nil
 	}
-	if p.tokenPath == "" {
-		return nil, func() {}, fmt.Errorf("%w; run 'itemize connect costco'", connectadapter.ErrCostcoTokenNotFound)
+	tokenPath, err := connectadapter.DefaultCostcoTokenPath()
+	if err != nil {
+		return nil, func() {}, err
 	}
 
-	if _, dirErr := os.Stat(filepath.Dir(p.tokenPath)); errors.Is(dirErr, os.ErrNotExist) {
-		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect costco'", connectadapter.ErrCostcoTokenNotFound, p.tokenPath)
+	if _, dirErr := os.Stat(filepath.Dir(tokenPath)); errors.Is(dirErr, os.ErrNotExist) {
+		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect costco'", connectadapter.ErrCostcoTokenNotFound, tokenPath)
 	}
 
-	lease, lockErr := connectadapter.AcquireCostcoTokenLease(p.tokenPath, operation)
+	lease, lockErr := connectadapter.AcquireCostcoTokenLease(tokenPath, operation)
 	if lockErr != nil {
 		return nil, func() {}, lockErr
 	}
 
-	tokens, err := connectadapter.LoadCostcoTokens(p.tokenPath)
+	tokens, err := connectadapter.LoadCostcoTokens(tokenPath)
 	if err != nil {
 		lease.Release()
 		return nil, func() {}, err
 	}
 	if tokens == nil || (strings.TrimSpace(tokens.IDToken) == "" && strings.TrimSpace(tokens.RefreshToken) == "") {
 		lease.Release()
-		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect costco'", connectadapter.ErrCostcoTokenNotFound, p.tokenPath)
+		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect costco'", connectadapter.ErrCostcoTokenNotFound, tokenPath)
 	}
 
 	return costcogo.NewClient(p.costcoCfg), lease.Release, nil

@@ -1576,8 +1576,8 @@ func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
 func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 	t.Run("missing token directory returns ErrCostcoTokenNotFound without creating directory", func(t *testing.T) {
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
-		tokenPath := filepath.Join(costcoDir, "tokens.json")
-		p := NewProviderFromTokenFile(costcogo.Config{}, tokenPath, nil)
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
+		p := NewProvider(costcogo.Config{}, nil)
 
 		err := p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenNotFound)
@@ -1589,8 +1589,9 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 	t.Run("deleted token file after disconnect fails cleanly without resurrecting file", func(t *testing.T) {
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 		tokenPath := filepath.Join(costcoDir, "tokens.json")
-		p := NewProviderFromTokenFile(costcogo.Config{}, tokenPath, slog.Default())
+		p := NewProvider(costcogo.Config{}, slog.Default())
 
 		_, err := p.FetchOrders(t.Context(), providers.FetchOptions{
 			StartDate: time.Now().AddDate(0, 0, -7),
@@ -1603,6 +1604,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 	t.Run("contends cleanly with AcquireCostcoTokenLease during active connect or disconnect", func(t *testing.T) {
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 		tokenPath := filepath.Join(costcoDir, "tokens.json")
 		require.NoError(t, os.WriteFile(tokenPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
 
@@ -1610,7 +1612,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		require.NoError(t, err)
 		defer lease.Release()
 
-		p := NewProviderFromTokenFile(costcogo.Config{}, tokenPath, slog.Default())
+		p := NewProvider(costcogo.Config{}, slog.Default())
 		err = p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, procguard.ErrLocked)
 		_, err = p.GetOrderDetails(t.Context(), "21104839201948372610492")
@@ -1623,12 +1625,13 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		}
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 		realFile := filepath.Join(t.TempDir(), "real.json")
 		require.NoError(t, os.WriteFile(realFile, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
 		tokenPath := filepath.Join(costcoDir, "tokens.json")
 		require.NoError(t, os.Symlink(realFile, tokenPath))
 
-		p := NewProviderFromTokenFile(costcogo.Config{}, tokenPath, slog.Default())
+		p := NewProvider(costcogo.Config{}, slog.Default())
 		err := p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenSymlink)
 	})

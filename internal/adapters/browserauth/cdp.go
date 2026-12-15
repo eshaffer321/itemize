@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -396,7 +397,12 @@ func isIgnorableDetachErr(err error) bool {
 	var cdpErr *CDPError
 	if errors.As(err, &cdpErr) {
 		// -32000 / -32001 cover target/session already closed or not found in Chromium CDP.
-		return cdpErr.Code == -32000 || cdpErr.Code == -32001
+		// Chromium's Target.detachFromTarget can also return -32602 ("No session with given id")
+		// when the target closes right after a storage read completes.
+		if cdpErr.Code == -32000 || cdpErr.Code == -32001 {
+			return true
+		}
+		return cdpErr.Code == -32602 && strings.Contains(strings.ToLower(cdpErr.Message), "no session with given id")
 	}
 	return false
 }

@@ -807,7 +807,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		idTok := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix()})
 
 		// Browser never appears on signin.costco.com during any tick (fast SSO/passkey),
-		// but www.costco.com settles with MSAL tokens on tick 2.
+		// so www.costco.com settles after costcoUnseenSignInSettlePolls ticks and harvests.
 		fakeSess := newFakeBrowserSession(
 			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
 			fakePollStep{
@@ -830,7 +830,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, TargetCostco, summary.Target)
-		// Tick 1 waited (0 DOMStorage calls); Tick 2 settled and harvested (1 call).
+		// First 4 ticks waited (0 DOMStorage calls); 5th settled tick harvested (1 call).
 		assert.Equal(t, 1, fakeSess.DOMStorageCallCount())
 	})
 
@@ -919,5 +919,122 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		// Now that both tokens and saved email are gone, Disconnect returns ErrNotConnected.
 		_, err = conn.Disconnect(t.Context(), "")
 		require.ErrorIs(t, err, appconnect.ErrNotConnected)
+	})
+
+	t.Run("reads sessionStorage when localStorage has another complete account but active account is split", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		idA := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix(), "email": "acctA@example.com"})
+		idB := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix(), "email": "acctB@example.com"})
+
+		fakeSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/authorize"}}},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "msal." + costcogo.ClientID + ".active-account-filters", Value: `{"homeAccountId":"acctB.b2c","localAccountId":"acctB"}`},
+					{Key: "a-id", Value: makeMSALEntryJSON(t, "IdToken", idA, costcogo.ClientID, costcoSignInHost, "acctA.b2c", "")},
+					{Key: "a-rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-acctA", costcogo.ClientID, costcoSignInHost, "acctA.b2c", "")},
+					{Key: "b-id", Value: makeMSALEntryJSON(t, "IdToken", idB, costcogo.ClientID, costcoSignInHost, "acctB.b2c", "")},
+				},
+				sessionStorage: []browserauth.DOMStorageEntry{
+					{Key: "b-rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-acctB-session", costcogo.ClientID, costcoSignInHost, "acctB.b2c", "")},
+				},
+			},
+		)
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return fakeSess, nil }
+		var validatedRT string
+		conn.validateTokens = func(_ context.Context, tok *costcogo.StoredTokens, _ string) error {
+			validatedRT = tok.RefreshToken
+			return nil
+		}
+
+		_, err := conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "rt-acctB-session", validatedRT, "must read sessionStorage for active account B rather than returning inactive account A")
+		assert.Equal(t, 2, fakeSess.DOMStorageCallCount(), "must consult both localStorage and sessionStorage when active account is split")
+
+		savedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
+		require.NoError(t, err)
+		require.NotNil(t, savedCfg)
+		assert.Equal(t, "acctB@example.com", savedCfg.Email)
+	})
+
+	t.Run("delays CDP attachment across slow initial redirect before signin.costco.com", func(t *testing.T) {
+		_ = setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		idTok := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix()})
+
+		// Initial page lingers on www.costco.com for 4 ticks before redirecting to
+		// signin.costco.com; DOMStorage must NOT attach during those 4 initial ticks.
+		var sawSignInPoll bool
+		preSignInStep := fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}}}
+		fakeSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			preSignInStep,
+			preSignInStep,
+			preSignInStep,
+			preSignInStep,
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/authorize"}}},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "id", Value: makeMSALEntryJSON(t, "IdToken", idTok, costcogo.ClientID, costcoSignInHost, "u1.b2c", "")},
+					{Key: "rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-slow-redirect", costcogo.ClientID, costcoSignInHost, "u1.b2c", "")},
+				},
+			},
+		)
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return fakeSess, nil }
+		conn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error {
+			sawSignInPoll = true
+			return nil
+		}
+
+		_, err := conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.NoError(t, err)
+		assert.True(t, sawSignInPoll)
+		assert.Equal(t, 1, fakeSess.DOMStorageCallCount(), "must attach DOMStorage only once after signin.costco.com completes")
+	})
+
+	t.Run("disconnect propagates I/O read errors on unreadable config.json instead of hiding them", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0000 permission test requires non-root POSIX")
+		}
+		costcoDir := setIsolatedCostcoDir(t)
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokPath := filepath.Join(costcoDir, "tokens.json")
+		cfgPath := filepath.Join(costcoDir, "config.json")
+
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com"}`), 0o600))
+		require.NoError(t, os.Chmod(cfgPath, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o600) })
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+
+		// 1. tokens.json absent + unreadable config.json -> surfaces permission error, NOT ErrNotConnected.
+		_, err := conn.Disconnect(t.Context(), "")
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, appconnect.ErrNotConnected), "I/O read error must not be disguised as ErrNotConnected")
+		assert.ErrorIs(t, err, os.ErrPermission)
+
+		// 2. tokens.json present + unreadable config.json -> removes tokens.json and reports config read error.
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		_, err = conn.Disconnect(t.Context(), "")
+		require.Error(t, err)
+		assert.ErrorIs(t, err, os.ErrPermission)
+		assert.NoFileExists(t, tokPath)
 	})
 }

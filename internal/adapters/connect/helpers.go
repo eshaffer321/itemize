@@ -17,7 +17,11 @@ import (
 
 const maxCookieSnapshotBytes = 4 << 20 // 4 MiB
 
-var errFileTooLarge = errors.New("file exceeds maximum size")
+var (
+	errFileTooLarge   = errors.New("file exceeds maximum size")
+	errFileSymlink    = errors.New("path is a symlink")
+	errFileNonRegular = errors.New("path is not a regular file")
+)
 
 type snapshotInspectSpec struct {
 	label       string
@@ -56,16 +60,58 @@ func inspectSnapshotFile(path string, spec snapshotInspectSpec) (os.FileInfo, er
 	return info, nil
 }
 
-// readBoundedFile opens an already Lstat-verified regular file and reads at
-// most maxBytes, returning errFileTooLarge if the file exceeds maxBytes.
+// readSnapshotFile opens path without following a leaf symlink, validates the
+// opened handle as a regular non-empty bounded-size file, and reads its bytes
+// from that same file handle without a path-based reopen.
+func readSnapshotFile(path string, spec snapshotInspectSpec) ([]byte, error) {
+	f, info, err := openRegularNoFollow(path)
+	if err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return nil, fmt.Errorf("%w (%s); run '%s'", spec.errNotFound, path, spec.fixCmd)
+		case errors.Is(err, errFileSymlink):
+			return nil, fmt.Errorf("%w (%q): remove or move the symlink aside before running '%s'", spec.errSymlink, path, spec.fixCmd)
+		case errors.Is(err, errFileNonRegular):
+			return nil, fmt.Errorf("%w (%q)", spec.errNonReg, path)
+		default:
+			return nil, fmt.Errorf("read %s file: %w", spec.label, err)
+		}
+	}
+	defer func() { _ = f.Close() }()
+
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("%w (%q); run '%s'", spec.errEmpty, path, spec.fixCmd)
+	}
+	if info.Size() > spec.maxBytes {
+		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", spec.errTooLarge, path, spec.maxBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, spec.maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s file: %w", spec.label, err)
+	}
+	if int64(len(data)) > spec.maxBytes {
+		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", spec.errTooLarge, path, spec.maxBytes)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w (%q); run '%s'", spec.errEmpty, path, spec.fixCmd)
+	}
+	return data, nil
+}
+
+// readBoundedFile opens a regular file without following a leaf symlink and
+// reads at most maxBytes from that handle, returning errFileTooLarge if the
+// file exceeds maxBytes.
 func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
-	// #nosec G304 -- caller verified path via Lstat as a regular cookie snapshot.
-	f, err := os.Open(path)
+	f, info, err := openRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 
+	if info.Size() > maxBytes {
+		return nil, errFileTooLarge
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err

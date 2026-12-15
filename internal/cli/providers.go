@@ -67,11 +67,6 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 		return nil, fmt.Errorf("costco: %w (~/.costco/tokens.json not found; run 'itemize connect costco')", ErrProviderNotConfigured)
 	}
 
-	tokenPath, err := connectadapter.DefaultCostcoTokenPath()
-	if err != nil {
-		return nil, err
-	}
-
 	costcoLogger := logging.WithSystem(base, "costco")
 	costcoConfig := costcogo.Config{
 		Email:           email,
@@ -79,7 +74,7 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 		Logger:          costcoLogger,
 	}
 
-	return costco.NewProviderFromTokenFile(costcoConfig, tokenPath, costcoLogger), nil
+	return costco.NewProvider(costcoConfig, costcoLogger), nil
 }
 
 // NewWalmartProvider creates a new Walmart provider with a CLI-scoped logger.

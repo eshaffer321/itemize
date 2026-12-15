@@ -164,11 +164,8 @@ func (c *WalmartConnector) NormalizeAccount(req appconnect.Request) (string, err
 	return "", nil
 }
 
-// InspectWalmartCookieFile validates metadata for a Walmart cookie snapshot
-// without following a leaf symlink (Lstat), enforcing identical regular,
-// non-empty, <= 4 MiB invariants across Status, discovery, doctor, and sync.
-func InspectWalmartCookieFile(path string) (os.FileInfo, error) {
-	return inspectSnapshotFile(path, snapshotInspectSpec{
+func walmartCookieInspectSpec() snapshotInspectSpec {
+	return snapshotInspectSpec{
 		label:       "Walmart cookie",
 		fixCmd:      "itemize connect walmart",
 		maxBytes:    MaxWalmartCookieFileBytes,
@@ -177,26 +174,21 @@ func InspectWalmartCookieFile(path string) (os.FileInfo, error) {
 		errNonReg:   ErrWalmartCookieNonRegular,
 		errEmpty:    ErrWalmartCookieEmpty,
 		errTooLarge: ErrWalmartCookieTooLarge,
-	})
+	}
 }
 
-// ReadWalmartCookieSnapshot validates path via InspectWalmartCookieFile and
-// reads the bounded snapshot bytes (up to MaxWalmartCookieFileBytes).
+// InspectWalmartCookieFile validates metadata for a Walmart cookie snapshot
+// without following a leaf symlink (Lstat), enforcing identical regular,
+// non-empty, <= 4 MiB invariants across Status, discovery, doctor, and sync.
+func InspectWalmartCookieFile(path string) (os.FileInfo, error) {
+	return inspectSnapshotFile(path, walmartCookieInspectSpec())
+}
+
+// ReadWalmartCookieSnapshot opens path without following a leaf symlink,
+// validates the opened handle as a regular file, and reads bounded snapshot
+// bytes (up to MaxWalmartCookieFileBytes).
 func ReadWalmartCookieSnapshot(path string) ([]byte, error) {
-	if _, err := InspectWalmartCookieFile(path); err != nil {
-		return nil, err
-	}
-	data, err := readBoundedFile(path, MaxWalmartCookieFileBytes)
-	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrWalmartCookieTooLarge, path, MaxWalmartCookieFileBytes)
-		}
-		return nil, fmt.Errorf("read Walmart cookie file: %w", err)
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("%w (%q); run 'itemize connect walmart'", ErrWalmartCookieEmpty, path)
-	}
-	return data, nil
+	return readSnapshotFile(path, walmartCookieInspectSpec())
 }
 
 // NewWalmartTempClient materializes rawSnapshot inside a private 0700 temp

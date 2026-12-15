@@ -962,9 +962,10 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		attachArrived := make(chan struct{})
 		releaseAttach := make(chan struct{})
 		var (
-			mu         sync.Mutex
-			methods    []string
-			failDetach bool
+			mu          sync.Mutex
+			methods     []string
+			detachErr   map[string]any
+			blockAttach = true
 		)
 		peerDone := make(chan struct{})
 		go func() {
@@ -984,12 +985,13 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 				}
 				mu.Lock()
 				methods = append(methods, req.Method)
-				shouldFailDetach := failDetach
+				curBlock := blockAttach
+				curDetachErr := detachErr
 				mu.Unlock()
 
 				switch req.Method {
 				case "Target.attachToTarget":
-					if !shouldFailDetach {
+					if curBlock {
 						close(attachArrived)
 						<-releaseAttach
 					}
@@ -1005,10 +1007,10 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 						"result": map[string]any{"entries": [][]string{{"k", "v"}}},
 					})
 				case "Target.detachFromTarget":
-					if shouldFailDetach {
+					if curDetachErr != nil {
 						_ = writeNULJSON(peerWrite, map[string]any{
 							"id":    req.ID,
-							"error": map[string]any{"code": -32603, "message": "internal detach failure"},
+							"error": curDetachErr,
 						})
 						continue
 					}
@@ -1032,15 +1034,32 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		mu.Lock()
 		gotCancelMethods := append([]string(nil), methods...)
 		methods = nil
-		failDetach = true
+		blockAttach = false
+		detachErr = map[string]any{"code": -32603, "message": "internal detach failure"}
 		mu.Unlock()
 		assert.Equal(t, []string{"Target.attachToTarget", "Target.detachFromTarget"}, gotCancelMethods)
 
 		// 2. Non-ignorable detach failure after a clean read surfaces as an error instead of returning entries.
-		gotEntries, detachErr := client.GetDOMStorageItems(t.Context(), "T-DETACH-FAIL", "https://www.costco.com", true)
-		require.Error(t, detachErr)
+		gotEntries, gotDetachErr := client.GetDOMStorageItems(t.Context(), "T-DETACH-FAIL", "https://www.costco.com", true)
+		require.Error(t, gotDetachErr)
 		assert.Nil(t, gotEntries)
-		assert.Contains(t, detachErr.Error(), "detach target after DOMStorage read")
+		assert.Contains(t, gotDetachErr.Error(), "detach target after DOMStorage read")
+
+		// 3. Specific Chromium -32602 "No session with given id" preserves entries when tab closes post-read.
+		mu.Lock()
+		detachErr = map[string]any{"code": -32602, "message": "No session with given id"}
+		mu.Unlock()
+		gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-GONE", "https://www.costco.com", true)
+		require.NoError(t, gotDetachErr)
+		assert.Equal(t, []DOMStorageEntry{{Key: "k", Value: "v"}}, gotEntries)
+
+		// 4. Other -32602 errors remain non-ignorable and must not return entries.
+		mu.Lock()
+		detachErr = map[string]any{"code": -32602, "message": "Invalid parameters"}
+		mu.Unlock()
+		gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-INVALID", "https://www.costco.com", true)
+		require.Error(t, gotDetachErr)
+		assert.Nil(t, gotEntries)
 
 		_ = client.Close()
 		_ = peerWrite.Close()
