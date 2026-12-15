@@ -18,6 +18,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -498,14 +499,13 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 			if tc.skipOnWindows && runtime.GOOS == "windows" {
 				t.Skip("symlink test runs on POSIX")
 			}
+			testenv.Isolate(t)
 			tmpDir := t.TempDir()
 			home := filepath.Join(tmpDir, "home")
 			t.Setenv("HOME", home)
 			t.Setenv("USERPROFILE", home)
 			t.Setenv("ITEMIZE_TARGET_DIR", filepath.Join(tmpDir, "target"))
 			t.Setenv("COSTCO_TEST_CONFIG_PATH", filepath.Join(tmpDir, "costco"))
-			t.Setenv("COSTCO_EMAIL", "")
-			clearCLIAuthLLMEnv(t)
 
 			cookiePath := filepath.Join(home, ".walmart-api", "cookies.json")
 			tc.setup(t, cookiePath)

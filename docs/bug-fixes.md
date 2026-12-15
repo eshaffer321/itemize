@@ -12,6 +12,21 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-14: Tests read the developer's keychain and exported credentials (shared isolation helper)
+
+**Description:** Test isolation was split across `clearCLIAuthLLMEnv` (`internal/cli`), `clearLLMEnv` (`internal/adapters/clients`), `isolateConfigHome` (`internal/infrastructure/config`), `setTestHome` (`internal/adapters/connect`), and inline `t.Setenv` blocks. None covered every live-state variable. Twelve tests reached `credentials.DefaultStore` with the OS keychain enabled, so on a developer's Mac they read the real saved Monarch session and LLM keys. Among them were every `newTestRouter` test that dispatches `auth`, `sync`, or `-json`, and three `NewMonarchClient` tests. Two more tests read exported values: `TestResolveCacheReviewThreshold` used `CATEGORIZER_REVIEW_THRESHOLD`, and `TestRun_ZeroAPIKeyLLMDisplayAndFixHints` used `OPENAI_BASE_URL`.
+
+**Test cases that reproduce the bug**
+
+- Full suite with canary values exported for every live-state variable: `TestResolveCacheReviewThreshold/openai-decisions_backend_default_threshold_is_resolved_when_explicit_threshold_is_unset` and two `TestRun_ZeroAPIKeyLLMDisplayAndFixHints` `OPENAI_BASE_URL` subtests failed.
+- Full suite with a temporary probe in `DefaultStore` that recorded each caller using the real keychain: `TestRouter_ProviderSyncAndValidation`, `TestRouter_MultiSync`, `TestRouter_JSONOutputAndExitCodes`, `TestIssue224AuthLoginParseErrorPreservesJSONMode`, `TestIssue224VerboseFlagSafetyAndAuthLogger`, `TestReviewAuthJSONAfterConsumedTerminator`, `TestReviewAuthJSONFalseWhenModelValueLooksLikeFlag`, `TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage`, `TestResolveCacheReviewThreshold`, and `TestNewMonarchClient_{UsesCookie,UsesInjectedLogger,FallsBackToCookieEnv}`.
+
+**Fix applied:** `testenv.Isolate(t)` (`internal/testutil/testenv`) replaces the per-package helpers. It points `HOME`/`USERPROFILE` at an empty temp dir and `MONARCH_DB_PATH` at a temp file. It sets `ITEMIZE_DISABLE_KEYCHAIN=1` and unsets every credential, path override, and backend or account selector. `newTestRouter` and the tests above call it. `TestIsolate_ClassifiesEveryEnvVarInSource` fails when non-test code names an env var that `Isolate` doesn't classify. The CI test step exports canary values for every isolated variable, and `TestCIExportsCanaryForEveryIsolatedVar` keeps that list in step. After the fix, the canary run passes, the keychain probe records no callers, and nothing is written into the canary paths.
+
+**Commit reference:** see `git log --grep "shared live-state isolation helper"`.
+
+---
+
 ### 2026-12-14: `itemize serve` DNS rebinding, CORS edge cases, unauthenticated remote binds, and SSE-hostile timeouts (issue #292)
 
 **Description:** Live QA of `itemize serve` found four transport and security gaps:

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -71,7 +72,7 @@ providers:
 }
 
 func TestLoadOrEnv_HomeDepotCookieFileEnvFillsUnsetConfig(t *testing.T) {
-	isolateConfigHome(t)
+	testenv.Isolate(t)
 	t.Setenv("HOMEDEPOT_COOKIE_FILE", " /tmp/env.json ")
 	path := filepath.Join(t.TempDir(), "config.yaml")
 

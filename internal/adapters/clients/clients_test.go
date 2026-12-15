@@ -21,6 +21,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -39,28 +40,8 @@ func selectTestChatBackend(t *testing.T, cfg *config.Config, logger *slog.Logger
 	return diag.raw, backend.Info(), warnings, nil
 }
 
-// clearLLMEnv removes env vars that SelectBackend/SelectLLM consults and isolates
-// tests from developer credentials on disk or in the OS keyring.
-func clearLLMEnv(t *testing.T) {
-	t.Helper()
-	for _, k := range []string{
-		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
-		"CHATGPT_MODEL",
-		"OPENROUTER_API_KEY", "OPENROUTER_MODEL",
-		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
-		"GEMINI_API_KEY", "GEMINI_MODEL",
-		"CATEGORIZER_PROVIDER", "CATEGORIZER_REVIEW_THRESHOLD", "CATEGORIZER_EXPLICIT_REVIEW",
-		"CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
-		"AGY_CLI_BINARY", "AGY_CLI_MODEL",
-	} {
-		t.Setenv(k, "")
-	}
-	t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
-	t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent-credentials.json"))
-}
-
 func TestSelectBackend_ExplicitOpenAI(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		OpenAI:      config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 		Categorizer: config.CategorizerConfig{Provider: "openai"},
@@ -75,7 +56,7 @@ func TestSelectBackend_ExplicitOpenAI(t *testing.T) {
 }
 
 func TestSelectBackend_ExplicitOpenAI_MissingKey(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Categorizer: config.CategorizerConfig{Provider: "openai"},
 	}
@@ -87,7 +68,7 @@ func TestSelectBackend_ExplicitOpenAI_MissingKey(t *testing.T) {
 }
 
 func TestSelectBackend_ExplicitAnthropic(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Anthropic:   config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
@@ -102,7 +83,7 @@ func TestSelectBackend_ExplicitAnthropic(t *testing.T) {
 }
 
 func TestSelectBackend_ExplicitAnthropic_DefaultsModelWhenMissing(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Anthropic:   config.AnthropicConfig{APIKey: "anth-key"},
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
@@ -117,7 +98,7 @@ func TestSelectBackend_ExplicitAnthropic_DefaultsModelWhenMissing(t *testing.T) 
 }
 
 func TestSelectBackend_ExplicitAnthropic_MissingKey(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Categorizer: config.CategorizerConfig{Provider: "anthropic"},
 	}
@@ -129,7 +110,7 @@ func TestSelectBackend_ExplicitAnthropic_MissingKey(t *testing.T) {
 }
 
 func TestSelectBackend_UnknownProvider(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Categorizer: config.CategorizerConfig{Provider: "unknown-provider"},
 	}
@@ -141,7 +122,7 @@ func TestSelectBackend_UnknownProvider(t *testing.T) {
 }
 
 func TestSelectBackend_AutoDetect_OpenAIOnly(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 	}
@@ -155,7 +136,7 @@ func TestSelectBackend_AutoDetect_OpenAIOnly(t *testing.T) {
 }
 
 func TestSelectBackend_AutoDetect_AnthropicOnly(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 	}
@@ -169,7 +150,7 @@ func TestSelectBackend_AutoDetect_AnthropicOnly(t *testing.T) {
 }
 
 func TestSelectBackend_AutoDetect_AnthropicOnly_DefaultsModelWhenMissing(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key"},
 	}
@@ -183,7 +164,7 @@ func TestSelectBackend_AutoDetect_AnthropicOnly_DefaultsModelWhenMissing(t *test
 }
 
 func TestSelectBackend_AutoDetect_BothKeysPrefersOpenAI(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		OpenAI:    config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
@@ -198,7 +179,7 @@ func TestSelectBackend_AutoDetect_BothKeysPrefersOpenAI(t *testing.T) {
 }
 
 func TestSelectBackend_AutoDetect_NoKeys(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{}
 
 	_, _, _, err := selectTestChatBackend(t, cfg, discardLogger())
@@ -208,7 +189,7 @@ func TestSelectBackend_AutoDetect_NoKeys(t *testing.T) {
 }
 
 func TestSelectBackend_CaseInsensitiveProvider(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Anthropic:   config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
 		Categorizer: config.CategorizerConfig{Provider: "  Anthropic  "},
@@ -222,7 +203,7 @@ func TestSelectBackend_CaseInsensitiveProvider(t *testing.T) {
 }
 
 func TestNewMonarchClient_UsesCookie(t *testing.T) {
-	t.Setenv("MONARCH_COOKIE", "")
+	testenv.Isolate(t)
 	cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "sessionid=abc; csrftoken=def"}}
 
 	client, err := NewMonarchClient(cfg, nil)
@@ -231,7 +212,7 @@ func TestNewMonarchClient_UsesCookie(t *testing.T) {
 }
 
 func TestNewMonarchClient_UsesInjectedLogger(t *testing.T) {
-	t.Setenv("MONARCH_COOKIE", "")
+	testenv.Isolate(t)
 	cfg := &config.Config{Monarch: config.MonarchConfig{Cookie: "sessionid=abc; csrftoken=def"}}
 
 	client, err := NewMonarchClient(cfg, discardLogger())
@@ -240,6 +221,7 @@ func TestNewMonarchClient_UsesInjectedLogger(t *testing.T) {
 }
 
 func TestNewMonarchClient_FallsBackToCookieEnv(t *testing.T) {
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{}
 
@@ -265,8 +247,7 @@ func TestNewMonarchClient_MissingCookie(t *testing.T) {
 }
 
 func TestNewMonarchClient_DoesNotRequireLLMKey(t *testing.T) {
-	clearLLMEnv(t)
-	t.Setenv("MONARCH_COOKIE", "")
+	testenv.Isolate(t)
 
 	_, err := NewMonarchClient(&config.Config{}, discardLogger())
 	assert.Error(t, err, "missing MONARCH_COOKIE fails")
@@ -357,8 +338,7 @@ func TestResolveMonarchCookieWithStore_PrecedenceFailClosedAndShadowWarning(t *t
 	})
 
 	t.Run("NewClientsWithOptions uses injected Store for Monarch and LLM", func(t *testing.T) {
-		clearLLMEnv(t)
-		t.Setenv("MONARCH_COOKIE", "")
+		testenv.Isolate(t)
 		store := newTestStore(t, credentials.NewMemoryKeyring(), filepath.Join(t.TempDir(), "creds.json"))
 		require.NoError(t, store.Set(ctx, credentials.Record{
 			Provider:      credentials.ProviderMonarch,
@@ -411,7 +391,7 @@ func TestEligibleCategories(t *testing.T) {
 }
 
 func TestNewClientsWithOptions_InvalidRulesFailFast(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{
 		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
@@ -428,7 +408,7 @@ func TestNewClientsWithOptions_InvalidRulesFailFast(t *testing.T) {
 }
 
 func TestNewClientsWithOptions_WiresRulesAndExcludeCategories(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{
 		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
@@ -448,7 +428,7 @@ func TestNewClientsWithOptions_WiresRulesAndExcludeCategories(t *testing.T) {
 }
 
 func TestNewClientsWithOptions_WiresMaxFewShotExamples(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 
 	t.Run("omitted defaults to DefaultMaxFewShotExamples", func(t *testing.T) {
@@ -488,7 +468,7 @@ func TestNewClientsWithOptions_WiresMaxFewShotExamples(t *testing.T) {
 }
 
 func TestNewClientsWithOptions_DefaultMemoryCache(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	cfg := &config.Config{
 		OpenAI: config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
@@ -510,7 +490,7 @@ func TestNewClientsWithOptions_DefaultMemoryCache(t *testing.T) {
 }
 
 func TestSelectBackend_ReturnsWarningsWhenBothKeysSet(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		OpenAI:    config.OpenAIConfig{APIKey: "open-key", Model: "gpt-test"},
 		Anthropic: config.AnthropicConfig{APIKey: "anth-key", Model: "claude-test"},
@@ -530,7 +510,7 @@ func TestSelectBackend_ReturnsWarningsWhenBothKeysSet(t *testing.T) {
 }
 
 func TestNewClientsWithOptions_WiresMonarchSyncTagAndReviewSettings(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 	t.Setenv("MONARCH_SYNC_TAG", "")
 	t.Setenv("MONARCH_SYNC_TAG_COLOR", "")
@@ -577,7 +557,7 @@ func TestWrapMonarchError_AndIsMonarchAuthError(t *testing.T) {
 
 func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	t.Run("auto-detect selects openai when custom OPENAI_BASE_URL is set without API key", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1/")
 		cfg := &config.Config{
 			OpenAI: config.OpenAIConfig{Model: "llama3.2"},
@@ -594,7 +574,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	})
 
 	t.Run("explicit openai with custom base_url in config works without API key", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:      config.OpenAIConfig{BaseURL: "http://127.0.0.1:1234/v1", Model: "qwen2.5"},
 			Categorizer: config.CategorizerConfig{Provider: "openai"},
@@ -611,7 +591,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	})
 
 	t.Run("default OpenAI base URL still requires OPENAI_API_KEY", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:      config.OpenAIConfig{BaseURL: "https://api.openai.com/v1/"},
 			Categorizer: config.CategorizerConfig{Provider: "openai"},
@@ -623,7 +603,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	})
 
 	t.Run("invalid OPENAI_BASE_URL fails validation without echoing credentials", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI: config.OpenAIConfig{BaseURL: "ftp://user:supersecret@gateway.example/v1?api_key=leakme"},
 		}
@@ -636,7 +616,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	})
 
 	t.Run("non-loopback HTTP OPENAI_BASE_URL with API key is rejected", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI: config.OpenAIConfig{
 				APIKey:  "sk-secret",
@@ -650,7 +630,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	})
 
 	t.Run("custom OPENAI_BASE_URL plus ANTHROPIC_API_KEY prefers openai with warning", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:    config.OpenAIConfig{BaseURL: "http://localhost:11434/v1", Model: "llama3.2"},
 			Anthropic: config.AnthropicConfig{APIKey: "anth-key"},
@@ -666,7 +646,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	})
 
 	t.Run("explicit claude-cli requires no API key and uses defaults", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "  Claude-CLI  "},
 		}
@@ -682,7 +662,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	})
 
 	t.Run("explicit claude-cli overrides binary, model, and takes precedence over API keys", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("CATEGORIZER_PROVIDER", "claude-cli")
 		t.Setenv("CLAUDE_CLI_MODEL", "sonnet")
 		t.Setenv("CLAUDE_CLI_BINARY", "/opt/bin/claude")
@@ -702,7 +682,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 	})
 
 	t.Run("explicit agy-cli requires no API key, defaults model to default, and respects overrides", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := credentials.NewStore(credentials.StoreOptions{
 			FilePath:  filepath.Join(t.TempDir(), "credentials.json"),
 			ForceFile: true,
@@ -758,7 +738,7 @@ func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {
 }
 
 func TestNewClientsWithOptions_WiresDecisionsAndReviewThreshold(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "sessionid=abc; csrftoken=def")
 
 	t.Run("openai-decisions defaults to 0.46 and explicit review true", func(t *testing.T) {
@@ -805,7 +785,7 @@ func TestNewClientsWithOptions_WiresDecisionsAndReviewThreshold(t *testing.T) {
 }
 
 func TestSelectBackend_ExplicitOpenRouter(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		OpenRouter:  config.OpenRouterConfig{APIKey: "sk-or-v1-test", Model: "anthropic/claude-haiku-4.5"},
 		Categorizer: config.CategorizerConfig{Provider: "openrouter"},
@@ -820,7 +800,7 @@ func TestSelectBackend_ExplicitOpenRouter(t *testing.T) {
 }
 
 func TestSelectBackend_ExplicitGemini(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Gemini:      config.GeminiConfig{APIKey: "AIza-test", Model: "gemini-flash-lite-latest"},
 		Categorizer: config.CategorizerConfig{Provider: "gemini"},
@@ -836,7 +816,7 @@ func TestSelectBackend_ExplicitGemini(t *testing.T) {
 }
 
 func TestSelectBackend_AutoDetect_GeminiOnly(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	cfg := &config.Config{
 		Gemini: config.GeminiConfig{APIKey: "AIza-test"},
 	}

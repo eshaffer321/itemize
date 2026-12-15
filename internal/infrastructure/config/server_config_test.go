@@ -5,12 +5,13 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestLoadOrEnv_ServerConfig(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	write := func(t *testing.T, content string) string {
 		t.Helper()
 		p := filepath.Join(tmpDir, "config.yaml")

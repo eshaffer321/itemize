@@ -33,6 +33,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 type blockingFetchProvider struct {
@@ -402,7 +403,7 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 
 	t.Run("defaultRunProviderSync resolves blank Target account before provider creation", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("ITEMIZE_TARGET_DIR", tmpDir)
 		t.Setenv("MONARCH_COOKIE", "sessionid=test")
 		t.Setenv("OPENAI_API_KEY", "sk-test")

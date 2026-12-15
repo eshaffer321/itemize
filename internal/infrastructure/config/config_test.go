@@ -7,18 +7,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
-
-func isolateConfigHome(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("ITEMIZE_OWNERS_FILE", "")
-	return dir
-}
 
 func TestLoadFromYAML(t *testing.T) {
 	configPath, err := filepath.Abs(filepath.Join("..", "..", "..", "config.yaml"))
@@ -82,7 +75,7 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 }
 
 func TestLoadOrEnv(t *testing.T) {
-	isolateConfigHome(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_DB_PATH", "")
 	t.Chdir(t.TempDir())
 
@@ -94,7 +87,7 @@ func TestLoadOrEnv(t *testing.T) {
 }
 
 func TestLoadOrEnv_FallbackToEnv(t *testing.T) {
-	isolateConfigHome(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_DB_PATH", "fallback.db")
 
 	cfg := LoadOrEnv_WithPath(filepath.Join(t.TempDir(), "nonexistent.yaml"))
@@ -235,7 +228,7 @@ func TestCategorizerConfig_CacheEnabledDefaultsTrue(t *testing.T) {
 }
 
 func TestLoadOrEnv_EnvOverridesLoggingConfigYAML(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	configPath := filepath.Join(tmpDir, "config.yaml")
 
 	content := `
@@ -296,7 +289,7 @@ func TestLoadFromEnv_TargetEnvVars(t *testing.T) {
 }
 
 func TestLoad_EnvExpansionHandlesQuotesInCookieAndLoadWarningOnMalformedYAML(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "")
 	configPath := filepath.Join(tmpDir, "config.yaml")
 
@@ -326,7 +319,7 @@ func TestMonarchConfig_SyncTagAndReviewLowConfidence(t *testing.T) {
 	var zero MonarchConfig
 	assert.True(t, zero.IsReviewLowConfidenceEnabled())
 
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "")
 	configPath := filepath.Join(tmpDir, "config.yaml")
 	content := `
@@ -370,7 +363,7 @@ func TestMonarchConfig_IncludeOrderLinks(t *testing.T) {
 	var zero MonarchConfig
 	assert.True(t, zero.IsIncludeOrderLinksEnabled())
 
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	configPath := filepath.Join(tmpDir, "config.yaml")
 	content := `
 monarch:
@@ -504,7 +497,7 @@ func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
 }
 
 func TestConfig_ZeroAPIKeyLLMSettingsAndEnvOverrides(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	configPath := filepath.Join(tmpDir, "config.yaml")
 	content := `
 storage:
@@ -598,7 +591,7 @@ func TestCategorizerConfig_MaxFewShotExamplesYAML(t *testing.T) {
 }
 
 func TestCategorizerBackendConfig_YAMLAndEnvOverrides(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 
 	t.Run("valid YAML fields and env overrides", func(t *testing.T) {
 		p := filepath.Join(tmpDir, "valid.yaml")
@@ -703,7 +696,7 @@ categorizer:
 }
 
 func TestLoadOrEnv_EnvOverridesAPIKeysOverConfigYAML(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 openai:
@@ -730,7 +723,7 @@ anthropic:
 }
 
 func TestChatGPTConfig_YAMLAndEnvOverride(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 chatgpt:
@@ -755,7 +748,7 @@ categorizer:
 }
 
 func TestOpenRouterConfig_YAMLAndEnvOverride(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 openrouter:
@@ -786,7 +779,7 @@ categorizer:
 }
 
 func TestGeminiConfig_YAMLAndEnvOverride(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 gemini:
@@ -817,7 +810,7 @@ categorizer:
 }
 
 func TestLoadOrEnv_MonarchCookieEnvOverridesConfigYAML(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	p := filepath.Join(tmpDir, "config.yaml")
 	content := `
 monarch:
@@ -854,7 +847,7 @@ monarch:
 }
 
 func TestLoad_IgnoresRemovedLegacyYAMLFields(t *testing.T) {
-	tmpDir := isolateConfigHome(t)
+	tmpDir := testenv.Isolate(t)
 	p := filepath.Join(tmpDir, "legacy.yaml")
 	content := `
 providers:
