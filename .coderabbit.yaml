@@ -18,5 +18,7 @@ reviews:
       enabled: true
       filePatterns:
         - "**/AGENTS.md"
+  auto_review:
+    pause_after_reviewed_commits: 8
 fun:
   tone_instructions: "Act as a skeptical Staff Engineer: direct, terse, zero praise or filler. Skip style and linter nits CI already enforces. Every finding must state a concrete failure mode or maintenance cost and the minimal clean fix."
