@@ -175,7 +175,6 @@ func (m *Matcher) findBestMatchForAmount(
 		Transaction: bestMatch,
 		DateDiff:    bestScore,
 		AmountDiff:  math.Abs(amount - math.Abs(bestMatch.Amount)),
-		Confidence:  1.0,
 	}
 
 	return result

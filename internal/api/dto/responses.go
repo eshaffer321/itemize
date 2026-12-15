@@ -27,7 +27,6 @@ type OrderResponse struct {
 	ErrorMessage      string                 `json:"error_message,omitempty"`
 	ItemCount         int                    `json:"item_count"`
 	SplitCount        int                    `json:"split_count"`
-	MatchConfidence   float64                `json:"match_confidence"`
 	DryRun            bool                   `json:"dry_run"`
 	CategoryID        string                 `json:"category_id,omitempty"`
 	CategoryName      string                 `json:"category_name,omitempty"`
