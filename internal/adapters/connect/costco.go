@@ -44,6 +44,12 @@ var (
 	ErrCostcoTokenNonRegular = errors.New("costco token path is not a regular file")
 	ErrCostcoTokenEmpty      = errors.New("costco token file is empty")
 	ErrCostcoTokenTooLarge   = errors.New("costco token file exceeds maximum size")
+
+	ErrCostcoConfigNotFound   = errors.New("costco session config not found")
+	ErrCostcoConfigSymlink    = errors.New("costco session config path is a symlink")
+	ErrCostcoConfigNonRegular = errors.New("costco session config path is not a regular file")
+	ErrCostcoConfigEmpty      = errors.New("costco session config file is empty")
+	ErrCostcoConfigTooLarge   = errors.New("costco session config file exceeds maximum size")
 )
 
 type costcoCapturedSession struct {
@@ -141,6 +147,78 @@ func InspectCostcoTokenFile(path string) (os.FileInfo, error) {
 	})
 }
 
+// InspectCostcoConfigFile validates metadata for a Costco config file without
+// following a leaf symlink (Lstat), enforcing regular, non-empty, <= 4 MiB
+// invariants uniformly across discovery, doctor, sync, and connect.
+func InspectCostcoConfigFile(path string) (os.FileInfo, error) {
+	return inspectSnapshotFile(path, snapshotInspectSpec{
+		label:       "Costco config",
+		fixCmd:      "itemize connect costco",
+		maxBytes:    MaxCostcoTokenFileBytes,
+		errNotFound: ErrCostcoConfigNotFound,
+		errSymlink:  ErrCostcoConfigSymlink,
+		errNonReg:   ErrCostcoConfigNonRegular,
+		errEmpty:    ErrCostcoConfigEmpty,
+		errTooLarge: ErrCostcoConfigTooLarge,
+	})
+}
+
+// LoadCostcoTokens safely reads and decodes ~/.costco/tokens.json without
+// following symlinks or reading unbounded files. Missing or zero-byte files
+// return (nil, nil); broken paths (symlink, non-regular, >4 MiB) return typed
+// ErrCostcoToken* sentinels.
+func LoadCostcoTokens(path string) (*costcogo.StoredTokens, error) {
+	if _, err := InspectCostcoTokenFile(path); err != nil {
+		if errors.Is(err, ErrCostcoTokenNotFound) || errors.Is(err, ErrCostcoTokenEmpty) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	data, err := readBoundedFile(path, MaxCostcoTokenFileBytes)
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrCostcoTokenTooLarge, path, MaxCostcoTokenFileBytes)
+		}
+		return nil, fmt.Errorf("read Costco token file: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var stored costcogo.StoredTokens
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return nil, fmt.Errorf("parse Costco token file: %w", err)
+	}
+	return &stored, nil
+}
+
+// LoadCostcoConfig safely reads and decodes ~/.costco/config.json without
+// following symlinks or reading unbounded files. Missing or zero-byte files
+// return (nil, nil); broken paths (symlink, non-regular, >4 MiB) return typed
+// ErrCostcoConfig* sentinels.
+func LoadCostcoConfig(path string) (*costcogo.StoredConfig, error) {
+	if _, err := InspectCostcoConfigFile(path); err != nil {
+		if errors.Is(err, ErrCostcoConfigNotFound) || errors.Is(err, ErrCostcoConfigEmpty) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	data, err := readBoundedFile(path, MaxCostcoTokenFileBytes)
+	if err != nil {
+		if errors.Is(err, errFileTooLarge) {
+			return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrCostcoConfigTooLarge, path, MaxCostcoTokenFileBytes)
+		}
+		return nil, fmt.Errorf("read Costco config file: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	var stored costcogo.StoredConfig
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return nil, fmt.Errorf("parse Costco config file: %w", err)
+	}
+	return &stored, nil
+}
+
 func (c *CostcoConnector) currentTime() time.Time {
 	if c.now != nil {
 		return c.now().UTC()
@@ -169,24 +247,11 @@ func (c *CostcoConnector) Status(_ context.Context) (appconnect.TargetStatus, er
 	if err != nil {
 		return appconnect.TargetStatus{}, err
 	}
-	if _, err := InspectCostcoTokenFile(path); err != nil {
-		if errors.Is(err, ErrCostcoTokenNotFound) || errors.Is(err, ErrCostcoTokenEmpty) {
-			return appconnect.TargetStatus{Connected: false, Source: "file"}, nil
-		}
+	stored, err := LoadCostcoTokens(path)
+	if err != nil {
 		return appconnect.TargetStatus{}, err
 	}
-	data, err := readBoundedFile(path, MaxCostcoTokenFileBytes)
-	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			return appconnect.TargetStatus{}, fmt.Errorf("%w (%q exceeds %d bytes)", ErrCostcoTokenTooLarge, path, MaxCostcoTokenFileBytes)
-		}
-		return appconnect.TargetStatus{}, fmt.Errorf("read Costco token file: %w", err)
-	}
-	var stored costcogo.StoredTokens
-	if err := json.Unmarshal(data, &stored); err != nil {
-		return appconnect.TargetStatus{}, fmt.Errorf("parse Costco token file: %w", err)
-	}
-	if strings.TrimSpace(stored.IDToken) == "" && strings.TrimSpace(stored.RefreshToken) == "" {
+	if stored == nil || (strings.TrimSpace(stored.IDToken) == "" && strings.TrimSpace(stored.RefreshToken) == "") {
 		return appconnect.TargetStatus{Connected: false, Source: "file"}, nil
 	}
 	return appconnect.TargetStatus{
@@ -290,8 +355,9 @@ func (c *CostcoConnector) connectBrowser(
 	emit(appconnect.StateWaitingForLogin, "Sign in to Costco in the browser window. Itemize will continue automatically once authenticated...")
 
 	var (
-		sawSignIn bool
-		retries   = validationRetryTracker{
+		sawSignIn    bool
+		settledPolls int
+		retries      = validationRetryTracker{
 			target:      TargetCostco,
 			displayName: "Costco",
 			maxRetries:  maxCostcoValRetries,
@@ -302,14 +368,22 @@ func (c *CostcoConnector) connectBrowser(
 	captured, err := pollBrowserTargets(ctx, sess, c.pollInterval, func(targets []browserauth.TargetInfo) (*costcoCapturedSession, bool, error) {
 		if hasCostcoSignInTarget(targets) {
 			sawSignIn = true
-			return nil, false, nil
-		}
-		if !sawSignIn {
+			settledPolls = 0
 			return nil, false, nil
 		}
 		pageTarget, ok := findAuthenticatedCostcoPage(targets)
 		if !ok {
+			settledPolls = 0
 			return nil, false, nil
+		}
+		// Keep zero page CDP attached during the initial redirect to signin.costco.com;
+		// if a fast SSO/passkey sign-in finishes completely between polling ticks,
+		// two settled ticks on www.costco.com still trigger DOMStorage inspection.
+		if !sawSignIn {
+			settledPolls++
+			if settledPolls < 2 {
+				return nil, false, nil
+			}
 		}
 
 		localEntries, lErr := sess.GetDOMStorageItems(ctx, pageTarget.TargetID, costcoOrigin, true)
@@ -417,28 +491,30 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 	}
 	defer lease.Release()
 
-	info, err := os.Lstat(tokenPath)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+	removeErr := removeRegularFileNoSymlink(tokenPath, "Costco token", nil)
+	if removeErr != nil {
+		if !errors.Is(removeErr, appconnect.ErrNotConnected) {
+			return nil, removeErr
+		}
+		// Allow retrying a partial prior disconnect if tokens.json is already gone
+		// but ~/.costco/config.json still retains a saved email.
+		if !hasSavedCostcoConfigEmail(configPath) {
 			return nil, appconnect.ErrNotConnected
 		}
-		return nil, fmt.Errorf("inspect Costco token file: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing to remove symlink Costco token file %q", tokenPath)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("refusing to remove non-regular Costco token path %q", tokenPath)
-	}
-	if err := os.Remove(tokenPath); err != nil {
-		return nil, fmt.Errorf("remove Costco token file: %w", err)
+		if err := cleanupCostcoConfigOnDisconnect(configPath); err != nil {
+			return nil, fmt.Errorf("failed to clean up Costco config (re-run 'itemize disconnect costco' to retry): %w", err)
+		}
+		return &appconnect.DisconnectSummary{
+			Target:          TargetCostco,
+			StorageLocation: configPath,
+		}, nil
 	}
 
 	// Clear saved email from ~/.costco/config.json (or remove a default-only
 	// config file) so HasCostcoCredentials cleanly reports Costco disconnected
 	// while preserving any user-customized warehouse_number.
-	if err := cleanupCostcoConfigOnDisconnect(configPath); err != nil && c.logger != nil {
-		c.logger.Warn("failed to clean up Costco config on disconnect", slog.String("error", err.Error()))
+	if err := cleanupCostcoConfigOnDisconnect(configPath); err != nil {
+		return nil, fmt.Errorf("removed Costco tokens, but failed to clean up Costco config (re-run 'itemize disconnect costco' to retry): %w", err)
 	}
 
 	return &appconnect.DisconnectSummary{
@@ -447,23 +523,19 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 	}, nil
 }
 
+func hasSavedCostcoConfigEmail(configPath string) bool {
+	saved := loadExistingCostcoConfig(configPath)
+	return saved != nil && strings.TrimSpace(saved.Email) != ""
+}
+
 func cleanupCostcoConfigOnDisconnect(configPath string) error {
-	info, err := os.Lstat(configPath)
+	saved, err := LoadCostcoConfig(configPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() > MaxCostcoTokenFileBytes {
+		// Leave symlinks, non-regular entries, oversized files, or malformed JSON
+		// untouched on disconnect rather than modifying arbitrary targets.
 		return nil
 	}
-	data, err := readBoundedFile(configPath, MaxCostcoTokenFileBytes)
-	if err != nil {
-		return err
-	}
-	var saved costcogo.StoredConfig
-	if err := json.Unmarshal(data, &saved); err != nil {
+	if saved == nil {
 		return nil
 	}
 	warehouse := strings.TrimSpace(saved.WarehouseNumber)
@@ -477,7 +549,7 @@ func cleanupCostcoConfigOnDisconnect(configPath string) error {
 		return nil
 	}
 	saved.Email = ""
-	updated, err := encodeJSONIndent(&saved)
+	updated, err := encodeJSONIndent(saved)
 	if err != nil {
 		return err
 	}
@@ -569,12 +641,26 @@ func (c *CostcoConnector) defaultValidateTokens(ctx context.Context, tokens *cos
 		return fmt.Errorf("decode Costco validation response: %w", err)
 	}
 	if len(gqlResp.Errors) > 0 {
-		return fmt.Errorf("costco GraphQL returned error: %s", strings.TrimSpace(gqlResp.Errors[0].Message))
+		msg := sanitizeCostcoGraphQLError(gqlResp.Errors[0].Message)
+		if msg == "" {
+			return errors.New("costco GraphQL returned an error")
+		}
+		return fmt.Errorf("costco GraphQL returned error: %s", msg)
 	}
 	if len(ordersData.GetOnlineOrders) == 0 {
 		return errors.New("costco GraphQL returned no order data")
 	}
 	return nil
+}
+
+func sanitizeCostcoGraphQLError(raw string) string {
+	cleaned := strings.Join(strings.Fields(httpsec.SanitizeDiagnosticText(raw)), " ")
+	runes := []rune(cleaned)
+	const maxGraphQLErrorRunes = 200
+	if len(runes) > maxGraphQLErrorRunes {
+		return string(runes[:maxGraphQLErrorRunes]) + "..."
+	}
+	return cleaned
 }
 
 func replaceCostcoCredentials(
@@ -633,19 +719,11 @@ func encodeJSONIndent(v any) ([]byte, error) {
 }
 
 func loadExistingCostcoConfig(configPath string) *costcogo.StoredConfig {
-	info, err := os.Lstat(configPath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > MaxCostcoTokenFileBytes {
-		return nil
-	}
-	data, err := readBoundedFile(configPath, MaxCostcoTokenFileBytes)
+	saved, err := LoadCostcoConfig(configPath)
 	if err != nil {
 		return nil
 	}
-	var saved costcogo.StoredConfig
-	if err := json.Unmarshal(data, &saved); err != nil {
-		return nil
-	}
-	return &saved
+	return saved
 }
 
 func resolveCostcoWarehouse(configPath string, cfg *config.Config, discovered string) string {
@@ -802,26 +880,24 @@ func extractCostcoMSALSession(
 	activeHomeID, activeLocalID := extractMSALActiveAccount(all)
 	warehouse := extractPreferredWarehouse(localEntries)
 
-	type scoredToken struct {
+	type accountPairKey struct {
+		homeAccountID string
+		environment   string
+	}
+	type tokenCandidate struct {
 		key      string
 		secret   string
-		score    int
 		expInSec int
+		hasExp   bool
 	}
-	var (
-		bestID      scoredToken
-		bestRefresh scoredToken
-		nowUnix     = now.UTC().Unix()
-	)
-	better := func(cand, cur scoredToken) bool {
-		if cur.secret == "" {
-			return true
-		}
-		if cand.score != cur.score {
-			return cand.score > cur.score
-		}
-		return cand.key < cur.key
+	type accountGroup struct {
+		idTok      tokenCandidate
+		refreshTok tokenCandidate
+		score      int
 	}
+
+	groups := make(map[accountPairKey]*accountGroup)
+	nowUnix := now.UTC().Unix()
 
 	for _, item := range all {
 		var entry msalCredentialEntry
@@ -835,46 +911,87 @@ func extractCostcoMSALSession(
 		if secret == "" || strings.ContainsAny(secret, "\r\n") {
 			continue
 		}
-		matchesClient := strings.EqualFold(strings.TrimSpace(entry.ClientID), costcogo.ClientID)
-		matchesEnv := strings.EqualFold(strings.TrimSpace(entry.Environment), costcoSignInHost)
-		if !matchesClient && !matchesEnv {
+		// costco-go hardcodes ClientID on token refresh; only accept MSAL
+		// credentials issued for Costco's OAuth client.
+		if !strings.EqualFold(strings.TrimSpace(entry.ClientID), costcogo.ClientID) {
 			continue
 		}
 
-		score := 0
-		if matchesClient {
-			score += 4
-		}
-		if matchesEnv {
-			score += 2
-		}
-		if matchesActiveMSALAccount(entry.HomeAccountID, activeHomeID, activeLocalID) {
-			score++
+		homeID := strings.TrimSpace(entry.HomeAccountID)
+		env := strings.TrimSpace(entry.Environment)
+		if homeID == "" {
+			continue
 		}
 
-		cand := scoredToken{key: item.Key, secret: secret, score: score}
+		groupKey := accountPairKey{
+			homeAccountID: strings.ToLower(homeID),
+			environment:   strings.ToLower(env),
+		}
+		grp := groups[groupKey]
+		if grp == nil {
+			score := 0
+			if strings.EqualFold(env, costcoSignInHost) {
+				score += 2
+			}
+			if matchesActiveMSALAccount(homeID, activeHomeID, activeLocalID) {
+				score += 4
+			}
+			grp = &accountGroup{score: score}
+			groups[groupKey] = grp
+		}
+
 		if entry.CredentialType == "IdToken" {
-			if better(cand, bestID) {
-				bestID = cand
+			if exp := extractCostcoJWTExpiry(secret); exp > 0 && exp <= nowUnix {
+				continue
 			}
-		} else {
-			if expSec, err := strconv.ParseInt(strings.TrimSpace(entry.ExpiresOn), 10, 64); err == nil && expSec > nowUnix {
+			if grp.idTok.secret == "" || item.Key < grp.idTok.key {
+				grp.idTok = tokenCandidate{key: item.Key, secret: secret}
+			}
+			continue
+		}
+
+		cand := tokenCandidate{key: item.Key, secret: secret}
+		if rawExp := strings.TrimSpace(entry.ExpiresOn); rawExp != "" {
+			if expSec, err := strconv.ParseInt(rawExp, 10, 64); err == nil {
+				if expSec <= nowUnix {
+					continue
+				}
 				cand.expInSec = int(expSec - nowUnix)
+				cand.hasExp = true
 			}
-			if better(cand, bestRefresh) {
-				bestRefresh = cand
-			}
+		}
+		if grp.refreshTok.secret == "" ||
+			(cand.hasExp && !grp.refreshTok.hasExp) ||
+			(cand.hasExp && grp.refreshTok.hasExp && cand.expInSec > grp.refreshTok.expInSec) ||
+			(cand.hasExp == grp.refreshTok.hasExp && cand.expInSec == grp.refreshTok.expInSec && cand.key < grp.refreshTok.key) {
+			grp.refreshTok = cand
 		}
 	}
 
-	if bestID.secret == "" || bestRefresh.secret == "" {
+	var (
+		bestKey   accountPairKey
+		bestGroup *accountGroup
+	)
+	for k, grp := range groups {
+		if grp.idTok.secret == "" || grp.refreshTok.secret == "" {
+			continue
+		}
+		if bestGroup == nil ||
+			grp.score > bestGroup.score ||
+			(grp.score == bestGroup.score && (k.homeAccountID < bestKey.homeAccountID ||
+				(k.homeAccountID == bestKey.homeAccountID && k.environment < bestKey.environment))) {
+			bestKey = k
+			bestGroup = grp
+		}
+	}
+	if bestGroup == nil {
 		return nil, false
 	}
 
 	stored, err := buildCostcoStoredTokens(&costcogo.TokenResponse{
-		IDToken:               bestID.secret,
-		RefreshToken:          bestRefresh.secret,
-		RefreshTokenExpiresIn: bestRefresh.expInSec,
+		IDToken:               bestGroup.idTok.secret,
+		RefreshToken:          bestGroup.refreshTok.secret,
+		RefreshTokenExpiresIn: bestGroup.refreshTok.expInSec,
 	}, now)
 	if err != nil {
 		return nil, false
@@ -884,6 +1001,24 @@ func extractCostcoMSALSession(
 		Email:     extractCostcoEmailFromJWT(stored.IDToken),
 		Warehouse: warehouse,
 	}, true
+}
+
+func extractCostcoJWTExpiry(rawJWT string) int64 {
+	parts := strings.Split(rawJWT, ".")
+	if len(parts) != 3 {
+		return 0
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return 0
+	}
+	var claims struct {
+		Exp int64 `json:"exp"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return 0
+	}
+	return claims.Exp
 }
 
 func extractMSALActiveAccount(entries []browserauth.DOMStorageEntry) (homeAccountID, localAccountID string) {
@@ -918,11 +1053,20 @@ func matchesActiveMSALAccount(entryHomeID, activeHomeID, activeLocalID string) b
 	if entryHomeID == "" {
 		return false
 	}
-	if activeHomeID != "" && strings.EqualFold(entryHomeID, activeHomeID) {
+	if activeHomeID != "" {
+		return strings.EqualFold(entryHomeID, activeHomeID)
+	}
+	if activeLocalID == "" {
+		return false
+	}
+	lowerHome := strings.ToLower(entryHomeID)
+	lowerLocal := strings.ToLower(activeLocalID)
+	if lowerHome == lowerLocal {
 		return true
 	}
-	if activeLocalID != "" && strings.HasPrefix(strings.ToLower(entryHomeID), strings.ToLower(activeLocalID)) {
-		return true
+	if strings.HasPrefix(lowerHome, lowerLocal) {
+		next := lowerHome[len(lowerLocal)]
+		return next == '.' || next == '-'
 	}
 	return false
 }

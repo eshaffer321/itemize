@@ -641,5 +641,41 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		assert.Equal(t, targets.ProviderCostco, res.Targets[0].Target.Provider)
 		assert.ErrorIs(t, res.Targets[0].Err, connectadapter.ErrCostcoTokenNonRegular)
 		assert.Equal(t, "remove or move "+wantCostcoDisplay+" aside, then run 'itemize connect costco'", res.Targets[0].FixHint)
+
+		// Broken Costco config.json (directory/symlink) is also surfaced loudly with config.json move/remove fix hint.
+		require.NoError(t, os.Remove(tokenPath))
+		cfgPath := filepath.Join(home, ".costco", "config.json")
+		require.NoError(t, os.MkdirAll(cfgPath, 0o700))
+
+		wantCfgDisplay := filepath.Join("~", ".costco", "config.json")
+		hasBrokenCfg, brokenCfgDetail := HasCostcoCredentials(&config.Config{})
+		assert.True(t, hasBrokenCfg)
+		assert.Contains(t, brokenCfgDetail, "not a regular file")
+
+		cfgDoc := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+		assert.Equal(t, doctor.StatusFail, cfgDoc.Status)
+		assert.Equal(t, "remove or move "+wantCfgDisplay+" aside, then run 'itemize connect costco'", cfgDoc.Fix)
+
+		_, cfgProvErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+		require.ErrorIs(t, cfgProvErr, connectadapter.ErrCostcoConfigNonRegular)
+		cfgClassified := classifyCLIError(cfgProvErr, targets.ProviderCostco, "", "", "sync")
+		require.NotNil(t, cfgClassified)
+		assert.Equal(t, "provider_auth", cfgClassified.Kind)
+		assert.Equal(t, "remove or move "+wantCfgDisplay+" aside, then run 'itemize connect costco'", cfgClassified.Fix)
+
+		// Zero-byte tokens.json behaves consistently as empty/unconfigured (matching Connector.Status and Walmart).
+		require.NoError(t, os.Remove(cfgPath))
+		require.NoError(t, os.WriteFile(tokenPath, nil, 0o600))
+		hasEmptyTok, emptyTokDetail := HasCostcoCredentials(&config.Config{})
+		assert.False(t, hasEmptyTok)
+		assert.Contains(t, emptyTokDetail, "is empty")
+
+		_, emptyProvErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+		require.ErrorIs(t, emptyProvErr, ErrProviderNotConfigured)
+
+		emptyDoc := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+		assert.Equal(t, doctor.StatusFail, emptyDoc.Status)
+		assert.Contains(t, emptyDoc.Detail, "is empty")
+		assert.Equal(t, "itemize connect costco", emptyDoc.Fix)
 	})
 }

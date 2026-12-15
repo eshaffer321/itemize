@@ -256,11 +256,19 @@ func checkConcreteProvider(
 }
 
 func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
-	if st := inspectCostcoTokenPath(); st.broken {
+	tokState := inspectCostcoTokenPath()
+	if tokState.broken {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
-			Detail: st.detail,
-			Fix:    st.fix,
+			Detail: tokState.detail,
+			Fix:    tokState.fix,
+		}
+	}
+	if cfgState := inspectCostcoConfigPath(); cfgState.broken {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: cfgState.detail,
+			Fix:    cfgState.fix,
 		}
 	}
 	if _, err := InspectCostcoConfig(); err != nil {
@@ -281,9 +289,13 @@ func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, ba
 
 	if offline {
 		if tokens == nil || (tokens.IDToken == "" && tokens.RefreshToken == "") {
+			detail := "~/.costco/tokens.json not found"
+			if tokState.empty {
+				detail = tokState.detail
+			}
 			return doctor.ProviderOutcome{
 				Status: doctor.StatusFail,
-				Detail: "~/.costco/tokens.json not found",
+				Detail: detail,
 				Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
 			}
 		}

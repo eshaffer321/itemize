@@ -945,4 +945,105 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "securityOrigin")
 	})
+
+	t.Run("detaches if caller cancels during attach and surfaces live detach errors", func(t *testing.T) {
+		peerRead, clientWrite, err := os.Pipe()
+		require.NoError(t, err)
+		clientRead, peerWrite, err := os.Pipe()
+		require.NoError(t, err)
+
+		client := NewCDPClient(clientRead, clientWrite)
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = peerRead.Close()
+			_ = peerWrite.Close()
+		})
+
+		attachArrived := make(chan struct{})
+		releaseAttach := make(chan struct{})
+		var (
+			mu         sync.Mutex
+			methods    []string
+			failDetach bool
+		)
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			br := bufio.NewReaderSize(peerRead, 64*1024)
+			for {
+				frame, rErr := readNullFrame(br, maxCDPMessageBytes)
+				if rErr != nil {
+					return
+				}
+				var req struct {
+					ID     int64  `json:"id"`
+					Method string `json:"method"`
+				}
+				if json.Unmarshal(frame, &req) != nil {
+					continue
+				}
+				mu.Lock()
+				methods = append(methods, req.Method)
+				shouldFailDetach := failDetach
+				mu.Unlock()
+
+				switch req.Method {
+				case "Target.attachToTarget":
+					if !shouldFailDetach {
+						close(attachArrived)
+						<-releaseAttach
+					}
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{"sessionId": "SID-CANCEL"},
+					})
+				case "DOMStorage.enable":
+					_ = writeNULJSON(peerWrite, map[string]any{"id": req.ID, "result": map[string]any{}})
+				case "DOMStorage.getDOMStorageItems":
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{"entries": [][]string{{"k", "v"}}},
+					})
+				case "Target.detachFromTarget":
+					if shouldFailDetach {
+						_ = writeNULJSON(peerWrite, map[string]any{
+							"id":    req.ID,
+							"error": map[string]any{"code": -32603, "message": "internal detach failure"},
+						})
+						continue
+					}
+					_ = writeNULJSON(peerWrite, map[string]any{"id": req.ID, "result": map[string]any{}})
+				}
+			}
+		}()
+
+		// 1. Cancel caller while Target.attachToTarget is in flight -> must still detach and skip DOMStorage.enable.
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		errCh := make(chan error, 1)
+		go func() {
+			_, callErr := client.GetDOMStorageItems(cancelCtx, "T-CANCEL", "https://www.costco.com", true)
+			errCh <- callErr
+		}()
+		<-attachArrived
+		cancel()
+		close(releaseAttach)
+		require.ErrorIs(t, <-errCh, context.Canceled)
+
+		mu.Lock()
+		gotCancelMethods := append([]string(nil), methods...)
+		methods = nil
+		failDetach = true
+		mu.Unlock()
+		assert.Equal(t, []string{"Target.attachToTarget", "Target.detachFromTarget"}, gotCancelMethods)
+
+		// 2. Non-ignorable detach failure after a clean read surfaces as an error instead of returning entries.
+		gotEntries, detachErr := client.GetDOMStorageItems(t.Context(), "T-DETACH-FAIL", "https://www.costco.com", true)
+		require.Error(t, detachErr)
+		assert.Nil(t, gotEntries)
+		assert.Contains(t, detachErr.Error(), "detach target after DOMStorage read")
+
+		_ = client.Close()
+		_ = peerWrite.Close()
+		<-peerDone
+	})
 }

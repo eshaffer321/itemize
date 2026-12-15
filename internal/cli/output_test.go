@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	amazongo "github.com/eshaffer321/amazon-go"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -175,6 +177,25 @@ func TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip(t 
 		assert.Contains(t, out, "Fix: itemize connect walmart")
 		assert.Contains(t, out, "Tip: run 'itemize doctor'")
 		assert.NotContains(t, out, "MONARCH_COOKIE")
+	})
+
+	t.Run("Broken Costco or Walmart path error prints move/remove Fix hint in human mode", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", "")
+
+		var costcoBuf bytes.Buffer
+		FprintSyncError(&costcoBuf, "Sync failed", "costco", "", "", connectadapter.ErrCostcoTokenNonRegular)
+		assert.Contains(t, costcoBuf.String(), "Fix: remove or move "+filepath.Join("~", ".costco", "tokens.json")+" aside, then run 'itemize connect costco'")
+
+		var costcoCfgBuf bytes.Buffer
+		FprintSyncError(&costcoCfgBuf, "Sync failed", "costco", "", "", connectadapter.ErrCostcoConfigSymlink)
+		assert.Contains(t, costcoCfgBuf.String(), "Fix: remove or move "+filepath.Join("~", ".costco", "config.json")+" aside, then run 'itemize connect costco'")
+
+		var walmartBuf bytes.Buffer
+		FprintSyncError(&walmartBuf, "Sync failed", "walmart", "", "", connectadapter.ErrWalmartCookieSymlink)
+		assert.Contains(t, walmartBuf.String(), "Fix: remove or move "+filepath.Join("~", ".walmart-api", "cookies.json")+" aside, then run 'itemize connect walmart'")
 	})
 
 	t.Run("Multi-sync preflight Monarch failure points to MONARCH_COOKIE and doctor", func(t *testing.T) {

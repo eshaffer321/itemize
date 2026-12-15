@@ -61,6 +61,8 @@ func setIsolatedCostcoDir(t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), ".costco")
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", dir)
+	t.Setenv("COSTCO_WAREHOUSE", "")
+	t.Setenv("COSTCO_EMAIL", "")
 	return dir
 }
 
@@ -466,6 +468,27 @@ func TestCostcoConnector_PasteAndValidation(t *testing.T) {
 			})
 		}
 
+		// GraphQL error text is sanitized (redacting echoed secrets) and truncated to a bounded length.
+		longSecretErr := "Bearer eyJsecret.jwt.token " + strings.Repeat("x", 350)
+		sanConn := NewCostcoConnector(&config.Config{}, discardLogger())
+		sanConn.graphQLEndpoint = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
+		sanConn.httpClient = testCostcoHTTPClient(func(r *http.Request) (*http.Response, error) {
+			raw, _ := json.Marshal(map[string]any{
+				"errors": []map[string]string{{"message": longSecretErr}},
+			})
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(string(raw))),
+				Request:    r,
+			}, nil
+		})
+		sanErr := sanConn.defaultValidateTokens(t.Context(), &costcogo.StoredTokens{IDToken: "tok-secret-123"}, "847")
+		require.Error(t, sanErr)
+		assert.NotContains(t, sanErr.Error(), "eyJsecret.jwt.token", "echoed Bearer token must be redacted")
+		assert.Less(t, len(sanErr.Error()), 260, "GraphQL error message must be length-bounded")
+		assert.True(t, strings.HasSuffix(sanErr.Error(), "..."))
+
 		// Cross-origin redirect on credentialed Costco endpoint is blocked by httpsec.
 		redirectConn := NewCostcoConnector(&config.Config{}, discardLogger())
 		redirectConn.graphQLEndpoint = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
@@ -775,4 +798,126 @@ func TestCostcoConnector_ConnectCancelDuringBrowserPoll(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, int32(1), called.Load())
 	assert.True(t, fakeSess.closed.Load())
+}
+
+func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
+	t.Run("captures tokens when fast sign-in finishes between polling ticks", func(t *testing.T) {
+		_ = setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		idTok := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix()})
+
+		// Browser never appears on signin.costco.com during any tick (fast SSO/passkey),
+		// but www.costco.com settles with MSAL tokens on tick 2.
+		fakeSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "id", Value: makeMSALEntryJSON(t, "IdToken", idTok, costcogo.ClientID, costcoSignInHost, "u1.b2c", "")},
+					{Key: "rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-fast", costcogo.ClientID, costcoSignInHost, "u1.b2c", "")},
+				},
+			},
+		)
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return fakeSess, nil }
+		conn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error { return nil }
+
+		summary, err := conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.NoError(t, err)
+		assert.Equal(t, TargetCostco, summary.Target)
+		// Tick 1 waited (0 DOMStorage calls); Tick 2 settled and harvested (1 call).
+		assert.Equal(t, 1, fakeSess.DOMStorageCallCount())
+	})
+
+	t.Run("enforces same-account and same-client pairing, exact active-account match, and skips expired tokens", func(t *testing.T) {
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		freshID1 := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix(), "email": "id1@example.com"})
+		freshID10 := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix(), "email": "id10@example.com"})
+		expiredID := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(-5 * time.Minute).Unix()})
+		pastRefreshExp := fmt.Sprintf("%d", fixedNow.Add(-1*time.Minute).Unix())
+		futureRefreshExp := fmt.Sprintf("%d", fixedNow.Add(24*time.Hour).Unix())
+
+		// 1. Foreign clientId on signin.costco.com must NOT pair with costcogo.ClientID.
+		_, ok := extractCostcoMSALSession([]browserauth.DOMStorageEntry{
+			{Key: "id", Value: makeMSALEntryJSON(t, "IdToken", freshID1, costcogo.ClientID, costcoSignInHost, "id1.b2c", "")},
+			{Key: "rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-foreign", "other-client-id", costcoSignInHost, "id1.b2c", "")},
+		}, nil, fixedNow)
+		assert.False(t, ok, "foreign clientId refresh token must not pair with Costco ID token")
+
+		// 2. Cross-account IdToken (acctA) + RefreshToken (acctB) must NOT pair.
+		_, ok = extractCostcoMSALSession([]browserauth.DOMStorageEntry{
+			{Key: "id", Value: makeMSALEntryJSON(t, "IdToken", freshID1, costcogo.ClientID, costcoSignInHost, "acctA.b2c", "")},
+			{Key: "rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-b", costcogo.ClientID, costcoSignInHost, "acctB.b2c", "")},
+		}, nil, fixedNow)
+		assert.False(t, ok, "tokens from different homeAccountIds must never be paired")
+
+		// 3. Active local ID "id1" must NOT prefix-match "id10.b2c", and expired refresh/id tokens must be skipped.
+		got, ok := extractCostcoMSALSession([]browserauth.DOMStorageEntry{
+			{Key: "msal." + costcogo.ClientID + ".active-account", Value: `"id1"`},
+			{Key: "00-id10-id", Value: makeMSALEntryJSON(t, "IdToken", freshID10, costcogo.ClientID, costcoSignInHost, "id10.b2c", "")},
+			{Key: "00-id10-rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-10", costcogo.ClientID, costcoSignInHost, "id10.b2c", futureRefreshExp)},
+			{Key: "01-id1-expired-id", Value: makeMSALEntryJSON(t, "IdToken", expiredID, costcogo.ClientID, costcoSignInHost, "id1.b2c", "")},
+			{Key: "02-id1-fresh-id", Value: makeMSALEntryJSON(t, "IdToken", freshID1, costcogo.ClientID, costcoSignInHost, "id1.b2c", "")},
+			{Key: "01-id1-expired-rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-expired", costcogo.ClientID, costcoSignInHost, "id1.b2c", pastRefreshExp)},
+			{Key: "02-id1-valid-rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-1-valid", costcogo.ClientID, costcoSignInHost, "id1.b2c", futureRefreshExp)},
+		}, nil, fixedNow)
+		require.True(t, ok)
+		assert.Equal(t, freshID1, got.Tokens.IDToken)
+		assert.Equal(t, "rt-1-valid", got.Tokens.RefreshToken)
+		assert.Equal(t, "id1@example.com", got.Email)
+
+		// 4. Exact activeHomeID takes precedence without prefix fallback.
+		assert.True(t, matchesActiveMSALAccount("id1.b2c", "id1.b2c", "id1"))
+		assert.False(t, matchesActiveMSALAccount("id1.other", "id1.b2c", "id1"))
+		assert.False(t, matchesActiveMSALAccount("id10.b2c", "", "id1"))
+		assert.True(t, matchesActiveMSALAccount("id1-policy.b2c", "", "id1"))
+	})
+
+	t.Run("connect repairs malformed regular config.json and disconnect retries partial config cleanup", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		cfgPath := filepath.Join(costcoDir, "config.json")
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{malformed-json`), 0o600))
+
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		idTok := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix(), "email": "fixed@example.com"})
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.now = func() time.Time { return fixedNow }
+		conn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error { return nil }
+
+		_, err := conn.Connect(t.Context(), appconnect.Request{
+			Target:     TargetCostco,
+			PasteInput: fmt.Sprintf(`{"id_token":%q,"refresh_token":"rt-repair"}`, idTok),
+		}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
+		require.NoError(t, err)
+		repaired, err := LoadCostcoConfig(cfgPath)
+		require.NoError(t, err)
+		require.NotNil(t, repaired)
+		assert.Equal(t, "fixed@example.com", repaired.Email)
+		assert.Equal(t, costcogo.DefaultWarehouse, repaired.WarehouseNumber)
+
+		// Simulate a prior partial disconnect where tokens.json is already removed
+		// but config.json still retains a saved email + custom warehouse.
+		require.NoError(t, os.Remove(filepath.Join(costcoDir, "tokens.json")))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"stale@example.com","warehouse_number":"421"}`), 0o600))
+
+		disc, err := conn.Disconnect(t.Context(), "")
+		require.NoError(t, err, "second disconnect must retry and clear stale email from config.json")
+		assert.Equal(t, cfgPath, disc.StorageLocation)
+
+		cleaned, err := LoadCostcoConfig(cfgPath)
+		require.NoError(t, err)
+		require.NotNil(t, cleaned)
+		assert.Empty(t, cleaned.Email)
+		assert.Equal(t, "421", cleaned.WarehouseNumber)
+
+		// Now that both tokens and saved email are gone, Disconnect returns ErrNotConnected.
+		_, err = conn.Disconnect(t.Context(), "")
+		require.ErrorIs(t, err, appconnect.ErrNotConnected)
+	})
 }

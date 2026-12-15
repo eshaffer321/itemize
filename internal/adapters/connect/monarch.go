@@ -248,25 +248,13 @@ func writeAtomicNoSymlink(destination string, data []byte, artifact string) erro
 	return nil
 }
 
-// removeCookieFileUnderLease safely removes a regular snapshot file under its
-// cross-process advisory lease without creating missing parent directories and
-// while refusing symlinks, non-regular paths, or unverified custom files.
-func removeCookieFileUnderLease(
-	namespace, path, artifact, operation string,
+// removeRegularFileNoSymlink inspects path via Lstat (refusing symlinks and
+// non-regular paths), runs optional verify, and removes the file. Callers must
+// hold any cross-process lease required for path.
+func removeRegularFileNoSymlink(
+	path, artifact string,
 	verify func(path string, size int64) error,
 ) error {
-	// Skip creating missing directories when disconnecting if the parent
-	// directory does not yet exist; Connect creates it before acquiring the lease.
-	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
-		return appconnect.ErrNotConnected
-	}
-
-	lease, lockErr := acquireResourceLease(namespace, path, operation)
-	if lockErr != nil {
-		return lockErr
-	}
-	defer lease.Release()
-
 	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -289,6 +277,28 @@ func removeCookieFileUnderLease(
 		return fmt.Errorf("remove %s file: %w", artifact, err)
 	}
 	return nil
+}
+
+// removeCookieFileUnderLease safely removes a regular snapshot file under its
+// cross-process advisory lease without creating missing parent directories and
+// while refusing symlinks, non-regular paths, or unverified custom files.
+func removeCookieFileUnderLease(
+	namespace, path, artifact, operation string,
+	verify func(path string, size int64) error,
+) error {
+	// Skip creating missing directories when disconnecting if the parent
+	// directory does not yet exist; Connect creates it before acquiring the lease.
+	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
+		return appconnect.ErrNotConnected
+	}
+
+	lease, lockErr := acquireResourceLease(namespace, path, operation)
+	if lockErr != nil {
+		return lockErr
+	}
+	defer lease.Release()
+
+	return removeRegularFileNoSymlink(path, artifact, verify)
 }
 
 // acquireResourceLease acquires a cross-process advisory lock inside a dedicated

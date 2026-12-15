@@ -5,15 +5,31 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func newTestProvider(client costcoClient, logger *slog.Logger) *Provider {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Provider{
+		client:    client,
+		logger:    logger,
+		rateLimit: 3 * time.Second,
+	}
+}
 
 func TestProvider_Interface(t *testing.T) {
 	// Ensure Provider implements OrderProvider interface
@@ -106,7 +122,7 @@ func TestCostcoOrderItem_Methods(t *testing.T) {
 }
 
 func TestConvertReceipt_DateParsing(t *testing.T) {
-	provider := NewProvider(nil, slog.Default())
+	provider := newTestProvider(nil, slog.Default())
 
 	testCases := []struct {
 		name                string
@@ -178,16 +194,16 @@ func TestConvertReceipt_DateParsing(t *testing.T) {
 	}
 }
 
-func TestProvider_NewProvider(t *testing.T) {
+func TestProvider_newTestProvider(t *testing.T) {
 	// Test with nil logger
-	provider := NewProvider(nil, nil)
+	provider := newTestProvider(nil, nil)
 	assert.NotNil(t, provider)
 	assert.NotNil(t, provider.logger)
 	assert.Equal(t, 3*time.Second, provider.rateLimit)
 
 	// Test with custom logger
 	customLogger := slog.Default().With(slog.String("test", "true"))
-	provider2 := NewProvider(nil, customLogger)
+	provider2 := newTestProvider(nil, customLogger)
 	assert.NotNil(t, provider2)
 	assert.NotNil(t, provider2.logger)
 }
@@ -196,7 +212,7 @@ func TestProvider_NewProvider(t *testing.T) {
 // into their parent items instead of being returned as separate items
 func TestConvertReceipt_DiscountNetting(t *testing.T) {
 	logger := slog.Default()
-	provider := NewProvider(nil, logger)
+	provider := newTestProvider(nil, logger)
 
 	t.Run("single item with single discount", func(t *testing.T) {
 		// Guacamole case: $13.99 item with $4.00 discount = $9.99 net
@@ -673,7 +689,7 @@ func TestConvertReceipt_DiscountNetting(t *testing.T) {
 
 func TestConvertReceipt_MixedTenderUsesCardAmount(t *testing.T) {
 	logger := slog.Default()
-	provider := NewProvider(nil, logger)
+	provider := newTestProvider(nil, logger)
 
 	receipt := &costcogo.Receipt{
 		TransactionBarcode: "MIXED123",
@@ -858,7 +874,7 @@ func TestConvertReceipt_NonCardOnlyAndGuardrail(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				handler := &captureLogHandler{}
-				provider := NewProvider(nil, slog.New(handler))
+				provider := newTestProvider(nil, slog.New(handler))
 				receipt := &costcogo.Receipt{
 					TransactionBarcode: "NONCARD_" + tc.name,
 					TransactionDate:    "2026-06-01",
@@ -910,7 +926,7 @@ func TestConvertReceipt_NonCardOnlyAndGuardrail(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				handler := &captureLogHandler{}
-				provider := NewProvider(nil, slog.New(handler))
+				provider := newTestProvider(nil, slog.New(handler))
 				receipt := &costcogo.Receipt{
 					TransactionBarcode: "UNKNOWN123",
 					TransactionDate:    "2026-06-01",
@@ -940,7 +956,7 @@ func TestConvertReceipt_NonCardOnlyAndGuardrail(t *testing.T) {
 
 	t.Run("recognized card plus unrecognized positive tender logs warning and uses card total", func(t *testing.T) {
 		handler := &captureLogHandler{}
-		provider := NewProvider(nil, slog.New(handler))
+		provider := newTestProvider(nil, slog.New(handler))
 		receipt := &costcogo.Receipt{
 			TransactionBarcode: "CARD_PLUS_UNKNOWN",
 			TransactionDate:    "2026-06-01",
@@ -981,7 +997,7 @@ func TestConvertReceipt_NonCardOnlyAndGuardrail(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				handler := &captureLogHandler{}
-				provider := NewProvider(nil, slog.New(handler))
+				provider := newTestProvider(nil, slog.New(handler))
 				receipt := &costcogo.Receipt{
 					TransactionBarcode: "FALLBACK123",
 					TransactionDate:    "2026-06-01",
@@ -1001,7 +1017,7 @@ func TestConvertReceipt_NonCardOnlyAndGuardrail(t *testing.T) {
 }
 
 func TestConvertReceipt_PartialRebateAndShopCard(t *testing.T) {
-	provider := NewProvider(nil, slog.Default())
+	provider := newTestProvider(nil, slog.Default())
 
 	t.Run("partial executive rebate pro-rates to card amount", func(t *testing.T) {
 		receipt := &costcogo.Receipt{
@@ -1124,7 +1140,7 @@ func TestConvertReceipt_AbbreviatedCardTenders(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				handler := &captureLogHandler{}
-				provider := NewProvider(nil, slog.New(handler))
+				provider := newTestProvider(nil, slog.New(handler))
 				receipt := &costcogo.Receipt{
 					TransactionBarcode: "21134321029612612051614",
 					TransactionDate:    "2026-12-05",
@@ -1144,7 +1160,7 @@ func TestConvertReceipt_AbbreviatedCardTenders(t *testing.T) {
 
 	t.Run("mixed tender with VI Acct # and executive rebate pro-rates to card amount", func(t *testing.T) {
 		handler := &captureLogHandler{}
-		provider := NewProvider(nil, slog.New(handler))
+		provider := newTestProvider(nil, slog.New(handler))
 		receipt := &costcogo.Receipt{
 			TransactionBarcode: "MIXED_VI_ACCT",
 			TransactionDate:    "2026-12-05",
@@ -1200,7 +1216,7 @@ func TestConvertReceipt_AbbreviatedCardTenders(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				handler := &captureLogHandler{}
-				provider := NewProvider(nil, slog.New(handler))
+				provider := newTestProvider(nil, slog.New(handler))
 				receipt := &costcogo.Receipt{
 					TransactionBarcode: "NONCARD_ABBREV",
 					TransactionDate:    "2026-12-05",
@@ -1221,7 +1237,7 @@ func TestConvertReceipt_AbbreviatedCardTenders(t *testing.T) {
 		for _, desc := range []string{"SERVICE ACCT #", "DIVIDEND", "VI MYSTERY"} {
 			t.Run(desc, func(t *testing.T) {
 				handler := &captureLogHandler{}
-				provider := NewProvider(nil, slog.New(handler))
+				provider := newTestProvider(nil, slog.New(handler))
 				receipt := &costcogo.Receipt{
 					TransactionBarcode: "UNKNOWN_SUBSTR",
 					TransactionDate:    "2026-12-05",
@@ -1397,7 +1413,7 @@ func TestProvider_FetchReceipts_SkipsNonCardReceipts(t *testing.T) {
 				rateLimit: 0,
 			}
 
-			orders, err := provider.fetchReceipts(context.Background(), providers.FetchOptions{
+			orders, err := provider.fetchReceipts(context.Background(), provider.client, providers.FetchOptions{
 				StartDate:      time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
 				EndDate:        time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC),
 				IncludeDetails: includeDetails,
@@ -1554,5 +1570,66 @@ func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
 		assert.ErrorIs(t, err, netErr)
 		assert.Contains(t, err.Error(), "failed to get online orders")
 		assert.Contains(t, err.Error(), "failed to get receipts")
+	})
+}
+
+func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
+	t.Run("missing token directory returns ErrCostcoTokenNotFound without creating directory", func(t *testing.T) {
+		costcoDir := filepath.Join(t.TempDir(), ".costco")
+		tokenPath := filepath.Join(costcoDir, "tokens.json")
+		p := NewProviderFromTokenFile(costcogo.Config{}, tokenPath, nil)
+
+		err := p.HealthCheck(t.Context())
+		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenNotFound)
+		assert.Contains(t, err.Error(), "itemize connect costco")
+		_, statErr := os.Stat(costcoDir)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "HealthCheck must not create missing ~/.costco directory")
+	})
+
+	t.Run("deleted token file after disconnect fails cleanly without resurrecting file", func(t *testing.T) {
+		costcoDir := filepath.Join(t.TempDir(), ".costco")
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokenPath := filepath.Join(costcoDir, "tokens.json")
+		p := NewProviderFromTokenFile(costcogo.Config{}, tokenPath, slog.Default())
+
+		_, err := p.FetchOrders(t.Context(), providers.FetchOptions{
+			StartDate: time.Now().AddDate(0, 0, -7),
+			EndDate:   time.Now(),
+		})
+		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenNotFound)
+		assert.NoFileExists(t, tokenPath)
+	})
+
+	t.Run("contends cleanly with AcquireCostcoTokenLease during active connect or disconnect", func(t *testing.T) {
+		costcoDir := filepath.Join(t.TempDir(), ".costco")
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokenPath := filepath.Join(costcoDir, "tokens.json")
+		require.NoError(t, os.WriteFile(tokenPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+
+		lease, err := connectadapter.AcquireCostcoTokenLease(tokenPath, "connect costco")
+		require.NoError(t, err)
+		defer lease.Release()
+
+		p := NewProviderFromTokenFile(costcogo.Config{}, tokenPath, slog.Default())
+		err = p.HealthCheck(t.Context())
+		require.ErrorIs(t, err, procguard.ErrLocked)
+		_, err = p.GetOrderDetails(t.Context(), "21104839201948372610492")
+		require.ErrorIs(t, err, procguard.ErrLocked)
+	})
+
+	t.Run("refuses symlink token file under lease", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test requires POSIX")
+		}
+		costcoDir := filepath.Join(t.TempDir(), ".costco")
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		realFile := filepath.Join(t.TempDir(), "real.json")
+		require.NoError(t, os.WriteFile(realFile, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		tokenPath := filepath.Join(costcoDir, "tokens.json")
+		require.NoError(t, os.Symlink(realFile, tokenPath))
+
+		p := NewProviderFromTokenFile(costcogo.Config{}, tokenPath, slog.Default())
+		err := p.HealthCheck(t.Context())
+		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenSymlink)
 	})
 }

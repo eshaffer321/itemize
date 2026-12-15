@@ -36,11 +36,14 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 	if st := inspectCostcoTokenPath(); st.broken {
 		return nil, st.err
 	}
-	savedConfig, err := costcogo.LoadConfig()
+	if st := inspectCostcoConfigPath(); st.broken {
+		return nil, st.err
+	}
+	savedConfig, err := InspectCostcoConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load Costco config: %w", err)
 	}
-	tokens, err := costcogo.LoadTokens()
+	tokens, err := InspectCostcoTokens()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load Costco tokens: %w", err)
 	}
@@ -64,16 +67,19 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 		return nil, fmt.Errorf("costco: %w (~/.costco/tokens.json not found; run 'itemize connect costco')", ErrProviderNotConfigured)
 	}
 
-	costcoLogger := logging.WithSystem(base, "costco")
+	tokenPath, err := connectadapter.DefaultCostcoTokenPath()
+	if err != nil {
+		return nil, err
+	}
 
+	costcoLogger := logging.WithSystem(base, "costco")
 	costcoConfig := costcogo.Config{
 		Email:           email,
 		WarehouseNumber: warehouse,
 		Logger:          costcoLogger,
 	}
 
-	costcoClient := costcogo.NewClient(costcoConfig)
-	return costco.NewProvider(costcoClient, costcoLogger), nil
+	return costco.NewProviderFromTokenFile(costcoConfig, tokenPath, costcoLogger), nil
 }
 
 // NewWalmartProvider creates a new Walmart provider with a CLI-scoped logger.
@@ -228,51 +234,108 @@ func ListAllAmazonAccounts(cfg *config.Config) ([]string, error) {
 	return connectadapter.ListAllAmazonAccounts(cfg)
 }
 
-type costcoTokenPathState struct {
+type costcoFilePathState struct {
 	broken bool
+	empty  bool
 	detail string
 	fix    string
 	err    error
 }
 
-func inspectCostcoTokenPath() costcoTokenPathState {
-	tokenPath, err := connectadapter.DefaultCostcoTokenPath()
+func inspectCostcoPath(
+	pathFn func() (string, error),
+	inspectFn func(string) (os.FileInfo, error),
+	errNotFound, errEmpty, errSymlink, errNonReg, errTooLarge error,
+) costcoFilePathState {
+	path, err := pathFn()
 	if err != nil {
-		return costcoTokenPathState{}
+		return costcoFilePathState{}
 	}
-	display := httpsec.ShortenHomePath(tokenPath)
-	if _, err := connectadapter.InspectCostcoTokenFile(tokenPath); err != nil {
-		if errors.Is(err, connectadapter.ErrCostcoTokenNotFound) || errors.Is(err, connectadapter.ErrCostcoTokenEmpty) {
-			return costcoTokenPathState{}
-		}
-		hint := costcoFixHintForError(display, err)
+	display := httpsec.ShortenHomePath(path)
+	if _, err := inspectFn(path); err != nil {
 		switch {
-		case errors.Is(err, connectadapter.ErrCostcoTokenSymlink):
-			return costcoTokenPathState{broken: true, detail: fmt.Sprintf("%s is a symlink", display), fix: hint, err: err}
-		case errors.Is(err, connectadapter.ErrCostcoTokenNonRegular):
-			return costcoTokenPathState{broken: true, detail: fmt.Sprintf("%s is not a regular file", display), fix: hint, err: err}
-		case errors.Is(err, connectadapter.ErrCostcoTokenTooLarge):
-			return costcoTokenPathState{broken: true, detail: fmt.Sprintf("%s exceeds maximum size", display), fix: hint, err: err}
+		case errors.Is(err, errNotFound):
+			return costcoFilePathState{}
+		case errors.Is(err, errEmpty):
+			return costcoFilePathState{
+				empty:  true,
+				detail: fmt.Sprintf("%s is empty", display),
+				fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+			}
+		case errors.Is(err, errSymlink):
+			return costcoFilePathState{
+				broken: true,
+				detail: fmt.Sprintf("%s is a symlink", display),
+				fix:    costcoFixHintForError(display, err),
+				err:    err,
+			}
+		case errors.Is(err, errNonReg):
+			return costcoFilePathState{
+				broken: true,
+				detail: fmt.Sprintf("%s is not a regular file", display),
+				fix:    costcoFixHintForError(display, err),
+				err:    err,
+			}
+		case errors.Is(err, errTooLarge):
+			return costcoFilePathState{
+				broken: true,
+				detail: fmt.Sprintf("%s exceeds maximum size", display),
+				fix:    costcoFixHintForError(display, err),
+				err:    err,
+			}
 		default:
-			return costcoTokenPathState{broken: true, detail: fmt.Sprintf("%s unreadable: %v", display, err), fix: hint, err: err}
+			return costcoFilePathState{
+				broken: true,
+				detail: fmt.Sprintf("%s unreadable: %v", display, err),
+				fix:    costcoFixHintForError(display, err),
+				err:    err,
+			}
 		}
 	}
-	return costcoTokenPathState{}
+	return costcoFilePathState{}
+}
+
+func inspectCostcoTokenPath() costcoFilePathState {
+	return inspectCostcoPath(
+		connectadapter.DefaultCostcoTokenPath,
+		connectadapter.InspectCostcoTokenFile,
+		connectadapter.ErrCostcoTokenNotFound,
+		connectadapter.ErrCostcoTokenEmpty,
+		connectadapter.ErrCostcoTokenSymlink,
+		connectadapter.ErrCostcoTokenNonRegular,
+		connectadapter.ErrCostcoTokenTooLarge,
+	)
+}
+
+func inspectCostcoConfigPath() costcoFilePathState {
+	return inspectCostcoPath(
+		connectadapter.DefaultCostcoConfigPath,
+		connectadapter.InspectCostcoConfigFile,
+		connectadapter.ErrCostcoConfigNotFound,
+		connectadapter.ErrCostcoConfigEmpty,
+		connectadapter.ErrCostcoConfigSymlink,
+		connectadapter.ErrCostcoConfigNonRegular,
+		connectadapter.ErrCostcoConfigTooLarge,
+	)
 }
 
 // HasCostcoCredentials reports whether Costco credentials or saved tokens exist,
-// along with a diagnostic detail string when unconfigured. Broken token paths
-// (symlinks, non-regular entries, >4 MiB files) intentionally return true so
-// doctor and sync fail loudly with actionable remediation.
+// along with a diagnostic detail string when unconfigured. Broken token/config
+// paths (symlinks, non-regular entries, >4 MiB files) intentionally return true
+// so doctor and sync fail loudly with actionable remediation.
 func HasCostcoCredentials(cfg *config.Config) (bool, string) {
-	if st := inspectCostcoTokenPath(); st.broken {
-		return true, st.detail
+	tokState := inspectCostcoTokenPath()
+	if tokState.broken {
+		return true, tokState.detail
 	}
-	savedConfig, err := costcogo.LoadConfig()
+	if cfgState := inspectCostcoConfigPath(); cfgState.broken {
+		return true, cfgState.detail
+	}
+	savedConfig, err := InspectCostcoConfig()
 	if err != nil {
 		return true, fmt.Sprintf("invalid Costco config: %v", err)
 	}
-	tokens, err := costcogo.LoadTokens()
+	tokens, err := InspectCostcoTokens()
 	if err != nil {
 		return true, fmt.Sprintf("invalid Costco tokens: %v", err)
 	}
@@ -286,17 +349,30 @@ func HasCostcoCredentials(cfg *config.Config) (bool, string) {
 	if cfg != nil && strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL")) != "" {
 		return true, "COSTCO_EMAIL"
 	}
+	if tokState.empty {
+		return false, tokState.detail
+	}
 	return false, "~/.costco/tokens.json not found"
 }
 
-// InspectCostcoConfig loads saved Costco configuration from disk without modifying it.
+// InspectCostcoConfig loads saved Costco configuration from disk without
+// following symlinks or reading unbounded files.
 func InspectCostcoConfig() (*costcogo.StoredConfig, error) {
-	return costcogo.LoadConfig()
+	path, err := connectadapter.DefaultCostcoConfigPath()
+	if err != nil {
+		return nil, err
+	}
+	return connectadapter.LoadCostcoConfig(path)
 }
 
-// InspectCostcoTokens loads saved Costco tokens from disk without refreshing them.
+// InspectCostcoTokens loads saved Costco tokens from disk without refreshing
+// them, following symlinks, or reading unbounded files.
 func InspectCostcoTokens() (*costcogo.StoredTokens, error) {
-	return costcogo.LoadTokens()
+	path, err := connectadapter.DefaultCostcoTokenPath()
+	if err != nil {
+		return nil, err
+	}
+	return connectadapter.LoadCostcoTokens(path)
 }
 
 type walmartCredentialState struct {
@@ -341,6 +417,13 @@ func walmartFixHintForError(display string, err error) string {
 }
 
 func costcoFixHintForError(display string, err error) string {
+	switch {
+	case errors.Is(err, connectadapter.ErrCostcoConfigSymlink),
+		errors.Is(err, connectadapter.ErrCostcoConfigNonRegular):
+		return fmt.Sprintf("remove or move %s aside, then run '%s'", display, targets.FixCommand(targets.ProviderCostco, "", ""))
+	case errors.Is(err, connectadapter.ErrCostcoConfigTooLarge):
+		return fmt.Sprintf("remove %s, then run '%s'", display, targets.FixCommand(targets.ProviderCostco, "", ""))
+	}
 	return snapshotFileFixHint(
 		targets.ProviderCostco,
 		display,
@@ -360,6 +443,15 @@ func providerFixHintForError(provider, account, cookieFile string, err error) st
 		}
 		return walmartFixHintForError(display, err)
 	case targets.ProviderCostco:
+		if errors.Is(err, connectadapter.ErrCostcoConfigSymlink) ||
+			errors.Is(err, connectadapter.ErrCostcoConfigNonRegular) ||
+			errors.Is(err, connectadapter.ErrCostcoConfigTooLarge) {
+			display := "~/.costco/config.json"
+			if p, pathErr := connectadapter.DefaultCostcoConfigPath(); pathErr == nil {
+				display = httpsec.ShortenHomePath(p)
+			}
+			return costcoFixHintForError(display, err)
+		}
 		display := "~/.costco/tokens.json"
 		if p, pathErr := connectadapter.DefaultCostcoTokenPath(); pathErr == nil {
 			display = httpsec.ShortenHomePath(p)

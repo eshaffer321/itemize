@@ -633,6 +633,7 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		}))
 		assert.Contains(t, sumBuf.String(), "Connected costco [file:")
 		assert.Contains(t, sumBuf.String(), "Verified live Costco session (access token expires")
+		assert.Contains(t, sumBuf.String(), "refresh token saved")
 		assert.Contains(t, sumBuf.String(), "itemize costco -dry-run -days 14 -max 1")
 
 		// Disconnect removes ~/.costco/tokens.json and clears default config.json so HasCostcoCredentials flips false.

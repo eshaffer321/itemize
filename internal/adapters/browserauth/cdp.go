@@ -308,33 +308,49 @@ func (c *CDPClient) GetDOMStorageItems(
 	ctx context.Context,
 	targetID, securityOrigin string,
 	isLocalStorage bool,
-) ([]DOMStorageEntry, error) {
+) (entries []DOMStorageEntry, retErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if targetID == "" {
 		return nil, errors.New("targetID is required for DOMStorage.getDOMStorageItems")
 	}
 	if securityOrigin == "" {
 		return nil, errors.New("securityOrigin is required for DOMStorage.getDOMStorageItems")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
-	sid, err := c.AttachToTarget(ctx, targetID, true)
+	// Give Target.attachToTarget bounded time independent of caller cancellation
+	// so a cancel racing with attach still resolves sessionId and detaches cleanly.
+	attachCtx, attachCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer attachCancel()
+	sid, err := c.AttachToTarget(attachCtx, targetID, true)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, err
 	}
 	if sid == "" {
 		return nil, errors.New("Target.attachToTarget returned empty sessionId")
 	}
 	defer func() {
-		detachBase := context.Background()
-		if ctx != nil {
-			detachBase = context.WithoutCancel(ctx)
-		}
-		detachCtx, cancel := context.WithTimeout(detachBase, 2*time.Second)
+		detachCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		_ = c.Call(detachCtx, "Target.detachFromTarget", struct {
+		detachErr := c.Call(detachCtx, "Target.detachFromTarget", struct {
 			SessionID string `json:"sessionId"`
 		}{SessionID: sid}, nil)
+		if retErr == nil && detachErr != nil && !isIgnorableDetachErr(detachErr) {
+			entries = nil
+			retErr = fmt.Errorf("detach target after DOMStorage read: %w", detachErr)
+		}
 	}()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := c.CallSession(ctx, sid, "DOMStorage.enable", nil, nil); err != nil {
 		return nil, err
 	}
@@ -360,7 +376,7 @@ func (c *CDPClient) GetDOMStorageItems(
 		return nil, err
 	}
 
-	entries := make([]DOMStorageEntry, 0, len(out.Entries))
+	entries = make([]DOMStorageEntry, 0, len(out.Entries))
 	for _, pair := range out.Entries {
 		if len(pair) != 2 {
 			continue
@@ -371,6 +387,18 @@ func (c *CDPClient) GetDOMStorageItems(
 		})
 	}
 	return entries, nil
+}
+
+func isIgnorableDetachErr(err error) bool {
+	if errors.Is(err, ErrBrowserClosed) || errors.Is(err, ErrTransportClosed) {
+		return true
+	}
+	var cdpErr *CDPError
+	if errors.As(err, &cdpErr) {
+		// -32000 / -32001 cover target/session already closed or not found in Chromium CDP.
+		return cdpErr.Code == -32000 || cdpErr.Code == -32001
+	}
+	return false
 }
 
 // Close closes the underlying debugging pipes and fails any in-flight calls.

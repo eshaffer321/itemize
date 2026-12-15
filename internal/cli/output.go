@@ -545,7 +545,7 @@ func FprintSyncError(w io.Writer, prefix, provider, account, cookieFile string, 
 			fix = clients.MonarchCookieFixHint
 		}
 	case provider != "" && sync.IsProviderAuthFailure(err):
-		fix = targets.FixCommand(provider, account, cookieFile)
+		fix = providerFixHintForError(provider, account, cookieFile, err)
 	}
 
 	if fix != "" {

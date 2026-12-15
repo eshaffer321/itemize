@@ -473,7 +473,7 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 	}
 	if s.Target == connectadapter.TargetCostco {
 		if !s.ExpiresAt.IsZero() {
-			if _, err := fmt.Fprintf(out, "Verified live Costco session (access token expires %s; auto-renews via refresh token).\n", s.ExpiresAt.Local().Format("2006-01-02 15:04 MST")); err != nil {
+			if _, err := fmt.Fprintf(out, "Verified live Costco session (access token expires %s; refresh token saved).\n", s.ExpiresAt.Local().Format("2006-01-02 15:04 MST")); err != nil {
 				return err
 			}
 		} else {
