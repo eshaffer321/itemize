@@ -7,7 +7,9 @@ import (
 	"testing"
 
 	amazongo "github.com/eshaffer321/amazon-go"
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -234,4 +236,123 @@ func TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings(t *te
 	assert.Equal(t, 1, blockedRes.FailedTargets)
 	assert.Equal(t, 2, blockedRes.TotalProcessed)
 	assert.Empty(t, blockedRes.Targets[0].FixHint)
+}
+
+type preflightCatSvc struct {
+	monarch.TransactionCategoryService
+	cats []*monarch.TransactionCategory
+	err  error
+}
+
+func (s *preflightCatSvc) List(context.Context) ([]*monarch.TransactionCategory, error) {
+	return s.cats, s.err
+}
+
+type preflightTxSvc struct {
+	monarch.TransactionService
+	cats monarch.TransactionCategoryService
+}
+
+func (s *preflightTxSvc) Categories() monarch.TransactionCategoryService {
+	return s.cats
+}
+
+func TestMonarchPreflight(t *testing.T) {
+	t.Run("nil clients or monarch returns error", func(t *testing.T) {
+		_, err := MonarchPreflight(context.Background(), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not initialized")
+
+		_, err = MonarchPreflight(context.Background(), &clients.Clients{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not initialized")
+	})
+
+	t.Run("filters disabled, income, transfer, and excluded categories", func(t *testing.T) {
+		mClient := &monarch.Client{
+			Transactions: &preflightTxSvc{
+				cats: &preflightCatSvc{
+					cats: []*monarch.TransactionCategory{
+						{ID: "c1", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}},
+						{ID: "c2", Name: "Household", Group: &monarch.CategoryGroup{Type: "expense"}},
+						{ID: "c3", Name: "Excluded Cat", Group: &monarch.CategoryGroup{Type: "expense"}},
+						{ID: "c4", Name: "Disabled Cat", IsDisabled: true, Group: &monarch.CategoryGroup{Type: "expense"}},
+						{ID: "c5", Name: "Paycheck", Group: &monarch.CategoryGroup{Type: "income"}},
+						{ID: "c6", Name: "Transfer", Group: &monarch.CategoryGroup{Type: "transfer"}},
+					},
+				},
+			},
+		}
+
+		summary, err := MonarchPreflight(context.Background(), &clients.Clients{
+			Monarch:           mClient,
+			ExcludeCategories: []string{"Excluded Cat"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PreflightSummary{
+			TotalCategories:    6,
+			EligibleCategories: 2,
+		}, summary)
+	})
+
+	t.Run("propagates Monarch auth errors for RunMulti wrapping", func(t *testing.T) {
+		mClient := &monarch.Client{
+			Transactions: &preflightTxSvc{
+				cats: &preflightCatSvc{err: errors.New("session expired")},
+			},
+		}
+		_, err := RunMulti(
+			context.Background(),
+			[]targets.Target{{Provider: targets.ProviderCostco, DisplayName: "Costco", Configured: true}},
+			nil,
+			func(ctx context.Context) (PreflightSummary, error) {
+				return MonarchPreflight(ctx, &clients.Clients{Monarch: mClient})
+			},
+			func(_ context.Context, _ targets.Target) (*Result, error) {
+				t.Fatal("target must not run when preflight fails")
+				return nil, nil
+			},
+			MultiRunOptions{},
+		)
+		require.ErrorIs(t, err, ErrMonarchAuth)
+	})
+}
+
+func TestMultiRunResult_AddTargetResult(t *testing.T) {
+	var nilRes *MultiRunResult
+	nilRes.AddTargetResult(TargetRunResult{Err: errors.New("ignored")})
+
+	res := &MultiRunResult{}
+	res.AddTargetResult(TargetRunResult{
+		Target: targets.Target{Provider: targets.ProviderCostco},
+		Result: &Result{
+			ProcessedCount:       2,
+			SkippedCount:         1, // smaller than pending+unmatched to verify zero clamp
+			PendingCount:         1,
+			UnmatchedCount:       1,
+			ErrorCount:           1,
+			RefundProcessedCount: 1,
+			RefundSkippedCount:   2,
+			ReviewThreshold:      0.75,
+			Sources:              SourceCounts{Rules: 1, Cache: 2, User: 3, LLM: 4, Unassigned: 5, LowConfidence: 1},
+			Quit:                 true,
+		},
+	})
+	res.AddTargetResult(TargetRunResult{
+		Target: targets.Target{Provider: targets.ProviderWalmart},
+		Err:    errors.New("boom"),
+	})
+
+	require.Len(t, res.Targets, 2)
+	assert.Equal(t, 2, res.TotalProcessed)
+	assert.Equal(t, 1, res.TotalPending)
+	assert.Equal(t, 1, res.TotalUnmatched)
+	assert.Equal(t, 0, res.TotalSkipped)
+	assert.Equal(t, 1, res.TotalOrderErrors)
+	assert.Equal(t, 1, res.TotalRefundProcessed)
+	assert.Equal(t, 2, res.TotalRefundSkipped)
+	assert.Equal(t, 1, res.FailedTargets)
+	assert.Equal(t, 0.75, res.ReviewThreshold)
+	assert.Equal(t, SourceCounts{Rules: 1, Cache: 2, User: 3, LLM: 4, Unassigned: 5, LowConfidence: 1}, res.Sources)
+	assert.True(t, res.Quit)
 }

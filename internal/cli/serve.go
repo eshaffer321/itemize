@@ -198,7 +198,11 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		providerFactory := deps.providerFactory(jobBaseLogger)
 
 		// Create sync service
-		syncService = service.NewSyncService(cfg, serviceClients, store, rootLogger, providerFactory)
+		var syncOpts []service.SyncServiceOption
+		if deps.discoverTargets != nil {
+			syncOpts = append(syncOpts, service.WithTargetDiscoverer(deps.discoverTargets))
+		}
+		syncService = service.NewSyncService(cfg, serviceClients, store, rootLogger, providerFactory, syncOpts...)
 
 		// Start background cleanup for stale jobs (checks every 5 minutes)
 		syncService.StartBackgroundCleanup(5 * time.Minute)

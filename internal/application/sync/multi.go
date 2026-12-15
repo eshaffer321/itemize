@@ -68,6 +68,60 @@ func (r *MultiRunResult) HasTargetFailures() bool {
 	return r != nil && r.FailedTargets > 0
 }
 
+// AddTargetResult appends tr to r.Targets and folds its counts and source
+// tallies into r's aggregate totals.
+func (r *MultiRunResult) AddTargetResult(tr TargetRunResult) {
+	if r == nil {
+		return
+	}
+	if tr.Err != nil {
+		r.FailedTargets++
+	}
+	if res := tr.Result; res != nil {
+		nonPendingSkipped := res.SkippedCount - res.PendingCount - res.UnmatchedCount
+		if nonPendingSkipped < 0 {
+			nonPendingSkipped = 0
+		}
+		r.TotalProcessed += res.ProcessedCount
+		r.TotalPending += res.PendingCount
+		r.TotalUnmatched += res.UnmatchedCount
+		r.TotalSkipped += nonPendingSkipped
+		r.TotalOrderErrors += res.ErrorCount
+		r.TotalRefundProcessed += res.RefundProcessedCount
+		r.TotalRefundSkipped += res.RefundSkippedCount
+		r.Sources.LLM += res.Sources.LLM
+		r.Sources.Cache += res.Sources.Cache
+		r.Sources.Rules += res.Sources.Rules
+		r.Sources.User += res.Sources.User
+		r.Sources.Unassigned += res.Sources.Unassigned
+		r.Sources.LowConfidence += res.Sources.LowConfidence
+		if r.ReviewThreshold <= 0 && res.ReviewThreshold > 0 {
+			r.ReviewThreshold = res.ReviewThreshold
+		}
+		if res.Quit {
+			r.Quit = true
+		}
+	}
+	r.Targets = append(r.Targets, tr)
+}
+
+// MonarchPreflight validates Monarch connectivity and returns total vs eligible
+// expense category counts before executing multi-target sync runs.
+func MonarchPreflight(ctx context.Context, serviceClients *clients.Clients) (PreflightSummary, error) {
+	if serviceClients == nil || serviceClients.Monarch == nil || serviceClients.Monarch.Transactions == nil {
+		return PreflightSummary{}, fmt.Errorf("monarch client is not initialized")
+	}
+	cats, err := serviceClients.Monarch.Transactions.Categories().List(ctx)
+	if err != nil {
+		return PreflightSummary{}, err
+	}
+	eligible := clients.EligibleCategories(cats, serviceClients.ExcludeCategories)
+	return PreflightSummary{
+		TotalCategories:    len(cats),
+		EligibleCategories: len(eligible),
+	}, nil
+}
+
 // RunMulti validates Monarch once via preflightFn, then runs each target sequentially
 // via runTargetFn, aggregating totals and honoring opts.FailFast.
 func RunMulti(
@@ -127,7 +181,6 @@ func RunMulti(
 			tr.Err = fmt.Errorf("%s", detail)
 			tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 			tr.Duration = time.Since(started)
-			multi.FailedTargets++
 		} else {
 			res, err := runTargetFn(ctx, target)
 			tr.Duration = time.Since(started)
@@ -142,36 +195,10 @@ func RunMulti(
 						tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 					}
 				}
-				multi.FailedTargets++
-			}
-			if res != nil {
-				nonPendingSkipped := res.SkippedCount - res.PendingCount - res.UnmatchedCount
-				if nonPendingSkipped < 0 {
-					nonPendingSkipped = 0
-				}
-				multi.TotalProcessed += res.ProcessedCount
-				multi.TotalPending += res.PendingCount
-				multi.TotalUnmatched += res.UnmatchedCount
-				multi.TotalSkipped += nonPendingSkipped
-				multi.TotalOrderErrors += res.ErrorCount
-				multi.TotalRefundProcessed += res.RefundProcessedCount
-				multi.TotalRefundSkipped += res.RefundSkippedCount
-				multi.Sources.LLM += res.Sources.LLM
-				multi.Sources.Cache += res.Sources.Cache
-				multi.Sources.Rules += res.Sources.Rules
-				multi.Sources.User += res.Sources.User
-				multi.Sources.Unassigned += res.Sources.Unassigned
-				multi.Sources.LowConfidence += res.Sources.LowConfidence
-				if multi.ReviewThreshold <= 0 && res.ReviewThreshold > 0 {
-					multi.ReviewThreshold = res.ReviewThreshold
-				}
-				if res.Quit {
-					multi.Quit = true
-				}
 			}
 		}
 
-		multi.Targets = append(multi.Targets, tr)
+		multi.AddTargetResult(tr)
 		if opts.OnTargetDone != nil {
 			opts.OnTargetDone(i, len(runnable), tr)
 		}

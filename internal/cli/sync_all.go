@@ -149,15 +149,7 @@ func RunMultiSyncCommand(
 	deps := MultiSyncDeps{
 		Discover: DiscoverTargets,
 		Preflight: func(pctx context.Context) (sync.PreflightSummary, error) {
-			cats, err := serviceClients.Monarch.Transactions.Categories().List(pctx)
-			if err != nil {
-				return sync.PreflightSummary{}, err
-			}
-			eligible := clients.EligibleCategories(cats, serviceClients.ExcludeCategories)
-			return sync.PreflightSummary{
-				TotalCategories:    len(cats),
-				EligibleCategories: len(eligible),
-			}, nil
+			return sync.MonarchPreflight(pctx, serviceClients)
 		},
 		RunTarget: func(tctx context.Context, target targets.Target, claims *sync.TransactionClaims) (*sync.Result, error) {
 			provider, err := createProviderForTarget(tctx, cfg, rootLogger, target)
