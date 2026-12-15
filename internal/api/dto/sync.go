@@ -24,7 +24,7 @@ type StartMultiSyncRequest struct {
 	MaxOrders    *int     `json:"max_orders,omitempty"`    // Optional override (0..1000); nil preserves per-provider config default
 	Force        bool     `json:"force"`                   // Force reprocess already processed orders
 	NoCache      bool     `json:"no_cache"`                // Bypass persistent categorization cache
-	FailFast     bool     `json:"fail_fast"`               // Stop on first target failure instead of continuing
+	FailFast     bool     `json:"fail_fast"`               // Stop on first target error (setup/fetch/runtime error; per-order errors do not trip fail_fast)
 	Verbose      bool     `json:"verbose"`                 // Verbose logging
 }
 

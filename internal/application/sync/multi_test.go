@@ -33,7 +33,7 @@ func TestRunMulti_PreflightSequentialAggregationAndContinueOnError(t *testing.T)
 			order = append(order, "preflight")
 			return PreflightSummary{TotalCategories: 46, EligibleCategories: 33}, nil
 		},
-		func(_ context.Context, target targets.Target) (*Result, error) {
+		func(_ context.Context, target targets.Target, _ *TransactionClaims) (*Result, error) {
 			order = append(order, target.DisplayName)
 			switch target.Provider {
 			case targets.ProviderCostco:
@@ -92,7 +92,7 @@ func TestRunMulti_FailFastAndPreflightFailureAndEmptyTargets(t *testing.T) {
 			func(_ context.Context) (PreflightSummary, error) {
 				return PreflightSummary{}, errors.New("401 unauthorized")
 			},
-			func(_ context.Context, _ targets.Target) (*Result, error) {
+			func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
 				targetCalled = true
 				return &Result{}, nil
 			},
@@ -114,7 +114,7 @@ func TestRunMulti_FailFastAndPreflightFailureAndEmptyTargets(t *testing.T) {
 			runnable,
 			nil,
 			nil,
-			func(_ context.Context, _ targets.Target) (*Result, error) {
+			func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
 				secondCalled = true
 				return &Result{}, nil
 			},
@@ -133,7 +133,7 @@ func TestRunMulti_FailFastAndPreflightFailureAndEmptyTargets(t *testing.T) {
 			[]targets.Target{{Provider: "amazon", Account: "wife", DisplayName: "Amazon (wife)", Configured: true}},
 			nil,
 			nil,
-			func(_ context.Context, _ targets.Target) (*Result, error) {
+			func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
 				return nil, errors.New("failed to fetch transactions: monarch 502 bad gateway")
 			},
 			MultiRunOptions{},
@@ -154,7 +154,9 @@ func TestRunMulti_FixHintUsesPerProviderCookieFile(t *testing.T) {
 		func(_ context.Context) (PreflightSummary, error) {
 			return PreflightSummary{TotalCategories: 1, EligibleCategories: 1}, nil
 		},
-		func(_ context.Context, _ targets.Target) (*Result, error) { return &Result{}, nil },
+		func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
+			return &Result{}, nil
+		},
 		MultiRunOptions{CookieFile: "/custom/amazon.json"},
 	)
 	require.NoError(t, err)
@@ -165,7 +167,9 @@ func TestRunMulti_FixHintUsesPerProviderCookieFile(t *testing.T) {
 		func(_ context.Context) (PreflightSummary, error) {
 			return PreflightSummary{TotalCategories: 1, EligibleCategories: 1}, nil
 		},
-		func(_ context.Context, _ targets.Target) (*Result, error) { return &Result{}, nil },
+		func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
+			return &Result{}, nil
+		},
 		MultiRunOptions{HomeDepotCookieFile: "/custom/hd.json"},
 	)
 	require.NoError(t, err)
@@ -212,7 +216,7 @@ func TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings(t *te
 	}
 
 	signInRes, err := RunMulti(context.Background(), runnable, nil, preflight,
-		func(_ context.Context, target targets.Target) (*Result, error) {
+		func(_ context.Context, target targets.Target, _ *TransactionClaims) (*Result, error) {
 			if target.Provider == targets.ProviderAmazon {
 				return nil, signInErr
 			}
@@ -225,7 +229,7 @@ func TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings(t *te
 	assert.Equal(t, "itemize amazon setup -account wife", signInRes.Targets[0].FixHint)
 
 	blockedRes, err := RunMulti(context.Background(), runnable, nil, preflight,
-		func(_ context.Context, target targets.Target) (*Result, error) {
+		func(_ context.Context, target targets.Target, _ *TransactionClaims) (*Result, error) {
 			if target.Provider == targets.ProviderAmazon {
 				return nil, blockedErr
 			}
@@ -308,7 +312,7 @@ func TestMonarchPreflight(t *testing.T) {
 			func(ctx context.Context) (PreflightSummary, error) {
 				return MonarchPreflight(ctx, &clients.Clients{Monarch: mClient})
 			},
-			func(_ context.Context, _ targets.Target) (*Result, error) {
+			func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
 				t.Fatal("target must not run when preflight fails")
 				return nil, nil
 			},
@@ -355,4 +359,31 @@ func TestMultiRunResult_AddTargetResult(t *testing.T) {
 	assert.Equal(t, 0.75, res.ReviewThreshold)
 	assert.Equal(t, SourceCounts{Rules: 1, Cache: 2, User: 3, LLM: 4, Unassigned: 5, LowConfidence: 1}, res.Sources)
 	assert.True(t, res.Quit)
+}
+
+func TestRunMulti_SharesTransactionClaimsPerProvider(t *testing.T) {
+	runnable := []targets.Target{
+		{Provider: targets.ProviderCostco, DisplayName: "Costco", Configured: true},
+		{Provider: targets.ProviderAmazon, Account: "personal", DisplayName: "Amazon (personal)", Configured: true},
+		{Provider: targets.ProviderAmazon, Account: "wife", DisplayName: "Amazon (wife)", Configured: true},
+	}
+
+	gotClaims := make(map[string]*TransactionClaims)
+	res, err := RunMulti(
+		context.Background(),
+		runnable,
+		nil,
+		nil,
+		func(_ context.Context, target targets.Target, claims *TransactionClaims) (*Result, error) {
+			require.NotNil(t, claims)
+			gotClaims[target.DisplayName] = claims
+			return &Result{}, nil
+		},
+		MultiRunOptions{},
+	)
+	require.NoError(t, err)
+	require.Len(t, res.Targets, 3)
+
+	assert.Same(t, gotClaims["Amazon (personal)"], gotClaims["Amazon (wife)"], "accounts of the same provider must share one TransactionClaims instance")
+	assert.NotSame(t, gotClaims["Costco"], gotClaims["Amazon (personal)"], "distinct providers must receive separate TransactionClaims instances")
 }

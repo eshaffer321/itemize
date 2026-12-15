@@ -825,16 +825,33 @@ func ResolveDefaultAccount(cfg *Config, provider, account string) string {
 }
 
 // ResolveOwner resolves the configured household owner for a provider and
-// optional account, falling back from account-specific mapping to provider
-// default. Returns "" when no owner is configured.
+// optional account, falling back from an omitted account to the configured
+// default account and then to the provider-level owner. Returns "" when no
+// owner is configured.
 func (c *Config) ResolveOwner(provider, account string) string {
+	return c.resolveOwner(provider, account, true)
+}
+
+// ResolveOwnerExact resolves the configured household owner for an already-resolved
+// target account verbatim. Unlike ResolveOwner, an empty Amazon account refers
+// strictly to the unnamed legacy cookies.json account (checking "" and "default"
+// account mappings, then provider fallback) rather than falling back to
+// cfg.Providers.Amazon.AccountName.
+func (c *Config) ResolveOwnerExact(provider, account string) string {
+	return c.resolveOwner(provider, account, false)
+}
+
+func (c *Config) resolveOwner(provider, account string, fallbackDefaultAccount bool) string {
 	if c == nil {
 		return ""
 	}
 	acct := strings.TrimSpace(account)
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
-		lookupAcct := ResolveDefaultAccount(c, "amazon", acct)
+		lookupAcct := acct
+		if fallbackDefaultAccount {
+			lookupAcct = ResolveDefaultAccount(c, "amazon", acct)
+		}
 		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[lookupAcct]); v != "" {
 			return v
 		}

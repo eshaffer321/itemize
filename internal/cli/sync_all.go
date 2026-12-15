@@ -157,7 +157,7 @@ func RunMultiSyncCommand(
 				return nil, err
 			}
 
-			configuredOwner := cfg.ResolveOwner(target.Provider, target.Account)
+			configuredOwner := cfg.ResolveOwnerExact(target.Provider, target.Account)
 
 			if !flags.JSON {
 				FprintStartupBannerWithOwner(
@@ -247,17 +247,6 @@ func RunMultiSyncWithDeps(
 		FprintMultiSyncHeader(out, flags.DryRun, runnable)
 	}
 
-	// Accounts of one provider share their claims on Monarch transactions, so two
-	// of them cannot match the same one in one run (including during -dry-run,
-	// which commits no SQLite records).
-	claimsByProvider := make(map[string]*sync.TransactionClaims)
-	runTargetFn := func(tctx context.Context, target targets.Target) (*sync.Result, error) {
-		if claimsByProvider[target.Provider] == nil {
-			claimsByProvider[target.Provider] = sync.NewTransactionClaims()
-		}
-		return deps.RunTarget(tctx, target, claimsByProvider[target.Provider])
-	}
-
 	var cookieFile string
 	if cfg != nil {
 		cookieFile = cfg.Providers.Amazon.CookieFile
@@ -297,7 +286,7 @@ func RunMultiSyncWithDeps(
 		}
 	}
 
-	multiRes, err := sync.RunMulti(ctx, runnable, skipped, deps.Preflight, runTargetFn, multiOpts)
+	multiRes, err := sync.RunMulti(ctx, runnable, skipped, deps.Preflight, deps.RunTarget, multiOpts)
 	if err != nil {
 		if flags.JSON && multiRes != nil && len(multiRes.Targets) > 0 {
 			payload, staleErr := buildMultiSyncJSONOutput(cfg, flags, multiRes, store, time.Now(), time.Since(started))
@@ -351,10 +340,9 @@ func createProviderForTarget(ctx context.Context, cfg *config.Config, rootLogger
 	case targets.ProviderHomeDepot:
 		return NewHomeDepotProviderWithLogger(cfg, rootLogger)
 	case targets.ProviderAmazon:
-		return NewAmazonProviderExact(cfg, rootLogger, target.Account)
+		return NewAmazonProviderExact(cfg, rootLogger, target.ProviderAccount(cfg))
 	case targets.ProviderTarget:
-		acct := config.ResolveDefaultAccount(cfg, targets.ProviderTarget, target.Account)
-		return NewTargetProviderWithContext(ctx, cfg, rootLogger, acct)
+		return NewTargetProviderWithContext(ctx, cfg, rootLogger, target.ProviderAccount(cfg))
 	default:
 		return nil, fmt.Errorf("unknown provider %q", target.Provider)
 	}

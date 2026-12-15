@@ -185,6 +185,16 @@ func (t Target) DisplayAccount() string {
 	}
 }
 
+// ProviderAccount returns the account string to pass to a provider factory:
+// verbatim for Amazon (preserving "" for legacy cookies.json) and resolved via
+// config.ResolveDefaultAccount for Target.
+func (t Target) ProviderAccount(cfg *config.Config) string {
+	if t.Provider == ProviderTarget {
+		return config.ResolveDefaultAccount(cfg, ProviderTarget, t.Account)
+	}
+	return t.Account
+}
+
 // SkippedTarget represents a provider or account omitted from execution.
 type SkippedTarget struct {
 	Provider    string
@@ -207,46 +217,78 @@ func ParseSpecs(csv string, allowCore bool) ([]Spec, error) {
 		if token == "" {
 			continue
 		}
-		namePart := token
-		accountPart := ""
-		hasAccount := false
-		if idx := strings.IndexByte(token, ':'); idx >= 0 {
-			namePart = strings.TrimSpace(token[:idx])
-			accountPart = strings.TrimSpace(token[idx+1:])
-			hasAccount = true
-			if accountPart == "" {
-				return nil, fmt.Errorf("invalid target %q: account name after ':' cannot be empty", token)
-			}
+		spec, err := parseSpec(token, allowCore)
+		if err != nil {
+			return nil, err
 		}
-
-		name := strings.ToLower(namePart)
-		if allowCore && isCore(name) {
-			if hasAccount {
-				return nil, fmt.Errorf("core check %q does not accept an account (%q)", name, token)
-			}
-			specs = append(specs, Spec{Name: name})
-			continue
-		}
-		if !isProvider(name) {
-			valid := strings.Join(AllProviders, ", ")
-			if allowCore {
-				valid = strings.Join(append(append([]string(nil), AllCoreChecks...), AllProviders...), ", ")
-			}
-			return nil, fmt.Errorf("unknown target %q (valid: %s)", namePart, valid)
-		}
-		if hasAccount && name != ProviderAmazon && name != ProviderTarget {
-			return nil, fmt.Errorf("provider %q does not support named accounts (%q)", name, token)
-		}
-		if hasAccount && !IsValidAccountName(accountPart) {
-			return nil, fmt.Errorf("invalid account name %q in %q: use only letters, numbers, dashes, and underscores", accountPart, token)
-		}
-		specs = append(specs, Spec{
-			Name:       name,
-			Account:    accountPart,
-			HasAccount: hasAccount,
-		})
+		specs = append(specs, spec)
 	}
 	return specs, nil
+}
+
+// ParseSpecList parses a slice of individual target specs (such as JSON array
+// entries ["costco", "amazon:wife"]), rejecting empty or comma-containing
+// elements so malformed entries cannot silently widen a filter.
+func ParseSpecList(entries []string, field string, allowCore bool) ([]Spec, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	specs := make([]Spec, 0, len(entries))
+	for _, raw := range entries {
+		token := strings.TrimSpace(raw)
+		if token == "" {
+			return nil, fmt.Errorf("%s filter contains an empty entry", field)
+		}
+		if strings.Contains(token, ",") {
+			return nil, fmt.Errorf("invalid %s entry %q: specify one target per array element", field, raw)
+		}
+		spec, err := parseSpec(token, allowCore)
+		if err != nil {
+			return nil, err
+		}
+		specs = append(specs, spec)
+	}
+	return specs, nil
+}
+
+func parseSpec(token string, allowCore bool) (Spec, error) {
+	namePart := token
+	accountPart := ""
+	hasAccount := false
+	if idx := strings.IndexByte(token, ':'); idx >= 0 {
+		namePart = strings.TrimSpace(token[:idx])
+		accountPart = strings.TrimSpace(token[idx+1:])
+		hasAccount = true
+		if accountPart == "" {
+			return Spec{}, fmt.Errorf("invalid target %q: account name after ':' cannot be empty", token)
+		}
+	}
+
+	name := strings.ToLower(namePart)
+	if allowCore && isCore(name) {
+		if hasAccount {
+			return Spec{}, fmt.Errorf("core check %q does not accept an account (%q)", name, token)
+		}
+		return Spec{Name: name}, nil
+	}
+	if !isProvider(name) {
+		valid := strings.Join(AllProviders, ", ")
+		if allowCore {
+			valid = strings.Join(append(append([]string(nil), AllCoreChecks...), AllProviders...), ", ")
+		}
+		return Spec{}, fmt.Errorf("unknown target %q (valid: %s)", namePart, valid)
+	}
+	if hasAccount && name != ProviderAmazon && name != ProviderTarget {
+		return Spec{}, fmt.Errorf("provider %q does not support named accounts (%q)", name, token)
+	}
+	if hasAccount && !IsValidAccountName(accountPart) {
+		return Spec{}, fmt.Errorf("invalid account name %q in %q: use only letters, numbers, dashes, and underscores", accountPart, token)
+	}
+	return Spec{
+		Name:       name,
+		Account:    accountPart,
+		HasAccount: hasAccount,
+	}, nil
 }
 
 // ParseFilter parses both -providers and -exclude CSV strings into a validated Filter.
@@ -256,6 +298,19 @@ func ParseFilter(includeCSV, excludeCSV string, allowCore bool) (Filter, error) 
 		return Filter{}, err
 	}
 	exc, err := ParseSpecs(excludeCSV, allowCore)
+	if err != nil {
+		return Filter{}, err
+	}
+	return Filter{Include: inc, Exclude: exc}, nil
+}
+
+// ParseFilterList parses include and exclude target-spec slices into a validated Filter.
+func ParseFilterList(include, exclude []string, allowCore bool) (Filter, error) {
+	inc, err := ParseSpecList(include, "providers", allowCore)
+	if err != nil {
+		return Filter{}, err
+	}
+	exc, err := ParseSpecList(exclude, "exclude", allowCore)
 	if err != nil {
 		return Filter{}, err
 	}

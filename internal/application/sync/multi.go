@@ -123,13 +123,14 @@ func MonarchPreflight(ctx context.Context, serviceClients *clients.Clients) (Pre
 }
 
 // RunMulti validates Monarch once via preflightFn, then runs each target sequentially
-// via runTargetFn, aggregating totals and honoring opts.FailFast.
+// via runTargetFn with shared per-provider TransactionClaims, aggregating totals
+// and honoring opts.FailFast.
 func RunMulti(
 	ctx context.Context,
 	runnable []targets.Target,
 	skipped []targets.SkippedTarget,
 	preflightFn func(context.Context) (PreflightSummary, error),
-	runTargetFn func(context.Context, targets.Target) (*Result, error),
+	runTargetFn func(context.Context, targets.Target, *TransactionClaims) (*Result, error),
 	opts MultiRunOptions,
 ) (*MultiRunResult, error) {
 	if len(runnable) == 0 {
@@ -160,6 +161,11 @@ func RunMulti(
 		Skipped:   append([]targets.SkippedTarget(nil), skipped...),
 	}
 
+	// Accounts of one provider share their claims on Monarch transactions so
+	// two accounts cannot claim the same transaction in one run (including
+	// during dry-run, which commits no SQLite records).
+	claimsByProvider := make(map[string]*TransactionClaims)
+
 	for i, target := range runnable {
 		if err := ctx.Err(); err != nil {
 			return multi, err
@@ -182,7 +188,12 @@ func RunMulti(
 			tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 			tr.Duration = time.Since(started)
 		} else {
-			res, err := runTargetFn(ctx, target)
+			claims := claimsByProvider[target.Provider]
+			if claims == nil {
+				claims = NewTransactionClaims()
+				claimsByProvider[target.Provider] = claims
+			}
+			res, err := runTargetFn(ctx, target, claims)
 			tr.Duration = time.Since(started)
 			tr.Result = res
 			if err != nil {

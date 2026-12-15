@@ -1697,18 +1697,23 @@ func TestSyncService_NoCacheConcurrentWithCachedJob(t *testing.T) {
 
 func TestUniqueCanonicalProviders(t *testing.T) {
 	got := uniqueCanonicalProviders([]targets.Target{
-		{Provider: "amazon", Account: "wife"},
-		{Provider: "Walmart"},
-		{Provider: "amazon", Account: "personal"},
-		{Provider: "costco"},
-		{Provider: "homedepot"},
-		{Provider: "target", Account: "default"},
-		{Provider: "target", Account: "wife"},
-		{Provider: "zebra"},
-		{Provider: "alpha"},
-		{Provider: "  "},
+		{Provider: "amazon", Account: "wife", Configured: true},
+		{Provider: "Walmart", Configured: true},
+		{Provider: "amazon", Account: "personal", Configured: true},
+		{Provider: "costco", Configured: true},
+		{Provider: "homedepot", Configured: true},
+		{Provider: "target", Account: "default", Configured: true},
+		{Provider: "target", Account: "wife", Configured: true},
+		{Provider: "zebra", Configured: true},
+		{Provider: "alpha", Configured: true},
+		{Provider: "unconfigured", Configured: false},
+		{Provider: "  ", Configured: true},
 	})
 	assert.Equal(t, []string{"costco", "walmart", "amazon", "target", "homedepot", "alpha", "zebra"}, got)
+
+	assert.Empty(t, uniqueCanonicalProviders([]targets.Target{
+		{Provider: "walmart", Explicit: true, Configured: false},
+	}))
 }
 
 func TestSyncService_TryLockProviders_AtomicRollback(t *testing.T) {
@@ -2670,4 +2675,172 @@ func TestSyncService_StartMultiSync_PreservesFetchedOrderCountOnPostFetchFailure
 	require.Len(t, job.MultiResult.Targets, 1)
 	assert.Nil(t, job.MultiResult.Targets[0].Result)
 	assert.Equal(t, 2, job.Progress.TotalOrders, "fetched order count must be preserved when target fails after FetchCallback")
+}
+
+func TestSyncService_StartMultiSync_UnconfiguredTargetDoesNotConflictWithActiveProviderLock(t *testing.T) {
+	mClient := newServiceTestMonarchClient(t, nil)
+	walmartStarted := make(chan struct{}, 1)
+	releaseWalmart := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseWalmart:
+		default:
+			close(releaseWalmart)
+		}
+	})
+
+	svc := NewSyncService(&config.Config{}, &clients.Clients{Monarch: mClient}, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			walmartStarted <- struct{}{}
+			select {
+			case <-releaseWalmart:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("stop walmart")
+		},
+	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasWalmart: false, WalmartDetail: "cookies missing"}, nil
+	}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
+
+	// Hold walmart lock via an active single-provider dry-run job.
+	walmartJobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, err)
+	waitSignalWithJob(t, svc, walmartJobID, walmartStarted, "walmart dry-run")
+
+	// Multi-sync explicitly targeting unconfigured walmart must not lock walmart
+	// (no 409 conflict) because RunMulti fails it immediately without calling the factory.
+	multiJobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{
+		Providers: []string{"walmart"},
+		DryRun:    true,
+	})
+	require.NoError(t, err)
+
+	var job *SyncJob
+	require.Eventually(t, func() bool {
+		j, getErr := svc.GetSyncJob(multiJobID)
+		if getErr != nil {
+			return false
+		}
+		job = j
+		return j.Status == StatusCompleted || j.Status == StatusFailed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, StatusCompleted, job.Status)
+	require.NotNil(t, job.MultiResult)
+	assert.Equal(t, 1, job.MultiResult.FailedTargets)
+	require.Len(t, job.MultiResult.Targets, 1)
+	require.Error(t, job.MultiResult.Targets[0].Err)
+	assert.Contains(t, job.MultiResult.Targets[0].Err.Error(), "cookies missing")
+	assert.Equal(t, "itemize connect walmart", job.MultiResult.Targets[0].FixHint)
+}
+
+func TestSyncService_StartMultiSync_CancelledRequestContextRollsBackLocksAndRegistersNoJob(t *testing.T) {
+	t.Run("pre-cancelled context returns immediately before discovery", func(t *testing.T) {
+		var discoverCalled atomic.Bool
+		svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), nil, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			discoverCalled.Store(true)
+			return targets.Discovery{HasCostco: true}, nil
+		}))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := svc.StartMultiSync(ctx, MultiSyncRequest{DryRun: true})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, discoverCalled.Load())
+		assert.Empty(t, svc.ListAllSyncJobs())
+	})
+
+	t.Run("context cancelled during discovery rolls back provider and procguard locks", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "cancel_rollback.db")
+		ctx, cancel := context.WithCancel(context.Background())
+
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return nil, errors.New("should not run")
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			cancel()
+			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		}))
+
+		_, err := svc.StartMultiSync(ctx, MultiSyncRequest{DryRun: false})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, svc.ListAllSyncJobs())
+
+		// Both provider locks and the cross-process lock must be released.
+		require.True(t, svc.tryLockProvider("costco"))
+		svc.unlockProvider("costco")
+		require.True(t, svc.tryLockProvider("walmart"))
+		svc.unlockProvider("walmart")
+
+		g, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.NoError(t, lockErr)
+		g.Release()
+	})
+}
+
+func TestSyncService_StartMultiSync_LegacyAmazonUsesExactOwner(t *testing.T) {
+	testenv.Isolate(t)
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "owner_exact.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	mClient := newServiceTestMonarchClient(t, nil)
+	sharedClients := &clients.Clients{
+		Monarch:     mClient,
+		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, clients.NewStorageCache(store, testLogger())),
+	}
+
+	cfg := &config.Config{}
+	cfg.Providers.Amazon.AccountName = "wife"
+	cfg.Providers.Amazon.Accounts = []string{"default", "wife"}
+	cfg.Providers.Amazon.AccountOwners = map[string]string{
+		"wife": "Shared",
+	}
+
+	svc := NewSyncService(cfg, sharedClients, store, testLogger(), map[string]ProviderFactory{
+		"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+			return &syncTestProvider{
+				name:        "amazon",
+				displayName: "Amazon (" + account + ")",
+			}, nil
+		},
+	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{
+			AmazonAccounts: []string{"", "wife"},
+		}, nil
+	}))
+
+	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+	require.NoError(t, err)
+
+	var job *SyncJob
+	require.Eventually(t, func() bool {
+		j, getErr := svc.GetSyncJob(jobID)
+		if getErr != nil {
+			return false
+		}
+		job = j
+		return j.Status == StatusCompleted || j.Status == StatusFailed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, StatusCompleted, job.Status, "error=%v", job.Error)
+	require.NotNil(t, job.MultiResult)
+	require.Len(t, job.MultiResult.Targets, 2)
+
+	assert.Equal(t, "", job.MultiResult.Targets[0].Target.Account)
+	require.NotNil(t, job.MultiResult.Targets[0].Result)
+	assert.Equal(t, "", job.MultiResult.Targets[0].Result.FetchSummary.Owner, "legacy Amazon account must not inherit Amazon.AccountName owner")
+
+	assert.Equal(t, "wife", job.MultiResult.Targets[1].Target.Account)
+	require.NotNil(t, job.MultiResult.Targets[1].Result)
+	assert.Equal(t, "Shared", job.MultiResult.Targets[1].Result.FetchSummary.Owner, "named Amazon account must apply its exact owner")
 }

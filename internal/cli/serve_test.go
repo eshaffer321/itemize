@@ -575,6 +575,7 @@ func TestDefaultServeDeps_DoctorCheckStorageReusesRepo(t *testing.T) {
 }
 
 func TestRunServe_PostSyncAllWiresDiscoverTargetsAndDrainsShutdown(t *testing.T) {
+	testenv.Isolate(t)
 	dbPath := filepath.Join(t.TempDir(), "monarch_sync_all.db")
 	fetchingStarted := make(chan struct{}, 1)
 

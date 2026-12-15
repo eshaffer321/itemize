@@ -207,10 +207,11 @@ func (s *SyncService) log() *slog.Logger {
 }
 
 // StartSync starts a new sync job asynchronously.
-// Note: The passed context is NOT used as the parent for the background job.
-// Background sync jobs use context.Background() to avoid being cancelled when
-// the HTTP request completes. Use CancelSync() to cancel a running job.
-func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, error) {
+// Note: The passed context is checked before job registration (so a cancelled
+// caller does not leak an orphaned job) and is NOT used as the parent for the
+// background worker; background sync jobs use context.Background() so they
+// outlive the HTTP request. Use CancelSync() to cancel a running job.
+func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, error) {
 	req.Provider = NormalizeProvider(req.Provider)
 	req.Account = strings.TrimSpace(req.Account)
 
@@ -249,21 +250,14 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	// Live syncs also hold the cross-process database lock so CLI/cron runs,
 	// `itemize undo`, and other `itemize serve` jobs cannot mutate Monarch or
 	// SQLite concurrently.
-	var procLock *procguard.Guard
-	if !req.DryRun && s.cfg != nil {
-		op := "serve:" + req.Provider
-		if req.Account != "" {
-			op += ":" + req.Account
-		}
-		var err error
-		procLock, err = procguard.TryAcquire(s.cfg.Storage.DatabasePath, op)
-		if err != nil {
-			s.unlockProvider(req.Provider)
-			if errors.Is(err, procguard.ErrLocked) {
-				return "", fmt.Errorf("%w: %w", ErrSyncAlreadyRunning, err)
-			}
-			return "", fmt.Errorf("acquire sync lock: %w", err)
-		}
+	op := "serve:" + req.Provider
+	if req.Account != "" {
+		op += ":" + req.Account
+	}
+	procLock, err := s.acquireLiveProcLock(req.DryRun, op)
+	if err != nil {
+		s.unlockProvider(req.Provider)
+		return "", err
 	}
 
 	// Create cancellable context from Background - NOT from the request context.
@@ -284,21 +278,14 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		workerRunning: true,
 	}
 
-	// Store job and register worker under jobsMutex so Shutdown cannot
-	// race with WaitGroup.Add or miss a newly accepted job.
-	s.jobsMutex.Lock()
-	if s.shuttingDown {
-		s.jobsMutex.Unlock()
+	jobID, err := s.registerJob(ctx, req.Provider, job, func() {
 		cancel()
 		procLock.Release()
 		s.unlockProvider(req.Provider)
-		return "", ErrServiceShuttingDown
+	})
+	if err != nil {
+		return "", err
 	}
-	jobID := s.allocateJobIDLocked(req.Provider)
-	job.ID = jobID
-	s.jobs[jobID] = job
-	s.workersWG.Add(1)
-	s.jobsMutex.Unlock()
 
 	// Start background goroutine
 	go s.runSyncJob(jobCtx, job, procLock)
@@ -319,14 +306,14 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 // runnable targets, atomically acquires deduplicated canonical-order provider
 // locks (plus a single cross-process procguard lock for live runs), and starts
 // an asynchronous multi-provider/multi-account sync job tracked under Provider "all".
-func (s *SyncService) StartMultiSync(_ context.Context, req MultiSyncRequest) (string, error) {
+func (s *SyncService) StartMultiSync(ctx context.Context, req MultiSyncRequest) (string, error) {
 	if req.LookbackDays != nil && (*req.LookbackDays <= 0 || *req.LookbackDays > 365) {
 		return "", fmt.Errorf("%w: lookback_days must be between 1 and 365", ErrInvalidSyncRequest)
 	}
 	if req.MaxOrders != nil && (*req.MaxOrders < 0 || *req.MaxOrders > 1000) {
 		return "", fmt.Errorf("%w: max_orders must be between 0 and 1000", ErrInvalidSyncRequest)
 	}
-	filter, err := parseMultiSyncFilter(req.Providers, req.Exclude)
+	filter, err := targets.ParseFilterList(req.Providers, req.Exclude, false)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidSyncRequest, err)
 	}
@@ -336,6 +323,11 @@ func (s *SyncService) StartMultiSync(_ context.Context, req MultiSyncRequest) (s
 	s.jobsMutex.RUnlock()
 	if shuttingDown {
 		return "", ErrServiceShuttingDown
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 	}
 
 	if s.discoverTargets == nil {
@@ -359,16 +351,10 @@ func (s *SyncService) StartMultiSync(_ context.Context, req MultiSyncRequest) (s
 		return "", fmt.Errorf("%w for provider: %s", ErrSyncAlreadyRunning, conflict)
 	}
 
-	var procLock *procguard.Guard
-	if !req.DryRun && s.cfg != nil {
-		procLock, err = procguard.TryAcquire(s.cfg.Storage.DatabasePath, "serve:sync")
-		if err != nil {
-			s.unlockProviders(lockProviders)
-			if errors.Is(err, procguard.ErrLocked) {
-				return "", fmt.Errorf("%w: %w", ErrSyncAlreadyRunning, err)
-			}
-			return "", fmt.Errorf("acquire sync lock: %w", err)
-		}
+	procLock, err := s.acquireLiveProcLock(req.DryRun, "serve:sync")
+	if err != nil {
+		s.unlockProviders(lockProviders)
+		return "", err
 	}
 
 	jobCtx, cancel := context.WithCancel(context.Background())
@@ -396,19 +382,14 @@ func (s *SyncService) StartMultiSync(_ context.Context, req MultiSyncRequest) (s
 		workerRunning: true,
 	}
 
-	s.jobsMutex.Lock()
-	if s.shuttingDown {
-		s.jobsMutex.Unlock()
+	jobID, err := s.registerJob(ctx, "all", job, func() {
 		cancel()
 		procLock.Release()
 		s.unlockProviders(lockProviders)
-		return "", ErrServiceShuttingDown
+	})
+	if err != nil {
+		return "", err
 	}
-	jobID := s.allocateJobIDLocked("all")
-	job.ID = jobID
-	s.jobs[jobID] = job
-	s.workersWG.Add(1)
-	s.jobsMutex.Unlock()
 
 	go s.runMultiSyncJob(jobCtx, job, *clonedReq, runnable, skipped, lockProviders, procLock)
 
@@ -421,6 +402,46 @@ func (s *SyncService) StartMultiSync(_ context.Context, req MultiSyncRequest) (s
 		"fail_fast", req.FailFast,
 	)
 
+	return jobID, nil
+}
+
+func (s *SyncService) acquireLiveProcLock(dryRun bool, op string) (*procguard.Guard, error) {
+	if dryRun || s.cfg == nil {
+		return nil, nil
+	}
+	procLock, err := procguard.TryAcquire(s.cfg.Storage.DatabasePath, op)
+	if err != nil {
+		if errors.Is(err, procguard.ErrLocked) {
+			return nil, fmt.Errorf("%w: %w", ErrSyncAlreadyRunning, err)
+		}
+		return nil, fmt.Errorf("acquire sync lock: %w", err)
+	}
+	return procLock, nil
+}
+
+// registerJob atomically verifies shutdown and request cancellation under
+// jobsMutex, assigns a monotonic job ID, stores job, and adds the worker to
+// workersWG so Shutdown cannot miss an accepted job. On rejection it invokes
+// onReject to release acquired locks and the job context before returning.
+func (s *SyncService) registerJob(ctx context.Context, prefix string, job *SyncJob, onReject func()) (string, error) {
+	s.jobsMutex.Lock()
+	if s.shuttingDown {
+		s.jobsMutex.Unlock()
+		onReject()
+		return "", ErrServiceShuttingDown
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			s.jobsMutex.Unlock()
+			onReject()
+			return "", err
+		}
+	}
+	jobID := s.allocateJobIDLocked(prefix)
+	job.ID = jobID
+	s.jobs[jobID] = job
+	s.workersWG.Add(1)
+	s.jobsMutex.Unlock()
 	return jobID, nil
 }
 
@@ -758,40 +779,39 @@ func (s *SyncService) runMultiSyncJob(
 		return appsync.MonarchPreflight(pctx, jobClients)
 	}
 
-	// Accounts of one provider share their claims on Monarch transactions so
-	// two accounts cannot claim the same transaction in one run (including
-	// during dry_run, which commits no SQLite records).
-	claimsByProvider := make(map[string]*appsync.TransactionClaims)
-
 	var baseTotal, baseProcessed, baseSkipped, baseErrored int
 	var currentTargetTotal int
 
-	runTargetFn := func(tctx context.Context, target targets.Target) (*appsync.Result, error) {
+	runTargetFn := func(tctx context.Context, target targets.Target, claims *appsync.TransactionClaims) (*appsync.Result, error) {
 		factory, ok := s.providerFactory[target.Provider]
 		if !ok {
 			return nil, fmt.Errorf("no factory for provider: %s", target.Provider)
 		}
-		factoryAccount := target.Account
-		if target.Provider == targets.ProviderTarget {
-			factoryAccount = config.ResolveDefaultAccount(s.cfg, targets.ProviderTarget, target.Account)
-		}
-		provider, err := factory(tctx, s.cfg, factoryAccount, req.Verbose)
+		provider, err := factory(tctx, s.cfg, target.ProviderAccount(s.cfg), req.Verbose)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create provider: %w", err)
 		}
 
-		if claimsByProvider[target.Provider] == nil {
-			claimsByProvider[target.Provider] = appsync.NewTransactionClaims()
-		}
-
 		var owner string
 		if s.cfg != nil {
-			owner = s.cfg.ResolveOwner(target.Provider, target.Account)
+			owner = s.cfg.ResolveOwnerExact(target.Provider, target.Account)
 		}
 
 		s.updateMultiPhase(job.ID, "fetching_orders", target.DisplayName)
 
 		var targetProcessed, targetSkipped, targetErrored int
+		reportProgress := func() {
+			s.updateMultiTargetProgress(
+				job.ID,
+				target.DisplayName,
+				"processing_orders",
+				baseTotal+currentTargetTotal,
+				baseProcessed+targetProcessed,
+				baseSkipped+targetSkipped,
+				baseErrored+targetErrored,
+			)
+		}
+
 		orchestrator := appsync.NewOrchestrator(provider, jobClients, s.storage, syncLogger)
 		opts := appsync.Options{
 			DryRun:       req.DryRun,
@@ -801,18 +821,10 @@ func (s *SyncService) runMultiSyncJob(
 			Verbose:      req.Verbose,
 			Owner:        owner,
 			Account:      target.DisplayAccount(),
-			Claims:       claimsByProvider[target.Provider],
+			Claims:       claims,
 			FetchCallback: func(summary appsync.FetchSummary) {
 				currentTargetTotal = summary.OrdersFetched
-				s.updateMultiTargetProgress(
-					job.ID,
-					target.DisplayName,
-					"processing_orders",
-					baseTotal+currentTargetTotal,
-					baseProcessed+targetProcessed,
-					baseSkipped+targetSkipped,
-					baseErrored+targetErrored,
-				)
+				reportProgress()
 			},
 			OrderCallback: func(report appsync.OrderReport) {
 				switch report.Outcome {
@@ -823,15 +835,7 @@ func (s *SyncService) runMultiSyncJob(
 				case appsync.OutcomePending, appsync.OutcomeUnmatched, appsync.OutcomeSkipped, appsync.OutcomeSkippedProcessed, appsync.OutcomeSkippedByUser:
 					targetSkipped++
 				}
-				s.updateMultiTargetProgress(
-					job.ID,
-					target.DisplayName,
-					"processing_orders",
-					baseTotal+currentTargetTotal,
-					baseProcessed+targetProcessed,
-					baseSkipped+targetSkipped,
-					baseErrored+targetErrored,
-				)
+				reportProgress()
 			},
 		}
 		return orchestrator.Run(tctx, opts)
@@ -1091,13 +1095,18 @@ func (s *SyncService) unlockProvider(provider string) {
 	}
 }
 
-// uniqueCanonicalProviders deduplicates providers across runnable targets and
-// orders them canonically by targets.AllProviders (plus sorted fallback for any
-// non-standard provider name) to prevent multi-account self-conflicts and AB/BA
-// lock-order deadlocks.
+// uniqueCanonicalProviders deduplicates providers across configured runnable
+// targets and orders them canonically by targets.AllProviders (plus sorted
+// fallback for any non-standard provider name) to prevent multi-account
+// self-conflicts and AB/BA lock-order deadlocks. Unconfigured targets are
+// omitted because appsync.RunMulti records an immediate credential error for
+// them without invoking any provider factory or touching Monarch.
 func uniqueCanonicalProviders(runnable []targets.Target) []string {
 	needed := make(map[string]struct{}, len(runnable))
 	for _, t := range runnable {
+		if !t.Configured {
+			continue
+		}
 		p := NormalizeProvider(t.Provider)
 		if p != "" {
 			needed[p] = struct{}{}
@@ -1186,43 +1195,6 @@ func (s *SyncService) allocateJobIDLocked(provider string) string {
 	}
 	s.lastJobIDNano = n
 	return fmt.Sprintf("%s-%d", provider, n)
-}
-
-func parseMultiSyncFilter(include, exclude []string) (targets.Filter, error) {
-	inc, err := parseMultiSyncSpecs(include, "providers")
-	if err != nil {
-		return targets.Filter{}, err
-	}
-	exc, err := parseMultiSyncSpecs(exclude, "exclude")
-	if err != nil {
-		return targets.Filter{}, err
-	}
-	return targets.Filter{Include: inc, Exclude: exc}, nil
-}
-
-func parseMultiSyncSpecs(entries []string, field string) ([]targets.Spec, error) {
-	if len(entries) == 0 {
-		return nil, nil
-	}
-	specs := make([]targets.Spec, 0, len(entries))
-	for _, raw := range entries {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			return nil, fmt.Errorf("%s filter contains an empty entry", field)
-		}
-		if strings.Contains(trimmed, ",") {
-			return nil, fmt.Errorf("invalid %s entry %q: specify one target per array element", field, raw)
-		}
-		parsed, err := targets.ParseSpecs(trimmed, false)
-		if err != nil {
-			return nil, err
-		}
-		if len(parsed) != 1 {
-			return nil, fmt.Errorf("invalid %s entry %q", field, raw)
-		}
-		specs = append(specs, parsed[0])
-	}
-	return specs, nil
 }
 
 // CleanupOldJobs removes ended jobs older than the specified duration. A job

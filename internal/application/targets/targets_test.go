@@ -367,3 +367,66 @@ func TestProviderHelpers(t *testing.T) {
 	assert.Equal(t, "/hd.json", FixCookieFile(cfg, "Home Depot"))
 	assert.True(t, discValid.HasCredentials("Home Depot"))
 }
+
+func TestParseFilterListAndProviderAccount(t *testing.T) {
+	t.Run("empty slices return empty filter", func(t *testing.T) {
+		f, err := ParseFilterList(nil, nil, false)
+		require.NoError(t, err)
+		assert.Empty(t, f.Include)
+		assert.Empty(t, f.Exclude)
+	})
+
+	t.Run("parses trimmed valid specs across include and exclude", func(t *testing.T) {
+		f, err := ParseFilterList([]string{" Costco ", "amazon:wife"}, []string{"walmart"}, false)
+		require.NoError(t, err)
+		assert.Equal(t, []Spec{
+			{Name: ProviderCostco},
+			{Name: ProviderAmazon, Account: "wife", HasAccount: true},
+		}, f.Include)
+		assert.Equal(t, []Spec{{Name: ProviderWalmart}}, f.Exclude)
+	})
+
+	t.Run("honors allowCore flag", func(t *testing.T) {
+		f, err := ParseFilterList([]string{"storage"}, nil, true)
+		require.NoError(t, err)
+		assert.Equal(t, []Spec{{Name: CoreStorage}}, f.Include)
+
+		_, err = ParseFilterList([]string{"storage"}, nil, false)
+		require.Error(t, err)
+	})
+
+	t.Run("rejects empty, comma-containing, and invalid specs", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			include []string
+			exclude []string
+		}{
+			{"empty include entry", []string{"costco", "  "}, nil},
+			{"comma-only include entry", []string{","}, nil},
+			{"embedded comma include entry", []string{"costco,walmart"}, nil},
+			{"unknown include target", []string{"unknown"}, nil},
+			{"empty exclude entry", nil, []string{""}},
+			{"comma-only exclude entry", nil, []string{" , "}},
+			{"embedded comma exclude entry", nil, []string{"costco,walmart"}},
+			{"unknown exclude target", nil, []string{"unknown"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := ParseFilterList(tc.include, tc.exclude, false)
+				require.Error(t, err)
+			})
+		}
+	})
+
+	t.Run("Target.ProviderAccount preserves legacy Amazon and resolves Target default", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Providers.Amazon.AccountName = "wife"
+		cfg.Providers.Target.AccountName = "family"
+
+		assert.Equal(t, "", Target{Provider: ProviderAmazon, Account: ""}.ProviderAccount(cfg))
+		assert.Equal(t, "personal", Target{Provider: ProviderAmazon, Account: "personal"}.ProviderAccount(cfg))
+		assert.Equal(t, "family", Target{Provider: ProviderTarget, Account: ""}.ProviderAccount(cfg))
+		assert.Equal(t, "default", Target{Provider: ProviderTarget, Account: ""}.ProviderAccount(&config.Config{}))
+		assert.Equal(t, "personal", Target{Provider: ProviderTarget, Account: "personal"}.ProviderAccount(cfg))
+		assert.Equal(t, "", Target{Provider: ProviderCostco}.ProviderAccount(cfg))
+	})
+}
