@@ -39,11 +39,52 @@ type Store interface {
 	MarkOrderReverted(orderID, note string) error
 }
 
+// Sentinel errors returned by Service for structured caller classification.
+var (
+	// ErrInvalidOptions indicates malformed or mutually exclusive undo options.
+	ErrInvalidOptions = errors.New("invalid undo options")
+	// ErrOrderNotFound indicates no matching order record exists in local storage.
+	ErrOrderNotFound = errors.New("order not found")
+	// ErrNotRevertible indicates the order's current status (for example dry-run, failed, or pending) cannot be reverted.
+	ErrNotRevertible = errors.New("order cannot be reverted")
+	// ErrAlreadyReverted indicates the order has already been reverted.
+	ErrAlreadyReverted = errors.New("order has already been reverted")
+)
+
 // Options selects which order to undo.
 type Options struct {
 	OrderID  string
 	Last     bool
 	Provider string
+}
+
+// ValidateOptions checks that opts specifies either an order ID or Last
+// (and only allows Provider alongside Last), wrapping ErrInvalidOptions.
+func ValidateOptions(opts Options) error {
+	orderID := strings.TrimSpace(opts.OrderID)
+	provider := strings.TrimSpace(opts.Provider)
+	if opts.Last && orderID != "" {
+		return fmt.Errorf("%w: cannot specify both an order ID and -last", ErrInvalidOptions)
+	}
+	if !opts.Last && orderID == "" {
+		return fmt.Errorf("%w: order ID or -last is required", ErrInvalidOptions)
+	}
+	if provider != "" && !opts.Last {
+		return fmt.Errorf("%w: -provider can only be used with -last", ErrInvalidOptions)
+	}
+	return nil
+}
+
+// OrderSnapshots holds offline pre-mutation snapshot details for an order.
+type OrderSnapshots struct {
+	OrderID         string
+	SnapshotOrderID string
+	RelatedOrderIDs []string
+	Provider        string
+	Status          string
+	Revertible      bool
+	HasSnapshots    bool
+	Snapshots       []storage.TransactionSnapshot
 }
 
 // ActionKind describes how a transaction associated with an order will be handled.
@@ -141,6 +182,68 @@ func parseRefundGroupMeta(raw string) (refundGroupMeta, bool) {
 	return meta, true
 }
 
+func isRevertibleRecord(record *storage.ProcessingRecord) bool {
+	return record != nil && !record.DryRun && (record.Status == "success" || record.Status == "provisional")
+}
+
+func resolveSnapshotTarget(record *storage.ProcessingRecord) (snapshotOrderID string, relatedOrderIDs []string, groupWarning string) {
+	snapshotOrderID = record.OrderID
+	meta, ok := parseRefundGroupMeta(record.MatchDiagnosticsJSON)
+	if !ok {
+		return snapshotOrderID, nil, ""
+	}
+	snapshotOrderID = meta.RefundGroupID
+	relatedOrderIDs = uniqueNonEmptyStrings(append([]string{record.OrderID}, meta.MemberOrderIDs...))
+	groupWarning = fmt.Sprintf(
+		"Order %s belongs to Amazon refund group %s (%d return(s)); all Monarch credits in the group will be restored and all member return records will be reset together.",
+		record.OrderID,
+		meta.RefundGroupID,
+		len(relatedOrderIDs),
+	)
+	return snapshotOrderID, relatedOrderIDs, groupWarning
+}
+
+// Snapshots inspects an order's recorded pre-mutation snapshots offline from
+// local storage without requiring a Monarch client. Amazon refund-group member
+// orders transparently resolve snapshots stored under meta.RefundGroupID.
+func (s *Service) Snapshots(orderID string) (*OrderSnapshots, error) {
+	if s == nil || s.Store == nil {
+		return nil, errors.New("undo service store is not configured")
+	}
+	orderID = strings.TrimSpace(orderID)
+	if orderID == "" {
+		return nil, fmt.Errorf("%w: order ID is required", ErrInvalidOptions)
+	}
+
+	record, err := s.Store.GetRecord(orderID)
+	if err != nil {
+		return nil, fmt.Errorf("load order %q: %w", orderID, err)
+	}
+	if record == nil {
+		return nil, fmt.Errorf("%w: order %q not found in local storage", ErrOrderNotFound, orderID)
+	}
+
+	snapshotOrderID, relatedOrderIDs, _ := resolveSnapshotTarget(record)
+	snapshots, err := s.Store.GetTransactionSnapshots(snapshotOrderID)
+	if err != nil {
+		return nil, fmt.Errorf("load transaction snapshots for %q: %w", snapshotOrderID, err)
+	}
+	if snapshots == nil {
+		snapshots = []storage.TransactionSnapshot{}
+	}
+
+	return &OrderSnapshots{
+		OrderID:         record.OrderID,
+		SnapshotOrderID: snapshotOrderID,
+		RelatedOrderIDs: relatedOrderIDs,
+		Provider:        record.Provider,
+		Status:          record.Status,
+		Revertible:      isRevertibleRecord(record),
+		HasSnapshots:    len(snapshots) > 0,
+		Snapshots:       snapshots,
+	}, nil
+}
+
 // Plan resolves the target order and inspects live Monarch state without making any writes.
 func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 	if s == nil || s.Store == nil {
@@ -149,18 +252,12 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 	if s.Monarch == nil {
 		return nil, errors.New("undo service Monarch client is not configured")
 	}
+	if err := ValidateOptions(opts); err != nil {
+		return nil, err
+	}
 
 	orderID := strings.TrimSpace(opts.OrderID)
 	provider := strings.TrimSpace(opts.Provider)
-	if opts.Last && orderID != "" {
-		return nil, errors.New("cannot specify both an order ID and -last")
-	}
-	if !opts.Last && orderID == "" {
-		return nil, errors.New("order ID or -last is required")
-	}
-	if provider != "" && !opts.Last {
-		return nil, errors.New("-provider can only be used with -last")
-	}
 
 	var (
 		record *storage.ProcessingRecord
@@ -173,9 +270,9 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 		}
 		if record == nil {
 			if provider != "" {
-				return nil, fmt.Errorf("no processed orders found for provider %q", provider)
+				return nil, fmt.Errorf("%w: no processed orders found for provider %q", ErrOrderNotFound, provider)
 			}
-			return nil, errors.New("no processed orders found")
+			return nil, fmt.Errorf("%w: no processed orders found", ErrOrderNotFound)
 		}
 	} else {
 		record, err = s.Store.GetRecord(orderID)
@@ -183,33 +280,21 @@ func (s *Service) Plan(ctx context.Context, opts Options) (*Plan, error) {
 			return nil, fmt.Errorf("load order %q: %w", orderID, err)
 		}
 		if record == nil {
-			return nil, fmt.Errorf("order %q not found in local storage", orderID)
+			return nil, fmt.Errorf("%w: order %q not found in local storage", ErrOrderNotFound, orderID)
 		}
 	}
 
 	if record.DryRun || record.Status == "dry-run" {
-		return nil, fmt.Errorf("order %q only has a dry-run record; nothing to revert", record.OrderID)
+		return nil, fmt.Errorf("%w: order %q only has a dry-run record; nothing to revert", ErrNotRevertible, record.OrderID)
 	}
 	if record.Status == "reverted" {
-		return nil, fmt.Errorf("order %q has already been reverted", record.OrderID)
+		return nil, fmt.Errorf("%w: order %q has already been reverted", ErrAlreadyReverted, record.OrderID)
 	}
-	if record.Status != "success" && record.Status != "provisional" {
-		return nil, fmt.Errorf("order %q has status %q and cannot be reverted", record.OrderID, record.Status)
+	if !isRevertibleRecord(record) {
+		return nil, fmt.Errorf("%w: order %q has status %q and cannot be reverted", ErrNotRevertible, record.OrderID, record.Status)
 	}
 
-	snapshotOrderID := record.OrderID
-	var relatedOrderIDs []string
-	var groupWarning string
-	if meta, ok := parseRefundGroupMeta(record.MatchDiagnosticsJSON); ok {
-		snapshotOrderID = meta.RefundGroupID
-		relatedOrderIDs = uniqueNonEmptyStrings(append([]string{record.OrderID}, meta.MemberOrderIDs...))
-		groupWarning = fmt.Sprintf(
-			"Order %s belongs to Amazon refund group %s (%d return(s)); all Monarch credits in the group will be restored and all member return records will be reset together.",
-			record.OrderID,
-			meta.RefundGroupID,
-			len(relatedOrderIDs),
-		)
-	}
+	snapshotOrderID, relatedOrderIDs, groupWarning := resolveSnapshotTarget(record)
 
 	snapshots, err := s.Store.GetTransactionSnapshots(snapshotOrderID)
 	if err != nil {
@@ -692,7 +777,7 @@ func (s *Service) Apply(ctx context.Context, plan *Plan) (*ApplyResult, error) {
 		return nil, errors.New("undo service Monarch client is not configured")
 	}
 	if plan == nil || strings.TrimSpace(plan.OrderID) == "" {
-		return nil, errors.New("undo plan is empty")
+		return nil, fmt.Errorf("%w: undo plan is empty", ErrInvalidOptions)
 	}
 
 	res := &ApplyResult{
