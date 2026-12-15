@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	appcache "github.com/eshaffer321/itemize/internal/application/cache"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -353,7 +354,7 @@ func TestResolveCacheReviewThreshold(t *testing.T) {
 	floatPtr := func(v float64) *float64 { return &v }
 
 	t.Run("nil config falls back to LowConfidenceThreshold", func(t *testing.T) {
-		assert.InDelta(t, categorizer.LowConfidenceThreshold, resolveCacheReviewThreshold(nil), 1e-9)
+		assert.InDelta(t, categorizer.LowConfidenceThreshold, appcache.ResolveReviewThreshold(nil), 1e-9)
 	})
 
 	t.Run("explicit valid ReviewThreshold is used", func(t *testing.T) {
@@ -362,7 +363,7 @@ func TestResolveCacheReviewThreshold(t *testing.T) {
 				ReviewThreshold: floatPtr(0.46),
 			},
 		}
-		assert.InDelta(t, 0.46, resolveCacheReviewThreshold(cfg), 1e-9)
+		assert.InDelta(t, 0.46, appcache.ResolveReviewThreshold(cfg), 1e-9)
 	})
 
 	t.Run("invalid ReviewThreshold falls back without error", func(t *testing.T) {
@@ -372,7 +373,7 @@ func TestResolveCacheReviewThreshold(t *testing.T) {
 					ReviewThreshold: floatPtr(invalid),
 				},
 			}
-			assert.InDelta(t, categorizer.LowConfidenceThreshold, resolveCacheReviewThreshold(cfg), 1e-9)
+			assert.InDelta(t, categorizer.LowConfidenceThreshold, appcache.ResolveReviewThreshold(cfg), 1e-9)
 		}
 	})
 
@@ -385,6 +386,6 @@ func TestResolveCacheReviewThreshold(t *testing.T) {
 				APIKey: "sk-test-key",
 			},
 		}
-		assert.InDelta(t, 0.46, resolveCacheReviewThreshold(cfg), 1e-9)
+		assert.InDelta(t, 0.46, appcache.ResolveReviewThreshold(cfg), 1e-9)
 	})
 }

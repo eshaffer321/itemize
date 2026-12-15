@@ -226,6 +226,10 @@ type CategoryCacheRepository interface {
 	// When limit <= 0, all matching rows are returned.
 	ListCachedCategoriesBySources(sources []string, limit int) ([]CategoryCacheEntry, error)
 
+	// DeleteCachedCategory removes the entry matching cacheKey exactly (case-insensitive,
+	// trimmed) and returns true when a row was deleted.
+	DeleteCachedCategory(cacheKey string) (bool, error)
+
 	// DeleteCachedCategories removes entries whose cache_key or item_name contains
 	// pattern (case-insensitive) and returns the number of rows deleted.
 	DeleteCachedCategories(pattern string) (int64, error)

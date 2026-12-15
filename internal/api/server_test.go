@@ -284,6 +284,10 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 			{method: http.MethodGet, path: "/api/undo/plan?order_id=ORD-123", want: "undo"},
 			{method: http.MethodPost, path: "/api/undo", want: "undo"},
 			{method: http.MethodPost, path: "/api/learn", want: "learn"},
+			{method: http.MethodGet, path: "/api/cache?q=milk", want: "cache"},
+			{method: http.MethodDelete, path: "/api/cache?key=milk", want: "cache"},
+			{method: http.MethodPost, path: "/api/cache/clear", want: "cache"},
+			{method: http.MethodGet, path: "/api/cache/suggest-rules", want: "cache"},
 			{method: http.MethodGet, path: "/api/unknown/123", want: "other"},
 		} {
 			var got string
@@ -966,6 +970,53 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 			var apiErr dto.APIError
 			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
 			assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code, "%s %s", tc.method, tc.path)
+		}
+	})
+
+	t.Run("cache routes are always mounted, return 503 with nil repo, and enforce CSRF on DELETE/POST", func(t *testing.T) {
+		nilRepoSrv := api.NewServer(api.DefaultConfig(), nil, nil, nil, slog.New(slog.DiscardHandler))
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/cache"},
+			{http.MethodDelete, "/api/cache?key=milk"},
+			{http.MethodPost, "/api/cache/clear"},
+			{http.MethodGet, "/api/cache/suggest-rules"},
+		} {
+			req := newLoopbackRequest(tc.method, tc.path, nil)
+			if tc.method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			nilRepoSrv.Router().ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s %s", tc.method, tc.path)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code, "%s %s", tc.method, tc.path)
+		}
+
+		srv, _ := newTestServer(t)
+		for _, tc := range []struct {
+			method string
+			path   string
+			body   string
+		}{
+			{http.MethodDelete, "/api/cache?key=milk", ""},
+			{http.MethodPost, "/api/cache/clear", `{}`},
+		} {
+			var body io.Reader
+			if tc.body != "" {
+				body = bytes.NewBufferString(tc.body)
+			}
+			evilReq := newLoopbackRequest(tc.method, tc.path, body)
+			evilReq.Header.Set("Origin", "https://evil.example")
+			if tc.method == http.MethodPost {
+				evilReq.Header.Set("Content-Type", "application/json")
+			}
+			evilRec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(evilRec, evilReq)
+			assert.Equal(t, http.StatusForbidden, evilRec.Code, "%s %s", tc.method, tc.path)
 		}
 	})
 }

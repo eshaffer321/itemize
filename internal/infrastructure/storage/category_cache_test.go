@@ -4,6 +4,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -359,6 +360,146 @@ func TestCategoryCache_ConfidencePersistenceAndLegacyNull(t *testing.T) {
 	}
 
 	t.Run("sqlite", func(t *testing.T) {
+		tmpDB := createTempDB(t)
+		defer os.Remove(tmpDB)
+		store, err := NewStorage(tmpDB)
+		require.NoError(t, err)
+		defer store.Close()
+		assertBehavior(t, store)
+	})
+
+	t.Run("mock", func(t *testing.T) {
+		assertBehavior(t, NewMockRepository())
+	})
+}
+
+func TestCategoryCache_DeleteCachedCategory(t *testing.T) {
+	assertBehavior := func(t *testing.T, repo CategoryCacheRepository) {
+		t.Helper()
+		for _, item := range []string{
+			"2% milk 1/2 gal",
+			"20% milk 1/2 gal",
+			"2_ milk 1/2 gal",
+			"whole milk",
+		} {
+			require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+				CacheKey:     item,
+				ItemName:     item,
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       CacheSourceLLM,
+			}))
+		}
+
+		// Blank/whitespace key is a safe no-op.
+		deleted, err := repo.DeleteCachedCategory("   ")
+		require.NoError(t, err)
+		assert.False(t, deleted)
+
+		// Exact delete must not treat '%' or '_' as SQL wildcards and must normalize case/whitespace.
+		deleted, err = repo.DeleteCachedCategory("  2% MILK 1/2 GAL ")
+		require.NoError(t, err)
+		assert.True(t, deleted)
+
+		// Repeating the same delete returns false.
+		deleted, err = repo.DeleteCachedCategory("2% milk 1/2 gal")
+		require.NoError(t, err)
+		assert.False(t, deleted)
+
+		// Sibling entries with similar substrings/wildcards remain intact.
+		remaining, err := repo.ListAllCachedCategories()
+		require.NoError(t, err)
+		keys := make([]string, 0, len(remaining))
+		for _, e := range remaining {
+			keys = append(keys, e.CacheKey)
+		}
+		assert.ElementsMatch(t, []string{"20% milk 1/2 gal", "2_ milk 1/2 gal", "whole milk"}, keys)
+
+		// Deleting the underscore key removes only that exact row.
+		deleted, err = repo.DeleteCachedCategory("2_ milk 1/2 gal")
+		require.NoError(t, err)
+		assert.True(t, deleted)
+
+		stillHere, err := repo.PeekCachedCategory("20% milk 1/2 gal")
+		require.NoError(t, err)
+		require.NotNil(t, stillHere)
+		stillWhole, err := repo.PeekCachedCategory("whole milk")
+		require.NoError(t, err)
+		require.NotNil(t, stillWhole)
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		testenv.Isolate(t)
+		tmpDB := createTempDB(t)
+		defer os.Remove(tmpDB)
+		store, err := NewStorage(tmpDB)
+		require.NoError(t, err)
+		defer store.Close()
+		assertBehavior(t, store)
+	})
+
+	t.Run("mock", func(t *testing.T) {
+		assertBehavior(t, NewMockRepository())
+	})
+}
+
+func TestCategoryCache_LiteralSubstringWildcards(t *testing.T) {
+	assertBehavior := func(t *testing.T, repo CategoryCacheRepository) {
+		t.Helper()
+		for _, item := range []string{
+			"2% milk 1/2 gal",
+			"20% milk 1/2 gal",
+			"2_ milk 1/2 gal",
+			`slash\item`,
+			"whole milk",
+		} {
+			require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+				CacheKey:     item,
+				ItemName:     item,
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       CacheSourceLLM,
+			}))
+		}
+
+		// List treats %, _, and \ as literals rather than SQL wildcards.
+		pctMatches, err := repo.ListCachedCategories("2%", 50)
+		require.NoError(t, err)
+		require.Len(t, pctMatches, 1)
+		assert.Equal(t, "2% milk 1/2 gal", pctMatches[0].CacheKey)
+
+		underscoreMatches, err := repo.ListCachedCategories("2_", 50)
+		require.NoError(t, err)
+		require.Len(t, underscoreMatches, 1)
+		assert.Equal(t, "2_ milk 1/2 gal", underscoreMatches[0].CacheKey)
+
+		backslashMatches, err := repo.ListCachedCategories(`\`, 50)
+		require.NoError(t, err)
+		require.Len(t, backslashMatches, 1)
+		assert.Equal(t, `slash\item`, backslashMatches[0].CacheKey)
+
+		// DeleteCachedCategories("%") removes only entries literally containing '%'.
+		deletedPct, err := repo.DeleteCachedCategories("%")
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), deletedPct)
+
+		// DeleteCachedCategories("_") removes only the row literally containing '_'.
+		deletedUnderscore, err := repo.DeleteCachedCategories("_")
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deletedUnderscore)
+
+		// Rows without % or _ survive intact.
+		remaining, err := repo.ListAllCachedCategories()
+		require.NoError(t, err)
+		keys := make([]string, 0, len(remaining))
+		for _, e := range remaining {
+			keys = append(keys, e.CacheKey)
+		}
+		assert.ElementsMatch(t, []string{`slash\item`, "whole milk"}, keys)
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		testenv.Isolate(t)
 		tmpDB := createTempDB(t)
 		defer os.Remove(tmpDB)
 		store, err := NewStorage(tmpDB)

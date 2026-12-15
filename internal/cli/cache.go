@@ -5,11 +5,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"math"
 	"strings"
 	"text/tabwriter"
 
-	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	appcache "github.com/eshaffer321/itemize/internal/application/cache"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -113,27 +112,17 @@ func runCacheList(repo storage.CategoryCacheRepository, args []string, reviewThr
 }
 
 func formatCacheConfidence(source string, confidence *float64, threshold float64) string {
-	if threshold <= 0 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
-		threshold = categorizer.LowConfidenceThreshold
-	}
-	switch strings.ToLower(strings.TrimSpace(source)) {
-	case storage.CacheSourceUser, storage.CacheSourceLearned:
+	eval := appcache.EvaluateConfidence(source, confidence, threshold)
+	if eval.Confirmed {
 		return "confirmed"
-	default:
-		if confidence == nil || math.IsNaN(*confidence) || math.IsInf(*confidence, 0) {
-			return "unknown [review]"
-		}
-		conf := *confidence
-		if conf < 0 {
-			conf = 0
-		} else if conf > 1 {
-			conf = 1
-		}
-		if conf < threshold {
-			return fmt.Sprintf("%.2f [review]", conf)
-		}
-		return fmt.Sprintf("%.2f", conf)
 	}
+	if eval.Confidence == nil {
+		return "unknown [review]"
+	}
+	if eval.NeedsReview {
+		return fmt.Sprintf("%.2f [review]", *eval.Confidence)
+	}
+	return fmt.Sprintf("%.2f", *eval.Confidence)
 }
 
 func runCacheDelete(repo storage.CategoryCacheRepository, args []string, out io.Writer) error {
@@ -180,29 +169,14 @@ func runCacheSuggestRules(repo storage.CategoryCacheRepository, existingRules []
 		return fmt.Errorf("cache suggest-rules: -limit must be >= 1")
 	}
 
-	compiled, err := clients.CompileCategorizerRules(existingRules)
+	suggestions, err := appcache.SuggestRules(repo, appcache.SuggestRulesOptions{
+		MinHits:       *minHits,
+		Limit:         *limit,
+		ExistingRules: existingRules,
+	})
 	if err != nil {
-		return fmt.Errorf("compile existing categorizer rules: %w", err)
+		return err
 	}
-
-	confirmedEntries, err := repo.ListCachedCategoriesBySources([]string{storage.CacheSourceUser, storage.CacheSourceLearned}, 0)
-	if err != nil {
-		return fmt.Errorf("list confirmed cached categories: %w", err)
-	}
-	allEntries, err := repo.ListAllCachedCategories()
-	if err != nil {
-		return fmt.Errorf("list cached categories: %w", err)
-	}
-
-	suggestions := categorizer.SuggestRules(
-		toCacheEntrySnapshots(confirmedEntries),
-		toCacheEntrySnapshots(allEntries),
-		categorizer.SuggestRulesOptions{
-			MinHits:       *minHits,
-			Limit:         *limit,
-			ExistingRules: compiled,
-		},
-	)
 	if len(suggestions) == 0 {
 		_, err := fmt.Fprintln(out, "No new rule suggestions found from user or learned cache entries.")
 		return err
@@ -237,20 +211,6 @@ func runCacheSuggestRules(repo storage.CategoryCacheRepository, existingRules []
 	}
 	_, err = out.Write(buf.Bytes())
 	return err
-}
-
-func toCacheEntrySnapshots(entries []storage.CategoryCacheEntry) []categorizer.CacheEntrySnapshot {
-	out := make([]categorizer.CacheEntrySnapshot, len(entries))
-	for i, e := range entries {
-		out[i] = categorizer.CacheEntrySnapshot{
-			ItemName:     e.ItemName,
-			CategoryID:   e.CategoryID,
-			CategoryName: e.CategoryName,
-			Source:       e.Source,
-			HitCount:     e.HitCount,
-		}
-	}
-	return out
 }
 
 func marshalDoubleQuotedYAML(val string) (string, error) {

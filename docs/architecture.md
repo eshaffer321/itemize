@@ -13,11 +13,12 @@
 internal/
 ├── api/                         # Local HTTP server (`itemize serve`)
 │   ├── dto/                     # Request/response/error DTOs
-│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, undo, learn, sync, orders, transactions, runs, items, ledgers, stats
+│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, undo, learn, cache, sync, orders, transactions, runs, items, ledgers, stats
 │   ├── middleware/              # DNS-rebinding Host guard + per-route deadlines (security.go), bearer auth (auth.go), configurable CORS/CSRF (cors.go), request logging, JSON panic recovery
 │   └── server.go                # HTTP router and server lifecycle
 ├── application/                 # Workflow orchestration & use-case services
 │   ├── auth/                    # AI provider OAuth / credential login & status flows
+│   ├── cache/                   # Shared category-cache confidence evaluation, review threshold resolution, and rule-suggestion orchestration
 │   ├── doctor/                  # Offline and online diagnostics across Monarch, LLM, rules, storage, providers
 │   ├── learn/                   # Feedback loop importing manual Monarch category edits into cache
 │   ├── owners/                  # Household transaction-owner resolution and validation
@@ -77,7 +78,7 @@ internal/
 ### 1. Entry Points (`internal/cli/`, `internal/api/`)
 
 - **`internal/cli/`** — Command router (`router.go`), flag parsing (`flags.go`, `usage.go`), provider construction (`providers.go`), interactive review prompts (`review.go`), and human/JSON output (`output.go`, `json_output.go`).
-- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService`, `application/{doctor,learn,status,undo,unmatched}`, and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → global body-read & default write deadlines → LoopbackHost (loopback binds only) → CORS → `/api` BearerAuth → telemetry hook → `/api/transactions` 60s write deadline override (and per-request `ResponseController` write deadlines on online `/api/doctor`, `/api/undo/plan`, `POST /api/undo`, and `POST /api/learn`).
+- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService`, `application/{cache,doctor,learn,status,undo,unmatched}`, and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → global body-read & default write deadlines → LoopbackHost (loopback binds only) → CORS → `/api` BearerAuth → telemetry hook → `/api/transactions` 60s write deadline override (and per-request `ResponseController` write deadlines on online `/api/doctor`, `/api/undo/plan`, `POST /api/undo`, and `POST /api/learn`).
 
 ### 2. Application Layer (`internal/application/`)
 
@@ -87,6 +88,7 @@ Orchestrates workflows by coordinating domain logic, adapters, and infrastructur
 - **`service/`** — In-process async sync job coordinator (`sync_service.go`) for `itemize serve`.
 - **`status/`** — Offline status report aggregation (`status.go`) shared by `itemize status` and `GET /api/status`.
 - **`auth/`** — Interactive and programmatic AI credential login/logout/status (`service.go`).
+- **`cache/`** — Shared category-cache confidence evaluation, review threshold resolution, and deterministic rule-suggestion orchestration (`cache.go`) used by both `itemize cache` and `/api/cache*`.
 - **`doctor/`** — Parallel offline/online diagnostics (`doctor.go`) across SQLite, Monarch, LLM backend, rules, and all discovered retail accounts.
 - **`learn/`** — Scans processed orders in Monarch for manual category corrections and persists them into `item_category_cache` as `learned`.
 - **`owners/`** — Household owner lookup and validation against Monarch household members.

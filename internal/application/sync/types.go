@@ -10,6 +10,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -208,17 +209,15 @@ func NewOrchestrator(
 }
 
 func (o *Orchestrator) reviewThreshold() float64 {
-	if o != nil {
-		if o.syncMeta.ReviewThreshold > 0 {
-			return o.syncMeta.ReviewThreshold
-		}
-		if o.clients != nil && o.clients.Categorizer != nil {
-			if t := o.clients.Categorizer.ReviewThreshold(); t > 0 {
-				return t
-			}
-		}
+	if o == nil {
+		return categorizer.ResolveReviewThreshold(nil, nil)
 	}
-	return LowConfidenceThreshold
+	return categorizer.ResolveReviewThreshold(&o.syncMeta.ReviewThreshold, func() float64 {
+		if o.clients != nil && o.clients.Categorizer != nil {
+			return o.clients.Categorizer.ReviewThreshold()
+		}
+		return 0
+	})
 }
 
 func (o *Orchestrator) recordTransactionSnapshot(ctx context.Context, data handlers.TransactionSnapshotData) error {

@@ -240,10 +240,30 @@ func (c *Categorizer) SetMaxBatchSize(n int) {
 	c.maxBatchSize = n
 }
 
+// ResolveReviewThreshold returns the effective low-confidence review threshold:
+// explicit valid override in (0, 1] > valid backend default in (0, 1] >
+// LowConfidenceThreshold. backendDefault is only evaluated when no valid
+// override is supplied.
+func ResolveReviewThreshold(override *float64, backendDefault func() float64) float64 {
+	if override != nil && isValidThreshold(*override) {
+		return *override
+	}
+	if backendDefault != nil {
+		if dt := backendDefault(); isValidThreshold(dt) {
+			return dt
+		}
+	}
+	return LowConfidenceThreshold
+}
+
+func isValidThreshold(v float64) bool {
+	return v > 0 && v <= 1 && !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 // SetReviewThreshold overrides the confidence threshold below which items are
-// flagged for human review. Values <= 0 (or non-finite) clear the override.
+// flagged for human review. Values outside (0, 1] (or non-finite) clear the override.
 func (c *Categorizer) SetReviewThreshold(t float64) {
-	if t <= 0 || math.IsNaN(t) || math.IsInf(t, 0) {
+	if !isValidThreshold(t) {
 		c.reviewThreshold = 0
 		return
 	}
@@ -253,15 +273,20 @@ func (c *Categorizer) SetReviewThreshold(t float64) {
 // ReviewThreshold returns the effective review confidence threshold:
 // explicit override > backend DefaultReviewThreshold > LowConfidenceThreshold.
 func (c *Categorizer) ReviewThreshold() float64 {
-	if c != nil && c.reviewThreshold > 0 {
-		return c.reviewThreshold
+	if c == nil {
+		return ResolveReviewThreshold(nil, nil)
 	}
-	if c != nil && c.backend != nil {
-		if dt := c.backend.Info().DefaultReviewThreshold; dt > 0 {
-			return dt
+	var override *float64
+	if c.reviewThreshold > 0 {
+		v := c.reviewThreshold
+		override = &v
+	}
+	return ResolveReviewThreshold(override, func() float64 {
+		if c.backend != nil {
+			return c.backend.Info().DefaultReviewThreshold
 		}
-	}
-	return LowConfidenceThreshold
+		return 0
+	})
 }
 
 // SetAllowExplicitReview overrides whether the backend may return NeedsReview
@@ -546,6 +571,15 @@ func (c *Categorizer) canRescoreLegacyCache() bool {
 		return false
 	}
 	return !strings.EqualFold(strings.TrimSpace(c.backend.Info().Provider), "rules-only")
+}
+
+// ClampFiniteConfidence clamps finite confidence scores into [0, 1],
+// returning (0, false) for NaN or +/-Inf.
+func ClampFiniteConfidence(conf float64) (float64, bool) {
+	if math.IsNaN(conf) || math.IsInf(conf, 0) {
+		return 0, false
+	}
+	return clampConfidence(conf), true
 }
 
 func clampConfidence(conf float64) float64 {

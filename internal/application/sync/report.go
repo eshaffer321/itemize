@@ -19,13 +19,10 @@ import (
 // for inline callout in CLI output.
 const LowConfidenceThreshold = categorizer.LowConfidenceThreshold
 
-// EffectiveReviewThreshold returns threshold when positive, falling back to
-// LowConfidenceThreshold.
+// EffectiveReviewThreshold returns threshold when valid in (0, 1], falling back
+// to LowConfidenceThreshold.
 func EffectiveReviewThreshold(threshold float64) float64 {
-	if threshold <= 0 {
-		return LowConfidenceThreshold
-	}
-	return threshold
+	return categorizer.ResolveReviewThreshold(&threshold, nil)
 }
 
 // ItemNeedsReview reports whether a categorized item report requires human

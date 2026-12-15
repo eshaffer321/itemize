@@ -2693,3 +2693,274 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 		assert.Contains(t, *final.Error, "monarch preflight failed")
 	})
 }
+
+func TestIntegration_CacheEndpoints(t *testing.T) {
+	testenv.Isolate(t)
+
+	setupCacheServer := func(t *testing.T) *httptest.Server {
+		t.Helper()
+		dbPath := filepath.Join(t.TempDir(), "cache-api.db")
+		store, err := storage.NewStorage(dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		lowConf := 0.52
+		highConf := 0.94
+		require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "2% milk 1/2 gal",
+			ItemName:     "2% Milk 1/2 Gal",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+			Source:       storage.CacheSourceLLM,
+			Confidence:   &highConf,
+			Model:        "gpt-6-luna",
+		}))
+		require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "20% milk 1/2 gal",
+			ItemName:     "20% Milk 1/2 Gal",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+			Source:       storage.CacheSourceLLM,
+			Confidence:   &lowConf,
+			Model:        "gpt-6-luna",
+		}))
+		require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "whole milk",
+			ItemName:     "Whole Milk",
+			CategoryID:   "cat_groc",
+			CategoryName: "Groceries",
+			Source:       storage.CacheSourceLLM,
+			Confidence:   nil, // legacy NULL confidence -> needs_review: true
+		}))
+		require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "kirkland dog food",
+			ItemName:     "Kirkland Dog Food",
+			CategoryID:   "cat_pets",
+			CategoryName: "Pets",
+			Source:       storage.CacheSourceUser,
+		}))
+		require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "blue buffalo dog food",
+			ItemName:     "Blue Buffalo Dog Food",
+			CategoryID:   "cat_pets",
+			CategoryName: "Pets",
+			Source:       storage.CacheSourceLearned,
+		}))
+		require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "tidy cats litter",
+			ItemName:     "Tidy Cats Litter",
+			CategoryID:   "cat_pets",
+			CategoryName: "Pets",
+			Source:       storage.CacheSourceUser,
+		}))
+		for range 3 {
+			_, err = store.GetCachedCategory("tidy cats litter")
+			require.NoError(t, err)
+		}
+
+		appCfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				Rules: []config.CategorizationRule{
+					{Contains: "litter", Category: "Pets"},
+				},
+			},
+		}
+		server := api.NewServer(api.DefaultConfig(), store, nil, nil, slog.New(slog.DiscardHandler), api.WithAppConfig(appCfg))
+		ts := httptest.NewServer(server.Router())
+		t.Cleanup(ts.Close)
+		return ts
+	}
+
+	// 1. GET /api/cache lists entries with confidence & needs_review metadata and treats q wildcards literally.
+	t.Run("GET /api/cache returns enriched entries and supports literal q filtering", func(t *testing.T) {
+		ts := setupCacheServer(t)
+
+		resp, reqErr := http.Get(ts.URL + "/api/cache?q=milk")
+		require.NoError(t, reqErr)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var listResp dto.CacheListResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&listResp))
+		assert.Equal(t, "milk", listResp.Query)
+		assert.Equal(t, 3, listResp.Count)
+		require.Len(t, listResp.Entries, 3)
+
+		byKey := make(map[string]dto.CacheEntryResponse, len(listResp.Entries))
+		for _, e := range listResp.Entries {
+			byKey[e.CacheKey] = e
+			assert.NotEmpty(t, e.CreatedAt)
+			assert.NotEmpty(t, e.UpdatedAt)
+			assert.NotEmpty(t, e.LastUsedAt)
+		}
+
+		require.NotNil(t, byKey["2% milk 1/2 gal"].Confidence)
+		assert.InDelta(t, 0.94, *byKey["2% milk 1/2 gal"].Confidence, 1e-6)
+		assert.False(t, byKey["2% milk 1/2 gal"].NeedsReview)
+		assert.Equal(t, "gpt-6-luna", byKey["2% milk 1/2 gal"].Model)
+
+		require.NotNil(t, byKey["20% milk 1/2 gal"].Confidence)
+		assert.InDelta(t, 0.52, *byKey["20% milk 1/2 gal"].Confidence, 1e-6)
+		assert.True(t, byKey["20% milk 1/2 gal"].NeedsReview)
+
+		assert.Nil(t, byKey["whole milk"].Confidence)
+		assert.True(t, byKey["whole milk"].NeedsReview)
+
+		// Literal '%' in q matches "2% milk 1/2 gal" only (not "20% milk 1/2 gal").
+		pctResp, pctErr := http.Get(ts.URL + "/api/cache?q=2%25")
+		require.NoError(t, pctErr)
+		defer pctResp.Body.Close()
+		require.Equal(t, http.StatusOK, pctResp.StatusCode)
+		var pctList dto.CacheListResponse
+		require.NoError(t, json.NewDecoder(pctResp.Body).Decode(&pctList))
+		require.Len(t, pctList.Entries, 1)
+		assert.Equal(t, "2% milk 1/2 gal", pctList.Entries[0].CacheKey)
+	})
+
+	// 2. Slash & SQL-wildcard safety on exact DELETE /api/cache?key=...
+	t.Run("DELETE /api/cache?key is exact and safe for slashes and SQL wildcards", func(t *testing.T) {
+		ts := setupCacheServer(t)
+
+		delReq, reqErr := http.NewRequest(http.MethodDelete, ts.URL+"/api/cache?key=2%25+milk+1%2F2+gal", nil)
+		require.NoError(t, reqErr)
+		delResp, doErr := http.DefaultClient.Do(delReq)
+		require.NoError(t, doErr)
+		defer delResp.Body.Close()
+		require.Equal(t, http.StatusOK, delResp.StatusCode)
+
+		var deleted dto.CacheDeleteResponse
+		require.NoError(t, json.NewDecoder(delResp.Body).Decode(&deleted))
+		assert.Equal(t, int64(1), deleted.Deleted)
+		assert.Equal(t, "2% milk 1/2 gal", deleted.Key)
+
+		// Repeating the exact delete returns 404.
+		delReq2, reqErr := http.NewRequest(http.MethodDelete, ts.URL+"/api/cache?key=2%25+milk+1%2F2+gal", nil)
+		require.NoError(t, reqErr)
+		delResp2, doErr := http.DefaultClient.Do(delReq2)
+		require.NoError(t, doErr)
+		defer delResp2.Body.Close()
+		assert.Equal(t, http.StatusNotFound, delResp2.StatusCode)
+
+		// "20% milk 1/2 gal" and "whole milk" remain intact in SQLite.
+		listHTTPResp, getErr := http.Get(ts.URL + "/api/cache?q=milk")
+		require.NoError(t, getErr)
+		defer listHTTPResp.Body.Close()
+		require.Equal(t, http.StatusOK, listHTTPResp.StatusCode)
+		var remaining dto.CacheListResponse
+		require.NoError(t, json.NewDecoder(listHTTPResp.Body).Decode(&remaining))
+		keys := make([]string, 0, len(remaining.Entries))
+		for _, e := range remaining.Entries {
+			keys = append(keys, e.CacheKey)
+		}
+		assert.ElementsMatch(t, []string{"20% milk 1/2 gal", "whole milk"}, keys)
+	})
+
+	// 3. Mutually exclusive key vs pattern validation.
+	t.Run("DELETE /api/cache rejects missing, combined, blank, and malformed query parameters with 400", func(t *testing.T) {
+		ts := setupCacheServer(t)
+
+		for _, path := range []string{
+			"/api/cache",
+			"/api/cache?key=a&pattern=b",
+			"/api/cache?key=%20%20",
+			"/api/cache?pattern=%20%20",
+			"/api/cache?pattern=milk&key=2%",
+		} {
+			req, reqErr := http.NewRequest(http.MethodDelete, ts.URL+path, nil)
+			require.NoError(t, reqErr)
+			resp, doErr := http.DefaultClient.Do(req)
+			require.NoError(t, doErr)
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "path=%s", path)
+		}
+	})
+
+	// 4. Substring DELETE /api/cache?pattern=... treats SQL wildcards literally and matches case-insensitively.
+	t.Run("DELETE /api/cache?pattern deletes matching rows literally and case-insensitively", func(t *testing.T) {
+		ts := setupCacheServer(t)
+
+		// Literal "2%" deletes only "2% milk 1/2 gal", leaving "20% milk 1/2 gal" and "whole milk" intact.
+		pctReq, reqErr := http.NewRequest(http.MethodDelete, ts.URL+"/api/cache?pattern=2%25", nil)
+		require.NoError(t, reqErr)
+		pctResp, doErr := http.DefaultClient.Do(pctReq)
+		require.NoError(t, doErr)
+		defer pctResp.Body.Close()
+		require.Equal(t, http.StatusOK, pctResp.StatusCode)
+		var pctDeleted dto.CacheDeleteResponse
+		require.NoError(t, json.NewDecoder(pctResp.Body).Decode(&pctDeleted))
+		assert.Equal(t, int64(1), pctDeleted.Deleted)
+		assert.Equal(t, "2%", pctDeleted.Pattern)
+
+		// Case-insensitive "MILK" deletes the remaining 2 milk rows.
+		req, reqErr := http.NewRequest(http.MethodDelete, ts.URL+"/api/cache?pattern=MILK", nil)
+		require.NoError(t, reqErr)
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var deleted dto.CacheDeleteResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&deleted))
+		assert.Equal(t, int64(2), deleted.Deleted)
+		assert.Equal(t, "MILK", deleted.Pattern)
+	})
+
+	// 5. GET /api/cache/suggest-rules returns suggestions skipping existing rules.
+	t.Run("GET /api/cache/suggest-rules returns deterministic suggestions against real SQLite", func(t *testing.T) {
+		ts := setupCacheServer(t)
+
+		resp, getErr := http.Get(ts.URL + "/api/cache/suggest-rules")
+		require.NoError(t, getErr)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var suggestResp dto.CacheSuggestRulesResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&suggestResp))
+		assert.Equal(t, 2, suggestResp.MinHits)
+		assert.Equal(t, 25, suggestResp.Limit)
+		assert.Equal(t, 1, suggestResp.Count)
+		require.Len(t, suggestResp.Suggestions, 1)
+		assert.Equal(t, "dog food", suggestResp.Suggestions[0].Contains)
+		assert.Equal(t, "Pets", suggestResp.Suggestions[0].Category)
+		assert.Equal(t, 2, suggestResp.Suggestions[0].MatchCount)
+		assert.Equal(t, []string{"user", "learned"}, suggestResp.Suggestions[0].Sources)
+
+		badResp, badErr := http.Get(ts.URL + "/api/cache/suggest-rules?min_hits=0")
+		require.NoError(t, badErr)
+		_ = badResp.Body.Close()
+		assert.Equal(t, http.StatusBadRequest, badResp.StatusCode)
+	})
+
+	// 6. POST /api/cache/clear enforces Content-Type and clears all entries independently.
+	t.Run("POST /api/cache/clear clears SQLite cache and enforces JSON contract", func(t *testing.T) {
+		ts := setupCacheServer(t)
+
+		badReq, reqErr := http.NewRequest(http.MethodPost, ts.URL+"/api/cache/clear", strings.NewReader(`{}`))
+		require.NoError(t, reqErr)
+		badResp, doErr := http.DefaultClient.Do(badReq)
+		require.NoError(t, doErr)
+		_ = badResp.Body.Close()
+		assert.Equal(t, http.StatusUnsupportedMediaType, badResp.StatusCode)
+
+		req, reqErr := http.NewRequest(http.MethodPost, ts.URL+"/api/cache/clear", strings.NewReader(`{}`))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		var clearResp dto.CacheClearResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&clearResp))
+		assert.Equal(t, int64(6), clearResp.Cleared)
+
+		emptyResp, getErr := http.Get(ts.URL + "/api/cache")
+		require.NoError(t, getErr)
+		defer emptyResp.Body.Close()
+		require.Equal(t, http.StatusOK, emptyResp.StatusCode)
+		var listResp dto.CacheListResponse
+		require.NoError(t, json.NewDecoder(emptyResp.Body).Decode(&listResp))
+		assert.Equal(t, 0, listResp.Count)
+		assert.Empty(t, listResp.Entries)
+	})
+}

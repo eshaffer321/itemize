@@ -3,7 +3,6 @@ package handlers
 import (
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -54,17 +53,10 @@ func (h *UnmatchedHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit := appunmatched.DefaultLimit
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed <= 0 {
-			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid limit parameter: must be a positive integer"))
-			return
-		}
-		if parsed > appunmatched.MaxLimit {
-			parsed = appunmatched.MaxLimit
-		}
-		limit = parsed
+	limit, err := parsePositiveIntParam(r.URL.Query(), "limit", appunmatched.DefaultLimit, appunmatched.MaxLimit)
+	if err != nil {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
+		return
 	}
 
 	result, err := appunmatched.List(h.repo, appunmatched.ListOptions{

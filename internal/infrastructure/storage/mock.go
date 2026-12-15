@@ -1018,6 +1018,19 @@ func (m *MockRepository) ListCachedCategoriesBySources(sources []string, limit i
 	return entries, nil
 }
 
+// DeleteCachedCategory removes the entry matching cacheKey exactly.
+func (m *MockRepository) DeleteCachedCategory(cacheKey string) (bool, error) {
+	key := strings.ToLower(strings.TrimSpace(cacheKey))
+	if key == "" {
+		return false, nil
+	}
+	if _, ok := m.categoryCache[key]; !ok {
+		return false, nil
+	}
+	delete(m.categoryCache, key)
+	return true, nil
+}
+
 // DeleteCachedCategories removes entries whose cache_key or item_name contains pattern.
 func (m *MockRepository) DeleteCachedCategories(pattern string) (int64, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(pattern))
