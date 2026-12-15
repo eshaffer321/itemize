@@ -2459,6 +2459,15 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 		return jobResp
 	}
 
+	waitSignal := func(t *testing.T, ch <-chan struct{}, label string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+
 	// 0. Disallowed cross-site Origin is rejected by middleware.CORS with 403.
 	t.Run("disallowed cross-site Origin rejected with 403", func(t *testing.T) {
 		req, reqErr := http.NewRequest(http.MethodPost, ts.URL+"/api/sync/all", strings.NewReader(`{"dry_run":true}`))
@@ -2482,7 +2491,7 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 		require.Equal(t, http.StatusAccepted, wResp.StatusCode)
 		var wStart dto.StartSyncResponse
 		require.NoError(t, json.NewDecoder(wResp.Body).Decode(&wStart))
-		<-walmartStarted
+		waitSignal(t, walmartStarted, "walmart sync start")
 
 		conflictResp := postJSON(t, "/api/sync/all", `{"providers":["costco","walmart"],"dry_run":true}`)
 		defer conflictResp.Body.Close()
@@ -2511,21 +2520,37 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 	// 2. Multi-account Amazon lock dedup + shared dry-run claims + concurrent GET polling under -race.
 	t.Run("multi-account Amazon dedup, shared dry-run claims, concurrent polling, and run_id linkage", func(t *testing.T) {
 		wifeGate := make(chan struct{})
+		var closeGateOnce sync.Once
+		releaseWifeGate := func() { closeGateOnce.Do(func() { close(wifeGate) }) }
+
 		mu.Lock()
 		holdAmazonWife = wifeGate
 		mu.Unlock()
+
+		var jobID string
 		t.Cleanup(func() {
 			mu.Lock()
 			holdAmazonWife = nil
 			mu.Unlock()
+			releaseWifeGate()
+			if jobID != "" {
+				_ = pollUntilDone(t, jobID)
+			}
 		})
 
 		startResp := startSyncEventually(t, "/api/sync/all", `{"providers":["costco","amazon"],"dry_run":true}`)
+		jobID = startResp.JobID
 		assert.Equal(t, "all", startResp.Provider)
 
 		// Concurrently poll GET /api/sync/{jobId} and GET /api/sync/active under -race.
 		stopPoll := make(chan struct{})
 		var pollWG sync.WaitGroup
+		var stopPollOnce sync.Once
+		stopAndJoinPollers := func() {
+			stopPollOnce.Do(func() { close(stopPoll) })
+			pollWG.Wait()
+		}
+		t.Cleanup(stopAndJoinPollers)
 		for range 3 {
 			pollWG.Add(1)
 			go func() {
@@ -2546,7 +2571,7 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 			}()
 		}
 
-		<-amazonWifeEntered
+		waitSignal(t, amazonWifeEntered, "amazon:wife fetch")
 		// Confirm active list reports our multi-sync job mid-flight.
 		actResp, actErr := http.Get(ts.URL + "/api/sync/active")
 		require.NoError(t, actErr)
@@ -2558,10 +2583,9 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 		assert.Equal(t, 3, actBody.Jobs[0].Progress.TargetsTotal)
 		assert.Equal(t, 2, actBody.Jobs[0].Progress.TargetsCompleted)
 
-		close(wifeGate)
+		releaseWifeGate()
 		final := pollUntilDone(t, startResp.JobID)
-		close(stopPoll)
-		pollWG.Wait()
+		stopAndJoinPollers()
 
 		require.Equal(t, string(service.StatusCompleted), final.Status, "error=%v", final.Error)
 		require.NotNil(t, final.MultiResult)
@@ -2597,7 +2621,7 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 		})
 
 		liveStart := startSyncEventually(t, "/api/sync/all", `{"providers":["costco","walmart"],"dry_run":false}`)
-		<-costcoLiveStarted
+		waitSignal(t, costcoLiveStarted, "costco live fetch")
 
 		// Concurrent live sync for another provider is rejected with 409 sync_conflict (procguard).
 		otherResp := postJSON(t, "/api/sync", `{"provider":"amazon","account":"personal","dry_run":false}`)

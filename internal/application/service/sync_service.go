@@ -149,10 +149,11 @@ type SyncService struct {
 	discoverTargets TargetDiscoverer
 
 	// Job management
-	jobs         map[string]*SyncJob
-	jobsMutex    sync.RWMutex
-	shuttingDown bool
-	workersWG    sync.WaitGroup
+	jobs          map[string]*SyncJob
+	jobsMutex     sync.RWMutex
+	lastJobIDNano int64
+	shuttingDown  bool
+	workersWG     sync.WaitGroup
 
 	// Provider-level locking (only one sync per provider at a time)
 	providerLocks map[string]*sync.Mutex
@@ -265,23 +266,20 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		}
 	}
 
-	// Create job ID
-	jobID := s.generateJobID(req.Provider)
-
 	// Create cancellable context from Background - NOT from the request context.
 	// This prevents the job from being cancelled when the HTTP request completes.
 	jobCtx, cancel := context.WithCancel(context.Background())
+	now := time.Now()
 
-	// Create job
+	// Create job (ID is allocated atomically under jobsMutex below).
 	job := &SyncJob{
-		ID:         jobID,
 		Provider:   req.Provider,
 		Account:    req.Account,
 		Status:     StatusPending,
 		Request:    req,
-		StartedAt:  time.Now(),
+		StartedAt:  now,
 		cancelFunc: cancel,
-		Progress:   SyncProgress{CurrentPhase: "pending", LastUpdate: time.Now()},
+		Progress:   SyncProgress{CurrentPhase: "pending", LastUpdate: now},
 
 		workerRunning: true,
 	}
@@ -291,10 +289,13 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	s.jobsMutex.Lock()
 	if s.shuttingDown {
 		s.jobsMutex.Unlock()
+		cancel()
 		procLock.Release()
 		s.unlockProvider(req.Provider)
 		return "", ErrServiceShuttingDown
 	}
+	jobID := s.allocateJobIDLocked(req.Provider)
+	job.ID = jobID
 	s.jobs[jobID] = job
 	s.workersWG.Add(1)
 	s.jobsMutex.Unlock()
@@ -325,18 +326,7 @@ func (s *SyncService) StartMultiSync(_ context.Context, req MultiSyncRequest) (s
 	if req.MaxOrders != nil && (*req.MaxOrders < 0 || *req.MaxOrders > 1000) {
 		return "", fmt.Errorf("%w: max_orders must be between 0 and 1000", ErrInvalidSyncRequest)
 	}
-	for _, entry := range req.Providers {
-		if strings.TrimSpace(entry) == "" {
-			return "", fmt.Errorf("%w: providers filter contains an empty entry", ErrInvalidSyncRequest)
-		}
-	}
-	for _, entry := range req.Exclude {
-		if strings.TrimSpace(entry) == "" {
-			return "", fmt.Errorf("%w: exclude filter contains an empty entry", ErrInvalidSyncRequest)
-		}
-	}
-
-	filter, err := targets.ParseFilter(strings.Join(req.Providers, ","), strings.Join(req.Exclude, ","), false)
+	filter, err := parseMultiSyncFilter(req.Providers, req.Exclude)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrInvalidSyncRequest, err)
 	}
@@ -381,13 +371,11 @@ func (s *SyncService) StartMultiSync(_ context.Context, req MultiSyncRequest) (s
 		}
 	}
 
-	jobID := s.generateJobID("all")
 	jobCtx, cancel := context.WithCancel(context.Background())
 	now := time.Now()
 	clonedReq := cloneMultiSyncRequest(&req)
 
 	job := &SyncJob{
-		ID:       jobID,
 		Provider: "all",
 		Status:   StatusPending,
 		Request: SyncRequest{
@@ -416,6 +404,8 @@ func (s *SyncService) StartMultiSync(_ context.Context, req MultiSyncRequest) (s
 		s.unlockProviders(lockProviders)
 		return "", ErrServiceShuttingDown
 	}
+	jobID := s.allocateJobIDLocked("all")
+	job.ID = jobID
 	s.jobs[jobID] = job
 	s.workersWG.Add(1)
 	s.jobsMutex.Unlock()
@@ -868,16 +858,16 @@ func (s *SyncService) runMultiSyncJob(
 			s.recordMultiTargetStart(job.ID, index, total, target.DisplayName)
 		},
 		OnTargetDone: func(index, _ int, tr appsync.TargetRunResult) {
+			targetTotal := currentTargetTotal
 			if tr.Result != nil {
-				targetTotal := currentTargetTotal
 				if tr.Result.FetchSummary.OrdersFetched > targetTotal {
 					targetTotal = tr.Result.FetchSummary.OrdersFetched
 				}
-				baseTotal += targetTotal
 				baseProcessed += tr.Result.ProcessedCount
 				baseSkipped += tr.Result.SkippedCount
 				baseErrored += tr.Result.ErrorCount
 			}
+			baseTotal += targetTotal
 			s.recordMultiTargetDone(job.ID, index+1, tr, baseTotal, baseProcessed, baseSkipped, baseErrored)
 		},
 	}
@@ -1186,9 +1176,53 @@ func (s *SyncService) isValidProvider(provider string) bool {
 	return exists
 }
 
-// generateJobID creates a unique job ID.
-func (s *SyncService) generateJobID(provider string) string {
-	return fmt.Sprintf("%s-%d", provider, time.Now().UnixNano())
+// allocateJobIDLocked returns a strictly monotonic, collision-free job ID
+// while s.jobsMutex is held so concurrent disjoint multi-sync runs sharing the
+// "all" prefix (or same-tick calls on coarse clocks) never overwrite one another.
+func (s *SyncService) allocateJobIDLocked(provider string) string {
+	n := time.Now().UnixNano()
+	if n <= s.lastJobIDNano {
+		n = s.lastJobIDNano + 1
+	}
+	s.lastJobIDNano = n
+	return fmt.Sprintf("%s-%d", provider, n)
+}
+
+func parseMultiSyncFilter(include, exclude []string) (targets.Filter, error) {
+	inc, err := parseMultiSyncSpecs(include, "providers")
+	if err != nil {
+		return targets.Filter{}, err
+	}
+	exc, err := parseMultiSyncSpecs(exclude, "exclude")
+	if err != nil {
+		return targets.Filter{}, err
+	}
+	return targets.Filter{Include: inc, Exclude: exc}, nil
+}
+
+func parseMultiSyncSpecs(entries []string, field string) ([]targets.Spec, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	specs := make([]targets.Spec, 0, len(entries))
+	for _, raw := range entries {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%s filter contains an empty entry", field)
+		}
+		if strings.Contains(trimmed, ",") {
+			return nil, fmt.Errorf("invalid %s entry %q: specify one target per array element", field, raw)
+		}
+		parsed, err := targets.ParseSpecs(trimmed, false)
+		if err != nil {
+			return nil, err
+		}
+		if len(parsed) != 1 {
+			return nil, fmt.Errorf("invalid %s entry %q", field, raw)
+		}
+		specs = append(specs, parsed[0])
+	}
+	return specs, nil
 }
 
 // CleanupOldJobs removes ended jobs older than the specified duration. A job

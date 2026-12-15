@@ -1175,6 +1175,9 @@ func TestSyncHandler_StartMultiSync_ValidationErrorsAndEmptyBody(t *testing.T) {
 			{"core target rejected", `{"providers":["monarch"]}`},
 			{"invalid account", `{"providers":["amazon:../bad"]}`},
 			{"blank provider entry", `{"providers":[""]}`},
+			{"comma-only provider entry", `{"providers":[","]}`},
+			{"embedded comma provider entry", `{"providers":["costco,walmart"]}`},
+			{"comma-only exclude entry", `{"exclude":[","]}`},
 			{"zero runnable targets", `{"exclude":["costco"]}`},
 		}
 		for _, tc := range cases {
