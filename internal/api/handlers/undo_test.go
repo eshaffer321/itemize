@@ -573,7 +573,7 @@ func TestUndoHandler_Apply(t *testing.T) {
 		assert.Equal(t, dto.ErrCodeOrderAlreadyReverted, againErr.Code)
 	})
 
-	t.Run("in-process mutex blocks concurrent live undo on :memory: DB with 409 undo_conflict", func(t *testing.T) {
+	t.Run("in-process mutex blocks concurrent live undo on :memory: DB through Apply UpdateSplits with 409 undo_conflict", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		seedUndoSplitOrder(t, repo, "ORD-MEM", "costco", "TXN-M1", now)
 
@@ -586,8 +586,10 @@ func TestUndoHandler_Apply(t *testing.T) {
 			txns: map[string]*monarch.Transaction{
 				"TXN-M1": {ID: "TXN-M1", Amount: -45.00, Date: monarch.Date{Time: now}},
 			},
-			splits: map[string][]*monarch.TransactionSplit{},
-			getHook: func(ctx context.Context, _ string) error {
+			splits: map[string][]*monarch.TransactionSplit{
+				"TXN-M1": {{ID: "sp-1", Amount: -45.00}},
+			},
+			unsplitHook: func(ctx context.Context, _ string) error {
 				select {
 				case entered <- struct{}{}:
 				default:

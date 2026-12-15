@@ -12,6 +12,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	domain "github.com/eshaffer321/itemize/internal/domain/learn"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -681,4 +682,33 @@ func TestProject_SanitizesSkipDetailAndHandlesNilPlan(t *testing.T) {
 	assert.NotContains(t, proj.Skips[0].Detail, "tok123")
 	assert.Contains(t, proj.Skips[0].Detail, "session_id=[redacted]")
 	assert.Contains(t, proj.Skips[0].Detail, "token=[redacted]")
+}
+
+func TestNewService(t *testing.T) {
+	store := storage.NewMockRepository()
+
+	svc, err := NewService(&monarch.Client{}, store, &config.Config{
+		Categorizer: config.CategorizerConfig{
+			Rules:             []config.CategorizationRule{{Exact: "Milk", Category: "Groceries"}},
+			ExcludeCategories: []string{"Uncategorized"},
+		},
+	}, nil)
+	require.NoError(t, err)
+	assert.NotNil(t, svc.Monarch)
+	assert.Equal(t, store, svc.Store)
+	assert.Len(t, svc.Rules, 1)
+	assert.Equal(t, []string{"Uncategorized"}, svc.Excluded)
+
+	nilCfgSvc, err := NewService(&monarch.Client{}, store, nil, nil)
+	require.NoError(t, err)
+	assert.Empty(t, nilCfgSvc.Rules)
+	assert.Empty(t, nilCfgSvc.Excluded)
+
+	_, err = NewService(&monarch.Client{}, store, &config.Config{
+		Categorizer: config.CategorizerConfig{
+			Rules: []config.CategorizationRule{{Regex: "[unclosed", Category: "Groceries"}},
+		},
+	}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid categorizer rules")
 }

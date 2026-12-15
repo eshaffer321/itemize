@@ -155,6 +155,21 @@ type Service struct {
 	Logger  *slog.Logger
 }
 
+// NewService constructs an undo Service wired to store, logger, and (when
+// non-nil) the shared MonarchAdapter over monarchClient. Pass nil monarchClient
+// for offline Snapshots calls.
+func NewService(monarchClient *monarch.Client, store Store, logger *slog.Logger) *Service {
+	var adapter MonarchAPI
+	if monarchClient != nil {
+		adapter = clients.NewMonarchAdapter(monarchClient, clients.MonarchAdapterOptions{Logger: logger})
+	}
+	return &Service{
+		Monarch: adapter,
+		Store:   store,
+		Logger:  logger,
+	}
+}
+
 func (s *Service) logger() *slog.Logger {
 	if s != nil && s.Logger != nil {
 		return s.Logger

@@ -9,12 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
 	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
 	"github.com/eshaffer321/itemize/internal/application/targets"
-	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
@@ -89,18 +87,13 @@ func (h *LearnHandler) Run(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var rules []categorizer.Rule
-	var excluded []string
-	if h.cfg != nil {
-		var err error
-		rules, err = clients.CompileCategorizerRules(h.cfg.Categorizer.Rules)
-		if err != nil {
-			h.logger.Error("failed to compile categorizer rules for learn", slog.Any("error", err))
-			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-			return
-		}
-		excluded = h.cfg.Categorizer.ExcludeCategories
+	svc, err := learnsvc.NewService(mClient, h.repo, h.cfg, h.logger)
+	if err != nil {
+		h.logger.Error("failed to initialize learn service", slog.Any("error", err))
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return
 	}
+	svc.Now = h.now
 
 	timeout := h.requestTimeout()
 	if !middleware.SetWriteDeadline(w, timeout+learnWriteGrace) {
@@ -109,15 +102,6 @@ func (h *LearnHandler) Run(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
-
-	svc := &learnsvc.Service{
-		Monarch:  clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{Logger: h.logger}),
-		Store:    h.repo,
-		Rules:    rules,
-		Excluded: excluded,
-		Logger:   h.logger,
-		Now:      h.now,
-	}
 
 	plan, err := svc.Plan(ctx, learnsvc.Options{
 		Days:             days,

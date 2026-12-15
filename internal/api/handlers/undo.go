@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
 	appstatus "github.com/eshaffer321/itemize/internal/application/status"
@@ -68,10 +67,7 @@ func (h *UndoHandler) Snapshots(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	svc := &undosvc.Service{
-		Store:  h.repo,
-		Logger: h.logger,
-	}
+	svc := undosvc.NewService(nil, h.repo, h.logger)
 	res, err := svc.Snapshots(orderID)
 	if err != nil {
 		h.writeUndoError(w, err, "")
@@ -149,11 +145,7 @@ func (h *UndoHandler) Plan(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	svc := &undosvc.Service{
-		Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{Logger: h.logger}),
-		Store:   h.repo,
-		Logger:  h.logger,
-	}
+	svc := undosvc.NewService(mClient, h.repo, h.logger)
 	plan, err := svc.Plan(ctx, opts)
 	if err != nil {
 		h.writeUndoError(w, err, "failed to plan undo against Monarch")
@@ -223,11 +215,7 @@ func (h *UndoHandler) Apply(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), timeout)
 	defer cancel()
 
-	svc := &undosvc.Service{
-		Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{Logger: h.logger}),
-		Store:   h.repo,
-		Logger:  h.logger,
-	}
+	svc := undosvc.NewService(mClient, h.repo, h.logger)
 	plan, err := svc.Plan(ctx, opts)
 	if err != nil {
 		h.writeUndoError(w, err, "failed to plan undo against Monarch")

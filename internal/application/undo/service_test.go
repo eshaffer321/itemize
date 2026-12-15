@@ -863,4 +863,19 @@ func TestService_Snapshots(t *testing.T) {
 		_, err = failSnap.Snapshots("ORD-1")
 		require.ErrorIs(t, err, dbErr)
 	})
+
+	t.Run("NewService wires nil Monarch for offline Snapshots and MonarchAdapter when non-nil", func(t *testing.T) {
+		store := storage.NewMockRepository()
+		require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{OrderID: "ORD-NEW", Provider: "costco", Status: "success"}))
+
+		offlineSvc := NewService(nil, store, nil)
+		assert.Nil(t, offlineSvc.Monarch)
+		snap, err := offlineSvc.Snapshots("ORD-NEW")
+		require.NoError(t, err)
+		assert.Equal(t, "ORD-NEW", snap.OrderID)
+
+		liveSvc := NewService(&monarch.Client{}, store, nil)
+		assert.NotNil(t, liveSvc.Monarch)
+		assert.Equal(t, store, liveSvc.Store)
+	})
 }

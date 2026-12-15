@@ -16,6 +16,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	domain "github.com/eshaffer321/itemize/internal/domain/learn"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -69,6 +70,30 @@ type Service struct {
 	Logger      *slog.Logger
 	Now         func() time.Time
 	Concurrency int
+}
+
+// NewService constructs a learn Service wired to monarchClient (via the shared
+// MonarchAdapter), store, and optional categorizer rules/exclusions from cfg.
+func NewService(monarchClient *monarch.Client, store Store, cfg *config.Config, logger *slog.Logger) (*Service, error) {
+	var (
+		rules    []categorizer.Rule
+		excluded []string
+	)
+	if cfg != nil {
+		var err error
+		rules, err = clients.CompileCategorizerRules(cfg.Categorizer.Rules)
+		if err != nil {
+			return nil, fmt.Errorf("invalid categorizer rules: %w", err)
+		}
+		excluded = cfg.Categorizer.ExcludeCategories
+	}
+	return &Service{
+		Monarch:  clients.NewMonarchAdapter(monarchClient, clients.MonarchAdapterOptions{Logger: logger}),
+		Store:    store,
+		Rules:    rules,
+		Excluded: excluded,
+		Logger:   logger,
+	}, nil
 }
 
 func (s *Service) logger() *slog.Logger {
