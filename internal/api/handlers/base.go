@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,7 +10,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -140,7 +140,7 @@ func (b *Base) resolveMonarchClient(w http.ResponseWriter, provider MonarchProvi
 			return nil, false
 		}
 		if clients.IsRawMonarchAuthError(err) {
-			b.WriteError(w, http.StatusBadGateway, dto.MonarchAuthFailedError(""))
+			b.writeMonarchError(w, err, "")
 			return nil, false
 		}
 		b.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch client is unavailable"))
@@ -163,17 +163,14 @@ func (b *Base) writeMonarchError(w http.ResponseWriter, err error, fallbackMessa
 	b.WriteError(w, http.StatusBadGateway, dto.BadGatewayError(fallbackMessage))
 }
 
-// extendWriteDeadline extends the connection write deadline via
-// http.ResponseController so bounded synchronous upstream calls can finish and
-// return structured JSON even when the server's default write timeout is shorter.
-// Writers that do not support deadlines (such as httptest.ResponseRecorder) are tolerated.
-func (b *Base) extendWriteDeadline(w http.ResponseWriter, d time.Duration) bool {
-	rc := http.NewResponseController(w)
-	if err := rc.SetWriteDeadline(time.Now().Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		b.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-		return false
+// handleMonarchError writes the standard 502 response and returns true when err
+// represents a Monarch auth, upstream, or request-timeout failure.
+func (b *Base) handleMonarchError(w http.ResponseWriter, err error, fallbackMessage string) bool {
+	if clients.IsRawMonarchAuthError(err) || errors.Is(err, clients.ErrMonarchUpstream) || errors.Is(err, context.DeadlineExceeded) {
+		b.writeMonarchError(w, err, fallbackMessage)
+		return true
 	}
-	return true
+	return false
 }
 
 // decodePathParam extracts a chi URL parameter and percent-unescapes it when

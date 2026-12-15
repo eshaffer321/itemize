@@ -11,6 +11,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/api/middleware"
 	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	undosvc "github.com/eshaffer321/itemize/internal/application/undo"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -141,7 +142,7 @@ func (h *UndoHandler) Plan(w http.ResponseWriter, r *http.Request) {
 	}
 
 	timeout := h.requestTimeout()
-	if !h.extendWriteDeadline(w, timeout+undoWriteGrace) {
+	if !middleware.SetWriteDeadline(w, timeout+undoWriteGrace) {
 		return
 	}
 
@@ -215,7 +216,7 @@ func (h *UndoHandler) Apply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	timeout := h.requestTimeout()
-	if !h.extendWriteDeadline(w, timeout+undoWriteGrace) {
+	if !middleware.SetWriteDeadline(w, timeout+undoWriteGrace) {
 		return
 	}
 
@@ -271,11 +272,10 @@ func (h *UndoHandler) writeUndoError(w http.ResponseWriter, err error, monarchFa
 		h.WriteError(w, http.StatusConflict, dto.OrderAlreadyRevertedError(err.Error()))
 	case errors.Is(err, undosvc.ErrNotRevertible):
 		h.WriteError(w, http.StatusConflict, dto.OrderNotRevertibleError(err.Error()))
-	case clients.IsRawMonarchAuthError(err):
-		h.WriteError(w, http.StatusBadGateway, dto.MonarchAuthFailedError(""))
-	case errors.Is(err, clients.ErrMonarchUpstream), errors.Is(err, context.DeadlineExceeded):
-		h.WriteError(w, http.StatusBadGateway, dto.BadGatewayError(monarchFallbackMsg))
 	default:
+		if h.handleMonarchError(w, err, monarchFallbackMsg) {
+			return
+		}
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 	}
 }

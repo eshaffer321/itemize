@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/api/middleware"
 	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -103,7 +103,7 @@ func (h *LearnHandler) Run(w http.ResponseWriter, r *http.Request) {
 	}
 
 	timeout := h.requestTimeout()
-	if !h.extendWriteDeadline(w, timeout+learnWriteGrace) {
+	if !middleware.SetWriteDeadline(w, timeout+learnWriteGrace) {
 		return
 	}
 
@@ -125,14 +125,10 @@ func (h *LearnHandler) Run(w http.ResponseWriter, r *http.Request) {
 		IncludeMultiItem: req.IncludeMultiItem,
 	})
 	if err != nil {
-		switch {
-		case clients.IsRawMonarchAuthError(err):
-			h.WriteError(w, http.StatusBadGateway, dto.MonarchAuthFailedError(""))
-		case errors.Is(err, clients.ErrMonarchUpstream), errors.Is(err, context.DeadlineExceeded):
-			h.WriteError(w, http.StatusBadGateway, dto.BadGatewayError("failed to scan Monarch transactions for learning"))
-		default:
-			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		if h.handleMonarchError(w, err, "failed to scan Monarch transactions for learning") {
+			return
 		}
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
 

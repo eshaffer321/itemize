@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -277,7 +278,20 @@ func TestLearnHandler_Run(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, cachedDry)
 
-		// 2. Live apply -> writes Dog Food as source="learned", keeps Cat Litter as source="user".
+		// 2. Boundary days values (1 and 365) are accepted cleanly in dry-run.
+		for _, boundaryDays := range []int{1, maxLearnDays} {
+			reqBound := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(
+				fmt.Sprintf(`{"days":%d,"dry_run":true}`, boundaryDays)))
+			reqBound.Header.Set("Content-Type", "application/json")
+			recBound := httptest.NewRecorder()
+			h.Run(recBound, reqBound)
+			require.Equal(t, http.StatusOK, recBound.Code, "days=%d", boundaryDays)
+			var boundResp dto.LearnResponse
+			require.NoError(t, json.NewDecoder(recBound.Body).Decode(&boundResp))
+			assert.Equal(t, boundaryDays, boundResp.Days)
+		}
+
+		// 3. Live apply -> writes Dog Food as source="learned", keeps Cat Litter as source="user".
 		reqApply := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{"days":14,"provider":"walmart"}`))
 		reqApply.Header.Set("Content-Type", "application/json")
 		recApply := httptest.NewRecorder()

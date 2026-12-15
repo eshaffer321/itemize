@@ -35,6 +35,22 @@ func LoopbackHost() func(http.Handler) http.Handler {
 	}
 }
 
+// SetWriteDeadline applies a per-request connection write deadline via
+// http.ResponseController. Writers that do not support deadlines (such as
+// httptest.ResponseRecorder) are tolerated; any other error writes a 500 JSON
+// response and returns false.
+func SetWriteDeadline(w http.ResponseWriter, d time.Duration) bool {
+	if d <= 0 {
+		return true
+	}
+	rc := http.NewResponseController(w)
+	if err := rc.SetWriteDeadline(time.Now().Add(d)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		dto.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return false
+	}
+	return true
+}
+
 // Deadlines sets per-request connection deadlines through
 // http.ResponseController. The http.Server itself runs without ReadTimeout and
 // WriteTimeout so future streaming (SSE) routes can run unbounded; ordinary
@@ -49,16 +65,12 @@ func LoopbackHost() func(http.Handler) http.Handler {
 func Deadlines(read, write time.Duration) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			rc := http.NewResponseController(w)
-			now := time.Now()
-			if write > 0 {
-				if err := rc.SetWriteDeadline(now.Add(write)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-					dto.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-					return
-				}
+			if !SetWriteDeadline(w, write) {
+				return
 			}
 			if read > 0 && r.Body != nil && r.Body != http.NoBody {
-				err := rc.SetReadDeadline(now.Add(read))
+				rc := http.NewResponseController(w)
+				err := rc.SetReadDeadline(time.Now().Add(read))
 				switch {
 				case err == nil:
 					r.Body = &deadlineBody{ReadCloser: r.Body, rc: rc}
