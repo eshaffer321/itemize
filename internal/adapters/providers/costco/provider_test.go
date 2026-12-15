@@ -16,6 +16,7 @@ import (
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1575,6 +1576,7 @@ func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
 
 func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 	t.Run("missing token directory returns ErrCostcoTokenNotFound without creating directory", func(t *testing.T) {
+		testenv.Isolate(t)
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 		p := NewProvider(costcogo.Config{}, nil)
@@ -1587,6 +1589,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 	})
 
 	t.Run("deleted token file after disconnect fails cleanly without resurrecting file", func(t *testing.T) {
+		testenv.Isolate(t)
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
@@ -1602,6 +1605,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 	})
 
 	t.Run("contends cleanly with AcquireCostcoTokenLease during active connect or disconnect", func(t *testing.T) {
+		testenv.Isolate(t)
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
@@ -1623,6 +1627,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("symlink test requires POSIX")
 		}
+		testenv.Isolate(t)
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)

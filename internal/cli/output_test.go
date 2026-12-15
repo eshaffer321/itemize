@@ -17,6 +17,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -180,10 +181,7 @@ func TestFprintSyncError_DistinguishesMonarchAndProviderFailuresWithDoctorTip(t 
 	})
 
 	t.Run("Broken Costco or Walmart path error prints move/remove Fix hint in human mode", func(t *testing.T) {
-		home := t.TempDir()
-		t.Setenv("HOME", home)
-		t.Setenv("USERPROFILE", home)
-		t.Setenv("COSTCO_TEST_CONFIG_PATH", "")
+		testenv.Isolate(t)
 
 		var costcoBuf bytes.Buffer
 		FprintSyncError(&costcoBuf, "Sync failed", "costco", "", "", connectadapter.ErrCostcoTokenNonRegular)

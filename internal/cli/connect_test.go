@@ -591,9 +591,9 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 	})
 
 	t.Run("default connect service registers costco, formats summary, rejects -account, and disconnects cleanly", func(t *testing.T) {
+		testenv.Isolate(t)
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
-		t.Setenv("COSTCO_EMAIL", "")
 
 		svc := newDefaultConnectService(&config.Config{}, credentials.NewStore(credentials.StoreOptions{
 			Keyring:    credentials.NewMemoryKeyring(),

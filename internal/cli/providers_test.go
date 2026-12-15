@@ -600,13 +600,7 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 	})
 
 	t.Run("classifyCLIError and RunMultiSyncWithDeps emit actionable fix hints for broken Costco token paths", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		home := filepath.Join(tmpDir, "home")
-		t.Setenv("HOME", home)
-		t.Setenv("USERPROFILE", home)
-		t.Setenv("ITEMIZE_TARGET_DIR", filepath.Join(tmpDir, "target"))
-		t.Setenv("COSTCO_TEST_CONFIG_PATH", "")
-		t.Setenv("COSTCO_EMAIL", "")
+		home := testenv.Isolate(t)
 
 		wantCostcoDisplay := filepath.Join("~", ".costco", "tokens.json")
 		symErr := classifyCLIError(connectadapter.ErrCostcoTokenSymlink, targets.ProviderCostco, "", "", "sync")

@@ -23,6 +23,7 @@ import (
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,10 +60,10 @@ func testCostcoHTTPClient(fn func(*http.Request) (*http.Response, error)) *http.
 
 func setIsolatedCostcoDir(t *testing.T) string {
 	t.Helper()
+	testenv.Isolate(t)
 	dir := filepath.Join(t.TempDir(), ".costco")
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", dir)
 	t.Setenv("COSTCO_WAREHOUSE", "")
-	t.Setenv("COSTCO_EMAIL", "")
 	return dir
 }
 
