@@ -190,35 +190,24 @@ func List(repo storage.UnmatchedOrderRepository, opts ListOptions) (ListResult, 
 		return ListResult{}, fmt.Errorf("list unmatched orders: %w", err)
 	}
 
-	// Count directly over the already-fetched filtered slice across all states
-	// (open/pending/stale/dismissed/resolved) rather than calling
-	// appsync.SummarizeOpenUnmatched, which runs an open-only query without
-	// account, older_than, or limit filters.
-	summary := Summary{Total: len(entries)}
+	counts := appsync.SummarizeUnmatchedEntries(entries, now)
 	orders := make([]Order, 0, len(entries))
 	for _, e := range entries {
-		item := ProjectOrder(e, now)
-		switch e.State {
-		case storage.UnmatchedStateDismissed:
-			summary.Dismissed++
-		case storage.UnmatchedStateResolved:
-			summary.Resolved++
-		default:
-			summary.Open++
-			if item.Stale {
-				summary.Stale++
-			} else {
-				summary.Pending++
-			}
-		}
-		orders = append(orders, item)
+		orders = append(orders, ProjectOrder(e, now))
 	}
 
 	return ListResult{
-		StaleOnly:        opts.StaleOnly,
-		IncludeAll:       state == "all",
-		Provider:         providerLabel,
-		Summary:          summary,
+		StaleOnly:  opts.StaleOnly,
+		IncludeAll: state == "all",
+		Provider:   providerLabel,
+		Summary: Summary{
+			Total:     counts.Total,
+			Open:      counts.Open,
+			Pending:   counts.Pending,
+			Stale:     counts.Stale,
+			Dismissed: counts.Dismissed,
+			Resolved:  counts.Resolved,
+		},
 		Orders:           orders,
 		SuggestedRetries: SuggestRetries(orders),
 	}, nil

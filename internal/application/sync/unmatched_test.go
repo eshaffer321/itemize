@@ -395,6 +395,21 @@ func TestSummarizeOpenUnmatched(t *testing.T) {
 		assert.GreaterOrEqual(t, sum.OldestStaleDays, 11)
 	})
 
+	t.Run("SummarizeUnmatchedEntries counts all states and oldest stale age", func(t *testing.T) {
+		all, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: "all"})
+		require.NoError(t, err)
+		got := SummarizeUnmatchedEntries(all, now)
+		assert.Equal(t, UnmatchedCounts{
+			Total:           5,
+			Open:            3,
+			Pending:         1,
+			Stale:           2,
+			Dismissed:       1,
+			Resolved:        1,
+			OldestStaleDays: 14,
+		}, got)
+	})
+
 	t.Run("propagates repository errors", func(t *testing.T) {
 		wantErr := errors.New("sqlite busy")
 		_, err := SummarizeOpenUnmatched(&errUnmatchedListRepo{

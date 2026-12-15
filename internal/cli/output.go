@@ -11,7 +11,6 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/sync"
-	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	appunmatched "github.com/eshaffer321/itemize/internal/application/unmatched"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -570,7 +569,6 @@ type staleUnmatchedItem struct {
 	order           appunmatched.Order
 	lookbackDays    int
 	outsideLookback bool
-	detail          string
 }
 
 // staleScopesForProvider builds the stale-unmatched query scopes for a
@@ -684,15 +682,10 @@ func collectStaleUnmatched(
 				lookbackStart := now.UTC().AddDate(0, 0, -sc.LookbackDays)
 				outside = r.OrderDate.UTC().Before(lookbackStart)
 			}
-			detail := r.Reason
-			if diagHint := handlers.SummarizeMatchDiagnostics(r.MatchDiagnosticsJSON); diagHint != "" {
-				detail = diagHint
-			}
 			matched = append(matched, staleUnmatchedItem{
 				order:           order,
 				lookbackDays:    sc.LookbackDays,
 				outsideLookback: outside,
-				detail:          detail,
 			})
 		}
 	}
@@ -750,8 +743,8 @@ func FprintStaleUnmatchedSummary(
 		if m.outsideLookback && m.lookbackDays > 0 {
 			line += fmt.Sprintf(" · outside %dd lookback", m.lookbackDays)
 		}
-		if m.detail != "" {
-			line += " · " + m.detail
+		if o.Detail != "" {
+			line += " · " + o.Detail
 		}
 		_, _ = fmt.Fprintln(w, st.wrap(ansiYellow, line))
 	}

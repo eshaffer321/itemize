@@ -134,6 +134,9 @@ func TestBuildProviderSyncJSONOutput(t *testing.T) {
 	assert.Equal(t, "WMT-2", out.ActionRequired.Unmatched[0].OrderID)
 	require.Len(t, out.ActionRequired.StaleUnmatched, 1)
 	assert.Equal(t, "WMT-STALE-1", out.ActionRequired.StaleUnmatched[0].OrderID)
+	assert.Equal(t, "Walmart", out.ActionRequired.StaleUnmatched[0].Target)
+	assert.Equal(t, now.AddDate(0, 0, -20).UTC().Format("2006-01-02"), out.ActionRequired.StaleUnmatched[0].OrderDate)
+	assert.Equal(t, "closest -$45.50 on 2026-11-15 (off by $1.00)", out.ActionRequired.StaleUnmatched[0].Detail)
 	assert.True(t, out.ActionRequired.StaleUnmatched[0].OutsideLookback)
 	assert.Contains(t, out.ActionRequired.StaleUnmatched[0].RetryCommand, "itemize walmart -days")
 }

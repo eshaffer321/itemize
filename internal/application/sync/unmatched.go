@@ -51,9 +51,52 @@ type OpenUnmatchedSummary struct {
 	OldestStaleDays int
 }
 
+// UnmatchedCounts summarizes unmatched orders across all states (open/pending/
+// stale/dismissed/resolved) plus the oldest stale age in days.
+type UnmatchedCounts struct {
+	Total           int
+	Open            int
+	Pending         int
+	Stale           int
+	Dismissed       int
+	Resolved        int
+	OldestStaleDays int
+}
+
+// SummarizeUnmatchedEntries classifies entries by state and staleness relative
+// to now so status, doctor, CLI unmatched, and /api/unmatched share one
+// counting implementation.
+func SummarizeUnmatchedEntries(entries []storage.UnmatchedOrder, now time.Time) UnmatchedCounts {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	counts := UnmatchedCounts{Total: len(entries)}
+	for _, u := range entries {
+		switch u.State {
+		case storage.UnmatchedStateDismissed:
+			counts.Dismissed++
+		case storage.UnmatchedStateResolved:
+			counts.Resolved++
+		default:
+			counts.Open++
+			if IsOrderStale(u.OrderDate, now) {
+				counts.Stale++
+				if age := OrderAgeDays(u.OrderDate, now); age > counts.OldestStaleDays {
+					counts.OldestStaleDays = age
+				}
+			} else {
+				counts.Pending++
+			}
+		}
+	}
+	return counts
+}
+
 // SummarizeOpenUnmatched lists open unmatched orders (optionally filtered by
-// canonical provider key) and classifies each order using IsOrderStale and
-// OrderAgeDays so status and doctor checks share one counting implementation.
+// canonical provider key) and classifies each order via SummarizeUnmatchedEntries
+// so status and doctor checks share one counting implementation.
 func SummarizeOpenUnmatched(repo storage.UnmatchedOrderRepository, provider string, now time.Time) (OpenUnmatchedSummary, error) {
 	openUnmatched, err := repo.ListUnmatchedOrders(storage.UnmatchedFilter{
 		State:    storage.UnmatchedStateOpen,
@@ -62,23 +105,13 @@ func SummarizeOpenUnmatched(repo storage.UnmatchedOrderRepository, provider stri
 	if err != nil {
 		return OpenUnmatchedSummary{}, err
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	} else {
-		now = now.UTC()
-	}
-	summary := OpenUnmatchedSummary{Open: len(openUnmatched)}
-	for _, u := range openUnmatched {
-		if IsOrderStale(u.OrderDate, now) {
-			summary.Stale++
-			if age := OrderAgeDays(u.OrderDate, now); age > summary.OldestStaleDays {
-				summary.OldestStaleDays = age
-			}
-		} else {
-			summary.Pending++
-		}
-	}
-	return summary, nil
+	counts := SummarizeUnmatchedEntries(openUnmatched, now)
+	return OpenUnmatchedSummary{
+		Open:            counts.Open,
+		Pending:         counts.Pending,
+		Stale:           counts.Stale,
+		OldestStaleDays: counts.OldestStaleDays,
+	}, nil
 }
 
 // RetryDaysForAge computes a safe -days lookback window to cover an order of ageDays.

@@ -696,7 +696,7 @@ func toStaleUnmatchedAlerts(items []staleUnmatchedItem) []StaleUnmatchedAlert {
 			AttemptCount:    o.AttemptCount,
 			OutsideLookback: m.outsideLookback,
 			Reason:          o.Reason,
-			Detail:          m.detail,
+			Detail:          o.Detail,
 			RetryCommand:    o.RetryCommand,
 		})
 	}
