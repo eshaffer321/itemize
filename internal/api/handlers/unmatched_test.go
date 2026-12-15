@@ -2,12 +2,10 @@ package handlers
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -25,9 +23,12 @@ type failingUnmatchedRepo struct {
 	listErr    error
 	dismissErr error
 	clearErr   error
+	lastFilter *storage.UnmatchedFilter
 }
 
 func (f *failingUnmatchedRepo) ListUnmatchedOrders(filter storage.UnmatchedFilter) ([]storage.UnmatchedOrder, error) {
+	cp := filter
+	f.lastFilter = &cp
 	if f.listErr != nil {
 		return nil, f.listErr
 	}
@@ -48,20 +49,22 @@ func (f *failingUnmatchedRepo) DismissUnmatchedOrders(filter storage.UnmatchedFi
 	return f.Repository.DismissUnmatchedOrders(filter, reason, dismissedAt)
 }
 
-func newDismissRequest(orderID, contentType, body string) *http.Request {
-	target := "/api/unmatched/" + url.PathEscape(orderID) + "/dismiss"
-	var r *http.Request
+func serveDismissRoute(h *UnmatchedHandler, rawPath, contentType, body string) *httptest.ResponseRecorder {
+	r := chi.NewRouter()
+	r.Post("/api/unmatched/{orderId}/dismiss", h.Dismiss)
+
+	var req *http.Request
 	if body == "" {
-		r = httptest.NewRequest(http.MethodPost, target, nil)
+		req = httptest.NewRequest(http.MethodPost, rawPath, nil)
 	} else {
-		r = httptest.NewRequest(http.MethodPost, target, strings.NewReader(body))
+		req = httptest.NewRequest(http.MethodPost, rawPath, strings.NewReader(body))
 	}
 	if contentType != "" {
-		r.Header.Set("Content-Type", contentType)
+		req.Header.Set("Content-Type", contentType)
 	}
-	rctx := chi.NewRouteContext()
-	rctx.URLParams.Add("orderId", orderID)
-	return r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rctx))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	return rec
 }
 
 func TestUnmatchedHandler_List(t *testing.T) {
@@ -107,6 +110,10 @@ func TestUnmatchedHandler_List(t *testing.T) {
 			"limit=-5",
 			"limit=abc",
 			"state=bogus",
+			"stale=true&all=true",
+			"stale=true&state=all",
+			"stale=true&state=dismissed",
+			"stale=true&state=resolved",
 			"provider=unknown",
 			"provider=walmart,costco",
 			"provider=walmart:acct",
@@ -157,13 +164,22 @@ func TestUnmatchedHandler_List(t *testing.T) {
 		_, err := repo.DismissUnmatchedOrder("CST-DISM", "unlinked card", now)
 		require.NoError(t, err)
 
-		h := NewUnmatchedHandler(repo)
+		spyRepo := &failingUnmatchedRepo{Repository: repo}
+		h := NewUnmatchedHandler(spyRepo)
 		h.now = func() time.Time { return now }
 
-		// Full open list with limit clamped above 500
+		// Omitted limit defaults to 200.
+		recDefault := httptest.NewRecorder()
+		h.List(recDefault, httptest.NewRequest(http.MethodGet, "/api/unmatched", nil))
+		require.Equal(t, http.StatusOK, recDefault.Code)
+		require.NotNil(t, spyRepo.lastFilter)
+		assert.Equal(t, 200, spyRepo.lastFilter.Limit)
+
+		// Limit above 500 is clamped to 500.
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/unmatched?limit=999", nil))
 		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, 500, spyRepo.lastFilter.Limit)
 		assert.NotContains(t, rec.Body.String(), "supersecret")
 		assert.NotContains(t, rec.Body.String(), "/Users/alice/")
 
@@ -232,8 +248,7 @@ func TestUnmatchedHandler_List(t *testing.T) {
 func TestUnmatchedHandler_Dismiss(t *testing.T) {
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
 		h := NewUnmatchedHandler(nil)
-		rec := httptest.NewRecorder()
-		h.Dismiss(rec, newDismissRequest("ORD-1", "application/json", `{}`))
+		rec := serveDismissRoute(h, "/api/unmatched/ORD-1/dismiss", "application/json", `{}`)
 
 		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 		var apiErr dto.APIError
@@ -241,20 +256,18 @@ func TestUnmatchedHandler_Dismiss(t *testing.T) {
 		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
 	})
 
-	t.Run("enforces Content-Type, MaxBytesReader, and strict JSON decoding", func(t *testing.T) {
+	t.Run("enforces Content-Type, MaxBytesReader, path decoding, and strict JSON decoding", func(t *testing.T) {
 		h := NewUnmatchedHandler(storage.NewMockRepository())
 
 		// Missing / wrong Content-Type -> 415
 		for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded"} {
-			rec := httptest.NewRecorder()
-			h.Dismiss(rec, newDismissRequest("ORD-1", ct, `{}`))
+			rec := serveDismissRoute(h, "/api/unmatched/ORD-1/dismiss", ct, `{}`)
 			assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code, "ct=%q", ct)
 		}
 
 		// Oversized body (>64KiB) -> 413
 		oversized := `{"reason":"` + strings.Repeat("a", maxUnmatchedRequestBytes+1024) + `"}`
-		recTooBig := httptest.NewRecorder()
-		h.Dismiss(recTooBig, newDismissRequest("ORD-1", "application/json", oversized))
+		recTooBig := serveDismissRoute(h, "/api/unmatched/ORD-1/dismiss", "application/json", oversized)
 		assert.Equal(t, http.StatusRequestEntityTooLarge, recTooBig.Code)
 		var bigErr dto.APIError
 		require.NoError(t, json.NewDecoder(recTooBig.Body).Decode(&bigErr))
@@ -262,18 +275,28 @@ func TestUnmatchedHandler_Dismiss(t *testing.T) {
 
 		// Malformed, unknown field, trailing JSON -> 400
 		for _, body := range []string{`{invalid`, `{"unknown":1}`, `{}{}`} {
-			rec := httptest.NewRecorder()
-			h.Dismiss(rec, newDismissRequest("ORD-1", "application/json", body))
+			rec := serveDismissRoute(h, "/api/unmatched/ORD-1/dismiss", "application/json", body)
 			assert.Equal(t, http.StatusBadRequest, rec.Code, "body=%s", body)
 		}
 
-		// Blank orderId -> 400
-		recBlank := httptest.NewRecorder()
-		h.Dismiss(recBlank, newDismissRequest("   ", "application/json", `{}`))
-		assert.Equal(t, http.StatusBadRequest, recBlank.Code)
+		// Percent-encoded whitespace orderId (both uppercase and lowercase RawPath hex) -> 400
+		for _, path := range []string{"/api/unmatched/%20%20/dismiss", "/api/unmatched/%09%0a/dismiss"} {
+			recBlank := serveDismissRoute(h, path, "application/json", `{}`)
+			assert.Equal(t, http.StatusBadRequest, recBlank.Code, "path=%s", path)
+		}
+
+		// Malformed RawPath percent escape -> 400
+		badReq := httptest.NewRequest(http.MethodPost, "/api/unmatched/ORD-1/dismiss", strings.NewReader(`{}`))
+		badReq.URL.RawPath = "/api/unmatched/%ZZ/dismiss"
+		badReq.Header.Set("Content-Type", "application/json")
+		r := chi.NewRouter()
+		r.Post("/api/unmatched/{orderId}/dismiss", h.Dismiss)
+		badRec := httptest.NewRecorder()
+		r.ServeHTTP(badRec, badReq)
+		assert.Equal(t, http.StatusBadRequest, badRec.Code)
 	})
 
-	t.Run("dismisses open order and maps missing to 404, dismissed/resolved to 409, error to 500", func(t *testing.T) {
+	t.Run("dismisses open orders (including percent-encoded IDs) and maps 404, 409, and 500", func(t *testing.T) {
 		now := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
 		repo := storage.NewMockRepository()
 		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
@@ -289,6 +312,18 @@ func TestUnmatchedHandler_Dismiss(t *testing.T) {
 			OrderTotal: 15.00,
 		}))
 		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "homedepot-refund:WN123456",
+			Provider:   "homedepot",
+			OrderDate:  now.AddDate(0, 0, -7),
+			OrderTotal: 42.00,
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "ORD%201",
+			Provider:   "walmart",
+			OrderDate:  now.AddDate(0, 0, -7),
+			OrderTotal: 11.00,
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
 			OrderID:    "ORD-RESOLVED",
 			Provider:   "costco",
 			OrderDate:  now.AddDate(0, 0, -9),
@@ -300,8 +335,7 @@ func TestUnmatchedHandler_Dismiss(t *testing.T) {
 		h.now = func() time.Time { return now }
 
 		// Dismiss with reason and charset parameter in Content-Type -> 200
-		rec := httptest.NewRecorder()
-		h.Dismiss(rec, newDismissRequest("ORD-1", "application/json; charset=utf-8", `{"reason":"paid on unlinked card"}`))
+		rec := serveDismissRoute(h, "/api/unmatched/ORD-1/dismiss", "application/json; charset=utf-8", `{"reason":"paid on unlinked card"}`)
 		require.Equal(t, http.StatusOK, rec.Code)
 		var resp dto.DismissUnmatchedResponse
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
@@ -312,32 +346,46 @@ func TestUnmatchedHandler_Dismiss(t *testing.T) {
 		}, resp)
 
 		// Dismiss with empty body (nil body) -> 200
-		recEmpty := httptest.NewRecorder()
-		h.Dismiss(recEmpty, newDismissRequest("ORD-2", "application/json", ""))
+		recEmpty := serveDismissRoute(h, "/api/unmatched/ORD-2/dismiss", "application/json", "")
 		require.Equal(t, http.StatusOK, recEmpty.Code)
 		var emptyResp dto.DismissUnmatchedResponse
 		require.NoError(t, json.NewDecoder(recEmpty.Body).Decode(&emptyResp))
 		assert.Equal(t, dto.DismissUnmatchedResponse{OrderID: "ORD-2", Dismissed: true}, emptyResp)
 
+		// Dismiss Home Depot refund ID percent-encoded by UI encodeURIComponent (sets r.URL.RawPath) -> 200
+		recHD := serveDismissRoute(h, "/api/unmatched/homedepot-refund%3AWN123456/dismiss", "application/json", `{"reason":"store credit"}`)
+		require.Equal(t, http.StatusOK, recHD.Code)
+		var hdResp dto.DismissUnmatchedResponse
+		require.NoError(t, json.NewDecoder(recHD.Body).Decode(&hdResp))
+		assert.Equal(t, dto.DismissUnmatchedResponse{
+			OrderID:   "homedepot-refund:WN123456",
+			Reason:    "store credit",
+			Dismissed: true,
+		}, hdResp)
+
+		// Dismiss ID with literal "%20" sent as "%2520" (RawPath == "") -> 200 without double-unescaping
+		recPct := serveDismissRoute(h, "/api/unmatched/ORD%25201/dismiss", "application/json", `{}`)
+		require.Equal(t, http.StatusOK, recPct.Code)
+		var pctResp dto.DismissUnmatchedResponse
+		require.NoError(t, json.NewDecoder(recPct.Body).Decode(&pctResp))
+		assert.Equal(t, dto.DismissUnmatchedResponse{OrderID: "ORD%201", Dismissed: true}, pctResp)
+
 		// Re-dismiss already-dismissed -> 409 unmatched_not_open
-		recDism := httptest.NewRecorder()
-		h.Dismiss(recDism, newDismissRequest("ORD-1", "application/json", `{}`))
+		recDism := serveDismissRoute(h, "/api/unmatched/ORD-1/dismiss", "application/json", `{}`)
 		assert.Equal(t, http.StatusConflict, recDism.Code)
 		var dismErr dto.APIError
 		require.NoError(t, json.NewDecoder(recDism.Body).Decode(&dismErr))
 		assert.Equal(t, dto.ErrCodeUnmatchedNotOpen, dismErr.Code)
 
 		// Dismiss already-resolved -> 409 unmatched_not_open
-		recRes := httptest.NewRecorder()
-		h.Dismiss(recRes, newDismissRequest("ORD-RESOLVED", "application/json", `{}`))
+		recRes := serveDismissRoute(h, "/api/unmatched/ORD-RESOLVED/dismiss", "application/json", `{}`)
 		assert.Equal(t, http.StatusConflict, recRes.Code)
 		var resErr dto.APIError
 		require.NoError(t, json.NewDecoder(recRes.Body).Decode(&resErr))
 		assert.Equal(t, dto.ErrCodeUnmatchedNotOpen, resErr.Code)
 
 		// Nonexistent -> 404 not_found
-		recMissing := httptest.NewRecorder()
-		h.Dismiss(recMissing, newDismissRequest("NO-SUCH-ORDER", "application/json", `{}`))
+		recMissing := serveDismissRoute(h, "/api/unmatched/NO-SUCH-ORDER/dismiss", "application/json", `{}`)
 		assert.Equal(t, http.StatusNotFound, recMissing.Code)
 		var missErr dto.APIError
 		require.NoError(t, json.NewDecoder(recMissing.Body).Decode(&missErr))
@@ -348,8 +396,7 @@ func TestUnmatchedHandler_Dismiss(t *testing.T) {
 			Repository: repo,
 			dismissErr: errors.New("disk full"),
 		})
-		recErr := httptest.NewRecorder()
-		hErr.Dismiss(recErr, newDismissRequest("ORD-1", "application/json", `{}`))
+		recErr := serveDismissRoute(hErr, "/api/unmatched/ORD-1/dismiss", "application/json", `{}`)
 		assert.Equal(t, http.StatusInternalServerError, recErr.Code)
 	})
 }

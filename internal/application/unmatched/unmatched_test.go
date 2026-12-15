@@ -211,8 +211,8 @@ func TestList_ProjectionSummaryRetriesAndFilters(t *testing.T) {
 	assert.Equal(t, "matched txn txn-999 · [Coffee]", resolvedRes.Orders[0].Detail)
 	assert.Equal(t, "txn-999", resolvedRes.Orders[0].ResolvedTransactionID)
 
-	// Provider:account scoping + stale filter + limit clamping
-	wifeRes, err := List(repo, ListOptions{Provider: "amazon:wife", StaleOnly: true, Limit: 999, Now: now})
+	// Provider:account scoping + stale filter (with explicit open state)
+	wifeRes, err := List(repo, ListOptions{Provider: "amazon:wife", State: "open", StaleOnly: true, Limit: 999, Now: now})
 	require.NoError(t, err)
 	assert.Equal(t, "amazon:wife", wifeRes.Provider)
 	assert.True(t, wifeRes.StaleOnly)
@@ -234,6 +234,16 @@ func TestList_ProjectionSummaryRetriesAndFilters(t *testing.T) {
 
 	_, err = List(repo, ListOptions{State: "bogus"})
 	assert.ErrorIs(t, err, ErrInvalidFilter)
+
+	for _, invalidStale := range []ListOptions{
+		{StaleOnly: true, IncludeAll: true, Now: now},
+		{StaleOnly: true, State: "all", Now: now},
+		{StaleOnly: true, State: "dismissed", Now: now},
+		{StaleOnly: true, State: "resolved", Now: now},
+	} {
+		_, err = List(repo, invalidStale)
+		assert.ErrorIs(t, err, ErrInvalidFilter, "opts=%+v", invalidStale)
+	}
 
 	_, err = List(repo, ListOptions{Provider: "walmart,costco"})
 	assert.ErrorIs(t, err, ErrInvalidFilter)
@@ -415,4 +425,50 @@ func TestFormatDetail_DismissedFallbackWithoutReason(t *testing.T) {
 		State:        storage.UnmatchedStateDismissed,
 		ItemsSummary: "Soap",
 	}))
+}
+
+func TestList_LimitZeroIsUnlimitedAndRespectsLimitsAboveMaxLimit(t *testing.T) {
+	now := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+	entries := make([]storage.UnmatchedOrder, 505)
+	for i := range entries {
+		entries[i] = storage.UnmatchedOrder{
+			OrderID:   "ORD",
+			Provider:  "walmart",
+			OrderDate: now.AddDate(0, 0, -1),
+			State:     storage.UnmatchedStateOpen,
+		}
+	}
+	var gotLimits []int
+	stub := &limitRecordingRepo{
+		entries: entries,
+		onList: func(f storage.UnmatchedFilter) {
+			gotLimits = append(gotLimits, f.Limit)
+		},
+	}
+
+	resZero, err := List(stub, ListOptions{Limit: 0, Now: now})
+	require.NoError(t, err)
+	assert.Len(t, resZero.Orders, 505)
+
+	resLarge, err := List(stub, ListOptions{Limit: 600, Now: now})
+	require.NoError(t, err)
+	assert.Len(t, resLarge.Orders, 505)
+
+	assert.Equal(t, []int{0, 600}, gotLimits)
+}
+
+type limitRecordingRepo struct {
+	storage.UnmatchedOrderRepository
+	entries []storage.UnmatchedOrder
+	onList  func(storage.UnmatchedFilter)
+}
+
+func (l *limitRecordingRepo) ListUnmatchedOrders(f storage.UnmatchedFilter) ([]storage.UnmatchedOrder, error) {
+	if l.onList != nil {
+		l.onList(f)
+	}
+	if f.Limit > 0 && len(l.entries) > f.Limit {
+		return l.entries[:f.Limit], nil
+	}
+	return l.entries, nil
 }

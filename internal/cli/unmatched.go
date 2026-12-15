@@ -120,7 +120,7 @@ func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer
 	staleOnly := fs.Bool("stale", false, "Show only stale open orders (>5 days old)")
 	showAll := fs.Bool("all", false, "Include dismissed and resolved orders")
 	providerSpec := fs.String("provider", "", "Filter by provider or target (e.g. walmart, amazon:wife)")
-	limit := fs.Int("limit", appunmatched.DefaultLimit, "Maximum entries to display")
+	limit := fs.Int("limit", appunmatched.DefaultLimit, "Maximum entries to display (0 = unlimited)")
 	var asJSON bool
 	fs.Var(preservingBoolFlag{value: &asJSON}, "json", "Emit structured JSON output on stdout")
 
@@ -141,6 +141,9 @@ func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer
 	}
 	if *limit < 0 {
 		return asUsageError(fmt.Errorf("unmatched list: -limit must be >= 0"))
+	}
+	if *staleOnly && *showAll {
+		return asUsageError(fmt.Errorf("unmatched list: -stale cannot be combined with -all"))
 	}
 	if strings.TrimSpace(*providerSpec) != "" {
 		if _, err := appunmatched.ParseTargetSpec(*providerSpec); err != nil {

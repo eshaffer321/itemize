@@ -6,6 +6,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -119,7 +120,11 @@ func (h *UnmatchedHandler) Dismiss(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	orderID := chi.URLParam(r, "orderId")
+	orderID, ok := decodePathParam(r, "orderId")
+	if !ok {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid order ID encoding"))
+		return
+	}
 	res, err := appunmatched.Dismiss(h.repo, orderID, req.Reason, h.nowTime())
 	if err != nil {
 		switch {
@@ -219,4 +224,20 @@ func (h *UnmatchedHandler) writeDecodeError(w http.ResponseWriter, err error) {
 		return
 	}
 	h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
+}
+
+// decodePathParam extracts a chi URL parameter and percent-unescapes it when
+// chi routed on r.URL.RawPath (for example, percent-encoded colons in
+// "homedepot-refund%3AWN123456"). When RawPath is empty, chi already routed on
+// decoded r.URL.Path, so unescaping again would double-decode literal '%' signs.
+func decodePathParam(r *http.Request, key string) (string, bool) {
+	val := chi.URLParam(r, key)
+	if r.URL != nil && r.URL.RawPath != "" {
+		unescaped, err := url.PathUnescape(val)
+		if err != nil {
+			return "", false
+		}
+		return unescaped, true
+	}
+	return val, true
 }

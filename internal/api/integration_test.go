@@ -1090,6 +1090,20 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 		Reason:     "no match",
 	}))
 	require.NoError(t, store.ResolveUnmatchedOrder("CST-RESOLVED", "txn-costco-1", now))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:    "homedepot-refund:WN123456",
+		Provider:   "homedepot",
+		OrderDate:  now.AddDate(0, 0, -7),
+		OrderTotal: 38.50,
+		Reason:     "no matching transaction found",
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:    "ORD%201",
+		Provider:   "walmart",
+		OrderDate:  now.AddDate(0, 0, -7),
+		OrderTotal: 9.99,
+		Reason:     "no matching transaction found",
+	}))
 
 	server := api.NewServer(api.DefaultConfig(), store, nil, nil, nil)
 	ts := httptest.NewServer(server.Router())
@@ -1124,11 +1138,13 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 	assert.Equal(t, 10, wifeBody.SuggestedRetries[0].LookbackDays)
 	assert.Equal(t, "itemize amazon -account wife -days 10", wifeBody.SuggestedRetries[0].Command)
 
-	// Invalid provider, multi-target provider, state, or limit -> 400.
+	// Invalid provider, multi-target provider, state, stale+non-open state, or limit -> 400.
 	for _, query := range []string{
 		"provider=invalid",
 		"provider=walmart,costco",
 		"state=bogus",
+		"stale=true&all=true",
+		"stale=true&state=dismissed",
 		"limit=0",
 		"limit=abc",
 	} {
@@ -1184,6 +1200,35 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 	var dismMissErr dto.APIError
 	require.NoError(t, json.NewDecoder(dismMissResp.Body).Decode(&dismMissErr))
 	assert.Equal(t, dto.ErrCodeNotFound, dismMissErr.Code)
+
+	// Dismiss percent-encoded Home Depot refund ID (encodeURIComponent -> RawPath != "") -> 200.
+	hdResp := postJSON("/api/unmatched/homedepot-refund%3AWN123456/dismiss", "application/json", `{"reason":"store credit"}`)
+	defer hdResp.Body.Close()
+	require.Equal(t, http.StatusOK, hdResp.StatusCode)
+	var hdBody dto.DismissUnmatchedResponse
+	require.NoError(t, json.NewDecoder(hdResp.Body).Decode(&hdBody))
+	assert.Equal(t, "homedepot-refund:WN123456", hdBody.OrderID)
+	storedHD, err := store.GetUnmatchedOrder("homedepot-refund:WN123456")
+	require.NoError(t, err)
+	require.NotNil(t, storedHD)
+	assert.Equal(t, storage.UnmatchedStateDismissed, storedHD.State)
+
+	// Dismiss ID containing literal "%20" sent as "%2520" -> 200 without double-unescaping.
+	pctResp := postJSON("/api/unmatched/ORD%25201/dismiss", "application/json", `{}`)
+	defer pctResp.Body.Close()
+	require.Equal(t, http.StatusOK, pctResp.StatusCode)
+	var pctBody dto.DismissUnmatchedResponse
+	require.NoError(t, json.NewDecoder(pctResp.Body).Decode(&pctBody))
+	assert.Equal(t, "ORD%201", pctBody.OrderID)
+	storedPct, err := store.GetUnmatchedOrder("ORD%201")
+	require.NoError(t, err)
+	require.NotNil(t, storedPct)
+	assert.Equal(t, storage.UnmatchedStateDismissed, storedPct.State)
+
+	// Lowercase whitespace escape -> 400 (not 404).
+	wsResp := postJSON("/api/unmatched/%09%0a/dismiss", "application/json", `{}`)
+	_ = wsResp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, wsResp.StatusCode)
 
 	// 3. POST /api/unmatched/clear:
 	//    - older_than_days: -1 -> 400

@@ -86,7 +86,7 @@ type ListOptions struct {
 	IncludeAll bool
 	State      string // "", "open", "dismissed", "resolved", or "all"
 	Provider   string // Optional single provider/target spec (e.g. "walmart", "amazon:wife")
-	Limit      int    // 0 defaults to DefaultLimit; values above MaxLimit are clamped
+	Limit      int    // Max rows to return (0 = unlimited; callers enforce API defaults/caps)
 	Now        time.Time
 }
 
@@ -154,22 +154,18 @@ func List(repo storage.UnmatchedOrderRepository, opts ListOptions) (ListResult, 
 		return ListResult{}, fmt.Errorf("%w: limit must be >= 0 (got %d)", ErrInvalidFilter, opts.Limit)
 	}
 
-	limit := opts.Limit
-	if limit == 0 {
-		limit = DefaultLimit
-	} else if limit > MaxLimit {
-		limit = MaxLimit
-	}
-
 	state, err := resolveState(opts.State, opts.IncludeAll)
 	if err != nil {
 		return ListResult{}, err
+	}
+	if opts.StaleOnly && state != string(storage.UnmatchedStateOpen) {
+		return ListResult{}, fmt.Errorf("%w: stale filter requires open state (got %q)", ErrInvalidFilter, state)
 	}
 
 	now := normalizeNow(opts.Now)
 	filter := storage.UnmatchedFilter{
 		State: storage.UnmatchedState(state),
-		Limit: limit,
+		Limit: opts.Limit,
 	}
 	if opts.StaleOnly {
 		filter.OlderThan = appsync.StaleCutoff(now)

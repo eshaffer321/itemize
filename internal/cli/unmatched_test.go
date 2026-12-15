@@ -122,6 +122,29 @@ func TestRunUnmatchedCommand_ListDismissAndClear(t *testing.T) {
 	require.Error(t, RunUnmatchedCommand(repo, []string{"dismiss", "NO-SUCH-ID"}, &out))
 	require.Error(t, RunUnmatchedCommand(repo, []string{"clear", "-older-than", "bad"}, &out))
 	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-provider", "invalid"}, &out))
+	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-stale", "-all"}, &out))
+	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-limit", "-1"}, &out))
+}
+
+func TestRunUnmatchedCommand_LimitZeroReturnsAllRows(t *testing.T) {
+	repo := storage.NewMockRepository()
+	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	for i := range 205 {
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "WMT-" + string(rune('A'+i/26)) + string(rune('A'+i%26)) + "-" + time.Duration(i).String(),
+			Provider:   "walmart",
+			OrderDate:  now.AddDate(0, 0, -1),
+			OrderTotal: 10.00,
+			Reason:     "pending",
+		}))
+	}
+
+	var out bytes.Buffer
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"list", "-limit", "0", "-json"}, &out, now))
+	var payload UnmatchedListJSONOutput
+	require.NoError(t, json.Unmarshal(out.Bytes(), &payload))
+	assert.Len(t, payload.Orders, 205)
+	assert.Equal(t, 205, payload.Summary.Total)
 }
 
 func TestRouter_DispatchesUnmatchedCommand(t *testing.T) {
