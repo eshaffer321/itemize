@@ -1287,3 +1287,260 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, openEnd)
 }
+
+func TestAPI_Integration_EnrichedOrdersAndDetail(t *testing.T) {
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	runID1, err := store.StartSyncRun("Walmart", 14, false)
+	require.NoError(t, err)
+	runID2, err := store.StartSyncRun("Walmart", 14, false)
+	require.NoError(t, err)
+
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+
+	// 1. Single-category order with category_id/category_name/monarch_notes and raw_order_json (must stay hidden).
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		RunID:        runID1,
+		OrderID:      "ORD-SINGLE",
+		Provider:     "walmart",
+		OrderDate:    now,
+		ProcessedAt:  now,
+		OrderTotal:   19.99,
+		Status:       "success",
+		CategoryID:   "cat-groc",
+		CategoryName: "Groceries",
+		MonarchNotes: "Groceries: Organic Eggs",
+		RawOrderJSON: `{"raw":"must-not-appear"}`,
+	}))
+
+	// 2. Multi-item order with item provenance, splits, multi-delivery, order_fees, two attempts, and active+superseded transactions.
+	multiRec := &storage.ProcessingRecord{
+		RunID:         runID1,
+		OrderID:       "ORD-MULTI",
+		Provider:      "walmart",
+		TransactionID: "txn-pending",
+		OrderDate:     now,
+		ProcessedAt:   now,
+		OrderTotal:    55.00,
+		Status:        "provisional",
+		OrderFeesJSON: `{"driver_tip":5.00,"delivery_fee":4.99}`,
+		RawOrderJSON:  `{"raw":"secret-payload"}`,
+		Items: []storage.OrderItem{
+			{
+				Name:        "Almond Milk",
+				Quantity:    2,
+				UnitPrice:   4.50,
+				TotalPrice:  9.00,
+				Category:    "Groceries",
+				CategoryID:  "cat-groc",
+				Source:      "cache",
+				Confidence:  0.65,
+				NeedsReview: true,
+				CacheSource: "llm",
+			},
+			{
+				Name:        "Mystery Gadget",
+				Quantity:    1,
+				UnitPrice:   41.00,
+				TotalPrice:  41.00,
+				Source:      "none",
+				Unmapped:    true,
+				NeedsReview: true,
+			},
+		},
+		Splits: []storage.SplitDetail{
+			{
+				CategoryID:   "cat-groc",
+				CategoryName: "Groceries",
+				Amount:       -14.00,
+				Notes:        "Groceries: Almond Milk",
+				Items: []storage.OrderItem{
+					{
+						Name:        "Almond Milk",
+						Quantity:    2,
+						UnitPrice:   4.50,
+						TotalPrice:  9.00,
+						Category:    "Groceries",
+						CategoryID:  "cat-groc",
+						Source:      "cache",
+						Confidence:  0.65,
+						NeedsReview: true,
+						CacheSource: "llm",
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, multiRec.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{
+		IsMultiDelivery:           true,
+		ChargeCount:               2,
+		OriginalTransactionIDs:    []string{"txn-c1", "txn-c2"},
+		ChargeAmounts:             []float64{-25.00, -30.00},
+		ConsolidatedTransactionID: "txn-posted",
+	}))
+	require.NoError(t, store.SaveRecord(multiRec))
+
+	// Second attempt on ORD-MULTI (replaces provisional with success) + transaction replacement (creates superseded + active).
+	multiRec2 := *multiRec
+	multiRec2.RunID = runID2
+	multiRec2.TransactionID = "txn-posted"
+	multiRec2.Status = "success"
+	multiRec2.ProcessedAt = now.Add(time.Hour)
+	require.NoError(t, store.SaveRecord(&multiRec2))
+
+	require.NoError(t, store.SaveOrderTransaction(&storage.OrderTransaction{
+		RunID:         runID1,
+		OrderID:       "ORD-MULTI",
+		TransactionID: "txn-pending",
+		Role:          "matched",
+		Amount:        -55.00,
+	}))
+	require.NoError(t, store.RetargetOrderTransaction("txn-pending", &storage.OrderTransaction{
+		RunID:         runID2,
+		OrderID:       "ORD-MULTI",
+		TransactionID: "txn-posted",
+		Role:          "posted_replacement",
+		Amount:        -55.00,
+		CategoryID:    "cat-groc",
+		CategoryName:  "Groceries",
+		Notes:         "posted",
+	}))
+
+	// 3. Amazon refund-group match_diagnostics_json round-trip.
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		RunID:                runID2,
+		OrderID:              "AMZ-REFUND-1",
+		Provider:             "amazon",
+		OrderDate:            now,
+		ProcessedAt:          now,
+		OrderTotal:           -12.50,
+		Status:               "success",
+		MatchDiagnosticsJSON: `{"refund_group_id":"amazon-refund-group:grp1","member_order_ids":["AMZ-1","AMZ-2"]}`,
+	}))
+
+	// 4. Legacy row with corrupt JSON in order_fees_json, match_diagnostics_json, and multi_delivery_data, and no attempts/transactions.
+	_, err = store.DB().Exec(`
+		INSERT INTO processing_records (
+			order_id, provider, order_date, processed_at,
+			order_total, order_subtotal, order_tax, order_tip, transaction_amount,
+			split_count, status, item_count, match_confidence, dry_run,
+			order_fees_json, match_diagnostics_json, multi_delivery_data, raw_order_json
+		) VALUES (
+			'ORD-CORRUPT-SQL', 'costco', '2026-12-12', '2026-12-12 18:00:00',
+			30.00, 27.00, 3.00, 0, -30.00,
+			0, 'success', 0, 1.0, 0,
+			'{corrupt-fees', '{corrupt-diag', '{corrupt-md', '{"raw":"corrupt-secret"}'
+		)
+	`)
+	require.NoError(t, err)
+
+	t.Run("GET /api/orders returns enriched metadata without transactions, attempts, or raw_order_json", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/orders")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(body), "must-not-appear")
+		assert.NotContains(t, string(body), "secret-payload")
+		assert.NotContains(t, string(body), "corrupt-secret")
+		assert.NotContains(t, string(body), `"raw_order_json"`)
+
+		var rawList struct {
+			Orders []map[string]any `json:"orders"`
+		}
+		require.NoError(t, json.Unmarshal(body, &rawList))
+		for _, o := range rawList.Orders {
+			assert.NotContains(t, o, "transactions")
+			assert.NotContains(t, o, "attempts")
+		}
+
+		var list dto.OrderListResponse
+		require.NoError(t, json.Unmarshal(body, &list))
+		byID := make(map[string]dto.OrderResponse, len(list.Orders))
+		for _, o := range list.Orders {
+			byID[o.OrderID] = o
+		}
+
+		single := byID["ORD-SINGLE"]
+		assert.Equal(t, "cat-groc", single.CategoryID)
+		assert.Equal(t, "Groceries", single.CategoryName)
+		assert.Equal(t, "Groceries: Organic Eggs", single.MonarchNotes)
+
+		multi := byID["ORD-MULTI"]
+		require.Len(t, multi.Items, 2)
+		assert.Equal(t, "cat-groc", multi.Items[0].CategoryID)
+		assert.Equal(t, "cache", multi.Items[0].Source)
+		assert.Equal(t, 0.65, multi.Items[0].Confidence)
+		assert.True(t, multi.Items[0].NeedsReview)
+		assert.Equal(t, "llm", multi.Items[0].CacheSource)
+		assert.True(t, multi.Items[1].Unmapped)
+		require.Len(t, multi.Splits, 1)
+		require.Len(t, multi.Splits[0].Items, 1)
+		assert.Equal(t, "llm", multi.Splits[0].Items[0].CacheSource)
+		assert.True(t, multi.Splits[0].Items[0].NeedsReview)
+		assert.JSONEq(t, `{"driver_tip":5.00,"delivery_fee":4.99}`, string(multi.OrderFees))
+		require.NotNil(t, multi.MultiDeliveryData)
+		assert.Equal(t, "txn-posted", multi.MultiDeliveryData.ConsolidatedTransactionID)
+
+		refund := byID["AMZ-REFUND-1"]
+		assert.JSONEq(t, `{"refund_group_id":"amazon-refund-group:grp1","member_order_ids":["AMZ-1","AMZ-2"]}`, string(refund.MatchDiagnostics))
+
+		corrupt := byID["ORD-CORRUPT-SQL"]
+		assert.Empty(t, corrupt.OrderFees)
+		assert.Empty(t, corrupt.MatchDiagnostics)
+		assert.Nil(t, corrupt.MultiDeliveryData)
+	})
+
+	t.Run("GET /api/orders/{id} returns transactions (active + superseded) and attempts with run_id & created_at", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/orders/ORD-MULTI")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(body), "secret-payload")
+		assert.NotContains(t, string(body), `"raw_order_json"`)
+
+		var detail dto.OrderDetailResponse
+		require.NoError(t, json.Unmarshal(body, &detail))
+		assert.Equal(t, "ORD-MULTI", detail.OrderID)
+		assert.Equal(t, "txn-posted", detail.TransactionID)
+		require.Len(t, detail.Transactions, 2)
+		assert.Equal(t, "txn-pending", detail.Transactions[0].TransactionID)
+		assert.NotEmpty(t, detail.Transactions[0].SupersededAt)
+		assert.Equal(t, "txn-posted", detail.Transactions[1].TransactionID)
+		assert.Empty(t, detail.Transactions[1].SupersededAt)
+		assert.Equal(t, "Groceries", detail.Transactions[1].CategoryName)
+
+		require.Len(t, detail.Attempts, 2)
+		assert.Equal(t, runID1, detail.Attempts[0].RunID)
+		assert.Equal(t, "provisional", detail.Attempts[0].Status)
+		assert.NotEmpty(t, detail.Attempts[0].CreatedAt)
+		assert.Equal(t, runID2, detail.Attempts[1].RunID)
+		assert.Equal(t, "success", detail.Attempts[1].Status)
+		assert.NotEmpty(t, detail.Attempts[1].CreatedAt)
+	})
+
+	t.Run("GET /api/orders/{id} with corrupt legacy JSON and no transactions/attempts returns 200 with [] slices", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/orders/ORD-CORRUPT-SQL")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Contains(t, string(body), `"transactions":[]`)
+		assert.Contains(t, string(body), `"attempts":[]`)
+
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(body, &raw))
+		assert.NotContains(t, raw, "order_fees")
+		assert.NotContains(t, raw, "match_diagnostics")
+		assert.NotContains(t, raw, "multi_delivery_data")
+		assert.NotContains(t, raw, "raw_order_json")
+	})
+}

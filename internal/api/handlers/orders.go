@@ -1,7 +1,11 @@
 package handlers
 
 import (
+	"encoding/json"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -80,11 +84,33 @@ func (h *OrdersHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	response := toOrderResponse(record)
+	txns, err := h.repo.GetOrderTransactions(orderID)
+	if err != nil {
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return
+	}
+
+	attempts, err := h.repo.GetAttemptsByOrderID(orderID)
+	if err != nil {
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return
+	}
+
+	response := dto.OrderDetailResponse{
+		OrderResponse: toOrderResponse(record),
+		Transactions:  make([]dto.OrderTransactionResponse, 0, len(txns)),
+		Attempts:      make([]dto.OrderAttemptResponse, 0, len(attempts)),
+	}
+	for _, txn := range txns {
+		response.Transactions = append(response.Transactions, toOrderTransactionResponse(txn))
+	}
+	for _, attempt := range attempts {
+		response.Attempts = append(response.Attempts, toOrderAttemptResponse(attempt))
+	}
+
 	h.WriteJSON(w, http.StatusOK, response)
 }
 
-// toOrderResponse converts a storage record to an API response.
 func toOrderResponse(record *storage.ProcessingRecord) dto.OrderResponse {
 	response := dto.OrderResponse{
 		OrderID:           record.OrderID,
@@ -103,18 +129,18 @@ func toOrderResponse(record *storage.ProcessingRecord) dto.OrderResponse {
 		SplitCount:        record.SplitCount,
 		MatchConfidence:   record.MatchConfidence,
 		DryRun:            record.DryRun,
+		CategoryID:        record.CategoryID,
+		CategoryName:      record.CategoryName,
+		MonarchNotes:      record.MonarchNotes,
+		MultiDeliveryData: toMultiDeliveryResponse(record),
+		OrderFees:         rawJSONOrNil(record.OrderFeesJSON),
+		MatchDiagnostics:  rawJSONOrNil(record.MatchDiagnosticsJSON),
 		Items:             make([]dto.ItemResponse, 0, len(record.Items)),
 		Splits:            make([]dto.SplitResponse, 0, len(record.Splits)),
 	}
 
 	for _, item := range record.Items {
-		response.Items = append(response.Items, dto.ItemResponse{
-			Name:       item.Name,
-			Quantity:   item.Quantity,
-			UnitPrice:  item.UnitPrice,
-			TotalPrice: item.TotalPrice,
-			Category:   item.Category,
-		})
+		response.Items = append(response.Items, toItemResponse(item))
 	}
 
 	for _, split := range record.Splits {
@@ -126,16 +152,81 @@ func toOrderResponse(record *storage.ProcessingRecord) dto.OrderResponse {
 			Items:        make([]dto.ItemResponse, 0, len(split.Items)),
 		}
 		for _, item := range split.Items {
-			splitResp.Items = append(splitResp.Items, dto.ItemResponse{
-				Name:       item.Name,
-				Quantity:   item.Quantity,
-				UnitPrice:  item.UnitPrice,
-				TotalPrice: item.TotalPrice,
-				Category:   item.Category,
-			})
+			splitResp.Items = append(splitResp.Items, toItemResponse(item))
 		}
 		response.Splits = append(response.Splits, splitResp)
 	}
 
 	return response
+}
+
+func toItemResponse(item storage.OrderItem) dto.ItemResponse {
+	return dto.ItemResponse{
+		Name:        item.Name,
+		Quantity:    item.Quantity,
+		UnitPrice:   item.UnitPrice,
+		TotalPrice:  item.TotalPrice,
+		Category:    item.Category,
+		CategoryID:  item.CategoryID,
+		Source:      item.Source,
+		Confidence:  item.Confidence,
+		Unmapped:    item.Unmapped,
+		NeedsReview: item.NeedsReview,
+		CacheSource: item.CacheSource,
+	}
+}
+
+func toMultiDeliveryResponse(record *storage.ProcessingRecord) *dto.MultiDeliveryResponse {
+	trimmed := strings.TrimSpace(record.MultiDeliveryData)
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	info, err := record.GetMultiDeliveryInfo()
+	if err != nil || info == nil {
+		return nil
+	}
+	return &dto.MultiDeliveryResponse{
+		IsMultiDelivery:           info.IsMultiDelivery,
+		ChargeCount:               info.ChargeCount,
+		OriginalTransactionIDs:    slices.Clone(info.OriginalTransactionIDs),
+		ChargeAmounts:             slices.Clone(info.ChargeAmounts),
+		ConsolidatedTransactionID: info.ConsolidatedTransactionID,
+		UnfinishedMerge:           info.UnfinishedMerge,
+		UndeletedTransactionIDs:   slices.Clone(info.UndeletedTransactionIDs),
+		UndeletedAmounts:          maps.Clone(info.UndeletedAmounts),
+		MergedTotal:               info.MergedTotal,
+	}
+}
+
+func rawJSONOrNil(raw string) json.RawMessage {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" || !json.Valid([]byte(trimmed)) {
+		return nil
+	}
+	return json.RawMessage(trimmed)
+}
+
+func toOrderTransactionResponse(txn storage.OrderTransaction) dto.OrderTransactionResponse {
+	return dto.OrderTransactionResponse{
+		ID:            txn.ID,
+		RunID:         txn.RunID,
+		OrderID:       txn.OrderID,
+		TransactionID: txn.TransactionID,
+		Role:          txn.Role,
+		Amount:        txn.Amount,
+		CategoryID:    txn.CategoryID,
+		CategoryName:  txn.CategoryName,
+		Notes:         txn.Notes,
+		ObservedAt:    txn.ObservedAt,
+		SupersededAt:  txn.SupersededAt,
+	}
+}
+
+func toOrderAttemptResponse(attempt storage.ProcessingAttempt) dto.OrderAttemptResponse {
+	return dto.OrderAttemptResponse{
+		ID:            attempt.ID,
+		RunID:         attempt.RunID,
+		CreatedAt:     attempt.CreatedAt,
+		OrderResponse: toOrderResponse(&attempt.ProcessingRecord),
+	}
 }

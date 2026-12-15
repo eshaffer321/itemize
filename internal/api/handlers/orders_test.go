@@ -3,6 +3,7 @@ package handlers_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -369,5 +370,316 @@ func TestOrdersHandler_UTCTimestampSerialization(t *testing.T) {
 		assert.Equal(t, "2026-12-13T19:45:30Z", byID["ORDER-IST"].ProcessedAt)
 		assert.Equal(t, "2026-12-14", byID["ORDER-IST"].OrderDate)
 		assert.Equal(t, "0001-01-01T00:00:00Z", byID["ORDER-ZERO"].ProcessedAt)
+	})
+}
+
+type ordersSpyRepo struct {
+	storage.Repository
+	getTxnsErr        error
+	getAttemptsErr    error
+	getTxnsCalls      int
+	getAttemptsCalls  int
+	returnNilTxns     bool
+	returnNilAttempts bool
+}
+
+func (r *ordersSpyRepo) GetOrderTransactions(orderID string) ([]storage.OrderTransaction, error) {
+	r.getTxnsCalls++
+	if r.getTxnsErr != nil {
+		return nil, r.getTxnsErr
+	}
+	if r.returnNilTxns {
+		return nil, nil
+	}
+	return r.Repository.GetOrderTransactions(orderID)
+}
+
+func (r *ordersSpyRepo) GetAttemptsByOrderID(orderID string) ([]storage.ProcessingAttempt, error) {
+	r.getAttemptsCalls++
+	if r.getAttemptsErr != nil {
+		return nil, r.getAttemptsErr
+	}
+	if r.returnNilAttempts {
+		return nil, nil
+	}
+	return r.Repository.GetAttemptsByOrderID(orderID)
+}
+
+func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
+	t.Run("List returns enriched order/item/split metadata without transactions, attempts, or raw_order_json", func(t *testing.T) {
+		mockRepo := storage.NewMockRepository()
+		rec := &storage.ProcessingRecord{
+			OrderID:              "ORD-RICH",
+			Provider:             "walmart",
+			TransactionID:        "txn-1",
+			OrderDate:            time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+			ProcessedAt:          time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+			OrderTotal:           42.50,
+			Status:               "success",
+			CategoryID:           "cat-groc",
+			CategoryName:         "Groceries",
+			MonarchNotes:         "Groceries: Organic Milk",
+			OrderFeesJSON:        `{"delivery_fee":4.99}`,
+			MatchDiagnosticsJSON: `{"refund_group_id":"amazon-refund-group:g1","member_order_ids":["A1","A2"]}`,
+			RawOrderJSON:         `{"secret":"must-never-leak"}`,
+			Items: []storage.OrderItem{
+				{
+					Name:        "Organic Milk",
+					Quantity:    1,
+					UnitPrice:   5.99,
+					TotalPrice:  5.99,
+					Category:    "Groceries",
+					CategoryID:  "cat-groc",
+					Source:      "cache",
+					Confidence:  0.88,
+					Unmapped:    false,
+					NeedsReview: true,
+					CacheSource: "llm",
+				},
+			},
+			Splits: []storage.SplitDetail{
+				{
+					CategoryID:   "cat-groc",
+					CategoryName: "Groceries",
+					Amount:       -42.50,
+					Notes:        "Groceries: Organic Milk",
+					Items: []storage.OrderItem{
+						{
+							Name:        "Mystery Item",
+							Quantity:    1,
+							UnitPrice:   10.00,
+							TotalPrice:  10.00,
+							Source:      "none",
+							Unmapped:    true,
+							NeedsReview: true,
+						},
+					},
+				},
+			},
+		}
+		require.NoError(t, rec.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{
+			IsMultiDelivery:           true,
+			ChargeCount:               2,
+			OriginalTransactionIDs:    []string{"tx-a", "tx-b"},
+			ChargeAmounts:             []float64{-20.00, -22.50},
+			ConsolidatedTransactionID: "txn-1",
+			UnfinishedMerge:           false,
+			UndeletedAmounts:          map[string]float64{"tx-b": -22.50},
+			MergedTotal:               -42.50,
+		}))
+		mockRepo.AddRecord(rec)
+
+		spy := &ordersSpyRepo{Repository: mockRepo}
+		handler := handlers.NewOrdersHandler(spy)
+
+		httpRec := httptest.NewRecorder()
+		handler.List(httpRec, httptest.NewRequest(http.MethodGet, "/api/orders", nil))
+		require.Equal(t, http.StatusOK, httpRec.Code)
+		assert.Equal(t, 0, spy.getTxnsCalls, "List must not query order_transactions (avoid N+1)")
+		assert.Equal(t, 0, spy.getAttemptsCalls, "List must not query processing_attempts (avoid N+1)")
+		assert.NotContains(t, httpRec.Body.String(), "must-never-leak")
+		assert.NotContains(t, httpRec.Body.String(), `"raw_order_json"`)
+
+		var rawList struct {
+			Orders []map[string]any `json:"orders"`
+		}
+		require.NoError(t, json.Unmarshal(httpRec.Body.Bytes(), &rawList))
+		require.Len(t, rawList.Orders, 1)
+		assert.NotContains(t, rawList.Orders[0], "transactions")
+		assert.NotContains(t, rawList.Orders[0], "attempts")
+
+		var resp dto.OrderListResponse
+		require.NoError(t, json.Unmarshal(httpRec.Body.Bytes(), &resp))
+		require.Len(t, resp.Orders, 1)
+		got := resp.Orders[0]
+		assert.Equal(t, "cat-groc", got.CategoryID)
+		assert.Equal(t, "Groceries", got.CategoryName)
+		assert.Equal(t, "Groceries: Organic Milk", got.MonarchNotes)
+		require.NotNil(t, got.MultiDeliveryData)
+		assert.True(t, got.MultiDeliveryData.IsMultiDelivery)
+		assert.Equal(t, 2, got.MultiDeliveryData.ChargeCount)
+		assert.Equal(t, []string{"tx-a", "tx-b"}, got.MultiDeliveryData.OriginalTransactionIDs)
+		assert.Equal(t, []float64{-20.00, -22.50}, got.MultiDeliveryData.ChargeAmounts)
+		assert.Equal(t, "txn-1", got.MultiDeliveryData.ConsolidatedTransactionID)
+		assert.Equal(t, map[string]float64{"tx-b": -22.50}, got.MultiDeliveryData.UndeletedAmounts)
+		assert.JSONEq(t, `{"delivery_fee":4.99}`, string(got.OrderFees))
+		assert.JSONEq(t, `{"refund_group_id":"amazon-refund-group:g1","member_order_ids":["A1","A2"]}`, string(got.MatchDiagnostics))
+
+		require.Len(t, got.Items, 1)
+		assert.Equal(t, dto.ItemResponse{
+			Name:        "Organic Milk",
+			Quantity:    1,
+			UnitPrice:   5.99,
+			TotalPrice:  5.99,
+			Category:    "Groceries",
+			CategoryID:  "cat-groc",
+			Source:      "cache",
+			Confidence:  0.88,
+			NeedsReview: true,
+			CacheSource: "llm",
+		}, got.Items[0])
+
+		require.Len(t, got.Splits, 1)
+		require.Len(t, got.Splits[0].Items, 1)
+		assert.Equal(t, dto.ItemResponse{
+			Name:        "Mystery Item",
+			Quantity:    1,
+			UnitPrice:   10.00,
+			TotalPrice:  10.00,
+			Source:      "none",
+			Unmapped:    true,
+			NeedsReview: true,
+		}, got.Splits[0].Items[0])
+	})
+
+	t.Run("Get returns transactions (including superseded_at), attempts, and empty [] when nil", func(t *testing.T) {
+		mockRepo := storage.NewMockRepository()
+		require.NoError(t, mockRepo.SaveRecord(&storage.ProcessingRecord{
+			ID:           11,
+			RunID:        7,
+			OrderID:      "ORD-HIST",
+			Provider:     "amazon",
+			OrderDate:    time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+			ProcessedAt:  time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC),
+			Status:       "success",
+			RawOrderJSON: `{"hidden":"secret"}`,
+		}))
+		require.NoError(t, mockRepo.SaveOrderTransaction(&storage.OrderTransaction{
+			ID:            1,
+			RunID:         7,
+			OrderID:       "ORD-HIST",
+			TransactionID: "txn-old",
+			Role:          "matched",
+			Amount:        -25.00,
+			ObservedAt:    "2026-12-11T14:00:00Z",
+			SupersededAt:  "2026-12-12T10:00:00Z",
+		}))
+		require.NoError(t, mockRepo.SaveOrderTransaction(&storage.OrderTransaction{
+			ID:            2,
+			RunID:         8,
+			OrderID:       "ORD-HIST",
+			TransactionID: "txn-new",
+			Role:          "posted_replacement",
+			Amount:        -25.00,
+			CategoryID:    "cat-1",
+			CategoryName:  "Shopping",
+			Notes:         "replaced pending",
+			ObservedAt:    "2026-12-12T10:00:00Z",
+		}))
+
+		handler := handlers.NewOrdersHandler(mockRepo)
+		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-HIST", nil)
+		req = req.WithContext(setChiURLParam(req.Context(), "id", "ORD-HIST"))
+		httpRec := httptest.NewRecorder()
+		handler.Get(httpRec, req)
+
+		require.Equal(t, http.StatusOK, httpRec.Code)
+		assert.NotContains(t, httpRec.Body.String(), "hidden")
+
+		var detail dto.OrderDetailResponse
+		require.NoError(t, json.Unmarshal(httpRec.Body.Bytes(), &detail))
+		assert.Equal(t, "ORD-HIST", detail.OrderID)
+		require.Len(t, detail.Transactions, 2)
+		assert.Equal(t, "txn-old", detail.Transactions[0].TransactionID)
+		assert.Equal(t, "2026-12-12T10:00:00Z", detail.Transactions[0].SupersededAt)
+		assert.Equal(t, "txn-new", detail.Transactions[1].TransactionID)
+		assert.Equal(t, "", detail.Transactions[1].SupersededAt)
+		assert.Equal(t, "Shopping", detail.Transactions[1].CategoryName)
+
+		require.Len(t, detail.Attempts, 1)
+		assert.Equal(t, int64(11), detail.Attempts[0].ID)
+		assert.Equal(t, int64(7), detail.Attempts[0].RunID)
+		assert.Equal(t, "ORD-HIST", detail.Attempts[0].OrderID)
+
+		// Order with nil transactions/attempts returns [] rather than null.
+		spy := &ordersSpyRepo{
+			Repository:        mockRepo,
+			returnNilTxns:     true,
+			returnNilAttempts: true,
+		}
+		handlerEmpty := handlers.NewOrdersHandler(spy)
+		reqEmpty := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-HIST", nil)
+		reqEmpty = reqEmpty.WithContext(setChiURLParam(reqEmpty.Context(), "id", "ORD-HIST"))
+		recEmpty := httptest.NewRecorder()
+		handlerEmpty.Get(recEmpty, reqEmpty)
+
+		require.Equal(t, http.StatusOK, recEmpty.Code)
+		assert.Contains(t, recEmpty.Body.String(), `"transactions":[]`)
+		assert.Contains(t, recEmpty.Body.String(), `"attempts":[]`)
+	})
+
+	t.Run("Get omits corrupt or literal null JSON columns while still returning 200", func(t *testing.T) {
+		mockRepo := storage.NewMockRepository()
+		mockRepo.AddRecord(&storage.ProcessingRecord{
+			OrderID:              "ORD-CORRUPT",
+			Provider:             "costco",
+			OrderDate:            time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+			ProcessedAt:          time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+			Status:               "success",
+			OrderFeesJSON:        "{corrupt-fees",
+			MatchDiagnosticsJSON: "  null  ",
+			MultiDeliveryData:    "{corrupt-md",
+		})
+		mockRepo.AddRecord(&storage.ProcessingRecord{
+			OrderID:              "ORD-NULL-MD",
+			Provider:             "costco",
+			OrderDate:            time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+			ProcessedAt:          time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC),
+			Status:               "success",
+			OrderFeesJSON:        "null",
+			MatchDiagnosticsJSON: "{corrupt-diag",
+			MultiDeliveryData:    "null",
+		})
+
+		handler := handlers.NewOrdersHandler(mockRepo)
+		for _, id := range []string{"ORD-CORRUPT", "ORD-NULL-MD"} {
+			req := httptest.NewRequest(http.MethodGet, "/api/orders/"+id, nil)
+			req = req.WithContext(setChiURLParam(req.Context(), "id", id))
+			httpRec := httptest.NewRecorder()
+			handler.Get(httpRec, req)
+			require.Equal(t, http.StatusOK, httpRec.Code, id)
+
+			var raw map[string]any
+			require.NoError(t, json.Unmarshal(httpRec.Body.Bytes(), &raw), id)
+			assert.NotContains(t, raw, "order_fees", id)
+			assert.NotContains(t, raw, "match_diagnostics", id)
+			assert.NotContains(t, raw, "multi_delivery_data", id)
+		}
+	})
+
+	t.Run("Get returns 500 when GetRecord, GetOrderTransactions, or GetAttemptsByOrderID fails", func(t *testing.T) {
+		baseRepo := storage.NewMockRepository()
+		baseRepo.AddRecord(&storage.ProcessingRecord{OrderID: "ORD-ERR", Provider: "walmart", Status: "success"})
+
+		t.Run("GetRecord error", func(t *testing.T) {
+			errRepo := storage.NewMockRepository()
+			errRepo.GetRecordErr = errors.New("db unavailable")
+			h := handlers.NewOrdersHandler(errRepo)
+			req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-ERR", nil)
+			req = req.WithContext(setChiURLParam(req.Context(), "id", "ORD-ERR"))
+			rec := httptest.NewRecorder()
+			h.Get(rec, req)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		})
+
+		t.Run("GetOrderTransactions error", func(t *testing.T) {
+			spy := &ordersSpyRepo{Repository: baseRepo, getTxnsErr: errors.New("txns query failed")}
+			h := handlers.NewOrdersHandler(spy)
+			req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-ERR", nil)
+			req = req.WithContext(setChiURLParam(req.Context(), "id", "ORD-ERR"))
+			rec := httptest.NewRecorder()
+			h.Get(rec, req)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		})
+
+		t.Run("GetAttemptsByOrderID error", func(t *testing.T) {
+			spy := &ordersSpyRepo{Repository: baseRepo, getAttemptsErr: errors.New("attempts query failed")}
+			h := handlers.NewOrdersHandler(spy)
+			req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-ERR", nil)
+			req = req.WithContext(setChiURLParam(req.Context(), "id", "ORD-ERR"))
+			rec := httptest.NewRecorder()
+			h.Get(rec, req)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		})
 	})
 }
