@@ -232,6 +232,12 @@ func TestBuild_SQLiteAggregationAndHomeDepotNormalization(t *testing.T) {
 		UnmatchedOpen:  1,
 		UnmatchedStale: 1,
 	}, hd.Counts)
+
+	// Filter by canonical key "homedepot" also retains the "Home Depot" sync run in SQLite.
+	hdKey, err := status.Build(store, status.Options{Provider: "homedepot", Days: 0, Now: now, IncludeUnmatched: true})
+	require.NoError(t, err)
+	require.Len(t, hdKey.LastRuns, 1)
+	assert.Equal(t, rHD, hdKey.LastRuns[0].RunID)
 }
 
 func TestLatestRunsByProvider_TieBreaksByIDAndDeduplicatesAliases(t *testing.T) {

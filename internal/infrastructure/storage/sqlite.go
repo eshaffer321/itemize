@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -1371,9 +1372,15 @@ func (s *Storage) ListSyncRuns(filters SyncRunFilters) (*SyncRunListResult, erro
 		args = append(args, *filters.DryRun)
 	}
 
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM sync_runs %s", where)
 	var totalCount int
-	if err := s.db.QueryRow(countQuery, args...).Scan(&totalCount); err != nil {
+	if err := tx.QueryRow(countQuery, args...).Scan(&totalCount); err != nil {
 		return nil, err
 	}
 
@@ -1387,7 +1394,7 @@ func (s *Storage) ListSyncRuns(filters SyncRunFilters) (*SyncRunListResult, erro
 	`, where)
 
 	queryArgs := append(append([]any(nil), args...), filters.Limit, filters.Offset)
-	rows, err := s.db.Query(query, queryArgs...)
+	rows, err := tx.Query(query, queryArgs...)
 	if err != nil {
 		return nil, err
 	}

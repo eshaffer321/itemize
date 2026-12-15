@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
@@ -124,7 +125,7 @@ func toOrderResponse(record *storage.ProcessingRecord) dto.OrderResponse {
 		OrderTip:          record.OrderTip,
 		TransactionAmount: record.TransactionAmount,
 		Status:            record.Status,
-		ErrorMessage:      record.ErrorMessage,
+		ErrorMessage:      httpsec.SanitizeDiagnosticText(record.ErrorMessage),
 		ItemCount:         record.ItemCount,
 		SplitCount:        record.SplitCount,
 		MatchConfidence:   record.MatchConfidence,

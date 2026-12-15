@@ -1579,6 +1579,14 @@ func TestSyncService_NoCacheConcurrentWithCachedJob(t *testing.T) {
 			return &syncTestProvider{name: "homedepot", displayName: "Home Depot", orders: hdOrders}, nil
 		},
 	})
+	// Registered after store.Close() so LIFO cleanup unblocks and drains all
+	// background workers before closing SQLite even on early assertion failure.
+	t.Cleanup(func() {
+		releaseAll()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
 
 	noCacheJobID, err := svc.StartSync(context.Background(), SyncRequest{
 		Provider:     "costco",
@@ -1659,14 +1667,24 @@ func TestSyncService_NoCacheConcurrentWithCachedJob(t *testing.T) {
 	assert.Equal(t, 1, milk.HitCount, "only the cached job should increment SQLite hit_count")
 
 	// 4. Shared clients remain unmutated: a subsequent no_cache=false run on costco hits SQLite cache.
+	// Retry only ErrSyncAlreadyRunning with a bounded wait because completeJob sets StatusCompleted
+	// before runSyncJob's deferred unlockProvider executes.
 	backend.onBefore = nil
-	followUpID, err := svc.StartSync(context.Background(), SyncRequest{
-		Provider:     "costco",
-		DryRun:       true,
-		NoCache:      false,
-		LookbackDays: 14,
-	})
-	require.NoError(t, err)
+	var followUpID string
+	require.Eventually(t, func() bool {
+		id, startErr := svc.StartSync(context.Background(), SyncRequest{
+			Provider:     "costco",
+			DryRun:       true,
+			NoCache:      false,
+			LookbackDays: 14,
+		})
+		if errors.Is(startErr, ErrSyncAlreadyRunning) {
+			return false
+		}
+		require.NoError(t, startErr)
+		followUpID = id
+		return true
+	}, 2*time.Second, 10*time.Millisecond)
 	followUp := waitDone(followUpID)
 	require.NotNil(t, followUp.Result)
 	assert.Equal(t, 1, followUp.Result.Sources.Cache, "shared s.clients must retain persistent SQLite cache")

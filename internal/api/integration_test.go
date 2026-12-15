@@ -1802,6 +1802,11 @@ func TestAPI_Integration_SyncNoCacheAndRunLinkage(t *testing.T) {
 			}, nil
 		},
 	})
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	}()
 
 	server := api.NewServer(api.DefaultConfig(), store, svc, mClient, nil)
 	ts := httptest.NewServer(server.Router())

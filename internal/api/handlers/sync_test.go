@@ -1032,6 +1032,11 @@ func TestSyncHandler_NoCacheEndToEndAndRunIDLinkage(t *testing.T) {
 			}, nil
 		},
 	})
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
 
 	syncHandler := NewSyncHandler(svc)
 	runsHandler := NewRunsHandler(store)

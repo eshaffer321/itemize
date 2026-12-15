@@ -534,6 +534,19 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 
 	t.Run("Get returns transactions (including superseded_at), attempts, and empty [] when nil", func(t *testing.T) {
 		mockRepo := storage.NewMockRepository()
+		// First failed attempt carries a diagnostic error containing a secret and home path;
+		// second attempt succeeds and clears processing_records.error_message, while
+		// attempt 1 remains in processing_attempts and must be sanitized on GET /api/orders/{id}.
+		require.NoError(t, mockRepo.SaveRecord(&storage.ProcessingRecord{
+			ID:           10,
+			RunID:        6,
+			OrderID:      "ORD-HIST",
+			Provider:     "amazon",
+			OrderDate:    time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC),
+			ProcessedAt:  time.Date(2026, 12, 11, 13, 0, 0, 0, time.UTC),
+			Status:       "failed",
+			ErrorMessage: "auth failed with session_id=attempt1secret reading /Users/alice/cookies.json",
+		}))
 		require.NoError(t, mockRepo.SaveRecord(&storage.ProcessingRecord{
 			ID:           11,
 			RunID:        7,
@@ -575,6 +588,8 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, httpRec.Code)
 		assert.NotContains(t, httpRec.Body.String(), "hidden")
+		assert.NotContains(t, httpRec.Body.String(), "attempt1secret")
+		assert.NotContains(t, httpRec.Body.String(), "/Users/alice")
 
 		var detail dto.OrderDetailResponse
 		require.NoError(t, json.Unmarshal(httpRec.Body.Bytes(), &detail))
@@ -586,10 +601,14 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 		assert.Equal(t, "", detail.Transactions[1].SupersededAt)
 		assert.Equal(t, "Shopping", detail.Transactions[1].CategoryName)
 
-		require.Len(t, detail.Attempts, 1)
-		assert.Equal(t, int64(11), detail.Attempts[0].ID)
-		assert.Equal(t, int64(7), detail.Attempts[0].RunID)
-		assert.Equal(t, "ORD-HIST", detail.Attempts[0].OrderID)
+		require.Len(t, detail.Attempts, 2)
+		assert.Equal(t, int64(10), detail.Attempts[0].ID)
+		assert.Equal(t, int64(6), detail.Attempts[0].RunID)
+		assert.Contains(t, detail.Attempts[0].ErrorMessage, "[redacted]")
+		assert.Contains(t, detail.Attempts[0].ErrorMessage, "~/cookies.json")
+		assert.Equal(t, int64(11), detail.Attempts[1].ID)
+		assert.Equal(t, int64(7), detail.Attempts[1].RunID)
+		assert.Equal(t, "ORD-HIST", detail.Attempts[1].OrderID)
 
 		// Order with nil transactions/attempts returns [] rather than null.
 		spy := &ordersSpyRepo{
