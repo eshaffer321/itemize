@@ -198,7 +198,9 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		providerFactory := deps.providerFactory(jobBaseLogger)
 
 		// Create sync service
-		var syncOpts []service.SyncServiceOption
+		syncOpts := []service.SyncServiceOption{
+			service.WithFixHintForError(targetFixHintForError(cfg)),
+		}
 		if deps.discoverTargets != nil {
 			syncOpts = append(syncOpts, service.WithTargetDiscoverer(deps.discoverTargets))
 		}

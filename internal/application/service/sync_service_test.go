@@ -2868,13 +2868,10 @@ func TestSyncService_StartMultiSync_CancelPreservesCompletedInFlightTargetAccoun
 
 	enteredComplete := make(chan struct{}, 1)
 	releaseComplete := make(chan struct{})
-	t.Cleanup(func() {
-		select {
-		case <-releaseComplete:
-		default:
-			close(releaseComplete)
-		}
-	})
+	var releaseOnce sync.Once
+	releaseBarrier := func() {
+		releaseOnce.Do(func() { close(releaseComplete) })
+	}
 	store := &blockingCompleteRunStorage{
 		Repository: baseStore,
 		entered:    enteredComplete,
@@ -2919,6 +2916,14 @@ func TestSyncService_StartMultiSync_CancelPreservesCompletedInFlightTargetAccoun
 	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 		return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
 	}))
+	// Registered after baseStore.Close() so LIFO cleanup releases the barrier and
+	// drains the worker before SQLite closes even on early assertion failure.
+	t.Cleanup(func() {
+		releaseBarrier()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = svc.Shutdown(shutdownCtx)
+	})
 
 	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
 	require.NoError(t, err)
@@ -2934,7 +2939,7 @@ func TestSyncService_StartMultiSync_CancelPreservesCompletedInFlightTargetAccoun
 	assert.Equal(t, "cancelled", cancelledSnap.Progress.CurrentPhase)
 
 	// Allow Costco's CompleteSyncRun to return and wait for the worker to drain.
-	close(releaseComplete)
+	releaseBarrier()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, svc.Shutdown(ctx))
@@ -2953,4 +2958,41 @@ func TestSyncService_StartMultiSync_CancelPreservesCompletedInFlightTargetAccoun
 	assert.Equal(t, 1, final.MultiResult.Targets[0].Result.ProcessedCount)
 	assert.Equal(t, 1, final.MultiResult.TotalProcessed)
 	assert.False(t, walmartCalled.Load(), "subsequent target must not run after cancellation")
+}
+
+func TestSyncService_StartMultiSync_WithFixHintForErrorOverridesDefaultHint(t *testing.T) {
+	mClient := newServiceTestMonarchClient(t, nil)
+	svc := NewSyncService(&config.Config{}, &clients.Clients{Monarch: mClient}, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return nil, errors.New("session expired (HTTP 401)")
+		},
+	},
+		WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		}),
+		WithFixHintForError(func(target targets.Target, err error) string {
+			if target.Provider == targets.ProviderWalmart && strings.Contains(err.Error(), "401") {
+				return "custom walmart remediation"
+			}
+			return ""
+		}),
+	)
+
+	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+	require.NoError(t, err)
+
+	var job *SyncJob
+	require.Eventually(t, func() bool {
+		j, getErr := svc.GetSyncJob(jobID)
+		if getErr != nil {
+			return false
+		}
+		job = j
+		return j.Status == StatusCompleted || j.Status == StatusFailed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, StatusCompleted, job.Status)
+	require.NotNil(t, job.MultiResult)
+	require.Len(t, job.MultiResult.Targets, 1)
+	assert.Equal(t, "custom walmart remediation", job.MultiResult.Targets[0].FixHint)
 }

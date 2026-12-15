@@ -387,6 +387,7 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 	})
 
 	t.Run("newProviderForAccount with ProviderAccount resolves blank Target account via config.ResolveDefaultAccount", func(t *testing.T) {
+		testenv.Isolate(t)
 		targetDir := t.TempDir()
 		t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
 
@@ -409,6 +410,9 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 		for _, provider := range targets.AllProviders {
 			assert.Contains(t, factories, provider)
 		}
+
+		hintFn := targetFixHintForError(cfg)
+		assert.Equal(t, "itemize connect costco", hintFn(targets.Target{Provider: targets.ProviderCostco}, errors.New("401")))
 	})
 
 	t.Run("defaultRunProviderSync resolves blank Target account before provider creation", func(t *testing.T) {

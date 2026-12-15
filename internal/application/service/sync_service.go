@@ -128,6 +128,10 @@ type ProviderFactory func(ctx context.Context, cfg *config.Config, account strin
 // can resolve runnable and skipped targets without importing internal/cli.
 type TargetDiscoverer func(cfg *config.Config) (targets.Discovery, error)
 
+// FixHintResolver customizes the actionable remediation hint returned for a
+// failed multi-sync target before appsync.RunMulti falls back to targets.FixCommand.
+type FixHintResolver func(target targets.Target, err error) string
+
 // SyncServiceOption configures optional dependencies on SyncService.
 type SyncServiceOption func(*SyncService)
 
@@ -139,6 +143,14 @@ func WithTargetDiscoverer(discover TargetDiscoverer) SyncServiceOption {
 	}
 }
 
+// WithFixHintForError injects a provider-specific remediation hint classifier
+// so multi-sync jobs emit the same fix hints as `itemize sync`.
+func WithFixHintForError(resolver FixHintResolver) SyncServiceOption {
+	return func(s *SyncService) {
+		s.fixHintForError = resolver
+	}
+}
+
 // SyncService manages sync operations.
 type SyncService struct {
 	cfg             *config.Config
@@ -147,6 +159,7 @@ type SyncService struct {
 	logger          *slog.Logger
 	providerFactory map[string]ProviderFactory
 	discoverTargets TargetDiscoverer
+	fixHintForError FixHintResolver
 
 	// Job management
 	jobs          map[string]*SyncJob
@@ -669,18 +682,12 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 	})
 
 	// Create provider
-	factory, ok := s.providerFactory[job.Request.Provider]
-	if !ok {
-		s.failJob(job.ID, fmt.Errorf("no factory for provider: %s", job.Request.Provider))
-		return
-	}
-
-	provider, err := factory(ctx, s.cfg, job.Request.Account, job.Request.Verbose)
+	provider, err := s.newJobProvider(ctx, job.Request.Provider, job.Request.Account, job.Request.Verbose)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			return
 		}
-		s.failJob(job.ID, fmt.Errorf("failed to create provider: %w", err))
+		s.failJob(job.ID, err)
 		return
 	}
 
@@ -689,10 +696,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 
 	// Create orchestrator (using a job-local in-memory cache when NoCache is set
 	// so shared s.clients is never mutated and concurrent jobs cannot race).
-	jobClients := s.clients
-	if job.Request.NoCache {
-		jobClients = s.clients.WithoutPersistentCache()
-	}
+	jobClients := s.jobClientsFor(job.Request.NoCache)
 	orchestrator := appsync.NewOrchestrator(provider, jobClients, s.storage, syncLogger)
 
 	// Update progress to fetching
@@ -743,6 +747,25 @@ func (s *SyncService) jobSyncLogger(verbose bool) *slog.Logger {
 	return logging.WithSystem(s.log(), "sync")
 }
 
+func (s *SyncService) newJobProvider(ctx context.Context, provider, account string, verbose bool) (providers.OrderProvider, error) {
+	factory, ok := s.providerFactory[provider]
+	if !ok {
+		return nil, fmt.Errorf("no factory for provider: %s", provider)
+	}
+	p, err := factory(ctx, s.cfg, account, verbose)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create provider: %w", err)
+	}
+	return p, nil
+}
+
+func (s *SyncService) jobClientsFor(noCache bool) *clients.Clients {
+	if noCache {
+		return s.clients.WithoutPersistentCache()
+	}
+	return s.clients
+}
+
 // runMultiSyncJob executes a multi-target sync job in a background goroutine.
 // It owns the provider mutexes and optional cross-process lock acquired by
 // StartMultiSync and releases them in reverse order on exit.
@@ -775,15 +798,15 @@ func (s *SyncService) runMultiSyncJob(
 	})
 
 	syncLogger := s.jobSyncLogger(req.Verbose)
-	jobClients := s.clients
-	if req.NoCache {
-		jobClients = s.clients.WithoutPersistentCache()
-	}
+	jobClients := s.jobClientsFor(req.NoCache)
 
 	preflightFn := func(pctx context.Context) (appsync.PreflightSummary, error) {
 		return appsync.MonarchPreflight(pctx, jobClients)
 	}
 
+	// Cumulative order-progress totals across finished targets (SkippedOrders
+	// matches single-provider Result.SkippedCount, which includes pending and
+	// unmatched orders; MultiRunResult.TotalSkipped splits those out separately).
 	var baseTotal, baseProcessed, baseSkipped, baseErrored int
 	var currentTargetTotal int
 
@@ -810,15 +833,7 @@ func (s *SyncService) runMultiSyncJob(
 			Force:   req.Force,
 			Verbose: req.Verbose,
 			CreateProvider: func(pctx context.Context, t targets.Target, account string) (providers.OrderProvider, error) {
-				factory, ok := s.providerFactory[t.Provider]
-				if !ok {
-					return nil, fmt.Errorf("no factory for provider: %s", t.Provider)
-				}
-				provider, err := factory(pctx, s.cfg, account, req.Verbose)
-				if err != nil {
-					return nil, fmt.Errorf("failed to create provider: %w", err)
-				}
-				return provider, nil
+				return s.newJobProvider(pctx, t.Provider, account, req.Verbose)
 			},
 			BeforeRun: func(_ providers.OrderProvider, _ string) {
 				s.mutateJob(job.ID, func(j *SyncJob) {
@@ -861,6 +876,7 @@ func (s *SyncService) runMultiSyncJob(
 		FailFast:            req.FailFast,
 		CookieFile:          amazonCookieFile,
 		HomeDepotCookieFile: homeDepotCookieFile,
+		FixHintForError:     s.fixHintForError,
 		OnPreflight: func(pf appsync.PreflightSummary) {
 			s.mutateJob(job.ID, func(j *SyncJob) {
 				j.MultiResult = &appsync.MultiRunResult{
@@ -913,17 +929,16 @@ func (s *SyncService) runMultiSyncJob(
 }
 
 // mutateJob runs fn on jobID under jobsMutex if the job exists and is not yet
-// in a terminal state, returning true when fn ran.
-func (s *SyncService) mutateJob(jobID string, fn func(*SyncJob)) bool {
+// in a terminal state.
+func (s *SyncService) mutateJob(jobID string, fn func(*SyncJob)) {
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
 	job, exists := s.jobs[jobID]
 	if !exists || job.Status.isTerminal() {
-		return false
+		return
 	}
 	fn(job)
-	return true
 }
 
 // recordMultiTargetOutcome records tr into job.MultiResult (even if the job
