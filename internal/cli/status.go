@@ -499,9 +499,6 @@ func formatOrderDetail(out io.Writer, detail OrderDetailReport) error {
 		_, _ = fmt.Fprint(ew, ")")
 	}
 	_, _ = fmt.Fprintln(ew)
-	if r.MatchConfidence > 0 {
-		_, _ = fmt.Fprintf(ew, "  Confidence:   %.0f%%\n", r.MatchConfidence*100)
-	}
 	if r.ErrorMessage != "" {
 		_, _ = fmt.Fprintf(ew, "  Reason:       %s\n", r.ErrorMessage)
 	}

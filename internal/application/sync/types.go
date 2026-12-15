@@ -132,12 +132,8 @@ func NewOrchestrator(
 		}
 	}
 
-	// Create matcher with standard config (reused across all orders)
-	matcherConfig := matcher.Config{
-		AmountTolerance: 0.01,
-		DateTolerance:   5,
-	}
-	transactionMatcher := matcher.NewMatcher(matcherConfig)
+	// One matcher with the default window, shared by every handler and order.
+	transactionMatcher := matcher.NewMatcher(matcher.DefaultConfig())
 
 	// Create consolidator (if clients available)
 	var consolidator *Consolidator

@@ -1416,7 +1416,7 @@ func TestClaims_RefundCreditOfThisRunIsKept(t *testing.T) {
 	f := newClaimFixture(t)
 	f.orch.claims = NewTransactionClaims()
 	credit := &monarch.Transaction{ID: "CREDIT", Amount: 20}
-	f.orch.recordSuccessWithResult(f.order("A", 0), &monarch.Transaction{ID: "TX", Amount: -110}, nil, 1, false,
+	f.orch.recordSuccessWithResult(f.order("A", 0), &monarch.Transaction{ID: "TX", Amount: -110}, nil, false,
 		&handlers.ProcessResult{Transaction: &monarch.Transaction{ID: "TX"}, Refunds: []handlers.RefundProcessResult{{Transaction: credit}}}, nil)
 	f.orch.claims.settle(map[string]bool{"TX": true, "CREDIT": true}, true, true, "A")
 	f.orch.claims.settle(map[string]bool{"TX": true}, true, false, "A")

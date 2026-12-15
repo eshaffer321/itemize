@@ -128,11 +128,7 @@ func (m *processOrderTestMonarch) SetTransactionTags(ctx context.Context, id str
 func createTestOrchestrator(t *testing.T) *Orchestrator {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 
-	matcherCfg := matcher.Config{
-		AmountTolerance: 0.01,
-		DateTolerance:   5,
-	}
-	transactionMatcher := matcher.NewMatcher(matcherCfg)
+	transactionMatcher := matcher.NewMatcher(matcher.DefaultConfig())
 
 	// Create a real splitter with a mock categorizer
 	mockCat := &mockCategorizer{categoryID: "groceries", categoryName: "Groceries"}

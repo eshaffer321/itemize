@@ -131,10 +131,45 @@ func TestMatcher_DateTolerance(t *testing.T) {
 	// Act
 	result, err := matcher.FindMatch(order, transactions, usedIDs)
 
-	// Assert - Should match one (picks closest)
+	// Assert - both candidates are 3 days away, so the first one listed wins.
 	require.NoError(t, err)
-	assert.NotNil(t, result)
-	assert.True(t, result.Transaction.ID == "tx1" || result.Transaction.ID == "tx2")
+	require.NotNil(t, result)
+	assert.Equal(t, "tx1", result.Transaction.ID)
+	assert.InDelta(t, 3.0, result.DateDiff, 0.0001)
+}
+
+// The window is inclusive: a charge exactly 5 days from the order matches, one
+// that is a minute further out does not. FindMatch and FindUniqueMatch share
+// the window, so both are checked.
+func TestMatcher_DateToleranceBoundary(t *testing.T) {
+	orderDate := time.Date(2025, 10, 10, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "order1", date: orderDate, total: 100.00}
+
+	tests := []struct {
+		name      string
+		txnDate   time.Time
+		wantMatch bool
+	}{
+		{"exactly 5 days after", orderDate.AddDate(0, 0, 5), true},
+		{"exactly 5 days before", orderDate.AddDate(0, 0, -5), true},
+		{"5 days and 1 minute after", orderDate.AddDate(0, 0, 5).Add(time.Minute), false},
+		{"5 days and 1 minute before", orderDate.AddDate(0, 0, -5).Add(-time.Minute), false},
+	}
+
+	for _, tt := range tests {
+		t.Run("FindMatch/"+tt.name, func(t *testing.T) {
+			m := NewMatcher(DefaultConfig())
+			result, err := m.FindMatch(order, []*monarch.Transaction{makeTransaction("tx", -100.00, tt.txnDate)}, map[string]bool{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMatch, result != nil)
+		})
+		t.Run("FindUniqueMatch/"+tt.name, func(t *testing.T) {
+			m := NewMatcher(DefaultConfig())
+			result, err := m.FindUniqueMatch(order, []*monarch.Transaction{makeTransaction("tx", -100.00, tt.txnDate)}, map[string]bool{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantMatch, result != nil)
+		})
+	}
 }
 
 func TestMatcher_BeyondDateTolerance_NoMatch(t *testing.T) {
@@ -320,6 +355,26 @@ func TestMatcher_CustomConfig(t *testing.T) {
 	// Assert - Should NOT match with tighter tolerance
 	require.NoError(t, err)
 	assert.Nil(t, result)
+}
+
+func TestMatcher_CustomConfig_DateTolerance(t *testing.T) {
+	matcher := NewMatcher(Config{AmountTolerance: 0.01, DateTolerance: 2})
+	orderDate := time.Date(2025, 10, 10, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "order1", date: orderDate, total: 100.00}
+
+	// Exact amount, but 3 days out: inside the default window, outside this one.
+	result, err := matcher.FindMatch(order, []*monarch.Transaction{
+		makeTransaction("tx1", -100.00, orderDate.AddDate(0, 0, 3)),
+	}, map[string]bool{})
+	require.NoError(t, err)
+	assert.Nil(t, result)
+
+	result, err = matcher.FindMatch(order, []*monarch.Transaction{
+		makeTransaction("tx2", -100.00, orderDate.AddDate(0, 0, 2)),
+	}, map[string]bool{})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "tx2", result.Transaction.ID)
 }
 
 func TestMatcher_CostcoReturns(t *testing.T) {
