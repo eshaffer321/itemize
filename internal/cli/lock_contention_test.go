@@ -22,6 +22,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -97,14 +98,8 @@ func TestCLILockHelperProcess(t *testing.T) {
 }
 
 func TestCLI_CrossProcessLockContention(t *testing.T) {
+	testenv.Isolate(t)
 	t.Setenv("ITEMIZE_NO_TELEMETRY", "1")
-	t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
-	t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "credentials.json"))
-	t.Setenv("MONARCH_COOKIE", "")
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("OPENAI_APIKEY", "")
-	t.Setenv("ANTHROPIC_API_KEY", "")
-	t.Setenv("CLAUDE_API_KEY", "")
 
 	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
 	store, err := storage.NewStorage(dbPath)

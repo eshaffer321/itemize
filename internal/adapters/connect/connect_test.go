@@ -25,6 +25,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -117,16 +118,8 @@ func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
-func setTestHome(t *testing.T) string {
-	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	return home
-}
-
 func TestMonarchConnector_CookieFilteringHostCheckRetryShadowAndPaste(t *testing.T) {
-	setTestHome(t)
+	testenv.Isolate(t)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	t.Run("RFC 6265 specificity dedup drops app.monarch.com, non-matching paths, and expired cookies", func(t *testing.T) {
@@ -364,7 +357,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("headless mode fails fast on /ap/signin without waiting for timeout", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		profileDir := filepath.Join(home, "existing-profile")
 		require.NoError(t, os.MkdirAll(profileDir, 0o700))
 
@@ -399,7 +392,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("end-to-end Amazon connect filters cookies, validates, saves 0600 snapshot, and Disconnect preserves Chrome profile", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 
 		sess := newFakeBrowserSession(
 			browserauth.BrowserVersion{
@@ -606,7 +599,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 		}
 
 		// Persistent browser validation failure exhausts retries and leaves prior cookie intact.
-		setTestHome(t)
+		testenv.Isolate(t)
 		t.Setenv("MONARCH_COOKIE", "")
 		store := newTestCredStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
@@ -644,7 +637,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("Amazon auth check error, skip validation, legacy cookies.json warning, path expansion, and browser close", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 
 		// Create legacy ~/.amazon-go/cookies.json to verify shadow warning and Status discovery.
 		legacyDir := filepath.Join(home, ".amazon-go")
@@ -804,7 +797,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("cfg CookieFile does not hijack named accounts, serializes shared explicit file, and Status/Disconnect stay consistent", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		customCookie := filepath.Join(t.TempDir(), "configured-amazon.json")
 		cfg := &config.Config{
 			Providers: config.ProvidersConfig{
@@ -932,7 +925,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("tilde cookie_file, expired refreshed cookies, terminal transport errors, skip-auth-check, and cross-process leases", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 
 		// 1. Tilde-prefixed cfg.Providers.Amazon.CookieFile expands consistently across Connect, Status, and Disconnect.
 		cfgTilde := &config.Config{
@@ -1224,7 +1217,7 @@ func TestAmazonConnector_FingerprintHeadlessFailFastHardenedSaveAndDisconnect(t 
 	})
 
 	t.Run("headless mode succeeds when authenticated Orders tab coexists with stale sign-in tab", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		profileDir := filepath.Join(home, "profile-two-tabs")
 		require.NoError(t, os.MkdirAll(profileDir, 0o700))
 		destFile := filepath.Join(t.TempDir(), "headless.json")
@@ -1368,7 +1361,7 @@ func (f *fallbackCleanupStore) Set(ctx context.Context, rec credentials.Record) 
 }
 
 func TestMonarchConnector_FallbackCleanupWarningCommitsKeyringSession(t *testing.T) {
-	setTestHome(t)
+	testenv.Isolate(t)
 	t.Setenv("MONARCH_COOKIE", "")
 
 	base := newTestCredStore(t)

@@ -24,6 +24,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 type stubLLMClient struct {
@@ -64,7 +65,7 @@ func (s *structuralLLMClient) CheckOffline() (string, error) {
 
 func TestSelectBackend_ExplicitProviders(t *testing.T) {
 	t.Run("openai with key", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:      config.OpenAIConfig{APIKey: "sk-test", Model: "gpt-test"},
 			Categorizer: config.CategorizerConfig{Provider: "openai"},
@@ -87,7 +88,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 	})
 
 	t.Run("openai with custom base URL and no key", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:      config.OpenAIConfig{BaseURL: "http://user:pass@localhost:11434/v1/?token=abc", Model: "llama3.2"},
 			Categorizer: config.CategorizerConfig{Provider: "openai"},
@@ -103,7 +104,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 	})
 
 	t.Run("openai missing key returns actionable error and fix hint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "openai"},
 		}
@@ -115,7 +116,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 	})
 
 	t.Run("anthropic with key", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			Anthropic:   config.AnthropicConfig{APIKey: "sk-ant-test"},
 			Categorizer: config.CategorizerConfig{Provider: "anthropic"},
@@ -133,7 +134,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 	})
 
 	t.Run("anthropic missing key returns actionable error and fix hint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "anthropic"},
 		}
@@ -145,7 +146,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 	})
 
 	t.Run("claude-cli offline check passes when binary exists and fails when missing", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfgMissing := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "  Claude-CLI  "},
 			ClaudeCLI:   config.ClaudeCLIConfig{Binary: filepath.Join(t.TempDir(), "missing-claude")},
@@ -179,7 +180,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 	})
 
 	t.Run("unknown provider preserves telemetry error phrase and lists valid providers", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "unknown-provider"},
 		}
@@ -196,7 +197,7 @@ func TestSelectBackend_ExplicitProviders(t *testing.T) {
 
 func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 	t.Run("empty config returns no LLM API key configured", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		backend, warnings, fixHint, err := SelectBackend(nil, discardLogger())
 		require.Error(t, err)
 		assert.Nil(t, backend)
@@ -206,7 +207,7 @@ func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 	})
 
 	t.Run("invalid OPENAI_BASE_URL without API key surfaces exact validation error on auto-detect", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI: config.OpenAIConfig{BaseURL: "localhost:11434/v1"},
 		}
@@ -219,7 +220,7 @@ func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 	})
 
 	t.Run("default OpenAI base URL without key does not claim openai is configured", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:    config.OpenAIConfig{BaseURL: "https://api.openai.com/v1/"},
 			Anthropic: config.AnthropicConfig{APIKey: "sk-ant-only"},
@@ -238,7 +239,7 @@ func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 	})
 
 	t.Run("openai and anthropic keys emit exact bothKeysWarningMsg", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:    config.OpenAIConfig{APIKey: "sk-open"},
 			Anthropic: config.AnthropicConfig{APIKey: "sk-ant"},
@@ -250,7 +251,7 @@ func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 	})
 
 	t.Run("custom base URL and anthropic key emit exact baseURLAndAnthropicWarningMsg", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:    config.OpenAIConfig{BaseURL: "http://localhost:11434/v1"},
 			Anthropic: config.AnthropicConfig{APIKey: "sk-ant"},
@@ -262,7 +263,7 @@ func TestSelectBackend_AutoDetectAndCollisions(t *testing.T) {
 	})
 
 	t.Run("generic multi-provider auto-detect collision warning", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		specs := []BackendSpec{
 			{
 				Name:         "jev",
@@ -369,7 +370,7 @@ func TestChatDiagnosticBackend_StructuralDelegationAndRetries(t *testing.T) {
 
 func TestCategorizerFixHint_AndBackendHealthCheck(t *testing.T) {
 	t.Run("CategorizerFixHint covers all branches", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		assert.Contains(t, CategorizerFixHint(nil), "OPENAI_API_KEY")
 		assert.Contains(t, CategorizerFixHint(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "openai"},
@@ -392,7 +393,7 @@ func TestCategorizerFixHint_AndBackendHealthCheck(t *testing.T) {
 	})
 
 	t.Run("SelectBackend HealthCheck verifies custom OpenAI endpoint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/v1/models", r.URL.Path)
 			w.WriteHeader(http.StatusOK)
@@ -414,7 +415,7 @@ func TestCategorizerFixHint_AndBackendHealthCheck(t *testing.T) {
 
 func TestSelectBackend_OpenAIDecisions(t *testing.T) {
 	t.Run("explicit openai-decisions with key uses default model and 0.46 threshold", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			OpenAI:      config.OpenAIConfig{APIKey: "sk-test", Model: "gpt-4o-mini"},
 			Categorizer: config.CategorizerConfig{Provider: "openai-decisions"},
@@ -437,7 +438,7 @@ func TestSelectBackend_OpenAIDecisions(t *testing.T) {
 	})
 
 	t.Run("explicit_review false switches DefaultReviewThreshold to 0.70 and custom base URL honors OPENAI_DECISIONS_MODEL", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("OPENAI_DECISIONS_MODEL", "custom-decisions-model")
 		explicitFalse := false
 		cfg := &config.Config{
@@ -462,7 +463,7 @@ func TestSelectBackend_OpenAIDecisions(t *testing.T) {
 	})
 
 	t.Run("missing key returns actionable error and fixHint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "openai-decisions"},
 		}
@@ -474,7 +475,7 @@ func TestSelectBackend_OpenAIDecisions(t *testing.T) {
 	})
 
 	t.Run("invalid ReviewThreshold fails SelectBackend", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		bad := 1.5
 		cfg := &config.Config{
 			OpenAI:      config.OpenAIConfig{APIKey: "sk-test"},
@@ -498,7 +499,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	}
 
 	t.Run("auth store fallback works when env and config are empty", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAnthropic,
@@ -515,7 +516,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("active store provider takes precedence over other stored credentials", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -536,7 +537,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("config.yaml overrides auth store", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAnthropic,
@@ -560,7 +561,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("env overrides config.yaml and auth store", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -585,7 +586,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("SelectBackendWithStore matches SelectBackend signature", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -600,7 +601,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("auto-detect ranks env above config.yaml across different providers", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("ANTHROPIC_API_KEY", "sk-ant-env")
 		cfg := &config.Config{
 			OpenAI: config.OpenAIConfig{APIKey: "sk-openai-yaml"},
@@ -614,7 +615,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("explicit openai with standard YAML URL and stored API key reports auth_store", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -632,7 +633,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("store keyless endpoint + anthropic key emits baseURLAndAnthropicWarningMsg", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -652,7 +653,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("unreadable credential store surfaces error instead of no-key error", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		badFile := filepath.Join(t.TempDir(), "corrupt-credentials.json")
 		require.NoError(t, os.WriteFile(badFile, []byte("{not-json"), 0o600))
 		badStore := credentials.NewStore(credentials.StoreOptions{
@@ -667,7 +668,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("explicit provider preserves URL validation error even when optional store is unreadable", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		badFile := filepath.Join(t.TempDir(), "corrupt-credentials.json")
 		require.NoError(t, os.WriteFile(badFile, []byte("{not-json"), 0o600))
 		badStore := credentials.NewStore(credentials.StoreOptions{
@@ -685,7 +686,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("auto-detect env OpenAI uses saved model fallback but ignores stored BaseURL", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -708,7 +709,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("auto-detect env Anthropic uses saved model fallback", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAnthropic,
@@ -726,7 +727,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("auto-detect does not let OPENAI_BASE_URL + saved OpenAI key outrank env ANTHROPIC_API_KEY", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -744,7 +745,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("auto-detect keyless env OPENAI_BASE_URL still ranks env when store has no OpenAI key", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
 		cfg := &config.Config{
@@ -758,7 +759,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("saved OpenAI key is scoped to its associated endpoint and not leaked to mismatched custom endpoints", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -822,7 +823,7 @@ func TestSelectBackendWithStore_Precedence(t *testing.T) {
 	})
 
 	t.Run("openai-decisions ignores stored chat Model fallback on default endpoint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenAI,
@@ -851,7 +852,7 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 	}
 
 	t.Run("explicit chatgpt without stored session returns actionable error and fixHint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "chatgpt"},
@@ -864,7 +865,7 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 	})
 
 	t.Run("auto-detects chatgpt from auth store and respects CHATGPT_MODEL > config.yaml > Record.Model", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider:     credentials.ProviderChatGPT,
@@ -904,7 +905,7 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 	})
 
 	t.Run("env/config openai or anthropic outranks chatgpt in auth store", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider:    credentials.ProviderChatGPT,
@@ -925,7 +926,7 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 	})
 
 	t.Run("SIWCClient inside resolved backend unwraps storeSnapshot so refreshed tokens persist", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider:     credentials.ProviderChatGPT,
@@ -956,7 +957,7 @@ func TestResolveBackendWithStore_ChatGPT(t *testing.T) {
 	})
 
 	t.Run("unwrapStore, effectiveCredentialSource, and Build without store for chatgpt", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		assert.Equal(t, store, unwrapStore(store))
 		assert.Equal(t, CredentialSourceAuthStore, effectiveCredentialSource(providerChatGPT, &config.Config{}, store))
@@ -989,7 +990,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 			{provider: "lmstudio", expectedURL: "http://localhost:1234/v1"},
 		} {
 			t.Run(tc.provider, func(t *testing.T) {
-				clearLLMEnv(t)
+				testenv.Isolate(t)
 				t.Setenv("OPENAI_API_KEY", "sk-unrelated-cloud-key")
 				t.Setenv("OPENAI_MODEL", "llama3.2:latest")
 				t.Setenv("CATEGORIZER_PROVIDER", tc.provider)
@@ -1011,7 +1012,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	t.Run("explicit ollama or lmstudio without model or store returns actionable error without network", func(t *testing.T) {
 		for _, provider := range []string{"ollama", "lmstudio"} {
 			t.Run(provider, func(t *testing.T) {
-				clearLLMEnv(t)
+				testenv.Isolate(t)
 				t.Setenv("CATEGORIZER_PROVIDER", provider)
 
 				// Synthesize LoadFromEnv()-style config with default gpt-6-luna and FromConfigFile=false.
@@ -1027,7 +1028,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	})
 
 	t.Run("explicit OPENAI_BASE_URL and cfg.OpenAI.BaseURL override default and saved endpoints for local providers", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 
 		var authHeader atomic.Value
@@ -1074,7 +1075,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	})
 
 	t.Run("stored KindLocal record activates via SetActive and follows OPENAI_MODEL > config.yaml > Record.Model", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 
 		var requestCount atomic.Int32
@@ -1148,7 +1149,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	})
 
 	t.Run("stored local record never overrides explicit env or config API keys", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderLMStudio,
@@ -1175,7 +1176,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	})
 
 	t.Run("stored local record with invalid BaseURL surfaces saved endpoint error without raw URL", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOllama,
@@ -1193,7 +1194,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	})
 
 	t.Run("explicit local provider surfaces credential store read errors even when OPENAI_MODEL is set", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("CATEGORIZER_PROVIDER", "ollama")
 		t.Setenv("OPENAI_MODEL", "llama3.2:latest")
 
@@ -1211,7 +1212,7 @@ func TestResolveBackendWithStore_LocalBackends(t *testing.T) {
 	})
 
 	t.Run("Build without store and effectiveCredentialSource for local providers", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		assert.Equal(t, CredentialSourceConfig, effectiveCredentialSource(providerLMStudio, &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "lmstudio"},
 			OpenAI:      config.OpenAIConfig{Model: "local-model"},
@@ -1242,7 +1243,7 @@ func TestResolveBackendWithStore_OpenRouter(t *testing.T) {
 	}
 
 	t.Run("explicit openrouter without key returns actionable error and fixHint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "openrouter"},
@@ -1256,7 +1257,7 @@ func TestResolveBackendWithStore_OpenRouter(t *testing.T) {
 	})
 
 	t.Run("enforces env > config.yaml > store key precedence and OPENROUTER_MODEL > config.yaml > Record.Model > openrouter/free", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenRouter,
@@ -1326,7 +1327,7 @@ func TestResolveBackendWithStore_OpenRouter(t *testing.T) {
 	})
 
 	t.Run("auto-detect ranks openrouter after openai, anthropic, and chatgpt", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderOpenRouter,
@@ -1363,7 +1364,7 @@ func TestResolveBackendWithStore_OpenRouter(t *testing.T) {
 	})
 
 	t.Run("spec IsConfigured, Build without store, and OnlineDetail/OnlineWarnings delegation", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		spec, ok := findBackendSpec(backendSpecs, providerOpenRouter)
 		require.True(t, ok)
 		assert.False(t, spec.IsConfigured(&config.Config{}))
@@ -1394,7 +1395,7 @@ func TestSelectBackend_Gemini(t *testing.T) {
 	}
 
 	t.Run("explicit gemini without key returns actionable error and fixHint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "gemini"},
@@ -1408,7 +1409,7 @@ func TestSelectBackend_Gemini(t *testing.T) {
 	})
 
 	t.Run("enforces env > config.yaml > store key precedence and GEMINI_MODEL > config.yaml > Record.Model > gemini-3.5-flash-lite", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderGemini,
@@ -1478,7 +1479,7 @@ func TestSelectBackend_Gemini(t *testing.T) {
 	})
 
 	t.Run("rejects unencrypted remote Record.BaseURL for stored gemini key", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderGemini,
@@ -1498,7 +1499,7 @@ func TestSelectBackend_Gemini(t *testing.T) {
 	})
 
 	t.Run("auto-detect ranks env GEMINI_API_KEY above store credentials and below env OPENROUTER/ANTHROPIC/OPENAI", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderGemini,
@@ -1543,7 +1544,7 @@ func TestSelectBackend_Gemini(t *testing.T) {
 	})
 
 	t.Run("spec IsConfigured and Build without store work cleanly", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		spec, ok := findBackendSpec(backendSpecs, providerGemini)
 		require.True(t, ok)
 		assert.False(t, spec.IsConfigured(&config.Config{}))
@@ -1572,7 +1573,7 @@ func TestBackendSpecs_AllHaveBuild(t *testing.T) {
 
 func TestResolveBackendWithStore_ClaudeCLISource(t *testing.T) {
 	t.Run("resolves env source when CATEGORIZER_PROVIDER=claude-cli is set in env", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("CATEGORIZER_PROVIDER", "claude-cli")
 
 		res, err := ResolveBackendWithStore(&config.Config{}, nil, discardLogger())
@@ -1583,7 +1584,7 @@ func TestResolveBackendWithStore_ClaudeCLISource(t *testing.T) {
 	})
 
 	t.Run("resolves config source when claude-cli is configured only in config", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfg := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
 		}
@@ -1605,7 +1606,7 @@ func TestResolveBackendWithStore_ClaudeCLISource(t *testing.T) {
 			{name: "CLAUDE_CLI_MODEL", envVar: "CLAUDE_CLI_MODEL", val: "claude-sonnet-4-5"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				clearLLMEnv(t)
+				testenv.Isolate(t)
 				t.Setenv(tc.envVar, tc.val)
 				cfg := &config.Config{
 					Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
@@ -1621,7 +1622,7 @@ func TestResolveBackendWithStore_ClaudeCLISource(t *testing.T) {
 	})
 
 	t.Run("spec.Build handles nil config cleanly", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		spec, ok := findBackendSpec(backendSpecs, providerClaudeCLI)
 		require.True(t, ok)
 
@@ -1636,7 +1637,7 @@ func TestResolveBackendWithStore_ClaudeCLISource(t *testing.T) {
 
 func TestResolveRecordBackend(t *testing.T) {
 	t.Run("ignores live process env vars when resolving candidate record", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("OPENAI_API_KEY", "sk-live-env-should-not-leak")
 		t.Setenv("OPENAI_MODEL", "gpt-env-override")
 		t.Setenv("OPENAI_BASE_URL", "https://env.example.com/v1")
@@ -1665,7 +1666,7 @@ func TestResolveRecordBackend(t *testing.T) {
 	})
 
 	t.Run("constructs openai, openrouter, gemini, ollama, and lmstudio backends strictly from record", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("OPENAI_API_KEY", "sk-unrelated-env")
 
 		oaRes, err := ResolveRecordBackend(credentials.Record{
@@ -1725,7 +1726,7 @@ func TestResolveRecordBackend(t *testing.T) {
 	})
 
 	t.Run("validates missing keys, invalid URLs, missing local models, and unsupported providers", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		for _, tc := range []struct {
 			name    string
 			rec     credentials.Record
@@ -1752,7 +1753,7 @@ func TestResolveRecordBackend(t *testing.T) {
 	})
 
 	t.Run("anthropic store record honors BaseURL consistently across SelectBackendWithStore and ResolveRecordBackend", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		var healthHits atomic.Int32
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/models" {
@@ -1919,7 +1920,7 @@ func TestInspectRecordShadow_AndCollectOverrides(t *testing.T) {
 	})
 
 	t.Run("InspectRecordShadow detects URL query/escaped-path differences and auto-detect OPENAI_BASE_URL shadowing", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := credentials.NewStore(credentials.StoreOptions{
 			Keyring:    credentials.NewMemoryKeyring(),
 			FilePath:   filepath.Join(t.TempDir(), "credentials.json"),
@@ -1972,7 +1973,7 @@ func TestInspectRecordShadow_AndCollectOverrides(t *testing.T) {
 }
 
 func TestDefaultNoLLMHints_LeadWithInit(t *testing.T) {
-	clearLLMEnv(t)
+	testenv.Isolate(t)
 	_, _, fixHint, err := SelectBackend(nil, discardLogger())
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrNoLLMConfigured)
@@ -1993,7 +1994,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 	}
 
 	t.Run("explicit agy-cli checks offline binary existence and reports actionable fixHint", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		cfgMissing := &config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "  Agy-CLI  "},
 			AgyCLI:      config.AgyCLIConfig{Binary: filepath.Join(t.TempDir(), "missing-agy")},
@@ -2028,7 +2029,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 	})
 
 	t.Run("credentials store active KindCLI record activates agy-cli without passive auto-detect", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAgyCLI,
@@ -2075,7 +2076,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 	})
 
 	t.Run("enforces AGY_CLI_MODEL > agy_cli.model > Record.Model > default and effectiveCredentialSource", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAgyCLI,
@@ -2119,7 +2120,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 	})
 
 	t.Run("env and config auto-detect win over active store agy-cli", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		store := newStore(t)
 		require.NoError(t, store.Set(t.Context(), credentials.Record{
 			Provider: credentials.ProviderAgyCLI,
@@ -2142,7 +2143,7 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 	})
 
 	t.Run("explicit agy-cli propagates credential store read errors and Build works without store", func(t *testing.T) {
-		clearLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("CATEGORIZER_PROVIDER", "agy-cli")
 
 		brokenCreds := filepath.Join(t.TempDir(), "broken.json")

@@ -25,12 +25,14 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	t.Helper()
+	testenv.Isolate(t)
 
 	deps := RouterDeps{
 		LoadConfig: func() *config.Config {
@@ -1564,7 +1566,7 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 	})
 
 	t.Run("sync and single-provider populate SyncMeta feature and backend flags", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("MONARCH_SYNC_TAG", "")
 
 		cfg := &config.Config{
@@ -1652,7 +1654,7 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 }
 
 func TestBuildSyncTelemetryMeta(t *testing.T) {
-	clearCLIAuthLLMEnv(t)
+	testenv.Isolate(t)
 
 	t.Run("nil config falls back cleanly", func(t *testing.T) {
 		meta := buildSyncTelemetryMeta(nil, "single", "walmart", "", SyncFlags{})

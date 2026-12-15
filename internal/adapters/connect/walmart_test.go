@@ -17,13 +17,14 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestWalmartConnector_BrowserFlowHarvestsValidatesAndPersistsAtomic0600(t *testing.T) {
-	home := setTestHome(t)
+	home := testenv.Isolate(t)
 	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
 	future := float64(now.Add(24 * time.Hour).Unix())
 	expired := float64(now.Add(-1 * time.Hour).Unix())
@@ -197,7 +198,7 @@ func TestWalmartConnector_BrowserFlowHarvestsValidatesAndPersistsAtomic0600(t *t
 
 func TestWalmartConnector_ValidationRetryResetAndFailure(t *testing.T) {
 	t.Run("resets failedAttempts when cookies change and succeeds once session settles", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
 		future := float64(now.Add(24 * time.Hour).Unix())
 
@@ -255,7 +256,7 @@ func TestWalmartConnector_ValidationRetryResetAndFailure(t *testing.T) {
 	})
 
 	t.Run("fails after maxWalmartValRetries preserving ErrBotChallenge and existing cookies.json", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		existingPath := filepath.Join(home, ".walmart-api", "cookies.json")
 		existingContent := []byte("{\"cookies\":{\"CID\":{\"value\":\"existing-good\"}}}\n")
 		require.NoError(t, os.MkdirAll(filepath.Dir(existingPath), 0o700))
@@ -314,7 +315,7 @@ func TestWalmartConnector_ValidationRetryResetAndFailure(t *testing.T) {
 
 func TestWalmartConnector_BrowserClosureCancellationAndUnsupportedOS(t *testing.T) {
 	t.Run("browser closed mid-login returns ErrBrowserClosed", func(t *testing.T) {
-		_ = setTestHome(t)
+		_ = testenv.Isolate(t)
 		fakeSess := newFakeBrowserSession(
 			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
 			fakePollStep{closeNow: true},
@@ -336,7 +337,7 @@ func TestWalmartConnector_BrowserClosureCancellationAndUnsupportedOS(t *testing.
 	})
 
 	t.Run("transport closed stops polling immediately", func(t *testing.T) {
-		_ = setTestHome(t)
+		_ = testenv.Isolate(t)
 		fakeSess := newFakeBrowserSession(
 			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
 			fakePollStep{targetsErr: browserauth.ErrTransportClosed},
@@ -358,7 +359,7 @@ func TestWalmartConnector_BrowserClosureCancellationAndUnsupportedOS(t *testing.
 	})
 
 	t.Run("unsupported OS points user to walmart -paste fallback", func(t *testing.T) {
-		_ = setTestHome(t)
+		_ = testenv.Isolate(t)
 		conn := NewWalmartConnector(discardLogger())
 		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
 			return nil, browserauth.ErrBrowserUnsupported
@@ -376,7 +377,7 @@ func TestWalmartConnector_BrowserClosureCancellationAndUnsupportedOS(t *testing.
 	})
 
 	t.Run("aborted commit never writes cookies.json", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		conn := NewWalmartConnector(discardLogger())
 		conn.validateSnapshot = func(_ context.Context, _ *walmartCookieSnapshot) (int, error) {
 			return 1, nil
@@ -402,7 +403,7 @@ func TestWalmartConnector_PasteParsingAndValidation(t *testing.T) {
 	validHash := "0d0e73dcfbe4c7a4cb6c8ce929e5b9a8b3e731e4bac81969eed76dbdab28b0d2"
 
 	t.Run("DevTools multiline Copy as cURL with -b, allowlisted headers, and getOrder hash", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		curlCmd := "curl 'https://www.walmart.com/orchestra/orders/graphql/getOrder/" + validHash + "?variables=%7B%7D' \\\n" +
 			"  -H 'accept: application/json' \\\n" +
 			"  -H 'authorization: Bearer never-save-me' \\\n" +
@@ -521,7 +522,7 @@ func TestWalmartConnector_PasteParsingAndValidation(t *testing.T) {
 	})
 
 	t.Run("paste cancellation returns ctx.Err and failed validation preserves pre-existing cookies.json", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		existingPath := filepath.Join(home, ".walmart-api", "cookies.json")
 		existingContent := []byte("{\"cookies\":{\"CID\":{\"value\":\"keep-existing\"}}}\n")
 		require.NoError(t, os.MkdirAll(filepath.Dir(existingPath), 0o700))
@@ -621,7 +622,7 @@ func TestWalmartConnector_AccountValidationSymlinkSafetyAndLeases(t *testing.T) 
 	})
 
 	t.Run("Disconnect returns ErrNotConnected without creating missing parent directory", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		walmartDir := filepath.Join(home, ".walmart-api")
 		conn := NewWalmartConnector(discardLogger())
 
@@ -636,7 +637,7 @@ func TestWalmartConnector_AccountValidationSymlinkSafetyAndLeases(t *testing.T) 
 		if runtime.GOOS == "windows" {
 			t.Skip("POSIX symlinks not portable on Windows")
 		}
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		walmartDir := filepath.Join(home, ".walmart-api")
 		require.NoError(t, os.MkdirAll(walmartDir, 0o700))
 
@@ -720,7 +721,7 @@ func TestWalmartConnector_AccountValidationSymlinkSafetyAndLeases(t *testing.T) 
 	})
 
 	t.Run("cross-process lease blocks concurrent connect and disconnect", func(t *testing.T) {
-		home := setTestHome(t)
+		home := testenv.Isolate(t)
 		cookiePath := filepath.Join(home, ".walmart-api", "cookies.json")
 		require.NoError(t, os.MkdirAll(filepath.Dir(cookiePath), 0o700))
 		require.NoError(t, os.WriteFile(cookiePath, []byte(`{"cookies":{}}`), 0o600))
@@ -853,7 +854,7 @@ func TestWalmartHelpers_PlatformFingerprintAndLiveTransportValidation(t *testing
 	})
 
 	t.Run("inner validation timeout maps to non-expired failure in connect.Service while outer flow timeout returns DeadlineExceeded", func(t *testing.T) {
-		_ = setTestHome(t)
+		_ = testenv.Isolate(t)
 		origTransport := http.DefaultTransport
 		http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			<-req.Context().Done()

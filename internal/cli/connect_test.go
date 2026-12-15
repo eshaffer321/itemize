@@ -23,6 +23,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -61,6 +62,7 @@ func (c *cliStubConnector) Disconnect(ctx context.Context, account string) (*app
 }
 
 func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *testing.T) {
+	testenv.Isolate(t)
 	t.Run("connect -json routes OnStatus to stderr and emits one clean JSON doc on stdout", func(t *testing.T) {
 		svc := appconnect.NewService(nil)
 		svc.Register(&cliStubConnector{

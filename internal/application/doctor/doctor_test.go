@@ -15,6 +15,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -379,6 +380,7 @@ func TestRun_StorageCheckReportsPendingAndWarnsOnStaleUnmatched(t *testing.T) {
 }
 
 func TestRun_ZeroAPIKeyLLMDisplayAndFixHints(t *testing.T) {
+	testenv.Isolate(t)
 	filter, err := targets.ParseFilter("categorizer", "", true)
 	require.NoError(t, err)
 

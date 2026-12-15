@@ -89,6 +89,47 @@ jobs:
         run: go mod download
 
       - name: Run tests with coverage
+        # Canary values for the live-state env vars testenv.Isolate handles
+        # (internal/testutil/testenv): a test that reads them instead of
+        # isolating sees a fake login or an unwritable path and fails.
+        env:
+          ITEMIZE_DISABLE_KEYCHAIN: "0"
+          ITEMIZE_CREDENTIALS_FILE: /nonexistent/itemize-canary/credentials.json
+          ITEMIZE_AUTH_DIR: /nonexistent/itemize-canary/auth
+          ITEMIZE_TARGET_DIR: /nonexistent/itemize-canary/target
+          ITEMIZE_TARGET_DUMP_DIR: /nonexistent/itemize-canary/target-dump
+          ITEMIZE_OWNERS_FILE: /nonexistent/itemize-canary/owners.yaml
+          ITEMIZE_TELEMETRY_ID_FILE: /nonexistent/itemize-canary/telemetry_id
+          AMAZON_COOKIE_FILE: /nonexistent/itemize-canary/amazon-cookies.json
+          HOMEDEPOT_COOKIE_FILE: /nonexistent/itemize-canary/homedepot-cookies.json
+          COSTCO_TEST_CONFIG_PATH: /nonexistent/itemize-canary/costco
+          MONARCH_DB_PATH: /nonexistent/itemize-canary/monarch_sync.db
+          MONARCH_COOKIE: session_id=ci-canary; csrftoken=ci-canary
+          ITEMIZE_API_TOKEN: ci-canary-api-token
+          OPENAI_API_KEY: ci-canary-openai
+          OPENAI_APIKEY: ci-canary-openai
+          OPENROUTER_API_KEY: ci-canary-openrouter
+          ANTHROPIC_API_KEY: ci-canary-anthropic
+          CLAUDE_API_KEY: ci-canary-anthropic
+          GEMINI_API_KEY: ci-canary-gemini
+          CATEGORIZER_PROVIDER: claude-cli
+          CATEGORIZER_REVIEW_THRESHOLD: "0.99"
+          CATEGORIZER_EXPLICIT_REVIEW: "false"
+          OPENAI_BASE_URL: http://127.0.0.1:1/ci-canary
+          OPENAI_MODEL: ci-canary-model
+          OPENAI_DECISIONS_MODEL: ci-canary-model
+          CHATGPT_MODEL: ci-canary-model
+          OPENROUTER_MODEL: ci-canary-model
+          ANTHROPIC_MODEL: ci-canary-model
+          GEMINI_MODEL: ci-canary-model
+          CLAUDE_CLI_BINARY: /nonexistent/itemize-canary/claude
+          CLAUDE_CLI_MODEL: ci-canary-model
+          AGY_CLI_BINARY: /nonexistent/itemize-canary/agy
+          AGY_CLI_MODEL: ci-canary-model
+          AMAZON_ACCOUNT_NAME: ci-canary
+          TARGET_ACCOUNT_NAME: ci-canary
+          COSTCO_EMAIL: ci-canary@example.invalid
+          ITEMIZE_TELEMETRY_DEV: "1"
         run: |
           go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
           go tool cover -func=coverage.txt

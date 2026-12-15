@@ -66,6 +66,8 @@ internal/
 │   │   └── migrations/          # Embedded SQL and Go goose schema migrations
 │   └── telemetry/               # Anonymous PostHog usage events and scrubbed Sentry error reporting
 ├── cli/                         # CLI command router, flag parsing, provider wiring, human & JSON output
+├── testutil/
+│   └── testenv/                 # Test-only: Isolate(t) shields tests from live logins, keychain, config, and the sync DB
 └── version/                     # Build version/commit/date metadata
 ```
 

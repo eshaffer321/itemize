@@ -12,6 +12,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -348,6 +349,7 @@ func TestRunCacheCommand_ListConfidenceAndReviewStatus(t *testing.T) {
 }
 
 func TestResolveCacheReviewThreshold(t *testing.T) {
+	testenv.Isolate(t)
 	floatPtr := func(v float64) *float64 { return &v }
 
 	t.Run("nil config falls back to LowConfidenceThreshold", func(t *testing.T) {

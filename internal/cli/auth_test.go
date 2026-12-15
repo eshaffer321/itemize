@@ -16,6 +16,7 @@ import (
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,26 +50,9 @@ func (f *fakeCLIAuthProvider) StartLogin(_ context.Context, _ authsvc.LoginOptio
 }
 func (f *fakeCLIAuthProvider) Validate(context.Context, *credentials.Record) error { return nil }
 
-func clearCLIAuthLLMEnv(t *testing.T) {
-	t.Helper()
-	for _, k := range []string{
-		"OPENAI_API_KEY", "OPENAI_APIKEY", "OPENAI_BASE_URL", "OPENAI_MODEL", "OPENAI_DECISIONS_MODEL",
-		"CHATGPT_MODEL",
-		"OPENROUTER_API_KEY", "OPENROUTER_MODEL",
-		"ANTHROPIC_API_KEY", "CLAUDE_API_KEY", "ANTHROPIC_MODEL",
-		"GEMINI_API_KEY", "GEMINI_MODEL",
-		"CATEGORIZER_PROVIDER", "CLAUDE_CLI_BINARY", "CLAUDE_CLI_MODEL",
-		"AGY_CLI_BINARY", "AGY_CLI_MODEL",
-	} {
-		t.Setenv(k, "")
-	}
-	t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
-	t.Setenv("ITEMIZE_CREDENTIALS_FILE", filepath.Join(t.TempDir(), "nonexistent.json"))
-}
-
 func TestRunAuthCommand_StatusStoresAndRedaction(t *testing.T) {
 	t.Run("reports keyring store and redacted credentials in text and json", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		kr := credentials.NewMemoryKeyring()
 		store := credentials.NewStore(credentials.StoreOptions{
 			Keyring:  kr,
@@ -110,7 +94,7 @@ func TestRunAuthCommand_StatusStoresAndRedaction(t *testing.T) {
 	})
 
 	t.Run("reports file store and exact path when keyring fails", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		kr := credentials.NewMemoryKeyring()
 		kr.SetGetErr(errors.New("no dbus secret service"))
 		kr.SetSetErr(errors.New("no dbus secret service"))
@@ -149,7 +133,7 @@ func TestRunAuthCommand_StatusStoresAndRedaction(t *testing.T) {
 }
 
 func TestRunAuthCommand_LoginLogoutAndFlagPlacement(t *testing.T) {
-	clearCLIAuthLLMEnv(t)
+	testenv.Isolate(t)
 	store := credentials.NewStore(credentials.StoreOptions{
 		Keyring:  credentials.NewMemoryKeyring(),
 		FilePath: filepath.Join(t.TempDir(), "creds.json"),
@@ -254,7 +238,7 @@ func TestRunAuthCommand_LoginLogoutAndFlagPlacement(t *testing.T) {
 	assert.Contains(t, err.Error(), "stdout broken")
 
 	// auth status -json strips URL paths from effective_backend.endpoint so path-embedded secrets are not leaked.
-	clearCLIAuthLLMEnv(t)
+	testenv.Isolate(t)
 	t.Setenv("OPENAI_BASE_URL", "https://proxy.example:8443/v1/SECRET_PATH_TOKEN")
 	out.Reset()
 	errOut.Reset()
@@ -266,7 +250,7 @@ func TestRunAuthCommand_LoginLogoutAndFlagPlacement(t *testing.T) {
 }
 
 func TestRunAuthCommand_OpenRouterGuidanceAndJSON(t *testing.T) {
-	clearCLIAuthLLMEnv(t)
+	testenv.Isolate(t)
 	store := credentials.NewStore(credentials.StoreOptions{
 		Keyring:  credentials.NewMemoryKeyring(),
 		FilePath: filepath.Join(t.TempDir(), "creds.json"),
@@ -315,7 +299,7 @@ func TestRunAuthCommand_OpenRouterGuidanceAndJSON(t *testing.T) {
 }
 
 func TestRunAuthCommand_StatusGeminiRedaction(t *testing.T) {
-	clearCLIAuthLLMEnv(t)
+	testenv.Isolate(t)
 	store := credentials.NewStore(credentials.StoreOptions{
 		Keyring:  credentials.NewMemoryKeyring(),
 		FilePath: filepath.Join(t.TempDir(), "creds.json"),
@@ -351,7 +335,7 @@ func TestRunAuthCommand_StatusGeminiRedaction(t *testing.T) {
 }
 
 func TestRunAuthCommand_StatusErrNoLLMConfiguredSuppression(t *testing.T) {
-	clearCLIAuthLLMEnv(t)
+	testenv.Isolate(t)
 	store := credentials.NewStore(credentials.StoreOptions{
 		Keyring:  credentials.NewMemoryKeyring(),
 		FilePath: filepath.Join(t.TempDir(), "creds.json"),

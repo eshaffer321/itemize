@@ -22,14 +22,14 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func newTestInitStoreAndService(t *testing.T) (credentials.Store, *authsvc.Service) {
 	t.Helper()
-	clearCLIAuthLLMEnv(t)
-	t.Setenv("MONARCH_COOKIE", "")
+	testenv.Isolate(t)
 	store := credentials.NewStore(credentials.StoreOptions{
 		Keyring:  credentials.NewMemoryKeyring(),
 		FilePath: filepath.Join(t.TempDir(), "credentials.json"),
@@ -666,7 +666,7 @@ func TestRunInitCommand_ShadowWarningsAndNextSteps(t *testing.T) {
 
 func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 	t.Run("RunInitWithConfig handles help, usage error, and non-TTY cleanly", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		var out, errOut bytes.Buffer
 
 		res, err := RunInitWithConfig(t.Context(), &config.Config{}, nil, []string{"-h"}, strings.NewReader(""), &out, &errOut)
@@ -685,7 +685,7 @@ func TestRunInitCommand_AdditionalPathsAndHelpers(t *testing.T) {
 	})
 
 	t.Run("RunInitCommand handles help, invalid flag, and nil defaults", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		var out, errOut bytes.Buffer
 		res, err := RunInitCommand(t.Context(), InitDeps{
 			In:         strings.NewReader("q\n"),

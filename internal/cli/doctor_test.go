@@ -24,6 +24,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -72,6 +73,7 @@ func TestRenderDoctorReport_HumanReadableAndNoANSIOnBuffer(t *testing.T) {
 }
 
 func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *testing.T) {
+	testenv.Isolate(t)
 	tmpDir := t.TempDir()
 	home := filepath.Join(tmpDir, "home")
 	targetDir := filepath.Join(tmpDir, "target")
@@ -81,9 +83,6 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 	t.Setenv("HOME", home)
 	t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
-	t.Setenv("COSTCO_EMAIL", "")
-	t.Setenv("MONARCH_COOKIE", "")
-	clearCLIAuthLLMEnv(t)
 
 	// Save an EXPIRED Target access token and verify doctor reports WARN without rotating or sleeping!
 	exp := time.Now().Add(-2 * time.Hour)
@@ -164,7 +163,7 @@ func TestRunDoctorCommand_OfflineAndJSONAndNeverRotatesExpiredTargetToken(t *tes
 }
 
 func TestRunDoctorCommand_ZeroAPIKeyLLMBackends(t *testing.T) {
-	clearCLIAuthLLMEnv(t)
+	testenv.Isolate(t)
 
 	t.Run("custom OPENAI_BASE_URL online and offline without API key", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -546,22 +545,9 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 		t.Skip("file-backed credential fallback is unsupported on windows")
 	}
 
-	isolateLLMAndCreds := func(t *testing.T) string {
+	isolateWithCredFile := func(t *testing.T) string {
 		t.Helper()
-		t.Setenv("OPENAI_API_KEY", "")
-		t.Setenv("OPENAI_APIKEY", "")
-		t.Setenv("OPENAI_BASE_URL", "")
-		t.Setenv("OPENAI_MODEL", "")
-		t.Setenv("OPENROUTER_API_KEY", "")
-		t.Setenv("OPENROUTER_MODEL", "")
-		t.Setenv("ANTHROPIC_API_KEY", "")
-		t.Setenv("CLAUDE_API_KEY", "")
-		t.Setenv("GEMINI_API_KEY", "")
-		t.Setenv("GEMINI_MODEL", "")
-		t.Setenv("AGY_CLI_BINARY", "")
-		t.Setenv("AGY_CLI_MODEL", "")
-		t.Setenv("CATEGORIZER_PROVIDER", "")
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
+		testenv.Isolate(t)
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
 		return credPath
@@ -582,7 +568,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	}
 
 	t.Run("offline doctor makes zero network calls even when local probe server is running", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		var probeHits atomic.Int32
 		ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -628,7 +614,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("unconfigured online doctor surfaces detected Ollama and LM Studio servers in Fix", func(t *testing.T) {
-		isolateLLMAndCreds(t)
+		isolateWithCredFile(t)
 
 		ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/api/tags", r.URL.Path)
@@ -667,7 +653,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("unconfigured online doctor shell-quotes discovered model IDs with metacharacters", func(t *testing.T) {
-		isolateLLMAndCreds(t)
+		isolateWithCredFile(t)
 
 		ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = io.WriteString(w, `{"models":[{"name":"bad$(id)'model"}]}`)
@@ -720,7 +706,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("terminal control characters in model IDs are escaped and omitted from copyable assignments", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -772,7 +758,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("configured Ollama reaching tags with models concurrently while /v1/models stalls avoids startup hint", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -813,7 +799,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("configured LM Studio warns when HealthCheck succeeds but unauthenticated model probe fails", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.RawQuery == "token=secret" {
@@ -843,7 +829,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("configured Ollama reaching tags with models but failing /v1/models avoids startup hint", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -876,7 +862,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("configured Ollama with zero models pulled fails with actionable pull hint", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -909,7 +895,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("configured LM Studio with zero models loaded fails with actionable load hint", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, "/v1/models", r.URL.Path)
@@ -936,7 +922,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("configured Ollama warns when configured model is missing and passes when present", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -987,7 +973,7 @@ func TestDoctor_LocalDiscoveryIntegration(t *testing.T) {
 	})
 
 	t.Run("configured unreachable local server fails with actionable local fix hint", func(t *testing.T) {
-		credPath := isolateLLMAndCreds(t)
+		credPath := isolateWithCredFile(t)
 
 		srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		closedURL := srv.URL
@@ -1076,7 +1062,7 @@ func TestCheckAmazonDoctor_BlockedVsSignInFixHint(t *testing.T) {
 
 func TestCheckLLMRecord(t *testing.T) {
 	t.Run("validates candidate record independently of exported OPENAI_API_KEY", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("OPENAI_API_KEY", "sk-valid-exported-key")
 
 		var seenKey atomic.Value
@@ -1112,7 +1098,7 @@ func TestCheckLLMRecord(t *testing.T) {
 	})
 
 	t.Run("validates local Ollama record via checkOnlineLLMHealth", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		var modelsJSON atomic.Value
 		modelsJSON.Store(`{"models":[{"name":"llama3.2:latest"}]}`)
 
@@ -1184,7 +1170,7 @@ func TestCheckLLMRecord(t *testing.T) {
 	})
 
 	t.Run("strict checkLLMRecord verifies configured /v1/models route, /api/show capabilities, and query-selected endpoints", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		var (
 			tagsHits     atomic.Int32
 			v1ModelsHits atomic.Int32
@@ -1328,7 +1314,7 @@ func TestCheckLLMRecord(t *testing.T) {
 	})
 
 	t.Run("strict checkLLMRecord supports query-authenticated local endpoints via HealthCheck OnlineModels", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.Path == "/v1/models" && r.URL.RawQuery == "token=secret" {
 				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"qwen"}]}`)
@@ -1349,7 +1335,7 @@ func TestCheckLLMRecord(t *testing.T) {
 	})
 
 	t.Run("strict checkLLMRecord preserves escaped path segments when probing local endpoints", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.URL.EscapedPath() == "/tenant%2Fa/v1/models" {
 				_, _ = io.WriteString(w, `{"object":"list","data":[{"id":"llama3.2:latest"}]}`)
@@ -1374,7 +1360,7 @@ func TestCheckLLMRecord(t *testing.T) {
 	})
 
 	t.Run("CheckLLM with CATEGORIZER_PROVIDER=anthropic ignores unrelated OPENAI_BASE_URL", func(t *testing.T) {
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		var emptyOllamaHits atomic.Int32
 		emptyOllama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			emptyOllamaHits.Add(1)
@@ -1411,9 +1397,8 @@ func TestDoctor_MonarchStoreIntegrationAndLLMIsolation(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("file-backed credential fallback is unsupported on windows")
 		}
-		t.Setenv("MONARCH_COOKIE", "")
+		testenv.Isolate(t)
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
 
 		store := credentials.NewFileStore(credPath)
@@ -1441,8 +1426,8 @@ func TestDoctor_MonarchStoreIntegrationAndLLMIsolation(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("file-backed credential fallback is unsupported on windows")
 		}
+		testenv.Isolate(t)
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
 		t.Setenv("MONARCH_COOKIE", "session_id=env-override; csrftoken=env")
 
@@ -1470,10 +1455,9 @@ func TestDoctor_MonarchStoreIntegrationAndLLMIsolation(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("file-backed credential fallback is unsupported on windows")
 		}
-		clearCLIAuthLLMEnv(t)
+		testenv.Isolate(t)
 		t.Setenv("OPENAI_API_KEY", "sk-env-openai")
 		credPath := filepath.Join(t.TempDir(), "credentials.json")
-		t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")
 		t.Setenv("ITEMIZE_CREDENTIALS_FILE", credPath)
 
 		store := credentials.NewFileStore(credPath)
