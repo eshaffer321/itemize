@@ -13,6 +13,7 @@ import (
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 )
 
 // ErrNonCardReceipt indicates a receipt was paid entirely with known non-card tenders
@@ -27,23 +28,27 @@ type costcoClient interface {
 
 // Provider implements the OrderProvider interface for Costco
 type Provider struct {
-	client    costcoClient
-	costcoCfg costcogo.Config
-	logger    *slog.Logger
-	rateLimit time.Duration
+	client       costcoClient
+	appCfg       *config.Config
+	newSDKClient func(costcogo.Config) costcoClient
+	logger       *slog.Logger
+	rateLimit    time.Duration
 }
 
 // NewProvider creates a Costco provider that acquires the shared cross-process
-// Costco token lease around each operation and validates the canonical token
-// file (~/.costco/tokens.json or COSTCO_TEST_CONFIG_PATH) that costco-go reads
-// and writes before initializing the SDK client.
-func NewProvider(costcoCfg costcogo.Config, logger *slog.Logger) *Provider {
+// Costco token lease around each operation, reloads both tokens.json and
+// config.json under that lease, resolves effective client settings (explicit
+// config/env > saved config > DefaultWarehouse), and initializes costco-go.
+func NewProvider(appCfg *config.Config, logger *slog.Logger) *Provider {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Provider{
-		costcoCfg: costcoCfg,
-		logger:    logger,
+		appCfg: appCfg,
+		logger: logger,
+		newSDKClient: func(cfg costcogo.Config) costcoClient {
+			return costcogo.NewClient(cfg)
+		},
 		rateLimit: 3 * time.Second, // Conservative rate limit for Costco
 	}
 }
@@ -53,6 +58,10 @@ func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
 		return p.client, func() {}, nil
 	}
 	tokenPath, err := connectadapter.DefaultCostcoTokenPath()
+	if err != nil {
+		return nil, func() {}, err
+	}
+	configPath, err := connectadapter.DefaultCostcoConfigPath()
 	if err != nil {
 		return nil, func() {}, err
 	}
@@ -72,7 +81,20 @@ func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
 		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect costco'", connectadapter.ErrCostcoTokenNotFound, tokenPath)
 	}
 
-	return costcogo.NewClient(p.costcoCfg), lease.Release, nil
+	savedConfig, err := connectadapter.LoadCostcoConfig(configPath)
+	if err != nil {
+		lease.Release()
+		return nil, func() {}, fmt.Errorf("failed to load Costco config: %w", err)
+	}
+
+	effectiveCfg := connectadapter.ResolveCostcoClientConfig(p.appCfg, savedConfig, p.logger)
+	builder := p.newSDKClient
+	if builder == nil {
+		builder = func(cfg costcogo.Config) costcoClient {
+			return costcogo.NewClient(cfg)
+		}
+	}
+	return builder(effectiveCfg), lease.Release, nil
 }
 
 func (p *Provider) log() *slog.Logger {

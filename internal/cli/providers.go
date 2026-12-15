@@ -49,34 +49,13 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 	}
 
 	costcoLogger := logging.WithSystem(base, "costco")
-	costcoConfig := resolveCostcoClientConfig(cfg, savedConfig, costcoLogger)
+	costcoConfig := connectadapter.ResolveCostcoClientConfig(cfg, savedConfig, costcoLogger)
 	hasSavedTokens := tokens != nil && (tokens.IDToken != "" || tokens.RefreshToken != "")
 	if costcoConfig.Email == "" && !hasSavedTokens {
 		return nil, fmt.Errorf("costco: %w (~/.costco/tokens.json not found; run 'itemize connect costco')", ErrProviderNotConfigured)
 	}
 
-	return costco.NewProvider(costcoConfig, costcoLogger), nil
-}
-
-func resolveCostcoClientConfig(cfg *config.Config, savedConfig *costcogo.StoredConfig, logger *slog.Logger) costcogo.Config {
-	var email, warehouse string
-	if cfg != nil {
-		warehouse = strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.WarehouseNumber, "COSTCO_WAREHOUSE"))
-	}
-	if savedConfig != nil {
-		email = strings.TrimSpace(savedConfig.Email)
-		if warehouse == "" {
-			warehouse = strings.TrimSpace(savedConfig.WarehouseNumber)
-		}
-	}
-	if cfg != nil && email == "" {
-		email = strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL"))
-	}
-	return costcogo.Config{
-		Email:           email,
-		WarehouseNumber: warehouse,
-		Logger:          logger,
-	}
+	return costco.NewProvider(cfg, costcoLogger), nil
 }
 
 // NewWalmartProvider creates a new Walmart provider with a CLI-scoped logger.

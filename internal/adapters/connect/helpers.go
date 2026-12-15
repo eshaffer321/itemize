@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -120,6 +121,16 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, errFileTooLarge
 	}
 	return data, nil
+}
+
+// encodeIndentedJSON marshals a credential/cookie snapshot as pretty-printed
+// JSON terminated with a trailing newline.
+func encodeIndentedJSON(v any) ([]byte, error) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
 }
 
 // newPrivateCookieTempDir creates a private 0700 temporary directory (on POSIX,

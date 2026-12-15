@@ -24,19 +24,20 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 const (
-	TargetCostco                  = "costco"
-	costcoOrdersURL               = "https://www.costco.com/myaccount/#/app/all/orderhistory"
-	costcoOrigin                  = "https://www.costco.com"
-	costcoSignInHost              = "signin.costco.com"
-	maxCostcoValRetries           = 3
-	costcoUnseenSignInSettlePolls = 5
-	costcoValTimeout              = 30 * time.Second
-	maxCostcoValidationBytes      = 1 << 20 // 1 MiB
-	MaxCostcoTokenFileBytes       = maxCookieSnapshotBytes
+	TargetCostco             = "costco"
+	costcoOrdersURL          = "https://www.costco.com/myaccount/#/app/all/orderhistory"
+	costcoOrigin             = "https://www.costco.com"
+	costcoSignInHost         = "signin.costco.com"
+	maxCostcoValRetries      = 3
+	costcoPollInterval       = 500 * time.Millisecond
+	costcoValTimeout         = 30 * time.Second
+	maxCostcoValidationBytes = 1 << 20 // 1 MiB
+	MaxCostcoTokenFileBytes  = maxCookieSnapshotBytes
 )
 
 var (
@@ -77,6 +78,7 @@ type CostcoConnector struct {
 	pollInterval    time.Duration
 	valTimeout      time.Duration
 	now             func() time.Time
+	renameFile      func(oldpath, newpath string) error
 }
 
 // NewCostcoConnector constructs a CostcoConnector.
@@ -87,19 +89,20 @@ func NewCostcoConnector(cfg *config.Config, logger *slog.Logger) *CostcoConnecto
 		launchBrowser:   defaultLaunchBrowser,
 		httpClient:      httpsec.NewSafeClient(costcoValTimeout, "Costco", true),
 		graphQLEndpoint: costcogo.GraphQLEndpoint,
-		pollInterval:    defaultPollInterval,
+		pollInterval:    costcoPollInterval,
 		valTimeout:      costcoValTimeout,
 		now:             time.Now,
+		renameFile:      os.Rename,
 	}
 	c.validateTokens = c.defaultValidateTokens
 	return c
 }
 
 // DefaultCostcoDir returns the Costco credential directory (~/.costco),
-// honoring COSTCO_TEST_CONFIG_PATH to match costco-go's path resolution.
+// honoring COSTCO_TEST_CONFIG_PATH verbatim to match costco-go's path resolution.
 func DefaultCostcoDir() (string, error) {
-	if override := strings.TrimSpace(os.Getenv("COSTCO_TEST_CONFIG_PATH")); override != "" {
-		return filepath.Clean(override), nil
+	if override := os.Getenv("COSTCO_TEST_CONFIG_PATH"); override != "" {
+		return override, nil
 	}
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
@@ -382,9 +385,8 @@ func (c *CostcoConnector) connectBrowser(
 	emit(appconnect.StateWaitingForLogin, "Sign in to Costco in the browser window. Itemize will continue automatically once authenticated...")
 
 	var (
-		sawSignIn    bool
-		settledPolls int
-		retries      = validationRetryTracker{
+		sawSignIn bool
+		retries   = validationRetryTracker{
 			target:      TargetCostco,
 			displayName: "Costco",
 			maxRetries:  maxCostcoValRetries,
@@ -395,23 +397,17 @@ func (c *CostcoConnector) connectBrowser(
 	captured, err := pollBrowserTargets(ctx, sess, c.pollInterval, func(targets []browserauth.TargetInfo) (*costcoCapturedSession, bool, error) {
 		if hasCostcoSignInTarget(targets) {
 			sawSignIn = true
-			settledPolls = 0
+			return nil, false, nil
+		}
+		if !sawSignIn {
+			// Ephemeral Chrome always starts signed out; strictly keep zero
+			// page-level CDP attached until signin.costco.com has been observed
+			// and navigation returns to www.costco.com.
 			return nil, false, nil
 		}
 		pageTarget, ok := findAuthenticatedCostcoPage(targets)
 		if !ok {
-			settledPolls = 0
 			return nil, false, nil
-		}
-		// Keep zero page CDP attached during the initial redirect to signin.costco.com
-		// (even if the initial SPA load takes several seconds); if a fast SSO/passkey
-		// sign-in finishes completely between polling ticks, five settled ticks on
-		// www.costco.com still trigger DOMStorage inspection.
-		if !sawSignIn {
-			settledPolls++
-			if settledPolls < costcoUnseenSignInSettlePolls {
-				return nil, false, nil
-			}
 		}
 
 		localEntries, lErr := sess.GetDOMStorageItems(ctx, pageTarget.TargetID, costcoOrigin, true)
@@ -496,7 +492,7 @@ func (c *CostcoConnector) persistCostcoSession(
 	}
 
 	if err := commit(func(_ context.Context) error {
-		return replaceCostcoCredentials(tokenPath, configPath, captured.Tokens, captured.Email, persistWarehouse, c.cfg)
+		return replaceCostcoCredentials(tokenPath, configPath, captured.Tokens, captured.Email, persistWarehouse, c.cfg, c.renameFile)
 	}); err != nil {
 		return nil, fmt.Errorf("failed to save Costco session: %w", err)
 	}
@@ -538,12 +534,12 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 			return nil, removeErr
 		}
 		// Allow retrying a partial prior disconnect if tokens.json is already gone
-		// but ~/.costco/config.json still retains a saved email or unsafe state.
-		hasEmail, checkErr := hasSavedCostcoConfigEmail(configPath)
+		// but ~/.costco/config.json still requires cleanup or holds an unsafe state.
+		savedCfg, checkErr := LoadCostcoConfig(configPath)
 		if checkErr != nil {
 			return nil, fmt.Errorf("failed to inspect Costco config during disconnect: %w", checkErr)
 		}
-		if !hasEmail {
+		if !needsCostcoConfigCleanup(savedCfg) {
 			return nil, appconnect.ErrNotConnected
 		}
 		if err := cleanupCostcoConfigOnDisconnect(configPath); err != nil {
@@ -568,12 +564,12 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 	}, nil
 }
 
-func hasSavedCostcoConfigEmail(configPath string) (bool, error) {
-	saved, err := LoadCostcoConfig(configPath)
-	if err != nil {
-		return false, err
+func needsCostcoConfigCleanup(saved *costcogo.StoredConfig) bool {
+	if saved == nil {
+		return false
 	}
-	return saved != nil && strings.TrimSpace(saved.Email) != "", nil
+	warehouse := strings.TrimSpace(saved.WarehouseNumber)
+	return warehouse == "" || warehouse == costcogo.DefaultWarehouse || strings.TrimSpace(saved.Email) != ""
 }
 
 func cleanupCostcoConfigOnDisconnect(configPath string) error {
@@ -584,7 +580,7 @@ func cleanupCostcoConfigOnDisconnect(configPath string) error {
 		// error so disconnect and discovery stay consistent.
 		return err
 	}
-	if saved == nil {
+	if !needsCostcoConfigCleanup(saved) {
 		return nil
 	}
 	warehouse := strings.TrimSpace(saved.WarehouseNumber)
@@ -594,11 +590,8 @@ func cleanupCostcoConfigOnDisconnect(configPath string) error {
 		}
 		return nil
 	}
-	if strings.TrimSpace(saved.Email) == "" {
-		return nil
-	}
 	saved.Email = ""
-	updated, err := encodeJSONIndent(saved)
+	updated, err := encodeIndentedJSON(saved)
 	if err != nil {
 		return err
 	}
@@ -717,7 +710,11 @@ func replaceCostcoCredentials(
 	tokens *costcogo.StoredTokens,
 	email, warehouse string,
 	cfg *config.Config,
+	renameFn func(oldpath, newpath string) error,
 ) error {
+	if renameFn == nil {
+		renameFn = os.Rename
+	}
 	if err := ensureWritableNoSymlink(tokenPath, "Costco token"); err != nil {
 		return err
 	}
@@ -730,11 +727,8 @@ func replaceCostcoCredentials(
 		return err
 	}
 	resolvedEmail := strings.TrimSpace(email)
-	if resolvedEmail == "" && existing != nil {
-		resolvedEmail = strings.TrimSpace(existing.Email)
-	}
-	if resolvedEmail == "" && cfg != nil {
-		resolvedEmail = strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL"))
+	if resolvedEmail == "" {
+		resolvedEmail = ResolveCostcoClientConfig(cfg, existing, nil).Email
 	}
 	resolvedWarehouse := strings.TrimSpace(warehouse)
 	if resolvedWarehouse == "" && existing != nil {
@@ -743,30 +737,99 @@ func replaceCostcoCredentials(
 		}
 	}
 
-	tokenData, err := encodeJSONIndent(tokens)
+	tokenData, err := encodeIndentedJSON(tokens)
 	if err != nil {
 		return fmt.Errorf("encode Costco tokens: %w", err)
 	}
-	if err := writeAtomicNoSymlink(tokenPath, tokenData, "Costco token"); err != nil {
-		return err
-	}
-
-	cfgData, err := encodeJSONIndent(&costcogo.StoredConfig{
+	cfgData, err := encodeIndentedJSON(&costcogo.StoredConfig{
 		Email:           resolvedEmail,
 		WarehouseNumber: resolvedWarehouse,
 	})
 	if err != nil {
 		return fmt.Errorf("encode Costco config: %w", err)
 	}
-	return writeAtomicNoSymlink(configPath, cfgData, "Costco config")
-}
 
-func encodeJSONIndent(v any) ([]byte, error) {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return nil, err
+	// Snapshot any prior tokens.json bytes before staging/publishing so a
+	// failed config publish can restore the previous session cleanly.
+	var (
+		prevTokenBytes []byte
+		prevHadTokens  bool
+	)
+	prevBytes, prevErr := readSnapshotFile(tokenPath, costcoTokenInspectSpec())
+	switch {
+	case prevErr == nil:
+		prevTokenBytes = prevBytes
+		prevHadTokens = true
+	case errors.Is(prevErr, ErrCostcoTokenEmpty):
+		prevHadTokens = true
+	case errors.Is(prevErr, ErrCostcoTokenNotFound):
+		prevHadTokens = false
+	default:
+		return prevErr
 	}
-	return append(data, '\n'), nil
+
+	// Stage and fsync BOTH temp files before renaming either live destination.
+	tokTmp, err := credentials.StageFileAtomic(filepath.Dir(tokenPath), tokenData)
+	if err != nil {
+		return fmt.Errorf("stage Costco token file: %w", err)
+	}
+	tokCleanup := true
+	defer func() {
+		if tokCleanup {
+			_ = os.Remove(tokTmp)
+		}
+	}()
+
+	cfgTmp, err := credentials.StageFileAtomic(filepath.Dir(configPath), cfgData)
+	if err != nil {
+		return fmt.Errorf("stage Costco config file: %w", err)
+	}
+	cfgCleanup := true
+	defer func() {
+		if cfgCleanup {
+			_ = os.Remove(cfgTmp)
+		}
+	}()
+
+	if err := ensureWritableNoSymlink(tokenPath, "Costco token"); err != nil {
+		return err
+	}
+	if err := ensureWritableNoSymlink(configPath, "Costco config"); err != nil {
+		return err
+	}
+
+	if err := renameFn(tokTmp, tokenPath); err != nil {
+		return fmt.Errorf("failed to replace Costco token file: %w", err)
+	}
+	tokCleanup = false
+
+	if err := renameFn(cfgTmp, configPath); err != nil {
+		var rollbackErr error
+		if prevHadTokens {
+			rollbackErr = credentials.WriteFileAtomic(tokenPath, prevTokenBytes)
+		} else {
+			if rmErr := os.Remove(tokenPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				rollbackErr = rmErr
+			}
+		}
+		if rollbackErr != nil {
+			return fmt.Errorf("failed to replace Costco config file (%w); rollback of Costco tokens also failed (%w) — saved Costco session may have partially changed", err, rollbackErr)
+		}
+		return fmt.Errorf("failed to replace Costco config file (previous Costco tokens preserved): %w", err)
+	}
+	cfgCleanup = false
+
+	tokDir := filepath.Dir(tokenPath)
+	if err := credentials.SyncDir(tokDir); err != nil {
+		return fmt.Errorf("saved Costco session files, but syncing directory %s failed: %w", tokDir, err)
+	}
+	cfgDir := filepath.Dir(configPath)
+	if cfgDir != tokDir {
+		if err := credentials.SyncDir(cfgDir); err != nil {
+			return fmt.Errorf("saved Costco session files, but syncing directory %s failed: %w", cfgDir, err)
+		}
+	}
+	return nil
 }
 
 func loadExistingCostcoConfig(configPath string) (*costcogo.StoredConfig, error) {
@@ -783,11 +846,41 @@ func loadExistingCostcoConfig(configPath string) (*costcogo.StoredConfig, error)
 	return saved, nil
 }
 
-func configuredCostcoWarehouse(cfg *config.Config) string {
+func explicitCostcoWarehouse(cfg *config.Config) string {
 	if cfg != nil {
 		return strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.WarehouseNumber, "COSTCO_WAREHOUSE"))
 	}
 	return strings.TrimSpace(os.Getenv("COSTCO_WAREHOUSE"))
+}
+
+// ResolveCostcoClientConfig is the single source of truth for resolving Costco
+// SDK settings from explicit config/env overrides and saved ~/.costco/config.json
+// metadata. It applies costco-go's DefaultWarehouse at runtime when neither
+// specifies a warehouse, without persisting that fallback to disk.
+func ResolveCostcoClientConfig(cfg *config.Config, saved *costcogo.StoredConfig, logger *slog.Logger) costcogo.Config {
+	warehouse := explicitCostcoWarehouse(cfg)
+	var email string
+	if saved != nil {
+		email = strings.TrimSpace(saved.Email)
+		if warehouse == "" {
+			warehouse = strings.TrimSpace(saved.WarehouseNumber)
+		}
+	}
+	if email == "" {
+		if cfg != nil {
+			email = strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL"))
+		} else {
+			email = strings.TrimSpace(os.Getenv("COSTCO_EMAIL"))
+		}
+	}
+	if warehouse == "" {
+		warehouse = costcogo.DefaultWarehouse
+	}
+	return costcogo.Config{
+		Email:           email,
+		WarehouseNumber: warehouse,
+		Logger:          logger,
+	}
 }
 
 // resolveCostcoWarehouse returns the warehouse number to use for live API
@@ -800,7 +893,7 @@ func resolveCostcoWarehouse(configPath string, cfg *config.Config, discovered st
 	if err != nil {
 		return "", "", err
 	}
-	if w := configuredCostcoWarehouse(cfg); w != "" {
+	if w := explicitCostcoWarehouse(cfg); w != "" {
 		return w, w, nil
 	}
 	if existing != nil {

@@ -359,13 +359,17 @@ func TestFindChromium_DiscoveryOrderAndExplicitValidation(t *testing.T) {
 
 	t.Run("linux checks PATH in priority order including Vivaldi", func(t *testing.T) {
 		got, err := findChromiumWith("linux", "", "/home/test", noExec, func(name string) (string, error) {
-			if name == "chromium" {
+			switch name {
+			case "chromium":
 				return "/usr/bin/chromium", nil
+			case "vivaldi":
+				return "/usr/bin/vivaldi", nil
+			default:
+				return "", errors.New("not found")
 			}
-			return "", errors.New("not found")
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/usr/bin/chromium", got)
+		assert.Equal(t, "/usr/bin/chromium", got, "chromium must take precedence over vivaldi when both are installed")
 
 		gotVivaldi, err := findChromiumWith("linux", "", "/home/test", noExec, func(name string) (string, error) {
 			if name == "vivaldi" {
@@ -1036,15 +1040,26 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		}()
 
 		// 1. Cancel caller while Target.attachToTarget is in flight -> must still detach and skip DOMStorage.enable.
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseAttach) }) }
+		t.Cleanup(release)
+
 		cancelCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 		errCh := make(chan error, 1)
 		go func() {
 			_, callErr := client.GetDOMStorageItems(cancelCtx, "T-CANCEL", "https://www.costco.com", true)
 			errCh <- callErr
 		}()
-		<-attachArrived
+		select {
+		case <-attachArrived:
+		case earlyErr := <-errCh:
+			t.Fatalf("GetDOMStorageItems returned before Target.attachToTarget arrived: %v", earlyErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Target.attachToTarget")
+		}
 		cancel()
-		close(releaseAttach)
+		release()
 		require.ErrorIs(t, <-errCh, context.Canceled)
 
 		mu.Lock()

@@ -115,7 +115,7 @@ func createHostIDIfAbsent(cleanPath string, data []byte) (bool, error) {
 		}
 		return true, nil
 	}
-	if err := syncDir(dir); err != nil {
+	if err := SyncDir(dir); err != nil {
 		return true, fmt.Errorf("sync auth directory %s: %w", dir, err)
 	}
 	return true, nil
@@ -169,7 +169,7 @@ func LoadOrCreateHostID(path string) (string, error) {
 		if id, ok, readErr := readExistingHostID(cleanPath); readErr != nil {
 			return "", readErr
 		} else if ok {
-			if syncErr := syncDir(filepath.Dir(cleanPath)); syncErr != nil {
+			if syncErr := SyncDir(filepath.Dir(cleanPath)); syncErr != nil {
 				return "", fmt.Errorf("sync auth directory for %s: %w", cleanPath, syncErr)
 			}
 			return id, nil

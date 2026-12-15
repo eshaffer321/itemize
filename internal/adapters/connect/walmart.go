@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -449,11 +448,11 @@ func encodeWalmartCookieSnapshot(snap *walmartCookieSnapshot) ([]byte, error) {
 	if snap == nil {
 		return nil, errors.New("walmart cookie snapshot is nil")
 	}
-	data, err := json.MarshalIndent(snap, "", "  ")
+	data, err := encodeIndentedJSON(snap)
 	if err != nil {
 		return nil, fmt.Errorf("encode Walmart cookie snapshot: %w", err)
 	}
-	return append(data, '\n'), nil
+	return data, nil
 }
 
 func replaceWalmartCookieSnapshot(destination string, snap *walmartCookieSnapshot) error {

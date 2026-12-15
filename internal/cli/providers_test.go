@@ -678,17 +678,20 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		savedCfg, loadErr := InspectCostcoConfig()
 		require.NoError(t, loadErr)
 		cfgWithWarehouse := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "421"}}}
-		resolved := resolveCostcoClientConfig(cfgWithWarehouse, savedCfg, nil)
+		resolved := connectadapter.ResolveCostcoClientConfig(cfgWithWarehouse, savedCfg, nil)
 		assert.Equal(t, "421", resolved.WarehouseNumber)
 		assert.Equal(t, "member@example.com", resolved.Email)
 
 		t.Setenv("COSTCO_WAREHOUSE", "555")
-		resolvedEnv := resolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
+		resolvedEnv := connectadapter.ResolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
 		assert.Equal(t, "555", resolvedEnv.WarehouseNumber)
 
 		t.Setenv("COSTCO_WAREHOUSE", "")
-		resolvedSaved := resolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
+		resolvedSaved := connectadapter.ResolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
 		assert.Equal(t, "847", resolvedSaved.WarehouseNumber)
+
+		resolvedDefault := connectadapter.ResolveCostcoClientConfig(&config.Config{}, nil, nil)
+		assert.Equal(t, "847", resolvedDefault.WarehouseNumber)
 
 		prov, provErr := NewCostcoProviderWithLogger(cfgWithWarehouse, nil)
 		require.NoError(t, provErr)

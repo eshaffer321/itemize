@@ -30,12 +30,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type domStorageCall struct {
+	targetID string
+	origin   string
+	isLocal  bool
+}
+
 type fakeBrowserSession struct {
 	mu              sync.Mutex
 	steps           []fakePollStep
 	stepIdx         int
 	lastStepIdx     int
-	domStorageCalls []bool
+	domStorageCalls []domStorageCall
 	version         browserauth.BrowserVersion
 	done            chan struct{}
 	closed          atomic.Bool
@@ -103,11 +109,15 @@ func (f *fakeBrowserSession) GetCookies(_ context.Context) ([]browserauth.Cookie
 
 func (f *fakeBrowserSession) GetDOMStorageItems(
 	_ context.Context,
-	_, _ string,
+	targetID, origin string,
 	isLocalStorage bool,
 ) ([]browserauth.DOMStorageEntry, error) {
 	f.mu.Lock()
-	f.domStorageCalls = append(f.domStorageCalls, isLocalStorage)
+	f.domStorageCalls = append(f.domStorageCalls, domStorageCall{
+		targetID: targetID,
+		origin:   origin,
+		isLocal:  isLocalStorage,
+	})
 	var step fakePollStep
 	if len(f.steps) > 0 {
 		step = f.steps[f.lastStepIdx]
@@ -123,6 +133,12 @@ func (f *fakeBrowserSession) DOMStorageCallCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return len(f.domStorageCalls)
+}
+
+func (f *fakeBrowserSession) DOMStorageCalls() []domStorageCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]domStorageCall(nil), f.domStorageCalls...)
 }
 
 func (f *fakeBrowserSession) Version() browserauth.BrowserVersion { return f.version }

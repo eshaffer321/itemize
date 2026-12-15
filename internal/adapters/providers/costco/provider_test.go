@@ -15,6 +15,7 @@ import (
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
@@ -197,14 +198,14 @@ func TestConvertReceipt_DateParsing(t *testing.T) {
 
 func TestProvider_NewProvider(t *testing.T) {
 	// Test with nil logger
-	provider := NewProvider(costcogo.Config{}, nil)
+	provider := NewProvider(nil, nil)
 	assert.NotNil(t, provider)
 	assert.NotNil(t, provider.logger)
 	assert.Equal(t, 3*time.Second, provider.rateLimit)
 
 	// Test with custom logger
 	customLogger := slog.Default().With(slog.String("test", "true"))
-	provider2 := NewProvider(costcogo.Config{}, customLogger)
+	provider2 := NewProvider(&config.Config{}, customLogger)
 	assert.NotNil(t, provider2)
 	assert.Equal(t, customLogger, provider2.logger)
 	assert.Equal(t, 3*time.Second, provider2.rateLimit)
@@ -1580,7 +1581,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		testenv.Isolate(t)
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
-		p := NewProvider(costcogo.Config{}, nil)
+		p := NewProvider(nil, nil)
 
 		err := p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenNotFound)
@@ -1595,7 +1596,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 		tokenPath := filepath.Join(costcoDir, "tokens.json")
-		p := NewProvider(costcogo.Config{}, slog.Default())
+		p := NewProvider(nil, slog.Default())
 
 		_, err := p.FetchOrders(t.Context(), providers.FetchOptions{
 			StartDate: time.Now().AddDate(0, 0, -7),
@@ -1617,7 +1618,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		require.NoError(t, err)
 		defer lease.Release()
 
-		p := NewProvider(costcogo.Config{}, slog.Default())
+		p := NewProvider(nil, slog.Default())
 		err = p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, procguard.ErrLocked)
 		_, err = p.GetOrderDetails(t.Context(), "21104839201948372610492")
@@ -1637,8 +1638,53 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		tokenPath := filepath.Join(costcoDir, "tokens.json")
 		require.NoError(t, os.Symlink(realFile, tokenPath))
 
-		p := NewProvider(costcogo.Config{}, slog.Default())
+		p := NewProvider(nil, slog.Default())
 		err := p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenSymlink)
+	})
+
+	t.Run("reloads saved warehouse under lease and applies DefaultWarehouse fallback at runtime", func(t *testing.T) {
+		testenv.Isolate(t)
+		t.Setenv("COSTCO_WAREHOUSE", "")
+		costcoDir := filepath.Join(t.TempDir(), ".costco")
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
+		tokenPath := filepath.Join(costcoDir, "tokens.json")
+		cfgPath := filepath.Join(costcoDir, "config.json")
+
+		require.NoError(t, os.WriteFile(tokenPath, []byte(`{"id_token":"tok-a","refresh_token":"rt-a"}`), 0o600))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com"}`), 0o600))
+
+		var seenCfgs []costcogo.Config
+		p := NewProvider(&config.Config{}, slog.Default())
+		p.newSDKClient = func(cfg costcogo.Config) costcoClient {
+			seenCfgs = append(seenCfgs, cfg)
+			return &fakeCostcoClient{}
+		}
+
+		// 1. Unset saved warehouse falls back to costcogo.DefaultWarehouse ("847") at runtime.
+		require.NoError(t, p.HealthCheck(t.Context()))
+		require.Len(t, seenCfgs, 1)
+		assert.Equal(t, costcogo.DefaultWarehouse, seenCfgs[0].WarehouseNumber)
+		assert.Equal(t, "member@example.com", seenCfgs[0].Email)
+
+		// 2. Intervening reconnect writes new warehouse "421" -> same provider instance observes "421" under lease.
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"new@example.com","warehouse_number":"421"}`), 0o600))
+		require.NoError(t, p.HealthCheck(t.Context()))
+		require.Len(t, seenCfgs, 2)
+		assert.Equal(t, "421", seenCfgs[1].WarehouseNumber)
+		assert.Equal(t, "new@example.com", seenCfgs[1].Email)
+
+		// 3. Explicit app config / COSTCO_WAREHOUSE overrides saved warehouse.
+		pExplicit := NewProvider(&config.Config{
+			Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "333"}},
+		}, slog.Default())
+		var explicitCfg costcogo.Config
+		pExplicit.newSDKClient = func(cfg costcogo.Config) costcoClient {
+			explicitCfg = cfg
+			return &fakeCostcoClient{}
+		}
+		require.NoError(t, pExplicit.HealthCheck(t.Context()))
+		assert.Equal(t, "333", explicitCfg.WarehouseNumber)
 	})
 }
