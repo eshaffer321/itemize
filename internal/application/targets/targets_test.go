@@ -339,4 +339,27 @@ func TestProviderHelpers(t *testing.T) {
 	defDays, defMax := ResolveLimits(nil, ProviderWalmart, nil, nil)
 	assert.Equal(t, DefaultLookbackDays, defDays)
 	assert.Equal(t, 0, defMax)
+
+	discValid := Discovery{
+		HasCostco:      true,
+		HasWalmart:     false,
+		HasHomeDepot:   true,
+		AmazonAccounts: []string{"default"},
+		TargetAccounts: []string{"personal"},
+	}
+	assert.True(t, discValid.HasCredentials(ProviderCostco))
+	assert.False(t, discValid.HasCredentials(ProviderWalmart))
+	assert.True(t, discValid.HasCredentials(ProviderHomeDepot))
+	assert.True(t, discValid.HasCredentials(ProviderAmazon))
+	assert.True(t, discValid.HasCredentials(ProviderTarget))
+	assert.False(t, discValid.HasCredentials("unknown"))
+
+	discEmptyNamed := Discovery{
+		AmazonAccounts:   []string{"wife"},
+		AmazonAccountHas: func(string) (bool, string) { return false, "empty" },
+		TargetAccounts:   []string{"personal"},
+		TargetAccountHas: func(string) (bool, string) { return false, "empty" },
+	}
+	assert.False(t, discEmptyNamed.HasCredentials(ProviderAmazon))
+	assert.False(t, discEmptyNamed.HasCredentials(ProviderTarget))
 }

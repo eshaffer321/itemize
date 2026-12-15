@@ -160,6 +160,7 @@ func TestProvidersHandler_List(t *testing.T) {
 	t.Run("redacts absolute home-directory paths and secrets from detail and fix_hint", func(t *testing.T) {
 		fakeHome := filepath.Join(t.TempDir(), "home-user")
 		t.Setenv("HOME", fakeHome)
+		t.Setenv("USERPROFILE", fakeHome)
 
 		amzCookie := filepath.Join(fakeHome, ".amazon-go", "cookies.json")
 		cfg := &config.Config{
@@ -184,10 +185,10 @@ func TestProvidersHandler_List(t *testing.T) {
 		assert.NotContains(t, body, fakeHome)
 		assert.NotContains(t, body, "rt_secret123")
 		assert.NotContains(t, body, "wmsecret456")
-		assert.Contains(t, body, "~/.amazon-go/cookies.json")
+		assert.Contains(t, body, "~/"+filepath.Join(".amazon-go", "cookies.json"))
 	})
 
-	t.Run("disabled providers still report whether credentials were discovered on disk", func(t *testing.T) {
+	t.Run("disabled providers validate discovered credentials and reject empty named files", func(t *testing.T) {
 		disabled := false
 		cfg := &config.Config{
 			Providers: config.ProvidersConfig{
@@ -201,9 +202,15 @@ func TestProvidersHandler_List(t *testing.T) {
 		disc := targets.Discovery{
 			HasCostco:      true,
 			HasWalmart:     false,
-			AmazonAccounts: []string{"default"},
+			AmazonAccounts: []string{"wife"},
+			AmazonAccountHas: func(string) (bool, string) {
+				return false, "~/.amazon-go/cookies-wife.json is empty"
+			},
 			TargetAccounts: []string{"personal"},
-			HasHomeDepot:   true,
+			TargetAccountHas: func(string) (bool, string) {
+				return false, "~/.itemize/target/session-personal.json is empty"
+			},
+			HasHomeDepot: true,
 		}
 		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil })
 		rec := httptest.NewRecorder()
@@ -213,7 +220,7 @@ func TestProvidersHandler_List(t *testing.T) {
 		var resp dto.ProvidersResponse
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 		require.Len(t, resp.Providers, 5)
-		wantConfigured := []bool{true, false, true, true, true}
+		wantConfigured := []bool{true, false, false, false, true}
 		for i, want := range wantConfigured {
 			assert.Equal(t, "disabled", resp.Providers[i].Status)
 			assert.False(t, resp.Providers[i].Enabled)

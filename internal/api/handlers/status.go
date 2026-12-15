@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/status"
@@ -160,7 +161,7 @@ func toStatusOrderResponses(orders []status.OrderSummary) []dto.StatusOrderRespo
 			ProcessedAt:   processedAt,
 			OrderTotal:    o.OrderTotal,
 			Status:        o.Status,
-			Reason:        sanitizeDiagnosticText(o.Reason),
+			Reason:        httpsec.SanitizeDiagnosticText(o.Reason),
 			TransactionID: o.TransactionID,
 			DryRun:        o.DryRun,
 		})

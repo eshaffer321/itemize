@@ -95,37 +95,21 @@ func CheckStorageRepo(repo storage.Repository, cfg *config.Config) (StorageStatu
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
-	entries, err := repo.ListCachedCategories("", 0)
+	entries, err := repo.ListAllCachedCategories()
 	if err != nil {
 		return StorageStatus{}, err
 	}
-	openUnmatched, err := repo.ListUnmatchedOrders(storage.UnmatchedFilter{
-		State: storage.UnmatchedStateOpen,
-	})
+	unmatchedSummary, err := appsync.SummarizeOpenUnmatched(repo, "", time.Now().UTC())
 	if err != nil {
 		return StorageStatus{}, err
-	}
-	now := time.Now().UTC()
-	pendingCount := 0
-	staleCount := 0
-	oldestStaleDays := 0
-	for _, u := range openUnmatched {
-		if appsync.IsOrderStale(u.OrderDate, now) {
-			staleCount++
-			if age := appsync.OrderAgeDays(u.OrderDate, now); age > oldestStaleDays {
-				oldestStaleDays = age
-			}
-		} else {
-			pendingCount++
-		}
 	}
 	return StorageStatus{
 		DatabasePath:     cfg.Storage.DatabasePath,
 		CachedItems:      len(entries),
 		CacheEnabled:     cfg.Categorizer.IsCacheEnabled(),
-		PendingUnmatched: pendingCount,
-		StaleUnmatched:   staleCount,
-		OldestStaleDays:  oldestStaleDays,
+		PendingUnmatched: unmatchedSummary.Pending,
+		StaleUnmatched:   unmatchedSummary.Stale,
+		OldestStaleDays:  unmatchedSummary.OldestStaleDays,
 	}, nil
 }
 
@@ -213,9 +197,9 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Repo
 				monarchDur = time.Since(started)
 				return
 			}
-			cctx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
-			monarchStatus, monarchErr = deps.CheckMonarch(cctx, cfg, opts.Offline)
+			monarchStatus, monarchErr = runBounded(ctx, timeout, func(cctx context.Context) (MonarchStatus, error) {
+				return deps.CheckMonarch(cctx, cfg, opts.Offline)
+			})
 			monarchDur = time.Since(started)
 		})
 		return monarchStatus, monarchDur, monarchErr
@@ -253,7 +237,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Repo
 	if opts.Filter.IncludesCore(targets.CoreMonarch) {
 		tasks = append(tasks, scheduledCheck{
 			run: func() CheckResult {
-				return runMonarchCheck(cfg, opts.Offline, loadMonarch)
+				return runMonarchCheck(cfg, opts.Offline, timeout, loadMonarch)
 			},
 		})
 	}
@@ -341,27 +325,9 @@ func runStorageCheck(ctx context.Context, cfg *config.Config, deps Deps, timeout
 		res.Detail = "storage checker not configured"
 		return res
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	type storageRes struct {
-		st  StorageStatus
-		err error
-	}
-	ch := make(chan storageRes, 1)
-	go func() {
-		st, err := deps.CheckStorage(cctx, cfg)
-		ch <- storageRes{st: st, err: err}
-	}()
-
-	var st StorageStatus
-	var err error
-	select {
-	case out := <-ch:
-		st, err = out.st, out.err
-	case <-cctx.Done():
-		err = cctx.Err()
-	}
+	st, err := runBounded(ctx, timeout, func(cctx context.Context) (StorageStatus, error) {
+		return deps.CheckStorage(cctx, cfg)
+	})
 	res.DurationMs = time.Since(started).Milliseconds()
 	if err != nil {
 		res.Status = StatusFail
@@ -406,6 +372,7 @@ func runStorageCheck(ctx context.Context, cfg *config.Config, deps Deps, timeout
 func runMonarchCheck(
 	cfg *config.Config,
 	offline bool,
+	timeout time.Duration,
 	loadMonarch func() (MonarchStatus, time.Duration, error),
 ) CheckResult {
 	res := CheckResult{
@@ -417,7 +384,7 @@ func runMonarchCheck(
 	res.DurationMs = dur.Milliseconds()
 	if err != nil {
 		res.Status = StatusFail
-		res.Detail = err.Error()
+		res.Detail = conciseErr(err, timeout)
 		if shadow := strings.TrimSpace(st.ShadowWarning); shadow != "" {
 			res.Detail += " · " + shadow
 		}
@@ -559,10 +526,9 @@ func runCategorizerCheck(
 		res.Detail = "LLM checker not configured"
 		return res
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	llmStatus, err := deps.CheckLLM(cctx, cfg, offline)
+	llmStatus, err := runBounded(ctx, timeout, func(cctx context.Context) (LLMStatus, error) {
+		return deps.CheckLLM(cctx, cfg, offline)
+	})
 	if err != nil {
 		res.Status = StatusFail
 		res.Detail = conciseErr(err, timeout)
@@ -698,21 +664,13 @@ func runProviderCheck(
 		return res
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	ch := make(chan ProviderOutcome, 1)
-	go func() {
-		ch <- deps.CheckProvider(cctx, cfg, target, offline)
-	}()
-
-	var outcome ProviderOutcome
-	select {
-	case outcome = <-ch:
-	case <-cctx.Done():
+	outcome, err := runBounded(ctx, timeout, func(cctx context.Context) (ProviderOutcome, error) {
+		return deps.CheckProvider(cctx, cfg, target, offline), nil
+	})
+	if err != nil {
 		outcome = ProviderOutcome{
 			Status: StatusFail,
-			Detail: conciseErr(cctx.Err(), timeout),
+			Detail: conciseErr(err, timeout),
 		}
 	}
 	res.Status = outcome.Status
@@ -757,11 +715,47 @@ func annotateAmazonShadowDefault(res *CheckResult) {
 	res.Fix = "remove stale ~/.amazon-go/cookies.json"
 }
 
+const cancelGrace = 50 * time.Millisecond
+
+// runBounded runs fn with a timeout-scoped child context. When the context
+// expires, it grants cooperative callers a short grace window to return
+// structured diagnostics (such as FixHint) before abandoning a genuinely
+// blocking call and returning cctx.Err().
+func runBounded[T any](ctx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	type result struct {
+		val T
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		v, err := fn(cctx)
+		ch <- result{val: v, err: err}
+	}()
+
+	select {
+	case out := <-ch:
+		return out.val, out.err
+	case <-cctx.Done():
+		timer := time.NewTimer(cancelGrace)
+		defer timer.Stop()
+		select {
+		case out := <-ch:
+			return out.val, out.err
+		case <-timer.C:
+			var zero T
+			return zero, cctx.Err()
+		}
+	}
+}
+
 func conciseErr(err error, timeout time.Duration) string {
 	if err == nil {
 		return ""
 	}
-	if strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
 		return fmt.Sprintf("timed out after %s", timeout)
 	}
 	return err.Error()

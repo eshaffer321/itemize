@@ -3,6 +3,8 @@ package doctor
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -759,4 +761,62 @@ func TestCheckStorageRepo(t *testing.T) {
 		assert.True(t, stNilCfg.CacheEnabled)
 		assert.Equal(t, 1, stNilCfg.CachedItems)
 	})
+
+	t.Run("counts more than 200 cached items in real SQLite without truncation", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "cache-count.db")
+		store, err := storage.NewStorage(dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		const totalItems = 205
+		for i := range totalItems {
+			require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+				CacheKey:     fmt.Sprintf("item-%03d", i),
+				ItemName:     fmt.Sprintf("Item %03d", i),
+				CategoryID:   "cat-1",
+				CategoryName: "Groceries",
+				Source:       "llm",
+			}))
+		}
+
+		st, err := CheckStorageRepo(store, &config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, totalItems, st.CachedItems)
+	})
+}
+
+func TestRun_BoundsNonCooperativeMonarchAndLLMChecks(t *testing.T) {
+	filter, err := targets.ParseFilter("monarch,categorizer", "", true)
+	require.NoError(t, err)
+
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	start := time.Now()
+	report, err := Run(context.Background(), &config.Config{}, Deps{
+		CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+			<-unblock
+			return MonarchStatus{}, nil
+		},
+		CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+			<-unblock
+			return LLMStatus{}, nil
+		},
+	}, Options{
+		Filter:  filter,
+		Timeout: 40 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.Less(t, elapsed, time.Second, "doctor.Run must bound non-cooperative Monarch/LLM checks to Timeout")
+	require.Len(t, report.Checks, 2)
+	assert.Equal(t, "Monarch", report.Checks[0].Name)
+	assert.Equal(t, StatusFail, report.Checks[0].Status)
+	assert.Contains(t, report.Checks[0].Detail, "timed out after")
+	assert.Equal(t, "Categorizer", report.Checks[1].Name)
+	assert.Equal(t, StatusFail, report.Checks[1].Status)
+	assert.Contains(t, report.Checks[1].Detail, "timed out after")
 }

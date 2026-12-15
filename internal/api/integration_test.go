@@ -856,6 +856,7 @@ func TestAPI_Integration_Stats(t *testing.T) {
 func TestAPI_Integration_StatusDoctorProvidersCategories(t *testing.T) {
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 
 	dbPath := filepath.Join(fakeHome, "monarch_sync.db")
 	store, err := storage.NewStorage(dbPath)

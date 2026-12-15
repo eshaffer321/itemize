@@ -1,4 +1,4 @@
-package handlers
+package httpsec
 
 import (
 	"fmt"
@@ -6,44 +6,75 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-
-	"github.com/eshaffer321/itemize/internal/adapters/clients"
 )
+
+func TestShortenHomePath(t *testing.T) {
+	fakeHome := filepath.Join(t.TempDir(), "home-user")
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	assert.Equal(t, "~", ShortenHomePath(fakeHome))
+	assert.Equal(t, "~"+string(filepath.Separator)+filepath.Join(".itemize", "credentials.json"), ShortenHomePath(filepath.Join(fakeHome, ".itemize", "credentials.json")))
+	assert.Equal(t, "/etc/hosts", ShortenHomePath("/etc/hosts"))
+}
 
 func TestSanitizeDiagnosticText(t *testing.T) {
 	fakeHome := filepath.Join(t.TempDir(), "alice-home")
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
 
-	t.Run("redacts active HOME, backtick-quoted HOME, and Unix/Windows home paths including %q escaped and forward-slashed", func(t *testing.T) {
+	t.Run("redacts active HOME, backtick-quoted HOME, spaced usernames, and Unix/Windows home paths including %q escaped", func(t *testing.T) {
 		winEscaped := fmt.Sprintf("check storage.database_path (%q)", `C:\Users\dave\monarch_sync.db`)
+		winSpacedEscaped := fmt.Sprintf("check (%q)", `C:\Users\Alice Smith\monarch_sync.db`)
 		in := "store at " + filepath.Join(fakeHome, ".itemize", "credentials.json") +
 			" bare `" + fakeHome + "`" +
 			" and db " + filepath.Join(fakeHome, "monarch_sync.db") +
 			" and mac /Users/bob/.amazon-go/cookies.json" +
+			" and spaced-unix /Users/Alice Smith/db.sqlite · 2 cached items" +
+			" and spaced-linux /home/Bob Jones/.costco/tokens.json" +
 			" and linux /home/carol/.costco/tokens.json" +
 			` and win C:\Users\dave\.walmart-api\cookies.json` +
+			` and spaced-win C:\Users\Alice Smith\db.sqlite` +
 			" and fwd c:/users/eve/.amazon-go/cookies.json " +
-			winEscaped
-		got := sanitizeDiagnosticText(in)
+			winEscaped + " " + winSpacedEscaped
+		got := SanitizeDiagnosticText(in)
 
-		for _, forbidden := range []string{fakeHome, "/Users/bob", "/home/carol", `C:\Users\dave`, `C:\\Users\\dave`, "c:/users/eve"} {
-			assert.NotContains(t, got, forbidden)
+		for _, forbidden := range []string{
+			fakeHome,
+			"/Users/bob",
+			"/Users/Alice",
+			"Alice Smith",
+			"Smith/db.sqlite",
+			"Bob Jones",
+			"/home/carol",
+			`C:\Users\dave`,
+			`C:\\Users\\dave`,
+			`C:\Users\Alice`,
+			`C:\\Users\\Alice`,
+			"c:/users/eve",
+		} {
+			assert.NotContains(t, got, forbidden, "leaked %q in %q", forbidden, got)
 		}
-		assert.Contains(t, got, "~/.itemize/credentials.json")
+		assert.Contains(t, got, "~/"+filepath.Join(".itemize", "credentials.json"))
 		assert.Contains(t, got, "`~`")
 		assert.Contains(t, got, "~/monarch_sync.db")
+		assert.Contains(t, got, "~/db.sqlite · 2 cached items")
 		assert.Contains(t, got, "~/.amazon-go/cookies.json")
 		assert.Contains(t, got, "~/.costco/tokens.json")
 	})
 
-	t.Run("does not corrupt URLs or non-home paths sharing a suffix with HOME or /home", func(t *testing.T) {
+	t.Run("does not corrupt URLs, prose between homes, or non-home paths sharing a suffix with HOME", func(t *testing.T) {
 		t.Setenv("HOME", "/root")
+		t.Setenv("USERPROFILE", "/root")
 		in := "endpoint https://proxy.example.com/home/v1 and https://www.homedepot.com/home/orders and /var/root/db.sqlite and http://localhost:11434/root/v1"
-		got := sanitizeDiagnosticText(in)
+		got := SanitizeDiagnosticText(in)
 		assert.Equal(t, in, got)
 
 		// Real /root home path is still redacted.
-		assert.Equal(t, "db ~/monarch_sync.db", sanitizeDiagnosticText("db /root/monarch_sync.db"))
+		assert.Equal(t, "db ~/monarch_sync.db", SanitizeDiagnosticText("db /root/monarch_sync.db"))
+
+		// Bare home followed by prose before another home preserves prose and redacts both.
+		assert.Equal(t, "~ and ~/db.sqlite", SanitizeDiagnosticText("/Users/alice and /Users/bob/db.sqlite"))
 	})
 
 	t.Run("redacts multi-cookie headers, CSRF headers, quoted KV secrets, JSON credential fields, and embedded-@ URL userinfo", func(t *testing.T) {
@@ -54,7 +85,7 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 			"keys sk-proj-supersecret12345678 sk-ant-api03-secret987654 AIzaSySecretGeminiKey123456789 " +
 			"jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig12345 " +
 			"url https://myuser:pass@stillprivate@proxy.example.com/v1?ok=1"
-		got := sanitizeDiagnosticText(in)
+		got := SanitizeDiagnosticText(in)
 
 		for _, secret := range []string{
 			"abc123",
@@ -85,18 +116,18 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 	})
 
 	t.Run("preserves benign hints, placeholders, credential-free URLs, and model names", func(t *testing.T) {
-		assert.Equal(t, "", sanitizeDiagnosticText(""))
-		assert.Equal(t, clients.MonarchCookieSetHint, sanitizeDiagnosticText(clients.MonarchCookieSetHint))
+		assert.Equal(t, "", SanitizeDiagnosticText(""))
 		for _, hint := range []string{
+			`run 'itemize connect monarch' (or set MONARCH_COOKIE="session_id=...; csrftoken=...")`,
 			`export ANTHROPIC_API_KEY="sk-ant-..."`,
 			`export GEMINI_API_KEY="AIza..."`,
 			"openai (gpt-6-luna) · https://api.openai.com/v1 · refresh token present · 2 rules valid",
 			"https://api.example.com/users/test@example.com/status",
 		} {
-			assert.Equal(t, hint, sanitizeDiagnosticText(hint))
+			assert.Equal(t, hint, SanitizeDiagnosticText(hint))
 		}
 		// Real secret mixed with placeholder in quoted cookie is still redacted.
 		mixed := `MONARCH_COOKIE="session_id=realval999; csrftoken=..."`
-		assert.NotContains(t, sanitizeDiagnosticText(mixed), "realval999")
+		assert.NotContains(t, SanitizeDiagnosticText(mixed), "realval999")
 	})
 }

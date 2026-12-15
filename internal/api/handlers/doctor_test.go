@@ -173,6 +173,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 	t.Run("redacts secrets and home-directory paths from doctor JSON output", func(t *testing.T) {
 		fakeHome := filepath.Join(t.TempDir(), "secret-user-home")
 		t.Setenv("HOME", fakeHome)
+		t.Setenv("USERPROFILE", fakeHome)
 
 		dbPath := filepath.Join(fakeHome, "private", "monarch_sync.db")
 		credFile := filepath.Join(fakeHome, ".itemize", "credentials.json")
@@ -227,7 +228,33 @@ func TestDoctorHandler_Get(t *testing.T) {
 		} {
 			assert.NotContains(t, body, forbidden, "doctor JSON leaked %q", forbidden)
 		}
-		assert.Contains(t, body, "~/private/monarch_sync.db")
-		assert.Contains(t, body, "~/.amazon-go/custom-cookies.json")
+		assert.Contains(t, body, "~/"+filepath.Join("private", "monarch_sync.db"))
+		assert.Contains(t, body, "~/"+filepath.Join(".amazon-go", "custom-cookies.json"))
+	})
+
+	t.Run("redacts spaced username in configured path under another user's home", func(t *testing.T) {
+		fakeHome := filepath.Join(t.TempDir(), "operator")
+		t.Setenv("HOME", fakeHome)
+		t.Setenv("USERPROFILE", fakeHome)
+
+		otherPath := "/Users/Alice Smith/monarch_sync.db"
+		cfg := &config.Config{
+			Storage: config.StorageConfig{DatabasePath: otherPath},
+		}
+		deps := doctor.Deps{
+			CheckStorage: func(_ context.Context, _ *config.Config) (doctor.StorageStatus, error) {
+				return doctor.StorageStatus{DatabasePath: otherPath, CachedItems: 1, CacheEnabled: true}, nil
+			},
+		}
+
+		h := NewDoctorHandler(cfg, &deps)
+		rec := httptest.NewRecorder()
+		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor?providers=storage", nil))
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		body := rec.Body.String()
+		assert.NotContains(t, body, "Alice")
+		assert.NotContains(t, body, "Smith")
+		assert.Contains(t, body, "~/monarch_sync.db")
 	})
 }

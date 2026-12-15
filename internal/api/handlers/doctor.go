@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -100,8 +101,8 @@ func (h *DoctorHandler) Get(w http.ResponseWriter, r *http.Request) {
 			Key:        c.Key,
 			Name:       c.Name,
 			Status:     string(c.Status),
-			Detail:     sanitizeDiagnosticText(c.Detail),
-			Fix:        sanitizeDiagnosticText(c.Fix),
+			Detail:     httpsec.SanitizeDiagnosticText(c.Detail),
+			Fix:        httpsec.SanitizeDiagnosticText(c.Fix),
 			DurationMs: c.DurationMs,
 		})
 	}

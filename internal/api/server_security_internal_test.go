@@ -434,5 +434,5 @@ func TestServer_SlowOnlineDoctorOverRealTCP(t *testing.T) {
 	require.Len(t, body.Checks, 1)
 	assert.Equal(t, "monarch", body.Checks[0].Key)
 	assert.Equal(t, "fail", body.Checks[0].Status)
-	assert.Contains(t, body.Checks[0].Detail, "context deadline exceeded")
+	assert.Contains(t, body.Checks[0].Detail, "timed out after 1s")
 }

@@ -42,6 +42,45 @@ func IsOrderStale(orderDate, now time.Time) bool {
 	return orderDate.UTC().Before(StaleCutoff(now))
 }
 
+// OpenUnmatchedSummary aggregates open unmatched orders into pending (within
+// the bank-feed grace window) and stale counts plus the oldest stale age.
+type OpenUnmatchedSummary struct {
+	Open            int
+	Pending         int
+	Stale           int
+	OldestStaleDays int
+}
+
+// SummarizeOpenUnmatched lists open unmatched orders (optionally filtered by
+// canonical provider key) and classifies each order using IsOrderStale and
+// OrderAgeDays so status and doctor checks share one counting implementation.
+func SummarizeOpenUnmatched(repo storage.UnmatchedOrderRepository, provider string, now time.Time) (OpenUnmatchedSummary, error) {
+	openUnmatched, err := repo.ListUnmatchedOrders(storage.UnmatchedFilter{
+		State:    storage.UnmatchedStateOpen,
+		Provider: provider,
+	})
+	if err != nil {
+		return OpenUnmatchedSummary{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	summary := OpenUnmatchedSummary{Open: len(openUnmatched)}
+	for _, u := range openUnmatched {
+		if IsOrderStale(u.OrderDate, now) {
+			summary.Stale++
+			if age := OrderAgeDays(u.OrderDate, now); age > summary.OldestStaleDays {
+				summary.OldestStaleDays = age
+			}
+		} else {
+			summary.Pending++
+		}
+	}
+	return summary, nil
+}
+
 // RetryDaysForAge computes a safe -days lookback window to cover an order of ageDays.
 func RetryDaysForAge(ageDays int) int {
 	days := ageDays + 2

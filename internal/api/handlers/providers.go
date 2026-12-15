@@ -3,6 +3,7 @@ package handlers
 import (
 	"net/http"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -55,8 +56,8 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 			fixHint := ""
 			if !t.Configured {
 				statusStr = "not_configured"
-				detail = sanitizeDiagnosticText(t.UnconfiguredDetail)
-				fixHint = sanitizeDiagnosticText(targets.FixCommand(t.Provider, t.Account, targets.FixCookieFile(h.cfg, t.Provider)))
+				detail = httpsec.SanitizeDiagnosticText(t.UnconfiguredDetail)
+				fixHint = httpsec.SanitizeDiagnosticText(targets.FixCommand(t.Provider, t.Account, targets.FixCookieFile(h.cfg, t.Provider)))
 			}
 			entries = append(entries, dto.ProviderTargetResponse{
 				Provider:         t.Provider,
@@ -81,16 +82,16 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 			}
 			var statusStr string
 			configured := false
-			detail := sanitizeDiagnosticText(s.Detail)
+			detail := httpsec.SanitizeDiagnosticText(s.Detail)
 			fixHint := ""
 			switch s.Reason {
 			case targets.SkipDisabled:
 				statusStr = "disabled"
-				configured = discoveryHasCredentials(s.Provider, disc)
+				configured = disc.HasCredentials(s.Provider)
 				detail = string(s.Reason)
 			case targets.SkipNotConfigured:
 				statusStr = "not_configured"
-				fixHint = sanitizeDiagnosticText(targets.FixCommand(s.Provider, s.Account, targets.FixCookieFile(h.cfg, s.Provider)))
+				fixHint = httpsec.SanitizeDiagnosticText(targets.FixCommand(s.Provider, s.Account, targets.FixCookieFile(h.cfg, s.Provider)))
 			default:
 				statusStr = "excluded"
 				detail = string(s.Reason)
@@ -118,21 +119,4 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 		Providers: entries,
 		Count:     len(entries),
 	})
-}
-
-func discoveryHasCredentials(provider string, disc targets.Discovery) bool {
-	switch provider {
-	case targets.ProviderCostco:
-		return disc.HasCostco
-	case targets.ProviderWalmart:
-		return disc.HasWalmart
-	case targets.ProviderHomeDepot:
-		return disc.HasHomeDepot
-	case targets.ProviderAmazon:
-		return len(disc.AmazonAccounts) > 0
-	case targets.ProviderTarget:
-		return len(disc.TargetAccounts) > 0
-	default:
-		return false
-	}
 }

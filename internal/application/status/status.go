@@ -152,18 +152,9 @@ func Build(repo Repository, opts Options) (Report, error) {
 		return Report{}, fmt.Errorf("list failed orders: %w", err)
 	}
 
-	openUnmatched, err := repo.ListUnmatchedOrders(storage.UnmatchedFilter{
-		State:    storage.UnmatchedStateOpen,
-		Provider: key,
-	})
+	unmatchedSummary, err := appsync.SummarizeOpenUnmatched(repo, key, now)
 	if err != nil {
 		return Report{}, fmt.Errorf("list unmatched orders: %w", err)
-	}
-	staleUnmatched := 0
-	for _, u := range openUnmatched {
-		if appsync.IsOrderStale(u.OrderDate, now) {
-			staleUnmatched++
-		}
 	}
 
 	return Report{
@@ -177,8 +168,8 @@ func Build(repo Repository, opts Options) (Report, error) {
 			Pending:        pendingRes.TotalCount,
 			Provisional:    provisionalRes.TotalCount,
 			Failed:         failedRes.TotalCount,
-			UnmatchedOpen:  len(openUnmatched),
-			UnmatchedStale: staleUnmatched,
+			UnmatchedOpen:  unmatchedSummary.Open,
+			UnmatchedStale: unmatchedSummary.Stale,
 		},
 	}, nil
 }

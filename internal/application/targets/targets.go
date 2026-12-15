@@ -123,6 +123,37 @@ type Discovery struct {
 	HomeDepotDetail  string
 }
 
+// HasCredentials reports whether local credentials were discovered for provider.
+// For multi-account providers (Amazon, Target), each discovered account is
+// validated via AmazonAccountHas / TargetAccountHas when present so empty or
+// unreadable named credential files are not reported as configured.
+func (d Discovery) HasCredentials(provider string) bool {
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case ProviderCostco:
+		return d.HasCostco
+	case ProviderWalmart:
+		return d.HasWalmart
+	case ProviderHomeDepot:
+		return d.HasHomeDepot
+	case ProviderAmazon:
+		for _, acct := range d.AmazonAccounts {
+			if ok, _ := checkAmazonAccount(d, acct); ok {
+				return true
+			}
+		}
+		return false
+	case ProviderTarget:
+		for _, acct := range d.TargetAccounts {
+			if ok, _ := checkTargetAccount(d, acct); ok {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 // Target represents one concrete provider (and optional account) to check or sync.
 type Target struct {
 	Provider           string

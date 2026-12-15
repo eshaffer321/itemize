@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"testing"
 	"time"
@@ -314,4 +315,92 @@ func TestUnmatchedSync_NoWarnLogsForExpectedUnmatchedOrders(t *testing.T) {
 	require.Error(t, skipErr)
 	assert.Equal(t, OutcomeError, errRep.Outcome)
 	assert.GreaterOrEqual(t, logs.countAtOrAbove(slog.LevelWarn), 1, "unexpected skip errors must still log WARN")
+}
+
+type errUnmatchedListRepo struct {
+	*storage.MockRepository
+	err error
+}
+
+func (r *errUnmatchedListRepo) ListUnmatchedOrders(_ storage.UnmatchedFilter) ([]storage.UnmatchedOrder, error) {
+	return nil, r.err
+}
+
+func TestSummarizeOpenUnmatched(t *testing.T) {
+	store := storage.NewMockRepository()
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:   "W-PENDING",
+		Provider:  "walmart",
+		OrderDate: now.AddDate(0, 0, -2),
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:   "W-STALE-8",
+		Provider:  "walmart",
+		OrderDate: now.AddDate(0, 0, -8),
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:   "C-STALE-14",
+		Provider:  "costco",
+		OrderDate: now.AddDate(0, 0, -14),
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:   "W-DISMISSED",
+		Provider:  "walmart",
+		OrderDate: now.AddDate(0, 0, -30),
+	}))
+	_, err := store.DismissUnmatchedOrder("W-DISMISSED", "gift card", now)
+	require.NoError(t, err)
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:   "C-RESOLVED",
+		Provider:  "costco",
+		OrderDate: now.AddDate(0, 0, -25),
+	}))
+	require.NoError(t, store.ResolveUnmatchedOrder("C-RESOLVED", "txn-1", now))
+
+	t.Run("aggregates all open orders and excludes dismissed/resolved", func(t *testing.T) {
+		sum, err := SummarizeOpenUnmatched(store, "", now)
+		require.NoError(t, err)
+		assert.Equal(t, OpenUnmatchedSummary{
+			Open:            3,
+			Pending:         1,
+			Stale:           2,
+			OldestStaleDays: 14,
+		}, sum)
+	})
+
+	t.Run("filters by provider", func(t *testing.T) {
+		sum, err := SummarizeOpenUnmatched(store, "walmart", now)
+		require.NoError(t, err)
+		assert.Equal(t, OpenUnmatchedSummary{
+			Open:            2,
+			Pending:         1,
+			Stale:           1,
+			OldestStaleDays: 8,
+		}, sum)
+	})
+
+	t.Run("zero now defaults to current UTC time", func(t *testing.T) {
+		zeroStore := storage.NewMockRepository()
+		require.NoError(t, zeroStore.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:   "OLD-ORDER",
+			Provider:  "target",
+			OrderDate: time.Now().UTC().AddDate(0, 0, -12),
+		}))
+		sum, err := SummarizeOpenUnmatched(zeroStore, "", time.Time{})
+		require.NoError(t, err)
+		assert.Equal(t, 1, sum.Open)
+		assert.Equal(t, 1, sum.Stale)
+		assert.GreaterOrEqual(t, sum.OldestStaleDays, 11)
+	})
+
+	t.Run("propagates repository errors", func(t *testing.T) {
+		wantErr := errors.New("sqlite busy")
+		_, err := SummarizeOpenUnmatched(&errUnmatchedListRepo{
+			MockRepository: storage.NewMockRepository(),
+			err:            wantErr,
+		}, "", now)
+		require.ErrorIs(t, err, wantErr)
+	})
 }

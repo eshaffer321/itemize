@@ -31,13 +31,14 @@ func TestCategoriesHandler_List(t *testing.T) {
 
 	t.Run("returns 503 service_unavailable when Monarch is unconfigured", func(t *testing.T) {
 		cases := []struct {
-			name     string
-			provider MonarchProvider
+			name        string
+			provider    MonarchProvider
+			wantMessage string
 		}{
-			{"nil provider", nil},
-			{"missing cookie sentinel", func() (*monarch.Client, error) { return nil, clients.ErrMissingMonarchCookie() }},
-			{"nil client without error", func() (*monarch.Client, error) { return nil, nil }},
-			{"generic init error", func() (*monarch.Client, error) { return nil, errors.New("keyring locked") }},
+			{"nil provider", nil, "Monarch is not configured"},
+			{"missing cookie sentinel", func() (*monarch.Client, error) { return nil, clients.ErrMissingMonarchCookie() }, "Monarch is not configured"},
+			{"nil client without error", func() (*monarch.Client, error) { return nil, nil }, "Monarch is not configured"},
+			{"generic init error", func() (*monarch.Client, error) { return nil, errors.New("keyring locked") }, "Monarch client is unavailable"},
 		}
 
 		for _, tc := range cases {
@@ -50,6 +51,7 @@ func TestCategoriesHandler_List(t *testing.T) {
 				var apiErr dto.APIError
 				require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
 				assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+				assert.Equal(t, tc.wantMessage, apiErr.Message)
 			})
 		}
 	})

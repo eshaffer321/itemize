@@ -48,7 +48,7 @@ internal/
 │       ├── cache.go             # SQLite-backed categorizer.Cache adapter
 │       ├── retry.go             # RetryingChatClient wrapper
 │       ├── cliutil/             # Shared subprocess, env, timeout, and JSON-extraction helpers (CLI backends + anthropic)
-│       ├── httpsec/             # Shared loopback checks, safe redirect policy, URL redaction, error sanitization
+│       ├── httpsec/             # Shared loopback checks, safe redirect policy, URL/home-path redaction, diagnostic/error sanitization
 │       ├── llmerr/              # Normalized LLM API errors, retryability, Retry-After parsing
 │       ├── llmretry/            # Context-aware exponential backoff helper
 │       ├── localprobe/          # Loopback discovery for local Ollama and LM Studio servers

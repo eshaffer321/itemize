@@ -13,6 +13,7 @@ import (
 	"time"
 
 	targetgo "github.com/daslicious/target-go"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/adapters/providers/target"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -100,9 +101,9 @@ func OpenTargetSession(account string, base *slog.Logger) (*targetgo.Client, str
 	}
 	client, err := targetgo.Open(path, opts...)
 	if err != nil {
-		return nil, shortenHomePath(path), err
+		return nil, httpsec.ShortenHomePath(path), err
 	}
-	return client, shortenHomePath(path), nil
+	return client, httpsec.ShortenHomePath(path), nil
 }
 
 // targetRenewWindow: a token with less than this left is renewed before a run. Target only renews

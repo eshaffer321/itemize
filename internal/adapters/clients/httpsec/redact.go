@@ -1,4 +1,4 @@
-package handlers
+package httpsec
 
 import (
 	"os"
@@ -10,9 +10,8 @@ import (
 var (
 	// Single-value sensitive headers stop at line breaks, semicolons, or commas.
 	diagHeaderSecretPattern = regexp.MustCompile(`(?i)\b(authorization|x-api-key|x-csrf-?token)\s*:\s*[^\r\n;,]+`)
-	// Cookie headers are semicolon-delimited lists; redact the entire cookie list
-	// rather than stopping at the first ';', so unnamed/bot-defense cookies
-	// (e.g. _px3, cf_clearance) never leak.
+	// Cookie headers are semicolon-delimited lists; redact through end-of-line so
+	// unnamed/bot-defense cookies (e.g. _px3, cf_clearance) never leak.
 	diagCookieHeaderPattern = regexp.MustCompile(`(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n]+`)
 	diagBearerPattern       = regexp.MustCompile(`(?i)\b(bearer)\s+\S+`)
 	// Match greedily through the last '@' within the URL authority without
@@ -26,15 +25,36 @@ var (
 	diagProviderKeyPattern = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{16,}|gh[po]_[A-Za-z0-9]{16,})\b`)
 	diagJWTPattern         = regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]+)?\b`)
 	// Require a path-start left boundary so URL paths like https://host/home/v1
-	// are never rewritten as home directories.
-	diagUnixHomePattern    = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{=:,;])/(?:Users|home)/[^/\s"'` + "`" + `,;:\)\]}]+`)
-	diagWindowsHomePattern = regexp.MustCompile(`(?i)(^|[\s"'` + "`" + `(\[{=:,;])[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s"'` + "`" + `,;:\)\]}]+`)
+	// are never rewritten as home directories. Spaced-username variants require a
+	// trailing path separator and exclude '·' so multi-word usernames like
+	// "/Users/Alice Smith/db.sqlite" are fully scrubbed without consuming prose.
+	diagUnixHomeSpacedPattern    = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{=:,;])/(?:Users|home)/[^/\s"'` + "`" + `,;:\)\]}·]+(?: [^\s/"'` + "`" + `,;:\)\]}·]+){1,3}/`)
+	diagUnixHomePattern          = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{=:,;])/(?:Users|home)/[^/\s"'` + "`" + `,;:\)\]}]+`)
+	diagWindowsHomeSpacedPattern = regexp.MustCompile(`(?i)(^|[\s"'` + "`" + `(\[{=:,;])[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s"'` + "`" + `,;:\)\]}·]+(?: [^\\/\s"'` + "`" + `,;:\)\]}·]+){1,3}(\\\\|\\|/)`)
+	diagWindowsHomePattern       = regexp.MustCompile(`(?i)(^|[\s"'` + "`" + `(\[{=:,;])[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s"'` + "`" + `,;:\)\]}]+`)
 )
 
-// sanitizeDiagnosticText strips raw secrets (cookies, API keys, refresh tokens,
+// ShortenHomePath replaces the current user's home directory prefix on a single
+// filesystem path with "~" for display in diagnostics and hints.
+func ShortenHomePath(path string) string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil || homeDir == "" {
+		return path
+	}
+	if path == homeDir {
+		return "~"
+	}
+	prefix := homeDir + string(filepath.Separator)
+	if strings.HasPrefix(path, prefix) {
+		return "~" + string(filepath.Separator) + strings.TrimPrefix(path, prefix)
+	}
+	return path
+}
+
+// SanitizeDiagnosticText strips raw secrets (cookies, API keys, refresh tokens,
 // bearer/CSRF headers, JSON credential fields, URL userinfo) and absolute user
 // home-directory paths from diagnostic messages returned by HTTP endpoints.
-func sanitizeDiagnosticText(s string) string {
+func SanitizeDiagnosticText(s string) string {
 	if s == "" {
 		return ""
 	}
@@ -130,7 +150,9 @@ func redactHomePaths(s string) string {
 			}
 		}
 	}
+	out = diagUnixHomeSpacedPattern.ReplaceAllString(out, "$1~/")
 	out = diagUnixHomePattern.ReplaceAllString(out, "$1~")
+	out = diagWindowsHomeSpacedPattern.ReplaceAllString(out, "$1~$2")
 	out = diagWindowsHomePattern.ReplaceAllString(out, "$1~")
 	return out
 }

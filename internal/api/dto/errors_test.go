@@ -7,7 +7,6 @@ import (
 )
 
 func TestErrorConstructors(t *testing.T) {
-	assert.Equal(t, APIError{Code: ErrCodeConflict, Message: "lock held"}, ConflictError("lock held"))
 	assert.Equal(t, APIError{Code: ErrCodeBadGateway, Message: "upstream error"}, BadGatewayError("upstream error"))
 	assert.Equal(t, APIError{Code: ErrCodeServiceUnavailable, Message: "not configured"}, ServiceUnavailableError("not configured"))
 
