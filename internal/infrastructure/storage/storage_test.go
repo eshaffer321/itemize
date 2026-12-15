@@ -673,20 +673,23 @@ func TestStorage_ListSyncRuns(t *testing.T) {
 	require.NoError(t, err)
 
 	t.Run("list all runs", func(t *testing.T) {
-		runs, err := store.ListSyncRuns(10)
+		res, err := store.ListSyncRuns(SyncRunFilters{Limit: 10})
 		require.NoError(t, err)
-		assert.Len(t, runs, 2)
+		assert.Equal(t, 2, res.TotalCount)
+		assert.Equal(t, 10, res.Limit)
+		assert.Equal(t, 0, res.Offset)
+		assert.Len(t, res.Runs, 2)
 	})
 
 	t.Run("runs contain expected data", func(t *testing.T) {
-		runs, err := store.ListSyncRuns(10)
+		res, err := store.ListSyncRuns(SyncRunFilters{Limit: 10})
 		require.NoError(t, err)
 
 		// Find the completed walmart run
 		var walmartRun *SyncRun
-		for i := range runs {
-			if runs[i].Provider == "walmart" {
-				walmartRun = &runs[i]
+		for i := range res.Runs {
+			if res.Runs[i].Provider == "walmart" {
+				walmartRun = &res.Runs[i]
 				break
 			}
 		}
@@ -699,20 +702,31 @@ func TestStorage_ListSyncRuns(t *testing.T) {
 		assert.Equal(t, 9, walmartRun.OrdersProcessed)
 	})
 
-	t.Run("list with limit", func(t *testing.T) {
-		runs, err := store.ListSyncRuns(1)
+	t.Run("list with limit and bounds clamping", func(t *testing.T) {
+		res, err := store.ListSyncRuns(SyncRunFilters{Limit: 1})
 		require.NoError(t, err)
-		assert.Len(t, runs, 1)
+		assert.Equal(t, 2, res.TotalCount)
+		assert.Equal(t, 1, res.Limit)
+		assert.Len(t, res.Runs, 1)
+
+		resDefault, err := store.ListSyncRuns(SyncRunFilters{Limit: -5, Offset: -10})
+		require.NoError(t, err)
+		assert.Equal(t, 20, resDefault.Limit)
+		assert.Equal(t, 0, resDefault.Offset)
+
+		resClamped, err := store.ListSyncRuns(SyncRunFilters{Limit: 500})
+		require.NoError(t, err)
+		assert.Equal(t, 100, resClamped.Limit)
 	})
 
 	t.Run("running status for incomplete run", func(t *testing.T) {
-		runs, err := store.ListSyncRuns(10)
+		res, err := store.ListSyncRuns(SyncRunFilters{Limit: 10})
 		require.NoError(t, err)
 
 		var costcoRun *SyncRun
-		for i := range runs {
-			if runs[i].Provider == "costco" {
-				costcoRun = &runs[i]
+		for i := range res.Runs {
+			if res.Runs[i].Provider == "costco" {
+				costcoRun = &res.Runs[i]
 				break
 			}
 		}
@@ -721,6 +735,114 @@ func TestStorage_ListSyncRuns(t *testing.T) {
 		assert.Equal(t, "running", costcoRun.Status)
 		assert.True(t, costcoRun.DryRun)
 	})
+
+	t.Run("filters by normalized provider and dry_run with deterministic same-second pagination", func(t *testing.T) {
+		// Insert same-second rows across providers and dry_run states.
+		hdLive1, err := store.StartSyncRun("Home Depot", 14, false)
+		require.NoError(t, err)
+		hdDry, err := store.StartSyncRun("Home Depot", 14, true)
+		require.NoError(t, err)
+		hdLive2, err := store.StartSyncRun("Home Depot", 7, false)
+		require.NoError(t, err)
+
+		sameTS := "2026-12-14 10:00:00"
+		_, err = store.DB().Exec(`UPDATE sync_runs SET started_at = ? WHERE id IN (?, ?, ?)`, sameTS, hdLive1, hdDry, hdLive2)
+		require.NoError(t, err)
+
+		liveOnly := false
+		page1, err := store.ListSyncRuns(SyncRunFilters{
+			Provider: "homedepot",
+			DryRun:   &liveOnly,
+			Limit:    1,
+			Offset:   0,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, page1.TotalCount)
+		require.Len(t, page1.Runs, 1)
+		assert.Equal(t, hdLive2, page1.Runs[0].ID)
+
+		page2, err := store.ListSyncRuns(SyncRunFilters{
+			Provider: "  HOME DEPOT ",
+			DryRun:   &liveOnly,
+			Limit:    1,
+			Offset:   1,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, page2.TotalCount)
+		require.Len(t, page2.Runs, 1)
+		assert.Equal(t, hdLive1, page2.Runs[0].ID)
+
+		dryOnly := true
+		dryRes, err := store.ListSyncRuns(SyncRunFilters{
+			Provider: "homedepot",
+			DryRun:   &dryOnly,
+			Limit:    10,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, dryRes.TotalCount)
+		require.Len(t, dryRes.Runs, 1)
+		assert.Equal(t, hdDry, dryRes.Runs[0].ID)
+
+		pastEnd, err := store.ListSyncRuns(SyncRunFilters{
+			Provider: "homedepot",
+			DryRun:   &liveOnly,
+			Limit:    1,
+			Offset:   5,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 2, pastEnd.TotalCount)
+		assert.Empty(t, pastEnd.Runs)
+		assert.NotNil(t, pastEnd.Runs)
+	})
+}
+
+func TestMockRepository_ListSyncRuns_Parity(t *testing.T) {
+	repo := NewMockRepository()
+	hd1, err := repo.StartSyncRun("Home Depot", 14, false)
+	require.NoError(t, err)
+	require.NoError(t, repo.CompleteSyncRun(hd1, 4, 3, 1, 0))
+
+	hdDry, err := repo.StartSyncRun("Home Depot", 14, true)
+	require.NoError(t, err)
+	hd2, err := repo.StartSyncRun("Home Depot", 7, false)
+	require.NoError(t, err)
+	_, err = repo.StartSyncRun("Walmart", 14, false)
+	require.NoError(t, err)
+
+	// Force identical startedAt to test id DESC tie-breaking.
+	for _, id := range []int64{hd1, hdDry, hd2} {
+		repo.syncRuns[id].startedAt = "2026-12-14T10:00:00Z"
+	}
+
+	got1, err := repo.GetSyncRun(hd1)
+	require.NoError(t, err)
+	require.NotNil(t, got1)
+	assert.Equal(t, "2026-12-14T10:00:00Z", got1.StartedAt)
+	assert.NotEmpty(t, got1.CompletedAt)
+
+	live := false
+	p1, err := repo.ListSyncRuns(SyncRunFilters{Provider: "homedepot", DryRun: &live, Limit: 1, Offset: 0})
+	require.NoError(t, err)
+	assert.Equal(t, 2, p1.TotalCount)
+	require.Len(t, p1.Runs, 1)
+	assert.Equal(t, hd2, p1.Runs[0].ID)
+
+	p2, err := repo.ListSyncRuns(SyncRunFilters{Provider: "homedepot", DryRun: &live, Limit: 1, Offset: 1})
+	require.NoError(t, err)
+	assert.Equal(t, 2, p2.TotalCount)
+	require.Len(t, p2.Runs, 1)
+	assert.Equal(t, hd1, p2.Runs[0].ID)
+
+	clamped, err := repo.ListSyncRuns(SyncRunFilters{Limit: 999, Offset: -3})
+	require.NoError(t, err)
+	assert.Equal(t, 100, clamped.Limit)
+	assert.Equal(t, 0, clamped.Offset)
+
+	emptyPage, err := repo.ListSyncRuns(SyncRunFilters{Limit: 10, Offset: 50})
+	require.NoError(t, err)
+	assert.Equal(t, 4, emptyPage.TotalCount)
+	assert.Empty(t, emptyPage.Runs)
+	assert.NotNil(t, emptyPage.Runs)
 }
 
 func TestStorage_GetSyncRun(t *testing.T) {

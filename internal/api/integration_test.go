@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,10 +18,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	domainlearn "github.com/eshaffer321/itemize/internal/domain/learn"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
@@ -1289,6 +1295,574 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 	openEnd, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
 	require.NoError(t, err)
 	assert.Empty(t, openEnd)
+}
+
+func TestAPI_Integration_EnrichedOrdersAndDetail(t *testing.T) {
+	testenv.Isolate(t)
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	runID1, err := store.StartSyncRun("Walmart", 14, false)
+	require.NoError(t, err)
+	runID2, err := store.StartSyncRun("Walmart", 14, false)
+	require.NoError(t, err)
+
+	now := time.Date(2026, 12, 12, 18, 0, 0, 0, time.UTC)
+
+	// 1. Single-category order with category_id/category_name/monarch_notes and raw_order_json (must stay hidden).
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		RunID:        runID1,
+		OrderID:      "ORD-SINGLE",
+		Provider:     "walmart",
+		OrderDate:    now,
+		ProcessedAt:  now,
+		OrderTotal:   19.99,
+		Status:       "success",
+		CategoryID:   "cat-groc",
+		CategoryName: "Groceries",
+		MonarchNotes: "Groceries: Organic Eggs",
+		RawOrderJSON: `{"raw":"must-not-appear"}`,
+	}))
+
+	// 2. Multi-item order with item provenance, splits, multi-delivery, order_fees, two attempts, and active+superseded transactions.
+	multiRec := &storage.ProcessingRecord{
+		RunID:         runID1,
+		OrderID:       "ORD-MULTI",
+		Provider:      "walmart",
+		TransactionID: "txn-pending",
+		OrderDate:     now,
+		ProcessedAt:   now,
+		OrderTotal:    55.00,
+		Status:        "provisional",
+		OrderFeesJSON: `{"driver_tip":5.00,"delivery_fee":4.99}`,
+		RawOrderJSON:  `{"raw":"secret-payload"}`,
+		Items: []storage.OrderItem{
+			{
+				Name:        "Almond Milk",
+				Quantity:    2,
+				UnitPrice:   4.50,
+				TotalPrice:  9.00,
+				Category:    "Groceries",
+				CategoryID:  "cat-groc",
+				Source:      "cache",
+				Confidence:  0.65,
+				NeedsReview: true,
+				CacheSource: "llm",
+			},
+			{
+				Name:        "Mystery Gadget",
+				Quantity:    1,
+				UnitPrice:   41.00,
+				TotalPrice:  41.00,
+				Source:      "none",
+				Unmapped:    true,
+				NeedsReview: true,
+			},
+		},
+		Splits: []storage.SplitDetail{
+			{
+				CategoryID:   "cat-groc",
+				CategoryName: "Groceries",
+				Amount:       -14.00,
+				Notes:        "Groceries: Almond Milk",
+				Items: []storage.OrderItem{
+					{
+						Name:        "Almond Milk",
+						Quantity:    2,
+						UnitPrice:   4.50,
+						TotalPrice:  9.00,
+						Category:    "Groceries",
+						CategoryID:  "cat-groc",
+						Source:      "cache",
+						Confidence:  0.65,
+						NeedsReview: true,
+						CacheSource: "llm",
+					},
+				},
+			},
+		},
+	}
+	require.NoError(t, multiRec.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{
+		IsMultiDelivery:           true,
+		ChargeCount:               2,
+		OriginalTransactionIDs:    []string{"txn-c1", "txn-c2"},
+		ChargeAmounts:             []float64{-25.00, -30.00},
+		ConsolidatedTransactionID: "txn-posted",
+	}))
+	require.NoError(t, store.SaveRecord(multiRec))
+
+	// Second attempt on ORD-MULTI (replaces provisional with success) + transaction replacement (creates superseded + active).
+	multiRec2 := *multiRec
+	multiRec2.RunID = runID2
+	multiRec2.TransactionID = "txn-posted"
+	multiRec2.Status = "success"
+	multiRec2.ProcessedAt = now.Add(time.Hour)
+	require.NoError(t, store.SaveRecord(&multiRec2))
+
+	require.NoError(t, store.SaveOrderTransaction(&storage.OrderTransaction{
+		RunID:         runID1,
+		OrderID:       "ORD-MULTI",
+		TransactionID: "txn-pending",
+		Role:          "matched",
+		Amount:        -55.00,
+	}))
+	require.NoError(t, store.RetargetOrderTransaction("txn-pending", &storage.OrderTransaction{
+		RunID:         runID2,
+		OrderID:       "ORD-MULTI",
+		TransactionID: "txn-posted",
+		Role:          "posted_replacement",
+		Amount:        -55.00,
+		CategoryID:    "cat-groc",
+		CategoryName:  "Groceries",
+		Notes:         "posted",
+	}))
+
+	// 3. Amazon refund-group match_diagnostics_json round-trip.
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		RunID:                runID2,
+		OrderID:              "AMZ-REFUND-1",
+		Provider:             "amazon",
+		OrderDate:            now,
+		ProcessedAt:          now,
+		OrderTotal:           -12.50,
+		Status:               "success",
+		MatchDiagnosticsJSON: `{"refund_group_id":"amazon-refund-group:grp1","member_order_ids":["AMZ-1","AMZ-2"]}`,
+	}))
+
+	// 4. Legacy row with corrupt JSON in order_fees_json, match_diagnostics_json, and multi_delivery_data, and no attempts/transactions.
+	_, err = store.DB().Exec(`
+		INSERT INTO processing_records (
+			order_id, provider, order_date, processed_at,
+			order_total, order_subtotal, order_tax, order_tip, transaction_amount,
+			split_count, status, item_count, match_confidence, dry_run,
+			order_fees_json, match_diagnostics_json, multi_delivery_data, raw_order_json
+		) VALUES (
+			'ORD-CORRUPT-SQL', 'costco', '2026-12-12', '2026-12-12 18:00:00',
+			30.00, 27.00, 3.00, 0, -30.00,
+			0, 'success', 0, 1.0, 0,
+			'{corrupt-fees', '{corrupt-diag', '{corrupt-md', '{"raw":"corrupt-secret"}'
+		)
+	`)
+	require.NoError(t, err)
+
+	t.Run("GET /api/orders returns enriched metadata without transactions, attempts, or raw_order_json", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/orders")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(body), "must-not-appear")
+		assert.NotContains(t, string(body), "secret-payload")
+		assert.NotContains(t, string(body), "corrupt-secret")
+		assert.NotContains(t, string(body), `"raw_order_json"`)
+
+		var rawList struct {
+			Orders []map[string]any `json:"orders"`
+		}
+		require.NoError(t, json.Unmarshal(body, &rawList))
+		for _, o := range rawList.Orders {
+			assert.NotContains(t, o, "transactions")
+			assert.NotContains(t, o, "attempts")
+		}
+
+		var list dto.OrderListResponse
+		require.NoError(t, json.Unmarshal(body, &list))
+		byID := make(map[string]dto.OrderResponse, len(list.Orders))
+		for _, o := range list.Orders {
+			byID[o.OrderID] = o
+		}
+
+		single := byID["ORD-SINGLE"]
+		assert.Equal(t, "cat-groc", single.CategoryID)
+		assert.Equal(t, "Groceries", single.CategoryName)
+		assert.Equal(t, "Groceries: Organic Eggs", single.MonarchNotes)
+
+		multi := byID["ORD-MULTI"]
+		require.Len(t, multi.Items, 2)
+		assert.Equal(t, "cat-groc", multi.Items[0].CategoryID)
+		assert.Equal(t, "cache", multi.Items[0].Source)
+		assert.Equal(t, 0.65, multi.Items[0].Confidence)
+		assert.True(t, multi.Items[0].NeedsReview)
+		assert.Equal(t, "llm", multi.Items[0].CacheSource)
+		assert.True(t, multi.Items[1].Unmapped)
+		require.Len(t, multi.Splits, 1)
+		require.Len(t, multi.Splits[0].Items, 1)
+		assert.Equal(t, "llm", multi.Splits[0].Items[0].CacheSource)
+		assert.True(t, multi.Splits[0].Items[0].NeedsReview)
+		assert.JSONEq(t, `{"driver_tip":5.00,"delivery_fee":4.99}`, string(multi.OrderFees))
+		require.NotNil(t, multi.MultiDeliveryData)
+		assert.Equal(t, "txn-posted", multi.MultiDeliveryData.ConsolidatedTransactionID)
+
+		refund := byID["AMZ-REFUND-1"]
+		assert.JSONEq(t, `{"refund_group_id":"amazon-refund-group:grp1","member_order_ids":["AMZ-1","AMZ-2"]}`, string(refund.MatchDiagnostics))
+
+		corrupt := byID["ORD-CORRUPT-SQL"]
+		assert.Empty(t, corrupt.OrderFees)
+		assert.Empty(t, corrupt.MatchDiagnostics)
+		assert.Nil(t, corrupt.MultiDeliveryData)
+	})
+
+	t.Run("GET /api/orders/{id} returns transactions (active + superseded) and attempts with run_id & created_at", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/orders/ORD-MULTI")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(body), "secret-payload")
+		assert.NotContains(t, string(body), `"raw_order_json"`)
+
+		var detail dto.OrderDetailResponse
+		require.NoError(t, json.Unmarshal(body, &detail))
+		assert.Equal(t, "ORD-MULTI", detail.OrderID)
+		assert.Equal(t, "txn-posted", detail.TransactionID)
+		require.Len(t, detail.Transactions, 2)
+		assert.Equal(t, "txn-pending", detail.Transactions[0].TransactionID)
+		assert.NotEmpty(t, detail.Transactions[0].SupersededAt)
+		assert.Equal(t, "txn-posted", detail.Transactions[1].TransactionID)
+		assert.Empty(t, detail.Transactions[1].SupersededAt)
+		assert.Equal(t, "Groceries", detail.Transactions[1].CategoryName)
+
+		require.Len(t, detail.Attempts, 2)
+		assert.Equal(t, runID1, detail.Attempts[0].RunID)
+		assert.Equal(t, "provisional", detail.Attempts[0].Status)
+		assert.NotEmpty(t, detail.Attempts[0].CreatedAt)
+		assert.Equal(t, runID2, detail.Attempts[1].RunID)
+		assert.Equal(t, "success", detail.Attempts[1].Status)
+		assert.NotEmpty(t, detail.Attempts[1].CreatedAt)
+	})
+
+	t.Run("GET /api/orders/{id} with corrupt legacy JSON and no transactions/attempts returns 200 with [] slices", func(t *testing.T) {
+		resp, err := http.Get(ts.URL + "/api/orders/ORD-CORRUPT-SQL")
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		assert.Contains(t, string(body), `"transactions":[]`)
+		assert.Contains(t, string(body), `"attempts":[]`)
+
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(body, &raw))
+		assert.NotContains(t, raw, "order_fees")
+		assert.NotContains(t, raw, "match_diagnostics")
+		assert.NotContains(t, raw, "multi_delivery_data")
+		assert.NotContains(t, raw, "raw_order_json")
+	})
+}
+
+func TestAPI_Integration_SyncRunsFilteringAndPagination(t *testing.T) {
+	testenv.Isolate(t)
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	hdLive1, err := store.StartSyncRun("Home Depot", 14, false)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(hdLive1, 3, 2, 1, 0))
+
+	hdDry, err := store.StartSyncRun("Home Depot", 14, true)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(hdDry, 2, 2, 0, 0))
+
+	walmartLive, err := store.StartSyncRun("Walmart", 7, false)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(walmartLive, 4, 4, 0, 0))
+
+	hdLive2, err := store.StartSyncRun("Home Depot", 30, false)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(hdLive2, 5, 5, 0, 0))
+
+	// Put all rows in the exact same second to verify deterministic id DESC tie-breaking.
+	_, err = store.DB().Exec(`UPDATE sync_runs SET started_at = '2026-12-14 12:00:00'`)
+	require.NoError(t, err)
+
+	t.Run("paginates filtered Home Depot live runs deterministically with zero duplicates or skips", func(t *testing.T) {
+		resp0, err := http.Get(ts.URL + "/api/runs?provider=homedepot&dry_run=false&limit=1&offset=0")
+		require.NoError(t, err)
+		defer resp0.Body.Close()
+		require.Equal(t, http.StatusOK, resp0.StatusCode)
+
+		var page0 dto.SyncRunListResponse
+		require.NoError(t, json.NewDecoder(resp0.Body).Decode(&page0))
+		assert.Equal(t, 2, page0.TotalCount)
+		assert.Equal(t, 1, page0.Count)
+		assert.Equal(t, 1, page0.Limit)
+		assert.Equal(t, 0, page0.Offset)
+		require.Len(t, page0.Runs, 1)
+		assert.Equal(t, hdLive2, page0.Runs[0].ID)
+		assert.Equal(t, "Home Depot", page0.Runs[0].Provider)
+		assert.False(t, page0.Runs[0].DryRun)
+
+		resp1, err := http.Get(ts.URL + "/api/runs?provider=homedepot&dry_run=false&limit=1&offset=1")
+		require.NoError(t, err)
+		defer resp1.Body.Close()
+		require.Equal(t, http.StatusOK, resp1.StatusCode)
+
+		var page1 dto.SyncRunListResponse
+		require.NoError(t, json.NewDecoder(resp1.Body).Decode(&page1))
+		assert.Equal(t, 2, page1.TotalCount)
+		assert.Equal(t, 1, page1.Count)
+		assert.Equal(t, 1, page1.Limit)
+		assert.Equal(t, 1, page1.Offset)
+		require.Len(t, page1.Runs, 1)
+		assert.Equal(t, hdLive1, page1.Runs[0].ID)
+		assert.NotEqual(t, page0.Runs[0].ID, page1.Runs[0].ID)
+
+		// Past-end offset returns empty [] with accurate total_count.
+		resp2, err := http.Get(ts.URL + "/api/runs?provider=homedepot&dry_run=false&limit=1&offset=2")
+		require.NoError(t, err)
+		defer resp2.Body.Close()
+		require.Equal(t, http.StatusOK, resp2.StatusCode)
+		body2, err := io.ReadAll(resp2.Body)
+		require.NoError(t, err)
+		assert.Contains(t, string(body2), `"runs":[]`)
+		var page2 dto.SyncRunListResponse
+		require.NoError(t, json.Unmarshal(body2, &page2))
+		assert.Equal(t, 2, page2.TotalCount)
+		assert.Equal(t, 0, page2.Count)
+	})
+
+	t.Run("dry_run=true returns only dry-run and invalid dry_run returns 400", func(t *testing.T) {
+		respDry, err := http.Get(ts.URL + "/api/runs?provider=homedepot&dry_run=true")
+		require.NoError(t, err)
+		defer respDry.Body.Close()
+		require.Equal(t, http.StatusOK, respDry.StatusCode)
+		var dryList dto.SyncRunListResponse
+		require.NoError(t, json.NewDecoder(respDry.Body).Decode(&dryList))
+		assert.Equal(t, 1, dryList.TotalCount)
+		require.Len(t, dryList.Runs, 1)
+		assert.Equal(t, hdDry, dryList.Runs[0].ID)
+
+		respBad, err := http.Get(ts.URL + "/api/runs?dry_run=invalid")
+		require.NoError(t, err)
+		defer respBad.Body.Close()
+		assert.Equal(t, http.StatusBadRequest, respBad.StatusCode)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(respBad.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+	})
+}
+
+type integrationRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f integrationRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type integrationOrderItem struct {
+	name  string
+	price float64
+}
+
+func (i integrationOrderItem) GetName() string        { return i.name }
+func (i integrationOrderItem) GetPrice() float64      { return i.price }
+func (i integrationOrderItem) GetQuantity() float64   { return 1 }
+func (i integrationOrderItem) GetUnitPrice() float64  { return i.price }
+func (i integrationOrderItem) GetDescription() string { return "" }
+func (i integrationOrderItem) GetSKU() string         { return "" }
+func (i integrationOrderItem) GetCategory() string    { return "" }
+
+type integrationOrder struct {
+	id    string
+	date  time.Time
+	total float64
+	items []providers.OrderItem
+}
+
+func (o integrationOrder) GetID() string                   { return o.id }
+func (o integrationOrder) GetDate() time.Time              { return o.date }
+func (o integrationOrder) GetTotal() float64               { return o.total }
+func (o integrationOrder) GetSubtotal() float64            { return o.total }
+func (o integrationOrder) GetTax() float64                 { return 0 }
+func (o integrationOrder) GetTip() float64                 { return 0 }
+func (o integrationOrder) GetFees() float64                { return 0 }
+func (o integrationOrder) GetItems() []providers.OrderItem { return o.items }
+func (o integrationOrder) GetProviderName() string         { return "Costco" }
+func (o integrationOrder) GetRawData() interface{}         { return nil }
+
+type integrationProvider struct {
+	orders []providers.Order
+}
+
+func (p *integrationProvider) Name() string        { return "costco" }
+func (p *integrationProvider) DisplayName() string { return "Costco" }
+func (p *integrationProvider) FetchOrders(context.Context, providers.FetchOptions) (providers.FetchResult, error) {
+	return providers.FetchResult{Orders: p.orders}, nil
+}
+func (p *integrationProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
+	return nil, nil
+}
+func (p *integrationProvider) SupportsDeliveryTips() bool        { return false }
+func (p *integrationProvider) SupportsRefunds() bool             { return false }
+func (p *integrationProvider) SupportsBulkFetch() bool           { return true }
+func (p *integrationProvider) GetRateLimit() time.Duration       { return 0 }
+func (p *integrationProvider) HealthCheck(context.Context) error { return nil }
+
+type integrationStubBackend struct{}
+
+func (b *integrationStubBackend) Info() categorizer.BackendInfo {
+	return categorizer.BackendInfo{Provider: "stub", Model: "stub-model"}
+}
+
+func (b *integrationStubBackend) Classify(_ context.Context, req categorizer.ClassifyRequest) (*categorizer.ClassifyResponse, error) {
+	decisions := make([]categorizer.ItemDecision, len(req.Items))
+	for i := range req.Items {
+		decisions[i] = categorizer.ItemDecision{
+			CategoryID:   "cat-llm",
+			CategoryName: "Groceries",
+			Confidence:   0.88,
+			Source:       categorizer.SourceLLM,
+		}
+	}
+	return &categorizer.ClassifyResponse{Model: "stub-model", Decisions: decisions}, nil
+}
+
+func (b *integrationStubBackend) HealthCheck(context.Context) error { return nil }
+
+func TestAPI_Integration_SyncNoCacheAndRunLinkage(t *testing.T) {
+	testenv.Isolate(t)
+	dbPath := filepath.Join(t.TempDir(), "sync_api.db")
+	store, err := storage.NewStorage(dbPath)
+	require.NoError(t, err)
+	defer store.Close()
+
+	require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     "organic milk",
+		ItemName:     "Organic Milk",
+		CategoryID:   "cat-cached",
+		CategoryName: "Cached Category",
+		Source:       storage.CacheSourceUser,
+	}))
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	mClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: "https://monarch.test",
+		Cookie:  "session_id=test",
+		HTTPClient: &http.Client{
+			Transport: integrationRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				bodyBytes, _ := io.ReadAll(r.Body)
+				body := string(bodyBytes)
+				var payload map[string]any
+				if strings.Contains(body, "categories") && !strings.Contains(body, "allTransactions") {
+					payload = map[string]any{
+						"data": map[string]any{
+							"categories": []map[string]any{
+								{"id": "cat-cached", "name": "Cached Category", "isDisabled": false, "group": map[string]any{"id": "g1", "name": "Living", "type": "expense"}},
+								{"id": "cat-llm", "name": "Groceries", "isDisabled": false, "group": map[string]any{"id": "g1", "name": "Living", "type": "expense"}},
+							},
+						},
+					}
+				} else {
+					payload = map[string]any{
+						"data": map[string]any{
+							"allTransactions": map[string]any{
+								"totalCount": 1,
+								"results": []map[string]any{
+									{
+										"id":       "tx-int-1",
+										"amount":   -18.00,
+										"date":     today.Format("2006-01-02"),
+										"merchant": map[string]any{"id": "m-costco", "name": "Costco"},
+									},
+								},
+							},
+						},
+					}
+				}
+				raw, mErr := json.Marshal(payload)
+				if mErr != nil {
+					return nil, mErr
+				}
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/json")
+				return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+			}),
+		},
+	})
+	require.NoError(t, err)
+
+	sharedClients := &clients.Clients{
+		Monarch:         mClient,
+		Categorizer:     categorizer.NewCategorizerWithBackend(&integrationStubBackend{}, clients.NewStorageCache(store, nil)),
+		ReviewThreshold: 0.75,
+	}
+	svc := service.NewSyncService(&config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}, sharedClients, store, nil, map[string]service.ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &integrationProvider{
+				orders: []providers.Order{
+					integrationOrder{
+						id:    "CST-INT-1",
+						date:  today,
+						total: 18.00,
+						items: []providers.OrderItem{
+							integrationOrderItem{name: "Organic Milk", price: 18.00},
+						},
+					},
+				},
+			}, nil
+		},
+	})
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	}()
+
+	server := api.NewServer(api.DefaultConfig(), store, svc, mClient, nil)
+	ts := httptest.NewServer(server.Router())
+	defer ts.Close()
+
+	postResp, err := http.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"costco","dry_run":true,"no_cache":true,"lookback_days":14}`))
+	require.NoError(t, err)
+	defer postResp.Body.Close()
+	require.Equal(t, http.StatusAccepted, postResp.StatusCode)
+
+	var startResp dto.StartSyncResponse
+	require.NoError(t, json.NewDecoder(postResp.Body).Decode(&startResp))
+
+	var jobResp dto.SyncJobResponse
+	require.Eventually(t, func() bool {
+		resp, getErr := http.Get(ts.URL + "/api/sync/" + startResp.JobID)
+		if getErr != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+		if decErr := json.NewDecoder(resp.Body).Decode(&jobResp); decErr != nil {
+			return false
+		}
+		return jobResp.Status == string(service.StatusCompleted) || jobResp.Status == string(service.StatusFailed)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, string(service.StatusCompleted), jobResp.Status, "error=%v", jobResp.Error)
+	require.NotNil(t, jobResp.Result)
+	assert.Positive(t, jobResp.Result.RunID)
+	assert.Equal(t, 1, jobResp.Result.ProcessedCount)
+	assert.Equal(t, 0, jobResp.Result.Sources.Cache)
+	assert.Equal(t, 1, jobResp.Result.Sources.LLM)
+	require.NotNil(t, jobResp.Result.FetchSummary)
+	assert.Equal(t, 1, jobResp.Result.FetchSummary.OrdersFetched)
+	require.Len(t, jobResp.Result.OrderReports, 1)
+	assert.Equal(t, "CST-INT-1", jobResp.Result.OrderReports[0].OrderID)
+
+	// Confirm run_id links directly to GET /api/runs/{id}.
+	runResp, err := http.Get(ts.URL + "/api/runs/" + strconv.FormatInt(jobResp.Result.RunID, 10))
+	require.NoError(t, err)
+	defer runResp.Body.Close()
+	require.Equal(t, http.StatusOK, runResp.StatusCode)
+	var run dto.SyncRunResponse
+	require.NoError(t, json.NewDecoder(runResp.Body).Decode(&run))
+	assert.Equal(t, jobResp.Result.RunID, run.ID)
+	assert.Equal(t, "Costco", run.Provider)
+	assert.True(t, run.DryRun)
 }
 
 type integMonarchCatSvc struct {

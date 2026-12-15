@@ -3,6 +3,7 @@ package handlers
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/go-chi/chi/v5"
 
@@ -22,22 +23,36 @@ func NewRunsHandler(repo storage.Repository) *RunsHandler {
 	}
 }
 
-// List handles GET /api/runs - returns list of sync runs.
+// List handles GET /api/runs - returns filtered, paginated list of sync runs.
 func (h *RunsHandler) List(w http.ResponseWriter, r *http.Request) {
-	limit := ParseIntParam(r, "limit", 20)
+	dryRun, err := ParseOptionalBoolParam(r, "dry_run")
+	if err != nil {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid dry_run parameter: must be a boolean"))
+		return
+	}
 
-	runs, err := h.repo.ListSyncRuns(limit)
+	filters := storage.SyncRunFilters{
+		Provider: strings.TrimSpace(r.URL.Query().Get("provider")),
+		DryRun:   dryRun,
+		Limit:    ParseIntParam(r, "limit", 20),
+		Offset:   ParseIntParam(r, "offset", 0),
+	}
+
+	result, err := h.repo.ListSyncRuns(filters)
 	if err != nil {
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
 
 	response := dto.SyncRunListResponse{
-		Runs:  make([]dto.SyncRunResponse, 0, len(runs)),
-		Count: len(runs),
+		Runs:       make([]dto.SyncRunResponse, 0, len(result.Runs)),
+		Count:      len(result.Runs),
+		TotalCount: result.TotalCount,
+		Limit:      result.Limit,
+		Offset:     result.Offset,
 	}
 
-	for _, run := range runs {
+	for _, run := range result.Runs {
 		response.Runs = append(response.Runs, toSyncRunResponse(run))
 	}
 

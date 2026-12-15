@@ -888,3 +888,11 @@ observability:
 	assert.Equal(t, "member@example.com", cfg.Providers.Costco.Email)
 	assert.Equal(t, "warn", cfg.Observability.Logging.Level)
 }
+
+func TestNormalizeProviderKey(t *testing.T) {
+	assert.Equal(t, "", NormalizeProviderKey(""))
+	assert.Equal(t, "", NormalizeProviderKey("   "))
+	assert.Equal(t, "homedepot", NormalizeProviderKey("Home Depot"))
+	assert.Equal(t, "homedepot", NormalizeProviderKey("  homedepot  "))
+	assert.Equal(t, "walmart", NormalizeProviderKey("Walmart"))
+}

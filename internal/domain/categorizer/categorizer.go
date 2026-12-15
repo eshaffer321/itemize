@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -27,19 +28,20 @@ type Category struct {
 // as uncertain (for CLI callouts and Monarch NeedsReview flagging).
 const LowConfidenceThreshold = 0.75
 
-// IsLowConfidence reports whether a single categorization is an unconfirmed
-// model guess (or unassigned item) that requires human review under threshold.
+// IsLowConfidenceSignals reports whether categorization provenance and
+// confidence signals indicate an unconfirmed guess (or unassigned item)
+// requiring human review under threshold, without inspecting CategoryID.
 // Confirmed user/learned cache hits, deterministic rules, and user edits
 // always return false. If threshold <= 0, LowConfidenceThreshold is used.
-func IsLowConfidence(cat ItemCategorization, threshold float64) bool {
+func IsLowConfidenceSignals(source, cacheSource string, confidence float64, confidenceUnknown, needsReview bool, threshold float64) bool {
 	if threshold <= 0 {
 		threshold = LowConfidenceThreshold
 	}
-	switch cat.Source {
+	switch source {
 	case SourceRule, SourceUser, SourceLearned:
 		return false
 	case SourceCache:
-		if cat.CacheSource != SourceLLM {
+		if cacheSource != SourceLLM {
 			return false // user, learned, or legacy untyped cache entry
 		}
 	case SourceNone:
@@ -49,7 +51,19 @@ func IsLowConfidence(cat ItemCategorization, threshold float64) bool {
 	default:
 		return false
 	}
-	return cat.NeedsReview || cat.ConfidenceUnknown || cat.Confidence < threshold || strings.TrimSpace(cat.CategoryID) == ""
+	return needsReview || confidenceUnknown || confidence < threshold
+}
+
+// IsLowConfidence reports whether a single categorization is an unconfirmed
+// model guess (or unassigned item) that requires human review under threshold.
+// Confirmed user/learned cache hits, deterministic rules, and user edits
+// always return false. If threshold <= 0, LowConfidenceThreshold is used.
+func IsLowConfidence(cat ItemCategorization, threshold float64) bool {
+	if IsLowConfidenceSignals(cat.Source, cat.CacheSource, cat.Confidence, cat.ConfidenceUnknown, cat.NeedsReview, threshold) {
+		return true
+	}
+	return (cat.Source == SourceLLM || (cat.Source == SourceCache && cat.CacheSource == SourceLLM)) &&
+		strings.TrimSpace(cat.CategoryID) == ""
 }
 
 // HasLowConfidenceLLM reports whether any item was categorized by the LLM (or
@@ -164,6 +178,24 @@ func NewCategorizer(client ChatClient, cache Cache, model string) *Categorizer {
 		}
 	}
 	return NewCategorizerWithBackend(NewChatBackend(client, model), cache)
+}
+
+// WithCache returns a shallow copy of c using cache while preserving its
+// backend, rules, prompt hints, examples, and review settings without mutating c.
+func (c *Categorizer) WithCache(cache Cache) *Categorizer {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.cache = cache
+	cp.promptHints = slices.Clone(c.promptHints)
+	cp.rules = slices.Clone(c.rules)
+	cp.examples = slices.Clone(c.examples)
+	if c.allowExplicitReview != nil {
+		v := *c.allowExplicitReview
+		cp.allowExplicitReview = &v
+	}
+	return &cp
 }
 
 // SetExamples configures static few-shot examples (typically user/learned cache

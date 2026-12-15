@@ -123,19 +123,12 @@ type Discovery struct {
 	HomeDepotDetail  string
 }
 
-// NormalizeProviderKey normalizes a stored or user-supplied provider name
-// (for example, "Home Depot" or "  homedepot  ") to its canonical lookup key.
-// An empty or whitespace-only name returns "".
-func NormalizeProviderKey(name string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", ""))
-}
-
 // HasCredentials reports whether local credentials were discovered for provider.
 // For multi-account providers (Amazon, Target), each discovered account is
 // validated via AmazonAccountHas / TargetAccountHas when present so empty or
 // unreadable named credential files are not reported as configured.
 func (d Discovery) HasCredentials(provider string) bool {
-	switch NormalizeProviderKey(provider) {
+	switch config.NormalizeProviderKey(provider) {
 	case ProviderCostco:
 		return d.HasCostco
 	case ProviderWalmart:
@@ -620,7 +613,7 @@ func (f Filter) excludesAccount(provider, account string) bool {
 
 // SupportsAccounts reports whether provider supports multiple named accounts.
 func SupportsAccounts(provider string) bool {
-	switch NormalizeProviderKey(provider) {
+	switch config.NormalizeProviderKey(provider) {
 	case ProviderAmazon, ProviderTarget:
 		return true
 	default:
@@ -642,7 +635,7 @@ func FixCookieFile(cfg *config.Config, provider string) string {
 	if cfg == nil {
 		return ""
 	}
-	if NormalizeProviderKey(provider) == ProviderHomeDepot {
+	if config.NormalizeProviderKey(provider) == ProviderHomeDepot {
 		return cfg.Providers.HomeDepot.CookieFile
 	}
 	return cfg.Providers.Amazon.CookieFile
@@ -653,7 +646,7 @@ func IsProviderEnabled(cfg *config.Config, provider string) bool {
 	if cfg == nil {
 		return false
 	}
-	switch NormalizeProviderKey(provider) {
+	switch config.NormalizeProviderKey(provider) {
 	case ProviderCostco:
 		return cfg.Providers.Costco.IsEnabled()
 	case ProviderWalmart:
@@ -673,7 +666,7 @@ func IsProviderEnabled(cfg *config.Config, provider string) bool {
 func ResolveLimits(cfg *config.Config, provider string, daysOverride, maxOverride *int) (int, int) {
 	var days, maxOrders int
 	if cfg != nil {
-		switch NormalizeProviderKey(provider) {
+		switch config.NormalizeProviderKey(provider) {
 		case ProviderCostco:
 			days = cfg.Providers.Costco.LookbackDays
 			maxOrders = cfg.Providers.Costco.MaxOrders
@@ -705,7 +698,7 @@ func ResolveLimits(cfg *config.Config, provider string, daysOverride, maxOverrid
 
 // ProviderTitle returns the capitalized display name of a provider.
 func ProviderTitle(provider string) string {
-	switch NormalizeProviderKey(provider) {
+	switch config.NormalizeProviderKey(provider) {
 	case ProviderCostco:
 		return "Costco"
 	case ProviderWalmart:
@@ -746,7 +739,7 @@ func FormatDisplayName(provider, account string) string {
 // FixCommand returns an actionable CLI command or instruction to fix auth/setup
 // for a given provider and account.
 func FixCommand(provider, account, cookieFile string) string {
-	switch NormalizeProviderKey(provider) {
+	switch config.NormalizeProviderKey(provider) {
 	case ProviderAmazon:
 		if cookieFile != "" && account == "" {
 			return fmt.Sprintf("itemize amazon setup -account default -cookie-file %q", cookieFile)

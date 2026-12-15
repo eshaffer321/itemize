@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -140,6 +141,29 @@ type Clients struct {
 	ReviewLowConfidence *bool
 	IncludeOrderLinks   *bool
 	ReviewThreshold     float64
+}
+
+// WithoutPersistentCache returns a shallow copy of c whose Categorizer uses a
+// fresh in-memory cache instead of a shared persistent cache, avoiding both
+// SQLite cache reads/writes and mutations to shared Clients across jobs.
+func (c *Clients) WithoutPersistentCache() *Clients {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.ExcludeCategories = slices.Clone(c.ExcludeCategories)
+	if c.ReviewLowConfidence != nil {
+		v := *c.ReviewLowConfidence
+		cp.ReviewLowConfidence = &v
+	}
+	if c.IncludeOrderLinks != nil {
+		v := *c.IncludeOrderLinks
+		cp.IncludeOrderLinks = &v
+	}
+	if c.Categorizer != nil {
+		cp.Categorizer = c.Categorizer.WithCache(categorizer.NewMemoryCache())
+	}
+	return &cp
 }
 
 // ClientOptions configures optional dependencies when constructing Clients.

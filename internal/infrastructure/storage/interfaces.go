@@ -113,11 +113,27 @@ type SyncRunRepository interface {
 	// CompleteSyncRun records the completion of a sync run
 	CompleteSyncRun(runID int64, ordersFound, processed, skipped, errors int) error
 
-	// ListSyncRuns returns recent sync runs
-	ListSyncRuns(limit int) ([]SyncRun, error)
+	// ListSyncRuns returns sync runs matching filters with pagination.
+	ListSyncRuns(filters SyncRunFilters) (*SyncRunListResult, error)
 
 	// GetSyncRun retrieves a sync run by ID
 	GetSyncRun(runID int64) (*SyncRun, error)
+}
+
+// SyncRunFilters defines filters for listing sync runs.
+type SyncRunFilters struct {
+	Provider string // Optional provider filter (case- and space-insensitive)
+	DryRun   *bool  // Optional dry-run filter (nil = all)
+	Limit    int    // Max results (<= 0 -> 20, > 100 -> 100)
+	Offset   int    // Pagination offset (< 0 -> 0)
+}
+
+// SyncRunListResult contains paginated sync run results.
+type SyncRunListResult struct {
+	Runs       []SyncRun `json:"runs"`
+	TotalCount int       `json:"total_count"`
+	Limit      int       `json:"limit"`
+	Offset     int       `json:"offset"`
 }
 
 // SyncRun represents a sync run record

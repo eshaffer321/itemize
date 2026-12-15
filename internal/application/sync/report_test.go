@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -471,4 +472,189 @@ func TestBuildOrderReportAt_MixedAndAllUnassignedNotesOnlyLabel(t *testing.T) {
 		assert.Equal(t, "", rep.Splits[0].CategoryID)
 		assert.Equal(t, "Unassigned", rep.Splits[0].CategoryName)
 	})
+}
+
+func TestItemNeedsReview(t *testing.T) {
+	cases := []struct {
+		name      string
+		item      ItemReport
+		threshold float64
+		want      bool
+	}{
+		{
+			name:      "explicit NeedsReview flag on LLM needs review even above threshold",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: 0.95, NeedsReview: true},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "explicit NeedsReview flag on LLM cache hit needs review even above threshold",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.95, NeedsReview: true},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "unassigned SourceNone always needs review even without NeedsReview flag",
+			item:      ItemReport{Source: categorizer.SourceNone, Confidence: 1.0},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "deterministic rule is immune even if NeedsReview is set",
+			item:      ItemReport{Source: categorizer.SourceRule, NeedsReview: true},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "user edit is immune even if NeedsReview is set",
+			item:      ItemReport{Source: categorizer.SourceUser, NeedsReview: true},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "LLM below threshold needs review",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: 0.74},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "LLM at threshold does not need review",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: 0.75},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "LLM with unknown confidence needs review",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: 0.99, ConfidenceUnknown: true},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "LLM cache hit below custom threshold needs review",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.80},
+			threshold: 0.85,
+			want:      true,
+		},
+		{
+			name:      "LLM cache hit with unknown confidence needs review",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, ConfidenceUnknown: true},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "user cache hit below threshold does not need review",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceUser, Confidence: 0.10},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "learned cache hit does not need review",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceLearned, Confidence: 0.10},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "rule does not need review",
+			item:      ItemReport{Source: categorizer.SourceRule, Confidence: 1.0},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "non-positive threshold falls back to LowConfidenceThreshold",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: LowConfidenceThreshold - 0.01},
+			threshold: 0,
+			want:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ItemNeedsReview(tc.item, tc.threshold))
+		})
+	}
+}
+
+func TestFormatOrderReports(t *testing.T) {
+	empty := FormatOrderReports(nil, 0.75, nil)
+	assert.NotNil(t, empty)
+	assert.Empty(t, empty)
+
+	orderDate := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	srcGroup := []string{"Item A", "Item B"}
+	formatted := FormatOrderReports([]OrderReport{
+		{
+			OrderID:                 "ORD-1",
+			OrderDate:               orderDate,
+			OrderTotal:              45.00,
+			Outcome:                 OutcomeProcessed,
+			Reason:                  "raw-reason",
+			TransactionID:           "tx-1",
+			TransactionAmount:       -45.00,
+			MatchedTransactionCount: 1,
+			ReviewThreshold:         0.80,
+			Splits: []SplitReport{
+				{
+					CategoryID:   "cat-1",
+					CategoryName: "Groceries",
+					Amount:       -45.00,
+					Items: []ItemReport{
+						{Name: "Low Conf", Price: 20.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.79},
+						{Name: "High Conf", Price: 25.00, Quantity: 2, Source: categorizer.SourceLLM, Confidence: 0.85},
+						{Name: "Legacy Unscored", Price: 5.00, Quantity: 1, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, ConfidenceUnknown: true},
+						{Name: "Scored Zero", Price: 4.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.0},
+					},
+				},
+			},
+			Refunds: []OrderReport{
+				{
+					OrderID:   "ORD-1-REF",
+					Outcome:   OutcomeRefund,
+					Reason:    "refund-raw",
+					GroupSize: 2,
+					Splits: []SplitReport{
+						{
+							CategoryID:   "cat-1",
+							CategoryName: "Groceries",
+							Amount:       10.00,
+							Items: []ItemReport{
+								{Name: "Returned", Price: 10.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.79},
+							},
+						},
+					},
+				},
+			},
+			GroupSize:  2,
+			GroupItems: srcGroup,
+		},
+	}, 0.75, func(s string) string { return "clean:" + s })
+
+	require.Len(t, formatted, 1)
+	got := formatted[0]
+	assert.Equal(t, "ORD-1", got.OrderID)
+	assert.Equal(t, "2026-12-10", got.OrderDate)
+	assert.Equal(t, "clean:raw-reason", got.Reason)
+	require.Len(t, got.Splits, 1)
+	require.Len(t, got.Splits[0].Items, 4)
+	assert.True(t, got.Splits[0].Items[0].NeedsReview, "0.79 < parent threshold 0.80")
+	assert.False(t, got.Splits[0].Items[1].NeedsReview, "0.85 >= parent threshold 0.80")
+	assert.True(t, got.Splits[0].Items[2].NeedsReview, "legacy unscored cache row needs review")
+	assert.True(t, got.Splits[0].Items[2].ConfidenceUnknown, "legacy unscored cache row preserves confidence_unknown")
+	assert.True(t, got.Splits[0].Items[3].NeedsReview, "scored 0.0 LLM row needs review")
+	assert.False(t, got.Splits[0].Items[3].ConfidenceUnknown, "scored 0.0 LLM row does not set confidence_unknown")
+
+	legacyJSON, err := json.Marshal(got.Splits[0].Items[2])
+	require.NoError(t, err)
+	assert.Contains(t, string(legacyJSON), `"confidence_unknown":true`)
+	scoredZeroJSON, err := json.Marshal(got.Splits[0].Items[3])
+	require.NoError(t, err)
+	assert.NotContains(t, string(scoredZeroJSON), `"confidence_unknown"`)
+
+	require.Len(t, got.Refunds, 1)
+	assert.Equal(t, "", got.Refunds[0].OrderDate, "zero OrderDate formats as empty string")
+	assert.Equal(t, "clean:refund-raw", got.Refunds[0].Reason)
+	assert.True(t, got.Refunds[0].Splits[0].Items[0].NeedsReview, "0.79 needs review because refund inherits parent threshold 0.80 instead of formatter default 0.75")
+
+	// Cloned GroupItems must not alias input slice.
+	srcGroup[0] = "MUTATED"
+	assert.Equal(t, []string{"Item A", "Item B"}, got.GroupItems)
 }

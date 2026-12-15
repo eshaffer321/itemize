@@ -40,3 +40,43 @@ func TestParseBoolParam(t *testing.T) {
 		})
 	}
 }
+
+func TestParseOptionalBoolParam(t *testing.T) {
+	t.Run("absent or blank returns nil without error", func(t *testing.T) {
+		for _, q := range []string{"", "?dry_run=", "?dry_run=%20%20"} {
+			req := httptest.NewRequest(http.MethodGet, "/test"+q, nil)
+			got, err := handlers.ParseOptionalBoolParam(req, "dry_run")
+			assert.NoError(t, err, q)
+			assert.Nil(t, got, q)
+		}
+	})
+
+	t.Run("valid booleans return pointer value", func(t *testing.T) {
+		for _, tc := range []struct {
+			query string
+			want  bool
+		}{
+			{"?dry_run=true", true},
+			{"?dry_run=false", false},
+			{"?dry_run=1", true},
+			{"?dry_run=0", false},
+			{"?dry_run=%20FALSE%20", false},
+		} {
+			req := httptest.NewRequest(http.MethodGet, "/test"+tc.query, nil)
+			got, err := handlers.ParseOptionalBoolParam(req, "dry_run")
+			assert.NoError(t, err, tc.query)
+			if assert.NotNil(t, got, tc.query) {
+				assert.Equal(t, tc.want, *got, tc.query)
+			}
+		}
+	})
+
+	t.Run("invalid boolean returns error", func(t *testing.T) {
+		for _, q := range []string{"?dry_run=invalid", "?dry_run=yes"} {
+			req := httptest.NewRequest(http.MethodGet, "/test"+q, nil)
+			got, err := handlers.ParseOptionalBoolParam(req, "dry_run")
+			assert.Error(t, err, q)
+			assert.Nil(t, got, q)
+		}
+	})
+}

@@ -389,6 +389,7 @@ func TestRenderAndSummary_UnassignedNeedsReviewAndCustomThreshold(t *testing.T) 
 	assert.Contains(t, formatItemLine(sync.ItemReport{Name: "Abstain", Price: 10, Source: categorizer.SourceLLM, Confidence: 0.60, NeedsReview: true}, yellowSt, 0.46), ansiYellow)
 	assert.Contains(t, formatItemLine(sync.ItemReport{Name: "Unassigned", Price: 10, Source: categorizer.SourceNone}, yellowSt, 0.46), ansiYellow)
 	assert.NotContains(t, formatItemLine(sync.ItemReport{Name: "Confident", Price: 10, Source: categorizer.SourceLLM, Confidence: 0.60}, yellowSt, 0.46), ansiYellow)
+	assert.NotContains(t, formatItemLine(sync.ItemReport{Name: "Rule Item", Price: 10, Source: categorizer.SourceRule, NeedsReview: true}, yellowSt, 0.75), ansiYellow)
 
 	// Summary renders Unassigned even when LLM/Cache/Rules/User are all zero, and uses Result.ReviewThreshold.
 	buf.Reset()

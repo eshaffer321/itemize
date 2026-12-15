@@ -363,11 +363,6 @@ func TestProviderHelpers(t *testing.T) {
 	assert.False(t, discEmptyNamed.HasCredentials(ProviderAmazon))
 	assert.False(t, discEmptyNamed.HasCredentials(ProviderTarget))
 
-	assert.Equal(t, "", NormalizeProviderKey(""))
-	assert.Equal(t, "", NormalizeProviderKey("   "))
-	assert.Equal(t, "homedepot", NormalizeProviderKey("Home Depot"))
-	assert.Equal(t, "homedepot", NormalizeProviderKey("  homedepot  "))
-	assert.Equal(t, "walmart", NormalizeProviderKey("Walmart"))
 	assert.True(t, IsProviderEnabled(cfg, "Home Depot"))
 	assert.Equal(t, "/hd.json", FixCookieFile(cfg, "Home Depot"))
 	assert.True(t, discValid.HasCredentials("Home Depot"))

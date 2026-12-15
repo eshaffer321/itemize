@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 )
 
 // MockRepository is an in-memory implementation of Repository for testing.
@@ -49,6 +51,8 @@ type MockRepository struct {
 type mockSyncRun struct {
 	id           int64
 	provider     string
+	startedAt    string
+	completedAt  string
 	lookbackDays int
 	dryRun       bool
 	ordersFound  int
@@ -293,6 +297,7 @@ func (m *MockRepository) StartSyncRun(provider string, lookbackDays int, dryRun 
 	m.syncRuns[id] = &mockSyncRun{
 		id:           id,
 		provider:     provider,
+		startedAt:    time.Now().UTC().Format(time.RFC3339),
 		lookbackDays: lookbackDays,
 		dryRun:       dryRun,
 	}
@@ -316,6 +321,7 @@ func (m *MockRepository) CompleteSyncRun(runID int64, ordersFound, processed, sk
 	run.skipped = skipped
 	run.errors = errors
 	run.completed = true
+	run.completedAt = time.Now().UTC().Format(time.RFC3339)
 
 	return nil
 }
@@ -528,34 +534,78 @@ func equalFoldAt(s string, start int, substr string) bool {
 	return true
 }
 
-// ListSyncRuns returns recent sync runs
-func (m *MockRepository) ListSyncRuns(limit int) ([]SyncRun, error) {
-	if limit == 0 {
-		limit = 20
+func toMockSyncRun(r *mockSyncRun) SyncRun {
+	status := "running"
+	if r.completed {
+		status = "completed"
+	}
+	return SyncRun{
+		ID:              r.id,
+		Provider:        r.provider,
+		StartedAt:       r.startedAt,
+		CompletedAt:     r.completedAt,
+		LookbackDays:    r.lookbackDays,
+		DryRun:          r.dryRun,
+		OrdersFound:     r.ordersFound,
+		OrdersProcessed: r.processed,
+		OrdersSkipped:   r.skipped,
+		OrdersErrored:   r.errors,
+		Status:          status,
+	}
+}
+
+// ListSyncRuns returns sync runs matching filters with deterministic pagination.
+func (m *MockRepository) ListSyncRuns(filters SyncRunFilters) (*SyncRunListResult, error) {
+	if filters.Limit <= 0 {
+		filters.Limit = 20
+	}
+	if filters.Limit > 100 {
+		filters.Limit = 100
+	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
 	}
 
-	var runs []SyncRun
+	providerKey := config.NormalizeProviderKey(filters.Provider)
+	matching := make([]SyncRun, 0, len(m.syncRuns))
 	for _, r := range m.syncRuns {
-		status := "running"
-		if r.completed {
-			status = "completed"
+		if providerKey != "" && config.NormalizeProviderKey(r.provider) != providerKey {
+			continue
 		}
-		runs = append(runs, SyncRun{
-			ID:              r.id,
-			Provider:        r.provider,
-			LookbackDays:    r.lookbackDays,
-			DryRun:          r.dryRun,
-			OrdersFound:     r.ordersFound,
-			OrdersProcessed: r.processed,
-			OrdersSkipped:   r.skipped,
-			OrdersErrored:   r.errors,
-			Status:          status,
-		})
-		if len(runs) >= limit {
-			break
+		if filters.DryRun != nil && r.dryRun != *filters.DryRun {
+			continue
 		}
+		matching = append(matching, toMockSyncRun(r))
 	}
-	return runs, nil
+
+	sort.SliceStable(matching, func(i, j int) bool {
+		if matching[i].StartedAt != matching[j].StartedAt {
+			return matching[i].StartedAt > matching[j].StartedAt
+		}
+		return matching[i].ID > matching[j].ID
+	})
+
+	totalCount := len(matching)
+	if filters.Offset >= totalCount {
+		return &SyncRunListResult{
+			Runs:       []SyncRun{},
+			TotalCount: totalCount,
+			Limit:      filters.Limit,
+			Offset:     filters.Offset,
+		}, nil
+	}
+
+	end := filters.Offset + filters.Limit
+	if end > totalCount {
+		end = totalCount
+	}
+
+	return &SyncRunListResult{
+		Runs:       matching[filters.Offset:end],
+		TotalCount: totalCount,
+		Limit:      filters.Limit,
+		Offset:     filters.Offset,
+	}, nil
 }
 
 // GetSyncRun retrieves a sync run by ID (implements SyncRunRepository interface)
@@ -564,21 +614,8 @@ func (m *MockRepository) GetSyncRun(runID int64) (*SyncRun, error) {
 	if !ok {
 		return nil, nil
 	}
-	status := "running"
-	if r.completed {
-		status = "completed"
-	}
-	return &SyncRun{
-		ID:              r.id,
-		Provider:        r.provider,
-		LookbackDays:    r.lookbackDays,
-		DryRun:          r.dryRun,
-		OrdersFound:     r.ordersFound,
-		OrdersProcessed: r.processed,
-		OrdersSkipped:   r.skipped,
-		OrdersErrored:   r.errors,
-		Status:          status,
-	}, nil
+	run := toMockSyncRun(r)
+	return &run, nil
 }
 
 // Helper methods for test setup

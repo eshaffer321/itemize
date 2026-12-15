@@ -1,12 +1,15 @@
 package storage
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 // A time parsed from an offset that isn't the local zone's (e.g. a Walmart
@@ -81,4 +84,122 @@ func TestWithTimeFormat(t *testing.T) {
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, withTimeFormat(tt.in), tt.in)
 	}
+}
+
+func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.T) {
+	testenv.Isolate(t)
+	tmpDB := createTempDB(t)
+	defer os.Remove(tmpDB)
+
+	store, err := NewStorage(tmpDB)
+	require.NoError(t, err)
+	defer store.Close()
+
+	// Hold two connections open simultaneously so the pool opens a second
+	// connection and both must have busy_timeout and foreign_keys configured.
+	ctx := context.Background()
+	c1, err := store.db.Conn(ctx)
+	require.NoError(t, err)
+	defer c1.Close()
+
+	c2, err := store.db.Conn(ctx)
+	require.NoError(t, err)
+	defer c2.Close()
+
+	for i, c := range []*struct {
+		queryRow func(string, ...any) interface{ Scan(...any) error }
+	}{
+		{queryRow: func(q string, args ...any) interface{ Scan(...any) error } {
+			return c1.QueryRowContext(ctx, q, args...)
+		}},
+		{queryRow: func(q string, args ...any) interface{ Scan(...any) error } {
+			return c2.QueryRowContext(ctx, q, args...)
+		}},
+	} {
+		var timeoutMs int
+		require.NoError(t, c.queryRow("PRAGMA busy_timeout").Scan(&timeoutMs), "conn %d", i)
+		assert.Equal(t, 5000, timeoutMs, "conn %d", i)
+
+		var fk int
+		require.NoError(t, c.queryRow("PRAGMA foreign_keys").Scan(&fk), "conn %d", i)
+		assert.Equal(t, 1, fk, "conn %d", i)
+	}
+
+	// A nonexistent nonzero RunID must be rejected by the foreign key constraint.
+	err = store.LogAPICall(&APICall{
+		RunID:         999999,
+		OrderID:       "ORD-ORPHAN-RUN",
+		TransactionID: "tx-orphan",
+		Phase:         "intent",
+		Method:        "Transactions.Update",
+		RequestJSON:   `{}`,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "FOREIGN KEY constraint failed")
+
+	// Any driver alias that disables foreign keys fails closed at open time.
+	fkOffDB := createTempDB(t)
+	defer os.Remove(fkOffDB)
+	_, err = NewStorage(fkOffDB + "?_fk=0")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "foreign_keys")
+}
+
+func TestStorage_LogAPICallZeroRunIDPreservesSnapshotUnderForeignKeys(t *testing.T) {
+	testenv.Isolate(t)
+	tmpDB := createTempDB(t)
+	defer os.Remove(tmpDB)
+
+	store, err := NewStorage(tmpDB)
+	require.NoError(t, err)
+	defer store.Close()
+
+	// When StartSyncRun fails and runID is 0, LogAPICall must store NULL run_id
+	// rather than violating FOREIGN KEY (run_id) REFERENCES sync_runs(id), and
+	// SaveTransactionSnapshot must preserve the original undo baseline on retry.
+	require.NoError(t, store.SaveTransactionSnapshot(&TransactionSnapshot{
+		RunID:                0,
+		OrderID:              "ORD-ZERO-RUN",
+		TransactionID:        "tx-zero-run",
+		Role:                 SnapshotRoleMatched,
+		OriginalAmount:       -25.00,
+		OriginalCategoryID:   "cat-orig",
+		OriginalCategoryName: "Original Category",
+		OriginalNotes:        "original notes",
+	}))
+	require.NoError(t, store.LogAPICall(&APICall{
+		RunID:         0,
+		OrderID:       "ORD-ZERO-RUN",
+		TransactionID: "tx-zero-run",
+		Phase:         "intent",
+		Method:        "Transactions.Update",
+		RequestJSON:   `{"category":"cat-new"}`,
+		DryRun:        false,
+	}))
+
+	calls, err := store.GetAPICallsByOrderID("ORD-ZERO-RUN")
+	require.NoError(t, err)
+	require.Len(t, calls, 1)
+	assert.Equal(t, int64(0), calls[0].RunID)
+	assert.Equal(t, "intent", calls[0].Phase)
+
+	// A later retry seeing mutated Monarch state must NOT overwrite OriginalCategoryID/OriginalNotes.
+	retryRunID, err := store.StartSyncRun("walmart", 14, false)
+	require.NoError(t, err)
+	require.NoError(t, store.SaveTransactionSnapshot(&TransactionSnapshot{
+		RunID:                retryRunID,
+		OrderID:              "ORD-ZERO-RUN",
+		TransactionID:        "tx-zero-run",
+		Role:                 SnapshotRoleMatched,
+		OriginalAmount:       -25.00,
+		OriginalCategoryID:   "cat-mutated",
+		OriginalCategoryName: "Mutated Category",
+		OriginalNotes:        "mutated notes",
+	}))
+
+	snaps, err := store.GetTransactionSnapshots("ORD-ZERO-RUN")
+	require.NoError(t, err)
+	require.Len(t, snaps, 1)
+	assert.Equal(t, "cat-orig", snaps[0].OriginalCategoryID)
+	assert.Equal(t, "original notes", snaps[0].OriginalNotes)
 }

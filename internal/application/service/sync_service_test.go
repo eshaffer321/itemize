@@ -1,19 +1,29 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1328,4 +1338,357 @@ func TestSyncService_DeterministicJobOrdering(t *testing.T) {
 			active[0].ID, active[1].ID, active[2].ID,
 		})
 	}
+}
+
+type serviceTestRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f serviceTestRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func newServiceTestMonarchClient(t *testing.T, txns []map[string]any) *monarch.Client {
+	t.Helper()
+	httpClient := &http.Client{
+		Transport: serviceTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			bodyBytes, _ := io.ReadAll(r.Body)
+			body := string(bodyBytes)
+
+			var payload map[string]any
+			if strings.Contains(body, "categories") && !strings.Contains(body, "allTransactions") {
+				payload = map[string]any{
+					"data": map[string]any{
+						"categories": []map[string]any{
+							{
+								"id":         "cat-cached",
+								"name":       "Cached Category",
+								"isDisabled": false,
+								"group":      map[string]any{"id": "grp-exp", "name": "Living", "type": "expense"},
+							},
+							{
+								"id":         "cat-llm",
+								"name":       "Groceries",
+								"isDisabled": false,
+								"group":      map[string]any{"id": "grp-exp", "name": "Living", "type": "expense"},
+							},
+						},
+					},
+				}
+			} else {
+				payload = map[string]any{
+					"data": map[string]any{
+						"allTransactions": map[string]any{
+							"totalCount": len(txns),
+							"results":    txns,
+						},
+					},
+				}
+			}
+
+			raw, err := json.Marshal(payload)
+			if err != nil {
+				return nil, err
+			}
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", "application/json")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     hdr,
+				Body:       io.NopCloser(bytes.NewReader(raw)),
+			}, nil
+		}),
+	}
+	mClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL:    "https://monarch.test",
+		HTTPClient: httpClient,
+		Cookie:     "session_id=test",
+	})
+	require.NoError(t, err)
+	return mClient
+}
+
+type syncTestItem struct {
+	name  string
+	price float64
+}
+
+func (i syncTestItem) GetName() string        { return i.name }
+func (i syncTestItem) GetPrice() float64      { return i.price }
+func (i syncTestItem) GetQuantity() float64   { return 1 }
+func (i syncTestItem) GetUnitPrice() float64  { return i.price }
+func (i syncTestItem) GetDescription() string { return "" }
+func (i syncTestItem) GetSKU() string         { return "" }
+func (i syncTestItem) GetCategory() string    { return "" }
+
+type syncTestOrder struct {
+	id           string
+	date         time.Time
+	total        float64
+	providerName string
+	items        []providers.OrderItem
+}
+
+func (o syncTestOrder) GetID() string                   { return o.id }
+func (o syncTestOrder) GetDate() time.Time              { return o.date }
+func (o syncTestOrder) GetTotal() float64               { return o.total }
+func (o syncTestOrder) GetSubtotal() float64            { return o.total }
+func (o syncTestOrder) GetTax() float64                 { return 0 }
+func (o syncTestOrder) GetTip() float64                 { return 0 }
+func (o syncTestOrder) GetFees() float64                { return 0 }
+func (o syncTestOrder) GetItems() []providers.OrderItem { return o.items }
+func (o syncTestOrder) GetProviderName() string         { return o.providerName }
+func (o syncTestOrder) GetRawData() interface{}         { return nil }
+
+type syncTestProvider struct {
+	name        string
+	displayName string
+	orders      []providers.Order
+	onFetch     func(ctx context.Context)
+}
+
+func (p *syncTestProvider) Name() string        { return p.name }
+func (p *syncTestProvider) DisplayName() string { return p.displayName }
+func (p *syncTestProvider) FetchOrders(ctx context.Context, _ providers.FetchOptions) (providers.FetchResult, error) {
+	if p.onFetch != nil {
+		p.onFetch(ctx)
+	}
+	return providers.FetchResult{Orders: p.orders}, nil
+}
+func (p *syncTestProvider) GetOrderDetails(_ context.Context, _ string) (providers.Order, error) {
+	return nil, nil
+}
+func (p *syncTestProvider) SupportsDeliveryTips() bool        { return false }
+func (p *syncTestProvider) SupportsRefunds() bool             { return false }
+func (p *syncTestProvider) SupportsBulkFetch() bool           { return true }
+func (p *syncTestProvider) GetRateLimit() time.Duration       { return 0 }
+func (p *syncTestProvider) HealthCheck(context.Context) error { return nil }
+
+type concurrentClassifyBackend struct {
+	mu       sync.Mutex
+	seenBy   []string
+	onBefore func(items []categorizer.Item)
+}
+
+func (b *concurrentClassifyBackend) Info() categorizer.BackendInfo {
+	return categorizer.BackendInfo{Provider: "stub", Model: "stub-llm"}
+}
+
+func (b *concurrentClassifyBackend) Classify(_ context.Context, req categorizer.ClassifyRequest) (*categorizer.ClassifyResponse, error) {
+	if b.onBefore != nil {
+		b.onBefore(req.Items)
+	}
+	b.mu.Lock()
+	for _, it := range req.Items {
+		b.seenBy = append(b.seenBy, it.Name)
+	}
+	b.mu.Unlock()
+
+	decisions := make([]categorizer.ItemDecision, len(req.Items))
+	for i := range req.Items {
+		decisions[i] = categorizer.ItemDecision{
+			CategoryID:   "cat-llm",
+			CategoryName: "Groceries",
+			Confidence:   0.90,
+			Source:       categorizer.SourceLLM,
+		}
+	}
+	return &categorizer.ClassifyResponse{Model: "stub-llm", Decisions: decisions}, nil
+}
+
+func (b *concurrentClassifyBackend) HealthCheck(context.Context) error { return nil }
+
+func TestSyncService_NoCacheConcurrentWithCachedJob(t *testing.T) {
+	testenv.Isolate(t)
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "sync_nocache.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Pre-populate SQLite category_cache with Organic Milk -> Cached Category.
+	require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     "organic milk",
+		ItemName:     "Organic Milk",
+		CategoryID:   "cat-cached",
+		CategoryName: "Cached Category",
+		Source:       storage.CacheSourceUser,
+	}))
+
+	orderDate := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+	mClient := newServiceTestMonarchClient(t, []map[string]any{
+		{
+			"id":       "tx-costco-1",
+			"amount":   -15.00,
+			"date":     "2026-12-12",
+			"merchant": map[string]any{"id": "m-costco", "name": "Costco"},
+		},
+		{
+			"id":       "tx-hd-1",
+			"amount":   -20.00,
+			"date":     "2026-12-12",
+			"merchant": map[string]any{"id": "m-hd", "name": "Home Depot"},
+		},
+	})
+
+	// Synchronize both jobs inside Classify so no_cache=true and no_cache=false
+	// execute concurrently under -race against the same SyncService.
+	arrived := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseAll)
+	backend := &concurrentClassifyBackend{
+		onBefore: func(_ []categorizer.Item) {
+			arrived <- struct{}{}
+			<-release
+		},
+	}
+
+	storageCache := clients.NewStorageCache(store, testLogger())
+	sharedClients := &clients.Clients{
+		Monarch:         mClient,
+		Categorizer:     categorizer.NewCategorizerWithBackend(backend, storageCache),
+		ReviewThreshold: 0.75,
+	}
+
+	costcoOrders := []providers.Order{
+		syncTestOrder{
+			id:           "CST-NOCACHE-1",
+			date:         orderDate,
+			total:        15.00,
+			providerName: "Costco",
+			items: []providers.OrderItem{
+				syncTestItem{name: "Organic Milk", price: 6.00},
+				syncTestItem{name: "Fresh Bananas", price: 9.00},
+			},
+		},
+	}
+	hdOrders := []providers.Order{
+		syncTestOrder{
+			id:           "HD-CACHED-1",
+			date:         orderDate,
+			total:        20.00,
+			providerName: "Home Depot",
+			items: []providers.OrderItem{
+				syncTestItem{name: "Organic Milk", price: 6.00},
+				syncTestItem{name: "Paper Towels", price: 14.00},
+			},
+		},
+	}
+
+	svc := NewSyncService(&config.Config{}, sharedClients, store, testLogger(), map[string]ProviderFactory{
+		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return &syncTestProvider{name: "costco", displayName: "Costco", orders: costcoOrders}, nil
+		},
+		"homedepot": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return &syncTestProvider{name: "homedepot", displayName: "Home Depot", orders: hdOrders}, nil
+		},
+	})
+	// Registered after store.Close() so LIFO cleanup unblocks and drains all
+	// background workers before closing SQLite even on early assertion failure.
+	t.Cleanup(func() {
+		releaseAll()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
+
+	noCacheJobID, err := svc.StartSync(context.Background(), SyncRequest{
+		Provider:     "costco",
+		DryRun:       true,
+		NoCache:      true,
+		LookbackDays: 14,
+	})
+	require.NoError(t, err)
+
+	cachedJobID, err := svc.StartSync(context.Background(), SyncRequest{
+		Provider:     "homedepot",
+		DryRun:       true,
+		NoCache:      false,
+		LookbackDays: 14,
+	})
+	require.NoError(t, err)
+
+	// Wait until both concurrent workers have reached Classify, then release together.
+	for i := range 2 {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			releaseAll()
+			j1, _ := svc.GetSyncJob(noCacheJobID)
+			j2, _ := svc.GetSyncJob(cachedJobID)
+			t.Fatalf("timed out waiting for concurrent worker %d to reach Classify (noCache=%+v, cached=%+v)", i+1, j1, j2)
+		}
+	}
+	releaseAll()
+
+	waitDone := func(jobID string) *SyncJob {
+		var job *SyncJob
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(jobID)
+			if getErr != nil {
+				return false
+			}
+			job = j
+			return j.Status == StatusCompleted || j.Status == StatusFailed
+		}, 5*time.Second, 10*time.Millisecond)
+		require.Equal(t, StatusCompleted, job.Status, "job %s error=%v", jobID, job.Error)
+		return job
+	}
+
+	noCacheJob := waitDone(noCacheJobID)
+	cachedJob := waitDone(cachedJobID)
+
+	// 1. no_cache=true job bypassed SQLite cache for Organic Milk (2 LLM items, 0 cache hits).
+	require.NotNil(t, noCacheJob.Result)
+	assert.Equal(t, 1, noCacheJob.Result.ProcessedCount)
+	assert.Equal(t, 0, noCacheJob.Result.Sources.Cache)
+	assert.Equal(t, 2, noCacheJob.Result.Sources.LLM)
+	assert.Positive(t, noCacheJob.Result.RunID)
+
+	// 2. no_cache=false job read Organic Milk from SQLite cache (1 cache hit, 1 LLM item).
+	require.NotNil(t, cachedJob.Result)
+	assert.Equal(t, 1, cachedJob.Result.ProcessedCount)
+	assert.Equal(t, 1, cachedJob.Result.Sources.Cache)
+	assert.Equal(t, 1, cachedJob.Result.Sources.LLM)
+	assert.Positive(t, cachedJob.Result.RunID)
+
+	// 3. Verify SQLite category_cache state:
+	//    - Fresh Bananas (from no_cache=true) was NOT persisted.
+	//    - Paper Towels (from no_cache=false) WAS persisted.
+	//    - Organic Milk hit_count incremented exactly once (only from homedepot).
+	bananas, err := store.PeekCachedCategory("fresh bananas")
+	require.NoError(t, err)
+	assert.Nil(t, bananas, "no_cache=true must not write new items to SQLite category_cache")
+
+	towels, err := store.PeekCachedCategory("paper towels")
+	require.NoError(t, err)
+	require.NotNil(t, towels, "no_cache=false must persist LLM categorization to SQLite category_cache")
+	assert.Equal(t, "cat-llm", towels.CategoryID)
+
+	milk, err := store.PeekCachedCategory("organic milk")
+	require.NoError(t, err)
+	require.NotNil(t, milk)
+	assert.Equal(t, 1, milk.HitCount, "only the cached job should increment SQLite hit_count")
+
+	// 4. Shared clients remain unmutated: a subsequent no_cache=false run on costco hits SQLite cache.
+	// Retry only ErrSyncAlreadyRunning with a bounded wait because completeJob sets StatusCompleted
+	// before runSyncJob's deferred unlockProvider executes.
+	backend.onBefore = nil
+	var followUpID string
+	require.Eventually(t, func() bool {
+		id, startErr := svc.StartSync(context.Background(), SyncRequest{
+			Provider:     "costco",
+			DryRun:       true,
+			NoCache:      false,
+			LookbackDays: 14,
+		})
+		if errors.Is(startErr, ErrSyncAlreadyRunning) {
+			return false
+		}
+		require.NoError(t, startErr)
+		followUpID = id
+		return true
+	}, 2*time.Second, 10*time.Millisecond)
+	followUp := waitDone(followUpID)
+	require.NotNil(t, followUp.Result)
+	assert.Equal(t, 1, followUp.Result.Sources.Cache, "shared s.clients must retain persistent SQLite cache")
+	assert.Equal(t, 1, followUp.Result.Sources.LLM)
 }

@@ -1281,6 +1281,8 @@ func TestCategorizer_BackendContractThresholdCacheAndReviewFlags(t *testing.T) {
 		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceCache, CacheSource: SourceLLM, CategoryID: "cat_groc", Confidence: 0.95, NeedsReview: true}, 0.75))
 		assert.False(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "cat_groc", Confidence: 0.50}, 0.46))
 		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "cat_groc", Confidence: 0.45}, 0.46))
+		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "", Confidence: 0.99}, 0.75))
+		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceCache, CacheSource: SourceLLM, CategoryID: "   ", Confidence: 0.99}, 0.75))
 	})
 }
 
@@ -1550,5 +1552,99 @@ func TestCategorizer_RescoresLegacyUnscoredLLMCacheEntries(t *testing.T) {
 		assert.Equal(t, 1.0, clampConfidence(math.Inf(1)))
 		assert.Equal(t, 1.0, clampConfidence(1.5))
 		assert.InDelta(t, 0.65, clampConfidence(0.65), 1e-9)
+	})
+}
+
+func TestCategorizer_WithCache(t *testing.T) {
+	t.Run("nil receiver returns nil", func(t *testing.T) {
+		var nilCat *Categorizer
+		assert.Nil(t, nilCat.WithCache(NewMemoryCache()))
+	})
+
+	t.Run("swaps cache while preserving backend, rules, hints, and review settings without mutating original", func(t *testing.T) {
+		origCache := NewMemoryCache()
+		origCache.store["organic milk"] = CachedEntry{
+			CategoryID:    "cat_cached",
+			Source:        SourceUser,
+			Confidence:    1.0,
+			HasConfidence: true,
+		}
+
+		var backendCalls int
+		var sawHints []string
+		var sawExplicitReview bool
+		backend := &stubBackend{
+			info: BackendInfo{Provider: "openai", Model: "test-model"},
+			classify: func(_ context.Context, req ClassifyRequest) (*ClassifyResponse, error) {
+				backendCalls++
+				sawHints = append([]string(nil), req.PromptHints...)
+				sawExplicitReview = req.AllowExplicitReview
+				decisions := make([]ItemDecision, len(req.Items))
+				for i := range req.Items {
+					decisions[i] = ItemDecision{
+						CategoryID:   "cat_llm",
+						CategoryName: "Groceries",
+						Confidence:   0.92,
+						Source:       SourceLLM,
+					}
+				}
+				return &ClassifyResponse{Model: "test-model", Decisions: decisions}, nil
+			},
+		}
+
+		rules, err := CompileRules([]RuleSpec{{Exact: "rule item", Category: "Household"}})
+		require.NoError(t, err)
+
+		orig := NewCategorizerWithBackend(backend, origCache)
+		orig.SetPromptHints([]string{"prefer groceries"})
+		orig.SetRules(rules)
+		orig.SetReviewThreshold(0.85)
+		orig.SetAllowExplicitReview(true)
+
+		freshCache := NewMemoryCache()
+		cloned := orig.WithCache(freshCache)
+		require.NotNil(t, cloned)
+		assert.Equal(t, 0.85, cloned.ReviewThreshold())
+		assert.True(t, cloned.AllowExplicitReview())
+
+		categories := []Category{
+			{ID: "cat_cached", Name: "Cached"},
+			{ID: "cat_llm", Name: "Groceries"},
+			{ID: "cat_house", Name: "Household"},
+		}
+		items := []Item{
+			{Name: "Rule Item", Price: 3.00},
+			{Name: "Organic Milk", Price: 5.99},
+			{Name: "New Banana", Price: 1.99},
+		}
+
+		// Cloned categorizer bypasses origCache (hits LLM for Organic Milk) and writes only to freshCache.
+		clonedRes, err := cloned.CategorizeItems(context.Background(), items, categories)
+		require.NoError(t, err)
+		assert.Equal(t, 1, backendCalls)
+		assert.Equal(t, []string{"prefer groceries"}, sawHints)
+		assert.True(t, sawExplicitReview)
+		assert.Equal(t, SourceRule, clonedRes.Categorizations[0].Source)
+		assert.Equal(t, "cat_house", clonedRes.Categorizations[0].CategoryID)
+		assert.Equal(t, SourceLLM, clonedRes.Categorizations[1].Source)
+		assert.Equal(t, "cat_llm", clonedRes.Categorizations[1].CategoryID)
+		assert.Equal(t, SourceLLM, clonedRes.Categorizations[2].Source)
+
+		_, inOrig := origCache.GetEntry("new banana")
+		assert.False(t, inOrig, "cloned categorizer must not write to original cache")
+		_, inFresh := freshCache.GetEntry("new banana")
+		assert.True(t, inFresh, "cloned categorizer should write to its own fresh cache")
+
+		// Mutating settings on cloned must not affect orig.
+		cloned.SetAllowExplicitReview(false)
+		cloned.SetPromptHints([]string{"changed"})
+		assert.True(t, orig.AllowExplicitReview())
+
+		// Original categorizer still reads from origCache for Organic Milk.
+		origRes, err := orig.CategorizeItems(context.Background(), []Item{{Name: "Organic Milk", Price: 5.99}}, categories)
+		require.NoError(t, err)
+		assert.Equal(t, 1, backendCalls, "original categorizer should still hit origCache without extra LLM call")
+		assert.Equal(t, SourceCache, origRes.Categorizations[0].Source)
+		assert.Equal(t, "cat_cached", origRes.Categorizations[0].CategoryID)
 	})
 }

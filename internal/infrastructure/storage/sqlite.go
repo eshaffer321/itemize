@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
 
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	// Import migrations package to register Go migrations
 	_ "github.com/eshaffer321/itemize/internal/infrastructure/storage/migrations"
 )
@@ -32,15 +34,23 @@ var _ Repository = (*Storage)(nil)
 
 // NewStorage creates a new storage instance with SQLite database
 func NewStorage(dbPath string) (*Storage, error) {
-	db, err := sql.Open("sqlite", withTimeFormat(dbPath))
+	// Configure per-connection pragmas so every pooled connection waits through
+	// transient write lock contention (e.g., concurrent dry-run sync jobs) and
+	// enforces foreign keys.
+	dsn := appendDSNParam(withTimeFormat(dbPath), "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
 
-	// Enable foreign key constraints (SQLite-specific)
-	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
+	var fk int
+	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil {
 		_ = db.Close()
-		return nil, fmt.Errorf("failed to enable foreign keys: %w", err)
+		return nil, fmt.Errorf("failed to verify foreign keys: %w", err)
+	}
+	if fk != 1 {
+		_ = db.Close()
+		return nil, fmt.Errorf("SQLite foreign_keys pragma is disabled")
 	}
 
 	s := &Storage{db: db}
@@ -54,6 +64,14 @@ func NewStorage(dbPath string) (*Storage, error) {
 	return s, nil
 }
 
+func appendDSNParam(dsn, param string) string {
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + param
+}
+
 // withTimeFormat makes the driver write time.Time values as
 // "2006-01-02 15:04:05.999999999-07:00". Its default, time.Time.String,
 // renders an unnamed fixed zone as "-0700 -0700", which the driver cannot
@@ -62,11 +80,7 @@ func withTimeFormat(dbPath string) string {
 	if strings.Contains(dbPath, "_time_format=") {
 		return dbPath
 	}
-	sep := "?"
-	if strings.Contains(dbPath, "?") {
-		sep = "&"
-	}
-	return dbPath + sep + "_time_format=sqlite"
+	return appendDSNParam(dbPath, "_time_format=sqlite")
 }
 
 // runMigrations uses goose to run all pending migrations
@@ -885,7 +899,7 @@ func (s *Storage) LogAPICall(call *APICall) error {
 	}
 
 	_, err := s.db.Exec(query,
-		call.RunID,
+		nullInt64(call.RunID),
 		call.OrderID,
 		call.Method,
 		call.RequestJSON,
@@ -903,7 +917,7 @@ func (s *Storage) LogAPICall(call *APICall) error {
 // GetAPICallsByOrderID retrieves all API calls for a specific order
 func (s *Storage) GetAPICallsByOrderID(orderID string) ([]APICall, error) {
 	query := `
-		SELECT run_id, order_id, method, request_json, response_json, error, duration_ms, timestamp,
+		SELECT COALESCE(run_id, 0), order_id, method, request_json, response_json, error, duration_ms, timestamp,
 		       transaction_id, dry_run, phase
 		FROM api_calls
 		WHERE order_id = ?
@@ -949,7 +963,7 @@ func (s *Storage) GetAPICallsByOrderID(orderID string) ([]APICall, error) {
 // GetAPICallsByRunID retrieves all API calls for a specific sync run
 func (s *Storage) GetAPICallsByRunID(runID int64) ([]APICall, error) {
 	query := `
-		SELECT run_id, order_id, method, request_json, response_json, error, duration_ms, timestamp,
+		SELECT COALESCE(run_id, 0), order_id, method, request_json, response_json, error, duration_ms, timestamp,
 		       transaction_id, dry_run, phase
 		FROM api_calls
 		WHERE run_id = ?
@@ -1327,30 +1341,60 @@ func (s *Storage) SearchItems(query string, limit int) ([]ItemSearchResult, erro
 	return results, rows.Err()
 }
 
-// ListSyncRuns returns recent sync runs
-func (s *Storage) ListSyncRuns(limit int) ([]SyncRun, error) {
-	if limit <= 0 {
-		limit = 20
+// ListSyncRuns returns sync runs matching filters with pagination, ordered
+// deterministically by started_at DESC, id DESC.
+func (s *Storage) ListSyncRuns(filters SyncRunFilters) (*SyncRunListResult, error) {
+	if filters.Limit <= 0 {
+		filters.Limit = 20
 	}
-	if limit > 100 {
-		limit = 100
+	if filters.Limit > 100 {
+		filters.Limit = 100
+	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
 	}
 
-	query := `
+	where := "WHERE 1=1"
+	var args []any
+
+	if provider := config.NormalizeProviderKey(filters.Provider); provider != "" {
+		where += " AND LOWER(REPLACE(provider, ' ', '')) = ?"
+		args = append(args, provider)
+	}
+	if filters.DryRun != nil {
+		where += " AND dry_run = ?"
+		args = append(args, *filters.DryRun)
+	}
+
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM sync_runs %s", where)
+	var totalCount int
+	if err := tx.QueryRow(countQuery, args...).Scan(&totalCount); err != nil {
+		return nil, err
+	}
+
+	query := fmt.Sprintf(`
 		SELECT id, provider, started_at, completed_at, lookback_days, dry_run,
 		       orders_found, orders_processed, orders_skipped, orders_errored, status
 		FROM sync_runs
-		ORDER BY started_at DESC
-		LIMIT ?
-	`
+		%s
+		ORDER BY started_at DESC, id DESC
+		LIMIT ? OFFSET ?
+	`, where)
 
-	rows, err := s.db.Query(query, limit)
+	queryArgs := append(append([]any(nil), args...), filters.Limit, filters.Offset)
+	rows, err := tx.Query(query, queryArgs...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	var runs []SyncRun
+	runs := make([]SyncRun, 0)
 	for rows.Next() {
 		var r SyncRun
 		var completedAt sql.NullString
@@ -1376,7 +1420,16 @@ func (s *Storage) ListSyncRuns(limit int) ([]SyncRun, error) {
 		runs = append(runs, r)
 	}
 
-	return runs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return &SyncRunListResult{
+		Runs:       runs,
+		TotalCount: totalCount,
+		Limit:      filters.Limit,
+		Offset:     filters.Offset,
+	}, nil
 }
 
 // GetSyncRun retrieves a sync run by ID

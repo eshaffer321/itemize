@@ -115,14 +115,32 @@ func ParseBoolParam(r *http.Request, name string, defaultVal bool) bool {
 	return parsed
 }
 
+// ParseOptionalBoolParam parses an optional tri-state boolean query parameter.
+// It returns (nil, nil) when the parameter is absent or blank, (&val, nil) when
+// valid, and (nil, err) when a non-empty value is not a valid boolean.
+func ParseOptionalBoolParam(r *http.Request, name string) (*bool, error) {
+	val := strings.TrimSpace(r.URL.Query().Get(name))
+	if val == "" {
+		return nil, nil
+	}
+	parsed, err := strconv.ParseBool(val)
+	if err != nil {
+		return nil, err
+	}
+	return &parsed, nil
+}
+
 // ParseStrictBoolParam parses an optional boolean query parameter, returning an
 // error if a non-empty value is not a valid boolean.
 func ParseStrictBoolParam(r *http.Request, name string, defaultVal bool) (bool, error) {
-	val := strings.TrimSpace(r.URL.Query().Get(name))
-	if val == "" {
+	parsed, err := ParseOptionalBoolParam(r, name)
+	if err != nil {
+		return false, err
+	}
+	if parsed == nil {
 		return defaultVal, nil
 	}
-	return strconv.ParseBool(val)
+	return *parsed, nil
 }
 
 // resolveMonarchClient resolves a Monarch client from provider, writing the

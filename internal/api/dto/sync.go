@@ -1,5 +1,7 @@
 package dto
 
+import appsync "github.com/eshaffer321/itemize/internal/application/sync"
+
 // StartSyncRequest is the request body for starting a sync.
 type StartSyncRequest struct {
 	Provider     string `json:"provider"`          // "walmart", "costco", "amazon", "target", "homedepot"
@@ -8,6 +10,7 @@ type StartSyncRequest struct {
 	LookbackDays int    `json:"lookback_days"`     // How many days to look back (default 14)
 	MaxOrders    int    `json:"max_orders"`        // Max orders to process (0 = all)
 	Force        bool   `json:"force"`             // Force reprocess already processed orders
+	NoCache      bool   `json:"no_cache"`          // Bypass persistent categorization cache
 	Verbose      bool   `json:"verbose"`           // Verbose logging
 	OrderID      string `json:"order_id"`          // Optional: process only this order
 }
@@ -44,11 +47,30 @@ type SyncProgressResponse struct {
 	LastUpdate      string `json:"last_update"`
 }
 
+// SyncFetchSummaryResponse summarizes initial provider and Monarch fetches.
+type SyncFetchSummaryResponse struct {
+	OrdersFetched      int    `json:"orders_fetched"`
+	TransactionsCount  int    `json:"transactions_count"`
+	TotalCategories    int    `json:"total_categories"`
+	EligibleCategories int    `json:"eligible_categories"`
+	Owner              string `json:"owner,omitempty"`
+}
+
 // SyncResultResponse represents the final result.
 type SyncResultResponse struct {
-	ProcessedCount int `json:"processed_count"`
-	SkippedCount   int `json:"skipped_count"`
-	ErrorCount     int `json:"error_count"`
+	RunID                int64                          `json:"run_id,omitempty"`
+	ProcessedCount       int                            `json:"processed_count"`
+	SkippedCount         int                            `json:"skipped_count"`
+	PendingCount         int                            `json:"pending_count"`
+	UnmatchedCount       int                            `json:"unmatched_count"`
+	RefundProcessedCount int                            `json:"refund_processed_count,omitempty"`
+	RefundSkippedCount   int                            `json:"refund_skipped_count,omitempty"`
+	ErrorCount           int                            `json:"error_count"`
+	FetchSummary         *SyncFetchSummaryResponse      `json:"fetch_summary,omitempty"`
+	Sources              appsync.SourceCounts           `json:"sources"`
+	ReviewThreshold      float64                        `json:"review_threshold,omitempty"`
+	OrderReports         []appsync.FormattedOrderReport `json:"order_reports"`
+	NonOrderErrors       []string                       `json:"non_order_errors,omitempty"`
 }
 
 // ActiveSyncsResponse lists active sync jobs.
