@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -16,6 +15,7 @@ import (
 	"github.com/pressly/goose/v3"
 	_ "modernc.org/sqlite"
 
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	// Import migrations package to register Go migrations
 	_ "github.com/eshaffer321/itemize/internal/infrastructure/storage/migrations"
 )
@@ -37,6 +37,16 @@ func NewStorage(dbPath string) (*Storage, error) {
 	db, err := sql.Open("sqlite", withSQLitePragmas(withTimeFormat(dbPath)))
 	if err != nil {
 		return nil, err
+	}
+
+	var fk int
+	if err := db.QueryRow("PRAGMA foreign_keys").Scan(&fk); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("failed to verify foreign keys: %w", err)
+	}
+	if fk != 1 {
+		_ = db.Close()
+		return nil, fmt.Errorf("SQLite foreign_keys pragma is disabled")
 	}
 
 	s := &Storage{db: db}
@@ -68,49 +78,12 @@ func withTimeFormat(dbPath string) string {
 // withSQLitePragmas configures per-connection SQLite pragmas on the DSN so
 // every pooled connection enforces foreign keys and waits through transient
 // write lock contention (e.g., concurrent dry-run sync jobs in `itemize serve`).
-// Caller-supplied busy_timeout overrides are preserved, while foreign_keys is
-// always normalized to ON (1) to preserve referential integrity.
 func withSQLitePragmas(dsn string) string {
-	base, rawQuery, _ := strings.Cut(dsn, "?")
-	var kept []string
-	hasBusyTimeout := false
-	if rawQuery != "" {
-		for _, part := range strings.Split(rawQuery, "&") {
-			if part == "" {
-				continue
-			}
-			switch pragmaName(part) {
-			case "foreign_keys":
-				continue // always enforced below
-			case "busy_timeout":
-				hasBusyTimeout = true
-			}
-			kept = append(kept, part)
-		}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
 	}
-	if !hasBusyTimeout {
-		kept = append(kept, "_pragma=busy_timeout(5000)")
-	}
-	kept = append(kept, "_pragma=foreign_keys(1)")
-	return base + "?" + strings.Join(kept, "&")
-}
-
-func pragmaName(queryPart string) string {
-	k, v, ok := strings.Cut(queryPart, "=")
-	if !ok || !strings.EqualFold(k, "_pragma") {
-		return ""
-	}
-	if unescaped, err := url.QueryUnescape(v); err == nil {
-		v = unescaped
-	}
-	v = strings.TrimSpace(v)
-	if idx := strings.IndexAny(v, "(= \t"); idx >= 0 {
-		v = v[:idx]
-	}
-	if _, after, hasDot := strings.Cut(v, "."); hasDot {
-		v = after
-	}
-	return strings.ToLower(strings.TrimSpace(v))
+	return dsn + sep + "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 }
 
 // runMigrations uses goose to run all pending migrations
@@ -1387,8 +1360,8 @@ func (s *Storage) ListSyncRuns(filters SyncRunFilters) (*SyncRunListResult, erro
 	where := "WHERE 1=1"
 	var args []any
 
-	if provider := strings.TrimSpace(filters.Provider); provider != "" {
-		where += " AND LOWER(REPLACE(provider, ' ', '')) = LOWER(REPLACE(?, ' ', ''))"
+	if provider := config.NormalizeProviderKey(filters.Provider); provider != "" {
+		where += " AND LOWER(REPLACE(provider, ' ', '')) = ?"
 		args = append(args, provider)
 	}
 	if filters.DryRun != nil {

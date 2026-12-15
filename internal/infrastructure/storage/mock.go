@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 )
 
 // MockRepository is an in-memory implementation of Repository for testing.
@@ -532,10 +534,6 @@ func equalFoldAt(s string, start int, substr string) bool {
 	return true
 }
 
-func normalizeSyncRunProvider(provider string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(provider), " ", ""))
-}
-
 func toMockSyncRun(r *mockSyncRun) SyncRun {
 	status := "running"
 	if r.completed {
@@ -568,10 +566,10 @@ func (m *MockRepository) ListSyncRuns(filters SyncRunFilters) (*SyncRunListResul
 		filters.Offset = 0
 	}
 
-	providerKey := normalizeSyncRunProvider(filters.Provider)
+	providerKey := config.NormalizeProviderKey(filters.Provider)
 	matching := make([]SyncRun, 0, len(m.syncRuns))
 	for _, r := range m.syncRuns {
-		if providerKey != "" && normalizeSyncRunProvider(r.provider) != providerKey {
+		if providerKey != "" && config.NormalizeProviderKey(r.provider) != providerKey {
 			continue
 		}
 		if filters.DryRun != nil && r.dryRun != *filters.DryRun {

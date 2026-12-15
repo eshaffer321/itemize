@@ -56,27 +56,21 @@ type SyncFetchSummaryResponse struct {
 	Owner              string `json:"owner,omitempty"`
 }
 
-// SyncSourceCountsResponse breaks down item categorization sources.
-type SyncSourceCountsResponse = appsync.FormattedSourceCounts
-
-// SyncOrderReportResponse captures one order outcome in a sync result.
-type SyncOrderReportResponse = appsync.FormattedOrderReport
-
 // SyncResultResponse represents the final result.
 type SyncResultResponse struct {
-	RunID                int64                     `json:"run_id,omitempty"`
-	ProcessedCount       int                       `json:"processed_count"`
-	SkippedCount         int                       `json:"skipped_count"`
-	PendingCount         int                       `json:"pending_count"`
-	UnmatchedCount       int                       `json:"unmatched_count"`
-	RefundProcessedCount int                       `json:"refund_processed_count,omitempty"`
-	RefundSkippedCount   int                       `json:"refund_skipped_count,omitempty"`
-	ErrorCount           int                       `json:"error_count"`
-	FetchSummary         *SyncFetchSummaryResponse `json:"fetch_summary,omitempty"`
-	Sources              SyncSourceCountsResponse  `json:"sources"`
-	ReviewThreshold      float64                   `json:"review_threshold,omitempty"`
-	OrderReports         []SyncOrderReportResponse `json:"order_reports"`
-	NonOrderErrors       []string                  `json:"non_order_errors,omitempty"`
+	RunID                int64                          `json:"run_id,omitempty"`
+	ProcessedCount       int                            `json:"processed_count"`
+	SkippedCount         int                            `json:"skipped_count"`
+	PendingCount         int                            `json:"pending_count"`
+	UnmatchedCount       int                            `json:"unmatched_count"`
+	RefundProcessedCount int                            `json:"refund_processed_count,omitempty"`
+	RefundSkippedCount   int                            `json:"refund_skipped_count,omitempty"`
+	ErrorCount           int                            `json:"error_count"`
+	FetchSummary         *SyncFetchSummaryResponse      `json:"fetch_summary,omitempty"`
+	Sources              appsync.SourceCounts           `json:"sources"`
+	ReviewThreshold      float64                        `json:"review_threshold,omitempty"`
+	OrderReports         []appsync.FormattedOrderReport `json:"order_reports"`
+	NonOrderErrors       []string                       `json:"non_order_errors,omitempty"`
 }
 
 // ActiveSyncsResponse lists active sync jobs.

@@ -127,7 +127,7 @@ type Discovery struct {
 // (for example, "Home Depot" or "  homedepot  ") to its canonical lookup key.
 // An empty or whitespace-only name returns "".
 func NormalizeProviderKey(name string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", ""))
+	return config.NormalizeProviderKey(name)
 }
 
 // HasCredentials reports whether local credentials were discovered for provider.

@@ -835,7 +835,7 @@ func TestSyncHandler_ToSyncResultResponseProjection(t *testing.T) {
 			EligibleCategories: 35,
 			Owner:              "Alex",
 		}, *res.FetchSummary)
-		assert.Equal(t, dto.SyncSourceCountsResponse{
+		assert.Equal(t, appsync.SourceCounts{
 			Rules:         1,
 			Cache:         2,
 			User:          1,

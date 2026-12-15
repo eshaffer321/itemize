@@ -919,3 +919,10 @@ func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owne
 	}
 	return entries
 }
+
+// NormalizeProviderKey normalizes a stored or user-supplied provider name
+// (for example, "Home Depot" or "  homedepot  ") to its canonical lookup key.
+// An empty or whitespace-only name returns "".
+func NormalizeProviderKey(name string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", ""))
+}

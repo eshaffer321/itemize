@@ -29,20 +29,20 @@ func EffectiveReviewThreshold(threshold float64) float64 {
 }
 
 // ItemNeedsReview reports whether a categorized item report requires human
-// review under threshold, delegating to categorizer.IsLowConfidence so report
-// formatting, CLI callouts, and Monarch NeedsReview flagging share one
-// predicate. ItemReport does not carry CategoryID (which lives on the enclosing
-// SplitReport); empty-category checks happen upstream when the categorization
-// is built (producing SourceNone / NeedsReview=true).
+// review under threshold, delegating to categorizer.IsLowConfidenceSignals so
+// report formatting, CLI callouts, and Monarch NeedsReview flagging share one
+// provenance/confidence predicate. ItemReport does not carry CategoryID (which
+// lives on the enclosing SplitReport); empty-category checks happen upstream
+// when the categorization is built (producing SourceNone / NeedsReview=true).
 func ItemNeedsReview(item ItemReport, threshold float64) bool {
-	return categorizer.IsLowConfidence(categorizer.ItemCategorization{
-		CategoryID:        "assigned",
-		Confidence:        item.Confidence,
-		ConfidenceUnknown: item.ConfidenceUnknown,
-		NeedsReview:       item.NeedsReview,
-		Source:            item.Source,
-		CacheSource:       item.CacheSource,
-	}, threshold)
+	return categorizer.IsLowConfidenceSignals(
+		item.Source,
+		item.CacheSource,
+		item.Confidence,
+		item.ConfidenceUnknown,
+		item.NeedsReview,
+		threshold,
+	)
 }
 
 // OrderOutcome describes the disposition of a single order or refund during a sync run.
@@ -72,28 +72,12 @@ type FetchSummary struct {
 
 // SourceCounts tracks how many items were resolved by rules, cache, user edit, LLM, or left unassigned.
 type SourceCounts struct {
-	Rules         int
-	Cache         int
-	User          int
-	LLM           int
-	Unassigned    int
-	LowConfidence int
-}
-
-// FormattedSourceCounts is the JSON wire representation of SourceCounts shared
-// by CLI JSON output and HTTP API responses.
-type FormattedSourceCounts struct {
 	Rules         int `json:"rules"`
 	Cache         int `json:"cache"`
 	User          int `json:"user"`
 	LLM           int `json:"llm"`
 	Unassigned    int `json:"unassigned"`
 	LowConfidence int `json:"low_confidence"`
-}
-
-// FormatSourceCounts converts SourceCounts into its shared JSON wire struct.
-func FormatSourceCounts(s SourceCounts) FormattedSourceCounts {
-	return FormattedSourceCounts(s)
 }
 
 // FormattedItemReport is the JSON wire representation of one categorized item

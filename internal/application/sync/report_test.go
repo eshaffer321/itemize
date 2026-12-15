@@ -573,23 +573,7 @@ func TestItemNeedsReview(t *testing.T) {
 	}
 }
 
-func TestFormatSourceCountsAndOrderReports(t *testing.T) {
-	assert.Equal(t, FormattedSourceCounts{
-		Rules:         1,
-		Cache:         2,
-		User:          3,
-		LLM:           4,
-		Unassigned:    5,
-		LowConfidence: 6,
-	}, FormatSourceCounts(SourceCounts{
-		Rules:         1,
-		Cache:         2,
-		User:          3,
-		LLM:           4,
-		Unassigned:    5,
-		LowConfidence: 6,
-	}))
-
+func TestFormatOrderReports(t *testing.T) {
 	empty := FormatOrderReports(nil, 0.75, nil)
 	assert.NotNil(t, empty)
 	assert.Empty(t, empty)

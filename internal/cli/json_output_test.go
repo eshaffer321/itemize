@@ -116,7 +116,7 @@ func TestBuildProviderSyncJSONOutput(t *testing.T) {
 		Skipped:   1,
 		Unmatched: 1,
 	}, out.Summary)
-	assert.Equal(t, SourceCountsJSON{
+	assert.Equal(t, sync.SourceCounts{
 		Rules:         1,
 		Cache:         1,
 		LLM:           1,

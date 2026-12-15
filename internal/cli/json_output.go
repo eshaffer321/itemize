@@ -89,9 +89,6 @@ type SyncActionRequired struct {
 	StaleUnmatched []StaleUnmatchedAlert `json:"stale_unmatched"`
 }
 
-// SourceCountsJSON breaks down item categorization sources.
-type SourceCountsJSON = sync.FormattedSourceCounts
-
 // SyncCountsJSON summarizes order outcomes for a single sync target.
 type SyncCountsJSON struct {
 	Fetched         int `json:"fetched"`
@@ -106,53 +103,50 @@ type SyncCountsJSON struct {
 	RefundSkipped   int `json:"refund_skipped,omitempty"`
 }
 
-// SyncOrderJSON captures one order outcome in JSON sync output.
-type SyncOrderJSON = sync.FormattedOrderReport
-
 // ProviderSyncJSONOutput is the structured payload for `itemize <provider> -json`.
 type ProviderSyncJSONOutput struct {
-	OK              bool               `json:"ok"`
-	Command         string             `json:"command"`
-	Provider        string             `json:"provider"`
-	Account         string             `json:"account,omitempty"`
-	Owner           string             `json:"owner,omitempty"`
-	DryRun          bool               `json:"dry_run"`
-	LookbackDays    int                `json:"lookback_days"`
-	MaxOrders       int                `json:"max_orders"`
-	Force           bool               `json:"force"`
-	NoCache         bool               `json:"no_cache"`
-	OrderID         string             `json:"order_id,omitempty"`
-	RunID           int64              `json:"run_id,omitempty"`
-	Timestamp       string             `json:"timestamp"`
-	DurationMs      int64              `json:"duration_ms"`
-	ReviewThreshold float64            `json:"review_threshold"`
-	Quit            bool               `json:"quit,omitempty"`
-	Summary         SyncCountsJSON     `json:"summary"`
-	Categorization  SourceCountsJSON   `json:"categorization"`
-	Orders          []SyncOrderJSON    `json:"orders"`
-	Errors          []string           `json:"errors"`
-	Error           *StructuredError   `json:"error,omitempty"`
-	ActionRequired  SyncActionRequired `json:"action_required"`
+	OK              bool                        `json:"ok"`
+	Command         string                      `json:"command"`
+	Provider        string                      `json:"provider"`
+	Account         string                      `json:"account,omitempty"`
+	Owner           string                      `json:"owner,omitempty"`
+	DryRun          bool                        `json:"dry_run"`
+	LookbackDays    int                         `json:"lookback_days"`
+	MaxOrders       int                         `json:"max_orders"`
+	Force           bool                        `json:"force"`
+	NoCache         bool                        `json:"no_cache"`
+	OrderID         string                      `json:"order_id,omitempty"`
+	RunID           int64                       `json:"run_id,omitempty"`
+	Timestamp       string                      `json:"timestamp"`
+	DurationMs      int64                       `json:"duration_ms"`
+	ReviewThreshold float64                     `json:"review_threshold"`
+	Quit            bool                        `json:"quit,omitempty"`
+	Summary         SyncCountsJSON              `json:"summary"`
+	Categorization  sync.SourceCounts           `json:"categorization"`
+	Orders          []sync.FormattedOrderReport `json:"orders"`
+	Errors          []string                    `json:"errors"`
+	Error           *StructuredError            `json:"error,omitempty"`
+	ActionRequired  SyncActionRequired          `json:"action_required"`
 }
 
 // MultiSyncTargetJSON captures one target's execution outcome inside `itemize sync -json`.
 type MultiSyncTargetJSON struct {
-	Provider       string           `json:"provider"`
-	Account        string           `json:"account,omitempty"`
-	AccountKey     string           `json:"account_key,omitempty"`
-	DisplayName    string           `json:"display_name"`
-	Owner          string           `json:"owner,omitempty"`
-	LookbackDays   int              `json:"lookback_days"`
-	MaxOrders      int              `json:"max_orders"`
-	RunID          int64            `json:"run_id,omitempty"`
-	DurationMs     int64            `json:"duration_ms"`
-	OK             bool             `json:"ok"`
-	Quit           bool             `json:"quit,omitempty"`
-	Summary        SyncCountsJSON   `json:"summary"`
-	Categorization SourceCountsJSON `json:"categorization"`
-	Orders         []SyncOrderJSON  `json:"orders"`
-	Errors         []string         `json:"errors"`
-	Error          *StructuredError `json:"error,omitempty"`
+	Provider       string                      `json:"provider"`
+	Account        string                      `json:"account,omitempty"`
+	AccountKey     string                      `json:"account_key,omitempty"`
+	DisplayName    string                      `json:"display_name"`
+	Owner          string                      `json:"owner,omitempty"`
+	LookbackDays   int                         `json:"lookback_days"`
+	MaxOrders      int                         `json:"max_orders"`
+	RunID          int64                       `json:"run_id,omitempty"`
+	DurationMs     int64                       `json:"duration_ms"`
+	OK             bool                        `json:"ok"`
+	Quit           bool                        `json:"quit,omitempty"`
+	Summary        SyncCountsJSON              `json:"summary"`
+	Categorization sync.SourceCounts           `json:"categorization"`
+	Orders         []sync.FormattedOrderReport `json:"orders"`
+	Errors         []string                    `json:"errors"`
+	Error          *StructuredError            `json:"error,omitempty"`
 }
 
 // SkippedTargetJSON captures a target skipped during discovery/filtering.
@@ -202,7 +196,7 @@ type MultiSyncJSONOutput struct {
 	Quit            bool                  `json:"quit,omitempty"`
 	Preflight       *PreflightJSON        `json:"preflight,omitempty"`
 	Summary         MultiSyncCountsJSON   `json:"summary"`
-	Categorization  SourceCountsJSON      `json:"categorization"`
+	Categorization  sync.SourceCounts     `json:"categorization"`
 	Targets         []MultiSyncTargetJSON `json:"targets"`
 	SkippedTargets  []SkippedTargetJSON   `json:"skipped_targets"`
 	Error           *StructuredError      `json:"error,omitempty"`
@@ -608,7 +602,7 @@ func buildProviderSyncJSONOutput(
 		OrderID:        flags.OrderID,
 		Timestamp:      now.UTC().Format(time.RFC3339),
 		DurationMs:     duration.Milliseconds(),
-		Orders:         []SyncOrderJSON{},
+		Orders:         []sync.FormattedOrderReport{},
 		Errors:         []string{},
 		ActionRequired: newEmptyActionRequired(),
 	}
@@ -621,7 +615,7 @@ func buildProviderSyncJSONOutput(
 		out.Quit = res.Quit
 		out.ReviewThreshold = sync.EffectiveReviewThreshold(res.ReviewThreshold)
 		out.Summary = computeSyncCountsJSON(res)
-		out.Categorization = sync.FormatSourceCounts(res.Sources)
+		out.Categorization = res.Sources
 		out.Orders = sync.FormatOrderReports(res.OrderReports, out.ReviewThreshold, nil)
 		for _, e := range res.Errors {
 			if e != nil {
@@ -686,7 +680,7 @@ func buildProviderSyncErrorJSONOutput(
 		NoCache:        flags.NoCache,
 		OrderID:        flags.OrderID,
 		Timestamp:      now.UTC().Format(time.RFC3339),
-		Orders:         []SyncOrderJSON{},
+		Orders:         []sync.FormattedOrderReport{},
 		Errors:         []string{},
 		Error:          se,
 		ActionRequired: action,
@@ -738,7 +732,7 @@ func buildMultiSyncJSONOutput(
 			EligibleCategories: res.Preflight.EligibleCategories,
 		}
 	}
-	out.Categorization = sync.FormatSourceCounts(res.Sources)
+	out.Categorization = res.Sources
 
 	out.SkippedTargets = make([]SkippedTargetJSON, 0, len(res.Skipped))
 	for _, sk := range res.Skipped {
@@ -772,7 +766,7 @@ func buildMultiSyncJSONOutput(
 			MaxOrders:    tr.Target.MaxOrders,
 			DurationMs:   tr.Duration.Milliseconds(),
 			OK:           tr.Err == nil && (tr.Result == nil || tr.Result.ErrorCount == 0),
-			Orders:       []SyncOrderJSON{},
+			Orders:       []sync.FormattedOrderReport{},
 			Errors:       []string{},
 		}
 
@@ -787,7 +781,7 @@ func buildMultiSyncJSONOutput(
 			tJSON.RunID = tr.Result.RunID
 			tJSON.Quit = tr.Result.Quit
 			tJSON.Summary = computeSyncCountsJSON(tr.Result)
-			tJSON.Categorization = sync.FormatSourceCounts(tr.Result.Sources)
+			tJSON.Categorization = tr.Result.Sources
 			tJSON.Orders = sync.FormatOrderReports(tr.Result.OrderReports, out.ReviewThreshold, nil)
 			for _, e := range tr.Result.Errors {
 				if e != nil {

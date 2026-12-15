@@ -125,49 +125,8 @@ func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.
 		assert.Equal(t, 1, fk, "conn %d", i)
 	}
 
-	// Preserves caller-supplied busy_timeout overrides while normalizing
-	// conflicting foreign_keys settings back to ON (1).
-	assert.Equal(t,
-		"test.db?_pragma=busy_timeout(1000)&_pragma=foreign_keys(1)",
-		withSQLitePragmas("test.db?_pragma=busy_timeout(1000)"),
-	)
-	assert.Equal(t,
-		"test.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
-		withSQLitePragmas("test.db"),
-	)
-	assert.Equal(t,
-		"test.db?_pragma=busy_timeout(1000)&_pragma=foreign_keys(1)",
-		withSQLitePragmas("test.db?_pragma=foreign_keys(0)&_pragma=busy_timeout(1000)"),
-	)
-	assert.Equal(t,
-		"test.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
-		withSQLitePragmas("test.db?_pragma=FOREIGN_KEYS(OFF)"),
-	)
-	assert.Equal(t,
-		"test.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
-		withSQLitePragmas("test.db?_pragma=foreign_keys%280%29"),
-	)
-	assert.Equal(t,
-		"test.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
-		withSQLitePragmas("test.db?_pragma=main.foreign_keys(0)"),
-	)
-
-	// Opening NewStorage with a conflicting foreign_keys(0) DSN still enforces
-	// foreign keys on pooled connections while honoring a custom busy_timeout.
-	overrideDB := createTempDB(t)
-	defer os.Remove(overrideDB)
-	overrideStore, err := NewStorage(overrideDB + "?_pragma=foreign_keys(0)&_pragma=busy_timeout(1234)")
-	require.NoError(t, err)
-	defer overrideStore.Close()
-
-	var customTimeout, enforcedFK int
-	require.NoError(t, overrideStore.db.QueryRow("PRAGMA busy_timeout").Scan(&customTimeout))
-	assert.Equal(t, 1234, customTimeout)
-	require.NoError(t, overrideStore.db.QueryRow("PRAGMA foreign_keys").Scan(&enforcedFK))
-	assert.Equal(t, 1, enforcedFK)
-
 	// A nonexistent nonzero RunID must be rejected by the foreign key constraint.
-	err = overrideStore.LogAPICall(&APICall{
+	err = store.LogAPICall(&APICall{
 		RunID:         999999,
 		OrderID:       "ORD-ORPHAN-RUN",
 		TransactionID: "tx-orphan",
@@ -177,6 +136,22 @@ func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "FOREIGN KEY constraint failed")
+
+	assert.Equal(t,
+		"test.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
+		withSQLitePragmas("test.db"),
+	)
+	assert.Equal(t,
+		"test.db?_time_format=sqlite&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
+		withSQLitePragmas("test.db?_time_format=sqlite"),
+	)
+
+	// Any driver alias that disables foreign keys fails closed at open time.
+	fkOffDB := createTempDB(t)
+	defer os.Remove(fkOffDB)
+	_, err = NewStorage(fkOffDB + "?_fk=0")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "foreign_keys")
 }
 
 func TestStorage_LogAPICallZeroRunIDPreservesSnapshotUnderForeignKeys(t *testing.T) {

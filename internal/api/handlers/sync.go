@@ -212,7 +212,7 @@ func toSyncResultResponse(res *appsync.Result) *dto.SyncResultResponse {
 		RefundProcessedCount: res.RefundProcessedCount,
 		RefundSkippedCount:   res.RefundSkippedCount,
 		ErrorCount:           res.ErrorCount,
-		Sources:              appsync.FormatSourceCounts(res.Sources),
+		Sources:              res.Sources,
 		ReviewThreshold:      res.ReviewThreshold,
 		OrderReports:         appsync.FormatOrderReports(res.OrderReports, res.ReviewThreshold, httpsec.SanitizeDiagnosticText),
 	}
