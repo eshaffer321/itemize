@@ -96,9 +96,10 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   Info = normal operation, Warn = recovered, Error = needs attention. Never log cookies, tokens or keys.
 - **Change interfaces you own in place.** Update every implementation and test fake; don't add an optional
   extension interface with a type-assertion fallback.
-- **Tests never touch the developer's real logins or data.** Env vars beat a temp `HOME`, so a test that
-  loads config, credentials or the database also clears inherited credentials and points every path
-  override into `t.TempDir()`. The full list: `docs/testing.md` ("Test Integrity & Isolation").
+- **Tests never touch the developer's real logins or data.** Call `testenv.Isolate(t)`
+  (`internal/testutil/testenv`) first in any test that loads config, credentials or the database, then set
+  the env the test needs. CI runs the suite with fake values for every live-state env var, so a test that
+  skips it fails there. Details: `docs/testing.md` ("Test Integrity & Isolation").
 - **Fakes** live in each package's `_test.go` files. The shared one is `storage.MockRepository`
   (`internal/infrastructure/storage/mock.go`): update it when `storage.Repository` changes.
 - **Keep help text in step.** Flags are documented in `internal/cli/usage.go` (`itemize -h`) and
