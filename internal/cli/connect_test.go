@@ -543,7 +543,7 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		require.Error(t, err)
 		assert.True(t, isUsageError(err))
 		assert.ErrorIs(t, err, appconnect.ErrUnknownTarget)
-		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+		assert.Contains(t, err.Error(), `(available: amazon, costco, monarch, walmart)`)
 
 		// Empty registry omits the "(available: ...)" suffix cleanly.
 		emptySvc := appconnect.NewService(nil)
@@ -557,12 +557,12 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		err = RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, nil, strings.NewReader(""), io.Discard, io.Discard)
 		require.Error(t, err)
 		assert.True(t, isUsageError(err))
-		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+		assert.Contains(t, err.Error(), `(available: amazon, costco, monarch, walmart)`)
 
 		err = RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, nil, io.Discard, io.Discard)
 		require.Error(t, err)
 		assert.True(t, isUsageError(err))
-		assert.Contains(t, err.Error(), `(available: amazon, monarch, walmart)`)
+		assert.Contains(t, err.Error(), `(available: amazon, costco, monarch, walmart)`)
 
 		// Usage-error target listing (bare connect/disconnect and -paste preflight)
 		// must never invoke Connector.Status / acquire credential-store locks.
@@ -588,5 +588,107 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `(available: monarch)`)
 		assert.False(t, statusCalled, "usage-error target listing must not invoke Connector.Status")
+	})
+
+	t.Run("default connect service registers costco, formats summary, rejects -account, and disconnects cleanly", func(t *testing.T) {
+		testenv.Isolate(t)
+		costcoDir := filepath.Join(t.TempDir(), ".costco")
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
+
+		svc := newDefaultConnectService(&config.Config{}, credentials.NewStore(credentials.StoreOptions{
+			Keyring:    credentials.NewMemoryKeyring(),
+			FilePath:   filepath.Join(t.TempDir(), "creds.json"),
+			GOOS:       "darwin",
+			WarnWriter: io.Discard,
+		}), nil)
+		descs := svc.Targets(t.Context())
+		var costcoDesc appconnect.TargetDescriptor
+		for _, d := range descs {
+			if d.Name == connectadapter.TargetCostco {
+				costcoDesc = d
+			}
+		}
+		assert.Equal(t, connectadapter.TargetCostco, costcoDesc.Name)
+		assert.Equal(t, "Costco", costcoDesc.DisplayName)
+		assert.False(t, costcoDesc.SupportsAccounts)
+		assert.True(t, costcoDesc.SupportsPaste)
+
+		// -account is a usage error for costco (both browser and -paste).
+		err := RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
+			Service:    svc,
+			IsTerminal: func(io.Reader) bool { return false },
+		}, nil, []string{"costco", "-paste", "-account", "wife"}, strings.NewReader(`{"id_token":"a","refresh_token":"b"}`), io.Discard, io.Discard)
+		require.Error(t, err)
+		assert.True(t, isUsageError(err))
+
+		// Human summary formats verified Costco expiry and safe dry-run next step.
+		exp := time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC)
+		var sumBuf bytes.Buffer
+		require.NoError(t, writeConnectSummary(&sumBuf, &appconnect.ConnectionSummary{
+			Target:          connectadapter.TargetCostco,
+			StorageBackend:  "file",
+			StorageLocation: filepath.Join(costcoDir, "tokens.json"),
+			ExpiresAt:       exp,
+			Details:         map[string]any{"warehouse": "847", "has_refresh_token": true},
+		}))
+		assert.Contains(t, sumBuf.String(), "Connected costco [file:")
+		assert.Contains(t, sumBuf.String(), "Verified live Costco session (access token expires")
+		assert.Contains(t, sumBuf.String(), "refresh token saved")
+		assert.Contains(t, sumBuf.String(), "itemize costco -dry-run -days 14 -max 1")
+
+		// Disconnect removes ~/.costco/tokens.json and clears default config.json so HasCostcoCredentials flips false.
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokPath := filepath.Join(costcoDir, "tokens.json")
+		cfgPath := filepath.Join(costcoDir, "config.json")
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"847"}`), 0o600))
+
+		okCreds, _ := HasCostcoCredentials(&config.Config{})
+		assert.True(t, okCreds)
+
+		var outDisc bytes.Buffer
+		require.NoError(t, RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, []string{"costco", "-json"}, &outDisc, io.Discard))
+		var discResp DisconnectJSONOutput
+		require.NoError(t, json.Unmarshal(outDisc.Bytes(), &discResp))
+		assert.True(t, discResp.OK)
+		assert.Equal(t, "costco", discResp.Target)
+		assert.Empty(t, discResp.Account)
+		assert.Equal(t, tokPath, discResp.StorageLocation)
+		assert.NoFileExists(t, tokPath)
+		assert.NoFileExists(t, cfgPath)
+
+		okCreds, _ = HasCostcoCredentials(&config.Config{})
+		assert.False(t, okCreds)
+
+		// Offline doctor surfaces `itemize connect costco` when credentials are missing.
+		outcome := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+		assert.Equal(t, "itemize connect costco", outcome.Fix)
+
+		// Custom warehouse preserved on disconnect leaves Costco cleanly unconfigured for sync/discovery.
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"421"}`), 0o600))
+		require.NoError(t, RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, []string{"costco"}, io.Discard, io.Discard))
+		okCreds, _ = HasCostcoCredentials(&config.Config{})
+		assert.False(t, okCreds)
+		_, provErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+		require.ErrorIs(t, provErr, ErrProviderNotConfigured)
+
+		// Symlinked Costco tokens.json stays discoverable so doctor/sync fail loudly with actionable fix hint.
+		if runtime.GOOS != "windows" {
+			targetFile := filepath.Join(t.TempDir(), "real-costco.json")
+			require.NoError(t, os.WriteFile(targetFile, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+			require.NoError(t, os.Symlink(targetFile, tokPath))
+
+			okSym, symDetail := HasCostcoCredentials(&config.Config{})
+			assert.True(t, okSym)
+			assert.Contains(t, symDetail, "symlink")
+
+			symOutcome := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+			assert.Equal(t, doctor.StatusFail, symOutcome.Status)
+			assert.Contains(t, symOutcome.Detail, "symlink")
+			assert.Contains(t, symOutcome.Fix, "remove or move")
+			assert.Contains(t, symOutcome.Fix, "itemize connect costco")
+			require.NoError(t, os.Remove(tokPath))
+		}
 	})
 }

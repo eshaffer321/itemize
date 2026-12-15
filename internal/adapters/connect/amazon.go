@@ -369,7 +369,7 @@ func (c *AmazonConnector) Disconnect(_ context.Context, account string) (*appcon
 			return nil
 		}
 	}
-	if err := removeCookieFileUnderLease(TargetAmazon, path, "Amazon", "disconnect amazon", verify); err != nil {
+	if err := removeCookieFileUnderLease(TargetAmazon, path, "Amazon cookie", "disconnect amazon", verify); err != nil {
 		return nil, err
 	}
 	return &appconnect.DisconnectSummary{
@@ -638,11 +638,11 @@ func replaceAmazonCookieSnapshotAt(destination string, prepared []*amazon.Cookie
 		BrowserFingerprint: fpCopy,
 		UpdatedAt:          now.UTC(),
 	}
-	data, err := json.MarshalIndent(payload, "", "  ")
+	data, err := encodeIndentedJSON(payload)
 	if err != nil {
 		return fmt.Errorf("encode Amazon cookie snapshot: %w", err)
 	}
-	return writeAtomicNoSymlink(destination, data, "Amazon")
+	return writeAtomicNoSymlink(destination, data, "Amazon cookie")
 }
 
 func filterAmazonCookies(raw []browserauth.Cookie) []*amazon.Cookie {

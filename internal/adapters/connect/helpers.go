@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,18 +18,101 @@ import (
 
 const maxCookieSnapshotBytes = 4 << 20 // 4 MiB
 
-var errFileTooLarge = errors.New("file exceeds maximum size")
+var (
+	errFileTooLarge   = errors.New("file exceeds maximum size")
+	errFileSymlink    = errors.New("path is a symlink")
+	errFileNonRegular = errors.New("path is not a regular file")
+)
 
-// readBoundedFile opens an already Lstat-verified regular file and reads at
-// most maxBytes, returning errFileTooLarge if the file exceeds maxBytes.
+type snapshotInspectSpec struct {
+	label       string
+	fixCmd      string
+	maxBytes    int64
+	errNotFound error
+	errSymlink  error
+	errNonReg   error
+	errEmpty    error
+	errTooLarge error
+}
+
+// inspectSnapshotFile validates metadata for a credential/cookie snapshot
+// without following a leaf symlink (Lstat), enforcing regular, non-empty,
+// bounded-size invariants uniformly across Status, discovery, doctor, and sync.
+func inspectSnapshotFile(path string, spec snapshotInspectSpec) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w (%s); run '%s'", spec.errNotFound, path, spec.fixCmd)
+		}
+		return nil, fmt.Errorf("inspect %s file: %w", spec.label, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w (%q): remove or move the symlink aside before running '%s'", spec.errSymlink, path, spec.fixCmd)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w (%q)", spec.errNonReg, path)
+	}
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("%w (%q); run '%s'", spec.errEmpty, path, spec.fixCmd)
+	}
+	if info.Size() > spec.maxBytes {
+		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", spec.errTooLarge, path, spec.maxBytes)
+	}
+	return info, nil
+}
+
+// readSnapshotFile opens path without following a leaf symlink, validates the
+// opened handle as a regular non-empty bounded-size file, and reads its bytes
+// from that same file handle without a path-based reopen.
+func readSnapshotFile(path string, spec snapshotInspectSpec) ([]byte, error) {
+	f, info, err := openRegularNoFollow(path)
+	if err != nil {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
+			return nil, fmt.Errorf("%w (%s); run '%s'", spec.errNotFound, path, spec.fixCmd)
+		case errors.Is(err, errFileSymlink):
+			return nil, fmt.Errorf("%w (%q): remove or move the symlink aside before running '%s'", spec.errSymlink, path, spec.fixCmd)
+		case errors.Is(err, errFileNonRegular):
+			return nil, fmt.Errorf("%w (%q)", spec.errNonReg, path)
+		default:
+			return nil, fmt.Errorf("read %s file: %w", spec.label, err)
+		}
+	}
+	defer func() { _ = f.Close() }()
+
+	if info.Size() == 0 {
+		return nil, fmt.Errorf("%w (%q); run '%s'", spec.errEmpty, path, spec.fixCmd)
+	}
+	if info.Size() > spec.maxBytes {
+		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", spec.errTooLarge, path, spec.maxBytes)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, spec.maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s file: %w", spec.label, err)
+	}
+	if int64(len(data)) > spec.maxBytes {
+		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", spec.errTooLarge, path, spec.maxBytes)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w (%q); run '%s'", spec.errEmpty, path, spec.fixCmd)
+	}
+	return data, nil
+}
+
+// readBoundedFile opens a regular file without following a leaf symlink and
+// reads at most maxBytes from that handle, returning errFileTooLarge if the
+// file exceeds maxBytes.
 func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
-	// #nosec G304 -- caller verified path via Lstat as a regular cookie snapshot.
-	f, err := os.Open(path)
+	f, info, err := openRegularNoFollow(path)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
 
+	if info.Size() > maxBytes {
+		return nil, errFileTooLarge
+	}
 	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
 		return nil, err
@@ -37,6 +121,55 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, errFileTooLarge
 	}
 	return data, nil
+}
+
+// openRegularVerifySameFile opens path while rejecting leaf symlinks and
+// non-regular files and verifying the opened handle matches the Lstat identity.
+// Used as the Windows implementation of openRegularNoFollow and directly tested
+// on all platforms.
+//
+//nolint:unused // Called by open_windows.go on Windows builds and tested directly on all platforms.
+func openRegularVerifySameFile(path string) (*os.File, os.FileInfo, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, errFileSymlink
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, errFileNonRegular
+	}
+
+	// #nosec G304 -- opens a local credential snapshot verified via Lstat and SameFile.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, errFileNonRegular
+	}
+	if !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, nil, errFileSymlink
+	}
+	return f, finfo, nil
+}
+
+// encodeIndentedJSON marshals a credential/cookie snapshot as pretty-printed
+// JSON terminated with a trailing newline.
+func encodeIndentedJSON(v any) ([]byte, error) {
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(data, '\n'), nil
 }
 
 // newPrivateCookieTempDir creates a private 0700 temporary directory (on POSIX,
@@ -66,15 +199,30 @@ func newPrivateCookieTempDir(prefix string, seed []byte) (tmpDir, cookiePath str
 	return tmpDir, cookiePath, cleanup, nil
 }
 
-// pollBrowserSession polls sess at interval until onCookies returns done=true
-// or an error, handling context cancellation, browser closure, and CDP
-// transport error classification uniformly across connectors.
-func pollBrowserSession[T any](
+// classifyBrowserPollErr maps browser/CDP poll errors uniformly: returns
+// (fatalErr, true) when the browser closed or the pipe transport died, or
+// (nil, false) for transient poll errors that callers should retry.
+func classifyBrowserPollErr(sess browserSession, err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if isSessionClosed(sess, err) {
+		return fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled), true
+	}
+	if errors.Is(err, browserauth.ErrTransportClosed) {
+		return err, true
+	}
+	return nil, false
+}
+
+// pollBrowserTargets polls sess.GetTargets at interval until onTargets returns
+// done=true or an error, handling context cancellation, browser closure, and
+// CDP transport error classification uniformly across connectors.
+func pollBrowserTargets[T any](
 	ctx context.Context,
 	sess browserSession,
 	interval time.Duration,
-	checkTargets func(targets []browserauth.TargetInfo) (ready bool, err error),
-	onCookies func(targets []browserauth.TargetInfo, cookies []browserauth.Cookie) (result T, done bool, err error),
+	onTargets func(targets []browserauth.TargetInfo) (result T, done bool, err error),
 ) (T, error) {
 	var zero T
 	if interval <= 0 {
@@ -94,34 +242,13 @@ func pollBrowserSession[T any](
 
 		targets, err := sess.GetTargets(ctx)
 		if err != nil {
-			if isSessionClosed(sess, err) {
-				return zero, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(err, browserauth.ErrTransportClosed) {
-				return zero, err
-			}
-			continue
-		}
-		ready, err := checkTargets(targets)
-		if err != nil {
-			return zero, err
-		}
-		if !ready {
-			continue
-		}
-
-		cookies, err := sess.GetCookies(ctx)
-		if err != nil {
-			if isSessionClosed(sess, err) {
-				return zero, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(err, browserauth.ErrTransportClosed) {
-				return zero, err
+			if fatalErr, fatal := classifyBrowserPollErr(sess, err); fatal {
+				return zero, fatalErr
 			}
 			continue
 		}
 
-		res, done, err := onCookies(targets, cookies)
+		res, done, err := onTargets(targets)
 		if err != nil {
 			return zero, err
 		}
@@ -129,6 +256,64 @@ func pollBrowserSession[T any](
 			return res, nil
 		}
 	}
+}
+
+// pollBrowserSession polls sess at interval until onCookies returns done=true
+// or an error, handling context cancellation, browser closure, and CDP
+// transport error classification uniformly across cookie-based connectors.
+func pollBrowserSession[T any](
+	ctx context.Context,
+	sess browserSession,
+	interval time.Duration,
+	checkTargets func(targets []browserauth.TargetInfo) (ready bool, err error),
+	onCookies func(targets []browserauth.TargetInfo, cookies []browserauth.Cookie) (result T, done bool, err error),
+) (T, error) {
+	return pollBrowserTargets(ctx, sess, interval, func(targets []browserauth.TargetInfo) (T, bool, error) {
+		var zero T
+		ready, err := checkTargets(targets)
+		if err != nil {
+			return zero, false, err
+		}
+		if !ready {
+			return zero, false, nil
+		}
+
+		cookies, err := sess.GetCookies(ctx)
+		if err != nil {
+			if fatalErr, fatal := classifyBrowserPollErr(sess, err); fatal {
+				return zero, false, fatalErr
+			}
+			return zero, false, nil
+		}
+
+		return onCookies(targets, cookies)
+	})
+}
+
+type validationRetryTracker struct {
+	target         string
+	displayName    string
+	maxRetries     int
+	emit           func(state, msg string)
+	lastFailedKey  string
+	failedAttempts int
+}
+
+func (r *validationRetryTracker) handleFailure(ctx context.Context, retryKey string, valErr error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if retryKey == r.lastFailedKey {
+		r.failedAttempts++
+	} else {
+		r.lastFailedKey = retryKey
+		r.failedAttempts = 1
+	}
+	if r.failedAttempts >= r.maxRetries {
+		return fmt.Errorf("%s session validation failed: %w", r.target, valErr)
+	}
+	r.emit(appconnect.StateWaitingForLogin, fmt.Sprintf("Waiting for %s session to settle...", r.displayName))
+	return nil
 }
 
 type browserValidationPoll[C any, V any] struct {
@@ -157,10 +342,14 @@ func pollBrowserAndValidate[C any, V any](
 	cfg browserValidationPoll[C, V],
 ) (C, V, error) {
 	var (
-		zeroC          C
-		zeroV          V
-		lastFailedKey  string
-		failedAttempts int
+		zeroC   C
+		zeroV   V
+		retries = validationRetryTracker{
+			target:      cfg.Target,
+			displayName: cfg.DisplayName,
+			maxRetries:  cfg.MaxRetries,
+			emit:        cfg.Emit,
+		}
 	)
 	res, err := pollBrowserSession(
 		ctx,
@@ -176,19 +365,9 @@ func pollBrowserAndValidate[C any, V any](
 			cfg.Emit(appconnect.StateValidating, fmt.Sprintf("Validating %s session...", cfg.DisplayName))
 			val, valErr := cfg.Validate(ctx, cand)
 			if valErr != nil {
-				if ctx.Err() != nil {
-					return zero, false, ctx.Err()
+				if err := retries.handleFailure(ctx, retryKey, valErr); err != nil {
+					return zero, false, err
 				}
-				if retryKey == lastFailedKey {
-					failedAttempts++
-				} else {
-					lastFailedKey = retryKey
-					failedAttempts = 1
-				}
-				if failedAttempts >= cfg.MaxRetries {
-					return zero, false, fmt.Errorf("%s session validation failed: %w", cfg.Target, valErr)
-				}
-				cfg.Emit(appconnect.StateWaitingForLogin, fmt.Sprintf("Waiting for %s session to settle...", cfg.DisplayName))
 				return zero, false, nil
 			}
 			return validatedBrowserCandidate[C, V]{candidate: cand, validated: val}, true, nil

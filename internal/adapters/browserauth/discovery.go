@@ -35,6 +35,8 @@ var linuxBrowserBinaries = []string{
 	"chromium-browser",
 	"brave-browser",
 	"microsoft-edge",
+	"vivaldi",
+	"vivaldi-stable",
 }
 
 // FindChromium locates an installed Chromium-family browser binary.

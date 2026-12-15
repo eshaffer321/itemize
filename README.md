@@ -124,9 +124,8 @@ Prefer env vars or non-interactive setup? Export `MONARCH_COOKIE="session_id=...
 
 Configure whichever stores you shop at (full walkthroughs in [docs/providers.md](docs/providers.md)):
 
-- **Amazon & Walmart** (zero Playwright/Node or external CLIs required; uses your installed Chrome/Brave/Edge/Chromium): run `itemize connect amazon -account default` or `itemize connect walmart` (Walmart also supports `pbpaste | itemize connect walmart -paste`; [Amazon setup](docs/providers.md#amazon) · [Walmart setup](docs/providers.md#walmart)).
+- **Amazon, Walmart & Costco** (zero Playwright/Node or external CLIs required; uses your installed Chrome/Brave/Edge/Chromium): run `itemize connect amazon -account default`, `itemize connect walmart`, or `itemize connect costco` (Walmart and Costco also support `-paste` on `stdin`; [Amazon setup](docs/providers.md#amazon) · [Walmart setup](docs/providers.md#walmart) · [Costco setup](docs/providers.md#costco)).
 - **Target** (no extra dependencies): sign in inside an Incognito window, copy the `history` request on `target.com/orders` as cURL, and run `pbpaste | itemize target set-session -account default` ([details](docs/providers.md#target)).
-- **Costco**: save local OAuth credentials under `~/.costco/` ([Costco setup](docs/providers.md#costco)).
 
 ### 3. Verify, preview, and sync
 

@@ -598,4 +598,103 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		assert.ErrorIs(t, res.Targets[0].Err, connectadapter.ErrWalmartCookieNonRegular)
 		assert.Equal(t, "remove or move "+wantDisplay+" aside, then run 'itemize connect walmart'", res.Targets[0].FixHint)
 	})
+
+	t.Run("classifyCLIError and RunMultiSyncWithDeps emit actionable fix hints for broken Costco token paths", func(t *testing.T) {
+		home := testenv.Isolate(t)
+
+		wantCostcoDisplay := filepath.Join("~", ".costco", "tokens.json")
+		symErr := classifyCLIError(connectadapter.ErrCostcoTokenSymlink, targets.ProviderCostco, "", "", "sync")
+		require.NotNil(t, symErr)
+		assert.Equal(t, "provider_auth", symErr.Kind)
+		assert.Equal(t, "remove or move "+wantCostcoDisplay+" aside, then run 'itemize connect costco'", symErr.Fix)
+
+		bigErr := classifyCLIError(connectadapter.ErrCostcoTokenTooLarge, targets.ProviderCostco, "", "", "sync")
+		require.NotNil(t, bigErr)
+		assert.Equal(t, "provider_auth", bigErr.Kind)
+		assert.Equal(t, "remove "+wantCostcoDisplay+", then run 'itemize connect costco'", bigErr.Fix)
+
+		// Unfiltered sync schedules a non-regular ~/.costco/tokens.json directory instead of skipping.
+		tokenPath := filepath.Join(home, ".costco", "tokens.json")
+		require.NoError(t, os.MkdirAll(tokenPath, 0o700))
+
+		res, err := RunMultiSyncWithDeps(t.Context(), &config.Config{}, MultiSyncFlags{DryRun: true}, nil, MultiSyncDeps{
+			Discover: DiscoverTargets,
+			Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
+				return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil
+			},
+			RunTarget: func(_ context.Context, target targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
+				assert.Equal(t, targets.ProviderCostco, target.Provider)
+				_, provErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+				return nil, provErr
+			},
+		}, io.Discard)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.HasTargetFailures(), "broken Costco token path must fail sync rather than skip")
+		require.Len(t, res.Targets, 1)
+		assert.Equal(t, targets.ProviderCostco, res.Targets[0].Target.Provider)
+		assert.ErrorIs(t, res.Targets[0].Err, connectadapter.ErrCostcoTokenNonRegular)
+		assert.Equal(t, "remove or move "+wantCostcoDisplay+" aside, then run 'itemize connect costco'", res.Targets[0].FixHint)
+
+		// Broken Costco config.json (directory/symlink) is also surfaced loudly with config.json move/remove fix hint.
+		require.NoError(t, os.Remove(tokenPath))
+		cfgPath := filepath.Join(home, ".costco", "config.json")
+		require.NoError(t, os.MkdirAll(cfgPath, 0o700))
+
+		wantCfgDisplay := filepath.Join("~", ".costco", "config.json")
+		hasBrokenCfg, brokenCfgDetail := HasCostcoCredentials(&config.Config{})
+		assert.True(t, hasBrokenCfg)
+		assert.Contains(t, brokenCfgDetail, "not a regular file")
+
+		cfgDoc := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+		assert.Equal(t, doctor.StatusFail, cfgDoc.Status)
+		assert.Equal(t, "remove or move "+wantCfgDisplay+" aside, then run 'itemize connect costco'", cfgDoc.Fix)
+
+		_, cfgProvErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+		require.ErrorIs(t, cfgProvErr, connectadapter.ErrCostcoConfigNonRegular)
+		cfgClassified := classifyCLIError(cfgProvErr, targets.ProviderCostco, "", "", "sync")
+		require.NotNil(t, cfgClassified)
+		assert.Equal(t, "provider_auth", cfgClassified.Kind)
+		assert.Equal(t, "remove or move "+wantCfgDisplay+" aside, then run 'itemize connect costco'", cfgClassified.Fix)
+
+		// Zero-byte tokens.json behaves consistently as empty/unconfigured (matching Connector.Status and Walmart).
+		require.NoError(t, os.Remove(cfgPath))
+		require.NoError(t, os.WriteFile(tokenPath, nil, 0o600))
+		hasEmptyTok, emptyTokDetail := HasCostcoCredentials(&config.Config{})
+		assert.False(t, hasEmptyTok)
+		assert.Contains(t, emptyTokDetail, "is empty")
+
+		_, emptyProvErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+		require.ErrorIs(t, emptyProvErr, ErrProviderNotConfigured)
+
+		emptyDoc := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+		assert.Equal(t, doctor.StatusFail, emptyDoc.Status)
+		assert.Contains(t, emptyDoc.Detail, "is empty")
+		assert.Equal(t, "itemize connect costco", emptyDoc.Fix)
+
+		// Explicit config.yaml / COSTCO_WAREHOUSE takes precedence over a previously saved default warehouse in config.json.
+		require.NoError(t, os.WriteFile(tokenPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"847"}`), 0o600))
+		savedCfg, loadErr := InspectCostcoConfig()
+		require.NoError(t, loadErr)
+		cfgWithWarehouse := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "421"}}}
+		resolved := connectadapter.ResolveCostcoClientConfig(cfgWithWarehouse, savedCfg, nil)
+		assert.Equal(t, "421", resolved.WarehouseNumber)
+		assert.Equal(t, "member@example.com", resolved.Email)
+
+		t.Setenv("COSTCO_WAREHOUSE", "555")
+		resolvedEnv := connectadapter.ResolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
+		assert.Equal(t, "555", resolvedEnv.WarehouseNumber)
+
+		t.Setenv("COSTCO_WAREHOUSE", "")
+		resolvedSaved := connectadapter.ResolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
+		assert.Equal(t, "847", resolvedSaved.WarehouseNumber)
+
+		resolvedDefault := connectadapter.ResolveCostcoClientConfig(&config.Config{}, nil, nil)
+		assert.Equal(t, "847", resolvedDefault.WarehouseNumber)
+
+		prov, provErr := NewCostcoProviderWithLogger(cfgWithWarehouse, nil)
+		require.NoError(t, provErr)
+		require.NotNil(t, prov)
+	})
 }

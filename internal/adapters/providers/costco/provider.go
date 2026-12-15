@@ -11,7 +11,9 @@ import (
 	"unicode"
 
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 )
 
 // ErrNonCardReceipt indicates a receipt was paid entirely with known non-card tenders
@@ -26,26 +28,73 @@ type costcoClient interface {
 
 // Provider implements the OrderProvider interface for Costco
 type Provider struct {
-	client    costcoClient
-	logger    *slog.Logger
-	rateLimit time.Duration
+	client       costcoClient
+	appCfg       *config.Config
+	newSDKClient func(costcogo.Config) costcoClient
+	logger       *slog.Logger
+	rateLimit    time.Duration
 }
 
-// NewProvider creates a new Costco provider
-// Note: Caller is responsible for adding any scoping attributes (e.g., system="costco")
-func NewProvider(client *costcogo.Client, logger *slog.Logger) *Provider {
+func defaultCostcoSDKClient(cfg costcogo.Config) costcoClient {
+	return costcogo.NewClient(cfg)
+}
+
+// NewProvider creates a Costco provider that acquires the shared cross-process
+// Costco token lease around each operation, reloads both tokens.json and
+// config.json under that lease, resolves effective client settings (explicit
+// config/env > saved config > DefaultWarehouse), and initializes costco-go.
+func NewProvider(appCfg *config.Config, logger *slog.Logger) *Provider {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	var c costcoClient
-	if client != nil {
-		c = client
-	}
 	return &Provider{
-		client:    c,
-		logger:    logger,
-		rateLimit: 3 * time.Second, // Conservative rate limit for Costco
+		appCfg:       appCfg,
+		logger:       logger,
+		newSDKClient: defaultCostcoSDKClient,
+		rateLimit:    3 * time.Second, // Conservative rate limit for Costco
 	}
+}
+
+func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
+	if p.client != nil {
+		return p.client, func() {}, nil
+	}
+	tokenPath, err := connectadapter.DefaultCostcoTokenPath()
+	if err != nil {
+		return nil, func() {}, err
+	}
+	configPath, err := connectadapter.DefaultCostcoConfigPath()
+	if err != nil {
+		return nil, func() {}, err
+	}
+
+	lease, lockErr := connectadapter.AcquireCostcoTokenLeaseIfDirExists(tokenPath, operation)
+	if lockErr != nil {
+		return nil, func() {}, lockErr
+	}
+
+	tokens, err := connectadapter.LoadCostcoTokens(tokenPath)
+	if err != nil {
+		lease.Release()
+		return nil, func() {}, err
+	}
+	if tokens == nil || (strings.TrimSpace(tokens.IDToken) == "" && strings.TrimSpace(tokens.RefreshToken) == "") {
+		lease.Release()
+		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect costco'", connectadapter.ErrCostcoTokenNotFound, tokenPath)
+	}
+
+	savedConfig, err := connectadapter.LoadCostcoConfig(configPath)
+	if err != nil {
+		lease.Release()
+		return nil, func() {}, fmt.Errorf("failed to load Costco config: %w", err)
+	}
+
+	effectiveCfg := connectadapter.ResolveCostcoClientConfig(p.appCfg, savedConfig, p.logger)
+	builder := p.newSDKClient
+	if builder == nil {
+		builder = defaultCostcoSDKClient
+	}
+	return builder(effectiveCfg), lease.Release, nil
 }
 
 func (p *Provider) log() *slog.Logger {
@@ -72,6 +121,12 @@ func (p *Provider) DisplayName() string {
 // still process them while exiting non-zero. Both failing is a failed fetch,
 // since reporting zero orders would hide an expired login.
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
+	client, release, err := p.openClient("costco sync")
+	if err != nil {
+		return providers.FetchResult{}, err
+	}
+	defer release()
+
 	p.logger.Info("fetching orders",
 		slog.Time("start_date", opts.StartDate),
 		slog.Time("end_date", opts.EndDate),
@@ -80,14 +135,14 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	var result providers.FetchResult
 
-	onlineOrders, onlineErr := p.fetchOnlineOrders(ctx, opts)
+	onlineOrders, onlineErr := p.fetchOnlineOrders(ctx, client, opts)
 	if onlineErr != nil {
 		result.PartialErrors = append(result.PartialErrors, onlineErr)
 	} else {
 		result.Orders = append(result.Orders, onlineOrders...)
 	}
 
-	receipts, receiptsErr := p.fetchReceipts(ctx, opts)
+	receipts, receiptsErr := p.fetchReceipts(ctx, client, opts)
 	if receiptsErr != nil {
 		result.PartialErrors = append(result.PartialErrors, receiptsErr)
 	} else {
@@ -111,7 +166,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	return result, nil
 }
 
-func (p *Provider) fetchOnlineOrders(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+func (p *Provider) fetchOnlineOrders(ctx context.Context, client costcoClient, opts providers.FetchOptions) ([]providers.Order, error) {
 	startDate := opts.StartDate.Format("2006-01-02")
 	endDate := opts.EndDate.Format("2006-01-02")
 
@@ -120,7 +175,7 @@ func (p *Provider) fetchOnlineOrders(ctx context.Context, opts providers.FetchOp
 		pageSize = opts.MaxOrders
 	}
 
-	response, err := p.client.GetOnlineOrders(ctx, startDate, endDate, 1, pageSize)
+	response, err := client.GetOnlineOrders(ctx, startDate, endDate, 1, pageSize)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get online orders: %w", err)
 	}
@@ -134,12 +189,12 @@ func (p *Provider) fetchOnlineOrders(ctx context.Context, opts providers.FetchOp
 	return orders, nil
 }
 
-func (p *Provider) fetchReceipts(ctx context.Context, opts providers.FetchOptions) ([]providers.Order, error) {
+func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts providers.FetchOptions) ([]providers.Order, error) {
 	startDate := opts.StartDate.Format("2006-01-02")
 	endDate := opts.EndDate.Format("2006-01-02")
 
 	// Fetch warehouse receipts
-	response, err := p.client.GetReceipts(ctx, startDate, endDate, "all", "all")
+	response, err := client.GetReceipts(ctx, startDate, endDate, "all", "all")
 	if err != nil {
 		return nil, fmt.Errorf("failed to get receipts: %w", err)
 	}
@@ -158,7 +213,7 @@ func (p *Provider) fetchReceipts(ctx context.Context, opts providers.FetchOption
 				documentType = "fuel"
 			}
 
-			fullReceipt, err := p.client.GetReceiptDetail(ctx, receipt.TransactionBarcode, documentType)
+			fullReceipt, err := client.GetReceiptDetail(ctx, receipt.TransactionBarcode, documentType)
 			if err != nil {
 				p.log().Warn("failed to get receipt details",
 					slog.String("barcode", receipt.TransactionBarcode),
@@ -193,7 +248,13 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 
 	// Assume it's a receipt barcode if it looks like one
 	if len(orderID) > 10 {
-		receipt, err := p.client.GetReceiptDetail(ctx, orderID, "warehouse")
+		client, release, err := p.openClient("costco order details")
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+
+		receipt, err := client.GetReceiptDetail(ctx, orderID, "warehouse")
 		if err != nil {
 			return nil, fmt.Errorf("failed to get receipt details: %w", err)
 		}
@@ -234,11 +295,17 @@ func (p *Provider) GetRateLimit() time.Duration {
 
 // HealthCheck verifies the provider is working
 func (p *Provider) HealthCheck(ctx context.Context) error {
+	client, release, err := p.openClient("costco doctor")
+	if err != nil {
+		return err
+	}
+	defer release()
+
 	// Try to fetch a minimal amount of data to verify connection
 	endDate := time.Now().Format("2006-01-02")
 	startDate := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
 
-	_, err := p.client.GetOnlineOrders(ctx, startDate, endDate, 1, 1)
+	_, err = client.GetOnlineOrders(ctx, startDate, endDate, 1, 1)
 	if err != nil {
 		return fmt.Errorf("health check failed: %w", err)
 	}

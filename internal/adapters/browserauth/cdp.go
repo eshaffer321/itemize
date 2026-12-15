@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -76,6 +77,13 @@ type Cookie struct {
 	Secure   bool    `json:"secure"`
 	Session  bool    `json:"session"`
 	SameSite string  `json:"sameSite,omitempty"`
+}
+
+// DOMStorageEntry represents a key/value entry read from a target's
+// localStorage or sessionStorage via DOMStorage.getDOMStorageItems.
+type DOMStorageEntry struct {
+	Key   string
+	Value string
 }
 
 type cdpRequest struct {
@@ -292,6 +300,111 @@ func (c *CDPClient) GetCookies(ctx context.Context) ([]Cookie, error) {
 		}
 	}
 	return nil, err
+}
+
+// GetDOMStorageItems attaches to targetID with flattened session routing,
+// enables DOMStorage (never Runtime or Network), reads all key/value items for
+// (securityOrigin, isLocalStorage), and always detaches before returning.
+func (c *CDPClient) GetDOMStorageItems(
+	ctx context.Context,
+	targetID, securityOrigin string,
+	isLocalStorage bool,
+) (entries []DOMStorageEntry, retErr error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if targetID == "" {
+		return nil, errors.New("targetID is required for DOMStorage.getDOMStorageItems")
+	}
+	if securityOrigin == "" {
+		return nil, errors.New("securityOrigin is required for DOMStorage.getDOMStorageItems")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Give Target.attachToTarget bounded time independent of caller cancellation
+	// so a cancel racing with attach still resolves sessionId and detaches cleanly.
+	attachCtx, attachCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer attachCancel()
+	sid, err := c.AttachToTarget(attachCtx, targetID, true)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	if sid == "" {
+		return nil, errors.New("Target.attachToTarget returned empty sessionId")
+	}
+	defer func() {
+		detachCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		detachErr := c.Call(detachCtx, "Target.detachFromTarget", struct {
+			SessionID string `json:"sessionId"`
+		}{SessionID: sid}, nil)
+		if retErr == nil && detachErr != nil && !isIgnorableDetachErr(detachErr) {
+			entries = nil
+			retErr = fmt.Errorf("detach target after DOMStorage read: %w", detachErr)
+		}
+	}()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.CallSession(ctx, sid, "DOMStorage.enable", nil, nil); err != nil {
+		return nil, err
+	}
+
+	var out struct {
+		Entries [][]string `json:"entries"`
+	}
+	err = c.CallSession(ctx, sid, "DOMStorage.getDOMStorageItems", struct {
+		StorageID struct {
+			SecurityOrigin string `json:"securityOrigin"`
+			IsLocalStorage bool   `json:"isLocalStorage"`
+		} `json:"storageId"`
+	}{
+		StorageID: struct {
+			SecurityOrigin string `json:"securityOrigin"`
+			IsLocalStorage bool   `json:"isLocalStorage"`
+		}{
+			SecurityOrigin: securityOrigin,
+			IsLocalStorage: isLocalStorage,
+		},
+	}, &out)
+	if err != nil {
+		return nil, err
+	}
+
+	entries = make([]DOMStorageEntry, 0, len(out.Entries))
+	for _, pair := range out.Entries {
+		if len(pair) != 2 {
+			continue
+		}
+		entries = append(entries, DOMStorageEntry{
+			Key:   pair[0],
+			Value: pair[1],
+		})
+	}
+	return entries, nil
+}
+
+func isIgnorableDetachErr(err error) bool {
+	if errors.Is(err, ErrBrowserClosed) || errors.Is(err, ErrTransportClosed) {
+		return true
+	}
+	var cdpErr *CDPError
+	if errors.As(err, &cdpErr) {
+		// -32000 / -32001 cover target/session already closed or not found in Chromium CDP.
+		// Chromium's Target.detachFromTarget can also return -32602 ("No session with given id")
+		// when the target closes right after a storage read completes.
+		if cdpErr.Code == -32000 || cdpErr.Code == -32001 {
+			return true
+		}
+		return cdpErr.Code == -32602 && strings.Contains(strings.ToLower(cdpErr.Message), "no session with given id")
+	}
+	return false
 }
 
 // Close closes the underlying debugging pipes and fails any in-flight calls.

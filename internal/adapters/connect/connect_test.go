@@ -30,23 +30,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type domStorageCall struct {
+	targetID string
+	origin   string
+	isLocal  bool
+}
+
 type fakeBrowserSession struct {
-	mu          sync.Mutex
-	steps       []fakePollStep
-	stepIdx     int
-	lastStepIdx int
-	version     browserauth.BrowserVersion
-	done        chan struct{}
-	closed      atomic.Bool
-	closeErr    error
+	mu              sync.Mutex
+	steps           []fakePollStep
+	stepIdx         int
+	lastStepIdx     int
+	domStorageCalls []domStorageCall
+	version         browserauth.BrowserVersion
+	done            chan struct{}
+	closed          atomic.Bool
+	closeErr        error
+	onGetTargets    func()
 }
 
 type fakePollStep struct {
-	targets    []browserauth.TargetInfo
-	cookies    []browserauth.Cookie
-	targetsErr error
-	cookiesErr error
-	closeNow   bool
+	targets         []browserauth.TargetInfo
+	cookies         []browserauth.Cookie
+	localStorage    []browserauth.DOMStorageEntry
+	sessionStorage  []browserauth.DOMStorageEntry
+	targetsErr      error
+	cookiesErr      error
+	localStorageErr error
+	sessStorageErr  error
+	closeNow        bool
 }
 
 func newFakeBrowserSession(ver browserauth.BrowserVersion, steps ...fakePollStep) *fakeBrowserSession {
@@ -77,6 +89,9 @@ func (f *fakeBrowserSession) currentStep(advance bool) fakePollStep {
 
 func (f *fakeBrowserSession) GetTargets(_ context.Context) ([]browserauth.TargetInfo, error) {
 	step := f.currentStep(true)
+	if f.onGetTargets != nil {
+		f.onGetTargets()
+	}
 	if step.closeNow {
 		_ = f.Close()
 		return nil, browserauth.ErrBrowserClosed
@@ -90,6 +105,40 @@ func (f *fakeBrowserSession) GetCookies(_ context.Context) ([]browserauth.Cookie
 	step := f.steps[idx]
 	f.mu.Unlock()
 	return step.cookies, step.cookiesErr
+}
+
+func (f *fakeBrowserSession) GetDOMStorageItems(
+	_ context.Context,
+	targetID, origin string,
+	isLocalStorage bool,
+) ([]browserauth.DOMStorageEntry, error) {
+	f.mu.Lock()
+	f.domStorageCalls = append(f.domStorageCalls, domStorageCall{
+		targetID: targetID,
+		origin:   origin,
+		isLocal:  isLocalStorage,
+	})
+	var step fakePollStep
+	if len(f.steps) > 0 {
+		step = f.steps[f.lastStepIdx]
+	}
+	f.mu.Unlock()
+	if isLocalStorage {
+		return step.localStorage, step.localStorageErr
+	}
+	return step.sessionStorage, step.sessStorageErr
+}
+
+func (f *fakeBrowserSession) DOMStorageCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.domStorageCalls)
+}
+
+func (f *fakeBrowserSession) DOMStorageCalls() []domStorageCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]domStorageCall(nil), f.domStorageCalls...)
 }
 
 func (f *fakeBrowserSession) Version() browserauth.BrowserVersion { return f.version }

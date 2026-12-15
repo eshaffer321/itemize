@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -164,49 +163,31 @@ func (c *WalmartConnector) NormalizeAccount(req appconnect.Request) (string, err
 	return "", nil
 }
 
+func walmartCookieInspectSpec() snapshotInspectSpec {
+	return snapshotInspectSpec{
+		label:       "Walmart cookie",
+		fixCmd:      "itemize connect walmart",
+		maxBytes:    MaxWalmartCookieFileBytes,
+		errNotFound: ErrWalmartCookieNotFound,
+		errSymlink:  ErrWalmartCookieSymlink,
+		errNonReg:   ErrWalmartCookieNonRegular,
+		errEmpty:    ErrWalmartCookieEmpty,
+		errTooLarge: ErrWalmartCookieTooLarge,
+	}
+}
+
 // InspectWalmartCookieFile validates metadata for a Walmart cookie snapshot
 // without following a leaf symlink (Lstat), enforcing identical regular,
 // non-empty, <= 4 MiB invariants across Status, discovery, doctor, and sync.
 func InspectWalmartCookieFile(path string) (os.FileInfo, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w (%s); run 'itemize connect walmart'", ErrWalmartCookieNotFound, path)
-		}
-		return nil, fmt.Errorf("inspect Walmart cookie file: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w (%q): remove or move the symlink aside before running 'itemize connect walmart'", ErrWalmartCookieSymlink, path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%w (%q)", ErrWalmartCookieNonRegular, path)
-	}
-	if info.Size() == 0 {
-		return nil, fmt.Errorf("%w (%q); run 'itemize connect walmart'", ErrWalmartCookieEmpty, path)
-	}
-	if info.Size() > MaxWalmartCookieFileBytes {
-		return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrWalmartCookieTooLarge, path, MaxWalmartCookieFileBytes)
-	}
-	return info, nil
+	return inspectSnapshotFile(path, walmartCookieInspectSpec())
 }
 
-// ReadWalmartCookieSnapshot validates path via InspectWalmartCookieFile and
-// reads the bounded snapshot bytes (up to MaxWalmartCookieFileBytes).
+// ReadWalmartCookieSnapshot opens path without following a leaf symlink,
+// validates the opened handle as a regular file, and reads bounded snapshot
+// bytes (up to MaxWalmartCookieFileBytes).
 func ReadWalmartCookieSnapshot(path string) ([]byte, error) {
-	if _, err := InspectWalmartCookieFile(path); err != nil {
-		return nil, err
-	}
-	data, err := readBoundedFile(path, MaxWalmartCookieFileBytes)
-	if err != nil {
-		if errors.Is(err, errFileTooLarge) {
-			return nil, fmt.Errorf("%w (%q exceeds %d bytes)", ErrWalmartCookieTooLarge, path, MaxWalmartCookieFileBytes)
-		}
-		return nil, fmt.Errorf("read Walmart cookie file: %w", err)
-	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("%w (%q); run 'itemize connect walmart'", ErrWalmartCookieEmpty, path)
-	}
-	return data, nil
+	return readSnapshotFile(path, walmartCookieInspectSpec())
 }
 
 // NewWalmartTempClient materializes rawSnapshot inside a private 0700 temp
@@ -403,7 +384,7 @@ func (c *WalmartConnector) Disconnect(_ context.Context, account string) (*appco
 	if err != nil {
 		return nil, err
 	}
-	if err := removeCookieFileUnderLease(TargetWalmart, path, "Walmart", "disconnect walmart", nil); err != nil {
+	if err := removeCookieFileUnderLease(TargetWalmart, path, "Walmart cookie", "disconnect walmart", nil); err != nil {
 		return nil, err
 	}
 	return &appconnect.DisconnectSummary{
@@ -467,11 +448,11 @@ func encodeWalmartCookieSnapshot(snap *walmartCookieSnapshot) ([]byte, error) {
 	if snap == nil {
 		return nil, errors.New("walmart cookie snapshot is nil")
 	}
-	data, err := json.MarshalIndent(snap, "", "  ")
+	data, err := encodeIndentedJSON(snap)
 	if err != nil {
 		return nil, fmt.Errorf("encode Walmart cookie snapshot: %w", err)
 	}
-	return append(data, '\n'), nil
+	return data, nil
 }
 
 func replaceWalmartCookieSnapshot(destination string, snap *walmartCookieSnapshot) error {
@@ -479,7 +460,7 @@ func replaceWalmartCookieSnapshot(destination string, snap *walmartCookieSnapsho
 	if err != nil {
 		return err
 	}
-	return writeAtomicNoSymlink(destination, data, "Walmart")
+	return writeAtomicNoSymlink(destination, data, "Walmart cookie")
 }
 
 func hasAuthenticatedWalmartPage(pageTargets []browserauth.TargetInfo) bool {

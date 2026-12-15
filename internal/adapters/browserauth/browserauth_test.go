@@ -357,15 +357,28 @@ func TestFindChromium_DiscoveryOrderAndExplicitValidation(t *testing.T) {
 		assert.Equal(t, wantArc, got)
 	})
 
-	t.Run("linux checks PATH in priority order", func(t *testing.T) {
+	t.Run("linux checks PATH in priority order including Vivaldi", func(t *testing.T) {
 		got, err := findChromiumWith("linux", "", "/home/test", noExec, func(name string) (string, error) {
-			if name == "chromium" {
+			switch name {
+			case "chromium":
 				return "/usr/bin/chromium", nil
+			case "vivaldi":
+				return "/usr/bin/vivaldi", nil
+			default:
+				return "", errors.New("not found")
+			}
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "/usr/bin/chromium", got, "chromium must take precedence over vivaldi when both are installed")
+
+		gotVivaldi, err := findChromiumWith("linux", "", "/home/test", noExec, func(name string) (string, error) {
+			if name == "vivaldi" {
+				return "/usr/bin/vivaldi", nil
 			}
 			return "", errors.New("not found")
 		})
 		require.NoError(t, err)
-		assert.Equal(t, "/usr/bin/chromium", got)
+		assert.Equal(t, "/usr/bin/vivaldi", gotVivaldi)
 	})
 
 	t.Run("windows returns ErrBrowserUnsupported", func(t *testing.T) {
@@ -807,4 +820,303 @@ func TestExpandUserPath(t *testing.T) {
 	absOut, err := ExpandUserPath(absInput)
 	require.NoError(t, err)
 	assert.Equal(t, absInput, absOut)
+}
+
+func TestCDPClient_GetDOMStorageItems(t *testing.T) {
+	t.Run("attaches flattened, reads entries without Runtime or Network, and always detaches", func(t *testing.T) {
+		peerRead, clientWrite, err := os.Pipe()
+		require.NoError(t, err)
+		clientRead, peerWrite, err := os.Pipe()
+		require.NoError(t, err)
+
+		client := NewCDPClient(clientRead, clientWrite)
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = peerRead.Close()
+			_ = peerWrite.Close()
+		})
+
+		type recordedCall struct {
+			Method    string
+			SessionID string
+			Params    json.RawMessage
+		}
+		var (
+			mu       sync.Mutex
+			recorded []recordedCall
+			failRead bool
+		)
+
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			br := bufio.NewReaderSize(peerRead, 64*1024)
+			for {
+				frame, rErr := readNullFrame(br, maxCDPMessageBytes)
+				if rErr != nil {
+					return
+				}
+				var req struct {
+					ID        int64           `json:"id"`
+					Method    string          `json:"method"`
+					SessionID string          `json:"sessionId"`
+					Params    json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(frame, &req) != nil {
+					continue
+				}
+				mu.Lock()
+				recorded = append(recorded, recordedCall{
+					Method:    req.Method,
+					SessionID: req.SessionID,
+					Params:    req.Params,
+				})
+				shouldFail := failRead
+				mu.Unlock()
+
+				switch req.Method {
+				case "Target.attachToTarget":
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{"sessionId": "SID-DOM-1"},
+					})
+				case "DOMStorage.enable", "Target.detachFromTarget":
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{},
+					})
+				case "DOMStorage.getDOMStorageItems":
+					if shouldFail {
+						_ = writeNULJSON(peerWrite, map[string]any{
+							"id":    req.ID,
+							"error": map[string]any{"code": -32000, "message": "storage unavailable"},
+						})
+						continue
+					}
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id": req.ID,
+						"result": map[string]any{
+							"entries": [][]string{
+								{"k1", "v1"},
+								{"malformed"},
+								{"k2", "v2"},
+							},
+						},
+					})
+				}
+			}
+		}()
+
+		entries, err := client.GetDOMStorageItems(t.Context(), "TARGET-1", "https://www.costco.com", true)
+		require.NoError(t, err)
+		assert.Equal(t, []DOMStorageEntry{
+			{Key: "k1", Value: "v1"},
+			{Key: "k2", Value: "v2"},
+		}, entries)
+
+		mu.Lock()
+		firstRun := append([]recordedCall(nil), recorded...)
+		recorded = nil
+		failRead = true
+		mu.Unlock()
+
+		require.Len(t, firstRun, 4)
+		assert.Equal(t, "Target.attachToTarget", firstRun[0].Method)
+		assert.Contains(t, string(firstRun[0].Params), `"targetId":"TARGET-1"`)
+		assert.Contains(t, string(firstRun[0].Params), `"flatten":true`)
+		assert.Equal(t, "DOMStorage.enable", firstRun[1].Method)
+		assert.Equal(t, "SID-DOM-1", firstRun[1].SessionID)
+		assert.Equal(t, "DOMStorage.getDOMStorageItems", firstRun[2].Method)
+		assert.Equal(t, "SID-DOM-1", firstRun[2].SessionID)
+		assert.Contains(t, string(firstRun[2].Params), `"securityOrigin":"https://www.costco.com"`)
+		assert.Contains(t, string(firstRun[2].Params), `"isLocalStorage":true`)
+		assert.Equal(t, "Target.detachFromTarget", firstRun[3].Method)
+		assert.Empty(t, firstRun[3].SessionID)
+		assert.Contains(t, string(firstRun[3].Params), `"sessionId":"SID-DOM-1"`)
+
+		// Even when DOMStorage.getDOMStorageItems fails, Target.detachFromTarget runs.
+		_, err = client.GetDOMStorageItems(t.Context(), "TARGET-1", "https://www.costco.com", false)
+		var cdpErr *CDPError
+		require.ErrorAs(t, err, &cdpErr)
+		assert.Equal(t, -32000, cdpErr.Code)
+
+		mu.Lock()
+		secondRun := append([]recordedCall(nil), recorded...)
+		mu.Unlock()
+		require.Len(t, secondRun, 4)
+		assert.Contains(t, string(secondRun[0].Params), `"targetId":"TARGET-1"`)
+		assert.Contains(t, string(secondRun[0].Params), `"flatten":true`)
+		assert.Contains(t, string(secondRun[2].Params), `"isLocalStorage":false`)
+		assert.Equal(t, "Target.detachFromTarget", secondRun[3].Method)
+		assert.Contains(t, string(secondRun[3].Params), `"sessionId":"SID-DOM-1"`)
+
+		_ = client.Close()
+		_ = peerWrite.Close()
+		<-peerDone
+	})
+
+	t.Run("validates required targetID and securityOrigin", func(t *testing.T) {
+		client := &CDPClient{}
+		_, err := client.GetDOMStorageItems(t.Context(), "", "https://www.costco.com", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "targetID")
+
+		_, err = client.GetDOMStorageItems(t.Context(), "T1", "", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "securityOrigin")
+	})
+
+	t.Run("detaches if caller cancels during attach and surfaces live detach errors", func(t *testing.T) {
+		peerRead, clientWrite, err := os.Pipe()
+		require.NoError(t, err)
+		clientRead, peerWrite, err := os.Pipe()
+		require.NoError(t, err)
+
+		client := NewCDPClient(clientRead, clientWrite)
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = peerRead.Close()
+			_ = peerWrite.Close()
+		})
+
+		attachArrived := make(chan struct{})
+		releaseAttach := make(chan struct{})
+		var (
+			mu            sync.Mutex
+			methods       []string
+			detachErr     map[string]any
+			closeOnDetach bool
+			blockAttach   = true
+		)
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			br := bufio.NewReaderSize(peerRead, 64*1024)
+			for {
+				frame, rErr := readNullFrame(br, maxCDPMessageBytes)
+				if rErr != nil {
+					return
+				}
+				var req struct {
+					ID     int64  `json:"id"`
+					Method string `json:"method"`
+				}
+				if json.Unmarshal(frame, &req) != nil {
+					continue
+				}
+				mu.Lock()
+				methods = append(methods, req.Method)
+				curBlock := blockAttach
+				curDetachErr := detachErr
+				curCloseDetach := closeOnDetach
+				mu.Unlock()
+
+				switch req.Method {
+				case "Target.attachToTarget":
+					if curBlock {
+						close(attachArrived)
+						<-releaseAttach
+					}
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{"sessionId": "SID-CANCEL"},
+					})
+				case "DOMStorage.enable":
+					_ = writeNULJSON(peerWrite, map[string]any{"id": req.ID, "result": map[string]any{}})
+				case "DOMStorage.getDOMStorageItems":
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{"entries": [][]string{{"k", "v"}}},
+					})
+				case "Target.detachFromTarget":
+					if curCloseDetach {
+						_ = peerWrite.Close()
+						return
+					}
+					if curDetachErr != nil {
+						_ = writeNULJSON(peerWrite, map[string]any{
+							"id":    req.ID,
+							"error": curDetachErr,
+						})
+						continue
+					}
+					_ = writeNULJSON(peerWrite, map[string]any{"id": req.ID, "result": map[string]any{}})
+				}
+			}
+		}()
+
+		// 1. Cancel caller while Target.attachToTarget is in flight -> must still detach and skip DOMStorage.enable.
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(releaseAttach) }) }
+		t.Cleanup(release)
+
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() {
+			_, callErr := client.GetDOMStorageItems(cancelCtx, "T-CANCEL", "https://www.costco.com", true)
+			errCh <- callErr
+		}()
+		select {
+		case <-attachArrived:
+		case earlyErr := <-errCh:
+			t.Fatalf("GetDOMStorageItems returned before Target.attachToTarget arrived: %v", earlyErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Target.attachToTarget")
+		}
+		cancel()
+		release()
+		require.ErrorIs(t, <-errCh, context.Canceled)
+
+		mu.Lock()
+		gotCancelMethods := append([]string(nil), methods...)
+		methods = nil
+		blockAttach = false
+		detachErr = map[string]any{"code": -32603, "message": "internal detach failure"}
+		mu.Unlock()
+		assert.Equal(t, []string{"Target.attachToTarget", "Target.detachFromTarget"}, gotCancelMethods)
+
+		// 2. Non-ignorable detach failure after a clean read surfaces as an error instead of returning entries.
+		gotEntries, gotDetachErr := client.GetDOMStorageItems(t.Context(), "T-DETACH-FAIL", "https://www.costco.com", true)
+		require.Error(t, gotDetachErr)
+		assert.Nil(t, gotEntries)
+		assert.Contains(t, gotDetachErr.Error(), "detach target after DOMStorage read")
+
+		// 3. Ignorable Chromium detach errors (-32000, -32001, and -32602 "No session with given id") preserve entries.
+		for _, tc := range []map[string]any{
+			{"code": -32000, "message": "Target closed"},
+			{"code": -32001, "message": "Session with given id not found"},
+			{"code": -32602, "message": "No session with given id"},
+		} {
+			mu.Lock()
+			detachErr = tc
+			mu.Unlock()
+			gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-GONE", "https://www.costco.com", true)
+			require.NoError(t, gotDetachErr)
+			assert.Equal(t, []DOMStorageEntry{{Key: "k", Value: "v"}}, gotEntries)
+		}
+
+		// 4. Other -32602 errors remain non-ignorable and must not return entries.
+		mu.Lock()
+		detachErr = map[string]any{"code": -32602, "message": "Invalid parameters"}
+		mu.Unlock()
+		gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-INVALID", "https://www.costco.com", true)
+		require.Error(t, gotDetachErr)
+		assert.Nil(t, gotEntries)
+
+		// 5. Transport closure (ErrTransportClosed) during detach after a clean read preserves entries.
+		mu.Lock()
+		detachErr = nil
+		closeOnDetach = true
+		mu.Unlock()
+		gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-EOF", "https://www.costco.com", true)
+		require.NoError(t, gotDetachErr)
+		assert.Equal(t, []DOMStorageEntry{{Key: "k", Value: "v"}}, gotEntries)
+		assert.True(t, isIgnorableDetachErr(ErrBrowserClosed))
+		assert.True(t, isIgnorableDetachErr(ErrTransportClosed))
+
+		_ = client.Close()
+		_ = peerWrite.Close()
+		<-peerDone
+	})
 }

@@ -25,7 +25,7 @@ go mod tidy && git diff --exit-code go.mod go.sum   # CI fails on an untidy modu
 
 The repo root holds the maintainer's live state: `monarch_sync.db` (the dedup ledger), `monarch_sync.log`
 and `.env`. Every command that opens the database first applies pending migrations, which can rewrite
-rows (for example `00016`), so even the safe commands below can change it. Saved logins are in the OS keyring, `~/.itemize/`, `~/.amazon-go/` and `~/.walmart-api/`.
+rows (for example `00016`), so even the safe commands below can change it. Saved logins are in the OS keyring, `~/.itemize/`, `~/.amazon-go/`, `~/.walmart-api/`, and `~/.costco/`.
 
 - **Safe:** `./itemize doctor -offline`, `status`, `history`, `unmatched list`, and any sync with `-dry-run`
   (real retailer and LLM calls, no Monarch writes). It still writes SQLite: the run, the category cache,

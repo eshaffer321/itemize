@@ -836,18 +836,17 @@ func (f *FileStore) saveLocked(payload fileCredentialsPayload) error {
 	return WriteFileAtomic(f.path, data)
 }
 
-// WriteFileAtomic durably writes data to path with 0600 permissions using a
-// same-directory temp file, fsync, atomic rename, and parent-directory fsync.
-func WriteFileAtomic(path string, data []byte) error {
-	cleanPath := filepath.Clean(path)
-	dir := filepath.Dir(cleanPath)
+// StageFileAtomic prepares dir (0700), writes data to a new 0600 temporary
+// file in dir, fsyncs and closes it, and returns the staged temp path. The
+// caller is responsible for renaming or removing the returned temp file.
+func StageFileAtomic(dir string, data []byte) (string, error) {
 	if err := MkdirAllDurable(dir, 0o700); err != nil {
-		return fmt.Errorf("prepare credentials directory %s: %w", dir, err)
+		return "", fmt.Errorf("prepare credentials directory %s: %w", dir, err)
 	}
 
 	tmp, err := os.CreateTemp(dir, ".credentials-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temporary credentials file: %w", err)
+		return "", fmt.Errorf("create temporary credentials file: %w", err)
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -859,24 +858,37 @@ func WriteFileAtomic(path string, data []byte) error {
 
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("set permissions on temporary credentials file: %w", err)
+		return "", fmt.Errorf("set permissions on temporary credentials file: %w", err)
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("write temporary credentials file: %w", err)
+		return "", fmt.Errorf("write temporary credentials file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("sync temporary credentials file: %w", err)
+		return "", fmt.Errorf("sync temporary credentials file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temporary credentials file: %w", err)
-	}
-	if err := os.Rename(tmpPath, cleanPath); err != nil {
-		return fmt.Errorf("replace credentials file %s: %w", cleanPath, err)
+		return "", fmt.Errorf("close temporary credentials file: %w", err)
 	}
 	cleanup = false
-	if err := syncDir(dir); err != nil {
+	return tmpPath, nil
+}
+
+// WriteFileAtomic durably writes data to path with 0600 permissions using a
+// same-directory temp file, fsync, atomic rename, and parent-directory fsync.
+func WriteFileAtomic(path string, data []byte) error {
+	cleanPath := filepath.Clean(path)
+	dir := filepath.Dir(cleanPath)
+	tmpPath, err := StageFileAtomic(dir, data)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, cleanPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("replace credentials file %s: %w", cleanPath, err)
+	}
+	if err := SyncDir(dir); err != nil {
 		return fmt.Errorf("sync credentials directory %s: %w", dir, err)
 	}
 	return nil
@@ -926,14 +938,16 @@ func MkdirAllDurable(dir string, perm os.FileMode) error {
 				return fmt.Errorf("set permissions on directory %s: %w", d, err)
 			}
 		}
-		if err := syncDir(filepath.Dir(d)); err != nil {
+		if err := SyncDir(filepath.Dir(d)); err != nil {
 			return fmt.Errorf("sync parent directory for %s: %w", d, err)
 		}
 	}
 	return nil
 }
 
-func syncDir(dir string) error {
+// SyncDir fsyncs dir on Unix platforms so directory entry renames and creations
+// are durable across crashes.
+func SyncDir(dir string) error {
 	if runtime.GOOS == osWindows || strings.TrimSpace(dir) == "" {
 		return nil
 	}
