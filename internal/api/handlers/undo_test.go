@@ -28,14 +28,15 @@ import (
 
 type stubUndoTxService struct {
 	monarch.TransactionService
-	mu         sync.Mutex
-	txns       map[string]*monarch.Transaction
-	splits     map[string][]*monarch.TransactionSplit
-	getHook    func(ctx context.Context, id string) error
-	getErr     error
-	updateErr  error
-	unsplitErr error
-	calls      []string
+	mu          sync.Mutex
+	txns        map[string]*monarch.Transaction
+	splits      map[string][]*monarch.TransactionSplit
+	getHook     func(ctx context.Context, id string) error
+	unsplitHook func(ctx context.Context, id string) error
+	getErr      error
+	updateErr   error
+	unsplitErr  error
+	calls       []string
 }
 
 func (s *stubUndoTxService) Get(ctx context.Context, id string) (*monarch.TransactionDetails, error) {
@@ -86,7 +87,12 @@ func (s *stubUndoTxService) Update(_ context.Context, id string, params *monarch
 	return tx, nil
 }
 
-func (s *stubUndoTxService) UpdateSplits(_ context.Context, id string, splits []*monarch.TransactionSplit) error {
+func (s *stubUndoTxService) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
+	if s.unsplitHook != nil {
+		if err := s.unsplitHook(ctx, id); err != nil {
+			return err
+		}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls = append(s.calls, "update_splits:"+id)
@@ -622,6 +628,77 @@ func TestUndoHandler_Apply(t *testing.T) {
 
 		releaseWorker()
 		assert.Equal(t, http.StatusOK, <-done)
+	})
+
+	t.Run("holds both mutex and procguard file lock through Apply UpdateSplits and releases on completion", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "apply_lock.db")
+		repo := storage.NewMockRepository()
+		seedUndoSplitOrder(t, repo, "ORD-APPLY-LOCK", "costco", "TXN-AL1", now)
+
+		inApply := make(chan struct{}, 1)
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseWorker()
+
+		txSvc := &stubUndoTxService{
+			txns: map[string]*monarch.Transaction{
+				"TXN-AL1": {ID: "TXN-AL1", Amount: -45.00, Date: monarch.Date{Time: now}},
+			},
+			splits: map[string][]*monarch.TransactionSplit{
+				"TXN-AL1": {{ID: "sp-1", Amount: -45.00}},
+			},
+			unsplitHook: func(ctx context.Context, _ string) error {
+				select {
+				case inApply <- struct{}{}:
+				default:
+				}
+				select {
+				case <-release:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+		mClient := &monarch.Client{Transactions: txSvc, Tags: &stubUndoTagService{}}
+		cfg := &config.Config{Storage: config.StorageConfig{DatabasePath: dbPath}}
+		h := NewUndoHandler(repo, cfg, func() (*monarch.Client, error) { return mClient, nil }, slog.New(slog.DiscardHandler))
+		r := newUndoTestRouter(h)
+
+		done := make(chan int, 1)
+		go func() {
+			req1 := httptest.NewRequest(http.MethodPost, "/api/undo", strings.NewReader(`{"order_id":"ORD-APPLY-LOCK"}`))
+			req1.Header.Set("Content-Type", "application/json")
+			rec1 := httptest.NewRecorder()
+			r.ServeHTTP(rec1, req1)
+			done <- rec1.Code
+		}()
+
+		<-inApply
+
+		// 1. Concurrent HTTP live undo fails with 409 undo_conflict while Apply is in flight.
+		req2 := httptest.NewRequest(http.MethodPost, "/api/undo", strings.NewReader(`{"order_id":"ORD-APPLY-LOCK"}`))
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		r.ServeHTTP(rec2, req2)
+		require.Equal(t, http.StatusConflict, rec2.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec2.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeUndoConflict, apiErr.Code)
+
+		// 2. Separate cross-process procguard acquisition fails with ErrLocked naming "serve:undo".
+		_, lockErr := procguard.TryAcquire(dbPath, "walmart")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		assert.Contains(t, lockErr.Error(), "serve:undo")
+
+		// 3. Releasing Apply lets the first request finish 200 and releases the file lock.
+		releaseWorker()
+		assert.Equal(t, http.StatusOK, <-done)
+
+		afterLock, err := procguard.TryAcquire(dbPath, "walmart")
+		require.NoError(t, err, "procguard lock must be released after Apply completes")
+		afterLock.Release()
 	})
 
 	t.Run("Monarch Apply failure returns 502 and leaves local record processed", func(t *testing.T) {

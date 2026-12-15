@@ -58,13 +58,14 @@ func (b *stubLearnQueryBuilder) Execute(context.Context) (*monarch.TransactionLi
 
 type stubLearnTxService struct {
 	monarch.TransactionService
-	cats     []*monarch.TransactionCategory
-	catErr   error
-	catFn    func(ctx context.Context) ([]*monarch.TransactionCategory, error)
-	txns     []*monarch.Transaction
-	queryErr error
-	getErr   map[string]error
-	splits   map[string][]*monarch.TransactionSplit
+	cats      []*monarch.TransactionCategory
+	catErr    error
+	catFn     func(ctx context.Context) ([]*monarch.TransactionCategory, error)
+	txns      []*monarch.Transaction
+	queryErr  error
+	getErr    map[string]error
+	splits    map[string][]*monarch.TransactionSplit
+	splitsErr error
 }
 
 func (s *stubLearnTxService) Categories() monarch.TransactionCategoryService {
@@ -88,6 +89,9 @@ func (s *stubLearnTxService) Get(_ context.Context, id string) (*monarch.Transac
 }
 
 func (s *stubLearnTxService) GetSplits(_ context.Context, id string) ([]*monarch.TransactionSplit, error) {
+	if s.splitsErr != nil {
+		return nil, s.splitsErr
+	}
 	return s.splits[id], nil
 }
 
@@ -150,12 +154,27 @@ func TestLearnHandler_Run(t *testing.T) {
 			assert.Equal(t, http.StatusBadRequest, rec.Code, "body=%s", body)
 		}
 
-		// Valid empty body with unconfigured Monarch -> 503
-		req503 := httptest.NewRequest(http.MethodPost, "/api/learn", nil)
-		req503.Header.Set("Content-Type", "application/json")
-		rec503 := httptest.NewRecorder()
-		h.Run(rec503, req503)
-		assert.Equal(t, http.StatusServiceUnavailable, rec503.Code)
+		// Valid empty body with unconfigured Monarch -> 503 (nil provider, nil client, generic error)
+		for _, tc := range []struct {
+			name     string
+			provider MonarchProvider
+			wantMsg  string
+		}{
+			{"nil provider", nil, "Monarch is not configured"},
+			{"nil client", func() (*monarch.Client, error) { return nil, nil }, "Monarch is not configured"},
+			{"generic provider error", func() (*monarch.Client, error) { return nil, errors.New("keyring unavailable") }, "Monarch client is unavailable"},
+		} {
+			hProv := NewLearnHandler(repo, nil, tc.provider, slog.New(slog.DiscardHandler))
+			req503 := httptest.NewRequest(http.MethodPost, "/api/learn", nil)
+			req503.Header.Set("Content-Type", "application/json")
+			rec503 := httptest.NewRecorder()
+			hProv.Run(rec503, req503)
+			assert.Equal(t, http.StatusServiceUnavailable, rec503.Code, tc.name)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec503.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code, tc.name)
+			assert.Equal(t, tc.wantMsg, apiErr.Message, tc.name)
+		}
 	})
 
 	t.Run("plans dry-run, applies learned cache preserving user overrides, enforces rules, and extends write deadline", func(t *testing.T) {
@@ -394,5 +413,84 @@ func TestLearnHandler_Run(t *testing.T) {
 		recSlow := httptest.NewRecorder()
 		hSlow.Run(recSlow, reqSlow)
 		assert.Equal(t, http.StatusBadGateway, recSlow.Code)
+	})
+
+	t.Run("sanitizes fetch_failed skip details and maps mid-scan Monarch auth failures to 502", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-FALLBACK", Provider: "walmart", TransactionID: "TXN-MISSING",
+			OrderDate: now.AddDate(0, 0, -1), ProcessedAt: now.Add(-time.Hour),
+			Status: "success", CategoryID: "cat-groc", CategoryName: "Groceries",
+			Items: []storage.OrderItem{{Name: "Paper Clips"}},
+		}))
+
+		// 1. Non-auth per-order fallback GetTransaction error -> 200 with fetch_failed skip and redacted Detail.
+		txRedacted := &stubLearnTxService{
+			cats:   []*monarch.TransactionCategory{{ID: "cat-groc", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}}},
+			txns:   nil, // empty batch forces fallback GetTransaction
+			getErr: map[string]error{"TXN-MISSING": errors.New("upstream 500 session_id=secret999 Authorization: Bearer tok123")},
+		}
+		hRedacted := NewLearnHandler(repo, nil, func() (*monarch.Client, error) {
+			return &monarch.Client{Transactions: txRedacted}, nil
+		}, slog.New(slog.DiscardHandler))
+		hRedacted.now = func() time.Time { return now }
+		reqRedacted := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{"dry_run":true}`))
+		reqRedacted.Header.Set("Content-Type", "application/json")
+		recRedacted := httptest.NewRecorder()
+		hRedacted.Run(recRedacted, reqRedacted)
+		require.Equal(t, http.StatusOK, recRedacted.Code)
+		rawBody := recRedacted.Body.String()
+		assert.NotContains(t, rawBody, "secret999")
+		assert.NotContains(t, rawBody, "tok123")
+		var respRedacted dto.LearnResponse
+		require.NoError(t, json.Unmarshal([]byte(rawBody), &respRedacted))
+		require.Len(t, respRedacted.Skips, 1)
+		assert.Equal(t, string(domainlearn.SkipFetchFailed), respRedacted.Skips[0].Reason)
+		assert.Contains(t, respRedacted.Skips[0].Detail, "session_id=[redacted]")
+
+		// 2. Mid-scan fallback GetTransaction auth rejection -> 502 monarch_auth_failed.
+		txAuthGet := &stubLearnTxService{
+			cats:   []*monarch.TransactionCategory{{ID: "cat-groc", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}}},
+			txns:   nil,
+			getErr: map[string]error{"TXN-MISSING": monarch.ErrNotAuthenticated},
+		}
+		hAuthGet := NewLearnHandler(repo, nil, func() (*monarch.Client, error) {
+			return &monarch.Client{Transactions: txAuthGet}, nil
+		}, slog.New(slog.DiscardHandler))
+		hAuthGet.now = func() time.Time { return now }
+		reqAuthGet := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
+		reqAuthGet.Header.Set("Content-Type", "application/json")
+		recAuthGet := httptest.NewRecorder()
+		hAuthGet.Run(recAuthGet, reqAuthGet)
+		require.Equal(t, http.StatusBadGateway, recAuthGet.Code)
+		var authGetErr dto.APIError
+		require.NoError(t, json.NewDecoder(recAuthGet.Body).Decode(&authGetErr))
+		assert.Equal(t, dto.ErrCodeMonarchAuthFailed, authGetErr.Code)
+
+		// 3. Mid-scan GetSplits auth rejection -> 502 monarch_auth_failed.
+		repoSplits := storage.NewMockRepository()
+		require.NoError(t, repoSplits.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "ORD-SPLIT", Provider: "costco", TransactionID: "TXN-SPLIT",
+			OrderDate: now.AddDate(0, 0, -1), ProcessedAt: now.Add(-time.Hour),
+			Status: "success",
+			Splits: []storage.SplitDetail{{CategoryID: "cat-groc", Amount: -10, Notes: "Groceries:\n- Apples $10.00"}},
+		}))
+		txAuthSplits := &stubLearnTxService{
+			cats:      []*monarch.TransactionCategory{{ID: "cat-groc", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}}},
+			txns:      []*monarch.Transaction{{ID: "TXN-SPLIT", Amount: -10, HasSplits: true}},
+			splitsErr: errors.New("session expired"),
+		}
+		hAuthSplits := NewLearnHandler(repoSplits, nil, func() (*monarch.Client, error) {
+			return &monarch.Client{Transactions: txAuthSplits}, nil
+		}, slog.New(slog.DiscardHandler))
+		hAuthSplits.now = func() time.Time { return now }
+		reqAuthSplits := httptest.NewRequest(http.MethodPost, "/api/learn", strings.NewReader(`{}`))
+		reqAuthSplits.Header.Set("Content-Type", "application/json")
+		recAuthSplits := httptest.NewRecorder()
+		hAuthSplits.Run(recAuthSplits, reqAuthSplits)
+		require.Equal(t, http.StatusBadGateway, recAuthSplits.Code)
+		var authSplitsErr dto.APIError
+		require.NoError(t, json.NewDecoder(recAuthSplits.Body).Decode(&authSplitsErr))
+		assert.Equal(t, dto.ErrCodeMonarchAuthFailed, authSplitsErr.Code)
 	})
 }

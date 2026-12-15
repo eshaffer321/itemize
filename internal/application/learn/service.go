@@ -88,6 +88,7 @@ func (s *Service) now() time.Time {
 type recordResult struct {
 	props []domain.Proposal
 	skips []domain.Skip
+	err   error
 }
 
 // Plan scans recent records and returns proposals without writing anything.
@@ -214,12 +215,17 @@ func (s *Service) recordDateWindow(records []storage.ProcessingRecord) (time.Tim
 
 // detectAll resolves current Monarch state (from the batch map first, falling
 // back to bounded-concurrency lookups for splits or missing IDs) and runs
-// domain detection per record. Results keep the order of records.
+// domain detection per record. Results keep the order of records. If any worker
+// encounters a Monarch authentication rejection, remaining lookups are canceled
+// and the wrapped ErrMonarchAuth error is returned.
 func (s *Service) detectAll(ctx context.Context, records []storage.ProcessingRecord, batchByID map[string]*monarch.Transaction, cats []domain.Category, dopts domain.Options) ([]recordResult, error) {
 	workers := s.Concurrency
 	if workers <= 0 {
 		workers = DefaultConcurrency
 	}
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	results := make([]recordResult, len(records))
 	sem := make(chan struct{}, workers)
 	var wg sync.WaitGroup
@@ -227,7 +233,7 @@ func (s *Service) detectAll(ctx context.Context, records []storage.ProcessingRec
 loop:
 	for i := range records {
 		select {
-		case <-ctx.Done():
+		case <-workCtx.Done():
 			break loop
 		case sem <- struct{}{}:
 		}
@@ -235,10 +241,19 @@ loop:
 		go func(i int) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[i] = s.detectOne(ctx, records[i], batchByID, cats, dopts)
+			res := s.detectOne(workCtx, records[i], batchByID, cats, dopts)
+			results[i] = res
+			if res.err != nil {
+				cancel()
+			}
 		}(i)
 	}
 	wg.Wait()
+	for _, r := range results {
+		if r.err != nil {
+			return nil, r.err
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -247,7 +262,10 @@ loop:
 
 func (s *Service) detectOne(ctx context.Context, rec storage.ProcessingRecord, batchByID map[string]*monarch.Transaction, cats []domain.Category, dopts domain.Options) recordResult {
 	dr := toDomainRecord(rec)
-	failed := func(err error) recordResult {
+	failed := func(action string, err error) recordResult {
+		if clients.IsRawMonarchAuthError(err) {
+			return recordResult{err: clients.WrapMonarchError(action, err)}
+		}
 		s.logger().Warn("Could not load Monarch transaction; skipping order", "order_id", rec.OrderID, "transaction_id", rec.TransactionID, "error", err)
 		return recordResult{skips: []domain.Skip{{OrderID: rec.OrderID, Provider: rec.Provider, Reason: domain.SkipFetchFailed, Detail: err.Error()}}}
 	}
@@ -263,7 +281,7 @@ func (s *Service) detectOne(ctx context.Context, rec storage.ProcessingRecord, b
 				props, skips := domain.Detect(dr, nil, nil, cats, dopts)
 				return recordResult{props: props, skips: skips}
 			}
-			return failed(err)
+			return failed("fetch Monarch transaction "+rec.TransactionID, err)
 		}
 		if details == nil || details.Transaction == nil {
 			props, skips := domain.Detect(dr, nil, nil, cats, dopts)
@@ -286,7 +304,7 @@ func (s *Service) detectOne(ctx context.Context, rec storage.ProcessingRecord, b
 	if rawTx.HasSplits && !rawTx.Pending {
 		splits, err := s.Monarch.GetSplits(ctx, rawTx.ID)
 		if err != nil {
-			return failed(err)
+			return failed("fetch splits for Monarch transaction "+rawTx.ID, err)
 		}
 		for _, sp := range splits {
 			if sp == nil {

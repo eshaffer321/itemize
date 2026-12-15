@@ -24,6 +24,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 // =============================================================================
@@ -1385,6 +1386,7 @@ func (s *integMonarchTagSvc) SetTransactionTags(_ context.Context, id string, ta
 }
 
 func TestIntegration_UndoAndLearnEndpoints(t *testing.T) {
+	testenv.Isolate(t)
 	dbPath := filepath.Join(t.TempDir(), "undo_learn.db")
 	store, err := storage.NewStorage(dbPath)
 	require.NoError(t, err)

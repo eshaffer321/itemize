@@ -73,14 +73,7 @@ func (h *UndoHandler) Snapshots(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := svc.Snapshots(orderID)
 	if err != nil {
-		switch {
-		case errors.Is(err, undosvc.ErrInvalidOptions):
-			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
-		case errors.Is(err, undosvc.ErrOrderNotFound):
-			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("order"))
-		default:
-			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-		}
+		h.writeUndoError(w, err, "")
 		return
 	}
 

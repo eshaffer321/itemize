@@ -11,10 +11,8 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
-	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
-	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -147,49 +145,14 @@ func (h *LearnHandler) Run(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	proposals := make([]dto.LearnProposalResponse, 0, len(plan.Proposals))
-	for _, p := range plan.Proposals {
-		proposals = append(proposals, dto.LearnProposalResponse{
-			ItemName:        p.ItemName,
-			CacheKey:        p.CacheKey,
-			OldCategoryID:   p.OldCategoryID,
-			OldCategoryName: p.OldCategoryName,
-			NewCategoryID:   p.NewCategoryID,
-			NewCategoryName: p.NewCategoryName,
-			OrderID:         p.OrderID,
-			Provider:        p.Provider,
-			ProcessedAt:     appstatus.FormatRFC3339UTC(p.ProcessedAt),
-		})
-	}
-
-	skipCounts := make(map[string]int)
-	skips := make([]dto.LearnSkipResponse, 0, len(plan.Skips))
-	for _, s := range plan.Skips {
-		reason := string(s.Reason)
-		skipCounts[reason]++
-		skips = append(skips, dto.LearnSkipResponse{
-			OrderID:  s.OrderID,
-			Provider: s.Provider,
-			ItemName: s.ItemName,
-			Reason:   reason,
-			Detail:   httpsec.SanitizeDiagnosticText(s.Detail),
-		})
-	}
-
+	proj := learnsvc.Project(plan, applyRes)
 	h.WriteJSON(w, http.StatusOK, dto.LearnResponse{
 		DryRun:           req.DryRun,
 		Days:             days,
 		Provider:         provider,
 		IncludeMultiItem: req.IncludeMultiItem,
-		Summary: dto.LearnSummaryResponse{
-			RecordsScanned: plan.RecordsScanned,
-			Proposals:      len(proposals),
-			Skipped:        len(skips),
-			Applied:        applyRes.Written,
-			Preserved:      applyRes.Preserved,
-			SkipCounts:     skipCounts,
-		},
-		Proposals: proposals,
-		Skips:     skips,
+		Summary:          proj.Summary,
+		Proposals:        proj.Proposals,
+		Skips:            proj.Skips,
 	})
 }

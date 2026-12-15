@@ -14,41 +14,17 @@ import (
 	"time"
 
 	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
-	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/domain/learn"
 )
 
 // LearnProposalJSON represents one learned item-to-category mapping in `itemize learn -json`.
-type LearnProposalJSON struct {
-	ItemName        string `json:"item_name"`
-	CacheKey        string `json:"cache_key"`
-	OldCategoryID   string `json:"old_category_id,omitempty"`
-	OldCategoryName string `json:"old_category_name,omitempty"`
-	NewCategoryID   string `json:"new_category_id"`
-	NewCategoryName string `json:"new_category_name,omitempty"`
-	OrderID         string `json:"order_id"`
-	Provider        string `json:"provider"`
-	ProcessedAt     string `json:"processed_at,omitempty"`
-}
+type LearnProposalJSON = learnsvc.ProjectedProposal
 
 // LearnSkipJSON represents a skipped item/order during `itemize learn -json`.
-type LearnSkipJSON struct {
-	OrderID  string `json:"order_id"`
-	Provider string `json:"provider,omitempty"`
-	ItemName string `json:"item_name,omitempty"`
-	Reason   string `json:"reason"`
-	Detail   string `json:"detail,omitempty"`
-}
+type LearnSkipJSON = learnsvc.ProjectedSkip
 
 // LearnSummaryJSON summarizes scan, proposal, and apply counts for `itemize learn -json`.
-type LearnSummaryJSON struct {
-	RecordsScanned int            `json:"records_scanned"`
-	Proposals      int            `json:"proposals"`
-	Skipped        int            `json:"skipped"`
-	Applied        int            `json:"applied"`
-	Preserved      int            `json:"preserved"`
-	SkipCounts     map[string]int `json:"skip_counts"`
-}
+type LearnSummaryJSON = learnsvc.Summary
 
 // LearnJSONOutput is the structured payload for `itemize learn -json`.
 type LearnJSONOutput struct {
@@ -213,41 +189,7 @@ func RunLearnCommand(ctx context.Context, deps LearnDeps, args []string, in io.R
 }
 
 func buildLearnJSONOutput(flags LearnFlags, plan *learnsvc.Plan, applyRes learnsvc.ApplyResult, now time.Time) LearnJSONOutput {
-	proposals := make([]LearnProposalJSON, 0)
-	skips := make([]LearnSkipJSON, 0)
-	skipCounts := make(map[string]int)
-	recordsScanned := 0
-
-	if plan != nil {
-		recordsScanned = plan.RecordsScanned
-		proposals = make([]LearnProposalJSON, 0, len(plan.Proposals))
-		for _, p := range plan.Proposals {
-			proposals = append(proposals, LearnProposalJSON{
-				ItemName:        p.ItemName,
-				CacheKey:        p.CacheKey,
-				OldCategoryID:   p.OldCategoryID,
-				OldCategoryName: p.OldCategoryName,
-				NewCategoryID:   p.NewCategoryID,
-				NewCategoryName: p.NewCategoryName,
-				OrderID:         p.OrderID,
-				Provider:        p.Provider,
-				ProcessedAt:     appstatus.FormatRFC3339UTC(p.ProcessedAt),
-			})
-		}
-		skips = make([]LearnSkipJSON, 0, len(plan.Skips))
-		for _, s := range plan.Skips {
-			reason := string(s.Reason)
-			skipCounts[reason]++
-			skips = append(skips, LearnSkipJSON{
-				OrderID:  s.OrderID,
-				Provider: s.Provider,
-				ItemName: s.ItemName,
-				Reason:   reason,
-				Detail:   s.Detail,
-			})
-		}
-	}
-
+	proj := learnsvc.Project(plan, applyRes)
 	return LearnJSONOutput{
 		OK:               true,
 		Command:          "learn",
@@ -256,16 +198,9 @@ func buildLearnJSONOutput(flags LearnFlags, plan *learnsvc.Plan, applyRes learns
 		Provider:         flags.Provider,
 		IncludeMultiItem: flags.IncludeMultiItem,
 		Timestamp:        now.UTC().Format(time.RFC3339),
-		Summary: LearnSummaryJSON{
-			RecordsScanned: recordsScanned,
-			Proposals:      len(proposals),
-			Skipped:        len(skips),
-			Applied:        applyRes.Written,
-			Preserved:      applyRes.Preserved,
-			SkipCounts:     skipCounts,
-		},
-		Proposals: proposals,
-		Skips:     skips,
+		Summary:          proj.Summary,
+		Proposals:        proj.Proposals,
+		Skips:            proj.Skips,
 	}
 }
 
