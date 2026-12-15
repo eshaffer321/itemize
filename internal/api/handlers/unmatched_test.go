@@ -429,6 +429,7 @@ func TestUnmatchedHandler_Clear(t *testing.T) {
 
 		for _, body := range []string{
 			`{"older_than_days":-1}`,
+			`{"older_than_days":36501}`,
 			`{"provider":"bad"}`,
 			`{"provider":"walmart,costco"}`,
 			`{"unknown":true}`,

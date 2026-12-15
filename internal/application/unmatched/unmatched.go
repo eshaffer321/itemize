@@ -22,6 +22,8 @@ const (
 	DefaultLimit = 200
 	// MaxLimit is the maximum page size accepted for unmatched order listings.
 	MaxLimit = 500
+	// MaxOlderThanDays caps Clear lookback windows so time.AddDate cannot wrap into the future.
+	MaxOlderThanDays = 36500
 )
 
 var (
@@ -335,8 +337,8 @@ func Clear(repo storage.UnmatchedOrderRepository, opts ClearOptions) (ClearResul
 	if opts.OlderThanDays != nil {
 		days = *opts.OlderThanDays
 	}
-	if days < 0 {
-		return ClearResult{}, fmt.Errorf("%w: older_than_days must be >= 0 (got %d)", ErrInvalidFilter, days)
+	if days < 0 || days > MaxOlderThanDays {
+		return ClearResult{}, fmt.Errorf("%w: older_than_days must be between 0 and %d (got %d)", ErrInvalidFilter, MaxOlderThanDays, days)
 	}
 
 	now := normalizeNow(opts.Now)

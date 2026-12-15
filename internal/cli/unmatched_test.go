@@ -121,6 +121,7 @@ func TestRunUnmatchedCommand_ListDismissAndClear(t *testing.T) {
 	require.Error(t, RunUnmatchedCommand(repo, []string{"dismiss"}, &out))
 	require.Error(t, RunUnmatchedCommand(repo, []string{"dismiss", "NO-SUCH-ID"}, &out))
 	require.Error(t, RunUnmatchedCommand(repo, []string{"clear", "-older-than", "bad"}, &out))
+	require.Error(t, RunUnmatchedCommand(repo, []string{"clear", "-older-than", "36501d"}, &out))
 	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-provider", "invalid"}, &out))
 	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-stale", "-all"}, &out))
 	require.Error(t, RunUnmatchedCommand(repo, []string{"list", "-limit", "-1"}, &out))

@@ -404,6 +404,10 @@ func TestClear_DefaultZeroAndProviderAgainstSQLite(t *testing.T) {
 	_, err = Clear(store, ClearOptions{OlderThanDays: &neg, Now: now})
 	assert.ErrorIs(t, err, ErrInvalidFilter)
 
+	tooLarge := MaxOlderThanDays + 1
+	_, err = Clear(store, ClearOptions{OlderThanDays: &tooLarge, Now: now})
+	assert.ErrorIs(t, err, ErrInvalidFilter)
+
 	_, err = Clear(store, ClearOptions{Provider: "bad-provider", Now: now})
 	assert.ErrorIs(t, err, ErrInvalidFilter)
 

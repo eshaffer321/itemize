@@ -347,8 +347,8 @@ func parseDaysSpec(raw string) (int, error) {
 	}
 	s = strings.TrimSuffix(s, "d")
 	days, err := strconv.Atoi(s)
-	if err != nil || days < 0 {
-		return 0, fmt.Errorf("expected non-negative integer days (e.g. 5d or 30)")
+	if err != nil || days < 0 || days > appunmatched.MaxOlderThanDays {
+		return 0, fmt.Errorf("expected integer days between 0 and %d (e.g. 5d or 30)", appunmatched.MaxOlderThanDays)
 	}
 	return days, nil
 }
