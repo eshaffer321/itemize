@@ -1,6 +1,9 @@
 package dto
 
-import appsync "github.com/eshaffer321/itemize/internal/application/sync"
+import (
+	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+)
 
 // StartSyncRequest is the request body for starting a sync.
 type StartSyncRequest struct {
@@ -90,12 +93,6 @@ type SyncResultResponse struct {
 	NonOrderErrors       []string                       `json:"non_order_errors,omitempty"`
 }
 
-// MultiSyncPreflightResponse summarizes upfront Monarch category preflight checks.
-type MultiSyncPreflightResponse struct {
-	TotalCategories    int `json:"total_categories"`
-	EligibleCategories int `json:"eligible_categories"`
-}
-
 // MultiSyncTargetResultResponse captures one target's execution outcome inside a multi-sync job.
 type MultiSyncTargetResultResponse struct {
 	Provider    string              `json:"provider"`
@@ -109,30 +106,21 @@ type MultiSyncTargetResultResponse struct {
 	FixHint     string              `json:"fix_hint,omitempty"`
 }
 
-// MultiSyncSkippedTargetResponse captures a target skipped during discovery or filtering.
-type MultiSyncSkippedTargetResponse struct {
-	Provider    string `json:"provider"`
-	Account     string `json:"account,omitempty"`
-	DisplayName string `json:"display_name"`
-	Reason      string `json:"reason"`
-	Detail      string `json:"detail,omitempty"`
-}
-
 // MultiSyncResultResponse represents the aggregate and per-target result of a multi-sync job.
 type MultiSyncResultResponse struct {
-	Preflight            *MultiSyncPreflightResponse      `json:"preflight,omitempty"`
-	TotalProcessed       int                              `json:"total_processed"`
-	TotalPending         int                              `json:"total_pending"`
-	TotalUnmatched       int                              `json:"total_unmatched"`
-	TotalSkipped         int                              `json:"total_skipped"`
-	TotalOrderErrors     int                              `json:"total_order_errors"`
-	TotalRefundProcessed int                              `json:"total_refund_processed,omitempty"`
-	TotalRefundSkipped   int                              `json:"total_refund_skipped,omitempty"`
-	FailedTargets        int                              `json:"failed_targets"`
-	Sources              appsync.SourceCounts             `json:"sources"`
-	ReviewThreshold      float64                          `json:"review_threshold,omitempty"`
-	Targets              []MultiSyncTargetResultResponse  `json:"targets"`
-	SkippedTargets       []MultiSyncSkippedTargetResponse `json:"skipped_targets"`
+	Preflight            *appsync.PreflightSummary       `json:"preflight,omitempty"`
+	TotalProcessed       int                             `json:"total_processed"`
+	TotalPending         int                             `json:"total_pending"`
+	TotalUnmatched       int                             `json:"total_unmatched"`
+	TotalSkipped         int                             `json:"total_skipped"`
+	TotalOrderErrors     int                             `json:"total_order_errors"`
+	TotalRefundProcessed int                             `json:"total_refund_processed,omitempty"`
+	TotalRefundSkipped   int                             `json:"total_refund_skipped,omitempty"`
+	FailedTargets        int                             `json:"failed_targets"`
+	Sources              appsync.SourceCounts            `json:"sources"`
+	ReviewThreshold      float64                         `json:"review_threshold,omitempty"`
+	Targets              []MultiSyncTargetResultResponse `json:"targets"`
+	SkippedTargets       []targets.SkippedTarget         `json:"skipped_targets"`
 }
 
 // ActiveSyncsResponse lists active sync jobs.

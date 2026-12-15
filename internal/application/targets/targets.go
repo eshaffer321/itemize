@@ -185,23 +185,13 @@ func (t Target) DisplayAccount() string {
 	}
 }
 
-// ProviderAccount returns the account string to pass to a provider factory:
-// verbatim for Amazon (preserving "" for legacy cookies.json) and resolved via
-// config.ResolveDefaultAccount for Target.
-func (t Target) ProviderAccount(cfg *config.Config) string {
-	if t.Provider == ProviderTarget {
-		return config.ResolveDefaultAccount(cfg, ProviderTarget, t.Account)
-	}
-	return t.Account
-}
-
 // SkippedTarget represents a provider or account omitted from execution.
 type SkippedTarget struct {
-	Provider    string
-	Account     string
-	DisplayName string
-	Reason      SkipReason
-	Detail      string
+	Provider    string     `json:"provider"`
+	Account     string     `json:"account,omitempty"`
+	DisplayName string     `json:"display_name"`
+	Reason      SkipReason `json:"reason"`
+	Detail      string     `json:"detail,omitempty"`
 }
 
 // ParseSpecs parses a comma-separated list of target specs (such as "costco,amazon:wife").

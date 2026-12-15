@@ -12,6 +12,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 )
 
 const maxSyncRequestBytes = 64 << 10
@@ -252,14 +253,12 @@ func toMultiSyncResultResponse(res *appsync.MultiRunResult) *dto.MultiSyncResult
 		Sources:              res.Sources,
 		ReviewThreshold:      res.ReviewThreshold,
 		Targets:              make([]dto.MultiSyncTargetResultResponse, 0, len(res.Targets)),
-		SkippedTargets:       make([]dto.MultiSyncSkippedTargetResponse, 0, len(res.Skipped)),
+		SkippedTargets:       make([]targets.SkippedTarget, 0, len(res.Skipped)),
 	}
 
-	if res.Preflight != (appsync.PreflightSummary{}) {
-		out.Preflight = &dto.MultiSyncPreflightResponse{
-			TotalCategories:    res.Preflight.TotalCategories,
-			EligibleCategories: res.Preflight.EligibleCategories,
-		}
+	if res.Preflight.HasData() {
+		pf := res.Preflight
+		out.Preflight = &pf
 	}
 
 	for _, tr := range res.Targets {
@@ -268,7 +267,7 @@ func toMultiSyncResultResponse(res *appsync.MultiRunResult) *dto.MultiSyncResult
 			Account:     tr.Target.Account,
 			DisplayName: tr.Target.DisplayName,
 			DurationMs:  tr.Duration.Milliseconds(),
-			OK:          tr.Err == nil && (tr.Result == nil || tr.Result.ErrorCount == 0),
+			OK:          tr.OK(),
 			Result:      toSyncResultResponse(tr.Result),
 			FixHint:     httpsec.SanitizeDiagnosticText(tr.FixHint),
 		}
@@ -282,13 +281,8 @@ func toMultiSyncResultResponse(res *appsync.MultiRunResult) *dto.MultiSyncResult
 	}
 
 	for _, sk := range res.Skipped {
-		out.SkippedTargets = append(out.SkippedTargets, dto.MultiSyncSkippedTargetResponse{
-			Provider:    sk.Provider,
-			Account:     sk.Account,
-			DisplayName: sk.DisplayName,
-			Reason:      string(sk.Reason),
-			Detail:      httpsec.SanitizeDiagnosticText(sk.Detail),
-		})
+		sk.Detail = httpsec.SanitizeDiagnosticText(sk.Detail)
+		out.SkippedTargets = append(out.SkippedTargets, sk)
 	}
 
 	return out

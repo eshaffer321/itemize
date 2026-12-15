@@ -449,6 +449,7 @@ func TestRunTargetOrchestration(t *testing.T) {
 				Clients: sharedClients,
 				Storage: storage.NewMockRepository(),
 				Logger:  slog.New(slog.DiscardHandler),
+				Account: "default",
 				DryRun:  true,
 				Force:   true,
 				Verbose: true,
@@ -477,44 +478,44 @@ func TestRunTargetOrchestration(t *testing.T) {
 		assert.Equal(t, "default", gotOpts.Account)
 		assert.Same(t, claims, gotOpts.Claims)
 
-		// Named Amazon account resolves its exact owner ("Shared"), and Target blank resolves default account ("family").
-		resWife, err := RunTargetOrchestration(
-			context.Background(),
-			targets.Target{Provider: targets.ProviderAmazon, Account: "wife", LookbackDays: 7, Configured: true},
-			claims,
-			TargetRunConfig{
-				Config:  cfg,
-				Clients: sharedClients,
-				Storage: storage.NewMockRepository(),
-				Logger:  slog.New(slog.DiscardHandler),
-				DryRun:  true,
-				CreateProvider: func(_ context.Context, _ targets.Target, account string) (providers.OrderProvider, error) {
-					assert.Equal(t, "wife", account)
-					return &integProvider{name: "amazon", display: "Amazon"}, nil
-				},
-			},
-		)
-		require.NoError(t, err)
-		assert.Equal(t, "Shared", resWife.FetchSummary.Owner)
-
-		var gotTargetAccount string
+		// Single-provider empty account passes through rc.Account verbatim without override.
+		var singleOpts Options
 		_, err = RunTargetOrchestration(
 			context.Background(),
-			targets.Target{Provider: targets.ProviderTarget, Account: "", LookbackDays: 7, Configured: true},
-			claims,
+			targets.Target{Provider: targets.ProviderAmazon, Account: "", LookbackDays: 7, Configured: true},
+			nil,
 			TargetRunConfig{
 				Config:  cfg,
 				Clients: sharedClients,
 				Storage: storage.NewMockRepository(),
 				Logger:  slog.New(slog.DiscardHandler),
+				Account: "",
 				DryRun:  true,
 				CreateProvider: func(_ context.Context, _ targets.Target, account string) (providers.OrderProvider, error) {
-					gotTargetAccount = account
-					return &integProvider{name: "target", display: "Target"}, nil
+					assert.Equal(t, "", account)
+					return &integProvider{name: "amazon", display: "Amazon"}, nil
+				},
+				ConfigureOpts: func(opts *Options) {
+					singleOpts = *opts
 				},
 			},
 		)
 		require.NoError(t, err)
-		assert.Equal(t, "family", gotTargetAccount)
+		assert.Equal(t, "", singleOpts.Account)
+	})
+
+	t.Run("PreflightSummary.HasData, TargetRunResult.OK, and MultiRunResult.TotalAllSkipped", func(t *testing.T) {
+		assert.False(t, (PreflightSummary{}).HasData())
+		assert.True(t, (PreflightSummary{TotalCategories: 1}).HasData())
+		assert.True(t, (PreflightSummary{EligibleCategories: 1}).HasData())
+
+		assert.True(t, (TargetRunResult{}).OK())
+		assert.True(t, (TargetRunResult{Result: &Result{ProcessedCount: 2}}).OK())
+		assert.False(t, (TargetRunResult{Err: errors.New("boom")}).OK())
+		assert.False(t, (TargetRunResult{Result: &Result{ErrorCount: 1}}).OK())
+
+		var nilMulti *MultiRunResult
+		assert.Equal(t, 0, nilMulti.TotalAllSkipped())
+		assert.Equal(t, 6, (&MultiRunResult{TotalSkipped: 3, TotalPending: 2, TotalUnmatched: 1}).TotalAllSkipped())
 	})
 }

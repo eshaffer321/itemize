@@ -1373,7 +1373,7 @@ func TestSyncHandler_ToMultiSyncResultResponseProjection(t *testing.T) {
 
 		require.Len(t, mr.SkippedTargets, 1)
 		assert.Equal(t, "homedepot", mr.SkippedTargets[0].Provider)
-		assert.Equal(t, string(targets.SkipNotConfigured), mr.SkippedTargets[0].Reason)
+		assert.Equal(t, targets.SkipNotConfigured, mr.SkippedTargets[0].Reason)
 		assert.NotContains(t, mr.SkippedTargets[0].Detail, "/Users/alice")
 	})
 

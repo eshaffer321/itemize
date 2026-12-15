@@ -18,8 +18,13 @@ import (
 
 // PreflightSummary captures upfront Monarch validation results before running targets.
 type PreflightSummary struct {
-	TotalCategories    int
-	EligibleCategories int
+	TotalCategories    int `json:"total_categories"`
+	EligibleCategories int `json:"eligible_categories"`
+}
+
+// HasData reports whether Monarch preflight populated category counts.
+func (p PreflightSummary) HasData() bool {
+	return p.TotalCategories > 0 || p.EligibleCategories > 0
 }
 
 // MultiRunOptions configures sequential execution of multiple sync targets.
@@ -49,6 +54,11 @@ type TargetRunResult struct {
 	Duration time.Duration
 }
 
+// OK reports whether this target finished without a target error or per-order errors.
+func (r TargetRunResult) OK() bool {
+	return r.Err == nil && (r.Result == nil || r.Result.ErrorCount == 0)
+}
+
 // MultiRunResult aggregates outcomes across all targets in `itemize sync`.
 type MultiRunResult struct {
 	Preflight            PreflightSummary
@@ -70,6 +80,15 @@ type MultiRunResult struct {
 // HasTargetFailures reports whether any runnable target failed to initialize or execute.
 func (r *MultiRunResult) HasTargetFailures() bool {
 	return r != nil && r.FailedTargets > 0
+}
+
+// TotalAllSkipped returns total skipped orders across all targets, including
+// pending and unmatched orders (matching single-provider Result.SkippedCount).
+func (r *MultiRunResult) TotalAllSkipped() int {
+	if r == nil {
+		return 0
+	}
+	return r.TotalSkipped + r.TotalPending + r.TotalUnmatched
 }
 
 // AddTargetResult appends tr to r.Targets and folds its counts and source
@@ -127,12 +146,13 @@ func MonarchPreflight(ctx context.Context, serviceClients *clients.Clients) (Pre
 }
 
 // TargetRunConfig supplies the shared dependencies and flags needed to execute
-// one resolved multi-sync target through Orchestrator.Run.
+// one resolved sync target through Orchestrator.Run.
 type TargetRunConfig struct {
 	Config         *config.Config
 	Clients        *clients.Clients
 	Storage        storage.Repository
 	Logger         *slog.Logger
+	Account        string // Account label passed to Options.Account
 	DryRun         bool
 	Force          bool
 	Verbose        bool
@@ -141,11 +161,11 @@ type TargetRunConfig struct {
 	ConfigureOpts  func(opts *Options)
 }
 
-// RunTargetOrchestration resolves the target's provider account and household
-// owner, instantiates its provider, wires Orchestrator Options with optional
-// shared claims, and runs Orchestrator.Run. `itemize sync`, `POST /api/sync`,
-// and `POST /api/sync/all` all delegate target execution here so owner
-// resolution and Options wiring stay in one place.
+// RunTargetOrchestration instantiates the target's provider, resolves its
+// household owner, wires Orchestrator Options with optional shared claims,
+// and runs Orchestrator.Run. `itemize sync`, `POST /api/sync`, and
+// `POST /api/sync/all` all delegate target execution here so owner resolution
+// and Options wiring stay in one place.
 func RunTargetOrchestration(
 	ctx context.Context,
 	target targets.Target,
@@ -155,7 +175,7 @@ func RunTargetOrchestration(
 	if rc.CreateProvider == nil {
 		return nil, fmt.Errorf("provider factory is not configured")
 	}
-	provider, err := rc.CreateProvider(ctx, target, target.ProviderAccount(rc.Config))
+	provider, err := rc.CreateProvider(ctx, target, target.Account)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +195,7 @@ func RunTargetOrchestration(
 		Force:        rc.Force,
 		Verbose:      rc.Verbose,
 		Owner:        owner,
-		Account:      target.DisplayAccount(),
+		Account:      rc.Account,
 		Claims:       claims,
 	}
 	if rc.ConfigureOpts != nil {

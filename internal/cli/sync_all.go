@@ -157,6 +157,7 @@ func RunMultiSyncCommand(
 				Clients: serviceClients,
 				Storage: store,
 				Logger:  syncLogger,
+				Account: target.DisplayAccount(),
 				DryRun:  flags.DryRun,
 				Force:   flags.Force,
 				Verbose: flags.Verbose,
@@ -334,7 +335,7 @@ func newProviderForAccount(ctx context.Context, cfg *config.Config, logger *slog
 	case targets.ProviderAmazon:
 		return NewAmazonProviderExact(cfg, logger, account)
 	case targets.ProviderTarget:
-		return NewTargetProviderWithContext(ctx, cfg, logger, account)
+		return NewTargetProviderWithContext(ctx, cfg, logger, config.ResolveDefaultAccount(cfg, targets.ProviderTarget, account))
 	default:
 		return nil, fmt.Errorf("unknown provider %q", provider)
 	}

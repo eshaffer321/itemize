@@ -368,7 +368,7 @@ func TestProviderHelpers(t *testing.T) {
 	assert.True(t, discValid.HasCredentials("Home Depot"))
 }
 
-func TestParseFilterListAndProviderAccount(t *testing.T) {
+func TestParseFilterList(t *testing.T) {
 	t.Run("empty slices return empty filter", func(t *testing.T) {
 		f, err := ParseFilterList(nil, nil, false)
 		require.NoError(t, err)
@@ -415,18 +415,5 @@ func TestParseFilterListAndProviderAccount(t *testing.T) {
 				require.Error(t, err)
 			})
 		}
-	})
-
-	t.Run("Target.ProviderAccount preserves legacy Amazon and resolves Target default", func(t *testing.T) {
-		cfg := &config.Config{}
-		cfg.Providers.Amazon.AccountName = "wife"
-		cfg.Providers.Target.AccountName = "family"
-
-		assert.Equal(t, "", Target{Provider: ProviderAmazon, Account: ""}.ProviderAccount(cfg))
-		assert.Equal(t, "personal", Target{Provider: ProviderAmazon, Account: "personal"}.ProviderAccount(cfg))
-		assert.Equal(t, "family", Target{Provider: ProviderTarget, Account: ""}.ProviderAccount(cfg))
-		assert.Equal(t, "default", Target{Provider: ProviderTarget, Account: ""}.ProviderAccount(&config.Config{}))
-		assert.Equal(t, "personal", Target{Provider: ProviderTarget, Account: "personal"}.ProviderAccount(cfg))
-		assert.Equal(t, "", Target{Provider: ProviderCostco}.ProviderAccount(cfg))
 	})
 }

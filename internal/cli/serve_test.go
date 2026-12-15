@@ -386,7 +386,7 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 		assert.Contains(t, err.Error(), "session-wife.json")
 	})
 
-	t.Run("newProviderForAccount with ProviderAccount resolves blank Target account via config.ResolveDefaultAccount", func(t *testing.T) {
+	t.Run("newProviderForAccount resolves blank Target account via config.ResolveDefaultAccount", func(t *testing.T) {
 		testenv.Isolate(t)
 		targetDir := t.TempDir()
 		t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
@@ -394,11 +394,7 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 		cfg := &config.Config{}
 		cfg.Providers.Target.AccountName = "wife"
 
-		target := targets.Target{
-			Provider: targets.ProviderTarget,
-			Account:  "",
-		}
-		_, err := newProviderForAccount(context.Background(), cfg, slog.Default(), target.Provider, target.ProviderAccount(cfg))
+		_, err := newProviderForAccount(context.Background(), cfg, slog.Default(), targets.ProviderTarget, "")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "session-wife.json")
 

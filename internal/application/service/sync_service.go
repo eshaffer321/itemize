@@ -236,8 +236,7 @@ func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, e
 	}
 	// Resolve the default account upfront so account-name validation,
 	// StartSyncResponse.Account, and the procguard op name use the effective
-	// account before launching the worker. RunTargetOrchestration applies
-	// target.ProviderAccount idempotently on the already-resolved account.
+	// account before launching the worker.
 	req.Account = config.ResolveDefaultAccount(s.cfg, req.Provider, req.Account)
 	if !targets.IsValidAccountName(req.Account) {
 		return "", fmt.Errorf("%w: invalid account name %q: use only letters, numbers, dashes, and underscores", ErrInvalidSyncRequest, req.Account)
@@ -697,6 +696,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 		Clients:        s.jobClientsFor(job.Request.NoCache),
 		Storage:        s.storage,
 		Logger:         s.jobSyncLogger(job.Request.Verbose),
+		Account:        job.Request.Account,
 		DryRun:         job.Request.DryRun,
 		Force:          job.Request.Force,
 		Verbose:        job.Request.Verbose,
@@ -709,7 +709,6 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 		},
 		ConfigureOpts: func(opts *appsync.Options) {
 			opts.OrderID = job.Request.OrderID
-			opts.Account = job.Request.Account
 			opts.ProgressCallback = func(update appsync.ProgressUpdate) {
 				s.updateJobProgress(job.ID, update)
 			}
@@ -794,22 +793,29 @@ func (s *SyncService) runMultiSyncJob(
 		return appsync.MonarchPreflight(pctx, jobClients)
 	}
 
-	// Cumulative order-progress totals across finished targets (SkippedOrders
-	// matches single-provider Result.SkippedCount, which includes pending and
-	// unmatched orders; MultiRunResult.TotalSkipped splits those out separately).
-	var baseTotal, baseProcessed, baseSkipped, baseErrored int
+	// MultiRunResult (maintained incrementally via recordMultiTargetOutcome) is
+	// the single accumulator for processed/skipped/errored counts across
+	// finished targets; completedFetchedOrders tracks only OrdersFetched, which
+	// MultiRunResult does not store.
+	var completedFetchedOrders int
 	var currentTargetTotal int
 
 	runTargetFn := func(tctx context.Context, target targets.Target, claims *appsync.TransactionClaims) (*appsync.Result, error) {
 		var targetProcessed, targetSkipped, targetErrored int
 		reportProgress := func() {
 			s.mutateJob(job.ID, func(j *SyncJob) {
+				var doneProcessed, doneSkipped, doneErrored int
+				if j.MultiResult != nil {
+					doneProcessed = j.MultiResult.TotalProcessed
+					doneSkipped = j.MultiResult.TotalAllSkipped()
+					doneErrored = j.MultiResult.TotalOrderErrors
+				}
 				j.Progress.CurrentPhase = "processing_orders"
 				j.Progress.CurrentTarget = target.DisplayName
-				j.Progress.TotalOrders = baseTotal + currentTargetTotal
-				j.Progress.ProcessedOrders = baseProcessed + targetProcessed
-				j.Progress.SkippedOrders = baseSkipped + targetSkipped
-				j.Progress.ErroredOrders = baseErrored + targetErrored
+				j.Progress.TotalOrders = completedFetchedOrders + currentTargetTotal
+				j.Progress.ProcessedOrders = doneProcessed + targetProcessed
+				j.Progress.SkippedOrders = doneSkipped + targetSkipped
+				j.Progress.ErroredOrders = doneErrored + targetErrored
 				j.Progress.LastUpdate = time.Now()
 			})
 		}
@@ -819,6 +825,7 @@ func (s *SyncService) runMultiSyncJob(
 			Clients:        jobClients,
 			Storage:        s.storage,
 			Logger:         syncLogger,
+			Account:        target.DisplayAccount(),
 			DryRun:         req.DryRun,
 			Force:          req.Force,
 			Verbose:        req.Verbose,
@@ -888,20 +895,15 @@ func (s *SyncService) runMultiSyncJob(
 		},
 		OnTargetDone: func(index, _ int, tr appsync.TargetRunResult) {
 			targetTotal := currentTargetTotal
-			if tr.Result != nil {
-				if tr.Result.FetchSummary.OrdersFetched > targetTotal {
-					targetTotal = tr.Result.FetchSummary.OrdersFetched
-				}
-				baseProcessed += tr.Result.ProcessedCount
-				baseSkipped += tr.Result.SkippedCount
-				baseErrored += tr.Result.ErrorCount
+			if tr.Result != nil && tr.Result.FetchSummary.OrdersFetched > targetTotal {
+				targetTotal = tr.Result.FetchSummary.OrdersFetched
 			}
-			baseTotal += targetTotal
-			s.recordMultiTargetOutcome(job.ID, index+1, tr, baseTotal, baseProcessed, baseSkipped, baseErrored)
+			completedFetchedOrders += targetTotal
+			s.recordMultiTargetOutcome(job.ID, index+1, tr, completedFetchedOrders)
 		},
 	}
 
-	multiRes, err := appsync.RunMulti(ctx, runnable, skipped, preflightFn, runTargetFn, multiOpts)
+	_, err := appsync.RunMulti(ctx, runnable, skipped, preflightFn, runTargetFn, multiOpts)
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			return
@@ -913,7 +915,7 @@ func (s *SyncService) runMultiSyncJob(
 		return
 	}
 
-	s.completeMultiJob(job.ID, multiRes, baseTotal, baseProcessed, baseSkipped, baseErrored)
+	s.completeMultiJob(job.ID, completedFetchedOrders)
 }
 
 // mutateJob runs fn on jobID under jobsMutex if the job exists and is not yet
@@ -929,11 +931,12 @@ func (s *SyncService) mutateJob(jobID string, fn func(*SyncJob)) {
 	fn(job)
 }
 
-// recordMultiTargetOutcome records tr into job.MultiResult (even if the job
-// transitioned to cancelled or stale while the in-flight target was committing
-// writes to Monarch/SQLite) while keeping terminal status, CompletedAt, Error,
-// and Progress frozen once terminal.
-func (s *SyncService) recordMultiTargetOutcome(jobID string, completed int, tr appsync.TargetRunResult, total, processed, skipped, errored int) {
+// recordMultiTargetOutcome is the sole writer of job.MultiResult target entries
+// during a multi-sync run. It records tr even if the job transitioned to
+// cancelled or stale while the in-flight target was committing writes to
+// Monarch/SQLite, while keeping terminal status, CompletedAt, Error, and
+// Progress frozen once terminal.
+func (s *SyncService) recordMultiTargetOutcome(jobID string, completed int, tr appsync.TargetRunResult, totalFetched int) {
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
@@ -947,10 +950,10 @@ func (s *SyncService) recordMultiTargetOutcome(jobID string, completed int, tr a
 	job.MultiResult.AddTargetResult(tr)
 	if !job.Status.isTerminal() {
 		job.Progress.TargetsCompleted = completed
-		job.Progress.TotalOrders = total
-		job.Progress.ProcessedOrders = processed
-		job.Progress.SkippedOrders = skipped
-		job.Progress.ErroredOrders = errored
+		job.Progress.TotalOrders = totalFetched
+		job.Progress.ProcessedOrders = job.MultiResult.TotalProcessed
+		job.Progress.SkippedOrders = job.MultiResult.TotalAllSkipped()
+		job.Progress.ErroredOrders = job.MultiResult.TotalOrderErrors
 		job.Progress.LastUpdate = time.Now()
 	}
 }
@@ -965,18 +968,20 @@ func markJobCompletedLocked(job *SyncJob, now time.Time, processed, skipped, err
 	job.Progress.LastUpdate = now
 }
 
-func (s *SyncService) completeMultiJob(jobID string, result *appsync.MultiRunResult, total, processed, skipped, errored int) {
+func (s *SyncService) completeMultiJob(jobID string, totalFetched int) {
 	s.mutateJob(jobID, func(job *SyncJob) {
 		now := time.Now()
-		markJobCompletedLocked(job, now, processed, skipped, errored)
-		job.MultiResult = result
-		job.Progress.CurrentTarget = ""
-		job.Progress.TotalOrders = total
-		failedTargets := 0
-		if result != nil {
-			job.Progress.TargetsCompleted = len(result.Targets)
-			failedTargets = result.FailedTargets
+		var processed, skipped, errored, failedTargets int
+		if job.MultiResult != nil {
+			processed = job.MultiResult.TotalProcessed
+			skipped = job.MultiResult.TotalAllSkipped()
+			errored = job.MultiResult.TotalOrderErrors
+			failedTargets = job.MultiResult.FailedTargets
+			job.Progress.TargetsCompleted = len(job.MultiResult.Targets)
 		}
+		markJobCompletedLocked(job, now, processed, skipped, errored)
+		job.Progress.CurrentTarget = ""
+		job.Progress.TotalOrders = totalFetched
 		s.log().Info("multi-sync job completed",
 			"job_id", jobID,
 			"targets_completed", job.Progress.TargetsCompleted,
