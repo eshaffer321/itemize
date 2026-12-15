@@ -16,6 +16,15 @@ func TestShortenHomePath(t *testing.T) {
 	assert.Equal(t, "~", ShortenHomePath(fakeHome))
 	assert.Equal(t, "~"+string(filepath.Separator)+filepath.Join(".itemize", "credentials.json"), ShortenHomePath(filepath.Join(fakeHome, ".itemize", "credentials.json")))
 	assert.Equal(t, "/etc/hosts", ShortenHomePath("/etc/hosts"))
+
+	// Sibling paths that merely share a prefix (with or without space) must not be shortened.
+	spacedSibling := filepath.Join(fakeHome+" smith", "cookies.json")
+	assert.Equal(t, spacedSibling, ShortenHomePath(spacedSibling))
+	dashedSibling := filepath.Join(fakeHome+"-other", "cookies.json")
+	assert.Equal(t, dashedSibling, ShortenHomePath(dashedSibling))
+	// Non-leading occurrence in prose is left untouched by whole-path ShortenHomePath.
+	prose := "file " + filepath.Join(fakeHome, "cookies.json")
+	assert.Equal(t, prose, ShortenHomePath(prose))
 }
 
 func TestSanitizeDiagnosticText(t *testing.T) {
