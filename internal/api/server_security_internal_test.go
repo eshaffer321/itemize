@@ -493,4 +493,19 @@ func TestServer_OnlineDoctorRequiresSameSiteOrAllowedOrigin(t *testing.T) {
 	srv.Router().ServeHTTP(recOffline, reqOffline)
 	assert.Equal(t, http.StatusOK, recOffline.Code)
 	assert.Equal(t, 1, onlineCalls)
+
+	// 5. GET /api/categories also enforces Origin / Fetch Metadata admission before calling Monarch.
+	reqCatBadOrigin := httptest.NewRequest(http.MethodGet, "/api/categories", nil)
+	reqCatBadOrigin.Host = "127.0.0.1:8085"
+	reqCatBadOrigin.Header.Set("Origin", "https://evil.example")
+	recCatBadOrigin := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recCatBadOrigin, reqCatBadOrigin)
+	assert.Equal(t, http.StatusForbidden, recCatBadOrigin.Code)
+
+	reqCatCrossSite := httptest.NewRequest(http.MethodGet, "/api/categories", nil)
+	reqCatCrossSite.Host = "127.0.0.1:8085"
+	reqCatCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCatCrossSite := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recCatCrossSite, reqCatCrossSite)
+	assert.Equal(t, http.StatusForbidden, recCatCrossSite.Code)
 }

@@ -288,21 +288,28 @@ func (s *Server) setupMiddleware() {
 		AllowedHeaders:        []string{"Accept", "Authorization", "Content-Type"},
 		SameOrigin:            s.sameOrigin,
 		RouteExists:           s.routeExists,
-		RequireSameSiteOrigin: isOnlineDoctorRequest,
+		RequireSameSiteOrigin: requiresSameSiteAdmission,
 	}
 	s.router.Use(middleware.CORS(corsConfig))
 }
 
-// isOnlineDoctorRequest reports whether r invokes GET /api/doctor with
-// offline=false. Online diagnostics probe upstream APIs and may refresh saved
-// OAuth sessions, so cross-site browser requests must pass Origin / Fetch
-// Metadata admission just like unsafe HTTP methods.
-func isOnlineDoctorRequest(r *http.Request) bool {
-	if r.Method != http.MethodGet || r.URL.Path != "/api/doctor" {
+// requiresSameSiteAdmission reports whether a GET request triggers live
+// authenticated upstream calls (GET /api/doctor?offline=false or
+// GET /api/categories), requiring the same Origin / Fetch Metadata admission
+// as state-changing HTTP methods.
+func requiresSameSiteAdmission(r *http.Request) bool {
+	if r.Method != http.MethodGet {
 		return false
 	}
-	offline, err := handlers.ParseStrictBoolParam(r, "offline", true)
-	return err == nil && !offline
+	switch r.URL.Path {
+	case "/api/categories":
+		return true
+	case "/api/doctor":
+		offline, err := handlers.ParseStrictBoolParam(r, "offline", true)
+		return err == nil && !offline
+	default:
+		return false
+	}
 }
 
 // routeMatchMethods are the non-OPTIONS methods a preflight may target.

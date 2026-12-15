@@ -40,18 +40,7 @@ var (
 // ShortenHomePath replaces the current user's home directory prefix on a single
 // filesystem path with "~" for display in diagnostics and hints.
 func ShortenHomePath(path string) string {
-	homeDir, err := os.UserHomeDir()
-	if err != nil || homeDir == "" {
-		return path
-	}
-	if path == homeDir {
-		return "~"
-	}
-	prefix := homeDir + string(filepath.Separator)
-	if strings.HasPrefix(path, prefix) {
-		return "~" + string(filepath.Separator) + strings.TrimPrefix(path, prefix)
-	}
-	return path
+	return replaceCurrentUserHomePrefix(path, "~", string(filepath.Separator))
 }
 
 // HasHeaderOrKVSecret reports whether s contains a sensitive HTTP header
@@ -195,24 +184,31 @@ func redactHomePaths(s string) string {
 }
 
 func redactHomePathsWith(s, replacement string) string {
-	out := s
-	if homeDir, err := os.UserHomeDir(); err == nil {
-		homeDir = filepath.Clean(strings.TrimSpace(homeDir))
-		if homeDir != "" && homeDir != "/" && homeDir != "." {
-			out = replacePathPrefix(out, homeDir, replacement)
-			if strings.Contains(homeDir, `\`) {
-				// Also match Go %q-escaped Windows paths ("C:\\Users\\alice\\...").
-				out = replacePathPrefix(out, strings.ReplaceAll(homeDir, `\`, `\\`), replacement)
-			}
-			if slashed := filepath.ToSlash(homeDir); slashed != homeDir {
-				out = replacePathPrefix(out, slashed, replacement)
-			}
-		}
-	}
+	out := replaceCurrentUserHomePrefix(s, replacement, "/")
 	out = diagUnixHomeSpacedPattern.ReplaceAllString(out, "$1"+replacement+"/")
 	out = diagUnixHomePattern.ReplaceAllString(out, "$1"+replacement)
 	out = diagWindowsHomeSpacedPattern.ReplaceAllString(out, "$1"+replacement+"$2")
 	out = diagWindowsHomePattern.ReplaceAllString(out, "$1"+replacement)
+	return out
+}
+
+func replaceCurrentUserHomePrefix(s, replacement, sep string) string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return s
+	}
+	homeDir = filepath.Clean(strings.TrimSpace(homeDir))
+	if homeDir == "" || homeDir == "/" || homeDir == "." {
+		return s
+	}
+	out := replacePathPrefix(s, homeDir, replacement, sep)
+	if strings.Contains(homeDir, `\`) {
+		// Also match Go %q-escaped Windows paths ("C:\\Users\\alice\\...").
+		out = replacePathPrefix(out, strings.ReplaceAll(homeDir, `\`, `\\`), replacement, sep)
+	}
+	if slashed := filepath.ToSlash(homeDir); slashed != homeDir {
+		out = replacePathPrefix(out, slashed, replacement, sep)
+	}
 	return out
 }
 
@@ -251,7 +247,7 @@ func isPathTokenStop(ch byte) bool {
 	}
 }
 
-func replacePathPrefix(s, prefix, replacement string) string {
+func replacePathPrefix(s, prefix, replacement, sep string) string {
 	if prefix == "" || !strings.Contains(s, prefix) {
 		return s
 	}
@@ -278,7 +274,7 @@ func replacePathPrefix(s, prefix, replacement string) string {
 					b.WriteString(`\\`)
 					end += 2
 				case s[end] == '/' || s[end] == '\\':
-					b.WriteByte('/')
+					b.WriteString(sep)
 					end++
 				}
 			}

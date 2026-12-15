@@ -63,8 +63,9 @@ func (h *StatusHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 	provider := strings.TrimSpace(r.URL.Query().Get("provider"))
 	report, err := status.Build(h.repo, status.Options{
-		Provider: provider,
-		Days:     days,
+		Provider:         provider,
+		Days:             days,
+		IncludeUnmatched: true,
 	})
 	if err != nil {
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
@@ -104,13 +105,13 @@ func (h *StatusHandler) effectiveConfig() *config.Config {
 }
 
 func (h *StatusHandler) isMonarchConfigured(ctx context.Context) bool {
-	if h.monarchProvider != nil {
-		c, err := h.monarchProvider()
-		return err == nil && c != nil
-	}
 	if h.doctorDeps != nil && h.doctorDeps.CheckMonarch != nil {
 		_, err := h.doctorDeps.CheckMonarch(ctx, h.effectiveConfig(), true)
 		return err == nil
+	}
+	if h.monarchProvider != nil {
+		c, err := h.monarchProvider()
+		return err == nil && c != nil
 	}
 	return false
 }

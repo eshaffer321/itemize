@@ -437,6 +437,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 		Storage: config.StorageConfig{DatabasePath: dbPath},
 	}
 	openStorageCalls := 0
+	newMonarchCalls := 0
 	deps := serveDeps{
 		openStorage: func(path string) (storage.Repository, error) {
 			openStorageCalls++
@@ -448,6 +449,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 			return nil, clients.ErrNoLLMConfigured
 		},
 		newMonarch: func(_ *config.Config, _ *slog.Logger) (*monarch.Client, error) {
+			newMonarchCalls++
 			return monarchClient, nil
 		},
 		doctorDeps: func(store storage.Repository, _ *slog.Logger) doctor.Deps {
@@ -501,7 +503,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 		return resp.StatusCode == http.StatusOK
 	}, 5*time.Second, 20*time.Millisecond)
 
-	// /api/status reports storage_ok=true, monarch_configured=true, llm_configured=false, sync_available=false.
+	// /api/status uses offline doctorDeps.CheckMonarch without constructing a Monarch HTTP client.
 	stResp, err := httpClient.Get(baseURL + "/api/status")
 	require.NoError(t, err)
 	defer stResp.Body.Close()
@@ -514,8 +516,15 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 		LLMConfigured:     false,
 		SyncAvailable:     false,
 	}, stBody.Subsystems)
+	assert.Equal(t, 0, newMonarchCalls, "startup and GET /api/status must not eagerly construct a Monarch client")
 
-	// /api/categories works independently of LLM key.
+	// /api/transactions stays unmounted when full client initialization failed.
+	txnResp, err := httpClient.Get(baseURL + "/api/transactions")
+	require.NoError(t, err)
+	_ = txnResp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, txnResp.StatusCode)
+
+	// /api/categories resolves Monarch lazily and works independently of LLM key.
 	catResp, err := httpClient.Get(baseURL + "/api/categories")
 	require.NoError(t, err)
 	defer catResp.Body.Close()
@@ -523,6 +532,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 	var catBody dto.CategoryListResponse
 	require.NoError(t, json.NewDecoder(catResp.Body).Decode(&catBody))
 	assert.Equal(t, 1, catBody.TotalCount)
+	assert.Equal(t, 1, newMonarchCalls)
 
 	// /api/doctor runs using open store without calling openStorage again.
 	docResp, err := httpClient.Get(baseURL + "/api/doctor")

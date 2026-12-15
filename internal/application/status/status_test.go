@@ -115,9 +115,13 @@ func TestBuild_ValidationAndErrors(t *testing.T) {
 		})
 	}
 
-	t.Run("propagates ListUnmatchedOrders error", func(t *testing.T) {
+	t.Run("propagates ListUnmatchedOrders error only when IncludeUnmatched is true", func(t *testing.T) {
 		r := &failingRepo{Repository: storage.NewMockRepository(), listUnmatchedErr: errors.New("unmatched fail")}
+		// CLI status omits unmatched counts and must not query unmatched_orders.
 		_, err := status.Build(r, status.Options{Days: 30})
+		require.NoError(t, err)
+
+		_, err = status.Build(r, status.Options{Days: 30, IncludeUnmatched: true})
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "list unmatched orders")
 	})
@@ -194,8 +198,8 @@ func TestBuild_SQLiteAggregationAndHomeDepotNormalization(t *testing.T) {
 	_, err = store.DismissUnmatchedOrder("HD-UNM-DISMISSED", "paid cash", now)
 	require.NoError(t, err)
 
-	// Unfiltered report.
-	all, err := status.Build(store, status.Options{Days: 0, Now: now})
+	// Unfiltered report (with unmatched counts enabled, matching GET /api/status).
+	all, err := status.Build(store, status.Options{Days: 0, Now: now, IncludeUnmatched: true})
 	require.NoError(t, err)
 	assert.Equal(t, "", all.Provider)
 	assert.Equal(t, 0, all.Days)
@@ -216,7 +220,7 @@ func TestBuild_SQLiteAggregationAndHomeDepotNormalization(t *testing.T) {
 	assert.Equal(t, "awaiting Monarch transaction settlement", all.ProvisionalOrders[0].Reason)
 
 	// Filter by display name "Home Depot" finds both "Home Depot" run and "homedepot" orders/unmatched.
-	hd, err := status.Build(store, status.Options{Provider: "Home Depot", Days: 0, Now: now})
+	hd, err := status.Build(store, status.Options{Provider: "Home Depot", Days: 0, Now: now, IncludeUnmatched: true})
 	require.NoError(t, err)
 	assert.Equal(t, "Home Depot", hd.Provider)
 	require.Len(t, hd.LastRuns, 1)

@@ -36,9 +36,10 @@ type Repository interface {
 
 // Options configures a status report query.
 type Options struct {
-	Provider string
-	Days     int
-	Now      time.Time
+	Provider         string
+	Days             int
+	Now              time.Time
+	IncludeUnmatched bool
 }
 
 // Report aggregates recent sync runs, attention-needed orders, and summary
@@ -209,9 +210,12 @@ func Build(repo Repository, opts Options) (Report, error) {
 		return Report{}, fmt.Errorf("list failed orders: %w", err)
 	}
 
-	unmatchedSummary, err := appsync.SummarizeOpenUnmatched(repo, key, now)
-	if err != nil {
-		return Report{}, fmt.Errorf("list unmatched orders: %w", err)
+	var unmatchedSummary appsync.OpenUnmatchedSummary
+	if opts.IncludeUnmatched {
+		unmatchedSummary, err = appsync.SummarizeOpenUnmatched(repo, key, now)
+		if err != nil {
+			return Report{}, fmt.Errorf("list unmatched orders: %w", err)
+		}
 	}
 
 	return Report{

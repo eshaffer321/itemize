@@ -59,21 +59,10 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 				detail = httpsec.SanitizeDiagnosticText(t.UnconfiguredDetail)
 				fixHint = httpsec.SanitizeDiagnosticText(targets.FixCommand(t.Provider, t.Account, targets.FixCookieFile(h.cfg, t.Provider)))
 			}
-			entries = append(entries, dto.ProviderTargetResponse{
-				Provider:         t.Provider,
-				Account:          t.Account,
-				Target:           targets.TargetKey(t.Provider, t.Account),
-				DisplayName:      t.DisplayName,
-				SupportsAccounts: targets.SupportsAccounts(t.Provider),
-				Enabled:          targets.IsProviderEnabled(h.cfg, t.Provider),
-				Configured:       t.Configured,
-				Status:           statusStr,
-				LookbackDays:     t.LookbackDays,
-				MaxOrders:        t.MaxOrders,
-				Owner:            h.cfg.ResolveOwner(t.Provider, t.Account),
-				Detail:           detail,
-				FixHint:          fixHint,
-			})
+			entries = append(entries, h.buildProviderTarget(
+				t.Provider, t.Account, t.DisplayName, statusStr,
+				t.Configured, t.LookbackDays, t.MaxOrders, detail, fixHint,
+			))
 		}
 
 		for _, s := range skipped {
@@ -97,21 +86,10 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 				detail = string(s.Reason)
 			}
 			lookbackDays, maxOrders := targets.ResolveLimits(h.cfg, s.Provider, nil, nil)
-			entries = append(entries, dto.ProviderTargetResponse{
-				Provider:         s.Provider,
-				Account:          s.Account,
-				Target:           targets.TargetKey(s.Provider, s.Account),
-				DisplayName:      s.DisplayName,
-				SupportsAccounts: targets.SupportsAccounts(s.Provider),
-				Enabled:          targets.IsProviderEnabled(h.cfg, s.Provider),
-				Configured:       configured,
-				Status:           statusStr,
-				LookbackDays:     lookbackDays,
-				MaxOrders:        maxOrders,
-				Owner:            h.cfg.ResolveOwner(s.Provider, s.Account),
-				Detail:           detail,
-				FixHint:          fixHint,
-			})
+			entries = append(entries, h.buildProviderTarget(
+				s.Provider, s.Account, s.DisplayName, statusStr,
+				configured, lookbackDays, maxOrders, detail, fixHint,
+			))
 		}
 	}
 
@@ -119,4 +97,27 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 		Providers: entries,
 		Count:     len(entries),
 	})
+}
+
+func (h *ProvidersHandler) buildProviderTarget(
+	provider, account, displayName, statusStr string,
+	configured bool,
+	lookbackDays, maxOrders int,
+	detail, fixHint string,
+) dto.ProviderTargetResponse {
+	return dto.ProviderTargetResponse{
+		Provider:         provider,
+		Account:          account,
+		Target:           targets.TargetKey(provider, account),
+		DisplayName:      displayName,
+		SupportsAccounts: targets.SupportsAccounts(provider),
+		Enabled:          targets.IsProviderEnabled(h.cfg, provider),
+		Configured:       configured,
+		Status:           statusStr,
+		LookbackDays:     lookbackDays,
+		MaxOrders:        maxOrders,
+		Owner:            h.cfg.ResolveOwner(provider, account),
+		Detail:           detail,
+		FixHint:          fixHint,
+	}
 }

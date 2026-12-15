@@ -231,14 +231,11 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		serverOpts = append(serverOpts, api.WithTargetDiscovery(deps.discoverTargets))
 	}
 	if deps.newMonarch != nil {
+		// Resolve Monarch lazily on demand for /api/categories without mounting
+		// the wider /api/transactions surface when full client init failed.
 		serverOpts = append(serverOpts, api.WithMonarchProvider(func() (*monarch.Client, error) {
 			return deps.newMonarch(cfg, rootLogger)
 		}))
-		if monarchClient == nil {
-			if m, mErr := deps.newMonarch(cfg, rootLogger); mErr == nil {
-				monarchClient = m
-			}
-		}
 	}
 
 	// Create and start server
