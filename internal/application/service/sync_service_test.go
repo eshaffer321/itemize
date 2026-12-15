@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1730,7 +1731,7 @@ func TestSyncService_TryLockProviders_AtomicRollback(t *testing.T) {
 
 	// Multi-lock [costco, amazon] succeeds and blocks individual locks until unlockProviders.
 	conflict, ok = svc.tryLockProviders([]string{"costco", "amazon"})
-	assert.True(t, ok)
+	require.True(t, ok)
 	assert.Empty(t, conflict)
 	assert.False(t, svc.tryLockProvider("costco"))
 	assert.False(t, svc.tryLockProvider("amazon"))
@@ -2020,10 +2021,11 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 		require.NoError(t, err)
 		defer extLock.Release()
 
+		var factoryCalled atomic.Bool
 		svc := NewSyncService(cfg, sharedClients, nil, testLogger(), map[string]ProviderFactory{
 			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
-				t.Fatal("factory must not run when procguard fails")
-				return nil, nil
+				factoryCalled.Store(true)
+				return nil, errors.New("unexpected factory call")
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
@@ -2032,6 +2034,7 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 		_, err = svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
 		require.ErrorIs(t, err, ErrSyncAlreadyRunning)
 		require.ErrorIs(t, err, procguard.ErrLocked)
+		assert.False(t, factoryCalled.Load(), "factory must not run when procguard fails")
 
 		// Provider locks must have been rolled back.
 		require.True(t, svc.tryLockProvider("costco"))
@@ -2043,12 +2046,13 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 	t.Run("procguard I/O failure rolls back provider locks and does not masquerade as conflict", func(t *testing.T) {
 		blocker := filepath.Join(t.TempDir(), "not-a-dir")
 		require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+		var factoryCalled atomic.Bool
 		svc := NewSyncService(&config.Config{
 			Storage: config.StorageConfig{DatabasePath: filepath.Join(blocker, "monarch_sync.db")},
 		}, sharedClients, nil, testLogger(), map[string]ProviderFactory{
 			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
-				t.Fatal("factory must not run when procguard fails")
-				return nil, nil
+				factoryCalled.Store(true)
+				return nil, errors.New("unexpected factory call")
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
@@ -2058,6 +2062,7 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 		require.Error(t, err)
 		assert.False(t, errors.Is(err, ErrSyncAlreadyRunning))
 		assert.Contains(t, err.Error(), "acquire sync lock")
+		assert.False(t, factoryCalled.Load(), "factory must not run when procguard fails")
 
 		require.True(t, svc.tryLockProvider("costco"))
 		svc.unlockProvider("costco")
@@ -2067,6 +2072,7 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 
 	t.Run("live multi-sync holds serve:sync procguard and releases all locks on CancelSync", func(t *testing.T) {
 		started := make(chan struct{}, 1)
+		var amazonFactoryCalled atomic.Bool
 		svc := NewSyncService(cfg, sharedClients, nil, testLogger(), map[string]ProviderFactory{
 			"costco": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
 				started <- struct{}{}
@@ -2074,12 +2080,17 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 				return nil, ctx.Err()
 			},
 			"amazon": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
-				t.Fatal("unrelated provider factory must not run while procguard is held")
-				return nil, nil
+				amazonFactoryCalled.Store(true)
+				return nil, errors.New("unexpected amazon factory call")
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
 		}))
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = svc.Shutdown(ctx)
+		})
 
 		jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
 		require.NoError(t, err)
@@ -2098,6 +2109,7 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 		require.ErrorIs(t, conflictErr, ErrSyncAlreadyRunning)
 		require.ErrorIs(t, conflictErr, procguard.ErrLocked)
 		assert.Contains(t, conflictErr.Error(), "serve:sync")
+		assert.False(t, amazonFactoryCalled.Load(), "unrelated provider factory must not run while procguard is held")
 
 		// Cancel releases procguard and all provider locks.
 		require.NoError(t, svc.CancelSync(jobID))
@@ -2134,6 +2146,11 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{HasCostco: true}, nil
 		}))
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = svc.Shutdown(ctx)
+		})
 
 		jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
 		require.NoError(t, err)
@@ -2563,6 +2580,11 @@ func TestSyncService_AllocateJobIDMonotonicAndDisjointDryRunsNeverCollide(t *tes
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
 		}))
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = svc.Shutdown(ctx)
+		})
 
 		// Force both calls onto the same synthetic wall-clock floor to prove monotonic separation.
 		svc.jobsMutex.Lock()
