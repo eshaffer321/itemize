@@ -25,17 +25,9 @@ func RunLearnWithConfig(ctx context.Context, cfg *config.Config, logger *slog.Lo
 	if err != nil {
 		return err
 	}
-	rules, err := clients.CompileCategorizerRules(cfg.Categorizer.Rules)
+	svc, err := learnsvc.NewService(monarchClient, store, cfg, logger)
 	if err != nil {
-		return fmt.Errorf("invalid categorizer rules: %w", err)
-	}
-
-	svc := &learnsvc.Service{
-		Monarch:  clients.NewMonarchAdapter(monarchClient, clients.MonarchAdapterOptions{Logger: logger}),
-		Store:    store,
-		Rules:    rules,
-		Excluded: cfg.Categorizer.ExcludeCategories,
-		Logger:   logger,
+		return err
 	}
 	return RunLearnCommand(ctx, LearnDeps{Service: svc, Logger: logger}, args, in, out)
 }

@@ -219,8 +219,9 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		monarchClient = serviceClients.Monarch
 	}
 
-	// Build optional server dependencies so status, doctor, providers, and
-	// categories stay mounted and Monarch-only routes work without an LLM key.
+	// Build optional server dependencies so status, doctor, providers,
+	// categories, undo, and learn stay mounted and Monarch-only routes work
+	// without an LLM key.
 	serverOpts := []api.ServerOption{
 		api.WithAppConfig(cfg),
 	}
@@ -231,8 +232,9 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		serverOpts = append(serverOpts, api.WithTargetDiscovery(deps.discoverTargets))
 	}
 	if deps.newMonarch != nil {
-		// Resolve Monarch lazily on demand for /api/categories without mounting
-		// the wider /api/transactions surface when full client init failed.
+		// Resolve Monarch lazily on demand for /api/categories, /api/undo/*, and
+		// /api/learn without mounting the wider /api/transactions surface when full
+		// client init failed.
 		serverOpts = append(serverOpts, api.WithMonarchProvider(func() (*monarch.Client, error) {
 			return deps.newMonarch(cfg, rootLogger)
 		}))

@@ -12,6 +12,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	domain "github.com/eshaffer321/itemize/internal/domain/learn"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -611,4 +612,103 @@ func TestPlan_QueryTransactionsMonarchAuthWrapped(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, clients.ErrMonarchAuth)
 	assert.True(t, clients.IsMonarchAuthError(err))
+}
+
+func TestPlan_PerOrderMonarchAuthErrorFailsLoudly(t *testing.T) {
+	t.Run("fallback GetTransaction auth rejection returns ErrMonarchAuth", func(t *testing.T) {
+		f, repo := newFake(), storage.NewMockRepository()
+		saveRec(t, repo, "o1", "t-missing-from-batch", "groc", 24*time.Hour, "Dog Food")
+		f.errs["t-missing-from-batch"] = errors.New("not authenticated")
+
+		_, err := newSvc(f, repo).Plan(context.Background(), Options{Days: 30})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, clients.ErrMonarchAuth)
+	})
+
+	t.Run("GetSplits auth rejection returns ErrMonarchAuth", func(t *testing.T) {
+		f, repo := newFake(), storage.NewMockRepository()
+		require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+			OrderID: "s1", Provider: "costco", TransactionID: "t1", Status: "success",
+			ProcessedAt: time.Now().Add(-time.Hour),
+			Splits:      []storage.SplitDetail{{CategoryID: "groc", Amount: -10, Notes: "Groceries:\n- Apples $10.00"}},
+		}))
+		setTx(f, "t1", "", func(d *monarch.TransactionDetails) { d.HasSplits = true; d.Category = nil })
+		f.splitsErr = monarch.ErrNotAuthenticated
+
+		_, err := newSvc(f, repo).Plan(context.Background(), Options{Days: 30})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, clients.ErrMonarchAuth)
+	})
+}
+
+func TestProject_SanitizesSkipDetailAndHandlesNilPlan(t *testing.T) {
+	nilProj := Project(nil, ApplyResult{})
+	assert.Zero(t, nilProj.Summary.RecordsScanned)
+	assert.NotNil(t, nilProj.Proposals)
+	assert.NotNil(t, nilProj.Skips)
+	assert.NotNil(t, nilProj.Summary.SkipCounts)
+
+	processedAt := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
+	proj := Project(&Plan{
+		RecordsScanned: 2,
+		Proposals: []domain.Proposal{{
+			ItemName:        "Dog Food",
+			CacheKey:        "dog food",
+			OldCategoryID:   "cat-groc",
+			OldCategoryName: "Groceries",
+			NewCategoryID:   "cat-pets",
+			NewCategoryName: "Pets",
+			OrderID:         "ORD-1",
+			Provider:        "walmart",
+			ProcessedAt:     processedAt,
+		}},
+		Skips: []domain.Skip{{
+			OrderID:  "ORD-2",
+			Provider: "walmart",
+			Reason:   domain.SkipFetchFailed,
+			Detail:   "request failed with session_id=secret999 token=tok123",
+		}},
+	}, ApplyResult{Written: 1, Preserved: 0})
+
+	assert.Equal(t, 2, proj.Summary.RecordsScanned)
+	assert.Equal(t, 1, proj.Summary.Proposals)
+	assert.Equal(t, 1, proj.Summary.Skipped)
+	assert.Equal(t, 1, proj.Summary.Applied)
+	assert.Equal(t, 1, proj.Summary.SkipCounts[string(domain.SkipFetchFailed)])
+	require.Len(t, proj.Proposals, 1)
+	assert.Equal(t, "2026-11-20T10:00:00Z", proj.Proposals[0].ProcessedAt)
+	require.Len(t, proj.Skips, 1)
+	assert.NotContains(t, proj.Skips[0].Detail, "secret999")
+	assert.NotContains(t, proj.Skips[0].Detail, "tok123")
+	assert.Contains(t, proj.Skips[0].Detail, "session_id=[redacted]")
+	assert.Contains(t, proj.Skips[0].Detail, "token=[redacted]")
+}
+
+func TestNewService(t *testing.T) {
+	store := storage.NewMockRepository()
+
+	svc, err := NewService(&monarch.Client{}, store, &config.Config{
+		Categorizer: config.CategorizerConfig{
+			Rules:             []config.CategorizationRule{{Exact: "Milk", Category: "Groceries"}},
+			ExcludeCategories: []string{"Uncategorized"},
+		},
+	}, nil)
+	require.NoError(t, err)
+	assert.NotNil(t, svc.Monarch)
+	assert.Equal(t, store, svc.Store)
+	assert.Len(t, svc.Rules, 1)
+	assert.Equal(t, []string{"Uncategorized"}, svc.Excluded)
+
+	nilCfgSvc, err := NewService(&monarch.Client{}, store, nil, nil)
+	require.NoError(t, err)
+	assert.Empty(t, nilCfgSvc.Rules)
+	assert.Empty(t, nilCfgSvc.Excluded)
+
+	_, err = NewService(&monarch.Client{}, store, &config.Config{
+		Categorizer: config.CategorizerConfig{
+			Rules: []config.CategorizationRule{{Regex: "[unclosed", Category: "Groceries"}},
+		},
+	}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid categorizer rules")
 }

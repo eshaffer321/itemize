@@ -20,8 +20,11 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	domainlearn "github.com/eshaffer321/itemize/internal/domain/learn"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 // =============================================================================
@@ -1286,4 +1289,368 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 	openEnd, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
 	require.NoError(t, err)
 	assert.Empty(t, openEnd)
+}
+
+type integMonarchCatSvc struct {
+	monarch.TransactionCategoryService
+	cats []*monarch.TransactionCategory
+}
+
+func (s *integMonarchCatSvc) List(context.Context) ([]*monarch.TransactionCategory, error) {
+	return s.cats, nil
+}
+
+type integMonarchQueryBuilder struct {
+	monarch.TransactionQueryBuilder
+	txns []*monarch.Transaction
+}
+
+func (b *integMonarchQueryBuilder) Between(time.Time, time.Time) monarch.TransactionQueryBuilder {
+	return b
+}
+func (b *integMonarchQueryBuilder) Limit(int) monarch.TransactionQueryBuilder  { return b }
+func (b *integMonarchQueryBuilder) Offset(int) monarch.TransactionQueryBuilder { return b }
+func (b *integMonarchQueryBuilder) Execute(context.Context) (*monarch.TransactionList, error) {
+	return &monarch.TransactionList{Transactions: b.txns, TotalCount: len(b.txns)}, nil
+}
+
+type integMonarchTxSvc struct {
+	monarch.TransactionService
+	cats   []*monarch.TransactionCategory
+	txns   map[string]*monarch.Transaction
+	splits map[string][]*monarch.TransactionSplit
+}
+
+func (s *integMonarchTxSvc) Categories() monarch.TransactionCategoryService {
+	return &integMonarchCatSvc{cats: s.cats}
+}
+
+func (s *integMonarchTxSvc) Query() monarch.TransactionQueryBuilder {
+	out := make([]*monarch.Transaction, 0, len(s.txns))
+	for _, tx := range s.txns {
+		out = append(out, tx)
+	}
+	return &integMonarchQueryBuilder{txns: out}
+}
+
+func (s *integMonarchTxSvc) Get(_ context.Context, id string) (*monarch.TransactionDetails, error) {
+	tx, ok := s.txns[id]
+	if !ok {
+		return nil, monarch.ErrNotFound
+	}
+	cp := *tx
+	return &monarch.TransactionDetails{Transaction: &cp}, nil
+}
+
+func (s *integMonarchTxSvc) GetSplits(_ context.Context, id string) ([]*monarch.TransactionSplit, error) {
+	return append([]*monarch.TransactionSplit(nil), s.splits[id]...), nil
+}
+
+func (s *integMonarchTxSvc) Update(_ context.Context, id string, params *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
+	tx, ok := s.txns[id]
+	if !ok {
+		return nil, monarch.ErrNotFound
+	}
+	if params.CategoryID != nil {
+		tx.Category = &monarch.TransactionCategory{ID: *params.CategoryID}
+	}
+	if params.Notes != nil {
+		tx.Notes = *params.Notes
+	}
+	if params.NeedsReview != nil {
+		tx.NeedsReview = *params.NeedsReview
+	}
+	return tx, nil
+}
+
+func (s *integMonarchTxSvc) UpdateSplits(_ context.Context, id string, splits []*monarch.TransactionSplit) error {
+	s.splits[id] = splits
+	return nil
+}
+
+type integMonarchTagSvc struct {
+	monarch.TagService
+	txns map[string]*monarch.Transaction
+}
+
+func (s *integMonarchTagSvc) SetTransactionTags(_ context.Context, id string, tagIDs ...string) error {
+	tx, ok := s.txns[id]
+	if !ok {
+		return monarch.ErrNotFound
+	}
+	tx.Tags = nil
+	for _, tid := range tagIDs {
+		tx.Tags = append(tx.Tags, &monarch.Tag{ID: tid, Name: tid})
+	}
+	return nil
+}
+
+func TestIntegration_UndoAndLearnEndpoints(t *testing.T) {
+	testenv.Isolate(t)
+	dbPath := filepath.Join(t.TempDir(), "undo_learn.db")
+	store, err := storage.NewStorage(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// 1. Seed a normal Costco split order with a pre-mutation snapshot.
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:       "ORD-COSTCO-1",
+		Provider:      "costco",
+		TransactionID: "TXN-C1",
+		OrderDate:     now.AddDate(0, 0, -2),
+		ProcessedAt:   now.Add(-2 * time.Hour),
+		OrderTotal:    72.50,
+		Status:        "success",
+		CategoryID:    "cat-groc",
+		CategoryName:  "Groceries",
+		Items:         []storage.OrderItem{{Name: "Organic Milk"}},
+	}))
+	require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		OrderID:              "ORD-COSTCO-1",
+		TransactionID:        "TXN-C1",
+		Role:                 storage.SnapshotRoleMatched,
+		WasSplit:             true,
+		OriginalAmount:       -72.50,
+		OriginalDate:         now.AddDate(0, 0, -2).Format("2006-01-02"),
+		OriginalMerchantName: "COSTCO",
+		OriginalCategoryID:   "cat-uncat",
+		OriginalCategoryName: "Uncategorized",
+		OriginalNotes:        "orig note",
+		OriginalNeedsReview:  true,
+		OriginalTagIDs:       []string{"tag-orig"},
+		CapturedAt:           now.Add(-2 * time.Hour),
+	}))
+
+	// 2. Seed an Amazon refund-group member order whose snapshot lives under refund_group_id.
+	const groupID = "amazon-refund-group:114-A+114-B"
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:              "114-A",
+		Provider:             "amazon",
+		TransactionID:        "TXN-REF-1",
+		OrderDate:            now.AddDate(0, 0, -3),
+		ProcessedAt:          now.Add(-3 * time.Hour),
+		OrderTotal:           19.99,
+		Status:               "success",
+		MatchDiagnosticsJSON: `{"refund_group_id":"amazon-refund-group:114-A+114-B","member_order_ids":["114-A","114-B"]}`,
+	}))
+	require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+		OrderID:              groupID,
+		TransactionID:        "TXN-REF-1",
+		Role:                 storage.SnapshotRoleRefund,
+		OriginalAmount:       19.99,
+		OriginalDate:         now.AddDate(0, 0, -3).Format("2006-01-02"),
+		OriginalMerchantName: "Amazon",
+		OriginalCategoryID:   "cat-shop",
+		OriginalCategoryName: "Shopping",
+		OriginalTagIDs:       []string{},
+		CapturedAt:           now.Add(-3 * time.Hour),
+	}))
+
+	// 3. Seed Walmart orders for POST /api/learn (one learnable, one protected by user override).
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:       "ORD-WMT-LEARN",
+		Provider:      "walmart",
+		TransactionID: "TXN-W1",
+		OrderDate:     now.AddDate(0, 0, -1),
+		ProcessedAt:   now.Add(-time.Hour),
+		OrderTotal:    18.00,
+		Status:        "success",
+		CategoryID:    "cat-groc",
+		CategoryName:  "Groceries",
+		Items:         []storage.OrderItem{{Name: "Dog Treats"}},
+	}))
+	require.NoError(t, store.SaveRecord(&storage.ProcessingRecord{
+		OrderID:       "ORD-WMT-USER",
+		Provider:      "walmart",
+		TransactionID: "TXN-W2",
+		OrderDate:     now.AddDate(0, 0, -1),
+		ProcessedAt:   now.Add(-90 * time.Minute),
+		OrderTotal:    12.00,
+		Status:        "success",
+		CategoryID:    "cat-groc",
+		CategoryName:  "Groceries",
+		Items:         []storage.OrderItem{{Name: "Dish Soap"}},
+	}))
+	require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     domainlearn.NormalizeKey("Dish Soap"),
+		ItemName:     "Dish Soap",
+		CategoryID:   "cat-home",
+		CategoryName: "Household",
+		Source:       storage.CacheSourceUser,
+	}))
+
+	txns := map[string]*monarch.Transaction{
+		"TXN-C1": {
+			ID:          "TXN-C1",
+			Amount:      -72.50,
+			Date:        monarch.Date{Time: now.AddDate(0, 0, -2)},
+			Merchant:    &monarch.Merchant{Name: "COSTCO"},
+			Category:    &monarch.TransactionCategory{ID: "cat-groc", Name: "Groceries"},
+			Notes:       "split by itemize",
+			NeedsReview: false,
+			Tags:        []*monarch.Tag{{ID: "tag-orig", Name: "Orig"}, {ID: "sync-tag", Name: "itemize"}},
+		},
+		"TXN-W1": {
+			ID:       "TXN-W1",
+			Amount:   -18.00,
+			Date:     monarch.Date{Time: now.AddDate(0, 0, -1)},
+			Category: &monarch.TransactionCategory{ID: "cat-pets", Name: "Pets"},
+		},
+		"TXN-W2": {
+			ID:       "TXN-W2",
+			Amount:   -12.00,
+			Date:     monarch.Date{Time: now.AddDate(0, 0, -1)},
+			Category: &monarch.TransactionCategory{ID: "cat-pets", Name: "Pets"},
+		},
+	}
+	txSvc := &integMonarchTxSvc{
+		cats: []*monarch.TransactionCategory{
+			{ID: "cat-uncat", Name: "Uncategorized", Group: &monarch.CategoryGroup{Type: "expense"}},
+			{ID: "cat-groc", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}},
+			{ID: "cat-pets", Name: "Pets", Group: &monarch.CategoryGroup{Type: "expense"}},
+			{ID: "cat-home", Name: "Household", Group: &monarch.CategoryGroup{Type: "expense"}},
+		},
+		txns: txns,
+		splits: map[string][]*monarch.TransactionSplit{
+			"TXN-C1": {{ID: "sp-1", Amount: -50.00}, {ID: "sp-2", Amount: -22.50}},
+		},
+	}
+	mClient := &monarch.Client{
+		Transactions: txSvc,
+		Tags:         &integMonarchTagSvc{txns: txns},
+	}
+
+	appCfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+	server := api.NewServer(
+		api.DefaultConfig(),
+		store,
+		nil,
+		nil,
+		nil,
+		api.WithAppConfig(appCfg),
+		api.WithMonarchProvider(func() (*monarch.Client, error) { return mClient, nil }),
+	)
+	ts := httptest.NewServer(server.Router())
+	t.Cleanup(ts.Close)
+
+	postJSON := func(path, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		return resp
+	}
+
+	// A. Amazon refund-group snapshot inspection resolves group snapshots from real SQLite.
+	snapResp, err := http.Get(ts.URL + "/api/undo/snapshots/114-A")
+	require.NoError(t, err)
+	defer snapResp.Body.Close()
+	require.Equal(t, http.StatusOK, snapResp.StatusCode)
+	var snapBody dto.UndoSnapshotsResponse
+	require.NoError(t, json.NewDecoder(snapResp.Body).Decode(&snapBody))
+	assert.Equal(t, "114-A", snapBody.OrderID)
+	assert.Equal(t, groupID, snapBody.SnapshotOrderID)
+	assert.Equal(t, []string{"114-A", "114-B"}, snapBody.RelatedOrderIDs)
+	assert.True(t, snapBody.HasSnapshots)
+	require.Len(t, snapBody.Snapshots, 1)
+	assert.Equal(t, "TXN-REF-1", snapBody.Snapshots[0].TransactionID)
+
+	// B. Cross-process procguard lock contention: hold "walmart" lock and test plan, dry_run, and live apply.
+	extLock, err := procguard.TryAcquire(dbPath, "walmart")
+	require.NoError(t, err)
+	defer extLock.Release()
+
+	// Live POST /api/undo -> 409 undo_conflict naming "walmart".
+	lockResp := postJSON("/api/undo", `{"order_id":"ORD-COSTCO-1"}`)
+	defer lockResp.Body.Close()
+	require.Equal(t, http.StatusConflict, lockResp.StatusCode)
+	var lockErr dto.APIError
+	require.NoError(t, json.NewDecoder(lockResp.Body).Decode(&lockErr))
+	assert.Equal(t, dto.ErrCodeUndoConflict, lockErr.Code)
+	assert.Contains(t, lockErr.Message, "walmart")
+
+	// GET /api/undo/plan succeeds 200 while locked and leaks no UpdateParams or cookies.
+	planResp, err := http.Get(ts.URL + "/api/undo/plan?order_id=ORD-COSTCO-1")
+	require.NoError(t, err)
+	defer planResp.Body.Close()
+	require.Equal(t, http.StatusOK, planResp.StatusCode)
+	planRaw, err := io.ReadAll(planResp.Body)
+	require.NoError(t, err)
+	assert.NotContains(t, string(planRaw), "UpdateParams")
+	assert.NotContains(t, string(planRaw), "session_id=")
+	var planBody dto.UndoPlanResponse
+	require.NoError(t, json.Unmarshal(planRaw, &planBody))
+	assert.Equal(t, "ORD-COSTCO-1", planBody.OrderID)
+	require.Len(t, planBody.Actions, 1)
+	assert.True(t, planBody.Actions[0].NeedUnsplit)
+
+	// POST /api/undo with dry_run: true succeeds 200 while locked.
+	dryUndoResp := postJSON("/api/undo", `{"order_id":"ORD-COSTCO-1","dry_run":true}`)
+	defer dryUndoResp.Body.Close()
+	require.Equal(t, http.StatusOK, dryUndoResp.StatusCode)
+	var dryUndoBody dto.UndoResponse
+	require.NoError(t, json.NewDecoder(dryUndoResp.Body).Decode(&dryUndoBody))
+	assert.True(t, dryUndoBody.DryRun)
+	assert.Equal(t, "ORD-COSTCO-1", dryUndoBody.OrderID)
+	assert.False(t, dryUndoBody.LocalStateReset)
+
+	// Release lock -> live POST /api/undo succeeds 200 and updates real SQLite to reverted.
+	extLock.Release()
+	applyUndoResp := postJSON("/api/undo", `{"order_id":"ORD-COSTCO-1"}`)
+	defer applyUndoResp.Body.Close()
+	require.Equal(t, http.StatusOK, applyUndoResp.StatusCode)
+	var applyUndoBody dto.UndoResponse
+	require.NoError(t, json.NewDecoder(applyUndoResp.Body).Decode(&applyUndoBody))
+	assert.False(t, applyUndoBody.DryRun)
+	assert.Equal(t, 1, applyUndoBody.TransactionsRestored)
+	assert.Equal(t, 1, applyUndoBody.TransactionsUnsplit)
+	assert.True(t, applyUndoBody.LocalStateReset)
+	assert.Empty(t, txSvc.splits["TXN-C1"])
+	assert.Equal(t, "cat-uncat", txns["TXN-C1"].Category.ID)
+
+	recAfter, err := store.GetRecord("ORD-COSTCO-1")
+	require.NoError(t, err)
+	require.NotNil(t, recAfter)
+	assert.Equal(t, "reverted", recAfter.Status)
+
+	// C. POST /api/learn dry-run leaves cache empty; live run persists "learned" and preserves "user".
+	dryLearnResp := postJSON("/api/learn", `{"days":7,"provider":"walmart","dry_run":true}`)
+	defer dryLearnResp.Body.Close()
+	require.Equal(t, http.StatusOK, dryLearnResp.StatusCode)
+	var dryLearnBody dto.LearnResponse
+	require.NoError(t, json.NewDecoder(dryLearnResp.Body).Decode(&dryLearnBody))
+	assert.True(t, dryLearnBody.DryRun)
+	assert.Equal(t, 1, dryLearnBody.Summary.Proposals)
+	assert.Equal(t, 0, dryLearnBody.Summary.Applied)
+	assert.Equal(t, 1, dryLearnBody.Summary.SkipCounts[string(domainlearn.SkipManualOverride)])
+
+	cachedBefore, err := store.PeekCachedCategory(domainlearn.NormalizeKey("Dog Treats"))
+	require.NoError(t, err)
+	assert.Nil(t, cachedBefore)
+
+	liveLearnResp := postJSON("/api/learn", `{"days":7,"provider":"walmart"}`)
+	defer liveLearnResp.Body.Close()
+	require.Equal(t, http.StatusOK, liveLearnResp.StatusCode)
+	var liveLearnBody dto.LearnResponse
+	require.NoError(t, json.NewDecoder(liveLearnResp.Body).Decode(&liveLearnBody))
+	assert.False(t, liveLearnBody.DryRun)
+	assert.Equal(t, 1, liveLearnBody.Summary.Applied)
+
+	learnedEntry, err := store.PeekCachedCategory(domainlearn.NormalizeKey("Dog Treats"))
+	require.NoError(t, err)
+	require.NotNil(t, learnedEntry)
+	assert.Equal(t, "cat-pets", learnedEntry.CategoryID)
+	assert.Equal(t, storage.CacheSourceLearned, learnedEntry.Source)
+
+	userEntry, err := store.PeekCachedCategory(domainlearn.NormalizeKey("Dish Soap"))
+	require.NoError(t, err)
+	require.NotNil(t, userEntry)
+	assert.Equal(t, "cat-home", userEntry.CategoryID)
+	assert.Equal(t, storage.CacheSourceUser, userEntry.Source)
 }

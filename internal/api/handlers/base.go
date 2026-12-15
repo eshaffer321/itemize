@@ -1,18 +1,25 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
+	"github.com/go-chi/chi/v5"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
+
+const maxJSONRequestBytes = 64 << 10
 
 // MonarchProvider lazily resolves a Monarch client on demand so Monarch-only
 // endpoints work without an LLM key and pick up newly connected credentials
@@ -116,4 +123,68 @@ func ParseStrictBoolParam(r *http.Request, name string, defaultVal bool) (bool, 
 		return defaultVal, nil
 	}
 	return strconv.ParseBool(val)
+}
+
+// resolveMonarchClient resolves a Monarch client from provider, writing the
+// standard 503 (unconfigured/unavailable) or 502 monarch_auth_failed error on
+// failure.
+func (b *Base) resolveMonarchClient(w http.ResponseWriter, provider MonarchProvider) (*monarch.Client, bool) {
+	if provider == nil {
+		b.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch is not configured"))
+		return nil, false
+	}
+	mClient, err := provider()
+	if err != nil {
+		if errors.Is(err, clients.ErrMonarchNotConfigured) {
+			b.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch is not configured"))
+			return nil, false
+		}
+		if clients.IsRawMonarchAuthError(err) {
+			b.writeMonarchError(w, err, "")
+			return nil, false
+		}
+		b.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch client is unavailable"))
+		return nil, false
+	}
+	if mClient == nil {
+		b.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("Monarch is not configured"))
+		return nil, false
+	}
+	return mClient, true
+}
+
+// writeMonarchError maps an upstream Monarch failure to 502 monarch_auth_failed
+// on auth rejection or 502 bad_gateway with a sanitized fallback message.
+func (b *Base) writeMonarchError(w http.ResponseWriter, err error, fallbackMessage string) {
+	if clients.IsRawMonarchAuthError(err) {
+		b.WriteError(w, http.StatusBadGateway, dto.MonarchAuthFailedError(""))
+		return
+	}
+	b.WriteError(w, http.StatusBadGateway, dto.BadGatewayError(fallbackMessage))
+}
+
+// handleMonarchError writes the standard 502 response and returns true when err
+// represents a Monarch auth, upstream, or request-timeout failure.
+func (b *Base) handleMonarchError(w http.ResponseWriter, err error, fallbackMessage string) bool {
+	if clients.IsRawMonarchAuthError(err) || errors.Is(err, clients.ErrMonarchUpstream) || errors.Is(err, context.DeadlineExceeded) {
+		b.writeMonarchError(w, err, fallbackMessage)
+		return true
+	}
+	return false
+}
+
+// decodePathParam extracts a chi URL parameter and percent-unescapes it when
+// chi routed on r.URL.RawPath (for example, percent-encoded colons in
+// "homedepot-refund%3AWN123456"). When RawPath is empty, chi already routed on
+// decoded r.URL.Path, so unescaping again would double-decode literal '%' signs.
+func decodePathParam(r *http.Request, key string) (string, bool) {
+	val := chi.URLParam(r, key)
+	if r.URL != nil && r.URL.RawPath != "" {
+		unescaped, err := url.PathUnescape(val)
+		if err != nil {
+			return "", false
+		}
+		return unescaped, true
+	}
+	return val, true
 }

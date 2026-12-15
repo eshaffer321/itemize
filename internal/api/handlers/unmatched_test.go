@@ -267,7 +267,7 @@ func TestUnmatchedHandler_Dismiss(t *testing.T) {
 		}
 
 		// Oversized body (>64KiB) -> 413
-		oversized := `{"reason":"` + strings.Repeat("a", maxUnmatchedRequestBytes+1024) + `"}`
+		oversized := `{"reason":"` + strings.Repeat("a", maxJSONRequestBytes+1024) + `"}`
 		recTooBig := serveDismissRoute(h, "/api/unmatched/ORD-1/dismiss", "application/json", oversized)
 		assert.Equal(t, http.StatusRequestEntityTooLarge, recTooBig.Code)
 		var bigErr dto.APIError
@@ -422,7 +422,7 @@ func TestUnmatchedHandler_Clear(t *testing.T) {
 		h.Clear(rec415, req415)
 		assert.Equal(t, http.StatusUnsupportedMediaType, rec415.Code)
 
-		req413 := httptest.NewRequest(http.MethodPost, "/api/unmatched/clear", strings.NewReader(`{"reason":"`+strings.Repeat("x", maxUnmatchedRequestBytes+1024)+`"}`))
+		req413 := httptest.NewRequest(http.MethodPost, "/api/unmatched/clear", strings.NewReader(`{"reason":"`+strings.Repeat("x", maxJSONRequestBytes+1024)+`"}`))
 		req413.Header.Set("Content-Type", "application/json")
 		rec413 := httptest.NewRecorder()
 		h.Clear(rec413, req413)

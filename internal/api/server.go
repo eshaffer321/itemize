@@ -294,15 +294,15 @@ func (s *Server) setupMiddleware() {
 }
 
 // requiresSameSiteAdmission reports whether a GET request triggers live
-// authenticated upstream calls (GET /api/doctor?offline=false or
-// GET /api/categories), requiring the same Origin / Fetch Metadata admission
-// as state-changing HTTP methods.
+// authenticated upstream calls (GET /api/doctor?offline=false,
+// GET /api/categories, or GET /api/undo/plan), requiring the same Origin /
+// Fetch Metadata admission as state-changing HTTP methods.
 func requiresSameSiteAdmission(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
 	switch r.URL.Path {
-	case "/api/categories":
+	case "/api/categories", "/api/undo/plan":
 		return true
 	case "/api/doctor":
 		offline, err := handlers.ParseStrictBoolParam(r, "offline", true)
@@ -454,6 +454,16 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	r.Post("/unmatched/clear", unmatchedHandler.Clear)
 	r.Post("/unmatched/{orderId}/dismiss", unmatchedHandler.Dismiss)
 
+	// Undo (always mounted; snapshots are offline SQLite, plan/apply require Monarch)
+	undoHandler := handlers.NewUndoHandler(s.repo, s.appConfig, monarchResolver, s.logger)
+	r.Get("/undo/snapshots/{orderId}", undoHandler.Snapshots)
+	r.Get("/undo/plan", undoHandler.Plan)
+	r.Post("/undo", undoHandler.Apply)
+
+	// Learn (always mounted; returns 503 when storage or Monarch is unconfigured)
+	learnHandler := handlers.NewLearnHandler(s.repo, s.appConfig, monarchResolver, s.logger)
+	r.Post("/learn", learnHandler.Run)
+
 	// Ledgers
 	ledgersHandler := handlers.NewLedgersHandler(s.repo)
 	r.Get("/ledgers", ledgersHandler.List)
@@ -572,7 +582,7 @@ func apiRouteGroup(path string) string {
 	segment, _, _ := strings.Cut(trimmed, "/")
 	switch segment {
 	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions",
-		"status", "doctor", "providers", "categories", "unmatched":
+		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn":
 		return segment
 	default:
 		return "other"

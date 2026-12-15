@@ -130,14 +130,12 @@ func parseUndoArgs(args []string) (undoParsedArgs, error) {
 	if len(posArgs) == 1 {
 		parsed.orderID = strings.TrimSpace(posArgs[0])
 	}
-	if parsed.last && parsed.orderID != "" {
-		return parsed, errors.New("undo: cannot specify both an order ID and -last")
-	}
-	if !parsed.last && parsed.orderID == "" {
-		return parsed, errors.New("undo: order ID or -last is required (run 'itemize undo -h' for usage)")
-	}
-	if parsed.provider != "" && !parsed.last {
-		return parsed, errors.New("undo: -provider can only be used with -last")
+	if err := undosvc.ValidateOptions(undosvc.Options{
+		OrderID:  parsed.orderID,
+		Last:     parsed.last,
+		Provider: parsed.provider,
+	}); err != nil {
+		return parsed, fmt.Errorf("undo: %w", err)
 	}
 	return parsed, nil
 }
