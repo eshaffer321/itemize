@@ -38,6 +38,10 @@ type CORSConfig struct {
 	// request path. When it returns false, OPTIONS requests fall through to the
 	// router (404, or 401 behind auth) instead of a CORS 204 with allow headers.
 	RouteExists func(r *http.Request) bool
+	// RequireSameSiteOrigin optionally flags safe-method requests (such as
+	// GET /api/doctor?offline=false) that trigger upstream probes or credential
+	// refreshes so they pass the same Origin / Fetch Metadata check as unsafe methods.
+	RequireSameSiteOrigin func(r *http.Request) bool
 }
 
 // DefaultCORSConfig returns sensible defaults for local development.
@@ -187,7 +191,7 @@ func CORS(cfg CORSConfig) func(http.Handler) http.Handler {
 				return
 			}
 
-			if !isSafeMethod(r.Method) {
+			if !isSafeMethod(r.Method) || (cfg.RequireSameSiteOrigin != nil && cfg.RequireSameSiteOrigin(r)) {
 				isSameOrigin := origin != "" && cfg.SameOrigin != nil && origin == cfg.SameOrigin()
 				if len(origins) > 1 || (len(origins) == 1 && !originAllowed && !isSameOrigin) {
 					dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("cross-origin request forbidden"))

@@ -5,26 +5,25 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/application/status"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
 const (
-	defaultStatusDays   = 30
+	defaultStatusDays   = status.DefaultDays
 	defaultHistoryLimit = 50
 	maxHistoryLimit     = 500
-	defaultRunsLookback = 100
 )
 
 // StatusRepository is the subset of storage.Repository used by `itemize status`
 // and `itemize history`. Both commands run completely offline against SQLite.
 type StatusRepository interface {
-	storage.OrderRepository
-	storage.SyncRunRepository
+	status.Repository
 }
 
 // StatusFlags holds parsed CLI flags for `itemize status`.
@@ -67,31 +66,10 @@ type StatusCounts struct {
 }
 
 // ProviderRunStatus captures the most recent sync run for a provider.
-type ProviderRunStatus struct {
-	Provider        string `json:"provider"`
-	RunID           int64  `json:"run_id"`
-	StartedAt       string `json:"started_at"`
-	CompletedAt     string `json:"completed_at,omitempty"`
-	Status          string `json:"status"`
-	DryRun          bool   `json:"dry_run"`
-	OrdersFound     int    `json:"orders_found"`
-	OrdersProcessed int    `json:"orders_processed"`
-	OrdersSkipped   int    `json:"orders_skipped"`
-	OrdersErrored   int    `json:"orders_errored"`
-}
+type ProviderRunStatus = status.ProviderRunStatus
 
 // StatusOrderSummary is a concise order row for `itemize status`.
-type StatusOrderSummary struct {
-	OrderID       string  `json:"order_id"`
-	Provider      string  `json:"provider"`
-	OrderDate     string  `json:"order_date"`
-	ProcessedAt   string  `json:"processed_at"`
-	OrderTotal    float64 `json:"order_total"`
-	Status        string  `json:"status"`
-	Reason        string  `json:"reason,omitempty"`
-	TransactionID string  `json:"transaction_id,omitempty"`
-	DryRun        bool    `json:"dry_run,omitempty"`
-}
+type StatusOrderSummary = status.FormattedOrderSummary
 
 // HistoryReport is the structured payload for `itemize history -json`.
 type HistoryReport struct {
@@ -231,58 +209,25 @@ func RunStatusCommand(repo StatusRepository, flags StatusFlags, out io.Writer) e
 		return renderOrderDetail(repo, flags.OrderID, flags.JSON, out)
 	}
 
-	runs, err := repo.ListSyncRuns(defaultRunsLookback)
-	if err != nil {
-		return fmt.Errorf("list sync runs: %w", err)
-	}
-
-	pendingRes, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  providerKey(flags.Provider),
-		Status:    "pending",
-		DaysBack:  flags.Days,
-		Limit:     maxHistoryLimit,
-		OrderBy:   "date",
-		OrderDesc: true,
+	built, err := status.Build(repo, status.Options{
+		Provider: flags.Provider,
+		Days:     flags.Days,
 	})
 	if err != nil {
-		return fmt.Errorf("list pending orders: %w", err)
-	}
-
-	provisionalRes, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  providerKey(flags.Provider),
-		Status:    "provisional",
-		DaysBack:  flags.Days,
-		Limit:     maxHistoryLimit,
-		OrderBy:   "date",
-		OrderDesc: true,
-	})
-	if err != nil {
-		return fmt.Errorf("list provisional orders: %w", err)
-	}
-
-	failedRes, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  providerKey(flags.Provider),
-		Status:    "failed",
-		DaysBack:  flags.Days,
-		Limit:     maxHistoryLimit,
-		OrderBy:   "processed_at",
-		OrderDesc: true,
-	})
-	if err != nil {
-		return fmt.Errorf("list failed orders: %w", err)
+		return err
 	}
 
 	report := StatusReport{
-		Provider:          flags.Provider,
-		Days:              flags.Days,
-		LastRuns:          latestRunsByProvider(runs, flags.Provider),
-		PendingOrders:     toStatusOrderSummaries(pendingRes.Orders),
-		ProvisionalOrders: toStatusOrderSummaries(provisionalRes.Orders),
-		FailedOrders:      toStatusOrderSummaries(failedRes.Orders),
+		Provider:          built.Provider,
+		Days:              built.Days,
+		LastRuns:          built.LastRuns,
+		PendingOrders:     status.FormatOrderSummaries(built.PendingOrders, formatTimestamp, nil),
+		ProvisionalOrders: status.FormatOrderSummaries(built.ProvisionalOrders, formatTimestamp, nil),
+		FailedOrders:      status.FormatOrderSummaries(built.FailedOrders, formatTimestamp, nil),
 		Counts: StatusCounts{
-			Pending:     pendingRes.TotalCount,
-			Provisional: provisionalRes.TotalCount,
-			Failed:      failedRes.TotalCount,
+			Pending:     built.Counts.Pending,
+			Provisional: built.Counts.Provisional,
+			Failed:      built.Counts.Failed,
 		},
 	}
 
@@ -303,7 +248,7 @@ func RunHistoryCommand(repo StatusRepository, flags HistoryFlags, out io.Writer)
 	}
 
 	res, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  providerKey(flags.Provider),
+		Provider:  targets.NormalizeProviderKey(flags.Provider),
 		Status:    flags.Status,
 		Search:    flags.Search,
 		DaysBack:  flags.Days,
@@ -320,7 +265,7 @@ func RunHistoryCommand(repo StatusRepository, flags HistoryFlags, out io.Writer)
 		orders = append(orders, HistoryOrderSummary{
 			OrderID:       r.OrderID,
 			Provider:      r.Provider,
-			OrderDate:     formatDate(r.OrderDate),
+			OrderDate:     status.FormatDate(r.OrderDate),
 			ProcessedAt:   formatTimestamp(r.ProcessedAt),
 			OrderTotal:    r.OrderTotal,
 			Status:        r.Status,
@@ -385,79 +330,6 @@ func renderOrderDetail(repo StatusRepository, orderID string, asJSON bool, out i
 	}
 
 	return formatOrderDetail(out, detail)
-}
-
-// providerKey reduces a provider's display name or key to its key: runs are
-// stored as "Home Depot", orders as "homedepot", and -provider accepts either.
-// An empty name stays empty, which means no filter.
-func providerKey(name string) string {
-	return strings.ToLower(strings.ReplaceAll(name, " ", ""))
-}
-
-func latestRunsByProvider(runs []storage.SyncRun, providerFilter string) []ProviderRunStatus {
-	latest := make(map[string]storage.SyncRun)
-	for _, run := range runs {
-		if providerFilter != "" && providerKey(run.Provider) != providerKey(providerFilter) {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(run.Provider))
-		if existing, ok := latest[key]; !ok || isNewerRun(run, existing) {
-			latest[key] = run
-		}
-	}
-
-	keys := make([]string, 0, len(latest))
-	for k := range latest {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	result := make([]ProviderRunStatus, 0, len(keys))
-	for _, k := range keys {
-		r := latest[k]
-		result = append(result, ProviderRunStatus{
-			Provider:        r.Provider,
-			RunID:           r.ID,
-			StartedAt:       r.StartedAt,
-			CompletedAt:     r.CompletedAt,
-			Status:          r.Status,
-			DryRun:          r.DryRun,
-			OrdersFound:     r.OrdersFound,
-			OrdersProcessed: r.OrdersProcessed,
-			OrdersSkipped:   r.OrdersSkipped,
-			OrdersErrored:   r.OrdersErrored,
-		})
-	}
-	return result
-}
-
-func isNewerRun(candidate, existing storage.SyncRun) bool {
-	if candidate.StartedAt != existing.StartedAt {
-		return candidate.StartedAt > existing.StartedAt
-	}
-	return candidate.ID > existing.ID
-}
-
-func toStatusOrderSummaries(records []*storage.ProcessingRecord) []StatusOrderSummary {
-	out := make([]StatusOrderSummary, 0, len(records))
-	for _, r := range records {
-		reason := strings.TrimSpace(r.ErrorMessage)
-		if reason == "" && strings.EqualFold(r.Status, "provisional") {
-			reason = "awaiting Monarch transaction settlement"
-		}
-		out = append(out, StatusOrderSummary{
-			OrderID:       r.OrderID,
-			Provider:      r.Provider,
-			OrderDate:     formatDate(r.OrderDate),
-			ProcessedAt:   formatTimestamp(r.ProcessedAt),
-			OrderTotal:    r.OrderTotal,
-			Status:        r.Status,
-			Reason:        reason,
-			TransactionID: r.TransactionID,
-			DryRun:        r.DryRun,
-		})
-	}
-	return out
 }
 
 // errWriter records the first write error so multi-line renderers propagate
@@ -604,16 +476,16 @@ func renderHistoryReport(out io.Writer, report HistoryReport) error {
 func formatOrderDetail(out io.Writer, detail OrderDetailReport) error {
 	ew := &errWriter{w: out}
 	r := detail.Order
-	status := r.Status
-	if r.DryRun && status != "dry-run" {
-		status += " (dry-run)"
+	orderStatus := r.Status
+	if r.DryRun && orderStatus != "dry-run" {
+		orderStatus += " (dry-run)"
 	}
 
 	_, _ = fmt.Fprintf(ew, "Order %s\n", r.OrderID)
 	_, _ = fmt.Fprintf(ew, "  Provider:     %s\n", r.Provider)
-	_, _ = fmt.Fprintf(ew, "  Status:       %s\n", status)
+	_, _ = fmt.Fprintf(ew, "  Status:       %s\n", orderStatus)
 	if !r.OrderDate.IsZero() {
-		_, _ = fmt.Fprintf(ew, "  Order Date:   %s\n", formatDate(r.OrderDate))
+		_, _ = fmt.Fprintf(ew, "  Order Date:   %s\n", status.FormatDate(r.OrderDate))
 	}
 	if !r.ProcessedAt.IsZero() {
 		_, _ = fmt.Fprintf(ew, "  Processed At: %s\n", formatTimestamp(r.ProcessedAt))
@@ -749,13 +621,6 @@ func writeJSON(out io.Writer, v any) error {
 	enc := json.NewEncoder(out)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
-}
-
-func formatDate(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.Format("2006-01-02")
 }
 
 func formatTimestamp(t time.Time) string {

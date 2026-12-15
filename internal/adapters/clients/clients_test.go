@@ -899,3 +899,9 @@ func TestMonarchShadowAndAuthFailHints(t *testing.T) {
 	assert.Equal(t, MonarchSavedSessionFixHint, MonarchAuthFailHint(MonarchCookieResolution{Source: CredentialSourceAuthStore}, ""))
 	assert.Equal(t, MonarchCookieFixHint, MonarchAuthFailHint(envRes, ""))
 }
+
+func TestErrMissingMonarchCookieWrapsSentinel(t *testing.T) {
+	err := ErrMissingMonarchCookie()
+	require.ErrorIs(t, err, ErrMonarchNotConfigured)
+	assert.Contains(t, err.Error(), "itemize connect monarch")
+}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	learnsvc "github.com/eshaffer321/itemize/internal/application/learn"
+	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/domain/learn"
 )
 
@@ -230,7 +231,7 @@ func buildLearnJSONOutput(flags LearnFlags, plan *learnsvc.Plan, applyRes learns
 				NewCategoryName: p.NewCategoryName,
 				OrderID:         p.OrderID,
 				Provider:        p.Provider,
-				ProcessedAt:     formatUTCTimestamp(p.ProcessedAt),
+				ProcessedAt:     appstatus.FormatRFC3339UTC(p.ProcessedAt),
 			})
 		}
 		skips = make([]LearnSkipJSON, 0, len(plan.Skips))

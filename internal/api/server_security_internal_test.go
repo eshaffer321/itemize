@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -378,4 +382,130 @@ func TestServer_UnauthenticatedSlowBodyClosedOverRealTCP(t *testing.T) {
 			assert.Less(t, time.Since(start), 2*time.Second)
 		})
 	}
+}
+
+// TestServer_SlowOnlineDoctorOverRealTCP proves GET /api/doctor?offline=false
+// extends its per-request write deadline via http.ResponseController so a slow
+// online check hitting its 1s per-check timeout returns structured HTTP 200
+// JSON with a per-check timeout failure rather than getting its TCP connection
+// dropped at a shorter default write timeout.
+func TestServer_SlowOnlineDoctorOverRealTCP(t *testing.T) {
+	srv := newServerWithTimeouts(
+		Config{Host: "127.0.0.1", Port: 0},
+		storage.NewMockRepository(),
+		nil,
+		nil,
+		slog.New(slog.DiscardHandler),
+		routeTimeouts{read: 200 * time.Millisecond, write: 200 * time.Millisecond, transactionsWrite: 400 * time.Millisecond},
+		WithAppConfig(&config.Config{}),
+		WithDoctorDeps(doctor.Deps{
+			CheckMonarch: func(ctx context.Context, _ *config.Config, offline bool) (doctor.MonarchStatus, error) {
+				if offline {
+					return doctor.MonarchStatus{}, errors.New("expected online check")
+				}
+				<-ctx.Done()
+				return doctor.MonarchStatus{}, ctx.Err()
+			},
+		}),
+	)
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- srv.Start() }()
+	require.Eventually(t, func() bool { return srv.BoundAddr() != "" }, 5*time.Second, 10*time.Millisecond)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		require.NoError(t, srv.Shutdown(ctx))
+		require.NoError(t, <-startErr)
+	})
+
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	resp, err := httpClient.Get("http://" + srv.BoundAddr() + "/api/doctor?offline=false&providers=monarch&timeout=1s")
+	require.NoError(t, err, "slow online doctor should not be dropped at the 200ms default write deadline")
+	defer func() { _ = resp.Body.Close() }()
+
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var body dto.DoctorResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+	assert.False(t, body.Offline)
+	assert.Equal(t, "1s", body.Timeout)
+	assert.False(t, body.Healthy)
+	assert.Equal(t, 1, body.Summary.Failed)
+	require.Len(t, body.Checks, 1)
+	assert.Equal(t, "monarch", body.Checks[0].Key)
+	assert.Equal(t, "fail", body.Checks[0].Status)
+	assert.Contains(t, body.Checks[0].Detail, "timed out after 1s")
+}
+
+func TestServer_OnlineDoctorRequiresSameSiteOrAllowedOrigin(t *testing.T) {
+	var onlineCalls int
+	cfg := DefaultConfig()
+	cfg.AllowedOrigins = []string{"http://localhost:3000"}
+	srv := NewServer(
+		cfg,
+		storage.NewMockRepository(),
+		nil,
+		nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)),
+		WithAppConfig(&config.Config{}),
+		WithDoctorDeps(doctor.Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, offline bool) (doctor.MonarchStatus, error) {
+				if !offline {
+					onlineCalls++
+				}
+				return doctor.MonarchStatus{}, nil
+			},
+		}),
+	)
+
+	// 1. Disallowed cross-origin GET /api/doctor?offline=false is rejected with 403 before running probes.
+	reqBadOrigin := httptest.NewRequest(http.MethodGet, "/api/doctor?offline=false&providers=monarch", nil)
+	reqBadOrigin.Host = "127.0.0.1:8085"
+	reqBadOrigin.Header.Set("Origin", "https://evil.example")
+	recBadOrigin := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recBadOrigin, reqBadOrigin)
+	assert.Equal(t, http.StatusForbidden, recBadOrigin.Code)
+	assert.Equal(t, 0, onlineCalls, "disallowed origin must not execute online doctor probes")
+
+	// 2. Cross-site Fetch Metadata without Origin (e.g. <img> / no-cors fetch) is also rejected with 403.
+	reqCrossSite := httptest.NewRequest(http.MethodGet, "/api/doctor?offline=false&providers=monarch", nil)
+	reqCrossSite.Host = "127.0.0.1:8085"
+	reqCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCrossSite := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recCrossSite, reqCrossSite)
+	assert.Equal(t, http.StatusForbidden, recCrossSite.Code)
+	assert.Equal(t, 0, onlineCalls, "cross-site fetch metadata must not execute online doctor probes")
+
+	// 3. Allowlisted Origin is admitted and executes online probes.
+	reqAllowed := httptest.NewRequest(http.MethodGet, "/api/doctor?offline=false&providers=monarch", nil)
+	reqAllowed.Host = "127.0.0.1:8085"
+	reqAllowed.Header.Set("Origin", "http://localhost:3000")
+	recAllowed := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recAllowed, reqAllowed)
+	assert.Equal(t, http.StatusOK, recAllowed.Code)
+	assert.Equal(t, 1, onlineCalls)
+
+	// 4. Default offline GET /api/doctor remains readable without write admission.
+	reqOffline := httptest.NewRequest(http.MethodGet, "/api/doctor?providers=monarch", nil)
+	reqOffline.Host = "127.0.0.1:8085"
+	reqOffline.Header.Set("Sec-Fetch-Site", "cross-site")
+	recOffline := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recOffline, reqOffline)
+	assert.Equal(t, http.StatusOK, recOffline.Code)
+	assert.Equal(t, 1, onlineCalls)
+
+	// 5. GET /api/categories also enforces Origin / Fetch Metadata admission before calling Monarch.
+	reqCatBadOrigin := httptest.NewRequest(http.MethodGet, "/api/categories", nil)
+	reqCatBadOrigin.Host = "127.0.0.1:8085"
+	reqCatBadOrigin.Header.Set("Origin", "https://evil.example")
+	recCatBadOrigin := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recCatBadOrigin, reqCatBadOrigin)
+	assert.Equal(t, http.StatusForbidden, recCatBadOrigin.Code)
+
+	reqCatCrossSite := httptest.NewRequest(http.MethodGet, "/api/categories", nil)
+	reqCatCrossSite.Host = "127.0.0.1:8085"
+	reqCatCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	recCatCrossSite := httptest.NewRecorder()
+	srv.Router().ServeHTTP(recCatCrossSite, reqCatCrossSite)
+	assert.Equal(t, http.StatusForbidden, recCatCrossSite.Code)
 }

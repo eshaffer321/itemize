@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 )
 
@@ -74,7 +75,7 @@ func TestProviderCookieFile(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Providers.Amazon.CookieFile = "/a.json"
 	cfg.Providers.HomeDepot.CookieFile = "/hd.json"
-	assert.Equal(t, "/hd.json", providerCookieFile(cfg, "homedepot"))
-	assert.Equal(t, "/a.json", providerCookieFile(cfg, "amazon"))
-	assert.Equal(t, "", providerCookieFile(nil, "homedepot"))
+	assert.Equal(t, "/hd.json", targets.FixCookieFile(cfg, "homedepot"))
+	assert.Equal(t, "/a.json", targets.FixCookieFile(cfg, "amazon"))
+	assert.Equal(t, "", targets.FixCookieFile(nil, "homedepot"))
 }

@@ -123,6 +123,44 @@ type Discovery struct {
 	HomeDepotDetail  string
 }
 
+// NormalizeProviderKey normalizes a stored or user-supplied provider name
+// (for example, "Home Depot" or "  homedepot  ") to its canonical lookup key.
+// An empty or whitespace-only name returns "".
+func NormalizeProviderKey(name string) string {
+	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", ""))
+}
+
+// HasCredentials reports whether local credentials were discovered for provider.
+// For multi-account providers (Amazon, Target), each discovered account is
+// validated via AmazonAccountHas / TargetAccountHas when present so empty or
+// unreadable named credential files are not reported as configured.
+func (d Discovery) HasCredentials(provider string) bool {
+	switch NormalizeProviderKey(provider) {
+	case ProviderCostco:
+		return d.HasCostco
+	case ProviderWalmart:
+		return d.HasWalmart
+	case ProviderHomeDepot:
+		return d.HasHomeDepot
+	case ProviderAmazon:
+		for _, acct := range d.AmazonAccounts {
+			if ok, _ := checkAmazonAccount(d, acct); ok {
+				return true
+			}
+		}
+		return false
+	case ProviderTarget:
+		for _, acct := range d.TargetAccounts {
+			if ok, _ := checkTargetAccount(d, acct); ok {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
 // Target represents one concrete provider (and optional account) to check or sync.
 type Target struct {
 	Provider           string
@@ -262,7 +300,7 @@ func Resolve(
 			continue
 		}
 
-		enabled := isProviderEnabled(cfg, provider)
+		enabled := IsProviderEnabled(cfg, provider)
 		if !enabled && !explicitProvider {
 			skipped = append(skipped, SkippedTarget{
 				Provider:    provider,
@@ -272,7 +310,7 @@ func Resolve(
 			continue
 		}
 
-		lookbackDays, maxOrders := resolveLimits(cfg, provider, daysOverride, maxOverride)
+		lookbackDays, maxOrders := ResolveLimits(cfg, provider, daysOverride, maxOverride)
 
 		switch provider {
 		case ProviderCostco:
@@ -580,8 +618,42 @@ func (f Filter) excludesAccount(provider, account string) bool {
 	return false
 }
 
-func isProviderEnabled(cfg *config.Config, provider string) bool {
-	switch provider {
+// SupportsAccounts reports whether provider supports multiple named accounts.
+func SupportsAccounts(provider string) bool {
+	switch NormalizeProviderKey(provider) {
+	case ProviderAmazon, ProviderTarget:
+		return true
+	default:
+		return false
+	}
+}
+
+// TargetKey formats a canonical target identifier ("provider" or "provider:account").
+func TargetKey(provider, account string) string {
+	if account == "" {
+		return provider
+	}
+	return provider + ":" + account
+}
+
+// FixCookieFile returns the configured cookie-file override relevant to a
+// provider's setup/fix command (Home Depot has its own cookie_file; Amazon uses its own).
+func FixCookieFile(cfg *config.Config, provider string) string {
+	if cfg == nil {
+		return ""
+	}
+	if NormalizeProviderKey(provider) == ProviderHomeDepot {
+		return cfg.Providers.HomeDepot.CookieFile
+	}
+	return cfg.Providers.Amazon.CookieFile
+}
+
+// IsProviderEnabled reports whether provider is enabled in cfg.
+func IsProviderEnabled(cfg *config.Config, provider string) bool {
+	if cfg == nil {
+		return false
+	}
+	switch NormalizeProviderKey(provider) {
 	case ProviderCostco:
 		return cfg.Providers.Costco.IsEnabled()
 	case ProviderWalmart:
@@ -597,24 +669,27 @@ func isProviderEnabled(cfg *config.Config, provider string) bool {
 	}
 }
 
-func resolveLimits(cfg *config.Config, provider string, daysOverride, maxOverride *int) (int, int) {
+// ResolveLimits returns the effective lookback days and max orders for provider.
+func ResolveLimits(cfg *config.Config, provider string, daysOverride, maxOverride *int) (int, int) {
 	var days, maxOrders int
-	switch provider {
-	case ProviderCostco:
-		days = cfg.Providers.Costco.LookbackDays
-		maxOrders = cfg.Providers.Costco.MaxOrders
-	case ProviderWalmart:
-		days = cfg.Providers.Walmart.LookbackDays
-		maxOrders = cfg.Providers.Walmart.MaxOrders
-	case ProviderAmazon:
-		days = cfg.Providers.Amazon.LookbackDays
-		maxOrders = cfg.Providers.Amazon.MaxOrders
-	case ProviderTarget:
-		days = cfg.Providers.Target.LookbackDays
-		maxOrders = cfg.Providers.Target.MaxOrders
-	case ProviderHomeDepot:
-		days = cfg.Providers.HomeDepot.LookbackDays
-		maxOrders = cfg.Providers.HomeDepot.MaxOrders
+	if cfg != nil {
+		switch NormalizeProviderKey(provider) {
+		case ProviderCostco:
+			days = cfg.Providers.Costco.LookbackDays
+			maxOrders = cfg.Providers.Costco.MaxOrders
+		case ProviderWalmart:
+			days = cfg.Providers.Walmart.LookbackDays
+			maxOrders = cfg.Providers.Walmart.MaxOrders
+		case ProviderAmazon:
+			days = cfg.Providers.Amazon.LookbackDays
+			maxOrders = cfg.Providers.Amazon.MaxOrders
+		case ProviderTarget:
+			days = cfg.Providers.Target.LookbackDays
+			maxOrders = cfg.Providers.Target.MaxOrders
+		case ProviderHomeDepot:
+			days = cfg.Providers.HomeDepot.LookbackDays
+			maxOrders = cfg.Providers.HomeDepot.MaxOrders
+		}
 	}
 	if days <= 0 {
 		days = DefaultLookbackDays
@@ -630,7 +705,7 @@ func resolveLimits(cfg *config.Config, provider string, daysOverride, maxOverrid
 
 // ProviderTitle returns the capitalized display name of a provider.
 func ProviderTitle(provider string) string {
-	switch strings.ToLower(provider) {
+	switch NormalizeProviderKey(provider) {
 	case ProviderCostco:
 		return "Costco"
 	case ProviderWalmart:
@@ -671,7 +746,7 @@ func FormatDisplayName(provider, account string) string {
 // FixCommand returns an actionable CLI command or instruction to fix auth/setup
 // for a given provider and account.
 func FixCommand(provider, account, cookieFile string) string {
-	switch strings.ToLower(provider) {
+	switch NormalizeProviderKey(provider) {
 	case ProviderAmazon:
 		if cookieFile != "" && account == "" {
 			return fmt.Sprintf("itemize amazon setup -account default -cookie-file %q", cookieFile)

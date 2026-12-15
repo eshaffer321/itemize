@@ -13,7 +13,7 @@
 internal/
 ├── api/                         # Local HTTP server (`itemize serve`)
 │   ├── dto/                     # Request/response/error DTOs
-│   ├── handlers/                # Health, sync, orders, transactions, runs, items, ledgers, stats
+│   ├── handlers/                # Health, status, doctor, providers, categories, sync, orders, transactions, runs, items, ledgers, stats
 │   ├── middleware/              # DNS-rebinding Host guard + per-route deadlines (security.go), bearer auth (auth.go), configurable CORS/CSRF (cors.go), request logging, JSON panic recovery
 │   └── server.go                # HTTP router and server lifecycle
 ├── application/                 # Workflow orchestration & use-case services
@@ -22,6 +22,7 @@ internal/
 │   ├── learn/                   # Feedback loop importing manual Monarch category edits into cache
 │   ├── owners/                  # Household transaction-owner resolution and validation
 │   ├── service/                 # Background sync job manager used by the HTTP API
+│   ├── status/                  # Offline SQLite status summary (latest runs, attention orders, unmatched counts)
 │   ├── sync/                    # Sync orchestrator, transaction claims, consolidation, reconciliation, unmatched queue
 │   │   └── handlers/            # Per-provider handlers (walmart, amazon, simple for costco/target/homedepot)
 │   ├── targets/                 # Multi-provider/account target discovery and filtering
@@ -47,7 +48,7 @@ internal/
 │       ├── cache.go             # SQLite-backed categorizer.Cache adapter
 │       ├── retry.go             # RetryingChatClient wrapper
 │       ├── cliutil/             # Shared subprocess, env, timeout, and JSON-extraction helpers (CLI backends + anthropic)
-│       ├── httpsec/             # Shared loopback checks, safe redirect policy, URL redaction, error sanitization
+│       ├── httpsec/             # Shared loopback checks, safe redirect policy, URL/home-path redaction, diagnostic/error sanitization
 │       ├── llmerr/              # Normalized LLM API errors, retryability, Retry-After parsing
 │       ├── llmretry/            # Context-aware exponential backoff helper
 │       ├── localprobe/          # Loopback discovery for local Ollama and LM Studio servers
@@ -81,6 +82,7 @@ Orchestrates workflows by coordinating domain logic, adapters, and infrastructur
 
 - **`sync/`** — `Orchestrator` (`orchestrator.go`), multi-target runner (`multi.go`), Monarch preflight fetching (`fetch.go`), one-transaction-per-order ownership (`claims.go`), multi-delivery consolidation (`consolidator.go`), pending-to-posted reconciliation (`reconciliation.go`), unmatched order queue (`unmatched.go`), and per-provider handlers (`handlers/walmart.go`, `handlers/amazon.go`, `handlers/simple.go`).
 - **`service/`** — In-process async sync job coordinator (`sync_service.go`) for `itemize serve`.
+- **`status/`** — Offline status report aggregation (`status.go`) shared by `itemize status` and `GET /api/status`.
 - **`auth/`** — Interactive and programmatic AI credential login/logout/status (`service.go`).
 - **`doctor/`** — Parallel offline/online diagnostics (`doctor.go`) across SQLite, Monarch, LLM backend, rules, and all discovered retail accounts.
 - **`learn/`** — Scans processed orders in Monarch for manual category corrections and persists them into `item_category_cache` as `learned`.

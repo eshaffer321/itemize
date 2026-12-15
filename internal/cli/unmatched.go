@@ -11,6 +11,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -260,21 +261,21 @@ func runUnmatchedList(openRepo unmatchedRepoOpener, args []string, out io.Writer
 				Status:                status,
 				Stale:                 isStale,
 				AgeDays:               age,
-				OrderDate:             formatDate(e.OrderDate),
+				OrderDate:             appstatus.FormatDate(e.OrderDate),
 				OrderTotal:            e.OrderTotal,
 				ExpectedAmount:        e.ExpectedAmount,
 				ItemCount:             e.ItemCount,
 				ItemsSummary:          e.ItemsSummary,
 				AttemptCount:          e.AttemptCount,
-				FirstSeenAt:           formatUTCTimestamp(e.FirstSeenAt),
-				LastSeenAt:            formatUTCTimestamp(e.LastSeenAt),
+				FirstSeenAt:           appstatus.FormatRFC3339UTC(e.FirstSeenAt),
+				LastSeenAt:            appstatus.FormatRFC3339UTC(e.LastSeenAt),
 				Reason:                e.Reason,
 				Detail:                formatUnmatchedDetail(e),
 				DismissedReason:       e.DismissedReason,
 				ResolvedTransactionID: e.ResolvedTransactionID,
 			}
 			if e.ResolvedAt != nil {
-				item.ResolvedAt = formatUTCTimestamp(*e.ResolvedAt)
+				item.ResolvedAt = appstatus.FormatRFC3339UTC(*e.ResolvedAt)
 			}
 			if raw := strings.TrimSpace(e.MatchDiagnosticsJSON); raw != "" && json.Valid([]byte(raw)) {
 				item.Diagnostics = json.RawMessage(raw)
@@ -468,13 +469,6 @@ func runUnmatchedClear(openRepo unmatchedRepoOpener, args []string, out io.Write
 	}
 	_, _ = fmt.Fprintf(out, "Dismissed %d unmatched order(s) older than %dd.\n", count, days)
 	return nil
-}
-
-func formatUTCTimestamp(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.UTC().Format(time.RFC3339)
 }
 
 func parseUnmatchedTargetSpec(raw string) (provider, account string, hasAccount bool, err error) {

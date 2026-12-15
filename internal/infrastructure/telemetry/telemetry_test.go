@@ -935,7 +935,7 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 			},
 			{
 				Type:  "Error",
-				Value: `open /Users/erick/.amazon-go/cookies-wife.json and /home/alice/.itemize/owners.yaml and ~/.walmart-api/cookies.json failed`,
+				Value: `open /Users/erick/.amazon-go/cookies-wife.json and /Users/John Doe/.itemize/db.sqlite and /home/alice/.itemize/owners.yaml and ~/.walmart-api/cookies.json failed`,
 			},
 			{
 				Type:  "Error",
@@ -972,6 +972,9 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 		"jane@example.com",
 		"/Users/erick",
 		"cookies-wife.json",
+		"John",
+		"Doe",
+		"db.sqlite",
 		"/home/alice",
 		"~/.walmart-api",
 		"114-1234567-8901234",

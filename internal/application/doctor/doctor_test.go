@@ -3,6 +3,8 @@ package doctor
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -694,4 +697,126 @@ func TestRun_MonarchCredentialProvenanceShadowWarningAndFixHints(t *testing.T) {
 		assert.Contains(t, report.Checks[0].Detail, "source: keyring")
 		assert.Contains(t, report.Checks[0].Fix, "itemize connect monarch")
 	})
+}
+
+func TestCheckStorageRepo(t *testing.T) {
+	t.Run("rejects nil repository", func(t *testing.T) {
+		_, err := CheckStorageRepo(nil, &config.Config{})
+		require.Error(t, err)
+	})
+
+	t.Run("counts cached items, pending unmatched, and stale unmatched without reopening SQLite", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		now := time.Now().UTC()
+
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "organic milk",
+			ItemName:     "Organic Milk",
+			CategoryID:   "cat-1",
+			CategoryName: "Groceries",
+			Source:       "user",
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "RECENT-1",
+			Provider:   "walmart",
+			OrderDate:  now.AddDate(0, 0, -2),
+			OrderTotal: 25.00,
+			Reason:     "bank feed lag",
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "STALE-1",
+			Provider:   "costco",
+			OrderDate:  now.AddDate(0, 0, -10),
+			OrderTotal: 80.00,
+			Reason:     "no match",
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+			OrderID:    "DISMISSED-1",
+			Provider:   "costco",
+			OrderDate:  now.AddDate(0, 0, -20),
+			OrderTotal: 40.00,
+			Reason:     "no match",
+		}))
+		_, err := repo.DismissUnmatchedOrder("DISMISSED-1", "cash", now)
+		require.NoError(t, err)
+
+		cacheDisabled := false
+		cfg := &config.Config{
+			Storage:     config.StorageConfig{DatabasePath: "monarch_sync.db"},
+			Categorizer: config.CategorizerConfig{CacheEnabled: &cacheDisabled},
+		}
+
+		st, err := CheckStorageRepo(repo, cfg)
+		require.NoError(t, err)
+		assert.Equal(t, "monarch_sync.db", st.DatabasePath)
+		assert.Equal(t, 1, st.CachedItems)
+		assert.False(t, st.CacheEnabled)
+		assert.Equal(t, 1, st.PendingUnmatched)
+		assert.Equal(t, 1, st.StaleUnmatched)
+		assert.GreaterOrEqual(t, st.OldestStaleDays, 9)
+
+		// Nil config defaults cleanly (cache enabled by default).
+		stNilCfg, err := CheckStorageRepo(repo, nil)
+		require.NoError(t, err)
+		assert.True(t, stNilCfg.CacheEnabled)
+		assert.Equal(t, 1, stNilCfg.CachedItems)
+	})
+
+	t.Run("counts more than 200 cached items in real SQLite without truncation", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "cache-count.db")
+		store, err := storage.NewStorage(dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		const totalItems = 205
+		for i := range totalItems {
+			require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+				CacheKey:     fmt.Sprintf("item-%03d", i),
+				ItemName:     fmt.Sprintf("Item %03d", i),
+				CategoryID:   "cat-1",
+				CategoryName: "Groceries",
+				Source:       "llm",
+			}))
+		}
+
+		st, err := CheckStorageRepo(store, &config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, totalItems, st.CachedItems)
+	})
+}
+
+func TestRun_BoundsNonCooperativeMonarchAndLLMChecks(t *testing.T) {
+	filter, err := targets.ParseFilter("monarch,categorizer", "", true)
+	require.NoError(t, err)
+
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+
+	start := time.Now()
+	report, err := Run(context.Background(), &config.Config{}, Deps{
+		CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (MonarchStatus, error) {
+			<-unblock
+			return MonarchStatus{}, nil
+		},
+		CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (LLMStatus, error) {
+			<-unblock
+			return LLMStatus{}, nil
+		},
+	}, Options{
+		Filter:  filter,
+		Timeout: 40 * time.Millisecond,
+	})
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.Less(t, elapsed, time.Second, "doctor.Run must bound non-cooperative Monarch/LLM checks to Timeout")
+	require.Len(t, report.Checks, 2)
+	assert.Equal(t, "Monarch", report.Checks[0].Name)
+	assert.Equal(t, StatusFail, report.Checks[0].Status)
+	assert.Contains(t, report.Checks[0].Detail, "timed out after")
+	assert.Equal(t, "Categorizer", report.Checks[1].Name)
+	assert.Equal(t, StatusFail, report.Checks[1].Status)
+	assert.Contains(t, report.Checks[1].Detail, "timed out after")
 }

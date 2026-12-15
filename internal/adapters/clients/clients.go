@@ -46,6 +46,10 @@ const (
 	MonarchSavedSessionFixHint = "run 'itemize connect monarch' to refresh your saved Monarch session"
 )
 
+// ErrMonarchNotConfigured indicates that no Monarch session cookie is configured
+// in the environment, config.yaml, or credential store.
+var ErrMonarchNotConfigured = errors.New("monarch cookie not set")
+
 // ErrMonarchAuth indicates that Monarch rejected the configured session cookie
 // (HTTP 401/403 or expired session) or that MONARCH_COOKIE is missing.
 var ErrMonarchAuth = errors.New("monarch session expired or rejected (MONARCH_COOKIE)")
@@ -385,9 +389,10 @@ func NewMonarchClientFromCookie(cookie string, baseLogger *slog.Logger) (*monarc
 	return monarch.NewClientWithCookie(cookie)
 }
 
-// ErrMissingMonarchCookie returns the standard missing-cookie error reusing MonarchCookieSetHint.
+// ErrMissingMonarchCookie returns the standard missing-cookie error wrapping
+// ErrMonarchNotConfigured and reusing MonarchCookieSetHint.
 func ErrMissingMonarchCookie() error {
-	return fmt.Errorf("monarch cookie not set: %s (or set monarch.cookie in config.yaml); MONARCH_TOKEN is no longer supported", MonarchCookieSetHint)
+	return fmt.Errorf("%w: %s (or set monarch.cookie in config.yaml); MONARCH_TOKEN is no longer supported", ErrMonarchNotConfigured, MonarchCookieSetHint)
 }
 
 // NewMonarchClientWithStore authenticates with a Monarch session cookie resolved

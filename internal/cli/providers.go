@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"strings"
 
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
@@ -294,7 +294,7 @@ func providerFixHintForError(provider, account, cookieFile string, err error) st
 	if provider == targets.ProviderWalmart {
 		display := "~/.walmart-api/cookies.json"
 		if p, pathErr := connectadapter.DefaultWalmartCookiePath(); pathErr == nil {
-			display = shortenHomePath(p)
+			display = httpsec.ShortenHomePath(p)
 		}
 		return walmartFixHintForError(display, err)
 	}
@@ -309,7 +309,7 @@ func inspectWalmartCredentials() walmartCredentialState {
 			fix:    targets.FixCommand(targets.ProviderWalmart, "", ""),
 		}
 	}
-	display := shortenHomePath(cookiePath)
+	display := httpsec.ShortenHomePath(cookiePath)
 	if _, err := connectadapter.InspectWalmartCookieFile(cookiePath); err != nil {
 		hint := walmartFixHintForError(display, err)
 		switch {
@@ -346,7 +346,7 @@ func ResolveAmazonCookiePath(cfg *config.Config, account string) (string, error)
 }
 
 func checkNonEmptyCredentialFile(path string) (bool, string) {
-	display := shortenHomePath(path)
+	display := httpsec.ShortenHomePath(path)
 	info, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -358,21 +358,6 @@ func checkNonEmptyCredentialFile(path string) (bool, string) {
 		return false, fmt.Sprintf("%s is empty", display)
 	}
 	return true, display
-}
-
-func shortenHomePath(path string) string {
-	homeDir, err := os.UserHomeDir()
-	if err != nil || homeDir == "" {
-		return path
-	}
-	if path == homeDir {
-		return "~"
-	}
-	prefix := homeDir + string(filepath.Separator)
-	if strings.HasPrefix(path, prefix) {
-		return "~" + string(filepath.Separator) + strings.TrimPrefix(path, prefix)
-	}
-	return path
 }
 
 // DiscoverTargets inspects local credential files and saved accounts across all
@@ -405,16 +390,4 @@ func DiscoverTargets(cfg *config.Config) (targets.Discovery, error) {
 			return HasTargetCredentials(account)
 		},
 	}, nil
-}
-
-// providerCookieFile returns the configured cookie file for provider's fix
-// hints: Home Depot has its own cookie_file; every other hint uses Amazon's.
-func providerCookieFile(cfg *config.Config, provider string) string {
-	if cfg == nil {
-		return ""
-	}
-	if provider == targets.ProviderHomeDepot {
-		return cfg.Providers.HomeDepot.CookieFile
-	}
-	return cfg.Providers.Amazon.CookieFile
 }

@@ -305,3 +305,70 @@ func TestResolveDefaultAccount(t *testing.T) {
 		assert.Equal(t, "extra", config.ResolveDefaultAccount(&config.Config{}, ProviderCostco, " extra "))
 	})
 }
+
+func TestProviderHelpers(t *testing.T) {
+	assert.True(t, SupportsAccounts(ProviderAmazon))
+	assert.True(t, SupportsAccounts(ProviderTarget))
+	assert.False(t, SupportsAccounts(ProviderCostco))
+	assert.False(t, SupportsAccounts(ProviderWalmart))
+	assert.False(t, SupportsAccounts(ProviderHomeDepot))
+
+	assert.Equal(t, "costco", TargetKey(ProviderCostco, ""))
+	assert.Equal(t, "amazon:wife", TargetKey(ProviderAmazon, "wife"))
+
+	cfg := &config.Config{}
+	cfg.Providers.Amazon.CookieFile = "/amz.json"
+	cfg.Providers.HomeDepot.CookieFile = "/hd.json"
+	assert.Equal(t, "/hd.json", FixCookieFile(cfg, ProviderHomeDepot))
+	assert.Equal(t, "/amz.json", FixCookieFile(cfg, ProviderAmazon))
+	assert.Equal(t, "", FixCookieFile(nil, ProviderAmazon))
+
+	disabled := false
+	cfg.Providers.Walmart.Enabled = &disabled
+	assert.False(t, IsProviderEnabled(cfg, ProviderWalmart))
+	assert.True(t, IsProviderEnabled(cfg, ProviderCostco))
+	assert.False(t, IsProviderEnabled(nil, ProviderCostco))
+	assert.False(t, IsProviderEnabled(cfg, "unknown"))
+
+	cfg.Providers.Costco.LookbackDays = 21
+	cfg.Providers.Costco.MaxOrders = 5
+	days, maxOrders := ResolveLimits(cfg, ProviderCostco, nil, nil)
+	assert.Equal(t, 21, days)
+	assert.Equal(t, 5, maxOrders)
+
+	defDays, defMax := ResolveLimits(nil, ProviderWalmart, nil, nil)
+	assert.Equal(t, DefaultLookbackDays, defDays)
+	assert.Equal(t, 0, defMax)
+
+	discValid := Discovery{
+		HasCostco:      true,
+		HasWalmart:     false,
+		HasHomeDepot:   true,
+		AmazonAccounts: []string{"default"},
+		TargetAccounts: []string{"personal"},
+	}
+	assert.True(t, discValid.HasCredentials(ProviderCostco))
+	assert.False(t, discValid.HasCredentials(ProviderWalmart))
+	assert.True(t, discValid.HasCredentials(ProviderHomeDepot))
+	assert.True(t, discValid.HasCredentials(ProviderAmazon))
+	assert.True(t, discValid.HasCredentials(ProviderTarget))
+	assert.False(t, discValid.HasCredentials("unknown"))
+
+	discEmptyNamed := Discovery{
+		AmazonAccounts:   []string{"wife"},
+		AmazonAccountHas: func(string) (bool, string) { return false, "empty" },
+		TargetAccounts:   []string{"personal"},
+		TargetAccountHas: func(string) (bool, string) { return false, "empty" },
+	}
+	assert.False(t, discEmptyNamed.HasCredentials(ProviderAmazon))
+	assert.False(t, discEmptyNamed.HasCredentials(ProviderTarget))
+
+	assert.Equal(t, "", NormalizeProviderKey(""))
+	assert.Equal(t, "", NormalizeProviderKey("   "))
+	assert.Equal(t, "homedepot", NormalizeProviderKey("Home Depot"))
+	assert.Equal(t, "homedepot", NormalizeProviderKey("  homedepot  "))
+	assert.Equal(t, "walmart", NormalizeProviderKey("Walmart"))
+	assert.True(t, IsProviderEnabled(cfg, "Home Depot"))
+	assert.Equal(t, "/hd.json", FixCookieFile(cfg, "Home Depot"))
+	assert.True(t, discValid.HasCredentials("Home Depot"))
+}

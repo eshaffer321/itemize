@@ -11,6 +11,7 @@ import (
 	gosync "sync"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/version"
@@ -52,15 +53,8 @@ var tokenPattern = regexp.MustCompile(`^[A-Za-z0-9_\-]{20,}$`)
 // (e.g. error messages that include a credential in the middle).
 var tokenSubstring = regexp.MustCompile(`[A-Za-z0-9_\-]{20,}`)
 
-// cookiePattern matches cookie/header-style "name=value" pairs (e.g. a raw
-// Cookie or Set-Cookie header accidentally included in an error message).
-// It redacts the value while keeping the cookie name for context.
-var cookiePattern = regexp.MustCompile(`(?i)\b([\w\-]*(?:session|auth|token|cookie|csrf|ubid|at-main|x-main)[\w\-]*)=[^;\s"'&]+`)
-
 var (
-	headerSecretPattern  = regexp.MustCompile(`(?i)\b(authorization|x-api-key)\s*:\s*[^\r\n;,]+`)
 	emailPattern         = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	homePathPattern      = regexp.MustCompile(`(?:~|/Users|/home)/[^\s"'` + "`" + `,;:\)]+`)
 	orderIDPattern       = regexp.MustCompile(`(?i)\b(?:\d{3}-\d{7}-\d{7}|W[A-Z]\d{6,}|H\d{4}-\d{4,}|hd-instore-[\w\-]+)\b`)
 	quotedLabelPattern   = regexp.MustCompile(`(?i)\b(owner|sync tag|tag|account|rule|item|for|category|pattern)\s+"[^"]*"`)
 	validListPattern     = regexp.MustCompile(`(?i)(valid:\s*)(?:[^()\r\n]|\([^)\r\n]*\))+`)
@@ -510,7 +504,7 @@ func scrubFramePath(p, module string) string {
 		}
 	}
 
-	if homePathPattern.MatchString(normalized) || strings.HasPrefix(normalized, "/") || filepath.IsAbs(p) || isWindowsAbsPath(normalized) {
+	if httpsec.HasHomePath(normalized) || strings.HasPrefix(normalized, "/") || filepath.IsAbs(p) || isWindowsAbsPath(normalized) {
 		return "[path]/" + base
 	}
 	return p
@@ -527,17 +521,16 @@ func isWindowsAbsPath(slashPath string) bool {
 func hasSensitiveValue(s string) bool {
 	return tokenPattern.MatchString(s) ||
 		tokenSubstring.MatchString(s) ||
-		cookiePattern.MatchString(s) ||
-		headerSecretPattern.MatchString(s) ||
+		httpsec.HasHeaderOrKVSecret(s) ||
 		emailPattern.MatchString(s) ||
-		homePathPattern.MatchString(s)
+		httpsec.HasHomePath(s)
 }
 
 func scrubText(s string) string {
-	v := headerSecretPattern.ReplaceAllString(s, "$1: [redacted]")
-	v = cookiePattern.ReplaceAllString(v, "$1=[redacted]")
+	v := httpsec.RedactHeaderSecrets(s)
+	v = httpsec.RedactKVSecrets(v, false)
 	v = emailPattern.ReplaceAllString(v, "[email]")
-	v = homePathPattern.ReplaceAllString(v, "[path]")
+	v = httpsec.RedactHomePathsAsToken(v, "[path]")
 	v = orderIDPattern.ReplaceAllString(v, "[order-id]")
 	v = validListPattern.ReplaceAllString(v, "$1[redacted]")
 	v = householdListPattern.ReplaceAllString(v, "$1([redacted])")

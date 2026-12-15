@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,8 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -413,4 +416,159 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "session-wife.json")
 	})
+}
+
+func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
+
+	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
+	}))
+	t.Cleanup(monarchSrv.Close)
+
+	monarchClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: monarchSrv.URL,
+		Cookie:  "sessionid=test",
+	})
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+	openStorageCalls := 0
+	newMonarchCalls := 0
+	deps := serveDeps{
+		openStorage: func(path string) (storage.Repository, error) {
+			openStorageCalls++
+			return storage.NewStorage(path)
+		},
+		// Simulate missing LLM key: initClients fails so SyncService is nil,
+		// while newMonarch still succeeds independently.
+		initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
+			return nil, clients.ErrNoLLMConfigured
+		},
+		newMonarch: func(_ *config.Config, _ *slog.Logger) (*monarch.Client, error) {
+			newMonarchCalls++
+			return monarchClient, nil
+		},
+		doctorDeps: func(store storage.Repository, _ *slog.Logger) doctor.Deps {
+			return doctor.Deps{
+				CheckStorage: func(_ context.Context, c *config.Config) (doctor.StorageStatus, error) {
+					return doctor.CheckStorageRepo(store, c)
+				},
+				CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (doctor.MonarchStatus, error) {
+					return doctor.MonarchStatus{}, nil
+				},
+				CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (doctor.LLMStatus, error) {
+					return doctor.LLMStatus{}, clients.ErrNoLLMConfigured
+				},
+				Discover: func(_ *config.Config) (targets.Discovery, error) {
+					return targets.Discovery{HasCostco: true}, nil
+				},
+				CheckProvider: func(_ context.Context, _ *config.Config, _ targets.Target, _ bool) doctor.ProviderOutcome {
+					return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "tokens present"}
+				},
+			}
+		},
+		discoverTargets: func(_ *config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true}, nil
+		},
+		shutdownTimeout: 2 * time.Second,
+	}
+
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		cancel()
+		wg.Wait()
+	})
+
+	port := reserveEphemeralPort(t)
+	errCh := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errCh <- runServe(ctx, cfg, &ServeFlags{Host: "127.0.0.1", Port: port}, deps)
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	require.Eventually(t, func() bool {
+		resp, reqErr := httpClient.Get(baseURL + "/health")
+		if reqErr != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// /api/status uses offline doctorDeps.CheckMonarch without constructing a Monarch HTTP client.
+	stResp, err := httpClient.Get(baseURL + "/api/status")
+	require.NoError(t, err)
+	defer stResp.Body.Close()
+	require.Equal(t, http.StatusOK, stResp.StatusCode)
+	var stBody dto.StatusResponse
+	require.NoError(t, json.NewDecoder(stResp.Body).Decode(&stBody))
+	assert.Equal(t, dto.StatusSubsystemsResponse{
+		StorageOK:         true,
+		MonarchConfigured: true,
+		LLMConfigured:     false,
+		SyncAvailable:     false,
+	}, stBody.Subsystems)
+	assert.Equal(t, 0, newMonarchCalls, "startup and GET /api/status must not eagerly construct a Monarch client")
+
+	// /api/transactions stays unmounted when full client initialization failed.
+	txnResp, err := httpClient.Get(baseURL + "/api/transactions")
+	require.NoError(t, err)
+	_ = txnResp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, txnResp.StatusCode)
+
+	// /api/categories resolves Monarch lazily and works independently of LLM key.
+	catResp, err := httpClient.Get(baseURL + "/api/categories")
+	require.NoError(t, err)
+	defer catResp.Body.Close()
+	require.Equal(t, http.StatusOK, catResp.StatusCode)
+	var catBody dto.CategoryListResponse
+	require.NoError(t, json.NewDecoder(catResp.Body).Decode(&catBody))
+	assert.Equal(t, 1, catBody.TotalCount)
+	assert.Equal(t, 1, newMonarchCalls)
+
+	// /api/doctor runs using open store without calling openStorage again.
+	docResp, err := httpClient.Get(baseURL + "/api/doctor")
+	require.NoError(t, err)
+	defer docResp.Body.Close()
+	require.Equal(t, http.StatusOK, docResp.StatusCode)
+	assert.Equal(t, 1, openStorageCalls, "GET /api/doctor must reuse already-open storage")
+
+	// /api/providers returns canonical providers.
+	provResp, err := httpClient.Get(baseURL + "/api/providers")
+	require.NoError(t, err)
+	defer provResp.Body.Close()
+	require.Equal(t, http.StatusOK, provResp.StatusCode)
+	var provBody dto.ProvidersResponse
+	require.NoError(t, json.NewDecoder(provResp.Body).Decode(&provBody))
+	assert.Equal(t, 5, provBody.Count)
+
+	cancel()
+	require.NoError(t, <-errCh)
+}
+
+func TestDefaultServeDeps_DoctorCheckStorageReusesRepo(t *testing.T) {
+	repo := storage.NewMockRepository()
+	require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     "milk",
+		ItemName:     "Milk",
+		CategoryID:   "c1",
+		CategoryName: "Groceries",
+		Source:       "user",
+	}))
+
+	deps := defaultServeDeps()
+	docDeps := deps.doctorDeps(repo, slog.New(slog.DiscardHandler))
+	st, err := docDeps.CheckStorage(context.Background(), &config.Config{
+		Storage: config.StorageConfig{DatabasePath: "/nonexistent/should/not/be/opened.db"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, st.CachedItems)
 }

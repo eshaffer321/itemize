@@ -18,7 +18,10 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/api/handlers"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
+	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/service"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -143,20 +146,64 @@ func defaultRouteTimeouts() routeTimeouts {
 	}
 }
 
+// MonarchProvider lazily resolves a Monarch client for the current request.
+type MonarchProvider = handlers.MonarchProvider
+
+// ServerOption configures optional dependencies on Server without breaking
+// existing NewServer callers.
+type ServerOption func(*Server)
+
+// WithAppConfig injects the application configuration used by status, doctor,
+// providers, and categories endpoints.
+func WithAppConfig(cfg *config.Config) ServerOption {
+	return func(s *Server) {
+		s.appConfig = cfg
+	}
+}
+
+// WithDoctorDeps injects diagnostic check dependencies for GET /api/doctor and
+// offline subsystem readiness checks in GET /api/status.
+func WithDoctorDeps(deps doctor.Deps) ServerOption {
+	return func(s *Server) {
+		d := deps
+		s.doctorDeps = &d
+	}
+}
+
+// WithTargetDiscovery injects local retailer credential discovery for
+// GET /api/providers.
+func WithTargetDiscovery(discover func(*config.Config) (targets.Discovery, error)) ServerOption {
+	return func(s *Server) {
+		s.discoverTargets = discover
+	}
+}
+
+// WithMonarchProvider injects a lazy Monarch client resolver. When unset,
+// handlers fall back to the static monarchClient passed to NewServer.
+func WithMonarchProvider(provider MonarchProvider) ServerOption {
+	return func(s *Server) {
+		s.monarchProvider = provider
+	}
+}
+
 // Server is the HTTP API server.
 type Server struct {
-	config        Config
-	timeouts      routeTimeouts
-	router        chi.Router
-	mu            sync.Mutex
-	closed        bool
-	httpServer    *http.Server
-	boundAddr     string
-	listen        func(network, address string) (net.Listener, error)
-	logger        *slog.Logger
-	repo          storage.Repository
-	syncService   *service.SyncService
-	monarchClient *monarch.Client
+	config          Config
+	timeouts        routeTimeouts
+	router          chi.Router
+	mu              sync.Mutex
+	closed          bool
+	httpServer      *http.Server
+	boundAddr       string
+	listen          func(network, address string) (net.Listener, error)
+	logger          *slog.Logger
+	repo            storage.Repository
+	syncService     *service.SyncService
+	monarchClient   *monarch.Client
+	appConfig       *config.Config
+	doctorDeps      *doctor.Deps
+	discoverTargets func(*config.Config) (targets.Discovery, error)
+	monarchProvider MonarchProvider
 	// configErr records Validate failures found at construction so Start fails
 	// closed; the router meanwhile admits no cross-origin access.
 	configErr error
@@ -165,11 +212,13 @@ type Server struct {
 // NewServer creates a new API server.
 // If syncService is nil, sync endpoints will not be available.
 // If monarchClient is nil, transactions endpoints will not be available.
-func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger) *Server {
-	return newServerWithTimeouts(cfg, repo, syncService, monarchClient, logger, defaultRouteTimeouts())
+// Optional dependencies for newer endpoints are supplied via ServerOption
+// functions; those routes are always mounted and return 503 when unconfigured.
+func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, opts ...ServerOption) *Server {
+	return newServerWithTimeouts(cfg, repo, syncService, monarchClient, logger, defaultRouteTimeouts(), opts...)
 }
 
-func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, timeouts routeTimeouts) *Server {
+func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, timeouts routeTimeouts, opts ...ServerOption) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -184,6 +233,11 @@ func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *ser
 		syncService:   syncService,
 		monarchClient: monarchClient,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
 
 	s.configErr = cfg.Validate()
 
@@ -191,6 +245,19 @@ func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *ser
 	s.setupRoutes()
 
 	return s
+}
+
+func (s *Server) monarchResolver() MonarchProvider {
+	if s.monarchProvider != nil {
+		return s.monarchProvider
+	}
+	if s.monarchClient != nil {
+		client := s.monarchClient
+		return func() (*monarch.Client, error) {
+			return client, nil
+		}
+	}
+	return nil
 }
 
 // setupMiddleware configures global middleware. Order matters: Logging sees the
@@ -216,13 +283,33 @@ func (s *Server) setupMiddleware() {
 		origins = nil // fail closed; Start reports s.configErr
 	}
 	corsConfig := middleware.CORSConfig{
-		AllowedOrigins: origins,
-		AllowedMethods: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
-		AllowedHeaders: []string{"Accept", "Authorization", "Content-Type"},
-		SameOrigin:     s.sameOrigin,
-		RouteExists:    s.routeExists,
+		AllowedOrigins:        origins,
+		AllowedMethods:        []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowedHeaders:        []string{"Accept", "Authorization", "Content-Type"},
+		SameOrigin:            s.sameOrigin,
+		RouteExists:           s.routeExists,
+		RequireSameSiteOrigin: requiresSameSiteAdmission,
 	}
 	s.router.Use(middleware.CORS(corsConfig))
+}
+
+// requiresSameSiteAdmission reports whether a GET request triggers live
+// authenticated upstream calls (GET /api/doctor?offline=false or
+// GET /api/categories), requiring the same Origin / Fetch Metadata admission
+// as state-changing HTTP methods.
+func requiresSameSiteAdmission(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	switch r.URL.Path {
+	case "/api/categories":
+		return true
+	case "/api/doctor":
+		offline, err := handlers.ParseStrictBoolParam(r, "offline", true)
+		return err == nil && !offline
+	default:
+		return false
+	}
 }
 
 // routeMatchMethods are the non-OPTIONS methods a preflight may target.
@@ -343,6 +430,24 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	statsHandler := handlers.NewStatsHandler(s.repo)
 	r.Get("/stats", statsHandler.Get)
 
+	monarchResolver := s.monarchResolver()
+
+	// Status (offline SQLite + subsystem readiness; always mounted)
+	statusHandler := handlers.NewStatusHandler(s.repo, s.appConfig, s.doctorDeps, monarchResolver, s.syncService != nil)
+	r.Get("/status", statusHandler.Get)
+
+	// Doctor diagnostics (always mounted; returns 503 when deps are unconfigured)
+	doctorHandler := handlers.NewDoctorHandler(s.appConfig, s.doctorDeps)
+	r.Get("/doctor", doctorHandler.Get)
+
+	// Providers (always mounted; returns 503 when discovery/config are unconfigured)
+	providersHandler := handlers.NewProvidersHandler(s.appConfig, s.discoverTargets)
+	r.Get("/providers", providersHandler.List)
+
+	// Categories (always mounted; returns 503 when Monarch is unconfigured)
+	categoriesHandler := handlers.NewCategoriesHandler(s.appConfig, monarchResolver)
+	r.Get("/categories", categoriesHandler.List)
+
 	// Ledgers
 	ledgersHandler := handlers.NewLedgersHandler(s.repo)
 	r.Get("/ledgers", ledgersHandler.List)
@@ -460,7 +565,8 @@ func apiRouteGroup(path string) string {
 	trimmed = strings.TrimPrefix(trimmed, "/")
 	segment, _, _ := strings.Cut(trimmed, "/")
 	switch segment {
-	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions":
+	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions",
+		"status", "doctor", "providers", "categories":
 		return segment
 	default:
 		return "other"

@@ -7,7 +7,13 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
+
+// MonarchProvider lazily resolves a Monarch client on demand so Monarch-only
+// endpoints work without an LLM key and pick up newly connected credentials
+// without restarting `itemize serve`.
+type MonarchProvider func() (*monarch.Client, error)
 
 // Base provides shared functionality for all handlers.
 type Base struct {
@@ -44,13 +50,19 @@ func ParseIntParam(r *http.Request, name string, defaultVal int) int {
 
 // ParseBoolParam parses a boolean query parameter with a default value.
 func ParseBoolParam(r *http.Request, name string, defaultVal bool) bool {
-	val := strings.TrimSpace(r.URL.Query().Get(name))
-	if val == "" {
-		return defaultVal
-	}
-	parsed, err := strconv.ParseBool(val)
+	parsed, err := ParseStrictBoolParam(r, name, defaultVal)
 	if err != nil {
 		return defaultVal
 	}
 	return parsed
+}
+
+// ParseStrictBoolParam parses an optional boolean query parameter, returning an
+// error if a non-empty value is not a valid boolean.
+func ParseStrictBoolParam(r *http.Request, name string, defaultVal bool) (bool, error) {
+	val := strings.TrimSpace(r.URL.Query().Get(name))
+	if val == "" {
+		return defaultVal, nil
+	}
+	return strconv.ParseBool(val)
 }

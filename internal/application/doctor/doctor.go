@@ -4,6 +4,7 @@ package doctor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -11,10 +12,12 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/owners"
+	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -80,6 +83,34 @@ type StorageStatus struct {
 	PendingUnmatched int
 	StaleUnmatched   int
 	OldestStaleDays  int
+}
+
+// CheckStorageRepo inspects an already-open storage.Repository for category
+// cache and unmatched-order health without reopening SQLite or re-running
+// migrations.
+func CheckStorageRepo(repo storage.Repository, cfg *config.Config) (StorageStatus, error) {
+	if repo == nil {
+		return StorageStatus{}, errors.New("storage repository not configured")
+	}
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	entries, err := repo.ListAllCachedCategories()
+	if err != nil {
+		return StorageStatus{}, err
+	}
+	unmatchedSummary, err := appsync.SummarizeOpenUnmatched(repo, "", time.Now().UTC())
+	if err != nil {
+		return StorageStatus{}, err
+	}
+	return StorageStatus{
+		DatabasePath:     cfg.Storage.DatabasePath,
+		CachedItems:      len(entries),
+		CacheEnabled:     cfg.Categorizer.IsCacheEnabled(),
+		PendingUnmatched: unmatchedSummary.Pending,
+		StaleUnmatched:   unmatchedSummary.Stale,
+		OldestStaleDays:  unmatchedSummary.OldestStaleDays,
+	}, nil
 }
 
 // MonarchStatus summarizes Monarch connectivity, credential provenance, and category eligibility.
@@ -166,9 +197,9 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Repo
 				monarchDur = time.Since(started)
 				return
 			}
-			cctx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
-			monarchStatus, monarchErr = deps.CheckMonarch(cctx, cfg, opts.Offline)
+			monarchStatus, monarchErr = runBounded(ctx, timeout, func(cctx context.Context) (MonarchStatus, error) {
+				return deps.CheckMonarch(cctx, cfg, opts.Offline)
+			})
 			monarchDur = time.Since(started)
 		})
 		return monarchStatus, monarchDur, monarchErr
@@ -206,7 +237,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Repo
 	if opts.Filter.IncludesCore(targets.CoreMonarch) {
 		tasks = append(tasks, scheduledCheck{
 			run: func() CheckResult {
-				return runMonarchCheck(cfg, opts.Offline, loadMonarch)
+				return runMonarchCheck(cfg, opts.Offline, timeout, loadMonarch)
 			},
 		})
 	}
@@ -251,7 +282,7 @@ func Run(ctx context.Context, cfg *config.Config, deps Deps, opts Options) (Repo
 					}
 					return CheckResult{
 						Group:  GroupProviders,
-						Key:    targetKey(s.Provider, s.Account),
+						Key:    targets.TargetKey(s.Provider, s.Account),
 						Name:   s.DisplayName,
 						Status: StatusSkip,
 						Detail: detail,
@@ -294,27 +325,9 @@ func runStorageCheck(ctx context.Context, cfg *config.Config, deps Deps, timeout
 		res.Detail = "storage checker not configured"
 		return res
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	type storageRes struct {
-		st  StorageStatus
-		err error
-	}
-	ch := make(chan storageRes, 1)
-	go func() {
-		st, err := deps.CheckStorage(cctx, cfg)
-		ch <- storageRes{st: st, err: err}
-	}()
-
-	var st StorageStatus
-	var err error
-	select {
-	case out := <-ch:
-		st, err = out.st, out.err
-	case <-cctx.Done():
-		err = cctx.Err()
-	}
+	st, err := runBounded(ctx, timeout, func(cctx context.Context) (StorageStatus, error) {
+		return deps.CheckStorage(cctx, cfg)
+	})
 	res.DurationMs = time.Since(started).Milliseconds()
 	if err != nil {
 		res.Status = StatusFail
@@ -359,6 +372,7 @@ func runStorageCheck(ctx context.Context, cfg *config.Config, deps Deps, timeout
 func runMonarchCheck(
 	cfg *config.Config,
 	offline bool,
+	timeout time.Duration,
 	loadMonarch func() (MonarchStatus, time.Duration, error),
 ) CheckResult {
 	res := CheckResult{
@@ -370,7 +384,7 @@ func runMonarchCheck(
 	res.DurationMs = dur.Milliseconds()
 	if err != nil {
 		res.Status = StatusFail
-		res.Detail = err.Error()
+		res.Detail = conciseErr(err, timeout)
 		if shadow := strings.TrimSpace(st.ShadowWarning); shadow != "" {
 			res.Detail += " · " + shadow
 		}
@@ -427,7 +441,7 @@ func runMonarchCheck(
 		var invalidOwners []string
 		for _, entry := range configuredOwners {
 			if _, err := owners.Resolve(entry.Owner, st.Household); err != nil {
-				key := targetKey(entry.Provider, entry.Account)
+				key := targets.TargetKey(entry.Provider, entry.Account)
 				invalidOwners = append(invalidOwners, fmt.Sprintf("%s=%q", key, entry.Owner))
 			}
 		}
@@ -512,10 +526,9 @@ func runCategorizerCheck(
 		res.Detail = "LLM checker not configured"
 		return res
 	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	llmStatus, err := deps.CheckLLM(cctx, cfg, offline)
+	llmStatus, err := runBounded(ctx, timeout, func(cctx context.Context) (LLMStatus, error) {
+		return deps.CheckLLM(cctx, cfg, offline)
+	})
 	if err != nil {
 		res.Status = StatusFail
 		res.Detail = conciseErr(err, timeout)
@@ -630,7 +643,7 @@ func runProviderCheck(
 	started := time.Now()
 	res := CheckResult{
 		Group: GroupProviders,
-		Key:   targetKey(target.Provider, target.Account),
+		Key:   targets.TargetKey(target.Provider, target.Account),
 		Name:  target.DisplayName,
 	}
 
@@ -640,7 +653,7 @@ func runProviderCheck(
 		if res.Detail == "" {
 			res.Detail = "credentials not found"
 		}
-		res.Fix = targets.FixCommand(target.Provider, target.Account, fixCookieFile(cfg, target.Provider))
+		res.Fix = targets.FixCommand(target.Provider, target.Account, targets.FixCookieFile(cfg, target.Provider))
 		res.DurationMs = time.Since(started).Milliseconds()
 		return res
 	}
@@ -651,28 +664,20 @@ func runProviderCheck(
 		return res
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	ch := make(chan ProviderOutcome, 1)
-	go func() {
-		ch <- deps.CheckProvider(cctx, cfg, target, offline)
-	}()
-
-	var outcome ProviderOutcome
-	select {
-	case outcome = <-ch:
-	case <-cctx.Done():
+	outcome, err := runBounded(ctx, timeout, func(cctx context.Context) (ProviderOutcome, error) {
+		return deps.CheckProvider(cctx, cfg, target, offline), nil
+	})
+	if err != nil {
 		outcome = ProviderOutcome{
 			Status: StatusFail,
-			Detail: conciseErr(cctx.Err(), timeout),
+			Detail: conciseErr(err, timeout),
 		}
 	}
 	res.Status = outcome.Status
 	res.Detail = outcome.Detail
 	res.Fix = outcome.Fix
 	if res.Status == StatusFail && res.Fix == "" {
-		res.Fix = targets.FixCommand(target.Provider, target.Account, fixCookieFile(cfg, target.Provider))
+		res.Fix = targets.FixCommand(target.Provider, target.Account, targets.FixCookieFile(cfg, target.Provider))
 	}
 	res.DurationMs = time.Since(started).Milliseconds()
 	return res
@@ -710,27 +715,47 @@ func annotateAmazonShadowDefault(res *CheckResult) {
 	res.Fix = "remove stale ~/.amazon-go/cookies.json"
 }
 
-// fixCookieFile returns the configured cookie-file override relevant to a
-// provider's fix hint.
-func fixCookieFile(cfg *config.Config, provider string) string {
-	if provider == targets.ProviderHomeDepot {
-		return cfg.Providers.HomeDepot.CookieFile
-	}
-	return cfg.Providers.Amazon.CookieFile
-}
+const cancelGrace = 50 * time.Millisecond
 
-func targetKey(provider, account string) string {
-	if account == "" {
-		return provider
+// runBounded runs fn with a timeout-scoped child context. When the context
+// expires, it grants cooperative callers a short grace window to return
+// structured diagnostics (such as FixHint) before abandoning a genuinely
+// blocking call and returning cctx.Err().
+func runBounded[T any](ctx context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	type result struct {
+		val T
+		err error
 	}
-	return provider + ":" + account
+	ch := make(chan result, 1)
+	go func() {
+		v, err := fn(cctx)
+		ch <- result{val: v, err: err}
+	}()
+
+	select {
+	case out := <-ch:
+		return out.val, out.err
+	case <-cctx.Done():
+		timer := time.NewTimer(cancelGrace)
+		defer timer.Stop()
+		select {
+		case out := <-ch:
+			return out.val, out.err
+		case <-timer.C:
+			var zero T
+			return zero, cctx.Err()
+		}
+	}
 }
 
 func conciseErr(err error, timeout time.Duration) string {
 	if err == nil {
 		return ""
 	}
-	if strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
+	if errors.Is(err, context.DeadlineExceeded) || strings.Contains(err.Error(), context.DeadlineExceeded.Error()) {
 		return fmt.Sprintf("timed out after %s", timeout)
 	}
 	return err.Error()

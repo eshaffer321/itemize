@@ -739,7 +739,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	defer cleanup()
 
 	if providerName != "amazon" && len(flags.ExtraArgs) > 0 {
-		return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Unexpected positional arguments are only supported for the amazon provider")
+		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Unexpected positional arguments are only supported for the amazon provider")
 	}
 
 	amazonAccount := ""
@@ -750,10 +750,10 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			amazonAccount, err = ResolveAmazonAccount(cfg, flags.Account, flags.ExtraArgs)
 		}
 		if err != nil {
-			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Invalid Amazon account arguments: %v", err)
+			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Amazon account arguments: %v", err)
 		}
 		if !targets.IsValidAccountName(amazonAccount) {
-			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", amazonAccount)
+			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", amazonAccount)
 		}
 	}
 
@@ -761,11 +761,11 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if providerName == "target" {
 		targetAccount = config.ResolveDefaultAccount(cfg, targets.ProviderTarget, flags.Account)
 		if !targets.IsValidAccountName(targetAccount) {
-			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
+			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
 		}
 	}
 	if providerName != "amazon" && providerName != "target" && flags.Account != "" {
-		return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "-account is only supported for the amazon and target providers")
+		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-account is only supported for the amazon and target providers")
 	}
 
 	switch targetSubcommand {
@@ -789,17 +789,17 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if flags.ListAccounts {
 		if providerName != "amazon" {
 			if flags.JSON {
-				return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon provider")
+				return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon provider")
 			}
 			_, _ = fmt.Fprintln(stdout, "-list-accounts is only supported for the amazon provider")
 			return ExitCodeUsage
 		}
 		if len(flags.ExtraArgs) > 0 {
-			return failProviderMsg(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), "-list-accounts does not accept account arguments; use -account when syncing")
+			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts does not accept account arguments; use -account when syncing")
 		}
 		accounts, err := r.deps.ListAmazonAccounts(cfg)
 		if err != nil {
-			return failProviderMsg(ExitCodeError, "", "", providerCookieFile(cfg, providerName), "Failed to list Amazon accounts: %v", err)
+			return failProviderMsg(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), "Failed to list Amazon accounts: %v", err)
 		}
 		if flags.JSON {
 			items := make([]AmazonAccountJSON, 0, len(accounts))
@@ -815,7 +815,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 				Action:   "list_accounts",
 				Accounts: items,
 			}); err != nil {
-				return failProvider(ExitCodeError, "", "", providerCookieFile(cfg, providerName), err)
+				return failProvider(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), err)
 			}
 			return ExitCodeOK
 		}
@@ -869,7 +869,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	if flags.ImportBrowserProfile != "" {
 		if providerName != "amazon" {
 			if flags.JSON {
-				return failProvider(ExitCodeUsage, "", "", providerCookieFile(cfg, providerName), errors.New("-import-browser-profile is only supported for the amazon provider"))
+				return failProvider(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), errors.New("-import-browser-profile is only supported for the amazon provider"))
 			}
 			_, _ = fmt.Fprintln(stdout, "-import-browser-profile is only supported for the amazon provider")
 			return ExitCodeUsage
@@ -922,10 +922,10 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			return jwe.exitCode
 		}
 		if flags.JSON {
-			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(providerName, account, cfg.ResolveOwner(providerName, account), flags, providerCookieFile(cfg, providerName), err, time.Now()))
+			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(providerName, account, cfg.ResolveOwner(providerName, account), flags, targets.FixCookieFile(cfg, providerName), err, time.Now()))
 			return exitCodeForError(err, providerName)
 		}
-		FprintSyncError(stderr, "", providerName, account, providerCookieFile(cfg, providerName), err)
+		FprintSyncError(stderr, "", providerName, account, targets.FixCookieFile(cfg, providerName), err)
 		return exitCodeForError(err, providerName)
 	}
 
