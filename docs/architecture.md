@@ -13,7 +13,7 @@
 internal/
 ├── api/                         # Local HTTP server (`itemize serve`)
 │   ├── dto/                     # Request/response/error DTOs
-│   ├── handlers/                # Health, status, doctor, providers, categories, sync, orders, transactions, runs, items, ledgers, stats
+│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, sync, orders, transactions, runs, items, ledgers, stats
 │   ├── middleware/              # DNS-rebinding Host guard + per-route deadlines (security.go), bearer auth (auth.go), configurable CORS/CSRF (cors.go), request logging, JSON panic recovery
 │   └── server.go                # HTTP router and server lifecycle
 ├── application/                 # Workflow orchestration & use-case services
@@ -26,7 +26,8 @@ internal/
 │   ├── sync/                    # Sync orchestrator, transaction claims, consolidation, reconciliation, unmatched queue
 │   │   └── handlers/            # Per-provider handlers (walmart, amazon, simple for costco/target/homedepot)
 │   ├── targets/                 # Multi-provider/account target discovery and filtering
-│   └── undo/                    # Snapshot-based Monarch transaction rollback
+│   ├── undo/                    # Snapshot-based Monarch transaction rollback
+│   └── unmatched/               # Shared unmatched queue projection, retry metadata, dismiss, and clear service
 ├── domain/                      # Pure business logic (no I/O, DB, HTTP, logging, or wall-clock calls)
 │   ├── allocator/               # Pro-rata cost/tax allocation math
 │   ├── categorizer/             # Categorizer orchestration, rules, cache, few-shot examples, Backend/ChatBackend ports
@@ -91,6 +92,7 @@ Orchestrates workflows by coordinating domain logic, adapters, and infrastructur
 - **`owners/`** — Household owner lookup and validation against Monarch household members.
 - **`targets/`** — Resolves enabled retail providers/accounts and applies `-providers` / `-exclude` filters.
 - **`undo/`** — Restores pre-mutation Monarch transaction snapshots (`service.go`) without overwriting transactions owned by other orders.
+- **`unmatched/`** — Shared unmatched order queue list, state summary, retry-window metadata, dismiss, and bulk-clear orchestration (`unmatched.go`) used by both `itemize unmatched` and `/api/unmatched*`.
 
 **Dependencies:** Domain, Adapters, Infrastructure.
 

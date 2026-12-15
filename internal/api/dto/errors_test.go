@@ -16,4 +16,11 @@ func TestErrorConstructors(t *testing.T) {
 
 	customAuth := MonarchAuthFailedError("cookie expired")
 	assert.Equal(t, APIError{Code: ErrCodeMonarchAuthFailed, Message: "cookie expired"}, customAuth)
+
+	defaultNotOpen := UnmatchedNotOpenError("")
+	assert.Equal(t, ErrCodeUnmatchedNotOpen, defaultNotOpen.Code)
+	assert.NotEmpty(t, defaultNotOpen.Message)
+
+	customNotOpen := UnmatchedNotOpenError("already dismissed")
+	assert.Equal(t, APIError{Code: ErrCodeUnmatchedNotOpen, Message: "already dismissed"}, customNotOpen)
 }

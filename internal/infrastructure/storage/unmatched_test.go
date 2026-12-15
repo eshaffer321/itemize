@@ -299,6 +299,49 @@ func runUnmatchedRepositorySuite(t *testing.T, newRepo func(t *testing.T) Reposi
 		require.NoError(t, err)
 		assert.Len(t, remainingOpen, 3)
 	})
+
+	t.Run("age-based filters exclude zero OrderDate while unrestricted clear includes it", func(t *testing.T) {
+		repo := newRepo(t)
+		now := time.Date(2026, 12, 14, 18, 0, 0, 0, time.UTC)
+
+		require.NoError(t, repo.RecordUnmatchedOrder(&UnmatchedOrder{
+			OrderID:    "HD-ZERO-DATE",
+			Provider:   "homedepot",
+			OrderTotal: 29.99,
+			Reason:     "no match",
+		}))
+		require.NoError(t, repo.RecordUnmatchedOrder(&UnmatchedOrder{
+			OrderID:    "WMT-OLD",
+			Provider:   "walmart",
+			OrderDate:  now.AddDate(0, 0, -10),
+			OrderTotal: 19.99,
+			Reason:     "no match",
+		}))
+
+		older, err := repo.ListUnmatchedOrders(UnmatchedFilter{
+			State:     UnmatchedStateOpen,
+			OlderThan: now.AddDate(0, 0, -5),
+		})
+		require.NoError(t, err)
+		require.Len(t, older, 1)
+		assert.Equal(t, "WMT-OLD", older[0].OrderID)
+
+		dismissed, err := repo.DismissUnmatchedOrders(UnmatchedFilter{
+			OlderThan: now.AddDate(0, 0, -5),
+		}, "stale", now)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), dismissed)
+
+		stillOpen, err := repo.ListUnmatchedOrders(UnmatchedFilter{State: UnmatchedStateOpen})
+		require.NoError(t, err)
+		require.Len(t, stillOpen, 1)
+		assert.Equal(t, "HD-ZERO-DATE", stillOpen[0].OrderID)
+
+		// Unrestricted bulk dismiss (zero OlderThan) still clears zero-date orders.
+		clearedAll, err := repo.DismissUnmatchedOrders(UnmatchedFilter{}, "clear all", now)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), clearedAll)
+	})
 }
 
 func TestUnmatchedOrders_SQLite(t *testing.T) {

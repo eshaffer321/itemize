@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// minKnownOrderDate excludes Go zero timestamps (0001-01-01 in any serialized
+// UTC format) from age-based queries while preserving every real order date.
+var minKnownOrderDate = time.Date(1, 1, 2, 0, 0, 0, 0, time.UTC)
+
 // GetUnmatchedOrder retrieves an unmatched order entry by order ID (nil, nil when absent).
 func (s *Storage) GetUnmatchedOrder(orderID string) (*UnmatchedOrder, error) {
 	id := strings.TrimSpace(orderID)
@@ -204,8 +208,8 @@ func (s *Storage) DismissUnmatchedOrders(filter UnmatchedFilter, reason string, 
 		args = append(args, a)
 	}
 	if !filter.OlderThan.IsZero() {
-		clauses = append(clauses, "order_date < ?")
-		args = append(args, filter.OlderThan.UTC())
+		clauses = append(clauses, "order_date >= ? AND order_date < ?")
+		args = append(args, minKnownOrderDate, filter.OlderThan.UTC())
 	}
 
 	query := "UPDATE unmatched_orders SET state = 'dismissed', resolved_at = ?, dismissed_reason = ? WHERE " + strings.Join(clauses, " AND ")
@@ -238,8 +242,8 @@ func (s *Storage) ListUnmatchedOrders(filter UnmatchedFilter) ([]UnmatchedOrder,
 		args = append(args, a)
 	}
 	if !filter.OlderThan.IsZero() {
-		clauses = append(clauses, "order_date < ?")
-		args = append(args, filter.OlderThan.UTC())
+		clauses = append(clauses, "order_date >= ? AND order_date < ?")
+		args = append(args, minKnownOrderDate, filter.OlderThan.UTC())
 	}
 
 	query := `

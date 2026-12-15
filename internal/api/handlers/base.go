@@ -1,6 +1,10 @@
 package handlers
 
 import (
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
 	"net/http"
 	"strconv"
 	"strings"
@@ -33,6 +37,53 @@ func (b *Base) WriteJSON(w http.ResponseWriter, status int, data interface{}) {
 // WriteError writes an error response with the given status code.
 func (b *Base) WriteError(w http.ResponseWriter, status int, err dto.APIError) {
 	dto.WriteError(w, status, err)
+}
+
+// DecodeJSONBody enforces Content-Type: application/json (415), bounds the
+// request body to maxBytes (413), and decodes a single strict JSON value
+// (DisallowUnknownFields and trailing-token rejection -> 400). When allowEmpty
+// is true, a nil or empty (io.EOF) body succeeds without modifying dst.
+func (b *Base) DecodeJSONBody(w http.ResponseWriter, r *http.Request, maxBytes int64, allowEmpty bool, dst any) bool {
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		b.WriteError(w, http.StatusUnsupportedMediaType, dto.UnsupportedMediaTypeError("Content-Type must be application/json"))
+		return false
+	}
+	if r.Body == nil {
+		if allowEmpty {
+			return true
+		}
+		b.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
+		return false
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+
+	if err := dec.Decode(dst); err != nil {
+		if allowEmpty && errors.Is(err, io.EOF) {
+			return true
+		}
+		b.writeDecodeError(w, err)
+		return false
+	}
+
+	var extra struct{}
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		b.writeDecodeError(w, err)
+		return false
+	}
+	return true
+}
+
+func (b *Base) writeDecodeError(w http.ResponseWriter, err error) {
+	var maxBytesErr *http.MaxBytesError
+	if errors.As(err, &maxBytesErr) {
+		b.WriteError(w, http.StatusRequestEntityTooLarge, dto.PayloadTooLargeError("request body too large"))
+		return
+	}
+	b.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
 }
 
 // ParseIntParam parses an integer query parameter with a default value.

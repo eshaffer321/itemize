@@ -259,32 +259,40 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 
 	t.Run("maps all allowlisted and unknown route groups safely", func(t *testing.T) {
 		for _, tc := range []struct {
-			path string
-			want string
+			method string
+			path   string
+			want   string
 		}{
-			{path: "/api", want: "other"},
-			{path: "/api/", want: "other"},
-			{path: "/api/orders/", want: "orders"},
-			{path: "/api/orders/123/ledger", want: "orders"},
-			{path: "/api/items/search?q=secret-item", want: "items"},
-			{path: "/api/runs", want: "runs"},
-			{path: "/api/stats", want: "stats"},
-			{path: "/api/ledgers", want: "ledgers"},
-			{path: "/api/sync", want: "sync"},
-			{path: "/api/transactions", want: "transactions"},
-			{path: "/api/status?provider=walmart&days=7", want: "status"},
-			{path: "/api/doctor?offline=false&providers=monarch", want: "doctor"},
-			{path: "/api/providers", want: "providers"},
-			{path: "/api/categories?eligible=true", want: "categories"},
-			{path: "/api/unknown/123", want: "other"},
+			{method: http.MethodGet, path: "/api", want: "other"},
+			{method: http.MethodGet, path: "/api/", want: "other"},
+			{method: http.MethodGet, path: "/api/orders/", want: "orders"},
+			{method: http.MethodGet, path: "/api/orders/123/ledger", want: "orders"},
+			{method: http.MethodGet, path: "/api/items/search?q=secret-item", want: "items"},
+			{method: http.MethodGet, path: "/api/runs", want: "runs"},
+			{method: http.MethodGet, path: "/api/stats", want: "stats"},
+			{method: http.MethodGet, path: "/api/ledgers", want: "ledgers"},
+			{method: http.MethodGet, path: "/api/sync", want: "sync"},
+			{method: http.MethodGet, path: "/api/transactions", want: "transactions"},
+			{method: http.MethodGet, path: "/api/status?provider=walmart&days=7", want: "status"},
+			{method: http.MethodGet, path: "/api/doctor?offline=false&providers=monarch", want: "doctor"},
+			{method: http.MethodGet, path: "/api/providers", want: "providers"},
+			{method: http.MethodGet, path: "/api/categories?eligible=true", want: "categories"},
+			{method: http.MethodGet, path: "/api/unmatched?provider=amazon:wife", want: "unmatched"},
+			{method: http.MethodPost, path: "/api/unmatched/114-3920192/dismiss", want: "unmatched"},
+			{method: http.MethodPost, path: "/api/unmatched/clear", want: "unmatched"},
+			{method: http.MethodGet, path: "/api/unknown/123", want: "other"},
 		} {
 			var got string
 			server := newServerWithHook(t, func(group string) {
 				got = group
 			})
+			req := newLoopbackRequest(tc.method, tc.path, nil)
+			if tc.method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+			}
 			rec := httptest.NewRecorder()
-			server.Router().ServeHTTP(rec, newLoopbackRequest(http.MethodGet, tc.path, nil))
-			assert.Equal(t, tc.want, got, "path %s", tc.path)
+			server.Router().ServeHTTP(rec, req)
+			assert.Equal(t, tc.want, got, "%s %s", tc.method, tc.path)
 		}
 	})
 
@@ -867,5 +875,37 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 		var cats dto.CategoryListResponse
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&cats))
 		assert.Equal(t, 1, cats.TotalCount)
+	})
+
+	t.Run("unmatched routes are always mounted, return 503 with nil repo, and enforce CSRF on POST", func(t *testing.T) {
+		nilRepoSrv := api.NewServer(api.DefaultConfig(), nil, nil, nil, slog.New(slog.DiscardHandler))
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/unmatched"},
+			{http.MethodPost, "/api/unmatched/ORD-1/dismiss"},
+			{http.MethodPost, "/api/unmatched/clear"},
+		} {
+			req := newLoopbackRequest(tc.method, tc.path, nil)
+			if tc.method == http.MethodPost {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			nilRepoSrv.Router().ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s %s", tc.method, tc.path)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code, "%s %s", tc.method, tc.path)
+		}
+
+		// Cross-origin POST is rejected with 403 by CORS/CSRF middleware before reaching the handler.
+		srv, _ := newTestServer(t)
+		evilReq := newLoopbackRequest(http.MethodPost, "/api/unmatched/clear", bytes.NewBufferString(`{"older_than_days":0}`))
+		evilReq.Header.Set("Origin", "https://evil.example")
+		evilReq.Header.Set("Content-Type", "application/json")
+		evilRec := httptest.NewRecorder()
+		srv.Router().ServeHTTP(evilRec, evilReq)
+		assert.Equal(t, http.StatusForbidden, evilRec.Code)
 	})
 }

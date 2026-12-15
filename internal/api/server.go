@@ -448,6 +448,12 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	categoriesHandler := handlers.NewCategoriesHandler(s.appConfig, monarchResolver)
 	r.Get("/categories", categoriesHandler.List)
 
+	// Unmatched order queue (always mounted; returns 503 when repo is nil)
+	unmatchedHandler := handlers.NewUnmatchedHandler(s.repo)
+	r.Get("/unmatched", unmatchedHandler.List)
+	r.Post("/unmatched/clear", unmatchedHandler.Clear)
+	r.Post("/unmatched/{orderId}/dismiss", unmatchedHandler.Dismiss)
+
 	// Ledgers
 	ledgersHandler := handlers.NewLedgersHandler(s.repo)
 	r.Get("/ledgers", ledgersHandler.List)
@@ -566,7 +572,7 @@ func apiRouteGroup(path string) string {
 	segment, _, _ := strings.Cut(trimmed, "/")
 	switch segment {
 	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions",
-		"status", "doctor", "providers", "categories":
+		"status", "doctor", "providers", "categories", "unmatched":
 		return segment
 	default:
 		return "other"
