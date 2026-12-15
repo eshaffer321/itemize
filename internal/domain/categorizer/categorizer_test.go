@@ -1589,6 +1589,12 @@ func TestCategorizer_RescoresLegacyUnscoredLLMCacheEntries(t *testing.T) {
 		assert.InDelta(t, 0.46, ResolveReviewThreshold(f(1.5), backendFn), 1e-9)
 		assert.InDelta(t, LowConfidenceThreshold, ResolveReviewThreshold(f(0), func() float64 { return math.NaN() }), 1e-9)
 		assert.InDelta(t, LowConfidenceThreshold, ResolveReviewThreshold(nil, nil), 1e-9)
+
+		cat := NewCategorizerWithBackend(nil, nil)
+		cat.SetReviewThreshold(0.62)
+		assert.InDelta(t, 0.62, cat.ReviewThreshold(), 1e-9)
+		cat.SetReviewThreshold(1.5)
+		assert.InDelta(t, LowConfidenceThreshold, cat.ReviewThreshold(), 1e-9)
 	})
 }
 

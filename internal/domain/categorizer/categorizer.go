@@ -240,8 +240,6 @@ func (c *Categorizer) SetMaxBatchSize(n int) {
 	c.maxBatchSize = n
 }
 
-// SetReviewThreshold overrides the confidence threshold below which items are
-// flagged for human review. Values <= 0 (or non-finite) clear the override.
 // ResolveReviewThreshold returns the effective low-confidence review threshold:
 // explicit valid override in (0, 1] > valid backend default in (0, 1] >
 // LowConfidenceThreshold. backendDefault is only evaluated when no valid
@@ -262,6 +260,8 @@ func isValidThreshold(v float64) bool {
 	return v > 0 && v <= 1 && !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
+// SetReviewThreshold overrides the confidence threshold below which items are
+// flagged for human review. Values outside (0, 1] (or non-finite) clear the override.
 func (c *Categorizer) SetReviewThreshold(t float64) {
 	if !isValidThreshold(t) {
 		c.reviewThreshold = 0
