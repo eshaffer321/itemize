@@ -58,19 +58,7 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 
 	jobID, err := h.syncService.StartSync(r.Context(), serviceReq)
 	if err != nil {
-		switch {
-		case errors.Is(err, service.ErrInvalidSyncRequest):
-			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
-		case errors.Is(err, service.ErrServiceShuttingDown):
-			h.WriteError(w, http.StatusServiceUnavailable, dto.NewAPIError("service_unavailable", err.Error()))
-		case errors.Is(err, service.ErrSyncAlreadyRunning):
-			h.WriteError(w, http.StatusConflict, dto.APIError{
-				Code:    "sync_conflict",
-				Message: err.Error(),
-			})
-		default:
-			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-		}
+		h.writeStartSyncError(w, err)
 		return
 	}
 
@@ -87,6 +75,54 @@ func (h *SyncHandler) StartSync(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.WriteJSON(w, http.StatusAccepted, response)
+}
+
+// StartMultiSync handles POST /api/sync/all - starts a multi-provider/multi-account sync job.
+func (h *SyncHandler) StartMultiSync(w http.ResponseWriter, r *http.Request) {
+	var req dto.StartMultiSyncRequest
+	if !h.DecodeJSONBody(w, r, maxSyncRequestBytes, true, &req) {
+		return
+	}
+
+	serviceReq := service.MultiSyncRequest{
+		Providers:    req.Providers,
+		Exclude:      req.Exclude,
+		DryRun:       req.DryRun,
+		LookbackDays: req.LookbackDays,
+		MaxOrders:    req.MaxOrders,
+		Force:        req.Force,
+		NoCache:      req.NoCache,
+		FailFast:     req.FailFast,
+		Verbose:      req.Verbose,
+	}
+
+	jobID, err := h.syncService.StartMultiSync(r.Context(), serviceReq)
+	if err != nil {
+		h.writeStartSyncError(w, err)
+		return
+	}
+
+	h.WriteJSON(w, http.StatusAccepted, dto.StartSyncResponse{
+		JobID:    jobID,
+		Provider: "all",
+		Status:   string(service.StatusPending),
+	})
+}
+
+func (h *SyncHandler) writeStartSyncError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, service.ErrInvalidSyncRequest):
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(httpsec.SanitizeDiagnosticText(err.Error())))
+	case errors.Is(err, service.ErrServiceShuttingDown), errors.Is(err, service.ErrTargetDiscoveryNotConfigured):
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError(err.Error()))
+	case errors.Is(err, service.ErrSyncAlreadyRunning):
+		h.WriteError(w, http.StatusConflict, dto.APIError{
+			Code:    "sync_conflict",
+			Message: err.Error(),
+		})
+	default:
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+	}
 }
 
 // GetSyncStatus handles GET /api/sync/{jobId} - gets sync job status.
@@ -189,13 +225,73 @@ func toSyncJobResponse(job *service.SyncJob) dto.SyncJobResponse {
 	}
 
 	response.Result = toSyncResultResponse(job.Result)
+	response.MultiResult = toMultiSyncResultResponse(job.MultiResult)
 
 	if job.Error != nil {
-		errMsg := job.Error.Error()
+		errMsg := httpsec.SanitizeDiagnosticText(job.Error.Error())
 		response.Error = &errMsg
 	}
 
 	return response
+}
+
+func toMultiSyncResultResponse(res *appsync.MultiRunResult) *dto.MultiSyncResultResponse {
+	if res == nil {
+		return nil
+	}
+
+	out := &dto.MultiSyncResultResponse{
+		TotalProcessed:       res.TotalProcessed,
+		TotalPending:         res.TotalPending,
+		TotalUnmatched:       res.TotalUnmatched,
+		TotalSkipped:         res.TotalSkipped,
+		TotalOrderErrors:     res.TotalOrderErrors,
+		TotalRefundProcessed: res.TotalRefundProcessed,
+		TotalRefundSkipped:   res.TotalRefundSkipped,
+		FailedTargets:        res.FailedTargets,
+		Sources:              res.Sources,
+		ReviewThreshold:      res.ReviewThreshold,
+		Targets:              make([]dto.MultiSyncTargetResultResponse, 0, len(res.Targets)),
+		SkippedTargets:       make([]dto.MultiSyncSkippedTargetResponse, 0, len(res.Skipped)),
+	}
+
+	if res.Preflight != (appsync.PreflightSummary{}) {
+		out.Preflight = &dto.MultiSyncPreflightResponse{
+			TotalCategories:    res.Preflight.TotalCategories,
+			EligibleCategories: res.Preflight.EligibleCategories,
+		}
+	}
+
+	for _, tr := range res.Targets {
+		entry := dto.MultiSyncTargetResultResponse{
+			Provider:    tr.Target.Provider,
+			Account:     tr.Target.Account,
+			DisplayName: tr.Target.DisplayName,
+			DurationMs:  tr.Duration.Milliseconds(),
+			OK:          tr.Err == nil && (tr.Result == nil || tr.Result.ErrorCount == 0),
+			Result:      toSyncResultResponse(tr.Result),
+			FixHint:     httpsec.SanitizeDiagnosticText(tr.FixHint),
+		}
+		if tr.Result != nil {
+			entry.RunID = tr.Result.RunID
+		}
+		if tr.Err != nil {
+			entry.Error = httpsec.SanitizeDiagnosticText(tr.Err.Error())
+		}
+		out.Targets = append(out.Targets, entry)
+	}
+
+	for _, sk := range res.Skipped {
+		out.SkippedTargets = append(out.SkippedTargets, dto.MultiSyncSkippedTargetResponse{
+			Provider:    sk.Provider,
+			Account:     sk.Account,
+			DisplayName: sk.DisplayName,
+			Reason:      string(sk.Reason),
+			Detail:      httpsec.SanitizeDiagnosticText(sk.Detail),
+		})
+	}
+
+	return out
 }
 
 func toSyncResultResponse(res *appsync.Result) *dto.SyncResultResponse {
@@ -245,11 +341,14 @@ func toSyncResultResponse(res *appsync.Result) *dto.SyncResultResponse {
 // toProgressResponse converts progress to API response.
 func toProgressResponse(progress service.SyncProgress) dto.SyncProgressResponse {
 	return dto.SyncProgressResponse{
-		CurrentPhase:    progress.CurrentPhase,
-		TotalOrders:     progress.TotalOrders,
-		ProcessedOrders: progress.ProcessedOrders,
-		SkippedOrders:   progress.SkippedOrders,
-		ErroredOrders:   progress.ErroredOrders,
-		LastUpdate:      progress.LastUpdate.Format(time.RFC3339),
+		CurrentPhase:     progress.CurrentPhase,
+		TotalOrders:      progress.TotalOrders,
+		ProcessedOrders:  progress.ProcessedOrders,
+		SkippedOrders:    progress.SkippedOrders,
+		ErroredOrders:    progress.ErroredOrders,
+		TargetsTotal:     progress.TargetsTotal,
+		TargetsCompleted: progress.TargetsCompleted,
+		CurrentTarget:    progress.CurrentTarget,
+		LastUpdate:       progress.LastUpdate.Format(time.RFC3339),
 	}
 }

@@ -573,3 +573,85 @@ func TestDefaultServeDeps_DoctorCheckStorageReusesRepo(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, st.CachedItems)
 }
+
+func TestRunServe_PostSyncAllWiresDiscoverTargetsAndDrainsShutdown(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "monarch_sync_all.db")
+	fetchingStarted := make(chan struct{}, 1)
+
+	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
+	}))
+	t.Cleanup(monarchSrv.Close)
+
+	monarchClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: monarchSrv.URL,
+		Cookie:  "sessionid=test",
+	})
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+	deps := serveDeps{
+		openStorage: func(path string) (storage.Repository, error) {
+			return storage.NewStorage(path)
+		},
+		initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
+			return &clients.Clients{Monarch: monarchClient}, nil
+		},
+		discoverTargets: func(_ *config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		},
+		providerFactory: func(_ func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
+			return map[string]service.ProviderFactory{
+				"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+					return &blockingFetchProvider{started: fetchingStarted}, nil
+				},
+			}
+		},
+		shutdownTimeout: 5 * time.Second,
+	}
+
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	baseURL, cancel, errCh := startTestRunServe(t, cfg, deps, httpClient)
+
+	resp, err := httpClient.Post(
+		baseURL+"/api/sync/all",
+		"application/json",
+		bytes.NewBufferString(`{"dry_run":false}`),
+	)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusAccepted, resp.StatusCode)
+
+	var startResp dto.StartSyncResponse
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&startResp))
+	assert.Equal(t, "all", startResp.Provider)
+
+	select {
+	case <-fetchingStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for multi-sync FetchOrders to start")
+	}
+
+	// Confirm the cross-process lock is held under "serve:sync".
+	_, lockErr := procguard.TryAcquire(dbPath, "sync")
+	require.ErrorIs(t, lockErr, procguard.ErrLocked)
+	var locked *procguard.LockedError
+	require.ErrorAs(t, lockErr, &locked)
+	assert.Equal(t, "serve:sync", locked.Holder.Operation)
+
+	// Trigger graceful shutdown and verify procguard is released cleanly.
+	cancel()
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("runServe did not finish shutting down in time")
+	}
+
+	g, err := procguard.TryAcquire(dbPath, "sync")
+	require.NoError(t, err)
+	g.Release()
+}
