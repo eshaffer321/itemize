@@ -27,6 +27,9 @@ const (
 	ErrCodeServiceUnavailable   = "service_unavailable"
 	ErrCodeValidation           = "validation_error"
 	ErrCodeUnmatchedNotOpen     = "unmatched_not_open"
+	ErrCodeUndoConflict         = "undo_conflict"
+	ErrCodeOrderNotRevertible   = "order_not_revertible"
+	ErrCodeOrderAlreadyReverted = "order_already_reverted"
 )
 
 // NewAPIError creates a new APIError with the given code and message.
@@ -109,6 +112,33 @@ func UnmatchedNotOpenError(message string) APIError {
 		message = "unmatched order is not open"
 	}
 	return NewAPIError(ErrCodeUnmatchedNotOpen, message)
+}
+
+// UndoConflictError creates a conflict (409) error response when another
+// process or in-process undo holds the exclusive database mutation lock.
+func UndoConflictError(message string) APIError {
+	if message == "" {
+		message = "another operation is currently holding the database lock"
+	}
+	return NewAPIError(ErrCodeUndoConflict, message)
+}
+
+// OrderNotRevertibleError creates a conflict (409) error response when an
+// order's current status (such as dry-run, failed, or pending) cannot be undone.
+func OrderNotRevertibleError(message string) APIError {
+	if message == "" {
+		message = "order cannot be reverted"
+	}
+	return NewAPIError(ErrCodeOrderNotRevertible, message)
+}
+
+// OrderAlreadyRevertedError creates a conflict (409) error response when an
+// order has already been reverted.
+func OrderAlreadyRevertedError(message string) APIError {
+	if message == "" {
+		message = "order has already been reverted"
+	}
+	return NewAPIError(ErrCodeOrderAlreadyReverted, message)
 }
 
 // WriteJSON writes a JSON response with the given status code.

@@ -541,6 +541,7 @@ func TestWrapMonarchError_AndIsMonarchAuthError(t *testing.T) {
 	wrapped := WrapMonarchError("fetch Monarch transactions", raw401)
 	require.Error(t, wrapped)
 	assert.ErrorIs(t, wrapped, ErrMonarchAuth)
+	assert.NotErrorIs(t, wrapped, ErrMonarchUpstream)
 	assert.True(t, IsMonarchAuthError(wrapped))
 	assert.Equal(t, wrapped, WrapMonarchError("fetch Monarch transactions", wrapped))
 
@@ -550,9 +551,12 @@ func TestWrapMonarchError_AndIsMonarchAuthError(t *testing.T) {
 	providerAuthErr := errors.New("amazon auth check failed: not authenticated")
 	assert.False(t, IsMonarchAuthError(providerAuthErr))
 
-	serverErr := WrapMonarchError("load Monarch categories", errors.New("502 bad gateway"))
+	innerErr := errors.New("502 bad gateway")
+	serverErr := WrapMonarchError("load Monarch categories", innerErr)
 	assert.False(t, IsMonarchAuthError(serverErr))
-	assert.Contains(t, serverErr.Error(), "failed to load Monarch categories")
+	assert.ErrorIs(t, serverErr, ErrMonarchUpstream)
+	assert.ErrorIs(t, serverErr, innerErr)
+	assert.Equal(t, "failed to load Monarch categories: 502 bad gateway", serverErr.Error())
 }
 
 func TestSelectBackend_CustomOpenAIBaseURLAndClaudeCLI(t *testing.T) {

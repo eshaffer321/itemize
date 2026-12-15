@@ -69,14 +69,8 @@ func (h *DoctorHandler) Get(w http.ResponseWriter, r *http.Request) {
 	runCtx, cancel := context.WithTimeout(r.Context(), timeout+doctorRunGrace)
 	defer cancel()
 
-	// Extend per-request write deadline for online probes so slow checks near
-	// timeout return structured JSON rather than a dropped connection.
-	if !offline {
-		rc := http.NewResponseController(w)
-		if err := rc.SetWriteDeadline(time.Now().Add(timeout + doctorWriteGrace)); err != nil && !errors.Is(err, http.ErrNotSupported) {
-			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-			return
-		}
+	if !offline && !h.extendWriteDeadline(w, timeout+doctorWriteGrace) {
+		return
 	}
 
 	cfg := h.cfg
