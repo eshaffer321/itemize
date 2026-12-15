@@ -481,10 +481,34 @@ func TestItemNeedsReview(t *testing.T) {
 		want      bool
 	}{
 		{
-			name:      "explicit NeedsReview flag always true",
-			item:      ItemReport{Source: categorizer.SourceRule, NeedsReview: true},
+			name:      "explicit NeedsReview flag on LLM needs review even above threshold",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: 0.95, NeedsReview: true},
 			threshold: 0.75,
 			want:      true,
+		},
+		{
+			name:      "explicit NeedsReview flag on LLM cache hit needs review even above threshold",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.95, NeedsReview: true},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "unassigned SourceNone always needs review even without NeedsReview flag",
+			item:      ItemReport{Source: categorizer.SourceNone, Confidence: 1.0},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "deterministic rule is immune even if NeedsReview is set",
+			item:      ItemReport{Source: categorizer.SourceRule, NeedsReview: true},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "user edit is immune even if NeedsReview is set",
+			item:      ItemReport{Source: categorizer.SourceUser, NeedsReview: true},
+			threshold: 0.75,
+			want:      false,
 		},
 		{
 			name:      "LLM below threshold needs review",

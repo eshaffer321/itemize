@@ -59,12 +59,6 @@ type SyncFetchSummaryResponse struct {
 // SyncSourceCountsResponse breaks down item categorization sources.
 type SyncSourceCountsResponse = appsync.FormattedSourceCounts
 
-// SyncItemReportResponse captures one categorized item in a sync order report.
-type SyncItemReportResponse = appsync.FormattedItemReport
-
-// SyncSplitReportResponse captures one category allocation within a sync order report.
-type SyncSplitReportResponse = appsync.FormattedSplitReport
-
 // SyncOrderReportResponse captures one order outcome in a sync result.
 type SyncOrderReportResponse = appsync.FormattedOrderReport
 

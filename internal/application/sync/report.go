@@ -29,21 +29,20 @@ func EffectiveReviewThreshold(threshold float64) float64 {
 }
 
 // ItemNeedsReview reports whether a categorized item report requires human
-// review under threshold: explicitly flagged items, or unconfirmed LLM /
-// LLM-cache items with unknown confidence or confidence below the effective
-// review threshold.
+// review under threshold, delegating to categorizer.IsLowConfidence so report
+// formatting, CLI callouts, and Monarch NeedsReview flagging share one
+// predicate. ItemReport does not carry CategoryID (which lives on the enclosing
+// SplitReport); empty-category checks happen upstream when the categorization
+// is built (producing SourceNone / NeedsReview=true).
 func ItemNeedsReview(item ItemReport, threshold float64) bool {
-	threshold = EffectiveReviewThreshold(threshold)
-	if item.NeedsReview {
-		return true
-	}
-	if item.Source == categorizer.SourceLLM && (item.ConfidenceUnknown || item.Confidence < threshold) {
-		return true
-	}
-	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && (item.ConfidenceUnknown || item.Confidence < threshold) {
-		return true
-	}
-	return false
+	return categorizer.IsLowConfidence(categorizer.ItemCategorization{
+		CategoryID:        "assigned",
+		Confidence:        item.Confidence,
+		ConfidenceUnknown: item.ConfidenceUnknown,
+		NeedsReview:       item.NeedsReview,
+		Source:            item.Source,
+		CacheSource:       item.CacheSource,
+	}, threshold)
 }
 
 // OrderOutcome describes the disposition of a single order or refund during a sync run.

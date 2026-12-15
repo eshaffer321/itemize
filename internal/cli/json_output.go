@@ -106,12 +106,6 @@ type SyncCountsJSON struct {
 	RefundSkipped   int `json:"refund_skipped,omitempty"`
 }
 
-// SyncItemJSON captures one categorized item in JSON order reports.
-type SyncItemJSON = sync.FormattedItemReport
-
-// SyncSplitJSON captures one category allocation within a JSON order report.
-type SyncSplitJSON = sync.FormattedSplitReport
-
 // SyncOrderJSON captures one order outcome in JSON sync output.
 type SyncOrderJSON = sync.FormattedOrderReport
 
