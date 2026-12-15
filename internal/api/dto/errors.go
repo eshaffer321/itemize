@@ -26,6 +26,7 @@ const (
 	ErrCodeMonarchAuthFailed    = "monarch_auth_failed"
 	ErrCodeServiceUnavailable   = "service_unavailable"
 	ErrCodeValidation           = "validation_error"
+	ErrCodeUnmatchedNotOpen     = "unmatched_not_open"
 )
 
 // NewAPIError creates a new APIError with the given code and message.
@@ -99,6 +100,15 @@ func ServiceUnavailableError(message string) APIError {
 // ValidationError creates a validation error response.
 func ValidationError(message string) APIError {
 	return NewAPIError(ErrCodeValidation, message)
+}
+
+// UnmatchedNotOpenError creates a conflict (409) error response when attempting
+// to dismiss an unmatched order that is already dismissed or resolved.
+func UnmatchedNotOpenError(message string) APIError {
+	if message == "" {
+		message = "unmatched order is not open"
+	}
+	return NewAPIError(ErrCodeUnmatchedNotOpen, message)
 }
 
 // WriteJSON writes a JSON response with the given status code.

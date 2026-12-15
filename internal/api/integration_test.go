@@ -1029,3 +1029,197 @@ func TestAPI_Integration_StatusDoctorProvidersCategories(t *testing.T) {
 	require.NoError(t, json.NewDecoder(expResp.Body).Decode(&expErr))
 	assert.Equal(t, dto.ErrCodeMonarchAuthFailed, expErr.Code)
 }
+
+func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "unmatched_api.db")
+	store, err := storage.NewStorage(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	now := time.Now().UTC().Truncate(time.Second)
+
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:              "WMT-STALE-10",
+		Provider:             "walmart",
+		OrderDate:            now.AddDate(0, 0, -10),
+		OrderTotal:           84.19,
+		ItemsSummary:         "Milk, Bread",
+		Reason:               "no matching transaction found",
+		MatchDiagnosticsJSON: `{"order_id":"WMT-STALE-10","expected_amount":84.19,"candidate_count":1,"candidates":[{"id":"tx1","date":"2026-12-05","amount":-86.19,"amount_diff":2.00,"date_diff_days":1,"reason":"amount_mismatch"}]}`,
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:      "AMZ-WIFE-8",
+		Provider:     "amazon",
+		Account:      "wife",
+		OrderDate:    now.AddDate(0, 0, -8),
+		OrderTotal:   31.40,
+		ItemsSummary: "Kindle Case",
+		Reason:       "no matching transaction found",
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:      "AMZ-PERSONAL-9",
+		Provider:     "amazon",
+		Account:      "personal",
+		OrderDate:    now.AddDate(0, 0, -9),
+		OrderTotal:   44.00,
+		ItemsSummary: "USB Cable",
+		Reason:       "no matching transaction found",
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:      "TGT-PENDING-2",
+		Provider:     "target",
+		Account:      "default",
+		OrderDate:    now.AddDate(0, 0, -2),
+		OrderTotal:   19.99,
+		ItemsSummary: "Dish Soap",
+		Reason:       "payment pending",
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:      "WMT-TODAY-0",
+		Provider:     "walmart",
+		OrderDate:    now,
+		OrderTotal:   12.00,
+		ItemsSummary: "Apples",
+		Reason:       "payment pending",
+	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:    "CST-RESOLVED",
+		Provider:   "costco",
+		OrderDate:  now.AddDate(0, 0, -12),
+		OrderTotal: 110.00,
+		Reason:     "no match",
+	}))
+	require.NoError(t, store.ResolveUnmatchedOrder("CST-RESOLVED", "txn-costco-1", now))
+
+	server := api.NewServer(api.DefaultConfig(), store, nil, nil, nil)
+	ts := httptest.NewServer(server.Router())
+	t.Cleanup(ts.Close)
+
+	postJSON := func(path, contentType, body string) *http.Response {
+		t.Helper()
+		req, reqErr := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+		require.NoError(t, reqErr)
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		return resp
+	}
+
+	// 1. GET /api/unmatched?provider=amazon:wife scopes to exact account and returns structured suggested_retries.
+	wifeResp, err := http.Get(ts.URL + "/api/unmatched?provider=amazon:wife")
+	require.NoError(t, err)
+	defer wifeResp.Body.Close()
+	require.Equal(t, http.StatusOK, wifeResp.StatusCode)
+	var wifeBody dto.UnmatchedListResponse
+	require.NoError(t, json.NewDecoder(wifeResp.Body).Decode(&wifeBody))
+	assert.Equal(t, "amazon:wife", wifeBody.Provider)
+	assert.Equal(t, dto.UnmatchedSummaryResponse{Total: 1, Open: 1, Stale: 1}, wifeBody.Summary)
+	require.Len(t, wifeBody.Orders, 1)
+	assert.Equal(t, "AMZ-WIFE-8", wifeBody.Orders[0].OrderID)
+	require.Len(t, wifeBody.SuggestedRetries, 1)
+	assert.Equal(t, "amazon", wifeBody.SuggestedRetries[0].Provider)
+	assert.Equal(t, "wife", wifeBody.SuggestedRetries[0].Account)
+	assert.Equal(t, 10, wifeBody.SuggestedRetries[0].LookbackDays)
+	assert.Equal(t, "itemize amazon -account wife -days 10", wifeBody.SuggestedRetries[0].Command)
+
+	// Invalid provider, multi-target provider, state, or limit -> 400.
+	for _, query := range []string{
+		"provider=invalid",
+		"provider=walmart,costco",
+		"state=bogus",
+		"limit=0",
+		"limit=abc",
+	} {
+		badResp, getErr := http.Get(ts.URL + "/api/unmatched?" + query)
+		require.NoError(t, getErr)
+		_ = badResp.Body.Close()
+		assert.Equal(t, http.StatusBadRequest, badResp.StatusCode, "query=%s", query)
+	}
+
+	// 2. POST /api/unmatched/{orderId}/dismiss: non-JSON -> 415, open -> 200, already dismissed/resolved -> 409, missing -> 404.
+	nonJSONResp := postJSON("/api/unmatched/AMZ-WIFE-8/dismiss", "text/plain", `{"reason":"x"}`)
+	_ = nonJSONResp.Body.Close()
+	assert.Equal(t, http.StatusUnsupportedMediaType, nonJSONResp.StatusCode)
+
+	dismResp := postJSON("/api/unmatched/AMZ-WIFE-8/dismiss", "application/json", `{"reason":"Apple Card"}`)
+	defer dismResp.Body.Close()
+	require.Equal(t, http.StatusOK, dismResp.StatusCode)
+	var dismBody dto.DismissUnmatchedResponse
+	require.NoError(t, json.NewDecoder(dismResp.Body).Decode(&dismBody))
+	assert.Equal(t, dto.DismissUnmatchedResponse{
+		OrderID:   "AMZ-WIFE-8",
+		Reason:    "Apple Card",
+		Dismissed: true,
+	}, dismBody)
+
+	// Verify persisted in SQLite.
+	storedDism, err := store.GetUnmatchedOrder("AMZ-WIFE-8")
+	require.NoError(t, err)
+	require.NotNil(t, storedDism)
+	assert.Equal(t, storage.UnmatchedStateDismissed, storedDism.State)
+	assert.Equal(t, "Apple Card", storedDism.DismissedReason)
+
+	// Re-dismiss already-dismissed -> 409 unmatched_not_open.
+	dismAgainResp := postJSON("/api/unmatched/AMZ-WIFE-8/dismiss", "application/json", `{}`)
+	defer dismAgainResp.Body.Close()
+	assert.Equal(t, http.StatusConflict, dismAgainResp.StatusCode)
+	var dismAgainErr dto.APIError
+	require.NoError(t, json.NewDecoder(dismAgainResp.Body).Decode(&dismAgainErr))
+	assert.Equal(t, dto.ErrCodeUnmatchedNotOpen, dismAgainErr.Code)
+
+	// Dismiss already-resolved -> 409 unmatched_not_open.
+	dismResResp := postJSON("/api/unmatched/CST-RESOLVED/dismiss", "application/json", `{}`)
+	defer dismResResp.Body.Close()
+	assert.Equal(t, http.StatusConflict, dismResResp.StatusCode)
+	var dismResErr dto.APIError
+	require.NoError(t, json.NewDecoder(dismResResp.Body).Decode(&dismResErr))
+	assert.Equal(t, dto.ErrCodeUnmatchedNotOpen, dismResErr.Code)
+
+	// Dismiss nonexistent -> 404.
+	dismMissResp := postJSON("/api/unmatched/NO-SUCH-ORDER/dismiss", "application/json", `{}`)
+	defer dismMissResp.Body.Close()
+	assert.Equal(t, http.StatusNotFound, dismMissResp.StatusCode)
+	var dismMissErr dto.APIError
+	require.NoError(t, json.NewDecoder(dismMissResp.Body).Decode(&dismMissErr))
+	assert.Equal(t, dto.ErrCodeNotFound, dismMissErr.Code)
+
+	// 3. POST /api/unmatched/clear:
+	//    - older_than_days: -1 -> 400
+	negResp := postJSON("/api/unmatched/clear", "application/json", `{"older_than_days":-1}`)
+	_ = negResp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, negResp.StatusCode)
+
+	//    - omitted older_than_days -> defaults to 5d, dismisses WMT-STALE-10 + AMZ-PERSONAL-9, preserves TGT-PENDING-2 + WMT-TODAY-0.
+	clearDefaultResp := postJSON("/api/unmatched/clear", "application/json", `{}`)
+	defer clearDefaultResp.Body.Close()
+	require.Equal(t, http.StatusOK, clearDefaultResp.StatusCode)
+	var clearDefaultBody dto.ClearUnmatchedResponse
+	require.NoError(t, json.NewDecoder(clearDefaultResp.Body).Decode(&clearDefaultBody))
+	assert.Equal(t, dto.ClearUnmatchedResponse{
+		OlderThanDays:  5,
+		Reason:         "cleared via API",
+		DismissedCount: 2,
+	}, clearDefaultBody)
+
+	openMid, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
+	require.NoError(t, err)
+	require.Len(t, openMid, 2)
+
+	//    - explicit older_than_days: 0 -> dismisses all remaining open orders (TGT-PENDING-2 + WMT-TODAY-0).
+	clearAllResp := postJSON("/api/unmatched/clear", "application/json", `{"older_than_days":0,"reason":"clear everything"}`)
+	defer clearAllResp.Body.Close()
+	require.Equal(t, http.StatusOK, clearAllResp.StatusCode)
+	var clearAllBody dto.ClearUnmatchedResponse
+	require.NoError(t, json.NewDecoder(clearAllResp.Body).Decode(&clearAllBody))
+	assert.Equal(t, dto.ClearUnmatchedResponse{
+		OlderThanDays:  0,
+		Reason:         "clear everything",
+		DismissedCount: 2,
+	}, clearAllBody)
+
+	openEnd, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
+	require.NoError(t, err)
+	assert.Empty(t, openEnd)
+}
