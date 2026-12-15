@@ -22,6 +22,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1496,6 +1497,7 @@ func (b *concurrentClassifyBackend) Classify(_ context.Context, req categorizer.
 func (b *concurrentClassifyBackend) HealthCheck(context.Context) error { return nil }
 
 func TestSyncService_NoCacheConcurrentWithCachedJob(t *testing.T) {
+	testenv.Isolate(t)
 	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "sync_nocache.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })

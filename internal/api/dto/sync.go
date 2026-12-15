@@ -1,5 +1,7 @@
 package dto
 
+import appsync "github.com/eshaffer321/itemize/internal/application/sync"
+
 // StartSyncRequest is the request body for starting a sync.
 type StartSyncRequest struct {
 	Provider     string `json:"provider"`          // "walmart", "costco", "amazon", "target", "homedepot"
@@ -55,49 +57,16 @@ type SyncFetchSummaryResponse struct {
 }
 
 // SyncSourceCountsResponse breaks down item categorization sources.
-type SyncSourceCountsResponse struct {
-	Rules         int `json:"rules"`
-	Cache         int `json:"cache"`
-	User          int `json:"user"`
-	LLM           int `json:"llm"`
-	Unassigned    int `json:"unassigned"`
-	LowConfidence int `json:"low_confidence"`
-}
+type SyncSourceCountsResponse = appsync.FormattedSourceCounts
 
 // SyncItemReportResponse captures one categorized item in a sync order report.
-type SyncItemReportResponse struct {
-	Name        string  `json:"name"`
-	Price       float64 `json:"price"`
-	Quantity    int     `json:"quantity"`
-	Source      string  `json:"source,omitempty"`
-	CacheSource string  `json:"cache_source,omitempty"`
-	Confidence  float64 `json:"confidence,omitempty"`
-	NeedsReview bool    `json:"needs_review"`
-}
+type SyncItemReportResponse = appsync.FormattedItemReport
 
 // SyncSplitReportResponse captures one category allocation within a sync order report.
-type SyncSplitReportResponse struct {
-	CategoryID   string                   `json:"category_id,omitempty"`
-	CategoryName string                   `json:"category_name"`
-	Amount       float64                  `json:"amount"`
-	Items        []SyncItemReportResponse `json:"items"`
-}
+type SyncSplitReportResponse = appsync.FormattedSplitReport
 
 // SyncOrderReportResponse captures one order outcome in a sync result.
-type SyncOrderReportResponse struct {
-	OrderID                 string                    `json:"order_id"`
-	OrderDate               string                    `json:"order_date,omitempty"`
-	OrderTotal              float64                   `json:"order_total"`
-	Outcome                 string                    `json:"outcome"`
-	Reason                  string                    `json:"reason,omitempty"`
-	TransactionID           string                    `json:"transaction_id,omitempty"`
-	TransactionAmount       float64                   `json:"transaction_amount,omitempty"`
-	MatchedTransactionCount int                       `json:"matched_transaction_count,omitempty"`
-	Splits                  []SyncSplitReportResponse `json:"splits"`
-	Refunds                 []SyncOrderReportResponse `json:"refunds,omitempty"`
-	GroupSize               int                       `json:"group_size,omitempty"`
-	GroupItems              []string                  `json:"group_items,omitempty"`
-}
+type SyncOrderReportResponse = appsync.FormattedOrderReport
 
 // SyncResultResponse represents the final result.
 type SyncResultResponse struct {

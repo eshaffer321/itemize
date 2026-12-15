@@ -38,12 +38,6 @@ func NewStorage(dbPath string) (*Storage, error) {
 		return nil, err
 	}
 
-	// Enable foreign key constraints (SQLite-specific)
-	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("failed to enable foreign keys: %w", err)
-	}
-
 	s := &Storage{db: db}
 
 	// Run all pending migrations using goose
@@ -905,7 +899,7 @@ func (s *Storage) LogAPICall(call *APICall) error {
 	}
 
 	_, err := s.db.Exec(query,
-		call.RunID,
+		nullInt64(call.RunID),
 		call.OrderID,
 		call.Method,
 		call.RequestJSON,
@@ -923,7 +917,7 @@ func (s *Storage) LogAPICall(call *APICall) error {
 // GetAPICallsByOrderID retrieves all API calls for a specific order
 func (s *Storage) GetAPICallsByOrderID(orderID string) ([]APICall, error) {
 	query := `
-		SELECT run_id, order_id, method, request_json, response_json, error, duration_ms, timestamp,
+		SELECT COALESCE(run_id, 0), order_id, method, request_json, response_json, error, duration_ms, timestamp,
 		       transaction_id, dry_run, phase
 		FROM api_calls
 		WHERE order_id = ?
@@ -969,7 +963,7 @@ func (s *Storage) GetAPICallsByOrderID(orderID string) ([]APICall, error) {
 // GetAPICallsByRunID retrieves all API calls for a specific sync run
 func (s *Storage) GetAPICallsByRunID(runID int64) ([]APICall, error) {
 	query := `
-		SELECT run_id, order_id, method, request_json, response_json, error, duration_ms, timestamp,
+		SELECT COALESCE(run_id, 0), order_id, method, request_json, response_json, error, duration_ms, timestamp,
 		       transaction_id, dry_run, phase
 		FROM api_calls
 		WHERE run_id = ?

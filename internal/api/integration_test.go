@@ -28,6 +28,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 // =============================================================================
@@ -1295,6 +1296,7 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 }
 
 func TestAPI_Integration_EnrichedOrdersAndDetail(t *testing.T) {
+	testenv.Isolate(t)
 	ts, store, cleanup := createTestServer(t)
 	defer cleanup()
 
@@ -1552,6 +1554,7 @@ func TestAPI_Integration_EnrichedOrdersAndDetail(t *testing.T) {
 }
 
 func TestAPI_Integration_SyncRunsFilteringAndPagination(t *testing.T) {
+	testenv.Isolate(t)
 	ts, store, cleanup := createTestServer(t)
 	defer cleanup()
 
@@ -1719,6 +1722,7 @@ func (b *integrationStubBackend) Classify(_ context.Context, req categorizer.Cla
 func (b *integrationStubBackend) HealthCheck(context.Context) error { return nil }
 
 func TestAPI_Integration_SyncNoCacheAndRunLinkage(t *testing.T) {
+	testenv.Isolate(t)
 	dbPath := filepath.Join(t.TempDir(), "sync_api.db")
 	store, err := storage.NewStorage(dbPath)
 	require.NoError(t, err)

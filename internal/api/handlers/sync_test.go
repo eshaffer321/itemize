@@ -27,6 +27,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
@@ -946,6 +947,7 @@ func (b *syncHandlerStubBackend) Classify(_ context.Context, req categorizer.Cla
 func (b *syncHandlerStubBackend) HealthCheck(context.Context) error { return nil }
 
 func TestSyncHandler_NoCacheEndToEndAndRunIDLinkage(t *testing.T) {
+	testenv.Isolate(t)
 	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "handler_sync.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = store.Close() })

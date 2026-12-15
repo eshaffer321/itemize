@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 // A time parsed from an offset that isn't the local zone's (e.g. a Walmart
@@ -85,6 +87,7 @@ func TestWithTimeFormat(t *testing.T) {
 }
 
 func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.T) {
+	testenv.Isolate(t)
 	tmpDB := createTempDB(t)
 	defer os.Remove(tmpDB)
 
@@ -131,4 +134,63 @@ func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.
 		"test.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
 		withSQLitePragmas("test.db"),
 	)
+}
+
+func TestStorage_LogAPICallZeroRunIDPreservesSnapshotUnderForeignKeys(t *testing.T) {
+	testenv.Isolate(t)
+	tmpDB := createTempDB(t)
+	defer os.Remove(tmpDB)
+
+	store, err := NewStorage(tmpDB)
+	require.NoError(t, err)
+	defer store.Close()
+
+	// When StartSyncRun fails and runID is 0, LogAPICall must store NULL run_id
+	// rather than violating FOREIGN KEY (run_id) REFERENCES sync_runs(id), and
+	// SaveTransactionSnapshot must preserve the original undo baseline on retry.
+	require.NoError(t, store.SaveTransactionSnapshot(&TransactionSnapshot{
+		RunID:                0,
+		OrderID:              "ORD-ZERO-RUN",
+		TransactionID:        "tx-zero-run",
+		Role:                 SnapshotRoleMatched,
+		OriginalAmount:       -25.00,
+		OriginalCategoryID:   "cat-orig",
+		OriginalCategoryName: "Original Category",
+		OriginalNotes:        "original notes",
+	}))
+	require.NoError(t, store.LogAPICall(&APICall{
+		RunID:         0,
+		OrderID:       "ORD-ZERO-RUN",
+		TransactionID: "tx-zero-run",
+		Phase:         "intent",
+		Method:        "Transactions.Update",
+		RequestJSON:   `{"category":"cat-new"}`,
+		DryRun:        false,
+	}))
+
+	calls, err := store.GetAPICallsByOrderID("ORD-ZERO-RUN")
+	require.NoError(t, err)
+	require.Len(t, calls, 1)
+	assert.Equal(t, int64(0), calls[0].RunID)
+	assert.Equal(t, "intent", calls[0].Phase)
+
+	// A later retry seeing mutated Monarch state must NOT overwrite OriginalCategoryID/OriginalNotes.
+	retryRunID, err := store.StartSyncRun("walmart", 14, false)
+	require.NoError(t, err)
+	require.NoError(t, store.SaveTransactionSnapshot(&TransactionSnapshot{
+		RunID:                retryRunID,
+		OrderID:              "ORD-ZERO-RUN",
+		TransactionID:        "tx-zero-run",
+		Role:                 SnapshotRoleMatched,
+		OriginalAmount:       -25.00,
+		OriginalCategoryID:   "cat-mutated",
+		OriginalCategoryName: "Mutated Category",
+		OriginalNotes:        "mutated notes",
+	}))
+
+	snaps, err := store.GetTransactionSnapshots("ORD-ZERO-RUN")
+	require.NoError(t, err)
+	require.Len(t, snaps, 1)
+	assert.Equal(t, "cat-orig", snaps[0].OriginalCategoryID)
+	assert.Equal(t, "original notes", snaps[0].OriginalNotes)
 }

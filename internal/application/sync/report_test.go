@@ -548,3 +548,89 @@ func TestItemNeedsReview(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatSourceCountsAndOrderReports(t *testing.T) {
+	assert.Equal(t, FormattedSourceCounts{
+		Rules:         1,
+		Cache:         2,
+		User:          3,
+		LLM:           4,
+		Unassigned:    5,
+		LowConfidence: 6,
+	}, FormatSourceCounts(SourceCounts{
+		Rules:         1,
+		Cache:         2,
+		User:          3,
+		LLM:           4,
+		Unassigned:    5,
+		LowConfidence: 6,
+	}))
+
+	empty := FormatOrderReports(nil, 0.75, nil)
+	assert.NotNil(t, empty)
+	assert.Empty(t, empty)
+
+	orderDate := time.Date(2026, 12, 10, 15, 0, 0, 0, time.UTC)
+	srcGroup := []string{"Item A", "Item B"}
+	formatted := FormatOrderReports([]OrderReport{
+		{
+			OrderID:                 "ORD-1",
+			OrderDate:               orderDate,
+			OrderTotal:              45.00,
+			Outcome:                 OutcomeProcessed,
+			Reason:                  "raw-reason",
+			TransactionID:           "tx-1",
+			TransactionAmount:       -45.00,
+			MatchedTransactionCount: 1,
+			Splits: []SplitReport{
+				{
+					CategoryID:   "cat-1",
+					CategoryName: "Groceries",
+					Amount:       -45.00,
+					Items: []ItemReport{
+						{Name: "Low Conf", Price: 20.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.79},
+						{Name: "High Conf", Price: 25.00, Quantity: 2, Source: categorizer.SourceLLM, Confidence: 0.85},
+					},
+				},
+			},
+			Refunds: []OrderReport{
+				{
+					OrderID:   "ORD-1-REF",
+					Outcome:   OutcomeRefund,
+					Reason:    "refund-raw",
+					GroupSize: 2,
+					Splits: []SplitReport{
+						{
+							CategoryID:   "cat-1",
+							CategoryName: "Groceries",
+							Amount:       10.00,
+							Items: []ItemReport{
+								{Name: "Returned", Price: 10.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.70},
+							},
+						},
+					},
+				},
+			},
+			GroupSize:  2,
+			GroupItems: srcGroup,
+		},
+	}, 0.80, func(s string) string { return "clean:" + s })
+
+	require.Len(t, formatted, 1)
+	got := formatted[0]
+	assert.Equal(t, "ORD-1", got.OrderID)
+	assert.Equal(t, "2026-12-10", got.OrderDate)
+	assert.Equal(t, "clean:raw-reason", got.Reason)
+	require.Len(t, got.Splits, 1)
+	require.Len(t, got.Splits[0].Items, 2)
+	assert.True(t, got.Splits[0].Items[0].NeedsReview, "0.79 < default threshold 0.80")
+	assert.False(t, got.Splits[0].Items[1].NeedsReview, "0.85 >= default threshold 0.80")
+	require.Len(t, got.Refunds, 1)
+	assert.Equal(t, "", got.Refunds[0].OrderDate, "zero OrderDate formats as empty string")
+	assert.Equal(t, "clean:refund-raw", got.Refunds[0].Reason)
+	assert.True(t, got.Refunds[0].Splits[0].Items[0].NeedsReview, "refund inherits parent threshold 0.80")
+
+	// Cloned GroupItems must not alias input slice.
+	srcGroup[0] = "MUTATED"
+	assert.Equal(t, []string{"Item A", "Item B"}, got.GroupItems)
+}

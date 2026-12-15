@@ -76,7 +76,7 @@ func (s *Storage) SaveTransactionSnapshot(snapshot *TransactionSnapshot) error {
 					WHERE order_id = ? AND dry_run = 0 AND status IN ('success', 'provisional')
 				) OR EXISTS (
 					SELECT 1 FROM api_calls
-					WHERE order_id = ? AND transaction_id = ? AND run_id = ? AND dry_run = 0
+					WHERE order_id = ? AND transaction_id = ? AND COALESCE(run_id, 0) = ? AND dry_run = 0
 					  AND phase = 'intent' AND method IN ('Transactions.Update', 'Transactions.UpdateSplits')
 				)
 			`, snapshot.OrderID, snapshot.OrderID, snapshot.TransactionID, existingRunID).Scan(&preserve); err != nil {

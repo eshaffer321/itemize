@@ -90,14 +90,7 @@ type SyncActionRequired struct {
 }
 
 // SourceCountsJSON breaks down item categorization sources.
-type SourceCountsJSON struct {
-	Rules         int `json:"rules"`
-	Cache         int `json:"cache"`
-	User          int `json:"user"`
-	LLM           int `json:"llm"`
-	Unassigned    int `json:"unassigned"`
-	LowConfidence int `json:"low_confidence"`
-}
+type SourceCountsJSON = sync.FormattedSourceCounts
 
 // SyncCountsJSON summarizes order outcomes for a single sync target.
 type SyncCountsJSON struct {
@@ -114,39 +107,13 @@ type SyncCountsJSON struct {
 }
 
 // SyncItemJSON captures one categorized item in JSON order reports.
-type SyncItemJSON struct {
-	Name        string  `json:"name"`
-	Price       float64 `json:"price"`
-	Quantity    int     `json:"quantity"`
-	Source      string  `json:"source,omitempty"`
-	CacheSource string  `json:"cache_source,omitempty"`
-	Confidence  float64 `json:"confidence,omitempty"`
-	NeedsReview bool    `json:"needs_review"`
-}
+type SyncItemJSON = sync.FormattedItemReport
 
 // SyncSplitJSON captures one category allocation within a JSON order report.
-type SyncSplitJSON struct {
-	CategoryID   string         `json:"category_id,omitempty"`
-	CategoryName string         `json:"category_name"`
-	Amount       float64        `json:"amount"`
-	Items        []SyncItemJSON `json:"items"`
-}
+type SyncSplitJSON = sync.FormattedSplitReport
 
 // SyncOrderJSON captures one order outcome in JSON sync output.
-type SyncOrderJSON struct {
-	OrderID                 string          `json:"order_id"`
-	OrderDate               string          `json:"order_date,omitempty"`
-	OrderTotal              float64         `json:"order_total"`
-	Outcome                 string          `json:"outcome"`
-	Reason                  string          `json:"reason,omitempty"`
-	TransactionID           string          `json:"transaction_id,omitempty"`
-	TransactionAmount       float64         `json:"transaction_amount,omitempty"`
-	MatchedTransactionCount int             `json:"matched_transaction_count,omitempty"`
-	Splits                  []SyncSplitJSON `json:"splits"`
-	Refunds                 []SyncOrderJSON `json:"refunds,omitempty"`
-	GroupSize               int             `json:"group_size,omitempty"`
-	GroupItems              []string        `json:"group_items,omitempty"`
-}
+type SyncOrderJSON = sync.FormattedOrderReport
 
 // ProviderSyncJSONOutput is the structured payload for `itemize <provider> -json`.
 type ProviderSyncJSONOutput struct {
@@ -452,17 +419,6 @@ func exitCodeForMultiSync(res *sync.MultiRunResult) int {
 	return ExitCodeOK
 }
 
-func toSourceCountsJSON(s sync.SourceCounts) SourceCountsJSON {
-	return SourceCountsJSON{
-		Rules:         s.Rules,
-		Cache:         s.Cache,
-		User:          s.User,
-		LLM:           s.LLM,
-		Unassigned:    s.Unassigned,
-		LowConfidence: s.LowConfidence,
-	}
-}
-
 func computeSyncCountsJSON(res *sync.Result) SyncCountsJSON {
 	if res == nil {
 		return SyncCountsJSON{}
@@ -502,63 +458,6 @@ func computeSyncCountsJSON(res *sync.Result) SyncCountsJSON {
 		Failed:          res.ErrorCount,
 		RefundProcessed: res.RefundProcessedCount,
 		RefundSkipped:   res.RefundSkippedCount,
-	}
-}
-
-func toSyncOrderJSON(r sync.OrderReport, defaultThreshold float64) SyncOrderJSON {
-	threshold := sync.EffectiveReviewThreshold(r.ReviewThreshold)
-	if r.ReviewThreshold <= 0 {
-		threshold = sync.EffectiveReviewThreshold(defaultThreshold)
-	}
-
-	splits := make([]SyncSplitJSON, 0, len(r.Splits))
-	for _, sp := range r.Splits {
-		items := make([]SyncItemJSON, 0, len(sp.Items))
-		for _, it := range sp.Items {
-			items = append(items, SyncItemJSON{
-				Name:        it.Name,
-				Price:       it.Price,
-				Quantity:    it.Quantity,
-				Source:      it.Source,
-				CacheSource: it.CacheSource,
-				Confidence:  it.Confidence,
-				NeedsReview: sync.ItemNeedsReview(it, threshold),
-			})
-		}
-		splits = append(splits, SyncSplitJSON{
-			CategoryID:   sp.CategoryID,
-			CategoryName: sp.CategoryName,
-			Amount:       sp.Amount,
-			Items:        items,
-		})
-	}
-
-	var refunds []SyncOrderJSON
-	if len(r.Refunds) > 0 {
-		refunds = make([]SyncOrderJSON, 0, len(r.Refunds))
-		for _, rf := range r.Refunds {
-			refunds = append(refunds, toSyncOrderJSON(rf, threshold))
-		}
-	}
-
-	var groupItems []string
-	if len(r.GroupItems) > 0 {
-		groupItems = append([]string(nil), r.GroupItems...)
-	}
-
-	return SyncOrderJSON{
-		OrderID:                 r.OrderID,
-		OrderDate:               appstatus.FormatDate(r.OrderDate),
-		OrderTotal:              r.OrderTotal,
-		Outcome:                 string(r.Outcome),
-		Reason:                  r.Reason,
-		TransactionID:           r.TransactionID,
-		TransactionAmount:       r.TransactionAmount,
-		MatchedTransactionCount: r.MatchedTransactionCount,
-		Splits:                  splits,
-		Refunds:                 refunds,
-		GroupSize:               r.GroupSize,
-		GroupItems:              groupItems,
 	}
 }
 
@@ -728,11 +627,8 @@ func buildProviderSyncJSONOutput(
 		out.Quit = res.Quit
 		out.ReviewThreshold = sync.EffectiveReviewThreshold(res.ReviewThreshold)
 		out.Summary = computeSyncCountsJSON(res)
-		out.Categorization = toSourceCountsJSON(res.Sources)
-		out.Orders = make([]SyncOrderJSON, 0, len(res.OrderReports))
-		for _, r := range res.OrderReports {
-			out.Orders = append(out.Orders, toSyncOrderJSON(r, out.ReviewThreshold))
-		}
+		out.Categorization = sync.FormatSourceCounts(res.Sources)
+		out.Orders = sync.FormatOrderReports(res.OrderReports, out.ReviewThreshold, nil)
 		for _, e := range res.Errors {
 			if e != nil {
 				out.Errors = append(out.Errors, e.Error())
@@ -848,7 +744,7 @@ func buildMultiSyncJSONOutput(
 			EligibleCategories: res.Preflight.EligibleCategories,
 		}
 	}
-	out.Categorization = toSourceCountsJSON(res.Sources)
+	out.Categorization = sync.FormatSourceCounts(res.Sources)
 
 	out.SkippedTargets = make([]SkippedTargetJSON, 0, len(res.Skipped))
 	for _, sk := range res.Skipped {
@@ -897,11 +793,8 @@ func buildMultiSyncJSONOutput(
 			tJSON.RunID = tr.Result.RunID
 			tJSON.Quit = tr.Result.Quit
 			tJSON.Summary = computeSyncCountsJSON(tr.Result)
-			tJSON.Categorization = toSourceCountsJSON(tr.Result.Sources)
-			tJSON.Orders = make([]SyncOrderJSON, 0, len(tr.Result.OrderReports))
-			for _, r := range tr.Result.OrderReports {
-				tJSON.Orders = append(tJSON.Orders, toSyncOrderJSON(r, out.ReviewThreshold))
-			}
+			tJSON.Categorization = sync.FormatSourceCounts(tr.Result.Sources)
+			tJSON.Orders = sync.FormatOrderReports(tr.Result.OrderReports, out.ReviewThreshold, nil)
 			for _, e := range tr.Result.Errors {
 				if e != nil {
 					tJSON.Errors = append(tJSON.Errors, e.Error())

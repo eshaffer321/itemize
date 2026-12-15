@@ -11,6 +11,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 func newTestSQLite(t *testing.T) *storage.Storage {
@@ -238,6 +239,37 @@ func TestBuild_SQLiteAggregationAndHomeDepotNormalization(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, hdKey.LastRuns, 1)
 	assert.Equal(t, rHD, hdKey.LastRuns[0].RunID)
+}
+
+func TestBuild_ProviderFilterPushdownSurvivesBeyondDefaultRunsLookback(t *testing.T) {
+	testenv.Isolate(t)
+	store := newTestSQLite(t)
+
+	// Seed one older "Home Depot" run followed by > DefaultRunsLookback (100) newer
+	// "Walmart" runs so an unfiltered top-100 scan would crowd out the Home Depot run.
+	olderHD, err := store.StartSyncRun("Home Depot", 14, false)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(olderHD, 2, 2, 0, 0))
+	_, err = store.DB().Exec(`UPDATE sync_runs SET started_at = '2026-01-01 00:00:00' WHERE id = ?`, olderHD)
+	require.NoError(t, err)
+
+	for i := range status.DefaultRunsLookback + 5 {
+		id, startErr := store.StartSyncRun("Walmart", 14, false)
+		require.NoError(t, startErr)
+		ts := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Add(time.Duration(i) * time.Minute).Format("2006-01-02 15:04:05")
+		_, execErr := store.DB().Exec(`UPDATE sync_runs SET started_at = ? WHERE id = ?`, ts, id)
+		require.NoError(t, execErr)
+	}
+
+	got, err := status.Build(store, status.Options{
+		Provider: "homedepot",
+		Days:     0,
+		Now:      time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+	})
+	require.NoError(t, err)
+	require.Len(t, got.LastRuns, 1)
+	assert.Equal(t, olderHD, got.LastRuns[0].RunID)
+	assert.Equal(t, "Home Depot", got.LastRuns[0].Provider)
 }
 
 func TestLatestRunsByProvider_TieBreaksByIDAndDeduplicatesAliases(t *testing.T) {

@@ -3,6 +3,7 @@ package sync
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -78,6 +79,140 @@ type SourceCounts struct {
 	LLM           int
 	Unassigned    int
 	LowConfidence int
+}
+
+// FormattedSourceCounts is the JSON wire representation of SourceCounts shared
+// by CLI JSON output and HTTP API responses.
+type FormattedSourceCounts struct {
+	Rules         int `json:"rules"`
+	Cache         int `json:"cache"`
+	User          int `json:"user"`
+	LLM           int `json:"llm"`
+	Unassigned    int `json:"unassigned"`
+	LowConfidence int `json:"low_confidence"`
+}
+
+// FormatSourceCounts converts SourceCounts into its shared JSON wire struct.
+func FormatSourceCounts(s SourceCounts) FormattedSourceCounts {
+	return FormattedSourceCounts(s)
+}
+
+// FormattedItemReport is the JSON wire representation of one categorized item
+// shared by CLI JSON output and HTTP API responses.
+type FormattedItemReport struct {
+	Name        string  `json:"name"`
+	Price       float64 `json:"price"`
+	Quantity    int     `json:"quantity"`
+	Source      string  `json:"source,omitempty"`
+	CacheSource string  `json:"cache_source,omitempty"`
+	Confidence  float64 `json:"confidence,omitempty"`
+	NeedsReview bool    `json:"needs_review"`
+}
+
+// FormattedSplitReport is the JSON wire representation of one category
+// allocation within a sync order report.
+type FormattedSplitReport struct {
+	CategoryID   string                `json:"category_id,omitempty"`
+	CategoryName string                `json:"category_name"`
+	Amount       float64               `json:"amount"`
+	Items        []FormattedItemReport `json:"items"`
+}
+
+// FormattedOrderReport is the JSON wire representation of an OrderReport shared
+// by CLI JSON output and HTTP API responses.
+type FormattedOrderReport struct {
+	OrderID                 string                 `json:"order_id"`
+	OrderDate               string                 `json:"order_date,omitempty"`
+	OrderTotal              float64                `json:"order_total"`
+	Outcome                 string                 `json:"outcome"`
+	Reason                  string                 `json:"reason,omitempty"`
+	TransactionID           string                 `json:"transaction_id,omitempty"`
+	TransactionAmount       float64                `json:"transaction_amount,omitempty"`
+	MatchedTransactionCount int                    `json:"matched_transaction_count,omitempty"`
+	Splits                  []FormattedSplitReport `json:"splits"`
+	Refunds                 []FormattedOrderReport `json:"refunds,omitempty"`
+	GroupSize               int                    `json:"group_size,omitempty"`
+	GroupItems              []string               `json:"group_items,omitempty"`
+}
+
+// FormatOrderReport converts an OrderReport into its shared JSON wire struct,
+// computing per-item needs_review with ItemNeedsReview and applying an optional
+// formatReason transform (e.g., diagnostic sanitization on HTTP endpoints).
+func FormatOrderReport(r OrderReport, defaultThreshold float64, formatReason func(string) string) FormattedOrderReport {
+	threshold := EffectiveReviewThreshold(r.ReviewThreshold)
+	if r.ReviewThreshold <= 0 {
+		threshold = EffectiveReviewThreshold(defaultThreshold)
+	}
+
+	splits := make([]FormattedSplitReport, 0, len(r.Splits))
+	for _, sp := range r.Splits {
+		items := make([]FormattedItemReport, 0, len(sp.Items))
+		for _, it := range sp.Items {
+			items = append(items, FormattedItemReport{
+				Name:        it.Name,
+				Price:       it.Price,
+				Quantity:    it.Quantity,
+				Source:      it.Source,
+				CacheSource: it.CacheSource,
+				Confidence:  it.Confidence,
+				NeedsReview: ItemNeedsReview(it, threshold),
+			})
+		}
+		splits = append(splits, FormattedSplitReport{
+			CategoryID:   sp.CategoryID,
+			CategoryName: sp.CategoryName,
+			Amount:       sp.Amount,
+			Items:        items,
+		})
+	}
+
+	var refunds []FormattedOrderReport
+	if len(r.Refunds) > 0 {
+		refunds = make([]FormattedOrderReport, 0, len(r.Refunds))
+		for _, rf := range r.Refunds {
+			refunds = append(refunds, FormatOrderReport(rf, threshold, formatReason))
+		}
+	}
+
+	var groupItems []string
+	if len(r.GroupItems) > 0 {
+		groupItems = slices.Clone(r.GroupItems)
+	}
+
+	orderDate := ""
+	if !r.OrderDate.IsZero() {
+		orderDate = r.OrderDate.Format("2006-01-02")
+	}
+
+	reason := r.Reason
+	if formatReason != nil {
+		reason = formatReason(reason)
+	}
+
+	return FormattedOrderReport{
+		OrderID:                 r.OrderID,
+		OrderDate:               orderDate,
+		OrderTotal:              r.OrderTotal,
+		Outcome:                 string(r.Outcome),
+		Reason:                  reason,
+		TransactionID:           r.TransactionID,
+		TransactionAmount:       r.TransactionAmount,
+		MatchedTransactionCount: r.MatchedTransactionCount,
+		Splits:                  splits,
+		Refunds:                 refunds,
+		GroupSize:               r.GroupSize,
+		GroupItems:              groupItems,
+	}
+}
+
+// FormatOrderReports converts a slice of OrderReports into a non-nil slice of
+// shared JSON wire structs.
+func FormatOrderReports(reports []OrderReport, defaultThreshold float64, formatReason func(string) string) []FormattedOrderReport {
+	out := make([]FormattedOrderReport, 0, len(reports))
+	for _, r := range reports {
+		out = append(out, FormatOrderReport(r, defaultThreshold, formatReason))
+	}
+	return out
 }
 
 // ItemReport captures one categorized item for CLI rendering.

@@ -3,7 +3,6 @@ package handlers
 import (
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"time"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
-	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 )
 
@@ -214,16 +212,9 @@ func toSyncResultResponse(res *appsync.Result) *dto.SyncResultResponse {
 		RefundProcessedCount: res.RefundProcessedCount,
 		RefundSkippedCount:   res.RefundSkippedCount,
 		ErrorCount:           res.ErrorCount,
-		Sources: dto.SyncSourceCountsResponse{
-			Rules:         res.Sources.Rules,
-			Cache:         res.Sources.Cache,
-			User:          res.Sources.User,
-			LLM:           res.Sources.LLM,
-			Unassigned:    res.Sources.Unassigned,
-			LowConfidence: res.Sources.LowConfidence,
-		},
-		ReviewThreshold: res.ReviewThreshold,
-		OrderReports:    make([]dto.SyncOrderReportResponse, 0, len(res.OrderReports)),
+		Sources:              appsync.FormatSourceCounts(res.Sources),
+		ReviewThreshold:      res.ReviewThreshold,
+		OrderReports:         appsync.FormatOrderReports(res.OrderReports, res.ReviewThreshold, httpsec.SanitizeDiagnosticText),
 	}
 
 	if res.FetchSummary != (appsync.FetchSummary{}) {
@@ -234,10 +225,6 @@ func toSyncResultResponse(res *appsync.Result) *dto.SyncResultResponse {
 			EligibleCategories: res.FetchSummary.EligibleCategories,
 			Owner:              res.FetchSummary.Owner,
 		}
-	}
-
-	for _, report := range res.OrderReports {
-		out.OrderReports = append(out.OrderReports, toSyncOrderReportResponse(report, res.ReviewThreshold))
 	}
 
 	if len(res.NonOrderErrors) > 0 {
@@ -253,63 +240,6 @@ func toSyncResultResponse(res *appsync.Result) *dto.SyncResultResponse {
 	}
 
 	return out
-}
-
-func toSyncOrderReportResponse(r appsync.OrderReport, defaultThreshold float64) dto.SyncOrderReportResponse {
-	threshold := appsync.EffectiveReviewThreshold(r.ReviewThreshold)
-	if r.ReviewThreshold <= 0 {
-		threshold = appsync.EffectiveReviewThreshold(defaultThreshold)
-	}
-
-	splits := make([]dto.SyncSplitReportResponse, 0, len(r.Splits))
-	for _, sp := range r.Splits {
-		items := make([]dto.SyncItemReportResponse, 0, len(sp.Items))
-		for _, it := range sp.Items {
-			items = append(items, dto.SyncItemReportResponse{
-				Name:        it.Name,
-				Price:       it.Price,
-				Quantity:    it.Quantity,
-				Source:      it.Source,
-				CacheSource: it.CacheSource,
-				Confidence:  it.Confidence,
-				NeedsReview: appsync.ItemNeedsReview(it, threshold),
-			})
-		}
-		splits = append(splits, dto.SyncSplitReportResponse{
-			CategoryID:   sp.CategoryID,
-			CategoryName: sp.CategoryName,
-			Amount:       sp.Amount,
-			Items:        items,
-		})
-	}
-
-	var refunds []dto.SyncOrderReportResponse
-	if len(r.Refunds) > 0 {
-		refunds = make([]dto.SyncOrderReportResponse, 0, len(r.Refunds))
-		for _, rf := range r.Refunds {
-			refunds = append(refunds, toSyncOrderReportResponse(rf, threshold))
-		}
-	}
-
-	var groupItems []string
-	if len(r.GroupItems) > 0 {
-		groupItems = slices.Clone(r.GroupItems)
-	}
-
-	return dto.SyncOrderReportResponse{
-		OrderID:                 r.OrderID,
-		OrderDate:               appstatus.FormatDate(r.OrderDate),
-		OrderTotal:              r.OrderTotal,
-		Outcome:                 string(r.Outcome),
-		Reason:                  httpsec.SanitizeDiagnosticText(r.Reason),
-		TransactionID:           r.TransactionID,
-		TransactionAmount:       r.TransactionAmount,
-		MatchedTransactionCount: r.MatchedTransactionCount,
-		Splits:                  splits,
-		Refunds:                 refunds,
-		GroupSize:               r.GroupSize,
-		GroupItems:              groupItems,
-	}
 }
 
 // toProgressResponse converts progress to API response.
