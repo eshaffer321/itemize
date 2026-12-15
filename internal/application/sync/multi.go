@@ -141,11 +141,11 @@ type TargetRunConfig struct {
 	ConfigureOpts  func(opts *Options)
 }
 
-// RunTargetOrchestration resolves the target's exact provider account and
-// household owner, instantiates its provider, wires Orchestrator Options with
-// shared claims, and runs Orchestrator.Run. Both `itemize sync` and
-// `POST /api/sync/all` delegate per-target execution here so owner resolution
-// and Options wiring stay in one place.
+// RunTargetOrchestration resolves the target's provider account and household
+// owner, instantiates its provider, wires Orchestrator Options with optional
+// shared claims, and runs Orchestrator.Run. `itemize sync`, `POST /api/sync`,
+// and `POST /api/sync/all` all delegate target execution here so owner
+// resolution and Options wiring stay in one place.
 func RunTargetOrchestration(
 	ctx context.Context,
 	target targets.Target,
@@ -162,7 +162,7 @@ func RunTargetOrchestration(
 
 	var owner string
 	if rc.Config != nil {
-		owner = rc.Config.ResolveOwnerExact(target.Provider, target.Account)
+		owner = rc.Config.ResolveOwner(target.Provider, target.Account)
 	}
 	if rc.BeforeRun != nil {
 		rc.BeforeRun(provider, owner)

@@ -234,6 +234,10 @@ func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, e
 	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
 		return "", fmt.Errorf("%w: provider %s does not support account selection", ErrInvalidSyncRequest, req.Provider)
 	}
+	// Resolve the default account upfront so account-name validation,
+	// StartSyncResponse.Account, and the procguard op name use the effective
+	// account before launching the worker. RunTargetOrchestration applies
+	// target.ProviderAccount idempotently on the already-resolved account.
 	req.Account = config.ResolveDefaultAccount(s.cfg, req.Provider, req.Account)
 	if !targets.IsValidAccountName(req.Account) {
 		return "", fmt.Errorf("%w: invalid account name %q: use only letters, numbers, dashes, and underscores", ErrInvalidSyncRequest, req.Account)
@@ -681,52 +685,36 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 		LastUpdate:   time.Now(),
 	})
 
-	// Create provider
-	provider, err := s.newJobProvider(ctx, job.Request.Provider, job.Request.Account, job.Request.Verbose)
-	if err != nil {
-		if ctx.Err() == context.Canceled {
-			return
-		}
-		s.failJob(job.ID, err)
-		return
-	}
-
-	// Derive sync-scoped logger from the server logger (or a debug serve logger for verbose jobs).
-	syncLogger := s.jobSyncLogger(job.Request.Verbose)
-
-	// Create orchestrator (using a job-local in-memory cache when NoCache is set
-	// so shared s.clients is never mutated and concurrent jobs cannot race).
-	jobClients := s.jobClientsFor(job.Request.NoCache)
-	orchestrator := appsync.NewOrchestrator(provider, jobClients, s.storage, syncLogger)
-
-	// Update progress to fetching
-	s.updateJobStatus(job.ID, StatusRunning, SyncProgress{
-		CurrentPhase: "fetching_orders",
-		LastUpdate:   time.Now(),
-	})
-
-	// Convert request to options with progress callback
-	var owner string
-	if s.cfg != nil {
-		owner = s.cfg.ResolveOwner(job.Request.Provider, job.Request.Account)
-	}
-	opts := appsync.Options{
-		DryRun:       job.Request.DryRun,
+	target := targets.Target{
+		Provider:     job.Request.Provider,
+		Account:      job.Request.Account,
 		LookbackDays: job.Request.LookbackDays,
 		MaxOrders:    job.Request.MaxOrders,
-		Force:        job.Request.Force,
-		Verbose:      job.Request.Verbose,
-		OrderID:      job.Request.OrderID,
-		Owner:        owner,
-		Account:      job.Request.Account,
-		ProgressCallback: func(update appsync.ProgressUpdate) {
-			s.updateJobProgress(job.ID, update)
-		},
 	}
 
-	// Run sync
-	result, err := orchestrator.Run(ctx, opts)
-
+	result, err := appsync.RunTargetOrchestration(ctx, target, nil, appsync.TargetRunConfig{
+		Config:         s.cfg,
+		Clients:        s.jobClientsFor(job.Request.NoCache),
+		Storage:        s.storage,
+		Logger:         s.jobSyncLogger(job.Request.Verbose),
+		DryRun:         job.Request.DryRun,
+		Force:          job.Request.Force,
+		Verbose:        job.Request.Verbose,
+		CreateProvider: s.targetProviderFactory(job.Request.Verbose),
+		BeforeRun: func(_ providers.OrderProvider, _ string) {
+			s.updateJobStatus(job.ID, StatusRunning, SyncProgress{
+				CurrentPhase: "fetching_orders",
+				LastUpdate:   time.Now(),
+			})
+		},
+		ConfigureOpts: func(opts *appsync.Options) {
+			opts.OrderID = job.Request.OrderID
+			opts.Account = job.Request.Account
+			opts.ProgressCallback = func(update appsync.ProgressUpdate) {
+				s.updateJobProgress(job.ID, update)
+			}
+		},
+	})
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			// Already marked by CancelSync or MarkStaleJobsAsFailed
@@ -747,16 +735,18 @@ func (s *SyncService) jobSyncLogger(verbose bool) *slog.Logger {
 	return logging.WithSystem(s.log(), "sync")
 }
 
-func (s *SyncService) newJobProvider(ctx context.Context, provider, account string, verbose bool) (providers.OrderProvider, error) {
-	factory, ok := s.providerFactory[provider]
-	if !ok {
-		return nil, fmt.Errorf("no factory for provider: %s", provider)
+func (s *SyncService) targetProviderFactory(verbose bool) func(context.Context, targets.Target, string) (providers.OrderProvider, error) {
+	return func(ctx context.Context, t targets.Target, account string) (providers.OrderProvider, error) {
+		factory, ok := s.providerFactory[t.Provider]
+		if !ok {
+			return nil, fmt.Errorf("no factory for provider: %s", t.Provider)
+		}
+		p, err := factory(ctx, s.cfg, account, verbose)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create provider: %w", err)
+		}
+		return p, nil
 	}
-	p, err := factory(ctx, s.cfg, account, verbose)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create provider: %w", err)
-	}
-	return p, nil
 }
 
 func (s *SyncService) jobClientsFor(noCache bool) *clients.Clients {
@@ -825,16 +815,14 @@ func (s *SyncService) runMultiSyncJob(
 		}
 
 		return appsync.RunTargetOrchestration(tctx, target, claims, appsync.TargetRunConfig{
-			Config:  s.cfg,
-			Clients: jobClients,
-			Storage: s.storage,
-			Logger:  syncLogger,
-			DryRun:  req.DryRun,
-			Force:   req.Force,
-			Verbose: req.Verbose,
-			CreateProvider: func(pctx context.Context, t targets.Target, account string) (providers.OrderProvider, error) {
-				return s.newJobProvider(pctx, t.Provider, account, req.Verbose)
-			},
+			Config:         s.cfg,
+			Clients:        jobClients,
+			Storage:        s.storage,
+			Logger:         syncLogger,
+			DryRun:         req.DryRun,
+			Force:          req.Force,
+			Verbose:        req.Verbose,
+			CreateProvider: s.targetProviderFactory(req.Verbose),
 			BeforeRun: func(_ providers.OrderProvider, _ string) {
 				s.mutateJob(job.ID, func(j *SyncJob) {
 					j.Status = StatusRunning

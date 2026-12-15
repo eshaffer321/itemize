@@ -495,30 +495,6 @@ func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
 	}
 }
 
-func TestConfig_ResolveOwnerExact(t *testing.T) {
-	var nilCfg *Config
-	assert.Equal(t, "", nilCfg.ResolveOwnerExact("amazon", ""))
-
-	cfg := &Config{}
-	cfg.Providers.Amazon.AccountName = "wife"
-	cfg.Providers.Amazon.AccountOwners = map[string]string{
-		"wife": "Jane",
-	}
-
-	// ResolveOwner falls back from "" to configured AccountName ("wife"),
-	// whereas ResolveOwnerExact keeps "" bound to legacy cookies.json.
-	assert.Equal(t, "Jane", cfg.ResolveOwner("amazon", ""))
-	assert.Equal(t, "", cfg.ResolveOwnerExact("amazon", ""))
-	assert.Equal(t, "Jane", cfg.ResolveOwnerExact("amazon", "wife"))
-
-	// Provider-level owner and "default" alias still apply to legacy "".
-	cfg.Providers.Amazon.Owner = "Shared"
-	assert.Equal(t, "Shared", cfg.ResolveOwnerExact("amazon", ""))
-
-	cfg.Providers.Amazon.AccountOwners["default"] = "Erick"
-	assert.Equal(t, "Erick", cfg.ResolveOwnerExact("amazon", ""))
-}
-
 func TestConfig_ZeroAPIKeyLLMSettingsAndEnvOverrides(t *testing.T) {
 	tmpDir := testenv.Isolate(t)
 	configPath := filepath.Join(tmpDir, "config.yaml")

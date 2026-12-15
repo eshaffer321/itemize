@@ -2787,62 +2787,116 @@ func TestSyncService_StartMultiSync_CancelledRequestContextRollsBackLocksAndRegi
 	})
 }
 
-func TestSyncService_StartMultiSync_LegacyAmazonUsesExactOwner(t *testing.T) {
+func TestSyncService_SingleAndMultiSyncResolveSameOwner(t *testing.T) {
 	testenv.Isolate(t)
-	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "owner_exact.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
 
-	mClient := newServiceTestMonarchClient(t, nil)
-	sharedClients := &clients.Clients{
-		Monarch:     mClient,
-		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, clients.NewStorageCache(store, testLogger())),
-	}
-
-	cfg := &config.Config{}
-	cfg.Providers.Amazon.AccountName = "wife"
-	cfg.Providers.Amazon.Accounts = []string{"default", "wife"}
-	cfg.Providers.Amazon.AccountOwners = map[string]string{
-		"wife": "Shared",
-	}
-
-	svc := NewSyncService(cfg, sharedClients, store, testLogger(), map[string]ProviderFactory{
-		"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
-			return &syncTestProvider{
-				name:        "amazon",
-				displayName: "Amazon (" + account + ")",
-			}, nil
+	for _, tc := range []struct {
+		name      string
+		cfg       func() *config.Config
+		disc      targets.Discovery
+		wantOwner string
+	}{
+		{
+			name: "configured Amazon AccountName and AccountOwners agree across single and multi sync",
+			cfg: func() *config.Config {
+				c := &config.Config{}
+				c.Providers.Amazon.AccountName = "wife"
+				c.Providers.Amazon.Accounts = []string{"default", "wife"}
+				c.Providers.Amazon.AccountOwners = map[string]string{
+					"wife": "Shared",
+				}
+				return c
+			},
+			disc:      targets.Discovery{AmazonAccounts: []string{"", "wife"}},
+			wantOwner: "Shared",
 		},
-	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-		return targets.Discovery{
-			AmazonAccounts: []string{"", "wife"},
-		}, nil
-	}))
+		{
+			name: "legacy Amazon default owner agrees across single and multi sync",
+			cfg: func() *config.Config {
+				c := &config.Config{}
+				c.Providers.Amazon.AccountOwners = map[string]string{
+					"default": "Shared",
+				}
+				return c
+			},
+			disc:      targets.Discovery{AmazonAccounts: []string{""}},
+			wantOwner: "Shared",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := storage.NewStorage(filepath.Join(t.TempDir(), "owner_parity.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
 
-	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
-	require.NoError(t, err)
+			mClient := newServiceTestMonarchClient(t, nil)
+			sharedClients := &clients.Clients{
+				Monarch:     mClient,
+				Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, clients.NewStorageCache(store, testLogger())),
+			}
 
-	var job *SyncJob
-	require.Eventually(t, func() bool {
-		j, getErr := svc.GetSyncJob(jobID)
-		if getErr != nil {
-			return false
-		}
-		job = j
-		return j.Status == StatusCompleted || j.Status == StatusFailed
-	}, 5*time.Second, 10*time.Millisecond)
+			svc := NewSyncService(tc.cfg(), sharedClients, store, testLogger(), map[string]ProviderFactory{
+				"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+					return &syncTestProvider{
+						name:        "amazon",
+						displayName: "Amazon (" + account + ")",
+					}, nil
+				},
+			}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+				return tc.disc, nil
+			}))
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = svc.Shutdown(ctx)
+			})
 
-	require.Equal(t, StatusCompleted, job.Status, "error=%v", job.Error)
-	require.NotNil(t, job.MultiResult)
-	require.Len(t, job.MultiResult.Targets, 2)
+			// Single-provider POST /api/sync path.
+			singleID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: true})
+			require.NoError(t, err)
+			var singleJob *SyncJob
+			require.Eventually(t, func() bool {
+				j, getErr := svc.GetSyncJob(singleID)
+				if getErr != nil {
+					return false
+				}
+				singleJob = j
+				return j.Status == StatusCompleted || j.Status == StatusFailed
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, StatusCompleted, singleJob.Status, "error=%v", singleJob.Error)
+			require.NotNil(t, singleJob.Result)
+			assert.Equal(t, tc.wantOwner, singleJob.Result.FetchSummary.Owner)
 
-	assert.Equal(t, "", job.MultiResult.Targets[0].Target.Account)
-	require.NotNil(t, job.MultiResult.Targets[0].Result)
-	assert.Equal(t, "", job.MultiResult.Targets[0].Result.FetchSummary.Owner, "legacy Amazon account must not inherit Amazon.AccountName owner")
+			// Wait for amazon provider lock release before starting multi-sync.
+			require.Eventually(t, func() bool {
+				if !svc.tryLockProvider("amazon") {
+					return false
+				}
+				svc.unlockProvider("amazon")
+				return true
+			}, 2*time.Second, 10*time.Millisecond)
 
-	assert.Equal(t, "wife", job.MultiResult.Targets[1].Target.Account)
-	require.NotNil(t, job.MultiResult.Targets[1].Result)
-	assert.Equal(t, "Shared", job.MultiResult.Targets[1].Result.FetchSummary.Owner, "named Amazon account must apply its exact owner")
+			// Multi-provider POST /api/sync/all path.
+			multiID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+			require.NoError(t, err)
+			var multiJob *SyncJob
+			require.Eventually(t, func() bool {
+				j, getErr := svc.GetSyncJob(multiID)
+				if getErr != nil {
+					return false
+				}
+				multiJob = j
+				return j.Status == StatusCompleted || j.Status == StatusFailed
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, StatusCompleted, multiJob.Status, "error=%v", multiJob.Error)
+			require.NotNil(t, multiJob.MultiResult)
+			require.NotEmpty(t, multiJob.MultiResult.Targets)
+			for _, tr := range multiJob.MultiResult.Targets {
+				require.NotNil(t, tr.Result)
+				assert.Equal(t, singleJob.Result.FetchSummary.Owner, tr.Result.FetchSummary.Owner,
+					"POST /api/sync and POST /api/sync/all must resolve the same owner")
+			}
+		})
+	}
 }
 
 type blockingCompleteRunStorage struct {
