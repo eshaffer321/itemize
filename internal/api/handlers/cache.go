@@ -1,0 +1,238 @@
+package handlers
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/eshaffer321/itemize/internal/api/dto"
+	appcache "github.com/eshaffer321/itemize/internal/application/cache"
+	appstatus "github.com/eshaffer321/itemize/internal/application/status"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+)
+
+// CacheHandler handles /api/cache category cache inspection, deletion, clearing,
+// and deterministic rule suggestion endpoints.
+type CacheHandler struct {
+	*Base
+	cfg *config.Config
+}
+
+// NewCacheHandler creates a cache handler backed by repo and optional app config.
+func NewCacheHandler(repo storage.Repository, cfg *config.Config) *CacheHandler {
+	return &CacheHandler{
+		Base: NewBase(repo),
+		cfg:  cfg,
+	}
+}
+
+// List handles GET /api/cache.
+func (h *CacheHandler) List(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
+	limit, err := parsePositiveIntParam(r, "limit", appcache.DefaultListLimit, appcache.MaxListLimit)
+	if err != nil {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
+		return
+	}
+
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	rows, err := h.repo.ListCachedCategories(query, limit)
+	if err != nil {
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return
+	}
+
+	threshold := appcache.ResolveReviewThreshold(h.cfg)
+	entries := make([]dto.CacheEntryResponse, 0, len(rows))
+	for _, e := range rows {
+		source := strings.TrimSpace(e.Source)
+		if source == "" {
+			source = storage.CacheSourceLLM
+		}
+		eval := appcache.EvaluateConfidence(source, e.Confidence, threshold)
+		entries = append(entries, dto.CacheEntryResponse{
+			CacheKey:     e.CacheKey,
+			ItemName:     e.ItemName,
+			CategoryID:   e.CategoryID,
+			CategoryName: e.CategoryName,
+			Source:       source,
+			Confidence:   eval.Confidence,
+			NeedsReview:  eval.NeedsReview,
+			Model:        e.Model,
+			HitCount:     e.HitCount,
+			CreatedAt:    appstatus.FormatRFC3339UTC(e.CreatedAt),
+			UpdatedAt:    appstatus.FormatRFC3339UTC(e.UpdatedAt),
+			LastUsedAt:   appstatus.FormatRFC3339UTC(e.LastUsedAt),
+		})
+	}
+
+	h.WriteJSON(w, http.StatusOK, dto.CacheListResponse{
+		Entries: entries,
+		Count:   len(entries),
+		Query:   query,
+	})
+}
+
+// Delete handles DELETE /api/cache?key=... or DELETE /api/cache?pattern=...
+// (strictly mutually exclusive).
+func (h *CacheHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
+	q := r.URL.Query()
+	keys, hasKey := q["key"]
+	patterns, hasPattern := q["pattern"]
+	if hasKey && hasPattern {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("provide either key or pattern, not both"))
+		return
+	}
+	if !hasKey && !hasPattern {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("either key or pattern query parameter is required"))
+		return
+	}
+
+	if hasKey {
+		if len(keys) != 1 {
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("key parameter must not be repeated"))
+			return
+		}
+		key := strings.ToLower(strings.TrimSpace(keys[0]))
+		if key == "" {
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("key parameter must not be blank"))
+			return
+		}
+		deleted, err := h.repo.DeleteCachedCategory(key)
+		if err != nil {
+			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+			return
+		}
+		if !deleted {
+			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("cache entry"))
+			return
+		}
+		h.WriteJSON(w, http.StatusOK, dto.CacheDeleteResponse{
+			Deleted: 1,
+			Key:     key,
+		})
+		return
+	}
+
+	if len(patterns) != 1 {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("pattern parameter must not be repeated"))
+		return
+	}
+	pattern := strings.TrimSpace(patterns[0])
+	if pattern == "" {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("pattern parameter must not be blank"))
+		return
+	}
+	deleted, err := h.repo.DeleteCachedCategories(pattern)
+	if err != nil {
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return
+	}
+	h.WriteJSON(w, http.StatusOK, dto.CacheDeleteResponse{
+		Deleted: deleted,
+		Pattern: pattern,
+	})
+}
+
+// Clear handles POST /api/cache/clear.
+func (h *CacheHandler) Clear(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
+	var req struct{}
+	if !h.DecodeJSONBody(w, r, maxJSONRequestBytes, true, &req) {
+		return
+	}
+
+	cleared, err := h.repo.ClearCategoryCache()
+	if err != nil {
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return
+	}
+	h.WriteJSON(w, http.StatusOK, dto.CacheClearResponse{
+		Cleared: cleared,
+	})
+}
+
+// SuggestRules handles GET /api/cache/suggest-rules.
+func (h *CacheHandler) SuggestRules(w http.ResponseWriter, r *http.Request) {
+	if h.repo == nil {
+		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("storage is not configured"))
+		return
+	}
+
+	minHits, err := parsePositiveIntParam(r, "min_hits", categorizer.DefaultSuggestMinHits, 0)
+	if err != nil {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
+		return
+	}
+	limit, err := parsePositiveIntParam(r, "limit", categorizer.DefaultSuggestLimit, appcache.MaxSuggestLimit)
+	if err != nil {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
+		return
+	}
+
+	var existingRules []config.CategorizationRule
+	if h.cfg != nil {
+		existingRules = h.cfg.Categorizer.Rules
+	}
+	suggestions, err := appcache.SuggestRules(h.repo, appcache.SuggestRulesOptions{
+		MinHits:       minHits,
+		Limit:         limit,
+		ExistingRules: existingRules,
+	})
+	if err != nil {
+		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
+		return
+	}
+
+	out := make([]dto.SuggestedRuleResponse, 0, len(suggestions))
+	for _, s := range suggestions {
+		out = append(out, dto.SuggestedRuleResponse{
+			Exact:      s.Exact,
+			Contains:   s.Contains,
+			Category:   s.Category,
+			TotalHits:  s.TotalHits,
+			MatchCount: s.MatchCount,
+			Sources:    slices.Clone(s.Sources),
+			Examples:   slices.Clone(s.Examples),
+		})
+	}
+
+	h.WriteJSON(w, http.StatusOK, dto.CacheSuggestRulesResponse{
+		Suggestions: out,
+		Count:       len(out),
+		MinHits:     minHits,
+		Limit:       limit,
+	})
+}
+
+func parsePositiveIntParam(r *http.Request, name string, defaultVal, maxVal int) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return defaultVal, nil
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < 1 {
+		return 0, fmt.Errorf("invalid %s parameter: must be a positive integer", name)
+	}
+	if maxVal > 0 && parsed > maxVal {
+		parsed = maxVal
+	}
+	return parsed, nil
+}

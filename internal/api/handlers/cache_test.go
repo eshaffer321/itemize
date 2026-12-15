@@ -1,0 +1,529 @@
+package handlers
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
+)
+
+type stubCacheHandlerRepo struct {
+	storage.Repository
+	listErr          error
+	listEntries      []storage.CategoryCacheEntry
+	lastFilter       string
+	lastLimit        int
+	deleteKeyErr     error
+	deletePatternErr error
+	clearErr         error
+	listBySourcesErr error
+}
+
+func (s *stubCacheHandlerRepo) ListCachedCategories(filter string, limit int) ([]storage.CategoryCacheEntry, error) {
+	s.lastFilter = filter
+	s.lastLimit = limit
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	if s.listEntries != nil {
+		return s.listEntries, nil
+	}
+	return s.Repository.ListCachedCategories(filter, limit)
+}
+
+func (s *stubCacheHandlerRepo) DeleteCachedCategory(cacheKey string) (bool, error) {
+	if s.deleteKeyErr != nil {
+		return false, s.deleteKeyErr
+	}
+	return s.Repository.DeleteCachedCategory(cacheKey)
+}
+
+func (s *stubCacheHandlerRepo) DeleteCachedCategories(pattern string) (int64, error) {
+	if s.deletePatternErr != nil {
+		return 0, s.deletePatternErr
+	}
+	return s.Repository.DeleteCachedCategories(pattern)
+}
+
+func (s *stubCacheHandlerRepo) ClearCategoryCache() (int64, error) {
+	if s.clearErr != nil {
+		return 0, s.clearErr
+	}
+	return s.Repository.ClearCategoryCache()
+}
+
+func (s *stubCacheHandlerRepo) ListCachedCategoriesBySources(sources []string, limit int) ([]storage.CategoryCacheEntry, error) {
+	if s.listBySourcesErr != nil {
+		return nil, s.listBySourcesErr
+	}
+	return s.Repository.ListCachedCategoriesBySources(sources, limit)
+}
+
+func TestCacheHandler_List(t *testing.T) {
+	testenv.Isolate(t)
+	floatPtr := func(v float64) *float64 { return &v }
+
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		h := NewCacheHandler(nil, nil)
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache", nil))
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+	})
+
+	t.Run("returns 200 with empty array and omitted query when empty", func(t *testing.T) {
+		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache", nil))
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
+		assert.NotNil(t, raw["entries"])
+		_, hasQuery := raw["query"]
+		assert.False(t, hasQuery, "empty query should be omitted")
+
+		var resp dto.CacheListResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Empty(t, resp.Entries)
+		assert.Equal(t, 0, resp.Count)
+	})
+
+	t.Run("rejects invalid limit with 400", func(t *testing.T) {
+		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		for _, q := range []string{"limit=0", "limit=-1", "limit=abc"} {
+			rec := httptest.NewRecorder()
+			h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache?"+q, nil))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "query=%s", q)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code, "query=%s", q)
+		}
+	})
+
+	t.Run("filters by q, clamps limit to 1000, evaluates confidence and review threshold", func(t *testing.T) {
+		repo := &stubCacheHandlerRepo{Repository: storage.NewMockRepository()}
+		now := time.Date(2026, 12, 15, 18, 30, 0, 0, time.UTC)
+		repo.listEntries = []storage.CategoryCacheEntry{
+			{
+				CacheKey:     "user milk",
+				ItemName:     "User Milk",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceUser,
+				Confidence:   floatPtr(1.0),
+				HitCount:     4,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+				LastUsedAt:   now,
+			},
+			{
+				CacheKey:     "mid llm milk",
+				ItemName:     "Mid LLM Milk",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   floatPtr(0.60),
+				Model:        "gpt-6-luna",
+				HitCount:     1,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+				LastUsedAt:   now,
+			},
+			{
+				CacheKey:     "low llm milk",
+				ItemName:     "Low LLM Milk",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       "", // defaults to "llm"
+				Confidence:   floatPtr(0.35),
+				HitCount:     0,
+				CreatedAt:    now,
+				UpdatedAt:    now,
+				LastUsedAt:   now,
+			},
+			{
+				CacheKey:     "nan llm milk",
+				ItemName:     "NaN LLM Milk",
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       storage.CacheSourceLLM,
+				Confidence:   floatPtr(math.NaN()),
+				CreatedAt:    now,
+				UpdatedAt:    now,
+				LastUsedAt:   now,
+			},
+		}
+
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				ReviewThreshold: floatPtr(0.50),
+			},
+		}
+		h := NewCacheHandler(repo, cfg)
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache?q=+milk+&limit=5000", nil))
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "milk", repo.lastFilter)
+		assert.Equal(t, 1000, repo.lastLimit)
+
+		var resp dto.CacheListResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "milk", resp.Query)
+		assert.Equal(t, 4, resp.Count)
+		require.Len(t, resp.Entries, 4)
+
+		// User confirmed entry.
+		assert.Equal(t, "user milk", resp.Entries[0].CacheKey)
+		assert.Equal(t, "user", resp.Entries[0].Source)
+		require.NotNil(t, resp.Entries[0].Confidence)
+		assert.InDelta(t, 1.0, *resp.Entries[0].Confidence, 1e-9)
+		assert.False(t, resp.Entries[0].NeedsReview)
+		assert.Equal(t, "2026-12-15T18:30:00Z", resp.Entries[0].CreatedAt)
+
+		// Mid LLM (0.60 >= custom 0.50 threshold -> no review).
+		assert.Equal(t, "llm", resp.Entries[1].Source)
+		assert.Equal(t, "gpt-6-luna", resp.Entries[1].Model)
+		require.NotNil(t, resp.Entries[1].Confidence)
+		assert.InDelta(t, 0.60, *resp.Entries[1].Confidence, 1e-9)
+		assert.False(t, resp.Entries[1].NeedsReview)
+
+		// Empty source normalized to "llm"; 0.35 < 0.50 -> needs review.
+		assert.Equal(t, "llm", resp.Entries[2].Source)
+		require.NotNil(t, resp.Entries[2].Confidence)
+		assert.InDelta(t, 0.35, *resp.Entries[2].Confidence, 1e-9)
+		assert.True(t, resp.Entries[2].NeedsReview)
+
+		// NaN sanitized to nil confidence and needs review.
+		assert.Nil(t, resp.Entries[3].Confidence)
+		assert.True(t, resp.Entries[3].NeedsReview)
+	})
+
+	t.Run("returns 500 on repository error", func(t *testing.T) {
+		repo := &stubCacheHandlerRepo{
+			Repository: storage.NewMockRepository(),
+			listErr:    errors.New("sqlite locked"),
+		}
+		h := NewCacheHandler(repo, nil)
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache", nil))
+
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeInternalError, apiErr.Code)
+		assert.NotContains(t, apiErr.Message, "sqlite locked")
+	})
+}
+
+func TestCacheHandler_Delete(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		h := NewCacheHandler(nil, nil)
+		rec := httptest.NewRecorder()
+		h.Delete(rec, httptest.NewRequest(http.MethodDelete, "/api/cache?key=milk", nil))
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+	})
+
+	t.Run("rejects missing, mutually-exclusive, duplicate, or blank query params with 400", func(t *testing.T) {
+		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		for _, target := range []string{
+			"/api/cache",
+			"/api/cache?key=a&pattern=b",
+			"/api/cache?key=&pattern=b",
+			"/api/cache?key=%20%20",
+			"/api/cache?pattern=%20%20",
+			"/api/cache?key=a&key=b",
+			"/api/cache?pattern=a&pattern=b",
+		} {
+			rec := httptest.NewRecorder()
+			h.Delete(rec, httptest.NewRequest(http.MethodDelete, target, nil))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "target=%s", target)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code, "target=%s", target)
+		}
+	})
+
+	t.Run("exact key delete removes only matching entry and returns 404 on repeat", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		for _, item := range []string{"2% milk 1/2 gal", "20% milk 1/2 gal", "whole milk"} {
+			require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+				CacheKey: item, ItemName: item, CategoryID: "cat_groc", CategoryName: "Groceries",
+			}))
+		}
+		h := NewCacheHandler(repo, nil)
+
+		rec := httptest.NewRecorder()
+		h.Delete(rec, httptest.NewRequest(http.MethodDelete, "/api/cache?key=2%25+milk+1%2F2+gal", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.CacheDeleteResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, int64(1), resp.Deleted)
+		assert.Equal(t, "2% milk 1/2 gal", resp.Key)
+		assert.Empty(t, resp.Pattern)
+
+		// Repeating delete returns 404.
+		rec2 := httptest.NewRecorder()
+		h.Delete(rec2, httptest.NewRequest(http.MethodDelete, "/api/cache?key=2%25+milk+1%2F2+gal", nil))
+		assert.Equal(t, http.StatusNotFound, rec2.Code)
+		var notFoundErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec2.Body).Decode(&notFoundErr))
+		assert.Equal(t, dto.ErrCodeNotFound, notFoundErr.Code)
+
+		// Remaining entries stay intact.
+		remaining, err := repo.ListAllCachedCategories()
+		require.NoError(t, err)
+		assert.Len(t, remaining, 2)
+	})
+
+	t.Run("pattern delete deletes matching substring rows and returns count even when 0", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		for _, item := range []string{"kirkland dog food", "blue dog treats", "whole milk"} {
+			require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+				CacheKey: item, ItemName: item, CategoryID: "cat_1", CategoryName: "Pets",
+			}))
+		}
+		h := NewCacheHandler(repo, nil)
+
+		rec := httptest.NewRecorder()
+		h.Delete(rec, httptest.NewRequest(http.MethodDelete, "/api/cache?pattern=dog", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp dto.CacheDeleteResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, int64(2), resp.Deleted)
+		assert.Equal(t, "dog", resp.Pattern)
+		assert.Empty(t, resp.Key)
+
+		recZero := httptest.NewRecorder()
+		h.Delete(recZero, httptest.NewRequest(http.MethodDelete, "/api/cache?pattern=nonexistent", nil))
+		require.Equal(t, http.StatusOK, recZero.Code)
+		var respZero dto.CacheDeleteResponse
+		require.NoError(t, json.Unmarshal(recZero.Body.Bytes(), &respZero))
+		assert.Equal(t, int64(0), respZero.Deleted)
+		assert.Equal(t, "nonexistent", respZero.Pattern)
+	})
+
+	t.Run("returns 500 on repository errors", func(t *testing.T) {
+		repo := &stubCacheHandlerRepo{
+			Repository:       storage.NewMockRepository(),
+			deleteKeyErr:     errors.New("disk io error"),
+			deletePatternErr: errors.New("disk io error"),
+		}
+		h := NewCacheHandler(repo, nil)
+
+		recKey := httptest.NewRecorder()
+		h.Delete(recKey, httptest.NewRequest(http.MethodDelete, "/api/cache?key=milk", nil))
+		assert.Equal(t, http.StatusInternalServerError, recKey.Code)
+
+		recPat := httptest.NewRecorder()
+		h.Delete(recPat, httptest.NewRequest(http.MethodDelete, "/api/cache?pattern=milk", nil))
+		assert.Equal(t, http.StatusInternalServerError, recPat.Code)
+	})
+}
+
+func TestCacheHandler_Clear(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		h := NewCacheHandler(nil, nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/cache/clear", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.Clear(rec, req)
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+
+	t.Run("enforces Content-Type, strict JSON, and 64 KiB body bound", func(t *testing.T) {
+		h := NewCacheHandler(storage.NewMockRepository(), nil)
+
+		// Missing Content-Type -> 415.
+		rec415 := httptest.NewRecorder()
+		h.Clear(rec415, httptest.NewRequest(http.MethodPost, "/api/cache/clear", strings.NewReader(`{}`)))
+		assert.Equal(t, http.StatusUnsupportedMediaType, rec415.Code)
+
+		// Unknown field -> 400.
+		req400 := httptest.NewRequest(http.MethodPost, "/api/cache/clear", strings.NewReader(`{"force":true}`))
+		req400.Header.Set("Content-Type", "application/json")
+		rec400 := httptest.NewRecorder()
+		h.Clear(rec400, req400)
+		assert.Equal(t, http.StatusBadRequest, rec400.Code)
+
+		// Oversized body -> 413.
+		oversized := `{"pad":"` + strings.Repeat("a", maxJSONRequestBytes+1024) + `"}`
+		req413 := httptest.NewRequest(http.MethodPost, "/api/cache/clear", bytes.NewBufferString(oversized))
+		req413.Header.Set("Content-Type", "application/json")
+		rec413 := httptest.NewRecorder()
+		h.Clear(rec413, req413)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, rec413.Code)
+	})
+
+	t.Run("clears all entries and returns count", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		for _, item := range []string{"item one", "item two"} {
+			require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+				CacheKey: item, ItemName: item, CategoryID: "cat_1", CategoryName: "Groceries",
+			}))
+		}
+		h := NewCacheHandler(repo, nil)
+
+		req := httptest.NewRequest(http.MethodPost, "/api/cache/clear", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		rec := httptest.NewRecorder()
+		h.Clear(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp dto.CacheClearResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, int64(2), resp.Cleared)
+
+		// Empty body also succeeds with cleared: 0.
+		reqEmpty := httptest.NewRequest(http.MethodPost, "/api/cache/clear", nil)
+		reqEmpty.Header.Set("Content-Type", "application/json")
+		recEmpty := httptest.NewRecorder()
+		h.Clear(recEmpty, reqEmpty)
+		require.Equal(t, http.StatusOK, recEmpty.Code)
+		var respEmpty dto.CacheClearResponse
+		require.NoError(t, json.Unmarshal(recEmpty.Body.Bytes(), &respEmpty))
+		assert.Equal(t, int64(0), respEmpty.Cleared)
+	})
+
+	t.Run("returns 500 on repository error", func(t *testing.T) {
+		repo := &stubCacheHandlerRepo{
+			Repository: storage.NewMockRepository(),
+			clearErr:   errors.New("write failed"),
+		}
+		h := NewCacheHandler(repo, nil)
+		req := httptest.NewRequest(http.MethodPost, "/api/cache/clear", strings.NewReader(`{}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.Clear(rec, req)
+
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
+}
+
+func TestCacheHandler_SuggestRules(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		h := NewCacheHandler(nil, nil)
+		rec := httptest.NewRecorder()
+		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+
+	t.Run("rejects invalid min_hits or limit with 400", func(t *testing.T) {
+		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		for _, q := range []string{"min_hits=0", "min_hits=-2", "min_hits=abc", "limit=0", "limit=-1", "limit=xyz"} {
+			rec := httptest.NewRecorder()
+			h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules?"+q, nil))
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "query=%s", q)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code, "query=%s", q)
+		}
+	})
+
+	t.Run("returns empty array with defaults when no suggestions match", func(t *testing.T) {
+		h := NewCacheHandler(storage.NewMockRepository(), nil)
+		rec := httptest.NewRecorder()
+		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &raw))
+		assert.NotNil(t, raw["suggestions"])
+
+		var resp dto.CacheSuggestRulesResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Empty(t, resp.Suggestions)
+		assert.Equal(t, 0, resp.Count)
+		assert.Equal(t, 2, resp.MinHits)
+		assert.Equal(t, 25, resp.Limit)
+	})
+
+	t.Run("returns contains and exact suggestions, respects existing config rules, and clamps limit to 200", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "kirkland dog food", ItemName: "Kirkland Dog Food", CategoryID: "cat_pets", CategoryName: "Pets", Source: storage.CacheSourceUser,
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "blue buffalo dog food", ItemName: "Blue Buffalo Dog Food", CategoryID: "cat_pets", CategoryName: "Pets", Source: storage.CacheSourceLearned,
+		}))
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "organic oat milk", ItemName: "Organic Oat Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Source: storage.CacheSourceUser,
+		}))
+		_, err := repo.GetCachedCategory("organic oat milk")
+		require.NoError(t, err)
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "tidy cats litter", ItemName: "Tidy Cats Litter", CategoryID: "cat_pets", CategoryName: "Pets", Source: storage.CacheSourceUser,
+		}))
+		for range 3 {
+			_, err = repo.GetCachedCategory("tidy cats litter")
+			require.NoError(t, err)
+		}
+
+		cfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				Rules: []config.CategorizationRule{
+					{Contains: "litter", Category: "Pets"},
+				},
+			},
+		}
+		h := NewCacheHandler(repo, cfg)
+		rec := httptest.NewRecorder()
+		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules?min_hits=1&limit=999", nil))
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var resp dto.CacheSuggestRulesResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, 1, resp.MinHits)
+		assert.Equal(t, 200, resp.Limit)
+		assert.Equal(t, 2, resp.Count)
+		require.Len(t, resp.Suggestions, 2)
+
+		assert.Equal(t, "dog food", resp.Suggestions[0].Contains)
+		assert.Empty(t, resp.Suggestions[0].Exact)
+		assert.Equal(t, "Pets", resp.Suggestions[0].Category)
+		assert.Equal(t, 2, resp.Suggestions[0].MatchCount)
+		assert.Equal(t, []string{"user", "learned"}, resp.Suggestions[0].Sources)
+		assert.ElementsMatch(t, []string{"Kirkland Dog Food", "Blue Buffalo Dog Food"}, resp.Suggestions[0].Examples)
+
+		assert.Equal(t, "Organic Oat Milk", resp.Suggestions[1].Exact)
+		assert.Empty(t, resp.Suggestions[1].Contains)
+		assert.Equal(t, "Groceries", resp.Suggestions[1].Category)
+		assert.Equal(t, 1, resp.Suggestions[1].TotalHits)
+		assert.Equal(t, 1, resp.Suggestions[1].MatchCount)
+	})
+
+	t.Run("returns 500 on rule compile or repository error", func(t *testing.T) {
+		repo := &stubCacheHandlerRepo{
+			Repository:       storage.NewMockRepository(),
+			listBySourcesErr: errors.New("query failed"),
+		}
+		h := NewCacheHandler(repo, nil)
+		rec := httptest.NewRecorder()
+		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
+		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	})
+}

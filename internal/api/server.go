@@ -154,7 +154,7 @@ type MonarchProvider = handlers.MonarchProvider
 type ServerOption func(*Server)
 
 // WithAppConfig injects the application configuration used by status, doctor,
-// providers, and categories endpoints.
+// providers, categories, and cache endpoints.
 func WithAppConfig(cfg *config.Config) ServerOption {
 	return func(s *Server) {
 		s.appConfig = cfg
@@ -464,6 +464,13 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	learnHandler := handlers.NewLearnHandler(s.repo, s.appConfig, monarchResolver, s.logger)
 	r.Post("/learn", learnHandler.Run)
 
+	// Category cache (always mounted; offline SQLite, returns 503 when repo is nil)
+	cacheHandler := handlers.NewCacheHandler(s.repo, s.appConfig)
+	r.Get("/cache", cacheHandler.List)
+	r.Delete("/cache", cacheHandler.Delete)
+	r.Post("/cache/clear", cacheHandler.Clear)
+	r.Get("/cache/suggest-rules", cacheHandler.SuggestRules)
+
 	// Ledgers
 	ledgersHandler := handlers.NewLedgersHandler(s.repo)
 	r.Get("/ledgers", ledgersHandler.List)
@@ -583,7 +590,7 @@ func apiRouteGroup(path string) string {
 	segment, _, _ := strings.Cut(trimmed, "/")
 	switch segment {
 	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions",
-		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn":
+		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache":
 		return segment
 	default:
 		return "other"
