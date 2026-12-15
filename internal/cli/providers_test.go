@@ -671,5 +671,27 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		assert.Equal(t, doctor.StatusFail, emptyDoc.Status)
 		assert.Contains(t, emptyDoc.Detail, "is empty")
 		assert.Equal(t, "itemize connect costco", emptyDoc.Fix)
+
+		// Explicit config.yaml / COSTCO_WAREHOUSE takes precedence over a previously saved default warehouse in config.json.
+		require.NoError(t, os.WriteFile(tokenPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"847"}`), 0o600))
+		savedCfg, loadErr := InspectCostcoConfig()
+		require.NoError(t, loadErr)
+		cfgWithWarehouse := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "421"}}}
+		resolved := resolveCostcoClientConfig(cfgWithWarehouse, savedCfg, nil)
+		assert.Equal(t, "421", resolved.WarehouseNumber)
+		assert.Equal(t, "member@example.com", resolved.Email)
+
+		t.Setenv("COSTCO_WAREHOUSE", "555")
+		resolvedEnv := resolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
+		assert.Equal(t, "555", resolvedEnv.WarehouseNumber)
+
+		t.Setenv("COSTCO_WAREHOUSE", "")
+		resolvedSaved := resolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
+		assert.Equal(t, "847", resolvedSaved.WarehouseNumber)
+
+		prov, provErr := NewCostcoProviderWithLogger(cfgWithWarehouse, nil)
+		require.NoError(t, provErr)
+		require.NotNil(t, prov)
 	})
 }

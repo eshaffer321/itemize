@@ -40,6 +40,7 @@ type fakeBrowserSession struct {
 	done            chan struct{}
 	closed          atomic.Bool
 	closeErr        error
+	onGetTargets    func()
 }
 
 type fakePollStep struct {
@@ -82,6 +83,9 @@ func (f *fakeBrowserSession) currentStep(advance bool) fakePollStep {
 
 func (f *fakeBrowserSession) GetTargets(_ context.Context) ([]browserauth.TargetInfo, error) {
 	step := f.currentStep(true)
+	if f.onGetTargets != nil {
+		f.onGetTargets()
+	}
 	if step.closeNow {
 		_ = f.Close()
 		return nil, browserauth.ErrBrowserClosed

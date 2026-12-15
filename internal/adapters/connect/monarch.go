@@ -279,6 +279,16 @@ func removeRegularFileNoSymlink(
 	return nil
 }
 
+// acquireResourceLeaseIfDirExists acquires the cross-process advisory lease
+// for path only when path's parent directory already exists, returning
+// errMissingDir without creating missing directories otherwise.
+func acquireResourceLeaseIfDirExists(namespace, path, operation string, errMissingDir error) (*procguard.Guard, error) {
+	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
+		return nil, errMissingDir
+	}
+	return acquireResourceLease(namespace, path, operation)
+}
+
 // removeCookieFileUnderLease safely removes a regular snapshot file under its
 // cross-process advisory lease without creating missing parent directories and
 // while refusing symlinks, non-regular paths, or unverified custom files.
@@ -288,11 +298,7 @@ func removeCookieFileUnderLease(
 ) error {
 	// Skip creating missing directories when disconnecting if the parent
 	// directory does not yet exist; Connect creates it before acquiring the lease.
-	if _, dirErr := os.Stat(filepath.Dir(path)); errors.Is(dirErr, os.ErrNotExist) {
-		return appconnect.ErrNotConnected
-	}
-
-	lease, lockErr := acquireResourceLease(namespace, path, operation)
+	lease, lockErr := acquireResourceLeaseIfDirExists(namespace, path, operation, appconnect.ErrNotConnected)
 	if lockErr != nil {
 		return lockErr
 	}

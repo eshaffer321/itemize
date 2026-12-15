@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
@@ -59,11 +57,7 @@ func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
 		return nil, func() {}, err
 	}
 
-	if _, dirErr := os.Stat(filepath.Dir(tokenPath)); errors.Is(dirErr, os.ErrNotExist) {
-		return nil, func() {}, fmt.Errorf("%w (%s); run 'itemize connect costco'", connectadapter.ErrCostcoTokenNotFound, tokenPath)
-	}
-
-	lease, lockErr := connectadapter.AcquireCostcoTokenLease(tokenPath, operation)
+	lease, lockErr := connectadapter.AcquireCostcoTokenLeaseIfDirExists(tokenPath, operation)
 	if lockErr != nil {
 		return nil, func() {}, lockErr
 	}

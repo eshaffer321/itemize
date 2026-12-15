@@ -21,6 +21,14 @@ func openRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
 				return nil, nil, errFileSymlink
 			}
 		}
+		if errors.Is(err, syscall.ENXIO) || errors.Is(err, syscall.EOPNOTSUPP) {
+			// Opening a Unix-domain socket fails with ENXIO (Linux) or
+			// EOPNOTSUPP (macOS/BSD) before f.Stat(); classify confirmed
+			// sockets consistently as non-regular files.
+			if info, lstatErr := os.Lstat(path); lstatErr == nil && info.Mode()&os.ModeSocket != 0 {
+				return nil, nil, errFileNonRegular
+			}
+		}
 		return nil, nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 

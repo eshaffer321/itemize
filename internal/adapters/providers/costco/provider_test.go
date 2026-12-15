@@ -195,18 +195,19 @@ func TestConvertReceipt_DateParsing(t *testing.T) {
 	}
 }
 
-func TestProvider_newTestProvider(t *testing.T) {
+func TestProvider_NewProvider(t *testing.T) {
 	// Test with nil logger
-	provider := newTestProvider(nil, nil)
+	provider := NewProvider(costcogo.Config{}, nil)
 	assert.NotNil(t, provider)
 	assert.NotNil(t, provider.logger)
 	assert.Equal(t, 3*time.Second, provider.rateLimit)
 
 	// Test with custom logger
 	customLogger := slog.Default().With(slog.String("test", "true"))
-	provider2 := newTestProvider(nil, customLogger)
+	provider2 := NewProvider(costcogo.Config{}, customLogger)
 	assert.NotNil(t, provider2)
-	assert.NotNil(t, provider2.logger)
+	assert.Equal(t, customLogger, provider2.logger)
+	assert.Equal(t, 3*time.Second, provider2.rateLimit)
 }
 
 // TestConvertReceipt_DiscountNetting tests that discount line items are properly netted

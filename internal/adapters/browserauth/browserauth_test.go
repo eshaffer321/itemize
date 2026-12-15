@@ -357,7 +357,7 @@ func TestFindChromium_DiscoveryOrderAndExplicitValidation(t *testing.T) {
 		assert.Equal(t, wantArc, got)
 	})
 
-	t.Run("linux checks PATH in priority order", func(t *testing.T) {
+	t.Run("linux checks PATH in priority order including Vivaldi", func(t *testing.T) {
 		got, err := findChromiumWith("linux", "", "/home/test", noExec, func(name string) (string, error) {
 			if name == "chromium" {
 				return "/usr/bin/chromium", nil
@@ -366,6 +366,15 @@ func TestFindChromium_DiscoveryOrderAndExplicitValidation(t *testing.T) {
 		})
 		require.NoError(t, err)
 		assert.Equal(t, "/usr/bin/chromium", got)
+
+		gotVivaldi, err := findChromiumWith("linux", "", "/home/test", noExec, func(name string) (string, error) {
+			if name == "vivaldi" {
+				return "/usr/bin/vivaldi", nil
+			}
+			return "", errors.New("not found")
+		})
+		require.NoError(t, err)
+		assert.Equal(t, "/usr/bin/vivaldi", gotVivaldi)
 	})
 
 	t.Run("windows returns ErrBrowserUnsupported", func(t *testing.T) {
@@ -909,6 +918,8 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 
 		require.Len(t, firstRun, 4)
 		assert.Equal(t, "Target.attachToTarget", firstRun[0].Method)
+		assert.Contains(t, string(firstRun[0].Params), `"targetId":"TARGET-1"`)
+		assert.Contains(t, string(firstRun[0].Params), `"flatten":true`)
 		assert.Equal(t, "DOMStorage.enable", firstRun[1].Method)
 		assert.Equal(t, "SID-DOM-1", firstRun[1].SessionID)
 		assert.Equal(t, "DOMStorage.getDOMStorageItems", firstRun[2].Method)
@@ -917,6 +928,7 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		assert.Contains(t, string(firstRun[2].Params), `"isLocalStorage":true`)
 		assert.Equal(t, "Target.detachFromTarget", firstRun[3].Method)
 		assert.Empty(t, firstRun[3].SessionID)
+		assert.Contains(t, string(firstRun[3].Params), `"sessionId":"SID-DOM-1"`)
 
 		// Even when DOMStorage.getDOMStorageItems fails, Target.detachFromTarget runs.
 		_, err = client.GetDOMStorageItems(t.Context(), "TARGET-1", "https://www.costco.com", false)
@@ -928,7 +940,11 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		secondRun := append([]recordedCall(nil), recorded...)
 		mu.Unlock()
 		require.Len(t, secondRun, 4)
+		assert.Contains(t, string(secondRun[0].Params), `"targetId":"TARGET-1"`)
+		assert.Contains(t, string(secondRun[0].Params), `"flatten":true`)
+		assert.Contains(t, string(secondRun[2].Params), `"isLocalStorage":false`)
 		assert.Equal(t, "Target.detachFromTarget", secondRun[3].Method)
+		assert.Contains(t, string(secondRun[3].Params), `"sessionId":"SID-DOM-1"`)
 
 		_ = client.Close()
 		_ = peerWrite.Close()

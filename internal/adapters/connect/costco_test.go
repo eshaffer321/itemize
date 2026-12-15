@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -699,8 +700,7 @@ func TestCostcoConnector_StatusDisconnectSecurityAndServiceCommitBarrier(t *test
 				Target:     TargetCostco,
 				PasteInput: `{"id_token":"a","refresh_token":"b"}`,
 			}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "symlink Costco config")
+			require.ErrorIs(t, err, ErrCostcoConfigSymlink)
 			assert.NoFileExists(t, tokPath, "symlinked config.json must fail before tokens.json is written")
 		}
 	})
@@ -746,22 +746,38 @@ func TestCostcoConnector_StatusDisconnectSecurityAndServiceCommitBarrier(t *test
 		assert.NoFileExists(t, tokPath, "canceled flow must never commit Costco tokens to disk")
 	})
 
-	t.Run("resolveCostcoWarehouse respects precedence and extracts preferredWarehouse numeric/string fields", func(t *testing.T) {
+	t.Run("resolveCostcoWarehouse respects precedence, leaves default fallback unset, and extracts preferredWarehouse", func(t *testing.T) {
 		costcoDir := setIsolatedCostcoDir(t)
 		cfgPath := filepath.Join(costcoDir, "config.json")
 		t.Setenv("COSTCO_WAREHOUSE", "")
 
-		// 1. Default when nothing configured.
-		assert.Equal(t, costcogo.DefaultWarehouse, resolveCostcoWarehouse(cfgPath, &config.Config{}, ""))
+		// 1. Default when nothing configured: request uses DefaultWarehouse, persisted remains empty.
+		reqW, persistW, err := resolveCostcoWarehouse(cfgPath, &config.Config{}, "")
+		require.NoError(t, err)
+		assert.Equal(t, costcogo.DefaultWarehouse, reqW)
+		assert.Empty(t, persistW)
+
 		// 2. Discovered preferredWarehouse when no config/env.
-		assert.Equal(t, "512", resolveCostcoWarehouse(cfgPath, &config.Config{}, "512"))
-		// 3. Config/env overrides discovered.
-		cfg := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "333"}}}
-		assert.Equal(t, "333", resolveCostcoWarehouse(cfgPath, cfg, "512"))
-		// 4. Existing saved config.json overrides cfg/env.
+		reqW, persistW, err = resolveCostcoWarehouse(cfgPath, &config.Config{}, "512")
+		require.NoError(t, err)
+		assert.Equal(t, "512", reqW)
+		assert.Equal(t, "512", persistW)
+
+		// 3. Explicit config/env overrides discovered and previously saved fallback/custom values.
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"warehouse_number":"847"}`), 0o600))
+		cfg := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "333"}}}
+		reqW, persistW, err = resolveCostcoWarehouse(cfgPath, cfg, "512")
+		require.NoError(t, err)
+		assert.Equal(t, "333", reqW)
+		assert.Equal(t, "333", persistW)
+
+		// 4. Existing saved non-default config.json is preserved when cfg/env are unset.
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"warehouse_number":"777"}`), 0o600))
-		assert.Equal(t, "777", resolveCostcoWarehouse(cfgPath, cfg, "512"))
+		reqW, persistW, err = resolveCostcoWarehouse(cfgPath, &config.Config{}, "512")
+		require.NoError(t, err)
+		assert.Equal(t, "777", reqW)
+		assert.Equal(t, "777", persistW)
 
 		// extractPreferredWarehouse handles numeric id and rejects invalid strings.
 		assert.Equal(t, "105", extractPreferredWarehouse([]browserauth.DOMStorageEntry{
@@ -776,20 +792,27 @@ func TestCostcoConnector_StatusDisconnectSecurityAndServiceCommitBarrier(t *test
 func TestCostcoConnector_ConnectCancelDuringBrowserPoll(t *testing.T) {
 	_ = setIsolatedCostcoDir(t)
 	var called atomic.Int32
+	polled := make(chan struct{})
+	var pollOnce sync.Once
 	fakeSess := newFakeBrowserSession(
 		browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
 		fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}}},
 	)
+	fakeSess.onGetTargets = func() {
+		pollOnce.Do(func() { close(polled) })
+	}
 
 	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() {
+		<-polled
+		cancel()
+	}()
+
 	conn := NewCostcoConnector(&config.Config{}, discardLogger())
 	conn.pollInterval = 5 * time.Millisecond
 	conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
 		called.Add(1)
-		go func() {
-			time.Sleep(20 * time.Millisecond)
-			cancel()
-		}()
 		return fakeSess, nil
 	}
 
@@ -900,7 +923,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, repaired)
 		assert.Equal(t, "fixed@example.com", repaired.Email)
-		assert.Equal(t, costcogo.DefaultWarehouse, repaired.WarehouseNumber)
+		assert.Empty(t, repaired.WarehouseNumber, "built-in default fallback must not be persisted as an override")
 
 		// Simulate a prior partial disconnect where tokens.json is already removed
 		// but config.json still retains a saved email + custom warehouse.
@@ -1037,5 +1060,200 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, os.ErrPermission)
 		assert.NoFileExists(t, tokPath)
+	})
+
+	t.Run("waits for active account token pair instead of saving another cached account", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		idA := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix(), "email": "acctA@example.com"})
+		idB := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix(), "email": "acctB@example.com"})
+
+		// Poll 1: active account B has only IdToken (not in sessionStorage yet), while cached account A has a complete pair.
+		// Poll 2: active account B's RefreshToken arrives in sessionStorage.
+		fakeSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/authorize"}}},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "msal." + costcogo.ClientID + ".active-account-filters", Value: `{"homeAccountId":"acctB.b2c","localAccountId":"acctB"}`},
+					{Key: "a-id", Value: makeMSALEntryJSON(t, "IdToken", idA, costcogo.ClientID, costcoSignInHost, "acctA.b2c", "")},
+					{Key: "a-rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-acctA", costcogo.ClientID, costcoSignInHost, "acctA.b2c", "")},
+					{Key: "b-id", Value: makeMSALEntryJSON(t, "IdToken", idB, costcogo.ClientID, costcoSignInHost, "acctB.b2c", "")},
+				},
+			},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "msal." + costcogo.ClientID + ".active-account-filters", Value: `{"homeAccountId":"acctB.b2c","localAccountId":"acctB"}`},
+					{Key: "a-id", Value: makeMSALEntryJSON(t, "IdToken", idA, costcogo.ClientID, costcoSignInHost, "acctA.b2c", "")},
+					{Key: "a-rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-acctA", costcogo.ClientID, costcoSignInHost, "acctA.b2c", "")},
+					{Key: "b-id", Value: makeMSALEntryJSON(t, "IdToken", idB, costcogo.ClientID, costcoSignInHost, "acctB.b2c", "")},
+				},
+				sessionStorage: []browserauth.DOMStorageEntry{
+					{Key: "b-rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-acctB-delayed", costcogo.ClientID, costcoSignInHost, "acctB.b2c", "")},
+				},
+			},
+		)
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return fakeSess, nil }
+		var validatedRTs []string
+		conn.validateTokens = func(_ context.Context, tok *costcogo.StoredTokens, _ string) error {
+			validatedRTs = append(validatedRTs, tok.RefreshToken)
+			return nil
+		}
+
+		_, err := conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"rt-acctB-delayed"}, validatedRTs, "must never validate or save inactive account A while active account B is incomplete")
+
+		savedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
+		require.NoError(t, err)
+		assert.Equal(t, "acctB@example.com", savedCfg.Email)
+	})
+
+	t.Run("browser close failure stops credential commit and surfaces cleanup error on failed flow", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		idTok := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix()})
+		closeBoom := errors.New("browser process group did not exit cleanly")
+
+		// 1. Happy capture + failed Close -> aborts BEFORE committing tokens.json.
+		fakeSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/authorize"}}},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "id", Value: makeMSALEntryJSON(t, "IdToken", idTok, costcogo.ClientID, costcoSignInHost, "u1.b2c", "")},
+					{Key: "rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-1", costcogo.ClientID, costcoSignInHost, "u1.b2c", "")},
+				},
+			},
+		)
+		fakeSess.closeErr = closeBoom
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return fakeSess, nil }
+		conn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error { return nil }
+
+		commitCalled := false
+		_, err := conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			commitCalled = true
+			return fn(t.Context())
+		})
+		require.ErrorIs(t, err, closeBoom)
+		assert.False(t, commitCalled, "failed browser teardown must prevent credential commit")
+		assert.NoFileExists(t, filepath.Join(costcoDir, "tokens.json"))
+
+		// 2. Failed flow + failed Close -> preserves BOTH flow error and teardown error.
+		failSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targetsErr: browserauth.ErrTransportClosed},
+		)
+		failSess.closeErr = closeBoom
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return failSess, nil }
+		_, err = conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.ErrorIs(t, err, browserauth.ErrTransportClosed)
+		require.ErrorIs(t, err, closeBoom)
+	})
+
+	t.Run("disconnect reports symlinked config.json cleanup error on initial run and retry", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink test requires POSIX")
+		}
+		costcoDir := setIsolatedCostcoDir(t)
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokPath := filepath.Join(costcoDir, "tokens.json")
+		cfgPath := filepath.Join(costcoDir, "config.json")
+		realTarget := filepath.Join(t.TempDir(), "real-cfg.json")
+		require.NoError(t, os.WriteFile(realTarget, []byte(`{"email":"member@example.com"}`), 0o600))
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		require.NoError(t, os.Symlink(realTarget, cfgPath))
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		// First disconnect removes tokens.json, leaves symlink untouched, and reports ErrCostcoConfigSymlink.
+		_, err := conn.Disconnect(t.Context(), "")
+		require.ErrorIs(t, err, ErrCostcoConfigSymlink)
+		assert.NoFileExists(t, tokPath)
+		info, lstatErr := os.Lstat(cfgPath)
+		require.NoError(t, lstatErr)
+		assert.NotZero(t, info.Mode()&os.ModeSymlink, "unsafe symlink config must remain untouched")
+
+		// Retry disconnect also reports ErrCostcoConfigSymlink rather than ErrNotConnected.
+		_, err = conn.Disconnect(t.Context(), "")
+		require.ErrorIs(t, err, ErrCostcoConfigSymlink)
+		assert.False(t, errors.Is(err, appconnect.ErrNotConnected))
+	})
+
+	t.Run("connect refuses to overwrite unreadable config.json in both paste and browser modes", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("chmod 0000 permission test requires non-root POSIX")
+		}
+		costcoDir := setIsolatedCostcoDir(t)
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokPath := filepath.Join(costcoDir, "tokens.json")
+		cfgPath := filepath.Join(costcoDir, "config.json")
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"warehouse_number":"421"}`), 0o600))
+		require.NoError(t, os.Chmod(cfgPath, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(cfgPath, 0o600) })
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error { return nil }
+
+		// Paste mode fails before writing tokens.json or replacing config.json.
+		_, err := conn.Connect(t.Context(), appconnect.Request{
+			Target:     TargetCostco,
+			PasteInput: `{"id_token":"a","refresh_token":"b"}`,
+		}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
+		require.ErrorIs(t, err, os.ErrPermission)
+		assert.NoFileExists(t, tokPath)
+
+		// Browser mode fails fast before even launching Chrome.
+		launched := false
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			launched = true
+			return nil, errors.New("should not launch")
+		}
+		_, err = conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.ErrorIs(t, err, os.ErrPermission)
+		assert.False(t, launched, "browser connect must fail before launching Chrome when config.json is unreadable")
+
+		// Verify original warehouse 421 remained intact on disk.
+		require.NoError(t, os.Chmod(cfgPath, 0o600))
+		preserved, err := LoadCostcoConfig(cfgPath)
+		require.NoError(t, err)
+		require.NotNil(t, preserved)
+		assert.Equal(t, "421", preserved.WarehouseNumber)
+	})
+
+	t.Run("openRegularNoFollow classifies Unix domain sockets as non-regular files", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix socket test requires POSIX")
+		}
+		sockDir, err := os.MkdirTemp("", "ic-sock-*")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "s.sock")
+
+		ln, err := net.Listen("unix", sockPath)
+		require.NoError(t, err)
+		defer func() { _ = ln.Close() }()
+
+		_, err = LoadCostcoTokens(sockPath)
+		require.ErrorIs(t, err, ErrCostcoTokenNonRegular)
+
+		_, err = ReadWalmartCookieSnapshot(sockPath)
+		require.ErrorIs(t, err, ErrWalmartCookieNonRegular)
 	})
 }
