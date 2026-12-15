@@ -13,6 +13,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	appcache "github.com/eshaffer321/itemize/internal/application/cache"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -1101,22 +1102,8 @@ func defaultRunCache(cfg *config.Config, args []string, out io.Writer) error {
 	}
 	return RunCacheCommandWithOptions(store, CacheCommandOptions{
 		ExistingRules:   existingRules,
-		ReviewThreshold: resolveCacheReviewThreshold(cfg),
+		ReviewThreshold: appcache.ResolveReviewThreshold(cfg),
 	}, args, out)
-}
-
-func resolveCacheReviewThreshold(cfg *config.Config) float64 {
-	if cfg != nil && cfg.Categorizer.ReviewThreshold != nil && config.ValidateReviewThreshold(cfg.Categorizer.ReviewThreshold) == nil {
-		return *cfg.Categorizer.ReviewThreshold
-	}
-	if cfg != nil {
-		if backend, _, _, err := clients.SelectBackend(cfg, nil); err == nil && backend != nil {
-			if dt := backend.Info().DefaultReviewThreshold; dt > 0 {
-				return dt
-			}
-		}
-	}
-	return categorizer.LowConfidenceThreshold
 }
 
 func defaultRunUnmatched(cfg *config.Config, args []string, out io.Writer) error {

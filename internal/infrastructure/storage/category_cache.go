@@ -238,6 +238,21 @@ func scanCategoryCacheRows(rows *sql.Rows) ([]CategoryCacheEntry, error) {
 	return entries, rows.Err()
 }
 
+// DeleteCachedCategory removes the entry matching cacheKey exactly (trimmed
+// and lowercased) and returns true when a row was deleted.
+func (s *Storage) DeleteCachedCategory(cacheKey string) (bool, error) {
+	key := strings.ToLower(strings.TrimSpace(cacheKey))
+	if key == "" {
+		return false, nil
+	}
+	res, err := s.db.Exec(`DELETE FROM item_category_cache WHERE cache_key = ?`, key)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
 // DeleteCachedCategories removes entries whose cache_key or item_name contains
 // pattern (case-insensitive) and returns the number of deleted rows.
 func (s *Storage) DeleteCachedCategories(pattern string) (int64, error) {
