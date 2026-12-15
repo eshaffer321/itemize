@@ -440,3 +440,72 @@ func TestCategoryCache_DeleteCachedCategory(t *testing.T) {
 		assertBehavior(t, NewMockRepository())
 	})
 }
+
+func TestCategoryCache_LiteralSubstringWildcards(t *testing.T) {
+	assertBehavior := func(t *testing.T, repo CategoryCacheRepository) {
+		t.Helper()
+		for _, item := range []string{
+			"2% milk 1/2 gal",
+			"20% milk 1/2 gal",
+			"2_ milk 1/2 gal",
+			`slash\item`,
+			"whole milk",
+		} {
+			require.NoError(t, repo.UpsertCachedCategory(&CategoryCacheEntry{
+				CacheKey:     item,
+				ItemName:     item,
+				CategoryID:   "cat_groc",
+				CategoryName: "Groceries",
+				Source:       CacheSourceLLM,
+			}))
+		}
+
+		// List treats %, _, and \ as literals rather than SQL wildcards.
+		pctMatches, err := repo.ListCachedCategories("2%", 50)
+		require.NoError(t, err)
+		require.Len(t, pctMatches, 1)
+		assert.Equal(t, "2% milk 1/2 gal", pctMatches[0].CacheKey)
+
+		underscoreMatches, err := repo.ListCachedCategories("2_", 50)
+		require.NoError(t, err)
+		require.Len(t, underscoreMatches, 1)
+		assert.Equal(t, "2_ milk 1/2 gal", underscoreMatches[0].CacheKey)
+
+		backslashMatches, err := repo.ListCachedCategories(`\`, 50)
+		require.NoError(t, err)
+		require.Len(t, backslashMatches, 1)
+		assert.Equal(t, `slash\item`, backslashMatches[0].CacheKey)
+
+		// DeleteCachedCategories("%") removes only entries literally containing '%'.
+		deletedPct, err := repo.DeleteCachedCategories("%")
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), deletedPct)
+
+		// DeleteCachedCategories("_") removes only the row literally containing '_'.
+		deletedUnderscore, err := repo.DeleteCachedCategories("_")
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), deletedUnderscore)
+
+		// Rows without % or _ survive intact.
+		remaining, err := repo.ListAllCachedCategories()
+		require.NoError(t, err)
+		keys := make([]string, 0, len(remaining))
+		for _, e := range remaining {
+			keys = append(keys, e.CacheKey)
+		}
+		assert.ElementsMatch(t, []string{`slash\item`, "whole milk"}, keys)
+	}
+
+	t.Run("sqlite", func(t *testing.T) {
+		tmpDB := createTempDB(t)
+		defer os.Remove(tmpDB)
+		store, err := NewStorage(tmpDB)
+		require.NoError(t, err)
+		defer store.Close()
+		assertBehavior(t, store)
+	})
+
+	t.Run("mock", func(t *testing.T) {
+		assertBehavior(t, NewMockRepository())
+	})
+}

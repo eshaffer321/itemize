@@ -116,12 +116,12 @@ func (s *Storage) ListCachedCategories(filter string, limit int) ([]CategoryCach
 	var err error
 	trimmedFilter := strings.ToLower(strings.TrimSpace(filter))
 	if trimmedFilter != "" {
-		like := "%" + trimmedFilter + "%"
+		like := "%" + escapeLikePattern(trimmedFilter) + "%"
 		rows, err = s.db.Query(`
 			SELECT cache_key, item_name, category_id, category_name, source, confidence, model,
 			       hit_count, created_at, updated_at, last_used_at
 			FROM item_category_cache
-			WHERE LOWER(item_name) LIKE ? OR LOWER(cache_key) LIKE ? OR LOWER(category_name) LIKE ?
+			WHERE LOWER(item_name) LIKE ? ESCAPE '\' OR LOWER(cache_key) LIKE ? ESCAPE '\' OR LOWER(category_name) LIKE ? ESCAPE '\'
 			ORDER BY last_used_at DESC, cache_key ASC
 			LIMIT ?
 		`, like, like, like, limit)
@@ -261,10 +261,10 @@ func (s *Storage) DeleteCachedCategories(pattern string) (int64, error) {
 		return 0, fmt.Errorf("delete pattern cannot be empty")
 	}
 
-	like := "%" + trimmed + "%"
+	like := "%" + escapeLikePattern(trimmed) + "%"
 	res, err := s.db.Exec(`
 		DELETE FROM item_category_cache
-		WHERE LOWER(cache_key) LIKE ? OR LOWER(item_name) LIKE ?
+		WHERE LOWER(cache_key) LIKE ? ESCAPE '\' OR LOWER(item_name) LIKE ? ESCAPE '\'
 	`, like, like)
 	if err != nil {
 		return 0, err

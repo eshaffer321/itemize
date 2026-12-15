@@ -105,11 +105,13 @@ func TestCacheHandler_List(t *testing.T) {
 		assert.Equal(t, 0, resp.Count)
 	})
 
-	t.Run("rejects invalid limit with 400", func(t *testing.T) {
+	t.Run("rejects invalid limit or malformed query string with 400", func(t *testing.T) {
 		h := NewCacheHandler(storage.NewMockRepository(), nil)
-		for _, q := range []string{"limit=0", "limit=-1", "limit=abc"} {
+		for _, q := range []string{"limit=0", "limit=-1", "limit=abc", "q=2%"} {
 			rec := httptest.NewRecorder()
-			h.List(rec, httptest.NewRequest(http.MethodGet, "/api/cache?"+q, nil))
+			req := httptest.NewRequest(http.MethodGet, "/api/cache", nil)
+			req.URL.RawQuery = q
+			h.List(rec, req)
 			assert.Equal(t, http.StatusBadRequest, rec.Code, "query=%s", q)
 			var apiErr dto.APIError
 			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
@@ -245,24 +247,37 @@ func TestCacheHandler_Delete(t *testing.T) {
 		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
 	})
 
-	t.Run("rejects missing, mutually-exclusive, duplicate, or blank query params with 400", func(t *testing.T) {
-		h := NewCacheHandler(storage.NewMockRepository(), nil)
-		for _, target := range []string{
-			"/api/cache",
-			"/api/cache?key=a&pattern=b",
-			"/api/cache?key=&pattern=b",
-			"/api/cache?key=%20%20",
-			"/api/cache?pattern=%20%20",
-			"/api/cache?key=a&key=b",
-			"/api/cache?pattern=a&pattern=b",
+	t.Run("rejects missing, mutually-exclusive, duplicate, blank, or malformed query params with 400 without deleting", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey: "whole milk", ItemName: "Whole Milk", CategoryID: "cat_groc", CategoryName: "Groceries",
+		}))
+		h := NewCacheHandler(repo, nil)
+		for _, rawQuery := range []string{
+			"",
+			"key=a&pattern=b",
+			"key=&pattern=b",
+			"key=%20%20",
+			"pattern=%20%20",
+			"key=a&key=b",
+			"pattern=a&pattern=b",
+			"pattern=milk&key=2%",
+			"key=whole+milk&key=2%",
 		} {
 			rec := httptest.NewRecorder()
-			h.Delete(rec, httptest.NewRequest(http.MethodDelete, target, nil))
-			assert.Equal(t, http.StatusBadRequest, rec.Code, "target=%s", target)
+			req := httptest.NewRequest(http.MethodDelete, "/api/cache", nil)
+			req.URL.RawQuery = rawQuery
+			h.Delete(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, "query=%s", rawQuery)
 			var apiErr dto.APIError
 			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
-			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code, "target=%s", target)
+			assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code, "query=%s", rawQuery)
 		}
+
+		// Malformed query must never partially drop a parameter and delete rows.
+		stillPresent, err := repo.PeekCachedCategory("whole milk")
+		require.NoError(t, err)
+		assert.NotNil(t, stillPresent)
 	})
 
 	t.Run("exact key delete removes only matching entry and returns 404 on repeat", func(t *testing.T) {
@@ -432,11 +447,13 @@ func TestCacheHandler_SuggestRules(t *testing.T) {
 		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 	})
 
-	t.Run("rejects invalid min_hits or limit with 400", func(t *testing.T) {
+	t.Run("rejects invalid min_hits, limit, or malformed query string with 400", func(t *testing.T) {
 		h := NewCacheHandler(storage.NewMockRepository(), nil)
-		for _, q := range []string{"min_hits=0", "min_hits=-2", "min_hits=abc", "limit=0", "limit=-1", "limit=xyz"} {
+		for _, q := range []string{"min_hits=0", "min_hits=-2", "min_hits=abc", "limit=0", "limit=-1", "limit=xyz", "min_hits=2&limit=%ZZ"} {
 			rec := httptest.NewRecorder()
-			h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules?"+q, nil))
+			req := httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil)
+			req.URL.RawQuery = q
+			h.SuggestRules(rec, req)
 			assert.Equal(t, http.StatusBadRequest, rec.Code, "query=%s", q)
 			var apiErr dto.APIError
 			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))

@@ -3,6 +3,7 @@ package handlers
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,13 +38,18 @@ func (h *CacheHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	limit, err := parsePositiveIntParam(r, "limit", appcache.DefaultListLimit, appcache.MaxListLimit)
+	q, ok := h.parseQueryParams(w, r)
+	if !ok {
+		return
+	}
+
+	limit, err := parsePositiveIntParam(q, "limit", appcache.DefaultListLimit, appcache.MaxListLimit)
 	if err != nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
 		return
 	}
 
-	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	query := strings.TrimSpace(q.Get("q"))
 	rows, err := h.repo.ListCachedCategories(query, limit)
 	if err != nil {
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
@@ -89,7 +95,10 @@ func (h *CacheHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	q := r.URL.Query()
+	q, ok := h.parseQueryParams(w, r)
+	if !ok {
+		return
+	}
 	keys, hasKey := q["key"]
 	patterns, hasPattern := q["pattern"]
 	if hasKey && hasPattern {
@@ -176,12 +185,17 @@ func (h *CacheHandler) SuggestRules(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	minHits, err := parsePositiveIntParam(r, "min_hits", categorizer.DefaultSuggestMinHits, 0)
+	q, ok := h.parseQueryParams(w, r)
+	if !ok {
+		return
+	}
+
+	minHits, err := parsePositiveIntParam(q, "min_hits", categorizer.DefaultSuggestMinHits, 0)
 	if err != nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
 		return
 	}
-	limit, err := parsePositiveIntParam(r, "limit", categorizer.DefaultSuggestLimit, appcache.MaxSuggestLimit)
+	limit, err := parsePositiveIntParam(q, "limit", categorizer.DefaultSuggestLimit, appcache.MaxSuggestLimit)
 	if err != nil {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
 		return
@@ -222,8 +236,17 @@ func (h *CacheHandler) SuggestRules(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func parsePositiveIntParam(r *http.Request, name string, defaultVal, maxVal int) (int, error) {
-	raw := strings.TrimSpace(r.URL.Query().Get(name))
+func (h *CacheHandler) parseQueryParams(w http.ResponseWriter, r *http.Request) (url.Values, bool) {
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid query string"))
+		return nil, false
+	}
+	return q, true
+}
+
+func parsePositiveIntParam(q url.Values, name string, defaultVal, maxVal int) (int, error) {
+	raw := strings.TrimSpace(q.Get(name))
 	if raw == "" {
 		return defaultVal, nil
 	}
