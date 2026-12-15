@@ -37,9 +37,6 @@ func (h *RunsHandler) List(w http.ResponseWriter, r *http.Request) {
 		Limit:    ParseIntParam(r, "limit", 20),
 		Offset:   ParseIntParam(r, "offset", 0),
 	}
-	if filters.Offset < 0 {
-		filters.Offset = 0
-	}
 
 	result, err := h.repo.ListSyncRuns(filters)
 	if err != nil {

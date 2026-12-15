@@ -137,15 +137,6 @@ func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "FOREIGN KEY constraint failed")
 
-	assert.Equal(t,
-		"test.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
-		withSQLitePragmas("test.db"),
-	)
-	assert.Equal(t,
-		"test.db?_time_format=sqlite&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
-		withSQLitePragmas("test.db?_time_format=sqlite"),
-	)
-
 	// Any driver alias that disables foreign keys fails closed at open time.
 	fkOffDB := createTempDB(t)
 	defer os.Remove(fkOffDB)

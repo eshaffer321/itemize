@@ -34,7 +34,11 @@ var _ Repository = (*Storage)(nil)
 
 // NewStorage creates a new storage instance with SQLite database
 func NewStorage(dbPath string) (*Storage, error) {
-	db, err := sql.Open("sqlite", withSQLitePragmas(withTimeFormat(dbPath)))
+	// Configure per-connection pragmas so every pooled connection waits through
+	// transient write lock contention (e.g., concurrent dry-run sync jobs) and
+	// enforces foreign keys.
+	dsn := appendDSNParam(withTimeFormat(dbPath), "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -60,6 +64,14 @@ func NewStorage(dbPath string) (*Storage, error) {
 	return s, nil
 }
 
+func appendDSNParam(dsn, param string) string {
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	return dsn + sep + param
+}
+
 // withTimeFormat makes the driver write time.Time values as
 // "2006-01-02 15:04:05.999999999-07:00". Its default, time.Time.String,
 // renders an unnamed fixed zone as "-0700 -0700", which the driver cannot
@@ -68,22 +80,7 @@ func withTimeFormat(dbPath string) string {
 	if strings.Contains(dbPath, "_time_format=") {
 		return dbPath
 	}
-	sep := "?"
-	if strings.Contains(dbPath, "?") {
-		sep = "&"
-	}
-	return dbPath + sep + "_time_format=sqlite"
-}
-
-// withSQLitePragmas configures per-connection SQLite pragmas on the DSN so
-// every pooled connection enforces foreign keys and waits through transient
-// write lock contention (e.g., concurrent dry-run sync jobs in `itemize serve`).
-func withSQLitePragmas(dsn string) string {
-	sep := "?"
-	if strings.Contains(dsn, "?") {
-		sep = "&"
-	}
-	return dsn + sep + "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	return appendDSNParam(dbPath, "_time_format=sqlite")
 }
 
 // runMigrations uses goose to run all pending migrations
