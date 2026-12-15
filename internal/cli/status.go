@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/status"
-	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -248,7 +248,7 @@ func RunHistoryCommand(repo StatusRepository, flags HistoryFlags, out io.Writer)
 	}
 
 	res, err := repo.ListOrders(storage.OrderFilters{
-		Provider:  appsync.NormalizeProviderKey(flags.Provider),
+		Provider:  targets.NormalizeProviderKey(flags.Provider),
 		Status:    flags.Status,
 		Search:    flags.Search,
 		DaysBack:  flags.Days,

@@ -902,7 +902,7 @@ func buildMultiSyncJSONOutput(
 		}
 
 		if tr.Err != nil {
-			tJSON.Error = targetRunError(tr, providerCookieFile(cfg, tr.Target.Provider))
+			tJSON.Error = targetRunError(tr, targets.FixCookieFile(cfg, tr.Target.Provider))
 			if tJSON.Error != nil && isAuthErrorKind(tJSON.Error.Kind) {
 				out.ActionRequired.AuthErrors = append(out.ActionRequired.AuthErrors, *tJSON.Error)
 			}

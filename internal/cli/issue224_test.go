@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/stretchr/testify/assert"
@@ -167,7 +168,7 @@ func TestIssue224SupportedCookieFiles(t *testing.T) {
 								want = "home-original"
 							}
 						}
-						assert.Equal(t, want, providerCookieFile(actual, p))
+						assert.Equal(t, want, targets.FixCookieFile(actual, p))
 						return nil, nil
 					},
 				})
@@ -311,9 +312,9 @@ func TestReviewEmptyCookieOverridePreservesConfiguredPath(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.Providers.Amazon.CookieFile = "amazon-original"
 			cfg.Providers.HomeDepot.CookieFile = "home-original"
-			expected := providerCookieFile(cfg, provider)
+			expected := targets.FixCookieFile(cfg, provider)
 			r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }, RunProviderSync: func(_ context.Context, got *config.Config, _ *slog.Logger, p, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
-				assert.Equal(t, expected, providerCookieFile(got, p))
+				assert.Equal(t, expected, targets.FixCookieFile(got, p))
 				return nil, nil
 			}})
 			code, _, _ := runTestCLI(t, r, []string{provider, "-cookie-file="}, "")

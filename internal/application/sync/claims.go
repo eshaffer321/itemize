@@ -13,6 +13,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -472,19 +473,12 @@ func (o *Orchestrator) reportMergeOutsideWindow(record *storage.ProcessingRecord
 		"command", fmt.Sprintf("itemize %s -days %d -order-id %s", provider, days, record.OrderID))
 }
 
-// NormalizeProviderKey normalizes a stored or user-supplied provider name
-// (for example, "Home Depot" or "  homedepot  ") to its canonical lookup key.
-// An empty or whitespace-only name returns "".
-func NormalizeProviderKey(name string) string {
-	return strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", ""))
-}
-
 // isOwnProvider compares a stored provider name, which can be a key
 // ("homedepot") or a display name ("Home Depot").
 func (o *Orchestrator) isOwnProvider(name string) bool {
 	return o.provider != nil &&
-		(NormalizeProviderKey(name) == NormalizeProviderKey(o.provider.Name()) ||
-			NormalizeProviderKey(name) == NormalizeProviderKey(o.provider.DisplayName()))
+		(targets.NormalizeProviderKey(name) == targets.NormalizeProviderKey(o.provider.Name()) ||
+			targets.NormalizeProviderKey(name) == targets.NormalizeProviderKey(o.provider.DisplayName()))
 }
 
 // recordedTransaction is a transaction that a synced order owned when last seen.

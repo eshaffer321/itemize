@@ -75,14 +75,19 @@ func RedactKVSecrets(s string, preservePlaceholders bool) string {
 		if len(parts) < 5 {
 			return match
 		}
+		eqIdx := strings.IndexByte(match, '=')
+		if eqIdx < 0 {
+			return match
+		}
 		key := parts[1]
+		rhs := strings.TrimSpace(match[eqIdx+1:])
 		switch {
-		case parts[2] != "" || strings.Contains(match, `""`):
+		case strings.HasPrefix(rhs, `"`):
 			if preservePlaceholders && isPlaceholderSecret(parts[2]) {
 				return match
 			}
 			return key + `="[redacted]"`
-		case parts[3] != "" || strings.Contains(match, `''`):
+		case strings.HasPrefix(rhs, `'`):
 			if preservePlaceholders && isPlaceholderSecret(parts[3]) {
 				return match
 			}

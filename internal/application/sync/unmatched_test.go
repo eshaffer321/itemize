@@ -404,11 +404,3 @@ func TestSummarizeOpenUnmatched(t *testing.T) {
 		require.ErrorIs(t, err, wantErr)
 	})
 }
-
-func TestNormalizeProviderKey(t *testing.T) {
-	assert.Equal(t, "", NormalizeProviderKey(""))
-	assert.Equal(t, "", NormalizeProviderKey("   "))
-	assert.Equal(t, "homedepot", NormalizeProviderKey("Home Depot"))
-	assert.Equal(t, "homedepot", NormalizeProviderKey("  homedepot  "))
-	assert.Equal(t, "walmart", NormalizeProviderKey("Walmart"))
-}

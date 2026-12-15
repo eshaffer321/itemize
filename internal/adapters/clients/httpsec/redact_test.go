@@ -141,4 +141,26 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 		assert.Equal(t, `session_id="[redacted]"`, RedactKVSecrets(`session_id="..."`, false))
 		assert.Equal(t, `session_id="..."`, RedactKVSecrets(`session_id="..."`, true))
 	})
+
+	t.Run("single- and double-quoted KV secrets with embedded opposite quotes are still redacted", func(t *testing.T) {
+		// Paired checks: single-quoted value with and without embedded `""`,
+		// plus double-quoted value with and without embedded `''`.
+		for _, in := range []string{
+			`token='secret_plain_123'`,
+			`token='secret""embedded_123'`,
+			`token="secret_plain_456"`,
+			`token="secret''embedded_456"`,
+		} {
+			got := SanitizeDiagnosticText(in)
+			assert.NotContains(t, got, "secret", "leaked secret in %q -> %q", in, got)
+			assert.Contains(t, got, "[redacted]", "expected redaction for %q", in)
+		}
+
+		// Empty values and placeholder values still follow preservePlaceholders rules.
+		assert.Equal(t, `token=""`, RedactKVSecrets(`token=""`, true))
+		assert.Equal(t, `token=''`, RedactKVSecrets(`token=''`, true))
+		assert.Equal(t, `token="[redacted]"`, RedactKVSecrets(`token=""`, false))
+		assert.Equal(t, `token='[redacted]'`, RedactKVSecrets(`token=''`, false))
+		assert.Equal(t, `token='...'`, RedactKVSecrets(`token='...'`, true))
+	})
 }
