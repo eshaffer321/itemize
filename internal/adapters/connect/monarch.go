@@ -1,5 +1,5 @@
 // Package connect implements concrete guided browser and paste connectors
-// (Monarch, Amazon, and Walmart) on top of browserauth and credentials.Store.
+// (Monarch, Amazon, Walmart, and Costco) on top of browserauth and credentials.Store.
 package connect
 
 import (
@@ -43,6 +43,7 @@ const (
 type browserSession interface {
 	GetTargets(ctx context.Context) ([]browserauth.TargetInfo, error)
 	GetCookies(ctx context.Context) ([]browserauth.Cookie, error)
+	GetDOMStorageItems(ctx context.Context, targetID, securityOrigin string, isLocalStorage bool) ([]browserauth.DOMStorageEntry, error)
 	Version() browserauth.BrowserVersion
 	Done() <-chan struct{}
 	Close() error
@@ -58,6 +59,14 @@ func (l *liveBrowserSession) GetTargets(ctx context.Context) ([]browserauth.Targ
 
 func (l *liveBrowserSession) GetCookies(ctx context.Context) ([]browserauth.Cookie, error) {
 	return l.sess.CDP().GetCookies(ctx)
+}
+
+func (l *liveBrowserSession) GetDOMStorageItems(
+	ctx context.Context,
+	targetID, securityOrigin string,
+	isLocalStorage bool,
+) ([]browserauth.DOMStorageEntry, error) {
+	return l.sess.CDP().GetDOMStorageItems(ctx, targetID, securityOrigin, isLocalStorage)
 }
 
 func (l *liveBrowserSession) Version() browserauth.BrowserVersion { return l.sess.Version() }
@@ -211,27 +220,39 @@ func canonicalLeasePath(raw string) (string, error) {
 	}
 }
 
-// writeAtomicNoSymlink refuses symlink destinations via Lstat before delegating
-// to credentials.WriteFileAtomic (0600 permissions, fsync + parent-dir sync).
-func writeAtomicNoSymlink(destination string, data []byte, label string) error {
+// ensureWritableNoSymlink verifies destination is absent or a regular file
+// (never a symlink or directory) without modifying disk state.
+func ensureWritableNoSymlink(destination, artifact string) error {
 	if info, lstatErr := os.Lstat(destination); lstatErr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink %s cookie destination %q", label, destination)
+			return fmt.Errorf("refusing symlink %s destination %q", artifact, destination)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular %s destination %q", artifact, destination)
 		}
 	} else if !errors.Is(lstatErr, os.ErrNotExist) {
-		return fmt.Errorf("inspect %s cookie destination %q: %w", label, destination, lstatErr)
-	}
-	if err := credentials.WriteFileAtomic(destination, data); err != nil {
-		return fmt.Errorf("failed to replace %s cookie file: %w", label, err)
+		return fmt.Errorf("inspect %s destination %q: %w", artifact, destination, lstatErr)
 	}
 	return nil
 }
 
-// removeCookieFileUnderLease safely removes a regular cookie snapshot file under
-// its cross-process advisory lease without creating missing parent directories
-// and while refusing symlinks, non-regular paths, or unverified custom files.
+// writeAtomicNoSymlink refuses symlink/non-regular destinations via Lstat before
+// delegating to credentials.WriteFileAtomic (0600 permissions, fsync + parent-dir sync).
+func writeAtomicNoSymlink(destination string, data []byte, artifact string) error {
+	if err := ensureWritableNoSymlink(destination, artifact); err != nil {
+		return err
+	}
+	if err := credentials.WriteFileAtomic(destination, data); err != nil {
+		return fmt.Errorf("failed to replace %s file: %w", artifact, err)
+	}
+	return nil
+}
+
+// removeCookieFileUnderLease safely removes a regular snapshot file under its
+// cross-process advisory lease without creating missing parent directories and
+// while refusing symlinks, non-regular paths, or unverified custom files.
 func removeCookieFileUnderLease(
-	namespace, path, label, operation string,
+	namespace, path, artifact, operation string,
 	verify func(path string, size int64) error,
 ) error {
 	// Skip creating missing directories when disconnecting if the parent
@@ -251,13 +272,13 @@ func removeCookieFileUnderLease(
 		if errors.Is(err, os.ErrNotExist) {
 			return appconnect.ErrNotConnected
 		}
-		return fmt.Errorf("inspect %s cookie file: %w", label, err)
+		return fmt.Errorf("inspect %s file: %w", artifact, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to remove symlink %s cookie file %q", label, path)
+		return fmt.Errorf("refusing to remove symlink %s file %q", artifact, path)
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("refusing to remove non-regular %s cookie path %q", label, path)
+		return fmt.Errorf("refusing to remove non-regular %s path %q", artifact, path)
 	}
 	if verify != nil {
 		if err := verify(path, info.Size()); err != nil {
@@ -265,7 +286,7 @@ func removeCookieFileUnderLease(
 		}
 	}
 	if err := os.Remove(path); err != nil {
-		return fmt.Errorf("remove %s cookie file: %w", label, err)
+		return fmt.Errorf("remove %s file: %w", artifact, err)
 	}
 	return nil
 }

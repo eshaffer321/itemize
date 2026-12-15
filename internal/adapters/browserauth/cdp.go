@@ -78,6 +78,13 @@ type Cookie struct {
 	SameSite string  `json:"sameSite,omitempty"`
 }
 
+// DOMStorageEntry represents a key/value entry read from a target's
+// localStorage or sessionStorage via DOMStorage.getDOMStorageItems.
+type DOMStorageEntry struct {
+	Key   string
+	Value string
+}
+
 type cdpRequest struct {
 	ID        int64  `json:"id"`
 	Method    string `json:"method"`
@@ -292,6 +299,78 @@ func (c *CDPClient) GetCookies(ctx context.Context) ([]Cookie, error) {
 		}
 	}
 	return nil, err
+}
+
+// GetDOMStorageItems attaches to targetID with flattened session routing,
+// enables DOMStorage (never Runtime or Network), reads all key/value items for
+// (securityOrigin, isLocalStorage), and always detaches before returning.
+func (c *CDPClient) GetDOMStorageItems(
+	ctx context.Context,
+	targetID, securityOrigin string,
+	isLocalStorage bool,
+) ([]DOMStorageEntry, error) {
+	if targetID == "" {
+		return nil, errors.New("targetID is required for DOMStorage.getDOMStorageItems")
+	}
+	if securityOrigin == "" {
+		return nil, errors.New("securityOrigin is required for DOMStorage.getDOMStorageItems")
+	}
+
+	sid, err := c.AttachToTarget(ctx, targetID, true)
+	if err != nil {
+		return nil, err
+	}
+	if sid == "" {
+		return nil, errors.New("Target.attachToTarget returned empty sessionId")
+	}
+	defer func() {
+		detachBase := context.Background()
+		if ctx != nil {
+			detachBase = context.WithoutCancel(ctx)
+		}
+		detachCtx, cancel := context.WithTimeout(detachBase, 2*time.Second)
+		defer cancel()
+		_ = c.Call(detachCtx, "Target.detachFromTarget", struct {
+			SessionID string `json:"sessionId"`
+		}{SessionID: sid}, nil)
+	}()
+
+	if err := c.CallSession(ctx, sid, "DOMStorage.enable", nil, nil); err != nil {
+		return nil, err
+	}
+
+	var out struct {
+		Entries [][]string `json:"entries"`
+	}
+	err = c.CallSession(ctx, sid, "DOMStorage.getDOMStorageItems", struct {
+		StorageID struct {
+			SecurityOrigin string `json:"securityOrigin"`
+			IsLocalStorage bool   `json:"isLocalStorage"`
+		} `json:"storageId"`
+	}{
+		StorageID: struct {
+			SecurityOrigin string `json:"securityOrigin"`
+			IsLocalStorage bool   `json:"isLocalStorage"`
+		}{
+			SecurityOrigin: securityOrigin,
+			IsLocalStorage: isLocalStorage,
+		},
+	}, &out)
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make([]DOMStorageEntry, 0, len(out.Entries))
+	for _, pair := range out.Entries {
+		if len(pair) != 2 {
+			continue
+		}
+		entries = append(entries, DOMStorageEntry{
+			Key:   pair[0],
+			Value: pair[1],
+		})
+	}
+	return entries, nil
 }
 
 // Close closes the underlying debugging pipes and fails any in-flight calls.

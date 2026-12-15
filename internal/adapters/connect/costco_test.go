@@ -1,0 +1,778 @@
+package connect
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
+	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func makeTestJWT(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	raw, err := json.Marshal(claims)
+	require.NoError(t, err)
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	return hdr + "." + payload + ".test-sig"
+}
+
+func makeMSALEntryJSON(t *testing.T, credType, secret, clientID, env, homeAccountID, expiresOn string) string {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"homeAccountId":  homeAccountID,
+		"environment":    env,
+		"credentialType": credType,
+		"secret":         secret,
+		"clientId":       clientID,
+		"expiresOn":      expiresOn,
+	})
+	require.NoError(t, err)
+	return string(raw)
+}
+
+func testCostcoHTTPClient(fn func(*http.Request) (*http.Response, error)) *http.Client {
+	return httpsec.WrapSafeClient(&http.Client{
+		Timeout:   5 * time.Second,
+		Transport: roundTripFunc(fn),
+	}, 5*time.Second, "Costco", true)
+}
+
+func setIsolatedCostcoDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), ".costco")
+	t.Setenv("COSTCO_TEST_CONFIG_PATH", dir)
+	return dir
+}
+
+func TestCostcoConnector_BrowserConnect(t *testing.T) {
+	t.Run("zero page CDP during signin, harvests localStorage MSAL tokens, closes browser before commit, and round-trips via costco-go", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		expTime := fixedNow.Add(15 * time.Minute)
+		idTok := makeTestJWT(t, map[string]any{
+			"acr":   "B2C_1A_SSO_WCS_signup_signin_221",
+			"aud":   costcogo.ClientID,
+			"exp":   expTime.Unix(),
+			"email": "member@example.com",
+		})
+		refreshTok := "rt-live-token-123"
+
+		fakeSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.7977.65"},
+			// Poll 1: initial myaccount page before redirect to signin -> MUST NOT call DOMStorage.
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+			},
+			// Poll 2: active signin.costco.com login -> MUST NOT call DOMStorage.
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/e0714dd4/B2C_1A_SSO_WCS_signup_signin_221/oauth2/v2.0/authorize"}},
+			},
+			// Poll 3: returned to www.costco.com before MSAL finishes writing tokens.
+			fakePollStep{
+				targets:      []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount"}},
+				localStorage: []browserauth.DOMStorageEntry{{Key: "transcendEmailAccessToken", Value: "other"}},
+			},
+			// Poll 4: MSAL IdToken + RefreshToken + preferredWarehouse populated in localStorage.
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "preferredWarehouse", Value: `{"warehouseNumber":"421","name":"Test Warehouse"}`},
+					{Key: "msal." + costcogo.ClientID + ".active-account-filters", Value: `{"homeAccountId":"acct-1.b2c","localAccountId":"acct-1"}`},
+					// Decoy unrelated MSAL entry should be ignored in favor of costcogo.ClientID + signin.costco.com.
+					{Key: "00-decoy-id", Value: makeMSALEntryJSON(t, "IdToken", "wrong-id", "other-client", "login.microsoftonline.com", "acct-9.other", "")},
+					{Key: "msal-id-1", Value: makeMSALEntryJSON(t, "IdToken", idTok, costcogo.ClientID, costcoSignInHost, "acct-1.b2c", "")},
+					{Key: "msal-rt-1", Value: makeMSALEntryJSON(t, "RefreshToken", refreshTok, costcogo.ClientID, costcoSignInHost, "acct-1.b2c", "")},
+				},
+			},
+		)
+
+		var (
+			launchOpts            browserauth.LaunchOptions
+			validatedWarehouse    string
+			browserClosedAtCommit bool
+			emittedStates         []string
+		)
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+		conn.launchBrowser = func(_ context.Context, opts browserauth.LaunchOptions) (browserSession, error) {
+			launchOpts = opts
+			return fakeSess, nil
+		}
+		conn.validateTokens = func(_ context.Context, tokens *costcogo.StoredTokens, warehouse string) error {
+			assert.Equal(t, idTok, tokens.IDToken)
+			assert.Equal(t, refreshTok, tokens.RefreshToken)
+			assert.True(t, tokens.RefreshTokenExpiresAt.IsZero(), "empty MSAL expiresOn must not write an already-expired RefreshTokenExpiresAt")
+			validatedWarehouse = warehouse
+			return nil
+		}
+
+		summary, err := conn.Connect(
+			t.Context(),
+			appconnect.Request{Target: TargetCostco},
+			func(state, _ string) { emittedStates = append(emittedStates, state) },
+			func(fn func(context.Context) error) error {
+				browserClosedAtCommit = fakeSess.closed.Load()
+				return fn(t.Context())
+			},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, summary)
+
+		assert.True(t, launchOpts.Ephemeral)
+		assert.Empty(t, launchOpts.ProfileDir)
+		assert.Equal(t, costcoOrdersURL, launchOpts.StartURL)
+		assert.True(t, browserClosedAtCommit, "ephemeral browser must close before entering StateCommitting")
+		assert.Equal(t, "421", validatedWarehouse)
+		// Poll 3 checked localStorage + sessionStorage (2 calls), Poll 4 found both in localStorage (1 call) -> 3 total, ZERO on polls 1-2.
+		assert.Equal(t, 3, fakeSess.DOMStorageCallCount())
+		assert.Contains(t, emittedStates, appconnect.StateStarting)
+		assert.Contains(t, emittedStates, appconnect.StateWaitingForLogin)
+		assert.Contains(t, emittedStates, appconnect.StateValidating)
+
+		expectedTokenPath := filepath.Join(costcoDir, "tokens.json")
+		assert.Equal(t, TargetCostco, summary.Target)
+		assert.Equal(t, "file", summary.StorageBackend)
+		assert.Equal(t, expectedTokenPath, summary.StorageLocation)
+		assert.Equal(t, expTime.Unix(), summary.ExpiresAt.Unix())
+		assert.Equal(t, "421", summary.Details["warehouse"])
+		assert.Equal(t, true, summary.Details["has_refresh_token"])
+		assert.NotContains(t, summary.Details, "email", "summary details must stay PII-free")
+
+		// Round-trip directly via costco-go loaders!
+		loadedTokens, err := costcogo.LoadTokens()
+		require.NoError(t, err)
+		require.NotNil(t, loadedTokens)
+		assert.Equal(t, idTok, loadedTokens.IDToken)
+		assert.Equal(t, refreshTok, loadedTokens.RefreshToken)
+		assert.Equal(t, expTime.Unix(), loadedTokens.TokenExpiry.Unix())
+		assert.True(t, loadedTokens.RefreshTokenExpiresAt.IsZero())
+
+		loadedCfg, err := costcogo.LoadConfig()
+		require.NoError(t, err)
+		require.NotNil(t, loadedCfg)
+		assert.Equal(t, "member@example.com", loadedCfg.Email)
+		assert.Equal(t, "421", loadedCfg.WarehouseNumber)
+
+		if runtime.GOOS != "windows" {
+			tokInfo, statErr := os.Stat(expectedTokenPath)
+			require.NoError(t, statErr)
+			assert.Equal(t, os.FileMode(0o600), tokInfo.Mode().Perm())
+			cfgInfo, statErr := os.Stat(filepath.Join(costcoDir, "config.json"))
+			require.NoError(t, statErr)
+			assert.Equal(t, os.FileMode(0o600), cfgInfo.Mode().Perm())
+		}
+
+		// Status reflects connected state with token expiry.
+		st, err := conn.Status(t.Context())
+		require.NoError(t, err)
+		assert.True(t, st.Connected)
+		assert.Equal(t, "file", st.Source)
+		assert.Equal(t, expTime.Unix(), st.ExpiresAt.Unix())
+	})
+
+	t.Run("falls back to sessionStorage when localStorage lacks refresh token and prefers active account", func(t *testing.T) {
+		_ = setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		activeID := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(20 * time.Minute).Unix(), "emails": []string{"active@example.com"}})
+		staleID := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(5 * time.Minute).Unix(), "email": "stale@example.com"})
+		expRefresh := fmt.Sprintf("%d", fixedNow.Add(90*24*time.Hour).Unix())
+
+		fakeSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "iframe", URL: "https://signin.costco.com/authorize"}}},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "msal." + costcogo.ClientID + ".active-account", Value: `"uid-active"`},
+					{Key: "a-stale-id", Value: makeMSALEntryJSON(t, "IdToken", staleID, costcogo.ClientID, costcoSignInHost, "uid-old.b2c", "")},
+					{Key: "z-active-id", Value: makeMSALEntryJSON(t, "IdToken", activeID, costcogo.ClientID, costcoSignInHost, "uid-active.b2c", "")},
+				},
+				sessionStorage: []browserauth.DOMStorageEntry{
+					{Key: "rt-old", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-stale", costcogo.ClientID, costcoSignInHost, "uid-old.b2c", expRefresh)},
+					{Key: "rt-active", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-active", costcogo.ClientID, costcoSignInHost, "uid-active.b2c", expRefresh)},
+				},
+			},
+		)
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return fakeSess, nil }
+		conn.validateTokens = func(_ context.Context, tokens *costcogo.StoredTokens, warehouse string) error {
+			assert.Equal(t, activeID, tokens.IDToken)
+			assert.Equal(t, "rt-active", tokens.RefreshToken)
+			assert.WithinDuration(t, fixedNow.Add(90*24*time.Hour), tokens.RefreshTokenExpiresAt, time.Second)
+			assert.Equal(t, costcogo.DefaultWarehouse, warehouse)
+			return nil
+		}
+
+		summary, err := conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.NoError(t, err)
+		assert.Equal(t, costcogo.DefaultWarehouse, summary.Details["warehouse"])
+
+		loadedCfg, err := costcogo.LoadConfig()
+		require.NoError(t, err)
+		assert.Equal(t, "active@example.com", loadedCfg.Email)
+	})
+
+	t.Run("resets validation retry counter when harvested tokens change and fails after max retries on identical failing tokens", func(t *testing.T) {
+		_ = setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		tok1 := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix()})
+		tok2 := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(25 * time.Minute).Unix()})
+
+		stepWith := func(idTok, rt string) fakePollStep {
+			return fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "id", Value: makeMSALEntryJSON(t, "IdToken", idTok, costcogo.ClientID, costcoSignInHost, "a.b", "")},
+					{Key: "rt", Value: makeMSALEntryJSON(t, "RefreshToken", rt, costcogo.ClientID, costcoSignInHost, "a.b", "")},
+				},
+			}
+		}
+
+		// Two failures on tok1, then switch to tok2 -> resets counter and succeeds on attempt 3 of tok2.
+		fakeSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/authorize"}}},
+			stepWith(tok1, "rt1"),
+			stepWith(tok1, "rt1"),
+			stepWith(tok2, "rt2"),
+			stepWith(tok2, "rt2"),
+			stepWith(tok2, "rt2"),
+		)
+
+		calls := 0
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return fakeSess, nil }
+		conn.validateTokens = func(_ context.Context, tokens *costcogo.StoredTokens, _ string) error {
+			calls++
+			if tokens.IDToken == tok2 && calls == 5 {
+				return nil
+			}
+			return errors.New("still settling")
+		}
+
+		_, err := conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 5, calls)
+
+		// Identical failing tokens fail on attempt 3 (maxCostcoValRetries).
+		failSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/authorize"}}},
+			stepWith(tok1, "rt1"),
+		)
+		failCalls := 0
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return failSess, nil }
+		conn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error {
+			failCalls++
+			return errors.New("rejected 401")
+		}
+		_, err = conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "costco session validation failed")
+		assert.Equal(t, maxCostcoValRetries, failCalls)
+	})
+
+	t.Run("handles unsupported OS, browser closure, transport error, and transient DOMStorage error", func(t *testing.T) {
+		_ = setIsolatedCostcoDir(t)
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		idTok := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(15 * time.Minute).Unix()})
+
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.pollInterval = 5 * time.Millisecond
+		conn.now = func() time.Time { return fixedNow }
+
+		// Unsupported OS guides user to -paste.
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return nil, browserauth.ErrBrowserUnsupported
+		}
+		_, err := conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.ErrorIs(t, err, browserauth.ErrBrowserUnsupported)
+		assert.Contains(t, err.Error(), "itemize connect costco -paste")
+
+		// Browser closed mid-login maps to ErrBrowserClosed + context.Canceled.
+		closedSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{closeNow: true},
+		)
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return closedSess, nil }
+		_, err = conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.ErrorIs(t, err, browserauth.ErrBrowserClosed)
+		require.ErrorIs(t, err, context.Canceled)
+
+		// Transport closed during DOMStorage propagates ErrTransportClosed.
+		transportSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/authorize"}}},
+			fakePollStep{
+				targets:         []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorageErr: browserauth.ErrTransportClosed,
+			},
+		)
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+			return transportSess, nil
+		}
+		_, err = conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.ErrorIs(t, err, browserauth.ErrTransportClosed)
+
+		// Transient DOMStorage error during redirect recovers cleanly on the next poll.
+		recoverSess := newFakeBrowserSession(
+			browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+			fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://signin.costco.com/authorize"}}},
+			fakePollStep{
+				targets:         []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorageErr: errors.New("frame navigated"),
+			},
+			fakePollStep{
+				targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}},
+				localStorage: []browserauth.DOMStorageEntry{
+					{Key: "id", Value: makeMSALEntryJSON(t, "IdToken", idTok, costcogo.ClientID, costcoSignInHost, "a.b", "")},
+					{Key: "rt", Value: makeMSALEntryJSON(t, "RefreshToken", "rt-ok", costcogo.ClientID, costcoSignInHost, "a.b", "")},
+				},
+			},
+		)
+		conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) { return recoverSess, nil }
+		conn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error { return nil }
+		_, err = conn.Connect(t.Context(), appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+			return fn(t.Context())
+		})
+		require.NoError(t, err)
+	})
+}
+
+func TestCostcoConnector_PasteAndValidation(t *testing.T) {
+	t.Run("parses pasted OAuth token JSON, preserves existing custom warehouse, and validates via live GraphQL handler", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(costcoDir, "config.json"), []byte(`{"email":"old@example.com","warehouse_number":"999"}`), 0o600))
+
+		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+		expTime := fixedNow.Add(15 * time.Minute)
+		idTok := makeTestJWT(t, map[string]any{"exp": expTime.Unix(), "email": "new@example.com"})
+
+		var gotAuth, gotClientID, gotWCS, gotWarehouse string
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.now = func() time.Time { return fixedNow }
+		conn.graphQLEndpoint = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
+		conn.httpClient = testCostcoHTTPClient(func(r *http.Request) (*http.Response, error) {
+			gotAuth = r.Header.Get(costcogo.HeaderAuthorization)
+			gotClientID = r.Header.Get(costcogo.HeaderClientIdentifier)
+			gotWCS = r.Header.Get(costcogo.HeaderWCSClientID)
+			var req costcogo.GraphQLRequest
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&req))
+			gotWarehouse, _ = req.Variables["warehouseNumber"].(string)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"data":{"getOnlineOrders":[{"pageNumber":1,"pageSize":1,"totalNumberOfRecords":0,"bcOrders":[]}]}}`)),
+				Request:    r,
+			}, nil
+		})
+
+		pasteJSON := fmt.Sprintf(`{"id_token":%q,"refresh_token":"rt-pasted","refresh_token_expires_in":7776000}`, idTok)
+		summary, err := conn.Connect(
+			t.Context(),
+			appconnect.Request{Target: TargetCostco, PasteInput: pasteJSON},
+			func(_, _ string) {},
+			func(fn func(context.Context) error) error { return fn(t.Context()) },
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "Bearer "+idTok, gotAuth)
+		assert.Equal(t, costcogo.ClientIdentifier, gotClientID)
+		assert.Equal(t, costcogo.WCSClientID, gotWCS)
+		assert.Equal(t, "999", gotWarehouse)
+		assert.Equal(t, "999", summary.Details["warehouse"])
+
+		loadedTokens, err := costcogo.LoadTokens()
+		require.NoError(t, err)
+		assert.Equal(t, idTok, loadedTokens.IDToken)
+		assert.Equal(t, "rt-pasted", loadedTokens.RefreshToken)
+		assert.Equal(t, fixedNow.Add(7776000*time.Second), loadedTokens.RefreshTokenExpiresAt)
+
+		loadedCfg, err := costcogo.LoadConfig()
+		require.NoError(t, err)
+		assert.Equal(t, "new@example.com", loadedCfg.Email)
+		assert.Equal(t, "999", loadedCfg.WarehouseNumber)
+	})
+
+	t.Run("defaultValidateTokens classifies HTTP 401/403/500, GraphQL errors, empty payloads, and sanitizes transport errors", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			status  int
+			body    string
+			wantErr string
+		}{
+			{name: "401 unauthorized", status: http.StatusUnauthorized, body: `secret-body`, wantErr: "HTTP 401"},
+			{name: "403 forbidden", status: http.StatusForbidden, body: `forbidden`, wantErr: "HTTP 403"},
+			{name: "500 server error", status: http.StatusInternalServerError, body: `oops`, wantErr: "HTTP 500"},
+			{name: "invalid JSON", status: http.StatusOK, body: `<html>blocked</html>`, wantErr: "decode Costco validation response"},
+			{name: "GraphQL errors", status: http.StatusOK, body: `{"errors":[{"message":"invalid token"}]}`, wantErr: "invalid token"},
+			{name: "empty getOnlineOrders", status: http.StatusOK, body: `{"data":{"getOnlineOrders":[]}}`, wantErr: "no order data"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				conn := NewCostcoConnector(&config.Config{}, discardLogger())
+				conn.graphQLEndpoint = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
+				conn.httpClient = testCostcoHTTPClient(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: tc.status,
+						Header:     http.Header{},
+						Body:       io.NopCloser(strings.NewReader(tc.body)),
+						Request:    r,
+					}, nil
+				})
+				err := conn.defaultValidateTokens(t.Context(), &costcogo.StoredTokens{IDToken: "tok-secret-123"}, "847")
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.NotContains(t, err.Error(), "tok-secret-123")
+				assert.NotContains(t, err.Error(), "secret-body")
+			})
+		}
+
+		// Cross-origin redirect on credentialed Costco endpoint is blocked by httpsec.
+		redirectConn := NewCostcoConnector(&config.Config{}, discardLogger())
+		redirectConn.graphQLEndpoint = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
+		redirectConn.httpClient = testCostcoHTTPClient(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://evil.example.com/steal"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    r,
+			}, nil
+		})
+		err := redirectConn.defaultValidateTokens(t.Context(), &costcogo.StoredTokens{IDToken: "tok-secret-123"}, "847")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "different origin")
+		assert.NotContains(t, err.Error(), "tok-secret-123")
+
+		// Timeout reports explicit timeout message without hanging.
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		conn.graphQLEndpoint = "https://ecom-api.costco.com/ebusiness/order/v1/orders/graphql"
+		conn.valTimeout = 50 * time.Millisecond
+		conn.httpClient = testCostcoHTTPClient(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		err = conn.defaultValidateTokens(t.Context(), &costcogo.StoredTokens{IDToken: "tok"}, "847")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "timed out")
+	})
+
+	t.Run("ParseCostcoPasteInput rejects invalid, oversized, missing-field, and CR/LF payloads", func(t *testing.T) {
+		now := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
+
+		_, err := ParseCostcoPasteInput("", now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "empty")
+
+		_, err = ParseCostcoPasteInput(strings.Repeat("a", MaxPasteBytes+1), now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "exceeds")
+
+		_, err = ParseCostcoPasteInput("curl https://signin.costco.com", now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "JSON response body")
+
+		_, err = ParseCostcoPasteInput("{not-json", now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid Costco token JSON")
+
+		_, err = ParseCostcoPasteInput(`{"id_token":"abc"}`, now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "refresh_token")
+
+		_, err = ParseCostcoPasteInput(`{"id_token":"abc\r\nX-Inject: 1","refresh_token":"rt"}`, now)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "CR/LF")
+
+		// Combining -paste with -browser is rejected.
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		_, err = conn.Connect(t.Context(), appconnect.Request{
+			Target:      TargetCostco,
+			PasteInput:  `{"id_token":"a","refresh_token":"b"}`,
+			BrowserPath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+		}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "cannot combine -paste with -browser")
+
+		// Paste rejected by live validation returns actionable error and writes nothing.
+		badPasteDir := setIsolatedCostcoDir(t)
+		rejConn := NewCostcoConnector(&config.Config{}, discardLogger())
+		rejConn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error {
+			return errors.New("HTTP 401")
+		}
+		_, err = rejConn.Connect(t.Context(), appconnect.Request{
+			Target:     TargetCostco,
+			PasteInput: `{"id_token":"a","refresh_token":"b"}`,
+		}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "costco rejected the pasted session")
+		assert.NoFileExists(t, filepath.Join(badPasteDir, "tokens.json"))
+
+		// DefaultCostcoDir resolves ~/.costco when COSTCO_TEST_CONFIG_PATH is unset.
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", "")
+		defDir, err := DefaultCostcoDir()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(home, ".costco"), defDir)
+	})
+}
+
+func TestCostcoConnector_StatusDisconnectSecurityAndServiceCommitBarrier(t *testing.T) {
+	t.Run("NormalizeAccount rejects non-empty accounts", func(t *testing.T) {
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		acct, err := conn.NormalizeAccount(appconnect.Request{Target: TargetCostco})
+		require.NoError(t, err)
+		assert.Empty(t, acct)
+
+		_, err = conn.NormalizeAccount(appconnect.Request{Target: TargetCostco, Account: "wife"})
+		require.ErrorIs(t, err, appconnect.ErrAccountUnsupported)
+
+		_, err = conn.Disconnect(t.Context(), "wife")
+		require.ErrorIs(t, err, appconnect.ErrAccountUnsupported)
+	})
+
+	t.Run("Disconnect does not create missing dir, removes default config, and preserves custom warehouse while clearing email", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+
+		// Missing dir -> ErrNotConnected without creating directory.
+		_, err := conn.Disconnect(t.Context(), "")
+		require.ErrorIs(t, err, appconnect.ErrNotConnected)
+		_, statErr := os.Stat(costcoDir)
+		assert.True(t, errors.Is(statErr, os.ErrNotExist), "Disconnect must not create ~/.costco when absent")
+
+		// Default-only config + tokens -> both removed on disconnect.
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokPath := filepath.Join(costcoDir, "tokens.json")
+		cfgPath := filepath.Join(costcoDir, "config.json")
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"847"}`), 0o600))
+
+		disc, err := conn.Disconnect(t.Context(), "")
+		require.NoError(t, err)
+		assert.Equal(t, TargetCostco, disc.Target)
+		assert.Equal(t, tokPath, disc.StorageLocation)
+		assert.NoFileExists(t, tokPath)
+		assert.NoFileExists(t, cfgPath)
+
+		// Custom warehouse config + tokens -> tokens removed, email cleared, custom warehouse preserved!
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"421"}`), 0o600))
+
+		_, err = conn.Disconnect(t.Context(), "")
+		require.NoError(t, err)
+		assert.NoFileExists(t, tokPath)
+		assert.FileExists(t, cfgPath)
+		savedCfg, err := costcogo.LoadConfig()
+		require.NoError(t, err)
+		require.NotNil(t, savedCfg)
+		assert.Empty(t, savedCfg.Email)
+		assert.Equal(t, "421", savedCfg.WarehouseNumber)
+
+		st, err := conn.Status(t.Context())
+		require.NoError(t, err)
+		assert.False(t, st.Connected)
+	})
+
+	t.Run("refuses symlinks, non-regular paths, oversized files, and corrupt JSON loudly", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokPath := filepath.Join(costcoDir, "tokens.json")
+		cfgPath := filepath.Join(costcoDir, "config.json")
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+
+		// Empty file -> Status reports Connected=false cleanly.
+		require.NoError(t, os.WriteFile(tokPath, nil, 0o600))
+		st, err := conn.Status(t.Context())
+		require.NoError(t, err)
+		assert.False(t, st.Connected)
+
+		// Empty token JSON object -> Status reports Connected=false cleanly.
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{}`), 0o600))
+		st, err = conn.Status(t.Context())
+		require.NoError(t, err)
+		assert.False(t, st.Connected)
+
+		// Corrupt JSON -> Status fails loudly.
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{bad`), 0o600))
+		_, err = conn.Status(t.Context())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "parse Costco token file")
+
+		// Oversized file -> ErrCostcoTokenTooLarge.
+		oversized := make([]byte, MaxCostcoTokenFileBytes+1)
+		require.NoError(t, os.WriteFile(tokPath, oversized, 0o600))
+		_, err = conn.Status(t.Context())
+		require.ErrorIs(t, err, ErrCostcoTokenTooLarge)
+		require.NoError(t, os.Remove(tokPath))
+
+		// Directory at tokens.json -> ErrCostcoTokenNonRegular and refused by Disconnect.
+		require.NoError(t, os.Mkdir(tokPath, 0o700))
+		_, err = conn.Status(t.Context())
+		require.ErrorIs(t, err, ErrCostcoTokenNonRegular)
+		_, err = conn.Disconnect(t.Context(), "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "non-regular")
+		require.NoError(t, os.Remove(tokPath))
+
+		if runtime.GOOS != "windows" {
+			targetFile := filepath.Join(t.TempDir(), "real.json")
+			require.NoError(t, os.WriteFile(targetFile, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+
+			// Symlink at tokens.json -> rejected by Status, Connect, and Disconnect.
+			require.NoError(t, os.Symlink(targetFile, tokPath))
+			_, err = conn.Status(t.Context())
+			require.ErrorIs(t, err, ErrCostcoTokenSymlink)
+			_, err = conn.Disconnect(t.Context(), "")
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "symlink")
+			require.NoError(t, os.Remove(tokPath))
+
+			// Symlink at config.json -> Connect fails BEFORE writing tokens.json!
+			require.NoError(t, os.Symlink(targetFile, cfgPath))
+			conn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error { return nil }
+			_, err = conn.Connect(t.Context(), appconnect.Request{
+				Target:     TargetCostco,
+				PasteInput: `{"id_token":"a","refresh_token":"b"}`,
+			}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "symlink Costco config")
+			assert.NoFileExists(t, tokPath, "symlinked config.json must fail before tokens.json is written")
+		}
+	})
+
+	t.Run("cross-process lease blocks overlapping connect/disconnect and service commit barrier prevents writes after cancel", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		tokPath := filepath.Join(costcoDir, "tokens.json")
+		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
+
+		lease, err := AcquireCostcoTokenLease(tokPath, "other process")
+		require.NoError(t, err)
+		conn := NewCostcoConnector(&config.Config{}, discardLogger())
+		_, err = conn.Disconnect(t.Context(), "")
+		require.ErrorIs(t, err, procguard.ErrLocked)
+		lease.Release()
+
+		// Service commit barrier: canceling flow during validation prevents writing tokens.json.
+		require.NoError(t, os.Remove(tokPath))
+		inVal := make(chan struct{})
+		releaseVal := make(chan struct{})
+		var once sync.Once
+		svcConn := NewCostcoConnector(&config.Config{}, discardLogger())
+		svcConn.validateTokens = func(_ context.Context, _ *costcogo.StoredTokens, _ string) error {
+			once.Do(func() { close(inVal) })
+			<-releaseVal
+			return nil
+		}
+
+		svc := appconnect.NewService(discardLogger())
+		svc.Register(svcConn)
+		snap, err := svc.Start(t.Context(), appconnect.Request{
+			Target:     TargetCostco,
+			PasteInput: `{"id_token":"a","refresh_token":"b"}`,
+		})
+		require.NoError(t, err)
+		<-inVal
+		require.NoError(t, svc.CancelFlow(snap.ID))
+		close(releaseVal)
+
+		_, err = svc.Wait(t.Context(), snap.ID)
+		require.Error(t, err)
+		assert.NoFileExists(t, tokPath, "canceled flow must never commit Costco tokens to disk")
+	})
+
+	t.Run("resolveCostcoWarehouse respects precedence and extracts preferredWarehouse numeric/string fields", func(t *testing.T) {
+		costcoDir := setIsolatedCostcoDir(t)
+		cfgPath := filepath.Join(costcoDir, "config.json")
+		t.Setenv("COSTCO_WAREHOUSE", "")
+
+		// 1. Default when nothing configured.
+		assert.Equal(t, costcogo.DefaultWarehouse, resolveCostcoWarehouse(cfgPath, &config.Config{}, ""))
+		// 2. Discovered preferredWarehouse when no config/env.
+		assert.Equal(t, "512", resolveCostcoWarehouse(cfgPath, &config.Config{}, "512"))
+		// 3. Config/env overrides discovered.
+		cfg := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "333"}}}
+		assert.Equal(t, "333", resolveCostcoWarehouse(cfgPath, cfg, "512"))
+		// 4. Existing saved config.json overrides cfg/env.
+		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"warehouse_number":"777"}`), 0o600))
+		assert.Equal(t, "777", resolveCostcoWarehouse(cfgPath, cfg, "512"))
+
+		// extractPreferredWarehouse handles numeric id and rejects invalid strings.
+		assert.Equal(t, "105", extractPreferredWarehouse([]browserauth.DOMStorageEntry{
+			{Key: "preferredWarehouse", Value: `{"stlocID":105}`},
+		}))
+		assert.Empty(t, extractPreferredWarehouse([]browserauth.DOMStorageEntry{
+			{Key: "preferredWarehouse", Value: `{"warehouseNumber":"../bad"}`},
+		}))
+	})
+}
+
+func TestCostcoConnector_ConnectCancelDuringBrowserPoll(t *testing.T) {
+	_ = setIsolatedCostcoDir(t)
+	var called atomic.Int32
+	fakeSess := newFakeBrowserSession(
+		browserauth.BrowserVersion{Product: "Chrome/152.0.0.0"},
+		fakePollStep{targets: []browserauth.TargetInfo{{TargetID: "T1", Type: "page", URL: "https://www.costco.com/myaccount/"}}},
+	)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	conn := NewCostcoConnector(&config.Config{}, discardLogger())
+	conn.pollInterval = 5 * time.Millisecond
+	conn.launchBrowser = func(_ context.Context, _ browserauth.LaunchOptions) (browserSession, error) {
+		called.Add(1)
+		go func() {
+			time.Sleep(20 * time.Millisecond)
+			cancel()
+		}()
+		return fakeSess, nil
+	}
+
+	_, err := conn.Connect(ctx, appconnect.Request{Target: TargetCostco}, func(_, _ string) {}, func(fn func(context.Context) error) error {
+		return fn(t.Context())
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, int32(1), called.Load())
+	assert.True(t, fakeSess.closed.Load())
+}

@@ -49,6 +49,7 @@ type DisconnectJSONOutput struct {
 
 var defaultConnectTargetNames = []string{
 	connectadapter.TargetAmazon,
+	connectadapter.TargetCostco,
 	connectadapter.TargetMonarch,
 	connectadapter.TargetWalmart,
 }
@@ -80,6 +81,7 @@ func newDefaultConnectService(cfg *config.Config, store credentials.Store, logge
 	svc.Register(connectadapter.NewMonarchConnector(cfg, store, logger))
 	svc.Register(connectadapter.NewAmazonConnector(cfg, logger))
 	svc.Register(connectadapter.NewWalmartConnector(logger))
+	svc.Register(connectadapter.NewCostcoConnector(cfg, logger))
 	return svc
 }
 
@@ -178,7 +180,7 @@ func RunConnectCommand(
 	fs.SetOutput(errOut)
 	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon)")
 	fs.StringVar(&browserPath, "browser", "", "Path to a Chromium-family browser binary")
-	fs.BoolVar(&pasteMode, "paste", false, "Read Cookie header or DevTools 'Copy as cURL (bash)' from stdin instead of opening a browser")
+	fs.BoolVar(&pasteMode, "paste", false, "Read credentials from stdin instead of opening a browser (monarch/walmart: Cookie/cURL; costco: OAuth token JSON)")
 	fs.DurationVar(&timeout, "timeout", appconnect.DefaultFlowTimeout, "Maximum time to wait for sign-in")
 	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
 	fs.Usage = func() { printConnectUsage(errOut) }
@@ -238,6 +240,10 @@ func RunConnectCommand(
 		pasteDeadline := time.Now().Add(timeout)
 		pasteCtx, pasteCancel := context.WithDeadline(sigCtx, pasteDeadline)
 		rawPaste, readErr := readConnectPasteInput(pasteCtx, in, isTerm(in), connectadapter.MaxPasteBytes, func() {
+			if target == connectadapter.TargetCostco {
+				_, _ = fmt.Fprintf(errOut, "Paste the Costco OAuth token JSON response from DevTools (input hidden), then press %s:\n", connectPasteEOFHint)
+				return
+			}
 			_, _ = fmt.Fprintf(errOut, "Paste your Cookie header or DevTools 'Copy as cURL (bash)' command (input hidden), then press %s:\n", connectPasteEOFHint)
 		})
 		pasteCancel()
@@ -465,6 +471,17 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 			}
 		}
 	}
+	if s.Target == connectadapter.TargetCostco {
+		if !s.ExpiresAt.IsZero() {
+			if _, err := fmt.Fprintf(out, "Verified live Costco session (access token expires %s; auto-renews via refresh token).\n", s.ExpiresAt.Local().Format("2006-01-02 15:04 MST")); err != nil {
+				return err
+			}
+		} else {
+			if _, err := fmt.Fprintln(out, "Verified live Costco session."); err != nil {
+				return err
+			}
+		}
+	}
 	if s.ShadowWarning != "" {
 		if _, err := fmt.Fprintf(out, "Warning: %s\n", s.ShadowWarning); err != nil {
 			return err
@@ -484,6 +501,9 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 	case connectadapter.TargetWalmart:
 		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize walmart -dry-run -days 14 -max 1")
 		return err
+	case connectadapter.TargetCostco:
+		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize costco -dry-run -days 14 -max 1")
+		return err
 	default:
 		return nil
 	}
@@ -501,11 +521,12 @@ Targets:
   monarch   Sign in to app.monarch.com and save session cookie to OS keyring (or 0600 file fallback)
   amazon    Sign in to amazon.com in a persistent profile and save cookies to ~/.amazon-go/
   walmart   Sign in to walmart.com in an ephemeral profile and save cookies to ~/.walmart-api/cookies.json
+  costco    Sign in to costco.com in an ephemeral profile and save OAuth tokens to ~/.costco/tokens.json
 
 Flags:
   -account string   Account name for multi-account targets (amazon defaults to "default")
   -browser string   Explicit path to a Chromium-family browser binary
-  -paste            Read Cookie header or DevTools 'Copy as cURL (bash)' from stdin (monarch, walmart)
+  -paste            Read credentials from stdin (monarch/walmart: Cookie/cURL; costco: OAuth token JSON)
   -timeout duration Maximum wait time for sign-in (default 5m)
   -json             Emit structured JSON output on stdout (progress routed to stderr)
 
@@ -516,6 +537,8 @@ Examples:
   itemize connect amazon -account wife
   itemize connect walmart
   pbpaste | itemize connect walmart -paste
+  itemize connect costco
+  pbpaste | itemize connect costco -paste
 `)
 }
 
@@ -531,6 +554,7 @@ Targets:
   monarch   Remove saved Monarch session from OS keyring / fallback file
   amazon    Remove saved Amazon cookie file for -account (default: "default")
   walmart   Remove saved Walmart cookie file (~/.walmart-api/cookies.json)
+  costco    Remove saved Costco OAuth token file (~/.costco/tokens.json)
 
 Flags:
   -account string   Account name for multi-account targets (default "default" for amazon)

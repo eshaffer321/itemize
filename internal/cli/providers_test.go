@@ -598,4 +598,48 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		assert.ErrorIs(t, res.Targets[0].Err, connectadapter.ErrWalmartCookieNonRegular)
 		assert.Equal(t, "remove or move "+wantDisplay+" aside, then run 'itemize connect walmart'", res.Targets[0].FixHint)
 	})
+
+	t.Run("classifyCLIError and RunMultiSyncWithDeps emit actionable fix hints for broken Costco token paths", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		home := filepath.Join(tmpDir, "home")
+		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home)
+		t.Setenv("ITEMIZE_TARGET_DIR", filepath.Join(tmpDir, "target"))
+		t.Setenv("COSTCO_TEST_CONFIG_PATH", "")
+		t.Setenv("COSTCO_EMAIL", "")
+
+		wantCostcoDisplay := filepath.Join("~", ".costco", "tokens.json")
+		symErr := classifyCLIError(connectadapter.ErrCostcoTokenSymlink, targets.ProviderCostco, "", "", "sync")
+		require.NotNil(t, symErr)
+		assert.Equal(t, "provider_auth", symErr.Kind)
+		assert.Equal(t, "remove or move "+wantCostcoDisplay+" aside, then run 'itemize connect costco'", symErr.Fix)
+
+		bigErr := classifyCLIError(connectadapter.ErrCostcoTokenTooLarge, targets.ProviderCostco, "", "", "sync")
+		require.NotNil(t, bigErr)
+		assert.Equal(t, "provider_auth", bigErr.Kind)
+		assert.Equal(t, "remove "+wantCostcoDisplay+", then run 'itemize connect costco'", bigErr.Fix)
+
+		// Unfiltered sync schedules a non-regular ~/.costco/tokens.json directory instead of skipping.
+		tokenPath := filepath.Join(home, ".costco", "tokens.json")
+		require.NoError(t, os.MkdirAll(tokenPath, 0o700))
+
+		res, err := RunMultiSyncWithDeps(t.Context(), &config.Config{}, MultiSyncFlags{DryRun: true}, nil, MultiSyncDeps{
+			Discover: DiscoverTargets,
+			Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
+				return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil
+			},
+			RunTarget: func(_ context.Context, target targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
+				assert.Equal(t, targets.ProviderCostco, target.Provider)
+				_, provErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+				return nil, provErr
+			},
+		}, io.Discard)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.HasTargetFailures(), "broken Costco token path must fail sync rather than skip")
+		require.Len(t, res.Targets, 1)
+		assert.Equal(t, targets.ProviderCostco, res.Targets[0].Target.Provider)
+		assert.ErrorIs(t, res.Targets[0].Err, connectadapter.ErrCostcoTokenNonRegular)
+		assert.Equal(t, "remove or move "+wantCostcoDisplay+" aside, then run 'itemize connect costco'", res.Targets[0].FixHint)
+	})
 }

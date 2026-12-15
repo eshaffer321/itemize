@@ -162,7 +162,7 @@ func TestFixCommand(t *testing.T) {
 	assert.Equal(t, `itemize amazon setup -account default -cookie-file "/tmp/amz.json"`, FixCommand("amazon", "", "/tmp/amz.json"))
 	assert.Equal(t, "itemize target set-session -account default", FixCommand("target", "", ""))
 	assert.Equal(t, "itemize target set-session -account partner", FixCommand("target", "partner", ""))
-	assert.Contains(t, FixCommand("costco", "", ""), "tokens.json")
+	assert.Equal(t, "itemize connect costco", FixCommand("costco", "", ""))
 	assert.Equal(t, "itemize connect walmart", FixCommand("walmart", "", ""))
 }
 

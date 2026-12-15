@@ -762,7 +762,7 @@ func FixCommand(provider, account, cookieFile string) string {
 		}
 		return fmt.Sprintf("itemize target set-session -account %s", acct)
 	case ProviderCostco:
-		return "save Costco tokens in ~/.costco/tokens.json (via costco-go)"
+		return "itemize connect costco"
 	case ProviderWalmart:
 		return "itemize connect walmart"
 	case ProviderHomeDepot:

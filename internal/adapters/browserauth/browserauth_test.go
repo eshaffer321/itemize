@@ -808,3 +808,141 @@ func TestExpandUserPath(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, absInput, absOut)
 }
+
+func TestCDPClient_GetDOMStorageItems(t *testing.T) {
+	t.Run("attaches flattened, reads entries without Runtime or Network, and always detaches", func(t *testing.T) {
+		peerRead, clientWrite, err := os.Pipe()
+		require.NoError(t, err)
+		clientRead, peerWrite, err := os.Pipe()
+		require.NoError(t, err)
+
+		client := NewCDPClient(clientRead, clientWrite)
+		t.Cleanup(func() {
+			_ = client.Close()
+			_ = peerRead.Close()
+			_ = peerWrite.Close()
+		})
+
+		type recordedCall struct {
+			Method    string
+			SessionID string
+			Params    json.RawMessage
+		}
+		var (
+			mu       sync.Mutex
+			recorded []recordedCall
+			failRead bool
+		)
+
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			br := bufio.NewReaderSize(peerRead, 64*1024)
+			for {
+				frame, rErr := readNullFrame(br, maxCDPMessageBytes)
+				if rErr != nil {
+					return
+				}
+				var req struct {
+					ID        int64           `json:"id"`
+					Method    string          `json:"method"`
+					SessionID string          `json:"sessionId"`
+					Params    json.RawMessage `json:"params"`
+				}
+				if json.Unmarshal(frame, &req) != nil {
+					continue
+				}
+				mu.Lock()
+				recorded = append(recorded, recordedCall{
+					Method:    req.Method,
+					SessionID: req.SessionID,
+					Params:    req.Params,
+				})
+				shouldFail := failRead
+				mu.Unlock()
+
+				switch req.Method {
+				case "Target.attachToTarget":
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{"sessionId": "SID-DOM-1"},
+					})
+				case "DOMStorage.enable", "Target.detachFromTarget":
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id":     req.ID,
+						"result": map[string]any{},
+					})
+				case "DOMStorage.getDOMStorageItems":
+					if shouldFail {
+						_ = writeNULJSON(peerWrite, map[string]any{
+							"id":    req.ID,
+							"error": map[string]any{"code": -32000, "message": "storage unavailable"},
+						})
+						continue
+					}
+					_ = writeNULJSON(peerWrite, map[string]any{
+						"id": req.ID,
+						"result": map[string]any{
+							"entries": [][]string{
+								{"k1", "v1"},
+								{"malformed"},
+								{"k2", "v2"},
+							},
+						},
+					})
+				}
+			}
+		}()
+
+		entries, err := client.GetDOMStorageItems(t.Context(), "TARGET-1", "https://www.costco.com", true)
+		require.NoError(t, err)
+		assert.Equal(t, []DOMStorageEntry{
+			{Key: "k1", Value: "v1"},
+			{Key: "k2", Value: "v2"},
+		}, entries)
+
+		mu.Lock()
+		firstRun := append([]recordedCall(nil), recorded...)
+		recorded = nil
+		failRead = true
+		mu.Unlock()
+
+		require.Len(t, firstRun, 4)
+		assert.Equal(t, "Target.attachToTarget", firstRun[0].Method)
+		assert.Equal(t, "DOMStorage.enable", firstRun[1].Method)
+		assert.Equal(t, "SID-DOM-1", firstRun[1].SessionID)
+		assert.Equal(t, "DOMStorage.getDOMStorageItems", firstRun[2].Method)
+		assert.Equal(t, "SID-DOM-1", firstRun[2].SessionID)
+		assert.Contains(t, string(firstRun[2].Params), `"securityOrigin":"https://www.costco.com"`)
+		assert.Contains(t, string(firstRun[2].Params), `"isLocalStorage":true`)
+		assert.Equal(t, "Target.detachFromTarget", firstRun[3].Method)
+		assert.Empty(t, firstRun[3].SessionID)
+
+		// Even when DOMStorage.getDOMStorageItems fails, Target.detachFromTarget runs.
+		_, err = client.GetDOMStorageItems(t.Context(), "TARGET-1", "https://www.costco.com", false)
+		var cdpErr *CDPError
+		require.ErrorAs(t, err, &cdpErr)
+		assert.Equal(t, -32000, cdpErr.Code)
+
+		mu.Lock()
+		secondRun := append([]recordedCall(nil), recorded...)
+		mu.Unlock()
+		require.Len(t, secondRun, 4)
+		assert.Equal(t, "Target.detachFromTarget", secondRun[3].Method)
+
+		_ = client.Close()
+		_ = peerWrite.Close()
+		<-peerDone
+	})
+
+	t.Run("validates required targetID and securityOrigin", func(t *testing.T) {
+		client := &CDPClient{}
+		_, err := client.GetDOMStorageItems(t.Context(), "", "https://www.costco.com", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "targetID")
+
+		_, err = client.GetDOMStorageItems(t.Context(), "T1", "", true)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "securityOrigin")
+	})
+}

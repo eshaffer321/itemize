@@ -33,6 +33,9 @@ func NewCostcoProvider(cfg *config.Config, verbose bool) (providers.OrderProvide
 
 // NewCostcoProviderWithLogger creates a Costco provider deriving its logger from base.
 func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (providers.OrderProvider, error) {
+	if st := inspectCostcoTokenPath(); st.broken {
+		return nil, st.err
+	}
 	savedConfig, err := costcogo.LoadConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load Costco config: %w", err)
@@ -57,8 +60,8 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 	}
 
 	hasSavedTokens := tokens != nil && (tokens.IDToken != "" || tokens.RefreshToken != "")
-	if savedConfig == nil && email == "" && !hasSavedTokens {
-		return nil, fmt.Errorf("costco: %w (~/.costco/config.json and ~/.costco/tokens.json not found)", ErrProviderNotConfigured)
+	if email == "" && !hasSavedTokens {
+		return nil, fmt.Errorf("costco: %w (~/.costco/tokens.json not found; run 'itemize connect costco')", ErrProviderNotConfigured)
 	}
 
 	costcoLogger := logging.WithSystem(base, "costco")
@@ -225,9 +228,46 @@ func ListAllAmazonAccounts(cfg *config.Config) ([]string, error) {
 	return connectadapter.ListAllAmazonAccounts(cfg)
 }
 
+type costcoTokenPathState struct {
+	broken bool
+	detail string
+	fix    string
+	err    error
+}
+
+func inspectCostcoTokenPath() costcoTokenPathState {
+	tokenPath, err := connectadapter.DefaultCostcoTokenPath()
+	if err != nil {
+		return costcoTokenPathState{}
+	}
+	display := httpsec.ShortenHomePath(tokenPath)
+	if _, err := connectadapter.InspectCostcoTokenFile(tokenPath); err != nil {
+		if errors.Is(err, connectadapter.ErrCostcoTokenNotFound) || errors.Is(err, connectadapter.ErrCostcoTokenEmpty) {
+			return costcoTokenPathState{}
+		}
+		hint := costcoFixHintForError(display, err)
+		switch {
+		case errors.Is(err, connectadapter.ErrCostcoTokenSymlink):
+			return costcoTokenPathState{broken: true, detail: fmt.Sprintf("%s is a symlink", display), fix: hint, err: err}
+		case errors.Is(err, connectadapter.ErrCostcoTokenNonRegular):
+			return costcoTokenPathState{broken: true, detail: fmt.Sprintf("%s is not a regular file", display), fix: hint, err: err}
+		case errors.Is(err, connectadapter.ErrCostcoTokenTooLarge):
+			return costcoTokenPathState{broken: true, detail: fmt.Sprintf("%s exceeds maximum size", display), fix: hint, err: err}
+		default:
+			return costcoTokenPathState{broken: true, detail: fmt.Sprintf("%s unreadable: %v", display, err), fix: hint, err: err}
+		}
+	}
+	return costcoTokenPathState{}
+}
+
 // HasCostcoCredentials reports whether Costco credentials or saved tokens exist,
-// along with a diagnostic detail string when unconfigured.
+// along with a diagnostic detail string when unconfigured. Broken token paths
+// (symlinks, non-regular entries, >4 MiB files) intentionally return true so
+// doctor and sync fail loudly with actionable remediation.
 func HasCostcoCredentials(cfg *config.Config) (bool, string) {
+	if st := inspectCostcoTokenPath(); st.broken {
+		return true, st.detail
+	}
 	savedConfig, err := costcogo.LoadConfig()
 	if err != nil {
 		return true, fmt.Sprintf("invalid Costco config: %v", err)
@@ -277,28 +317,57 @@ func HasWalmartCredentials() (bool, string) {
 	return st.configured, st.detail
 }
 
-func walmartFixHintForError(display string, err error) string {
-	fixCmd := targets.FixCommand(targets.ProviderWalmart, "", "")
+func snapshotFileFixHint(provider, display string, err, errSymlink, errNonReg, errTooLarge error) string {
+	fixCmd := targets.FixCommand(provider, "", "")
 	switch {
-	case errors.Is(err, connectadapter.ErrWalmartCookieSymlink),
-		errors.Is(err, connectadapter.ErrWalmartCookieNonRegular):
+	case errors.Is(err, errSymlink), errors.Is(err, errNonReg):
 		return fmt.Sprintf("remove or move %s aside, then run '%s'", display, fixCmd)
-	case errors.Is(err, connectadapter.ErrWalmartCookieTooLarge):
+	case errors.Is(err, errTooLarge):
 		return fmt.Sprintf("remove %s, then run '%s'", display, fixCmd)
 	default:
 		return fixCmd
 	}
 }
 
+func walmartFixHintForError(display string, err error) string {
+	return snapshotFileFixHint(
+		targets.ProviderWalmart,
+		display,
+		err,
+		connectadapter.ErrWalmartCookieSymlink,
+		connectadapter.ErrWalmartCookieNonRegular,
+		connectadapter.ErrWalmartCookieTooLarge,
+	)
+}
+
+func costcoFixHintForError(display string, err error) string {
+	return snapshotFileFixHint(
+		targets.ProviderCostco,
+		display,
+		err,
+		connectadapter.ErrCostcoTokenSymlink,
+		connectadapter.ErrCostcoTokenNonRegular,
+		connectadapter.ErrCostcoTokenTooLarge,
+	)
+}
+
 func providerFixHintForError(provider, account, cookieFile string, err error) string {
-	if provider == targets.ProviderWalmart {
+	switch targets.NormalizeProviderKey(provider) {
+	case targets.ProviderWalmart:
 		display := "~/.walmart-api/cookies.json"
 		if p, pathErr := connectadapter.DefaultWalmartCookiePath(); pathErr == nil {
 			display = httpsec.ShortenHomePath(p)
 		}
 		return walmartFixHintForError(display, err)
+	case targets.ProviderCostco:
+		display := "~/.costco/tokens.json"
+		if p, pathErr := connectadapter.DefaultCostcoTokenPath(); pathErr == nil {
+			display = httpsec.ShortenHomePath(p)
+		}
+		return costcoFixHintForError(display, err)
+	default:
+		return targets.FixCommand(provider, account, cookieFile)
 	}
-	return targets.FixCommand(provider, account, cookieFile)
 }
 
 func inspectWalmartCredentials() walmartCredentialState {

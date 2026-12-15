@@ -256,6 +256,13 @@ func checkConcreteProvider(
 }
 
 func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
+	if st := inspectCostcoTokenPath(); st.broken {
+		return doctor.ProviderOutcome{
+			Status: doctor.StatusFail,
+			Detail: st.detail,
+			Fix:    st.fix,
+		}
+	}
 	if _, err := InspectCostcoConfig(); err != nil {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,

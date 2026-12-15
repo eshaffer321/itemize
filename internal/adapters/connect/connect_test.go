@@ -31,22 +31,27 @@ import (
 )
 
 type fakeBrowserSession struct {
-	mu          sync.Mutex
-	steps       []fakePollStep
-	stepIdx     int
-	lastStepIdx int
-	version     browserauth.BrowserVersion
-	done        chan struct{}
-	closed      atomic.Bool
-	closeErr    error
+	mu              sync.Mutex
+	steps           []fakePollStep
+	stepIdx         int
+	lastStepIdx     int
+	domStorageCalls []bool
+	version         browserauth.BrowserVersion
+	done            chan struct{}
+	closed          atomic.Bool
+	closeErr        error
 }
 
 type fakePollStep struct {
-	targets    []browserauth.TargetInfo
-	cookies    []browserauth.Cookie
-	targetsErr error
-	cookiesErr error
-	closeNow   bool
+	targets         []browserauth.TargetInfo
+	cookies         []browserauth.Cookie
+	localStorage    []browserauth.DOMStorageEntry
+	sessionStorage  []browserauth.DOMStorageEntry
+	targetsErr      error
+	cookiesErr      error
+	localStorageErr error
+	sessStorageErr  error
+	closeNow        bool
 }
 
 func newFakeBrowserSession(ver browserauth.BrowserVersion, steps ...fakePollStep) *fakeBrowserSession {
@@ -90,6 +95,30 @@ func (f *fakeBrowserSession) GetCookies(_ context.Context) ([]browserauth.Cookie
 	step := f.steps[idx]
 	f.mu.Unlock()
 	return step.cookies, step.cookiesErr
+}
+
+func (f *fakeBrowserSession) GetDOMStorageItems(
+	_ context.Context,
+	_, _ string,
+	isLocalStorage bool,
+) ([]browserauth.DOMStorageEntry, error) {
+	f.mu.Lock()
+	f.domStorageCalls = append(f.domStorageCalls, isLocalStorage)
+	var step fakePollStep
+	if len(f.steps) > 0 {
+		step = f.steps[f.lastStepIdx]
+	}
+	f.mu.Unlock()
+	if isLocalStorage {
+		return step.localStorage, step.localStorageErr
+	}
+	return step.sessionStorage, step.sessStorageErr
+}
+
+func (f *fakeBrowserSession) DOMStorageCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.domStorageCalls)
 }
 
 func (f *fakeBrowserSession) Version() browserauth.BrowserVersion { return f.version }

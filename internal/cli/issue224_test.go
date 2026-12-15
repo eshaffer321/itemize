@@ -374,6 +374,14 @@ func TestReviewProviderCookieErrorContext(t *testing.T) {
 			expected:     "itemize connect walmart",
 			notExpected:  []string{"amazon-path.json"},
 		},
+		{
+			name:         "costco ignores amazon cookie path",
+			provider:     "costco",
+			amazonCookie: "/tmp/amazon-path.json",
+			hdCookie:     "/tmp/hd-path.json",
+			expected:     "itemize connect costco",
+			notExpected:  []string{"amazon-path.json"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{}

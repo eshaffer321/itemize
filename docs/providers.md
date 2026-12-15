@@ -128,31 +128,35 @@ itemize target refresh -account default              # force-renew the saved tok
 
 ## Costco
 
-`itemize` reads Costco warehouse receipts (including gas station transactions and instant manufacturer rebates) and online orders using credentials managed by [costco-go](https://github.com/eshaffer321/costco-go) in `~/.costco/config.json` and `~/.costco/tokens.json`.
+`itemize` reads Costco warehouse receipts (including gas station transactions and instant manufacturer rebates) and online orders using OAuth tokens saved at `~/.costco/tokens.json` (and `~/.costco/config.json`) via [costco-go](https://github.com/eshaffer321/costco-go).
 
-### 1. Install `costco-cli` and initialize config
+### 1. Connect your Costco account
+
+On **macOS and Linux**, guided sign-in opens your locally installed Chromium-family browser (Chrome, Brave, Edge, Chromium, Arc, or Vivaldi) in an isolated ephemeral profile — **no external `costco-cli`, Node.js, or Playwright installation is required**:
 
 ```bash
-go install github.com/eshaffer321/costco-go/cmd/costco-cli@latest
-costco-cli -cmd setup
+itemize connect costco
 ```
 
-### 2. Import an OAuth token from `costco.com`
+`itemize` opens `https://www.costco.com/myaccount/#/app/all/orderhistory` with zero page-level CDP attached during sign-in, waits while you sign in normally on `signin.costco.com`, reads the resulting MSAL `IdToken` and `RefreshToken` (~90-day lifetime) from `www.costco.com` `DOMStorage`, validates the session live against Costco's orders GraphQL API, atomically saves `~/.costco/tokens.json` and `~/.costco/config.json` (`0600`), and closes the ephemeral browser automatically. Pass `-browser <path>` if your browser lives in a non-standard location.
 
-Costco's login uses browser bot protection, so you bootstrap a refresh token (~90-day lifetime) once from browser DevTools:
+- **Headless / Windows / paste fallback:** Sign in at `https://www.costco.com` with **DevTools -> Network** open, filter by `token` on `signin.costco.com`, copy the **Response** JSON body of `POST .../oauth2/v2.0/token`, and pipe it on `stdin`:
+  ```bash
+  # macOS
+  pbpaste | itemize connect costco -paste
 
-1. Sign in at `https://www.costco.com` with **DevTools -> Network** open.
-2. Filter requests for `token` on `signin.costco.com`, click the `POST .../oauth2/v2.0/token` request, and copy the **Response** JSON body.
-3. Import the token response with `costco-cli`:
-   ```bash
-   costco-cli -cmd import-token
-   ```
-   (See the [costco-go README](https://github.com/eshaffer321/costco-go) for full flag details.)
+  # Linux (X11)
+  xclip -o -selection clipboard | itemize connect costco -paste
 
-Verify with a dry run:
+  # Windows (PowerShell)
+  Get-Clipboard | itemize connect costco -paste
+  ```
+- **Disconnect:** Remove saved Costco OAuth tokens with `itemize disconnect costco` (preserves any custom `warehouse_number` in `~/.costco/config.json`).
+
+### 2. Verify with a dry run
 
 ```bash
-itemize costco -dry-run -days 14
+itemize costco -dry-run -days 14 -max 1
 ```
 
 > [!NOTE]
