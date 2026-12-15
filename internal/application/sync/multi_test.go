@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 
 	amazongo "github.com/eshaffer321/amazon-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -386,4 +390,131 @@ func TestRunMulti_SharesTransactionClaimsPerProvider(t *testing.T) {
 
 	assert.Same(t, gotClaims["Amazon (personal)"], gotClaims["Amazon (wife)"], "accounts of the same provider must share one TransactionClaims instance")
 	assert.NotSame(t, gotClaims["Costco"], gotClaims["Amazon (personal)"], "distinct providers must receive separate TransactionClaims instances")
+}
+
+func TestRunTargetOrchestration(t *testing.T) {
+	t.Run("missing CreateProvider returns error", func(t *testing.T) {
+		_, err := RunTargetOrchestration(context.Background(), targets.Target{Provider: targets.ProviderCostco}, NewTransactionClaims(), TargetRunConfig{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "provider factory is not configured")
+	})
+
+	t.Run("propagates CreateProvider error", func(t *testing.T) {
+		wantErr := errors.New("boom")
+		_, err := RunTargetOrchestration(context.Background(), targets.Target{Provider: targets.ProviderCostco}, NewTransactionClaims(), TargetRunConfig{
+			CreateProvider: func(context.Context, targets.Target, string) (providers.OrderProvider, error) {
+				return nil, wantErr
+			},
+		})
+		require.ErrorIs(t, err, wantErr)
+	})
+
+	t.Run("resolves exact account and owner, invokes hooks, and wires shared Options", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Providers.Amazon.AccountName = "wife"
+		cfg.Providers.Amazon.AccountOwners = map[string]string{"wife": "Shared"}
+		cfg.Providers.Target.AccountName = "family"
+
+		txCalls := 0
+		pagedClient := newPagedMonarchClient(t, 0, &txCalls)
+		monarchClient := &monarch.Client{
+			Transactions: &preflightTxSvc{
+				TransactionService: pagedClient.Transactions,
+				cats: &preflightCatSvc{
+					cats: []*monarch.TransactionCategory{
+						{ID: "c1", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}},
+					},
+				},
+			},
+			Tags: &mockMonarchTagService{},
+		}
+		sharedClients := &clients.Clients{Monarch: monarchClient}
+		claims := NewTransactionClaims()
+
+		var gotCreateAccount, gotBeforeOwner string
+		var gotOpts Options
+		res, err := RunTargetOrchestration(
+			context.Background(),
+			targets.Target{
+				Provider:     targets.ProviderAmazon,
+				Account:      "",
+				DisplayName:  "Amazon (default)",
+				LookbackDays: 9,
+				MaxOrders:    5,
+				Configured:   true,
+			},
+			claims,
+			TargetRunConfig{
+				Config:  cfg,
+				Clients: sharedClients,
+				Storage: storage.NewMockRepository(),
+				Logger:  slog.New(slog.DiscardHandler),
+				DryRun:  true,
+				Force:   true,
+				Verbose: true,
+				CreateProvider: func(_ context.Context, _ targets.Target, account string) (providers.OrderProvider, error) {
+					gotCreateAccount = account
+					return &integProvider{name: "amazon", display: "Amazon"}, nil
+				},
+				BeforeRun: func(_ providers.OrderProvider, owner string) {
+					gotBeforeOwner = owner
+				},
+				ConfigureOpts: func(opts *Options) {
+					gotOpts = *opts
+				},
+			},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, "", gotCreateAccount, "legacy Amazon account must stay empty")
+		assert.Equal(t, "", gotBeforeOwner, "legacy Amazon must not inherit Amazon.AccountName owner")
+		assert.Equal(t, "", res.FetchSummary.Owner)
+		assert.True(t, gotOpts.DryRun)
+		assert.True(t, gotOpts.Force)
+		assert.True(t, gotOpts.Verbose)
+		assert.Equal(t, 9, gotOpts.LookbackDays)
+		assert.Equal(t, 5, gotOpts.MaxOrders)
+		assert.Equal(t, "default", gotOpts.Account)
+		assert.Same(t, claims, gotOpts.Claims)
+
+		// Named Amazon account resolves its exact owner ("Shared"), and Target blank resolves default account ("family").
+		resWife, err := RunTargetOrchestration(
+			context.Background(),
+			targets.Target{Provider: targets.ProviderAmazon, Account: "wife", LookbackDays: 7, Configured: true},
+			claims,
+			TargetRunConfig{
+				Config:  cfg,
+				Clients: sharedClients,
+				Storage: storage.NewMockRepository(),
+				Logger:  slog.New(slog.DiscardHandler),
+				DryRun:  true,
+				CreateProvider: func(_ context.Context, _ targets.Target, account string) (providers.OrderProvider, error) {
+					assert.Equal(t, "wife", account)
+					return &integProvider{name: "amazon", display: "Amazon"}, nil
+				},
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "Shared", resWife.FetchSummary.Owner)
+
+		var gotTargetAccount string
+		_, err = RunTargetOrchestration(
+			context.Background(),
+			targets.Target{Provider: targets.ProviderTarget, Account: "", LookbackDays: 7, Configured: true},
+			claims,
+			TargetRunConfig{
+				Config:  cfg,
+				Clients: sharedClients,
+				Storage: storage.NewMockRepository(),
+				Logger:  slog.New(slog.DiscardHandler),
+				DryRun:  true,
+				CreateProvider: func(_ context.Context, _ targets.Target, account string) (providers.OrderProvider, error) {
+					gotTargetAccount = account
+					return &integProvider{name: "target", display: "Target"}, nil
+				},
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "family", gotTargetAccount)
+	})
 }

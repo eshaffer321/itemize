@@ -3,13 +3,17 @@ package sync
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
 // PreflightSummary captures upfront Monarch validation results before running targets.
@@ -120,6 +124,66 @@ func MonarchPreflight(ctx context.Context, serviceClients *clients.Clients) (Pre
 		TotalCategories:    len(cats),
 		EligibleCategories: len(eligible),
 	}, nil
+}
+
+// TargetRunConfig supplies the shared dependencies and flags needed to execute
+// one resolved multi-sync target through Orchestrator.Run.
+type TargetRunConfig struct {
+	Config         *config.Config
+	Clients        *clients.Clients
+	Storage        storage.Repository
+	Logger         *slog.Logger
+	DryRun         bool
+	Force          bool
+	Verbose        bool
+	CreateProvider func(ctx context.Context, target targets.Target, account string) (providers.OrderProvider, error)
+	BeforeRun      func(provider providers.OrderProvider, owner string)
+	ConfigureOpts  func(opts *Options)
+}
+
+// RunTargetOrchestration resolves the target's exact provider account and
+// household owner, instantiates its provider, wires Orchestrator Options with
+// shared claims, and runs Orchestrator.Run. Both `itemize sync` and
+// `POST /api/sync/all` delegate per-target execution here so owner resolution
+// and Options wiring stay in one place.
+func RunTargetOrchestration(
+	ctx context.Context,
+	target targets.Target,
+	claims *TransactionClaims,
+	rc TargetRunConfig,
+) (*Result, error) {
+	if rc.CreateProvider == nil {
+		return nil, fmt.Errorf("provider factory is not configured")
+	}
+	provider, err := rc.CreateProvider(ctx, target, target.ProviderAccount(rc.Config))
+	if err != nil {
+		return nil, err
+	}
+
+	var owner string
+	if rc.Config != nil {
+		owner = rc.Config.ResolveOwnerExact(target.Provider, target.Account)
+	}
+	if rc.BeforeRun != nil {
+		rc.BeforeRun(provider, owner)
+	}
+
+	opts := Options{
+		DryRun:       rc.DryRun,
+		LookbackDays: target.LookbackDays,
+		MaxOrders:    target.MaxOrders,
+		Force:        rc.Force,
+		Verbose:      rc.Verbose,
+		Owner:        owner,
+		Account:      target.DisplayAccount(),
+		Claims:       claims,
+	}
+	if rc.ConfigureOpts != nil {
+		rc.ConfigureOpts(&opts)
+	}
+
+	orchestrator := NewOrchestrator(provider, rc.Clients, rc.Storage, rc.Logger)
+	return orchestrator.Run(ctx, opts)
 }
 
 // RunMulti validates Monarch once via preflightFn, then runs each target sequentially

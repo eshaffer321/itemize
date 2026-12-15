@@ -386,19 +386,29 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 		assert.Contains(t, err.Error(), "session-wife.json")
 	})
 
-	t.Run("createProviderForTarget resolves blank Target account via config.ResolveDefaultAccount", func(t *testing.T) {
+	t.Run("newProviderForAccount with ProviderAccount resolves blank Target account via config.ResolveDefaultAccount", func(t *testing.T) {
 		targetDir := t.TempDir()
 		t.Setenv("ITEMIZE_TARGET_DIR", targetDir)
 
 		cfg := &config.Config{}
 		cfg.Providers.Target.AccountName = "wife"
 
-		_, err := createProviderForTarget(context.Background(), cfg, slog.Default(), targets.Target{
+		target := targets.Target{
 			Provider: targets.ProviderTarget,
 			Account:  "",
-		})
+		}
+		_, err := newProviderForAccount(context.Background(), cfg, slog.Default(), target.Provider, target.ProviderAccount(cfg))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "session-wife.json")
+
+		_, err = newProviderForAccount(context.Background(), cfg, slog.Default(), "unknown", "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "unknown provider")
+
+		factories := newServeProviderFactory(nil)
+		for _, provider := range targets.AllProviders {
+			assert.Contains(t, factories, provider)
+		}
 	})
 
 	t.Run("defaultRunProviderSync resolves blank Target account before provider creation", func(t *testing.T) {

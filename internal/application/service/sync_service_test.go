@@ -2844,3 +2844,113 @@ func TestSyncService_StartMultiSync_LegacyAmazonUsesExactOwner(t *testing.T) {
 	require.NotNil(t, job.MultiResult.Targets[1].Result)
 	assert.Equal(t, "Shared", job.MultiResult.Targets[1].Result.FetchSummary.Owner, "named Amazon account must apply its exact owner")
 }
+
+type blockingCompleteRunStorage struct {
+	storage.Repository
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingCompleteRunStorage) CompleteSyncRun(runID int64, ordersFound, processed, skipped, errCount int) error {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return s.Repository.CompleteSyncRun(runID, ordersFound, processed, skipped, errCount)
+}
+
+func TestSyncService_StartMultiSync_CancelPreservesCompletedInFlightTargetAccounting(t *testing.T) {
+	testenv.Isolate(t)
+	baseStore, err := storage.NewStorage(filepath.Join(t.TempDir(), "cancel_accounting.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	enteredComplete := make(chan struct{}, 1)
+	releaseComplete := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseComplete:
+		default:
+			close(releaseComplete)
+		}
+	})
+	store := &blockingCompleteRunStorage{
+		Repository: baseStore,
+		entered:    enteredComplete,
+		release:    releaseComplete,
+	}
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	mClient := newServiceTestMonarchClient(t, []map[string]any{
+		{
+			"id":       "tx-costco-cancel",
+			"amount":   -18.00,
+			"date":     today.Format("2006-01-02"),
+			"merchant": map[string]any{"id": "m-costco", "name": "Costco"},
+		},
+	})
+	sharedClients := &clients.Clients{
+		Monarch:     mClient,
+		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, clients.NewStorageCache(baseStore, testLogger())),
+	}
+
+	var walmartCalled atomic.Bool
+	svc := NewSyncService(&config.Config{}, sharedClients, store, testLogger(), map[string]ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &syncTestProvider{
+				name:        "costco",
+				displayName: "Costco",
+				orders: []providers.Order{
+					syncTestOrder{
+						id:           "CST-CANCEL-1",
+						date:         today,
+						total:        18.00,
+						providerName: "Costco",
+						items:        []providers.OrderItem{syncTestItem{name: "Coffee", price: 18.00}},
+					},
+				},
+			}, nil
+		},
+		"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			walmartCalled.Store(true)
+			return &syncTestProvider{name: "walmart", displayName: "Walmart"}, nil
+		},
+	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+	}))
+
+	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+	require.NoError(t, err)
+
+	// Wait until Costco has already processed its order and entered CompleteSyncRun,
+	// then cancel the job while Costco's run is finishing.
+	waitSignalWithJob(t, svc, jobID, enteredComplete, "costco CompleteSyncRun")
+	require.NoError(t, svc.CancelSync(jobID))
+
+	cancelledSnap, err := svc.GetSyncJob(jobID)
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelled, cancelledSnap.Status)
+	assert.Equal(t, "cancelled", cancelledSnap.Progress.CurrentPhase)
+
+	// Allow Costco's CompleteSyncRun to return and wait for the worker to drain.
+	close(releaseComplete)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, svc.Shutdown(ctx))
+
+	final, err := svc.GetSyncJob(jobID)
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelled, final.Status, "terminal cancelled status must stay frozen")
+	assert.Equal(t, "cancelled", final.Progress.CurrentPhase, "terminal cancelled phase must stay frozen")
+	assert.Equal(t, cancelledSnap.CompletedAt, final.CompletedAt)
+
+	require.NotNil(t, final.MultiResult)
+	require.Len(t, final.MultiResult.Targets, 1, "completed in-flight target must still be recorded after cancel")
+	assert.Equal(t, "costco", final.MultiResult.Targets[0].Target.Provider)
+	require.NotNil(t, final.MultiResult.Targets[0].Result)
+	assert.Positive(t, final.MultiResult.Targets[0].Result.RunID)
+	assert.Equal(t, 1, final.MultiResult.Targets[0].Result.ProcessedCount)
+	assert.Equal(t, 1, final.MultiResult.TotalProcessed)
+	assert.False(t, walmartCalled.Load(), "subsequent target must not run after cancellation")
+}
