@@ -24,7 +24,8 @@ go mod tidy && git diff --exit-code go.mod go.sum   # CI fails on an untidy modu
 ## Running itemize touches real data
 
 The repo root holds the maintainer's live state: `monarch_sync.db` (the dedup ledger), `monarch_sync.log`
-and `.env`. Saved logins are in the OS keyring, `~/.itemize/`, `~/.amazon-go/` and `~/.walmart-api/`.
+and `.env`. Every command that opens the database first applies pending migrations, which can rewrite
+rows (for example `00016`), so even the safe commands below can change it. Saved logins are in the OS keyring, `~/.itemize/`, `~/.amazon-go/` and `~/.walmart-api/`.
 
 - **Safe:** `./itemize doctor -offline`, `status`, `history`, `unmatched list`, and any sync with `-dry-run`
   (real retailer and LLM calls, no Monarch writes; it still records the run and category cache in SQLite).
@@ -80,8 +81,11 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   - A handler skips every transaction ID in `usedTxnIDs` and adds each one it claims.
   - Call `skipIfAlreadySplit` after matching and before any review, consolidation or write.
   - Write to Monarch only through `ApplySingleTransaction` / `ApplySplitTransaction`
-    (`handlers/monarch_sync.go`): they save the snapshot that `itemize undo` restores.
-  - `-dry-run` never writes to Monarch, saves snapshots, marks an order `success`, or changes `unmatched_orders`.
+    (`handlers/monarch_sync.go`). They save the snapshot that `itemize undo` restores only when the config's
+    `RecordSnapshot` is set; the orchestrator sets it whenever it has a store. Set `RequireSnapshot` where
+    nothing has been written for the order yet, so a failed snapshot stops the write.
+  - `-dry-run` never writes to Monarch, saves snapshots, marks an order `success`, or changes `unmatched_orders`
+    (startup migrations aside).
   - `-force` is the only way past dedup.
 - **Fail loudly.** A failed fetch, sign-in or write is an error, never "no orders" or "not charged yet".
   A provider that gets only some orders returns them with `FetchResult.PartialErrors`, so the run exits non-zero.
@@ -95,8 +99,8 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   (`MONARCH_COOKIE`, LLM API keys, `CATEGORIZER_PROVIDER`) and point path overrides into `t.TempDir()`:
   a file inside it for `ITEMIZE_CREDENTIALS_FILE`, `ITEMIZE_OWNERS_FILE`, `AMAZON_COOKIE_FILE` and
   `HOMEDEPOT_COOKIE_FILE`; the directory itself for `ITEMIZE_AUTH_DIR` and `ITEMIZE_TARGET_DIR`.
-  `MONARCH_DB_PATH` counts only when no `config.yaml` loads; otherwise set `cfg.Storage.DatabasePath`
-  to a file under `t.TempDir()`. In `internal/cli`, `clearCLIAuthLLMEnv` clears the LLM keys and sets
+  For the database, set `MONARCH_DB_PATH` to a file under `t.TempDir()` when no `config.yaml` loads;
+  when one does, it ignores `MONARCH_DB_PATH`, so set `cfg.Storage.DatabasePath` to such a file instead. In `internal/cli`, `clearCLIAuthLLMEnv` clears the LLM keys and sets
   the keychain and credentials-file vars.
 - **Fakes** live in each package's `_test.go` files. The shared one is `storage.MockRepository`
   (`internal/infrastructure/storage/mock.go`): update it when `storage.Repository` changes.
