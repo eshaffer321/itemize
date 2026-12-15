@@ -1544,3 +1544,94 @@ func TestAPI_Integration_EnrichedOrdersAndDetail(t *testing.T) {
 		assert.NotContains(t, raw, "raw_order_json")
 	})
 }
+
+func TestAPI_Integration_SyncRunsFilteringAndPagination(t *testing.T) {
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	hdLive1, err := store.StartSyncRun("Home Depot", 14, false)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(hdLive1, 3, 2, 1, 0))
+
+	hdDry, err := store.StartSyncRun("Home Depot", 14, true)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(hdDry, 2, 2, 0, 0))
+
+	walmartLive, err := store.StartSyncRun("Walmart", 7, false)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(walmartLive, 4, 4, 0, 0))
+
+	hdLive2, err := store.StartSyncRun("Home Depot", 30, false)
+	require.NoError(t, err)
+	require.NoError(t, store.CompleteSyncRun(hdLive2, 5, 5, 0, 0))
+
+	// Put all rows in the exact same second to verify deterministic id DESC tie-breaking.
+	_, err = store.DB().Exec(`UPDATE sync_runs SET started_at = '2026-12-14 12:00:00'`)
+	require.NoError(t, err)
+
+	t.Run("paginates filtered Home Depot live runs deterministically with zero duplicates or skips", func(t *testing.T) {
+		resp0, err := http.Get(ts.URL + "/api/runs?provider=homedepot&dry_run=false&limit=1&offset=0")
+		require.NoError(t, err)
+		defer resp0.Body.Close()
+		require.Equal(t, http.StatusOK, resp0.StatusCode)
+
+		var page0 dto.SyncRunListResponse
+		require.NoError(t, json.NewDecoder(resp0.Body).Decode(&page0))
+		assert.Equal(t, 2, page0.TotalCount)
+		assert.Equal(t, 1, page0.Count)
+		assert.Equal(t, 1, page0.Limit)
+		assert.Equal(t, 0, page0.Offset)
+		require.Len(t, page0.Runs, 1)
+		assert.Equal(t, hdLive2, page0.Runs[0].ID)
+		assert.Equal(t, "Home Depot", page0.Runs[0].Provider)
+		assert.False(t, page0.Runs[0].DryRun)
+
+		resp1, err := http.Get(ts.URL + "/api/runs?provider=homedepot&dry_run=false&limit=1&offset=1")
+		require.NoError(t, err)
+		defer resp1.Body.Close()
+		require.Equal(t, http.StatusOK, resp1.StatusCode)
+
+		var page1 dto.SyncRunListResponse
+		require.NoError(t, json.NewDecoder(resp1.Body).Decode(&page1))
+		assert.Equal(t, 2, page1.TotalCount)
+		assert.Equal(t, 1, page1.Count)
+		assert.Equal(t, 1, page1.Limit)
+		assert.Equal(t, 1, page1.Offset)
+		require.Len(t, page1.Runs, 1)
+		assert.Equal(t, hdLive1, page1.Runs[0].ID)
+		assert.NotEqual(t, page0.Runs[0].ID, page1.Runs[0].ID)
+
+		// Past-end offset returns empty [] with accurate total_count.
+		resp2, err := http.Get(ts.URL + "/api/runs?provider=homedepot&dry_run=false&limit=1&offset=2")
+		require.NoError(t, err)
+		defer resp2.Body.Close()
+		require.Equal(t, http.StatusOK, resp2.StatusCode)
+		body2, err := io.ReadAll(resp2.Body)
+		require.NoError(t, err)
+		assert.Contains(t, string(body2), `"runs":[]`)
+		var page2 dto.SyncRunListResponse
+		require.NoError(t, json.Unmarshal(body2, &page2))
+		assert.Equal(t, 2, page2.TotalCount)
+		assert.Equal(t, 0, page2.Count)
+	})
+
+	t.Run("dry_run=true returns only dry-run and invalid dry_run returns 400", func(t *testing.T) {
+		respDry, err := http.Get(ts.URL + "/api/runs?provider=homedepot&dry_run=true")
+		require.NoError(t, err)
+		defer respDry.Body.Close()
+		require.Equal(t, http.StatusOK, respDry.StatusCode)
+		var dryList dto.SyncRunListResponse
+		require.NoError(t, json.NewDecoder(respDry.Body).Decode(&dryList))
+		assert.Equal(t, 1, dryList.TotalCount)
+		require.Len(t, dryList.Runs, 1)
+		assert.Equal(t, hdDry, dryList.Runs[0].ID)
+
+		respBad, err := http.Get(ts.URL + "/api/runs?dry_run=invalid")
+		require.NoError(t, err)
+		defer respBad.Body.Close()
+		assert.Equal(t, http.StatusBadRequest, respBad.StatusCode)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(respBad.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+	})
+}

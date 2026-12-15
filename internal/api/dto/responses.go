@@ -149,8 +149,11 @@ type SyncRunResponse struct {
 
 // SyncRunListResponse is returned when listing sync runs.
 type SyncRunListResponse struct {
-	Runs  []SyncRunResponse `json:"runs"`
-	Count int               `json:"count"`
+	Runs       []SyncRunResponse `json:"runs"`
+	Count      int               `json:"count"`
+	TotalCount int               `json:"total_count"`
+	Limit      int               `json:"limit"`
+	Offset     int               `json:"offset"`
 }
 
 // StatsResponse represents aggregate statistics.

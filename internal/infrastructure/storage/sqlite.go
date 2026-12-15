@@ -1327,30 +1327,54 @@ func (s *Storage) SearchItems(query string, limit int) ([]ItemSearchResult, erro
 	return results, rows.Err()
 }
 
-// ListSyncRuns returns recent sync runs
-func (s *Storage) ListSyncRuns(limit int) ([]SyncRun, error) {
-	if limit <= 0 {
-		limit = 20
+// ListSyncRuns returns sync runs matching filters with pagination, ordered
+// deterministically by started_at DESC, id DESC.
+func (s *Storage) ListSyncRuns(filters SyncRunFilters) (*SyncRunListResult, error) {
+	if filters.Limit <= 0 {
+		filters.Limit = 20
 	}
-	if limit > 100 {
-		limit = 100
+	if filters.Limit > 100 {
+		filters.Limit = 100
+	}
+	if filters.Offset < 0 {
+		filters.Offset = 0
 	}
 
-	query := `
+	where := "WHERE 1=1"
+	var args []any
+
+	if provider := strings.TrimSpace(filters.Provider); provider != "" {
+		where += " AND LOWER(REPLACE(provider, ' ', '')) = LOWER(REPLACE(?, ' ', ''))"
+		args = append(args, provider)
+	}
+	if filters.DryRun != nil {
+		where += " AND dry_run = ?"
+		args = append(args, *filters.DryRun)
+	}
+
+	countQuery := fmt.Sprintf("SELECT COUNT(*) FROM sync_runs %s", where)
+	var totalCount int
+	if err := s.db.QueryRow(countQuery, args...).Scan(&totalCount); err != nil {
+		return nil, err
+	}
+
+	query := fmt.Sprintf(`
 		SELECT id, provider, started_at, completed_at, lookback_days, dry_run,
 		       orders_found, orders_processed, orders_skipped, orders_errored, status
 		FROM sync_runs
-		ORDER BY started_at DESC
-		LIMIT ?
-	`
+		%s
+		ORDER BY started_at DESC, id DESC
+		LIMIT ? OFFSET ?
+	`, where)
 
-	rows, err := s.db.Query(query, limit)
+	queryArgs := append(append([]any(nil), args...), filters.Limit, filters.Offset)
+	rows, err := s.db.Query(query, queryArgs...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	var runs []SyncRun
+	runs := make([]SyncRun, 0)
 	for rows.Next() {
 		var r SyncRun
 		var completedAt sql.NullString
@@ -1376,7 +1400,16 @@ func (s *Storage) ListSyncRuns(limit int) ([]SyncRun, error) {
 		runs = append(runs, r)
 	}
 
-	return runs, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return &SyncRunListResult{
+		Runs:       runs,
+		TotalCount: totalCount,
+		Limit:      filters.Limit,
+		Offset:     filters.Offset,
+	}, nil
 }
 
 // GetSyncRun retrieves a sync run by ID

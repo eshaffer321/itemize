@@ -25,11 +25,11 @@ type failingStatusRepo struct {
 	listSyncRunsErr error
 }
 
-func (f *failingStatusRepo) ListSyncRuns(limit int) ([]storage.SyncRun, error) {
+func (f *failingStatusRepo) ListSyncRuns(filters storage.SyncRunFilters) (*storage.SyncRunListResult, error) {
 	if f.listSyncRunsErr != nil {
 		return nil, f.listSyncRunsErr
 	}
-	return f.Repository.ListSyncRuns(limit)
+	return f.Repository.ListSyncRuns(filters)
 }
 
 func TestStatusHandler_Get(t *testing.T) {

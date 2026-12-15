@@ -29,11 +29,11 @@ type failingRepo struct {
 	listUnmatchedErr error
 }
 
-func (f *failingRepo) ListSyncRuns(limit int) ([]storage.SyncRun, error) {
+func (f *failingRepo) ListSyncRuns(filters storage.SyncRunFilters) (*storage.SyncRunListResult, error) {
 	if f.listRunsErr != nil {
 		return nil, f.listRunsErr
 	}
-	return f.Repository.ListSyncRuns(limit)
+	return f.Repository.ListSyncRuns(filters)
 }
 
 func (f *failingRepo) ListOrders(filters storage.OrderFilters) (*storage.OrderListResult, error) {
