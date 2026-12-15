@@ -290,7 +290,7 @@ func TestCacheHandler_Delete(t *testing.T) {
 		h := NewCacheHandler(repo, nil)
 
 		rec := httptest.NewRecorder()
-		h.Delete(rec, httptest.NewRequest(http.MethodDelete, "/api/cache?key=2%25+milk+1%2F2+gal", nil))
+		h.Delete(rec, httptest.NewRequest(http.MethodDelete, "/api/cache?key=2%25+MILK+1%2F2+GAL", nil))
 		require.Equal(t, http.StatusOK, rec.Code)
 
 		var resp dto.CacheDeleteResponse
@@ -542,5 +542,15 @@ func TestCacheHandler_SuggestRules(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.SuggestRules(rec, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
+
+		badRuleCfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				Rules: []config.CategorizationRule{{Regex: "[invalid", Category: "Pets"}},
+			},
+		}
+		hBadRule := NewCacheHandler(storage.NewMockRepository(), badRuleCfg)
+		recBadRule := httptest.NewRecorder()
+		hBadRule.SuggestRules(recBadRule, httptest.NewRequest(http.MethodGet, "/api/cache/suggest-rules", nil))
+		assert.Equal(t, http.StatusInternalServerError, recBadRule.Code)
 	})
 }

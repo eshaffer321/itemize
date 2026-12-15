@@ -1,11 +1,9 @@
 package handlers
 
 import (
-	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
@@ -243,19 +241,4 @@ func (h *CacheHandler) parseQueryParams(w http.ResponseWriter, r *http.Request) 
 		return nil, false
 	}
 	return q, true
-}
-
-func parsePositiveIntParam(q url.Values, name string, defaultVal, maxVal int) (int, error) {
-	raw := strings.TrimSpace(q.Get(name))
-	if raw == "" {
-		return defaultVal, nil
-	}
-	parsed, err := strconv.Atoi(raw)
-	if err != nil || parsed < 1 {
-		return 0, fmt.Errorf("invalid %s parameter: must be a positive integer", name)
-	}
-	if maxVal > 0 && parsed > maxVal {
-		parsed = maxVal
-	}
-	return parsed, nil
 }

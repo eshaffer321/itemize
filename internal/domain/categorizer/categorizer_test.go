@@ -1553,6 +1553,43 @@ func TestCategorizer_RescoresLegacyUnscoredLLMCacheEntries(t *testing.T) {
 		assert.Equal(t, 1.0, clampConfidence(1.5))
 		assert.InDelta(t, 0.65, clampConfidence(0.65), 1e-9)
 	})
+
+	t.Run("ClampFiniteConfidence rejects NaN and Inf while clamping finite values", func(t *testing.T) {
+		for _, nonFinite := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			v, ok := ClampFiniteConfidence(nonFinite)
+			assert.False(t, ok)
+			assert.Equal(t, 0.0, v)
+		}
+		v, ok := ClampFiniteConfidence(-0.4)
+		assert.True(t, ok)
+		assert.Equal(t, 0.0, v)
+
+		v, ok = ClampFiniteConfidence(1.4)
+		assert.True(t, ok)
+		assert.Equal(t, 1.0, v)
+
+		v, ok = ClampFiniteConfidence(0.62)
+		assert.True(t, ok)
+		assert.InDelta(t, 0.62, v, 1e-9)
+	})
+
+	t.Run("ResolveReviewThreshold enforces override > backend default > LowConfidenceThreshold", func(t *testing.T) {
+		f := func(v float64) *float64 { return &v }
+		backendCalled := false
+		backendFn := func() float64 {
+			backendCalled = true
+			return 0.46
+		}
+		assert.InDelta(t, 0.62, ResolveReviewThreshold(f(0.62), backendFn), 1e-9)
+		assert.False(t, backendCalled, "valid override must skip backend default callback")
+
+		assert.InDelta(t, 0.46, ResolveReviewThreshold(nil, backendFn), 1e-9)
+		assert.True(t, backendCalled)
+
+		assert.InDelta(t, 0.46, ResolveReviewThreshold(f(1.5), backendFn), 1e-9)
+		assert.InDelta(t, LowConfidenceThreshold, ResolveReviewThreshold(f(0), func() float64 { return math.NaN() }), 1e-9)
+		assert.InDelta(t, LowConfidenceThreshold, ResolveReviewThreshold(nil, nil), 1e-9)
+	})
 }
 
 func TestCategorizer_WithCache(t *testing.T) {

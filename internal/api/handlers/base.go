@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -104,6 +105,23 @@ func ParseIntParam(r *http.Request, name string, defaultVal int) int {
 		return defaultVal
 	}
 	return parsed
+}
+
+// parsePositiveIntParam parses a positive integer query parameter (>= 1) from q,
+// returning defaultVal when absent/blank and clamping to maxVal when maxVal > 0.
+func parsePositiveIntParam(q url.Values, name string, defaultVal, maxVal int) (int, error) {
+	raw := strings.TrimSpace(q.Get(name))
+	if raw == "" {
+		return defaultVal, nil
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed < 1 {
+		return 0, fmt.Errorf("invalid %s parameter: must be a positive integer", name)
+	}
+	if maxVal > 0 && parsed > maxVal {
+		parsed = maxVal
+	}
+	return parsed, nil
 }
 
 // ParseBoolParam parses a boolean query parameter with a default value.

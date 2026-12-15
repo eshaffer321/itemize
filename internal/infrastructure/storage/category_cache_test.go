@@ -4,6 +4,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -428,6 +429,7 @@ func TestCategoryCache_DeleteCachedCategory(t *testing.T) {
 	}
 
 	t.Run("sqlite", func(t *testing.T) {
+		testenv.Isolate(t)
 		tmpDB := createTempDB(t)
 		defer os.Remove(tmpDB)
 		store, err := NewStorage(tmpDB)
@@ -497,6 +499,7 @@ func TestCategoryCache_LiteralSubstringWildcards(t *testing.T) {
 	}
 
 	t.Run("sqlite", func(t *testing.T) {
+		testenv.Isolate(t)
 		tmpDB := createTempDB(t)
 		defer os.Remove(tmpDB)
 		store, err := NewStorage(tmpDB)

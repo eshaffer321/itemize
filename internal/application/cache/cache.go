@@ -6,7 +6,6 @@ package cache
 import (
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
@@ -47,36 +46,28 @@ type ConfidenceEvaluation struct {
 // explicit valid config override > configured backend default >
 // categorizer.LowConfidenceThreshold.
 func ResolveReviewThreshold(cfg *config.Config) float64 {
-	if cfg != nil && cfg.Categorizer.ReviewThreshold != nil && config.ValidateReviewThreshold(cfg.Categorizer.ReviewThreshold) == nil {
-		return *cfg.Categorizer.ReviewThreshold
+	if cfg == nil {
+		return categorizer.ResolveReviewThreshold(nil, nil)
 	}
-	if cfg != nil {
+	return categorizer.ResolveReviewThreshold(cfg.Categorizer.ReviewThreshold, func() float64 {
 		if backend, _, _, err := clients.SelectBackend(cfg, nil); err == nil && backend != nil {
-			if dt := backend.Info().DefaultReviewThreshold; dt > 0 {
-				return dt
-			}
+			return backend.Info().DefaultReviewThreshold
 		}
-	}
-	return categorizer.LowConfidenceThreshold
+		return 0
+	})
 }
 
 // EvaluateConfidence normalizes a cache entry's confidence score (clamping
 // finite values to [0, 1] and dropping NaN/Inf) and determines whether the
 // entry needs human review against threshold.
 func EvaluateConfidence(source string, confidence *float64, threshold float64) ConfidenceEvaluation {
-	if threshold <= 0 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
-		threshold = categorizer.LowConfidenceThreshold
-	}
+	threshold = categorizer.ResolveReviewThreshold(&threshold, nil)
 
 	var sanitized *float64
-	if confidence != nil && !math.IsNaN(*confidence) && !math.IsInf(*confidence, 0) {
-		c := *confidence
-		if c < 0 {
-			c = 0
-		} else if c > 1 {
-			c = 1
+	if confidence != nil {
+		if c, ok := categorizer.ClampFiniteConfidence(*confidence); ok {
+			sanitized = &c
 		}
-		sanitized = &c
 	}
 
 	switch strings.ToLower(strings.TrimSpace(source)) {
