@@ -98,8 +98,8 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   extension interface with a type-assertion fallback.
 - **Tests never touch the developer's real logins or data.** Call `testenv.Isolate(t)`
   (`internal/testutil/testenv`) first in any test that loads config, credentials or the database, then set
-  the env the test needs. CI runs the suite with fake values for every live-state env var, so a test that
-  skips it fails there. Details: `docs/testing.md` ("Test Integrity & Isolation").
+  the env the test needs. CI's fake env values catch only some tests that skip it (not one that reads a
+  local `config.yaml`), so don't rely on CI. Details: `docs/testing.md` ("Test Integrity & Isolation").
 - **Fakes** live in each package's `_test.go` files. The shared one is `storage.MockRepository`
   (`internal/infrastructure/storage/mock.go`): update it when `storage.Repository` changes.
 - **Keep help text in step.** Flags are documented in `internal/cli/usage.go` (`itemize -h`) and
