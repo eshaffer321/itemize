@@ -57,7 +57,7 @@ Annotated tree: `docs/architecture.md`.
 | `config.yaml` loading (tracked; secrets come in through `${ENV}` placeholders) | `internal/infrastructure/config/config.go` |
 | SQLite schema, dedup records | `internal/infrastructure/storage/` (goose migrations in `migrations/`) |
 | Undo | `internal/application/undo/` |
-| HTTP API | `internal/api/` |
+| HTTP API (`itemize serve`) | `internal/api/server.go`; `middleware/`: loopback `Host` guard, bearer auth, CORS. Non-loopback binds need `ITEMIZE_API_TOKEN`: `docs/configuration.md#api-server` |
 
 The retailer and Monarch clients are separate Go modules. `eshaffer321/monarch-go`, `walmart-client-go`,
 `costco-go` and `amazon-go` share this repo's maintainer: fix API bugs there, release, then bump `go.mod`.
@@ -94,9 +94,10 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   `t.Setenv("ITEMIZE_DISABLE_KEYCHAIN", "1")`. Fakes live in each package's `_test.go` files; the shared
   one is `storage.MockRepository` (`internal/infrastructure/storage/mock.go`): update it when
   `storage.Repository` changes.
-- **Keep help text in step.** Flags and env vars are documented in `internal/cli/usage.go` (`itemize -h`),
-  `internal/cli/flags.go` (provider `-h`) and `docs/configuration.md`. Update each one that lists what you
-  change; don't copy them into this file.
+- **Keep help text in step.** Flags are documented in `internal/cli/usage.go` (`itemize -h`) and
+  `internal/cli/flags.go` (provider `-h`). Env vars have one copy, `envHelp` in `usage.go`, which both
+  print. `docs/configuration.md` lists all of them. Update each one that lists what you change; don't copy
+  them into this file.
 
 ## Commits and PRs
 
