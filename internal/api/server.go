@@ -475,6 +475,7 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	if s.syncService != nil {
 		syncHandler := handlers.NewSyncHandler(s.syncService)
 		r.Post("/sync", syncHandler.StartSync)
+		r.Post("/sync/all", syncHandler.StartMultiSync)
 		r.Get("/sync", syncHandler.ListAllSyncs)
 		r.Get("/sync/active", syncHandler.ListActiveSyncs)
 		r.Get("/sync/{jobId}", syncHandler.GetSyncStatus)

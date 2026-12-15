@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2227,4 +2230,466 @@ func TestIntegration_UndoAndLearnEndpoints(t *testing.T) {
 	require.NotNil(t, userEntry)
 	assert.Equal(t, "cat-home", userEntry.CategoryID)
 	assert.Equal(t, storage.CacheSourceUser, userEntry.Source)
+}
+
+type multiIntegrationProvider struct {
+	name        string
+	displayName string
+	orders      []providers.Order
+	onFetch     func(ctx context.Context) error
+}
+
+func (p *multiIntegrationProvider) Name() string        { return p.name }
+func (p *multiIntegrationProvider) DisplayName() string { return p.displayName }
+func (p *multiIntegrationProvider) FetchOrders(ctx context.Context, _ providers.FetchOptions) (providers.FetchResult, error) {
+	if p.onFetch != nil {
+		if err := p.onFetch(ctx); err != nil {
+			return providers.FetchResult{}, err
+		}
+	}
+	return providers.FetchResult{Orders: p.orders}, nil
+}
+func (p *multiIntegrationProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
+	return nil, nil
+}
+func (p *multiIntegrationProvider) SupportsDeliveryTips() bool        { return false }
+func (p *multiIntegrationProvider) SupportsRefunds() bool             { return false }
+func (p *multiIntegrationProvider) SupportsBulkFetch() bool           { return true }
+func (p *multiIntegrationProvider) GetRateLimit() time.Duration       { return 0 }
+func (p *multiIntegrationProvider) HealthCheck(context.Context) error { return nil }
+
+func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
+	testenv.Isolate(t)
+	dbPath := filepath.Join(t.TempDir(), "multi_sync_int.db")
+	store, err := storage.NewStorage(dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	txSvc := &integMonarchTxSvc{
+		cats: []*monarch.TransactionCategory{
+			{ID: "cat-llm", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}},
+			{ID: "cat-inc", Name: "Paycheck", Group: &monarch.CategoryGroup{Type: "income"}},
+		},
+		txns: map[string]*monarch.Transaction{
+			"TXN-COSTCO-1": {
+				ID:       "TXN-COSTCO-1",
+				Amount:   -18.00,
+				Date:     monarch.Date{Time: today},
+				Merchant: &monarch.Merchant{ID: "m-c", Name: "Costco"},
+			},
+			// Single shared Amazon transaction: amazon:personal claims it; amazon:wife must not double-match.
+			"TXN-AMZ-1": {
+				ID:       "TXN-AMZ-1",
+				Amount:   -25.00,
+				Date:     monarch.Date{Time: today},
+				Merchant: &monarch.Merchant{ID: "m-a", Name: "Amazon"},
+			},
+		},
+		splits: make(map[string][]*monarch.TransactionSplit),
+	}
+	mClient := &monarch.Client{
+		Transactions: txSvc,
+		Tags:         &integMonarchTagSvc{txns: txSvc.txns},
+	}
+
+	sharedClients := &clients.Clients{
+		Monarch:         mClient,
+		Categorizer:     categorizer.NewCategorizerWithBackend(&integrationStubBackend{}, clients.NewStorageCache(store, nil)),
+		ReviewThreshold: 0.75,
+	}
+
+	var mu sync.Mutex
+	var blockWalmart bool
+	walmartStarted := make(chan struct{}, 2)
+	releaseWalmart := make(chan struct{})
+	var releaseWalmartOnce sync.Once
+	unblockWalmart := func() { releaseWalmartOnce.Do(func() { close(releaseWalmart) }) }
+	t.Cleanup(unblockWalmart)
+
+	var blockCostcoLive bool
+	costcoLiveStarted := make(chan struct{}, 2)
+
+	var failCostcoAuth bool
+	var holdAmazonWife chan struct{}
+	amazonWifeEntered := make(chan struct{}, 2)
+
+	svc := service.NewSyncService(&config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}, sharedClients, store, nil, map[string]service.ProviderFactory{
+		"costco": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			mu.Lock()
+			failAuth := failCostcoAuth
+			blockLive := blockCostcoLive
+			mu.Unlock()
+			if failAuth {
+				return nil, errors.New("costco token expired (HTTP 401)")
+			}
+			return &multiIntegrationProvider{
+				name:        "costco",
+				displayName: "Costco",
+				onFetch: func(fctx context.Context) error {
+					if blockLive {
+						costcoLiveStarted <- struct{}{}
+						<-fctx.Done()
+						return fctx.Err()
+					}
+					return nil
+				},
+				orders: []providers.Order{
+					integrationOrder{
+						id:    "CST-MULTI-1",
+						date:  today,
+						total: 18.00,
+						items: []providers.OrderItem{integrationOrderItem{name: "Organic Milk", price: 18.00}},
+					},
+				},
+			}, nil
+		},
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			mu.Lock()
+			block := blockWalmart
+			mu.Unlock()
+			if block {
+				walmartStarted <- struct{}{}
+				select {
+				case <-releaseWalmart:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return &multiIntegrationProvider{
+				name:        "walmart",
+				displayName: "Walmart",
+			}, nil
+		},
+		"amazon": func(ctx context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+			return &multiIntegrationProvider{
+				name:        "amazon",
+				displayName: "Amazon",
+				onFetch: func(fctx context.Context) error {
+					mu.Lock()
+					hold := holdAmazonWife
+					mu.Unlock()
+					if account == "wife" && hold != nil {
+						amazonWifeEntered <- struct{}{}
+						select {
+						case <-hold:
+						case <-fctx.Done():
+							return fctx.Err()
+						}
+					}
+					return nil
+				},
+				orders: []providers.Order{
+					integrationOrder{
+						id:    "AMZ-MULTI-" + account,
+						date:  today,
+						total: 25.00,
+						items: []providers.OrderItem{integrationOrderItem{name: "Item " + account, price: 25.00}},
+					},
+				},
+			}, nil
+		},
+	}, service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{
+			HasCostco:      true,
+			HasWalmart:     true,
+			AmazonAccounts: []string{"personal", "wife"},
+		}, nil
+	}))
+	t.Cleanup(func() {
+		unblockWalmart()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
+
+	server := api.NewServer(api.DefaultConfig(), store, svc, mClient, slog.New(slog.DiscardHandler))
+	ts := httptest.NewServer(server.Router())
+	t.Cleanup(ts.Close)
+
+	postJSON := func(t *testing.T, path, body string) *http.Response {
+		t.Helper()
+		req, reqErr := http.NewRequest(http.MethodPost, ts.URL+path, strings.NewReader(body))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		return resp
+	}
+
+	// startSyncEventually handles the brief window between completeJob/CancelSync
+	// recording terminal status and the worker's deferred unlock executing.
+	startSyncEventually := func(t *testing.T, path, body string) dto.StartSyncResponse {
+		t.Helper()
+		var startResp dto.StartSyncResponse
+		require.Eventually(t, func() bool {
+			resp := postJSON(t, path, body)
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusConflict {
+				return false
+			}
+			require.Equal(t, http.StatusAccepted, resp.StatusCode)
+			require.NoError(t, json.NewDecoder(resp.Body).Decode(&startResp))
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+		return startResp
+	}
+
+	pollUntilDone := func(t *testing.T, jobID string) dto.SyncJobResponse {
+		t.Helper()
+		var jobResp dto.SyncJobResponse
+		require.Eventually(t, func() bool {
+			resp, getErr := http.Get(ts.URL + "/api/sync/" + jobID)
+			if getErr != nil {
+				return false
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				return false
+			}
+			if decErr := json.NewDecoder(resp.Body).Decode(&jobResp); decErr != nil {
+				return false
+			}
+			return jobResp.Status == string(service.StatusCompleted) ||
+				jobResp.Status == string(service.StatusFailed) ||
+				jobResp.Status == string(service.StatusCancelled)
+		}, 5*time.Second, 10*time.Millisecond)
+		return jobResp
+	}
+
+	waitSignal := func(t *testing.T, ch <-chan struct{}, label string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+		}
+	}
+
+	// 0. Disallowed cross-site Origin is rejected by middleware.CORS with 403.
+	t.Run("disallowed cross-site Origin rejected with 403", func(t *testing.T) {
+		req, reqErr := http.NewRequest(http.MethodPost, ts.URL+"/api/sync/all", strings.NewReader(`{"dry_run":true}`))
+		require.NoError(t, reqErr)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", "https://evil.example")
+		resp, doErr := http.DefaultClient.Do(req)
+		require.NoError(t, doErr)
+		defer resp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+	})
+
+	// 1. Partial lock conflict rollback: hold walmart -> POST /api/sync/all [costco, walmart] returns 409 -> POST /api/sync costco succeeds 202.
+	t.Run("partial lock conflict rolls back costco lock immediately", func(t *testing.T) {
+		mu.Lock()
+		blockWalmart = true
+		mu.Unlock()
+
+		wResp := postJSON(t, "/api/sync", `{"provider":"walmart","dry_run":true}`)
+		defer wResp.Body.Close()
+		require.Equal(t, http.StatusAccepted, wResp.StatusCode)
+		var wStart dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(wResp.Body).Decode(&wStart))
+		waitSignal(t, walmartStarted, "walmart sync start")
+
+		conflictResp := postJSON(t, "/api/sync/all", `{"providers":["costco","walmart"],"dry_run":true}`)
+		defer conflictResp.Body.Close()
+		require.Equal(t, http.StatusConflict, conflictResp.StatusCode)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(conflictResp.Body).Decode(&apiErr))
+		assert.Equal(t, "sync_conflict", apiErr.Code)
+		assert.Contains(t, apiErr.Message, "walmart")
+
+		// Immediately verify costco is unlocked by starting a single-provider costco sync.
+		cResp := postJSON(t, "/api/sync", `{"provider":"costco","dry_run":true}`)
+		defer cResp.Body.Close()
+		require.Equal(t, http.StatusAccepted, cResp.StatusCode)
+		var cStart dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(cResp.Body).Decode(&cStart))
+		cFinal := pollUntilDone(t, cStart.JobID)
+		assert.Equal(t, string(service.StatusCompleted), cFinal.Status)
+
+		unblockWalmart()
+		_ = pollUntilDone(t, wStart.JobID)
+		mu.Lock()
+		blockWalmart = false
+		mu.Unlock()
+	})
+
+	// 2. Multi-account Amazon lock dedup + shared dry-run claims + concurrent GET polling under -race.
+	t.Run("multi-account Amazon dedup, shared dry-run claims, concurrent polling, and run_id linkage", func(t *testing.T) {
+		wifeGate := make(chan struct{})
+		var closeGateOnce sync.Once
+		releaseWifeGate := func() { closeGateOnce.Do(func() { close(wifeGate) }) }
+
+		mu.Lock()
+		holdAmazonWife = wifeGate
+		mu.Unlock()
+
+		var jobID string
+		t.Cleanup(func() {
+			mu.Lock()
+			holdAmazonWife = nil
+			mu.Unlock()
+			releaseWifeGate()
+			if jobID != "" {
+				_ = pollUntilDone(t, jobID)
+			}
+		})
+
+		startResp := startSyncEventually(t, "/api/sync/all", `{"providers":["costco","amazon"],"dry_run":true}`)
+		jobID = startResp.JobID
+		assert.Equal(t, "all", startResp.Provider)
+
+		// Concurrently poll GET /api/sync/{jobId} and GET /api/sync/active under -race.
+		stopPoll := make(chan struct{})
+		var pollWG sync.WaitGroup
+		var stopPollOnce sync.Once
+		stopAndJoinPollers := func() {
+			stopPollOnce.Do(func() { close(stopPoll) })
+			pollWG.Wait()
+		}
+		t.Cleanup(stopAndJoinPollers)
+		for range 3 {
+			pollWG.Add(1)
+			go func() {
+				defer pollWG.Done()
+				for {
+					select {
+					case <-stopPoll:
+						return
+					default:
+						r, rErr := http.Get(ts.URL + "/api/sync/" + startResp.JobID)
+						if rErr == nil {
+							var tmp dto.SyncJobResponse
+							_ = json.NewDecoder(r.Body).Decode(&tmp)
+							_ = r.Body.Close()
+						}
+					}
+				}
+			}()
+		}
+
+		waitSignal(t, amazonWifeEntered, "amazon:wife fetch")
+		// Confirm active list reports our multi-sync job mid-flight.
+		actResp, actErr := http.Get(ts.URL + "/api/sync/active")
+		require.NoError(t, actErr)
+		var actBody dto.ActiveSyncsResponse
+		require.NoError(t, json.NewDecoder(actResp.Body).Decode(&actBody))
+		_ = actResp.Body.Close()
+		require.Equal(t, 1, actBody.Count)
+		assert.Equal(t, startResp.JobID, actBody.Jobs[0].JobID)
+		assert.Equal(t, 3, actBody.Jobs[0].Progress.TargetsTotal)
+		assert.Equal(t, 2, actBody.Jobs[0].Progress.TargetsCompleted)
+
+		releaseWifeGate()
+		final := pollUntilDone(t, startResp.JobID)
+		stopAndJoinPollers()
+
+		require.Equal(t, string(service.StatusCompleted), final.Status, "error=%v", final.Error)
+		require.NotNil(t, final.MultiResult)
+		require.NotNil(t, final.MultiResult.Preflight)
+		assert.Equal(t, 2, final.MultiResult.Preflight.TotalCategories)
+		assert.Equal(t, 1, final.MultiResult.Preflight.EligibleCategories)
+		assert.Equal(t, 2, final.MultiResult.TotalProcessed) // Costco + Amazon (personal)
+		assert.Equal(t, 1, final.MultiResult.TotalPending)   // Amazon (wife) blocked by shared TransactionClaims
+		assert.Equal(t, 0, final.MultiResult.FailedTargets)
+		require.Len(t, final.MultiResult.Targets, 3)
+
+		// Verify target run_id links directly to GET /api/runs/{id}.
+		costcoRunID := final.MultiResult.Targets[0].RunID
+		require.Positive(t, costcoRunID)
+		runResp, runErr := http.Get(ts.URL + "/api/runs/" + strconv.FormatInt(costcoRunID, 10))
+		require.NoError(t, runErr)
+		defer runResp.Body.Close()
+		require.Equal(t, http.StatusOK, runResp.StatusCode)
+		var runDTO dto.SyncRunResponse
+		require.NoError(t, json.NewDecoder(runResp.Body).Decode(&runDTO))
+		assert.Equal(t, costcoRunID, runDTO.ID)
+	})
+
+	// 3. Live procguard lock ("serve:sync") & DELETE /api/sync/{jobId} cancellation release.
+	t.Run("live multi-sync holds serve:sync procguard and releases locks on DELETE cancel", func(t *testing.T) {
+		mu.Lock()
+		blockCostcoLive = true
+		mu.Unlock()
+		t.Cleanup(func() {
+			mu.Lock()
+			blockCostcoLive = false
+			mu.Unlock()
+		})
+
+		liveStart := startSyncEventually(t, "/api/sync/all", `{"providers":["costco","walmart"],"dry_run":false}`)
+		waitSignal(t, costcoLiveStarted, "costco live fetch")
+
+		// Concurrent live sync for another provider is rejected with 409 sync_conflict (procguard).
+		otherResp := postJSON(t, "/api/sync", `{"provider":"amazon","account":"personal","dry_run":false}`)
+		defer otherResp.Body.Close()
+		require.Equal(t, http.StatusConflict, otherResp.StatusCode)
+		var lockErr dto.APIError
+		require.NoError(t, json.NewDecoder(otherResp.Body).Decode(&lockErr))
+		assert.Equal(t, "sync_conflict", lockErr.Code)
+		assert.Contains(t, lockErr.Message, "serve:sync")
+
+		// Cancel via DELETE /api/sync/{jobId}.
+		delReq, delErr := http.NewRequest(http.MethodDelete, ts.URL+"/api/sync/"+liveStart.JobID, nil)
+		require.NoError(t, delErr)
+		delResp, delErr := http.DefaultClient.Do(delReq)
+		require.NoError(t, delErr)
+		_ = delResp.Body.Close()
+		require.Equal(t, http.StatusOK, delResp.StatusCode)
+
+		cancelled := pollUntilDone(t, liveStart.JobID)
+		assert.Equal(t, string(service.StatusCancelled), cancelled.Status)
+
+		// procguard lock must be released once worker unwinds.
+		require.Eventually(t, func() bool {
+			g, acqErr := procguard.TryAcquire(dbPath, "sync")
+			if acqErr != nil {
+				return false
+			}
+			g.Release()
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	// 4. Partial target failure -> StatusCompleted with failed_targets=1 and fix_hint.
+	t.Run("partial target failure completes with failed_targets=1 and fix_hint", func(t *testing.T) {
+		mu.Lock()
+		failCostcoAuth = true
+		mu.Unlock()
+		t.Cleanup(func() {
+			mu.Lock()
+			failCostcoAuth = false
+			mu.Unlock()
+		})
+
+		startResp := startSyncEventually(t, "/api/sync/all", `{"providers":["costco","walmart"],"dry_run":true}`)
+
+		final := pollUntilDone(t, startResp.JobID)
+		require.Equal(t, string(service.StatusCompleted), final.Status)
+		require.NotNil(t, final.MultiResult)
+		assert.Equal(t, 1, final.MultiResult.FailedTargets)
+		require.Len(t, final.MultiResult.Targets, 2)
+		assert.False(t, final.MultiResult.Targets[0].OK)
+		assert.Contains(t, final.MultiResult.Targets[0].Error, "costco token expired")
+		assert.Equal(t, "itemize connect costco", final.MultiResult.Targets[0].FixHint)
+		assert.True(t, final.MultiResult.Targets[1].OK)
+	})
+
+	// 5. Preflight failure -> StatusFailed with error and nil multi_result.
+	t.Run("Monarch preflight failure marks job failed", func(t *testing.T) {
+		origCats := txSvc.cats
+		txSvc.cats = nil // 0 eligible categories -> preflight failure
+		t.Cleanup(func() { txSvc.cats = origCats })
+
+		startResp := startSyncEventually(t, "/api/sync/all", `{"providers":["walmart"],"dry_run":true}`)
+
+		final := pollUntilDone(t, startResp.JobID)
+		assert.Equal(t, string(service.StatusFailed), final.Status)
+		assert.Nil(t, final.MultiResult)
+		require.NotNil(t, final.Error)
+		assert.Contains(t, *final.Error, "monarch preflight failed")
+	})
 }

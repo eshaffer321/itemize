@@ -3,19 +3,28 @@ package sync
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
 // PreflightSummary captures upfront Monarch validation results before running targets.
 type PreflightSummary struct {
-	TotalCategories    int
-	EligibleCategories int
+	TotalCategories    int `json:"total_categories"`
+	EligibleCategories int `json:"eligible_categories"`
+}
+
+// HasData reports whether Monarch preflight populated category counts.
+func (p PreflightSummary) HasData() bool {
+	return p.TotalCategories > 0 || p.EligibleCategories > 0
 }
 
 // MultiRunOptions configures sequential execution of multiple sync targets.
@@ -45,6 +54,11 @@ type TargetRunResult struct {
 	Duration time.Duration
 }
 
+// OK reports whether this target finished without a target error or per-order errors.
+func (r TargetRunResult) OK() bool {
+	return r.Err == nil && (r.Result == nil || r.Result.ErrorCount == 0)
+}
+
 // MultiRunResult aggregates outcomes across all targets in `itemize sync`.
 type MultiRunResult struct {
 	Preflight            PreflightSummary
@@ -68,14 +82,139 @@ func (r *MultiRunResult) HasTargetFailures() bool {
 	return r != nil && r.FailedTargets > 0
 }
 
+// TotalAllSkipped returns total skipped orders across all targets, including
+// pending and unmatched orders (matching single-provider Result.SkippedCount).
+func (r *MultiRunResult) TotalAllSkipped() int {
+	if r == nil {
+		return 0
+	}
+	return r.TotalSkipped + r.TotalPending + r.TotalUnmatched
+}
+
+// AddTargetResult appends tr to r.Targets and folds its counts and source
+// tallies into r's aggregate totals.
+func (r *MultiRunResult) AddTargetResult(tr TargetRunResult) {
+	if r == nil {
+		return
+	}
+	if tr.Err != nil {
+		r.FailedTargets++
+	}
+	if res := tr.Result; res != nil {
+		nonPendingSkipped := res.SkippedCount - res.PendingCount - res.UnmatchedCount
+		if nonPendingSkipped < 0 {
+			nonPendingSkipped = 0
+		}
+		r.TotalProcessed += res.ProcessedCount
+		r.TotalPending += res.PendingCount
+		r.TotalUnmatched += res.UnmatchedCount
+		r.TotalSkipped += nonPendingSkipped
+		r.TotalOrderErrors += res.ErrorCount
+		r.TotalRefundProcessed += res.RefundProcessedCount
+		r.TotalRefundSkipped += res.RefundSkippedCount
+		r.Sources.LLM += res.Sources.LLM
+		r.Sources.Cache += res.Sources.Cache
+		r.Sources.Rules += res.Sources.Rules
+		r.Sources.User += res.Sources.User
+		r.Sources.Unassigned += res.Sources.Unassigned
+		r.Sources.LowConfidence += res.Sources.LowConfidence
+		if r.ReviewThreshold <= 0 && res.ReviewThreshold > 0 {
+			r.ReviewThreshold = res.ReviewThreshold
+		}
+		if res.Quit {
+			r.Quit = true
+		}
+	}
+	r.Targets = append(r.Targets, tr)
+}
+
+// MonarchPreflight validates Monarch connectivity and returns total vs eligible
+// expense category counts before executing multi-target sync runs.
+func MonarchPreflight(ctx context.Context, serviceClients *clients.Clients) (PreflightSummary, error) {
+	if serviceClients == nil || serviceClients.Monarch == nil || serviceClients.Monarch.Transactions == nil {
+		return PreflightSummary{}, fmt.Errorf("monarch client is not initialized")
+	}
+	cats, err := serviceClients.Monarch.Transactions.Categories().List(ctx)
+	if err != nil {
+		return PreflightSummary{}, err
+	}
+	eligible := clients.EligibleCategories(cats, serviceClients.ExcludeCategories)
+	return PreflightSummary{
+		TotalCategories:    len(cats),
+		EligibleCategories: len(eligible),
+	}, nil
+}
+
+// TargetRunConfig supplies the shared dependencies and flags needed to execute
+// one resolved sync target through Orchestrator.Run.
+type TargetRunConfig struct {
+	Config         *config.Config
+	Clients        *clients.Clients
+	Storage        storage.Repository
+	Logger         *slog.Logger
+	Account        string // Account label passed to Options.Account
+	DryRun         bool
+	Force          bool
+	Verbose        bool
+	CreateProvider func(ctx context.Context, target targets.Target, account string) (providers.OrderProvider, error)
+	BeforeRun      func(provider providers.OrderProvider, owner string)
+	ConfigureOpts  func(opts *Options)
+}
+
+// RunTargetOrchestration instantiates the target's provider, resolves its
+// household owner, wires Orchestrator Options with optional shared claims,
+// and runs Orchestrator.Run. `itemize sync`, `POST /api/sync`, and
+// `POST /api/sync/all` all delegate target execution here so owner resolution
+// and Options wiring stay in one place.
+func RunTargetOrchestration(
+	ctx context.Context,
+	target targets.Target,
+	claims *TransactionClaims,
+	rc TargetRunConfig,
+) (*Result, error) {
+	if rc.CreateProvider == nil {
+		return nil, fmt.Errorf("provider factory is not configured")
+	}
+	provider, err := rc.CreateProvider(ctx, target, target.Account)
+	if err != nil {
+		return nil, err
+	}
+
+	var owner string
+	if rc.Config != nil {
+		owner = rc.Config.ResolveOwner(target.Provider, target.Account)
+	}
+	if rc.BeforeRun != nil {
+		rc.BeforeRun(provider, owner)
+	}
+
+	opts := Options{
+		DryRun:       rc.DryRun,
+		LookbackDays: target.LookbackDays,
+		MaxOrders:    target.MaxOrders,
+		Force:        rc.Force,
+		Verbose:      rc.Verbose,
+		Owner:        owner,
+		Account:      rc.Account,
+		Claims:       claims,
+	}
+	if rc.ConfigureOpts != nil {
+		rc.ConfigureOpts(&opts)
+	}
+
+	orchestrator := NewOrchestrator(provider, rc.Clients, rc.Storage, rc.Logger)
+	return orchestrator.Run(ctx, opts)
+}
+
 // RunMulti validates Monarch once via preflightFn, then runs each target sequentially
-// via runTargetFn, aggregating totals and honoring opts.FailFast.
+// via runTargetFn with shared per-provider TransactionClaims, aggregating totals
+// and honoring opts.FailFast.
 func RunMulti(
 	ctx context.Context,
 	runnable []targets.Target,
 	skipped []targets.SkippedTarget,
 	preflightFn func(context.Context) (PreflightSummary, error),
-	runTargetFn func(context.Context, targets.Target) (*Result, error),
+	runTargetFn func(context.Context, targets.Target, *TransactionClaims) (*Result, error),
 	opts MultiRunOptions,
 ) (*MultiRunResult, error) {
 	if len(runnable) == 0 {
@@ -106,6 +245,11 @@ func RunMulti(
 		Skipped:   append([]targets.SkippedTarget(nil), skipped...),
 	}
 
+	// Accounts of one provider share their claims on Monarch transactions so
+	// two accounts cannot claim the same transaction in one run (including
+	// during dry-run, which commits no SQLite records).
+	claimsByProvider := make(map[string]*TransactionClaims)
+
 	for i, target := range runnable {
 		if err := ctx.Err(); err != nil {
 			return multi, err
@@ -127,9 +271,13 @@ func RunMulti(
 			tr.Err = fmt.Errorf("%s", detail)
 			tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 			tr.Duration = time.Since(started)
-			multi.FailedTargets++
 		} else {
-			res, err := runTargetFn(ctx, target)
+			claims := claimsByProvider[target.Provider]
+			if claims == nil {
+				claims = NewTransactionClaims()
+				claimsByProvider[target.Provider] = claims
+			}
+			res, err := runTargetFn(ctx, target, claims)
 			tr.Duration = time.Since(started)
 			tr.Result = res
 			if err != nil {
@@ -142,36 +290,10 @@ func RunMulti(
 						tr.FixHint = targets.FixCommand(target.Provider, target.Account, opts.cookieFileFor(target.Provider))
 					}
 				}
-				multi.FailedTargets++
-			}
-			if res != nil {
-				nonPendingSkipped := res.SkippedCount - res.PendingCount - res.UnmatchedCount
-				if nonPendingSkipped < 0 {
-					nonPendingSkipped = 0
-				}
-				multi.TotalProcessed += res.ProcessedCount
-				multi.TotalPending += res.PendingCount
-				multi.TotalUnmatched += res.UnmatchedCount
-				multi.TotalSkipped += nonPendingSkipped
-				multi.TotalOrderErrors += res.ErrorCount
-				multi.TotalRefundProcessed += res.RefundProcessedCount
-				multi.TotalRefundSkipped += res.RefundSkippedCount
-				multi.Sources.LLM += res.Sources.LLM
-				multi.Sources.Cache += res.Sources.Cache
-				multi.Sources.Rules += res.Sources.Rules
-				multi.Sources.User += res.Sources.User
-				multi.Sources.Unassigned += res.Sources.Unassigned
-				multi.Sources.LowConfidence += res.Sources.LowConfidence
-				if multi.ReviewThreshold <= 0 && res.ReviewThreshold > 0 {
-					multi.ReviewThreshold = res.ReviewThreshold
-				}
-				if res.Quit {
-					multi.Quit = true
-				}
 			}
 		}
 
-		multi.Targets = append(multi.Targets, tr)
+		multi.AddTargetResult(tr)
 		if opts.OnTargetDone != nil {
 			opts.OnTargetDone(i, len(runnable), tr)
 		}

@@ -24,11 +24,12 @@ import (
 // Sentinel errors for SyncService operations so callers (such as HTTP handlers)
 // can classify validation, not-found, and conflict failures via errors.Is.
 var (
-	ErrInvalidSyncRequest  = errors.New("invalid sync request")
-	ErrSyncAlreadyRunning  = errors.New("sync already running")
-	ErrJobNotFound         = errors.New("job not found")
-	ErrJobNotCancellable   = errors.New("job cannot be cancelled")
-	ErrServiceShuttingDown = errors.New("sync service is shutting down")
+	ErrInvalidSyncRequest           = errors.New("invalid sync request")
+	ErrSyncAlreadyRunning           = errors.New("sync already running")
+	ErrJobNotFound                  = errors.New("job not found")
+	ErrJobNotCancellable            = errors.New("job cannot be cancelled")
+	ErrServiceShuttingDown          = errors.New("sync service is shutting down")
+	ErrTargetDiscoveryNotConfigured = errors.New("target discovery is not configured")
 )
 
 // SyncStatus represents the current state of a sync job.
@@ -73,37 +74,82 @@ type SyncRequest struct {
 	OrderID      string // If set, only process this specific order
 }
 
+// MultiSyncRequest holds parameters for starting a multi-provider/multi-account sync.
+type MultiSyncRequest struct {
+	Providers    []string // Optional target specs (e.g. "costco", "amazon:wife")
+	Exclude      []string // Optional target specs to exclude
+	DryRun       bool
+	LookbackDays *int // Optional override (1..365); nil preserves per-provider config default
+	MaxOrders    *int // Optional override (0..1000); nil preserves per-provider config default
+	Force        bool
+	NoCache      bool
+	FailFast     bool
+	Verbose      bool
+}
+
 // SyncProgress holds real-time progress information.
 type SyncProgress struct {
-	CurrentPhase    string // "pending", "initializing", "fetching_orders", "processing_orders", "completed", "failed"
-	TotalOrders     int
-	ProcessedOrders int
-	SkippedOrders   int
-	ErroredOrders   int
-	LastUpdate      time.Time
+	CurrentPhase     string // "pending", "initializing", "preflight", "fetching_orders", "processing_orders", "completed", "failed", "cancelled"
+	TotalOrders      int
+	ProcessedOrders  int
+	SkippedOrders    int
+	ErroredOrders    int
+	TargetsTotal     int
+	TargetsCompleted int
+	CurrentTarget    string
+	LastUpdate       time.Time
 }
 
 // SyncJob represents a running or completed sync job.
 type SyncJob struct {
-	ID          string
-	Provider    string
-	Account     string
-	Status      SyncStatus
-	Request     SyncRequest
-	StartedAt   time.Time
-	CompletedAt *time.Time
-	Progress    SyncProgress
-	Result      *appsync.Result
-	Error       error
-	cancelFunc  context.CancelFunc
+	ID           string
+	Provider     string
+	Account      string
+	Status       SyncStatus
+	Request      SyncRequest
+	MultiRequest *MultiSyncRequest
+	StartedAt    time.Time
+	CompletedAt  *time.Time
+	Progress     SyncProgress
+	Result       *appsync.Result
+	MultiResult  *appsync.MultiRunResult
+	Error        error
+	cancelFunc   context.CancelFunc
 
-	// workerRunning stays true until runSyncJob returns, which can be after the
-	// job was cancelled or marked stale. Guarded by jobsMutex.
+	// workerRunning stays true until the worker goroutine returns, which can be
+	// after the job was cancelled or marked stale. Guarded by jobsMutex.
 	workerRunning bool
 }
 
 // ProviderFactory creates providers from config and an optional account name.
 type ProviderFactory func(ctx context.Context, cfg *config.Config, account string, verbose bool) (providers.OrderProvider, error)
+
+// TargetDiscoverer inspects local retailer credentials so multi-provider sync
+// can resolve runnable and skipped targets without importing internal/cli.
+type TargetDiscoverer func(cfg *config.Config) (targets.Discovery, error)
+
+// FixHintResolver customizes the actionable remediation hint returned for a
+// failed multi-sync target before appsync.RunMulti falls back to targets.FixCommand.
+type FixHintResolver func(target targets.Target, err error) string
+
+// SyncServiceOption configures optional dependencies on SyncService.
+type SyncServiceOption func(*SyncService)
+
+// WithTargetDiscoverer injects local retailer credential discovery for
+// multi-provider/multi-account sync operations.
+func WithTargetDiscoverer(discover TargetDiscoverer) SyncServiceOption {
+	return func(s *SyncService) {
+		s.discoverTargets = discover
+	}
+}
+
+// WithFixHintForError injects a provider-specific remediation hint classifier
+// so multi-sync jobs emit the same fix hints as `itemize sync`.
+func WithFixHintForError(resolver FixHintResolver) SyncServiceOption {
+	return func(s *SyncService) {
+		s.fixHintForError = resolver
+	}
+}
 
 // SyncService manages sync operations.
 type SyncService struct {
@@ -112,12 +158,15 @@ type SyncService struct {
 	storage         storage.Repository
 	logger          *slog.Logger
 	providerFactory map[string]ProviderFactory
+	discoverTargets TargetDiscoverer
+	fixHintForError FixHintResolver
 
 	// Job management
-	jobs         map[string]*SyncJob
-	jobsMutex    sync.RWMutex
-	shuttingDown bool
-	workersWG    sync.WaitGroup
+	jobs          map[string]*SyncJob
+	jobsMutex     sync.RWMutex
+	lastJobIDNano int64
+	shuttingDown  bool
+	workersWG     sync.WaitGroup
 
 	// Provider-level locking (only one sync per provider at a time)
 	providerLocks map[string]*sync.Mutex
@@ -136,11 +185,12 @@ func NewSyncService(
 	store storage.Repository,
 	logger *slog.Logger,
 	providerFactory map[string]ProviderFactory,
+	opts ...SyncServiceOption,
 ) *SyncService {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &SyncService{
+	s := &SyncService{
 		cfg:             cfg,
 		clients:         clients,
 		storage:         store,
@@ -149,6 +199,12 @@ func NewSyncService(
 		jobs:            make(map[string]*SyncJob),
 		providerLocks:   make(map[string]*sync.Mutex),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
 }
 
 // NormalizeProvider returns the canonical lowercase provider identifier.
@@ -164,10 +220,11 @@ func (s *SyncService) log() *slog.Logger {
 }
 
 // StartSync starts a new sync job asynchronously.
-// Note: The passed context is NOT used as the parent for the background job.
-// Background sync jobs use context.Background() to avoid being cancelled when
-// the HTTP request completes. Use CancelSync() to cancel a running job.
-func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, error) {
+// Note: The passed context is checked before job registration (so a cancelled
+// caller does not leak an orphaned job) and is NOT used as the parent for the
+// background worker; background sync jobs use context.Background() so they
+// outlive the HTTP request. Use CancelSync() to cancel a running job.
+func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, error) {
 	req.Provider = NormalizeProvider(req.Provider)
 	req.Account = strings.TrimSpace(req.Account)
 
@@ -177,6 +234,9 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
 		return "", fmt.Errorf("%w: provider %s does not support account selection", ErrInvalidSyncRequest, req.Provider)
 	}
+	// Resolve the default account upfront so account-name validation,
+	// StartSyncResponse.Account, and the procguard op name use the effective
+	// account before launching the worker.
 	req.Account = config.ResolveDefaultAccount(s.cfg, req.Provider, req.Account)
 	if !targets.IsValidAccountName(req.Account) {
 		return "", fmt.Errorf("%w: invalid account name %q: use only letters, numbers, dashes, and underscores", ErrInvalidSyncRequest, req.Account)
@@ -206,56 +266,42 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 	// Live syncs also hold the cross-process database lock so CLI/cron runs,
 	// `itemize undo`, and other `itemize serve` jobs cannot mutate Monarch or
 	// SQLite concurrently.
-	var procLock *procguard.Guard
-	if !req.DryRun && s.cfg != nil {
-		op := "serve:" + req.Provider
-		if req.Account != "" {
-			op += ":" + req.Account
-		}
-		var err error
-		procLock, err = procguard.TryAcquire(s.cfg.Storage.DatabasePath, op)
-		if err != nil {
-			s.unlockProvider(req.Provider)
-			if errors.Is(err, procguard.ErrLocked) {
-				return "", fmt.Errorf("%w: %w", ErrSyncAlreadyRunning, err)
-			}
-			return "", fmt.Errorf("acquire sync lock: %w", err)
-		}
+	op := "serve:" + req.Provider
+	if req.Account != "" {
+		op += ":" + req.Account
 	}
-
-	// Create job ID
-	jobID := s.generateJobID(req.Provider)
+	procLock, err := s.acquireLiveProcLock(req.DryRun, op)
+	if err != nil {
+		s.unlockProvider(req.Provider)
+		return "", err
+	}
 
 	// Create cancellable context from Background - NOT from the request context.
 	// This prevents the job from being cancelled when the HTTP request completes.
 	jobCtx, cancel := context.WithCancel(context.Background())
+	now := time.Now()
 
-	// Create job
+	// Create job (ID is allocated atomically under jobsMutex below).
 	job := &SyncJob{
-		ID:         jobID,
 		Provider:   req.Provider,
 		Account:    req.Account,
 		Status:     StatusPending,
 		Request:    req,
-		StartedAt:  time.Now(),
+		StartedAt:  now,
 		cancelFunc: cancel,
-		Progress:   SyncProgress{CurrentPhase: "pending", LastUpdate: time.Now()},
+		Progress:   SyncProgress{CurrentPhase: "pending", LastUpdate: now},
 
 		workerRunning: true,
 	}
 
-	// Store job and register worker under jobsMutex so Shutdown cannot
-	// race with WaitGroup.Add or miss a newly accepted job.
-	s.jobsMutex.Lock()
-	if s.shuttingDown {
-		s.jobsMutex.Unlock()
+	jobID, err := s.registerJob(ctx, req.Provider, job, func() {
+		cancel()
 		procLock.Release()
 		s.unlockProvider(req.Provider)
-		return "", ErrServiceShuttingDown
+	})
+	if err != nil {
+		return "", err
 	}
-	s.jobs[jobID] = job
-	s.workersWG.Add(1)
-	s.jobsMutex.Unlock()
 
 	// Start background goroutine
 	go s.runSyncJob(jobCtx, job, procLock)
@@ -269,6 +315,149 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		"lookback_days", req.LookbackDays,
 	)
 
+	return jobID, nil
+}
+
+// StartMultiSync validates target filters and bounds, discovers and resolves
+// runnable targets, atomically acquires deduplicated canonical-order provider
+// locks (plus a single cross-process procguard lock for live runs), and starts
+// an asynchronous multi-provider/multi-account sync job tracked under Provider "all".
+func (s *SyncService) StartMultiSync(ctx context.Context, req MultiSyncRequest) (string, error) {
+	if req.LookbackDays != nil && (*req.LookbackDays <= 0 || *req.LookbackDays > 365) {
+		return "", fmt.Errorf("%w: lookback_days must be between 1 and 365", ErrInvalidSyncRequest)
+	}
+	if req.MaxOrders != nil && (*req.MaxOrders < 0 || *req.MaxOrders > 1000) {
+		return "", fmt.Errorf("%w: max_orders must be between 0 and 1000", ErrInvalidSyncRequest)
+	}
+	filter, err := targets.ParseFilterList(req.Providers, req.Exclude, false)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidSyncRequest, err)
+	}
+
+	s.jobsMutex.RLock()
+	shuttingDown := s.shuttingDown
+	s.jobsMutex.RUnlock()
+	if shuttingDown {
+		return "", ErrServiceShuttingDown
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+
+	if s.discoverTargets == nil {
+		return "", ErrTargetDiscoveryNotConfigured
+	}
+	disc, err := s.discoverTargets(s.cfg)
+	if err != nil {
+		return "", fmt.Errorf("discover sync targets: %w", err)
+	}
+
+	runnable, skipped, err := targets.Resolve(s.cfg, disc, filter, req.LookbackDays, req.MaxOrders)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidSyncRequest, err)
+	}
+	if len(runnable) == 0 {
+		return "", fmt.Errorf("%w: no runnable sync targets found", ErrInvalidSyncRequest)
+	}
+
+	lockProviders := uniqueCanonicalProviders(runnable)
+	if conflict, ok := s.tryLockProviders(lockProviders); !ok {
+		return "", fmt.Errorf("%w for provider: %s", ErrSyncAlreadyRunning, conflict)
+	}
+
+	procLock, err := s.acquireLiveProcLock(req.DryRun, "serve:sync")
+	if err != nil {
+		s.unlockProviders(lockProviders)
+		return "", err
+	}
+
+	jobCtx, cancel := context.WithCancel(context.Background())
+	now := time.Now()
+	clonedReq := cloneMultiSyncRequest(&req)
+
+	job := &SyncJob{
+		Provider: "all",
+		Status:   StatusPending,
+		Request: SyncRequest{
+			Provider: "all",
+			DryRun:   req.DryRun,
+			Force:    req.Force,
+			NoCache:  req.NoCache,
+			Verbose:  req.Verbose,
+		},
+		MultiRequest: clonedReq,
+		StartedAt:    now,
+		cancelFunc:   cancel,
+		Progress: SyncProgress{
+			CurrentPhase: "pending",
+			TargetsTotal: len(runnable),
+			LastUpdate:   now,
+		},
+		workerRunning: true,
+	}
+
+	jobID, err := s.registerJob(ctx, "all", job, func() {
+		cancel()
+		procLock.Release()
+		s.unlockProviders(lockProviders)
+	})
+	if err != nil {
+		return "", err
+	}
+
+	go s.runMultiSyncJob(jobCtx, job, *clonedReq, runnable, skipped, lockProviders, procLock)
+
+	s.log().Info("multi-sync job started",
+		"job_id", jobID,
+		"targets", len(runnable),
+		"providers", lockProviders,
+		"dry_run", req.DryRun,
+		"no_cache", req.NoCache,
+		"fail_fast", req.FailFast,
+	)
+
+	return jobID, nil
+}
+
+func (s *SyncService) acquireLiveProcLock(dryRun bool, op string) (*procguard.Guard, error) {
+	if dryRun || s.cfg == nil {
+		return nil, nil
+	}
+	procLock, err := procguard.TryAcquire(s.cfg.Storage.DatabasePath, op)
+	if err != nil {
+		if errors.Is(err, procguard.ErrLocked) {
+			return nil, fmt.Errorf("%w: %w", ErrSyncAlreadyRunning, err)
+		}
+		return nil, fmt.Errorf("acquire sync lock: %w", err)
+	}
+	return procLock, nil
+}
+
+// registerJob atomically verifies shutdown and request cancellation under
+// jobsMutex, assigns a monotonic job ID, stores job, and adds the worker to
+// workersWG so Shutdown cannot miss an accepted job. On rejection it invokes
+// onReject to release acquired locks and the job context before returning.
+func (s *SyncService) registerJob(ctx context.Context, prefix string, job *SyncJob, onReject func()) (string, error) {
+	s.jobsMutex.Lock()
+	if s.shuttingDown {
+		s.jobsMutex.Unlock()
+		onReject()
+		return "", ErrServiceShuttingDown
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			s.jobsMutex.Unlock()
+			onReject()
+			return "", err
+		}
+	}
+	jobID := s.allocateJobIDLocked(prefix)
+	job.ID = jobID
+	s.jobs[jobID] = job
+	s.workersWG.Add(1)
+	s.jobsMutex.Unlock()
 	return jobID, nil
 }
 
@@ -332,6 +521,78 @@ func cloneSyncJob(job *SyncJob) *SyncJob {
 	if job.CompletedAt != nil {
 		t := *job.CompletedAt
 		cp.CompletedAt = &t
+	}
+	cp.MultiRequest = cloneMultiSyncRequest(job.MultiRequest)
+	cp.Result = cloneSyncResult(job.Result)
+	cp.MultiResult = cloneMultiRunResult(job.MultiResult)
+	return &cp
+}
+
+func cloneMultiSyncRequest(req *MultiSyncRequest) *MultiSyncRequest {
+	if req == nil {
+		return nil
+	}
+	cp := *req
+	cp.Providers = slices.Clone(req.Providers)
+	cp.Exclude = slices.Clone(req.Exclude)
+	if req.LookbackDays != nil {
+		v := *req.LookbackDays
+		cp.LookbackDays = &v
+	}
+	if req.MaxOrders != nil {
+		v := *req.MaxOrders
+		cp.MaxOrders = &v
+	}
+	return &cp
+}
+
+func cloneSyncResult(res *appsync.Result) *appsync.Result {
+	if res == nil {
+		return nil
+	}
+	cp := *res
+	cp.Errors = slices.Clone(res.Errors)
+	cp.NonOrderErrors = slices.Clone(res.NonOrderErrors)
+	if res.OrderReports != nil {
+		cp.OrderReports = make([]appsync.OrderReport, len(res.OrderReports))
+		for i, rep := range res.OrderReports {
+			cp.OrderReports[i] = cloneOrderReport(rep)
+		}
+	}
+	return &cp
+}
+
+func cloneOrderReport(r appsync.OrderReport) appsync.OrderReport {
+	cp := r
+	if r.Splits != nil {
+		cp.Splits = make([]appsync.SplitReport, len(r.Splits))
+		for i, sp := range r.Splits {
+			sp.Items = slices.Clone(sp.Items)
+			cp.Splits[i] = sp
+		}
+	}
+	if r.Refunds != nil {
+		cp.Refunds = make([]appsync.OrderReport, len(r.Refunds))
+		for i, rf := range r.Refunds {
+			cp.Refunds[i] = cloneOrderReport(rf)
+		}
+	}
+	cp.GroupItems = slices.Clone(r.GroupItems)
+	return cp
+}
+
+func cloneMultiRunResult(res *appsync.MultiRunResult) *appsync.MultiRunResult {
+	if res == nil {
+		return nil
+	}
+	cp := *res
+	cp.Skipped = slices.Clone(res.Skipped)
+	if res.Targets != nil {
+		cp.Targets = make([]appsync.TargetRunResult, len(res.Targets))
+		for i, tr := range res.Targets {
+			tr.Result = cloneSyncResult(tr.Result)
+			cp.Targets[i] = tr
+		}
 	}
 	return &cp
 }
@@ -423,66 +684,36 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 		LastUpdate:   time.Now(),
 	})
 
-	// Create provider
-	factory, ok := s.providerFactory[job.Request.Provider]
-	if !ok {
-		s.failJob(job.ID, fmt.Errorf("no factory for provider: %s", job.Request.Provider))
-		return
-	}
-
-	provider, err := factory(ctx, s.cfg, job.Request.Account, job.Request.Verbose)
-	if err != nil {
-		if ctx.Err() == context.Canceled {
-			return
-		}
-		s.failJob(job.ID, fmt.Errorf("failed to create provider: %w", err))
-		return
-	}
-
-	// Derive sync-scoped logger from the server logger (or a debug serve logger for verbose jobs).
-	var syncLogger *slog.Logger
-	if job.Request.Verbose && s.cfg != nil {
-		syncLogger = logging.WithSystem(logging.NewLoggerWithOptions(logging.ServeOptions(s.cfg.Observability.Logging, true)), "sync")
-	} else {
-		syncLogger = logging.WithSystem(s.log(), "sync")
-	}
-
-	// Create orchestrator (using a job-local in-memory cache when NoCache is set
-	// so shared s.clients is never mutated and concurrent jobs cannot race).
-	jobClients := s.clients
-	if job.Request.NoCache {
-		jobClients = s.clients.WithoutPersistentCache()
-	}
-	orchestrator := appsync.NewOrchestrator(provider, jobClients, s.storage, syncLogger)
-
-	// Update progress to fetching
-	s.updateJobStatus(job.ID, StatusRunning, SyncProgress{
-		CurrentPhase: "fetching_orders",
-		LastUpdate:   time.Now(),
-	})
-
-	// Convert request to options with progress callback
-	var owner string
-	if s.cfg != nil {
-		owner = s.cfg.ResolveOwner(job.Request.Provider, job.Request.Account)
-	}
-	opts := appsync.Options{
-		DryRun:       job.Request.DryRun,
+	target := targets.Target{
+		Provider:     job.Request.Provider,
+		Account:      job.Request.Account,
 		LookbackDays: job.Request.LookbackDays,
 		MaxOrders:    job.Request.MaxOrders,
-		Force:        job.Request.Force,
-		Verbose:      job.Request.Verbose,
-		OrderID:      job.Request.OrderID,
-		Owner:        owner,
-		Account:      job.Request.Account,
-		ProgressCallback: func(update appsync.ProgressUpdate) {
-			s.updateJobProgress(job.ID, update)
-		},
 	}
 
-	// Run sync
-	result, err := orchestrator.Run(ctx, opts)
-
+	result, err := appsync.RunTargetOrchestration(ctx, target, nil, appsync.TargetRunConfig{
+		Config:         s.cfg,
+		Clients:        s.jobClientsFor(job.Request.NoCache),
+		Storage:        s.storage,
+		Logger:         s.jobSyncLogger(job.Request.Verbose),
+		Account:        job.Request.Account,
+		DryRun:         job.Request.DryRun,
+		Force:          job.Request.Force,
+		Verbose:        job.Request.Verbose,
+		CreateProvider: s.targetProviderFactory(job.Request.Verbose),
+		BeforeRun: func(_ providers.OrderProvider, _ string) {
+			s.updateJobStatus(job.ID, StatusRunning, SyncProgress{
+				CurrentPhase: "fetching_orders",
+				LastUpdate:   time.Now(),
+			})
+		},
+		ConfigureOpts: func(opts *appsync.Options) {
+			opts.OrderID = job.Request.OrderID
+			opts.ProgressCallback = func(update appsync.ProgressUpdate) {
+				s.updateJobProgress(job.ID, update)
+			}
+		},
+	})
 	if err != nil {
 		if ctx.Err() == context.Canceled {
 			// Already marked by CancelSync or MarkStaleJobsAsFailed
@@ -496,48 +727,299 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 	s.completeJob(job.ID, result)
 }
 
-// updateJobStatus updates a job's status and progress.
-func (s *SyncService) updateJobStatus(jobID string, status SyncStatus, progress SyncProgress) {
+func (s *SyncService) jobSyncLogger(verbose bool) *slog.Logger {
+	if verbose && s.cfg != nil {
+		return logging.WithSystem(logging.NewLoggerWithOptions(logging.ServeOptions(s.cfg.Observability.Logging, true)), "sync")
+	}
+	return logging.WithSystem(s.log(), "sync")
+}
+
+func (s *SyncService) targetProviderFactory(verbose bool) func(context.Context, targets.Target, string) (providers.OrderProvider, error) {
+	return func(ctx context.Context, t targets.Target, account string) (providers.OrderProvider, error) {
+		factory, ok := s.providerFactory[t.Provider]
+		if !ok {
+			return nil, fmt.Errorf("no factory for provider: %s", t.Provider)
+		}
+		p, err := factory(ctx, s.cfg, account, verbose)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create provider: %w", err)
+		}
+		return p, nil
+	}
+}
+
+func (s *SyncService) jobClientsFor(noCache bool) *clients.Clients {
+	if noCache {
+		return s.clients.WithoutPersistentCache()
+	}
+	return s.clients
+}
+
+// runMultiSyncJob executes a multi-target sync job in a background goroutine.
+// It owns the provider mutexes and optional cross-process lock acquired by
+// StartMultiSync and releases them in reverse order on exit.
+func (s *SyncService) runMultiSyncJob(
+	ctx context.Context,
+	job *SyncJob,
+	req MultiSyncRequest,
+	runnable []targets.Target,
+	skipped []targets.SkippedTarget,
+	lockProviders []string,
+	procLock *procguard.Guard,
+) {
+	// Deferred calls run in reverse: release the cross-process lock before the
+	// in-process provider mutexes, before marking the worker exited, and before
+	// signaling Shutdown's WaitGroup.
+	defer s.workersWG.Done()
+	defer s.markWorkerExited(job.ID)
+	defer s.unlockProviders(lockProviders)
+	defer procLock.Release()
+
+	if ctx.Err() != nil {
+		return
+	}
+
+	s.mutateJob(job.ID, func(j *SyncJob) {
+		j.Status = StatusRunning
+		j.Progress.CurrentPhase = "preflight"
+		j.Progress.CurrentTarget = ""
+		j.Progress.LastUpdate = time.Now()
+	})
+
+	syncLogger := s.jobSyncLogger(req.Verbose)
+	jobClients := s.jobClientsFor(req.NoCache)
+
+	preflightFn := func(pctx context.Context) (appsync.PreflightSummary, error) {
+		return appsync.MonarchPreflight(pctx, jobClients)
+	}
+
+	// MultiRunResult (maintained incrementally via recordMultiTargetOutcome) is
+	// the single accumulator for processed/skipped/errored counts across
+	// finished targets; completedFetchedOrders tracks only OrdersFetched, which
+	// MultiRunResult does not store.
+	var completedFetchedOrders int
+	var currentTargetTotal int
+
+	runTargetFn := func(tctx context.Context, target targets.Target, claims *appsync.TransactionClaims) (*appsync.Result, error) {
+		var targetProcessed, targetSkipped, targetErrored int
+		reportProgress := func() {
+			s.mutateJob(job.ID, func(j *SyncJob) {
+				var doneProcessed, doneSkipped, doneErrored int
+				if j.MultiResult != nil {
+					doneProcessed = j.MultiResult.TotalProcessed
+					doneSkipped = j.MultiResult.TotalAllSkipped()
+					doneErrored = j.MultiResult.TotalOrderErrors
+				}
+				j.Progress.CurrentPhase = "processing_orders"
+				j.Progress.CurrentTarget = target.DisplayName
+				j.Progress.TotalOrders = completedFetchedOrders + currentTargetTotal
+				j.Progress.ProcessedOrders = doneProcessed + targetProcessed
+				j.Progress.SkippedOrders = doneSkipped + targetSkipped
+				j.Progress.ErroredOrders = doneErrored + targetErrored
+				j.Progress.LastUpdate = time.Now()
+			})
+		}
+
+		return appsync.RunTargetOrchestration(tctx, target, claims, appsync.TargetRunConfig{
+			Config:         s.cfg,
+			Clients:        jobClients,
+			Storage:        s.storage,
+			Logger:         syncLogger,
+			Account:        target.DisplayAccount(),
+			DryRun:         req.DryRun,
+			Force:          req.Force,
+			Verbose:        req.Verbose,
+			CreateProvider: s.targetProviderFactory(req.Verbose),
+			BeforeRun: func(_ providers.OrderProvider, _ string) {
+				s.mutateJob(job.ID, func(j *SyncJob) {
+					j.Status = StatusRunning
+					j.Progress.CurrentPhase = "fetching_orders"
+					j.Progress.CurrentTarget = target.DisplayName
+					j.Progress.LastUpdate = time.Now()
+				})
+			},
+			ConfigureOpts: func(opts *appsync.Options) {
+				opts.FetchCallback = func(summary appsync.FetchSummary) {
+					currentTargetTotal = summary.OrdersFetched
+					reportProgress()
+				}
+				opts.OrderCallback = func(report appsync.OrderReport) {
+					switch report.Outcome {
+					case appsync.OutcomeProcessed, appsync.OutcomeReconciled:
+						targetProcessed++
+					case appsync.OutcomeError:
+						targetErrored++
+					case appsync.OutcomePending, appsync.OutcomeUnmatched, appsync.OutcomeSkipped, appsync.OutcomeSkippedProcessed, appsync.OutcomeSkippedByUser:
+						targetSkipped++
+					}
+					reportProgress()
+				}
+			},
+		})
+	}
+
+	var amazonCookieFile, homeDepotCookieFile string
+	if s.cfg != nil {
+		amazonCookieFile = s.cfg.Providers.Amazon.CookieFile
+		homeDepotCookieFile = s.cfg.Providers.HomeDepot.CookieFile
+	}
+
+	multiOpts := appsync.MultiRunOptions{
+		DryRun:              req.DryRun,
+		Force:               req.Force,
+		Verbose:             req.Verbose,
+		FailFast:            req.FailFast,
+		CookieFile:          amazonCookieFile,
+		HomeDepotCookieFile: homeDepotCookieFile,
+		FixHintForError:     s.fixHintForError,
+		OnPreflight: func(pf appsync.PreflightSummary) {
+			s.mutateJob(job.ID, func(j *SyncJob) {
+				j.MultiResult = &appsync.MultiRunResult{
+					Preflight: pf,
+					Targets:   make([]appsync.TargetRunResult, 0, len(runnable)),
+					Skipped:   append([]targets.SkippedTarget(nil), skipped...),
+				}
+				j.Progress.LastUpdate = time.Now()
+			})
+		},
+		OnTargetStart: func(index, total int, target targets.Target) {
+			currentTargetTotal = 0
+			s.mutateJob(job.ID, func(j *SyncJob) {
+				j.Status = StatusRunning
+				j.Progress.CurrentPhase = "initializing"
+				j.Progress.CurrentTarget = target.DisplayName
+				j.Progress.TargetsTotal = total
+				j.Progress.TargetsCompleted = index
+				j.Progress.LastUpdate = time.Now()
+			})
+		},
+		OnTargetDone: func(index, _ int, tr appsync.TargetRunResult) {
+			targetTotal := currentTargetTotal
+			if tr.Result != nil && tr.Result.FetchSummary.OrdersFetched > targetTotal {
+				targetTotal = tr.Result.FetchSummary.OrdersFetched
+			}
+			completedFetchedOrders += targetTotal
+			s.recordMultiTargetOutcome(job.ID, index+1, tr, completedFetchedOrders)
+		},
+	}
+
+	_, err := appsync.RunMulti(ctx, runnable, skipped, preflightFn, runTargetFn, multiOpts)
+	if err != nil {
+		if ctx.Err() == context.Canceled {
+			return
+		}
+		s.failJob(job.ID, err)
+		return
+	}
+	if ctx.Err() == context.Canceled {
+		return
+	}
+
+	s.completeMultiJob(job.ID, completedFetchedOrders)
+}
+
+// mutateJob runs fn on jobID under jobsMutex if the job exists and is not yet
+// in a terminal state.
+func (s *SyncService) mutateJob(jobID string, fn func(*SyncJob)) {
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
-	if job, exists := s.jobs[jobID]; exists && !job.Status.isTerminal() {
+	job, exists := s.jobs[jobID]
+	if !exists || job.Status.isTerminal() {
+		return
+	}
+	fn(job)
+}
+
+// recordMultiTargetOutcome is the sole writer of job.MultiResult target entries
+// during a multi-sync run. It records tr even if the job transitioned to
+// cancelled or stale while the in-flight target was committing writes to
+// Monarch/SQLite, while keeping terminal status, CompletedAt, Error, and
+// Progress frozen once terminal.
+func (s *SyncService) recordMultiTargetOutcome(jobID string, completed int, tr appsync.TargetRunResult, totalFetched int) {
+	s.jobsMutex.Lock()
+	defer s.jobsMutex.Unlock()
+
+	job, exists := s.jobs[jobID]
+	if !exists {
+		return
+	}
+	if job.MultiResult == nil {
+		job.MultiResult = &appsync.MultiRunResult{}
+	}
+	job.MultiResult.AddTargetResult(tr)
+	if !job.Status.isTerminal() {
+		job.Progress.TargetsCompleted = completed
+		job.Progress.TotalOrders = totalFetched
+		job.Progress.ProcessedOrders = job.MultiResult.TotalProcessed
+		job.Progress.SkippedOrders = job.MultiResult.TotalAllSkipped()
+		job.Progress.ErroredOrders = job.MultiResult.TotalOrderErrors
+		job.Progress.LastUpdate = time.Now()
+	}
+}
+
+func markJobCompletedLocked(job *SyncJob, now time.Time, processed, skipped, errored int) {
+	job.Status = StatusCompleted
+	job.CompletedAt = &now
+	job.Progress.CurrentPhase = "completed"
+	job.Progress.ProcessedOrders = processed
+	job.Progress.SkippedOrders = skipped
+	job.Progress.ErroredOrders = errored
+	job.Progress.LastUpdate = now
+}
+
+func (s *SyncService) completeMultiJob(jobID string, totalFetched int) {
+	s.mutateJob(jobID, func(job *SyncJob) {
+		now := time.Now()
+		var processed, skipped, errored, failedTargets int
+		if job.MultiResult != nil {
+			processed = job.MultiResult.TotalProcessed
+			skipped = job.MultiResult.TotalAllSkipped()
+			errored = job.MultiResult.TotalOrderErrors
+			failedTargets = job.MultiResult.FailedTargets
+			job.Progress.TargetsCompleted = len(job.MultiResult.Targets)
+		}
+		markJobCompletedLocked(job, now, processed, skipped, errored)
+		job.Progress.CurrentTarget = ""
+		job.Progress.TotalOrders = totalFetched
+		s.log().Info("multi-sync job completed",
+			"job_id", jobID,
+			"targets_completed", job.Progress.TargetsCompleted,
+			"failed_targets", failedTargets,
+			"processed", processed,
+			"skipped", skipped,
+			"errors", errored,
+		)
+	})
+}
+
+// updateJobStatus updates a job's status and progress.
+func (s *SyncService) updateJobStatus(jobID string, status SyncStatus, progress SyncProgress) {
+	s.mutateJob(jobID, func(job *SyncJob) {
 		job.Status = status
 		job.Progress = progress
-	}
+	})
 }
 
 // updateJobProgress updates job progress from orchestrator callback.
 func (s *SyncService) updateJobProgress(jobID string, update appsync.ProgressUpdate) {
-	s.jobsMutex.Lock()
-	defer s.jobsMutex.Unlock()
-
-	if job, exists := s.jobs[jobID]; exists && !job.Status.isTerminal() {
+	s.mutateJob(jobID, func(job *SyncJob) {
 		job.Progress.CurrentPhase = update.Phase
 		job.Progress.TotalOrders = update.TotalOrders
 		job.Progress.ProcessedOrders = update.ProcessedOrders
 		job.Progress.SkippedOrders = update.SkippedOrders
 		job.Progress.ErroredOrders = update.ErroredOrders
 		job.Progress.LastUpdate = time.Now()
-	}
+	})
 }
 
 // completeJob marks a job as completed with results.
 func (s *SyncService) completeJob(jobID string, result *appsync.Result) {
-	s.jobsMutex.Lock()
-	defer s.jobsMutex.Unlock()
-
-	if job, exists := s.jobs[jobID]; exists && !job.Status.isTerminal() {
+	s.mutateJob(jobID, func(job *SyncJob) {
 		now := time.Now()
-		job.Status = StatusCompleted
-		job.CompletedAt = &now
+		// Preserve TotalOrders from existing progress while finalizing counters.
+		markJobCompletedLocked(job, now, result.ProcessedCount, result.SkippedCount, result.ErrorCount)
 		job.Result = result
-		// Preserve TotalOrders from the existing progress while updating other fields
-		job.Progress.CurrentPhase = "completed"
-		job.Progress.ProcessedOrders = result.ProcessedCount
-		job.Progress.SkippedOrders = result.SkippedCount
-		job.Progress.ErroredOrders = result.ErrorCount
-		job.Progress.LastUpdate = now
 		s.log().Info("sync job completed",
 			"job_id", jobID,
 			"provider", job.Provider,
@@ -547,48 +1029,106 @@ func (s *SyncService) completeJob(jobID string, result *appsync.Result) {
 			"skipped", result.SkippedCount,
 			"errors", result.ErrorCount,
 		)
-	}
+	})
 }
 
 // failJob marks a job as failed with an error.
 func (s *SyncService) failJob(jobID string, err error) {
-	s.jobsMutex.Lock()
-	defer s.jobsMutex.Unlock()
-
-	if job, exists := s.jobs[jobID]; exists && !job.Status.isTerminal() {
+	s.mutateJob(jobID, func(job *SyncJob) {
 		now := time.Now()
 		job.Status = StatusFailed
 		job.CompletedAt = &now
 		job.Error = err
 		job.Progress = SyncProgress{
 			CurrentPhase: "failed",
+			TargetsTotal: job.Progress.TargetsTotal,
 			LastUpdate:   now,
 		}
 		s.log().Error("sync job failed", "job_id", jobID, "provider", job.Provider, "account", job.Account, "error", err)
-	}
+	})
 }
 
-// tryLockProvider attempts to acquire the lock for a provider.
+// tryLockProvider attempts to acquire the lock for a single provider.
 func (s *SyncService) tryLockProvider(provider string) bool {
-	s.locksMutex.Lock()
-	defer s.locksMutex.Unlock()
-
-	if _, exists := s.providerLocks[provider]; !exists {
-		s.providerLocks[provider] = &sync.Mutex{}
-	}
-
-	return s.providerLocks[provider].TryLock()
+	_, ok := s.tryLockProviders([]string{provider})
+	return ok
 }
 
-// unlockProvider releases the lock for a provider. Only the holder may call it:
-// unlocking an unlocked mutex is a fatal error, and unlocking on behalf of
-// another job would let two syncs run for the same provider.
+// unlockProvider releases the lock for a single provider. Only the holder may call it.
 func (s *SyncService) unlockProvider(provider string) {
+	s.unlockProviders([]string{provider})
+}
+
+// uniqueCanonicalProviders deduplicates providers across configured runnable
+// targets and orders them canonically by targets.AllProviders (plus sorted
+// fallback for any non-standard provider name) to prevent multi-account
+// self-conflicts and AB/BA lock-order deadlocks. Unconfigured targets are
+// omitted because appsync.RunMulti records an immediate credential error for
+// them without invoking any provider factory or touching Monarch.
+func uniqueCanonicalProviders(runnable []targets.Target) []string {
+	needed := make(map[string]struct{}, len(runnable))
+	for _, t := range runnable {
+		if !t.Configured {
+			continue
+		}
+		p := NormalizeProvider(t.Provider)
+		if p != "" {
+			needed[p] = struct{}{}
+		}
+	}
+	ordered := make([]string, 0, len(needed))
+	for _, p := range targets.AllProviders {
+		if _, ok := needed[p]; ok {
+			ordered = append(ordered, p)
+			delete(needed, p)
+		}
+	}
+	if len(needed) > 0 {
+		extra := make([]string, 0, len(needed))
+		for p := range needed {
+			extra = append(extra, p)
+		}
+		slices.Sort(extra)
+		ordered = append(ordered, extra...)
+	}
+	return ordered
+}
+
+// tryLockProviders atomically acquires mutexes for all providers in order. If
+// any provider is already locked, every previously acquired lock is immediately
+// rolled back and the conflicting provider name is returned.
+func (s *SyncService) tryLockProviders(providers []string) (string, bool) {
 	s.locksMutex.Lock()
 	defer s.locksMutex.Unlock()
 
-	if lock, exists := s.providerLocks[provider]; exists {
-		lock.Unlock()
+	acquired := make([]*sync.Mutex, 0, len(providers))
+	for _, provider := range providers {
+		lock, exists := s.providerLocks[provider]
+		if !exists {
+			lock = &sync.Mutex{}
+			s.providerLocks[provider] = lock
+		}
+		if !lock.TryLock() {
+			for i := len(acquired) - 1; i >= 0; i-- {
+				acquired[i].Unlock()
+			}
+			return provider, false
+		}
+		acquired = append(acquired, lock)
+	}
+	return "", true
+}
+
+// unlockProviders releases provider locks in reverse acquisition order. Only
+// the holder may call it.
+func (s *SyncService) unlockProviders(providers []string) {
+	s.locksMutex.Lock()
+	defer s.locksMutex.Unlock()
+
+	for i := len(providers) - 1; i >= 0; i-- {
+		if lock, exists := s.providerLocks[providers[i]]; exists {
+			lock.Unlock()
+		}
 	}
 }
 
@@ -609,9 +1149,16 @@ func (s *SyncService) isValidProvider(provider string) bool {
 	return exists
 }
 
-// generateJobID creates a unique job ID.
-func (s *SyncService) generateJobID(provider string) string {
-	return fmt.Sprintf("%s-%d", provider, time.Now().UnixNano())
+// allocateJobIDLocked returns a strictly monotonic, collision-free job ID
+// while s.jobsMutex is held so concurrent disjoint multi-sync runs sharing the
+// "all" prefix (or same-tick calls on coarse clocks) never overwrite one another.
+func (s *SyncService) allocateJobIDLocked(provider string) string {
+	n := time.Now().UnixNano()
+	if n <= s.lastJobIDNano {
+		n = s.lastJobIDNano + 1
+	}
+	s.lastJobIDNano = n
+	return fmt.Sprintf("%s-%d", provider, n)
 }
 
 // CleanupOldJobs removes ended jobs older than the specified duration. A job

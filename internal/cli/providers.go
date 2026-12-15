@@ -422,6 +422,15 @@ func providerFixHintForError(provider, account, cookieFile string, err error) st
 	}
 }
 
+// targetFixHintForError returns a FixHintForError classifier bound to cfg's
+// cookie-file overrides so `itemize sync` and `itemize serve` emit identical
+// remediation hints for the same provider auth or credential error.
+func targetFixHintForError(cfg *config.Config) func(targets.Target, error) string {
+	return func(target targets.Target, err error) string {
+		return providerFixHintForError(target.Provider, target.Account, targets.FixCookieFile(cfg, target.Provider), err)
+	}
+}
+
 func inspectWalmartCredentials() snapshotFileState {
 	return inspectSnapshotPath(snapshotPathSpec{
 		provider:    targets.ProviderWalmart,

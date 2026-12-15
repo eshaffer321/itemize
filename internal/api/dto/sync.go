@@ -1,6 +1,9 @@
 package dto
 
-import appsync "github.com/eshaffer321/itemize/internal/application/sync"
+import (
+	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
+)
 
 // StartSyncRequest is the request body for starting a sync.
 type StartSyncRequest struct {
@@ -15,6 +18,19 @@ type StartSyncRequest struct {
 	OrderID      string `json:"order_id"`          // Optional: process only this order
 }
 
+// StartMultiSyncRequest is the request body for starting a multi-provider/multi-account sync.
+type StartMultiSyncRequest struct {
+	Providers    []string `json:"providers,omitempty"`     // Optional target specs (e.g. ["costco","amazon:wife"])
+	Exclude      []string `json:"exclude,omitempty"`       // Optional target specs to skip
+	DryRun       bool     `json:"dry_run"`                 // Preview mode
+	LookbackDays *int     `json:"lookback_days,omitempty"` // Optional override (1..365); nil preserves per-provider config default
+	MaxOrders    *int     `json:"max_orders,omitempty"`    // Optional override (0..1000); nil preserves per-provider config default
+	Force        bool     `json:"force"`                   // Force reprocess already processed orders
+	NoCache      bool     `json:"no_cache"`                // Bypass persistent categorization cache
+	FailFast     bool     `json:"fail_fast"`               // Stop on first returned target error (ErrorCount > 0 alone, including per-order and partial fetch errors, does not trip fail_fast)
+	Verbose      bool     `json:"verbose"`                 // Verbose logging
+}
+
 // StartSyncResponse is returned when a sync is started.
 type StartSyncResponse struct {
 	JobID    string `json:"job_id"`
@@ -25,26 +41,30 @@ type StartSyncResponse struct {
 
 // SyncJobResponse represents a sync job's status.
 type SyncJobResponse struct {
-	JobID       string               `json:"job_id"`
-	Provider    string               `json:"provider"`
-	Account     string               `json:"account,omitempty"`
-	Status      string               `json:"status"`
-	DryRun      bool                 `json:"dry_run"`
-	StartedAt   string               `json:"started_at"`
-	CompletedAt *string              `json:"completed_at,omitempty"`
-	Progress    SyncProgressResponse `json:"progress"`
-	Result      *SyncResultResponse  `json:"result,omitempty"`
-	Error       *string              `json:"error,omitempty"`
+	JobID       string                   `json:"job_id"`
+	Provider    string                   `json:"provider"`
+	Account     string                   `json:"account,omitempty"`
+	Status      string                   `json:"status"`
+	DryRun      bool                     `json:"dry_run"`
+	StartedAt   string                   `json:"started_at"`
+	CompletedAt *string                  `json:"completed_at,omitempty"`
+	Progress    SyncProgressResponse     `json:"progress"`
+	Result      *SyncResultResponse      `json:"result,omitempty"`
+	MultiResult *MultiSyncResultResponse `json:"multi_result,omitempty"`
+	Error       *string                  `json:"error,omitempty"`
 }
 
 // SyncProgressResponse represents real-time progress.
 type SyncProgressResponse struct {
-	CurrentPhase    string `json:"current_phase"`
-	TotalOrders     int    `json:"total_orders"`
-	ProcessedOrders int    `json:"processed_orders"`
-	SkippedOrders   int    `json:"skipped_orders"`
-	ErroredOrders   int    `json:"errored_orders"`
-	LastUpdate      string `json:"last_update"`
+	CurrentPhase     string `json:"current_phase"`
+	TotalOrders      int    `json:"total_orders"`
+	ProcessedOrders  int    `json:"processed_orders"`
+	SkippedOrders    int    `json:"skipped_orders"`
+	ErroredOrders    int    `json:"errored_orders"`
+	TargetsTotal     int    `json:"targets_total,omitempty"`
+	TargetsCompleted int    `json:"targets_completed,omitempty"`
+	CurrentTarget    string `json:"current_target,omitempty"`
+	LastUpdate       string `json:"last_update"`
 }
 
 // SyncFetchSummaryResponse summarizes initial provider and Monarch fetches.
@@ -71,6 +91,36 @@ type SyncResultResponse struct {
 	ReviewThreshold      float64                        `json:"review_threshold,omitempty"`
 	OrderReports         []appsync.FormattedOrderReport `json:"order_reports"`
 	NonOrderErrors       []string                       `json:"non_order_errors,omitempty"`
+}
+
+// MultiSyncTargetResultResponse captures one target's execution outcome inside a multi-sync job.
+type MultiSyncTargetResultResponse struct {
+	Provider    string              `json:"provider"`
+	Account     string              `json:"account,omitempty"`
+	DisplayName string              `json:"display_name"`
+	RunID       int64               `json:"run_id,omitempty"`
+	DurationMs  int64               `json:"duration_ms"`
+	OK          bool                `json:"ok"`
+	Result      *SyncResultResponse `json:"result,omitempty"`
+	Error       string              `json:"error,omitempty"`
+	FixHint     string              `json:"fix_hint,omitempty"`
+}
+
+// MultiSyncResultResponse represents the aggregate and per-target result of a multi-sync job.
+type MultiSyncResultResponse struct {
+	Preflight            *appsync.PreflightSummary       `json:"preflight,omitempty"`
+	TotalProcessed       int                             `json:"total_processed"`
+	TotalPending         int                             `json:"total_pending"`
+	TotalUnmatched       int                             `json:"total_unmatched"`
+	TotalSkipped         int                             `json:"total_skipped"`
+	TotalOrderErrors     int                             `json:"total_order_errors"`
+	TotalRefundProcessed int                             `json:"total_refund_processed,omitempty"`
+	TotalRefundSkipped   int                             `json:"total_refund_skipped,omitempty"`
+	FailedTargets        int                             `json:"failed_targets"`
+	Sources              appsync.SourceCounts            `json:"sources"`
+	ReviewThreshold      float64                         `json:"review_threshold,omitempty"`
+	Targets              []MultiSyncTargetResultResponse `json:"targets"`
+	SkippedTargets       []targets.SkippedTarget         `json:"skipped_targets"`
 }
 
 // ActiveSyncsResponse lists active sync jobs.

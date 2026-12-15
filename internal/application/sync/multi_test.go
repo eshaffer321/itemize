@@ -4,10 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"testing"
 
 	amazongo "github.com/eshaffer321/amazon-go"
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -31,7 +37,7 @@ func TestRunMulti_PreflightSequentialAggregationAndContinueOnError(t *testing.T)
 			order = append(order, "preflight")
 			return PreflightSummary{TotalCategories: 46, EligibleCategories: 33}, nil
 		},
-		func(_ context.Context, target targets.Target) (*Result, error) {
+		func(_ context.Context, target targets.Target, _ *TransactionClaims) (*Result, error) {
 			order = append(order, target.DisplayName)
 			switch target.Provider {
 			case targets.ProviderCostco:
@@ -90,7 +96,7 @@ func TestRunMulti_FailFastAndPreflightFailureAndEmptyTargets(t *testing.T) {
 			func(_ context.Context) (PreflightSummary, error) {
 				return PreflightSummary{}, errors.New("401 unauthorized")
 			},
-			func(_ context.Context, _ targets.Target) (*Result, error) {
+			func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
 				targetCalled = true
 				return &Result{}, nil
 			},
@@ -112,7 +118,7 @@ func TestRunMulti_FailFastAndPreflightFailureAndEmptyTargets(t *testing.T) {
 			runnable,
 			nil,
 			nil,
-			func(_ context.Context, _ targets.Target) (*Result, error) {
+			func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
 				secondCalled = true
 				return &Result{}, nil
 			},
@@ -131,7 +137,7 @@ func TestRunMulti_FailFastAndPreflightFailureAndEmptyTargets(t *testing.T) {
 			[]targets.Target{{Provider: "amazon", Account: "wife", DisplayName: "Amazon (wife)", Configured: true}},
 			nil,
 			nil,
-			func(_ context.Context, _ targets.Target) (*Result, error) {
+			func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
 				return nil, errors.New("failed to fetch transactions: monarch 502 bad gateway")
 			},
 			MultiRunOptions{},
@@ -152,7 +158,9 @@ func TestRunMulti_FixHintUsesPerProviderCookieFile(t *testing.T) {
 		func(_ context.Context) (PreflightSummary, error) {
 			return PreflightSummary{TotalCategories: 1, EligibleCategories: 1}, nil
 		},
-		func(_ context.Context, _ targets.Target) (*Result, error) { return &Result{}, nil },
+		func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
+			return &Result{}, nil
+		},
 		MultiRunOptions{CookieFile: "/custom/amazon.json"},
 	)
 	require.NoError(t, err)
@@ -163,7 +171,9 @@ func TestRunMulti_FixHintUsesPerProviderCookieFile(t *testing.T) {
 		func(_ context.Context) (PreflightSummary, error) {
 			return PreflightSummary{TotalCategories: 1, EligibleCategories: 1}, nil
 		},
-		func(_ context.Context, _ targets.Target) (*Result, error) { return &Result{}, nil },
+		func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
+			return &Result{}, nil
+		},
 		MultiRunOptions{HomeDepotCookieFile: "/custom/hd.json"},
 	)
 	require.NoError(t, err)
@@ -210,7 +220,7 @@ func TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings(t *te
 	}
 
 	signInRes, err := RunMulti(context.Background(), runnable, nil, preflight,
-		func(_ context.Context, target targets.Target) (*Result, error) {
+		func(_ context.Context, target targets.Target, _ *TransactionClaims) (*Result, error) {
 			if target.Provider == targets.ProviderAmazon {
 				return nil, signInErr
 			}
@@ -223,7 +233,7 @@ func TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings(t *te
 	assert.Equal(t, "itemize amazon setup -account wife", signInRes.Targets[0].FixHint)
 
 	blockedRes, err := RunMulti(context.Background(), runnable, nil, preflight,
-		func(_ context.Context, target targets.Target) (*Result, error) {
+		func(_ context.Context, target targets.Target, _ *TransactionClaims) (*Result, error) {
 			if target.Provider == targets.ProviderAmazon {
 				return nil, blockedErr
 			}
@@ -234,4 +244,278 @@ func TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings(t *te
 	assert.Equal(t, 1, blockedRes.FailedTargets)
 	assert.Equal(t, 2, blockedRes.TotalProcessed)
 	assert.Empty(t, blockedRes.Targets[0].FixHint)
+}
+
+type preflightCatSvc struct {
+	monarch.TransactionCategoryService
+	cats []*monarch.TransactionCategory
+	err  error
+}
+
+func (s *preflightCatSvc) List(context.Context) ([]*monarch.TransactionCategory, error) {
+	return s.cats, s.err
+}
+
+type preflightTxSvc struct {
+	monarch.TransactionService
+	cats monarch.TransactionCategoryService
+}
+
+func (s *preflightTxSvc) Categories() monarch.TransactionCategoryService {
+	return s.cats
+}
+
+func TestMonarchPreflight(t *testing.T) {
+	t.Run("nil clients or monarch returns error", func(t *testing.T) {
+		_, err := MonarchPreflight(context.Background(), nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not initialized")
+
+		_, err = MonarchPreflight(context.Background(), &clients.Clients{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not initialized")
+	})
+
+	t.Run("filters disabled, income, transfer, and excluded categories", func(t *testing.T) {
+		mClient := &monarch.Client{
+			Transactions: &preflightTxSvc{
+				cats: &preflightCatSvc{
+					cats: []*monarch.TransactionCategory{
+						{ID: "c1", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}},
+						{ID: "c2", Name: "Household", Group: &monarch.CategoryGroup{Type: "expense"}},
+						{ID: "c3", Name: "Excluded Cat", Group: &monarch.CategoryGroup{Type: "expense"}},
+						{ID: "c4", Name: "Disabled Cat", IsDisabled: true, Group: &monarch.CategoryGroup{Type: "expense"}},
+						{ID: "c5", Name: "Paycheck", Group: &monarch.CategoryGroup{Type: "income"}},
+						{ID: "c6", Name: "Transfer", Group: &monarch.CategoryGroup{Type: "transfer"}},
+					},
+				},
+			},
+		}
+
+		summary, err := MonarchPreflight(context.Background(), &clients.Clients{
+			Monarch:           mClient,
+			ExcludeCategories: []string{"Excluded Cat"},
+		})
+		require.NoError(t, err)
+		assert.Equal(t, PreflightSummary{
+			TotalCategories:    6,
+			EligibleCategories: 2,
+		}, summary)
+	})
+
+	t.Run("propagates Monarch auth errors for RunMulti wrapping", func(t *testing.T) {
+		mClient := &monarch.Client{
+			Transactions: &preflightTxSvc{
+				cats: &preflightCatSvc{err: errors.New("session expired")},
+			},
+		}
+		_, err := RunMulti(
+			context.Background(),
+			[]targets.Target{{Provider: targets.ProviderCostco, DisplayName: "Costco", Configured: true}},
+			nil,
+			func(ctx context.Context) (PreflightSummary, error) {
+				return MonarchPreflight(ctx, &clients.Clients{Monarch: mClient})
+			},
+			func(_ context.Context, _ targets.Target, _ *TransactionClaims) (*Result, error) {
+				t.Fatal("target must not run when preflight fails")
+				return nil, nil
+			},
+			MultiRunOptions{},
+		)
+		require.ErrorIs(t, err, ErrMonarchAuth)
+	})
+}
+
+func TestMultiRunResult_AddTargetResult(t *testing.T) {
+	var nilRes *MultiRunResult
+	nilRes.AddTargetResult(TargetRunResult{Err: errors.New("ignored")})
+
+	res := &MultiRunResult{}
+	res.AddTargetResult(TargetRunResult{
+		Target: targets.Target{Provider: targets.ProviderCostco},
+		Result: &Result{
+			ProcessedCount:       2,
+			SkippedCount:         1, // smaller than pending+unmatched to verify zero clamp
+			PendingCount:         1,
+			UnmatchedCount:       1,
+			ErrorCount:           1,
+			RefundProcessedCount: 1,
+			RefundSkippedCount:   2,
+			ReviewThreshold:      0.75,
+			Sources:              SourceCounts{Rules: 1, Cache: 2, User: 3, LLM: 4, Unassigned: 5, LowConfidence: 1},
+			Quit:                 true,
+		},
+	})
+	res.AddTargetResult(TargetRunResult{
+		Target: targets.Target{Provider: targets.ProviderWalmart},
+		Err:    errors.New("boom"),
+	})
+
+	require.Len(t, res.Targets, 2)
+	assert.Equal(t, 2, res.TotalProcessed)
+	assert.Equal(t, 1, res.TotalPending)
+	assert.Equal(t, 1, res.TotalUnmatched)
+	assert.Equal(t, 0, res.TotalSkipped)
+	assert.Equal(t, 1, res.TotalOrderErrors)
+	assert.Equal(t, 1, res.TotalRefundProcessed)
+	assert.Equal(t, 2, res.TotalRefundSkipped)
+	assert.Equal(t, 1, res.FailedTargets)
+	assert.Equal(t, 0.75, res.ReviewThreshold)
+	assert.Equal(t, SourceCounts{Rules: 1, Cache: 2, User: 3, LLM: 4, Unassigned: 5, LowConfidence: 1}, res.Sources)
+	assert.True(t, res.Quit)
+}
+
+func TestRunMulti_SharesTransactionClaimsPerProvider(t *testing.T) {
+	runnable := []targets.Target{
+		{Provider: targets.ProviderCostco, DisplayName: "Costco", Configured: true},
+		{Provider: targets.ProviderAmazon, Account: "personal", DisplayName: "Amazon (personal)", Configured: true},
+		{Provider: targets.ProviderAmazon, Account: "wife", DisplayName: "Amazon (wife)", Configured: true},
+	}
+
+	gotClaims := make(map[string]*TransactionClaims)
+	res, err := RunMulti(
+		context.Background(),
+		runnable,
+		nil,
+		nil,
+		func(_ context.Context, target targets.Target, claims *TransactionClaims) (*Result, error) {
+			require.NotNil(t, claims)
+			gotClaims[target.DisplayName] = claims
+			return &Result{}, nil
+		},
+		MultiRunOptions{},
+	)
+	require.NoError(t, err)
+	require.Len(t, res.Targets, 3)
+
+	assert.Same(t, gotClaims["Amazon (personal)"], gotClaims["Amazon (wife)"], "accounts of the same provider must share one TransactionClaims instance")
+	assert.NotSame(t, gotClaims["Costco"], gotClaims["Amazon (personal)"], "distinct providers must receive separate TransactionClaims instances")
+}
+
+func TestRunTargetOrchestration(t *testing.T) {
+	t.Run("missing CreateProvider returns error", func(t *testing.T) {
+		_, err := RunTargetOrchestration(context.Background(), targets.Target{Provider: targets.ProviderCostco}, NewTransactionClaims(), TargetRunConfig{})
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "provider factory is not configured")
+	})
+
+	t.Run("propagates CreateProvider error", func(t *testing.T) {
+		wantErr := errors.New("boom")
+		_, err := RunTargetOrchestration(context.Background(), targets.Target{Provider: targets.ProviderCostco}, NewTransactionClaims(), TargetRunConfig{
+			CreateProvider: func(context.Context, targets.Target, string) (providers.OrderProvider, error) {
+				return nil, wantErr
+			},
+		})
+		require.ErrorIs(t, err, wantErr)
+	})
+
+	t.Run("resolves exact account and owner, invokes hooks, and wires shared Options", func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Providers.Amazon.AccountName = "wife"
+		cfg.Providers.Amazon.AccountOwners = map[string]string{"wife": "Shared"}
+		cfg.Providers.Target.AccountName = "family"
+
+		txCalls := 0
+		pagedClient := newPagedMonarchClient(t, 0, &txCalls)
+		monarchClient := &monarch.Client{
+			Transactions: &preflightTxSvc{
+				TransactionService: pagedClient.Transactions,
+				cats: &preflightCatSvc{
+					cats: []*monarch.TransactionCategory{
+						{ID: "c1", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}},
+					},
+				},
+			},
+			Tags: &mockMonarchTagService{},
+		}
+		sharedClients := &clients.Clients{Monarch: monarchClient}
+		claims := NewTransactionClaims()
+
+		var gotCreateAccount, gotBeforeOwner string
+		var gotOpts Options
+		res, err := RunTargetOrchestration(
+			context.Background(),
+			targets.Target{
+				Provider:     targets.ProviderAmazon,
+				Account:      "",
+				DisplayName:  "Amazon (default)",
+				LookbackDays: 9,
+				MaxOrders:    5,
+				Configured:   true,
+			},
+			claims,
+			TargetRunConfig{
+				Config:  cfg,
+				Clients: sharedClients,
+				Storage: storage.NewMockRepository(),
+				Logger:  slog.New(slog.DiscardHandler),
+				Account: "default",
+				DryRun:  true,
+				Force:   true,
+				Verbose: true,
+				CreateProvider: func(_ context.Context, _ targets.Target, account string) (providers.OrderProvider, error) {
+					gotCreateAccount = account
+					return &integProvider{name: "amazon", display: "Amazon"}, nil
+				},
+				BeforeRun: func(_ providers.OrderProvider, owner string) {
+					gotBeforeOwner = owner
+				},
+				ConfigureOpts: func(opts *Options) {
+					gotOpts = *opts
+				},
+			},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, "", gotCreateAccount, "legacy Amazon account must stay empty")
+		assert.Equal(t, "Shared", gotBeforeOwner, "owner must match cfg.ResolveOwner")
+		assert.Equal(t, "Shared", res.FetchSummary.Owner)
+		assert.True(t, gotOpts.DryRun)
+		assert.True(t, gotOpts.Force)
+		assert.True(t, gotOpts.Verbose)
+		assert.Equal(t, 9, gotOpts.LookbackDays)
+		assert.Equal(t, 5, gotOpts.MaxOrders)
+		assert.Equal(t, "default", gotOpts.Account)
+		assert.Same(t, claims, gotOpts.Claims)
+
+		// Single-provider empty account passes through rc.Account verbatim without override.
+		var singleOpts Options
+		_, err = RunTargetOrchestration(
+			context.Background(),
+			targets.Target{Provider: targets.ProviderAmazon, Account: "", LookbackDays: 7, Configured: true},
+			nil,
+			TargetRunConfig{
+				Config:  cfg,
+				Clients: sharedClients,
+				Storage: storage.NewMockRepository(),
+				Logger:  slog.New(slog.DiscardHandler),
+				Account: "",
+				DryRun:  true,
+				CreateProvider: func(_ context.Context, _ targets.Target, account string) (providers.OrderProvider, error) {
+					assert.Equal(t, "", account)
+					return &integProvider{name: "amazon", display: "Amazon"}, nil
+				},
+				ConfigureOpts: func(opts *Options) {
+					singleOpts = *opts
+				},
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "", singleOpts.Account)
+	})
+
+	t.Run("PreflightSummary.HasData, TargetRunResult.OK, and MultiRunResult.TotalAllSkipped", func(t *testing.T) {
+		assert.False(t, (PreflightSummary{}).HasData())
+		assert.True(t, (PreflightSummary{TotalCategories: 1}).HasData())
+		assert.True(t, (PreflightSummary{EligibleCategories: 1}).HasData())
+
+		assert.True(t, (TargetRunResult{}).OK())
+		assert.True(t, (TargetRunResult{Result: &Result{ProcessedCount: 2}}).OK())
+		assert.False(t, (TargetRunResult{Err: errors.New("boom")}).OK())
+		assert.False(t, (TargetRunResult{Result: &Result{ErrorCount: 1}}).OK())
+
+		var nilMulti *MultiRunResult
+		assert.Equal(t, 0, nilMulti.TotalAllSkipped())
+		assert.Equal(t, 6, (&MultiRunResult{TotalSkipped: 3, TotalPending: 2, TotalUnmatched: 1}).TotalAllSkipped())
+	})
 }

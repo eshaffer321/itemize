@@ -149,61 +149,49 @@ func RunMultiSyncCommand(
 	deps := MultiSyncDeps{
 		Discover: DiscoverTargets,
 		Preflight: func(pctx context.Context) (sync.PreflightSummary, error) {
-			cats, err := serviceClients.Monarch.Transactions.Categories().List(pctx)
-			if err != nil {
-				return sync.PreflightSummary{}, err
-			}
-			eligible := clients.EligibleCategories(cats, serviceClients.ExcludeCategories)
-			return sync.PreflightSummary{
-				TotalCategories:    len(cats),
-				EligibleCategories: len(eligible),
-			}, nil
+			return sync.MonarchPreflight(pctx, serviceClients)
 		},
 		RunTarget: func(tctx context.Context, target targets.Target, claims *sync.TransactionClaims) (*sync.Result, error) {
-			provider, err := createProviderForTarget(tctx, cfg, rootLogger, target)
-			if err != nil {
-				return nil, err
-			}
-
-			configuredOwner := cfg.ResolveOwner(target.Provider, target.Account)
-
-			if !flags.JSON {
-				FprintStartupBannerWithOwner(
-					out,
-					provider.DisplayName(),
-					flags.DryRun,
-					target.LookbackDays,
-					target.MaxOrders,
-					flags.Force,
-					flags.NoCache,
-					target.DisplayAccount(),
-					"",
-					configuredOwner,
-				)
-			}
-
-			opts := sync.Options{
-				DryRun:       flags.DryRun,
-				LookbackDays: target.LookbackDays,
-				MaxOrders:    target.MaxOrders,
-				Force:        flags.Force,
-				Verbose:      flags.Verbose,
-				Owner:        configuredOwner,
-				Account:      target.DisplayAccount(),
-				Claims:       claims,
-			}
-			if !flags.JSON {
-				opts.FetchCallback = func(summary sync.FetchSummary) {
-					FprintFetchSummary(out, summary)
-				}
-				opts.OrderCallback = func(report sync.OrderReport) {
-					RenderOrderReport(out, report, flags.DryRun, flags.Verbose)
-				}
-				ConfigureReviewFromConfig(&opts, SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun}, cfg.Categorizer.Rules, os.Stdin, out, syncLogger)
-			}
-
-			orchestrator := sync.NewOrchestrator(provider, serviceClients, store, syncLogger)
-			res, err := orchestrator.Run(tctx, opts)
+			res, err := sync.RunTargetOrchestration(tctx, target, claims, sync.TargetRunConfig{
+				Config:  cfg,
+				Clients: serviceClients,
+				Storage: store,
+				Logger:  syncLogger,
+				Account: target.DisplayAccount(),
+				DryRun:  flags.DryRun,
+				Force:   flags.Force,
+				Verbose: flags.Verbose,
+				CreateProvider: func(pctx context.Context, t targets.Target, account string) (providers.OrderProvider, error) {
+					return newProviderForAccount(pctx, cfg, rootLogger, t.Provider, account)
+				},
+				BeforeRun: func(provider providers.OrderProvider, configuredOwner string) {
+					if !flags.JSON {
+						FprintStartupBannerWithOwner(
+							out,
+							provider.DisplayName(),
+							flags.DryRun,
+							target.LookbackDays,
+							target.MaxOrders,
+							flags.Force,
+							flags.NoCache,
+							target.DisplayAccount(),
+							"",
+							configuredOwner,
+						)
+					}
+				},
+				ConfigureOpts: func(opts *sync.Options) {
+					if !flags.JSON {
+						opts.FetchCallback = func(summary sync.FetchSummary) {
+							FprintFetchSummary(out, summary)
+						}
+						opts.OrderCallback = func(report sync.OrderReport) {
+							RenderOrderReport(out, report, flags.DryRun, flags.Verbose)
+						}
+						ConfigureReviewFromConfig(opts, SyncFlags{Interactive: flags.Interactive, ReviewLow: flags.ReviewLow, DryRun: flags.DryRun}, cfg.Categorizer.Rules, os.Stdin, out, syncLogger)
+					}
+				},
+			})
 			if err != nil {
 				return res, err
 			}
@@ -255,17 +243,6 @@ func RunMultiSyncWithDeps(
 		FprintMultiSyncHeader(out, flags.DryRun, runnable)
 	}
 
-	// Accounts of one provider share their claims on Monarch transactions, so two
-	// of them cannot match the same one in one run (including during -dry-run,
-	// which commits no SQLite records).
-	claimsByProvider := make(map[string]*sync.TransactionClaims)
-	runTargetFn := func(tctx context.Context, target targets.Target) (*sync.Result, error) {
-		if claimsByProvider[target.Provider] == nil {
-			claimsByProvider[target.Provider] = sync.NewTransactionClaims()
-		}
-		return deps.RunTarget(tctx, target, claimsByProvider[target.Provider])
-	}
-
 	var cookieFile string
 	if cfg != nil {
 		cookieFile = cfg.Providers.Amazon.CookieFile
@@ -283,13 +260,7 @@ func RunMultiSyncWithDeps(
 			return cfg.Providers.HomeDepot.CookieFile
 		}(),
 	}
-	multiOpts.FixHintForError = func(target targets.Target, err error) string {
-		cf := cookieFile
-		if target.Provider == targets.ProviderHomeDepot {
-			cf = multiOpts.HomeDepotCookieFile
-		}
-		return providerFixHintForError(target.Provider, target.Account, cf, err)
-	}
+	multiOpts.FixHintForError = targetFixHintForError(cfg)
 	if !flags.JSON {
 		multiOpts.OnPreflight = func(pf sync.PreflightSummary) {
 			FprintMultiPreflight(out, pf)
@@ -305,7 +276,7 @@ func RunMultiSyncWithDeps(
 		}
 	}
 
-	multiRes, err := sync.RunMulti(ctx, runnable, skipped, deps.Preflight, runTargetFn, multiOpts)
+	multiRes, err := sync.RunMulti(ctx, runnable, skipped, deps.Preflight, deps.RunTarget, multiOpts)
 	if err != nil {
 		if flags.JSON && multiRes != nil && len(multiRes.Targets) > 0 {
 			payload, staleErr := buildMultiSyncJSONOutput(cfg, flags, multiRes, store, time.Now(), time.Since(started))
@@ -350,21 +321,23 @@ func RunMultiSyncWithDeps(
 	return multiRes, nil
 }
 
-func createProviderForTarget(ctx context.Context, cfg *config.Config, rootLogger *slog.Logger, target targets.Target) (providers.OrderProvider, error) {
-	switch target.Provider {
+// newProviderForAccount constructs an OrderProvider for any supported retailer
+// using an already-resolved account string (preserving "" for legacy Amazon
+// cookies.json). Shared by both `itemize sync` and `itemize serve`.
+func newProviderForAccount(ctx context.Context, cfg *config.Config, logger *slog.Logger, provider, account string) (providers.OrderProvider, error) {
+	switch provider {
 	case targets.ProviderCostco:
-		return NewCostcoProviderWithLogger(cfg, rootLogger)
+		return NewCostcoProviderWithLogger(cfg, logger)
 	case targets.ProviderWalmart:
-		return NewWalmartProviderWithLogger(cfg, rootLogger)
+		return NewWalmartProviderWithLogger(cfg, logger)
 	case targets.ProviderHomeDepot:
-		return NewHomeDepotProviderWithLogger(cfg, rootLogger)
+		return NewHomeDepotProviderWithLogger(cfg, logger)
 	case targets.ProviderAmazon:
-		return NewAmazonProviderExact(cfg, rootLogger, target.Account)
+		return NewAmazonProviderExact(cfg, logger, account)
 	case targets.ProviderTarget:
-		acct := config.ResolveDefaultAccount(cfg, targets.ProviderTarget, target.Account)
-		return NewTargetProviderWithContext(ctx, cfg, rootLogger, acct)
+		return NewTargetProviderWithContext(ctx, cfg, logger, config.ResolveDefaultAccount(cfg, targets.ProviderTarget, account))
 	default:
-		return nil, fmt.Errorf("unknown provider %q", target.Provider)
+		return nil, fmt.Errorf("unknown provider %q", provider)
 	}
 }
 

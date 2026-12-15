@@ -12,12 +12,14 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
@@ -1691,4 +1693,1360 @@ func TestSyncService_NoCacheConcurrentWithCachedJob(t *testing.T) {
 	require.NotNil(t, followUp.Result)
 	assert.Equal(t, 1, followUp.Result.Sources.Cache, "shared s.clients must retain persistent SQLite cache")
 	assert.Equal(t, 1, followUp.Result.Sources.LLM)
+}
+
+func TestUniqueCanonicalProviders(t *testing.T) {
+	got := uniqueCanonicalProviders([]targets.Target{
+		{Provider: "amazon", Account: "wife", Configured: true},
+		{Provider: "Walmart", Configured: true},
+		{Provider: "amazon", Account: "personal", Configured: true},
+		{Provider: "costco", Configured: true},
+		{Provider: "homedepot", Configured: true},
+		{Provider: "target", Account: "default", Configured: true},
+		{Provider: "target", Account: "wife", Configured: true},
+		{Provider: "zebra", Configured: true},
+		{Provider: "alpha", Configured: true},
+		{Provider: "unconfigured", Configured: false},
+		{Provider: "  ", Configured: true},
+	})
+	assert.Equal(t, []string{"costco", "walmart", "amazon", "target", "homedepot", "alpha", "zebra"}, got)
+
+	assert.Empty(t, uniqueCanonicalProviders([]targets.Target{
+		{Provider: "walmart", Explicit: true, Configured: false},
+	}))
+}
+
+func TestSyncService_TryLockProviders_AtomicRollback(t *testing.T) {
+	svc := NewSyncService(nil, nil, nil, nil, nil)
+
+	// Hold walmart ahead of time.
+	require.True(t, svc.tryLockProvider("walmart"))
+	defer svc.unlockProvider("walmart")
+
+	// Multi-lock [costco, walmart, amazon] must fail on walmart and immediately roll back costco.
+	conflict, ok := svc.tryLockProviders([]string{"costco", "walmart", "amazon"})
+	assert.False(t, ok)
+	assert.Equal(t, "walmart", conflict)
+
+	// costco and amazon must both be unlocked right away.
+	require.True(t, svc.tryLockProvider("costco"), "costco must be rolled back on conflict")
+	svc.unlockProvider("costco")
+	require.True(t, svc.tryLockProvider("amazon"), "amazon must not remain locked on conflict")
+	svc.unlockProvider("amazon")
+
+	// Multi-lock [costco, amazon] succeeds and blocks individual locks until unlockProviders.
+	conflict, ok = svc.tryLockProviders([]string{"costco", "amazon"})
+	require.True(t, ok)
+	assert.Empty(t, conflict)
+	assert.False(t, svc.tryLockProvider("costco"))
+	assert.False(t, svc.tryLockProvider("amazon"))
+
+	svc.unlockProviders([]string{"costco", "amazon"})
+	require.True(t, svc.tryLockProvider("costco"))
+	svc.unlockProvider("costco")
+	require.True(t, svc.tryLockProvider("amazon"))
+	svc.unlockProvider("amazon")
+}
+
+func intPtr(v int) *int { return &v }
+
+func TestSyncService_StartMultiSync_ValidationAndErrors(t *testing.T) {
+	disc := func(_ *config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasCostco: true}, nil
+	}
+	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return nil, errors.New("unused")
+		},
+	}, WithTargetDiscoverer(disc))
+
+	invalidCases := []struct {
+		name string
+		req  MultiSyncRequest
+	}{
+		{"zero lookback_days", MultiSyncRequest{LookbackDays: intPtr(0)}},
+		{"negative lookback_days", MultiSyncRequest{LookbackDays: intPtr(-1)}},
+		{"excessive lookback_days", MultiSyncRequest{LookbackDays: intPtr(366)}},
+		{"negative max_orders", MultiSyncRequest{MaxOrders: intPtr(-1)}},
+		{"excessive max_orders", MultiSyncRequest{MaxOrders: intPtr(1001)}},
+		{"blank provider entry", MultiSyncRequest{Providers: []string{"costco", "  "}}},
+		{"comma-only provider entry", MultiSyncRequest{Providers: []string{","}}},
+		{"spaced comma provider entry", MultiSyncRequest{Providers: []string{" , "}}},
+		{"embedded comma provider entry", MultiSyncRequest{Providers: []string{"costco,walmart"}}},
+		{"trailing comma provider entry", MultiSyncRequest{Providers: []string{"costco,"}}},
+		{"blank exclude entry", MultiSyncRequest{Exclude: []string{""}}},
+		{"comma-only exclude entry", MultiSyncRequest{Exclude: []string{","}}},
+		{"embedded comma exclude entry", MultiSyncRequest{Exclude: []string{"costco,walmart"}}},
+		{"unknown provider", MultiSyncRequest{Providers: []string{"unknown"}}},
+		{"core check disallowed", MultiSyncRequest{Providers: []string{"storage"}}},
+		{"unsupported account provider", MultiSyncRequest{Providers: []string{"costco:wife"}}},
+		{"invalid account name", MultiSyncRequest{Providers: []string{"amazon:../bad"}}},
+		{"all providers excluded -> zero runnable", MultiSyncRequest{Exclude: []string{"costco"}}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := svc.StartMultiSync(context.Background(), tc.req)
+			require.ErrorIs(t, err, ErrInvalidSyncRequest)
+		})
+	}
+
+	t.Run("nil TargetDiscoverer returns ErrTargetDiscoveryNotConfigured", func(t *testing.T) {
+		noDiscSvc := NewSyncService(&config.Config{}, nil, nil, testLogger(), nil)
+		_, err := noDiscSvc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+		require.ErrorIs(t, err, ErrTargetDiscoveryNotConfigured)
+	})
+
+	t.Run("discoverer error surfaces as non-validation error", func(t *testing.T) {
+		errDiscSvc := NewSyncService(&config.Config{}, nil, nil, testLogger(), nil, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{}, errors.New("disk unreadable")
+		}))
+		_, err := errDiscSvc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrInvalidSyncRequest))
+		assert.Contains(t, err.Error(), "discover sync targets")
+	})
+
+	t.Run("invalid configured account in config returns ErrInvalidSyncRequest", func(t *testing.T) {
+		badCfg := &config.Config{}
+		badCfg.Providers.Amazon.Accounts = []string{"../evil"}
+		badCfgSvc := NewSyncService(badCfg, nil, nil, testLogger(), nil, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{AmazonAccounts: []string{"personal"}}, nil
+		}))
+		_, err := badCfgSvc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+		require.ErrorIs(t, err, ErrInvalidSyncRequest)
+	})
+
+	t.Run("rejects when service is shutting down", func(t *testing.T) {
+		require.NoError(t, svc.Shutdown(context.Background()))
+		_, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+		require.ErrorIs(t, err, ErrServiceShuttingDown)
+	})
+}
+
+func TestSyncService_StartMultiSync_MultiAccountAmazonDedupAndSharedDryRunClaims(t *testing.T) {
+	testenv.Isolate(t)
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "multi_claims.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	mClient := newServiceTestMonarchClient(t, []map[string]any{
+		{
+			"id":       "tx-costco-1",
+			"amount":   -15.00,
+			"date":     today.Format("2006-01-02"),
+			"merchant": map[string]any{"id": "m-costco", "name": "Costco"},
+		},
+		// Only ONE Amazon transaction exists for $25.00. amazon:personal claims it;
+		// amazon:wife must NOT double-match it during dry_run=true thanks to shared TransactionClaims.
+		{
+			"id":       "tx-amazon-shared",
+			"amount":   -25.00,
+			"date":     today.Format("2006-01-02"),
+			"merchant": map[string]any{"id": "m-amz", "name": "Amazon"},
+		},
+	})
+
+	sharedClients := &clients.Clients{
+		Monarch:         mClient,
+		Categorizer:     categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, clients.NewStorageCache(store, testLogger())),
+		ReviewThreshold: 0.75,
+	}
+
+	var mu sync.Mutex
+	var gotAmazonAccounts []string
+
+	cfg := &config.Config{}
+	cfg.Providers.Costco.LookbackDays = 9
+	cfg.Providers.Amazon.LookbackDays = 21
+
+	svc := NewSyncService(cfg, sharedClients, store, testLogger(), map[string]ProviderFactory{
+		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			return &syncTestProvider{
+				name:        "costco",
+				displayName: "Costco",
+				orders: []providers.Order{
+					syncTestOrder{
+						id:           "CST-1",
+						date:         today,
+						total:        15.00,
+						providerName: "Costco",
+						items:        []providers.OrderItem{syncTestItem{name: "Coffee", price: 15.00}},
+					},
+				},
+			}, nil
+		},
+		"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+			mu.Lock()
+			gotAmazonAccounts = append(gotAmazonAccounts, account)
+			mu.Unlock()
+			return &syncTestProvider{
+				name:        "amazon",
+				displayName: "Amazon",
+				orders: []providers.Order{
+					syncTestOrder{
+						id:           "AMZ-" + account,
+						date:         today,
+						total:        25.00,
+						providerName: "Amazon",
+						items:        []providers.OrderItem{syncTestItem{name: "Book " + account, price: 25.00}},
+					},
+				},
+			}, nil
+		},
+	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{
+			HasCostco:      true,
+			AmazonAccounts: []string{"personal", "wife"},
+		}, nil
+	}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
+
+	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{
+		DryRun: true,
+	})
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(jobID, "all-"))
+
+	var job *SyncJob
+	require.Eventually(t, func() bool {
+		j, getErr := svc.GetSyncJob(jobID)
+		if getErr != nil {
+			return false
+		}
+		job = j
+		return j.Status == StatusCompleted || j.Status == StatusFailed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, StatusCompleted, job.Status, "error=%v", job.Error)
+	assert.Equal(t, "all", job.Provider)
+	assert.True(t, job.Request.DryRun)
+	assert.Equal(t, 3, job.Progress.TargetsTotal)
+	assert.Equal(t, 3, job.Progress.TargetsCompleted)
+	assert.Empty(t, job.Progress.CurrentTarget)
+
+	mu.Lock()
+	assert.Equal(t, []string{"personal", "wife"}, gotAmazonAccounts)
+	mu.Unlock()
+
+	require.NotNil(t, job.MultiResult)
+	assert.Equal(t, 2, job.MultiResult.Preflight.EligibleCategories)
+	assert.Equal(t, 2, job.MultiResult.TotalProcessed) // 1 Costco + 1 Amazon (personal)
+	assert.Equal(t, 1, job.MultiResult.TotalPending)   // Amazon (wife) saw tx-amazon-shared already claimed
+	assert.Equal(t, 0, job.MultiResult.FailedTargets)
+	require.Len(t, job.MultiResult.Targets, 3)
+
+	assert.Equal(t, "costco", job.MultiResult.Targets[0].Target.Provider)
+	assert.Equal(t, 9, job.MultiResult.Targets[0].Target.LookbackDays)
+	require.NotNil(t, job.MultiResult.Targets[0].Result)
+	assert.Equal(t, 1, job.MultiResult.Targets[0].Result.ProcessedCount)
+
+	assert.Equal(t, "amazon", job.MultiResult.Targets[1].Target.Provider)
+	assert.Equal(t, "personal", job.MultiResult.Targets[1].Target.Account)
+	assert.Equal(t, 21, job.MultiResult.Targets[1].Target.LookbackDays)
+	require.NotNil(t, job.MultiResult.Targets[1].Result)
+	assert.Equal(t, 1, job.MultiResult.Targets[1].Result.ProcessedCount)
+
+	assert.Equal(t, "amazon", job.MultiResult.Targets[2].Target.Provider)
+	assert.Equal(t, "wife", job.MultiResult.Targets[2].Target.Account)
+	require.NotNil(t, job.MultiResult.Targets[2].Result)
+	assert.Equal(t, 0, job.MultiResult.Targets[2].Result.ProcessedCount)
+	assert.Equal(t, 1, job.MultiResult.Targets[2].Result.PendingCount)
+}
+
+func TestSyncService_StartMultiSync_PartialConflictRollback(t *testing.T) {
+	walmartStarted := make(chan struct{}, 1)
+	releaseWalmart := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseWalmart:
+		default:
+			close(releaseWalmart)
+		}
+	})
+
+	costcoStarted := make(chan struct{}, 1)
+	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			walmartStarted <- struct{}{}
+			select {
+			case <-releaseWalmart:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("stop walmart")
+		},
+		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			costcoStarted <- struct{}{}
+			return nil, errors.New("stop costco")
+		},
+	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+	}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
+
+	// Hold walmart lock via single-provider sync.
+	walmartJobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, err)
+	waitSignalWithJob(t, svc, walmartJobID, walmartStarted, "walmart factory")
+
+	// Multi-sync resolving [costco, walmart] must conflict on walmart and roll back costco.
+	_, err = svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+	require.ErrorIs(t, err, ErrSyncAlreadyRunning)
+	assert.Contains(t, err.Error(), "walmart")
+
+	// Immediately starting costco must succeed, proving costco was rolled back cleanly.
+	costcoJobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: true})
+	require.NoError(t, err)
+	waitSignalWithJob(t, svc, costcoJobID, costcoStarted, "costco factory")
+	require.Eventually(t, func() bool {
+		j, getErr := svc.GetSyncJob(costcoJobID)
+		return getErr == nil && j.Status == StatusFailed
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "multi_live.db")
+	mClient := newServiceTestMonarchClient(t, nil)
+	sharedClients := &clients.Clients{Monarch: mClient}
+
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+
+	t.Run("external procguard conflict rolls back all provider locks", func(t *testing.T) {
+		extLock, err := procguard.TryAcquire(dbPath, "walmart")
+		require.NoError(t, err)
+		defer extLock.Release()
+
+		var factoryCalled atomic.Bool
+		svc := NewSyncService(cfg, sharedClients, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				factoryCalled.Store(true)
+				return nil, errors.New("unexpected factory call")
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		}))
+
+		_, err = svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
+		require.ErrorIs(t, err, ErrSyncAlreadyRunning)
+		require.ErrorIs(t, err, procguard.ErrLocked)
+		assert.False(t, factoryCalled.Load(), "factory must not run when procguard fails")
+
+		// Provider locks must have been rolled back.
+		require.True(t, svc.tryLockProvider("costco"))
+		svc.unlockProvider("costco")
+		require.True(t, svc.tryLockProvider("walmart"))
+		svc.unlockProvider("walmart")
+	})
+
+	t.Run("procguard I/O failure rolls back provider locks and does not masquerade as conflict", func(t *testing.T) {
+		blocker := filepath.Join(t.TempDir(), "not-a-dir")
+		require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+		var factoryCalled atomic.Bool
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: filepath.Join(blocker, "monarch_sync.db")},
+		}, sharedClients, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				factoryCalled.Store(true)
+				return nil, errors.New("unexpected factory call")
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		}))
+
+		_, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
+		require.Error(t, err)
+		assert.False(t, errors.Is(err, ErrSyncAlreadyRunning))
+		assert.Contains(t, err.Error(), "acquire sync lock")
+		assert.False(t, factoryCalled.Load(), "factory must not run when procguard fails")
+
+		require.True(t, svc.tryLockProvider("costco"))
+		svc.unlockProvider("costco")
+		require.True(t, svc.tryLockProvider("walmart"))
+		svc.unlockProvider("walmart")
+	})
+
+	t.Run("live multi-sync holds serve:sync procguard and releases all locks on CancelSync", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		var amazonFactoryCalled atomic.Bool
+		svc := NewSyncService(cfg, sharedClients, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			"amazon": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				amazonFactoryCalled.Store(true)
+				return nil, errors.New("unexpected amazon factory call")
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		}))
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = svc.Shutdown(ctx)
+		})
+
+		jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
+		require.NoError(t, err)
+		waitSignalWithJob(t, svc, jobID, started, "costco live factory")
+
+		// External procguard sees "serve:sync" holder.
+		_, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.ErrorIs(t, lockErr, procguard.ErrLocked)
+		var locked *procguard.LockedError
+		require.ErrorAs(t, lockErr, &locked)
+		assert.Equal(t, "serve:sync", locked.Holder.Operation)
+
+		// Concurrent live sync for an unrelated provider (amazon is not in [costco, walmart])
+		// must pass tryLockProvider("amazon") and be rejected specifically by procguard.
+		_, conflictErr := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: false})
+		require.ErrorIs(t, conflictErr, ErrSyncAlreadyRunning)
+		require.ErrorIs(t, conflictErr, procguard.ErrLocked)
+		assert.Contains(t, conflictErr.Error(), "serve:sync")
+		assert.False(t, amazonFactoryCalled.Load(), "unrelated provider factory must not run while procguard is held")
+
+		// Cancel releases procguard and all provider locks.
+		require.NoError(t, svc.CancelSync(jobID))
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, StatusCancelled, job.Status)
+
+		require.Eventually(t, func() bool {
+			g, acqErr := procguard.TryAcquire(dbPath, "sync")
+			if acqErr != nil {
+				return false
+			}
+			g.Release()
+			if !svc.tryLockProvider("costco") {
+				return false
+			}
+			svc.unlockProvider("costco")
+			if !svc.tryLockProvider("walmart") {
+				return false
+			}
+			svc.unlockProvider("walmart")
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("Shutdown drains active live multi-sync and releases procguard", func(t *testing.T) {
+		started := make(chan struct{}, 1)
+		svc := NewSyncService(cfg, sharedClients, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				started <- struct{}{}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true}, nil
+		}))
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = svc.Shutdown(ctx)
+		})
+
+		jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
+		require.NoError(t, err)
+		waitSignalWithJob(t, svc, jobID, started, "costco live factory")
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, svc.Shutdown(ctx))
+
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, StatusCancelled, job.Status)
+
+		g, err := procguard.TryAcquire(dbPath, "sync")
+		require.NoError(t, err)
+		g.Release()
+	})
+}
+
+func TestSyncService_StartMultiSync_ConcurrentPollingUnderRaceAndPreflightVsPartialFailure(t *testing.T) {
+	t.Run("concurrent polling under -race with mid-flight updates and snapshot isolation", func(t *testing.T) {
+		testenv.Isolate(t)
+		store, err := storage.NewStorage(filepath.Join(t.TempDir(), "race_poll.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		today := time.Now().UTC().Truncate(24 * time.Hour)
+		mClient := newServiceTestMonarchClient(t, []map[string]any{
+			{
+				"id":       "tx-c1",
+				"amount":   -10.00,
+				"date":     today.Format("2006-01-02"),
+				"merchant": map[string]any{"id": "m-c", "name": "Costco"},
+			},
+			{
+				"id":       "tx-w1",
+				"amount":   -12.00,
+				"date":     today.Format("2006-01-02"),
+				"merchant": map[string]any{"id": "m-w", "name": "Walmart"},
+			},
+		})
+		sharedClients := &clients.Clients{
+			Monarch:     mClient,
+			Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, clients.NewStorageCache(store, testLogger())),
+		}
+
+		target2Started := make(chan struct{}, 1)
+		releaseTarget2 := make(chan struct{})
+		t.Cleanup(func() {
+			select {
+			case <-releaseTarget2:
+			default:
+				close(releaseTarget2)
+			}
+		})
+
+		svc := NewSyncService(&config.Config{}, sharedClients, store, testLogger(), map[string]ProviderFactory{
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return &syncTestProvider{
+					name:        "costco",
+					displayName: "Costco",
+					orders: []providers.Order{
+						syncTestOrder{
+							id:           "CST-RACE-1",
+							date:         today,
+							total:        10.00,
+							providerName: "Costco",
+							items:        []providers.OrderItem{syncTestItem{name: "Eggs", price: 10.00}},
+						},
+					},
+				}, nil
+			},
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				target2Started <- struct{}{}
+				select {
+				case <-releaseTarget2:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return &syncTestProvider{
+					name:        "walmart",
+					displayName: "Walmart",
+					orders: []providers.Order{
+						syncTestOrder{
+							id:           "WMT-RACE-1",
+							date:         today,
+							total:        12.00,
+							providerName: "Walmart",
+							items:        []providers.OrderItem{syncTestItem{name: "Milk", price: 12.00}},
+						},
+					},
+				}, nil
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		}))
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			assert.NoError(t, svc.Shutdown(ctx))
+		})
+
+		jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{
+			DryRun:       true,
+			NoCache:      true,
+			Verbose:      true,
+			LookbackDays: intPtr(7),
+			MaxOrders:    intPtr(10),
+		})
+		require.NoError(t, err)
+
+		// Poll aggressively from multiple goroutines while Target 2 is mid-flight.
+		stopPolling := make(chan struct{})
+		var pollWG sync.WaitGroup
+		var stopPollOnce sync.Once
+		stopAndJoinPollers := func() {
+			stopPollOnce.Do(func() { close(stopPolling) })
+			pollWG.Wait()
+		}
+		t.Cleanup(stopAndJoinPollers)
+		for range 4 {
+			pollWG.Add(1)
+			go func() {
+				defer pollWG.Done()
+				for {
+					select {
+					case <-stopPolling:
+						return
+					default:
+						snap, getErr := svc.GetSyncJob(jobID)
+						if getErr == nil && snap != nil && snap.MultiResult != nil {
+							// Mutate cloned slices to prove snapshot isolation under -race.
+							if len(snap.MultiResult.Targets) > 0 {
+								snap.MultiResult.Targets[0].FixHint = "mutated"
+								if snap.MultiResult.Targets[0].Result != nil && len(snap.MultiResult.Targets[0].Result.OrderReports) > 0 {
+									snap.MultiResult.Targets[0].Result.OrderReports[0].Reason = "mutated"
+								}
+							}
+						}
+						_ = svc.ListActiveSyncJobs()
+						_ = svc.ListAllSyncJobs()
+					}
+				}
+			}()
+		}
+
+		waitSignalWithJob(t, svc, jobID, target2Started, "walmart target 2")
+		// Mid-flight snapshot should show 1 completed target and Target 2 running.
+		mid, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, StatusRunning, mid.Status)
+		assert.Equal(t, 2, mid.Progress.TargetsTotal)
+		assert.Equal(t, 1, mid.Progress.TargetsCompleted)
+		require.NotNil(t, mid.MultiResult)
+		assert.Len(t, mid.MultiResult.Targets, 1)
+
+		close(releaseTarget2)
+		var final *SyncJob
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(jobID)
+			if getErr != nil {
+				return false
+			}
+			final = j
+			return j.Status == StatusCompleted || j.Status == StatusFailed
+		}, 5*time.Second, 10*time.Millisecond)
+
+		stopAndJoinPollers()
+
+		require.Equal(t, StatusCompleted, final.Status)
+		require.NotNil(t, final.MultiResult)
+		require.Len(t, final.MultiResult.Targets, 2)
+		assert.Equal(t, 2, final.MultiResult.TotalProcessed)
+		assert.Empty(t, final.MultiResult.Targets[0].FixHint, "caller mutations on cloned snapshot must not leak into stored job")
+		// NoCache=true must not persist items to SQLite.
+		cached, err := store.PeekCachedCategory("eggs")
+		require.NoError(t, err)
+		assert.Nil(t, cached)
+	})
+
+	t.Run("Monarch preflight failure marks StatusFailed without running targets", func(t *testing.T) {
+		badMonarchHTTP := &http.Client{
+			Transport: serviceTestRoundTripFunc(func(*http.Request) (*http.Response, error) {
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/json")
+				return &http.Response{
+					StatusCode: http.StatusUnauthorized,
+					Header:     hdr,
+					Body:       io.NopCloser(strings.NewReader(`{"errors":[{"message":"not authenticated"}]}`)),
+				}, nil
+			}),
+		}
+		badMonarch, err := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL:    "https://monarch.test",
+			HTTPClient: badMonarchHTTP,
+			Cookie:     "session_id=expired",
+		})
+		require.NoError(t, err)
+
+		factoryCalled := false
+		svc := NewSyncService(&config.Config{}, &clients.Clients{Monarch: badMonarch}, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				factoryCalled = true
+				return nil, nil
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true}, nil
+		}))
+
+		jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+		require.NoError(t, err)
+
+		var job *SyncJob
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(jobID)
+			if getErr != nil {
+				return false
+			}
+			job = j
+			return j.Status == StatusFailed || j.Status == StatusCompleted
+		}, 5*time.Second, 10*time.Millisecond)
+
+		assert.Equal(t, StatusFailed, job.Status)
+		require.ErrorIs(t, job.Error, appsync.ErrMonarchAuth)
+		assert.Nil(t, job.MultiResult)
+		assert.False(t, factoryCalled)
+	})
+
+	t.Run("partial target failure finishes StatusCompleted with FailedTargets=1 and honors FailFast", func(t *testing.T) {
+		mClient := newServiceTestMonarchClient(t, nil)
+		sharedClients := &clients.Clients{Monarch: mClient}
+
+		walmartCalls := 0
+		svc := NewSyncService(&config.Config{}, sharedClients, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return nil, errors.New("session expired (HTTP 401)")
+			},
+			"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				walmartCalls++
+				return &syncTestProvider{name: "walmart", displayName: "Walmart"}, nil
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		}))
+
+		// Default (FailFast=false): both targets run; costco fails with FixHint, walmart succeeds -> StatusCompleted.
+		jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+		require.NoError(t, err)
+
+		var job *SyncJob
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(jobID)
+			if getErr != nil {
+				return false
+			}
+			job = j
+			return j.Status == StatusCompleted || j.Status == StatusFailed
+		}, 5*time.Second, 10*time.Millisecond)
+
+		require.Equal(t, StatusCompleted, job.Status)
+		require.NotNil(t, job.MultiResult)
+		assert.Equal(t, 1, job.MultiResult.FailedTargets)
+		require.Len(t, job.MultiResult.Targets, 2)
+		require.Error(t, job.MultiResult.Targets[0].Err)
+		assert.Equal(t, "itemize connect costco", job.MultiResult.Targets[0].FixHint)
+		assert.NoError(t, job.MultiResult.Targets[1].Err)
+		assert.Equal(t, 1, walmartCalls)
+
+		// Wait for provider locks to release before next run.
+		require.Eventually(t, func() bool {
+			if !svc.tryLockProvider("costco") {
+				return false
+			}
+			svc.unlockProvider("costco")
+			return true
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// FailFast=true: stops after costco error without invoking walmart.
+		ffJobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true, FailFast: true})
+		require.NoError(t, err)
+
+		var ffJob *SyncJob
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(ffJobID)
+			if getErr != nil {
+				return false
+			}
+			ffJob = j
+			return j.Status == StatusCompleted || j.Status == StatusFailed
+		}, 5*time.Second, 10*time.Millisecond)
+
+		require.Equal(t, StatusCompleted, ffJob.Status)
+		require.NotNil(t, ffJob.MultiResult)
+		assert.Equal(t, 1, ffJob.MultiResult.FailedTargets)
+		assert.Len(t, ffJob.MultiResult.Targets, 1)
+		assert.Equal(t, 1, walmartCalls, "FailFast must not invoke walmart after costco fails")
+	})
+}
+
+func TestCloneSyncJob_DeepCopiesNestedReportsAndMultiRequest(t *testing.T) {
+	now := time.Now().UTC()
+	orig := &SyncJob{
+		ID:          "all-clone",
+		Provider:    "all",
+		Status:      StatusCompleted,
+		StartedAt:   now,
+		CompletedAt: &now,
+		MultiRequest: &MultiSyncRequest{
+			Providers:    []string{"costco"},
+			Exclude:      []string{"walmart"},
+			LookbackDays: intPtr(7),
+			MaxOrders:    intPtr(5),
+		},
+		MultiResult: &appsync.MultiRunResult{
+			Skipped: []targets.SkippedTarget{{Provider: "homedepot", Reason: targets.SkipNotConfigured}},
+			Targets: []appsync.TargetRunResult{
+				{
+					Target: targets.Target{Provider: "amazon", Account: "wife"},
+					Result: &appsync.Result{
+						Errors:         []error{errors.New("e1")},
+						NonOrderErrors: []error{errors.New("ne1")},
+						OrderReports: []appsync.OrderReport{
+							{
+								OrderID:    "ORD-1",
+								GroupItems: []string{"Item A"},
+								Splits: []appsync.SplitReport{
+									{
+										CategoryName: "Groceries",
+										Items:        []appsync.ItemReport{{Name: "Milk", Price: 5}},
+									},
+								},
+								Refunds: []appsync.OrderReport{
+									{
+										OrderID:    "ORD-1-REF",
+										GroupItems: []string{"Refund A"},
+										Splits: []appsync.SplitReport{
+											{
+												CategoryName: "Groceries",
+												Items:        []appsync.ItemReport{{Name: "Milk", Price: 5}},
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	cp := cloneSyncJob(orig)
+	require.NotNil(t, cp)
+	assert.Nil(t, cloneSyncJob(nil))
+
+	// Mutate every cloned slice/pointer and verify original stays intact.
+	cp.MultiRequest.Providers[0] = "mutated"
+	cp.MultiRequest.Exclude[0] = "mutated"
+	*cp.MultiRequest.LookbackDays = 99
+	*cp.MultiRequest.MaxOrders = 99
+	cp.MultiResult.Skipped[0].Provider = "mutated"
+	cp.MultiResult.Targets[0].Result.Errors[0] = errors.New("mutated")
+	cp.MultiResult.Targets[0].Result.NonOrderErrors[0] = errors.New("mutated")
+	cp.MultiResult.Targets[0].Result.OrderReports[0].GroupItems[0] = "mutated"
+	cp.MultiResult.Targets[0].Result.OrderReports[0].Splits[0].Items[0].Name = "mutated"
+	cp.MultiResult.Targets[0].Result.OrderReports[0].Refunds[0].GroupItems[0] = "mutated"
+	cp.MultiResult.Targets[0].Result.OrderReports[0].Refunds[0].Splits[0].Items[0].Name = "mutated"
+
+	assert.Equal(t, "costco", orig.MultiRequest.Providers[0])
+	assert.Equal(t, "walmart", orig.MultiRequest.Exclude[0])
+	assert.Equal(t, 7, *orig.MultiRequest.LookbackDays)
+	assert.Equal(t, 5, *orig.MultiRequest.MaxOrders)
+	assert.Equal(t, "homedepot", orig.MultiResult.Skipped[0].Provider)
+	assert.Equal(t, "e1", orig.MultiResult.Targets[0].Result.Errors[0].Error())
+	assert.Equal(t, "ne1", orig.MultiResult.Targets[0].Result.NonOrderErrors[0].Error())
+	assert.Equal(t, "Item A", orig.MultiResult.Targets[0].Result.OrderReports[0].GroupItems[0])
+	assert.Equal(t, "Milk", orig.MultiResult.Targets[0].Result.OrderReports[0].Splits[0].Items[0].Name)
+	assert.Equal(t, "Refund A", orig.MultiResult.Targets[0].Result.OrderReports[0].Refunds[0].GroupItems[0])
+	assert.Equal(t, "Milk", orig.MultiResult.Targets[0].Result.OrderReports[0].Refunds[0].Splits[0].Items[0].Name)
+}
+
+func waitSignalWithJob(t *testing.T, svc *SyncService, jobID string, ch <-chan struct{}, label string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		if svc != nil && jobID != "" {
+			if j, err := svc.GetSyncJob(jobID); err == nil {
+				t.Fatalf("timed out waiting for %s (job=%s status=%s err=%v)", label, jobID, j.Status, j.Error)
+			}
+		}
+		t.Fatalf("timed out waiting for %s", label)
+	}
+}
+
+func TestSyncService_AllocateJobIDMonotonicAndDisjointDryRunsNeverCollide(t *testing.T) {
+	t.Run("allocateJobIDLocked stays strictly monotonic even if wall clock steps backwards", func(t *testing.T) {
+		svc := NewSyncService(nil, nil, nil, nil, nil)
+		future := time.Now().Add(time.Hour).UnixNano()
+
+		svc.jobsMutex.Lock()
+		svc.lastJobIDNano = future
+		id1 := svc.allocateJobIDLocked("all")
+		id2 := svc.allocateJobIDLocked("all")
+		svc.jobsMutex.Unlock()
+
+		assert.NotEqual(t, id1, id2)
+		assert.Equal(t, future+2, svc.lastJobIDNano)
+	})
+
+	t.Run("concurrent disjoint dry-run multi-syncs get distinct job IDs and Shutdown drains both cleanly", func(t *testing.T) {
+		mClient := newServiceTestMonarchClient(t, nil)
+		costcoStarted := make(chan struct{}, 1)
+		walmartStarted := make(chan struct{}, 1)
+
+		svc := NewSyncService(&config.Config{}, &clients.Clients{Monarch: mClient}, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				costcoStarted <- struct{}{}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				walmartStarted <- struct{}{}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		}))
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = svc.Shutdown(ctx)
+		})
+
+		// Force both calls onto the same synthetic wall-clock floor to prove monotonic separation.
+		svc.jobsMutex.Lock()
+		svc.lastJobIDNano = time.Now().Add(time.Hour).UnixNano()
+		svc.jobsMutex.Unlock()
+
+		var wg sync.WaitGroup
+		ids := make([]string, 2)
+		errs := make([]error, 2)
+		providersList := [][]string{{"costco"}, {"walmart"}}
+		for i := range 2 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				ids[idx], errs[idx] = svc.StartMultiSync(context.Background(), MultiSyncRequest{
+					Providers: providersList[idx],
+					DryRun:    true,
+				})
+			}(i)
+		}
+		wg.Wait()
+
+		require.NoError(t, errs[0])
+		require.NoError(t, errs[1])
+		assert.NotEqual(t, ids[0], ids[1])
+
+		waitSignalWithJob(t, svc, ids[0], costcoStarted, "costco dry-run")
+		waitSignalWithJob(t, svc, ids[1], walmartStarted, "walmart dry-run")
+
+		assert.Len(t, svc.ListActiveSyncJobs(), 2)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, svc.Shutdown(ctx))
+	})
+}
+
+type failingClaimsStorage struct {
+	storage.Repository
+}
+
+func (s *failingClaimsStorage) ListUnmatchedOrders(storage.UnmatchedFilter) ([]storage.UnmatchedOrder, error) {
+	return nil, errors.New("claims db read failed")
+}
+
+func TestSyncService_StartMultiSync_PreservesFetchedOrderCountOnPostFetchFailure(t *testing.T) {
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	mClient := newServiceTestMonarchClient(t, nil)
+	sharedClients := &clients.Clients{Monarch: mClient}
+
+	mockRepo := &failingClaimsStorage{Repository: storage.NewMockRepository()}
+	svc := NewSyncService(&config.Config{}, sharedClients, mockRepo, testLogger(), map[string]ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &syncTestProvider{
+				name:        "costco",
+				displayName: "Costco",
+				orders: []providers.Order{
+					syncTestOrder{id: "O1", date: today, total: 10, providerName: "Costco"},
+					syncTestOrder{id: "O2", date: today, total: 20, providerName: "Costco"},
+				},
+			}, nil
+		},
+	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasCostco: true}, nil
+	}))
+
+	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+	require.NoError(t, err)
+
+	var job *SyncJob
+	require.Eventually(t, func() bool {
+		j, getErr := svc.GetSyncJob(jobID)
+		if getErr != nil {
+			return false
+		}
+		job = j
+		return j.Status == StatusCompleted || j.Status == StatusFailed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, StatusCompleted, job.Status)
+	require.NotNil(t, job.MultiResult)
+	assert.Equal(t, 1, job.MultiResult.FailedTargets)
+	require.Len(t, job.MultiResult.Targets, 1)
+	assert.Nil(t, job.MultiResult.Targets[0].Result)
+	assert.Equal(t, 2, job.Progress.TotalOrders, "fetched order count must be preserved when target fails after FetchCallback")
+}
+
+func TestSyncService_StartMultiSync_UnconfiguredTargetDoesNotConflictWithActiveProviderLock(t *testing.T) {
+	mClient := newServiceTestMonarchClient(t, nil)
+	walmartStarted := make(chan struct{}, 1)
+	releaseWalmart := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-releaseWalmart:
+		default:
+			close(releaseWalmart)
+		}
+	})
+
+	svc := NewSyncService(&config.Config{}, &clients.Clients{Monarch: mClient}, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(ctx context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+			walmartStarted <- struct{}{}
+			select {
+			case <-releaseWalmart:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("stop walmart")
+		},
+	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasWalmart: false, WalmartDetail: "cookies missing"}, nil
+	}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
+
+	// Hold walmart lock via an active single-provider dry-run job.
+	walmartJobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, err)
+	waitSignalWithJob(t, svc, walmartJobID, walmartStarted, "walmart dry-run")
+
+	// Multi-sync explicitly targeting unconfigured walmart must not lock walmart
+	// (no 409 conflict) because RunMulti fails it immediately without calling the factory.
+	multiJobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{
+		Providers: []string{"walmart"},
+		DryRun:    true,
+	})
+	require.NoError(t, err)
+
+	var job *SyncJob
+	require.Eventually(t, func() bool {
+		j, getErr := svc.GetSyncJob(multiJobID)
+		if getErr != nil {
+			return false
+		}
+		job = j
+		return j.Status == StatusCompleted || j.Status == StatusFailed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, StatusCompleted, job.Status)
+	require.NotNil(t, job.MultiResult)
+	assert.Equal(t, 1, job.MultiResult.FailedTargets)
+	require.Len(t, job.MultiResult.Targets, 1)
+	require.Error(t, job.MultiResult.Targets[0].Err)
+	assert.Contains(t, job.MultiResult.Targets[0].Err.Error(), "cookies missing")
+	assert.Equal(t, "itemize connect walmart", job.MultiResult.Targets[0].FixHint)
+}
+
+func TestSyncService_StartMultiSync_CancelledRequestContextRollsBackLocksAndRegistersNoJob(t *testing.T) {
+	t.Run("pre-cancelled context returns immediately before discovery", func(t *testing.T) {
+		var discoverCalled atomic.Bool
+		svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), nil, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			discoverCalled.Store(true)
+			return targets.Discovery{HasCostco: true}, nil
+		}))
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, err := svc.StartMultiSync(ctx, MultiSyncRequest{DryRun: true})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.False(t, discoverCalled.Load())
+		assert.Empty(t, svc.ListAllSyncJobs())
+	})
+
+	t.Run("context cancelled during discovery rolls back provider and procguard locks", func(t *testing.T) {
+		dbPath := filepath.Join(t.TempDir(), "cancel_rollback.db")
+		ctx, cancel := context.WithCancel(context.Background())
+
+		svc := NewSyncService(&config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}, nil, nil, testLogger(), map[string]ProviderFactory{
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return nil, errors.New("should not run")
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			cancel()
+			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		}))
+
+		_, err := svc.StartMultiSync(ctx, MultiSyncRequest{DryRun: false})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, svc.ListAllSyncJobs())
+
+		// Both provider locks and the cross-process lock must be released.
+		require.True(t, svc.tryLockProvider("costco"))
+		svc.unlockProvider("costco")
+		require.True(t, svc.tryLockProvider("walmart"))
+		svc.unlockProvider("walmart")
+
+		g, lockErr := procguard.TryAcquire(dbPath, "sync")
+		require.NoError(t, lockErr)
+		g.Release()
+	})
+}
+
+func TestSyncService_SingleAndMultiSyncResolveSameOwner(t *testing.T) {
+	testenv.Isolate(t)
+
+	for _, tc := range []struct {
+		name      string
+		cfg       func() *config.Config
+		disc      targets.Discovery
+		wantOwner string
+	}{
+		{
+			name: "configured Amazon AccountName and AccountOwners agree across single and multi sync",
+			cfg: func() *config.Config {
+				c := &config.Config{}
+				c.Providers.Amazon.AccountName = "wife"
+				c.Providers.Amazon.Accounts = []string{"default", "wife"}
+				c.Providers.Amazon.AccountOwners = map[string]string{
+					"wife": "Shared",
+				}
+				return c
+			},
+			disc:      targets.Discovery{AmazonAccounts: []string{"", "wife"}},
+			wantOwner: "Shared",
+		},
+		{
+			name: "legacy Amazon default owner agrees across single and multi sync",
+			cfg: func() *config.Config {
+				c := &config.Config{}
+				c.Providers.Amazon.AccountOwners = map[string]string{
+					"default": "Shared",
+				}
+				return c
+			},
+			disc:      targets.Discovery{AmazonAccounts: []string{""}},
+			wantOwner: "Shared",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := storage.NewStorage(filepath.Join(t.TempDir(), "owner_parity.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+
+			mClient := newServiceTestMonarchClient(t, nil)
+			sharedClients := &clients.Clients{
+				Monarch:     mClient,
+				Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, clients.NewStorageCache(store, testLogger())),
+			}
+
+			svc := NewSyncService(tc.cfg(), sharedClients, store, testLogger(), map[string]ProviderFactory{
+				"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+					return &syncTestProvider{
+						name:        "amazon",
+						displayName: "Amazon (" + account + ")",
+					}, nil
+				},
+			}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+				return tc.disc, nil
+			}))
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_ = svc.Shutdown(ctx)
+			})
+
+			// Single-provider POST /api/sync path.
+			singleID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: true})
+			require.NoError(t, err)
+			var singleJob *SyncJob
+			require.Eventually(t, func() bool {
+				j, getErr := svc.GetSyncJob(singleID)
+				if getErr != nil {
+					return false
+				}
+				singleJob = j
+				return j.Status == StatusCompleted || j.Status == StatusFailed
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, StatusCompleted, singleJob.Status, "error=%v", singleJob.Error)
+			require.NotNil(t, singleJob.Result)
+			assert.Equal(t, tc.wantOwner, singleJob.Result.FetchSummary.Owner)
+
+			// Wait for amazon provider lock release before starting multi-sync.
+			require.Eventually(t, func() bool {
+				if !svc.tryLockProvider("amazon") {
+					return false
+				}
+				svc.unlockProvider("amazon")
+				return true
+			}, 2*time.Second, 10*time.Millisecond)
+
+			// Multi-provider POST /api/sync/all path.
+			multiID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+			require.NoError(t, err)
+			var multiJob *SyncJob
+			require.Eventually(t, func() bool {
+				j, getErr := svc.GetSyncJob(multiID)
+				if getErr != nil {
+					return false
+				}
+				multiJob = j
+				return j.Status == StatusCompleted || j.Status == StatusFailed
+			}, 5*time.Second, 10*time.Millisecond)
+			require.Equal(t, StatusCompleted, multiJob.Status, "error=%v", multiJob.Error)
+			require.NotNil(t, multiJob.MultiResult)
+			require.NotEmpty(t, multiJob.MultiResult.Targets)
+			for _, tr := range multiJob.MultiResult.Targets {
+				require.NotNil(t, tr.Result)
+				assert.Equal(t, singleJob.Result.FetchSummary.Owner, tr.Result.FetchSummary.Owner,
+					"POST /api/sync and POST /api/sync/all must resolve the same owner")
+			}
+		})
+	}
+}
+
+type blockingCompleteRunStorage struct {
+	storage.Repository
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingCompleteRunStorage) CompleteSyncRun(runID int64, ordersFound, processed, skipped, errCount int) error {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	<-s.release
+	return s.Repository.CompleteSyncRun(runID, ordersFound, processed, skipped, errCount)
+}
+
+func TestSyncService_StartMultiSync_CancelPreservesCompletedInFlightTargetAccounting(t *testing.T) {
+	testenv.Isolate(t)
+	baseStore, err := storage.NewStorage(filepath.Join(t.TempDir(), "cancel_accounting.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	enteredComplete := make(chan struct{}, 1)
+	releaseComplete := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseBarrier := func() {
+		releaseOnce.Do(func() { close(releaseComplete) })
+	}
+	store := &blockingCompleteRunStorage{
+		Repository: baseStore,
+		entered:    enteredComplete,
+		release:    releaseComplete,
+	}
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	mClient := newServiceTestMonarchClient(t, []map[string]any{
+		{
+			"id":       "tx-costco-cancel",
+			"amount":   -18.00,
+			"date":     today.Format("2006-01-02"),
+			"merchant": map[string]any{"id": "m-costco", "name": "Costco"},
+		},
+	})
+	sharedClients := &clients.Clients{
+		Monarch:     mClient,
+		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, clients.NewStorageCache(baseStore, testLogger())),
+	}
+
+	var walmartCalled atomic.Bool
+	svc := NewSyncService(&config.Config{}, sharedClients, store, testLogger(), map[string]ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &syncTestProvider{
+				name:        "costco",
+				displayName: "Costco",
+				orders: []providers.Order{
+					syncTestOrder{
+						id:           "CST-CANCEL-1",
+						date:         today,
+						total:        18.00,
+						providerName: "Costco",
+						items:        []providers.OrderItem{syncTestItem{name: "Coffee", price: 18.00}},
+					},
+				},
+			}, nil
+		},
+		"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			walmartCalled.Store(true)
+			return &syncTestProvider{name: "walmart", displayName: "Walmart"}, nil
+		},
+	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+	}))
+	// Registered after baseStore.Close() so LIFO cleanup releases the barrier and
+	// drains the worker before SQLite closes even on early assertion failure.
+	t.Cleanup(func() {
+		releaseBarrier()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = svc.Shutdown(shutdownCtx)
+	})
+
+	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+	require.NoError(t, err)
+
+	// Wait until Costco has already processed its order and entered CompleteSyncRun,
+	// then cancel the job while Costco's run is finishing.
+	waitSignalWithJob(t, svc, jobID, enteredComplete, "costco CompleteSyncRun")
+	require.NoError(t, svc.CancelSync(jobID))
+
+	cancelledSnap, err := svc.GetSyncJob(jobID)
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelled, cancelledSnap.Status)
+	assert.Equal(t, "cancelled", cancelledSnap.Progress.CurrentPhase)
+
+	// Allow Costco's CompleteSyncRun to return and wait for the worker to drain.
+	releaseBarrier()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, svc.Shutdown(ctx))
+
+	final, err := svc.GetSyncJob(jobID)
+	require.NoError(t, err)
+	assert.Equal(t, StatusCancelled, final.Status, "terminal cancelled status must stay frozen")
+	assert.Equal(t, "cancelled", final.Progress.CurrentPhase, "terminal cancelled phase must stay frozen")
+	assert.Equal(t, cancelledSnap.CompletedAt, final.CompletedAt)
+
+	require.NotNil(t, final.MultiResult)
+	require.Len(t, final.MultiResult.Targets, 1, "completed in-flight target must still be recorded after cancel")
+	assert.Equal(t, "costco", final.MultiResult.Targets[0].Target.Provider)
+	require.NotNil(t, final.MultiResult.Targets[0].Result)
+	assert.Positive(t, final.MultiResult.Targets[0].Result.RunID)
+	assert.Equal(t, 1, final.MultiResult.Targets[0].Result.ProcessedCount)
+	assert.Equal(t, 1, final.MultiResult.TotalProcessed)
+	assert.False(t, walmartCalled.Load(), "subsequent target must not run after cancellation")
+}
+
+func TestSyncService_StartMultiSync_WithFixHintForErrorOverridesDefaultHint(t *testing.T) {
+	mClient := newServiceTestMonarchClient(t, nil)
+	svc := NewSyncService(&config.Config{}, &clients.Clients{Monarch: mClient}, nil, testLogger(), map[string]ProviderFactory{
+		"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return nil, errors.New("session expired (HTTP 401)")
+		},
+	},
+		WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		}),
+		WithFixHintForError(func(target targets.Target, err error) string {
+			if target.Provider == targets.ProviderWalmart && strings.Contains(err.Error(), "401") {
+				return "custom walmart remediation"
+			}
+			return ""
+		}),
+	)
+
+	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+	require.NoError(t, err)
+
+	var job *SyncJob
+	require.Eventually(t, func() bool {
+		j, getErr := svc.GetSyncJob(jobID)
+		if getErr != nil {
+			return false
+		}
+		job = j
+		return j.Status == StatusCompleted || j.Status == StatusFailed
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, StatusCompleted, job.Status)
+	require.NotNil(t, job.MultiResult)
+	require.Len(t, job.MultiResult.Targets, 1)
+	assert.Equal(t, "custom walmart remediation", job.MultiResult.Targets[0].FixHint)
 }

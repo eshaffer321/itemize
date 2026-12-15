@@ -158,10 +158,7 @@ type SkippedTargetJSON struct {
 }
 
 // PreflightJSON captures upfront Monarch validation results.
-type PreflightJSON struct {
-	TotalCategories    int `json:"total_categories"`
-	EligibleCategories int `json:"eligible_categories"`
-}
+type PreflightJSON = sync.PreflightSummary
 
 // MultiSyncCountsJSON aggregates counts across all targets in `itemize sync -json`.
 type MultiSyncCountsJSON struct {
@@ -726,11 +723,9 @@ func buildMultiSyncJSONOutput(
 
 	out.ReviewThreshold = sync.EffectiveReviewThreshold(res.ReviewThreshold)
 	out.Quit = res.Quit
-	if res.Preflight.TotalCategories > 0 || res.Preflight.EligibleCategories > 0 {
-		out.Preflight = &PreflightJSON{
-			TotalCategories:    res.Preflight.TotalCategories,
-			EligibleCategories: res.Preflight.EligibleCategories,
-		}
+	if res.Preflight.HasData() {
+		pf := res.Preflight
+		out.Preflight = &pf
 	}
 	out.Categorization = res.Sources
 
@@ -765,7 +760,7 @@ func buildMultiSyncJSONOutput(
 			LookbackDays: tr.Target.LookbackDays,
 			MaxOrders:    tr.Target.MaxOrders,
 			DurationMs:   tr.Duration.Milliseconds(),
-			OK:           tr.Err == nil && (tr.Result == nil || tr.Result.ErrorCount == 0),
+			OK:           tr.OK(),
 			Orders:       []sync.FormattedOrderReport{},
 			Errors:       []string{},
 		}

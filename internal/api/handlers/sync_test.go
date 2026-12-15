@@ -23,6 +23,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
@@ -1117,4 +1118,277 @@ func TestSyncHandler_NoCacheEndToEndAndRunIDLinkage(t *testing.T) {
 	assert.Equal(t, res.RunID, runResp.ID)
 	assert.Equal(t, "Costco", runResp.Provider)
 	assert.True(t, runResp.DryRun)
+}
+
+func TestSyncHandler_StartMultiSync_ValidationErrorsAndEmptyBody(t *testing.T) {
+	started := make(chan struct{}, 2)
+	svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			started <- struct{}{}
+			return nil, errors.New("intentional stop")
+		},
+	}, service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasCostco: true}, nil
+	}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		assert.NoError(t, svc.Shutdown(ctx))
+	})
+	h := NewSyncHandler(svc)
+
+	t.Run("rejects non-JSON Content-Type with 415", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/sync/all", bytes.NewBufferString(`{"dry_run":true}`))
+		req.Header.Set("Content-Type", "text/plain")
+		rec := httptest.NewRecorder()
+		h.StartMultiSync(rec, req)
+		assert.Equal(t, http.StatusUnsupportedMediaType, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeUnsupportedMediaType, apiErr.Code)
+		assert.Empty(t, svc.ListAllSyncJobs())
+	})
+
+	t.Run("rejects oversized body with 413", func(t *testing.T) {
+		large := `{"providers":["` + strings.Repeat("a", 2<<20) + `"]}`
+		req := httptest.NewRequest(http.MethodPost, "/api/sync/all", bytes.NewBufferString(large))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.StartMultiSync(rec, req)
+		assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+	})
+
+	t.Run("rejects invalid JSON, bounds, filters, and zero runnable targets with 400", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"malformed JSON", `{not-json`},
+			{"unknown field", `{"provider":"all"}`},
+			{"trailing token", `{"dry_run":true} extra`},
+			{"zero lookback_days", `{"lookback_days":0}`},
+			{"negative lookback_days", `{"lookback_days":-1}`},
+			{"excessive lookback_days", `{"lookback_days":366}`},
+			{"negative max_orders", `{"max_orders":-1}`},
+			{"excessive max_orders", `{"max_orders":1001}`},
+			{"unknown target", `{"providers":["unknown"]}`},
+			{"core target rejected", `{"providers":["monarch"]}`},
+			{"invalid account", `{"providers":["amazon:../bad"]}`},
+			{"blank provider entry", `{"providers":[""]}`},
+			{"comma-only provider entry", `{"providers":[","]}`},
+			{"embedded comma provider entry", `{"providers":["costco,walmart"]}`},
+			{"comma-only exclude entry", `{"exclude":[","]}`},
+			{"zero runnable targets", `{"exclude":["costco"]}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/api/sync/all", bytes.NewBufferString(tc.body))
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				h.StartMultiSync(rec, req)
+				assert.Equal(t, http.StatusBadRequest, rec.Code)
+				var apiErr dto.APIError
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+				assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+			})
+		}
+	})
+
+	t.Run("returns 503 when target discovery is unconfigured and 500 when discovery errors", func(t *testing.T) {
+		noDisc := NewSyncHandler(service.NewSyncService(&config.Config{}, nil, nil, nil, nil))
+		req := httptest.NewRequest(http.MethodPost, "/api/sync/all", bytes.NewBufferString(`{"dry_run":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		noDisc.StartMultiSync(rec, req)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+
+		errDisc := NewSyncHandler(service.NewSyncService(&config.Config{}, nil, nil, nil, nil,
+			service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+				return targets.Discovery{}, errors.New("boom")
+			}),
+		))
+		req2 := httptest.NewRequest(http.MethodPost, "/api/sync/all", bytes.NewBufferString(`{"dry_run":true}`))
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		errDisc.StartMultiSync(rec2, req2)
+		assert.Equal(t, http.StatusInternalServerError, rec2.Code)
+	})
+
+	t.Run("accepts empty JSON body and returns 202 with provider all", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/api/sync/all", nil)
+		req.Header.Set("Content-Type", "application/json; charset=utf-8")
+		rec := httptest.NewRecorder()
+		h.StartMultiSync(rec, req)
+		require.Equal(t, http.StatusAccepted, rec.Code)
+
+		var startResp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&startResp))
+		assert.True(t, strings.HasPrefix(startResp.JobID, "all-"))
+		assert.Equal(t, "all", startResp.Provider)
+		assert.Empty(t, startResp.Account)
+		assert.Equal(t, "pending", startResp.Status)
+
+		// Job fails at preflight (nil clients) and finishes quickly.
+		require.Eventually(t, func() bool {
+			j, getErr := svc.GetSyncJob(startResp.JobID)
+			return getErr == nil && j.Status == service.StatusFailed
+		}, 2*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("returns 503 when service is shutting down", func(t *testing.T) {
+		shutSvc := service.NewSyncService(&config.Config{}, nil, nil, nil, nil,
+			service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+				return targets.Discovery{HasCostco: true}, nil
+			}),
+		)
+		require.NoError(t, shutSvc.Shutdown(context.Background()))
+
+		shutH := NewSyncHandler(shutSvc)
+		req := httptest.NewRequest(http.MethodPost, "/api/sync/all", bytes.NewBufferString(`{"dry_run":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		shutH.StartMultiSync(rec, req)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+}
+
+func TestSyncHandler_ToMultiSyncResultResponseProjection(t *testing.T) {
+	t.Run("single-provider job omits multi_result and multi-target progress fields", func(t *testing.T) {
+		resp := toSyncJobResponse(&service.SyncJob{
+			ID:        "costco-1",
+			Provider:  "costco",
+			Status:    service.StatusRunning,
+			StartedAt: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+			Progress: service.SyncProgress{
+				CurrentPhase: "fetching_orders",
+				LastUpdate:   time.Date(2026, 12, 15, 10, 0, 1, 0, time.UTC),
+			},
+		})
+		raw, err := json.Marshal(resp)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), `"multi_result"`)
+		assert.NotContains(t, string(raw), `"targets_total"`)
+		assert.NotContains(t, string(raw), `"targets_completed"`)
+		assert.NotContains(t, string(raw), `"current_target"`)
+	})
+
+	t.Run("projects full multi_result with empty slices as [] and redacts secrets and home paths", func(t *testing.T) {
+		job := &service.SyncJob{
+			ID:        "all-1",
+			Provider:  "all",
+			Status:    service.StatusCompleted,
+			Request:   service.SyncRequest{Provider: "all", DryRun: true},
+			StartedAt: time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+			Progress: service.SyncProgress{
+				CurrentPhase:     "completed",
+				TargetsTotal:     2,
+				TargetsCompleted: 2,
+				LastUpdate:       time.Date(2026, 12, 15, 10, 0, 5, 0, time.UTC),
+			},
+			MultiResult: &appsync.MultiRunResult{
+				Preflight:            appsync.PreflightSummary{TotalCategories: 40, EligibleCategories: 32},
+				TotalProcessed:       3,
+				TotalPending:         1,
+				TotalUnmatched:       1,
+				TotalSkipped:         2,
+				TotalOrderErrors:     1,
+				TotalRefundProcessed: 1,
+				TotalRefundSkipped:   2,
+				FailedTargets:        1,
+				Sources:              appsync.SourceCounts{Rules: 1, Cache: 2, LLM: 3, LowConfidence: 1},
+				ReviewThreshold:      0.75,
+				Targets: []appsync.TargetRunResult{
+					{
+						Target: targets.Target{
+							Provider:    "costco",
+							DisplayName: "Costco",
+						},
+						Result: &appsync.Result{
+							RunID:          99,
+							ProcessedCount: 3,
+						},
+						Duration: 250 * time.Millisecond,
+					},
+					{
+						Target: targets.Target{
+							Provider:    "amazon",
+							Account:     "wife",
+							DisplayName: "Amazon (wife)",
+						},
+						Err:      errors.New("cookie rejected with session_id=supersecret at /Users/alice/.amazon-go/cookies-wife.json"),
+						FixHint:  `itemize amazon setup -account wife -cookie-file "/Users/alice/secret/cookies.json"`,
+						Duration: 120 * time.Millisecond,
+					},
+				},
+				Skipped: []targets.SkippedTarget{
+					{
+						Provider:    "homedepot",
+						DisplayName: "Home Depot",
+						Reason:      targets.SkipNotConfigured,
+						Detail:      "/Users/alice/.homedepot-api/cookies.json not found",
+					},
+				},
+			},
+		}
+
+		resp := toSyncJobResponse(job)
+		assert.True(t, resp.DryRun)
+		assert.Equal(t, 2, resp.Progress.TargetsTotal)
+		assert.Equal(t, 2, resp.Progress.TargetsCompleted)
+		require.NotNil(t, resp.MultiResult)
+
+		mr := resp.MultiResult
+		require.NotNil(t, mr.Preflight)
+		assert.Equal(t, 40, mr.Preflight.TotalCategories)
+		assert.Equal(t, 32, mr.Preflight.EligibleCategories)
+		assert.Equal(t, 3, mr.TotalProcessed)
+		assert.Equal(t, 1, mr.TotalPending)
+		assert.Equal(t, 1, mr.TotalUnmatched)
+		assert.Equal(t, 2, mr.TotalSkipped)
+		assert.Equal(t, 1, mr.TotalOrderErrors)
+		assert.Equal(t, 1, mr.TotalRefundProcessed)
+		assert.Equal(t, 2, mr.TotalRefundSkipped)
+		assert.Equal(t, 1, mr.FailedTargets)
+		assert.Equal(t, 0.75, mr.ReviewThreshold)
+
+		require.Len(t, mr.Targets, 2)
+		assert.Equal(t, "costco", mr.Targets[0].Provider)
+		assert.Equal(t, int64(99), mr.Targets[0].RunID)
+		assert.Equal(t, int64(250), mr.Targets[0].DurationMs)
+		assert.True(t, mr.Targets[0].OK)
+		require.NotNil(t, mr.Targets[0].Result)
+		assert.Equal(t, 3, mr.Targets[0].Result.ProcessedCount)
+
+		assert.Equal(t, "amazon", mr.Targets[1].Provider)
+		assert.Equal(t, "wife", mr.Targets[1].Account)
+		assert.Equal(t, "Amazon (wife)", mr.Targets[1].DisplayName)
+		assert.False(t, mr.Targets[1].OK)
+		assert.NotContains(t, mr.Targets[1].Error, "supersecret")
+		assert.NotContains(t, mr.Targets[1].Error, "/Users/alice")
+		assert.NotContains(t, mr.Targets[1].FixHint, "/Users/alice")
+		assert.Contains(t, mr.Targets[1].FixHint, "itemize amazon setup -account wife")
+
+		require.Len(t, mr.SkippedTargets, 1)
+		assert.Equal(t, "homedepot", mr.SkippedTargets[0].Provider)
+		assert.Equal(t, targets.SkipNotConfigured, mr.SkippedTargets[0].Reason)
+		assert.NotContains(t, mr.SkippedTargets[0].Detail, "/Users/alice")
+	})
+
+	t.Run("zero preflight omitted and empty targets/skipped serialize as []", func(t *testing.T) {
+		resp := toSyncJobResponse(&service.SyncJob{
+			ID:          "all-empty",
+			Provider:    "all",
+			Status:      service.StatusCompleted,
+			StartedAt:   time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC),
+			MultiResult: &appsync.MultiRunResult{},
+		})
+		raw, err := json.Marshal(resp)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), `"preflight"`)
+		assert.Contains(t, string(raw), `"targets":[]`)
+		assert.Contains(t, string(raw), `"skipped_targets":[]`)
+	})
 }
