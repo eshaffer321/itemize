@@ -96,7 +96,7 @@ func TestRecordSuccessWithResult_PendingTransactionIsProvisional(t *testing.T) {
 		MonarchNotes: "Auto Maintenance:\n- Air filter $25.75",
 	}
 
-	orch.recordSuccessWithResult(order, transaction, nil, 1, false, result, nil)
+	orch.recordSuccessWithResult(order, transaction, nil, false, result, nil)
 
 	record, err := store.GetRecord(order.GetID())
 	require.NoError(t, err)
@@ -674,7 +674,7 @@ func TestProcessOrder_ReconcilesLowConfidenceAndPreservesTags(t *testing.T) {
 			providerName: "Amazon",
 			items:        []providers.OrderItem{&mockOrderItem{name: "Mystery Box", price: 25.75, quantity: 1}},
 		}
-		orch.recordSuccessWithResult(orderWithItems, pendingTx, nil, 1, false, &handlers.ProcessResult{
+		orch.recordSuccessWithResult(orderWithItems, pendingTx, nil, false, &handlers.ProcessResult{
 			Processed:        true,
 			Transaction:      pendingTx,
 			CategoryID:       "misc",
@@ -996,7 +996,7 @@ func TestReviewFindings_ReconciliationEdgeCases(t *testing.T) {
 			items:        []providers.OrderItem{&mockOrderItem{name: "Weird Widget", price: 18.00, quantity: 1}},
 		}
 		pendingTx := &monarch.Transaction{ID: "pending-unmapped", Amount: -18.00, Pending: true}
-		orch.recordSuccessWithResult(orderWithItems, pendingTx, nil, 1, false, &handlers.ProcessResult{
+		orch.recordSuccessWithResult(orderWithItems, pendingTx, nil, false, &handlers.ProcessResult{
 			Processed:        true,
 			Transaction:      pendingTx,
 			CategoryID:       "",

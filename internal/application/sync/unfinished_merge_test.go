@@ -285,7 +285,7 @@ func TestSaveRecord_KeepsUnfinishedMergeWithoutReadingIt(t *testing.T) {
 	for name, save := range map[string]func(){
 		"failure": func() { e.orch.recordError(e.order, "again", nil, nil) },
 		"pending": func() { e.orch.recordPending(e.order, "awaiting posting") },
-		"dry run": func() { e.orch.recordSuccessWithResult(e.order, e.txSvc.txns["t50"], nil, 0, true, nil, nil) },
+		"dry run": func() { e.orch.recordSuccessWithResult(e.order, e.txSvc.txns["t50"], nil, true, nil, nil) },
 	} {
 		save()
 		_, info := e.record(t)

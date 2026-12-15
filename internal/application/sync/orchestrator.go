@@ -96,7 +96,7 @@ func (o *Orchestrator) handleResult(
 	}
 	if result.Processed {
 		// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
-		saved := o.recordSuccessWithResult(order, result.Transaction, result.Splits, 0, opts.DryRun, result, nil)
+		saved := o.recordSuccessWithResult(order, result.Transaction, result.Splits, opts.DryRun, result, nil)
 		if saved && !opts.DryRun {
 			txID := ""
 			if result.Transaction != nil {

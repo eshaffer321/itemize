@@ -140,5 +140,4 @@ own: the orchestrator sends every order that isn't Walmart or Amazon to `SimpleH
 - `docs/providers.md`: retailer sign-in, and where each login is saved
 - `docs/testing.md`, `docs/logging.md`, `docs/troubleshooting.md`
 - Retailer quirks: `docs/walmart-multi-delivery.md`, `docs/homedepot-specifics.md`
-- Historical design notes, skip unless asked: `docs/design-*.md`, `docs/decisions-api-evaluation.md`,
-  `docs/LOGGER_ROLLOUT.md`, `docs/*-logger-injection.md`
+- Historical design notes, skip unless asked: `docs/design-*.md`, `docs/decisions-api-evaluation.md`

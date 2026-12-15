@@ -215,6 +215,33 @@ func TestOrdersHandler_Get(t *testing.T) {
 		assert.Len(t, response.Splits, 1)
 	})
 
+	t.Run("does not report a match confidence", func(t *testing.T) {
+		// Nothing computes a match confidence, so the order response must not
+		// carry one, even when a stored row has a stale value.
+		repo := storage.NewMockRepository()
+		repo.AddRecord(&storage.ProcessingRecord{
+			OrderID:         "ORDER-CONF",
+			Provider:        "walmart",
+			OrderDate:       time.Date(2024, 1, 15, 0, 0, 0, 0, time.UTC),
+			ProcessedAt:     time.Date(2024, 1, 16, 10, 30, 0, 0, time.UTC),
+			Status:          "success",
+			MatchConfidence: 1.0,
+		})
+
+		handler := handlers.NewOrdersHandler(repo)
+		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-CONF", nil)
+		req = req.WithContext(setChiURLParam(req.Context(), "id", "ORDER-CONF"))
+		rec := httptest.NewRecorder()
+
+		handler.Get(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var raw map[string]json.RawMessage
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&raw))
+		assert.Contains(t, raw, "order_id")
+		assert.NotContains(t, raw, "match_confidence")
+	})
+
 	t.Run("returns 404 for non-existent order", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		handler := handlers.NewOrdersHandler(repo)

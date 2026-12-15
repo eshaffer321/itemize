@@ -128,7 +128,6 @@ func toOrderResponse(record *storage.ProcessingRecord) dto.OrderResponse {
 		ErrorMessage:      httpsec.SanitizeDiagnosticText(record.ErrorMessage),
 		ItemCount:         record.ItemCount,
 		SplitCount:        record.SplitCount,
-		MatchConfidence:   record.MatchConfidence,
 		DryRun:            record.DryRun,
 		CategoryID:        record.CategoryID,
 		CategoryName:      record.CategoryName,
