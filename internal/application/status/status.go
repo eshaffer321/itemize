@@ -111,6 +111,14 @@ func FormatDate(t time.Time) string {
 	return t.Format("2006-01-02")
 }
 
+// FormatRFC3339UTC formats a non-zero time as UTC RFC3339, returning "" for zero values.
+func FormatRFC3339UTC(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
 // FormatOrderSummaries converts OrderSummary rows into their shared JSON wire
 // representation, letting CLI and HTTP callers supply their own ProcessedAt
 // timestamp layout and optional Reason transformation.

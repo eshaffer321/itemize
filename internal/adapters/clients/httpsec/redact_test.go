@@ -163,4 +163,19 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 		assert.Equal(t, `token='[redacted]'`, RedactKVSecrets(`token=''`, false))
 		assert.Equal(t, `token='...'`, RedactKVSecrets(`token='...'`, true))
 	})
+
+	t.Run("HasHomePath and RedactHomePathsAsToken redact spaced usernames, Windows paths, and tilde paths", func(t *testing.T) {
+		assert.False(t, HasHomePath(""))
+		assert.False(t, HasHomePath("retry in ~5 days at https://proxy.example.com/home/v1"))
+		assert.True(t, HasHomePath("/Users/John Doe/.itemize/db.sqlite"))
+		assert.True(t, HasHomePath("~/.walmart-api/cookies.json"))
+		assert.True(t, HasHomePath(`C:\Users\Alice Smith\.amazon-go\cookies.json`))
+
+		assert.Equal(t, "", RedactHomePathsAsToken("", "[path]"))
+		assert.Equal(t, "retry in ~5 days", RedactHomePathsAsToken("retry in ~5 days", "[path]"))
+
+		in := `open /Users/John Doe/.itemize/cookies.json and /home/alice/.itemize/owners.yaml and ~/.walmart-api/cookies.json and C:\Users\Alice Smith\.amazon-go\cookies.json and /Users/erick failed`
+		got := RedactHomePathsAsToken(in, "[path]")
+		assert.Equal(t, "open [path] and [path] and [path] and [path] and [path] failed", got)
+	})
 }

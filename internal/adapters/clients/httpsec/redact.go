@@ -32,6 +32,9 @@ var (
 	diagUnixHomePattern          = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{=:,;])/(?:Users|home)/[^/\s"'` + "`" + `,;:\)\]}]+`)
 	diagWindowsHomeSpacedPattern = regexp.MustCompile(`(?i)(^|[\s"'` + "`" + `(\[{=:,;])[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s"'` + "`" + `,;:\)\]}·]+(?: [^\\/\s"'` + "`" + `,;:\)\]}·]+){1,3}(\\\\|\\|/)`)
 	diagWindowsHomePattern       = regexp.MustCompile(`(?i)(^|[\s"'` + "`" + `(\[{=:,;])[A-Z]:(?:\\\\|\\|/)Users(?:\\\\|\\|/)[^\\/\s"'` + "`" + `,;:\)\]}]+`)
+	// Matches tilde-rooted paths through the end of the path token so callers
+	// such as Sentry telemetry can replace the entire path (including filename).
+	diagTildePathPattern = regexp.MustCompile(`(^|[\s"'` + "`" + `(\[{=:,;])~(?:\\\\|\\|/)[^\s"'` + "`" + `,;:\)\]}]+`)
 )
 
 // ShortenHomePath replaces the current user's home directory prefix on a single
@@ -162,29 +165,93 @@ func isPlaceholderSecret(val string) bool {
 	return false
 }
 
+// HasHomePath reports whether s contains a home-rooted filesystem path
+// (tilde-prefixed, current os.UserHomeDir, or Unix/Windows user home directory,
+// including spaced usernames). Shared by diagnostic and telemetry scrubbing.
+func HasHomePath(s string) bool {
+	if s == "" {
+		return false
+	}
+	return diagTildePathPattern.MatchString(s) || redactHomePathsWith(s, "~") != s
+}
+
+// RedactHomePathsAsToken replaces home-rooted paths (including spaced usernames,
+// Windows paths, current user's home dir, and ~/... paths plus their relative
+// subpaths) with token (for example, "[path]" in Sentry telemetry).
+func RedactHomePathsAsToken(s, token string) string {
+	if s == "" {
+		return ""
+	}
+	// Replace existing ~/... paths first so prose tildes like "~5 days" stay intact.
+	out := diagTildePathPattern.ReplaceAllString(s, "$1"+token)
+	// Normalize Unix/Windows/current-user home prefixes directly to token.
+	out = redactHomePathsWith(out, token)
+	// Strip any relative subpath immediately following token + path separator.
+	return stripTokenPathTail(out, token)
+}
+
 func redactHomePaths(s string) string {
+	return redactHomePathsWith(s, "~")
+}
+
+func redactHomePathsWith(s, replacement string) string {
 	out := s
 	if homeDir, err := os.UserHomeDir(); err == nil {
 		homeDir = filepath.Clean(strings.TrimSpace(homeDir))
 		if homeDir != "" && homeDir != "/" && homeDir != "." {
-			out = replacePathPrefix(out, homeDir)
+			out = replacePathPrefix(out, homeDir, replacement)
 			if strings.Contains(homeDir, `\`) {
 				// Also match Go %q-escaped Windows paths ("C:\\Users\\alice\\...").
-				out = replacePathPrefix(out, strings.ReplaceAll(homeDir, `\`, `\\`))
+				out = replacePathPrefix(out, strings.ReplaceAll(homeDir, `\`, `\\`), replacement)
 			}
 			if slashed := filepath.ToSlash(homeDir); slashed != homeDir {
-				out = replacePathPrefix(out, slashed)
+				out = replacePathPrefix(out, slashed, replacement)
 			}
 		}
 	}
-	out = diagUnixHomeSpacedPattern.ReplaceAllString(out, "$1~/")
-	out = diagUnixHomePattern.ReplaceAllString(out, "$1~")
-	out = diagWindowsHomeSpacedPattern.ReplaceAllString(out, "$1~$2")
-	out = diagWindowsHomePattern.ReplaceAllString(out, "$1~")
+	out = diagUnixHomeSpacedPattern.ReplaceAllString(out, "$1"+replacement+"/")
+	out = diagUnixHomePattern.ReplaceAllString(out, "$1"+replacement)
+	out = diagWindowsHomeSpacedPattern.ReplaceAllString(out, "$1"+replacement+"$2")
+	out = diagWindowsHomePattern.ReplaceAllString(out, "$1"+replacement)
 	return out
 }
 
-func replacePathPrefix(s, prefix string) string {
+func stripTokenPathTail(s, token string) string {
+	if token == "" || !strings.Contains(s, token) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for pos < len(s) {
+		rel := strings.Index(s[pos:], token)
+		if rel < 0 {
+			b.WriteString(s[pos:])
+			break
+		}
+		idx := pos + rel
+		b.WriteString(s[pos : idx+len(token)])
+		end := idx + len(token)
+		if end < len(s) && (s[end] == '/' || s[end] == '\\') {
+			for end < len(s) && !isPathTokenStop(s[end]) {
+				end++
+			}
+		}
+		pos = end
+	}
+	return b.String()
+}
+
+func isPathTokenStop(ch byte) bool {
+	switch ch {
+	case ' ', '\t', '\n', '\r', '"', '\'', '`', ',', ';', ':', ')', ']', '}':
+		return true
+	default:
+		return false
+	}
+}
+
+func replacePathPrefix(s, prefix, replacement string) string {
 	if prefix == "" || !strings.Contains(s, prefix) {
 		return s
 	}
@@ -204,7 +271,7 @@ func replacePathPrefix(s, prefix string) string {
 		end := idx + len(prefix)
 		rightOK := end == len(s) || isPathRightBoundary(s[end])
 		if leftOK && rightOK {
-			b.WriteByte('~')
+			b.WriteString(replacement)
 			if end < len(s) {
 				switch {
 				case strings.HasPrefix(s[end:], `\\`):

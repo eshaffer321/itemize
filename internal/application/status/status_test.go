@@ -53,8 +53,10 @@ func (f *failingRepo) ListUnmatchedOrders(filter storage.UnmatchedFilter) ([]sto
 
 func TestFormatDateAndOrderSummaries(t *testing.T) {
 	assert.Equal(t, "", status.FormatDate(time.Time{}))
+	assert.Equal(t, "", status.FormatRFC3339UTC(time.Time{}))
 	d := time.Date(2026, 12, 10, 15, 30, 0, 0, time.UTC)
 	assert.Equal(t, "2026-12-10", status.FormatDate(d))
+	assert.Equal(t, "2026-12-10T15:30:00Z", status.FormatRFC3339UTC(d))
 
 	out := status.FormatOrderSummaries(
 		[]status.OrderSummary{
@@ -72,12 +74,7 @@ func TestFormatDateAndOrderSummaries(t *testing.T) {
 				Provider: "costco",
 			},
 		},
-		func(ts time.Time) string {
-			if ts.IsZero() {
-				return ""
-			}
-			return ts.UTC().Format(time.RFC3339)
-		},
+		status.FormatRFC3339UTC,
 		func(r string) string { return "clean:" + r },
 	)
 	require.Len(t, out, 2)

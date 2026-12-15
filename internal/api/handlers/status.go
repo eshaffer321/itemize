@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
@@ -76,9 +75,9 @@ func (h *StatusHandler) Get(w http.ResponseWriter, r *http.Request) {
 		Provider:          report.Provider,
 		Days:              report.Days,
 		LastRuns:          report.LastRuns,
-		PendingOrders:     status.FormatOrderSummaries(report.PendingOrders, formatRFC3339UTC, httpsec.SanitizeDiagnosticText),
-		ProvisionalOrders: status.FormatOrderSummaries(report.ProvisionalOrders, formatRFC3339UTC, httpsec.SanitizeDiagnosticText),
-		FailedOrders:      status.FormatOrderSummaries(report.FailedOrders, formatRFC3339UTC, httpsec.SanitizeDiagnosticText),
+		PendingOrders:     status.FormatOrderSummaries(report.PendingOrders, status.FormatRFC3339UTC, httpsec.SanitizeDiagnosticText),
+		ProvisionalOrders: status.FormatOrderSummaries(report.ProvisionalOrders, status.FormatRFC3339UTC, httpsec.SanitizeDiagnosticText),
+		FailedOrders:      status.FormatOrderSummaries(report.FailedOrders, status.FormatRFC3339UTC, httpsec.SanitizeDiagnosticText),
 		Counts: dto.StatusCountsResponse{
 			Pending:        report.Counts.Pending,
 			Provisional:    report.Counts.Provisional,
@@ -122,11 +121,4 @@ func (h *StatusHandler) isLLMConfigured(ctx context.Context) bool {
 		return err == nil
 	}
 	return false
-}
-
-func formatRFC3339UTC(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.UTC().Format(time.RFC3339)
 }
