@@ -1,6 +1,7 @@
 package testenv
 
 import (
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"gopkg.in/yaml.v3"
 )
 
 func TestIsolate_ReplacesEveryLiveStateVar(t *testing.T) {
@@ -143,11 +145,132 @@ func TestCIExportsCanaryForEveryIsolatedVar(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read CI workflow: %v", err)
 	}
-	for _, name := range append([]string{envDBPath, envDisableKeychain}, unsetVars...) {
-		if !regexp.MustCompile(`(?m)^\s+` + name + `: \S`).Match(ci) {
-			t.Errorf(".github/workflows/ci.yml does not export a canary value for %s in the test step", name)
+	missing, err := missingCanaries(ci, canaryVars())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range missing {
+		t.Errorf(".github/workflows/ci.yml: step %q does not receive a canary value for %s", ciTestStep, name)
+	}
+}
+
+func TestMissingCanaries_ReadsOnlyTheEnvThatReachesTheTestStep(t *testing.T) {
+	names := []string{"MONARCH_COOKIE", "OPENAI_API_KEY"}
+	cases := []struct {
+		name string
+		yaml string
+		want []string
+	}{
+		{"canaries on another step", `
+jobs:
+  test:
+    steps:
+      - name: Download dependencies
+        env: {MONARCH_COOKIE: canary, OPENAI_API_KEY: canary}
+        run: go mod download
+      - name: ` + ciTestStep + `
+        run: go test ./...
+`, names},
+		{"canaries in another job", `
+jobs:
+  lint:
+    env: {MONARCH_COOKIE: canary, OPENAI_API_KEY: canary}
+    steps: [{name: Lint, run: make lint}]
+  test:
+    steps: [{name: ` + ciTestStep + `, run: go test ./...}]
+`, names},
+		{"workflow, job and step env all reach the step", `
+env: {MONARCH_COOKIE: canary}
+jobs:
+  test:
+    env: {OPENAI_API_KEY: ""}
+    steps:
+      - name: ` + ciTestStep + `
+        env: {OPENAI_API_KEY: canary}
+        run: go test ./...
+`, nil},
+		{"empty value is not a canary", `
+jobs:
+  test:
+    steps:
+      - name: ` + ciTestStep + `
+        env: {MONARCH_COOKIE: canary, OPENAI_API_KEY: ""}
+        run: go test ./...
+`, []string{"OPENAI_API_KEY"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := missingCanaries([]byte(tc.yaml), names)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("missing = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	if _, err := missingCanaries([]byte("jobs: {test: {steps: [{name: Other, run: go test ./...}]}}"), names); err == nil {
+		t.Error("want an error when no step is named " + ciTestStep)
+	}
+}
+
+// ciTestStep is the CI step that runs go test.
+const ciTestStep = "Run tests with coverage"
+
+// canaryVars are the vars CI must export to the test step: everything Isolate
+// handles except HOME and USERPROFILE.
+func canaryVars() []string {
+	return append([]string{envDBPath, envDisableKeychain}, unsetVars...)
+}
+
+// missingCanaries returns the names, in order, that the single step named
+// ciTestStep does not receive with a non-empty value, counting the workflow,
+// job and step env that apply to it.
+func missingCanaries(workflowYAML []byte, names []string) ([]string, error) {
+	var wf struct {
+		Env  map[string]string `yaml:"env"`
+		Jobs map[string]struct {
+			Env   map[string]string `yaml:"env"`
+			Steps []struct {
+				Name string            `yaml:"name"`
+				Run  string            `yaml:"run"`
+				Env  map[string]string `yaml:"env"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	if err := yaml.Unmarshal(workflowYAML, &wf); err != nil {
+		return nil, fmt.Errorf("parse workflow: %w", err)
+	}
+
+	var effective map[string]string
+	found := 0
+	for _, job := range wf.Jobs {
+		for _, step := range job.Steps {
+			if step.Name != ciTestStep {
+				continue
+			}
+			found++
+			if !strings.Contains(step.Run, "go test") {
+				return nil, fmt.Errorf("step %q no longer runs go test", ciTestStep)
+			}
+			effective = map[string]string{}
+			maps.Copy(effective, wf.Env)
+			maps.Copy(effective, job.Env)
+			maps.Copy(effective, step.Env)
 		}
 	}
+	if found != 1 {
+		return nil, fmt.Errorf("want exactly one step named %q, found %d", ciTestStep, found)
+	}
+
+	var missing []string
+	for _, name := range names {
+		if strings.TrimSpace(effective[name]) == "" {
+			missing = append(missing, name)
+		}
+	}
+	return missing, nil
 }
 
 // harmlessVars are env var names in itemize's source that Isolate deliberately
