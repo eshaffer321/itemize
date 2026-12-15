@@ -77,7 +77,6 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 func TestLoadOrEnv(t *testing.T) {
 	testenv.Isolate(t)
 	t.Setenv("MONARCH_DB_PATH", "")
-	t.Chdir(t.TempDir())
 
 	// Test that LoadOrEnv falls back cleanly to env defaults when config.yaml is absent
 	cfg := LoadOrEnv()

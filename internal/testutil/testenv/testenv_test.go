@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 )
 
 func TestIsolate_ReplacesEveryLiveStateVar(t *testing.T) {
@@ -71,6 +73,54 @@ func TestIsolate_ReplacesEveryLiveStateVar(t *testing.T) {
 			t.Errorf("after the isolated test, %s = %q; want the original %q restored", name, got, want)
 		}
 	}
+}
+
+// TestIsolate_IgnoresConfigInStartingDir covers config read relative to the
+// working directory: config.LoadOrEnv loads ./config.yaml, and its values beat
+// every env var Isolate clears.
+func TestIsolate_IgnoresConfigInStartingDir(t *testing.T) {
+	developerDir := t.TempDir() // stands in for the checkout holding a live config.yaml
+	liveDB := filepath.Join(developerDir, "live.db")
+	liveConfig := "monarch:\n  cookie: session_id=live-config-cookie\nstorage:\n  database_path: " + liveDB + "\n"
+	if err := os.WriteFile(filepath.Join(developerDir, "config.yaml"), []byte(liveConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(developerDir)
+
+	t.Run("isolated", func(t *testing.T) {
+		Isolate(t)
+
+		wd, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sameDir(t, wd, developerDir) {
+			t.Errorf("working directory is still %q; want a fresh temp dir", wd)
+		}
+		if entries, err := os.ReadDir(wd); err != nil || len(entries) != 0 {
+			t.Errorf("isolated working directory must exist and start empty: %d entries, err %v", len(entries), err)
+		}
+
+		cfg := config.LoadOrEnv()
+		if cfg.FromConfigFile || cfg.Monarch.Cookie != "" || cfg.Storage.DatabasePath == liveDB {
+			t.Errorf("LoadOrEnv read the starting directory's config.yaml: FromConfigFile=%v cookie=%q db=%q",
+				cfg.FromConfigFile, cfg.Monarch.Cookie, cfg.Storage.DatabasePath)
+		}
+	})
+
+	if wd, err := os.Getwd(); err != nil || !sameDir(t, wd, developerDir) {
+		t.Errorf("after the isolated test, working directory = %q (err %v); want %q restored", wd, err, developerDir)
+	}
+}
+
+func sameDir(t *testing.T, a, b string) bool {
+	t.Helper()
+	ra, errA := filepath.EvalSymlinks(a)
+	rb, errB := filepath.EvalSymlinks(b)
+	if errA != nil || errB != nil {
+		t.Fatalf("resolve %q / %q: %v / %v", a, b, errA, errB)
+	}
+	return ra == rb
 }
 
 func TestIsolate_GivesEachTestItsOwnHome(t *testing.T) {

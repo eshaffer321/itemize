@@ -64,24 +64,30 @@ var unsetVars = []string{
 	"ITEMIZE_TELEMETRY_DEV", // unset, dev builds send no telemetry
 }
 
-// Isolate makes the test process look like a fresh install whose home
-// directory is an empty temp dir, so code under test can neither read nor
-// overwrite the developer's real logins or data:
+// Isolate makes the test process look like a fresh install whose home and
+// working directories are empty temp dirs, so code under test can neither
+// read nor overwrite the developer's real logins or data:
 //
 //   - HOME and USERPROFILE point at a new t.TempDir(), which Isolate returns.
 //     Every default location (~/.itemize, ~/.walmart-api, ~/.costco, the
 //     credentials file, Amazon and Target sessions) resolves inside it.
-//   - MONARCH_DB_PATH points at a not-yet-created file in another temp dir,
-//     because its default is relative to the working directory, not home.
+//   - The working directory moves to another empty t.TempDir(), so
+//     config.LoadOrEnv finds no ./config.yaml (whose values would beat every
+//     env var below) and relative paths cannot reach the checkout. Build any
+//     relative testdata path before calling Isolate, or make it absolute.
+//   - MONARCH_DB_PATH points at a not-yet-created file in a third temp dir;
+//     its default, monarch_sync.db, is relative to the working directory.
 //   - ITEMIZE_DISABLE_KEYCHAIN=1 keeps the OS keyring out of reach.
 //   - Path overrides, credentials and backend/account selectors are unset.
 //
 // Call it first; set any env the test itself needs afterwards. Every change
-// is restored when the test ends. Like t.Setenv, it panics in parallel tests.
+// is restored when the test ends. Like t.Setenv and t.Chdir, it panics in
+// parallel tests.
 func Isolate(t testing.TB) string {
 	t.Helper()
 
 	home := t.TempDir()
+	t.Chdir(t.TempDir())
 	t.Setenv(envHome, home)
 	t.Setenv(envUserProfile, home)
 	t.Setenv(envDBPath, filepath.Join(t.TempDir(), "monarch_sync.db"))
