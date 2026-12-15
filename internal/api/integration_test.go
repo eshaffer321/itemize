@@ -1104,6 +1104,12 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 		OrderTotal: 9.99,
 		Reason:     "no matching transaction found",
 	}))
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:    "HD-UNKNOWN-DATE",
+		Provider:   "homedepot",
+		OrderTotal: 27.50,
+		Reason:     "no matching transaction found",
+	}))
 
 	server := api.NewServer(api.DefaultConfig(), store, nil, nil, nil)
 	ts := httptest.NewServer(server.Router())
@@ -1138,12 +1144,25 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 	assert.Equal(t, 10, wifeBody.SuggestedRetries[0].LookbackDays)
 	assert.Equal(t, "itemize amazon -account wife -days 10", wifeBody.SuggestedRetries[0].Command)
 
+	// Stale listing excludes zero-date orders (HD-UNKNOWN-DATE) and pending orders.
+	staleResp, err := http.Get(ts.URL + "/api/unmatched?stale=true")
+	require.NoError(t, err)
+	defer staleResp.Body.Close()
+	require.Equal(t, http.StatusOK, staleResp.StatusCode)
+	var staleBody dto.UnmatchedListResponse
+	require.NoError(t, json.NewDecoder(staleResp.Body).Decode(&staleBody))
+	for _, o := range staleBody.Orders {
+		assert.NotEqual(t, "HD-UNKNOWN-DATE", o.OrderID)
+		assert.True(t, o.Stale)
+	}
+
 	// Invalid provider, multi-target provider, state, stale+non-open state, or limit -> 400.
 	for _, query := range []string{
 		"provider=invalid",
 		"provider=walmart,costco",
 		"state=bogus",
 		"stale=true&all=true",
+		"stale=true&all=true&state=open",
 		"stale=true&state=dismissed",
 		"limit=0",
 		"limit=abc",
@@ -1236,7 +1255,7 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 	_ = negResp.Body.Close()
 	assert.Equal(t, http.StatusBadRequest, negResp.StatusCode)
 
-	//    - omitted older_than_days -> defaults to 5d, dismisses WMT-STALE-10 + AMZ-PERSONAL-9, preserves TGT-PENDING-2 + WMT-TODAY-0.
+	//    - omitted older_than_days -> defaults to 5d, dismisses WMT-STALE-10 + AMZ-PERSONAL-9, preserves TGT-PENDING-2 + WMT-TODAY-0 + HD-UNKNOWN-DATE.
 	clearDefaultResp := postJSON("/api/unmatched/clear", "application/json", `{}`)
 	defer clearDefaultResp.Body.Close()
 	require.Equal(t, http.StatusOK, clearDefaultResp.StatusCode)
@@ -1250,9 +1269,9 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 
 	openMid, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
 	require.NoError(t, err)
-	require.Len(t, openMid, 2)
+	require.Len(t, openMid, 3)
 
-	//    - explicit older_than_days: 0 -> dismisses all remaining open orders (TGT-PENDING-2 + WMT-TODAY-0).
+	//    - explicit older_than_days: 0 -> dismisses all remaining open orders (TGT-PENDING-2 + WMT-TODAY-0 + HD-UNKNOWN-DATE).
 	clearAllResp := postJSON("/api/unmatched/clear", "application/json", `{"older_than_days":0,"reason":"clear everything"}`)
 	defer clearAllResp.Body.Close()
 	require.Equal(t, http.StatusOK, clearAllResp.StatusCode)
@@ -1261,7 +1280,7 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 	assert.Equal(t, dto.ClearUnmatchedResponse{
 		OlderThanDays:  0,
 		Reason:         "clear everything",
-		DismissedCount: 2,
+		DismissedCount: 3,
 	}, clearAllBody)
 
 	openEnd, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})

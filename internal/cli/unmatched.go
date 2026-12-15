@@ -278,7 +278,7 @@ func runUnmatchedDismiss(openRepo unmatchedRepoOpener, args []string, out io.Wri
 func runUnmatchedClear(openRepo unmatchedRepoOpener, args []string, out io.Writer, now time.Time) (resultErr error) {
 	fs := flag.NewFlagSet("unmatched clear", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	olderThan := fs.String("older-than", fmt.Sprintf("%dd", sync.StaleUnmatchedDays), "Dismiss open unmatched orders older than N days (e.g. 5d, 30d, or 30)")
+	olderThan := fs.String("older-than", fmt.Sprintf("%dd", sync.StaleUnmatchedDays), "Dismiss open unmatched orders older than N days (e.g. 5d, 30d, or 0 for all)")
 	providerSpec := fs.String("provider", "", "Filter by provider or target (e.g. walmart, amazon:wife)")
 	reason := fs.String("reason", "cleared via CLI", "Reason recorded on dismissed entries")
 	var asJSON bool
@@ -335,6 +335,10 @@ func runUnmatchedClear(openRepo unmatchedRepoOpener, args []string, out io.Write
 			Reason:         res.Reason,
 			DismissedCount: res.DismissedCount,
 		})
+	}
+	if res.OlderThanDays == 0 {
+		_, _ = fmt.Fprintf(out, "Dismissed %d open unmatched order(s).\n", res.DismissedCount)
+		return nil
 	}
 	_, _ = fmt.Fprintf(out, "Dismissed %d unmatched order(s) older than %dd.\n", res.DismissedCount, res.OlderThanDays)
 	return nil

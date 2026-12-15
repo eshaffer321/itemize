@@ -111,6 +111,7 @@ func TestUnmatchedHandler_List(t *testing.T) {
 			"limit=abc",
 			"state=bogus",
 			"stale=true&all=true",
+			"stale=true&all=true&state=open",
 			"stale=true&state=all",
 			"stale=true&state=dismissed",
 			"stale=true&state=resolved",

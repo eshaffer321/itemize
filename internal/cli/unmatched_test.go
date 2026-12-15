@@ -146,6 +146,10 @@ func TestRunUnmatchedCommand_LimitZeroReturnsAllRows(t *testing.T) {
 	require.NoError(t, json.Unmarshal(out.Bytes(), &payload))
 	assert.Len(t, payload.Orders, 205)
 	assert.Equal(t, 205, payload.Summary.Total)
+
+	out.Reset()
+	require.NoError(t, runUnmatchedCommandAt(repo, []string{"clear", "-older-than", "0d"}, &out, now))
+	assert.Contains(t, out.String(), "Dismissed 205 open unmatched order(s).")
 }
 
 func TestRouter_DispatchesUnmatchedCommand(t *testing.T) {

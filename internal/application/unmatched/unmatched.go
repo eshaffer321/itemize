@@ -160,8 +160,8 @@ func List(repo storage.UnmatchedOrderRepository, opts ListOptions) (ListResult, 
 	if err != nil {
 		return ListResult{}, err
 	}
-	if opts.StaleOnly && state != string(storage.UnmatchedStateOpen) {
-		return ListResult{}, fmt.Errorf("%w: stale filter requires open state (got %q)", ErrInvalidFilter, state)
+	if opts.StaleOnly && (opts.IncludeAll || state != string(storage.UnmatchedStateOpen)) {
+		return ListResult{}, fmt.Errorf("%w: stale filter requires open state without all=true", ErrInvalidFilter)
 	}
 
 	now := normalizeNow(opts.Now)

@@ -1,10 +1,7 @@
 package handlers
 
 import (
-	"encoding/json"
 	"errors"
-	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -116,7 +113,7 @@ func (h *UnmatchedHandler) Dismiss(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req dto.DismissUnmatchedRequest
-	if !h.decodeOptionalJSON(w, r, &req) {
+	if !h.DecodeJSONBody(w, r, maxUnmatchedRequestBytes, true, &req) {
 		return
 	}
 
@@ -155,7 +152,7 @@ func (h *UnmatchedHandler) Clear(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req dto.ClearUnmatchedRequest
-	if !h.decodeOptionalJSON(w, r, &req) {
+	if !h.DecodeJSONBody(w, r, maxUnmatchedRequestBytes, true, &req) {
 		return
 	}
 
@@ -185,45 +182,6 @@ func (h *UnmatchedHandler) Clear(w http.ResponseWriter, r *http.Request) {
 		Reason:         res.Reason,
 		DismissedCount: res.DismissedCount,
 	})
-}
-
-func (h *UnmatchedHandler) decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		h.WriteError(w, http.StatusUnsupportedMediaType, dto.UnsupportedMediaTypeError("Content-Type must be application/json"))
-		return false
-	}
-	if r.Body == nil {
-		return true
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, maxUnmatchedRequestBytes)
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return true
-		}
-		h.writeDecodeError(w, err)
-		return false
-	}
-
-	var extra struct{}
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		h.writeDecodeError(w, err)
-		return false
-	}
-	return true
-}
-
-func (h *UnmatchedHandler) writeDecodeError(w http.ResponseWriter, err error) {
-	var maxBytesErr *http.MaxBytesError
-	if errors.As(err, &maxBytesErr) {
-		h.WriteError(w, http.StatusRequestEntityTooLarge, dto.PayloadTooLargeError("request body too large"))
-		return
-	}
-	h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid request body"))
 }
 
 // decodePathParam extracts a chi URL parameter and percent-unescapes it when

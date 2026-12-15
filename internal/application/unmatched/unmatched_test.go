@@ -237,6 +237,7 @@ func TestList_ProjectionSummaryRetriesAndFilters(t *testing.T) {
 
 	for _, invalidStale := range []ListOptions{
 		{StaleOnly: true, IncludeAll: true, Now: now},
+		{StaleOnly: true, IncludeAll: true, State: "open", Now: now},
 		{StaleOnly: true, State: "all", Now: now},
 		{StaleOnly: true, State: "dismissed", Now: now},
 		{StaleOnly: true, State: "resolved", Now: now},
@@ -356,6 +357,32 @@ func TestClear_DefaultZeroAndProviderAgainstSQLite(t *testing.T) {
 	seed("AMZ-WIFE-STALE-8", "amazon", "wife", 8)
 	seed("AMZ-WIFE-TODAY-0", "amazon", "wife", 0)
 	seed("TGT-FRESH-2", "target", "default", 2)
+	// Home Depot orders can preserve a zero OrderDate when missing from upstream payloads.
+	require.NoError(t, store.RecordUnmatchedOrder(&storage.UnmatchedOrder{
+		OrderID:    "HD-UNKNOWN-DATE",
+		Provider:   "homedepot",
+		OrderTotal: 35.00,
+		Reason:     "no match",
+	}))
+
+	// Stale listing must exclude zero-date orders (consistent with IsOrderStale).
+	staleList, err := List(store, ListOptions{StaleOnly: true, Now: now})
+	require.NoError(t, err)
+	require.Len(t, staleList.Orders, 2)
+	for _, o := range staleList.Orders {
+		assert.NotEqual(t, "HD-UNKNOWN-DATE", o.OrderID)
+		assert.True(t, o.Stale)
+	}
+
+	// Normal open listing includes the zero-date order as pending with empty order_date.
+	openList, err := List(store, ListOptions{Provider: "homedepot", Now: now})
+	require.NoError(t, err)
+	require.Len(t, openList.Orders, 1)
+	assert.Equal(t, "HD-UNKNOWN-DATE", openList.Orders[0].OrderID)
+	assert.False(t, openList.Orders[0].Stale)
+	assert.Equal(t, "pending", openList.Orders[0].Status)
+	assert.Equal(t, 0, openList.Orders[0].AgeDays)
+	assert.Empty(t, openList.Orders[0].OrderDate)
 
 	// 1. Omitted OlderThanDays (nil) defaults to 5d, scoped to amazon:wife -> only AMZ-WIFE-STALE-8 dismissed.
 	res1, err := Clear(store, ClearOptions{
@@ -371,7 +398,7 @@ func TestClear_DefaultZeroAndProviderAgainstSQLite(t *testing.T) {
 		DismissedCount: 1,
 	}, res1)
 
-	// 2. Omitted OlderThanDays (nil) across all providers -> dismisses WMT-STALE-6 only (preserves 5d boundary, 2d fresh, 0d today).
+	// 2. Omitted OlderThanDays (nil) across all providers -> dismisses WMT-STALE-6 only (preserves 5d boundary, 2d fresh, 0d today, and zero-date).
 	res2, err := Clear(store, ClearOptions{
 		Reason: "stale cleanup",
 		Now:    now,
@@ -382,9 +409,9 @@ func TestClear_DefaultZeroAndProviderAgainstSQLite(t *testing.T) {
 
 	openAfterDefault, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
 	require.NoError(t, err)
-	require.Len(t, openAfterDefault, 3)
+	require.Len(t, openAfterDefault, 4)
 
-	// 3. Explicit OlderThanDays = 0 clears ALL remaining open orders, including OrderDate == now!
+	// 3. Explicit OlderThanDays = 0 clears ALL remaining open orders, including OrderDate == now and zero OrderDate!
 	zero := 0
 	res3, err := Clear(store, ClearOptions{
 		OlderThanDays: &zero,
@@ -393,7 +420,7 @@ func TestClear_DefaultZeroAndProviderAgainstSQLite(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 0, res3.OlderThanDays)
-	assert.Equal(t, int64(3), res3.DismissedCount)
+	assert.Equal(t, int64(4), res3.DismissedCount)
 
 	openAfterZero, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{State: storage.UnmatchedStateOpen})
 	require.NoError(t, err)
