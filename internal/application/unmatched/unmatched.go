@@ -190,92 +190,28 @@ func List(repo storage.UnmatchedOrderRepository, opts ListOptions) (ListResult, 
 		return ListResult{}, fmt.Errorf("list unmatched orders: %w", err)
 	}
 
-	type retryBucket struct {
-		provider string
-		account  string
-		maxAge   int
-	}
-	var retryKeys []string
-	retries := make(map[string]*retryBucket)
-
+	// Count directly over the already-fetched filtered slice across all states
+	// (open/pending/stale/dismissed/resolved) rather than calling
+	// appsync.SummarizeOpenUnmatched, which runs an open-only query without
+	// account, older_than, or limit filters.
 	summary := Summary{Total: len(entries)}
 	orders := make([]Order, 0, len(entries))
-
 	for _, e := range entries {
-		age := appsync.OrderAgeDays(e.OrderDate, now)
-		isStale := e.State == storage.UnmatchedStateOpen && appsync.IsOrderStale(e.OrderDate, now)
-
-		status := "pending"
+		item := ProjectOrder(e, now)
 		switch e.State {
 		case storage.UnmatchedStateDismissed:
-			status = "dismissed"
 			summary.Dismissed++
 		case storage.UnmatchedStateResolved:
-			status = "resolved"
 			summary.Resolved++
 		default:
 			summary.Open++
-			if isStale {
-				status = "stale"
+			if item.Stale {
 				summary.Stale++
-				key := e.Provider + ":" + e.Account
-				rb, ok := retries[key]
-				if !ok {
-					rb = &retryBucket{provider: e.Provider, account: e.Account, maxAge: age}
-					retries[key] = rb
-					retryKeys = append(retryKeys, key)
-				} else if age > rb.maxAge {
-					rb.maxAge = age
-				}
 			} else {
 				summary.Pending++
 			}
 		}
-
-		item := Order{
-			OrderID:               e.OrderID,
-			Provider:              e.Provider,
-			Account:               e.Account,
-			Target:                targets.FormatDisplayName(e.Provider, e.Account),
-			State:                 string(e.State),
-			Status:                status,
-			Stale:                 isStale,
-			AgeDays:               age,
-			OrderDate:             appstatus.FormatDate(e.OrderDate.UTC()),
-			OrderTotal:            e.OrderTotal,
-			ExpectedAmount:        e.ExpectedAmount,
-			ItemCount:             e.ItemCount,
-			ItemsSummary:          e.ItemsSummary,
-			AttemptCount:          e.AttemptCount,
-			FirstSeenAt:           appstatus.FormatRFC3339UTC(e.FirstSeenAt),
-			LastSeenAt:            appstatus.FormatRFC3339UTC(e.LastSeenAt),
-			Reason:                e.Reason,
-			Detail:                FormatDetail(e),
-			DismissedReason:       e.DismissedReason,
-			ResolvedTransactionID: e.ResolvedTransactionID,
-		}
-		if e.ResolvedAt != nil {
-			item.ResolvedAt = appstatus.FormatRFC3339UTC(*e.ResolvedAt)
-		}
-		if raw := strings.TrimSpace(e.MatchDiagnosticsJSON); raw != "" && json.Valid([]byte(raw)) {
-			item.Diagnostics = json.RawMessage(raw)
-		}
-		if isStale {
-			item.RetryCommand = appsync.FormatRetryCommand(e.Provider, e.Account, appsync.RetryDaysForAge(age))
-		}
 		orders = append(orders, item)
-	}
-
-	suggestedRetries := make([]SuggestedRetry, 0, len(retryKeys))
-	for _, k := range retryKeys {
-		rb := retries[k]
-		lookback := appsync.RetryDaysForAge(rb.maxAge)
-		suggestedRetries = append(suggestedRetries, SuggestedRetry{
-			Provider:     rb.provider,
-			Account:      rb.account,
-			LookbackDays: lookback,
-			Command:      appsync.FormatRetryCommand(rb.provider, rb.account, lookback),
-		})
 	}
 
 	return ListResult{
@@ -284,8 +220,102 @@ func List(repo storage.UnmatchedOrderRepository, opts ListOptions) (ListResult, 
 		Provider:         providerLabel,
 		Summary:          summary,
 		Orders:           orders,
-		SuggestedRetries: suggestedRetries,
+		SuggestedRetries: SuggestRetries(orders),
 	}, nil
+}
+
+// ProjectOrder converts a stored unmatched order row into the shared CLI/HTTP
+// projection relative to now.
+func ProjectOrder(e storage.UnmatchedOrder, now time.Time) Order {
+	ts := normalizeNow(now)
+	age := appsync.OrderAgeDays(e.OrderDate, ts)
+	isStale := e.State == storage.UnmatchedStateOpen && appsync.IsOrderStale(e.OrderDate, ts)
+
+	status := "pending"
+	switch e.State {
+	case storage.UnmatchedStateDismissed:
+		status = "dismissed"
+	case storage.UnmatchedStateResolved:
+		status = "resolved"
+	default:
+		if isStale {
+			status = "stale"
+		}
+	}
+
+	item := Order{
+		OrderID:               e.OrderID,
+		Provider:              e.Provider,
+		Account:               e.Account,
+		Target:                targets.FormatDisplayName(e.Provider, e.Account),
+		State:                 string(e.State),
+		Status:                status,
+		Stale:                 isStale,
+		AgeDays:               age,
+		OrderDate:             appstatus.FormatDate(e.OrderDate.UTC()),
+		OrderTotal:            e.OrderTotal,
+		ExpectedAmount:        e.ExpectedAmount,
+		ItemCount:             e.ItemCount,
+		ItemsSummary:          e.ItemsSummary,
+		AttemptCount:          e.AttemptCount,
+		FirstSeenAt:           appstatus.FormatRFC3339UTC(e.FirstSeenAt),
+		LastSeenAt:            appstatus.FormatRFC3339UTC(e.LastSeenAt),
+		Reason:                e.Reason,
+		Detail:                FormatDetail(e),
+		DismissedReason:       e.DismissedReason,
+		ResolvedTransactionID: e.ResolvedTransactionID,
+	}
+	if e.ResolvedAt != nil {
+		item.ResolvedAt = appstatus.FormatRFC3339UTC(*e.ResolvedAt)
+	}
+	if raw := strings.TrimSpace(e.MatchDiagnosticsJSON); raw != "" && json.Valid([]byte(raw)) {
+		item.Diagnostics = json.RawMessage(raw)
+	}
+	if isStale {
+		item.RetryCommand = appsync.FormatRetryCommand(e.Provider, e.Account, appsync.RetryDaysForAge(age))
+	}
+	return item
+}
+
+// SuggestRetries aggregates stale open orders by provider:account target into
+// deterministic retry suggestions ordered by first appearance, sizing each
+// target's lookback window to cover its oldest stale order.
+func SuggestRetries(orders []Order) []SuggestedRetry {
+	type retryBucket struct {
+		provider string
+		account  string
+		maxAge   int
+	}
+	var retryKeys []string
+	retries := make(map[string]*retryBucket)
+
+	for _, o := range orders {
+		if !o.Stale {
+			continue
+		}
+		key := o.Provider + ":" + o.Account
+		rb, ok := retries[key]
+		if !ok {
+			rb = &retryBucket{provider: o.Provider, account: o.Account, maxAge: o.AgeDays}
+			retries[key] = rb
+			retryKeys = append(retryKeys, key)
+		} else if o.AgeDays > rb.maxAge {
+			rb.maxAge = o.AgeDays
+		}
+	}
+
+	out := make([]SuggestedRetry, 0, len(retryKeys))
+	for _, k := range retryKeys {
+		rb := retries[k]
+		lookback := appsync.RetryDaysForAge(rb.maxAge)
+		out = append(out, SuggestedRetry{
+			Provider:     rb.provider,
+			Account:      rb.account,
+			LookbackDays: lookback,
+			Command:      appsync.FormatRetryCommand(rb.provider, rb.account, lookback),
+		})
+	}
+	return out
 }
 
 // Dismiss marks an open unmatched order as dismissed, distinguishing missing

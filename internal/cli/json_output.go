@@ -684,20 +684,20 @@ func appendResultAuthErrors(res *sync.Result, provider, account, accountKey, coo
 func toStaleUnmatchedAlerts(items []staleUnmatchedItem) []StaleUnmatchedAlert {
 	alerts := make([]StaleUnmatchedAlert, 0, len(items))
 	for _, m := range items {
-		e := m.entry
+		o := m.order
 		alerts = append(alerts, StaleUnmatchedAlert{
-			OrderID:         e.OrderID,
-			Provider:        e.Provider,
-			Account:         e.Account,
-			Target:          targets.FormatDisplayName(e.Provider, e.Account),
-			OrderDate:       appstatus.FormatDate(e.OrderDate),
-			OrderTotal:      e.OrderTotal,
-			AgeDays:         m.ageDays,
-			AttemptCount:    e.AttemptCount,
+			OrderID:         o.OrderID,
+			Provider:        o.Provider,
+			Account:         o.Account,
+			Target:          o.Target,
+			OrderDate:       o.OrderDate,
+			OrderTotal:      o.OrderTotal,
+			AgeDays:         o.AgeDays,
+			AttemptCount:    o.AttemptCount,
 			OutsideLookback: m.outsideLookback,
-			Reason:          e.Reason,
+			Reason:          o.Reason,
 			Detail:          m.detail,
-			RetryCommand:    m.retryCommand,
+			RetryCommand:    o.RetryCommand,
 		})
 	}
 	return alerts

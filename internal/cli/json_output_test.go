@@ -400,7 +400,7 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "walmart query failed")
 		require.Len(t, items, 1)
-		assert.Equal(t, "COSTCO-STALE-OK", items[0].entry.OrderID)
+		assert.Equal(t, "COSTCO-STALE-OK", items[0].order.OrderID)
 
 		multi := &sync.MultiRunResult{
 			Targets: []sync.TargetRunResult{

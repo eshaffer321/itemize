@@ -426,6 +426,13 @@ func TestClear_DefaultZeroAndProviderAgainstSQLite(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, openAfterZero)
 
+	// Exact upper boundary (MaxOlderThanDays) is accepted.
+	maxDays := MaxOlderThanDays
+	resMax, err := Clear(store, ClearOptions{OlderThanDays: &maxDays, Now: now})
+	require.NoError(t, err)
+	assert.Equal(t, MaxOlderThanDays, resMax.OlderThanDays)
+	assert.Equal(t, int64(0), resMax.DismissedCount)
+
 	// Validation & error paths
 	neg := -1
 	_, err = Clear(store, ClearOptions{OlderThanDays: &neg, Now: now})
