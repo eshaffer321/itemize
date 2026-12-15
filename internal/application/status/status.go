@@ -10,7 +10,7 @@ import (
 	"time"
 
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
-	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
@@ -163,7 +163,7 @@ func Build(repo Repository, opts Options) (Report, error) {
 	}
 
 	provider := strings.TrimSpace(opts.Provider)
-	key := targets.NormalizeProviderKey(provider)
+	key := config.NormalizeProviderKey(provider)
 	now := opts.Now.UTC()
 	if opts.Now.IsZero() {
 		now = time.Now().UTC()
@@ -245,10 +245,10 @@ func Build(repo Repository, opts Options) (Report, error) {
 // LatestRunsByProvider returns the most recent sync run per provider in
 // deterministic alphabetical order, optionally filtered by providerFilter.
 func LatestRunsByProvider(runs []storage.SyncRun, providerFilter string) []ProviderRunStatus {
-	filterKey := targets.NormalizeProviderKey(providerFilter)
+	filterKey := config.NormalizeProviderKey(providerFilter)
 	latest := make(map[string]storage.SyncRun)
 	for _, run := range runs {
-		key := targets.NormalizeProviderKey(run.Provider)
+		key := config.NormalizeProviderKey(run.Provider)
 		if filterKey != "" && key != filterKey {
 			continue
 		}

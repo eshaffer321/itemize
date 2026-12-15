@@ -2,6 +2,7 @@ package sync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -590,6 +591,7 @@ func TestFormatOrderReports(t *testing.T) {
 			TransactionID:           "tx-1",
 			TransactionAmount:       -45.00,
 			MatchedTransactionCount: 1,
+			ReviewThreshold:         0.80,
 			Splits: []SplitReport{
 				{
 					CategoryID:   "cat-1",
@@ -598,6 +600,8 @@ func TestFormatOrderReports(t *testing.T) {
 					Items: []ItemReport{
 						{Name: "Low Conf", Price: 20.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.79},
 						{Name: "High Conf", Price: 25.00, Quantity: 2, Source: categorizer.SourceLLM, Confidence: 0.85},
+						{Name: "Legacy Unscored", Price: 5.00, Quantity: 1, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, ConfidenceUnknown: true},
+						{Name: "Scored Zero", Price: 4.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.0},
 					},
 				},
 			},
@@ -613,7 +617,7 @@ func TestFormatOrderReports(t *testing.T) {
 							CategoryName: "Groceries",
 							Amount:       10.00,
 							Items: []ItemReport{
-								{Name: "Returned", Price: 10.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.70},
+								{Name: "Returned", Price: 10.00, Quantity: 1, Source: categorizer.SourceLLM, Confidence: 0.79},
 							},
 						},
 					},
@@ -622,7 +626,7 @@ func TestFormatOrderReports(t *testing.T) {
 			GroupSize:  2,
 			GroupItems: srcGroup,
 		},
-	}, 0.80, func(s string) string { return "clean:" + s })
+	}, 0.75, func(s string) string { return "clean:" + s })
 
 	require.Len(t, formatted, 1)
 	got := formatted[0]
@@ -630,13 +634,25 @@ func TestFormatOrderReports(t *testing.T) {
 	assert.Equal(t, "2026-12-10", got.OrderDate)
 	assert.Equal(t, "clean:raw-reason", got.Reason)
 	require.Len(t, got.Splits, 1)
-	require.Len(t, got.Splits[0].Items, 2)
-	assert.True(t, got.Splits[0].Items[0].NeedsReview, "0.79 < default threshold 0.80")
-	assert.False(t, got.Splits[0].Items[1].NeedsReview, "0.85 >= default threshold 0.80")
+	require.Len(t, got.Splits[0].Items, 4)
+	assert.True(t, got.Splits[0].Items[0].NeedsReview, "0.79 < parent threshold 0.80")
+	assert.False(t, got.Splits[0].Items[1].NeedsReview, "0.85 >= parent threshold 0.80")
+	assert.True(t, got.Splits[0].Items[2].NeedsReview, "legacy unscored cache row needs review")
+	assert.True(t, got.Splits[0].Items[2].ConfidenceUnknown, "legacy unscored cache row preserves confidence_unknown")
+	assert.True(t, got.Splits[0].Items[3].NeedsReview, "scored 0.0 LLM row needs review")
+	assert.False(t, got.Splits[0].Items[3].ConfidenceUnknown, "scored 0.0 LLM row does not set confidence_unknown")
+
+	legacyJSON, err := json.Marshal(got.Splits[0].Items[2])
+	require.NoError(t, err)
+	assert.Contains(t, string(legacyJSON), `"confidence_unknown":true`)
+	scoredZeroJSON, err := json.Marshal(got.Splits[0].Items[3])
+	require.NoError(t, err)
+	assert.NotContains(t, string(scoredZeroJSON), `"confidence_unknown"`)
+
 	require.Len(t, got.Refunds, 1)
 	assert.Equal(t, "", got.Refunds[0].OrderDate, "zero OrderDate formats as empty string")
 	assert.Equal(t, "clean:refund-raw", got.Refunds[0].Reason)
-	assert.True(t, got.Refunds[0].Splits[0].Items[0].NeedsReview, "refund inherits parent threshold 0.80")
+	assert.True(t, got.Refunds[0].Splits[0].Items[0].NeedsReview, "0.79 needs review because refund inherits parent threshold 0.80 instead of formatter default 0.75")
 
 	// Cloned GroupItems must not alias input slice.
 	srcGroup[0] = "MUTATED"

@@ -13,7 +13,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
-	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -477,8 +477,8 @@ func (o *Orchestrator) reportMergeOutsideWindow(record *storage.ProcessingRecord
 // ("homedepot") or a display name ("Home Depot").
 func (o *Orchestrator) isOwnProvider(name string) bool {
 	return o.provider != nil &&
-		(targets.NormalizeProviderKey(name) == targets.NormalizeProviderKey(o.provider.Name()) ||
-			targets.NormalizeProviderKey(name) == targets.NormalizeProviderKey(o.provider.DisplayName()))
+		(config.NormalizeProviderKey(name) == config.NormalizeProviderKey(o.provider.Name()) ||
+			config.NormalizeProviderKey(name) == config.NormalizeProviderKey(o.provider.DisplayName()))
 }
 
 // recordedTransaction is a transaction that a synced order owned when last seen.

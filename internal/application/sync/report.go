@@ -83,13 +83,14 @@ type SourceCounts struct {
 // FormattedItemReport is the JSON wire representation of one categorized item
 // shared by CLI JSON output and HTTP API responses.
 type FormattedItemReport struct {
-	Name        string  `json:"name"`
-	Price       float64 `json:"price"`
-	Quantity    int     `json:"quantity"`
-	Source      string  `json:"source,omitempty"`
-	CacheSource string  `json:"cache_source,omitempty"`
-	Confidence  float64 `json:"confidence,omitempty"`
-	NeedsReview bool    `json:"needs_review"`
+	Name              string  `json:"name"`
+	Price             float64 `json:"price"`
+	Quantity          int     `json:"quantity"`
+	Source            string  `json:"source,omitempty"`
+	CacheSource       string  `json:"cache_source,omitempty"`
+	Confidence        float64 `json:"confidence,omitempty"`
+	ConfidenceUnknown bool    `json:"confidence_unknown,omitempty"`
+	NeedsReview       bool    `json:"needs_review"`
 }
 
 // FormattedSplitReport is the JSON wire representation of one category
@@ -132,13 +133,14 @@ func FormatOrderReport(r OrderReport, defaultThreshold float64, formatReason fun
 		items := make([]FormattedItemReport, 0, len(sp.Items))
 		for _, it := range sp.Items {
 			items = append(items, FormattedItemReport{
-				Name:        it.Name,
-				Price:       it.Price,
-				Quantity:    it.Quantity,
-				Source:      it.Source,
-				CacheSource: it.CacheSource,
-				Confidence:  it.Confidence,
-				NeedsReview: ItemNeedsReview(it, threshold),
+				Name:              it.Name,
+				Price:             it.Price,
+				Quantity:          it.Quantity,
+				Source:            it.Source,
+				CacheSource:       it.CacheSource,
+				Confidence:        it.Confidence,
+				ConfidenceUnknown: it.ConfidenceUnknown,
+				NeedsReview:       ItemNeedsReview(it, threshold),
 			})
 		}
 		splits = append(splits, FormattedSplitReport{

@@ -408,7 +408,7 @@ func costcoFixHintForError(err error) string {
 }
 
 func providerFixHintForError(provider, account, cookieFile string, err error) string {
-	switch targets.NormalizeProviderKey(provider) {
+	switch config.NormalizeProviderKey(provider) {
 	case targets.ProviderWalmart:
 		display := "~/.walmart-api/cookies.json"
 		if p, pathErr := connectadapter.DefaultWalmartCookiePath(); pathErr == nil {

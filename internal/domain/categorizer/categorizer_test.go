@@ -1281,6 +1281,8 @@ func TestCategorizer_BackendContractThresholdCacheAndReviewFlags(t *testing.T) {
 		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceCache, CacheSource: SourceLLM, CategoryID: "cat_groc", Confidence: 0.95, NeedsReview: true}, 0.75))
 		assert.False(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "cat_groc", Confidence: 0.50}, 0.46))
 		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "cat_groc", Confidence: 0.45}, 0.46))
+		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceLLM, CategoryID: "", Confidence: 0.99}, 0.75))
+		assert.True(t, IsLowConfidence(ItemCategorization{Source: SourceCache, CacheSource: SourceLLM, CategoryID: "   ", Confidence: 0.99}, 0.75))
 	})
 }
 
