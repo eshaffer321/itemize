@@ -376,10 +376,14 @@ func walmartFixHintForError(display string, err error) string {
 	)
 }
 
-func costcoFixHintForError(display string, err error) string {
+func costcoFixHintForError(err error) string {
 	if errors.Is(err, connectadapter.ErrCostcoConfigSymlink) ||
 		errors.Is(err, connectadapter.ErrCostcoConfigNonRegular) ||
 		errors.Is(err, connectadapter.ErrCostcoConfigTooLarge) {
+		display := "~/.costco/config.json"
+		if p, pathErr := connectadapter.DefaultCostcoConfigPath(); pathErr == nil {
+			display = httpsec.ShortenHomePath(p)
+		}
 		return snapshotFileFixHint(
 			targets.ProviderCostco,
 			display,
@@ -388,6 +392,10 @@ func costcoFixHintForError(display string, err error) string {
 			connectadapter.ErrCostcoConfigNonRegular,
 			connectadapter.ErrCostcoConfigTooLarge,
 		)
+	}
+	display := "~/.costco/tokens.json"
+	if p, pathErr := connectadapter.DefaultCostcoTokenPath(); pathErr == nil {
+		display = httpsec.ShortenHomePath(p)
 	}
 	return snapshotFileFixHint(
 		targets.ProviderCostco,
@@ -408,20 +416,7 @@ func providerFixHintForError(provider, account, cookieFile string, err error) st
 		}
 		return walmartFixHintForError(display, err)
 	case targets.ProviderCostco:
-		if errors.Is(err, connectadapter.ErrCostcoConfigSymlink) ||
-			errors.Is(err, connectadapter.ErrCostcoConfigNonRegular) ||
-			errors.Is(err, connectadapter.ErrCostcoConfigTooLarge) {
-			display := "~/.costco/config.json"
-			if p, pathErr := connectadapter.DefaultCostcoConfigPath(); pathErr == nil {
-				display = httpsec.ShortenHomePath(p)
-			}
-			return costcoFixHintForError(display, err)
-		}
-		display := "~/.costco/tokens.json"
-		if p, pathErr := connectadapter.DefaultCostcoTokenPath(); pathErr == nil {
-			display = httpsec.ShortenHomePath(p)
-		}
-		return costcoFixHintForError(display, err)
+		return costcoFixHintForError(err)
 	default:
 		return targets.FixCommand(provider, account, cookieFile)
 	}

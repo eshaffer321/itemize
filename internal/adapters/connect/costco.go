@@ -410,15 +410,9 @@ func (c *CostcoConnector) connectBrowser(
 			return nil, false, nil
 		}
 
-		localEntries, lErr := sess.GetDOMStorageItems(ctx, pageTarget.TargetID, costcoOrigin, true)
-		if lErr != nil {
-			if isSessionClosed(sess, lErr) {
-				return nil, false, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(lErr, browserauth.ErrTransportClosed) {
-				return nil, false, lErr
-			}
-			return nil, false, nil
+		localEntries, lOK, lErr := readCostcoDOMStorage(ctx, sess, pageTarget.TargetID, true)
+		if lErr != nil || !lOK {
+			return nil, false, lErr
 		}
 
 		// Keep the localStorage-only fast path when no active-account metadata
@@ -428,15 +422,9 @@ func (c *CostcoConnector) connectBrowser(
 		// filter enforced so another cached account is never saved instead.
 		cand, found := extractCostcoMSALSession(localEntries, nil, c.currentTime())
 		if !found {
-			sessionEntries, sErr := sess.GetDOMStorageItems(ctx, pageTarget.TargetID, costcoOrigin, false)
-			if sErr != nil {
-				if isSessionClosed(sess, sErr) {
-					return nil, false, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-				}
-				if errors.Is(sErr, browserauth.ErrTransportClosed) {
-					return nil, false, sErr
-				}
-				return nil, false, nil
+			sessionEntries, sOK, sErr := readCostcoDOMStorage(ctx, sess, pageTarget.TargetID, false)
+			if sErr != nil || !sOK {
+				return nil, false, sErr
 			}
 			cand, found = extractCostcoMSALSession(localEntries, sessionEntries, c.currentTime())
 		}
@@ -472,6 +460,22 @@ func (c *CostcoConnector) connectBrowser(
 		return nil, fmt.Errorf("close Costco sign-in browser before saving session: %w", closeErr)
 	}
 	return c.persistCostcoSession(tokenPath, configPath, captured, commit)
+}
+
+func readCostcoDOMStorage(
+	ctx context.Context,
+	sess browserSession,
+	targetID string,
+	isLocalStorage bool,
+) ([]browserauth.DOMStorageEntry, bool, error) {
+	entries, err := sess.GetDOMStorageItems(ctx, targetID, costcoOrigin, isLocalStorage)
+	if err != nil {
+		if fatalErr, fatal := classifyBrowserPollErr(sess, err); fatal {
+			return nil, false, fatalErr
+		}
+		return nil, false, nil
+	}
+	return entries, true, nil
 }
 
 func (c *CostcoConnector) persistCostcoSession(
@@ -847,10 +851,10 @@ func loadExistingCostcoConfig(configPath string) (*costcogo.StoredConfig, error)
 }
 
 func explicitCostcoWarehouse(cfg *config.Config) string {
-	if cfg != nil {
-		return strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.WarehouseNumber, "COSTCO_WAREHOUSE"))
+	if cfg == nil {
+		cfg = &config.Config{}
 	}
-	return strings.TrimSpace(os.Getenv("COSTCO_WAREHOUSE"))
+	return strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.WarehouseNumber, "COSTCO_WAREHOUSE"))
 }
 
 // ResolveCostcoClientConfig is the single source of truth for resolving Costco
@@ -858,6 +862,9 @@ func explicitCostcoWarehouse(cfg *config.Config) string {
 // metadata. It applies costco-go's DefaultWarehouse at runtime when neither
 // specifies a warehouse, without persisting that fallback to disk.
 func ResolveCostcoClientConfig(cfg *config.Config, saved *costcogo.StoredConfig, logger *slog.Logger) costcogo.Config {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
 	warehouse := explicitCostcoWarehouse(cfg)
 	var email string
 	if saved != nil {
@@ -867,11 +874,7 @@ func ResolveCostcoClientConfig(cfg *config.Config, saved *costcogo.StoredConfig,
 		}
 	}
 	if email == "" {
-		if cfg != nil {
-			email = strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL"))
-		} else {
-			email = strings.TrimSpace(os.Getenv("COSTCO_EMAIL"))
-		}
+		email = strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL"))
 	}
 	if warehouse == "" {
 		warehouse = costcogo.DefaultWarehouse

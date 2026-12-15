@@ -123,6 +123,45 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	return data, nil
 }
 
+// openRegularVerifySameFile opens path while rejecting leaf symlinks and
+// non-regular files and verifying the opened handle matches the Lstat identity.
+// Used as the Windows implementation of openRegularNoFollow and directly tested
+// on all platforms.
+//
+//nolint:unused // Called by open_windows.go on Windows builds and tested directly on all platforms.
+func openRegularVerifySameFile(path string) (*os.File, os.FileInfo, error) {
+	linfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, errFileSymlink
+	}
+	if !linfo.Mode().IsRegular() {
+		return nil, nil, errFileNonRegular
+	}
+
+	// #nosec G304 -- opens a local credential snapshot verified via Lstat and SameFile.
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	finfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, nil, errFileNonRegular
+	}
+	if !os.SameFile(linfo, finfo) {
+		_ = f.Close()
+		return nil, nil, errFileSymlink
+	}
+	return f, finfo, nil
+}
+
 // encodeIndentedJSON marshals a credential/cookie snapshot as pretty-printed
 // JSON terminated with a trailing newline.
 func encodeIndentedJSON(v any) ([]byte, error) {
@@ -160,6 +199,22 @@ func newPrivateCookieTempDir(prefix string, seed []byte) (tmpDir, cookiePath str
 	return tmpDir, cookiePath, cleanup, nil
 }
 
+// classifyBrowserPollErr maps browser/CDP poll errors uniformly: returns
+// (fatalErr, true) when the browser closed or the pipe transport died, or
+// (nil, false) for transient poll errors that callers should retry.
+func classifyBrowserPollErr(sess browserSession, err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if isSessionClosed(sess, err) {
+		return fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled), true
+	}
+	if errors.Is(err, browserauth.ErrTransportClosed) {
+		return err, true
+	}
+	return nil, false
+}
+
 // pollBrowserTargets polls sess.GetTargets at interval until onTargets returns
 // done=true or an error, handling context cancellation, browser closure, and
 // CDP transport error classification uniformly across connectors.
@@ -187,11 +242,8 @@ func pollBrowserTargets[T any](
 
 		targets, err := sess.GetTargets(ctx)
 		if err != nil {
-			if isSessionClosed(sess, err) {
-				return zero, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(err, browserauth.ErrTransportClosed) {
-				return zero, err
+			if fatalErr, fatal := classifyBrowserPollErr(sess, err); fatal {
+				return zero, fatalErr
 			}
 			continue
 		}
@@ -228,11 +280,8 @@ func pollBrowserSession[T any](
 
 		cookies, err := sess.GetCookies(ctx)
 		if err != nil {
-			if isSessionClosed(sess, err) {
-				return zero, false, fmt.Errorf("%w: %w", browserauth.ErrBrowserClosed, context.Canceled)
-			}
-			if errors.Is(err, browserauth.ErrTransportClosed) {
-				return zero, false, err
+			if fatalErr, fatal := classifyBrowserPollErr(sess, err); fatal {
+				return zero, false, fatalErr
 			}
 			return zero, false, nil
 		}

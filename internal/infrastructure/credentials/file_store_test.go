@@ -169,3 +169,49 @@ func TestFileStore_WindowsUnsupported(t *testing.T) {
 	_, statErr := os.Stat(path)
 	assert.ErrorIs(t, statErr, os.ErrNotExist)
 }
+
+func TestStageFileAtomicAndWriteFileAtomic(t *testing.T) {
+	t.Run("StageFileAtomic creates missing parent dir and writes 0600 temp file", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "nested", "creds")
+		tmpPath, err := StageFileAtomic(dir, []byte("secret-payload"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = os.Remove(tmpPath) })
+
+		assert.Equal(t, dir, filepath.Dir(tmpPath))
+		got, err := os.ReadFile(tmpPath)
+		require.NoError(t, err)
+		assert.Equal(t, "secret-payload", string(got))
+
+		if runtime.GOOS != "windows" {
+			info, err := os.Stat(tmpPath)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+			dirInfo, err := os.Stat(dir)
+			require.NoError(t, err)
+			assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+		}
+	})
+
+	t.Run("WriteFileAtomic writes atomically and cleans up staged temp file when rename fails", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "tokens.json")
+		require.NoError(t, WriteFileAtomic(target, []byte(`{"v":1}`)))
+		got, err := os.ReadFile(target)
+		require.NoError(t, err)
+		assert.Equal(t, `{"v":1}`, string(got))
+
+		// Renaming a regular temp file over a non-empty directory fails on all OSes;
+		// verify the error propagates and no .credentials-*.tmp file is leaked.
+		blockingDir := filepath.Join(dir, "blocking-dir")
+		require.NoError(t, os.MkdirAll(blockingDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(blockingDir, "keep"), []byte("x"), 0o600))
+
+		err = WriteFileAtomic(blockingDir, []byte(`{"v":2}`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "replace credentials file")
+
+		matches, globErr := filepath.Glob(filepath.Join(dir, ".credentials-*.tmp"))
+		require.NoError(t, globErr)
+		assert.Empty(t, matches, "WriteFileAtomic must remove staged temp file when rename fails")
+	})
+}

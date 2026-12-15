@@ -638,7 +638,7 @@ func replaceAmazonCookieSnapshotAt(destination string, prepared []*amazon.Cookie
 		BrowserFingerprint: fpCopy,
 		UpdatedAt:          now.UTC(),
 	}
-	data, err := json.MarshalIndent(payload, "", "  ")
+	data, err := encodeIndentedJSON(payload)
 	if err != nil {
 		return fmt.Errorf("encode Amazon cookie snapshot: %w", err)
 	}

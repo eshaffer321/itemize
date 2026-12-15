@@ -35,6 +35,10 @@ type Provider struct {
 	rateLimit    time.Duration
 }
 
+func defaultCostcoSDKClient(cfg costcogo.Config) costcoClient {
+	return costcogo.NewClient(cfg)
+}
+
 // NewProvider creates a Costco provider that acquires the shared cross-process
 // Costco token lease around each operation, reloads both tokens.json and
 // config.json under that lease, resolves effective client settings (explicit
@@ -44,12 +48,10 @@ func NewProvider(appCfg *config.Config, logger *slog.Logger) *Provider {
 		logger = slog.Default()
 	}
 	return &Provider{
-		appCfg: appCfg,
-		logger: logger,
-		newSDKClient: func(cfg costcogo.Config) costcoClient {
-			return costcogo.NewClient(cfg)
-		},
-		rateLimit: 3 * time.Second, // Conservative rate limit for Costco
+		appCfg:       appCfg,
+		logger:       logger,
+		newSDKClient: defaultCostcoSDKClient,
+		rateLimit:    3 * time.Second, // Conservative rate limit for Costco
 	}
 }
 
@@ -90,9 +92,7 @@ func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
 	effectiveCfg := connectadapter.ResolveCostcoClientConfig(p.appCfg, savedConfig, p.logger)
 	builder := p.newSDKClient
 	if builder == nil {
-		builder = func(cfg costcogo.Config) costcoClient {
-			return costcogo.NewClient(cfg)
-		}
+		builder = defaultCostcoSDKClient
 	}
 	return builder(effectiveCfg), lease.Release, nil
 }

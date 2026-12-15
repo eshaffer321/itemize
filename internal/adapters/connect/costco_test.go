@@ -1398,4 +1398,37 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		require.ErrorIs(t, err, renameBoom)
 		assert.NoFileExists(t, tokPath, "failed initial save must not leave an orphaned tokens.json active")
 	})
+
+	t.Run("openRegularVerifySameFile enforces symlink, non-regular, and regular-file invariants", func(t *testing.T) {
+		dir := t.TempDir()
+
+		// 1. Missing file returns os.ErrNotExist.
+		_, _, err := openRegularVerifySameFile(filepath.Join(dir, "missing.json"))
+		require.ErrorIs(t, err, os.ErrNotExist)
+
+		// 2. Directory returns errFileNonRegular.
+		subDir := filepath.Join(dir, "subdir")
+		require.NoError(t, os.MkdirAll(subDir, 0o700))
+		_, _, err = openRegularVerifySameFile(subDir)
+		require.ErrorIs(t, err, errFileNonRegular)
+
+		// 3. Regular file opens and returns matching FileInfo and bytes.
+		regPath := filepath.Join(dir, "regular.json")
+		require.NoError(t, os.WriteFile(regPath, []byte(`{"ok":true}`), 0o600))
+		f, info, err := openRegularVerifySameFile(regPath)
+		require.NoError(t, err)
+		defer func() { _ = f.Close() }()
+		assert.True(t, info.Mode().IsRegular())
+		got, err := io.ReadAll(f)
+		require.NoError(t, err)
+		assert.Equal(t, `{"ok":true}`, string(got))
+
+		// 4. Symlink returns errFileSymlink on POSIX.
+		if runtime.GOOS != "windows" {
+			symPath := filepath.Join(dir, "link.json")
+			require.NoError(t, os.Symlink(regPath, symPath))
+			_, _, err = openRegularVerifySameFile(symPath)
+			require.ErrorIs(t, err, errFileSymlink)
+		}
+	})
 }

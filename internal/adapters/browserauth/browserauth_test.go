@@ -982,10 +982,11 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		attachArrived := make(chan struct{})
 		releaseAttach := make(chan struct{})
 		var (
-			mu          sync.Mutex
-			methods     []string
-			detachErr   map[string]any
-			blockAttach = true
+			mu            sync.Mutex
+			methods       []string
+			detachErr     map[string]any
+			closeOnDetach bool
+			blockAttach   = true
 		)
 		peerDone := make(chan struct{})
 		go func() {
@@ -1007,6 +1008,7 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 				methods = append(methods, req.Method)
 				curBlock := blockAttach
 				curDetachErr := detachErr
+				curCloseDetach := closeOnDetach
 				mu.Unlock()
 
 				switch req.Method {
@@ -1027,6 +1029,10 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 						"result": map[string]any{"entries": [][]string{{"k", "v"}}},
 					})
 				case "Target.detachFromTarget":
+					if curCloseDetach {
+						_ = peerWrite.Close()
+						return
+					}
 					if curDetachErr != nil {
 						_ = writeNULJSON(peerWrite, map[string]any{
 							"id":    req.ID,
@@ -1076,13 +1082,19 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		assert.Nil(t, gotEntries)
 		assert.Contains(t, gotDetachErr.Error(), "detach target after DOMStorage read")
 
-		// 3. Specific Chromium -32602 "No session with given id" preserves entries when tab closes post-read.
-		mu.Lock()
-		detachErr = map[string]any{"code": -32602, "message": "No session with given id"}
-		mu.Unlock()
-		gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-GONE", "https://www.costco.com", true)
-		require.NoError(t, gotDetachErr)
-		assert.Equal(t, []DOMStorageEntry{{Key: "k", Value: "v"}}, gotEntries)
+		// 3. Ignorable Chromium detach errors (-32000, -32001, and -32602 "No session with given id") preserve entries.
+		for _, tc := range []map[string]any{
+			{"code": -32000, "message": "Target closed"},
+			{"code": -32001, "message": "Session with given id not found"},
+			{"code": -32602, "message": "No session with given id"},
+		} {
+			mu.Lock()
+			detachErr = tc
+			mu.Unlock()
+			gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-GONE", "https://www.costco.com", true)
+			require.NoError(t, gotDetachErr)
+			assert.Equal(t, []DOMStorageEntry{{Key: "k", Value: "v"}}, gotEntries)
+		}
 
 		// 4. Other -32602 errors remain non-ignorable and must not return entries.
 		mu.Lock()
@@ -1091,6 +1103,17 @@ func TestCDPClient_GetDOMStorageItems(t *testing.T) {
 		gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-INVALID", "https://www.costco.com", true)
 		require.Error(t, gotDetachErr)
 		assert.Nil(t, gotEntries)
+
+		// 5. Transport closure (ErrTransportClosed) during detach after a clean read preserves entries.
+		mu.Lock()
+		detachErr = nil
+		closeOnDetach = true
+		mu.Unlock()
+		gotEntries, gotDetachErr = client.GetDOMStorageItems(t.Context(), "T-DETACH-EOF", "https://www.costco.com", true)
+		require.NoError(t, gotDetachErr)
+		assert.Equal(t, []DOMStorageEntry{{Key: "k", Value: "v"}}, gotEntries)
+		assert.True(t, isIgnorableDetachErr(ErrBrowserClosed))
+		assert.True(t, isIgnorableDetachErr(ErrTransportClosed))
 
 		_ = client.Close()
 		_ = peerWrite.Close()
