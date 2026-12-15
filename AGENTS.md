@@ -96,14 +96,9 @@ Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area
   Info = normal operation, Warn = recovered, Error = needs attention. Never log cookies, tokens or keys.
 - **Change interfaces you own in place.** Update every implementation and test fake; don't add an optional
   extension interface with a type-assertion fallback.
-- **Tests never touch the developer's real logins or data.** Set `HOME` to `t.TempDir()` and
-  `ITEMIZE_DISABLE_KEYCHAIN` to `1`. Env vars beat both, so also clear inherited credentials
-  (`MONARCH_COOKIE`, LLM API keys, `CATEGORIZER_PROVIDER`) and point path overrides into `t.TempDir()`:
-  a file inside it for `ITEMIZE_CREDENTIALS_FILE`, `ITEMIZE_OWNERS_FILE`, `AMAZON_COOKIE_FILE` and
-  `HOMEDEPOT_COOKIE_FILE`; the directory itself for `ITEMIZE_AUTH_DIR` and `ITEMIZE_TARGET_DIR`.
-  For the database, set `MONARCH_DB_PATH` to a file under `t.TempDir()` when no `config.yaml` loads;
-  when one does, it ignores `MONARCH_DB_PATH`, so set `cfg.Storage.DatabasePath` to such a file instead. In `internal/cli`, `clearCLIAuthLLMEnv` clears the LLM keys and sets
-  the keychain and credentials-file vars.
+- **Tests never touch the developer's real logins or data.** Env vars beat a temp `HOME`, so a test that
+  loads config, credentials or the database also clears inherited credentials and points every path
+  override into `t.TempDir()`. The full list: `docs/testing.md` ("Test Integrity & Isolation").
 - **Fakes** live in each package's `_test.go` files. The shared one is `storage.MockRepository`
   (`internal/infrastructure/storage/mock.go`): update it when `storage.Repository` changes.
 - **Keep help text in step.** Flags are documented in `internal/cli/usage.go` (`itemize -h`) and
