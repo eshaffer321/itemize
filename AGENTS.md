@@ -28,7 +28,9 @@ and `.env`. Every command that opens the database first applies pending migratio
 rows (for example `00016`), so even the safe commands below can change it. Saved logins are in the OS keyring, `~/.itemize/`, `~/.amazon-go/` and `~/.walmart-api/`.
 
 - **Safe:** `./itemize doctor -offline`, `status`, `history`, `unmatched list`, and any sync with `-dry-run`
-  (real retailer and LLM calls, no Monarch writes; it still records the run and category cache in SQLite).
+  (real retailer and LLM calls, no Monarch writes). It still writes SQLite: the run, the category cache,
+  and each order's current record, so a failed order's status and error become `dry-run` (history keeps
+  the old attempt).
 - **Ask first:** a sync without `-dry-run` (with or without `-force`), `undo`, `learn`, `connect`,
   `disconnect`, `auth login|logout`, `owners set|clear`, `cache delete|clear`, `unmatched dismiss|clear`.
 - **Never** delete or reset `monarch_sync.db` or its `.lock`. Without the ledger, the next sync splits
