@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,11 +18,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/service"
+	appsync "github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
 
 func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
@@ -655,4 +662,452 @@ func TestSyncHandler_StartSync_ServiceShuttingDownReturns503(t *testing.T) {
 		close(release)
 		require.NoError(t, <-shutdownDone)
 	})
+}
+
+func TestSyncHandler_ToSyncResultResponseProjection(t *testing.T) {
+	t.Run("nil result stays nil", func(t *testing.T) {
+		resp := toSyncJobResponse(&service.SyncJob{
+			ID:        "job-nil",
+			Provider:  "walmart",
+			Status:    service.StatusRunning,
+			StartedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+		})
+		assert.Nil(t, resp.Result)
+	})
+
+	t.Run("zero fetch_summary is omitted while empty order_reports serializes as []", func(t *testing.T) {
+		resp := toSyncJobResponse(&service.SyncJob{
+			ID:        "job-empty",
+			Provider:  "walmart",
+			Status:    service.StatusCompleted,
+			StartedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+			Result: &appsync.Result{
+				ProcessedCount: 0,
+			},
+		})
+		require.NotNil(t, resp.Result)
+		assert.Nil(t, resp.Result.FetchSummary)
+		assert.NotNil(t, resp.Result.OrderReports)
+		assert.Empty(t, resp.Result.OrderReports)
+
+		raw, err := json.Marshal(resp)
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), `"fetch_summary"`)
+		assert.Contains(t, string(raw), `"order_reports":[]`)
+	})
+
+	t.Run("projects full SyncResultResponse fields with ItemNeedsReview parity and diagnostic sanitization", func(t *testing.T) {
+		orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+		job := &service.SyncJob{
+			ID:        "job-full",
+			Provider:  "amazon",
+			Status:    service.StatusCompleted,
+			StartedAt: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+			Result: &appsync.Result{
+				RunID:                42,
+				ProcessedCount:       2,
+				SkippedCount:         3, // includes pending + unmatched
+				PendingCount:         1,
+				UnmatchedCount:       1,
+				RefundProcessedCount: 1,
+				RefundSkippedCount:   2,
+				ErrorCount:           1,
+				FetchSummary: appsync.FetchSummary{
+					OrdersFetched:      6,
+					TransactionsCount:  12,
+					TotalCategories:    40,
+					EligibleCategories: 35,
+					Owner:              "Alex",
+				},
+				Sources: appsync.SourceCounts{
+					Rules:         1,
+					Cache:         2,
+					User:          1,
+					LLM:           3,
+					Unassigned:    1,
+					LowConfidence: 2,
+				},
+				ReviewThreshold: 0.80,
+				OrderReports: []appsync.OrderReport{
+					{
+						OrderID:                 "ORD-1",
+						OrderDate:               orderDate,
+						OrderTotal:              50.00,
+						Outcome:                 appsync.OutcomeProcessed,
+						TransactionID:           "tx-1",
+						TransactionAmount:       -50.00,
+						MatchedTransactionCount: 1,
+						Splits: []appsync.SplitReport{
+							{
+								CategoryID:   "cat-groc",
+								CategoryName: "Groceries",
+								Amount:       -50.00,
+								Items: []appsync.ItemReport{
+									{
+										Name:       "Low Conf LLM Item",
+										Price:      20.00,
+										Quantity:   1,
+										Source:     categorizer.SourceLLM,
+										Confidence: 0.79,
+									},
+									{
+										Name:        "Confirmed User Cache Item",
+										Price:       15.00,
+										Quantity:    2,
+										Source:      categorizer.SourceCache,
+										CacheSource: categorizer.SourceUser,
+										Confidence:  0.10,
+									},
+									{
+										Name:              "Unknown Conf LLM Cache Item",
+										Price:             15.00,
+										Quantity:          1,
+										Source:            categorizer.SourceCache,
+										CacheSource:       categorizer.SourceLLM,
+										ConfidenceUnknown: true,
+									},
+								},
+							},
+						},
+						Refunds: []appsync.OrderReport{
+							{
+								OrderID:           "ORD-1-REFUND",
+								OrderDate:         orderDate,
+								OrderTotal:        10.00,
+								Outcome:           appsync.OutcomeRefund,
+								TransactionID:     "tx-ref-1",
+								TransactionAmount: 10.00,
+								Splits: []appsync.SplitReport{
+									{
+										CategoryID:   "cat-groc",
+										CategoryName: "Groceries",
+										Amount:       10.00,
+										Items: []appsync.ItemReport{
+											{
+												Name:       "Returned Item",
+												Price:      10.00,
+												Quantity:   1,
+												Source:     categorizer.SourceLLM,
+												Confidence: 0.90,
+											},
+										},
+									},
+								},
+							},
+						},
+					},
+					{
+						OrderID:    "amazon-refund-group:g1",
+						OrderDate:  orderDate,
+						OrderTotal: -12.00,
+						Outcome:    appsync.OutcomeRefundGroup,
+						Reason:     "error with session_id=leakme",
+						GroupSize:  2,
+						GroupItems: []string{"Widget A", "Widget B"},
+					},
+				},
+				NonOrderErrors: []error{
+					nil,
+					errors.New("partial fetch failed with session_id=supersecret"),
+				},
+			},
+		}
+
+		resp := toSyncJobResponse(job)
+		require.NotNil(t, resp.Result)
+		res := resp.Result
+		assert.Equal(t, int64(42), res.RunID)
+		assert.Equal(t, 2, res.ProcessedCount)
+		assert.Equal(t, 3, res.SkippedCount)
+		assert.Equal(t, 1, res.PendingCount)
+		assert.Equal(t, 1, res.UnmatchedCount)
+		assert.Equal(t, 1, res.RefundProcessedCount)
+		assert.Equal(t, 2, res.RefundSkippedCount)
+		assert.Equal(t, 1, res.ErrorCount)
+		assert.Equal(t, 0.80, res.ReviewThreshold)
+
+		require.NotNil(t, res.FetchSummary)
+		assert.Equal(t, dto.SyncFetchSummaryResponse{
+			OrdersFetched:      6,
+			TransactionsCount:  12,
+			TotalCategories:    40,
+			EligibleCategories: 35,
+			Owner:              "Alex",
+		}, *res.FetchSummary)
+		assert.Equal(t, dto.SyncSourceCountsResponse{
+			Rules:         1,
+			Cache:         2,
+			User:          1,
+			LLM:           3,
+			Unassigned:    1,
+			LowConfidence: 2,
+		}, res.Sources)
+
+		require.Len(t, res.OrderReports, 2)
+		ord := res.OrderReports[0]
+		assert.Equal(t, "ORD-1", ord.OrderID)
+		assert.Equal(t, "2026-12-10", ord.OrderDate)
+		assert.Equal(t, "processed", ord.Outcome)
+		require.Len(t, ord.Splits, 1)
+		require.Len(t, ord.Splits[0].Items, 3)
+		assert.True(t, ord.Splits[0].Items[0].NeedsReview, "0.79 < 0.80 threshold")
+		assert.False(t, ord.Splits[0].Items[1].NeedsReview, "confirmed user cache never needs review")
+		assert.True(t, ord.Splits[0].Items[2].NeedsReview, "unknown confidence LLM cache needs review")
+		require.Len(t, ord.Refunds, 1)
+		assert.Equal(t, "ORD-1-REFUND", ord.Refunds[0].OrderID)
+		assert.False(t, ord.Refunds[0].Splits[0].Items[0].NeedsReview, "0.90 >= 0.80 threshold")
+
+		grp := res.OrderReports[1]
+		assert.Equal(t, "refund_group", grp.Outcome)
+		assert.Equal(t, 2, grp.GroupSize)
+		assert.Equal(t, []string{"Widget A", "Widget B"}, grp.GroupItems)
+		assert.NotContains(t, grp.Reason, "leakme")
+
+		require.Len(t, res.NonOrderErrors, 1)
+		assert.NotContains(t, res.NonOrderErrors[0], "supersecret")
+		assert.Contains(t, res.NonOrderErrors[0], "partial fetch failed")
+	})
+}
+
+type syncHandlerTestItem struct {
+	name  string
+	price float64
+}
+
+func (i syncHandlerTestItem) GetName() string        { return i.name }
+func (i syncHandlerTestItem) GetPrice() float64      { return i.price }
+func (i syncHandlerTestItem) GetQuantity() float64   { return 1 }
+func (i syncHandlerTestItem) GetUnitPrice() float64  { return i.price }
+func (i syncHandlerTestItem) GetDescription() string { return "" }
+func (i syncHandlerTestItem) GetSKU() string         { return "" }
+func (i syncHandlerTestItem) GetCategory() string    { return "" }
+
+type syncHandlerTestOrder struct {
+	id           string
+	date         time.Time
+	total        float64
+	providerName string
+	items        []providers.OrderItem
+}
+
+func (o syncHandlerTestOrder) GetID() string                   { return o.id }
+func (o syncHandlerTestOrder) GetDate() time.Time              { return o.date }
+func (o syncHandlerTestOrder) GetTotal() float64               { return o.total }
+func (o syncHandlerTestOrder) GetSubtotal() float64            { return o.total }
+func (o syncHandlerTestOrder) GetTax() float64                 { return 0 }
+func (o syncHandlerTestOrder) GetTip() float64                 { return 0 }
+func (o syncHandlerTestOrder) GetFees() float64                { return 0 }
+func (o syncHandlerTestOrder) GetItems() []providers.OrderItem { return o.items }
+func (o syncHandlerTestOrder) GetProviderName() string         { return o.providerName }
+func (o syncHandlerTestOrder) GetRawData() interface{}         { return nil }
+
+type syncHandlerTestProvider struct {
+	orders        []providers.Order
+	partialErrors []error
+}
+
+func (p *syncHandlerTestProvider) Name() string        { return "costco" }
+func (p *syncHandlerTestProvider) DisplayName() string { return "Costco" }
+func (p *syncHandlerTestProvider) FetchOrders(context.Context, providers.FetchOptions) (providers.FetchResult, error) {
+	return providers.FetchResult{Orders: p.orders, PartialErrors: p.partialErrors}, nil
+}
+func (p *syncHandlerTestProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
+	return nil, nil
+}
+func (p *syncHandlerTestProvider) SupportsDeliveryTips() bool        { return false }
+func (p *syncHandlerTestProvider) SupportsRefunds() bool             { return false }
+func (p *syncHandlerTestProvider) SupportsBulkFetch() bool           { return true }
+func (p *syncHandlerTestProvider) GetRateLimit() time.Duration       { return 0 }
+func (p *syncHandlerTestProvider) HealthCheck(context.Context) error { return nil }
+
+type syncHandlerStubBackend struct{}
+
+func (b *syncHandlerStubBackend) Info() categorizer.BackendInfo {
+	return categorizer.BackendInfo{Provider: "stub", Model: "stub-model"}
+}
+
+func (b *syncHandlerStubBackend) Classify(_ context.Context, req categorizer.ClassifyRequest) (*categorizer.ClassifyResponse, error) {
+	decisions := make([]categorizer.ItemDecision, len(req.Items))
+	for i, it := range req.Items {
+		conf := 0.92
+		if strings.Contains(it.Name, "Uncertain") {
+			conf = 0.55
+		}
+		decisions[i] = categorizer.ItemDecision{
+			CategoryID:   "cat-llm",
+			CategoryName: "Groceries",
+			Confidence:   conf,
+			Source:       categorizer.SourceLLM,
+		}
+	}
+	return &categorizer.ClassifyResponse{Model: "stub-model", Decisions: decisions}, nil
+}
+
+func (b *syncHandlerStubBackend) HealthCheck(context.Context) error { return nil }
+
+func TestSyncHandler_NoCacheEndToEndAndRunIDLinkage(t *testing.T) {
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "handler_sync.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     "organic milk",
+		ItemName:     "Organic Milk",
+		CategoryID:   "cat-cached",
+		CategoryName: "Cached Category",
+		Source:       storage.CacheSourceUser,
+	}))
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	staleDate := today.AddDate(0, 0, -10)
+
+	mClient := newTestMonarchClient(t, func(r *http.Request) (*http.Response, error) {
+		bodyBytes, _ := io.ReadAll(r.Body)
+		body := string(bodyBytes)
+		if strings.Contains(body, "categories") && !strings.Contains(body, "allTransactions") {
+			return jsonResponse(http.StatusOK, map[string]any{
+				"data": map[string]any{
+					"categories": []map[string]any{
+						{"id": "cat-cached", "name": "Cached Category", "isDisabled": false, "group": map[string]any{"id": "g1", "name": "Living", "type": "expense"}},
+						{"id": "cat-llm", "name": "Groceries", "isDisabled": false, "group": map[string]any{"id": "g1", "name": "Living", "type": "expense"}},
+					},
+				},
+			}), nil
+		}
+		return jsonResponse(http.StatusOK, map[string]any{
+			"data": map[string]any{
+				"allTransactions": map[string]any{
+					"totalCount": 1,
+					"results": []map[string]any{
+						{
+							"id":       "tx-matched-1",
+							"amount":   -25.00,
+							"date":     today.Format("2006-01-02"),
+							"merchant": map[string]any{"id": "m-costco", "name": "Costco"},
+						},
+					},
+				},
+			},
+		}), nil
+	})
+
+	sharedClients := &clients.Clients{
+		Monarch:         mClient,
+		Categorizer:     categorizer.NewCategorizerWithBackend(&syncHandlerStubBackend{}, clients.NewStorageCache(store, nil)),
+		ReviewThreshold: 0.75,
+	}
+
+	orders := []providers.Order{
+		syncHandlerTestOrder{
+			id:           "CST-MATCHED",
+			date:         today,
+			total:        25.00,
+			providerName: "Costco",
+			items: []providers.OrderItem{
+				syncHandlerTestItem{name: "Organic Milk", price: 10.00},
+				syncHandlerTestItem{name: "Uncertain Snack", price: 15.00},
+			},
+		},
+		syncHandlerTestOrder{
+			id:           "CST-PENDING",
+			date:         today,
+			total:        19.99,
+			providerName: "Costco",
+			items:        []providers.OrderItem{syncHandlerTestItem{name: "Fresh Item", price: 19.99}},
+		},
+		syncHandlerTestOrder{
+			id:           "CST-UNMATCHED",
+			date:         staleDate,
+			total:        33.00,
+			providerName: "Costco",
+			items:        []providers.OrderItem{syncHandlerTestItem{name: "Old Item", price: 33.00}},
+		},
+	}
+
+	svc := service.NewSyncService(&config.Config{}, sharedClients, store, nil, map[string]service.ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &syncHandlerTestProvider{
+				orders:        orders,
+				partialErrors: []error{errors.New("online fetch failed")},
+			}, nil
+		},
+	})
+
+	syncHandler := NewSyncHandler(svc)
+	runsHandler := NewRunsHandler(store)
+
+	startReq := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"costco","dry_run":true,"no_cache":true,"lookback_days":14}`))
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	syncHandler.StartSync(startRec, startReq)
+	require.Equal(t, http.StatusAccepted, startRec.Code)
+
+	var startResp dto.StartSyncResponse
+	require.NoError(t, json.NewDecoder(startRec.Body).Decode(&startResp))
+
+	var jobResp dto.SyncJobResponse
+	require.Eventually(t, func() bool {
+		getReq := withJobIDParam(httptest.NewRequest(http.MethodGet, "/api/sync/"+startResp.JobID, nil), startResp.JobID)
+		getRec := httptest.NewRecorder()
+		syncHandler.GetSyncStatus(getRec, getReq)
+		if getRec.Code != http.StatusOK {
+			return false
+		}
+		if err := json.NewDecoder(getRec.Body).Decode(&jobResp); err != nil {
+			return false
+		}
+		return jobResp.Status == string(service.StatusCompleted) || jobResp.Status == string(service.StatusFailed)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, string(service.StatusCompleted), jobResp.Status, "error=%v", jobResp.Error)
+	require.NotNil(t, jobResp.Result)
+	res := jobResp.Result
+
+	assert.Positive(t, res.RunID)
+	assert.Equal(t, 1, res.ProcessedCount)
+	assert.Equal(t, 2, res.SkippedCount) // pending + unmatched preserved
+	assert.Equal(t, 1, res.PendingCount)
+	assert.Equal(t, 1, res.UnmatchedCount)
+	assert.Equal(t, 1, res.ErrorCount) // partial fetch error
+	assert.Equal(t, 0.75, res.ReviewThreshold)
+
+	require.NotNil(t, res.FetchSummary)
+	assert.Equal(t, 3, res.FetchSummary.OrdersFetched)
+	assert.Equal(t, 1, res.FetchSummary.TransactionsCount)
+	assert.Equal(t, 2, res.FetchSummary.TotalCategories)
+	assert.Equal(t, 2, res.FetchSummary.EligibleCategories)
+
+	// no_cache=true bypassed pre-populated SQLite cache for Organic Milk.
+	assert.Equal(t, 0, res.Sources.Cache)
+	assert.Equal(t, 2, res.Sources.LLM)
+	assert.Equal(t, 1, res.Sources.LowConfidence)
+	snackCached, err := store.PeekCachedCategory("uncertain snack")
+	require.NoError(t, err)
+	assert.Nil(t, snackCached)
+
+	require.Len(t, res.OrderReports, 3)
+	assert.Equal(t, "CST-MATCHED", res.OrderReports[0].OrderID)
+	require.Len(t, res.OrderReports[0].Splits, 1)
+	require.Len(t, res.OrderReports[0].Splits[0].Items, 2)
+	assert.False(t, res.OrderReports[0].Splits[0].Items[0].NeedsReview)
+	assert.True(t, res.OrderReports[0].Splits[0].Items[1].NeedsReview)
+
+	require.Len(t, res.NonOrderErrors, 1)
+	assert.Contains(t, res.NonOrderErrors[0], "online fetch failed")
+
+	// Verify run_id links directly to GET /api/runs/{id}.
+	runIDStr := strconv.FormatInt(res.RunID, 10)
+	runReq := httptest.NewRequest(http.MethodGet, "/api/runs/"+runIDStr, nil)
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", runIDStr)
+	runReq = runReq.WithContext(context.WithValue(runReq.Context(), chi.RouteCtxKey, rctx))
+	runRec := httptest.NewRecorder()
+	runsHandler.Get(runRec, runReq)
+	require.Equal(t, http.StatusOK, runRec.Code)
+
+	var runResp dto.SyncRunResponse
+	require.NoError(t, json.NewDecoder(runRec.Body).Decode(&runResp))
+	assert.Equal(t, res.RunID, runResp.ID)
+	assert.Equal(t, "Costco", runResp.Provider)
+	assert.True(t, runResp.DryRun)
 }

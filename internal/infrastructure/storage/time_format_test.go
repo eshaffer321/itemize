@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"os"
 	"testing"
 	"time"
@@ -81,4 +82,53 @@ func TestWithTimeFormat(t *testing.T) {
 	for _, tt := range tests {
 		assert.Equal(t, tt.want, withTimeFormat(tt.in), tt.in)
 	}
+}
+
+func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.T) {
+	tmpDB := createTempDB(t)
+	defer os.Remove(tmpDB)
+
+	store, err := NewStorage(tmpDB)
+	require.NoError(t, err)
+	defer store.Close()
+
+	// Hold two connections open simultaneously so the pool opens a second
+	// connection and both must have busy_timeout and foreign_keys configured.
+	ctx := context.Background()
+	c1, err := store.db.Conn(ctx)
+	require.NoError(t, err)
+	defer c1.Close()
+
+	c2, err := store.db.Conn(ctx)
+	require.NoError(t, err)
+	defer c2.Close()
+
+	for i, c := range []*struct {
+		queryRow func(string, ...any) interface{ Scan(...any) error }
+	}{
+		{queryRow: func(q string, args ...any) interface{ Scan(...any) error } {
+			return c1.QueryRowContext(ctx, q, args...)
+		}},
+		{queryRow: func(q string, args ...any) interface{ Scan(...any) error } {
+			return c2.QueryRowContext(ctx, q, args...)
+		}},
+	} {
+		var timeoutMs int
+		require.NoError(t, c.queryRow("PRAGMA busy_timeout").Scan(&timeoutMs), "conn %d", i)
+		assert.Equal(t, 5000, timeoutMs, "conn %d", i)
+
+		var fk int
+		require.NoError(t, c.queryRow("PRAGMA foreign_keys").Scan(&fk), "conn %d", i)
+		assert.Equal(t, 1, fk, "conn %d", i)
+	}
+
+	// Preserves caller-supplied pragma overrides without duplicating them.
+	assert.Equal(t,
+		"test.db?_pragma=busy_timeout(1000)&_pragma=foreign_keys(1)",
+		withSQLitePragmas("test.db?_pragma=busy_timeout(1000)"),
+	)
+	assert.Equal(t,
+		"test.db?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)",
+		withSQLitePragmas("test.db"),
+	)
 }

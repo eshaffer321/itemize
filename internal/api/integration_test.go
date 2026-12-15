@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -16,10 +18,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
@@ -1634,4 +1640,216 @@ func TestAPI_Integration_SyncRunsFilteringAndPagination(t *testing.T) {
 		require.NoError(t, json.NewDecoder(respBad.Body).Decode(&apiErr))
 		assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
 	})
+}
+
+type integrationRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f integrationRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+type integrationOrderItem struct {
+	name  string
+	price float64
+}
+
+func (i integrationOrderItem) GetName() string        { return i.name }
+func (i integrationOrderItem) GetPrice() float64      { return i.price }
+func (i integrationOrderItem) GetQuantity() float64   { return 1 }
+func (i integrationOrderItem) GetUnitPrice() float64  { return i.price }
+func (i integrationOrderItem) GetDescription() string { return "" }
+func (i integrationOrderItem) GetSKU() string         { return "" }
+func (i integrationOrderItem) GetCategory() string    { return "" }
+
+type integrationOrder struct {
+	id    string
+	date  time.Time
+	total float64
+	items []providers.OrderItem
+}
+
+func (o integrationOrder) GetID() string                   { return o.id }
+func (o integrationOrder) GetDate() time.Time              { return o.date }
+func (o integrationOrder) GetTotal() float64               { return o.total }
+func (o integrationOrder) GetSubtotal() float64            { return o.total }
+func (o integrationOrder) GetTax() float64                 { return 0 }
+func (o integrationOrder) GetTip() float64                 { return 0 }
+func (o integrationOrder) GetFees() float64                { return 0 }
+func (o integrationOrder) GetItems() []providers.OrderItem { return o.items }
+func (o integrationOrder) GetProviderName() string         { return "Costco" }
+func (o integrationOrder) GetRawData() interface{}         { return nil }
+
+type integrationProvider struct {
+	orders []providers.Order
+}
+
+func (p *integrationProvider) Name() string        { return "costco" }
+func (p *integrationProvider) DisplayName() string { return "Costco" }
+func (p *integrationProvider) FetchOrders(context.Context, providers.FetchOptions) (providers.FetchResult, error) {
+	return providers.FetchResult{Orders: p.orders}, nil
+}
+func (p *integrationProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
+	return nil, nil
+}
+func (p *integrationProvider) SupportsDeliveryTips() bool        { return false }
+func (p *integrationProvider) SupportsRefunds() bool             { return false }
+func (p *integrationProvider) SupportsBulkFetch() bool           { return true }
+func (p *integrationProvider) GetRateLimit() time.Duration       { return 0 }
+func (p *integrationProvider) HealthCheck(context.Context) error { return nil }
+
+type integrationStubBackend struct{}
+
+func (b *integrationStubBackend) Info() categorizer.BackendInfo {
+	return categorizer.BackendInfo{Provider: "stub", Model: "stub-model"}
+}
+
+func (b *integrationStubBackend) Classify(_ context.Context, req categorizer.ClassifyRequest) (*categorizer.ClassifyResponse, error) {
+	decisions := make([]categorizer.ItemDecision, len(req.Items))
+	for i := range req.Items {
+		decisions[i] = categorizer.ItemDecision{
+			CategoryID:   "cat-llm",
+			CategoryName: "Groceries",
+			Confidence:   0.88,
+			Source:       categorizer.SourceLLM,
+		}
+	}
+	return &categorizer.ClassifyResponse{Model: "stub-model", Decisions: decisions}, nil
+}
+
+func (b *integrationStubBackend) HealthCheck(context.Context) error { return nil }
+
+func TestAPI_Integration_SyncNoCacheAndRunLinkage(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "sync_api.db")
+	store, err := storage.NewStorage(dbPath)
+	require.NoError(t, err)
+	defer store.Close()
+
+	require.NoError(t, store.UpsertCachedCategory(&storage.CategoryCacheEntry{
+		CacheKey:     "organic milk",
+		ItemName:     "Organic Milk",
+		CategoryID:   "cat-cached",
+		CategoryName: "Cached Category",
+		Source:       storage.CacheSourceUser,
+	}))
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	mClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: "https://monarch.test",
+		Cookie:  "session_id=test",
+		HTTPClient: &http.Client{
+			Transport: integrationRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				bodyBytes, _ := io.ReadAll(r.Body)
+				body := string(bodyBytes)
+				var payload map[string]any
+				if strings.Contains(body, "categories") && !strings.Contains(body, "allTransactions") {
+					payload = map[string]any{
+						"data": map[string]any{
+							"categories": []map[string]any{
+								{"id": "cat-cached", "name": "Cached Category", "isDisabled": false, "group": map[string]any{"id": "g1", "name": "Living", "type": "expense"}},
+								{"id": "cat-llm", "name": "Groceries", "isDisabled": false, "group": map[string]any{"id": "g1", "name": "Living", "type": "expense"}},
+							},
+						},
+					}
+				} else {
+					payload = map[string]any{
+						"data": map[string]any{
+							"allTransactions": map[string]any{
+								"totalCount": 1,
+								"results": []map[string]any{
+									{
+										"id":       "tx-int-1",
+										"amount":   -18.00,
+										"date":     today.Format("2006-01-02"),
+										"merchant": map[string]any{"id": "m-costco", "name": "Costco"},
+									},
+								},
+							},
+						},
+					}
+				}
+				raw, mErr := json.Marshal(payload)
+				if mErr != nil {
+					return nil, mErr
+				}
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/json")
+				return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+			}),
+		},
+	})
+	require.NoError(t, err)
+
+	sharedClients := &clients.Clients{
+		Monarch:         mClient,
+		Categorizer:     categorizer.NewCategorizerWithBackend(&integrationStubBackend{}, clients.NewStorageCache(store, nil)),
+		ReviewThreshold: 0.75,
+	}
+	svc := service.NewSyncService(&config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}, sharedClients, store, nil, map[string]service.ProviderFactory{
+		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &integrationProvider{
+				orders: []providers.Order{
+					integrationOrder{
+						id:    "CST-INT-1",
+						date:  today,
+						total: 18.00,
+						items: []providers.OrderItem{
+							integrationOrderItem{name: "Organic Milk", price: 18.00},
+						},
+					},
+				},
+			}, nil
+		},
+	})
+
+	server := api.NewServer(api.DefaultConfig(), store, svc, mClient, nil)
+	ts := httptest.NewServer(server.Router())
+	defer ts.Close()
+
+	postResp, err := http.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"costco","dry_run":true,"no_cache":true,"lookback_days":14}`))
+	require.NoError(t, err)
+	defer postResp.Body.Close()
+	require.Equal(t, http.StatusAccepted, postResp.StatusCode)
+
+	var startResp dto.StartSyncResponse
+	require.NoError(t, json.NewDecoder(postResp.Body).Decode(&startResp))
+
+	var jobResp dto.SyncJobResponse
+	require.Eventually(t, func() bool {
+		resp, getErr := http.Get(ts.URL + "/api/sync/" + startResp.JobID)
+		if getErr != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return false
+		}
+		if decErr := json.NewDecoder(resp.Body).Decode(&jobResp); decErr != nil {
+			return false
+		}
+		return jobResp.Status == string(service.StatusCompleted) || jobResp.Status == string(service.StatusFailed)
+	}, 5*time.Second, 10*time.Millisecond)
+
+	require.Equal(t, string(service.StatusCompleted), jobResp.Status, "error=%v", jobResp.Error)
+	require.NotNil(t, jobResp.Result)
+	assert.Positive(t, jobResp.Result.RunID)
+	assert.Equal(t, 1, jobResp.Result.ProcessedCount)
+	assert.Equal(t, 0, jobResp.Result.Sources.Cache)
+	assert.Equal(t, 1, jobResp.Result.Sources.LLM)
+	require.NotNil(t, jobResp.Result.FetchSummary)
+	assert.Equal(t, 1, jobResp.Result.FetchSummary.OrdersFetched)
+	require.Len(t, jobResp.Result.OrderReports, 1)
+	assert.Equal(t, "CST-INT-1", jobResp.Result.OrderReports[0].OrderID)
+
+	// Confirm run_id links directly to GET /api/runs/{id}.
+	runResp, err := http.Get(ts.URL + "/api/runs/" + strconv.FormatInt(jobResp.Result.RunID, 10))
+	require.NoError(t, err)
+	defer runResp.Body.Close()
+	require.Equal(t, http.StatusOK, runResp.StatusCode)
+	var run dto.SyncRunResponse
+	require.NoError(t, json.NewDecoder(runResp.Body).Decode(&run))
+	assert.Equal(t, jobResp.Result.RunID, run.ID)
+	assert.Equal(t, "Costco", run.Provider)
+	assert.True(t, run.DryRun)
 }

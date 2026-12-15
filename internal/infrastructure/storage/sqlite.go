@@ -32,7 +32,7 @@ var _ Repository = (*Storage)(nil)
 
 // NewStorage creates a new storage instance with SQLite database
 func NewStorage(dbPath string) (*Storage, error) {
-	db, err := sql.Open("sqlite", withTimeFormat(dbPath))
+	db, err := sql.Open("sqlite", withSQLitePragmas(withTimeFormat(dbPath)))
 	if err != nil {
 		return nil, err
 	}
@@ -67,6 +67,25 @@ func withTimeFormat(dbPath string) string {
 		sep = "&"
 	}
 	return dbPath + sep + "_time_format=sqlite"
+}
+
+// withSQLitePragmas configures per-connection SQLite pragmas on the DSN so
+// every pooled connection enforces foreign keys and waits through transient
+// write lock contention (e.g., concurrent dry-run sync jobs in `itemize serve`).
+func withSQLitePragmas(dsn string) string {
+	add := func(s, key, val string) string {
+		if strings.Contains(s, "_pragma="+key+"(") {
+			return s
+		}
+		sep := "?"
+		if strings.Contains(s, "?") {
+			sep = "&"
+		}
+		return s + sep + "_pragma=" + key + "(" + val + ")"
+	}
+	dsn = add(dsn, "busy_timeout", "5000")
+	dsn = add(dsn, "foreign_keys", "1")
+	return dsn
 }
 
 // runMigrations uses goose to run all pending migrations

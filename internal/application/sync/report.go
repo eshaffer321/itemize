@@ -27,6 +27,24 @@ func EffectiveReviewThreshold(threshold float64) float64 {
 	return threshold
 }
 
+// ItemNeedsReview reports whether a categorized item report requires human
+// review under threshold: explicitly flagged items, or unconfirmed LLM /
+// LLM-cache items with unknown confidence or confidence below the effective
+// review threshold.
+func ItemNeedsReview(item ItemReport, threshold float64) bool {
+	threshold = EffectiveReviewThreshold(threshold)
+	if item.NeedsReview {
+		return true
+	}
+	if item.Source == categorizer.SourceLLM && (item.ConfidenceUnknown || item.Confidence < threshold) {
+		return true
+	}
+	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && (item.ConfidenceUnknown || item.Confidence < threshold) {
+		return true
+	}
+	return false
+}
+
 // OrderOutcome describes the disposition of a single order or refund during a sync run.
 type OrderOutcome string
 
@@ -446,14 +464,14 @@ func tallyReportSources(report OrderReport, counts *SourceCounts) {
 				counts.Rules++
 			case categorizer.SourceCache:
 				counts.Cache++
-				if item.CacheSource == categorizer.SourceLLM && (item.NeedsReview || item.ConfidenceUnknown || item.Confidence < threshold) {
+				if item.CacheSource == categorizer.SourceLLM && ItemNeedsReview(item, threshold) {
 					counts.LowConfidence++
 				}
 			case categorizer.SourceUser:
 				counts.User++
 			case categorizer.SourceLLM:
 				counts.LLM++
-				if item.NeedsReview || item.ConfidenceUnknown || item.Confidence < threshold {
+				if ItemNeedsReview(item, threshold) {
 					counts.LowConfidence++
 				}
 			case categorizer.SourceNone:

@@ -68,6 +68,7 @@ type SyncRequest struct {
 	LookbackDays int
 	MaxOrders    int
 	Force        bool
+	NoCache      bool
 	Verbose      bool
 	OrderID      string // If set, only process this specific order
 }
@@ -264,6 +265,7 @@ func (s *SyncService) StartSync(_ context.Context, req SyncRequest) (string, err
 		"provider", req.Provider,
 		"account", req.Account,
 		"dry_run", req.DryRun,
+		"no_cache", req.NoCache,
 		"lookback_days", req.LookbackDays,
 	)
 
@@ -445,8 +447,13 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 		syncLogger = logging.WithSystem(s.log(), "sync")
 	}
 
-	// Create orchestrator
-	orchestrator := appsync.NewOrchestrator(provider, s.clients, s.storage, syncLogger)
+	// Create orchestrator (using a job-local in-memory cache when NoCache is set
+	// so shared s.clients is never mutated and concurrent jobs cannot race).
+	jobClients := s.clients
+	if job.Request.NoCache {
+		jobClients = s.clients.WithoutPersistentCache()
+	}
+	orchestrator := appsync.NewOrchestrator(provider, jobClients, s.storage, syncLogger)
 
 	// Update progress to fetching
 	s.updateJobStatus(job.ID, StatusRunning, SyncProgress{

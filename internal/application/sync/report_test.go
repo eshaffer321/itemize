@@ -472,3 +472,79 @@ func TestBuildOrderReportAt_MixedAndAllUnassignedNotesOnlyLabel(t *testing.T) {
 		assert.Equal(t, "Unassigned", rep.Splits[0].CategoryName)
 	})
 }
+
+func TestItemNeedsReview(t *testing.T) {
+	cases := []struct {
+		name      string
+		item      ItemReport
+		threshold float64
+		want      bool
+	}{
+		{
+			name:      "explicit NeedsReview flag always true",
+			item:      ItemReport{Source: categorizer.SourceRule, NeedsReview: true},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "LLM below threshold needs review",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: 0.74},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "LLM at threshold does not need review",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: 0.75},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "LLM with unknown confidence needs review",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: 0.99, ConfidenceUnknown: true},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "LLM cache hit below custom threshold needs review",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, Confidence: 0.80},
+			threshold: 0.85,
+			want:      true,
+		},
+		{
+			name:      "LLM cache hit with unknown confidence needs review",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, ConfidenceUnknown: true},
+			threshold: 0.75,
+			want:      true,
+		},
+		{
+			name:      "user cache hit below threshold does not need review",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceUser, Confidence: 0.10},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "learned cache hit does not need review",
+			item:      ItemReport{Source: categorizer.SourceCache, CacheSource: categorizer.SourceLearned, Confidence: 0.10},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "rule does not need review",
+			item:      ItemReport{Source: categorizer.SourceRule, Confidence: 1.0},
+			threshold: 0.75,
+			want:      false,
+		},
+		{
+			name:      "non-positive threshold falls back to LowConfidenceThreshold",
+			item:      ItemReport{Source: categorizer.SourceLLM, Confidence: LowConfidenceThreshold - 0.01},
+			threshold: 0,
+			want:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ItemNeedsReview(tc.item, tc.threshold))
+		})
+	}
+}

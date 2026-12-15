@@ -11,7 +11,6 @@ import (
 	appstatus "github.com/eshaffer321/itemize/internal/application/status"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
-	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
@@ -453,20 +452,6 @@ func exitCodeForMultiSync(res *sync.MultiRunResult) int {
 	return ExitCodeOK
 }
 
-func itemNeedsReview(item sync.ItemReport, threshold float64) bool {
-	threshold = sync.EffectiveReviewThreshold(threshold)
-	if item.NeedsReview {
-		return true
-	}
-	if item.Source == categorizer.SourceLLM && (item.ConfidenceUnknown || item.Confidence < threshold) {
-		return true
-	}
-	if item.Source == categorizer.SourceCache && item.CacheSource == categorizer.SourceLLM && (item.ConfidenceUnknown || item.Confidence < threshold) {
-		return true
-	}
-	return false
-}
-
 func toSourceCountsJSON(s sync.SourceCounts) SourceCountsJSON {
 	return SourceCountsJSON{
 		Rules:         s.Rules,
@@ -537,7 +522,7 @@ func toSyncOrderJSON(r sync.OrderReport, defaultThreshold float64) SyncOrderJSON
 				Source:      it.Source,
 				CacheSource: it.CacheSource,
 				Confidence:  it.Confidence,
-				NeedsReview: itemNeedsReview(it, threshold),
+				NeedsReview: sync.ItemNeedsReview(it, threshold),
 			})
 		}
 		splits = append(splits, SyncSplitJSON{
@@ -616,7 +601,7 @@ func collectReportReviewItems(
 	orderDate := appstatus.FormatDate(r.OrderDate)
 	for _, sp := range r.Splits {
 		for _, it := range sp.Items {
-			if !itemNeedsReview(it, threshold) {
+			if !sync.ItemNeedsReview(it, threshold) {
 				continue
 			}
 			*out = append(*out, ReviewItemAlert{

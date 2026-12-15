@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 )
 
@@ -164,6 +165,24 @@ func NewCategorizer(client ChatClient, cache Cache, model string) *Categorizer {
 		}
 	}
 	return NewCategorizerWithBackend(NewChatBackend(client, model), cache)
+}
+
+// WithCache returns a shallow copy of c using cache while preserving its
+// backend, rules, prompt hints, examples, and review settings without mutating c.
+func (c *Categorizer) WithCache(cache Cache) *Categorizer {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.cache = cache
+	cp.promptHints = slices.Clone(c.promptHints)
+	cp.rules = slices.Clone(c.rules)
+	cp.examples = slices.Clone(c.examples)
+	if c.allowExplicitReview != nil {
+		v := *c.allowExplicitReview
+		cp.allowExplicitReview = &v
+	}
+	return &cp
 }
 
 // SetExamples configures static few-shot examples (typically user/learned cache

@@ -21,6 +21,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -884,4 +885,106 @@ func TestErrMissingMonarchCookieWrapsSentinel(t *testing.T) {
 	err := ErrMissingMonarchCookie()
 	require.ErrorIs(t, err, ErrMonarchNotConfigured)
 	assert.Contains(t, err.Error(), "itemize connect monarch")
+}
+
+type stubClassifyBackend struct {
+	calls int
+}
+
+func (b *stubClassifyBackend) Info() categorizer.BackendInfo {
+	return categorizer.BackendInfo{Provider: "stub", Model: "stub-model"}
+}
+
+func (b *stubClassifyBackend) Classify(_ context.Context, req categorizer.ClassifyRequest) (*categorizer.ClassifyResponse, error) {
+	b.calls++
+	decisions := make([]categorizer.ItemDecision, len(req.Items))
+	for i := range req.Items {
+		decisions[i] = categorizer.ItemDecision{
+			CategoryID:   "cat-llm",
+			CategoryName: "Groceries",
+			Confidence:   0.95,
+			Source:       categorizer.SourceLLM,
+		}
+	}
+	return &categorizer.ClassifyResponse{Model: "stub-model", Decisions: decisions}, nil
+}
+
+func (b *stubClassifyBackend) HealthCheck(context.Context) error { return nil }
+
+func TestClients_WithoutPersistentCache(t *testing.T) {
+	t.Run("nil receiver returns nil", func(t *testing.T) {
+		var c *Clients
+		assert.Nil(t, c.WithoutPersistentCache())
+	})
+
+	t.Run("handles nil categorizer and clones config fields", func(t *testing.T) {
+		reviewLow := true
+		includeLinks := false
+		orig := &Clients{
+			ExcludeCategories:   []string{"Transfers"},
+			SyncTag:             "itemize",
+			ReviewLowConfidence: &reviewLow,
+			IncludeOrderLinks:   &includeLinks,
+			ReviewThreshold:     0.8,
+		}
+		cp := orig.WithoutPersistentCache()
+		require.NotNil(t, cp)
+		assert.Nil(t, cp.Categorizer)
+		assert.Equal(t, "itemize", cp.SyncTag)
+		assert.Equal(t, 0.8, cp.ReviewThreshold)
+
+		cp.ExcludeCategories[0] = "Mutated"
+		*cp.ReviewLowConfidence = false
+		*cp.IncludeOrderLinks = true
+		assert.Equal(t, "Transfers", orig.ExcludeCategories[0])
+		assert.True(t, *orig.ReviewLowConfidence)
+		assert.False(t, *orig.IncludeOrderLinks)
+	})
+
+	t.Run("bypasses StorageCache reads and writes while leaving original Clients intact", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.UpsertCachedCategory(&storage.CategoryCacheEntry{
+			CacheKey:     "organic milk",
+			ItemName:     "Organic Milk",
+			CategoryID:   "cat-cached",
+			CategoryName: "Cached",
+			Source:       storage.CacheSourceUser,
+		}))
+
+		backend := &stubClassifyBackend{}
+		storageCache := NewStorageCache(repo, discardLogger())
+		orig := &Clients{
+			Categorizer: categorizer.NewCategorizerWithBackend(backend, storageCache),
+		}
+
+		noCacheClients := orig.WithoutPersistentCache()
+		require.NotNil(t, noCacheClients)
+		require.NotNil(t, noCacheClients.Categorizer)
+
+		cats := []categorizer.Category{
+			{ID: "cat-cached", Name: "Cached"},
+			{ID: "cat-llm", Name: "Groceries"},
+		}
+		items := []categorizer.Item{
+			{Name: "Organic Milk", Price: 5.99},
+			{Name: "Fresh Bananas", Price: 2.50},
+		}
+
+		resNoCache, err := noCacheClients.Categorizer.CategorizeItems(context.Background(), items, cats)
+		require.NoError(t, err)
+		assert.Equal(t, 1, backend.calls)
+		assert.Equal(t, categorizer.SourceLLM, resNoCache.Categorizations[0].Source)
+		assert.Equal(t, "cat-llm", resNoCache.Categorizations[0].CategoryID)
+
+		bananas, err := repo.PeekCachedCategory("fresh bananas")
+		require.NoError(t, err)
+		assert.Nil(t, bananas, "no-cache client must not persist new items to StorageCache")
+
+		// Original Clients still uses StorageCache for Organic Milk.
+		resOrig, err := orig.Categorizer.CategorizeItems(context.Background(), []categorizer.Item{{Name: "Organic Milk", Price: 5.99}}, cats)
+		require.NoError(t, err)
+		assert.Equal(t, 1, backend.calls, "original client should hit persistent cache without extra LLM call")
+		assert.Equal(t, categorizer.SourceCache, resOrig.Categorizations[0].Source)
+		assert.Equal(t, "cat-cached", resOrig.Categorizations[0].CategoryID)
+	})
 }
