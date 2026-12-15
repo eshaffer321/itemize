@@ -11,7 +11,6 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/sync"
-	"github.com/eshaffer321/itemize/internal/application/targets"
 	appunmatched "github.com/eshaffer321/itemize/internal/application/unmatched"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
