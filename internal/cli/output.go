@@ -55,31 +55,6 @@ func (s outputStyler) wrap(code, text string) string {
 	return code + text + ansiReset
 }
 
-// PrintHeader prints the application header to stdout.
-func PrintHeader(providerName string, dryRun bool) {
-	mode := "PRODUCTION"
-	if dryRun {
-		mode = "DRY-RUN"
-	}
-	fmt.Printf("itemize: %s (%s mode)\n", providerName, mode)
-}
-
-// PrintConfiguration prints sync configuration. account is the resolved
-// provider account name; pass "" for providers without multi-account support.
-func PrintConfiguration(providerName string, lookbackDays, maxOrders int, force bool, account string) {
-	fmt.Printf("Provider: %s | Lookback: %d days", providerName, lookbackDays)
-	if account != "" {
-		fmt.Printf(" | Account: %s", account)
-	}
-	if maxOrders > 0 {
-		fmt.Printf(" | Max orders: %d", maxOrders)
-	}
-	if force {
-		fmt.Printf(" | Force: true")
-	}
-	fmt.Println()
-}
-
 // FprintStartupBanner prints a compact one-line banner immediately before
 // external fetches start so slow provider scrapes never look hung.
 func FprintStartupBanner(

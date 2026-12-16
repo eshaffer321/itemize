@@ -25,12 +25,6 @@ import (
 // configured credentials available yet.
 var ErrProviderNotConfigured = errors.New("provider not configured")
 
-// NewCostcoProvider creates a new Costco provider with a CLI-scoped logger.
-func NewCostcoProvider(cfg *config.Config, verbose bool) (providers.OrderProvider, error) {
-	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
-	return NewCostcoProviderWithLogger(cfg, base)
-}
-
 // NewCostcoProviderWithLogger creates a Costco provider deriving its logger from base.
 func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (providers.OrderProvider, error) {
 	if st := inspectCostcoTokenPath(); st.broken {
@@ -56,12 +50,6 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 	}
 
 	return costco.NewProvider(cfg, costcoLogger), nil
-}
-
-// NewWalmartProvider creates a new Walmart provider with a CLI-scoped logger.
-func NewWalmartProvider(cfg *config.Config, verbose bool) (providers.OrderProvider, error) {
-	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
-	return NewWalmartProviderWithLogger(cfg, base)
 }
 
 // NewWalmartProviderWithLogger creates a Walmart provider deriving its logger from base.
@@ -114,14 +102,6 @@ func HasHomeDepotCredentials(cfg *config.Config) (bool, string) {
 		path = p
 	}
 	return checkNonEmptyCredentialFile(path)
-}
-
-// NewAmazonProvider creates a new Amazon provider with a CLI-scoped logger.
-// account, if non-empty, overrides cfg.Providers.Amazon.AccountName (and thus
-// AMAZON_ACCOUNT_NAME) — it's the value of the -account flag.
-func NewAmazonProvider(cfg *config.Config, verbose bool, account string) (*amazonprovider.Provider, error) {
-	base := logging.NewLoggerWithOptions(logging.CLIOptions(cfg.Observability.Logging, verbose))
-	return NewAmazonProviderWithLogger(cfg, base, account)
 }
 
 // NewAmazonProviderWithLogger creates an Amazon provider deriving its logger from base.
