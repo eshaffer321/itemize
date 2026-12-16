@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-16: Costco auth failures triggered duplicate refresh attempts and relied on substring classification (issue #284)
+
+**Description** When Costco authentication failed during `FetchOrders`, `fetchOnlineOrders` returned `costcogo.ErrAuth` and recorded it in `PartialErrors`, then `FetchOrders` still called `fetchReceipts` using the same broken token before returning `errors.Join(onlineErr, receiptsErr)`. That wasted a second token-refresh attempt and printed the identical auth error twice. In addition, `sync.isProviderAuthFailure` relied on substring matching for Costco instead of `costcogo.ErrAuth`, and `telemetry.ClassifyErrorKindForProvider` checked `configMarkers` (such as `"not set"`) before typed provider auth sentinels, so a missing-token `*costcogo.AuthError` whose description contained a config marker was classified as `"config"` (exit `1`) instead of `"provider_auth"` (exit `3`).
+
+**Regression tests** `TestProvider_FetchOrders_FailFast` (`internal/adapters/providers/costco/provider_test.go`), `TestIsProviderAuthFailure_CostcoSentinel` (`internal/application/sync/multi_test.go`), `TestClassifyErrorKindForProvider_TypedProviderAuthPrecedesConfigMarkers` (`internal/infrastructure/telemetry/telemetry_test.go`), and `TestExitCodeForError_CostcoFailFastAndMissingToken` (`internal/cli/json_output_test.go`). Before the fix, `GetReceipts` was still invoked on auth/cancel/deadline errors, a text-opaque `costcogo.ErrAuth` returned `false` from `IsProviderAuthFailure`, and `&costcogo.AuthError{StatusCode: 0, Description: "refresh token not set"}` classified as `"config"` with exit code `1`.
+
+**Fix** Added `costco.IsAuthError` (`errors.Is(err, costcogo.ErrAuth)`) and returned immediately from `Provider.FetchOrders` without calling `fetchReceipts` when `fetchOnlineOrders` fails with `IsAuthError`, `context.Canceled`, or `context.DeadlineExceeded`. Added `sync.IsTypedProviderAuthFailure` (covering `amazonprovider.IsSignInRequiredError` and `costcoprovider.IsAuthError`), wired it into `sync.isProviderAuthFailure` ahead of substring heuristics, and checked it in `telemetry.ClassifyErrorKindForProvider` before `configMarkers` (scoped to retail providers).
+
+**Reference** [Issue #284](https://github.com/eshaffer321/itemize/issues/284).
+
+---
+
 ### 2026-12-16: Ledger API always reported charges as unmatched (issue #250)
 
 **Description** `GET /api/ledgers/{id}` (and the other ledger endpoints backed by `toLedgerResponse`) serialized `is_matched`, `match_confidence`, `monarch_transaction_id`, and `split_count` on every `ChargeResponse`. Only `UpdateChargeMatch` ever wrote those fields, and nothing outside tests called it, so every charge returned `is_matched: false` even after its order had been matched and split. Meanwhile, `order_transactions` (served by `GET /api/orders/{id}`) is already the authoritative record of order-to-Monarch ownership across consolidation, pending-to-posted retargeting, refunds, and `undo`, and `matcher.MatchResult.Confidence` is fixed at `1.0`. The same audit also confirmed five `storage.Repository` methods had zero production callers (`UpdateChargeMatch`, `GetUnmatchedCharges`, `GetAPICallsByRunID`, `GetProviderFetchesByRunID`, and `SaveOrderTransaction`) and `LedgerStateRefunded` was never assigned outside tests.

@@ -20,6 +20,12 @@ import (
 // (e.g., Executive Rebate, Shop Card, Gift Card, Cash) and has no bank transaction to match.
 var ErrNonCardReceipt = errors.New("receipt paid entirely with non-card tenders")
 
+// IsAuthError reports whether err indicates Costco authentication failed
+// (expired/rejected token or missing credentials in costco-go).
+func IsAuthError(err error) bool {
+	return errors.Is(err, costcogo.ErrAuth)
+}
+
 type costcoClient interface {
 	GetOnlineOrders(ctx context.Context, startDate, endDate string, pageNumber, pageSize int) (*costcogo.OnlineOrdersResponse, error)
 	GetReceipts(ctx context.Context, startDate, endDate, documentType, documentSubType string) (*costcogo.ReceiptsWithCountsResponse, error)
@@ -137,6 +143,9 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	onlineOrders, onlineErr := p.fetchOnlineOrders(ctx, client, opts)
 	if onlineErr != nil {
+		if IsAuthError(onlineErr) || errors.Is(onlineErr, context.Canceled) || errors.Is(onlineErr, context.DeadlineExceeded) {
+			return providers.FetchResult{}, onlineErr
+		}
 		result.PartialErrors = append(result.PartialErrors, onlineErr)
 	} else {
 		result.Orders = append(result.Orders, onlineOrders...)

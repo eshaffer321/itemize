@@ -11,6 +11,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
+	costcoprovider "github.com/eshaffer321/itemize/internal/adapters/providers/costco"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -319,6 +320,16 @@ func IsProviderBlockedFailure(err error) bool {
 	return amazonprovider.IsBlockedError(err)
 }
 
+// IsTypedProviderAuthFailure reports whether err carries a typed retail
+// provider authentication sentinel (such as amazon-go's ErrSignInRequired or
+// costco-go's ErrAuth), excluding Monarch and provider-blocked errors.
+func IsTypedProviderAuthFailure(err error) bool {
+	if err == nil || IsMonarchAuthError(err) || amazonprovider.IsBlockedError(err) {
+		return false
+	}
+	return amazonprovider.IsSignInRequiredError(err) || costcoprovider.IsAuthError(err)
+}
+
 // IsProviderAuthFailure reports whether err looks like a retail provider
 // authentication or missing-credential error (never Monarch or cancellation).
 func IsProviderAuthFailure(err error) bool {
@@ -335,7 +346,7 @@ func isProviderAuthFailure(err error) bool {
 	if amazonprovider.IsBlockedError(err) {
 		return false
 	}
-	if amazonprovider.IsSignInRequiredError(err) {
+	if IsTypedProviderAuthFailure(err) {
 		return true
 	}
 	lower := strings.ToLower(err.Error())

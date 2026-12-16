@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -559,6 +560,30 @@ func TestExitCodeForError_CostcoBothLookupsFail(t *testing.T) {
 
 	t.Run("non-auth failures from both lookups exit 1", func(t *testing.T) {
 		err := fetchFailure(errors.New("connection reset by peer"), errors.New("connection reset by peer"))
+		assert.Equal(t, ExitCodeError, exitCodeForError(err, "costco"))
+	})
+}
+
+func TestExitCodeForError_CostcoFailFastAndMissingToken(t *testing.T) {
+	t.Run("single fail-fast auth error exits 3", func(t *testing.T) {
+		err := fmt.Errorf("failed to fetch orders: %w",
+			fmt.Errorf("failed to get online orders: %w", &costcogo.AuthError{StatusCode: 401, Description: "token expired"}),
+		)
+		assert.Equal(t, ExitCodeAuth, exitCodeForError(err, "costco"))
+	})
+
+	t.Run("missing-token AuthError with config-like wording still exits 3", func(t *testing.T) {
+		err := fmt.Errorf("failed to fetch orders: %w",
+			fmt.Errorf("failed to get online orders: %w", &costcogo.AuthError{StatusCode: 0, Description: "refresh token not set"}),
+		)
+		assert.Equal(t, ExitCodeAuth, exitCodeForError(err, "costco"))
+	})
+
+	t.Run("joined timeout and 401 classifies as canceled and exits 1", func(t *testing.T) {
+		err := errors.Join(
+			fmt.Errorf("failed to get online orders: %w", context.DeadlineExceeded),
+			fmt.Errorf("failed to get receipts: %w", &costcogo.AuthError{StatusCode: 401, Description: "token expired"}),
+		)
 		assert.Equal(t, ExitCodeError, exitCodeForError(err, "costco"))
 	})
 }

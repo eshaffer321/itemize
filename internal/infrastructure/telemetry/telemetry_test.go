@@ -16,6 +16,7 @@ import (
 	"time"
 
 	amazongo "github.com/eshaffer321/amazon-go"
+	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	itemsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/version"
@@ -710,6 +711,25 @@ func TestClassifyErrorKind(t *testing.T) {
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New(`ambiguous Monarch owner "Alex"`)))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New("agy CLI is not signed in — run 'agy login'")))
 	assert.Equal(t, "config", ClassifyErrorKind(errors.New("claude CLI is not signed in — run 'claude auth login'")))
+}
+
+func TestClassifyErrorKindForProvider_TypedProviderAuthPrecedesConfigMarkers(t *testing.T) {
+	missingTokenAuthErr := &costcogo.AuthError{StatusCode: 0, Description: "refresh token not set"}
+	assert.Equal(t, "provider_auth", ClassifyErrorKindForProvider(missingTokenAuthErr, "costco"))
+	assert.Equal(t, "provider_auth", ClassifyErrorKind(missingTokenAuthErr))
+
+	amazonNotSignedIn := fmt.Errorf("not signed in: %w", amazongo.ErrSignInRequired)
+	assert.Equal(t, "provider_auth", ClassifyErrorKindForProvider(amazonNotSignedIn, "amazon"))
+
+	// Non-retail provider scope must not classify as provider_auth.
+	assert.Equal(t, "config", ClassifyErrorKindForProvider(missingTokenAuthErr, "llm"))
+
+	// Timeout joined with 401 still classifies as canceled (errors.Join is transparent to DeadlineExceeded).
+	joinedTimeoutAndAuth := errors.Join(
+		fmt.Errorf("failed to get online orders: %w", context.DeadlineExceeded),
+		fmt.Errorf("failed to get receipts: %w", &costcogo.AuthError{StatusCode: 401, Description: "token expired"}),
+	)
+	assert.Equal(t, "canceled", ClassifyErrorKindForProvider(joinedTimeoutAndAuth, "costco"))
 }
 
 func TestReleaseAndEnvironmentName(t *testing.T) {
