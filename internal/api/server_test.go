@@ -292,6 +292,9 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 			{method: http.MethodGet, path: "/api/owners", want: "owners"},
 			{method: http.MethodPut, path: "/api/owners/amazon:wife", want: "owners"},
 			{method: http.MethodDelete, path: "/api/owners/amazon:wife", want: "owners"},
+			{method: http.MethodGet, path: "/api/auth/status", want: "auth"},
+			{method: http.MethodPost, path: "/api/auth/chatgpt/start", want: "auth"},
+			{method: http.MethodGet, path: "/api/auth/flows/chatgpt-123", want: "auth"},
 			{method: http.MethodGet, path: "/api/unknown/123", want: "other"},
 		} {
 			var got string

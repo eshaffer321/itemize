@@ -75,25 +75,39 @@ func TestRegistry_PutPutIfFindSnapshotAndPrune(t *testing.T) {
 	}
 
 	active := NewFlow(sampleSnap{ID: "active", State: "pending"}, nil, base)
-	reg.Put(" active ", active, termInfo)
+	require.NoError(t, reg.PutWithPolicy(" active ", active, PutPolicy[*Flow[sampleSnap]]{TerminalInfo: termInfo}))
 	got, ok := reg.Get("active")
 	require.True(t, ok)
 	assert.Equal(t, active, got)
 
-	// PutIf rejects when allow returns error.
+	// PutWithPolicy rejects when Precheck returns error.
 	errLimit := errors.New("limit reached")
-	err := reg.PutIf("blocked", NewFlow(sampleSnap{ID: "blocked", State: "pending"}, nil, base), func(_ map[string]*Flow[sampleSnap]) error {
-		return errLimit
-	}, termInfo)
+	err := reg.PutWithPolicy("blocked", NewFlow(sampleSnap{ID: "blocked", State: "pending"}, nil, base), PutPolicy[*Flow[sampleSnap]]{
+		Precheck:     func() error { return errLimit },
+		TerminalInfo: termInfo,
+	})
 	require.ErrorIs(t, err, errLimit)
 	_, ok = reg.Get("blocked")
 	assert.False(t, ok)
+
+	// PutWithPolicy enforces MaxActive via CountsTowardCap without calling OnAdmit.
+	isPending := func(f *Flow[sampleSnap]) bool { return f.Snapshot(nil).State == "pending" }
+	assert.Equal(t, 1, reg.Count(isPending))
+	admitCalled := false
+	err = reg.PutWithPolicy("capped", NewFlow(sampleSnap{ID: "capped", State: "pending"}, nil, base), PutPolicy[*Flow[sampleSnap]]{
+		MaxActive:       1,
+		CountsTowardCap: isPending,
+		OnAdmit:         func(map[string]*Flow[sampleSnap]) { admitCalled = true },
+		TerminalInfo:    termInfo,
+	})
+	require.ErrorIs(t, err, ErrTooManyFlows)
+	assert.False(t, admitCalled)
 
 	// Insert 3 terminal entries with ascending timestamps; oldest (t1) is pruned while active + t2 + t3 remain.
 	for i := 1; i <= 3; i++ {
 		id := fmt.Sprintf("t%d", i)
 		tf := NewFlow(sampleSnap{ID: id, State: "completed"}, nil, base.Add(time.Duration(i)*time.Second))
-		require.NoError(t, reg.PutIf(id, tf, nil, termInfo))
+		require.NoError(t, reg.PutWithPolicy(id, tf, PutPolicy[*Flow[sampleSnap]]{TerminalInfo: termInfo}))
 	}
 	_, hasT1 := reg.Get("t1")
 	_, hasT2 := reg.Get("t2")
@@ -125,7 +139,24 @@ func TestRegistry_PutPutIfFindSnapshotAndPrune(t *testing.T) {
 	assert.False(t, hasT2After)
 	assert.Len(t, reg.Snapshot(), 2)
 
-	// DefaultMaxTerminal fallback when <= 0.
+	// DefaultMaxTerminal fallback when <= 0, plus CancelAll and MarkCanceled.
 	defReg := NewRegistry[*Flow[sampleSnap]](0)
 	assert.Equal(t, DefaultMaxTerminal, defReg.maxTerminal)
+	hookCalls := 0
+	pending := NewFlow(sampleSnap{ID: "p1", State: "pending"}, func() { hookCalls++ }, base)
+	require.NoError(t, defReg.PutWithPolicy("p1", pending, PutPolicy[*Flow[sampleSnap]]{TerminalInfo: termInfo}))
+	var deferredHook func()
+	defReg.CancelAll(func(f *Flow[sampleSnap]) {
+		ok, hook := f.MarkCanceled(base.Add(time.Second), context.Canceled, func(s *sampleSnap, _ error) bool {
+			s.State = "canceled"
+			return true
+		})
+		assert.True(t, ok)
+		deferredHook = hook
+	})
+	assert.Equal(t, 0, hookCalls, "MarkCanceled must defer hook execution to caller")
+	require.NotNil(t, deferredHook)
+	deferredHook()
+	assert.Equal(t, 1, hookCalls)
+	assert.Equal(t, "canceled", pending.Snapshot(nil).State)
 }

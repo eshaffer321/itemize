@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1220,7 +1221,7 @@ func TestSyncService_Shutdown(t *testing.T) {
 
 		// Simulate Shutdown cancelling the pending job before runSyncJob runs.
 		require.NoError(t, svc.CancelSync(job.ID))
-		svc.runSyncJob(cancelledCtx, job, nil)
+		svc.runSyncJob(cancelledCtx, job, nil, nil)
 
 		assert.False(t, factoryCalled)
 		got, err := svc.GetSyncJob(job.ID)
@@ -3125,4 +3126,174 @@ func TestSyncService_WithOwnerResolverAppliesLiveUpdates(t *testing.T) {
 	require.Len(t, multiJob.MultiResult.Targets, 1)
 	require.NotNil(t, multiJob.MultiResult.Targets[0].Result)
 	assert.Equal(t, "Shared", multiJob.MultiResult.Targets[0].Result.FetchSummary.Owner)
+}
+
+func TestSyncService_WithClientFactory(t *testing.T) {
+	repo := storage.NewMockRepository()
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	var factoryErr error
+	var factoryClients *clients.Clients
+	var factoryCalls atomic.Int32
+	var mu sync.Mutex
+	var discovery targets.Discovery
+
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	newCountingMonarch := func(txnHits *atomic.Int32) *monarch.Client {
+		mc, mErr := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL: "https://monarch.test",
+			Cookie:  "session_id=test",
+			HTTPClient: &http.Client{
+				Transport: serviceTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					bodyBytes, _ := io.ReadAll(r.Body)
+					var payload string
+					if strings.Contains(string(bodyBytes), "categories") && !strings.Contains(string(bodyBytes), "allTransactions") {
+						payload = `{"data":{"categories":[{"id":"cat-llm","name":"Groceries","isDisabled":false,"group":{"id":"grp-exp","name":"Living","type":"expense"}}]}}`
+					} else {
+						txnHits.Add(1)
+						payload = fmt.Sprintf(`{"data":{"allTransactions":{"totalCount":1,"results":[{"id":"tx-fac-1","amount":-12.00,"date":%q,"merchant":{"id":"m-costco","name":"Costco"}}]}}}`, today.Format("2006-01-02"))
+					}
+					hdr := http.Header{"Content-Type": []string{"application/json"}}
+					return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(strings.NewReader(payload))}, nil
+				}),
+			},
+		})
+		require.NoError(t, mErr)
+		return mc
+	}
+
+	var staticTxnHits, factoryTxnHits atomic.Int32
+	staticClients := &clients.Clients{
+		Monarch:     newCountingMonarch(&staticTxnHits),
+		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, categorizer.NewMemoryCache()),
+	}
+
+	svc := NewSyncService(
+		&config.Config{Storage: config.StorageConfig{DatabasePath: filepath.Join(t.TempDir(), "sync.db")}},
+		staticClients,
+		repo,
+		logger,
+		map[string]ProviderFactory{
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return &syncTestProvider{
+					name:        "costco",
+					displayName: "Costco",
+					orders: []providers.Order{
+						syncTestOrder{
+							id:           "CST-FAC-1",
+							date:         today,
+							total:        12.00,
+							providerName: "Costco",
+							items:        []providers.OrderItem{syncTestItem{name: "Milk", price: 12.00}},
+						},
+					},
+				}, nil
+			},
+		},
+		WithClientFactory(func() (*clients.Clients, error) {
+			factoryCalls.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			return factoryClients, factoryErr
+		}),
+		WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return discovery, nil
+		}),
+	)
+	assert.True(t, svc.HasClientFactory())
+
+	staticSvc := NewSyncService(&config.Config{}, nil, repo, logger, nil)
+	assert.False(t, staticSvc.HasClientFactory())
+
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantNotCfg bool
+	}{
+		{"monarch missing", clients.ErrMissingMonarchCookie(), true},
+		{"no llm", clients.ErrNoLLMConfigured, true},
+		{"missing explicit llm key", clients.ErrMissingLLMKey, true},
+		{"already sentinel", ErrSyncNotConfigured, true},
+		{"nil clients", nil, true},
+		{"unexpected store error", errors.New("disk I/O error OPENAI_API_KEY=sk-secret-1234567890"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			factoryClients = nil
+			factoryErr = tc.err
+			mu.Unlock()
+
+			_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: false})
+			require.Error(t, err)
+			assert.Equal(t, tc.wantNotCfg, errors.Is(err, ErrSyncNotConfigured))
+
+			_, multiErr := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
+			require.Error(t, multiErr)
+			assert.Equal(t, tc.wantNotCfg, errors.Is(multiErr, ErrSyncNotConfigured))
+		})
+	}
+
+	// Unexpected client-init error must be logged (sanitized) instead of silently dropped.
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	assert.Contains(t, logs, "failed to initialize sync clients")
+	assert.Contains(t, logs, "disk I/O error")
+	assert.NotContains(t, logs, "sk-secret-1234567890")
+
+	// Failed starts must not leave a job or provider lock behind, and canceled ctx skips factory.
+	assert.Empty(t, svc.ListAllSyncJobs())
+	callsBefore := factoryCalls.Load()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := svc.StartSync(canceledCtx, SyncRequest{Provider: "costco", DryRun: true})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, callsBefore, factoryCalls.Load())
+
+	// Once credentials become available, both StartSync and StartMultiSync pass
+	// the factory-returned clients (never the static s.clients) into orchestration.
+	mu.Lock()
+	factoryClients = &clients.Clients{
+		Monarch:     newCountingMonarch(&factoryTxnHits),
+		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, categorizer.NewMemoryCache()),
+	}
+	factoryErr = nil
+	discovery = targets.Discovery{HasCostco: true}
+	mu.Unlock()
+
+	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: true, NoCache: true})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		j, gErr := svc.GetSyncJob(jobID)
+		return gErr == nil && j.Status == StatusCompleted
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, callsBefore+1, factoryCalls.Load())
+	hitsAfterSingle := factoryTxnHits.Load()
+	assert.Greater(t, hitsAfterSingle, int32(0), "StartSync target orchestration must use factory-returned clients")
+	assert.Zero(t, staticTxnHits.Load(), "StartSync must not use static s.clients when factory is configured")
+
+	multiID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true, NoCache: true})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		j, gErr := svc.GetSyncJob(multiID)
+		return gErr == nil && j.Status == StatusCompleted
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, callsBefore+2, factoryCalls.Load())
+	assert.Greater(t, factoryTxnHits.Load(), hitsAfterSingle, "StartMultiSync target orchestration must use factory-returned clients")
+	assert.Zero(t, staticTxnHits.Load(), "StartMultiSync must not use static s.clients when factory is configured")
+}
+
+type syncWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }

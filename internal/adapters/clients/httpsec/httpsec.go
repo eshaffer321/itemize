@@ -306,6 +306,18 @@ func SecureEndpointURL(rawBaseURL, pathSuffix string, opts EndpointOptions) (str
 // output. Empty inputs return ""; invalid non-empty URLs return
 // InvalidEndpointPlaceholder.
 func FormatEndpoint(raw string) string {
+	return formatEndpoint(raw, true)
+}
+
+// FormatEndpointOrigin returns an origin-only sanitized URL string (scheme and
+// host without path, userinfo, query parameters, or fragments) so status views
+// never leak path-embedded proxy tokens. Empty inputs return ""; invalid
+// non-empty URLs return InvalidEndpointPlaceholder.
+func FormatEndpointOrigin(raw string) string {
+	return formatEndpoint(raw, false)
+}
+
+func formatEndpoint(raw string, includePath bool) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ""
@@ -317,7 +329,9 @@ func FormatEndpoint(raw string) string {
 	cleaned := url.URL{
 		Scheme: strings.ToLower(u.Scheme),
 		Host:   u.Host,
-		Path:   strings.TrimRight(u.Path, "/"),
+	}
+	if includePath {
+		cleaned.Path = strings.TrimRight(u.Path, "/")
 	}
 	return cleaned.String()
 }

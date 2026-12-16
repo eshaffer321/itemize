@@ -147,7 +147,7 @@ func (p *AuthProvider) StartLogin(ctx context.Context, opts auth.LoginOptions) (
 					}
 					return credentials.Record{}, fmt.Errorf("OpenRouter sign-in failed (%s); %s", oauthErr.Error(), openRouterFallbackHint)
 				}
-				return credentials.Record{}, waitErr
+				return credentials.Record{}, auth.WrapCallbackWaitError(waitCtx, waitErr)
 			}
 
 			return p.exchangeAuthorizationCode(waitCtx, cb.Code, pkce.Verifier, selectedModel)

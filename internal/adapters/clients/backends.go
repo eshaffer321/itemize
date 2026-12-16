@@ -290,12 +290,13 @@ var backendSpecs = []BackendSpec{
 // so detection, construction, and multi-provider warnings use the exact same
 // records without TOCTOU races, and non-NotFound read errors are preserved.
 type storeSnapshot struct {
-	inner      credentials.Store
-	records    map[string]*credentials.Record
-	infos      map[string]credentials.StoreInfo
-	active     string
-	activeRead bool
-	firstErr   error
+	inner       credentials.Store
+	records     map[string]*credentials.Record
+	infos       map[string]credentials.StoreInfo
+	active      string
+	activeRead  bool
+	firstErr    error
+	siwcRefresh *openaiclient.SIWCRefreshState
 }
 
 func newStoreSnapshot(inner credentials.Store) *storeSnapshot {
@@ -588,10 +589,15 @@ func buildChatGPTBackendWithSource(cfg *config.Config, store credentials.Store, 
 		return nil, nil, "", errMissingKey(providerChatGPT)
 	}
 	model := resolveModelPrecedence(cfg, "CHATGPT_MODEL", cfg.ChatGPT.Model, rec.Model, categorizer.DefaultModel)
+	var refreshState *openaiclient.SIWCRefreshState
+	if snap, ok := store.(*storeSnapshot); ok {
+		refreshState = snap.siwcRefresh
+	}
 	raw := openaiclient.NewSIWCClient(openaiclient.SIWCOptions{
-		Store:  unwrapStore(store),
-		Model:  model,
-		Logger: logger,
+		Store:        unwrapStore(store),
+		RefreshState: refreshState,
+		Model:        model,
+		Logger:       logger,
 	})
 	return newChatDiagnosticBackend(providerChatGPT, model, raw, logger, true), nil, CredentialSourceAuthStore, nil
 }
@@ -806,6 +812,12 @@ func newLocalBackend(provider, defaultBaseURL, baseURLRaw, baseURLLabel, model s
 		return nil, fmt.Sprintf("enter a local model name for %s", provider), fmt.Errorf("%s requires a local model name", provider)
 	}
 	raw := openaiclient.NewClientWithBaseURL("", baseURL)
+	if parsed, err := url.Parse(baseURL); err == nil && httpsec.IsLoopbackHost(parsed.Hostname()) {
+		// Preserve the loopback and no-redirect boundary enforced during local
+		// discovery/selection so a keyless local server cannot redirect order
+		// categorization payloads off-host.
+		raw.SetHTTPClient(localprobe.NewLoopbackHTTPClient(raw.HTTPTimeout()))
+	}
 	return newChatDiagnosticBackend(provider, trimmedModel, raw, logger, false),
 		fmt.Sprintf("verify %s is running and serving model %q", baseURL, trimmedModel), nil
 }
@@ -839,7 +851,7 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 	}
 	model := resolveLocalModelPrecedence(cfg, storeModel)
 	if model == "" {
-		return nil, nil, "", fmt.Errorf("CATEGORIZER_PROVIDER=%s requires a local model name — %s", provider, localBackendFixHint)
+		return nil, nil, "", missingLLMKeyError{msg: fmt.Sprintf("CATEGORIZER_PROVIDER=%s requires a local model name — %s", provider, localBackendFixHint)}
 	}
 
 	b, _, err := newLocalBackend(provider, defaultBaseURL, baseURLRaw, label, model, logger)
@@ -1038,6 +1050,53 @@ func ResolveBackendWithStore(cfg *config.Config, store credentials.Store, logger
 	return resolveBackendFromSpecsWithStore(backendSpecs, cfg, store, logger)
 }
 
+// EffectiveBackendSummary describes the resolved categorization backend and its
+// precedence source using an origin-only endpoint (no path, userinfo, query, or
+// fragment) so CLI and HTTP status surfaces share one mapping and never leak
+// path-embedded proxy tokens.
+type EffectiveBackendSummary struct {
+	Provider         string
+	Model            string
+	Endpoint         string
+	Configured       bool
+	PrecedenceSource string
+	FixHint          string
+	Warnings         []string
+	Err              error
+}
+
+// DescribeEffectiveBackend resolves the active backend via resolve (defaulting
+// to ResolveBackendWithStore when nil) and projects it into EffectiveBackendSummary.
+func DescribeEffectiveBackend(
+	cfg *config.Config,
+	store credentials.Store,
+	logger *slog.Logger,
+	resolve func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (BackendResolution, error),
+) EffectiveBackendSummary {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	if resolve == nil {
+		resolve = ResolveBackendWithStore
+	}
+	res, err := resolve(cfg, store, logger)
+	summary := EffectiveBackendSummary{
+		FixHint:  res.FixHint,
+		Warnings: append([]string(nil), res.Warnings...),
+		Err:      err,
+	}
+	if err != nil || res.Backend == nil {
+		return summary
+	}
+	info := res.Backend.Info()
+	summary.Provider = info.Provider
+	summary.Model = info.Model
+	summary.Endpoint = httpsec.FormatEndpointOrigin(res.Backend.Endpoint())
+	summary.Configured = true
+	summary.PrecedenceSource = res.Source
+	return summary
+}
+
 // ResolveRecordBackend constructs a DiagnosticBackend strictly from rec without
 // reading process environment variables or config.yaml, routing through
 // backendSpecs so client construction, URL validation, and defaults share one source.
@@ -1080,7 +1139,12 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 		}, valErr
 	}
 
-	snap := newStoreSnapshot(store)
+	var snap *storeSnapshot
+	if existing, ok := store.(*storeSnapshot); ok {
+		snap = existing
+	} else {
+		snap = newStoreSnapshot(store)
+	}
 	var snapStore credentials.Store
 	if snap != nil {
 		snapStore = snap

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
+	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -171,6 +172,10 @@ type ClientOptions struct {
 	Cache  categorizer.Cache
 	Logger *slog.Logger
 	Store  credentials.Store
+	// SIWCRefresh is optionally shared across per-job calls using the same Store
+	// so ChatGPT SIWC refresh serialization and unpersisted rotated-token recovery
+	// survive across sync-job boundaries.
+	SIWCRefresh *openaiclient.SIWCRefreshState
 }
 
 // NewClientsWithOptions builds Monarch and categorizer clients with optional
@@ -198,7 +203,13 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 		return nil, err
 	}
 
-	backend, warnings, _, err := SelectBackendWithStore(cfg, store, logger)
+	resolveStore := store
+	if opts.SIWCRefresh != nil {
+		snap := newStoreSnapshot(store)
+		snap.siwcRefresh = opts.SIWCRefresh
+		resolveStore = snap
+	}
+	backend, warnings, _, err := SelectBackendWithStore(cfg, resolveStore, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -494,22 +505,43 @@ func resolveOpenAIBaseURL(raw string, hasAPIKey bool) (normalized string, isCust
 	return normalized, !isDefault, nil
 }
 
+// ErrMissingLLMKey indicates an explicitly selected LLM provider is missing its
+// required credential or local model name.
+var ErrMissingLLMKey = errors.New("LLM provider credential or model not configured")
+
+type missingLLMKeyError struct {
+	msg string
+}
+
+func (e missingLLMKeyError) Error() string { return e.msg }
+func (e missingLLMKeyError) Is(target error) bool {
+	return target == ErrMissingLLMKey
+}
+
+// IsNotConfiguredError reports whether err indicates missing Monarch or LLM
+// configuration (distinct from invalid config or transient store failures).
+func IsNotConfiguredError(err error) bool {
+	return errors.Is(err, ErrMonarchNotConfigured) ||
+		errors.Is(err, ErrNoLLMConfigured) ||
+		errors.Is(err, ErrMissingLLMKey)
+}
+
 func errMissingKey(provider string) error {
 	switch provider {
 	case providerOpenAI:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=openai but OPENAI_API_KEY is not set")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=openai but OPENAI_API_KEY is not set"}
 	case providerOpenAIDecisions:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=openai-decisions but OPENAI_API_KEY is not set")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=openai-decisions but OPENAI_API_KEY is not set"}
 	case providerAnthropic:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=anthropic but ANTHROPIC_API_KEY (or CLAUDE_API_KEY) is not set")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=anthropic but ANTHROPIC_API_KEY (or CLAUDE_API_KEY) is not set"}
 	case providerChatGPT:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=chatgpt but ChatGPT session is not set — run 'itemize auth login chatgpt'")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=chatgpt but ChatGPT session is not set — run 'itemize auth login chatgpt'"}
 	case providerOpenRouter:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=openrouter but OpenRouter API key is not set — run 'itemize auth login openrouter' or set OPENROUTER_API_KEY")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=openrouter but OpenRouter API key is not set — run 'itemize auth login openrouter' or set OPENROUTER_API_KEY"}
 	case providerGemini:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=gemini but GEMINI_API_KEY is not set")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=gemini but GEMINI_API_KEY is not set"}
 	default:
-		return fmt.Errorf("missing API key for provider %q", provider)
+		return missingLLMKeyError{msg: fmt.Sprintf("missing API key for provider %q", provider)}
 	}
 }
 

@@ -37,12 +37,21 @@ const (
 	siwcFallbackHint    = "run 'itemize init' (or 'itemize auth login openrouter', or set OPENAI_API_KEY with CATEGORIZER_PROVIDER=openai or unset)"
 )
 
+// SIWCRefreshState serializes ChatGPT SIWC token refreshes and retains an
+// unpersisted rotated token across SIWCClient instances sharing a store.
+type SIWCRefreshState struct {
+	mu             sync.Mutex
+	pendingRefresh *credentials.Record
+	pendingFromGen string
+}
+
 // SIWCOptions configures SIWCAuthProvider and SIWCClient for production and tests.
 type SIWCOptions struct {
 	AuthBaseURL      string
 	APIBaseURL       string
 	HostIDPath       string
 	Store            credentials.Store
+	RefreshState     *SIWCRefreshState
 	Logger           *slog.Logger
 	Now              func() time.Time
 	HTTPClient       *http.Client
@@ -177,7 +186,7 @@ func (p *SIWCAuthProvider) StartLogin(ctx context.Context, opts auth.LoginOption
 					}
 					return credentials.Record{}, fmt.Errorf("ChatGPT sign-in failed (%s); %s", oauthErr.Error(), siwcFallbackHint)
 				}
-				return credentials.Record{}, waitErr
+				return credentials.Record{}, auth.WrapCallbackWaitError(waitCtx, waitErr)
 			}
 
 			issuedClientID := strings.TrimSpace(cb.ClientID)
@@ -314,9 +323,7 @@ type SIWCClient struct {
 	streamHTTPClient *http.Client
 	logger           *slog.Logger
 	now              func() time.Time
-	refreshMu        sync.Mutex
-	pendingRefresh   *credentials.Record
-	pendingFromGen   string
+	refresh          *SIWCRefreshState
 }
 
 // NewSIWCClient constructs a Sign in with ChatGPT Responses API client backed by store.
@@ -339,6 +346,10 @@ func NewSIWCClient(opts SIWCOptions) *SIWCClient {
 		streamBase = opts.HTTPClient
 	}
 	streamClient := httpsec.WrapSafeClient(streamBase, 120*time.Second, "OpenAI", true)
+	refresh := opts.RefreshState
+	if refresh == nil {
+		refresh = &SIWCRefreshState{}
+	}
 	return &SIWCClient{
 		store:            opts.Store,
 		model:            strings.TrimSpace(opts.Model),
@@ -348,6 +359,7 @@ func NewSIWCClient(opts SIWCOptions) *SIWCClient {
 		streamHTTPClient: streamClient,
 		logger:           opts.Logger,
 		now:              nowFn,
+		refresh:          refresh,
 	}
 }
 
@@ -542,15 +554,15 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 		return strings.TrimSpace(rec.AccessToken), strings.TrimSpace(rec.Model), nil
 	}
 
-	c.refreshMu.Lock()
-	defer c.refreshMu.Unlock()
+	c.refresh.mu.Lock()
+	defer c.refresh.mu.Unlock()
 
 	// Re-read under lock so concurrent callers reuse an already-rotated token.
 	latest, err := c.store.Get(ctx, credentials.ProviderChatGPT)
 	if err != nil {
 		if errors.Is(err, credentials.ErrNotFound) {
-			c.pendingRefresh = nil
-			c.pendingFromGen = ""
+			c.refresh.pendingRefresh = nil
+			c.refresh.pendingFromGen = ""
 			return "", "", errors.New("ChatGPT credentials not found; run 'itemize auth login chatgpt'")
 		}
 		return "", "", fmt.Errorf("read ChatGPT credentials: %w", err)
@@ -558,16 +570,16 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 
 	// Retry persisting any rotated token that previously failed store.Set
 	// instead of exchanging the already-consumed refresh token again.
-	if c.pendingRefresh != nil {
-		if siwcRecordGen(latest) != c.pendingFromGen {
-			c.pendingRefresh = nil
-			c.pendingFromGen = ""
+	if c.refresh.pendingRefresh != nil {
+		if siwcRecordGen(latest) != c.refresh.pendingFromGen {
+			c.refresh.pendingRefresh = nil
+			c.refresh.pendingFromGen = ""
 		} else {
-			if setErr := c.store.Set(ctx, *c.pendingRefresh); setErr != nil {
+			if setErr := c.store.Set(ctx, *c.refresh.pendingRefresh); setErr != nil {
 				return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", setErr)
 			}
-			c.pendingRefresh = nil
-			c.pendingFromGen = ""
+			c.refresh.pendingRefresh = nil
+			c.refresh.pendingFromGen = ""
 			reloaded, getErr := c.store.Get(ctx, credentials.ProviderChatGPT)
 			if getErr != nil {
 				return "", "", fmt.Errorf("reload ChatGPT credentials after persisting refresh: %w", getErr)
@@ -648,8 +660,8 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 			return "", "", errors.New("ChatGPT session was removed during token refresh; run 'itemize auth login chatgpt'")
 		}
 		copyRec := updated
-		c.pendingRefresh = &copyRec
-		c.pendingFromGen = baseGen
+		c.refresh.pendingRefresh = &copyRec
+		c.refresh.pendingFromGen = baseGen
 		return "", "", fmt.Errorf("verify ChatGPT credentials before saving refresh: %w", checkErr)
 	}
 	if siwcRecordGen(current) != baseGen {
@@ -658,8 +670,8 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 
 	if err := c.store.Set(ctx, updated); err != nil {
 		copyRec := updated
-		c.pendingRefresh = &copyRec
-		c.pendingFromGen = baseGen
+		c.refresh.pendingRefresh = &copyRec
+		c.refresh.pendingFromGen = baseGen
 		return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", err)
 	}
 	if c.logger != nil {

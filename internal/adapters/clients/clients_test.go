@@ -992,3 +992,28 @@ func TestClients_WithoutPersistentCache(t *testing.T) {
 		assert.Equal(t, "cat-cached", resOrig.Categorizations[0].CategoryID)
 	})
 }
+
+func TestIsNotConfiguredError(t *testing.T) {
+	testenv.Isolate(t)
+
+	assert.True(t, IsNotConfiguredError(ErrMissingMonarchCookie()))
+	assert.True(t, IsNotConfiguredError(errNoLLMKeyConfigured()))
+	assert.True(t, IsNotConfiguredError(ErrMissingLLMKey))
+
+	// Explicit provider missing key/model matches IsNotConfiguredError without
+	// matching ErrNoLLMConfigured (preserving doctor/auth suppression semantics).
+	t.Setenv("CATEGORIZER_PROVIDER", "openrouter")
+	_, err := ResolveBackendWithStore(&config.Config{}, nil, discardLogger())
+	require.Error(t, err)
+	assert.True(t, IsNotConfiguredError(err))
+	assert.False(t, errors.Is(err, ErrNoLLMConfigured))
+
+	t.Setenv("CATEGORIZER_PROVIDER", "ollama")
+	_, err = ResolveBackendWithStore(&config.Config{}, nil, discardLogger())
+	require.Error(t, err)
+	assert.True(t, IsNotConfiguredError(err))
+	assert.False(t, errors.Is(err, ErrNoLLMConfigured))
+
+	assert.False(t, IsNotConfiguredError(errors.New("corrupt credentials.json")))
+	assert.False(t, IsNotConfiguredError(nil))
+}

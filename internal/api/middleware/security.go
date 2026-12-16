@@ -4,6 +4,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
@@ -33,6 +36,78 @@ func LoopbackHost() func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// AuthLoopbackConfig configures the strict loopback and Referer fallback guard
+// mounted on /api/auth/*. Origin and Sec-Fetch-Site enforcement across all
+// /api/auth/* methods is handled upstream by CORS.
+type AuthLoopbackConfig struct {
+	LoopbackBind bool
+	// AllowedOrigins must already be normalized via NormalizeAllowedOrigins.
+	AllowedOrigins []string
+	SameOrigin     func() string
+}
+
+// AuthLoopback restricts /api/auth/* requests to loopback server binds, loopback
+// client RemoteAddr peers, and loopback Host headers, and enforces a strict
+// Referer origin fallback on unsafe methods when Origin is absent. No test
+// address exemptions (such as 192.0.2.1 or example.com) are permitted.
+func AuthLoopback(cfg AuthLoopbackConfig) func(http.Handler) http.Handler {
+	allowedOrigins := make(map[string]bool, len(cfg.AllowedOrigins))
+	for _, origin := range cfg.AllowedOrigins {
+		if origin != "" {
+			allowedOrigins[origin] = true
+		}
+	}
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !cfg.LoopbackBind {
+				dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("auth endpoints are only available on loopback binds"))
+				return
+			}
+			addr, err := netip.ParseAddrPort(r.RemoteAddr)
+			if err != nil || !addr.Addr().Unmap().IsLoopback() {
+				dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("auth endpoints require a loopback client address"))
+				return
+			}
+			if !IsLoopbackRequestHost(r.Host) {
+				dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("host header not allowed"))
+				return
+			}
+			if !isSafeMethod(r.Method) && len(r.Header.Values("Origin")) == 0 {
+				if referers := r.Header.Values("Referer"); len(referers) > 0 {
+					if len(referers) > 1 {
+						dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("cross-origin request forbidden"))
+						return
+					}
+					refOrigin, ok := refererOrigin(referers[0])
+					isSameOrigin := ok && cfg.SameOrigin != nil && refOrigin == cfg.SameOrigin()
+					if !ok || (!allowedOrigins[refOrigin] && !isSameOrigin) {
+						dto.WriteError(w, http.StatusForbidden, dto.ForbiddenError("cross-origin request forbidden"))
+						return
+					}
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func refererOrigin(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Opaque != "" || u.User != nil || u.Scheme == "" || u.Host == "" {
+		return "", false
+	}
+	norm, err := normalizeOrigin(u.Scheme + "://" + u.Host)
+	if err != nil {
+		return "", false
+	}
+	return norm, true
 }
 
 // SetWriteDeadline applies a per-request connection write deadline via

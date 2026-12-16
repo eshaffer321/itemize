@@ -1,0 +1,819 @@
+package handlers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
+	"github.com/eshaffer321/itemize/internal/api/dto"
+	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
+	"github.com/eshaffer321/itemize/internal/application/flowtrack"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
+)
+
+type stubAuthProvider struct {
+	name    string
+	startFn func(ctx context.Context, opts authsvc.LoginOptions) (*authsvc.PendingFlow, error)
+}
+
+func (p *stubAuthProvider) Name() string        { return p.name }
+func (p *stubAuthProvider) DisplayName() string { return strings.ToUpper(p.name) }
+func (p *stubAuthProvider) StartLogin(ctx context.Context, opts authsvc.LoginOptions) (*authsvc.PendingFlow, error) {
+	if p.startFn != nil {
+		return p.startFn(ctx, opts)
+	}
+	return &authsvc.PendingFlow{
+		AuthURL:     "https://auth.example.com/authorize?state=st-1&code_challenge=cc",
+		RedirectURI: "http://127.0.0.1:43210/callback",
+		Wait: func(wctx context.Context) (credentials.Record, error) {
+			<-wctx.Done()
+			return credentials.Record{}, wctx.Err()
+		},
+	}, nil
+}
+func (p *stubAuthProvider) Validate(context.Context, *credentials.Record) error { return nil }
+
+type cleanupErrCredStore struct {
+	credentials.Store
+	err error
+}
+
+func (s *cleanupErrCredStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
+	type atomicSetter interface {
+		SetActiveRecord(context.Context, credentials.Record) error
+	}
+	if err := s.Store.(atomicSetter).SetActiveRecord(ctx, rec); err != nil {
+		return err
+	}
+	return s.err
+}
+
+type failingCredStore struct {
+	credentials.Store
+	getErr    error
+	listErr   error
+	deleteErr error
+}
+
+func (s *failingCredStore) Get(ctx context.Context, provider string) (*credentials.Record, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	return s.Store.Get(ctx, provider)
+}
+
+func (s *failingCredStore) List(ctx context.Context) ([]credentials.RedactedStatus, error) {
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
+	return s.Store.List(ctx)
+}
+
+func (s *failingCredStore) Delete(ctx context.Context, provider string) error {
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
+	return s.Store.Delete(ctx, provider)
+}
+
+func newTestAuthHandler(t *testing.T, store credentials.Store, deps AuthDeps, logger *slog.Logger) (*AuthHandler, *authsvc.Service, chi.Router) {
+	t.Helper()
+	if store == nil {
+		credPath := filepath.Join(t.TempDir(), "credentials.json")
+		store = credentials.NewStore(credentials.StoreOptions{
+			FilePath:        credPath,
+			DisableKeychain: true,
+			ForceFile:       true,
+			GOOS:            "linux",
+		})
+	}
+	svc := authsvc.NewService(store, logger)
+	h := NewAuthHandler(svc, &config.Config{}, logger, deps)
+	t.Cleanup(func() {
+		h.Cancel()
+		_ = h.Wait(context.Background())
+	})
+	r := chi.NewRouter()
+	r.Get("/api/auth/status", h.Status)
+	r.Get("/api/auth/local/discover", h.DiscoverLocal)
+	r.Post("/api/auth/local/select", h.SelectLocal)
+	r.Get("/api/auth/flows/{flowId}", h.FlowStatus)
+	r.Delete("/api/auth/flows/{flowId}", h.CancelFlow)
+	r.Post("/api/auth/{provider}/start", h.Start)
+	r.Delete("/api/auth/{provider}", h.Disconnect)
+	return h, svc, r
+}
+
+func TestAuthHandler_Status(t *testing.T) {
+	testenv.Isolate(t)
+
+	t.Run("omits store_path, returns non-nil slices, and sanitizes unconfigured backend", func(t *testing.T) {
+		credPath := filepath.Join(t.TempDir(), "secret-credentials.json")
+		store := credentials.NewStore(credentials.StoreOptions{
+			FilePath:        credPath,
+			DisableKeychain: true,
+			ForceFile:       true,
+			GOOS:            "linux",
+		})
+		_, svc, r := newTestAuthHandler(t, store, AuthDeps{
+			ResolveBackend: func(*config.Config, credentials.Store, *slog.Logger) (clients.BackendResolution, error) {
+				return clients.BackendResolution{
+					FixHint:  "run itemize init",
+					Warnings: []string{"warning with /Users/alice/file"},
+				}, errors.New("failed reading OPENAI_API_KEY=sk-test-1234567890")
+			},
+		}, nil)
+		svc.RegisterProvider(&stubAuthProvider{name: "openrouter"})
+
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		body := rec.Body.String()
+		assert.NotContains(t, body, "store_path")
+		assert.NotContains(t, body, credPath)
+		assert.NotContains(t, body, "sk-test-1234567890")
+		assert.NotContains(t, body, "/Users/alice")
+		assert.Contains(t, body, `"credentials":[]`)
+
+		var resp dto.AuthStatusResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, credentials.BackendFile, resp.Storage)
+		assert.Equal(t, []string{"openrouter"}, resp.RegisteredProviders)
+		assert.False(t, resp.EffectiveBackend.Configured)
+		assert.Equal(t, "none", resp.EffectiveBackend.PrecedenceSource)
+		assert.Equal(t, "run itemize init", resp.EffectiveBackend.FixHint)
+		require.Len(t, resp.EffectiveBackend.Warnings, 1)
+		assert.NotContains(t, resp.EffectiveBackend.Warnings[0], "/Users/alice")
+	})
+
+	t.Run("strips URL path from effective_backend.endpoint matching CLI auth status", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "sk-test-1234567890")
+		t.Setenv("OPENAI_BASE_URL", "https://proxy.example:8443/v1/SECRET_PATH_TOKEN")
+		_, _, r := newTestAuthHandler(t, nil, AuthDeps{}, nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "SECRET_PATH_TOKEN")
+		var resp dto.AuthStatusResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "https://proxy.example:8443", resp.EffectiveBackend.Endpoint)
+	})
+
+	t.Run("returns 500 when store status fails", func(t *testing.T) {
+		base := credentials.NewStore(credentials.StoreOptions{
+			Keyring:  credentials.NewMemoryKeyring(),
+			FilePath: filepath.Join(t.TempDir(), "c.json"),
+			GOOS:     "darwin",
+		})
+		_, _, r := newTestAuthHandler(t, &failingCredStore{Store: base, listErr: errors.New("boom sk-1234567890")}, AuthDeps{}, nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+		require.Equal(t, http.StatusInternalServerError, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "sk-1234567890")
+	})
+}
+
+func TestAuthHandler_StartPollCancelLifecycle(t *testing.T) {
+	testenv.Isolate(t)
+
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewJSONHandler(lockedWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	var browserCalled atomic.Int32
+	var browserShouldFail atomic.Bool
+	_, svc, r := newTestAuthHandler(t, nil, AuthDeps{
+		FlowTimeout: time.Minute,
+		OpenBrowser: func(_ context.Context, targetURL string) error {
+			browserCalled.Add(1)
+			if browserShouldFail.Load() {
+				return fmt.Errorf("failed opening %s", targetURL)
+			}
+			return nil
+		},
+	}, logger)
+
+	svc.RegisterProvider(&stubAuthProvider{name: "chatgpt"})
+	svc.RegisterProvider(&stubAuthProvider{
+		name: "failing",
+		startFn: func(context.Context, authsvc.LoginOptions) (*authsvc.PendingFlow, error) {
+			return &authsvc.PendingFlow{
+				AuthURL:     "https://auth.example.com/fail?state=secret-state-xyz",
+				RedirectURI: "http://127.0.0.1:43211/cb",
+				Wait: func(context.Context) (credentials.Record, error) {
+					return credentials.Record{}, &url.Error{
+						Op:  "Post",
+						URL: "https://auth.example.com/token?code=secret-code&state=secret-state-xyz",
+						Err: errors.New(`rejected code_verifier="my-verifier-999" access_token=tok-abc-123`),
+					}
+				},
+			}, nil
+		},
+	})
+	svc.RegisterProvider(&stubAuthProvider{
+		name: "brokenstart",
+		startFn: func(context.Context, authsvc.LoginOptions) (*authsvc.PendingFlow, error) {
+			return nil, errors.New("listener failed: code_verifier=leak-start")
+		},
+	})
+
+	// 415 on wrong content type.
+	req415 := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", strings.NewReader(`{}`))
+	req415.Header.Set("Content-Type", "text/plain")
+	rec415 := httptest.NewRecorder()
+	r.ServeHTTP(rec415, req415)
+	assert.Equal(t, http.StatusUnsupportedMediaType, rec415.Code)
+
+	// 400 on unknown JSON field.
+	reqBadJSON := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", strings.NewReader(`{"extra":true}`))
+	reqBadJSON.Header.Set("Content-Type", "application/json")
+	recBadJSON := httptest.NewRecorder()
+	r.ServeHTTP(recBadJSON, reqBadJSON)
+	assert.Equal(t, http.StatusBadRequest, recBadJSON.Code)
+
+	// 400 on unregistered provider.
+	reqUnk := httptest.NewRequest(http.MethodPost, "/api/auth/openai/start", strings.NewReader(`{}`))
+	reqUnk.Header.Set("Content-Type", "application/json")
+	recUnk := httptest.NewRecorder()
+	r.ServeHTTP(recUnk, reqUnk)
+	assert.Equal(t, http.StatusBadRequest, recUnk.Code)
+
+	// 500 on provider start failure (never leaks error details).
+	reqBroken := httptest.NewRequest(http.MethodPost, "/api/auth/brokenstart/start", nil)
+	reqBroken.Header.Set("Content-Type", "application/json")
+	recBroken := httptest.NewRecorder()
+	r.ServeHTTP(recBroken, reqBroken)
+	assert.Equal(t, http.StatusInternalServerError, recBroken.Code)
+	assert.NotContains(t, recBroken.Body.String(), "leak-start")
+
+	// Empty body defaults open_browser to false.
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", nil)
+	reqStart.Header.Set("Content-Type", "application/json")
+	recStart := httptest.NewRecorder()
+	r.ServeHTTP(recStart, reqStart)
+	require.Equal(t, http.StatusAccepted, recStart.Code)
+	assert.Zero(t, browserCalled.Load())
+
+	var started dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recStart.Body).Decode(&started))
+	assert.Equal(t, "pending", started.Status)
+	assert.False(t, started.BrowserOpened)
+	assert.NotEmpty(t, started.AuthURL)
+	assert.NotEmpty(t, started.RedirectURI)
+
+	// Poll pending flow.
+	recPoll := httptest.NewRecorder()
+	r.ServeHTTP(recPoll, httptest.NewRequest(http.MethodGet, "/api/auth/flows/"+started.FlowID, nil))
+	require.Equal(t, http.StatusOK, recPoll.Code)
+	var polled dto.AuthFlowResponse
+	require.NoError(t, json.NewDecoder(recPoll.Body).Decode(&polled))
+	assert.Equal(t, "pending", polled.Status)
+	assert.Equal(t, started.AuthURL, polled.AuthURL)
+
+	// Cancel pending flow -> 200 "cancelled"; second cancel -> 409 conflict.
+	recCancel := httptest.NewRecorder()
+	r.ServeHTTP(recCancel, httptest.NewRequest(http.MethodDelete, "/api/auth/flows/"+started.FlowID, nil))
+	require.Equal(t, http.StatusOK, recCancel.Code)
+	var cancelResp dto.CancelAuthFlowResponse
+	require.NoError(t, json.NewDecoder(recCancel.Body).Decode(&cancelResp))
+	assert.Equal(t, "cancelled", cancelResp.Status)
+	assert.Equal(t, started.FlowID, cancelResp.FlowID)
+
+	recCancel2 := httptest.NewRecorder()
+	r.ServeHTTP(recCancel2, httptest.NewRequest(http.MethodDelete, "/api/auth/flows/"+started.FlowID, nil))
+	require.Equal(t, http.StatusConflict, recCancel2.Code)
+	var conflictErr dto.APIError
+	require.NoError(t, json.NewDecoder(recCancel2.Body).Decode(&conflictErr))
+	assert.Equal(t, dto.ErrCodeConflict, conflictErr.Code)
+
+	// Poll cancelled flow -> "cancelled" without error or auth_url.
+	recPollCxl := httptest.NewRecorder()
+	r.ServeHTTP(recPollCxl, httptest.NewRequest(http.MethodGet, "/api/auth/flows/"+started.FlowID, nil))
+	require.Equal(t, http.StatusOK, recPollCxl.Code)
+	var polledCxl dto.AuthFlowResponse
+	require.NoError(t, json.NewDecoder(recPollCxl.Body).Decode(&polledCxl))
+	assert.Equal(t, "cancelled", polledCxl.Status)
+	assert.Empty(t, polledCxl.AuthURL)
+	assert.Empty(t, polledCxl.Error)
+
+	// Unknown flow -> 404.
+	rec404 := httptest.NewRecorder()
+	r.ServeHTTP(rec404, httptest.NewRequest(http.MethodGet, "/api/auth/flows/does-not-exist", nil))
+	assert.Equal(t, http.StatusNotFound, rec404.Code)
+	recDel404 := httptest.NewRecorder()
+	r.ServeHTTP(recDel404, httptest.NewRequest(http.MethodDelete, "/api/auth/flows/does-not-exist", nil))
+	assert.Equal(t, http.StatusNotFound, recDel404.Code)
+
+	// open_browser: true failure is non-fatal and never logs auth_url.
+	browserShouldFail.Store(true)
+	reqOpenFail := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", strings.NewReader(`{"open_browser":true}`))
+	reqOpenFail.Header.Set("Content-Type", "application/json")
+	recOpenFail := httptest.NewRecorder()
+	r.ServeHTTP(recOpenFail, reqOpenFail)
+	require.Equal(t, http.StatusAccepted, recOpenFail.Code)
+	var openFailResp dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recOpenFail.Body).Decode(&openFailResp))
+	assert.False(t, openFailResp.BrowserOpened)
+	assert.Equal(t, int32(1), browserCalled.Load())
+
+	// open_browser: true success reports browser_opened: true.
+	browserShouldFail.Store(false)
+	reqOpenOK := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", strings.NewReader(`{"open_browser":true}`))
+	reqOpenOK.Header.Set("Content-Type", "application/json")
+	recOpenOK := httptest.NewRecorder()
+	r.ServeHTTP(recOpenOK, reqOpenOK)
+	require.Equal(t, http.StatusAccepted, recOpenOK.Code)
+	var openOKResp dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recOpenOK.Body).Decode(&openOKResp))
+	assert.True(t, openOKResp.BrowserOpened)
+
+	// If another start replaces the flow during OpenBrowser, Start reports the updated state without stale URLs.
+	var replSvc *authsvc.Service
+	_, replSvc, replRouter := newTestAuthHandler(t, nil, AuthDeps{
+		OpenBrowser: func(ctx context.Context, _ string) error {
+			_, sErr := replSvc.StartLogin(ctx, "chatgpt", authsvc.LoginOptions{Timeout: time.Minute})
+			return sErr
+		},
+	}, nil)
+	replSvc.RegisterProvider(&stubAuthProvider{name: "chatgpt"})
+	reqRepl := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", strings.NewReader(`{"open_browser":true}`))
+	reqRepl.Header.Set("Content-Type", "application/json")
+	recRepl := httptest.NewRecorder()
+	replRouter.ServeHTTP(recRepl, reqRepl)
+	require.Equal(t, http.StatusAccepted, recRepl.Code)
+	var replResp dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recRepl.Body).Decode(&replResp))
+	assert.Equal(t, "cancelled", replResp.Status)
+	assert.Empty(t, replResp.AuthURL)
+	assert.Empty(t, replResp.RedirectURI)
+
+	// If enough replacements occur during OpenBrowser to prune the flow (ErrFlowNotFound),
+	// Start must still omit stale URLs and avoid reporting "pending".
+	var pruneSvc *authsvc.Service
+	_, pruneSvc, pruneRouter := newTestAuthHandler(t, nil, AuthDeps{
+		OpenBrowser: func(ctx context.Context, _ string) error {
+			for range flowtrack.DefaultMaxTerminal + 1 {
+				if _, sErr := pruneSvc.StartLogin(ctx, "chatgpt", authsvc.LoginOptions{Timeout: time.Minute}); sErr != nil {
+					return sErr
+				}
+			}
+			return nil
+		},
+	}, nil)
+	pruneSvc.RegisterProvider(&stubAuthProvider{name: "chatgpt"})
+	reqPrune := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", strings.NewReader(`{"open_browser":true}`))
+	reqPrune.Header.Set("Content-Type", "application/json")
+	recPrune := httptest.NewRecorder()
+	pruneRouter.ServeHTTP(recPrune, reqPrune)
+	require.Equal(t, http.StatusAccepted, recPrune.Code)
+	var pruneResp dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recPrune.Body).Decode(&pruneResp))
+	assert.Equal(t, "cancelled", pruneResp.Status)
+	assert.Empty(t, pruneResp.AuthURL)
+	assert.Empty(t, pruneResp.RedirectURI)
+
+	// Use a dedicated short-timeout handler for expiry so the pending/cancel cases above cannot flake.
+	_, expSvc, expRouter := newTestAuthHandler(t, nil, AuthDeps{FlowTimeout: 30 * time.Millisecond}, nil)
+	expSvc.RegisterProvider(&stubAuthProvider{name: "chatgpt"})
+	reqExp := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", nil)
+	reqExp.Header.Set("Content-Type", "application/json")
+	recExp := httptest.NewRecorder()
+	expRouter.ServeHTTP(recExp, reqExp)
+	require.Equal(t, http.StatusAccepted, recExp.Code)
+	var expStart dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recExp.Body).Decode(&expStart))
+
+	require.Eventually(t, func() bool {
+		rec := httptest.NewRecorder()
+		expRouter.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/flows/"+expStart.FlowID, nil))
+		var resp dto.AuthFlowResponse
+		return rec.Code == http.StatusOK && json.NewDecoder(rec.Body).Decode(&resp) == nil && resp.Status == "expired"
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// Failing flow sanitizes secrets from error response and logs.
+	reqFail := httptest.NewRequest(http.MethodPost, "/api/auth/failing/start", strings.NewReader(`{}`))
+	reqFail.Header.Set("Content-Type", "application/json")
+	recFail := httptest.NewRecorder()
+	r.ServeHTTP(recFail, reqFail)
+	require.Equal(t, http.StatusAccepted, recFail.Code)
+	var failStart dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recFail.Body).Decode(&failStart))
+
+	var failPollBody string
+	require.Eventually(t, func() bool {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/flows/"+failStart.FlowID, nil))
+		var resp dto.AuthFlowResponse
+		if rec.Code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &resp) == nil && resp.Status == "failed" {
+			failPollBody = rec.Body.String()
+			return true
+		}
+		return false
+	}, 2*time.Second, 15*time.Millisecond)
+	for _, secret := range []string{"secret-code", "secret-state-xyz", "my-verifier-999", "tok-abc-123"} {
+		assert.NotContains(t, failPollBody, secret)
+	}
+	// Wait until the worker goroutine actually emits the failure log entry before checking redaction.
+	var logs string
+	require.Eventually(t, func() bool {
+		logMu.Lock()
+		logs = logBuf.String()
+		logMu.Unlock()
+		return strings.Contains(logs, "auth flow ended with error") && strings.Contains(logs, failStart.FlowID)
+	}, 2*time.Second, 10*time.Millisecond)
+	for _, secret := range []string{"secret-code", "secret-state-xyz", "my-verifier-999", "tok-abc-123", "leak-start", "state=st-1"} {
+		assert.NotContains(t, logs, secret)
+	}
+}
+
+func TestAuthHandler_GlobalCap429AndShutdown503(t *testing.T) {
+	testenv.Isolate(t)
+
+	h, svc, r := newTestAuthHandler(t, nil, AuthDeps{FlowTimeout: time.Minute}, nil)
+	for i := range 5 {
+		svc.RegisterProvider(&stubAuthProvider{name: fmt.Sprintf("p%d", i)})
+	}
+	for i := range 4 {
+		req := httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/auth/p%d/start", i), nil)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusAccepted, rec.Code)
+	}
+	req429 := httptest.NewRequest(http.MethodPost, "/api/auth/p4/start", nil)
+	req429.Header.Set("Content-Type", "application/json")
+	rec429 := httptest.NewRecorder()
+	r.ServeHTTP(rec429, req429)
+	require.Equal(t, http.StatusTooManyRequests, rec429.Code)
+	var apiErr dto.APIError
+	require.NoError(t, json.NewDecoder(rec429.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeTooManyRequests, apiErr.Code)
+
+	h.Cancel()
+	require.NoError(t, h.Wait(context.Background()))
+
+	req503 := httptest.NewRequest(http.MethodPost, "/api/auth/p0/start", nil)
+	req503.Header.Set("Content-Type", "application/json")
+	rec503 := httptest.NewRecorder()
+	r.ServeHTTP(rec503, req503)
+	assert.Equal(t, http.StatusServiceUnavailable, rec503.Code)
+}
+
+type blockingCommitStore struct {
+	credentials.Store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingCommitStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
+	close(s.entered)
+	<-s.release
+	type atomicSetter interface {
+		SetActiveRecord(context.Context, credentials.Record) error
+	}
+	return s.Store.(atomicSetter).SetActiveRecord(ctx, rec)
+}
+
+func TestAuthHandler_CommittingMapsToPendingWithoutAuthURLAndReturns409OnCancel(t *testing.T) {
+	testenv.Isolate(t)
+
+	base := credentials.NewStore(credentials.StoreOptions{
+		FilePath:        filepath.Join(t.TempDir(), "creds.json"),
+		DisableKeychain: true,
+		ForceFile:       true,
+		GOOS:            "linux",
+	})
+	bs := &blockingCommitStore{
+		Store:   base,
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	var releaseOnce sync.Once
+	// Defer (not t.Cleanup) so the barrier unlocks before newTestAuthHandler's t.Cleanup waits.
+	defer releaseOnce.Do(func() { close(bs.release) })
+
+	_, svc, r := newTestAuthHandler(t, bs, AuthDeps{FlowTimeout: time.Minute}, nil)
+	// Pre-seed a credential for openrouter so we can verify DELETE /api/auth/openrouter also returns 409 while committing.
+	require.NoError(t, base.Set(t.Context(), credentials.Record{
+		Provider: credentials.ProviderOpenRouter,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-or-v1-existing-1234567890",
+	}))
+	svc.RegisterProvider(&stubAuthProvider{
+		name: credentials.ProviderOpenRouter,
+		startFn: func(context.Context, authsvc.LoginOptions) (*authsvc.PendingFlow, error) {
+			return &authsvc.PendingFlow{
+				AuthURL:     "https://auth.example.com/fast?state=st",
+				RedirectURI: "http://127.0.0.1:43219/cb",
+				Wait: func(context.Context) (credentials.Record, error) {
+					return credentials.Record{Provider: credentials.ProviderOpenRouter, Kind: credentials.KindAPIKey, APIKey: "sk-fast-1234567890"}, nil
+				},
+			}, nil
+		},
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/openrouter/start", nil)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	require.Equal(t, http.StatusAccepted, rec.Code)
+	var started dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&started))
+
+	select {
+	case <-bs.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SetActiveRecord to start")
+	}
+
+	pollRec := httptest.NewRecorder()
+	r.ServeHTTP(pollRec, httptest.NewRequest(http.MethodGet, "/api/auth/flows/"+started.FlowID, nil))
+	require.Equal(t, http.StatusOK, pollRec.Code)
+	var polled dto.AuthFlowResponse
+	require.NoError(t, json.NewDecoder(pollRec.Body).Decode(&polled))
+	assert.Equal(t, "pending", polled.Status)
+	assert.Empty(t, polled.AuthURL)
+	assert.Empty(t, polled.RedirectURI)
+
+	cxlRec := httptest.NewRecorder()
+	r.ServeHTTP(cxlRec, httptest.NewRequest(http.MethodDelete, "/api/auth/flows/"+started.FlowID, nil))
+	assert.Equal(t, http.StatusConflict, cxlRec.Code)
+
+	discRec := httptest.NewRecorder()
+	r.ServeHTTP(discRec, httptest.NewRequest(http.MethodDelete, "/api/auth/openrouter", nil))
+	assert.Equal(t, http.StatusConflict, discRec.Code)
+
+	releaseOnce.Do(func() { close(bs.release) })
+	require.Eventually(t, func() bool {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/flows/"+started.FlowID, nil))
+		var resp dto.AuthFlowResponse
+		return rec.Code == http.StatusOK && json.NewDecoder(rec.Body).Decode(&resp) == nil && resp.Status == "completed"
+	}, 2*time.Second, 15*time.Millisecond)
+}
+
+func TestAuthHandler_Disconnect(t *testing.T) {
+	testenv.Isolate(t)
+
+	credPath := filepath.Join(t.TempDir(), "creds.json")
+	store := credentials.NewStore(credentials.StoreOptions{
+		FilePath:        credPath,
+		DisableKeychain: true,
+		ForceFile:       true,
+		GOOS:            "linux",
+	})
+	_, svc, r := newTestAuthHandler(t, store, AuthDeps{}, nil)
+
+	for _, invalid := range []string{"monarch", "agy-cli", "unknown"} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/auth/"+invalid, nil))
+		assert.Equal(t, http.StatusBadRequest, rec.Code, invalid)
+	}
+
+	// Absent reserved provider returns 404.
+	rec404 := httptest.NewRecorder()
+	r.ServeHTTP(rec404, httptest.NewRequest(http.MethodDelete, "/api/auth/openai", nil))
+	assert.Equal(t, http.StatusNotFound, rec404.Code)
+
+	// Stored provider deletes cleanly with 200; second delete returns 404.
+	require.NoError(t, svc.SaveActiveRecord(t.Context(), credentials.Record{
+		Provider: credentials.ProviderAnthropic,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-ant-test-1234567890",
+	}))
+	rec200 := httptest.NewRecorder()
+	r.ServeHTTP(rec200, httptest.NewRequest(http.MethodDelete, "/api/auth/anthropic", nil))
+	require.Equal(t, http.StatusOK, rec200.Code)
+	assert.NotContains(t, rec200.Body.String(), "sk-ant-test-1234567890")
+
+	recAgain := httptest.NewRecorder()
+	r.ServeHTTP(recAgain, httptest.NewRequest(http.MethodDelete, "/api/auth/anthropic", nil))
+	assert.Equal(t, http.StatusNotFound, recAgain.Code)
+}
+
+func TestAuthHandler_LocalDiscoverAndSelect(t *testing.T) {
+	testenv.Isolate(t)
+
+	baseStore := credentials.NewStore(credentials.StoreOptions{
+		Keyring:  credentials.NewMemoryKeyring(),
+		FilePath: filepath.Join(t.TempDir(), "creds.json"),
+		GOOS:     "darwin",
+	})
+	var probeResp localprobe.Server
+	var capsResp []string
+	var capsKnown bool
+	_, _, r := newTestAuthHandler(t, baseStore, AuthDeps{
+		DiscoverLocal: func(context.Context, localprobe.Options) []localprobe.Server {
+			return []localprobe.Server{
+				{
+					Kind:                localprobe.KindOllama,
+					Name:                "Ollama",
+					BaseURL:             "http://localhost:11434/v1/",
+					Reachable:           true,
+					Models:              []string{"nomic-embed-text:latest", "llama3.2:latest"},
+					NonCompletionModels: []string{"nomic-embed-text:latest"},
+					CapabilitiesKnown:   true,
+					RecommendedModel:    "llama3.2:latest",
+				},
+				{
+					Kind:      localprobe.KindLMStudio,
+					Name:      "LM Studio",
+					BaseURL:   "http://localhost:1234/v1",
+					Reachable: false,
+					Err:       errors.New("dial tcp 127.0.0.1:1234: connection refused token=secret-tok"),
+				},
+			}
+		},
+		ProbeLocal: func(_ context.Context, spec localprobe.EndpointSpec, _ localprobe.Options) localprobe.Server {
+			out := probeResp
+			out.Kind = spec.Kind
+			out.Name = spec.Name
+			out.BaseURL = spec.BaseURL
+			return out
+		},
+		ProbeOllamaCapabilities: func(context.Context, string, string, localprobe.Options) ([]string, bool) {
+			return capsResp, capsKnown
+		},
+	}, nil)
+
+	// Discover returns non-nil models, excludes embedding-only models, and sanitizes errors.
+	recDisc := httptest.NewRecorder()
+	r.ServeHTTP(recDisc, httptest.NewRequest(http.MethodGet, "/api/auth/local/discover", nil))
+	require.Equal(t, http.StatusOK, recDisc.Code)
+	assert.NotContains(t, recDisc.Body.String(), "secret-tok")
+	assert.Contains(t, recDisc.Body.String(), `"models":[]`)
+	var disc dto.LocalDiscoverResponse
+	require.NoError(t, json.NewDecoder(recDisc.Body).Decode(&disc))
+	require.Len(t, disc.Servers, 2)
+	assert.Equal(t, "http://localhost:11434/v1", disc.Servers[0].BaseURL)
+	assert.Equal(t, []string{"llama3.2:latest"}, disc.Servers[0].Models)
+	assert.Empty(t, disc.Servers[0].Error)
+	assert.NotEmpty(t, disc.Servers[1].Error)
+
+	postSelect := func(contentType, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/local/select", strings.NewReader(body))
+		req.Header.Set("Content-Type", contentType)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	assert.Equal(t, http.StatusUnsupportedMediaType, postSelect("text/plain", `{}`).Code)
+	assert.Equal(t, http.StatusBadRequest, postSelect("application/json", `{"provider":"openai","base_url":"http://127.0.0.1:11434/v1","model":"x"}`).Code)
+	assert.Equal(t, http.StatusBadRequest, postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1","model":""}`).Code)
+	assert.Equal(t, http.StatusBadRequest, postSelect("application/json", `{"provider":"ollama","base_url":"http://evil.example:11434/v1","model":"llama3.2"}`).Code)
+
+	// Unreachable -> 422 local_server_unreachable.
+	probeResp = localprobe.Server{Reachable: false, Err: errors.New("connection refused")}
+	recUnreach := postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1","model":"llama3.2"}`)
+	require.Equal(t, http.StatusUnprocessableEntity, recUnreach.Code)
+	var apiErr dto.APIError
+	require.NoError(t, json.NewDecoder(recUnreach.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeLocalServerUnreachable, apiErr.Code)
+
+	// Missing model -> 422 model_not_found.
+	probeResp = localprobe.Server{Reachable: true, Models: []string{"qwen2.5:latest"}}
+	recNoModel := postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1","model":"llama3.2"}`)
+	require.Equal(t, http.StatusUnprocessableEntity, recNoModel.Code)
+	require.NoError(t, json.NewDecoder(recNoModel.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeModelNotFound, apiErr.Code)
+
+	// Known non-completion model -> 422 validation_error.
+	probeResp = localprobe.Server{
+		Reachable:           true,
+		Models:              []string{"nomic-embed-text:latest"},
+		NonCompletionModels: []string{"nomic-embed-text:latest"},
+		CapabilitiesKnown:   true,
+	}
+	recEmbed := postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1","model":"nomic-embed-text"}`)
+	require.Equal(t, http.StatusUnprocessableEntity, recEmbed.Code)
+	require.NoError(t, json.NewDecoder(recEmbed.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeValidation, apiErr.Code)
+
+	// Older Ollama without capabilities in /api/tags falls back to ProbeOllamaCapabilities.
+	probeResp = localprobe.Server{Reachable: true, Models: []string{"bge-m3:latest"}, CapabilitiesKnown: false}
+	capsResp, capsKnown = []string{"embedding"}, true
+	recEmbedShow := postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1","model":"bge-m3"}`)
+	require.Equal(t, http.StatusUnprocessableEntity, recEmbedShow.Code)
+	require.NoError(t, json.NewDecoder(recEmbedShow.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeValidation, apiErr.Code)
+	capsResp, capsKnown = nil, false
+
+	// Valid selection succeeds (Ollama unqualified matches :latest).
+	probeResp = localprobe.Server{Reachable: true, Models: []string{"llama3.2:latest"}, CapabilitiesKnown: true}
+	recOK := postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1/","model":"llama3.2"}`)
+	require.Equal(t, http.StatusOK, recOK.Code)
+	var sel dto.SelectLocalResponse
+	require.NoError(t, json.NewDecoder(recOK.Body).Decode(&sel))
+	assert.Equal(t, credentials.ProviderOllama, sel.Credential.Provider)
+	assert.Equal(t, credentials.KindLocal, sel.Credential.Kind)
+	assert.Equal(t, "llama3.2", sel.Credential.Model)
+	assert.True(t, sel.EffectiveBackend.Configured)
+	assert.Equal(t, clients.CredentialSourceAuthStore, sel.EffectiveBackend.PrecedenceSource)
+	assert.Equal(t, "http://127.0.0.1:11434", sel.EffectiveBackend.Endpoint)
+
+	// FallbackCleanupError still returns 200 and surfaces a sanitized warning.
+	_, _, rWarn := newTestAuthHandler(t, &cleanupErrCredStore{
+		Store: baseStore,
+		err:   &credentials.FallbackCleanupError{Provider: credentials.ProviderLMStudio, Err: errors.New("chmod failed /Users/bob/creds.json")},
+	}, AuthDeps{
+		ProbeLocal: func(_ context.Context, spec localprobe.EndpointSpec, _ localprobe.Options) localprobe.Server {
+			return localprobe.Server{Kind: spec.Kind, Name: spec.Name, BaseURL: spec.BaseURL, Reachable: true, Models: []string{"qwen"}}
+		},
+	}, nil)
+	reqWarn := httptest.NewRequest(http.MethodPost, "/api/auth/local/select", strings.NewReader(`{"provider":"lmstudio","base_url":"http://127.0.0.1:1234/v1","model":"qwen"}`))
+	reqWarn.Header.Set("Content-Type", "application/json")
+	recWarn := httptest.NewRecorder()
+	rWarn.ServeHTTP(recWarn, reqWarn)
+	require.Equal(t, http.StatusOK, recWarn.Code)
+	assert.NotContains(t, recWarn.Body.String(), "/Users/bob")
+	var warnSel dto.SelectLocalResponse
+	require.NoError(t, json.NewDecoder(recWarn.Body).Decode(&warnSel))
+	assert.NotEmpty(t, warnSel.EffectiveBackend.Warnings)
+}
+
+func TestAuthHandler_SelectLocalVerifiesOpenAICompatibleEndpoint(t *testing.T) {
+	testenv.Isolate(t)
+
+	// Stub server emulating Ollama (/api/tags + /v1/models) and LM Studio (/v1/models),
+	// returning 404 for /models and /v1/models/models.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[{"name":"llama3.2:latest","capabilities":["completion"]},{"name":"only-in-tags:latest","capabilities":["completion"]}]}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen2.5"},{"id":"llama3.2:latest"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	_, _, r := newTestAuthHandler(t, nil, AuthDeps{}, nil)
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/local/select", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Ollama root URL without /v1 hits 404 on /models and is rejected.
+	recOllamaRoot := post(fmt.Sprintf(`{"provider":"ollama","base_url":%q,"model":"llama3.2"}`, srv.URL))
+	require.Equal(t, http.StatusUnprocessableEntity, recOllamaRoot.Code)
+	var apiErr dto.APIError
+	require.NoError(t, json.NewDecoder(recOllamaRoot.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeLocalServerUnreachable, apiErr.Code)
+
+	// LM Studio URL with trailing /models hits 404 on /v1/models/models and is rejected.
+	recLMModels := post(fmt.Sprintf(`{"provider":"lmstudio","base_url":%q,"model":"qwen2.5"}`, srv.URL+"/v1/models"))
+	require.Equal(t, http.StatusUnprocessableEntity, recLMModels.Code)
+	require.NoError(t, json.NewDecoder(recLMModels.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeLocalServerUnreachable, apiErr.Code)
+
+	// Model present in /api/tags but missing from /v1/models is rejected with 422 model_not_found.
+	recMissingCompat := post(fmt.Sprintf(`{"provider":"ollama","base_url":%q,"model":"only-in-tags"}`, srv.URL+"/v1"))
+	require.Equal(t, http.StatusUnprocessableEntity, recMissingCompat.Code)
+	require.NoError(t, json.NewDecoder(recMissingCompat.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeModelNotFound, apiErr.Code)
+
+	// Canonical /v1 URLs pass for both Ollama and LM Studio.
+	recOllamaV1 := post(fmt.Sprintf(`{"provider":"ollama","base_url":%q,"model":"llama3.2"}`, srv.URL+"/v1"))
+	require.Equal(t, http.StatusOK, recOllamaV1.Code)
+	recLMV1 := post(fmt.Sprintf(`{"provider":"lmstudio","base_url":%q,"model":"qwen2.5"}`, srv.URL+"/v1"))
+	require.Equal(t, http.StatusOK, recLMV1.Code)
+}
+
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}

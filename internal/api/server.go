@@ -18,6 +18,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/api/handlers"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
+	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/service"
@@ -150,6 +151,10 @@ func defaultRouteTimeouts() routeTimeouts {
 // MonarchProvider lazily resolves a Monarch client for the current request.
 type MonarchProvider = handlers.MonarchProvider
 
+// AuthDeps overrides I/O helpers used by /api/auth/* handlers (primarily for
+// tests). Nil fields default to production helpers.
+type AuthDeps = handlers.AuthDeps
+
 // ServerOption configures optional dependencies on Server without breaking
 // existing NewServer callers.
 type ServerOption func(*Server)
@@ -195,6 +200,21 @@ func WithOwnersService(svc *owners.Service) ServerOption {
 	}
 }
 
+// WithAuthService injects the shared AI auth service and mounts /api/auth/*
+// (strictly restricted to loopback binds and loopback clients).
+func WithAuthService(svc *authsvc.Service) ServerOption {
+	return func(s *Server) {
+		s.authService = svc
+	}
+}
+
+// WithAuthDeps overrides the default I/O helpers used by /api/auth/* handlers.
+func WithAuthDeps(deps AuthDeps) ServerOption {
+	return func(s *Server) {
+		s.authDeps = deps
+	}
+}
+
 // Server is the HTTP API server.
 type Server struct {
 	config          Config
@@ -214,6 +234,10 @@ type Server struct {
 	discoverTargets func(*config.Config) (targets.Discovery, error)
 	monarchProvider MonarchProvider
 	ownersService   *owners.Service
+	allowedOrigins  []string
+	authService     *authsvc.Service
+	authDeps        handlers.AuthDeps
+	authHandler     *handlers.AuthHandler
 	// configErr records Validate failures found at construction so Start fails
 	// closed; the router meanwhile admits no cross-origin access.
 	configErr error
@@ -292,6 +316,7 @@ func (s *Server) setupMiddleware() {
 	if err != nil {
 		origins = nil // fail closed; Start reports s.configErr
 	}
+	s.allowedOrigins = origins
 	corsConfig := middleware.CORSConfig{
 		AllowedOrigins:        origins,
 		AllowedMethods:        []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
@@ -303,11 +328,16 @@ func (s *Server) setupMiddleware() {
 	s.router.Use(middleware.CORS(corsConfig))
 }
 
-// requiresSameSiteAdmission reports whether a GET request triggers live
-// authenticated upstream calls (GET /api/doctor?offline=false,
-// GET /api/categories, GET /api/undo/plan, or GET /api/owners), requiring the
-// same Origin / Fetch Metadata admission as state-changing HTTP methods.
+// requiresSameSiteAdmission reports whether a safe-method request requires the
+// same Origin / Fetch Metadata admission as state-changing HTTP methods — either
+// because it targets /api/auth/* (all non-OPTIONS methods, blocking cross-site
+// reads and local discovery probes) or triggers live authenticated upstream
+// calls (GET /api/doctor?offline=false, GET /api/categories, GET /api/undo/plan,
+// or GET /api/owners).
 func requiresSameSiteAdmission(r *http.Request) bool {
+	if isAuthRoute(r.URL.Path) {
+		return r.Method != http.MethodOptions
+	}
 	if r.Method != http.MethodGet {
 		return false
 	}
@@ -320,6 +350,10 @@ func requiresSameSiteAdmission(r *http.Request) bool {
 	default:
 		return false
 	}
+}
+
+func isAuthRoute(path string) bool {
+	return path == "/api/auth" || strings.HasPrefix(path, "/api/auth/")
 }
 
 // routeMatchMethods are the non-OPTIONS methods a preflight may target.
@@ -443,7 +477,8 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	monarchResolver := s.monarchResolver()
 
 	// Status (offline SQLite + subsystem readiness; always mounted)
-	statusHandler := handlers.NewStatusHandler(s.repo, s.appConfig, s.doctorDeps, monarchResolver, s.syncService != nil)
+	syncLazy := s.syncService != nil && s.syncService.HasClientFactory()
+	statusHandler := handlers.NewStatusHandler(s.repo, s.appConfig, s.doctorDeps, monarchResolver, s.syncService != nil, syncLazy)
 	r.Get("/status", statusHandler.Get)
 
 	var effectiveConfig func() *config.Config
@@ -499,6 +534,26 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	r.Get("/ledgers/{id}", ledgersHandler.Get)
 	r.Get("/orders/{orderID}/ledger", ledgersHandler.GetByOrderID)
 	r.Get("/orders/{orderID}/ledgers", ledgersHandler.GetHistoryByOrderID)
+
+	// AI provider auth and local discovery (strictly loopback-only, even with a bearer token)
+	if s.authService != nil {
+		authHandler := handlers.NewAuthHandler(s.authService, s.appConfig, s.logger, s.authDeps)
+		s.authHandler = authHandler
+		r.Route("/auth", func(authRouter chi.Router) {
+			authRouter.Use(middleware.AuthLoopback(middleware.AuthLoopbackConfig{
+				LoopbackBind:   IsLoopbackHost(s.config.Host),
+				AllowedOrigins: s.allowedOrigins,
+				SameOrigin:     s.sameOrigin,
+			}))
+			authRouter.Get("/status", authHandler.Status)
+			authRouter.Get("/local/discover", authHandler.DiscoverLocal)
+			authRouter.Post("/local/select", authHandler.SelectLocal)
+			authRouter.Get("/flows/{flowId}", authHandler.FlowStatus)
+			authRouter.Delete("/flows/{flowId}", authHandler.CancelFlow)
+			authRouter.Post("/{provider}/start", authHandler.Start)
+			authRouter.Delete("/{provider}", authHandler.Disconnect)
+		})
+	}
 
 	// Sync operations (live sync jobs)
 	if s.syncService != nil {
@@ -583,20 +638,31 @@ func (s *Server) BoundAddr() string {
 	return s.boundAddr
 }
 
-// Shutdown gracefully shuts down the server.
+// Shutdown gracefully shuts down the server and cancels any pending auth flows.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down API server")
 
 	s.mu.Lock()
 	s.closed = true
 	httpSrv := s.httpServer
+	authHandler := s.authHandler
 	s.mu.Unlock()
 
-	if httpSrv == nil {
-		return nil
+	if authHandler != nil {
+		authHandler.Cancel()
 	}
 
-	return httpSrv.Shutdown(ctx)
+	var httpErr error
+	if httpSrv != nil {
+		httpErr = httpSrv.Shutdown(ctx)
+	}
+
+	var authErr error
+	if authHandler != nil {
+		authErr = authHandler.Wait(ctx)
+	}
+
+	return errors.Join(httpErr, authErr)
 }
 
 // Router returns the chi router for testing.
@@ -612,7 +678,7 @@ func apiRouteGroup(path string) string {
 	segment, _, _ := strings.Cut(trimmed, "/")
 	switch segment {
 	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions",
-		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache", "owners":
+		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache", "owners", "auth":
 		return segment
 	default:
 		return "other"

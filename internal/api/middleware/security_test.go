@@ -72,6 +72,69 @@ func TestLoopbackHost(t *testing.T) {
 	})
 }
 
+func TestAuthLoopback(t *testing.T) {
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	cfg := middleware.AuthLoopbackConfig{
+		LoopbackBind:   true,
+		AllowedOrigins: []string{"http://localhost:5173"},
+		SameOrigin:     func() string { return "http://127.0.0.1:8080" },
+	}
+	h := middleware.AuthLoopback(cfg)(okHandler)
+
+	newReq := func(method, remoteAddr, host string) *http.Request {
+		req := httptest.NewRequest(method, "/api/auth/status", nil)
+		req.RemoteAddr = remoteAddr
+		req.Host = host
+		return req
+	}
+
+	for _, tc := range []struct {
+		name     string
+		handler  http.Handler
+		method   string
+		remote   string
+		host     string
+		origins  []string
+		referers []string
+		want     int
+	}{
+		{"allows IPv4 loopback", h, http.MethodGet, "127.0.0.1:54321", "127.0.0.1:8080", nil, nil, http.StatusOK},
+		{"allows IPv6 loopback", h, http.MethodGet, "[::1]:54321", "[::1]:8080", nil, nil, http.StatusOK},
+		{"allows IPv4-mapped IPv6 loopback", h, http.MethodGet, "[::ffff:127.0.0.1]:54321", "127.0.0.1:8080", nil, nil, http.StatusOK},
+		{"rejects non-loopback bind", middleware.AuthLoopback(middleware.AuthLoopbackConfig{LoopbackBind: false})(okHandler), http.MethodGet, "127.0.0.1:54321", "127.0.0.1:8080", nil, nil, http.StatusForbidden},
+		{"rejects httptest default 192.0.2.1 RemoteAddr", h, http.MethodGet, "192.0.2.1:1234", "127.0.0.1:8080", nil, nil, http.StatusForbidden},
+		{"rejects private LAN RemoteAddr", h, http.MethodGet, "10.0.0.5:1234", "127.0.0.1:8080", nil, nil, http.StatusForbidden},
+		{"rejects malformed RemoteAddr without port", h, http.MethodGet, "127.0.0.1", "127.0.0.1:8080", nil, nil, http.StatusForbidden},
+		{"rejects rebound Host", h, http.MethodGet, "127.0.0.1:54321", "evil.example:8080", nil, nil, http.StatusForbidden},
+		{"allows POST with same-origin Referer", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"http://127.0.0.1:8080/settings?tab=ai"}, http.StatusOK},
+		{"allows DELETE with allowlisted Referer", h, http.MethodDelete, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"http://localhost:5173/setup"}, http.StatusOK},
+		{"rejects POST with cross-origin Referer", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"https://evil.example/page"}, http.StatusForbidden},
+		{"rejects POST with unbound alias Referer", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"http://localhost:8080/page"}, http.StatusForbidden},
+		{"rejects POST with multiple Referers", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"http://127.0.0.1:8080/a", "http://127.0.0.1:8080/b"}, http.StatusForbidden},
+		{"rejects POST with empty Referer", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{""}, http.StatusForbidden},
+		{"rejects POST with userinfo Referer", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"http://user:pass@127.0.0.1:8080/"}, http.StatusForbidden},
+		{"rejects POST with opaque Referer", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"javascript:alert(1)"}, http.StatusForbidden},
+		{"rejects POST with malformed port Referer", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"http://127.0.0.1:99999/"}, http.StatusForbidden},
+		{"skips Referer check on GET", h, http.MethodGet, "127.0.0.1:54321", "127.0.0.1:8080", nil, []string{"https://evil.example/"}, http.StatusOK},
+		{"skips Referer fallback when Origin is present", h, http.MethodPost, "127.0.0.1:54321", "127.0.0.1:8080", []string{"http://localhost:5173"}, []string{"https://evil.example/"}, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := newReq(tc.method, tc.remote, tc.host)
+			for _, o := range tc.origins {
+				req.Header.Add("Origin", o)
+			}
+			for _, r := range tc.referers {
+				req.Header.Add("Referer", r)
+			}
+			rec := httptest.NewRecorder()
+			tc.handler.ServeHTTP(rec, req)
+			assert.Equal(t, tc.want, rec.Code)
+		})
+	}
+}
+
 // deadlineWriter records deadlines set through http.ResponseController.
 type deadlineWriter struct {
 	*httptest.ResponseRecorder

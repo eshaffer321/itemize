@@ -909,8 +909,8 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "rotated-access-1", tok)
 		assert.Equal(t, int32(1), refreshCalls.Load())
-		assert.Nil(t, c.pendingRefresh)
-		assert.Empty(t, c.pendingFromGen)
+		assert.Nil(t, c.refresh.pendingRefresh)
+		assert.Empty(t, c.refresh.pendingFromGen)
 
 		// Simulate another Set failure followed by a new login superseding the generation.
 		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
@@ -948,8 +948,8 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "brand-new-login-tok", tokForced)
 		assert.Equal(t, int32(2), refreshCalls.Load())
-		assert.Nil(t, c.pendingRefresh)
-		assert.Empty(t, c.pendingFromGen)
+		assert.Nil(t, c.refresh.pendingRefresh)
+		assert.Empty(t, c.refresh.pendingFromGen)
 	})
 
 	t.Run("expired pending replacement propagates reload Get failure without losing rotated token", func(t *testing.T) {
@@ -1001,8 +1001,8 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "reload ChatGPT credentials")
 		assert.Equal(t, int32(1), refreshCalls.Load(), "must not exchange stale pre-reload WriteID snapshot")
-		assert.Nil(t, c.pendingRefresh)
-		assert.Empty(t, c.pendingFromGen)
+		assert.Nil(t, c.refresh.pendingRefresh)
+		assert.Empty(t, c.refresh.pendingFromGen)
 
 		// Next call reads the saved replacement from storage and rotates from rotated-ref-1 cleanly.
 		tok2, _, err := c.validAccessToken(context.Background(), false, "")
@@ -1012,6 +1012,82 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		mu.Lock()
 		assert.Equal(t, []string{"ref-1", "rotated-ref-1"}, seenRefreshTokens)
 		mu.Unlock()
+	})
+
+	t.Run("shared SIWCRefreshState serializes concurrent refresh and recovers failed save across clients", func(t *testing.T) {
+		baseStore := newTestCredStore(t)
+		fStore := &faultySetStore{inner: baseStore}
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-shared",
+			RefreshToken: "ref-shared-1",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+
+		var refreshCalls atomic.Int32
+		entered := make(chan struct{}, 1)
+		release := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := refreshCalls.Add(1)
+			if n == 1 {
+				entered <- struct{}{}
+				<-release
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"shared-access-%d","refresh_token":"shared-ref-%d","expires_in":3600}`, n, n)
+		}))
+		defer srv.Close()
+
+		shared := &SIWCRefreshState{}
+		c1 := NewSIWCClient(SIWCOptions{AuthBaseURL: srv.URL, Store: fStore, RefreshState: shared, Now: func() time.Time { return now }})
+		c2 := NewSIWCClient(SIWCOptions{AuthBaseURL: srv.URL, Store: fStore, RefreshState: shared, Now: func() time.Time { return now }})
+
+		type res struct {
+			tok string
+			err error
+		}
+		ch1, ch2 := make(chan res, 1), make(chan res, 1)
+		go func() {
+			tok, _, err := c1.validAccessToken(context.Background(), false, "")
+			ch1 <- res{tok, err}
+		}()
+		<-entered
+		go func() {
+			tok, _, err := c2.validAccessToken(context.Background(), false, "")
+			ch2 <- res{tok, err}
+		}()
+		close(release)
+		r1, r2 := <-ch1, <-ch2
+		require.NoError(t, r1.err)
+		require.NoError(t, r2.err)
+		assert.Equal(t, "shared-access-1", r1.tok)
+		assert.Equal(t, "shared-access-1", r2.tok)
+		assert.Equal(t, int32(1), refreshCalls.Load(), "concurrent clients sharing SIWCRefreshState must refresh once")
+
+		// Failed store.Set on c1 is recovered by a brand-new c3 sharing the same state without another exchange.
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-shared-2",
+			RefreshToken: "ref-shared-2",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+		fStore.failSet.Store(true)
+		_, _, err := c1.validAccessToken(context.Background(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(2), refreshCalls.Load())
+
+		fStore.failSet.Store(false)
+		c3 := NewSIWCClient(SIWCOptions{AuthBaseURL: srv.URL, Store: fStore, RefreshState: shared, Now: func() time.Time { return now }})
+		tok3, _, err := c3.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "shared-access-2", tok3)
+		assert.Equal(t, int32(2), refreshCalls.Load(), "new client must persist rotated token without re-exchanging")
 	})
 }
 
@@ -1239,4 +1315,53 @@ func (f *faultySetStore) Info(ctx context.Context) credentials.StoreInfo {
 
 func (f *faultySetStore) ConfiguredFilePath() string {
 	return f.inner.ConfiguredFilePath()
+}
+
+func TestSIWCAuthProvider_CallbackWaitExpiryClassification(t *testing.T) {
+	newProvider := func(t *testing.T) *SIWCAuthProvider {
+		t.Helper()
+		return NewSIWCAuthProvider(SIWCOptions{
+			AuthBaseURL: "https://auth.example.com",
+			APIBaseURL:  "https://api.example.com/v1",
+			HostIDPath:  filepath.Join(t.TempDir(), "host-id.json"),
+			Store:       newTestCredStore(t),
+		})
+	}
+
+	t.Run("listener timeout with live waitCtx wraps ErrFlowExpired", func(t *testing.T) {
+		p := newProvider(t)
+		flow, err := p.StartLogin(context.Background(), auth.LoginOptions{Timeout: 25 * time.Millisecond})
+		require.NoError(t, err)
+		defer flow.Cancel()
+
+		_, err = flow.Wait(context.Background())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.ErrorIs(t, err, auth.ErrFlowExpired)
+	})
+
+	t.Run("canceled waitCtx does not wrap ErrFlowExpired", func(t *testing.T) {
+		p := newProvider(t)
+		flow, err := p.StartLogin(context.Background(), auth.LoginOptions{Timeout: 5 * time.Second})
+		require.NoError(t, err)
+		defer flow.Cancel()
+
+		waitCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = flow.Wait(waitCtx)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, auth.ErrFlowExpired)
+	})
+
+	t.Run("expired waitCtx does not wrap ErrFlowExpired", func(t *testing.T) {
+		p := newProvider(t)
+		flow, err := p.StartLogin(context.Background(), auth.LoginOptions{Timeout: 5 * time.Second})
+		require.NoError(t, err)
+		defer flow.Cancel()
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err = flow.Wait(waitCtx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.NotErrorIs(t, err, auth.ErrFlowExpired)
+	})
 }
