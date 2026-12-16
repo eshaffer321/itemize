@@ -140,21 +140,25 @@ func UserLabel(u *monarch.HouseholdUser) string {
 	return primary
 }
 
-// ConfigValueForUser returns the friendliest unambiguous config.yaml value for u
-// among all household users.
+// ConfigValueForUser returns the friendliest config.yaml value for u among all
+// household users that round-trips back to u via Resolve without colliding with
+// "Shared" or any higher-priority tier (ID, Email, DisplayName).
 func ConfigValueForUser(u *monarch.HouseholdUser, all []*monarch.HouseholdUser) string {
 	if u == nil {
 		return ""
 	}
-	display := strings.TrimSpace(u.DisplayName)
-	if display != "" && !strings.EqualFold(display, SharedOwnerValue) && countDisplayNames(all, display) == 1 {
-		return display
+	targetID := strings.TrimSpace(u.ID)
+	hh := &monarch.Household{Users: all}
+	for _, candidate := range []string{strings.TrimSpace(u.DisplayName), strings.TrimSpace(u.Email)} {
+		if candidate == "" || strings.EqualFold(candidate, SharedOwnerValue) {
+			continue
+		}
+		res, err := Resolve(candidate, hh)
+		if err == nil && res.Configured && !res.IsShared && res.UserID == targetID {
+			return candidate
+		}
 	}
-	email := strings.TrimSpace(u.Email)
-	if email != "" && !strings.EqualFold(email, SharedOwnerValue) && countEmails(all, email) == 1 {
-		return email
-	}
-	return strings.TrimSpace(u.ID)
+	return targetID
 }
 
 // CanonicalConfigValue returns the canonical value to persist in owners.yaml
@@ -186,24 +190,4 @@ func FormatValidOwners(h *monarch.Household) string {
 	}
 	labels = append(labels, SharedOwnerValue)
 	return strings.Join(labels, ", ")
-}
-
-func countDisplayNames(users []*monarch.HouseholdUser, target string) int {
-	n := 0
-	for _, u := range users {
-		if u != nil && strings.EqualFold(strings.TrimSpace(u.DisplayName), target) {
-			n++
-		}
-	}
-	return n
-}
-
-func countEmails(users []*monarch.HouseholdUser, target string) int {
-	n := 0
-	for _, u := range users {
-		if u != nil && strings.EqualFold(strings.TrimSpace(u.Email), target) {
-			n++
-		}
-	}
-	return n
 }

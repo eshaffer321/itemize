@@ -113,9 +113,11 @@ func (h *ProvidersHandler) buildProviderTarget(
 	lookbackDays, maxOrders int,
 	detail, fixHint string,
 ) dto.ProviderTargetResponse {
-	owner := h.cfg.ResolveOwner(provider, account)
+	var owner string
 	if h.ownerResolver != nil {
 		owner = h.ownerResolver(provider, account)
+	} else {
+		owner = h.cfg.ResolveOwner(provider, account)
 	}
 	return dto.ProviderTargetResponse{
 		Provider:         provider,

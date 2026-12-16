@@ -195,9 +195,24 @@ func TestService_ValidationAndErrorPaths(t *testing.T) {
 	_, err := NewService(nil, badPath, nil)
 	require.Error(t, err)
 
-	// Nil Service ResolveOwner is safe.
+	// Nil Service ResolveOwner and EffectiveConfig are safe.
 	var nilSvc *Service
 	assert.Equal(t, "", nilSvc.ResolveOwner("walmart", ""))
+	assert.Nil(t, nilSvc.EffectiveConfig())
+
+	// Legacy single-provider AccountName fallback is preserved through EffectiveConfig and ResolveOwner.
+	legacyCfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Amazon: config.AmazonConfig{
+				AccountName:   "wife",
+				AccountOwners: map[string]string{"wife": SharedOwnerValue},
+			},
+		},
+	}
+	legacySvc, err := NewService(legacyCfg, filepath.Join(dir, "legacy-owners.yaml"), nil)
+	require.NoError(t, err)
+	assert.Equal(t, SharedOwnerValue, legacySvc.ResolveOwner("amazon", ""))
+	assert.Equal(t, SharedOwnerValue, legacySvc.EffectiveConfig().ResolveOwner("amazon", ""))
 
 	// Discovery errors propagate from Targets/List.
 	discErr := errors.New("disk unreadable")

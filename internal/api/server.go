@@ -446,15 +446,18 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	statusHandler := handlers.NewStatusHandler(s.repo, s.appConfig, s.doctorDeps, monarchResolver, s.syncService != nil)
 	r.Get("/status", statusHandler.Get)
 
+	var effectiveConfig func() *config.Config
+	var ownerResolver func(provider, account string) string
+	if s.ownersService != nil {
+		effectiveConfig = s.ownersService.EffectiveConfig
+		ownerResolver = s.ownersService.ResolveOwner
+	}
+
 	// Doctor diagnostics (always mounted; returns 503 when deps are unconfigured)
-	doctorHandler := handlers.NewDoctorHandler(s.appConfig, s.doctorDeps)
+	doctorHandler := handlers.NewDoctorHandler(s.appConfig, s.doctorDeps, effectiveConfig)
 	r.Get("/doctor", doctorHandler.Get)
 
 	// Providers (always mounted; returns 503 when discovery/config are unconfigured)
-	var ownerResolver func(provider, account string) string
-	if s.ownersService != nil {
-		ownerResolver = s.ownersService.ResolveOwner
-	}
 	providersHandler := handlers.NewProvidersHandler(s.appConfig, s.discoverTargets, ownerResolver)
 	r.Get("/providers", providersHandler.List)
 

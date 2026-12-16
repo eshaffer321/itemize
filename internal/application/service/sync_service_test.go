@@ -3090,6 +3090,7 @@ func TestSyncService_WithOwnerResolverAppliesLiveUpdates(t *testing.T) {
 			out = j
 			return j.Status == StatusCompleted || j.Status == StatusFailed
 		}, 5*time.Second, 10*time.Millisecond)
+		waitForProviderUnlock(t, svc)
 		return out
 	}
 

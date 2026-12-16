@@ -28,16 +28,21 @@ const (
 // DoctorHandler handles GET /api/doctor diagnostic requests.
 type DoctorHandler struct {
 	*Base
-	cfg  *config.Config
-	deps *doctor.Deps
+	cfg          *config.Config
+	deps         *doctor.Deps
+	effectiveCfg func() *config.Config
 }
 
-// NewDoctorHandler creates a doctor handler backed by doctor.Run.
-func NewDoctorHandler(cfg *config.Config, deps *doctor.Deps) *DoctorHandler {
+// NewDoctorHandler creates a doctor handler backed by doctor.Run. When
+// effectiveCfg is non-nil and returns a non-nil *config.Config (for example
+// owners.Service.EffectiveConfig), it is used in place of static cfg so online
+// Monarch owner diagnostics reflect live /api/owners mutations.
+func NewDoctorHandler(cfg *config.Config, deps *doctor.Deps, effectiveCfg func() *config.Config) *DoctorHandler {
 	return &DoctorHandler{
-		Base: &Base{},
-		cfg:  cfg,
-		deps: deps,
+		Base:         &Base{},
+		cfg:          cfg,
+		deps:         deps,
+		effectiveCfg: effectiveCfg,
 	}
 }
 
@@ -75,6 +80,11 @@ func (h *DoctorHandler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := h.cfg
+	if h.effectiveCfg != nil {
+		if live := h.effectiveCfg(); live != nil {
+			cfg = live
+		}
+	}
 	if cfg == nil {
 		cfg = &config.Config{}
 	}

@@ -148,6 +148,16 @@ func (s *Service) effectiveSnapshot() *config.Config {
 	return eff
 }
 
+// EffectiveConfig returns the current immutable effective config snapshot
+// (base config.yaml overlaid with owners.yaml) under RLock so read-only
+// consumers such as GET /api/doctor reflect live /api/owners mutations.
+func (s *Service) EffectiveConfig() *config.Config {
+	if s == nil {
+		return nil
+	}
+	return s.effectiveSnapshot()
+}
+
 // ResolveOwner resolves the effective configured household owner for a provider
 // and optional account under RLock without mutating any shared *config.Config.
 func (s *Service) ResolveOwner(provider, account string) string {

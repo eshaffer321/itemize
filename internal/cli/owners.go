@@ -191,8 +191,12 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 		if _, err := owners.ParseTarget(posArgs[0]); err != nil {
 			return asUsageError(fmt.Errorf("owners set: %w", err))
 		}
+		ownerInput := strings.TrimSpace(posArgs[1])
+		if ownerInput == "" {
+			return asUsageError(fmt.Errorf("owners set: %w", owners.ErrEmptyOwner))
+		}
 		var hh *monarch.Household
-		if !strings.EqualFold(strings.TrimSpace(posArgs[1]), owners.SharedOwnerValue) {
+		if !strings.EqualFold(ownerInput, owners.SharedOwnerValue) {
 			if deps.GetHousehold == nil {
 				return fmt.Errorf("owners: Monarch household fetcher not configured")
 			}
@@ -201,9 +205,9 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 				return fmt.Errorf("owners: failed to fetch Monarch household: %w", err)
 			}
 		}
-		res, err := svc.Set(posArgs[0], posArgs[1], hh)
+		res, err := svc.Set(posArgs[0], ownerInput, hh)
 		if err != nil {
-			if errors.Is(err, owners.ErrInvalidTarget) {
+			if errors.Is(err, owners.ErrInvalidTarget) || errors.Is(err, owners.ErrEmptyOwner) {
 				return asUsageError(fmt.Errorf("owners set: %w", err))
 			}
 			return fmt.Errorf("owners set: %w", err)

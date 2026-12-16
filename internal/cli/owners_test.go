@@ -110,6 +110,18 @@ providers:
 	assert.Equal(t, "jane@example.com", loaded.ResolveOwner("amazon", "wife"))
 	assert.Equal(t, "Shared", loaded.ResolveOwner("costco", ""))
 
+	// Blank owner fails fast as a usage error without calling Monarch.
+	getHouseholdCalls := 0
+	noNetDeps := testOwnersDeps(nil, ownersPath)
+	noNetDeps.GetHousehold = func(context.Context, *config.Config) (*monarch.Household, error) {
+		getHouseholdCalls++
+		return nil, assert.AnError
+	}
+	err = RunOwnersCommand(context.Background(), noNetDeps, []string{"set", "-file", ownersPath, "walmart", "   "}, strings.NewReader(""), &out)
+	require.Error(t, err)
+	assert.True(t, isUsageError(err), "blank owner must be classified as usage error")
+	assert.Equal(t, 0, getHouseholdCalls, "blank owner must fail before calling Monarch")
+
 	// Unknown owner fails cleanly without modifying file
 	err = RunOwnersCommand(context.Background(), deps, []string{"set", "-file", ownersPath, "amazon:personal", "Nobody"}, strings.NewReader(""), &out)
 	require.Error(t, err)

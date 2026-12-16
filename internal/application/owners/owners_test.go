@@ -121,6 +121,25 @@ func TestConfigValueForUser(t *testing.T) {
 	}
 	assert.Equal(t, "alex1@example.com", ConfigValueForUser(dup[0], dup))
 	assert.Equal(t, "shared@example.com", ConfigValueForUser(dup[2], dup))
+
+	// Cross-tier collisions: a user's DisplayName matching another user's Email or ID
+	// must not be chosen because Resolve evaluates ID and Email before DisplayName.
+	crossTier := []*monarch.HouseholdUser{
+		{ID: "u-a", DisplayName: "alex@example.com", Email: "other@example.com"},
+		{ID: "u-b", DisplayName: "Alex", Email: "alex@example.com"},
+		{ID: "u-c", DisplayName: "u-b", Email: "u-b"},
+	}
+	assert.Equal(t, "other@example.com", ConfigValueForUser(crossTier[0], crossTier))
+	assert.Equal(t, "Alex", ConfigValueForUser(crossTier[1], crossTier))
+	assert.Equal(t, "u-c", ConfigValueForUser(crossTier[2], crossTier))
+
+	crossHH := &monarch.Household{Users: crossTier}
+	for _, u := range crossTier {
+		val := ConfigValueForUser(u, crossTier)
+		res, err := Resolve(val, crossHH)
+		require.NoError(t, err, "user=%s val=%q", u.ID, val)
+		assert.Equal(t, u.ID, res.UserID, "ConfigValueForUser(%s) must round-trip back to the same user", u.ID)
+	}
 }
 
 func TestCanonicalConfigValue(t *testing.T) {

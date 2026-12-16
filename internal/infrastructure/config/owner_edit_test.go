@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -279,4 +280,42 @@ func TestCloneBaseOwners(t *testing.T) {
 		assert.Equal(t, "Shared", base.ResolveOwner("amazon", "other"))
 		assert.Equal(t, "", base.ResolveOwner("costco", ""))
 	})
+}
+
+func TestUpdateOwnersInFile_ConcurrentDistinctKeysPreserved(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "owners.yaml")
+
+	updates := []OwnerUpdate{
+		{Provider: "walmart", Owner: "Erick"},
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "homedepot", Owner: "Erick"},
+		{Provider: "amazon", Account: "wife", Owner: "Jane"},
+		{Provider: "target", Account: "default", Owner: "Shared"},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(updates))
+	for _, u := range updates {
+		wg.Add(1)
+		go func(upd OwnerUpdate) {
+			defer wg.Done()
+			if err := UpdateOwnersInFile(path, []OwnerUpdate{upd}); err != nil {
+				errCh <- err
+			}
+		}(u)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", loaded.ResolveOwner("walmart", ""))
+	assert.Equal(t, "Shared", loaded.ResolveOwner("costco", ""))
+	assert.Equal(t, "Erick", loaded.ResolveOwner("homedepot", ""))
+	assert.Equal(t, "Jane", loaded.ResolveOwner("amazon", "wife"))
+	assert.Equal(t, "Shared", loaded.ResolveOwner("target", "default"))
 }

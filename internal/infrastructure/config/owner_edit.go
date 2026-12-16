@@ -9,9 +9,49 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"gopkg.in/yaml.v3"
 )
+
+var ownerFileLocks sync.Map
+
+func ownerFileMutex(cleanPath string) *sync.Mutex {
+	if existing, ok := ownerFileLocks.Load(cleanPath); ok {
+		return existing.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := ownerFileLocks.LoadOrStore(cleanPath, mu)
+	return actual.(*sync.Mutex)
+}
+
+func lockOwnersFile(cleanPath string) (func(), error) {
+	mu := ownerFileMutex(cleanPath)
+	mu.Lock()
+
+	lockPath := cleanPath + ".lock"
+	dir := filepath.Dir(lockPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		mu.Unlock()
+		return nil, fmt.Errorf("create config directory %s: %w", dir, err)
+	}
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		mu.Unlock()
+		return nil, fmt.Errorf("open owners lock %s: %w", lockPath, err)
+	}
+	if err := procguard.LockFile(f); err != nil {
+		_ = f.Close()
+		mu.Unlock()
+		return nil, fmt.Errorf("lock owners file %s: %w", lockPath, err)
+	}
+	return func() {
+		_ = procguard.UnlockFile(f)
+		_ = f.Close()
+		mu.Unlock()
+	}, nil
+}
 
 // OwnerUpdate represents a single owner assignment or removal in config.yaml.
 // An empty Owner removes the corresponding mapping key.
@@ -164,6 +204,15 @@ func UpdateOwnersInFile(path string, updates []OwnerUpdate) error {
 	if err != nil {
 		return err
 	}
+	if info, statErr := os.Stat(cleanPath); statErr == nil && info.IsDir() {
+		return fmt.Errorf("config path must be a file")
+	}
+
+	unlock, err := lockOwnersFile(cleanPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	perm := os.FileMode(0600)
 	var doc yaml.Node
