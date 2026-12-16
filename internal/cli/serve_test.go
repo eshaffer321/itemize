@@ -28,7 +28,9 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -1008,10 +1010,14 @@ func TestServeShutdownTimeoutAndStartErrorDrain(t *testing.T) {
 	port := ln.Addr().(*net.TCPAddr).Port
 
 	dir := t.TempDir()
+	logPath := filepath.Join(dir, "serve.log")
 	t.Setenv(credentials.EnvDisableKeychain, "1")
 	t.Setenv(credentials.EnvCredentialsFile, filepath.Join(dir, "credentials.json"))
 	cfg := &config.Config{
 		Storage: config.StorageConfig{DatabasePath: filepath.Join(dir, "test.db")},
+		Observability: config.ObservabilityConfig{
+			Logging: config.LoggingConfig{Level: "info", FilePath: logPath},
+		},
 	}
 	err = runServe(t.Context(), cfg, &ServeFlags{Host: "127.0.0.1", Port: port}, serveDeps{
 		openStorage:  func(path string) (storage.Repository, error) { return storage.NewStorage(path) },
@@ -1021,5 +1027,51 @@ func TestServeShutdownTimeoutAndStartErrorDrain(t *testing.T) {
 		},
 		shutdownTimeout: time.Second,
 	})
-	require.Error(t, err)
+	require.ErrorIs(t, err, syscall.EADDRINUSE)
+	assert.NotErrorIs(t, err, context.Canceled)
+	assert.NotErrorIs(t, err, context.DeadlineExceeded)
+	logBytes, readErr := os.ReadFile(logPath)
+	require.NoError(t, readErr)
+	assert.Contains(t, string(logBytes), "shutting down API server", "startErrCh path must shut down API server via drainServe")
+	assert.Contains(t, string(logBytes), "background job cleanup stopped", "startErrCh path must shut down sync service via drainServe")
+
+	// Verify drainServe shuts down both a pending OAuth flow and an active blocking sync job.
+	credStore := credentials.DefaultStore(slog.New(slog.DiscardHandler))
+	authService := newDefaultAuthService(credStore, slog.New(slog.DiscardHandler))
+	pendingFlow, flowErr := authService.StartLogin(t.Context(), credentials.ProviderOpenRouter, authsvc.LoginOptions{Timeout: time.Minute})
+	require.NoError(t, flowErr)
+	defer pendingFlow.Cancel()
+
+	monarchStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"categories":[{"id":"c1","name":"Groceries","isDisabled":false,"group":{"id":"g1","name":"Food","type":"expense"}}]}}`)
+	}))
+	defer monarchStub.Close()
+	monarchClient, mErr := monarch.NewClient(&monarch.ClientOptions{BaseURL: monarchStub.URL, Cookie: "session_id=test"})
+	require.NoError(t, mErr)
+
+	started := make(chan struct{}, 1)
+	syncSvc := service.NewSyncService(cfg, &clients.Clients{Monarch: monarchClient}, storage.NewMockRepository(), slog.New(slog.DiscardHandler), map[string]service.ProviderFactory{
+		"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &blockingFetchProvider{started: started}, nil
+		},
+	})
+	_, syncErr := syncSvc.StartSync(t.Context(), service.SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, syncErr)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocking sync job did not start")
+	}
+
+	srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), syncSvc, nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
+	drainCtx, drainCancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer drainCancel()
+	srvErr, syncDrainErr := drainServe(drainCtx, srv, syncSvc, slog.New(slog.DiscardHandler))
+	assert.NoError(t, srvErr)
+	assert.NoError(t, syncDrainErr)
+	snap, snapErr := authService.FlowStatus(pendingFlow.ID)
+	require.NoError(t, snapErr)
+	assert.Equal(t, "canceled", snap.State)
+	assert.Empty(t, syncSvc.ListActiveSyncJobs())
 }

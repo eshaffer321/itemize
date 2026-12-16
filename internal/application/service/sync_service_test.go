@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -3139,19 +3140,20 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 	var mu sync.Mutex
 	var discovery targets.Discovery
 
-	newCountingMonarch := func(hits *atomic.Int32) *monarch.Client {
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	newCountingMonarch := func(txnHits *atomic.Int32) *monarch.Client {
 		mc, mErr := monarch.NewClient(&monarch.ClientOptions{
 			BaseURL: "https://monarch.test",
 			Cookie:  "session_id=test",
 			HTTPClient: &http.Client{
 				Transport: serviceTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-					hits.Add(1)
 					bodyBytes, _ := io.ReadAll(r.Body)
 					var payload string
 					if strings.Contains(string(bodyBytes), "categories") && !strings.Contains(string(bodyBytes), "allTransactions") {
-						payload = `{"data":{"categories":[]}}`
+						payload = `{"data":{"categories":[{"id":"cat-llm","name":"Groceries","isDisabled":false,"group":{"id":"grp-exp","name":"Living","type":"expense"}}]}}`
 					} else {
-						payload = `{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`
+						txnHits.Add(1)
+						payload = fmt.Sprintf(`{"data":{"allTransactions":{"totalCount":1,"results":[{"id":"tx-fac-1","amount":-12.00,"date":%q,"merchant":{"id":"m-costco","name":"Costco"}}]}}}`, today.Format("2006-01-02"))
 					}
 					hdr := http.Header{"Content-Type": []string{"application/json"}}
 					return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(strings.NewReader(payload))}, nil
@@ -3162,12 +3164,11 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 		return mc
 	}
 
-	var staticHits, factoryHits atomic.Int32
+	var staticTxnHits, factoryTxnHits atomic.Int32
 	staticClients := &clients.Clients{
-		Monarch:     newCountingMonarch(&staticHits),
+		Monarch:     newCountingMonarch(&staticTxnHits),
 		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, categorizer.NewMemoryCache()),
 	}
-	today := time.Now().UTC().Truncate(24 * time.Hour)
 
 	svc := NewSyncService(
 		&config.Config{Storage: config.StorageConfig{DatabasePath: filepath.Join(t.TempDir(), "sync.db")}},
@@ -3257,7 +3258,7 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 	// the factory-returned clients (never the static s.clients) into orchestration.
 	mu.Lock()
 	factoryClients = &clients.Clients{
-		Monarch:     newCountingMonarch(&factoryHits),
+		Monarch:     newCountingMonarch(&factoryTxnHits),
 		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, categorizer.NewMemoryCache()),
 	}
 	factoryErr = nil
@@ -3268,22 +3269,22 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		j, gErr := svc.GetSyncJob(jobID)
-		return gErr == nil && j.Status.isTerminal()
+		return gErr == nil && j.Status == StatusCompleted
 	}, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, callsBefore+1, factoryCalls.Load())
-	hitsAfterSingle := factoryHits.Load()
-	assert.Greater(t, hitsAfterSingle, int32(0), "StartSync must execute against factory-returned clients")
-	assert.Zero(t, staticHits.Load(), "StartSync must not use static s.clients when factory is configured")
+	hitsAfterSingle := factoryTxnHits.Load()
+	assert.Greater(t, hitsAfterSingle, int32(0), "StartSync target orchestration must use factory-returned clients")
+	assert.Zero(t, staticTxnHits.Load(), "StartSync must not use static s.clients when factory is configured")
 
 	multiID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true, NoCache: true})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		j, gErr := svc.GetSyncJob(multiID)
-		return gErr == nil && j.Status.isTerminal()
+		return gErr == nil && j.Status == StatusCompleted
 	}, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, callsBefore+2, factoryCalls.Load())
-	assert.Greater(t, factoryHits.Load(), hitsAfterSingle, "StartMultiSync must execute against factory-returned clients")
-	assert.Zero(t, staticHits.Load(), "StartMultiSync must not use static s.clients when factory is configured")
+	assert.Greater(t, factoryTxnHits.Load(), hitsAfterSingle, "StartMultiSync target orchestration must use factory-returned clients")
+	assert.Zero(t, staticTxnHits.Load(), "StartMultiSync must not use static s.clients when factory is configured")
 }
 
 type syncWriter struct {

@@ -26,6 +26,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
+	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/testutil/testenv"
@@ -367,6 +368,31 @@ func TestAuthHandler_StartPollCancelLifecycle(t *testing.T) {
 	assert.Equal(t, "cancelled", replResp.Status)
 	assert.Empty(t, replResp.AuthURL)
 	assert.Empty(t, replResp.RedirectURI)
+
+	// If enough replacements occur during OpenBrowser to prune the flow (ErrFlowNotFound),
+	// Start must still omit stale URLs and avoid reporting "pending".
+	var pruneSvc *authsvc.Service
+	_, pruneSvc, pruneRouter := newTestAuthHandler(t, nil, AuthDeps{
+		OpenBrowser: func(ctx context.Context, _ string) error {
+			for range flowtrack.DefaultMaxTerminal + 1 {
+				if _, sErr := pruneSvc.StartLogin(ctx, "chatgpt", authsvc.LoginOptions{Timeout: time.Minute}); sErr != nil {
+					return sErr
+				}
+			}
+			return nil
+		},
+	}, nil)
+	pruneSvc.RegisterProvider(&stubAuthProvider{name: "chatgpt"})
+	reqPrune := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", strings.NewReader(`{"open_browser":true}`))
+	reqPrune.Header.Set("Content-Type", "application/json")
+	recPrune := httptest.NewRecorder()
+	pruneRouter.ServeHTTP(recPrune, reqPrune)
+	require.Equal(t, http.StatusAccepted, recPrune.Code)
+	var pruneResp dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recPrune.Body).Decode(&pruneResp))
+	assert.Equal(t, "cancelled", pruneResp.Status)
+	assert.Empty(t, pruneResp.AuthURL)
+	assert.Empty(t, pruneResp.RedirectURI)
 
 	// Use a dedicated short-timeout handler for expiry so the pending/cancel cases above cannot flake.
 	_, expSvc, expRouter := newTestAuthHandler(t, nil, AuthDeps{FlowTimeout: 30 * time.Millisecond}, nil)

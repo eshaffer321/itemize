@@ -248,11 +248,18 @@ func (h *AuthHandler) Start(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:     flow.ExpiresAt,
 		BrowserOpened: browserOpened,
 	}
-	if snap, sErr := h.authService.FlowStatus(flow.ID); sErr == nil && snap.State != "pending" {
-		resp.Status = mapFlowStatus(snap.State)
+	if snap, sErr := h.authService.FlowStatus(flow.ID); sErr == nil {
+		if snap.State != "pending" {
+			resp.Status = mapFlowStatus(snap.State)
+			resp.AuthURL = ""
+			resp.RedirectURI = ""
+			resp.ExpiresAt = snap.ExpiresAt
+		}
+	} else if errors.Is(sErr, authsvc.ErrFlowNotFound) {
+		// Terminal-flow pruning only evicts completed/failed/canceled/expired entries.
+		resp.Status = "cancelled"
 		resp.AuthURL = ""
 		resp.RedirectURI = ""
-		resp.ExpiresAt = snap.ExpiresAt
 	}
 	h.WriteJSON(w, http.StatusAccepted, resp)
 }
