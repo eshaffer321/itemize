@@ -191,7 +191,7 @@ func TestAuthHandler_StartPollCancelLifecycle(t *testing.T) {
 	var browserCalled atomic.Int32
 	var browserShouldFail atomic.Bool
 	_, svc, r := newTestAuthHandler(t, nil, AuthDeps{
-		FlowTimeout: 200 * time.Millisecond,
+		FlowTimeout: time.Minute,
 		OpenBrowser: func(_ context.Context, targetURL string) error {
 			browserCalled.Add(1)
 			if browserShouldFail.Load() {
@@ -335,13 +335,23 @@ func TestAuthHandler_StartPollCancelLifecycle(t *testing.T) {
 	require.NoError(t, json.NewDecoder(recOpenOK.Body).Decode(&openOKResp))
 	assert.True(t, openOKResp.BrowserOpened)
 
-	// Wait for openOKResp flow to expire (200ms timeout).
+	// Use a dedicated short-timeout handler for expiry so the pending/cancel cases above cannot flake.
+	_, expSvc, expRouter := newTestAuthHandler(t, nil, AuthDeps{FlowTimeout: 30 * time.Millisecond}, nil)
+	expSvc.RegisterProvider(&stubAuthProvider{name: "chatgpt"})
+	reqExp := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", nil)
+	reqExp.Header.Set("Content-Type", "application/json")
+	recExp := httptest.NewRecorder()
+	expRouter.ServeHTTP(recExp, reqExp)
+	require.Equal(t, http.StatusAccepted, recExp.Code)
+	var expStart dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recExp.Body).Decode(&expStart))
+
 	require.Eventually(t, func() bool {
 		rec := httptest.NewRecorder()
-		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/flows/"+openOKResp.FlowID, nil))
+		expRouter.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/flows/"+expStart.FlowID, nil))
 		var resp dto.AuthFlowResponse
 		return rec.Code == http.StatusOK && json.NewDecoder(rec.Body).Decode(&resp) == nil && resp.Status == "expired"
-	}, 2*time.Second, 15*time.Millisecond)
+	}, 2*time.Second, 10*time.Millisecond)
 
 	// Failing flow sanitizes secrets from error response and logs.
 	reqFail := httptest.NewRequest(http.MethodPost, "/api/auth/failing/start", strings.NewReader(`{}`))
@@ -366,9 +376,14 @@ func TestAuthHandler_StartPollCancelLifecycle(t *testing.T) {
 	for _, secret := range []string{"secret-code", "secret-state-xyz", "my-verifier-999", "tok-abc-123"} {
 		assert.NotContains(t, failPollBody, secret)
 	}
-	logMu.Lock()
-	logs := logBuf.String()
-	logMu.Unlock()
+	// Wait until the worker goroutine actually emits the failure log entry before checking redaction.
+	var logs string
+	require.Eventually(t, func() bool {
+		logMu.Lock()
+		logs = logBuf.String()
+		logMu.Unlock()
+		return strings.Contains(logs, "auth flow ended with error") && strings.Contains(logs, failStart.FlowID)
+	}, 2*time.Second, 10*time.Millisecond)
 	for _, secret := range []string{"secret-code", "secret-state-xyz", "my-verifier-999", "tok-abc-123", "leak-start", "state=st-1"} {
 		assert.NotContains(t, logs, secret)
 	}
@@ -437,23 +452,30 @@ func TestAuthHandler_CommittingMapsToPendingWithoutAuthURLAndReturns409OnCancel(
 		release: make(chan struct{}),
 	}
 	var releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(bs.release) }) })
+	// Defer (not t.Cleanup) so the barrier unlocks before newTestAuthHandler's t.Cleanup waits.
+	defer releaseOnce.Do(func() { close(bs.release) })
 
 	_, svc, r := newTestAuthHandler(t, bs, AuthDeps{FlowTimeout: time.Minute}, nil)
+	// Pre-seed a credential for openrouter so we can verify DELETE /api/auth/openrouter also returns 409 while committing.
+	require.NoError(t, base.Set(t.Context(), credentials.Record{
+		Provider: credentials.ProviderOpenRouter,
+		Kind:     credentials.KindAPIKey,
+		APIKey:   "sk-or-v1-existing-1234567890",
+	}))
 	svc.RegisterProvider(&stubAuthProvider{
-		name: "fast",
+		name: credentials.ProviderOpenRouter,
 		startFn: func(context.Context, authsvc.LoginOptions) (*authsvc.PendingFlow, error) {
 			return &authsvc.PendingFlow{
 				AuthURL:     "https://auth.example.com/fast?state=st",
 				RedirectURI: "http://127.0.0.1:43219/cb",
 				Wait: func(context.Context) (credentials.Record, error) {
-					return credentials.Record{Provider: "fast", Kind: credentials.KindAPIKey, APIKey: "sk-fast-1234567890"}, nil
+					return credentials.Record{Provider: credentials.ProviderOpenRouter, Kind: credentials.KindAPIKey, APIKey: "sk-fast-1234567890"}, nil
 				},
 			}, nil
 		},
 	})
 
-	req := httptest.NewRequest(http.MethodPost, "/api/auth/fast/start", nil)
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/openrouter/start", nil)
 	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
@@ -479,6 +501,10 @@ func TestAuthHandler_CommittingMapsToPendingWithoutAuthURLAndReturns409OnCancel(
 	cxlRec := httptest.NewRecorder()
 	r.ServeHTTP(cxlRec, httptest.NewRequest(http.MethodDelete, "/api/auth/flows/"+started.FlowID, nil))
 	assert.Equal(t, http.StatusConflict, cxlRec.Code)
+
+	discRec := httptest.NewRecorder()
+	r.ServeHTTP(discRec, httptest.NewRequest(http.MethodDelete, "/api/auth/openrouter", nil))
+	assert.Equal(t, http.StatusConflict, discRec.Code)
 
 	releaseOnce.Do(func() { close(bs.release) })
 	require.Eventually(t, func() bool {
@@ -537,16 +563,20 @@ func TestAuthHandler_LocalDiscoverAndSelect(t *testing.T) {
 		GOOS:     "darwin",
 	})
 	var probeResp localprobe.Server
+	var capsResp []string
+	var capsKnown bool
 	_, _, r := newTestAuthHandler(t, baseStore, AuthDeps{
 		DiscoverLocal: func(context.Context, localprobe.Options) []localprobe.Server {
 			return []localprobe.Server{
 				{
-					Kind:             localprobe.KindOllama,
-					Name:             "Ollama",
-					BaseURL:          "http://localhost:11434/v1/",
-					Reachable:        true,
-					Models:           []string{"llama3.2:latest"},
-					RecommendedModel: "llama3.2:latest",
+					Kind:                localprobe.KindOllama,
+					Name:                "Ollama",
+					BaseURL:             "http://localhost:11434/v1/",
+					Reachable:           true,
+					Models:              []string{"nomic-embed-text:latest", "llama3.2:latest"},
+					NonCompletionModels: []string{"nomic-embed-text:latest"},
+					CapabilitiesKnown:   true,
+					RecommendedModel:    "llama3.2:latest",
 				},
 				{
 					Kind:      localprobe.KindLMStudio,
@@ -564,9 +594,12 @@ func TestAuthHandler_LocalDiscoverAndSelect(t *testing.T) {
 			out.BaseURL = spec.BaseURL
 			return out
 		},
+		ProbeOllamaCapabilities: func(context.Context, string, string, localprobe.Options) ([]string, bool) {
+			return capsResp, capsKnown
+		},
 	}, nil)
 
-	// Discover returns non-nil models and sanitized error.
+	// Discover returns non-nil models, excludes embedding-only models, and sanitizes errors.
 	recDisc := httptest.NewRecorder()
 	r.ServeHTTP(recDisc, httptest.NewRequest(http.MethodGet, "/api/auth/local/discover", nil))
 	require.Equal(t, http.StatusOK, recDisc.Code)
@@ -576,6 +609,7 @@ func TestAuthHandler_LocalDiscoverAndSelect(t *testing.T) {
 	require.NoError(t, json.NewDecoder(recDisc.Body).Decode(&disc))
 	require.Len(t, disc.Servers, 2)
 	assert.Equal(t, "http://localhost:11434/v1", disc.Servers[0].BaseURL)
+	assert.Equal(t, []string{"llama3.2:latest"}, disc.Servers[0].Models)
 	assert.Empty(t, disc.Servers[0].Error)
 	assert.NotEmpty(t, disc.Servers[1].Error)
 
@@ -607,8 +641,29 @@ func TestAuthHandler_LocalDiscoverAndSelect(t *testing.T) {
 	require.NoError(t, json.NewDecoder(recNoModel.Body).Decode(&apiErr))
 	assert.Equal(t, dto.ErrCodeModelNotFound, apiErr.Code)
 
+	// Known non-completion model -> 422 validation_error.
+	probeResp = localprobe.Server{
+		Reachable:           true,
+		Models:              []string{"nomic-embed-text:latest"},
+		NonCompletionModels: []string{"nomic-embed-text:latest"},
+		CapabilitiesKnown:   true,
+	}
+	recEmbed := postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1","model":"nomic-embed-text"}`)
+	require.Equal(t, http.StatusUnprocessableEntity, recEmbed.Code)
+	require.NoError(t, json.NewDecoder(recEmbed.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeValidation, apiErr.Code)
+
+	// Older Ollama without capabilities in /api/tags falls back to ProbeOllamaCapabilities.
+	probeResp = localprobe.Server{Reachable: true, Models: []string{"bge-m3:latest"}, CapabilitiesKnown: false}
+	capsResp, capsKnown = []string{"embedding"}, true
+	recEmbedShow := postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1","model":"bge-m3"}`)
+	require.Equal(t, http.StatusUnprocessableEntity, recEmbedShow.Code)
+	require.NoError(t, json.NewDecoder(recEmbedShow.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeValidation, apiErr.Code)
+	capsResp, capsKnown = nil, false
+
 	// Valid selection succeeds (Ollama unqualified matches :latest).
-	probeResp = localprobe.Server{Reachable: true, Models: []string{"llama3.2:latest"}}
+	probeResp = localprobe.Server{Reachable: true, Models: []string{"llama3.2:latest"}, CapabilitiesKnown: true}
 	recOK := postSelect("application/json", `{"provider":"ollama","base_url":"http://127.0.0.1:11434/v1/","model":"llama3.2"}`)
 	require.Equal(t, http.StatusOK, recOK.Code)
 	var sel dto.SelectLocalResponse
@@ -638,6 +693,53 @@ func TestAuthHandler_LocalDiscoverAndSelect(t *testing.T) {
 	var warnSel dto.SelectLocalResponse
 	require.NoError(t, json.NewDecoder(recWarn.Body).Decode(&warnSel))
 	assert.NotEmpty(t, warnSel.EffectiveBackend.Warnings)
+}
+
+func TestAuthHandler_SelectLocalVerifiesOpenAICompatibleEndpoint(t *testing.T) {
+	testenv.Isolate(t)
+
+	// Stub server emulating Ollama (/api/tags + /v1/models) and LM Studio (/v1/models),
+	// returning 404 for /models and /v1/models/models.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[{"name":"llama3.2:latest","capabilities":["completion"]}]}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"data":[{"id":"qwen2.5"},{"id":"llama3.2:latest"}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	_, _, r := newTestAuthHandler(t, nil, AuthDeps{}, nil)
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/local/select", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Ollama root URL without /v1 hits 404 on /models and is rejected.
+	recOllamaRoot := post(fmt.Sprintf(`{"provider":"ollama","base_url":%q,"model":"llama3.2"}`, srv.URL))
+	require.Equal(t, http.StatusUnprocessableEntity, recOllamaRoot.Code)
+	var apiErr dto.APIError
+	require.NoError(t, json.NewDecoder(recOllamaRoot.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeLocalServerUnreachable, apiErr.Code)
+
+	// LM Studio URL with trailing /models hits 404 on /v1/models/models and is rejected.
+	recLMModels := post(fmt.Sprintf(`{"provider":"lmstudio","base_url":%q,"model":"qwen2.5"}`, srv.URL+"/v1/models"))
+	require.Equal(t, http.StatusUnprocessableEntity, recLMModels.Code)
+	require.NoError(t, json.NewDecoder(recLMModels.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeLocalServerUnreachable, apiErr.Code)
+
+	// Canonical /v1 URLs pass for both Ollama and LM Studio.
+	recOllamaV1 := post(fmt.Sprintf(`{"provider":"ollama","base_url":%q,"model":"llama3.2"}`, srv.URL+"/v1"))
+	require.Equal(t, http.StatusOK, recOllamaV1.Code)
+	recLMV1 := post(fmt.Sprintf(`{"provider":"lmstudio","base_url":%q,"model":"qwen2.5"}`, srv.URL+"/v1"))
+	require.Equal(t, http.StatusOK, recLMV1.Code)
 }
 
 type lockedWriter struct {

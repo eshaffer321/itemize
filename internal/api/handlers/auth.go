@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -32,11 +33,12 @@ var (
 // localprobe.ProbeEndpoint, clients.ResolveBackendWithStore, and
 // auth.DefaultFlowTimeout.
 type AuthDeps struct {
-	OpenBrowser    func(ctx context.Context, targetURL string) error
-	DiscoverLocal  func(ctx context.Context, opts localprobe.Options) []localprobe.Server
-	ProbeLocal     func(ctx context.Context, spec localprobe.EndpointSpec, opts localprobe.Options) localprobe.Server
-	ResolveBackend func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error)
-	FlowTimeout    time.Duration
+	OpenBrowser             func(ctx context.Context, targetURL string) error
+	DiscoverLocal           func(ctx context.Context, opts localprobe.Options) []localprobe.Server
+	ProbeLocal              func(ctx context.Context, spec localprobe.EndpointSpec, opts localprobe.Options) localprobe.Server
+	ProbeOllamaCapabilities func(ctx context.Context, baseURL, model string, opts localprobe.Options) ([]string, bool)
+	ResolveBackend          func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (clients.BackendResolution, error)
+	FlowTimeout             time.Duration
 }
 
 // AuthHandler exposes local AI provider authentication, OAuth PKCE flow
@@ -70,6 +72,9 @@ func NewAuthHandler(authService *authsvc.Service, appConfig *config.Config, logg
 	}
 	if deps.ProbeLocal == nil {
 		deps.ProbeLocal = localprobe.ProbeEndpoint
+	}
+	if deps.ProbeOllamaCapabilities == nil {
+		deps.ProbeOllamaCapabilities = localprobe.ProbeOllamaModelCapabilities
 	}
 	if deps.ResolveBackend == nil {
 		deps.ResolveBackend = clients.ResolveBackendWithStore
@@ -349,6 +354,10 @@ func (h *AuthHandler) Disconnect(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.authService.Logout(r.Context(), provider); err != nil {
+		if errors.Is(err, authsvc.ErrFlowNotCancellable) {
+			h.WriteError(w, http.StatusConflict, dto.ConflictError("an auth flow for this provider is currently completing"))
+			return
+		}
 		h.logger.Error("failed to disconnect auth provider", "provider", provider, "error", sanitizeAuthError(err))
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
@@ -365,8 +374,9 @@ func (h *AuthHandler) DiscoverLocal(w http.ResponseWriter, r *http.Request) {
 	discovered := h.deps.DiscoverLocal(r.Context(), localprobe.Options{})
 	servers := make([]dto.LocalServerResponse, 0, len(discovered))
 	for _, srv := range discovered {
-		models := make([]string, len(srv.Models))
-		copy(models, srv.Models)
+		selectable := srv.SelectableModels()
+		models := make([]string, len(selectable))
+		copy(models, selectable)
 		entry := dto.LocalServerResponse{
 			Kind:             string(srv.Kind),
 			Name:             srv.Name,
@@ -417,12 +427,48 @@ func (h *AuthHandler) SelectLocal(w http.ResponseWriter, r *http.Request) {
 		h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(dto.ErrCodeLocalServerUnreachable, msg))
 		return
 	}
+
+	// Verify the OpenAI-compatible <base_url>/models endpoint whenever the native
+	// probe targeted a different path (e.g., Ollama without /v1 or LM Studio with
+	// a trailing /models), so we never save a base_url that 404s on /chat/completions.
+	compatProbeURL := strings.TrimRight(spec.BaseURL, "/") + "/models"
+	if compatProbeURL != spec.ProbeURL {
+		compatSrv := h.deps.ProbeLocal(r.Context(), localprobe.EndpointSpec{
+			Kind:     localprobe.KindLMStudio,
+			Name:     spec.Name,
+			ProbeURL: compatProbeURL,
+			BaseURL:  spec.BaseURL,
+		}, localprobe.Options{})
+		if !compatSrv.Reachable {
+			msg := "local server OpenAI-compatible endpoint is unreachable"
+			if compatSrv.Err != nil {
+				msg = msg + ": " + sanitizeAuthError(compatSrv.Err)
+			}
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(dto.ErrCodeLocalServerUnreachable, msg))
+			return
+		}
+	}
+
 	if !localprobe.HasModel(kind, srv.Models, model) {
 		h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(
 			dto.ErrCodeModelNotFound,
 			fmt.Sprintf("model %q was not found on %s", model, spec.Name),
 		))
 		return
+	}
+	if srv.IsKnownNonCompletionModel(model) {
+		h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(
+			fmt.Sprintf("model %q on %s does not support chat completion", model, spec.Name),
+		))
+		return
+	}
+	if kind == localprobe.KindOllama && !srv.CapabilitiesKnown {
+		if caps, capsOK := h.deps.ProbeOllamaCapabilities(r.Context(), spec.BaseURL, model, localprobe.Options{}); capsOK && !slices.Contains(caps, "completion") {
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(
+				fmt.Sprintf("model %q on %s does not support chat completion", model, spec.Name),
+			))
+			return
+		}
 	}
 
 	cred, err := h.authService.SelectLocal(r.Context(), provider, spec.BaseURL, model)

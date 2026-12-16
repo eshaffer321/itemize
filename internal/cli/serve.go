@@ -315,40 +315,17 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 
 	select {
 	case err := <-startErrCh:
-		_ = server.Shutdown(context.Background())
-		if syncService != nil {
-			syncService.StopBackgroundCleanup()
-		}
-		return err
+		shutdownCtx, cancel := context.WithTimeout(ctx, serveShutdownTimeout(deps.shutdownTimeout))
+		defer cancel()
+		srvShutdownErr, syncShutdownErr := drainServe(shutdownCtx, server, syncService, logger)
+		return errors.Join(err, srvShutdownErr, syncShutdownErr)
 	case <-ctx.Done():
 		logger.Info("received shutdown signal")
 
-		timeout := deps.shutdownTimeout
-		if timeout <= 0 {
-			timeout = defaultServeShutdownTimeout
-		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), serveShutdownTimeout(deps.shutdownTimeout))
 		defer cancel()
 
-		// Shut down HTTP intake/handlers and sync workers concurrently under the
-		// shared deadline so a slow HTTP handler cannot delay worker cancellation.
-		srvShutdownErrCh := make(chan error, 1)
-		go func() {
-			srvShutdownErrCh <- server.Shutdown(shutdownCtx)
-		}()
-
-		var syncShutdownErr error
-		if syncService != nil {
-			syncShutdownErr = syncService.Shutdown(shutdownCtx)
-			if syncShutdownErr != nil {
-				logger.Error("sync service shutdown error", slog.Any("error", syncShutdownErr))
-			}
-		}
-
-		srvShutdownErr := <-srvShutdownErrCh
-		if srvShutdownErr != nil {
-			logger.Error("server shutdown error", slog.Any("error", srvShutdownErr))
-		}
+		srvShutdownErr, syncShutdownErr := drainServe(shutdownCtx, server, syncService, logger)
 
 		startErr := <-startErrCh
 		if shutdownErr := errors.Join(startErr, srvShutdownErr, syncShutdownErr); shutdownErr != nil {
@@ -357,6 +334,36 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		logger.Info("server stopped")
 		return nil
 	}
+}
+
+func serveShutdownTimeout(configured time.Duration) time.Duration {
+	if configured <= 0 {
+		return defaultServeShutdownTimeout
+	}
+	return configured
+}
+
+// drainServe shuts down HTTP intake/auth wait goroutines and sync workers
+// concurrently under shutdownCtx so a slow HTTP handler cannot delay worker cancellation.
+func drainServe(shutdownCtx context.Context, server *api.Server, syncService *service.SyncService, logger *slog.Logger) (error, error) {
+	srvShutdownErrCh := make(chan error, 1)
+	go func() {
+		srvShutdownErrCh <- server.Shutdown(shutdownCtx)
+	}()
+
+	var syncShutdownErr error
+	if syncService != nil {
+		syncShutdownErr = syncService.Shutdown(shutdownCtx)
+		if syncShutdownErr != nil {
+			logger.Error("sync service shutdown error", slog.Any("error", syncShutdownErr))
+		}
+	}
+
+	srvShutdownErr := <-srvShutdownErrCh
+	if srvShutdownErr != nil {
+		logger.Error("server shutdown error", slog.Any("error", srvShutdownErr))
+	}
+	return srvShutdownErr, syncShutdownErr
 }
 
 // newServeProviderFactory returns the providers POST /api/sync and

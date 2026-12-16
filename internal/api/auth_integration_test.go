@@ -536,11 +536,12 @@ func TestAuthIntegration_LocalSelectEnvShadowingAndHostIDSurvival(t *testing.T) 
 		api.WithAuthDeps(api.AuthDeps{
 			ProbeLocal: func(_ context.Context, spec localprobe.EndpointSpec, _ localprobe.Options) localprobe.Server {
 				return localprobe.Server{
-					Kind:      spec.Kind,
-					Name:      spec.Name,
-					BaseURL:   spec.BaseURL,
-					Reachable: true,
-					Models:    []string{"llama3.2:latest"},
+					Kind:              spec.Kind,
+					Name:              spec.Name,
+					BaseURL:           spec.BaseURL,
+					Reachable:         true,
+					Models:            []string{"llama3.2:latest"},
+					CapabilitiesKnown: true,
 				}
 			},
 		}),

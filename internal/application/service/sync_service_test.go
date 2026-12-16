@@ -3129,12 +3129,15 @@ func TestSyncService_WithOwnerResolverAppliesLiveUpdates(t *testing.T) {
 
 func TestSyncService_WithClientFactory(t *testing.T) {
 	repo := storage.NewMockRepository()
-	logger := slog.New(slog.DiscardHandler)
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	logger := slog.New(slog.NewTextHandler(&syncWriter{mu: &logMu, w: &logBuf}, &slog.HandlerOptions{Level: slog.LevelError}))
 
 	var factoryErr error
 	var factoryClients *clients.Clients
 	var factoryCalls atomic.Int32
 	var mu sync.Mutex
+	var discovery targets.Discovery
 
 	svc := NewSyncService(
 		&config.Config{Storage: config.StorageConfig{DatabasePath: filepath.Join(t.TempDir(), "sync.db")}},
@@ -3153,7 +3156,9 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 			return factoryClients, factoryErr
 		}),
 		WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasWalmart: true}, nil
+			mu.Lock()
+			defer mu.Unlock()
+			return discovery, nil
 		}),
 	)
 	assert.True(t, svc.HasClientFactory())
@@ -3171,7 +3176,7 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 		{"missing explicit llm key", clients.ErrMissingLLMKey, true},
 		{"already sentinel", ErrSyncNotConfigured, true},
 		{"nil clients", nil, true},
-		{"unexpected store error", errors.New("disk I/O error"), false},
+		{"unexpected store error", errors.New("disk I/O error OPENAI_API_KEY=sk-secret-1234567890"), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mu.Lock()
@@ -3188,6 +3193,14 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 			assert.Equal(t, tc.wantNotCfg, errors.Is(multiErr, ErrSyncNotConfigured))
 		})
 	}
+
+	// Unexpected client-init error must be logged (sanitized) instead of silently dropped.
+	logMu.Lock()
+	logs := logBuf.String()
+	logMu.Unlock()
+	assert.Contains(t, logs, "failed to initialize sync clients")
+	assert.Contains(t, logs, "disk I/O error")
+	assert.NotContains(t, logs, "sk-secret-1234567890")
 
 	// Failed starts must not leave a job or provider lock behind, and canceled ctx skips factory.
 	assert.Empty(t, svc.ListAllSyncJobs())
@@ -3210,4 +3223,15 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 		return gErr == nil && j.Status.isTerminal()
 	}, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, callsBefore+1, factoryCalls.Load())
+}
+
+type syncWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (s *syncWriter) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.w.Write(p)
 }

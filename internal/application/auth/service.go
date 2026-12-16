@@ -110,11 +110,12 @@ type statusSnapshotReader interface {
 
 // Service coordinates provider login flows, status inspection, and logout against credentials.Store.
 type Service struct {
-	store     credentials.Store
-	logger    *slog.Logger
-	mu        sync.RWMutex
-	providers map[string]AuthProvider
-	flows     *flowtrack.Registry[*authFlow]
+	store         credentials.Store
+	logger        *slog.Logger
+	mu            sync.RWMutex
+	providers     map[string]AuthProvider
+	providerLocks map[string]*sync.Mutex
+	flows         *flowtrack.Registry[*authFlow]
 }
 
 // NewService creates an AuthService backed by store.
@@ -123,11 +124,23 @@ func NewService(store credentials.Store, logger *slog.Logger) *Service {
 		store = credentials.DefaultStore(logger)
 	}
 	return &Service{
-		store:     store,
-		logger:    logger,
-		providers: make(map[string]AuthProvider),
-		flows:     flowtrack.NewRegistry[*authFlow](flowtrack.DefaultMaxTerminal),
+		store:         store,
+		logger:        logger,
+		providers:     make(map[string]AuthProvider),
+		providerLocks: make(map[string]*sync.Mutex),
+		flows:         flowtrack.NewRegistry[*authFlow](flowtrack.DefaultMaxTerminal),
 	}
+}
+
+func (s *Service) providerLock(key string) *sync.Mutex {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mu, ok := s.providerLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.providerLocks[key] = mu
+	}
+	return mu
 }
 
 // Store returns the underlying credential store used by this service.
@@ -324,6 +337,12 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 		}, runCleanup, time.Now().UTC()),
 	}
 
+	// Serialize registration with Logout for the same provider so a concurrent
+	// Logout cannot finish deleting credentials right before a new flow inserts.
+	// Lock order is strictly providerLock -> s.flows.mu -> flow.mu; replaced
+	// cancel hooks (which may call listener.Close) execute after releasing all locks.
+	pLock := s.providerLock(key)
+	pLock.Lock()
 	var replacedCancels []func()
 	putErr := s.flows.PutIf(flowID, tf, func(flows map[string]*authFlow) error {
 		if err := ctx.Err(); err != nil {
@@ -369,6 +388,7 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 		}
 		return nil
 	}, authFlowTerminalInfo)
+	pLock.Unlock()
 	if putErr != nil {
 		runCleanup()
 		return nil, putErr
@@ -478,21 +498,28 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 		// and clear cancel so CancelFlow / flow.Cancel cannot abort store writes.
 		var commitAbortErr error
 		tf.WithLock(func(snap *FlowSnapshot, te *error, cancelFn *func(), updatedAt *time.Time) {
-			commitCancelErr := flowCtx.Err()
-			if commitCancelErr == nil {
-				commitCancelErr = *te
+			// Preserve an already-recorded terminal state (e.g., "canceled") even if
+			// flowCtx subsequently hits its deadline before runCleanup invokes cancel.
+			if snap.State == "canceled" || snap.State == "expired" || *te != nil {
+				err := *te
+				if err == nil {
+					if snap.State == "expired" {
+						err = context.DeadlineExceeded
+					} else {
+						err = context.Canceled
+					}
+				}
+				snap.AuthURL = ""
+				snap.RedirectURI = ""
+				*cancelFn = nil
+				commitAbortErr = err
+				return
 			}
+			commitCancelErr := flowCtx.Err()
 			if commitCancelErr == nil {
 				commitCancelErr = execCtx.Err()
 			}
-			if snap.State == "canceled" || snap.State == "expired" || commitCancelErr != nil {
-				if commitCancelErr == nil {
-					if snap.State == "expired" {
-						commitCancelErr = context.DeadlineExceeded
-					} else {
-						commitCancelErr = context.Canceled
-					}
-				}
+			if commitCancelErr != nil {
 				snap.State = terminalStateForErr(commitCancelErr)
 				*te = commitCancelErr
 				snap.Error = commitCancelErr.Error()
@@ -651,8 +678,16 @@ func (s *Service) Status(ctx context.Context) (AuthStatus, error) {
 	}, nil
 }
 
-// Logout removes saved credentials for provider from the store.
+// Logout cancels any pending login flow for provider, rejects with
+// ErrFlowNotCancellable if a matching flow is currently committing, and removes
+// saved credentials for provider from the store.
 func (s *Service) Logout(ctx context.Context, provider string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	key := normalizeProvider(provider)
 	if key == "" {
 		return errors.New("provider cannot be empty")
@@ -660,6 +695,29 @@ func (s *Service) Logout(ctx context.Context, provider string) error {
 	if credentials.IsNonAIProvider(key) {
 		return fmt.Errorf("%q is not an AI provider credential; run 'itemize disconnect %s' instead", key, key)
 	}
+
+	pLock := s.providerLock(key)
+	pLock.Lock()
+	defer pLock.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, tf := range s.flows.Snapshot() {
+		snap := tf.Snapshot(nil)
+		if snap.Provider != key {
+			continue
+		}
+		if snap.State == "committing" {
+			return ErrFlowNotCancellable
+		}
+		if snap.State == "pending" && !s.cancelTrackedFlow(tf, context.Canceled) {
+			if tf.Snapshot(nil).State == "committing" {
+				return ErrFlowNotCancellable
+			}
+		}
+	}
+
 	if err := s.store.Delete(ctx, key); err != nil {
 		return err
 	}

@@ -1333,4 +1333,138 @@ func TestService_FlowExtensionsAndSelectLocal(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "failed", cSnap.State)
 	})
+
+	t.Run("Logout cancels pending flow and rejects committing flow with ErrFlowNotCancellable", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		ctx := t.Context()
+		require.NoError(t, store.Set(ctx, credentials.Record{
+			Provider: "openrouter",
+			Kind:     credentials.KindAPIKey,
+			APIKey:   "sk-or-v1-old-1234567890",
+		}))
+
+		canceled := make(chan struct{})
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "openrouter",
+			displayName: "OpenRouter",
+			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL: "https://auth.example.com/or?state=1",
+					Wait: func(wctx context.Context) (credentials.Record, error) {
+						<-wctx.Done()
+						return credentials.Record{}, wctx.Err()
+					},
+					Cancel: func() { close(canceled) },
+				}, nil
+			},
+		})
+		f, err := svc.StartLogin(ctx, "openrouter", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+
+		require.NoError(t, svc.Logout(ctx, "openrouter"))
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Logout did not cancel pending flow for the same provider")
+		}
+		snap, err := svc.FlowStatus(f.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "canceled", snap.State)
+		_, getErr := store.Get(ctx, "openrouter")
+		assert.ErrorIs(t, getErr, credentials.ErrNotFound)
+
+		// Committing flow blocks Logout with ErrFlowNotCancellable and leaves credential intact.
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		defer releaseOnce.Do(func() { close(release) })
+		blockStore := &blockingSetActiveStore{Store: store, entered: entered, release: release}
+		bSvc := NewService(blockStore, slog.New(slog.DiscardHandler))
+		require.NoError(t, store.Set(ctx, credentials.Record{
+			Provider: "chatgpt",
+			Kind:     credentials.KindOAuthPKCE,
+			APIKey:   "at-old",
+		}))
+		bSvc.RegisterProvider(&fakeAuthProvider{name: "chatgpt", displayName: "ChatGPT"})
+		bf, err := bSvc.StartLogin(ctx, "chatgpt", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		waitDone := make(chan error, 1)
+		go func() {
+			_, wErr := bf.Wait(ctx)
+			waitDone <- wErr
+		}()
+		<-entered
+		assert.ErrorIs(t, bSvc.Logout(ctx, "chatgpt"), ErrFlowNotCancellable)
+		_, getErr = store.Get(ctx, "chatgpt")
+		assert.NoError(t, getErr)
+		releaseOnce.Do(func() { close(release) })
+		require.NoError(t, <-waitDone)
+	})
+
+	t.Run("commit boundary preserves canceled state even if flowCtx deadline fires later", func(t *testing.T) {
+		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
+		valEntered := make(chan struct{})
+		allowValReturn := make(chan struct{})
+		var allowOnce sync.Once
+		defer allowOnce.Do(func() { close(allowValReturn) })
+
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "racep",
+			displayName: "RaceP",
+			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL: "https://auth.example.com/race",
+					Wait: func(context.Context) (credentials.Record, error) {
+						return credentials.Record{Provider: "racep", Kind: credentials.KindAPIKey, APIKey: "sk-race"}, nil
+					},
+				}, nil
+			},
+			validateFn: func(context.Context, *credentials.Record) error {
+				close(valEntered)
+				<-allowValReturn
+				return nil
+			},
+		})
+
+		dlCtx, dlCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer dlCancel()
+		f, err := svc.StartLogin(dlCtx, "racep", LoginOptions{Timeout: 30 * time.Millisecond})
+		require.NoError(t, err)
+		waitDone := make(chan error, 1)
+		go func() {
+			_, wErr := f.Wait(t.Context())
+			waitDone <- wErr
+		}()
+		<-valEntered
+
+		// Record canceled without running runCleanup so dlCtx expires before commit-point check.
+		tf, ok := svc.flows.Get(f.ID)
+		require.True(t, ok)
+		tf.WithLock(func(snap *FlowSnapshot, te *error, cancelFn *func(), _ *time.Time) {
+			snap.State = "canceled"
+			snap.Error = context.Canceled.Error()
+			*te = context.Canceled
+			*cancelFn = nil
+		})
+		<-dlCtx.Done()
+		require.ErrorIs(t, dlCtx.Err(), context.DeadlineExceeded)
+		allowOnce.Do(func() { close(allowValReturn) })
+
+		require.ErrorIs(t, <-waitDone, context.Canceled)
+		snap, err := svc.FlowStatus(f.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "canceled", snap.State)
+	})
+}
+
+type blockingSetActiveStore struct {
+	credentials.Store
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingSetActiveStore) SetActiveRecord(ctx context.Context, rec credentials.Record) error {
+	close(s.entered)
+	<-s.release
+	return s.Store.(activeRecordSetter).SetActiveRecord(ctx, rec)
 }

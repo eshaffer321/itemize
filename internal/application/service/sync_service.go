@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	appsync "github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -392,6 +393,11 @@ func (s *SyncService) StartMultiSync(ctx context.Context, req MultiSyncRequest) 
 		}
 	}
 
+	jobClients, err := s.resolveJobClients(req.NoCache)
+	if err != nil {
+		return "", err
+	}
+
 	if s.discoverTargets == nil {
 		return "", ErrTargetDiscoveryNotConfigured
 	}
@@ -406,11 +412,6 @@ func (s *SyncService) StartMultiSync(ctx context.Context, req MultiSyncRequest) 
 	}
 	if len(runnable) == 0 {
 		return "", fmt.Errorf("%w: no runnable sync targets found", ErrInvalidSyncRequest)
-	}
-
-	jobClients, err := s.resolveJobClients(req.NoCache)
-	if err != nil {
-		return "", err
 	}
 
 	lockProviders := uniqueCanonicalProviders(runnable)
@@ -812,6 +813,7 @@ func (s *SyncService) resolveJobClients(noCache bool) (*clients.Clients, error) 
 			if clients.IsNotConfiguredError(err) {
 				return nil, fmt.Errorf("%w: %w", ErrSyncNotConfigured, err)
 			}
+			s.log().Error("failed to initialize sync clients", "error", httpsec.SanitizeDiagnosticText(err.Error()))
 			return nil, fmt.Errorf("initialize sync clients: %w", err)
 		}
 		if resolved == nil {

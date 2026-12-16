@@ -1408,7 +1408,9 @@ func TestSyncHandler_NotConfiguredReturns503(t *testing.T) {
 			return nil, clients.ErrNoLLMConfigured
 		}),
 		service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasWalmart: true}, nil
+			// Empty discovery ensures POST /api/sync/all returns 503 not_configured
+			// rather than 400 when both Monarch/LLM and retail targets are absent.
+			return targets.Discovery{}, nil
 		}),
 	)
 	h := NewSyncHandler(svc)
