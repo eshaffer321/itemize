@@ -34,7 +34,7 @@ func (f *failingStatusRepo) ListSyncRuns(filters storage.SyncRunFilters) (*stora
 
 func TestStatusHandler_Get(t *testing.T) {
 	t.Run("returns 503 when repository is nil", func(t *testing.T) {
-		h := NewStatusHandler(nil, nil, nil, nil, false)
+		h := NewStatusHandler(nil, nil, nil, nil, false, false)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 
@@ -45,7 +45,7 @@ func TestStatusHandler_Get(t *testing.T) {
 	})
 
 	t.Run("rejects negative and non-integer days with 400", func(t *testing.T) {
-		h := NewStatusHandler(storage.NewMockRepository(), nil, nil, nil, false)
+		h := NewStatusHandler(storage.NewMockRepository(), nil, nil, nil, false, false)
 		for _, raw := range []string{"-1", "-30", "abc", "1.5"} {
 			rec := httptest.NewRecorder()
 			h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/status?days="+raw, nil))
@@ -61,7 +61,7 @@ func TestStatusHandler_Get(t *testing.T) {
 			Repository:      storage.NewMockRepository(),
 			listSyncRunsErr: errors.New("sqlite locked"),
 		}
-		h := NewStatusHandler(repo, nil, nil, nil, false)
+		h := NewStatusHandler(repo, nil, nil, nil, false, false)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
 
@@ -78,6 +78,7 @@ func TestStatusHandler_Get(t *testing.T) {
 			&config.Config{},
 			nil,
 			func() (*monarch.Client, error) { return nil, clients.ErrMissingMonarchCookie() },
+			false,
 			false,
 		)
 
@@ -171,7 +172,7 @@ func TestStatusHandler_Get(t *testing.T) {
 		}
 
 		// No monarchProvider -> falls back to offline doctorDeps.CheckMonarch.
-		h := NewStatusHandler(repo, nil, deps, nil, true)
+		h := NewStatusHandler(repo, nil, deps, nil, true, false)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/status?provider=Home+Depot&days=0", nil))
 
@@ -206,5 +207,40 @@ func TestStatusHandler_Get(t *testing.T) {
 		h.Get(recAll, httptest.NewRequest(http.MethodGet, "/api/status?days=30", nil))
 		require.Equal(t, http.StatusOK, recAll.Code)
 		assert.NotContains(t, recAll.Body.String(), "leaksecret")
+	})
+
+	t.Run("lazy sync readiness requires both Monarch and LLM configured", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		llmReady := false
+		deps := &doctor.Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, _ bool) (doctor.MonarchStatus, error) {
+				return doctor.MonarchStatus{}, nil
+			},
+			CheckLLM: func(_ context.Context, _ *config.Config, _ bool) (doctor.LLMStatus, error) {
+				if !llmReady {
+					return doctor.LLMStatus{}, clients.ErrNoLLMConfigured
+				}
+				return doctor.LLMStatus{Provider: "openrouter"}, nil
+			},
+		}
+		h := NewStatusHandler(repo, nil, deps, nil, true, true)
+
+		rec1 := httptest.NewRecorder()
+		h.Get(rec1, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		require.Equal(t, http.StatusOK, rec1.Code)
+		var resp1 dto.StatusResponse
+		require.NoError(t, json.NewDecoder(rec1.Body).Decode(&resp1))
+		assert.True(t, resp1.Subsystems.MonarchConfigured)
+		assert.False(t, resp1.Subsystems.LLMConfigured)
+		assert.False(t, resp1.Subsystems.SyncAvailable)
+
+		llmReady = true
+		rec2 := httptest.NewRecorder()
+		h.Get(rec2, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		require.Equal(t, http.StatusOK, rec2.Code)
+		var resp2 dto.StatusResponse
+		require.NoError(t, json.NewDecoder(rec2.Body).Decode(&resp2))
+		assert.True(t, resp2.Subsystems.LLMConfigured)
+		assert.True(t, resp2.Subsystems.SyncAvailable)
 	})
 }

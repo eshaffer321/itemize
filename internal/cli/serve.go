@@ -15,12 +15,14 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
+	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/logging"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
@@ -117,6 +119,7 @@ const defaultServeShutdownTimeout = 30 * time.Second
 
 type serveDeps struct {
 	openStorage     func(dbPath string) (storage.Repository, error)
+	newCredStore    func(logger *slog.Logger) credentials.Store
 	initClients     func(cfg *config.Config, opts clients.ClientOptions) (*clients.Clients, error)
 	newMonarch      func(cfg *config.Config, logger *slog.Logger) (*monarch.Client, error)
 	doctorDeps      func(store storage.Repository, logger *slog.Logger) doctor.Deps
@@ -131,8 +134,9 @@ func defaultServeDeps() serveDeps {
 		openStorage: func(dbPath string) (storage.Repository, error) {
 			return storage.NewStorage(dbPath)
 		},
-		initClients: clients.NewClientsWithOptions,
-		newMonarch:  clients.NewMonarchClient,
+		newCredStore: credentials.DefaultStore,
+		initClients:  clients.NewClientsWithOptions,
+		newMonarch:   clients.NewMonarchClient,
 		doctorDeps: func(store storage.Repository, logger *slog.Logger) doctor.Deps {
 			d := DefaultDoctorDeps(logger)
 			// Reuse the server's already-open SQLite handle instead of calling
@@ -192,19 +196,26 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		}
 	}
 
-	// Initialize clients for sync service
-	var syncService *service.SyncService
-	var catCache categorizer.Cache
-	if cfg.Categorizer.IsCacheEnabled() {
-		catCache = clients.NewStorageCache(store, logger)
+	// Initialize credential store and shared AI auth service before Monarch/LLM
+	// setup so /api/auth/* is always mounted even without configured credentials.
+	var credStore credentials.Store
+	var authService *authsvc.Service
+	if deps.newCredStore != nil {
+		credStore = deps.newCredStore(rootLogger)
+		if credStore != nil {
+			authService = newDefaultAuthService(credStore, rootLogger)
+		}
 	}
-	serviceClients, err := deps.initClients(cfg, clients.ClientOptions{
-		Cache:  catCache,
-		Logger: rootLogger,
-	})
-	if err != nil {
-		logger.Warn("failed to initialize clients, sync endpoints will be disabled", slog.Any("error", err))
-	} else {
+
+	// Always mount sync service with a per-job client factory so credentials
+	// saved or removed via /api/auth/* (or `itemize auth`) take effect on the
+	// next sync without restarting `itemize serve`.
+	var syncService *service.SyncService
+	if deps.initClients != nil {
+		var catCache categorizer.Cache
+		if cfg.Categorizer.IsCacheEnabled() {
+			catCache = clients.NewStorageCache(store, logger)
+		}
 		jobBaseLogger := func(c *config.Config, verbose bool) *slog.Logger {
 			if verbose && !flags.Verbose {
 				return logging.NewLoggerWithOptions(logging.ServeOptions(c.Observability.Logging, true))
@@ -212,11 +223,20 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 			return rootLogger
 		}
 
-		providerFactory := deps.providerFactory(jobBaseLogger)
+		var providerFactory map[string]service.ProviderFactory
+		if deps.providerFactory != nil {
+			providerFactory = deps.providerFactory(jobBaseLogger)
+		}
 
-		// Create sync service
 		syncOpts := []service.SyncServiceOption{
 			service.WithFixHintForError(targetFixHintForError(cfg)),
+			service.WithClientFactory(func() (*clients.Clients, error) {
+				return deps.initClients(cfg, clients.ClientOptions{
+					Cache:  catCache,
+					Logger: rootLogger,
+					Store:  credStore,
+				})
+			}),
 		}
 		if deps.discoverTargets != nil {
 			syncOpts = append(syncOpts, service.WithTargetDiscoverer(deps.discoverTargets))
@@ -224,7 +244,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		if ownersSvc != nil {
 			syncOpts = append(syncOpts, service.WithOwnerResolver(ownersSvc.ResolveOwner))
 		}
-		syncService = service.NewSyncService(cfg, serviceClients, store, rootLogger, providerFactory, syncOpts...)
+		syncService = service.NewSyncService(cfg, nil, store, rootLogger, providerFactory, syncOpts...)
 
 		// Start background cleanup for stale jobs (checks every 5 minutes)
 		syncService.StartBackgroundCleanup(5 * time.Minute)
@@ -239,17 +259,26 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		})
 	}
 
-	// Get monarch client for transactions API (may be nil if client init failed)
+	// Initialize Monarch client independently of LLM configuration so
+	// /api/transactions stays available when AI credentials are missing.
 	var monarchClient *monarch.Client
-	if serviceClients != nil {
-		monarchClient = serviceClients.Monarch
+	if deps.newMonarch != nil {
+		mc, mErr := deps.newMonarch(cfg, rootLogger)
+		if mErr != nil {
+			logger.Warn("failed to initialize Monarch client, transactions endpoints will be disabled", slog.Any("error", mErr))
+		} else {
+			monarchClient = mc
+		}
 	}
 
 	// Build optional server dependencies so status, doctor, providers,
-	// categories, undo, and learn stay mounted and Monarch-only routes work
+	// categories, undo, learn, and auth stay mounted and Monarch-only routes work
 	// without an LLM key.
 	serverOpts := []api.ServerOption{
 		api.WithAppConfig(cfg),
+	}
+	if authService != nil {
+		serverOpts = append(serverOpts, api.WithAuthService(authService))
 	}
 	if deps.doctorDeps != nil {
 		serverOpts = append(serverOpts, api.WithDoctorDeps(deps.doctorDeps(store, rootLogger)))
@@ -261,9 +290,9 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		serverOpts = append(serverOpts, api.WithOwnersService(ownersSvc))
 	}
 	if deps.newMonarch != nil {
-		// Resolve Monarch lazily on demand for /api/categories, /api/undo/*, and
-		// /api/learn without mounting the wider /api/transactions surface when full
-		// client init failed.
+		// Resolve Monarch lazily on demand for /api/categories, /api/undo/*,
+		// /api/learn, and /api/owners so newly saved credentials take effect
+		// without restarting `itemize serve`.
 		serverOpts = append(serverOpts, api.WithMonarchProvider(func() (*monarch.Client, error) {
 			return deps.newMonarch(cfg, rootLogger)
 		}))
@@ -286,6 +315,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 
 	select {
 	case err := <-startErrCh:
+		_ = server.Shutdown(context.Background())
 		if syncService != nil {
 			syncService.StopBackgroundCleanup()
 		}

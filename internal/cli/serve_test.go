@@ -31,6 +31,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/itemize/internal/testutil/testenv"
@@ -162,8 +163,13 @@ func TestRunServe_GracefulShutdownDrainsActiveSyncAndClosesStore(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
 	fetchingStarted := make(chan struct{}, 1)
 
-	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(body, []byte("allTransactions")) {
+			_, _ = w.Write([]byte(`{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
 	}))
 	t.Cleanup(monarchSrv.Close)
@@ -432,8 +438,13 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "monarch_sync.db")
 
-	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(body, []byte("allTransactions")) {
+			_, _ = w.Write([]byte(`{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
 	}))
 	t.Cleanup(monarchSrv.Close)
@@ -454,14 +465,22 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 			openStorageCalls++
 			return storage.NewStorage(path)
 		},
-		// Simulate missing LLM key: initClients fails so SyncService is nil,
-		// while newMonarch still succeeds independently.
+		// Simulate missing LLM key: initClients fails so POST /api/sync returns 503
+		// not_configured while SyncService stays mounted and newMonarch initializes
+		// /api/transactions independently (#182).
 		initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
 			return nil, clients.ErrNoLLMConfigured
 		},
 		newMonarch: func(_ *config.Config, _ *slog.Logger) (*monarch.Client, error) {
 			newMonarchCalls++
 			return monarchClient, nil
+		},
+		providerFactory: func(_ func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
+			return map[string]service.ProviderFactory{
+				"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+					return &emptyWalmartProvider{}, nil
+				},
+			}
 		},
 		doctorDeps: func(store storage.Repository, _ *slog.Logger) doctor.Deps {
 			return doctor.Deps{
@@ -527,13 +546,22 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 		LLMConfigured:     false,
 		SyncAvailable:     false,
 	}, stBody.Subsystems)
-	assert.Equal(t, 0, newMonarchCalls, "startup and GET /api/status must not eagerly construct a Monarch client")
+	assert.Equal(t, 1, newMonarchCalls, "startup initializes Monarch independently once; GET /api/status must not construct another client")
 
-	// /api/transactions stays unmounted when full client initialization failed.
+	// /api/sync is mounted with lazy client resolution and returns 503 not_configured until an LLM key is added.
+	syncResp, err := httpClient.Post(baseURL+"/api/sync", "application/json", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+	require.NoError(t, err)
+	defer syncResp.Body.Close()
+	require.Equal(t, http.StatusServiceUnavailable, syncResp.StatusCode)
+	var syncErr dto.APIError
+	require.NoError(t, json.NewDecoder(syncResp.Body).Decode(&syncErr))
+	assert.Equal(t, dto.ErrCodeNotConfigured, syncErr.Code)
+
+	// /api/transactions stays available when LLM credentials are missing.
 	txnResp, err := httpClient.Get(baseURL + "/api/transactions")
 	require.NoError(t, err)
 	_ = txnResp.Body.Close()
-	assert.Equal(t, http.StatusNotFound, txnResp.StatusCode)
+	assert.Equal(t, http.StatusOK, txnResp.StatusCode)
 
 	// /api/categories resolves Monarch lazily and works independently of LLM key.
 	catResp, err := httpClient.Get(baseURL + "/api/categories")
@@ -543,7 +571,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 	var catBody dto.CategoryListResponse
 	require.NoError(t, json.NewDecoder(catResp.Body).Decode(&catBody))
 	assert.Equal(t, 1, catBody.TotalCount)
-	assert.Equal(t, 1, newMonarchCalls)
+	assert.Equal(t, 2, newMonarchCalls)
 
 	// /api/doctor runs using open store without calling openStorage again.
 	docResp, err := httpClient.Get(baseURL + "/api/doctor")
@@ -589,8 +617,13 @@ func TestRunServe_PostSyncAllWiresDiscoverTargetsAndDrainsShutdown(t *testing.T)
 	dbPath := filepath.Join(t.TempDir(), "monarch_sync_all.db")
 	fetchingStarted := make(chan struct{}, 1)
 
-	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(body, []byte("allTransactions")) {
+			_, _ = w.Write([]byte(`{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
 	}))
 	t.Cleanup(monarchSrv.Close)
@@ -858,3 +891,83 @@ func (p *emptyWalmartProvider) SupportsRefunds() bool             { return false
 func (p *emptyWalmartProvider) SupportsBulkFetch() bool           { return true }
 func (p *emptyWalmartProvider) GetRateLimit() time.Duration       { return 0 }
 func (p *emptyWalmartProvider) HealthCheck(context.Context) error { return nil }
+
+func TestRunServe_AuthRoutesMountedAndShutdownCancelsPendingFlow(t *testing.T) {
+	testenv.Isolate(t)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "monarch_auth_serve.db")
+	credPath := filepath.Join(dir, "credentials.json")
+	t.Setenv(credentials.EnvDisableKeychain, "1")
+	t.Setenv(credentials.EnvCredentialsFile, credPath)
+
+	var seenStore credentials.Store
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+	deps := serveDeps{
+		openStorage: func(path string) (storage.Repository, error) {
+			return storage.NewStorage(path)
+		},
+		newCredStore: credentials.DefaultStore,
+		initClients: func(_ *config.Config, opts clients.ClientOptions) (*clients.Clients, error) {
+			seenStore = opts.Store
+			return nil, clients.ErrNoLLMConfigured
+		},
+		newMonarch: func(_ *config.Config, _ *slog.Logger) (*monarch.Client, error) {
+			return nil, clients.ErrMissingMonarchCookie()
+		},
+		providerFactory: func(_ func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
+			return map[string]service.ProviderFactory{
+				"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+					return &emptyWalmartProvider{}, nil
+				},
+			}
+		},
+		shutdownTimeout: 5 * time.Second,
+	}
+
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	baseURL, cancel, errCh := startTestRunServe(t, cfg, deps, httpClient)
+
+	// GET /api/auth/status registers chatgpt and openrouter and omits store_path.
+	stResp, err := httpClient.Get(baseURL + "/api/auth/status")
+	require.NoError(t, err)
+	defer stResp.Body.Close()
+	require.Equal(t, http.StatusOK, stResp.StatusCode)
+	rawBytes, err := io.ReadAll(stResp.Body)
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawBytes), "store_path")
+	assert.NotContains(t, string(rawBytes), credPath)
+
+	var st dto.AuthStatusResponse
+	require.NoError(t, json.Unmarshal(rawBytes, &st))
+	assert.Equal(t, credentials.BackendFile, st.Storage)
+	assert.Equal(t, []string{"chatgpt", "openrouter"}, st.RegisteredProviders)
+	assert.False(t, st.EffectiveBackend.Configured)
+	assert.Equal(t, "none", st.EffectiveBackend.PrecedenceSource)
+
+	// POST /api/sync forwards credStore into initClients.
+	syncResp, err := httpClient.Post(baseURL+"/api/sync", "application/json", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+	require.NoError(t, err)
+	_ = syncResp.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, syncResp.StatusCode)
+	assert.NotNil(t, seenStore)
+
+	// Start an openrouter OAuth flow and confirm shutdown closes its callback listener.
+	startResp, err := httpClient.Post(baseURL+"/api/auth/openrouter/start", "application/json", nil)
+	require.NoError(t, err)
+	defer startResp.Body.Close()
+	require.Equal(t, http.StatusAccepted, startResp.StatusCode)
+	var started dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(startResp.Body).Decode(&started))
+	require.NotEmpty(t, started.RedirectURI)
+
+	cancel()
+	require.NoError(t, <-errCh)
+
+	cbResp, cbErr := httpClient.Get(started.RedirectURI)
+	if cbResp != nil {
+		_ = cbResp.Body.Close()
+	}
+	assert.Error(t, cbErr, "ephemeral OAuth callback listener must be closed after runServe shutdown")
+}

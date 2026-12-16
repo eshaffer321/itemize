@@ -13,8 +13,8 @@
 internal/
 ├── api/                         # Local HTTP server (`itemize serve`)
 │   ├── dto/                     # Request/response/error DTOs
-│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, undo, learn, cache, owners, sync, orders, transactions, runs, items, ledgers, stats
-│   ├── middleware/              # DNS-rebinding Host guard + per-route deadlines (security.go), bearer auth (auth.go), configurable CORS/CSRF (cors.go), request logging, JSON panic recovery
+│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, undo, learn, cache, owners, auth, sync, orders, transactions, runs, items, ledgers, stats
+│   ├── middleware/              # DNS-rebinding Host guard, /api/auth/* loopback+Referer guard & per-route deadlines (security.go), bearer auth (auth.go), configurable CORS/CSRF (cors.go), request logging, JSON panic recovery
 │   └── server.go                # HTTP router and server lifecycle
 ├── application/                 # Workflow orchestration & use-case services
 │   ├── auth/                    # AI provider OAuth / credential login & status flows
@@ -78,7 +78,7 @@ internal/
 ### 1. Entry Points (`internal/cli/`, `internal/api/`)
 
 - **`internal/cli/`** — Command router (`router.go`), flag parsing (`flags.go`, `usage.go`), provider construction (`providers.go`), interactive review prompts (`review.go`), and human/JSON output (`output.go`, `json_output.go`).
-- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService`, `application/{cache,doctor,learn,owners,status,undo,unmatched}`, and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → global body-read & default write deadlines → LoopbackHost (loopback binds only) → CORS → `/api` BearerAuth → telemetry hook → `/api/transactions` 60s write deadline override (and per-request `ResponseController` write deadlines on online `/api/doctor`, `/api/undo/plan`, `POST /api/undo`, and `POST /api/learn`).
+- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService` (with per-job lazy client resolution), `application/{auth,cache,doctor,learn,owners,status,undo,unmatched}`, and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding, a route-scoped `/api/auth/*` loopback + `RemoteAddr` + `Referer` guard (`AuthLoopback`), and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → global body-read & default write deadlines → LoopbackHost (loopback binds only) → CORS (enforcing `Origin` / `Sec-Fetch-Site` on all non-`OPTIONS` `/api/auth/*` methods alongside state-changing routes and live-upstream `GET`s) → `/api` BearerAuth → telemetry hook (`apiRouteGroup`, including `"auth"`) → `/api/auth` `AuthLoopback` → `/api/transactions` 60s write deadline override (and per-request `ResponseController` write deadlines on online `/api/doctor`, `/api/undo/plan`, `POST /api/undo`, and `POST /api/learn`). `Server.Shutdown` cancels the handler-scoped auth flow context, calls `auth.Service.CancelAllFlows()` to close ephemeral OAuth callback listeners immediately, shuts down HTTP intake, and drains active auth wait goroutines.
 
 ### 2. Application Layer (`internal/application/`)
 
@@ -87,7 +87,7 @@ Orchestrates workflows by coordinating domain logic, adapters, and infrastructur
 - **`sync/`** — `Orchestrator` (`orchestrator.go`), multi-target runner (`multi.go`), Monarch preflight fetching (`fetch.go`), one-transaction-per-order ownership (`claims.go`), multi-delivery consolidation (`consolidator.go`), pending-to-posted reconciliation (`reconciliation.go`), unmatched order queue (`unmatched.go`), and per-provider handlers (`handlers/walmart.go`, `handlers/amazon.go`, `handlers/simple.go`).
 - **`service/`** — In-process async sync job coordinator (`sync_service.go`) for `itemize serve`.
 - **`status/`** — Offline status report aggregation (`status.go`) shared by `itemize status` and `GET /api/status`.
-- **`auth/`** — Interactive and programmatic AI credential login/logout/status (`service.go`).
+- **`auth/`** — Shared interactive and HTTP AI credential login/logout/status/local-selection orchestration (`service.go`, backed by `flowtrack.Registry`), including deterministic flow deadlines, same-provider pending-flow replacement, a global 4-flow cap, commit-boundary cancellation guards, and `CancelAllFlows` for server shutdown.
 - **`cache/`** — Shared category-cache confidence evaluation, review threshold resolution, and deterministic rule-suggestion orchestration (`cache.go`) used by both `itemize cache` and `/api/cache*`.
 - **`doctor/`** — Parallel offline/online diagnostics (`doctor.go`) across SQLite, Monarch, LLM backend, rules, and all discovered retail accounts.
 - **`learn/`** — Scans processed orders in Monarch for manual category corrections and persists them into `item_category_cache` as `learned`.

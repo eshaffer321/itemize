@@ -21,16 +21,19 @@ type StatusHandler struct {
 	doctorDeps      *doctor.Deps
 	monarchProvider MonarchProvider
 	syncAvailable   bool
+	syncLazy        bool
 }
 
 // NewStatusHandler creates a status handler backed by offline SQLite queries
-// and offline subsystem readiness probes.
+// and offline subsystem readiness probes. When syncLazy is true (per-job client
+// resolution), sync_available requires both Monarch and LLM to be configured.
 func NewStatusHandler(
 	repo storage.Repository,
 	cfg *config.Config,
 	doctorDeps *doctor.Deps,
 	monarchProvider MonarchProvider,
 	syncAvailable bool,
+	syncLazy bool,
 ) *StatusHandler {
 	return &StatusHandler{
 		Base:            NewBase(repo),
@@ -38,6 +41,7 @@ func NewStatusHandler(
 		doctorDeps:      doctorDeps,
 		monarchProvider: monarchProvider,
 		syncAvailable:   syncAvailable,
+		syncLazy:        syncLazy,
 	}
 }
 
@@ -72,6 +76,10 @@ func (h *StatusHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	monarchConfigured := h.isMonarchConfigured(r.Context())
+	llmConfigured := h.isLLMConfigured(r.Context())
+	syncAvailable := h.syncAvailable && (!h.syncLazy || (monarchConfigured && llmConfigured))
+
 	resp := dto.StatusResponse{
 		Provider:          report.Provider,
 		Days:              report.Days,
@@ -88,9 +96,9 @@ func (h *StatusHandler) Get(w http.ResponseWriter, r *http.Request) {
 		},
 		Subsystems: dto.StatusSubsystemsResponse{
 			StorageOK:         true,
-			MonarchConfigured: h.isMonarchConfigured(r.Context()),
-			LLMConfigured:     h.isLLMConfigured(r.Context()),
-			SyncAvailable:     h.syncAvailable,
+			MonarchConfigured: monarchConfigured,
+			LLMConfigured:     llmConfigured,
+			SyncAvailable:     syncAvailable,
 		},
 	}
 
