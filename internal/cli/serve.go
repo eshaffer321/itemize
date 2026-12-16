@@ -16,6 +16,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -120,6 +121,7 @@ type serveDeps struct {
 	newMonarch      func(cfg *config.Config, logger *slog.Logger) (*monarch.Client, error)
 	doctorDeps      func(store storage.Repository, logger *slog.Logger) doctor.Deps
 	discoverTargets func(cfg *config.Config) (targets.Discovery, error)
+	ownersPath      func() (string, error)
 	providerFactory func(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory
 	shutdownTimeout time.Duration
 }
@@ -141,6 +143,7 @@ func defaultServeDeps() serveDeps {
 			return d
 		},
 		discoverTargets: DiscoverTargets,
+		ownersPath:      config.DefaultOwnersPath,
 		providerFactory: newServeProviderFactory,
 		shutdownTimeout: defaultServeShutdownTimeout,
 	}
@@ -175,6 +178,20 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 	}
 	defer func() { _ = store.Close() }()
 
+	// Initialize thread-safe household owners service independently of LLM client
+	// initialization so /api/owners works with MONARCH_COOKIE alone and SyncService
+	// sees live owner updates without restarting.
+	var ownersSvc *owners.Service
+	if deps.ownersPath != nil {
+		if ownersPath, pathErr := deps.ownersPath(); pathErr != nil {
+			logger.Warn("failed to resolve owners path, owners endpoints will be disabled", slog.Any("error", pathErr))
+		} else if svc, svcErr := owners.NewService(cfg, ownersPath, deps.discoverTargets); svcErr != nil {
+			logger.Warn("failed to initialize owners service, owners endpoints will be disabled", slog.Any("error", svcErr))
+		} else {
+			ownersSvc = svc
+		}
+	}
+
 	// Initialize clients for sync service
 	var syncService *service.SyncService
 	var catCache categorizer.Cache
@@ -203,6 +220,9 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		}
 		if deps.discoverTargets != nil {
 			syncOpts = append(syncOpts, service.WithTargetDiscoverer(deps.discoverTargets))
+		}
+		if ownersSvc != nil {
+			syncOpts = append(syncOpts, service.WithOwnerResolver(ownersSvc.ResolveOwner))
 		}
 		syncService = service.NewSyncService(cfg, serviceClients, store, rootLogger, providerFactory, syncOpts...)
 
@@ -236,6 +256,9 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 	}
 	if deps.discoverTargets != nil {
 		serverOpts = append(serverOpts, api.WithTargetDiscovery(deps.discoverTargets))
+	}
+	if ownersSvc != nil {
+		serverOpts = append(serverOpts, api.WithOwnersService(ownersSvc))
 	}
 	if deps.newMonarch != nil {
 		// Resolve Monarch lazily on demand for /api/categories, /api/undo/*, and

@@ -13,7 +13,7 @@
 internal/
 ├── api/                         # Local HTTP server (`itemize serve`)
 │   ├── dto/                     # Request/response/error DTOs
-│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, undo, learn, cache, sync, orders, transactions, runs, items, ledgers, stats
+│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, undo, learn, cache, owners, sync, orders, transactions, runs, items, ledgers, stats
 │   ├── middleware/              # DNS-rebinding Host guard + per-route deadlines (security.go), bearer auth (auth.go), configurable CORS/CSRF (cors.go), request logging, JSON panic recovery
 │   └── server.go                # HTTP router and server lifecycle
 ├── application/                 # Workflow orchestration & use-case services
@@ -21,7 +21,7 @@ internal/
 │   ├── cache/                   # Shared category-cache confidence evaluation, review threshold resolution, and rule-suggestion orchestration
 │   ├── doctor/                  # Offline and online diagnostics across Monarch, LLM, rules, storage, providers
 │   ├── learn/                   # Feedback loop importing manual Monarch category edits into cache
-│   ├── owners/                  # Household transaction-owner resolution and validation
+│   ├── owners/                  # Household transaction-owner resolution, validation, and thread-safe owners.yaml overlay service (`service.go`)
 │   ├── service/                 # Background sync job manager used by the HTTP API
 │   ├── status/                  # Offline SQLite status summary (latest runs, attention orders, unmatched counts)
 │   ├── sync/                    # Sync orchestrator, transaction claims, consolidation, reconciliation, unmatched queue
@@ -78,7 +78,7 @@ internal/
 ### 1. Entry Points (`internal/cli/`, `internal/api/`)
 
 - **`internal/cli/`** — Command router (`router.go`), flag parsing (`flags.go`, `usage.go`), provider construction (`providers.go`), interactive review prompts (`review.go`), and human/JSON output (`output.go`, `json_output.go`).
-- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService`, `application/{cache,doctor,learn,status,undo,unmatched}`, and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → global body-read & default write deadlines → LoopbackHost (loopback binds only) → CORS → `/api` BearerAuth → telemetry hook → `/api/transactions` 60s write deadline override (and per-request `ResponseController` write deadlines on online `/api/doctor`, `/api/undo/plan`, `POST /api/undo`, and `POST /api/learn`).
+- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService`, `application/{cache,doctor,learn,owners,status,undo,unmatched}`, and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → global body-read & default write deadlines → LoopbackHost (loopback binds only) → CORS → `/api` BearerAuth → telemetry hook → `/api/transactions` 60s write deadline override (and per-request `ResponseController` write deadlines on online `/api/doctor`, `/api/undo/plan`, `POST /api/undo`, and `POST /api/learn`).
 
 ### 2. Application Layer (`internal/application/`)
 
@@ -91,7 +91,7 @@ Orchestrates workflows by coordinating domain logic, adapters, and infrastructur
 - **`cache/`** — Shared category-cache confidence evaluation, review threshold resolution, and deterministic rule-suggestion orchestration (`cache.go`) used by both `itemize cache` and `/api/cache*`.
 - **`doctor/`** — Parallel offline/online diagnostics (`doctor.go`) across SQLite, Monarch, LLM backend, rules, and all discovered retail accounts.
 - **`learn/`** — Scans processed orders in Monarch for manual category corrections and persists them into `item_category_cache` as `learned`.
-- **`owners/`** — Household owner lookup and validation against Monarch household members.
+- **`owners/`** — Household owner lookup, validation, and thread-safe `owners.yaml` overlay service (`owners.go`, `service.go`) shared by `itemize owners`, `/api/owners*`, `/api/providers`, and `SyncService`.
 - **`targets/`** — Resolves enabled retail providers/accounts and applies `-providers` / `-exclude` filters.
 - **`undo/`** — Restores pre-mutation Monarch transaction snapshots (`service.go`) without overwriting transactions owned by other orders.
 - **`unmatched/`** — Shared unmatched order queue list, state summary, retry-window metadata, dismiss, and bulk-clear orchestration (`unmatched.go`) used by both `itemize unmatched` and `/api/unmatched*`.

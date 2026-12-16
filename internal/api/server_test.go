@@ -23,6 +23,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -288,6 +289,9 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 			{method: http.MethodDelete, path: "/api/cache?key=milk", want: "cache"},
 			{method: http.MethodPost, path: "/api/cache/clear", want: "cache"},
 			{method: http.MethodGet, path: "/api/cache/suggest-rules", want: "cache"},
+			{method: http.MethodGet, path: "/api/owners", want: "owners"},
+			{method: http.MethodPut, path: "/api/owners/amazon:wife", want: "owners"},
+			{method: http.MethodDelete, path: "/api/owners/amazon:wife", want: "owners"},
 			{method: http.MethodGet, path: "/api/unknown/123", want: "other"},
 		} {
 			var got string
@@ -295,7 +299,7 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 				got = group
 			})
 			req := newLoopbackRequest(tc.method, tc.path, nil)
-			if tc.method == http.MethodPost {
+			if tc.method == http.MethodPost || tc.method == http.MethodPut {
 				req.Header.Set("Content-Type", "application/json")
 			}
 			rec := httptest.NewRecorder()
@@ -1018,5 +1022,79 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 			srv.Router().ServeHTTP(evilRec, evilReq)
 			assert.Equal(t, http.StatusForbidden, evilRec.Code, "%s %s", tc.method, tc.path)
 		}
+	})
+
+	t.Run("owners routes are always mounted, enforce SameSite/CSRF and non-loopback 403 mutation guard", func(t *testing.T) {
+		srv, _ := newTestServer(t)
+
+		// Without WithOwnersService, all three routes return 503 (not 404).
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/owners"},
+			{http.MethodPut, "/api/owners/walmart"},
+			{http.MethodDelete, "/api/owners/walmart"},
+		} {
+			req := newLoopbackRequest(tc.method, tc.path, nil)
+			if tc.method == http.MethodPut {
+				req.Header.Set("Content-Type", "application/json")
+			}
+			rec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s %s", tc.method, tc.path)
+		}
+
+		// Cross-origin GET, PUT, and DELETE /api/owners* are rejected with 403 by CORS/SameSite admission.
+		for _, tc := range []struct {
+			method string
+			path   string
+		}{
+			{http.MethodGet, "/api/owners"},
+			{http.MethodPut, "/api/owners/walmart"},
+			{http.MethodDelete, "/api/owners/walmart"},
+		} {
+			evilReq := newLoopbackRequest(tc.method, tc.path, nil)
+			evilReq.Header.Set("Origin", "https://evil.example")
+			if tc.method == http.MethodPut {
+				evilReq.Header.Set("Content-Type", "application/json")
+			}
+			evilRec := httptest.NewRecorder()
+			srv.Router().ServeHTTP(evilRec, evilReq)
+			assert.Equal(t, http.StatusForbidden, evilRec.Code, "%s %s", tc.method, tc.path)
+		}
+
+		// Non-loopback bind (0.0.0.0) rejects PUT and DELETE /api/owners/walmart with 403 without modifying owners.yaml.
+		ownersPath := t.TempDir() + "/owners.yaml"
+		require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+			{Provider: "walmart", Owner: "Erick"},
+		}))
+		ownersSvc, err := owners.NewService(&config.Config{}, ownersPath, nil)
+		require.NoError(t, err)
+
+		remoteCfg := api.DefaultConfig()
+		remoteCfg.Host = "0.0.0.0"
+		remoteCfg.AllowInsecureRemote = true
+		remoteSrv := api.NewServer(
+			remoteCfg,
+			storage.NewMockRepository(),
+			nil,
+			nil,
+			slog.New(slog.DiscardHandler),
+			api.WithOwnersService(ownersSvc),
+		)
+
+		putReq := httptest.NewRequest(http.MethodPut, "/api/owners/walmart", bytes.NewBufferString(`{"owner":"Shared"}`))
+		putReq.Header.Set("Content-Type", "application/json")
+		putRec := httptest.NewRecorder()
+		remoteSrv.Router().ServeHTTP(putRec, putReq)
+		assert.Equal(t, http.StatusForbidden, putRec.Code)
+
+		delReq := httptest.NewRequest(http.MethodDelete, "/api/owners/walmart", nil)
+		delRec := httptest.NewRecorder()
+		remoteSrv.Router().ServeHTTP(delRec, delReq)
+		assert.Equal(t, http.StatusForbidden, delRec.Code)
+
+		assert.Equal(t, "Erick", ownersSvc.ResolveOwner("walmart", ""), "non-loopback 403 must not modify owners.yaml")
 	})
 }

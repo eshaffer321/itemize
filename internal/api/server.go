@@ -19,6 +19,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/handlers"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
@@ -186,6 +187,14 @@ func WithMonarchProvider(provider MonarchProvider) ServerOption {
 	}
 }
 
+// WithOwnersService injects the thread-safe household owners service used by
+// /api/owners* endpoints and live owner lookups in GET /api/providers.
+func WithOwnersService(svc *owners.Service) ServerOption {
+	return func(s *Server) {
+		s.ownersService = svc
+	}
+}
+
 // Server is the HTTP API server.
 type Server struct {
 	config          Config
@@ -204,6 +213,7 @@ type Server struct {
 	doctorDeps      *doctor.Deps
 	discoverTargets func(*config.Config) (targets.Discovery, error)
 	monarchProvider MonarchProvider
+	ownersService   *owners.Service
 	// configErr records Validate failures found at construction so Start fails
 	// closed; the router meanwhile admits no cross-origin access.
 	configErr error
@@ -295,14 +305,14 @@ func (s *Server) setupMiddleware() {
 
 // requiresSameSiteAdmission reports whether a GET request triggers live
 // authenticated upstream calls (GET /api/doctor?offline=false,
-// GET /api/categories, or GET /api/undo/plan), requiring the same Origin /
-// Fetch Metadata admission as state-changing HTTP methods.
+// GET /api/categories, GET /api/undo/plan, or GET /api/owners), requiring the
+// same Origin / Fetch Metadata admission as state-changing HTTP methods.
 func requiresSameSiteAdmission(r *http.Request) bool {
 	if r.Method != http.MethodGet {
 		return false
 	}
 	switch r.URL.Path {
-	case "/api/categories", "/api/undo/plan":
+	case "/api/categories", "/api/undo/plan", "/api/owners":
 		return true
 	case "/api/doctor":
 		offline, err := handlers.ParseStrictBoolParam(r, "offline", true)
@@ -441,7 +451,11 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	r.Get("/doctor", doctorHandler.Get)
 
 	// Providers (always mounted; returns 503 when discovery/config are unconfigured)
-	providersHandler := handlers.NewProvidersHandler(s.appConfig, s.discoverTargets)
+	var ownerResolver func(provider, account string) string
+	if s.ownersService != nil {
+		ownerResolver = s.ownersService.ResolveOwner
+	}
+	providersHandler := handlers.NewProvidersHandler(s.appConfig, s.discoverTargets, ownerResolver)
 	r.Get("/providers", providersHandler.List)
 
 	// Categories (always mounted; returns 503 when Monarch is unconfigured)
@@ -470,6 +484,13 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 	r.Delete("/cache", cacheHandler.Delete)
 	r.Post("/cache/clear", cacheHandler.Clear)
 	r.Get("/cache/suggest-rules", cacheHandler.SuggestRules)
+
+	// Household owners (always mounted; returns 503 when unconfigured;
+	// PUT/DELETE reject non-loopback binds with 403 Forbidden)
+	ownersHandler := handlers.NewOwnersHandler(s.ownersService, monarchResolver, IsLoopbackHost(s.config.Host))
+	r.Get("/owners", ownersHandler.List)
+	r.Put("/owners/{target}", ownersHandler.Set)
+	r.Delete("/owners/{target}", ownersHandler.Clear)
 
 	// Ledgers
 	ledgersHandler := handlers.NewLedgersHandler(s.repo)
@@ -590,7 +611,7 @@ func apiRouteGroup(path string) string {
 	segment, _, _ := strings.Cut(trimmed, "/")
 	switch segment {
 	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions",
-		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache":
+		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache", "owners":
 		return segment
 	default:
 		return "other"

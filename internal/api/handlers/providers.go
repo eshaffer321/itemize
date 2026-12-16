@@ -12,16 +12,24 @@ import (
 // ProvidersHandler handles GET /api/providers requests.
 type ProvidersHandler struct {
 	*Base
-	cfg      *config.Config
-	discover func(*config.Config) (targets.Discovery, error)
+	cfg           *config.Config
+	discover      func(*config.Config) (targets.Discovery, error)
+	ownerResolver func(provider, account string) string
 }
 
 // NewProvidersHandler creates a providers handler backed by targets.Resolve.
-func NewProvidersHandler(cfg *config.Config, discover func(*config.Config) (targets.Discovery, error)) *ProvidersHandler {
+// When ownerResolver is non-nil it is used in place of cfg.ResolveOwner so live
+// /api/owners mutations are reflected without data races.
+func NewProvidersHandler(
+	cfg *config.Config,
+	discover func(*config.Config) (targets.Discovery, error),
+	ownerResolver func(provider, account string) string,
+) *ProvidersHandler {
 	return &ProvidersHandler{
-		Base:     &Base{},
-		cfg:      cfg,
-		discover: discover,
+		Base:          &Base{},
+		cfg:           cfg,
+		discover:      discover,
+		ownerResolver: ownerResolver,
 	}
 }
 
@@ -105,6 +113,10 @@ func (h *ProvidersHandler) buildProviderTarget(
 	lookbackDays, maxOrders int,
 	detail, fixHint string,
 ) dto.ProviderTargetResponse {
+	owner := h.cfg.ResolveOwner(provider, account)
+	if h.ownerResolver != nil {
+		owner = h.ownerResolver(provider, account)
+	}
 	return dto.ProviderTargetResponse{
 		Provider:         provider,
 		Account:          account,
@@ -116,7 +128,7 @@ func (h *ProvidersHandler) buildProviderTarget(
 		Status:           statusStr,
 		LookbackDays:     lookbackDays,
 		MaxOrders:        maxOrders,
-		Owner:            h.cfg.ResolveOwner(provider, account),
+		Owner:            owner,
 		Detail:           detail,
 		FixHint:          fixHint,
 	}

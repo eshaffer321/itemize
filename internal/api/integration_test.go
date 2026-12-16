@@ -26,6 +26,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
+	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -2962,5 +2963,318 @@ func TestIntegration_CacheEndpoints(t *testing.T) {
 		require.NoError(t, json.NewDecoder(emptyResp.Body).Decode(&listResp))
 		assert.Equal(t, 0, listResp.Count)
 		assert.Empty(t, listResp.Entries)
+	})
+}
+
+func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
+	testenv.Isolate(t)
+
+	newMonarchClient := func(t *testing.T) *monarch.Client {
+		t.Helper()
+		monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(string(body), "categories") {
+				_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
+				return
+			}
+			if strings.Contains(string(body), "allTransactions") {
+				_, _ = w.Write([]byte(`{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"data":{"myHousehold":{"id":"hh-1","name":"Shaffer Household","users":[{"id":"u-1","name":"Erick Shaffer","displayName":"Erick","email":"erick@example.com"},{"id":"u-2","name":"jane@example.com","displayName":"jane@example.com","email":"jane@example.com"}]}}}`))
+		}))
+		t.Cleanup(monarchSrv.Close)
+
+		mClient, err := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL: monarchSrv.URL,
+			Cookie:  "session_id=test",
+		})
+		require.NoError(t, err)
+		return mClient
+	}
+
+	t.Run("config.yaml fallback visibility after DELETE /api/owners/{target}", func(t *testing.T) {
+		dir := t.TempDir()
+		basePath := filepath.Join(dir, "config.yaml")
+		ownersPath := filepath.Join(dir, "owners.yaml")
+		t.Setenv("ITEMIZE_OWNERS_FILE", ownersPath)
+
+		require.NoError(t, os.WriteFile(basePath, []byte(`providers:
+  walmart:
+    owner: "Erick"
+`), 0600))
+		require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+			{Provider: "walmart", Owner: "jane@example.com"},
+		}))
+
+		loadedCfg := config.LoadOrEnv_WithPath(basePath)
+		discover := func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		}
+		ownersSvc, err := owners.NewService(loadedCfg, ownersPath, discover)
+		require.NoError(t, err)
+
+		mClient := newMonarchClient(t)
+		srv := api.NewServer(
+			api.DefaultConfig(),
+			storage.NewMockRepository(),
+			nil,
+			nil,
+			slog.New(slog.DiscardHandler),
+			api.WithAppConfig(loadedCfg),
+			api.WithTargetDiscovery(discover),
+			api.WithOwnersService(ownersSvc),
+			api.WithMonarchProvider(func() (*monarch.Client, error) { return mClient, nil }),
+		)
+		ts := httptest.NewServer(srv.Router())
+		t.Cleanup(ts.Close)
+
+		// Before DELETE: GET /api/owners reflects owners.yaml override ("jane@example.com").
+		getResp, err := http.Get(ts.URL + "/api/owners")
+		require.NoError(t, err)
+		defer getResp.Body.Close()
+		require.Equal(t, http.StatusOK, getResp.StatusCode)
+		var before dto.OwnersListResponse
+		require.NoError(t, json.NewDecoder(getResp.Body).Decode(&before))
+		require.Len(t, before.Mappings, 1)
+		assert.Equal(t, "jane@example.com", before.Mappings[0].ConfiguredOwner)
+		assert.Equal(t, "u-2", before.Mappings[0].ResolvedUserID)
+
+		// DELETE /api/owners/walmart removes the owners.yaml override and exposes base config.yaml fallback ("Erick").
+		delReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/owners/walmart", nil)
+		require.NoError(t, err)
+		delResp, err := http.DefaultClient.Do(delReq)
+		require.NoError(t, err)
+		defer delResp.Body.Close()
+		require.Equal(t, http.StatusOK, delResp.StatusCode)
+
+		var cleared dto.OwnerClearResponse
+		require.NoError(t, json.NewDecoder(delResp.Body).Decode(&cleared))
+		assert.True(t, cleared.Cleared)
+		assert.Equal(t, "walmart", cleared.Target)
+		assert.Equal(t, "Erick", cleared.EffectiveOwner)
+
+		// GET /api/providers immediately reflects the fallback owner ("Erick").
+		provResp, err := http.Get(ts.URL + "/api/providers")
+		require.NoError(t, err)
+		defer provResp.Body.Close()
+		require.Equal(t, http.StatusOK, provResp.StatusCode)
+		var provs dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(provResp.Body).Decode(&provs))
+		var walmartOwner string
+		for _, p := range provs.Providers {
+			if p.Provider == targets.ProviderWalmart {
+				walmartOwner = p.Owner
+			}
+		}
+		assert.Equal(t, "Erick", walmartOwner)
+	})
+
+	t.Run("concurrent PUT/DELETE/GET and SyncService resolution under -race", func(t *testing.T) {
+		dir := t.TempDir()
+		ownersPath := filepath.Join(dir, "owners.yaml")
+		dbPath := filepath.Join(dir, "owners_sync.db")
+		store, err := storage.NewStorage(dbPath)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		baseCfg := &config.Config{
+			Storage: config.StorageConfig{DatabasePath: dbPath},
+		}
+		discover := func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{
+				HasCostco:      true,
+				AmazonAccounts: []string{"wife"},
+			}, nil
+		}
+		ownersSvc, err := owners.NewService(baseCfg, ownersPath, discover)
+		require.NoError(t, err)
+
+		// Seed costco to verify concurrent amazon:wife mutations never lose sibling keys.
+		_, err = ownersSvc.Set("costco", "Shared", nil)
+		require.NoError(t, err)
+
+		mClient := newMonarchClient(t)
+		sharedClients := &clients.Clients{
+			Monarch:     mClient,
+			Categorizer: categorizer.NewCategorizerWithBackend(&integrationStubBackend{}, nil),
+		}
+		syncSvc := service.NewSyncService(
+			baseCfg,
+			sharedClients,
+			store,
+			slog.New(slog.DiscardHandler),
+			map[string]service.ProviderFactory{
+				"amazon": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+					return &multiIntegrationProvider{name: "amazon", displayName: "Amazon"}, nil
+				},
+			},
+			service.WithTargetDiscoverer(discover),
+			service.WithOwnerResolver(ownersSvc.ResolveOwner),
+		)
+
+		srv := api.NewServer(
+			api.DefaultConfig(),
+			store,
+			syncSvc,
+			nil,
+			slog.New(slog.DiscardHandler),
+			api.WithAppConfig(baseCfg),
+			api.WithTargetDiscovery(discover),
+			api.WithOwnersService(ownersSvc),
+			api.WithMonarchProvider(func() (*monarch.Client, error) { return mClient, nil }),
+		)
+		ts := httptest.NewServer(srv.Router())
+		t.Cleanup(ts.Close)
+
+		// Hammer PUT, DELETE, GET /api/owners, and SyncService owner resolution concurrently.
+		var wg sync.WaitGroup
+		errCh := make(chan error, 64)
+
+		for i := range 4 {
+			wg.Add(1)
+			go func(worker int) {
+				defer wg.Done()
+				client := &http.Client{Timeout: 5 * time.Second}
+				for j := range 8 {
+					var req *http.Request
+					var reqErr error
+					if (worker+j)%2 == 0 {
+						req, reqErr = http.NewRequest(http.MethodPut, ts.URL+"/api/owners/amazon:wife", strings.NewReader(`{"owner":"jane@example.com"}`))
+						if reqErr == nil {
+							req.Header.Set("Content-Type", "application/json")
+						}
+					} else {
+						req, reqErr = http.NewRequest(http.MethodDelete, ts.URL+"/api/owners/amazon:wife", nil)
+					}
+					if reqErr != nil {
+						errCh <- reqErr
+						return
+					}
+					resp, doErr := client.Do(req)
+					if doErr != nil {
+						errCh <- doErr
+						return
+					}
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						errCh <- errors.New("unexpected mutation status: " + strconv.Itoa(resp.StatusCode))
+						return
+					}
+				}
+			}(i)
+		}
+
+		for range 3 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				client := &http.Client{Timeout: 5 * time.Second}
+				for range 8 {
+					resp, getErr := client.Get(ts.URL + "/api/owners")
+					if getErr != nil {
+						errCh <- getErr
+						return
+					}
+					_ = resp.Body.Close()
+					if resp.StatusCode != http.StatusOK {
+						errCh <- errors.New("unexpected GET /api/owners status: " + strconv.Itoa(resp.StatusCode))
+						return
+					}
+					if ownersSvc.ResolveOwner("costco", "") != "Shared" {
+						errCh <- errors.New("lost costco owner during concurrent updates")
+						return
+					}
+				}
+			}()
+		}
+
+		wg.Wait()
+		close(errCh)
+		for e := range errCh {
+			require.NoError(t, e)
+		}
+
+		// Set amazon:wife via HTTP and confirm the very next POST /api/sync immediately resolves it without server restart.
+		putReq, err := http.NewRequest(http.MethodPut, ts.URL+"/api/owners/amazon:wife", strings.NewReader(`{"owner":"jane@example.com"}`))
+		require.NoError(t, err)
+		putReq.Header.Set("Content-Type", "application/json")
+		putResp, err := http.DefaultClient.Do(putReq)
+		require.NoError(t, err)
+		defer putResp.Body.Close()
+		require.Equal(t, http.StatusOK, putResp.StatusCode)
+
+		syncResp, err := http.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"amazon","account":"wife","dry_run":true}`))
+		require.NoError(t, err)
+		defer syncResp.Body.Close()
+		require.Equal(t, http.StatusAccepted, syncResp.StatusCode)
+
+		var startResp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(syncResp.Body).Decode(&startResp))
+
+		var finalJob *service.SyncJob
+		require.Eventually(t, func() bool {
+			j, jErr := syncSvc.GetSyncJob(startResp.JobID)
+			if jErr != nil {
+				return false
+			}
+			finalJob = j
+			return j.Status == service.StatusCompleted || j.Status == service.StatusFailed
+		}, 5*time.Second, 10*time.Millisecond)
+		require.Equal(t, service.StatusCompleted, finalJob.Status)
+		require.NotNil(t, finalJob.Result)
+		assert.Equal(t, "jane@example.com", finalJob.Result.FetchSummary.Owner)
+
+		// Untouched sibling key survived all concurrent YAML rewrites.
+		diskCfg, err := config.Load(ownersPath)
+		require.NoError(t, err)
+		assert.Equal(t, "Shared", diskCfg.ResolveOwner("costco", ""))
+		assert.Equal(t, "jane@example.com", diskCfg.ResolveOwner("amazon", "wife"))
+	})
+
+	t.Run("non-loopback 0.0.0.0 rejects PUT and DELETE with 403 without modifying owners.yaml", func(t *testing.T) {
+		dir := t.TempDir()
+		ownersPath := filepath.Join(dir, "owners.yaml")
+		require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+			{Provider: "walmart", Owner: "Erick"},
+		}))
+		ownersSvc, err := owners.NewService(&config.Config{}, ownersPath, nil)
+		require.NoError(t, err)
+
+		remoteCfg := api.Config{
+			Host:                "0.0.0.0",
+			Port:                8080,
+			AllowInsecureRemote: true,
+		}
+		srv := api.NewServer(
+			remoteCfg,
+			storage.NewMockRepository(),
+			nil,
+			nil,
+			slog.New(slog.DiscardHandler),
+			api.WithOwnersService(ownersSvc),
+		)
+		ts := httptest.NewServer(srv.Router())
+		t.Cleanup(ts.Close)
+
+		putReq, err := http.NewRequest(http.MethodPut, ts.URL+"/api/owners/walmart", strings.NewReader(`{"owner":"Shared"}`))
+		require.NoError(t, err)
+		putReq.Header.Set("Content-Type", "application/json")
+		putResp, err := http.DefaultClient.Do(putReq)
+		require.NoError(t, err)
+		_ = putResp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, putResp.StatusCode)
+
+		delReq, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/owners/walmart", nil)
+		require.NoError(t, err)
+		delResp, err := http.DefaultClient.Do(delReq)
+		require.NoError(t, err)
+		_ = delResp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, delResp.StatusCode)
+
+		diskCfg, err := config.Load(ownersPath)
+		require.NoError(t, err)
+		assert.Equal(t, "Erick", diskCfg.ResolveOwner("walmart", ""))
 	})
 }
