@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -732,22 +731,18 @@ func checkOnlineLLMHealth(
 		return status, nil
 	}
 
-	if srv.Reachable && srv.IsKnownNonCompletionModel(status.Model) {
-		selectable := srv.SelectableModels()
-		hint := "run 'ollama pull llama3.2' to pull a chat model"
-		if len(selectable) > 0 {
-			hint = fmt.Sprintf("choose a chat model on %s (%s)", srv.Name, strings.Join(formatTerminalSafeList(selectable), ", "))
+	if supported, viaProbe := srv.CheckCompletionModel(ctx, kind, targetEndpoint, status.Model, probeOpts, nil); !supported {
+		hint := "choose a chat completion model or run 'ollama pull llama3.2'"
+		if !viaProbe {
+			selectable := srv.SelectableModels()
+			hint = "run 'ollama pull llama3.2' to pull a chat model"
+			if len(selectable) > 0 {
+				hint = fmt.Sprintf("choose a chat model on %s (%s)", srv.Name, strings.Join(formatTerminalSafeList(selectable), ", "))
+			}
 		}
 		return doctor.LLMStatus{
 			FixHint: hint,
 		}, fmt.Errorf("model %q on %s does not support chat completion", formatTerminalSafe(status.Model), srv.Name)
-	}
-	if kind == localprobe.KindOllama && srv.Reachable && !srv.CapabilitiesKnown {
-		if caps, capsOK := localprobe.ProbeOllamaModelCapabilities(ctx, targetEndpoint, status.Model, probeOpts); capsOK && !slices.Contains(caps, "completion") {
-			return doctor.LLMStatus{
-				FixHint: "choose a chat completion model or run 'ollama pull llama3.2'",
-			}, fmt.Errorf("model %q on %s does not support chat completion", formatTerminalSafe(status.Model), srv.Name)
-		}
 	}
 
 	if !hasCompatModels {

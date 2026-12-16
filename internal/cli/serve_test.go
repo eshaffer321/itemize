@@ -26,6 +26,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
@@ -902,6 +903,7 @@ func TestRunServe_AuthRoutesMountedAndShutdownCancelsPendingFlow(t *testing.T) {
 	t.Setenv(credentials.EnvCredentialsFile, credPath)
 
 	var seenStore credentials.Store
+	var seenRefresh []*openaiclient.SIWCRefreshState
 	cfg := &config.Config{
 		Storage: config.StorageConfig{DatabasePath: dbPath},
 	}
@@ -912,6 +914,7 @@ func TestRunServe_AuthRoutesMountedAndShutdownCancelsPendingFlow(t *testing.T) {
 		newCredStore: credentials.DefaultStore,
 		initClients: func(_ *config.Config, opts clients.ClientOptions) (*clients.Clients, error) {
 			seenStore = opts.Store
+			seenRefresh = append(seenRefresh, opts.SIWCRefresh)
 			return nil, clients.ErrNoLLMConfigured
 		},
 		newMonarch: func(_ *config.Config, _ *slog.Logger) (*monarch.Client, error) {
@@ -947,12 +950,17 @@ func TestRunServe_AuthRoutesMountedAndShutdownCancelsPendingFlow(t *testing.T) {
 	assert.False(t, st.EffectiveBackend.Configured)
 	assert.Equal(t, "none", st.EffectiveBackend.PrecedenceSource)
 
-	// POST /api/sync forwards credStore into initClients.
-	syncResp, err := httpClient.Post(baseURL+"/api/sync", "application/json", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
-	require.NoError(t, err)
-	_ = syncResp.Body.Close()
-	assert.Equal(t, http.StatusServiceUnavailable, syncResp.StatusCode)
+	// POST /api/sync forwards credStore and a single shared SIWCRefreshState into initClients.
+	for range 2 {
+		syncResp, sErr := httpClient.Post(baseURL+"/api/sync", "application/json", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+		require.NoError(t, sErr)
+		_ = syncResp.Body.Close()
+		assert.Equal(t, http.StatusServiceUnavailable, syncResp.StatusCode)
+	}
 	assert.NotNil(t, seenStore)
+	require.Len(t, seenRefresh, 2)
+	assert.NotNil(t, seenRefresh[0])
+	assert.Same(t, seenRefresh[0], seenRefresh[1], "per-job initClients calls must share one SIWCRefreshState")
 
 	// Start an openrouter OAuth flow and confirm shutdown closes its callback listener.
 	startResp, err := httpClient.Post(baseURL+"/api/auth/openrouter/start", "application/json", nil)
@@ -974,4 +982,44 @@ func TestRunServe_AuthRoutesMountedAndShutdownCancelsPendingFlow(t *testing.T) {
 	}
 	require.Error(t, dialErr, "ephemeral OAuth callback listener must be closed after runServe shutdown")
 	assert.ErrorIs(t, dialErr, syscall.ECONNREFUSED)
+}
+
+func TestServeShutdownTimeoutAndStartErrorDrain(t *testing.T) {
+	testenv.Isolate(t)
+
+	for _, tc := range []struct {
+		name string
+		in   time.Duration
+		want time.Duration
+	}{
+		{"zero falls back to default", 0, defaultServeShutdownTimeout},
+		{"negative falls back to default", -time.Second, defaultServeShutdownTimeout},
+		{"positive preserved", 2 * time.Second, 2 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, serveShutdownTimeout(tc.in))
+		})
+	}
+
+	// Bind a port beforehand so server.Start fails and exercises the startErrCh drainServe path.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = ln.Close() }()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	dir := t.TempDir()
+	t.Setenv(credentials.EnvDisableKeychain, "1")
+	t.Setenv(credentials.EnvCredentialsFile, filepath.Join(dir, "credentials.json"))
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: filepath.Join(dir, "test.db")},
+	}
+	err = runServe(t.Context(), cfg, &ServeFlags{Host: "127.0.0.1", Port: port}, serveDeps{
+		openStorage:  func(path string) (storage.Repository, error) { return storage.NewStorage(path) },
+		newCredStore: credentials.DefaultStore,
+		initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
+			return nil, clients.ErrNoLLMConfigured
+		},
+		shutdownTimeout: time.Second,
+	})
+	require.Error(t, err)
 }

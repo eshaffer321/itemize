@@ -26,8 +26,7 @@ const (
 	StateCanceled        = "canceled"
 	StateExpired         = "expired"
 
-	DefaultFlowTimeout = 5 * time.Minute
-	maxConcurrentFlows = 4
+	DefaultFlowTimeout = flowtrack.DefaultFlowTimeout
 	commitWriteTimeout = 30 * time.Second
 	defaultReplaceWait = 3 * time.Second
 )
@@ -37,7 +36,7 @@ var (
 	ErrFlowNotFound       = errors.New("connect flow not found")
 	ErrFlowNotCancellable = errors.New("connect flow is not cancellable")
 	ErrFlowCommitting     = errors.New("connect flow for this target is already committing")
-	ErrTooManyFlows       = errors.New("too many concurrent connect flows")
+	ErrTooManyFlows       = flowtrack.ErrTooManyFlows
 	ErrPasteUnsupported   = errors.New("target does not support -paste")
 	ErrAccountUnsupported = errors.New("target does not support -account")
 	ErrAccountRequired    = errors.New("target requires -account")
@@ -318,18 +317,13 @@ func (s *Service) Start(ctx context.Context, req Request) (FlowSnapshot, error) 
 		flowCancel()
 		return FlowSnapshot{}, context.Canceled
 	}
-	putErr := s.flows.PutIf(flowID, tf, func(flows map[string]*connectFlow) error {
-		active := 0
-		for _, f := range flows {
-			if !isFlowDone(f) {
-				active++
-			}
-		}
-		if active >= maxConcurrentFlows {
-			return ErrTooManyFlows
-		}
-		return nil
-	}, connectFlowTerminalInfo)
+	putErr := s.flows.PutWithPolicy(flowID, tf, flowtrack.PutPolicy[*connectFlow]{
+		MaxActive: flowtrack.DefaultMaxConcurrent,
+		CountsTowardCap: func(f *connectFlow) bool {
+			return !isFlowDone(f)
+		},
+		TerminalInfo: connectFlowTerminalInfo,
+	})
 	if putErr != nil {
 		s.mu.Unlock()
 		flowCancel()
@@ -425,12 +419,11 @@ func (s *Service) CancelAllFlows(ctx context.Context) error {
 
 	s.mu.Lock()
 	s.shuttingDown = true
-	active := s.flows.Snapshot()
 	s.mu.Unlock()
 
-	for _, tf := range active {
+	s.flows.CancelAll(func(tf *connectFlow) {
 		_ = s.cancelTrackedFlow(tf, context.Canceled)
-	}
+	})
 
 	allDone := make(chan struct{})
 	go func() {

@@ -48,16 +48,17 @@ const (
 
 // Server describes the discovery result for a single local LLM server.
 type Server struct {
-	Kind                Kind
-	Name                string
-	ProbeURL            string
-	BaseURL             string
-	Models              []string
-	NonCompletionModels []string
-	RecommendedModel    string
-	CapabilitiesKnown   bool
-	Reachable           bool
-	Err                 error
+	Kind                    Kind
+	Name                    string
+	ProbeURL                string
+	BaseURL                 string
+	Models                  []string
+	NonCompletionModels     []string
+	UnknownCapabilityModels []string
+	RecommendedModel        string
+	CapabilitiesKnown       bool
+	Reachable               bool
+	Err                     error
 }
 
 // SelectableModels returns discovered models excluding entries explicitly marked
@@ -91,6 +92,47 @@ func (s Server) IsKnownNonCompletionModel(model string) bool {
 		}
 	}
 	return false
+}
+
+// HasModelCapabilities reports whether discovery metadata included explicit
+// capability entries for model (accounting for Ollama's implicit :latest tag).
+func (s Server) HasModelCapabilities(model string) bool {
+	if !s.CapabilitiesKnown {
+		return false
+	}
+	return !HasModel(s.Kind, s.UnknownCapabilityModels, model)
+}
+
+// CheckCompletionModel checks whether model is confirmed not to support chat
+// completion using inline discovery metadata and, for Ollama models without
+// known capabilities, probeCaps (defaulting to ProbeOllamaModelCapabilities when
+// nil). It returns (true, false) when the model supports completion or cannot be
+// ruled out, and (false, viaProbe) when confirmed non-completion.
+func (s Server) CheckCompletionModel(
+	ctx context.Context,
+	kind Kind,
+	baseURL, model string,
+	opts Options,
+	probeCaps func(ctx context.Context, baseURL, model string, opts Options) ([]string, bool),
+) (supported bool, viaProbe bool) {
+	if !s.Reachable {
+		return true, false
+	}
+	if s.Kind == "" {
+		s.Kind = kind
+	}
+	if s.IsKnownNonCompletionModel(model) {
+		return false, false
+	}
+	if kind == KindOllama && !s.HasModelCapabilities(model) {
+		if probeCaps == nil {
+			probeCaps = ProbeOllamaModelCapabilities
+		}
+		if caps, ok := probeCaps(ctx, baseURL, model, opts); ok && !hasCapability(caps, "completion") {
+			return false, true
+		}
+	}
+	return true, false
 }
 
 // EndpointSpec configures a loopback endpoint to probe.
@@ -182,7 +224,7 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 		return srv
 	}
 
-	models, nonCompletion, recommended, capsKnown, err := parseModels(spec.Kind, body)
+	models, nonCompletion, unknownCaps, recommended, capsKnown, err := parseModels(spec.Kind, body)
 	if err != nil {
 		srv.Err = err
 		return srv
@@ -191,6 +233,7 @@ func probeEndpoint(ctx context.Context, spec EndpointSpec, opts Options, lookupI
 	srv.Reachable = true
 	srv.Models = models
 	srv.NonCompletionModels = nonCompletion
+	srv.UnknownCapabilityModels = unknownCaps
 	srv.RecommendedModel = recommended
 	srv.CapabilitiesKnown = capsKnown
 	return srv
@@ -428,6 +471,12 @@ func ValidateLoopbackURL(raw, label string) error {
 
 type lookupIPFunc func(ctx context.Context, host string) ([]net.IPAddr, error)
 
+// NewLoopbackHTTPClient returns an *http.Client that refuses all HTTP redirects
+// and pins DNS resolution and socket dialing to loopback addresses.
+func NewLoopbackHTTPClient(timeout time.Duration) *http.Client {
+	return newProbeHTTPClient(nil, timeout, nil)
+}
+
 func newProbeHTTPClient(base *http.Client, timeout time.Duration, lookupIP lookupIPFunc) *http.Client {
 	var client http.Client
 	if base != nil {
@@ -435,7 +484,7 @@ func newProbeHTTPClient(base *http.Client, timeout time.Duration, lookupIP looku
 	}
 	client.Timeout = timeout
 	client.CheckRedirect = func(*http.Request, []*http.Request) error {
-		return errors.New("redirects are not allowed for local server probes")
+		return errors.New("redirects are not allowed for local server requests")
 	}
 	client.Transport = wrapLoopbackTransport(client.Transport, timeout, lookupIP)
 	return &client
@@ -607,19 +656,19 @@ func parseOpenAIModels(body []byte, label string) ([]string, error) {
 	return out, nil
 }
 
-func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recommended string, capsKnown bool, err error) {
+func parseModels(kind Kind, body []byte) (models, nonCompletion, unknownCaps []string, recommended string, capsKnown bool, err error) {
 	switch kind {
 	case KindOllama:
 		var raw map[string]json.RawMessage
 		if err := json.Unmarshal(body, &raw); err != nil {
-			return nil, nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
+			return nil, nil, nil, "", false, fmt.Errorf("invalid JSON response: %w", err)
 		}
 		modelsRaw, ok := raw["models"]
 		if !ok {
-			return nil, nil, "", false, errors.New("unexpected Ollama response: missing models field")
+			return nil, nil, nil, "", false, errors.New("unexpected Ollama response: missing models field")
 		}
 		if len(bytes.TrimSpace(modelsRaw)) == 0 || bytes.Equal(bytes.TrimSpace(modelsRaw), []byte("null")) {
-			return nil, nil, "", false, nil
+			return nil, nil, nil, "", false, nil
 		}
 		var entries []struct {
 			Name         string   `json:"name"`
@@ -627,7 +676,7 @@ func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recomm
 			Capabilities []string `json:"capabilities"`
 		}
 		if err := json.Unmarshal(modelsRaw, &entries); err != nil {
-			return nil, nil, "", false, fmt.Errorf("invalid Ollama models field: %w", err)
+			return nil, nil, nil, "", false, fmt.Errorf("invalid Ollama models field: %w", err)
 		}
 		out := make([]string, 0, len(entries))
 		seen := make(map[string]struct{}, len(entries))
@@ -647,6 +696,8 @@ func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recomm
 			out = append(out, id)
 			if len(entry.Capabilities) > 0 {
 				capsKnown = true
+			} else {
+				unknownCaps = append(unknownCaps, id)
 			}
 			switch {
 			case hasCapability(entry.Capabilities, "completion"):
@@ -662,20 +713,23 @@ func parseModels(kind Kind, body []byte) (models, nonCompletion []string, recomm
 		if recommended == "" {
 			recommended = fallback
 		}
-		return out, nonCompletion, recommended, capsKnown, nil
+		if !capsKnown {
+			unknownCaps = nil
+		}
+		return out, nonCompletion, unknownCaps, recommended, capsKnown, nil
 
 	case KindLMStudio:
 		out, err := parseOpenAIModels(body, "LM Studio")
 		if err != nil {
-			return nil, nil, "", false, err
+			return nil, nil, nil, "", false, err
 		}
 		if len(out) > 0 {
 			recommended = out[0]
 		}
-		return out, nil, recommended, false, nil
+		return out, nil, nil, recommended, false, nil
 
 	default:
-		return nil, nil, "", false, fmt.Errorf("unsupported local server kind %q", kind)
+		return nil, nil, nil, "", false, fmt.Errorf("unsupported local server kind %q", kind)
 	}
 }
 

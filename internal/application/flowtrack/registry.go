@@ -3,14 +3,24 @@
 package flowtrack
 
 import (
+	"errors"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 )
 
-// DefaultMaxTerminal is the default cap on retained terminal flow snapshots.
-const DefaultMaxTerminal = 64
+const (
+	// DefaultFlowTimeout is the default lifetime for a tracked interactive login flow.
+	DefaultFlowTimeout = 5 * time.Minute
+	// DefaultMaxConcurrent is the default cap on concurrent active interactive flows.
+	DefaultMaxConcurrent = 4
+	// DefaultMaxTerminal is the default cap on retained terminal flow snapshots.
+	DefaultMaxTerminal = 64
+)
+
+// ErrTooManyFlows indicates that the global cap on concurrent active flows has been reached.
+var ErrTooManyFlows = errors.New("too many concurrent flows")
 
 // Flow synchronizes point-in-time snapshot state, cancellation, terminal error,
 // and modification timestamps for a single tracked interactive flow.
@@ -51,24 +61,30 @@ func (f *Flow[S]) WithLock(fn func(snap *S, termErr *error, cancel *func(), upda
 	fn(&f.snapshot, &f.termErr, &f.cancel, &f.updatedAt)
 }
 
-// Cancel transitions the flow to a canceled/terminal state if apply returns true,
-// clears the stored cancel hook under the lock, and invokes it outside the lock.
-func (f *Flow[S]) Cancel(now time.Time, cause error, apply func(snap *S, cause error) bool) bool {
+// MarkCanceled transitions the flow to a canceled/terminal state if apply
+// returns true, clears any stored cancel hook under the lock, and returns the
+// cleared hook so the caller can invoke it after releasing outer locks.
+func (f *Flow[S]) MarkCanceled(now time.Time, cause error, apply func(snap *S, cause error) bool) (bool, func()) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	if apply != nil && !apply(&f.snapshot, cause) {
-		f.mu.Unlock()
-		return false
+		return false, nil
 	}
 	f.termErr = cause
 	f.updatedAt = now
 	cancel := f.cancel
 	f.cancel = nil
-	f.mu.Unlock()
+	return true, cancel
+}
 
-	if cancel != nil {
+// Cancel transitions the flow to a canceled/terminal state if apply returns true,
+// clears the stored cancel hook under the lock, and invokes it outside the lock.
+func (f *Flow[S]) Cancel(now time.Time, cause error, apply func(snap *S, cause error) bool) bool {
+	ok, cancel := f.MarkCanceled(now, cause, apply)
+	if ok && cancel != nil {
 		cancel()
 	}
-	return true
+	return ok
 }
 
 // ClearCancel atomically removes and returns any stored cancel hook so the
@@ -118,24 +134,69 @@ func (r *Registry[T]) Put(id string, flow T, terminalInfo func(T) (bool, time.Ti
 	r.pruneLocked(terminalInfo)
 }
 
-// PutIf validates allow against the current flow map under the registry write
-// lock and, if allow returns nil, inserts flow and prunes excess terminal entries.
-func (r *Registry[T]) PutIf(
-	id string,
-	flow T,
-	allow func(flows map[string]T) error,
-	terminalInfo func(T) (bool, time.Time),
-) error {
+// PutPolicy configures atomic admission checks when registering a new flow.
+type PutPolicy[T any] struct {
+	MaxActive       int
+	Precheck        func() error
+	CountsTowardCap func(T) bool
+	OnAdmit         func(flows map[string]T)
+	TerminalInfo    func(T) (bool, time.Time)
+}
+
+// PutWithPolicy atomically validates policy.Precheck (if non-nil), enforces that
+// fewer than policy.MaxActive existing flows satisfy policy.CountsTowardCap
+// (returning ErrTooManyFlows otherwise), invokes policy.OnAdmit (if non-nil, e.g.
+// to mark superseded same-key flows canceled while holding the registry lock),
+// inserts flow under id, and prunes excess terminal entries.
+func (r *Registry[T]) PutWithPolicy(id string, flow T, policy PutPolicy[T]) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if allow != nil {
-		if err := allow(r.flows); err != nil {
+	if policy.Precheck != nil {
+		if err := policy.Precheck(); err != nil {
 			return err
 		}
 	}
+	if policy.MaxActive > 0 && policy.CountsTowardCap != nil {
+		active := 0
+		for _, existing := range r.flows {
+			if policy.CountsTowardCap(existing) {
+				active++
+			}
+		}
+		if active >= policy.MaxActive {
+			return ErrTooManyFlows
+		}
+	}
+	if policy.OnAdmit != nil {
+		policy.OnAdmit(r.flows)
+	}
 	r.flows[strings.TrimSpace(id)] = flow
-	r.pruneLocked(terminalInfo)
+	r.pruneLocked(policy.TerminalInfo)
 	return nil
+}
+
+// Count returns the number of registered flows satisfying pred.
+func (r *Registry[T]) Count(pred func(T) bool) int {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	count := 0
+	for _, v := range r.flows {
+		if pred(v) {
+			count++
+		}
+	}
+	return count
+}
+
+// CancelAll invokes cancelFn for every flow in a point-in-time snapshot without
+// holding the registry lock.
+func (r *Registry[T]) CancelAll(cancelFn func(T)) {
+	if cancelFn == nil {
+		return
+	}
+	for _, v := range r.Snapshot() {
+		cancelFn(v)
+	}
 }
 
 // Find returns the first registered flow satisfying pred.

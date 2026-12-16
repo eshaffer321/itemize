@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
@@ -26,7 +27,8 @@ type StatusHandler struct {
 
 // NewStatusHandler creates a status handler backed by offline SQLite queries
 // and offline subsystem readiness probes. When syncLazy is true (per-job client
-// resolution), sync_available requires both Monarch and LLM to be configured.
+// resolution), sync_available requires Monarch and LLM credentials plus valid
+// categorizer review-threshold and rule configuration.
 func NewStatusHandler(
 	repo storage.Repository,
 	cfg *config.Config,
@@ -78,7 +80,7 @@ func (h *StatusHandler) Get(w http.ResponseWriter, r *http.Request) {
 
 	monarchConfigured := h.isMonarchConfigured(r.Context())
 	llmConfigured := h.isLLMConfigured(r.Context())
-	syncAvailable := h.syncAvailable && (!h.syncLazy || (monarchConfigured && llmConfigured))
+	syncAvailable := h.syncAvailable && (!h.syncLazy || (monarchConfigured && llmConfigured && h.isSyncConfigValid()))
 
 	resp := dto.StatusResponse{
 		Provider:          report.Provider,
@@ -122,6 +124,15 @@ func (h *StatusHandler) isMonarchConfigured(ctx context.Context) bool {
 		return err == nil && c != nil
 	}
 	return false
+}
+
+func (h *StatusHandler) isSyncConfigValid() bool {
+	cfg := h.effectiveConfig()
+	if err := config.ValidateReviewThreshold(cfg.Categorizer.ReviewThreshold); err != nil {
+		return false
+	}
+	_, err := clients.CompileCategorizerRules(cfg.Categorizer.Rules)
+	return err == nil
 }
 
 func (h *StatusHandler) isLLMConfigured(ctx context.Context) bool {

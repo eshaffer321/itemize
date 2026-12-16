@@ -16,6 +16,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/application/flowtrack"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -280,6 +281,7 @@ func (f *failingActiveStore) SetActiveRecord(_ context.Context, _ credentials.Re
 }
 
 func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
+	testenv.Isolate(t)
 	t.Run("provider fixed ID receives distinct public flow IDs and delayed CancelFlow ignores later attempt", func(t *testing.T) {
 		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
 		svc.RegisterProvider(&fakeAuthProvider{
@@ -630,7 +632,7 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 	t.Run("terminal flows are pruned upon finishing without waiting for next StartLogin", func(t *testing.T) {
 		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
 		var seq atomic.Int32
-		for i := range maxConcurrentFlows {
+		for i := range flowtrack.DefaultMaxConcurrent {
 			name := fmt.Sprintf("prune-%d", i)
 			svc.RegisterProvider(&fakeAuthProvider{
 				name:        name,
@@ -655,15 +657,15 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 			_, err = f.Wait(t.Context())
 			require.NoError(t, err)
 		}
-		// Start maxConcurrentFlows pending flows across distinct providers so the
+		// Start flowtrack.DefaultMaxConcurrent pending flows across distinct providers so the
 		// registry exceeds DefaultMaxTerminal before any of them finish.
-		pending := make([]*PendingFlow, 0, maxConcurrentFlows)
-		for i := range maxConcurrentFlows {
+		pending := make([]*PendingFlow, 0, flowtrack.DefaultMaxConcurrent)
+		for i := range flowtrack.DefaultMaxConcurrent {
 			f, err := svc.StartLogin(t.Context(), fmt.Sprintf("prune-%d", i), LoginOptions{})
 			require.NoError(t, err)
 			pending = append(pending, f)
 		}
-		require.Equal(t, flowtrack.DefaultMaxTerminal+maxConcurrentFlows, len(svc.flows.Snapshot()))
+		require.Equal(t, flowtrack.DefaultMaxTerminal+flowtrack.DefaultMaxConcurrent, len(svc.flows.Snapshot()))
 		for _, f := range pending {
 			_, err := f.Wait(t.Context())
 			require.NoError(t, err)
@@ -1128,6 +1130,7 @@ func (b *syncSafeBuffer) String() string {
 }
 
 func TestService_FlowExtensionsAndSelectLocal(t *testing.T) {
+	testenv.Isolate(t)
 	t.Run("SelectLocal validates inputs, saves atomically, and handles cleanup error", func(t *testing.T) {
 		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
 		ctx := t.Context()
@@ -1539,6 +1542,98 @@ func TestService_FlowExtensionsAndSelectLocal(t *testing.T) {
 		snap, err := svc.FlowStatus(f.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "canceled", snap.State)
+	})
+
+	t.Run("Logout during StartLogin provider setup aborts registration and allows later start", func(t *testing.T) {
+		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
+		entered := make(chan struct{})
+		release := make(chan struct{})
+		var calls atomic.Int32
+		var firstCanceled atomic.Bool
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "racy",
+			displayName: "Racy",
+			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					close(entered)
+					<-release
+				}
+				return &PendingFlow{
+					AuthURL: "https://auth.example.com/racy",
+					Wait: func(wctx context.Context) (credentials.Record, error) {
+						<-wctx.Done()
+						return credentials.Record{}, wctx.Err()
+					},
+					Cancel: func() {
+						if n == 1 {
+							firstCanceled.Store(true)
+						}
+					},
+				}, nil
+			},
+		})
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := svc.StartLogin(t.Context(), "racy", LoginOptions{Timeout: time.Minute})
+			errCh <- err
+		}()
+		<-entered
+		require.NoError(t, svc.Logout(t.Context(), "racy"))
+		close(release)
+
+		require.ErrorIs(t, <-errCh, context.Canceled)
+		assert.True(t, firstCanceled.Load(), "aborted StartLogin must close its provider listener")
+
+		// A fresh StartLogin initiated after Logout returns succeeds normally.
+		f2, err := svc.StartLogin(t.Context(), "racy", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		require.NoError(t, svc.CancelFlow(f2.ID))
+	})
+
+	t.Run("live-flow exchange timeout stays failed while ErrFlowExpired marks expired", func(t *testing.T) {
+		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "exchangeto",
+			displayName: "ExchangeTO",
+			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL: "https://auth.example.com/ex",
+					Wait: func(context.Context) (credentials.Record, error) {
+						return credentials.Record{}, fmt.Errorf("code exchange failed: %w", context.DeadlineExceeded)
+					},
+				}, nil
+			},
+		})
+		fEx, err := svc.StartLogin(t.Context(), "exchangeto", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		_, err = fEx.Wait(t.Context())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		snapEx, err := svc.FlowStatus(fEx.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "failed", snapEx.State)
+		assert.Contains(t, snapEx.Error, "code exchange failed")
+
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "cbto",
+			displayName: "CBTO",
+			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL: "https://auth.example.com/cb",
+					Wait: func(context.Context) (credentials.Record, error) {
+						return credentials.Record{}, fmt.Errorf("%w: %w", ErrFlowExpired, context.DeadlineExceeded)
+					},
+				}, nil
+			},
+		})
+		fCB, err := svc.StartLogin(t.Context(), "cbto", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		_, err = fCB.Wait(t.Context())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		snapCB, err := svc.FlowStatus(fCB.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "expired", snapCB.State)
 	})
 }
 

@@ -89,8 +89,8 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 	t.Run("redacts multi-cookie headers, CSRF headers, quoted KV secrets, JSON credential fields, and embedded-@ URL userinfo", func(t *testing.T) {
 		in := "Cookie: session_id=abc123; _px3=\"pxsecret999\"; cf_clearance=cfsecret888\n" +
 			"Authorization: Bearer topsecret123; X-Api-Key: secretkey456; X-CSRFToken: csrfhdr777\n" +
-			`quoted session_id="qsession111" refresh_token='qrefresh222' password="hunter2" api-key=hkey333 ` +
-			`json {"access_token":"jsonaccess444","refresh_token":"jsonrefresh555","cookie":"jsoncookie666","authToken":"jsonauth777"} ` +
+			`quoted session_id="qsession111" refresh_token='qrefresh222' password="hunter2" api-key=hkey333 code_verifier=pkcekv888 code-verifier="pkcedash999" ` +
+			`json {"access_token":"jsonaccess444","refresh_token":"jsonrefresh555","cookie":"jsoncookie666","authToken":"jsonauth777","code_verifier":"pkcejson777"} ` +
 			"keys sk-proj-supersecret12345678 sk-ant-api03-secret987654 AIzaSySecretGeminiKey123456789 " +
 			"jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig12345 " +
 			"url https://myuser:pass@stillprivate@proxy.example.com/v1?ok=1"
@@ -107,6 +107,9 @@ func TestSanitizeDiagnosticText(t *testing.T) {
 			"qrefresh222",
 			"hunter2",
 			"hkey333",
+			"pkcekv888",
+			"pkcedash999",
+			"pkcejson777",
 			"jsonaccess444",
 			"jsonrefresh555",
 			"jsoncookie666",

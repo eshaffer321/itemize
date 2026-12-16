@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
@@ -228,13 +229,15 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 			providerFactory = deps.providerFactory(jobBaseLogger)
 		}
 
+		siwcRefresh := &openaiclient.SIWCRefreshState{}
 		syncOpts := []service.SyncServiceOption{
 			service.WithFixHintForError(targetFixHintForError(cfg)),
 			service.WithClientFactory(func() (*clients.Clients, error) {
 				return deps.initClients(cfg, clients.ClientOptions{
-					Cache:  catCache,
-					Logger: rootLogger,
-					Store:  credStore,
+					Cache:       catCache,
+					Logger:      rootLogger,
+					Store:       credStore,
+					SIWCRefresh: siwcRefresh,
 				})
 			}),
 		}

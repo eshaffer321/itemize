@@ -290,12 +290,13 @@ var backendSpecs = []BackendSpec{
 // so detection, construction, and multi-provider warnings use the exact same
 // records without TOCTOU races, and non-NotFound read errors are preserved.
 type storeSnapshot struct {
-	inner      credentials.Store
-	records    map[string]*credentials.Record
-	infos      map[string]credentials.StoreInfo
-	active     string
-	activeRead bool
-	firstErr   error
+	inner       credentials.Store
+	records     map[string]*credentials.Record
+	infos       map[string]credentials.StoreInfo
+	active      string
+	activeRead  bool
+	firstErr    error
+	siwcRefresh *openaiclient.SIWCRefreshState
 }
 
 func newStoreSnapshot(inner credentials.Store) *storeSnapshot {
@@ -588,10 +589,15 @@ func buildChatGPTBackendWithSource(cfg *config.Config, store credentials.Store, 
 		return nil, nil, "", errMissingKey(providerChatGPT)
 	}
 	model := resolveModelPrecedence(cfg, "CHATGPT_MODEL", cfg.ChatGPT.Model, rec.Model, categorizer.DefaultModel)
+	var refreshState *openaiclient.SIWCRefreshState
+	if snap, ok := store.(*storeSnapshot); ok {
+		refreshState = snap.siwcRefresh
+	}
 	raw := openaiclient.NewSIWCClient(openaiclient.SIWCOptions{
-		Store:  unwrapStore(store),
-		Model:  model,
-		Logger: logger,
+		Store:        unwrapStore(store),
+		RefreshState: refreshState,
+		Model:        model,
+		Logger:       logger,
 	})
 	return newChatDiagnosticBackend(providerChatGPT, model, raw, logger, true), nil, CredentialSourceAuthStore, nil
 }
@@ -806,6 +812,12 @@ func newLocalBackend(provider, defaultBaseURL, baseURLRaw, baseURLLabel, model s
 		return nil, fmt.Sprintf("enter a local model name for %s", provider), fmt.Errorf("%s requires a local model name", provider)
 	}
 	raw := openaiclient.NewClientWithBaseURL("", baseURL)
+	if parsed, err := url.Parse(baseURL); err == nil && httpsec.IsLoopbackHost(parsed.Hostname()) {
+		// Preserve the loopback and no-redirect boundary enforced during local
+		// discovery/selection so a keyless local server cannot redirect order
+		// categorization payloads off-host.
+		raw.SetHTTPClient(localprobe.NewLoopbackHTTPClient(raw.HTTPTimeout()))
+	}
 	return newChatDiagnosticBackend(provider, trimmedModel, raw, logger, false),
 		fmt.Sprintf("verify %s is running and serving model %q", baseURL, trimmedModel), nil
 }
@@ -1080,7 +1092,12 @@ func resolveBackendFromSpecsWithStore(specs []BackendSpec, cfg *config.Config, s
 		}, valErr
 	}
 
-	snap := newStoreSnapshot(store)
+	var snap *storeSnapshot
+	if existing, ok := store.(*storeSnapshot); ok {
+		snap = existing
+	} else {
+		snap = newStoreSnapshot(store)
+	}
 	var snapStore credentials.Store
 	if snap != nil {
 		snapStore = snap

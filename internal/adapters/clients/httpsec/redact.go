@@ -19,9 +19,9 @@ var (
 	// fully redacted while credential-free URLs stay intact.
 	diagURLUserinfoPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s?#]+)@`)
 	// JSON string fields whose keys name credentials or cookies.
-	diagJSONSecretPattern = regexp.MustCompile(`(?i)("[\w\-]*(?:session|auth|token|cookie|csrf|secret|password|api[-_]?key|ubid|at-main|x-main|thd_customer)[\w\-]*"\s*:\s*)"((?:\\.|[^"\\])*)"`)
+	diagJSONSecretPattern = regexp.MustCompile(`(?i)("[\w\-]*(?:session|auth|token|cookie|csrf|secret|password|api[-_]?key|code[-_]?verifier|ubid|at-main|x-main|thd_customer)[\w\-]*"\s*:\s*)"((?:\\.|[^"\\])*)"`)
 	// Unquoted or quoted key=value assignments for secrets, cookies, and tokens.
-	diagKVSecretPattern    = regexp.MustCompile(`(?i)\b([\w\-]*(?:session|auth|token|cookie|csrf|secret|password|api[-_]?key|ubid|at-main|x-main|thd_customer)[\w\-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s"'&,)]+))`)
+	diagKVSecretPattern    = regexp.MustCompile(`(?i)\b([\w\-]*(?:session|auth|token|cookie|csrf|secret|password|api[-_]?key|code[-_]?verifier|ubid|at-main|x-main|thd_customer)[\w\-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s"'&,)]+))`)
 	diagProviderKeyPattern = regexp.MustCompile(`\b(?:sk-(?:proj-|ant-|or-v1-)?[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{16,}|gh[po]_[A-Za-z0-9]{16,})\b`)
 	diagJWTPattern         = regexp.MustCompile(`\beyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}(?:\.[A-Za-z0-9_\-]+)?\b`)
 	// Require a path-start left boundary so URL paths like https://host/home/v1

@@ -616,8 +616,30 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		assert.Empty(t, res.NonCompletionModels)
 		assert.Equal(t, []string{"nomic-embed-text:latest", "llama3.2:3b"}, res.SelectableModels())
 		assert.False(t, res.IsKnownNonCompletionModel("nomic-embed-text:latest"))
+		assert.Equal(t, []string{"nomic-embed-text:latest"}, res.UnknownCapabilityModels)
+		assert.False(t, res.HasModelCapabilities("nomic-embed-text:latest"))
+		assert.False(t, res.HasModelCapabilities("nomic-embed-text"))
+		assert.True(t, res.HasModelCapabilities("llama3.2:3b"))
 		assert.Equal(t, "llama3.2:3b", res.RecommendedModel)
 		assert.True(t, res.CapabilitiesKnown)
+
+		// CheckCompletionModel skips probe for models with known completion capability,
+		// and probes when an individual model's capabilities are missing even if
+		// CapabilitiesKnown is true for the server.
+		var probed []string
+		probeFn := func(_ context.Context, _, model string, _ Options) ([]string, bool) {
+			probed = append(probed, model)
+			return []string{"embedding"}, true
+		}
+		ok, viaProbe := res.CheckCompletionModel(context.Background(), KindOllama, "http://127.0.0.1:11434/v1", "llama3.2:3b", Options{}, probeFn)
+		assert.True(t, ok)
+		assert.False(t, viaProbe)
+		assert.Empty(t, probed)
+
+		ok, viaProbe = res.CheckCompletionModel(context.Background(), KindOllama, "http://127.0.0.1:11434/v1", "nomic-embed-text", Options{}, probeFn)
+		assert.False(t, ok)
+		assert.True(t, viaProbe)
+		assert.Equal(t, []string{"nomic-embed-text"}, probed)
 	})
 
 	t.Run("unknown capabilities keep all models selectable", func(t *testing.T) {

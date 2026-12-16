@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -22,11 +21,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 )
 
-var (
-	authURLWithQueryPattern = regexp.MustCompile(`https?://[^\s"'<>)\]}]+\?[^\s"'<>)\]}]*`)
-	authCodeVerifierKV      = regexp.MustCompile(`(?i)\b(code_verifier)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'&,;)]+)`)
-	authCodeVerifierJSON    = regexp.MustCompile(`(?i)("code_verifier"\s*:\s*)"((?:\\.|[^"\\])*)"`)
-)
+var authURLWithQueryPattern = regexp.MustCompile(`https?://[^\s"'<>)\]}]+\?[^\s"'<>)\]}]*`)
 
 // AuthDeps supplies injectable I/O dependencies for AuthHandler.
 // Nil fields default to oauth.OpenBrowser, localprobe.Discover,
@@ -210,6 +205,8 @@ func (h *AuthHandler) Start(w http.ResponseWriter, r *http.Request) {
 			h.WriteError(w, http.StatusTooManyRequests, dto.TooManyRequestsError(err.Error()))
 		case errors.Is(err, context.Canceled) && baseCtx.Err() != nil:
 			h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("server is shutting down"))
+		case errors.Is(err, context.Canceled):
+			h.WriteError(w, http.StatusConflict, dto.ConflictError("auth flow was cancelled before starting"))
 		default:
 			h.logger.Error("failed to start auth flow", "provider", provider, "error", sanitizeAuthError(err))
 			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
@@ -225,7 +222,9 @@ func (h *AuthHandler) Start(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case credentials.IsFallbackCleanupError(waitErr):
 				h.logger.Warn("auth flow saved credential with fallback cleanup warning", "provider", provider, "flow_id", flow.ID)
-			case !errors.Is(waitErr, context.Canceled) && !errors.Is(waitErr, context.DeadlineExceeded):
+			case !errors.Is(waitErr, context.Canceled) &&
+				!errors.Is(waitErr, authsvc.ErrFlowExpired) &&
+				(!errors.Is(waitErr, context.DeadlineExceeded) || flowCtx.Err() == nil):
 				h.logger.Debug("auth flow ended with error", "provider", provider, "flow_id", flow.ID, "error", sanitizeAuthError(waitErr))
 			}
 		}
@@ -416,9 +415,9 @@ func (h *AuthHandler) SelectLocal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify the OpenAI-compatible <base_url>/models endpoint whenever the native
-	// probe targeted a different path (e.g., Ollama without /v1 or LM Studio with
-	// a trailing /models), so we never save a base_url that 404s on /chat/completions.
+	// Verify OpenAI-compatible <base_url>/models model-list compatibility whenever
+	// the native probe targeted a different path (e.g., Ollama without /v1 or
+	// LM Studio with a trailing /models).
 	compatProbeURL := strings.TrimRight(spec.BaseURL, "/") + "/models"
 	if compatProbeURL != spec.ProbeURL {
 		compatSrv := h.deps.ProbeLocal(r.Context(), localprobe.EndpointSpec{
@@ -451,19 +450,11 @@ func (h *AuthHandler) SelectLocal(w http.ResponseWriter, r *http.Request) {
 		))
 		return
 	}
-	if srv.IsKnownNonCompletionModel(model) {
+	if supported, _ := srv.CheckCompletionModel(r.Context(), kind, spec.BaseURL, model, localprobe.Options{}, h.deps.ProbeOllamaCapabilities); !supported {
 		h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(
 			fmt.Sprintf("model %q on %s does not support chat completion", model, spec.Name),
 		))
 		return
-	}
-	if kind == localprobe.KindOllama && !srv.CapabilitiesKnown {
-		if caps, capsOK := h.deps.ProbeOllamaCapabilities(r.Context(), spec.BaseURL, model, localprobe.Options{}); capsOK && !slices.Contains(caps, "completion") {
-			h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(
-				fmt.Sprintf("model %q on %s does not support chat completion", model, spec.Name),
-			))
-			return
-		}
 	}
 
 	cred, err := h.authService.SelectLocal(r.Context(), provider, spec.BaseURL, model)
@@ -558,7 +549,5 @@ func sanitizeAuthErrorString(s string) string {
 	out := authURLWithQueryPattern.ReplaceAllStringFunc(s, func(match string) string {
 		return httpsec.FormatEndpoint(match)
 	})
-	out = authCodeVerifierJSON.ReplaceAllString(out, `$1"[redacted]"`)
-	out = authCodeVerifierKV.ReplaceAllString(out, `$1=[redacted]`)
 	return httpsec.SanitizeDiagnosticText(out)
 }

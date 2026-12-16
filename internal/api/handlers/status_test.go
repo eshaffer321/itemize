@@ -242,5 +242,34 @@ func TestStatusHandler_Get(t *testing.T) {
 		require.NoError(t, json.NewDecoder(rec2.Body).Decode(&resp2))
 		assert.True(t, resp2.Subsystems.LLMConfigured)
 		assert.True(t, resp2.Subsystems.SyncAvailable)
+
+		// Invalid categorizer regex rule keeps sync_available false even when Monarch and LLM are ready.
+		badRuleCfg := &config.Config{
+			Categorizer: config.CategorizerConfig{
+				Rules: []config.CategorizationRule{{Regex: "[", Category: "Pets"}},
+			},
+		}
+		hBadRule := NewStatusHandler(repo, badRuleCfg, deps, nil, true, true)
+		recBadRule := httptest.NewRecorder()
+		hBadRule.Get(recBadRule, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		require.Equal(t, http.StatusOK, recBadRule.Code)
+		var respBadRule dto.StatusResponse
+		require.NoError(t, json.NewDecoder(recBadRule.Body).Decode(&respBadRule))
+		assert.True(t, respBadRule.Subsystems.MonarchConfigured)
+		assert.True(t, respBadRule.Subsystems.LLMConfigured)
+		assert.False(t, respBadRule.Subsystems.SyncAvailable)
+
+		// Out-of-range review_threshold also keeps sync_available false.
+		badThresh := 1.5
+		badThreshCfg := &config.Config{
+			Categorizer: config.CategorizerConfig{ReviewThreshold: &badThresh},
+		}
+		hBadThresh := NewStatusHandler(repo, badThreshCfg, deps, nil, true, true)
+		recBadThresh := httptest.NewRecorder()
+		hBadThresh.Get(recBadThresh, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		require.Equal(t, http.StatusOK, recBadThresh.Code)
+		var respBadThresh dto.StatusResponse
+		require.NoError(t, json.NewDecoder(recBadThresh.Body).Decode(&respBadThresh))
+		assert.False(t, respBadThresh.Subsystems.SyncAvailable)
 	})
 }

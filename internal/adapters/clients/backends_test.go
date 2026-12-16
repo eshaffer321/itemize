@@ -2167,4 +2167,32 @@ func TestSelectBackend_AgyCLI(t *testing.T) {
 		assert.Equal(t, "agy-cli", b.Info().Provider)
 		assert.Equal(t, "default", b.Info().Model)
 	})
+
+	t.Run("loopback local backend refuses redirects even without an API key", func(t *testing.T) {
+		testenv.Isolate(t)
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"data":[{"id":"llama3.2"}]}`))
+		}))
+		defer target.Close()
+
+		local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+r.URL.Path, http.StatusTemporaryRedirect)
+		}))
+		defer local.Close()
+
+		res, err := ResolveRecordBackend(credentials.Record{
+			Provider: credentials.ProviderOllama,
+			Kind:     credentials.KindLocal,
+			BaseURL:  local.URL + "/v1",
+			Model:    "llama3.2",
+		}, discardLogger())
+		require.NoError(t, err)
+		err = res.Backend.HealthCheck(t.Context())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "redirects are not allowed")
+		assert.Zero(t, targetHits.Load(), "redirect target must never be contacted by loopback local backend")
+	})
 }

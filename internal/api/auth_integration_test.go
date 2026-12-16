@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -54,22 +55,6 @@ func (b *syncSafeLogBuf) String() string {
 	return b.buf.String()
 }
 
-type noopWalmartProvider struct{}
-
-func (noopWalmartProvider) Name() string        { return "walmart" }
-func (noopWalmartProvider) DisplayName() string { return "Walmart" }
-func (noopWalmartProvider) FetchOrders(context.Context, providers.FetchOptions) (providers.FetchResult, error) {
-	return providers.FetchResult{}, nil
-}
-func (noopWalmartProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
-	return nil, nil
-}
-func (noopWalmartProvider) SupportsDeliveryTips() bool        { return false }
-func (noopWalmartProvider) SupportsRefunds() bool             { return false }
-func (noopWalmartProvider) SupportsBulkFetch() bool           { return true }
-func (noopWalmartProvider) GetRateLimit() time.Duration       { return 0 }
-func (noopWalmartProvider) HealthCheck(context.Context) error { return nil }
-
 func newTestFileStore(t *testing.T) (credentials.Store, string) {
 	t.Helper()
 	credPath := filepath.Join(t.TempDir(), "credentials.json")
@@ -94,7 +79,7 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 	var (
 		capturedVerifier string
 		verifierMu       sync.Mutex
-		keyChecks        atomic.Int32
+		chatCalls        atomic.Int32
 	)
 	oauthStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -117,19 +102,26 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
-			keyChecks.Add(1)
 			_, _ = w.Write([]byte(`{"data":{"is_free_tier":true}}`))
+		case "/chat/completions":
+			if r.Header.Get("Authorization") != "Bearer "+mintedAPIKey {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			chatCalls.Add(1)
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"{\"categorizations\":[{\"item_name\":\"Organic Milk\",\"category_id\":\"cat-1\",\"category_name\":\"Groceries\",\"confidence\":0.95}]}"}}]}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	t.Cleanup(oauthStub.Close)
 
+	today := time.Now().UTC().Truncate(24 * time.Hour)
 	monarchStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		if bytes.Contains(body, []byte("allTransactions")) {
-			_, _ = w.Write([]byte(`{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`))
+			_, _ = fmt.Fprintf(w, `{"data":{"allTransactions":{"totalCount":1,"results":[{"id":"tx-auth-1","amount":-18.00,"date":%q,"merchant":{"id":"m-costco","name":"Costco"}}]}}}`, today.Format("2006-01-02"))
 			return
 		}
 		_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"g-1","name":"Food","type":"expense"}}]}}`))
@@ -157,17 +149,25 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 	appCfg := &config.Config{
 		Storage: config.StorageConfig{DatabasePath: filepath.Join(t.TempDir(), "sync.db")},
 	}
-	var resolvedProviderMu sync.Mutex
-	var resolvedProvider string
-	var resolvedSource string
 	syncSvc := service.NewSyncService(
 		appCfg,
 		nil,
 		storage.NewMockRepository(),
 		logger,
 		map[string]service.ProviderFactory{
-			"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
-				return noopWalmartProvider{}, nil
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return &integrationProvider{
+					orders: []providers.Order{
+						integrationOrder{
+							id:    "CST-AUTH-1",
+							date:  today,
+							total: 18.00,
+							items: []providers.OrderItem{
+								integrationOrderItem{name: "Organic Milk", price: 18.00},
+							},
+						},
+					},
+				}, nil
 			},
 		},
 		service.WithClientFactory(func() (*clients.Clients, error) {
@@ -178,18 +178,6 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 			if cErr != nil {
 				return nil, cErr
 			}
-			// Verify the newly stored backend is active and accepts the minted key against oauthStub.
-			res, rErr := clients.ResolveBackendWithStore(appCfg, credStore, logger)
-			if rErr != nil {
-				return nil, rErr
-			}
-			if hErr := res.Backend.HealthCheck(context.Background()); hErr != nil {
-				return nil, hErr
-			}
-			resolvedProviderMu.Lock()
-			resolvedProvider = res.Backend.Info().Provider
-			resolvedSource = res.Source
-			resolvedProviderMu.Unlock()
 			c.Monarch = monarchClient
 			return c, nil
 		}),
@@ -241,7 +229,7 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 	assert.Empty(t, st.Credentials)
 
 	// 2. POST /api/sync -> 503 not_configured.
-	sync1, err := httpClient.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"walmart","dry_run":true}`))
+	sync1, err := httpClient.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"costco","dry_run":true}`))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusServiceUnavailable, sync1.StatusCode)
 	var syncErr dto.APIError
@@ -305,9 +293,8 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 	assert.Equal(t, clients.CredentialSourceAuthStore, st.EffectiveBackend.PrecedenceSource)
 	assert.Equal(t, "openrouter", st.EffectiveBackend.Provider)
 
-	// 5. POST /api/sync -> 202 and executes using newly stored backend without restart.
-	checksBeforeSync := keyChecks.Load()
-	sync2, err := httpClient.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"walmart","dry_run":true}`))
+	// 5. POST /api/sync -> 202 and categorizes the order via the newly stored OpenRouter backend without restart.
+	sync2, err := httpClient.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"costco","dry_run":true}`))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusAccepted, sync2.StatusCode)
 	var startSync dto.StartSyncResponse
@@ -322,11 +309,7 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 		var job dto.SyncJobResponse
 		return r.StatusCode == http.StatusOK && json.NewDecoder(r.Body).Decode(&job) == nil && job.Status == "completed"
 	}, 5*time.Second, 20*time.Millisecond)
-	resolvedProviderMu.Lock()
-	assert.Equal(t, "openrouter", resolvedProvider)
-	assert.Equal(t, clients.CredentialSourceAuthStore, resolvedSource)
-	resolvedProviderMu.Unlock()
-	assert.Greater(t, keyChecks.Load(), checksBeforeSync, "sync must have resolved the newly stored OpenRouter API key")
+	assert.Equal(t, int32(1), chatCalls.Load(), "sync job must execute its categorizer against oauthStub with the newly minted OpenRouter key")
 
 	// 6. DELETE /api/auth/openrouter -> 200; second DELETE -> 404; POST /api/sync -> 503 again.
 	del1Req, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/auth/openrouter", nil)
@@ -343,7 +326,7 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 	require.Equal(t, http.StatusNotFound, del2.StatusCode)
 	_ = recordBody(t, del2)
 
-	sync3, err := httpClient.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"walmart","dry_run":true}`))
+	sync3, err := httpClient.Post(ts.URL+"/api/sync", "application/json", strings.NewReader(`{"provider":"costco","dry_run":true}`))
 	require.NoError(t, err)
 	require.Equal(t, http.StatusServiceUnavailable, sync3.StatusCode)
 	require.NoError(t, json.Unmarshal(recordBody(t, sync3), &syncErr))
@@ -461,6 +444,23 @@ func TestAuthIntegration_RealTCPLoopbackDNSRebindingAndShutdown(t *testing.T) {
 	require.NoError(t, err)
 	_ = respRef.Body.Close()
 	assert.Equal(t, http.StatusForbidden, respRef.StatusCode)
+
+	// Cross-site Sec-Fetch-Site is rejected with 403 on DELETE and PUT as well.
+	for _, tc := range []struct {
+		method string
+		path   string
+	}{
+		{http.MethodDelete, "/api/auth/openrouter"},
+		{http.MethodPut, "/api/auth/status"},
+	} {
+		reqFS, rErr := http.NewRequest(tc.method, baseURL+tc.path, nil)
+		require.NoError(t, rErr)
+		reqFS.Header.Set("Sec-Fetch-Site", "cross-site")
+		respFS, dErr := client.Do(reqFS)
+		require.NoError(t, dErr)
+		_ = respFS.Body.Close()
+		assert.Equal(t, http.StatusForbidden, respFS.StatusCode, "%s %s cross-site", tc.method, tc.path)
+	}
 
 	// Non-loopback bind (0.0.0.0) always rejects /api/auth/* with 403 even with valid BearerToken or AllowInsecureRemote.
 	remoteCfg := api.Config{

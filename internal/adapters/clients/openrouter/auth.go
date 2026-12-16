@@ -147,6 +147,9 @@ func (p *AuthProvider) StartLogin(ctx context.Context, opts auth.LoginOptions) (
 					}
 					return credentials.Record{}, fmt.Errorf("OpenRouter sign-in failed (%s); %s", oauthErr.Error(), openRouterFallbackHint)
 				}
+				if errors.Is(waitErr, context.DeadlineExceeded) && waitCtx.Err() == nil {
+					return credentials.Record{}, fmt.Errorf("%w: %w", auth.ErrFlowExpired, waitErr)
+				}
 				return credentials.Record{}, waitErr
 			}
 

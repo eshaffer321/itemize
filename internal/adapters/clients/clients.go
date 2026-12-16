@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
+	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
@@ -171,6 +172,10 @@ type ClientOptions struct {
 	Cache  categorizer.Cache
 	Logger *slog.Logger
 	Store  credentials.Store
+	// SIWCRefresh is optionally shared across per-job calls using the same Store
+	// so ChatGPT SIWC refresh serialization and unpersisted rotated-token recovery
+	// survive across sync-job boundaries.
+	SIWCRefresh *openaiclient.SIWCRefreshState
 }
 
 // NewClientsWithOptions builds Monarch and categorizer clients with optional
@@ -198,7 +203,13 @@ func NewClientsWithOptions(cfg *config.Config, opts ClientOptions) (*Clients, er
 		return nil, err
 	}
 
-	backend, warnings, _, err := SelectBackendWithStore(cfg, store, logger)
+	resolveStore := store
+	if opts.SIWCRefresh != nil {
+		snap := newStoreSnapshot(store)
+		snap.siwcRefresh = opts.SIWCRefresh
+		resolveStore = snap
+	}
+	backend, warnings, _, err := SelectBackendWithStore(cfg, resolveStore, logger)
 	if err != nil {
 		return nil, err
 	}
