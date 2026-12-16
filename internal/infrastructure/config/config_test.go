@@ -539,6 +539,26 @@ func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
 		assert.Equal(t, []OwnerConfigEntry{
 			{Provider: "amazon", Account: "default", Owner: "MemberA"},
 		}, legacyOnly.ConfiguredOwners())
+
+		paddedCollision := &Config{}
+		paddedCollision.Providers.Amazon.AccountOwners = map[string]string{
+			"personal":  "MissingMember",
+			"personal ": "Shared",
+		}
+		paddedCollision.Providers.Target.AccountOwners = map[string]string{
+			"partner":  "MissingTarget",
+			"partner ": "Shared",
+			"":         "LegacyBlank",
+			"default":  "CanonicalDefault",
+		}
+		assert.Equal(t, "MissingMember", paddedCollision.ResolveOwner("amazon", "personal"))
+		assert.Equal(t, "MissingTarget", paddedCollision.ResolveOwner("target", "partner"))
+		assert.Equal(t, "CanonicalDefault", paddedCollision.ResolveOwner("target", ""))
+		assert.Equal(t, []OwnerConfigEntry{
+			{Provider: "amazon", Account: "personal", Owner: "MissingMember"},
+			{Provider: "target", Account: "default", Owner: "CanonicalDefault"},
+			{Provider: "target", Account: "partner", Owner: "MissingTarget"},
+		}, paddedCollision.ConfiguredOwners())
 	})
 }
 

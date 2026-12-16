@@ -466,6 +466,20 @@ func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
 		}
 	}()
 
+	// Wait until the writer goroutine holds PathMutex (proving it reached LockPath
+	// and is now waiting inside LockSidecar on the external lock).
+	waitForPathMutexContention := func() {
+		t.Helper()
+		mu := procguard.PathMutex(ownersPath)
+		require.Eventually(t, func() bool {
+			if mu.TryLock() {
+				mu.Unlock()
+				return false
+			}
+			return true
+		}, 2*time.Second, 5*time.Millisecond, "writer did not reach LockPath")
+	}
+
 	// Launch a Set mutation that will block waiting on the external file lock.
 	setDone := make(chan error, 1)
 	go func() {
@@ -473,8 +487,7 @@ func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
 		setDone <- setErr
 	}()
 
-	// Give the writer goroutine time to enter LockSidecar.
-	time.Sleep(40 * time.Millisecond)
+	waitForPathMutexContention()
 
 	// Snapshot readers must return immediately without blocking on the file lock.
 	readDone := make(chan string, 1)
@@ -522,7 +535,7 @@ func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
 		_, clearErr := svc.Clear("walmart")
 		clearDone <- clearErr
 	}()
-	time.Sleep(40 * time.Millisecond)
+	waitForPathMutexContention()
 
 	readClearDone := make(chan string, 1)
 	go func() {
