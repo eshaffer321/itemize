@@ -3069,7 +3069,12 @@ func TestSyncService_WithOwnerResolverAppliesLiveUpdates(t *testing.T) {
 	}
 
 	mClient := newServiceTestMonarchClient(t, nil)
-	svc := NewSyncService(&config.Config{}, &clients.Clients{Monarch: mClient}, storage.NewMockRepository(), testLogger(), map[string]ProviderFactory{
+	staticCfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Walmart: config.WalmartConfig{Owner: "StaticStartupOwner"},
+		},
+	}
+	svc := NewSyncService(staticCfg, &clients.Clients{Monarch: mClient}, storage.NewMockRepository(), testLogger(), map[string]ProviderFactory{
 		"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
 			return &syncTestProvider{name: "walmart", displayName: "Walmart"}, nil
 		},

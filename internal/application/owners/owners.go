@@ -142,7 +142,8 @@ func UserLabel(u *monarch.HouseholdUser) string {
 
 // ConfigValueForUser returns the friendliest config.yaml value for u among all
 // household users that round-trips back to u via Resolve without colliding with
-// "Shared" or any higher-priority tier (ID, Email, DisplayName).
+// "Shared", any higher-priority tier (ID, Email, DisplayName), or YAML env-var
+// expansion ($VAR / ${VAR}) on reload.
 func ConfigValueForUser(u *monarch.HouseholdUser, all []*monarch.HouseholdUser) string {
 	if u == nil {
 		return ""
@@ -150,7 +151,7 @@ func ConfigValueForUser(u *monarch.HouseholdUser, all []*monarch.HouseholdUser) 
 	targetID := strings.TrimSpace(u.ID)
 	hh := &monarch.Household{Users: all}
 	for _, candidate := range []string{strings.TrimSpace(u.DisplayName), strings.TrimSpace(u.Email)} {
-		if candidate == "" || strings.EqualFold(candidate, SharedOwnerValue) {
+		if candidate == "" || strings.EqualFold(candidate, SharedOwnerValue) || strings.Contains(candidate, "$") {
 			continue
 		}
 		res, err := Resolve(candidate, hh)
@@ -159,6 +160,40 @@ func ConfigValueForUser(u *monarch.HouseholdUser, all []*monarch.HouseholdUser) 
 		}
 	}
 	return targetID
+}
+
+// HouseholdMember is the normalized, selectable projection of one Monarch
+// household user shared by CLI menus and HTTP API responses.
+type HouseholdMember struct {
+	ID          string
+	Name        string
+	DisplayName string
+	Email       string
+	Label       string
+	ConfigValue string
+}
+
+// HouseholdMembers returns the normalized non-empty-ID members of hh with their
+// human-readable labels and canonical config values.
+func HouseholdMembers(hh *monarch.Household) []HouseholdMember {
+	if hh == nil || len(hh.Users) == 0 {
+		return []HouseholdMember{}
+	}
+	members := make([]HouseholdMember, 0, len(hh.Users))
+	for _, u := range hh.Users {
+		if u == nil || strings.TrimSpace(u.ID) == "" {
+			continue
+		}
+		members = append(members, HouseholdMember{
+			ID:          strings.TrimSpace(u.ID),
+			Name:        strings.TrimSpace(u.Name),
+			DisplayName: strings.TrimSpace(u.DisplayName),
+			Email:       strings.TrimSpace(u.Email),
+			Label:       UserLabel(u),
+			ConfigValue: ConfigValueForUser(u, hh.Users),
+		})
+	}
+	return members
 }
 
 // CanonicalConfigValue returns the canonical value to persist in owners.yaml

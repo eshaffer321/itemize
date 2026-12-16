@@ -12,42 +12,44 @@ import (
 // ProvidersHandler handles GET /api/providers requests.
 type ProvidersHandler struct {
 	*Base
-	cfg           *config.Config
-	discover      func(*config.Config) (targets.Discovery, error)
-	ownerResolver func(provider, account string) string
+	cfg          *config.Config
+	discover     func(*config.Config) (targets.Discovery, error)
+	effectiveCfg func() *config.Config
 }
 
 // NewProvidersHandler creates a providers handler backed by targets.Resolve.
-// When ownerResolver is non-nil it is used in place of cfg.ResolveOwner so live
-// /api/owners mutations are reflected without data races.
+// When effectiveCfg is non-nil and returns a non-nil *config.Config (for example
+// owners.Service.EffectiveConfig), it is used in place of static cfg so live
+// /api/owners mutations are reflected immediately.
 func NewProvidersHandler(
 	cfg *config.Config,
 	discover func(*config.Config) (targets.Discovery, error),
-	ownerResolver func(provider, account string) string,
+	effectiveCfg func() *config.Config,
 ) *ProvidersHandler {
 	return &ProvidersHandler{
-		Base:          &Base{},
-		cfg:           cfg,
-		discover:      discover,
-		ownerResolver: ownerResolver,
+		Base:         &Base{},
+		cfg:          cfg,
+		discover:     discover,
+		effectiveCfg: effectiveCfg,
 	}
 }
 
 // List handles GET /api/providers, returning all retail providers/accounts in
 // canonical targets.AllProviders order.
 func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
-	if h.discover == nil || h.cfg == nil {
+	cfg := resolveEffectiveConfig(h.cfg, h.effectiveCfg)
+	if h.discover == nil || cfg == nil {
 		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("provider discovery is not configured"))
 		return
 	}
 
-	disc, err := h.discover(h.cfg)
+	disc, err := h.discover(cfg)
 	if err != nil {
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
 
-	runnable, skipped, err := targets.Resolve(h.cfg, disc, targets.Filter{}, nil, nil)
+	runnable, skipped, err := targets.Resolve(cfg, disc, targets.Filter{}, nil, nil)
 	if err != nil {
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
@@ -65,10 +67,10 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 			if !t.Configured {
 				statusStr = "not_configured"
 				detail = httpsec.SanitizeDiagnosticText(t.UnconfiguredDetail)
-				fixHint = httpsec.SanitizeDiagnosticText(targets.FixCommand(t.Provider, t.Account, targets.FixCookieFile(h.cfg, t.Provider)))
+				fixHint = httpsec.SanitizeDiagnosticText(targets.FixCommand(t.Provider, t.Account, targets.FixCookieFile(cfg, t.Provider)))
 			}
-			entries = append(entries, h.buildProviderTarget(
-				t.Provider, t.Account, t.DisplayName, statusStr,
+			entries = append(entries, buildProviderTarget(
+				cfg, t.Provider, t.Account, t.DisplayName, statusStr,
 				t.Configured, t.LookbackDays, t.MaxOrders, detail, fixHint,
 			))
 		}
@@ -88,14 +90,14 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 				detail = string(s.Reason)
 			case targets.SkipNotConfigured:
 				statusStr = "not_configured"
-				fixHint = httpsec.SanitizeDiagnosticText(targets.FixCommand(s.Provider, s.Account, targets.FixCookieFile(h.cfg, s.Provider)))
+				fixHint = httpsec.SanitizeDiagnosticText(targets.FixCommand(s.Provider, s.Account, targets.FixCookieFile(cfg, s.Provider)))
 			default:
 				statusStr = "excluded"
 				detail = string(s.Reason)
 			}
-			lookbackDays, maxOrders := targets.ResolveLimits(h.cfg, s.Provider, nil, nil)
-			entries = append(entries, h.buildProviderTarget(
-				s.Provider, s.Account, s.DisplayName, statusStr,
+			lookbackDays, maxOrders := targets.ResolveLimits(cfg, s.Provider, nil, nil)
+			entries = append(entries, buildProviderTarget(
+				cfg, s.Provider, s.Account, s.DisplayName, statusStr,
 				configured, lookbackDays, maxOrders, detail, fixHint,
 			))
 		}
@@ -107,30 +109,25 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (h *ProvidersHandler) buildProviderTarget(
+func buildProviderTarget(
+	cfg *config.Config,
 	provider, account, displayName, statusStr string,
 	configured bool,
 	lookbackDays, maxOrders int,
 	detail, fixHint string,
 ) dto.ProviderTargetResponse {
-	var owner string
-	if h.ownerResolver != nil {
-		owner = h.ownerResolver(provider, account)
-	} else {
-		owner = h.cfg.ResolveOwner(provider, account)
-	}
 	return dto.ProviderTargetResponse{
 		Provider:         provider,
 		Account:          account,
 		Target:           targets.TargetKey(provider, account),
 		DisplayName:      displayName,
 		SupportsAccounts: targets.SupportsAccounts(provider),
-		Enabled:          targets.IsProviderEnabled(h.cfg, provider),
+		Enabled:          targets.IsProviderEnabled(cfg, provider),
 		Configured:       configured,
 		Status:           statusStr,
 		LookbackDays:     lookbackDays,
 		MaxOrders:        maxOrders,
-		Owner:            owner,
+		Owner:            cfg.ResolveOwner(provider, account),
 		Detail:           detail,
 		FixHint:          fixHint,
 	}

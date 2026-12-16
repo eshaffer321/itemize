@@ -227,16 +227,6 @@ func NormalizeProvider(provider string) string {
 	return strings.ToLower(strings.TrimSpace(provider))
 }
 
-func (s *SyncService) resolveOwner(provider, account string) string {
-	if s.ownerResolver != nil {
-		return s.ownerResolver(provider, account)
-	}
-	if s.cfg != nil {
-		return s.cfg.ResolveOwner(provider, account)
-	}
-	return ""
-}
-
 func (s *SyncService) log() *slog.Logger {
 	if s.logger != nil {
 		return s.logger
@@ -718,7 +708,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 
 	result, err := appsync.RunTargetOrchestration(ctx, target, nil, appsync.TargetRunConfig{
 		Config:         s.cfg,
-		OwnerResolver:  s.resolveOwner,
+		OwnerResolver:  s.ownerResolver,
 		Clients:        s.jobClientsFor(job.Request.NoCache),
 		Storage:        s.storage,
 		Logger:         s.jobSyncLogger(job.Request.Verbose),
@@ -848,7 +838,7 @@ func (s *SyncService) runMultiSyncJob(
 
 		return appsync.RunTargetOrchestration(tctx, target, claims, appsync.TargetRunConfig{
 			Config:         s.cfg,
-			OwnerResolver:  s.resolveOwner,
+			OwnerResolver:  s.ownerResolver,
 			Clients:        jobClients,
 			Storage:        s.storage,
 			Logger:         syncLogger,

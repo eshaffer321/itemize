@@ -140,6 +140,40 @@ func TestConfigValueForUser(t *testing.T) {
 		require.NoError(t, err, "user=%s val=%q", u.ID, val)
 		assert.Equal(t, u.ID, res.UserID, "ConfigValueForUser(%s) must round-trip back to the same user", u.ID)
 	}
+
+	// Candidates containing '$' are skipped so YAML env expansion on reload cannot rewrite them.
+	dollarUsers := []*monarch.HouseholdUser{
+		{ID: "u-dollar-1", DisplayName: "Family ${HOUSEHOLD_SUFFIX}", Email: "family@example.com"},
+		{ID: "u-dollar-2", DisplayName: "Family $HOUSEHOLD_SUFFIX", Email: "$USER@example.com"},
+	}
+	assert.Equal(t, "family@example.com", ConfigValueForUser(dollarUsers[0], dollarUsers))
+	assert.Equal(t, "u-dollar-2", ConfigValueForUser(dollarUsers[1], dollarUsers))
+}
+
+func TestHouseholdMembers(t *testing.T) {
+	assert.Empty(t, HouseholdMembers(nil))
+
+	hh := &monarch.Household{
+		ID:   "hh-1",
+		Name: "Shaffer Household",
+		Users: []*monarch.HouseholdUser{
+			nil,
+			{ID: "   ", DisplayName: "Blank"},
+			{ID: "u-1", Name: "Erick Shaffer", DisplayName: "Erick", Email: "erick@example.com"},
+			{ID: "u-2", DisplayName: "Family ${SUFFIX}", Email: "jane@example.com"},
+		},
+	}
+	members := HouseholdMembers(hh)
+	require.Len(t, members, 2)
+	assert.Equal(t, HouseholdMember{
+		ID:          "u-1",
+		Name:        "Erick Shaffer",
+		DisplayName: "Erick",
+		Email:       "erick@example.com",
+		Label:       "Erick (erick@example.com)",
+		ConfigValue: "Erick",
+	}, members[0])
+	assert.Equal(t, "jane@example.com", members[1].ConfigValue)
 }
 
 func TestCanonicalConfigValue(t *testing.T) {

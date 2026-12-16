@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -250,6 +251,7 @@ func TestCloneBaseOwners(t *testing.T) {
 	})
 
 	t.Run("LoadOrEnv_WithPath preserves pre-overlay base owners separately from owners.yaml", func(t *testing.T) {
+		testenv.Isolate(t)
 		dir := t.TempDir()
 		basePath := filepath.Join(dir, "config.yaml")
 		ownersPath := filepath.Join(dir, "owners.yaml")
@@ -318,4 +320,25 @@ func TestUpdateOwnersInFile_ConcurrentDistinctKeysPreserved(t *testing.T) {
 	assert.Equal(t, "Erick", loaded.ResolveOwner("homedepot", ""))
 	assert.Equal(t, "Jane", loaded.ResolveOwner("amazon", "wife"))
 	assert.Equal(t, "Shared", loaded.ResolveOwner("target", "default"))
+}
+
+func TestUpdateOwnersInFile_ValidatesExpandedOverlayBeforeReplace(t *testing.T) {
+	testenv.Isolate(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "owners.yaml")
+	t.Setenv("OWNER_ACCOUNT", "wife")
+
+	original := "providers:\n  amazon:\n    account_owners:\n      ${OWNER_ACCOUNT}: \"Erick\"\n"
+	require.NoError(t, os.WriteFile(path, []byte(original), 0600))
+
+	// Appending literal "wife" alongside "${OWNER_ACCOUNT}" (which expands to "wife")
+	// fails YAML overlay decode; the existing valid file must remain untouched.
+	_, err := UpdateAndMergeOwnersInFile(&Config{}, path, []OwnerUpdate{
+		{Provider: "amazon", Account: "wife", Owner: "Shared"},
+	})
+	require.Error(t, err)
+
+	after, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, original, string(after), "rejected update must not overwrite existing owners.yaml")
 }

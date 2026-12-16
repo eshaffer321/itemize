@@ -61,37 +61,7 @@ type OwnerUpdate struct {
 	Owner    string
 }
 
-type ownerDefaults struct {
-	walmart       string
-	costco        string
-	amazon        string
-	target        string
-	homedepot     string
-	amazonAccount map[string]string
-	targetAccount map[string]string
-}
-
-func snapshotProviderOwners(cfg *Config) *ownerDefaults {
-	if cfg == nil {
-		return nil
-	}
-	return &ownerDefaults{
-		walmart:       cfg.Providers.Walmart.Owner,
-		costco:        cfg.Providers.Costco.Owner,
-		amazon:        cfg.Providers.Amazon.Owner,
-		target:        cfg.Providers.Target.Owner,
-		homedepot:     cfg.Providers.HomeDepot.Owner,
-		amazonAccount: maps.Clone(cfg.Providers.Amazon.AccountOwners),
-		targetAccount: maps.Clone(cfg.Providers.Target.AccountOwners),
-	}
-}
-
-// CloneBaseOwners returns an isolated copy of c suitable for read-only target
-// discovery and owners.yaml overlay merging. When c was loaded via LoadOrEnv,
-// owner fields are restored to their pre-overlay config.yaml values so clearing
-// an entry from owners.yaml exposes any base config.yaml fallback. Owner maps
-// and account slices are deep-copied so callers never race with or mutate c.
-func (c *Config) CloneBaseOwners() *Config {
+func cloneConfig(c *Config) *Config {
 	if c == nil {
 		return &Config{}
 	}
@@ -99,19 +69,23 @@ func (c *Config) CloneBaseOwners() *Config {
 	cp.baseOwners = nil
 	cp.Providers.Amazon.Accounts = slices.Clone(c.Providers.Amazon.Accounts)
 	cp.Providers.Target.Accounts = slices.Clone(c.Providers.Target.Accounts)
-	if c.baseOwners != nil {
-		cp.Providers.Walmart.Owner = c.baseOwners.walmart
-		cp.Providers.Costco.Owner = c.baseOwners.costco
-		cp.Providers.Amazon.Owner = c.baseOwners.amazon
-		cp.Providers.Target.Owner = c.baseOwners.target
-		cp.Providers.HomeDepot.Owner = c.baseOwners.homedepot
-		cp.Providers.Amazon.AccountOwners = maps.Clone(c.baseOwners.amazonAccount)
-		cp.Providers.Target.AccountOwners = maps.Clone(c.baseOwners.targetAccount)
-	} else {
-		cp.Providers.Amazon.AccountOwners = maps.Clone(c.Providers.Amazon.AccountOwners)
-		cp.Providers.Target.AccountOwners = maps.Clone(c.Providers.Target.AccountOwners)
-	}
+	cp.Providers.Amazon.AccountOwners = maps.Clone(c.Providers.Amazon.AccountOwners)
+	cp.Providers.Target.AccountOwners = maps.Clone(c.Providers.Target.AccountOwners)
 	return &cp
+}
+
+// CloneBaseOwners returns an isolated copy of c suitable for read-only target
+// discovery and owners.yaml overlay merging. When c was loaded via LoadOrEnv,
+// provider fields are restored to their pre-overlay config.yaml values so
+// clearing an entry from owners.yaml exposes any base config.yaml fallback.
+// Owner maps and account slices are deep-copied so callers never race with or
+// mutate c.
+func (c *Config) CloneBaseOwners() *Config {
+	cp := cloneConfig(c)
+	if c != nil && c.baseOwners != nil {
+		cp.Providers = cloneConfig(c.baseOwners).Providers
+	}
+	return cp
 }
 
 // DefaultOwnersPath returns the path to the user's local owners mapping file
@@ -141,21 +115,36 @@ func MergeOwnersFromFile(cfg *Config, path string) error {
 		}
 		return fmt.Errorf("read owners file %s: %w", cleanPath, err)
 	}
+	overlay, err := parseOwnersOverlayBytes(cleanPath, data)
+	if err != nil {
+		return err
+	}
+	applyOwnersOverlay(cfg, overlay)
+	return nil
+}
+
+func parseOwnersOverlayBytes(cleanPath string, data []byte) (*Config, error) {
 	if len(bytes.TrimSpace(data)) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	var doc yaml.Node
 	if err := yaml.Unmarshal(data, &doc); err != nil {
-		return fmt.Errorf("parse owners file %s: %w", cleanPath, err)
+		return nil, fmt.Errorf("parse owners file %s: %w", cleanPath, err)
 	}
 	expandYAMLNodeEnv(&doc)
 
 	var overlay Config
 	if err := doc.Decode(&overlay); err != nil {
-		return fmt.Errorf("decode owners file %s: %w", cleanPath, err)
+		return nil, fmt.Errorf("decode owners file %s: %w", cleanPath, err)
 	}
+	return &overlay, nil
+}
 
+func applyOwnersOverlay(cfg, overlay *Config) {
+	if cfg == nil || overlay == nil {
+		return
+	}
 	if v := strings.TrimSpace(overlay.Providers.Walmart.Owner); v != "" {
 		cfg.Providers.Walmart.Owner = v
 	}
@@ -173,7 +162,6 @@ func MergeOwnersFromFile(cfg *Config, path string) error {
 	}
 	cfg.Providers.Amazon.AccountOwners = mergeOwnerMap(cfg.Providers.Amazon.AccountOwners, overlay.Providers.Amazon.AccountOwners)
 	cfg.Providers.Target.AccountOwners = mergeOwnerMap(cfg.Providers.Target.AccountOwners, overlay.Providers.Target.AccountOwners)
-	return nil
 }
 
 func mergeOwnerMap(dst, src map[string]string) map[string]string {
@@ -195,22 +183,47 @@ func mergeOwnerMap(dst, src map[string]string) map[string]string {
 
 // UpdateOwnersInFile updates provider and per-account Monarch owner mappings in
 // a YAML config file while preserving existing comments, formatting, key order,
-// and unexpanded ${ENV_VAR} placeholders.
+// and unexpanded ${ENV_VAR} placeholders. The edited YAML is validated against
+// the env-expanding overlay decoder before atomically replacing path.
 func UpdateOwnersInFile(path string, updates []OwnerUpdate) error {
+	_, err := updateOwnersInFile(path, updates)
+	return err
+}
+
+// UpdateAndMergeOwnersInFile atomically updates path under its advisory file
+// lock, validates the edited YAML before renaming, and returns an isolated copy
+// of base with the newly persisted overlay applied.
+func UpdateAndMergeOwnersInFile(base *Config, path string, updates []OwnerUpdate) (*Config, error) {
+	overlay, err := updateOwnersInFile(path, updates)
+	if err != nil {
+		return nil, err
+	}
+	next := base.CloneBaseOwners()
+	if overlay != nil {
+		applyOwnersOverlay(next, overlay)
+	} else if strings.TrimSpace(path) != "" {
+		if err := MergeOwnersFromFile(next, path); err != nil {
+			return nil, err
+		}
+	}
+	return next, nil
+}
+
+func updateOwnersInFile(path string, updates []OwnerUpdate) (*Config, error) {
 	if len(updates) == 0 {
-		return nil
+		return nil, nil
 	}
 	cleanPath, err := validateEditableConfigPath(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if info, statErr := os.Stat(cleanPath); statErr == nil && info.IsDir() {
-		return fmt.Errorf("config path must be a file")
+		return nil, fmt.Errorf("config path must be a file")
 	}
 
 	unlock, err := lockOwnersFile(cleanPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer unlock()
 
@@ -220,7 +233,7 @@ func UpdateOwnersInFile(path string, updates []OwnerUpdate) error {
 	info, statErr := os.Stat(cleanPath)
 	if statErr == nil {
 		if info.IsDir() {
-			return fmt.Errorf("config path must be a file")
+			return nil, fmt.Errorf("config path must be a file")
 		}
 		perm = info.Mode().Perm()
 		if perm == 0 {
@@ -228,21 +241,21 @@ func UpdateOwnersInFile(path string, updates []OwnerUpdate) error {
 		}
 		data, readErr := os.ReadFile(cleanPath)
 		if readErr != nil {
-			return fmt.Errorf("read config %s: %w", cleanPath, readErr)
+			return nil, fmt.Errorf("read config %s: %w", cleanPath, readErr)
 		}
 		if len(bytes.TrimSpace(data)) > 0 {
 			if err := yaml.Unmarshal(data, &doc); err != nil {
-				return fmt.Errorf("parse config %s: %w", cleanPath, err)
+				return nil, fmt.Errorf("parse config %s: %w", cleanPath, err)
 			}
 		}
 	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return fmt.Errorf("stat config %s: %w", cleanPath, statErr)
+		return nil, fmt.Errorf("stat config %s: %w", cleanPath, statErr)
 	}
 
 	root := ensureDocumentMapping(&doc)
 	for _, u := range updates {
 		if err := applyOwnerUpdate(root, u); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
@@ -250,13 +263,23 @@ func UpdateOwnersInFile(path string, updates []OwnerUpdate) error {
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)
 	if err := enc.Encode(&doc); err != nil {
-		return fmt.Errorf("encode config %s: %w", cleanPath, err)
+		return nil, fmt.Errorf("encode config %s: %w", cleanPath, err)
 	}
 	if err := enc.Close(); err != nil {
-		return fmt.Errorf("finalize config %s: %w", cleanPath, err)
+		return nil, fmt.Errorf("finalize config %s: %w", cleanPath, err)
 	}
 
-	return writeFileAtomic(cleanPath, buf.Bytes(), perm)
+	// Validate the edited document through the same env-expanding decoder used
+	// on load before atomically replacing the file on disk.
+	overlay, err := parseOwnersOverlayBytes(cleanPath, buf.Bytes())
+	if err != nil {
+		return nil, err
+	}
+
+	if err := writeFileAtomic(cleanPath, buf.Bytes(), perm); err != nil {
+		return nil, err
+	}
+	return overlay, nil
 }
 
 func validateEditableConfigPath(path string) (string, error) {

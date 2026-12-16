@@ -44,7 +44,7 @@ type Config struct {
 	LoadWarning    string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse or had non-fatal warnings
 	LoadError      error               `yaml:"-"` // Populated when config.yaml existed on disk but failed to read or parse
 	FromConfigFile bool                `yaml:"-"` // True when loaded from a YAML file on disk
-	baseOwners     *ownerDefaults      // Pre-overlay provider/account owners captured before MergeOwnersFromFile in LoadOrEnv
+	baseOwners     *Config             // Pre-overlay config snapshot captured before MergeOwnersFromFile in LoadOrEnv
 }
 
 // StorageConfig holds database configuration
@@ -696,7 +696,7 @@ func mergeDefaultOwnersOverlay(cfg *Config) {
 	if cfg == nil {
 		return
 	}
-	cfg.baseOwners = snapshotProviderOwners(cfg)
+	cfg.baseOwners = cloneConfig(cfg)
 	ownersPath, err := DefaultOwnersPath()
 	if err != nil || ownersPath == "" {
 		return

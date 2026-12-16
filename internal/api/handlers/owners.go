@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -63,18 +64,16 @@ func (h *OwnersHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	members := make([]dto.HouseholdMemberResponse, 0, len(hh.Users))
-	for _, u := range hh.Users {
-		if u == nil || strings.TrimSpace(u.ID) == "" {
-			continue
-		}
+	rawMembers := owners.HouseholdMembers(hh)
+	members := make([]dto.HouseholdMemberResponse, 0, len(rawMembers))
+	for _, m := range rawMembers {
 		members = append(members, dto.HouseholdMemberResponse{
-			ID:          strings.TrimSpace(u.ID),
-			Name:        strings.TrimSpace(u.Name),
-			DisplayName: strings.TrimSpace(u.DisplayName),
-			Email:       strings.TrimSpace(u.Email),
-			Label:       owners.UserLabel(u),
-			ConfigValue: owners.ConfigValueForUser(u, hh.Users),
+			ID:          m.ID,
+			Name:        m.Name,
+			DisplayName: m.DisplayName,
+			Email:       m.Email,
+			Label:       m.Label,
+			ConfigValue: m.ConfigValue,
 		})
 	}
 
@@ -126,32 +125,25 @@ func (h *OwnersHandler) Set(w http.ResponseWriter, r *http.Request) {
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid target encoding"))
 		return
 	}
-	if _, err := owners.ParseTarget(target); err != nil {
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(err.Error()))
-		return
-	}
 
-	ownerInput := strings.TrimSpace(req.Owner)
-	if ownerInput == "" {
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(owners.ErrEmptyOwner.Error()))
-		return
-	}
-
-	var hh *monarch.Household
-	if !strings.EqualFold(ownerInput, owners.SharedOwnerValue) {
+	var fetchHandled bool
+	res, err := h.ownersService.SetWithHousehold(r.Context(), target, req.Owner, func(ctx context.Context) (*monarch.Household, error) {
 		mClient, ok := h.resolveMonarchClient(w, h.monarchProvider)
 		if !ok {
-			return
+			fetchHandled = true
+			return nil, errors.New("monarch unavailable")
 		}
-		var err error
-		hh, err = clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}).GetHousehold(r.Context())
-		if err != nil {
-			h.writeMonarchError(w, err, "failed to fetch Monarch household")
-			return
+		hh, hhErr := clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}).GetHousehold(ctx)
+		if hhErr != nil {
+			h.writeMonarchError(w, hhErr, "failed to fetch Monarch household")
+			fetchHandled = true
+			return nil, hhErr
 		}
+		return hh, nil
+	})
+	if fetchHandled {
+		return
 	}
-
-	res, err := h.ownersService.Set(target, ownerInput, hh)
 	if err != nil {
 		switch {
 		case errors.Is(err, owners.ErrInvalidTarget),

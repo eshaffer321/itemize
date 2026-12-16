@@ -9,6 +9,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -63,6 +64,7 @@ func TestParseTarget(t *testing.T) {
 }
 
 func TestService_ListSetClearAndFallback(t *testing.T) {
+	testenv.Isolate(t)
 	dir := t.TempDir()
 	basePath := filepath.Join(dir, "config.yaml")
 	ownersPath := filepath.Join(dir, "owners.yaml")
@@ -346,4 +348,63 @@ func TestService_ConcurrentSetClearListResolve(t *testing.T) {
 	diskCfg, err := config.Load(ownersPath)
 	require.NoError(t, err)
 	assert.Equal(t, "Erick", diskCfg.ResolveOwner("amazon", "personal"))
+}
+
+func TestService_AmazonAccountNameRowMatchesMutationKey(t *testing.T) {
+	dir := t.TempDir()
+	ownersPath := filepath.Join(dir, "owners.yaml")
+
+	baseCfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Amazon: config.AmazonConfig{
+				AccountName:   "wife",
+				Accounts:      []string{"default"},
+				AccountOwners: map[string]string{"wife": "Erick"},
+			},
+		},
+	}
+	// Only the unnamed cookie ("") exists, which targets.Resolve aliases from accounts:[default].
+	svc, err := NewService(baseCfg, ownersPath, func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{AmazonAccounts: []string{""}}, nil
+	})
+	require.NoError(t, err)
+
+	rows, err := svc.List(testHousehold())
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "amazon:wife", rows[0].Target)
+	assert.Equal(t, "wife", rows[0].Account)
+	assert.Equal(t, "Erick", rows[0].ConfiguredOwner)
+
+	// Mutating the returned target key immediately updates the displayed owner on the next List.
+	_, err = svc.Set(rows[0].Target, SharedOwnerValue, nil)
+	require.NoError(t, err)
+
+	updated, err := svc.List(testHousehold())
+	require.NoError(t, err)
+	require.Len(t, updated, 1)
+	assert.Equal(t, "amazon:wife", updated[0].Target)
+	assert.Equal(t, SharedOwnerValue, updated[0].ConfiguredOwner)
+}
+
+func TestService_SetRejectsEnvKeyCollisionWithoutCorruptingFile(t *testing.T) {
+	testenv.Isolate(t)
+	dir := t.TempDir()
+	ownersPath := filepath.Join(dir, "owners.yaml")
+	t.Setenv("OWNER_ACCOUNT", "wife")
+
+	original := "providers:\n  amazon:\n    account_owners:\n      ${OWNER_ACCOUNT}: \"Erick\"\n"
+	require.NoError(t, os.WriteFile(ownersPath, []byte(original), 0600))
+
+	svc, err := NewService(&config.Config{}, ownersPath, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", "wife"))
+
+	_, err = svc.Set("amazon:wife", SharedOwnerValue, nil)
+	require.Error(t, err)
+	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", "wife"), "live snapshot must stay unchanged on rejected update")
+
+	after, readErr := os.ReadFile(ownersPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, original, string(after), "owners.yaml must remain valid and unmodified")
 }

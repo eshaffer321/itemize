@@ -188,25 +188,23 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 
 	// Non-interactive direct form: `itemize owners set <target> <owner>`
 	if len(posArgs) == 2 {
-		if _, err := owners.ParseTarget(posArgs[0]); err != nil {
-			return asUsageError(fmt.Errorf("owners set: %w", err))
-		}
-		ownerInput := strings.TrimSpace(posArgs[1])
-		if ownerInput == "" {
-			return asUsageError(fmt.Errorf("owners set: %w", owners.ErrEmptyOwner))
-		}
-		var hh *monarch.Household
-		if !strings.EqualFold(ownerInput, owners.SharedOwnerValue) {
+		var householdErr error
+		res, err := svc.SetWithHousehold(ctx, posArgs[0], posArgs[1], func(hctx context.Context) (*monarch.Household, error) {
 			if deps.GetHousehold == nil {
-				return fmt.Errorf("owners: Monarch household fetcher not configured")
+				householdErr = fmt.Errorf("owners: Monarch household fetcher not configured")
+				return nil, householdErr
 			}
-			hh, err = deps.GetHousehold(ctx, cfg)
-			if err != nil {
-				return fmt.Errorf("owners: failed to fetch Monarch household: %w", err)
+			hh, hhErr := deps.GetHousehold(hctx, cfg)
+			if hhErr != nil {
+				householdErr = fmt.Errorf("owners: failed to fetch Monarch household: %w", hhErr)
+				return nil, householdErr
 			}
-		}
-		res, err := svc.Set(posArgs[0], ownerInput, hh)
+			return hh, nil
+		})
 		if err != nil {
+			if householdErr != nil {
+				return householdErr
+			}
 			if errors.Is(err, owners.ErrInvalidTarget) || errors.Is(err, owners.ErrEmptyOwner) {
 				return asUsageError(fmt.Errorf("owners set: %w", err))
 			}
@@ -427,17 +425,13 @@ type ownerMenuChoice struct {
 }
 
 func buildOwnerMenuChoices(hh *monarch.Household) []ownerMenuChoice {
-	var choices []ownerMenuChoice
-	if hh != nil {
-		for _, u := range hh.Users {
-			if u == nil || strings.TrimSpace(u.ID) == "" {
-				continue
-			}
-			choices = append(choices, ownerMenuChoice{
-				Label:       owners.UserLabel(u),
-				ConfigValue: owners.ConfigValueForUser(u, hh.Users),
-			})
-		}
+	members := owners.HouseholdMembers(hh)
+	choices := make([]ownerMenuChoice, 0, len(members)+1)
+	for _, m := range members {
+		choices = append(choices, ownerMenuChoice{
+			Label:       m.Label,
+			ConfigValue: m.ConfigValue,
+		})
 	}
 	choices = append(choices, ownerMenuChoice{
 		Label:       owners.SharedOwnerValue,

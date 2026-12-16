@@ -241,18 +241,20 @@ func TestProvidersHandler_List(t *testing.T) {
 		}
 	})
 
-	t.Run("ownerResolver overrides static config owners", func(t *testing.T) {
+	t.Run("effectiveCfg overrides static config owners", func(t *testing.T) {
 		cfg := &config.Config{
 			Providers: config.ProvidersConfig{
 				Walmart: config.WalmartConfig{Owner: "OldOwner"},
 			},
 		}
+		liveCfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Walmart: config.WalmartConfig{Owner: "LiveOwner"},
+			},
+		}
 		disc := targets.Discovery{HasWalmart: true}
-		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, func(provider, account string) string {
-			if provider == targets.ProviderWalmart {
-				return "LiveOwner"
-			}
-			return ""
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, func() *config.Config {
+			return liveCfg
 		})
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))

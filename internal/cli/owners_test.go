@@ -11,6 +11,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -177,4 +178,18 @@ func TestRunOwnersSet_InteractiveWizardAndNonTTY(t *testing.T) {
 	loadedAfterQuit, err := config.Load(ownersPath)
 	require.NoError(t, err)
 	assert.Equal(t, "", loadedAfterQuit.ResolveOwner("costco", ""), "quit must not save earlier prompt selections")
+}
+
+func TestRunOwnersList_DefaultPathLoadWarning(t *testing.T) {
+	testenv.Isolate(t)
+	dir := t.TempDir()
+	badOwners := filepath.Join(dir, "owners.yaml")
+	require.NoError(t, os.WriteFile(badOwners, []byte("providers:\n  amazon: [unclosed\n"), 0600))
+	t.Setenv("ITEMIZE_OWNERS_FILE", badOwners)
+
+	deps := testOwnersDeps(nil, badOwners)
+	var out bytes.Buffer
+	err := RunOwnersCommand(context.Background(), deps, nil, strings.NewReader(""), &out)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "parse owners file")
 }

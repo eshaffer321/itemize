@@ -79,12 +79,7 @@ func (h *DoctorHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg := h.cfg
-	if h.effectiveCfg != nil {
-		if live := h.effectiveCfg(); live != nil {
-			cfg = live
-		}
-	}
+	cfg := resolveEffectiveConfig(h.cfg, h.effectiveCfg)
 	if cfg == nil {
 		cfg = &config.Config{}
 	}

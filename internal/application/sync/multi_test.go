@@ -503,14 +503,18 @@ func TestRunTargetOrchestration(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "", singleOpts.Account)
 
-		// OwnerResolver overrides static cfg.ResolveOwner when supplied.
+		// OwnerResolver overrides a distinct non-empty static cfg.ResolveOwner when supplied,
+		// including when the live resolver returns an empty owner.
+		staticCfg := &config.Config{}
+		staticCfg.Providers.Amazon.AccountOwners = map[string]string{"wife": "Erick"}
+
 		var resolvedBeforeOwner string
 		resOverride, err := RunTargetOrchestration(
 			context.Background(),
 			targets.Target{Provider: targets.ProviderAmazon, Account: "wife", LookbackDays: 7, Configured: true},
 			nil,
 			TargetRunConfig{
-				Config: cfg,
+				Config: staticCfg,
 				OwnerResolver: func(provider, account string) string {
 					if provider == targets.ProviderAmazon && account == "wife" {
 						return "Shared"
@@ -533,6 +537,33 @@ func TestRunTargetOrchestration(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Shared", resolvedBeforeOwner)
 		assert.Equal(t, "Shared", resOverride.FetchSummary.Owner)
+
+		var clearedBeforeOwner string
+		resCleared, err := RunTargetOrchestration(
+			context.Background(),
+			targets.Target{Provider: targets.ProviderAmazon, Account: "wife", LookbackDays: 7, Configured: true},
+			nil,
+			TargetRunConfig{
+				Config: staticCfg,
+				OwnerResolver: func(string, string) string {
+					return ""
+				},
+				Clients: sharedClients,
+				Storage: storage.NewMockRepository(),
+				Logger:  slog.New(slog.DiscardHandler),
+				Account: "wife",
+				DryRun:  true,
+				CreateProvider: func(_ context.Context, _ targets.Target, _ string) (providers.OrderProvider, error) {
+					return &integProvider{name: "amazon", display: "Amazon"}, nil
+				},
+				BeforeRun: func(_ providers.OrderProvider, owner string) {
+					clearedBeforeOwner = owner
+				},
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "", clearedBeforeOwner)
+		assert.Equal(t, "", resCleared.FetchSummary.Owner)
 	})
 
 	t.Run("PreflightSummary.HasData, TargetRunResult.OK, and MultiRunResult.TotalAllSkipped", func(t *testing.T) {

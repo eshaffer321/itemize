@@ -1,6 +1,7 @@
 package owners
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -121,24 +122,29 @@ func ParseTarget(specStr string) (TargetSpec, error) {
 		return TargetSpec{}, fmt.Errorf("%w: expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", ErrInvalidTarget, specStr)
 	}
 	spec := specs[0]
-	if !spec.HasAccount {
-		display := targets.ProviderTitle(spec.Name)
-		if spec.Name == targets.ProviderAmazon || spec.Name == targets.ProviderTarget {
-			display += " (default fallback)"
-		}
-		return TargetSpec{
-			Provider:    spec.Name,
-			Account:     "",
-			Target:      spec.Name,
-			DisplayName: display,
-		}, nil
+	account := ""
+	key := spec.Name
+	if spec.HasAccount {
+		account = spec.Account
+		key = spec.Name + ":" + spec.Account
 	}
 	return TargetSpec{
 		Provider:    spec.Name,
-		Account:     spec.Account,
-		Target:      spec.Name + ":" + spec.Account,
-		DisplayName: targets.FormatDisplayName(spec.Name, spec.Account),
+		Account:     account,
+		Target:      key,
+		DisplayName: targetDisplayName(spec.Name, account),
 	}, nil
+}
+
+func targetDisplayName(provider, account string) string {
+	if account != "" {
+		return targets.FormatDisplayName(provider, account)
+	}
+	title := targets.ProviderTitle(provider)
+	if provider == targets.ProviderAmazon || provider == targets.ProviderTarget {
+		return title + " (default fallback)"
+	}
+	return title
 }
 
 func (s *Service) effectiveSnapshot() *config.Config {
@@ -211,7 +217,10 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 	seen := make(map[string]bool)
 
 	for _, t := range runnable {
-		cfgAcct := t.DisplayAccount()
+		cfgAcct := config.ResolveDefaultAccount(eff, t.Provider, t.Account)
+		if cfgAcct == "" {
+			cfgAcct = t.DisplayAccount()
+		}
 		key := t.Provider
 		if cfgAcct != "" {
 			key = t.Provider + ":" + cfgAcct
@@ -225,7 +234,7 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 			Account:         cfgAcct,
 			Target:          key,
 			DisplayName:     targets.FormatDisplayName(t.Provider, cfgAcct),
-			ConfiguredOwner: eff.ResolveOwner(t.Provider, t.Account),
+			ConfiguredOwner: eff.ResolveOwner(t.Provider, cfgAcct),
 			Status:          StatusUnset,
 		})
 	}
@@ -234,12 +243,8 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 	extraByKey := make(map[string]TargetMapping)
 	for _, entry := range eff.ConfiguredOwners() {
 		key := entry.Provider
-		display := targets.ProviderTitle(entry.Provider)
 		if entry.Account != "" {
 			key = entry.Provider + ":" + entry.Account
-			display = targets.FormatDisplayName(entry.Provider, entry.Account)
-		} else if entry.Provider == targets.ProviderAmazon || entry.Provider == targets.ProviderTarget {
-			display = targets.ProviderTitle(entry.Provider) + " (default fallback)"
 		}
 		if seen[key] {
 			continue
@@ -250,7 +255,7 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 			Provider:        entry.Provider,
 			Account:         entry.Account,
 			Target:          key,
-			DisplayName:     display,
+			DisplayName:     targetDisplayName(entry.Provider, entry.Account),
 			ConfiguredOwner: entry.Owner,
 			Status:          StatusUnset,
 		}
@@ -291,6 +296,19 @@ func (s *Service) List(hh *monarch.Household) ([]TargetMapping, error) {
 // household lookup), persists the canonical config value to owners.yaml, and
 // atomically refreshes the in-memory overlay under Lock.
 func (s *Service) Set(targetSpec, ownerInput string, hh *monarch.Household) (SetResult, error) {
+	return s.SetWithHousehold(context.Background(), targetSpec, ownerInput, func(context.Context) (*monarch.Household, error) {
+		return hh, nil
+	})
+}
+
+// SetWithHousehold validates targetSpec and ownerInput upfront, lazily invokes
+// fetchHousehold only for non-"Shared" values, persists the canonical value to
+// owners.yaml, and refreshes the in-memory overlay under Lock.
+func (s *Service) SetWithHousehold(
+	ctx context.Context,
+	targetSpec, ownerInput string,
+	fetchHousehold func(context.Context) (*monarch.Household, error),
+) (SetResult, error) {
 	spec, err := ParseTarget(targetSpec)
 	if err != nil {
 		return SetResult{}, err
@@ -299,6 +317,15 @@ func (s *Service) Set(targetSpec, ownerInput string, hh *monarch.Household) (Set
 	if trimmedOwner == "" {
 		return SetResult{}, ErrEmptyOwner
 	}
+
+	var hh *monarch.Household
+	if !strings.EqualFold(trimmedOwner, SharedOwnerValue) && fetchHousehold != nil {
+		hh, err = fetchHousehold(ctx)
+		if err != nil {
+			return SetResult{}, err
+		}
+	}
+
 	resolved, err := Resolve(trimmedOwner, hh)
 	if err != nil {
 		return SetResult{}, err
@@ -365,10 +392,7 @@ func (s *Service) ApplyUpdates(updates []config.OwnerUpdate) error {
 }
 
 func (s *Service) applyUpdatesLocked(updates []config.OwnerUpdate) error {
-	if err := config.UpdateOwnersInFile(s.ownersPath, updates); err != nil {
-		return err
-	}
-	next, err := buildEffectiveConfig(s.base, s.ownersPath)
+	next, err := config.UpdateAndMergeOwnersInFile(s.base, s.ownersPath, updates)
 	if err != nil {
 		return err
 	}
