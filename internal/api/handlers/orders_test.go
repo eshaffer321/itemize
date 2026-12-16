@@ -557,27 +557,29 @@ func TestOrdersHandler_EnrichedDTOsAndDetail(t *testing.T) {
 			Status:       "success",
 			RawOrderJSON: `{"hidden":"secret"}`,
 		}))
-		require.NoError(t, mockRepo.SaveOrderTransaction(&storage.OrderTransaction{
-			ID:            1,
-			RunID:         7,
-			OrderID:       "ORD-HIST",
-			TransactionID: "txn-old",
-			Role:          "matched",
-			Amount:        -25.00,
-			ObservedAt:    "2026-12-11T14:00:00Z",
-			SupersededAt:  "2026-12-12T10:00:00Z",
-		}))
-		require.NoError(t, mockRepo.SaveOrderTransaction(&storage.OrderTransaction{
-			ID:            2,
-			RunID:         8,
-			OrderID:       "ORD-HIST",
-			TransactionID: "txn-new",
-			Role:          "posted_replacement",
-			Amount:        -25.00,
-			CategoryID:    "cat-1",
-			CategoryName:  "Shopping",
-			Notes:         "replaced pending",
-			ObservedAt:    "2026-12-12T10:00:00Z",
+		require.NoError(t, mockRepo.ReplaceOrderTransactions("ORD-HIST", []storage.OrderTransaction{
+			{
+				ID:            1,
+				RunID:         7,
+				OrderID:       "ORD-HIST",
+				TransactionID: "txn-old",
+				Role:          "matched",
+				Amount:        -25.00,
+				ObservedAt:    "2026-12-11T14:00:00Z",
+				SupersededAt:  "2026-12-12T10:00:00Z",
+			},
+			{
+				ID:            2,
+				RunID:         8,
+				OrderID:       "ORD-HIST",
+				TransactionID: "txn-new",
+				Role:          "posted_replacement",
+				Amount:        -25.00,
+				CategoryID:    "cat-1",
+				CategoryName:  "Shopping",
+				Notes:         "replaced pending",
+				ObservedAt:    "2026-12-12T10:00:00Z",
+			},
 		}))
 
 		handler := handlers.NewOrdersHandler(mockRepo)

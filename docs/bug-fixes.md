@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-16: Ledger API always reported charges as unmatched (issue #250)
+
+**Description** `GET /api/ledgers/{id}` (and the other ledger endpoints backed by `toLedgerResponse`) serialized `is_matched`, `match_confidence`, `monarch_transaction_id`, and `split_count` on every `ChargeResponse`. Only `UpdateChargeMatch` ever wrote those fields, and nothing outside tests called it, so every charge returned `is_matched: false` even after its order had been matched and split. Meanwhile, `order_transactions` (served by `GET /api/orders/{id}`) is already the authoritative record of order-to-Monarch ownership across consolidation, pending-to-posted retargeting, refunds, and `undo`, and `matcher.MatchResult.Confidence` is fixed at `1.0`. The same audit also confirmed five `storage.Repository` methods had zero production callers (`UpdateChargeMatch`, `GetUnmatchedCharges`, `GetAPICallsByRunID`, `GetProviderFetchesByRunID`, and `SaveOrderTransaction`) and `LedgerStateRefunded` was never assigned outside tests.
+
+**Regression tests** `TestLedgersHandler_Get/omits_dead_match_fields_from_serialized_charges` (`internal/api/handlers/ledgers_test.go`) and `TestAPI_Integration_LedgerChargesOmitLegacyMatchFields` (`internal/api/integration_test.go`) populate a ledger charge (including legacy `ledger_charges` match columns in SQLite) and check raw JSON keys from `/api/ledgers/{id}`, `/api/orders/{orderID}/ledger`, and `/api/orders/{orderID}/ledgers`. Before the fix, both failed because `is_matched` (and populated `match_confidence`, `monarch_transaction_id`, and `split_count`) appeared in the response.
+
+**Fix** Took Option 2: removed `MonarchTransactionID`, `IsMatched`, `MatchConfidence`, and `SplitCount` from `dto.ChargeResponse` and `toLedgerResponse`, and removed those fields plus `MatchedAt` from `storage.LedgerCharge` and the SQLite `SaveLedger` / `getChargesForLedger` queries while leaving the existing nullable/`DEFAULT 0` SQLite columns untouched (no destructive migration). Removed the five unused `storage.Repository` methods from the interfaces, `Storage`, and `MockRepository` (dropping the now-single-type `sqlExecer` helper, exposing `MockRepository.ProviderFetches` for `orchestrator_test.go`, and migrating test callers to `ReplaceOrderTransactions` or a direct `provider_fetches` query in `storage_test.go`), and removed unused `LedgerStateRefunded`.
+
+**Reference** [Issue #250](https://github.com/eshaffer321/itemize/issues/250).
+
+---
+
 ### 2026-12-15: Amazon orders with missing items can merge charges before allocation fails (issue #269)
 
 **Description** The December 11 report showed Amazon grocery orders with multiple posted charges and no line items. A regular sync could update the primary Monarch charge and delete the others before reporting `allocation error: no items to allocate`. Dry runs previewed the same merge. A retry could also delete charges left behind by an earlier partial merge before hitting the allocation error.

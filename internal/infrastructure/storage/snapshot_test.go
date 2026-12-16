@@ -124,12 +124,14 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 				OrderTotal:    40.00,
 				Status:        "success",
 			}))
-			require.NoError(t, repo.SaveOrderTransaction(&OrderTransaction{
-				RunID:         runID,
-				OrderID:       "ORD-1",
-				TransactionID: "TXN-2",
-				Role:          "reconciled",
-				Amount:        -15.00,
+			require.NoError(t, repo.ReplaceOrderTransactions("ORD-1", []OrderTransaction{
+				{
+					RunID:         runID,
+					OrderID:       "ORD-1",
+					TransactionID: "TXN-2",
+					Role:          "reconciled",
+					Amount:        -15.00,
+				},
 			}))
 			require.True(t, repo.IsProcessed("ORD-1"))
 

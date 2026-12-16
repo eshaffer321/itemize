@@ -677,6 +677,89 @@ func TestAPI_Integration_ListLedgers_CaseInsensitiveProvider(t *testing.T) {
 	}
 }
 
+func TestAPI_Integration_LedgerChargesOmitLegacyMatchFields(t *testing.T) {
+	ts, store, cleanup := createTestServer(t)
+	defer cleanup()
+
+	chargedAt := time.Date(2026, 12, 13, 18, 0, 0, 0, time.UTC)
+	ledger := &storage.OrderLedger{
+		OrderID:      "ORDER-LEDGER-250",
+		Provider:     "walmart",
+		LedgerState:  storage.LedgerStateCharged,
+		LedgerJSON:   `{"orderId":"ORDER-LEDGER-250"}`,
+		TotalCharged: 42.50,
+		ChargeCount:  1,
+		IsValid:      true,
+		Charges: []storage.LedgerCharge{
+			{
+				ChargeSequence: 1,
+				ChargeAmount:   42.50,
+				ChargeType:     "payment",
+				PaymentMethod:  "CREDITCARD",
+				CardType:       "VISA",
+				CardLastFour:   "1234",
+				ChargedAt:      chargedAt,
+			},
+		},
+	}
+	require.NoError(t, store.SaveLedger(ledger))
+
+	// Populate legacy columns on an existing SQLite row to verify they are
+	// neither read nor serialized by the ledger endpoints.
+	_, err := store.DB().Exec(
+		`UPDATE ledger_charges
+		 SET monarch_transaction_id = ?, is_matched = 1, match_confidence = ?, matched_at = ?, split_count = ?
+		 WHERE order_id = ?`,
+		"tx-legacy-250", 0.95, "2026-12-13 18:30:00", 2, "ORDER-LEDGER-250",
+	)
+	require.NoError(t, err)
+
+	assertCharge := func(t *testing.T, rawLedger map[string]any) {
+		t.Helper()
+		charges, ok := rawLedger["charges"].([]any)
+		require.True(t, ok)
+		require.Len(t, charges, 1)
+		charge, ok := charges[0].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, float64(1), charge["charge_sequence"])
+		assert.Equal(t, 42.50, charge["charge_amount"])
+		assert.Equal(t, "payment", charge["charge_type"])
+		assert.Equal(t, "CREDITCARD", charge["payment_method"])
+		assert.Equal(t, "VISA", charge["card_type"])
+		assert.Equal(t, "1234", charge["card_last_four"])
+		assert.Equal(t, "2026-12-13T18:00:00Z", charge["charged_at"])
+		for _, forbidden := range []string{"is_matched", "match_confidence", "monarch_transaction_id", "matched_at", "split_count"} {
+			assert.NotContains(t, charge, forbidden)
+		}
+	}
+
+	for _, ep := range []string{
+		"/api/ledgers/" + strconv.FormatInt(ledger.ID, 10),
+		"/api/orders/ORDER-LEDGER-250/ledger",
+	} {
+		resp, err := http.Get(ts.URL + ep)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, "endpoint %s", ep)
+		var body map[string]any
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		resp.Body.Close()
+		assertCharge(t, body)
+	}
+
+	resp, err := http.Get(ts.URL + "/api/orders/ORDER-LEDGER-250/ledgers")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var history map[string]any
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&history))
+	resp.Body.Close()
+	ledgers, ok := history["ledgers"].([]any)
+	require.True(t, ok)
+	require.Len(t, ledgers, 1)
+	first, ok := ledgers[0].(map[string]any)
+	require.True(t, ok)
+	assertCharge(t, first)
+}
+
 func TestAPI_Integration_ValidationAndJSONErrors(t *testing.T) {
 	ts, store, cleanup := createTestServer(t)
 	defer cleanup()
@@ -1403,12 +1486,14 @@ func TestAPI_Integration_EnrichedOrdersAndDetail(t *testing.T) {
 	multiRec2.ProcessedAt = now.Add(time.Hour)
 	require.NoError(t, store.SaveRecord(&multiRec2))
 
-	require.NoError(t, store.SaveOrderTransaction(&storage.OrderTransaction{
-		RunID:         runID1,
-		OrderID:       "ORD-MULTI",
-		TransactionID: "txn-pending",
-		Role:          "matched",
-		Amount:        -55.00,
+	require.NoError(t, store.ReplaceOrderTransactions("ORD-MULTI", []storage.OrderTransaction{
+		{
+			RunID:         runID1,
+			OrderID:       "ORD-MULTI",
+			TransactionID: "txn-pending",
+			Role:          "matched",
+			Amount:        -55.00,
+		},
 	}))
 	require.NoError(t, store.RetargetOrderTransaction("txn-pending", &storage.OrderTransaction{
 		RunID:         runID2,

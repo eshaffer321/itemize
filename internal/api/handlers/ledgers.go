@@ -161,17 +161,13 @@ func toLedgerResponse(ledger *storage.OrderLedger) dto.LedgerResponse {
 
 	for _, charge := range ledger.Charges {
 		chargeResp := dto.ChargeResponse{
-			ID:                   charge.ID,
-			ChargeSequence:       charge.ChargeSequence,
-			ChargeAmount:         charge.ChargeAmount,
-			ChargeType:           charge.ChargeType,
-			PaymentMethod:        charge.PaymentMethod,
-			CardType:             charge.CardType,
-			CardLastFour:         charge.CardLastFour,
-			MonarchTransactionID: charge.MonarchTransactionID,
-			IsMatched:            charge.IsMatched,
-			MatchConfidence:      charge.MatchConfidence,
-			SplitCount:           charge.SplitCount,
+			ID:             charge.ID,
+			ChargeSequence: charge.ChargeSequence,
+			ChargeAmount:   charge.ChargeAmount,
+			ChargeType:     charge.ChargeType,
+			PaymentMethod:  charge.PaymentMethod,
+			CardType:       charge.CardType,
+			CardLastFour:   charge.CardLastFour,
 		}
 		// Only include charged_at if it's not zero
 		if !charge.ChargedAt.IsZero() {

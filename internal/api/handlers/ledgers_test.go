@@ -79,7 +79,7 @@ func TestLedgersHandler_List(t *testing.T) {
 			FetchedAt:   now,
 			LedgerState: storage.LedgerStateCharged,
 			Charges: []storage.LedgerCharge{
-				{ChargeSequence: 1, ChargeAmount: 25.50, ChargedAt: now, IsMatched: true},
+				{ChargeSequence: 1, ChargeAmount: 25.50, ChargedAt: now},
 				{ChargeSequence: 2, ChargeAmount: 10.00}, // zero ChargedAt
 			},
 		}))
@@ -168,6 +168,57 @@ func TestLedgersHandler_Get(t *testing.T) {
 		assert.Equal(t, int64(1), resp.ID)
 		assert.Equal(t, "ORD-99", resp.OrderID)
 		assert.Equal(t, 42.00, resp.TotalCharged)
+	})
+
+	t.Run("omits dead match fields from serialized charges", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+		ledger := &storage.OrderLedger{
+			OrderID:      "ORD-NOMATCH",
+			Provider:     "walmart",
+			FetchedAt:    now,
+			LedgerState:  storage.LedgerStateCharged,
+			TotalCharged: 19.99,
+			ChargeCount:  1,
+			IsValid:      true,
+			Charges: []storage.LedgerCharge{
+				{
+					ChargeSequence: 1,
+					ChargeAmount:   19.99,
+					ChargeType:     "payment",
+					PaymentMethod:  "CREDITCARD",
+					CardType:       "VISA",
+					CardLastFour:   "4242",
+					ChargedAt:      now,
+				},
+			},
+		}
+		require.NoError(t, repo.SaveLedger(ledger))
+		h := handlers.NewLedgersHandler(repo)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/ledgers/1", nil)
+		req = req.WithContext(setChiURLParam(req.Context(), "id", "1"))
+		rec := httptest.NewRecorder()
+		h.Get(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var raw map[string]any
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&raw))
+		charges, ok := raw["charges"].([]any)
+		require.True(t, ok)
+		require.Len(t, charges, 1)
+		charge, ok := charges[0].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, float64(1), charge["charge_sequence"])
+		assert.Equal(t, 19.99, charge["charge_amount"])
+		assert.Equal(t, "payment", charge["charge_type"])
+		assert.Equal(t, "CREDITCARD", charge["payment_method"])
+		assert.Equal(t, "VISA", charge["card_type"])
+		assert.Equal(t, "4242", charge["card_last_four"])
+		assert.Equal(t, "2026-12-01T10:00:00Z", charge["charged_at"])
+		for _, forbidden := range []string{"is_matched", "match_confidence", "monarch_transaction_id", "matched_at", "split_count"} {
+			assert.NotContains(t, charge, forbidden)
+		}
 	})
 
 	t.Run("returns 500 on repository error", func(t *testing.T) {

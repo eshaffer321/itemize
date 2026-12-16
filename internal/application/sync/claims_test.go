@@ -127,10 +127,26 @@ func (f *claimFixture) saveSynced(orderID, txID string, day int) {
 		OrderDate: f.date.AddDate(0, 0, day), ProcessedAt: time.Now(), OrderTotal: 110,
 		Status: "success", CategoryID: "cat-tools", CategoryName: "Tools",
 	}))
-	require.NoError(f.t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+	f.addOrderTxn(storage.OrderTransaction{
 		RunID: runID, OrderID: orderID, TransactionID: txID, Role: "matched", Amount: -110,
-	}))
+	})
 	f.txSvc.txns[txID].Category = f.txSvc.categories[0]
+}
+
+// addOrderTxn appends an active order_transactions row while keeping existing
+// active rows for the same order intact.
+func (f *claimFixture) addOrderTxn(txn storage.OrderTransaction) {
+	f.t.Helper()
+	existing, err := f.store.GetOrderTransactions(txn.OrderID)
+	require.NoError(f.t, err)
+	active := make([]storage.OrderTransaction, 0, len(existing)+1)
+	for _, row := range existing {
+		if row.SupersededAt == "" {
+			active = append(active, row)
+		}
+	}
+	active = append(active, txn)
+	require.NoError(f.t, f.store.ReplaceOrderTransactions(txn.OrderID, active))
 }
 
 func reportFor(t *testing.T, res *Result, orderID string) OrderReport {
@@ -249,7 +265,7 @@ func TestClaims_SecondaryTransactionsStayReserved(t *testing.T) {
 			f.addTx("PENDING", 0, true)
 			f.sync(Options{}, f.order("OLD", 0))
 			f.addTx("SECOND", 1, false)
-			require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "SECOND", Role: role, Amount: -110}))
+			f.addOrderTxn(storage.OrderTransaction{OrderID: "OLD", TransactionID: "SECOND", Role: role, Amount: -110})
 
 			f.sync(Options{}, f.order("NEW", 1), f.order("OLD", 0))
 			assert.Empty(t, f.owner("NEW"))
@@ -269,7 +285,7 @@ func TestClaims_SecondaryTransactionFollowsRedirect(t *testing.T) {
 	f := newClaimFixture(t)
 	f.addTx("TX-OLD", 0, false)
 	f.sync(Options{}, f.order("OLD", 0))
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: -110}))
+	f.addOrderTxn(storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: -110})
 	f.post("CREDIT-PENDING", "CREDIT", 1, true)
 
 	f.sync(Options{}, f.order("NEW", 1), f.order("OLD", 0))
@@ -567,7 +583,7 @@ func TestClaims_SecondaryTransactionOfUnfetchedOrderFollowsRedirect(t *testing.T
 	f := newClaimFixture(t)
 	f.addTx("TX-OLD", 0, false)
 	f.sync(Options{}, f.order("OLD", 0))
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: -110}))
+	f.addOrderTxn(storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: -110})
 	f.post("CREDIT-PENDING", "CREDIT", 1, true)
 
 	f.sync(Options{}, f.order("NEW", 1))
@@ -580,7 +596,7 @@ func TestClaims_EqualSecondaryTransactionsDoNotCollapse(t *testing.T) {
 	f.addTx("TX-OLD", 0, false)
 	f.sync(Options{}, f.order("OLD", 0))
 	for _, id := range []string{"CP1", "CP2"} {
-		require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: id, Role: "refund", Amount: -110}))
+		f.addOrderTxn(storage.OrderTransaction{OrderID: "OLD", TransactionID: id, Role: "refund", Amount: -110})
 	}
 	f.post("CP1", "C1", 1, true)
 	f.sync(Options{}, f.order("OLD", 0))
@@ -760,7 +776,7 @@ func TestClaims_LeftoverMatchedRowTakesNothing(t *testing.T) {
 	f := newClaimFixture(t)
 	f.addTx("POSTED", 0, false)
 	f.sync(Options{}, f.order("OLD", 0))
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "PENDING", Role: "matched", Amount: -110}))
+	f.addOrderTxn(storage.OrderTransaction{OrderID: "OLD", TransactionID: "PENDING", Role: "matched", Amount: -110})
 	f.addTx("TX-NEW", 1, false)
 	f.sync(Options{}, f.order("NEW", 1), f.order("OLD", 0))
 	assert.Equal(t, "TX-NEW", f.owner("NEW"))
@@ -916,7 +932,7 @@ func TestClaims_InferredSecondaryReplacementStaysReported(t *testing.T) {
 	f := newClaimFixture(t)
 	f.addTx("TX-OLD", 0, false)
 	f.sync(Options{}, f.order("OLD", 0))
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "GONE", Role: "reconciled", Amount: -110}))
+	f.addOrderTxn(storage.OrderTransaction{OrderID: "OLD", TransactionID: "GONE", Role: "reconciled", Amount: -110})
 	f.addTx("TX", 1, false)
 	for range 2 {
 		res := f.sync(Options{}, f.order("NEW", 2))
@@ -1160,7 +1176,7 @@ func TestClaims_RedirectConflictIsReportedWithoutReconciliation(t *testing.T) {
 		f := newClaimFixture(t)
 		f.addTx("TX-OLD", 0, false)
 		f.sync(Options{}, f.order("OLD", 0))
-		require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: -110}))
+		f.addOrderTxn(storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: -110})
 		f.post("CREDIT-PENDING", "CREDIT", 1, true)
 		f.saveSynced("OTHER", "CREDIT", 1)
 		res := f.sync(Options{}, f.order("OLD", 0))
@@ -1514,9 +1530,9 @@ func TestClaims_SecondaryGuessIsCheckedAgain(t *testing.T) {
 	f := newClaimFixture(t)
 	f.addTx("MAIN", 0, false)
 	f.saveSynced("OLD", "MAIN", 0)
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+	f.addOrderTxn(storage.OrderTransaction{
 		OrderID: "OLD", TransactionID: "SECOND", Role: "reconciled", Amount: -110,
-	}))
+	})
 	f.addTx("GUESS", 1, false)
 	claims := NewTransactionClaims()
 	f.sync(Options{Claims: claims}, f.order("OLD", 0))
@@ -1586,9 +1602,9 @@ func TestClaims_ForceKeepsHoldsOfRefundCredit(t *testing.T) {
 	f := newClaimFixture(t)
 	f.addTx("TX", 0, false)
 	f.saveSynced("A", "TX", 0)
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+	f.addOrderTxn(storage.OrderTransaction{
 		OrderID: "A", TransactionID: "CREDIT", Role: storage.OrderTransactionRoleRefund, Amount: 20,
-	}))
+	})
 	for _, id := range []string{"CREDIT-1", "CREDIT-2"} {
 		f.addTx(id, 1, false)
 		f.txSvc.txns[id].Amount = 20
@@ -1622,9 +1638,9 @@ func TestClaims_TimeOfDayDoesNotBreakTie(t *testing.T) {
 func TestClaims_ForceReleasesHoldsOfMainTransaction(t *testing.T) {
 	f := newClaimFixture(t)
 	f.vanish(map[string]int{"A": 0})
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+	f.addOrderTxn(storage.OrderTransaction{
 		OrderID: "A", TransactionID: "CREDIT", Role: storage.OrderTransactionRoleRefund, Amount: 20,
-	}))
+	})
 	f.addTx("TX-1", 1, false)
 	f.addTx("TX-2", 1, false)
 	f.sync(Options{Force: true}, f.order("A", 0), f.order("B", 2))
@@ -1638,9 +1654,9 @@ func TestClaims_ForceReconcileKeepsSecondaryTransaction(t *testing.T) {
 	f.vanish(map[string]int{"A": 0})
 	f.addTx("SECOND", 0, false)
 	f.txSvc.txns["SECOND"].Amount = -50
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{
+	f.addOrderTxn(storage.OrderTransaction{
 		OrderID: "A", TransactionID: "SECOND", Role: "reconciled", Amount: -50,
-	}))
+	})
 	f.addTx("TX-A", -3, false)
 	f.addTx("TX-NEW", 3, false)
 	claims := NewTransactionClaims()
@@ -1853,7 +1869,7 @@ func TestClaims_UndoLeavesPostedTransactionASecondaryClaimRedirectsTo(t *testing
 	f.sync(Options{}, f.order("A", 0))
 	f.addTx("SALE", -3, false)
 	f.saveSynced("OLD", "SALE", -3)
-	require.NoError(t, f.store.SaveOrderTransaction(&storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: 110}))
+	f.addOrderTxn(storage.OrderTransaction{OrderID: "OLD", TransactionID: "CREDIT-PENDING", Role: "refund", Amount: 110})
 	f.post("PENDING-A", "POSTED", 1, true)
 	f.txSvc.redirects["CREDIT-PENDING"] = "POSTED"
 

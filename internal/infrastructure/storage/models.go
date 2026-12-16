@@ -256,7 +256,6 @@ type LedgerState string
 const (
 	LedgerStatePending       LedgerState = "payment_pending"
 	LedgerStateCharged       LedgerState = "charged"
-	LedgerStateRefunded      LedgerState = "refunded"
 	LedgerStatePartialRefund LedgerState = "partial_refund"
 )
 
@@ -283,22 +282,17 @@ type OrderLedger struct {
 
 // LedgerCharge represents a single charge within a ledger
 type LedgerCharge struct {
-	ID                   int64     `json:"id"`
-	OrderLedgerID        int64     `json:"order_ledger_id"`
-	OrderID              string    `json:"order_id"`
-	SyncRunID            int64     `json:"sync_run_id,omitempty"`
-	ChargeSequence       int       `json:"charge_sequence"` // Order within ledger
-	ChargeAmount         float64   `json:"charge_amount"`
-	ChargeType           string    `json:"charge_type"`         // "payment", "refund"
-	PaymentMethod        string    `json:"payment_method"`      // "CREDITCARD", "GIFTCARD"
-	CardType             string    `json:"card_type,omitempty"` // "VISA", "AMEX"
-	CardLastFour         string    `json:"card_last_four,omitempty"`
-	ChargedAt            time.Time `json:"charged_at,omitempty"` // When the charge occurred
-	MonarchTransactionID string    `json:"monarch_transaction_id,omitempty"`
-	IsMatched            bool      `json:"is_matched"`
-	MatchConfidence      float64   `json:"match_confidence,omitempty"`
-	MatchedAt            time.Time `json:"matched_at,omitempty"`
-	SplitCount           int       `json:"split_count,omitempty"`
+	ID             int64     `json:"id"`
+	OrderLedgerID  int64     `json:"order_ledger_id"`
+	OrderID        string    `json:"order_id"`
+	SyncRunID      int64     `json:"sync_run_id,omitempty"`
+	ChargeSequence int       `json:"charge_sequence"` // Order within ledger
+	ChargeAmount   float64   `json:"charge_amount"`
+	ChargeType     string    `json:"charge_type"`         // "payment", "refund"
+	PaymentMethod  string    `json:"payment_method"`      // "CREDITCARD", "GIFTCARD"
+	CardType       string    `json:"card_type,omitempty"` // "VISA", "AMEX"
+	CardLastFour   string    `json:"card_last_four,omitempty"`
+	ChargedAt      time.Time `json:"charged_at,omitempty"` // When the charge occurred
 }
 
 // LedgerFilters defines filters for querying ledgers
