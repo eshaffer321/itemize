@@ -102,6 +102,21 @@ func TestStorage_SaveLedger(t *testing.T) {
 		if charge.CardLastFour != "1234" {
 			t.Errorf("expected card last four '1234', got %q", charge.CardLastFour)
 		}
+
+		// Retired numeric columns stay non-NULL (0) so pre-change binaries
+		// scanning into bool/float64/int can still read rows written after upgrade.
+		var isMatched bool
+		var matchConfidence float64
+		var splitCount int
+		if err := s.db.QueryRow(
+			`SELECT is_matched, match_confidence, split_count FROM ledger_charges WHERE id = ?`,
+			charge.ID,
+		).Scan(&isMatched, &matchConfidence, &splitCount); err != nil {
+			t.Fatalf("failed scanning retired charge columns as non-null: %v", err)
+		}
+		if isMatched || matchConfidence != 0 || splitCount != 0 {
+			t.Errorf("expected retired columns (false, 0, 0), got (%v, %v, %d)", isMatched, matchConfidence, splitCount)
+		}
 	}
 }
 

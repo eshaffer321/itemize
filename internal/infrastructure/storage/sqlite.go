@@ -1425,12 +1425,15 @@ func (s *Storage) SaveLedger(ledger *OrderLedger) error {
 		charge.OrderID = ledger.OrderID
 		charge.SyncRunID = ledger.SyncRunID
 
+		// Write 0 for retired match_confidence and split_count because those
+		// columns have no SQL DEFAULT and pre-change binaries scan them into
+		// non-nullable float64/int fields (rollback compatibility).
 		result, err := tx.Exec(`
 			INSERT INTO ledger_charges
 			(order_ledger_id, order_id, sync_run_id, charge_sequence,
 			 charge_amount, charge_type, payment_method, card_type, card_last_four,
-			 charged_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 charged_at, match_confidence, split_count)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
 		`,
 			charge.OrderLedgerID,
 			charge.OrderID,
