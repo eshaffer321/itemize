@@ -817,12 +817,6 @@ func (i *allocatedItem) GetDescription() string { return "" }
 func (i *allocatedItem) GetSKU() string         { return "" }
 func (i *allocatedItem) GetCategory() string    { return "" }
 
-// IsAmazonOrder checks if an order is an Amazon order
-func IsAmazonOrder(order providers.Order) bool {
-	_, ok := order.(*amazonprovider.Order)
-	return ok
-}
-
 // AsAmazonOrder converts a providers.Order to AmazonOrder if possible
 func AsAmazonOrder(order providers.Order) (AmazonOrder, bool) {
 	amazonOrder, ok := order.(*amazonprovider.Order)

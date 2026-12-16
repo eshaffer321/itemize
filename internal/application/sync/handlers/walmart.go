@@ -427,12 +427,6 @@ func (l *ledgerAmountOrder) GetOrderReference() string {
 	return providers.OrderReference(l.Order)
 }
 
-// IsWalmartOrder checks if an order is a Walmart order
-func IsWalmartOrder(order providers.Order) bool {
-	_, ok := order.(*walmartprovider.Order)
-	return ok
-}
-
 // AsWalmartOrder converts a providers.Order to WalmartOrder if possible
 func AsWalmartOrder(order providers.Order) (WalmartOrder, bool) {
 	walmartOrder, ok := order.(*walmartprovider.Order)
