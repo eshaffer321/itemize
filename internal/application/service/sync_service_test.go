@@ -1220,7 +1220,7 @@ func TestSyncService_Shutdown(t *testing.T) {
 
 		// Simulate Shutdown cancelling the pending job before runSyncJob runs.
 		require.NoError(t, svc.CancelSync(job.ID))
-		svc.runSyncJob(cancelledCtx, job, nil)
+		svc.runSyncJob(cancelledCtx, job, nil, nil)
 
 		assert.False(t, factoryCalled)
 		got, err := svc.GetSyncJob(job.ID)
@@ -3125,4 +3125,89 @@ func TestSyncService_WithOwnerResolverAppliesLiveUpdates(t *testing.T) {
 	require.Len(t, multiJob.MultiResult.Targets, 1)
 	require.NotNil(t, multiJob.MultiResult.Targets[0].Result)
 	assert.Equal(t, "Shared", multiJob.MultiResult.Targets[0].Result.FetchSummary.Owner)
+}
+
+func TestSyncService_WithClientFactory(t *testing.T) {
+	repo := storage.NewMockRepository()
+	logger := slog.New(slog.DiscardHandler)
+
+	var factoryErr error
+	var factoryClients *clients.Clients
+	var factoryCalls atomic.Int32
+	var mu sync.Mutex
+
+	svc := NewSyncService(
+		&config.Config{Storage: config.StorageConfig{DatabasePath: filepath.Join(t.TempDir(), "sync.db")}},
+		nil,
+		repo,
+		logger,
+		map[string]ProviderFactory{
+			"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return nil, errors.New("provider done")
+			},
+		},
+		WithClientFactory(func() (*clients.Clients, error) {
+			factoryCalls.Add(1)
+			mu.Lock()
+			defer mu.Unlock()
+			return factoryClients, factoryErr
+		}),
+		WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		}),
+	)
+	assert.True(t, svc.HasClientFactory())
+
+	staticSvc := NewSyncService(&config.Config{}, nil, repo, logger, nil)
+	assert.False(t, staticSvc.HasClientFactory())
+
+	for _, tc := range []struct {
+		name       string
+		err        error
+		wantNotCfg bool
+	}{
+		{"monarch missing", clients.ErrMissingMonarchCookie(), true},
+		{"no llm", clients.ErrNoLLMConfigured, true},
+		{"missing explicit llm key", clients.ErrMissingLLMKey, true},
+		{"already sentinel", ErrSyncNotConfigured, true},
+		{"nil clients", nil, true},
+		{"unexpected store error", errors.New("disk I/O error"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mu.Lock()
+			factoryClients = nil
+			factoryErr = tc.err
+			mu.Unlock()
+
+			_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: false})
+			require.Error(t, err)
+			assert.Equal(t, tc.wantNotCfg, errors.Is(err, ErrSyncNotConfigured))
+
+			_, multiErr := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
+			require.Error(t, multiErr)
+			assert.Equal(t, tc.wantNotCfg, errors.Is(multiErr, ErrSyncNotConfigured))
+		})
+	}
+
+	// Failed starts must not leave a job or provider lock behind, and canceled ctx skips factory.
+	assert.Empty(t, svc.ListAllSyncJobs())
+	callsBefore := factoryCalls.Load()
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := svc.StartSync(canceledCtx, SyncRequest{Provider: "walmart", DryRun: true})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, callsBefore, factoryCalls.Load())
+
+	// Once credentials become available, StartSync resolves clients and runs without restart.
+	mu.Lock()
+	factoryClients = &clients.Clients{}
+	factoryErr = nil
+	mu.Unlock()
+	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true, NoCache: true})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		j, gErr := svc.GetSyncJob(jobID)
+		return gErr == nil && j.Status.isTerminal()
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, callsBefore+1, factoryCalls.Load())
 }

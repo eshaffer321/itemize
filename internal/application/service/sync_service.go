@@ -30,6 +30,7 @@ var (
 	ErrJobNotCancellable            = errors.New("job cannot be cancelled")
 	ErrServiceShuttingDown          = errors.New("sync service is shutting down")
 	ErrTargetDiscoveryNotConfigured = errors.New("target discovery is not configured")
+	ErrSyncNotConfigured            = errors.New("sync is not configured")
 )
 
 // SyncStatus represents the current state of a sync job.
@@ -136,8 +137,21 @@ type FixHintResolver func(target targets.Target, err error) string
 // and optional account without reading mutable *config.Config maps directly.
 type OwnerResolver func(provider, account string) string
 
+// ClientFactory resolves fresh Monarch and categorizer clients for a sync job
+// so credential updates take effect without restarting `itemize serve`.
+type ClientFactory func() (*clients.Clients, error)
+
 // SyncServiceOption configures optional dependencies on SyncService.
 type SyncServiceOption func(*SyncService)
+
+// WithClientFactory injects a per-job client factory. When set, StartSync and
+// StartMultiSync resolve clients synchronously before launching the worker
+// instead of reusing the static *clients.Clients passed to NewSyncService.
+func WithClientFactory(factory ClientFactory) SyncServiceOption {
+	return func(s *SyncService) {
+		s.clientFactory = factory
+	}
+}
 
 // WithTargetDiscoverer injects local retailer credential discovery for
 // multi-provider/multi-account sync operations.
@@ -169,6 +183,7 @@ func WithOwnerResolver(resolver OwnerResolver) SyncServiceOption {
 type SyncService struct {
 	cfg             *config.Config
 	clients         *clients.Clients
+	clientFactory   ClientFactory
 	storage         storage.Repository
 	logger          *slog.Logger
 	providerFactory map[string]ProviderFactory
@@ -222,6 +237,12 @@ func NewSyncService(
 	return s
 }
 
+// HasClientFactory reports whether the service resolves Monarch and LLM clients
+// dynamically per job rather than reusing a static *clients.Clients instance.
+func (s *SyncService) HasClientFactory() bool {
+	return s.clientFactory != nil
+}
+
 // NormalizeProvider returns the canonical lowercase provider identifier.
 func NormalizeProvider(provider string) string {
 	return strings.ToLower(strings.TrimSpace(provider))
@@ -271,6 +292,16 @@ func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, e
 	if shuttingDown {
 		return "", ErrServiceShuttingDown
 	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+	}
+
+	jobClients, err := s.resolveJobClients(req.NoCache)
+	if err != nil {
+		return "", err
+	}
 
 	// Lock per-provider so two accounts of the same retailer cannot race on
 	// Monarch transactions.
@@ -319,7 +350,7 @@ func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, e
 	}
 
 	// Start background goroutine
-	go s.runSyncJob(jobCtx, job, procLock)
+	go s.runSyncJob(jobCtx, job, jobClients, procLock)
 
 	s.log().Info("sync job started",
 		"job_id", jobID,
@@ -377,6 +408,11 @@ func (s *SyncService) StartMultiSync(ctx context.Context, req MultiSyncRequest) 
 		return "", fmt.Errorf("%w: no runnable sync targets found", ErrInvalidSyncRequest)
 	}
 
+	jobClients, err := s.resolveJobClients(req.NoCache)
+	if err != nil {
+		return "", err
+	}
+
 	lockProviders := uniqueCanonicalProviders(runnable)
 	if conflict, ok := s.tryLockProviders(lockProviders); !ok {
 		return "", fmt.Errorf("%w for provider: %s", ErrSyncAlreadyRunning, conflict)
@@ -422,7 +458,7 @@ func (s *SyncService) StartMultiSync(ctx context.Context, req MultiSyncRequest) 
 		return "", err
 	}
 
-	go s.runMultiSyncJob(jobCtx, job, *clonedReq, runnable, skipped, lockProviders, procLock)
+	go s.runMultiSyncJob(jobCtx, job, *clonedReq, runnable, skipped, jobClients, lockProviders, procLock)
 
 	s.log().Info("multi-sync job started",
 		"job_id", jobID,
@@ -680,7 +716,7 @@ func (s *SyncService) Shutdown(ctx context.Context) error {
 // runSyncJob executes the sync job in a background goroutine. It owns the
 // provider and cross-process locks taken by StartSync and is the only place
 // that releases them.
-func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *procguard.Guard) {
+func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, jobClients *clients.Clients, procLock *procguard.Guard) {
 	// Deferred calls run in reverse: release the cross-process lock before the
 	// in-process provider mutex, before marking the worker exited, and before
 	// signaling Shutdown's WaitGroup.
@@ -709,7 +745,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 	result, err := appsync.RunTargetOrchestration(ctx, target, nil, appsync.TargetRunConfig{
 		Config:         s.cfg,
 		OwnerResolver:  s.ownerResolver,
-		Clients:        s.jobClientsFor(job.Request.NoCache),
+		Clients:        jobClients,
 		Storage:        s.storage,
 		Logger:         s.jobSyncLogger(job.Request.Verbose),
 		Account:        job.Request.Account,
@@ -764,11 +800,28 @@ func (s *SyncService) targetProviderFactory(verbose bool) func(context.Context, 
 	}
 }
 
-func (s *SyncService) jobClientsFor(noCache bool) *clients.Clients {
-	if noCache {
-		return s.clients.WithoutPersistentCache()
+func (s *SyncService) resolveJobClients(noCache bool) (*clients.Clients, error) {
+	resolved := s.clients
+	if s.clientFactory != nil {
+		var err error
+		resolved, err = s.clientFactory()
+		if err != nil {
+			if errors.Is(err, ErrSyncNotConfigured) {
+				return nil, err
+			}
+			if clients.IsNotConfiguredError(err) {
+				return nil, fmt.Errorf("%w: %w", ErrSyncNotConfigured, err)
+			}
+			return nil, fmt.Errorf("initialize sync clients: %w", err)
+		}
+		if resolved == nil {
+			return nil, ErrSyncNotConfigured
+		}
 	}
-	return s.clients
+	if noCache {
+		return resolved.WithoutPersistentCache(), nil
+	}
+	return resolved, nil
 }
 
 // runMultiSyncJob executes a multi-target sync job in a background goroutine.
@@ -780,6 +833,7 @@ func (s *SyncService) runMultiSyncJob(
 	req MultiSyncRequest,
 	runnable []targets.Target,
 	skipped []targets.SkippedTarget,
+	jobClients *clients.Clients,
 	lockProviders []string,
 	procLock *procguard.Guard,
 ) {
@@ -803,7 +857,6 @@ func (s *SyncService) runMultiSyncJob(
 	})
 
 	syncLogger := s.jobSyncLogger(req.Verbose)
-	jobClients := s.jobClientsFor(req.NoCache)
 
 	preflightFn := func(pctx context.Context) (appsync.PreflightSummary, error) {
 		return appsync.MonarchPreflight(pctx, jobClients)

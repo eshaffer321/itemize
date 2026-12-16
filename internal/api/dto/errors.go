@@ -14,22 +14,27 @@ type APIError struct {
 
 // Common error codes
 const (
-	ErrCodeNotFound             = "not_found"
-	ErrCodeMethodNotAllowed     = "method_not_allowed"
-	ErrCodeBadRequest           = "bad_request"
-	ErrCodeForbidden            = "forbidden"
-	ErrCodeUnauthorized         = "unauthorized"
-	ErrCodeUnsupportedMediaType = "unsupported_media_type"
-	ErrCodePayloadTooLarge      = "payload_too_large"
-	ErrCodeInternalError        = "internal_error"
-	ErrCodeBadGateway           = "bad_gateway"
-	ErrCodeMonarchAuthFailed    = "monarch_auth_failed"
-	ErrCodeServiceUnavailable   = "service_unavailable"
-	ErrCodeValidation           = "validation_error"
-	ErrCodeUnmatchedNotOpen     = "unmatched_not_open"
-	ErrCodeUndoConflict         = "undo_conflict"
-	ErrCodeOrderNotRevertible   = "order_not_revertible"
-	ErrCodeOrderAlreadyReverted = "order_already_reverted"
+	ErrCodeNotFound               = "not_found"
+	ErrCodeMethodNotAllowed       = "method_not_allowed"
+	ErrCodeBadRequest             = "bad_request"
+	ErrCodeForbidden              = "forbidden"
+	ErrCodeUnauthorized           = "unauthorized"
+	ErrCodeConflict               = "conflict"
+	ErrCodeUnsupportedMediaType   = "unsupported_media_type"
+	ErrCodePayloadTooLarge        = "payload_too_large"
+	ErrCodeTooManyRequests        = "too_many_requests"
+	ErrCodeInternalError          = "internal_error"
+	ErrCodeBadGateway             = "bad_gateway"
+	ErrCodeMonarchAuthFailed      = "monarch_auth_failed"
+	ErrCodeServiceUnavailable     = "service_unavailable"
+	ErrCodeNotConfigured          = "not_configured"
+	ErrCodeValidation             = "validation_error"
+	ErrCodeLocalServerUnreachable = "local_server_unreachable"
+	ErrCodeModelNotFound          = "model_not_found"
+	ErrCodeUnmatchedNotOpen       = "unmatched_not_open"
+	ErrCodeUndoConflict           = "undo_conflict"
+	ErrCodeOrderNotRevertible     = "order_not_revertible"
+	ErrCodeOrderAlreadyReverted   = "order_already_reverted"
 )
 
 // NewAPIError creates a new APIError with the given code and message.
@@ -70,6 +75,16 @@ func UnauthorizedError(message string) APIError {
 	return NewAPIError(ErrCodeUnauthorized, message)
 }
 
+// ConflictError creates a conflict (409) error response.
+func ConflictError(message string) APIError {
+	return NewAPIError(ErrCodeConflict, message)
+}
+
+// TooManyRequestsError creates a rate-limit / concurrency-cap (429) error response.
+func TooManyRequestsError(message string) APIError {
+	return NewAPIError(ErrCodeTooManyRequests, message)
+}
+
 // UnsupportedMediaTypeError creates an unsupported media type error response.
 func UnsupportedMediaTypeError(message string) APIError {
 	return NewAPIError(ErrCodeUnsupportedMediaType, message)
@@ -98,6 +113,12 @@ func MonarchAuthFailedError(message string) APIError {
 // ServiceUnavailableError creates a service unavailable (503) error response.
 func ServiceUnavailableError(message string) APIError {
 	return NewAPIError(ErrCodeServiceUnavailable, message)
+}
+
+// NotConfiguredError creates a 503 error response when a required subsystem
+// (such as Monarch or an LLM provider for sync) is not configured yet.
+func NotConfiguredError(message string) APIError {
+	return NewAPIError(ErrCodeNotConfigured, message)
 }
 
 // ValidationError creates a validation error response.

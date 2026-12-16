@@ -308,11 +308,11 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 		assert.Equal(t, "canceled", snap1.State)
 		assert.Empty(t, snap1.AuthURL)
 
-		// Second login gets a distinct public flow ID; delayed CancelFlow(f1.ID) cannot cancel f2.
+		// Second login gets a distinct public flow ID; delayed CancelFlow(f1.ID) reports not-cancellable and cannot cancel f2.
 		f2, err := svc.StartLogin(t.Context(), "dup", LoginOptions{})
 		require.NoError(t, err)
 		assert.NotEqual(t, f1.ID, f2.ID)
-		require.NoError(t, svc.CancelFlow(f1.ID))
+		assert.ErrorIs(t, svc.CancelFlow(f1.ID), ErrFlowNotCancellable)
 		snap2, err := svc.FlowStatus(f2.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "pending", snap2.State)
@@ -630,29 +630,41 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 	t.Run("terminal flows are pruned upon finishing without waiting for next StartLogin", func(t *testing.T) {
 		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
 		var seq atomic.Int32
-		svc.RegisterProvider(&fakeAuthProvider{
-			name:        "prune",
-			displayName: "Prune",
-			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
-				n := seq.Add(1)
-				return &PendingFlow{
-					ID:      fmt.Sprintf("flow-prune-%d", n),
-					AuthURL: "https://auth.example.com/start",
-					Wait: func(context.Context) (credentials.Record, error) {
-						return credentials.Record{Provider: "prune", Kind: credentials.KindAPIKey, APIKey: "sk-p"}, nil
-					},
-				}, nil
-			},
-		})
-
-		total := flowtrack.DefaultMaxTerminal + 4
-		flows := make([]*PendingFlow, 0, total)
-		for i := 0; i < total; i++ {
-			f, err := svc.StartLogin(t.Context(), "prune", LoginOptions{})
-			require.NoError(t, err)
-			flows = append(flows, f)
+		for i := range maxConcurrentFlows {
+			name := fmt.Sprintf("prune-%d", i)
+			svc.RegisterProvider(&fakeAuthProvider{
+				name:        name,
+				displayName: name,
+				startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+					n := seq.Add(1)
+					return &PendingFlow{
+						ID:      fmt.Sprintf("flow-%s-%d", name, n),
+						AuthURL: "https://auth.example.com/start",
+						Wait: func(context.Context) (credentials.Record, error) {
+							return credentials.Record{Provider: name, Kind: credentials.KindAPIKey, APIKey: "sk-p"}, nil
+						},
+					}, nil
+				},
+			})
 		}
-		for _, f := range flows {
+
+		// Fill the terminal retention window sequentially.
+		for i := 0; i < flowtrack.DefaultMaxTerminal; i++ {
+			f, err := svc.StartLogin(t.Context(), "prune-0", LoginOptions{})
+			require.NoError(t, err)
+			_, err = f.Wait(t.Context())
+			require.NoError(t, err)
+		}
+		// Start maxConcurrentFlows pending flows across distinct providers so the
+		// registry exceeds DefaultMaxTerminal before any of them finish.
+		pending := make([]*PendingFlow, 0, maxConcurrentFlows)
+		for i := range maxConcurrentFlows {
+			f, err := svc.StartLogin(t.Context(), fmt.Sprintf("prune-%d", i), LoginOptions{})
+			require.NoError(t, err)
+			pending = append(pending, f)
+		}
+		require.Equal(t, flowtrack.DefaultMaxTerminal+maxConcurrentFlows, len(svc.flows.Snapshot()))
+		for _, f := range pending {
 			_, err := f.Wait(t.Context())
 			require.NoError(t, err)
 		}
@@ -785,7 +797,7 @@ func TestService_UniquePublicFlowIDsAndDirectFlowCancel(t *testing.T) {
 		assert.ErrorIs(t, waitErr, context.DeadlineExceeded)
 		snap, err := svc.FlowStatus(flow.ID)
 		require.NoError(t, err)
-		assert.Equal(t, "failed", snap.State)
+		assert.Equal(t, "expired", snap.State)
 	})
 
 	t.Run("Validate changing rec.Provider to another provider is rejected before commit", func(t *testing.T) {
@@ -1113,4 +1125,212 @@ func (b *syncSafeBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return string(b.buf)
+}
+
+func TestService_FlowExtensionsAndSelectLocal(t *testing.T) {
+	t.Run("SelectLocal validates inputs, saves atomically, and handles cleanup error", func(t *testing.T) {
+		svc, store := newTestAuthService(t, credentials.NewMemoryKeyring())
+		ctx := t.Context()
+
+		_, err := svc.SelectLocal(ctx, "openai", "http://127.0.0.1:11434/v1", "llama3")
+		require.Error(t, err)
+		_, err = svc.SelectLocal(ctx, "ollama", "", "llama3")
+		require.Error(t, err)
+		_, err = svc.SelectLocal(ctx, "lmstudio", "http://127.0.0.1:1234/v1", "   ")
+		require.Error(t, err)
+
+		cred, err := svc.SelectLocal(ctx, " OLLAMA ", "http://127.0.0.1:11434/v1", " llama3.2 ")
+		require.NoError(t, err)
+		assert.Equal(t, credentials.ProviderOllama, cred.Provider)
+		assert.Equal(t, credentials.KindLocal, cred.Kind)
+		assert.Equal(t, "llama3.2", cred.Model)
+		assert.False(t, cred.HasSecret)
+
+		active, err := store.GetActive(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, credentials.ProviderOllama, active)
+		stored, err := store.Get(ctx, credentials.ProviderOllama)
+		require.NoError(t, err)
+		assert.Equal(t, "http://127.0.0.1:11434/v1", stored.BaseURL)
+		assert.Equal(t, "llama3.2", stored.Model)
+
+		// FallbackCleanupError still returns the committed redacted credential.
+		wrapSvc := NewService(&cleanupErrStore{
+			Store: store,
+			cleanupErr: &credentials.FallbackCleanupError{
+				Provider: credentials.ProviderLMStudio,
+				Err:      errors.New("permission denied"),
+			},
+		}, slog.New(slog.DiscardHandler))
+		cred2, err := wrapSvc.SelectLocal(ctx, "lmstudio", "http://127.0.0.1:1234/v1", "qwen")
+		require.True(t, credentials.IsFallbackCleanupError(err))
+		assert.Equal(t, credentials.ProviderLMStudio, cred2.Provider)
+		assert.Equal(t, "qwen", cred2.Model)
+	})
+
+	t.Run("same-provider pending flow is replaced and global cap of 4 is enforced", func(t *testing.T) {
+		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
+		var startCalls atomic.Int32
+		canceledCh := make(chan string, 10)
+		for i := range 5 {
+			name := fmt.Sprintf("prov%d", i)
+			svc.RegisterProvider(&fakeAuthProvider{
+				name:        name,
+				displayName: name,
+				startFn: func(_ context.Context, _ LoginOptions) (*PendingFlow, error) {
+					n := startCalls.Add(1)
+					tag := fmt.Sprintf("%s-%d", name, n)
+					return &PendingFlow{
+						AuthURL:     "https://auth.example.com/" + tag + "?state=s",
+						RedirectURI: "http://127.0.0.1:12345/cb/" + tag,
+						Wait: func(wctx context.Context) (credentials.Record, error) {
+							<-wctx.Done()
+							return credentials.Record{}, wctx.Err()
+						},
+						Cancel: func() {
+							canceledCh <- tag
+						},
+					}, nil
+				},
+			})
+		}
+
+		// Fill all 4 concurrent pending slots.
+		flows := make([]*PendingFlow, 4)
+		for i := range 4 {
+			f, err := svc.StartLogin(t.Context(), fmt.Sprintf("prov%d", i), LoginOptions{Timeout: time.Minute})
+			require.NoError(t, err)
+			assert.False(t, f.ExpiresAt.IsZero())
+			snap, err := svc.FlowStatus(f.ID)
+			require.NoError(t, err)
+			assert.Equal(t, f.RedirectURI, snap.RedirectURI)
+			assert.Equal(t, f.ExpiresAt, snap.ExpiresAt)
+			flows[i] = f
+		}
+
+		// 5th distinct provider hits ErrTooManyFlows without invoking StartLogin.
+		callsBefore := startCalls.Load()
+		_, err := svc.StartLogin(t.Context(), "prov4", LoginOptions{})
+		require.ErrorIs(t, err, ErrTooManyFlows)
+		assert.Equal(t, callsBefore, startCalls.Load())
+
+		// Re-starting an existing provider (prov0) replaces its prior pending flow even at cap 4.
+		replacement, err := svc.StartLogin(t.Context(), "prov0", LoginOptions{})
+		require.NoError(t, err)
+		assert.NotEqual(t, flows[0].ID, replacement.ID)
+
+		select {
+		case tag := <-canceledCh:
+			assert.Equal(t, "prov0-1", tag)
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected replaced flow cancel hook to run")
+		}
+
+		oldSnap, err := svc.FlowStatus(flows[0].ID)
+		require.NoError(t, err)
+		assert.Equal(t, "canceled", oldSnap.State)
+		assert.Empty(t, oldSnap.AuthURL)
+		assert.Empty(t, oldSnap.RedirectURI)
+		assert.ErrorIs(t, svc.CancelFlow(flows[0].ID), ErrFlowNotCancellable)
+
+		// CancelAllFlows cancels all remaining 4 pending flows.
+		svc.CancelAllFlows()
+		for _, id := range []string{replacement.ID, flows[1].ID, flows[2].ID, flows[3].ID} {
+			snap, sErr := svc.FlowStatus(id)
+			require.NoError(t, sErr)
+			assert.Equal(t, "canceled", snap.State)
+			assert.Empty(t, snap.AuthURL)
+			assert.Empty(t, snap.RedirectURI)
+		}
+	})
+
+	t.Run("completed snapshot deep-clones credential and expired/committing states map cleanly", func(t *testing.T) {
+		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "clonep",
+			displayName: "Clone",
+			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL:     "https://auth.example.com/start?state=1",
+					RedirectURI: "http://127.0.0.1:9999/cb",
+					Wait: func(context.Context) (credentials.Record, error) {
+						return credentials.Record{
+							Provider: "clonep",
+							Kind:     credentials.KindOAuthPKCE,
+							APIKey:   "sk-secret-value",
+							Scopes:   []string{"read", "write"},
+						}, nil
+					},
+				}, nil
+			},
+		})
+
+		f, err := svc.StartLogin(t.Context(), "clonep", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		_, err = f.Wait(t.Context())
+		require.NoError(t, err)
+
+		snap1, err := svc.FlowStatus(f.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "completed", snap1.State)
+		assert.Empty(t, snap1.AuthURL)
+		assert.Empty(t, snap1.RedirectURI)
+		require.NotNil(t, snap1.Credential)
+		assert.Equal(t, []string{"read", "write"}, snap1.Credential.Scopes)
+		snap1.Credential.Scopes[0] = "mutated"
+
+		snap2, err := svc.FlowStatus(f.ID)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"read", "write"}, snap2.Credential.Scopes)
+		assert.ErrorIs(t, svc.CancelFlow(f.ID), ErrFlowNotCancellable)
+	})
+
+	t.Run("expired flow returns DeadlineExceeded and ErrFlowNotCancellable; committing timeout stays failed", func(t *testing.T) {
+		svc, baseStore := newTestAuthService(t, credentials.NewMemoryKeyring())
+		cleaned := make(chan struct{})
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "expp",
+			displayName: "Exp",
+			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL:     "https://auth.example.com/exp?state=1",
+					RedirectURI: "http://127.0.0.1:9999/cb",
+					Wait: func(ctx context.Context) (credentials.Record, error) {
+						<-ctx.Done()
+						return credentials.Record{}, ctx.Err()
+					},
+					Cancel: func() { close(cleaned) },
+				}, nil
+			},
+		})
+		f, err := svc.StartLogin(t.Context(), "expp", LoginOptions{Timeout: 15 * time.Millisecond})
+		require.NoError(t, err)
+		<-cleaned
+		_, waitErr := f.Wait(t.Context())
+		assert.ErrorIs(t, waitErr, context.DeadlineExceeded)
+		snap, err := svc.FlowStatus(f.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "expired", snap.State)
+		assert.ErrorIs(t, svc.CancelFlow(f.ID), ErrFlowNotCancellable)
+
+		// Pre-canceled context is rejected before invoking provider.
+		canceledCtx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err = svc.StartLogin(canceledCtx, "expp", LoginOptions{})
+		assert.ErrorIs(t, err, context.Canceled)
+
+		// Write timeout after entering committing stays "failed", not "expired".
+		failSvc := NewService(&failingActiveStore{
+			Store:        baseStore,
+			setActiveErr: context.DeadlineExceeded,
+		}, slog.New(slog.DiscardHandler))
+		failSvc.RegisterProvider(&fakeAuthProvider{name: "commitdl", displayName: "CommitDL"})
+		cf, err := failSvc.StartLogin(t.Context(), "commitdl", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		_, waitErr = cf.Wait(t.Context())
+		require.ErrorIs(t, waitErr, context.DeadlineExceeded)
+		cSnap, err := failSvc.FlowStatus(cf.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "failed", cSnap.State)
+	})
 }

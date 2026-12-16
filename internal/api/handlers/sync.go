@@ -114,6 +114,8 @@ func (h *SyncHandler) writeStartSyncError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, service.ErrInvalidSyncRequest):
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError(httpsec.SanitizeDiagnosticText(err.Error())))
+	case errors.Is(err, service.ErrSyncNotConfigured):
+		h.WriteError(w, http.StatusServiceUnavailable, dto.NotConfiguredError(httpsec.SanitizeDiagnosticText(err.Error())))
 	case errors.Is(err, service.ErrServiceShuttingDown), errors.Is(err, service.ErrTargetDiscoveryNotConfigured):
 		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError(err.Error()))
 	case errors.Is(err, service.ErrSyncAlreadyRunning):

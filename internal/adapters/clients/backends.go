@@ -839,7 +839,7 @@ func buildLocalBackendWithSource(provider, defaultBaseURL string, cfg *config.Co
 	}
 	model := resolveLocalModelPrecedence(cfg, storeModel)
 	if model == "" {
-		return nil, nil, "", fmt.Errorf("CATEGORIZER_PROVIDER=%s requires a local model name — %s", provider, localBackendFixHint)
+		return nil, nil, "", missingLLMKeyError{msg: fmt.Sprintf("CATEGORIZER_PROVIDER=%s requires a local model name — %s", provider, localBackendFixHint)}
 	}
 
 	b, _, err := newLocalBackend(provider, defaultBaseURL, baseURLRaw, label, model, logger)

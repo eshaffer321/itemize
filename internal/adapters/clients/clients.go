@@ -494,22 +494,43 @@ func resolveOpenAIBaseURL(raw string, hasAPIKey bool) (normalized string, isCust
 	return normalized, !isDefault, nil
 }
 
+// ErrMissingLLMKey indicates an explicitly selected LLM provider is missing its
+// required credential or local model name.
+var ErrMissingLLMKey = errors.New("LLM provider credential or model not configured")
+
+type missingLLMKeyError struct {
+	msg string
+}
+
+func (e missingLLMKeyError) Error() string { return e.msg }
+func (e missingLLMKeyError) Is(target error) bool {
+	return target == ErrMissingLLMKey
+}
+
+// IsNotConfiguredError reports whether err indicates missing Monarch or LLM
+// configuration (distinct from invalid config or transient store failures).
+func IsNotConfiguredError(err error) bool {
+	return errors.Is(err, ErrMonarchNotConfigured) ||
+		errors.Is(err, ErrNoLLMConfigured) ||
+		errors.Is(err, ErrMissingLLMKey)
+}
+
 func errMissingKey(provider string) error {
 	switch provider {
 	case providerOpenAI:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=openai but OPENAI_API_KEY is not set")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=openai but OPENAI_API_KEY is not set"}
 	case providerOpenAIDecisions:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=openai-decisions but OPENAI_API_KEY is not set")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=openai-decisions but OPENAI_API_KEY is not set"}
 	case providerAnthropic:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=anthropic but ANTHROPIC_API_KEY (or CLAUDE_API_KEY) is not set")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=anthropic but ANTHROPIC_API_KEY (or CLAUDE_API_KEY) is not set"}
 	case providerChatGPT:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=chatgpt but ChatGPT session is not set — run 'itemize auth login chatgpt'")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=chatgpt but ChatGPT session is not set — run 'itemize auth login chatgpt'"}
 	case providerOpenRouter:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=openrouter but OpenRouter API key is not set — run 'itemize auth login openrouter' or set OPENROUTER_API_KEY")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=openrouter but OpenRouter API key is not set — run 'itemize auth login openrouter' or set OPENROUTER_API_KEY"}
 	case providerGemini:
-		return fmt.Errorf("CATEGORIZER_PROVIDER=gemini but GEMINI_API_KEY is not set")
+		return missingLLMKeyError{msg: "CATEGORIZER_PROVIDER=gemini but GEMINI_API_KEY is not set"}
 	default:
-		return fmt.Errorf("missing API key for provider %q", provider)
+		return missingLLMKeyError{msg: fmt.Sprintf("missing API key for provider %q", provider)}
 	}
 }
 

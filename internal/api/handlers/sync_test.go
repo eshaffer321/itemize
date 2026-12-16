@@ -1392,3 +1392,45 @@ func TestSyncHandler_ToMultiSyncResultResponseProjection(t *testing.T) {
 		assert.Contains(t, string(raw), `"skipped_targets":[]`)
 	})
 }
+
+func TestSyncHandler_NotConfiguredReturns503(t *testing.T) {
+	svc := service.NewSyncService(
+		&config.Config{},
+		nil,
+		storage.NewMockRepository(),
+		nil,
+		map[string]service.ProviderFactory{
+			"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return nil, nil
+			},
+		},
+		service.WithClientFactory(func() (*clients.Clients, error) {
+			return nil, clients.ErrNoLLMConfigured
+		}),
+		service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		}),
+	)
+	h := NewSyncHandler(svc)
+
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		call func(http.ResponseWriter, *http.Request)
+	}{
+		{"single sync", "/api/sync", `{"provider":"walmart","dry_run":true}`, h.StartSync},
+		{"multi sync", "/api/sync/all", `{"dry_run":true}`, h.StartMultiSync},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			tc.call(rec, req)
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+			var apiErr dto.APIError
+			require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+			assert.Equal(t, dto.ErrCodeNotConfigured, apiErr.Code)
+		})
+	}
+}
