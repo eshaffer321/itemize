@@ -143,8 +143,14 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	onlineOrders, onlineErr := p.fetchOnlineOrders(ctx, client, opts)
 	if onlineErr != nil {
-		if IsAuthError(onlineErr) || errors.Is(onlineErr, context.Canceled) || errors.Is(onlineErr, context.DeadlineExceeded) {
+		if IsAuthError(onlineErr) || errors.Is(onlineErr, context.Canceled) {
 			return providers.FetchResult{}, onlineErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(onlineErr, ctxErr) {
+				return providers.FetchResult{}, onlineErr
+			}
+			return providers.FetchResult{}, ctxErr
 		}
 		result.PartialErrors = append(result.PartialErrors, onlineErr)
 	} else {

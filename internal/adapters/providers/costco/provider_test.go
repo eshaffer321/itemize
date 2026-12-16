@@ -1591,29 +1591,51 @@ func TestProvider_FetchOrders_FailFast(t *testing.T) {
 	}
 
 	cases := []struct {
-		name      string
-		onlineErr error
-		wantErr   error
+		name           string
+		makeCtx        func() (context.Context, context.CancelFunc)
+		onlineErr      error
+		wantErr        error
+		wantOnlineWrap bool
 	}{
 		{
-			name:      "auth error fails fast without calling receipts",
-			onlineErr: &costcogo.AuthError{StatusCode: 401, Description: "token expired"},
-			wantErr:   costcogo.ErrAuth,
+			name:           "auth error fails fast without calling receipts",
+			onlineErr:      &costcogo.AuthError{StatusCode: 401, Description: "token expired"},
+			wantErr:        costcogo.ErrAuth,
+			wantOnlineWrap: true,
 		},
 		{
-			name:      "context canceled fails fast without calling receipts",
-			onlineErr: context.Canceled,
-			wantErr:   context.Canceled,
+			name:           "context canceled fails fast without calling receipts",
+			onlineErr:      context.Canceled,
+			wantErr:        context.Canceled,
+			wantOnlineWrap: true,
 		},
 		{
-			name:      "context deadline exceeded fails fast without calling receipts",
-			onlineErr: context.DeadlineExceeded,
+			name: "caller deadline exceeded fails fast without calling receipts",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			onlineErr:      context.DeadlineExceeded,
+			wantErr:        context.DeadlineExceeded,
+			wantOnlineWrap: true,
+		},
+		{
+			name: "caller deadline exceeded overrides non-context online error",
+			makeCtx: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			},
+			onlineErr: errors.New("unexpected EOF"),
 			wantErr:   context.DeadlineExceeded,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			if tc.makeCtx != nil {
+				var cancel context.CancelFunc
+				ctx, cancel = tc.makeCtx()
+				defer cancel()
+			}
 			handler := &captureLogHandler{}
 			client := &fakeCostcoClient{
 				onlineErr:   tc.onlineErr,
@@ -1621,7 +1643,7 @@ func TestProvider_FetchOrders_FailFast(t *testing.T) {
 			}
 			p := &Provider{client: client, logger: slog.New(handler)}
 
-			res, err := p.FetchOrders(context.Background(), opts)
+			res, err := p.FetchOrders(ctx, opts)
 			require.Error(t, err)
 			assert.ErrorIs(t, err, tc.wantErr)
 			assert.Equal(t, errors.Is(tc.wantErr, costcogo.ErrAuth), IsAuthError(err))
@@ -1629,11 +1651,37 @@ func TestProvider_FetchOrders_FailFast(t *testing.T) {
 			assert.Empty(t, res.PartialErrors)
 			assert.Equal(t, 1, client.onlineCalls)
 			assert.Equal(t, 0, client.receiptsCalls, "GetReceipts must not be called after a fail-fast online error")
-			assert.Contains(t, err.Error(), "failed to get online orders")
+			if tc.wantOnlineWrap {
+				assert.Contains(t, err.Error(), "failed to get online orders")
+			}
 			assert.NotContains(t, err.Error(), "failed to get receipts")
 			assert.False(t, handler.hasLevel(slog.LevelError), "provider must not log ERROR when returning a fetch error")
 		})
 	}
+
+	t.Run("per-request timeout while caller ctx is live still calls receipts", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			onlineErr: context.DeadlineExceeded,
+			receipts: &costcogo.ReceiptsWithCountsResponse{
+				Receipts: []costcogo.Receipt{{
+					TransactionBarcode: "VISA_002",
+					DocumentType:       "WarehouseReceipts",
+					TransactionDate:    "2026-12-02",
+					Total:              25,
+					TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA"}},
+				}},
+			},
+		}
+		p := &Provider{client: client, logger: slog.Default()}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		assert.Equal(t, 1, client.onlineCalls)
+		assert.Equal(t, 1, client.receiptsCalls)
+		require.Len(t, res.Orders, 1)
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], context.DeadlineExceeded)
+	})
 
 	t.Run("non-auth online error still calls receipts", func(t *testing.T) {
 		netErr := errors.New("connection reset by peer")
