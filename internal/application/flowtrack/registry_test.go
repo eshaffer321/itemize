@@ -75,7 +75,7 @@ func TestRegistry_PutPutIfFindSnapshotAndPrune(t *testing.T) {
 	}
 
 	active := NewFlow(sampleSnap{ID: "active", State: "pending"}, nil, base)
-	reg.Put(" active ", active, termInfo)
+	require.NoError(t, reg.PutWithPolicy(" active ", active, PutPolicy[*Flow[sampleSnap]]{TerminalInfo: termInfo}))
 	got, ok := reg.Get("active")
 	require.True(t, ok)
 	assert.Equal(t, active, got)
@@ -144,7 +144,7 @@ func TestRegistry_PutPutIfFindSnapshotAndPrune(t *testing.T) {
 	assert.Equal(t, DefaultMaxTerminal, defReg.maxTerminal)
 	hookCalls := 0
 	pending := NewFlow(sampleSnap{ID: "p1", State: "pending"}, func() { hookCalls++ }, base)
-	defReg.Put("p1", pending, termInfo)
+	require.NoError(t, defReg.PutWithPolicy("p1", pending, PutPolicy[*Flow[sampleSnap]]{TerminalInfo: termInfo}))
 	var deferredHook func()
 	defReg.CancelAll(func(f *Flow[sampleSnap]) {
 		ok, hook := f.MarkCanceled(base.Add(time.Second), context.Canceled, func(s *sampleSnap, _ error) bool {

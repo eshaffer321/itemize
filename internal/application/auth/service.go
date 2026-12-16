@@ -294,6 +294,8 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 	if !ok {
 		return nil, fmt.Errorf("%w %q", ErrUnknownProvider, strings.TrimSpace(provider))
 	}
+	// Fast-fail before p.StartLogin opens an ephemeral loopback listener when the
+	// global cap is already full; PutWithPolicy enforces the same cap atomically.
 	if s.flows.Count(func(tf *authFlow) bool { return isPendingOtherProvider(tf, key) }) >= flowtrack.DefaultMaxConcurrent {
 		return nil, ErrTooManyFlows
 	}

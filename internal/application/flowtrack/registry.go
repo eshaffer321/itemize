@@ -126,14 +126,6 @@ func (r *Registry[T]) Get(id string) (T, bool) {
 	return v, ok
 }
 
-// Put stores flow under id and prunes excess terminal entries.
-func (r *Registry[T]) Put(id string, flow T, terminalInfo func(T) (bool, time.Time)) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.flows[strings.TrimSpace(id)] = flow
-	r.pruneLocked(terminalInfo)
-}
-
 // PutPolicy configures atomic admission checks when registering a new flow.
 type PutPolicy[T any] struct {
 	MaxActive       int
