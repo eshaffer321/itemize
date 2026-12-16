@@ -315,7 +315,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 
 	select {
 	case err := <-startErrCh:
-		shutdownCtx, cancel := context.WithTimeout(ctx, serveShutdownTimeout(deps.shutdownTimeout))
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), serveShutdownTimeout(deps.shutdownTimeout))
 		defer cancel()
 		srvShutdownErr, syncShutdownErr := drainServe(shutdownCtx, server, syncService, logger)
 		return errors.Join(err, srvShutdownErr, syncShutdownErr)

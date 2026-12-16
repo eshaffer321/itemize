@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -965,9 +966,12 @@ func TestRunServe_AuthRoutesMountedAndShutdownCancelsPendingFlow(t *testing.T) {
 	cancel()
 	require.NoError(t, <-errCh)
 
-	cbResp, cbErr := httpClient.Get(started.RedirectURI)
-	if cbResp != nil {
-		_ = cbResp.Body.Close()
+	cbParsed, err := url.Parse(started.RedirectURI)
+	require.NoError(t, err)
+	conn, dialErr := net.DialTimeout("tcp", cbParsed.Host, 500*time.Millisecond)
+	if conn != nil {
+		_ = conn.Close()
 	}
-	assert.Error(t, cbErr, "ephemeral OAuth callback listener must be closed after runServe shutdown")
+	require.Error(t, dialErr, "ephemeral OAuth callback listener must be closed after runServe shutdown")
+	assert.ErrorIs(t, dialErr, syscall.ECONNREFUSED)
 }

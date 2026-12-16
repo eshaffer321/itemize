@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -502,7 +503,8 @@ func TestAuthIntegration_RealTCPLoopbackDNSRebindingAndShutdown(t *testing.T) {
 	if connAfter != nil {
 		_ = connAfter.Close()
 	}
-	assert.Error(t, err, "Server.Shutdown must close in-flight OAuth callback listener immediately")
+	require.Error(t, err, "Server.Shutdown must close in-flight OAuth callback listener immediately")
+	assert.ErrorIs(t, err, syscall.ECONNREFUSED)
 }
 
 func TestAuthIntegration_LocalSelectEnvShadowingAndHostIDSurvival(t *testing.T) {

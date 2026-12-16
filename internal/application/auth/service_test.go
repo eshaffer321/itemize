@@ -1426,16 +1426,22 @@ func TestService_FlowExtensionsAndSelectLocal(t *testing.T) {
 			},
 		})
 
-		dlCtx, dlCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		dlCtx, dlCancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
 		defer dlCancel()
-		f, err := svc.StartLogin(dlCtx, "racep", LoginOptions{Timeout: 30 * time.Millisecond})
+		f, err := svc.StartLogin(dlCtx, "racep", LoginOptions{Timeout: 150 * time.Millisecond})
 		require.NoError(t, err)
 		waitDone := make(chan error, 1)
 		go func() {
 			_, wErr := f.Wait(t.Context())
 			waitDone <- wErr
 		}()
-		<-valEntered
+		select {
+		case <-valEntered:
+		case wErr := <-waitDone:
+			t.Fatalf("Wait exited before Validate entered: %v", wErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for Validate to enter")
+		}
 
 		// Record canceled without running runCleanup so dlCtx expires before commit-point check.
 		tf, ok := svc.flows.Get(f.ID)
@@ -1451,6 +1457,85 @@ func TestService_FlowExtensionsAndSelectLocal(t *testing.T) {
 		allowOnce.Do(func() { close(allowValReturn) })
 
 		require.ErrorIs(t, <-waitDone, context.Canceled)
+		snap, err := svc.FlowStatus(f.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "canceled", snap.State)
+	})
+
+	t.Run("expired slow StartLogin does not evict live flow and Validate timeout stays failed", func(t *testing.T) {
+		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
+		var firstCanceled, secondCanceled atomic.Bool
+		var callNum atomic.Int32
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "slowp",
+			displayName: "SlowP",
+			startFn: func(ctx context.Context, _ LoginOptions) (*PendingFlow, error) {
+				n := callNum.Add(1)
+				if n == 2 {
+					<-ctx.Done()
+				}
+				return &PendingFlow{
+					AuthURL: "https://auth.example.com/slow",
+					Wait: func(wctx context.Context) (credentials.Record, error) {
+						<-wctx.Done()
+						return credentials.Record{}, wctx.Err()
+					},
+					Cancel: func() {
+						if n == 1 {
+							firstCanceled.Store(true)
+						} else {
+							secondCanceled.Store(true)
+						}
+					},
+				}, nil
+			},
+		})
+		f1, err := svc.StartLogin(t.Context(), "slowp", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		_, err = svc.StartLogin(t.Context(), "slowp", LoginOptions{Timeout: 15 * time.Millisecond})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.False(t, firstCanceled.Load(), "expired StartLogin must not evict live flow")
+		assert.True(t, secondCanceled.Load(), "expired StartLogin must clean up its own flow")
+		snap1, err := svc.FlowStatus(f1.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "pending", snap1.State)
+		require.NoError(t, svc.CancelFlow(f1.ID))
+
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "valto",
+			displayName: "ValTO",
+			validateFn: func(context.Context, *credentials.Record) error {
+				return fmt.Errorf("upstream key check: %w", context.DeadlineExceeded)
+			},
+		})
+		f2, err := svc.StartLogin(t.Context(), "valto", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		_, err = f2.Wait(t.Context())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		snap2, err := svc.FlowStatus(f2.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "failed", snap2.State, "internal Validate timeout on a live flow must be failed, not expired")
+	})
+
+	t.Run("LogoutExisting cancels pending first-login flow before returning ErrNotFound", func(t *testing.T) {
+		svc, _ := newTestAuthService(t, credentials.NewMemoryKeyring())
+		svc.RegisterProvider(&fakeAuthProvider{
+			name:        "firstlogin",
+			displayName: "FirstLogin",
+			startFn: func(context.Context, LoginOptions) (*PendingFlow, error) {
+				return &PendingFlow{
+					AuthURL: "https://auth.example.com/first",
+					Wait: func(wctx context.Context) (credentials.Record, error) {
+						<-wctx.Done()
+						return credentials.Record{}, wctx.Err()
+					},
+				}, nil
+			},
+		})
+		f, err := svc.StartLogin(t.Context(), "firstlogin", LoginOptions{Timeout: time.Minute})
+		require.NoError(t, err)
+		err = svc.LogoutExisting(t.Context(), "firstlogin")
+		require.ErrorIs(t, err, credentials.ErrNotFound)
 		snap, err := svc.FlowStatus(f.ID)
 		require.NoError(t, err)
 		assert.Equal(t, "canceled", snap.State)

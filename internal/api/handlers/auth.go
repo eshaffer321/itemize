@@ -338,28 +338,16 @@ func (h *AuthHandler) Disconnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rec, err := h.authService.Store().Get(r.Context(), provider)
-	if err != nil {
-		if errors.Is(err, credentials.ErrNotFound) {
-			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("credential"))
-			return
-		}
-		h.logger.Error("failed to look up credential before disconnect", "provider", provider, "error", sanitizeAuthError(err))
-		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
-		return
-	}
-	if rec == nil {
-		h.WriteError(w, http.StatusNotFound, dto.NotFoundError("credential"))
-		return
-	}
-
-	if err := h.authService.Logout(r.Context(), provider); err != nil {
-		if errors.Is(err, authsvc.ErrFlowNotCancellable) {
+	if err := h.authService.LogoutExisting(r.Context(), provider); err != nil {
+		switch {
+		case errors.Is(err, authsvc.ErrFlowNotCancellable):
 			h.WriteError(w, http.StatusConflict, dto.ConflictError("an auth flow for this provider is currently completing"))
-			return
+		case errors.Is(err, credentials.ErrNotFound):
+			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("credential"))
+		default:
+			h.logger.Error("failed to disconnect auth provider", "provider", provider, "error", sanitizeAuthError(err))
+			h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		}
-		h.logger.Error("failed to disconnect auth provider", "provider", provider, "error", sanitizeAuthError(err))
-		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
 
@@ -445,6 +433,13 @@ func (h *AuthHandler) SelectLocal(w http.ResponseWriter, r *http.Request) {
 				msg = msg + ": " + sanitizeAuthError(compatSrv.Err)
 			}
 			h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(dto.ErrCodeLocalServerUnreachable, msg))
+			return
+		}
+		if !localprobe.HasModel(kind, compatSrv.Models, model) {
+			h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(
+				dto.ErrCodeModelNotFound,
+				fmt.Sprintf("model %q was not found on %s OpenAI-compatible endpoint", model, spec.Name),
+			))
 			return
 		}
 	}

@@ -704,7 +704,7 @@ func TestAuthHandler_SelectLocalVerifiesOpenAICompatibleEndpoint(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/tags":
-			_, _ = w.Write([]byte(`{"models":[{"name":"llama3.2:latest","capabilities":["completion"]}]}`))
+			_, _ = w.Write([]byte(`{"models":[{"name":"llama3.2:latest","capabilities":["completion"]},{"name":"only-in-tags:latest","capabilities":["completion"]}]}`))
 		case "/v1/models":
 			_, _ = w.Write([]byte(`{"data":[{"id":"qwen2.5"},{"id":"llama3.2:latest"}]}`))
 		default:
@@ -734,6 +734,12 @@ func TestAuthHandler_SelectLocalVerifiesOpenAICompatibleEndpoint(t *testing.T) {
 	require.Equal(t, http.StatusUnprocessableEntity, recLMModels.Code)
 	require.NoError(t, json.NewDecoder(recLMModels.Body).Decode(&apiErr))
 	assert.Equal(t, dto.ErrCodeLocalServerUnreachable, apiErr.Code)
+
+	// Model present in /api/tags but missing from /v1/models is rejected with 422 model_not_found.
+	recMissingCompat := post(fmt.Sprintf(`{"provider":"ollama","base_url":%q,"model":"only-in-tags"}`, srv.URL+"/v1"))
+	require.Equal(t, http.StatusUnprocessableEntity, recMissingCompat.Code)
+	require.NoError(t, json.NewDecoder(recMissingCompat.Body).Decode(&apiErr))
+	assert.Equal(t, dto.ErrCodeModelNotFound, apiErr.Code)
 
 	// Canonical /v1 URLs pass for both Ollama and LM Studio.
 	recOllamaV1 := post(fmt.Sprintf(`{"provider":"ollama","base_url":%q,"model":"llama3.2"}`, srv.URL+"/v1"))

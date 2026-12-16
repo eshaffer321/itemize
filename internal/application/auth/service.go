@@ -345,7 +345,9 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 	pLock.Lock()
 	var replacedCancels []func()
 	putErr := s.flows.PutIf(flowID, tf, func(flows map[string]*authFlow) error {
-		if err := ctx.Err(); err != nil {
+		// Check flowCtx (covers both parent ctx cancellation and opts.Timeout expiry)
+		// so a slow provider StartLogin that already expired never evicts a live flow.
+		if err := flowCtx.Err(); err != nil {
 			return err
 		}
 		var sameProvider []*authFlow
@@ -479,7 +481,11 @@ func (s *Service) StartLogin(ctx context.Context, provider string, opts LoginOpt
 			rec.Provider = key
 		}
 		if err := p.Validate(execCtx, &rec); err != nil {
-			return credentials.Record{}, s.markFlowFailedOrCanceled(tf, resolveWaitFlowErr(tf, flowCtx, waitCtx, err))
+			valErr := resolveWaitFlowErr(tf, flowCtx, waitCtx, err)
+			// An internal deadline inside Validate while flowCtx and waitCtx are still
+			// live is a provider timeout ("failed"), not OAuth consent expiry.
+			allowExpired := flowCtx.Err() != nil || waitCtx.Err() != nil
+			return credentials.Record{}, s.markFlowFailedOrCanceled(tf, valErr, allowExpired)
 		}
 		if norm := normalizeProvider(rec.Provider); norm == "" {
 			rec.Provider = key
@@ -680,8 +686,19 @@ func (s *Service) Status(ctx context.Context) (AuthStatus, error) {
 
 // Logout cancels any pending login flow for provider, rejects with
 // ErrFlowNotCancellable if a matching flow is currently committing, and removes
-// saved credentials for provider from the store.
+// saved credentials for provider from the store (succeeding even if none exist).
 func (s *Service) Logout(ctx context.Context, provider string) error {
+	return s.logout(ctx, provider, false)
+}
+
+// LogoutExisting behaves like Logout, except it returns credentials.ErrNotFound
+// after checking for committing flows and canceling any pending flows when no
+// saved credential exists for provider.
+func (s *Service) LogoutExisting(ctx context.Context, provider string) error {
+	return s.logout(ctx, provider, true)
+}
+
+func (s *Service) logout(ctx context.Context, provider string, requireExisting bool) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -715,6 +732,16 @@ func (s *Service) Logout(ctx context.Context, provider string) error {
 			if tf.Snapshot(nil).State == "committing" {
 				return ErrFlowNotCancellable
 			}
+		}
+	}
+
+	if requireExisting {
+		rec, err := s.store.Get(ctx, key)
+		if err != nil {
+			return err
+		}
+		if rec == nil {
+			return credentials.ErrNotFound
 		}
 	}
 
@@ -815,7 +842,8 @@ func flowCanceledOrErr(tf *authFlow, ctx context.Context) error {
 	return nil
 }
 
-func (s *Service) markFlowFailedOrCanceled(tf *authFlow, err error) error {
+func (s *Service) markFlowFailedOrCanceled(tf *authFlow, err error, allowExpired ...bool) error {
+	canExpire := len(allowExpired) == 0 || allowExpired[0]
 	var resolved error
 	tf.WithLock(func(snap *FlowSnapshot, te *error, cancelFn *func(), updatedAt *time.Time) {
 		if *te != nil {
@@ -829,7 +857,11 @@ func (s *Service) markFlowFailedOrCanceled(tf *authFlow, err error) error {
 			snap.State = "failed"
 		case "canceled", "expired":
 		default:
-			snap.State = terminalStateForErr(err)
+			if !canExpire && errors.Is(err, context.DeadlineExceeded) {
+				snap.State = "failed"
+			} else {
+				snap.State = terminalStateForErr(err)
+			}
 		}
 		*te = err
 		snap.Error = err.Error()
