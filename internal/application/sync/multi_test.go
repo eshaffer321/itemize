@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	amazongo "github.com/eshaffer321/amazon-go"
+	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -191,6 +192,23 @@ func TestIsProviderAuthFailure_StatusCodesMatchOnlyStandalone(t *testing.T) {
 	for _, msg := range []string{"401", "HTTP 401", "status=403", "status: 456, retry", "(HTTP 401)", `{"code":403}`, "http_401", "HTTP401"} {
 		assert.True(t, IsProviderAuthFailure(errors.New(msg)), msg)
 	}
+}
+
+type opaqueCostcoAuthError struct{}
+
+func (opaqueCostcoAuthError) Error() string { return "upstream lookup failed" }
+func (opaqueCostcoAuthError) Unwrap() error { return costcogo.ErrAuth }
+
+func TestIsProviderAuthFailure_CostcoSentinel(t *testing.T) {
+	// Text contains no auth keywords; only typed costcogo.ErrAuth sentinel can classify it.
+	assert.True(t, IsProviderAuthFailure(opaqueCostcoAuthError{}))
+	assert.True(t, IsTypedProviderAuthFailure(opaqueCostcoAuthError{}))
+	assert.True(t, IsProviderAuthFailure(&costcogo.AuthError{StatusCode: 0, Description: "refresh token not set"}))
+
+	// Nil, Monarch auth, and Amazon blocked errors are never typed provider auth failures.
+	assert.False(t, IsTypedProviderAuthFailure(nil))
+	assert.False(t, IsTypedProviderAuthFailure(ErrMonarchAuth))
+	assert.False(t, IsTypedProviderAuthFailure(amazongo.ErrBlocked))
 }
 
 func TestIsProviderAuthAndBlockedFailure_AmazonSentinelsOverrideSubstrings(t *testing.T) {

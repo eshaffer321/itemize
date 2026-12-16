@@ -332,6 +332,9 @@ func ClassifyErrorKindForProvider(err error, provider string) string {
 	if sync.IsProviderBlockedFailure(err) {
 		return "provider_blocked"
 	}
+	if (provider == "" || isRetailProvider(provider)) && sync.IsTypedProviderAuthFailure(err) {
+		return "provider_auth"
+	}
 	lower := strings.ToLower(err.Error())
 	configMarkers := []string{
 		"not set",
