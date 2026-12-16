@@ -419,9 +419,8 @@ func (h *AmazonHandler) ProcessOrder(
 		usedTxnIDs[t.ID] = true
 	}
 
-	// Step 5: Consolidate multi-transaction matches. When reviewing
-	// interactively, consolidation is deferred until the user approves so a
-	// skip/quit never leaves merged or deleted transactions behind.
+	// Step 5: Prepare to consolidate multi-transaction matches. Run allocation
+	// before merging charges, and wait for approval when reviewing interactively.
 	result.MatchedTransactionCount = len(matchedTxns)
 	deferConsolidation := h.reviewing() && len(matchedTxns) > 1 && consolidatedTxn == nil
 	mergeTotal := sumMatchedTransactions(matchedTxns)
@@ -451,18 +450,6 @@ func (h *AmazonHandler) ProcessOrder(
 			"original_count", len(matchedTxns))
 		return nil
 	}
-	if consolidatedTxn == nil && !deferConsolidation {
-		if len(matchedTxns) > 1 {
-			if err := consolidate(); err != nil {
-				return nil, err
-			}
-		} else if len(matchedTxns) == 1 {
-			consolidatedTxn = matchedTxns[0]
-		}
-	} else if consolidatedTxn != nil && result.MatchedTransactionCount == 0 {
-		result.MatchedTransactionCount = 1
-	}
-
 	// Step 6: Pro-rata allocation
 	// For Monarch-discovered charges, use the order total and all items since we
 	// don't have per-shipment mapping. For provider-validated charges, use the
@@ -507,6 +494,18 @@ func (h *AmazonHandler) ProcessOrder(
 		"multiplier", allocResult.Multiplier,
 		"total_allocated", allocResult.TotalAllocated,
 		"monarch_discovered", monarchDiscovered)
+
+	if consolidatedTxn == nil && !deferConsolidation {
+		if len(matchedTxns) > 1 {
+			if err := consolidate(); err != nil {
+				return nil, err
+			}
+		} else if len(matchedTxns) == 1 {
+			consolidatedTxn = matchedTxns[0]
+		}
+	} else if consolidatedTxn != nil && result.MatchedTransactionCount == 0 {
+		result.MatchedTransactionCount = 1
+	}
 
 	// Step 7: Create an allocated order for the splitter using the per-shipment items
 	allocatedOrder := &allocatedAmazonOrder{

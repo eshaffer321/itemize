@@ -16,6 +16,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -157,6 +158,77 @@ func contains(ids []string, id string) bool {
 		}
 	}
 	return false
+}
+
+func TestAmazonMissingItems_LeavesPostedChargesUntouched(t *testing.T) {
+	testenv.Isolate(t)
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{name: "live"},
+		{name: "dry run", opts: Options{DryRun: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newUnfinishedMergeEnv(t)
+			parsed := *e.order.GetRawData().(*amazonprovider.ParsedOrder)
+			parsed.Items = nil
+			parsed.Total = 70
+			parsed.Subtotal = 50
+			parsed.Transactions = []*amazonprovider.ParsedTransaction{parsed.Transactions[0], parsed.Transactions[2]}
+			e.order = amazonprovider.NewOrder(&parsed, nil)
+			delete(e.txSvc.txns, "t30")
+			e.txSvc.undeletable = nil
+			var logs bytes.Buffer
+			e.orch.consolidator.logger = slog.New(slog.NewTextHandler(&logs, nil))
+
+			err := e.sync(t, tc.opts)
+
+			require.EqualError(t, err, "allocation error: no items to allocate")
+			assert.Empty(t, e.txSvc.calls)
+			assert.Empty(t, e.txSvc.deleted)
+			assert.Empty(t, e.txSvc.splits)
+			assert.NotContains(t, logs.String(), "Consolidating transactions")
+			snapshots, err := e.store.GetTransactionSnapshots(parsed.ID)
+			require.NoError(t, err)
+			assert.Empty(t, snapshots)
+			require.Contains(t, e.txSvc.txns, "t50")
+			require.Contains(t, e.txSvc.txns, "t20")
+			assert.InDelta(t, -50, e.txSvc.txns["t50"].Amount, 0.001)
+			assert.InDelta(t, -20, e.txSvc.txns["t20"].Amount, 0.001)
+		})
+	}
+}
+
+func TestAmazonMissingItems_KeepsUnfinishedMerge(t *testing.T) {
+	testenv.Isolate(t)
+	e := newUnfinishedMergeEnv(t)
+	require.Error(t, e.sync(t, Options{}))
+	_, merge := e.record(t)
+	require.NotNil(t, merge)
+	require.True(t, merge.UnfinishedMerge)
+	require.Equal(t, []string{"t20"}, merge.UndeletedTransactionIDs)
+
+	pricedOrder := e.order
+	parsed := *pricedOrder.GetRawData().(*amazonprovider.ParsedOrder)
+	parsed.Items = nil
+	e.order = amazonprovider.NewOrder(&parsed, nil)
+	e.txSvc.undeletable = nil
+	e.txSvc.calls = nil
+	require.EqualError(t, e.sync(t, Options{}), "allocation error: no items to allocate")
+	assert.Empty(t, e.txSvc.calls)
+	assert.Equal(t, []string{"t30"}, e.txSvc.deleted)
+	require.Contains(t, e.txSvc.txns, "t20")
+	assert.InDelta(t, -20, e.txSvc.txns["t20"].Amount, 0.001)
+	record, retryMerge := e.record(t)
+	assert.Equal(t, "failed", record.Status)
+	assert.Equal(t, merge, retryMerge)
+
+	e.order = pricedOrder
+	require.NoError(t, e.sync(t, Options{}))
+	record, _ = e.record(t)
+	assert.Equal(t, "success", record.Status)
+	assert.Equal(t, []string{"t30", "t20"}, e.txSvc.deleted)
 }
 
 // Regression (#217): the failed order records which charges the merge left

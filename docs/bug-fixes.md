@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-15: Amazon orders with missing items can merge charges before allocation fails (issue #269)
+
+**Description** The December 11 report showed Amazon grocery orders with multiple posted charges and no line items. A regular sync could update the primary Monarch charge and delete the others before reporting `allocation error: no items to allocate`. Dry runs previewed the same merge. A retry could also delete charges left behind by an earlier partial merge before hitting the allocation error.
+
+**Regression tests** `TestAmazonMissingItems_LeavesPostedChargesUntouched` and `TestAmazonMissingItems_KeepsUnfinishedMerge` use synthetic posted charges and the real sync and consolidation paths with a fake Monarch client. Before the fix, the tests observed the update and deletion, the dry-run merge preview, and the deletion of a recorded leftover on retry.
+
+**Fix** Run the existing pro-rata allocation before merging charges. Itemless orders report the allocation error with their transactions intact. A previous partial merge keeps its recovery record so the sync can finish it once item data is available.
+
+**Reference** [Issue #269](https://github.com/eshaffer321/itemize/issues/269).
+
+---
+
 ### 2026-12-14: Tests read the developer's keychain and exported credentials (shared isolation helper)
 
 **Description:** Test isolation was split across `clearCLIAuthLLMEnv` (`internal/cli`), `clearLLMEnv` (`internal/adapters/clients`), `isolateConfigHome` (`internal/infrastructure/config`), `setTestHome` (`internal/adapters/connect`), and inline `t.Setenv` blocks. None covered every live-state variable. Twelve tests reached `credentials.DefaultStore` with the OS keychain enabled, so on a developer's Mac they read the real saved Monarch session and LLM keys. Among them were every `newTestRouter` test that dispatches `auth`, `sync`, or `-json`, and three `NewMonarchClient` tests. Two more tests read exported values: `TestResolveCacheReviewThreshold` used `CATEGORIZER_REVIEW_THRESHOLD`, and `TestRun_ZeroAPIKeyLLMDisplayAndFixHints` used `OPENAI_BASE_URL`. Separately, `config.LoadOrEnv` (the router's default `LoadConfig`, and the owners command) reads `./config.yaml`, whose `monarch.cookie` and `storage.database_path` beat every env var. None of the per-package helpers moved the working directory.
