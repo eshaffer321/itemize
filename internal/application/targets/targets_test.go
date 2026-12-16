@@ -417,3 +417,36 @@ func TestParseFilterList(t *testing.T) {
 		}
 	})
 }
+
+func TestParseSingleSpec(t *testing.T) {
+	t.Run("accepts single provider, account, and optional core targets", func(t *testing.T) {
+		spec, err := ParseSingleSpec("  WALMART ", false)
+		require.NoError(t, err)
+		assert.Equal(t, Spec{Name: ProviderWalmart}, spec)
+
+		spec, err = ParseSingleSpec("amazon:wife", false)
+		require.NoError(t, err)
+		assert.Equal(t, Spec{Name: ProviderAmazon, Account: "wife", HasAccount: true}, spec)
+
+		spec, err = ParseSingleSpec("monarch", true)
+		require.NoError(t, err)
+		assert.Equal(t, Spec{Name: CoreMonarch}, spec)
+	})
+
+	t.Run("rejects empty, multi-target, unknown, or disallowed core inputs", func(t *testing.T) {
+		for _, bad := range []string{
+			"",
+			"   ",
+			"walmart,costco",
+			"walmart,",
+			",walmart",
+			"monarch",
+			"unknown",
+			"amazon:",
+			"costco:main",
+		} {
+			_, err := ParseSingleSpec(bad, false)
+			require.Error(t, err, "input=%q", bad)
+		}
+	})
+}

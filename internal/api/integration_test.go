@@ -3092,7 +3092,7 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 		require.NoError(t, err)
 
 		// Seed costco to verify concurrent amazon:wife mutations never lose sibling keys.
-		_, err = ownersSvc.Set("costco", "Shared", nil)
+		_, err = ownersSvc.Set(t.Context(), "costco", "Shared", nil)
 		require.NoError(t, err)
 
 		mClient := newMonarchClient(t)

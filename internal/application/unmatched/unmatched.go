@@ -129,21 +129,14 @@ type ClearResult struct {
 
 // ParseTargetSpec validates a single provider or provider:account filter spec.
 func ParseTargetSpec(raw string) (targets.Spec, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if strings.TrimSpace(raw) == "" {
 		return targets.Spec{}, nil
 	}
-	if strings.Contains(trimmed, ",") {
-		return targets.Spec{}, fmt.Errorf("%w: expected a single provider or target (e.g. walmart or amazon:wife), got %q", ErrInvalidFilter, raw)
-	}
-	specs, err := targets.ParseSpecs(trimmed, false)
+	spec, err := targets.ParseSingleSpec(raw, false)
 	if err != nil {
 		return targets.Spec{}, fmt.Errorf("%w: %w", ErrInvalidFilter, err)
 	}
-	if len(specs) != 1 {
-		return targets.Spec{}, fmt.Errorf("%w: expected a single provider or target (e.g. walmart or amazon:wife), got %q", ErrInvalidFilter, raw)
-	}
-	return specs[0], nil
+	return spec, nil
 }
 
 // List queries unmatched orders matching opts and builds projected order rows,

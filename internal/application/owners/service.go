@@ -69,6 +69,7 @@ type ClearResult struct {
 // base *config.Config maps are never mutated in place.
 type Service struct {
 	mu         sync.RWMutex
+	writeMu    sync.Mutex
 	base       *config.Config
 	ownersPath string
 	discover   func(*config.Config) (targets.Discovery, error)
@@ -111,27 +112,18 @@ func buildEffectiveConfig(base *config.Config, ownersPath string) (*config.Confi
 // "costco", "walmart", "homedepot", "amazon:wife", "target:default", or the
 // provider-level fallbacks "amazon" / "target".
 func ParseTarget(specStr string) (TargetSpec, error) {
-	if strings.Contains(specStr, ",") {
-		return TargetSpec{}, fmt.Errorf("%w: expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", ErrInvalidTarget, specStr)
-	}
-	specs, err := targets.ParseSpecs(specStr, false)
+	spec, err := targets.ParseSingleSpec(specStr, false)
 	if err != nil {
 		return TargetSpec{}, fmt.Errorf("%w: %w", ErrInvalidTarget, err)
 	}
-	if len(specs) != 1 {
-		return TargetSpec{}, fmt.Errorf("%w: expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", ErrInvalidTarget, specStr)
-	}
-	spec := specs[0]
 	account := ""
-	key := spec.Name
 	if spec.HasAccount {
 		account = spec.Account
-		key = spec.Name + ":" + spec.Account
 	}
 	return TargetSpec{
 		Provider:    spec.Name,
 		Account:     account,
-		Target:      key,
+		Target:      targets.TargetKey(spec.Name, account),
 		DisplayName: targetDisplayName(spec.Name, account),
 	}, nil
 }
@@ -221,10 +213,7 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 		if cfgAcct == "" {
 			cfgAcct = t.DisplayAccount()
 		}
-		key := t.Provider
-		if cfgAcct != "" {
-			key = t.Provider + ":" + cfgAcct
-		}
+		key := targets.TargetKey(t.Provider, cfgAcct)
 		if seen[key] {
 			continue
 		}
@@ -242,10 +231,7 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 	var extraKeys []string
 	extraByKey := make(map[string]TargetMapping)
 	for _, entry := range eff.ConfiguredOwners() {
-		key := entry.Provider
-		if entry.Account != "" {
-			key = entry.Provider + ":" + entry.Account
-		}
+		key := targets.TargetKey(entry.Provider, entry.Account)
 		if seen[key] {
 			continue
 		}
@@ -292,19 +278,10 @@ func (s *Service) List(hh *monarch.Household) ([]TargetMapping, error) {
 	return rows, nil
 }
 
-// Set validates targetSpec and ownerInput against hh (or "Shared" without a
-// household lookup), persists the canonical config value to owners.yaml, and
-// atomically refreshes the in-memory overlay under Lock.
-func (s *Service) Set(targetSpec, ownerInput string, hh *monarch.Household) (SetResult, error) {
-	return s.SetWithHousehold(context.Background(), targetSpec, ownerInput, func(context.Context) (*monarch.Household, error) {
-		return hh, nil
-	})
-}
-
-// SetWithHousehold validates targetSpec and ownerInput upfront, lazily invokes
+// Set validates targetSpec and ownerInput upfront, lazily invokes
 // fetchHousehold only for non-"Shared" values, persists the canonical value to
-// owners.yaml, and refreshes the in-memory overlay under Lock.
-func (s *Service) SetWithHousehold(
+// owners.yaml, and publishes the updated in-memory snapshot.
+func (s *Service) Set(
 	ctx context.Context,
 	targetSpec, ownerInput string,
 	fetchHousehold func(context.Context) (*monarch.Household, error),
@@ -351,23 +328,24 @@ func (s *Service) SetWithHousehold(
 	}, nil
 }
 
-// Clear removes targetSpec from owners.yaml and atomically refreshes the
-// in-memory overlay under Lock, reporting any fallback owner still provided by
-// base config.yaml.
+// Clear removes targetSpec from owners.yaml and publishes the refreshed
+// in-memory overlay, reporting any fallback owner still provided by base
+// config.yaml.
 func (s *Service) Clear(targetSpec string) (ClearResult, error) {
 	spec, err := ParseTarget(targetSpec)
 	if err != nil {
 		return ClearResult{}, err
 	}
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
-	if err := s.applyUpdatesLocked([]config.OwnerUpdate{{
+	next, err := s.applyUpdatesSerialized([]config.OwnerUpdate{{
 		Provider: spec.Provider,
 		Account:  spec.Account,
 		Owner:    "",
-	}}); err != nil {
+	}})
+	if err != nil {
 		return ClearResult{}, err
 	}
 
@@ -376,28 +354,32 @@ func (s *Service) Clear(targetSpec string) (ClearResult, error) {
 		Provider:       spec.Provider,
 		Account:        spec.Account,
 		Cleared:        true,
-		EffectiveOwner: effectiveTargetOwner(s.effective, spec),
+		EffectiveOwner: effectiveTargetOwner(next, spec),
 	}, nil
 }
 
-// ApplyUpdates persists a batch of owner updates to owners.yaml and reloads the
-// in-memory effective snapshot under Lock.
+// ApplyUpdates persists a batch of owner updates to owners.yaml and publishes
+// the refreshed in-memory effective snapshot. Blocking file-lock waits happen
+// under writeMu so snapshot readers never block on disk contention.
 func (s *Service) ApplyUpdates(updates []config.OwnerUpdate) error {
 	if len(updates) == 0 {
 		return nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.applyUpdatesLocked(updates)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	_, err := s.applyUpdatesSerialized(updates)
+	return err
 }
 
-func (s *Service) applyUpdatesLocked(updates []config.OwnerUpdate) error {
+func (s *Service) applyUpdatesSerialized(updates []config.OwnerUpdate) (*config.Config, error) {
 	next, err := config.UpdateAndMergeOwnersInFile(s.base, s.ownersPath, updates)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	s.mu.Lock()
 	s.effective = next
-	return nil
+	s.mu.Unlock()
+	return next, nil
 }
 
 func effectiveTargetOwner(cfg *config.Config, spec TargetSpec) string {

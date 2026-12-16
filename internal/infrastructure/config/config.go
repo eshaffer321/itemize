@@ -837,11 +837,14 @@ func (c *Config) ResolveOwner(provider, account string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
 		lookupAcct := ResolveDefaultAccount(c, "amazon", acct)
+		if lookupAcct == "" {
+			lookupAcct = "default"
+		}
 		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[lookupAcct]); v != "" {
 			return v
 		}
-		if lookupAcct == "" {
-			if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners["default"]); v != "" {
+		if lookupAcct == "default" {
+			if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[""]); v != "" {
 				return v
 			}
 		}
@@ -851,7 +854,7 @@ func (c *Config) ResolveOwner(provider, account string) string {
 		if v := strings.TrimSpace(c.Providers.Target.AccountOwners[lookupAcct]); v != "" {
 			return v
 		}
-		if acct == "" {
+		if lookupAcct == "default" {
 			if v := strings.TrimSpace(c.Providers.Target.AccountOwners[""]); v != "" {
 				return v
 			}
@@ -905,19 +908,39 @@ func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owne
 	if len(owners) == 0 {
 		return entries
 	}
-	keys := make([]string, 0, len(owners))
+	rawKeys := make([]string, 0, len(owners))
 	for k := range owners {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
+	normalized := make(map[string]string, len(owners))
+	for _, k := range rawKeys {
+		val := strings.TrimSpace(owners[k])
+		if val == "" {
+			continue
+		}
+		acct := strings.TrimSpace(k)
+		if acct == "" {
+			if _, hasDefault := normalized["default"]; !hasDefault {
+				normalized["default"] = val
+			}
+			continue
+		}
+		normalized[acct] = val
+	}
+
+	keys := make([]string, 0, len(normalized))
+	for k := range normalized {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if v := strings.TrimSpace(owners[k]); v != "" {
-			entries = append(entries, OwnerConfigEntry{
-				Provider: provider,
-				Account:  strings.TrimSpace(k),
-				Owner:    v,
-			})
-		}
+		entries = append(entries, OwnerConfigEntry{
+			Provider: provider,
+			Account:  k,
+			Owner:    normalized[k],
+		})
 	}
 	return entries
 }

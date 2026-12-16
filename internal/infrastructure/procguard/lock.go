@@ -1,6 +1,6 @@
-// Package procguard provides cross-process advisory file locks keyed by SQLite
-// database path so overlapping CLI, cron, undo, and `itemize serve` processes
-// cannot mutate Monarch transactions or local SQLite state concurrently.
+// Package procguard provides cross-process advisory file locks for SQLite
+// databases and local state/config files so overlapping CLI, cron, undo, and
+// `itemize serve` processes cannot mutate shared local state concurrently.
 package procguard
 
 import (
@@ -219,13 +219,77 @@ func TryAcquire(dbPath, operation string) (*Guard, error) {
 	return TryAcquireLiteral(lockPath, operation)
 }
 
-// TryAcquireLiteral acquires a non-blocking exclusive cross-process lock at the
-// exact literal filesystem path lockPath without SQLite URI/query parsing.
-func TryAcquireLiteral(lockPath, operation string) (*Guard, error) {
-	cleanPath := filepath.Clean(strings.TrimSpace(lockPath))
-	if cleanPath == "" || cleanPath == "." {
-		return &Guard{}, nil
+var pathLocks sync.Map
+
+// PathMutex returns a process-wide mutex keyed by filepath.Clean(path) so
+// concurrent goroutines accessing the same file coordinate before taking
+// cross-process advisory locks.
+func PathMutex(path string) *sync.Mutex {
+	clean := filepath.Clean(path)
+	if existing, ok := pathLocks.Load(clean); ok {
+		return existing.(*sync.Mutex)
 	}
+	mu := &sync.Mutex{}
+	actual, _ := pathLocks.LoadOrStore(clean, mu)
+	return actual.(*sync.Mutex)
+}
+
+// LockSidecar acquires a blocking exclusive cross-process advisory lock on
+// filepath.Clean(path)+".lock". When mkdir is non-nil it is called to ensure
+// the lock file's parent directory exists; otherwise os.MkdirAll(dir, 0o755)
+// is used. The returned unlock function is safe to call more than once.
+func LockSidecar(path string, mkdir func(dir string) error) (func(), error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, fmt.Errorf("lock target path cannot be empty")
+	}
+	lockPath := filepath.Clean(trimmed) + ".lock"
+	dir := filepath.Dir(lockPath)
+	if mkdir != nil {
+		if err := mkdir(dir); err != nil {
+			return nil, fmt.Errorf("create lock directory %s: %w", dir, err)
+		}
+	} else if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, fmt.Errorf("create lock directory %s: %w", dir, err)
+	}
+	f, err := openRegularLockFile(lockPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := LockFile(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("lock file %s: %w", lockPath, err)
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			_ = UnlockFile(f)
+			_ = f.Close()
+		})
+	}, nil
+}
+
+// LockPath acquires PathMutex(path) followed by LockSidecar(path, mkdir),
+// serializing goroutines in the current process and competing processes on the
+// same host. Unlock releases the file lock before unlocking the in-process mutex.
+func LockPath(path string, mkdir func(dir string) error) (func(), error) {
+	mu := PathMutex(path)
+	mu.Lock()
+	unlockFile, err := LockSidecar(path, mkdir)
+	if err != nil {
+		mu.Unlock()
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			unlockFile()
+			mu.Unlock()
+		})
+	}, nil
+}
+
+func openRegularLockFile(cleanPath string) (*os.File, error) {
 	f, err := openLockFile(cleanPath)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %s: %w", cleanPath, err)
@@ -238,6 +302,20 @@ func TryAcquireLiteral(lockPath, operation string) (*Guard, error) {
 	if !info.Mode().IsRegular() {
 		_ = f.Close()
 		return nil, fmt.Errorf("lock path %s is not a regular file", cleanPath)
+	}
+	return f, nil
+}
+
+// TryAcquireLiteral acquires a non-blocking exclusive cross-process lock at the
+// exact literal filesystem path lockPath without SQLite URI/query parsing.
+func TryAcquireLiteral(lockPath, operation string) (*Guard, error) {
+	cleanPath := filepath.Clean(strings.TrimSpace(lockPath))
+	if cleanPath == "" || cleanPath == "." {
+		return &Guard{}, nil
+	}
+	f, err := openRegularLockFile(cleanPath)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := TryLockFile(f); err != nil {

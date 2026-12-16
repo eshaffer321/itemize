@@ -342,3 +342,22 @@ func TestUpdateOwnersInFile_ValidatesExpandedOverlayBeforeReplace(t *testing.T) 
 	require.NoError(t, readErr)
 	assert.Equal(t, original, string(after), "rejected update must not overwrite existing owners.yaml")
 }
+
+func TestUpdateOwnersInFile_ClearingDefaultAlsoRemovesLegacyBlankAccountKey(t *testing.T) {
+	testenv.Isolate(t)
+	path := filepath.Join(t.TempDir(), "owners.yaml")
+
+	initial := "providers:\n  amazon:\n    account_owners:\n      \"\": \"MemberA\"\n      default: \"Shared\"\n"
+	require.NoError(t, os.WriteFile(path, []byte(initial), 0600))
+
+	merged, err := UpdateAndMergeOwnersInFile(&Config{}, path, []OwnerUpdate{
+		{Provider: "amazon", Account: "default", Owner: ""},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "", merged.ResolveOwner("amazon", ""))
+	assert.Equal(t, "", merged.ResolveOwner("amazon", "default"))
+
+	reloaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Empty(t, reloaded.Providers.Amazon.AccountOwners)
+}

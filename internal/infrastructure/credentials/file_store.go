@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/google/uuid"
 )
 
@@ -59,16 +60,8 @@ type FileStore struct {
 	now  func() time.Time
 }
 
-var filePathLocks sync.Map
-
-func lockForFilePath(path string) *sync.Mutex {
-	clean := filepath.Clean(path)
-	if existing, ok := filePathLocks.Load(clean); ok {
-		return existing.(*sync.Mutex)
-	}
-	mu := &sync.Mutex{}
-	actual, _ := filePathLocks.LoadOrStore(clean, mu)
-	return actual.(*sync.Mutex)
+func ensureCredsDir(dir string) error {
+	return MkdirAllDurable(dir, 0o700)
 }
 
 // DefaultCredentialsPath returns the fallback credentials file path
@@ -128,7 +121,7 @@ func (f *FileStore) GetWithInfo(_ context.Context, provider string) (*Record, St
 	if f.goos == osWindows {
 		return nil, StoreInfo{}, ErrWindowsFileFallbackUnsupported
 	}
-	pathMu := lockForFilePath(f.path)
+	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
 	defer pathMu.Unlock()
 	f.mu.Lock()
@@ -417,7 +410,7 @@ func (f *FileStore) mutatePayload(ctx context.Context, update func(payload *file
 	if strings.TrimSpace(f.path) == "" {
 		return errors.New("credentials file path cannot be empty")
 	}
-	pathMu := lockForFilePath(f.path)
+	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
 	defer pathMu.Unlock()
 	f.mu.Lock()
@@ -426,7 +419,7 @@ func (f *FileStore) mutatePayload(ctx context.Context, update func(payload *file
 	if beforeFileCrossProcessLock != nil {
 		beforeFileCrossProcessLock()
 	}
-	unlockProc, err := lockFileCrossProcess(f.path)
+	unlockProc, err := procguard.LockSidecar(f.path, ensureCredsDir)
 	if err != nil {
 		return err
 	}
@@ -455,10 +448,10 @@ func (f *FileStore) lockExclusive() (func(), error) {
 	if strings.TrimSpace(f.path) == "" {
 		return nil, errors.New("credentials file path cannot be empty")
 	}
-	pathMu := lockForFilePath(f.path)
+	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
 	f.mu.Lock()
-	unlockProc, err := lockFileCrossProcess(f.path)
+	unlockProc, err := procguard.LockSidecar(f.path, ensureCredsDir)
 	if err != nil {
 		f.mu.Unlock()
 		pathMu.Unlock()
@@ -535,7 +528,7 @@ func (f *FileStore) List(_ context.Context) ([]RedactedStatus, error) {
 	if f.goos == osWindows {
 		return nil, ErrWindowsFileFallbackUnsupported
 	}
-	pathMu := lockForFilePath(f.path)
+	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
 	defer pathMu.Unlock()
 	f.mu.Lock()
@@ -571,7 +564,7 @@ func (f *FileStore) hasAIState() (bool, error) {
 	if f.goos == osWindows {
 		return false, ErrWindowsFileFallbackUnsupported
 	}
-	pathMu := lockForFilePath(f.path)
+	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
 	defer pathMu.Unlock()
 	f.mu.Lock()
@@ -599,7 +592,7 @@ func (f *FileStore) statusSnapshot() (records []Record, active string, activeTS 
 	if f.goos == osWindows {
 		return nil, "", time.Time{}, 0, ErrWindowsFileFallbackUnsupported
 	}
-	pathMu := lockForFilePath(f.path)
+	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
 	defer pathMu.Unlock()
 	f.mu.Lock()
@@ -666,7 +659,7 @@ func (f *FileStore) getActiveMetaFull() (fileActiveMeta, error) {
 	if f.goos == osWindows {
 		return fileActiveMeta{}, ErrWindowsFileFallbackUnsupported
 	}
-	pathMu := lockForFilePath(f.path)
+	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
 	defer pathMu.Unlock()
 	f.mu.Lock()
@@ -743,7 +736,7 @@ func (f *FileStore) clearActiveIfExists(ts time.Time, seq, obsFileSeq uint64, ob
 	if strings.TrimSpace(f.path) == "" {
 		return nil
 	}
-	pathMu := lockForFilePath(f.path)
+	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
 	defer pathMu.Unlock()
 	f.mu.Lock()
@@ -752,7 +745,7 @@ func (f *FileStore) clearActiveIfExists(ts time.Time, seq, obsFileSeq uint64, ob
 	if _, statErr := os.Lstat(f.path); errors.Is(statErr, os.ErrNotExist) {
 		return nil
 	}
-	unlockProc, err := lockFileCrossProcess(f.path)
+	unlockProc, err := procguard.LockSidecar(f.path, ensureCredsDir)
 	if err != nil {
 		return err
 	}

@@ -486,6 +486,39 @@ func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
 			account:  "",
 			want:     "Erick",
 		},
+		{
+			name: "amazon unnamed account prefers default over legacy blank key",
+			cfg: func() *Config {
+				c := &Config{}
+				c.Providers.Amazon.AccountOwners = map[string]string{"": "MemberA", "default": "Shared"}
+				return c
+			}(),
+			provider: "amazon",
+			account:  "",
+			want:     "Shared",
+		},
+		{
+			name: "amazon default lookup falls back to legacy blank key when default absent",
+			cfg: func() *Config {
+				c := &Config{}
+				c.Providers.Amazon.AccountOwners = map[string]string{"": "MemberA"}
+				return c
+			}(),
+			provider: "amazon",
+			account:  "default",
+			want:     "MemberA",
+		},
+		{
+			name: "target default lookup falls back to legacy blank key when default absent",
+			cfg: func() *Config {
+				c := &Config{}
+				c.Providers.Target.AccountOwners = map[string]string{"": "MemberA"}
+				return c
+			}(),
+			provider: "target",
+			account:  "default",
+			want:     "MemberA",
+		},
 	}
 
 	for _, tc := range tests {
@@ -493,6 +526,20 @@ func TestConfig_ResolveOwner_ConfiguredAccountNameFallback(t *testing.T) {
 			assert.Equal(t, tc.want, tc.cfg.ResolveOwner(tc.provider, tc.account))
 		})
 	}
+
+	t.Run("ConfiguredOwners normalizes legacy blank account key to default with default precedence", func(t *testing.T) {
+		both := &Config{}
+		both.Providers.Amazon.AccountOwners = map[string]string{"": "MemberA", "default": "Shared"}
+		assert.Equal(t, []OwnerConfigEntry{
+			{Provider: "amazon", Account: "default", Owner: "Shared"},
+		}, both.ConfiguredOwners())
+
+		legacyOnly := &Config{}
+		legacyOnly.Providers.Amazon.AccountOwners = map[string]string{"": "MemberA"}
+		assert.Equal(t, []OwnerConfigEntry{
+			{Provider: "amazon", Account: "default", Owner: "MemberA"},
+		}, legacyOnly.ConfiguredOwners())
+	})
 }
 
 func TestConfig_ZeroAPIKeyLLMSettingsAndEnvOverrides(t *testing.T) {

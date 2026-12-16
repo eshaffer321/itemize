@@ -1,19 +1,28 @@
 package owners
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func staticHousehold(hh *monarch.Household) func(context.Context) (*monarch.Household, error) {
+	return func(context.Context) (*monarch.Household, error) {
+		return hh, nil
+	}
+}
 
 func TestParseTarget(t *testing.T) {
 	t.Run("valid single targets", func(t *testing.T) {
@@ -130,7 +139,7 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
 	assert.Equal(t, SharedOwnerValue, byTarget["amazon"].ResolvedLabel)
 
 	// Set amazon:wife to Jane by email -> persists canonical value and updates ResolveOwner immediately.
-	setRes, err := svc.Set("amazon:wife", "JANE@example.com", hh)
+	setRes, err := svc.Set(t.Context(), "amazon:wife", "JANE@example.com", staticHousehold(hh))
 	require.NoError(t, err)
 	assert.Equal(t, SetResult{
 		Target:          "amazon:wife",
@@ -143,8 +152,8 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
 	}, setRes)
 	assert.Equal(t, "jane@example.com", svc.ResolveOwner("amazon", "wife"))
 
-	// Set costco to Shared works without Monarch household (hh == nil).
-	sharedRes, err := svc.Set("costco", "shared", nil)
+	// Set costco to Shared works without Monarch household (fetchHousehold == nil).
+	sharedRes, err := svc.Set(t.Context(), "costco", "shared", nil)
 	require.NoError(t, err)
 	assert.Equal(t, SetResult{
 		Target:          "costco",
@@ -229,11 +238,11 @@ func TestService_ValidationAndErrorPaths(t *testing.T) {
 	require.NoError(t, err)
 
 	// Empty owner -> ErrEmptyOwner.
-	_, err = svc.Set("walmart", "   ", testHousehold())
+	_, err = svc.Set(t.Context(), "walmart", "   ", staticHousehold(testHousehold()))
 	require.ErrorIs(t, err, ErrEmptyOwner)
 
 	// Invalid target -> ErrInvalidTarget.
-	_, err = svc.Set("badtarget", "Shared", testHousehold())
+	_, err = svc.Set(t.Context(), "badtarget", "Shared", staticHousehold(testHousehold()))
 	require.ErrorIs(t, err, ErrInvalidTarget)
 	_, err = svc.Clear("badtarget")
 	require.ErrorIs(t, err, ErrInvalidTarget)
@@ -247,9 +256,9 @@ func TestService_ValidationAndErrorPaths(t *testing.T) {
 	assert.Equal(t, StatusUnset, row.Status)
 
 	// Unknown and ambiguous owners propagate sentinel errors without writing owners.yaml.
-	_, err = svc.Set("walmart", "Nobody", testHousehold())
+	_, err = svc.Set(t.Context(), "walmart", "Nobody", staticHousehold(testHousehold()))
 	require.ErrorIs(t, err, ErrUnknownOwner)
-	_, err = svc.Set("walmart", "Erick", nil)
+	_, err = svc.Set(t.Context(), "walmart", "Erick", nil)
 	require.ErrorIs(t, err, ErrHouseholdUnavailable)
 
 	dupHH := &monarch.Household{
@@ -258,7 +267,7 @@ func TestService_ValidationAndErrorPaths(t *testing.T) {
 			{ID: "u-b", DisplayName: "Alex", Email: "alex2@example.com"},
 		},
 	}
-	_, err = svc.Set("walmart", "Alex", dupHH)
+	_, err = svc.Set(t.Context(), "walmart", "Alex", staticHousehold(dupHH))
 	require.ErrorIs(t, err, ErrAmbiguousOwner)
 
 	_, statErr := os.Stat(ownersPath)
@@ -284,7 +293,7 @@ func TestService_ConcurrentSetClearListResolve(t *testing.T) {
 	hh := testHousehold()
 
 	// Seed a distinct key to verify concurrent mutations on other keys never lose it.
-	_, err = svc.Set("amazon:personal", "Erick", hh)
+	_, err = svc.Set(t.Context(), "amazon:personal", "Erick", staticHousehold(hh))
 	require.NoError(t, err)
 
 	var wg sync.WaitGroup
@@ -297,7 +306,7 @@ func TestService_ConcurrentSetClearListResolve(t *testing.T) {
 			defer wg.Done()
 			for j := range 10 {
 				if (worker+j)%2 == 0 {
-					if _, setErr := svc.Set("amazon:wife", "jane@example.com", hh); setErr != nil {
+					if _, setErr := svc.Set(context.Background(), "amazon:wife", "jane@example.com", staticHousehold(hh)); setErr != nil {
 						errs <- setErr
 						return
 					}
@@ -377,7 +386,7 @@ func TestService_AmazonAccountNameRowMatchesMutationKey(t *testing.T) {
 	assert.Equal(t, "Erick", rows[0].ConfiguredOwner)
 
 	// Mutating the returned target key immediately updates the displayed owner on the next List.
-	_, err = svc.Set(rows[0].Target, SharedOwnerValue, nil)
+	_, err = svc.Set(t.Context(), rows[0].Target, SharedOwnerValue, nil)
 	require.NoError(t, err)
 
 	updated, err := svc.List(testHousehold())
@@ -385,6 +394,157 @@ func TestService_AmazonAccountNameRowMatchesMutationKey(t *testing.T) {
 	require.Len(t, updated, 1)
 	assert.Equal(t, "amazon:wife", updated[0].Target)
 	assert.Equal(t, SharedOwnerValue, updated[0].ConfiguredOwner)
+}
+
+func TestService_UnnamedAmazonWithLegacyBlankAndDefaultAccountOwners(t *testing.T) {
+	testenv.Isolate(t)
+	dir := t.TempDir()
+	ownersPath := filepath.Join(dir, "owners.yaml")
+
+	require.NoError(t, os.WriteFile(ownersPath, []byte(`providers:
+  amazon:
+    account_owners:
+      "": "Erick"
+      default: "Shared"
+`), 0600))
+
+	baseCfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Amazon: config.AmazonConfig{
+				CookieFile: filepath.Join(dir, "cookies.json"),
+			},
+		},
+	}
+	svc, err := NewService(baseCfg, ownersPath, nil)
+	require.NoError(t, err)
+
+	// Displayed row owner and sync resolution for the unnamed Amazon target must match.
+	rows, err := svc.List(testHousehold())
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "amazon:default", rows[0].Target)
+	assert.Equal(t, SharedOwnerValue, rows[0].ConfiguredOwner)
+	assert.Equal(t, SharedOwnerValue, svc.ResolveOwner("amazon", ""))
+
+	// Updating amazon:default updates both the displayed row and sync resolution.
+	_, err = svc.Set(t.Context(), rows[0].Target, "Erick", staticHousehold(testHousehold()))
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", ""))
+
+	rowsAfterSet, err := svc.List(testHousehold())
+	require.NoError(t, err)
+	require.Len(t, rowsAfterSet, 1)
+	assert.Equal(t, "Erick", rowsAfterSet[0].ConfiguredOwner)
+
+	// Clearing amazon:default clears both default and legacy "" entries in owners.yaml.
+	clearRes, err := svc.Clear(rows[0].Target)
+	require.NoError(t, err)
+	assert.Equal(t, "", clearRes.EffectiveOwner)
+	assert.Equal(t, "", svc.ResolveOwner("amazon", ""))
+}
+
+func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
+	testenv.Isolate(t)
+	dir := t.TempDir()
+	ownersPath := filepath.Join(dir, "owners.yaml")
+
+	baseCfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Walmart: config.WalmartConfig{Owner: "Erick"},
+		},
+	}
+	svc, err := NewService(baseCfg, ownersPath, nil)
+	require.NoError(t, err)
+
+	// Hold the sidecar file lock as an external process would.
+	unlockExternal, err := procguard.LockSidecar(ownersPath, nil)
+	require.NoError(t, err)
+	released := false
+	defer func() {
+		if !released {
+			unlockExternal()
+		}
+	}()
+
+	// Launch a Set mutation that will block waiting on the external file lock.
+	setDone := make(chan error, 1)
+	go func() {
+		_, setErr := svc.Set(context.Background(), "walmart", SharedOwnerValue, nil)
+		setDone <- setErr
+	}()
+
+	// Give the writer goroutine time to enter LockSidecar.
+	time.Sleep(40 * time.Millisecond)
+
+	// Snapshot readers must return immediately without blocking on the file lock.
+	readDone := make(chan string, 1)
+	go func() {
+		eff := svc.EffectiveConfig()
+		readDone <- eff.ResolveOwner("walmart", "")
+	}()
+	select {
+	case got := <-readDone:
+		assert.Equal(t, "Erick", got)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("EffectiveConfig/ResolveOwner blocked while Set waited on external owners.yaml.lock")
+	}
+
+	// Verify Set is still waiting on the external lock before releasing it.
+	select {
+	case setErr := <-setDone:
+		t.Fatalf("Set unexpectedly completed before external file lock was released (err=%v)", setErr)
+	default:
+	}
+
+	unlockExternal()
+	released = true
+
+	select {
+	case setErr := <-setDone:
+		require.NoError(t, setErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Set did not complete after external file lock release")
+	}
+	assert.Equal(t, SharedOwnerValue, svc.ResolveOwner("walmart", ""))
+
+	// Verify Clear also keeps snapshot readers unblocked while waiting on external lock.
+	unlockExternal2, err := procguard.LockSidecar(ownersPath, nil)
+	require.NoError(t, err)
+	released2 := false
+	defer func() {
+		if !released2 {
+			unlockExternal2()
+		}
+	}()
+
+	clearDone := make(chan error, 1)
+	go func() {
+		_, clearErr := svc.Clear("walmart")
+		clearDone <- clearErr
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	readClearDone := make(chan string, 1)
+	go func() {
+		readClearDone <- svc.ResolveOwner("walmart", "")
+	}()
+	select {
+	case got := <-readClearDone:
+		assert.Equal(t, SharedOwnerValue, got)
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ResolveOwner blocked while Clear waited on external owners.yaml.lock")
+	}
+
+	unlockExternal2()
+	released2 = true
+
+	select {
+	case clearErr := <-clearDone:
+		require.NoError(t, clearErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Clear did not complete after external file lock release")
+	}
+	assert.Equal(t, "Erick", svc.ResolveOwner("walmart", ""))
 }
 
 func TestService_SetRejectsEnvKeyCollisionWithoutCorruptingFile(t *testing.T) {
@@ -400,7 +560,7 @@ func TestService_SetRejectsEnvKeyCollisionWithoutCorruptingFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", "wife"))
 
-	_, err = svc.Set("amazon:wife", SharedOwnerValue, nil)
+	_, err = svc.Set(t.Context(), "amazon:wife", SharedOwnerValue, nil)
 	require.Error(t, err)
 	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", "wife"), "live snapshot must stay unchanged on rejected update")
 

@@ -513,3 +513,117 @@ func TestTryAcquire_MultiProcessContentionAndRelease(t *testing.T) {
 		guard.Release()
 	})
 }
+
+func TestPathMutex_LockSidecar_AndLockPath(t *testing.T) {
+	t.Run("PathMutex normalizes paths and isolates distinct files", func(t *testing.T) {
+		dir := t.TempDir()
+		p1 := filepath.Join(dir, "owners.yaml")
+		p1Unclean := filepath.Join(dir, ".", "owners.yaml")
+		p2 := filepath.Join(dir, "other.yaml")
+
+		assert.Same(t, PathMutex(p1), PathMutex(p1Unclean))
+		assert.NotSame(t, PathMutex(p1), PathMutex(p2))
+	})
+
+	t.Run("LockSidecar creates parent directory via mkdir, blocks second caller, and is idempotent on unlock", func(t *testing.T) {
+		nested := filepath.Join(t.TempDir(), "sub", "owners.yaml")
+		var mkdirDir string
+		unlock1, err := LockSidecar(nested, func(dir string) error {
+			mkdirDir = dir
+			return os.MkdirAll(dir, 0o700)
+		})
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Dir(nested), mkdirDir)
+
+		acquired := make(chan func(), 1)
+		errCh := make(chan error, 1)
+		go func() {
+			u2, lockErr := LockSidecar(nested, nil)
+			if lockErr != nil {
+				errCh <- lockErr
+				return
+			}
+			acquired <- u2
+		}()
+
+		select {
+		case u2 := <-acquired:
+			u2()
+			t.Fatal("second LockSidecar acquired before first unlocked")
+		case lockErr := <-errCh:
+			t.Fatalf("unexpected second LockSidecar error: %v", lockErr)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		unlock1()
+		unlock1() // idempotent
+
+		select {
+		case u2 := <-acquired:
+			u2()
+		case lockErr := <-errCh:
+			t.Fatalf("unexpected second LockSidecar error: %v", lockErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("second LockSidecar did not acquire after first unlock")
+		}
+	})
+
+	t.Run("LockSidecar rejects empty path and symlinked lock sidecar", func(t *testing.T) {
+		_, err := LockSidecar("   ", nil)
+		require.Error(t, err)
+
+		if runtime.GOOS == "windows" {
+			t.Skip("symlink creation requires elevated privileges on Windows")
+		}
+		dir := t.TempDir()
+		victim := filepath.Join(dir, "victim.txt")
+		require.NoError(t, os.WriteFile(victim, []byte("keep"), 0o600))
+		target := filepath.Join(dir, "owners.yaml")
+		require.NoError(t, os.Symlink(victim, target+".lock"))
+
+		_, err = LockSidecar(target, nil)
+		require.Error(t, err)
+
+		got, readErr := os.ReadFile(victim)
+		require.NoError(t, readErr)
+		assert.Equal(t, "keep", string(got))
+	})
+
+	t.Run("LockPath serializes goroutines and releases cleanly", func(t *testing.T) {
+		target := filepath.Join(t.TempDir(), "owners.yaml")
+		unlock1, err := LockPath(target, nil)
+		require.NoError(t, err)
+
+		acquired := make(chan func(), 1)
+		errCh := make(chan error, 1)
+		go func() {
+			u2, lockErr := LockPath(target, nil)
+			if lockErr != nil {
+				errCh <- lockErr
+				return
+			}
+			acquired <- u2
+		}()
+
+		select {
+		case u2 := <-acquired:
+			u2()
+			t.Fatal("second LockPath acquired while first was held")
+		case lockErr := <-errCh:
+			t.Fatalf("unexpected LockPath error: %v", lockErr)
+		case <-time.After(40 * time.Millisecond):
+		}
+
+		unlock1()
+		unlock1()
+
+		select {
+		case u2 := <-acquired:
+			u2()
+		case lockErr := <-errCh:
+			t.Fatalf("unexpected LockPath error: %v", lockErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("second LockPath did not acquire after release")
+		}
+	})
+}

@@ -241,6 +241,16 @@ func ParseSpecList(entries []string, field string, allowCore bool) ([]Spec, erro
 	return specs, nil
 }
 
+// ParseSingleSpec validates and parses a single target spec (such as "costco"
+// or "amazon:wife"), rejecting empty or comma-separated inputs.
+func ParseSingleSpec(raw string, allowCore bool) (Spec, error) {
+	token := strings.TrimSpace(raw)
+	if token == "" || strings.Contains(token, ",") {
+		return Spec{}, fmt.Errorf("expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", raw)
+	}
+	return parseSpec(token, allowCore)
+}
+
 func parseSpec(token string, allowCore bool) (Spec, error) {
 	namePart := token
 	accountPart := ""

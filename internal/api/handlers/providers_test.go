@@ -270,4 +270,29 @@ func TestProvidersHandler_List(t *testing.T) {
 		}
 		assert.Equal(t, "LiveOwner", walmartOwner)
 	})
+
+	t.Run("nil live effectiveCfg falls back to static config", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Walmart: config.WalmartConfig{Owner: "StaticOwner"},
+			},
+		}
+		disc := targets.Discovery{HasWalmart: true}
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, func() *config.Config {
+			return nil
+		})
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		var walmartOwner string
+		for _, p := range resp.Providers {
+			if p.Provider == targets.ProviderWalmart {
+				walmartOwner = p.Owner
+			}
+		}
+		assert.Equal(t, "StaticOwner", walmartOwner)
+	})
 }

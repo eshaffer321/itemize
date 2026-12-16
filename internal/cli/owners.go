@@ -189,7 +189,7 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 	// Non-interactive direct form: `itemize owners set <target> <owner>`
 	if len(posArgs) == 2 {
 		var householdErr error
-		res, err := svc.SetWithHousehold(ctx, posArgs[0], posArgs[1], func(hctx context.Context) (*monarch.Household, error) {
+		res, err := svc.Set(ctx, posArgs[0], posArgs[1], func(hctx context.Context) (*monarch.Household, error) {
 			if deps.GetHousehold == nil {
 				householdErr = fmt.Errorf("owners: Monarch household fetcher not configured")
 				return nil, householdErr
@@ -252,7 +252,10 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 		return fmt.Errorf("owners: failed to fetch Monarch household: %w", err)
 	}
 
-	choices := buildOwnerMenuChoices(hh)
+	choices := append(owners.HouseholdMembers(hh), owners.HouseholdMember{
+		Label:       owners.SharedOwnerValue,
+		ConfigValue: owners.SharedOwnerValue,
+	})
 	hhName := strings.TrimSpace(hh.Name)
 	if hhName == "" {
 		hhName = "(unnamed)"
@@ -417,27 +420,6 @@ func resolveOwnersService(deps OwnersDeps, ownersPath string) (*config.Config, *
 		hhCfg = &config.Config{}
 	}
 	return hhCfg, svc, nil
-}
-
-type ownerMenuChoice struct {
-	Label       string
-	ConfigValue string
-}
-
-func buildOwnerMenuChoices(hh *monarch.Household) []ownerMenuChoice {
-	members := owners.HouseholdMembers(hh)
-	choices := make([]ownerMenuChoice, 0, len(members)+1)
-	for _, m := range members {
-		choices = append(choices, ownerMenuChoice{
-			Label:       m.Label,
-			ConfigValue: m.ConfigValue,
-		})
-	}
-	choices = append(choices, ownerMenuChoice{
-		Label:       owners.SharedOwnerValue,
-		ConfigValue: owners.SharedOwnerValue,
-	})
-	return choices
 }
 
 func printOwnersUsage(out io.Writer) {

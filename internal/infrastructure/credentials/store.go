@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/google/uuid"
 )
 
@@ -355,7 +356,7 @@ func (s *fallbackStore) lockKeyringShared() (func(), error) {
 	if s.keyringLockPath == "" {
 		return func() { keyringIndexMu.Unlock() }, nil
 	}
-	unlockProc, err := lockFileCrossProcess(s.keyringLockPath)
+	unlockProc, err := procguard.LockSidecar(s.keyringLockPath, ensureCredsDir)
 	if err != nil {
 		keyringIndexMu.Unlock()
 		return nil, err

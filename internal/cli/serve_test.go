@@ -777,6 +777,72 @@ func TestRunServe_OwnersEndpointsAndLiveSyncWiring(t *testing.T) {
 	require.NoError(t, <-errCh)
 }
 
+func TestRunServe_OwnersInitFailureDisablesOnlyOwnersEndpoints(t *testing.T) {
+	testenv.Isolate(t)
+
+	cases := []struct {
+		name       string
+		ownersPath func(dir string) func() (string, error)
+	}{
+		{
+			name: "ownersPath error warns and returns 503",
+			ownersPath: func(_ string) func() (string, error) {
+				return func() (string, error) {
+					return "", errors.New("no home dir")
+				}
+			},
+		},
+		{
+			name: "corrupt owners.yaml warns and returns 503",
+			ownersPath: func(dir string) func() (string, error) {
+				badPath := filepath.Join(dir, "bad-owners.yaml")
+				require.NoError(t, os.WriteFile(badPath, []byte("providers:\n  walmart: [unclosed\n"), 0600))
+				return func() (string, error) {
+					return badPath, nil
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := &config.Config{
+				Storage: config.StorageConfig{DatabasePath: filepath.Join(dir, "serve.db")},
+			}
+			deps := serveDeps{
+				openStorage: func(path string) (storage.Repository, error) {
+					return storage.NewStorage(path)
+				},
+				initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
+					return &clients.Clients{}, nil
+				},
+				providerFactory: func(_ func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
+					return map[string]service.ProviderFactory{}
+				},
+				ownersPath:      tc.ownersPath(dir),
+				shutdownTimeout: 5 * time.Second,
+			}
+
+			httpClient := &http.Client{Timeout: 2 * time.Second}
+			baseURL, cancel, errCh := startTestRunServe(t, cfg, deps, httpClient)
+
+			healthResp, err := httpClient.Get(baseURL + "/health")
+			require.NoError(t, err)
+			defer healthResp.Body.Close()
+			assert.Equal(t, http.StatusOK, healthResp.StatusCode)
+
+			ownersResp, err := httpClient.Get(baseURL + "/api/owners")
+			require.NoError(t, err)
+			defer ownersResp.Body.Close()
+			assert.Equal(t, http.StatusServiceUnavailable, ownersResp.StatusCode)
+
+			cancel()
+			require.NoError(t, <-errCh)
+		})
+	}
+}
+
 type emptyWalmartProvider struct{}
 
 func (p *emptyWalmartProvider) Name() string        { return "walmart" }

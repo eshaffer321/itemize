@@ -127,7 +127,7 @@ func (h *OwnersHandler) Set(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var fetchHandled bool
-	res, err := h.ownersService.SetWithHousehold(r.Context(), target, req.Owner, func(ctx context.Context) (*monarch.Household, error) {
+	res, err := h.ownersService.Set(r.Context(), target, req.Owner, func(ctx context.Context) (*monarch.Household, error) {
 		mClient, ok := h.resolveMonarchClient(w, h.monarchProvider)
 		if !ok {
 			fetchHandled = true
