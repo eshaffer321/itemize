@@ -1,0 +1,334 @@
+package owners
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/eshaffer321/itemize/internal/application/targets"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestParseTarget(t *testing.T) {
+	t.Run("valid single targets", func(t *testing.T) {
+		cases := []struct {
+			input       string
+			provider    string
+			account     string
+			target      string
+			displayName string
+		}{
+			{"costco", "costco", "", "costco", "Costco"},
+			{"WALMART", "walmart", "", "walmart", "Walmart"},
+			{"homedepot", "homedepot", "", "homedepot", "Home Depot"},
+			{"amazon", "amazon", "", "amazon", "Amazon (default fallback)"},
+			{"target", "target", "", "target", "Target (default fallback)"},
+			{"amazon:wife", "amazon", "wife", "amazon:wife", "Amazon (wife)"},
+			{"target:default", "target", "default", "target:default", "Target (default)"},
+		}
+		for _, tc := range cases {
+			spec, err := ParseTarget(tc.input)
+			require.NoError(t, err, "input=%q", tc.input)
+			assert.Equal(t, tc.provider, spec.Provider)
+			assert.Equal(t, tc.account, spec.Account)
+			assert.Equal(t, tc.target, spec.Target)
+			assert.Equal(t, tc.displayName, spec.DisplayName)
+		}
+	})
+
+	t.Run("invalid targets return ErrInvalidTarget", func(t *testing.T) {
+		for _, bad := range []string{
+			"",
+			"   ",
+			"unknown",
+			"storage",
+			"amazon:",
+			"walmart:personal",
+			"costco:default",
+			"walmart,costco",
+			"walmart,",
+			",walmart",
+			"amazon:bad/name",
+		} {
+			_, err := ParseTarget(bad)
+			require.Error(t, err, "input=%q", bad)
+			assert.ErrorIs(t, err, ErrInvalidTarget, "input=%q", bad)
+		}
+	})
+}
+
+func TestService_ListSetClearAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	basePath := filepath.Join(dir, "config.yaml")
+	ownersPath := filepath.Join(dir, "owners.yaml")
+	t.Setenv("ITEMIZE_OWNERS_FILE", ownersPath)
+
+	require.NoError(t, os.WriteFile(basePath, []byte(`providers:
+  walmart:
+    owner: "Erick"
+  amazon:
+    owner: "Shared"
+    account_owners:
+      wife: "Erick"
+`), 0600))
+	require.NoError(t, config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{
+		{Provider: "walmart", Owner: "jane@example.com"},
+		{Provider: "amazon", Account: "wife", Owner: "TypoName"},
+		{Provider: "amazon", Account: "default", Owner: "Erick"},
+	}))
+
+	loaded := config.LoadOrEnv_WithPath(basePath)
+	discover := func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{
+			HasCostco:      true,
+			HasWalmart:     true,
+			AmazonAccounts: []string{"", "default", "wife"},
+		}, nil
+	}
+
+	svc, err := NewService(loaded, ownersPath, discover)
+	require.NoError(t, err)
+
+	hh := testHousehold()
+
+	// List resolves discovered targets (deduplicating "" and "default") + extra configured fallback rows.
+	rows, err := svc.List(hh)
+	require.NoError(t, err)
+
+	byTarget := make(map[string]TargetMapping, len(rows))
+	for _, r := range rows {
+		byTarget[r.Target] = r
+	}
+	require.Contains(t, byTarget, "costco")
+	assert.Equal(t, StatusUnset, byTarget["costco"].Status)
+
+	require.Contains(t, byTarget, "walmart")
+	assert.Equal(t, StatusOK, byTarget["walmart"].Status)
+	assert.Equal(t, "jane@example.com", byTarget["walmart"].ConfiguredOwner)
+	assert.Equal(t, "u-2", byTarget["walmart"].ResolvedUserID)
+	assert.False(t, byTarget["walmart"].IsShared)
+
+	require.Contains(t, byTarget, "amazon:wife")
+	assert.Equal(t, StatusInvalid, byTarget["amazon:wife"].Status)
+	assert.Contains(t, byTarget["amazon:wife"].Error, `unknown Monarch owner "TypoName"`)
+
+	require.Contains(t, byTarget, "amazon:default")
+	assert.Equal(t, StatusOK, byTarget["amazon:default"].Status)
+	assert.Equal(t, "u-1", byTarget["amazon:default"].ResolvedUserID)
+
+	require.Contains(t, byTarget, "amazon")
+	assert.Equal(t, "Amazon (default fallback)", byTarget["amazon"].DisplayName)
+	assert.Equal(t, StatusOK, byTarget["amazon"].Status)
+	assert.True(t, byTarget["amazon"].IsShared)
+	assert.Equal(t, SharedOwnerValue, byTarget["amazon"].ResolvedLabel)
+
+	// Set amazon:wife to Jane by email -> persists canonical value and updates ResolveOwner immediately.
+	setRes, err := svc.Set("amazon:wife", "JANE@example.com", hh)
+	require.NoError(t, err)
+	assert.Equal(t, SetResult{
+		Target:          "amazon:wife",
+		Provider:        "amazon",
+		Account:         "wife",
+		ConfiguredOwner: "jane@example.com",
+		ResolvedLabel:   "jane@example.com",
+		ResolvedUserID:  "u-2",
+		IsShared:        false,
+	}, setRes)
+	assert.Equal(t, "jane@example.com", svc.ResolveOwner("amazon", "wife"))
+
+	// Set costco to Shared works without Monarch household (hh == nil).
+	sharedRes, err := svc.Set("costco", "shared", nil)
+	require.NoError(t, err)
+	assert.Equal(t, SetResult{
+		Target:          "costco",
+		Provider:        "costco",
+		Account:         "",
+		ConfiguredOwner: SharedOwnerValue,
+		ResolvedLabel:   SharedOwnerValue,
+		ResolvedUserID:  "",
+		IsShared:        true,
+	}, sharedRes)
+	assert.Equal(t, SharedOwnerValue, svc.ResolveOwner("costco", ""))
+
+	// Clear walmart removes owners.yaml override and exposes config.yaml fallback ("Erick").
+	clearWalmart, err := svc.Clear("walmart")
+	require.NoError(t, err)
+	assert.Equal(t, ClearResult{
+		Target:         "walmart",
+		Provider:       "walmart",
+		Account:        "",
+		Cleared:        true,
+		EffectiveOwner: "Erick",
+	}, clearWalmart)
+	assert.Equal(t, "Erick", svc.ResolveOwner("walmart", ""))
+
+	// Clear amazon:wife exposes config.yaml account fallback ("Erick").
+	clearWife, err := svc.Clear("amazon:wife")
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", clearWife.EffectiveOwner)
+	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", "wife"))
+
+	// Clear costco leaves no fallback owner.
+	clearCostco, err := svc.Clear("costco")
+	require.NoError(t, err)
+	assert.Equal(t, "", clearCostco.EffectiveOwner)
+	assert.Equal(t, "", svc.ResolveOwner("costco", ""))
+
+	// Clear provider-level amazon fallback reports base amazon.owner ("Shared"), not amazon:default ("Erick").
+	clearAmazonFallback, err := svc.Clear("amazon")
+	require.NoError(t, err)
+	assert.Equal(t, "Shared", clearAmazonFallback.EffectiveOwner)
+}
+
+func TestService_ValidationAndErrorPaths(t *testing.T) {
+	dir := t.TempDir()
+	ownersPath := filepath.Join(dir, "owners.yaml")
+
+	// Corrupt owners file fails NewService cleanly.
+	badPath := filepath.Join(dir, "bad.yaml")
+	require.NoError(t, os.WriteFile(badPath, []byte("providers:\n  amazon: [unclosed\n"), 0600))
+	_, err := NewService(nil, badPath, nil)
+	require.Error(t, err)
+
+	// Nil Service ResolveOwner is safe.
+	var nilSvc *Service
+	assert.Equal(t, "", nilSvc.ResolveOwner("walmart", ""))
+
+	// Discovery errors propagate from Targets/List.
+	discErr := errors.New("disk unreadable")
+	svcErrDisc, err := NewService(nil, ownersPath, func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{}, discErr
+	})
+	require.NoError(t, err)
+	_, err = svcErrDisc.List(testHousehold())
+	require.ErrorIs(t, err, discErr)
+
+	svc, err := NewService(&config.Config{}, ownersPath, nil)
+	require.NoError(t, err)
+
+	// Empty owner -> ErrEmptyOwner.
+	_, err = svc.Set("walmart", "   ", testHousehold())
+	require.ErrorIs(t, err, ErrEmptyOwner)
+
+	// Invalid target -> ErrInvalidTarget.
+	_, err = svc.Set("badtarget", "Shared", testHousehold())
+	require.ErrorIs(t, err, ErrInvalidTarget)
+	_, err = svc.Clear("badtarget")
+	require.ErrorIs(t, err, ErrInvalidTarget)
+	_, err = svc.LookupTarget("badtarget")
+	require.ErrorIs(t, err, ErrInvalidTarget)
+
+	// LookupTarget on valid target reflects current state.
+	row, err := svc.LookupTarget("target")
+	require.NoError(t, err)
+	assert.Equal(t, "Target (default fallback)", row.DisplayName)
+	assert.Equal(t, StatusUnset, row.Status)
+
+	// Unknown and ambiguous owners propagate sentinel errors without writing owners.yaml.
+	_, err = svc.Set("walmart", "Nobody", testHousehold())
+	require.ErrorIs(t, err, ErrUnknownOwner)
+	_, err = svc.Set("walmart", "Erick", nil)
+	require.ErrorIs(t, err, ErrHouseholdUnavailable)
+
+	dupHH := &monarch.Household{
+		Users: []*monarch.HouseholdUser{
+			{ID: "u-a", DisplayName: "Alex", Email: "alex1@example.com"},
+			{ID: "u-b", DisplayName: "Alex", Email: "alex2@example.com"},
+		},
+	}
+	_, err = svc.Set("walmart", "Alex", dupHH)
+	require.ErrorIs(t, err, ErrAmbiguousOwner)
+
+	_, statErr := os.Stat(ownersPath)
+	assert.True(t, os.IsNotExist(statErr), "failed Set calls must not create owners.yaml")
+
+	// Empty ApplyUpdates is a clean no-op.
+	require.NoError(t, svc.ApplyUpdates(nil))
+}
+
+func TestService_ConcurrentSetClearListResolve(t *testing.T) {
+	dir := t.TempDir()
+	ownersPath := filepath.Join(dir, "owners.yaml")
+
+	baseCfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Walmart: config.WalmartConfig{Owner: "Erick"},
+		},
+	}
+	svc, err := NewService(baseCfg, ownersPath, func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{HasWalmart: true, AmazonAccounts: []string{"wife", "personal"}}, nil
+	})
+	require.NoError(t, err)
+	hh := testHousehold()
+
+	// Seed a distinct key to verify concurrent mutations on other keys never lose it.
+	_, err = svc.Set("amazon:personal", "Erick", hh)
+	require.NoError(t, err)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 64)
+
+	// Writers toggling amazon:wife and costco concurrently.
+	for i := range 4 {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for j := range 10 {
+				if (worker+j)%2 == 0 {
+					if _, setErr := svc.Set("amazon:wife", "jane@example.com", hh); setErr != nil {
+						errs <- setErr
+						return
+					}
+				} else {
+					if _, clearErr := svc.Clear("amazon:wife"); clearErr != nil {
+						errs <- clearErr
+						return
+					}
+				}
+			}
+		}(i)
+	}
+
+	// Readers hammering ResolveOwner and List concurrently.
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				owner := svc.ResolveOwner("amazon", "wife")
+				if owner != "" && owner != "jane@example.com" {
+					errs <- errors.New("unexpected owner value: " + owner)
+					return
+				}
+				if svc.ResolveOwner("amazon", "personal") != "Erick" {
+					errs <- errors.New("lost amazon:personal owner during concurrent writes")
+					return
+				}
+				if svc.ResolveOwner("walmart", "") != "Erick" {
+					errs <- errors.New("lost base walmart owner during concurrent writes")
+					return
+				}
+				if _, listErr := svc.List(hh); listErr != nil {
+					errs <- listErr
+					return
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		require.NoError(t, e)
+	}
+
+	// Final YAML on disk must remain valid and preserve untouched amazon:personal.
+	diskCfg, err := config.Load(ownersPath)
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", diskCfg.ResolveOwner("amazon", "personal"))
+}

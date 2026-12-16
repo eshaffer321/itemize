@@ -3050,3 +3050,73 @@ func TestSyncService_StartMultiSync_WithFixHintForErrorOverridesDefaultHint(t *t
 	require.Len(t, job.MultiResult.Targets, 1)
 	assert.Equal(t, "custom walmart remediation", job.MultiResult.Targets[0].FixHint)
 }
+
+func TestSyncService_WithOwnerResolverAppliesLiveUpdates(t *testing.T) {
+	var mu sync.RWMutex
+	currentOwner := ""
+	setOwner := func(v string) {
+		mu.Lock()
+		currentOwner = v
+		mu.Unlock()
+	}
+	getOwner := func(provider, account string) string {
+		if provider != targets.ProviderWalmart {
+			return ""
+		}
+		mu.RLock()
+		defer mu.RUnlock()
+		return currentOwner
+	}
+
+	mClient := newServiceTestMonarchClient(t, nil)
+	svc := NewSyncService(&config.Config{}, &clients.Clients{Monarch: mClient}, storage.NewMockRepository(), testLogger(), map[string]ProviderFactory{
+		"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+			return &syncTestProvider{name: "walmart", displayName: "Walmart"}, nil
+		},
+	},
+		WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		}),
+		WithOwnerResolver(getOwner),
+	)
+
+	waitJob := func(jobID string) *SyncJob {
+		var out *SyncJob
+		require.Eventually(t, func() bool {
+			j, err := svc.GetSyncJob(jobID)
+			if err != nil {
+				return false
+			}
+			out = j
+			return j.Status == StatusCompleted || j.Status == StatusFailed
+		}, 5*time.Second, 10*time.Millisecond)
+		return out
+	}
+
+	// Single-provider sync before update sees empty owner.
+	jobID1, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, err)
+	job1 := waitJob(jobID1)
+	require.Equal(t, StatusCompleted, job1.Status)
+	require.NotNil(t, job1.Result)
+	assert.Equal(t, "", job1.Result.FetchSummary.Owner)
+
+	// Live update takes effect immediately on the next single-provider and multi-provider sync.
+	setOwner("Shared")
+
+	jobID2, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true})
+	require.NoError(t, err)
+	job2 := waitJob(jobID2)
+	require.Equal(t, StatusCompleted, job2.Status)
+	require.NotNil(t, job2.Result)
+	assert.Equal(t, "Shared", job2.Result.FetchSummary.Owner)
+
+	multiID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
+	require.NoError(t, err)
+	multiJob := waitJob(multiID)
+	require.Equal(t, StatusCompleted, multiJob.Status)
+	require.NotNil(t, multiJob.MultiResult)
+	require.Len(t, multiJob.MultiResult.Targets, 1)
+	require.NotNil(t, multiJob.MultiResult.Targets[0].Result)
+	assert.Equal(t, "Shared", multiJob.MultiResult.Targets[0].Result.FetchSummary.Owner)
+}

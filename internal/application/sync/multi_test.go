@@ -502,6 +502,37 @@ func TestRunTargetOrchestration(t *testing.T) {
 		)
 		require.NoError(t, err)
 		assert.Equal(t, "", singleOpts.Account)
+
+		// OwnerResolver overrides static cfg.ResolveOwner when supplied.
+		var resolvedBeforeOwner string
+		resOverride, err := RunTargetOrchestration(
+			context.Background(),
+			targets.Target{Provider: targets.ProviderAmazon, Account: "wife", LookbackDays: 7, Configured: true},
+			nil,
+			TargetRunConfig{
+				Config: cfg,
+				OwnerResolver: func(provider, account string) string {
+					if provider == targets.ProviderAmazon && account == "wife" {
+						return "Shared"
+					}
+					return ""
+				},
+				Clients: sharedClients,
+				Storage: storage.NewMockRepository(),
+				Logger:  slog.New(slog.DiscardHandler),
+				Account: "wife",
+				DryRun:  true,
+				CreateProvider: func(_ context.Context, _ targets.Target, _ string) (providers.OrderProvider, error) {
+					return &integProvider{name: "amazon", display: "Amazon"}, nil
+				},
+				BeforeRun: func(_ providers.OrderProvider, owner string) {
+					resolvedBeforeOwner = owner
+				},
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "Shared", resolvedBeforeOwner)
+		assert.Equal(t, "Shared", resOverride.FetchSummary.Owner)
 	})
 
 	t.Run("PreflightSummary.HasData, TargetRunResult.OK, and MultiRunResult.TotalAllSkipped", func(t *testing.T) {

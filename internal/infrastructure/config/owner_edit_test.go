@@ -215,3 +215,68 @@ func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
 	require.NoError(t, os.WriteFile(nonMapPath, []byte("providers: not-a-map\n"), 0600))
 	assert.Error(t, UpdateOwnersInFile(nonMapPath, []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
 }
+
+func TestCloneBaseOwners(t *testing.T) {
+	t.Run("nil receiver returns empty Config", func(t *testing.T) {
+		var nilCfg *Config
+		cloned := nilCfg.CloneBaseOwners()
+		require.NotNil(t, cloned)
+		assert.False(t, cloned.HasAnyOwnerConfigured())
+	})
+
+	t.Run("manual config deep-copies maps and slices", func(t *testing.T) {
+		orig := &Config{
+			Providers: ProvidersConfig{
+				Walmart: WalmartConfig{Owner: "Erick"},
+				Amazon: AmazonConfig{
+					Owner:         "Shared",
+					Accounts:      []string{"personal", "wife"},
+					AccountOwners: map[string]string{"wife": "Jane"},
+				},
+			},
+		}
+		cloned := orig.CloneBaseOwners()
+
+		// Mutate original maps/slices after cloning to prove full isolation.
+		orig.Providers.Walmart.Owner = "Mutated"
+		orig.Providers.Amazon.AccountOwners["wife"] = "Mutated"
+		orig.Providers.Amazon.Accounts[0] = "mutated"
+
+		assert.Equal(t, "Erick", cloned.ResolveOwner("walmart", ""))
+		assert.Equal(t, "Jane", cloned.ResolveOwner("amazon", "wife"))
+		assert.Equal(t, "Shared", cloned.ResolveOwner("amazon", "other"))
+		assert.Equal(t, []string{"personal", "wife"}, cloned.Providers.Amazon.Accounts)
+	})
+
+	t.Run("LoadOrEnv_WithPath preserves pre-overlay base owners separately from owners.yaml", func(t *testing.T) {
+		dir := t.TempDir()
+		basePath := filepath.Join(dir, "config.yaml")
+		ownersPath := filepath.Join(dir, "owners.yaml")
+		t.Setenv("ITEMIZE_OWNERS_FILE", ownersPath)
+
+		require.NoError(t, os.WriteFile(basePath, []byte(`providers:
+  walmart:
+    owner: "Erick"
+  amazon:
+    owner: "Shared"
+    account_owners:
+      wife: "Erick"
+`), 0600))
+		require.NoError(t, UpdateOwnersInFile(ownersPath, []OwnerUpdate{
+			{Provider: "walmart", Owner: "Jane"},
+			{Provider: "amazon", Account: "wife", Owner: "Jane"},
+			{Provider: "costco", Owner: "Shared"},
+		}))
+
+		loaded := LoadOrEnv_WithPath(basePath)
+		assert.Equal(t, "Jane", loaded.ResolveOwner("walmart", ""))
+		assert.Equal(t, "Jane", loaded.ResolveOwner("amazon", "wife"))
+		assert.Equal(t, "Shared", loaded.ResolveOwner("costco", ""))
+
+		base := loaded.CloneBaseOwners()
+		assert.Equal(t, "Erick", base.ResolveOwner("walmart", ""))
+		assert.Equal(t, "Erick", base.ResolveOwner("amazon", "wife"))
+		assert.Equal(t, "Shared", base.ResolveOwner("amazon", "other"))
+		assert.Equal(t, "", base.ResolveOwner("costco", ""))
+	})
+}

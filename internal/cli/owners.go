@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"sort"
 	"strconv"
 	"strings"
 	"text/tabwriter"
@@ -116,7 +115,7 @@ func runOwnersList(ctx context.Context, deps OwnersDeps, args []string, out io.W
 		return asUsageError(fmt.Errorf("owners list: unexpected arguments: %s", strings.Join(posArgs, " ")))
 	}
 
-	cfg, err := resolveOwnersConfig(deps, ownersPath)
+	cfg, svc, err := resolveOwnersService(deps, ownersPath)
 	if err != nil {
 		return err
 	}
@@ -128,9 +127,9 @@ func runOwnersList(ctx context.Context, deps OwnersDeps, args []string, out io.W
 		return fmt.Errorf("owners: failed to fetch Monarch household: %w", err)
 	}
 
-	rows, err := collectOwnerTargets(cfg, deps.Discover)
+	rows, err := svc.List(hh)
 	if err != nil {
-		return err
+		return fmt.Errorf("owners: %w", err)
 	}
 
 	hhName := strings.TrimSpace(hh.Name)
@@ -152,18 +151,15 @@ func runOwnersList(ctx context.Context, deps OwnersDeps, args []string, out io.W
 		_, _ = fmt.Fprintln(tw, "  TARGET\tKEY\tOWNER\tSTATUS")
 		for _, row := range rows {
 			ownerDisplay := "-"
-			status := "unset"
-			if row.ConfiguredOwner != "" {
-				resolved, rErr := owners.Resolve(row.ConfiguredOwner, hh)
-				if rErr != nil {
-					ownerDisplay = row.ConfiguredOwner
-					status = fmt.Sprintf("invalid (%v)", rErr)
-				} else {
-					ownerDisplay = resolved.Label
-					status = "ok"
-				}
+			status := row.Status
+			switch row.Status {
+			case owners.StatusOK:
+				ownerDisplay = row.ResolvedLabel
+			case owners.StatusInvalid:
+				ownerDisplay = row.ConfiguredOwner
+				status = fmt.Sprintf("invalid (%s)", row.Error)
 			}
-			_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", row.DisplayName, row.Key, ownerDisplay, status)
+			_, _ = fmt.Fprintf(tw, "  %s\t%s\t%s\t%s\n", row.DisplayName, row.Target, ownerDisplay, status)
 		}
 		_ = tw.Flush()
 	}
@@ -185,38 +181,39 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 		return asUsageError(fmt.Errorf("owners set: expected [target] [owner], got %d arguments", len(posArgs)))
 	}
 
-	cfg, err := resolveOwnersConfig(deps, ownersPath)
+	cfg, svc, err := resolveOwnersService(deps, ownersPath)
 	if err != nil {
 		return err
-	}
-	if deps.GetHousehold == nil {
-		return fmt.Errorf("owners: Monarch household fetcher not configured")
 	}
 
 	// Non-interactive direct form: `itemize owners set <target> <owner>`
 	if len(posArgs) == 2 {
-		targetRow, err := parseOwnerTargetSpec(cfg, posArgs[0])
+		if _, err := owners.ParseTarget(posArgs[0]); err != nil {
+			return asUsageError(fmt.Errorf("owners set: %w", err))
+		}
+		var hh *monarch.Household
+		if !strings.EqualFold(strings.TrimSpace(posArgs[1]), owners.SharedOwnerValue) {
+			if deps.GetHousehold == nil {
+				return fmt.Errorf("owners: Monarch household fetcher not configured")
+			}
+			hh, err = deps.GetHousehold(ctx, cfg)
+			if err != nil {
+				return fmt.Errorf("owners: failed to fetch Monarch household: %w", err)
+			}
+		}
+		res, err := svc.Set(posArgs[0], posArgs[1], hh)
 		if err != nil {
+			if errors.Is(err, owners.ErrInvalidTarget) {
+				return asUsageError(fmt.Errorf("owners set: %w", err))
+			}
 			return fmt.Errorf("owners set: %w", err)
 		}
-		hh, err := deps.GetHousehold(ctx, cfg)
-		if err != nil {
-			return fmt.Errorf("owners: failed to fetch Monarch household: %w", err)
-		}
-		resolved, err := owners.Resolve(posArgs[1], hh)
-		if err != nil {
-			return fmt.Errorf("owners set: %w", err)
-		}
-		canonicalVal := canonicalConfigValue(resolved, hh)
-		if err := config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{{
-			Provider: targetRow.Provider,
-			Account:  targetRow.ConfigAccount,
-			Owner:    canonicalVal,
-		}}); err != nil {
-			return fmt.Errorf("owners set: %w", err)
-		}
-		_, _ = fmt.Fprintf(out, "Saved %s -> %s in %s\n", targetRow.Key, resolved.Label, ownersPath)
+		_, _ = fmt.Fprintf(out, "Saved %s -> %s in %s\n", res.Target, res.ResolvedLabel, ownersPath)
 		return nil
+	}
+
+	if deps.GetHousehold == nil {
+		return fmt.Errorf("owners: Monarch household fetcher not configured")
 	}
 
 	// Interactive wizard form: `itemize owners set` or `itemize owners set <target>`
@@ -228,17 +225,20 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 		return errors.New("owners set: stdin is not a terminal; pass 'itemize owners set <target> <owner>' to set non-interactively")
 	}
 
-	var rows []ownerTargetRow
+	var rows []owners.TargetMapping
 	if len(posArgs) == 1 {
-		row, err := parseOwnerTargetSpec(cfg, posArgs[0])
+		row, err := svc.LookupTarget(posArgs[0])
 		if err != nil {
+			if errors.Is(err, owners.ErrInvalidTarget) {
+				return asUsageError(fmt.Errorf("owners set: %w", err))
+			}
 			return fmt.Errorf("owners set: %w", err)
 		}
-		rows = []ownerTargetRow{row}
+		rows = []owners.TargetMapping{row}
 	} else {
-		rows, err = collectOwnerTargets(cfg, deps.Discover)
+		rows, err = svc.Targets()
 		if err != nil {
-			return err
+			return fmt.Errorf("owners: %w", err)
 		}
 		if len(rows) == 0 {
 			return errors.New("owners set: no configured provider accounts found; pass a target like 'itemize owners set amazon:wife'")
@@ -279,7 +279,7 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 				current = fmt.Sprintf("%s (invalid)", row.ConfiguredOwner)
 			}
 		}
-		_, _ = fmt.Fprintf(out, "\n%s (%s) [current: %s]\n", row.DisplayName, row.Key, current)
+		_, _ = fmt.Fprintf(out, "\n%s (%s) [current: %s]\n", row.DisplayName, row.Target, current)
 
 		for {
 			_, _ = fmt.Fprintf(out, "Select [1-%d, 0=unset, Enter=keep, q=quit]: ", len(choices))
@@ -311,18 +311,18 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 			if idx == 0 {
 				updates = append(updates, config.OwnerUpdate{
 					Provider: row.Provider,
-					Account:  row.ConfigAccount,
+					Account:  row.Account,
 					Owner:    "",
 				})
-				summaries = append(summaries, savedSummary{Key: row.Key, Label: "unset"})
+				summaries = append(summaries, savedSummary{Key: row.Target, Label: "unset"})
 			} else {
 				chosen := choices[idx-1]
 				updates = append(updates, config.OwnerUpdate{
 					Provider: row.Provider,
-					Account:  row.ConfigAccount,
+					Account:  row.Account,
 					Owner:    chosen.ConfigValue,
 				})
-				summaries = append(summaries, savedSummary{Key: row.Key, Label: chosen.Label})
+				summaries = append(summaries, savedSummary{Key: row.Target, Label: chosen.Label})
 			}
 			break
 		}
@@ -333,7 +333,7 @@ func runOwnersSet(ctx context.Context, deps OwnersDeps, args []string, in io.Rea
 		return nil
 	}
 
-	if err := config.UpdateOwnersInFile(ownersPath, updates); err != nil {
+	if err := svc.ApplyUpdates(updates); err != nil {
 		return fmt.Errorf("owners set: %w", err)
 	}
 
@@ -357,22 +357,18 @@ func runOwnersClear(deps OwnersDeps, args []string, out io.Writer) error {
 		return asUsageError(fmt.Errorf("owners clear: expected 1 argument <target> (e.g. amazon:wife)"))
 	}
 
-	cfg, err := resolveOwnersConfig(deps, ownersPath)
+	_, svc, err := resolveOwnersService(deps, ownersPath)
 	if err != nil {
 		return err
 	}
-	row, err := parseOwnerTargetSpec(cfg, posArgs[0])
+	res, err := svc.Clear(posArgs[0])
 	if err != nil {
+		if errors.Is(err, owners.ErrInvalidTarget) {
+			return asUsageError(fmt.Errorf("owners clear: %w", err))
+		}
 		return fmt.Errorf("owners clear: %w", err)
 	}
-	if err := config.UpdateOwnersInFile(ownersPath, []config.OwnerUpdate{{
-		Provider: row.Provider,
-		Account:  row.ConfigAccount,
-		Owner:    "",
-	}}); err != nil {
-		return fmt.Errorf("owners clear: %w", err)
-	}
-	_, _ = fmt.Fprintf(out, "Cleared owner for %s in %s\n", row.Key, ownersPath)
+	_, _ = fmt.Fprintf(out, "Cleared owner for %s in %s\n", res.Target, ownersPath)
 	return nil
 }
 
@@ -390,136 +386,35 @@ func parseOwnersFlags(name, defaultPath string, args []string) (string, []string
 	return *filePath, fs.Args(), false, nil
 }
 
-func resolveOwnersConfig(deps OwnersDeps, ownersPath string) (*config.Config, error) {
+func resolveOwnersService(deps OwnersDeps, ownersPath string) (*config.Config, *owners.Service, error) {
 	if deps.Config != nil && ownersPath == deps.OwnersPath {
-		return deps.Config, nil
+		svc, err := owners.NewService(deps.Config, ownersPath, deps.Discover)
+		if err != nil {
+			return nil, nil, fmt.Errorf("owners: %w", err)
+		}
+		return deps.Config, svc, nil
 	}
 	defaultPath, _ := config.DefaultOwnersPath()
 	if defaultPath != "" && ownersPath == defaultPath {
 		cfg := config.LoadOrEnv()
 		if cfg.LoadWarning != "" {
-			return nil, fmt.Errorf("owners: %s", cfg.LoadWarning)
+			return nil, nil, fmt.Errorf("owners: %s", cfg.LoadWarning)
 		}
-		return cfg, nil
-	}
-	cfg := &config.Config{}
-	if err := config.MergeOwnersFromFile(cfg, ownersPath); err != nil {
-		return nil, fmt.Errorf("owners: %w", err)
-	}
-	return cfg, nil
-}
-
-type ownerTargetRow struct {
-	Provider        string
-	ConfigAccount   string
-	Key             string
-	DisplayName     string
-	ConfiguredOwner string
-}
-
-func collectOwnerTargets(cfg *config.Config, discover func(*config.Config) (targets.Discovery, error)) ([]ownerTargetRow, error) {
-	var disc targets.Discovery
-	if discover != nil {
-		var err error
-		disc, err = discover(cfg)
+		svc, err := owners.NewService(cfg, ownersPath, deps.Discover)
 		if err != nil {
-			return nil, fmt.Errorf("owners: discover providers: %w", err)
+			return nil, nil, fmt.Errorf("owners: %w", err)
 		}
+		return cfg, svc, nil
 	}
-	runnable, _, err := targets.Resolve(cfg, disc, targets.Filter{}, nil, nil)
+	svc, err := owners.NewService(nil, ownersPath, deps.Discover)
 	if err != nil {
-		return nil, fmt.Errorf("owners: %w", err)
+		return nil, nil, fmt.Errorf("owners: %w", err)
 	}
-
-	var rows []ownerTargetRow
-	seen := make(map[string]bool)
-
-	for _, t := range runnable {
-		cfgAcct := t.DisplayAccount()
-		key := t.Provider
-		if cfgAcct != "" {
-			key = t.Provider + ":" + cfgAcct
-		}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		rows = append(rows, ownerTargetRow{
-			Provider:        t.Provider,
-			ConfigAccount:   cfgAcct,
-			Key:             key,
-			DisplayName:     targets.FormatDisplayName(t.Provider, cfgAcct),
-			ConfiguredOwner: cfg.ResolveOwner(t.Provider, t.Account),
-		})
+	hhCfg := deps.Config
+	if hhCfg == nil {
+		hhCfg = &config.Config{}
 	}
-
-	// Include any configured owner entries not covered by discovered runnable targets.
-	var extraKeys []string
-	extraByKey := make(map[string]ownerTargetRow)
-	for _, entry := range cfg.ConfiguredOwners() {
-		key := entry.Provider
-		display := targets.ProviderTitle(entry.Provider)
-		if entry.Account != "" {
-			key = entry.Provider + ":" + entry.Account
-			display = targets.FormatDisplayName(entry.Provider, entry.Account)
-		} else if entry.Provider == targets.ProviderAmazon || entry.Provider == targets.ProviderTarget {
-			display = targets.ProviderTitle(entry.Provider) + " (default fallback)"
-		}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		extraKeys = append(extraKeys, key)
-		extraByKey[key] = ownerTargetRow{
-			Provider:        entry.Provider,
-			ConfigAccount:   entry.Account,
-			Key:             key,
-			DisplayName:     display,
-			ConfiguredOwner: entry.Owner,
-		}
-	}
-	sort.Strings(extraKeys)
-	for _, k := range extraKeys {
-		rows = append(rows, extraByKey[k])
-	}
-	return rows, nil
-}
-
-func parseOwnerTargetSpec(cfg *config.Config, specStr string) (ownerTargetRow, error) {
-	specs, err := targets.ParseSpecs(specStr, false)
-	if err != nil {
-		return ownerTargetRow{}, asUsageError(err)
-	}
-	if len(specs) != 1 {
-		return ownerTargetRow{}, asUsageError(fmt.Errorf("expected a single target (e.g. costco, walmart, amazon:wife, target:default), got %q", specStr))
-	}
-	spec := specs[0]
-	if !spec.HasAccount {
-		if spec.Name == targets.ProviderAmazon || spec.Name == targets.ProviderTarget {
-			return ownerTargetRow{
-				Provider:        spec.Name,
-				ConfigAccount:   "",
-				Key:             spec.Name,
-				DisplayName:     targets.ProviderTitle(spec.Name) + " (default fallback)",
-				ConfiguredOwner: cfg.ResolveOwner(spec.Name, ""),
-			}, nil
-		}
-		return ownerTargetRow{
-			Provider:        spec.Name,
-			ConfigAccount:   "",
-			Key:             spec.Name,
-			DisplayName:     targets.ProviderTitle(spec.Name),
-			ConfiguredOwner: cfg.ResolveOwner(spec.Name, ""),
-		}, nil
-	}
-
-	return ownerTargetRow{
-		Provider:        spec.Name,
-		ConfigAccount:   spec.Account,
-		Key:             spec.Name + ":" + spec.Account,
-		DisplayName:     targets.FormatDisplayName(spec.Name, spec.Account),
-		ConfiguredOwner: cfg.ResolveOwner(spec.Name, spec.Account),
-	}, nil
+	return hhCfg, svc, nil
 }
 
 type ownerMenuChoice struct {
@@ -545,20 +440,6 @@ func buildOwnerMenuChoices(hh *monarch.Household) []ownerMenuChoice {
 		ConfigValue: owners.SharedOwnerValue,
 	})
 	return choices
-}
-
-func canonicalConfigValue(resolved owners.ResolvedOwner, hh *monarch.Household) string {
-	if resolved.IsShared || !resolved.Configured {
-		return owners.SharedOwnerValue
-	}
-	if hh != nil {
-		for _, u := range hh.Users {
-			if u != nil && strings.TrimSpace(u.ID) == resolved.UserID {
-				return owners.ConfigValueForUser(u, hh.Users)
-			}
-		}
-	}
-	return resolved.UserID
 }
 
 func printOwnersUsage(out io.Writer) {

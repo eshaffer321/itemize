@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -17,6 +19,59 @@ type OwnerUpdate struct {
 	Provider string
 	Account  string
 	Owner    string
+}
+
+type ownerDefaults struct {
+	walmart       string
+	costco        string
+	amazon        string
+	target        string
+	homedepot     string
+	amazonAccount map[string]string
+	targetAccount map[string]string
+}
+
+func snapshotProviderOwners(cfg *Config) *ownerDefaults {
+	if cfg == nil {
+		return nil
+	}
+	return &ownerDefaults{
+		walmart:       cfg.Providers.Walmart.Owner,
+		costco:        cfg.Providers.Costco.Owner,
+		amazon:        cfg.Providers.Amazon.Owner,
+		target:        cfg.Providers.Target.Owner,
+		homedepot:     cfg.Providers.HomeDepot.Owner,
+		amazonAccount: maps.Clone(cfg.Providers.Amazon.AccountOwners),
+		targetAccount: maps.Clone(cfg.Providers.Target.AccountOwners),
+	}
+}
+
+// CloneBaseOwners returns an isolated copy of c suitable for read-only target
+// discovery and owners.yaml overlay merging. When c was loaded via LoadOrEnv,
+// owner fields are restored to their pre-overlay config.yaml values so clearing
+// an entry from owners.yaml exposes any base config.yaml fallback. Owner maps
+// and account slices are deep-copied so callers never race with or mutate c.
+func (c *Config) CloneBaseOwners() *Config {
+	if c == nil {
+		return &Config{}
+	}
+	cp := *c
+	cp.baseOwners = nil
+	cp.Providers.Amazon.Accounts = slices.Clone(c.Providers.Amazon.Accounts)
+	cp.Providers.Target.Accounts = slices.Clone(c.Providers.Target.Accounts)
+	if c.baseOwners != nil {
+		cp.Providers.Walmart.Owner = c.baseOwners.walmart
+		cp.Providers.Costco.Owner = c.baseOwners.costco
+		cp.Providers.Amazon.Owner = c.baseOwners.amazon
+		cp.Providers.Target.Owner = c.baseOwners.target
+		cp.Providers.HomeDepot.Owner = c.baseOwners.homedepot
+		cp.Providers.Amazon.AccountOwners = maps.Clone(c.baseOwners.amazonAccount)
+		cp.Providers.Target.AccountOwners = maps.Clone(c.baseOwners.targetAccount)
+	} else {
+		cp.Providers.Amazon.AccountOwners = maps.Clone(c.Providers.Amazon.AccountOwners)
+		cp.Providers.Target.AccountOwners = maps.Clone(c.Providers.Target.AccountOwners)
+	}
+	return &cp
 }
 
 // DefaultOwnersPath returns the path to the user's local owners mapping file
