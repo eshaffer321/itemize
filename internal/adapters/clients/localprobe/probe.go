@@ -135,6 +135,92 @@ func (s Server) CheckCompletionModel(
 	return true, false
 }
 
+// ModelVerifyStatus classifies the outcome of verifying a selected model
+// against a local server's native probe and OpenAI-compatible /models list.
+type ModelVerifyStatus int
+
+const (
+	ModelVerifyOK ModelVerifyStatus = iota
+	ModelVerifyUnreachable
+	ModelVerifyCompatUnreachable
+	ModelVerifyCompatModelsMissing
+	ModelVerifyModelNotFound
+	ModelVerifyNotCompletion
+)
+
+// ModelVerifyInput supplies native and OpenAI-compatible probe results for VerifyModel.
+type ModelVerifyInput struct {
+	Kind            Kind
+	BaseURL         string
+	Model           string
+	Server          Server
+	RequireNative   bool
+	CompatReachable bool
+	HasCompatModels bool
+	CompatModels    []string
+	CompatErr       error
+	ProbeOpts       Options
+	ProbeOllamaCaps func(ctx context.Context, baseURL, model string, opts Options) ([]string, bool)
+}
+
+// ModelVerifyResult carries the typed verdict of VerifyModel so CLI and HTTP
+// callers share one verification sequence while retaining their own error shapes.
+type ModelVerifyResult struct {
+	Status       ModelVerifyStatus
+	CompatModels []string
+	FromCompat   bool
+	ViaProbe     bool
+	Err          error
+}
+
+// CompatEndpointSpec returns the OpenAI-compatible <base_url>/models probe spec
+// when it differs from spec.ProbeURL (e.g., Ollama /api/tags vs /v1/models, or
+// LM Studio configured with a trailing /models).
+func CompatEndpointSpec(spec EndpointSpec) (EndpointSpec, bool) {
+	compatProbeURL := strings.TrimRight(spec.BaseURL, "/") + "/models"
+	if compatProbeURL == spec.ProbeURL {
+		return EndpointSpec{}, false
+	}
+	return EndpointSpec{
+		Kind:     KindLMStudio,
+		Name:     spec.Name,
+		ProbeURL: compatProbeURL,
+		BaseURL:  spec.BaseURL,
+	}, true
+}
+
+// VerifyModel evaluates reachability, model presence, and chat-completion
+// capability across native and OpenAI-compatible /models probe outputs.
+func VerifyModel(ctx context.Context, in ModelVerifyInput) ModelVerifyResult {
+	if in.RequireNative && !in.Server.Reachable {
+		return ModelVerifyResult{Status: ModelVerifyUnreachable, Err: in.Server.Err}
+	}
+	if !in.CompatReachable {
+		return ModelVerifyResult{Status: ModelVerifyCompatUnreachable, Err: in.CompatErr}
+	}
+	if in.RequireNative && !HasModel(in.Kind, in.Server.Models, in.Model) {
+		return ModelVerifyResult{Status: ModelVerifyModelNotFound}
+	}
+	if supported, viaProbe := in.Server.CheckCompletionModel(ctx, in.Kind, in.BaseURL, in.Model, in.ProbeOpts, in.ProbeOllamaCaps); !supported {
+		return ModelVerifyResult{Status: ModelVerifyNotCompletion, ViaProbe: viaProbe}
+	}
+	if !in.HasCompatModels {
+		return ModelVerifyResult{Status: ModelVerifyCompatModelsMissing, Err: in.Server.Err}
+	}
+	matchKind := KindLMStudio
+	if in.Kind == KindOllama && in.Server.Reachable {
+		matchKind = KindOllama
+	}
+	if !HasModel(matchKind, in.CompatModels, in.Model) {
+		return ModelVerifyResult{
+			Status:       ModelVerifyModelNotFound,
+			CompatModels: in.CompatModels,
+			FromCompat:   true,
+		}
+	}
+	return ModelVerifyResult{Status: ModelVerifyOK}
+}
+
 // EndpointSpec configures a loopback endpoint to probe.
 type EndpointSpec struct {
 	Kind     Kind
@@ -496,6 +582,8 @@ func wrapLoopbackTransport(base http.RoundTripper, timeout time.Duration, lookup
 			DialContext:         newLoopbackDialContext(nil, timeout, lookupIP),
 			ForceAttemptHTTP2:   true,
 			TLSHandshakeTimeout: timeout,
+			MaxIdleConnsPerHost: 4,
+			IdleConnTimeout:     30 * time.Second,
 		}
 	}
 

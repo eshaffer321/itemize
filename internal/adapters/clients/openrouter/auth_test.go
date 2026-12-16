@@ -489,6 +489,38 @@ func TestAuthProvider_EdgeAndErrorCases(t *testing.T) {
 		assert.NotContains(t, err.Error(), "secret-code")
 		assert.NotContains(t, err.Error(), "secret-verifier")
 	})
+
+	t.Run("callback wait expiry wraps ErrFlowExpired only when waitCtx is live", func(t *testing.T) {
+		p := NewAuthProvider(AuthOptions{
+			AuthBaseURL: "https://openrouter.example/auth",
+			APIBaseURL:  "https://openrouter.example/api/v1",
+		})
+
+		flowExp, err := p.StartLogin(context.Background(), authsvc.LoginOptions{Timeout: 25 * time.Millisecond})
+		require.NoError(t, err)
+		defer flowExp.Cancel()
+		_, err = flowExp.Wait(context.Background())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.ErrorIs(t, err, authsvc.ErrFlowExpired)
+
+		flowCxl, err := p.StartLogin(context.Background(), authsvc.LoginOptions{Timeout: 5 * time.Second})
+		require.NoError(t, err)
+		defer flowCxl.Cancel()
+		cxlCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = flowCxl.Wait(cxlCtx)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, authsvc.ErrFlowExpired)
+
+		flowDL, err := p.StartLogin(context.Background(), authsvc.LoginOptions{Timeout: 5 * time.Second})
+		require.NoError(t, err)
+		defer flowDL.Cancel()
+		dlCtx, dlCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer dlCancel()
+		_, err = flowDL.Wait(dlCtx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.NotErrorIs(t, err, authsvc.ErrFlowExpired)
+	})
 }
 
 type atomicBool struct {

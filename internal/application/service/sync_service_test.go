@@ -3139,14 +3139,56 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 	var mu sync.Mutex
 	var discovery targets.Discovery
 
+	newCountingMonarch := func(hits *atomic.Int32) *monarch.Client {
+		mc, mErr := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL: "https://monarch.test",
+			Cookie:  "session_id=test",
+			HTTPClient: &http.Client{
+				Transport: serviceTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					hits.Add(1)
+					bodyBytes, _ := io.ReadAll(r.Body)
+					var payload string
+					if strings.Contains(string(bodyBytes), "categories") && !strings.Contains(string(bodyBytes), "allTransactions") {
+						payload = `{"data":{"categories":[]}}`
+					} else {
+						payload = `{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`
+					}
+					hdr := http.Header{"Content-Type": []string{"application/json"}}
+					return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: io.NopCloser(strings.NewReader(payload))}, nil
+				}),
+			},
+		})
+		require.NoError(t, mErr)
+		return mc
+	}
+
+	var staticHits, factoryHits atomic.Int32
+	staticClients := &clients.Clients{
+		Monarch:     newCountingMonarch(&staticHits),
+		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, categorizer.NewMemoryCache()),
+	}
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+
 	svc := NewSyncService(
 		&config.Config{Storage: config.StorageConfig{DatabasePath: filepath.Join(t.TempDir(), "sync.db")}},
-		nil,
+		staticClients,
 		repo,
 		logger,
 		map[string]ProviderFactory{
-			"walmart": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
-				return nil, errors.New("provider done")
+			"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
+				return &syncTestProvider{
+					name:        "costco",
+					displayName: "Costco",
+					orders: []providers.Order{
+						syncTestOrder{
+							id:           "CST-FAC-1",
+							date:         today,
+							total:        12.00,
+							providerName: "Costco",
+							items:        []providers.OrderItem{syncTestItem{name: "Milk", price: 12.00}},
+						},
+					},
+				}, nil
 			},
 		},
 		WithClientFactory(func() (*clients.Clients, error) {
@@ -3184,7 +3226,7 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 			factoryErr = tc.err
 			mu.Unlock()
 
-			_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: false})
+			_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: false})
 			require.Error(t, err)
 			assert.Equal(t, tc.wantNotCfg, errors.Is(err, ErrSyncNotConfigured))
 
@@ -3207,22 +3249,41 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 	callsBefore := factoryCalls.Load()
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := svc.StartSync(canceledCtx, SyncRequest{Provider: "walmart", DryRun: true})
+	_, err := svc.StartSync(canceledCtx, SyncRequest{Provider: "costco", DryRun: true})
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Equal(t, callsBefore, factoryCalls.Load())
 
-	// Once credentials become available, StartSync resolves clients and runs without restart.
+	// Once credentials become available, both StartSync and StartMultiSync pass
+	// the factory-returned clients (never the static s.clients) into orchestration.
 	mu.Lock()
-	factoryClients = &clients.Clients{}
+	factoryClients = &clients.Clients{
+		Monarch:     newCountingMonarch(&factoryHits),
+		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, categorizer.NewMemoryCache()),
+	}
 	factoryErr = nil
+	discovery = targets.Discovery{HasCostco: true}
 	mu.Unlock()
-	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "walmart", DryRun: true, NoCache: true})
+
+	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: true, NoCache: true})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
 		j, gErr := svc.GetSyncJob(jobID)
 		return gErr == nil && j.Status.isTerminal()
 	}, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, callsBefore+1, factoryCalls.Load())
+	hitsAfterSingle := factoryHits.Load()
+	assert.Greater(t, hitsAfterSingle, int32(0), "StartSync must execute against factory-returned clients")
+	assert.Zero(t, staticHits.Load(), "StartSync must not use static s.clients when factory is configured")
+
+	multiID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true, NoCache: true})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		j, gErr := svc.GetSyncJob(multiID)
+		return gErr == nil && j.Status.isTerminal()
+	}, 2*time.Second, 10*time.Millisecond)
+	assert.Equal(t, callsBefore+2, factoryCalls.Load())
+	assert.Greater(t, factoryHits.Load(), hitsAfterSingle, "StartMultiSync must execute against factory-returned clients")
+	assert.Zero(t, staticHits.Load(), "StartMultiSync must not use static s.clients when factory is configured")
 }
 
 type syncWriter struct {

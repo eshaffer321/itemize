@@ -37,6 +37,16 @@ var (
 	ErrFlowExpired = errors.New("auth flow expired")
 )
 
+// WrapCallbackWaitError wraps a provider-internal callback timeout with
+// ErrFlowExpired when waitCtx is still live, preserving context.DeadlineExceeded
+// while leaving caller cancellations/deadlines and other errors untouched.
+func WrapCallbackWaitError(waitCtx context.Context, err error) error {
+	if errors.Is(err, context.DeadlineExceeded) && (waitCtx == nil || waitCtx.Err() == nil) {
+		return fmt.Errorf("%w: %w", ErrFlowExpired, err)
+	}
+	return err
+}
+
 // LoginOptions configures a provider login flow.
 type LoginOptions struct {
 	Model       string

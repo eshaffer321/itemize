@@ -731,9 +731,20 @@ func checkOnlineLLMHealth(
 		return status, nil
 	}
 
-	if supported, viaProbe := srv.CheckCompletionModel(ctx, kind, targetEndpoint, status.Model, probeOpts, nil); !supported {
+	verdict := localprobe.VerifyModel(ctx, localprobe.ModelVerifyInput{
+		Kind:            kind,
+		BaseURL:         targetEndpoint,
+		Model:           status.Model,
+		Server:          srv,
+		CompatReachable: true,
+		HasCompatModels: hasCompatModels,
+		CompatModels:    compatModels,
+		ProbeOpts:       probeOpts,
+	})
+	switch verdict.Status {
+	case localprobe.ModelVerifyNotCompletion:
 		hint := "choose a chat completion model or run 'ollama pull llama3.2'"
-		if !viaProbe {
+		if !verdict.ViaProbe {
 			selectable := srv.SelectableModels()
 			hint = "run 'ollama pull llama3.2' to pull a chat model"
 			if len(selectable) > 0 {
@@ -743,24 +754,16 @@ func checkOnlineLLMHealth(
 		return doctor.LLMStatus{
 			FixHint: hint,
 		}, fmt.Errorf("model %q on %s does not support chat completion", formatTerminalSafe(status.Model), srv.Name)
-	}
-
-	if !hasCompatModels {
+	case localprobe.ModelVerifyCompatModelsMissing:
 		errDetail := "model list missing on /models response"
-		if srv.Err != nil {
-			errDetail = sanitizeHintText(srv.Err.Error())
+		if verdict.Err != nil {
+			errDetail = sanitizeHintText(verdict.Err.Error())
 		}
 		return doctor.LLMStatus{
 			FixHint: fmt.Sprintf("verify %s exposes a model list at %s", srv.Name, status.Endpoint),
 		}, fmt.Errorf("could not verify model %q on %s (%s)", formatTerminalSafe(status.Model), srv.Name, errDetail)
-	}
-
-	matchKind := localprobe.KindLMStudio
-	if kind == localprobe.KindOllama && srv.Reachable {
-		matchKind = localprobe.KindOllama
-	}
-	if !localprobe.HasModel(matchKind, compatModels, status.Model) {
-		safeModels := strings.Join(formatTerminalSafeList(compatModels), ", ")
+	case localprobe.ModelVerifyModelNotFound:
+		safeModels := strings.Join(formatTerminalSafeList(verdict.CompatModels), ", ")
 		return doctor.LLMStatus{
 			FixHint: fmt.Sprintf("choose an available model on %s (%s)", srv.Name, safeModels),
 		}, fmt.Errorf("model %q not found on %s (available: %s)", formatTerminalSafe(status.Model), srv.Name, safeModels)

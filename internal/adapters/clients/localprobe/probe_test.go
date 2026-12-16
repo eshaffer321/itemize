@@ -640,6 +640,12 @@ func TestProbeEndpoint_OllamaCapabilitiesSelectsChatModel(t *testing.T) {
 		assert.False(t, ok)
 		assert.True(t, viaProbe)
 		assert.Equal(t, []string{"nomic-embed-text"}, probed)
+
+		// NewLoopbackHTTPClient configures a finite IdleConnTimeout for per-job reuse safety.
+		lbClient := NewLoopbackHTTPClient(5 * time.Second)
+		lbTransport, isTr := lbClient.Transport.(*http.Transport)
+		require.True(t, isTr)
+		assert.Greater(t, lbTransport.IdleConnTimeout, time.Duration(0))
 	})
 
 	t.Run("unknown capabilities keep all models selectable", func(t *testing.T) {

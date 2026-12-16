@@ -186,10 +186,7 @@ func (p *SIWCAuthProvider) StartLogin(ctx context.Context, opts auth.LoginOption
 					}
 					return credentials.Record{}, fmt.Errorf("ChatGPT sign-in failed (%s); %s", oauthErr.Error(), siwcFallbackHint)
 				}
-				if errors.Is(waitErr, context.DeadlineExceeded) && waitCtx.Err() == nil {
-					return credentials.Record{}, fmt.Errorf("%w: %w", auth.ErrFlowExpired, waitErr)
-				}
-				return credentials.Record{}, waitErr
+				return credentials.Record{}, auth.WrapCallbackWaitError(waitCtx, waitErr)
 			}
 
 			issuedClientID := strings.TrimSpace(cb.ClientID)

@@ -167,6 +167,19 @@ func TestAuthHandler_Status(t *testing.T) {
 		assert.NotContains(t, resp.EffectiveBackend.Warnings[0], "/Users/alice")
 	})
 
+	t.Run("strips URL path from effective_backend.endpoint matching CLI auth status", func(t *testing.T) {
+		t.Setenv("OPENAI_API_KEY", "sk-test-1234567890")
+		t.Setenv("OPENAI_BASE_URL", "https://proxy.example:8443/v1/SECRET_PATH_TOKEN")
+		_, _, r := newTestAuthHandler(t, nil, AuthDeps{}, nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/auth/status", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.NotContains(t, rec.Body.String(), "SECRET_PATH_TOKEN")
+		var resp dto.AuthStatusResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		assert.Equal(t, "https://proxy.example:8443", resp.EffectiveBackend.Endpoint)
+	})
+
 	t.Run("returns 500 when store status fails", func(t *testing.T) {
 		base := credentials.NewStore(credentials.StoreOptions{
 			Keyring:  credentials.NewMemoryKeyring(),
@@ -334,6 +347,26 @@ func TestAuthHandler_StartPollCancelLifecycle(t *testing.T) {
 	var openOKResp dto.StartAuthResponse
 	require.NoError(t, json.NewDecoder(recOpenOK.Body).Decode(&openOKResp))
 	assert.True(t, openOKResp.BrowserOpened)
+
+	// If another start replaces the flow during OpenBrowser, Start reports the updated state without stale URLs.
+	var replSvc *authsvc.Service
+	_, replSvc, replRouter := newTestAuthHandler(t, nil, AuthDeps{
+		OpenBrowser: func(ctx context.Context, _ string) error {
+			_, sErr := replSvc.StartLogin(ctx, "chatgpt", authsvc.LoginOptions{Timeout: time.Minute})
+			return sErr
+		},
+	}, nil)
+	replSvc.RegisterProvider(&stubAuthProvider{name: "chatgpt"})
+	reqRepl := httptest.NewRequest(http.MethodPost, "/api/auth/chatgpt/start", strings.NewReader(`{"open_browser":true}`))
+	reqRepl.Header.Set("Content-Type", "application/json")
+	recRepl := httptest.NewRecorder()
+	replRouter.ServeHTTP(recRepl, reqRepl)
+	require.Equal(t, http.StatusAccepted, recRepl.Code)
+	var replResp dto.StartAuthResponse
+	require.NoError(t, json.NewDecoder(recRepl.Body).Decode(&replResp))
+	assert.Equal(t, "cancelled", replResp.Status)
+	assert.Empty(t, replResp.AuthURL)
+	assert.Empty(t, replResp.RedirectURI)
 
 	// Use a dedicated short-timeout handler for expiry so the pending/cancel cases above cannot flake.
 	_, expSvc, expRouter := newTestAuthHandler(t, nil, AuthDeps{FlowTimeout: 30 * time.Millisecond}, nil)
@@ -673,7 +706,7 @@ func TestAuthHandler_LocalDiscoverAndSelect(t *testing.T) {
 	assert.Equal(t, "llama3.2", sel.Credential.Model)
 	assert.True(t, sel.EffectiveBackend.Configured)
 	assert.Equal(t, clients.CredentialSourceAuthStore, sel.EffectiveBackend.PrecedenceSource)
-	assert.Equal(t, "http://127.0.0.1:11434/v1", sel.EffectiveBackend.Endpoint)
+	assert.Equal(t, "http://127.0.0.1:11434", sel.EffectiveBackend.Endpoint)
 
 	// FallbackCleanupError still returns 200 and surfaces a sanitized warning.
 	_, _, rWarn := newTestAuthHandler(t, &cleanupErrCredStore{

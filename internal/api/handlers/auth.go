@@ -239,7 +239,7 @@ func (h *AuthHandler) Start(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	h.WriteJSON(w, http.StatusAccepted, dto.StartAuthResponse{
+	resp := dto.StartAuthResponse{
 		FlowID:        flow.ID,
 		Provider:      flow.Provider,
 		Status:        "pending",
@@ -247,7 +247,14 @@ func (h *AuthHandler) Start(w http.ResponseWriter, r *http.Request) {
 		RedirectURI:   flow.RedirectURI,
 		ExpiresAt:     flow.ExpiresAt,
 		BrowserOpened: browserOpened,
-	})
+	}
+	if snap, sErr := h.authService.FlowStatus(flow.ID); sErr == nil && snap.State != "pending" {
+		resp.Status = mapFlowStatus(snap.State)
+		resp.AuthURL = ""
+		resp.RedirectURI = ""
+		resp.ExpiresAt = snap.ExpiresAt
+	}
+	h.WriteJSON(w, http.StatusAccepted, resp)
 }
 
 // FlowStatus handles GET /api/auth/flows/{flowId}.
@@ -271,27 +278,17 @@ func (h *AuthHandler) FlowStatus(w http.ResponseWriter, r *http.Request) {
 	resp := dto.AuthFlowResponse{
 		FlowID:    snap.ID,
 		Provider:  snap.Provider,
+		Status:    mapFlowStatus(snap.State),
 		ExpiresAt: snap.ExpiresAt,
 	}
 	switch snap.State {
 	case "pending":
-		resp.Status = "pending"
 		resp.AuthURL = snap.AuthURL
 		resp.RedirectURI = snap.RedirectURI
-	case "committing":
-		resp.Status = "pending"
 	case "completed":
-		resp.Status = "completed"
 		resp.Credential = snap.Credential
 	case "failed":
-		resp.Status = "failed"
 		resp.Error = sanitizeAuthErrorString(snap.Error)
-	case "canceled":
-		resp.Status = "cancelled"
-	case "expired":
-		resp.Status = "expired"
-	default:
-		resp.Status = snap.State
 	}
 
 	h.WriteJSON(w, http.StatusOK, resp)
@@ -406,51 +403,53 @@ func (h *AuthHandler) SelectLocal(w http.ResponseWriter, r *http.Request) {
 	}
 
 	srv := h.deps.ProbeLocal(r.Context(), spec, localprobe.Options{})
-	if !srv.Reachable {
+	verifyIn := localprobe.ModelVerifyInput{
+		Kind:            kind,
+		BaseURL:         spec.BaseURL,
+		Model:           model,
+		Server:          srv,
+		RequireNative:   true,
+		CompatReachable: srv.Reachable,
+		HasCompatModels: srv.Reachable,
+		CompatModels:    srv.Models,
+		ProbeOllamaCaps: h.deps.ProbeOllamaCapabilities,
+	}
+	if srv.Reachable {
+		// Verify OpenAI-compatible <base_url>/models model-list compatibility whenever
+		// the native probe targeted a different path (e.g., Ollama without /v1 or
+		// LM Studio with a trailing /models).
+		if compatSpec, needCompat := localprobe.CompatEndpointSpec(spec); needCompat {
+			compatSrv := h.deps.ProbeLocal(r.Context(), compatSpec, localprobe.Options{})
+			verifyIn.CompatReachable = compatSrv.Reachable
+			verifyIn.HasCompatModels = compatSrv.Reachable
+			verifyIn.CompatModels = compatSrv.Models
+			verifyIn.CompatErr = compatSrv.Err
+		}
+	}
+	verdict := localprobe.VerifyModel(r.Context(), verifyIn)
+	switch verdict.Status {
+	case localprobe.ModelVerifyUnreachable:
 		msg := "local server is unreachable"
-		if srv.Err != nil {
-			msg = msg + ": " + sanitizeAuthError(srv.Err)
+		if verdict.Err != nil {
+			msg = msg + ": " + sanitizeAuthError(verdict.Err)
 		}
 		h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(dto.ErrCodeLocalServerUnreachable, msg))
 		return
-	}
-
-	// Verify OpenAI-compatible <base_url>/models model-list compatibility whenever
-	// the native probe targeted a different path (e.g., Ollama without /v1 or
-	// LM Studio with a trailing /models).
-	compatProbeURL := strings.TrimRight(spec.BaseURL, "/") + "/models"
-	if compatProbeURL != spec.ProbeURL {
-		compatSrv := h.deps.ProbeLocal(r.Context(), localprobe.EndpointSpec{
-			Kind:     localprobe.KindLMStudio,
-			Name:     spec.Name,
-			ProbeURL: compatProbeURL,
-			BaseURL:  spec.BaseURL,
-		}, localprobe.Options{})
-		if !compatSrv.Reachable {
-			msg := "local server OpenAI-compatible endpoint is unreachable"
-			if compatSrv.Err != nil {
-				msg = msg + ": " + sanitizeAuthError(compatSrv.Err)
-			}
-			h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(dto.ErrCodeLocalServerUnreachable, msg))
-			return
+	case localprobe.ModelVerifyCompatUnreachable, localprobe.ModelVerifyCompatModelsMissing:
+		msg := "local server OpenAI-compatible endpoint is unreachable"
+		if verdict.Err != nil {
+			msg = msg + ": " + sanitizeAuthError(verdict.Err)
 		}
-		if !localprobe.HasModel(kind, compatSrv.Models, model) {
-			h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(
-				dto.ErrCodeModelNotFound,
-				fmt.Sprintf("model %q was not found on %s OpenAI-compatible endpoint", model, spec.Name),
-			))
-			return
-		}
-	}
-
-	if !localprobe.HasModel(kind, srv.Models, model) {
-		h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(
-			dto.ErrCodeModelNotFound,
-			fmt.Sprintf("model %q was not found on %s", model, spec.Name),
-		))
+		h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(dto.ErrCodeLocalServerUnreachable, msg))
 		return
-	}
-	if supported, _ := srv.CheckCompletionModel(r.Context(), kind, spec.BaseURL, model, localprobe.Options{}, h.deps.ProbeOllamaCapabilities); !supported {
+	case localprobe.ModelVerifyModelNotFound:
+		msg := fmt.Sprintf("model %q was not found on %s", model, spec.Name)
+		if verdict.FromCompat {
+			msg = fmt.Sprintf("model %q was not found on %s OpenAI-compatible endpoint", model, spec.Name)
+		}
+		h.WriteError(w, http.StatusUnprocessableEntity, dto.NewAPIError(dto.ErrCodeModelNotFound, msg))
+		return
+	case localprobe.ModelVerifyNotCompletion:
 		h.WriteError(w, http.StatusUnprocessableEntity, dto.ValidationError(
 			fmt.Sprintf("model %q on %s does not support chat completion", model, spec.Name),
 		))
@@ -480,44 +479,42 @@ func (h *AuthHandler) SelectLocal(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (h *AuthHandler) buildEffectiveBackend() dto.EffectiveBackendResponse {
-	cfg := h.appConfig
-	if cfg == nil {
-		cfg = &config.Config{}
+func mapFlowStatus(state string) string {
+	switch state {
+	case "pending", "committing":
+		return "pending"
+	case "canceled":
+		return "cancelled"
+	default:
+		return state
 	}
-	res, err := h.deps.ResolveBackend(cfg, h.authService.Store(), slog.New(slog.DiscardHandler))
+}
+
+func (h *AuthHandler) buildEffectiveBackend() dto.EffectiveBackendResponse {
+	summary := clients.DescribeEffectiveBackend(h.appConfig, h.authService.Store(), slog.New(slog.DiscardHandler), h.deps.ResolveBackend)
 	var warnings []string
-	for _, w := range res.Warnings {
+	for _, w := range summary.Warnings {
 		if cleaned := httpsec.SanitizeDiagnosticText(w); cleaned != "" {
 			warnings = append(warnings, cleaned)
 		}
 	}
-	if err != nil || res.Backend == nil {
-		out := dto.EffectiveBackendResponse{
-			Configured:       false,
-			PrecedenceSource: "none",
-			FixHint:          httpsec.SanitizeDiagnosticText(res.FixHint),
-			Warnings:         warnings,
-		}
-		if err != nil {
-			out.Error = sanitizeAuthError(err)
-		}
-		return out
-	}
-	info := res.Backend.Info()
-	source := res.Source
+	source := summary.PrecedenceSource
 	if source == "" {
 		source = "none"
 	}
-	return dto.EffectiveBackendResponse{
-		Provider:         info.Provider,
-		Model:            info.Model,
-		Endpoint:         httpsec.FormatEndpoint(res.Backend.Endpoint()),
-		Configured:       true,
+	out := dto.EffectiveBackendResponse{
+		Provider:         summary.Provider,
+		Model:            summary.Model,
+		Endpoint:         summary.Endpoint,
+		Configured:       summary.Configured,
 		PrecedenceSource: source,
-		FixHint:          httpsec.SanitizeDiagnosticText(res.FixHint),
+		FixHint:          httpsec.SanitizeDiagnosticText(summary.FixHint),
 		Warnings:         warnings,
 	}
+	if !summary.Configured && summary.Err != nil {
+		out.Error = sanitizeAuthError(summary.Err)
+	}
+	return out
 }
 
 func isDisconnectableAIProvider(provider string) bool {

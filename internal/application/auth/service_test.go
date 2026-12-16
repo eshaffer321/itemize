@@ -1574,16 +1574,31 @@ func TestService_FlowExtensionsAndSelectLocal(t *testing.T) {
 			},
 		})
 
+		var releaseOnce sync.Once
+		releaseFn := func() { releaseOnce.Do(func() { close(release) }) }
+		defer releaseFn()
+
 		errCh := make(chan error, 1)
 		go func() {
 			_, err := svc.StartLogin(t.Context(), "racy", LoginOptions{Timeout: time.Minute})
 			errCh <- err
 		}()
-		<-entered
+		select {
+		case <-entered:
+		case earlyErr := <-errCh:
+			t.Fatalf("StartLogin exited before entering provider setup: %v", earlyErr)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartLogin to enter provider setup")
+		}
 		require.NoError(t, svc.Logout(t.Context(), "racy"))
-		close(release)
+		releaseFn()
 
-		require.ErrorIs(t, <-errCh, context.Canceled)
+		select {
+		case startErr := <-errCh:
+			require.ErrorIs(t, startErr, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for StartLogin to abort after Logout")
+		}
 		assert.True(t, firstCanceled.Load(), "aborted StartLogin must close its provider listener")
 
 		// A fresh StartLogin initiated after Logout returns succeeds normally.

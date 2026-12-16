@@ -1050,6 +1050,53 @@ func ResolveBackendWithStore(cfg *config.Config, store credentials.Store, logger
 	return resolveBackendFromSpecsWithStore(backendSpecs, cfg, store, logger)
 }
 
+// EffectiveBackendSummary describes the resolved categorization backend and its
+// precedence source using an origin-only endpoint (no path, userinfo, query, or
+// fragment) so CLI and HTTP status surfaces share one mapping and never leak
+// path-embedded proxy tokens.
+type EffectiveBackendSummary struct {
+	Provider         string
+	Model            string
+	Endpoint         string
+	Configured       bool
+	PrecedenceSource string
+	FixHint          string
+	Warnings         []string
+	Err              error
+}
+
+// DescribeEffectiveBackend resolves the active backend via resolve (defaulting
+// to ResolveBackendWithStore when nil) and projects it into EffectiveBackendSummary.
+func DescribeEffectiveBackend(
+	cfg *config.Config,
+	store credentials.Store,
+	logger *slog.Logger,
+	resolve func(cfg *config.Config, store credentials.Store, logger *slog.Logger) (BackendResolution, error),
+) EffectiveBackendSummary {
+	if cfg == nil {
+		cfg = &config.Config{}
+	}
+	if resolve == nil {
+		resolve = ResolveBackendWithStore
+	}
+	res, err := resolve(cfg, store, logger)
+	summary := EffectiveBackendSummary{
+		FixHint:  res.FixHint,
+		Warnings: append([]string(nil), res.Warnings...),
+		Err:      err,
+	}
+	if err != nil || res.Backend == nil {
+		return summary
+	}
+	info := res.Backend.Info()
+	summary.Provider = info.Provider
+	summary.Model = info.Model
+	summary.Endpoint = httpsec.FormatEndpointOrigin(res.Backend.Endpoint())
+	summary.Configured = true
+	summary.PrecedenceSource = res.Source
+	return summary
+}
+
 // ResolveRecordBackend constructs a DiagnosticBackend strictly from rec without
 // reading process environment variables or config.yaml, routing through
 // backendSpecs so client construction, URL validation, and defaults share one source.

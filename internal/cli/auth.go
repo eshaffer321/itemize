@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"strings"
 	"time"
 
@@ -187,19 +186,18 @@ func runAuthStatus(
 		return err
 	}
 
+	summary := clients.DescribeEffectiveBackend(cfg, store, nil, resolveBackend)
 	var eff EffectiveBackendJSON
-	var resolveErr error
-	if res, rErr := resolveBackend(cfg, store, nil); rErr == nil && res.Backend != nil {
-		info := res.Backend.Info()
+	resolveErr := summary.Err
+	if summary.Configured {
 		eff = EffectiveBackendJSON{
-			Provider: info.Provider,
-			Model:    info.Model,
-			Endpoint: sanitizeStatusEndpoint(res.Backend.Endpoint()),
-			Source:   res.Source,
+			Provider: summary.Provider,
+			Model:    summary.Model,
+			Endpoint: summary.Endpoint,
+			Source:   summary.PrecedenceSource,
 		}
-	} else if rErr != nil {
-		resolveErr = rErr
-		eff = EffectiveBackendJSON{Error: rErr.Error()}
+	} else if summary.Err != nil {
+		eff = EffectiveBackendJSON{Error: summary.Err.Error()}
 	}
 
 	if jsonOut {
@@ -276,21 +274,6 @@ func runAuthStatus(
 		writef("  - %s (%s, %s%s)\n", c.Provider, c.Kind, secretState, modelPart)
 	}
 	return writeErr
-}
-
-func sanitizeStatusEndpoint(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "<invalid endpoint>"
-	}
-	return (&url.URL{
-		Scheme: strings.ToLower(u.Scheme),
-		Host:   u.Host,
-	}).String()
 }
 
 func runAuthLogin(

@@ -1316,3 +1316,52 @@ func (f *faultySetStore) Info(ctx context.Context) credentials.StoreInfo {
 func (f *faultySetStore) ConfiguredFilePath() string {
 	return f.inner.ConfiguredFilePath()
 }
+
+func TestSIWCAuthProvider_CallbackWaitExpiryClassification(t *testing.T) {
+	newProvider := func(t *testing.T) *SIWCAuthProvider {
+		t.Helper()
+		return NewSIWCAuthProvider(SIWCOptions{
+			AuthBaseURL: "https://auth.example.com",
+			APIBaseURL:  "https://api.example.com/v1",
+			HostIDPath:  filepath.Join(t.TempDir(), "host-id.json"),
+			Store:       newTestCredStore(t),
+		})
+	}
+
+	t.Run("listener timeout with live waitCtx wraps ErrFlowExpired", func(t *testing.T) {
+		p := newProvider(t)
+		flow, err := p.StartLogin(context.Background(), auth.LoginOptions{Timeout: 25 * time.Millisecond})
+		require.NoError(t, err)
+		defer flow.Cancel()
+
+		_, err = flow.Wait(context.Background())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.ErrorIs(t, err, auth.ErrFlowExpired)
+	})
+
+	t.Run("canceled waitCtx does not wrap ErrFlowExpired", func(t *testing.T) {
+		p := newProvider(t)
+		flow, err := p.StartLogin(context.Background(), auth.LoginOptions{Timeout: 5 * time.Second})
+		require.NoError(t, err)
+		defer flow.Cancel()
+
+		waitCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err = flow.Wait(waitCtx)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.NotErrorIs(t, err, auth.ErrFlowExpired)
+	})
+
+	t.Run("expired waitCtx does not wrap ErrFlowExpired", func(t *testing.T) {
+		p := newProvider(t)
+		flow, err := p.StartLogin(context.Background(), auth.LoginOptions{Timeout: 5 * time.Second})
+		require.NoError(t, err)
+		defer flow.Cancel()
+
+		waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err = flow.Wait(waitCtx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.NotErrorIs(t, err, auth.ErrFlowExpired)
+	})
+}
