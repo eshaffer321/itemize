@@ -16,6 +16,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -223,4 +224,16 @@ func decodePathParam(r *http.Request, key string) (string, bool) {
 		return unescaped, true
 	}
 	return val, true
+}
+
+// resolveEffectiveConfig returns the live config snapshot from live when
+// available, falling back to static cfg. Used by handlers that read effective
+// household owners without racing on or duplicating fallback logic.
+func resolveEffectiveConfig(static *config.Config, live func() *config.Config) *config.Config {
+	if live != nil {
+		if cfg := live(); cfg != nil {
+			return cfg
+		}
+	}
+	return static
 }

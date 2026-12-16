@@ -53,6 +53,7 @@ Annotated tree: `docs/architecture.md`.
 | Matching (±$0.01, ±5 days) | `internal/domain/matcher/` |
 | Categorizing (rules → cache → LLM) | `internal/domain/categorizer/` |
 | Category cache & rule suggestions | `internal/application/cache/`, `internal/api/handlers/cache.go` |
+| Household owners | `internal/application/owners/`, `internal/api/handlers/owners.go` |
 | Splits and proportional tax | `internal/domain/splitter/`, `internal/domain/allocator/` |
 | LLM backends, and where their credentials come from (env > `config.yaml` > keyring) | `internal/adapters/clients/backends.go` (`backendSpecs`, `ResolveBackendWithStore`), one package per backend beside it |
 | Fetching retailer orders | `internal/adapters/providers/<retailer>/`; interfaces in `providers/types.go` |

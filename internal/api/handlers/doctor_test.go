@@ -40,7 +40,7 @@ func (r *writeDeadlineRecorder) SetWriteDeadline(t time.Time) error {
 
 func TestDoctorHandler_Get(t *testing.T) {
 	t.Run("returns 503 when doctor deps are unconfigured", func(t *testing.T) {
-		h := NewDoctorHandler(&config.Config{}, nil)
+		h := NewDoctorHandler(&config.Config{}, nil, nil)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor", nil))
 
@@ -52,7 +52,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 
 	t.Run("rejects invalid offline, providers/exclude filters, and timeout with 400", func(t *testing.T) {
 		deps := doctor.Deps{}
-		h := NewDoctorHandler(&config.Config{}, &deps)
+		h := NewDoctorHandler(&config.Config{}, &deps, nil)
 
 		for _, query := range []string{
 			"?offline=maybe",
@@ -93,7 +93,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 			},
 		}
 
-		h := NewDoctorHandler(nil, &deps)
+		h := NewDoctorHandler(nil, &deps, nil)
 		rec := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor?providers=storage,monarch,categorizer", nil))
 
@@ -117,7 +117,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 				return doctor.MonarchStatus{}, errors.New("session expired")
 			},
 		}
-		h := NewDoctorHandler(&config.Config{}, &deps)
+		h := NewDoctorHandler(&config.Config{}, &deps, nil)
 
 		for _, tc := range []struct {
 			query       string
@@ -152,7 +152,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 				return targets.Discovery{}, errors.New("disk error")
 			},
 		}
-		h := NewDoctorHandler(&config.Config{}, &depsErr)
+		h := NewDoctorHandler(&config.Config{}, &depsErr, nil)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor", nil))
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
@@ -162,7 +162,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 				return doctor.MonarchStatus{}, nil
 			},
 		}
-		h2 := NewDoctorHandler(&config.Config{}, &depsOK)
+		h2 := NewDoctorHandler(&config.Config{}, &depsOK, nil)
 		badRec := &writeDeadlineRecorder{
 			ResponseRecorder: httptest.NewRecorder(),
 			setErr:           errors.New("conn closed"),
@@ -212,7 +212,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 			},
 		}
 
-		h := NewDoctorHandler(cfg, &deps)
+		h := NewDoctorHandler(cfg, &deps, nil)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor", nil))
 
@@ -264,7 +264,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 			},
 		}
 
-		h := NewDoctorHandler(cfg, &deps)
+		h := NewDoctorHandler(cfg, &deps, nil)
 		rec := httptest.NewRecorder()
 		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor?providers=storage", nil))
 
@@ -275,5 +275,31 @@ func TestDoctorHandler_Get(t *testing.T) {
 		assert.NotContains(t, resp.Checks[0].Detail, "Alice")
 		assert.NotContains(t, resp.Checks[0].Detail, "Smith")
 		assert.Contains(t, resp.Checks[0].Detail, "~/monarch_sync.db")
+	})
+
+	t.Run("effectiveCfg overrides stale static cfg so online diagnostics reflect live owner updates", func(t *testing.T) {
+		staleCfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Walmart: config.WalmartConfig{Owner: "TypoName"},
+			},
+		}
+		liveCfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Walmart: config.WalmartConfig{Owner: "Shared"},
+			},
+		}
+		var sawOwner string
+		deps := doctor.Deps{
+			CheckMonarch: func(_ context.Context, c *config.Config, _ bool) (doctor.MonarchStatus, error) {
+				sawOwner = c.ResolveOwner("walmart", "")
+				return doctor.MonarchStatus{CredentialSource: clients.CredentialSourceEnv}, nil
+			},
+		}
+
+		h := NewDoctorHandler(staleCfg, &deps, func() *config.Config { return liveCfg })
+		rec := httptest.NewRecorder()
+		h.Get(rec, httptest.NewRequest(http.MethodGet, "/api/doctor?providers=monarch", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		assert.Equal(t, "Shared", sawOwner)
 	})
 }

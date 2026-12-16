@@ -20,9 +20,9 @@ import (
 func TestProvidersHandler_List(t *testing.T) {
 	t.Run("returns 503 when discovery or config is nil", func(t *testing.T) {
 		for _, h := range []*ProvidersHandler{
-			NewProvidersHandler(nil, nil),
-			NewProvidersHandler(&config.Config{}, nil),
-			NewProvidersHandler(nil, func(*config.Config) (targets.Discovery, error) { return targets.Discovery{}, nil }),
+			NewProvidersHandler(nil, nil, nil),
+			NewProvidersHandler(&config.Config{}, nil, nil),
+			NewProvidersHandler(nil, func(*config.Config) (targets.Discovery, error) { return targets.Discovery{}, nil }, nil),
 		} {
 			rec := httptest.NewRecorder()
 			h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
@@ -36,7 +36,7 @@ func TestProvidersHandler_List(t *testing.T) {
 	t.Run("returns 500 on discovery error or invalid configured account", func(t *testing.T) {
 		hErr := NewProvidersHandler(&config.Config{}, func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{}, errors.New("fs error")
-		})
+		}, nil)
 		rec := httptest.NewRecorder()
 		hErr.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
 		assert.Equal(t, http.StatusInternalServerError, rec.Code)
@@ -48,7 +48,7 @@ func TestProvidersHandler_List(t *testing.T) {
 		}
 		hBad := NewProvidersHandler(badCfg, func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{}, nil
-		})
+		}, nil)
 		recBad := httptest.NewRecorder()
 		hBad.List(recBad, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
 		assert.Equal(t, http.StatusInternalServerError, recBad.Code)
@@ -96,7 +96,7 @@ func TestProvidersHandler_List(t *testing.T) {
 			HasHomeDepot:   false,
 		}
 
-		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil })
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, nil)
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
 
@@ -177,7 +177,7 @@ func TestProvidersHandler_List(t *testing.T) {
 			},
 		}
 
-		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil })
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, nil)
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
 
@@ -225,7 +225,7 @@ func TestProvidersHandler_List(t *testing.T) {
 			},
 			HasHomeDepot: true,
 		}
-		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil })
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, nil)
 		rec := httptest.NewRecorder()
 		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -239,5 +239,60 @@ func TestProvidersHandler_List(t *testing.T) {
 			assert.False(t, resp.Providers[i].Enabled)
 			assert.Equal(t, want, resp.Providers[i].Configured, "provider=%s", resp.Providers[i].Provider)
 		}
+	})
+
+	t.Run("effectiveCfg overrides static config owners", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Walmart: config.WalmartConfig{Owner: "OldOwner"},
+			},
+		}
+		liveCfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Walmart: config.WalmartConfig{Owner: "LiveOwner"},
+			},
+		}
+		disc := targets.Discovery{HasWalmart: true}
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, func() *config.Config {
+			return liveCfg
+		})
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		var walmartOwner string
+		for _, p := range resp.Providers {
+			if p.Provider == targets.ProviderWalmart {
+				walmartOwner = p.Owner
+			}
+		}
+		assert.Equal(t, "LiveOwner", walmartOwner)
+	})
+
+	t.Run("nil live effectiveCfg falls back to static config", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Walmart: config.WalmartConfig{Owner: "StaticOwner"},
+			},
+		}
+		disc := targets.Discovery{HasWalmart: true}
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, func() *config.Config {
+			return nil
+		})
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		var walmartOwner string
+		for _, p := range resp.Providers {
+			if p.Provider == targets.ProviderWalmart {
+				walmartOwner = p.Owner
+			}
+		}
+		assert.Equal(t, "StaticOwner", walmartOwner)
 	})
 }

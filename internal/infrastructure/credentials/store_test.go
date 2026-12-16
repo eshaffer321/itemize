@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1817,7 +1818,7 @@ func TestStore_LockWaitCancellation(t *testing.T) {
 					APIKey:   "sk-keep",
 				}))
 
-				unlockProc, err := lockFileCrossProcess(filePath)
+				unlockProc, err := procguard.LockSidecar(filePath, ensureCredsDir)
 				require.NoError(t, err)
 				lockReleased := false
 				defer func() {

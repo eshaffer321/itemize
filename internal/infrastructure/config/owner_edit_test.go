@@ -3,8 +3,10 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -214,4 +216,148 @@ func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
 	nonMapPath := filepath.Join(dir, "nonmap.yaml")
 	require.NoError(t, os.WriteFile(nonMapPath, []byte("providers: not-a-map\n"), 0600))
 	assert.Error(t, UpdateOwnersInFile(nonMapPath, []OwnerUpdate{{Provider: "costco", Owner: "Erick"}}))
+}
+
+func TestCloneBaseOwners(t *testing.T) {
+	t.Run("nil receiver returns empty Config", func(t *testing.T) {
+		var nilCfg *Config
+		cloned := nilCfg.CloneBaseOwners()
+		require.NotNil(t, cloned)
+		assert.False(t, cloned.HasAnyOwnerConfigured())
+	})
+
+	t.Run("manual config deep-copies maps and slices", func(t *testing.T) {
+		orig := &Config{
+			Providers: ProvidersConfig{
+				Walmart: WalmartConfig{Owner: "Erick"},
+				Amazon: AmazonConfig{
+					Owner:         "Shared",
+					Accounts:      []string{"personal", "wife"},
+					AccountOwners: map[string]string{"wife": "Jane"},
+				},
+			},
+		}
+		cloned := orig.CloneBaseOwners()
+
+		// Mutate original maps/slices after cloning to prove full isolation.
+		orig.Providers.Walmart.Owner = "Mutated"
+		orig.Providers.Amazon.AccountOwners["wife"] = "Mutated"
+		orig.Providers.Amazon.Accounts[0] = "mutated"
+
+		assert.Equal(t, "Erick", cloned.ResolveOwner("walmart", ""))
+		assert.Equal(t, "Jane", cloned.ResolveOwner("amazon", "wife"))
+		assert.Equal(t, "Shared", cloned.ResolveOwner("amazon", "other"))
+		assert.Equal(t, []string{"personal", "wife"}, cloned.Providers.Amazon.Accounts)
+	})
+
+	t.Run("LoadOrEnv_WithPath preserves pre-overlay base owners separately from owners.yaml", func(t *testing.T) {
+		testenv.Isolate(t)
+		dir := t.TempDir()
+		basePath := filepath.Join(dir, "config.yaml")
+		ownersPath := filepath.Join(dir, "owners.yaml")
+		t.Setenv("ITEMIZE_OWNERS_FILE", ownersPath)
+
+		require.NoError(t, os.WriteFile(basePath, []byte(`providers:
+  walmart:
+    owner: "Erick"
+  amazon:
+    owner: "Shared"
+    account_owners:
+      wife: "Erick"
+`), 0600))
+		require.NoError(t, UpdateOwnersInFile(ownersPath, []OwnerUpdate{
+			{Provider: "walmart", Owner: "Jane"},
+			{Provider: "amazon", Account: "wife", Owner: "Jane"},
+			{Provider: "costco", Owner: "Shared"},
+		}))
+
+		loaded := LoadOrEnv_WithPath(basePath)
+		assert.Equal(t, "Jane", loaded.ResolveOwner("walmart", ""))
+		assert.Equal(t, "Jane", loaded.ResolveOwner("amazon", "wife"))
+		assert.Equal(t, "Shared", loaded.ResolveOwner("costco", ""))
+
+		base := loaded.CloneBaseOwners()
+		assert.Equal(t, "Erick", base.ResolveOwner("walmart", ""))
+		assert.Equal(t, "Erick", base.ResolveOwner("amazon", "wife"))
+		assert.Equal(t, "Shared", base.ResolveOwner("amazon", "other"))
+		assert.Equal(t, "", base.ResolveOwner("costco", ""))
+	})
+}
+
+func TestUpdateOwnersInFile_ConcurrentDistinctKeysPreserved(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "owners.yaml")
+
+	updates := []OwnerUpdate{
+		{Provider: "walmart", Owner: "Erick"},
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "homedepot", Owner: "Erick"},
+		{Provider: "amazon", Account: "wife", Owner: "Jane"},
+		{Provider: "target", Account: "default", Owner: "Shared"},
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, len(updates))
+	for _, u := range updates {
+		wg.Add(1)
+		go func(upd OwnerUpdate) {
+			defer wg.Done()
+			if err := UpdateOwnersInFile(path, []OwnerUpdate{upd}); err != nil {
+				errCh <- err
+			}
+		}(u)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+
+	loaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", loaded.ResolveOwner("walmart", ""))
+	assert.Equal(t, "Shared", loaded.ResolveOwner("costco", ""))
+	assert.Equal(t, "Erick", loaded.ResolveOwner("homedepot", ""))
+	assert.Equal(t, "Jane", loaded.ResolveOwner("amazon", "wife"))
+	assert.Equal(t, "Shared", loaded.ResolveOwner("target", "default"))
+}
+
+func TestUpdateOwnersInFile_ValidatesExpandedOverlayBeforeReplace(t *testing.T) {
+	testenv.Isolate(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "owners.yaml")
+	t.Setenv("OWNER_ACCOUNT", "wife")
+
+	original := "providers:\n  amazon:\n    account_owners:\n      ${OWNER_ACCOUNT}: \"Erick\"\n"
+	require.NoError(t, os.WriteFile(path, []byte(original), 0600))
+
+	// Appending literal "wife" alongside "${OWNER_ACCOUNT}" (which expands to "wife")
+	// fails YAML overlay decode; the existing valid file must remain untouched.
+	_, err := UpdateAndMergeOwnersInFile(&Config{}, path, []OwnerUpdate{
+		{Provider: "amazon", Account: "wife", Owner: "Shared"},
+	})
+	require.Error(t, err)
+
+	after, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, original, string(after), "rejected update must not overwrite existing owners.yaml")
+}
+
+func TestUpdateOwnersInFile_ClearingDefaultAlsoRemovesLegacyBlankAccountKey(t *testing.T) {
+	testenv.Isolate(t)
+	path := filepath.Join(t.TempDir(), "owners.yaml")
+
+	initial := "providers:\n  amazon:\n    account_owners:\n      \"\": \"MemberA\"\n      default: \"Shared\"\n"
+	require.NoError(t, os.WriteFile(path, []byte(initial), 0600))
+
+	merged, err := UpdateAndMergeOwnersInFile(&Config{}, path, []OwnerUpdate{
+		{Provider: "amazon", Account: "default", Owner: ""},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "", merged.ResolveOwner("amazon", ""))
+	assert.Equal(t, "", merged.ResolveOwner("amazon", "default"))
+
+	reloaded, err := Load(path)
+	require.NoError(t, err)
+	assert.Empty(t, reloaded.Providers.Amazon.AccountOwners)
 }

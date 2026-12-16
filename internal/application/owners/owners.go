@@ -1,13 +1,24 @@
 // Package owners resolves configured Monarch transaction owner strings
 // (display names, full names, emails, user IDs, or "Shared") against a
-// Monarch household without performing network or terminal I/O.
+// Monarch household and manages thread-safe owners.yaml overlay persistence.
 package owners
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+)
+
+// Sentinel errors returned by owners resolution and target/mutation helpers so
+// CLI and HTTP layers can classify failures via errors.Is.
+var (
+	ErrInvalidTarget        = errors.New("invalid owner target")
+	ErrEmptyOwner           = errors.New("owner is required")
+	ErrUnknownOwner         = errors.New("unknown Monarch owner")
+	ErrAmbiguousOwner       = errors.New("ambiguous Monarch owner")
+	ErrHouseholdUnavailable = errors.New("household members unavailable")
 )
 
 // SharedOwnerValue is the canonical config value representing Monarch's
@@ -56,7 +67,7 @@ func Resolve(configured string, household *monarch.Household) (ResolvedOwner, er
 	}
 
 	if household == nil || len(household.Users) == 0 {
-		return ResolvedOwner{}, fmt.Errorf("cannot resolve Monarch owner %q: household members unavailable", trimmed)
+		return ResolvedOwner{}, fmt.Errorf("cannot resolve Monarch owner %q: %w", trimmed, ErrHouseholdUnavailable)
 	}
 
 	tiers := []struct {
@@ -97,11 +108,11 @@ func Resolve(configured string, household *monarch.Household) (ResolvedOwner, er
 			for _, m := range matches {
 				choices = append(choices, fmt.Sprintf("%s [%s]", UserLabel(m), strings.TrimSpace(m.ID)))
 			}
-			return ResolvedOwner{}, fmt.Errorf("ambiguous Monarch owner %q matches multiple household members (%s); use email or user ID instead", trimmed, strings.Join(choices, ", "))
+			return ResolvedOwner{}, fmt.Errorf("%w %q matches multiple household members (%s); use email or user ID instead", ErrAmbiguousOwner, trimmed, strings.Join(choices, ", "))
 		}
 	}
 
-	return ResolvedOwner{}, fmt.Errorf("unknown Monarch owner %q (valid: %s) — run 'itemize owners set' to configure", trimmed, FormatValidOwners(household))
+	return ResolvedOwner{}, fmt.Errorf("%w %q (valid: %s) — run 'itemize owners set' to configure", ErrUnknownOwner, trimmed, FormatValidOwners(household))
 }
 
 // UserLabel returns a concise human-readable label for a household user.
@@ -129,21 +140,77 @@ func UserLabel(u *monarch.HouseholdUser) string {
 	return primary
 }
 
-// ConfigValueForUser returns the friendliest unambiguous config.yaml value for u
-// among all household users.
+// ConfigValueForUser returns the friendliest config.yaml value for u among all
+// household users that round-trips back to u via Resolve without colliding with
+// "Shared", any higher-priority tier (ID, Email, DisplayName), or YAML env-var
+// expansion ($VAR / ${VAR}) on reload.
 func ConfigValueForUser(u *monarch.HouseholdUser, all []*monarch.HouseholdUser) string {
 	if u == nil {
 		return ""
 	}
-	display := strings.TrimSpace(u.DisplayName)
-	if display != "" && !strings.EqualFold(display, SharedOwnerValue) && countDisplayNames(all, display) == 1 {
-		return display
+	targetID := strings.TrimSpace(u.ID)
+	hh := &monarch.Household{Users: all}
+	for _, candidate := range []string{strings.TrimSpace(u.DisplayName), strings.TrimSpace(u.Email)} {
+		if candidate == "" || strings.EqualFold(candidate, SharedOwnerValue) || strings.Contains(candidate, "$") {
+			continue
+		}
+		res, err := Resolve(candidate, hh)
+		if err == nil && res.Configured && !res.IsShared && res.UserID == targetID {
+			return candidate
+		}
 	}
-	email := strings.TrimSpace(u.Email)
-	if email != "" && !strings.EqualFold(email, SharedOwnerValue) && countEmails(all, email) == 1 {
-		return email
+	return targetID
+}
+
+// HouseholdMember is the normalized, selectable projection of one Monarch
+// household user shared by CLI menus and HTTP API responses.
+type HouseholdMember struct {
+	ID          string
+	Name        string
+	DisplayName string
+	Email       string
+	Label       string
+	ConfigValue string
+}
+
+// HouseholdMembers returns the normalized non-empty-ID members of hh with their
+// human-readable labels and canonical config values.
+func HouseholdMembers(hh *monarch.Household) []HouseholdMember {
+	if hh == nil || len(hh.Users) == 0 {
+		return []HouseholdMember{}
 	}
-	return strings.TrimSpace(u.ID)
+	members := make([]HouseholdMember, 0, len(hh.Users))
+	for _, u := range hh.Users {
+		if u == nil || strings.TrimSpace(u.ID) == "" {
+			continue
+		}
+		members = append(members, HouseholdMember{
+			ID:          strings.TrimSpace(u.ID),
+			Name:        strings.TrimSpace(u.Name),
+			DisplayName: strings.TrimSpace(u.DisplayName),
+			Email:       strings.TrimSpace(u.Email),
+			Label:       UserLabel(u),
+			ConfigValue: ConfigValueForUser(u, hh.Users),
+		})
+	}
+	return members
+}
+
+// CanonicalConfigValue returns the canonical value to persist in owners.yaml
+// for resolved against hh ("Shared", a unique display name, a unique email, or
+// the Monarch user ID).
+func CanonicalConfigValue(resolved ResolvedOwner, hh *monarch.Household) string {
+	if resolved.IsShared || !resolved.Configured {
+		return SharedOwnerValue
+	}
+	if hh != nil {
+		for _, u := range hh.Users {
+			if u != nil && strings.TrimSpace(u.ID) == resolved.UserID {
+				return ConfigValueForUser(u, hh.Users)
+			}
+		}
+	}
+	return resolved.UserID
 }
 
 // FormatValidOwners formats all selectable household members plus "Shared".
@@ -158,24 +225,4 @@ func FormatValidOwners(h *monarch.Household) string {
 	}
 	labels = append(labels, SharedOwnerValue)
 	return strings.Join(labels, ", ")
-}
-
-func countDisplayNames(users []*monarch.HouseholdUser, target string) int {
-	n := 0
-	for _, u := range users {
-		if u != nil && strings.EqualFold(strings.TrimSpace(u.DisplayName), target) {
-			n++
-		}
-	}
-	return n
-}
-
-func countEmails(users []*monarch.HouseholdUser, target string) int {
-	n := 0
-	for _, u := range users {
-		if u != nil && strings.EqualFold(strings.TrimSpace(u.Email), target) {
-			n++
-		}
-	}
-	return n
 }

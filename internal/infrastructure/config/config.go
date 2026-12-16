@@ -44,6 +44,7 @@ type Config struct {
 	LoadWarning    string              `yaml:"-"` // Populated if config.yaml existed on disk but failed to parse or had non-fatal warnings
 	LoadError      error               `yaml:"-"` // Populated when config.yaml existed on disk but failed to read or parse
 	FromConfigFile bool                `yaml:"-"` // True when loaded from a YAML file on disk
+	baseOwners     *Config             // Pre-overlay config snapshot captured before MergeOwnersFromFile in LoadOrEnv
 }
 
 // StorageConfig holds database configuration
@@ -695,6 +696,7 @@ func mergeDefaultOwnersOverlay(cfg *Config) {
 	if cfg == nil {
 		return
 	}
+	cfg.baseOwners = cloneConfig(cfg)
 	ownersPath, err := DefaultOwnersPath()
 	if err != nil || ownersPath == "" {
 		return
@@ -835,11 +837,14 @@ func (c *Config) ResolveOwner(provider, account string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
 		lookupAcct := ResolveDefaultAccount(c, "amazon", acct)
+		if lookupAcct == "" {
+			lookupAcct = "default"
+		}
 		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[lookupAcct]); v != "" {
 			return v
 		}
-		if lookupAcct == "" {
-			if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners["default"]); v != "" {
+		if lookupAcct == "default" {
+			if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[""]); v != "" {
 				return v
 			}
 		}
@@ -849,7 +854,7 @@ func (c *Config) ResolveOwner(provider, account string) string {
 		if v := strings.TrimSpace(c.Providers.Target.AccountOwners[lookupAcct]); v != "" {
 			return v
 		}
-		if acct == "" {
+		if lookupAcct == "default" {
 			if v := strings.TrimSpace(c.Providers.Target.AccountOwners[""]); v != "" {
 				return v
 			}
@@ -903,19 +908,49 @@ func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owne
 	if len(owners) == 0 {
 		return entries
 	}
-	keys := make([]string, 0, len(owners))
+	rawKeys := make([]string, 0, len(owners))
 	for k := range owners {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
+	type rankedOwner struct {
+		owner string
+		rank  int // 3 = exact canonical key, 2 = exact legacy blank key, 1 = padded alias
+	}
+	normalized := make(map[string]rankedOwner, len(owners))
+	for _, k := range rawKeys {
+		val := strings.TrimSpace(owners[k])
+		if val == "" {
+			continue
+		}
+		acct := strings.TrimSpace(k)
+		rank := 1
+		switch {
+		case acct != "" && k == acct:
+			rank = 3
+		case k == "":
+			acct = "default"
+			rank = 2
+		case acct == "":
+			acct = "default"
+		}
+		if prev, ok := normalized[acct]; !ok || rank > prev.rank {
+			normalized[acct] = rankedOwner{owner: val, rank: rank}
+		}
+	}
+
+	keys := make([]string, 0, len(normalized))
+	for k := range normalized {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		if v := strings.TrimSpace(owners[k]); v != "" {
-			entries = append(entries, OwnerConfigEntry{
-				Provider: provider,
-				Account:  strings.TrimSpace(k),
-				Owner:    v,
-			})
-		}
+		entries = append(entries, OwnerConfigEntry{
+			Provider: provider,
+			Account:  k,
+			Owner:    normalized[k].owner,
+		})
 	}
 	return entries
 }

@@ -132,6 +132,10 @@ type TargetDiscoverer func(cfg *config.Config) (targets.Discovery, error)
 // failed multi-sync target before appsync.RunMulti falls back to targets.FixCommand.
 type FixHintResolver func(target targets.Target, err error) string
 
+// OwnerResolver resolves the effective configured household owner for a provider
+// and optional account without reading mutable *config.Config maps directly.
+type OwnerResolver func(provider, account string) string
+
 // SyncServiceOption configures optional dependencies on SyncService.
 type SyncServiceOption func(*SyncService)
 
@@ -151,6 +155,16 @@ func WithFixHintForError(resolver FixHintResolver) SyncServiceOption {
 	}
 }
 
+// WithOwnerResolver injects a thread-safe household owner resolver (typically
+// owners.Service.ResolveOwner) so live /api/owners mutations take effect on the
+// next sync without restarting `itemize serve`. When nil, SyncService falls back
+// to cfg.ResolveOwner.
+func WithOwnerResolver(resolver OwnerResolver) SyncServiceOption {
+	return func(s *SyncService) {
+		s.ownerResolver = resolver
+	}
+}
+
 // SyncService manages sync operations.
 type SyncService struct {
 	cfg             *config.Config
@@ -160,6 +174,7 @@ type SyncService struct {
 	providerFactory map[string]ProviderFactory
 	discoverTargets TargetDiscoverer
 	fixHintForError FixHintResolver
+	ownerResolver   OwnerResolver
 
 	// Job management
 	jobs          map[string]*SyncJob
@@ -693,6 +708,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, procLock *pr
 
 	result, err := appsync.RunTargetOrchestration(ctx, target, nil, appsync.TargetRunConfig{
 		Config:         s.cfg,
+		OwnerResolver:  s.ownerResolver,
 		Clients:        s.jobClientsFor(job.Request.NoCache),
 		Storage:        s.storage,
 		Logger:         s.jobSyncLogger(job.Request.Verbose),
@@ -822,6 +838,7 @@ func (s *SyncService) runMultiSyncJob(
 
 		return appsync.RunTargetOrchestration(tctx, target, claims, appsync.TargetRunConfig{
 			Config:         s.cfg,
+			OwnerResolver:  s.ownerResolver,
 			Clients:        jobClients,
 			Storage:        s.storage,
 			Logger:         syncLogger,

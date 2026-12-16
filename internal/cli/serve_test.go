@@ -666,3 +666,195 @@ func TestRunServe_PostSyncAllWiresDiscoverTargetsAndDrainsShutdown(t *testing.T)
 	require.NoError(t, err)
 	g.Release()
 }
+
+func TestRunServe_OwnersEndpointsAndLiveSyncWiring(t *testing.T) {
+	testenv.Isolate(t)
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "monarch_owners_serve.db")
+	ownersPath := filepath.Join(dir, "owners.yaml")
+
+	monarchSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(body, []byte("categories")) {
+			_, _ = w.Write([]byte(`{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"grp-1","name":"Food","type":"expense"}}]}}`))
+			return
+		}
+		if bytes.Contains(body, []byte("allTransactions")) {
+			_, _ = w.Write([]byte(`{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"data":{"myHousehold":{"id":"hh-1","name":"Shaffer Household","users":[{"id":"u-1","name":"Erick Shaffer","displayName":"Erick","email":"erick@example.com"}]}}}`))
+	}))
+	t.Cleanup(monarchSrv.Close)
+
+	monarchClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: monarchSrv.URL,
+		Cookie:  "sessionid=test",
+	})
+	require.NoError(t, err)
+
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+	deps := serveDeps{
+		openStorage: func(path string) (storage.Repository, error) {
+			return storage.NewStorage(path)
+		},
+		initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
+			return &clients.Clients{Monarch: monarchClient}, nil
+		},
+		newMonarch: func(_ *config.Config, _ *slog.Logger) (*monarch.Client, error) {
+			return monarchClient, nil
+		},
+		discoverTargets: func(_ *config.Config) (targets.Discovery, error) {
+			return targets.Discovery{HasWalmart: true}, nil
+		},
+		ownersPath: func() (string, error) {
+			return ownersPath, nil
+		},
+		providerFactory: func(_ func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
+			return map[string]service.ProviderFactory{
+				"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+					return &emptyWalmartProvider{}, nil
+				},
+			}
+		},
+		shutdownTimeout: 5 * time.Second,
+	}
+
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	baseURL, cancel, errCh := startTestRunServe(t, cfg, deps, httpClient)
+
+	// PUT /api/owners/walmart sets Erick via live Monarch household.
+	putReq, err := http.NewRequest(http.MethodPut, baseURL+"/api/owners/walmart", bytes.NewBufferString(`{"owner":"Erick"}`))
+	require.NoError(t, err)
+	putReq.Header.Set("Content-Type", "application/json")
+	putResp, err := httpClient.Do(putReq)
+	require.NoError(t, err)
+	defer putResp.Body.Close()
+	require.Equal(t, http.StatusOK, putResp.StatusCode)
+
+	// GET /api/owners reflects the newly persisted mapping.
+	getResp, err := httpClient.Get(baseURL + "/api/owners")
+	require.NoError(t, err)
+	defer getResp.Body.Close()
+	require.Equal(t, http.StatusOK, getResp.StatusCode)
+	var ownersBody dto.OwnersListResponse
+	require.NoError(t, json.NewDecoder(getResp.Body).Decode(&ownersBody))
+	require.Len(t, ownersBody.Mappings, 1)
+	assert.Equal(t, "Erick", ownersBody.Mappings[0].ConfiguredOwner)
+
+	// POST /api/sync immediately resolves the updated owner without restarting runServe.
+	syncResp, err := httpClient.Post(baseURL+"/api/sync", "application/json", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
+	require.NoError(t, err)
+	defer syncResp.Body.Close()
+	require.Equal(t, http.StatusAccepted, syncResp.StatusCode)
+	var startResp dto.StartSyncResponse
+	require.NoError(t, json.NewDecoder(syncResp.Body).Decode(&startResp))
+
+	var statusResp dto.SyncJobResponse
+	require.Eventually(t, func() bool {
+		r, rErr := httpClient.Get(baseURL + "/api/sync/" + startResp.JobID)
+		if rErr != nil {
+			return false
+		}
+		defer r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			return false
+		}
+		if dErr := json.NewDecoder(r.Body).Decode(&statusResp); dErr != nil {
+			return false
+		}
+		return statusResp.Status == "completed" || statusResp.Status == "failed"
+	}, 5*time.Second, 20*time.Millisecond)
+	require.Equal(t, "completed", statusResp.Status)
+	require.NotNil(t, statusResp.Result)
+	require.NotNil(t, statusResp.Result.FetchSummary)
+	assert.Equal(t, "Erick (erick@example.com)", statusResp.Result.FetchSummary.Owner)
+
+	cancel()
+	require.NoError(t, <-errCh)
+}
+
+func TestRunServe_OwnersInitFailureDisablesOnlyOwnersEndpoints(t *testing.T) {
+	testenv.Isolate(t)
+
+	cases := []struct {
+		name       string
+		ownersPath func(dir string) func() (string, error)
+	}{
+		{
+			name: "ownersPath error warns and returns 503",
+			ownersPath: func(_ string) func() (string, error) {
+				return func() (string, error) {
+					return "", errors.New("no home dir")
+				}
+			},
+		},
+		{
+			name: "corrupt owners.yaml warns and returns 503",
+			ownersPath: func(dir string) func() (string, error) {
+				badPath := filepath.Join(dir, "bad-owners.yaml")
+				require.NoError(t, os.WriteFile(badPath, []byte("providers:\n  walmart: [unclosed\n"), 0600))
+				return func() (string, error) {
+					return badPath, nil
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := &config.Config{
+				Storage: config.StorageConfig{DatabasePath: filepath.Join(dir, "serve.db")},
+			}
+			deps := serveDeps{
+				openStorage: func(path string) (storage.Repository, error) {
+					return storage.NewStorage(path)
+				},
+				initClients: func(_ *config.Config, _ clients.ClientOptions) (*clients.Clients, error) {
+					return &clients.Clients{}, nil
+				},
+				providerFactory: func(_ func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory {
+					return map[string]service.ProviderFactory{}
+				},
+				ownersPath:      tc.ownersPath(dir),
+				shutdownTimeout: 5 * time.Second,
+			}
+
+			httpClient := &http.Client{Timeout: 2 * time.Second}
+			baseURL, cancel, errCh := startTestRunServe(t, cfg, deps, httpClient)
+
+			healthResp, err := httpClient.Get(baseURL + "/health")
+			require.NoError(t, err)
+			defer healthResp.Body.Close()
+			assert.Equal(t, http.StatusOK, healthResp.StatusCode)
+
+			ownersResp, err := httpClient.Get(baseURL + "/api/owners")
+			require.NoError(t, err)
+			defer ownersResp.Body.Close()
+			assert.Equal(t, http.StatusServiceUnavailable, ownersResp.StatusCode)
+
+			cancel()
+			require.NoError(t, <-errCh)
+		})
+	}
+}
+
+type emptyWalmartProvider struct{}
+
+func (p *emptyWalmartProvider) Name() string        { return "walmart" }
+func (p *emptyWalmartProvider) DisplayName() string { return "Walmart" }
+func (p *emptyWalmartProvider) FetchOrders(context.Context, providers.FetchOptions) (providers.FetchResult, error) {
+	return providers.FetchResult{}, nil
+}
+func (p *emptyWalmartProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
+	return nil, nil
+}
+func (p *emptyWalmartProvider) SupportsDeliveryTips() bool        { return false }
+func (p *emptyWalmartProvider) SupportsRefunds() bool             { return false }
+func (p *emptyWalmartProvider) SupportsBulkFetch() bool           { return true }
+func (p *emptyWalmartProvider) GetRateLimit() time.Duration       { return 0 }
+func (p *emptyWalmartProvider) HealthCheck(context.Context) error { return nil }

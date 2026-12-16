@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/google/uuid"
 )
 
@@ -91,14 +92,11 @@ func createHostIDIfAbsent(cleanPath string, data []byte) (bool, error) {
 		return false, fmt.Errorf("close temporary host id file: %w", err)
 	}
 
-	unlockProc, lockErr := lockFileCrossProcess(cleanPath)
+	unlock, lockErr := procguard.LockPath(cleanPath, ensureCredsDir)
 	if lockErr != nil {
 		return false, fmt.Errorf("lock host id file %s: %w", cleanPath, lockErr)
 	}
-	defer unlockProc()
-	pathMu := lockForFilePath(cleanPath)
-	pathMu.Lock()
-	defer pathMu.Unlock()
+	defer unlock()
 
 	linkErr := os.Link(tmpPath, cleanPath)
 	if linkErr != nil {
