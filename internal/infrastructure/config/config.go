@@ -916,7 +916,7 @@ func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owne
 
 	type rankedOwner struct {
 		owner string
-		rank  int // 3 = exact canonical key, 2 = padded non-blank alias, 1 = legacy blank key
+		rank  int // 3 = exact canonical key, 2 = exact legacy blank key, 1 = padded alias
 	}
 	normalized := make(map[string]rankedOwner, len(owners))
 	for _, k := range rawKeys {
@@ -925,12 +925,15 @@ func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owne
 			continue
 		}
 		acct := strings.TrimSpace(k)
-		rank := 2
-		if acct == "" {
-			acct = "default"
-			rank = 1
-		} else if k == acct {
+		rank := 1
+		switch {
+		case acct != "" && k == acct:
 			rank = 3
+		case k == "":
+			acct = "default"
+			rank = 2
+		case acct == "":
+			acct = "default"
 		}
 		if prev, ok := normalized[acct]; !ok || rank > prev.rank {
 			normalized[acct] = rankedOwner{owner: val, rank: rank}
