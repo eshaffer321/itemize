@@ -54,6 +54,9 @@ func (m *Matcher) FindMatch(
 
 	orderAmount := order.GetTotal()
 	orderDate := order.GetDate()
+	if orderDate.IsZero() {
+		return nil, nil
+	}
 
 	// Handle returns (negative amounts)
 	isReturn := orderAmount < 0
@@ -62,8 +65,8 @@ func (m *Matcher) FindMatch(
 	}
 
 	for _, tx := range transactions {
-		// Skip if already used
-		if usedTransactionIDs[tx.ID] {
+		// Skip nil, already used, or undated transactions
+		if tx == nil || usedTransactionIDs[tx.ID] || tx.Date.IsZero() {
 			continue
 		}
 
@@ -130,6 +133,9 @@ func (m *Matcher) FindUniqueMatch(
 ) (*MatchResult, error) {
 	orderAmount := order.GetTotal()
 	orderDate := order.GetDate()
+	if orderDate.IsZero() {
+		return nil, nil
+	}
 	isReturn := orderAmount < 0
 	orderAmount = math.Abs(orderAmount)
 
@@ -140,7 +146,7 @@ func (m *Matcher) FindUniqueMatch(
 	const epsilon = 0.0000001
 
 	for _, tx := range transactions {
-		if tx == nil || usedTransactionIDs[tx.ID] {
+		if tx == nil || usedTransactionIDs[tx.ID] || tx.Date.IsZero() {
 			continue
 		}
 		if isReturn && tx.Amount < 0 {

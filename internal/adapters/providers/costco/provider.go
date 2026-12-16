@@ -20,6 +20,10 @@ import (
 // (e.g., Executive Rebate, Shop Card, Gift Card, Cash) and has no bank transaction to match.
 var ErrNonCardReceipt = errors.New("receipt paid entirely with non-card tenders")
 
+// ErrUnparseableReceiptDate indicates a receipt has neither a valid
+// TransactionDate nor a valid TransactionDateTime and cannot be matched safely.
+var ErrUnparseableReceiptDate = errors.New("receipt has unparseable date")
+
 // IsAuthError reports whether err indicates Costco authentication failed
 // (expired/rejected token or missing credentials in costco-go).
 func IsAuthError(err error) bool {
@@ -249,6 +253,15 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 			)
 			continue
 		}
+		if order.date.IsZero() {
+			p.log().Warn("skipping Costco receipt with unparseable date",
+				slog.String("receipt_id", order.id),
+				slog.String("transaction_date", targetReceipt.TransactionDate),
+				slog.String("transaction_date_time", targetReceipt.TransactionDateTime),
+				slog.Float64("receipt_total", targetReceipt.Total),
+			)
+			continue
+		}
 		orders = append(orders, order)
 	}
 
@@ -273,6 +286,9 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		if err != nil {
 			return nil, fmt.Errorf("failed to get receipt details: %w", err)
 		}
+		if receipt == nil {
+			return nil, fmt.Errorf("costco: receipt %s: empty receipt detail", orderID)
+		}
 		order := p.convertReceipt(receipt, true)
 		if order.nonCardOnly {
 			p.log().Info("skipping Costco receipt paid entirely with non-card tenders",
@@ -280,6 +296,15 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 				slog.Float64("receipt_total", receipt.Total),
 			)
 			return nil, fmt.Errorf("costco: receipt %s: %w", orderID, ErrNonCardReceipt)
+		}
+		if order.date.IsZero() {
+			p.log().Warn("skipping Costco receipt with unparseable date",
+				slog.String("receipt_id", order.id),
+				slog.String("transaction_date", receipt.TransactionDate),
+				slog.String("transaction_date_time", receipt.TransactionDateTime),
+				slog.Float64("receipt_total", receipt.Total),
+			)
+			return nil, fmt.Errorf("costco: receipt %s: %w", orderID, ErrUnparseableReceiptDate)
 		}
 		return order, nil
 	}
@@ -363,20 +388,7 @@ func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) *C
 		}
 	}
 
-	// Try different date formats
-	var receiptDate time.Time
-	var err error
-
-	// Try ISO date format first
-	receiptDate, err = time.Parse("2006-01-02", receipt.TransactionDate)
-	if err != nil {
-		// Try datetime format
-		receiptDate, err = time.Parse("2006-01-02T15:04:05", receipt.TransactionDateTime)
-		if err != nil {
-			// Default to current time if parsing fails
-			receiptDate = time.Now()
-		}
-	}
+	receiptDate := parseReceiptDate(receipt.TransactionDate, receipt.TransactionDateTime)
 
 	charge := receiptChargeTotal(receipt)
 	if len(charge.unknownTenders) > 0 {
@@ -455,6 +467,19 @@ func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) *C
 		nonCardOnly:  charge.nonCardOnly,
 		rawData:      receipt,
 	}
+}
+
+// parseReceiptDate tries TransactionDate ("2006-01-02") then
+// TransactionDateTime ("2006-01-02T15:04:05"), returning the zero time if
+// neither parses so callers never fabricate a matchable date.
+func parseReceiptDate(transactionDate, transactionDateTime string) time.Time {
+	if t, err := time.Parse("2006-01-02", transactionDate); err == nil {
+		return t
+	}
+	if t, err := time.Parse("2006-01-02T15:04:05", transactionDateTime); err == nil {
+		return t
+	}
+	return time.Time{}
 }
 
 type tenderKind uint8

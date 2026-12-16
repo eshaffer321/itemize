@@ -231,3 +231,32 @@ func TestContainsAllAmounts_BipartiteMatching(t *testing.T) {
 		assert.True(t, containsAllAmounts(txns, []float64{10.01, 10.00}, 0.01))
 	})
 }
+
+func TestFindSubsetByTotal_ZeroDate_NoMatch(t *testing.T) {
+	m := NewMatcher(DefaultConfig())
+	today := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	t.Run("zero-dated order returns error even against zero-dated or dated transactions", func(t *testing.T) {
+		order := &mockOrder{id: "zero-order", total: 50.00}
+		txns := []*monarch.Transaction{
+			{ID: "tx-zero", Amount: -50.00},
+			{ID: "tx-dated", Amount: -50.00, Date: monarch.Date{Time: today}},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, txns, map[string]bool{})
+		require.Error(t, err)
+		assert.Nil(t, matches)
+	})
+
+	t.Run("dated order skips zero-dated transactions", func(t *testing.T) {
+		order := &mockOrder{id: "dated-order", date: today, total: 50.00}
+		txns := []*monarch.Transaction{
+			{ID: "tx-zero-1", Amount: -20.00},
+			{ID: "tx-zero-2", Amount: -30.00},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, txns, map[string]bool{})
+		require.Error(t, err)
+		assert.Nil(t, matches)
+	})
+}

@@ -15,9 +15,11 @@ import (
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/testutil/testenv"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -130,7 +132,7 @@ func TestConvertReceipt_DateParsing(t *testing.T) {
 		name                string
 		transactionDate     string
 		transactionDateTime string
-		expectFallback      bool
+		expectZero          bool
 		wantDate            time.Time
 	}{
 		{
@@ -157,14 +159,14 @@ func TestConvertReceipt_DateParsing(t *testing.T) {
 			wantDate:            time.Date(2025, 9, 5, 0, 0, 0, 0, time.UTC),
 		},
 		{
-			name:                "Both invalid falls back to current time",
+			name:                "Both invalid returns zero time",
 			transactionDate:     "invalid",
 			transactionDateTime: "invalid",
-			expectFallback:      true,
+			expectZero:          true,
 		},
 		{
-			name:           "Both empty falls back to current time",
-			expectFallback: true,
+			name:       "Both empty returns zero time",
+			expectZero: true,
 		},
 	}
 
@@ -178,20 +180,79 @@ func TestConvertReceipt_DateParsing(t *testing.T) {
 				SubTotal:            10.00,
 			}
 
-			before := time.Now()
 			order := provider.convertReceipt(receipt, false)
-			after := time.Now()
 
 			require.NotNil(t, order)
 			got := order.GetDate()
-			assert.False(t, got.IsZero())
-			if tc.expectFallback {
-				assert.False(t, got.Before(before), "expected fallback date %v >= %v", got, before)
-				assert.False(t, got.After(after), "expected fallback date %v <= %v", got, after)
+			if tc.expectZero {
+				assert.True(t, got.IsZero(), "expected zero date for unparseable receipt dates, got %v", got)
 				return
 			}
+			assert.False(t, got.IsZero())
 			assert.True(t, got.Equal(tc.wantDate), "expected %v, got %v", tc.wantDate, got)
 			assert.Equal(t, time.UTC, got.Location())
+		})
+	}
+}
+
+func TestConvertReceipt_UnparseableDateNeverMatchesTodayCharge(t *testing.T) {
+	provider := newTestProvider(nil, slog.Default())
+	today := time.Now().UTC().Truncate(24 * time.Hour)
+	txns := []*monarch.Transaction{
+		{
+			ID:     "costco-today",
+			Amount: -42.50,
+			Date:   monarch.Date{Time: today},
+		},
+	}
+	m := matcher.NewMatcher(matcher.DefaultConfig())
+
+	cases := []struct {
+		name                string
+		transactionDate     string
+		transactionDateTime string
+		wantZeroDate        bool
+	}{
+		{
+			name:            "old valid date does not match today's charge",
+			transactionDate: "2000-01-01",
+			wantZeroDate:    false,
+		},
+		{
+			name:            "unparseable date with empty datetime never matches today's charge",
+			transactionDate: "unparseable",
+			wantZeroDate:    true,
+		},
+		{
+			name:         "both date and datetime empty never matches today's charge",
+			wantZeroDate: true,
+		},
+		{
+			name:                "both date and datetime invalid never matches today's charge",
+			transactionDate:     "not-a-date",
+			transactionDateTime: "also-not-a-date",
+			wantZeroDate:        true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			receipt := &costcogo.Receipt{
+				TransactionBarcode:  "TEST-MATCH",
+				TransactionDate:     tc.transactionDate,
+				TransactionDateTime: tc.transactionDateTime,
+				Total:               42.50,
+				SubTotal:            42.50,
+				TenderArray:         []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 42.50}},
+			}
+
+			order := provider.convertReceipt(receipt, false)
+			require.NotNil(t, order)
+			assert.Equal(t, tc.wantZeroDate, order.GetDate().IsZero())
+
+			res, err := m.FindMatch(order, txns, map[string]bool{})
+			require.NoError(t, err)
+			assert.Nil(t, res)
 		})
 	}
 }
@@ -1820,4 +1881,148 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		require.NoError(t, pExplicit.HealthCheck(t.Context()))
 		assert.Equal(t, "333", explicitCfg.WarehouseNumber)
 	})
+}
+
+func TestProvider_FetchReceipts_SkipsUnparseableDates(t *testing.T) {
+	summaryReceipts := []costcogo.Receipt{
+		{
+			TransactionBarcode: "VALID_DATE_001",
+			TransactionDate:    "2026-06-01",
+			Total:              45.00,
+			SubTotal:           45.00,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 45.00}},
+		},
+		{
+			TransactionBarcode:  "VALID_DATETIME_002",
+			TransactionDateTime: "2026-06-02T14:30:00",
+			Total:               55.00,
+			SubTotal:            55.00,
+			TenderArray:         []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 55.00}},
+		},
+		{
+			TransactionBarcode:  "BAD_DATE_001",
+			TransactionDate:     "unparseable",
+			TransactionDateTime: "also-bad",
+			Total:               65.00,
+			SubTotal:            65.00,
+			TenderArray:         []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 65.00}},
+		},
+		{
+			TransactionBarcode: "EMPTY_DATE_002",
+			Total:              75.00,
+			SubTotal:           75.00,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 75.00}},
+		},
+		{
+			TransactionBarcode: "NONCARD_NODATE",
+			Total:              85.00,
+			SubTotal:           85.00,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "EXEC REBATE", AmountTender: 85.00}},
+		},
+	}
+
+	details := make(map[string]*costcogo.Receipt, len(summaryReceipts))
+	for i := range summaryReceipts {
+		if summaryReceipts[i].TransactionBarcode == "EMPTY_DATE_002" {
+			// Leave detail missing to also cover the detail-fetch fallback path.
+			continue
+		}
+		copyReceipt := summaryReceipts[i]
+		copyReceipt.ItemArray = []costcogo.ReceiptItem{
+			{ItemNumber: "ITEM1", ItemDescription01: "ITEM", Amount: copyReceipt.SubTotal, Unit: 1, ItemUnitPriceAmount: copyReceipt.SubTotal},
+		}
+		details[copyReceipt.TransactionBarcode] = &copyReceipt
+	}
+
+	for _, includeDetails := range []bool{false, true} {
+		name := "IncludeDetails=false"
+		if includeDetails {
+			name = "IncludeDetails=true"
+		}
+		t.Run(name, func(t *testing.T) {
+			handler := &captureLogHandler{}
+			provider := &Provider{
+				client: &fakeCostcoClient{
+					receipts: &costcogo.ReceiptsWithCountsResponse{Receipts: summaryReceipts},
+					details:  details,
+				},
+				logger: slog.New(handler),
+			}
+
+			orders, err := provider.fetchReceipts(context.Background(), provider.client, providers.FetchOptions{
+				StartDate:      time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+				EndDate:        time.Date(2026, 6, 10, 0, 0, 0, 0, time.UTC),
+				IncludeDetails: includeDetails,
+			})
+			require.NoError(t, err)
+			require.Len(t, orders, 2)
+			assert.Equal(t, "VALID_DATE_001", orders[0].GetID())
+			assert.Equal(t, "VALID_DATETIME_002", orders[1].GetID())
+			assert.True(t, orders[1].GetDate().Equal(time.Date(2026, 6, 2, 14, 30, 0, 0, time.UTC)))
+
+			infos := handler.findByLevel(slog.LevelInfo)
+			require.Len(t, infos, 1)
+			assert.Equal(t, "NONCARD_NODATE", infos[0].attrs["receipt_id"])
+
+			warns := handler.findByLevel(slog.LevelWarn)
+			var skippedIDs []string
+			for _, w := range warns {
+				if w.msg == "skipping Costco receipt with unparseable date" {
+					id, _ := w.attrs["receipt_id"].(string)
+					skippedIDs = append(skippedIDs, id)
+					assert.Contains(t, w.attrs, "transaction_date")
+					assert.Contains(t, w.attrs, "transaction_date_time")
+					assert.Contains(t, w.attrs, "receipt_total")
+				}
+			}
+			assert.ElementsMatch(t, []string{"BAD_DATE_001", "EMPTY_DATE_002"}, skippedIDs)
+		})
+	}
+}
+
+func TestProvider_GetOrderDetails_UnparseableDate(t *testing.T) {
+	handler := &captureLogHandler{}
+	client := &fakeCostcoClient{
+		details: map[string]*costcogo.Receipt{
+			"21134300800682611201020": {
+				TransactionBarcode:  "21134300800682611201020",
+				TransactionDate:     "bad-date",
+				TransactionDateTime: "bad-datetime",
+				Total:               42.50,
+				SubTotal:            42.50,
+				TenderArray:         []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 42.50}},
+			},
+			"21134300800682611201021": {
+				TransactionBarcode:  "21134300800682611201021",
+				TransactionDateTime: "2026-06-03T11:22:33",
+				Total:               50.00,
+				SubTotal:            50.00,
+				TenderArray:         []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 50.00}},
+			},
+			"21134300800682611201022": nil,
+		},
+	}
+
+	provider := &Provider{
+		client: client,
+		logger: slog.New(handler),
+	}
+
+	order, err := provider.GetOrderDetails(context.Background(), "21134300800682611201020")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrUnparseableReceiptDate)
+	assert.Nil(t, order)
+
+	warns := handler.findByLevel(slog.LevelWarn)
+	require.Len(t, warns, 1)
+	assert.Equal(t, "21134300800682611201020", warns[0].attrs["receipt_id"])
+
+	order, err = provider.GetOrderDetails(context.Background(), "21134300800682611201021")
+	require.NoError(t, err)
+	require.NotNil(t, order)
+	assert.True(t, order.GetDate().Equal(time.Date(2026, 6, 3, 11, 22, 33, 0, time.UTC)))
+
+	order, err = provider.GetOrderDetails(context.Background(), "21134300800682611201022")
+	require.Error(t, err)
+	assert.Nil(t, order)
 }

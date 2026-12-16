@@ -89,12 +89,15 @@ func (m *Matcher) findSubset(
 	}
 
 	orderDate := order.GetDate()
+	if orderDate.IsZero() {
+		return nil, fmt.Errorf("order date is required for subset matching")
+	}
 
 	// Collect purchase candidates within the asymmetric date window:
 	// [orderDate - subsetMaxDaysBefore, orderDate + subsetDateTolerance].
 	var candidates []*monarch.Transaction
 	for _, txn := range monarchTxns {
-		if usedTxnIDs[txn.ID] {
+		if txn == nil || usedTxnIDs[txn.ID] || txn.Date.IsZero() {
 			continue
 		}
 		if txn.Amount >= 0 { // skip refunds/credits
