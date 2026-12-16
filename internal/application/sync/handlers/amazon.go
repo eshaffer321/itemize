@@ -422,7 +422,7 @@ func (h *AmazonHandler) ProcessOrder(
 	// Step 5: Prepare to consolidate multi-transaction matches. Run allocation
 	// before merging charges, and wait for approval when reviewing interactively.
 	result.MatchedTransactionCount = len(matchedTxns)
-	deferConsolidation := h.reviewing() && len(matchedTxns) > 1 && consolidatedTxn == nil
+	deferConsolidation := h.reviewing() && len(matchedTxns) > 1
 	mergeTotal := sumMatchedTransactions(matchedTxns)
 	var preview *monarch.Transaction // what review shows before the merge; nil sums matchedTxns
 	if resumed != nil {
@@ -495,7 +495,7 @@ func (h *AmazonHandler) ProcessOrder(
 		"total_allocated", allocResult.TotalAllocated,
 		"monarch_discovered", monarchDiscovered)
 
-	if consolidatedTxn == nil && !deferConsolidation {
+	if !deferConsolidation {
 		if len(matchedTxns) > 1 {
 			if err := consolidate(); err != nil {
 				return nil, err
@@ -503,8 +503,6 @@ func (h *AmazonHandler) ProcessOrder(
 		} else if len(matchedTxns) == 1 {
 			consolidatedTxn = matchedTxns[0]
 		}
-	} else if consolidatedTxn != nil && result.MatchedTransactionCount == 0 {
-		result.MatchedTransactionCount = 1
 	}
 
 	// Step 7: Create an allocated order for the splitter using the per-shipment items
