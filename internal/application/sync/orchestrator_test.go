@@ -379,9 +379,9 @@ func TestOrchestrator_fetchOrders_LogsProviderFetch(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, orders, 1)
 
-	logs, err := store.GetProviderFetchesByRunID(77)
-	require.NoError(t, err)
+	logs := store.ProviderFetches
 	require.Len(t, logs, 1)
+	assert.Equal(t, int64(77), logs[0].RunID)
 	assert.Equal(t, "Costco", logs[0].Provider)
 	assert.Equal(t, "orders", logs[0].FetchType)
 	assert.Equal(t, 1, logs[0].OrderCount)

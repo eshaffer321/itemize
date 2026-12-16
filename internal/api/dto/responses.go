@@ -211,18 +211,14 @@ type LedgerResponse struct {
 
 // ChargeResponse represents a single charge within a ledger.
 type ChargeResponse struct {
-	ID                   int64   `json:"id"`
-	ChargeSequence       int     `json:"charge_sequence"`
-	ChargeAmount         float64 `json:"charge_amount"`
-	ChargeType           string  `json:"charge_type"`
-	ChargedAt            string  `json:"charged_at,omitempty"` // ISO8601 timestamp of when charge occurred
-	PaymentMethod        string  `json:"payment_method"`
-	CardType             string  `json:"card_type,omitempty"`
-	CardLastFour         string  `json:"card_last_four,omitempty"`
-	MonarchTransactionID string  `json:"monarch_transaction_id,omitempty"`
-	IsMatched            bool    `json:"is_matched"`
-	MatchConfidence      float64 `json:"match_confidence,omitempty"`
-	SplitCount           int     `json:"split_count,omitempty"`
+	ID             int64   `json:"id"`
+	ChargeSequence int     `json:"charge_sequence"`
+	ChargeAmount   float64 `json:"charge_amount"`
+	ChargeType     string  `json:"charge_type"`
+	ChargedAt      string  `json:"charged_at,omitempty"` // ISO8601 timestamp of when charge occurred
+	PaymentMethod  string  `json:"payment_method"`
+	CardType       string  `json:"card_type,omitempty"`
+	CardLastFour   string  `json:"card_last_four,omitempty"`
 }
 
 // LedgerListResponse is returned when listing ledgers.

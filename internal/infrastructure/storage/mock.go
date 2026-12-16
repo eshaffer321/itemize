@@ -18,7 +18,6 @@ type MockRepository struct {
 	orderTxns       map[string][]OrderTransaction
 	syncRuns        map[int64]*mockSyncRun
 	apiCalls        []APICall
-	providerFetches []ProviderFetchLog
 	ledgers         map[string][]*OrderLedger        // Keyed by order_id
 	ledgerCharges   map[int64][]LedgerCharge         // Keyed by ledger_id
 	categoryCache   map[string]CategoryCacheEntry    // Keyed by cache_key
@@ -37,6 +36,7 @@ type MockRepository struct {
 	LogAPICallCalled   bool
 	SaveLedgerCalled   bool
 	LastSavedLedger    *OrderLedger
+	ProviderFetches    []ProviderFetchLog
 
 	// Error injection for testing error paths
 	SaveRecordErr      error
@@ -70,7 +70,7 @@ func NewMockRepository() *MockRepository {
 		orderTxns:       make(map[string][]OrderTransaction),
 		syncRuns:        make(map[int64]*mockSyncRun),
 		apiCalls:        make([]APICall, 0),
-		providerFetches: make([]ProviderFetchLog, 0),
+		ProviderFetches: make([]ProviderFetchLog, 0),
 		ledgers:         make(map[string][]*OrderLedger),
 		ledgerCharges:   make(map[int64][]LedgerCharge),
 		categoryCache:   make(map[string]CategoryCacheEntry),
@@ -151,16 +151,6 @@ func (m *MockRepository) GetAttemptsByOrderID(orderID string) ([]ProcessingAttem
 	return result, nil
 }
 
-// SaveOrderTransaction records a Monarch transaction association for an order.
-func (m *MockRepository) SaveOrderTransaction(txn *OrderTransaction) error {
-	if txn == nil {
-		return nil
-	}
-	copied := *txn
-	m.orderTxns[txn.OrderID] = append(m.orderTxns[txn.OrderID], copied)
-	return nil
-}
-
 // supersede marks the order's current associations that match as out of date.
 func (m *MockRepository) supersede(orderID string, match func(OrderTransaction) bool) {
 	for i, txn := range m.orderTxns[orderID] {
@@ -191,7 +181,9 @@ func (m *MockRepository) RetargetOrderTransaction(oldTxnID string, txn *OrderTra
 	m.supersede(txn.OrderID, func(old OrderTransaction) bool {
 		return old.TransactionID == oldTxnID || old.TransactionID == txn.TransactionID
 	})
-	return m.SaveOrderTransaction(txn)
+	copied := *txn
+	m.orderTxns[txn.OrderID] = append(m.orderTxns[txn.OrderID], copied)
+	return nil
 }
 
 // GetOrderTransactions retrieves Monarch transaction associations for an order.
@@ -347,35 +339,13 @@ func (m *MockRepository) GetAPICallsByOrderID(orderID string) ([]APICall, error)
 	return result, nil
 }
 
-// GetAPICallsByRunID retrieves API calls for a sync run
-func (m *MockRepository) GetAPICallsByRunID(runID int64) ([]APICall, error) {
-	var result []APICall
-	for _, call := range m.apiCalls {
-		if call.RunID == runID {
-			result = append(result, call)
-		}
-	}
-	return result, nil
-}
-
 // LogProviderFetch logs a provider fetch snapshot.
 func (m *MockRepository) LogProviderFetch(fetch *ProviderFetchLog) error {
 	if fetch == nil {
 		return nil
 	}
-	m.providerFetches = append(m.providerFetches, *fetch)
+	m.ProviderFetches = append(m.ProviderFetches, *fetch)
 	return nil
-}
-
-// GetProviderFetchesByRunID retrieves provider fetch snapshots for a run.
-func (m *MockRepository) GetProviderFetchesByRunID(runID int64) ([]ProviderFetchLog, error) {
-	var result []ProviderFetchLog
-	for _, fetch := range m.providerFetches {
-		if fetch.RunID == runID {
-			result = append(result, fetch)
-		}
-	}
-	return result, nil
 }
 
 // ListOrders returns orders matching the given filters with pagination
@@ -649,7 +619,7 @@ func (m *MockRepository) Reset() {
 	m.orderTxns = make(map[string][]OrderTransaction)
 	m.syncRuns = make(map[int64]*mockSyncRun)
 	m.apiCalls = make([]APICall, 0)
-	m.providerFetches = make([]ProviderFetchLog, 0)
+	m.ProviderFetches = make([]ProviderFetchLog, 0)
 	m.ledgers = make(map[string][]*OrderLedger)
 	m.ledgerCharges = make(map[int64][]LedgerCharge)
 	m.categoryCache = make(map[string]CategoryCacheEntry)
@@ -812,51 +782,6 @@ func (m *MockRepository) ListLedgers(filters LedgerFilters) (*LedgerListResult, 
 		Limit:      limit,
 		Offset:     filters.Offset,
 	}, nil
-}
-
-// UpdateChargeMatch updates a ledger charge's match status
-func (m *MockRepository) UpdateChargeMatch(chargeID int64, transactionID string, confidence float64, splitCount int) error {
-	for ledgerID, charges := range m.ledgerCharges {
-		for i, charge := range charges {
-			if charge.ID == chargeID {
-				m.ledgerCharges[ledgerID][i].MonarchTransactionID = transactionID
-				m.ledgerCharges[ledgerID][i].IsMatched = true
-				m.ledgerCharges[ledgerID][i].MatchConfidence = confidence
-				m.ledgerCharges[ledgerID][i].SplitCount = splitCount
-				return nil
-			}
-		}
-	}
-	return nil
-}
-
-// GetUnmatchedCharges returns charges that haven't been matched to Monarch transactions
-func (m *MockRepository) GetUnmatchedCharges(provider string, limit int) ([]LedgerCharge, error) {
-	if limit == 0 {
-		limit = 50
-	}
-
-	var result []LedgerCharge
-	for _, charges := range m.ledgerCharges {
-		for _, charge := range charges {
-			if charge.IsMatched {
-				continue
-			}
-			if charge.ChargeType != "payment" {
-				continue
-			}
-			// Check provider via the ledger
-			ledger, _ := m.GetLedgerByID(charge.OrderLedgerID)
-			if ledger != nil && provider != "" && ledger.Provider != provider {
-				continue
-			}
-			result = append(result, charge)
-			if len(result) >= limit {
-				return result, nil
-			}
-		}
-	}
-	return result, nil
 }
 
 // GetCachedCategory returns the cached entry for cacheKey (nil, nil if absent).

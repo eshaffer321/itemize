@@ -364,12 +364,14 @@ func TestOrderDetailView_StatusAndHistory(t *testing.T) {
 			{CategoryID: "cat_home", CategoryName: "Household", Amount: -37.50, Items: []storage.OrderItem{{Name: "Paper Towels"}}, Notes: "Paper Towels"},
 		},
 	}))
-	require.NoError(t, store.SaveOrderTransaction(&storage.OrderTransaction{
-		OrderID:       "WM-DETAIL-1",
-		TransactionID: "txn-100",
-		Role:          "matched",
-		Amount:        -42.50,
-		CategoryName:  "Split",
+	require.NoError(t, store.ReplaceOrderTransactions("WM-DETAIL-1", []storage.OrderTransaction{
+		{
+			OrderID:       "WM-DETAIL-1",
+			TransactionID: "txn-100",
+			Role:          "matched",
+			Amount:        -42.50,
+			CategoryName:  "Split",
+		},
 	}))
 
 	// Formatted detail via status <order-id>

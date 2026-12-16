@@ -587,12 +587,8 @@ const supersedeOrderTransactions = `
 	UPDATE order_transactions SET superseded_at = CURRENT_TIMESTAMP
 	WHERE order_id = ? AND superseded_at IS NULL`
 
-type sqlExecer interface {
-	Exec(query string, args ...any) (sql.Result, error)
-}
-
-func insertOrderTransaction(db sqlExecer, txn *OrderTransaction) error {
-	_, err := db.Exec(`
+func insertOrderTransaction(tx *sql.Tx, txn *OrderTransaction) error {
+	_, err := tx.Exec(`
 		INSERT INTO order_transactions
 		(run_id, order_id, transaction_id, role, amount, category_id, category_name, notes)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -607,14 +603,6 @@ func insertOrderTransaction(db sqlExecer, txn *OrderTransaction) error {
 		nullString(txn.Notes),
 	)
 	return err
-}
-
-// SaveOrderTransaction records a Monarch transaction associated with an order.
-func (s *Storage) SaveOrderTransaction(txn *OrderTransaction) error {
-	if txn == nil {
-		return nil
-	}
-	return insertOrderTransaction(s.db, txn)
 }
 
 // ReplaceOrderTransactions records what an order owns after it was matched
@@ -960,52 +948,6 @@ func (s *Storage) GetAPICallsByOrderID(orderID string) ([]APICall, error) {
 	return calls, rows.Err()
 }
 
-// GetAPICallsByRunID retrieves all API calls for a specific sync run
-func (s *Storage) GetAPICallsByRunID(runID int64) ([]APICall, error) {
-	query := `
-		SELECT COALESCE(run_id, 0), order_id, method, request_json, response_json, error, duration_ms, timestamp,
-		       transaction_id, dry_run, phase
-		FROM api_calls
-		WHERE run_id = ?
-		ORDER BY timestamp ASC
-	`
-
-	rows, err := s.db.Query(query, runID)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	var calls []APICall
-	for rows.Next() {
-		var call APICall
-		var timestamp string
-		var transactionID sql.NullString
-		err := rows.Scan(
-			&call.RunID,
-			&call.OrderID,
-			&call.Method,
-			&call.RequestJSON,
-			&call.ResponseJSON,
-			&call.Error,
-			&call.DurationMs,
-			&timestamp,
-			&transactionID,
-			&call.DryRun,
-			&call.Phase,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if transactionID.Valid {
-			call.TransactionID = transactionID.String
-		}
-		calls = append(calls, call)
-	}
-
-	return calls, rows.Err()
-}
-
 // LogProviderFetch logs an external provider/Monarch fetch snapshot.
 func (s *Storage) LogProviderFetch(fetch *ProviderFetchLog) error {
 	if fetch == nil {
@@ -1028,54 +970,6 @@ func (s *Storage) LogProviderFetch(fetch *ProviderFetchLog) error {
 		fetch.TransactionCount,
 	)
 	return err
-}
-
-// GetProviderFetchesByRunID retrieves provider fetch logs for a sync run.
-func (s *Storage) GetProviderFetchesByRunID(runID int64) ([]ProviderFetchLog, error) {
-	query := `
-		SELECT id, COALESCE(run_id, 0), provider, fetch_type, request_json, response_json,
-		       error, duration_ms, order_count, transaction_count, created_at
-		FROM provider_fetches
-		WHERE run_id = ?
-		ORDER BY id ASC
-	`
-	rows, err := s.db.Query(query, runID)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	var fetches []ProviderFetchLog
-	for rows.Next() {
-		var fetch ProviderFetchLog
-		var requestJSON, responseJSON, errorText sql.NullString
-		if err := rows.Scan(
-			&fetch.ID,
-			&fetch.RunID,
-			&fetch.Provider,
-			&fetch.FetchType,
-			&requestJSON,
-			&responseJSON,
-			&errorText,
-			&fetch.DurationMs,
-			&fetch.OrderCount,
-			&fetch.TransactionCount,
-			&fetch.CreatedAt,
-		); err != nil {
-			return nil, err
-		}
-		if requestJSON.Valid {
-			fetch.RequestJSON = requestJSON.String
-		}
-		if responseJSON.Valid {
-			fetch.ResponseJSON = responseJSON.String
-		}
-		if errorText.Valid {
-			fetch.Error = errorText.String
-		}
-		fetches = append(fetches, fetch)
-	}
-	return fetches, rows.Err()
 }
 
 // ListOrders returns orders matching the given filters with pagination
@@ -1531,12 +1425,15 @@ func (s *Storage) SaveLedger(ledger *OrderLedger) error {
 		charge.OrderID = ledger.OrderID
 		charge.SyncRunID = ledger.SyncRunID
 
+		// Write 0 for retired match_confidence and split_count because those
+		// columns have no SQL DEFAULT and pre-change binaries scan them into
+		// non-nullable float64/int fields (rollback compatibility).
 		result, err := tx.Exec(`
 			INSERT INTO ledger_charges
 			(order_ledger_id, order_id, sync_run_id, charge_sequence,
 			 charge_amount, charge_type, payment_method, card_type, card_last_four,
-			 charged_at, monarch_transaction_id, is_matched, match_confidence, matched_at, split_count)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 charged_at, match_confidence, split_count)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
 		`,
 			charge.OrderLedgerID,
 			charge.OrderID,
@@ -1548,11 +1445,6 @@ func (s *Storage) SaveLedger(ledger *OrderLedger) error {
 			charge.CardType,
 			charge.CardLastFour,
 			nullTime(charge.ChargedAt),
-			nullString(charge.MonarchTransactionID),
-			charge.IsMatched,
-			charge.MatchConfidence,
-			nullTime(charge.MatchedAt),
-			charge.SplitCount,
 		)
 		if err != nil {
 			return fmt.Errorf("failed to insert charge: %w", err)
@@ -1842,123 +1734,12 @@ func (s *Storage) ListLedgers(filters LedgerFilters) (*LedgerListResult, error) 
 	}, nil
 }
 
-// UpdateChargeMatch updates a ledger charge's match status
-func (s *Storage) UpdateChargeMatch(chargeID int64, transactionID string, confidence float64, splitCount int) error {
-	query := `
-		UPDATE ledger_charges
-		SET monarch_transaction_id = ?,
-		    is_matched = 1,
-		    match_confidence = ?,
-		    matched_at = CURRENT_TIMESTAMP,
-		    split_count = ?
-		WHERE id = ?
-	`
-
-	_, err := s.db.Exec(query, transactionID, confidence, splitCount, chargeID)
-	return err
-}
-
-// GetUnmatchedCharges returns charges that haven't been matched to Monarch transactions
-func (s *Storage) GetUnmatchedCharges(provider string, limit int) ([]LedgerCharge, error) {
-	if limit <= 0 {
-		limit = 100
-	}
-
-	var query string
-	var args []interface{}
-
-	if provider != "" {
-		query = `
-			SELECT c.id, c.order_ledger_id, c.order_id, c.sync_run_id, c.charge_sequence,
-			       c.charge_amount, c.charge_type, c.payment_method, c.card_type, c.card_last_four,
-			       c.monarch_transaction_id, c.is_matched, c.match_confidence, c.matched_at, c.split_count
-			FROM ledger_charges c
-			JOIN order_ledgers l ON c.order_ledger_id = l.id
-			WHERE c.is_matched = 0
-			  AND c.charge_type = 'payment'
-			  AND l.provider = ?
-			ORDER BY l.fetched_at DESC
-			LIMIT ?
-		`
-		args = []interface{}{provider, limit}
-	} else {
-		query = `
-			SELECT c.id, c.order_ledger_id, c.order_id, c.sync_run_id, c.charge_sequence,
-			       c.charge_amount, c.charge_type, c.payment_method, c.card_type, c.card_last_four,
-			       c.monarch_transaction_id, c.is_matched, c.match_confidence, c.matched_at, c.split_count
-			FROM ledger_charges c
-			JOIN order_ledgers l ON c.order_ledger_id = l.id
-			WHERE c.is_matched = 0
-			  AND c.charge_type = 'payment'
-			ORDER BY l.fetched_at DESC
-			LIMIT ?
-		`
-		args = []interface{}{limit}
-	}
-
-	rows, err := s.db.Query(query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-
-	var charges []LedgerCharge
-	for rows.Next() {
-		var charge LedgerCharge
-		var syncRunID sql.NullInt64
-		var txID sql.NullString
-		var cardType, cardLastFour sql.NullString
-		var matchedAt sql.NullTime
-
-		err := rows.Scan(
-			&charge.ID,
-			&charge.OrderLedgerID,
-			&charge.OrderID,
-			&syncRunID,
-			&charge.ChargeSequence,
-			&charge.ChargeAmount,
-			&charge.ChargeType,
-			&charge.PaymentMethod,
-			&cardType,
-			&cardLastFour,
-			&txID,
-			&charge.IsMatched,
-			&charge.MatchConfidence,
-			&matchedAt,
-			&charge.SplitCount,
-		)
-		if err != nil {
-			return nil, err
-		}
-
-		if syncRunID.Valid {
-			charge.SyncRunID = syncRunID.Int64
-		}
-		if txID.Valid {
-			charge.MonarchTransactionID = txID.String
-		}
-		if cardType.Valid {
-			charge.CardType = cardType.String
-		}
-		if cardLastFour.Valid {
-			charge.CardLastFour = cardLastFour.String
-		}
-		if matchedAt.Valid {
-			charge.MatchedAt = matchedAt.Time
-		}
-
-		charges = append(charges, charge)
-	}
-
-	return charges, rows.Err()
-}
-
 // getChargesForLedger retrieves all charges for a ledger
 func (s *Storage) getChargesForLedger(ledgerID int64) ([]LedgerCharge, error) {
 	query := `
 		SELECT id, order_ledger_id, order_id, sync_run_id, charge_sequence,
 		       charge_amount, charge_type, payment_method, card_type, card_last_four,
-		       charged_at, monarch_transaction_id, is_matched, match_confidence, matched_at, split_count
+		       charged_at
 		FROM ledger_charges
 		WHERE order_ledger_id = ?
 		ORDER BY charge_sequence
@@ -1974,9 +1755,8 @@ func (s *Storage) getChargesForLedger(ledgerID int64) ([]LedgerCharge, error) {
 	for rows.Next() {
 		var charge LedgerCharge
 		var syncRunID sql.NullInt64
-		var txID sql.NullString
 		var cardType, cardLastFour sql.NullString
-		var chargedAt, matchedAt sql.NullTime
+		var chargedAt sql.NullTime
 
 		err := rows.Scan(
 			&charge.ID,
@@ -1990,11 +1770,6 @@ func (s *Storage) getChargesForLedger(ledgerID int64) ([]LedgerCharge, error) {
 			&cardType,
 			&cardLastFour,
 			&chargedAt,
-			&txID,
-			&charge.IsMatched,
-			&charge.MatchConfidence,
-			&matchedAt,
-			&charge.SplitCount,
 		)
 		if err != nil {
 			return nil, err
@@ -2002,9 +1777,6 @@ func (s *Storage) getChargesForLedger(ledgerID int64) ([]LedgerCharge, error) {
 
 		if syncRunID.Valid {
 			charge.SyncRunID = syncRunID.Int64
-		}
-		if txID.Valid {
-			charge.MonarchTransactionID = txID.String
 		}
 		if cardType.Valid {
 			charge.CardType = cardType.String
@@ -2014,9 +1786,6 @@ func (s *Storage) getChargesForLedger(ledgerID int64) ([]LedgerCharge, error) {
 		}
 		if chargedAt.Valid {
 			charge.ChargedAt = chargedAt.Time
-		}
-		if matchedAt.Valid {
-			charge.MatchedAt = matchedAt.Time
 		}
 
 		charges = append(charges, charge)

@@ -359,18 +359,18 @@ func TestStorage_OrderTransactions_MultipleRowsPerOrder(t *testing.T) {
 	require.NoError(t, err)
 	defer store.Close()
 
-	require.NoError(t, store.SaveOrderTransaction(&OrderTransaction{
-		OrderID:       "ORDER-TXNS",
-		TransactionID: "txn-parent",
-		Role:          "matched",
-		Amount:        -307.79,
-	}))
-	require.NoError(t, store.SaveOrderTransaction(&OrderTransaction{
-		OrderID:       "ORDER-TXNS",
-		TransactionID: "txn-child",
-		Role:          "reconciled",
-		Amount:        -127.64,
-		Notes:         "Groceries:\n- CANTALOUPE $6.99",
+	require.NoError(t, store.ReplaceOrderTransactions("ORDER-TXNS", []OrderTransaction{
+		{
+			TransactionID: "txn-parent",
+			Role:          "matched",
+			Amount:        -307.79,
+		},
+		{
+			TransactionID: "txn-child",
+			Role:          "reconciled",
+			Amount:        -127.64,
+			Notes:         "Groceries:\n- CANTALOUPE $6.99",
+		},
 	}))
 
 	txns, err := store.GetOrderTransactions("ORDER-TXNS")
@@ -405,8 +405,21 @@ func TestStorage_ProviderFetchLog_RoundTrip(t *testing.T) {
 	}
 	require.NoError(t, store.LogProviderFetch(fetch))
 
-	logs, err := store.GetProviderFetchesByRunID(runID)
+	rows, err := store.db.Query(
+		`SELECT provider, fetch_type, response_json, order_count, duration_ms
+		 FROM provider_fetches WHERE run_id = ? ORDER BY id ASC`,
+		runID,
+	)
 	require.NoError(t, err)
+	defer rows.Close()
+
+	var logs []ProviderFetchLog
+	for rows.Next() {
+		var entry ProviderFetchLog
+		require.NoError(t, rows.Scan(&entry.Provider, &entry.FetchType, &entry.ResponseJSON, &entry.OrderCount, &entry.DurationMs))
+		logs = append(logs, entry)
+	}
+	require.NoError(t, rows.Err())
 	require.Len(t, logs, 1)
 	assert.Equal(t, "Costco", logs[0].Provider)
 	assert.Equal(t, "orders", logs[0].FetchType)

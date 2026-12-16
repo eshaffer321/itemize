@@ -24,9 +24,6 @@ type OrderRepository interface {
 	// GetAttemptsByOrderID retrieves append-only attempts for an order.
 	GetAttemptsByOrderID(orderID string) ([]ProcessingAttempt, error)
 
-	// SaveOrderTransaction records a Monarch transaction associated with an order.
-	SaveOrderTransaction(txn *OrderTransaction) error
-
 	// ReplaceOrderTransactions records what an order owns after it was matched
 	// (again) and marks its earlier associations as superseded. Earlier refund
 	// credits are kept when txns has none.
@@ -159,14 +156,8 @@ type APICallRepository interface {
 	// GetAPICallsByOrderID retrieves all API calls for a specific order
 	GetAPICallsByOrderID(orderID string) ([]APICall, error)
 
-	// GetAPICallsByRunID retrieves all API calls for a specific sync run
-	GetAPICallsByRunID(runID int64) ([]APICall, error)
-
 	// LogProviderFetch logs an external provider/Monarch fetch snapshot.
 	LogProviderFetch(fetch *ProviderFetchLog) error
-
-	// GetProviderFetchesByRunID retrieves provider fetch logs for a sync run.
-	GetProviderFetchesByRunID(runID int64) ([]ProviderFetchLog, error)
 }
 
 // LedgerRepository handles order ledger storage and history
@@ -185,12 +176,6 @@ type LedgerRepository interface {
 
 	// ListLedgers returns ledgers matching the given filters with pagination
 	ListLedgers(filters LedgerFilters) (*LedgerListResult, error)
-
-	// UpdateChargeMatch updates a ledger charge's match status
-	UpdateChargeMatch(chargeID int64, transactionID string, confidence float64, splitCount int) error
-
-	// GetUnmatchedCharges returns charges that haven't been matched to Monarch transactions
-	GetUnmatchedCharges(provider string, limit int) ([]LedgerCharge, error)
 }
 
 // CategoryCacheRepository handles persistent item-to-category cache storage.

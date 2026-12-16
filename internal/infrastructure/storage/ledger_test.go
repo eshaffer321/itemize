@@ -102,6 +102,21 @@ func TestStorage_SaveLedger(t *testing.T) {
 		if charge.CardLastFour != "1234" {
 			t.Errorf("expected card last four '1234', got %q", charge.CardLastFour)
 		}
+
+		// Retired numeric columns stay non-NULL (0) so pre-change binaries
+		// scanning into bool/float64/int can still read rows written after upgrade.
+		var isMatched bool
+		var matchConfidence float64
+		var splitCount int
+		if err := s.db.QueryRow(
+			`SELECT is_matched, match_confidence, split_count FROM ledger_charges WHERE id = ?`,
+			charge.ID,
+		).Scan(&isMatched, &matchConfidence, &splitCount); err != nil {
+			t.Fatalf("failed scanning retired charge columns as non-null: %v", err)
+		}
+		if isMatched || matchConfidence != 0 || splitCount != 0 {
+			t.Errorf("expected retired columns (false, 0, 0), got (%v, %v, %d)", isMatched, matchConfidence, splitCount)
+		}
 	}
 }
 
@@ -270,7 +285,7 @@ func TestStorage_ListLedgers(t *testing.T) {
 		{"order-1", "walmart", LedgerStateCharged},
 		{"order-2", "walmart", LedgerStatePending},
 		{"order-3", "costco", LedgerStateCharged},
-		{"order-4", "amazon", LedgerStateRefunded},
+		{"order-4", "amazon", LedgerStatePartialRefund},
 	} {
 		ledger := &OrderLedger{
 			OrderID:     data.orderID,
@@ -424,138 +439,6 @@ func assertWalmartLedgerOrderIDs(t *testing.T, query string, result *LedgerListR
 	}
 }
 
-func TestStorage_UpdateChargeMatch(t *testing.T) {
-	// Create temp DB
-	tmpFile, err := os.CreateTemp("", "ledger_match_test_*.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Close()
-
-	s, err := NewStorage(tmpFile.Name())
-	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
-	}
-	defer s.Close()
-
-	// Save a ledger with charges
-	ledger := &OrderLedger{
-		OrderID:     "match-order",
-		Provider:    "walmart",
-		FetchedAt:   time.Now(),
-		LedgerState: LedgerStateCharged,
-		LedgerJSON:  `{}`,
-		Charges: []LedgerCharge{
-			{
-				ChargeSequence: 1,
-				ChargeAmount:   100.00,
-				ChargeType:     "payment",
-				PaymentMethod:  "CREDITCARD",
-			},
-		},
-	}
-	if err := s.SaveLedger(ledger); err != nil {
-		t.Fatalf("failed to save: %v", err)
-	}
-
-	// Get the charge ID
-	retrieved, _ := s.GetLatestLedger("match-order")
-	chargeID := retrieved.Charges[0].ID
-
-	// Update match
-	err = s.UpdateChargeMatch(chargeID, "monarch-tx-123", 0.95, 3)
-	if err != nil {
-		t.Fatalf("failed to update match: %v", err)
-	}
-
-	// Verify update
-	retrieved, _ = s.GetLatestLedger("match-order")
-	charge := retrieved.Charges[0]
-	if !charge.IsMatched {
-		t.Error("expected charge to be matched")
-	}
-	if charge.MonarchTransactionID != "monarch-tx-123" {
-		t.Errorf("expected monarch tx 'monarch-tx-123', got %q", charge.MonarchTransactionID)
-	}
-	if charge.MatchConfidence != 0.95 {
-		t.Errorf("expected confidence 0.95, got %f", charge.MatchConfidence)
-	}
-	if charge.SplitCount != 3 {
-		t.Errorf("expected split count 3, got %d", charge.SplitCount)
-	}
-}
-
-func TestStorage_GetUnmatchedCharges(t *testing.T) {
-	// Create temp DB
-	tmpFile, err := os.CreateTemp("", "ledger_unmatched_test_*.db")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.Remove(tmpFile.Name())
-	tmpFile.Close()
-
-	s, err := NewStorage(tmpFile.Name())
-	if err != nil {
-		t.Fatalf("failed to create storage: %v", err)
-	}
-	defer s.Close()
-
-	// Save ledgers with mixed matched/unmatched charges
-	ledger1 := &OrderLedger{
-		OrderID:     "unmatched-1",
-		Provider:    "walmart",
-		FetchedAt:   time.Now(),
-		LedgerState: LedgerStateCharged,
-		LedgerJSON:  `{}`,
-		Charges: []LedgerCharge{
-			{ChargeSequence: 1, ChargeAmount: 50.00, ChargeType: "payment", PaymentMethod: "CREDITCARD"},
-		},
-	}
-	if err := s.SaveLedger(ledger1); err != nil {
-		t.Fatalf("failed to save: %v", err)
-	}
-
-	ledger2 := &OrderLedger{
-		OrderID:     "unmatched-2",
-		Provider:    "costco",
-		FetchedAt:   time.Now(),
-		LedgerState: LedgerStateCharged,
-		LedgerJSON:  `{}`,
-		Charges: []LedgerCharge{
-			{ChargeSequence: 1, ChargeAmount: 75.00, ChargeType: "payment", PaymentMethod: "CREDITCARD"},
-		},
-	}
-	if err := s.SaveLedger(ledger2); err != nil {
-		t.Fatalf("failed to save: %v", err)
-	}
-
-	// Mark one as matched
-	retrieved, _ := s.GetLatestLedger("unmatched-1")
-	s.UpdateChargeMatch(retrieved.Charges[0].ID, "tx-matched", 1.0, 1)
-
-	// Get unmatched for all providers
-	unmatched, err := s.GetUnmatchedCharges("", 50)
-	if err != nil {
-		t.Fatalf("failed to get unmatched: %v", err)
-	}
-	if len(unmatched) != 1 {
-		t.Errorf("expected 1 unmatched charge, got %d", len(unmatched))
-	}
-	if len(unmatched) > 0 && unmatched[0].OrderID != "unmatched-2" {
-		t.Errorf("expected order 'unmatched-2', got %q", unmatched[0].OrderID)
-	}
-
-	// Get unmatched for specific provider
-	unmatched, err = s.GetUnmatchedCharges("walmart", 50)
-	if err != nil {
-		t.Fatalf("failed to get unmatched: %v", err)
-	}
-	if len(unmatched) != 0 {
-		t.Errorf("expected 0 unmatched walmart charges, got %d", len(unmatched))
-	}
-}
-
 func TestMockRepository_Ledger(t *testing.T) {
 	mock := NewMockRepository()
 
@@ -604,7 +487,7 @@ func TestMockRepository_Ledger(t *testing.T) {
 		OrderID:     "mock-order-1",
 		Provider:    "walmart",
 		FetchedAt:   time.Now(),
-		LedgerState: LedgerStateRefunded,
+		LedgerState: LedgerStatePartialRefund,
 		LedgerJSON:  `{"refund": true}`,
 	}
 	mock.SaveLedger(ledger2)

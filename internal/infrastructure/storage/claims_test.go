@@ -50,16 +50,18 @@ func TestTransactionClaims(t *testing.T) {
 			row := func(runID int64, orderID, txnID, role string) OrderTransaction {
 				return OrderTransaction{RunID: runID, OrderID: orderID, TransactionID: txnID, Role: role}
 			}
-			add := func(txn OrderTransaction) { require.NoError(t, repo.SaveOrderTransaction(&txn)) }
-
 			save("multi", "success", "m1")
-			add(row(realRun, "multi", "m1", "matched"))
-			add(row(0, "multi", "m3", "refund")) // run tracking failed
-			add(row(realRun, "multi", "m2", "refund"))
-			add(row(dryRun, "multi", "preview", "matched"))
+			require.NoError(t, repo.ReplaceOrderTransactions("multi", []OrderTransaction{
+				row(realRun, "multi", "m1", "matched"),
+				row(0, "multi", "m3", "refund"), // run tracking failed
+				row(realRun, "multi", "m2", "refund"),
+				row(dryRun, "multi", "preview", "matched"),
+			}))
 			save("pending", "provisional", "p1")
 			save("failed", "failed", "f1")
-			add(row(realRun, "failed", "f2", "matched"))
+			require.NoError(t, repo.ReplaceOrderTransactions("failed", []OrderTransaction{
+				row(realRun, "failed", "f2", "matched"),
+			}))
 			save("preview", "dry-run", "d1")
 			assert.Equal(t, []string{"m1", "m2/refund", "m3/refund"}, claimedBy(t, repo, "multi"))
 			assert.Equal(t, []string{"p1"}, claimedBy(t, repo, "pending"))
@@ -84,7 +86,9 @@ func TestTransactionClaims(t *testing.T) {
 			// The record names the main transaction. A row for another one is left
 			// over from a save that failed.
 			save("leftover", "success", "l2")
-			add(row(realRun, "leftover", "l1", "matched"))
+			require.NoError(t, repo.ReplaceOrderTransactions("leftover", []OrderTransaction{
+				row(realRun, "leftover", "l1", "matched"),
+			}))
 			assert.Equal(t, []string{"l2"}, claimedBy(t, repo, "leftover"))
 
 			// Undone and synced again: only the new match counts. History stays.
