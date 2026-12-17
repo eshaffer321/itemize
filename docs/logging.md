@@ -29,7 +29,7 @@ Examples:
 [ERROR] [storage] [20:42:15] Failed to save record error="database locked"
 ```
 
-Values containing spaces, tabs, or newlines (such as debug-level GraphQL queries) are quoted and escaped onto a single line.
+Values containing spaces, quotes, tabs, or newlines (such as debug-level GraphQL queries), as well as empty strings, are quoted and escaped onto a single line. Grouped attributes from `WithGroup` or `slog.Group` use dotted key prefixes (for example, `order.id=123`).
 
 ### JSON Format
 
@@ -122,7 +122,7 @@ Key pieces in `internal/infrastructure/logging/`:
 
 - `CLIOptions(cfg, verbose)` / `ServeOptions(cfg, verbose)` — build `Options` with independent console and file levels/formats.
 - `NewLoggerWithOptions(opts)` — tees console (`stderr` by default) and an optional uncolored file sink through `teeHandler`, sharing a single mutex-protected file descriptor per path (`CloseLogFile()` flushes and closes open handles at shutdown).
-- `MavenHandler` (`NewMavenHandler` / `NewPlainMavenHandler`) — custom `slog.Handler` with per-writer TTY + `NO_COLOR` detection, `[SYSTEM]` prefix extraction, `slog.LogValuer` resolution, and single-line escaping of multiline values.
+- `MavenHandler` (`NewMavenHandler` / `NewPlainMavenHandler`) — custom `slog.Handler` with per-writer TTY + `NO_COLOR` detection, `[SYSTEM]` prefix extraction, `slog.LogValuer` resolution, dotted group prefixes, and single-line quoting/escaping of values with spaces, quotes, or control characters.
 - `PromoteMessageToWarn(logger, substr)` — targeted handler wrapper used for `target-go` so long-running session-renewal waits remain visible at default CLI `WARN` verbosity.
 
 ## Best Practices

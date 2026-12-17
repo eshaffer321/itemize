@@ -283,3 +283,105 @@ func TestParseLevelAndWithGroupAndWithSystem(t *testing.T) {
 	assert.Equal(t, base, WithSystem(base, ""))
 	assert.Nil(t, PromoteMessageToWarn(nil, "x"))
 }
+
+func TestMavenHandlerQuotesSpacesAndSpecialChars(t *testing.T) {
+	var buf bytes.Buffer
+	handler := NewPlainMavenHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+
+	ts := time.Date(2026, 6, 20, 20, 42, 15, 0, time.UTC)
+	record := slog.NewRecord(ts, slog.LevelError, "Failed to save record", 0)
+	record.AddAttrs(
+		slog.String("error", "database locked"),
+		slog.String("note", `said "hi"`),
+		slog.String("empty", ""),
+		slog.String("plain", "ok"),
+	)
+
+	require.NoError(t, handler.WithAttrs([]slog.Attr{slog.String("system", "storage")}).Handle(context.Background(), record))
+
+	expected := "[ERROR] [storage] [20:42:15] Failed to save record error=\"database locked\" note=\"said \\\"hi\\\"\" empty=\"\" plain=ok\n"
+	assert.Equal(t, expected, buf.String())
+}
+
+type groupLogValuer struct{}
+
+func (groupLogValuer) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("kind", "resolved group"))
+}
+
+func TestMavenHandlerWithGroupAndInlineGroups(t *testing.T) {
+	var buf bytes.Buffer
+	handler := NewPlainMavenHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+
+	ts := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
+
+	// Ungrouped attr before WithGroup must stay unprefixed; grouped attr must be prefixed.
+	grouped := handler.
+		WithAttrs(nil).
+		WithAttrs([]slog.Attr{slog.String("id", "outer")}).
+		WithGroup("").
+		WithGroup("order").
+		WithAttrs([]slog.Attr{
+			slog.String("status", "pending"),
+			slog.String("system", "pos"),
+			slog.Group("ctx", slog.String("env", "prod")),
+		}).
+		WithGroup("item")
+
+	record := slog.NewRecord(ts, slog.LevelInfo, "record", 0)
+	record.AddAttrs(
+		slog.String("id", "inner"),
+		slog.Group("meta", slog.String("note", "two words")),
+		slog.Group("empty"),
+		slog.Group("", slog.String("inline", "yes")),
+		slog.Any("valuer", groupLogValuer{}),
+		slog.Attr{},
+	)
+
+	require.NoError(t, grouped.Handle(context.Background(), record))
+
+	expected := "[INFO] [12:00:00] record id=outer order.status=pending order.system=pos order.ctx.env=prod order.item.id=inner order.item.meta.note=\"two words\" order.item.inline=yes order.item.valuer.kind=\"resolved group\"\n"
+	assert.Equal(t, expected, buf.String())
+}
+
+func TestMavenHandlerWithAttrsInlineGroupPreservesSystem(t *testing.T) {
+	ts := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
+
+	render := func(withAttrs []slog.Attr) string {
+		var buf bytes.Buffer
+		h := NewPlainMavenHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}).WithAttrs(withAttrs)
+		record := slog.NewRecord(ts, slog.LevelInfo, "sync", 0)
+		require.NoError(t, h.Handle(context.Background(), record))
+		return buf.String()
+	}
+
+	direct := render([]slog.Attr{
+		slog.String("system", "sync"),
+		slog.String("id", "123"),
+	})
+	inlined := render([]slog.Attr{
+		slog.Group("", slog.String("system", "sync"), slog.String("id", "123")),
+		slog.Group("empty"),
+	})
+	assert.Equal(t, "[INFO] [sync] [12:00:00] sync id=123\n", direct)
+	assert.Equal(t, direct, inlined)
+
+	var groupedBuf bytes.Buffer
+	grouped := NewPlainMavenHandler(&groupedBuf, &slog.HandlerOptions{Level: slog.LevelDebug}).
+		WithGroup("order").
+		WithAttrs([]slog.Attr{slog.Group("", slog.String("system", "pos"))})
+	require.NoError(t, grouped.Handle(context.Background(), slog.NewRecord(ts, slog.LevelInfo, "sync", 0)))
+	assert.Equal(t, "[INFO] [12:00:00] sync order.system=pos\n", groupedBuf.String())
+
+	var namedGroupBuf bytes.Buffer
+	namedGroup := NewPlainMavenHandler(&namedGroupBuf, &slog.HandlerOptions{Level: slog.LevelDebug}).
+		WithAttrs([]slog.Attr{
+			slog.String("system", "storage"),
+			slog.Group("system", slog.String("id", "123")),
+			slog.Group("", slog.Group("system", slog.String("nested", "yes"))),
+			slog.Any("system", groupLogValuer{}),
+			slog.Group("system"),
+		})
+	require.NoError(t, namedGroup.Handle(context.Background(), slog.NewRecord(ts, slog.LevelInfo, "sync", 0)))
+	assert.Equal(t, "[INFO] [storage] [12:00:00] sync system.id=123 system.nested=yes system.kind=\"resolved group\"\n", namedGroupBuf.String())
+}

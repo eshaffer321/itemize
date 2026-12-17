@@ -22,6 +22,11 @@ const (
 	colorBold   = "\033[1m"
 )
 
+type prefixedAttr struct {
+	prefix string
+	attr   slog.Attr
+}
+
 // MavenHandler is a slog.Handler that formats logs in Maven-style:
 // [LEVEL] [SYSTEM] [HH:MM:SS] message key=value key=value
 type MavenHandler struct {
@@ -31,8 +36,8 @@ type MavenHandler struct {
 	system         string // e.g., "sync", "costco", "walmart"
 	showTimestamps bool
 	useColors      bool
-	groups         []string // For handling WithGroup
-	attrs          []slog.Attr
+	groupPrefix    string
+	attrs          []prefixedAttr
 }
 
 // NewMavenHandler creates a new Maven-style handler. Colors are enabled only
@@ -134,17 +139,13 @@ func (h *MavenHandler) Handle(_ context.Context, r slog.Record) error {
 	buf.WriteString(r.Message)
 
 	// Attributes from WithAttrs
-	for _, attr := range h.attrs {
-		if attr.Key != "system" { // Skip system attr, already shown in bracket
-			h.appendAttr(&buf, attr)
-		}
+	for _, pa := range h.attrs {
+		h.appendAttr(&buf, pa.prefix, pa.attr)
 	}
 
 	// Attributes from the log record
 	r.Attrs(func(a slog.Attr) bool {
-		if a.Key != "system" { // Skip system attr, already shown in bracket
-			h.appendAttr(&buf, a)
-		}
+		h.appendAttr(&buf, h.groupPrefix, a)
 		return true
 	})
 
@@ -154,34 +155,61 @@ func (h *MavenHandler) Handle(_ context.Context, r slog.Record) error {
 	return err
 }
 
-// appendAttr appends a key=value pair to the buffer, escaping multiline values
-// so single-line Maven records stay intact.
-func (h *MavenHandler) appendAttr(buf *strings.Builder, a slog.Attr) {
+// appendAttr appends a key=value pair to the buffer, prefixing grouped keys
+// and quoting values that would break single-line key=value parsing.
+func (h *MavenHandler) appendAttr(buf *strings.Builder, prefix string, a slog.Attr) {
 	a.Value = a.Value.Resolve()
+	if a.Equal(slog.Attr{}) {
+		return
+	}
+
+	if a.Value.Kind() == slog.KindGroup {
+		attrs := a.Value.Group()
+		groupPrefix := prefix
+		if a.Key != "" {
+			groupPrefix = joinGroupPrefix(prefix, a.Key)
+		}
+		for _, sub := range attrs {
+			h.appendAttr(buf, groupPrefix, sub)
+		}
+		return
+	}
+
+	if prefix == "" && a.Key == "system" {
+		return
+	}
+
 	buf.WriteString(" ")
-	buf.WriteString(a.Key)
+	buf.WriteString(joinGroupPrefix(prefix, a.Key))
 	buf.WriteString("=")
 	rendered := fmt.Sprint(a.Value.Any())
-	if strings.ContainsAny(rendered, "\n\r\t") {
+	if rendered == "" || strings.ContainsAny(rendered, " \t\n\r\"") {
 		buf.WriteString(strconv.Quote(rendered))
 		return
 	}
 	buf.WriteString(rendered)
 }
 
+func joinGroupPrefix(prefix, key string) string {
+	if prefix == "" {
+		return key
+	}
+	return prefix + "." + key
+}
+
 // WithAttrs returns a new handler with the given attributes added
 func (h *MavenHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	newAttrs := make([]slog.Attr, len(h.attrs)+len(attrs))
-	copy(newAttrs, h.attrs)
-	copy(newAttrs[len(h.attrs):], attrs)
-
-	// Extract "system" attribute if present
-	system := h.system
-	for _, attr := range attrs {
-		if attr.Key == "system" {
-			system = attr.Value.String()
-		}
+	if len(attrs) == 0 {
+		return h
 	}
+
+	newAttrs := make([]prefixedAttr, len(h.attrs), len(h.attrs)+len(attrs))
+	copy(newAttrs, h.attrs)
+
+	// Extract root-level "system" attribute for the [SYSTEM] bracket,
+	// expanding inline empty-key groups so With(slog.Group("", ...)) behaves
+	// identically to passing those attributes directly at root.
+	system, newAttrs := collectAttachedAttrs(attrs, h.groupPrefix, h.system, newAttrs)
 
 	return &MavenHandler{
 		w:              h.w,
@@ -190,18 +218,38 @@ func (h *MavenHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		system:         system,
 		showTimestamps: h.showTimestamps,
 		useColors:      h.useColors,
-		groups:         h.groups,
+		groupPrefix:    h.groupPrefix,
 		attrs:          newAttrs,
 	}
 }
 
+func collectAttachedAttrs(attrs []slog.Attr, prefix, system string, dst []prefixedAttr) (string, []prefixedAttr) {
+	for _, attr := range attrs {
+		if prefix == "" {
+			resolved := attr.Value.Resolve()
+			if resolved.Kind() == slog.KindGroup {
+				if attr.Key == "" {
+					system, dst = collectAttachedAttrs(resolved.Group(), prefix, system, dst)
+					continue
+				}
+			} else if attr.Key == "system" {
+				system = resolved.String()
+				continue
+			}
+		}
+		dst = append(dst, prefixedAttr{
+			prefix: prefix,
+			attr:   attr,
+		})
+	}
+	return system, dst
+}
+
 // WithGroup returns a new handler with the given group name added
 func (h *MavenHandler) WithGroup(name string) slog.Handler {
-	// For now, we'll just track groups but not use them in formatting
-	// Could be extended to show nested structure if needed
-	newGroups := make([]string, len(h.groups)+1)
-	copy(newGroups, h.groups)
-	newGroups[len(h.groups)] = name
+	if name == "" {
+		return h
+	}
 
 	return &MavenHandler{
 		w:              h.w,
@@ -210,7 +258,7 @@ func (h *MavenHandler) WithGroup(name string) slog.Handler {
 		system:         h.system,
 		showTimestamps: h.showTimestamps,
 		useColors:      h.useColors,
-		groups:         newGroups,
+		groupPrefix:    joinGroupPrefix(h.groupPrefix, name),
 		attrs:          h.attrs,
 	}
 }
