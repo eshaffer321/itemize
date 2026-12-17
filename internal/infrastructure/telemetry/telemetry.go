@@ -130,8 +130,7 @@ func Init() func() {
 			Environment:      environmentName(),
 			BeforeSend:       scrubEvent,
 			TracesSampleRate: 0,
-			// Explicitly opt out of attaching PII like IP addresses.
-			SendDefaultPII: false,
+			// A nil DataCollection retains the SDK default of not collecting default PII.
 		})
 		if err == nil {
 			sentryOK = true
@@ -435,21 +434,14 @@ func scrubEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 	event.ServerName = ""
 	delete(event.Contexts, "graphql")
 
-	// Layer 2: scrub Extras — drop any string value containing tokens, cookies, headers, emails, or paths.
-	for k, v := range event.Extra {
-		if s, ok := v.(string); ok && hasSensitiveValue(s) {
-			delete(event.Extra, k)
-		}
-	}
-
-	// Layer 3: scrub Tags — same rule.
+	// Layer 2: scrub tags that may contain sensitive values.
 	for k, v := range event.Tags {
 		if hasSensitiveValue(v) {
 			delete(event.Tags, k)
 		}
 	}
 
-	// Layer 4: scrub message, exception values, and stacktrace frame paths.
+	// Layer 3: scrub message, exception values, and stacktrace frame paths.
 	if event.Message != "" {
 		event.Message = scrubText(event.Message)
 	}
@@ -460,7 +452,7 @@ func scrubEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 		}
 	}
 
-	// Layer 5: wipe breadcrumb data — breadcrumbs can carry arbitrary key/value
+	// Layer 4: wipe breadcrumb data — breadcrumbs can carry arbitrary key/value
 	// pairs from anywhere in the call stack.
 	for i := range event.Breadcrumbs {
 		event.Breadcrumbs[i].Data = nil

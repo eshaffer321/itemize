@@ -34,22 +34,6 @@ func ownedErrorEvent(ev *sentry.Event) *sentry.Event {
 	return ev
 }
 
-func TestScrubEvent_StripsTokenLikeExtras(t *testing.T) {
-	event := ownedErrorEvent(&sentry.Event{
-		Extra: map[string]interface{}{
-			"api_key":   "sk-abc123def456ghi789jkl012mno345p", // looks like a token
-			"processed": 3,                                    // safe int
-			"provider":  "walmart",                            // safe short string
-		},
-	})
-
-	result := scrubEvent(event, nil)
-	require.NotNil(t, result)
-	assert.NotContains(t, result.Extra, "api_key", "token-like string should be stripped from extras")
-	assert.Equal(t, 3, result.Extra["processed"], "safe int should be preserved")
-	assert.Equal(t, "walmart", result.Extra["provider"], "safe short string should be preserved")
-}
-
 func TestScrubEvent_StripsTokenLikeTags(t *testing.T) {
 	event := ownedErrorEvent(&sentry.Event{
 		Tags: map[string]string{
@@ -107,34 +91,17 @@ func TestScrubEvent_ClearsUserAndRequest(t *testing.T) {
 	})
 }
 
-func TestScrubEvent_PreservesShortAlphanumericStrings(t *testing.T) {
-	event := ownedErrorEvent(&sentry.Event{
-		Extra: map[string]interface{}{
-			"dry_run":  "false",
-			"provider": "costco",
-			"stage":    "sync",
-		},
-	})
-
+func TestScrubEvent_TagLengthBoundary(t *testing.T) {
+	event := ownedErrorEvent(&sentry.Event{Tags: map[string]string{
+		"borderline": "abcdefghij1234567890",
+		"safe":       "abcdefghij123456789",
+		"provider":   "costco",
+	}})
 	result := scrubEvent(event, nil)
 	require.NotNil(t, result)
-	assert.Equal(t, "false", result.Extra["dry_run"])
-	assert.Equal(t, "costco", result.Extra["provider"])
-	assert.Equal(t, "sync", result.Extra["stage"])
-}
-
-func TestScrubEvent_StripsExactly20CharStrings(t *testing.T) {
-	event := ownedErrorEvent(&sentry.Event{
-		Extra: map[string]interface{}{
-			"borderline": "abcdefghij1234567890", // exactly 20 chars — should be stripped
-			"safe":       "abcdefghij123456789",  // 19 chars — should pass
-		},
-	})
-
-	result := scrubEvent(event, nil)
-	require.NotNil(t, result)
-	assert.NotContains(t, result.Extra, "borderline", "20-char alphanumeric string should be stripped")
-	assert.Contains(t, result.Extra, "safe", "19-char string should be preserved")
+	assert.NotContains(t, result.Tags, "borderline")
+	assert.Equal(t, "abcdefghij123456789", result.Tags["safe"])
+	assert.Equal(t, "costco", result.Tags["provider"])
 }
 
 func TestIsEnabled_RespectsOptOutEnvVars(t *testing.T) {
@@ -942,12 +909,6 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 			"path_tag":   "/Users/erick/cookies.json",
 			"header_tag": "Authorization: Bearer secret",
 		},
-		Extra: map[string]interface{}{
-			"safe_count":  3,
-			"safe_short":  "amazon",
-			"path_extra":  "~/.itemize/target/session-wife.json",
-			"email_extra": "owner: jane@example.com",
-		},
 		Exception: []sentry.Exception{
 			{
 				Type:  "Error",
@@ -978,11 +939,6 @@ func TestScrubEvent_RedactsPIIPathsEmailsOrderIDsAndHeaders(t *testing.T) {
 	assert.NotContains(t, result.Tags, "email_tag")
 	assert.NotContains(t, result.Tags, "path_tag")
 	assert.NotContains(t, result.Tags, "header_tag")
-
-	assert.Equal(t, 3, result.Extra["safe_count"])
-	assert.Equal(t, "amazon", result.Extra["safe_short"])
-	assert.NotContains(t, result.Extra, "path_extra")
-	assert.NotContains(t, result.Extra, "email_extra")
 
 	joined := result.Exception[0].Value + "\n" + result.Exception[1].Value + "\n" + result.Exception[2].Value + "\n" + result.Exception[3].Value
 	for _, sensitive := range []string{
@@ -1017,4 +973,27 @@ func TestScrubEvent_RedactsHomeDepotOrderIDs(t *testing.T) {
 		assert.NotContains(t, got, id)
 		assert.Contains(t, got, "not found")
 	}
+}
+
+func TestCaptureError_ScrubsSensitiveDataWithSentryScope(t *testing.T) {
+	transport, _, _, _ := setupTelemetryTestBackends(t)
+
+	sentry.WithScope(func(scope *sentry.Scope) {
+		scope.SetTag("leaked", "user@example.com")
+		scope.SetContext("graphql", sentry.Context{
+			"variables": map[string]any{"token": "secret-session-value"},
+		})
+		CaptureError(errors.New("operation failed for user@example.com at /Users/alice/private.json"), "walmart", "sync")
+	})
+
+	events := transport.Events()
+	require.Len(t, events, 1)
+	assert.Equal(t, "walmart", events[0].Tags["provider"])
+	assert.NotContains(t, events[0].Tags, "leaked")
+	assert.NotContains(t, events[0].Contexts, "graphql")
+	payload, err := json.Marshal(events[0])
+	require.NoError(t, err)
+	assert.NotContains(t, string(payload), "user@example.com")
+	assert.NotContains(t, string(payload), "/Users/alice")
+	assert.NotContains(t, string(payload), "secret-session-value")
 }
