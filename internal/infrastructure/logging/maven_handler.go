@@ -165,9 +165,6 @@ func (h *MavenHandler) appendAttr(buf *strings.Builder, prefix string, a slog.At
 
 	if a.Value.Kind() == slog.KindGroup {
 		attrs := a.Value.Group()
-		if len(attrs) == 0 {
-			return
-		}
 		groupPrefix := prefix
 		if a.Key != "" {
 			groupPrefix = joinGroupPrefix(prefix, a.Key)
@@ -209,18 +206,10 @@ func (h *MavenHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 	newAttrs := make([]prefixedAttr, len(h.attrs), len(h.attrs)+len(attrs))
 	copy(newAttrs, h.attrs)
 
-	// Extract root-level "system" attribute for the [SYSTEM] bracket.
-	system := h.system
-	for _, attr := range attrs {
-		if h.groupPrefix == "" && attr.Key == "system" {
-			system = attr.Value.Resolve().String()
-			continue
-		}
-		newAttrs = append(newAttrs, prefixedAttr{
-			prefix: h.groupPrefix,
-			attr:   attr,
-		})
-	}
+	// Extract root-level "system" attribute for the [SYSTEM] bracket,
+	// expanding inline empty-key groups so With(slog.Group("", ...)) behaves
+	// identically to passing those attributes directly at root.
+	system, newAttrs := collectAttachedAttrs(attrs, h.groupPrefix, h.system, newAttrs)
 
 	return &MavenHandler{
 		w:              h.w,
@@ -232,6 +221,28 @@ func (h *MavenHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 		groupPrefix:    h.groupPrefix,
 		attrs:          newAttrs,
 	}
+}
+
+func collectAttachedAttrs(attrs []slog.Attr, prefix, system string, dst []prefixedAttr) (string, []prefixedAttr) {
+	for _, attr := range attrs {
+		if prefix == "" {
+			if attr.Key == "" {
+				if resolved := attr.Value.Resolve(); resolved.Kind() == slog.KindGroup {
+					system, dst = collectAttachedAttrs(resolved.Group(), prefix, system, dst)
+					continue
+				}
+			}
+			if attr.Key == "system" {
+				system = attr.Value.Resolve().String()
+				continue
+			}
+		}
+		dst = append(dst, prefixedAttr{
+			prefix: prefix,
+			attr:   attr,
+		})
+	}
+	return system, dst
 }
 
 // WithGroup returns a new handler with the given group name added

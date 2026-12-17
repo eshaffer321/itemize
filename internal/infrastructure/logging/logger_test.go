@@ -343,3 +343,33 @@ func TestMavenHandlerWithGroupAndInlineGroups(t *testing.T) {
 	expected := "[INFO] [12:00:00] record id=outer order.status=pending order.system=pos order.ctx.env=prod order.item.id=inner order.item.meta.note=\"two words\" order.item.inline=yes order.item.valuer.kind=\"resolved group\"\n"
 	assert.Equal(t, expected, buf.String())
 }
+
+func TestMavenHandlerWithAttrsInlineGroupPreservesSystem(t *testing.T) {
+	ts := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
+
+	render := func(withAttrs []slog.Attr) string {
+		var buf bytes.Buffer
+		h := NewPlainMavenHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}).WithAttrs(withAttrs)
+		record := slog.NewRecord(ts, slog.LevelInfo, "sync", 0)
+		require.NoError(t, h.Handle(context.Background(), record))
+		return buf.String()
+	}
+
+	direct := render([]slog.Attr{
+		slog.String("system", "sync"),
+		slog.String("id", "123"),
+	})
+	inlined := render([]slog.Attr{
+		slog.Group("", slog.String("system", "sync"), slog.String("id", "123")),
+		slog.Group("empty"),
+	})
+	assert.Equal(t, "[INFO] [sync] [12:00:00] sync id=123\n", direct)
+	assert.Equal(t, direct, inlined)
+
+	var groupedBuf bytes.Buffer
+	grouped := NewPlainMavenHandler(&groupedBuf, &slog.HandlerOptions{Level: slog.LevelDebug}).
+		WithGroup("order").
+		WithAttrs([]slog.Attr{slog.Group("", slog.String("system", "pos"))})
+	require.NoError(t, grouped.Handle(context.Background(), slog.NewRecord(ts, slog.LevelInfo, "sync", 0)))
+	assert.Equal(t, "[INFO] [12:00:00] sync order.system=pos\n", groupedBuf.String())
+}
