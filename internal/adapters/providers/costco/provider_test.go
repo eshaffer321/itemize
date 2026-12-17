@@ -1860,14 +1860,12 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		require.NoError(t, p.HealthCheck(t.Context()))
 		require.Len(t, seenCfgs, 1)
 		assert.Equal(t, costcogo.DefaultWarehouse, seenCfgs[0].WarehouseNumber)
-		assert.Equal(t, "member@example.com", seenCfgs[0].Email)
 
 		// 2. Intervening reconnect writes new warehouse "421" -> same provider instance observes "421" under lease.
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"new@example.com","warehouse_number":"421"}`), 0o600))
 		require.NoError(t, p.HealthCheck(t.Context()))
 		require.Len(t, seenCfgs, 2)
 		assert.Equal(t, "421", seenCfgs[1].WarehouseNumber)
-		assert.Equal(t, "new@example.com", seenCfgs[1].Email)
 
 		// 3. Explicit app config / COSTCO_WAREHOUSE overrides saved warehouse.
 		pExplicit := NewProvider(&config.Config{

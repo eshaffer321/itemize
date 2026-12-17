@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-17: Costco email without tokens incorrectly appeared configured
+
+**Description** Costco discovery and provider setup treated an email address as sufficient credentials even though the Costco SDK authenticates with saved OAuth tokens. An email alone caused discovery to schedule a sync that could not authenticate.
+
+**Regression tests** `TestCostcoEmailWithoutTokensIsNotConfigured` verifies discovery and provider setup reject email-only configuration. The test failed before the fix.
+
+**Fix** Require saved ID or refresh tokens for Costco discovery and provider construction, while retaining errors for broken credential files.
+
+**Reference** [PR #334](https://github.com/eshaffer321/itemize/pull/334).
+
+---
+
 ### 2026-12-16: Costco receipts with unparseable dates fell back to today and could match wrong charges (issue #276)
 
 **Description** `convertReceipt` (`internal/adapters/providers/costco/provider.go`) tried parsing `TransactionDate` (`2006-01-02`) and then `TransactionDateTime` (`2006-01-02T15:04:05`), and when neither parsed it defaulted `receiptDate` to `time.Now()`. Because `matcher.Matcher` matches within ±5 days of `order.GetDate()`, any receipt whose date fields were both missing or malformed (for example, when `GetReceiptDetail` failed and the summary list receipt lacked `TransactionDateTime`) appeared to occur today and could match an unrelated same-amount Costco charge in Monarch. If it did not match, `report.go` and `unmatched.go` aged it from `order.GetDate()`, so it stayed `pending` on every run and never became stale.

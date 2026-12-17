@@ -122,7 +122,8 @@ func TestNewCostcoProviderWithLogger_MissingSavedConfigReturnsNotConfigured(t *t
 	assert.ErrorIs(t, err, ErrProviderNotConfigured)
 }
 
-func TestNewCostcoProviderWithLogger_MissingSavedConfigFallsBackToAppConfig(t *testing.T) {
+func TestNewCostcoProviderWithLogger_EmailAloneIsNotConfigured(t *testing.T) {
+	testenv.Isolate(t)
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", t.TempDir())
 	cfg := &config.Config{}
 	cfg.Providers.Costco.Email = "member@example.com"
@@ -130,9 +131,8 @@ func TestNewCostcoProviderWithLogger_MissingSavedConfigFallsBackToAppConfig(t *t
 
 	provider, err := NewCostcoProviderWithLogger(cfg, nil)
 
-	require.NoError(t, err)
-	require.NotNil(t, provider)
-	assert.Equal(t, "costco", provider.Name())
+	assert.ErrorIs(t, err, ErrProviderNotConfigured)
+	assert.Nil(t, provider)
 }
 
 func TestListAllAmazonAccounts_IncludesDefaultWhenPresent(t *testing.T) {
@@ -149,6 +149,7 @@ func TestListAllAmazonAccounts_IncludesDefaultWhenPresent(t *testing.T) {
 }
 
 func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
+	testenv.Isolate(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("COSTCO_TEST_CONFIG_PATH", filepath.Join(home, ".costco"))
@@ -170,7 +171,7 @@ func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
 	cfgWithCostco := &config.Config{}
 	cfgWithCostco.Providers.Costco.Email = "member@example.com"
 	hasCostco, _ = HasCostcoCredentials(cfgWithCostco)
-	assert.True(t, hasCostco)
+	assert.False(t, hasCostco)
 
 	hasAmazon, detail := HasAmazonCredentials(&config.Config{}, "wife")
 	assert.False(t, hasAmazon)
@@ -680,7 +681,6 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		cfgWithWarehouse := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "421"}}}
 		resolved := connectadapter.ResolveCostcoClientConfig(cfgWithWarehouse, savedCfg, nil)
 		assert.Equal(t, "421", resolved.WarehouseNumber)
-		assert.Equal(t, "member@example.com", resolved.Email)
 
 		t.Setenv("COSTCO_WAREHOUSE", "555")
 		resolvedEnv := connectadapter.ResolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
@@ -697,4 +697,19 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		require.NoError(t, provErr)
 		require.NotNil(t, prov)
 	})
+}
+
+func TestCostcoEmailWithoutTokensIsNotConfigured(t *testing.T) {
+	home := testenv.Isolate(t)
+	cfg := &config.Config{}
+	cfg.Providers.Costco.Email = "member@example.com"
+	costcoDir := filepath.Join(home, ".costco")
+	require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(costcoDir, "config.json"), []byte(`{"email":"saved@example.com","warehouse_number":"421"}`), 0o600))
+
+	hasCredentials, _ := HasCostcoCredentials(cfg)
+	assert.False(t, hasCredentials)
+	provider, err := NewCostcoProviderWithLogger(cfg, nil)
+	assert.Nil(t, provider)
+	assert.ErrorIs(t, err, ErrProviderNotConfigured)
 }

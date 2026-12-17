@@ -33,7 +33,7 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 	if st := inspectCostcoConfigPath(); st.broken {
 		return nil, st.err
 	}
-	savedConfig, err := InspectCostcoConfig()
+	_, err := InspectCostcoConfig()
 	if err != nil {
 		return nil, fmt.Errorf("failed to load Costco config: %w", err)
 	}
@@ -43,9 +43,8 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger) (provide
 	}
 
 	costcoLogger := logging.WithSystem(base, "costco")
-	costcoConfig := connectadapter.ResolveCostcoClientConfig(cfg, savedConfig, costcoLogger)
 	hasSavedTokens := tokens != nil && (tokens.IDToken != "" || tokens.RefreshToken != "")
-	if costcoConfig.Email == "" && !hasSavedTokens {
+	if !hasSavedTokens {
 		return nil, fmt.Errorf("costco: %w (~/.costco/tokens.json not found; run 'itemize connect costco')", ErrProviderNotConfigured)
 	}
 
@@ -270,7 +269,7 @@ func inspectCostcoConfigPath() snapshotFileState {
 // along with a diagnostic detail string when unconfigured. Broken token/config
 // paths (symlinks, non-regular entries, >4 MiB files) intentionally return true
 // so doctor and sync fail loudly with actionable remediation.
-func HasCostcoCredentials(cfg *config.Config) (bool, string) {
+func HasCostcoCredentials(_ *config.Config) (bool, string) {
 	tokState := inspectCostcoTokenPath()
 	if tokState.broken {
 		return true, tokState.detail
@@ -278,7 +277,7 @@ func HasCostcoCredentials(cfg *config.Config) (bool, string) {
 	if cfgState := inspectCostcoConfigPath(); cfgState.broken {
 		return true, cfgState.detail
 	}
-	savedConfig, err := InspectCostcoConfig()
+	_, err := InspectCostcoConfig()
 	if err != nil {
 		return true, fmt.Sprintf("invalid Costco config: %v", err)
 	}
@@ -290,12 +289,6 @@ func HasCostcoCredentials(cfg *config.Config) (bool, string) {
 	if tokens != nil && (tokens.IDToken != "" || tokens.RefreshToken != "") {
 		return true, "~/.costco/tokens.json"
 	}
-	if savedConfig != nil && strings.TrimSpace(savedConfig.Email) != "" {
-		return true, "~/.costco/config.json"
-	}
-	if cfg != nil && strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL")) != "" {
-		return true, "COSTCO_EMAIL"
-	}
 	if tokState.empty {
 		return false, tokState.detail
 	}
@@ -304,7 +297,7 @@ func HasCostcoCredentials(cfg *config.Config) (bool, string) {
 
 // InspectCostcoConfig loads saved Costco configuration from disk without
 // following symlinks or reading unbounded files.
-func InspectCostcoConfig() (*costcogo.StoredConfig, error) {
+func InspectCostcoConfig() (*connectadapter.CostcoStoredConfig, error) {
 	path, err := connectadapter.DefaultCostcoConfigPath()
 	if err != nil {
 		return nil, err

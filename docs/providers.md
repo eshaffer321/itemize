@@ -160,7 +160,7 @@ itemize costco -dry-run -days 14 -max 1
 ```
 
 > [!NOTE]
-> Do not set `COSTCO_EMAIL` or `providers.costco.email` unless `~/.costco/tokens.json` is already present. Setting an email without saved OAuth tokens marks Costco as configured during target discovery and causes syncs to fail on authentication.
+> Costco authentication requires saved OAuth tokens in `~/.costco/tokens.json`. An email address alone does not connect an account.
 
 ---
 
