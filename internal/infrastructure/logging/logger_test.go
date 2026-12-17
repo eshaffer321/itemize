@@ -372,4 +372,16 @@ func TestMavenHandlerWithAttrsInlineGroupPreservesSystem(t *testing.T) {
 		WithAttrs([]slog.Attr{slog.Group("", slog.String("system", "pos"))})
 	require.NoError(t, grouped.Handle(context.Background(), slog.NewRecord(ts, slog.LevelInfo, "sync", 0)))
 	assert.Equal(t, "[INFO] [12:00:00] sync order.system=pos\n", groupedBuf.String())
+
+	var namedGroupBuf bytes.Buffer
+	namedGroup := NewPlainMavenHandler(&namedGroupBuf, &slog.HandlerOptions{Level: slog.LevelDebug}).
+		WithAttrs([]slog.Attr{
+			slog.String("system", "storage"),
+			slog.Group("system", slog.String("id", "123")),
+			slog.Group("", slog.Group("system", slog.String("nested", "yes"))),
+			slog.Any("system", groupLogValuer{}),
+			slog.Group("system"),
+		})
+	require.NoError(t, namedGroup.Handle(context.Background(), slog.NewRecord(ts, slog.LevelInfo, "sync", 0)))
+	assert.Equal(t, "[INFO] [storage] [12:00:00] sync system.id=123 system.nested=yes system.kind=\"resolved group\"\n", namedGroupBuf.String())
 }

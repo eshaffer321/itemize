@@ -226,14 +226,14 @@ func (h *MavenHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
 func collectAttachedAttrs(attrs []slog.Attr, prefix, system string, dst []prefixedAttr) (string, []prefixedAttr) {
 	for _, attr := range attrs {
 		if prefix == "" {
-			if attr.Key == "" {
-				if resolved := attr.Value.Resolve(); resolved.Kind() == slog.KindGroup {
+			resolved := attr.Value.Resolve()
+			if resolved.Kind() == slog.KindGroup {
+				if attr.Key == "" {
 					system, dst = collectAttachedAttrs(resolved.Group(), prefix, system, dst)
 					continue
 				}
-			}
-			if attr.Key == "system" {
-				system = attr.Value.Resolve().String()
+			} else if attr.Key == "system" {
+				system = resolved.String()
 				continue
 			}
 		}
