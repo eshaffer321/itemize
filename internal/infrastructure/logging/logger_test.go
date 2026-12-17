@@ -283,3 +283,63 @@ func TestParseLevelAndWithGroupAndWithSystem(t *testing.T) {
 	assert.Equal(t, base, WithSystem(base, ""))
 	assert.Nil(t, PromoteMessageToWarn(nil, "x"))
 }
+
+func TestMavenHandlerQuotesSpacesAndSpecialChars(t *testing.T) {
+	var buf bytes.Buffer
+	handler := NewPlainMavenHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+
+	ts := time.Date(2026, 6, 20, 20, 42, 15, 0, time.UTC)
+	record := slog.NewRecord(ts, slog.LevelError, "Failed to save record", 0)
+	record.AddAttrs(
+		slog.String("error", "database locked"),
+		slog.String("note", `said "hi"`),
+		slog.String("empty", ""),
+		slog.String("plain", "ok"),
+	)
+
+	require.NoError(t, handler.WithAttrs([]slog.Attr{slog.String("system", "storage")}).Handle(context.Background(), record))
+
+	expected := "[ERROR] [storage] [20:42:15] Failed to save record error=\"database locked\" note=\"said \\\"hi\\\"\" empty=\"\" plain=ok\n"
+	assert.Equal(t, expected, buf.String())
+}
+
+type groupLogValuer struct{}
+
+func (groupLogValuer) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("kind", "resolved group"))
+}
+
+func TestMavenHandlerWithGroupAndInlineGroups(t *testing.T) {
+	var buf bytes.Buffer
+	handler := NewPlainMavenHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})
+
+	ts := time.Date(2026, 6, 20, 12, 0, 0, 0, time.UTC)
+
+	// Ungrouped attr before WithGroup must stay unprefixed; grouped attr must be prefixed.
+	grouped := handler.
+		WithAttrs(nil).
+		WithAttrs([]slog.Attr{slog.String("id", "outer")}).
+		WithGroup("").
+		WithGroup("order").
+		WithAttrs([]slog.Attr{
+			slog.String("status", "pending"),
+			slog.String("system", "pos"),
+			slog.Group("ctx", slog.String("env", "prod")),
+		}).
+		WithGroup("item")
+
+	record := slog.NewRecord(ts, slog.LevelInfo, "record", 0)
+	record.AddAttrs(
+		slog.String("id", "inner"),
+		slog.Group("meta", slog.String("note", "two words")),
+		slog.Group("empty"),
+		slog.Group("", slog.String("inline", "yes")),
+		slog.Any("valuer", groupLogValuer{}),
+		slog.Attr{},
+	)
+
+	require.NoError(t, grouped.Handle(context.Background(), record))
+
+	expected := "[INFO] [12:00:00] record id=outer order.status=pending order.system=pos order.ctx.env=prod order.item.id=inner order.item.meta.note=\"two words\" order.item.inline=yes order.item.valuer.kind=\"resolved group\"\n"
+	assert.Equal(t, expected, buf.String())
+}

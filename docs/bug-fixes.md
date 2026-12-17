@@ -24,6 +24,18 @@ Each bug fix entry should include:
 
 ---
 
+### 2026-12-16: Maven log handler dropped group prefixes and failed to quote values with spaces (issue #280)
+
+**Description** `MavenHandler.appendAttr` only quoted values containing `\n`, `\r`, or `\t`, leaving spaces, quotes, and empty strings unquoted (e.g., `error=database locked` instead of `error="database locked"` as documented in `docs/logging.md`), which made `key=value` log lines ambiguous to split. In addition, `MavenHandler.WithGroup` stored group names on the handler without applying them when formatting attributes, and `MavenHandler` did not expand `slog.KindGroup` values, so grouped and ungrouped attributes with the same key rendered identically.
+
+**Regression tests** `TestMavenHandlerQuotesSpacesAndSpecialChars` and `TestMavenHandlerWithGroupAndInlineGroups` (`internal/infrastructure/logging/logger_test.go`). Before the fix, `error="database locked"` rendered unquoted (`error=database locked`), `With("id", "outer").WithGroup("order")...Info("record", "id", "inner")` dropped the `order.` prefix (`id=outer ... id=inner`), and inline `slog.Group` values printed raw Go slice formatting (`meta=[note=two words]`).
+
+**Fix** Updated `MavenHandler.appendAttr` to quote empty strings and values containing spaces, quotes, tabs, carriage returns, or newlines with `strconv.Quote`. Replaced the unused `groups` slice on `MavenHandler` with `groupPrefix` tracking across `WithGroup` and `WithAttrs` (preserving `[SYSTEM]` extraction only for root-level `system` attributes) and added recursive `slog.KindGroup` expansion with dotted key prefixes (`order.id=inner`), skipping empty groups and empty `slog.Attr{}` values. Updated `docs/logging.md` to document dotted group prefixes.
+
+**Reference** [Issue #280](https://github.com/eshaffer321/itemize/issues/280).
+
+---
+
 ### 2026-12-16: Costco receipts with unparseable dates fell back to today and could match wrong charges (issue #276)
 
 **Description** `convertReceipt` (`internal/adapters/providers/costco/provider.go`) tried parsing `TransactionDate` (`2006-01-02`) and then `TransactionDateTime` (`2006-01-02T15:04:05`), and when neither parsed it defaulted `receiptDate` to `time.Now()`. Because `matcher.Matcher` matches within ±5 days of `order.GetDate()`, any receipt whose date fields were both missing or malformed (for example, when `GetReceiptDetail` failed and the summary list receipt lacked `TransactionDateTime`) appeared to occur today and could match an unrelated same-amount Costco charge in Monarch. If it did not match, `report.go` and `unmatched.go` aged it from `order.GetDate()`, so it stayed `pending` on every run and never became stale.
