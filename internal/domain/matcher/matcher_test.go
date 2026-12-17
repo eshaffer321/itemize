@@ -347,3 +347,52 @@ func TestMatcher_CostcoReturns(t *testing.T) {
 	assert.NotNil(t, result)
 	assert.Equal(t, "tx1", result.Transaction.ID)
 }
+
+func TestMatcher_ZeroDate_NoMatch(t *testing.T) {
+	m := NewMatcher(DefaultConfig())
+	today := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	t.Run("zero-dated order never matches dated transaction", func(t *testing.T) {
+		order := &mockOrder{id: "zero-order", total: 50.00}
+		txns := []*monarch.Transaction{makeTransaction("tx1", -50.00, today)}
+
+		res, err := m.FindMatch(order, txns, map[string]bool{})
+		require.NoError(t, err)
+		assert.Nil(t, res)
+
+		uniq, err := m.FindUniqueMatch(order, txns, map[string]bool{})
+		require.NoError(t, err)
+		assert.Nil(t, uniq)
+	})
+
+	t.Run("zero-dated order never matches zero-dated transaction", func(t *testing.T) {
+		order := &mockOrder{id: "zero-order", total: 50.00}
+		txns := []*monarch.Transaction{makeTransaction("tx-zero", -50.00, time.Time{})}
+
+		res, err := m.FindMatch(order, txns, map[string]bool{})
+		require.NoError(t, err)
+		assert.Nil(t, res)
+
+		uniq, err := m.FindUniqueMatch(order, txns, map[string]bool{})
+		require.NoError(t, err)
+		assert.Nil(t, uniq)
+	})
+
+	t.Run("dated order skips zero-dated transaction", func(t *testing.T) {
+		order := &mockOrder{id: "dated-order", date: today, total: 50.00}
+		txns := []*monarch.Transaction{
+			makeTransaction("tx-zero", -50.00, time.Time{}),
+			makeTransaction("tx-dated", -50.00, today.AddDate(0, 0, 1)),
+		}
+
+		res, err := m.FindMatch(order, txns, map[string]bool{})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.Equal(t, "tx-dated", res.Transaction.ID)
+
+		uniq, err := m.FindUniqueMatch(order, txns, map[string]bool{})
+		require.NoError(t, err)
+		require.NotNil(t, uniq)
+		assert.Equal(t, "tx-dated", uniq.Transaction.ID)
+	})
+}

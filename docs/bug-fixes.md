@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-16: Costco receipts with unparseable dates fell back to today and could match wrong charges (issue #276)
+
+**Description** `convertReceipt` (`internal/adapters/providers/costco/provider.go`) tried parsing `TransactionDate` (`2006-01-02`) and then `TransactionDateTime` (`2006-01-02T15:04:05`), and when neither parsed it defaulted `receiptDate` to `time.Now()`. Because `matcher.Matcher` matches within ±5 days of `order.GetDate()`, any receipt whose date fields were both missing or malformed (for example, when `GetReceiptDetail` failed and the summary list receipt lacked `TransactionDateTime`) appeared to occur today and could match an unrelated same-amount Costco charge in Monarch. If it did not match, `report.go` and `unmatched.go` aged it from `order.GetDate()`, so it stayed `pending` on every run and never became stale.
+
+**Regression tests** `TestConvertReceipt_UnparseableDateNeverMatchesTodayCharge`, `TestConvertReceipt_DateParsing`, `TestProvider_FetchReceipts_SkipsUnparseableDates`, and `TestProvider_GetOrderDetails_UnparseableDate` (`internal/adapters/providers/costco/provider_test.go`), plus `TestMatcher_ZeroDate_NoMatch` (`internal/domain/matcher/matcher_test.go`) and `TestFindSubsetByTotal_ZeroDate_NoMatch` (`internal/domain/matcher/subset_test.go`). Before the fix, unparseable or empty receipt dates returned `time.Now()`, matched a same-amount Costco transaction dated today, were emitted by `fetchReceipts`, and succeeded in `GetOrderDetails`; `matcher` also matched zero-dated orders against zero-dated transactions.
+
+**Fix** Extracted `parseReceiptDate` in `internal/adapters/providers/costco/provider.go` to keep the `TransactionDateTime` fallback and return `time.Time{}` when neither date parses. `fetchReceipts` now logs a warning naming the receipt (`receipt_id`, `transaction_date`, `transaction_date_time`, `receipt_total`) and skips it when `order.date.IsZero()`, and `GetOrderDetails` logs the same warning and returns `ErrUnparseableReceiptDate` (also guarding against a nil receipt detail). As defense in depth, `matcher.FindMatch`, `matcher.FindUniqueMatch`, and `matcher.findSubset` refuse zero-dated orders and skip zero-dated candidate transactions.
+
+**Reference** [Issue #276](https://github.com/eshaffer321/itemize/issues/276).
+
+---
+
 ### 2026-12-16: Costco auth failures triggered duplicate refresh attempts and relied on substring classification (issue #284)
 
 **Description** When Costco authentication failed during `FetchOrders`, `fetchOnlineOrders` returned `costcogo.ErrAuth` and recorded it in `PartialErrors`, then `FetchOrders` still called `fetchReceipts` using the same broken token before returning `errors.Join(onlineErr, receiptsErr)`. That wasted a second token-refresh attempt and printed the identical auth error twice. In addition, `sync.isProviderAuthFailure` relied on substring matching for Costco instead of `costcogo.ErrAuth`, and `telemetry.ClassifyErrorKindForProvider` checked `configMarkers` (such as `"not set"`) before typed provider auth sentinels, so a missing-token `*costcogo.AuthError` whose description contained a config marker was classified as `"config"` (exit `1`) instead of `"provider_auth"` (exit `3`).
