@@ -55,6 +55,12 @@ var (
 	errCostcoConfigMalformed  = errors.New("costco session config file is malformed")
 )
 
+// CostcoStoredConfig preserves the legacy email until disconnect removes it.
+type CostcoStoredConfig struct {
+	Email           string `json:"email"`
+	WarehouseNumber string `json:"warehouse_number"`
+}
+
 type costcoCapturedSession struct {
 	Tokens           *costcogo.StoredTokens
 	Email            string
@@ -212,7 +218,7 @@ func LoadCostcoTokens(path string) (*costcogo.StoredTokens, error) {
 // validates the opened regular file, and decodes ~/.costco/config.json without
 // a path-based reopen. Missing or zero-byte files return (nil, nil); broken
 // paths (symlink, non-regular, >4 MiB) return typed ErrCostcoConfig* sentinels.
-func LoadCostcoConfig(path string) (*costcogo.StoredConfig, error) {
+func LoadCostcoConfig(path string) (*CostcoStoredConfig, error) {
 	data, err := readSnapshotFile(path, costcoConfigInspectSpec())
 	if err != nil {
 		if errors.Is(err, ErrCostcoConfigNotFound) || errors.Is(err, ErrCostcoConfigEmpty) {
@@ -220,7 +226,7 @@ func LoadCostcoConfig(path string) (*costcogo.StoredConfig, error) {
 		}
 		return nil, err
 	}
-	var stored costcogo.StoredConfig
+	var stored CostcoStoredConfig
 	if err := json.Unmarshal(data, &stored); err != nil {
 		return nil, fmt.Errorf("parse Costco config file: %w: %w", errCostcoConfigMalformed, err)
 	}
@@ -568,7 +574,7 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 	}, nil
 }
 
-func needsCostcoConfigCleanup(saved *costcogo.StoredConfig) bool {
+func needsCostcoConfigCleanup(saved *CostcoStoredConfig) bool {
 	if saved == nil {
 		return false
 	}
@@ -732,7 +738,12 @@ func replaceCostcoCredentials(
 	}
 	resolvedEmail := strings.TrimSpace(email)
 	if resolvedEmail == "" {
-		resolvedEmail = ResolveCostcoClientConfig(cfg, existing, nil).Email
+		if existing != nil {
+			resolvedEmail = strings.TrimSpace(existing.Email)
+		}
+		if resolvedEmail == "" && cfg != nil {
+			resolvedEmail = strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL"))
+		}
 	}
 	resolvedWarehouse := strings.TrimSpace(warehouse)
 	if resolvedWarehouse == "" && existing != nil {
@@ -745,7 +756,7 @@ func replaceCostcoCredentials(
 	if err != nil {
 		return fmt.Errorf("encode Costco tokens: %w", err)
 	}
-	cfgData, err := encodeIndentedJSON(&costcogo.StoredConfig{
+	cfgData, err := encodeIndentedJSON(&CostcoStoredConfig{
 		Email:           resolvedEmail,
 		WarehouseNumber: resolvedWarehouse,
 	})
@@ -836,7 +847,7 @@ func replaceCostcoCredentials(
 	return nil
 }
 
-func loadExistingCostcoConfig(configPath string) (*costcogo.StoredConfig, error) {
+func loadExistingCostcoConfig(configPath string) (*CostcoStoredConfig, error) {
 	saved, err := LoadCostcoConfig(configPath)
 	if err != nil {
 		// Allow connect to repair a malformed regular config.json while
@@ -861,26 +872,20 @@ func explicitCostcoWarehouse(cfg *config.Config) string {
 // SDK settings from explicit config/env overrides and saved ~/.costco/config.json
 // metadata. It applies costco-go's DefaultWarehouse at runtime when neither
 // specifies a warehouse, without persisting that fallback to disk.
-func ResolveCostcoClientConfig(cfg *config.Config, saved *costcogo.StoredConfig, logger *slog.Logger) costcogo.Config {
+func ResolveCostcoClientConfig(cfg *config.Config, saved *CostcoStoredConfig, logger *slog.Logger) costcogo.Config {
 	if cfg == nil {
 		cfg = &config.Config{}
 	}
 	warehouse := explicitCostcoWarehouse(cfg)
-	var email string
 	if saved != nil {
-		email = strings.TrimSpace(saved.Email)
 		if warehouse == "" {
 			warehouse = strings.TrimSpace(saved.WarehouseNumber)
 		}
-	}
-	if email == "" {
-		email = strings.TrimSpace(cfg.GetAPIKey(cfg.Providers.Costco.Email, "COSTCO_EMAIL"))
 	}
 	if warehouse == "" {
 		warehouse = costcogo.DefaultWarehouse
 	}
 	return costcogo.Config{
-		Email:           email,
 		WarehouseNumber: warehouse,
 		Logger:          logger,
 	}

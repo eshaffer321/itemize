@@ -176,7 +176,7 @@ func TestCostcoConnector_BrowserConnect(t *testing.T) {
 		assert.Equal(t, expTime.Unix(), loadedTokens.TokenExpiry.Unix())
 		assert.True(t, loadedTokens.RefreshTokenExpiresAt.IsZero())
 
-		loadedCfg, err := costcogo.LoadConfig()
+		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
 		require.NoError(t, err)
 		require.NotNil(t, loadedCfg)
 		assert.Equal(t, "member@example.com", loadedCfg.Email)
@@ -200,7 +200,7 @@ func TestCostcoConnector_BrowserConnect(t *testing.T) {
 	})
 
 	t.Run("falls back to sessionStorage when localStorage lacks refresh token and prefers active account", func(t *testing.T) {
-		_ = setIsolatedCostcoDir(t)
+		costcoDir := setIsolatedCostcoDir(t)
 		fixedNow := time.Date(2026, 12, 15, 3, 15, 0, 0, time.UTC)
 		activeID := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(20 * time.Minute).Unix(), "emails": []string{"active@example.com"}})
 		staleID := makeTestJWT(t, map[string]any{"exp": fixedNow.Add(5 * time.Minute).Unix(), "email": "stale@example.com"})
@@ -241,7 +241,7 @@ func TestCostcoConnector_BrowserConnect(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, costcogo.DefaultWarehouse, summary.Details["warehouse"])
 
-		loadedCfg, err := costcogo.LoadConfig()
+		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
 		require.NoError(t, err)
 		assert.Equal(t, "active@example.com", loadedCfg.Email)
 	})
@@ -434,7 +434,7 @@ func TestCostcoConnector_PasteAndValidation(t *testing.T) {
 		assert.Equal(t, "rt-pasted", loadedTokens.RefreshToken)
 		assert.Equal(t, fixedNow.Add(7776000*time.Second), loadedTokens.RefreshTokenExpiresAt)
 
-		loadedCfg, err := costcogo.LoadConfig()
+		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
 		require.NoError(t, err)
 		assert.Equal(t, "new@example.com", loadedCfg.Email)
 		assert.Equal(t, "999", loadedCfg.WarehouseNumber)
@@ -632,7 +632,7 @@ func TestCostcoConnector_StatusDisconnectSecurityAndServiceCommitBarrier(t *test
 		require.NoError(t, err)
 		assert.NoFileExists(t, tokPath)
 		assert.FileExists(t, cfgPath)
-		savedCfg, err := costcogo.LoadConfig()
+		savedCfg, err := LoadCostcoConfig(cfgPath)
 		require.NoError(t, err)
 		require.NotNil(t, savedCfg)
 		assert.Empty(t, savedCfg.Email)
