@@ -1018,8 +1018,10 @@ func TestAPI_Integration_StatusDoctorProvidersCategories(t *testing.T) {
 	}
 	discover := func(*config.Config) (targets.Discovery, error) {
 		return targets.Discovery{
-			HasCostco:    true,
-			CostcoDetail: filepath.Join(fakeHome, ".costco", "tokens.json"),
+			CostcoAccounts: []string{""},
+			CostcoAccountHas: func(string) (bool, string) {
+				return true, filepath.Join(fakeHome, ".costco", "tokens.json")
+			},
 		}, nil
 	}
 	docDeps := doctor.Deps{
@@ -2479,7 +2481,7 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 		},
 	}, service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 		return targets.Discovery{
-			HasCostco:      true,
+			CostcoAccounts: []string{""},
 			HasWalmart:     true,
 			AmazonAccounts: []string{"personal", "wife"},
 		}, nil
@@ -3169,7 +3171,7 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 		}
 		discover := func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{
-				HasCostco:      true,
+				CostcoAccounts: []string{""},
 				AmazonAccounts: []string{"wife"},
 			}, nil
 		}

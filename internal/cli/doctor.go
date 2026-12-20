@@ -237,7 +237,7 @@ func checkConcreteProvider(
 ) doctor.ProviderOutcome {
 	switch target.Provider {
 	case targets.ProviderCostco:
-		return checkCostcoDoctor(ctx, cfg, offline, baseLogger)
+		return checkCostcoDoctor(ctx, cfg, target, offline, baseLogger)
 	case targets.ProviderWalmart:
 		return checkWalmartDoctor(ctx, cfg, offline, baseLogger)
 	case targets.ProviderAmazon:
@@ -254,8 +254,10 @@ func checkConcreteProvider(
 	}
 }
 
-func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
-	tokState := inspectCostcoTokenPath()
+func checkCostcoDoctor(ctx context.Context, cfg *config.Config, target targets.Target, offline bool, baseLogger *slog.Logger) doctor.ProviderOutcome {
+	account := target.Account
+	fixCmd := targets.FixCommand(targets.ProviderCostco, account, "")
+	tokState := inspectCostcoTokenPath(account)
 	if tokState.broken {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
@@ -263,39 +265,42 @@ func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, ba
 			Fix:    tokState.fix,
 		}
 	}
-	if cfgState := inspectCostcoConfigPath(); cfgState.broken {
+	if cfgState := inspectCostcoConfigPath(account); cfgState.broken {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: cfgState.detail,
 			Fix:    cfgState.fix,
 		}
 	}
-	if _, err := InspectCostcoConfig(); err != nil {
+	if _, err := InspectCostcoConfig(account); err != nil {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: fmt.Sprintf("failed to read Costco config: %v", err),
-			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+			Fix:    fixCmd,
 		}
 	}
-	tokens, err := InspectCostcoTokens()
+	tokens, err := InspectCostcoTokens(account)
 	if err != nil {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: fmt.Sprintf("failed to read Costco tokens: %v", err),
-			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+			Fix:    fixCmd,
 		}
 	}
 
 	if offline {
 		if tokens == nil || (tokens.IDToken == "" && tokens.RefreshToken == "") {
-			detail := "~/.costco/tokens.json not found"
-			if tokState.empty {
-				detail = tokState.detail
+			detail := tokState.detail
+			if detail == "" {
+				detail = "~/.costco/tokens.json not found"
+				if account != "" {
+					detail = fmt.Sprintf("~/.costco/accounts/%s/tokens.json not found", account)
+				}
 			}
 			return doctor.ProviderOutcome{
 				Status: doctor.StatusFail,
 				Detail: detail,
-				Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+				Fix:    fixCmd,
 			}
 		}
 		if !tokens.TokenExpiry.IsZero() && time.Until(tokens.TokenExpiry) > 0 {
@@ -313,27 +318,27 @@ func checkCostcoDoctor(ctx context.Context, cfg *config.Config, offline bool, ba
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusWarn,
 			Detail: "access token expired and no refresh token saved",
-			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+			Fix:    fixCmd,
 		}
 	}
 
-	provider, err := NewCostcoProviderWithLogger(cfg, baseLogger)
+	provider, err := NewCostcoProviderWithLogger(cfg, baseLogger, account)
 	if err != nil {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: cleanProviderError(targets.ProviderCostco, err),
-			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+			Fix:    costcoFixHintForError(account, err),
 		}
 	}
 	if err := provider.HealthCheck(ctx); err != nil {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusFail,
 			Detail: cleanProviderError(targets.ProviderCostco, err),
-			Fix:    targets.FixCommand(targets.ProviderCostco, "", ""),
+			Fix:    costcoFixHintForError(account, err),
 		}
 	}
 
-	if refreshed, err := InspectCostcoTokens(); err == nil && refreshed != nil && !refreshed.TokenExpiry.IsZero() && time.Until(refreshed.TokenExpiry) > 0 {
+	if refreshed, err := InspectCostcoTokens(account); err == nil && refreshed != nil && !refreshed.TokenExpiry.IsZero() && time.Until(refreshed.TokenExpiry) > 0 {
 		return doctor.ProviderOutcome{
 			Status: doctor.StatusOK,
 			Detail: fmt.Sprintf("valid · token expires in %s", formatFriendlyDuration(time.Until(refreshed.TokenExpiry))),

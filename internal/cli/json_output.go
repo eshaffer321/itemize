@@ -209,13 +209,14 @@ type CommandErrorJSONOutput struct {
 	Error     *StructuredError `json:"error"`
 }
 
-// AmazonAccountJSON represents one saved Amazon account in `-list-accounts -json`.
+// AmazonAccountJSON represents one saved provider account in `-list-accounts -json`.
 type AmazonAccountJSON struct {
 	Account string `json:"account"`
+	Legacy  bool   `json:"legacy,omitempty"`
 	Owner   string `json:"owner,omitempty"`
 }
 
-// AmazonListAccountsJSONOutput is the structured payload for `itemize amazon -list-accounts -json`.
+// AmazonListAccountsJSONOutput is the structured payload for `<provider> -list-accounts -json`.
 type AmazonListAccountsJSONOutput struct {
 	OK       bool                `json:"ok"`
 	Command  string              `json:"command"`

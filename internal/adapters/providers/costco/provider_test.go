@@ -259,14 +259,14 @@ func TestConvertReceipt_UnparseableDateNeverMatchesTodayCharge(t *testing.T) {
 
 func TestProvider_NewProvider(t *testing.T) {
 	// Test with nil logger
-	provider := NewProvider(nil, nil)
+	provider := NewProvider(nil, "", nil)
 	assert.NotNil(t, provider)
 	assert.NotNil(t, provider.logger)
 	assert.Equal(t, 3*time.Second, provider.rateLimit)
 
 	// Test with custom logger
 	customLogger := slog.Default().With(slog.String("test", "true"))
-	provider2 := NewProvider(&config.Config{}, customLogger)
+	provider2 := NewProvider(&config.Config{}, "", customLogger)
 	assert.NotNil(t, provider2)
 	assert.Equal(t, customLogger, provider2.logger)
 	assert.Equal(t, 3*time.Second, provider2.rateLimit)
@@ -1775,7 +1775,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		testenv.Isolate(t)
 		costcoDir := filepath.Join(t.TempDir(), ".costco")
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
-		p := NewProvider(nil, nil)
+		p := NewProvider(nil, "", nil)
 
 		err := p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenNotFound)
@@ -1790,7 +1790,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))
 		t.Setenv("COSTCO_TEST_CONFIG_PATH", costcoDir)
 		tokenPath := filepath.Join(costcoDir, "tokens.json")
-		p := NewProvider(nil, slog.Default())
+		p := NewProvider(nil, "", slog.Default())
 
 		_, err := p.FetchOrders(t.Context(), providers.FetchOptions{
 			StartDate: time.Now().AddDate(0, 0, -7),
@@ -1812,7 +1812,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		require.NoError(t, err)
 		defer lease.Release()
 
-		p := NewProvider(nil, slog.Default())
+		p := NewProvider(nil, "", slog.Default())
 		err = p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, procguard.ErrLocked)
 		_, err = p.GetOrderDetails(t.Context(), "21104839201948372610492")
@@ -1832,7 +1832,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		tokenPath := filepath.Join(costcoDir, "tokens.json")
 		require.NoError(t, os.Symlink(realFile, tokenPath))
 
-		p := NewProvider(nil, slog.Default())
+		p := NewProvider(nil, "", slog.Default())
 		err := p.HealthCheck(t.Context())
 		require.ErrorIs(t, err, connectadapter.ErrCostcoTokenSymlink)
 	})
@@ -1850,7 +1850,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com"}`), 0o600))
 
 		var seenCfgs []costcogo.Config
-		p := NewProvider(&config.Config{}, slog.Default())
+		p := NewProvider(&config.Config{}, "", slog.Default())
 		p.newSDKClient = func(cfg costcogo.Config) costcoClient {
 			seenCfgs = append(seenCfgs, cfg)
 			return &fakeCostcoClient{}
@@ -1870,7 +1870,7 @@ func TestProvider_TokenFileLeaseAndSafety(t *testing.T) {
 		// 3. Explicit app config / COSTCO_WAREHOUSE overrides saved warehouse.
 		pExplicit := NewProvider(&config.Config{
 			Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "333"}},
-		}, slog.Default())
+		}, "", slog.Default())
 		var explicitCfg costcogo.Config
 		pExplicit.newSDKClient = func(cfg costcogo.Config) costcoClient {
 			explicitCfg = cfg
@@ -2023,4 +2023,55 @@ func TestProvider_GetOrderDetails_UnparseableDate(t *testing.T) {
 	order, err = provider.GetOrderDetails(context.Background(), "21134300800682611201022")
 	require.Error(t, err)
 	assert.Nil(t, order)
+}
+
+func TestProvider_NewProvider_ConfigDirAndWarehouseIsolation(t *testing.T) {
+	home := testenv.Isolate(t)
+	baseDir := filepath.Join(home, ".costco")
+	partnerDir := filepath.Join(baseDir, "accounts", "partner")
+	require.NoError(t, os.MkdirAll(baseDir, 0o700))
+	require.NoError(t, os.MkdirAll(partnerDir, 0o700))
+
+	require.NoError(t, os.WriteFile(filepath.Join(baseDir, "tokens.json"), []byte(`{"id_token":"legacy-id","refresh_token":"legacy-rt"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(baseDir, "config.json"), []byte(`{"warehouse_number":"111"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(partnerDir, "tokens.json"), []byte(`{"id_token":"partner-id","refresh_token":"partner-rt"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(partnerDir, "config.json"), []byte(`{"warehouse_number":"222"}`), 0o600))
+
+	t.Setenv("COSTCO_WAREHOUSE", "999")
+	appCfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Costco: config.CostcoConfig{WarehouseNumber: "888"},
+		},
+	}
+
+	var legacySDKCfg, partnerSDKCfg costcogo.Config
+	legacyProv := NewProvider(appCfg, "", slog.New(slog.DiscardHandler))
+	legacyProv.newSDKClient = func(cfg costcogo.Config) costcoClient {
+		legacySDKCfg = cfg
+		return &fakeCostcoClient{}
+	}
+	require.NoError(t, legacyProv.HealthCheck(context.Background()))
+	assert.Equal(t, baseDir, legacySDKCfg.ConfigDir)
+	assert.Equal(t, "888", legacySDKCfg.WarehouseNumber, "unnamed default honors global warehouse override")
+
+	partnerProv := NewProvider(appCfg, "partner", slog.New(slog.DiscardHandler))
+	partnerProv.newSDKClient = func(cfg costcogo.Config) costcoClient {
+		partnerSDKCfg = cfg
+		return &fakeCostcoClient{}
+	}
+	require.NoError(t, partnerProv.HealthCheck(context.Background()))
+	assert.Equal(t, partnerDir, partnerSDKCfg.ConfigDir)
+	assert.Equal(t, "222", partnerSDKCfg.WarehouseNumber, "named account uses its own config.json and ignores global warehouse")
+
+	// Invalid account name fails loudly in openClient.
+	badProv := NewProvider(appCfg, "../evil", slog.New(slog.DiscardHandler))
+	err := badProv.HealthCheck(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid Costco account name")
+
+	// Missing named account emits account-scoped fix hint.
+	missingProv := NewProvider(appCfg, "absent", slog.New(slog.DiscardHandler))
+	err = missingProv.HealthCheck(context.Background())
+	require.ErrorIs(t, err, connectadapter.ErrCostcoTokenNotFound)
+	assert.Contains(t, err.Error(), "itemize connect costco -account absent")
 }

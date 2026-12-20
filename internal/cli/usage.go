@@ -59,9 +59,9 @@ Commands:
   auth [status|login|logout]
               Manage local AI provider credentials in the OS keyring or fallback file
   connect <target> [-account <name>] [-browser <path>] [-paste] [-timeout 5m] [-json]
-              Guided browser sign-in for Monarch, Amazon, or Walmart (pure-Go CDP, zero Playwright)
+              Guided browser sign-in for Monarch, Amazon, Walmart, or Costco (pure-Go CDP, zero Playwright)
   disconnect <target> [-account <name>] [-json]
-              Remove saved credentials for Monarch, Amazon, or Walmart
+              Remove saved credentials for Monarch, Amazon, Walmart, or Costco
   help        Print this usage (also: -h, -help, --help)
   version     Print version, commit, and build date (also: -version, --version)
 
@@ -103,10 +103,10 @@ Sync Flags:
   -exclude list    Skip targets on 'itemize sync' (e.g. walmart)
   -fail-fast       Stop 'itemize sync' on first target error
   -order-id string Process only this specific order ID (single-provider commands only)
-  -account string  Account name (amazon and target)
+  -account string  Account name (amazon, target, and costco)
   -cookie-file string
                   Explicit Amazon cookie file (amazon only)
-  -list-accounts   List saved Amazon cookie accounts and exit (amazon only)
+  -list-accounts   List saved accounts and exit (amazon and costco)
 
 Advanced Amazon Authentication:
   -import-browser-profile string
@@ -162,6 +162,8 @@ const envHelp = `Environment Variables:
   ITEMIZE_NO_TELEMETRY         Set to 1 to disable anonymous usage telemetry
 
 Provider-Specific Environment Variables:
+  COSTCO_ACCOUNT_NAME        Costco account name (optional; omit for legacy ~/.costco/)
+                             Run 'itemize connect costco -account <name>' first
   AMAZON_ACCOUNT_NAME        Amazon cookie account name (optional)
                              Run 'itemize connect amazon -account <name>' first
   AMAZON_COOKIE_FILE         Explicit amazon-go cookie file (optional)

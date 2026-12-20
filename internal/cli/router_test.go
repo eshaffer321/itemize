@@ -125,6 +125,10 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected ListAmazonAccounts call")
 			return nil, nil
 		},
+		ListCostcoAccounts: func() ([]string, error) {
+			t.Fatalf("unexpected ListCostcoAccounts call")
+			return nil, nil
+		},
 		RunAmazonSetup: func(_ context.Context, _ *config.Config, _ AmazonImportOptions) error {
 			t.Fatalf("unexpected RunAmazonSetup call")
 			return nil
@@ -220,6 +224,9 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 	}
 	if override.ListAmazonAccounts != nil {
 		deps.ListAmazonAccounts = override.ListAmazonAccounts
+	}
+	if override.ListCostcoAccounts != nil {
+		deps.ListCostcoAccounts = override.ListCostcoAccounts
 	}
 	if override.RunAmazonSetup != nil {
 		deps.RunAmazonSetup = override.RunAmazonSetup
@@ -978,11 +985,15 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 
 		code, _, stderr := runTestCLI(t, r, []string{"walmart", "-account", "foo"}, "")
 		assert.Equal(t, ExitCodeUsage, code)
-		assert.Contains(t, stderr, "-account is only supported for the amazon and target providers")
+		assert.Contains(t, stderr, "-account is only supported for the amazon, target, and costco providers")
 
-		code, _, stderr = runTestCLI(t, r, []string{"costco", "-account", "foo"}, "")
+		code, _, stderr = runTestCLI(t, r, []string{"homedepot", "-account", "foo"}, "")
 		assert.Equal(t, ExitCodeUsage, code)
-		assert.Contains(t, stderr, "-account is only supported for the amazon and target providers")
+		assert.Contains(t, stderr, "-account is only supported for the amazon, target, and costco providers")
+
+		code, _, stderr = runTestCLI(t, r, []string{"costco", "-account", "../evil"}, "")
+		assert.Equal(t, ExitCodeUsage, code)
+		assert.Contains(t, stderr, "Invalid Costco account name")
 
 		for _, provider := range []string{"walmart", "costco", "target"} {
 			code, _, stderr = runTestCLI(t, r, []string{provider, "unexpected"}, "")
@@ -1102,10 +1113,10 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 		assert.Equal(t, ExitCodeUsage, code)
 		assert.Contains(t, stderr, "-list-accounts does not accept account arguments")
 
-		// Non-amazon rejects -list-accounts on stdout with exit 2
+		// Single-account provider rejects -list-accounts on stdout with exit 2
 		code, stdout, _ = runTestCLI(t, rPop, []string{"walmart", "-list-accounts"}, "")
 		assert.Equal(t, ExitCodeUsage, code)
-		assert.Contains(t, stdout, "-list-accounts is only supported for the amazon provider")
+		assert.Contains(t, stdout, "-list-accounts is only supported for the amazon and costco providers")
 	})
 
 	t.Run("amazon -import-browser-profile and non-amazon rejection", func(t *testing.T) {
@@ -1834,7 +1845,7 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 			RunMultiSync: func(runCtx context.Context, cfg *config.Config, flags MultiSyncFlags, _ *slog.Logger, out io.Writer) (*sync.MultiRunResult, error) {
 				return RunMultiSyncWithDeps(runCtx, cfg, flags, nil, MultiSyncDeps{
 					Discover: func(_ *config.Config) (targets.Discovery, error) {
-						return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+						return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 					},
 					Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 						return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil

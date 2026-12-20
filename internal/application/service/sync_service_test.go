@@ -550,6 +550,9 @@ func TestSyncService_CleanupOldJobs_KeepsEndedJobUntilWorkerExits(t *testing.T) 
 func TestSyncService_MultiAccountForwardingAndProviderLevelLock(t *testing.T) {
 	t.Run("rejects account on single-account provider or invalid account characters", func(t *testing.T) {
 		svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
+			"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				return nil, errors.New("unused")
+			},
 			"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
 				return nil, errors.New("unused")
 			},
@@ -558,11 +561,18 @@ func TestSyncService_MultiAccountForwardingAndProviderLevelLock(t *testing.T) {
 			},
 		})
 		_, err := svc.StartSync(context.Background(), SyncRequest{
-			Provider: "costco",
+			Provider: "walmart",
 			Account:  "wife",
 		})
 		require.ErrorIs(t, err, ErrInvalidSyncRequest)
 		assert.Contains(t, err.Error(), "does not support account selection")
+
+		_, err = svc.StartSync(context.Background(), SyncRequest{
+			Provider: "costco",
+			Account:  "../evil",
+		})
+		require.ErrorIs(t, err, ErrInvalidSyncRequest)
+		assert.Contains(t, err.Error(), "invalid account name")
 
 		_, err = svc.StartSync(context.Background(), SyncRequest{
 			Provider: "amazon",
@@ -1753,7 +1763,7 @@ func intPtr(v int) *int { return &v }
 
 func TestSyncService_StartMultiSync_ValidationAndErrors(t *testing.T) {
 	disc := func(_ *config.Config) (targets.Discovery, error) {
-		return targets.Discovery{HasCostco: true}, nil
+		return targets.Discovery{CostcoAccounts: []string{""}}, nil
 	}
 	svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), map[string]ProviderFactory{
 		"costco": func(context.Context, *config.Config, string, bool) (providers.OrderProvider, error) {
@@ -1780,7 +1790,8 @@ func TestSyncService_StartMultiSync_ValidationAndErrors(t *testing.T) {
 		{"embedded comma exclude entry", MultiSyncRequest{Exclude: []string{"costco,walmart"}}},
 		{"unknown provider", MultiSyncRequest{Providers: []string{"unknown"}}},
 		{"core check disallowed", MultiSyncRequest{Providers: []string{"storage"}}},
-		{"unsupported account provider", MultiSyncRequest{Providers: []string{"costco:wife"}}},
+		{"unsupported account provider", MultiSyncRequest{Providers: []string{"walmart:wife"}}},
+		{"invalid costco account name", MultiSyncRequest{Providers: []string{"costco:../evil"}}},
 		{"invalid account name", MultiSyncRequest{Providers: []string{"amazon:../bad"}}},
 		{"all providers excluded -> zero runnable", MultiSyncRequest{Exclude: []string{"costco"}}},
 	}
@@ -1897,7 +1908,7 @@ func TestSyncService_StartMultiSync_MultiAccountAmazonDedupAndSharedDryRunClaims
 		},
 	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 		return targets.Discovery{
-			HasCostco:      true,
+			CostcoAccounts: []string{""},
 			AmazonAccounts: []string{"personal", "wife"},
 		}, nil
 	}))
@@ -1985,7 +1996,7 @@ func TestSyncService_StartMultiSync_PartialConflictRollback(t *testing.T) {
 			return nil, errors.New("stop costco")
 		},
 	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-		return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 	}))
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2034,7 +2045,7 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 				return nil, errors.New("unexpected factory call")
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 		}))
 
 		_, err = svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
@@ -2061,7 +2072,7 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 				return nil, errors.New("unexpected factory call")
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 		}))
 
 		_, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: false})
@@ -2090,7 +2101,7 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 				return nil, errors.New("unexpected amazon factory call")
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 		}))
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2150,7 +2161,7 @@ func TestSyncService_StartMultiSync_LiveProcguardCancelAndShutdown(t *testing.T)
 				return nil, ctx.Err()
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}}, nil
 		}))
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2251,7 +2262,7 @@ func TestSyncService_StartMultiSync_ConcurrentPollingUnderRaceAndPreflightVsPart
 				}, nil
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 		}))
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -2363,7 +2374,7 @@ func TestSyncService_StartMultiSync_ConcurrentPollingUnderRaceAndPreflightVsPart
 				return nil, nil
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}}, nil
 		}))
 
 		jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
@@ -2399,7 +2410,7 @@ func TestSyncService_StartMultiSync_ConcurrentPollingUnderRaceAndPreflightVsPart
 				return &syncTestProvider{name: "walmart", displayName: "Walmart"}, nil
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 		}))
 
 		// Default (FailFast=false): both targets run; costco fails with FixHint, walmart succeeds -> StatusCompleted.
@@ -2584,7 +2595,7 @@ func TestSyncService_AllocateJobIDMonotonicAndDisjointDryRunsNeverCollide(t *tes
 				return nil, ctx.Err()
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 		}))
 		t.Cleanup(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -2654,7 +2665,7 @@ func TestSyncService_StartMultiSync_PreservesFetchedOrderCountOnPostFetchFailure
 			}, nil
 		},
 	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-		return targets.Discovery{HasCostco: true}, nil
+		return targets.Discovery{CostcoAccounts: []string{""}}, nil
 	}))
 
 	jobID, err := svc.StartMultiSync(context.Background(), MultiSyncRequest{DryRun: true})
@@ -2745,7 +2756,7 @@ func TestSyncService_StartMultiSync_CancelledRequestContextRollsBackLocksAndRegi
 		var discoverCalled atomic.Bool
 		svc := NewSyncService(&config.Config{}, nil, nil, testLogger(), nil, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 			discoverCalled.Store(true)
-			return targets.Discovery{HasCostco: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}}, nil
 		}))
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -2769,7 +2780,7 @@ func TestSyncService_StartMultiSync_CancelledRequestContextRollsBackLocksAndRegi
 			},
 		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 			cancel()
-			return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 		}))
 
 		_, err := svc.StartMultiSync(ctx, MultiSyncRequest{DryRun: false})
@@ -2969,7 +2980,7 @@ func TestSyncService_StartMultiSync_CancelPreservesCompletedInFlightTargetAccoun
 			return &syncTestProvider{name: "walmart", displayName: "Walmart"}, nil
 		},
 	}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-		return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+		return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 	}))
 	// Registered after baseStore.Close() so LIFO cleanup releases the barrier and
 	// drains the worker before SQLite closes even on early assertion failure.
@@ -3262,7 +3273,7 @@ func TestSyncService_WithClientFactory(t *testing.T) {
 		Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, categorizer.NewMemoryCache()),
 	}
 	factoryErr = nil
-	discovery = targets.Discovery{HasCostco: true}
+	discovery = targets.Discovery{CostcoAccounts: []string{""}}
 	mu.Unlock()
 
 	jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", DryRun: true, NoCache: true})

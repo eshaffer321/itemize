@@ -130,7 +130,7 @@ func TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates(t *
 		MultiSyncDeps{
 			Discover: func(_ *config.Config) (targets.Discovery, error) {
 				return targets.Discovery{
-					HasCostco:      true,
+					CostcoAccounts: []string{""},
 					AmazonAccounts: []string{"personal", "wife"},
 				}, nil
 			},
@@ -139,7 +139,7 @@ func TestRunMultiSyncWithDeps_SharesUsedTransactionsPerProviderAndAggregates(t *
 			},
 			RunTarget: func(_ context.Context, target targets.Target, claims *sync.TransactionClaims) (*sync.Result, error) {
 				switch target.DisplayName {
-				case "Costco":
+				case "Costco (default)":
 					costcoClaims = claims
 					return &sync.Result{ProcessedCount: 1}, nil
 				case "Amazon (personal)":
@@ -180,7 +180,7 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 			nil,
 			MultiSyncDeps{
 				Discover: func(_ *config.Config) (targets.Discovery, error) {
-					return targets.Discovery{HasCostco: true}, nil
+					return targets.Discovery{CostcoAccounts: []string{""}}, nil
 				},
 				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
@@ -251,7 +251,7 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 			repo,
 			MultiSyncDeps{
 				Discover: func(_ *config.Config) (targets.Discovery, error) {
-					return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+					return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 				},
 				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
@@ -330,7 +330,7 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 			nil,
 			MultiSyncDeps{
 				Discover: func(_ *config.Config) (targets.Discovery, error) {
-					return targets.Discovery{HasCostco: true, HasWalmart: true}, nil
+					return targets.Discovery{CostcoAccounts: []string{""}, HasWalmart: true}, nil
 				},
 				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 					return sync.PreflightSummary{TotalCategories: 25, EligibleCategories: 20}, nil
@@ -374,7 +374,7 @@ func TestRunMultiSyncWithDeps_JSONOutput(t *testing.T) {
 			errRepo,
 			MultiSyncDeps{
 				Discover: func(_ *config.Config) (targets.Discovery, error) {
-					return targets.Discovery{HasCostco: true}, nil
+					return targets.Discovery{CostcoAccounts: []string{""}}, nil
 				},
 				Preflight: func(_ context.Context) (sync.PreflightSummary, error) {
 					return sync.PreflightSummary{TotalCategories: 10, EligibleCategories: 8}, nil

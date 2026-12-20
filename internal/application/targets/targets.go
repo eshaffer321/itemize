@@ -111,8 +111,8 @@ func (f Filter) IncludesAnyProvider() bool {
 // Discovery captures credential presence and saved multi-account names discovered
 // on disk prior to pure target resolution.
 type Discovery struct {
-	HasCostco        bool
-	CostcoDetail     string
+	CostcoAccounts   []string
+	CostcoAccountHas func(account string) (bool, string)
 	HasWalmart       bool
 	WalmartDetail    string
 	AmazonAccounts   []string
@@ -124,13 +124,19 @@ type Discovery struct {
 }
 
 // HasCredentials reports whether local credentials were discovered for provider.
-// For multi-account providers (Amazon, Target), each discovered account is
-// validated via AmazonAccountHas / TargetAccountHas when present so empty or
-// unreadable named credential files are not reported as configured.
+// For multi-account providers (Costco, Amazon, Target), each discovered account
+// is validated via CostcoAccountHas / AmazonAccountHas / TargetAccountHas when
+// present so empty or unreadable named credential files are not reported as
+// configured.
 func (d Discovery) HasCredentials(provider string) bool {
 	switch config.NormalizeProviderKey(provider) {
 	case ProviderCostco:
-		return d.HasCostco
+		for _, acct := range d.CostcoAccounts {
+			if ok, _ := checkCostcoAccount(d, acct); ok {
+				return true
+			}
+		}
+		return false
 	case ProviderWalmart:
 		return d.HasWalmart
 	case ProviderHomeDepot:
@@ -166,16 +172,12 @@ type Target struct {
 	UnconfiguredDetail string
 }
 
-// DisplayAccount returns the human-facing account label ("default" when Amazon's
-// unnamed default cookie file is used, "" for single-account providers).
+// DisplayAccount returns the human-facing account label ("default" when an
+// unnamed default credential path is used for a multi-account provider, "" for
+// single-account providers).
 func (t Target) DisplayAccount() string {
 	switch t.Provider {
-	case ProviderAmazon:
-		if t.Account == "" {
-			return "default"
-		}
-		return t.Account
-	case ProviderTarget:
+	case ProviderCostco, ProviderAmazon, ProviderTarget:
 		if t.Account == "" {
 			return "default"
 		}
@@ -278,7 +280,7 @@ func parseSpec(token string, allowCore bool) (Spec, error) {
 		}
 		return Spec{}, fmt.Errorf("unknown target %q (valid: %s)", namePart, valid)
 	}
-	if hasAccount && name != ProviderAmazon && name != ProviderTarget {
+	if hasAccount && !SupportsAccounts(name) {
 		return Spec{}, fmt.Errorf("provider %q does not support named accounts (%q)", name, token)
 	}
 	if hasAccount && !IsValidAccountName(accountPart) {
@@ -362,25 +364,48 @@ func Resolve(
 
 		switch provider {
 		case ProviderCostco:
-			detail := defaultDetail(disc.CostcoDetail, "~/.costco/tokens.json not found")
-			if !disc.HasCostco && !explicitProvider {
+			accounts, accountsExplicit, err := resolveCostcoAccounts(cfg, disc, explicitProvider, explicitAccounts)
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(accounts) == 0 {
 				skipped = append(skipped, SkippedTarget{
 					Provider:    provider,
 					DisplayName: ProviderTitle(provider),
 					Reason:      SkipNotConfigured,
-					Detail:      detail,
+					Detail:      "no saved Costco accounts in ~/.costco",
 				})
 				continue
 			}
-			runnable = append(runnable, Target{
-				Provider:           provider,
-				DisplayName:        ProviderTitle(provider),
-				LookbackDays:       lookbackDays,
-				MaxOrders:          maxOrders,
-				Explicit:           explicitProvider,
-				Configured:         disc.HasCostco,
-				UnconfiguredDetail: detailIfFalse(disc.HasCostco, detail),
-			})
+			hasDuplicateDefault := containsString(accounts, "") && containsString(accounts, "default")
+			for _, acct := range accounts {
+				displayName := FormatDisplayName(provider, acct)
+				if acct == "" && hasDuplicateDefault {
+					displayName = "Costco (~/.costco)"
+				}
+				if filter.excludesAccount(provider, acct, hasDuplicateDefault) {
+					if len(filter.Include) == 0 {
+						skipped = append(skipped, SkippedTarget{
+							Provider:    provider,
+							Account:     acct,
+							DisplayName: displayName,
+							Reason:      SkipExcluded,
+						})
+					}
+					continue
+				}
+				hasCreds, detail := checkCostcoAccount(disc, acct)
+				runnable = append(runnable, Target{
+					Provider:           provider,
+					Account:            acct,
+					DisplayName:        displayName,
+					LookbackDays:       lookbackDays,
+					MaxOrders:          maxOrders,
+					Explicit:           accountsExplicit,
+					Configured:         hasCreds,
+					UnconfiguredDetail: detailIfFalse(hasCreds, detail),
+				})
+			}
 
 		case ProviderWalmart:
 			detail := defaultDetail(disc.WalmartDetail, "~/.walmart-api/cookies.json not found")
@@ -445,7 +470,7 @@ func Resolve(
 				if acct == "" && hasDuplicateDefault {
 					displayName = "Amazon (cookies.json)"
 				}
-				if filter.excludesAccount(provider, acct) {
+				if filter.excludesAccount(provider, acct, hasDuplicateDefault) {
 					if len(filter.Include) == 0 {
 						skipped = append(skipped, SkippedTarget{
 							Provider:    provider,
@@ -484,7 +509,7 @@ func Resolve(
 				continue
 			}
 			for _, acct := range accounts {
-				if filter.excludesAccount(provider, acct) {
+				if filter.excludesAccount(provider, acct, false) {
 					if len(filter.Include) == 0 {
 						skipped = append(skipped, SkippedTarget{
 							Provider:    provider,
@@ -513,11 +538,45 @@ func Resolve(
 	return runnable, skipped, nil
 }
 
-func normalizeAmazonAccountAlias(acct string, disc Discovery) string {
-	if acct == "default" && !containsString(disc.AmazonAccounts, "default") && containsString(disc.AmazonAccounts, "") {
+func normalizeDefaultAccountAlias(acct string, discovered []string) string {
+	if acct == "default" && !containsString(discovered, "default") && containsString(discovered, "") {
 		return ""
 	}
 	return acct
+}
+
+func resolveCostcoAccounts(cfg *config.Config, disc Discovery, explicitProvider bool, explicitAccounts []string) ([]string, bool, error) {
+	if len(explicitAccounts) > 0 {
+		resolved := make([]string, 0, len(explicitAccounts))
+		for _, acct := range explicitAccounts {
+			resolved = appendUnique(resolved, normalizeDefaultAccountAlias(acct, disc.CostcoAccounts))
+		}
+		return resolved, true, nil
+	}
+
+	if cfgAccounts := cleanNonEmptyList(cfg.Providers.Costco.Accounts); len(cfgAccounts) > 0 {
+		if err := validateConfiguredAccounts(ProviderCostco, cfgAccounts); err != nil {
+			return nil, false, err
+		}
+		resolved := make([]string, 0, len(cfgAccounts))
+		for _, acct := range cfgAccounts {
+			resolved = appendUnique(resolved, normalizeDefaultAccountAlias(acct, disc.CostcoAccounts))
+		}
+		return resolved, true, nil
+	}
+	if acct := config.ResolveDefaultAccount(cfg, ProviderCostco, ""); acct != "" {
+		if err := validateConfiguredAccounts(ProviderCostco, []string{acct}); err != nil {
+			return nil, false, err
+		}
+		return []string{normalizeDefaultAccountAlias(acct, disc.CostcoAccounts)}, true, nil
+	}
+	if len(disc.CostcoAccounts) > 0 {
+		return dedupeStrings(disc.CostcoAccounts), explicitProvider, nil
+	}
+	if explicitProvider {
+		return []string{""}, true, nil
+	}
+	return nil, false, nil
 }
 
 func validateConfiguredAccounts(provider string, accounts []string) error {
@@ -533,7 +592,7 @@ func resolveAmazonAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 	if len(explicitAccounts) > 0 {
 		resolved := make([]string, 0, len(explicitAccounts))
 		for _, acct := range explicitAccounts {
-			resolved = appendUnique(resolved, normalizeAmazonAccountAlias(acct, disc))
+			resolved = appendUnique(resolved, normalizeDefaultAccountAlias(acct, disc.AmazonAccounts))
 		}
 		return resolved, true, nil
 	}
@@ -544,7 +603,7 @@ func resolveAmazonAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		}
 		resolved := make([]string, 0, len(cfgAccounts))
 		for _, acct := range cfgAccounts {
-			resolved = appendUnique(resolved, normalizeAmazonAccountAlias(acct, disc))
+			resolved = appendUnique(resolved, normalizeDefaultAccountAlias(acct, disc.AmazonAccounts))
 		}
 		return resolved, true, nil
 	}
@@ -552,7 +611,7 @@ func resolveAmazonAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		if err := validateConfiguredAccounts(ProviderAmazon, []string{acct}); err != nil {
 			return nil, false, err
 		}
-		return []string{normalizeAmazonAccountAlias(acct, disc)}, true, nil
+		return []string{normalizeDefaultAccountAlias(acct, disc.AmazonAccounts)}, true, nil
 	}
 	if cookieFile := strings.TrimSpace(cfg.Providers.Amazon.CookieFile); cookieFile != "" {
 		return []string{""}, true, nil
@@ -589,6 +648,19 @@ func resolveTargetAccounts(cfg *config.Config, disc Discovery, explicitProvider 
 		return []string{config.ResolveDefaultAccount(cfg, ProviderTarget, "")}, true, nil
 	}
 	return nil, false, nil
+}
+
+func checkCostcoAccount(disc Discovery, account string) (bool, string) {
+	if disc.CostcoAccountHas != nil {
+		return disc.CostcoAccountHas(account)
+	}
+	if containsString(disc.CostcoAccounts, account) {
+		return true, ""
+	}
+	if account == "" {
+		return false, "~/.costco/tokens.json not found"
+	}
+	return false, fmt.Sprintf("~/.costco/accounts/%s/tokens.json not found", account)
 }
 
 func checkAmazonAccount(disc Discovery, account string) (bool, string) {
@@ -651,7 +723,7 @@ func (f Filter) excludesWholeProvider(provider string) bool {
 	return false
 }
 
-func (f Filter) excludesAccount(provider, account string) bool {
+func (f Filter) excludesAccount(provider, account string, hasDuplicateDefault bool) bool {
 	for _, ex := range f.Exclude {
 		if ex.Name != provider {
 			continue
@@ -659,7 +731,10 @@ func (f Filter) excludesAccount(provider, account string) bool {
 		if !ex.HasAccount {
 			return true
 		}
-		if ex.Account == account || (provider == ProviderAmazon && account == "" && ex.Account == "default") {
+		if ex.Account == account {
+			return true
+		}
+		if !hasDuplicateDefault && (provider == ProviderAmazon || provider == ProviderCostco) && account == "" && ex.Account == "default" {
 			return true
 		}
 	}
@@ -669,7 +744,7 @@ func (f Filter) excludesAccount(provider, account string) bool {
 // SupportsAccounts reports whether provider supports multiple named accounts.
 func SupportsAccounts(provider string) bool {
 	switch config.NormalizeProviderKey(provider) {
-	case ProviderAmazon, ProviderTarget:
+	case ProviderCostco, ProviderAmazon, ProviderTarget:
 		return true
 	default:
 		return false
@@ -770,17 +845,11 @@ func ProviderTitle(provider string) string {
 }
 
 // FormatDisplayName formats a provider + optional account for human tables and headers
-// (e.g., "Costco", "Amazon (personal)", "Target (default)").
+// (e.g., "Costco (default)", "Amazon (personal)", "Target (default)").
 func FormatDisplayName(provider, account string) string {
 	title := ProviderTitle(provider)
 	switch provider {
-	case ProviderAmazon:
-		acct := account
-		if acct == "" {
-			acct = "default"
-		}
-		return fmt.Sprintf("%s (%s)", title, acct)
-	case ProviderTarget:
+	case ProviderCostco, ProviderAmazon, ProviderTarget:
 		acct := account
 		if acct == "" {
 			acct = "default"
@@ -810,6 +879,9 @@ func FixCommand(provider, account, cookieFile string) string {
 		}
 		return fmt.Sprintf("itemize target set-session -account %s", acct)
 	case ProviderCostco:
+		if account != "" {
+			return fmt.Sprintf("itemize connect costco -account %s", account)
+		}
 		return "itemize connect costco"
 	case ProviderWalmart:
 		return "itemize connect walmart"

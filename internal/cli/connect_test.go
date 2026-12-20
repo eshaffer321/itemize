@@ -20,6 +20,7 @@ import (
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/telemetry"
@@ -610,16 +611,16 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		}
 		assert.Equal(t, connectadapter.TargetCostco, costcoDesc.Name)
 		assert.Equal(t, "Costco", costcoDesc.DisplayName)
-		assert.False(t, costcoDesc.SupportsAccounts)
+		assert.True(t, costcoDesc.SupportsAccounts)
 		assert.True(t, costcoDesc.SupportsPaste)
 
-		// -account is a usage error for costco (both browser and -paste).
+		// Invalid -account name (path traversal) is a usage error for costco.
 		err := RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
 			Service:    svc,
 			IsTerminal: func(io.Reader) bool { return false },
-		}, nil, []string{"costco", "-paste", "-account", "wife"}, strings.NewReader(`{"id_token":"a","refresh_token":"b"}`), io.Discard, io.Discard)
+		}, nil, []string{"costco", "-paste", "-account", "../evil"}, strings.NewReader(`{"id_token":"a","refresh_token":"b"}`), io.Discard, io.Discard)
 		require.Error(t, err)
-		assert.True(t, isUsageError(err))
+		assert.Contains(t, err.Error(), "invalid Costco account name")
 
 		// Human summary formats verified Costco expiry and safe dry-run next step.
 		exp := time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC)
@@ -643,7 +644,7 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"847"}`), 0o600))
 
-		okCreds, _ := HasCostcoCredentials(&config.Config{})
+		okCreds, _ := HasCostcoCredentials(&config.Config{}, "")
 		assert.True(t, okCreds)
 
 		var outDisc bytes.Buffer
@@ -657,20 +658,20 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		assert.NoFileExists(t, tokPath)
 		assert.NoFileExists(t, cfgPath)
 
-		okCreds, _ = HasCostcoCredentials(&config.Config{})
+		okCreds, _ = HasCostcoCredentials(&config.Config{}, "")
 		assert.False(t, okCreds)
 
 		// Offline doctor surfaces `itemize connect costco` when credentials are missing.
-		outcome := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+		outcome := checkCostcoDoctor(t.Context(), &config.Config{}, targets.Target{Provider: targets.ProviderCostco}, true, nil)
 		assert.Equal(t, "itemize connect costco", outcome.Fix)
 
 		// Custom warehouse preserved on disconnect leaves Costco cleanly unconfigured for sync/discovery.
 		require.NoError(t, os.WriteFile(tokPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"421"}`), 0o600))
 		require.NoError(t, RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, []string{"costco"}, io.Discard, io.Discard))
-		okCreds, _ = HasCostcoCredentials(&config.Config{})
+		okCreds, _ = HasCostcoCredentials(&config.Config{}, "")
 		assert.False(t, okCreds)
-		_, provErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+		_, provErr := NewCostcoProviderWithLogger(&config.Config{}, nil, "")
 		require.ErrorIs(t, provErr, ErrProviderNotConfigured)
 
 		// Symlinked Costco tokens.json stays discoverable so doctor/sync fail loudly with actionable fix hint.
@@ -679,11 +680,11 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 			require.NoError(t, os.WriteFile(targetFile, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
 			require.NoError(t, os.Symlink(targetFile, tokPath))
 
-			okSym, symDetail := HasCostcoCredentials(&config.Config{})
+			okSym, symDetail := HasCostcoCredentials(&config.Config{}, "")
 			assert.True(t, okSym)
 			assert.Contains(t, symDetail, "symlink")
 
-			symOutcome := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+			symOutcome := checkCostcoDoctor(t.Context(), &config.Config{}, targets.Target{Provider: targets.ProviderCostco}, true, nil)
 			assert.Equal(t, doctor.StatusFail, symOutcome.Status)
 			assert.Contains(t, symOutcome.Detail, "symlink")
 			assert.Contains(t, symOutcome.Fix, "remove or move")

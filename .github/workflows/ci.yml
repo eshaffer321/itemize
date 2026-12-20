@@ -128,6 +128,7 @@ jobs:
           AGY_CLI_MODEL: ci-canary-model
           AMAZON_ACCOUNT_NAME: ci-canary
           TARGET_ACCOUNT_NAME: ci-canary
+          COSTCO_ACCOUNT_NAME: ci-canary
           COSTCO_EMAIL: ci-canary@example.invalid
           ITEMIZE_TELEMETRY_DEV: "1"
         run: |

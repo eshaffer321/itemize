@@ -13,11 +13,20 @@ providers:
     enabled: true
     lookback_days: 14
     max_orders: 0
-    # Costco-specific settings (set via environment variables)
+    # Costco-specific settings (set via environment variables; email/warehouse apply only to unnamed default account)
     email: "${COSTCO_EMAIL}"
     warehouse_number: "${COSTCO_WAREHOUSE}"
-    # Optional Monarch transaction owner (saved to ~/.itemize/owners.yaml by `itemize owners set`):
+    account_name: "${COSTCO_ACCOUNT_NAME}"
+    # Optional explicit account list for `itemize sync` and `itemize doctor`
+    # (defaults to auto-discovering saved accounts under ~/.costco):
+    # accounts:
+    #   - default
+    #   - partner
+    # Optional Monarch transaction owners (saved to ~/.itemize/owners.yaml by `itemize owners set`):
     # owner: "Shared"
+    # account_owners:
+    #   default: "YourName"
+    #   partner: "partner@example.com"
 
   amazon:
     enabled: true

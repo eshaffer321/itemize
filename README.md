@@ -30,7 +30,7 @@ Fetched 2 orders · 38/41 Monarch categories eligible
 | Retailer | Purchases synced | Multi-charge & refunds | Multi-account (`-account`) | Setup |
 | :--- | :--- | :--- | :--- | :--- |
 | **Walmart** | Online, pickup/delivery (incl. driver tips), and linked in-store purchases | Consolidates multi-delivery charges; matches refunds | Single login | [Setup guide](docs/providers.md#walmart) |
-| **Costco** | Warehouse in-store receipts (incl. fuel and instant rebates) and online orders | Single receipt/order match | Single login | [Setup guide](docs/providers.md#costco) |
+| **Costco** | Warehouse in-store receipts (incl. fuel and instant rebates) and online orders | Single receipt/order match | Multiple named accounts | [Setup guide](docs/providers.md#costco) |
 | **Amazon** | Online orders | Consolidates multi-shipment charges; matches returns and refunds | Multiple named accounts | [Setup guide](docs/providers.md#amazon) |
 | **Target** | Online orders and Target Circle in-store receipts | Matches multi-shipment charges per invoice (`<order>`, `<order>-2`) | Multiple named accounts | [Setup guide](docs/providers.md#target) |
 | **Home Depot** | Online orders and in-store receipts | Single order/receipt match; matches refunds | Single login | [Setup guide](docs/providers.md#home-depot) |

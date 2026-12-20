@@ -33,19 +33,24 @@ import (
 
 func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
 	gotAccount := make(chan string, 1)
+	gotCostcoAccount := make(chan string, 1)
 	svc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
 		"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
 			gotAccount <- account
 			return nil, errors.New("intentional test stop")
 		},
-		"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+		"costco": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+			gotCostcoAccount <- account
+			return nil, errors.New("intentional test stop")
+		},
+		"walmart": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
 			return nil, errors.New("intentional test stop")
 		},
 	})
 	h := NewSyncHandler(svc)
 
-	t.Run("rejects account on costco or invalid account name with 400 Bad Request", func(t *testing.T) {
-		body := bytes.NewBufferString(`{"provider":"costco","account":"wife","dry_run":true}`)
+	t.Run("rejects account on walmart or invalid account name with 400 Bad Request", func(t *testing.T) {
+		body := bytes.NewBufferString(`{"provider":"walmart","account":"wife","dry_run":true}`)
 		req := httptest.NewRequest(http.MethodPost, "/api/sync", body)
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -59,6 +64,56 @@ func TestSyncHandler_StartAndStatusWithAccount(t *testing.T) {
 		rec2 := httptest.NewRecorder()
 		h.StartSync(rec2, req2)
 		assert.Equal(t, http.StatusBadRequest, rec2.Code)
+
+		badCostcoAcct := bytes.NewBufferString(`{"provider":"costco","account":"../evil","dry_run":true}`)
+		req3 := httptest.NewRequest(http.MethodPost, "/api/sync", badCostcoAcct)
+		req3.Header.Set("Content-Type", "application/json")
+		rec3 := httptest.NewRecorder()
+		h.StartSync(rec3, req3)
+		assert.Equal(t, http.StatusBadRequest, rec3.Code)
+	})
+
+	t.Run("accepts account on costco and forwards it to provider factory", func(t *testing.T) {
+		body := bytes.NewBufferString(`{"provider":"costco","account":"partner","dry_run":true,"lookback_days":7}`)
+		req := httptest.NewRequest(http.MethodPost, "/api/sync", body)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		h.StartSync(rec, req)
+		require.Equal(t, http.StatusAccepted, rec.Code)
+		var resp dto.StartSyncResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, "costco", resp.Provider)
+		assert.Equal(t, "partner", resp.Account)
+		assert.Equal(t, "partner", <-gotCostcoAccount)
+	})
+
+	t.Run("two simultaneous costco syncs across accounts hit per-provider 409 conflict", func(t *testing.T) {
+		started := make(chan string, 1)
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		lockSvc := service.NewSyncService(&config.Config{}, nil, nil, nil, map[string]service.ProviderFactory{
+			"costco": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				started <- account
+				<-release
+				return nil, errors.New("intentional test stop")
+			},
+		})
+		lockHandler := NewSyncHandler(lockSvc)
+
+		req1 := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"costco","account":"default","dry_run":true}`))
+		req1.Header.Set("Content-Type", "application/json")
+		rec1 := httptest.NewRecorder()
+		lockHandler.StartSync(rec1, req1)
+		require.Equal(t, http.StatusAccepted, rec1.Code)
+		assert.Equal(t, "default", <-started)
+
+		req2 := httptest.NewRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"costco","account":"partner","dry_run":true}`))
+		req2.Header.Set("Content-Type", "application/json")
+		rec2 := httptest.NewRecorder()
+		lockHandler.StartSync(rec2, req2)
+		assert.Equal(t, http.StatusConflict, rec2.Code)
 	})
 
 	t.Run("accepts account on amazon and returns it in start and status responses", func(t *testing.T) {
@@ -1128,7 +1183,7 @@ func TestSyncHandler_StartMultiSync_ValidationErrorsAndEmptyBody(t *testing.T) {
 			return nil, errors.New("intentional stop")
 		},
 	}, service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-		return targets.Discovery{HasCostco: true}, nil
+		return targets.Discovery{CostcoAccounts: []string{""}}, nil
 	}))
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -1241,7 +1296,7 @@ func TestSyncHandler_StartMultiSync_ValidationErrorsAndEmptyBody(t *testing.T) {
 	t.Run("returns 503 when service is shutting down", func(t *testing.T) {
 		shutSvc := service.NewSyncService(&config.Config{}, nil, nil, nil, nil,
 			service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
-				return targets.Discovery{HasCostco: true}, nil
+				return targets.Discovery{CostcoAccounts: []string{""}}, nil
 			}),
 		)
 		require.NoError(t, shutSvc.Shutdown(context.Background()))

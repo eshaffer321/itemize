@@ -498,7 +498,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 					return doctor.LLMStatus{}, clients.ErrNoLLMConfigured
 				},
 				Discover: func(_ *config.Config) (targets.Discovery, error) {
-					return targets.Discovery{HasCostco: true}, nil
+					return targets.Discovery{CostcoAccounts: []string{""}}, nil
 				},
 				CheckProvider: func(_ context.Context, _ *config.Config, _ targets.Target, _ bool) doctor.ProviderOutcome {
 					return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "tokens present"}
@@ -506,7 +506,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 			}
 		},
 		discoverTargets: func(_ *config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}}, nil
 		},
 		shutdownTimeout: 2 * time.Second,
 	}

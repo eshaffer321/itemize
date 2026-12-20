@@ -179,13 +179,16 @@ func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
 
 	// Invalid providers/accounts
 	validPath := filepath.Join(dir, "edge.yaml")
-	require.NoError(t, os.WriteFile(validPath, []byte("providers:\n  amazon: null\n  target: null\n"), 0600))
-	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "costco", Account: "personal", Owner: "Erick"}}))
+	require.NoError(t, os.WriteFile(validPath, []byte("providers:\n  amazon: null\n  target: null\n  costco: null\n"), 0600))
+	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "walmart", Account: "personal", Owner: "Erick"}}))
 	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "unknown", Owner: "Erick"}}))
 
-	// Null mapping nodes expand cleanly and target account_owners + clear missing key work
+	// Null mapping nodes expand cleanly and costco/target account_owners + clear missing key work
 	require.NoError(t, UpdateOwnersInFile(validPath, []OwnerUpdate{
 		{Provider: "amazon", Owner: "Shared"},
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "costco", Account: "partner", Owner: "Jane"},
+		{Provider: "costco", Account: "missing", Owner: ""},
 		{Provider: "target", Account: "default", Owner: "Erick"},
 		{Provider: "target", Account: "missing", Owner: ""},
 		{Provider: "amazon", Account: "missing", Owner: ""},
@@ -193,6 +196,8 @@ func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
 	cfg, err := Load(validPath)
 	require.NoError(t, err)
 	assert.Equal(t, "Shared", cfg.ResolveOwner("amazon", ""))
+	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", ""))
+	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", "partner"))
 	assert.Equal(t, "Erick", cfg.ResolveOwner("target", "default"))
 
 	// Overlay Walmart, Costco, Amazon.Owner, Target.Owner, and Target.AccountOwners

@@ -83,7 +83,7 @@ func TestProvidersHandler_List(t *testing.T) {
 		}
 
 		disc := targets.Discovery{
-			HasCostco:      true,
+			CostcoAccounts: []string{""},
 			HasWalmart:     true, // creds exist on disk even though disabled in config
 			AmazonAccounts: []string{"default"},
 			AmazonAccountHas: func(acct string) (bool, string) {
@@ -109,7 +109,7 @@ func TestProvidersHandler_List(t *testing.T) {
 		// Canonical targets.AllProviders order: costco, walmart, amazon (2 accounts), target, homedepot.
 		assert.Equal(t, "costco", resp.Providers[0].Provider)
 		assert.Equal(t, "costco", resp.Providers[0].Target)
-		assert.False(t, resp.Providers[0].SupportsAccounts)
+		assert.True(t, resp.Providers[0].SupportsAccounts)
 		assert.True(t, resp.Providers[0].Enabled)
 		assert.True(t, resp.Providers[0].Configured)
 		assert.Equal(t, "configured", resp.Providers[0].Status)
@@ -166,11 +166,14 @@ func TestProvidersHandler_List(t *testing.T) {
 		amzCookie := filepath.Join(fakeHome, ".amazon-go", "cookies.json")
 		cfg := &config.Config{
 			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{Accounts: []string{"partner"}},
 				Amazon: config.AmazonConfig{CookieFile: amzCookie},
 			},
 		}
 		disc := targets.Discovery{
-			CostcoDetail:  filepath.Join(fakeHome, ".costco", "tokens.json") + " unreadable: refresh_token=rt_secret123",
+			CostcoAccountHas: func(string) (bool, string) {
+				return false, filepath.Join(fakeHome, ".costco", "accounts", "partner", "tokens.json") + " unreadable: refresh_token=rt_secret123"
+			},
 			WalmartDetail: filepath.Join(fakeHome, ".walmart-api", "cookies.json") + " missing session_id=wmsecret456",
 			AmazonAccountHas: func(string) (bool, string) {
 				return false, amzCookie + " not found"
@@ -213,7 +216,7 @@ func TestProvidersHandler_List(t *testing.T) {
 			},
 		}
 		disc := targets.Discovery{
-			HasCostco:      true,
+			CostcoAccounts: []string{""},
 			HasWalmart:     false,
 			AmazonAccounts: []string{"wife"},
 			AmazonAccountHas: func(string) (bool, string) {

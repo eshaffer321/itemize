@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
@@ -104,7 +106,7 @@ func NewCostcoConnector(cfg *config.Config, logger *slog.Logger) *CostcoConnecto
 	return c
 }
 
-// DefaultCostcoDir returns the Costco credential directory (~/.costco),
+// DefaultCostcoDir returns the base Costco credential directory (~/.costco),
 // honoring COSTCO_TEST_CONFIG_PATH verbatim to match costco-go's path resolution.
 func DefaultCostcoDir() (string, error) {
 	if override := os.Getenv("COSTCO_TEST_CONFIG_PATH"); override != "" {
@@ -117,24 +119,127 @@ func DefaultCostcoDir() (string, error) {
 	return filepath.Join(homeDir, ".costco"), nil
 }
 
-// DefaultCostcoTokenPath returns the canonical Costco tokens path
-// (~/.costco/tokens.json).
-func DefaultCostcoTokenPath() (string, error) {
-	dir, err := DefaultCostcoDir()
+// CostcoDirForAccount returns the Costco credential directory for account:
+// legacy ~/.costco when account is empty, or ~/.costco/accounts/<account> for a
+// named account. Account names are validated via targets.IsValidAccountName to
+// prevent path traversal.
+func CostcoDirForAccount(account string) (string, error) {
+	acct := strings.TrimSpace(account)
+	if !targets.IsValidAccountName(acct) {
+		return "", fmt.Errorf("invalid Costco account name %q: use only letters, numbers, dashes, and underscores", acct)
+	}
+	base, err := DefaultCostcoDir()
+	if err != nil {
+		return "", err
+	}
+	if acct == "" {
+		return base, nil
+	}
+	return filepath.Join(base, "accounts", acct), nil
+}
+
+// CostcoTokenPathForAccount returns the canonical Costco tokens path for
+// account (~/.costco/tokens.json or ~/.costco/accounts/<account>/tokens.json).
+func CostcoTokenPathForAccount(account string) (string, error) {
+	dir, err := CostcoDirForAccount(account)
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, "tokens.json"), nil
 }
 
-// DefaultCostcoConfigPath returns the canonical Costco config path
-// (~/.costco/config.json).
-func DefaultCostcoConfigPath() (string, error) {
-	dir, err := DefaultCostcoDir()
+// CostcoConfigPathForAccount returns the canonical Costco config path for
+// account (~/.costco/config.json or ~/.costco/accounts/<account>/config.json).
+func CostcoConfigPathForAccount(account string) (string, error) {
+	dir, err := CostcoDirForAccount(account)
 	if err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, "config.json"), nil
+}
+
+// ListCostcoAccounts returns the sorted names of saved Costco named accounts
+// discovered under ~/.costco/accounts/<name>/. Accounts with broken or
+// malformed token/config files are included so doctor and sync surface loud
+// failures rather than silently skipping them.
+func ListCostcoAccounts() ([]string, error) {
+	base, err := DefaultCostcoDir()
+	if err != nil {
+		return nil, err
+	}
+	accountsDir := filepath.Join(base, "accounts")
+	entries, err := os.ReadDir(accountsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("failed to read Costco accounts directory: %w", err)
+	}
+
+	var accounts []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "" || !targets.IsValidAccountName(name) {
+			continue
+		}
+		if hasCostcoDirState(filepath.Join(accountsDir, name)) {
+			accounts = append(accounts, name)
+		}
+	}
+	sort.Strings(accounts)
+	return accounts, nil
+}
+
+// ListAllCostcoAccounts returns all discovered Costco accounts on disk:
+// "" first if the legacy ~/.costco/ directory has tokens or broken credential
+// files, followed by sorted named accounts from ~/.costco/accounts/<name>/.
+func ListAllCostcoAccounts() ([]string, error) {
+	base, err := DefaultCostcoDir()
+	if err != nil {
+		return nil, err
+	}
+	named, err := ListCostcoAccounts()
+	if err != nil {
+		return nil, err
+	}
+	var accounts []string
+	if hasCostcoDirState(base) {
+		accounts = append(accounts, "")
+	}
+	accounts = append(accounts, named...)
+	return accounts, nil
+}
+
+func hasCostcoDirState(dir string) bool {
+	tokPath := filepath.Join(dir, "tokens.json")
+	if _, err := InspectCostcoTokenFile(tokPath); err != nil {
+		if !errors.Is(err, ErrCostcoTokenNotFound) && !errors.Is(err, ErrCostcoTokenEmpty) {
+			return true
+		}
+	} else {
+		tokens, loadErr := LoadCostcoTokens(tokPath)
+		if loadErr != nil {
+			return true
+		}
+		if tokens != nil && (strings.TrimSpace(tokens.IDToken) != "" || strings.TrimSpace(tokens.RefreshToken) != "") {
+			return true
+		}
+	}
+
+	cfgPath := filepath.Join(dir, "config.json")
+	if _, err := InspectCostcoConfigFile(cfgPath); err != nil {
+		if !errors.Is(err, ErrCostcoConfigNotFound) && !errors.Is(err, ErrCostcoConfigEmpty) {
+			return true
+		}
+	} else {
+		if _, loadErr := LoadCostcoConfig(cfgPath); loadErr != nil {
+			return true
+		}
+	}
+	return false
 }
 
 // AcquireCostcoTokenLease acquires the shared cross-process advisory lease for
@@ -145,13 +250,15 @@ func AcquireCostcoTokenLease(tokenPath, operation string) (*procguard.Guard, err
 
 // AcquireCostcoTokenLeaseIfDirExists acquires the shared Costco token lease
 // only when tokenPath's parent directory already exists, returning
-// ErrCostcoTokenNotFound without creating missing directories otherwise.
-func AcquireCostcoTokenLeaseIfDirExists(tokenPath, operation string) (*procguard.Guard, error) {
+// ErrCostcoTokenNotFound with an account-aware remediation command without
+// creating missing directories otherwise.
+func AcquireCostcoTokenLeaseIfDirExists(tokenPath, account, operation string) (*procguard.Guard, error) {
+	fixCmd := targets.FixCommand(targets.ProviderCostco, strings.TrimSpace(account), "")
 	return acquireResourceLeaseIfDirExists(
 		TargetCostco,
 		tokenPath,
 		operation,
-		fmt.Errorf("%w (%s); run 'itemize connect costco'", ErrCostcoTokenNotFound, tokenPath),
+		fmt.Errorf("%w (%s); run '%s'", ErrCostcoTokenNotFound, tokenPath, fixCmd),
 	)
 }
 
@@ -244,34 +351,81 @@ func (c *CostcoConnector) Descriptor() appconnect.TargetDescriptor {
 	return appconnect.TargetDescriptor{
 		Name:             TargetCostco,
 		DisplayName:      "Costco",
-		SupportsAccounts: false,
+		SupportsAccounts: true,
 		SupportsPaste:    true,
 	}
 }
 
 func (c *CostcoConnector) NormalizeAccount(req appconnect.Request) (string, error) {
-	if strings.TrimSpace(req.Account) != "" {
-		return "", appconnect.ErrAccountUnsupported
+	acct := strings.TrimSpace(req.Account)
+	tokenPath, err := CostcoTokenPathForAccount(acct)
+	if err != nil {
+		return "", err
 	}
-	return "", nil
+	return "file:" + filepath.Clean(tokenPath), nil
 }
 
 func (c *CostcoConnector) Status(_ context.Context) (appconnect.TargetStatus, error) {
-	path, err := DefaultCostcoTokenPath()
+	base, err := DefaultCostcoDir()
 	if err != nil {
 		return appconnect.TargetStatus{}, err
 	}
-	stored, err := LoadCostcoTokens(path)
+
+	var (
+		accounts []string
+		earliest time.Time
+	)
+	seen := make(map[string]struct{})
+	addAccount := func(label string, exp time.Time) {
+		if _, dup := seen[label]; !dup {
+			seen[label] = struct{}{}
+			accounts = append(accounts, label)
+		}
+		if !exp.IsZero() && (earliest.IsZero() || exp.Before(earliest)) {
+			earliest = exp
+		}
+	}
+
+	legacyPath := filepath.Join(base, "tokens.json")
+	legacyStored, err := LoadCostcoTokens(legacyPath)
 	if err != nil {
 		return appconnect.TargetStatus{}, err
 	}
-	if stored == nil || (strings.TrimSpace(stored.IDToken) == "" && strings.TrimSpace(stored.RefreshToken) == "") {
+	if legacyStored != nil && (strings.TrimSpace(legacyStored.IDToken) != "" || strings.TrimSpace(legacyStored.RefreshToken) != "") {
+		addAccount("default", legacyStored.TokenExpiry)
+	}
+
+	accountsDir := filepath.Join(base, "accounts")
+	entries, readErr := os.ReadDir(accountsDir)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return appconnect.TargetStatus{}, fmt.Errorf("failed to read Costco accounts directory: %w", readErr)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == "" || !targets.IsValidAccountName(name) {
+			continue
+		}
+		stored, lErr := LoadCostcoTokens(filepath.Join(accountsDir, name, "tokens.json"))
+		if lErr != nil {
+			return appconnect.TargetStatus{}, lErr
+		}
+		if stored != nil && (strings.TrimSpace(stored.IDToken) != "" || strings.TrimSpace(stored.RefreshToken) != "") {
+			addAccount(name, stored.TokenExpiry)
+		}
+	}
+
+	sort.Strings(accounts)
+	if len(accounts) == 0 {
 		return appconnect.TargetStatus{Connected: false, Source: "file"}, nil
 	}
 	return appconnect.TargetStatus{
 		Connected: true,
+		Accounts:  accounts,
 		Source:    "file",
-		ExpiresAt: stored.TokenExpiry,
+		ExpiresAt: earliest,
 	}, nil
 }
 
@@ -302,22 +456,27 @@ func (c *CostcoConnector) connectPaste(
 		return nil, err
 	}
 
-	tokenPath, err := DefaultCostcoTokenPath()
+	account := strings.TrimSpace(req.Account)
+	tokenPath, err := CostcoTokenPathForAccount(account)
 	if err != nil {
 		return nil, err
 	}
-	configPath, err := DefaultCostcoConfigPath()
+	configPath, err := CostcoConfigPathForAccount(account)
 	if err != nil {
 		return nil, err
 	}
 
-	lease, err := AcquireCostcoTokenLease(tokenPath, "connect costco")
+	leaseOp := "connect costco"
+	if account != "" {
+		leaseOp = "connect costco:" + account
+	}
+	lease, err := AcquireCostcoTokenLease(tokenPath, leaseOp)
 	if err != nil {
 		return nil, err
 	}
 	defer lease.Release()
 
-	reqWarehouse, persistWarehouse, err := resolveCostcoWarehouse(configPath, c.cfg, "")
+	reqWarehouse, persistWarehouse, err := resolveCostcoWarehouseForAccount(configPath, c.cfg, account, "")
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +490,7 @@ func (c *CostcoConnector) connectPaste(
 
 	captured.RequestWarehouse = reqWarehouse
 	captured.Warehouse = persistWarehouse
-	return c.persistCostcoSession(tokenPath, configPath, captured, commit)
+	return c.persistCostcoSession(account, tokenPath, configPath, captured, commit)
 }
 
 func (c *CostcoConnector) connectBrowser(
@@ -340,23 +499,28 @@ func (c *CostcoConnector) connectBrowser(
 	emit func(state, msg string),
 	commit appconnect.CommitFunc,
 ) (summary *appconnect.ConnectionSummary, err error) {
-	tokenPath, err := DefaultCostcoTokenPath()
+	account := strings.TrimSpace(req.Account)
+	tokenPath, err := CostcoTokenPathForAccount(account)
 	if err != nil {
 		return nil, err
 	}
-	configPath, err := DefaultCostcoConfigPath()
+	configPath, err := CostcoConfigPathForAccount(account)
 	if err != nil {
 		return nil, err
 	}
 
-	lease, err := AcquireCostcoTokenLease(tokenPath, "connect costco")
+	leaseOp := "connect costco"
+	if account != "" {
+		leaseOp = "connect costco:" + account
+	}
+	lease, err := AcquireCostcoTokenLease(tokenPath, leaseOp)
 	if err != nil {
 		return nil, err
 	}
 	defer lease.Release()
 
 	// Fail fast before launching Chrome if config.json is unreadable or unsafe.
-	if _, _, err := resolveCostcoWarehouse(configPath, c.cfg, ""); err != nil {
+	if _, _, err := resolveCostcoWarehouseForAccount(configPath, c.cfg, account, ""); err != nil {
 		return nil, err
 	}
 
@@ -369,7 +533,8 @@ func (c *CostcoConnector) connectBrowser(
 	})
 	if err != nil {
 		if errors.Is(err, browserauth.ErrBrowserUnsupported) {
-			return nil, fmt.Errorf("%w; use 'itemize connect costco -paste' instead", err)
+			pasteCmd := targets.FixCommand(targets.ProviderCostco, account, "") + " -paste"
+			return nil, fmt.Errorf("%w; use '%s' instead", err, pasteCmd)
 		}
 		return nil, err
 	}
@@ -438,7 +603,7 @@ func (c *CostcoConnector) connectBrowser(
 			return nil, false, nil
 		}
 
-		reqWarehouse, persistWarehouse, wErr := resolveCostcoWarehouse(configPath, c.cfg, cand.Warehouse)
+		reqWarehouse, persistWarehouse, wErr := resolveCostcoWarehouseForAccount(configPath, c.cfg, account, cand.Warehouse)
 		if wErr != nil {
 			return nil, false, wErr
 		}
@@ -465,7 +630,7 @@ func (c *CostcoConnector) connectBrowser(
 	if closeErr := sess.Close(); closeErr != nil {
 		return nil, fmt.Errorf("close Costco sign-in browser before saving session: %w", closeErr)
 	}
-	return c.persistCostcoSession(tokenPath, configPath, captured, commit)
+	return c.persistCostcoSession(account, tokenPath, configPath, captured, commit)
 }
 
 func readCostcoDOMStorage(
@@ -485,7 +650,7 @@ func readCostcoDOMStorage(
 }
 
 func (c *CostcoConnector) persistCostcoSession(
-	tokenPath, configPath string,
+	account, tokenPath, configPath string,
 	captured *costcoCapturedSession,
 	commit appconnect.CommitFunc,
 ) (*appconnect.ConnectionSummary, error) {
@@ -501,14 +666,19 @@ func (c *CostcoConnector) persistCostcoSession(
 		displayWarehouse = costcogo.DefaultWarehouse
 	}
 
+	var cfgForFallback *config.Config
+	if account == "" {
+		cfgForFallback = c.cfg
+	}
 	if err := commit(func(_ context.Context) error {
-		return replaceCostcoCredentials(tokenPath, configPath, captured.Tokens, captured.Email, persistWarehouse, c.cfg, c.renameFile)
+		return replaceCostcoCredentials(tokenPath, configPath, captured.Tokens, captured.Email, persistWarehouse, cfgForFallback, c.renameFile)
 	}); err != nil {
 		return nil, fmt.Errorf("failed to save Costco session: %w", err)
 	}
 
 	return &appconnect.ConnectionSummary{
 		Target:          TargetCostco,
+		Account:         account,
 		StorageBackend:  "file",
 		StorageLocation: tokenPath,
 		ExpiresAt:       captured.Tokens.TokenExpiry,
@@ -520,19 +690,23 @@ func (c *CostcoConnector) persistCostcoSession(
 }
 
 func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appconnect.DisconnectSummary, error) {
-	if strings.TrimSpace(account) != "" {
-		return nil, appconnect.ErrAccountUnsupported
-	}
-	tokenPath, err := DefaultCostcoTokenPath()
+	acct := strings.TrimSpace(account)
+	tokenPath, err := CostcoTokenPathForAccount(acct)
 	if err != nil {
 		return nil, err
 	}
-	configPath, err := DefaultCostcoConfigPath()
+	configPath, err := CostcoConfigPathForAccount(acct)
 	if err != nil {
 		return nil, err
 	}
 
-	lease, lockErr := acquireResourceLeaseIfDirExists(TargetCostco, tokenPath, "disconnect costco", appconnect.ErrNotConnected)
+	leaseOp := "disconnect costco"
+	retryCmd := "itemize disconnect costco"
+	if acct != "" {
+		leaseOp = "disconnect costco:" + acct
+		retryCmd = "itemize disconnect costco -account " + acct
+	}
+	lease, lockErr := acquireResourceLeaseIfDirExists(TargetCostco, tokenPath, leaseOp, appconnect.ErrNotConnected)
 	if lockErr != nil {
 		return nil, lockErr
 	}
@@ -544,7 +718,7 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 			return nil, removeErr
 		}
 		// Allow retrying a partial prior disconnect if tokens.json is already gone
-		// but ~/.costco/config.json still requires cleanup or holds an unsafe state.
+		// but config.json still requires cleanup or holds an unsafe state.
 		savedCfg, checkErr := LoadCostcoConfig(configPath)
 		if checkErr != nil {
 			return nil, fmt.Errorf("failed to inspect Costco config during disconnect: %w", checkErr)
@@ -553,23 +727,25 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 			return nil, appconnect.ErrNotConnected
 		}
 		if err := cleanupCostcoConfigOnDisconnect(configPath); err != nil {
-			return nil, fmt.Errorf("failed to clean up Costco config (re-run 'itemize disconnect costco' to retry): %w", err)
+			return nil, fmt.Errorf("failed to clean up Costco config (re-run '%s' to retry): %w", retryCmd, err)
 		}
 		return &appconnect.DisconnectSummary{
 			Target:          TargetCostco,
+			Account:         acct,
 			StorageLocation: configPath,
 		}, nil
 	}
 
-	// Clear saved email from ~/.costco/config.json (or remove a default-only
+	// Clear saved email from config.json (or remove a default-only
 	// config file) so HasCostcoCredentials cleanly reports Costco disconnected
 	// while preserving any user-customized warehouse_number.
 	if err := cleanupCostcoConfigOnDisconnect(configPath); err != nil {
-		return nil, fmt.Errorf("removed Costco tokens, but failed to clean up Costco config (re-run 'itemize disconnect costco' to retry): %w", err)
+		return nil, fmt.Errorf("removed Costco tokens, but failed to clean up Costco config (re-run '%s' to retry): %w", retryCmd, err)
 	}
 
 	return &appconnect.DisconnectSummary{
 		Target:          TargetCostco,
+		Account:         acct,
 		StorageLocation: tokenPath,
 	}, nil
 }
@@ -869,14 +1045,15 @@ func explicitCostcoWarehouse(cfg *config.Config) string {
 }
 
 // ResolveCostcoClientConfig is the single source of truth for resolving Costco
-// SDK settings from explicit config/env overrides and saved ~/.costco/config.json
-// metadata. It applies costco-go's DefaultWarehouse at runtime when neither
-// specifies a warehouse, without persisting that fallback to disk.
-func ResolveCostcoClientConfig(cfg *config.Config, saved *CostcoStoredConfig, logger *slog.Logger) costcogo.Config {
-	if cfg == nil {
-		cfg = &config.Config{}
+// SDK settings for account and configDir. Global providers.costco.warehouse_number
+// and COSTCO_WAREHOUSE apply only to the unnamed default account (account == "");
+// named accounts use strictly their own saved config.json and fall back to
+// costco-go's DefaultWarehouse.
+func ResolveCostcoClientConfig(cfg *config.Config, account, configDir string, saved *CostcoStoredConfig, logger *slog.Logger) costcogo.Config {
+	warehouse := ""
+	if strings.TrimSpace(account) == "" {
+		warehouse = explicitCostcoWarehouse(cfg)
 	}
-	warehouse := explicitCostcoWarehouse(cfg)
 	if saved != nil {
 		if warehouse == "" {
 			warehouse = strings.TrimSpace(saved.WarehouseNumber)
@@ -887,22 +1064,26 @@ func ResolveCostcoClientConfig(cfg *config.Config, saved *CostcoStoredConfig, lo
 	}
 	return costcogo.Config{
 		WarehouseNumber: warehouse,
+		ConfigDir:       configDir,
 		Logger:          logger,
 	}
 }
 
-// resolveCostcoWarehouse returns the warehouse number to use for live API
-// validation (requestWarehouse, always non-empty) and the warehouse number to
-// persist into ~/.costco/config.json (persistWarehouse, empty when falling
-// back to costco-go's built-in default so later config.yaml or COSTCO_WAREHOUSE
-// settings are not shadowed).
-func resolveCostcoWarehouse(configPath string, cfg *config.Config, discovered string) (requestWarehouse, persistWarehouse string, err error) {
+// resolveCostcoWarehouseForAccount returns the warehouse number to use for live
+// API validation (requestWarehouse, always non-empty) and the warehouse number
+// to persist into config.json (persistWarehouse, empty when falling back to
+// costco-go's built-in default so later overrides are not shadowed). Global
+// COSTCO_WAREHOUSE / providers.costco.warehouse_number apply only when account
+// is empty.
+func resolveCostcoWarehouseForAccount(configPath string, cfg *config.Config, account, discovered string) (requestWarehouse, persistWarehouse string, err error) {
 	existing, err := loadExistingCostcoConfig(configPath)
 	if err != nil {
 		return "", "", err
 	}
-	if w := explicitCostcoWarehouse(cfg); w != "" {
-		return w, w, nil
+	if strings.TrimSpace(account) == "" {
+		if w := explicitCostcoWarehouse(cfg); w != "" {
+			return w, w, nil
+		}
 	}
 	if existing != nil {
 		if w := strings.TrimSpace(existing.WarehouseNumber); w != "" && w != costcogo.DefaultWarehouse {

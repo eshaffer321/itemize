@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	appcache "github.com/eshaffer321/itemize/internal/application/cache"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
@@ -56,6 +57,7 @@ type RouterDeps struct {
 	RunTargetSetSession func(ctx context.Context, account string, in io.Reader, out io.Writer) error
 	RunTargetOrders     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, flags SyncFlags, out io.Writer) error
 	ListAmazonAccounts  func(cfg *config.Config) ([]string, error)
+	ListCostcoAccounts  func() ([]string, error)
 	RunAmazonSetup      func(ctx context.Context, cfg *config.Config, opts AmazonImportOptions) error
 	RunAmazonReturns    func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, out io.Writer) error
 	RunAmazonImport     func(ctx context.Context, cfg *config.Config, opts AmazonImportOptions) error
@@ -147,6 +149,9 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.ListAmazonAccounts == nil {
 		deps.ListAmazonAccounts = defaults.ListAmazonAccounts
+	}
+	if deps.ListCostcoAccounts == nil {
+		deps.ListCostcoAccounts = defaults.ListCostcoAccounts
 	}
 	if deps.RunAmazonSetup == nil {
 		deps.RunAmazonSetup = defaults.RunAmazonSetup
@@ -765,8 +770,17 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
 		}
 	}
-	if providerName != "amazon" && providerName != "target" && flags.Account != "" {
-		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-account is only supported for the amazon and target providers")
+
+	costcoAccount := ""
+	if providerName == "costco" {
+		costcoAccount = config.ResolveDefaultAccount(cfg, targets.ProviderCostco, flags.Account)
+		if !targets.IsValidAccountName(costcoAccount) {
+			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Costco account name %q: use only letters, numbers, dashes, and underscores", costcoAccount)
+		}
+	}
+
+	if !targets.SupportsAccounts(providerName) && flags.Account != "" {
+		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-account is only supported for the amazon, target, and costco providers")
 	}
 
 	switch targetSubcommand {
@@ -788,15 +802,70 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	}
 
 	if flags.ListAccounts {
-		if providerName != "amazon" {
+		if providerName != "amazon" && providerName != "costco" {
 			if flags.JSON {
-				return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon provider")
+				return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon and costco providers")
 			}
-			_, _ = fmt.Fprintln(stdout, "-list-accounts is only supported for the amazon provider")
+			_, _ = fmt.Fprintln(stdout, "-list-accounts is only supported for the amazon and costco providers")
 			return ExitCodeUsage
 		}
 		if len(flags.ExtraArgs) > 0 {
 			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts does not accept account arguments; use -account when syncing")
+		}
+		if providerName == "costco" {
+			accounts, err := r.deps.ListCostcoAccounts()
+			if err != nil {
+				return failProviderMsg(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), "Failed to list Costco accounts: %v", err)
+			}
+			if flags.JSON {
+				items := make([]AmazonAccountJSON, 0, len(accounts))
+				for _, account := range accounts {
+					ownerAcct := account
+					if ownerAcct == "" {
+						ownerAcct = "default"
+					}
+					item := AmazonAccountJSON{
+						Account: account,
+						Owner:   cfg.ResolveOwner("costco", ownerAcct),
+					}
+					if account == "" {
+						item.Account = "default"
+						item.Legacy = true
+					}
+					items = append(items, item)
+				}
+				if err := writeJSON(stdout, AmazonListAccountsJSONOutput{
+					OK:       true,
+					Command:  "costco",
+					Action:   "list_accounts",
+					Accounts: items,
+				}); err != nil {
+					return failProvider(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), err)
+				}
+				return ExitCodeOK
+			}
+			if len(accounts) == 0 {
+				_, _ = fmt.Fprintln(stdout, "No saved Costco accounts found.")
+				_, _ = fmt.Fprintln(stdout, "Run 'itemize connect costco' (or 'itemize connect costco -account <name>') to add one.")
+				return ExitCodeOK
+			}
+			_, _ = fmt.Fprintln(stdout, "Saved Costco accounts:")
+			for _, account := range accounts {
+				label := account
+				ownerAcct := account
+				if account == "" {
+					label = "default (legacy ~/.costco)"
+					ownerAcct = "default"
+				}
+				if owner := cfg.ResolveOwner("costco", ownerAcct); owner != "" {
+					_, _ = fmt.Fprintf(stdout, "  %s  (owner: %s)\n", label, owner)
+				} else {
+					_, _ = fmt.Fprintf(stdout, "  %s\n", label)
+				}
+			}
+			_, _ = fmt.Fprintln(stdout)
+			_, _ = fmt.Fprintln(stdout, "Use with: itemize costco -account <name> (or 'itemize costco' for the legacy default)")
+			return ExitCodeOK
 		}
 		accounts, err := r.deps.ListAmazonAccounts(cfg)
 		if err != nil {
@@ -906,6 +975,8 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		account = amazonAccount
 	case "target":
 		account = targetAccount
+	case "costco":
+		account = costcoAccount
 	}
 
 	flush := r.deps.InitTelemetry()
@@ -1082,6 +1153,7 @@ func defaultRouterDeps() RouterDeps {
 		RunTargetSetSession: RunTargetSetSession,
 		RunTargetOrders:     defaultRunTargetOrders,
 		ListAmazonAccounts:  ListAmazonAccounts,
+		ListCostcoAccounts:  connectadapter.ListAllCostcoAccounts,
 		RunAmazonSetup:      RunAmazonSetup,
 		RunAmazonReturns:    defaultRunAmazonReturns,
 		RunAmazonImport:     RunAmazonBrowserProfileImport,
@@ -1275,7 +1347,8 @@ func defaultRunProviderSync(
 	var provider providers.OrderProvider
 	switch providerName {
 	case "costco":
-		provider, err = NewCostcoProviderWithLogger(cfg, rootLogger)
+		account = config.ResolveDefaultAccount(cfg, targets.ProviderCostco, account)
+		provider, err = NewCostcoProviderWithLogger(cfg, rootLogger, account)
 	case "walmart":
 		provider, err = NewWalmartProviderWithLogger(cfg, rootLogger)
 	case "amazon":
@@ -1293,7 +1366,7 @@ func defaultRunProviderSync(
 	}
 
 	resolvedAccount := account
-	if providerName == "amazon" && resolvedAccount == "" {
+	if (providerName == "amazon" || providerName == "costco") && resolvedAccount == "" {
 		resolvedAccount = "default"
 	}
 	configuredOwner := cfg.ResolveOwner(providerName, account)

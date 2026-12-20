@@ -653,7 +653,10 @@ func TestRunInitCommand_ShadowWarningsAndNextSteps(t *testing.T) {
 					if tc.discErr != nil {
 						return targets.Discovery{}, tc.discErr
 					}
-					return targets.Discovery{HasCostco: tc.hasCost}, nil
+					if tc.hasCost {
+						return targets.Discovery{CostcoAccounts: []string{""}}, nil
+					}
+					return targets.Discovery{}, nil
 				}
 				res, err := RunInitCommand(t.Context(), deps, nil, []string{"-no-browser"})
 				require.NoError(t, err)

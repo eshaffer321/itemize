@@ -37,7 +37,7 @@ func testOwnersDeps(cfg *config.Config, ownersPath string) OwnersDeps {
 		},
 		Discover: func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{
-				HasCostco:      true,
+				CostcoAccounts: []string{""},
 				AmazonAccounts: []string{"", "default", "personal", "wife"},
 			}, nil
 		},
@@ -153,11 +153,11 @@ func TestRunOwnersSet_InteractiveWizardAndNonTTY(t *testing.T) {
 	assert.Contains(t, err.Error(), "not a terminal")
 
 	// Interactive wizard:
-	// targets in order: Costco, Amazon (default), Amazon (personal), Amazon (wife)
-	// input: "0\n" (unset costco), "\n" (keep amazon:default), "\n" (keep amazon:personal), "2\n" (set amazon:wife to jane)
+	// targets in order: Costco (default), Amazon (default), Amazon (personal), Amazon (wife), Costco (default fallback)
+	// input: "0\n" (unset costco:default), "\n" (keep amazon:default), "\n" (keep amazon:personal), "2\n" (set amazon:wife to jane), "0\n" (unset costco fallback)
 	deps.IsTerminal = func(io.Reader) bool { return true }
 	out.Reset()
-	err = RunOwnersCommand(context.Background(), deps, []string{"set", "-file", ownersPath}, strings.NewReader("0\n\n\n2\n"), &out)
+	err = RunOwnersCommand(context.Background(), deps, []string{"set", "-file", ownersPath}, strings.NewReader("0\n\n\n2\n0\n"), &out)
 	require.NoError(t, err)
 	assert.Contains(t, out.String(), "Saved to "+ownersPath)
 	assert.Contains(t, out.String(), "costco -> unset")

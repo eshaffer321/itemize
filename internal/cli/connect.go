@@ -178,7 +178,7 @@ func RunConnectCommand(
 
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon)")
+	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon, costco)")
 	fs.StringVar(&browserPath, "browser", "", "Path to a Chromium-family browser binary")
 	fs.BoolVar(&pasteMode, "paste", false, "Read credentials from stdin instead of opening a browser (monarch/walmart: Cookie/cURL; costco: OAuth token JSON)")
 	fs.DurationVar(&timeout, "timeout", appconnect.DefaultFlowTimeout, "Maximum time to wait for sign-in")
@@ -342,7 +342,7 @@ func RunDisconnectCommand(
 	)
 	fs := flag.NewFlagSet("disconnect", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon)")
+	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon, costco)")
 	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
 	fs.Usage = func() { printDisconnectUsage(errOut) }
 
@@ -502,6 +502,10 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize walmart -dry-run -days 14 -max 1")
 		return err
 	case connectadapter.TargetCostco:
+		if s.Account != "" {
+			_, err := fmt.Fprintf(out, "Next: test safely with:\n  itemize costco -account %s -dry-run -days 14 -max 1\n", s.Account)
+			return err
+		}
 		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize costco -dry-run -days 14 -max 1")
 		return err
 	default:
@@ -521,10 +525,10 @@ Targets:
   monarch   Sign in to app.monarch.com and save session cookie to OS keyring (or 0600 file fallback)
   amazon    Sign in to amazon.com in a persistent profile and save cookies to ~/.amazon-go/
   walmart   Sign in to walmart.com in an ephemeral profile and save cookies to ~/.walmart-api/cookies.json
-  costco    Sign in to costco.com in an ephemeral profile and save OAuth tokens to ~/.costco/tokens.json
+  costco    Sign in to costco.com in an ephemeral profile and save OAuth tokens to ~/.costco/ (or ~/.costco/accounts/<account>/)
 
 Flags:
-  -account string   Account name for multi-account targets (amazon defaults to "default")
+  -account string   Account name for multi-account targets (amazon defaults to "default"; costco omits for legacy ~/.costco/)
   -browser string   Explicit path to a Chromium-family browser binary
   -paste            Read credentials from stdin (monarch/walmart: Cookie/cURL; costco: OAuth token JSON)
   -timeout duration Maximum wait time for sign-in (default 5m)
@@ -538,7 +542,8 @@ Examples:
   itemize connect walmart
   pbpaste | itemize connect walmart -paste
   itemize connect costco
-  pbpaste | itemize connect costco -paste
+  itemize connect costco -account partner
+  pbpaste | itemize connect costco -account partner -paste
 `)
 }
 
@@ -554,10 +559,10 @@ Targets:
   monarch   Remove saved Monarch session from OS keyring / fallback file
   amazon    Remove saved Amazon cookie file for -account (default: "default")
   walmart   Remove saved Walmart cookie file (~/.walmart-api/cookies.json)
-  costco    Remove saved Costco OAuth token file (~/.costco/tokens.json)
+  costco    Remove saved Costco OAuth token file (~/.costco/tokens.json or ~/.costco/accounts/<account>/tokens.json)
 
 Flags:
-  -account string   Account name for multi-account targets (default "default" for amazon)
+  -account string   Account name for multi-account targets (amazon defaults to "default"; costco omits for legacy ~/.costco/)
   -json             Emit structured JSON output on stdout
 `)
 }

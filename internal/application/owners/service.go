@@ -109,8 +109,8 @@ func buildEffectiveConfig(base *config.Config, ownersPath string) (*config.Confi
 }
 
 // ParseTarget validates and normalizes a single owner target spec such as
-// "costco", "walmart", "homedepot", "amazon:wife", "target:default", or the
-// provider-level fallbacks "amazon" / "target".
+// "walmart", "homedepot", "costco:partner", "amazon:wife", "target:default",
+// or the provider-level fallbacks "costco" / "amazon" / "target".
 func ParseTarget(specStr string) (TargetSpec, error) {
 	spec, err := targets.ParseSingleSpec(specStr, false)
 	if err != nil {
@@ -133,7 +133,7 @@ func targetDisplayName(provider, account string) string {
 		return targets.FormatDisplayName(provider, account)
 	}
 	title := targets.ProviderTitle(provider)
-	if provider == targets.ProviderAmazon || provider == targets.ProviderTarget {
+	if targets.SupportsAccounts(provider) {
 		return title + " (default fallback)"
 	}
 	return title
@@ -388,6 +388,8 @@ func effectiveTargetOwner(cfg *config.Config, spec TargetSpec) string {
 	}
 	if spec.Account == "" {
 		switch spec.Provider {
+		case targets.ProviderCostco:
+			return strings.TrimSpace(cfg.Providers.Costco.Owner)
 		case targets.ProviderAmazon:
 			return strings.TrimSpace(cfg.Providers.Amazon.Owner)
 		case targets.ProviderTarget:

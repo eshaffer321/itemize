@@ -10,7 +10,7 @@ None of the four supported retailers offer a public personal-finance OAuth API, 
 | :--- | :--- | :--- | :--- | :--- |
 | [Amazon](#amazon) | `~/.amazon-go/` (browser profile in `~/.itemize/amazon/<account>`) | Yes | Online orders | Consolidates multi-shipment card charges; matches returns and refunds |
 | [Target](#target) | `~/.itemize/target/session-<account>.json` | Yes | Online orders + Target Circle in-store receipts | Matches multi-shipment online charges per invoice (`<order>`, `<order>-2`); skips returns |
-| [Costco](#costco) | `~/.costco/config.json` + `~/.costco/tokens.json` | No | Warehouse in-store receipts (incl. fuel and instant rebates) + online orders | Single receipt/order match; no refund sync |
+| [Costco](#costco) | `~/.costco/` (default) and `~/.costco/accounts/<name>/` | Yes | Warehouse in-store receipts (incl. fuel and instant rebates) + online orders | Single receipt/order match; no refund sync |
 | [Walmart](#walmart) | `~/.walmart-api/cookies.json` | No | Online, pickup/delivery (incl. driver tips), and linked in-store purchases | Consolidates multi-delivery charges; matches inline and standalone refunds |
 
 ---
@@ -128,7 +128,7 @@ itemize target refresh -account default              # force-renew the saved tok
 
 ## Costco
 
-`itemize` reads Costco warehouse receipts (including gas station transactions and instant manufacturer rebates) and online orders using OAuth tokens saved at `~/.costco/tokens.json` (and `~/.costco/config.json`) via [costco-go](https://github.com/eshaffer321/costco-go).
+`itemize` reads Costco warehouse receipts (including gas station transactions and instant manufacturer rebates) and online orders using OAuth tokens saved at `~/.costco/` (unnamed default) or `~/.costco/accounts/<name>/` (named accounts) via [costco-go](https://github.com/eshaffer321/costco-go).
 
 ### 1. Connect your Costco account
 
@@ -138,9 +138,9 @@ On **macOS and Linux**, guided sign-in opens your locally installed Chromium-fam
 itemize connect costco
 ```
 
-`itemize` opens `https://www.costco.com/myaccount/#/app/all/orderhistory` with zero page-level CDP attached during sign-in, waits while you sign in normally on `signin.costco.com`, reads the resulting MSAL `IdToken` and `RefreshToken` (~90-day lifetime) from `www.costco.com` `DOMStorage`, validates the session live against Costco's orders GraphQL API, atomically saves `~/.costco/tokens.json` and `~/.costco/config.json` (`0600`), and closes the ephemeral browser automatically. Pass `-browser <path>` if your browser lives in a non-standard location.
+`itemize` opens `https://www.costco.com/myaccount/#/app/all/orderhistory` with zero page-level CDP attached during sign-in, waits while you sign in normally on `signin.costco.com`, reads the resulting MSAL `IdToken` and `RefreshToken` (~90-day lifetime) from `www.costco.com` `DOMStorage`, validates the session live against Costco's orders GraphQL API, atomically saves `~/.costco/tokens.json` and `~/.costco/config.json` (`0600`) — or `~/.costco/accounts/<name>/{tokens.json,config.json}` when `-account <name>` is passed — and closes the ephemeral browser automatically. Pass `-browser <path>` if your browser lives in a non-standard location.
 
-- **Headless / Windows / paste fallback:** Sign in at `https://www.costco.com` with **DevTools -> Network** open, filter by `token` on `signin.costco.com`, copy the **Response** JSON body of `POST .../oauth2/v2.0/token`, and pipe it on `stdin`:
+- **Headless / Windows / paste fallback:** Sign in at `https://www.costco.com` with **DevTools -> Network** open, filter by `token` on `signin.costco.com`, copy the **Response** JSON body of `POST .../oauth2/v2.0/token`, and pipe it on `stdin` (append `-account <name>` for a named account):
   ```bash
   # macOS
   pbpaste | itemize connect costco -paste
@@ -151,7 +151,7 @@ itemize connect costco
   # Windows (PowerShell)
   Get-Clipboard | itemize connect costco -paste
   ```
-- **Disconnect:** Remove saved Costco OAuth tokens with `itemize disconnect costco` (preserves any custom `warehouse_number` in `~/.costco/config.json`).
+- **Disconnect:** Remove saved Costco OAuth tokens with `itemize disconnect costco` (or `itemize disconnect costco -account <name>`; preserves any custom `warehouse_number` in that account's `config.json`).
 
 ### 2. Verify with a dry run
 
@@ -159,8 +159,24 @@ itemize connect costco
 itemize costco -dry-run -days 14 -max 1
 ```
 
+### Multiple Costco accounts
+
+Households sharing a Costco membership have separate `costco.com` logins for each cardholder, and each login only sees purchases made with that card. You can connect as many named accounts as needed (letters, numbers, dashes, and underscores):
+
+```bash
+itemize connect costco -account partner          # saves to ~/.costco/accounts/partner/
+itemize costco -list-accounts                    # list saved Costco accounts and owners
+itemize costco -account partner -dry-run         # sync one named account explicitly
+itemize sync -providers costco:partner -dry-run  # filter multi-sync to one account
+```
+
+- **Directory layout & `costco-cli` compatibility:** The unnamed legacy default stays in `~/.costco/{config.json,tokens.json}`, while named accounts live in `~/.costco/accounts/<name>/{config.json,tokens.json}` — matching `costco-cli -account <name>`.
+- **Auto-discovery & defaults:** `itemize sync` and `itemize doctor` automatically discover both `~/.costco/` (if configured) and every directory under `~/.costco/accounts/` (or use an explicit `providers.costco.accounts` list in `config.yaml`). For single-account runs or cron jobs, `COSTCO_ACCOUNT_NAME` (or `providers.costco.account_name`) sets the default account when `-account` is omitted.
+- **Per-account isolation:** Global `COSTCO_EMAIL`, `COSTCO_WAREHOUSE`, `providers.costco.email`, and `providers.costco.warehouse_number` apply only to the unnamed default (`~/.costco/`); named accounts read exclusively from their own `~/.costco/accounts/<name>/config.json` and `tokens.json`.
+- **Shared claims & owners:** `itemize sync` shares transaction claims across Costco accounts so two logins cannot double-split the same Monarch transaction. Assign per-account household owners with `itemize owners set costco:<name> <owner>` (see [Transaction owners](configuration.md#transaction-owners)).
+
 > [!NOTE]
-> Costco authentication requires saved OAuth tokens in `~/.costco/tokens.json`. An email address alone does not connect an account.
+> Costco authentication requires saved OAuth tokens in `tokens.json` (`~/.costco/tokens.json` or `~/.costco/accounts/<name>/tokens.json`). An email address alone does not connect an account.
 
 ---
 

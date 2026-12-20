@@ -33,7 +33,8 @@ func TestParseTarget(t *testing.T) {
 			target      string
 			displayName string
 		}{
-			{"costco", "costco", "", "costco", "Costco"},
+			{"costco", "costco", "", "costco", "Costco (default fallback)"},
+			{"costco:partner", "costco", "partner", "costco:partner", "Costco (partner)"},
 			{"WALMART", "walmart", "", "walmart", "Walmart"},
 			{"homedepot", "homedepot", "", "homedepot", "Home Depot"},
 			{"amazon", "amazon", "", "amazon", "Amazon (default fallback)"},
@@ -59,7 +60,8 @@ func TestParseTarget(t *testing.T) {
 			"storage",
 			"amazon:",
 			"walmart:personal",
-			"costco:default",
+			"homedepot:main",
+			"costco:bad/name",
 			"walmart,costco",
 			"walmart,",
 			",walmart",
@@ -96,7 +98,7 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
 	loaded := config.LoadOrEnv_WithPath(basePath)
 	discover := func(*config.Config) (targets.Discovery, error) {
 		return targets.Discovery{
-			HasCostco:      true,
+			CostcoAccounts: []string{""},
 			HasWalmart:     true,
 			AmazonAccounts: []string{"", "default", "wife"},
 		}, nil
@@ -115,8 +117,8 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
 	for _, r := range rows {
 		byTarget[r.Target] = r
 	}
-	require.Contains(t, byTarget, "costco")
-	assert.Equal(t, StatusUnset, byTarget["costco"].Status)
+	require.Contains(t, byTarget, "costco:default")
+	assert.Equal(t, StatusUnset, byTarget["costco:default"].Status)
 
 	require.Contains(t, byTarget, "walmart")
 	assert.Equal(t, StatusOK, byTarget["walmart"].Status)

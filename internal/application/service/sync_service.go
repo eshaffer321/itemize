@@ -66,7 +66,7 @@ const (
 // SyncRequest holds parameters for starting a sync.
 type SyncRequest struct {
 	Provider     string // "walmart", "costco", "amazon", "target", "homedepot"
-	Account      string // Optional account name ("amazon" and "target")
+	Account      string // Optional account name ("costco", "amazon", and "target")
 	DryRun       bool
 	LookbackDays int
 	MaxOrders    int
@@ -268,7 +268,7 @@ func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, e
 	if !s.isValidProvider(req.Provider) {
 		return "", fmt.Errorf("%w: invalid provider: %s", ErrInvalidSyncRequest, req.Provider)
 	}
-	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
+	if req.Account != "" && !targets.SupportsAccounts(req.Provider) {
 		return "", fmt.Errorf("%w: provider %s does not support account selection", ErrInvalidSyncRequest, req.Provider)
 	}
 	// Resolve the default account upfront so account-name validation,

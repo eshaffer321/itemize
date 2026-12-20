@@ -983,3 +983,82 @@ func TestNormalizeProviderKey(t *testing.T) {
 	assert.Equal(t, "homedepot", NormalizeProviderKey("  homedepot  "))
 	assert.Equal(t, "walmart", NormalizeProviderKey("Walmart"))
 }
+
+func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
+	dir := testenv.Isolate(t)
+
+	t.Setenv("COSTCO_ACCOUNT_NAME", "partner")
+	envCfg := LoadFromEnv()
+	assert.Equal(t, "partner", envCfg.Providers.Costco.AccountName)
+	assert.Equal(t, "partner", ConfiguredAccountName(envCfg, "costco"))
+	assert.Equal(t, "partner", ResolveDefaultAccount(envCfg, "costco", ""))
+	assert.Equal(t, "explicit", ResolveDefaultAccount(envCfg, "costco", " explicit "))
+
+	t.Setenv("COSTCO_ACCOUNT_NAME", "")
+	emptyEnvCfg := LoadFromEnv()
+	assert.Equal(t, "", ResolveDefaultAccount(emptyEnvCfg, "costco", ""))
+
+	yamlPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(yamlPath, []byte(`providers:
+  costco:
+    account_name: "partner"
+    accounts:
+      - default
+      - partner
+    owner: "Shared"
+    account_owners:
+      default: "Erick"
+      partner: "Jane"
+`), 0o600))
+
+	cfg := LoadOrEnv_WithPath(yamlPath)
+	assert.Equal(t, "partner", cfg.Providers.Costco.AccountName)
+	assert.Equal(t, []string{"default", "partner"}, cfg.Providers.Costco.Accounts)
+	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", "partner"))
+	assert.Equal(t, "Erick", cfg.ResolveOwner("costco", "default"))
+	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", ""), "empty account uses configured AccountName")
+	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", "unmapped"), "unmapped account falls back to provider owner")
+
+	// When AccountName is empty, ResolveOwner("costco", "") checks "" then "default" then Owner.
+	noDefaultName := &Config{
+		Providers: ProvidersConfig{
+			Costco: CostcoConfig{
+				Owner: "Shared",
+				AccountOwners: map[string]string{
+					"default": "Erick",
+					"partner": "Jane",
+				},
+			},
+		},
+	}
+	assert.Equal(t, "Erick", noDefaultName.ResolveOwner("costco", ""))
+	assert.Equal(t, "Erick", noDefaultName.ResolveOwner("costco", "default"))
+	assert.Equal(t, "Jane", noDefaultName.ResolveOwner("costco", "partner"))
+	assert.Equal(t, "Shared", noDefaultName.ResolveOwner("costco", "other"))
+
+	// Legacy empty key in AccountOwners also resolves for both "" and "default".
+	legacyKeyCfg := &Config{
+		Providers: ProvidersConfig{
+			Costco: CostcoConfig{
+				AccountOwners: map[string]string{"": "LegacyOwner"},
+			},
+		},
+	}
+	assert.Equal(t, "LegacyOwner", legacyKeyCfg.ResolveOwner("costco", ""))
+	assert.Equal(t, "LegacyOwner", legacyKeyCfg.ResolveOwner("costco", "default"))
+
+	// ConfiguredOwners emits provider fallback + sorted per-account owners.
+	assert.Equal(t, []OwnerConfigEntry{
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "costco", Account: "default", Owner: "Erick"},
+		{Provider: "costco", Account: "partner", Owner: "Jane"},
+	}, cfg.ConfiguredOwners())
+	assert.True(t, cfg.HasAnyOwnerConfigured())
+
+	// CloneBaseOwners deep-copies Costco Accounts and AccountOwners.
+	cloned := cfg.CloneBaseOwners()
+	cloned.Providers.Costco.Accounts[0] = "mutated"
+	cloned.Providers.Costco.AccountOwners["partner"] = "Mutated"
+	assert.Equal(t, "default", cfg.Providers.Costco.Accounts[0])
+	assert.Equal(t, "Jane", cfg.Providers.Costco.AccountOwners["partner"])
+}
