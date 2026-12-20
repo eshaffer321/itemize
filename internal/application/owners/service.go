@@ -165,6 +165,16 @@ func (s *Service) ResolveOwner(provider, account string) string {
 	return s.effectiveSnapshot().ResolveOwner(provider, account)
 }
 
+// ResolveTargetOwner resolves the effective configured household owner for an
+// already-resolved target without AccountName substitution or legacy/default
+// cross-contamination when both coexist.
+func (s *Service) ResolveTargetOwner(provider, account string, distinctLegacy bool) string {
+	if s == nil {
+		return ""
+	}
+	return s.effectiveSnapshot().ResolveTargetOwner(provider, account, distinctLegacy)
+}
+
 // LookupTarget validates targetSpec and returns its current effective mapping
 // (without resolving against a live Monarch household).
 func (s *Service) LookupTarget(targetSpec string) (TargetMapping, error) {
@@ -209,18 +219,22 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 	seen := make(map[string]bool)
 
 	for _, t := range runnable {
-		cfgAcct := t.DisplayAccount()
+		cfgAcct := t.OwnerAccount()
 		key := targets.TargetKey(t.Provider, cfgAcct)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
+		displayName := targets.FormatDisplayName(t.Provider, cfgAcct)
+		if t.DistinctLegacy {
+			displayName = t.DisplayName
+		}
 		rows = append(rows, TargetMapping{
 			Provider:        t.Provider,
 			Account:         cfgAcct,
 			Target:          key,
-			DisplayName:     targets.FormatDisplayName(t.Provider, cfgAcct),
-			ConfiguredOwner: eff.ResolveOwner(t.Provider, cfgAcct),
+			DisplayName:     displayName,
+			ConfiguredOwner: eff.ResolveTargetOwner(t.Provider, cfgAcct, t.DistinctLegacy),
 			Status:          StatusUnset,
 		})
 	}

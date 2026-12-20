@@ -315,7 +315,7 @@ func TestCostcoMultiAccount_SyncSharesClaimsAndResolvesIndependentOwners(t *test
 				Clients: serviceClients,
 				Storage: store,
 				Logger:  logger,
-				Account: target.DisplayAccount(),
+				Account: target.SyncAccount(),
 				DryRun:  true,
 				CreateProvider: func(_ context.Context, _ targets.Target, acct string) (providers.OrderProvider, error) {
 					if acct == "" {
@@ -518,7 +518,7 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 		code, stdout, stderr = runTestCLI(t, rPop, []string{"costco", "-list-accounts", "-json"}, "")
 		assert.Equal(t, ExitCodeOK, code)
 		assert.Empty(t, stderr)
-		var payload AmazonListAccountsJSONOutput
+		var payload ProviderListAccountsJSONOutput
 		require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
 		assert.True(t, payload.OK)
 		assert.Equal(t, "costco", payload.Command)
@@ -592,5 +592,131 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 		_, err = NewCostcoProviderWithLogger(cfg, nil, "default")
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to load Costco tokens")
+	})
+
+	t.Run("coexisting legacy and named default preserve distinct unmatched accounts and stale scopes", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		baseDir := filepath.Join(home, ".costco")
+		require.NoError(t, os.MkdirAll(baseDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(baseDir, "tokens.json"), []byte(`{"id_token":"leg","refresh_token":"rt"}`), 0o600))
+
+		// Legacy-only: default alias queries both "" and "default" stale scopes.
+		legacyOnlyScopes := staleScopesForProvider("costco", "default", 14, true)
+		require.Len(t, legacyOnlyScopes, 2)
+		assert.Equal(t, "", legacyOnlyScopes[0].Account)
+		assert.Equal(t, "default", legacyOnlyScopes[1].Account)
+
+		// Add named ~/.costco/accounts/default/ -> both stay strictly isolated in stale scopes.
+		namedDefDir := filepath.Join(baseDir, "accounts", "default")
+		require.NoError(t, os.MkdirAll(namedDefDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{"id_token":"named","refresh_token":"rt"}`), 0o600))
+
+		namedOnlyScopes := staleScopesForProvider("costco", "default", 14, true)
+		require.Len(t, namedOnlyScopes, 1)
+		assert.Equal(t, "default", namedOnlyScopes[0].Account)
+
+		legacyIsolatedScopes := staleScopesForProvider("costco", "", 14, true)
+		require.Len(t, legacyIsolatedScopes, 1)
+		assert.Equal(t, "", legacyIsolatedScopes[0].Account)
+
+		// Failed named "default" target in multi-sync must NOT cause legacy target to query "default".
+		mixedTargetScopes := staleScopesForTargets([]sync.TargetRunResult{
+			{Target: targets.Target{Provider: targets.ProviderCostco, Account: "", LookbackDays: 14}, Err: nil},
+			{Target: targets.Target{Provider: targets.ProviderCostco, Account: "default", LookbackDays: 30}, Err: os.ErrPermission},
+		})
+		require.Len(t, mixedTargetScopes, 1)
+		assert.Equal(t, "", mixedTargetScopes[0].Account)
+		assert.Equal(t, 14, mixedTargetScopes[0].LookbackDays)
+
+		// Live (DryRun: false) multi-sync with real SQLite persists raw "" for legacy and "default"
+		// for named default so retry commands target the right account.
+		store, err := storage.NewStorage(filepath.Join(t.TempDir(), "coexist_unmatched.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		today := time.Now().UTC().Truncate(24 * time.Hour)
+		monarchStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			q := string(body)
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case strings.Contains(q, "allTransactions"):
+				_, _ = io.WriteString(w, `{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`)
+			case strings.Contains(q, "categories"):
+				_, _ = io.WriteString(w, `{"data":{"categories":[{"id":"cat-groceries","name":"Groceries","isDisabled":false,"group":{"id":"g1","name":"Food","type":"expense"}}]}}`)
+			default:
+				_, _ = io.WriteString(w, `{"data":{"myHousehold":{"id":"hh-1","name":"Home","users":[]}}}`)
+			}
+		}))
+		defer monarchStub.Close()
+
+		mClient, err := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL: monarchStub.URL,
+			Cookie:  "session_id=test",
+		})
+		require.NoError(t, err)
+		serviceClients := &clients.Clients{
+			Monarch:     mClient,
+			Categorizer: categorizer.NewCategorizerWithBackend(&stubCostcoCatBackend{}, clients.NewStorageCache(store, slog.New(slog.DiscardHandler))),
+		}
+
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{
+					LookbackDays: 14,
+					Owner:        "Shared",
+				},
+			},
+		}
+		orderLegacy := &stubCostcoSyncOrder{
+			id: "CST-LEG-UNMATCHED", date: today, total: 55.00,
+			items: []providers.OrderItem{stubCostcoSyncItem{name: "Coffee", price: 55.00}},
+		}
+		orderNamedDef := &stubCostcoSyncOrder{
+			id: "CST-DEF-UNMATCHED", date: today, total: 66.00,
+			items: []providers.OrderItem{stubCostcoSyncItem{name: "Olive Oil", price: 66.00}},
+		}
+		flags, err := ParseMultiSyncFlags(nil, nil) // DryRun: false
+		require.NoError(t, err)
+
+		res, err := RunMultiSyncWithDeps(context.Background(), cfg, flags, store, MultiSyncDeps{
+			Discover: func(*config.Config) (targets.Discovery, error) {
+				return targets.Discovery{CostcoAccounts: []string{"", "default"}}, nil
+			},
+			Preflight: func(pctx context.Context) (sync.PreflightSummary, error) {
+				return sync.MonarchPreflight(pctx, serviceClients)
+			},
+			RunTarget: func(tctx context.Context, target targets.Target, claims *sync.TransactionClaims) (*sync.Result, error) {
+				return sync.RunTargetOrchestration(tctx, target, claims, sync.TargetRunConfig{
+					Config:  cfg,
+					Clients: serviceClients,
+					Storage: store,
+					Logger:  slog.New(slog.DiscardHandler),
+					Account: target.SyncAccount(),
+					DryRun:  false,
+					CreateProvider: func(_ context.Context, _ targets.Target, acct string) (providers.OrderProvider, error) {
+						if acct == "" {
+							return &stubCostcoOrderProvider{orders: []providers.Order{orderLegacy}}, nil
+						}
+						return &stubCostcoOrderProvider{orders: []providers.Order{orderNamedDef}}, nil
+					},
+				})
+			},
+		}, io.Discard)
+		require.NoError(t, err)
+		require.Len(t, res.Targets, 2)
+
+		unmatchedRows, err := store.ListUnmatchedOrders(storage.UnmatchedFilter{})
+		require.NoError(t, err)
+		byOrder := make(map[string]storage.UnmatchedOrder, len(unmatchedRows))
+		for _, u := range unmatchedRows {
+			byOrder[u.OrderID] = u
+		}
+		require.Contains(t, byOrder, "CST-LEG-UNMATCHED")
+		require.Contains(t, byOrder, "CST-DEF-UNMATCHED")
+		assert.Equal(t, "", byOrder["CST-LEG-UNMATCHED"].Account, "legacy Costco unmatched row must persist empty account")
+		assert.Equal(t, "default", byOrder["CST-DEF-UNMATCHED"].Account, "named default Costco unmatched row must persist 'default'")
+		assert.Equal(t, "itemize costco -days 14", sync.FormatRetryCommand("costco", byOrder["CST-LEG-UNMATCHED"].Account, 14))
+		assert.Equal(t, "itemize costco -account default -days 14", sync.FormatRetryCommand("costco", byOrder["CST-DEF-UNMATCHED"].Account, 14))
 	})
 }

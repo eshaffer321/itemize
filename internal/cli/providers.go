@@ -55,10 +55,7 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger, account 
 	costcoLogger := logging.WithSystem(base, "costco")
 	hasSavedTokens := tokens != nil && (tokens.IDToken != "" || tokens.RefreshToken != "")
 	if !hasSavedTokens {
-		displayPath := "~/.costco/tokens.json"
-		if p, pathErr := connectadapter.CostcoTokenPathForAccount(acct); pathErr == nil {
-			displayPath = httpsec.ShortenHomePath(p)
-		}
+		displayPath := costcoDisplayPath(acct, "tokens.json")
 		fixCmd := targets.FixCommand(targets.ProviderCostco, acct, "")
 		return nil, fmt.Errorf("costco: %w (%s not found; run '%s')", ErrProviderNotConfigured, displayPath, fixCmd)
 	}
@@ -313,13 +310,7 @@ func HasCostcoCredentials(_ *config.Config, account string) (bool, string) {
 		return true, fmt.Sprintf("invalid Costco tokens: %v", err)
 	}
 
-	displayPath := "~/.costco/tokens.json"
-	if acct != "" {
-		displayPath = fmt.Sprintf("~/.costco/accounts/%s/tokens.json", acct)
-	}
-	if p, pathErr := connectadapter.CostcoTokenPathForAccount(acct); pathErr == nil {
-		displayPath = httpsec.ShortenHomePath(p)
-	}
+	displayPath := costcoDisplayPath(acct, "tokens.json")
 	if tokens != nil && (tokens.IDToken != "" || tokens.RefreshToken != "") {
 		return true, displayPath
 	}
@@ -327,6 +318,24 @@ func HasCostcoCredentials(_ *config.Config, account string) (bool, string) {
 		return false, tokState.detail
 	}
 	return false, displayPath + " not found"
+}
+
+func costcoDisplayPath(account, filename string) string {
+	acct := strings.TrimSpace(account)
+	var (
+		p   string
+		err error
+	)
+	switch filename {
+	case "config.json":
+		p, err = connectadapter.CostcoConfigPathForAccount(acct)
+	default:
+		p, err = connectadapter.CostcoTokenPathForAccount(acct)
+	}
+	if err == nil {
+		return httpsec.ShortenHomePath(p)
+	}
+	return targets.CostcoDisplayPath(acct, filename)
 }
 
 // InspectCostcoConfig loads saved Costco configuration for account from disk
@@ -389,34 +398,20 @@ func costcoFixHintForError(account string, err error) string {
 	if errors.Is(err, connectadapter.ErrCostcoConfigSymlink) ||
 		errors.Is(err, connectadapter.ErrCostcoConfigNonRegular) ||
 		errors.Is(err, connectadapter.ErrCostcoConfigTooLarge) {
-		display := "~/.costco/config.json"
-		if acct != "" {
-			display = fmt.Sprintf("~/.costco/accounts/%s/config.json", acct)
-		}
-		if p, pathErr := connectadapter.CostcoConfigPathForAccount(acct); pathErr == nil {
-			display = httpsec.ShortenHomePath(p)
-		}
 		return snapshotFileFixHint(
 			targets.ProviderCostco,
 			acct,
-			display,
+			costcoDisplayPath(acct, "config.json"),
 			err,
 			connectadapter.ErrCostcoConfigSymlink,
 			connectadapter.ErrCostcoConfigNonRegular,
 			connectadapter.ErrCostcoConfigTooLarge,
 		)
 	}
-	display := "~/.costco/tokens.json"
-	if acct != "" {
-		display = fmt.Sprintf("~/.costco/accounts/%s/tokens.json", acct)
-	}
-	if p, pathErr := connectadapter.CostcoTokenPathForAccount(acct); pathErr == nil {
-		display = httpsec.ShortenHomePath(p)
-	}
 	return snapshotFileFixHint(
 		targets.ProviderCostco,
 		acct,
-		display,
+		costcoDisplayPath(acct, "tokens.json"),
 		err,
 		connectadapter.ErrCostcoTokenSymlink,
 		connectadapter.ErrCostcoTokenNonRegular,

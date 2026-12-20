@@ -292,10 +292,7 @@ func checkCostcoDoctor(ctx context.Context, cfg *config.Config, target targets.T
 		if tokens == nil || (tokens.IDToken == "" && tokens.RefreshToken == "") {
 			detail := tokState.detail
 			if detail == "" {
-				detail = "~/.costco/tokens.json not found"
-				if account != "" {
-					detail = fmt.Sprintf("~/.costco/accounts/%s/tokens.json not found", account)
-				}
+				detail = targets.CostcoDisplayPath(account, "tokens.json") + " not found"
 			}
 			return doctor.ProviderOutcome{
 				Status: doctor.StatusFail,

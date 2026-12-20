@@ -533,7 +533,7 @@ func TestRunTargetOrchestration(t *testing.T) {
 			nil,
 			TargetRunConfig{
 				Config: staticCfg,
-				OwnerResolver: func(provider, account string) string {
+				OwnerResolver: func(provider, account string, _ bool) string {
 					if provider == targets.ProviderAmazon && account == "wife" {
 						return "Shared"
 					}
@@ -563,7 +563,7 @@ func TestRunTargetOrchestration(t *testing.T) {
 			nil,
 			TargetRunConfig{
 				Config: staticCfg,
-				OwnerResolver: func(string, string) string {
+				OwnerResolver: func(string, string, bool) string {
 					return ""
 				},
 				Clients: sharedClients,
@@ -582,6 +582,41 @@ func TestRunTargetOrchestration(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "", clearedBeforeOwner)
 		assert.Equal(t, "", resCleared.FetchSummary.Owner)
+
+		// Coexisting legacy Costco (DistinctLegacy: true) must resolve provider fallback
+		// owner rather than inheriting AccountOwners["default"].
+		coexistCfg := &config.Config{}
+		coexistCfg.Providers.Costco.Owner = "Shared"
+		coexistCfg.Providers.Costco.AccountOwners = map[string]string{"default": "Jane"}
+		var legacyCoexistOwner string
+		resLegacy, err := RunTargetOrchestration(
+			context.Background(),
+			targets.Target{
+				Provider:       targets.ProviderCostco,
+				Account:        "",
+				DisplayName:    "Costco (~/.costco)",
+				LookbackDays:   7,
+				Configured:     true,
+				DistinctLegacy: true,
+			},
+			nil,
+			TargetRunConfig{
+				Config:  coexistCfg,
+				Clients: sharedClients,
+				Storage: storage.NewMockRepository(),
+				Logger:  slog.New(slog.DiscardHandler),
+				DryRun:  true,
+				CreateProvider: func(_ context.Context, _ targets.Target, _ string) (providers.OrderProvider, error) {
+					return &integProvider{name: "costco", display: "Costco"}, nil
+				},
+				BeforeRun: func(_ providers.OrderProvider, owner string) {
+					legacyCoexistOwner = owner
+				},
+			},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, "Shared", legacyCoexistOwner, "coexisting legacy Costco must not inherit named default owner")
+		assert.Equal(t, "Shared", resLegacy.FetchSummary.Owner)
 	})
 
 	t.Run("PreflightSummary.HasData, TargetRunResult.OK, and MultiRunResult.TotalAllSkipped", func(t *testing.T) {

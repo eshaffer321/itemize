@@ -419,6 +419,43 @@ func TestService_LegacyUnnamedAccountUsesDefaultKeyEvenWhenAccountNameSet(t *tes
 	assert.Equal(t, "Jane", updatedByTarget["costco:partner"].ConfiguredOwner)
 }
 
+func TestService_CoexistingLegacyAndNamedDefaultCostcoStayDistinct(t *testing.T) {
+	dir := t.TempDir()
+	ownersPath := filepath.Join(dir, "owners.yaml")
+
+	baseCfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Costco: config.CostcoConfig{
+				Owner:         "Erick",
+				AccountOwners: map[string]string{"default": "Jane"},
+			},
+		},
+	}
+	svc, err := NewService(baseCfg, ownersPath, func(*config.Config) (targets.Discovery, error) {
+		return targets.Discovery{CostcoAccounts: []string{"", "default"}}, nil
+	})
+	require.NoError(t, err)
+
+	rows, err := svc.List(testHousehold())
+	require.NoError(t, err)
+	require.Len(t, rows, 2, "coexisting legacy and named default must both appear")
+	assert.Equal(t, "costco", rows[0].Target)
+	assert.Equal(t, "", rows[0].Account)
+	assert.Equal(t, "Costco (~/.costco)", rows[0].DisplayName)
+	assert.Equal(t, "Erick", rows[0].ConfiguredOwner)
+
+	assert.Equal(t, "costco:default", rows[1].Target)
+	assert.Equal(t, "default", rows[1].Account)
+	assert.Equal(t, "Costco (default)", rows[1].DisplayName)
+	assert.Equal(t, "Jane", rows[1].ConfiguredOwner)
+
+	// Service.ResolveTargetOwner matches the distinct rows and handles nil safely.
+	var nilSvc *Service
+	assert.Equal(t, "", nilSvc.ResolveTargetOwner("costco", "", true))
+	assert.Equal(t, "Erick", svc.ResolveTargetOwner("costco", "", true))
+	assert.Equal(t, "Jane", svc.ResolveTargetOwner("costco", "default", false))
+}
+
 func TestService_UnnamedAmazonWithLegacyBlankAndDefaultAccountOwners(t *testing.T) {
 	testenv.Isolate(t)
 	dir := t.TempDir()

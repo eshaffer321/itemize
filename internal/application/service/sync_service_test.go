@@ -3095,7 +3095,7 @@ func TestSyncService_WithOwnerResolverAppliesLiveUpdates(t *testing.T) {
 		currentOwner = v
 		mu.Unlock()
 	}
-	getOwner := func(provider, account string) string {
+	getOwner := func(provider, account string, _ bool) string {
 		if provider != targets.ProviderWalmart {
 			return ""
 		}

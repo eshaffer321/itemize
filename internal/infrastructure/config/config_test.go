@@ -1076,4 +1076,32 @@ func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
 	explicitCfg := LoadOrEnv_WithPath(explicitYAML)
 	assert.Equal(t, "yaml-acct", explicitCfg.Providers.Costco.AccountName)
 	assert.Equal(t, "yaml-acct", ResolveDefaultAccount(explicitCfg, "costco", ""))
+
+	// ResolveTargetOwner never substitutes AccountName and isolates coexisting legacy
+	// accounts from AccountOwners["default"] when distinctLegacy is true.
+	var nilCfg *Config
+	assert.Equal(t, "", nilCfg.ResolveTargetOwner("costco", "", false))
+	targetCfg := &Config{
+		Providers: ProvidersConfig{
+			Costco: CostcoConfig{
+				AccountName:   "partner",
+				Owner:         "Erick",
+				AccountOwners: map[string]string{"default": "Jane", "partner": "Shared"},
+			},
+			Amazon:    AmazonConfig{AccountName: "wife", AccountOwners: map[string]string{"default": "Erick", "wife": "Jane"}},
+			Target:    TargetConfig{AccountName: "wife", AccountOwners: map[string]string{"default": "Shared"}},
+			Walmart:   WalmartConfig{Owner: "Erick"},
+			HomeDepot: HomeDepotConfig{Owner: "Shared"},
+		},
+	}
+	assert.Equal(t, "Jane", targetCfg.ResolveTargetOwner("costco", "default", false))
+	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("costco", "", true), "distinctLegacy falls back to provider owner, not AccountOwners[default]")
+	assert.Equal(t, "Shared", targetCfg.ResolveTargetOwner("costco", "partner", false))
+	targetCfg.Providers.Costco.AccountOwners[""] = "LegacyOnly"
+	assert.Equal(t, "LegacyOnly", targetCfg.ResolveTargetOwner("costco", "", true))
+	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("amazon", "default", false))
+	assert.Equal(t, "Shared", targetCfg.ResolveTargetOwner("target", "default", false))
+	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("walmart", "", false))
+	assert.Equal(t, "Shared", targetCfg.ResolveTargetOwner("homedepot", "", false))
+	assert.Equal(t, "", targetCfg.ResolveTargetOwner("unknown", "", false))
 }

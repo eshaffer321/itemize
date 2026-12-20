@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	appunmatched "github.com/eshaffer321/itemize/internal/application/unmatched"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -553,6 +554,12 @@ func staleScopesForProvider(provider, account string, lookbackDays int, includeD
 		return nil
 	}
 	acct := strings.TrimSpace(account)
+	if p == "costco" && includeDefaultAlias {
+		acct = connectadapter.ResolveCostcoAccountAlias(acct)
+		if acct == "" && connectadapter.HasCostcoNamedDefault() {
+			includeDefaultAlias = false
+		}
+	}
 	if (p == "amazon" || p == "costco") && acct == "" {
 		scopes := []StaleTargetScope{{
 			Provider:     p,
@@ -581,12 +588,12 @@ func staleScopesForProvider(provider, account string, lookbackDays int, includeD
 // staleScopesForTargets builds stale-unmatched query scopes for healthy
 // multi-sync targets while preserving legacy Amazon/Costco account = "" rows
 // alongside the "default" display alias when no separate explicit "default"
-// target ran.
+// target exists (regardless of whether that explicit "default" target succeeded).
 func staleScopesForTargets(results []sync.TargetRunResult) []StaleTargetScope {
 	hasExplicitDefault := make(map[string]bool, 2)
 	for _, tr := range results {
 		p := strings.ToLower(strings.TrimSpace(tr.Target.Provider))
-		if tr.Err == nil && (p == "amazon" || p == "costco") && strings.TrimSpace(tr.Target.Account) == "default" {
+		if (p == "amazon" || p == "costco") && strings.TrimSpace(tr.Target.Account) == "default" {
 			hasExplicitDefault[p] = true
 		}
 	}
@@ -598,10 +605,10 @@ func staleScopesForTargets(results []sync.TargetRunResult) []StaleTargetScope {
 		}
 		// Anonymous Amazon/Costco targets map "" -> "default" via DisplayAccount(),
 		// so pass the raw Target.Account to retain legacy "" rows and only add
-		// the "default" alias when no separate "default" target ran.
+		// the "default" alias when no separate "default" target exists.
 		p := strings.ToLower(strings.TrimSpace(tr.Target.Provider))
 		if (p == "amazon" || p == "costco") && strings.TrimSpace(tr.Target.Account) == "" {
-			scopes = append(scopes, staleScopesForProvider(tr.Target.Provider, "", tr.Target.LookbackDays, !hasExplicitDefault[p])...)
+			scopes = append(scopes, staleScopesForProvider(tr.Target.Provider, "", tr.Target.LookbackDays, !hasExplicitDefault[p] && !tr.Target.DistinctLegacy)...)
 			continue
 		}
 		acct := tr.Target.DisplayAccount()

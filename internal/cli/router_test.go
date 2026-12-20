@@ -1668,7 +1668,7 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 	testenv.Isolate(t)
 
 	t.Run("nil config falls back cleanly", func(t *testing.T) {
-		meta := buildSyncTelemetryMeta(nil, "single", "walmart", "", SyncFlags{})
+		meta := buildSyncTelemetryMeta(nil, "single", "walmart", "", false, SyncFlags{})
 		assert.Equal(t, telemetry.SyncMeta{
 			Invocation:   "single",
 			LLMProvider:  "unknown",
@@ -1693,38 +1693,38 @@ func TestBuildSyncTelemetryMeta(t *testing.T) {
 			},
 		}
 
-		amzDefault := buildSyncTelemetryMeta(cfg, "single", "amazon", "", SyncFlags{})
+		amzDefault := buildSyncTelemetryMeta(cfg, "single", "amazon", "", false, SyncFlags{})
 		assert.Equal(t, "openai", amzDefault.LLMProvider)
 		assert.False(t, amzDefault.CacheEnabled)
 		assert.True(t, amzDefault.HasSyncTag)
 		assert.True(t, amzDefault.HasOwner)
 
-		amzOther := buildSyncTelemetryMeta(cfg, "sync", "amazon", "other", SyncFlags{})
+		amzOther := buildSyncTelemetryMeta(cfg, "sync", "amazon", "other", false, SyncFlags{})
 		assert.False(t, amzOther.HasOwner)
 
-		tgtDefault := buildSyncTelemetryMeta(cfg, "single", "target", "", SyncFlags{})
+		tgtDefault := buildSyncTelemetryMeta(cfg, "single", "target", "", false, SyncFlags{})
 		assert.True(t, tgtDefault.HasOwner)
 
-		tgtNamed := buildSyncTelemetryMeta(cfg, "sync", "target", "wife", SyncFlags{})
+		tgtNamed := buildSyncTelemetryMeta(cfg, "sync", "target", "wife", false, SyncFlags{})
 		assert.False(t, tgtNamed.HasOwner)
 	})
 
 	t.Run("selects claude-cli and falls back to unknown on invalid provider", func(t *testing.T) {
 		cliMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "claude-cli"},
-		}, "single", "walmart", "", SyncFlags{})
+		}, "single", "walmart", "", false, SyncFlags{})
 		assert.Equal(t, "claude-cli", cliMeta.LLMProvider)
 
 		agyMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "agy-cli"},
-		}, "single", "walmart", "", SyncFlags{})
+		}, "single", "walmart", "", false, SyncFlags{})
 		if runtime.GOOS != "windows" {
 			assert.Equal(t, "agy-cli", agyMeta.LLMProvider)
 		}
 
 		unknownMeta := buildSyncTelemetryMeta(&config.Config{
 			Categorizer: config.CategorizerConfig{Provider: "bogus"},
-		}, "single", "walmart", "", SyncFlags{})
+		}, "single", "walmart", "", false, SyncFlags{})
 		assert.Equal(t, "unknown", unknownMeta.LLMProvider)
 	})
 }
@@ -2014,7 +2014,7 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 		code, stdout, stderr := runTestCLI(t, r, []string{"amazon", "-list-accounts", "-json"}, "")
 		assert.Equal(t, ExitCodeOK, code)
 		assert.Empty(t, stderr)
-		var payload AmazonListAccountsJSONOutput
+		var payload ProviderListAccountsJSONOutput
 		require.NoError(t, json.Unmarshal([]byte(stdout), &payload))
 		assert.True(t, payload.OK)
 		assert.Equal(t, "list_accounts", payload.Action)

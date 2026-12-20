@@ -3198,7 +3198,7 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 				},
 			},
 			service.WithTargetDiscoverer(discover),
-			service.WithOwnerResolver(ownersSvc.ResolveOwner),
+			service.WithOwnerResolver(ownersSvc.ResolveTargetOwner),
 		)
 
 		srv := api.NewServer(

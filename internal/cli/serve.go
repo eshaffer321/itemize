@@ -245,7 +245,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 			syncOpts = append(syncOpts, service.WithTargetDiscoverer(deps.discoverTargets))
 		}
 		if ownersSvc != nil {
-			syncOpts = append(syncOpts, service.WithOwnerResolver(ownersSvc.ResolveOwner))
+			syncOpts = append(syncOpts, service.WithOwnerResolver(ownersSvc.ResolveTargetOwner))
 		}
 		syncService = service.NewSyncService(cfg, nil, store, rootLogger, providerFactory, syncOpts...)
 

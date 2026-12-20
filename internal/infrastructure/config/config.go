@@ -863,6 +863,43 @@ func (c *Config) ResolveOwner(provider, account string) string {
 	}
 }
 
+// ResolveTargetOwner resolves the configured household owner for an already-
+// resolved target. Unlike ResolveOwner, it never substitutes AccountName when
+// account is empty, and when distinctLegacy is true (legacy ~/.costco/
+// coexisting with named ~/.costco/accounts/default/) it looks up only the
+// legacy "" key and provider fallback so legacy orders never inherit the named
+// "default" account's owner.
+func (c *Config) ResolveTargetOwner(provider, account string, distinctLegacy bool) string {
+	if c == nil {
+		return ""
+	}
+	acct := strings.TrimSpace(account)
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "amazon":
+		return resolveTargetAccountOwner(c.Providers.Amazon.AccountOwners, c.Providers.Amazon.Owner, acct, distinctLegacy)
+	case "target":
+		return resolveTargetAccountOwner(c.Providers.Target.AccountOwners, c.Providers.Target.Owner, acct, distinctLegacy)
+	case "costco":
+		return resolveTargetAccountOwner(c.Providers.Costco.AccountOwners, c.Providers.Costco.Owner, acct, distinctLegacy)
+	case "walmart":
+		return strings.TrimSpace(c.Providers.Walmart.Owner)
+	case "homedepot":
+		return strings.TrimSpace(c.Providers.HomeDepot.Owner)
+	default:
+		return ""
+	}
+}
+
+func resolveTargetAccountOwner(accountOwners map[string]string, fallbackOwner, acct string, distinctLegacy bool) string {
+	if distinctLegacy && acct == "" {
+		if v := strings.TrimSpace(accountOwners[""]); v != "" {
+			return v
+		}
+		return strings.TrimSpace(fallbackOwner)
+	}
+	return resolveAccountOwner(accountOwners, fallbackOwner, acct)
+}
+
 func resolveAccountOwner(accountOwners map[string]string, fallbackOwner, lookupAcct string) string {
 	if lookupAcct == "" {
 		lookupAcct = "default"

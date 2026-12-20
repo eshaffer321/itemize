@@ -150,7 +150,7 @@ func MonarchPreflight(ctx context.Context, serviceClients *clients.Clients) (Pre
 // one resolved sync target through Orchestrator.Run.
 type TargetRunConfig struct {
 	Config         *config.Config
-	OwnerResolver  func(provider, account string) string // Optional; falls back to Config.ResolveOwner when nil
+	OwnerResolver  func(provider, account string, distinctLegacy bool) string // Optional; falls back to Config.ResolveTargetOwner when nil
 	Clients        *clients.Clients
 	Storage        storage.Repository
 	Logger         *slog.Logger
@@ -182,12 +182,12 @@ func RunTargetOrchestration(
 		return nil, err
 	}
 
-	ownerAcct := target.DisplayAccount()
+	ownerAcct := target.OwnerAccount()
 	var owner string
 	if rc.OwnerResolver != nil {
-		owner = rc.OwnerResolver(target.Provider, ownerAcct)
+		owner = rc.OwnerResolver(target.Provider, ownerAcct, target.DistinctLegacy)
 	} else if rc.Config != nil {
-		owner = rc.Config.ResolveOwner(target.Provider, ownerAcct)
+		owner = rc.Config.ResolveTargetOwner(target.Provider, ownerAcct, target.DistinctLegacy)
 	}
 	if rc.BeforeRun != nil {
 		rc.BeforeRun(provider, owner)

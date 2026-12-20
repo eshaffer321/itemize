@@ -157,7 +157,7 @@ func RunMultiSyncCommand(
 				Clients: serviceClients,
 				Storage: store,
 				Logger:  syncLogger,
-				Account: target.DisplayAccount(),
+				Account: target.SyncAccount(),
 				DryRun:  flags.DryRun,
 				Force:   flags.Force,
 				Verbose: flags.Verbose,

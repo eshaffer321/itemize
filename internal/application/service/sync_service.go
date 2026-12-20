@@ -134,9 +134,9 @@ type TargetDiscoverer func(cfg *config.Config) (targets.Discovery, error)
 // failed multi-sync target before appsync.RunMulti falls back to targets.FixCommand.
 type FixHintResolver func(target targets.Target, err error) string
 
-// OwnerResolver resolves the effective configured household owner for a provider
-// and optional account without reading mutable *config.Config maps directly.
-type OwnerResolver func(provider, account string) string
+// OwnerResolver resolves the effective configured household owner for a
+// resolved target without reading mutable *config.Config maps directly.
+type OwnerResolver func(provider, account string, distinctLegacy bool) string
 
 // ClientFactory resolves fresh Monarch and categorizer clients for a sync job
 // so credential updates take effect without restarting `itemize serve`.
@@ -736,11 +736,24 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, jobClients *
 		LastUpdate:   time.Now(),
 	})
 
+	distinctLegacy := false
+	if job.Request.Provider == targets.ProviderCostco && job.Request.Account == "" && s.discoverTargets != nil {
+		if disc, discErr := s.discoverTargets(s.cfg); discErr == nil {
+			for _, acct := range disc.CostcoAccounts {
+				if acct == "default" {
+					distinctLegacy = true
+					break
+				}
+			}
+		}
+	}
+
 	target := targets.Target{
-		Provider:     job.Request.Provider,
-		Account:      job.Request.Account,
-		LookbackDays: job.Request.LookbackDays,
-		MaxOrders:    job.Request.MaxOrders,
+		Provider:       job.Request.Provider,
+		Account:        job.Request.Account,
+		LookbackDays:   job.Request.LookbackDays,
+		MaxOrders:      job.Request.MaxOrders,
+		DistinctLegacy: distinctLegacy,
 	}
 
 	result, err := appsync.RunTargetOrchestration(ctx, target, nil, appsync.TargetRunConfig{
@@ -897,7 +910,7 @@ func (s *SyncService) runMultiSyncJob(
 			Clients:        jobClients,
 			Storage:        s.storage,
 			Logger:         syncLogger,
-			Account:        target.DisplayAccount(),
+			Account:        target.SyncAccount(),
 			DryRun:         req.DryRun,
 			Force:          req.Force,
 			Verbose:        req.Verbose,

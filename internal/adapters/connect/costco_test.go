@@ -1665,9 +1665,46 @@ func TestCostcoConnector_MultiAccountEdgeCasesAndLeases(t *testing.T) {
 
 	namedDefDir := filepath.Join(costcoDir, "accounts", "default")
 	require.NoError(t, os.MkdirAll(namedDefDir, 0o700))
+
+	// Disconnected config-only named default (preserving custom warehouse) must not alias to legacy.
+	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "config.json"), []byte(`{"warehouse_number":"421"}`), 0o600))
+	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "config-only named default must not fall back to legacy")
+	assert.True(t, HasCostcoNamedDefault())
+	require.NoError(t, os.Remove(filepath.Join(namedDefDir, "config.json")))
+
+	// Empty (0-byte) named default tokens.json must also prevent legacy fallback.
+	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), nil, 0o600))
+	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "empty-token named default must not fall back to legacy")
+
+	// Broken JSON named default must not fall back to legacy.
 	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{corrupt`), 0o600))
 	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "broken named default must not fall back to legacy")
 
+	// Valid named default coexisting with legacy stays distinct in both alias resolution and Status.
 	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{"id_token":"named","refresh_token":"rt"}`), 0o600))
 	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "valid named default stays distinct from legacy")
+
+	stBoth, err := conn.Status(t.Context())
+	require.NoError(t, err)
+	assert.True(t, stBoth.Connected)
+	assert.Equal(t, []string{"default", "~/.costco"}, stBoth.Accounts, "Status must keep legacy and named default distinct")
+
+	// Account-aware recovery command when a named account's config/token file is a symlink.
+	if runtime.GOOS != "windows" {
+		partnerDir := filepath.Join(costcoDir, "accounts", "partner")
+		require.NoError(t, os.MkdirAll(partnerDir, 0o700))
+		realCfg := filepath.Join(t.TempDir(), "real-config.json")
+		require.NoError(t, os.WriteFile(realCfg, []byte(`{"warehouse_number":"100"}`), 0o600))
+		symCfg := filepath.Join(partnerDir, "config.json")
+		require.NoError(t, os.Symlink(realCfg, symCfg))
+		_, symErr := LoadCostcoConfig(symCfg)
+		require.ErrorIs(t, symErr, ErrCostcoConfigSymlink)
+		assert.Contains(t, symErr.Error(), "itemize connect costco -account partner")
+
+		symTok := filepath.Join(partnerDir, "tokens.json")
+		require.NoError(t, os.Symlink(realCfg, symTok))
+		_, symTokErr := LoadCostcoTokens(symTok)
+		require.ErrorIs(t, symTokErr, ErrCostcoTokenSymlink)
+		assert.Contains(t, symTokErr.Error(), "itemize connect costco -account partner")
+	}
 }
