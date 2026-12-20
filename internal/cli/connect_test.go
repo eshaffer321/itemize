@@ -614,13 +614,25 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		assert.True(t, costcoDesc.SupportsAccounts)
 		assert.True(t, costcoDesc.SupportsPaste)
 
-		// Invalid -account name (path traversal) is a usage error for costco.
+		// Invalid -account name (path traversal) is a usage error for costco and
+		// rejects before prompting/reading stdin on -paste.
+		var pasteErrOut bytes.Buffer
 		err := RunConnectCommand(t.Context(), &config.Config{}, ConnectDeps{
 			Service:    svc,
-			IsTerminal: func(io.Reader) bool { return false },
-		}, nil, []string{"costco", "-paste", "-account", "../evil"}, strings.NewReader(`{"id_token":"a","refresh_token":"b"}`), io.Discard, io.Discard)
+			IsTerminal: func(io.Reader) bool { return true },
+		}, nil, []string{"costco", "-paste", "-account", "../evil"}, strings.NewReader(""), io.Discard, &pasteErrOut)
 		require.Error(t, err)
+		assert.True(t, isUsageError(err), "invalid Costco account name must exit with usage code")
+		assert.ErrorIs(t, err, appconnect.ErrInvalidAccountName)
 		assert.Contains(t, err.Error(), "invalid Costco account name")
+		assert.Empty(t, pasteErrOut.String(), "invalid -account must fail before prompting on stdin")
+
+		// Invalid -account name on disconnect is also a usage error for costco.
+		discBadErr := RunDisconnectCommand(t.Context(), &config.Config{}, ConnectDeps{Service: svc}, nil, []string{"costco", "-account", "../evil"}, io.Discard, io.Discard)
+		require.Error(t, discBadErr)
+		assert.True(t, isUsageError(discBadErr), "disconnect with invalid Costco account must exit with usage code")
+		assert.ErrorIs(t, discBadErr, appconnect.ErrInvalidAccountName)
+		assert.Contains(t, discBadErr.Error(), "invalid Costco account name")
 
 		// Human summary formats verified Costco expiry and safe dry-run next step.
 		exp := time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC)

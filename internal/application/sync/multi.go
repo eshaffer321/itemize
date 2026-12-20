@@ -182,11 +182,12 @@ func RunTargetOrchestration(
 		return nil, err
 	}
 
+	ownerAcct := target.DisplayAccount()
 	var owner string
 	if rc.OwnerResolver != nil {
-		owner = rc.OwnerResolver(target.Provider, target.Account)
+		owner = rc.OwnerResolver(target.Provider, ownerAcct)
 	} else if rc.Config != nil {
-		owner = rc.Config.ResolveOwner(target.Provider, target.Account)
+		owner = rc.Config.ResolveOwner(target.Provider, ownerAcct)
 	}
 	if rc.BeforeRun != nil {
 		rc.BeforeRun(provider, owner)

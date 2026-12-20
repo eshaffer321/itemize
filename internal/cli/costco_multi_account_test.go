@@ -549,4 +549,48 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 		assert.Equal(t, ExitCodeError, code)
 		assert.Contains(t, stderr, "Failed to list Costco accounts")
 	})
+
+	t.Run("default alias and AccountName isolation in single-provider creation", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		baseDir := filepath.Join(home, ".costco")
+		partnerDir := filepath.Join(baseDir, "accounts", "partner")
+		require.NoError(t, os.MkdirAll(baseDir, 0o700))
+		require.NoError(t, os.MkdirAll(partnerDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(baseDir, "tokens.json"), []byte(`{"id_token":"leg","refresh_token":"rt-leg"}`), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(partnerDir, "tokens.json"), []byte(`{"id_token":"part","refresh_token":"rt-part"}`), 0o600))
+
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{
+					AccountName: "partner",
+				},
+			},
+		}
+
+		// With only legacy ~/.costco/ and named partner (no accounts/default/),
+		// "default" aliases to legacy ~/.costco/ so unmatched retry hints and
+		// POST /api/sync {"provider":"costco","account":"default"} succeed.
+		pDef, err := NewCostcoProviderWithLogger(cfg, nil, "default")
+		require.NoError(t, err)
+		require.NotNil(t, pDef)
+
+		// Explicit "" in multi-sync (newProviderForAccount) stays on legacy ~/.costco/
+		// even when AccountName="partner" is configured (verified by removing partner tokens).
+		require.NoError(t, os.Remove(filepath.Join(partnerDir, "tokens.json")))
+		pLegacy, err := newProviderForAccount(context.Background(), cfg, nil, targets.ProviderCostco, "")
+		require.NoError(t, err, "empty target account must use legacy ~/.costco/, not AccountName=partner")
+		require.NotNil(t, pLegacy)
+
+		_, err = newProviderForAccount(context.Background(), cfg, nil, targets.ProviderCostco, "partner")
+		require.ErrorIs(t, err, ErrProviderNotConfigured)
+
+		// Once a broken ~/.costco/accounts/default/ exists, "default" must fail loudly
+		// rather than silently falling back to legacy ~/.costco/.
+		namedDefDir := filepath.Join(baseDir, "accounts", "default")
+		require.NoError(t, os.MkdirAll(namedDefDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{corrupt`), 0o600))
+		_, err = NewCostcoProviderWithLogger(cfg, nil, "default")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "failed to load Costco tokens")
+	})
 }

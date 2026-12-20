@@ -298,4 +298,35 @@ func TestProvidersHandler_List(t *testing.T) {
 		}
 		assert.Equal(t, "StaticOwner", walmartOwner)
 	})
+
+	t.Run("legacy unnamed Costco target resolves default owner even when AccountName is set", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{
+					AccountName: "partner",
+					Accounts:    []string{"default", "partner"},
+					AccountOwners: map[string]string{
+						"default": "Erick",
+						"partner": "Jane",
+					},
+				},
+			},
+		}
+		disc := targets.Discovery{CostcoAccounts: []string{"", "partner"}}
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, nil)
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		costcoOwners := make(map[string]string)
+		for _, p := range resp.Providers {
+			if p.Provider == targets.ProviderCostco {
+				costcoOwners[p.DisplayName] = p.Owner
+			}
+		}
+		assert.Equal(t, "Erick", costcoOwners["Costco (default)"])
+		assert.Equal(t, "Jane", costcoOwners["Costco (partner)"])
+	})
 }

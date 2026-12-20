@@ -16,6 +16,7 @@ import (
 
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 )
@@ -411,8 +412,12 @@ func validateConnectPasteTarget(svc *appconnect.Service, target, account string)
 			if !desc.SupportsPaste {
 				return asUsageError(fmt.Errorf("%w: %s", appconnect.ErrPasteUnsupported, target))
 			}
-			if !desc.SupportsAccounts && strings.TrimSpace(account) != "" {
+			acct := strings.TrimSpace(account)
+			if !desc.SupportsAccounts && acct != "" {
 				return asUsageError(appconnect.ErrAccountUnsupported)
+			}
+			if acct != "" && !targets.IsValidAccountName(acct) {
+				return asUsageError(fmt.Errorf("invalid %s account name %q: %w (use only letters, numbers, dashes, and underscores)", desc.DisplayName, acct, appconnect.ErrInvalidAccountName))
 			}
 			return nil
 		}
@@ -428,7 +433,7 @@ func classifyConnectStartError(err error) error {
 		errors.Is(err, appconnect.ErrPasteUnsupported) ||
 		errors.Is(err, appconnect.ErrAccountUnsupported) ||
 		errors.Is(err, appconnect.ErrAccountRequired) ||
-		strings.Contains(strings.ToLower(err.Error()), "invalid amazon account name") ||
+		errors.Is(err, appconnect.ErrInvalidAccountName) ||
 		strings.Contains(strings.ToLower(err.Error()), "cannot combine -paste with -browser") {
 		return asUsageError(err)
 	}

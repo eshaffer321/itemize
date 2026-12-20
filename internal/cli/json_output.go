@@ -749,7 +749,7 @@ func buildMultiSyncJSONOutput(
 		if tr.Result != nil && tr.Result.FetchSummary.Owner != "" {
 			owner = tr.Result.FetchSummary.Owner
 		} else if cfg != nil {
-			owner = cfg.ResolveOwner(tr.Target.Provider, tr.Target.Account)
+			owner = cfg.ResolveOwner(tr.Target.Provider, acct)
 		}
 
 		tJSON := MultiSyncTargetJSON{

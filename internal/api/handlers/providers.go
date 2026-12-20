@@ -70,7 +70,7 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 				fixHint = httpsec.SanitizeDiagnosticText(targets.FixCommand(t.Provider, t.Account, targets.FixCookieFile(cfg, t.Provider)))
 			}
 			entries = append(entries, buildProviderTarget(
-				cfg, t.Provider, t.Account, t.DisplayName, statusStr,
+				cfg, t.Provider, t.Account, t.DisplayAccount(), t.DisplayName, statusStr,
 				t.Configured, t.LookbackDays, t.MaxOrders, detail, fixHint,
 			))
 		}
@@ -97,7 +97,7 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 			}
 			lookbackDays, maxOrders := targets.ResolveLimits(cfg, s.Provider, nil, nil)
 			entries = append(entries, buildProviderTarget(
-				cfg, s.Provider, s.Account, s.DisplayName, statusStr,
+				cfg, s.Provider, s.Account, s.Account, s.DisplayName, statusStr,
 				configured, lookbackDays, maxOrders, detail, fixHint,
 			))
 		}
@@ -111,7 +111,7 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 
 func buildProviderTarget(
 	cfg *config.Config,
-	provider, account, displayName, statusStr string,
+	provider, account, ownerAccount, displayName, statusStr string,
 	configured bool,
 	lookbackDays, maxOrders int,
 	detail, fixHint string,
@@ -127,7 +127,7 @@ func buildProviderTarget(
 		Status:           statusStr,
 		LookbackDays:     lookbackDays,
 		MaxOrders:        maxOrders,
-		Owner:            cfg.ResolveOwner(provider, account),
+		Owner:            cfg.ResolveOwner(provider, ownerAccount),
 		Detail:           detail,
 		FixHint:          fixHint,
 	}

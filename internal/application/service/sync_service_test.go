@@ -2803,27 +2803,31 @@ func TestSyncService_SingleAndMultiSyncResolveSameOwner(t *testing.T) {
 	testenv.Isolate(t)
 
 	for _, tc := range []struct {
-		name      string
-		cfg       func() *config.Config
-		disc      targets.Discovery
-		wantOwner string
+		name            string
+		provider        string
+		cfg             func() *config.Config
+		disc            targets.Discovery
+		wantSingleOwner string
+		wantMultiOwners map[string]string
 	}{
 		{
-			name: "configured Amazon AccountName and AccountOwners agree across single and multi sync",
+			name:     "configured Amazon AccountName and AccountOwners agree across single and multi sync",
+			provider: "amazon",
 			cfg: func() *config.Config {
 				c := &config.Config{}
 				c.Providers.Amazon.AccountName = "wife"
-				c.Providers.Amazon.Accounts = []string{"default", "wife"}
 				c.Providers.Amazon.AccountOwners = map[string]string{
 					"wife": "Shared",
 				}
 				return c
 			},
-			disc:      targets.Discovery{AmazonAccounts: []string{"", "wife"}},
-			wantOwner: "Shared",
+			disc:            targets.Discovery{AmazonAccounts: []string{"", "wife"}},
+			wantSingleOwner: "Shared",
+			wantMultiOwners: map[string]string{"wife": "Shared"},
 		},
 		{
-			name: "legacy Amazon default owner agrees across single and multi sync",
+			name:     "legacy Amazon default owner agrees across single and multi sync",
+			provider: "amazon",
 			cfg: func() *config.Config {
 				c := &config.Config{}
 				c.Providers.Amazon.AccountOwners = map[string]string{
@@ -2831,8 +2835,25 @@ func TestSyncService_SingleAndMultiSyncResolveSameOwner(t *testing.T) {
 				}
 				return c
 			},
-			disc:      targets.Discovery{AmazonAccounts: []string{""}},
-			wantOwner: "Shared",
+			disc:            targets.Discovery{AmazonAccounts: []string{""}},
+			wantSingleOwner: "Shared",
+			wantMultiOwners: map[string]string{"default": "Shared"},
+		},
+		{
+			name:     "Costco legacy default is not hijacked by configured AccountName during multi sync",
+			provider: "costco",
+			cfg: func() *config.Config {
+				c := &config.Config{}
+				c.Providers.Costco.AccountName = "partner"
+				c.Providers.Costco.Accounts = []string{"default", "partner"}
+				c.Providers.Costco.AccountOwners = map[string]string{
+					"default": "Shared",
+				}
+				return c
+			},
+			disc:            targets.Discovery{CostcoAccounts: []string{"", "partner"}},
+			wantSingleOwner: "",
+			wantMultiOwners: map[string]string{"default": "Shared", "partner": ""},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2847,10 +2868,10 @@ func TestSyncService_SingleAndMultiSyncResolveSameOwner(t *testing.T) {
 			}
 
 			svc := NewSyncService(tc.cfg(), sharedClients, store, testLogger(), map[string]ProviderFactory{
-				"amazon": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				tc.provider: func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
 					return &syncTestProvider{
-						name:        "amazon",
-						displayName: "Amazon (" + account + ")",
+						name:        tc.provider,
+						displayName: tc.provider + " (" + account + ")",
 					}, nil
 				},
 			}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
@@ -2863,7 +2884,7 @@ func TestSyncService_SingleAndMultiSyncResolveSameOwner(t *testing.T) {
 			})
 
 			// Single-provider POST /api/sync path.
-			singleID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "amazon", DryRun: true})
+			singleID, err := svc.StartSync(context.Background(), SyncRequest{Provider: tc.provider, DryRun: true})
 			require.NoError(t, err)
 			var singleJob *SyncJob
 			require.Eventually(t, func() bool {
@@ -2876,14 +2897,14 @@ func TestSyncService_SingleAndMultiSyncResolveSameOwner(t *testing.T) {
 			}, 5*time.Second, 10*time.Millisecond)
 			require.Equal(t, StatusCompleted, singleJob.Status, "error=%v", singleJob.Error)
 			require.NotNil(t, singleJob.Result)
-			assert.Equal(t, tc.wantOwner, singleJob.Result.FetchSummary.Owner)
+			assert.Equal(t, tc.wantSingleOwner, singleJob.Result.FetchSummary.Owner)
 
-			// Wait for amazon provider lock release before starting multi-sync.
+			// Wait for provider lock release before starting multi-sync.
 			require.Eventually(t, func() bool {
-				if !svc.tryLockProvider("amazon") {
+				if !svc.tryLockProvider(tc.provider) {
 					return false
 				}
-				svc.unlockProvider("amazon")
+				svc.unlockProvider(tc.provider)
 				return true
 			}, 2*time.Second, 10*time.Millisecond)
 
@@ -2901,11 +2922,14 @@ func TestSyncService_SingleAndMultiSyncResolveSameOwner(t *testing.T) {
 			}, 5*time.Second, 10*time.Millisecond)
 			require.Equal(t, StatusCompleted, multiJob.Status, "error=%v", multiJob.Error)
 			require.NotNil(t, multiJob.MultiResult)
-			require.NotEmpty(t, multiJob.MultiResult.Targets)
+			require.Len(t, multiJob.MultiResult.Targets, len(tc.wantMultiOwners))
 			for _, tr := range multiJob.MultiResult.Targets {
 				require.NotNil(t, tr.Result)
-				assert.Equal(t, singleJob.Result.FetchSummary.Owner, tr.Result.FetchSummary.Owner,
-					"POST /api/sync and POST /api/sync/all must resolve the same owner")
+				acct := tr.Target.DisplayAccount()
+				wantOwner, ok := tc.wantMultiOwners[acct]
+				require.True(t, ok, "unexpected target account %q", acct)
+				assert.Equal(t, wantOwner, tr.Result.FetchSummary.Owner,
+					"target %s:%s owner mismatch", tr.Target.Provider, acct)
 			}
 		})
 	}

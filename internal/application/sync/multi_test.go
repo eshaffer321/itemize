@@ -430,7 +430,7 @@ func TestRunTargetOrchestration(t *testing.T) {
 	t.Run("resolves exact account and owner, invokes hooks, and wires shared Options", func(t *testing.T) {
 		cfg := &config.Config{}
 		cfg.Providers.Amazon.AccountName = "wife"
-		cfg.Providers.Amazon.AccountOwners = map[string]string{"wife": "Shared"}
+		cfg.Providers.Amazon.AccountOwners = map[string]string{"default": "Shared", "wife": "Jane"}
 		cfg.Providers.Target.AccountName = "family"
 
 		txCalls := 0
@@ -486,7 +486,7 @@ func TestRunTargetOrchestration(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, res)
 		assert.Equal(t, "", gotCreateAccount, "legacy Amazon account must stay empty")
-		assert.Equal(t, "Shared", gotBeforeOwner, "owner must match cfg.ResolveOwner")
+		assert.Equal(t, "Shared", gotBeforeOwner, "legacy unnamed target must resolve default owner, not AccountName")
 		assert.Equal(t, "Shared", res.FetchSummary.Owner)
 		assert.True(t, gotOpts.DryRun)
 		assert.True(t, gotOpts.Force)

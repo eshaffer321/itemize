@@ -209,10 +209,7 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 	seen := make(map[string]bool)
 
 	for _, t := range runnable {
-		cfgAcct := config.ResolveDefaultAccount(eff, t.Provider, t.Account)
-		if cfgAcct == "" {
-			cfgAcct = t.DisplayAccount()
-		}
+		cfgAcct := t.DisplayAccount()
 		key := targets.TargetKey(t.Provider, cfgAcct)
 		if seen[key] {
 			continue

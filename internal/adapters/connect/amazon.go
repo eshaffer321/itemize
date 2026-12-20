@@ -108,7 +108,7 @@ func (c *AmazonConnector) NormalizeAccount(req appconnect.Request) (string, erro
 func ResolveAmazonCookieFile(cfg *config.Config, cookieFile, account string) (path string, isCustom bool, err error) {
 	acct := strings.TrimSpace(account)
 	if acct != "" && !targets.IsValidAccountName(acct) {
-		return "", false, fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", acct)
+		return "", false, fmt.Errorf("invalid Amazon account name %q: %w (use only letters, numbers, dashes, and underscores)", acct, appconnect.ErrInvalidAccountName)
 	}
 	cf := strings.TrimSpace(cookieFile)
 	if cf == "" && acct == "" && cfg != nil {
@@ -433,7 +433,7 @@ func PrepareAmazonProfile(account string) (string, error) {
 		return "", errors.New("amazon setup requires -account <name>")
 	}
 	if !targets.IsValidAccountName(account) {
-		return "", fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
+		return "", fmt.Errorf("invalid Amazon account name %q: %w (use only letters, numbers, dashes, and underscores)", account, appconnect.ErrInvalidAccountName)
 	}
 	homeDir, err := os.UserHomeDir()
 	if err != nil {

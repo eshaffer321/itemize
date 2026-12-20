@@ -1061,4 +1061,19 @@ func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
 	cloned.Providers.Costco.AccountOwners["partner"] = "Mutated"
 	assert.Equal(t, "default", cfg.Providers.Costco.Accounts[0])
 	assert.Equal(t, "Jane", cfg.Providers.Costco.AccountOwners["partner"])
+
+	// Custom YAML omitting providers.costco.account_name falls back to COSTCO_ACCOUNT_NAME,
+	// while explicit YAML account_name takes precedence over the env fallback.
+	t.Setenv("COSTCO_ACCOUNT_NAME", "partner")
+	omittedYAML := filepath.Join(dir, "omitted-account.yaml")
+	require.NoError(t, os.WriteFile(omittedYAML, []byte("providers:\n  costco:\n    enabled: true\n"), 0o600))
+	omittedCfg := LoadOrEnv_WithPath(omittedYAML)
+	assert.Equal(t, "partner", omittedCfg.Providers.Costco.AccountName)
+	assert.Equal(t, "partner", ResolveDefaultAccount(omittedCfg, "costco", ""))
+
+	explicitYAML := filepath.Join(dir, "explicit-account.yaml")
+	require.NoError(t, os.WriteFile(explicitYAML, []byte("providers:\n  costco:\n    account_name: \"yaml-acct\"\n"), 0o600))
+	explicitCfg := LoadOrEnv_WithPath(explicitYAML)
+	assert.Equal(t, "yaml-acct", explicitCfg.Providers.Costco.AccountName)
+	assert.Equal(t, "yaml-acct", ResolveDefaultAccount(explicitCfg, "costco", ""))
 }

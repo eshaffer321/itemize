@@ -28,12 +28,15 @@ var ErrProviderNotConfigured = errors.New("provider not configured")
 // NewCostcoProviderWithLogger creates a Costco provider deriving its logger from
 // base and using account verbatim ("" selects legacy ~/.costco/ without falling
 // back to cfg.Providers.Costco.AccountName; callers wanting default resolution
-// should call config.ResolveDefaultAccount first).
+// should call config.ResolveDefaultAccount first). When account is "default"
+// and ~/.costco/accounts/default/ has no on-disk state while legacy ~/.costco/
+// does, "default" aliases to legacy ~/.costco/ to match targets.Resolve.
 func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger, account string) (providers.OrderProvider, error) {
 	acct := strings.TrimSpace(account)
 	if !targets.IsValidAccountName(acct) {
 		return nil, fmt.Errorf("invalid Costco account name %q: use only letters, numbers, dashes, and underscores", acct)
 	}
+	acct = connectadapter.ResolveCostcoAccountAlias(acct)
 	if st := inspectCostcoTokenPath(acct); st.broken {
 		return nil, st.err
 	}

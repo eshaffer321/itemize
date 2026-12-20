@@ -361,7 +361,7 @@ func TestService_ConcurrentSetClearListResolve(t *testing.T) {
 	assert.Equal(t, "Erick", diskCfg.ResolveOwner("amazon", "personal"))
 }
 
-func TestService_AmazonAccountNameRowMatchesMutationKey(t *testing.T) {
+func TestService_LegacyUnnamedAccountUsesDefaultKeyEvenWhenAccountNameSet(t *testing.T) {
 	dir := t.TempDir()
 	ownersPath := filepath.Join(dir, "owners.yaml")
 
@@ -370,32 +370,53 @@ func TestService_AmazonAccountNameRowMatchesMutationKey(t *testing.T) {
 			Amazon: config.AmazonConfig{
 				AccountName:   "wife",
 				Accounts:      []string{"default"},
-				AccountOwners: map[string]string{"wife": "Erick"},
+				AccountOwners: map[string]string{"default": "Erick", "wife": "Jane"},
+			},
+			Costco: config.CostcoConfig{
+				AccountName:   "partner",
+				Accounts:      []string{"default", "partner"},
+				AccountOwners: map[string]string{"default": "Erick", "partner": "Jane"},
 			},
 		},
 	}
-	// Only the unnamed cookie ("") exists, which targets.Resolve aliases from accounts:[default].
+	// Legacy unnamed Amazon ("") and Costco ("") coexist with Costco "partner".
 	svc, err := NewService(baseCfg, ownersPath, func(*config.Config) (targets.Discovery, error) {
-		return targets.Discovery{AmazonAccounts: []string{""}}, nil
+		return targets.Discovery{
+			AmazonAccounts: []string{""},
+			CostcoAccounts: []string{"", "partner"},
+		}, nil
 	})
 	require.NoError(t, err)
 
 	rows, err := svc.List(testHousehold())
 	require.NoError(t, err)
-	require.Len(t, rows, 1)
-	assert.Equal(t, "amazon:wife", rows[0].Target)
-	assert.Equal(t, "wife", rows[0].Account)
-	assert.Equal(t, "Erick", rows[0].ConfiguredOwner)
+	byTarget := make(map[string]TargetMapping, len(rows))
+	for _, r := range rows {
+		byTarget[r.Target] = r
+	}
+	// Costco default must not be hijacked or deduplicated into costco:partner.
+	require.Contains(t, byTarget, "costco:default")
+	assert.Equal(t, "default", byTarget["costco:default"].Account)
+	assert.Equal(t, "Erick", byTarget["costco:default"].ConfiguredOwner)
+	require.Contains(t, byTarget, "costco:partner")
+	assert.Equal(t, "partner", byTarget["costco:partner"].Account)
+	assert.Equal(t, "Jane", byTarget["costco:partner"].ConfiguredOwner)
+	require.Contains(t, byTarget, "amazon:default")
+	assert.Equal(t, "default", byTarget["amazon:default"].Account)
+	assert.Equal(t, "Erick", byTarget["amazon:default"].ConfiguredOwner)
 
-	// Mutating the returned target key immediately updates the displayed owner on the next List.
-	_, err = svc.Set(t.Context(), rows[0].Target, SharedOwnerValue, nil)
+	// Mutating costco:default updates only costco:default and leaves costco:partner untouched.
+	_, err = svc.Set(t.Context(), "costco:default", SharedOwnerValue, nil)
 	require.NoError(t, err)
 
 	updated, err := svc.List(testHousehold())
 	require.NoError(t, err)
-	require.Len(t, updated, 1)
-	assert.Equal(t, "amazon:wife", updated[0].Target)
-	assert.Equal(t, SharedOwnerValue, updated[0].ConfiguredOwner)
+	updatedByTarget := make(map[string]TargetMapping, len(updated))
+	for _, r := range updated {
+		updatedByTarget[r.Target] = r
+	}
+	assert.Equal(t, SharedOwnerValue, updatedByTarget["costco:default"].ConfiguredOwner)
+	assert.Equal(t, "Jane", updatedByTarget["costco:partner"].ConfiguredOwner)
 }
 
 func TestService_UnnamedAmazonWithLegacyBlankAndDefaultAccountOwners(t *testing.T) {

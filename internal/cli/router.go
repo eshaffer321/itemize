@@ -669,7 +669,7 @@ func (r *Router) captureMultiSyncTelemetry(cfg *config.Config, flags MultiSyncFl
 				ReviewLow:    flags.ReviewLow,
 				Account:      tr.Target.Account,
 			}
-			meta := buildSyncTelemetryMeta(cfg, "sync", tr.Target.Provider, tr.Target.Account, targetFlags)
+			meta := buildSyncTelemetryMeta(cfg, "sync", tr.Target.Provider, tr.Target.DisplayAccount(), targetFlags)
 			r.deps.CaptureSync(tr.Target.Provider, targetFlags, meta, tr.Result)
 		}
 	}
@@ -864,7 +864,7 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 				}
 			}
 			_, _ = fmt.Fprintln(stdout)
-			_, _ = fmt.Fprintln(stdout, "Use with: itemize costco -account <name> (or 'itemize costco' for the legacy default)")
+			_, _ = fmt.Fprintln(stdout, "Use with: itemize costco -account <name> (or 'itemize costco' for the default account)")
 			return ExitCodeOK
 		}
 		accounts, err := r.deps.ListAmazonAccounts(cfg)

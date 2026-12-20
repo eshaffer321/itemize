@@ -524,7 +524,7 @@ func LoadOrEnv() *Config {
 // MONARCH_COOKIE, MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR,
 // MONARCH_REVIEW_LOW_CONFIDENCE, MONARCH_INCLUDE_ORDER_LINKS, ITEMIZE_API_TOKEN,
 // and ITEMIZE_API_ALLOWED_ORIGINS environment variables override config.yaml values.
-// HOMEDEPOT_COOKIE_FILE applies only when config.yaml sets no Home Depot cookie_file.
+// HOMEDEPOT_COOKIE_FILE and COSTCO_ACCOUNT_NAME apply only when config.yaml sets no value.
 // If path exists on disk but fails to parse, LoadWarning is recorded on the
 // returned Config instead of silently hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
@@ -607,6 +607,9 @@ func LoadOrEnv_WithPath(path string) *Config {
 		}
 		if cfg.Providers.HomeDepot.CookieFile == "" {
 			cfg.Providers.HomeDepot.CookieFile = strings.TrimSpace(os.Getenv("HOMEDEPOT_COOKIE_FILE"))
+		}
+		if strings.TrimSpace(cfg.Providers.Costco.AccountName) == "" {
+			cfg.Providers.Costco.AccountName = strings.TrimSpace(os.Getenv("COSTCO_ACCOUNT_NAME"))
 		}
 		mergeDefaultOwnersOverlay(cfg)
 		applyServerEnvOverrides(cfg)

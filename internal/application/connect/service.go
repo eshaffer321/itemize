@@ -40,6 +40,7 @@ var (
 	ErrPasteUnsupported   = errors.New("target does not support -paste")
 	ErrAccountUnsupported = errors.New("target does not support -account")
 	ErrAccountRequired    = errors.New("target requires -account")
+	ErrInvalidAccountName = errors.New("invalid account name")
 	ErrNotConnected       = errors.New("target is not connected")
 )
 

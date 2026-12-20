@@ -1652,4 +1652,22 @@ func TestCostcoConnector_MultiAccountEdgeCasesAndLeases(t *testing.T) {
 	}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
 	require.ErrorIs(t, err, browserauth.ErrBrowserUnsupported)
 	assert.Contains(t, err.Error(), "itemize connect costco -account partner -paste")
+
+	// ResolveCostcoAccountAlias maps "default" -> "" only when legacy ~/.costco/
+	// has state and ~/.costco/accounts/default/ does not (never masking valid or broken named default).
+	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "unconfigured both paths keeps default")
+	assert.Equal(t, "partner", ResolveCostcoAccountAlias("partner"), "non-default stays unchanged")
+	assert.Equal(t, "", ResolveCostcoAccountAlias(""), "empty stays empty")
+
+	require.NoError(t, os.MkdirAll(costcoDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(costcoDir, "tokens.json"), []byte(`{"id_token":"leg","refresh_token":"rt"}`), 0o600))
+	assert.Equal(t, "", ResolveCostcoAccountAlias("default"), "legacy-only aliases default -> empty")
+
+	namedDefDir := filepath.Join(costcoDir, "accounts", "default")
+	require.NoError(t, os.MkdirAll(namedDefDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{corrupt`), 0o600))
+	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "broken named default must not fall back to legacy")
+
+	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{"id_token":"named","refresh_token":"rt"}`), 0o600))
+	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "valid named default stays distinct from legacy")
 }

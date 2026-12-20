@@ -126,7 +126,7 @@ func DefaultCostcoDir() (string, error) {
 func CostcoDirForAccount(account string) (string, error) {
 	acct := strings.TrimSpace(account)
 	if !targets.IsValidAccountName(acct) {
-		return "", fmt.Errorf("invalid Costco account name %q: use only letters, numbers, dashes, and underscores", acct)
+		return "", fmt.Errorf("invalid Costco account name %q: %w (use only letters, numbers, dashes, and underscores)", acct, appconnect.ErrInvalidAccountName)
 	}
 	base, err := DefaultCostcoDir()
 	if err != nil {
@@ -211,6 +211,29 @@ func ListAllCostcoAccounts() ([]string, error) {
 	}
 	accounts = append(accounts, named...)
 	return accounts, nil
+}
+
+// ResolveCostcoAccountAlias maps "default" to "" (legacy ~/.costco/) when
+// ~/.costco/accounts/default/ has no on-disk state (valid or malformed) and
+// legacy ~/.costco/ does. This keeps single-provider CLI and API invocations
+// consistent with targets.Resolve without masking a real or broken named
+// "default" directory.
+func ResolveCostcoAccountAlias(account string) string {
+	acct := strings.TrimSpace(account)
+	if acct != "default" {
+		return acct
+	}
+	base, err := DefaultCostcoDir()
+	if err != nil {
+		return acct
+	}
+	if hasCostcoDirState(filepath.Join(base, "accounts", "default")) {
+		return acct
+	}
+	if hasCostcoDirState(base) {
+		return ""
+	}
+	return acct
 }
 
 func hasCostcoDirState(dir string) bool {
