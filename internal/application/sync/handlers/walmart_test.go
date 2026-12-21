@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -139,6 +140,8 @@ type walmartTestMonarch struct {
 	splitsByTxnID     map[string][]*monarch.TransactionSplit
 	tagsByTxnID       map[string][]string
 	err               error
+	errByTxnID        map[string]error
+	splitErrByTxnID   map[string]error
 }
 
 func (m *walmartTestMonarch) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
@@ -146,12 +149,21 @@ func (m *walmartTestMonarch) UpdateTransaction(ctx context.Context, id string, p
 	m.updateCount++
 	m.lastUpdateParams = params
 	m.updateCalls = append(m.updateCalls, simpleUpdateCall{id: id, params: params})
+	if err := m.errByTxnID[id]; err != nil {
+		return err
+	}
 	return m.err
 }
 
 func (m *walmartTestMonarch) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
 	m.updateSplitsCaled = true
 	m.updateSplitsCount++
+	if err := m.splitErrByTxnID[id]; err != nil {
+		return err
+	}
+	if err := m.errByTxnID[id]; err != nil {
+		return err
+	}
 	return m.err
 }
 
@@ -1548,4 +1560,282 @@ func TestNewWalmartHandler_NilLoggerNormalizesAndLogsSafely(t *testing.T) {
 	assert.Equal(t, "no matching transaction found", res.SkipReason)
 	assert.Nil(t, res.Transaction)
 	assert.Equal(t, 31.25, res.ExpectedAmount)
+}
+
+func TestWalmartHandler_RefundErrorsAndWaitingSkips(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	returnedItems := []providers.OrderItem{&walmartTestItem{name: "Returned Kettle", price: 15.00, quantity: 1}}
+	purchaseItems := []providers.OrderItem{
+		&walmartTestItem{name: "Blender", price: 35.00, quantity: 1},
+		&walmartTestItem{name: "Returned Kettle", price: 15.00, quantity: 1},
+	}
+
+	t.Run("refund-only Monarch single-category write failure returns wrapped error instead of skip", func(t *testing.T) {
+		writeErr := errors.New("monarch 500 internal error")
+		mc := &walmartTestMonarch{errByTxnID: map[string]error{"txn-refund": writeErr}}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+
+		order := &walmartTestOrder{
+			id:            "WM-REF-ERR",
+			date:          orderDate,
+			total:         15.00,
+			subtotal:      15.00,
+			items:         returnedItems,
+			chargesErr:    walmartprovider.ErrNoPositiveCharges,
+			refundCharges: []float64{15.00},
+			refundItems:   returnedItems,
+		}
+		txns := []*monarch.Transaction{{ID: "txn-refund", Amount: 15.00, Date: walmartToMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, writeErr)
+		assert.Nil(t, res)
+	})
+
+	t.Run("refund-only Monarch split write auth failure preserves ErrMonarchAuth", func(t *testing.T) {
+		authErr := fmt.Errorf("%w: not authenticated", clients.ErrMonarchAuth)
+		mc := &walmartTestMonarch{splitErrByTxnID: map[string]error{"txn-refund": authErr}}
+		sp := &walmartTestSplitter{
+			splits: []*monarch.TransactionSplit{
+				{CategoryID: "cat_home", Amount: 10.00},
+				{CategoryID: "cat_groc", Amount: 5.00},
+			},
+		}
+		handler := createTestWalmartHandler(t, sp, nil, mc)
+
+		order := &walmartTestOrder{
+			id:            "WM-REF-AUTH",
+			date:          orderDate,
+			total:         15.00,
+			subtotal:      15.00,
+			items:         returnedItems,
+			chargesErr:    walmartprovider.ErrNoPositiveCharges,
+			refundCharges: []float64{15.00},
+			refundItems:   returnedItems,
+		}
+		txns := []*monarch.Transaction{{ID: "txn-refund", Amount: 15.00, Date: walmartToMonarchDate(orderDate)}}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, clients.ErrMonarchAuth)
+		assert.Nil(t, res)
+		assert.Equal(t, 1, mc.updateSplitsCount)
+		assert.Zero(t, mc.updateCount)
+	})
+
+	t.Run("refund-only unmatched credit returns waiting skip with negative expected amount and diagnostics", func(t *testing.T) {
+		mc := &walmartTestMonarch{}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+
+		order := &walmartTestOrder{
+			id:            "WM-REF-WAIT",
+			date:          orderDate,
+			total:         15.00,
+			subtotal:      15.00,
+			items:         returnedItems,
+			chargesErr:    walmartprovider.ErrNoPositiveCharges,
+			refundCharges: []float64{15.00},
+			refundItems:   returnedItems,
+		}
+
+		res, err := handler.ProcessOrder(context.Background(), order, nil, map[string]bool{}, nil, nil, false)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.Skipped)
+		assert.False(t, res.Processed)
+		assert.Equal(t, "no matching refund transaction found", res.SkipReason)
+		assert.InDelta(t, -15.00, res.ExpectedAmount, 0.001)
+		assert.NotEmpty(t, res.MatchDiagnosticsJSON)
+		assert.Zero(t, mc.updateCount)
+	})
+
+	t.Run("mixed order purchase succeeds and refund Monarch auth write fails returns processed purchase AND wrapped auth error", func(t *testing.T) {
+		authErr := fmt.Errorf("%w: not authenticated", clients.ErrMonarchAuth)
+		mc := &walmartTestMonarch{errByTxnID: map[string]error{"txn-refund": authErr}}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+
+		order := &walmartTestOrder{
+			id:            "WM-MIXED-ERR",
+			date:          orderDate,
+			total:         50.00,
+			subtotal:      50.00,
+			items:         purchaseItems,
+			charges:       []float64{50.00},
+			refundCharges: []float64{15.00},
+			refundItems:   returnedItems,
+		}
+		txns := []*monarch.Transaction{
+			{ID: "txn-purchase", Amount: -50.00, Date: walmartToMonarchDate(orderDate)},
+			{ID: "txn-refund", Amount: 15.00, Date: walmartToMonarchDate(orderDate.AddDate(0, 0, 1))},
+		}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, clients.ErrMonarchAuth)
+		require.NotNil(t, res, "already-written purchase result must be preserved for dedup and undo")
+		assert.True(t, res.Processed)
+		require.NotNil(t, res.Transaction)
+		assert.Equal(t, "txn-purchase", res.Transaction.ID)
+		assert.Empty(t, res.Refunds)
+		assert.Equal(t, 2, mc.updateCount)
+	})
+
+	t.Run("mixed order purchase succeeds and refund credit not posted yet succeeds without error", func(t *testing.T) {
+		mc := &walmartTestMonarch{}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+
+		order := &walmartTestOrder{
+			id:            "WM-MIXED-WAIT",
+			date:          orderDate,
+			total:         50.00,
+			subtotal:      50.00,
+			items:         purchaseItems,
+			charges:       []float64{50.00},
+			refundCharges: []float64{15.00},
+			refundItems:   returnedItems,
+		}
+		txns := []*monarch.Transaction{
+			{ID: "txn-purchase", Amount: -50.00, Date: walmartToMonarchDate(orderDate)},
+		}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+		assert.False(t, res.Skipped)
+		require.NotNil(t, res.Transaction)
+		assert.Equal(t, "txn-purchase", res.Transaction.ID)
+		assert.Empty(t, res.Refunds)
+	})
+
+	t.Run("mixed order purchase unmatched and refund Monarch write fails propagates error instead of hiding behind purchase skip", func(t *testing.T) {
+		writeErr := errors.New("monarch timeout")
+		mc := &walmartTestMonarch{errByTxnID: map[string]error{"txn-refund": writeErr}}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+
+		order := &walmartTestOrder{
+			id:            "WM-UNMATCHED-PURCH-REF-ERR",
+			date:          orderDate,
+			total:         50.00,
+			subtotal:      50.00,
+			items:         purchaseItems,
+			charges:       []float64{50.00},
+			refundCharges: []float64{15.00},
+			refundItems:   returnedItems,
+		}
+		txns := []*monarch.Transaction{
+			{ID: "txn-refund", Amount: 15.00, Date: walmartToMonarchDate(orderDate.AddDate(0, 0, 1))},
+		}
+
+		res, err := handler.ProcessOrder(context.Background(), order, txns, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, writeErr)
+		assert.Nil(t, res)
+	})
+
+	t.Run("refund lookup errors propagate loudly while ErrPaymentPending stays quiet", func(t *testing.T) {
+		lookupErr := errors.New("ledger API 503")
+		itemsErr := errors.New("refund items API 503")
+
+		// Refund-only path: GetRefundCharges failure fails loudly.
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, &walmartTestMonarch{})
+		res, err := handler.ProcessOrder(context.Background(), &walmartTestOrder{
+			id:         "WM-LOOKUP-1",
+			date:       orderDate,
+			total:      15.00,
+			chargesErr: walmartprovider.ErrNoPositiveCharges,
+			refundsErr: lookupErr,
+		}, nil, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, lookupErr)
+		assert.Nil(t, res)
+
+		// Pending purchase path: non-ErrPaymentPending error from GetRefundCharges fails loudly.
+		res, err = handler.ProcessOrder(context.Background(), &walmartTestOrder{
+			id:         "WM-LOOKUP-2",
+			date:       orderDate,
+			total:      15.00,
+			chargesErr: walmartprovider.ErrPaymentPending,
+			refundsErr: lookupErr,
+		}, nil, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, lookupErr)
+		assert.Nil(t, res)
+
+		// Refund-only path: GetRefundItems failure fails loudly.
+		res, err = handler.ProcessOrder(context.Background(), &refundErrorOrder{
+			walmartTestOrder: walmartTestOrder{
+				id:            "WM-LOOKUP-3",
+				date:          orderDate,
+				total:         15.00,
+				chargesErr:    walmartprovider.ErrNoPositiveCharges,
+				refundCharges: []float64{15.00},
+			},
+			refundItemsErr: itemsErr,
+		}, nil, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, itemsErr)
+		assert.Nil(t, res)
+
+		// Mixed order with unmatched purchase: GetRefundCharges non-pending failure propagates loudly.
+		res, err = handler.ProcessOrder(context.Background(), &walmartTestOrder{
+			id:         "WM-LOOKUP-4",
+			date:       orderDate,
+			total:      50.00,
+			charges:    []float64{50.00},
+			refundsErr: lookupErr,
+		}, nil, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, lookupErr)
+		assert.Nil(t, res)
+
+		// Mixed order with matched purchase: GetRefundCharges non-pending failure preserves processed purchase and propagates error.
+		purchaseTxn := &monarch.Transaction{ID: "txn-p", Amount: -50.00, Date: walmartToMonarchDate(orderDate)}
+		res, err = handler.ProcessOrder(context.Background(), &walmartTestOrder{
+			id:         "WM-LOOKUP-4A",
+			date:       orderDate,
+			total:      50.00,
+			subtotal:   50.00,
+			items:      purchaseItems,
+			charges:    []float64{50.00},
+			refundsErr: lookupErr,
+		}, []*monarch.Transaction{purchaseTxn}, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, lookupErr)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+
+		// Mixed order with matched purchase: GetRefundItems failure preserves processed purchase and propagates error.
+		res, err = handler.ProcessOrder(context.Background(), &refundErrorOrder{
+			walmartTestOrder: walmartTestOrder{
+				id:            "WM-LOOKUP-4B",
+				date:          orderDate,
+				total:         50.00,
+				subtotal:      50.00,
+				items:         purchaseItems,
+				charges:       []float64{50.00},
+				refundCharges: []float64{15.00},
+			},
+			refundItemsErr: itemsErr,
+		}, []*monarch.Transaction{purchaseTxn}, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, itemsErr)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+
+		// Mixed order with matched purchase: GetRefundCharges returning ErrPaymentPending stays quiet.
+		res, err = handler.ProcessOrder(context.Background(), &walmartTestOrder{
+			id:         "WM-LOOKUP-5",
+			date:       orderDate,
+			total:      50.00,
+			subtotal:   50.00,
+			items:      purchaseItems,
+			charges:    []float64{50.00},
+			refundsErr: walmartprovider.ErrPaymentPending,
+		}, []*monarch.Transaction{purchaseTxn}, map[string]bool{}, nil, nil, false)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+	})
 }

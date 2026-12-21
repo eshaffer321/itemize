@@ -1,0 +1,627 @@
+package sync
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
+	"github.com/eshaffer321/itemize/internal/application/undo"
+	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// failingMonarchTxService embeds integTxService and injects per-transaction
+// write errors so end-to-end Orchestrator.Run tests exercise the real
+// MonarchAdapter, WalmartHandler, SQLite storage, and undo service.
+type failingMonarchTxService struct {
+	*integTxService
+	updateErrByID       map[string]error
+	updateSplitsErrByID map[string]error
+}
+
+func (s *failingMonarchTxService) Update(ctx context.Context, id string, params *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
+	if err := s.updateErrByID[id]; err != nil {
+		s.calls = append(s.calls, "update_err:"+id)
+		return nil, err
+	}
+	return s.integTxService.Update(ctx, id, params)
+}
+
+func (s *failingMonarchTxService) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
+	if err := s.updateSplitsErrByID[id]; err != nil {
+		s.calls = append(s.calls, "update_splits_err:"+id)
+		return err
+	}
+	return s.integTxService.UpdateSplits(ctx, id, splits)
+}
+
+func newTestWalmartOrder(id string, date time.Time, total float64, charges []float64, purchaseItems, refundedItems []walmartclient.OrderItem) *walmartprovider.Order {
+	allItems := make([]walmartclient.OrderItem, 0, len(purchaseItems)+len(refundedItems))
+	allItems = append(allItems, purchaseItems...)
+	allItems = append(allItems, refundedItems...)
+
+	wmOrder := &walmartclient.Order{
+		ID:        id,
+		OrderDate: date.Format(time.RFC3339),
+		PriceDetails: &walmartclient.OrderPriceDetails{
+			SubTotal:   &walmartclient.PriceLineItem{Value: total},
+			GrandTotal: &walmartclient.PriceLineItem{Value: total},
+		},
+		Groups: []walmartclient.OrderGroup{{
+			Items: allItems,
+			Categories: []walmartclient.OrderCategory{{
+				Items: refundedItems,
+			}},
+		}},
+	}
+	ledger := &walmartclient.OrderLedger{
+		OrderID: id,
+		PaymentMethods: []walmartclient.PaymentMethodCharges{{
+			PaymentType:  "CREDITCARD",
+			FinalCharges: charges,
+		}},
+	}
+	return walmartprovider.NewOrder(wmOrder, ledger, reconciliationTestLogger())
+}
+
+func walmartFixtureItem(id, name string, price float64, returnID string) walmartclient.OrderItem {
+	return walmartclient.OrderItem{
+		ID:          id,
+		ReturnID:    returnID,
+		Quantity:    1,
+		ProductInfo: &walmartclient.ProductInfo{Name: name},
+		PriceInfo: &walmartclient.ItemPrice{
+			LinePrice: &walmartclient.Price{Value: price},
+			UnitPrice: &walmartclient.Price{Value: price},
+		},
+	}
+}
+
+func newWalmartRefundSyncEnv(
+	t *testing.T,
+	orders []providers.Order,
+	txns map[string]*monarch.Transaction,
+	updateErrByID map[string]error,
+	updateSplitsErrByID map[string]error,
+	llmResp string,
+) (*Orchestrator, *storage.Storage, *failingMonarchTxService, *monarch.Client) {
+	t.Helper()
+	testenv.Isolate(t)
+
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	cats := []*monarch.TransactionCategory{
+		{ID: "cat-uncat", Name: "Uncategorized", Group: &monarch.CategoryGroup{Type: "expense"}},
+		{ID: "cat-home", Name: "Home", Group: &monarch.CategoryGroup{Type: "expense"}},
+		{ID: "cat-groc", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}},
+	}
+	baseSvc := &integTxService{
+		categories: cats,
+		splits:     map[string][]*monarch.TransactionSplit{},
+		txns:       txns,
+	}
+	txSvc := &failingMonarchTxService{
+		integTxService:      baseSvc,
+		updateErrByID:       updateErrByID,
+		updateSplitsErrByID: updateSplitsErrByID,
+	}
+	mClient := &monarch.Client{
+		Transactions: txSvc,
+		Tags:         &integTagService{txns: txns, calls: &baseSvc.calls},
+	}
+	llm := &stubLLMChat{response: llmResp}
+	prov := &integProvider{name: "walmart", display: "Walmart", orders: orders}
+	orch := NewOrchestrator(prov, &clients.Clients{
+		Monarch:     mClient,
+		Categorizer: categorizer.NewCategorizer(llm, nil, "test-model"),
+	}, store, reconciliationTestLogger())
+	return orch, store, txSvc, mClient
+}
+
+func TestRun_WalmartRefundOnly_WriteAndAuthFailures(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	t.Run("Monarch write failure reports wrapped error instead of skipped string", func(t *testing.T) {
+		writeErr := errors.New("monarch 500 internal error")
+		order := newTestWalmartOrder(
+			"WM-REF-500",
+			orderDate,
+			15.00,
+			[]float64{-15.00},
+			nil,
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Kettle", 15.00, "ret-1")},
+		)
+		txns := map[string]*monarch.Transaction{
+			"TXN-REF": {
+				ID: "TXN-REF", Date: monarch.Date{Time: orderDate}, Amount: 15.00,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		orch, store, _, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, txns, map[string]error{"TXN-REF": writeErr}, nil, llmResp)
+		orch.now = func() time.Time { return now }
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ErrorCount)
+		assert.Equal(t, 0, res.ProcessedCount)
+		assert.Equal(t, 0, res.SkippedCount)
+		require.Len(t, res.Errors, 1)
+		assert.ErrorIs(t, res.Errors[0], writeErr)
+		assert.NotContains(t, res.Errors[0].Error(), "skipped:")
+		assert.False(t, IsMonarchAuthError(res.Errors[0]))
+		require.Len(t, res.OrderReports, 1)
+		assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
+		assert.False(t, store.IsProcessed("WM-REF-500"))
+	})
+
+	t.Run("raw Monarch auth failure on refund write maps to ErrMonarchAuth", func(t *testing.T) {
+		// Simulate monarch-go's raw transport error whose message omits "monarch".
+		rawAuthErr := errors.New("not authenticated")
+		order := newTestWalmartOrder(
+			"WM-REF-401",
+			orderDate,
+			15.00,
+			[]float64{-15.00},
+			nil,
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Kettle", 15.00, "ret-1")},
+		)
+		txns := map[string]*monarch.Transaction{
+			"TXN-REF": {
+				ID: "TXN-REF", Date: monarch.Date{Time: orderDate}, Amount: 15.00,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		orch, store, _, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, txns, map[string]error{"TXN-REF": rawAuthErr}, nil, llmResp)
+		orch.now = func() time.Time { return now }
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ErrorCount)
+		require.Len(t, res.Errors, 1)
+		assert.ErrorIs(t, res.Errors[0], ErrMonarchAuth)
+		assert.True(t, IsMonarchAuthError(res.Errors[0]))
+		assert.False(t, store.IsProcessed("WM-REF-401"))
+	})
+}
+
+func TestRun_WalmartRefundOnly_NotPostedYetSkipsCleanlyAndTracksUnmatched(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	llmResp := `{"categorizations":[{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+	order := newTestWalmartOrder(
+		"WM-REF-PENDING",
+		orderDate,
+		15.00,
+		[]float64{-15.00},
+		nil,
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Kettle", 15.00, "ret-1")},
+	)
+
+	orch, store, _, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, map[string]*monarch.Transaction{}, nil, nil, llmResp)
+
+	// 1. Dry-run at 2 days old: pending skip, zero errors, unmatched_orders untouched.
+	orch.now = func() time.Time { return orderDate.AddDate(0, 0, 2) }
+	dryRes, err := orch.Run(context.Background(), Options{LookbackDays: 14, DryRun: true})
+	require.NoError(t, err)
+	assert.Equal(t, 0, dryRes.ErrorCount)
+	assert.Equal(t, 1, dryRes.SkippedCount)
+	assert.Equal(t, 1, dryRes.PendingCount)
+	require.Len(t, dryRes.OrderReports, 1)
+	assert.Equal(t, OutcomePending, dryRes.OrderReports[0].Outcome)
+	dryUnmatched, err := store.GetUnmatchedOrder("WM-REF-PENDING")
+	require.NoError(t, err)
+	assert.Nil(t, dryUnmatched, "dry-run must not write unmatched_orders")
+
+	// 2. Live run at 2 days old: pending skip, zero errors, queued in unmatched_orders with negative expected amount.
+	liveFresh, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, liveFresh.ErrorCount)
+	assert.Equal(t, 1, liveFresh.SkippedCount)
+	assert.Equal(t, 1, liveFresh.PendingCount)
+	require.Len(t, liveFresh.OrderReports, 1)
+	assert.Equal(t, OutcomePending, liveFresh.OrderReports[0].Outcome)
+	unmatched, err := store.GetUnmatchedOrder("WM-REF-PENDING")
+	require.NoError(t, err)
+	require.NotNil(t, unmatched)
+	assert.Equal(t, storage.UnmatchedStateOpen, unmatched.State)
+	assert.InDelta(t, -15.00, unmatched.ExpectedAmount, 0.001)
+	rec, err := store.GetRecord("WM-REF-PENDING")
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	assert.Equal(t, "pending", rec.Status)
+
+	// 3. Live run at 8 days old (>5d grace window): escalates to OutcomeUnmatched, still zero errors.
+	orch.now = func() time.Time { return orderDate.AddDate(0, 0, 8) }
+	liveStale, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, liveStale.ErrorCount)
+	assert.Equal(t, 1, liveStale.SkippedCount)
+	assert.Equal(t, 1, liveStale.UnmatchedCount)
+	require.Len(t, liveStale.OrderReports, 1)
+	assert.Equal(t, OutcomeUnmatched, liveStale.OrderReports[0].Outcome)
+}
+
+func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	t.Run("purchase recorded and undoable while refund auth error surfaces on run result", func(t *testing.T) {
+		rawAuthErr := errors.New("not authenticated")
+		order := newTestWalmartOrder(
+			"WM-MIXED-401",
+			orderDate,
+			50.00,
+			[]float64{50.00, -15.00},
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+			[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+		)
+		txns := map[string]*monarch.Transaction{
+			"TXN-PURCH": {
+				ID: "TXN-PURCH", Date: monarch.Date{Time: orderDate}, Amount: -50.00,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Notes:    "orig-note",
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+			"TXN-REF": {
+				ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		orch, store, txSvc, mClient := newWalmartRefundSyncEnv(t, []providers.Order{order}, txns, map[string]error{"TXN-REF": rawAuthErr}, nil, llmResp)
+		orch.now = func() time.Time { return now }
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ErrorCount)
+		require.Len(t, res.Errors, 1)
+		assert.ErrorIs(t, res.Errors[0], ErrMonarchAuth)
+		assert.True(t, IsMonarchAuthError(res.Errors[0]))
+		require.Len(t, res.OrderReports, 1)
+		assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
+		assert.Equal(t, "TXN-PURCH", res.OrderReports[0].TransactionID)
+		require.Len(t, res.OrderReports[0].Splits, 1, "committed purchase categorization must remain visible on partial-error report")
+		assert.Equal(t, "Home", res.OrderReports[0].Splits[0].CategoryName)
+		assert.Equal(t, 2, res.Sources.LLM, "committed purchase item source counts must not be dropped")
+
+		// Purchase write succeeded and is persisted for dedup and undo.
+		assert.Equal(t, "cat-home", txns["TXN-PURCH"].Category.ID)
+		assert.True(t, store.IsProcessed("WM-MIXED-401"))
+		rec, err := store.GetRecord("WM-MIXED-401")
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "success", rec.Status)
+		assert.Equal(t, "TXN-PURCH", rec.TransactionID)
+
+		orderTxns, err := store.GetOrderTransactions("WM-MIXED-401")
+		require.NoError(t, err)
+		require.Len(t, orderTxns, 1)
+		assert.Equal(t, "TXN-PURCH", orderTxns[0].TransactionID)
+		assert.Equal(t, "matched", orderTxns[0].Role)
+
+		// Second run without -force must not double-write TXN-PURCH (per-order dedup
+		// stays intact; users recover the failed refund via `itemize undo` or `-force`).
+		txSvc.calls = nil
+		again, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 0, again.ErrorCount)
+		assert.Empty(t, txSvc.calls)
+
+		// Pre-mutation snapshot is intact so `itemize undo` (after re-auth) restores TXN-PURCH cleanly.
+		txSvc.updateErrByID = nil
+		undoSvc := &undo.Service{Monarch: clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{}), Store: store}
+		plan, err := undoSvc.Plan(context.Background(), undo.Options{OrderID: "WM-MIXED-401"})
+		require.NoError(t, err)
+		applyRes, err := undoSvc.Apply(context.Background(), plan)
+		require.NoError(t, err)
+		assert.GreaterOrEqual(t, applyRes.TransactionsRestored, 1)
+		assert.Equal(t, "cat-uncat", txns["TXN-PURCH"].Category.ID)
+		assert.Equal(t, "orig-note", txns["TXN-PURCH"].Notes)
+		assert.False(t, store.IsProcessed("WM-MIXED-401"))
+	})
+
+	t.Run("mixed order -dry-run with refund categorization failure never writes Monarch, snapshots, or success record", func(t *testing.T) {
+		order := newTestWalmartOrder(
+			"WM-MIXED-DRY-ERR",
+			orderDate,
+			50.00,
+			[]float64{50.00, -15.00},
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+			[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+		)
+		txns := map[string]*monarch.Transaction{
+			"TXN-PURCH": {
+				ID: "TXN-PURCH", Date: monarch.Date{Time: orderDate}, Amount: -50.00,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+			"TXN-REF": {
+				ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		// Succeed on first LLM call (purchase), fail on second LLM call (refund).
+		llmCalls := 0
+		llmErr := errors.New("llm backend unavailable")
+		seqLLM := &sequenceLLMChat{fn: func() (string, error) {
+			llmCalls++
+			if llmCalls == 1 {
+				return llmResp, nil
+			}
+			return "", llmErr
+		}}
+
+		testenv.Isolate(t)
+		store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize_dry.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		cats := []*monarch.TransactionCategory{
+			{ID: "cat-uncat", Name: "Uncategorized", Group: &monarch.CategoryGroup{Type: "expense"}},
+			{ID: "cat-home", Name: "Home", Group: &monarch.CategoryGroup{Type: "expense"}},
+		}
+		txSvc := &integTxService{categories: cats, splits: map[string][]*monarch.TransactionSplit{}, txns: txns}
+		orch := NewOrchestrator(
+			&integProvider{name: "walmart", display: "Walmart", orders: []providers.Order{order}},
+			&clients.Clients{
+				Monarch:     &monarch.Client{Transactions: txSvc},
+				Categorizer: categorizer.NewCategorizer(seqLLM, nil, "test-model"),
+			},
+			store,
+			reconciliationTestLogger(),
+		)
+		orch.now = func() time.Time { return now }
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 14, DryRun: true})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ErrorCount)
+		require.Len(t, res.Errors, 1)
+		assert.ErrorIs(t, res.Errors[0], llmErr)
+		assert.Empty(t, txSvc.calls, "dry-run must never write to Monarch")
+		assert.False(t, store.IsProcessed("WM-MIXED-DRY-ERR"), "dry-run must never mark order success")
+		snaps, err := store.GetTransactionSnapshots("WM-MIXED-DRY-ERR")
+		require.NoError(t, err)
+		assert.Empty(t, snaps, "dry-run must never record snapshots")
+		unmatched, err := store.GetUnmatchedOrder("WM-MIXED-DRY-ERR")
+		require.NoError(t, err)
+		assert.Nil(t, unmatched, "dry-run must never write unmatched_orders")
+	})
+
+	t.Run("purchase succeeds and refund credit not posted yet finishes with zero errors", func(t *testing.T) {
+		order := newTestWalmartOrder(
+			"WM-MIXED-WAIT",
+			orderDate,
+			50.00,
+			[]float64{50.00, -15.00},
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+			[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+		)
+		txns := map[string]*monarch.Transaction{
+			"TXN-PURCH": {
+				ID: "TXN-PURCH", Date: monarch.Date{Time: orderDate}, Amount: -50.00,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		orch, store, _, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, txns, nil, nil, llmResp)
+		orch.now = func() time.Time { return now }
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 0, res.ErrorCount)
+		assert.Equal(t, 1, res.ProcessedCount)
+		require.Len(t, res.OrderReports, 1)
+		assert.Equal(t, OutcomeProcessed, res.OrderReports[0].Outcome)
+		assert.True(t, store.IsProcessed("WM-MIXED-WAIT"))
+	})
+
+	t.Run("purchase unmatched and refund write fails reports error instead of hiding behind purchase skip", func(t *testing.T) {
+		rawAuthErr := errors.New("not authenticated")
+		order := newTestWalmartOrder(
+			"WM-MIXED-UNMATCHED-401",
+			orderDate,
+			50.00,
+			[]float64{50.00, -15.00},
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+			[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+		)
+		txns := map[string]*monarch.Transaction{
+			"TXN-REF": {
+				ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		orch, store, _, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, txns, map[string]error{"TXN-REF": rawAuthErr}, nil, llmResp)
+		orch.now = func() time.Time { return now }
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ErrorCount)
+		assert.Equal(t, 0, res.SkippedCount)
+		require.Len(t, res.Errors, 1)
+		assert.ErrorIs(t, res.Errors[0], ErrMonarchAuth)
+		assert.False(t, store.IsProcessed("WM-MIXED-UNMATCHED-401"))
+	})
+}
+
+func TestRun_WalmartUnmatchedRefund_DoesNotContestSameAmountPurchase(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	refundOrder := newTestWalmartOrder(
+		"WM-REF-UNMATCHED",
+		orderDate,
+		15.00,
+		[]float64{-15.00},
+		nil,
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Kettle", 15.00, "ret-1")},
+	)
+	purchaseOrder := newTestWalmartOrder(
+		"WM-PURCH-PENDING",
+		orderDate,
+		15.00,
+		[]float64{15.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "")},
+		nil,
+	)
+
+	txns := map[string]*monarch.Transaction{
+		"TXN-PEND": {
+			ID: "TXN-PEND", Date: monarch.Date{Time: orderDate}, Amount: -15.00, Pending: true,
+			Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		},
+	}
+	orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{refundOrder, purchaseOrder}, txns, nil, nil, llmResp)
+	orch.now = func() time.Time { return now }
+
+	// Run 1: WM-REF-UNMATCHED is persisted to unmatched_orders with OrderTotal=+15, ExpectedAmount=-15;
+	// WM-PURCH-PENDING syncs provisionally onto TXN-PEND (-15).
+	res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res1.ErrorCount)
+	assert.Equal(t, 1, res1.ProcessedCount)
+	assert.Equal(t, 1, res1.PendingCount)
+	unmatched, err := store.GetUnmatchedOrder("WM-REF-UNMATCHED")
+	require.NoError(t, err)
+	require.NotNil(t, unmatched)
+	assert.InDelta(t, 15.00, unmatched.OrderTotal, 0.001)
+	assert.InDelta(t, -15.00, unmatched.ExpectedAmount, 0.001)
+
+	// Run 2: TXN-PEND vanishes and posts as TXN-POSTED (-15, notes cleared by bank feed).
+	// Only WM-PURCH-PENDING is fetched (so WM-REF-UNMATCHED is loaded from unmatched_orders).
+	// The unmatched refund must NOT contest the negative purchase debit.
+	delete(txSvc.txns, "TXN-PEND")
+	txSvc.txns["TXN-POSTED"] = &monarch.Transaction{
+		ID: "TXN-POSTED", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: -15.00, Pending: false,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	orch.provider.(*integProvider).orders = []providers.Order{purchaseOrder}
+
+	res2, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res2.ErrorCount)
+	require.Len(t, res2.OrderReports, 1)
+	assert.Equal(t, OutcomeReconciled, res2.OrderReports[0].Outcome, "unmatched refund must not falsely contest a same-amount purchase debit")
+	assert.Equal(t, "TXN-POSTED", res2.OrderReports[0].TransactionID)
+	assert.Equal(t, "cat-home", txSvc.txns["TXN-POSTED"].Category.ID)
+}
+
+func TestRun_WalmartMixedOrder_ForceRematchAndClaimsOnRefundFailure(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	order := newTestWalmartOrder(
+		"WM-FORCE-PARTIAL",
+		orderDate,
+		50.00,
+		[]float64{50.00, -15.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+		[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+	)
+
+	// Initial run syncs purchase onto TXN-OLD (2 days after orderDate); refund has not posted yet.
+	txns := map[string]*monarch.Transaction{
+		"TXN-OLD": {
+			ID: "TXN-OLD", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 2)}, Amount: -50.00,
+			Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		},
+	}
+	orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, txns, nil, nil, llmResp)
+	orch.now = func() time.Time { return now }
+
+	firstRes, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, firstRes.ErrorCount)
+	assert.Equal(t, 1, firstRes.ProcessedCount)
+
+	// Force run: TXN-NEW (same day as order -> strictly closer match than TXN-OLD) appears,
+	// and TXN-REF appears with a failing Monarch write.
+	writeErr := errors.New("monarch 500 refund write")
+	txSvc.txns["TXN-NEW"] = &monarch.Transaction{
+		ID: "TXN-NEW", Date: monarch.Date{Time: orderDate}, Amount: -50.00,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	txSvc.txns["TXN-REF"] = &monarch.Transaction{
+		ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	txSvc.updateErrByID = map[string]error{"TXN-REF": writeErr}
+
+	claims := NewTransactionClaims()
+	forceRes, err := orch.Run(context.Background(), Options{LookbackDays: 14, Force: true, Claims: claims})
+	require.NoError(t, err)
+	assert.Equal(t, 1, forceRes.ErrorCount)
+	require.Len(t, forceRes.Errors, 1)
+	assert.ErrorIs(t, forceRes.Errors[0], writeErr)
+
+	// SQLite persisted the rematched purchase TXN-NEW.
+	rec, err := store.GetRecord("WM-FORCE-PARTIAL")
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	assert.Equal(t, "success", rec.Status)
+	assert.Equal(t, "TXN-NEW", rec.TransactionID)
+
+	// TransactionClaims settled the rematch despite the refund error:
+	// TXN-OLD is released (fails if orchestrator drops rematched when err != nil),
+	// TXN-NEW is owned, and claims.processed marks the order settled.
+	assert.False(t, claims.owners["TXN-OLD"]["WM-FORCE-PARTIAL"], "rematched purchase must release old transaction claim even when refund fails")
+	assert.True(t, claims.owners["TXN-NEW"]["WM-FORCE-PARTIAL"])
+	assert.True(t, claims.processed["WM-FORCE-PARTIAL"], "processed purchase must mark claims.processed true even when refund fails")
+
+	// Verify claims.processed keeps an inferred main-transaction resolution settled across
+	// a subsequent resolveRecords call sharing the same TransactionClaims (claims.go:528):
+	// if claims.processed were false, resolveRecords would drop ownership of TXN-NEW when
+	// TXN-GONE is re-resolved against an empty transaction slice.
+	goneRec := *rec
+	goneRec.TransactionID = "TXN-GONE"
+	claims.claim("WM-FORCE-PARTIAL", "TXN-GONE")
+	claims.resolved[recordedKey{orderID: "WM-FORCE-PARTIAL", transactionID: "TXN-GONE"}] = resolution{
+		state:       resolutionFound,
+		transaction: txSvc.txns["TXN-NEW"],
+		inferred:    true,
+	}
+	require.NoError(t, orch.resolveRecords(context.Background(), claims, []*storage.ProcessingRecord{&goneRec}, nil, false))
+	assert.True(t, claims.owners["TXN-NEW"]["WM-FORCE-PARTIAL"], "inferred resolution must stay settled when claims.processed is true")
+}
+
+type sequenceLLMChat struct {
+	fn func() (string, error)
+}
+
+func (s *sequenceLLMChat) CreateChatCompletion(_ context.Context, _ categorizer.ChatCompletionRequest) (*categorizer.ChatCompletionResponse, error) {
+	content, err := s.fn()
+	if err != nil {
+		return nil, err
+	}
+	return &categorizer.ChatCompletionResponse{
+		Choices: []categorizer.Choice{{Message: categorizer.Message{Content: content}}},
+	}, nil
+}

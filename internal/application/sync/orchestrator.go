@@ -29,6 +29,14 @@ func (o *Orchestrator) handleResult(
 
 	if err != nil {
 		o.logger.Error("Handler error", "order_id", order.GetID(), "error", err)
+		if result != nil && result.Processed {
+			// Primary purchase already wrote to Monarch (for example a mixed
+			// Walmart order whose refund subsequently failed). Persist the
+			// committed purchase so dedup and `itemize undo` stay accurate,
+			// while still returning err so the run fails loudly.
+			o.persistCommittedResult(order, result, opts, now)
+			return true, false, &report, err
+		}
 		if !opts.DryRun {
 			var unfinished *handlers.UnfinishedMergeError
 			var merge *handlers.UnfinishedMerge
@@ -95,22 +103,31 @@ func (o *Orchestrator) handleResult(
 		return false, false, &report, fmt.Errorf("skipped: %s", result.SkipReason)
 	}
 	if result.Processed {
-		// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
-		saved := o.recordSuccessWithResult(order, result.Transaction, result.Splits, opts.DryRun, result, nil)
-		if saved && !opts.DryRun {
-			txID := ""
-			if result.Transaction != nil {
-				txID = result.Transaction.ID
-			}
-			o.resolveUnmatched(order.GetID(), txID, now)
-		}
-		// Persist overrides only now that the Monarch write succeeded.
-		o.persistReview(result.Review)
-		for _, refund := range result.Refunds {
-			o.persistReview(refund.Review)
-		}
+		o.persistCommittedResult(order, result, opts, now)
 	}
 	return result.Processed, result.Skipped, &report, nil
+}
+
+func (o *Orchestrator) persistCommittedResult(
+	order providers.Order,
+	result *handlers.ProcessResult,
+	opts Options,
+	now time.Time,
+) {
+	// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
+	saved := o.recordSuccessWithResult(order, result.Transaction, result.Splits, opts.DryRun, result, nil)
+	if saved && !opts.DryRun {
+		txID := ""
+		if result.Transaction != nil {
+			txID = result.Transaction.ID
+		}
+		o.resolveUnmatched(order.GetID(), txID, now)
+	}
+	// Persist overrides only now that the Monarch write succeeded.
+	o.persistReview(result.Review)
+	for _, refund := range result.Refunds {
+		o.persistReview(refund.Review)
+	}
 }
 
 // processOrderWithReport processes a single order, matching it to a transaction
@@ -323,10 +340,10 @@ func (o *Orchestrator) processClaimedOrder(
 	processed, skipped, report, err := o.processOrderWithReport(ctx, order, transactions, used, catCategories, monarchCategories, opts)
 	// Without -force, or if contested, a synced order is only reconciled and keeps
 	// what it owns. Finishing a recorded merge settles the order like a rematch.
-	rematched := processed && err == nil && (opts.Force && !claims.contested[order.GetID()] || merging)
+	rematched := processed && (opts.Force && !claims.contested[order.GetID()] || merging)
 	left := claims.settle(used, rematched, report != nil && len(report.Refunds) > 0, order.GetID())
 	o.warnLeftBehind(opts.DryRun, left, order.GetID())
-	claims.processed[order.GetID()] = err == nil
+	claims.processed[order.GetID()] = processed || err == nil
 	if report != nil {
 		claims.reported[recordedKey{orderID: order.GetID()}] = true
 	}

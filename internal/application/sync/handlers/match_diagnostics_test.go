@@ -39,4 +39,19 @@ func TestBuildAndSummarizeMatchDiagnostics(t *testing.T) {
 		assert.Contains(t, summary, "-$84.19")
 		assert.Contains(t, summary, "8d apart")
 	})
+
+	t.Run("negative expected refund classifies purchase debits as wrong_sign and surfaces out-of-window credit", func(t *testing.T) {
+		txns := []*monarch.Transaction{
+			{ID: "tx-debit-same-day", Amount: -15.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "tx-credit-late", Amount: 15.00, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 8)}},
+		}
+		raw := BuildMatchDiagnostics("WM-REF-1", orderDate, -15.00, txns, map[string]bool{})
+		assert.Contains(t, raw, `"id":"tx-debit-same-day"`)
+		assert.Contains(t, raw, `"reason":"wrong_sign"`)
+
+		summary := SummarizeMatchDiagnostics(raw)
+		assert.Contains(t, summary, "+$15.00")
+		assert.Contains(t, summary, "8d apart")
+		assert.NotContains(t, summary, "-$15.00")
+	})
 }

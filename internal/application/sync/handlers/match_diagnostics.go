@@ -75,7 +75,7 @@ func BuildMatchDiagnostics(
 		switch {
 		case candidate.Used:
 			candidate.Reason = "already_used"
-		case tx.Amount > 0 && expectedAmount > 0:
+		case (tx.Amount > 0 && expectedAmount > 0) || (tx.Amount < 0 && expectedAmount < 0):
 			candidate.Reason = "wrong_sign"
 		case dateDiff > dateTolerance:
 			candidate.Reason = "date_out_of_range"

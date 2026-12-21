@@ -12,6 +12,7 @@ import (
 const (
 	SkipReasonNotCharged      = "not yet charged"
 	SkipReasonAwaitingPosting = "waiting for all charges to post before merging"
+	SkipReasonRefundNotPosted = "no matching refund transaction found"
 
 	partialChargesSuffix = " charges in Monarch; waiting for the rest"
 )

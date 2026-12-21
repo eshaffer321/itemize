@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -72,6 +73,21 @@ func (e *monarchUpstreamError) Unwrap() []error {
 	return []error{ErrMonarchUpstream, e.err}
 }
 
+// wrapRawMonarchAuth wraps raw Monarch auth errors with ErrMonarchAuth while
+// leaving already-wrapped auth errors and non-auth errors untouched.
+func wrapRawMonarchAuth(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if errors.Is(err, ErrMonarchAuth) {
+		return err, true
+	}
+	if IsRawMonarchAuthError(err) {
+		return fmt.Errorf("%w: %w", ErrMonarchAuth, err), true
+	}
+	return err, false
+}
+
 // WrapMonarchError wraps an error returned by a Monarch API call so auth failures
 // carry ErrMonarchAuth (naming MONARCH_COOKIE explicitly) and non-auth failures
 // carry ErrMonarchUpstream while naming the Monarch operation that failed.
@@ -79,11 +95,8 @@ func WrapMonarchError(action string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, ErrMonarchAuth) {
-		return err
-	}
-	if IsRawMonarchAuthError(err) {
-		return fmt.Errorf("%w: %w", ErrMonarchAuth, err)
+	if wrapped, ok := wrapRawMonarchAuth(err); ok {
+		return wrapped
 	}
 	return &monarchUpstreamError{action: action, err: err}
 }
@@ -97,6 +110,10 @@ func IsRawMonarchAuthError(err error) bool {
 		return false
 	}
 	if errors.Is(err, ErrMonarchAuth) || monarch.IsAuthError(err) {
+		return true
+	}
+	var apiErr *monarch.Error
+	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
 		return true
 	}
 	lower := strings.ToLower(err.Error())

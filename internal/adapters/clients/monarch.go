@@ -126,13 +126,15 @@ func (a *MonarchAdapter) UpdateTransaction(ctx context.Context, id string, param
 	if a == nil || a.client == nil || a.client.Transactions == nil {
 		return errMonarchTransactionsNotConfigured
 	}
-	return a.doWithRetry(ctx, a.retry.UpdateTransaction, "transaction update", []any{"transaction_id", id}, func() error {
+	err := a.doWithRetry(ctx, a.retry.UpdateTransaction, "transaction update", []any{"transaction_id", id}, func() error {
 		a.emitIntent(ctx, id, "Transactions.Update", params)
 		start := time.Now()
 		updated, err := a.client.Transactions.Update(ctx, id, params)
 		a.emitCompleted(ctx, id, "Transactions.Update", updated, err, time.Since(start))
 		return err
 	})
+	wrapped, _ := wrapRawMonarchAuth(err)
+	return wrapped
 }
 
 // UpdateSplits replaces a transaction's splits in a single attempt (never
@@ -150,7 +152,8 @@ func (a *MonarchAdapter) UpdateSplits(ctx context.Context, id string, splits []*
 			"split_count": len(splits),
 		}, err, time.Since(start))
 	}
-	return err
+	wrapped, _ := wrapRawMonarchAuth(err)
+	return wrapped
 }
 
 // SetTransactionTags replaces a transaction's tags. When the Tags service is

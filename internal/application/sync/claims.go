@@ -293,9 +293,21 @@ func (o *Orchestrator) prepareClaims(
 	claims.unmatched = nil
 	for _, u := range unmatchedOrders {
 		if o.isOwnProvider(u.Provider) {
-			claims.unmatched = append(claims.unmatched, expectedCharge{
-				orderID: u.OrderID, amounts: []float64{u.ExpectedAmount, u.OrderTotal}, dates: []time.Time{u.OrderDate},
-			})
+			var amounts []float64
+			if u.ExpectedAmount != 0 {
+				amounts = append(amounts, u.ExpectedAmount)
+			}
+			// Omit OrderTotal when ExpectedAmount has the opposite sign (for
+			// example, a refund-only Walmart order with positive OrderTotal and
+			// negative ExpectedAmount) so it never contests a same-amount debit.
+			if u.OrderTotal != 0 && (u.ExpectedAmount == 0 || (u.ExpectedAmount > 0) == (u.OrderTotal > 0)) {
+				amounts = append(amounts, u.OrderTotal)
+			}
+			if len(amounts) > 0 {
+				claims.unmatched = append(claims.unmatched, expectedCharge{
+					orderID: u.OrderID, amounts: amounts, dates: []time.Time{u.OrderDate},
+				})
+			}
 		}
 	}
 	fetched := make(map[string]bool, len(orders))

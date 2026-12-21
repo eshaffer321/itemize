@@ -885,3 +885,120 @@ func TestMonarchAdapter_ListCategories(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, want, got)
 }
+
+func TestMonarchAdapter_WriteAuthErrorsWrapErrMonarchAuth(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("stub auth errors wrap ErrMonarchAuth without retrying", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			rawErr  error
+			wantRaw error
+		}{
+			{
+				name:    "monarch sentinel ErrNotAuthenticated",
+				rawErr:  monarch.ErrNotAuthenticated,
+				wantRaw: monarch.ErrNotAuthenticated,
+			},
+			{
+				name:    "monarch sentinel ErrSessionExpired",
+				rawErr:  monarch.ErrSessionExpired,
+				wantRaw: monarch.ErrSessionExpired,
+			},
+			{
+				name:   "raw internal not authenticated error without monarch text",
+				rawErr: errors.New("not authenticated"),
+			},
+			{
+				name:   "structured 401 API error",
+				rawErr: &monarch.Error{Code: "UNAUTHORIZED", StatusCode: http.StatusUnauthorized, Message: "token rejected"},
+			},
+			{
+				name:   "structured 403 API error",
+				rawErr: &monarch.Error{Code: "FORBIDDEN", StatusCode: http.StatusForbidden, Message: "access denied"},
+			},
+			{
+				name:   "already wrapped ErrMonarchAuth is not double-wrapped",
+				rawErr: ErrMonarchAuth,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				updateCalls := 0
+				splitCalls := 0
+				adapter := NewMonarchAdapter(&monarch.Client{
+					Transactions: &stubTxService{
+						updateFn: func(context.Context, string, *monarch.UpdateTransactionParams) (*monarch.Transaction, error) {
+							updateCalls++
+							return nil, tt.rawErr
+						},
+						updateSplitsFn: func(context.Context, string, []*monarch.TransactionSplit) error {
+							splitCalls++
+							return tt.rawErr
+						},
+					},
+				}, MonarchAdapterOptions{
+					RetryPolicy: MonarchRetryPolicy{UpdateTransaction: 3},
+				})
+
+				updateErr := adapter.UpdateTransaction(ctx, "txn-1", &monarch.UpdateTransactionParams{})
+				require.Error(t, updateErr)
+				assert.ErrorIs(t, updateErr, ErrMonarchAuth)
+				assert.True(t, IsMonarchAuthError(updateErr))
+				assert.Equal(t, 1, updateCalls, "auth failures must not be retried")
+				if tt.wantRaw != nil {
+					assert.ErrorIs(t, updateErr, tt.wantRaw)
+				}
+				if errors.Is(tt.rawErr, ErrMonarchAuth) {
+					assert.Equal(t, ErrMonarchAuth, updateErr)
+				}
+
+				splitErr := adapter.UpdateSplits(ctx, "txn-1", []*monarch.TransactionSplit{{CategoryID: "cat-1", Amount: 15}})
+				require.Error(t, splitErr)
+				assert.ErrorIs(t, splitErr, ErrMonarchAuth)
+				assert.True(t, IsMonarchAuthError(splitErr))
+				assert.Equal(t, 1, splitCalls)
+				if tt.wantRaw != nil {
+					assert.ErrorIs(t, splitErr, tt.wantRaw)
+				}
+				if errors.Is(tt.rawErr, ErrMonarchAuth) {
+					assert.Equal(t, ErrMonarchAuth, splitErr)
+				}
+			})
+		}
+	})
+
+	t.Run("real monarch-go HTTP 401 and 403 write responses wrap ErrMonarchAuth", func(t *testing.T) {
+		for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+			t.Run(http.StatusText(status), func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, `{"error":"expired"}`, status)
+				}))
+				defer srv.Close()
+
+				mClient, err := monarch.NewClient(&monarch.ClientOptions{
+					BaseURL:    srv.URL,
+					HTTPClient: srv.Client(),
+					Cookie:     "sessionid=expired; csrftoken=csrf",
+				})
+				require.NoError(t, err)
+
+				adapter := NewMonarchAdapter(mClient, MonarchAdapterOptions{
+					RetryPolicy: MonarchRetryPolicy{UpdateTransaction: 2},
+				})
+
+				notes := "Refund"
+				updateErr := adapter.UpdateTransaction(ctx, "txn-ref", &monarch.UpdateTransactionParams{Notes: &notes})
+				require.Error(t, updateErr)
+				assert.ErrorIs(t, updateErr, ErrMonarchAuth)
+				assert.True(t, IsMonarchAuthError(updateErr))
+
+				splitErr := adapter.UpdateSplits(ctx, "txn-ref", []*monarch.TransactionSplit{{CategoryID: "cat-1", Amount: 15}})
+				require.Error(t, splitErr)
+				assert.ErrorIs(t, splitErr, ErrMonarchAuth)
+				assert.True(t, IsMonarchAuthError(splitErr))
+			})
+		}
+	})
+}

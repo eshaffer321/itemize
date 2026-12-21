@@ -191,38 +191,43 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	assert.Equal(t, 1.0, zeroQtyItem.GetQuantity())
 	assert.Equal(t, 5.00, zeroQtyItem.GetUnitPrice())
 
-	// getRefundCharges pending & error branches: verify log level distinguishes ErrPaymentPending from other errors.
+	// getRefundCharges pending & error branches: ErrPaymentPending stays quiet while other errors propagate.
 	refundErrCases := []struct {
 		name      string
 		err       error
+		wantErr   bool
 		wantLog   string
 		forbidLog string
 		wantLevel string
 	}{
 		{
-			name:      "unwrapped ErrPaymentPending logs debug",
+			name:      "unwrapped ErrPaymentPending logs debug and returns nil",
 			err:       walmartprovider.ErrPaymentPending,
+			wantErr:   false,
 			wantLog:   "No refund charges available for pending order",
 			forbidLog: "Failed to get refund charges",
 			wantLevel: "level=DEBUG",
 		},
 		{
-			name:      "wrapped ErrPaymentPending logs debug",
+			name:      "wrapped ErrPaymentPending logs debug and returns nil",
 			err:       fmt.Errorf("order not yet charged (%w)", walmartprovider.ErrPaymentPending),
+			wantErr:   false,
 			wantLog:   "No refund charges available for pending order",
 			forbidLog: "Failed to get refund charges",
 			wantLevel: "level=DEBUG",
 		},
 		{
-			name:      "plain payment pending text logs warn",
+			name:      "plain payment pending text logs warn and returns wrapped error",
 			err:       errors.New("payment pending"),
+			wantErr:   true,
 			wantLog:   "Failed to get refund charges",
 			forbidLog: "No refund charges available for pending order",
 			wantLevel: "level=WARN",
 		},
 		{
-			name:      "network error logs warn",
+			name:      "network error logs warn and returns wrapped error",
 			err:       errors.New("network error"),
+			wantErr:   true,
 			wantLog:   "Failed to get refund charges",
 			forbidLog: "No refund charges available for pending order",
 			wantLevel: "level=WARN",
@@ -232,7 +237,14 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logBuf bytes.Buffer
 			logHandler := NewWalmartHandler(nil, nil, nil, nil, slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-			assert.Nil(t, logHandler.getRefundCharges(&walmartTestOrder{id: "P1", refundsErr: tc.err}))
+			charges, err := logHandler.getRefundCharges(&walmartTestOrder{id: "P1", refundsErr: tc.err})
+			assert.Nil(t, charges)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+			}
 			logs := logBuf.String()
 			assert.Contains(t, logs, tc.wantLevel)
 			assert.Contains(t, logs, tc.wantLog)
@@ -240,12 +252,19 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 		})
 	}
 
-	// getRefundItems edge cases: count != 1, non-supporting order, error from GetRefundItems
-	assert.Nil(t, handler.getRefundItems(baseOrder, 2))
-	assert.Nil(t, handler.getRefundItems(&refundErrorOrder{
+	// getRefundItems edge cases: count != 1 returns nil/nil; GetRefundItems errors propagate.
+	items, err := handler.getRefundItems(baseOrder, 2)
+	require.NoError(t, err)
+	assert.Nil(t, items)
+
+	itemsErr := errors.New("items failed")
+	items, err = handler.getRefundItems(&refundErrorOrder{
 		walmartTestOrder: *baseOrder,
-		refundItemsErr:   errors.New("items failed"),
-	}, 1))
+		refundItemsErr:   itemsErr,
+	}, 1)
+	assert.Nil(t, items)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, itemsErr)
 
 	// processRefundOnlyOrder skipped when no refund items or no matching transaction
 	res, err := handler.processRefundOnlyOrder(context.Background(), baseOrder, nil, map[string]bool{}, nil, nil, []float64{5.00}, nil, false)
@@ -256,7 +275,8 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	res, err = handler.processRefundOnlyOrder(context.Background(), baseOrder, []*monarch.Transaction{}, map[string]bool{}, nil, nil, []float64{5.00}, []providers.OrderItem{rich}, false)
 	require.NoError(t, err)
 	assert.True(t, res.Skipped)
-	assert.Contains(t, res.SkipReason, "no matching refund transaction found")
+	assert.Equal(t, SkipReasonRefundNotPosted, res.SkipReason)
+	assert.InDelta(t, -5.00, res.ExpectedAmount, 0.001)
 }
 
 type walmartOrderWithRef struct {
@@ -276,4 +296,99 @@ func TestWalmartOrderWrappers_ForwardOrderReference(t *testing.T) {
 
 	assert.Equal(t, base.ref, (&ledgerAmountOrder{Order: base, ledgerAmount: 10}).GetOrderReference())
 	assert.Equal(t, base.ref, newRefundOrderView(base, 5.00, nil).GetOrderReference())
+}
+
+func TestWalmartHandler_SavesLedgerWhenPurchaseCommitsAndRefundFails(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	makeProviderOrder := func(id string, charges []float64) *walmartprovider.Order {
+		wmOrder := &walmartclient.Order{
+			ID:        id,
+			OrderDate: orderDate.Format(time.RFC3339),
+			PriceDetails: &walmartclient.OrderPriceDetails{
+				SubTotal:   &walmartclient.PriceLineItem{Value: 50.00},
+				GrandTotal: &walmartclient.PriceLineItem{Value: 50.00},
+			},
+			Groups: []walmartclient.OrderGroup{{
+				Items: []walmartclient.OrderItem{
+					{
+						ID:          "i1",
+						Quantity:    1,
+						ProductInfo: &walmartclient.ProductInfo{Name: "Blender"},
+						PriceInfo:   &walmartclient.ItemPrice{LinePrice: &walmartclient.Price{Value: 35.00}},
+					},
+					{
+						ID:          "i2",
+						ReturnID:    "ret-1",
+						Quantity:    1,
+						ProductInfo: &walmartclient.ProductInfo{Name: "Kettle"},
+						PriceInfo:   &walmartclient.ItemPrice{LinePrice: &walmartclient.Price{Value: 15.00}},
+					},
+				},
+				Categories: []walmartclient.OrderCategory{{
+					Items: []walmartclient.OrderItem{{
+						ID:          "i2",
+						ReturnID:    "ret-1",
+						Quantity:    1,
+						ProductInfo: &walmartclient.ProductInfo{Name: "Kettle"},
+						PriceInfo:   &walmartclient.ItemPrice{LinePrice: &walmartclient.Price{Value: 15.00}},
+					}},
+				}},
+			}},
+		}
+		ledger := &walmartclient.OrderLedger{
+			OrderID: id,
+			PaymentMethods: []walmartclient.PaymentMethodCharges{{
+				PaymentType:  "CREDITCARD",
+				FinalCharges: charges,
+				TotalCharged: 35.00,
+			}},
+		}
+		return walmartprovider.NewOrder(wmOrder, ledger, nil)
+	}
+
+	writeErr := errors.New("monarch refund write failed")
+	txns := []*monarch.Transaction{
+		{ID: "txn-purch", Amount: -50.00, Date: walmartToMonarchDate(orderDate)},
+		{ID: "txn-ref", Amount: 15.00, Date: walmartToMonarchDate(orderDate.AddDate(0, 0, 1))},
+	}
+
+	t.Run("mixed order purchase commit + refund failure still persists ledger", func(t *testing.T) {
+		ledgerStore := &stubLedgerStorage{}
+		mc := &walmartTestMonarch{errByTxnID: map[string]error{"txn-ref": writeErr}}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+		handler.SetLedgerStorage(ledgerStore, 77)
+
+		res, err := handler.ProcessOrder(context.Background(), makeProviderOrder("WM-LEDGER-PARTIAL", []float64{50.00, -15.00}), txns, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, writeErr)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+		require.Len(t, ledgerStore.saved, 1, "committed purchase must still save its ledger snapshot")
+		assert.Equal(t, "WM-LEDGER-PARTIAL", ledgerStore.saved[0].OrderID)
+		assert.Equal(t, []int64{77}, ledgerStore.syncRunIDs)
+	})
+
+	t.Run("refund-only failure with nothing committed does not persist ledger", func(t *testing.T) {
+		ledgerStore := &stubLedgerStorage{}
+		mc := &walmartTestMonarch{errByTxnID: map[string]error{"txn-ref": writeErr}}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+		handler.SetLedgerStorage(ledgerStore, 78)
+
+		res, err := handler.ProcessOrder(context.Background(), makeProviderOrder("WM-LEDGER-REF-FAIL", []float64{-15.00}), txns, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.Nil(t, res)
+		assert.Empty(t, ledgerStore.saved)
+	})
+
+	t.Run("dry-run never persists ledger even when purchase is processed", func(t *testing.T) {
+		ledgerStore := &stubLedgerStorage{}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, &walmartTestMonarch{})
+		handler.SetLedgerStorage(ledgerStore, 79)
+
+		res, err := handler.ProcessOrder(context.Background(), makeProviderOrder("WM-LEDGER-DRY", []float64{50.00, -15.00}), txns, map[string]bool{}, nil, nil, true)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+		assert.Empty(t, ledgerStore.saved)
+	})
 }
