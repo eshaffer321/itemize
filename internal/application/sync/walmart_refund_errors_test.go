@@ -298,6 +298,9 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 		require.Len(t, res.OrderReports, 1)
 		assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
 		assert.Equal(t, "TXN-PURCH", res.OrderReports[0].TransactionID)
+		require.Len(t, res.OrderReports[0].Splits, 1, "committed purchase categorization must remain visible on partial-error report")
+		assert.Equal(t, "Home", res.OrderReports[0].Splits[0].CategoryName)
+		assert.Equal(t, 2, res.Sources.LLM, "committed purchase item source counts must not be dropped")
 
 		// Purchase write succeeded and is persisted for dedup and undo.
 		assert.Equal(t, "cat-home", txns["TXN-PURCH"].Category.ID)
@@ -314,7 +317,8 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 		assert.Equal(t, "TXN-PURCH", orderTxns[0].TransactionID)
 		assert.Equal(t, "matched", orderTxns[0].Role)
 
-		// Second run without -force must not double-write TXN-PURCH.
+		// Second run without -force must not double-write TXN-PURCH (per-order dedup
+		// stays intact; users recover the failed refund via `itemize undo` or `-force`).
 		txSvc.calls = nil
 		again, err := orch.Run(context.Background(), Options{LookbackDays: 14})
 		require.NoError(t, err)
@@ -457,6 +461,71 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 		assert.ErrorIs(t, res.Errors[0], ErrMonarchAuth)
 		assert.False(t, store.IsProcessed("WM-MIXED-UNMATCHED-401"))
 	})
+}
+
+func TestRun_WalmartUnmatchedRefund_DoesNotContestSameAmountPurchase(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	refundOrder := newTestWalmartOrder(
+		"WM-REF-UNMATCHED",
+		orderDate,
+		15.00,
+		[]float64{-15.00},
+		nil,
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Kettle", 15.00, "ret-1")},
+	)
+	purchaseOrder := newTestWalmartOrder(
+		"WM-PURCH-PENDING",
+		orderDate,
+		15.00,
+		[]float64{15.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "")},
+		nil,
+	)
+
+	txns := map[string]*monarch.Transaction{
+		"TXN-PEND": {
+			ID: "TXN-PEND", Date: monarch.Date{Time: orderDate}, Amount: -15.00, Pending: true,
+			Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		},
+	}
+	orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{refundOrder, purchaseOrder}, txns, nil, nil, llmResp)
+	orch.now = func() time.Time { return now }
+
+	// Run 1: WM-REF-UNMATCHED is persisted to unmatched_orders with OrderTotal=+15, ExpectedAmount=-15;
+	// WM-PURCH-PENDING syncs provisionally onto TXN-PEND (-15).
+	res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res1.ErrorCount)
+	assert.Equal(t, 1, res1.ProcessedCount)
+	assert.Equal(t, 1, res1.PendingCount)
+	unmatched, err := store.GetUnmatchedOrder("WM-REF-UNMATCHED")
+	require.NoError(t, err)
+	require.NotNil(t, unmatched)
+	assert.InDelta(t, 15.00, unmatched.OrderTotal, 0.001)
+	assert.InDelta(t, -15.00, unmatched.ExpectedAmount, 0.001)
+
+	// Run 2: TXN-PEND vanishes and posts as TXN-POSTED (-15, notes cleared by bank feed).
+	// Only WM-PURCH-PENDING is fetched (so WM-REF-UNMATCHED is loaded from unmatched_orders).
+	// The unmatched refund must NOT contest the negative purchase debit.
+	delete(txSvc.txns, "TXN-PEND")
+	txSvc.txns["TXN-POSTED"] = &monarch.Transaction{
+		ID: "TXN-POSTED", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: -15.00, Pending: false,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	orch.provider.(*integProvider).orders = []providers.Order{purchaseOrder}
+
+	res2, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, res2.ErrorCount)
+	require.Len(t, res2.OrderReports, 1)
+	assert.Equal(t, OutcomeReconciled, res2.OrderReports[0].Outcome, "unmatched refund must not falsely contest a same-amount purchase debit")
+	assert.Equal(t, "TXN-POSTED", res2.OrderReports[0].TransactionID)
+	assert.Equal(t, "cat-home", txSvc.txns["TXN-POSTED"].Category.ID)
 }
 
 type sequenceLLMChat struct {

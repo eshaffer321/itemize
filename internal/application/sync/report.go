@@ -316,12 +316,18 @@ func buildOrderReportAt(
 	if handlerErr != nil {
 		report.Outcome = OutcomeError
 		report.Reason = handlerErr.Error()
-		if res != nil && res.Processed && res.Transaction != nil {
-			report.TransactionID = res.Transaction.ID
-			report.TransactionAmount = res.Transaction.Amount
-			report.MatchedTransactionCount = res.MatchedTransactionCount
-			if report.MatchedTransactionCount == 0 {
-				report.MatchedTransactionCount = 1
+		if res != nil && res.Processed {
+			if res.Transaction != nil {
+				report.TransactionID = res.Transaction.ID
+				report.TransactionAmount = res.Transaction.Amount
+				report.MatchedTransactionCount = res.MatchedTransactionCount
+				if report.MatchedTransactionCount == 0 {
+					report.MatchedTransactionCount = 1
+				}
+			}
+			report.Splits = buildSplitReports(res.Splits, res.CategoryID, res.CategoryName, res.MonarchNotes, report.TransactionAmount, res.CategorizedItems, res.Categorizations, catNames)
+			for _, refund := range res.Refunds {
+				report.Refunds = append(report.Refunds, buildInlineRefundReport(order, refund, catNames))
 			}
 		}
 		return report

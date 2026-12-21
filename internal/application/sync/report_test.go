@@ -196,12 +196,30 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 		partialErr := buildOrderReportAt(order, &handlers.ProcessResult{
 			Processed:   true,
 			Transaction: &monarch.Transaction{ID: "txn-purch", Amount: -50.00},
+			Splits: []*monarch.TransactionSplit{
+				{CategoryID: "cat_groc", Amount: -30.00},
+				{CategoryID: "cat_home", Amount: -20.00},
+			},
+			CategorizedItems: []categorizer.Item{
+				{Name: "Milk", Price: 30.00, Quantity: 1},
+				{Name: "Mystery Lamp", Price: 20.00, Quantity: 1},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Milk", CategoryID: "cat_groc", Source: categorizer.SourceCache, Confidence: 1.0},
+				{ItemName: "Mystery Lamp", CategoryID: "cat_home", Source: categorizer.SourceLLM, Confidence: 0.45, NeedsReview: true},
+			},
 		}, errors.New("refund failed"), catNames, freshNow)
 		assert.Equal(t, OutcomeError, partialErr.Outcome)
 		assert.Equal(t, "refund failed", partialErr.Reason)
 		assert.Equal(t, "txn-purch", partialErr.TransactionID)
 		assert.Equal(t, -50.00, partialErr.TransactionAmount)
 		assert.Equal(t, 1, partialErr.MatchedTransactionCount)
+		require.Len(t, partialErr.Splits, 2)
+		var partialSources SourceCounts
+		tallyReportSources(partialErr, &partialSources)
+		assert.Equal(t, 1, partialSources.Cache)
+		assert.Equal(t, 1, partialSources.LLM)
+		assert.Equal(t, 1, partialSources.LowConfidence)
 	})
 }
 

@@ -1784,8 +1784,23 @@ func TestWalmartHandler_RefundErrorsAndWaitingSkips(t *testing.T) {
 		assert.ErrorIs(t, err, lookupErr)
 		assert.Nil(t, res)
 
-		// Mixed order with matched purchase: GetRefundItems failure preserves processed purchase and propagates error.
+		// Mixed order with matched purchase: GetRefundCharges non-pending failure preserves processed purchase and propagates error.
 		purchaseTxn := &monarch.Transaction{ID: "txn-p", Amount: -50.00, Date: walmartToMonarchDate(orderDate)}
+		res, err = handler.ProcessOrder(context.Background(), &walmartTestOrder{
+			id:         "WM-LOOKUP-4A",
+			date:       orderDate,
+			total:      50.00,
+			subtotal:   50.00,
+			items:      purchaseItems,
+			charges:    []float64{50.00},
+			refundsErr: lookupErr,
+		}, []*monarch.Transaction{purchaseTxn}, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, lookupErr)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+
+		// Mixed order with matched purchase: GetRefundItems failure preserves processed purchase and propagates error.
 		res, err = handler.ProcessOrder(context.Background(), &refundErrorOrder{
 			walmartTestOrder: walmartTestOrder{
 				id:            "WM-LOOKUP-4B",
