@@ -35,6 +35,15 @@ type Order struct {
 	ledgerCache *walmartclient.OrderLedger
 }
 
+// NewOrder wraps a Walmart order with an optional pre-fetched ledger.
+func NewOrder(walmartOrder *walmartclient.Order, ledger *walmartclient.OrderLedger, logger *slog.Logger) *Order {
+	return &Order{
+		walmartOrder: walmartOrder,
+		ledgerCache:  ledger,
+		logger:       logger,
+	}
+}
+
 // GetID returns the order ID
 func (o *Order) GetID() string {
 	return o.walmartOrder.ID

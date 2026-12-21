@@ -5,16 +5,20 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	amazongo "github.com/eshaffer321/amazon-go"
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -211,6 +215,38 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 			Errors:     []error{errors.New("order 123: unexpected parse failure")},
 		}
 		assert.Equal(t, ExitCodeError, exitCodeForProviderSync(res, "walmart"))
+	})
+
+	t.Run("Walmart refund MonarchAdapter HTTP 401 yields ExitCodeAuth and monarch_auth JSON alert", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, `{"error":"expired"}`, http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		mClient, err := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL:    srv.URL,
+			HTTPClient: srv.Client(),
+			Cookie:     "sessionid=expired; csrftoken=csrf",
+		})
+		require.NoError(t, err)
+
+		adapter := clients.NewMonarchAdapter(mClient, clients.MonarchAdapterOptions{})
+		notes := "Refund"
+		writeErr := adapter.UpdateTransaction(context.Background(), "txn-ref", &monarch.UpdateTransactionParams{Notes: &notes})
+		require.Error(t, writeErr)
+
+		orderErr := fmt.Errorf("order WM-REF (2026-12-10, $15.00): refund update transaction error: %w", writeErr)
+		res := &sync.Result{
+			ErrorCount: 1,
+			Errors:     []error{orderErr},
+		}
+		assert.Equal(t, ExitCodeAuth, exitCodeForProviderSync(res, "walmart"))
+
+		out, err := buildProviderSyncJSONOutput(targets.Target{Provider: "walmart"}, "", SyncFlags{JSON: true}, res, nil, now, 0)
+		require.NoError(t, err)
+		assert.False(t, out.OK)
+		require.Len(t, out.ActionRequired.AuthErrors, 1)
+		assert.Equal(t, "monarch_auth", out.ActionRequired.AuthErrors[0].Kind)
 	})
 
 	t.Run("Amazon ErrSignInRequired vs ErrBlocked exit codes and JSON auth_errors", func(t *testing.T) {

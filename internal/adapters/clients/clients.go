@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -97,6 +98,10 @@ func IsRawMonarchAuthError(err error) bool {
 		return false
 	}
 	if errors.Is(err, ErrMonarchAuth) || monarch.IsAuthError(err) {
+		return true
+	}
+	var apiErr *monarch.Error
+	if errors.As(err, &apiErr) && (apiErr.StatusCode == http.StatusUnauthorized || apiErr.StatusCode == http.StatusForbidden) {
 		return true
 	}
 	lower := strings.ToLower(err.Error())

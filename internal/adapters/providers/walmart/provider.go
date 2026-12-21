@@ -173,13 +173,11 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			continue
 		}
 
-		providerOrders = append(providerOrders, &Order{
-			walmartOrder: fullOrder,
-			client:       client,
-			logger:       p.logger,
-			ctx:          ctx,
-			inStore:      isInStore,
-		})
+		order := NewOrder(fullOrder, nil, p.logger)
+		order.client = client
+		order.ctx = ctx
+		order.inStore = isInStore
+		providerOrders = append(providerOrders, order)
 	}
 
 	p.logger.Info("fetched orders", slog.Int("total", len(providerOrders)))

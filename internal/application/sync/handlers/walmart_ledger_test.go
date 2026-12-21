@@ -191,38 +191,43 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	assert.Equal(t, 1.0, zeroQtyItem.GetQuantity())
 	assert.Equal(t, 5.00, zeroQtyItem.GetUnitPrice())
 
-	// getRefundCharges pending & error branches: verify log level distinguishes ErrPaymentPending from other errors.
+	// getRefundCharges pending & error branches: ErrPaymentPending stays quiet while other errors propagate.
 	refundErrCases := []struct {
 		name      string
 		err       error
+		wantErr   bool
 		wantLog   string
 		forbidLog string
 		wantLevel string
 	}{
 		{
-			name:      "unwrapped ErrPaymentPending logs debug",
+			name:      "unwrapped ErrPaymentPending logs debug and returns nil",
 			err:       walmartprovider.ErrPaymentPending,
+			wantErr:   false,
 			wantLog:   "No refund charges available for pending order",
 			forbidLog: "Failed to get refund charges",
 			wantLevel: "level=DEBUG",
 		},
 		{
-			name:      "wrapped ErrPaymentPending logs debug",
+			name:      "wrapped ErrPaymentPending logs debug and returns nil",
 			err:       fmt.Errorf("order not yet charged (%w)", walmartprovider.ErrPaymentPending),
+			wantErr:   false,
 			wantLog:   "No refund charges available for pending order",
 			forbidLog: "Failed to get refund charges",
 			wantLevel: "level=DEBUG",
 		},
 		{
-			name:      "plain payment pending text logs warn",
+			name:      "plain payment pending text logs warn and returns wrapped error",
 			err:       errors.New("payment pending"),
+			wantErr:   true,
 			wantLog:   "Failed to get refund charges",
 			forbidLog: "No refund charges available for pending order",
 			wantLevel: "level=WARN",
 		},
 		{
-			name:      "network error logs warn",
+			name:      "network error logs warn and returns wrapped error",
 			err:       errors.New("network error"),
+			wantErr:   true,
 			wantLog:   "Failed to get refund charges",
 			forbidLog: "No refund charges available for pending order",
 			wantLevel: "level=WARN",
@@ -232,7 +237,14 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var logBuf bytes.Buffer
 			logHandler := NewWalmartHandler(nil, nil, nil, nil, slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-			assert.Nil(t, logHandler.getRefundCharges(&walmartTestOrder{id: "P1", refundsErr: tc.err}))
+			charges, err := logHandler.getRefundCharges(&walmartTestOrder{id: "P1", refundsErr: tc.err})
+			assert.Nil(t, charges)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, tc.err)
+			} else {
+				require.NoError(t, err)
+			}
 			logs := logBuf.String()
 			assert.Contains(t, logs, tc.wantLevel)
 			assert.Contains(t, logs, tc.wantLog)
@@ -240,12 +252,19 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 		})
 	}
 
-	// getRefundItems edge cases: count != 1, non-supporting order, error from GetRefundItems
-	assert.Nil(t, handler.getRefundItems(baseOrder, 2))
-	assert.Nil(t, handler.getRefundItems(&refundErrorOrder{
+	// getRefundItems edge cases: count != 1 returns nil/nil; GetRefundItems errors propagate.
+	items, err := handler.getRefundItems(baseOrder, 2)
+	require.NoError(t, err)
+	assert.Nil(t, items)
+
+	itemsErr := errors.New("items failed")
+	items, err = handler.getRefundItems(&refundErrorOrder{
 		walmartTestOrder: *baseOrder,
-		refundItemsErr:   errors.New("items failed"),
-	}, 1))
+		refundItemsErr:   itemsErr,
+	}, 1)
+	assert.Nil(t, items)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, itemsErr)
 
 	// processRefundOnlyOrder skipped when no refund items or no matching transaction
 	res, err := handler.processRefundOnlyOrder(context.Background(), baseOrder, nil, map[string]bool{}, nil, nil, []float64{5.00}, nil, false)
@@ -256,7 +275,8 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	res, err = handler.processRefundOnlyOrder(context.Background(), baseOrder, []*monarch.Transaction{}, map[string]bool{}, nil, nil, []float64{5.00}, []providers.OrderItem{rich}, false)
 	require.NoError(t, err)
 	assert.True(t, res.Skipped)
-	assert.Contains(t, res.SkipReason, "no matching refund transaction found")
+	assert.Equal(t, SkipReasonRefundNotPosted, res.SkipReason)
+	assert.InDelta(t, -5.00, res.ExpectedAmount, 0.001)
 }
 
 type walmartOrderWithRef struct {

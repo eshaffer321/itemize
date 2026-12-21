@@ -88,7 +88,7 @@ func (h *WalmartHandler) ProcessOrder(
 	dryRun bool,
 ) (finalRes *ProcessResult, finalErr error) {
 	defer func() {
-		if !dryRun && finalErr == nil && !IsUserSkip(finalRes) {
+		if !dryRun && (finalErr == nil || (finalRes != nil && finalRes.Processed)) && !IsUserSkip(finalRes) {
 			h.saveLedgerIfAvailable(order)
 		}
 	}()
@@ -102,30 +102,44 @@ func (h *WalmartHandler) ProcessOrder(
 	}
 
 	// Step 1: Get bank charges from ledger
-	bankCharges, err := order.GetFinalCharges()
-	refundCharges := h.getRefundCharges(order)
-	refundItems := h.getRefundItems(order, len(refundCharges))
+	bankCharges, bankChargesErr := order.GetFinalCharges()
 
-	if err != nil && recorded == nil {
+	if bankChargesErr != nil && recorded == nil {
 		// Check if this is a pending order (not yet charged)
-		if errors.Is(err, walmartprovider.ErrPaymentPending) && len(refundCharges) == 0 {
-			h.logger.Info("Skipping order - not yet charged", "order_id", order.GetID())
-			result := &ProcessResult{}
-			result.Skipped = true
-			result.SkipReason = SkipReasonNotCharged
-			return result, nil
-		}
-		if errors.Is(err, walmartprovider.ErrNoPositiveCharges) && len(refundCharges) > 0 {
-			h.logger.Info("Processing refund-only order",
-				"order_id", order.GetID(),
-				"refund_count", len(refundCharges),
-				"refunds", refundCharges)
-			return h.processRefundOnlyOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+		if errors.Is(bankChargesErr, walmartprovider.ErrPaymentPending) {
+			refundCharges, refundErr := h.getRefundCharges(order)
+			if refundErr != nil {
+				return nil, refundErr
+			}
+			if len(refundCharges) == 0 {
+				h.logger.Info("Skipping order - not yet charged", "order_id", order.GetID())
+				result := &ProcessResult{
+					Skipped:    true,
+					SkipReason: SkipReasonNotCharged,
+				}
+				return result, nil
+			}
+		} else if errors.Is(bankChargesErr, walmartprovider.ErrNoPositiveCharges) {
+			refundCharges, refundErr := h.getRefundCharges(order)
+			if refundErr != nil {
+				return nil, refundErr
+			}
+			if len(refundCharges) > 0 {
+				refundItems, refundItemsErr := h.getRefundItems(order, len(refundCharges))
+				if refundItemsErr != nil {
+					return nil, refundItemsErr
+				}
+				h.logger.Info("Processing refund-only order",
+					"order_id", order.GetID(),
+					"refund_count", len(refundCharges),
+					"refunds", refundCharges)
+				return h.processRefundOnlyOrder(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+			}
 		}
 		// For other ledger errors, fall through to regular matching using order total
 		h.logger.Warn("Failed to get ledger charges, falling back to order total",
 			"order_id", order.GetID(),
-			"error", err)
+			"error", bankChargesErr)
 		return h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
 
@@ -146,7 +160,10 @@ func (h *WalmartHandler) ProcessOrder(
 		h.logger.Warn("Ledger returned no bank charges, falling back to order total", "order_id", order.GetID())
 		result, err = h.processWithOrderTotal(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, dryRun)
 	}
-	if err == nil && (IsUserSkip(result) || IsAlreadySplit(result) || awaitingPosting(result)) {
+	if err != nil {
+		return result, err
+	}
+	if IsUserSkip(result) || IsAlreadySplit(result) || awaitingPosting(result) {
 		// An already-split purchase means this order was synced before (or split
 		// by hand): its refunds are left alone too. A purchase waiting for a
 		// charge to post, such as an unfinished merge, gets its refunds when it
@@ -154,14 +171,32 @@ func (h *WalmartHandler) ProcessOrder(
 		// recorded merge while a leftover is still counted twice.
 		return result, nil
 	}
-	if err != nil || len(refundCharges) == 0 || len(refundItems) == 0 {
-		if err == nil && len(refundCharges) > 0 && len(refundItems) == 0 {
-			h.logger.Info("Skipping refund without item-level Walmart detail", "order_id", order.GetID())
-		}
-		return result, err
+	if recorded != nil && bankChargesErr != nil &&
+		!errors.Is(bankChargesErr, walmartprovider.ErrPaymentPending) &&
+		!errors.Is(bankChargesErr, walmartprovider.ErrNoPositiveCharges) {
+		return result, nil
+	}
+
+	refundCharges, refundErr := h.getRefundCharges(order)
+	if refundErr != nil {
+		return h.handleMixedOrderRefundError(order, result, refundErr)
+	}
+	if len(refundCharges) == 0 {
+		return result, nil
+	}
+	refundItems, refundErr := h.getRefundItems(order, len(refundCharges))
+	if refundErr != nil {
+		return h.handleMixedOrderRefundError(order, result, refundErr)
+	}
+	if len(refundItems) == 0 {
+		h.logger.Info("Skipping refund without item-level Walmart detail", "order_id", order.GetID())
+		return result, nil
 	}
 
 	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, dryRun)
+	if len(refundResults) > 0 {
+		result.Refunds = refundResults
+	}
 	var refundSkip *reviewSkipError
 	if errors.As(refundErr, &refundSkip) {
 		h.logger.Info("Refund skipped during review", "order_id", order.GetID(), "reason", refundSkip.res.SkipReason)
@@ -175,12 +210,14 @@ func (h *WalmartHandler) ProcessOrder(
 		return result, nil
 	}
 	if refundErr != nil {
-		h.logger.Warn("Failed to process refund charges",
-			"order_id", order.GetID(),
-			"error", refundErr)
-		return result, nil
+		if errors.Is(refundErr, errRefundNotMatched) {
+			h.logger.Info("Refund credit not yet matched in Monarch",
+				"order_id", order.GetID(),
+				"reason", refundErr.Error())
+			return result, nil
+		}
+		return h.handleMixedOrderRefundError(order, result, refundErr)
 	}
-	result.Refunds = refundResults
 	if result.Skipped && len(refundResults) > 0 {
 		result.Skipped = false
 		result.SkipReason = ""
@@ -189,6 +226,16 @@ func (h *WalmartHandler) ProcessOrder(
 		result.RecordedItems = scaleRefundItems(refundItems, refundResults[0].Amount)
 	}
 	return result, nil
+}
+
+func (h *WalmartHandler) handleMixedOrderRefundError(order WalmartOrder, result *ProcessResult, refundErr error) (*ProcessResult, error) {
+	if result != nil && result.Processed {
+		h.logger.Error("Purchase succeeded, but refund processing failed",
+			"order_id", order.GetID(),
+			"error", refundErr)
+		return result, refundErr
+	}
+	return nil, refundErr
 }
 
 func (h *WalmartHandler) processSingleChargeOrder(

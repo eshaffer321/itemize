@@ -152,6 +152,7 @@ func IsUnmatchedSkipReason(reason string) bool {
 	r := strings.TrimSpace(reason)
 	switch {
 	case r == handlers.SkipReasonNotCharged || r == handlers.SkipReasonAwaitingPosting ||
+		r == handlers.SkipReasonRefundNotPosted ||
 		r == "payment pending" || r == "waiting for pending charges to post":
 		return true
 	case handlers.IsPartialChargesSkipReason(r):

@@ -23,26 +23,41 @@ func copyPrimaryRefundToResult(result *ProcessResult, primary RefundProcessResul
 	result.Categorizations = primary.Categorizations
 }
 
-func (h *WalmartHandler) getRefundItems(order WalmartOrder, refundCount int) []providers.OrderItem {
+// errRefundNotMatched marks a Walmart refund credit that has not posted in Monarch yet.
+var errRefundNotMatched = errors.New(SkipReasonRefundNotPosted)
+
+type refundNotMatchedError struct {
+	amount float64
+}
+
+func (e *refundNotMatchedError) Error() string {
+	return fmt.Sprintf("%s for amount %.2f", SkipReasonRefundNotPosted, e.amount)
+}
+
+func (e *refundNotMatchedError) Unwrap() error {
+	return errRefundNotMatched
+}
+
+func (h *WalmartHandler) getRefundItems(order WalmartOrder, refundCount int) ([]providers.OrderItem, error) {
 	if refundCount != 1 {
-		return nil
+		return nil, nil
 	}
 	refundOrder, ok := order.(WalmartOrderWithRefundItems)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 	items, err := refundOrder.GetRefundItems()
 	if err != nil {
 		h.logger.Warn("Failed to get refunded Walmart items", "order_id", order.GetID(), "error", err)
-		return nil
+		return nil, fmt.Errorf("get Walmart refund items: %w", err)
 	}
-	return items
+	return items, nil
 }
 
-func (h *WalmartHandler) getRefundCharges(order WalmartOrder) []float64 {
+func (h *WalmartHandler) getRefundCharges(order WalmartOrder) ([]float64, error) {
 	refundOrder, ok := order.(WalmartOrderWithRefunds)
 	if !ok {
-		return nil
+		return nil, nil
 	}
 
 	refunds, err := refundOrder.GetRefundCharges()
@@ -50,12 +65,12 @@ func (h *WalmartHandler) getRefundCharges(order WalmartOrder) []float64 {
 		if errors.Is(err, walmartprovider.ErrPaymentPending) {
 			h.logger.Debug("No refund charges available for pending order",
 				"order_id", order.GetID())
-			return nil
+			return nil, nil
 		}
 		h.logger.Warn("Failed to get refund charges",
 			"order_id", order.GetID(),
 			"error", err)
-		return nil
+		return nil, fmt.Errorf("get Walmart refund charges: %w", err)
 	}
 
 	if len(refunds) > 0 {
@@ -65,7 +80,7 @@ func (h *WalmartHandler) getRefundCharges(order WalmartOrder) []float64 {
 			"refunds", refunds)
 	}
 
-	return refunds
+	return refunds, nil
 }
 
 func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order WalmartOrder, monarchTxns []*monarch.Transaction, usedTxnIDs map[string]bool, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory, refundCharges []float64, refundItems []providers.OrderItem, dryRun bool) (*ProcessResult, error) {
@@ -80,10 +95,20 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 	if errors.As(err, &refundSkip) {
 		return refundSkip.res, nil
 	}
-	if err != nil {
+	var notMatched *refundNotMatchedError
+	if errors.As(err, &notMatched) {
+		expected := -math.Abs(notMatched.amount)
 		result.Skipped = true
-		result.SkipReason = err.Error()
+		result.SkipReason = SkipReasonRefundNotPosted
+		result.ExpectedAmount = expected
+		result.MatchDiagnosticsJSON = BuildMatchDiagnostics(order.GetID(), order.GetDate(), expected, monarchTxns, usedTxnIDs)
+		h.logger.Info("No matching refund transaction found",
+			"order_id", order.GetID(),
+			"refund_amount", notMatched.amount)
 		return result, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	if len(refunds) == 0 && splitCredit != nil {
 		// Every credit already has splits: nothing was written.
@@ -110,7 +135,7 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 			return refunds, splitCredit, fmt.Errorf("refund match error: %w", err)
 		}
 		if matchResult == nil {
-			return refunds, splitCredit, fmt.Errorf("no matching refund transaction found for amount %.2f", amount)
+			return refunds, splitCredit, &refundNotMatchedError{amount: amount}
 		}
 		usedTxnIDs[matchResult.Transaction.ID] = true
 		h.logger.Info("Matched refund transaction", "order_id", order.GetID(), "transaction_id", matchResult.Transaction.ID, "refund_amount", amount, "date_diff_days", matchResult.DateDiff)

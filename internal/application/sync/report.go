@@ -316,6 +316,14 @@ func buildOrderReportAt(
 	if handlerErr != nil {
 		report.Outcome = OutcomeError
 		report.Reason = handlerErr.Error()
+		if res != nil && res.Processed && res.Transaction != nil {
+			report.TransactionID = res.Transaction.ID
+			report.TransactionAmount = res.Transaction.Amount
+			report.MatchedTransactionCount = res.MatchedTransactionCount
+			if report.MatchedTransactionCount == 0 {
+				report.MatchedTransactionCount = 1
+			}
+		}
 		return report
 	}
 	if res == nil {

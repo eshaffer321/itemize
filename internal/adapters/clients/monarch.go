@@ -3,6 +3,7 @@ package clients
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"time"
@@ -120,19 +121,27 @@ func (a *MonarchAdapter) GetSplits(ctx context.Context, id string) ([]*monarch.T
 	return splits, err
 }
 
+func wrapMonarchAuthError(err error) error {
+	if err == nil || errors.Is(err, ErrMonarchAuth) || !IsRawMonarchAuthError(err) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrMonarchAuth, err)
+}
+
 // UpdateTransaction updates a Monarch transaction, retrying transient failures
 // up to RetryPolicy.UpdateTransaction attempts.
 func (a *MonarchAdapter) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
 	if a == nil || a.client == nil || a.client.Transactions == nil {
 		return errMonarchTransactionsNotConfigured
 	}
-	return a.doWithRetry(ctx, a.retry.UpdateTransaction, "transaction update", []any{"transaction_id", id}, func() error {
+	err := a.doWithRetry(ctx, a.retry.UpdateTransaction, "transaction update", []any{"transaction_id", id}, func() error {
 		a.emitIntent(ctx, id, "Transactions.Update", params)
 		start := time.Now()
 		updated, err := a.client.Transactions.Update(ctx, id, params)
 		a.emitCompleted(ctx, id, "Transactions.Update", updated, err, time.Since(start))
 		return err
 	})
+	return wrapMonarchAuthError(err)
 }
 
 // UpdateSplits replaces a transaction's splits in a single attempt (never
@@ -150,7 +159,7 @@ func (a *MonarchAdapter) UpdateSplits(ctx context.Context, id string, splits []*
 			"split_count": len(splits),
 		}, err, time.Since(start))
 	}
-	return err
+	return wrapMonarchAuthError(err)
 }
 
 // SetTransactionTags replaces a transaction's tags. When the Tags service is

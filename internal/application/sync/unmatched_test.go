@@ -212,6 +212,7 @@ func TestUnmatchedHelpers_RetryCommandAndSkipClassification(t *testing.T) {
 	assert.True(t, IsUnmatchedSkipReason(handlers.SkipReasonNotCharged))
 	assert.True(t, IsUnmatchedSkipReason("payment pending"))
 	assert.True(t, IsUnmatchedSkipReason(handlers.SkipReasonAwaitingPosting))
+	assert.True(t, IsUnmatchedSkipReason(handlers.SkipReasonRefundNotPosted))
 	assert.True(t, IsUnmatchedSkipReason("waiting for pending charges to post"))
 	assert.True(t, IsUnmatchedSkipReason(handlers.FormatPartialChargesSkipReason(1, 2)))
 	assert.True(t, IsUnmatchedSkipReason("no matching transaction found"))

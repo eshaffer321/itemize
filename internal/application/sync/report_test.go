@@ -192,6 +192,16 @@ func TestBuildOrderReportFromHandlerResult_AllPaths(t *testing.T) {
 		e := buildOrderReportAt(order, nil, errors.New("boom"), catNames, freshNow)
 		assert.Equal(t, OutcomeError, e.Outcome)
 		assert.Equal(t, "boom", e.Reason)
+
+		partialErr := buildOrderReportAt(order, &handlers.ProcessResult{
+			Processed:   true,
+			Transaction: &monarch.Transaction{ID: "txn-purch", Amount: -50.00},
+		}, errors.New("refund failed"), catNames, freshNow)
+		assert.Equal(t, OutcomeError, partialErr.Outcome)
+		assert.Equal(t, "refund failed", partialErr.Reason)
+		assert.Equal(t, "txn-purch", partialErr.TransactionID)
+		assert.Equal(t, -50.00, partialErr.TransactionAmount)
+		assert.Equal(t, 1, partialErr.MatchedTransactionCount)
 	})
 }
 
