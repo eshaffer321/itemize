@@ -23,5 +23,4 @@ type MatchResult struct {
 	Transaction *monarch.Transaction
 	DateDiff    float64 // Days difference
 	AmountDiff  float64 // Absolute amount difference
-	Confidence  float64 // 0-1 score (for future use)
 }

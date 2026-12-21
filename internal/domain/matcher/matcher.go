@@ -100,7 +100,8 @@ func (m *Matcher) FindMatch(
 			continue
 		}
 
-		// Score based on date closeness (amount is already exact)
+		// The amount tolerance above only gates candidates. Among those that pass,
+		// the nearest date wins.
 		score := dateDiff
 
 		if score < bestScore {
@@ -118,7 +119,6 @@ func (m *Matcher) FindMatch(
 		Transaction: bestMatch,
 		DateDiff:    bestScore,
 		AmountDiff:  math.Abs(orderAmount - math.Abs(bestMatch.Amount)),
-		Confidence:  1.0, // For now, all matches are high confidence
 	}
 
 	return result, nil
@@ -190,6 +190,5 @@ func (m *Matcher) FindUniqueMatch(
 		Transaction: best,
 		DateDiff:    bestDateDiff,
 		AmountDiff:  bestAmountDiff,
-		Confidence:  1.0,
 	}, nil
 }

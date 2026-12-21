@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
 	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -293,5 +295,110 @@ func TestProcessAmazonReturnsReleasesEarlierCreditOnlyWhenSaved(t *testing.T) {
 			assert.Equal(t, tt.saveErr != nil, used["earlier-"+id])
 			assert.True(t, used["new-"+id])
 		}
+	}
+}
+
+// Persisted processing_records.match_confidence stays 0 across normal orders,
+// single Amazon returns, and grouped Amazon refunds now that the constant
+// confidence parameter is removed from recordSuccessWithResult.
+func TestRecordSuccessWithResult_PersistsZeroMatchConfidence(t *testing.T) {
+	testenv.Isolate(t)
+	store, err := storage.NewStorage(filepath.Join(t.TempDir(), "confidence.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	runID, err := store.StartSyncRun("amazon", 14, false)
+	require.NoError(t, err)
+
+	now := time.Date(2026, time.July, 17, 15, 30, 0, 0, time.UTC)
+	issuedAt := time.Date(2026, time.July, 10, 0, 0, 0, 0, time.UTC)
+	temporary := &monarch.TransactionCategory{ID: "temp-amazon", Name: "[TEMP] Amazon"}
+	spl := splitter.NewSplitter(&mockCategorizer{categoryID: "kid-needs", categoryName: "Kid Needs"})
+	orch := &Orchestrator{
+		runID:         runID,
+		storage:       store,
+		matcher:       matcher.NewMatcher(matcher.DefaultConfig()),
+		splitter:      spl,
+		simpleHandler: handlers.NewSimpleHandler(matcher.NewMatcher(matcher.DefaultConfig()), spl, &processOrderTestMonarch{}, slog.Default()),
+		amazonHandler: handlers.NewAmazonHandler(matcher.NewMatcher(matcher.DefaultConfig()), nil, spl, &processOrderTestMonarch{}, slog.Default()),
+		logger:        slog.Default(),
+		now:           func() time.Time { return now },
+	}
+
+	// 1. Normal order path (orchestrator.go -> recordSuccessWithResult).
+	normalOrder := &mockSimpleOrder{
+		id:           "ORD-CONF-NORMAL",
+		date:         issuedAt,
+		total:        25.00,
+		providerName: "Costco",
+		items:        []providers.OrderItem{&mockOrderItem{name: "Coffee", price: 25.00, quantity: 1}},
+	}
+	normalTxn := &monarch.Transaction{ID: "txn-normal", Amount: -25.00, Date: toMonarchDate(issuedAt)}
+	processed, skipped, _, err := orch.handleResult(
+		normalOrder,
+		&handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  normalTxn,
+			CategoryID:   "kid-needs",
+			CategoryName: "Kid Needs",
+		},
+		nil,
+		nil,
+		Options{LookbackDays: 14},
+	)
+	require.NoError(t, err)
+	assert.True(t, processed)
+	assert.False(t, skipped)
+
+	// 2. Single Amazon return path (amazon_returns.go -> recordSuccessWithResult)
+	// and 3. Grouped Amazon refund path (processAmazonRefundGroup -> recordSuccessWithResult).
+	returnRecords := []amazonprovider.ReturnRecord{
+		{
+			OrderID: "112-1111111-2222222", RMAID: "DsingleConf", RefundAmount: 11.36,
+			HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+			Items: []amazonprovider.ReturnedItem{{ASIN: "B0SINGLE", Name: "Bottle", Price: 11.36}},
+		},
+		{
+			OrderID: "112-3333333-4444444", RMAID: "DgroupConf1", RefundAmount: 14.41,
+			HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+			Items: []amazonprovider.ReturnedItem{{ASIN: "B0GRP1", Name: "Cup One", Price: 14.41}},
+		},
+		{
+			OrderID: "112-5555555-6666666", RMAID: "DgroupConf2", RefundAmount: 14.41,
+			HasRefundTotal: true, RefundIssuedAt: &issuedAt,
+			Items: []amazonprovider.ReturnedItem{{ASIN: "B0GRP2", Name: "Cup Two", Price: 14.41}},
+		},
+	}
+	refundTxns := []*monarch.Transaction{
+		{ID: "refund-single", Amount: 11.36, Date: toMonarchDate(issuedAt), Category: temporary},
+		{ID: "refund-grp-1", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: temporary},
+		{ID: "refund-grp-2", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: temporary},
+	}
+	res := &Result{}
+	orch.processAmazonReturns(
+		context.Background(),
+		returnRecords,
+		refundTxns,
+		NewTransactionClaims(),
+		[]categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}},
+		nil,
+		Options{LookbackDays: 14},
+		now,
+		res,
+	)
+	require.Equal(t, 3, res.RefundProcessedCount)
+	require.Zero(t, res.ErrorCount)
+
+	for _, id := range []string{
+		"ORD-CONF-NORMAL",
+		"amazon-refund:DsingleConf",
+		"amazon-refund:DgroupConf1",
+		"amazon-refund:DgroupConf2",
+	} {
+		rec, getErr := store.GetRecord(id)
+		require.NoError(t, getErr, "order_id=%s", id)
+		require.NotNil(t, rec, "order_id=%s", id)
+		assert.Equal(t, "success", rec.Status, "order_id=%s", id)
+		assert.Zero(t, rec.MatchConfidence, "newly recorded order %s must persist 0 match_confidence", id)
 	}
 }

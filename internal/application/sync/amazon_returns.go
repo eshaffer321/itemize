@@ -136,7 +136,7 @@ func (o *Orchestrator) processAmazonReturns(
 		}
 		if processed.Processed {
 			result.RefundProcessedCount++
-			o.recordSuccessWithResult(refund, processed.Transaction, processed.Splits, 1, opts.DryRun, processed, nil)
+			o.recordSuccessWithResult(refund, processed.Transaction, processed.Splits, opts.DryRun, processed, nil)
 			o.warnLeftBehind(opts.DryRun, claims.settle(used, true, false, refund.GetID()), refund.GetID())
 			o.persistReview(processed.Review)
 			refundReport := buildOrderReportFromHandlerResult(refund, processed, nil, categoryNameLookup(monarchCategories))
@@ -247,7 +247,7 @@ func (o *Orchestrator) processAmazonRefundGroup(
 		if groupMetaJSON != "" {
 			auditResult.MatchDiagnosticsJSON = groupMetaJSON
 		}
-		o.recordSuccessWithResult(refund, nil, processed[i].Splits, 1, opts.DryRun, &auditResult, nil)
+		o.recordSuccessWithResult(refund, nil, processed[i].Splits, opts.DryRun, &auditResult, nil)
 		if len(records[i].Items) > 0 {
 			groupItems = append(groupItems, records[i].Items[0].Name)
 		}

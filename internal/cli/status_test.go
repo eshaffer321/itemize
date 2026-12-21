@@ -352,7 +352,7 @@ func TestOrderDetailView_StatusAndHistory(t *testing.T) {
 		TransactionAmount: -42.50,
 		SplitCount:        2,
 		ItemCount:         2,
-		MatchConfidence:   0.98,
+		MatchConfidence:   0.98, // stale value from an older row: nothing computes one now
 		Status:            "success",
 		MonarchNotes:      "Walmart order WM-DETAIL-1",
 		Items: []storage.OrderItem{
@@ -380,7 +380,8 @@ func TestOrderDetailView_StatusAndHistory(t *testing.T) {
 	got := out.String()
 	assert.Contains(t, got, "Order WM-DETAIL-1")
 	assert.Contains(t, got, "subtotal $38.50, tax $3.00, tip $1.00")
-	assert.Contains(t, got, "98%")
+	assert.NotContains(t, got, "Confidence")
+	assert.NotContains(t, got, "98%")
 	assert.Contains(t, got, "txn-100")
 	assert.Contains(t, got, "Groceries")
 	assert.Contains(t, got, "Household")

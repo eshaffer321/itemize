@@ -26,4 +26,3 @@ For build setup, git hooks, and pull request workflow, start with [CONTRIBUTING.
 - **[Walmart Multi-Delivery](walmart-multi-delivery.md)** — Consolidating multi-shipment Walmart charges and tips.
 - **[Decisions API & Classifier Evaluation](decisions-api-evaluation.md)** — Issue #147 benchmark comparing GPT-6 Luna Chat, OpenAI Decisions API, and local Ollama Laya, plus `BatchClassifier` interface design.
 - **[Bug Fixes Log](bug-fixes.md)** — Historical root-cause and regression test log.
-- **[Logger Rollout](LOGGER_ROLLOUT.md)** · **[Costco Logger Injection](costco-go-logger-injection.md)** · **[Walmart Logger Injection](walmart-client-logger-injection.md)** — Internal structured-logging migration notes.
