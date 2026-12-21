@@ -317,18 +317,7 @@ func buildOrderReportAt(
 		report.Outcome = OutcomeError
 		report.Reason = handlerErr.Error()
 		if res != nil && res.Processed {
-			if res.Transaction != nil {
-				report.TransactionID = res.Transaction.ID
-				report.TransactionAmount = res.Transaction.Amount
-				report.MatchedTransactionCount = res.MatchedTransactionCount
-				if report.MatchedTransactionCount == 0 {
-					report.MatchedTransactionCount = 1
-				}
-			}
-			report.Splits = buildSplitReports(res.Splits, res.CategoryID, res.CategoryName, res.MonarchNotes, report.TransactionAmount, res.CategorizedItems, res.Categorizations, catNames)
-			for _, refund := range res.Refunds {
-				report.Refunds = append(report.Refunds, buildInlineRefundReport(order, refund, catNames))
-			}
+			populateProcessedReport(&report, order, res, catNames, 0)
 		}
 		return report
 	}
@@ -384,6 +373,24 @@ func buildOrderReportAt(
 	if order.GetTotal() < 0 {
 		report.Outcome = OutcomeRefund // the provider reports returns as separate orders
 	}
+	refundOffset := 0
+	// Detect refund-only order (where primary transaction is the first refund).
+	if len(res.Refunds) > 0 && res.Transaction != nil && res.Refunds[0].Transaction != nil &&
+		res.Transaction.ID == res.Refunds[0].Transaction.ID {
+		report.Outcome = OutcomeRefund
+		refundOffset = 1
+	}
+	populateProcessedReport(&report, order, res, catNames, refundOffset)
+	return report
+}
+
+func populateProcessedReport(
+	report *OrderReport,
+	order providers.Order,
+	res *handlers.ProcessResult,
+	catNames map[string]string,
+	refundOffset int,
+) {
 	if res.Transaction != nil {
 		report.TransactionID = res.Transaction.ID
 		report.TransactionAmount = res.Transaction.Amount
@@ -392,25 +399,10 @@ func buildOrderReportAt(
 			report.MatchedTransactionCount = 1
 		}
 	}
-
-	// Detect refund-only order (where primary transaction is the first refund).
-	isRefundOnly := len(res.Refunds) > 0 && res.Transaction != nil && res.Refunds[0].Transaction != nil &&
-		res.Transaction.ID == res.Refunds[0].Transaction.ID
-	if isRefundOnly {
-		report.Outcome = OutcomeRefund
-		report.Splits = buildSplitReports(res.Splits, res.CategoryID, res.CategoryName, res.MonarchNotes, report.TransactionAmount, res.CategorizedItems, res.Categorizations, catNames)
-		// Additional refunds beyond the primary one attach as sibling refund reports.
-		for _, extra := range res.Refunds[1:] {
-			report.Refunds = append(report.Refunds, buildInlineRefundReport(order, extra, catNames))
-		}
-		return report
-	}
-
 	report.Splits = buildSplitReports(res.Splits, res.CategoryID, res.CategoryName, res.MonarchNotes, report.TransactionAmount, res.CategorizedItems, res.Categorizations, catNames)
-	for _, refund := range res.Refunds {
+	for _, refund := range res.Refunds[refundOffset:] {
 		report.Refunds = append(report.Refunds, buildInlineRefundReport(order, refund, catNames))
 	}
-	return report
 }
 
 func formatFreshPendingReason(skipReason string, age int) string {

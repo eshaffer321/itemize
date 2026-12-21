@@ -528,6 +528,90 @@ func TestRun_WalmartUnmatchedRefund_DoesNotContestSameAmountPurchase(t *testing.
 	assert.Equal(t, "cat-home", txSvc.txns["TXN-POSTED"].Category.ID)
 }
 
+func TestRun_WalmartMixedOrder_ForceRematchAndClaimsOnRefundFailure(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	order := newTestWalmartOrder(
+		"WM-FORCE-PARTIAL",
+		orderDate,
+		50.00,
+		[]float64{50.00, -15.00},
+		[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+		[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+	)
+
+	// Initial run syncs purchase onto TXN-OLD (2 days after orderDate); refund has not posted yet.
+	txns := map[string]*monarch.Transaction{
+		"TXN-OLD": {
+			ID: "TXN-OLD", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 2)}, Amount: -50.00,
+			Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		},
+	}
+	orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{order}, txns, nil, nil, llmResp)
+	orch.now = func() time.Time { return now }
+
+	firstRes, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+	require.NoError(t, err)
+	assert.Equal(t, 0, firstRes.ErrorCount)
+	assert.Equal(t, 1, firstRes.ProcessedCount)
+
+	// Force run: TXN-NEW (same day as order -> strictly closer match than TXN-OLD) appears,
+	// and TXN-REF appears with a failing Monarch write.
+	writeErr := errors.New("monarch 500 refund write")
+	txSvc.txns["TXN-NEW"] = &monarch.Transaction{
+		ID: "TXN-NEW", Date: monarch.Date{Time: orderDate}, Amount: -50.00,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	txSvc.txns["TXN-REF"] = &monarch.Transaction{
+		ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00,
+		Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+		Merchant: &monarch.Merchant{Name: "Walmart"},
+	}
+	txSvc.updateErrByID = map[string]error{"TXN-REF": writeErr}
+
+	claims := NewTransactionClaims()
+	forceRes, err := orch.Run(context.Background(), Options{LookbackDays: 14, Force: true, Claims: claims})
+	require.NoError(t, err)
+	assert.Equal(t, 1, forceRes.ErrorCount)
+	require.Len(t, forceRes.Errors, 1)
+	assert.ErrorIs(t, forceRes.Errors[0], writeErr)
+
+	// SQLite persisted the rematched purchase TXN-NEW.
+	rec, err := store.GetRecord("WM-FORCE-PARTIAL")
+	require.NoError(t, err)
+	require.NotNil(t, rec)
+	assert.Equal(t, "success", rec.Status)
+	assert.Equal(t, "TXN-NEW", rec.TransactionID)
+
+	// TransactionClaims settled the rematch despite the refund error:
+	// TXN-OLD is released (fails if orchestrator drops rematched when err != nil),
+	// TXN-NEW is owned, and claims.processed marks the order settled.
+	assert.False(t, claims.owners["TXN-OLD"]["WM-FORCE-PARTIAL"], "rematched purchase must release old transaction claim even when refund fails")
+	assert.True(t, claims.owners["TXN-NEW"]["WM-FORCE-PARTIAL"])
+	assert.True(t, claims.processed["WM-FORCE-PARTIAL"], "processed purchase must mark claims.processed true even when refund fails")
+
+	// Verify claims.processed keeps an inferred main-transaction resolution settled across
+	// a subsequent resolveRecords call sharing the same TransactionClaims (claims.go:528):
+	// if claims.processed were false, resolveRecords would drop ownership of TXN-NEW when
+	// TXN-GONE is re-resolved against an empty transaction slice.
+	goneRec := *rec
+	goneRec.TransactionID = "TXN-GONE"
+	claims.claim("WM-FORCE-PARTIAL", "TXN-GONE")
+	claims.resolved[recordedKey{orderID: "WM-FORCE-PARTIAL", transactionID: "TXN-GONE"}] = resolution{
+		state:       resolutionFound,
+		transaction: txSvc.txns["TXN-NEW"],
+		inferred:    true,
+	}
+	require.NoError(t, orch.resolveRecords(context.Background(), claims, []*storage.ProcessingRecord{&goneRec}, nil, false))
+	assert.True(t, claims.owners["TXN-NEW"]["WM-FORCE-PARTIAL"], "inferred resolution must stay settled when claims.processed is true")
+}
+
 type sequenceLLMChat struct {
 	fn func() (string, error)
 }

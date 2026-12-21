@@ -141,6 +141,7 @@ type walmartTestMonarch struct {
 	tagsByTxnID       map[string][]string
 	err               error
 	errByTxnID        map[string]error
+	splitErrByTxnID   map[string]error
 }
 
 func (m *walmartTestMonarch) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
@@ -157,6 +158,9 @@ func (m *walmartTestMonarch) UpdateTransaction(ctx context.Context, id string, p
 func (m *walmartTestMonarch) UpdateSplits(ctx context.Context, id string, splits []*monarch.TransactionSplit) error {
 	m.updateSplitsCaled = true
 	m.updateSplitsCount++
+	if err := m.splitErrByTxnID[id]; err != nil {
+		return err
+	}
 	if err := m.errByTxnID[id]; err != nil {
 		return err
 	}
@@ -1591,7 +1595,7 @@ func TestWalmartHandler_RefundErrorsAndWaitingSkips(t *testing.T) {
 
 	t.Run("refund-only Monarch split write auth failure preserves ErrMonarchAuth", func(t *testing.T) {
 		authErr := fmt.Errorf("%w: not authenticated", clients.ErrMonarchAuth)
-		mc := &walmartTestMonarch{errByTxnID: map[string]error{"txn-refund": authErr}}
+		mc := &walmartTestMonarch{splitErrByTxnID: map[string]error{"txn-refund": authErr}}
 		sp := &walmartTestSplitter{
 			splits: []*monarch.TransactionSplit{
 				{CategoryID: "cat_home", Amount: 10.00},
@@ -1616,6 +1620,8 @@ func TestWalmartHandler_RefundErrorsAndWaitingSkips(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, clients.ErrMonarchAuth)
 		assert.Nil(t, res)
+		assert.Equal(t, 1, mc.updateSplitsCount)
+		assert.Zero(t, mc.updateCount)
 	})
 
 	t.Run("refund-only unmatched credit returns waiting skip with negative expected amount and diagnostics", func(t *testing.T) {

@@ -709,6 +709,65 @@ func TestWalmartHandler_LedgerError_StillFinishesRecordedMerge(t *testing.T) {
 	assert.Equal(t, []string{"t50"}, e.mon.updateSplits)
 }
 
+func TestWalmartHandler_RecordedMerge_ChecksRefundsAfterGenericLedgerError(t *testing.T) {
+	t.Run("transient ledger recovery after recorded merge processes refund", func(t *testing.T) {
+		now := time.Now()
+		order, txns := walmartThreeChargeOrder(now)
+		e := newMergeEnv("t20")
+		res, err := e.walmart().ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+		merge := assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
+
+		e.merger.undeletable = nil
+		order.chargesErr = errors.New("ledger unavailable")
+		order.refundCharges = []float64{5}
+		order.refundItems = []providers.OrderItem{&walmartTestItem{name: "Milk", price: 5, quantity: 1}}
+		refundTxn := &monarch.Transaction{ID: "r5", Amount: 5, Date: walmartToMonarchDate(now.AddDate(0, 0, 1))}
+
+		res, err = e.walmart().ProcessOrder(
+			nextSync(merge, e.merger.merged, txns[2]),
+			order,
+			[]*monarch.Transaction{e.merger.merged, txns[2], refundTxn},
+			map[string]bool{},
+			rvCategories,
+			nil,
+			false,
+		)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+		require.Len(t, res.Refunds, 1)
+		assert.Equal(t, "r5", res.Refunds[0].Transaction.ID)
+	})
+
+	t.Run("persistent refund ledger error preserves finished merge and surfaces error", func(t *testing.T) {
+		now := time.Now()
+		order, txns := walmartThreeChargeOrder(now)
+		e := newMergeEnv("t20")
+		res, err := e.walmart().ProcessOrder(context.Background(), order, txns, map[string]bool{}, rvCategories, nil, false)
+		merge := assertStoppedAfterPartialMerge(t, e, res, err, "t50", "t20")
+
+		e.merger.undeletable = nil
+		ledgerErr := errors.New("ledger still unavailable")
+		order.chargesErr = ledgerErr
+		order.refundsErr = ledgerErr
+
+		res, err = e.walmart().ProcessOrder(
+			nextSync(merge, e.merger.merged, txns[2]),
+			order,
+			[]*monarch.Transaction{e.merger.merged, txns[2]},
+			map[string]bool{},
+			rvCategories,
+			nil,
+			false,
+		)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ledgerErr)
+		require.NotNil(t, res, "finished recorded merge must be preserved when refund lookup fails")
+		assert.True(t, res.Processed)
+		assert.Equal(t, "t50", res.Transaction.ID)
+	})
+}
+
 // Review (#217): whatever Walmart's ledger reports on the next sync (one
 // charge now, none, or only refunds), a recorded merge is finished first. A
 // match by another route would succeed and overwrite the record of the

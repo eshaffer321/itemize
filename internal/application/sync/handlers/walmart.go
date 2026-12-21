@@ -171,11 +171,6 @@ func (h *WalmartHandler) ProcessOrder(
 		// recorded merge while a leftover is still counted twice.
 		return result, nil
 	}
-	if recorded != nil && bankChargesErr != nil &&
-		!errors.Is(bankChargesErr, walmartprovider.ErrPaymentPending) &&
-		!errors.Is(bankChargesErr, walmartprovider.ErrNoPositiveCharges) {
-		return result, nil
-	}
 
 	refundCharges, refundErr := h.getRefundCharges(order)
 	if refundErr != nil {

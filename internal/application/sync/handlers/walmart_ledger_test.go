@@ -297,3 +297,98 @@ func TestWalmartOrderWrappers_ForwardOrderReference(t *testing.T) {
 	assert.Equal(t, base.ref, (&ledgerAmountOrder{Order: base, ledgerAmount: 10}).GetOrderReference())
 	assert.Equal(t, base.ref, newRefundOrderView(base, 5.00, nil).GetOrderReference())
 }
+
+func TestWalmartHandler_SavesLedgerWhenPurchaseCommitsAndRefundFails(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	makeProviderOrder := func(id string, charges []float64) *walmartprovider.Order {
+		wmOrder := &walmartclient.Order{
+			ID:        id,
+			OrderDate: orderDate.Format(time.RFC3339),
+			PriceDetails: &walmartclient.OrderPriceDetails{
+				SubTotal:   &walmartclient.PriceLineItem{Value: 50.00},
+				GrandTotal: &walmartclient.PriceLineItem{Value: 50.00},
+			},
+			Groups: []walmartclient.OrderGroup{{
+				Items: []walmartclient.OrderItem{
+					{
+						ID:          "i1",
+						Quantity:    1,
+						ProductInfo: &walmartclient.ProductInfo{Name: "Blender"},
+						PriceInfo:   &walmartclient.ItemPrice{LinePrice: &walmartclient.Price{Value: 35.00}},
+					},
+					{
+						ID:          "i2",
+						ReturnID:    "ret-1",
+						Quantity:    1,
+						ProductInfo: &walmartclient.ProductInfo{Name: "Kettle"},
+						PriceInfo:   &walmartclient.ItemPrice{LinePrice: &walmartclient.Price{Value: 15.00}},
+					},
+				},
+				Categories: []walmartclient.OrderCategory{{
+					Items: []walmartclient.OrderItem{{
+						ID:          "i2",
+						ReturnID:    "ret-1",
+						Quantity:    1,
+						ProductInfo: &walmartclient.ProductInfo{Name: "Kettle"},
+						PriceInfo:   &walmartclient.ItemPrice{LinePrice: &walmartclient.Price{Value: 15.00}},
+					}},
+				}},
+			}},
+		}
+		ledger := &walmartclient.OrderLedger{
+			OrderID: id,
+			PaymentMethods: []walmartclient.PaymentMethodCharges{{
+				PaymentType:  "CREDITCARD",
+				FinalCharges: charges,
+				TotalCharged: 35.00,
+			}},
+		}
+		return walmartprovider.NewOrder(wmOrder, ledger, nil)
+	}
+
+	writeErr := errors.New("monarch refund write failed")
+	txns := []*monarch.Transaction{
+		{ID: "txn-purch", Amount: -50.00, Date: walmartToMonarchDate(orderDate)},
+		{ID: "txn-ref", Amount: 15.00, Date: walmartToMonarchDate(orderDate.AddDate(0, 0, 1))},
+	}
+
+	t.Run("mixed order purchase commit + refund failure still persists ledger", func(t *testing.T) {
+		ledgerStore := &stubLedgerStorage{}
+		mc := &walmartTestMonarch{errByTxnID: map[string]error{"txn-ref": writeErr}}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+		handler.SetLedgerStorage(ledgerStore, 77)
+
+		res, err := handler.ProcessOrder(context.Background(), makeProviderOrder("WM-LEDGER-PARTIAL", []float64{50.00, -15.00}), txns, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, writeErr)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+		require.Len(t, ledgerStore.saved, 1, "committed purchase must still save its ledger snapshot")
+		assert.Equal(t, "WM-LEDGER-PARTIAL", ledgerStore.saved[0].OrderID)
+		assert.Equal(t, []int64{77}, ledgerStore.syncRunIDs)
+	})
+
+	t.Run("refund-only failure with nothing committed does not persist ledger", func(t *testing.T) {
+		ledgerStore := &stubLedgerStorage{}
+		mc := &walmartTestMonarch{errByTxnID: map[string]error{"txn-ref": writeErr}}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, mc)
+		handler.SetLedgerStorage(ledgerStore, 78)
+
+		res, err := handler.ProcessOrder(context.Background(), makeProviderOrder("WM-LEDGER-REF-FAIL", []float64{-15.00}), txns, map[string]bool{}, nil, nil, false)
+		require.Error(t, err)
+		assert.Nil(t, res)
+		assert.Empty(t, ledgerStore.saved)
+	})
+
+	t.Run("dry-run never persists ledger even when purchase is processed", func(t *testing.T) {
+		ledgerStore := &stubLedgerStorage{}
+		handler := createTestWalmartHandler(t, &walmartTestSplitter{categoryID: "cat_home", notes: "Home"}, nil, &walmartTestMonarch{})
+		handler.SetLedgerStorage(ledgerStore, 79)
+
+		res, err := handler.ProcessOrder(context.Background(), makeProviderOrder("WM-LEDGER-DRY", []float64{50.00, -15.00}), txns, map[string]bool{}, nil, nil, true)
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		assert.True(t, res.Processed)
+		assert.Empty(t, ledgerStore.saved)
+	})
+}

@@ -3,7 +3,6 @@ package clients
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"time"
@@ -121,13 +120,6 @@ func (a *MonarchAdapter) GetSplits(ctx context.Context, id string) ([]*monarch.T
 	return splits, err
 }
 
-func wrapMonarchAuthError(err error) error {
-	if err == nil || errors.Is(err, ErrMonarchAuth) || !IsRawMonarchAuthError(err) {
-		return err
-	}
-	return fmt.Errorf("%w: %w", ErrMonarchAuth, err)
-}
-
 // UpdateTransaction updates a Monarch transaction, retrying transient failures
 // up to RetryPolicy.UpdateTransaction attempts.
 func (a *MonarchAdapter) UpdateTransaction(ctx context.Context, id string, params *monarch.UpdateTransactionParams) error {
@@ -141,7 +133,8 @@ func (a *MonarchAdapter) UpdateTransaction(ctx context.Context, id string, param
 		a.emitCompleted(ctx, id, "Transactions.Update", updated, err, time.Since(start))
 		return err
 	})
-	return wrapMonarchAuthError(err)
+	wrapped, _ := wrapRawMonarchAuth(err)
+	return wrapped
 }
 
 // UpdateSplits replaces a transaction's splits in a single attempt (never
@@ -159,7 +152,8 @@ func (a *MonarchAdapter) UpdateSplits(ctx context.Context, id string, splits []*
 			"split_count": len(splits),
 		}, err, time.Since(start))
 	}
-	return wrapMonarchAuthError(err)
+	wrapped, _ := wrapRawMonarchAuth(err)
+	return wrapped
 }
 
 // SetTransactionTags replaces a transaction's tags. When the Tags service is
