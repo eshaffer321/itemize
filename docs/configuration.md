@@ -10,7 +10,7 @@
 
 `itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`), enforcing strict **`env > config.yaml > credential store`** precedence for both Monarch (`MONARCH_COOKIE` > `monarch.cookie` > `itemize connect monarch`) and AI backends:
 
-1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `MONARCH_COOKIE`, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `AGY_CLI_BINARY`, `AGY_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `COSTCO_WAREHOUSE`, `AMAZON_ACCOUNT_NAME`, `AMAZON_COOKIE_FILE`, `TARGET_ACCOUNT_NAME`, and `HOMEDEPOT_COOKIE_FILE`) are read via `${VAR}` placeholders in `config.yaml` or fallback lookups.
+1. **When `./config.yaml` exists:** `itemize` parses `./config.yaml` and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. In this mode, `MONARCH_COOKIE`, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `AGY_CLI_BINARY`, `AGY_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `COSTCO_WAREHOUSE`, `COSTCO_ACCOUNT_NAME`, `AMAZON_ACCOUNT_NAME`, `AMAZON_COOKIE_FILE`, `TARGET_ACCOUNT_NAME`, and `HOMEDEPOT_COOKIE_FILE`) are read via `${VAR}` placeholders in `config.yaml` or fallback lookups.
 2. **When `./config.yaml` is absent:** `itemize` falls back to environment variables with built-in defaults (`monarch_sync.db`, 14-day lookback, all configured providers enabled).
 3. **Local AI credential store fallback:** When neither environment variables nor `config.yaml` configures an LLM backend, `itemize` checks credentials saved in the local AI credential store (`itemize auth status`).
 4. **Owners overlay:** Saved household owner mappings in `~/.itemize/owners.yaml` (managed by `itemize owners`) are merged on top of both modes.
@@ -36,8 +36,15 @@ providers:
     enabled: true
     lookback_days: 14
     max_orders: 0
-    # Sign in to create ~/.costco/tokens.json (see docs/providers.md#costco):
+    account_name: "${COSTCO_ACCOUNT_NAME}"
+    # Sign in to create ~/.costco/tokens.json or ~/.costco/accounts/<name>/tokens.json
+    # (see docs/providers.md#costco). warehouse_number applies to the unnamed default only:
     # warehouse_number: "${COSTCO_WAREHOUSE}"
+    # Optional explicit account list for `itemize sync` and `itemize doctor`
+    # (defaults to auto-discovering ~/.costco/ and ~/.costco/accounts/*):
+    # accounts:
+    #   - default
+    #   - partner
 
   amazon:
     enabled: true
@@ -194,7 +201,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize <walmart\|costco\|amazon\|target\|homedepot> [flags]` | Sync a single retailer (`amazon <acct>` is shorthand for `amazon -account <acct>`) |
 | `itemize doctor [flags]` | Validate SQLite, Monarch session, LLM backend, rules, and retailer sessions |
 | `itemize connect <target> [flags]` | Guided browser sign-in (`monarch`, `amazon`, `walmart`, `costco`) via pure-Go `--remote-debugging-pipe` CDP (zero Playwright); supports `-account`, `-browser`, `-paste` (`monarch`, `walmart`, `costco`), `-timeout`, `-json` |
-| `itemize disconnect <target> [flags]` | Remove saved credentials for `monarch`, `walmart`, `costco`, or an `amazon` account (`-account`, `-json`) |
+| `itemize disconnect <target> [flags]` | Remove saved credentials for `monarch`, `walmart`, or an `amazon` / `costco` account (`-account`, `-json`) |
 | `itemize amazon setup -account <name>` | Transitional alias for `itemize connect amazon -account <name>` |
 | `itemize amazon returns -account <name>` | Print Amazon's return/refund ledger as JSON (does not write to Monarch) |
 | `itemize target set-session -account <name>` | Save a `target.com` session from a DevTools `Copy as cURL` piped on `stdin` |
@@ -232,9 +239,9 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `-exclude list` | none | `sync`, `doctor` | Comma-separated targets to skip (e.g. `walmart,amazon:old`) |
 | `-fail-fast` | `false` | `sync` | Abort multi-target `itemize sync` on the first target failure |
 | `-order-id string` | `""` | `amazon`, `target`, `costco`, `homedepot` | Process a single order ID (`costco` supports warehouse receipt barcodes only; not supported on `walmart`) |
-| `-account string` | `""` | `amazon`, `target` | Select named account (`target` defaults to `default`) |
+| `-account string` | `""` | `amazon`, `target`, `costco` | Select named account (`target` defaults to `default`; `costco` defaults to `~/.costco` or `COSTCO_ACCOUNT_NAME`) |
 | `-cookie-file string` | `""` | `amazon`, `homedepot` | Use an explicit cookie file path |
-| `-list-accounts` | `false` | `amazon` | List saved Amazon cookie accounts and exit |
+| `-list-accounts` | `false` | `amazon`, `costco` | List saved Amazon or Costco accounts and exit |
 
 ### `doctor` flags
 
@@ -296,6 +303,7 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `MONARCH_INCLUDE_ORDER_LINKS` | `true`/`false` to append retailer order URLs or receipt/order references to Monarch notes (default `true`; overrides `config.yaml`) |
 | `WALMART_LOOKBACK_DAYS`, `WALMART_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `COSTCO_LOOKBACK_DAYS`, `COSTCO_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
+| `COSTCO_ACCOUNT_NAME` | Default Costco account name when `-account` is omitted |
 | `AMAZON_LOOKBACK_DAYS`, `AMAZON_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `TARGET_LOOKBACK_DAYS`, `TARGET_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `AMAZON_ACCOUNT_NAME` | Default Amazon account name when `-account` is omitted |
@@ -321,13 +329,14 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 
 ## Transaction owners
 
-In multi-person Monarch households, `itemize owners` maps retailer accounts (`costco`, `walmart`, `amazon:<account>`, `target:<account>`, or provider-level fallbacks `amazon` / `target`) to Monarch household members or `Shared`. Only `MONARCH_COOKIE` is required (no LLM key).
+In multi-person Monarch households, `itemize owners` maps retailer accounts (`walmart`, `homedepot`, `costco:<account>`, `amazon:<account>`, `target:<account>`, or provider-level fallbacks `costco` / `amazon` / `target`) to Monarch household members or `Shared`. Only `MONARCH_COOKIE` is required (no LLM key).
 
 ```bash
 itemize owners                             # list discovered targets and current owner mappings
 itemize owners set                         # interactive menu using live Monarch household members
 itemize owners set amazon:wife "Jane"      # assign a specific account directly
-itemize owners set costco Shared           # mark Costco transactions as Shared
+itemize owners set costco:partner "Jane"   # assign a named Costco account
+itemize owners set costco Shared           # mark Costco transactions as Shared (fallback)
 itemize owners clear amazon:wife           # remove a saved mapping
 ```
 
@@ -378,7 +387,7 @@ A token set on a loopback bind is enforced there too. Browser preflights (`OPTIO
 
 - `GET /api/status` (`?provider=<name>&days=<0..3650>`, default `days=30`, `0`=all time) — offline SQLite status summary (`last_runs`, `pending_orders`, `provisional_orders`, `failed_orders`, `counts` including `unmatched_open` / `unmatched_stale`, and offline `subsystems`: `storage_ok`, `monarch_configured`, `llm_configured`, `sync_available`). Returns `400` on negative or non-integer `days`.
 - `GET /api/doctor` (`?offline=true|false&providers=<csv>&exclude=<csv>&timeout=<duration-or-seconds>`) — runs `itemize doctor` diagnostics in-process (reusing the server's open SQLite repository). Defaults to `offline=true` and `timeout=10s` (clamped `1s..15s`) so routine dashboard loads never trigger live external probes. Online probes (`offline=false`) require the same `Origin` / `Sec-Fetch-Site` admission as state-changing routes so cross-site web pages cannot trigger live probes or OAuth token refreshes. Always returns HTTP `200` (with `healthy: false` when checks fail) so UIs can render diagnostics; returns `400` on invalid filters/timeout and `503` if diagnostics are unconfigured. Secrets and local user home-directory paths are redacted from diagnostic messages.
-- `GET /api/providers` — returns configured, disabled, and unconfigured retail targets (`costco`, `walmart`, `amazon`, `target`, `homedepot` in canonical order, including multi-account Amazon/Target entries, limits, owners, and setup hints with home paths redacted). Returns `503` if discovery/config are unconfigured.
+- `GET /api/providers` — returns configured, disabled, and unconfigured retail targets (`costco`, `walmart`, `amazon`, `target`, `homedepot` in canonical order, including multi-account Costco/Amazon/Target entries, limits, owners, and setup hints with home paths redacted). Returns `503` if discovery/config are unconfigured.
 - `GET /api/categories` (`?eligible=true|false&include_disabled=true|false`, both default `false`) — fetches Monarch categories on demand via a lazy Monarch resolver (works without an LLM key and picks up newly connected Monarch credentials without restarting `itemize serve`; requires the same `Origin` / `Sec-Fetch-Site` admission as state-changing routes). Returns `categories` (with `is_disabled` and `eligible` flags), `total_count` (all Monarch categories), `eligible_count`, and `excluded_categories`.
 
 **Unmatched order queue endpoints.** Always mounted under `/api/*` (returning `503` if storage is unavailable). All `POST` routes require `Content-Type: application/json` (`415` otherwise), cap request bodies at 64 KiB (`413` if exceeded), and never trigger live retailer syncs:
@@ -404,7 +413,7 @@ A token set on a loopback bind is enforced there too. Browser preflights (`OPTIO
 **Household owners endpoints.** Always mounted under `/api/*` (edits strictly persist to `~/.itemize/owners.yaml` or `ITEMIZE_OWNERS_FILE`, never `config.yaml`, and never accept client-supplied YAML file paths). `PUT`/`DELETE` mutations refresh the thread-safe in-memory `owners.Service` overlay immediately so subsequent `POST /api/sync`, `POST /api/sync/all`, `GET /api/providers`, and `GET /api/doctor` requests see updated owners without restarting `itemize serve`, and are rejected with `403 Forbidden` whenever the server is bound to a non-loopback host (`!IsLoopbackHost(host)`):
 
 - `GET /api/owners` — fetches live Monarch household members alongside discovered/configured targets and their resolved ownership status (`200` with `household: {id, name, members: [{id, name, display_name, email, label, config_value}], shared_value: "Shared"}` and `mappings: [{provider, account?, target, display_name, configured_owner?, resolved_label?, resolved_user_id?, is_shared, status, error?}]`). Requires the same `Origin` / `Sec-Fetch-Site` admission as state-changing routes. Returns `503` when Monarch or the owners service is unconfigured, and `502` (`monarch_auth_failed` / `bad_gateway`) on Monarch errors.
-- `PUT /api/owners/{target}` (JSON body `{"owner": "..."}`, e.g. `PUT /api/owners/amazon:wife` or `PUT /api/owners/costco`) — requires `Content-Type: application/json` (`415`), caps bodies at 64 KiB (`413`), rejects non-loopback server binds (`403`), validates `{target}` (`costco`, `walmart`, `homedepot`, `amazon:<account>`, `target:<account>`, or provider fallbacks `amazon` / `target`), resolves `owner` against the live Monarch household (or `"Shared"` offline without Monarch), and saves the canonical value to `owners.yaml` (`200` with `{target, provider, account?, configured_owner, resolved_label, resolved_user_id?, is_shared}`). Returns `400` on invalid target or empty/unknown/ambiguous owner, `503` if Monarch is unconfigured for a non-`Shared` owner, and `502` on Monarch errors.
+- `PUT /api/owners/{target}` (JSON body `{"owner": "..."}`, e.g. `PUT /api/owners/amazon:wife`, `PUT /api/owners/costco:partner`, or `PUT /api/owners/costco`) — requires `Content-Type: application/json` (`415`), caps bodies at 64 KiB (`413`), rejects non-loopback server binds (`403`), validates `{target}` (`walmart`, `homedepot`, `costco:<account>`, `amazon:<account>`, `target:<account>`, or provider fallbacks `costco` / `amazon` / `target`), resolves `owner` against the live Monarch household (or `"Shared"` offline without Monarch), and saves the canonical value to `owners.yaml` (`200` with `{target, provider, account?, configured_owner, resolved_label, resolved_user_id?, is_shared}`). Returns `400` on invalid target or empty/unknown/ambiguous owner, `503` if Monarch is unconfigured for a non-`Shared` owner, and `502` on Monarch errors.
 - `DELETE /api/owners/{target}` — rejects non-loopback server binds (`403`) and clears the target entry from `owners.yaml` offline without Monarch (`200` with `{target, provider, account?, cleared: true, effective_owner?}`, reporting `effective_owner` if `config.yaml` still provides a base fallback). Returns `400` on invalid target.
 
 **AI auth and local discovery endpoints.** Always mounted under `/api/auth/*` by `itemize serve` (independent of Monarch or LLM setup), strictly restricted to loopback server binds, loopback client peer addresses (`RemoteAddr`), and loopback `Host` headers (`403` otherwise, even with a valid `ITEMIZE_API_TOKEN`). All non-`OPTIONS` methods (including `GET` and `HEAD`) enforce the same `Origin` / `Sec-Fetch-Site` admission as state-changing routes (pinned strictly to `allowed_origins` and the single canonical bound origin, never auto-trusting unbound loopback aliases), and unsafe methods (`POST`/`DELETE`) also reject mismatched/malformed `Referer` headers when `Origin` is absent. `POST` routes require `Content-Type: application/json` (`415`), cap bodies at 64 KiB (`413`), and enforce strict JSON decoding (`400`). Secrets, raw tokens, API keys, `MONARCH_COOKIE`, `code_verifier`, standalone `state`, and host `store_path` are never returned in DTOs or logged in `slog`. `serve_api` telemetry records `"auth"` as the route group without capturing provider names or flow IDs. Shutting down `itemize serve` immediately cancels all pending OAuth flows and closes their ephemeral `127.0.0.1` callback listeners:

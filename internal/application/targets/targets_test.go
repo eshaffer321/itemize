@@ -35,9 +35,13 @@ func TestParseFilter_Validation(t *testing.T) {
 	})
 
 	t.Run("rejects account on single-account provider or core check", func(t *testing.T) {
-		_, err := ParseFilter("costco:main", "", false)
+		_, err := ParseFilter("walmart:main", "", false)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "does not support named accounts")
+
+		_, err = ParseFilter("costco:../evil", "", false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "invalid account name")
 
 		_, err = ParseFilter("monarch:main", "", true)
 		require.Error(t, err)
@@ -60,7 +64,7 @@ func TestResolve_ZeroConfigDiscoveryAndSkips(t *testing.T) {
 	cfg.Providers.Walmart.Enabled = boolPtr(false)
 
 	disc := Discovery{
-		HasCostco:      true,
+		CostcoAccounts: []string{""},
 		HasWalmart:     false,
 		WalmartDetail:  "~/.walmart-api/cookies.json not found",
 		AmazonAccounts: []string{"personal", "wife"},
@@ -71,7 +75,7 @@ func TestResolve_ZeroConfigDiscoveryAndSkips(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Len(t, runnable, 3)
-	assert.Equal(t, "Costco", runnable[0].DisplayName)
+	assert.Equal(t, "Costco (default)", runnable[0].DisplayName)
 	assert.Equal(t, 7, runnable[0].LookbackDays)
 	assert.True(t, runnable[0].Configured)
 
@@ -97,7 +101,7 @@ func TestResolve_ExplicitTargetsAndConfigPrecedence(t *testing.T) {
 	cfg.Providers.Amazon.AccountName = "ignored-when-accounts-set"
 
 	disc := Discovery{
-		HasCostco:      false,
+		CostcoAccounts: nil,
 		AmazonAccounts: []string{"personal"},
 		TargetAccounts: []string{"default"},
 	}
@@ -130,7 +134,7 @@ func TestResolve_ExplicitTargetsAndConfigPrecedence(t *testing.T) {
 func TestResolve_IncludeAndExcludeFilters(t *testing.T) {
 	cfg := &config.Config{}
 	disc := Discovery{
-		HasCostco:      false,
+		CostcoAccounts: nil,
 		AmazonAccounts: []string{"", "personal", "wife"},
 		TargetAccounts: []string{"default"},
 	}
@@ -163,6 +167,7 @@ func TestFixCommand(t *testing.T) {
 	assert.Equal(t, "itemize target set-session -account default", FixCommand("target", "", ""))
 	assert.Equal(t, "itemize target set-session -account partner", FixCommand("target", "partner", ""))
 	assert.Equal(t, "itemize connect costco", FixCommand("costco", "", ""))
+	assert.Equal(t, "itemize connect costco -account partner", FixCommand("costco", "partner", ""))
 	assert.Equal(t, "itemize connect walmart", FixCommand("walmart", "", ""))
 }
 
@@ -199,7 +204,8 @@ func TestResolve_CookieFileAndAccountNameAndDisplayAccount(t *testing.T) {
 	badCfg.Providers.Amazon.Accounts = []string{"wife.bak"}
 	_, _, err = Resolve(badCfg, Discovery{}, Filter{}, nil, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid amazon account name")
+	assert.ErrorIs(t, err, ErrInvalidAccountName)
+	assert.Contains(t, err.Error(), "invalid Amazon account name")
 }
 
 func TestResolve_HomeDepot(t *testing.T) {
@@ -300,16 +306,26 @@ func TestResolveDefaultAccount(t *testing.T) {
 		assert.Equal(t, "default", config.ResolveDefaultAccount(nil, ProviderTarget, ""))
 	})
 
+	t.Run("costco", func(t *testing.T) {
+		cfgWithName := &config.Config{}
+		cfgWithName.Providers.Costco.AccountName = " partner "
+
+		assert.Equal(t, "personal", config.ResolveDefaultAccount(cfgWithName, ProviderCostco, " personal "))
+		assert.Equal(t, "partner", config.ResolveDefaultAccount(cfgWithName, ProviderCostco, ""))
+		assert.Equal(t, "", config.ResolveDefaultAccount(&config.Config{}, ProviderCostco, ""))
+		assert.Equal(t, "", config.ResolveDefaultAccount(nil, ProviderCostco, ""))
+	})
+
 	t.Run("other providers return trimmed account verbatim", func(t *testing.T) {
 		assert.Equal(t, "", config.ResolveDefaultAccount(&config.Config{}, ProviderWalmart, "  "))
-		assert.Equal(t, "extra", config.ResolveDefaultAccount(&config.Config{}, ProviderCostco, " extra "))
+		assert.Equal(t, "extra", config.ResolveDefaultAccount(&config.Config{}, ProviderWalmart, " extra "))
 	})
 }
 
 func TestProviderHelpers(t *testing.T) {
 	assert.True(t, SupportsAccounts(ProviderAmazon))
 	assert.True(t, SupportsAccounts(ProviderTarget))
-	assert.False(t, SupportsAccounts(ProviderCostco))
+	assert.True(t, SupportsAccounts(ProviderCostco))
 	assert.False(t, SupportsAccounts(ProviderWalmart))
 	assert.False(t, SupportsAccounts(ProviderHomeDepot))
 
@@ -341,7 +357,7 @@ func TestProviderHelpers(t *testing.T) {
 	assert.Equal(t, 0, defMax)
 
 	discValid := Discovery{
-		HasCostco:      true,
+		CostcoAccounts: []string{""},
 		HasWalmart:     false,
 		HasHomeDepot:   true,
 		AmazonAccounts: []string{"default"},
@@ -428,6 +444,10 @@ func TestParseSingleSpec(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, Spec{Name: ProviderAmazon, Account: "wife", HasAccount: true}, spec)
 
+		spec, err = ParseSingleSpec("costco:partner", false)
+		require.NoError(t, err)
+		assert.Equal(t, Spec{Name: ProviderCostco, Account: "partner", HasAccount: true}, spec)
+
 		spec, err = ParseSingleSpec("monarch", true)
 		require.NoError(t, err)
 		assert.Equal(t, Spec{Name: CoreMonarch}, spec)
@@ -443,10 +463,182 @@ func TestParseSingleSpec(t *testing.T) {
 			"monarch",
 			"unknown",
 			"amazon:",
-			"costco:main",
+			"walmart:main",
+			"costco:../evil",
 		} {
 			_, err := ParseSingleSpec(bad, false)
 			require.Error(t, err, "input=%q", bad)
 		}
+	})
+}
+
+func TestResolve_CostcoMultiAccount(t *testing.T) {
+	t.Run("disambiguates legacy ~/.costco when named default also exists and keeps excludes distinct", func(t *testing.T) {
+		runnable, _, err := Resolve(&config.Config{}, Discovery{
+			CostcoAccounts: []string{"", "default", "partner"},
+		}, Filter{}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnable, 3)
+
+		assert.Equal(t, "", runnable[0].Account)
+		assert.Equal(t, "default", runnable[0].DisplayAccount())
+		assert.Equal(t, "Costco (~/.costco)", runnable[0].DisplayName)
+		assert.Equal(t, "default", runnable[1].Account)
+		assert.Equal(t, "Costco (default)", runnable[1].DisplayName)
+		assert.Equal(t, "partner", runnable[2].Account)
+		assert.Equal(t, "Costco (partner)", runnable[2].DisplayName)
+
+		// Excluding costco:default when both "" and "default" exist removes only the named "default" account.
+		f, err := ParseFilter("", "costco:default", false)
+		require.NoError(t, err)
+		filtered, skipped, err := Resolve(&config.Config{}, Discovery{
+			CostcoAccounts: []string{"", "default", "partner"},
+		}, f, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, filtered, 2)
+		assert.Equal(t, "", filtered[0].Account)
+		assert.Equal(t, "Costco (~/.costco)", filtered[0].DisplayName)
+		assert.Equal(t, "partner", filtered[1].Account)
+		require.NotEmpty(t, skipped)
+		assert.Equal(t, "default", skipped[0].Account)
+		assert.Equal(t, SkipExcluded, skipped[0].Reason)
+	})
+
+	t.Run("default aliases legacy empty account when no named default exists", func(t *testing.T) {
+		disc := Discovery{CostcoAccounts: []string{"", "partner"}}
+		f, err := ParseFilter("costco:default", "", false)
+		require.NoError(t, err)
+		runnable, _, err := Resolve(&config.Config{}, disc, f, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnable, 1)
+		assert.Equal(t, "", runnable[0].Account)
+		assert.Equal(t, "Costco (default)", runnable[0].DisplayName)
+		assert.True(t, runnable[0].Configured)
+
+		// Excluding costco:default excludes legacy "" when no named "default" exists.
+		exFilter, err := ParseFilter("", "costco:default", false)
+		require.NoError(t, err)
+		runnableEx, _, err := Resolve(&config.Config{}, disc, exFilter, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnableEx, 1)
+		assert.Equal(t, "partner", runnableEx[0].Account)
+	})
+
+	t.Run("config Accounts and AccountName precedence and validation", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{
+					Accounts:    []string{"default", "missing"},
+					AccountName: "ignored-when-accounts-set",
+				},
+			},
+		}
+		disc := Discovery{CostcoAccounts: []string{""}}
+		runnable, _, err := Resolve(cfg, disc, Filter{}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnable, 2)
+		assert.Equal(t, "", runnable[0].Account)
+		assert.True(t, runnable[0].Configured)
+		assert.Equal(t, "missing", runnable[1].Account)
+		assert.False(t, runnable[1].Configured)
+		assert.Contains(t, runnable[1].UnconfiguredDetail, "~/.costco/accounts/missing/tokens.json not found")
+
+		cfgSingle := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{AccountName: "partner"},
+			},
+		}
+		runnableSingle, _, err := Resolve(cfgSingle, Discovery{CostcoAccounts: []string{"", "partner"}}, Filter{}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnableSingle, 1)
+		assert.Equal(t, "partner", runnableSingle[0].Account)
+
+		badAccountsCfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{Accounts: []string{"../evil"}},
+			},
+		}
+		_, _, err = Resolve(badAccountsCfg, Discovery{}, Filter{}, nil, nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidAccountName)
+		assert.Contains(t, err.Error(), "invalid Costco account name")
+
+		badNameCfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{AccountName: "bad/name"},
+			},
+		}
+		_, _, err = Resolve(badNameCfg, Discovery{}, Filter{}, nil, nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrInvalidAccountName)
+		assert.Contains(t, err.Error(), "invalid Costco account name")
+	})
+
+	t.Run("CostcoHasNamedDefault prevents aliasing past disconnected named default and isolates legacy", func(t *testing.T) {
+		disc := Discovery{
+			CostcoAccounts:        []string{""},
+			CostcoHasNamedDefault: true,
+		}
+
+		// Bare auto-discovery runs only legacy "" (not credential-less accounts/default),
+		// marks it DistinctLegacy, and prevents -exclude costco:default from hiding it.
+		runnable, _, err := Resolve(&config.Config{}, disc, Filter{}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnable, 1)
+		assert.Equal(t, "", runnable[0].Account)
+		assert.True(t, runnable[0].DistinctLegacy)
+		assert.Equal(t, "Costco (~/.costco)", runnable[0].DisplayName)
+		assert.Equal(t, "", runnable[0].OwnerAccount())
+
+		exFilter, err := ParseFilter("", "costco:default", false)
+		require.NoError(t, err)
+		runnableEx, _, err := Resolve(&config.Config{}, disc, exFilter, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnableEx, 1)
+		assert.Equal(t, "", runnableEx[0].Account)
+		assert.True(t, runnableEx[0].DistinctLegacy)
+
+		// Explicit -providers costco:default must NOT alias to legacy "" when named default directory exists.
+		defFilter, err := ParseFilter("costco:default", "", false)
+		require.NoError(t, err)
+		runnableDef, _, err := Resolve(&config.Config{}, disc, defFilter, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnableDef, 1)
+		assert.Equal(t, "default", runnableDef[0].Account)
+		assert.False(t, runnableDef[0].Configured)
+		assert.False(t, runnableDef[0].DistinctLegacy)
+
+		// ResolveSingleTarget matches Resolve for both legacy-only and coexisting named-default states.
+		singleLegacyOnly, err := ResolveSingleTarget(&config.Config{}, Discovery{CostcoAccounts: []string{""}}, ProviderCostco, "default")
+		require.NoError(t, err)
+		assert.Equal(t, "", singleLegacyOnly.Account)
+		assert.False(t, singleLegacyOnly.DistinctLegacy)
+
+		singleNamedDef, err := ResolveSingleTarget(&config.Config{}, disc, ProviderCostco, "default")
+		require.NoError(t, err)
+		assert.Equal(t, "default", singleNamedDef.Account)
+		assert.False(t, singleNamedDef.DistinctLegacy)
+
+		singleLegacyIsolated, err := ResolveSingleTarget(&config.Config{}, disc, ProviderCostco, "")
+		require.NoError(t, err)
+		assert.Equal(t, "", singleLegacyIsolated.Account)
+		assert.True(t, singleLegacyIsolated.DistinctLegacy)
+		assert.Equal(t, "Costco (~/.costco)", singleLegacyIsolated.DisplayName)
+		assert.Equal(t, "", singleLegacyIsolated.OwnerAccount())
+
+		_, err = ResolveSingleTarget(&config.Config{}, disc, ProviderWalmart, "wife")
+		require.Error(t, err)
+		_, err = ResolveSingleTarget(&config.Config{}, disc, ProviderCostco, "../evil")
+		require.ErrorIs(t, err, ErrInvalidAccountName)
+	})
+
+	t.Run("HasCredentials validates named Costco accounts via CostcoAccountHas", func(t *testing.T) {
+		disc := Discovery{
+			CostcoAccounts: []string{"partner"},
+			CostcoAccountHas: func(string) (bool, string) {
+				return false, "~/.costco/accounts/partner/tokens.json is empty"
+			},
+		}
+		assert.False(t, disc.HasCredentials(ProviderCostco))
 	})
 }

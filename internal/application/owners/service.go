@@ -109,8 +109,8 @@ func buildEffectiveConfig(base *config.Config, ownersPath string) (*config.Confi
 }
 
 // ParseTarget validates and normalizes a single owner target spec such as
-// "costco", "walmart", "homedepot", "amazon:wife", "target:default", or the
-// provider-level fallbacks "amazon" / "target".
+// "walmart", "homedepot", "costco:partner", "amazon:wife", "target:default",
+// or the provider-level fallbacks "costco" / "amazon" / "target".
 func ParseTarget(specStr string) (TargetSpec, error) {
 	spec, err := targets.ParseSingleSpec(specStr, false)
 	if err != nil {
@@ -133,7 +133,7 @@ func targetDisplayName(provider, account string) string {
 		return targets.FormatDisplayName(provider, account)
 	}
 	title := targets.ProviderTitle(provider)
-	if provider == targets.ProviderAmazon || provider == targets.ProviderTarget {
+	if targets.SupportsAccounts(provider) {
 		return title + " (default fallback)"
 	}
 	return title
@@ -156,13 +156,14 @@ func (s *Service) EffectiveConfig() *config.Config {
 	return s.effectiveSnapshot()
 }
 
-// ResolveOwner resolves the effective configured household owner for a provider
-// and optional account under RLock without mutating any shared *config.Config.
-func (s *Service) ResolveOwner(provider, account string) string {
+// ResolveTargetOwner resolves the effective configured household owner for an
+// already-resolved target without AccountName substitution or legacy/default
+// cross-contamination when both coexist.
+func (s *Service) ResolveTargetOwner(provider, account string, distinctLegacy bool) string {
 	if s == nil {
 		return ""
 	}
-	return s.effectiveSnapshot().ResolveOwner(provider, account)
+	return s.effectiveSnapshot().ResolveTargetOwner(provider, account, distinctLegacy)
 }
 
 // LookupTarget validates targetSpec and returns its current effective mapping
@@ -209,21 +210,22 @@ func (s *Service) Targets() ([]TargetMapping, error) {
 	seen := make(map[string]bool)
 
 	for _, t := range runnable {
-		cfgAcct := config.ResolveDefaultAccount(eff, t.Provider, t.Account)
-		if cfgAcct == "" {
-			cfgAcct = t.DisplayAccount()
-		}
+		cfgAcct := t.OwnerAccount()
 		key := targets.TargetKey(t.Provider, cfgAcct)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
+		displayName := targets.FormatDisplayName(t.Provider, cfgAcct)
+		if t.DistinctLegacy {
+			displayName = t.DisplayName
+		}
 		rows = append(rows, TargetMapping{
 			Provider:        t.Provider,
 			Account:         cfgAcct,
 			Target:          key,
-			DisplayName:     targets.FormatDisplayName(t.Provider, cfgAcct),
-			ConfiguredOwner: eff.ResolveOwner(t.Provider, cfgAcct),
+			DisplayName:     displayName,
+			ConfiguredOwner: eff.ResolveTargetOwner(t.Provider, cfgAcct, t.DistinctLegacy),
 			Status:          StatusUnset,
 		})
 	}
@@ -383,16 +385,5 @@ func (s *Service) applyUpdatesSerialized(updates []config.OwnerUpdate) (*config.
 }
 
 func effectiveTargetOwner(cfg *config.Config, spec TargetSpec) string {
-	if cfg == nil {
-		return ""
-	}
-	if spec.Account == "" {
-		switch spec.Provider {
-		case targets.ProviderAmazon:
-			return strings.TrimSpace(cfg.Providers.Amazon.Owner)
-		case targets.ProviderTarget:
-			return strings.TrimSpace(cfg.Providers.Target.Owner)
-		}
-	}
-	return cfg.ResolveOwner(spec.Provider, spec.Account)
+	return cfg.ResolveTargetOwner(spec.Provider, spec.Account, spec.Account == "")
 }

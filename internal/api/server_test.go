@@ -1098,6 +1098,6 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 		remoteSrv.Router().ServeHTTP(delRec, delReq)
 		assert.Equal(t, http.StatusForbidden, delRec.Code)
 
-		assert.Equal(t, "Erick", ownersSvc.ResolveOwner("walmart", ""), "non-loopback 403 must not modify owners.yaml")
+		assert.Equal(t, "Erick", ownersSvc.ResolveTargetOwner("walmart", "", false), "non-loopback 403 must not modify owners.yaml")
 	})
 }

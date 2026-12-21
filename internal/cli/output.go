@@ -542,18 +542,18 @@ type staleUnmatchedItem struct {
 }
 
 // staleScopesForProvider builds the stale-unmatched query scopes for a
-// single provider/account invocation. When Amazon runs without an explicit
-// account name (account == ""), legacy unmatched rows may have account = ""
-// while multi-target sync stores them under account = "default".
+// single provider/account invocation. When Amazon or Costco runs without an
+// explicit account name (account == ""), legacy unmatched rows may have
+// account = "" while multi-target sync stores them under account = "default".
 // When includeDefaultAlias is true, both exact accounts are queried without
-// widening into unrelated named Amazon accounts (such as "wife").
+// widening into unrelated named accounts (such as "wife" or "partner").
 func staleScopesForProvider(provider, account string, lookbackDays int, includeDefaultAlias bool) []StaleTargetScope {
 	p := strings.ToLower(strings.TrimSpace(provider))
 	if p == "" {
 		return nil
 	}
 	acct := strings.TrimSpace(account)
-	if p == "amazon" && acct == "" {
+	if (p == "amazon" || p == "costco") && acct == "" {
 		scopes := []StaleTargetScope{{
 			Provider:     p,
 			Account:      "",
@@ -579,14 +579,15 @@ func staleScopesForProvider(provider, account string, lookbackDays int, includeD
 }
 
 // staleScopesForTargets builds stale-unmatched query scopes for healthy
-// multi-sync targets while preserving legacy Amazon account = "" rows alongside
-// the "default" display alias when no separate explicit "default" target ran.
+// multi-sync targets while preserving legacy Amazon/Costco account = "" rows
+// alongside the "default" display alias when no separate explicit "default"
+// target exists (regardless of whether that explicit "default" target succeeded).
 func staleScopesForTargets(results []sync.TargetRunResult) []StaleTargetScope {
-	hasExplicitAmazonDefault := false
+	hasExplicitDefault := make(map[string]bool, 2)
 	for _, tr := range results {
-		if tr.Err == nil && strings.EqualFold(tr.Target.Provider, "amazon") && strings.TrimSpace(tr.Target.Account) == "default" {
-			hasExplicitAmazonDefault = true
-			break
+		p := strings.ToLower(strings.TrimSpace(tr.Target.Provider))
+		if (p == "amazon" || p == "costco") && strings.TrimSpace(tr.Target.Account) == "default" {
+			hasExplicitDefault[p] = true
 		}
 	}
 
@@ -595,11 +596,12 @@ func staleScopesForTargets(results []sync.TargetRunResult) []StaleTargetScope {
 		if tr.Err != nil {
 			continue
 		}
-		// Anonymous Amazon targets map "" -> "default" via DisplayAccount(),
-		// so pass the raw Target.Account for Amazon to retain legacy "" rows
-		// and only add the "default" alias when no separate "default" target ran.
-		if strings.EqualFold(tr.Target.Provider, "amazon") && strings.TrimSpace(tr.Target.Account) == "" {
-			scopes = append(scopes, staleScopesForProvider(tr.Target.Provider, "", tr.Target.LookbackDays, !hasExplicitAmazonDefault)...)
+		// Anonymous Amazon/Costco targets map "" -> "default" via DisplayAccount(),
+		// so pass the raw Target.Account to retain legacy "" rows and only add
+		// the "default" alias when no separate "default" target exists.
+		p := strings.ToLower(strings.TrimSpace(tr.Target.Provider))
+		if (p == "amazon" || p == "costco") && strings.TrimSpace(tr.Target.Account) == "" {
+			scopes = append(scopes, staleScopesForProvider(tr.Target.Provider, "", tr.Target.LookbackDays, !hasExplicitDefault[p] && !tr.Target.DistinctLegacy)...)
 			continue
 		}
 		acct := tr.Target.DisplayAccount()

@@ -28,6 +28,7 @@ func TestLoadFromYAML(t *testing.T) {
 
 	t.Setenv("AGY_CLI_BINARY", "/opt/bin/agy-test")
 	t.Setenv("AGY_CLI_MODEL", "gemini-4-test")
+	t.Setenv("COSTCO_ACCOUNT_NAME", "partner")
 
 	cfg, err := Load(configPath)
 	require.NoError(t, err)
@@ -38,6 +39,7 @@ func TestLoadFromYAML(t *testing.T) {
 	assert.Equal(t, "claude-haiku-4-5", cfg.Anthropic.Model)
 	assert.Equal(t, "/opt/bin/agy-test", cfg.AgyCLI.Binary)
 	assert.Equal(t, "gemini-4-test", cfg.AgyCLI.Model)
+	assert.Equal(t, "partner", cfg.Providers.Costco.AccountName)
 	assert.Equal(t, "#4A90D9", cfg.Monarch.SyncTagColor)
 	assert.True(t, cfg.Monarch.IsReviewLowConfidenceEnabled())
 	assert.True(t, cfg.Monarch.IsIncludeOrderLinksEnabled())
@@ -50,6 +52,12 @@ func TestLoadFromYAML(t *testing.T) {
 	assert.Equal(t, "info", cfg.Observability.Logging.Level)
 	assert.Equal(t, "json", cfg.Observability.Logging.Format)
 	assert.Equal(t, "monarch_sync.log", cfg.Observability.Logging.FilePath)
+
+	// Unset/empty COSTCO_ACCOUNT_NAME expands to empty so legacy ~/.costco/ remains default.
+	t.Setenv("COSTCO_ACCOUNT_NAME", "")
+	cfgEmptyAcct, err := Load(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, "", cfgEmptyAcct.Providers.Costco.AccountName)
 }
 
 func TestLoadFromEnv(t *testing.T) {
@@ -982,4 +990,150 @@ func TestNormalizeProviderKey(t *testing.T) {
 	assert.Equal(t, "homedepot", NormalizeProviderKey("Home Depot"))
 	assert.Equal(t, "homedepot", NormalizeProviderKey("  homedepot  "))
 	assert.Equal(t, "walmart", NormalizeProviderKey("Walmart"))
+}
+
+func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
+	dir := testenv.Isolate(t)
+
+	t.Setenv("COSTCO_ACCOUNT_NAME", "partner")
+	envCfg := LoadFromEnv()
+	assert.Equal(t, "partner", envCfg.Providers.Costco.AccountName)
+	assert.Equal(t, "partner", ConfiguredAccountName(envCfg, "costco"))
+	assert.Equal(t, "partner", ResolveDefaultAccount(envCfg, "costco", ""))
+	assert.Equal(t, "explicit", ResolveDefaultAccount(envCfg, "costco", " explicit "))
+
+	t.Setenv("COSTCO_ACCOUNT_NAME", "")
+	emptyEnvCfg := LoadFromEnv()
+	assert.Equal(t, "", ResolveDefaultAccount(emptyEnvCfg, "costco", ""))
+
+	yamlPath := filepath.Join(dir, "config.yaml")
+	require.NoError(t, os.WriteFile(yamlPath, []byte(`providers:
+  costco:
+    account_name: "partner"
+    accounts:
+      - default
+      - partner
+    owner: "Shared"
+    account_owners:
+      default: "Erick"
+      partner: "Jane"
+`), 0o600))
+
+	cfg := LoadOrEnv_WithPath(yamlPath)
+	assert.Equal(t, "partner", cfg.Providers.Costco.AccountName)
+	assert.Equal(t, []string{"default", "partner"}, cfg.Providers.Costco.Accounts)
+	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", "partner"))
+	assert.Equal(t, "Erick", cfg.ResolveOwner("costco", "default"))
+	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", ""), "empty account uses configured AccountName")
+	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", "unmapped"), "unmapped account falls back to provider owner")
+
+	// When AccountName is empty, ResolveOwner("costco", "") checks "" then "default" then Owner.
+	noDefaultName := &Config{
+		Providers: ProvidersConfig{
+			Costco: CostcoConfig{
+				Owner: "Shared",
+				AccountOwners: map[string]string{
+					"default": "Erick",
+					"partner": "Jane",
+				},
+			},
+		},
+	}
+	assert.Equal(t, "Erick", noDefaultName.ResolveOwner("costco", ""))
+	assert.Equal(t, "Erick", noDefaultName.ResolveOwner("costco", "default"))
+	assert.Equal(t, "Jane", noDefaultName.ResolveOwner("costco", "partner"))
+	assert.Equal(t, "Shared", noDefaultName.ResolveOwner("costco", "other"))
+
+	// Costco never aliases AccountOwners[""] to named "default": named "default"
+	// falls back to Costco.Owner, and ConfiguredOwners keeps "" and "default" distinct
+	// (while Amazon retains legacy "" -> "default" aliasing).
+	blankKeyCfg := &Config{
+		Providers: ProvidersConfig{
+			Costco: CostcoConfig{
+				Owner:         "Shared",
+				AccountOwners: map[string]string{"": "BlankKeyOwner"},
+			},
+			Amazon: AmazonConfig{
+				AccountOwners: map[string]string{"": "AmazonLegacy"},
+			},
+		},
+	}
+	assert.Equal(t, "Shared", blankKeyCfg.ResolveOwner("costco", ""))
+	assert.Equal(t, "Shared", blankKeyCfg.ResolveOwner("costco", "default"))
+	assert.Equal(t, "Shared", blankKeyCfg.ResolveTargetOwner("costco", "default", false))
+	assert.Equal(t, "AmazonLegacy", blankKeyCfg.ResolveOwner("amazon", "default"))
+	assert.Equal(t, []OwnerConfigEntry{
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "costco", Account: "", Owner: "BlankKeyOwner"},
+		{Provider: "amazon", Account: "default", Owner: "AmazonLegacy"},
+	}, blankKeyCfg.ConfiguredOwners())
+	bothKeysCfg := &Config{
+		Providers: ProvidersConfig{
+			Costco: CostcoConfig{
+				AccountOwners: map[string]string{"": "BlankKeyOwner", "default": "NamedDefault"},
+			},
+		},
+	}
+	assert.Equal(t, []OwnerConfigEntry{
+		{Provider: "costco", Account: "", Owner: "BlankKeyOwner"},
+		{Provider: "costco", Account: "default", Owner: "NamedDefault"},
+	}, bothKeysCfg.ConfiguredOwners())
+
+	// ConfiguredOwners emits provider fallback + sorted per-account owners.
+	assert.Equal(t, []OwnerConfigEntry{
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "costco", Account: "default", Owner: "Erick"},
+		{Provider: "costco", Account: "partner", Owner: "Jane"},
+	}, cfg.ConfiguredOwners())
+	assert.True(t, cfg.HasAnyOwnerConfigured())
+
+	// CloneBaseOwners deep-copies Costco Accounts and AccountOwners.
+	cloned := cfg.CloneBaseOwners()
+	cloned.Providers.Costco.Accounts[0] = "mutated"
+	cloned.Providers.Costco.AccountOwners["partner"] = "Mutated"
+	assert.Equal(t, "default", cfg.Providers.Costco.Accounts[0])
+	assert.Equal(t, "Jane", cfg.Providers.Costco.AccountOwners["partner"])
+
+	// Custom YAML omitting providers.costco.account_name falls back to COSTCO_ACCOUNT_NAME,
+	// while explicit YAML account_name takes precedence over the env fallback.
+	t.Setenv("COSTCO_ACCOUNT_NAME", "partner")
+	omittedYAML := filepath.Join(dir, "omitted-account.yaml")
+	require.NoError(t, os.WriteFile(omittedYAML, []byte("providers:\n  costco:\n    enabled: true\n"), 0o600))
+	omittedCfg := LoadOrEnv_WithPath(omittedYAML)
+	assert.Equal(t, "partner", omittedCfg.Providers.Costco.AccountName)
+	assert.Equal(t, "partner", ResolveDefaultAccount(omittedCfg, "costco", ""))
+
+	explicitYAML := filepath.Join(dir, "explicit-account.yaml")
+	require.NoError(t, os.WriteFile(explicitYAML, []byte("providers:\n  costco:\n    account_name: \"yaml-acct\"\n"), 0o600))
+	explicitCfg := LoadOrEnv_WithPath(explicitYAML)
+	assert.Equal(t, "yaml-acct", explicitCfg.Providers.Costco.AccountName)
+	assert.Equal(t, "yaml-acct", ResolveDefaultAccount(explicitCfg, "costco", ""))
+
+	// ResolveTargetOwner never substitutes AccountName and isolates coexisting legacy
+	// accounts from AccountOwners["default"] when distinctLegacy is true.
+	var nilCfg *Config
+	assert.Equal(t, "", nilCfg.ResolveTargetOwner("costco", "", false))
+	targetCfg := &Config{
+		Providers: ProvidersConfig{
+			Costco: CostcoConfig{
+				AccountName:   "partner",
+				Owner:         "Erick",
+				AccountOwners: map[string]string{"default": "Jane", "partner": "Shared"},
+			},
+			Amazon:    AmazonConfig{AccountName: "wife", AccountOwners: map[string]string{"default": "Erick", "wife": "Jane"}},
+			Target:    TargetConfig{AccountName: "wife", AccountOwners: map[string]string{"default": "Shared"}},
+			Walmart:   WalmartConfig{Owner: "Erick"},
+			HomeDepot: HomeDepotConfig{Owner: "Shared"},
+		},
+	}
+	assert.Equal(t, "Jane", targetCfg.ResolveTargetOwner("costco", "default", false))
+	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("costco", "", true), "distinctLegacy falls back to provider owner, not AccountOwners[default]")
+	assert.Equal(t, "Shared", targetCfg.ResolveTargetOwner("costco", "partner", false))
+	targetCfg.Providers.Costco.AccountOwners[""] = "BlankKeyOnly"
+	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("costco", "", true), "distinctLegacy uses Costco.Owner consistently even if blank AccountOwners key exists")
+	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("amazon", "default", false))
+	assert.Equal(t, "Shared", targetCfg.ResolveTargetOwner("target", "default", false))
+	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("walmart", "", false))
+	assert.Equal(t, "Shared", targetCfg.ResolveTargetOwner("homedepot", "", false))
+	assert.Equal(t, "", targetCfg.ResolveTargetOwner("unknown", "", false))
 }

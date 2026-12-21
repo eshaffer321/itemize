@@ -66,7 +66,7 @@ const (
 // SyncRequest holds parameters for starting a sync.
 type SyncRequest struct {
 	Provider     string // "walmart", "costco", "amazon", "target", "homedepot"
-	Account      string // Optional account name ("amazon" and "target")
+	Account      string // Optional account name ("costco", "amazon", and "target")
 	DryRun       bool
 	LookbackDays int
 	MaxOrders    int
@@ -116,6 +116,7 @@ type SyncJob struct {
 	Result       *appsync.Result
 	MultiResult  *appsync.MultiRunResult
 	Error        error
+	target       targets.Target
 	cancelFunc   context.CancelFunc
 
 	// workerRunning stays true until the worker goroutine returns, which can be
@@ -130,13 +131,18 @@ type ProviderFactory func(ctx context.Context, cfg *config.Config, account strin
 // can resolve runnable and skipped targets without importing internal/cli.
 type TargetDiscoverer func(cfg *config.Config) (targets.Discovery, error)
 
+// CostcoDiscoverer inspects local ~/.costco/ accounts and whether a distinct
+// named "default" directory has on-disk state, without reading unrelated
+// Amazon or Target credentials.
+type CostcoDiscoverer func() (accounts []string, hasNamedDefault bool, err error)
+
 // FixHintResolver customizes the actionable remediation hint returned for a
 // failed multi-sync target before appsync.RunMulti falls back to targets.FixCommand.
 type FixHintResolver func(target targets.Target, err error) string
 
-// OwnerResolver resolves the effective configured household owner for a provider
-// and optional account without reading mutable *config.Config maps directly.
-type OwnerResolver func(provider, account string) string
+// OwnerResolver resolves the effective configured household owner for a
+// resolved target without reading mutable *config.Config maps directly.
+type OwnerResolver func(provider, account string, distinctLegacy bool) string
 
 // ClientFactory resolves fresh Monarch and categorizer clients for a sync job
 // so credential updates take effect without restarting `itemize serve`.
@@ -162,6 +168,15 @@ func WithTargetDiscoverer(discover TargetDiscoverer) SyncServiceOption {
 	}
 }
 
+// WithCostcoDiscoverer injects Costco-only credential discovery so single-provider
+// POST /api/sync resolves Costco "default" aliasing and DistinctLegacy upfront
+// without depending on unrelated Amazon or Target discovery.
+func WithCostcoDiscoverer(discover CostcoDiscoverer) SyncServiceOption {
+	return func(s *SyncService) {
+		s.discoverCostco = discover
+	}
+}
+
 // WithFixHintForError injects a provider-specific remediation hint classifier
 // so multi-sync jobs emit the same fix hints as `itemize sync`.
 func WithFixHintForError(resolver FixHintResolver) SyncServiceOption {
@@ -171,9 +186,9 @@ func WithFixHintForError(resolver FixHintResolver) SyncServiceOption {
 }
 
 // WithOwnerResolver injects a thread-safe household owner resolver (typically
-// owners.Service.ResolveOwner) so live /api/owners mutations take effect on the
+// owners.Service.ResolveTargetOwner) so live /api/owners mutations take effect on the
 // next sync without restarting `itemize serve`. When nil, SyncService falls back
-// to cfg.ResolveOwner.
+// to cfg.ResolveTargetOwner.
 func WithOwnerResolver(resolver OwnerResolver) SyncServiceOption {
 	return func(s *SyncService) {
 		s.ownerResolver = resolver
@@ -189,6 +204,7 @@ type SyncService struct {
 	logger          *slog.Logger
 	providerFactory map[string]ProviderFactory
 	discoverTargets TargetDiscoverer
+	discoverCostco  CostcoDiscoverer
 	fixHintForError FixHintResolver
 	ownerResolver   OwnerResolver
 
@@ -268,15 +284,15 @@ func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, e
 	if !s.isValidProvider(req.Provider) {
 		return "", fmt.Errorf("%w: invalid provider: %s", ErrInvalidSyncRequest, req.Provider)
 	}
-	if req.Account != "" && req.Provider != "amazon" && req.Provider != "target" {
+	if req.Account != "" && !targets.SupportsAccounts(req.Provider) {
 		return "", fmt.Errorf("%w: provider %s does not support account selection", ErrInvalidSyncRequest, req.Provider)
 	}
 	// Resolve the default account upfront so account-name validation,
 	// StartSyncResponse.Account, and the procguard op name use the effective
 	// account before launching the worker.
 	req.Account = config.ResolveDefaultAccount(s.cfg, req.Provider, req.Account)
-	if !targets.IsValidAccountName(req.Account) {
-		return "", fmt.Errorf("%w: invalid account name %q: use only letters, numbers, dashes, and underscores", ErrInvalidSyncRequest, req.Account)
+	if err := targets.ValidateAccountName(req.Provider, req.Account); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidSyncRequest, err)
 	}
 	if req.LookbackDays == 0 {
 		req.LookbackDays = targets.DefaultLookbackDays
@@ -298,6 +314,23 @@ func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, e
 			return "", err
 		}
 	}
+
+	var singleDisc targets.Discovery
+	if req.Provider == targets.ProviderCostco && (req.Account == "" || req.Account == "default") && s.discoverCostco != nil {
+		costcoAccounts, hasNamedDefault, discErr := s.discoverCostco()
+		if discErr != nil {
+			return "", fmt.Errorf("failed to discover Costco accounts: %w", discErr)
+		}
+		singleDisc.CostcoAccounts = costcoAccounts
+		singleDisc.CostcoHasNamedDefault = hasNamedDefault
+	}
+	resolvedTarget, err := targets.ResolveSingleTarget(s.cfg, singleDisc, req.Provider, req.Account)
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidSyncRequest, err)
+	}
+	resolvedTarget.LookbackDays = req.LookbackDays
+	resolvedTarget.MaxOrders = req.MaxOrders
+	req.Account = resolvedTarget.Account
 
 	jobClients, err := s.resolveJobClients(req.NoCache)
 	if err != nil {
@@ -335,6 +368,7 @@ func (s *SyncService) StartSync(ctx context.Context, req SyncRequest) (string, e
 		Status:     StatusPending,
 		Request:    req,
 		StartedAt:  now,
+		target:     resolvedTarget,
 		cancelFunc: cancel,
 		Progress:   SyncProgress{CurrentPhase: "pending", LastUpdate: now},
 
@@ -736,14 +770,7 @@ func (s *SyncService) runSyncJob(ctx context.Context, job *SyncJob, jobClients *
 		LastUpdate:   time.Now(),
 	})
 
-	target := targets.Target{
-		Provider:     job.Request.Provider,
-		Account:      job.Request.Account,
-		LookbackDays: job.Request.LookbackDays,
-		MaxOrders:    job.Request.MaxOrders,
-	}
-
-	result, err := appsync.RunTargetOrchestration(ctx, target, nil, appsync.TargetRunConfig{
+	result, err := appsync.RunTargetOrchestration(ctx, job.target, nil, appsync.TargetRunConfig{
 		Config:         s.cfg,
 		OwnerResolver:  s.ownerResolver,
 		Clients:        jobClients,
@@ -897,7 +924,7 @@ func (s *SyncService) runMultiSyncJob(
 			Clients:        jobClients,
 			Storage:        s.storage,
 			Logger:         syncLogger,
-			Account:        target.DisplayAccount(),
+			Account:        target.SyncAccount(),
 			DryRun:         req.DryRun,
 			Force:          req.Force,
 			Verbose:        req.Verbose,

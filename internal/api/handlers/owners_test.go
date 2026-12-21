@@ -130,7 +130,7 @@ func TestOwnersHandler_List(t *testing.T) {
 		}
 		svc, err := owners.NewService(cfg, filepath.Join(t.TempDir(), "owners.yaml"), func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{
-				HasCostco:      true,
+				CostcoAccounts: []string{""},
 				HasWalmart:     true,
 				AmazonAccounts: []string{"personal", "wife"},
 			}, nil
@@ -164,10 +164,12 @@ func TestOwnersHandler_List(t *testing.T) {
 		for _, m := range resp.Mappings {
 			byTarget[m.Target] = m
 		}
+		assert.Equal(t, owners.StatusOK, byTarget["costco:default"].Status)
+		assert.True(t, byTarget["costco:default"].IsShared)
+		assert.Equal(t, owners.SharedOwnerValue, byTarget["costco:default"].ResolvedLabel)
+		assert.Empty(t, byTarget["costco:default"].ResolvedUserID)
 		assert.Equal(t, owners.StatusOK, byTarget["costco"].Status)
 		assert.True(t, byTarget["costco"].IsShared)
-		assert.Equal(t, owners.SharedOwnerValue, byTarget["costco"].ResolvedLabel)
-		assert.Empty(t, byTarget["costco"].ResolvedUserID)
 
 		assert.Equal(t, owners.StatusUnset, byTarget["walmart"].Status)
 		assert.Empty(t, byTarget["walmart"].ConfiguredOwner)
@@ -306,7 +308,7 @@ func TestOwnersHandler_Set(t *testing.T) {
 			ResolvedLabel:   owners.SharedOwnerValue,
 			IsShared:        true,
 		}, resp)
-		assert.Equal(t, owners.SharedOwnerValue, svc.ResolveOwner("costco", ""))
+		assert.Equal(t, owners.SharedOwnerValue, svc.ResolveTargetOwner("costco", "", true))
 	})
 
 	t.Run("resolves household member, handles percent-encoded target, unknown/ambiguous 400, and Monarch 502", func(t *testing.T) {
@@ -406,7 +408,7 @@ func TestOwnersHandler_Clear(t *testing.T) {
 		h.Clear(rec, req)
 
 		assert.Equal(t, http.StatusForbidden, rec.Code)
-		assert.Equal(t, "Jane", svc.ResolveOwner("walmart", ""))
+		assert.Equal(t, "Jane", svc.ResolveTargetOwner("walmart", "", false))
 	})
 
 	t.Run("returns 503 when ownersService is nil", func(t *testing.T) {

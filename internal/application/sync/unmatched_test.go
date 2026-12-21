@@ -203,10 +203,11 @@ func TestUnmatchedLifecycle_DismissedAndGiftCardSkip(t *testing.T) {
 func TestUnmatchedHelpers_RetryCommandAndSkipClassification(t *testing.T) {
 	assert.Equal(t, 7, RetryDaysForAge(2))
 	assert.Equal(t, 22, RetryDaysForAge(20))
-	assert.Equal(t, "itemize walmart -days 22", FormatRetryCommand("Walmart", "", 22))
+	assert.Equal(t, "itemize walmart -days 22", FormatRetryCommand("Walmart", "ignored", 22))
 	assert.Equal(t, "itemize amazon -account wife -days 14", FormatRetryCommand("amazon", "wife", 14))
 	assert.Equal(t, "itemize target -account default -days 10", FormatRetryCommand("target", "default", 10))
-	assert.Equal(t, "itemize costco -days 10", FormatRetryCommand("costco", "ignored", 10))
+	assert.Equal(t, "itemize costco -account partner -days 10", FormatRetryCommand("costco", "partner", 10))
+	assert.Equal(t, "itemize costco -days 10", FormatRetryCommand("costco", "", 10))
 
 	assert.True(t, IsUnmatchedSkipReason(handlers.SkipReasonNotCharged))
 	assert.True(t, IsUnmatchedSkipReason("payment pending"))

@@ -14,6 +14,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	openaiclient "github.com/eshaffer321/itemize/internal/adapters/clients/openai"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
@@ -125,6 +126,7 @@ type serveDeps struct {
 	newMonarch      func(cfg *config.Config, logger *slog.Logger) (*monarch.Client, error)
 	doctorDeps      func(store storage.Repository, logger *slog.Logger) doctor.Deps
 	discoverTargets func(cfg *config.Config) (targets.Discovery, error)
+	discoverCostco  func() ([]string, bool, error)
 	ownersPath      func() (string, error)
 	providerFactory func(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory
 	shutdownTimeout time.Duration
@@ -148,6 +150,7 @@ func defaultServeDeps() serveDeps {
 			return d
 		},
 		discoverTargets: DiscoverTargets,
+		discoverCostco:  connectadapter.DiscoverCostcoState,
 		ownersPath:      config.DefaultOwnersPath,
 		providerFactory: newServeProviderFactory,
 		shutdownTimeout: defaultServeShutdownTimeout,
@@ -244,8 +247,11 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		if deps.discoverTargets != nil {
 			syncOpts = append(syncOpts, service.WithTargetDiscoverer(deps.discoverTargets))
 		}
+		if deps.discoverCostco != nil {
+			syncOpts = append(syncOpts, service.WithCostcoDiscoverer(deps.discoverCostco))
+		}
 		if ownersSvc != nil {
-			syncOpts = append(syncOpts, service.WithOwnerResolver(ownersSvc.ResolveOwner))
+			syncOpts = append(syncOpts, service.WithOwnerResolver(ownersSvc.ResolveTargetOwner))
 		}
 		syncService = service.NewSyncService(cfg, nil, store, rootLogger, providerFactory, syncOpts...)
 

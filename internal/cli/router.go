@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	appcache "github.com/eshaffer321/itemize/internal/application/cache"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
@@ -56,10 +57,11 @@ type RouterDeps struct {
 	RunTargetSetSession func(ctx context.Context, account string, in io.Reader, out io.Writer) error
 	RunTargetOrders     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, flags SyncFlags, out io.Writer) error
 	ListAmazonAccounts  func(cfg *config.Config) ([]string, error)
+	ListCostcoAccounts  func() ([]string, bool, error)
 	RunAmazonSetup      func(ctx context.Context, cfg *config.Config, opts AmazonImportOptions) error
 	RunAmazonReturns    func(ctx context.Context, cfg *config.Config, logger *slog.Logger, account string, out io.Writer) error
 	RunAmazonImport     func(ctx context.Context, cfg *config.Config, opts AmazonImportOptions) error
-	RunProviderSync     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, providerName, account string, flags SyncFlags, in io.Reader, out io.Writer) (*sync.Result, error)
+	RunProviderSync     func(ctx context.Context, cfg *config.Config, logger *slog.Logger, target targets.Target, flags SyncFlags, in io.Reader, out io.Writer) (*sync.Result, error)
 }
 
 // Router dispatches CLI arguments without mutating global state.
@@ -147,6 +149,9 @@ func NewRouter(deps RouterDeps) *Router {
 	}
 	if deps.ListAmazonAccounts == nil {
 		deps.ListAmazonAccounts = defaults.ListAmazonAccounts
+	}
+	if deps.ListCostcoAccounts == nil {
+		deps.ListCostcoAccounts = defaults.ListCostcoAccounts
 	}
 	if deps.RunAmazonSetup == nil {
 		deps.RunAmazonSetup = defaults.RunAmazonSetup
@@ -664,7 +669,7 @@ func (r *Router) captureMultiSyncTelemetry(cfg *config.Config, flags MultiSyncFl
 				ReviewLow:    flags.ReviewLow,
 				Account:      tr.Target.Account,
 			}
-			meta := buildSyncTelemetryMeta(cfg, "sync", tr.Target.Provider, tr.Target.Account, targetFlags)
+			meta := buildSyncTelemetryMeta(cfg, "sync", tr.Target.Provider, tr.Target.OwnerAccount(), tr.Target.DistinctLegacy, targetFlags)
 			r.deps.CaptureSync(tr.Target.Provider, targetFlags, meta, tr.Result)
 		}
 	}
@@ -753,20 +758,29 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		if err != nil {
 			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Amazon account arguments: %v", err)
 		}
-		if !targets.IsValidAccountName(amazonAccount) {
-			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", amazonAccount)
+		if err := targets.ValidateAccountName(providerName, amazonAccount); err != nil {
+			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
 		}
 	}
 
 	targetAccount := ""
 	if providerName == "target" {
 		targetAccount = config.ResolveDefaultAccount(cfg, targets.ProviderTarget, flags.Account)
-		if !targets.IsValidAccountName(targetAccount) {
-			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "Invalid Target account name %q: use only letters, numbers, dashes, and underscores", targetAccount)
+		if err := targets.ValidateAccountName(providerName, targetAccount); err != nil {
+			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
 		}
 	}
-	if providerName != "amazon" && providerName != "target" && flags.Account != "" {
-		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-account is only supported for the amazon and target providers")
+
+	costcoAccount := ""
+	if providerName == "costco" {
+		costcoAccount = config.ResolveDefaultAccount(cfg, targets.ProviderCostco, flags.Account)
+		if err := targets.ValidateAccountName(providerName, costcoAccount); err != nil {
+			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "%s", err.Error())
+		}
+	}
+
+	if !targets.SupportsAccounts(providerName) && flags.Account != "" {
+		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-account is only supported for the amazon, target, and costco providers")
 	}
 
 	switch targetSubcommand {
@@ -788,53 +802,39 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 	}
 
 	if flags.ListAccounts {
-		if providerName != "amazon" {
+		if providerName != "amazon" && providerName != "costco" {
 			if flags.JSON {
-				return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon provider")
+				return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts is only supported for the amazon and costco providers")
 			}
-			_, _ = fmt.Fprintln(stdout, "-list-accounts is only supported for the amazon provider")
+			_, _ = fmt.Fprintln(stdout, "-list-accounts is only supported for the amazon and costco providers")
 			return ExitCodeUsage
 		}
 		if len(flags.ExtraArgs) > 0 {
 			return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "-list-accounts does not accept account arguments; use -account when syncing")
 		}
-		accounts, err := r.deps.ListAmazonAccounts(cfg)
+		var (
+			accounts        []string
+			hasNamedDefault bool
+			err             error
+			emptyHint       string
+			usageHint       string
+		)
+		switch providerName {
+		case "costco":
+			accounts, hasNamedDefault, err = r.deps.ListCostcoAccounts()
+			emptyHint = "Run 'itemize connect costco' (or 'itemize connect costco -account <name>') to add one."
+			usageHint = "Use with: itemize costco -account <name> (or 'itemize costco' for the default account)"
+		case "amazon":
+			accounts, err = r.deps.ListAmazonAccounts(cfg)
+			emptyHint = "Run 'itemize amazon setup -account <name>' to create one."
+			usageHint = "Use with: itemize amazon -account <name>"
+		}
 		if err != nil {
-			return failProviderMsg(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), "Failed to list Amazon accounts: %v", err)
+			return failProviderMsg(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), "Failed to list %s accounts: %v", targets.ProviderTitle(providerName), err)
 		}
-		if flags.JSON {
-			items := make([]AmazonAccountJSON, 0, len(accounts))
-			for _, account := range accounts {
-				items = append(items, AmazonAccountJSON{
-					Account: account,
-					Owner:   cfg.ResolveOwner("amazon", account),
-				})
-			}
-			if err := writeJSON(stdout, AmazonListAccountsJSONOutput{
-				OK:       true,
-				Command:  "amazon",
-				Action:   "list_accounts",
-				Accounts: items,
-			}); err != nil {
-				return failProvider(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), err)
-			}
-			return ExitCodeOK
+		if err := renderListAccounts(stdout, cfg, providerName, accounts, hasNamedDefault, flags.JSON, emptyHint, usageHint); err != nil {
+			return failProvider(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), err)
 		}
-		if len(accounts) == 0 {
-			_, _ = fmt.Fprintln(stdout, "No saved Amazon accounts found.")
-			_, _ = fmt.Fprintln(stdout, "Run 'itemize amazon setup -account <name>' to create one.")
-			return ExitCodeOK
-		}
-		_, _ = fmt.Fprintln(stdout, "Saved Amazon accounts:")
-		for _, account := range accounts {
-			if owner := cfg.ResolveOwner("amazon", account); owner != "" {
-				_, _ = fmt.Fprintf(stdout, "  %s  (owner: %s)\n", account, owner)
-			} else {
-				_, _ = fmt.Fprintf(stdout, "  %s\n", account)
-			}
-		}
-		_, _ = fmt.Fprintln(stdout)
-		_, _ = fmt.Fprintln(stdout, "Use with: itemize amazon -account <name>")
 		return ExitCodeOK
 	}
 
@@ -900,44 +900,60 @@ func (r *Router) runProvider(ctx context.Context, providerName string, rest []st
 		return ExitCodeOK
 	}
 
-	account := ""
+	rawAccount := ""
 	switch providerName {
 	case "amazon":
-		account = amazonAccount
+		rawAccount = amazonAccount
 	case "target":
-		account = targetAccount
+		rawAccount = targetAccount
+	case "costco":
+		rawAccount = costcoAccount
+	}
+
+	var singleDisc targets.Discovery
+	if providerName == targets.ProviderCostco && (rawAccount == "" || rawAccount == "default") {
+		costcoAccounts, hasNamedDefault, discErr := r.deps.ListCostcoAccounts()
+		if discErr != nil {
+			return failProviderMsg(ExitCodeError, "", "", targets.FixCookieFile(cfg, providerName), "Failed to discover Costco accounts: %v", discErr)
+		}
+		singleDisc.CostcoAccounts = costcoAccounts
+		singleDisc.CostcoHasNamedDefault = hasNamedDefault
+	}
+	singleTarget, targetErr := targets.ResolveSingleTarget(cfg, singleDisc, providerName, rawAccount)
+	if targetErr != nil {
+		return failProviderMsg(ExitCodeUsage, "", "", targets.FixCookieFile(cfg, providerName), "%s", targetErr.Error())
 	}
 
 	flush := r.deps.InitTelemetry()
 	defer flush()
 
-	result, err := r.deps.RunProviderSync(ctx, cfg, rootLogger, providerName, account, flags, stdin, stdout)
+	result, err := r.deps.RunProviderSync(ctx, cfg, rootLogger, singleTarget, flags, stdin, stdout)
 	if err != nil {
-		r.deps.CaptureError(unwrapStagedError(err), providerName, errorStage(err, "sync"))
+		r.deps.CaptureError(unwrapStagedError(err), singleTarget.Provider, errorStage(err, "sync"))
 		var jwe *jsonWrittenError
 		if errors.As(err, &jwe) {
 			if result != nil {
-				meta := buildSyncTelemetryMeta(cfg, "single", providerName, account, flags)
-				r.deps.CaptureSync(providerName, flags, meta, result)
+				meta := buildSyncTelemetryMeta(cfg, "single", singleTarget.Provider, singleTarget.OwnerAccount(), singleTarget.DistinctLegacy, flags)
+				r.deps.CaptureSync(singleTarget.Provider, flags, meta, result)
 			}
 			return jwe.exitCode
 		}
 		if flags.JSON {
-			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(providerName, account, cfg.ResolveOwner(providerName, account), flags, targets.FixCookieFile(cfg, providerName), err, time.Now()))
-			return exitCodeForError(err, providerName)
+			_ = writeJSON(stdout, buildProviderSyncErrorJSONOutput(singleTarget.Provider, singleTarget.Account, cfg.ResolveTargetOwner(singleTarget.Provider, singleTarget.OwnerAccount(), singleTarget.DistinctLegacy), flags, targets.FixCookieFile(cfg, singleTarget.Provider), err, time.Now()))
+			return exitCodeForError(err, singleTarget.Provider)
 		}
-		FprintSyncError(stderr, "", providerName, account, targets.FixCookieFile(cfg, providerName), err)
-		return exitCodeForError(err, providerName)
+		FprintSyncError(stderr, "", singleTarget.Provider, singleTarget.Account, targets.FixCookieFile(cfg, singleTarget.Provider), err)
+		return exitCodeForError(err, singleTarget.Provider)
 	}
 
 	if result != nil {
 		if result.Quit && !flags.JSON {
 			_, _ = fmt.Fprintln(stdout, "Review ended early; remaining orders were not processed.")
 		}
-		meta := buildSyncTelemetryMeta(cfg, "single", providerName, account, flags)
-		r.deps.CaptureSync(providerName, flags, meta, result)
+		meta := buildSyncTelemetryMeta(cfg, "single", singleTarget.Provider, singleTarget.OwnerAccount(), singleTarget.DistinctLegacy, flags)
+		r.deps.CaptureSync(singleTarget.Provider, flags, meta, result)
 	}
-	return exitCodeForProviderSync(result, providerName)
+	return exitCodeForProviderSync(result, singleTarget.Provider)
 }
 
 type stagedError struct {
@@ -978,7 +994,77 @@ func errorf(stderr io.Writer, format string, args ...any) int {
 	return errorCodef(ExitCodeError, stderr, format, args...)
 }
 
-func buildSyncTelemetryMeta(cfg *config.Config, invocation, provider, account string, flags SyncFlags) telemetry.SyncMeta {
+func renderListAccounts(
+	out io.Writer,
+	cfg *config.Config,
+	providerName string,
+	accounts []string,
+	hasNamedDefault bool,
+	jsonMode bool,
+	emptyHint, usageHint string,
+) error {
+	hasLegacy := false
+	for _, acct := range accounts {
+		switch acct {
+		case "":
+			hasLegacy = true
+		case "default":
+			hasNamedDefault = true
+		}
+	}
+	hasDuplicateDefault := hasLegacy && hasNamedDefault
+	title := targets.ProviderTitle(providerName)
+
+	if jsonMode {
+		items := make([]ProviderAccountJSON, 0, len(accounts))
+		for _, acct := range accounts {
+			t := targets.Target{
+				Provider:       providerName,
+				Account:        acct,
+				DistinctLegacy: acct == "" && hasDuplicateDefault,
+			}
+			items = append(items, ProviderAccountJSON{
+				Account: t.DisplayAccount(),
+				Legacy:  providerName == targets.ProviderCostco && acct == "",
+				Owner:   cfg.ResolveTargetOwner(providerName, t.OwnerAccount(), t.DistinctLegacy),
+			})
+		}
+		return writeJSON(out, ProviderListAccountsJSONOutput{
+			OK:       true,
+			Command:  providerName,
+			Action:   "list_accounts",
+			Accounts: items,
+		})
+	}
+
+	if len(accounts) == 0 {
+		_, _ = fmt.Fprintf(out, "No saved %s accounts found.\n", title)
+		_, _ = fmt.Fprintln(out, emptyHint)
+		return nil
+	}
+	_, _ = fmt.Fprintf(out, "Saved %s accounts:\n", title)
+	for _, acct := range accounts {
+		t := targets.Target{
+			Provider:       providerName,
+			Account:        acct,
+			DistinctLegacy: acct == "" && hasDuplicateDefault,
+		}
+		label := acct
+		if providerName == targets.ProviderCostco && acct == "" {
+			label = "default (legacy ~/.costco)"
+		}
+		if owner := cfg.ResolveTargetOwner(providerName, t.OwnerAccount(), t.DistinctLegacy); owner != "" {
+			_, _ = fmt.Fprintf(out, "  %s  (owner: %s)\n", label, owner)
+		} else {
+			_, _ = fmt.Fprintf(out, "  %s\n", label)
+		}
+	}
+	_, _ = fmt.Fprintln(out)
+	_, _ = fmt.Fprintln(out, usageHint)
+	return nil
+}
+
+func buildSyncTelemetryMeta(cfg *config.Config, invocation, provider, account string, distinctLegacy bool, flags SyncFlags) telemetry.SyncMeta {
 	llmProvider := "unknown"
 	cacheEnabled := !flags.NoCache
 	hasRules := false
@@ -993,7 +1079,7 @@ func buildSyncTelemetryMeta(cfg *config.Config, invocation, provider, account st
 		cacheEnabled = cfg.Categorizer.IsCacheEnabled() && !flags.NoCache
 		hasRules = len(cfg.Categorizer.Rules) > 0
 		hasSyncTag = strings.TrimSpace(cfg.GetAPIKey(cfg.Monarch.SyncTag, "MONARCH_SYNC_TAG")) != ""
-		hasOwner = cfg.ResolveOwner(provider, account) != ""
+		hasOwner = cfg.ResolveTargetOwner(provider, account, distinctLegacy) != ""
 	}
 	return telemetry.SyncMeta{
 		Invocation:   invocation,
@@ -1082,6 +1168,7 @@ func defaultRouterDeps() RouterDeps {
 		RunTargetSetSession: RunTargetSetSession,
 		RunTargetOrders:     defaultRunTargetOrders,
 		ListAmazonAccounts:  ListAmazonAccounts,
+		ListCostcoAccounts:  connectadapter.DiscoverCostcoState,
 		RunAmazonSetup:      RunAmazonSetup,
 		RunAmazonReturns:    defaultRunAmazonReturns,
 		RunAmazonImport:     RunAmazonBrowserProfileImport,
@@ -1234,12 +1321,13 @@ func defaultRunProviderSync(
 	ctx context.Context,
 	cfg *config.Config,
 	rootLogger *slog.Logger,
-	providerName string,
-	account string,
+	target targets.Target,
 	flags SyncFlags,
 	in io.Reader,
 	out io.Writer,
 ) (*sync.Result, error) {
+	providerName := target.Provider
+	account := target.Account
 	if !flags.DryRun {
 		op := providerName
 		if account != "" {
@@ -1275,13 +1363,14 @@ func defaultRunProviderSync(
 	var provider providers.OrderProvider
 	switch providerName {
 	case "costco":
-		provider, err = NewCostcoProviderWithLogger(cfg, rootLogger)
+		provider, err = NewCostcoProviderWithLogger(cfg, rootLogger, account)
 	case "walmart":
 		provider, err = NewWalmartProviderWithLogger(cfg, rootLogger)
 	case "amazon":
 		provider, err = NewAmazonProviderWithLogger(cfg, rootLogger, account)
 	case "target":
 		account = config.ResolveDefaultAccount(cfg, targets.ProviderTarget, account)
+		target.Account = account
 		provider, err = NewTargetProviderWithContext(ctx, cfg, rootLogger, account)
 	case "homedepot":
 		provider, err = NewHomeDepotProviderWithLogger(cfg, rootLogger)
@@ -1292,11 +1381,8 @@ func defaultRunProviderSync(
 		return nil, &stagedError{stage: "provider_create", err: fmt.Errorf("failed to create provider: %w", err)}
 	}
 
-	resolvedAccount := account
-	if providerName == "amazon" && resolvedAccount == "" {
-		resolvedAccount = "default"
-	}
-	configuredOwner := cfg.ResolveOwner(providerName, account)
+	resolvedAccount := target.DisplayAccount()
+	configuredOwner := cfg.ResolveTargetOwner(providerName, target.OwnerAccount(), target.DistinctLegacy)
 	started := time.Now()
 	if !flags.JSON {
 		FprintStartupBannerWithOwner(
@@ -1332,7 +1418,7 @@ func defaultRunProviderSync(
 	}
 
 	if flags.JSON {
-		payload, staleErr := buildProviderSyncJSONOutput(providerName, opts.Account, configuredOwner, flags, result, store, time.Now(), time.Since(started))
+		payload, staleErr := buildProviderSyncJSONOutput(target, configuredOwner, flags, result, store, time.Now(), time.Since(started))
 		if err := writeJSON(out, payload); err != nil {
 			return result, &stagedError{stage: "output", err: fmt.Errorf("failed to write JSON output: %w", err)}
 		}
@@ -1348,7 +1434,7 @@ func defaultRunProviderSync(
 
 	FprintSyncSummary(out, result, store, flags.DryRun, true)
 	if flags.OrderID == "" {
-		FprintStaleUnmatchedSummary(out, store, staleScopesForProvider(providerName, opts.Account, flags.LookbackDays, true), time.Now())
+		FprintStaleUnmatchedSummary(out, store, staleScopesForProvider(providerName, opts.Account, flags.LookbackDays, !target.DistinctLegacy), time.Now())
 	}
 	return result, nil
 }

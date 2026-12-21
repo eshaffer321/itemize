@@ -179,13 +179,16 @@ func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
 
 	// Invalid providers/accounts
 	validPath := filepath.Join(dir, "edge.yaml")
-	require.NoError(t, os.WriteFile(validPath, []byte("providers:\n  amazon: null\n  target: null\n"), 0600))
-	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "costco", Account: "personal", Owner: "Erick"}}))
+	require.NoError(t, os.WriteFile(validPath, []byte("providers:\n  amazon: null\n  target: null\n  costco: null\n"), 0600))
+	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "walmart", Account: "personal", Owner: "Erick"}}))
 	assert.Error(t, UpdateOwnersInFile(validPath, []OwnerUpdate{{Provider: "unknown", Owner: "Erick"}}))
 
-	// Null mapping nodes expand cleanly and target account_owners + clear missing key work
+	// Null mapping nodes expand cleanly and costco/target account_owners + clear missing key work
 	require.NoError(t, UpdateOwnersInFile(validPath, []OwnerUpdate{
 		{Provider: "amazon", Owner: "Shared"},
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "costco", Account: "partner", Owner: "Jane"},
+		{Provider: "costco", Account: "missing", Owner: ""},
 		{Provider: "target", Account: "default", Owner: "Erick"},
 		{Provider: "target", Account: "missing", Owner: ""},
 		{Provider: "amazon", Account: "missing", Owner: ""},
@@ -193,6 +196,8 @@ func TestUpdateOwnersInFile_EdgeCasesAndValidation(t *testing.T) {
 	cfg, err := Load(validPath)
 	require.NoError(t, err)
 	assert.Equal(t, "Shared", cfg.ResolveOwner("amazon", ""))
+	assert.Equal(t, "Shared", cfg.ResolveOwner("costco", ""))
+	assert.Equal(t, "Jane", cfg.ResolveOwner("costco", "partner"))
 	assert.Equal(t, "Erick", cfg.ResolveOwner("target", "default"))
 
 	// Overlay Walmart, Costco, Amazon.Owner, Target.Owner, and Target.AccountOwners
@@ -347,17 +352,20 @@ func TestUpdateOwnersInFile_ClearingDefaultAlsoRemovesLegacyBlankAccountKey(t *t
 	testenv.Isolate(t)
 	path := filepath.Join(t.TempDir(), "owners.yaml")
 
-	initial := "providers:\n  amazon:\n    account_owners:\n      \"\": \"MemberA\"\n      default: \"Shared\"\n"
+	initial := "providers:\n  amazon:\n    account_owners:\n      \"\": \"MemberA\"\n      default: \"Shared\"\n  costco:\n    account_owners:\n      \"\": \"CostcoBlank\"\n      default: \"MemberB\"\n"
 	require.NoError(t, os.WriteFile(path, []byte(initial), 0600))
 
 	merged, err := UpdateAndMergeOwnersInFile(&Config{}, path, []OwnerUpdate{
 		{Provider: "amazon", Account: "default", Owner: ""},
+		{Provider: "costco", Account: "default", Owner: ""},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "", merged.ResolveOwner("amazon", ""))
 	assert.Equal(t, "", merged.ResolveOwner("amazon", "default"))
+	assert.Equal(t, "", merged.ResolveOwner("costco", "default"))
 
 	reloaded, err := Load(path)
 	require.NoError(t, err)
-	assert.Empty(t, reloaded.Providers.Amazon.AccountOwners)
+	assert.Empty(t, reloaded.Providers.Amazon.AccountOwners, "clearing amazon:default also removes legacy blank key")
+	assert.Equal(t, map[string]string{"": "CostcoBlank"}, reloaded.Providers.Costco.AccountOwners, "clearing costco:default must not delete an unrelated blank Costco key")
 }

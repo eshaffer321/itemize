@@ -16,6 +16,7 @@ import (
 
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 )
@@ -178,7 +179,7 @@ func RunConnectCommand(
 
 	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon)")
+	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon, costco)")
 	fs.StringVar(&browserPath, "browser", "", "Path to a Chromium-family browser binary")
 	fs.BoolVar(&pasteMode, "paste", false, "Read credentials from stdin instead of opening a browser (monarch/walmart: Cookie/cURL; costco: OAuth token JSON)")
 	fs.DurationVar(&timeout, "timeout", appconnect.DefaultFlowTimeout, "Maximum time to wait for sign-in")
@@ -314,7 +315,7 @@ func RunConnectCommand(
 			Connection: summary,
 		})
 	}
-	return writeConnectSummary(out, summary)
+	return writeConnectSummary(out, cfg, summary)
 }
 
 // RunDisconnectCommand executes `itemize disconnect <target> [-account <name>] [-json]`.
@@ -342,7 +343,7 @@ func RunDisconnectCommand(
 	)
 	fs := flag.NewFlagSet("disconnect", flag.ContinueOnError)
 	fs.SetOutput(errOut)
-	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon)")
+	fs.StringVar(&account, "account", "", "Account name for multi-account targets (e.g. amazon, costco)")
 	fs.Var(preservingBoolFlag{value: &jsonOut}, "json", "Emit structured JSON output on stdout")
 	fs.Usage = func() { printDisconnectUsage(errOut) }
 
@@ -411,8 +412,12 @@ func validateConnectPasteTarget(svc *appconnect.Service, target, account string)
 			if !desc.SupportsPaste {
 				return asUsageError(fmt.Errorf("%w: %s", appconnect.ErrPasteUnsupported, target))
 			}
-			if !desc.SupportsAccounts && strings.TrimSpace(account) != "" {
+			acct := strings.TrimSpace(account)
+			if !desc.SupportsAccounts && acct != "" {
 				return asUsageError(appconnect.ErrAccountUnsupported)
+			}
+			if err := targets.ValidateAccountName(target, acct); err != nil {
+				return asUsageError(err)
 			}
 			return nil
 		}
@@ -428,14 +433,14 @@ func classifyConnectStartError(err error) error {
 		errors.Is(err, appconnect.ErrPasteUnsupported) ||
 		errors.Is(err, appconnect.ErrAccountUnsupported) ||
 		errors.Is(err, appconnect.ErrAccountRequired) ||
-		strings.Contains(strings.ToLower(err.Error()), "invalid amazon account name") ||
+		errors.Is(err, appconnect.ErrInvalidAccountName) ||
 		strings.Contains(strings.ToLower(err.Error()), "cannot combine -paste with -browser") {
 		return asUsageError(err)
 	}
 	return err
 }
 
-func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
+func writeConnectSummary(out io.Writer, cfg *config.Config, s *appconnect.ConnectionSummary) error {
 	if s == nil {
 		return nil
 	}
@@ -502,6 +507,22 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize walmart -dry-run -days 14 -max 1")
 		return err
 	case connectadapter.TargetCostco:
+		if s.Account != "" {
+			_, err := fmt.Fprintf(out, "Next: test safely with:\n  itemize costco -account %s -dry-run -days 14 -max 1\n", s.Account)
+			return err
+		}
+		if configuredAcct := config.ConfiguredAccountName(cfg, targets.ProviderCostco); configuredAcct != "" {
+			hasNamedDefault, err := connectadapter.HasCostcoNamedDefault()
+			if err == nil && !hasNamedDefault {
+				if configuredAcct != "default" {
+					_, err := fmt.Fprintf(out, "Note: providers.costco.account_name is set to %q, so bare 'itemize costco' targets that account.\nNext: test this legacy ~/.costco/ session safely with:\n  itemize costco -account default -dry-run -days 14 -max 1\n", configuredAcct)
+					return err
+				}
+			} else {
+				_, err := fmt.Fprintf(out, "Note: providers.costco.account_name is set to %q, so bare 'itemize costco' targets that account.\nNext: clear providers.costco.account_name / COSTCO_ACCOUNT_NAME to test this legacy ~/.costco/ session with:\n  itemize costco -dry-run -days 14 -max 1\n", configuredAcct)
+				return err
+			}
+		}
 		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize costco -dry-run -days 14 -max 1")
 		return err
 	default:
@@ -521,10 +542,10 @@ Targets:
   monarch   Sign in to app.monarch.com and save session cookie to OS keyring (or 0600 file fallback)
   amazon    Sign in to amazon.com in a persistent profile and save cookies to ~/.amazon-go/
   walmart   Sign in to walmart.com in an ephemeral profile and save cookies to ~/.walmart-api/cookies.json
-  costco    Sign in to costco.com in an ephemeral profile and save OAuth tokens to ~/.costco/tokens.json
+  costco    Sign in to costco.com in an ephemeral profile and save OAuth tokens to ~/.costco/ (or ~/.costco/accounts/<account>/)
 
 Flags:
-  -account string   Account name for multi-account targets (amazon defaults to "default")
+  -account string   Account name for multi-account targets (amazon defaults to "default"; costco omits for legacy ~/.costco/)
   -browser string   Explicit path to a Chromium-family browser binary
   -paste            Read credentials from stdin (monarch/walmart: Cookie/cURL; costco: OAuth token JSON)
   -timeout duration Maximum wait time for sign-in (default 5m)
@@ -538,7 +559,8 @@ Examples:
   itemize connect walmart
   pbpaste | itemize connect walmart -paste
   itemize connect costco
-  pbpaste | itemize connect costco -paste
+  itemize connect costco -account partner
+  pbpaste | itemize connect costco -account partner -paste
 `)
 }
 
@@ -554,10 +576,10 @@ Targets:
   monarch   Remove saved Monarch session from OS keyring / fallback file
   amazon    Remove saved Amazon cookie file for -account (default: "default")
   walmart   Remove saved Walmart cookie file (~/.walmart-api/cookies.json)
-  costco    Remove saved Costco OAuth token file (~/.costco/tokens.json)
+  costco    Remove saved Costco OAuth token file (~/.costco/tokens.json or ~/.costco/accounts/<account>/tokens.json)
 
 Flags:
-  -account string   Account name for multi-account targets (default "default" for amazon)
+  -account string   Account name for multi-account targets (amazon defaults to "default"; costco omits for legacy ~/.costco/)
   -json             Emit structured JSON output on stdout
 `)
 }

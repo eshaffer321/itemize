@@ -52,7 +52,7 @@ func TestRun_FullDeterministicOrderSummaryAndSharedMonarchCall(t *testing.T) {
 		},
 		Discover: func(_ *config.Config) (targets.Discovery, error) {
 			return targets.Discovery{
-				HasCostco:      true,
+				CostcoAccounts: []string{""},
 				HasWalmart:     false,
 				WalmartDetail:  "~/.walmart-api/cookies.json not found",
 				AmazonAccounts: []string{"personal", "wife"},
@@ -61,7 +61,7 @@ func TestRun_FullDeterministicOrderSummaryAndSharedMonarchCall(t *testing.T) {
 		},
 		CheckProvider: func(_ context.Context, _ *config.Config, target targets.Target, _ bool) ProviderOutcome {
 			switch target.DisplayName {
-			case "Costco":
+			case "Costco (default)":
 				return ProviderOutcome{Status: StatusOK, Detail: "valid · token expires in 59m"}
 			case "Amazon (personal)":
 				return ProviderOutcome{Status: StatusOK, Detail: "valid"}
@@ -96,7 +96,7 @@ func TestRun_FullDeterministicOrderSummaryAndSharedMonarchCall(t *testing.T) {
 		"Storage",
 		"Monarch",
 		"Categorizer",
-		"Costco",
+		"Costco (default)",
 		"Walmart",
 		"Amazon (personal)",
 		"Amazon (wife)",
@@ -204,7 +204,7 @@ func TestRun_TimeoutAndExplicitUnconfiguredProviderFail(t *testing.T) {
 	started := time.Now()
 	blockingReport, err := Run(context.Background(), &config.Config{}, Deps{
 		Discover: func(_ *config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}}, nil
 		},
 		CheckProvider: func(_ context.Context, _ *config.Config, _ targets.Target, _ bool) ProviderOutcome {
 			<-blockCh // ignores ctx

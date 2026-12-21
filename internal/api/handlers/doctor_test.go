@@ -57,7 +57,7 @@ func TestDoctorHandler_Get(t *testing.T) {
 		for _, query := range []string{
 			"?offline=maybe",
 			"?providers=unknownstore",
-			"?exclude=costco:acct",
+			"?exclude=walmart:acct",
 			"?timeout=0",
 			"?timeout=-5s",
 			"?timeout=-2",

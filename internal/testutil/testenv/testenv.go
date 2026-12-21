@@ -60,6 +60,7 @@ var unsetVars = []string{
 	"AGY_CLI_MODEL",
 	"AMAZON_ACCOUNT_NAME",
 	"TARGET_ACCOUNT_NAME",
+	"COSTCO_ACCOUNT_NAME",
 	"COSTCO_EMAIL",
 	"ITEMIZE_TELEMETRY_DEV", // unset, dev builds send no telemetry
 }

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/application/flowtrack"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/google/uuid"
 )
 
@@ -40,6 +41,7 @@ var (
 	ErrPasteUnsupported   = errors.New("target does not support -paste")
 	ErrAccountUnsupported = errors.New("target does not support -account")
 	ErrAccountRequired    = errors.New("target requires -account")
+	ErrInvalidAccountName = targets.ErrInvalidAccountName
 	ErrNotConnected       = errors.New("target is not connected")
 )
 

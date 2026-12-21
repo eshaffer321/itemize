@@ -207,12 +207,15 @@ func (c WalmartConfig) IsEnabled() bool {
 
 // CostcoConfig holds Costco-specific settings
 type CostcoConfig struct {
-	Enabled         *bool  `yaml:"enabled"`
-	LookbackDays    int    `yaml:"lookback_days"`
-	MaxOrders       int    `yaml:"max_orders"`
-	Email           string `yaml:"email"`
-	WarehouseNumber string `yaml:"warehouse_number"`
-	Owner           string `yaml:"owner,omitempty"`
+	Enabled         *bool             `yaml:"enabled"`
+	LookbackDays    int               `yaml:"lookback_days"`
+	MaxOrders       int               `yaml:"max_orders"`
+	Email           string            `yaml:"email"`
+	WarehouseNumber string            `yaml:"warehouse_number"`
+	AccountName     string            `yaml:"account_name"`             // Single-account default (optional)
+	Accounts        []string          `yaml:"accounts"`                 // Explicit multi-account list for itemize sync / doctor (optional)
+	Owner           string            `yaml:"owner,omitempty"`          // Optional default Monarch owner for Costco orders
+	AccountOwners   map[string]string `yaml:"account_owners,omitempty"` // Optional per-account Monarch owner mapping
 }
 
 // IsEnabled reports whether Costco is enabled, defaulting to true when omitted.
@@ -472,6 +475,7 @@ func LoadFromEnv() *Config {
 				Enabled:      boolPtr(true),
 				LookbackDays: getEnvInt("COSTCO_LOOKBACK_DAYS", 14),
 				MaxOrders:    getEnvInt("COSTCO_MAX_ORDERS", 0),
+				AccountName:  getEnv("COSTCO_ACCOUNT_NAME", ""),
 			},
 			Amazon: AmazonConfig{
 				Enabled:      boolPtr(true),
@@ -520,7 +524,7 @@ func LoadOrEnv() *Config {
 // MONARCH_COOKIE, MONARCH_SYNC_TAG, MONARCH_SYNC_TAG_COLOR,
 // MONARCH_REVIEW_LOW_CONFIDENCE, MONARCH_INCLUDE_ORDER_LINKS, ITEMIZE_API_TOKEN,
 // and ITEMIZE_API_ALLOWED_ORIGINS environment variables override config.yaml values.
-// HOMEDEPOT_COOKIE_FILE applies only when config.yaml sets no Home Depot cookie_file.
+// HOMEDEPOT_COOKIE_FILE and COSTCO_ACCOUNT_NAME apply only when config.yaml sets no value.
 // If path exists on disk but fails to parse, LoadWarning is recorded on the
 // returned Config instead of silently hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
@@ -603,6 +607,9 @@ func LoadOrEnv_WithPath(path string) *Config {
 		}
 		if cfg.Providers.HomeDepot.CookieFile == "" {
 			cfg.Providers.HomeDepot.CookieFile = strings.TrimSpace(os.Getenv("HOMEDEPOT_COOKIE_FILE"))
+		}
+		if strings.TrimSpace(cfg.Providers.Costco.AccountName) == "" {
+			cfg.Providers.Costco.AccountName = strings.TrimSpace(os.Getenv("COSTCO_ACCOUNT_NAME"))
 		}
 		mergeDefaultOwnersOverlay(cfg)
 		applyServerEnvOverrides(cfg)
@@ -786,7 +793,7 @@ type OwnerConfigEntry struct {
 }
 
 // ConfiguredAccountName returns the trimmed default account_name configured for
-// provider ("amazon" or "target"), or "" when unset.
+// provider ("amazon", "target", or "costco"), or "" when unset.
 func ConfiguredAccountName(cfg *Config, provider string) string {
 	if cfg == nil {
 		return ""
@@ -796,6 +803,8 @@ func ConfiguredAccountName(cfg *Config, provider string) string {
 		return strings.TrimSpace(cfg.Providers.Amazon.AccountName)
 	case "target":
 		return strings.TrimSpace(cfg.Providers.Target.AccountName)
+	case "costco":
+		return strings.TrimSpace(cfg.Providers.Costco.AccountName)
 	default:
 		return ""
 	}
@@ -806,6 +815,8 @@ func ConfiguredAccountName(cfg *Config, provider string) string {
 //
 // For amazon, empty account falls back to cfg.Providers.Amazon.AccountName, or ""
 // (preserving ~/.amazon-go/cookies.json / CookieFile distinct from "default").
+// For costco, empty account falls back to cfg.Providers.Costco.AccountName, or ""
+// (preserving legacy ~/.costco/{config,tokens}.json distinct from "default").
 // For target, empty account falls back to cfg.Providers.Target.AccountName, or "default".
 // Other providers return strings.TrimSpace(account) verbatim.
 func ResolveDefaultAccount(cfg *Config, provider, account string) string {
@@ -816,6 +827,8 @@ func ResolveDefaultAccount(cfg *Config, provider, account string) string {
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
 		return ConfiguredAccountName(cfg, "amazon")
+	case "costco":
+		return ConfiguredAccountName(cfg, "costco")
 	case "target":
 		if cfgAcct := ConfiguredAccountName(cfg, "target"); cfgAcct != "" {
 			return cfgAcct
@@ -836,39 +849,67 @@ func (c *Config) ResolveOwner(provider, account string) string {
 	acct := strings.TrimSpace(account)
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
-		lookupAcct := ResolveDefaultAccount(c, "amazon", acct)
-		if lookupAcct == "" {
-			lookupAcct = "default"
-		}
-		if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[lookupAcct]); v != "" {
-			return v
-		}
-		if lookupAcct == "default" {
-			if v := strings.TrimSpace(c.Providers.Amazon.AccountOwners[""]); v != "" {
-				return v
-			}
-		}
-		return strings.TrimSpace(c.Providers.Amazon.Owner)
+		return resolveAccountOwner(c.Providers.Amazon.AccountOwners, c.Providers.Amazon.Owner, ResolveDefaultAccount(c, "amazon", acct), true)
 	case "target":
-		lookupAcct := ResolveDefaultAccount(c, "target", acct)
-		if v := strings.TrimSpace(c.Providers.Target.AccountOwners[lookupAcct]); v != "" {
-			return v
-		}
-		if lookupAcct == "default" {
-			if v := strings.TrimSpace(c.Providers.Target.AccountOwners[""]); v != "" {
-				return v
-			}
-		}
-		return strings.TrimSpace(c.Providers.Target.Owner)
+		return resolveAccountOwner(c.Providers.Target.AccountOwners, c.Providers.Target.Owner, ResolveDefaultAccount(c, "target", acct), true)
 	case "walmart":
 		return strings.TrimSpace(c.Providers.Walmart.Owner)
 	case "costco":
-		return strings.TrimSpace(c.Providers.Costco.Owner)
+		return resolveAccountOwner(c.Providers.Costco.AccountOwners, c.Providers.Costco.Owner, ResolveDefaultAccount(c, "costco", acct), false)
 	case "homedepot":
 		return strings.TrimSpace(c.Providers.HomeDepot.Owner)
 	default:
 		return ""
 	}
+}
+
+// ResolveTargetOwner resolves the configured household owner for an already-
+// resolved target. Unlike ResolveOwner, it never substitutes AccountName when
+// account is empty, and when distinctLegacy is true (provider-level target or
+// legacy ~/.costco/ coexisting with named ~/.costco/accounts/default/) it
+// returns only the provider-level fallback owner so legacy orders stay distinct
+// from per-account mappings (including "default").
+func (c *Config) ResolveTargetOwner(provider, account string, distinctLegacy bool) string {
+	if c == nil {
+		return ""
+	}
+	acct := strings.TrimSpace(account)
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "amazon":
+		return resolveTargetAccountOwner(c.Providers.Amazon.AccountOwners, c.Providers.Amazon.Owner, acct, distinctLegacy, true)
+	case "target":
+		return resolveTargetAccountOwner(c.Providers.Target.AccountOwners, c.Providers.Target.Owner, acct, distinctLegacy, true)
+	case "costco":
+		return resolveTargetAccountOwner(c.Providers.Costco.AccountOwners, c.Providers.Costco.Owner, acct, distinctLegacy, false)
+	case "walmart":
+		return strings.TrimSpace(c.Providers.Walmart.Owner)
+	case "homedepot":
+		return strings.TrimSpace(c.Providers.HomeDepot.Owner)
+	default:
+		return ""
+	}
+}
+
+func resolveTargetAccountOwner(accountOwners map[string]string, fallbackOwner, acct string, distinctLegacy, allowBlankAlias bool) string {
+	if distinctLegacy && acct == "" {
+		return strings.TrimSpace(fallbackOwner)
+	}
+	return resolveAccountOwner(accountOwners, fallbackOwner, acct, allowBlankAlias)
+}
+
+func resolveAccountOwner(accountOwners map[string]string, fallbackOwner, lookupAcct string, allowBlankAlias bool) string {
+	if lookupAcct == "" {
+		lookupAcct = "default"
+	}
+	if v := strings.TrimSpace(accountOwners[lookupAcct]); v != "" {
+		return v
+	}
+	if allowBlankAlias && lookupAcct == "default" {
+		if v := strings.TrimSpace(accountOwners[""]); v != "" {
+			return v
+		}
+	}
+	return strings.TrimSpace(fallbackOwner)
 }
 
 // ConfiguredOwners returns all non-empty provider and per-account owner mappings
@@ -881,17 +922,18 @@ func (c *Config) ConfiguredOwners() []OwnerConfigEntry {
 	if owner := strings.TrimSpace(c.Providers.Costco.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "costco", Owner: owner})
 	}
+	entries = appendSortedAccountOwners(entries, "costco", c.Providers.Costco.AccountOwners, false)
 	if owner := strings.TrimSpace(c.Providers.Walmart.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "walmart", Owner: owner})
 	}
 	if owner := strings.TrimSpace(c.Providers.Amazon.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "amazon", Owner: owner})
 	}
-	entries = appendSortedAccountOwners(entries, "amazon", c.Providers.Amazon.AccountOwners)
+	entries = appendSortedAccountOwners(entries, "amazon", c.Providers.Amazon.AccountOwners, true)
 	if owner := strings.TrimSpace(c.Providers.Target.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "target", Owner: owner})
 	}
-	entries = appendSortedAccountOwners(entries, "target", c.Providers.Target.AccountOwners)
+	entries = appendSortedAccountOwners(entries, "target", c.Providers.Target.AccountOwners, true)
 	if owner := strings.TrimSpace(c.Providers.HomeDepot.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "homedepot", Owner: owner})
 	}
@@ -904,7 +946,7 @@ func (c *Config) HasAnyOwnerConfigured() bool {
 	return len(c.ConfiguredOwners()) > 0
 }
 
-func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owners map[string]string) []OwnerConfigEntry {
+func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owners map[string]string, aliasBlankToDefault bool) []OwnerConfigEntry {
 	if len(owners) == 0 {
 		return entries
 	}
@@ -930,10 +972,14 @@ func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owne
 		case acct != "" && k == acct:
 			rank = 3
 		case k == "":
-			acct = "default"
+			if aliasBlankToDefault {
+				acct = "default"
+			}
 			rank = 2
 		case acct == "":
-			acct = "default"
+			if aliasBlankToDefault {
+				acct = "default"
+			}
 		}
 		if prev, ok := normalized[acct]; !ok || rank > prev.rank {
 			normalized[acct] = rankedOwner{owner: val, rank: rank}

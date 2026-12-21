@@ -115,7 +115,7 @@ func TestNewCostcoProviderWithLogger_MissingSavedConfigReturnsNotConfigured(t *t
 	t.Setenv("COSTCO_EMAIL", "")
 	t.Setenv("COSTCO_WAREHOUSE", "")
 
-	provider, err := NewCostcoProviderWithLogger(&config.Config{}, nil)
+	provider, err := NewCostcoProviderWithLogger(&config.Config{}, nil, "")
 
 	require.Error(t, err)
 	assert.Nil(t, provider)
@@ -129,7 +129,7 @@ func TestNewCostcoProviderWithLogger_EmailAloneIsNotConfigured(t *testing.T) {
 	cfg.Providers.Costco.Email = "member@example.com"
 	cfg.Providers.Costco.WarehouseNumber = "847"
 
-	provider, err := NewCostcoProviderWithLogger(cfg, nil)
+	provider, err := NewCostcoProviderWithLogger(cfg, nil, "")
 
 	assert.ErrorIs(t, err, ErrProviderNotConfigured)
 	assert.Nil(t, provider)
@@ -164,13 +164,13 @@ func TestHasWalmartAndAmazonAndCostcoCredentials(t *testing.T) {
 	hasWalmart, _ = HasWalmartCredentials()
 	assert.True(t, hasWalmart)
 
-	hasCostco, detail := HasCostcoCredentials(&config.Config{})
+	hasCostco, detail := HasCostcoCredentials(&config.Config{}, "")
 	assert.False(t, hasCostco)
 	assert.Contains(t, detail, "not found")
 
 	cfgWithCostco := &config.Config{}
 	cfgWithCostco.Providers.Costco.Email = "member@example.com"
-	hasCostco, _ = HasCostcoCredentials(cfgWithCostco)
+	hasCostco, _ = HasCostcoCredentials(cfgWithCostco, "")
 	assert.False(t, hasCostco)
 
 	hasAmazon, detail := HasAmazonCredentials(&config.Config{}, "wife")
@@ -625,7 +625,7 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 			},
 			RunTarget: func(_ context.Context, target targets.Target, _ *sync.TransactionClaims) (*sync.Result, error) {
 				assert.Equal(t, targets.ProviderCostco, target.Provider)
-				_, provErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+				_, provErr := NewCostcoProviderWithLogger(&config.Config{}, nil, target.Account)
 				return nil, provErr
 			},
 		}, io.Discard)
@@ -643,15 +643,15 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		require.NoError(t, os.MkdirAll(cfgPath, 0o700))
 
 		wantCfgDisplay := filepath.Join("~", ".costco", "config.json")
-		hasBrokenCfg, brokenCfgDetail := HasCostcoCredentials(&config.Config{})
+		hasBrokenCfg, brokenCfgDetail := HasCostcoCredentials(&config.Config{}, "")
 		assert.True(t, hasBrokenCfg)
 		assert.Contains(t, brokenCfgDetail, "not a regular file")
 
-		cfgDoc := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+		cfgDoc := checkCostcoDoctor(t.Context(), &config.Config{}, targets.Target{Provider: targets.ProviderCostco}, true, nil)
 		assert.Equal(t, doctor.StatusFail, cfgDoc.Status)
 		assert.Equal(t, "remove or move "+wantCfgDisplay+" aside, then run 'itemize connect costco'", cfgDoc.Fix)
 
-		_, cfgProvErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+		_, cfgProvErr := NewCostcoProviderWithLogger(&config.Config{}, nil, "")
 		require.ErrorIs(t, cfgProvErr, connectadapter.ErrCostcoConfigNonRegular)
 		cfgClassified := classifyCLIError(cfgProvErr, targets.ProviderCostco, "", "", "sync")
 		require.NotNil(t, cfgClassified)
@@ -661,14 +661,14 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		// Zero-byte tokens.json behaves consistently as empty/unconfigured (matching Connector.Status and Walmart).
 		require.NoError(t, os.Remove(cfgPath))
 		require.NoError(t, os.WriteFile(tokenPath, nil, 0o600))
-		hasEmptyTok, emptyTokDetail := HasCostcoCredentials(&config.Config{})
+		hasEmptyTok, emptyTokDetail := HasCostcoCredentials(&config.Config{}, "")
 		assert.False(t, hasEmptyTok)
 		assert.Contains(t, emptyTokDetail, "is empty")
 
-		_, emptyProvErr := NewCostcoProviderWithLogger(&config.Config{}, nil)
+		_, emptyProvErr := NewCostcoProviderWithLogger(&config.Config{}, nil, "")
 		require.ErrorIs(t, emptyProvErr, ErrProviderNotConfigured)
 
-		emptyDoc := checkCostcoDoctor(t.Context(), &config.Config{}, true, nil)
+		emptyDoc := checkCostcoDoctor(t.Context(), &config.Config{}, targets.Target{Provider: targets.ProviderCostco}, true, nil)
 		assert.Equal(t, doctor.StatusFail, emptyDoc.Status)
 		assert.Contains(t, emptyDoc.Detail, "is empty")
 		assert.Equal(t, "itemize connect costco", emptyDoc.Fix)
@@ -676,24 +676,24 @@ func TestRunDoctorCommand_WalmartBrokenCookiePathsFailLoudlyWithFixHints(t *test
 		// Explicit config.yaml / COSTCO_WAREHOUSE takes precedence over a previously saved default warehouse in config.json.
 		require.NoError(t, os.WriteFile(tokenPath, []byte(`{"id_token":"a","refresh_token":"b"}`), 0o600))
 		require.NoError(t, os.WriteFile(cfgPath, []byte(`{"email":"member@example.com","warehouse_number":"847"}`), 0o600))
-		savedCfg, loadErr := InspectCostcoConfig()
+		savedCfg, loadErr := InspectCostcoConfig("")
 		require.NoError(t, loadErr)
 		cfgWithWarehouse := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{WarehouseNumber: "421"}}}
-		resolved := connectadapter.ResolveCostcoClientConfig(cfgWithWarehouse, savedCfg, nil)
+		resolved := connectadapter.ResolveCostcoClientConfig(cfgWithWarehouse, "", "", savedCfg, nil)
 		assert.Equal(t, "421", resolved.WarehouseNumber)
 
 		t.Setenv("COSTCO_WAREHOUSE", "555")
-		resolvedEnv := connectadapter.ResolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
+		resolvedEnv := connectadapter.ResolveCostcoClientConfig(&config.Config{}, "", "", savedCfg, nil)
 		assert.Equal(t, "555", resolvedEnv.WarehouseNumber)
 
 		t.Setenv("COSTCO_WAREHOUSE", "")
-		resolvedSaved := connectadapter.ResolveCostcoClientConfig(&config.Config{}, savedCfg, nil)
+		resolvedSaved := connectadapter.ResolveCostcoClientConfig(&config.Config{}, "", "", savedCfg, nil)
 		assert.Equal(t, "847", resolvedSaved.WarehouseNumber)
 
-		resolvedDefault := connectadapter.ResolveCostcoClientConfig(&config.Config{}, nil, nil)
+		resolvedDefault := connectadapter.ResolveCostcoClientConfig(&config.Config{}, "", "", nil, nil)
 		assert.Equal(t, "847", resolvedDefault.WarehouseNumber)
 
-		prov, provErr := NewCostcoProviderWithLogger(cfgWithWarehouse, nil)
+		prov, provErr := NewCostcoProviderWithLogger(cfgWithWarehouse, nil, "")
 		require.NoError(t, provErr)
 		require.NotNil(t, prov)
 	})
@@ -707,9 +707,9 @@ func TestCostcoEmailWithoutTokensIsNotConfigured(t *testing.T) {
 	require.NoError(t, os.MkdirAll(costcoDir, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(costcoDir, "config.json"), []byte(`{"email":"saved@example.com","warehouse_number":"421"}`), 0o600))
 
-	hasCredentials, _ := HasCostcoCredentials(cfg)
+	hasCredentials, _ := HasCostcoCredentials(cfg, "")
 	assert.False(t, hasCredentials)
-	provider, err := NewCostcoProviderWithLogger(cfg, nil)
+	provider, err := NewCostcoProviderWithLogger(cfg, nil, "")
 	assert.Nil(t, provider)
 	assert.ErrorIs(t, err, ErrProviderNotConfigured)
 }

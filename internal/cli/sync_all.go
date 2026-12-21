@@ -157,7 +157,7 @@ func RunMultiSyncCommand(
 				Clients: serviceClients,
 				Storage: store,
 				Logger:  syncLogger,
-				Account: target.DisplayAccount(),
+				Account: target.SyncAccount(),
 				DryRun:  flags.DryRun,
 				Force:   flags.Force,
 				Verbose: flags.Verbose,
@@ -323,11 +323,12 @@ func RunMultiSyncWithDeps(
 
 // newProviderForAccount constructs an OrderProvider for any supported retailer
 // using an already-resolved account string (preserving "" for legacy Amazon
-// cookies.json). Shared by both `itemize sync` and `itemize serve`.
+// cookies.json and legacy Costco ~/.costco/). Shared by both `itemize sync`
+// and `itemize serve`.
 func newProviderForAccount(ctx context.Context, cfg *config.Config, logger *slog.Logger, provider, account string) (providers.OrderProvider, error) {
 	switch provider {
 	case targets.ProviderCostco:
-		return NewCostcoProviderWithLogger(cfg, logger)
+		return NewCostcoProviderWithLogger(cfg, logger, account)
 	case targets.ProviderWalmart:
 		return NewWalmartProviderWithLogger(cfg, logger)
 	case targets.ProviderHomeDepot:

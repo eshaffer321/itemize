@@ -209,18 +209,19 @@ type CommandErrorJSONOutput struct {
 	Error     *StructuredError `json:"error"`
 }
 
-// AmazonAccountJSON represents one saved Amazon account in `-list-accounts -json`.
-type AmazonAccountJSON struct {
+// ProviderAccountJSON represents one saved provider account in `-list-accounts -json`.
+type ProviderAccountJSON struct {
 	Account string `json:"account"`
+	Legacy  bool   `json:"legacy,omitempty"`
 	Owner   string `json:"owner,omitempty"`
 }
 
-// AmazonListAccountsJSONOutput is the structured payload for `itemize amazon -list-accounts -json`.
-type AmazonListAccountsJSONOutput struct {
-	OK       bool                `json:"ok"`
-	Command  string              `json:"command"`
-	Action   string              `json:"action"`
-	Accounts []AmazonAccountJSON `json:"accounts"`
+// ProviderListAccountsJSONOutput is the structured payload for `<provider> -list-accounts -json`.
+type ProviderListAccountsJSONOutput struct {
+	OK       bool                  `json:"ok"`
+	Command  string                `json:"command"`
+	Action   string                `json:"action"`
+	Accounts []ProviderAccountJSON `json:"accounts"`
 }
 
 // HasJSONFlag scans args for -json / --json when no parsed FlagSet is available
@@ -573,8 +574,7 @@ func toStaleUnmatchedAlerts(items []staleUnmatchedItem) []StaleUnmatchedAlert {
 }
 
 func buildProviderSyncJSONOutput(
-	provider string,
-	account string,
+	target targets.Target,
 	owner string,
 	flags SyncFlags,
 	res *sync.Result,
@@ -582,6 +582,8 @@ func buildProviderSyncJSONOutput(
 	now time.Time,
 	duration time.Duration,
 ) (ProviderSyncJSONOutput, error) {
+	provider := target.Provider
+	account := target.Account
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -631,7 +633,7 @@ func buildProviderSyncJSONOutput(
 	var staleErr error
 	if repo != nil && flags.OrderID == "" {
 		var stale []staleUnmatchedItem
-		stale, staleErr = collectStaleUnmatched(repo, staleScopesForProvider(provider, account, flags.LookbackDays, true), now)
+		stale, staleErr = collectStaleUnmatched(repo, staleScopesForProvider(provider, account, flags.LookbackDays, !target.DistinctLegacy), now)
 		out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
 		if staleErr != nil {
 			wrapped := fmt.Errorf("list stale unmatched orders: %w", staleErr)
@@ -748,7 +750,7 @@ func buildMultiSyncJSONOutput(
 		if tr.Result != nil && tr.Result.FetchSummary.Owner != "" {
 			owner = tr.Result.FetchSummary.Owner
 		} else if cfg != nil {
-			owner = cfg.ResolveOwner(tr.Target.Provider, tr.Target.Account)
+			owner = cfg.ResolveTargetOwner(tr.Target.Provider, tr.Target.OwnerAccount(), tr.Target.DistinctLegacy)
 		}
 
 		tJSON := MultiSyncTargetJSON{

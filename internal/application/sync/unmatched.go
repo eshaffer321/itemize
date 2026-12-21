@@ -8,6 +8,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/domain/validator"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 )
@@ -127,7 +128,7 @@ func RetryDaysForAge(ageDays int) int {
 func FormatRetryCommand(provider, account string, days int) string {
 	p := strings.ToLower(strings.TrimSpace(provider))
 	acct := strings.TrimSpace(account)
-	if acct != "" && (p == "amazon" || p == "target") {
+	if acct != "" && targets.SupportsAccounts(p) {
 		return fmt.Sprintf("itemize %s -account %s -days %d", p, acct, days)
 	}
 	return fmt.Sprintf("itemize %s -days %d", p, days)

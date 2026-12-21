@@ -28,8 +28,10 @@ func cloneConfig(c *Config) *Config {
 	}
 	cp := *c
 	cp.baseOwners = nil
+	cp.Providers.Costco.Accounts = slices.Clone(c.Providers.Costco.Accounts)
 	cp.Providers.Amazon.Accounts = slices.Clone(c.Providers.Amazon.Accounts)
 	cp.Providers.Target.Accounts = slices.Clone(c.Providers.Target.Accounts)
+	cp.Providers.Costco.AccountOwners = maps.Clone(c.Providers.Costco.AccountOwners)
 	cp.Providers.Amazon.AccountOwners = maps.Clone(c.Providers.Amazon.AccountOwners)
 	cp.Providers.Target.AccountOwners = maps.Clone(c.Providers.Target.AccountOwners)
 	return &cp
@@ -121,6 +123,7 @@ func applyOwnersOverlay(cfg, overlay *Config) {
 	if v := strings.TrimSpace(overlay.Providers.HomeDepot.Owner); v != "" {
 		cfg.Providers.HomeDepot.Owner = v
 	}
+	cfg.Providers.Costco.AccountOwners = mergeOwnerMap(cfg.Providers.Costco.AccountOwners, overlay.Providers.Costco.AccountOwners)
 	cfg.Providers.Amazon.AccountOwners = mergeOwnerMap(cfg.Providers.Amazon.AccountOwners, overlay.Providers.Amazon.AccountOwners)
 	cfg.Providers.Target.AccountOwners = mergeOwnerMap(cfg.Providers.Target.AccountOwners, overlay.Providers.Target.AccountOwners)
 }
@@ -272,11 +275,11 @@ func applyOwnerUpdate(root *yaml.Node, u OwnerUpdate) error {
 	owner := strings.TrimSpace(u.Owner)
 
 	switch prov {
-	case "costco", "walmart", "homedepot":
+	case "walmart", "homedepot":
 		if acct != "" {
 			return fmt.Errorf("provider %q does not support per-account owners (%q)", prov, acct)
 		}
-	case "amazon", "target":
+	case "amazon", "target", "costco":
 	default:
 		return fmt.Errorf("unknown provider %q", u.Provider)
 	}
@@ -290,7 +293,7 @@ func applyOwnerUpdate(root *yaml.Node, u OwnerUpdate) error {
 		return err
 	}
 
-	if prov == "costco" || prov == "walmart" || prov == "homedepot" || acct == "" {
+	if prov == "walmart" || prov == "homedepot" || acct == "" {
 		if owner == "" {
 			deleteMappingKey(provMap, "owner")
 		} else {
@@ -305,7 +308,7 @@ func applyOwnerUpdate(root *yaml.Node, u OwnerUpdate) error {
 			return nil
 		}
 		deleteMappingKey(acctMap, acct)
-		if acct == "default" {
+		if acct == "default" && prov != "costco" {
 			deleteMappingKey(acctMap, "")
 		}
 		if len(acctMap.Content) == 0 {

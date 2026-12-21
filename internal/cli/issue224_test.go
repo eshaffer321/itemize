@@ -158,7 +158,8 @@ func TestIssue224SupportedCookieFiles(t *testing.T) {
 				called := false
 				r := newTestRouter(t, RouterDeps{
 					LoadConfig: func() *config.Config { return cfg },
-					RunProviderSync: func(_ context.Context, actual *config.Config, _ *slog.Logger, p, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+					RunProviderSync: func(_ context.Context, actual *config.Config, _ *slog.Logger, target targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+						p := target.Provider
 						called = true
 						want := value
 						if want == "" {
@@ -313,8 +314,8 @@ func TestReviewEmptyCookieOverridePreservesConfiguredPath(t *testing.T) {
 			cfg.Providers.Amazon.CookieFile = "amazon-original"
 			cfg.Providers.HomeDepot.CookieFile = "home-original"
 			expected := targets.FixCookieFile(cfg, provider)
-			r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }, RunProviderSync: func(_ context.Context, got *config.Config, _ *slog.Logger, p, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
-				assert.Equal(t, expected, targets.FixCookieFile(got, p))
+			r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }, RunProviderSync: func(_ context.Context, got *config.Config, _ *slog.Logger, target targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				assert.Equal(t, expected, targets.FixCookieFile(got, target.Provider))
 				return nil, nil
 			}})
 			code, _, _ := runTestCLI(t, r, []string{provider, "-cookie-file="}, "")
@@ -387,7 +388,7 @@ func TestReviewProviderCookieErrorContext(t *testing.T) {
 			cfg := &config.Config{}
 			cfg.Providers.Amazon.CookieFile = tc.amazonCookie
 			cfg.Providers.HomeDepot.CookieFile = tc.hdCookie
-			r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }, RunProviderSync: func(context.Context, *config.Config, *slog.Logger, string, string, SyncFlags, io.Reader, io.Writer) (*sync.Result, error) {
+			r := newTestRouter(t, RouterDeps{LoadConfig: func() *config.Config { return cfg }, RunProviderSync: func(context.Context, *config.Config, *slog.Logger, targets.Target, SyncFlags, io.Reader, io.Writer) (*sync.Result, error) {
 				return nil, errors.New("401 unauthorized")
 			}})
 			_, out, _ := runTestCLI(t, r, []string{tc.provider, "-json"}, "")

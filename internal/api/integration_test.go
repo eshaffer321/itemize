@@ -1018,8 +1018,10 @@ func TestAPI_Integration_StatusDoctorProvidersCategories(t *testing.T) {
 	}
 	discover := func(*config.Config) (targets.Discovery, error) {
 		return targets.Discovery{
-			HasCostco:    true,
-			CostcoDetail: filepath.Join(fakeHome, ".costco", "tokens.json"),
+			CostcoAccounts: []string{""},
+			CostcoAccountHas: func(string) (bool, string) {
+				return true, filepath.Join(fakeHome, ".costco", "tokens.json")
+			},
 		}, nil
 	}
 	docDeps := doctor.Deps{
@@ -2479,7 +2481,7 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 		},
 	}, service.WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
 		return targets.Discovery{
-			HasCostco:      true,
+			CostcoAccounts: []string{""},
 			HasWalmart:     true,
 			AmazonAccounts: []string{"personal", "wife"},
 		}, nil
@@ -3169,7 +3171,7 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 		}
 		discover := func(*config.Config) (targets.Discovery, error) {
 			return targets.Discovery{
-				HasCostco:      true,
+				CostcoAccounts: []string{""},
 				AmazonAccounts: []string{"wife"},
 			}, nil
 		}
@@ -3196,7 +3198,7 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 				},
 			},
 			service.WithTargetDiscoverer(discover),
-			service.WithOwnerResolver(ownersSvc.ResolveOwner),
+			service.WithOwnerResolver(ownersSvc.ResolveTargetOwner),
 		)
 
 		srv := api.NewServer(
@@ -3267,7 +3269,7 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 						errCh <- errors.New("unexpected GET /api/owners status: " + strconv.Itoa(resp.StatusCode))
 						return
 					}
-					if ownersSvc.ResolveOwner("costco", "") != "Shared" {
+					if ownersSvc.ResolveTargetOwner("costco", "", true) != "Shared" {
 						errCh <- errors.New("lost costco owner during concurrent updates")
 						return
 					}

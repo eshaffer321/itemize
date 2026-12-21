@@ -433,7 +433,7 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 		}
 		cfg.Providers.Target.AccountName = "wife"
 
-		_, err := defaultRunProviderSync(context.Background(), cfg, slog.Default(), "target", "", SyncFlags{DryRun: true}, bytes.NewReader(nil), io.Discard)
+		_, err := defaultRunProviderSync(context.Background(), cfg, slog.Default(), targets.Target{Provider: "target"}, SyncFlags{DryRun: true}, bytes.NewReader(nil), io.Discard)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "session-wife.json")
 	})
@@ -498,7 +498,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 					return doctor.LLMStatus{}, clients.ErrNoLLMConfigured
 				},
 				Discover: func(_ *config.Config) (targets.Discovery, error) {
-					return targets.Discovery{HasCostco: true}, nil
+					return targets.Discovery{CostcoAccounts: []string{""}}, nil
 				},
 				CheckProvider: func(_ context.Context, _ *config.Config, _ targets.Target, _ bool) doctor.ProviderOutcome {
 					return doctor.ProviderOutcome{Status: doctor.StatusOK, Detail: "tokens present"}
@@ -506,7 +506,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 			}
 		},
 		discoverTargets: func(_ *config.Config) (targets.Discovery, error) {
-			return targets.Discovery{HasCostco: true}, nil
+			return targets.Discovery{CostcoAccounts: []string{""}}, nil
 		},
 		shutdownTimeout: 2 * time.Second,
 	}

@@ -83,7 +83,7 @@ func TestProvidersHandler_List(t *testing.T) {
 		}
 
 		disc := targets.Discovery{
-			HasCostco:      true,
+			CostcoAccounts: []string{""},
 			HasWalmart:     true, // creds exist on disk even though disabled in config
 			AmazonAccounts: []string{"default"},
 			AmazonAccountHas: func(acct string) (bool, string) {
@@ -109,7 +109,7 @@ func TestProvidersHandler_List(t *testing.T) {
 		// Canonical targets.AllProviders order: costco, walmart, amazon (2 accounts), target, homedepot.
 		assert.Equal(t, "costco", resp.Providers[0].Provider)
 		assert.Equal(t, "costco", resp.Providers[0].Target)
-		assert.False(t, resp.Providers[0].SupportsAccounts)
+		assert.True(t, resp.Providers[0].SupportsAccounts)
 		assert.True(t, resp.Providers[0].Enabled)
 		assert.True(t, resp.Providers[0].Configured)
 		assert.Equal(t, "configured", resp.Providers[0].Status)
@@ -166,11 +166,14 @@ func TestProvidersHandler_List(t *testing.T) {
 		amzCookie := filepath.Join(fakeHome, ".amazon-go", "cookies.json")
 		cfg := &config.Config{
 			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{Accounts: []string{"partner"}},
 				Amazon: config.AmazonConfig{CookieFile: amzCookie},
 			},
 		}
 		disc := targets.Discovery{
-			CostcoDetail:  filepath.Join(fakeHome, ".costco", "tokens.json") + " unreadable: refresh_token=rt_secret123",
+			CostcoAccountHas: func(string) (bool, string) {
+				return false, filepath.Join(fakeHome, ".costco", "accounts", "partner", "tokens.json") + " unreadable: refresh_token=rt_secret123"
+			},
 			WalmartDetail: filepath.Join(fakeHome, ".walmart-api", "cookies.json") + " missing session_id=wmsecret456",
 			AmazonAccountHas: func(string) (bool, string) {
 				return false, amzCookie + " not found"
@@ -213,7 +216,7 @@ func TestProvidersHandler_List(t *testing.T) {
 			},
 		}
 		disc := targets.Discovery{
-			HasCostco:      true,
+			CostcoAccounts: []string{""},
 			HasWalmart:     false,
 			AmazonAccounts: []string{"wife"},
 			AmazonAccountHas: func(string) (bool, string) {
@@ -239,6 +242,36 @@ func TestProvidersHandler_List(t *testing.T) {
 			assert.False(t, resp.Providers[i].Enabled)
 			assert.Equal(t, want, resp.Providers[i].Configured, "provider=%s", resp.Providers[i].Provider)
 		}
+	})
+
+	t.Run("disabled multi-account provider resolves owner using configured default account_name", func(t *testing.T) {
+		disabled := false
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Amazon: config.AmazonConfig{
+					Enabled:       &disabled,
+					AccountName:   "wife",
+					AccountOwners: map[string]string{"default": "Erick", "wife": "Jane"},
+				},
+			},
+		}
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return targets.Discovery{}, nil }, nil)
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		var amazonEntry *dto.ProviderTargetResponse
+		for i := range resp.Providers {
+			if resp.Providers[i].Provider == targets.ProviderAmazon {
+				amazonEntry = &resp.Providers[i]
+				break
+			}
+		}
+		require.NotNil(t, amazonEntry)
+		assert.Equal(t, "disabled", amazonEntry.Status)
+		assert.Equal(t, "Jane", amazonEntry.Owner)
 	})
 
 	t.Run("effectiveCfg overrides static config owners", func(t *testing.T) {
@@ -294,5 +327,36 @@ func TestProvidersHandler_List(t *testing.T) {
 			}
 		}
 		assert.Equal(t, "StaticOwner", walmartOwner)
+	})
+
+	t.Run("legacy unnamed Costco target resolves default owner even when AccountName is set", func(t *testing.T) {
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{
+					AccountName: "partner",
+					Accounts:    []string{"default", "partner"},
+					AccountOwners: map[string]string{
+						"default": "Erick",
+						"partner": "Jane",
+					},
+				},
+			},
+		}
+		disc := targets.Discovery{CostcoAccounts: []string{"", "partner"}}
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return disc, nil }, nil)
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		costcoOwners := make(map[string]string)
+		for _, p := range resp.Providers {
+			if p.Provider == targets.ProviderCostco {
+				costcoOwners[p.DisplayName] = p.Owner
+			}
+		}
+		assert.Equal(t, "Erick", costcoOwners["Costco (default)"])
+		assert.Equal(t, "Jane", costcoOwners["Costco (partner)"])
 	})
 }
