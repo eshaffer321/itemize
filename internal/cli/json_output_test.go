@@ -99,7 +99,7 @@ func TestBuildProviderSyncJSONOutput(t *testing.T) {
 	}
 
 	flags := SyncFlags{DryRun: true, LookbackDays: 14, MaxOrders: 10, JSON: true}
-	out, err := buildProviderSyncJSONOutput("walmart", "", "", flags, res, repo, now, 1250*time.Millisecond)
+	out, err := buildProviderSyncJSONOutput(targets.Target{Provider: "walmart"}, "", flags, res, repo, now, 1250*time.Millisecond)
 	require.NoError(t, err)
 
 	assert.True(t, out.OK)
@@ -275,7 +275,7 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 		}
 		assert.Equal(t, ExitCodeAuth, exitCodeForProviderSync(res, "walmart"))
 
-		out, err := buildProviderSyncJSONOutput("walmart", "", "", SyncFlags{JSON: true}, res, nil, now, 0)
+		out, err := buildProviderSyncJSONOutput(targets.Target{Provider: "walmart"}, "", SyncFlags{JSON: true}, res, nil, now, 0)
 		require.NoError(t, err)
 		assert.False(t, out.OK)
 		require.Len(t, out.ActionRequired.AuthErrors, 1)
@@ -360,7 +360,7 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 
 	t.Run("stale unmatched query error propagates into JSON outputs", func(t *testing.T) {
 		errRepo := failingUnmatchedRepo{MockRepository: storage.NewMockRepository(), err: errors.New("sqlite disk i/o error")}
-		provOut, provErr := buildProviderSyncJSONOutput("walmart", "", "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, errRepo, now, 0)
+		provOut, provErr := buildProviderSyncJSONOutput(targets.Target{Provider: "walmart"}, "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, errRepo, now, 0)
 		require.Error(t, provErr)
 		assert.False(t, provOut.OK)
 		require.NotNil(t, provOut.Error)
@@ -454,13 +454,13 @@ func TestBuildMultiSyncJSONOutput_AndExitCodes(t *testing.T) {
 			Reason:     "no match",
 		}))
 
-		provOut, provErr := buildProviderSyncJSONOutput("amazon", "", "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, amzRepo, now, 0)
+		provOut, provErr := buildProviderSyncJSONOutput(targets.Target{Provider: "amazon"}, "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, amzRepo, now, 0)
 		require.NoError(t, provErr)
 		require.Len(t, provOut.ActionRequired.StaleUnmatched, 2)
 		assert.Equal(t, "AMZ-LEGACY-BLANK", provOut.ActionRequired.StaleUnmatched[0].OrderID)
 		assert.Equal(t, "AMZ-DEFAULT", provOut.ActionRequired.StaleUnmatched[1].OrderID)
 
-		wifeOut, wifeErr := buildProviderSyncJSONOutput("amazon", "wife", "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, amzRepo, now, 0)
+		wifeOut, wifeErr := buildProviderSyncJSONOutput(targets.Target{Provider: "amazon", Account: "wife"}, "", SyncFlags{LookbackDays: 14, JSON: true}, &sync.Result{ProcessedCount: 1}, amzRepo, now, 0)
 		require.NoError(t, wifeErr)
 		require.Len(t, wifeOut.ActionRequired.StaleUnmatched, 1)
 		assert.Equal(t, "AMZ-WIFE", wifeOut.ActionRequired.StaleUnmatched[0].OrderID)
@@ -607,7 +607,7 @@ func TestPartialFetchFailure_CostcoExitCodeAndJSON(t *testing.T) {
 		res := partialResult(errors.New("decode receipts: unexpected shape"))
 		assert.Equal(t, ExitCodeError, exitCodeForProviderSync(res, "costco"))
 
-		out, err := buildProviderSyncJSONOutput("costco", "", "", SyncFlags{JSON: true}, res, nil, now, 0)
+		out, err := buildProviderSyncJSONOutput(targets.Target{Provider: "costco"}, "", SyncFlags{JSON: true}, res, nil, now, 0)
 		require.NoError(t, err)
 		assert.False(t, out.OK, "a zero-order run with a partial failure must not look clean")
 		require.Len(t, out.Errors, 1)
@@ -629,7 +629,7 @@ func TestPartialFetchFailure_CostcoExitCodeAndJSON(t *testing.T) {
 		require.ErrorIs(t, res.Errors[0], costcogo.ErrAuth)
 		assert.Equal(t, ExitCodeAuth, exitCodeForProviderSync(res, "costco"))
 
-		out, err := buildProviderSyncJSONOutput("costco", "", "", SyncFlags{JSON: true}, res, nil, now, 0)
+		out, err := buildProviderSyncJSONOutput(targets.Target{Provider: "costco"}, "", SyncFlags{JSON: true}, res, nil, now, 0)
 		require.NoError(t, err)
 		assert.False(t, out.OK)
 		require.Len(t, out.ActionRequired.AuthErrors, 1)

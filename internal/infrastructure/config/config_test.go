@@ -28,6 +28,7 @@ func TestLoadFromYAML(t *testing.T) {
 
 	t.Setenv("AGY_CLI_BINARY", "/opt/bin/agy-test")
 	t.Setenv("AGY_CLI_MODEL", "gemini-4-test")
+	t.Setenv("COSTCO_ACCOUNT_NAME", "partner")
 
 	cfg, err := Load(configPath)
 	require.NoError(t, err)
@@ -38,6 +39,7 @@ func TestLoadFromYAML(t *testing.T) {
 	assert.Equal(t, "claude-haiku-4-5", cfg.Anthropic.Model)
 	assert.Equal(t, "/opt/bin/agy-test", cfg.AgyCLI.Binary)
 	assert.Equal(t, "gemini-4-test", cfg.AgyCLI.Model)
+	assert.Equal(t, "partner", cfg.Providers.Costco.AccountName)
 	assert.Equal(t, "#4A90D9", cfg.Monarch.SyncTagColor)
 	assert.True(t, cfg.Monarch.IsReviewLowConfidenceEnabled())
 	assert.True(t, cfg.Monarch.IsIncludeOrderLinksEnabled())
@@ -50,6 +52,12 @@ func TestLoadFromYAML(t *testing.T) {
 	assert.Equal(t, "info", cfg.Observability.Logging.Level)
 	assert.Equal(t, "json", cfg.Observability.Logging.Format)
 	assert.Equal(t, "monarch_sync.log", cfg.Observability.Logging.FilePath)
+
+	// Unset/empty COSTCO_ACCOUNT_NAME expands to empty so legacy ~/.costco/ remains default.
+	t.Setenv("COSTCO_ACCOUNT_NAME", "")
+	cfgEmptyAcct, err := Load(configPath)
+	require.NoError(t, err)
+	assert.Equal(t, "", cfgEmptyAcct.Providers.Costco.AccountName)
 }
 
 func TestLoadFromEnv(t *testing.T) {
@@ -1036,16 +1044,40 @@ func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
 	assert.Equal(t, "Jane", noDefaultName.ResolveOwner("costco", "partner"))
 	assert.Equal(t, "Shared", noDefaultName.ResolveOwner("costco", "other"))
 
-	// Legacy empty key in AccountOwners also resolves for both "" and "default".
-	legacyKeyCfg := &Config{
+	// Costco never aliases AccountOwners[""] to named "default": named "default"
+	// falls back to Costco.Owner, and ConfiguredOwners keeps "" and "default" distinct
+	// (while Amazon retains legacy "" -> "default" aliasing).
+	blankKeyCfg := &Config{
 		Providers: ProvidersConfig{
 			Costco: CostcoConfig{
-				AccountOwners: map[string]string{"": "LegacyOwner"},
+				Owner:         "Shared",
+				AccountOwners: map[string]string{"": "BlankKeyOwner"},
+			},
+			Amazon: AmazonConfig{
+				AccountOwners: map[string]string{"": "AmazonLegacy"},
 			},
 		},
 	}
-	assert.Equal(t, "LegacyOwner", legacyKeyCfg.ResolveOwner("costco", ""))
-	assert.Equal(t, "LegacyOwner", legacyKeyCfg.ResolveOwner("costco", "default"))
+	assert.Equal(t, "Shared", blankKeyCfg.ResolveOwner("costco", ""))
+	assert.Equal(t, "Shared", blankKeyCfg.ResolveOwner("costco", "default"))
+	assert.Equal(t, "Shared", blankKeyCfg.ResolveTargetOwner("costco", "default", false))
+	assert.Equal(t, "AmazonLegacy", blankKeyCfg.ResolveOwner("amazon", "default"))
+	assert.Equal(t, []OwnerConfigEntry{
+		{Provider: "costco", Owner: "Shared"},
+		{Provider: "costco", Account: "", Owner: "BlankKeyOwner"},
+		{Provider: "amazon", Account: "default", Owner: "AmazonLegacy"},
+	}, blankKeyCfg.ConfiguredOwners())
+	bothKeysCfg := &Config{
+		Providers: ProvidersConfig{
+			Costco: CostcoConfig{
+				AccountOwners: map[string]string{"": "BlankKeyOwner", "default": "NamedDefault"},
+			},
+		},
+	}
+	assert.Equal(t, []OwnerConfigEntry{
+		{Provider: "costco", Account: "", Owner: "BlankKeyOwner"},
+		{Provider: "costco", Account: "default", Owner: "NamedDefault"},
+	}, bothKeysCfg.ConfiguredOwners())
 
 	// ConfiguredOwners emits provider fallback + sorted per-account owners.
 	assert.Equal(t, []OwnerConfigEntry{
@@ -1097,8 +1129,8 @@ func TestCostcoMultiAccountConfigAndOwners(t *testing.T) {
 	assert.Equal(t, "Jane", targetCfg.ResolveTargetOwner("costco", "default", false))
 	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("costco", "", true), "distinctLegacy falls back to provider owner, not AccountOwners[default]")
 	assert.Equal(t, "Shared", targetCfg.ResolveTargetOwner("costco", "partner", false))
-	targetCfg.Providers.Costco.AccountOwners[""] = "LegacyOnly"
-	assert.Equal(t, "LegacyOnly", targetCfg.ResolveTargetOwner("costco", "", true))
+	targetCfg.Providers.Costco.AccountOwners[""] = "BlankKeyOnly"
+	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("costco", "", true), "distinctLegacy uses Costco.Owner consistently even if blank AccountOwners key exists")
 	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("amazon", "default", false))
 	assert.Equal(t, "Shared", targetCfg.ResolveTargetOwner("target", "default", false))
 	assert.Equal(t, "Erick", targetCfg.ResolveTargetOwner("walmart", "", false))

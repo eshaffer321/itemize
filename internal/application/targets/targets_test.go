@@ -204,7 +204,8 @@ func TestResolve_CookieFileAndAccountNameAndDisplayAccount(t *testing.T) {
 	badCfg.Providers.Amazon.Accounts = []string{"wife.bak"}
 	_, _, err = Resolve(badCfg, Discovery{}, Filter{}, nil, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid amazon account name")
+	assert.ErrorIs(t, err, ErrInvalidAccountName)
+	assert.Contains(t, err.Error(), "invalid Amazon account name")
 }
 
 func TestResolve_HomeDepot(t *testing.T) {
@@ -559,7 +560,8 @@ func TestResolve_CostcoMultiAccount(t *testing.T) {
 		}
 		_, _, err = Resolve(badAccountsCfg, Discovery{}, Filter{}, nil, nil)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid costco account name")
+		assert.ErrorIs(t, err, ErrInvalidAccountName)
+		assert.Contains(t, err.Error(), "invalid Costco account name")
 
 		badNameCfg := &config.Config{
 			Providers: config.ProvidersConfig{
@@ -568,7 +570,66 @@ func TestResolve_CostcoMultiAccount(t *testing.T) {
 		}
 		_, _, err = Resolve(badNameCfg, Discovery{}, Filter{}, nil, nil)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid costco account name")
+		assert.ErrorIs(t, err, ErrInvalidAccountName)
+		assert.Contains(t, err.Error(), "invalid Costco account name")
+	})
+
+	t.Run("CostcoHasNamedDefault prevents aliasing past disconnected named default and isolates legacy", func(t *testing.T) {
+		disc := Discovery{
+			CostcoAccounts:        []string{""},
+			CostcoHasNamedDefault: true,
+		}
+
+		// Bare auto-discovery runs only legacy "" (not credential-less accounts/default),
+		// marks it DistinctLegacy, and prevents -exclude costco:default from hiding it.
+		runnable, _, err := Resolve(&config.Config{}, disc, Filter{}, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnable, 1)
+		assert.Equal(t, "", runnable[0].Account)
+		assert.True(t, runnable[0].DistinctLegacy)
+		assert.Equal(t, "Costco (~/.costco)", runnable[0].DisplayName)
+		assert.Equal(t, "", runnable[0].OwnerAccount())
+
+		exFilter, err := ParseFilter("", "costco:default", false)
+		require.NoError(t, err)
+		runnableEx, _, err := Resolve(&config.Config{}, disc, exFilter, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnableEx, 1)
+		assert.Equal(t, "", runnableEx[0].Account)
+		assert.True(t, runnableEx[0].DistinctLegacy)
+
+		// Explicit -providers costco:default must NOT alias to legacy "" when named default directory exists.
+		defFilter, err := ParseFilter("costco:default", "", false)
+		require.NoError(t, err)
+		runnableDef, _, err := Resolve(&config.Config{}, disc, defFilter, nil, nil)
+		require.NoError(t, err)
+		require.Len(t, runnableDef, 1)
+		assert.Equal(t, "default", runnableDef[0].Account)
+		assert.False(t, runnableDef[0].Configured)
+		assert.False(t, runnableDef[0].DistinctLegacy)
+
+		// ResolveSingleTarget matches Resolve for both legacy-only and coexisting named-default states.
+		singleLegacyOnly, err := ResolveSingleTarget(&config.Config{}, Discovery{CostcoAccounts: []string{""}}, ProviderCostco, "default")
+		require.NoError(t, err)
+		assert.Equal(t, "", singleLegacyOnly.Account)
+		assert.False(t, singleLegacyOnly.DistinctLegacy)
+
+		singleNamedDef, err := ResolveSingleTarget(&config.Config{}, disc, ProviderCostco, "default")
+		require.NoError(t, err)
+		assert.Equal(t, "default", singleNamedDef.Account)
+		assert.False(t, singleNamedDef.DistinctLegacy)
+
+		singleLegacyIsolated, err := ResolveSingleTarget(&config.Config{}, disc, ProviderCostco, "")
+		require.NoError(t, err)
+		assert.Equal(t, "", singleLegacyIsolated.Account)
+		assert.True(t, singleLegacyIsolated.DistinctLegacy)
+		assert.Equal(t, "Costco (~/.costco)", singleLegacyIsolated.DisplayName)
+		assert.Equal(t, "", singleLegacyIsolated.OwnerAccount())
+
+		_, err = ResolveSingleTarget(&config.Config{}, disc, ProviderWalmart, "wife")
+		require.Error(t, err)
+		_, err = ResolveSingleTarget(&config.Config{}, disc, ProviderCostco, "../evil")
+		require.ErrorIs(t, err, ErrInvalidAccountName)
 	})
 
 	t.Run("HasCredentials validates named Costco accounts via CostcoAccountHas", func(t *testing.T) {

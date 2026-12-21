@@ -221,7 +221,7 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 
 	t.Run("connect human output includes shadow warning and Amazon next step", func(t *testing.T) {
 		var buf bytes.Buffer
-		require.NoError(t, writeConnectSummary(&buf, &appconnect.ConnectionSummary{
+		require.NoError(t, writeConnectSummary(&buf, nil, &appconnect.ConnectionSummary{
 			Target:          "amazon",
 			Account:         "wife",
 			StorageBackend:  "file",
@@ -467,7 +467,7 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 
 		// Human summary formats cookie count and safe dry-run next step.
 		var sumBuf bytes.Buffer
-		require.NoError(t, writeConnectSummary(&sumBuf, &appconnect.ConnectionSummary{
+		require.NoError(t, writeConnectSummary(&sumBuf, nil, &appconnect.ConnectionSummary{
 			Target:          connectadapter.TargetWalmart,
 			StorageBackend:  "file",
 			StorageLocation: filepath.Join(home, ".walmart-api", "cookies.json"),
@@ -637,17 +637,35 @@ func TestConnectAndDisconnectCLI_JSONPurityCancellationZeroTelemetryAndUsage(t *
 		// Human summary formats verified Costco expiry and safe dry-run next step.
 		exp := time.Date(2026, 12, 15, 10, 30, 0, 0, time.UTC)
 		var sumBuf bytes.Buffer
-		require.NoError(t, writeConnectSummary(&sumBuf, &appconnect.ConnectionSummary{
+		costcoSummary := &appconnect.ConnectionSummary{
 			Target:          connectadapter.TargetCostco,
 			StorageBackend:  "file",
 			StorageLocation: filepath.Join(costcoDir, "tokens.json"),
 			ExpiresAt:       exp,
 			Details:         map[string]any{"warehouse": "847", "has_refresh_token": true},
-		}))
+		}
+		require.NoError(t, writeConnectSummary(&sumBuf, nil, costcoSummary))
 		assert.Contains(t, sumBuf.String(), "Connected costco [file:")
 		assert.Contains(t, sumBuf.String(), "Verified live Costco session (access token expires")
 		assert.Contains(t, sumBuf.String(), "refresh token saved")
 		assert.Contains(t, sumBuf.String(), "itemize costco -dry-run -days 14 -max 1")
+
+		// Legacy connect summary adapts when providers.costco.account_name points elsewhere.
+		cfgPartner := &config.Config{Providers: config.ProvidersConfig{Costco: config.CostcoConfig{AccountName: "partner"}}}
+		var partnerSumBuf bytes.Buffer
+		require.NoError(t, writeConnectSummary(&partnerSumBuf, cfgPartner, costcoSummary))
+		assert.Contains(t, partnerSumBuf.String(), `providers.costco.account_name is set to "partner"`)
+		assert.Contains(t, partnerSumBuf.String(), "itemize costco -account default -dry-run -days 14 -max 1")
+
+		// When named accounts/default/ also exists, guide the user to clear account_name rather than targeting named default.
+		namedDefDir := filepath.Join(costcoDir, "accounts", "default")
+		require.NoError(t, os.MkdirAll(namedDefDir, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "config.json"), []byte(`{"warehouse_number":"421"}`), 0o600))
+		var coexistSumBuf bytes.Buffer
+		require.NoError(t, writeConnectSummary(&coexistSumBuf, cfgPartner, costcoSummary))
+		assert.Contains(t, coexistSumBuf.String(), "clear providers.costco.account_name / COSTCO_ACCOUNT_NAME")
+		assert.NotContains(t, coexistSumBuf.String(), "-account default")
+		require.NoError(t, os.RemoveAll(filepath.Join(costcoDir, "accounts")))
 
 		// Disconnect removes ~/.costco/tokens.json and clears default config.json so HasCostcoCredentials flips false.
 		require.NoError(t, os.MkdirAll(costcoDir, 0o700))

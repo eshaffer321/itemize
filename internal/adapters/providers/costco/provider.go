@@ -87,7 +87,7 @@ func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
 		return nil, func() {}, lockErr
 	}
 
-	tokens, err := connectadapter.LoadCostcoTokens(tokenPath)
+	tokens, err := connectadapter.LoadCostcoTokens(tokenPath, p.account)
 	if err != nil {
 		lease.Release()
 		return nil, func() {}, err
@@ -98,7 +98,7 @@ func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
 		return nil, func() {}, fmt.Errorf("%w (%s); run '%s'", connectadapter.ErrCostcoTokenNotFound, tokenPath, fixCmd)
 	}
 
-	savedConfig, err := connectadapter.LoadCostcoConfig(configPath)
+	savedConfig, err := connectadapter.LoadCostcoConfig(configPath, p.account)
 	if err != nil {
 		lease.Release()
 		return nil, func() {}, fmt.Errorf("failed to load Costco config: %w", err)

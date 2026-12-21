@@ -849,13 +849,13 @@ func (c *Config) ResolveOwner(provider, account string) string {
 	acct := strings.TrimSpace(account)
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
-		return resolveAccountOwner(c.Providers.Amazon.AccountOwners, c.Providers.Amazon.Owner, ResolveDefaultAccount(c, "amazon", acct))
+		return resolveAccountOwner(c.Providers.Amazon.AccountOwners, c.Providers.Amazon.Owner, ResolveDefaultAccount(c, "amazon", acct), true)
 	case "target":
-		return resolveAccountOwner(c.Providers.Target.AccountOwners, c.Providers.Target.Owner, ResolveDefaultAccount(c, "target", acct))
+		return resolveAccountOwner(c.Providers.Target.AccountOwners, c.Providers.Target.Owner, ResolveDefaultAccount(c, "target", acct), true)
 	case "walmart":
 		return strings.TrimSpace(c.Providers.Walmart.Owner)
 	case "costco":
-		return resolveAccountOwner(c.Providers.Costco.AccountOwners, c.Providers.Costco.Owner, ResolveDefaultAccount(c, "costco", acct))
+		return resolveAccountOwner(c.Providers.Costco.AccountOwners, c.Providers.Costco.Owner, ResolveDefaultAccount(c, "costco", acct), false)
 	case "homedepot":
 		return strings.TrimSpace(c.Providers.HomeDepot.Owner)
 	default:
@@ -865,10 +865,10 @@ func (c *Config) ResolveOwner(provider, account string) string {
 
 // ResolveTargetOwner resolves the configured household owner for an already-
 // resolved target. Unlike ResolveOwner, it never substitutes AccountName when
-// account is empty, and when distinctLegacy is true (legacy ~/.costco/
-// coexisting with named ~/.costco/accounts/default/) it looks up only the
-// legacy "" key and provider fallback so legacy orders never inherit the named
-// "default" account's owner.
+// account is empty, and when distinctLegacy is true (provider-level target or
+// legacy ~/.costco/ coexisting with named ~/.costco/accounts/default/) it
+// returns only the provider-level fallback owner so legacy orders stay distinct
+// from per-account mappings (including "default").
 func (c *Config) ResolveTargetOwner(provider, account string, distinctLegacy bool) string {
 	if c == nil {
 		return ""
@@ -876,11 +876,11 @@ func (c *Config) ResolveTargetOwner(provider, account string, distinctLegacy boo
 	acct := strings.TrimSpace(account)
 	switch strings.ToLower(strings.TrimSpace(provider)) {
 	case "amazon":
-		return resolveTargetAccountOwner(c.Providers.Amazon.AccountOwners, c.Providers.Amazon.Owner, acct, distinctLegacy)
+		return resolveTargetAccountOwner(c.Providers.Amazon.AccountOwners, c.Providers.Amazon.Owner, acct, distinctLegacy, true)
 	case "target":
-		return resolveTargetAccountOwner(c.Providers.Target.AccountOwners, c.Providers.Target.Owner, acct, distinctLegacy)
+		return resolveTargetAccountOwner(c.Providers.Target.AccountOwners, c.Providers.Target.Owner, acct, distinctLegacy, true)
 	case "costco":
-		return resolveTargetAccountOwner(c.Providers.Costco.AccountOwners, c.Providers.Costco.Owner, acct, distinctLegacy)
+		return resolveTargetAccountOwner(c.Providers.Costco.AccountOwners, c.Providers.Costco.Owner, acct, distinctLegacy, false)
 	case "walmart":
 		return strings.TrimSpace(c.Providers.Walmart.Owner)
 	case "homedepot":
@@ -890,24 +890,21 @@ func (c *Config) ResolveTargetOwner(provider, account string, distinctLegacy boo
 	}
 }
 
-func resolveTargetAccountOwner(accountOwners map[string]string, fallbackOwner, acct string, distinctLegacy bool) string {
+func resolveTargetAccountOwner(accountOwners map[string]string, fallbackOwner, acct string, distinctLegacy, allowBlankAlias bool) string {
 	if distinctLegacy && acct == "" {
-		if v := strings.TrimSpace(accountOwners[""]); v != "" {
-			return v
-		}
 		return strings.TrimSpace(fallbackOwner)
 	}
-	return resolveAccountOwner(accountOwners, fallbackOwner, acct)
+	return resolveAccountOwner(accountOwners, fallbackOwner, acct, allowBlankAlias)
 }
 
-func resolveAccountOwner(accountOwners map[string]string, fallbackOwner, lookupAcct string) string {
+func resolveAccountOwner(accountOwners map[string]string, fallbackOwner, lookupAcct string, allowBlankAlias bool) string {
 	if lookupAcct == "" {
 		lookupAcct = "default"
 	}
 	if v := strings.TrimSpace(accountOwners[lookupAcct]); v != "" {
 		return v
 	}
-	if lookupAcct == "default" {
+	if allowBlankAlias && lookupAcct == "default" {
 		if v := strings.TrimSpace(accountOwners[""]); v != "" {
 			return v
 		}
@@ -925,18 +922,18 @@ func (c *Config) ConfiguredOwners() []OwnerConfigEntry {
 	if owner := strings.TrimSpace(c.Providers.Costco.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "costco", Owner: owner})
 	}
-	entries = appendSortedAccountOwners(entries, "costco", c.Providers.Costco.AccountOwners)
+	entries = appendSortedAccountOwners(entries, "costco", c.Providers.Costco.AccountOwners, false)
 	if owner := strings.TrimSpace(c.Providers.Walmart.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "walmart", Owner: owner})
 	}
 	if owner := strings.TrimSpace(c.Providers.Amazon.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "amazon", Owner: owner})
 	}
-	entries = appendSortedAccountOwners(entries, "amazon", c.Providers.Amazon.AccountOwners)
+	entries = appendSortedAccountOwners(entries, "amazon", c.Providers.Amazon.AccountOwners, true)
 	if owner := strings.TrimSpace(c.Providers.Target.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "target", Owner: owner})
 	}
-	entries = appendSortedAccountOwners(entries, "target", c.Providers.Target.AccountOwners)
+	entries = appendSortedAccountOwners(entries, "target", c.Providers.Target.AccountOwners, true)
 	if owner := strings.TrimSpace(c.Providers.HomeDepot.Owner); owner != "" {
 		entries = append(entries, OwnerConfigEntry{Provider: "homedepot", Owner: owner})
 	}
@@ -949,7 +946,7 @@ func (c *Config) HasAnyOwnerConfigured() bool {
 	return len(c.ConfiguredOwners()) > 0
 }
 
-func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owners map[string]string) []OwnerConfigEntry {
+func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owners map[string]string, aliasBlankToDefault bool) []OwnerConfigEntry {
 	if len(owners) == 0 {
 		return entries
 	}
@@ -975,10 +972,14 @@ func appendSortedAccountOwners(entries []OwnerConfigEntry, provider string, owne
 		case acct != "" && k == acct:
 			rank = 3
 		case k == "":
-			acct = "default"
+			if aliasBlankToDefault {
+				acct = "default"
+			}
 			rank = 2
 		case acct == "":
-			acct = "default"
+			if aliasBlankToDefault {
+				acct = "default"
+			}
 		}
 		if prev, ok := normalized[acct]; !ok || rank > prev.rank {
 			normalized[acct] = rankedOwner{owner: val, rank: rank}

@@ -96,8 +96,9 @@ func (h *ProvidersHandler) List(w http.ResponseWriter, _ *http.Request) {
 				detail = string(s.Reason)
 			}
 			lookbackDays, maxOrders := targets.ResolveLimits(cfg, s.Provider, nil, nil)
+			ownerAccount := config.ResolveDefaultAccount(cfg, s.Provider, s.Account)
 			entries = append(entries, buildProviderTarget(
-				cfg, s.Provider, s.Account, s.Account, false, s.DisplayName, statusStr,
+				cfg, s.Provider, s.Account, ownerAccount, false, s.DisplayName, statusStr,
 				configured, lookbackDays, maxOrders, detail, fixHint,
 			))
 		}

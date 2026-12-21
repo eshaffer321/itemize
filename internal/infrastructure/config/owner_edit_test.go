@@ -352,17 +352,20 @@ func TestUpdateOwnersInFile_ClearingDefaultAlsoRemovesLegacyBlankAccountKey(t *t
 	testenv.Isolate(t)
 	path := filepath.Join(t.TempDir(), "owners.yaml")
 
-	initial := "providers:\n  amazon:\n    account_owners:\n      \"\": \"MemberA\"\n      default: \"Shared\"\n"
+	initial := "providers:\n  amazon:\n    account_owners:\n      \"\": \"MemberA\"\n      default: \"Shared\"\n  costco:\n    account_owners:\n      \"\": \"CostcoBlank\"\n      default: \"MemberB\"\n"
 	require.NoError(t, os.WriteFile(path, []byte(initial), 0600))
 
 	merged, err := UpdateAndMergeOwnersInFile(&Config{}, path, []OwnerUpdate{
 		{Provider: "amazon", Account: "default", Owner: ""},
+		{Provider: "costco", Account: "default", Owner: ""},
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "", merged.ResolveOwner("amazon", ""))
 	assert.Equal(t, "", merged.ResolveOwner("amazon", "default"))
+	assert.Equal(t, "", merged.ResolveOwner("costco", "default"))
 
 	reloaded, err := Load(path)
 	require.NoError(t, err)
-	assert.Empty(t, reloaded.Providers.Amazon.AccountOwners)
+	assert.Empty(t, reloaded.Providers.Amazon.AccountOwners, "clearing amazon:default also removes legacy blank key")
+	assert.Equal(t, map[string]string{"": "CostcoBlank"}, reloaded.Providers.Costco.AccountOwners, "clearing costco:default must not delete an unrelated blank Costco key")
 }

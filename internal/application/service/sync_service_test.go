@@ -3332,3 +3332,131 @@ func (s *syncWriter) Write(p []byte) (int, error) {
 	defer s.mu.Unlock()
 	return s.w.Write(p)
 }
+
+func TestSyncService_StartSync_CostcoDiscoveryAndIsolation(t *testing.T) {
+	testenv.Isolate(t)
+
+	cfg := &config.Config{
+		Providers: config.ProvidersConfig{
+			Costco: config.CostcoConfig{
+				Owner:         "Erick",
+				AccountOwners: map[string]string{"default": "Jane"},
+			},
+		},
+	}
+
+	newClients := func() *clients.Clients {
+		httpClient := &http.Client{
+			Transport: serviceTestRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				bodyBytes, _ := io.ReadAll(r.Body)
+				body := string(bodyBytes)
+				var raw string
+				switch {
+				case strings.Contains(body, "myHousehold"):
+					raw = `{"data":{"myHousehold":{"id":"hh-1","name":"Test Household","users":[{"id":"u-1","name":"Erick","displayName":"Erick","email":"erick@example.com"},{"id":"u-2","name":"Jane","displayName":"Jane","email":"jane@example.com"}]}}}`
+				case strings.Contains(body, "categories") && !strings.Contains(body, "allTransactions"):
+					raw = `{"data":{"categories":[{"id":"cat-1","name":"Groceries","isDisabled":false,"group":{"id":"g-1","name":"Food","type":"expense"}}]}}`
+				default:
+					raw = `{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(raw)),
+				}, nil
+			}),
+		}
+		mClient, err := monarch.NewClient(&monarch.ClientOptions{
+			BaseURL:    "https://monarch.test",
+			Cookie:     "session_id=test",
+			HTTPClient: httpClient,
+		})
+		require.NoError(t, err)
+		return &clients.Clients{
+			Monarch:     mClient,
+			Categorizer: categorizer.NewCategorizerWithBackend(&concurrentClassifyBackend{}, categorizer.NewMemoryCache()),
+		}
+	}
+
+	t.Run("legacy-only aliases account default to empty at acceptance", func(t *testing.T) {
+		var gotAccount string
+		var gotOwner string
+		svc := NewSyncService(cfg, newClients(), storage.NewMockRepository(), testLogger(), map[string]ProviderFactory{
+			"costco": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccount = account
+				return &syncTestProvider{name: "costco", displayName: "Costco"}, nil
+			},
+		}, WithCostcoDiscoverer(func() ([]string, bool, error) {
+			return []string{""}, false, nil
+		}), WithOwnerResolver(func(provider, account string, distinctLegacy bool) string {
+			gotOwner = cfg.ResolveTargetOwner(provider, account, distinctLegacy)
+			return gotOwner
+		}))
+
+		jobID, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", Account: "default", DryRun: true})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			j, gErr := svc.GetSyncJob(jobID)
+			return gErr == nil && j.Status == StatusCompleted
+		}, 2*time.Second, 10*time.Millisecond)
+
+		job, err := svc.GetSyncJob(jobID)
+		require.NoError(t, err)
+		assert.Equal(t, "", job.Account)
+		assert.Equal(t, "", gotAccount)
+		assert.Equal(t, "Jane", gotOwner)
+	})
+
+	t.Run("disconnected named default isolates legacy owner and blocks default alias even if full target discovery fails", func(t *testing.T) {
+		var gotAccounts []string
+		var gotOwners []string
+		svc := NewSyncService(cfg, newClients(), storage.NewMockRepository(), testLogger(), map[string]ProviderFactory{
+			"costco": func(_ context.Context, _ *config.Config, account string, _ bool) (providers.OrderProvider, error) {
+				gotAccounts = append(gotAccounts, account)
+				return &syncTestProvider{name: "costco", displayName: "Costco"}, nil
+			},
+		}, WithTargetDiscoverer(func(*config.Config) (targets.Discovery, error) {
+			return targets.Discovery{}, errors.New("unrelated amazon dir unreadable")
+		}), WithCostcoDiscoverer(func() ([]string, bool, error) {
+			return []string{""}, true, nil
+		}), WithOwnerResolver(func(provider, account string, distinctLegacy bool) string {
+			o := cfg.ResolveTargetOwner(provider, account, distinctLegacy)
+			gotOwners = append(gotOwners, o)
+			return o
+		}))
+
+		// Legacy "" runs with DistinctLegacy=true -> Costco.Owner ("Erick"), unaffected by failing TargetDiscoverer.
+		jobID1, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", Account: "", DryRun: true})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			j, gErr := svc.GetSyncJob(jobID1)
+			return gErr == nil && j.Status == StatusCompleted
+		}, 2*time.Second, 10*time.Millisecond)
+
+		// Explicit "default" stays "default" (does not alias to legacy "") and resolves AccountOwners["default"].
+		jobID2, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", Account: "default", DryRun: true})
+		require.NoError(t, err)
+		require.Eventually(t, func() bool {
+			j, gErr := svc.GetSyncJob(jobID2)
+			return gErr == nil && j.Status == StatusCompleted
+		}, 2*time.Second, 10*time.Millisecond)
+
+		assert.Equal(t, []string{"", "default"}, gotAccounts)
+		assert.Equal(t, []string{"Erick", "Jane"}, gotOwners)
+	})
+
+	t.Run("costco discovery error fails StartSync loudly instead of falling back", func(t *testing.T) {
+		discErr := errors.New("costco dir permission denied")
+		svc := NewSyncService(cfg, newClients(), storage.NewMockRepository(), testLogger(), map[string]ProviderFactory{
+			"costco": func(_ context.Context, _ *config.Config, _ string, _ bool) (providers.OrderProvider, error) {
+				t.Fatalf("provider factory must not run when Costco discovery fails")
+				return nil, nil
+			},
+		}, WithCostcoDiscoverer(func() ([]string, bool, error) {
+			return nil, false, discErr
+		}))
+
+		_, err := svc.StartSync(context.Background(), SyncRequest{Provider: "costco", Account: "", DryRun: true})
+		require.ErrorIs(t, err, discErr)
+	})
+}

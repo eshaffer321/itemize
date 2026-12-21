@@ -22,6 +22,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/browserauth"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 	"github.com/eshaffer321/itemize/internal/testutil/testenv"
@@ -176,7 +177,7 @@ func TestCostcoConnector_BrowserConnect(t *testing.T) {
 		assert.Equal(t, expTime.Unix(), loadedTokens.TokenExpiry.Unix())
 		assert.True(t, loadedTokens.RefreshTokenExpiresAt.IsZero())
 
-		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
+		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"), "")
 		require.NoError(t, err)
 		require.NotNil(t, loadedCfg)
 		assert.Equal(t, "member@example.com", loadedCfg.Email)
@@ -241,7 +242,7 @@ func TestCostcoConnector_BrowserConnect(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, costcogo.DefaultWarehouse, summary.Details["warehouse"])
 
-		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
+		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"), "")
 		require.NoError(t, err)
 		assert.Equal(t, "active@example.com", loadedCfg.Email)
 	})
@@ -434,7 +435,7 @@ func TestCostcoConnector_PasteAndValidation(t *testing.T) {
 		assert.Equal(t, "rt-pasted", loadedTokens.RefreshToken)
 		assert.Equal(t, fixedNow.Add(7776000*time.Second), loadedTokens.RefreshTokenExpiresAt)
 
-		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
+		loadedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"), "")
 		require.NoError(t, err)
 		assert.Equal(t, "new@example.com", loadedCfg.Email)
 		assert.Equal(t, "999", loadedCfg.WarehouseNumber)
@@ -640,7 +641,7 @@ func TestCostcoConnector_StatusDisconnectSecurityAndServiceCommitBarrier(t *test
 		require.NoError(t, err)
 		assert.NoFileExists(t, tokPath)
 		assert.FileExists(t, cfgPath)
-		savedCfg, err := LoadCostcoConfig(cfgPath)
+		savedCfg, err := LoadCostcoConfig(cfgPath, "")
 		require.NoError(t, err)
 		require.NotNil(t, savedCfg)
 		assert.Empty(t, savedCfg.Email)
@@ -955,7 +956,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 			PasteInput: fmt.Sprintf(`{"id_token":%q,"refresh_token":"rt-repair"}`, idTok),
 		}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
 		require.NoError(t, err)
-		repaired, err := LoadCostcoConfig(cfgPath)
+		repaired, err := LoadCostcoConfig(cfgPath, "")
 		require.NoError(t, err)
 		require.NotNil(t, repaired)
 		assert.Equal(t, "fixed@example.com", repaired.Email)
@@ -970,7 +971,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		require.NoError(t, err, "second disconnect must retry and clear stale email from config.json")
 		assert.Equal(t, cfgPath, disc.StorageLocation)
 
-		cleaned, err := LoadCostcoConfig(cfgPath)
+		cleaned, err := LoadCostcoConfig(cfgPath, "")
 		require.NoError(t, err)
 		require.NotNil(t, cleaned)
 		assert.Empty(t, cleaned.Email)
@@ -1021,7 +1022,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		assert.Equal(t, "rt-acctB-session", validatedRT, "must read sessionStorage for active account B rather than returning inactive account A")
 		assert.Equal(t, 2, fakeSess.DOMStorageCallCount(), "must consult both localStorage and sessionStorage when active account is split")
 
-		savedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
+		savedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"), "")
 		require.NoError(t, err)
 		require.NotNil(t, savedCfg)
 		assert.Equal(t, "acctB@example.com", savedCfg.Email)
@@ -1148,7 +1149,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"rt-acctB-delayed"}, validatedRTs, "must never validate or save inactive account A while active account B is incomplete")
 
-		savedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"))
+		savedCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "config.json"), "")
 		require.NoError(t, err)
 		assert.Equal(t, "acctB@example.com", savedCfg.Email)
 	})
@@ -1267,7 +1268,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 
 		// Verify original warehouse 421 remained intact on disk.
 		require.NoError(t, os.Chmod(cfgPath, 0o600))
-		preserved, err := LoadCostcoConfig(cfgPath)
+		preserved, err := LoadCostcoConfig(cfgPath, "")
 		require.NoError(t, err)
 		require.NotNil(t, preserved)
 		assert.Equal(t, "421", preserved.WarehouseNumber)
@@ -1286,7 +1287,7 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		defer func() { _ = ln.Close() }()
 
-		_, err = LoadCostcoTokens(sockPath)
+		_, err = LoadCostcoTokens(sockPath, "")
 		require.ErrorIs(t, err, ErrCostcoTokenNonRegular)
 
 		_, err = ReadWalmartCookieSnapshot(sockPath)
@@ -1392,13 +1393,13 @@ func TestCostcoConnector_HardenedEdgeCases(t *testing.T) {
 		require.ErrorIs(t, err, renameBoom)
 		assert.Contains(t, err.Error(), "previous Costco tokens preserved")
 
-		gotTok, loadErr := LoadCostcoTokens(tokPath)
+		gotTok, loadErr := LoadCostcoTokens(tokPath, "")
 		require.NoError(t, loadErr)
 		require.NotNil(t, gotTok)
 		assert.Equal(t, "old-id", gotTok.IDToken, "rollback must restore previous tokens.json after config rename failure")
 		assert.Equal(t, "old-rt", gotTok.RefreshToken)
 
-		gotCfg, loadErr := LoadCostcoConfig(cfgPath)
+		gotCfg, loadErr := LoadCostcoConfig(cfgPath, "")
 		require.NoError(t, loadErr)
 		require.NotNil(t, gotCfg)
 		assert.Equal(t, "old@example.com", gotCfg.Email)
@@ -1512,7 +1513,7 @@ func TestCostcoConnector_MultiAccountStorageDiscoveryConnectAndDisconnect(t *tes
 	// Legacy used cfg warehouse 777; partner ignored global 777/999 and used DefaultWarehouse.
 	assert.Equal(t, []string{"777", costcogo.DefaultWarehouse}, validatedWarehouses)
 
-	partnerCfg, err := LoadCostcoConfig(filepath.Join(partnerDir, "config.json"))
+	partnerCfg, err := LoadCostcoConfig(filepath.Join(partnerDir, "config.json"), "partner")
 	require.NoError(t, err)
 	require.NotNil(t, partnerCfg)
 	assert.Equal(t, "partner@example.com", partnerCfg.Email)
@@ -1526,7 +1527,7 @@ func TestCostcoConnector_MultiAccountStorageDiscoveryConnectAndDisconnect(t *tes
 		PasteInput: fmt.Sprintf(`{"id_token":%q,"refresh_token":"rt-second"}`, partner2ID),
 	}, func(_, _ string) {}, func(fn func(context.Context) error) error { return fn(t.Context()) })
 	require.NoError(t, err)
-	secondCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "accounts", "second", "config.json"))
+	secondCfg, err := LoadCostcoConfig(filepath.Join(costcoDir, "accounts", "second", "config.json"), "second")
 	require.NoError(t, err)
 	require.NotNil(t, secondCfg)
 	assert.Empty(t, secondCfg.Email, "global COSTCO_EMAIL must not leak into named account")
@@ -1653,36 +1654,51 @@ func TestCostcoConnector_MultiAccountEdgeCasesAndLeases(t *testing.T) {
 	require.ErrorIs(t, err, browserauth.ErrBrowserUnsupported)
 	assert.Contains(t, err.Error(), "itemize connect costco -account partner -paste")
 
-	// ResolveCostcoAccountAlias maps "default" -> "" only when legacy ~/.costco/
-	// has state and ~/.costco/accounts/default/ does not (never masking valid or broken named default).
-	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "unconfigured both paths keeps default")
-	assert.Equal(t, "partner", ResolveCostcoAccountAlias("partner"), "non-default stays unchanged")
-	assert.Equal(t, "", ResolveCostcoAccountAlias(""), "empty stays empty")
+	// DiscoverCostcoState + targets.ResolveSingleTarget map "default" -> "" only
+	// when legacy ~/.costco/ has state and ~/.costco/accounts/default/ has none.
+	resolveAlias := func(acct string) string {
+		accts, hasNamedDef, dErr := DiscoverCostcoState()
+		require.NoError(t, dErr)
+		tgt, rErr := targets.ResolveSingleTarget(&config.Config{}, targets.Discovery{
+			CostcoAccounts:        accts,
+			CostcoHasNamedDefault: hasNamedDef,
+		}, targets.ProviderCostco, acct)
+		require.NoError(t, rErr)
+		return tgt.Account
+	}
+	assert.Equal(t, "default", resolveAlias("default"), "unconfigured both paths keeps default")
+	assert.Equal(t, "partner", resolveAlias("partner"), "non-default stays unchanged")
+	assert.Equal(t, "", resolveAlias(""), "empty stays empty")
 
 	require.NoError(t, os.MkdirAll(costcoDir, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(costcoDir, "tokens.json"), []byte(`{"id_token":"leg","refresh_token":"rt"}`), 0o600))
-	assert.Equal(t, "", ResolveCostcoAccountAlias("default"), "legacy-only aliases default -> empty")
+	assert.Equal(t, "", resolveAlias("default"), "legacy-only aliases default -> empty")
 
 	namedDefDir := filepath.Join(costcoDir, "accounts", "default")
 	require.NoError(t, os.MkdirAll(namedDefDir, 0o700))
 
 	// Disconnected config-only named default (preserving custom warehouse) must not alias to legacy.
 	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "config.json"), []byte(`{"warehouse_number":"421"}`), 0o600))
-	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "config-only named default must not fall back to legacy")
-	assert.True(t, HasCostcoNamedDefault())
+	assert.Equal(t, "default", resolveAlias("default"), "config-only named default must not fall back to legacy")
+	hasNamedDef, err := HasCostcoNamedDefault()
+	require.NoError(t, err)
+	assert.True(t, hasNamedDef)
 	require.NoError(t, os.Remove(filepath.Join(namedDefDir, "config.json")))
 
 	// Empty (0-byte) named default tokens.json must also prevent legacy fallback.
 	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), nil, 0o600))
-	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "empty-token named default must not fall back to legacy")
+	assert.Equal(t, "default", resolveAlias("default"), "empty-token named default must not fall back to legacy")
 
 	// Broken JSON named default must not fall back to legacy.
 	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{corrupt`), 0o600))
-	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "broken named default must not fall back to legacy")
+	assert.Equal(t, "default", resolveAlias("default"), "broken named default must not fall back to legacy")
 
-	// Valid named default coexisting with legacy stays distinct in both alias resolution and Status.
+	// Valid named default coexisting with legacy stays distinct in both discovery and Status.
 	require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{"id_token":"named","refresh_token":"rt"}`), 0o600))
-	assert.Equal(t, "default", ResolveCostcoAccountAlias("default"), "valid named default stays distinct from legacy")
+	assert.Equal(t, "default", resolveAlias("default"), "valid named default stays distinct from legacy")
+
+	assert.Contains(t, CostcoDisplayPath("", "tokens.json"), "tokens.json")
+	assert.Contains(t, CostcoDisplayPath("partner", "config.json"), filepath.Join("accounts", "partner", "config.json"))
 
 	stBoth, err := conn.Status(t.Context())
 	require.NoError(t, err)
@@ -1697,13 +1713,13 @@ func TestCostcoConnector_MultiAccountEdgeCasesAndLeases(t *testing.T) {
 		require.NoError(t, os.WriteFile(realCfg, []byte(`{"warehouse_number":"100"}`), 0o600))
 		symCfg := filepath.Join(partnerDir, "config.json")
 		require.NoError(t, os.Symlink(realCfg, symCfg))
-		_, symErr := LoadCostcoConfig(symCfg)
+		_, symErr := LoadCostcoConfig(symCfg, "partner")
 		require.ErrorIs(t, symErr, ErrCostcoConfigSymlink)
 		assert.Contains(t, symErr.Error(), "itemize connect costco -account partner")
 
 		symTok := filepath.Join(partnerDir, "tokens.json")
 		require.NoError(t, os.Symlink(realCfg, symTok))
-		_, symTokErr := LoadCostcoTokens(symTok)
+		_, symTokErr := LoadCostcoTokens(symTok, "partner")
 		require.ErrorIs(t, symTokErr, ErrCostcoTokenSymlink)
 		assert.Contains(t, symTokErr.Error(), "itemize connect costco -account partner")
 	}

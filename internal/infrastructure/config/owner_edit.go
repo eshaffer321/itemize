@@ -308,7 +308,7 @@ func applyOwnerUpdate(root *yaml.Node, u OwnerUpdate) error {
 			return nil
 		}
 		deleteMappingKey(acctMap, acct)
-		if acct == "default" {
+		if acct == "default" && prov != "costco" {
 			deleteMappingKey(acctMap, "")
 		}
 		if len(acctMap.Content) == 0 {

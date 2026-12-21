@@ -26,17 +26,16 @@ import (
 var ErrProviderNotConfigured = errors.New("provider not configured")
 
 // NewCostcoProviderWithLogger creates a Costco provider deriving its logger from
-// base and using account verbatim ("" selects legacy ~/.costco/ without falling
-// back to cfg.Providers.Costco.AccountName; callers wanting default resolution
-// should call config.ResolveDefaultAccount first). When account is "default"
-// and ~/.costco/accounts/default/ has no on-disk state while legacy ~/.costco/
-// does, "default" aliases to legacy ~/.costco/ to match targets.Resolve.
+// base and opening account strictly verbatim ("" selects legacy ~/.costco/, and
+// any named account opens ~/.costco/accounts/<account>/ without falling back to
+// cfg.Providers.Costco.AccountName or aliasing "default" -> ""). Callers that
+// want default/alias resolution should resolve via targets.Resolve or
+// targets.ResolveSingleTarget first.
 func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger, account string) (providers.OrderProvider, error) {
 	acct := strings.TrimSpace(account)
-	if !targets.IsValidAccountName(acct) {
-		return nil, fmt.Errorf("invalid Costco account name %q: use only letters, numbers, dashes, and underscores", acct)
+	if err := targets.ValidateAccountName(targets.ProviderCostco, acct); err != nil {
+		return nil, err
 	}
-	acct = connectadapter.ResolveCostcoAccountAlias(acct)
 	if st := inspectCostcoTokenPath(acct); st.broken {
 		return nil, st.err
 	}
@@ -55,7 +54,7 @@ func NewCostcoProviderWithLogger(cfg *config.Config, base *slog.Logger, account 
 	costcoLogger := logging.WithSystem(base, "costco")
 	hasSavedTokens := tokens != nil && (tokens.IDToken != "" || tokens.RefreshToken != "")
 	if !hasSavedTokens {
-		displayPath := costcoDisplayPath(acct, "tokens.json")
+		displayPath := connectadapter.CostcoDisplayPath(acct, "tokens.json")
 		fixCmd := targets.FixCommand(targets.ProviderCostco, acct, "")
 		return nil, fmt.Errorf("costco: %w (%s not found; run '%s')", ErrProviderNotConfigured, displayPath, fixCmd)
 	}
@@ -126,8 +125,8 @@ func NewAmazonProviderWithLogger(cfg *config.Config, base *slog.Logger, account 
 // the unnamed default cookie file or cfg.Providers.Amazon.CookieFile without falling
 // back to cfg.Providers.Amazon.AccountName).
 func NewAmazonProviderExact(cfg *config.Config, base *slog.Logger, account string) (*amazonprovider.Provider, error) {
-	if !targets.IsValidAccountName(account) {
-		return nil, fmt.Errorf("invalid Amazon account name %q: use only letters, numbers, dashes, and underscores", account)
+	if err := targets.ValidateAccountName(targets.ProviderAmazon, account); err != nil {
+		return nil, err
 	}
 	amazonLogger := logging.WithSystem(base, "amazon")
 
@@ -258,7 +257,7 @@ func inspectCostcoTokenPath(account string) snapshotFileState {
 		provider:    targets.ProviderCostco,
 		account:     acct,
 		pathFn:      func() (string, error) { return connectadapter.CostcoTokenPathForAccount(acct) },
-		inspectFn:   connectadapter.InspectCostcoTokenFile,
+		inspectFn:   func(p string) (os.FileInfo, error) { return connectadapter.InspectCostcoTokenFile(p, acct) },
 		errNotFound: connectadapter.ErrCostcoTokenNotFound,
 		errEmpty:    connectadapter.ErrCostcoTokenEmpty,
 		errSymlink:  connectadapter.ErrCostcoTokenSymlink,
@@ -273,7 +272,7 @@ func inspectCostcoConfigPath(account string) snapshotFileState {
 		provider:    targets.ProviderCostco,
 		account:     acct,
 		pathFn:      func() (string, error) { return connectadapter.CostcoConfigPathForAccount(acct) },
-		inspectFn:   connectadapter.InspectCostcoConfigFile,
+		inspectFn:   func(p string) (os.FileInfo, error) { return connectadapter.InspectCostcoConfigFile(p, acct) },
 		errNotFound: connectadapter.ErrCostcoConfigNotFound,
 		errEmpty:    connectadapter.ErrCostcoConfigEmpty,
 		errSymlink:  connectadapter.ErrCostcoConfigSymlink,
@@ -291,8 +290,8 @@ func inspectCostcoConfigPath(account string) snapshotFileState {
 // missing account as configured.
 func HasCostcoCredentials(_ *config.Config, account string) (bool, string) {
 	acct := strings.TrimSpace(account)
-	if !targets.IsValidAccountName(acct) {
-		return false, fmt.Sprintf("invalid Costco account name %q", acct)
+	if err := targets.ValidateAccountName(targets.ProviderCostco, acct); err != nil {
+		return false, err.Error()
 	}
 	tokState := inspectCostcoTokenPath(acct)
 	if tokState.broken {
@@ -310,7 +309,7 @@ func HasCostcoCredentials(_ *config.Config, account string) (bool, string) {
 		return true, fmt.Sprintf("invalid Costco tokens: %v", err)
 	}
 
-	displayPath := costcoDisplayPath(acct, "tokens.json")
+	displayPath := connectadapter.CostcoDisplayPath(acct, "tokens.json")
 	if tokens != nil && (tokens.IDToken != "" || tokens.RefreshToken != "") {
 		return true, displayPath
 	}
@@ -320,42 +319,26 @@ func HasCostcoCredentials(_ *config.Config, account string) (bool, string) {
 	return false, displayPath + " not found"
 }
 
-func costcoDisplayPath(account, filename string) string {
-	acct := strings.TrimSpace(account)
-	var (
-		p   string
-		err error
-	)
-	switch filename {
-	case "config.json":
-		p, err = connectadapter.CostcoConfigPathForAccount(acct)
-	default:
-		p, err = connectadapter.CostcoTokenPathForAccount(acct)
-	}
-	if err == nil {
-		return httpsec.ShortenHomePath(p)
-	}
-	return targets.CostcoDisplayPath(acct, filename)
-}
-
 // InspectCostcoConfig loads saved Costco configuration for account from disk
 // without following symlinks or reading unbounded files.
 func InspectCostcoConfig(account string) (*connectadapter.CostcoStoredConfig, error) {
-	path, err := connectadapter.CostcoConfigPathForAccount(account)
+	acct := strings.TrimSpace(account)
+	path, err := connectadapter.CostcoConfigPathForAccount(acct)
 	if err != nil {
 		return nil, err
 	}
-	return connectadapter.LoadCostcoConfig(path)
+	return connectadapter.LoadCostcoConfig(path, acct)
 }
 
 // InspectCostcoTokens loads saved Costco tokens for account from disk without
 // refreshing them, following symlinks, or reading unbounded files.
 func InspectCostcoTokens(account string) (*costcogo.StoredTokens, error) {
-	path, err := connectadapter.CostcoTokenPathForAccount(account)
+	acct := strings.TrimSpace(account)
+	path, err := connectadapter.CostcoTokenPathForAccount(acct)
 	if err != nil {
 		return nil, err
 	}
-	return connectadapter.LoadCostcoTokens(path)
+	return connectadapter.LoadCostcoTokens(path, acct)
 }
 
 // HasWalmartCredentials reports whether Walmart has local credential state on
@@ -401,7 +384,7 @@ func costcoFixHintForError(account string, err error) string {
 		return snapshotFileFixHint(
 			targets.ProviderCostco,
 			acct,
-			costcoDisplayPath(acct, "config.json"),
+			connectadapter.CostcoDisplayPath(acct, "config.json"),
 			err,
 			connectadapter.ErrCostcoConfigSymlink,
 			connectadapter.ErrCostcoConfigNonRegular,
@@ -411,7 +394,7 @@ func costcoFixHintForError(account string, err error) string {
 	return snapshotFileFixHint(
 		targets.ProviderCostco,
 		acct,
-		costcoDisplayPath(acct, "tokens.json"),
+		connectadapter.CostcoDisplayPath(acct, "tokens.json"),
 		err,
 		connectadapter.ErrCostcoTokenSymlink,
 		connectadapter.ErrCostcoTokenNonRegular,
@@ -489,7 +472,7 @@ func checkNonEmptyCredentialFile(path string) (bool, string) {
 // DiscoverTargets inspects local credential files and saved accounts across all
 // retail providers so targets.Resolve can determine runnable and skipped targets.
 func DiscoverTargets(cfg *config.Config) (targets.Discovery, error) {
-	costcoAccounts, err := connectadapter.ListAllCostcoAccounts()
+	costcoAccounts, costcoHasNamedDefault, err := connectadapter.DiscoverCostcoState()
 	if err != nil {
 		return targets.Discovery{}, err
 	}
@@ -504,7 +487,8 @@ func DiscoverTargets(cfg *config.Config) (targets.Discovery, error) {
 		return targets.Discovery{}, err
 	}
 	return targets.Discovery{
-		CostcoAccounts: costcoAccounts,
+		CostcoAccounts:        costcoAccounts,
+		CostcoHasNamedDefault: costcoHasNamedDefault,
 		CostcoAccountHas: func(account string) (bool, string) {
 			return HasCostcoCredentials(cfg, account)
 		},

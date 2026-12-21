@@ -125,9 +125,8 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected ListAmazonAccounts call")
 			return nil, nil
 		},
-		ListCostcoAccounts: func() ([]string, error) {
-			t.Fatalf("unexpected ListCostcoAccounts call")
-			return nil, nil
+		ListCostcoAccounts: func() ([]string, bool, error) {
+			return nil, false, nil
 		},
 		RunAmazonSetup: func(_ context.Context, _ *config.Config, _ AmazonImportOptions) error {
 			t.Fatalf("unexpected RunAmazonSetup call")
@@ -141,7 +140,7 @@ func newTestRouter(t *testing.T, override RouterDeps) *Router {
 			t.Fatalf("unexpected RunAmazonImport call")
 			return nil
 		},
-		RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+		RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 			t.Fatalf("unexpected RunProviderSync call")
 			return nil, nil
 		},
@@ -844,8 +843,8 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 			var gotFlags SyncFlags
 			var capProvider string
 			r := newTestRouter(t, RouterDeps{
-				RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, p, _ string, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
-					gotProvider = p
+				RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, target targets.Target, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+					gotProvider = target.Provider
 					gotFlags = flags
 					return &sync.Result{ProcessedCount: 3}, nil
 				},
@@ -870,7 +869,7 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 
 	t.Run("quit notice and sync error telemetry", func(t *testing.T) {
 		rQuit := newTestRouter(t, RouterDeps{
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 				return &sync.Result{Quit: true}, nil
 			},
 		})
@@ -880,7 +879,7 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 
 		var capProvider, capStage string
 		rErr := newTestRouter(t, RouterDeps{
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 				return nil, &stagedError{stage: "provider_create", err: errors.New("bad creds")}
 			},
 			CaptureError: func(_ error, provider, stage string) {
@@ -899,9 +898,9 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 		var gotFlags SyncFlags
 		var gotCookieFile string
 		r := newTestRouter(t, RouterDeps{
-			RunProviderSync: func(_ context.Context, cfg *config.Config, _ *slog.Logger, provider, account string, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
-				assert.Equal(t, "amazon", provider)
-				gotAccount = account
+			RunProviderSync: func(_ context.Context, cfg *config.Config, _ *slog.Logger, target targets.Target, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				assert.Equal(t, "amazon", target.Provider)
+				gotAccount = target.Account
 				gotFlags = flags
 				gotCookieFile = cfg.Providers.Amazon.CookieFile
 				return &sync.Result{}, nil
@@ -921,8 +920,8 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 		var gotAccount string
 		var gotFlags SyncFlags
 		r := newTestRouter(t, RouterDeps{
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, account string, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
-				gotAccount = account
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, target targets.Target, flags SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				gotAccount = target.Account
 				gotFlags = flags
 				return &sync.Result{}, nil
 			},
@@ -947,7 +946,7 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 				return func() { flushCount++ }
 			},
 			ListAmazonAccounts: func(_ *config.Config) ([]string, error) { return nil, nil },
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 				return &sync.Result{}, nil
 			},
 		})
@@ -967,7 +966,7 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 	t.Run("provider sync fallback error stage", func(t *testing.T) {
 		var capStage string
 		r := newTestRouter(t, RouterDeps{
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 				return nil, errors.New("unexpected failure")
 			},
 			CaptureError: func(_ error, _, stage string) {
@@ -993,7 +992,7 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 
 		code, _, stderr = runTestCLI(t, r, []string{"costco", "-account", "../evil"}, "")
 		assert.Equal(t, ExitCodeUsage, code)
-		assert.Contains(t, stderr, "Invalid Costco account name")
+		assert.Contains(t, stderr, "invalid Costco account name")
 
 		for _, provider := range []string{"walmart", "costco", "target"} {
 			code, _, stderr = runTestCLI(t, r, []string{provider, "unexpected"}, "")
@@ -1048,7 +1047,7 @@ func TestRouter_AmazonSubcommands(t *testing.T) {
 
 		code, _, stderr = runTestCLI(t, r, []string{"amazon", "setup", "-account", "bad/name"}, "")
 		assert.Equal(t, ExitCodeUsage, code)
-		assert.Contains(t, stderr, "Invalid Amazon account name")
+		assert.Contains(t, stderr, "invalid Amazon account name")
 
 		code, _, stderr = runTestCLI(t, r, []string{"amazon", "setup"}, "")
 		assert.Equal(t, ExitCodeUsage, code)
@@ -1272,7 +1271,7 @@ func TestRouter_TargetSubcommands(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{})
 		code, _, stderr := runTestCLI(t, r, []string{"target", "-account", "bad/name"}, "")
 		assert.Equal(t, ExitCodeUsage, code)
-		assert.Contains(t, stderr, "Invalid Target account name")
+		assert.Contains(t, stderr, "invalid Target account name")
 	})
 
 	t.Run("target subcommand error paths and interactive TTY check", func(t *testing.T) {
@@ -1346,7 +1345,7 @@ func TestFlagParsers_Direct(t *testing.T) {
 func TestRouter_SyncErrorHints(t *testing.T) {
 	t.Run("walmart sync failing on Monarch cookie prints MONARCH_COOKIE fix and doctor tip", func(t *testing.T) {
 		r := newTestRouter(t, RouterDeps{
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 				return nil, &stagedError{
 					stage: "sync",
 					err:   errors.Join(sync.ErrMonarchAuth, errors.New("failed to get transaction categories: not authenticated")),
@@ -1602,7 +1601,7 @@ func TestRouter_UpgradedTelemetry(t *testing.T) {
 					},
 				}, nil
 			},
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 				return &sync.Result{ProcessedCount: 2}, nil
 			},
 			CaptureSync: func(_ string, _ SyncFlags, meta telemetry.SyncMeta, _ *sync.Result) {
@@ -1733,10 +1732,10 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 	t.Run("single provider sync -json emits structured JSON and exit codes 0, 1, 2, 3", func(t *testing.T) {
 		for _, prov := range []string{"walmart", "costco", "amazon", "target"} {
 			r := newTestRouter(t, RouterDeps{
-				RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, providerName, account string, flags SyncFlags, _ io.Reader, out io.Writer) (*sync.Result, error) {
+				RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, target targets.Target, flags SyncFlags, _ io.Reader, out io.Writer) (*sync.Result, error) {
 					assert.True(t, flags.JSON)
 					res := &sync.Result{RunID: 9, ProcessedCount: 1}
-					payload, err := buildProviderSyncJSONOutput(providerName, account, "", flags, res, nil, fixedTestTime(), 0)
+					payload, err := buildProviderSyncJSONOutput(target, "", flags, res, nil, fixedTestTime(), 0)
 					require.NoError(t, err)
 					require.NoError(t, writeJSON(out, payload))
 					return res, nil
@@ -1753,9 +1752,9 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 
 		// Order error -> exit 1
 		rErr := newTestRouter(t, RouterDeps{
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, providerName, account string, flags SyncFlags, _ io.Reader, out io.Writer) (*sync.Result, error) {
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, target targets.Target, flags SyncFlags, _ io.Reader, out io.Writer) (*sync.Result, error) {
 				res := &sync.Result{ErrorCount: 1, Errors: []error{errors.New("order parse failure")}}
-				payload, err := buildProviderSyncJSONOutput(providerName, account, "", flags, res, nil, fixedTestTime(), 0)
+				payload, err := buildProviderSyncJSONOutput(target, "", flags, res, nil, fixedTestTime(), 0)
 				require.NoError(t, err)
 				require.NoError(t, writeJSON(out, payload))
 				return res, nil
@@ -1771,7 +1770,7 @@ func TestRouter_JSONOutputAndExitCodes(t *testing.T) {
 
 		// Monarch auth error -> exit 3 with structured auth error on stdout
 		rAuth := newTestRouter(t, RouterDeps{
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _, _ string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, _ targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
 				return nil, &stagedError{stage: "sync", err: errors.Join(sync.ErrMonarchAuth, errors.New("401 unauthorized"))}
 			},
 		})

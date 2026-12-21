@@ -3269,7 +3269,7 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 						errCh <- errors.New("unexpected GET /api/owners status: " + strconv.Itoa(resp.StatusCode))
 						return
 					}
-					if ownersSvc.ResolveOwner("costco", "") != "Shared" {
+					if ownersSvc.ResolveTargetOwner("costco", "", true) != "Shared" {
 						errCh <- errors.New("lost costco owner during concurrent updates")
 						return
 					}

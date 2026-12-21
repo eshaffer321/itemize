@@ -121,12 +121,12 @@ func DefaultCostcoDir() (string, error) {
 
 // CostcoDirForAccount returns the Costco credential directory for account:
 // legacy ~/.costco when account is empty, or ~/.costco/accounts/<account> for a
-// named account. Account names are validated via targets.IsValidAccountName to
+// named account. Account names are validated via targets.ValidateAccountName to
 // prevent path traversal.
 func CostcoDirForAccount(account string) (string, error) {
 	acct := strings.TrimSpace(account)
-	if !targets.IsValidAccountName(acct) {
-		return "", fmt.Errorf("invalid Costco account name %q: %w (use only letters, numbers, dashes, and underscores)", acct, appconnect.ErrInvalidAccountName)
+	if err := targets.ValidateAccountName(targets.ProviderCostco, acct); err != nil {
+		return "", err
 	}
 	base, err := DefaultCostcoDir()
 	if err != nil {
@@ -136,6 +136,20 @@ func CostcoDirForAccount(account string) (string, error) {
 		return base, nil
 	}
 	return filepath.Join(base, "accounts", acct), nil
+}
+
+// CostcoDisplayPath returns the shortened display path for a Costco credential
+// or config file, honoring COSTCO_TEST_CONFIG_PATH via CostcoDirForAccount and
+// falling back to tilde-prefixed ~/.costco/ paths if home lookup fails.
+func CostcoDisplayPath(account, filename string) string {
+	acct := strings.TrimSpace(account)
+	if dir, err := CostcoDirForAccount(acct); err == nil {
+		return httpsec.ShortenHomePath(filepath.Join(dir, filename))
+	}
+	if acct == "" {
+		return "~/.costco/" + filename
+	}
+	return fmt.Sprintf("~/.costco/accounts/%s/%s", acct, filename)
 }
 
 // CostcoTokenPathForAccount returns the canonical Costco tokens path for
@@ -167,6 +181,10 @@ func ListCostcoAccounts() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return listNamedCostcoAccountsIn(base)
+}
+
+func listNamedCostcoAccountsIn(base string) ([]string, error) {
 	accountsDir := filepath.Join(base, "accounts")
 	entries, err := os.ReadDir(accountsDir)
 	if err != nil {
@@ -185,7 +203,7 @@ func ListCostcoAccounts() ([]string, error) {
 		if name == "" || !targets.IsValidAccountName(name) {
 			continue
 		}
-		if hasCostcoDirState(filepath.Join(accountsDir, name)) {
+		if hasCostcoDirState(filepath.Join(accountsDir, name), name) {
 			accounts = append(accounts, name)
 		}
 	}
@@ -193,59 +211,45 @@ func ListCostcoAccounts() ([]string, error) {
 	return accounts, nil
 }
 
+// DiscoverCostcoState inspects ~/.costco/ and ~/.costco/accounts/* once,
+// returning all runnable/broken Costco accounts ("" first if legacy ~/.costco/
+// has state, followed by sorted named accounts) plus whether
+// ~/.costco/accounts/default/ contains any token or config file on disk
+// (including empty or config-only remnants after disconnect).
+func DiscoverCostcoState() (accounts []string, hasNamedDefault bool, err error) {
+	base, err := DefaultCostcoDir()
+	if err != nil {
+		return nil, false, err
+	}
+	named, err := listNamedCostcoAccountsIn(base)
+	if err != nil {
+		return nil, false, err
+	}
+	if hasCostcoDirState(base, "") {
+		accounts = append(accounts, "")
+	}
+	accounts = append(accounts, named...)
+	hasNamedDefault = hasCostcoDirFiles(filepath.Join(base, "accounts", "default"))
+	return accounts, hasNamedDefault, nil
+}
+
 // ListAllCostcoAccounts returns all discovered Costco accounts on disk:
 // "" first if the legacy ~/.costco/ directory has tokens or broken credential
 // files, followed by sorted named accounts from ~/.costco/accounts/<name>/.
 func ListAllCostcoAccounts() ([]string, error) {
-	base, err := DefaultCostcoDir()
-	if err != nil {
-		return nil, err
-	}
-	named, err := ListCostcoAccounts()
-	if err != nil {
-		return nil, err
-	}
-	var accounts []string
-	if hasCostcoDirState(base) {
-		accounts = append(accounts, "")
-	}
-	accounts = append(accounts, named...)
-	return accounts, nil
-}
-
-// ResolveCostcoAccountAlias maps "default" to "" (legacy ~/.costco/) when
-// ~/.costco/accounts/default/ has no credential or config files on disk (even
-// empty or config-only after disconnect) and legacy ~/.costco/ has state.
-// Delegates to targets.NormalizeDefaultAccountAlias so target resolution and
-// single-provider lookup share a single aliasing rule.
-func ResolveCostcoAccountAlias(account string) string {
-	acct := strings.TrimSpace(account)
-	if acct != "default" {
-		return acct
-	}
-	base, err := DefaultCostcoDir()
-	if err != nil {
-		return acct
-	}
-	var present []string
-	if hasCostcoDirState(base) {
-		present = append(present, "")
-	}
-	if hasCostcoDirFiles(filepath.Join(base, "accounts", "default")) {
-		present = append(present, "default")
-	}
-	return targets.NormalizeDefaultAccountAlias(acct, present)
+	accounts, _, err := DiscoverCostcoState()
+	return accounts, err
 }
 
 // HasCostcoNamedDefault reports whether ~/.costco/accounts/default/ contains
 // any token or config file (valid, empty, config-only, or malformed), so legacy
 // ~/.costco/ operations stay isolated from a distinct named "default" account.
-func HasCostcoNamedDefault() bool {
+func HasCostcoNamedDefault() (bool, error) {
 	base, err := DefaultCostcoDir()
 	if err != nil {
-		return false
+		return false, err
 	}
-	return hasCostcoDirFiles(filepath.Join(base, "accounts", "default"))
+	return hasCostcoDirFiles(filepath.Join(base, "accounts", "default")), nil
 }
 
 func hasCostcoDirFiles(dir string) bool {
@@ -258,14 +262,14 @@ func hasCostcoDirFiles(dir string) bool {
 	return false
 }
 
-func hasCostcoDirState(dir string) bool {
+func hasCostcoDirState(dir, account string) bool {
 	tokPath := filepath.Join(dir, "tokens.json")
-	if _, err := InspectCostcoTokenFile(tokPath); err != nil {
+	if _, err := InspectCostcoTokenFile(tokPath, account); err != nil {
 		if !errors.Is(err, ErrCostcoTokenNotFound) && !errors.Is(err, ErrCostcoTokenEmpty) {
 			return true
 		}
 	} else {
-		tokens, loadErr := LoadCostcoTokens(tokPath)
+		tokens, loadErr := LoadCostcoTokens(tokPath, account)
 		if loadErr != nil {
 			return true
 		}
@@ -275,12 +279,12 @@ func hasCostcoDirState(dir string) bool {
 	}
 
 	cfgPath := filepath.Join(dir, "config.json")
-	if _, err := InspectCostcoConfigFile(cfgPath); err != nil {
+	if _, err := InspectCostcoConfigFile(cfgPath, account); err != nil {
 		if !errors.Is(err, ErrCostcoConfigNotFound) && !errors.Is(err, ErrCostcoConfigEmpty) {
 			return true
 		}
 	} else {
-		if _, loadErr := LoadCostcoConfig(cfgPath); loadErr != nil {
+		if _, loadErr := LoadCostcoConfig(cfgPath, account); loadErr != nil {
 			return true
 		}
 	}
@@ -307,24 +311,10 @@ func AcquireCostcoTokenLeaseIfDirExists(tokenPath, account, operation string) (*
 	)
 }
 
-func costcoAccountFromPath(path string) string {
-	dir := filepath.Dir(filepath.Clean(path))
-	parent := filepath.Dir(dir)
-	if base, err := DefaultCostcoDir(); err == nil {
-		if filepath.Clean(parent) == filepath.Join(filepath.Clean(base), "accounts") {
-			acct := filepath.Base(dir)
-			if acct != "" && targets.IsValidAccountName(acct) {
-				return acct
-			}
-		}
-	}
-	return ""
-}
-
-func costcoTokenInspectSpec(path string) snapshotInspectSpec {
+func costcoTokenInspectSpec(account string) snapshotInspectSpec {
 	return snapshotInspectSpec{
 		label:       "Costco token",
-		fixCmd:      targets.FixCommand(targets.ProviderCostco, costcoAccountFromPath(path), ""),
+		fixCmd:      targets.FixCommand(targets.ProviderCostco, strings.TrimSpace(account), ""),
 		maxBytes:    MaxCostcoTokenFileBytes,
 		errNotFound: ErrCostcoTokenNotFound,
 		errSymlink:  ErrCostcoTokenSymlink,
@@ -334,10 +324,10 @@ func costcoTokenInspectSpec(path string) snapshotInspectSpec {
 	}
 }
 
-func costcoConfigInspectSpec(path string) snapshotInspectSpec {
+func costcoConfigInspectSpec(account string) snapshotInspectSpec {
 	return snapshotInspectSpec{
 		label:       "Costco config",
-		fixCmd:      targets.FixCommand(targets.ProviderCostco, costcoAccountFromPath(path), ""),
+		fixCmd:      targets.FixCommand(targets.ProviderCostco, strings.TrimSpace(account), ""),
 		maxBytes:    MaxCostcoTokenFileBytes,
 		errNotFound: ErrCostcoConfigNotFound,
 		errSymlink:  ErrCostcoConfigSymlink,
@@ -350,23 +340,23 @@ func costcoConfigInspectSpec(path string) snapshotInspectSpec {
 // InspectCostcoTokenFile validates metadata for a Costco tokens file without
 // following a leaf symlink (Lstat), enforcing regular, non-empty, <= 4 MiB
 // invariants uniformly across Status, discovery, doctor, and sync.
-func InspectCostcoTokenFile(path string) (os.FileInfo, error) {
-	return inspectSnapshotFile(path, costcoTokenInspectSpec(path))
+func InspectCostcoTokenFile(path, account string) (os.FileInfo, error) {
+	return inspectSnapshotFile(path, costcoTokenInspectSpec(account))
 }
 
 // InspectCostcoConfigFile validates metadata for a Costco config file without
 // following a leaf symlink (Lstat), enforcing regular, non-empty, <= 4 MiB
 // invariants uniformly across discovery, doctor, sync, and connect.
-func InspectCostcoConfigFile(path string) (os.FileInfo, error) {
-	return inspectSnapshotFile(path, costcoConfigInspectSpec(path))
+func InspectCostcoConfigFile(path, account string) (os.FileInfo, error) {
+	return inspectSnapshotFile(path, costcoConfigInspectSpec(account))
 }
 
 // LoadCostcoTokens safely opens path without following a leaf symlink,
 // validates the opened regular file, and decodes ~/.costco/tokens.json without
 // a path-based reopen. Missing or zero-byte files return (nil, nil); broken
 // paths (symlink, non-regular, >4 MiB) return typed ErrCostcoToken* sentinels.
-func LoadCostcoTokens(path string) (*costcogo.StoredTokens, error) {
-	data, err := readSnapshotFile(path, costcoTokenInspectSpec(path))
+func LoadCostcoTokens(path, account string) (*costcogo.StoredTokens, error) {
+	data, err := readSnapshotFile(path, costcoTokenInspectSpec(account))
 	if err != nil {
 		if errors.Is(err, ErrCostcoTokenNotFound) || errors.Is(err, ErrCostcoTokenEmpty) {
 			return nil, nil
@@ -384,8 +374,8 @@ func LoadCostcoTokens(path string) (*costcogo.StoredTokens, error) {
 // validates the opened regular file, and decodes ~/.costco/config.json without
 // a path-based reopen. Missing or zero-byte files return (nil, nil); broken
 // paths (symlink, non-regular, >4 MiB) return typed ErrCostcoConfig* sentinels.
-func LoadCostcoConfig(path string) (*CostcoStoredConfig, error) {
-	data, err := readSnapshotFile(path, costcoConfigInspectSpec(path))
+func LoadCostcoConfig(path, account string) (*CostcoStoredConfig, error) {
+	data, err := readSnapshotFile(path, costcoConfigInspectSpec(account))
 	if err != nil {
 		if errors.Is(err, ErrCostcoConfigNotFound) || errors.Is(err, ErrCostcoConfigEmpty) {
 			return nil, nil
@@ -441,7 +431,7 @@ func (c *CostcoConnector) Status(_ context.Context) (appconnect.TargetStatus, er
 		if pErr != nil {
 			return appconnect.TargetStatus{}, pErr
 		}
-		stored, lErr := LoadCostcoTokens(tokPath)
+		stored, lErr := LoadCostcoTokens(tokPath, acct)
 		if lErr != nil {
 			return appconnect.TargetStatus{}, lErr
 		}
@@ -726,7 +716,7 @@ func (c *CostcoConnector) persistCostcoSession(
 		cfgForFallback = c.cfg
 	}
 	if err := commit(func(_ context.Context) error {
-		return replaceCostcoCredentials(tokenPath, configPath, captured.Tokens, captured.Email, persistWarehouse, cfgForFallback, c.renameFile)
+		return replaceCostcoCredentials(account, tokenPath, configPath, captured.Tokens, captured.Email, persistWarehouse, cfgForFallback, c.renameFile)
 	}); err != nil {
 		return nil, fmt.Errorf("failed to save Costco session: %w", err)
 	}
@@ -774,14 +764,14 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 		}
 		// Allow retrying a partial prior disconnect if tokens.json is already gone
 		// but config.json still requires cleanup or holds an unsafe state.
-		savedCfg, checkErr := LoadCostcoConfig(configPath)
+		savedCfg, checkErr := LoadCostcoConfig(configPath, acct)
 		if checkErr != nil {
 			return nil, fmt.Errorf("failed to inspect Costco config during disconnect: %w", checkErr)
 		}
 		if !needsCostcoConfigCleanup(savedCfg) {
 			return nil, appconnect.ErrNotConnected
 		}
-		if err := cleanupCostcoConfigOnDisconnect(configPath); err != nil {
+		if err := cleanupCostcoConfigOnDisconnect(configPath, acct); err != nil {
 			return nil, fmt.Errorf("failed to clean up Costco config (re-run '%s' to retry): %w", retryCmd, err)
 		}
 		return &appconnect.DisconnectSummary{
@@ -794,7 +784,7 @@ func (c *CostcoConnector) Disconnect(_ context.Context, account string) (*appcon
 	// Clear saved email from config.json (or remove a default-only
 	// config file) so HasCostcoCredentials cleanly reports Costco disconnected
 	// while preserving any user-customized warehouse_number.
-	if err := cleanupCostcoConfigOnDisconnect(configPath); err != nil {
+	if err := cleanupCostcoConfigOnDisconnect(configPath, acct); err != nil {
 		return nil, fmt.Errorf("removed Costco tokens, but failed to clean up Costco config (re-run '%s' to retry): %w", retryCmd, err)
 	}
 
@@ -813,8 +803,8 @@ func needsCostcoConfigCleanup(saved *CostcoStoredConfig) bool {
 	return warehouse == "" || warehouse == costcogo.DefaultWarehouse || strings.TrimSpace(saved.Email) != ""
 }
 
-func cleanupCostcoConfigOnDisconnect(configPath string) error {
-	saved, err := LoadCostcoConfig(configPath)
+func cleanupCostcoConfigOnDisconnect(configPath, account string) error {
+	saved, err := LoadCostcoConfig(configPath, account)
 	if err != nil {
 		// Leave symlinks, non-regular entries, oversized files, malformed JSON,
 		// and unreadable files untouched on disk, and surface the actionable
@@ -947,7 +937,7 @@ func sanitizeCostcoGraphQLError(raw string) string {
 }
 
 func replaceCostcoCredentials(
-	tokenPath, configPath string,
+	account, tokenPath, configPath string,
 	tokens *costcogo.StoredTokens,
 	email, warehouse string,
 	cfg *config.Config,
@@ -963,7 +953,7 @@ func replaceCostcoCredentials(
 		return err
 	}
 
-	existing, err := loadExistingCostcoConfig(configPath)
+	existing, err := loadExistingCostcoConfig(configPath, account)
 	if err != nil {
 		return err
 	}
@@ -1001,7 +991,7 @@ func replaceCostcoCredentials(
 		prevTokenBytes []byte
 		prevHadTokens  bool
 	)
-	prevBytes, prevErr := readSnapshotFile(tokenPath, costcoTokenInspectSpec(tokenPath))
+	prevBytes, prevErr := readSnapshotFile(tokenPath, costcoTokenInspectSpec(account))
 	switch {
 	case prevErr == nil:
 		prevTokenBytes = prevBytes
@@ -1078,8 +1068,8 @@ func replaceCostcoCredentials(
 	return nil
 }
 
-func loadExistingCostcoConfig(configPath string) (*CostcoStoredConfig, error) {
-	saved, err := LoadCostcoConfig(configPath)
+func loadExistingCostcoConfig(configPath, account string) (*CostcoStoredConfig, error) {
+	saved, err := LoadCostcoConfig(configPath, account)
 	if err != nil {
 		// Allow connect to repair a malformed regular config.json while
 		// propagating unsafe paths and I/O errors so existing config is never
@@ -1131,7 +1121,7 @@ func ResolveCostcoClientConfig(cfg *config.Config, account, configDir string, sa
 // COSTCO_WAREHOUSE / providers.costco.warehouse_number apply only when account
 // is empty.
 func resolveCostcoWarehouseForAccount(configPath string, cfg *config.Config, account, discovered string) (requestWarehouse, persistWarehouse string, err error) {
-	existing, err := loadExistingCostcoConfig(configPath)
+	existing, err := loadExistingCostcoConfig(configPath, account)
 	if err != nil {
 		return "", "", err
 	}

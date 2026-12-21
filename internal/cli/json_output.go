@@ -574,8 +574,7 @@ func toStaleUnmatchedAlerts(items []staleUnmatchedItem) []StaleUnmatchedAlert {
 }
 
 func buildProviderSyncJSONOutput(
-	provider string,
-	account string,
+	target targets.Target,
 	owner string,
 	flags SyncFlags,
 	res *sync.Result,
@@ -583,6 +582,8 @@ func buildProviderSyncJSONOutput(
 	now time.Time,
 	duration time.Duration,
 ) (ProviderSyncJSONOutput, error) {
+	provider := target.Provider
+	account := target.Account
 	if now.IsZero() {
 		now = time.Now()
 	}
@@ -632,7 +633,7 @@ func buildProviderSyncJSONOutput(
 	var staleErr error
 	if repo != nil && flags.OrderID == "" {
 		var stale []staleUnmatchedItem
-		stale, staleErr = collectStaleUnmatched(repo, staleScopesForProvider(provider, account, flags.LookbackDays, true), now)
+		stale, staleErr = collectStaleUnmatched(repo, staleScopesForProvider(provider, account, flags.LookbackDays, !target.DistinctLegacy), now)
 		out.ActionRequired.StaleUnmatched = toStaleUnmatchedAlerts(stale)
 		if staleErr != nil {
 			wrapped := fmt.Errorf("list stale unmatched orders: %w", staleErr)

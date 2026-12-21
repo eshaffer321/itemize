@@ -152,7 +152,7 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
 		ResolvedUserID:  "u-2",
 		IsShared:        false,
 	}, setRes)
-	assert.Equal(t, "jane@example.com", svc.ResolveOwner("amazon", "wife"))
+	assert.Equal(t, "jane@example.com", svc.ResolveTargetOwner("amazon", "wife", false))
 
 	// Set costco to Shared works without Monarch household (fetchHousehold == nil).
 	sharedRes, err := svc.Set(t.Context(), "costco", "shared", nil)
@@ -166,7 +166,7 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
 		ResolvedUserID:  "",
 		IsShared:        true,
 	}, sharedRes)
-	assert.Equal(t, SharedOwnerValue, svc.ResolveOwner("costco", ""))
+	assert.Equal(t, SharedOwnerValue, svc.ResolveTargetOwner("costco", "", true))
 
 	// Clear walmart removes owners.yaml override and exposes config.yaml fallback ("Erick").
 	clearWalmart, err := svc.Clear("walmart")
@@ -178,19 +178,19 @@ func TestService_ListSetClearAndFallback(t *testing.T) {
 		Cleared:        true,
 		EffectiveOwner: "Erick",
 	}, clearWalmart)
-	assert.Equal(t, "Erick", svc.ResolveOwner("walmart", ""))
+	assert.Equal(t, "Erick", svc.ResolveTargetOwner("walmart", "", false))
 
 	// Clear amazon:wife exposes config.yaml account fallback ("Erick").
 	clearWife, err := svc.Clear("amazon:wife")
 	require.NoError(t, err)
 	assert.Equal(t, "Erick", clearWife.EffectiveOwner)
-	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", "wife"))
+	assert.Equal(t, "Erick", svc.ResolveTargetOwner("amazon", "wife", false))
 
 	// Clear costco leaves no fallback owner.
 	clearCostco, err := svc.Clear("costco")
 	require.NoError(t, err)
 	assert.Equal(t, "", clearCostco.EffectiveOwner)
-	assert.Equal(t, "", svc.ResolveOwner("costco", ""))
+	assert.Equal(t, "", svc.ResolveTargetOwner("costco", "", true))
 
 	// Clear provider-level amazon fallback reports base amazon.owner ("Shared"), not amazon:default ("Erick").
 	clearAmazonFallback, err := svc.Clear("amazon")
@@ -208,12 +208,13 @@ func TestService_ValidationAndErrorPaths(t *testing.T) {
 	_, err := NewService(nil, badPath, nil)
 	require.Error(t, err)
 
-	// Nil Service ResolveOwner and EffectiveConfig are safe.
+	// Nil Service ResolveTargetOwner and EffectiveConfig are safe.
 	var nilSvc *Service
-	assert.Equal(t, "", nilSvc.ResolveOwner("walmart", ""))
+	assert.Equal(t, "", nilSvc.ResolveTargetOwner("walmart", "", false))
 	assert.Nil(t, nilSvc.EffectiveConfig())
 
-	// Legacy single-provider AccountName fallback is preserved through EffectiveConfig and ResolveOwner.
+	// Legacy single-provider AccountName fallback is preserved through EffectiveConfig,
+	// while ResolveTargetOwner resolves already-resolved targets directly.
 	legacyCfg := &config.Config{
 		Providers: config.ProvidersConfig{
 			Amazon: config.AmazonConfig{
@@ -224,7 +225,7 @@ func TestService_ValidationAndErrorPaths(t *testing.T) {
 	}
 	legacySvc, err := NewService(legacyCfg, filepath.Join(dir, "legacy-owners.yaml"), nil)
 	require.NoError(t, err)
-	assert.Equal(t, SharedOwnerValue, legacySvc.ResolveOwner("amazon", ""))
+	assert.Equal(t, SharedOwnerValue, legacySvc.ResolveTargetOwner("amazon", "wife", false))
 	assert.Equal(t, SharedOwnerValue, legacySvc.EffectiveConfig().ResolveOwner("amazon", ""))
 
 	// Discovery errors propagate from Targets/List.
@@ -322,22 +323,22 @@ func TestService_ConcurrentSetClearListResolve(t *testing.T) {
 		}(i)
 	}
 
-	// Readers hammering ResolveOwner and List concurrently.
+	// Readers hammering ResolveTargetOwner and List concurrently.
 	for range 4 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for range 20 {
-				owner := svc.ResolveOwner("amazon", "wife")
+				owner := svc.ResolveTargetOwner("amazon", "wife", false)
 				if owner != "" && owner != "jane@example.com" {
 					errs <- errors.New("unexpected owner value: " + owner)
 					return
 				}
-				if svc.ResolveOwner("amazon", "personal") != "Erick" {
+				if svc.ResolveTargetOwner("amazon", "personal", false) != "Erick" {
 					errs <- errors.New("lost amazon:personal owner during concurrent writes")
 					return
 				}
-				if svc.ResolveOwner("walmart", "") != "Erick" {
+				if svc.ResolveTargetOwner("walmart", "", false) != "Erick" {
 					errs <- errors.New("lost base walmart owner during concurrent writes")
 					return
 				}
@@ -362,6 +363,7 @@ func TestService_ConcurrentSetClearListResolve(t *testing.T) {
 }
 
 func TestService_LegacyUnnamedAccountUsesDefaultKeyEvenWhenAccountNameSet(t *testing.T) {
+	testenv.Isolate(t)
 	dir := t.TempDir()
 	ownersPath := filepath.Join(dir, "owners.yaml")
 
@@ -420,6 +422,7 @@ func TestService_LegacyUnnamedAccountUsesDefaultKeyEvenWhenAccountNameSet(t *tes
 }
 
 func TestService_CoexistingLegacyAndNamedDefaultCostcoStayDistinct(t *testing.T) {
+	testenv.Isolate(t)
 	dir := t.TempDir()
 	ownersPath := filepath.Join(dir, "owners.yaml")
 
@@ -427,7 +430,7 @@ func TestService_CoexistingLegacyAndNamedDefaultCostcoStayDistinct(t *testing.T)
 		Providers: config.ProvidersConfig{
 			Costco: config.CostcoConfig{
 				Owner:         "Erick",
-				AccountOwners: map[string]string{"default": "Jane"},
+				AccountOwners: map[string]string{"": "StaleBlank", "default": "Jane"},
 			},
 		},
 	}
@@ -442,12 +445,32 @@ func TestService_CoexistingLegacyAndNamedDefaultCostcoStayDistinct(t *testing.T)
 	assert.Equal(t, "costco", rows[0].Target)
 	assert.Equal(t, "", rows[0].Account)
 	assert.Equal(t, "Costco (~/.costco)", rows[0].DisplayName)
-	assert.Equal(t, "Erick", rows[0].ConfiguredOwner)
+	assert.Equal(t, "Erick", rows[0].ConfiguredOwner, "legacy row reads Costco.Owner consistently with LookupTarget/Set/Clear")
 
 	assert.Equal(t, "costco:default", rows[1].Target)
 	assert.Equal(t, "default", rows[1].Account)
 	assert.Equal(t, "Costco (default)", rows[1].DisplayName)
 	assert.Equal(t, "Jane", rows[1].ConfiguredOwner)
+
+	// LookupTarget, Set, and Clear on "costco" round-trip through Costco.Owner without leaking blank or default keys.
+	lookedUp, err := svc.LookupTarget("costco")
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", lookedUp.ConfiguredOwner)
+
+	setRes, err := svc.Set(t.Context(), "costco", SharedOwnerValue, nil)
+	require.NoError(t, err)
+	assert.Equal(t, SharedOwnerValue, setRes.ConfiguredOwner)
+	assert.Equal(t, SharedOwnerValue, svc.ResolveTargetOwner("costco", "", true))
+	assert.Equal(t, "Jane", svc.ResolveTargetOwner("costco", "default", false))
+
+	rowsAfterSet, err := svc.List(testHousehold())
+	require.NoError(t, err)
+	assert.Equal(t, SharedOwnerValue, rowsAfterSet[0].ConfiguredOwner)
+	assert.Equal(t, "Jane", rowsAfterSet[1].ConfiguredOwner)
+
+	clearRes, err := svc.Clear("costco")
+	require.NoError(t, err)
+	assert.Equal(t, "Erick", clearRes.EffectiveOwner)
 
 	// Service.ResolveTargetOwner matches the distinct rows and handles nil safely.
 	var nilSvc *Service
@@ -484,12 +507,12 @@ func TestService_UnnamedAmazonWithLegacyBlankAndDefaultAccountOwners(t *testing.
 	require.Len(t, rows, 1)
 	assert.Equal(t, "amazon:default", rows[0].Target)
 	assert.Equal(t, SharedOwnerValue, rows[0].ConfiguredOwner)
-	assert.Equal(t, SharedOwnerValue, svc.ResolveOwner("amazon", ""))
+	assert.Equal(t, SharedOwnerValue, svc.ResolveTargetOwner("amazon", "", false))
 
 	// Updating amazon:default updates both the displayed row and sync resolution.
 	_, err = svc.Set(t.Context(), rows[0].Target, "Erick", staticHousehold(testHousehold()))
 	require.NoError(t, err)
-	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", ""))
+	assert.Equal(t, "Erick", svc.ResolveTargetOwner("amazon", "", false))
 
 	rowsAfterSet, err := svc.List(testHousehold())
 	require.NoError(t, err)
@@ -500,7 +523,7 @@ func TestService_UnnamedAmazonWithLegacyBlankAndDefaultAccountOwners(t *testing.
 	clearRes, err := svc.Clear(rows[0].Target)
 	require.NoError(t, err)
 	assert.Equal(t, "", clearRes.EffectiveOwner)
-	assert.Equal(t, "", svc.ResolveOwner("amazon", ""))
+	assert.Equal(t, "", svc.ResolveTargetOwner("amazon", "", false))
 }
 
 func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
@@ -578,7 +601,7 @@ func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Set did not complete after external file lock release")
 	}
-	assert.Equal(t, SharedOwnerValue, svc.ResolveOwner("walmart", ""))
+	assert.Equal(t, SharedOwnerValue, svc.ResolveTargetOwner("walmart", "", false))
 
 	// Verify Clear also keeps snapshot readers unblocked while waiting on external lock.
 	unlockExternal2, err := procguard.LockSidecar(ownersPath, nil)
@@ -599,13 +622,13 @@ func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
 
 	readClearDone := make(chan string, 1)
 	go func() {
-		readClearDone <- svc.ResolveOwner("walmart", "")
+		readClearDone <- svc.ResolveTargetOwner("walmart", "", false)
 	}()
 	select {
 	case got := <-readClearDone:
 		assert.Equal(t, SharedOwnerValue, got)
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("ResolveOwner blocked while Clear waited on external owners.yaml.lock")
+		t.Fatal("ResolveTargetOwner blocked while Clear waited on external owners.yaml.lock")
 	}
 
 	unlockExternal2()
@@ -617,7 +640,7 @@ func TestService_ReadersDoNotBlockOnExternalFileLock(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Clear did not complete after external file lock release")
 	}
-	assert.Equal(t, "Erick", svc.ResolveOwner("walmart", ""))
+	assert.Equal(t, "Erick", svc.ResolveTargetOwner("walmart", "", false))
 }
 
 func TestService_SetRejectsEnvKeyCollisionWithoutCorruptingFile(t *testing.T) {
@@ -631,11 +654,11 @@ func TestService_SetRejectsEnvKeyCollisionWithoutCorruptingFile(t *testing.T) {
 
 	svc, err := NewService(&config.Config{}, ownersPath, nil)
 	require.NoError(t, err)
-	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", "wife"))
+	assert.Equal(t, "Erick", svc.ResolveTargetOwner("amazon", "wife", false))
 
 	_, err = svc.Set(t.Context(), "amazon:wife", SharedOwnerValue, nil)
 	require.Error(t, err)
-	assert.Equal(t, "Erick", svc.ResolveOwner("amazon", "wife"), "live snapshot must stay unchanged on rejected update")
+	assert.Equal(t, "Erick", svc.ResolveTargetOwner("amazon", "wife", false), "live snapshot must stay unchanged on rejected update")
 
 	after, readErr := os.ReadFile(ownersPath)
 	require.NoError(t, readErr)

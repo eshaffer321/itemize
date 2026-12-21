@@ -156,15 +156,6 @@ func (s *Service) EffectiveConfig() *config.Config {
 	return s.effectiveSnapshot()
 }
 
-// ResolveOwner resolves the effective configured household owner for a provider
-// and optional account under RLock without mutating any shared *config.Config.
-func (s *Service) ResolveOwner(provider, account string) string {
-	if s == nil {
-		return ""
-	}
-	return s.effectiveSnapshot().ResolveOwner(provider, account)
-}
-
 // ResolveTargetOwner resolves the effective configured household owner for an
 // already-resolved target without AccountName substitution or legacy/default
 // cross-contamination when both coexist.
@@ -394,18 +385,5 @@ func (s *Service) applyUpdatesSerialized(updates []config.OwnerUpdate) (*config.
 }
 
 func effectiveTargetOwner(cfg *config.Config, spec TargetSpec) string {
-	if cfg == nil {
-		return ""
-	}
-	if spec.Account == "" {
-		switch spec.Provider {
-		case targets.ProviderCostco:
-			return strings.TrimSpace(cfg.Providers.Costco.Owner)
-		case targets.ProviderAmazon:
-			return strings.TrimSpace(cfg.Providers.Amazon.Owner)
-		case targets.ProviderTarget:
-			return strings.TrimSpace(cfg.Providers.Target.Owner)
-		}
-	}
-	return cfg.ResolveOwner(spec.Provider, spec.Account)
+	return cfg.ResolveTargetOwner(spec.Provider, spec.Account, spec.Account == "")
 }

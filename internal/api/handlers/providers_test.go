@@ -244,6 +244,36 @@ func TestProvidersHandler_List(t *testing.T) {
 		}
 	})
 
+	t.Run("disabled multi-account provider resolves owner using configured default account_name", func(t *testing.T) {
+		disabled := false
+		cfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Amazon: config.AmazonConfig{
+					Enabled:       &disabled,
+					AccountName:   "wife",
+					AccountOwners: map[string]string{"default": "Erick", "wife": "Jane"},
+				},
+			},
+		}
+		h := NewProvidersHandler(cfg, func(*config.Config) (targets.Discovery, error) { return targets.Discovery{}, nil }, nil)
+		rec := httptest.NewRecorder()
+		h.List(rec, httptest.NewRequest(http.MethodGet, "/api/providers", nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+
+		var resp dto.ProvidersResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		var amazonEntry *dto.ProviderTargetResponse
+		for i := range resp.Providers {
+			if resp.Providers[i].Provider == targets.ProviderAmazon {
+				amazonEntry = &resp.Providers[i]
+				break
+			}
+		}
+		require.NotNil(t, amazonEntry)
+		assert.Equal(t, "disabled", amazonEntry.Status)
+		assert.Equal(t, "Jane", amazonEntry.Owner)
+	})
+
 	t.Run("effectiveCfg overrides static config owners", func(t *testing.T) {
 		cfg := &config.Config{
 			Providers: config.ProvidersConfig{

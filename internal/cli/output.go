@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
-	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	appunmatched "github.com/eshaffer321/itemize/internal/application/unmatched"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
@@ -554,12 +553,6 @@ func staleScopesForProvider(provider, account string, lookbackDays int, includeD
 		return nil
 	}
 	acct := strings.TrimSpace(account)
-	if p == "costco" && includeDefaultAlias {
-		acct = connectadapter.ResolveCostcoAccountAlias(acct)
-		if acct == "" && connectadapter.HasCostcoNamedDefault() {
-			includeDefaultAlias = false
-		}
-	}
 	if (p == "amazon" || p == "costco") && acct == "" {
 		scopes := []StaleTargetScope{{
 			Provider:     p,

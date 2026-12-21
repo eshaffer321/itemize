@@ -315,7 +315,7 @@ func RunConnectCommand(
 			Connection: summary,
 		})
 	}
-	return writeConnectSummary(out, summary)
+	return writeConnectSummary(out, cfg, summary)
 }
 
 // RunDisconnectCommand executes `itemize disconnect <target> [-account <name>] [-json]`.
@@ -416,8 +416,8 @@ func validateConnectPasteTarget(svc *appconnect.Service, target, account string)
 			if !desc.SupportsAccounts && acct != "" {
 				return asUsageError(appconnect.ErrAccountUnsupported)
 			}
-			if acct != "" && !targets.IsValidAccountName(acct) {
-				return asUsageError(fmt.Errorf("invalid %s account name %q: %w (use only letters, numbers, dashes, and underscores)", desc.DisplayName, acct, appconnect.ErrInvalidAccountName))
+			if err := targets.ValidateAccountName(target, acct); err != nil {
+				return asUsageError(err)
 			}
 			return nil
 		}
@@ -440,7 +440,7 @@ func classifyConnectStartError(err error) error {
 	return err
 }
 
-func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
+func writeConnectSummary(out io.Writer, cfg *config.Config, s *appconnect.ConnectionSummary) error {
 	if s == nil {
 		return nil
 	}
@@ -510,6 +510,18 @@ func writeConnectSummary(out io.Writer, s *appconnect.ConnectionSummary) error {
 		if s.Account != "" {
 			_, err := fmt.Fprintf(out, "Next: test safely with:\n  itemize costco -account %s -dry-run -days 14 -max 1\n", s.Account)
 			return err
+		}
+		if configuredAcct := config.ConfiguredAccountName(cfg, targets.ProviderCostco); configuredAcct != "" {
+			hasNamedDefault, err := connectadapter.HasCostcoNamedDefault()
+			if err == nil && !hasNamedDefault {
+				if configuredAcct != "default" {
+					_, err := fmt.Fprintf(out, "Note: providers.costco.account_name is set to %q, so bare 'itemize costco' targets that account.\nNext: test this legacy ~/.costco/ session safely with:\n  itemize costco -account default -dry-run -days 14 -max 1\n", configuredAcct)
+					return err
+				}
+			} else {
+				_, err := fmt.Fprintf(out, "Note: providers.costco.account_name is set to %q, so bare 'itemize costco' targets that account.\nNext: clear providers.costco.account_name / COSTCO_ACCOUNT_NAME to test this legacy ~/.costco/ session with:\n  itemize costco -dry-run -days 14 -max 1\n", configuredAcct)
+				return err
+			}
 		}
 		_, err := fmt.Fprintln(out, "Next: test safely with:\n  itemize costco -dry-run -days 14 -max 1")
 		return err

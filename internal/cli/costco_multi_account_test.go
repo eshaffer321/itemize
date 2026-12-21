@@ -489,7 +489,7 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 		// Empty state.
 		rEmpty := newTestRouter(t, RouterDeps{
 			LoadConfig:         func() *config.Config { return &config.Config{} },
-			ListCostcoAccounts: func() ([]string, error) { return nil, nil },
+			ListCostcoAccounts: func() ([]string, bool, error) { return nil, false, nil },
 		})
 		code, stdout, stderr := runTestCLI(t, rEmpty, []string{"costco", "-list-accounts"}, "")
 		assert.Equal(t, ExitCodeOK, code)
@@ -498,13 +498,13 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 		assert.Contains(t, stdout, "itemize connect costco -account <name>")
 
 		// Legacy + named accounts (text + JSON).
-		var syncedAccount string
+		var syncedTarget targets.Target
 		rPop := newTestRouter(t, RouterDeps{
 			LoadConfig:         func() *config.Config { return cfg },
-			ListCostcoAccounts: func() ([]string, error) { return []string{"", "partner"}, nil },
-			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, providerName, account string, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
-				assert.Equal(t, "costco", providerName)
-				syncedAccount = account
+			ListCostcoAccounts: func() ([]string, bool, error) { return []string{"", "partner"}, false, nil },
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, target targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				assert.Equal(t, "costco", target.Provider)
+				syncedTarget = target
 				return &sync.Result{}, nil
 			},
 		})
@@ -531,26 +531,82 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 		assert.False(t, payload.Accounts[1].Legacy)
 		assert.Equal(t, "Jane", payload.Accounts[1].Owner)
 
-		// -account flag forwards explicit account; omitting falls back to AccountName.
+		// Disconnected config-only named default (hasNamedDefault=true) keeps legacy owner on Costco.Owner.
+		coexistCfg := &config.Config{
+			Providers: config.ProvidersConfig{
+				Costco: config.CostcoConfig{
+					Owner:         "LegacyOwner",
+					AccountOwners: map[string]string{"default": "NamedDefaultOwner"},
+				},
+			},
+		}
+		rDisconnectedNamed := newTestRouter(t, RouterDeps{
+			LoadConfig:         func() *config.Config { return coexistCfg },
+			ListCostcoAccounts: func() ([]string, bool, error) { return []string{""}, true, nil },
+		})
+		code, stdout, stderr = runTestCLI(t, rDisconnectedNamed, []string{"costco", "-list-accounts"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+		assert.Empty(t, stderr)
+		assert.Contains(t, stdout, "default (legacy ~/.costco)  (owner: LegacyOwner)")
+		code, stdout, stderr = runTestCLI(t, rDisconnectedNamed, []string{"costco", "-list-accounts", "-json"}, "")
+		assert.Equal(t, ExitCodeOK, code)
+		assert.Empty(t, stderr)
+		var coexistPayload ProviderListAccountsJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &coexistPayload))
+		require.Len(t, coexistPayload.Accounts, 1)
+		assert.Equal(t, "LegacyOwner", coexistPayload.Accounts[0].Owner)
+
+		// -account flag forwards explicit account; omitting falls back to AccountName;
+		// -account default aliases to legacy "" before dispatch when legacy-only.
 		code, _, stderr = runTestCLI(t, rPop, []string{"costco", "-account", "other", "-dry-run"}, "")
 		assert.Equal(t, ExitCodeOK, code, "stderr=%s", stderr)
-		assert.Equal(t, "other", syncedAccount)
+		assert.Equal(t, "other", syncedTarget.Account)
 
 		code, _, stderr = runTestCLI(t, rPop, []string{"costco", "-dry-run"}, "")
 		assert.Equal(t, ExitCodeOK, code, "stderr=%s", stderr)
-		assert.Equal(t, "partner", syncedAccount)
+		assert.Equal(t, "partner", syncedTarget.Account)
+
+		code, _, stderr = runTestCLI(t, rPop, []string{"costco", "-account", "default", "-dry-run"}, "")
+		assert.Equal(t, ExitCodeOK, code, "stderr=%s", stderr)
+		assert.Equal(t, "", syncedTarget.Account)
+		assert.False(t, syncedTarget.DistinctLegacy)
+
+		// Symlink error on legacy ~/.costco/tokens.json hit via -account default reports legacy path and fix hint.
+		rSymErr := newTestRouter(t, RouterDeps{
+			LoadConfig:         func() *config.Config { return &config.Config{} },
+			ListCostcoAccounts: func() ([]string, bool, error) { return []string{""}, false, nil },
+			RunProviderSync: func(_ context.Context, _ *config.Config, _ *slog.Logger, target targets.Target, _ SyncFlags, _ io.Reader, _ io.Writer) (*sync.Result, error) {
+				assert.Equal(t, "", target.Account, "default must alias to legacy before dispatch")
+				return nil, &stagedError{stage: "provider_create", err: fmt.Errorf("failed to create provider: %w", connectadapter.ErrCostcoTokenSymlink)}
+			},
+		})
+		code, _, stderr = runTestCLI(t, rSymErr, []string{"costco", "-account", "default", "-dry-run"}, "")
+		assert.Equal(t, ExitCodeAuth, code)
+		assert.Contains(t, stderr, "~/.costco/tokens.json")
+		assert.Contains(t, stderr, "itemize connect costco'")
+		assert.NotContains(t, stderr, "accounts/default")
+
+		code, stdout, _ = runTestCLI(t, rSymErr, []string{"costco", "-account", "default", "-dry-run", "-json"}, "")
+		assert.Equal(t, ExitCodeAuth, code)
+		var symJSON ProviderSyncJSONOutput
+		require.NoError(t, json.Unmarshal([]byte(stdout), &symJSON))
+		assert.Equal(t, "", symJSON.Account)
+		require.NotNil(t, symJSON.Error)
+		assert.Contains(t, symJSON.Error.Fix, "~/.costco/tokens.json")
+		assert.Contains(t, symJSON.Error.Fix, "itemize connect costco")
+		assert.NotContains(t, symJSON.Error.Fix, "accounts/default")
 
 		// List error surfaces exit 1.
 		rErr := newTestRouter(t, RouterDeps{
 			LoadConfig:         func() *config.Config { return &config.Config{} },
-			ListCostcoAccounts: func() ([]string, error) { return nil, os.ErrPermission },
+			ListCostcoAccounts: func() ([]string, bool, error) { return nil, false, os.ErrPermission },
 		})
 		code, _, stderr = runTestCLI(t, rErr, []string{"costco", "-list-accounts"}, "")
 		assert.Equal(t, ExitCodeError, code)
 		assert.Contains(t, stderr, "Failed to list Costco accounts")
 	})
 
-	t.Run("default alias and AccountName isolation in single-provider creation", func(t *testing.T) {
+	t.Run("strict verbatim account opening and AccountName isolation in provider creation", func(t *testing.T) {
 		home := testenv.Isolate(t)
 		baseDir := filepath.Join(home, ".costco")
 		partnerDir := filepath.Join(baseDir, "accounts", "partner")
@@ -567,12 +623,12 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 			},
 		}
 
-		// With only legacy ~/.costco/ and named partner (no accounts/default/),
-		// "default" aliases to legacy ~/.costco/ so unmatched retry hints and
-		// POST /api/sync {"provider":"costco","account":"default"} succeed.
-		pDef, err := NewCostcoProviderWithLogger(cfg, nil, "default")
-		require.NoError(t, err)
-		require.NotNil(t, pDef)
+		// NewCostcoProviderWithLogger opens account strictly verbatim (no late
+		// "default" -> "" aliasing) so a queued named "default" job fails loudly
+		// if accounts/default/ disappears instead of silently syncing legacy ~/.costco/.
+		_, err := NewCostcoProviderWithLogger(cfg, nil, "default")
+		require.ErrorIs(t, err, ErrProviderNotConfigured)
+		assert.Contains(t, err.Error(), "accounts/default/tokens.json")
 
 		// Explicit "" in multi-sync (newProviderForAccount) stays on legacy ~/.costco/
 		// even when AccountName="partner" is configured (verified by removing partner tokens).
@@ -584,8 +640,7 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 		_, err = newProviderForAccount(context.Background(), cfg, nil, targets.ProviderCostco, "partner")
 		require.ErrorIs(t, err, ErrProviderNotConfigured)
 
-		// Once a broken ~/.costco/accounts/default/ exists, "default" must fail loudly
-		// rather than silently falling back to legacy ~/.costco/.
+		// Broken ~/.costco/accounts/default/ also fails loudly with token parse error.
 		namedDefDir := filepath.Join(baseDir, "accounts", "default")
 		require.NoError(t, os.MkdirAll(namedDefDir, 0o700))
 		require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{corrupt`), 0o600))
@@ -595,27 +650,19 @@ func TestCostcoMultiAccount_EdgeCasesAndListAccounts(t *testing.T) {
 	})
 
 	t.Run("coexisting legacy and named default preserve distinct unmatched accounts and stale scopes", func(t *testing.T) {
-		home := testenv.Isolate(t)
-		baseDir := filepath.Join(home, ".costco")
-		require.NoError(t, os.MkdirAll(baseDir, 0o700))
-		require.NoError(t, os.WriteFile(filepath.Join(baseDir, "tokens.json"), []byte(`{"id_token":"leg","refresh_token":"rt"}`), 0o600))
+		testenv.Isolate(t)
 
-		// Legacy-only: default alias queries both "" and "default" stale scopes.
-		legacyOnlyScopes := staleScopesForProvider("costco", "default", 14, true)
+		// Pure staleScopesForProvider honors caller-resolved account and includeDefaultAlias (!DistinctLegacy).
+		legacyOnlyScopes := staleScopesForProvider("costco", "", 14, true)
 		require.Len(t, legacyOnlyScopes, 2)
 		assert.Equal(t, "", legacyOnlyScopes[0].Account)
 		assert.Equal(t, "default", legacyOnlyScopes[1].Account)
-
-		// Add named ~/.costco/accounts/default/ -> both stay strictly isolated in stale scopes.
-		namedDefDir := filepath.Join(baseDir, "accounts", "default")
-		require.NoError(t, os.MkdirAll(namedDefDir, 0o700))
-		require.NoError(t, os.WriteFile(filepath.Join(namedDefDir, "tokens.json"), []byte(`{"id_token":"named","refresh_token":"rt"}`), 0o600))
 
 		namedOnlyScopes := staleScopesForProvider("costco", "default", 14, true)
 		require.Len(t, namedOnlyScopes, 1)
 		assert.Equal(t, "default", namedOnlyScopes[0].Account)
 
-		legacyIsolatedScopes := staleScopesForProvider("costco", "", 14, true)
+		legacyIsolatedScopes := staleScopesForProvider("costco", "", 14, false)
 		require.Len(t, legacyIsolatedScopes, 1)
 		assert.Equal(t, "", legacyIsolatedScopes[0].Account)
 

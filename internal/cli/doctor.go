@@ -16,6 +16,7 @@ import (
 	targetgo "github.com/daslicious/target-go"
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/clients/localprobe"
+	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/sync"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -292,7 +293,7 @@ func checkCostcoDoctor(ctx context.Context, cfg *config.Config, target targets.T
 		if tokens == nil || (tokens.IDToken == "" && tokens.RefreshToken == "") {
 			detail := tokState.detail
 			if detail == "" {
-				detail = targets.CostcoDisplayPath(account, "tokens.json") + " not found"
+				detail = connectadapter.CostcoDisplayPath(account, "tokens.json") + " not found"
 			}
 			return doctor.ProviderOutcome{
 				Status: doctor.StatusFail,

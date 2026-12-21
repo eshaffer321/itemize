@@ -433,7 +433,7 @@ func TestServeAndTargetProviderAccountWiring(t *testing.T) {
 		}
 		cfg.Providers.Target.AccountName = "wife"
 
-		_, err := defaultRunProviderSync(context.Background(), cfg, slog.Default(), "target", "", SyncFlags{DryRun: true}, bytes.NewReader(nil), io.Discard)
+		_, err := defaultRunProviderSync(context.Background(), cfg, slog.Default(), targets.Target{Provider: "target"}, SyncFlags{DryRun: true}, bytes.NewReader(nil), io.Discard)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "session-wife.json")
 	})
