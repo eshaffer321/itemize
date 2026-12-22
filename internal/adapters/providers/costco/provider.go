@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	costcogo "github.com/eshaffer321/costco-go/pkg/costco"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmretry"
 	connectadapter "github.com/eshaffer321/itemize/internal/adapters/connect"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -82,22 +83,8 @@ func NewProvider(appCfg *config.Config, account string, logger *slog.Logger) *Pr
 		logger:       logger,
 		newSDKClient: defaultCostcoSDKClient,
 		rateLimit:    3 * time.Second, // Conservative rate limit for Costco
-		sleep:        sleepContext,
+		sleep:        llmretry.SleepWithContext,
 		now:          time.Now,
-	}
-}
-
-func sleepContext(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		return ctx.Err()
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
 	}
 }
 
@@ -111,7 +98,7 @@ func (p *Provider) waitRateLimit(ctx context.Context) error {
 	}
 	sleep := p.sleep
 	if sleep == nil {
-		sleep = sleepContext
+		sleep = llmretry.SleepWithContext
 	}
 	if remaining := p.rateLimit - now().Sub(p.lastRequest); remaining > 0 {
 		return sleep(ctx, remaining)
@@ -394,6 +381,9 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 			fullReceipt, err := client.GetReceiptDetail(ctx, receipt.TransactionBarcode, documentType)
 			p.markRequestDone()
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return orders, fmt.Errorf("cancelled while fetching receipt details: %w", ctxErr)
+				}
 				p.log().Warn("failed to get receipt details",
 					slog.String("barcode", receipt.TransactionBarcode),
 					slog.String("documentType", receipt.DocumentType),

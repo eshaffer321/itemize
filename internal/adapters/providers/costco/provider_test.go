@@ -2813,6 +2813,13 @@ func TestProvider_RateLimit_PacingAndCancellation(t *testing.T) {
 					Total:              15,
 					TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA", AmountTender: 15}},
 				},
+				"BARCODE_00001": {
+					TransactionBarcode: "BARCODE_00001",
+					DocumentType:       "WarehouseReceipts",
+					TransactionDate:    "2026-12-01",
+					Total:              20,
+					TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA", AmountTender: 20}},
+				},
 			},
 		}
 		p := &Provider{
@@ -2842,8 +2849,14 @@ func TestProvider_RateLimit_PacingAndCancellation(t *testing.T) {
 		sleeps = nil
 		current = current.Add(1200 * time.Millisecond)
 		order, err := p.GetOrderDetails(context.Background(), "BARCODE_00001")
-		require.Error(t, err) // not in details map; pacing wait still occurred before the call
-		assert.Nil(t, order)
+		require.NoError(t, err)
+		assert.Equal(t, "BARCODE_00001", order.GetID())
+		assert.Equal(t, []time.Duration{1800 * time.Millisecond}, sleeps)
+
+		// Advance less than rateLimit before HealthCheck to verify HealthCheck also paces.
+		sleeps = nil
+		current = current.Add(1200 * time.Millisecond)
+		require.NoError(t, p.HealthCheck(context.Background()))
 		assert.Equal(t, []time.Duration{1800 * time.Millisecond}, sleeps)
 
 		// Advance past rateLimit before HealthCheck to verify no sleep is issued.
@@ -2981,20 +2994,59 @@ func TestProvider_RateLimit_PacingAndCancellation(t *testing.T) {
 		assert.Equal(t, 1, client.onlineCalls)
 		assert.Equal(t, 0, client.receiptsCalls)
 	})
+	t.Run("context cancel during GetReceiptDetail fails fast without summary fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		client := &cancelingDetailCostcoClient{
+			cancel: cancel,
+			receipts: &costcogo.ReceiptsWithCountsResponse{
+				Receipts: []costcogo.Receipt{
+					{
+						TransactionBarcode: "B1",
+						DocumentType:       "WarehouseReceipts",
+						TransactionDate:    "2026-12-01",
+						Total:              15,
+						TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA", AmountTender: 15}},
+					},
+					{
+						TransactionBarcode: "B2",
+						DocumentType:       "WarehouseReceipts",
+						TransactionDate:    "2026-12-02",
+						Total:              25,
+						TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA", AmountTender: 25}},
+					},
+				},
+			},
+		}
+		p := &Provider{
+			client: client,
+			logger: slog.New(slog.DiscardHandler),
+		}
+
+		res, err := p.FetchOrders(ctx, opts)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.Equal(t, []string{"B1"}, client.detailCalls)
+	})
 }
 
-func TestSleepContext(t *testing.T) {
-	t.Run("zero duration checks context", func(t *testing.T) {
-		require.NoError(t, sleepContext(context.Background(), 0))
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		require.ErrorIs(t, sleepContext(ctx, 0), context.Canceled)
-	})
+type cancelingDetailCostcoClient struct {
+	cancel      context.CancelFunc
+	receipts    *costcogo.ReceiptsWithCountsResponse
+	detailCalls []string
+}
 
-	t.Run("positive duration returns nil or canceled error", func(t *testing.T) {
-		require.NoError(t, sleepContext(context.Background(), time.Millisecond))
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		require.ErrorIs(t, sleepContext(ctx, time.Minute), context.Canceled)
-	})
+func (c *cancelingDetailCostcoClient) GetOnlineOrders(_ context.Context, _, _ string, _, _ int) (*costcogo.OnlineOrdersResponse, error) {
+	return &costcogo.OnlineOrdersResponse{}, nil
+}
+
+func (c *cancelingDetailCostcoClient) GetReceipts(_ context.Context, _, _, _, _ string) (*costcogo.ReceiptsWithCountsResponse, error) {
+	return c.receipts, nil
+}
+
+func (c *cancelingDetailCostcoClient) GetReceiptDetail(_ context.Context, barcode, _ string) (*costcogo.Receipt, error) {
+	c.detailCalls = append(c.detailCalls, barcode)
+	c.cancel()
+	return nil, context.Canceled
 }
