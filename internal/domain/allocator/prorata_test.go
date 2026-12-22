@@ -133,18 +133,112 @@ func TestAllocate_AllFreeItems(t *testing.T) {
 }
 
 func TestAllocate_RoundingAdjustment(t *testing.T) {
-	// Create a scenario where rounding would cause mismatch
-	items := []Item{
-		{Name: "Item A", ListPrice: 33.33},
-		{Name: "Item B", ListPrice: 33.33},
-		{Name: "Item C", ListPrice: 33.34},
+	uniformItems := func(count int, price float64) []Item {
+		items := make([]Item, count)
+		for i := range items {
+			items[i] = Item{Name: "Item", ListPrice: price}
+		}
+		return items
 	}
 
-	result, err := Allocate(items, 100.00)
-	require.NoError(t, err)
+	t.Run("positive remainder on equal items adjusts first item", func(t *testing.T) {
+		items := []Item{
+			{Name: "Item A", ListPrice: 10.00},
+			{Name: "Item B", ListPrice: 10.00},
+			{Name: "Item C", ListPrice: 10.00},
+		}
 
-	// Total should be exactly $100.00 after rounding adjustment
-	assert.Equal(t, 100.00, result.TotalAllocated)
+		result, err := Allocate(items, 10.00)
+		require.NoError(t, err)
+		require.Len(t, result.Allocations, 3)
+
+		assert.Equal(t, 3.34, result.Allocations[0].AllocatedCost)
+		assert.Equal(t, 3.33, result.Allocations[1].AllocatedCost)
+		assert.Equal(t, 3.33, result.Allocations[2].AllocatedCost)
+		assert.Equal(t, 10.00, result.TotalAllocated)
+	})
+
+	t.Run("negative remainder on equal items adjusts first item", func(t *testing.T) {
+		items := []Item{
+			{Name: "Item A", ListPrice: 10.00},
+			{Name: "Item B", ListPrice: 10.00},
+			{Name: "Item C", ListPrice: 10.00},
+		}
+
+		result, err := Allocate(items, 20.00)
+		require.NoError(t, err)
+		require.Len(t, result.Allocations, 3)
+
+		assert.Equal(t, 6.66, result.Allocations[0].AllocatedCost)
+		assert.Equal(t, 6.67, result.Allocations[1].AllocatedCost)
+		assert.Equal(t, 6.67, result.Allocations[2].AllocatedCost)
+		assert.Equal(t, 20.00, result.TotalAllocated)
+	})
+
+	t.Run("largest item in middle absorbs remainder", func(t *testing.T) {
+		items := []Item{
+			{Name: "Small A", ListPrice: 10.00},
+			{Name: "Large B", ListPrice: 40.00},
+			{Name: "Small C", ListPrice: 10.00},
+		}
+
+		result, err := Allocate(items, 20.00)
+		require.NoError(t, err)
+		require.Len(t, result.Allocations, 3)
+
+		assert.Equal(t, 3.33, result.Allocations[0].AllocatedCost)
+		assert.Equal(t, 13.34, result.Allocations[1].AllocatedCost)
+		assert.Equal(t, 3.33, result.Allocations[2].AllocatedCost)
+		assert.Equal(t, 20.00, result.TotalAllocated)
+	})
+
+	t.Run("drift just below 0.10 cap (+0.09) is adjusted", func(t *testing.T) {
+		result, err := Allocate(uniformItems(19, 1.00), 19.09)
+		require.NoError(t, err)
+		require.Len(t, result.Allocations, 19)
+
+		assert.Equal(t, 1.09, result.Allocations[0].AllocatedCost)
+		for i := 1; i < 19; i++ {
+			assert.Equal(t, 1.00, result.Allocations[i].AllocatedCost, "item %d", i)
+		}
+		assert.Equal(t, 19.09, result.TotalAllocated)
+	})
+
+	t.Run("drift at exact 0.10 cap (+0.10) is not adjusted", func(t *testing.T) {
+		result, err := Allocate(uniformItems(21, 1.00), 21.10)
+		require.NoError(t, err)
+		require.Len(t, result.Allocations, 21)
+
+		for i, a := range result.Allocations {
+			assert.Equal(t, 1.00, a.AllocatedCost, "item %d", i)
+		}
+		assert.Equal(t, 21.00, result.TotalAllocated)
+	})
+
+	t.Run("positive drift above 0.10 cap (+0.12) is not adjusted", func(t *testing.T) {
+		// Step 4 intentionally skips adjustments when |diff| >= 0.10 to avoid
+		// distorting a single item's price on large orders; the splitter
+		// rebalances category totals to match the Monarch transaction charge.
+		result, err := Allocate(uniformItems(25, 1.00), 25.12)
+		require.NoError(t, err)
+		require.Len(t, result.Allocations, 25)
+
+		for i, a := range result.Allocations {
+			assert.Equal(t, 1.00, a.AllocatedCost, "item %d", i)
+		}
+		assert.Equal(t, 25.00, result.TotalAllocated)
+	})
+
+	t.Run("negative drift above 0.10 cap (-0.12) is not adjusted", func(t *testing.T) {
+		result, err := Allocate(uniformItems(25, 1.00), 24.88)
+		require.NoError(t, err)
+		require.Len(t, result.Allocations, 25)
+
+		for i, a := range result.Allocations {
+			assert.Equal(t, 1.00, a.AllocatedCost, "item %d", i)
+		}
+		assert.Equal(t, 25.00, result.TotalAllocated)
+	})
 }
 
 func TestAllocate_SmallAmounts(t *testing.T) {
