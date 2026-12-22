@@ -1469,10 +1469,6 @@ func (p *syncTestProvider) FetchOrders(ctx context.Context, _ providers.FetchOpt
 func (p *syncTestProvider) GetOrderDetails(_ context.Context, _ string) (providers.Order, error) {
 	return nil, nil
 }
-func (p *syncTestProvider) SupportsDeliveryTips() bool        { return false }
-func (p *syncTestProvider) SupportsRefunds() bool             { return false }
-func (p *syncTestProvider) SupportsBulkFetch() bool           { return true }
-func (p *syncTestProvider) GetRateLimit() time.Duration       { return 0 }
 func (p *syncTestProvider) HealthCheck(context.Context) error { return nil }
 
 type concurrentClassifyBackend struct {

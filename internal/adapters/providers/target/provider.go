@@ -39,12 +39,8 @@ func NewProvider(api API, logger *slog.Logger) *Provider {
 	return &Provider{api: api, logger: logger, pageSize: 10, maxPages: 10}
 }
 
-func (p *Provider) Name() string                { return "target" }
-func (p *Provider) DisplayName() string         { return "Target" }
-func (p *Provider) SupportsDeliveryTips() bool  { return false }
-func (p *Provider) SupportsRefunds() bool       { return false }
-func (p *Provider) SupportsBulkFetch() bool     { return true }
-func (p *Provider) GetRateLimit() time.Duration { return 3 * time.Second }
+func (p *Provider) Name() string        { return "target" }
+func (p *Provider) DisplayName() string { return "Target" }
 
 // FetchOrders lists in-store and online orders placed between opts.StartDate and opts.EndDate and,
 // with IncludeDetails, reads each one's items (an online order charged in parts gives one Order per

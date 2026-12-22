@@ -115,9 +115,8 @@ func newProvider(client walmartAPI, logger *slog.Logger) *Provider {
 		logger = slog.Default()
 	}
 	return &Provider{
-		client:    client,
-		logger:    logger,
-		rateLimit: 2 * time.Second,
+		client: client,
+		logger: logger,
 	}
 }
 
@@ -135,16 +134,6 @@ func TestNewProviderFromCookieFile(t *testing.T) {
 	assert.NotNil(t, provider)
 	assert.Equal(t, "walmart", provider.Name())
 	assert.Equal(t, "Walmart", provider.DisplayName())
-	assert.Equal(t, 2*time.Second, provider.GetRateLimit())
-}
-
-// TestProvider_SupportsFeatures tests feature flags
-func TestProvider_SupportsFeatures(t *testing.T) {
-	provider := NewProviderFromCookieFile("", nil)
-
-	assert.True(t, provider.SupportsDeliveryTips(), "Walmart supports delivery tips")
-	assert.True(t, provider.SupportsRefunds(), "Walmart supports refunds")
-	assert.True(t, provider.SupportsBulkFetch(), "Walmart supports bulk fetch")
 }
 
 // TestProvider_FetchOrders_EmptyResult tests fetching with no orders

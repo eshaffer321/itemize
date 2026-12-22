@@ -335,6 +335,6 @@ func TestProvider_GetOrderDetails_SanitizesErrors(t *testing.T) {
 // --- Configurable rate limit (review P2, config.go:231) ---
 
 func TestNewProvider_RateLimit(t *testing.T) {
-	assert.Equal(t, defaultRateLimit, NewProvider(nil, nil, 0).GetRateLimit())
-	assert.Equal(t, 3*time.Second, NewProvider(nil, nil, 3*time.Second).GetRateLimit())
+	assert.Equal(t, defaultRateLimit, NewProvider(nil, nil, 0).rateLimit)
+	assert.Equal(t, 3*time.Second, NewProvider(nil, nil, 3*time.Second).rateLimit)
 }

@@ -355,20 +355,6 @@ func summaryMatches(s hdgo.OrderSummary, id string) bool {
 	return id != "" && summaryID(s) == id
 }
 
-// SupportsDeliveryTips — Home Depot orders don't include driver tips.
-func (p *Provider) SupportsDeliveryTips() bool { return false }
-
-// SupportsRefunds — returns are synced as separate orders with a negative
-// total (see RefundOrder).
-func (p *Provider) SupportsRefunds() bool { return true }
-
-// SupportsBulkFetch — ListOrders returns everything in the range.
-func (p *Provider) SupportsBulkFetch() bool { return true }
-
-// GetRateLimit is the pause FetchOrders inserts between successive order
-// detail requests (providers.homedepot.rate_limit, default 1s).
-func (p *Provider) GetRateLimit() time.Duration { return p.rateLimit }
-
 // HealthCheck confirms cookies are valid by issuing a small /orderhistory
 // request via homedepot-go.
 func (p *Provider) HealthCheck(ctx context.Context) error {

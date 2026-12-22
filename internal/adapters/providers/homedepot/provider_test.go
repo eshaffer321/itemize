@@ -91,14 +91,6 @@ func TestProvider_NameAndDisplayName(t *testing.T) {
 	assert.Equal(t, "Home Depot", p.DisplayName())
 }
 
-func TestProvider_Capabilities(t *testing.T) {
-	p := newProvider(&mockClient{}, nil)
-	assert.False(t, p.SupportsDeliveryTips())
-	assert.True(t, p.SupportsRefunds())
-	assert.True(t, p.SupportsBulkFetch())
-	assert.Equal(t, time.Second, p.GetRateLimit())
-}
-
 func TestProvider_FetchOrders_HappyPath(t *testing.T) {
 	summaries := []hdgo.OrderSummary{
 		{OrderOrigin: "online", OrderNumbers: []string{"WD-000-0001"}, SalesDate: "2026-07-01T00:00:00Z", TotalAmount: 42.99},

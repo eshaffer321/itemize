@@ -60,26 +60,6 @@ func (m *MockProvider) GetOrderDetails(ctx context.Context, orderID string) (pro
 	return args.Get(0).(providers.Order), args.Error(1)
 }
 
-func (m *MockProvider) SupportsDeliveryTips() bool {
-	args := m.Called()
-	return args.Bool(0)
-}
-
-func (m *MockProvider) SupportsRefunds() bool {
-	args := m.Called()
-	return args.Bool(0)
-}
-
-func (m *MockProvider) SupportsBulkFetch() bool {
-	args := m.Called()
-	return args.Bool(0)
-}
-
-func (m *MockProvider) GetRateLimit() time.Duration {
-	args := m.Called()
-	return args.Get(0).(time.Duration)
-}
-
 func (m *MockProvider) HealthCheck(ctx context.Context) error {
 	args := m.Called(ctx)
 	return args.Error(0)

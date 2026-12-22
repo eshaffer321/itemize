@@ -971,10 +971,6 @@ func (p *syncHandlerTestProvider) FetchOrders(context.Context, providers.FetchOp
 func (p *syncHandlerTestProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
 	return nil, nil
 }
-func (p *syncHandlerTestProvider) SupportsDeliveryTips() bool        { return false }
-func (p *syncHandlerTestProvider) SupportsRefunds() bool             { return false }
-func (p *syncHandlerTestProvider) SupportsBulkFetch() bool           { return true }
-func (p *syncHandlerTestProvider) GetRateLimit() time.Duration       { return 0 }
 func (p *syncHandlerTestProvider) HealthCheck(context.Context) error { return nil }
 
 type syncHandlerStubBackend struct{}

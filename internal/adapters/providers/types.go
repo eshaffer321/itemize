@@ -80,14 +80,6 @@ type OrderProvider interface {
 	FetchOrders(ctx context.Context, opts FetchOptions) (FetchResult, error)
 	GetOrderDetails(ctx context.Context, orderID string) (Order, error)
 
-	// Provider capabilities
-	SupportsDeliveryTips() bool
-	SupportsRefunds() bool
-	SupportsBulkFetch() bool
-
-	// Rate limiting
-	GetRateLimit() time.Duration
-
 	// Health check
 	HealthCheck(ctx context.Context) error
 }

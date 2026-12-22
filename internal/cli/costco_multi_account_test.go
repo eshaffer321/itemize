@@ -101,10 +101,6 @@ func (p *stubCostcoOrderProvider) FetchOrders(_ context.Context, _ providers.Fet
 func (p *stubCostcoOrderProvider) GetOrderDetails(_ context.Context, _ string) (providers.Order, error) {
 	return nil, nil
 }
-func (p *stubCostcoOrderProvider) SupportsDeliveryTips() bool        { return false }
-func (p *stubCostcoOrderProvider) SupportsRefunds() bool             { return false }
-func (p *stubCostcoOrderProvider) SupportsBulkFetch() bool           { return true }
-func (p *stubCostcoOrderProvider) GetRateLimit() time.Duration       { return 0 }
 func (p *stubCostcoOrderProvider) HealthCheck(context.Context) error { return nil }
 
 type stubCostcoCatBackend struct{}
