@@ -32,18 +32,6 @@ func TestProvider_Name(t *testing.T) {
 	assert.Equal(t, "Amazon", provider.DisplayName())
 }
 
-func TestProvider_SupportsFeatures(t *testing.T) {
-	provider := NewProvider(nil, nil)
-	assert.False(t, provider.SupportsDeliveryTips(), "Amazon doesn't support delivery tips")
-	assert.True(t, provider.SupportsRefunds(), "Amazon supports refunds")
-	assert.True(t, provider.SupportsBulkFetch(), "Amazon supports bulk fetch")
-}
-
-func TestProvider_GetRateLimit(t *testing.T) {
-	provider := NewProvider(nil, nil)
-	assert.Equal(t, time.Second, provider.GetRateLimit())
-}
-
 func TestProvider_MerchantSearchTerms(t *testing.T) {
 	provider := NewProvider(nil, nil)
 	terms := provider.MerchantSearchTerms()

@@ -1787,10 +1787,6 @@ func (p *integrationProvider) FetchOrders(context.Context, providers.FetchOption
 func (p *integrationProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
 	return nil, nil
 }
-func (p *integrationProvider) SupportsDeliveryTips() bool        { return false }
-func (p *integrationProvider) SupportsRefunds() bool             { return false }
-func (p *integrationProvider) SupportsBulkFetch() bool           { return true }
-func (p *integrationProvider) GetRateLimit() time.Duration       { return 0 }
 func (p *integrationProvider) HealthCheck(context.Context) error { return nil }
 
 type integrationStubBackend struct{}
@@ -2340,10 +2336,6 @@ func (p *multiIntegrationProvider) FetchOrders(ctx context.Context, _ providers.
 func (p *multiIntegrationProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
 	return nil, nil
 }
-func (p *multiIntegrationProvider) SupportsDeliveryTips() bool        { return false }
-func (p *multiIntegrationProvider) SupportsRefunds() bool             { return false }
-func (p *multiIntegrationProvider) SupportsBulkFetch() bool           { return true }
-func (p *multiIntegrationProvider) GetRateLimit() time.Duration       { return 0 }
 func (p *multiIntegrationProvider) HealthCheck(context.Context) error { return nil }
 
 func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {

@@ -55,6 +55,9 @@ type Provider struct {
 	newSDKClient   func(costcogo.Config) costcoClient
 	logger         *slog.Logger
 	rateLimit      time.Duration
+	sleep          func(ctx context.Context, d time.Duration) error
+	now            func() time.Time
+	lastRequest    time.Time
 	onlinePageSize int
 	maxOnlinePages int
 }
@@ -79,7 +82,52 @@ func NewProvider(appCfg *config.Config, account string, logger *slog.Logger) *Pr
 		logger:       logger,
 		newSDKClient: defaultCostcoSDKClient,
 		rateLimit:    3 * time.Second, // Conservative rate limit for Costco
+		sleep:        sleepContext,
+		now:          time.Now,
 	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+func (p *Provider) waitRateLimit(ctx context.Context) error {
+	if p.rateLimit <= 0 || p.lastRequest.IsZero() {
+		return nil
+	}
+	now := p.now
+	if now == nil {
+		now = time.Now
+	}
+	sleep := p.sleep
+	if sleep == nil {
+		sleep = sleepContext
+	}
+	if remaining := p.rateLimit - now().Sub(p.lastRequest); remaining > 0 {
+		return sleep(ctx, remaining)
+	}
+	return nil
+}
+
+func (p *Provider) markRequestDone() {
+	if p.rateLimit <= 0 {
+		return
+	}
+	now := p.now
+	if now == nil {
+		now = time.Now
+	}
+	p.lastRequest = now()
 }
 
 func (p *Provider) openClient(operation string) (costcoClient, func(), error) {
@@ -180,6 +228,15 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	receipts, receiptsErr := p.fetchReceipts(ctx, client, opts)
 	if receiptsErr != nil {
+		if errors.Is(receiptsErr, context.Canceled) {
+			return providers.FetchResult{}, receiptsErr
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			if errors.Is(receiptsErr, ctxErr) {
+				return providers.FetchResult{}, receiptsErr
+			}
+			return providers.FetchResult{}, ctxErr
+		}
 		result.PartialErrors = append(result.PartialErrors, receiptsErr)
 	} else {
 		result.Orders = append(result.Orders, receipts...)
@@ -234,7 +291,11 @@ func (p *Provider) fetchOnlineOrders(ctx context.Context, client costcoClient, o
 				maxPages, fetchedRecords, totalRecords, ErrOnlineOrdersPaginationIncomplete)
 		}
 
+		if err := p.waitRateLimit(ctx); err != nil {
+			return orders, fmt.Errorf("failed to get online orders (page %d): %w", page, err)
+		}
 		response, err := client.GetOnlineOrders(ctx, startDate, endDate, page, pageSize)
+		p.markRequestDone()
 		if err != nil {
 			return orders, fmt.Errorf("failed to get online orders (page %d): %w", page, err)
 		}
@@ -304,7 +365,11 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 	endDate := opts.EndDate.Format("2006-01-02")
 
 	// Fetch warehouse receipts
+	if err := p.waitRateLimit(ctx); err != nil {
+		return nil, fmt.Errorf("failed to get receipts: %w", err)
+	}
 	response, err := client.GetReceipts(ctx, startDate, endDate, "all", "all")
+	p.markRequestDone()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get receipts: %w", err)
 	}
@@ -323,7 +388,11 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 				documentType = "fuel"
 			}
 
+			if err := p.waitRateLimit(ctx); err != nil {
+				return orders, fmt.Errorf("cancelled while fetching receipt details: %w", err)
+			}
 			fullReceipt, err := client.GetReceiptDetail(ctx, receipt.TransactionBarcode, documentType)
+			p.markRequestDone()
 			if err != nil {
 				p.log().Warn("failed to get receipt details",
 					slog.String("barcode", receipt.TransactionBarcode),
@@ -373,7 +442,11 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 		}
 		defer release()
 
+		if err := p.waitRateLimit(ctx); err != nil {
+			return nil, fmt.Errorf("failed to get receipt details: %w", err)
+		}
 		receipt, err := client.GetReceiptDetail(ctx, orderID, "warehouse")
+		p.markRequestDone()
 		if err != nil {
 			return nil, fmt.Errorf("failed to get receipt details: %w", err)
 		}
@@ -404,26 +477,6 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 	return nil, fmt.Errorf("online order detail lookup not yet implemented")
 }
 
-// SupportsDeliveryTips indicates whether this provider tracks delivery tips
-func (p *Provider) SupportsDeliveryTips() bool {
-	return false // Costco doesn't have delivery tips in the same way as other services
-}
-
-// SupportsRefunds indicates whether this provider can handle refunds
-func (p *Provider) SupportsRefunds() bool {
-	return false // Not implemented yet
-}
-
-// SupportsBulkFetch indicates whether this provider can fetch multiple orders at once
-func (p *Provider) SupportsBulkFetch() bool {
-	return true
-}
-
-// GetRateLimit returns the minimum time between API calls
-func (p *Provider) GetRateLimit() time.Duration {
-	return p.rateLimit
-}
-
 // HealthCheck verifies the provider is working
 func (p *Provider) HealthCheck(ctx context.Context) error {
 	client, release, err := p.openClient("costco doctor")
@@ -436,7 +489,11 @@ func (p *Provider) HealthCheck(ctx context.Context) error {
 	endDate := time.Now().Format("2006-01-02")
 	startDate := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
 
+	if err := p.waitRateLimit(ctx); err != nil {
+		return fmt.Errorf("health check failed: %w", err)
+	}
 	_, err = client.GetOnlineOrders(ctx, startDate, endDate, 1, 1)
+	p.markRequestDone()
 	if err != nil {
 		return fmt.Errorf("health check failed: %w", err)
 	}

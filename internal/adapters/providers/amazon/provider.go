@@ -274,26 +274,6 @@ func (p *Provider) buildOrderWithTransactions(ctx context.Context, client amazon
 	return NewOrder(parsedOrder, p.logger), nil
 }
 
-// SupportsDeliveryTips returns whether Amazon supports delivery tips.
-func (p *Provider) SupportsDeliveryTips() bool {
-	return false
-}
-
-// SupportsRefunds returns whether Amazon supports refund tracking.
-func (p *Provider) SupportsRefunds() bool {
-	return true
-}
-
-// SupportsBulkFetch returns whether Amazon supports bulk order fetching.
-func (p *Provider) SupportsBulkFetch() bool {
-	return true
-}
-
-// GetRateLimit returns the rate limit for API requests.
-func (p *Provider) GetRateLimit() time.Duration {
-	return p.rateLimit
-}
-
 // HealthCheck verifies the provider can connect and authenticate.
 func (p *Provider) HealthCheck(ctx context.Context) error {
 	select {

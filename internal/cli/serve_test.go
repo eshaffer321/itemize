@@ -50,12 +50,6 @@ func (p *blockingFetchProvider) DisplayName() string { return "Walmart" }
 func (p *blockingFetchProvider) GetOrderDetails(_ context.Context, _ string) (providers.Order, error) {
 	return nil, nil
 }
-func (p *blockingFetchProvider) SupportsDeliveryTips() bool { return false }
-func (p *blockingFetchProvider) SupportsRefunds() bool      { return false }
-func (p *blockingFetchProvider) SupportsBulkFetch() bool    { return true }
-func (p *blockingFetchProvider) GetRateLimit() time.Duration {
-	return 0
-}
 func (p *blockingFetchProvider) HealthCheck(_ context.Context) error { return nil }
 
 func (p *blockingFetchProvider) FetchOrders(ctx context.Context, _ providers.FetchOptions) (providers.FetchResult, error) {
@@ -890,10 +884,6 @@ func (p *emptyWalmartProvider) FetchOrders(context.Context, providers.FetchOptio
 func (p *emptyWalmartProvider) GetOrderDetails(context.Context, string) (providers.Order, error) {
 	return nil, nil
 }
-func (p *emptyWalmartProvider) SupportsDeliveryTips() bool        { return false }
-func (p *emptyWalmartProvider) SupportsRefunds() bool             { return false }
-func (p *emptyWalmartProvider) SupportsBulkFetch() bool           { return true }
-func (p *emptyWalmartProvider) GetRateLimit() time.Duration       { return 0 }
 func (p *emptyWalmartProvider) HealthCheck(context.Context) error { return nil }
 
 func TestRunServe_AuthRoutesMountedAndShutdownCancelsPendingFlow(t *testing.T) {

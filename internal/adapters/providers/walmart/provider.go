@@ -30,7 +30,6 @@ type Provider struct {
 	client     walmartAPI
 	cookiePath string
 	logger     *slog.Logger
-	rateLimit  time.Duration
 }
 
 // NewProviderFromCookieFile creates a Walmart provider that loads cookiePath
@@ -48,7 +47,6 @@ func NewProviderFromCookieFile(cookiePath string, logger *slog.Logger) *Provider
 	return &Provider{
 		cookiePath: trimmed,
 		logger:     logger,
-		rateLimit:  2 * time.Second,
 	}
 }
 
@@ -280,26 +278,6 @@ func (p *Provider) GetOrderDetails(ctx context.Context, orderID string) (provide
 	p.logger.Warn("GetOrderDetails called without fulfillment type context",
 		slog.String("order_id", orderID))
 	return nil, fmt.Errorf("GetOrderDetails not supported for Walmart without fulfillment type")
-}
-
-// SupportsDeliveryTips returns true if provider supports delivery tips
-func (p *Provider) SupportsDeliveryTips() bool {
-	return true // Walmart has delivery orders with tips
-}
-
-// SupportsRefunds returns true if provider supports refunds
-func (p *Provider) SupportsRefunds() bool {
-	return true
-}
-
-// SupportsBulkFetch returns true if provider supports bulk fetching
-func (p *Provider) SupportsBulkFetch() bool {
-	return true
-}
-
-// GetRateLimit returns the rate limit for API calls
-func (p *Provider) GetRateLimit() time.Duration {
-	return p.rateLimit
 }
 
 // HealthCheck verifies the provider is accessible

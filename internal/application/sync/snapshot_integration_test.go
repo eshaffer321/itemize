@@ -37,10 +37,6 @@ func (p *integProvider) GetOrderDetails(_ context.Context, id string) (providers
 	}
 	return nil, nil
 }
-func (p *integProvider) SupportsDeliveryTips() bool  { return false }
-func (p *integProvider) SupportsRefunds() bool       { return false }
-func (p *integProvider) SupportsBulkFetch() bool     { return true }
-func (p *integProvider) GetRateLimit() time.Duration { return 0 }
 func (p *integProvider) HealthCheck(context.Context) error {
 	return nil
 }

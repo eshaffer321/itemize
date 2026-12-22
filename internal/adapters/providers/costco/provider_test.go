@@ -29,9 +29,8 @@ func newTestProvider(client costcoClient, logger *slog.Logger) *Provider {
 		logger = slog.Default()
 	}
 	return &Provider{
-		client:    client,
-		logger:    logger,
-		rateLimit: 3 * time.Second,
+		client: client,
+		logger: logger,
 	}
 }
 
@@ -48,17 +47,6 @@ func TestProvider_Name(t *testing.T) {
 func TestProvider_DisplayName(t *testing.T) {
 	provider := &Provider{}
 	assert.Equal(t, "Costco", provider.DisplayName())
-}
-
-func TestProvider_Capabilities(t *testing.T) {
-	provider := &Provider{
-		rateLimit: 3 * time.Second,
-	}
-
-	assert.False(t, provider.SupportsDeliveryTips())
-	assert.False(t, provider.SupportsRefunds())
-	assert.True(t, provider.SupportsBulkFetch())
-	assert.Equal(t, 3*time.Second, provider.GetRateLimit())
 }
 
 func TestCostcoOrder_Interface(t *testing.T) {
@@ -1378,6 +1366,7 @@ type fakeCostcoClient struct {
 	onlineCalls    int
 	onlineRequests []onlinePageRequest
 	receiptsCalls  int
+	detailCalls    []string
 }
 
 func (f *fakeCostcoClient) GetOnlineOrders(ctx context.Context, startDate, endDate string, pageNumber, pageSize int) (*costcogo.OnlineOrdersResponse, error) {
@@ -1407,6 +1396,7 @@ func (f *fakeCostcoClient) GetReceipts(_ context.Context, _, _, _, _ string) (*c
 }
 
 func (f *fakeCostcoClient) GetReceiptDetail(_ context.Context, barcode, _ string) (*costcogo.Receipt, error) {
+	f.detailCalls = append(f.detailCalls, barcode)
 	if r, ok := f.details[barcode]; ok {
 		return r, nil
 	}
@@ -1489,8 +1479,7 @@ func TestProvider_FetchReceipts_SkipsNonCardReceipts(t *testing.T) {
 					receipts: &costcogo.ReceiptsWithCountsResponse{Receipts: summaryReceipts},
 					details:  details,
 				},
-				logger:    slog.New(handler),
-				rateLimit: 0,
+				logger: slog.New(handler),
 			}
 
 			orders, err := provider.fetchReceipts(context.Background(), provider.client, providers.FetchOptions{
@@ -2704,5 +2693,308 @@ func TestProvider_FetchOrders_PaginationErrorsAndMerge(t *testing.T) {
 		require.Len(t, res.Orders, 3)
 		require.Len(t, res.PartialErrors, 1)
 		assert.ErrorIs(t, res.PartialErrors[0], ErrOnlineOrdersPaginationIncomplete)
+	})
+}
+
+type recordingCostcoClient struct {
+	calls []recordedCostcoCall
+}
+
+type recordedCostcoCall struct {
+	op string
+	at time.Time
+}
+
+func (c *recordingCostcoClient) GetOnlineOrders(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+	c.calls = append(c.calls, recordedCostcoCall{op: "online", at: time.Now()})
+	orders := []costcogo.OnlineOrder{
+		{OrderNumber: "ONLINE_1", OrderPlacedDate: "2026-12-01", OrderTotal: 10},
+	}
+	if page > 1 {
+		orders = []costcogo.OnlineOrder{
+			{OrderNumber: "ONLINE_2", OrderPlacedDate: "2026-12-02", OrderTotal: 20},
+		}
+	}
+	return &costcogo.OnlineOrdersResponse{
+		PageNumber:           page,
+		PageSize:             size,
+		TotalNumberOfRecords: 2,
+		BCOrders:             orders,
+	}, nil
+}
+
+func (c *recordingCostcoClient) GetReceipts(_ context.Context, _, _, _, _ string) (*costcogo.ReceiptsWithCountsResponse, error) {
+	c.calls = append(c.calls, recordedCostcoCall{op: "receipts", at: time.Now()})
+	return &costcogo.ReceiptsWithCountsResponse{
+		Receipts: []costcogo.Receipt{
+			{TransactionBarcode: "BARCODE_00001", DocumentType: "WarehouseReceipts", TransactionDate: "2026-12-01", Total: 15},
+			{TransactionBarcode: "BARCODE_00002", DocumentType: "WarehouseReceipts", TransactionDate: "2026-12-02", Total: 25},
+		},
+	}, nil
+}
+
+func (c *recordingCostcoClient) GetReceiptDetail(_ context.Context, barcode, _ string) (*costcogo.Receipt, error) {
+	c.calls = append(c.calls, recordedCostcoCall{op: "detail:" + barcode, at: time.Now()})
+	return &costcogo.Receipt{
+		TransactionBarcode: barcode,
+		DocumentType:       "WarehouseReceipts",
+		TransactionDate:    "2026-12-01",
+		Total:              15,
+		TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA", AmountTender: 15}},
+	}, nil
+}
+
+func TestProvider_FetchOrders_EnforcesRateLimit(t *testing.T) {
+	const limit = 30 * time.Millisecond
+	client := &recordingCostcoClient{}
+	p := &Provider{
+		client:         client,
+		logger:         slog.New(slog.DiscardHandler),
+		rateLimit:      limit,
+		onlinePageSize: 1,
+	}
+
+	_, err := p.FetchOrders(context.Background(), providers.FetchOptions{
+		StartDate:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:        time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+		IncludeDetails: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, client.calls, 5, "expected 2 online pages + 1 receipts list + 2 receipt details")
+	for i := 1; i < len(client.calls); i++ {
+		gap := client.calls[i].at.Sub(client.calls[i-1].at)
+		assert.GreaterOrEqualf(t, gap, limit-5*time.Millisecond,
+			"gap between %s and %s was %v, expected >= %v",
+			client.calls[i-1].op, client.calls[i].op, gap, limit)
+	}
+}
+
+func TestProvider_RateLimit_PacingAndCancellation(t *testing.T) {
+	opts := providers.FetchOptions{
+		StartDate:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:        time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+		IncludeDetails: true,
+	}
+
+	t.Run("subtracts elapsed request time and skips sleep once interval passed", func(t *testing.T) {
+		current := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		var sleeps []time.Duration
+		var calls []string
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				calls = append(calls, "online")
+				if page == 1 {
+					current = current.Add(1200 * time.Millisecond)
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber:           1,
+						PageSize:             size,
+						TotalNumberOfRecords: 2,
+						BCOrders:             []costcogo.OnlineOrder{{OrderNumber: "O1", OrderPlacedDate: "2026-12-01", OrderTotal: 10}},
+					}, nil
+				}
+				current = current.Add(4 * time.Second)
+				return &costcogo.OnlineOrdersResponse{
+					PageNumber:           2,
+					PageSize:             size,
+					TotalNumberOfRecords: 2,
+					BCOrders:             []costcogo.OnlineOrder{{OrderNumber: "O2", OrderPlacedDate: "2026-12-02", OrderTotal: 20}},
+				}, nil
+			},
+			receipts: &costcogo.ReceiptsWithCountsResponse{
+				Receipts: []costcogo.Receipt{
+					{TransactionBarcode: "B1", DocumentType: "WarehouseReceipts", TransactionDate: "2026-12-01", Total: 15},
+				},
+			},
+			details: map[string]*costcogo.Receipt{
+				"B1": {
+					TransactionBarcode: "B1",
+					DocumentType:       "WarehouseReceipts",
+					TransactionDate:    "2026-12-01",
+					Total:              15,
+					TenderArray:        []costcogo.Tender{{TenderDescription: "VISA", TenderTypeName: "VISA", AmountTender: 15}},
+				},
+			},
+		}
+		p := &Provider{
+			client:         client,
+			logger:         slog.New(slog.DiscardHandler),
+			rateLimit:      3 * time.Second,
+			onlinePageSize: 1,
+			now:            func() time.Time { return current },
+			sleep: func(_ context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				current = current.Add(d)
+				return nil
+			},
+		}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		assert.Len(t, res.Orders, 3)
+		assert.Equal(t, []time.Duration{
+			3 * time.Second, // online page 1 -> online page 2 (elapsed 0 after call completed)
+			3 * time.Second, // online page 2 -> receipts
+			3 * time.Second, // receipts -> detail B1
+		}, sleeps)
+		assert.Equal(t, []string{"online", "online"}, calls)
+
+		// Advance less than rateLimit before a follow-up GetOrderDetails call to verify elapsed subtraction.
+		sleeps = nil
+		current = current.Add(1200 * time.Millisecond)
+		order, err := p.GetOrderDetails(context.Background(), "BARCODE_00001")
+		require.Error(t, err) // not in details map; pacing wait still occurred before the call
+		assert.Nil(t, order)
+		assert.Equal(t, []time.Duration{1800 * time.Millisecond}, sleeps)
+
+		// Advance past rateLimit before HealthCheck to verify no sleep is issued.
+		sleeps = nil
+		current = current.Add(3 * time.Second)
+		require.NoError(t, p.HealthCheck(context.Background()))
+		assert.Empty(t, sleeps)
+	})
+
+	t.Run("non-fatal online error still paces subsequent receipts request", func(t *testing.T) {
+		current := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		var sleeps []time.Duration
+		netErr := errors.New("temporary failure")
+		client := &fakeCostcoClient{
+			onlineErr: netErr,
+			receipts:  &costcogo.ReceiptsWithCountsResponse{},
+		}
+		p := &Provider{
+			client:    client,
+			logger:    slog.New(slog.DiscardHandler),
+			rateLimit: 3 * time.Second,
+			now:       func() time.Time { return current },
+			sleep: func(_ context.Context, d time.Duration) error {
+				sleeps = append(sleeps, d)
+				current = current.Add(d)
+				return nil
+			},
+		}
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], netErr)
+		assert.Equal(t, 1, client.onlineCalls)
+		assert.Equal(t, 1, client.receiptsCalls)
+		assert.Equal(t, []time.Duration{3 * time.Second}, sleeps)
+	})
+
+	t.Run("context cancel during wait before receipts fails fast without partial errors", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		current := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		client := &fakeCostcoClient{
+			online: &costcogo.OnlineOrdersResponse{
+				TotalNumberOfRecords: 1,
+				BCOrders:             []costcogo.OnlineOrder{{OrderNumber: "O1", OrderPlacedDate: "2026-12-01", OrderTotal: 10}},
+			},
+			receipts: &costcogo.ReceiptsWithCountsResponse{},
+		}
+		p := &Provider{
+			client:    client,
+			logger:    slog.New(slog.DiscardHandler),
+			rateLimit: 3 * time.Second,
+			now:       func() time.Time { return current },
+			sleep: func(_ context.Context, _ time.Duration) error {
+				cancel()
+				return context.Canceled
+			},
+		}
+
+		res, err := p.FetchOrders(ctx, opts)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.Equal(t, 1, client.onlineCalls)
+		assert.Equal(t, 0, client.receiptsCalls)
+	})
+
+	t.Run("context cancel during wait before receipt detail fails fast", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		current := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		sleepCount := 0
+		client := &fakeCostcoClient{
+			receipts: &costcogo.ReceiptsWithCountsResponse{
+				Receipts: []costcogo.Receipt{
+					{TransactionBarcode: "B1", DocumentType: "WarehouseReceipts", TransactionDate: "2026-12-01", Total: 15},
+				},
+			},
+		}
+		p := &Provider{
+			client:    client,
+			logger:    slog.New(slog.DiscardHandler),
+			rateLimit: 3 * time.Second,
+			now:       func() time.Time { return current },
+			sleep: func(_ context.Context, d time.Duration) error {
+				sleepCount++
+				if sleepCount == 2 {
+					cancel()
+					return context.Canceled
+				}
+				current = current.Add(d)
+				return nil
+			},
+		}
+
+		res, err := p.FetchOrders(ctx, opts)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.Equal(t, 1, client.receiptsCalls)
+		assert.Empty(t, client.detailCalls)
+	})
+
+	t.Run("context cancel during wait before online page 2 fails fast", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		current := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				return &costcogo.OnlineOrdersResponse{
+					PageNumber:           page,
+					PageSize:             size,
+					TotalNumberOfRecords: 2,
+					BCOrders:             []costcogo.OnlineOrder{{OrderNumber: "O1", OrderPlacedDate: "2026-12-01", OrderTotal: 10}},
+				}, nil
+			},
+		}
+		p := &Provider{
+			client:         client,
+			logger:         slog.New(slog.DiscardHandler),
+			rateLimit:      3 * time.Second,
+			onlinePageSize: 1,
+			now:            func() time.Time { return current },
+			sleep: func(_ context.Context, _ time.Duration) error {
+				cancel()
+				return context.Canceled
+			},
+		}
+
+		res, err := p.FetchOrders(ctx, opts)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.Equal(t, 1, client.onlineCalls)
+		assert.Equal(t, 0, client.receiptsCalls)
+	})
+}
+
+func TestSleepContext(t *testing.T) {
+	t.Run("zero duration checks context", func(t *testing.T) {
+		require.NoError(t, sleepContext(context.Background(), 0))
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, sleepContext(ctx, 0), context.Canceled)
+	})
+
+	t.Run("positive duration returns nil or canceled error", func(t *testing.T) {
+		require.NoError(t, sleepContext(context.Background(), time.Millisecond))
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.ErrorIs(t, sleepContext(ctx, time.Minute), context.Canceled)
 	})
 }

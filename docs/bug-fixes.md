@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-21: Costco requests were never rate-limited and `OrderProvider` carried unused capability methods (issue #251)
+
+**Description** `providers.OrderProvider` required four methods with zero production callers (`SupportsDeliveryTips`, `SupportsRefunds`, `SupportsBulkFetch`, and `GetRateLimit`), implemented across all five providers and eight test fakes. Meanwhile, `costco.Provider` declared `rateLimit: 3 * time.Second` ("Conservative rate limit for Costco") and never read it outside `GetRateLimit()`, and `costco-go` v0.6.0 has no internal rate limiter, so paginated `GetOnlineOrders` calls, `GetReceipts`, and the `GetReceiptDetail` loop ran back-to-back. `walmart.Provider` also carried an unused `rateLimit: 2 * time.Second` field duplicating the live `RateLimit: 2 * time.Second` / `LedgerRateLimit: 30 * time.Second` throttling already enforced inside `walmart-client-go` v2.3.0 via `connectadapter.NewWalmartTempClient`.
+
+**Regression tests** `TestProvider_FetchOrders_EnforcesRateLimit` (failed before the fix with `3–72µs` gaps between consecutive calls instead of `>= 30ms`), `TestProvider_RateLimit_PacingAndCancellation`, and `TestSleepContext` (`internal/adapters/providers/costco/provider_test.go`).
+
+**Fix** Removed `SupportsDeliveryTips`, `SupportsRefunds`, `SupportsBulkFetch`, and `GetRateLimit` from `providers.OrderProvider`, all five providers, and all eight test fakes, removed the constant-only capability tests (updating `TestNewProvider_RateLimit` in Home Depot to inspect `rateLimit` directly), and deleted the dead `walmart.Provider.rateLimit` field. Added context-aware `sleepContext`, `waitRateLimit`, and `markRequestDone` to `costco.Provider` (default `3s` spacing from the end of each API call across `fetchOnlineOrders`, `fetchReceipts`, `GetOrderDetails`, and `HealthCheck`, including after non-fatal `GetOnlineOrders` errors), plus fail-fast handling in `FetchOrders` when `fetchReceipts` fails due to caller context cancellation or deadline. Updated `docs/adding-providers.md` to drop the `GetRateLimit()` reference.
+
+**Reference** [Issue #251](https://github.com/eshaffer321/itemize/issues/251).
+
+---
+
 ### 2026-12-22: Costco online orders truncated after page 1, dropped ISO dates, and fabricated splits with missing item prices (issue #282)
 
 **Description** Three bugs affected Costco.com online orders on the sync path: (1) `Provider.fetchOnlineOrders` requested only page 1 (`pageSize <= 10`) and ignored `OnlineOrdersResponse.TotalNumberOfRecords`, silently dropping online orders past the first 10 in the lookback window; (2) `Provider.convertOnlineOrder` parsed `OrderPlacedDate` only with `"2006-01-02T15:04:05"` and discarded parse errors, turning date-only (`"2006-01-02"`) or RFC3339 timestamps into `time.Time{}` (which could never match and polluted `unmatched_orders` as permanently pending at 0 days old); and (3) because `costco-go` online order line items currently expose no per-item prices (`costco-go#44`), multi-category online orders entered `buildMultiCategorySplits` with every item priced at `$0.00`, causing the rounding balance step to dump 100% of `transaction.Amount` onto the first split and leave the remaining splits at `$0.00` with `NeedsReview=false`. In addition, `extractCategoryNameFromNotes` copied the first category header into `CategoryName` on multi-section notes-only writes, masking mixed-category labels in reports, and `-interactive` review fabricated equal `1/N` split amounts when item prices were zero.
