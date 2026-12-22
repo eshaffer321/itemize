@@ -2450,10 +2450,11 @@ func TestProvider_FetchOnlineOrders_Pagination(t *testing.T) {
 		assert.Len(t, handler.findByLevel(slog.LevelWarn), 1)
 	})
 
-	t.Run("partial overlap across pages deduplicates without failing", func(t *testing.T) {
+	t.Run("partial overlap across pages deduplicates and still fetches remaining distinct orders", func(t *testing.T) {
 		client := &fakeCostcoClient{
 			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
-				if page == 1 {
+				switch page {
+				case 1:
 					return &costcogo.OnlineOrdersResponse{
 						PageNumber: 1, PageSize: size, TotalNumberOfRecords: 4,
 						BCOrders: []costcogo.OnlineOrder{
@@ -2461,14 +2462,24 @@ func TestProvider_FetchOnlineOrders_Pagination(t *testing.T) {
 							makeOrder("ONL-2", "2026-12-02", 20),
 						},
 					}, nil
+				case 2:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 2, PageSize: size, TotalNumberOfRecords: 4,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-2", "2026-12-02", 20),
+							makeOrder("ONL-3", "2026-12-03", 30),
+						},
+					}, nil
+				case 3:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 3, PageSize: size, TotalNumberOfRecords: 4,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-4", "2026-12-04", 40),
+						},
+					}, nil
+				default:
+					return nil, errors.New("unexpected extra page")
 				}
-				return &costcogo.OnlineOrdersResponse{
-					PageNumber: 2, PageSize: size, TotalNumberOfRecords: 4,
-					BCOrders: []costcogo.OnlineOrder{
-						makeOrder("ONL-2", "2026-12-02", 20),
-						makeOrder("ONL-3", "2026-12-03", 30),
-					},
-				}, nil
 			},
 		}
 		p := newTestProvider(client, slog.New(slog.DiscardHandler))
@@ -2476,8 +2487,51 @@ func TestProvider_FetchOnlineOrders_Pagination(t *testing.T) {
 
 		orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
 		require.NoError(t, err)
-		require.Len(t, orders, 3)
-		assert.Equal(t, []string{"ONL-1", "ONL-2", "ONL-3"}, []string{orders[0].GetID(), orders[1].GetID(), orders[2].GetID()})
+		require.Len(t, orders, 4)
+		assert.Equal(t, []string{"ONL-1", "ONL-2", "ONL-3", "ONL-4"}, []string{orders[0].GetID(), orders[1].GetID(), orders[2].GetID(), orders[3].GetID()})
+		assert.Equal(t, 3, client.onlineCalls)
+	})
+
+	t.Run("retains page 1 TotalNumberOfRecords when later pages omit it", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				switch page {
+				case 1:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 1, PageSize: size, TotalNumberOfRecords: 6,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-1", "2026-12-01", 10),
+							makeOrder("ONL-2", "2026-12-02", 20),
+						},
+					}, nil
+				case 2:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 2, PageSize: size, TotalNumberOfRecords: 0,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-3", "2026-12-03", 30),
+							makeOrder("ONL-4", "2026-12-04", 40),
+						},
+					}, nil
+				case 3:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 3, PageSize: size, TotalNumberOfRecords: 0,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-5", "2026-12-05", 50),
+							makeOrder("ONL-6", "2026-12-06", 60),
+						},
+					}, nil
+				default:
+					return nil, errors.New("unexpected extra page")
+				}
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+
+		orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
+		require.NoError(t, err)
+		require.Len(t, orders, 6)
+		assert.Equal(t, 3, client.onlineCalls)
 	})
 
 	t.Run("stops at maxOnlinePages cap with ErrOnlineOrdersPaginationIncomplete", func(t *testing.T) {

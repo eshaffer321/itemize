@@ -260,7 +260,8 @@ func proposalSplits(res *splitter.SplitResult, txAmount float64) ([]sync.SplitRe
 			NeedsReview:       cat.NeedsReview,
 		})
 	}
-	unpricedMulti := len(res.Splits) == 0 && len(byCat) > 1 && totalAbsSub == 0
+	_, hasUnassigned := byCat[""]
+	unpricedMulti := len(res.Splits) == 0 && !hasUnassigned && len(byCat) > 1 && totalAbsSub == 0
 	if len(res.Splits) == 0 {
 		if len(byCat) == 1 {
 			if sr, ok := byCat[strings.TrimSpace(res.CategoryID)]; ok {

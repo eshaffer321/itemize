@@ -290,8 +290,8 @@ func (p *Provider) fetchOnlineOrders(ctx context.Context, client costcoClient, o
 				page, fetchedRecords, totalRecords, ErrOnlineOrdersPaginationIncomplete)
 		}
 
-		fetchedRecords += len(response.BCOrders)
-		if fetchedRecords >= response.TotalNumberOfRecords {
+		fetchedRecords += len(response.BCOrders) - pageDupes
+		if fetchedRecords >= totalRecords {
 			break
 		}
 	}

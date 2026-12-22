@@ -527,4 +527,25 @@ func TestTerminalReviewer_UnpricedMultiCategory_NotesOnlyNoticeAndSingleCategory
 		assert.Equal(t, 1, strings.Count(rendered, "grouped item notes only"), "notice should appear only before editing into one category")
 		assert.Contains(t, rendered, "-$100.00")
 	})
+
+	t.Run("unpriced order with an unassigned item suppresses approve notice without fabricating split dollars", func(t *testing.T) {
+		req := unpricedReq(t)
+		req.Result.Categorizations[1].CategoryID = ""
+		req.Result.Categorizations[1].CategoryName = ""
+		req.Result.Categorizations[1].Source = categorizer.SourceNone
+
+		got, unpricedMulti := proposalSplits(req.Result, -100)
+		assert.False(t, unpricedMulti, "approve notice must not show while unassigned items block approval")
+		require.Len(t, got, 2)
+		assert.Equal(t, 0.0, got[0].Amount)
+		assert.Equal(t, 0.0, got[1].Amount)
+
+		var out bytes.Buffer
+		review := NewTerminalReviewer(strings.NewReader("s\n"), &out, nil)
+		dec, err := review(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, handlers.ReviewSkip, dec.Action)
+		assert.NotContains(t, out.String(), "grouped item notes only")
+		assert.NotContains(t, out.String(), "-$50.00")
+	})
 }
