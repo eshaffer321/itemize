@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -57,16 +56,6 @@ type CategorySplitter interface {
 	BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error)
 	// IncludeOrderLinks reports whether notes append the order link footer.
 	IncludeOrderLinks() bool
-}
-
-// extractCategoryNameFromNotes returns the notes' first header ("Groceries:"
-// -> "Groceries"). SplitResult leaves CategoryName empty for unassigned and
-// mixed orders, so callers fall back to the header to record a category name.
-func extractCategoryNameFromNotes(notes string) string {
-	if idx := strings.Index(notes, ":"); idx > 0 {
-		return strings.TrimSpace(notes[:idx])
-	}
-	return ""
 }
 
 // MonarchClient provides access to Monarch API
@@ -557,7 +546,7 @@ func (h *AmazonHandler) ProcessOrder(
 		result.CategoryID = categoryID
 		result.CategoryName = splitRes.CategoryName
 		if result.CategoryName == "" {
-			result.CategoryName = extractCategoryNameFromNotes(notes)
+			result.CategoryName = splitter.ExtractSingleCategoryHeader(notes)
 		}
 		result.MonarchNotes = notes
 

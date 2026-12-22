@@ -53,17 +53,23 @@ var realSplitHandlers = []string{"simple", "walmart", "amazon"}
 // against a single matching transaction and returns the result and Monarch writes.
 func runWithRealSplitter(t *testing.T, kind string, spl *splitter.Splitter, lines []realSplitLine, tax float64) (*ProcessResult, *rvMonarch) {
 	t.Helper()
-	cats := make([]categorizer.ItemCategorization, len(lines))
 	subtotal := 0.0
+	for _, l := range lines {
+		subtotal += l.price
+	}
+	return runWithRealSplitterTotal(t, kind, spl, lines, subtotal, tax, subtotal+tax)
+}
+
+func runWithRealSplitterTotal(t *testing.T, kind string, spl *splitter.Splitter, lines []realSplitLine, subtotal, tax, total float64) (*ProcessResult, *rvMonarch) {
+	t.Helper()
+	cats := make([]categorizer.ItemCategorization, len(lines))
 	for i, l := range lines {
 		name := realSplitCategoryNames[l.categoryID]
 		if l.categoryID == "" {
 			name = "Gizmos" // a name the categorizer could not map to a Monarch category
 		}
 		cats[i] = categorizer.ItemCategorization{ItemName: l.name, CategoryID: l.categoryID, CategoryName: name, Confidence: 1.0, Source: categorizer.SourceCache}
-		subtotal += l.price
 	}
-	total := subtotal + tax
 	date := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
 	txns := []*monarch.Transaction{{ID: "t1", Amount: -total, Date: monarch.Date{Time: date}}}
 	mon := &rvMonarch{}
@@ -223,9 +229,20 @@ func TestRealSplitter_MixedMappedAndUnassigned_NotesOnlyNeedsReview(t *testing.T
 	for _, kind := range realSplitHandlers {
 		t.Run(kind, func(t *testing.T) {
 			res, mon := runWithRealSplitter(t, kind, nil, lines, 2)
-			// No split is written with an empty CategoryID. CategoryName is the
-			// first notes group's name even though no category is set.
-			assertSingleCategoryWrite(t, res, mon, "", "Groceries", want[kind], true)
+			// No split is written with an empty CategoryID, and multi-section notes
+			// must not mislabel the whole order with the first section's category.
+			assertSingleCategoryWrite(t, res, mon, "", "", want[kind], true)
+		})
+	}
+}
+
+func TestRealSplitter_UnpricedMultiCategory_NotesOnlyNeedsReview(t *testing.T) {
+	lines := []realSplitLine{{"Kirkland Coffee", 0, "groc"}, {"Wi-Fi Router", 0, "elec"}}
+	wantNotes := "Groceries:\n- Kirkland Coffee\n\nElectronics:\n- Wi-Fi Router\n\n" + realSplitRef
+	for _, kind := range realSplitHandlers {
+		t.Run(kind, func(t *testing.T) {
+			res, mon := runWithRealSplitterTotal(t, kind, nil, lines, 0, 0, 125.00)
+			assertSingleCategoryWrite(t, res, mon, "", "", wantNotes, true)
 		})
 	}
 }

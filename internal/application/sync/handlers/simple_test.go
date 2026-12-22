@@ -684,9 +684,16 @@ func TestSimpleHandler_LowConfidenceAndSyncTagPreservation(t *testing.T) {
 }
 
 func TestSimpleHandler_OrderLinkCompatibility(t *testing.T) {
-	t.Run("extractCategoryNameFromNotes ignores order link footer", func(t *testing.T) {
+	t.Run("ExtractSingleCategoryHeader ignores order link footer", func(t *testing.T) {
 		notes := "Groceries:\n- Milk $5.00\n\nhttps://www.target.com/orders/912002749053897"
-		assert.Equal(t, "Groceries", extractCategoryNameFromNotes(notes))
+		assert.Equal(t, "Groceries", splitter.ExtractSingleCategoryHeader(notes))
+	})
+
+	t.Run("ExtractSingleCategoryHeader returns empty for multi-section notes", func(t *testing.T) {
+		assert.Equal(t, "", splitter.ExtractSingleCategoryHeader("Groceries:\n- Coffee\n\nElectronics:\n- Router\n\nOrder #12345"))
+		assert.Equal(t, "", splitter.ExtractSingleCategoryHeader("Groceries: (4 items)\n- A\n- B\n- C\n- D\n\nUnassigned:\n- Mystery\n\nOrder #12345"))
+		assert.Equal(t, "Unassigned", splitter.ExtractSingleCategoryHeader("Unassigned:\n- Mystery\n\nOrder #12345"))
+		assert.Equal(t, "Groceries", splitter.ExtractSingleCategoryHeader("Groceries: Milk"))
 	})
 
 	t.Run("reconciles already-split transactions containing order link footers", func(t *testing.T) {

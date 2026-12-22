@@ -380,16 +380,30 @@ func TestRenderAndSummary_UnassignedNeedsReviewAndCustomThreshold(t *testing.T) 
 	// Unknown confidence omits the numeric score instead of printing a misleading 0.00.
 	plainSt := outputStyler{color: false}
 	assert.Equal(t, "- Whole Milk $19.14 [cache:llm, review]",
-		formatItemLine(sync.ItemReport{Name: "Whole Milk", Price: 19.14, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, ConfidenceUnknown: true}, plainSt, 0.75))
+		formatItemLine(sync.ItemReport{Name: "Whole Milk", Price: 19.14, Source: categorizer.SourceCache, CacheSource: categorizer.SourceLLM, ConfidenceUnknown: true}, plainSt, 0.75, false))
 	assert.Equal(t, "- Unknown LLM $5.00 [llm, review]",
-		formatItemLine(sync.ItemReport{Name: "Unknown LLM", Price: 5.00, Source: categorizer.SourceLLM, ConfidenceUnknown: true}, plainSt, 0.75))
+		formatItemLine(sync.ItemReport{Name: "Unknown LLM", Price: 5.00, Source: categorizer.SourceLLM, ConfidenceUnknown: true}, plainSt, 0.75, false))
+	assert.Equal(t, "- Kirkland Coffee [llm]",
+		formatItemLine(sync.ItemReport{Name: "Kirkland Coffee", Price: 0, Source: categorizer.SourceLLM, Confidence: 0.95}, plainSt, 0.75, true))
+
+	// omitAmounts omits placeholder amounts both with and without item metadata.
+	var omitBuf bytes.Buffer
+	renderSplits(&omitBuf, plainSt, []sync.SplitReport{
+		{CategoryName: "Groceries", Items: []sync.ItemReport{{Name: "Kirkland Coffee", Price: 0, Source: categorizer.SourceLLM, Confidence: 0.95}}},
+		{CategoryName: "Electronics"},
+	}, true, 0.75, true)
+	assert.NotContains(t, omitBuf.String(), "+$0.00")
+	assert.NotContains(t, omitBuf.String(), "$0.00")
+	assert.Contains(t, omitBuf.String(), "Groceries")
+	assert.Contains(t, omitBuf.String(), "- Kirkland Coffee [llm]")
+	assert.Contains(t, omitBuf.String(), "  Electronics\n")
 
 	// Verify yellow color wrapping when color styler is enabled.
 	yellowSt := outputStyler{color: true}
-	assert.Contains(t, formatItemLine(sync.ItemReport{Name: "Abstain", Price: 10, Source: categorizer.SourceLLM, Confidence: 0.60, NeedsReview: true}, yellowSt, 0.46), ansiYellow)
-	assert.Contains(t, formatItemLine(sync.ItemReport{Name: "Unassigned", Price: 10, Source: categorizer.SourceNone}, yellowSt, 0.46), ansiYellow)
-	assert.NotContains(t, formatItemLine(sync.ItemReport{Name: "Confident", Price: 10, Source: categorizer.SourceLLM, Confidence: 0.60}, yellowSt, 0.46), ansiYellow)
-	assert.NotContains(t, formatItemLine(sync.ItemReport{Name: "Rule Item", Price: 10, Source: categorizer.SourceRule, NeedsReview: true}, yellowSt, 0.75), ansiYellow)
+	assert.Contains(t, formatItemLine(sync.ItemReport{Name: "Abstain", Price: 10, Source: categorizer.SourceLLM, Confidence: 0.60, NeedsReview: true}, yellowSt, 0.46, false), ansiYellow)
+	assert.Contains(t, formatItemLine(sync.ItemReport{Name: "Unassigned", Price: 10, Source: categorizer.SourceNone}, yellowSt, 0.46, false), ansiYellow)
+	assert.NotContains(t, formatItemLine(sync.ItemReport{Name: "Confident", Price: 10, Source: categorizer.SourceLLM, Confidence: 0.60}, yellowSt, 0.46, false), ansiYellow)
+	assert.NotContains(t, formatItemLine(sync.ItemReport{Name: "Rule Item", Price: 10, Source: categorizer.SourceRule, NeedsReview: true}, yellowSt, 0.75, false), ansiYellow)
 
 	// Summary renders Unassigned even when LLM/Cache/Rules/User are all zero, and uses Result.ReviewThreshold.
 	buf.Reset()

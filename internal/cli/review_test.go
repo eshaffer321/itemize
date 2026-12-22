@@ -217,7 +217,8 @@ func TestProposalSplits_SingleCategoryUsesTransactionAmount(t *testing.T) {
 		res.Categorizations[i].CategoryID = "groc"
 		res.Categorizations[i].CategoryName = "Groceries"
 	}
-	got := proposalSplits(&res, -100)
+	got, unpricedMulti := proposalSplits(&res, -100)
+	assert.False(t, unpricedMulti)
 	require.Len(t, got, 1)
 	assert.Equal(t, -100.0, got[0].Amount)
 	assert.Len(t, got[0].Items, 4)
@@ -339,7 +340,8 @@ func TestTerminalReviewer_UnassignedBlockedUntilEditedAndPreviewSplitsProportion
 			Categorizations: cats,
 		}
 		_ = order
-		got := proposalSplits(res, -100)
+		got, unpricedMulti := proposalSplits(res, -100)
+		assert.False(t, unpricedMulti)
 		require.Len(t, got, 2)
 		assert.Equal(t, "Groceries", got[0].CategoryName)
 		assert.InDelta(t, -25.0, got[0].Amount, 0.01)
@@ -394,7 +396,8 @@ func TestTerminalReviewer_UnassignedBlockedUntilEditedAndPreviewSplitsProportion
 		// 10/40 * -10 = -2.50, 20/40 * -10 = -5.00, 10/40 * -10 = -2.50; test odd total -10.01:
 		// 10/40 * 10.01 = 2.5025 -> -2.50, 20/40 * 10.01 = 5.005 -> -5.01, 10/40 * 10.01 = 2.5025 -> -2.50; sum = -10.01
 		// Use -10.02: 2.505 -> -2.51, 5.01, 2.505 -> -2.51 => -10.03 -> diff +0.01 balanced onto largest (-5.01 -> -5.00).
-		got := proposalSplits(res, -10.02)
+		got, unpricedMulti := proposalSplits(res, -10.02)
+		assert.False(t, unpricedMulti)
 		require.Len(t, got, 3)
 		assert.Equal(t, categorizer.SourceLLM, got[0].Items[0].CacheSource)
 		assert.True(t, got[0].Items[0].NeedsReview)
@@ -430,7 +433,8 @@ func TestTerminalReviewer_UnassignedBlockedUntilEditedAndPreviewSplitsProportion
 				{ItemName: "D", CategoryID: "c4", CategoryName: "Cat 4", Source: categorizer.SourceLLM},
 			},
 		}
-		splits := proposalSplits(res, -0.02)
+		splits, unpricedMulti := proposalSplits(res, -0.02)
+		assert.False(t, unpricedMulti)
 		require.Len(t, splits, 4)
 		var total float64
 		for _, sp := range splits {
@@ -438,5 +442,114 @@ func TestTerminalReviewer_UnassignedBlockedUntilEditedAndPreviewSplitsProportion
 			total += sp.Amount
 		}
 		assert.InDelta(t, -0.02, total, 1e-9)
+	})
+}
+
+func TestTerminalReviewer_UnpricedMultiCategory_NotesOnlyNoticeAndSingleCategoryEdit(t *testing.T) {
+	unpricedReq := func(t *testing.T) handlers.ReviewRequest {
+		t.Helper()
+		order := &revOrder{items: []providers.OrderItem{
+			&revItem{name: "Kirkland Coffee", price: 0},
+			&revItem{name: "Wi-Fi Router", price: 0},
+		}}
+		tx := &monarch.Transaction{ID: "t-unpriced", Amount: -100}
+		items := []categorizer.Item{
+			{Name: "Kirkland Coffee", Price: 0, Quantity: 1},
+			{Name: "Wi-Fi Router", Price: 0, Quantity: 1},
+		}
+		cats := []categorizer.ItemCategorization{
+			{ItemName: "Kirkland Coffee", CategoryID: "groc", CategoryName: "Groceries", Confidence: 0.95, Source: categorizer.SourceLLM},
+			{ItemName: "Wi-Fi Router", CategoryID: "elec", CategoryName: "Electronics", Confidence: 0.95, Source: categorizer.SourceLLM},
+		}
+		res := &splitter.SplitResult{
+			Splits:          nil,
+			CategoryID:      "",
+			CategoryName:    "",
+			Notes:           "Groceries:\n- Kirkland Coffee\n\nElectronics:\n- Wi-Fi Router",
+			Items:           items,
+			Categorizations: cats,
+		}
+		return handlers.ReviewRequest{
+			Order:            order,
+			Transaction:      tx,
+			Result:           res,
+			Categories:       revCats,
+			Kind:             handlers.ReviewKindOrder,
+			TransactionCount: 1,
+		}
+	}
+
+	t.Run("proposalSplits does not fabricate 1/N split dollars when item prices are zero", func(t *testing.T) {
+		req := unpricedReq(t)
+		got, unpricedMulti := proposalSplits(req.Result, -100)
+		assert.True(t, unpricedMulti)
+		require.Len(t, got, 2)
+		assert.Equal(t, "Groceries", got[0].CategoryName)
+		assert.Equal(t, 0.0, got[0].Amount, "must not fabricate -$50.00 split")
+		assert.Equal(t, "Electronics", got[1].CategoryName)
+		assert.Equal(t, 0.0, got[1].Amount, "must not fabricate -$50.00 split")
+	})
+
+	t.Run("render shows notes-only review notice without fabricated split dollars and allows approve", func(t *testing.T) {
+		req := unpricedReq(t)
+		var out bytes.Buffer
+		review := NewTerminalReviewer(strings.NewReader("a\n"), &out, nil)
+		dec, err := review(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, handlers.ReviewApprove, dec.Action)
+		rendered := out.String()
+		assert.Contains(t, rendered, "grouped item notes only")
+		assert.Contains(t, rendered, "flags for review in Monarch")
+		assert.Contains(t, rendered, "- Kirkland Coffee [llm]")
+		assert.Contains(t, rendered, "- Wi-Fi Router [llm]")
+		assert.NotContains(t, rendered, "-$50.00")
+		assert.NotContains(t, rendered, "+$0.00")
+		assert.NotContains(t, rendered, "$0.00")
+	})
+
+	t.Run("editing all items to one category removes notice and assigns single CategoryID", func(t *testing.T) {
+		req := unpricedReq(t)
+		var out bytes.Buffer
+		review := NewTerminalReviewer(strings.NewReader("e\n2\ngroc\ny\na\n"), &out, nil)
+		dec, err := review(context.Background(), req)
+		require.NoError(t, err)
+		require.Equal(t, handlers.ReviewApprove, dec.Action)
+		require.Len(t, dec.Categorizations, 2)
+		assert.Equal(t, "groc", dec.Categorizations[0].CategoryID)
+		assert.Equal(t, "groc", dec.Categorizations[1].CategoryID)
+
+		// Verify re-splitting assigns the single CategoryID cleanly.
+		final, err := splitter.BuildSplitResult(req.Order, req.Transaction, req.Result.Items, dec.Categorizations)
+		require.NoError(t, err)
+		assert.Nil(t, final.Splits)
+		assert.Equal(t, "groc", final.CategoryID)
+		assert.Equal(t, "Groceries", final.CategoryName)
+
+		// The second render (after editing item 2 to Groceries) shows -$100.00 under Groceries
+		// and does not repeat the unpriced multi-category notice.
+		rendered := out.String()
+		assert.Equal(t, 1, strings.Count(rendered, "grouped item notes only"), "notice should appear only before editing into one category")
+		assert.Contains(t, rendered, "-$100.00")
+	})
+
+	t.Run("unpriced order with an unassigned item suppresses approve notice without fabricating split dollars", func(t *testing.T) {
+		req := unpricedReq(t)
+		req.Result.Categorizations[1].CategoryID = ""
+		req.Result.Categorizations[1].CategoryName = ""
+		req.Result.Categorizations[1].Source = categorizer.SourceNone
+
+		got, unpricedMulti := proposalSplits(req.Result, -100)
+		assert.False(t, unpricedMulti, "approve notice must not show while unassigned items block approval")
+		require.Len(t, got, 2)
+		assert.Equal(t, 0.0, got[0].Amount)
+		assert.Equal(t, 0.0, got[1].Amount)
+
+		var out bytes.Buffer
+		review := NewTerminalReviewer(strings.NewReader("s\n"), &out, nil)
+		dec, err := review(context.Background(), req)
+		require.NoError(t, err)
+		assert.Equal(t, handlers.ReviewSkip, dec.Action)
+		assert.NotContains(t, out.String(), "grouped item notes only")
+		assert.NotContains(t, out.String(), "-$50.00")
 	})
 }
