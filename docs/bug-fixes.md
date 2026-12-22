@@ -20,7 +20,7 @@ Each bug fix entry should include:
 
 **Fix** Removed `SupportsDeliveryTips`, `SupportsRefunds`, `SupportsBulkFetch`, and `GetRateLimit` from `providers.OrderProvider`, all five providers, and all eight test fakes, removed the constant-only capability tests (updating `TestNewProvider_RateLimit` in Home Depot to inspect `rateLimit` directly), and deleted the dead `walmart.Provider.rateLimit` field. Added context-aware `sleepContext`, `waitRateLimit`, and `markRequestDone` to `costco.Provider` (default `3s` spacing from the end of each API call across `fetchOnlineOrders`, `fetchReceipts`, `GetOrderDetails`, and `HealthCheck`, including after non-fatal `GetOnlineOrders` errors), plus fail-fast handling in `FetchOrders` when `fetchReceipts` fails due to caller context cancellation or deadline. Updated `docs/adding-providers.md` to drop the `GetRateLimit()` reference.
 
-**Reference** [Issue #251](https://github.com/eshaffer321/itemize/issues/251).
+**Reference** [Issue #251](https://github.com/eshaffer321/itemize/issues/251), [PR #345](https://github.com/eshaffer321/itemize/pull/345).
 
 ---
 
