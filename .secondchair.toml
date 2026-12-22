@@ -1,0 +1,89 @@
+schema_version = 1
+
+[state]
+variable_name = "SECONDCHAIR_STATE"
+max_bytes = 44000
+reserve_headroom_bytes = 2048
+ledger_ttl_days = 30
+max_ledger_entries = 200
+
+[routing]
+sticky_pr_provider = true
+timeout_seconds = 300
+hard_timeout_seconds = 900
+timeout_breaker_threshold = 3
+timeout_cooldown_minutes = 30
+comment_marker_idempotency = true
+trusted_marker_authors = []
+post_exhausted_comment = false
+github_api_base_url = "https://api.github.com"
+github_api_version = "2026-03-10"
+max_github_pages = 5
+
+[triggers.dispatch]
+on_open = true
+on_synchronize = true
+on_reopened = false
+on_ready_for_review = true
+drafts = false
+forks = false
+ignore_authors = ["dependabot[bot]", "renovate[bot]"]
+ignore_labels = ["secondchair-ignore", "no-ai-review"]
+include_base_branches = []
+ignore_base_branches = []
+
+[triggers.vendor_native]
+auto_review = false
+incremental = false
+drafts = false
+
+[review]
+verbosity = "balanced"
+ignore = [
+  "dist/**",
+  "coverage.*",
+  "go.sum",
+  "**/testdata/**",
+  "vendor/**",
+  "*.sarif",
+  "gosec-report.json",
+  "*.db",
+  "*.sqlite*",
+]
+
+[sync]
+enabled = true
+coderabbit_schema_version = 3
+
+[overrides.coderabbit]
+inheritance = false
+
+[overrides.coderabbit.reviews.auto_review]
+pause_after_reviewed_commits = 8
+
+[overrides.coderabbit.reviews.behavior.code_guidelines]
+enabled = true
+filePatterns = ["**/AGENTS.md"]
+
+[overrides.coderabbit.fun]
+tone_instructions = "Act as a skeptical Staff Engineer: direct, terse, zero praise or filler. Skip style and linter nits CI already enforces. Every finding must state a concrete failure mode or maintenance cost and the minimal clean fix."
+
+[[providers]]
+name = "coderabbit"
+kind = "coderabbit"
+enabled = true
+breaker_scope = "provider+author"
+cooldown_minutes_fallback = 60
+
+[[providers]]
+name = "greptile"
+kind = "greptile"
+enabled = true
+api_base_url = "https://api.greptile.com"
+api_key_env = "GREPTILE_API_KEY"
+post_comments = true
+tier = "base"
+monthly_cap = 50
+credits_per_dispatch = 1
+reset_day = 1
+cooldown_minutes_fallback = 60

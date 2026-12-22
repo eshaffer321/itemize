@@ -1,0 +1,5 @@
+{
+  "autoReview": [],
+  "ignorePatterns": "dist/**\ncoverage.*\ngo.sum\n**/testdata/**\nvendor/**\n*.sarif\ngosec-report.json\n*.db\n*.sqlite*",
+  "strictness": 2
+}
