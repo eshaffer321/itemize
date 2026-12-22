@@ -270,16 +270,21 @@ func resolveUnassignedOrNotesCategoryName(
 	catNames map[string]string,
 ) string {
 	if categoryID == "" && categoryName == "" && len(cats) > 0 {
-		var hasAssigned, hasUnassigned bool
+		assignedIDs := make(map[string]struct{})
+		hasUnassigned := false
 		for _, c := range cats {
-			if c.CategoryID == "" {
+			id := strings.TrimSpace(c.CategoryID)
+			if id == "" {
 				hasUnassigned = true
 			} else {
-				hasAssigned = true
+				assignedIDs[id] = struct{}{}
 			}
 		}
-		if hasAssigned && hasUnassigned {
+		if len(assignedIDs) > 0 && hasUnassigned {
 			return "Mixed (unassigned items)"
+		}
+		if len(assignedIDs) > 1 {
+			return "Mixed (no item prices)"
 		}
 		if hasUnassigned {
 			if resolved := resolveCategoryName(categoryID, categoryName, notes, catNames); resolved != "(uncategorized)" {
@@ -486,10 +491,10 @@ func buildReconciledRecordReport(
 		return report
 	}
 
-	if record.CategoryID != "" || record.CategoryName != "" {
+	if record.CategoryID != "" || record.CategoryName != "" || (record.SplitCount == 0 && record.MonarchNotes != "") {
 		report.Splits = []SplitReport{{
 			CategoryID:   record.CategoryID,
-			CategoryName: resolveCategoryName(record.CategoryID, record.CategoryName, record.MonarchNotes, catNames),
+			CategoryName: resolveUnassignedOrNotesCategoryName(record.CategoryID, record.CategoryName, record.MonarchNotes, recordCategorizations(record), catNames),
 			Amount:       report.TransactionAmount,
 		}}
 	}

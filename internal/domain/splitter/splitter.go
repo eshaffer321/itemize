@@ -152,24 +152,31 @@ func BuildSplitResultWithOptions(
 		// Nothing categorized (e.g. no items): no splits and no category.
 		return out, nil
 	}
+	var orderItems []providers.OrderItem
+	if order != nil {
+		orderItems = order.GetItems()
+	}
+	hasPricedItems := hasAnyPricedItem(orderItems, categorizations)
+	omitPrices := !hasPricedItems && order != nil && order.GetTotal() != 0
 	orderRef := resolveOrderFooter(order, opts)
 	if groupCount == 1 {
 		if hasUnassigned {
 			out.CategoryID = ""
 			out.CategoryName = ""
-			out.Notes = appendOrderFooter(formatSingleCategoryNotes(order.GetItems(), "Unassigned"), orderRef)
+			out.Notes = appendOrderFooter(formatSingleCategoryNotes(orderItems, "Unassigned", omitPrices), orderRef)
 			return out, nil
 		}
 		out.CategoryID = categorizations[0].CategoryID
 		out.CategoryName = categorizations[0].CategoryName
-		out.Notes = appendOrderFooter(formatSingleCategoryNotes(order.GetItems(), out.CategoryName), orderRef)
+		out.Notes = appendOrderFooter(formatSingleCategoryNotes(orderItems, out.CategoryName, omitPrices), orderRef)
 		return out, nil
 	}
-	if hasUnassigned {
-		// Mixed mapped + unassigned items: never emit a Monarch split with an empty CategoryID.
+	if hasUnassigned || !hasPricedItems {
+		// Mixed mapped + unassigned items or unpriced multi-category items:
+		// never emit a Monarch split with an empty CategoryID or fabricated zero-price shares.
 		out.CategoryID = ""
 		out.CategoryName = ""
-		out.Notes = appendOrderFooter(formatGroupedNotes(order.GetItems(), categorizations), orderRef)
+		out.Notes = appendOrderFooter(formatGroupedNotes(orderItems, categorizations, omitPrices), orderRef)
 		return out, nil
 	}
 
@@ -214,18 +221,32 @@ func appendOrderFooter(notes, orderRef string) string {
 	return notes + "\n\n" + orderRef
 }
 
-func formatNoteItemLine(name string, quantity, price float64) string {
-	clean := sanitizeNoteItemName(name)
-	if quantity > 1 {
-		return fmt.Sprintf("- %s (x%.0f) $%.2f", clean, quantity, price)
+func hasAnyPricedItem(orderItems []providers.OrderItem, categorizations []categorizer.ItemCategorization) bool {
+	limit := min(len(orderItems), len(categorizations))
+	for i := 0; i < limit; i++ {
+		if orderItems[i].GetPrice() != 0 {
+			return true
+		}
 	}
-	return fmt.Sprintf("- %s $%.2f", clean, price)
+	return false
 }
 
-func formatSingleCategoryNotes(orderItems []providers.OrderItem, categoryName string) string {
+func formatNoteItemLine(name string, quantity, price float64, omitPrice bool) string {
+	clean := sanitizeNoteItemName(name)
+	qty := ""
+	if quantity > 1 {
+		qty = fmt.Sprintf(" (x%.0f)", quantity)
+	}
+	if omitPrice {
+		return fmt.Sprintf("- %s%s", clean, qty)
+	}
+	return fmt.Sprintf("- %s%s $%.2f", clean, qty, price)
+}
+
+func formatSingleCategoryNotes(orderItems []providers.OrderItem, categoryName string, omitPrices bool) string {
 	itemDetails := make([]string, 0, len(orderItems))
 	for _, orderItem := range orderItems {
-		itemDetails = append(itemDetails, formatNoteItemLine(orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice()))
+		itemDetails = append(itemDetails, formatNoteItemLine(orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice(), omitPrices))
 	}
 	return fmt.Sprintf("%s:\n%s", categoryName, strings.Join(itemDetails, "\n"))
 }
@@ -238,7 +259,7 @@ func formatCategoryGroupNotes(categoryName string, itemDetails []string) string 
 	return fmt.Sprintf("%s:\n%s", categoryName, noteContent)
 }
 
-func formatGroupedNotes(orderItems []providers.OrderItem, categorizations []categorizer.ItemCategorization) string {
+func formatGroupedNotes(orderItems []providers.OrderItem, categorizations []categorizer.ItemCategorization, omitPrices bool) string {
 	type noteGroup struct {
 		header      string
 		itemDetails []string
@@ -262,7 +283,7 @@ func formatGroupedNotes(orderItems []providers.OrderItem, categorizations []cate
 			groupOrder = append(groupOrder, g)
 		}
 		orderItem := orderItems[i]
-		g.itemDetails = append(g.itemDetails, formatNoteItemLine(orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice()))
+		g.itemDetails = append(g.itemDetails, formatNoteItemLine(orderItem.GetName(), orderItem.GetQuantity(), orderItem.GetPrice(), omitPrices))
 	}
 
 	sections := make([]string, 0, len(groupOrder))
@@ -355,7 +376,7 @@ func buildMultiCategorySplits(
 		// Build item details for notes with prices
 		itemDetails := make([]string, 0, len(group.items))
 		for _, item := range group.items {
-			itemDetails = append(itemDetails, formatNoteItemLine(item.Name, float64(item.Quantity), item.Price))
+			itemDetails = append(itemDetails, formatNoteItemLine(item.Name, float64(item.Quantity), item.Price, false))
 		}
 
 		// Create split with detailed notes (newline-delimited)

@@ -965,3 +965,176 @@ func TestSplitter_SetIncludeOrderLinks_ControlsAllMethods(t *testing.T) {
 		assert.Equal(t, "Pets:\n- Dog Food $10.00", multiOff.Splits[1].Notes)
 	})
 }
+
+func TestSplitter_UnpricedOrdersAndZeroPriceRebates(t *testing.T) {
+	cats := []categorizer.Category{
+		{ID: "cat_groc", Name: "Groceries"},
+		{ID: "cat_elec", Name: "Electronics"},
+		{ID: "cat_care", Name: "Personal Care"},
+	}
+
+	t.Run("unpriced multi-category order writes grouped notes only without $0.00", func(t *testing.T) {
+		order := &orderWithRef{
+			mockOrder: &mockOrder{
+				id:       "ONL-MULTI-1",
+				date:     time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC),
+				total:    125.00,
+				subtotal: 0,
+				tax:      0,
+				items: []providers.OrderItem{
+					&mockOrderItem{name: "Kirkland Coffee", price: 0, quantity: 2},
+					&mockOrderItem{name: "Wi-Fi Router", price: 0, quantity: 1},
+				},
+			},
+			ref: "Order #ONL-MULTI-1",
+		}
+		cat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Kirkland Coffee", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.95, Source: categorizer.SourceLLM},
+					{ItemName: "Wi-Fi Router", CategoryID: "cat_elec", CategoryName: "Electronics", Confidence: 0.95, Source: categorizer.SourceLLM},
+				},
+			},
+		}
+
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-1", Amount: -125.00}, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, res.Splits, "unpriced multi-category order must not fabricate splits")
+		assert.Empty(t, res.CategoryID)
+		assert.Empty(t, res.CategoryName)
+		assert.Equal(t, "Groceries:\n- Kirkland Coffee (x2)\n\nElectronics:\n- Wi-Fi Router\n\nOrder #ONL-MULTI-1", res.Notes)
+		assert.NotContains(t, res.Notes, "$0.00")
+	})
+
+	t.Run("unpriced single-category order assigns category and omits $0.00 in notes", func(t *testing.T) {
+		order := &orderWithRef{
+			mockOrder: &mockOrder{
+				id:    "ONL-SINGLE-1",
+				date:  time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+				total: 49.99,
+				items: []providers.OrderItem{
+					&mockOrderItem{name: "Paper Towels", price: 0, quantity: 1},
+					&mockOrderItem{name: "Dish Soap", price: 0, quantity: 1},
+				},
+			},
+			ref: "Order #ONL-SINGLE-1",
+		}
+		cat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Paper Towels", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.95, Source: categorizer.SourceLLM},
+					{ItemName: "Dish Soap", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 0.95, Source: categorizer.SourceLLM},
+				},
+			},
+		}
+
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-2", Amount: -49.99}, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, res.Splits)
+		assert.Equal(t, "cat_groc", res.CategoryID)
+		assert.Equal(t, "Groceries", res.CategoryName)
+		assert.Equal(t, "Groceries:\n- Paper Towels\n- Dish Soap\n\nOrder #ONL-SINGLE-1", res.Notes)
+		assert.NotContains(t, res.Notes, "$0.00")
+	})
+
+	t.Run("unpriced all-unassigned order omits $0.00 in Unassigned notes", func(t *testing.T) {
+		order := &orderWithRef{
+			mockOrder: &mockOrder{
+				id:    "ONL-UNASSIGNED-1",
+				date:  time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+				total: 39.99,
+				items: []providers.OrderItem{
+					&mockOrderItem{name: "Mystery Box", price: 0, quantity: 1},
+				},
+			},
+			ref: "Order #ONL-UNASSIGNED-1",
+		}
+		cat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Mystery Box", CategoryID: "", CategoryName: "", Source: categorizer.SourceNone, NeedsReview: true},
+				},
+			},
+		}
+
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-3", Amount: -39.99}, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, res.Splits)
+		assert.Empty(t, res.CategoryID)
+		assert.Empty(t, res.CategoryName)
+		assert.Equal(t, "Unassigned:\n- Mystery Box\n\nOrder #ONL-UNASSIGNED-1", res.Notes)
+		assert.NotContains(t, res.Notes, "$0.00")
+	})
+
+	t.Run("priced multi-category order with $0.00 rebated item still splits proportionally and retains prices", func(t *testing.T) {
+		order := &mockOrder{
+			id:       "ORD-PROMO-1",
+			date:     time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total:    25.00,
+			subtotal: 25.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Milk", price: 25.00, quantity: 1},
+				&mockOrderItem{name: "Free Sample", price: 0.00, quantity: 1},
+			},
+		}
+		cat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Milk", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 1.0, Source: categorizer.SourceCache},
+					{ItemName: "Free Sample", CategoryID: "cat_care", CategoryName: "Personal Care", Confidence: 1.0, Source: categorizer.SourceCache},
+				},
+			},
+		}
+
+		res, err := NewSplitter(cat).SplitOrder(context.Background(), order, &monarch.Transaction{ID: "TXN-4", Amount: -25.00}, cats, nil)
+		require.NoError(t, err)
+		require.Len(t, res.Splits, 2)
+		assert.Equal(t, -25.00, res.Splits[0].Amount)
+		assert.Contains(t, res.Splits[0].Notes, "- Milk $25.00")
+		assert.Equal(t, 0.0, res.Splits[1].Amount)
+		assert.Contains(t, res.Splits[1].Notes, "- Free Sample $0.00")
+	})
+
+	t.Run("genuinely $0.00 total orders retain $0.00 in notes", func(t *testing.T) {
+		multiOrder := &mockOrder{
+			id:    "ORD-FREE-MULTI",
+			date:  time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total: 0,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Free A", price: 0, quantity: 1},
+				&mockOrderItem{name: "Free B", price: 0, quantity: 1},
+			},
+		}
+		multiCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Free A", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 1.0},
+					{ItemName: "Free B", CategoryID: "cat_elec", CategoryName: "Electronics", Confidence: 1.0},
+				},
+			},
+		}
+		res, err := NewSplitter(multiCat).SplitOrder(context.Background(), multiOrder, &monarch.Transaction{ID: "TXN-5", Amount: 0}, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, res.Splits)
+		assert.Equal(t, "Groceries:\n- Free A $0.00\n\nElectronics:\n- Free B $0.00", res.Notes)
+
+		singleOrder := &mockOrder{
+			id:    "ORD-FREE-SINGLE",
+			date:  time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+			total: 0,
+			items: []providers.OrderItem{&mockOrderItem{name: "Free A", price: 0, quantity: 1}},
+		}
+		singleCat := &capturingCategorizer{
+			result: &categorizer.CategorizationResult{
+				Categorizations: []categorizer.ItemCategorization{
+					{ItemName: "Free A", CategoryID: "cat_groc", CategoryName: "Groceries", Confidence: 1.0},
+				},
+			},
+		}
+		resSingle, err := NewSplitter(singleCat).SplitOrder(context.Background(), singleOrder, &monarch.Transaction{ID: "TXN-6", Amount: 0}, cats, nil)
+		require.NoError(t, err)
+		assert.Nil(t, resSingle.Splits)
+		assert.Equal(t, "cat_groc", resSingle.CategoryID)
+		assert.Equal(t, "Groceries:\n- Free A $0.00", resSingle.Notes)
+	})
+}

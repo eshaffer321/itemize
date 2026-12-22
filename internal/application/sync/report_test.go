@@ -336,6 +336,20 @@ func TestBuildReconciledRecordReport_ResolvesCategoryNameFromMonarchList(t *test
 	require.Len(t, single.Splits, 1)
 	assert.Equal(t, "Groceries", single.Splits[0].CategoryName)
 
+	// Notes-only unpriced multi-category reconciled record renders "Mixed (no item prices)".
+	unpricedMulti := buildReconciledRecordReport(order, &storage.ProcessingRecord{
+		TransactionID:     "tx-unpriced",
+		TransactionAmount: -125.00,
+		MonarchNotes:      "Groceries:\n- Coffee\n\nElectronics:\n- Router\n\nOrder #ORD-REC",
+		Items: []storage.OrderItem{
+			{Name: "Coffee", CategoryID: "cat_groc", Category: "Groceries", Source: categorizer.SourceLLM},
+			{Name: "Router", CategoryID: "cat_home", Category: "Home Spending", Source: categorizer.SourceLLM},
+		},
+	}, &monarch.Transaction{ID: "tx-unpriced-posted", Amount: -125.00}, catNames)
+	require.Len(t, unpricedMulti.Splits, 1)
+	assert.Equal(t, "", unpricedMulti.Splits[0].CategoryID)
+	assert.Equal(t, "Mixed (no item prices)", unpricedMulti.Splits[0].CategoryName)
+
 	// Nil record returns minimal reconciled report safely.
 	minimal := buildReconciledRecordReport(order, nil, tx, catNames)
 	assert.Equal(t, OutcomeReconciled, minimal.Outcome)
@@ -499,6 +513,31 @@ func TestBuildOrderReportAt_MixedAndAllUnassignedNotesOnlyLabel(t *testing.T) {
 		require.Len(t, rep.Splits, 1)
 		assert.Equal(t, "", rep.Splits[0].CategoryID)
 		assert.Equal(t, "Unassigned", rep.Splits[0].CategoryName)
+	})
+
+	t.Run("unpriced multi-category notes-only order uses Mixed (no item prices)", func(t *testing.T) {
+		res := &handlers.ProcessResult{
+			Processed:    true,
+			Transaction:  &monarch.Transaction{ID: "tx-unpriced", Amount: -125.00},
+			MonarchNotes: "Groceries:\n- Kirkland Coffee\n\nElectronics:\n- Wi-Fi Router\n\nOrder #ONL-2",
+			CategorizedItems: []categorizer.Item{
+				{Name: "Kirkland Coffee", Price: 0, Quantity: 1},
+				{Name: "Wi-Fi Router", Price: 0, Quantity: 1},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Kirkland Coffee", CategoryID: "cat-groc", CategoryName: "Groceries", Source: categorizer.SourceLLM, Confidence: 0.95},
+				{ItemName: "Wi-Fi Router", CategoryID: "cat-elec", CategoryName: "Electronics", Source: categorizer.SourceLLM, Confidence: 0.95},
+			},
+		}
+		rep := buildOrderReportAt(order, res, nil, catNames, time.Now())
+		require.Len(t, rep.Splits, 1)
+		assert.Equal(t, "", rep.Splits[0].CategoryID)
+		assert.Equal(t, "Mixed (no item prices)", rep.Splits[0].CategoryName)
+		assert.Equal(t, -125.00, rep.Splits[0].Amount)
+
+		formatted := FormatOrderReport(rep, LowConfidenceThreshold, nil)
+		require.Len(t, formatted.Splits, 1)
+		assert.Equal(t, "Mixed (no item prices)", formatted.Splits[0].CategoryName)
 	})
 }
 

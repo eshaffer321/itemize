@@ -689,6 +689,13 @@ func TestSimpleHandler_OrderLinkCompatibility(t *testing.T) {
 		assert.Equal(t, "Groceries", extractCategoryNameFromNotes(notes))
 	})
 
+	t.Run("extractCategoryNameFromNotes returns empty for multi-section notes", func(t *testing.T) {
+		assert.Equal(t, "", extractCategoryNameFromNotes("Groceries:\n- Coffee\n\nElectronics:\n- Router\n\nOrder #12345"))
+		assert.Equal(t, "", extractCategoryNameFromNotes("Groceries: (4 items)\n- A\n- B\n- C\n- D\n\nUnassigned:\n- Mystery\n\nOrder #12345"))
+		assert.Equal(t, "Unassigned", extractCategoryNameFromNotes("Unassigned:\n- Mystery\n\nOrder #12345"))
+		assert.Equal(t, "Groceries", extractCategoryNameFromNotes("Groceries: Milk"))
+	})
+
 	t.Run("reconciles already-split transactions containing order link footers", func(t *testing.T) {
 		sp := &simpleTestSplitter{}
 		monarchClient := &simpleTestMonarch{}

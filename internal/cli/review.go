@@ -207,7 +207,11 @@ func (r *terminalReviewer) render(req handlers.ReviewRequest, res *splitter.Spli
 	if req.Transaction != nil {
 		txAmount = req.Transaction.Amount
 	}
-	renderSplits(r.out, r.st, proposalSplits(res, txAmount), true, req.ReviewThreshold)
+	splits, unpricedMulti := proposalSplits(res, txAmount)
+	if unpricedMulti {
+		r.printf("%s\n", r.st.wrap(ansiDim, "(no item prices: approving writes grouped item notes only and flags for review in Monarch; edit all items to one category to assign it)"))
+	}
+	renderSplits(r.out, r.st, splits, true, req.ReviewThreshold)
 }
 
 func hasUnassignedCategory(cats []categorizer.ItemCategorization) bool {
@@ -219,8 +223,9 @@ func hasUnassignedCategory(cats []categorizer.ItemCategorization) bool {
 	return false
 }
 
-// proposalSplits converts a split result into the shared SplitReport shape.
-func proposalSplits(res *splitter.SplitResult, txAmount float64) []sync.SplitReport {
+// proposalSplits converts a split result into the shared SplitReport shape and
+// reports whether the proposal is an unpriced multi-category notes-only write.
+func proposalSplits(res *splitter.SplitResult, txAmount float64) ([]sync.SplitReport, bool) {
 	order := []string{}
 	byCat := map[string]*sync.SplitReport{}
 	subtotalByCat := map[string]float64{}
@@ -255,6 +260,7 @@ func proposalSplits(res *splitter.SplitResult, txAmount float64) []sync.SplitRep
 			NeedsReview:       cat.NeedsReview,
 		})
 	}
+	unpricedMulti := len(res.Splits) == 0 && len(byCat) > 1 && totalAbsSub == 0
 	if len(res.Splits) == 0 {
 		if len(byCat) == 1 {
 			if sr, ok := byCat[strings.TrimSpace(res.CategoryID)]; ok {
@@ -262,7 +268,7 @@ func proposalSplits(res *splitter.SplitResult, txAmount float64) []sync.SplitRep
 			} else if len(order) == 1 {
 				byCat[order[0]].Amount = txAmount
 			}
-		} else if len(byCat) > 1 && txAmount != 0 {
+		} else if len(byCat) > 1 && txAmount != 0 && totalAbsSub > 0 {
 			sign := 1.0
 			if txAmount < 0 {
 				sign = -1.0
@@ -276,10 +282,7 @@ func proposalSplits(res *splitter.SplitResult, txAmount float64) []sync.SplitRep
 			remainders := make([]allocShare, len(order))
 			var allocated int64
 			for idx, id := range order {
-				share := 1.0 / float64(len(order))
-				if totalAbsSub > 0 {
-					share = subtotalByCat[id] / totalAbsSub
-				}
+				share := subtotalByCat[id] / totalAbsSub
 				exact := share * float64(totalCents)
 				fl := int64(math.Floor(exact))
 				allocCents[idx] = fl
@@ -309,7 +312,7 @@ func proposalSplits(res *splitter.SplitResult, txAmount float64) []sync.SplitRep
 	for _, id := range order {
 		out = append(out, *byCat[id])
 	}
-	return out
+	return out, unpricedMulti
 }
 
 // edit runs the item + category picker. It returns the updated categorizations,

@@ -1361,20 +1361,31 @@ func TestFormatTenderLabel(t *testing.T) {
 	}))
 }
 
+type onlinePageRequest struct {
+	pageNumber int
+	pageSize   int
+}
+
 type fakeCostcoClient struct {
-	receipts *costcogo.ReceiptsWithCountsResponse
-	details  map[string]*costcogo.Receipt
-	online   *costcogo.OnlineOrdersResponse
+	receipts    *costcogo.ReceiptsWithCountsResponse
+	details     map[string]*costcogo.Receipt
+	online      *costcogo.OnlineOrdersResponse
+	onlinePages func(ctx context.Context, startDate, endDate string, pageNumber, pageSize int) (*costcogo.OnlineOrdersResponse, error)
 
 	onlineErr   error
 	receiptsErr error
 
-	onlineCalls   int
-	receiptsCalls int
+	onlineCalls    int
+	onlineRequests []onlinePageRequest
+	receiptsCalls  int
 }
 
-func (f *fakeCostcoClient) GetOnlineOrders(_ context.Context, _, _ string, _, _ int) (*costcogo.OnlineOrdersResponse, error) {
+func (f *fakeCostcoClient) GetOnlineOrders(ctx context.Context, startDate, endDate string, pageNumber, pageSize int) (*costcogo.OnlineOrdersResponse, error) {
 	f.onlineCalls++
+	f.onlineRequests = append(f.onlineRequests, onlinePageRequest{pageNumber: pageNumber, pageSize: pageSize})
+	if f.onlinePages != nil {
+		return f.onlinePages(ctx, startDate, endDate, pageNumber, pageSize)
+	}
 	if f.onlineErr != nil {
 		return nil, f.onlineErr
 	}
@@ -1565,7 +1576,7 @@ func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
 		}},
 	}
 	online := &costcogo.OnlineOrdersResponse{
-		BCOrders: []costcogo.OnlineOrder{{OrderNumber: "ONLINE_1"}},
+		BCOrders: []costcogo.OnlineOrder{{OrderNumber: "ONLINE_1", OrderPlacedDate: "2026-12-01"}},
 	}
 	opts := providers.FetchOptions{
 		StartDate: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
@@ -1608,7 +1619,10 @@ func TestProvider_FetchOrders_LookupFailures(t *testing.T) {
 
 	t.Run("max orders truncation keeps the partial failure", func(t *testing.T) {
 		p := &Provider{client: &fakeCostcoClient{receiptsErr: netErr, online: &costcogo.OnlineOrdersResponse{
-			BCOrders: []costcogo.OnlineOrder{{OrderNumber: "ONLINE_1"}, {OrderNumber: "ONLINE_2"}},
+			BCOrders: []costcogo.OnlineOrder{
+				{OrderNumber: "ONLINE_1", OrderPlacedDate: "2026-12-01"},
+				{OrderNumber: "ONLINE_2", OrderPlacedDate: "2026-12-02"},
+			},
 		}}, logger: slog.Default()}
 		capped := opts
 		capped.MaxOrders = 1
@@ -2074,4 +2088,567 @@ func TestProvider_NewProvider_ConfigDirAndWarehouseIsolation(t *testing.T) {
 	err = missingProv.HealthCheck(context.Background())
 	require.ErrorIs(t, err, connectadapter.ErrCostcoTokenNotFound)
 	assert.Contains(t, err.Error(), "itemize connect costco -account absent")
+}
+
+func TestConvertOnlineOrder_DateParsingAndNilGuard(t *testing.T) {
+	provider := newTestProvider(nil, slog.Default())
+
+	t.Run("nil online order returns empty online CostcoOrder without panicking", func(t *testing.T) {
+		order := provider.convertOnlineOrder(nil, true)
+		require.NotNil(t, order)
+		assert.Equal(t, "Costco", order.GetProviderName())
+		assert.Equal(t, "", order.GetID())
+		assert.True(t, order.GetDate().IsZero())
+		assert.Empty(t, order.GetItems())
+	})
+
+	cases := []struct {
+		name       string
+		placedDate string
+		expectZero bool
+		wantDate   time.Time
+	}{
+		{
+			name:       "RFC3339 UTC",
+			placedDate: "2026-12-01T14:30:00Z",
+			wantDate:   time.Date(2026, 12, 1, 14, 30, 0, 0, time.UTC),
+		},
+		{
+			name:       "RFC3339 with negative offset converts to UTC",
+			placedDate: "2026-12-01T14:30:00-05:00",
+			wantDate:   time.Date(2026, 12, 1, 19, 30, 0, 0, time.UTC),
+		},
+		{
+			name:       "RFC3339Nano fractional seconds",
+			placedDate: "2026-12-01T14:30:00.123456789Z",
+			wantDate:   time.Date(2026, 12, 1, 14, 30, 0, 123456789, time.UTC),
+		},
+		{
+			name:       "naive ISO datetime with fractional seconds",
+			placedDate: "2026-12-01T14:30:00.500",
+			wantDate:   time.Date(2026, 12, 1, 14, 30, 0, 500000000, time.UTC),
+		},
+		{
+			name:       "naive ISO datetime without fractional seconds",
+			placedDate: "2026-12-01T14:30:00",
+			wantDate:   time.Date(2026, 12, 1, 14, 30, 0, 0, time.UTC),
+		},
+		{
+			name:       "date-only ISO format",
+			placedDate: "2026-12-01",
+			wantDate:   time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "trimmed whitespace around date",
+			placedDate: "  2026-12-01  ",
+			wantDate:   time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			name:       "empty date returns zero time",
+			placedDate: "",
+			expectZero: true,
+		},
+		{
+			name:       "whitespace-only date returns zero time",
+			placedDate: "   \t ",
+			expectZero: true,
+		},
+		{
+			name:       "malformed date returns zero time",
+			placedDate: "12/01/2026",
+			expectZero: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			order := provider.convertOnlineOrder(&costcogo.OnlineOrder{
+				OrderNumber:     "ONL-DATE-1",
+				OrderPlacedDate: tc.placedDate,
+				OrderTotal:      42.50,
+			}, false)
+			require.NotNil(t, order)
+			got := order.GetDate()
+			if tc.expectZero {
+				assert.True(t, got.IsZero(), "expected zero date for %q, got %v", tc.placedDate, got)
+				return
+			}
+			assert.False(t, got.IsZero())
+			assert.True(t, got.Equal(tc.wantDate), "expected %v, got %v", tc.wantDate, got)
+			assert.Equal(t, time.UTC, got.Location())
+		})
+	}
+}
+
+func TestProvider_FetchOnlineOrders_SkipsUnparseableDates(t *testing.T) {
+	handler := &captureLogHandler{}
+	client := &fakeCostcoClient{
+		online: &costcogo.OnlineOrdersResponse{
+			PageNumber:           1,
+			PageSize:             10,
+			TotalNumberOfRecords: 4,
+			BCOrders: []costcogo.OnlineOrder{
+				{
+					OrderNumber:     "ONL-VALID-DATE",
+					OrderPlacedDate: "2026-12-01",
+					OrderTotal:      49.99,
+					OrderLineItems:  []costcogo.OrderLineItem{{ItemNumber: "1001", ItemDescription: "Kirkland Coffee"}},
+				},
+				{
+					OrderNumber:     "ONL-BAD-DATE",
+					OrderPlacedDate: "not-a-date",
+					OrderTotal:      33.25,
+				},
+				{
+					OrderNumber:     "ONL-EMPTY-DATE",
+					OrderPlacedDate: "",
+					OrderTotal:      19.00,
+				},
+				{
+					OrderNumber:     "ONL-VALID-RFC3339",
+					OrderPlacedDate: "2026-12-02T14:30:00-05:00",
+					OrderTotal:      125.00,
+				},
+			},
+		},
+	}
+
+	provider := newTestProvider(client, slog.New(handler))
+	orders, err := provider.fetchOnlineOrders(context.Background(), client, providers.FetchOptions{
+		StartDate:      time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:        time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC),
+		IncludeDetails: true,
+	})
+	require.NoError(t, err)
+	require.Len(t, orders, 2)
+
+	assert.Equal(t, "ONL-VALID-DATE", orders[0].GetID())
+	assert.True(t, orders[0].GetDate().Equal(time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)))
+	assert.Equal(t, "ONL-VALID-RFC3339", orders[1].GetID())
+	assert.True(t, orders[1].GetDate().Equal(time.Date(2026, 12, 2, 19, 30, 0, 0, time.UTC)))
+
+	warns := handler.findByLevel(slog.LevelWarn)
+	require.Len(t, warns, 2)
+	var skippedIDs []string
+	for _, w := range warns {
+		assert.Equal(t, "skipping Costco online order with unparseable date", w.msg)
+		id, _ := w.attrs["order_id"].(string)
+		skippedIDs = append(skippedIDs, id)
+		assert.Contains(t, w.attrs, "order_placed_date")
+		assert.Contains(t, w.attrs, "order_total")
+	}
+	assert.ElementsMatch(t, []string{"ONL-BAD-DATE", "ONL-EMPTY-DATE"}, skippedIDs)
+}
+
+func TestProvider_FetchOnlineOrders_Pagination(t *testing.T) {
+	baseOpts := providers.FetchOptions{
+		StartDate: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
+	}
+
+	makeOrder := func(id, date string, total float64) costcogo.OnlineOrder {
+		return costcogo.OnlineOrder{
+			OrderNumber:     id,
+			OrderPlacedDate: date,
+			OrderTotal:      total,
+		}
+	}
+
+	t.Run("fetches all pages until TotalNumberOfRecords is reached", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				switch page {
+				case 1:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 1, PageSize: size, TotalNumberOfRecords: 5,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-1", "2026-12-01", 10),
+							makeOrder("ONL-2", "2026-12-02", 20),
+						},
+					}, nil
+				case 2:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 2, PageSize: size, TotalNumberOfRecords: 5,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-3", "2026-12-03", 30),
+							makeOrder("ONL-4", "2026-12-04", 40),
+						},
+					}, nil
+				case 3:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 3, PageSize: size, TotalNumberOfRecords: 5,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-5", "2026-12-05", 50),
+						},
+					}, nil
+				default:
+					return nil, errors.New("unexpected extra page")
+				}
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+
+		orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
+		require.NoError(t, err)
+		require.Len(t, orders, 5)
+		assert.Equal(t, []onlinePageRequest{
+			{pageNumber: 1, pageSize: 2},
+			{pageNumber: 2, pageSize: 2},
+			{pageNumber: 3, pageSize: 2},
+		}, client.onlineRequests)
+		for i, wantID := range []string{"ONL-1", "ONL-2", "ONL-3", "ONL-4", "ONL-5"} {
+			assert.Equal(t, wantID, orders[i].GetID())
+		}
+	})
+
+	t.Run("stops after page 1 when TotalNumberOfRecords is zero or met", func(t *testing.T) {
+		for _, total := range []int{0, -1, 2} {
+			client := &fakeCostcoClient{
+				online: &costcogo.OnlineOrdersResponse{
+					PageNumber: 1, PageSize: 2, TotalNumberOfRecords: total,
+					BCOrders: []costcogo.OnlineOrder{
+						makeOrder("ONL-1", "2026-12-01", 10),
+						makeOrder("ONL-2", "2026-12-02", 20),
+					},
+				},
+			}
+			p := newTestProvider(client, slog.New(slog.DiscardHandler))
+			p.onlinePageSize = 2
+
+			orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
+			require.NoError(t, err)
+			require.Len(t, orders, 2)
+			assert.Equal(t, 1, client.onlineCalls)
+		}
+	})
+
+	t.Run("keeps pageSize constant across pages when MaxOrders exceeds pageSize", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				switch page {
+				case 1:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 1, PageSize: size, TotalNumberOfRecords: 5,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-1", "2026-12-01", 10),
+							makeOrder("ONL-2", "2026-12-02", 20),
+						},
+					}, nil
+				case 2:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 2, PageSize: size, TotalNumberOfRecords: 5,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-3", "2026-12-03", 30),
+							makeOrder("ONL-4", "2026-12-04", 40),
+						},
+					}, nil
+				default:
+					return nil, errors.New("should have stopped at MaxOrders=3")
+				}
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+		opts := baseOpts
+		opts.MaxOrders = 3
+
+		orders, err := p.fetchOnlineOrders(context.Background(), client, opts)
+		require.NoError(t, err)
+		require.Len(t, orders, 3)
+		assert.Equal(t, []onlinePageRequest{
+			{pageNumber: 1, pageSize: 2},
+			{pageNumber: 2, pageSize: 2},
+		}, client.onlineRequests, "pageSize must stay constant across offset-paginated requests")
+		assert.Equal(t, "ONL-3", orders[2].GetID())
+	})
+
+	t.Run("tracks raw fetchedRecords separately from date-skipped orders", func(t *testing.T) {
+		handler := &captureLogHandler{}
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				switch page {
+				case 1:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 1, PageSize: size, TotalNumberOfRecords: 3,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-1", "2026-12-01", 10),
+							makeOrder("ONL-BAD", "invalid-date", 20),
+						},
+					}, nil
+				case 2:
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 2, PageSize: size, TotalNumberOfRecords: 3,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-3", "2026-12-03", 30),
+						},
+					}, nil
+				default:
+					return nil, errors.New("should terminate once raw fetchedRecords == TotalNumberOfRecords")
+				}
+			},
+		}
+		p := newTestProvider(client, slog.New(handler))
+		p.onlinePageSize = 2
+
+		orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
+		require.NoError(t, err)
+		require.Len(t, orders, 2)
+		assert.Equal(t, "ONL-1", orders[0].GetID())
+		assert.Equal(t, "ONL-3", orders[1].GetID())
+		assert.Equal(t, 2, client.onlineCalls)
+		assert.Len(t, handler.findByLevel(slog.LevelWarn), 1)
+	})
+
+	t.Run("early empty page logs warning and returns already-fetched orders cleanly", func(t *testing.T) {
+		handler := &captureLogHandler{}
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				if page == 1 {
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 1, PageSize: size, TotalNumberOfRecords: 4,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-1", "2026-12-01", 10),
+							makeOrder("ONL-2", "2026-12-02", 20),
+						},
+					}, nil
+				}
+				return &costcogo.OnlineOrdersResponse{PageNumber: page, PageSize: size, TotalNumberOfRecords: 4}, nil
+			},
+		}
+		p := newTestProvider(client, slog.New(handler))
+		p.onlinePageSize = 2
+
+		orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
+		require.NoError(t, err)
+		require.Len(t, orders, 2)
+		assert.Equal(t, 2, client.onlineCalls)
+		assert.Len(t, handler.findByLevel(slog.LevelWarn), 1)
+	})
+
+	t.Run("duplicate page returns ErrOnlineOrdersPaginationIncomplete and keeps unique orders", func(t *testing.T) {
+		handler := &captureLogHandler{}
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				// Misbehaving server ignores pageNumber and repeats page 1 forever.
+				return &costcogo.OnlineOrdersResponse{
+					PageNumber: page, PageSize: size, TotalNumberOfRecords: 4,
+					BCOrders: []costcogo.OnlineOrder{
+						makeOrder("ONL-1", "2026-12-01", 10),
+						makeOrder("ONL-2", "2026-12-02", 20),
+					},
+				}, nil
+			},
+		}
+		p := newTestProvider(client, slog.New(handler))
+		p.onlinePageSize = 2
+
+		orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
+		require.ErrorIs(t, err, ErrOnlineOrdersPaginationIncomplete)
+		require.Len(t, orders, 2)
+		assert.Equal(t, 2, client.onlineCalls)
+		assert.Len(t, handler.findByLevel(slog.LevelWarn), 1)
+	})
+
+	t.Run("partial overlap across pages deduplicates without failing", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				if page == 1 {
+					return &costcogo.OnlineOrdersResponse{
+						PageNumber: 1, PageSize: size, TotalNumberOfRecords: 4,
+						BCOrders: []costcogo.OnlineOrder{
+							makeOrder("ONL-1", "2026-12-01", 10),
+							makeOrder("ONL-2", "2026-12-02", 20),
+						},
+					}, nil
+				}
+				return &costcogo.OnlineOrdersResponse{
+					PageNumber: 2, PageSize: size, TotalNumberOfRecords: 4,
+					BCOrders: []costcogo.OnlineOrder{
+						makeOrder("ONL-2", "2026-12-02", 20),
+						makeOrder("ONL-3", "2026-12-03", 30),
+					},
+				}, nil
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+
+		orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
+		require.NoError(t, err)
+		require.Len(t, orders, 3)
+		assert.Equal(t, []string{"ONL-1", "ONL-2", "ONL-3"}, []string{orders[0].GetID(), orders[1].GetID(), orders[2].GetID()})
+	})
+
+	t.Run("stops at maxOnlinePages cap with ErrOnlineOrdersPaginationIncomplete", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				return &costcogo.OnlineOrdersResponse{
+					PageNumber: page, PageSize: size, TotalNumberOfRecords: 10,
+					BCOrders: []costcogo.OnlineOrder{
+						makeOrder("ONL-"+string(rune('A'+page*2-2)), "2026-12-01", 10),
+						makeOrder("ONL-"+string(rune('A'+page*2-1)), "2026-12-01", 20),
+					},
+				}, nil
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+		p.maxOnlinePages = 2
+
+		orders, err := p.fetchOnlineOrders(context.Background(), client, baseOpts)
+		require.ErrorIs(t, err, ErrOnlineOrdersPaginationIncomplete)
+		assert.Contains(t, err.Error(), "stopped after 2 pages (4/10 records fetched)")
+		require.Len(t, orders, 4)
+		assert.Equal(t, 2, client.onlineCalls)
+	})
+
+	t.Run("checks ctx.Err between pages and fails fast before page 2", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &fakeCostcoClient{
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				cancel()
+				return &costcogo.OnlineOrdersResponse{
+					PageNumber: page, PageSize: size, TotalNumberOfRecords: 4,
+					BCOrders: []costcogo.OnlineOrder{
+						makeOrder("ONL-1", "2026-12-01", 10),
+						makeOrder("ONL-2", "2026-12-02", 20),
+					},
+				}, nil
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+
+		orders, err := p.fetchOnlineOrders(ctx, client, baseOpts)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Len(t, orders, 2)
+		assert.Equal(t, 1, client.onlineCalls, "must check ctx.Err() before requesting page 2")
+	})
+}
+
+func TestProvider_FetchOrders_PaginationErrorsAndMerge(t *testing.T) {
+	opts := providers.FetchOptions{
+		StartDate: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+		EndDate:   time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
+	}
+	page1Orders := []costcogo.OnlineOrder{
+		{OrderNumber: "ONL-1", OrderPlacedDate: "2026-12-01", OrderTotal: 40},
+		{OrderNumber: "ONL-2", OrderPlacedDate: "2026-12-02", OrderTotal: 50},
+	}
+	receipts := &costcogo.ReceiptsWithCountsResponse{
+		Receipts: []costcogo.Receipt{{
+			TransactionBarcode: "VISA_001",
+			DocumentType:       "WarehouseReceipts",
+			TransactionDate:    "2026-12-03",
+			Total:              60,
+			TenderArray:        []costcogo.Tender{{TenderDescription: "COSTCO VISA", AmountTender: 60}},
+		}},
+	}
+	netErr := errors.New("temporary 502 bad gateway")
+	authErr := &costcogo.AuthError{StatusCode: 401, Description: "token expired"}
+
+	t.Run("page 2 transient error keeps page 1 online orders and receipts with PartialErrors", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			receipts: receipts,
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				if page == 1 {
+					return &costcogo.OnlineOrdersResponse{PageNumber: 1, PageSize: size, TotalNumberOfRecords: 4, BCOrders: page1Orders}, nil
+				}
+				return nil, netErr
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 3)
+		assert.Equal(t, []string{"ONL-1", "ONL-2", "VISA_001"}, []string{res.Orders[0].GetID(), res.Orders[1].GetID(), res.Orders[2].GetID()})
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], netErr)
+		assert.Contains(t, res.PartialErrors[0].Error(), "page 2")
+	})
+
+	t.Run("page 2 transient error plus receipts failure keeps page 1 online orders and reports both PartialErrors", func(t *testing.T) {
+		receiptErr := errors.New("receipts 503")
+		client := &fakeCostcoClient{
+			receiptsErr: receiptErr,
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				if page == 1 {
+					return &costcogo.OnlineOrdersResponse{PageNumber: 1, PageSize: size, TotalNumberOfRecords: 4, BCOrders: page1Orders}, nil
+				}
+				return nil, netErr
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 2)
+		assert.ErrorIs(t, res.PartialErrors[0], netErr)
+		assert.ErrorIs(t, res.PartialErrors[1], receiptErr)
+	})
+
+	t.Run("page 2 auth error fails fast without calling receipts", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			receipts: receipts,
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				if page == 1 {
+					return &costcogo.OnlineOrdersResponse{PageNumber: 1, PageSize: size, TotalNumberOfRecords: 4, BCOrders: page1Orders}, nil
+				}
+				return nil, authErr
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, costcogo.ErrAuth)
+		assert.True(t, IsAuthError(err))
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.Equal(t, 0, client.receiptsCalls)
+	})
+
+	t.Run("page 2 context canceled fails fast without calling receipts", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		client := &fakeCostcoClient{
+			receipts: receipts,
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				cancel()
+				return &costcogo.OnlineOrdersResponse{PageNumber: 1, PageSize: size, TotalNumberOfRecords: 4, BCOrders: page1Orders}, nil
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+
+		res, err := p.FetchOrders(ctx, opts)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+		assert.Equal(t, 1, client.onlineCalls)
+		assert.Equal(t, 0, client.receiptsCalls)
+	})
+
+	t.Run("maxOnlinePages cap exhaustion keeps fetched pages and receipts with PartialErrors", func(t *testing.T) {
+		client := &fakeCostcoClient{
+			receipts: receipts,
+			onlinePages: func(_ context.Context, _, _ string, page, size int) (*costcogo.OnlineOrdersResponse, error) {
+				return &costcogo.OnlineOrdersResponse{PageNumber: page, PageSize: size, TotalNumberOfRecords: 10, BCOrders: page1Orders}, nil
+			},
+		}
+		p := newTestProvider(client, slog.New(slog.DiscardHandler))
+		p.onlinePageSize = 2
+		p.maxOnlinePages = 1
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 3)
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], ErrOnlineOrdersPaginationIncomplete)
+	})
 }

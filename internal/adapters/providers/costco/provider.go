@@ -26,6 +26,15 @@ var ErrNonCardReceipt = errors.New("receipt paid entirely with non-card tenders"
 // TransactionDate nor a valid TransactionDateTime and cannot be matched safely.
 var ErrUnparseableReceiptDate = errors.New("receipt has unparseable date")
 
+// ErrOnlineOrdersPaginationIncomplete indicates online-order pagination stopped
+// before all reported records were fetched (safety page cap or duplicate page).
+var ErrOnlineOrdersPaginationIncomplete = errors.New("costco online orders pagination incomplete")
+
+const (
+	defaultOnlinePageSize = 10
+	defaultMaxOnlinePages = 50
+)
+
 // IsAuthError reports whether err indicates Costco authentication failed
 // (expired/rejected token or missing credentials in costco-go).
 func IsAuthError(err error) bool {
@@ -40,12 +49,14 @@ type costcoClient interface {
 
 // Provider implements the OrderProvider interface for Costco
 type Provider struct {
-	client       costcoClient
-	appCfg       *config.Config
-	account      string
-	newSDKClient func(costcogo.Config) costcoClient
-	logger       *slog.Logger
-	rateLimit    time.Duration
+	client         costcoClient
+	appCfg         *config.Config
+	account        string
+	newSDKClient   func(costcogo.Config) costcoClient
+	logger         *slog.Logger
+	rateLimit      time.Duration
+	onlinePageSize int
+	maxOnlinePages int
 }
 
 func defaultCostcoSDKClient(cfg costcogo.Config) costcoClient {
@@ -162,7 +173,8 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			return providers.FetchResult{}, ctxErr
 		}
 		result.PartialErrors = append(result.PartialErrors, onlineErr)
-	} else {
+	}
+	if len(onlineOrders) > 0 {
 		result.Orders = append(result.Orders, onlineOrders...)
 	}
 
@@ -173,7 +185,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		result.Orders = append(result.Orders, receipts...)
 	}
 
-	if onlineErr != nil && receiptsErr != nil {
+	if onlineErr != nil && receiptsErr != nil && len(onlineOrders) == 0 {
 		return providers.FetchResult{}, errors.Join(onlineErr, receiptsErr)
 	}
 
@@ -194,20 +206,94 @@ func (p *Provider) fetchOnlineOrders(ctx context.Context, client costcoClient, o
 	startDate := opts.StartDate.Format("2006-01-02")
 	endDate := opts.EndDate.Format("2006-01-02")
 
-	pageSize := 10
+	pageSize := p.onlinePageSize
+	if pageSize <= 0 {
+		pageSize = defaultOnlinePageSize
+	}
 	if opts.MaxOrders > 0 && opts.MaxOrders < pageSize {
 		pageSize = opts.MaxOrders
 	}
-
-	response, err := client.GetOnlineOrders(ctx, startDate, endDate, 1, pageSize)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get online orders: %w", err)
+	maxPages := p.maxOnlinePages
+	if maxPages <= 0 {
+		maxPages = defaultMaxOnlinePages
 	}
 
 	var orders []providers.Order
-	for _, onlineOrder := range response.BCOrders {
-		order := p.convertOnlineOrder(&onlineOrder, opts.IncludeDetails)
-		orders = append(orders, order)
+	seenOrderIDs := make(map[string]struct{})
+	fetchedRecords := 0
+	totalRecords := 0
+
+	for page := 1; ; page++ {
+		if page > 1 {
+			if err := ctx.Err(); err != nil {
+				return orders, fmt.Errorf("failed to get online orders (page %d): %w", page, err)
+			}
+		}
+		if page > maxPages {
+			return orders, fmt.Errorf("online orders pagination stopped after %d pages (%d/%d records fetched): %w",
+				maxPages, fetchedRecords, totalRecords, ErrOnlineOrdersPaginationIncomplete)
+		}
+
+		response, err := client.GetOnlineOrders(ctx, startDate, endDate, page, pageSize)
+		if err != nil {
+			return orders, fmt.Errorf("failed to get online orders (page %d): %w", page, err)
+		}
+		if response == nil || len(response.BCOrders) == 0 {
+			if page > 1 && totalRecords > 0 && fetchedRecords < totalRecords {
+				p.log().Warn("Costco online orders returned empty page early",
+					slog.Int("page", page),
+					slog.Int("fetched_records", fetchedRecords),
+					slog.Int("total_records", totalRecords),
+				)
+			}
+			break
+		}
+
+		if response.TotalNumberOfRecords > 0 {
+			totalRecords = response.TotalNumberOfRecords
+		}
+
+		pageDupes := 0
+		for i := range response.BCOrders {
+			onlineOrder := &response.BCOrders[i]
+			orderNum := strings.TrimSpace(onlineOrder.OrderNumber)
+			if orderNum != "" {
+				if _, seen := seenOrderIDs[orderNum]; seen {
+					pageDupes++
+					continue
+				}
+				seenOrderIDs[orderNum] = struct{}{}
+			}
+			order := p.convertOnlineOrder(onlineOrder, opts.IncludeDetails)
+			if order.date.IsZero() {
+				p.log().Warn("skipping Costco online order with unparseable date",
+					slog.String("order_id", order.id),
+					slog.String("order_placed_date", onlineOrder.OrderPlacedDate),
+					slog.Float64("order_total", onlineOrder.OrderTotal),
+				)
+				continue
+			}
+			orders = append(orders, order)
+			if opts.MaxOrders > 0 && len(orders) >= opts.MaxOrders {
+				return orders, nil
+			}
+		}
+
+		if page > 1 && pageDupes == len(response.BCOrders) {
+			p.log().Warn("Costco online orders returned duplicate page",
+				slog.Int("page", page),
+				slog.Int("page_records", len(response.BCOrders)),
+				slog.Int("fetched_records", fetchedRecords),
+				slog.Int("total_records", totalRecords),
+			)
+			return orders, fmt.Errorf("online orders pagination returned duplicate page %d (%d/%d records fetched): %w",
+				page, fetchedRecords, totalRecords, ErrOnlineOrdersPaginationIncomplete)
+		}
+
+		fetchedRecords += len(response.BCOrders)
+		if fetchedRecords >= response.TotalNumberOfRecords {
+			break
+		}
 	}
 
 	return orders, nil
@@ -357,9 +443,16 @@ func (p *Provider) HealthCheck(ctx context.Context) error {
 	return nil
 }
 
-// convertOnlineOrder converts a Costco online order to the generic Order interface
-func (p *Provider) convertOnlineOrder(order *costcogo.OnlineOrder, includeDetails bool) providers.Order {
-	orderDate, _ := time.Parse("2006-01-02T15:04:05", order.OrderPlacedDate)
+// convertOnlineOrder converts a Costco online order to a CostcoOrder.
+func (p *Provider) convertOnlineOrder(order *costcogo.OnlineOrder, includeDetails bool) *CostcoOrder {
+	if order == nil {
+		return &CostcoOrder{
+			providerName: "Costco",
+			orderType:    "online",
+		}
+	}
+
+	orderDate := parseOnlineOrderDate(order.OrderPlacedDate)
 
 	var items []providers.OrderItem
 	if includeDetails {
@@ -382,6 +475,26 @@ func (p *Provider) convertOnlineOrder(order *costcogo.OnlineOrder, includeDetail
 		orderType:    "online",
 		rawData:      order,
 	}
+}
+
+var onlineOrderDateLayouts = []string{
+	time.RFC3339Nano,
+	"2006-01-02T15:04:05.999999999",
+	"2006-01-02T15:04:05",
+	"2006-01-02",
+}
+
+func parseOnlineOrderDate(raw string) time.Time {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return time.Time{}
+	}
+	for _, layout := range onlineOrderDateLayouts {
+		if t, err := time.Parse(layout, trimmed); err == nil {
+			return t.UTC()
+		}
+	}
+	return time.Time{}
 }
 
 // convertReceipt converts a Costco receipt to the generic Order interface

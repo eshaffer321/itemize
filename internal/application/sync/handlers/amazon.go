@@ -59,12 +59,37 @@ type CategorySplitter interface {
 	IncludeOrderLinks() bool
 }
 
-// extractCategoryNameFromNotes returns the notes' first header ("Groceries:"
-// -> "Groceries"). SplitResult leaves CategoryName empty for unassigned and
-// mixed orders, so callers fall back to the header to record a category name.
+// extractCategoryNameFromNotes returns the notes' category header ("Groceries:"
+// -> "Groceries") when notes describe a single category section. Multi-section
+// grouped notes (mixed unassigned or unpriced multi-category) return "" so
+// handlers do not mislabel the whole transaction with the first group's name.
 func extractCategoryNameFromNotes(notes string) string {
-	if idx := strings.Index(notes, ":"); idx > 0 {
-		return strings.TrimSpace(notes[:idx])
+	sections := strings.Split(notes, "\n\n")
+	var header string
+	sectionCount := 0
+	for _, section := range sections {
+		firstLine, rest, hasNewline := strings.Cut(section, "\n")
+		if !hasNewline || !strings.HasPrefix(rest, "- ") {
+			continue
+		}
+		if idx := strings.Index(firstLine, ":"); idx > 0 {
+			name := strings.TrimSpace(firstLine[:idx])
+			if name != "" {
+				sectionCount++
+				if sectionCount > 1 {
+					return ""
+				}
+				header = name
+			}
+		}
+	}
+	if sectionCount == 1 {
+		return header
+	}
+	if len(sections) == 1 {
+		if idx := strings.Index(notes, ":"); idx > 0 {
+			return strings.TrimSpace(notes[:idx])
+		}
 	}
 	return ""
 }
