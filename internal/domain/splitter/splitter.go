@@ -221,6 +221,41 @@ func appendOrderFooter(notes, orderRef string) string {
 	return notes + "\n\n" + orderRef
 }
 
+// ExtractSingleCategoryHeader returns the category header ("Groceries:" -> "Groceries")
+// when notes describe a single category section (ignoring any order reference footer).
+// Multi-section grouped notes (mixed unassigned or unpriced multi-category) return ""
+// so callers never mislabel a multi-category transaction with the first group's header.
+func ExtractSingleCategoryHeader(notes string) string {
+	sections := strings.Split(notes, "\n\n")
+	var header string
+	sectionCount := 0
+	for _, section := range sections {
+		firstLine, rest, hasNewline := strings.Cut(section, "\n")
+		if !hasNewline || !strings.HasPrefix(rest, "- ") {
+			continue
+		}
+		if idx := strings.Index(firstLine, ":"); idx > 0 {
+			name := strings.TrimSpace(firstLine[:idx])
+			if name != "" {
+				sectionCount++
+				if sectionCount > 1 {
+					return ""
+				}
+				header = name
+			}
+		}
+	}
+	if sectionCount == 1 {
+		return header
+	}
+	if len(sections) == 1 {
+		if idx := strings.Index(notes, ":"); idx > 0 {
+			return strings.TrimSpace(notes[:idx])
+		}
+	}
+	return ""
+}
+
 func hasAnyPricedItem(orderItems []providers.OrderItem, categorizations []categorizer.ItemCategorization) bool {
 	limit := min(len(orderItems), len(categorizations))
 	for i := 0; i < limit; i++ {

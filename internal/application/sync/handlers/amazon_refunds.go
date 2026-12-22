@@ -12,6 +12,7 @@ import (
 	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -103,7 +104,7 @@ func (h *AmazonHandler) ProcessRefund(
 		result.CategoryID = categoryID
 		result.CategoryName = splitRes.CategoryName
 		if result.CategoryName == "" {
-			result.CategoryName = extractCategoryNameFromNotes(notes)
+			result.CategoryName = splitter.ExtractSingleCategoryHeader(notes)
 		}
 		result.MonarchNotes = notes
 		if !dryRun {
@@ -211,7 +212,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 			Confidence:   1.0,
 		}
 		if catEntry.CategoryName == "" {
-			catEntry.CategoryName = extractCategoryNameFromNotes(splitRes.Notes)
+			catEntry.CategoryName = splitter.ExtractSingleCategoryHeader(splitRes.Notes)
 		}
 		if catEntry.CategoryName == "" {
 			catEntry.CategoryName = splitRes.Notes
@@ -222,7 +223,7 @@ func (h *AmazonHandler) ProcessRefundGroup(
 				catEntry.CategoryID = splitRes.CategoryID
 			}
 			if catEntry.CategoryName == "" {
-				catEntry.CategoryName = extractCategoryNameFromNotes(splitRes.Notes)
+				catEntry.CategoryName = splitter.ExtractSingleCategoryHeader(splitRes.Notes)
 			}
 			perRefundCats[i] = splitRes.Categorizations
 		} else {

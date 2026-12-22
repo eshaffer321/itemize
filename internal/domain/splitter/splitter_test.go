@@ -1137,4 +1137,29 @@ func TestSplitter_UnpricedOrdersAndZeroPriceRebates(t *testing.T) {
 		assert.Equal(t, "cat_groc", resSingle.CategoryID)
 		assert.Equal(t, "Groceries:\n- Free A $0.00", resSingle.Notes)
 	})
+
+	t.Run("hasAnyPricedItem respects shorter of orderItems and categorizations", func(t *testing.T) {
+		items := []providers.OrderItem{
+			&mockOrderItem{name: "Unpriced", price: 0, quantity: 1},
+			&mockOrderItem{name: "Priced", price: 15.00, quantity: 1},
+		}
+		oneCat := []categorizer.ItemCategorization{
+			{ItemName: "Unpriced", CategoryID: "cat_groc", CategoryName: "Groceries"},
+		}
+		assert.False(t, hasAnyPricedItem(items, oneCat), "priced item beyond categorizations length must not count")
+		assert.False(t, hasAnyPricedItem(items[:1], []categorizer.ItemCategorization{
+			{ItemName: "Unpriced", CategoryID: "cat_groc"},
+			{ItemName: "Extra", CategoryID: "cat_elec"},
+		}), "extra categorizations beyond orderItems length must not panic or return true")
+	})
+}
+
+func TestExtractSingleCategoryHeader(t *testing.T) {
+	assert.Equal(t, "Groceries", ExtractSingleCategoryHeader("Groceries:\n- Milk $5.00\n\nhttps://www.target.com/orders/912002749053897"))
+	assert.Equal(t, "Unassigned", ExtractSingleCategoryHeader("Unassigned:\n- Mystery\n\nOrder #12345"))
+	assert.Equal(t, "Groceries", ExtractSingleCategoryHeader("Groceries: Milk"))
+	assert.Equal(t, "", ExtractSingleCategoryHeader("Groceries:\n- Coffee\n\nElectronics:\n- Router\n\nOrder #12345"))
+	assert.Equal(t, "", ExtractSingleCategoryHeader("Groceries: (4 items)\n- A\n- B\n- C\n- D\n\nUnassigned:\n- Mystery\n\nOrder #12345"))
+	assert.Equal(t, "", ExtractSingleCategoryHeader("plain note without header"))
+	assert.Equal(t, "", ExtractSingleCategoryHeader(""))
 }

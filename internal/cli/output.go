@@ -209,7 +209,7 @@ func RenderOrderReport(w io.Writer, report sync.OrderReport, dryRun, verbose boo
 	if len(report.Splits) == 0 && report.Reason != "" {
 		_, _ = fmt.Fprintf(w, "  %s\n", st.wrap(ansiDim, report.Reason))
 	} else {
-		renderSplits(w, st, report.Splits, dryRun || verbose, report.ReviewThreshold)
+		renderSplits(w, st, report.Splits, dryRun || verbose, report.ReviewThreshold, false)
 	}
 
 	for _, refund := range report.Refunds {
@@ -218,11 +218,11 @@ func RenderOrderReport(w io.Writer, report sync.OrderReport, dryRun, verbose boo
 		if t <= 0 {
 			t = report.ReviewThreshold
 		}
-		renderSplits(w, st, refund.Splits, dryRun || verbose, t)
+		renderSplits(w, st, refund.Splits, dryRun || verbose, t, false)
 	}
 }
 
-func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showAllItems bool, threshold float64) {
+func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showAllItems bool, threshold float64, omitAmounts bool) {
 	threshold = sync.EffectiveReviewThreshold(threshold)
 	catWidth := 24
 	for _, s := range splits {
@@ -233,11 +233,17 @@ func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showA
 
 	for _, s := range splits {
 		meta := formatSplitMeta(s.Items)
-		amt := formatSignedAmount(s.Amount)
+		var cols []string
+		if !omitAmounts {
+			cols = append(cols, fmt.Sprintf("%10s", formatSignedAmount(s.Amount)))
+		}
 		if meta != "" {
-			_, _ = fmt.Fprintf(w, "  %-*s  %10s  %s\n", catWidth, s.CategoryName, amt, st.wrap(ansiDim, meta))
+			cols = append(cols, st.wrap(ansiDim, meta))
+		}
+		if len(cols) > 0 {
+			_, _ = fmt.Fprintf(w, "  %-*s  %s\n", catWidth, s.CategoryName, strings.Join(cols, "  "))
 		} else {
-			_, _ = fmt.Fprintf(w, "  %-*s  %10s\n", catWidth, s.CategoryName, amt)
+			_, _ = fmt.Fprintf(w, "  %s\n", s.CategoryName)
 		}
 
 		limit := len(s.Items)
@@ -246,7 +252,7 @@ func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showA
 		}
 		for i := 0; i < limit; i++ {
 			item := s.Items[i]
-			line := formatItemLine(item, st, threshold)
+			line := formatItemLine(item, st, threshold, omitAmounts)
 			_, _ = fmt.Fprintf(w, "    %s\n", line)
 		}
 		if len(s.Items) > limit {
@@ -255,12 +261,15 @@ func renderSplits(w io.Writer, st outputStyler, splits []sync.SplitReport, showA
 	}
 }
 
-func formatItemLine(item sync.ItemReport, st outputStyler, threshold float64) string {
+func formatItemLine(item sync.ItemReport, st outputStyler, threshold float64, omitPrice bool) string {
 	qty := ""
 	if item.Quantity > 1 {
 		qty = fmt.Sprintf(" (x%d)", item.Quantity)
 	}
 	base := fmt.Sprintf("- %s%s $%.2f", item.Name, qty, item.Price)
+	if omitPrice {
+		base = fmt.Sprintf("- %s%s", item.Name, qty)
+	}
 
 	if item.Source == "" {
 		return base

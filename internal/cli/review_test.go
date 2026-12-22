@@ -500,7 +500,11 @@ func TestTerminalReviewer_UnpricedMultiCategory_NotesOnlyNoticeAndSingleCategory
 		rendered := out.String()
 		assert.Contains(t, rendered, "grouped item notes only")
 		assert.Contains(t, rendered, "flags for review in Monarch")
+		assert.Contains(t, rendered, "- Kirkland Coffee [llm]")
+		assert.Contains(t, rendered, "- Wi-Fi Router [llm]")
 		assert.NotContains(t, rendered, "-$50.00")
+		assert.NotContains(t, rendered, "+$0.00")
+		assert.NotContains(t, rendered, "$0.00")
 	})
 
 	t.Run("editing all items to one category removes notice and assigns single CategoryID", func(t *testing.T) {

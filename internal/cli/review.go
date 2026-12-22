@@ -211,7 +211,7 @@ func (r *terminalReviewer) render(req handlers.ReviewRequest, res *splitter.Spli
 	if unpricedMulti {
 		r.printf("%s\n", r.st.wrap(ansiDim, "(no item prices: approving writes grouped item notes only and flags for review in Monarch; edit all items to one category to assign it)"))
 	}
-	renderSplits(r.out, r.st, splits, true, req.ReviewThreshold)
+	renderSplits(r.out, r.st, splits, true, req.ReviewThreshold, unpricedMulti)
 }
 
 func hasUnassignedCategory(cats []categorizer.ItemCategorization) bool {

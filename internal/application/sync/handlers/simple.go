@@ -10,6 +10,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -154,7 +155,7 @@ func (h *SimpleHandler) applySingleCategory(
 	result.CategoryID = categoryID
 	result.MonarchNotes = notes
 	if categoryName == "" {
-		categoryName = extractCategoryNameFromNotes(notes)
+		categoryName = splitter.ExtractSingleCategoryHeader(notes)
 	}
 	result.CategoryName = categoryName
 

@@ -12,6 +12,7 @@ import (
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/domain/matcher"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -404,7 +405,7 @@ func (h *WalmartHandler) categorizeAndApplySplits(
 		result.CategoryID = categoryID
 		result.CategoryName = splitRes.CategoryName
 		if result.CategoryName == "" {
-			result.CategoryName = extractCategoryNameFromNotes(notes)
+			result.CategoryName = splitter.ExtractSingleCategoryHeader(notes)
 		}
 		result.MonarchNotes = notes
 

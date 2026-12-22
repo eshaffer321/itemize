@@ -11,6 +11,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
@@ -254,10 +255,8 @@ func resolveCategoryName(id, fallbackName, notes string, catNames map[string]str
 			return name
 		}
 	}
-	if idx := strings.Index(notes, ":"); idx > 0 {
-		if name := strings.TrimSpace(notes[:idx]); name != "" {
-			return name
-		}
+	if name := splitter.ExtractSingleCategoryHeader(notes); name != "" {
+		return name
 	}
 	return "(uncategorized)"
 }

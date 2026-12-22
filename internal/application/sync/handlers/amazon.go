@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
-	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -57,41 +56,6 @@ type CategorySplitter interface {
 	BuildSplitResult(order providers.Order, transaction *monarch.Transaction, items []categorizer.Item, categorizations []categorizer.ItemCategorization) (*splitter.SplitResult, error)
 	// IncludeOrderLinks reports whether notes append the order link footer.
 	IncludeOrderLinks() bool
-}
-
-// extractCategoryNameFromNotes returns the notes' category header ("Groceries:"
-// -> "Groceries") when notes describe a single category section. Multi-section
-// grouped notes (mixed unassigned or unpriced multi-category) return "" so
-// handlers do not mislabel the whole transaction with the first group's name.
-func extractCategoryNameFromNotes(notes string) string {
-	sections := strings.Split(notes, "\n\n")
-	var header string
-	sectionCount := 0
-	for _, section := range sections {
-		firstLine, rest, hasNewline := strings.Cut(section, "\n")
-		if !hasNewline || !strings.HasPrefix(rest, "- ") {
-			continue
-		}
-		if idx := strings.Index(firstLine, ":"); idx > 0 {
-			name := strings.TrimSpace(firstLine[:idx])
-			if name != "" {
-				sectionCount++
-				if sectionCount > 1 {
-					return ""
-				}
-				header = name
-			}
-		}
-	}
-	if sectionCount == 1 {
-		return header
-	}
-	if len(sections) == 1 {
-		if idx := strings.Index(notes, ":"); idx > 0 {
-			return strings.TrimSpace(notes[:idx])
-		}
-	}
-	return ""
 }
 
 // MonarchClient provides access to Monarch API
@@ -582,7 +546,7 @@ func (h *AmazonHandler) ProcessOrder(
 		result.CategoryID = categoryID
 		result.CategoryName = splitRes.CategoryName
 		if result.CategoryName == "" {
-			result.CategoryName = extractCategoryNameFromNotes(notes)
+			result.CategoryName = splitter.ExtractSingleCategoryHeader(notes)
 		}
 		result.MonarchNotes = notes
 
