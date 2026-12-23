@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 type stubConnector struct {
@@ -151,6 +153,15 @@ func TestConnectHandler_StartRejectsCLIOnlyFieldsAndInvalidBodies(t *testing.T) 
 			assert.Equal(t, http.StatusBadRequest, rec.Code)
 		})
 	}
+
+	t.Run("rejects blank or whitespace paste with 400", func(t *testing.T) {
+		for _, body := range []string{`{"paste":""}`, `{"paste":"   "}`} {
+			req := withChiParams(jsonPostRequest("/api/connect/amazon/start", body), "target", "amazon")
+			rec := httptest.NewRecorder()
+			h.Start(rec, req)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, body)
+		}
+	})
 
 	t.Run("allows empty JSON body", func(t *testing.T) {
 		req := withChiParams(jsonPostRequest("/api/connect/amazon/start", ""), "target", "amazon")
@@ -416,6 +427,9 @@ func TestConnectHandler_Disconnect(t *testing.T) {
 		desc: appconnect.TargetDescriptor{Name: "amazon", DisplayName: "Amazon", SupportsAccounts: true},
 		disconnectFn: func(_ context.Context, account string) (*appconnect.DisconnectSummary, error) {
 			calledAccount = account
+			if account == "locked" {
+				return nil, &procguard.LockedError{LockPath: "/tmp/connect-amazon.lock", Holder: procguard.Holder{Operation: "sync"}}
+			}
 			if account == "missing" {
 				return nil, appconnect.ErrNotConnected
 			}
@@ -441,7 +455,11 @@ func TestConnectHandler_Disconnect(t *testing.T) {
 		assert.Equal(t, http.StatusBadRequest, rec2.Code)
 	})
 
-	t.Run("maps not connected to 404 and unexpected error to 500", func(t *testing.T) {
+	t.Run("maps locked to 409, not connected to 404, and unexpected error to 500", func(t *testing.T) {
+		rec409 := httptest.NewRecorder()
+		h.Disconnect(rec409, withChiParams(httptest.NewRequest(http.MethodDelete, "/api/connect/amazon?account=locked", nil), "target", "amazon"))
+		assert.Equal(t, http.StatusConflict, rec409.Code)
+
 		rec404 := httptest.NewRecorder()
 		h.Disconnect(rec404, withChiParams(httptest.NewRequest(http.MethodDelete, "/api/connect/amazon?account=missing", nil), "target", "amazon"))
 		assert.Equal(t, http.StatusNotFound, rec404.Code)
@@ -497,4 +515,38 @@ func TestConnectHandler_CancelAndWait(t *testing.T) {
 	afterRec := httptest.NewRecorder()
 	h.Start(afterRec, withChiParams(jsonPostRequest("/api/connect/monarch/start", `{}`), "target", "monarch"))
 	assert.Equal(t, http.StatusServiceUnavailable, afterRec.Code)
+}
+
+func TestConnectHandler_StartMapsStillStoppingTo409(t *testing.T) {
+	svc := appconnect.NewService(slog.New(slog.DiscardHandler))
+	// Use a connector whose cancellation ignores ctx until released so replaceWait expires.
+	// Note: Start's replacement wait is 3s inside connect.Service.
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() {
+		releaseOnce.Do(func() { close(release) })
+	})
+	svc.Register(&stubConnector{
+		desc: appconnect.TargetDescriptor{Name: "monarch", DisplayName: "Monarch"},
+		connectFn: func(context.Context, appconnect.Request, func(string, string), appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
+			close(started)
+			<-release
+			return nil, context.Canceled
+		},
+	})
+	h := NewConnectHandler(svc, slog.New(slog.DiscardHandler), ConnectDeps{})
+
+	rec1 := httptest.NewRecorder()
+	h.Start(rec1, withChiParams(jsonPostRequest("/api/connect/monarch/start", `{}`), "target", "monarch"))
+	require.Equal(t, http.StatusAccepted, rec1.Code)
+	<-started
+
+	rec2 := httptest.NewRecorder()
+	h.Start(rec2, withChiParams(jsonPostRequest("/api/connect/monarch/start", `{}`), "target", "monarch"))
+	assert.Equal(t, http.StatusConflict, rec2.Code)
+
+	releaseOnce.Do(func() { close(release) })
+	h.Cancel()
+	require.NoError(t, h.Wait(t.Context()))
 }

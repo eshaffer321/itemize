@@ -1160,7 +1160,13 @@ func TestRunServe_ConnectAPIEndToEndAndShutdown(t *testing.T) {
 	port := reserveEphemeralPort(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	errCh := make(chan error, 1)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
 	go func() {
+		defer close(done)
 		errCh <- runServe(ctx, cfg, &ServeFlags{Host: "127.0.0.1", Port: port}, deps)
 	}()
 

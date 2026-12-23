@@ -14,6 +14,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
+	"github.com/eshaffer321/itemize/internal/infrastructure/procguard"
 )
 
 // ConnectDeps supplies injectable configuration for ConnectHandler.
@@ -140,6 +141,15 @@ func (h *ConnectHandler) Start(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var pasteInput string
+	if req.Paste != nil {
+		pasteInput = strings.TrimSpace(*req.Paste)
+		if pasteInput == "" {
+			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("paste must be non-empty"))
+			return
+		}
+	}
+
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
@@ -156,7 +166,7 @@ func (h *ConnectHandler) Start(w http.ResponseWriter, r *http.Request) {
 	snap, err := h.connectService.Start(baseCtx, appconnect.Request{
 		Target:     target,
 		Account:    strings.TrimSpace(req.Account),
-		PasteInput: strings.TrimSpace(req.Paste),
+		PasteInput: pasteInput,
 		Timeout:    h.deps.FlowTimeout,
 	})
 	if err != nil {
@@ -181,6 +191,8 @@ func (h *ConnectHandler) writeConnectStartError(w http.ResponseWriter, target st
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid account name"))
 	case errors.Is(err, appconnect.ErrFlowCommitting):
 		h.WriteError(w, http.StatusConflict, dto.ConflictError("a connect flow for this target is currently completing"))
+	case errors.Is(err, appconnect.ErrFlowStillStopping):
+		h.WriteError(w, http.StatusConflict, dto.ConflictError("previous connect flow for this target is still stopping"))
 	case errors.Is(err, appconnect.ErrTooManyFlows):
 		h.WriteError(w, http.StatusTooManyRequests, dto.TooManyRequestsError(err.Error()))
 	case errors.Is(err, context.Canceled) && baseCtx.Err() != nil:
@@ -275,6 +287,8 @@ func (h *ConnectHandler) Disconnect(w http.ResponseWriter, r *http.Request) {
 			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid account name"))
 		case errors.Is(err, appconnect.ErrFlowCommitting):
 			h.WriteError(w, http.StatusConflict, dto.ConflictError("a connect flow for this target is currently completing"))
+		case errors.Is(err, procguard.ErrLocked):
+			h.WriteError(w, http.StatusConflict, dto.ConflictError("another operation is currently accessing credentials for this target"))
 		case errors.Is(err, appconnect.ErrNotConnected):
 			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("connection"))
 		default:

@@ -30,8 +30,8 @@ type ConnectTargetStatusResponse struct {
 // CLI-only fields (BrowserPath, ProfileDir, CookieFile, Headless, SkipValidation)
 // are intentionally excluded so strict JSON decoding rejects them with 400.
 type StartConnectRequest struct {
-	Account string `json:"account,omitempty"`
-	Paste   string `json:"paste,omitempty"`
+	Account string  `json:"account,omitempty"`
+	Paste   *string `json:"paste,omitempty"`
 }
 
 // ConnectFlowResponse is returned by POST /api/connect/{target}/start and

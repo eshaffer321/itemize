@@ -37,6 +37,7 @@ var (
 	ErrFlowNotFound       = errors.New("connect flow not found")
 	ErrFlowNotCancellable = errors.New("connect flow is not cancellable")
 	ErrFlowCommitting     = errors.New("connect flow for this target is already committing")
+	ErrFlowStillStopping  = errors.New("previous connect flow is still stopping")
 	ErrTooManyFlows       = flowtrack.ErrTooManyFlows
 	ErrPasteUnsupported   = errors.New("target does not support -paste")
 	ErrAccountUnsupported = errors.New("target does not support -account")
@@ -653,7 +654,7 @@ func (s *Service) cancelAndAwaitKeyFlow(ctx context.Context, key flowKey, maxWai
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-timer.C:
-			return fmt.Errorf("previous %s connect flow did not exit within %s", key.target, maxWait)
+			return fmt.Errorf("%w: previous %s connect flow did not exit within %s", ErrFlowStillStopping, key.target, maxWait)
 		}
 	}
 
