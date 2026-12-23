@@ -295,6 +295,9 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 			{method: http.MethodGet, path: "/api/auth/status", want: "auth"},
 			{method: http.MethodPost, path: "/api/auth/chatgpt/start", want: "auth"},
 			{method: http.MethodGet, path: "/api/auth/flows/chatgpt-123", want: "auth"},
+			{method: http.MethodGet, path: "/api/connect/targets", want: "connect"},
+			{method: http.MethodPost, path: "/api/connect/monarch/start", want: "connect"},
+			{method: http.MethodGet, path: "/api/connect/flows/monarch-123", want: "connect"},
 			{method: http.MethodGet, path: "/api/unknown/123", want: "other"},
 		} {
 			var got string

@@ -13,12 +13,13 @@
 internal/
 ├── api/                         # Local HTTP server (`itemize serve`)
 │   ├── dto/                     # Request/response/error DTOs
-│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, undo, learn, cache, owners, auth, sync, orders, transactions, runs, items, ledgers, stats
-│   ├── middleware/              # DNS-rebinding Host guard, /api/auth/* loopback+Referer guard & per-route deadlines (security.go), bearer auth (auth.go), configurable CORS/CSRF (cors.go), request logging, JSON panic recovery
+│   ├── handlers/                # Health, status, doctor, providers, categories, unmatched, undo, learn, cache, owners, auth, connect, sync, orders, transactions, runs, items, ledgers, stats
+│   ├── middleware/              # DNS-rebinding Host guard, /api/auth/* & /api/connect/* loopback+Referer guard & per-route deadlines (security.go), bearer auth (auth.go), configurable CORS/CSRF (cors.go), request logging, JSON panic recovery
 │   └── server.go                # HTTP router and server lifecycle
 ├── application/                 # Workflow orchestration & use-case services
 │   ├── auth/                    # AI provider OAuth / credential login & status flows
 │   ├── cache/                   # Shared category-cache confidence evaluation, review threshold resolution, and rule-suggestion orchestration
+│   ├── connect/                 # Guided browser and paste login flow orchestration (`service.go`)
 │   ├── doctor/                  # Offline and online diagnostics across Monarch, LLM, rules, storage, providers
 │   ├── learn/                   # Feedback loop importing manual Monarch category edits into cache
 │   ├── owners/                  # Household transaction-owner resolution, validation, and thread-safe owners.yaml overlay service (`service.go`)

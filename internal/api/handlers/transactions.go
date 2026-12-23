@@ -21,19 +21,24 @@ const (
 // TransactionsHandler handles transaction-related HTTP requests.
 type TransactionsHandler struct {
 	*Base
-	monarchClient *monarch.Client
+	monarchProvider MonarchProvider
 }
 
 // NewTransactionsHandler creates a new transactions handler.
-func NewTransactionsHandler(monarchClient *monarch.Client) *TransactionsHandler {
+func NewTransactionsHandler(monarchProvider MonarchProvider) *TransactionsHandler {
 	return &TransactionsHandler{
-		Base:          &Base{},
-		monarchClient: monarchClient,
+		Base:            &Base{},
+		monarchProvider: monarchProvider,
 	}
 }
 
 // List handles GET /api/transactions - returns paginated list of transactions from Monarch.
 func (h *TransactionsHandler) List(w http.ResponseWriter, r *http.Request) {
+	mClient, ok := h.resolveMonarchClient(w, h.monarchProvider)
+	if !ok {
+		return
+	}
+
 	limit := ParseIntParam(r, "limit", defaultTransactionLimit)
 	if limit <= 0 {
 		limit = defaultTransactionLimit
@@ -56,7 +61,7 @@ func (h *TransactionsHandler) List(w http.ResponseWriter, r *http.Request) {
 	search := r.URL.Query().Get("search")
 	pendingOnly := ParseBoolParam(r, "pending", false)
 
-	query := h.monarchClient.Transactions.Query()
+	query := mClient.Transactions.Query()
 
 	endDate := time.Now()
 	startDate := endDate.AddDate(0, 0, -daysBack)
@@ -70,6 +75,9 @@ func (h *TransactionsHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	result, err := query.Execute(r.Context())
 	if err != nil {
+		if h.handleMonarchError(w, err, "failed to query Monarch transactions") {
+			return
+		}
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())
 		return
 	}
@@ -108,10 +116,18 @@ func (h *TransactionsHandler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	details, err := h.monarchClient.Transactions.Get(r.Context(), transactionID)
+	mClient, ok := h.resolveMonarchClient(w, h.monarchProvider)
+	if !ok {
+		return
+	}
+
+	details, err := mClient.Transactions.Get(r.Context(), transactionID)
 	if err != nil {
 		if errors.Is(err, monarch.ErrNotFound) {
 			h.WriteError(w, http.StatusNotFound, dto.NotFoundError("transaction"))
+			return
+		}
+		if h.handleMonarchError(w, err, "failed to fetch Monarch transaction") {
 			return
 		}
 		h.WriteError(w, http.StatusInternalServerError, dto.InternalError())

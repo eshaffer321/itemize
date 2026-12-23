@@ -31,6 +31,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/api"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
@@ -544,7 +545,7 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 		LLMConfigured:     false,
 		SyncAvailable:     false,
 	}, stBody.Subsystems)
-	assert.Equal(t, 1, newMonarchCalls, "startup initializes Monarch independently once; GET /api/status must not construct another client")
+	assert.Equal(t, 0, newMonarchCalls, "startup and GET /api/status must not construct a Monarch client eagerly")
 
 	// /api/sync is mounted with lazy client resolution and returns 503 not_configured until an LLM key is added.
 	syncResp, err := httpClient.Post(baseURL+"/api/sync", "application/json", bytes.NewBufferString(`{"provider":"walmart","dry_run":true}`))
@@ -555,11 +556,12 @@ func TestRunServe_FoundationEndpointsWithoutLLMKey(t *testing.T) {
 	require.NoError(t, json.NewDecoder(syncResp.Body).Decode(&syncErr))
 	assert.Equal(t, dto.ErrCodeNotConfigured, syncErr.Code)
 
-	// /api/transactions stays available when LLM credentials are missing.
+	// /api/transactions resolves Monarch lazily and stays available when LLM credentials are missing.
 	txnResp, err := httpClient.Get(baseURL + "/api/transactions")
 	require.NoError(t, err)
 	_ = txnResp.Body.Close()
 	assert.Equal(t, http.StatusOK, txnResp.StatusCode)
+	assert.Equal(t, 1, newMonarchCalls)
 
 	// /api/categories resolves Monarch lazily and works independently of LLM key.
 	catResp, err := httpClient.Get(baseURL + "/api/categories")
@@ -1064,4 +1066,166 @@ func TestServeShutdownTimeoutAndStartErrorDrain(t *testing.T) {
 	require.NoError(t, snapErr)
 	assert.Equal(t, "canceled", snap.State)
 	assert.Empty(t, syncSvc.ListActiveSyncJobs())
+}
+
+type serveTestConnector struct {
+	desc      appconnect.TargetDescriptor
+	connectFn func(context.Context, appconnect.Request, func(string, string), appconnect.CommitFunc) (*appconnect.ConnectionSummary, error)
+}
+
+func (c *serveTestConnector) Descriptor() appconnect.TargetDescriptor { return c.desc }
+func (c *serveTestConnector) NormalizeAccount(req appconnect.Request) (string, error) {
+	return req.Account, nil
+}
+func (c *serveTestConnector) Status(context.Context) (appconnect.TargetStatus, error) {
+	return appconnect.TargetStatus{}, nil
+}
+func (c *serveTestConnector) Connect(ctx context.Context, req appconnect.Request, emit func(string, string), commit appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
+	return c.connectFn(ctx, req, emit, commit)
+}
+func (c *serveTestConnector) Disconnect(context.Context, string) (*appconnect.DisconnectSummary, error) {
+	return nil, appconnect.ErrNotConnected
+}
+
+func TestRunServe_ConnectAPIEndToEndAndShutdown(t *testing.T) {
+	testenv.Isolate(t)
+
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "test.db")
+	credPath := filepath.Join(dir, "credentials.json")
+	store := credentials.NewStore(credentials.StoreOptions{
+		FilePath:        credPath,
+		DisableKeychain: true,
+		ForceFile:       true,
+		GOOS:            "linux",
+	})
+
+	monarchStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`)
+	}))
+	t.Cleanup(monarchStub.Close)
+
+	flowStarted := make(chan struct{})
+	flowExited := make(chan struct{})
+	cfg := &config.Config{
+		Storage: config.StorageConfig{DatabasePath: dbPath},
+	}
+
+	deps := serveDeps{
+		openStorage:  func(path string) (storage.Repository, error) { return storage.NewStorage(path) },
+		newCredStore: func(*slog.Logger) credentials.Store { return store },
+		newConnectService: func(_ *config.Config, s credentials.Store, logger *slog.Logger) *appconnect.Service {
+			svc := appconnect.NewService(logger)
+			svc.Register(&serveTestConnector{
+				desc: appconnect.TargetDescriptor{Name: "monarch", DisplayName: "Monarch Money", SupportsPaste: true},
+				connectFn: func(ctx context.Context, req appconnect.Request, _ func(string, string), commit appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
+					if req.PasteInput != "" {
+						err := commit(func(writeCtx context.Context) error {
+							return s.Set(writeCtx, credentials.Record{
+								Provider:      credentials.ProviderMonarch,
+								Kind:          credentials.KindSessionCookie,
+								SessionCookie: req.PasteInput,
+							})
+						})
+						if err != nil {
+							return nil, err
+						}
+						return &appconnect.ConnectionSummary{Target: "monarch", StorageBackend: credentials.BackendFile}, nil
+					}
+					close(flowStarted)
+					defer close(flowExited)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			})
+			return svc
+		},
+		newMonarch: func(c *config.Config, logger *slog.Logger) (*monarch.Client, error) {
+			res, err := clients.ResolveMonarchCookieWithStore(c, store)
+			if err != nil {
+				return nil, err
+			}
+			if res.Cookie == "" {
+				return nil, clients.ErrMonarchNotConfigured
+			}
+			return monarch.NewClient(&monarch.ClientOptions{
+				BaseURL: monarchStub.URL,
+				Cookie:  res.Cookie,
+			})
+		},
+		shutdownTimeout: 2 * time.Second,
+	}
+
+	port := reserveEphemeralPort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runServe(ctx, cfg, &ServeFlags{Host: "127.0.0.1", Port: port}, deps)
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	httpClient := &http.Client{Timeout: 2 * time.Second}
+	require.Eventually(t, func() bool {
+		resp, err := httpClient.Get(baseURL + "/health")
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 5*time.Second, 20*time.Millisecond)
+
+	// Targets endpoint lists monarch.
+	targetsResp, err := httpClient.Get(baseURL + "/api/connect/targets")
+	require.NoError(t, err)
+	defer targetsResp.Body.Close()
+	require.Equal(t, http.StatusOK, targetsResp.StatusCode)
+
+	// Before connecting Monarch, /api/transactions returns 503.
+	beforeTxn, err := httpClient.Get(baseURL + "/api/transactions")
+	require.NoError(t, err)
+	_ = beforeTxn.Body.Close()
+	assert.Equal(t, http.StatusServiceUnavailable, beforeTxn.StatusCode)
+
+	// Connect Monarch via paste.
+	startResp, err := httpClient.Post(baseURL+"/api/connect/monarch/start", "application/json", bytes.NewBufferString(`{"paste":"session_id=live"}`))
+	require.NoError(t, err)
+	var started dto.ConnectFlowResponse
+	require.NoError(t, json.NewDecoder(startResp.Body).Decode(&started))
+	_ = startResp.Body.Close()
+	require.Equal(t, http.StatusAccepted, startResp.StatusCode)
+
+	require.Eventually(t, func() bool {
+		r, rErr := httpClient.Get(baseURL + "/api/connect/flows/" + started.FlowID)
+		if rErr != nil {
+			return false
+		}
+		defer r.Body.Close()
+		var snap dto.ConnectFlowResponse
+		if json.NewDecoder(r.Body).Decode(&snap) != nil {
+			return false
+		}
+		return snap.State == appconnect.StateCompleted
+	}, 2*time.Second, 10*time.Millisecond)
+
+	// /api/transactions immediately flips to 200 without restarting runServe.
+	afterTxn, err := httpClient.Get(baseURL + "/api/transactions")
+	require.NoError(t, err)
+	_ = afterTxn.Body.Close()
+	assert.Equal(t, http.StatusOK, afterTxn.StatusCode)
+
+	// Start an interactive blocking flow and confirm cancelling runServe shuts it down cleanly.
+	blockResp, err := httpClient.Post(baseURL+"/api/connect/monarch/start", "application/json", bytes.NewBufferString(`{}`))
+	require.NoError(t, err)
+	_ = blockResp.Body.Close()
+	require.Equal(t, http.StatusAccepted, blockResp.StatusCode)
+	<-flowStarted
+
+	cancel()
+	require.NoError(t, <-errCh)
+	select {
+	case <-flowExited:
+	default:
+		t.Fatal("expected active connect flow to exit during runServe shutdown")
+	}
 }
