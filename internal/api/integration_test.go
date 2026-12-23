@@ -62,7 +62,7 @@ func createTestServer(t *testing.T) (*httptest.Server, *storage.Storage, func())
 
 	// Create real server with real storage
 	cfg := api.DefaultConfig()
-	server := api.NewServer(cfg, store, nil, nil, nil) // nil syncService, nil monarchClient, nil logger = use defaults
+	server := api.NewServer(cfg, store, nil, nil) // nil syncService, nil logger = use defaults
 
 	// Create test server
 	ts := httptest.NewServer(server.Router())
@@ -1045,7 +1045,6 @@ func TestAPI_Integration_StatusDoctorProvidersCategories(t *testing.T) {
 		store,
 		nil,
 		nil,
-		nil,
 		api.WithAppConfig(appCfg),
 		api.WithDoctorDeps(docDeps),
 		api.WithTargetDiscovery(discover),
@@ -1209,7 +1208,7 @@ func TestAPI_Integration_UnmatchedQueue(t *testing.T) {
 		Reason:     "no matching transaction found",
 	}))
 
-	server := api.NewServer(api.DefaultConfig(), store, nil, nil, nil)
+	server := api.NewServer(api.DefaultConfig(), store, nil, nil)
 	ts := httptest.NewServer(server.Router())
 	t.Cleanup(ts.Close)
 
@@ -1901,7 +1900,7 @@ func TestAPI_Integration_SyncNoCacheAndRunLinkage(t *testing.T) {
 		assert.NoError(t, svc.Shutdown(ctx))
 	}()
 
-	server := api.NewServer(api.DefaultConfig(), store, svc, mClient, nil)
+	server := api.NewServer(api.DefaultConfig(), store, svc, nil, api.WithMonarchProvider(func() (*monarch.Client, error) { return mClient, nil }))
 	ts := httptest.NewServer(server.Router())
 	defer ts.Close()
 
@@ -2189,7 +2188,6 @@ func TestIntegration_UndoAndLearnEndpoints(t *testing.T) {
 	server := api.NewServer(
 		api.DefaultConfig(),
 		store,
-		nil,
 		nil,
 		nil,
 		api.WithAppConfig(appCfg),
@@ -2485,7 +2483,7 @@ func TestIntegration_PostSyncAll_EndToEnd(t *testing.T) {
 		assert.NoError(t, svc.Shutdown(ctx))
 	})
 
-	server := api.NewServer(api.DefaultConfig(), store, svc, mClient, slog.New(slog.DiscardHandler))
+	server := api.NewServer(api.DefaultConfig(), store, svc, slog.New(slog.DiscardHandler), api.WithMonarchProvider(func() (*monarch.Client, error) { return mClient, nil }))
 	ts := httptest.NewServer(server.Router())
 	t.Cleanup(ts.Close)
 
@@ -2845,7 +2843,7 @@ func TestIntegration_CacheEndpoints(t *testing.T) {
 				},
 			},
 		}
-		server := api.NewServer(api.DefaultConfig(), store, nil, nil, slog.New(slog.DiscardHandler), api.WithAppConfig(appCfg))
+		server := api.NewServer(api.DefaultConfig(), store, nil, slog.New(slog.DiscardHandler), api.WithAppConfig(appCfg))
 		ts := httptest.NewServer(server.Router())
 		t.Cleanup(ts.Close)
 		return ts
@@ -3099,7 +3097,6 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 			api.DefaultConfig(),
 			storage.NewMockRepository(),
 			nil,
-			nil,
 			slog.New(slog.DiscardHandler),
 			api.WithAppConfig(loadedCfg),
 			api.WithTargetDiscovery(discover),
@@ -3197,7 +3194,6 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 			api.DefaultConfig(),
 			store,
 			syncSvc,
-			nil,
 			slog.New(slog.DiscardHandler),
 			api.WithAppConfig(baseCfg),
 			api.WithTargetDiscovery(discover),
@@ -3329,7 +3325,6 @@ func TestIntegration_OwnersEndpointsAndLiveSyncService(t *testing.T) {
 		srv := api.NewServer(
 			remoteCfg,
 			storage.NewMockRepository(),
-			nil,
 			nil,
 			slog.New(slog.DiscardHandler),
 			api.WithOwnersService(ownersSvc),

@@ -63,7 +63,7 @@ Annotated tree: `docs/architecture.md`.
 | SQLite schema, dedup records | `internal/infrastructure/storage/` (goose migrations in `migrations/`) |
 | Undo | `internal/application/undo/` |
 | AI provider auth & local discovery | `internal/application/auth/service.go` (shared by `itemize auth` and `/api/auth/*`), `internal/api/handlers/auth.go`, `internal/api/dto/auth.go` |
-| HTTP API (`itemize serve`) | `internal/api/server.go` (`ServerOption` wiring, graceful auth-flow shutdown); `middleware/`: loopback `Host` guard + `/api/auth/*` `AuthLoopback` (`security.go`), bearer auth, CORS. Non-loopback binds need `ITEMIZE_API_TOKEN` (unless `-allow-insecure-remote` is passed) and cannot use `/api/auth/*` (`401` if a configured token is missing/invalid; `403` once admitted to the loopback guard): `docs/configuration.md#api-server` |
+| HTTP API (`itemize serve`) | `internal/api/server.go` (`ServerOption` wiring, graceful auth/connect-flow shutdown); `handlers/connect.go` + `dto/connect.go` (`/api/connect/*`, lazy Monarch in `handlers/transactions.go`); `middleware/`: loopback `Host` guard + `/api/auth/*` and `/api/connect/*` `AuthLoopback` (`security.go`), bearer auth, CORS. Non-loopback binds need `ITEMIZE_API_TOKEN` (unless `-allow-insecure-remote` is passed) and cannot use `/api/auth/*` or `/api/connect/*` (`401` if a configured token is missing/invalid; `403` once admitted to the loopback guard): `docs/configuration.md#api-server` |
 
 The retailer and Monarch clients are separate Go modules. `eshaffer321/monarch-go`, `walmart-client-go`,
 `costco-go` and `amazon-go` share this repo's maintainer: fix API bugs there, release, then bump `go.mod`.

@@ -33,7 +33,7 @@ func newTestServer(t *testing.T) (*api.Server, *storage.MockRepository) {
 	t.Helper()
 	repo := storage.NewMockRepository()
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
-	server := api.NewServer(api.DefaultConfig(), repo, nil, nil, logger) // nil syncService, nil monarchClient for read-only tests
+	server := api.NewServer(api.DefaultConfig(), repo, nil, logger) // nil syncService for read-only tests
 	return server, repo
 }
 
@@ -225,7 +225,7 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 		logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelError}))
 		cfg := api.DefaultConfig()
 		cfg.OnFirstAPIRequest = cb
-		return api.NewServer(cfg, repo, nil, nil, logger)
+		return api.NewServer(cfg, repo, nil, logger)
 	}
 
 	t.Run("ignores /health and OPTIONS, fires once for /api/*", func(t *testing.T) {
@@ -295,6 +295,9 @@ func TestServer_OnFirstAPIRequest(t *testing.T) {
 			{method: http.MethodGet, path: "/api/auth/status", want: "auth"},
 			{method: http.MethodPost, path: "/api/auth/chatgpt/start", want: "auth"},
 			{method: http.MethodGet, path: "/api/auth/flows/chatgpt-123", want: "auth"},
+			{method: http.MethodGet, path: "/api/connect/targets", want: "connect"},
+			{method: http.MethodPost, path: "/api/connect/monarch/start", want: "connect"},
+			{method: http.MethodGet, path: "/api/connect/flows/monarch-123", want: "connect"},
 			{method: http.MethodGet, path: "/api/unknown/123", want: "other"},
 		} {
 			var got string
@@ -343,7 +346,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 		})
 		cfg := api.DefaultConfig()
 		cfg.Port = port
-		return api.NewServer(cfg, repo, svc, nil, logger), svc
+		return api.NewServer(cfg, repo, svc, logger), svc
 	}
 
 	t.Run("rejects cross-origin simple POST /api/sync with text/plain, logs 403, and never starts sync", func(t *testing.T) {
@@ -359,7 +362,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 		})
 		cfg := api.DefaultConfig()
 		cfg.Port = 8085
-		server := api.NewServer(cfg, repo, svc, nil, logger)
+		server := api.NewServer(cfg, repo, svc, logger)
 
 		req := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
 		req.Header.Set("Origin", "https://evil.example")
@@ -597,7 +600,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 						return nil, errors.New("stop")
 					},
 				})
-				srv := api.NewServer(api.Config{Host: tc.host, Port: tc.port}, repo, svc, nil, logger)
+				srv := api.NewServer(api.Config{Host: tc.host, Port: tc.port}, repo, svc, logger)
 
 				rejReq := newLoopbackRequest(http.MethodPost, "/api/sync", bytes.NewBufferString(`{"provider":"walmart"}`))
 				rejReq.Header.Set("Origin", tc.rejectedOrigin)
@@ -634,7 +637,7 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 				return nil, errors.New("stop")
 			},
 		})
-		srv := api.NewServer(api.Config{Host: "127.0.0.1", Port: 0}, repo, svc, nil, logger)
+		srv := api.NewServer(api.Config{Host: "127.0.0.1", Port: 0}, repo, svc, logger)
 
 		errCh := make(chan error, 1)
 		go func() {
@@ -740,7 +743,7 @@ func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
 	t.Run("panicking route through NewServer returns JSON 500 and logs ERROR + status=500", func(t *testing.T) {
 		var buf bytes.Buffer
 		logger := slog.New(slog.NewJSONHandler(&buf, nil))
-		srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), nil, nil, logger)
+		srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), nil, logger)
 		srv.Router().Get("/api/panic-test", func(w http.ResponseWriter, r *http.Request) {
 			panic("router-boom")
 		})
@@ -826,7 +829,6 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 			api.DefaultConfig(),
 			repo,
 			nil,
-			nil,
 			slog.New(slog.DiscardHandler),
 			api.WithAppConfig(&config.Config{}),
 			api.WithMonarchProvider(func() (*monarch.Client, error) {
@@ -866,7 +868,7 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 		assert.True(t, statusAfter.Subsystems.MonarchConfigured)
 	})
 
-	t.Run("static monarchClient works as fallback when WithMonarchProvider is not set", func(t *testing.T) {
+	t.Run("WithMonarchProvider serves categories from provided client", func(t *testing.T) {
 		staticClient, err := monarch.NewClient(&monarch.ClientOptions{
 			BaseURL: "https://monarch.test",
 			Cookie:  "session_id=test",
@@ -883,7 +885,13 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 		})
 		require.NoError(t, err)
 
-		srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), nil, staticClient, slog.New(slog.DiscardHandler))
+		srv := api.NewServer(
+			api.DefaultConfig(),
+			storage.NewMockRepository(),
+			nil,
+			slog.New(slog.DiscardHandler),
+			api.WithMonarchProvider(func() (*monarch.Client, error) { return staticClient, nil }),
+		)
 		rec := httptest.NewRecorder()
 		srv.Router().ServeHTTP(rec, newLoopbackRequest(http.MethodGet, "/api/categories", nil))
 		require.Equal(t, http.StatusOK, rec.Code)
@@ -893,7 +901,7 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 	})
 
 	t.Run("unmatched routes are always mounted, return 503 with nil repo, and enforce CSRF on POST", func(t *testing.T) {
-		nilRepoSrv := api.NewServer(api.DefaultConfig(), nil, nil, nil, slog.New(slog.DiscardHandler))
+		nilRepoSrv := api.NewServer(api.DefaultConfig(), nil, nil, slog.New(slog.DiscardHandler))
 		for _, tc := range []struct {
 			method string
 			path   string
@@ -981,7 +989,7 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 	})
 
 	t.Run("cache routes are always mounted, return 503 with nil repo, and enforce CSRF on DELETE/POST", func(t *testing.T) {
-		nilRepoSrv := api.NewServer(api.DefaultConfig(), nil, nil, nil, slog.New(slog.DiscardHandler))
+		nilRepoSrv := api.NewServer(api.DefaultConfig(), nil, nil, slog.New(slog.DiscardHandler))
 		for _, tc := range []struct {
 			method string
 			path   string
@@ -1081,7 +1089,6 @@ func TestServer_FoundationRoutesAndLazyMonarchProvider(t *testing.T) {
 		remoteSrv := api.NewServer(
 			remoteCfg,
 			storage.NewMockRepository(),
-			nil,
 			nil,
 			slog.New(slog.DiscardHandler),
 			api.WithOwnersService(ownersSvc),

@@ -111,7 +111,7 @@ func TestServer_Start_BindAddressAndNonLoopbackWarning(t *testing.T) {
 	t.Run("empty host binds 127.0.0.1 without warning", func(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-		srv := NewServer(Config{Port: 8080}, storage.NewMockRepository(), nil, nil, logger)
+		srv := NewServer(Config{Port: 8080}, storage.NewMockRepository(), nil, logger)
 
 		var gotNetwork, gotAddr string
 		srv.listen = func(network, address string) (net.Listener, error) {
@@ -129,7 +129,7 @@ func TestServer_Start_BindAddressAndNonLoopbackWarning(t *testing.T) {
 	t.Run("IPv6 loopback binds [::1]:8080 without warning", func(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-		srv := NewServer(Config{Host: "::1", Port: 8080}, storage.NewMockRepository(), nil, nil, logger)
+		srv := NewServer(Config{Host: "::1", Port: 8080}, storage.NewMockRepository(), nil, logger)
 
 		var gotNetwork, gotAddr string
 		srv.listen = func(network, address string) (net.Listener, error) {
@@ -147,7 +147,7 @@ func TestServer_Start_BindAddressAndNonLoopbackWarning(t *testing.T) {
 	t.Run("non-loopback 0.0.0.0 with -allow-insecure-remote logs warning about unauthenticated binding", func(t *testing.T) {
 		var logBuf bytes.Buffer
 		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
-		srv := NewServer(Config{Host: "0.0.0.0", Port: 8085, AllowInsecureRemote: true}, storage.NewMockRepository(), nil, nil, logger)
+		srv := NewServer(Config{Host: "0.0.0.0", Port: 8085, AllowInsecureRemote: true}, storage.NewMockRepository(), nil, logger)
 
 		var gotNetwork, gotAddr string
 		srv.listen = func(network, address string) (net.Listener, error) {
@@ -169,7 +169,7 @@ func TestServer_Start_BindAddressAndNonLoopbackWarning(t *testing.T) {
 
 func TestServer_StartAndShutdown_DefaultLoopback(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError}))
-	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, nil, logger)
+	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, logger)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -194,7 +194,7 @@ func TestServer_StartAndShutdown_DefaultLoopback(t *testing.T) {
 
 func TestServer_ShutdownBeforeStart(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError}))
-	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, nil, logger)
+	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, logger)
 
 	listenCalled := false
 	srv.listen = func(network, address string) (net.Listener, error) {
@@ -220,7 +220,7 @@ func TestServer_ShutdownBeforeStart(t *testing.T) {
 
 func TestServer_ShutdownDuringListen(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError}))
-	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, nil, logger)
+	srv := NewServer(Config{Port: 0}, storage.NewMockRepository(), nil, logger)
 
 	listenEntered := make(chan struct{})
 	releaseListen := make(chan struct{})

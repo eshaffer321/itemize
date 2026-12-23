@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 
@@ -236,4 +237,69 @@ func resolveEffectiveConfig(static *config.Config, live func() *config.Config) *
 		}
 	}
 	return static
+}
+
+// flowLifecycle coordinates server-scoped background login flows across HTTP
+// handlers: new flows derive from baseCtx, Cancel stops intake and cancels
+// active non-committing flows non-blockingly, and wait drains in-flight starts
+// bounded by ctx.
+type flowLifecycle struct {
+	mu         sync.Mutex
+	baseCtx    context.Context
+	baseCancel context.CancelFunc
+	closed     bool
+	wg         sync.WaitGroup
+}
+
+func newFlowLifecycle() flowLifecycle {
+	baseCtx, baseCancel := context.WithCancel(context.Background())
+	return flowLifecycle{
+		baseCtx:    baseCtx,
+		baseCancel: baseCancel,
+	}
+}
+
+func (l *flowLifecycle) begin() (context.Context, bool) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, false
+	}
+	ctx := l.baseCtx
+	l.wg.Add(1)
+	l.mu.Unlock()
+	return ctx, true
+}
+
+func (l *flowLifecycle) done() {
+	l.wg.Done()
+}
+
+func (l *flowLifecycle) cancel() {
+	l.mu.Lock()
+	l.closed = true
+	cancel := l.baseCancel
+	l.baseCancel = nil
+	l.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (l *flowLifecycle) wait(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.wg.Wait()
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }

@@ -17,8 +17,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/api/dto"
 )
+
+func staticMonarch(c *monarch.Client) MonarchProvider {
+	return func() (*monarch.Client, error) { return c, nil }
+}
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
@@ -142,7 +147,7 @@ func TestTransactionsHandler_List_ClampsQueryParams(t *testing.T) {
 				}), nil
 			})
 
-			h := NewTransactionsHandler(mClient)
+			h := NewTransactionsHandler(staticMonarch(mClient))
 			req := httptest.NewRequest(http.MethodGet, "/api/transactions"+tc.query, nil)
 			rec := httptest.NewRecorder()
 
@@ -202,7 +207,7 @@ func TestTransactionsHandler_List_FilteringMappingAndErrors(t *testing.T) {
 			}), nil
 		})
 
-		h := NewTransactionsHandler(mClient)
+		h := NewTransactionsHandler(staticMonarch(mClient))
 		req := httptest.NewRequest(http.MethodGet, "/api/transactions?pending=true", nil)
 		rec := httptest.NewRecorder()
 
@@ -233,7 +238,7 @@ func TestTransactionsHandler_List_FilteringMappingAndErrors(t *testing.T) {
 			return nil, errors.New("upstream unavailable")
 		})
 
-		h := NewTransactionsHandler(mClient)
+		h := NewTransactionsHandler(staticMonarch(mClient))
 		req := httptest.NewRequest(http.MethodGet, "/api/transactions", nil)
 		rec := httptest.NewRecorder()
 
@@ -248,7 +253,7 @@ func TestTransactionsHandler_List_FilteringMappingAndErrors(t *testing.T) {
 
 func TestTransactionsHandler_Get(t *testing.T) {
 	t.Run("returns 400 when transaction ID is missing", func(t *testing.T) {
-		h := NewTransactionsHandler(&monarch.Client{})
+		h := NewTransactionsHandler(staticMonarch(&monarch.Client{}))
 		req := httptest.NewRequest(http.MethodGet, "/api/transactions/", nil)
 		rec := httptest.NewRecorder()
 
@@ -269,7 +274,7 @@ func TestTransactionsHandler_Get(t *testing.T) {
 			},
 		}
 
-		h := NewTransactionsHandler(mClient)
+		h := NewTransactionsHandler(staticMonarch(mClient))
 		req := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-missing", nil), "txn-missing")
 		rec := httptest.NewRecorder()
 
@@ -288,7 +293,7 @@ func TestTransactionsHandler_Get(t *testing.T) {
 			}), nil
 		})
 
-		h := NewTransactionsHandler(mClient)
+		h := NewTransactionsHandler(staticMonarch(mClient))
 		req := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-null", nil), "txn-null")
 		rec := httptest.NewRecorder()
 
@@ -309,7 +314,7 @@ func TestTransactionsHandler_Get(t *testing.T) {
 			},
 		}
 
-		h := NewTransactionsHandler(mClient)
+		h := NewTransactionsHandler(staticMonarch(mClient))
 		req := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-err", nil), "txn-err")
 		rec := httptest.NewRecorder()
 
@@ -352,7 +357,7 @@ func TestTransactionsHandler_Get(t *testing.T) {
 			},
 		}
 
-		h := NewTransactionsHandler(mClient)
+		h := NewTransactionsHandler(staticMonarch(mClient))
 		req := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-123", nil), "txn-123")
 		rec := httptest.NewRecorder()
 
@@ -399,7 +404,7 @@ func TestTransactionsHandler_UTCTimestampSerialization(t *testing.T) {
 		},
 	}
 
-	h := NewTransactionsHandler(mClient)
+	h := NewTransactionsHandler(staticMonarch(mClient))
 	req := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-tz", nil), "txn-tz")
 	rec := httptest.NewRecorder()
 	h.Get(rec, req)
@@ -420,4 +425,48 @@ func TestTransactionsHandler_UTCTimestampSerialization(t *testing.T) {
 	parsedUpdated, err := time.Parse(time.RFC3339, resp.UpdatedAt)
 	require.NoError(t, err)
 	assert.True(t, parsedUpdated.Equal(updatedIST.Truncate(time.Second)))
+}
+
+func TestTransactionsHandler_LazyProviderAndMonarchErrors(t *testing.T) {
+	t.Run("returns 503 when provider is nil or unconfigured", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			provider MonarchProvider
+		}{
+			{"nil provider", nil},
+			{"ErrMonarchNotConfigured", func() (*monarch.Client, error) { return nil, clients.ErrMonarchNotConfigured }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := NewTransactionsHandler(tc.provider)
+				recList := httptest.NewRecorder()
+				h.List(recList, httptest.NewRequest(http.MethodGet, "/api/transactions", nil))
+				assert.Equal(t, http.StatusServiceUnavailable, recList.Code)
+
+				recGet := httptest.NewRecorder()
+				h.Get(recGet, withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-1", nil), "txn-1"))
+				assert.Equal(t, http.StatusServiceUnavailable, recGet.Code)
+			})
+		}
+	})
+
+	t.Run("returns 502 monarch_auth_failed on Monarch auth rejection", func(t *testing.T) {
+		mClient := newTestMonarchClient(t, func(*http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusUnauthorized, map[string]any{"detail": "Unauthorized"}), nil
+		})
+		h := NewTransactionsHandler(staticMonarch(mClient))
+
+		recList := httptest.NewRecorder()
+		h.List(recList, httptest.NewRequest(http.MethodGet, "/api/transactions", nil))
+		assert.Equal(t, http.StatusBadGateway, recList.Code)
+		var listErr dto.APIError
+		require.NoError(t, json.NewDecoder(recList.Body).Decode(&listErr))
+		assert.Equal(t, dto.ErrCodeMonarchAuthFailed, listErr.Code)
+
+		recGet := httptest.NewRecorder()
+		h.Get(recGet, withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-1", nil), "txn-1"))
+		assert.Equal(t, http.StatusBadGateway, recGet.Code)
+		var getErr dto.APIError
+		require.NoError(t, json.NewDecoder(recGet.Body).Decode(&getErr))
+		assert.Equal(t, dto.ErrCodeMonarchAuthFailed, getErr.Code)
+	})
 }

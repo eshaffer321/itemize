@@ -190,8 +190,8 @@ func TestAuthIntegration_EndToEndBootAuthSyncDisconnectAndRedaction(t *testing.T
 		apiCfg,
 		storage.NewMockRepository(),
 		syncSvc,
-		monarchClient,
 		logger,
+		api.WithMonarchProvider(func() (*monarch.Client, error) { return monarchClient, nil }),
 		api.WithAppConfig(appCfg),
 		api.WithAuthService(authService),
 		api.WithAuthDeps(api.AuthDeps{
@@ -361,7 +361,7 @@ func TestAuthIntegration_RealTCPLoopbackDNSRebindingAndShutdown(t *testing.T) {
 	cfg.Host = "127.0.0.1"
 	cfg.Port = 0
 	cfg.AllowedOrigins = []string{"http://localhost:5173"}
-	srv := api.NewServer(cfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
+	srv := api.NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
 
 	startErrCh := make(chan error, 1)
 	go func() { startErrCh <- srv.Start() }()
@@ -468,7 +468,7 @@ func TestAuthIntegration_RealTCPLoopbackDNSRebindingAndShutdown(t *testing.T) {
 		Port:        8080,
 		BearerToken: testAPIToken,
 	}
-	remoteSrv := api.NewServer(remoteCfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
+	remoteSrv := api.NewServer(remoteCfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
 	t.Cleanup(func() { _ = remoteSrv.Shutdown(context.Background()) })
 	remoteReq := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
 	remoteReq.Host = "127.0.0.1:8080"
@@ -476,7 +476,7 @@ func TestAuthIntegration_RealTCPLoopbackDNSRebindingAndShutdown(t *testing.T) {
 	remoteReq.Header.Set("Authorization", "Bearer "+testAPIToken)
 	assert.Equal(t, http.StatusForbidden, serveRouter(remoteSrv, remoteReq).Code)
 
-	insecureRemoteSrv := api.NewServer(api.Config{Host: "0.0.0.0", Port: 8080, AllowInsecureRemote: true}, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
+	insecureRemoteSrv := api.NewServer(api.Config{Host: "0.0.0.0", Port: 8080, AllowInsecureRemote: true}, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
 	t.Cleanup(func() { _ = insecureRemoteSrv.Shutdown(context.Background()) })
 	insecureReq := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
 	insecureReq.Host = "127.0.0.1:8080"
@@ -530,7 +530,6 @@ func TestAuthIntegration_LocalSelectEnvShadowingAndHostIDSurvival(t *testing.T) 
 	srv := api.NewServer(
 		api.DefaultConfig(),
 		storage.NewMockRepository(),
-		nil,
 		nil,
 		slog.New(slog.DiscardHandler),
 		api.WithAppConfig(&config.Config{}),
@@ -619,7 +618,7 @@ func TestAuthIntegration_ConcurrentCancelVsCallbackRace(t *testing.T) {
 		APIBaseURL:  oauthStub.URL,
 		HTTPClient:  oauthStub.Client(),
 	}))
-	srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
+	srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
 	ts := httptest.NewServer(srv.Router())
 	t.Cleanup(func() {
 		_ = srv.Shutdown(context.Background())
@@ -706,7 +705,7 @@ func TestAuthIntegration_TelemetryRouteGroup(t *testing.T) {
 		authService := authsvc.NewService(credStore, slog.New(slog.DiscardHandler))
 		cfg := api.DefaultConfig()
 		cfg.OnFirstAPIRequest = func(group string) { got = group }
-		srv := api.NewServer(cfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
+		srv := api.NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
 		t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
 
 		req := httptest.NewRequest(tc.method, tc.path, nil)

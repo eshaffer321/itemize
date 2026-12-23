@@ -76,7 +76,7 @@ func TestServer_Start_FailsClosedBeforeListen(t *testing.T) {
 		"short token":                {Host: "127.0.0.1", Port: 8085, BearerToken: "too-short"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			srv := NewServer(cfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler))
+			srv := NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler))
 			listenCalls := 0
 			srv.listen = func(string, string) (net.Listener, error) {
 				listenCalls++
@@ -93,7 +93,7 @@ func TestServer_Start_FailsClosedBeforeListen(t *testing.T) {
 func TestServer_Start_NonLoopbackWithTokenBindsWithoutWarning(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	srv := NewServer(Config{Host: "0.0.0.0", Port: 8085, BearerToken: validToken}, storage.NewMockRepository(), nil, nil, logger)
+	srv := NewServer(Config{Host: "0.0.0.0", Port: 8085, BearerToken: validToken}, storage.NewMockRepository(), nil, logger)
 	errStop := errors.New("stop after listen")
 	var gotAddr string
 	srv.listen = func(_, address string) (net.Listener, error) {
@@ -137,7 +137,6 @@ func TestServer_SSEStreamingOverRealTCP(t *testing.T) {
 	srv := newServerWithTimeouts(
 		Config{Host: "127.0.0.1", Port: 0},
 		storage.NewMockRepository(),
-		nil,
 		nil,
 		logger,
 		routeTimeouts{read: 150 * time.Millisecond, write: 150 * time.Millisecond, transactionsWrite: 300 * time.Millisecond},
@@ -274,7 +273,8 @@ func newStubMonarchClient(t *testing.T) *monarch.Client {
 func TestServer_RouteDeadlinesWiring(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.BearerToken = validToken
-	srv := NewServer(cfg, storage.NewMockRepository(), nil, newStubMonarchClient(t), slog.New(slog.DiscardHandler))
+	stubMonarch := newStubMonarchClient(t)
+	srv := NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), WithMonarchProvider(func() (*monarch.Client, error) { return stubMonarch, nil }))
 
 	send := func(method, target, host, token string, body io.Reader) (*deadlineRecorder, time.Time) {
 		req := httptest.NewRequest(method, target, body)
@@ -342,7 +342,6 @@ func TestServer_UnauthenticatedSlowBodyClosedOverRealTCP(t *testing.T) {
 		Config{Host: "127.0.0.1", Port: 0, BearerToken: validToken},
 		storage.NewMockRepository(),
 		nil,
-		nil,
 		slog.New(slog.DiscardHandler),
 		routeTimeouts{read: shortRead, write: 2 * time.Second, transactionsWrite: 4 * time.Second},
 	)
@@ -394,7 +393,6 @@ func TestServer_SlowOnlineDoctorOverRealTCP(t *testing.T) {
 		Config{Host: "127.0.0.1", Port: 0},
 		storage.NewMockRepository(),
 		nil,
-		nil,
 		slog.New(slog.DiscardHandler),
 		routeTimeouts{read: 200 * time.Millisecond, write: 200 * time.Millisecond, transactionsWrite: 400 * time.Millisecond},
 		WithAppConfig(&config.Config{}),
@@ -444,7 +442,6 @@ func TestServer_OnlineDoctorRequiresSameSiteOrAllowedOrigin(t *testing.T) {
 	srv := NewServer(
 		cfg,
 		storage.NewMockRepository(),
-		nil,
 		nil,
 		slog.New(slog.NewTextHandler(io.Discard, nil)),
 		WithAppConfig(&config.Config{}),

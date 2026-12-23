@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
@@ -44,12 +43,7 @@ type AuthHandler struct {
 	appConfig   *config.Config
 	logger      *slog.Logger
 	deps        AuthDeps
-
-	mu         sync.Mutex
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	closed     bool
-	wg         sync.WaitGroup
+	lifecycle   flowLifecycle
 }
 
 // NewAuthHandler constructs an AuthHandler with a server-scoped lifecycle
@@ -77,15 +71,13 @@ func NewAuthHandler(authService *authsvc.Service, appConfig *config.Config, logg
 	if deps.FlowTimeout <= 0 {
 		deps.FlowTimeout = authsvc.DefaultFlowTimeout
 	}
-	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &AuthHandler{
 		Base:        &Base{},
 		authService: authService,
 		appConfig:   appConfig,
 		logger:      logger,
 		deps:        deps,
-		baseCtx:     baseCtx,
-		baseCancel:  baseCancel,
+		lifecycle:   newFlowLifecycle(),
 	}
 }
 
@@ -93,15 +85,7 @@ func NewAuthHandler(authService *authsvc.Service, appConfig *config.Config, logg
 // context, and cancels every pending flow in authService so ephemeral loopback
 // listeners close immediately. Safe to call multiple times.
 func (h *AuthHandler) Cancel() {
-	h.mu.Lock()
-	h.closed = true
-	cancel := h.baseCancel
-	h.baseCancel = nil
-	h.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
+	h.lifecycle.cancel()
 	if h.authService != nil {
 		h.authService.CancelAllFlows()
 	}
@@ -110,20 +94,7 @@ func (h *AuthHandler) Cancel() {
 // Wait blocks until all active background OAuth wait goroutines return or ctx
 // expires. Call Cancel before Wait.
 func (h *AuthHandler) Wait(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.wg.Wait()
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return h.lifecycle.wait(ctx)
 }
 
 // Status handles GET /api/auth/status.
@@ -171,20 +142,16 @@ func (h *AuthHandler) Start(w http.ResponseWriter, r *http.Request) {
 
 	openBrowser := req.OpenBrowser != nil && *req.OpenBrowser
 
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
+	baseCtx, ok := h.lifecycle.begin()
+	if !ok {
 		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("server is shutting down"))
 		return
 	}
-	baseCtx := h.baseCtx
-	h.wg.Add(1)
-	h.mu.Unlock()
 
 	startedWorker := false
 	defer func() {
 		if !startedWorker {
-			h.wg.Done()
+			h.lifecycle.done()
 		}
 	}()
 
@@ -216,7 +183,7 @@ func (h *AuthHandler) Start(w http.ResponseWriter, r *http.Request) {
 
 	startedWorker = true
 	go func() {
-		defer h.wg.Done()
+		defer h.lifecycle.done()
 		defer flowCancel()
 		if _, waitErr := flow.Wait(flowCtx); waitErr != nil {
 			switch {

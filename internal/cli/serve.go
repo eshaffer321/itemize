@@ -18,6 +18,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/api"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/service"
@@ -120,16 +121,17 @@ func resolveServeAPIConfig(cfg *config.Config, flags *ServeFlags) (api.Config, e
 const defaultServeShutdownTimeout = 30 * time.Second
 
 type serveDeps struct {
-	openStorage     func(dbPath string) (storage.Repository, error)
-	newCredStore    func(logger *slog.Logger) credentials.Store
-	initClients     func(cfg *config.Config, opts clients.ClientOptions) (*clients.Clients, error)
-	newMonarch      func(cfg *config.Config, logger *slog.Logger) (*monarch.Client, error)
-	doctorDeps      func(store storage.Repository, logger *slog.Logger) doctor.Deps
-	discoverTargets func(cfg *config.Config) (targets.Discovery, error)
-	discoverCostco  func() ([]string, bool, error)
-	ownersPath      func() (string, error)
-	providerFactory func(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory
-	shutdownTimeout time.Duration
+	openStorage       func(dbPath string) (storage.Repository, error)
+	newCredStore      func(logger *slog.Logger) credentials.Store
+	newConnectService func(cfg *config.Config, store credentials.Store, logger *slog.Logger) *appconnect.Service
+	initClients       func(cfg *config.Config, opts clients.ClientOptions) (*clients.Clients, error)
+	newMonarch        func(cfg *config.Config, logger *slog.Logger) (*monarch.Client, error)
+	doctorDeps        func(store storage.Repository, logger *slog.Logger) doctor.Deps
+	discoverTargets   func(cfg *config.Config) (targets.Discovery, error)
+	discoverCostco    func() ([]string, bool, error)
+	ownersPath        func() (string, error)
+	providerFactory   func(jobBaseLogger func(*config.Config, bool) *slog.Logger) map[string]service.ProviderFactory
+	shutdownTimeout   time.Duration
 }
 
 func defaultServeDeps() serveDeps {
@@ -137,9 +139,10 @@ func defaultServeDeps() serveDeps {
 		openStorage: func(dbPath string) (storage.Repository, error) {
 			return storage.NewStorage(dbPath)
 		},
-		newCredStore: credentials.DefaultStore,
-		initClients:  clients.NewClientsWithOptions,
-		newMonarch:   clients.NewMonarchClient,
+		newCredStore:      credentials.DefaultStore,
+		newConnectService: newDefaultConnectService,
+		initClients:       clients.NewClientsWithOptions,
+		newMonarch:        clients.NewMonarchClient,
 		doctorDeps: func(store storage.Repository, logger *slog.Logger) doctor.Deps {
 			d := DefaultDoctorDeps(logger)
 			// Reuse the server's already-open SQLite handle instead of calling
@@ -200,8 +203,9 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		}
 	}
 
-	// Initialize credential store and shared AI auth service before Monarch/LLM
-	// setup so /api/auth/* is always mounted even without configured credentials.
+	// Initialize credential store, shared AI auth service, and connect service
+	// before Monarch/LLM setup so /api/auth/* and /api/connect/* are always
+	// mounted even without configured credentials.
 	var credStore credentials.Store
 	var authService *authsvc.Service
 	if deps.newCredStore != nil {
@@ -209,6 +213,10 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		if credStore != nil {
 			authService = newDefaultAuthService(credStore, rootLogger)
 		}
+	}
+	var connectService *appconnect.Service
+	if deps.newConnectService != nil {
+		connectService = deps.newConnectService(cfg, credStore, rootLogger)
 	}
 
 	// Always mount sync service with a per-job client factory so credentials
@@ -268,26 +276,17 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		})
 	}
 
-	// Initialize Monarch client independently of LLM configuration so
-	// /api/transactions stays available when AI credentials are missing.
-	var monarchClient *monarch.Client
-	if deps.newMonarch != nil {
-		mc, mErr := deps.newMonarch(cfg, rootLogger)
-		if mErr != nil {
-			logger.Warn("failed to initialize Monarch client, transactions endpoints will be disabled", slog.Any("error", mErr))
-		} else {
-			monarchClient = mc
-		}
-	}
-
 	// Build optional server dependencies so status, doctor, providers,
-	// categories, undo, learn, and auth stay mounted and Monarch-only routes work
-	// without an LLM key.
+	// categories, transactions, undo, learn, auth, and connect stay mounted and
+	// resolve Monarch lazily without restarting `itemize serve`.
 	serverOpts := []api.ServerOption{
 		api.WithAppConfig(cfg),
 	}
 	if authService != nil {
 		serverOpts = append(serverOpts, api.WithAuthService(authService))
+	}
+	if connectService != nil {
+		serverOpts = append(serverOpts, api.WithConnectService(connectService))
 	}
 	if deps.doctorDeps != nil {
 		serverOpts = append(serverOpts, api.WithDoctorDeps(deps.doctorDeps(store, rootLogger)))
@@ -299,16 +298,16 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 		serverOpts = append(serverOpts, api.WithOwnersService(ownersSvc))
 	}
 	if deps.newMonarch != nil {
-		// Resolve Monarch lazily on demand for /api/categories, /api/undo/*,
-		// /api/learn, and /api/owners so newly saved credentials take effect
-		// without restarting `itemize serve`.
+		// Resolve Monarch lazily on demand for /api/transactions, /api/categories,
+		// /api/undo/*, /api/learn, and /api/owners so newly saved credentials take
+		// effect without restarting `itemize serve`.
 		serverOpts = append(serverOpts, api.WithMonarchProvider(func() (*monarch.Client, error) {
 			return deps.newMonarch(cfg, rootLogger)
 		}))
 	}
 
 	// Create and start server
-	server := api.NewServer(apiCfg, store, syncService, monarchClient, logger, serverOpts...)
+	server := api.NewServer(apiCfg, store, syncService, logger, serverOpts...)
 
 	// Log server info
 	if syncService != nil {

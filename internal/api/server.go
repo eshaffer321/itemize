@@ -19,13 +19,13 @@ import (
 	"github.com/eshaffer321/itemize/internal/api/handlers"
 	"github.com/eshaffer321/itemize/internal/api/middleware"
 	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/application/owners"
 	"github.com/eshaffer321/itemize/internal/application/service"
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
-	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
 // DefaultHost is the default loopback address used by the API server.
@@ -155,6 +155,10 @@ type MonarchProvider = handlers.MonarchProvider
 // tests). Nil fields default to production helpers.
 type AuthDeps = handlers.AuthDeps
 
+// ConnectDeps overrides configuration used by /api/connect/* handlers
+// (primarily for tests). Zero values default to production settings.
+type ConnectDeps = handlers.ConnectDeps
+
 // ServerOption configures optional dependencies on Server without breaking
 // existing NewServer callers.
 type ServerOption func(*Server)
@@ -184,8 +188,8 @@ func WithTargetDiscovery(discover func(*config.Config) (targets.Discovery, error
 	}
 }
 
-// WithMonarchProvider injects a lazy Monarch client resolver. When unset,
-// handlers fall back to the static monarchClient passed to NewServer.
+// WithMonarchProvider injects a lazy Monarch client resolver for
+// /api/transactions, /api/categories, /api/undo/*, /api/learn, and /api/owners.
 func WithMonarchProvider(provider MonarchProvider) ServerOption {
 	return func(s *Server) {
 		s.monarchProvider = provider
@@ -215,6 +219,21 @@ func WithAuthDeps(deps AuthDeps) ServerOption {
 	}
 }
 
+// WithConnectService injects the shared connect service and mounts
+// /api/connect/* (strictly restricted to loopback binds and loopback clients).
+func WithConnectService(svc *appconnect.Service) ServerOption {
+	return func(s *Server) {
+		s.connectService = svc
+	}
+}
+
+// WithConnectDeps overrides default settings used by /api/connect/* handlers.
+func WithConnectDeps(deps ConnectDeps) ServerOption {
+	return func(s *Server) {
+		s.connectDeps = deps
+	}
+}
+
 // Server is the HTTP API server.
 type Server struct {
 	config          Config
@@ -228,7 +247,6 @@ type Server struct {
 	logger          *slog.Logger
 	repo            storage.Repository
 	syncService     *service.SyncService
-	monarchClient   *monarch.Client
 	appConfig       *config.Config
 	doctorDeps      *doctor.Deps
 	discoverTargets func(*config.Config) (targets.Discovery, error)
@@ -238,6 +256,9 @@ type Server struct {
 	authService     *authsvc.Service
 	authDeps        handlers.AuthDeps
 	authHandler     *handlers.AuthHandler
+	connectService  *appconnect.Service
+	connectDeps     handlers.ConnectDeps
+	connectHandler  *handlers.ConnectHandler
 	// configErr records Validate failures found at construction so Start fails
 	// closed; the router meanwhile admits no cross-origin access.
 	configErr error
@@ -245,27 +266,26 @@ type Server struct {
 
 // NewServer creates a new API server.
 // If syncService is nil, sync endpoints will not be available.
-// If monarchClient is nil, transactions endpoints will not be available.
-// Optional dependencies for newer endpoints are supplied via ServerOption
-// functions; those routes are always mounted and return 503 when unconfigured.
-func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, opts ...ServerOption) *Server {
-	return newServerWithTimeouts(cfg, repo, syncService, monarchClient, logger, defaultRouteTimeouts(), opts...)
+// Optional dependencies (including lazy Monarch via WithMonarchProvider) are
+// supplied via ServerOption functions; those routes are always mounted and
+// return 503 when unconfigured.
+func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncService, logger *slog.Logger, opts ...ServerOption) *Server {
+	return newServerWithTimeouts(cfg, repo, syncService, logger, defaultRouteTimeouts(), opts...)
 }
 
-func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, timeouts routeTimeouts, opts ...ServerOption) *Server {
+func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *service.SyncService, logger *slog.Logger, timeouts routeTimeouts, opts ...ServerOption) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	s := &Server{
-		config:        cfg,
-		timeouts:      timeouts,
-		router:        chi.NewRouter(),
-		listen:        net.Listen,
-		logger:        logger,
-		repo:          repo,
-		syncService:   syncService,
-		monarchClient: monarchClient,
+		config:      cfg,
+		timeouts:    timeouts,
+		router:      chi.NewRouter(),
+		listen:      net.Listen,
+		logger:      logger,
+		repo:        repo,
+		syncService: syncService,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -282,16 +302,7 @@ func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *ser
 }
 
 func (s *Server) monarchResolver() MonarchProvider {
-	if s.monarchProvider != nil {
-		return s.monarchProvider
-	}
-	if s.monarchClient != nil {
-		client := s.monarchClient
-		return func() (*monarch.Client, error) {
-			return client, nil
-		}
-	}
-	return nil
+	return s.monarchProvider
 }
 
 // setupMiddleware configures global middleware. Order matters: Logging sees the
@@ -330,12 +341,12 @@ func (s *Server) setupMiddleware() {
 
 // requiresSameSiteAdmission reports whether a safe-method request requires the
 // same Origin / Fetch Metadata admission as state-changing HTTP methods — either
-// because it targets /api/auth/* (all non-OPTIONS methods, blocking cross-site
-// reads and local discovery probes) or triggers live authenticated upstream
-// calls (GET /api/doctor?offline=false, GET /api/categories, GET /api/undo/plan,
-// or GET /api/owners).
+// because it targets /api/auth/* or /api/connect/* (all non-OPTIONS methods,
+// blocking cross-site reads and local discovery probes) or triggers live
+// authenticated upstream calls (GET /api/doctor?offline=false,
+// GET /api/categories, GET /api/undo/plan, or GET /api/owners).
 func requiresSameSiteAdmission(r *http.Request) bool {
-	if isAuthRoute(r.URL.Path) {
+	if isAuthRoute(r.URL.Path) || isConnectRoute(r.URL.Path) {
 		return r.Method != http.MethodOptions
 	}
 	if r.Method != http.MethodGet {
@@ -354,6 +365,10 @@ func requiresSameSiteAdmission(r *http.Request) bool {
 
 func isAuthRoute(path string) bool {
 	return path == "/api/auth" || strings.HasPrefix(path, "/api/auth/")
+}
+
+func isConnectRoute(path string) bool {
+	return path == "/api/connect" || strings.HasPrefix(path, "/api/connect/")
 }
 
 // routeMatchMethods are the non-OPTIONS methods a preflight may target.
@@ -441,15 +456,14 @@ func (s *Server) setupRoutes() {
 
 		s.setupStandardAPIRoutes(api)
 
-		// Transactions (Monarch) — slow upstream queries get a longer write deadline.
-		if s.monarchClient != nil {
-			api.Group(func(r chi.Router) {
-				r.Use(middleware.Deadlines(0, s.timeouts.transactionsWrite))
-				transactionsHandler := handlers.NewTransactionsHandler(s.monarchClient)
-				r.Get("/transactions", transactionsHandler.List)
-				r.Get("/transactions/{id}", transactionsHandler.Get)
-			})
-		}
+		// Transactions (Monarch) — always mounted with lazy client resolution;
+		// slow upstream queries get a longer write deadline.
+		api.Group(func(r chi.Router) {
+			r.Use(middleware.Deadlines(0, s.timeouts.transactionsWrite))
+			transactionsHandler := handlers.NewTransactionsHandler(s.monarchResolver())
+			r.Get("/transactions", transactionsHandler.List)
+			r.Get("/transactions/{id}", transactionsHandler.Get)
+		})
 	})
 }
 
@@ -555,6 +569,24 @@ func (s *Server) setupStandardAPIRoutes(r chi.Router) {
 		})
 	}
 
+	// Guided browser/paste connect flows (strictly loopback-only, even with a bearer token)
+	if s.connectService != nil {
+		connectHandler := handlers.NewConnectHandler(s.connectService, s.logger, s.connectDeps)
+		s.connectHandler = connectHandler
+		r.Route("/connect", func(connectRouter chi.Router) {
+			connectRouter.Use(middleware.AuthLoopback(middleware.AuthLoopbackConfig{
+				LoopbackBind:   IsLoopbackHost(s.config.Host),
+				AllowedOrigins: s.allowedOrigins,
+				SameOrigin:     s.sameOrigin,
+			}))
+			connectRouter.Get("/targets", connectHandler.Targets)
+			connectRouter.Get("/flows/{flowId}", connectHandler.FlowStatus)
+			connectRouter.Delete("/flows/{flowId}", connectHandler.CancelFlow)
+			connectRouter.Post("/{target}/start", connectHandler.Start)
+			connectRouter.Delete("/{target}", connectHandler.Disconnect)
+		})
+	}
+
 	// Sync operations (live sync jobs)
 	if s.syncService != nil {
 		syncHandler := handlers.NewSyncHandler(s.syncService)
@@ -638,7 +670,7 @@ func (s *Server) BoundAddr() string {
 	return s.boundAddr
 }
 
-// Shutdown gracefully shuts down the server and cancels any pending auth flows.
+// Shutdown gracefully shuts down the server and cancels any pending auth or connect flows.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down API server")
 
@@ -646,10 +678,14 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.closed = true
 	httpSrv := s.httpServer
 	authHandler := s.authHandler
+	connectHandler := s.connectHandler
 	s.mu.Unlock()
 
 	if authHandler != nil {
 		authHandler.Cancel()
+	}
+	if connectHandler != nil {
+		connectHandler.Cancel()
 	}
 
 	var httpErr error
@@ -657,12 +693,28 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		httpErr = httpSrv.Shutdown(ctx)
 	}
 
-	var authErr error
+	var (
+		authErr    error
+		connectErr error
+		waitWG     sync.WaitGroup
+	)
 	if authHandler != nil {
-		authErr = authHandler.Wait(ctx)
+		waitWG.Add(1)
+		go func() {
+			defer waitWG.Done()
+			authErr = authHandler.Wait(ctx)
+		}()
 	}
+	if connectHandler != nil {
+		waitWG.Add(1)
+		go func() {
+			defer waitWG.Done()
+			connectErr = connectHandler.Wait(ctx)
+		}()
+	}
+	waitWG.Wait()
 
-	return errors.Join(httpErr, authErr)
+	return errors.Join(httpErr, authErr, connectErr)
 }
 
 // Router returns the chi router for testing.
@@ -678,7 +730,7 @@ func apiRouteGroup(path string) string {
 	segment, _, _ := strings.Cut(trimmed, "/")
 	switch segment {
 	case "orders", "items", "runs", "stats", "ledgers", "sync", "transactions",
-		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache", "owners", "auth":
+		"status", "doctor", "providers", "categories", "unmatched", "undo", "learn", "cache", "owners", "auth", "connect":
 		return segment
 	default:
 		return "other"
