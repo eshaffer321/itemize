@@ -49,15 +49,16 @@ var (
 // Request configures a single guided connect flow.
 type Request struct {
 	Target         string
-	Account        string        // normalized via Connector.NormalizeAccount; validated via targets.IsValidAccountName
-	BrowserPath    string        // CLI-only; NEVER exposed in HTTP DTOs
-	ProfileDir     string        // CLI-only (amazon -import-browser-profile); NEVER exposed in HTTP DTOs
-	CookieFile     string        // CLI-only (amazon -cookie-file); NEVER exposed in HTTP DTOs
-	Headless       bool          // CLI-only (amazon -import-browser-profile -headless)
-	PasteInput     string        // non-empty => skip browser and parse pasted Cookie/cURL
-	SkipValidation bool          // CLI-only (legacy amazon -skip-auth-check)
-	ForDisconnect  bool          // internal: set by Service.Disconnect so NormalizeAccount matches Disconnect target
-	Timeout        time.Duration // default 5m
+	Account        string          // normalized via Connector.NormalizeAccount; validated via targets.IsValidAccountName
+	BrowserPath    string          // CLI-only; NEVER exposed in HTTP DTOs
+	ProfileDir     string          // CLI-only (amazon -import-browser-profile); NEVER exposed in HTTP DTOs
+	CookieFile     string          // CLI-only (amazon -cookie-file); NEVER exposed in HTTP DTOs
+	Headless       bool            // CLI-only (amazon -import-browser-profile -headless)
+	PasteInput     string          // non-empty => skip browser and parse pasted Cookie/cURL
+	SkipValidation bool            // CLI-only (legacy amazon -skip-auth-check)
+	ForDisconnect  bool            // internal: set by Service.Disconnect so NormalizeAccount matches Disconnect target
+	AdmissionCtx   context.Context // optional: cancels per-key lock/replacement wait without binding worker lifetime
+	Timeout        time.Duration   // default 5m
 	OnStatus       func(StatusEvent)
 }
 
@@ -167,7 +168,7 @@ type Service struct {
 	mu           sync.RWMutex
 	shuttingDown bool
 	connectors   map[string]Connector
-	keyLocks     map[flowKey]*sync.Mutex
+	keyLocks     map[flowKey]chan struct{}
 	flows        *flowtrack.Registry[*connectFlow]
 
 	wg sync.WaitGroup
@@ -180,7 +181,7 @@ func NewService(logger *slog.Logger) *Service {
 		replaceWait: defaultReplaceWait,
 		now:         time.Now,
 		connectors:  make(map[string]Connector),
-		keyLocks:    make(map[flowKey]*sync.Mutex),
+		keyLocks:    make(map[flowKey]chan struct{}),
 		flows:       flowtrack.NewRegistry[*connectFlow](flowtrack.DefaultMaxTerminal),
 	}
 }
@@ -255,6 +256,13 @@ func (s *Service) Start(ctx context.Context, req Request) (FlowSnapshot, error) 
 	if err := ctx.Err(); err != nil {
 		return FlowSnapshot{}, err
 	}
+	admissionCtx := req.AdmissionCtx
+	if admissionCtx == nil {
+		admissionCtx = ctx
+	}
+	if err := admissionCtx.Err(); err != nil {
+		return FlowSnapshot{}, err
+	}
 
 	target := normalizeTarget(req.Target)
 	connector, ok := s.connector(target)
@@ -277,16 +285,39 @@ func (s *Service) Start(ctx context.Context, req Request) (FlowSnapshot, error) 
 		return FlowSnapshot{}, err
 	}
 
-	key := flowKey{target: target, account: normKey}
-	keyLock := s.keyLockFor(key)
-	keyLock.Lock()
-	defer keyLock.Unlock()
+	waitCtx := admissionCtx
+	if admissionCtx != ctx {
+		var cancelWait context.CancelFunc
+		waitCtx, cancelWait = context.WithCancel(admissionCtx)
+		stopLink := context.AfterFunc(ctx, cancelWait)
+		defer func() {
+			stopLink()
+			cancelWait()
+		}()
+	}
 
+	key := flowKey{target: target, account: normKey}
+	unlockKey, err := s.acquireKeyLock(waitCtx, key)
+	if err != nil {
+		return FlowSnapshot{}, err
+	}
+	defer unlockKey()
+
+	if err := waitCtx.Err(); err != nil {
+		return FlowSnapshot{}, err
+	}
 	if err := ctx.Err(); err != nil {
 		return FlowSnapshot{}, err
 	}
 
-	if err := s.cancelAndAwaitKeyFlow(ctx, key, s.replaceWait); err != nil {
+	if err := s.cancelAndAwaitKeyFlow(waitCtx, key, s.replaceWait); err != nil {
+		return FlowSnapshot{}, err
+	}
+
+	if err := waitCtx.Err(); err != nil {
+		return FlowSnapshot{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return FlowSnapshot{}, err
 	}
 
@@ -477,9 +508,11 @@ func (s *Service) Disconnect(ctx context.Context, target, account string) (*Disc
 	}
 
 	key := flowKey{target: normTarget, account: normKey}
-	keyLock := s.keyLockFor(key)
-	keyLock.Lock()
-	defer keyLock.Unlock()
+	unlockKey, err := s.acquireKeyLock(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockKey()
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -695,15 +728,21 @@ func (s *Service) connector(target string) (Connector, bool) {
 	return c, ok
 }
 
-func (s *Service) keyLockFor(key flowKey) *sync.Mutex {
+func (s *Service) acquireKeyLock(ctx context.Context, key flowKey) (func(), error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	mu, ok := s.keyLocks[key]
+	sem, ok := s.keyLocks[key]
 	if !ok {
-		mu = &sync.Mutex{}
-		s.keyLocks[key] = mu
+		sem = make(chan struct{}, 1)
+		s.keyLocks[key] = sem
 	}
-	return mu
+	s.mu.Unlock()
+
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func isFlowDone(tf *connectFlow) bool {

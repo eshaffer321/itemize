@@ -48,7 +48,7 @@ func TestServer_DNSRebindingGuard(t *testing.T) {
 	})
 	cfg := api.DefaultConfig()
 	cfg.Port = 8080
-	srv := api.NewServer(cfg, repo, svc, nil, logger)
+	srv := api.NewServer(cfg, repo, svc, logger)
 
 	assertForbiddenHost := func(t *testing.T, rec *httptest.ResponseRecorder) {
 		t.Helper()
@@ -99,7 +99,7 @@ func TestServer_DNSRebindingGuard(t *testing.T) {
 	}
 
 	t.Run("guard is inactive on non-loopback binds (Tailscale/LAN Host headers)", func(t *testing.T) {
-		remote := api.NewServer(api.Config{Host: "100.64.1.2", Port: 8080, BearerToken: testAPIToken}, storage.NewMockRepository(), nil, nil, logger)
+		remote := api.NewServer(api.Config{Host: "100.64.1.2", Port: 8080, BearerToken: testAPIToken}, storage.NewMockRepository(), nil, logger)
 		for _, host := range []string{"100.64.1.2:8080", "host.ts.net:8080"} {
 			req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
 			req.Host = host
@@ -145,7 +145,7 @@ func TestServer_CORSRouteAwarePreflightAndVary(t *testing.T) {
 	t.Run("custom configured origins replace defaults", func(t *testing.T) {
 		cfg := api.DefaultConfig()
 		cfg.AllowedOrigins = []string{"TAURI://localhost", "https://ui.tailnet.ts.net:443"}
-		custom := api.NewServer(cfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler))
+		custom := api.NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler))
 
 		for origin, want := range map[string]string{
 			"tauri://localhost":         "tauri://localhost",
@@ -161,7 +161,7 @@ func TestServer_CORSRouteAwarePreflightAndVary(t *testing.T) {
 	t.Run("invalid configured origins fail closed in the router", func(t *testing.T) {
 		cfg := api.DefaultConfig()
 		cfg.AllowedOrigins = []string{"http://localhost:3000", "*"}
-		bad := api.NewServer(cfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler))
+		bad := api.NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler))
 		req := newLoopbackRequest(http.MethodGet, "/api/orders", nil)
 		req.Header.Set("Origin", "http://localhost:3000")
 		assert.Empty(t, serveRouter(bad, req).Header().Get("Access-Control-Allow-Origin"))
@@ -179,7 +179,7 @@ func TestServer_BearerAuthRemoteBrowserFlow(t *testing.T) {
 		BearerToken:       testAPIToken,
 		OnFirstAPIRequest: func(string) { hookCalls.Add(1) },
 	}
-	srv := api.NewServer(cfg, storage.NewMockRepository(), nil, nil, logger)
+	srv := api.NewServer(cfg, storage.NewMockRepository(), nil, logger)
 	const origin = "https://ui.tailnet.ts.net"
 
 	t.Run("preflight needs no token", func(t *testing.T) {

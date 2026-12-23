@@ -704,6 +704,62 @@ func TestService_FlowStatusDeepCopiesConnectionDetails(t *testing.T) {
 	assert.ErrorIs(t, err, ErrFlowNotFound)
 }
 
+func TestService_StartAdmissionCancellationPreservesActiveFlow(t *testing.T) {
+	svc := NewService(discardLogger())
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	svc.Register(&fakeConnector{
+		desc: TargetDescriptor{Name: "monarch", DisplayName: "Monarch"},
+		connectFn: func(ctx context.Context, _ Request, _ func(state, msg string), _ CommitFunc) (*ConnectionSummary, error) {
+			if calls.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-release:
+				return &ConnectionSummary{Target: "monarch", StorageBackend: "keyring"}, nil
+			}
+		},
+	})
+
+	active, err := svc.Start(t.Context(), Request{Target: "monarch"})
+	require.NoError(t, err)
+	<-started
+
+	// Pre-hold the key lock to simulate a queued admission wait.
+	unlockKey, lockErr := svc.acquireKeyLock(t.Context(), flowKey{target: "monarch", account: ""})
+	require.NoError(t, lockErr)
+
+	admCtx, admCancel := context.WithCancel(t.Context())
+	startErrCh := make(chan error, 1)
+	go func() {
+		_, sErr := svc.Start(t.Context(), Request{Target: "monarch", AdmissionCtx: admCtx})
+		startErrCh <- sErr
+	}()
+
+	admCancel()
+	select {
+	case sErr := <-startErrCh:
+		assert.ErrorIs(t, sErr, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued Start did not abort when AdmissionCtx was canceled")
+	}
+
+	unlockKey()
+
+	// Original active flow must still be running and able to complete.
+	snap, err := svc.FlowStatus(active.ID)
+	require.NoError(t, err)
+	assert.Equal(t, StateStarting, snap.State)
+	assert.Equal(t, int32(1), calls.Load())
+
+	close(release)
+	_, err = svc.Wait(t.Context(), active.ID)
+	require.NoError(t, err)
+}
+
 func TestService_TargetDescriptorsDoesNotInvokeStatus(t *testing.T) {
 	svc := NewService(discardLogger())
 	var statusCalls atomic.Int32

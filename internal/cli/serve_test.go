@@ -1056,7 +1056,7 @@ func TestServeShutdownTimeoutAndStartErrorDrain(t *testing.T) {
 		t.Fatal("blocking sync job did not start")
 	}
 
-	srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), syncSvc, nil, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
+	srv := api.NewServer(api.DefaultConfig(), storage.NewMockRepository(), syncSvc, slog.New(slog.DiscardHandler), api.WithAuthService(authService))
 	drainCtx, drainCancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer drainCancel()
 	srvErr, syncDrainErr := drainServe(drainCtx, srv, syncSvc, slog.New(slog.DiscardHandler))

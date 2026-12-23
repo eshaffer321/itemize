@@ -307,7 +307,7 @@ func runServe(ctx context.Context, cfg *config.Config, flags *ServeFlags, deps s
 	}
 
 	// Create and start server
-	server := api.NewServer(apiCfg, store, syncService, nil, logger, serverOpts...)
+	server := api.NewServer(apiCfg, store, syncService, logger, serverOpts...)
 
 	// Log server info
 	if syncService != nil {

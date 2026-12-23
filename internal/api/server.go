@@ -26,7 +26,6 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
-	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
 // DefaultHost is the default loopback address used by the API server.
@@ -189,8 +188,8 @@ func WithTargetDiscovery(discover func(*config.Config) (targets.Discovery, error
 	}
 }
 
-// WithMonarchProvider injects a lazy Monarch client resolver. When unset,
-// handlers fall back to the static monarchClient passed to NewServer.
+// WithMonarchProvider injects a lazy Monarch client resolver for
+// /api/transactions, /api/categories, /api/undo/*, /api/learn, and /api/owners.
 func WithMonarchProvider(provider MonarchProvider) ServerOption {
 	return func(s *Server) {
 		s.monarchProvider = provider
@@ -248,7 +247,6 @@ type Server struct {
 	logger          *slog.Logger
 	repo            storage.Repository
 	syncService     *service.SyncService
-	monarchClient   *monarch.Client
 	appConfig       *config.Config
 	doctorDeps      *doctor.Deps
 	discoverTargets func(*config.Config) (targets.Discovery, error)
@@ -268,28 +266,26 @@ type Server struct {
 
 // NewServer creates a new API server.
 // If syncService is nil, sync endpoints will not be available.
-// If monarchClient and WithMonarchProvider are both nil, transactions
-// endpoints remain mounted and return 503 until Monarch is configured.
-// Optional dependencies for newer endpoints are supplied via ServerOption
-// functions; those routes are always mounted and return 503 when unconfigured.
-func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, opts ...ServerOption) *Server {
-	return newServerWithTimeouts(cfg, repo, syncService, monarchClient, logger, defaultRouteTimeouts(), opts...)
+// Optional dependencies (including lazy Monarch via WithMonarchProvider) are
+// supplied via ServerOption functions; those routes are always mounted and
+// return 503 when unconfigured.
+func NewServer(cfg Config, repo storage.Repository, syncService *service.SyncService, logger *slog.Logger, opts ...ServerOption) *Server {
+	return newServerWithTimeouts(cfg, repo, syncService, logger, defaultRouteTimeouts(), opts...)
 }
 
-func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *service.SyncService, monarchClient *monarch.Client, logger *slog.Logger, timeouts routeTimeouts, opts ...ServerOption) *Server {
+func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *service.SyncService, logger *slog.Logger, timeouts routeTimeouts, opts ...ServerOption) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
 	s := &Server{
-		config:        cfg,
-		timeouts:      timeouts,
-		router:        chi.NewRouter(),
-		listen:        net.Listen,
-		logger:        logger,
-		repo:          repo,
-		syncService:   syncService,
-		monarchClient: monarchClient,
+		config:      cfg,
+		timeouts:    timeouts,
+		router:      chi.NewRouter(),
+		listen:      net.Listen,
+		logger:      logger,
+		repo:        repo,
+		syncService: syncService,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -306,16 +302,7 @@ func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *ser
 }
 
 func (s *Server) monarchResolver() MonarchProvider {
-	if s.monarchProvider != nil {
-		return s.monarchProvider
-	}
-	if s.monarchClient != nil {
-		client := s.monarchClient
-		return func() (*monarch.Client, error) {
-			return client, nil
-		}
-	}
-	return nil
+	return s.monarchProvider
 }
 
 // setupMiddleware configures global middleware. Order matters: Logging sees the

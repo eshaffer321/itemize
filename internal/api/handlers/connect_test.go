@@ -308,11 +308,18 @@ func TestConnectHandler_FlowStatusSanitizesPathsAndSecrets(t *testing.T) {
 	home := filepath.Clean(t.TempDir())
 	t.Setenv("HOME", home)
 
+	emitted := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
 	svc := appconnect.NewService(slog.New(slog.DiscardHandler))
 	svc.Register(&stubConnector{
 		desc: appconnect.TargetDescriptor{Name: "amazon", DisplayName: "Amazon", SupportsAccounts: true},
 		connectFn: func(_ context.Context, _ appconnect.Request, emit func(state, msg string), _ appconnect.CommitFunc) (*appconnect.ConnectionSummary, error) {
 			emit(appconnect.StateWaitingForLogin, "open https://example.test/auth?token=super-secret-value")
+			close(emitted)
+			<-release
 			return &appconnect.ConnectionSummary{
 				Target:          "amazon",
 				Account:         "wife",
@@ -339,6 +346,18 @@ func TestConnectHandler_FlowStatusSanitizesPathsAndSecrets(t *testing.T) {
 	var started dto.ConnectFlowResponse
 	require.NoError(t, json.NewDecoder(startRec.Body).Decode(&started))
 
+	// Check waiting-state Message sanitization before completion overwrites Message.
+	<-emitted
+	waitingRec := httptest.NewRecorder()
+	h.FlowStatus(waitingRec, withChiParams(httptest.NewRequest(http.MethodGet, "/api/connect/flows/"+started.FlowID, nil), "flowId", started.FlowID))
+	require.Equal(t, http.StatusOK, waitingRec.Code)
+	var waiting dto.ConnectFlowResponse
+	require.NoError(t, json.NewDecoder(waitingRec.Body).Decode(&waiting))
+	assert.Equal(t, appconnect.StateWaitingForLogin, waiting.State)
+	assert.Contains(t, waiting.Message, "open https://example.test/auth")
+	assert.NotContains(t, waiting.Message, "super-secret-value")
+
+	releaseOnce.Do(func() { close(release) })
 	_, err := svc.Wait(t.Context(), started.FlowID)
 	require.NoError(t, err)
 

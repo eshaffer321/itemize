@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
@@ -30,12 +29,7 @@ type ConnectHandler struct {
 	connectService *appconnect.Service
 	logger         *slog.Logger
 	deps           ConnectDeps
-
-	mu         sync.Mutex
-	baseCtx    context.Context
-	baseCancel context.CancelFunc
-	closed     bool
-	startWG    sync.WaitGroup
+	lifecycle      flowLifecycle
 }
 
 // NewConnectHandler constructs a ConnectHandler with a server-scoped lifecycle
@@ -49,14 +43,12 @@ func NewConnectHandler(connectService *appconnect.Service, logger *slog.Logger, 
 	if deps.FlowTimeout <= 0 {
 		deps.FlowTimeout = appconnect.DefaultFlowTimeout
 	}
-	baseCtx, baseCancel := context.WithCancel(context.Background())
 	return &ConnectHandler{
 		Base:           &Base{},
 		connectService: connectService,
 		logger:         logger,
 		deps:           deps,
-		baseCtx:        baseCtx,
-		baseCancel:     baseCancel,
+		lifecycle:      newFlowLifecycle(),
 	}
 }
 
@@ -64,15 +56,7 @@ func NewConnectHandler(connectService *appconnect.Service, logger *slog.Logger, 
 // context non-blockingly so active non-committing flows exit immediately while
 // detached commit writes remain free to finish. Safe to call multiple times.
 func (h *ConnectHandler) Cancel() {
-	h.mu.Lock()
-	h.closed = true
-	cancel := h.baseCancel
-	h.baseCancel = nil
-	h.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
+	h.lifecycle.cancel()
 }
 
 // Wait waits for any in-flight Start calls to finish registering, then asks
@@ -82,18 +66,9 @@ func (h *ConnectHandler) Wait(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
-	startsDone := make(chan struct{})
-	go func() {
-		defer close(startsDone)
-		h.startWG.Wait()
-	}()
-	select {
-	case <-startsDone:
-	case <-ctx.Done():
-		return ctx.Err()
+	if err := h.lifecycle.wait(ctx); err != nil {
+		return err
 	}
-
 	if h.connectService == nil {
 		return nil
 	}
@@ -150,39 +125,35 @@ func (h *ConnectHandler) Start(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
+	baseCtx, ok := h.lifecycle.begin()
+	if !ok {
 		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("server is shutting down"))
 		return
 	}
-	baseCtx := h.baseCtx
-	h.startWG.Add(1)
-	h.mu.Unlock()
-	defer h.startWG.Done()
+	defer h.lifecycle.done()
 
-	// Derive from baseCtx (server lifecycle), never r.Context(), so the connect
-	// worker stays alive after 202 Accepted is flushed.
+	// Derive worker lifetime from baseCtx (server lifecycle), never r.Context(),
+	// so the connect worker stays alive after 202 Accepted is flushed, while
+	// AdmissionCtx cancels queued lock/replacement waits if the client leaves.
 	snap, err := h.connectService.Start(baseCtx, appconnect.Request{
-		Target:     target,
-		Account:    strings.TrimSpace(req.Account),
-		PasteInput: pasteInput,
-		Timeout:    h.deps.FlowTimeout,
+		Target:       target,
+		Account:      strings.TrimSpace(req.Account),
+		PasteInput:   pasteInput,
+		AdmissionCtx: r.Context(),
+		Timeout:      h.deps.FlowTimeout,
 	})
 	if err != nil {
-		h.writeConnectStartError(w, target, baseCtx, err)
+		h.writeConnectStartError(w, target, baseCtx, r.Context(), err)
 		return
 	}
 
 	h.WriteJSON(w, http.StatusAccepted, toConnectFlowResponse(snap))
 }
 
-func (h *ConnectHandler) writeConnectStartError(w http.ResponseWriter, target string, baseCtx context.Context, err error) {
+func (h *ConnectHandler) writeConnectCommonError(w http.ResponseWriter, err error) bool {
 	switch {
 	case errors.Is(err, appconnect.ErrUnknownTarget):
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("unsupported connect target"))
-	case errors.Is(err, appconnect.ErrPasteUnsupported):
-		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("target does not support paste"))
 	case errors.Is(err, appconnect.ErrAccountUnsupported):
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("target does not support account"))
 	case errors.Is(err, appconnect.ErrAccountRequired):
@@ -191,13 +162,26 @@ func (h *ConnectHandler) writeConnectStartError(w http.ResponseWriter, target st
 		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid account name"))
 	case errors.Is(err, appconnect.ErrFlowCommitting):
 		h.WriteError(w, http.StatusConflict, dto.ConflictError("a connect flow for this target is currently completing"))
+	default:
+		return false
+	}
+	return true
+}
+
+func (h *ConnectHandler) writeConnectStartError(w http.ResponseWriter, target string, baseCtx, reqCtx context.Context, err error) {
+	if h.writeConnectCommonError(w, err) {
+		return
+	}
+	switch {
+	case errors.Is(err, appconnect.ErrPasteUnsupported):
+		h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("target does not support paste"))
 	case errors.Is(err, appconnect.ErrFlowStillStopping):
 		h.WriteError(w, http.StatusConflict, dto.ConflictError("previous connect flow for this target is still stopping"))
 	case errors.Is(err, appconnect.ErrTooManyFlows):
 		h.WriteError(w, http.StatusTooManyRequests, dto.TooManyRequestsError(err.Error()))
 	case errors.Is(err, context.Canceled) && baseCtx.Err() != nil:
 		h.WriteError(w, http.StatusServiceUnavailable, dto.ServiceUnavailableError("server is shutting down"))
-	case errors.Is(err, context.Canceled):
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded) && reqCtx.Err() != nil:
 		h.WriteError(w, http.StatusConflict, dto.ConflictError("connect flow was cancelled before starting"))
 	default:
 		h.logger.Error("failed to start connect flow", "target", strings.ToLower(strings.TrimSpace(target)), "error", sanitizeAuthError(err))
@@ -276,17 +260,10 @@ func (h *ConnectHandler) Disconnect(w http.ResponseWriter, r *http.Request) {
 
 	summary, err := h.connectService.Disconnect(r.Context(), target, account)
 	if err != nil {
+		if h.writeConnectCommonError(w, err) {
+			return
+		}
 		switch {
-		case errors.Is(err, appconnect.ErrUnknownTarget):
-			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("unsupported connect target"))
-		case errors.Is(err, appconnect.ErrAccountUnsupported):
-			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("target does not support account"))
-		case errors.Is(err, appconnect.ErrAccountRequired):
-			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("target requires an account name"))
-		case errors.Is(err, appconnect.ErrInvalidAccountName):
-			h.WriteError(w, http.StatusBadRequest, dto.BadRequestError("invalid account name"))
-		case errors.Is(err, appconnect.ErrFlowCommitting):
-			h.WriteError(w, http.StatusConflict, dto.ConflictError("a connect flow for this target is currently completing"))
 		case errors.Is(err, procguard.ErrLocked):
 			h.WriteError(w, http.StatusConflict, dto.ConflictError("another operation is currently accessing credentials for this target"))
 		case errors.Is(err, appconnect.ErrNotConnected):

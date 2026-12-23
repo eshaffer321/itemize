@@ -67,7 +67,7 @@ func TestConnectSecurity_LoopbackOriginRefererAndBearer(t *testing.T) {
 		cfg := api.DefaultConfig()
 		cfg.Host = "100.64.0.10"
 		cfg.BearerToken = "super-secret-api-token-123456"
-		srv := api.NewServer(cfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler), api.WithConnectService(svc), api.WithConnectDeps(api.ConnectDeps{FlowTimeout: time.Minute}))
+		srv := api.NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), api.WithConnectService(svc), api.WithConnectDeps(api.ConnectDeps{FlowTimeout: time.Minute}))
 
 		for _, tc := range []struct {
 			method string
@@ -99,7 +99,7 @@ func TestConnectSecurity_LoopbackOriginRefererAndBearer(t *testing.T) {
 
 	t.Run("loopback bind enforces peer IP, Host, Origin, Sec-Fetch-Site, and Referer", func(t *testing.T) {
 		cfg := api.DefaultConfig()
-		srv := api.NewServer(cfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler), api.WithConnectService(svc), api.WithConnectDeps(api.ConnectDeps{FlowTimeout: time.Minute}))
+		srv := api.NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), api.WithConnectService(svc), api.WithConnectDeps(api.ConnectDeps{FlowTimeout: time.Minute}))
 
 		send := func(method, path, remoteAddr, host string, headers map[string]string, body string) *httptest.ResponseRecorder {
 			req := httptest.NewRequest(method, path, strings.NewReader(body))
@@ -198,7 +198,6 @@ func TestConnectIntegration_MonarchConnectActivatesTransactionsWithoutRestart(t 
 		cfg,
 		storage.NewMockRepository(),
 		nil,
-		nil,
 		slog.New(slog.DiscardHandler),
 		api.WithConnectService(svc),
 		api.WithMonarchProvider(func() (*monarch.Client, error) {
@@ -280,7 +279,7 @@ func TestConnectShutdown_CancelsActiveFlowAndRejectsNewStarts(t *testing.T) {
 
 	cfg := api.DefaultConfig()
 	cfg.Port = port
-	srv := api.NewServer(cfg, storage.NewMockRepository(), nil, nil, slog.New(slog.DiscardHandler), api.WithConnectService(svc), api.WithConnectDeps(api.ConnectDeps{FlowTimeout: time.Minute}))
+	srv := api.NewServer(cfg, storage.NewMockRepository(), nil, slog.New(slog.DiscardHandler), api.WithConnectService(svc), api.WithConnectDeps(api.ConnectDeps{FlowTimeout: time.Minute}))
 
 	startErrCh := make(chan error, 1)
 	go func() { startErrCh <- srv.Start() }()
