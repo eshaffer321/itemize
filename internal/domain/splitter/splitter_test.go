@@ -343,73 +343,154 @@ func TestSplitter_ItemDetailsInNotes(t *testing.T) {
 	assert.Contains(t, electronicsSplit.Notes, "USB Cable (x3)", "Should show quantity for items > 1")
 }
 
-// TestSplitter_RoundingAdjustment tests that splits sum exactly to transaction amount
+// TestSplitter_RoundingAdjustment tests that rounding remainders go to the largest split
+// by absolute amount and that splits sum exactly to the transaction amount.
 func TestSplitter_RoundingAdjustment(t *testing.T) {
-	// Arrange: Order with prices that cause rounding issues
-	// e.g., 33.33 + 33.33 + 33.34 = 100.00, but with tax might not sum perfectly
-	order := &mockOrder{
-		id:       "ORDER_ROUNDING",
-		date:     time.Date(2024, 2, 10, 0, 0, 0, 0, time.UTC),
-		total:    103.33,
-		subtotal: 100.00, // 33.33 + 33.33 + 33.34
-		tax:      3.33,   // 10% of subtotal with rounding
-		items: []providers.OrderItem{
-			&mockOrderItem{name: "Item A", price: 33.33, quantity: 1},
-			&mockOrderItem{name: "Item B", price: 33.33, quantity: 1},
-			&mockOrderItem{name: "Item C", price: 33.34, quantity: 1},
+	type expectedSplit struct {
+		categoryID string
+		amount     float64
+	}
+
+	tests := []struct {
+		name              string
+		orderID           string
+		subtotal          float64
+		tax               float64
+		total             float64
+		transactionAmount float64
+		items             []providers.OrderItem
+		categories        []categorizer.Category
+		monarchCategories []*monarch.TransactionCategory
+		categorizations   []categorizer.ItemCategorization
+		wantSplits        []expectedSplit
+	}{
+		{
+			name:              "unequal purchase categories (smaller first) gives leftover cent to largest",
+			orderID:           "ORDER_ROUNDING_UNEQUAL",
+			subtotal:          30.00,
+			tax:               0.99,
+			total:             31.00,
+			transactionAmount: -31.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Small Item", price: 10.00, quantity: 1},
+				&mockOrderItem{name: "Large Item", price: 20.00, quantity: 1},
+			},
+			categories: []categorizer.Category{
+				{ID: "cat_groceries", Name: "Groceries"},
+				{ID: "cat_electronics", Name: "Electronics"},
+			},
+			monarchCategories: []*monarch.TransactionCategory{
+				{ID: "cat_groceries", Name: "Groceries"},
+				{ID: "cat_electronics", Name: "Electronics"},
+			},
+			categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Small Item", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
+				{ItemName: "Large Item", CategoryID: "cat_electronics", CategoryName: "Electronics", Confidence: 1.0},
+			},
+			wantSplits: []expectedSplit{
+				{categoryID: "cat_groceries", amount: -10.33},
+				{categoryID: "cat_electronics", amount: -20.67},
+			},
 		},
-	}
-
-	transaction := &monarch.Transaction{
-		ID:     "TXN_ROUNDING",
-		Amount: -103.33,
-	}
-
-	categories := []categorizer.Category{
-		{ID: "cat_groceries", Name: "Groceries"},
-		{ID: "cat_electronics", Name: "Electronics"},
-		{ID: "cat_home", Name: "Home & Garden"},
-	}
-
-	monarchCategories := []*monarch.TransactionCategory{
-		{ID: "cat_groceries", Name: "Groceries"},
-		{ID: "cat_electronics", Name: "Electronics"},
-		{ID: "cat_home", Name: "Home & Garden"},
-	}
-
-	// Each item in different category to force 3-way split
-	mockCat := &mockCategorizer{
-		result: &categorizer.CategorizationResult{
-			Categorizations: []categorizer.ItemCategorization{
-				{ItemName: "Item A", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
-				{ItemName: "Item B", CategoryID: "cat_electronics", CategoryName: "Electronics", Confidence: 1.0},
-				{ItemName: "Item C", CategoryID: "cat_home", CategoryName: "Home & Garden", Confidence: 1.0},
+		{
+			name:              "three purchase categories with largest in middle absorbs tax-rounding cent",
+			orderID:           "ORDER_ROUNDING_THREE",
+			subtotal:          60.00,
+			tax:               2.00,
+			total:             62.00,
+			transactionAmount: -62.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Small A", price: 10.00, quantity: 1},
+				&mockOrderItem{name: "Large B", price: 40.00, quantity: 1},
+				&mockOrderItem{name: "Small C", price: 10.00, quantity: 1},
+			},
+			categories: []categorizer.Category{
+				{ID: "cat_groceries", Name: "Groceries"},
+				{ID: "cat_electronics", Name: "Electronics"},
+				{ID: "cat_home", Name: "Home & Garden"},
+			},
+			monarchCategories: []*monarch.TransactionCategory{
+				{ID: "cat_groceries", Name: "Groceries"},
+				{ID: "cat_electronics", Name: "Electronics"},
+				{ID: "cat_home", Name: "Home & Garden"},
+			},
+			categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Small A", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
+				{ItemName: "Large B", CategoryID: "cat_electronics", CategoryName: "Electronics", Confidence: 1.0},
+				{ItemName: "Small C", CategoryID: "cat_home", CategoryName: "Home & Garden", Confidence: 1.0},
+			},
+			wantSplits: []expectedSplit{
+				{categoryID: "cat_groceries", amount: -10.33},
+				{categoryID: "cat_electronics", amount: -41.34},
+				{categoryID: "cat_home", amount: -10.33},
+			},
+		},
+		{
+			name:              "unequal return categories (positive amounts, smaller first) gives leftover cent to largest",
+			orderID:           "ORDER_ROUNDING_RETURN",
+			subtotal:          30.00,
+			tax:               0.99,
+			total:             31.00,
+			transactionAmount: 31.00,
+			items: []providers.OrderItem{
+				&mockOrderItem{name: "Small Return", price: 10.00, quantity: 1},
+				&mockOrderItem{name: "Large Return", price: 20.00, quantity: 1},
+			},
+			categories: []categorizer.Category{
+				{ID: "cat_groceries", Name: "Groceries"},
+				{ID: "cat_electronics", Name: "Electronics"},
+			},
+			monarchCategories: []*monarch.TransactionCategory{
+				{ID: "cat_groceries", Name: "Groceries"},
+				{ID: "cat_electronics", Name: "Electronics"},
+			},
+			categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Small Return", CategoryID: "cat_groceries", CategoryName: "Groceries", Confidence: 1.0},
+				{ItemName: "Large Return", CategoryID: "cat_electronics", CategoryName: "Electronics", Confidence: 1.0},
+			},
+			wantSplits: []expectedSplit{
+				{categoryID: "cat_groceries", amount: 10.33},
+				{categoryID: "cat_electronics", amount: 20.67},
 			},
 		},
 	}
 
-	splitter := NewSplitter(mockCat)
-	ctx := context.Background()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			order := &mockOrder{
+				id:       tt.orderID,
+				date:     time.Date(2024, 2, 10, 0, 0, 0, 0, time.UTC),
+				total:    tt.total,
+				subtotal: tt.subtotal,
+				tax:      tt.tax,
+				items:    tt.items,
+			}
+			transaction := &monarch.Transaction{
+				ID:     "TXN_" + tt.orderID,
+				Amount: tt.transactionAmount,
+			}
+			mockCat := &mockCategorizer{
+				result: &categorizer.CategorizationResult{
+					Categorizations: tt.categorizations,
+				},
+			}
 
-	// Act
-	res, err := splitter.SplitOrder(ctx, order, transaction, categories, monarchCategories)
+			splitter := NewSplitter(mockCat)
+			res, err := splitter.SplitOrder(context.Background(), order, transaction, tt.categories, tt.monarchCategories)
 
-	// Assert
-	require.NoError(t, err)
-	splits := res.Splits
-	require.NotNil(t, splits)
-	assert.Len(t, splits, 3)
+			require.NoError(t, err)
+			require.Len(t, res.Splits, len(tt.wantSplits))
 
-	// Calculate sum of splits
-	totalSplits := 0.0
-	for _, split := range splits {
-		totalSplits += split.Amount
+			totalSplits := 0.0
+			for i, want := range tt.wantSplits {
+				assert.Equal(t, want.categoryID, res.Splits[i].CategoryID, "split %d category", i)
+				assert.Equal(t, want.amount, res.Splits[i].Amount, "split %d amount", i)
+				totalSplits += res.Splits[i].Amount
+			}
+			totalSplits = math.Round(totalSplits*100) / 100
+			assert.Equal(t, tt.transactionAmount, totalSplits, "splits must sum exactly to transaction amount")
+		})
 	}
-
-	// KEY ASSERTION: Splits must sum to transaction amount within floating point precision
-	// Use InDelta instead of Equal to handle floating point arithmetic
-	assert.InDelta(t, transaction.Amount, totalSplits, 0.01,
-		"Splits must sum to transaction amount (rounding adjustment should keep it within 1 cent)")
 }
 
 // TestSplitter_NotesFormatting tests the new newline-delimited format with prices
@@ -595,7 +676,14 @@ func TestSplitter_RoundingAdjustment_LargeDiscrepancy(t *testing.T) {
 	require.NoError(t, err)
 	splits := res.Splits
 	require.NotNil(t, splits)
-	assert.Len(t, splits, 2)
+	require.Len(t, splits, 2)
+
+	// Both categories round to -50.03 before adjustment; strict '>' keeps the
+	// tie on the first split (cat_groceries), which absorbs the +0.01 adjustment.
+	assert.Equal(t, "cat_groceries", splits[0].CategoryID)
+	assert.Equal(t, -50.02, splits[0].Amount)
+	assert.Equal(t, "cat_electronics", splits[1].CategoryID)
+	assert.Equal(t, -50.03, splits[1].Amount)
 
 	// Calculate sum (round to avoid floating point precision issues)
 	totalSplits := 0.0
