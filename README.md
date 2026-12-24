@@ -63,7 +63,7 @@ Download the latest `darwin` or `linux` (`amd64` / `arm64`) archive from [GitHub
 go install github.com/eshaffer321/itemize/cmd/itemize@latest
 ```
 
-Go 1.21+ downloads the Go toolchain version pinned in `go.mod` automatically when `GOTOOLCHAIN=auto` (the default). To build from a local checkout or contribute changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
+`go install` builds the CLI without the web UI (the UI is built with Node, so `itemize serve` shows a "not built" page at `/`; the API still works). Release archives and Homebrew include the UI. Go 1.21+ downloads the Go toolchain version pinned in `go.mod` automatically when `GOTOOLCHAIN=auto` (the default). To build from a local checkout or contribute changes, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Verifying releases
 

@@ -39,7 +39,8 @@ all: pre-commit build
 ## web: Build the web UI into web/dist (needs Node 22.12+); the Go binary embeds it
 web:
 	@echo "$(GREEN)Building web UI...$(NC)"
-	npm --prefix web ci
+	# --include=dev: the build needs vite/tsc even if NODE_ENV=production is set.
+	npm --prefix web ci --include=dev
 	npm --prefix web run build
 	@echo "$(GREEN)Web UI built!$(NC)"
 
