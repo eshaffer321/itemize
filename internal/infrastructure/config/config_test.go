@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -182,6 +183,20 @@ func TestLoadOrEnv_GlobalConfigAndRelativeDB(t *testing.T) {
 				assert.Equal(t, tc.want, cfg.Storage.DatabasePath)
 			})
 		}
+
+		t.Run("escapes URI-reserved characters in HOME while preserving existing escapes in relative URI", func(t *testing.T) {
+			testenv.Isolate(t)
+			specialHome := filepath.Join(t.TempDir(), "alex#work?100% home")
+			t.Setenv("HOME", specialHome)
+			t.Setenv("USERPROFILE", specialHome)
+			specialCfg := filepath.Join(specialHome, ".itemize", "config.yaml")
+			require.NoError(t, os.MkdirAll(filepath.Dir(specialCfg), 0o700))
+			require.NoError(t, os.WriteFile(specialCfg, []byte("storage:\n  database_path: \"file:my%20ledger.db?cache=shared\"\n"), 0o600))
+
+			cfg := LoadOrEnv()
+			assert.Contains(t, cfg.Storage.DatabasePath, "alex%23work%3F100%25%20home/.itemize/my%20ledger.db?cache=shared")
+			assert.True(t, strings.HasPrefix(cfg.Storage.DatabasePath, "file:"))
+		})
 	})
 
 	t.Run("./config.yaml takes precedence over ~/.itemize/config.yaml including malformed local files", func(t *testing.T) {

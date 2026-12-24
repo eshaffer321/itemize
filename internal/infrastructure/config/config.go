@@ -590,9 +590,22 @@ func resolveRelativeStoragePath(dbPath, baseDir string) string {
 				return dbPath
 			}
 		}
-		return prefix + filepath.Join(baseDir, pathPart) + suffix
+		escapedBase := strings.TrimRight(escapeFileURIPath(baseDir), "/")
+		return prefix + escapedBase + "/" + pathPart + suffix
 	}
 	return filepath.Join(baseDir, dbPath)
+}
+
+func escapeFileURIPath(p string) string {
+	parts := strings.Split(filepath.ToSlash(p), "/")
+	for i, part := range parts {
+		if i == 0 && len(part) == 2 && part[1] == ':' &&
+			((part[0] >= 'a' && part[0] <= 'z') || (part[0] >= 'A' && part[0] <= 'Z')) {
+			continue
+		}
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
 }
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
