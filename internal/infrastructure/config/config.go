@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -420,11 +421,56 @@ func validateConfigPath(path string) (string, string, error) {
 	return rootDir, rootPath, nil
 }
 
+// DefaultConfigPath returns the global default config path (~/.itemize/config.yaml).
+func DefaultConfigPath() (string, error) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("get home directory: %w", err)
+	}
+	return filepath.Join(homeDir, ".itemize", "config.yaml"), nil
+}
+
+// DefaultDatabasePath resolves the SQLite database path when config.yaml does
+// not specify storage.database_path. Precedence:
+//  1. MONARCH_DB_PATH environment variable (with ~/ expansion)
+//  2. ~/.itemize/monarch_sync.db if it exists (or if stat fails with a non-NotExist error)
+//  3. ./monarch_sync.db if it exists in the working directory (legacy compatibility)
+//  4. ~/.itemize/monarch_sync.db for fresh installs
+func DefaultDatabasePath() string {
+	if env := strings.TrimSpace(os.Getenv("MONARCH_DB_PATH")); env != "" {
+		return expandHomePath(env)
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(homeDir) == "" {
+		return "monarch_sync.db"
+	}
+	homeDB := filepath.Join(homeDir, ".itemize", "monarch_sync.db")
+	if _, err := os.Stat(homeDB); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return homeDB
+	}
+	if _, err := os.Stat("monarch_sync.db"); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return "monarch_sync.db"
+	}
+	return homeDB
+}
+
+func expandHomePath(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		if homeDir, err := os.UserHomeDir(); err == nil && strings.TrimSpace(homeDir) != "" {
+			if p == "~" {
+				return homeDir
+			}
+			return filepath.Join(homeDir, p[2:])
+		}
+	}
+	return p
+}
+
 // LoadFromEnv loads configuration from environment variables only
 func LoadFromEnv() *Config {
 	cfg := &Config{
 		Storage: StorageConfig{
-			DatabasePath: getEnv("MONARCH_DB_PATH", "monarch_sync.db"),
+			DatabasePath: DefaultDatabasePath(),
 		},
 		Monarch: MonarchConfig{
 			Cookie:              strings.TrimSpace(os.Getenv("MONARCH_COOKIE")),
@@ -509,9 +555,57 @@ func LoadFromEnv() *Config {
 	return cfg
 }
 
-// LoadOrEnv tries to load from config.yaml, falls back to environment variables
+// LoadOrEnv loads configuration from ./config.yaml when present, otherwise
+// ~/.itemize/config.yaml when present (resolving a relative storage.database_path
+// against ~/.itemize/), and finally falls back to environment variables and
+// built-in defaults.
 func LoadOrEnv() *Config {
+	if _, err := os.Stat("config.yaml"); err == nil || !errors.Is(err, os.ErrNotExist) {
+		return LoadOrEnv_WithPath("config.yaml")
+	}
+	if homeCfg, err := DefaultConfigPath(); err == nil {
+		if _, statErr := os.Stat(homeCfg); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
+			return loadOrEnvWithPath(homeCfg, true)
+		}
+	}
 	return LoadOrEnv_WithPath("config.yaml")
+}
+
+func resolveRelativeStoragePath(dbPath, baseDir string) string {
+	if dbPath == "" || baseDir == "" || dbPath == ":memory:" || filepath.IsAbs(dbPath) {
+		return dbPath
+	}
+	if len(dbPath) >= len("file:") && strings.EqualFold(dbPath[:len("file:")], "file:") {
+		prefix := dbPath[:len("file:")]
+		rest := dbPath[len("file:"):]
+		pathPart, suffix := rest, ""
+		if idx := strings.IndexAny(rest, "?#"); idx >= 0 {
+			pathPart, suffix = rest[:idx], rest[idx:]
+		}
+		if pathPart == "" || pathPart == ":memory:" || strings.HasPrefix(pathPart, "//") || filepath.IsAbs(pathPart) {
+			return dbPath
+		}
+		if query, _, _ := strings.Cut(strings.TrimPrefix(suffix, "?"), "#"); strings.HasPrefix(suffix, "?") {
+			if vals, err := url.ParseQuery(query); err == nil && strings.EqualFold(vals.Get("mode"), "memory") {
+				return dbPath
+			}
+		}
+		escapedBase := strings.TrimRight(escapeFileURIPath(baseDir), "/")
+		return prefix + escapedBase + "/" + pathPart + suffix
+	}
+	return filepath.Join(baseDir, dbPath)
+}
+
+func escapeFileURIPath(p string) string {
+	parts := strings.Split(filepath.ToSlash(p), "/")
+	for i, part := range parts {
+		if i == 0 && len(part) == 2 && part[1] == ':' &&
+			((part[0] >= 'a' && part[0] <= 'z') || (part[0] >= 'A' && part[0] <= 'Z')) {
+			continue
+		}
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
 }
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
@@ -528,8 +622,21 @@ func LoadOrEnv() *Config {
 // If path exists on disk but fails to parse, LoadWarning is recorded on the
 // returned Config instead of silently hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
+	return loadOrEnvWithPath(path, false)
+}
+
+func loadOrEnvWithPath(path string, resolveRelativeDB bool) *Config {
 	cfg, err := loadRaw(path)
 	if err == nil {
+		if dbPath := strings.TrimSpace(cfg.Storage.DatabasePath); dbPath == "" {
+			cfg.Storage.DatabasePath = DefaultDatabasePath()
+		} else {
+			expanded := expandHomePath(dbPath)
+			if resolveRelativeDB {
+				expanded = resolveRelativeStoragePath(expanded, filepath.Dir(path))
+			}
+			cfg.Storage.DatabasePath = expanded
+		}
 		if val, ok := os.LookupEnv("LOG_LEVEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.Observability.Logging.Level = strings.TrimSpace(val)
 		}

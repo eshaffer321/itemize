@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-23: Default SQLite database path was relative to `$PWD`, creating split deduplication ledgers when run from different directories
+
+**Description** `config.LoadFromEnv()` defaulted `storage.database_path` to bare `"monarch_sync.db"` and `config.LoadOrEnv()` checked only `./config.yaml`. Homebrew users running `itemize sync` from different directories silently created separate empty SQLite databases (losing deduplication history and risking duplicate Monarch splits), and `LoadOrEnv_WithPath` left `storage.database_path` empty when omitted from `config.yaml`.
+
+**Regression tests** `TestDefaultDatabasePath` (`fresh install defaults to ~/.itemize/monarch_sync.db`, `falls back to legacy ./monarch_sync.db when ~/.itemize/monarch_sync.db does not exist`, `prefers ~/.itemize/monarch_sync.db when both exist`, `MONARCH_DB_PATH overrides default with home expansion`), `TestLoadOrEnv_GlobalConfigAndRelativeDB`, `TestNewStorage_CreatesParentDirectory`, and `TestTryAcquire_CreatesParentDirectory`.
+
+**Fix** Added `config.DefaultConfigPath()` (`~/.itemize/config.yaml`) and `config.DefaultDatabasePath()` (`MONARCH_DB_PATH` > existing `~/.itemize/monarch_sync.db` > existing legacy `./monarch_sync.db` > `~/.itemize/monarch_sync.db` on fresh installs) with `~/` expansion. Updated `config.LoadOrEnv()` to fall back to `~/.itemize/config.yaml` when `./config.yaml` is absent (resolving relative `storage.database_path` against `~/.itemize/`), and defaulted empty `storage.database_path` in `LoadOrEnv_WithPath`. Updated `storage.NewStorage` and `procguard.TryAcquire` to create missing parent directories (`0o700`) for plain file paths. Updated `docs/configuration.md` and `internal/testutil/testenv`.
+
+**Reference** Commit `ae42f6c` (`fix/default-home-db-path`).
+
+---
+
 ### 2026-12-21: Costco requests were never rate-limited and `OrderProvider` carried unused capability methods (issue #251)
 
 **Description** `providers.OrderProvider` required four methods with zero production callers (`SupportsDeliveryTips`, `SupportsRefunds`, `SupportsBulkFetch`, and `GetRateLimit`), implemented across all five providers and eight test fakes. Meanwhile, `costco.Provider` declared `rateLimit: 3 * time.Second` ("Conservative rate limit for Costco") and never read it outside `GetRateLimit()`, and `costco-go` v0.6.0 has no internal rate limiter, so paginated `GetOnlineOrders` calls, `GetReceipts`, and the `GetReceiptDetail` loop ran back-to-back. `walmart.Provider` also carried an unused `rateLimit: 2 * time.Second` field duplicating the live `RateLimit: 2 * time.Second` / `LedgerRateLimit: 30 * time.Second` throttling already enforced inside `walmart-client-go` v2.3.0 via `connectadapter.NewWalmartTempClient`.

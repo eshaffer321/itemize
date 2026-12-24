@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,24 +74,170 @@ func TestLoadFromEnv(t *testing.T) {
 }
 
 func TestLoadFromEnv_Defaults(t *testing.T) {
+	home := testenv.Isolate(t)
 	t.Setenv("MONARCH_DB_PATH", "")
 	t.Setenv("OPENAI_MODEL", "")
 
 	cfg := LoadFromEnv()
 	assert.NotNil(t, cfg)
-	assert.Equal(t, "monarch_sync.db", cfg.Storage.DatabasePath)
+	assert.Equal(t, filepath.Join(home, ".itemize", "monarch_sync.db"), cfg.Storage.DatabasePath)
 	assert.Equal(t, "gpt-6-luna", cfg.OpenAI.Model)
 }
 
 func TestLoadOrEnv(t *testing.T) {
-	testenv.Isolate(t)
+	home := testenv.Isolate(t)
 	t.Setenv("MONARCH_DB_PATH", "")
 
-	// Test that LoadOrEnv falls back cleanly to env defaults when config.yaml is absent
+	// Test that LoadOrEnv falls back cleanly to ~/.itemize/monarch_sync.db when config.yaml is absent
 	cfg := LoadOrEnv()
 	require.NotNil(t, cfg)
 	assert.Empty(t, cfg.LoadWarning)
-	assert.Equal(t, "monarch_sync.db", cfg.Storage.DatabasePath)
+	assert.Equal(t, filepath.Join(home, ".itemize", "monarch_sync.db"), cfg.Storage.DatabasePath)
+}
+
+func TestDefaultDatabasePath(t *testing.T) {
+	t.Run("fresh install defaults to ~/.itemize/monarch_sync.db", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		require.NoError(t, os.Unsetenv("MONARCH_DB_PATH"))
+
+		assert.Equal(t, filepath.Join(home, ".itemize", "monarch_sync.db"), DefaultDatabasePath())
+	})
+
+	t.Run("falls back to legacy ./monarch_sync.db when ~/.itemize/monarch_sync.db does not exist", func(t *testing.T) {
+		testenv.Isolate(t)
+		require.NoError(t, os.Unsetenv("MONARCH_DB_PATH"))
+		require.NoError(t, os.WriteFile("monarch_sync.db", []byte(""), 0o600))
+
+		assert.Equal(t, "monarch_sync.db", DefaultDatabasePath())
+	})
+
+	t.Run("prefers ~/.itemize/monarch_sync.db when both exist", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		require.NoError(t, os.Unsetenv("MONARCH_DB_PATH"))
+		homeDB := filepath.Join(home, ".itemize", "monarch_sync.db")
+		require.NoError(t, os.MkdirAll(filepath.Dir(homeDB), 0o700))
+		require.NoError(t, os.WriteFile(homeDB, []byte(""), 0o600))
+		require.NoError(t, os.WriteFile("monarch_sync.db", []byte(""), 0o600))
+
+		assert.Equal(t, homeDB, DefaultDatabasePath())
+	})
+
+	t.Run("MONARCH_DB_PATH overrides default with home expansion", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		t.Setenv("MONARCH_DB_PATH", "~/custom/my.db")
+
+		assert.Equal(t, filepath.Join(home, "custom", "my.db"), DefaultDatabasePath())
+	})
+}
+
+func TestLoadOrEnv_GlobalConfigAndRelativeDB(t *testing.T) {
+	t.Run("loads ~/.itemize/config.yaml when ./config.yaml is absent and resolves relative DB path", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		require.NoError(t, os.Unsetenv("MONARCH_DB_PATH"))
+
+		homeCfg := filepath.Join(home, ".itemize", "config.yaml")
+		require.NoError(t, os.MkdirAll(filepath.Dir(homeCfg), 0o700))
+		require.NoError(t, os.WriteFile(homeCfg, []byte("storage:\n  database_path: \"custom.db\"\n"), 0o600))
+
+		cfg := LoadOrEnv()
+		require.NotNil(t, cfg)
+		assert.True(t, cfg.FromConfigFile)
+		assert.Equal(t, filepath.Join(home, ".itemize", "custom.db"), cfg.Storage.DatabasePath)
+	})
+
+	t.Run("preserves :memory: and absolute database_path in ~/.itemize/config.yaml", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		homeCfg := filepath.Join(home, ".itemize", "config.yaml")
+		require.NoError(t, os.MkdirAll(filepath.Dir(homeCfg), 0o700))
+
+		require.NoError(t, os.WriteFile(homeCfg, []byte("storage:\n  database_path: \":memory:\"\n"), 0o600))
+		cfg := LoadOrEnv()
+		assert.Equal(t, ":memory:", cfg.Storage.DatabasePath)
+
+		absDB := filepath.Join(t.TempDir(), "abs.db")
+		require.NoError(t, os.WriteFile(homeCfg, []byte("storage:\n  database_path: \""+absDB+"\"\n"), 0o600))
+		cfg = LoadOrEnv()
+		assert.Equal(t, absDB, cfg.Storage.DatabasePath)
+	})
+
+	t.Run("resolves relative file-backed SQLite URIs against ~/.itemize/ while preserving memory and absolute URIs", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		homeCfg := filepath.Join(home, ".itemize", "config.yaml")
+		require.NoError(t, os.MkdirAll(filepath.Dir(homeCfg), 0o700))
+
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{"relative URI with query", "file:monarch_sync.db?cache=shared", "file:" + filepath.Join(home, ".itemize", "monarch_sync.db") + "?cache=shared"},
+			{"relative nested URI with fragment", "file:sub/my.db?cache=shared#frag", "file:" + filepath.Join(home, ".itemize", "sub", "my.db") + "?cache=shared#frag"},
+			{"in-memory file URI", "file::memory:?cache=shared", "file::memory:?cache=shared"},
+			{"mode=memory URI", "file:memdb1?mode=memory&cache=shared", "file:memdb1?mode=memory&cache=shared"},
+			{"absolute file URI", "file:///tmp/abs.db?cache=shared", "file:///tmp/abs.db?cache=shared"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				require.NoError(t, os.WriteFile(homeCfg, []byte("storage:\n  database_path: \""+tc.in+"\"\n"), 0o600))
+				cfg := LoadOrEnv()
+				assert.Equal(t, tc.want, cfg.Storage.DatabasePath)
+			})
+		}
+
+		t.Run("escapes URI-reserved characters in HOME while preserving existing escapes in relative URI", func(t *testing.T) {
+			testenv.Isolate(t)
+			specialHome := filepath.Join(t.TempDir(), "alex#work?100% home")
+			t.Setenv("HOME", specialHome)
+			t.Setenv("USERPROFILE", specialHome)
+			specialCfg := filepath.Join(specialHome, ".itemize", "config.yaml")
+			require.NoError(t, os.MkdirAll(filepath.Dir(specialCfg), 0o700))
+			require.NoError(t, os.WriteFile(specialCfg, []byte("storage:\n  database_path: \"file:my%20ledger.db?cache=shared\"\n"), 0o600))
+
+			cfg := LoadOrEnv()
+			assert.Contains(t, cfg.Storage.DatabasePath, "alex%23work%3F100%25%20home/.itemize/my%20ledger.db?cache=shared")
+			assert.True(t, strings.HasPrefix(cfg.Storage.DatabasePath, "file:"))
+		})
+	})
+
+	t.Run("./config.yaml takes precedence over ~/.itemize/config.yaml including malformed local files", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		homeCfg := filepath.Join(home, ".itemize", "config.yaml")
+		require.NoError(t, os.MkdirAll(filepath.Dir(homeCfg), 0o700))
+		require.NoError(t, os.WriteFile(homeCfg, []byte("storage:\n  database_path: \"global.db\"\n"), 0o600))
+
+		require.NoError(t, os.WriteFile("config.yaml", []byte("storage:\n  database_path: \"local.db\"\n"), 0o600))
+		cfg := LoadOrEnv()
+		assert.Equal(t, "local.db", cfg.Storage.DatabasePath)
+
+		require.NoError(t, os.WriteFile("config.yaml", []byte(":\n  - [broken"), 0o600))
+		bad := LoadOrEnv()
+		assert.Error(t, bad.LoadError)
+	})
+
+	t.Run("omitted storage.database_path in config.yaml defaults to DefaultDatabasePath", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		require.NoError(t, os.Unsetenv("MONARCH_DB_PATH"))
+		require.NoError(t, os.WriteFile("config.yaml", []byte("monarch:\n  sync_tag: \"itemized\"\n"), 0o600))
+
+		cfg := LoadOrEnv()
+		assert.Equal(t, filepath.Join(home, ".itemize", "monarch_sync.db"), cfg.Storage.DatabasePath)
+	})
+
+	t.Run("omitted storage.database_path in ~/.itemize/config.yaml does not rebase legacy ./monarch_sync.db or relative MONARCH_DB_PATH", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		require.NoError(t, os.Unsetenv("MONARCH_DB_PATH"))
+		homeCfg := filepath.Join(home, ".itemize", "config.yaml")
+		require.NoError(t, os.MkdirAll(filepath.Dir(homeCfg), 0o700))
+		require.NoError(t, os.WriteFile(homeCfg, []byte("monarch:\n  sync_tag: \"itemized\"\n"), 0o600))
+		require.NoError(t, os.WriteFile("monarch_sync.db", []byte(""), 0o600))
+
+		cfg := LoadOrEnv()
+		assert.Equal(t, "monarch_sync.db", cfg.Storage.DatabasePath)
+
+		t.Setenv("MONARCH_DB_PATH", "rel/custom.db")
+		cfg = LoadOrEnv()
+		assert.Equal(t, "rel/custom.db", cfg.Storage.DatabasePath)
+	})
 }
 
 func TestLoadOrEnv_FallbackToEnv(t *testing.T) {
