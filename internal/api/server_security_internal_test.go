@@ -314,7 +314,7 @@ func TestServer_RouteDeadlinesWiring(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, rec403.Code)
 		assert.WithinDuration(t, before403.Add(defaultRouteWriteTimeout), rec403.writeDeadline, 2*time.Second)
 
-		rec404, before404 := send(http.MethodGet, "/does-not-exist", "127.0.0.1:8080", "", nil)
+		rec404, before404 := send(http.MethodGet, "/api/does-not-exist", "127.0.0.1:8080", validToken, nil)
 		assert.Equal(t, http.StatusNotFound, rec404.Code)
 		assert.WithinDuration(t, before404.Add(defaultRouteWriteTimeout), rec404.writeDeadline, 2*time.Second)
 

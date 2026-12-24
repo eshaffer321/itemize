@@ -1,0 +1,5 @@
+node_modules/
+# Built by `make web`; the Go binary embeds it. Keep the placeholder so
+# //go:embed compiles (and `go test ./...` works) on a clone with no Node.
+dist/*
+!dist/.gitkeep

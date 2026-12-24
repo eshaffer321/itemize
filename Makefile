@@ -25,7 +25,7 @@ GREEN=\033[0;32m
 YELLOW=\033[1;33m
 NC=\033[0m # No Color
 
-.PHONY: all build clean test coverage fmt check-fmt check-fmt-staged lint vet deps help install-tools install-hooks pre-commit pre-commit-local release version run-costco
+.PHONY: all build build-go web clean test coverage fmt check-fmt check-fmt-staged lint vet deps help install-tools install-hooks pre-commit pre-commit-local release version run-costco
 
 ## help: Display this help message
 help:
@@ -36,8 +36,19 @@ help:
 all: pre-commit build
 	@echo "$(GREEN)Build complete!$(NC)"
 
-## build: Build the CLI binary
-build:
+## web: Build the web UI into web/dist (needs Node 22.12+); the Go binary embeds it
+web:
+	@echo "$(GREEN)Building web UI...$(NC)"
+	npm --prefix web ci
+	npm --prefix web run build
+	@echo "$(GREEN)Web UI built!$(NC)"
+
+## build: Build the CLI binary with the web UI embedded
+build: web
+	@$(MAKE) --no-print-directory build-go
+
+## build-go: Build the CLI binary only (web UI shows a "not built" page unless web/dist exists)
+build-go:
 	@echo "$(GREEN)Building $(BINARY_NAME)...$(NC)"
 	$(GOBUILD) -v -o $(BINARY_NAME) ./cmd/itemize
 	@echo "$(GREEN)Build complete!$(NC)"
@@ -49,6 +60,7 @@ clean:
 	rm -f $(BINARY_NAME)
 	rm -f $(COVERAGE_FILE) $(COVERAGE_HTML)
 	rm -rf dist/
+	find web/dist -mindepth 1 ! -name .gitkeep -delete
 	@echo "$(GREEN)Clean complete!$(NC)"
 
 ## test: Run all tests

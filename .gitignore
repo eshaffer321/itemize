@@ -60,7 +60,7 @@ main
 /walmart-sync-with-db
 /monarch-sync
 bin/
-dist/
+/dist/
 
 # Logs
 *.log

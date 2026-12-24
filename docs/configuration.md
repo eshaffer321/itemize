@@ -353,6 +353,8 @@ itemize serve                    # loopback only, no token needed
 itemize serve -port 8085 -verbose
 ```
 
+**Web UI.** Release builds and `make build` embed the web UI, served at `/` by the same listener (any extensionless path falls back to `index.html`; `/api/*` is unchanged and unknown `/api` paths still return JSON 404). It loads nothing from other origins (`Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`), and the loopback `Host` guard applies to it. The page itself is public even with `ITEMIZE_API_TOKEN` set; its data calls to `/api/*` still need the token, and the UI has no way to supply one yet, so use it on loopback binds. A binary built without `make build` shows a "not built" page (HTTP 503) at `/` and the API keeps working.
+
 Settings resolve as CLI flag > environment variable > `config.yaml` `server:` > built-in default.
 
 **Loopback binds (default).** Every request must carry a loopback `Host` header (`localhost`, `127.0.0.1`, `[::1]`, with an optional port). Anything else, such as `Host: evil.example:8080`, gets `403 {"code":"forbidden"}`. This blocks DNS-rebinding attacks, where a web page points its own hostname at `127.0.0.1` to read local data. `X-Forwarded-Host` is never trusted.
