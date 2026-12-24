@@ -7,6 +7,8 @@ project_name: itemize
 before:
   hooks:
     - go mod tidy
+    # Build the web UI first: web/dist is embedded into the binary (needs Node 22.12+).
+    - make web
 
 builds:
   - id: itemize

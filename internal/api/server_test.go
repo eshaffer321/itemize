@@ -682,10 +682,11 @@ func TestServer_SyncCSRFAndStatusCodes(t *testing.T) {
 }
 
 func TestServer_JSONNotFoundAndMethodNotAllowed(t *testing.T) {
-	t.Run("404 on unknown root and api routes returns JSON dto.APIError", func(t *testing.T) {
+	t.Run("404 on unknown api routes and missing assets returns JSON dto.APIError", func(t *testing.T) {
 		server, _ := newTestServer(t)
 
-		for _, path := range []string{"/does-not-exist", "/api/does-not-exist"} {
+		for _, path := range []string{"/missing-asset.js", "/api/does-not-exist"} {
+			// Extensionless root paths are client-side UI routes and serve the SPA.
 			req := newLoopbackRequest(http.MethodGet, path, nil)
 			rec := httptest.NewRecorder()
 			server.Router().ServeHTTP(rec, req)

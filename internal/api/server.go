@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -26,6 +27,8 @@ import (
 	"github.com/eshaffer321/itemize/internal/application/targets"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/webui"
+	"github.com/eshaffer321/itemize/web"
 )
 
 // DefaultHost is the default loopback address used by the API server.
@@ -234,6 +237,14 @@ func WithConnectDeps(deps ConnectDeps) ServerOption {
 	}
 }
 
+// WithUIAssets overrides the embedded frontend served outside /api (tests, or a
+// future wrapper). The default is the build embedded from package web.
+func WithUIAssets(assets fs.FS) ServerOption {
+	return func(s *Server) {
+		s.uiAssets = assets
+	}
+}
+
 // Server is the HTTP API server.
 type Server struct {
 	config          Config
@@ -259,6 +270,7 @@ type Server struct {
 	connectService  *appconnect.Service
 	connectDeps     handlers.ConnectDeps
 	connectHandler  *handlers.ConnectHandler
+	uiAssets        fs.FS
 	// configErr records Validate failures found at construction so Start fails
 	// closed; the router meanwhile admits no cross-origin access.
 	configErr error
@@ -286,6 +298,7 @@ func newServerWithTimeouts(cfg Config, repo storage.Repository, syncService *ser
 		logger:      logger,
 		repo:        repo,
 		syncService: syncService,
+		uiAssets:    web.Dist(),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -423,9 +436,12 @@ func (s *Server) sameOrigin() string {
 
 // setupRoutes configures all API routes.
 func (s *Server) setupRoutes() {
-	s.router.NotFound(func(w http.ResponseWriter, r *http.Request) {
+	jsonNotFound := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		dto.WriteError(w, http.StatusNotFound, dto.NotFoundError("route"))
 	})
+	// The UI is the NotFound fallback (not a "/*" route) so it never counts as a
+	// matched route in routeExists, which gates CORS preflights.
+	s.router.NotFound(webui.Handler(s.uiAssets, jsonNotFound).ServeHTTP)
 	s.router.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
 		dto.WriteError(w, http.StatusMethodNotAllowed, dto.MethodNotAllowedError("method not allowed"))
 	})
