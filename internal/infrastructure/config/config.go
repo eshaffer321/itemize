@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -575,7 +576,21 @@ func resolveRelativeStoragePath(dbPath, baseDir string) string {
 		return dbPath
 	}
 	if len(dbPath) >= len("file:") && strings.EqualFold(dbPath[:len("file:")], "file:") {
-		return dbPath
+		prefix := dbPath[:len("file:")]
+		rest := dbPath[len("file:"):]
+		pathPart, suffix := rest, ""
+		if idx := strings.IndexAny(rest, "?#"); idx >= 0 {
+			pathPart, suffix = rest[:idx], rest[idx:]
+		}
+		if pathPart == "" || pathPart == ":memory:" || strings.HasPrefix(pathPart, "//") || filepath.IsAbs(pathPart) {
+			return dbPath
+		}
+		if query, _, _ := strings.Cut(strings.TrimPrefix(suffix, "?"), "#"); strings.HasPrefix(suffix, "?") {
+			if vals, err := url.ParseQuery(query); err == nil && strings.EqualFold(vals.Get("mode"), "memory") {
+				return dbPath
+			}
+		}
+		return prefix + filepath.Join(baseDir, pathPart) + suffix
 	}
 	return filepath.Join(baseDir, dbPath)
 }

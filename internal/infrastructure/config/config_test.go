@@ -159,6 +159,31 @@ func TestLoadOrEnv_GlobalConfigAndRelativeDB(t *testing.T) {
 		assert.Equal(t, absDB, cfg.Storage.DatabasePath)
 	})
 
+	t.Run("resolves relative file-backed SQLite URIs against ~/.itemize/ while preserving memory and absolute URIs", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		homeCfg := filepath.Join(home, ".itemize", "config.yaml")
+		require.NoError(t, os.MkdirAll(filepath.Dir(homeCfg), 0o700))
+
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{"relative URI with query", "file:monarch_sync.db?cache=shared", "file:" + filepath.Join(home, ".itemize", "monarch_sync.db") + "?cache=shared"},
+			{"relative nested URI with fragment", "file:sub/my.db?cache=shared#frag", "file:" + filepath.Join(home, ".itemize", "sub", "my.db") + "?cache=shared#frag"},
+			{"in-memory file URI", "file::memory:?cache=shared", "file::memory:?cache=shared"},
+			{"mode=memory URI", "file:memdb1?mode=memory&cache=shared", "file:memdb1?mode=memory&cache=shared"},
+			{"absolute file URI", "file:///tmp/abs.db?cache=shared", "file:///tmp/abs.db?cache=shared"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				require.NoError(t, os.WriteFile(homeCfg, []byte("storage:\n  database_path: \""+tc.in+"\"\n"), 0o600))
+				cfg := LoadOrEnv()
+				assert.Equal(t, tc.want, cfg.Storage.DatabasePath)
+			})
+		}
+	})
+
 	t.Run("./config.yaml takes precedence over ~/.itemize/config.yaml including malformed local files", func(t *testing.T) {
 		home := testenv.Isolate(t)
 		homeCfg := filepath.Join(home, ".itemize", "config.yaml")
