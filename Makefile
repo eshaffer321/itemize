@@ -151,7 +151,7 @@ pre-commit: fmt lint vet test
 	@echo "$(GREEN)Pre-commit checks passed!$(NC)"
 
 ## release: Build release binaries for multiple platforms
-release:
+release: web
 	@echo "$(GREEN)Building release binaries...$(NC)"
 	@mkdir -p dist
 	GOOS=darwin GOARCH=amd64 $(GOBUILD) -o dist/$(BINARY_NAME)-darwin-amd64 ./cmd/itemize

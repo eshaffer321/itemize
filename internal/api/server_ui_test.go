@@ -87,11 +87,23 @@ func TestServer_UIPathIsNotARouteForCORSPreflight(t *testing.T) {
 	cfg.Port = 8080
 	srv := newUIServer(t, cfg)
 
-	pre := uiRequest(http.MethodOptions, "/runs")
-	pre.Header.Set("Origin", "http://evil.example")
+	// An allowlisted origin, so only route matching can decide the outcome: a
+	// real route would be admitted (204 with allow headers); the UI fallback
+	// must not count as one.
+	pre := uiRequest(http.MethodOptions, "/ui-only-path")
+	pre.Header.Set("Origin", "http://localhost:3000")
 	pre.Header.Set("Access-Control-Request-Method", "GET")
 	rec := serveRouter(srv, pre)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
 	for _, h := range corsAllowHeaders {
 		assert.Empty(t, rec.Header().Get(h), h)
 	}
+
+	// Control: the same preflight against a real API route is admitted.
+	ctl := uiRequest(http.MethodOptions, "/api/status")
+	ctl.Header.Set("Origin", "http://localhost:3000")
+	ctl.Header.Set("Access-Control-Request-Method", "GET")
+	ctlRec := serveRouter(srv, ctl)
+	assert.Equal(t, http.StatusNoContent, ctlRec.Code)
+	assert.Equal(t, "http://localhost:3000", ctlRec.Header().Get("Access-Control-Allow-Origin"))
 }

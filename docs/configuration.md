@@ -353,7 +353,7 @@ itemize serve                    # loopback only, no token needed
 itemize serve -port 8085 -verbose
 ```
 
-**Web UI.** Release builds and `make build` embed the web UI, served at `/` by the same listener (any extensionless path falls back to `index.html`; `/api/*` is unchanged and unknown `/api` paths still return JSON 404). It loads nothing from other origins (`Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`), and the loopback `Host` guard applies to it. The page itself is public even with `ITEMIZE_API_TOKEN` set; its data calls to `/api/*` still need the token, and the UI has no way to supply one yet, so use it on loopback binds. A binary built without `make build` shows a "not built" page (HTTP 503) at `/` and the API keeps working.
+**Web UI.** The UI is whatever was in `web/dist` when the binary was compiled. Official release binaries (GoReleaser) and `make build` build it first (`make web`) and embed it; a plain `go build` or `go install` does not, unless `make web` ran beforehand. It is served at `/` by the same listener (any extensionless path falls back to `index.html`; `/api/*` is unchanged and unknown `/api` paths still return JSON 404). It loads nothing from other origins (`Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`), and the loopback `Host` guard applies to it. The page itself is public even with `ITEMIZE_API_TOKEN` set; its data calls to `/api/*` still need the token, and the UI has no way to supply one yet, so use it on loopback binds. A binary compiled without UI assets shows a "not built" page (HTTP 503) at `/`, and the API keeps working.
 
 Settings resolve as CLI flag > environment variable > `config.yaml` `server:` > built-in default.
 
