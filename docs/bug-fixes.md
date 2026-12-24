@@ -20,7 +20,7 @@ Each bug fix entry should include:
 
 **Fix** Added `config.DefaultConfigPath()` (`~/.itemize/config.yaml`) and `config.DefaultDatabasePath()` (`MONARCH_DB_PATH` > existing `~/.itemize/monarch_sync.db` > existing legacy `./monarch_sync.db` > `~/.itemize/monarch_sync.db` on fresh installs) with `~/` expansion. Updated `config.LoadOrEnv()` to fall back to `~/.itemize/config.yaml` when `./config.yaml` is absent (resolving relative `storage.database_path` against `~/.itemize/`), and defaulted empty `storage.database_path` in `LoadOrEnv_WithPath`. Updated `storage.NewStorage` and `procguard.TryAcquire` to create missing parent directories (`0o700`) for plain file paths. Updated `docs/configuration.md` and `internal/testutil/testenv`.
 
-**Reference** Pending PR.
+**Reference** Commit `ae42f6c` (`fix/default-home-db-path`).
 
 ---
 

@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 // =============================================================================
@@ -46,6 +48,8 @@ func TestMockRepository_SaveAndGetRecord(t *testing.T) {
 }
 
 func TestNewStorage_CreatesParentDirectory(t *testing.T) {
+	testenv.Isolate(t)
+
 	dbPath := filepath.Join(t.TempDir(), "nested", ".itemize", "monarch_sync.db")
 	store, err := NewStorage(dbPath)
 	require.NoError(t, err)

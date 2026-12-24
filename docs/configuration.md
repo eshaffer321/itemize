@@ -18,7 +18,7 @@
 
 > [!IMPORTANT]
 > - **Running from anywhere (Homebrew):** On fresh installs, `itemize` stores its SQLite deduplication database at `~/.itemize/monarch_sync.db`, so running `itemize sync` from any directory shares the same ledger.
-> - **Legacy `./config.yaml` and `./monarch_sync.db`:** If you keep a project-local `./config.yaml`, its `storage.database_path` takes precedence over `MONARCH_DB_PATH` and `~/.itemize/monarch_sync.db`. For `cron` or `launchd` jobs using a local `config.yaml`, either `cd` into that directory first or move the file to `~/.itemize/config.yaml`.
+> - **Legacy `./config.yaml` and `./monarch_sync.db`:** If you keep a project-local `./config.yaml`, its `storage.database_path` takes precedence over `MONARCH_DB_PATH` and `~/.itemize/monarch_sync.db`. For `cron` or `launchd` jobs using a local `config.yaml`, either `cd` into that directory first or set `storage.database_path` to the **absolute path** of your existing database before moving `config.yaml` to `~/.itemize/config.yaml` (so moving the config never splits your deduplication history).
 
 ---
 

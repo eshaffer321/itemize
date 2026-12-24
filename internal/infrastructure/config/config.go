@@ -564,28 +564,20 @@ func LoadOrEnv() *Config {
 	}
 	if homeCfg, err := DefaultConfigPath(); err == nil {
 		if _, statErr := os.Stat(homeCfg); statErr == nil || !errors.Is(statErr, os.ErrNotExist) {
-			cfg := LoadOrEnv_WithPath(homeCfg)
-			if cfg.FromConfigFile {
-				resolveRelativeStoragePath(cfg, filepath.Dir(homeCfg))
-			}
-			return cfg
+			return loadOrEnvWithPath(homeCfg, true)
 		}
 	}
 	return LoadOrEnv_WithPath("config.yaml")
 }
 
-func resolveRelativeStoragePath(cfg *Config, baseDir string) {
-	if cfg == nil || baseDir == "" {
-		return
-	}
-	dbPath := strings.TrimSpace(cfg.Storage.DatabasePath)
-	if dbPath == "" || dbPath == ":memory:" || filepath.IsAbs(dbPath) {
-		return
+func resolveRelativeStoragePath(dbPath, baseDir string) string {
+	if dbPath == "" || baseDir == "" || dbPath == ":memory:" || filepath.IsAbs(dbPath) {
+		return dbPath
 	}
 	if len(dbPath) >= len("file:") && strings.EqualFold(dbPath[:len("file:")], "file:") {
-		return
+		return dbPath
 	}
-	cfg.Storage.DatabasePath = filepath.Join(baseDir, dbPath)
+	return filepath.Join(baseDir, dbPath)
 }
 
 // LoadOrEnv_WithPath tries to load from specified path, falls back to environment variables.
@@ -602,12 +594,20 @@ func resolveRelativeStoragePath(cfg *Config, baseDir string) {
 // If path exists on disk but fails to parse, LoadWarning is recorded on the
 // returned Config instead of silently hiding the broken file.
 func LoadOrEnv_WithPath(path string) *Config {
+	return loadOrEnvWithPath(path, false)
+}
+
+func loadOrEnvWithPath(path string, resolveRelativeDB bool) *Config {
 	cfg, err := loadRaw(path)
 	if err == nil {
 		if dbPath := strings.TrimSpace(cfg.Storage.DatabasePath); dbPath == "" {
 			cfg.Storage.DatabasePath = DefaultDatabasePath()
 		} else {
-			cfg.Storage.DatabasePath = expandHomePath(dbPath)
+			expanded := expandHomePath(dbPath)
+			if resolveRelativeDB {
+				expanded = resolveRelativeStoragePath(expanded, filepath.Dir(path))
+			}
+			cfg.Storage.DatabasePath = expanded
 		}
 		if val, ok := os.LookupEnv("LOG_LEVEL"); ok && strings.TrimSpace(val) != "" {
 			cfg.Observability.Logging.Level = strings.TrimSpace(val)

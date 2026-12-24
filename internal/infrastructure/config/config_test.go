@@ -182,6 +182,22 @@ func TestLoadOrEnv_GlobalConfigAndRelativeDB(t *testing.T) {
 		cfg := LoadOrEnv()
 		assert.Equal(t, filepath.Join(home, ".itemize", "monarch_sync.db"), cfg.Storage.DatabasePath)
 	})
+
+	t.Run("omitted storage.database_path in ~/.itemize/config.yaml does not rebase legacy ./monarch_sync.db or relative MONARCH_DB_PATH", func(t *testing.T) {
+		home := testenv.Isolate(t)
+		require.NoError(t, os.Unsetenv("MONARCH_DB_PATH"))
+		homeCfg := filepath.Join(home, ".itemize", "config.yaml")
+		require.NoError(t, os.MkdirAll(filepath.Dir(homeCfg), 0o700))
+		require.NoError(t, os.WriteFile(homeCfg, []byte("monarch:\n  sync_tag: \"itemized\"\n"), 0o600))
+		require.NoError(t, os.WriteFile("monarch_sync.db", []byte(""), 0o600))
+
+		cfg := LoadOrEnv()
+		assert.Equal(t, "monarch_sync.db", cfg.Storage.DatabasePath)
+
+		t.Setenv("MONARCH_DB_PATH", "rel/custom.db")
+		cfg = LoadOrEnv()
+		assert.Equal(t, "rel/custom.db", cfg.Storage.DatabasePath)
+	})
 }
 
 func TestLoadOrEnv_FallbackToEnv(t *testing.T) {
