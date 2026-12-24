@@ -7,7 +7,7 @@ require (
 	github.com/daslicious/target-go v0.1.2
 	github.com/eshaffer321/amazon-go v0.6.1
 	github.com/eshaffer321/costco-go v0.6.0
-	github.com/eshaffer321/monarch-go/v2 v2.3.0
+	github.com/eshaffer321/monarch-go/v2 v2.4.0
 	github.com/eshaffer321/walmart-client-go/v2 v2.3.0
 	github.com/getsentry/sentry-go v0.50.1
 	github.com/go-chi/chi/v5 v5.5.0
