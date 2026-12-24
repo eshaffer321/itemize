@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -34,6 +36,16 @@ var _ Repository = (*Storage)(nil)
 
 // NewStorage creates a new storage instance with SQLite database
 func NewStorage(dbPath string) (*Storage, error) {
+	trimmed := strings.TrimSpace(dbPath)
+	isFileURI := len(trimmed) >= len("file:") && strings.EqualFold(trimmed[:len("file:")], "file:")
+	if trimmed != "" && trimmed != ":memory:" && !isFileURI {
+		if dir := filepath.Dir(trimmed); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return nil, fmt.Errorf("create database directory %s: %w", dir, err)
+			}
+		}
+	}
+
 	// Configure per-connection pragmas so every pooled connection waits through
 	// transient write lock contention (e.g., concurrent dry-run sync jobs) and
 	// enforces foreign keys.

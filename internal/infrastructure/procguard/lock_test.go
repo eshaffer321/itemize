@@ -336,6 +336,17 @@ func TestTryAcquire_InvalidLockDirectoryReturnsError(t *testing.T) {
 	assert.False(t, errors.Is(err, ErrLocked))
 }
 
+func TestTryAcquire_CreatesParentDirectory(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "nested", ".itemize", "monarch_sync.db")
+	guard, err := TryAcquire(dbPath, "sync")
+	require.NoError(t, err)
+	defer guard.Release()
+
+	info, err := os.Stat(filepath.Dir(dbPath))
+	require.NoError(t, err)
+	assert.True(t, info.IsDir())
+}
+
 func TestTryAcquire_CorruptOrEmptyHolderMetadataFallsBackCleanly(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

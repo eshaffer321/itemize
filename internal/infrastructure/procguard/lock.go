@@ -216,6 +216,11 @@ func TryAcquire(dbPath, operation string) (*Guard, error) {
 	if !ok {
 		return &Guard{}, nil
 	}
+	if dir := filepath.Dir(lockPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("create lock directory %s: %w", dir, err)
+		}
+	}
 	return TryAcquireLiteral(lockPath, operation)
 }
 

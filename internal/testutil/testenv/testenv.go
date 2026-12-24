@@ -76,8 +76,8 @@ var unsetVars = []string{
 //     config.LoadOrEnv finds no ./config.yaml (whose values would beat every
 //     env var below) and relative paths cannot reach the checkout. Build any
 //     relative testdata path before calling Isolate, or make it absolute.
-//   - MONARCH_DB_PATH points at a not-yet-created file in a third temp dir;
-//     its default, monarch_sync.db, is relative to the working directory.
+//   - MONARCH_DB_PATH points at a not-yet-created file in a third temp dir so
+//     tests never touch ~/.itemize/monarch_sync.db or any legacy ./monarch_sync.db.
 //   - ITEMIZE_DISABLE_KEYCHAIN=1 keeps the OS keyring out of reach.
 //   - Path overrides, credentials and backend/account selectors are unset.
 //

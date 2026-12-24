@@ -2,6 +2,7 @@ package storage
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -42,6 +43,22 @@ func TestMockRepository_SaveAndGetRecord(t *testing.T) {
 	assert.True(t, mock.GetRecordCalled)
 	assert.Equal(t, "ORDER-123", retrieved.OrderID)
 	assert.Len(t, retrieved.Items, 1)
+}
+
+func TestNewStorage_CreatesParentDirectory(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "nested", ".itemize", "monarch_sync.db")
+	store, err := NewStorage(dbPath)
+	require.NoError(t, err)
+	require.NoError(t, store.Close())
+
+	info, err := os.Stat(filepath.Dir(dbPath))
+	require.NoError(t, err)
+	assert.True(t, info.IsDir())
+
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
+	_, err = NewStorage(filepath.Join(blocker, "monarch_sync.db"))
+	assert.Error(t, err)
 }
 
 func TestMockRepository_IsProcessed(t *testing.T) {
