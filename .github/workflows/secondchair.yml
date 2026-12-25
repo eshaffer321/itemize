@@ -10,7 +10,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   issue_comment:
-    types: [created]
+    types: [created, edited]
   pull_request_review:
     types: [submitted]
   check_run:
@@ -46,8 +46,9 @@ jobs:
   route:
     runs-on: ubuntu-latest
     # `vars.SECONDCHAIR_STATE` (rendered from `state.variable_name`) is used strictly as a
-    # billing skip-gate on idle `schedule` ticks. Note: GitHub omits variables from `vars`
-    # if combined org+repo variables exceed 256 KB; run `workflow_dispatch` if needed.
+    # billing skip-gate on idle `schedule` ticks and `issue_comment` edits. Note: GitHub
+    # omits variables from `vars` if combined org+repo variables exceed 256 KB; run
+    # `workflow_dispatch` if needed.
     if: >-
       (github.event_name == 'pull_request' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
@@ -56,7 +57,13 @@ jobs:
       (github.event_name == 'issue_comment' &&
         github.event.issue.pull_request != null &&
         github.event.comment.user.type == 'Bot' &&
-        contains(fromJSON('["coderabbitai[bot]","greptile-apps[bot]"]'), github.event.comment.user.login)) ||
+        contains(fromJSON('["coderabbitai[bot]","greptile-apps[bot]"]'), github.event.comment.user.login) &&
+        (github.event.action == 'created' ||
+          (github.event.action == 'edited' &&
+            github.event.sender.type == 'Bot' &&
+            github.event.sender.login == github.event.comment.user.login &&
+            vars.SECONDCHAIR_STATE != '' &&
+            !contains(vars.SECONDCHAIR_STATE, '"pending_dispatches":{}')))) ||
       (github.event_name == 'pull_request_review' &&
         github.event.pull_request.head.repo.full_name == github.repository &&
         github.event.review.user.type == 'Bot' &&
