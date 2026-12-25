@@ -449,14 +449,15 @@ func (m *MockRepository) SearchItems(query string, limit int) ([]ItemSearchResul
 	var results []ItemSearchResult
 	for _, r := range m.records {
 		for _, item := range r.Items {
-			// Simple case-insensitive contains match
-			if containsIgnoreCase(item.Name, query) {
+			// Simple case-insensitive contains match on item name or SKU
+			if containsIgnoreCase(item.Name, query) || containsIgnoreCase(item.SKU, query) {
 				results = append(results, ItemSearchResult{
 					OrderID:   r.OrderID,
 					Provider:  r.Provider,
 					OrderDate: r.OrderDate.Format("2006-01-02"),
 					ItemName:  item.Name,
 					ItemPrice: item.TotalPrice,
+					SKU:       item.SKU,
 					Category:  item.Category,
 				})
 				if len(results) >= limit {

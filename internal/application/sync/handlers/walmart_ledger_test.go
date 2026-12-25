@@ -36,17 +36,16 @@ func (s *stubLedgerStorage) SaveLedger(ledger *LedgerData, syncRunID int64) erro
 }
 
 type richTestItem struct {
-	name, desc, sku, cat string
-	price, qty           float64
+	name, sku, cat string
+	price, qty     float64
 }
 
-func (r richTestItem) GetName() string        { return r.name }
-func (r richTestItem) GetPrice() float64      { return r.price }
-func (r richTestItem) GetQuantity() float64   { return r.qty }
-func (r richTestItem) GetUnitPrice() float64  { return r.price / r.qty }
-func (r richTestItem) GetDescription() string { return r.desc }
-func (r richTestItem) GetSKU() string         { return r.sku }
-func (r richTestItem) GetCategory() string    { return r.cat }
+func (r richTestItem) GetName() string       { return r.name }
+func (r richTestItem) GetPrice() float64     { return r.price }
+func (r richTestItem) GetQuantity() float64  { return r.qty }
+func (r richTestItem) GetUnitPrice() float64 { return r.price / r.qty }
+func (r richTestItem) GetSKU() string        { return r.sku }
+func (r richTestItem) GetCategory() string   { return r.cat }
 
 type refundErrorOrder struct {
 	walmartTestOrder
@@ -149,7 +148,6 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	// refundOrderView accessors
 	rich := richTestItem{
 		name:  "Coffee",
-		desc:  "Ground roast",
 		sku:   "SKU-9",
 		cat:   "Grocery",
 		price: 10.00,
@@ -169,7 +167,6 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	assert.InDelta(t, 12.00, item.GetPrice(), 0.001)
 	assert.Equal(t, 2.0, item.GetQuantity())
 	assert.InDelta(t, 6.00, item.GetUnitPrice(), 0.001)
-	assert.Equal(t, "Ground roast", item.GetDescription())
 	assert.Equal(t, "SKU-9", item.GetSKU())
 	assert.Equal(t, "Grocery", item.GetCategory())
 
@@ -179,7 +176,6 @@ func TestWalmartHandler_RefundViewsAndEdgeCases(t *testing.T) {
 	assert.Equal(t, "Walmart refund", emptyScaled[0].GetName())
 	assert.Equal(t, 1.0, emptyScaled[0].GetQuantity())
 	assert.Equal(t, 7.50, emptyScaled[0].GetUnitPrice())
-	assert.Equal(t, "", emptyScaled[0].GetDescription())
 	assert.Equal(t, "", emptyScaled[0].GetSKU())
 	assert.Equal(t, "", emptyScaled[0].GetCategory())
 

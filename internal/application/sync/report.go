@@ -84,6 +84,7 @@ type FormattedItemReport struct {
 	Name              string  `json:"name"`
 	Price             float64 `json:"price"`
 	Quantity          int     `json:"quantity"`
+	SKU               string  `json:"sku,omitempty"`
 	Source            string  `json:"source,omitempty"`
 	CacheSource       string  `json:"cache_source,omitempty"`
 	Confidence        float64 `json:"confidence,omitempty"`
@@ -134,6 +135,7 @@ func FormatOrderReport(r OrderReport, defaultThreshold float64, formatReason fun
 				Name:              it.Name,
 				Price:             it.Price,
 				Quantity:          it.Quantity,
+				SKU:               it.SKU,
 				Source:            it.Source,
 				CacheSource:       it.CacheSource,
 				Confidence:        it.Confidence,
@@ -203,6 +205,7 @@ type ItemReport struct {
 	Name              string
 	Price             float64
 	Quantity          int
+	SKU               string
 	Source            string
 	CacheSource       string
 	Confidence        float64
@@ -476,6 +479,7 @@ func buildReconciledRecordReport(
 					Name:     it.Name,
 					Price:    it.TotalPrice,
 					Quantity: qty,
+					SKU:      it.SKU,
 				})
 			}
 			splits = append(splits, SplitReport{
@@ -518,6 +522,7 @@ func buildSplitReports(
 			Name:     item.Name,
 			Price:    item.Price,
 			Quantity: item.Quantity,
+			SKU:      item.SKU,
 		}
 		if ir.Quantity <= 0 {
 			ir.Quantity = 1

@@ -70,6 +70,7 @@ func toCategorizerItems(order providers.Order) []categorizer.Item {
 			Name:             orderItem.GetName(),
 			Price:            orderItem.GetPrice(),
 			Quantity:         int(orderItem.GetQuantity()),
+			SKU:              strings.TrimSpace(orderItem.GetSKU()),
 			RetailerCategory: orderItem.GetCategory(),
 			Provider:         providerName,
 		}

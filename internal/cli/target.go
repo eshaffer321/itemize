@@ -237,6 +237,7 @@ type TargetItemRow struct {
 	Name     string  `json:"name"`
 	Quantity float64 `json:"quantity"`
 	Price    float64 `json:"price"`
+	SKU      string  `json:"sku,omitempty"`
 	Category string  `json:"target_category,omitempty"`
 }
 
@@ -260,6 +261,7 @@ func PrintTargetOrders(w io.Writer, orders []providers.Order) error {
 				Name:     item.GetName(),
 				Quantity: item.GetQuantity(),
 				Price:    item.GetPrice(),
+				SKU:      item.GetSKU(),
 				Category: item.GetCategory(),
 			})
 		}

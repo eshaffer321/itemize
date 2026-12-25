@@ -1748,13 +1748,12 @@ type integrationOrderItem struct {
 	price float64
 }
 
-func (i integrationOrderItem) GetName() string        { return i.name }
-func (i integrationOrderItem) GetPrice() float64      { return i.price }
-func (i integrationOrderItem) GetQuantity() float64   { return 1 }
-func (i integrationOrderItem) GetUnitPrice() float64  { return i.price }
-func (i integrationOrderItem) GetDescription() string { return "" }
-func (i integrationOrderItem) GetSKU() string         { return "" }
-func (i integrationOrderItem) GetCategory() string    { return "" }
+func (i integrationOrderItem) GetName() string       { return i.name }
+func (i integrationOrderItem) GetPrice() float64     { return i.price }
+func (i integrationOrderItem) GetQuantity() float64  { return 1 }
+func (i integrationOrderItem) GetUnitPrice() float64 { return i.price }
+func (i integrationOrderItem) GetSKU() string        { return "" }
+func (i integrationOrderItem) GetCategory() string   { return "" }
 
 type integrationOrder struct {
 	id    string

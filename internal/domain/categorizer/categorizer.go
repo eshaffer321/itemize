@@ -13,6 +13,7 @@ type Item struct {
 	Name             string  `json:"name"`
 	Price            float64 `json:"price"`
 	Quantity         int     `json:"quantity,omitempty"`
+	SKU              string  `json:"sku,omitempty"`
 	RetailerCategory string  `json:"retailer_category,omitempty"`
 	Provider         string  `json:"provider,omitempty"`
 }

@@ -192,4 +192,29 @@ func TestItemsHandler_Search(t *testing.T) {
 		assert.Equal(t, "milk", response.Query)
 		assert.Equal(t, 1, response.Count)
 	})
+
+	t.Run("matches and returns item SKU", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		repo.AddRecord(&storage.ProcessingRecord{
+			OrderID:   "ORDER-SKU",
+			Provider:  "amazon",
+			OrderDate: time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
+			Items: []storage.OrderItem{
+				{Name: "USB-C Cable", TotalPrice: 19.99, SKU: "B0EXAMPLE1", Category: "Electronics"},
+			},
+		})
+		handler := handlers.NewItemsHandler(repo)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/items/search?q=b0example1", nil)
+		rec := httptest.NewRecorder()
+		handler.Search(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code)
+		var response dto.ItemSearchResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
+		require.Len(t, response.Items, 1)
+		assert.Equal(t, "ORDER-SKU", response.Items[0].OrderID)
+		assert.Equal(t, "USB-C Cable", response.Items[0].ItemName)
+		assert.Equal(t, "B0EXAMPLE1", response.Items[0].SKU)
+	})
 }

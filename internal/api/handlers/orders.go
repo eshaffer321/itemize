@@ -166,6 +166,7 @@ func toItemResponse(item storage.OrderItem) dto.ItemResponse {
 		Quantity:    item.Quantity,
 		UnitPrice:   item.UnitPrice,
 		TotalPrice:  item.TotalPrice,
+		SKU:         item.SKU,
 		Category:    item.Category,
 		CategoryID:  item.CategoryID,
 		Source:      item.Source,

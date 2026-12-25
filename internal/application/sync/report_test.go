@@ -303,7 +303,7 @@ func TestBuildReconciledRecordReport_ResolvesCategoryNameFromMonarchList(t *test
 				CategoryID: "cat_groc",
 				Amount:     -35.00,
 				Notes:      "Groceries:\n- Milk $35.00",
-				Items:      []storage.OrderItem{{Name: "Milk", TotalPrice: 35.00, Quantity: 0}},
+				Items:      []storage.OrderItem{{Name: "Milk", SKU: "MILK-001", TotalPrice: 35.00, Quantity: 0}},
 			},
 			{
 				CategoryID: "cat_home",
@@ -322,8 +322,17 @@ func TestBuildReconciledRecordReport_ResolvesCategoryNameFromMonarchList(t *test
 	assert.Equal(t, "Groceries", rep.Splits[0].CategoryName)
 	require.Len(t, rep.Splits[0].Items, 1)
 	assert.Equal(t, 1, rep.Splits[0].Items[0].Quantity)
+	assert.Equal(t, "MILK-001", rep.Splits[0].Items[0].SKU)
 	assert.Equal(t, "Home Spending", rep.Splits[1].CategoryName)
 	assert.Equal(t, 2, rep.Splits[1].Items[0].Quantity)
+	assert.Empty(t, rep.Splits[1].Items[0].SKU)
+
+	formatted := FormatOrderReport(rep, 0, nil)
+	require.Len(t, formatted.Splits, 2)
+	require.Len(t, formatted.Splits[0].Items, 1)
+	assert.Equal(t, "MILK-001", formatted.Splits[0].Items[0].SKU)
+	require.Len(t, formatted.Splits[1].Items, 1)
+	assert.Empty(t, formatted.Splits[1].Items[0].SKU)
 
 	// Single-category reconciled record without live tx falls back to record fields.
 	single := buildReconciledRecordReport(order, &storage.ProcessingRecord{
@@ -531,8 +540,8 @@ func TestBuildOrderReportAt_MixedAndAllUnassignedNotesOnlyLabel(t *testing.T) {
 			Transaction:  &monarch.Transaction{ID: "tx-unpriced", Amount: -125.00},
 			MonarchNotes: "Groceries:\n- Kirkland Coffee\n\nElectronics:\n- Wi-Fi Router\n\nOrder #ONL-2",
 			CategorizedItems: []categorizer.Item{
-				{Name: "Kirkland Coffee", Price: 0, Quantity: 1},
-				{Name: "Wi-Fi Router", Price: 0, Quantity: 1},
+				{Name: "Kirkland Coffee", Price: 0, Quantity: 1, SKU: "1553261"},
+				{Name: "Wi-Fi Router", Price: 0, Quantity: 1, SKU: "9988776"},
 			},
 			Categorizations: []categorizer.ItemCategorization{
 				{ItemName: "Kirkland Coffee", CategoryID: "cat-groc", CategoryName: "Groceries", Source: categorizer.SourceLLM, Confidence: 0.95},
@@ -544,10 +553,16 @@ func TestBuildOrderReportAt_MixedAndAllUnassignedNotesOnlyLabel(t *testing.T) {
 		assert.Equal(t, "", rep.Splits[0].CategoryID)
 		assert.Equal(t, "Mixed (no item prices)", rep.Splits[0].CategoryName)
 		assert.Equal(t, -125.00, rep.Splits[0].Amount)
+		require.Len(t, rep.Splits[0].Items, 2)
+		assert.Equal(t, "1553261", rep.Splits[0].Items[0].SKU)
+		assert.Equal(t, "9988776", rep.Splits[0].Items[1].SKU)
 
 		formatted := FormatOrderReport(rep, LowConfidenceThreshold, nil)
 		require.Len(t, formatted.Splits, 1)
 		assert.Equal(t, "Mixed (no item prices)", formatted.Splits[0].CategoryName)
+		require.Len(t, formatted.Splits[0].Items, 2)
+		assert.Equal(t, "1553261", formatted.Splits[0].Items[0].SKU)
+		assert.Equal(t, "9988776", formatted.Splits[0].Items[1].SKU)
 	})
 
 	t.Run("whitespace-padded category IDs are trimmed before classifying notes-only labels", func(t *testing.T) {

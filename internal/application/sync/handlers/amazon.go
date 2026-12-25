@@ -771,9 +771,14 @@ type allocatedAmazonOrder struct {
 func (a *allocatedAmazonOrder) GetItems() []providers.OrderItem {
 	items := make([]providers.OrderItem, len(a.allocations))
 	for i, alloc := range a.allocations {
+		sku := ""
+		if i < len(a.baseItems) && a.baseItems[i] != nil {
+			sku = a.baseItems[i].GetSKU()
+		}
 		items[i] = &allocatedItem{
 			name:  alloc.Name,
 			price: alloc.AllocatedCost,
+			sku:   sku,
 		}
 	}
 	return items
@@ -796,15 +801,15 @@ func (a *allocatedAmazonOrder) GetOrderReference() string {
 type allocatedItem struct {
 	name  string
 	price float64
+	sku   string
 }
 
-func (i *allocatedItem) GetName() string        { return i.name }
-func (i *allocatedItem) GetPrice() float64      { return i.price }
-func (i *allocatedItem) GetQuantity() float64   { return 1 }
-func (i *allocatedItem) GetUnitPrice() float64  { return i.price }
-func (i *allocatedItem) GetDescription() string { return "" }
-func (i *allocatedItem) GetSKU() string         { return "" }
-func (i *allocatedItem) GetCategory() string    { return "" }
+func (i *allocatedItem) GetName() string       { return i.name }
+func (i *allocatedItem) GetPrice() float64     { return i.price }
+func (i *allocatedItem) GetQuantity() float64  { return 1 }
+func (i *allocatedItem) GetUnitPrice() float64 { return i.price }
+func (i *allocatedItem) GetSKU() string        { return i.sku }
+func (i *allocatedItem) GetCategory() string   { return "" }
 
 // AsAmazonOrder converts a providers.Order to AmazonOrder if possible
 func AsAmazonOrder(order providers.Order) (AmazonOrder, bool) {

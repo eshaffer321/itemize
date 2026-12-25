@@ -80,13 +80,12 @@ type walmartTestItem struct {
 	quantity float64
 }
 
-func (m *walmartTestItem) GetName() string        { return m.name }
-func (m *walmartTestItem) GetPrice() float64      { return m.price }
-func (m *walmartTestItem) GetQuantity() float64   { return m.quantity }
-func (m *walmartTestItem) GetUnitPrice() float64  { return m.price / m.quantity }
-func (m *walmartTestItem) GetDescription() string { return "" }
-func (m *walmartTestItem) GetSKU() string         { return "" }
-func (m *walmartTestItem) GetCategory() string    { return "" }
+func (m *walmartTestItem) GetName() string       { return m.name }
+func (m *walmartTestItem) GetPrice() float64     { return m.price }
+func (m *walmartTestItem) GetQuantity() float64  { return m.quantity }
+func (m *walmartTestItem) GetUnitPrice() float64 { return m.price / m.quantity }
+func (m *walmartTestItem) GetSKU() string        { return "" }
+func (m *walmartTestItem) GetCategory() string   { return "" }
 
 // walmartTestSplitter implements CategorySplitter
 type walmartTestSplitter struct {

@@ -61,15 +61,15 @@ type mockOrderItem struct {
 	name     string
 	price    float64
 	quantity float64
+	sku      string
 }
 
-func (m *mockOrderItem) GetName() string        { return m.name }
-func (m *mockOrderItem) GetPrice() float64      { return m.price }
-func (m *mockOrderItem) GetQuantity() float64   { return m.quantity }
-func (m *mockOrderItem) GetUnitPrice() float64  { return m.price / m.quantity }
-func (m *mockOrderItem) GetDescription() string { return "" }
-func (m *mockOrderItem) GetSKU() string         { return "" }
-func (m *mockOrderItem) GetCategory() string    { return "" }
+func (m *mockOrderItem) GetName() string       { return m.name }
+func (m *mockOrderItem) GetPrice() float64     { return m.price }
+func (m *mockOrderItem) GetQuantity() float64  { return m.quantity }
+func (m *mockOrderItem) GetUnitPrice() float64 { return m.price / m.quantity }
+func (m *mockOrderItem) GetSKU() string        { return m.sku }
+func (m *mockOrderItem) GetCategory() string   { return "" }
 
 // mockCategorizer implements splitter.Categorizer for testing
 type mockCategorizer struct {
@@ -782,4 +782,29 @@ func TestMonarchAdapter_GetHouseholdRetryAndNilGuard(t *testing.T) {
 	calls, err := store.GetAPICallsByOrderID("ORDER-HH")
 	require.NoError(t, err)
 	assert.Empty(t, calls, "Household.Get uses provider_fetch_logs rather than api_calls")
+}
+
+func TestConvertOrderItemsAndSplitsPreserveSKU(t *testing.T) {
+	items := convertOrderItems([]providers.OrderItem{
+		&mockOrderItem{name: "Kirkland Coffee", price: 15.99, quantity: 1, sku: " 1553261 "},
+	})
+	require.Len(t, items, 1)
+	assert.Equal(t, "1553261", items[0].SKU)
+
+	splits := convertSplitsWithDetails(
+		[]*monarch.TransactionSplit{
+			{CategoryID: "cat-groc", Amount: -15.99, Notes: "Groceries:\n- Kirkland Coffee $15.99"},
+		},
+		&handlers.ProcessResult{
+			CategorizedItems: []categorizer.Item{
+				{Name: "Kirkland Coffee", Price: 15.99, Quantity: 1, SKU: " 1553261 "},
+			},
+			Categorizations: []categorizer.ItemCategorization{
+				{ItemName: "Kirkland Coffee", CategoryID: "cat-groc", CategoryName: "Groceries"},
+			},
+		},
+	)
+	require.Len(t, splits, 1)
+	require.Len(t, splits[0].Items, 1)
+	assert.Equal(t, "1553261", splits[0].Items[0].SKU)
 }

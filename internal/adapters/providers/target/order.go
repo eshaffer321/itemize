@@ -75,13 +75,12 @@ type OrderItem struct {
 	category  string
 }
 
-func (i *OrderItem) GetName() string        { return i.name }
-func (i *OrderItem) GetPrice() float64      { return i.price }
-func (i *OrderItem) GetQuantity() float64   { return i.quantity }
-func (i *OrderItem) GetUnitPrice() float64  { return i.unitPrice }
-func (i *OrderItem) GetDescription() string { return i.name }
-func (i *OrderItem) GetSKU() string         { return i.sku }
-func (i *OrderItem) GetCategory() string    { return i.category }
+func (i *OrderItem) GetName() string       { return i.name }
+func (i *OrderItem) GetPrice() float64     { return i.price }
+func (i *OrderItem) GetQuantity() float64  { return i.quantity }
+func (i *OrderItem) GetUnitPrice() float64 { return i.unitPrice }
+func (i *OrderItem) GetSKU() string        { return i.sku }
+func (i *OrderItem) GetCategory() string   { return i.category }
 
 // convertStore turns an in-store receipt into an Order. The total is what the cards were charged:
 // a gift card or a discount taken after the total (e.g. bringing your own bag) makes the card charge

@@ -325,14 +325,9 @@ func (i *OrderItem) GetUnitPrice() float64 {
 	return i.parsedItem.Price
 }
 
-// GetDescription returns the item description (same as name for Amazon)
-func (i *OrderItem) GetDescription() string {
-	return i.parsedItem.Name
-}
-
-// GetSKU returns the SKU (not available from CLI output)
+// GetSKU returns the item's Amazon ASIN when available.
 func (i *OrderItem) GetSKU() string {
-	return ""
+	return i.parsedItem.SKU
 }
 
 // GetCategory returns the item category (not available from CLI output)

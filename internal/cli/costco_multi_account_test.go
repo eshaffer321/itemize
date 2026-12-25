@@ -81,13 +81,12 @@ type stubCostcoSyncItem struct {
 	price float64
 }
 
-func (i stubCostcoSyncItem) GetName() string        { return i.name }
-func (i stubCostcoSyncItem) GetPrice() float64      { return i.price }
-func (i stubCostcoSyncItem) GetQuantity() float64   { return 1 }
-func (i stubCostcoSyncItem) GetUnitPrice() float64  { return i.price }
-func (i stubCostcoSyncItem) GetDescription() string { return i.name }
-func (i stubCostcoSyncItem) GetSKU() string         { return "SKU-1" }
-func (i stubCostcoSyncItem) GetCategory() string    { return "" }
+func (i stubCostcoSyncItem) GetName() string       { return i.name }
+func (i stubCostcoSyncItem) GetPrice() float64     { return i.price }
+func (i stubCostcoSyncItem) GetQuantity() float64  { return 1 }
+func (i stubCostcoSyncItem) GetUnitPrice() float64 { return i.price }
+func (i stubCostcoSyncItem) GetSKU() string        { return "SKU-1" }
+func (i stubCostcoSyncItem) GetCategory() string   { return "" }
 
 type stubCostcoOrderProvider struct {
 	orders []providers.Order
