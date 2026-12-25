@@ -105,7 +105,7 @@ Sync Flags:
   -order-id string Process only this specific order ID (single-provider commands only)
   -account string  Account name (amazon, target, and costco)
   -cookie-file string
-                  Explicit Amazon cookie file (amazon only)
+                  Explicit cookie file (amazon and homedepot)
   -list-accounts   List saved accounts and exit (amazon and costco)
 
 Advanced Amazon Authentication:
