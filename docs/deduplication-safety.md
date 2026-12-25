@@ -227,7 +227,7 @@ if tmpdir="$(mktemp -d)"; then
   rm -rf "$tmpdir"
 fi
 ```
-> If `itemize` is installed on your `PATH`, replace `"$bin"` with `itemize`. If your normal setup relies on `config.yaml` rather than environment variables (`MONARCH_COOKIE` and your LLM backend), copy `config.yaml` into `$tmpdir` and point `storage.database_path` at `$tmpdir/test.db` before running. Transactions that Monarch returns with `HasSplits: true` are skipped by Layer 2.
+> If `itemize` is installed on your `PATH`, replace `"$bin"` with `itemize`. If your setup uses `config.yaml` (either `./config.yaml` or `~/.itemize/config.yaml`), copy it into `$tmpdir` and point `storage.database_path` at `$tmpdir/test.db` before running — an explicit `storage.database_path` in `~/.itemize/config.yaml` overrides `MONARCH_DB_PATH`. Transactions that Monarch returns with `HasSplits: true` are skipped by Layer 2.
 
 ### Test 3: Force Flag
 ```bash
