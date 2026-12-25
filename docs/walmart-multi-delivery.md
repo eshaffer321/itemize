@@ -1,278 +1,86 @@
-# Walmart Multi-Delivery Order Handling
-
-**Status:** Design Approved - Implementation Ready
-**Last Updated:** October 24, 2025
-**Reviewer Feedback:** ⭐⭐⭐⭐½ (4.5/5) - Incorporated all critical and important fixes
-
-## Problem
-
-Walmart splits large orders into multiple deliveries with separate bank charges:
-- Order API shows single total (e.g., $126.98)
-- Bank shows multiple charges (e.g., $118.67 + $8.31)
-- Monarch has multiple transactions
-- Our matcher looks for single transaction matching order total → fails
-
-**Frequency:** 2-3 times per week (high priority issue)
-
-## Solution: Use Order Ledger API
-
-The walmart-client-go library has `GetOrderLedger()` which provides actual charge breakdown.
-
-## Design Review - Key Changes
-
-Based on independent code review, the following critical improvements were incorporated:
-
-### Critical Fix #1: Matcher Configuration Consistency
-**Problem:** Creating new matcher instances per order wastes resources and makes config harder to manage.
-**Solution:** Add matcher as reusable component in Orchestrator struct.
-
-### Critical Fix #2: Database Schema for Multi-Delivery Tracking
-**Problem:** No audit trail for which transactions were consolidated.
-**Solution:** Add `multi_delivery_data` JSON column to track original transaction IDs and charge amounts.
-
-### Critical Fix #3: Floating-Point Sum Validation
-**Problem:** Direct equality check fails due to floating-point arithmetic.
-**Solution:** Use tolerance-based comparison when validating charge sum.
-
-### Important Fix #4: Extract Shared Categorization Logic
-**Problem:** Code duplication between single and multi-delivery flows.
-**Solution:** Extract `categorizeAndApplySplits()` helper method.
-
-### Important Fix #5: Partial Consolidation Failure Handling
-**Problem:** No recovery if update succeeds but delete fails.
-**Solution (as built, #217):** The handler stops with an error naming the undeleted transactions, before categorizing, so the merged transaction keeps its merge note. The orchestrator stores the merged transaction's ID and the undeleted IDs, with each one's amount, with the failed order (`multi_delivery_data`, `unfinished_merge`). The next sync deletes those of them that Monarch still has, by ID, as long as each is still a charge of its recorded amount (one corrected since stops the order for the user to reconcile), then splits the merged transaction, whatever the ledger reports by then (several charges, one, none, refunds only, or an error). While the merge waits for a charge to post, the order's refunds wait with it. Each run holds only its own provider's recorded merges, clears one with nothing left in Monarch, and warns about one whose order is older than its `-days` window. A recorded ID missing from the run's transaction list is looked up in Monarch (which follows a pending one to its posted replacement), and taken as deleted only when Monarch reports it not found. The same record covers a failed update of the first transaction (every other charge is recorded; if the merged transaction lacks both the recorded total and the merge note, itemize assumes the update never landed and matches the order afresh, logging a warning naming recorded charges still in Monarch in case the note was taken off by hand; if it carries the note, the amount was changed since, and the order stops while recorded charges remain) and a split that failed after the merge finished. When nothing is recorded (an older merge, or a reset database), itemize names the transactions that match the merge note's other charges by amount and date, and deletes none of them.
-
-### Important Fix #6: Comprehensive Test Coverage
-**Added test cases for:** Malformed ledger data, sum mismatches, user manual edits, duplicate match prevention.
-
-## How It Works
-
-```go
-ledger, err := client.GetOrderLedger(orderID)
-// ledger.PaymentMethods[0].FinalCharges = [118.67, 8.31]
-// ledger.PaymentMethods[0].TotalCharged = 126.98
-```
-
-### Detection
-
-```go
-func isMultiDeliveryOrder(client *walmartclient.WalmartClient, orderID string) (bool, []float64, error) {
-    ledger, err := client.GetOrderLedger(orderID)
-    if err != nil {
-        return false, nil, err
-    }
-
-    if len(ledger.PaymentMethods) == 0 {
-        return false, nil, nil
-    }
-
-    charges := ledger.PaymentMethods[0].FinalCharges
-    return len(charges) > 1, charges, nil
-}
-```
-
-### Proposed Approaches
-
-#### Option 1: Consolidate Transactions (Recommended)
-
-**Steps:**
-1. Detect multi-delivery via `GetOrderLedger()`
-2. Find all Monarch transactions matching charge amounts
-3. Update first transaction:
-   - Set amount to total order amount
-   - Add transaction splits normally
-   - Add note: "Multi-delivery order (2 charges: $118.67, $8.31)"
-4. Delete other transaction(s)
-
-**Pros:**
-- Clean - one transaction per order
-- Accurate splitting and categorization
-- Matches user's mental model
-
-**Cons:**
-- Deletes transactions (need to confirm user wants this)
-- More complex logic
-
-#### Option 2: Match Against Total with Note (Simpler)
-
-**Steps:**
-1. Detect multi-delivery
-2. Look for transactions where sum matches total
-3. Consolidate first, then match normally
-4. Add note about multi-delivery
-
-**Pros:**
-- Simpler implementation
-- No transaction deletion
-
-**Cons:**
-- Might not find matches if transactions far apart
-- Less accurate
-
-#### Option 3: Skip Multi-Delivery Orders
-
-**Steps:**
-1. Detect multi-delivery
-2. Log warning and skip processing
-3. User manually handles these
-
-**Pros:**
-- Safest - no changes
-- Simple
-
-**Cons:**
-- Doesn't solve the problem
-- High frequency means manual work
-
-## Implementation Plan
-
-### Phase 1: Detection (Now)
-
-Add method to Order type:
-
-```go
-// In internal/adapters/providers/walmart/order.go
-
-// GetFinalCharges returns the actual bank charges for this order
-// Returns multiple charges for multi-delivery orders
-func (o *Order) GetFinalCharges() ([]float64, error) {
-    if o.client == nil {
-        return nil, fmt.Errorf("client not available")
-    }
-
-    ledger, err := o.client.GetOrderLedger(o.GetID())
-    if err != nil {
-        return nil, fmt.Errorf("failed to get order ledger: %w", err)
-    }
-
-    if len(ledger.PaymentMethods) == 0 {
-        return nil, fmt.Errorf("no payment methods in ledger")
-    }
-
-    return ledger.PaymentMethods[0].FinalCharges, nil
-}
-
-// IsMultiDelivery checks if order was split into multiple deliveries
-func (o *Order) IsMultiDelivery() (bool, error) {
-    charges, err := o.GetFinalCharges()
-    if err != nil {
-        return false, err
-    }
-    return len(charges) > 1, nil
-}
-```
-
-### Phase 2: Enhanced Matching
-
-Update matcher to handle multi-delivery:
-
-```go
-// In internal/domain/matcher/matcher.go
-
-// For multi-delivery, we need to find MULTIPLE transactions that sum to total
-func (m *Matcher) FindMultiDeliveryMatches(
-    order providers.Order,
-    transactions []*monarch.Transaction,
-    charges []float64,
-) ([]*monarch.Transaction, error) {
-    // Find transactions matching each charge amount
-    // Within date tolerance
-    // Return all matches
-}
-```
-
-### Phase 3: Transaction Consolidation
-
-Add to Monarch client wrapper:
-
-```go
-// In orchestrator or new consolidation module
-
-func (o *Orchestrator) consolidateMultiDeliveryTransactions(
-    ctx context.Context,
-    transactions []*monarch.Transaction,
-    order providers.Order,
-) (*monarch.Transaction, error) {
-    if len(transactions) == 0 {
-        return nil, fmt.Errorf("no transactions to consolidate")
-    }
-
-    // Use first transaction as primary
-    primary := transactions[0]
-
-    // Update amount to order total
-    total := order.GetTotal()
-    params := &monarch.UpdateTransactionParams{
-        Amount: &total,
-        Notes:  getMultiDeliveryNote(transactions),
-    }
-
-    updated, err := o.clients.Monarch.Transactions.Update(ctx, primary.ID, params)
-    if err != nil {
-        return nil, err
-    }
-
-    // Delete other transactions
-    for i := 1; i < len(transactions); i++ {
-        err := o.clients.Monarch.Transactions.Delete(ctx, transactions[i].ID)
-        if err != nil {
-            o.logger.Warn("failed to delete extra transaction",
-                "transaction_id", transactions[i].ID,
-                "error", err)
-        }
-    }
-
-    return updated, nil
-}
-
-func getMultiDeliveryNote(txns []*monarch.Transaction) string {
-    charges := make([]string, len(txns))
-    for i, txn := range txns {
-        charges[i] = fmt.Sprintf("$%.2f", math.Abs(txn.Amount))
-    }
-    return fmt.Sprintf("Multi-delivery order (%d charges: %s)",
-        len(txns),
-        strings.Join(charges, ", "))
-}
-```
-
-## Testing Strategy
-
-1. **Unit tests:** Multi-delivery detection
-2. **Integration test:** Call GetOrderLedger with known multi-delivery order
-3. **Manual test:** Dry-run on order 200013779923758
-4. **Validation:** Confirm charges match expected [118.67, 8.31]
-
-## Next Steps
-
-1. ✅ Understand walmart-client-go ledger API (DONE)
-2. ⏳ Test GetOrderLedger with real data (blocked by rate limit)
-3. ⬜ Decide on approach (consolidate vs note vs skip)
-4. ⬜ Implement detection methods
-5. ⬜ Implement enhanced matching
-6. ⬜ Implement consolidation (if chosen)
-7. ⬜ Test with dry-run
-8. ⬜ Run on real data
-
-## Rate Limit Considerations
-
-Walmart's ledger endpoint seems rate-limited. We should:
-- Cache ledger data per order
-- Only call when needed (multi-delivery suspected)
-- Add rate limiting delays between calls
-- Handle 429 errors gracefully
-
-## Questions for User
-
-1. **Which approach do you prefer?**
-   - A: Consolidate transactions (delete extras, update one)
-   - B: Match against sum and add note
-   - C: Something else?
-
-2. **Transaction deletion:**
-   - Are you OK with deleting the "extra" transactions after consolidating?
-   - Or would you prefer to keep them marked somehow?
-
-3. **Testing:**
-   - Want to wait for rate limit and test with real order 200013779923758?
-   - Or proceed with implementation based on code understanding?
+# Walmart Multi-Delivery & Ledger Handling
+
+[Back to Docs Index](README.md) · [Walmart Setup](providers.md#walmart) · [Deduplication Safety](deduplication-safety.md)
+
+Walmart orders can show a single grand total (plus driver tip) in the order API while posting multiple separate bank charges across deliveries, mixing credit-card and gift-card tenders, or grouping charges differently in the bank feed. `itemize` uses Walmart's order ledger API (`GetOrderLedger`) to resolve actual card charges, consolidate multi-charge Monarch transactions safely, and recover if a merge stops partway through.
+
+## Key Components
+
+| Responsibility | Location |
+|---|---|
+| Purchase history group collapsing & order fetch | `internal/adapters/providers/walmart/provider.go` (`FetchOrders`, `collapseOrderSummaries`) |
+| Order total (+ tip), ledger caching, card charge & refund extraction | `internal/adapters/providers/walmart/order.go` (`GetTotal`, `GetFinalCharges`, `GetRefundCharges`, `GetRefundItems`, `IsMultiDelivery`) |
+| Walmart routing, single-charge & ledger-amount handling, splits | `internal/application/sync/handlers/walmart.go` (`WalmartHandler.ProcessOrder`, `categorizeAndApplySplits`) |
+| Multi-delivery matching, aggregate fallback & unfinished-merge completion | `internal/application/sync/handlers/walmart_multi_delivery.go` (`processMultiDeliveryOrder`, `processMultiDeliveryAggregateFallback`, `finishRecordedMerge`) |
+| Per-charge & aggregate-subset matching | `internal/domain/matcher/multi.go` (`FindMultipleMatches`), `internal/domain/matcher/subset.go` (`FindSubsetByTotal`) |
+| Shared merge guardrails, merge note & unrecorded-merge checks | `internal/application/sync/handlers/merge.go` (`mergeCharges`, `MergeNote`, `recordedMerge`, `checkUnrecordedMerge`, `UnfinishedMergeError`) |
+| Monarch consolidation writes, tag preservation & snapshots | `internal/application/sync/consolidator.go` (`Consolidator.ConsolidateTransactions`) |
+| Unfinished-merge persistence, holds & split recovery | `internal/application/sync/unfinished_merge.go`, `claims.go` (`holdUnfinishedMerges`), `split_recovery.go` (`findStartedSplit`), `internal/infrastructure/storage/models.go` (`MultiDeliveryInfo`) |
+| Ledger persistence to SQLite | `internal/application/sync/handlers/walmart_ledger.go` (`saveLedgerIfAvailable`) |
+| Inline & standalone Walmart refunds | `internal/application/sync/handlers/walmart_refunds.go` |
+
+## Ledger Charge Extraction
+
+- **Order fetch (`Provider.FetchOrders`):** `collapseOrderSummaries` merges multiple `OrderGroups` entries sharing the same `OrderID` (split-fulfillment groups such as store delivery plus shipping) and skips active (`IsActive`) orders before fetching details via `GetOrderWithGroup`.
+- **Order total (`Order.GetTotal`):** Sums `GrandTotal` and `DriverTip` when present.
+- **Card charges (`Order.GetFinalCharges`):** Fetches `OrderLedger` via `client.GetOrderLedger(ctx, orderID)`, caches it on the `Order` instance (`ledgerCache`), and retries transient network timeouts once (unless `ctx` is canceled):
+  - Iterates every entry in `ledger.PaymentMethods` and keeps only positive `FinalCharges` on `CREDITCARD` payment methods. Gift cards and store credit do not appear in bank feeds and are skipped.
+  - Negative `CREDITCARD` entries represent refunds and are exposed separately via `Order.GetRefundCharges()` (paired with `Order.GetRefundItems()`).
+  - If `ledger.PaymentMethods` is empty: completed `IN_STORE` receipts with a single `CREDITCARD` payment method fall back to `Order.GetTotal()` (`inStoreCreditCardCharge`); all other orders return `ErrPaymentPending`, which the handler skips with `SkipReasonNotCharged` (`"not yet charged"`) unless refunds are present.
+  - If no positive credit-card charges exist (for example, fully refunded or paid entirely with gift cards), `GetFinalCharges` returns `ErrNoPositiveCharges`. When refund charges are present, the handler runs `processRefundOnlyOrder`; otherwise it falls back to `processWithOrderTotal`.
+  - Any other ledger error logs a warning and falls back to matching against `Order.GetTotal()`.
+
+## Order Routing & Matching
+
+`WalmartHandler.ProcessOrder` checks for a recorded unfinished merge first (`recordedMerge(recordedMergeFrom(ctx), ...)`), before inspecting current ledger routing, so a ledger change or error cannot overwrite an unfinished-merge record. Otherwise it routes by the number of positive credit-card charges:
+
+- **Single charge (`len == 1`):** `processSingleChargeOrder` compares the ledger charge against `Order.GetTotal()`. If they differ by more than `$0.01` (such as partial gift-card payment), `processWithLedgerAmount` matches Monarch by the bank charge while still categorizing the full order's items; otherwise `processWithOrderTotal` matches by `Order.GetTotal()`.
+- **Multiple charges (`len > 1`, `processMultiDeliveryOrder`):**
+  1. **Per-charge exact match:** `Matcher.FindMultipleMatches` looks for a distinct unused negative (purchase) Monarch transaction for each charge within the matcher's tolerances (`±$0.01`, `±5 days` from order date by default) and validates that the matched sum equals the sum of requested charges within `AmountTolerance` (validating against requested charges rather than `Order.GetTotal()` so partial gift-card orders succeed).
+  2. **Aggregate fallback (`processMultiDeliveryAggregateFallback`):** When Monarch or the bank posts the order's charges combined into one transaction or grouped differently from Walmart's ledger, the handler sums the positive ledger charges and calls `Matcher.FindSubsetByTotal`. Subset search considers up to the 20 purchase transactions closest to the order date in the asymmetric window `[orderDate - 2d, orderDate + 10d]`, preferring the smallest amount difference and then the fewest transactions:
+     - **Single aggregate match (`len == 1`):** Runs `checkUnrecordedMerge` first (see below), then claims and categorizes/splits directly with no consolidation.
+     - **Multiple aggregate matches (`len > 1`):** Runs the same pre-consolidation gates, consolidates to the summed ledger charges, then categorizes/splits.
+     - **No complete match:** Skips the order without claiming transactions, recording `"<found> of <expected> charges in Monarch; waiting for the rest"` (`FormatPartialChargesSkipReason`) when some charges matched, or `"could not find all transactions: expected N, found 0"` when none matched.
+
+## Consolidation Safety Gates & Flow
+
+Both the per-charge path and the multi-transaction aggregate fallback enforce the same gates before mutating Monarch:
+
+1. **Pending hold:** If any matched transaction has `Pending: true`, the handler skips with `SkipReasonAwaitingPosting` (`"waiting for all charges to post before merging"`) without adding any transaction to `usedTxnIDs`.
+2. **Already-split guard:** `skipIfAlreadySplit` (`internal/application/sync/handlers/already_split.go`) runs right after matching and before claiming, review, consolidation, or writes. It cannot be bypassed with `-force`.
+3. **Pre-consolidation review:** When `-interactive` or `-review-low` is active, `reviewBeforeConsolidation` previews the proposed splits and waits for approval before any Monarch transaction is updated or deleted. Skipping releases claimed IDs.
+4. **Transaction consolidation (`Consolidator.ConsolidateTransactions`, called via `handlers.mergeCharges`):**
+   - Uses the first matched transaction as the primary and `transactions[1:]` as extras.
+   - On live runs, captures a `consolidated_primary` snapshot in SQLite before updating primary.
+   - Updates primary to the target total (`Order.GetTotal()` on the per-charge path, the summed ledger charges on the multi-transaction aggregate fallback, or the already-merged amount when finishing a recorded merge), matching primary's sign, and writes the merge note from `handlers.MergeNote`:
+     ```text
+     Multi-delivery order (2 charges: $75.00, $25.00)
+     ```
+     If primary already carries the target total and a merge note (for example, after a prior update HTTP timeout), the original merge note is preserved. Transient Monarch errors retry once (`maxAttempts = 2`).
+   - Merges tags from all source transactions (`handlers.MergeTags` / `handlers.MergeTagIDs`) and persists any tags from extra transactions onto primary via `Tags.SetTransactionTags` **before** deleting extras.
+   - Deletes each extra transaction via `Transactions.Delete`, refusing to delete any extra with `HasSplits: true`. On live runs, captures a `consolidated_deleted` snapshot only after each deletion succeeds.
+   - `-dry-run` simulates the update and deletes without calling Monarch or saving snapshots.
+5. **Categorization & splits:** `categorizeAndApplySplits` applies the category or splits to the consolidated transaction through `ApplySingleTransaction` or `ApplySplitTransaction`. If this step fails after consolidation finished, the handler returns `failedAfterMerge(consolidatedTxn, err)` so the next sync splits the merged transaction by ID instead of looking for the deleted charges.
+
+## Partial Consolidation Failure & Unfinished-Merge Recovery
+
+Because Monarch has no atomic update-and-delete operation, a merge can update the primary transaction and then fail to delete one or more extra charges (leaving those charges counted twice until deleted), fail with an uncertain update timeout, or fail when applying splits afterward. Recovery (#217) works as follows:
+
+- **Recording unfinished merges:** Every merge goes through `handlers.mergeCharges`. Any update error (recording primary as `Merged` and every other charge as `Undeleted` with its signed amount), any non-empty `FailedDeletions`, or a post-merge split failure (`failedAfterMerge`) returns `*handlers.UnfinishedMergeError` before categorization overwrites the merge note. On live runs, the orchestrator persists it on the failed order in `processing_records.multi_delivery_data` (`unfinished_merge`, `consolidated_transaction_id`, `undeleted_transaction_ids`, `undeleted_amounts`, `merged_total`). `SaveRecord` (`keptMultiDeliveryData`) keeps a stored unfinished merge across subsequent failures, pending records, and dry runs until a live `success`/`provisional` record or a newer unfinished merge replaces it (a live unfinished-merge failure is also permitted to replace a prior success under `-force`).
+- **Per-run holds (`holdUnfinishedMerges`):** At the start of each sync, before matching or inferring pending-to-posted replacements, the orchestrator holds only the current provider's recorded merges (the merged transaction, recorded undeleted charges, and active `order_transactions` rows such as refund credits), leaving transactions already owned by another order to that order:
+  - Any recorded ID missing from the run's fetched transactions is looked up in Monarch (`transactionByID`), following pending-to-posted redirects and holding the posted ID too; only a Monarch not-found counts as deleted.
+  - A recorded merge with nothing left in Monarch is cleared (`ClearUnfinishedMerge`, skipped in `-dry-run`).
+  - A recorded merge whose order is older than the run's `-days` window logs a warning naming the remaining transaction IDs and the command to finish it.
+- **Started-split recovery (`recoverStartedSplit` / `findStartedSplit`):** When a recorded merge has no undeleted charges left and a prior split actually landed in Monarch before returning an error, the next sync verifies that the live splits match what `itemize` logged sending and records the order as synced without re-sending splits (including under `-force`).
+- **Finishing a recorded merge (`withUnfinishedMerge` -> `finishRecordedMerge`):** Runs regardless of what the Walmart ledger currently reports (several charges, one, none, refunds only, or an error):
+  - Waits (`SkipReasonAwaitingPosting`) if any transaction in the set is pending; refunds wait too.
+  - Skips and holds the whole set (with a warning naming possible leftovers) if any transaction already has splits.
+  - Deletes a recorded leftover by ID only while it is unclaimed by another order, still a charge (not a credit), still matches its recorded signed cent amount (`changedCharge`), and the merged transaction carries the recorded total and merge note (`recordedMerge`). A leftover modified since stops the order for manual reconciliation.
+  - If the merged transaction no longer carries the recorded total while leftovers remain: if it still carries this merge's note, the amount changed after the update landed and the order stops with an error (`changedMerge`); if it carries neither the total nor the merge note, `itemize` assumes the update never landed and matches the order afresh while logging a warning naming recorded charges still in Monarch in case the note was removed by hand.
+- **Unrecorded merges (legacy runs or reset database):** When `processMultiDeliveryAggregateFallback` matches a single transaction carrying a valid `MergeNote` whose listed charges sum to its amount, `checkUnrecordedMerge` searches for transactions matching the note's other charges by amount and date. If any match, it reserves the set and stops with an error naming them (or waits if any is pending, or skips if any has splits); it never deletes unrecorded candidates on a guess.
+
+## Refunds, Ledger Storage & Undo
+
+- **Refunds:** After the purchase finishes, `WalmartHandler.ProcessOrder` fetches `GetRefundCharges` and `GetRefundItems` and matches credit transactions via `processRefundCharges` (when `len(refundCharges) == 1` and item-level refund details are available). Refunds are skipped when the purchase was skipped by user review, already split, or awaiting posting (preventing a refund from marking the order `success` and erasing a waiting unfinished merge).
+- **Ledger persistence:** On non-dry-run runs where the order succeeds (or commits its primary purchase) and was not skipped in review, `saveLedgerIfAvailable` persists the cached raw ledger to SQLite (`order_ledgers` and `ledger_charges`).
+- **Undo (`itemize undo`):** Restores splits, category, notes, `needsReview`, owner, and tags on `consolidated_primary` (migrating tags from `consolidated_deleted` snapshots onto primary so user tags are preserved), while leaving the consolidated transaction amount unchanged and warning that deleted charges cannot be recreated via the Monarch API.
