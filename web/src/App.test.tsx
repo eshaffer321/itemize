@@ -77,6 +77,7 @@ describe("App", () => {
       flush();
       expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(container.querySelector("pre")?.textContent).toBe(JSON.stringify(recovered, null, 2));
+      expect(container.querySelector('[role="alert"]')).toBeNull();
     });
   });
 });
