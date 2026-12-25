@@ -45,9 +45,23 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      # Typechecks (tsc) and builds with Vite, same target the release uses.
+      # Runs `npm ci --include=dev` and `npm run build` (`tsc --noEmit && vite build`),
+      # exercising the exact target GoReleaser invokes. Subsequent checks also confirm
+      # built `web/dist/` assets stay excluded from lint, formatting, and tests.
       - name: Build web UI
         run: make web
+
+      - name: Lint web UI
+        run: npm --prefix web run lint
+
+      - name: Check web UI formatting
+        run: npm --prefix web run format:check
+
+      - name: Typecheck web UI
+        run: npm --prefix web run typecheck
+
+      - name: Test web UI
+        run: npm --prefix web test
 
       - name: Audit production dependencies
         run: npm --prefix web audit --omit=dev

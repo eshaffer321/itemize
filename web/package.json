@@ -5,7 +5,11 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "lint": "biome lint --error-on-warnings .",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "test": "vitest run"
   },
   "engines": {
     "node": ">=22.12.0"
@@ -15,9 +19,12 @@
     "solid-js": "^2.0.6"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
     "@solidjs/vite-plugin": "^3.0.1",
     "@types/node": "^26.6.12",
+    "happy-dom": "^21.0.4",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5"
+    "vite": "^8.4.5",
+    "vitest": "^4.1.12"
   }
 }
