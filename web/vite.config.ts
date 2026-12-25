@@ -1,6 +1,6 @@
 import { writeFileSync } from "node:fs";
-import { defineConfig } from "vite";
 import solid from "@solidjs/vite-plugin";
+import { defineConfig } from "vitest/config";
 
 // Vite empties dist/ on every build. dist/.gitkeep is tracked so the Go
 // //go:embed in web/embed.go compiles on a clone that never built the UI.
@@ -16,4 +16,7 @@ const keepPlaceholder = {
 export default defineConfig({
   plugins: [solid(), keepPlaceholder],
   server: { proxy: { "/api": process.env.ITEMIZE_API ?? "http://127.0.0.1:8080" } },
+  test: {
+    environment: "happy-dom",
+  },
 });

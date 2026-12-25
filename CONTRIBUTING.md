@@ -21,7 +21,7 @@ cd itemize
 go build -o itemize ./cmd/itemize/
 ```
 
-The web UI (`web/`, Solid + Vite) is embedded from `web/dist`, which is not committed. A plain `go build` works without Node, and the UI then shows a "not built" page. To include it, install Node 22.12+ and run `make build` (or `make web` to build only the UI). For UI work, run `npm --prefix web ci` once, then `./itemize serve` and `npm --prefix web run dev`; Vite proxies `/api` to `127.0.0.1:8080`.
+The web UI (`web/`, Solid + Vite) is embedded from `web/dist`, which is not committed. A plain `go build` works without Node, and the UI then shows a "not built" page. To include it, install Node 22.12+ and run `make build` (or `make web` to build only the UI). For UI work, run `npm --prefix web ci` once, then `./itemize serve` and `npm --prefix web run dev`; Vite proxies `/api` to `127.0.0.1:8080`. Before opening a UI PR, run `npm --prefix web run lint`, `npm --prefix web run format:check`, `npm --prefix web run typecheck`, and `npm --prefix web test`.
 
 ## Local tools and pre-commit hooks
 
