@@ -2,8 +2,13 @@ import { type DoctorResponse, ErrCodeUnauthorized, type StatusResponse } from ".
 
 const API_TOKEN_STORAGE_KEY = "itemize.apiToken";
 
+// "unread": defer to sessionStorage (initial load / reload).
+// "set":    retain submitted token in memory even if sessionStorage later fails.
+// "cleared": suppress stale sessionStorage reads if removeItem() failed.
+type TokenState = { kind: "unread" } | { kind: "set"; token: string } | { kind: "cleared" };
+
 const tokenListeners = new Set<() => void>();
-let memoryToken: string | null = null;
+let tokenState: TokenState = { kind: "unread" };
 
 export class ApiError extends Error {
   readonly status: number;
@@ -54,8 +59,11 @@ export function subscribeTokenChange(listener: () => void): () => void {
 }
 
 export function getStoredToken(): string | null {
-  if (memoryToken !== null) {
-    return memoryToken;
+  if (tokenState.kind === "set") {
+    return tokenState.token;
+  }
+  if (tokenState.kind === "cleared") {
+    return null;
   }
   let stored: string | null = null;
   try {
@@ -79,27 +87,26 @@ export function setStoredToken(raw: string): TokenValidationResult {
   if (!checked.ok) {
     return checked;
   }
+  tokenState = { kind: "set", token: checked.token };
   try {
-    const storage = globalThis.sessionStorage;
-    if (storage) {
-      storage.setItem(API_TOKEN_STORAGE_KEY, checked.token);
-      memoryToken = null;
-    } else {
-      memoryToken = checked.token;
-    }
+    globalThis.sessionStorage?.setItem(API_TOKEN_STORAGE_KEY, checked.token);
   } catch {
-    memoryToken = checked.token;
+    // Keep the in-memory token active for this tab when sessionStorage write fails.
   }
   notifyTokenChange();
   return checked;
 }
 
 export function clearStoredToken(): void {
-  memoryToken = null;
   try {
-    globalThis.sessionStorage?.removeItem(API_TOKEN_STORAGE_KEY);
+    const storage = globalThis.sessionStorage;
+    if (storage) {
+      storage.removeItem(API_TOKEN_STORAGE_KEY);
+    }
+    tokenState = { kind: "unread" };
   } catch {
-    // Storage unavailable; in-memory fallback is already cleared.
+    // Removal failed: suppress stale sessionStorage reads until a new token is set.
+    tokenState = { kind: "cleared" };
   }
   notifyTokenChange();
 }

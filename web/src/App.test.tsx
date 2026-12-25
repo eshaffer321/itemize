@@ -134,6 +134,7 @@ describe("App", () => {
         JSON.stringify(sampleStatus, null, 2),
       );
       expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).not.toContain("Loading…");
     });
   });
 
@@ -201,6 +202,7 @@ describe("App", () => {
       );
       expect(container.querySelector("form")).toBeNull();
       expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).not.toContain("Loading…");
       expect(findButton(container, "Clear token")).toBeDefined();
     });
     expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(validToken);

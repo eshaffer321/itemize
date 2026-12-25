@@ -149,6 +149,64 @@ describe("token storage and validation", () => {
     expect(getStoredToken()).toBeNull();
     expect(quotaStorage.removeItem).toHaveBeenCalledWith("itemize.apiToken");
   });
+
+  it("retains submitted token in memory if sessionStorage later becomes unreadable", async () => {
+    let readable = true;
+    const flakyStorage = {
+      getItem: vi.fn(() => {
+        if (!readable) {
+          throw new DOMException("blocked", "SecurityError");
+        }
+        return "saved-before-lock";
+      }),
+      setItem: vi.fn(),
+      removeItem: vi.fn(),
+    };
+    vi.stubGlobal("sessionStorage", flakyStorage);
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(setStoredToken("saved-before-lock").ok).toBe(true);
+    readable = false;
+
+    expect(getStoredToken()).toBe("saved-before-lock");
+    await getJSON("/api/status");
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/status", {
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer saved-before-lock",
+      },
+    });
+  });
+
+  it("suppresses stale sessionStorage reads after clearStoredToken when removeItem throws", async () => {
+    let persisted: string | null = "stale-persisted-token";
+    const stubbornStorage = {
+      getItem: vi.fn(() => persisted),
+      setItem: vi.fn((_k: string, v: string) => {
+        persisted = v;
+      }),
+      removeItem: vi.fn(() => {
+        throw new DOMException("blocked", "SecurityError");
+      }),
+    };
+    vi.stubGlobal("sessionStorage", stubbornStorage);
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(getStoredToken()).toBe("stale-persisted-token");
+    clearStoredToken();
+
+    expect(getStoredToken()).toBeNull();
+    await getJSON("/api/status");
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/status", {
+      headers: { Accept: "application/json" },
+    });
+
+    // Submitting a fresh token clears the suppressed state.
+    expect(setStoredToken("fresh-after-clear").ok).toBe(true);
+    expect(getStoredToken()).toBe("fresh-after-clear");
+  });
 });
 
 describe("api", () => {
