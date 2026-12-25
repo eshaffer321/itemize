@@ -302,4 +302,13 @@ func TestDoctorHandler_Get(t *testing.T) {
 		require.Equal(t, http.StatusOK, rec.Code)
 		assert.Equal(t, "Shared", sawOwner)
 	})
+
+	t.Run("wire enum constants match doctor package status and group values", func(t *testing.T) {
+		assert.Equal(t, dto.DoctorCheckStatus(doctor.StatusOK), dto.DoctorCheckStatusOK)
+		assert.Equal(t, dto.DoctorCheckStatus(doctor.StatusWarn), dto.DoctorCheckStatusWarn)
+		assert.Equal(t, dto.DoctorCheckStatus(doctor.StatusSkip), dto.DoctorCheckStatusSkip)
+		assert.Equal(t, dto.DoctorCheckStatus(doctor.StatusFail), dto.DoctorCheckStatusFail)
+		assert.Equal(t, dto.DoctorCheckGroup(doctor.GroupCore), dto.DoctorCheckGroupCore)
+		assert.Equal(t, dto.DoctorCheckGroup(doctor.GroupProviders), dto.DoctorCheckGroupProviders)
+	})
 }

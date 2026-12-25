@@ -9,7 +9,7 @@ paths:
   - "web/vite.config.ts"
   - "web/vitest.config.ts"
 exclude:
-  - "web/src/types.generated.ts"
+  - "web/src/*.generated.ts"
   - "web/dist/**"
 mode: warning
 ---

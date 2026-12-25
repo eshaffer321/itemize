@@ -97,10 +97,10 @@ func (h *DoctorHandler) Get(w http.ResponseWriter, r *http.Request) {
 	checks := make([]dto.DoctorCheckResponse, 0, len(report.Checks))
 	for _, c := range report.Checks {
 		checks = append(checks, dto.DoctorCheckResponse{
-			Group:      c.Group,
+			Group:      dto.DoctorCheckGroup(c.Group),
 			Key:        c.Key,
 			Name:       c.Name,
-			Status:     string(c.Status),
+			Status:     dto.DoctorCheckStatus(c.Status),
 			Detail:     httpsec.SanitizeDiagnosticText(c.Detail),
 			Fix:        httpsec.SanitizeDiagnosticText(c.Fix),
 			DurationMs: c.DurationMs,

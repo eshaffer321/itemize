@@ -1,0 +1,23 @@
+type_mappings:
+  time.Time: "string"
+  json.RawMessage: "unknown"
+
+packages:
+  - path: "github.com/eshaffer321/itemize/internal/application/status"
+    output_path: "web/src/types.status.generated.ts"
+    include_files:
+      - "wire.go"
+    fallback_type: "unknown"
+    indent: "  "
+
+  - path: "github.com/eshaffer321/itemize/internal/api/dto"
+    output_path: "web/src/types.generated.ts"
+    frontmatter: |
+      import type { FormattedOrderSummary, ProviderRunStatus } from "./types.status.generated";
+      export type { FormattedOrderSummary, ProviderRunStatus };
+    type_mappings:
+      status.ProviderRunStatus: "ProviderRunStatus"
+      status.FormattedOrderSummary: "FormattedOrderSummary"
+    fallback_type: "unknown"
+    enum_style: "union"
+    indent: "  "

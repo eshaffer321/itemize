@@ -38,12 +38,29 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: web/package-lock.json
+
+      - name: Check generated TypeScript API types
+        run: |
+          make web-types
+          git diff --exit-code -- 'web/src/*.generated.ts'
+          untracked="$(git ls-files --others --exclude-standard -- 'web/src/*.generated.ts')"
+          if [ -n "$untracked" ]; then
+            echo "Untracked generated TypeScript files:"
+            echo "$untracked"
+            exit 1
+          fi
 
       # Runs `npm ci --include=dev` and `npm run build` (`tsc --noEmit && vite build`),
       # exercising the exact target GoReleaser invokes. Subsequent checks also confirm

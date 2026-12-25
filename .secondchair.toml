@@ -49,6 +49,7 @@ ignore = [
   "gosec-report.json",
   "*.db",
   "*.sqlite*",
+  "web/src/*.generated.ts",
 ]
 
 [sync]
