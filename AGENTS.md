@@ -74,7 +74,7 @@ The retailer and Monarch clients are separate Go modules. `eshaffer321/monarch-g
 ## Rules
 
 Path-scoped detail is in `.coderabbit/instructions/`. Read the file for the area you are changing:
-`sync-safety.md`, `domain-purity.md`, `storage-and-migrations.md`, `go-idioms.md`, `test-integrity.md`.
+`sync-safety.md`, `domain-purity.md`, `storage-and-migrations.md`, `go-idioms.md`, `test-integrity.md`, `web-frontend.md`, `web-tests.md`.
 
 - **TDD for bug fixes.** Write a test that reproduces the bug and watch it fail. Then fix it, watch it
   pass, run the full suite, and add an entry to `docs/bug-fixes.md`. That file is over 200 KB, so don't
