@@ -10,7 +10,7 @@ paths:
 exclude:
   - "web/src/**/*.test.ts"
   - "web/src/**/*.test.tsx"
-  - "web/src/types.generated.ts"
+  - "web/src/*.generated.ts"
   - "web/dist/**"
 ---
 

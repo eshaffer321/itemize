@@ -2,8 +2,30 @@ import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import type { StatusResponse } from "./types.generated";
 
 let dispose: (() => void) | undefined;
+
+const sampleStatus: StatusResponse = {
+  days: 30,
+  last_runs: [],
+  pending_orders: [],
+  provisional_orders: [],
+  failed_orders: [],
+  counts: {
+    pending: 0,
+    provisional: 0,
+    failed: 0,
+    unmatched_open: 0,
+    unmatched_stale: 0,
+  },
+  subsystems: {
+    storage_ok: true,
+    monarch_configured: true,
+    llm_configured: true,
+    sync_available: true,
+  },
+};
 
 afterEach(() => {
   dispose?.();
@@ -28,9 +50,8 @@ describe("App", () => {
 
     expect(container.textContent).toContain("Loading…");
 
-    const payload = { days: 30, subsystems: { storage_ok: true } };
     resolveFetch(
-      new Response(JSON.stringify(payload), {
+      new Response(JSON.stringify(sampleStatus), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       }),
@@ -39,19 +60,22 @@ describe("App", () => {
     await vi.waitFor(() => {
       flush();
       const pre = container.querySelector("pre");
-      expect(pre?.textContent).toBe(JSON.stringify(payload, null, 2));
+      expect(pre?.textContent).toBe(JSON.stringify(sampleStatus, null, 2));
     });
   });
 
   it("renders error alert on failure and retries when clicking Retry", async () => {
-    const recovered = { days: 30, subsystems: { storage_ok: true } };
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
-        new Response("boom", { status: 500, statusText: "Internal Server Error" }),
+        new Response(JSON.stringify({ code: "internal_error", message: "storage failed" }), {
+          status: 500,
+          statusText: "Internal Server Error",
+          headers: { "Content-Type": "application/json" },
+        }),
       )
       .mockResolvedValueOnce(
-        new Response(JSON.stringify(recovered), {
+        new Response(JSON.stringify(sampleStatus), {
           status: 200,
           headers: { "Content-Type": "application/json" },
         }),
@@ -65,7 +89,7 @@ describe("App", () => {
     await vi.waitFor(() => {
       flush();
       const alert = container.querySelector('[role="alert"]');
-      expect(alert?.textContent).toContain("/api/status: 500 Internal Server Error");
+      expect(alert?.textContent).toContain("storage failed");
     });
 
     const retry = container.querySelector("button");
@@ -76,7 +100,9 @@ describe("App", () => {
     await vi.waitFor(() => {
       flush();
       expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(container.querySelector("pre")?.textContent).toBe(JSON.stringify(recovered, null, 2));
+      expect(container.querySelector("pre")?.textContent).toBe(
+        JSON.stringify(sampleStatus, null, 2),
+      );
       expect(container.querySelector('[role="alert"]')).toBeNull();
     });
   });

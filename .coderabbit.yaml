@@ -24,5 +24,6 @@ reviews:
       - "!gosec-report.json"
       - "!*.db"
       - "!*.sqlite*"
+      - "!web/src/*.generated.ts"
     profile: chill
 version: 3

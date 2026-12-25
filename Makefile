@@ -18,6 +18,8 @@ GOVET=$(GOCMD) vet
 # `go run` builds the linter with this repo's Go toolchain, so it can never be older than go.mod.
 GOLANGCI_LINT_VERSION=v2.14.0
 GOLANGCI_LINT=$(GOCMD) run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+TYGO_VERSION=v0.2.21
+TYGO=$(GOCMD) run github.com/gzuidhof/tygo@$(TYGO_VERSION)
 
 # Colors for output
 RED=\033[0;31m
@@ -25,7 +27,7 @@ GREEN=\033[0;32m
 YELLOW=\033[1;33m
 NC=\033[0m # No Color
 
-.PHONY: all build build-go web clean test coverage fmt check-fmt check-fmt-staged lint vet deps help install-tools install-hooks pre-commit pre-commit-local release version run-costco
+.PHONY: all build build-go web web-types clean test coverage fmt check-fmt check-fmt-staged lint vet deps help install-tools install-hooks pre-commit pre-commit-local release version run-costco
 
 ## help: Display this help message
 help:
@@ -35,6 +37,12 @@ help:
 ## all: Run pre-commit checks and build
 all: pre-commit build
 	@echo "$(GREEN)Build complete!$(NC)"
+
+## web-types: Generate TypeScript API DTO types from Go structs into web/src/
+web-types:
+	@echo "$(GREEN)Generating TypeScript API types ($(TYGO_VERSION))...$(NC)"
+	$(TYGO) generate --config web/tygo.yaml
+	@echo "$(GREEN)TypeScript API types generated!$(NC)"
 
 ## web: Build the web UI into web/dist (needs Node 22.12+); the Go binary embeds it
 web:
