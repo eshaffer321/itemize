@@ -10,7 +10,7 @@
 
 `itemize` loads configuration using `config.LoadOrEnv()` from `./config.yaml` in the **current working directory** (`$PWD`) when present, otherwise `~/.itemize/config.yaml` when present, enforcing strict **`env > config.yaml > credential store`** precedence for both Monarch (`MONARCH_COOKIE` > `monarch.cookie` > `itemize connect monarch`) and AI backends:
 
-1. **When `./config.yaml` or `~/.itemize/config.yaml` exists:** `itemize` parses the YAML file and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. When loaded from `~/.itemize/config.yaml`, a relative `storage.database_path` resolves relative to `~/.itemize/` (never `$PWD`). If `storage.database_path` is omitted or empty, it falls back to the default database path below. In this mode, `MONARCH_COOKIE`, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `AGY_CLI_BINARY`, `AGY_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `COSTCO_WAREHOUSE`, `COSTCO_ACCOUNT_NAME`, `AMAZON_ACCOUNT_NAME`, `AMAZON_COOKIE_FILE`, `TARGET_ACCOUNT_NAME`, and `HOMEDEPOT_COOKIE_FILE`) are read via `${VAR}` placeholders in `config.yaml` or fallback lookups.
+1. **When `./config.yaml` or `~/.itemize/config.yaml` exists:** `itemize` parses the YAML file and expands `${VAR}` / `$VAR` placeholders inside YAML scalar values from the environment. When loaded from `~/.itemize/config.yaml`, a relative `storage.database_path` resolves relative to `~/.itemize/` (never `$PWD`). If `storage.database_path` is omitted or empty, it falls back to the default database path below. In this mode, `MONARCH_COOKIE`, `OPENAI_API_KEY` (`OPENAI_APIKEY`), `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY` (`CLAUDE_API_KEY`), `GEMINI_API_KEY`, `LOG_LEVEL`, `LOG_FORMAT`, `OPENAI_MODEL`, `OPENAI_DECISIONS_MODEL`, `OPENAI_BASE_URL`, `CHATGPT_MODEL`, `OPENROUTER_MODEL`, `ANTHROPIC_MODEL`, `GEMINI_MODEL`, `CLAUDE_CLI_BINARY`, `CLAUDE_CLI_MODEL`, `AGY_CLI_BINARY`, `AGY_CLI_MODEL`, `CATEGORIZER_PROVIDER`, `CATEGORIZER_REVIEW_THRESHOLD`, `CATEGORIZER_EXPLICIT_REVIEW`, `MONARCH_SYNC_TAG`, `MONARCH_SYNC_TAG_COLOR`, `MONARCH_REVIEW_LOW_CONFIDENCE`, and `MONARCH_INCLUDE_ORDER_LINKS` override `config.yaml` directly; other environment variables (such as `COSTCO_EMAIL`, `COSTCO_WAREHOUSE`, `COSTCO_ACCOUNT_NAME`, `AMAZON_ACCOUNT_NAME`, `AMAZON_COOKIE_FILE`, `TARGET_ACCOUNT_NAME`, and `HOMEDEPOT_COOKIE_FILE`) are read via `${VAR}` placeholders in `config.yaml` or fallback lookups.
 2. **When neither config file exists:** `itemize` falls back to environment variables with built-in defaults (`~/.itemize/monarch_sync.db`, 14-day lookback, all configured providers enabled).
 3. **Database path precedence:** `storage.database_path` in `config.yaml` > `MONARCH_DB_PATH` > `~/.itemize/monarch_sync.db` (if present) > legacy `./monarch_sync.db` (if present in `$PWD`, for backward compatibility) > `~/.itemize/monarch_sync.db` (created automatically on fresh installs).
 4. **Local AI credential store fallback:** When neither environment variables nor `config.yaml` configures an LLM backend, `itemize` checks credentials saved in the local AI credential store (`itemize auth status`).
@@ -39,7 +39,8 @@ providers:
     max_orders: 0
     account_name: "${COSTCO_ACCOUNT_NAME}"
     # Sign in to create ~/.costco/tokens.json or ~/.costco/accounts/<name>/tokens.json
-    # (see docs/providers.md#costco). warehouse_number applies to the unnamed default only:
+    # (see docs/providers.md#costco). email and warehouse_number apply to the unnamed default only:
+    # email: "${COSTCO_EMAIL}"
     # warehouse_number: "${COSTCO_WAREHOUSE}"
     # Optional explicit account list for `itemize sync` and `itemize doctor`
     # (defaults to auto-discovering ~/.costco/ and ~/.costco/accounts/*):
@@ -216,6 +217,8 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 | `itemize history [flags] [order-id]` | List stored orders or inspect one order ID (`-json` supported) |
 | `itemize unmatched [list\|dismiss\|clear] [-json]` | Inspect, dismiss, or clear unmatched orders awaiting Monarch charges |
 | `itemize learn [flags]` | Import manual category corrections from Monarch into the local cache (`-json` supported) |
+| `itemize undo <order-id> [-dry-run] [-yes] [-verbose]` | Revert Monarch changes for a previously synced order and reset local deduplication state |
+| `itemize undo -last [-provider <name>] [-dry-run] [-yes] [-verbose]` | Revert the most recently processed non-dry-run order (optionally filtered by provider) |
 | `itemize owners [list\|set\|clear]` | List or assign Monarch household transaction owners per provider/account |
 | `itemize init [-no-browser]` | Interactively verify and save an AI provider credential (`ollama`, `lmstudio`, `chatgpt`, `openrouter`, `anthropic`, `openai`, `gemini`) |
 | `itemize auth [status\|login\|logout]` | Inspect, log in to, or remove local AI provider credentials (`-json` supported) |
@@ -305,13 +308,17 @@ Pass `-json` to `itemize sync`, `itemize <provider>`, `itemize status`, `itemize
 | `WALMART_LOOKBACK_DAYS`, `WALMART_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `COSTCO_LOOKBACK_DAYS`, `COSTCO_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `COSTCO_ACCOUNT_NAME` | Default Costco account name when `-account` is omitted |
+| `COSTCO_EMAIL` | Optional fallback email persisted to `~/.costco/config.json` during `itemize connect costco` when neither the token nor existing config provides one (unnamed default account only; does not configure Costco by itself) |
+| `COSTCO_WAREHOUSE` | Optional warehouse number override for the unnamed default Costco account (`~/.costco/`; named accounts use their own `config.json`) |
 | `AMAZON_LOOKBACK_DAYS`, `AMAZON_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
-| `TARGET_LOOKBACK_DAYS`, `TARGET_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `AMAZON_ACCOUNT_NAME` | Default Amazon account name when `-account` is omitted |
 | `AMAZON_COOKIE_FILE` | Explicit `amazon-go` cookie file path |
+| `TARGET_LOOKBACK_DAYS`, `TARGET_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
 | `TARGET_ACCOUNT_NAME` | Default Target account name when `-account` is omitted (default `default`) |
 | `ITEMIZE_TARGET_DIR` | Directory for Target session files (default `~/.itemize/target`) |
 | `ITEMIZE_TARGET_DUMP_DIR` | Write raw Target API responses to this directory for debugging |
+| `HOMEDEPOT_LOOKBACK_DAYS`, `HOMEDEPOT_MAX_ORDERS` | Env-only lookback/max defaults when `config.yaml` is absent |
+| `HOMEDEPOT_COOKIE_FILE` | Explicit Home Depot cookie file path (default `~/.homedepot-api/cookies.json`; applies when `providers.homedepot.cookie_file` is empty) |
 | `ITEMIZE_OWNERS_FILE` | Override path for household owner mappings (default `~/.itemize/owners.yaml`) |
 | `ITEMIZE_DISABLE_KEYCHAIN` | Set to `1` to skip the OS keyring and use the `0600` JSON file credential store (macOS/Linux) |
 | `ITEMIZE_CREDENTIALS_FILE` | Override fallback AI credentials file path (default `~/.itemize/credentials.json`) |

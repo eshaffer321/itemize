@@ -43,7 +43,7 @@ Add your provider's settings to `ProvidersConfig` in [`internal/infrastructure/c
 
 - Use `Enabled *bool` with an `IsEnabled()` method defaulting to `true` when omitted, plus `LookbackDays`, `MaxOrders`, optional `Owner` (or `AccountOwners` for multi-account providers), and any provider-specific settings (such as `RateLimit` or `CookieFile`).
 - Wire environment variable defaults and overrides in `LoadFromEnv()` and `LoadOrEnv_WithPath()`.
-- Add your provider to `ResolveOwner()`, `ConfiguredOwners()`, and [`internal/infrastructure/config/owner_edit.go`](../internal/infrastructure/config/owner_edit.go) so `itemize owners` works.
+- Add your provider to `ResolveTargetOwner()`, `ConfiguredOwners()`, and [`internal/infrastructure/config/owner_edit.go`](../internal/infrastructure/config/owner_edit.go) so `itemize owners`, sync, and `/api/providers` resolve owners for it.
 - Add a documented block to [`config.yaml`](../config.yaml) and any environment variables to [`.env.example`](../.env.example) and [`docs/configuration.md`](configuration.md).
 
 ### 3. Register Wiring in `internal/cli/providers.go` (and Entry Points)

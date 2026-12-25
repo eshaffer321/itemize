@@ -2,9 +2,9 @@
 
 [Back to README](../README.md) · [Configuration & CLI Reference](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-**Jump to:** [Monarch (`itemize connect`)](#monarch) · [Amazon](#amazon) · [Target](#target) · [Costco](#costco) · [Walmart](#walmart) · [AI login (OpenRouter & ChatGPT)](#ai-login-openrouter-and-chatgpt) · [Verify all logins](#verify-all-logins)
+**Jump to:** [Monarch (`itemize connect`)](#monarch) · [Amazon](#amazon) · [Target](#target) · [Costco](#costco) · [Walmart](#walmart) · [Home Depot](#home-depot) · [AI login (OpenRouter & ChatGPT)](#ai-login-openrouter-and-chatgpt) · [Verify all logins](#verify-all-logins)
 
-None of the four supported retailers offer a public personal-finance OAuth API, so `itemize` reads order history through local browser sessions or saved OAuth tokens stored under your home directory. You only need to configure the retailers you actually use; `itemize sync` and `itemize doctor` automatically discover saved accounts and skip unconfigured providers.
+None of the five supported retailers offer a public personal-finance OAuth API, so `itemize` reads order history through local browser sessions or saved OAuth tokens stored under your home directory. You only need to configure the retailers you actually use; `itemize sync` and `itemize doctor` automatically discover saved accounts and skip unconfigured providers.
 
 | Retailer | Credential path | Multi-account (`-account`) | Purchases synced | Refunds & multi-charge behavior |
 | :--- | :--- | :--- | :--- | :--- |
@@ -12,6 +12,7 @@ None of the four supported retailers offer a public personal-finance OAuth API, 
 | [Target](#target) | `~/.itemize/target/session-<account>.json` | Yes | Online orders + Target Circle in-store receipts | Matches multi-shipment online charges per invoice (`<order>`, `<order>-2`); skips returns |
 | [Costco](#costco) | `~/.costco/` (default) and `~/.costco/accounts/<name>/` | Yes | Warehouse in-store receipts (incl. fuel and instant rebates) + online orders | Single receipt/order match; no refund sync |
 | [Walmart](#walmart) | `~/.walmart-api/cookies.json` | No | Online, pickup/delivery (incl. driver tips), and linked in-store purchases | Consolidates multi-delivery charges; matches inline and standalone refunds |
+| [Home Depot](#home-depot) | `~/.homedepot-api/cookies.json` (or `HOMEDEPOT_COOKIE_FILE`) | No | Online orders and in-store receipts | Single order/receipt match; matches refunds |
 
 ---
 

@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-24: CLI help contradicted itself on `-cookie-file` support across `itemize -h` and `itemize amazon -h`
+
+**Description** Top-level help (`PrintUsage` in `internal/cli/usage.go`) documented `-cookie-file` as `Explicit Amazon cookie file (amazon only)`, contradicting `internal/cli/router.go` and `ParseSyncFlags` which accept `-cookie-file` for both `amazon` and `homedepot`. Meanwhile, Amazon-specific help (`PrintAmazonUsage` in `internal/cli/flags.go`) described `-cookie-file` as `Explicit Amazon or Home Depot cookie file`. Alongside these CLI help contradictions, authoritative docs had drifted: `docs/providers.md` said "four supported retailers" and omitted Home Depot from its Jump-to links and summary table, `docs/configuration.md` omitted `itemize undo` and 5 supported environment variables (`COSTCO_EMAIL`, `COSTCO_WAREHOUSE`, `HOMEDEPOT_LOOKBACK_DAYS`, `HOMEDEPOT_MAX_ORDERS`, `HOMEDEPOT_COOKIE_FILE`), `docs/adding-providers.md` pointed to unused `ResolveOwner()` instead of `ResolveTargetOwner()`, and `docs/architecture.md` omitted 6 `internal/` packages and `/api/connect/*`.
+
+**Regression tests** `TestCookieFileHelp_ConsistentAcrossTopLevelProviderAndAmazonHelp` in `internal/cli/usage_test.go`.
+
+**Fix** Updated `PrintUsage` (`internal/cli/usage.go`) to document `-cookie-file` for `(amazon and homedepot)` and `PrintAmazonUsage` (`internal/cli/flags.go`) to document it as `Explicit Amazon cookie file (overrides AMAZON_COOKIE_FILE)`. Reconciled `docs/providers.md`, `docs/configuration.md`, `docs/adding-providers.md`, and `docs/architecture.md` against the current codebase.
+
+**Reference** Branch `cli_docs_contradictions_fix`.
+
+---
+
 ### 2026-12-23: Default SQLite database path was relative to `$PWD`, creating split deduplication ledgers when run from different directories
 
 **Description** `config.LoadFromEnv()` defaulted `storage.database_path` to bare `"monarch_sync.db"` and `config.LoadOrEnv()` checked only `./config.yaml`. Homebrew users running `itemize sync` from different directories silently created separate empty SQLite databases (losing deduplication history and risking duplicate Monarch splits), and `LoadOrEnv_WithPath` left `storage.database_path` empty when omitted from `config.yaml`.

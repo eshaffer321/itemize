@@ -248,7 +248,7 @@ Advanced authentication:
   -import-browser-profile string
                             Import cookies from a specific Chromium browser profile
   -playwright-root string   Deprecated no-op (Playwright is no longer required)
-  -cookie-file string       Explicit Amazon or Home Depot cookie file
+  -cookie-file string       Explicit Amazon cookie file (overrides AMAZON_COOKIE_FILE)
   -headless                 Run profile import headlessly
   -skip-auth-check          Skip validation after importing cookies
 

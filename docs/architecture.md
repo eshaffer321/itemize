@@ -21,6 +21,7 @@ internal/
 │   ├── cache/                   # Shared category-cache confidence evaluation, review threshold resolution, and rule-suggestion orchestration
 │   ├── connect/                 # Guided browser and paste login flow orchestration (`service.go`)
 │   ├── doctor/                  # Offline and online diagnostics across Monarch, LLM, rules, storage, providers
+│   ├── flowtrack/               # Thread-safe bounded registry and synchronized flow handle shared by application/auth and application/connect
 │   ├── learn/                   # Feedback loop importing manual Monarch category edits into cache
 │   ├── owners/                  # Household transaction-owner resolution, validation, and thread-safe owners.yaml overlay service (`service.go`)
 │   ├── service/                 # Background sync job manager used by the HTTP API
@@ -38,6 +39,8 @@ internal/
 │   ├── splitter/                # Category grouping, proportional tax splitting, and Monarch note formatting
 │   └── validator/               # Charge-sum validation
 ├── adapters/                    # External system integrations
+│   ├── browserauth/             # Pure-Go Chromium CDP launcher and --remote-debugging-pipe session driver (zero Playwright)
+│   ├── connect/                 # Concrete guided browser and paste connectors (Monarch, Amazon, Walmart, Costco)
 │   ├── providers/               # Retailer order providers
 │   │   ├── types.go             # Common OrderProvider, Order, and OrderItem interfaces
 │   │   ├── walmart/             # Walmart provider (orders, ledgers, multi-delivery, refunds)
@@ -65,21 +68,24 @@ internal/
 │   ├── config/                  # YAML + env configuration loading and owners-file overlay/editing
 │   ├── credentials/             # OS keyring + 0600 JSON file fallback store for AI credentials
 │   ├── logging/                 # Structured `slog` loggers (stderr + optional uncolored file sink)
+│   ├── procguard/               # Cross-process advisory file locks for SQLite and local state/config files
 │   ├── storage/                 # SQLite persistence, deduplication, snapshots, cache, unmatched queue
 │   │   └── migrations/          # Embedded SQL and Go goose schema migrations
 │   └── telemetry/               # Anonymous PostHog usage events and scrubbed Sentry error reporting
+├── ci/                          # Test-only: CI/release workflow and GoReleaser configuration invariants
 ├── cli/                         # CLI command router, flag parsing, provider wiring, human & JSON output
 ├── testutil/
 │   └── testenv/                 # Test-only: Isolate(t) shields tests from live logins, keychain, config, and the sync DB
-└── version/                     # Build version/commit/date metadata
+├── version/                     # Build version/commit/date metadata
+└── webui/                       # HTTP handler serving the embedded Solid SPA from web/dist with SPA fallback
 ```
 
 ## Layers
 
-### 1. Entry Points (`internal/cli/`, `internal/api/`, `web/`)
+### 1. Entry Points (`internal/cli/`, `internal/api/`, `internal/webui/`, `web/`)
 
 - **`internal/cli/`** — Command router (`router.go`), flag parsing (`flags.go`, `usage.go`), provider construction (`providers.go`), interactive review prompts (`review.go`), and human/JSON output (`output.go`, `json_output.go`).
-- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService` (with per-job lazy client resolution), `application/{auth,cache,doctor,learn,owners,status,undo,unmatched}`, and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding, a route-scoped `/api/auth/*` loopback + `RemoteAddr` + `Referer` guard (`AuthLoopback`), and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → global body-read & default write deadlines → LoopbackHost (loopback binds only) → CORS (enforcing `Origin` / `Sec-Fetch-Site` on all non-`OPTIONS` `/api/auth/*` methods alongside state-changing routes and live-upstream `GET`s) → `/api` BearerAuth → telemetry hook (`apiRouteGroup`, including `"auth"`) → `/api/auth` `AuthLoopback` → `/api/transactions` 60s write deadline override (and per-request `ResponseController` write deadlines on online `/api/doctor`, `/api/undo/plan`, `POST /api/undo`, and `POST /api/learn`). The router's `NotFound` fallback serves the embedded web UI (`internal/webui`, assets from `web/dist` via `web/embed.go`): extensionless paths get `index.html` so client routes survive reloads, while `/api` paths, non-GET/HEAD requests and missing asset files keep the JSON 404. `web/` is a Solid 2 + Vite 8 SPA whose only network access is `web/src/api.ts` (relative `/api` calls, so it works unchanged behind a desktop webview pointed at `itemize serve`); `web/dist` is built by `make web`, ignored by git except a `.gitkeep` placeholder that keeps `//go:embed` compiling without Node. `Server.Shutdown` cancels the handler-scoped auth flow context, calls `auth.Service.CancelAllFlows()` to close ephemeral OAuth callback listeners immediately, shuts down HTTP intake, and drains active auth wait goroutines.
+- **`internal/api/`** — Local HTTP API server (`itemize serve`) backed by `application/service.SyncService` (with per-job lazy client resolution), `application/{auth,cache,connect,doctor,learn,owners,status,undo,unmatched}`, and `infrastructure/storage`, with a loopback `Host` guard against DNS rebinding, a route-scoped `/api/auth/*` and `/api/connect/*` loopback + `RemoteAddr` + `Referer` guard (`AuthLoopback`), and per-route `ResponseController` deadlines (`middleware/security.go`), static bearer-token auth required for non-loopback binds (`middleware/auth.go`), configurable-origin CORS/CSRF enforcement with route-aware preflights (`middleware/cors.go`), structured request logging (`middleware/logging.go`), and JSON panic recovery (`middleware/recoverer.go`). Global order: Logging → Recoverer → global body-read & default write deadlines → LoopbackHost (loopback binds only) → CORS (enforcing `Origin` / `Sec-Fetch-Site` on all non-`OPTIONS` `/api/auth/*` and `/api/connect/*` methods alongside state-changing routes and live-upstream `GET`s) → `/api` BearerAuth → telemetry hook (`apiRouteGroup`, including `"auth"` and `"connect"`) → `/api/auth` and `/api/connect` `AuthLoopback` → `/api/transactions` 60s write deadline override (and per-request `ResponseController` write deadlines on online `/api/doctor`, `/api/undo/plan`, `POST /api/undo`, and `POST /api/learn`). The router's `NotFound` fallback serves the embedded web UI (`internal/webui`, assets from `web/dist` via `web/embed.go`): extensionless paths get `index.html` so client routes survive reloads, while `/api` paths, non-GET/HEAD requests and missing asset files keep the JSON 404. `web/` is a Solid 2 + Vite 8 SPA whose only network access is `web/src/api.ts` (relative `/api` calls, so it works unchanged behind a desktop webview pointed at `itemize serve`); `web/dist` is built by `make web`, ignored by git except a `.gitkeep` placeholder that keeps `//go:embed` compiling without Node. `Server.Shutdown` cancels the handler-scoped auth and connect flow contexts (calling `auth.Service.CancelAllFlows()` immediately to close ephemeral OAuth callback listeners), shuts down HTTP intake, and drains active auth wait goroutines and connect flows (`connect.Service.CancelAllFlows(ctx)`, waiting for any in-progress credential commits).
 
 ### 2. Application Layer (`internal/application/`)
 
@@ -90,7 +96,9 @@ Orchestrates workflows by coordinating domain logic, adapters, and infrastructur
 - **`status/`** — Offline status report aggregation (`status.go`) shared by `itemize status` and `GET /api/status`.
 - **`auth/`** — Shared interactive and HTTP AI credential login/logout/status/local-selection orchestration (`service.go`, backed by `flowtrack.Registry`), including deterministic flow deadlines, same-provider pending-flow replacement, a global 4-flow cap, commit-boundary cancellation guards, and `CancelAllFlows` for server shutdown.
 - **`cache/`** — Shared category-cache confidence evaluation, review threshold resolution, and deterministic rule-suggestion orchestration (`cache.go`) used by both `itemize cache` and `/api/cache*`.
+- **`connect/`** — Guided browser and paste sign-in / disconnect flow orchestration (`service.go`, backed by `flowtrack.Registry`) shared by `itemize connect` / `itemize disconnect` and `/api/connect/*`.
 - **`doctor/`** — Parallel offline/online diagnostics (`doctor.go`) across SQLite, Monarch, LLM backend, rules, and all discovered retail accounts.
+- **`flowtrack/`** — Thread-safe bounded interactive flow registry (`registry.go`) enforcing concurrent flow limits, timeouts, and terminal snapshot retention for `application/auth` and `application/connect`.
 - **`learn/`** — Scans processed orders in Monarch for manual category corrections and persists them into `item_category_cache` as `learned`.
 - **`owners/`** — Household owner lookup, validation, and thread-safe `owners.yaml` overlay service (`owners.go`, `service.go`) shared by `itemize owners`, `/api/owners*`, `/api/providers`, and `SyncService`.
 - **`targets/`** — Resolves enabled retail providers/accounts and applies `-providers` / `-exclude` filters.
@@ -114,6 +122,8 @@ Contains pure business logic with **no external dependencies** (no HTTP, SQL, fi
 
 Integrates with external retail and AI APIs behind domain/application interfaces:
 
+- **`browserauth/`** — Pure-Go Chromium-family browser discovery and `--remote-debugging-pipe` CDP session driver (zero TCP ports or Playwright/Node) used for interactive login flows.
+- **`connect/`** — Concrete guided browser and `-paste` sign-in / disconnect connectors for Monarch, Amazon, Walmart, and Costco on top of `browserauth` and `credentials.Store`.
 - **`providers/`** — Implements `OrderProvider` (`types.go`) for all 5 retailers: `walmart`, `costco`, `amazon`, `target`, and `homedepot`.
 - **`clients/`** — Builds the Monarch client (`clients.go`, `monarch-go/v2`) and registers all **10 LLM categorization backends** in `backendSpecs` (`backends.go`), resolved with `env > config.yaml > auth store` precedence:
   1. `openai` — OpenAI Chat Completions (`openai/client.go`) or custom `OPENAI_BASE_URL`
@@ -138,6 +148,7 @@ Technical foundations at the bottom of the dependency graph:
 - **`config/`** — Loads `config.yaml` and environment overrides (`config.go`), plus comment-preserving `~/.itemize/owners.yaml` overlay/editing (`owner_edit.go`).
 - **`credentials/`** — OS keyring storage (`zalando/go-keyring`) with a locked `0600` JSON file fallback and secret redaction (`Record.LogValue()` / `Record.Redacted()`).
 - **`logging/`** — `slog`-based Maven and JSON handlers writing to `stderr` plus an optional uncolored log file (`logger.go`, `maven_handler.go`).
+- **`procguard/`** — Cross-process advisory file locks (`lock.go`, `flock_unix.go`, `flock_windows.go`) preventing concurrent SQLite or local state/config mutations across overlapping CLI, cron, undo, and `itemize serve` processes.
 - **`storage/`** — SQLite persistence (`modernc.org/sqlite`) with embedded SQL and Go goose migrations (`migrations/`), deduplication (`processing_records`, `order_transactions`), `item_category_cache`, `unmatched_orders`, and `transaction_snapshots`.
 - **`telemetry/`** — Anonymous PostHog usage telemetry (`posthog.go`, `install_id.go`) and scrubbed Sentry unexpected-error capture (`telemetry.go`).
 
