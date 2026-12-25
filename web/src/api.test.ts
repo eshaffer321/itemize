@@ -1,5 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, getDoctor, getJSON, getStatus } from "./api";
+import {
+  ApiError,
+  clearStoredToken,
+  getDoctor,
+  getJSON,
+  getStatus,
+  getStoredToken,
+  isUnauthorizedError,
+  setStoredToken,
+  subscribeTokenChange,
+  validateApiToken,
+} from "./api";
 import {
   type DoctorCheckGroup,
   type DoctorCheckStatus,
@@ -13,6 +24,8 @@ import {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  clearStoredToken();
+  window.sessionStorage.clear();
 });
 
 function jsonResponse(body: unknown, init?: ResponseInit): Response {
@@ -23,8 +36,123 @@ function jsonResponse(body: unknown, init?: ResponseInit): Response {
   });
 }
 
+describe("token storage and validation", () => {
+  it("trims whitespace, stores in sessionStorage only, and notifies subscribers", () => {
+    const localSetItem = vi.fn();
+    vi.stubGlobal("localStorage", { setItem: localSetItem });
+    const onChange = vi.fn();
+    const unsubscribe = subscribeTokenChange(onChange);
+
+    const result = setStoredToken("  secret-token-123  ");
+    expect(result).toEqual({ ok: true, token: "secret-token-123" });
+    expect(getStoredToken()).toBe("secret-token-123");
+    expect(window.sessionStorage.getItem("itemize.apiToken")).toBe("secret-token-123");
+    expect(localSetItem).not.toHaveBeenCalled();
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    clearStoredToken();
+    expect(getStoredToken()).toBeNull();
+    expect(sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    expect(onChange).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+    setStoredToken("after-unsub");
+    expect(onChange).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects empty, embedded-whitespace, and non-printable-ASCII tokens without writing storage", () => {
+    const localSetItem = vi.fn();
+    vi.stubGlobal("localStorage", { setItem: localSetItem });
+    for (const bad of ["", "   ", "\t\n"]) {
+      expect(validateApiToken(bad)).toEqual({ ok: false, error: "Enter an API token." });
+      expect(setStoredToken(bad).ok).toBe(false);
+    }
+    for (const bad of ["tok en", "tok\ten", "tok\nen", "tok\ren"]) {
+      expect(validateApiToken(bad)).toEqual({
+        ok: false,
+        error: "API token cannot contain whitespace.",
+      });
+      expect(setStoredToken(bad).ok).toBe(false);
+    }
+    for (const bad of ["tok\u0000en", "tok\u007fen", "toké"]) {
+      expect(validateApiToken(bad)).toEqual({
+        ok: false,
+        error: "API token must contain only printable ASCII characters.",
+      });
+      expect(setStoredToken(bad).ok).toBe(false);
+    }
+
+    expect(getStoredToken()).toBeNull();
+    expect(window.sessionStorage.length).toBe(0);
+    expect(localSetItem).not.toHaveBeenCalled();
+  });
+
+  it("ignores corrupted or whitespace-padded sessionStorage entries", () => {
+    sessionStorage.setItem("itemize.apiToken", " padded ");
+    expect(getStoredToken()).toBeNull();
+
+    sessionStorage.setItem("itemize.apiToken", "bad token");
+    expect(getStoredToken()).toBeNull();
+
+    sessionStorage.setItem("itemize.apiToken", "tok\u0000en");
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("falls back to in-memory token when sessionStorage throws", () => {
+    const brokenStorage = {
+      getItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+      setItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+      removeItem: () => {
+        throw new DOMException("blocked", "SecurityError");
+      },
+    };
+    vi.stubGlobal("sessionStorage", brokenStorage);
+
+    expect(setStoredToken("fallback-token")).toEqual({ ok: true, token: "fallback-token" });
+    expect(getStoredToken()).toBe("fallback-token");
+
+    clearStoredToken();
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("uses in-memory fallback when setItem throws QuotaExceededError while getItem still succeeds", async () => {
+    const quotaStorage = {
+      getItem: vi.fn().mockReturnValue(null),
+      setItem: vi.fn(() => {
+        throw new DOMException("quota exceeded", "QuotaExceededError");
+      }),
+      removeItem: vi.fn(),
+    };
+    vi.stubGlobal("sessionStorage", quotaStorage);
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(setStoredToken("quota-fallback-token")).toEqual({
+      ok: true,
+      token: "quota-fallback-token",
+    });
+    expect(getStoredToken()).toBe("quota-fallback-token");
+
+    await getJSON("/api/status");
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/status", {
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer quota-fallback-token",
+      },
+    });
+
+    clearStoredToken();
+    expect(getStoredToken()).toBeNull();
+    expect(quotaStorage.removeItem).toHaveBeenCalledWith("itemize.apiToken");
+  });
+});
+
 describe("api", () => {
-  it("getJSON sends Accept: application/json and parses JSON responses", async () => {
+  it("getJSON omits Authorization header when no token is stored", async () => {
     const payload = { ok: true, count: 3 };
     const fetchMock = vi.fn().mockResolvedValue(jsonResponse(payload));
     vi.stubGlobal("fetch", fetchMock);
@@ -37,7 +165,22 @@ describe("api", () => {
     });
   });
 
-  it("getJSON parses structured APIError JSON into ApiError", async () => {
+  it("getJSON attaches Authorization: Bearer when a token is stored", async () => {
+    setStoredToken("my-secret-token");
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse({ ok: true }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    await getJSON("/api/example");
+
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith("/api/example", {
+      headers: {
+        Accept: "application/json",
+        Authorization: "Bearer my-secret-token",
+      },
+    });
+  });
+
+  it("getJSON parses 401 unauthorized without stored token as tokenRejected: false", async () => {
     vi.stubGlobal(
       "fetch",
       vi
@@ -53,14 +196,68 @@ describe("api", () => {
     const err = await getJSON("/api/status").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ApiError);
     expect(err).toBeInstanceOf(Error);
+    expect(isUnauthorizedError(err)).toBe(true);
     const apiErr = err as ApiError;
     expect(apiErr.name).toBe("ApiError");
     expect(apiErr.status).toBe(401);
     expect(apiErr.code).toBe(ErrCodeUnauthorized);
     expect(apiErr.message).toBe("authentication required");
+    expect(apiErr.tokenRejected).toBe(false);
   });
 
-  it("getJSON distinguishes 502 monarch_auth_failed and 503 service_unavailable", async () => {
+  it("getJSON clears stored token and flags tokenRejected when 401 unauthorized rejects a sent token", async () => {
+    setStoredToken("stale-token");
+    const onChange = vi.fn();
+    const unsubscribe = subscribeTokenChange(onChange);
+
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockResolvedValue(
+          jsonResponse(
+            { code: ErrCodeUnauthorized, message: "authentication required" },
+            { status: 401, statusText: "Unauthorized" },
+          ),
+        ),
+    );
+
+    const err = (await getJSON("/api/status").catch((e: unknown) => e)) as ApiError;
+    unsubscribe();
+
+    expect(isUnauthorizedError(err)).toBe(true);
+    expect(err.tokenRejected).toBe(true);
+    expect(getStoredToken()).toBeNull();
+    expect(sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it("getJSON does not wipe a newer token when an older in-flight request returns 401", async () => {
+    setStoredToken("old-token");
+    let rejectOldFetch!: (res: Response) => void;
+    const oldPending = new Promise<Response>((resolve) => {
+      rejectOldFetch = resolve;
+    });
+    vi.stubGlobal("fetch", vi.fn().mockReturnValue(oldPending));
+
+    const reqPromise = getJSON("/api/status").catch((e: unknown) => e);
+    setStoredToken("fresh-token");
+
+    rejectOldFetch(
+      jsonResponse(
+        { code: ErrCodeUnauthorized, message: "authentication required" },
+        { status: 401, statusText: "Unauthorized" },
+      ),
+    );
+
+    const err = (await reqPromise) as ApiError;
+    expect(err.tokenRejected).toBe(true);
+    expect(getStoredToken()).toBe("fresh-token");
+    expect(sessionStorage.getItem("itemize.apiToken")).toBe("fresh-token");
+  });
+
+  it("getJSON distinguishes 502 monarch_auth_failed and 503 service_unavailable without clearing stored token", async () => {
+    setStoredToken("valid-api-token");
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(
@@ -79,15 +276,35 @@ describe("api", () => {
 
     const err502 = (await getJSON("/api/categories").catch((e: unknown) => e)) as ApiError;
     expect(err502).toBeInstanceOf(ApiError);
+    expect(isUnauthorizedError(err502)).toBe(false);
+    expect(err502.tokenRejected).toBe(false);
     expect(err502.status).toBe(502);
     expect(err502.code).toBe(ErrCodeMonarchAuthFailed);
     expect(err502.message).toBe("Monarch session expired");
+    expect(getStoredToken()).toBe("valid-api-token");
 
     const err503 = (await getJSON("/api/doctor").catch((e: unknown) => e)) as ApiError;
     expect(err503).toBeInstanceOf(ApiError);
+    expect(isUnauthorizedError(err503)).toBe(false);
+    expect(err503.tokenRejected).toBe(false);
     expect(err503.status).toBe(503);
     expect(err503.code).toBe(ErrCodeServiceUnavailable);
     expect(err503.message).toBe("doctor diagnostics are not configured");
+    expect(getStoredToken()).toBe("valid-api-token");
+  });
+
+  it("getJSON does not treat non-JSON 401 without code=unauthorized as token rejection", async () => {
+    setStoredToken("valid-api-token");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response("Proxy auth required", { status: 401 })),
+    );
+
+    const err = (await getJSON("/api/status").catch((e: unknown) => e)) as ApiError;
+    expect(err).toBeInstanceOf(ApiError);
+    expect(isUnauthorizedError(err)).toBe(false);
+    expect(err.tokenRejected).toBe(false);
+    expect(getStoredToken()).toBe("valid-api-token");
   });
 
   it("getJSON falls back to HTTP status text when error body is not JSON", async () => {

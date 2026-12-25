@@ -1,15 +1,111 @@
-import type { DoctorResponse, StatusResponse } from "./types.generated";
+import { type DoctorResponse, ErrCodeUnauthorized, type StatusResponse } from "./types.generated";
+
+const API_TOKEN_STORAGE_KEY = "itemize.apiToken";
+
+const tokenListeners = new Set<() => void>();
+let memoryToken: string | null = null;
 
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  readonly tokenRejected: boolean;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(status: number, code: string, message: string, opts?: { tokenRejected?: boolean }) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.tokenRejected = opts?.tokenRejected ?? false;
   }
+}
+
+export type TokenValidationResult = { ok: true; token: string } | { ok: false; error: string };
+
+// Client-side checks mirror internal/api/server.go (printable ASCII without
+// whitespace) and internal/api/middleware/auth.go (non-empty single token).
+export function validateApiToken(raw: string): TokenValidationResult {
+  const token = raw.trim();
+  if (token.length === 0) {
+    return { ok: false, error: "Enter an API token." };
+  }
+  if (/\s/.test(token)) {
+    return { ok: false, error: "API token cannot contain whitespace." };
+  }
+  if (/[^\x21-\x7e]/.test(token)) {
+    return {
+      ok: false,
+      error: "API token must contain only printable ASCII characters.",
+    };
+  }
+  return { ok: true, token };
+}
+
+function notifyTokenChange(): void {
+  for (const listener of tokenListeners) {
+    listener();
+  }
+}
+
+export function subscribeTokenChange(listener: () => void): () => void {
+  tokenListeners.add(listener);
+  return () => {
+    tokenListeners.delete(listener);
+  };
+}
+
+export function getStoredToken(): string | null {
+  if (memoryToken !== null) {
+    return memoryToken;
+  }
+  let stored: string | null = null;
+  try {
+    const storage = globalThis.sessionStorage;
+    stored = storage ? storage.getItem(API_TOKEN_STORAGE_KEY) : null;
+  } catch {
+    return null;
+  }
+  if (stored === null) {
+    return null;
+  }
+  const checked = validateApiToken(stored);
+  if (!checked.ok || checked.token !== stored) {
+    return null;
+  }
+  return checked.token;
+}
+
+export function setStoredToken(raw: string): TokenValidationResult {
+  const checked = validateApiToken(raw);
+  if (!checked.ok) {
+    return checked;
+  }
+  try {
+    const storage = globalThis.sessionStorage;
+    if (storage) {
+      storage.setItem(API_TOKEN_STORAGE_KEY, checked.token);
+      memoryToken = null;
+    } else {
+      memoryToken = checked.token;
+    }
+  } catch {
+    memoryToken = checked.token;
+  }
+  notifyTokenChange();
+  return checked;
+}
+
+export function clearStoredToken(): void {
+  memoryToken = null;
+  try {
+    globalThis.sessionStorage?.removeItem(API_TOKEN_STORAGE_KEY);
+  } catch {
+    // Storage unavailable; in-memory fallback is already cleared.
+  }
+  notifyTokenChange();
+}
+
+export function isUnauthorizedError(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.status === 401 && err.code === ErrCodeUnauthorized;
 }
 
 function extractErrorFields(body: unknown): { code?: string; message?: string } {
@@ -25,21 +121,35 @@ function extractErrorFields(body: unknown): { code?: string; message?: string } 
   return { code, message };
 }
 
-async function parseApiError(res: Response): Promise<ApiError> {
+async function parseApiError(res: Response, sentToken: boolean): Promise<ApiError> {
   const fallbackMessage = res.statusText ? `${res.status} ${res.statusText}` : `HTTP ${res.status}`;
+  let code = "";
+  let message = fallbackMessage;
   try {
     const fields = extractErrorFields(await res.json());
-    return new ApiError(res.status, fields.code ?? "", fields.message ?? fallbackMessage);
+    code = fields.code ?? "";
+    message = fields.message ?? fallbackMessage;
   } catch {
-    return new ApiError(res.status, "", fallbackMessage);
+    // Non-JSON error response (e.g. proxy HTML or empty body): use HTTP fallback.
   }
+  const tokenRejected = sentToken && res.status === 401 && code === ErrCodeUnauthorized;
+  return new ApiError(res.status, code, message, { tokenRejected });
 }
 
 // The only module that calls fetch. Views import typed functions from here.
 export async function getJSON<T>(path: string): Promise<T> {
-  const res = await fetch(path, { headers: { Accept: "application/json" } });
+  const sentToken = getStoredToken();
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (sentToken !== null) {
+    headers.Authorization = `Bearer ${sentToken}`;
+  }
+  const res = await fetch(path, { headers });
   if (!res.ok) {
-    throw await parseApiError(res);
+    const err = await parseApiError(res, sentToken !== null);
+    if (err.tokenRejected && getStoredToken() === sentToken) {
+      clearStoredToken();
+    }
+    throw err;
   }
   return (await res.json()) as T;
 }
