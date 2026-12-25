@@ -11,7 +11,7 @@ go test ./...
 # Run with the race detector (required before committing)
 go test ./... -race
 
-# Same race-enabled run via Makefile (with -v and 30s timeout)
+# Same race-enabled run via Makefile (with -v)
 make test
 
 # Run a single package

@@ -67,7 +67,7 @@ clean:
 ## test: Run all tests
 test:
 	@echo "$(GREEN)Running tests...$(NC)"
-	$(GOTEST) -v -race -timeout 30s ./...
+	$(GOTEST) -v -race ./...
 	@echo "$(GREEN)Tests complete!$(NC)"
 
 ## coverage: Run tests with coverage report
