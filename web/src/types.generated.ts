@@ -184,8 +184,7 @@ export interface CacheSuggestRulesResponse {
  * CategoryItemResponse extends CategoryResponse with disabled and eligibility
  * flags for GET /api/categories.
  */
-export interface CategoryItemResponse {
-  CategoryResponse: CategoryResponse;
+export interface CategoryItemResponse extends CategoryResponse {
   is_disabled: boolean;
   eligible: boolean;
 }
@@ -582,18 +581,16 @@ export interface OrderTransactionResponse {
 /**
  * OrderAttemptResponse represents one append-only processing attempt for an order.
  */
-export interface OrderAttemptResponse {
+export interface OrderAttemptResponse extends OrderResponse {
   id: number /* int64 */;
   run_id?: number /* int64 */;
   created_at?: string;
-  OrderResponse: OrderResponse;
 }
 /**
  * OrderDetailResponse is returned by GET /api/orders/{id}, embedding top-level
  * OrderResponse fields plus transaction associations and processing attempts.
  */
-export interface OrderDetailResponse {
-  OrderResponse: OrderResponse;
+export interface OrderDetailResponse extends OrderResponse {
   transactions: OrderTransactionResponse[];
   attempts: OrderAttemptResponse[];
 }
@@ -1013,8 +1010,7 @@ export interface TagResponse {
 /**
  * TransactionDetailResponse includes additional transaction details.
  */
-export interface TransactionDetailResponse {
-  TransactionResponse: TransactionResponse;
+export interface TransactionDetailResponse extends TransactionResponse {
   original_merchant?: string;
   original_category?: CategoryResponse;
   splits?: TransactionSplitResponse[];

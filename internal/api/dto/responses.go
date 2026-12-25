@@ -68,18 +68,18 @@ type OrderTransactionResponse struct {
 
 // OrderAttemptResponse represents one append-only processing attempt for an order.
 type OrderAttemptResponse struct {
-	ID        int64  `json:"id"`
-	RunID     int64  `json:"run_id,omitempty"`
-	CreatedAt string `json:"created_at,omitempty"`
-	OrderResponse
+	ID            int64  `json:"id"`
+	RunID         int64  `json:"run_id,omitempty"`
+	CreatedAt     string `json:"created_at,omitempty"`
+	OrderResponse `tstype:",extends"`
 }
 
 // OrderDetailResponse is returned by GET /api/orders/{id}, embedding top-level
 // OrderResponse fields plus transaction associations and processing attempts.
 type OrderDetailResponse struct {
-	OrderResponse
-	Transactions []OrderTransactionResponse `json:"transactions"`
-	Attempts     []OrderAttemptResponse     `json:"attempts"`
+	OrderResponse `tstype:",extends"`
+	Transactions  []OrderTransactionResponse `json:"transactions"`
+	Attempts      []OrderAttemptResponse     `json:"attempts"`
 }
 
 // ItemResponse represents an item within an order.

@@ -3,9 +3,9 @@ package dto
 // CategoryItemResponse extends CategoryResponse with disabled and eligibility
 // flags for GET /api/categories.
 type CategoryItemResponse struct {
-	CategoryResponse
-	IsDisabled bool `json:"is_disabled"`
-	Eligible   bool `json:"eligible"`
+	CategoryResponse `tstype:",extends"`
+	IsDisabled       bool `json:"is_disabled"`
+	Eligible         bool `json:"eligible"`
 }
 
 // CategoryListResponse is returned by GET /api/categories.
