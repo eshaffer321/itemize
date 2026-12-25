@@ -85,21 +85,41 @@ See [deduplication-safety.md](deduplication-safety.md) before running broad `-fo
 
 ## Cron and duplicate splits
 
-`config.yaml` and the default `monarch_sync.db` path resolve relative to the current working directory (`$PWD`). If you test `itemize` manually in `~/itemize` and later schedule a cron job whose `$PWD` is `$HOME`, `itemize` will create a second empty `~/monarch_sync.db` and re-process recent orders.
+By default, `itemize` stores its SQLite database at `~/.itemize/monarch_sync.db` and falls back to `~/.itemize/config.yaml` when `./config.yaml` is absent (relative `storage.database_path` values in `~/.itemize/config.yaml` resolve under `~/.itemize/`, never `$PWD`). With default `~/.itemize/` paths — including fresh Homebrew installs — `cron` or `launchd` jobs can invoke `itemize sync` from any working directory and share the same ledger:
 
-Always `cd` into your working directory inside the cron command or set an explicit `MONARCH_DB_PATH`:
+```cron
+0 8 * * * /usr/local/bin/itemize sync >> /Users/you/itemize-cron.log 2>&1
+```
+
+Split databases can still happen with **legacy project-local setups** (a `./config.yaml` or legacy `./monarch_sync.db` in a directory such as `~/itemize`):
+
+- If you test manually in `~/itemize` with a project-local `./config.yaml` or legacy `./monarch_sync.db` and schedule a cron job whose `$PWD` is `$HOME`, cron will miss those local files and create a separate empty `~/.itemize/monarch_sync.db` (which then also takes precedence over legacy `./monarch_sync.db` on subsequent runs when no `config.yaml` sets `storage.database_path`).
+- **Recommended fix (migrate to `~/.itemize/`):** Back up both databases, copy your original database to `~/.itemize/monarch_sync.db` (or set `storage.database_path` in `~/.itemize/config.yaml` to its **absolute path** before moving `config.yaml`), and remove any leftover duplicate so all runs share one ledger.
+- **Keeping a project-local `./config.yaml` that sets `storage.database_path`:** `cd` into that directory inside the cron command so `itemize` loads `./config.yaml` and its configured database:
 
 ```cron
 0 8 * * * cd /Users/you/itemize && /usr/local/bin/itemize sync >> /Users/you/itemize/cron.log 2>&1
 ```
 
+- **Legacy `./monarch_sync.db` without a `config.yaml` pinning `storage.database_path`:** Changing directories (`cd`) does **not** restore the legacy database if `~/.itemize/monarch_sync.db` already exists, because `~/.itemize/monarch_sync.db` takes precedence over `./monarch_sync.db`. Either migrate the legacy database to `~/.itemize/monarch_sync.db` (replacing the unwanted empty file) or pin its **absolute path** via `MONARCH_DB_PATH` or `storage.database_path`.
+
+> [!NOTE]
+> `MONARCH_DB_PATH` only applies when `config.yaml` is absent or omits `storage.database_path`. An explicit `storage.database_path` in `./config.yaml` or `~/.itemize/config.yaml` takes precedence over `MONARCH_DB_PATH`. See [Precedence and working directory](configuration.md#precedence-and-working-directory).
+
 ---
 
 ## Resetting the local database
 
-`monarch_sync.db` holds processed order history (deduplication) and the `item_category_cache` table. If you ever need a clean database, back up the file first and remove it — schema migrations (goose) run automatically on startup:
+`monarch_sync.db` holds processed order history (deduplication), `itemize undo` snapshots, and the `item_category_cache` table. By default it lives at `~/.itemize/monarch_sync.db` (or legacy `./monarch_sync.db` / your configured `storage.database_path` or `MONARCH_DB_PATH`; run `itemize doctor -offline` to confirm the active path). If you ever need a clean database, back up the active file first and remove it — schema migrations (goose) run automatically on startup:
 
 ```bash
-cp monarch_sync.db monarch_sync.db.bak
-rm monarch_sync.db
+# Confirm the active database path first
+itemize doctor -offline
+
+# Default path (adjust if doctor reports a different path)
+cp ~/.itemize/monarch_sync.db ~/.itemize/monarch_sync.db.bak
+rm ~/.itemize/monarch_sync.db
 ```
+
+> [!WARNING]
+> If you do not pin the database path via `storage.database_path` or `MONARCH_DB_PATH` and a legacy `./monarch_sync.db` still exists in your working directory, deleting `~/.itemize/monarch_sync.db` causes the next run from that directory to silently fall back to `./monarch_sync.db` instead of creating a fresh database. Remove or move aside any legacy `./monarch_sync.db` — or set an explicit absolute path in `storage.database_path` / `MONARCH_DB_PATH` — before resetting.

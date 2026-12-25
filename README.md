@@ -183,7 +183,7 @@ itemize unmatched -json
 itemize learn -yes -json
 ```
 
-Create an optional `./config.yaml` in your working directory to add deterministic item rules (`exact`, `contains`, `regex`), LLM prompt hints, excluded categories, or a Monarch `sync_tag` — see [Configuration & CLI Reference](docs/configuration.md).
+Create an optional `~/.itemize/config.yaml` (or `./config.yaml` in your working directory) to add deterministic item rules (`exact`, `contains`, `regex`), LLM prompt hints, excluded categories, or a Monarch `sync_tag` — see [Configuration & CLI Reference](docs/configuration.md).
 
 ## Documentation
 
