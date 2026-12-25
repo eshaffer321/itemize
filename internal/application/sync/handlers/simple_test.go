@@ -49,13 +49,12 @@ type simpleTestItem struct {
 	quantity float64
 }
 
-func (m *simpleTestItem) GetName() string        { return m.name }
-func (m *simpleTestItem) GetPrice() float64      { return m.price }
-func (m *simpleTestItem) GetQuantity() float64   { return m.quantity }
-func (m *simpleTestItem) GetUnitPrice() float64  { return m.price / m.quantity }
-func (m *simpleTestItem) GetDescription() string { return "" }
-func (m *simpleTestItem) GetSKU() string         { return "" }
-func (m *simpleTestItem) GetCategory() string    { return "" }
+func (m *simpleTestItem) GetName() string       { return m.name }
+func (m *simpleTestItem) GetPrice() float64     { return m.price }
+func (m *simpleTestItem) GetQuantity() float64  { return m.quantity }
+func (m *simpleTestItem) GetUnitPrice() float64 { return m.price / m.quantity }
+func (m *simpleTestItem) GetSKU() string        { return "" }
+func (m *simpleTestItem) GetCategory() string   { return "" }
 
 // simpleTestSplitter implements CategorySplitter
 type simpleTestSplitter struct {

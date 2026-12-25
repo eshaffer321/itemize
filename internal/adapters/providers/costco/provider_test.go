@@ -95,20 +95,18 @@ func TestCostcoOrderItem_Interface(t *testing.T) {
 
 func TestCostcoOrderItem_Methods(t *testing.T) {
 	item := &CostcoOrderItem{
-		name:        "Kirkland Milk",
-		price:       15.99,
-		quantity:    3,
-		unitPrice:   5.33,
-		description: "Kirkland Organic Milk 3-pack",
-		sku:         "KS12345",
-		category:    "Dairy",
+		name:      "Kirkland Milk",
+		price:     15.99,
+		quantity:  3,
+		unitPrice: 5.33,
+		sku:       "KS12345",
+		category:  "Dairy",
 	}
 
 	assert.Equal(t, "Kirkland Milk", item.GetName())
 	assert.Equal(t, 15.99, item.GetPrice())
 	assert.Equal(t, 3.0, item.GetQuantity())
 	assert.Equal(t, 5.33, item.GetUnitPrice())
-	assert.Equal(t, "Kirkland Organic Milk 3-pack", item.GetDescription())
 	assert.Equal(t, "KS12345", item.GetSKU())
 	assert.Equal(t, "Dairy", item.GetCategory())
 }

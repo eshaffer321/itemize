@@ -270,13 +270,6 @@ func (i refundOrderItem) GetUnitPrice() float64 {
 	return i.price / quantity
 }
 
-func (i refundOrderItem) GetDescription() string {
-	if i.original == nil {
-		return ""
-	}
-	return i.original.GetDescription()
-}
-
 func (i refundOrderItem) GetSKU() string {
 	if i.original == nil {
 		return ""

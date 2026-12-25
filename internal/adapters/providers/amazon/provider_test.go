@@ -877,6 +877,23 @@ func TestRefundedOrderDoesNotCountRefundRowsAsCharges(t *testing.T) {
 	assert.Equal(t, []time.Time{charged, charged}, order.GetTransactionDates())
 }
 
+func TestConvertGoOrderPreservesItemASINAsSKU(t *testing.T) {
+	parsed := convertGoOrder(&amazongo.Order{
+		ID:    "112-1111111-3333333",
+		Total: 29.99,
+		Items: []*amazongo.OrderItem{
+			{Name: "USB-C Cable", ASIN: " B0EXAMPLE1 ", Price: 19.99, Quantity: 1},
+			{Name: "Adapter", Price: 10.00, Quantity: 1},
+		},
+	}, nil)
+
+	order := NewOrder(parsed, nil)
+	items := order.GetItems()
+	require.Len(t, items, 2)
+	assert.Equal(t, "B0EXAMPLE1", items[0].GetSKU())
+	assert.Empty(t, items[1].GetSKU())
+}
+
 func TestLoginCommandUsesExplicitCookieFile(t *testing.T) {
 	provider := NewProvider(nil, &ProviderConfig{CookieFile: "/tmp/amazon-cookies.json"})
 

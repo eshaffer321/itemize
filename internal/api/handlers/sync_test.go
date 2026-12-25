@@ -931,13 +931,12 @@ type syncHandlerTestItem struct {
 	price float64
 }
 
-func (i syncHandlerTestItem) GetName() string        { return i.name }
-func (i syncHandlerTestItem) GetPrice() float64      { return i.price }
-func (i syncHandlerTestItem) GetQuantity() float64   { return 1 }
-func (i syncHandlerTestItem) GetUnitPrice() float64  { return i.price }
-func (i syncHandlerTestItem) GetDescription() string { return "" }
-func (i syncHandlerTestItem) GetSKU() string         { return "" }
-func (i syncHandlerTestItem) GetCategory() string    { return "" }
+func (i syncHandlerTestItem) GetName() string       { return i.name }
+func (i syncHandlerTestItem) GetPrice() float64     { return i.price }
+func (i syncHandlerTestItem) GetQuantity() float64  { return 1 }
+func (i syncHandlerTestItem) GetUnitPrice() float64 { return i.price }
+func (i syncHandlerTestItem) GetSKU() string        { return "" }
+func (i syncHandlerTestItem) GetCategory() string   { return "" }
 
 type syncHandlerTestOrder struct {
 	id           string

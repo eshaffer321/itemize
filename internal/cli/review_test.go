@@ -36,13 +36,12 @@ type revItem struct {
 	price float64
 }
 
-func (i *revItem) GetName() string        { return i.name }
-func (i *revItem) GetPrice() float64      { return i.price }
-func (i *revItem) GetQuantity() float64   { return 1 }
-func (i *revItem) GetUnitPrice() float64  { return i.price }
-func (i *revItem) GetDescription() string { return "" }
-func (i *revItem) GetSKU() string         { return "" }
-func (i *revItem) GetCategory() string    { return "" }
+func (i *revItem) GetName() string       { return i.name }
+func (i *revItem) GetPrice() float64     { return i.price }
+func (i *revItem) GetQuantity() float64  { return 1 }
+func (i *revItem) GetUnitPrice() float64 { return i.price }
+func (i *revItem) GetSKU() string        { return "" }
+func (i *revItem) GetCategory() string   { return "" }
 
 var revCats = []categorizer.Category{
 	{ID: "groc", Name: "Groceries", GroupName: "Food"},

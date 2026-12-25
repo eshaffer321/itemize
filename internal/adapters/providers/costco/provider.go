@@ -505,10 +505,9 @@ func (p *Provider) convertOnlineOrder(order *costcogo.OnlineOrder, includeDetail
 	if includeDetails {
 		for _, lineItem := range order.OrderLineItems {
 			items = append(items, &CostcoOrderItem{
-				name:        lineItem.ItemDescription,
-				quantity:    1, // Costco doesn't provide quantity in the response
-				sku:         lineItem.ItemNumber,
-				description: lineItem.ItemDescription,
+				name:     lineItem.ItemDescription,
+				quantity: 1, // Costco doesn't provide quantity in the response
+				sku:      lineItem.ItemNumber,
 			})
 		}
 	}
@@ -607,12 +606,11 @@ func (p *Provider) convertReceipt(receipt *costcogo.Receipt, hasDetails bool) *C
 			}
 
 			items = append(items, &CostcoOrderItem{
-				name:        item.ItemDescription01,
-				price:       itemAmount,
-				quantity:    float64(item.Unit),
-				unitPrice:   unitPrice,
-				sku:         item.ItemNumber,
-				description: fmt.Sprintf("%s %s", item.ItemDescription01, item.ItemDescription02),
+				name:      item.ItemDescription01,
+				price:     itemAmount,
+				quantity:  float64(item.Unit),
+				unitPrice: unitPrice,
+				sku:       item.ItemNumber,
 			})
 		}
 	}
@@ -866,19 +864,17 @@ var _ providers.OrderReferenceProvider = (*CostcoOrder)(nil)
 
 // CostcoOrderItem implements the OrderItem interface for Costco
 type CostcoOrderItem struct {
-	name        string
-	price       float64
-	quantity    float64
-	unitPrice   float64
-	description string
-	sku         string
-	category    string
+	name      string
+	price     float64
+	quantity  float64
+	unitPrice float64
+	sku       string
+	category  string
 }
 
-func (i *CostcoOrderItem) GetName() string        { return i.name }
-func (i *CostcoOrderItem) GetPrice() float64      { return i.price }
-func (i *CostcoOrderItem) GetQuantity() float64   { return i.quantity }
-func (i *CostcoOrderItem) GetUnitPrice() float64  { return i.unitPrice }
-func (i *CostcoOrderItem) GetDescription() string { return i.description }
-func (i *CostcoOrderItem) GetSKU() string         { return i.sku }
-func (i *CostcoOrderItem) GetCategory() string    { return i.category }
+func (i *CostcoOrderItem) GetName() string       { return i.name }
+func (i *CostcoOrderItem) GetPrice() float64     { return i.price }
+func (i *CostcoOrderItem) GetQuantity() float64  { return i.quantity }
+func (i *CostcoOrderItem) GetUnitPrice() float64 { return i.unitPrice }
+func (i *CostcoOrderItem) GetSKU() string        { return i.sku }
+func (i *CostcoOrderItem) GetCategory() string   { return i.category }

@@ -183,7 +183,6 @@ func TestNewRefundOrderUsesIssuedDateAndSoleRefundItem(t *testing.T) {
 	assert.Equal(t, 11.36, item.GetPrice())
 	assert.Equal(t, 1.0, item.GetQuantity())
 	assert.Equal(t, 11.36, item.GetUnitPrice())
-	assert.Empty(t, item.GetDescription())
 	assert.Equal(t, "B0EXAMPLE1", item.GetSKU())
 	assert.Empty(t, item.GetCategory())
 

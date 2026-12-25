@@ -39,22 +39,20 @@ func (m *mockOrder) GetRawData() interface{}         { return nil }
 
 // mockOrderItem implements providers.OrderItem interface for testing
 type mockOrderItem struct {
-	name        string
-	price       float64
-	quantity    float64
-	unitPrice   float64
-	description string
-	sku         string
-	category    string
+	name      string
+	price     float64
+	quantity  float64
+	unitPrice float64
+	sku       string
+	category  string
 }
 
-func (m *mockOrderItem) GetName() string        { return m.name }
-func (m *mockOrderItem) GetPrice() float64      { return m.price }
-func (m *mockOrderItem) GetQuantity() float64   { return m.quantity }
-func (m *mockOrderItem) GetUnitPrice() float64  { return m.unitPrice }
-func (m *mockOrderItem) GetDescription() string { return m.description }
-func (m *mockOrderItem) GetSKU() string         { return m.sku }
-func (m *mockOrderItem) GetCategory() string    { return m.category }
+func (m *mockOrderItem) GetName() string       { return m.name }
+func (m *mockOrderItem) GetPrice() float64     { return m.price }
+func (m *mockOrderItem) GetQuantity() float64  { return m.quantity }
+func (m *mockOrderItem) GetUnitPrice() float64 { return m.unitPrice }
+func (m *mockOrderItem) GetSKU() string        { return m.sku }
+func (m *mockOrderItem) GetCategory() string   { return m.category }
 
 // mockCategorizer implements categorization for testing
 type mockCategorizer struct {
@@ -812,8 +810,8 @@ func TestSplitter_ForwardsRetailerCategoryAndProviderToCategorizer(t *testing.T)
 		total:    10.00,
 		subtotal: 10.00,
 		items: []providers.OrderItem{
-			&mockOrderItem{name: "Organic Milk", price: 5.00, quantity: 1, category: "Dairy"},
-			&mockOrderItem{name: "Dog Treats", price: 5.00, quantity: 2, category: "Pet Supplies"},
+			&mockOrderItem{name: "Organic Milk", price: 5.00, quantity: 1, sku: " SKU-MILK ", category: "Dairy"},
+			&mockOrderItem{name: "Dog Treats", price: 5.00, quantity: 2, sku: "SKU-DOG", category: "Pet Supplies"},
 		},
 	}
 	tx := &monarch.Transaction{ID: "TXN-1", Amount: -10.00}
@@ -836,8 +834,10 @@ func TestSplitter_ForwardsRetailerCategoryAndProviderToCategorizer(t *testing.T)
 	require.NoError(t, err)
 
 	require.Len(t, capCat.capturedItems, 2)
+	assert.Equal(t, "SKU-MILK", capCat.capturedItems[0].SKU)
 	assert.Equal(t, "Dairy", capCat.capturedItems[0].RetailerCategory)
 	assert.Equal(t, "Test Provider", capCat.capturedItems[0].Provider)
+	assert.Equal(t, "SKU-DOG", capCat.capturedItems[1].SKU)
 	assert.Equal(t, "Pet Supplies", capCat.capturedItems[1].RetailerCategory)
 	assert.Equal(t, "Test Provider", capCat.capturedItems[1].Provider)
 }

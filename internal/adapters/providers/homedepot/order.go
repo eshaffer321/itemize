@@ -187,9 +187,6 @@ func (i *OrderItem) GetQuantity() float64 {
 // GetUnitPrice returns the per-unit price.
 func (i *OrderItem) GetUnitPrice() float64 { return i.item.UnitPrice }
 
-// GetDescription returns the item description.
-func (i *OrderItem) GetDescription() string { return i.item.Description }
-
 // GetSKU prefers Home Depot's own thdSku (globally unique on
 // homedepot.com) and falls back to skuNumber, then modelNumber.
 func (i *OrderItem) GetSKU() string {

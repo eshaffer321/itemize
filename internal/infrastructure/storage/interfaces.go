@@ -99,6 +99,7 @@ type ItemSearchResult struct {
 	OrderDate string  `json:"order_date"`
 	ItemName  string  `json:"item_name"`
 	ItemPrice float64 `json:"item_price"`
+	SKU       string  `json:"sku,omitempty"`
 	Category  string  `json:"category,omitempty"`
 }
 

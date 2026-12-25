@@ -10,6 +10,7 @@ import (
 	"time"
 
 	targetgo "github.com/daslicious/target-go"
+	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,6 +39,26 @@ func TestPrintTargetOrdersEmpty(t *testing.T) {
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &rows))
 	assert.Empty(t, rows)
 	assert.Equal(t, "[]\n", buf.String())
+}
+
+func TestPrintTargetOrdersIncludesItemSKU(t *testing.T) {
+	var buf bytes.Buffer
+	orders := []providers.Order{
+		&stubCostcoSyncOrder{
+			id:    "TGT-1",
+			date:  time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC),
+			total: 12.99,
+			items: []providers.OrderItem{
+				stubCostcoSyncItem{name: "Paper Towels", price: 12.99},
+			},
+		},
+	}
+	require.NoError(t, PrintTargetOrders(&buf, orders))
+	var rows []TargetOrderJSON
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &rows))
+	require.Len(t, rows, 1)
+	require.Len(t, rows[0].Items, 1)
+	assert.Equal(t, "SKU-1", rows[0].Items[0].SKU)
 }
 
 func cliTestJWT(sub string, exp time.Time) string {

@@ -499,6 +499,7 @@ func convertGoOrder(order *amazongo.Order, transactions []*amazongo.Transaction)
 			Name:     item.Name,
 			Price:    price,
 			Quantity: quantity,
+			SKU:      strings.TrimSpace(item.ASIN),
 		})
 	}
 

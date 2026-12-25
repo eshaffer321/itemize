@@ -45,7 +45,6 @@ type OrderItem interface {
 	GetPrice() float64 // Line total for this item
 	GetQuantity() float64
 	GetUnitPrice() float64
-	GetDescription() string
 	GetSKU() string
 	GetCategory() string // Provider's category if available
 }

@@ -49,6 +49,7 @@ func (h *ItemsHandler) Search(w http.ResponseWriter, r *http.Request) {
 			OrderDate: item.OrderDate,
 			ItemName:  item.ItemName,
 			ItemPrice: item.ItemPrice,
+			SKU:       item.SKU,
 			Category:  item.Category,
 		})
 	}
