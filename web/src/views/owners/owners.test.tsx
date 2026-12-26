@@ -103,7 +103,15 @@ function trackedJsonResponse(
     try {
       return await readJson();
     } finally {
-      resolveParsed();
+      // Zero-delay macrotask boundary (not a sleep) so the full microtask chain
+      // (mock wrapper -> requestJSON -> view handler) drains before bodyParsed resolves.
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        channel.port2.close();
+        resolveParsed();
+      };
+      channel.port2.postMessage(null);
     }
   });
   return { response, bodyParsed };
