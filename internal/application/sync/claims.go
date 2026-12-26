@@ -26,6 +26,7 @@ import (
 type TransactionClaims struct {
 	loaded  bool
 	stored  []storage.TransactionClaim
+	synced  map[string]bool            // order IDs with status success/provisional (or processed in this sync)
 	owners  map[string]map[string]bool // transaction ID -> orders that own it
 	refunds map[string]map[string]bool // order ID -> refund credits among its transactions
 
@@ -77,6 +78,7 @@ type recordedKey struct{ orderID, transactionID string }
 // NewTransactionClaims returns an empty set that the first run fills from storage.
 func NewTransactionClaims() *TransactionClaims {
 	return &TransactionClaims{
+		synced:       make(map[string]bool),
 		owners:       make(map[string]map[string]bool),
 		refunds:      make(map[string]map[string]bool),
 		held:         make(map[string]map[string]bool),
@@ -238,6 +240,9 @@ func (c *TransactionClaims) load(store storage.Repository) error {
 		return nil
 	}
 	for _, s := range stored {
+		if s.Status == "success" || s.Status == provisionalStatus {
+			c.synced[s.OrderID] = true
+		}
 		c.claim(s.OrderID, s.TransactionID)
 		if s.Role == storage.OrderTransactionRoleRefund {
 			addTo(c.refunds, s.OrderID, s.TransactionID)
@@ -866,18 +871,12 @@ func (e expectedCharge) fits(transaction *monarch.Transaction) bool {
 
 // expectedCharges returns the charges that the unsynced orders still have to match.
 func (c *TransactionClaims) expectedCharges() []expectedCharge {
-	synced := make(map[string]bool)
-	for _, orders := range c.owners {
-		for id := range orders {
-			synced[id] = true
-		}
-	}
 	var expected []expectedCharge
 	fetched := make(map[string]bool, len(c.unsynced))
 	for _, order := range c.unsynced {
 		id := order.GetID()
 		fetched[id] = true
-		if synced[id] {
+		if c.synced[id] {
 			continue
 		}
 		// Looking up charges can take a request, so do it once.
@@ -891,7 +890,7 @@ func (c *TransactionClaims) expectedCharges() []expectedCharge {
 		expected = append(expected, c.charges[id]...)
 	}
 	for _, e := range c.unmatched {
-		if !synced[e.orderID] && !fetched[e.orderID] {
+		if !c.synced[e.orderID] && !fetched[e.orderID] {
 			expected = append(expected, e)
 		}
 	}

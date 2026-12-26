@@ -15,6 +15,21 @@ import (
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
+const skipUnmatchedRefundsContextKey walmartContextKey = "walmart_skip_unmatched_refunds"
+
+// WithSkipUnmatchedRefunds suppresses refund processing when a Walmart order's
+// purchase is unmatched (for example, orders dismissed as unmatched).
+func WithSkipUnmatchedRefunds(ctx context.Context, skip bool) context.Context {
+	if !skip {
+		return ctx
+	}
+	return context.WithValue(ctx, skipUnmatchedRefundsContextKey, true)
+}
+
+func skipUnmatchedRefundsFrom(ctx context.Context) bool {
+	v, _ := ctx.Value(skipUnmatchedRefundsContextKey).(bool)
+	return v
+}
 // WalmartOrder extends providers.Order with Walmart-specific methods
 type WalmartOrder interface {
 	providers.Order
@@ -166,6 +181,9 @@ func (h *WalmartHandler) ProcessOrder(
 		// charge to post, such as an unfinished merge, gets its refunds when it
 		// posts: a refund now would save the order as a success first, erasing a
 		// recorded merge while a leftover is still counted twice.
+		return result, nil
+	}
+	if !result.Processed && result.Skipped && skipUnmatchedRefundsFrom(ctx) {
 		return result, nil
 	}
 
