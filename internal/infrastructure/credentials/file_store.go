@@ -552,8 +552,11 @@ func (f *FileStore) List(_ context.Context) ([]RedactedStatus, error) {
 }
 
 func (f *FileStore) GetActive(_ context.Context) (string, error) {
-	p, _, err := f.getActiveMeta()
-	return p, err
+	meta, err := f.getActiveMetaFull()
+	if err != nil {
+		return "", err
+	}
+	return meta.Provider, nil
 }
 
 func (f *FileStore) hasAIState() (bool, error) {
@@ -586,7 +589,7 @@ func (f *FileStore) hasAIState() (bool, error) {
 
 // StatusSnapshot returns the store metadata, redacted records, and active provider.
 func (f *FileStore) StatusSnapshot(_ context.Context) (StoreInfo, []RedactedStatus, string, error) {
-	records, active, _, _, err := f.statusSnapshot()
+	records, active, err := f.statusSnapshot()
 	if err != nil {
 		return StoreInfo{}, nil, "", err
 	}
@@ -598,9 +601,9 @@ func (f *FileStore) StatusSnapshot(_ context.Context) (StoreInfo, []RedactedStat
 	return StoreInfo{Backend: BackendFile, Path: f.path}, creds, active, nil
 }
 
-func (f *FileStore) statusSnapshot() (records []Record, active string, activeTS time.Time, activeSeq uint64, err error) {
+func (f *FileStore) statusSnapshot() (records []Record, active string, err error) {
 	if f.goos == osWindows {
-		return nil, "", time.Time{}, 0, ErrWindowsFileFallbackUnsupported
+		return nil, "", ErrWindowsFileFallbackUnsupported
 	}
 	pathMu := procguard.PathMutex(f.path)
 	pathMu.Lock()
@@ -608,15 +611,11 @@ func (f *FileStore) statusSnapshot() (records []Record, active string, activeTS 
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	return f.statusSnapshotUnlocked()
-}
-
-func (f *FileStore) statusSnapshotUnlocked() (records []Record, active string, activeTS time.Time, activeSeq uint64, err error) {
 	snap, err := f.snapshotFullUnlocked()
 	if err != nil {
-		return nil, "", time.Time{}, 0, err
+		return nil, "", err
 	}
-	return snap.Records, snap.Active.Provider, snap.Active.UpdatedAt, snap.Active.Seq, nil
+	return snap.Records, snap.Active.Provider, nil
 }
 
 func (f *FileStore) snapshotFullUnlocked() (fileSnapshot, error) {
@@ -655,14 +654,6 @@ func (f *FileStore) snapshotFullUnlocked() (fileSnapshot, error) {
 			SupersedesKeyring: payload.ActiveSupersedesKeyring,
 		},
 	}, nil
-}
-
-func (f *FileStore) getActiveMeta() (string, uint64, error) {
-	meta, err := f.getActiveMetaFull()
-	if err != nil {
-		return "", 0, err
-	}
-	return meta.Provider, meta.Seq, nil
 }
 
 func (f *FileStore) getActiveMetaFull() (fileActiveMeta, error) {

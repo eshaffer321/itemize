@@ -990,7 +990,7 @@ func TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation(t *test
 		}))
 
 		// Anthropic must still be recorded in fallback file immediately before Delete(Anthropic).
-		fileActiveBefore, _, fErr := s.(*fallbackStore).file.getActiveMeta()
+		fileActiveBefore, fErr := s.(*fallbackStore).file.GetActive(ctx)
 		require.NoError(t, fErr)
 		assert.Equal(t, ProviderAnthropic, fileActiveBefore)
 
