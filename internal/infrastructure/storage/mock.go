@@ -193,8 +193,12 @@ func (m *MockRepository) ReplaceOrderTransactions(orderID string, txns []OrderTr
 
 func (m *MockRepository) applyReplaceOrderTransactions(orderID string, txns []OrderTransaction) {
 	keepRefunds := !hasRefund(txns)
+	replaced := make(map[string]bool, len(txns))
+	for _, id := range orderTransactionIDs(txns) {
+		replaced[id] = true
+	}
 	m.supersede(orderID, func(txn OrderTransaction) bool {
-		return !keepRefunds || txn.Role != OrderTransactionRoleRefund
+		return !keepRefunds || txn.Role != OrderTransactionRoleRefund || replaced[txn.TransactionID]
 	})
 	for _, txn := range txns {
 		txn.OrderID = orderID
