@@ -1,0 +1,1871 @@
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { ApiError, isUnauthorizedError } from "../../api";
+import { formatTimestamp } from "../../format";
+import {
+  type AuthStatusResponse,
+  type ConnectFlowResponse,
+  type ConnectTargetResponse,
+  type ConnectTargetsResponse,
+  ErrCodeConflict,
+  ErrCodeForbidden,
+  ErrCodeLocalServerUnreachable,
+  ErrCodeModelNotFound,
+  ErrCodeServiceUnavailable,
+  ErrCodeTooManyRequests,
+  type LocalServerResponse,
+  type ProvidersResponse,
+  type ProviderTargetResponse,
+  type RedactedStatus,
+} from "../../types.generated";
+import {
+  cancelAuthFlow,
+  cancelConnectFlow,
+  disconnectAuth,
+  disconnectTarget,
+  discoverLocalLLMs,
+  getAuthFlow,
+  getAuthStatus,
+  getConnectFlow,
+  listConnectTargets,
+  listProviders,
+  selectLocalLLM,
+  startAuth,
+  startConnect,
+} from "./api";
+import "./connect.css";
+
+const POLL_INTERVAL_MS = 1000;
+const CUSTOM_ACCOUNT_OPTION = "__custom__";
+
+type LoadResult<T> =
+  | { kind: "ok"; data: T }
+  | { kind: "forbidden"; message: string }
+  | { kind: "unavailable"; message: string }
+  | { kind: "error"; message: string };
+
+interface ActionFeedback {
+  kind: "error" | "unavailable";
+  message: string;
+}
+
+interface AuthFlowState {
+  flow_id: string;
+  provider: string;
+  status: string;
+  auth_url?: string;
+  redirect_uri?: string;
+  expires_at?: string;
+  browser_opened?: boolean;
+  credential?: RedactedStatus;
+  error?: string;
+}
+
+const AI_PROVIDER_LABELS: Record<string, string> = {
+  chatgpt: "ChatGPT",
+  openrouter: "OpenRouter",
+  ollama: "Ollama",
+  lmstudio: "LM Studio",
+  openai: "OpenAI",
+  anthropic: "Anthropic",
+  gemini: "Gemini",
+};
+
+function providerLabel(name: string): string {
+  return AI_PROVIDER_LABELS[name.toLowerCase()] ?? name;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
+function isForbiddenError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 403 || err.code === ErrCodeForbidden);
+}
+
+function validateHttpsAuthUrl(raw?: string): string | null {
+  if (!raw) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" || parsed.hostname.length === 0) {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function isConnectTerminal(state: string): boolean {
+  return (
+    state === "completed" ||
+    state === "failed" ||
+    state === "canceled" ||
+    state === "cancelled" ||
+    state === "expired"
+  );
+}
+
+function isAuthTerminal(status: string): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "canceled" ||
+    status === "expired"
+  );
+}
+
+function flowStateLabel(state: string): string {
+  switch (state) {
+    case "starting":
+      return "Starting…";
+    case "waiting_for_login":
+      return "Waiting for login…";
+    case "validating":
+      return "Validating…";
+    case "committing":
+      return "Saving credentials…";
+    case "pending":
+      return "Waiting for authorization…";
+    case "completed":
+      return "Completed";
+    case "failed":
+      return "Failed";
+    case "canceled":
+    case "cancelled":
+      return "Canceled";
+    case "expired":
+      return "Expired";
+    default:
+      return state;
+  }
+}
+
+function flowBadgeClass(state: string): string {
+  switch (state) {
+    case "completed":
+      return "badge-ok";
+    case "starting":
+    case "waiting_for_login":
+    case "validating":
+    case "committing":
+    case "pending":
+      return "badge-warn";
+    case "failed":
+    case "expired":
+      return "badge-fail";
+    default:
+      return "badge-muted";
+  }
+}
+
+function providerStatusBadgeClass(status: string): string {
+  switch (status) {
+    case "configured":
+      return "badge-ok";
+    case "not_configured":
+      return "badge-warn";
+    case "disabled":
+    case "excluded":
+      return "badge-muted";
+    default:
+      return "badge-muted";
+  }
+}
+
+function describeActionError(err: unknown): {
+  kind: "forbidden" | "unavailable" | "error";
+  message: string;
+} {
+  if (err instanceof ApiError) {
+    if (err.status === 403 || err.code === ErrCodeForbidden) {
+      return {
+        kind: "forbidden",
+        message: "Local loopback access required for credential setup.",
+      };
+    }
+    if (err.status === 429 || err.code === ErrCodeTooManyRequests) {
+      return {
+        kind: "error",
+        message: `Too many active flows: ${err.message}`,
+      };
+    }
+    if (err.status === 409 || err.code === ErrCodeConflict) {
+      return {
+        kind: "error",
+        message: `Conflict: ${err.message}`,
+      };
+    }
+    if (err.status === 422 && err.code === ErrCodeLocalServerUnreachable) {
+      return {
+        kind: "error",
+        message: `Local server unreachable: ${err.message}`,
+      };
+    }
+    if (err.status === 422 && err.code === ErrCodeModelNotFound) {
+      return {
+        kind: "error",
+        message: `Model not found: ${err.message}`,
+      };
+    }
+    if (err.status === 422) {
+      return {
+        kind: "error",
+        message: `Validation error: ${err.message}`,
+      };
+    }
+    if (err.status === 503 || err.code === ErrCodeServiceUnavailable) {
+      return {
+        kind: "unavailable",
+        message: `Service unavailable: ${err.message}`,
+      };
+    }
+    return { kind: "error", message: err.message };
+  }
+  return {
+    kind: "error",
+    message: err instanceof Error ? err.message : String(err),
+  };
+}
+
+async function loadSafe<T>(fn: () => Promise<T>): Promise<LoadResult<T>> {
+  try {
+    return { kind: "ok", data: await fn() };
+  } catch (err) {
+    if (isUnauthorizedError(err)) {
+      throw err;
+    }
+    if (isForbiddenError(err)) {
+      return {
+        kind: "forbidden",
+        message: "Local loopback access required for credential setup.",
+      };
+    }
+    if (err instanceof ApiError && err.status === 503) {
+      return { kind: "unavailable", message: err.message };
+    }
+    return {
+      kind: "error",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function collectKnownAccounts(
+  target: ConnectTargetResponse,
+  providers: readonly ProviderTargetResponse[],
+): string[] {
+  const seen = new Set<string>();
+  const accounts: string[] = [];
+  for (const acct of target.status?.accounts ?? []) {
+    const trimmed = acct.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      accounts.push(trimmed);
+    }
+  }
+  const targetName = target.name.toLowerCase();
+  for (const p of providers) {
+    if (p.provider.toLowerCase() === targetName && p.account) {
+      const trimmed = p.account.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        accounts.push(trimmed);
+      }
+    }
+  }
+  return accounts;
+}
+
+function unavailableMessage<T>(res: LoadResult<T>): string | undefined {
+  return res.kind === "unavailable" ? res.message : undefined;
+}
+
+function errorMessage<T>(res: LoadResult<T>): string | undefined {
+  return res.kind === "error" ? res.message : undefined;
+}
+
+function defaultModelForServer(server: LocalServerResponse): string {
+  if (server.recommended_model && server.models.includes(server.recommended_model)) {
+    return server.recommended_model;
+  }
+  return server.models[0] ?? "";
+}
+
+export function ConnectView() {
+  // Initial loads live inside ConnectView so App's boundaryKey remount resets
+  // them cleanly on Retry, Unlock, Clear token, and navigation.
+  // Never call discoverLocalLLMs() on mount; local servers are probed only on explicit click.
+  const initialTargets = createMemo(() => loadSafe<ConnectTargetsResponse>(listConnectTargets));
+  const initialAuthStatus = createMemo(() => loadSafe<AuthStatusResponse>(getAuthStatus));
+  const initialProviders = createMemo(() => loadSafe<ProvidersResponse>(listProviders));
+
+  const [targetsOverride, setTargetsOverride] = createSignal<LoadResult<ConnectTargetsResponse>>();
+  const [authStatusOverride, setAuthStatusOverride] =
+    createSignal<LoadResult<AuthStatusResponse>>();
+  const [providersOverride, setProvidersOverride] = createSignal<LoadResult<ProvidersResponse>>();
+  const [authError, setAuthError] = createSignal<ApiError | null>(null);
+  const [loopbackForbidden, setLoopbackForbidden] = createSignal(false);
+
+  // Per-target connect state
+  const [accountChoices, setAccountChoices] = createSignal<Record<string, string>>({});
+  const [customAccounts, setCustomAccounts] = createSignal<Record<string, string>>({});
+  const [pasteDrafts, setPasteDrafts] = createSignal<Record<string, string>>({});
+  const [connectFlows, setConnectFlows] = createSignal<Record<string, ConnectFlowResponse>>({});
+  const [connectBusy, setConnectBusy] = createSignal<Record<string, boolean>>({});
+  const [connectFeedback, setConnectFeedback] = createSignal<Record<string, ActionFeedback>>({});
+
+  // Per-provider AI OAuth state
+  const [authFlows, setAuthFlows] = createSignal<Record<string, AuthFlowState>>({});
+  const [authBusy, setAuthBusy] = createSignal<Record<string, boolean>>({});
+  const [authFeedback, setAuthFeedback] = createSignal<Record<string, ActionFeedback>>({});
+
+  // Shared inline disconnect confirm key: "target:<name>" or "cred:<provider>"
+  const [confirmDisconnectKey, setConfirmDisconnectKey] = createSignal<string | null>(null);
+  const [disconnectBusyKey, setDisconnectBusyKey] = createSignal<string | null>(null);
+  const [credFeedback, setCredFeedback] = createSignal<ActionFeedback | null>(null);
+
+  // Local LLM discovery & selection (explicit user action only)
+  const [localServers, setLocalServers] = createSignal<LocalServerResponse[] | null>(null);
+  const [discovering, setDiscovering] = createSignal(false);
+  const [localFeedback, setLocalFeedback] = createSignal<ActionFeedback | null>(null);
+  const [selectedLocalModels, setSelectedLocalModels] = createSignal<Record<string, string>>({});
+  const [selectingLocalKey, setSelectingLocalKey] = createSignal<string | null>(null);
+
+  let disposed = false;
+  let targetsSeq = 0;
+  let authStatusSeq = 0;
+  let providersSeq = 0;
+  let discoverSeq = 0;
+
+  const connectPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const connectPollControllers = new Map<string, AbortController>();
+  const connectPollSeq = new Map<string, number>();
+
+  const authPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const authPollControllers = new Map<string, AbortController>();
+  const authPollSeq = new Map<string, number>();
+
+  function stopConnectPoll(target: string) {
+    connectPollSeq.set(target, (connectPollSeq.get(target) ?? 0) + 1);
+    const timer = connectPollTimers.get(target);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      connectPollTimers.delete(target);
+    }
+    const controller = connectPollControllers.get(target);
+    if (controller) {
+      controller.abort();
+      connectPollControllers.delete(target);
+    }
+  }
+
+  function stopAuthPoll(provider: string) {
+    authPollSeq.set(provider, (authPollSeq.get(provider) ?? 0) + 1);
+    const timer = authPollTimers.get(provider);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      authPollTimers.delete(provider);
+    }
+    const controller = authPollControllers.get(provider);
+    if (controller) {
+      controller.abort();
+      authPollControllers.delete(provider);
+    }
+  }
+
+  onSettled(() => {
+    return () => {
+      disposed = true;
+      for (const timer of connectPollTimers.values()) {
+        clearTimeout(timer);
+      }
+      connectPollTimers.clear();
+      for (const controller of connectPollControllers.values()) {
+        controller.abort();
+      }
+      connectPollControllers.clear();
+
+      for (const timer of authPollTimers.values()) {
+        clearTimeout(timer);
+      }
+      authPollTimers.clear();
+      for (const controller of authPollControllers.values()) {
+        controller.abort();
+      }
+      authPollControllers.clear();
+    };
+  });
+
+  // Propagate 401 unauthorized from mutations/polls into App's <Errored>.
+  const authGuard = createMemo(() => {
+    const err = authError();
+    if (err) {
+      throw err;
+    }
+    return null;
+  });
+
+  const targetsResult = () => targetsOverride() ?? initialTargets();
+  const authStatusResult = () => authStatusOverride() ?? initialAuthStatus();
+  const providersResult = () => providersOverride() ?? initialProviders();
+
+  const showLoopbackBanner = createMemo(
+    () =>
+      loopbackForbidden() ||
+      targetsResult().kind === "forbidden" ||
+      authStatusResult().kind === "forbidden",
+  );
+
+  const guidedTargets = createMemo<ConnectTargetResponse[]>(() => {
+    const res = targetsResult();
+    return res.kind === "ok" ? res.data.targets : [];
+  });
+
+  const providerList = createMemo<ProviderTargetResponse[]>(() => {
+    const res = providersResult();
+    return res.kind === "ok" ? res.data.providers : [];
+  });
+
+  const cliOnlyProviders = createMemo<ProviderTargetResponse[]>(() => {
+    const all = providerList();
+    const res = targetsResult();
+    if (res.kind !== "ok") {
+      return all;
+    }
+    const guidedNames = new Set(res.data.targets.map((t) => t.name.toLowerCase()));
+    return all.filter((p) => !guidedNames.has(p.provider.toLowerCase()));
+  });
+
+  const authStatus = createMemo<AuthStatusResponse | undefined>(() => {
+    const res = authStatusResult();
+    return res.kind === "ok" ? res.data : undefined;
+  });
+
+  const oauthProviders = createMemo<string[]>(() => {
+    const st = authStatus();
+    if (!st) {
+      return [];
+    }
+    return st.registered_providers.filter((p) => {
+      const lower = p.toLowerCase();
+      return lower !== "ollama" && lower !== "lmstudio";
+    });
+  });
+
+  function savedCredentialFor(provider: string): RedactedStatus | undefined {
+    const st = authStatus();
+    if (!st) {
+      return undefined;
+    }
+    const lower = provider.toLowerCase();
+    return st.credentials.find((c) => c.provider.toLowerCase() === lower);
+  }
+
+  function resolveSelectedAccount(target: ConnectTargetResponse): string {
+    if (!target.supports_accounts) {
+      return "";
+    }
+    const choice = accountChoices()[target.name] ?? "";
+    if (choice === CUSTOM_ACCOUNT_OPTION) {
+      return (customAccounts()[target.name] ?? "").trim();
+    }
+    return choice.trim();
+  }
+
+  function setConnectBusyFlag(target: string, busy: boolean) {
+    setConnectBusy((prev) => ({ ...prev, [target]: busy }));
+  }
+
+  function setConnectTargetFeedback(target: string, feedback: ActionFeedback | undefined) {
+    setConnectFeedback((prev) => {
+      const next = { ...prev };
+      if (feedback) {
+        next[target] = feedback;
+      } else {
+        delete next[target];
+      }
+      return next;
+    });
+  }
+
+  function setAuthBusyFlag(provider: string, busy: boolean) {
+    setAuthBusy((prev) => ({ ...prev, [provider]: busy }));
+  }
+
+  function setAuthProviderFeedback(provider: string, feedback: ActionFeedback | undefined) {
+    setAuthFeedback((prev) => {
+      const next = { ...prev };
+      if (feedback) {
+        next[provider] = feedback;
+      } else {
+        delete next[provider];
+      }
+      return next;
+    });
+  }
+
+  function clearPasteDraft(target: string) {
+    setPasteDrafts((prev) => {
+      if (!(target in prev) || prev[target] === "") {
+        return prev;
+      }
+      return { ...prev, [target]: "" };
+    });
+  }
+
+  async function refreshTargets() {
+    const seq = ++targetsSeq;
+    try {
+      const data = await listConnectTargets();
+      if (disposed || seq !== targetsSeq) {
+        return;
+      }
+      setTargetsOverride({ kind: "ok", data });
+    } catch (err) {
+      if (disposed || seq !== targetsSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+        setTargetsOverride({ kind: "forbidden", message: desc.message });
+      } else if (desc.kind === "unavailable") {
+        setTargetsOverride({ kind: "unavailable", message: desc.message });
+      } else {
+        setTargetsOverride({ kind: "error", message: desc.message });
+      }
+    }
+  }
+
+  async function refreshProviders() {
+    const seq = ++providersSeq;
+    try {
+      const data = await listProviders();
+      if (disposed || seq !== providersSeq) {
+        return;
+      }
+      setProvidersOverride({ kind: "ok", data });
+    } catch (err) {
+      if (disposed || seq !== providersSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setProvidersOverride({ kind: "forbidden", message: desc.message });
+      } else if (desc.kind === "unavailable") {
+        setProvidersOverride({ kind: "unavailable", message: desc.message });
+      } else {
+        setProvidersOverride({ kind: "error", message: desc.message });
+      }
+    }
+  }
+
+  async function refreshAuthStatus() {
+    const seq = ++authStatusSeq;
+    try {
+      const data = await getAuthStatus();
+      if (disposed || seq !== authStatusSeq) {
+        return;
+      }
+      setAuthStatusOverride({ kind: "ok", data });
+    } catch (err) {
+      if (disposed || seq !== authStatusSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+        setAuthStatusOverride({ kind: "forbidden", message: desc.message });
+      } else if (desc.kind === "unavailable") {
+        setAuthStatusOverride({ kind: "unavailable", message: desc.message });
+      } else {
+        setAuthStatusOverride({ kind: "error", message: desc.message });
+      }
+    }
+  }
+
+  function scheduleConnectPoll(target: string, flowId: string, seq: number) {
+    if (disposed || seq !== connectPollSeq.get(target)) {
+      return;
+    }
+    const timer = setTimeout(async () => {
+      connectPollTimers.delete(target);
+      if (disposed || seq !== connectPollSeq.get(target)) {
+        return;
+      }
+      const controller = new AbortController();
+      connectPollControllers.set(target, controller);
+      try {
+        const snap = await getConnectFlow(flowId, controller.signal);
+        if (disposed || seq !== connectPollSeq.get(target)) {
+          return;
+        }
+        connectPollControllers.delete(target);
+        setConnectFlows((prev) => ({ ...prev, [target]: snap }));
+        if (isConnectTerminal(snap.state)) {
+          if (snap.state === "completed") {
+            void refreshTargets();
+            void refreshProviders();
+          }
+          return;
+        }
+        scheduleConnectPoll(target, flowId, seq);
+      } catch (err) {
+        connectPollControllers.delete(target);
+        if (isAbortError(err) || disposed || seq !== connectPollSeq.get(target)) {
+          return;
+        }
+        if (isUnauthorizedError(err)) {
+          stopConnectPoll(target);
+          setAuthError(err);
+          return;
+        }
+        stopConnectPoll(target);
+        const desc = describeActionError(err);
+        if (desc.kind === "forbidden") {
+          setLoopbackForbidden(true);
+        } else {
+          setConnectTargetFeedback(target, { kind: desc.kind, message: desc.message });
+        }
+      }
+    }, POLL_INTERVAL_MS);
+    connectPollTimers.set(target, timer);
+  }
+
+  function scheduleAuthPoll(provider: string, flowId: string, seq: number) {
+    if (disposed || seq !== authPollSeq.get(provider)) {
+      return;
+    }
+    const timer = setTimeout(async () => {
+      authPollTimers.delete(provider);
+      if (disposed || seq !== authPollSeq.get(provider)) {
+        return;
+      }
+      const controller = new AbortController();
+      authPollControllers.set(provider, controller);
+      try {
+        const snap = await getAuthFlow(flowId, controller.signal);
+        if (disposed || seq !== authPollSeq.get(provider)) {
+          return;
+        }
+        authPollControllers.delete(provider);
+        setAuthFlows((prev) => ({ ...prev, [provider]: snap }));
+        if (isAuthTerminal(snap.status)) {
+          if (snap.status === "completed") {
+            void refreshAuthStatus();
+          }
+          return;
+        }
+        scheduleAuthPoll(provider, flowId, seq);
+      } catch (err) {
+        authPollControllers.delete(provider);
+        if (isAbortError(err) || disposed || seq !== authPollSeq.get(provider)) {
+          return;
+        }
+        if (isUnauthorizedError(err)) {
+          stopAuthPoll(provider);
+          setAuthError(err);
+          return;
+        }
+        stopAuthPoll(provider);
+        const desc = describeActionError(err);
+        if (desc.kind === "forbidden") {
+          setLoopbackForbidden(true);
+        } else {
+          setAuthProviderFeedback(provider, { kind: desc.kind, message: desc.message });
+        }
+      }
+    }, POLL_INTERVAL_MS);
+    authPollTimers.set(provider, timer);
+  }
+
+  async function handleStartConnect(target: ConnectTargetResponse, mode: "browser" | "paste") {
+    if (connectBusy()[target.name]) {
+      return;
+    }
+    const account = resolveSelectedAccount(target);
+    let paste: string | undefined;
+    if (mode === "paste") {
+      const raw = (pasteDrafts()[target.name] ?? "").trim();
+      if (!raw) {
+        setConnectTargetFeedback(target.name, {
+          kind: "error",
+          message: "Paste credentials before submitting.",
+        });
+        return;
+      }
+      paste = raw;
+      clearPasteDraft(target.name);
+    }
+
+    stopConnectPoll(target.name);
+    setConfirmDisconnectKey((cur) => (cur === `target:${target.name}` ? null : cur));
+    setConnectTargetFeedback(target.name, undefined);
+    setConnectBusyFlag(target.name, true);
+
+    const payload: { account?: string; paste?: string } = {};
+    if (account) {
+      payload.account = account;
+    }
+    if (paste !== undefined) {
+      payload.paste = paste;
+    }
+
+    try {
+      const snap = await startConnect(target.name, payload);
+      if (disposed) {
+        return;
+      }
+      setConnectFlows((prev) => ({ ...prev, [target.name]: snap }));
+      if (isConnectTerminal(snap.state)) {
+        if (snap.state === "completed") {
+          void refreshTargets();
+          void refreshProviders();
+        }
+        return;
+      }
+      const seq = (connectPollSeq.get(target.name) ?? 0) + 1;
+      connectPollSeq.set(target.name, seq);
+      scheduleConnectPoll(target.name, snap.flow_id, seq);
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+      } else {
+        setConnectTargetFeedback(target.name, { kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed) {
+        setConnectBusyFlag(target.name, false);
+      }
+    }
+  }
+
+  async function handleCancelConnect(targetName: string, flowId: string) {
+    if (connectBusy()[targetName]) {
+      return;
+    }
+    clearPasteDraft(targetName);
+    setConnectTargetFeedback(targetName, undefined);
+    setConnectBusyFlag(targetName, true);
+    try {
+      const res = await cancelConnectFlow(flowId);
+      if (disposed) {
+        return;
+      }
+      stopConnectPoll(targetName);
+      setConnectFlows((prev) => {
+        const current = prev[targetName];
+        return {
+          ...prev,
+          [targetName]: {
+            flow_id: res.flow_id,
+            target: current?.target ?? targetName,
+            account: current?.account,
+            state: res.state,
+            message: res.message,
+          },
+        };
+      });
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopConnectPoll(targetName);
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        stopConnectPoll(targetName);
+        setLoopbackForbidden(true);
+      } else {
+        setConnectTargetFeedback(targetName, { kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed) {
+        setConnectBusyFlag(targetName, false);
+      }
+    }
+  }
+
+  async function handleDisconnectTarget(target: ConnectTargetResponse) {
+    const key = `target:${target.name}`;
+    if (disconnectBusyKey() === key) {
+      return;
+    }
+    const account = resolveSelectedAccount(target);
+    setConnectTargetFeedback(target.name, undefined);
+    setDisconnectBusyKey(key);
+    try {
+      await disconnectTarget(target.name, account || undefined);
+      if (disposed) {
+        return;
+      }
+      stopConnectPoll(target.name);
+      setConfirmDisconnectKey(null);
+      setConnectFlows((prev) => {
+        const next = { ...prev };
+        delete next[target.name];
+        return next;
+      });
+      await Promise.all([refreshTargets(), refreshProviders()]);
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+      } else {
+        setConnectTargetFeedback(target.name, { kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed) {
+        setDisconnectBusyKey((cur) => (cur === key ? null : cur));
+      }
+    }
+  }
+
+  async function handleStartAuth(provider: string) {
+    if (authBusy()[provider]) {
+      return;
+    }
+    stopAuthPoll(provider);
+    setAuthProviderFeedback(provider, undefined);
+    setCredFeedback(null);
+    setConfirmDisconnectKey((cur) => (cur === `cred:${provider}` ? null : cur));
+    setAuthBusyFlag(provider, true);
+    try {
+      const res = await startAuth(provider, { open_browser: false });
+      if (disposed) {
+        return;
+      }
+      setAuthFlows((prev) => ({
+        ...prev,
+        [provider]: {
+          flow_id: res.flow_id,
+          provider: res.provider,
+          status: res.status,
+          auth_url: res.auth_url,
+          redirect_uri: res.redirect_uri,
+          expires_at: res.expires_at,
+          browser_opened: res.browser_opened,
+        },
+      }));
+      if (isAuthTerminal(res.status)) {
+        if (res.status === "completed") {
+          void refreshAuthStatus();
+        }
+        return;
+      }
+      const seq = (authPollSeq.get(provider) ?? 0) + 1;
+      authPollSeq.set(provider, seq);
+      scheduleAuthPoll(provider, res.flow_id, seq);
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+      } else {
+        setAuthProviderFeedback(provider, { kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed) {
+        setAuthBusyFlag(provider, false);
+      }
+    }
+  }
+
+  async function handleCancelAuth(provider: string, flowId: string) {
+    if (authBusy()[provider]) {
+      return;
+    }
+    setAuthProviderFeedback(provider, undefined);
+    setAuthBusyFlag(provider, true);
+    try {
+      const res = await cancelAuthFlow(flowId);
+      if (disposed) {
+        return;
+      }
+      stopAuthPoll(provider);
+      setAuthFlows((prev) => ({
+        ...prev,
+        [provider]: {
+          flow_id: res.flow_id,
+          provider,
+          status: res.status,
+        },
+      }));
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopAuthPoll(provider);
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        stopAuthPoll(provider);
+        setLoopbackForbidden(true);
+      } else {
+        setAuthProviderFeedback(provider, { kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed) {
+        setAuthBusyFlag(provider, false);
+      }
+    }
+  }
+
+  async function handleDisconnectAuth(provider: string) {
+    const key = `cred:${provider}`;
+    if (disconnectBusyKey() === key) {
+      return;
+    }
+    setCredFeedback(null);
+    setAuthProviderFeedback(provider, undefined);
+    setDisconnectBusyKey(key);
+    try {
+      await disconnectAuth(provider);
+      if (disposed) {
+        return;
+      }
+      stopAuthPoll(provider);
+      setConfirmDisconnectKey(null);
+      setAuthFlows((prev) => {
+        const next = { ...prev };
+        delete next[provider];
+        return next;
+      });
+      await refreshAuthStatus();
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+      } else {
+        setCredFeedback({ kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed) {
+        setDisconnectBusyKey((cur) => (cur === key ? null : cur));
+      }
+    }
+  }
+
+  async function handleDiscoverLocal() {
+    if (discovering()) {
+      return;
+    }
+    const seq = ++discoverSeq;
+    setDiscovering(true);
+    setLocalFeedback(null);
+    try {
+      const res = await discoverLocalLLMs();
+      if (disposed || seq !== discoverSeq) {
+        return;
+      }
+      setLocalServers(res.servers);
+      setSelectedLocalModels((prev) => {
+        const next: Record<string, string> = {};
+        for (const srv of res.servers) {
+          const key = `${srv.kind}:${srv.base_url}`;
+          const existing = prev[key];
+          if (existing && srv.models.includes(existing)) {
+            next[key] = existing;
+          } else {
+            const model = defaultModelForServer(srv);
+            if (model) {
+              next[key] = model;
+            }
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      if (disposed || seq !== discoverSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+      } else {
+        setLocalFeedback({ kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed && seq === discoverSeq) {
+        setDiscovering(false);
+      }
+    }
+  }
+
+  async function handleSelectLocal(server: LocalServerResponse) {
+    const key = `${server.kind}:${server.base_url}`;
+    if (selectingLocalKey() === key) {
+      return;
+    }
+    const model = (selectedLocalModels()[key] ?? defaultModelForServer(server)).trim();
+    if (!model) {
+      setLocalFeedback({ kind: "error", message: "Select a model before saving." });
+      return;
+    }
+    setLocalFeedback(null);
+    setSelectingLocalKey(key);
+    try {
+      const res = await selectLocalLLM({
+        provider: server.kind,
+        base_url: server.base_url,
+        model,
+      });
+      if (disposed) {
+        return;
+      }
+      setAuthStatusOverride((prev) => {
+        const base = prev ?? initialAuthStatus();
+        if (base.kind !== "ok") {
+          return prev;
+        }
+        const remaining = base.data.credentials.filter(
+          (c) => c.provider.toLowerCase() !== res.credential.provider.toLowerCase(),
+        );
+        return {
+          kind: "ok",
+          data: {
+            ...base.data,
+            credentials: [...remaining, res.credential],
+            effective_backend: res.effective_backend,
+          },
+        };
+      });
+      void refreshAuthStatus();
+    } catch (err) {
+      if (disposed) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setLoopbackForbidden(true);
+      } else {
+        setLocalFeedback({ kind: desc.kind, message: desc.message });
+      }
+    } finally {
+      if (!disposed) {
+        setSelectingLocalKey((cur) => (cur === key ? null : cur));
+      }
+    }
+  }
+
+  return (
+    <div class="connect-stack">
+      {authGuard()}
+
+      <Show when={showLoopbackBanner()}>
+        <div role="alert" class="error-banner connect-loopback-banner">
+          <strong>Local loopback access required for credential setup</strong>
+          <span>
+            Open itemize from the local loopback address (for example{" "}
+            <code class="connect-code">127.0.0.1</code>) to connect retailers or configure AI
+            credentials. Your API token was not cleared.
+          </span>
+        </div>
+      </Show>
+
+      <section class="connect-section" aria-labelledby="connect-retailers-heading">
+        <div class="section-head">
+          <h2 id="connect-retailers-heading">Monarch &amp; Retailers</h2>
+        </div>
+
+        <Show when={unavailableMessage(targetsResult())}>
+          {(msg) => (
+            <p role="status" class="notice-banner">
+              Guided connections unavailable: {msg()}
+            </p>
+          )}
+        </Show>
+
+        <Show when={errorMessage(targetsResult())}>
+          {(msg) => (
+            <p role="alert" class="error-banner">
+              Could not load connect targets: {msg()}
+            </p>
+          )}
+        </Show>
+
+        <Show
+          when={targetsResult().kind !== "ok" || guidedTargets().length > 0}
+          fallback={<p class="empty-state">No guided connect targets registered.</p>}
+        >
+          <div class="connect-grid">
+            <For each={guidedTargets()}>
+              {(target) => {
+                const knownAccounts = () => collectKnownAccounts(target, providerList());
+                const flow = () => connectFlows()[target.name];
+                const flowActive = () => {
+                  const f = flow();
+                  return f !== undefined && !isConnectTerminal(f.state);
+                };
+                const busy = () => Boolean(connectBusy()[target.name]);
+                const feedback = () => connectFeedback()[target.name];
+                const confirmKey = () => `target:${target.name}`;
+                const selectedAcct = () => resolveSelectedAccount(target);
+                const pasteValue = () => pasteDrafts()[target.name] ?? "";
+                const accountChoice = () => accountChoices()[target.name] ?? "";
+
+                return (
+                  <article class="card connect-card" aria-labelledby={`connect-${target.name}`}>
+                    <div class="connect-card-head">
+                      <h3 id={`connect-${target.name}`} class="connect-card-title">
+                        {target.display_name}
+                      </h3>
+                      <span
+                        class={[
+                          "badge",
+                          {
+                            "badge-ok": Boolean(target.status?.connected),
+                            "badge-muted": !target.status?.connected,
+                          },
+                        ]}
+                      >
+                        {target.status?.connected ? "Connected" : "Not connected"}
+                      </span>
+                    </div>
+
+                    <Show when={target.status?.connected}>
+                      <div class="connect-meta">
+                        <Show when={target.status?.source}>
+                          {(source) => (
+                            <span class="connect-meta-row">
+                              <span class="connect-meta-key">Source:</span> {source()}
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={target.status?.expires_at}>
+                          {(expiresAt) => (
+                            <span class="connect-meta-row">
+                              <span class="connect-meta-key">Expires:</span>{" "}
+                              <time datetime={expiresAt()}>{formatTimestamp(expiresAt())}</time>
+                            </span>
+                          )}
+                        </Show>
+                        <Show when={target.status?.accounts && target.status.accounts.length > 0}>
+                          <span class="connect-meta-row">
+                            <span class="connect-meta-key">Accounts:</span>{" "}
+                            {target.status?.accounts?.join(", ")}
+                          </span>
+                        </Show>
+                      </div>
+                    </Show>
+
+                    <Show when={target.supports_accounts}>
+                      <div class="field">
+                        <label for={`connect-account-${target.name}`}>Account</label>
+                        <select
+                          id={`connect-account-${target.name}`}
+                          class="select"
+                          value={accountChoice()}
+                          onChange={(e) => {
+                            const val = e.currentTarget.value;
+                            setAccountChoices((prev) => ({ ...prev, [target.name]: val }));
+                          }}
+                        >
+                          <option value="">Default account</option>
+                          <For each={knownAccounts()}>
+                            {(acct) => <option value={acct}>{acct}</option>}
+                          </For>
+                          <option value={CUSTOM_ACCOUNT_OPTION}>Other account…</option>
+                        </select>
+                        <Show when={accountChoice() === CUSTOM_ACCOUNT_OPTION}>
+                          <input
+                            type="text"
+                            class="input"
+                            aria-label={`${target.display_name} custom account`}
+                            placeholder="e.g. partner"
+                            autocomplete="off"
+                            value={customAccounts()[target.name] ?? ""}
+                            onInput={(e) => {
+                              const val = e.currentTarget.value;
+                              setCustomAccounts((prev) => ({ ...prev, [target.name]: val }));
+                            }}
+                          />
+                        </Show>
+                      </div>
+                    </Show>
+
+                    <div class="connect-actions">
+                      <button
+                        type="button"
+                        class="btn-primary"
+                        disabled={busy() || flowActive()}
+                        onClick={() => void handleStartConnect(target, "browser")}
+                      >
+                        Connect
+                      </button>
+                      <Show
+                        when={target.status?.connected && confirmDisconnectKey() !== confirmKey()}
+                      >
+                        <button
+                          type="button"
+                          class="btn-secondary"
+                          disabled={disconnectBusyKey() === confirmKey()}
+                          onClick={() => setConfirmDisconnectKey(confirmKey())}
+                        >
+                          Disconnect
+                        </button>
+                      </Show>
+                    </div>
+
+                    <Show when={confirmDisconnectKey() === confirmKey()}>
+                      <section class="inline-confirm" aria-label="Confirm disconnect">
+                        <span>
+                          Disconnect {target.display_name}
+                          {selectedAcct() ? ` (${selectedAcct()})` : ""}?
+                        </span>
+                        <div class="connect-actions">
+                          <button
+                            type="button"
+                            class="btn-danger"
+                            disabled={disconnectBusyKey() === confirmKey()}
+                            onClick={() => void handleDisconnectTarget(target)}
+                          >
+                            Confirm disconnect
+                          </button>
+                          <button
+                            type="button"
+                            class="btn-secondary"
+                            disabled={disconnectBusyKey() === confirmKey()}
+                            onClick={() => setConfirmDisconnectKey(null)}
+                          >
+                            Keep connected
+                          </button>
+                        </div>
+                      </section>
+                    </Show>
+
+                    <Show when={target.supports_paste}>
+                      <div class="connect-paste">
+                        <div class="field">
+                          <label for={`connect-paste-${target.name}`}>Paste credentials</label>
+                          <textarea
+                            id={`connect-paste-${target.name}`}
+                            class="textarea"
+                            autocomplete="off"
+                            spellcheck={false}
+                            placeholder="Paste session data or cookie payload"
+                            value={pasteValue()}
+                            onInput={(e) => {
+                              const val = e.currentTarget.value;
+                              setPasteDrafts((prev) => ({ ...prev, [target.name]: val }));
+                            }}
+                          />
+                        </div>
+                        <div class="connect-actions">
+                          <button
+                            type="button"
+                            class="btn-secondary"
+                            disabled={busy() || flowActive()}
+                            onClick={() => void handleStartConnect(target, "paste")}
+                          >
+                            Submit paste
+                          </button>
+                          <Show when={pasteValue().length > 0}>
+                            <button
+                              type="button"
+                              class="btn-secondary"
+                              onClick={() => clearPasteDraft(target.name)}
+                            >
+                              Clear paste
+                            </button>
+                          </Show>
+                        </div>
+                      </div>
+                    </Show>
+
+                    <Show when={flow()}>
+                      {(f) => (
+                        <div class="connect-flow-box" role="status">
+                          <div class="connect-flow-head">
+                            <span class={["badge", flowBadgeClass(f().state)]}>
+                              {flowStateLabel(f().state)}
+                            </span>
+                            <Show when={!isConnectTerminal(f().state)}>
+                              <button
+                                type="button"
+                                class="btn-secondary"
+                                disabled={busy() || f().state === "committing"}
+                                onClick={() => void handleCancelConnect(target.name, f().flow_id)}
+                              >
+                                Cancel
+                              </button>
+                            </Show>
+                          </div>
+                          <Show when={f().message}>
+                            {(msg) => <p class="connect-flow-message">{msg()}</p>}
+                          </Show>
+                          <Show when={f().connection?.storage_backend}>
+                            {(backend) => <p class="meta-label">Stored in {backend()}</p>}
+                          </Show>
+                          <Show when={f().connection?.shadow_warning}>
+                            {(warn) => <p class="connect-flow-warning">{warn()}</p>}
+                          </Show>
+                          <Show when={f().error}>
+                            {(errMsg) => <p class="connect-flow-error">{errMsg()}</p>}
+                          </Show>
+                        </div>
+                      )}
+                    </Show>
+
+                    <Show when={feedback()}>
+                      {(fb) => (
+                        <p
+                          role={fb().kind === "unavailable" ? "status" : "alert"}
+                          class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+                        >
+                          {fb().message}
+                        </p>
+                      )}
+                    </Show>
+                  </article>
+                );
+              }}
+            </For>
+          </div>
+        </Show>
+
+        <div class="connect-subsection">
+          <h3>
+            {targetsResult().kind === "ok" ? "CLI-only providers" : "Provider status (CLI hints)"}
+          </h3>
+          <Show when={unavailableMessage(providersResult())}>
+            {(msg) => (
+              <p role="status" class="notice-banner">
+                Provider list unavailable: {msg()}
+              </p>
+            )}
+          </Show>
+          <Show when={errorMessage(providersResult())}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                Could not load providers: {msg()}
+              </p>
+            )}
+          </Show>
+          <Show
+            when={providersResult().kind !== "ok" || cliOnlyProviders().length > 0}
+            fallback={<p class="empty-state">No additional CLI-only providers.</p>}
+          >
+            <div class="connect-grid">
+              <For each={cliOnlyProviders()}>
+                {(provider) => (
+                  <article class="card connect-card">
+                    <div class="connect-card-head">
+                      <h4 class="connect-card-title">{provider.display_name}</h4>
+                      <div class="connect-badges">
+                        <span class={["badge", providerStatusBadgeClass(provider.status)]}>
+                          {provider.status}
+                        </span>
+                        <span class="badge badge-muted">CLI only</span>
+                      </div>
+                    </div>
+                    <Show when={provider.detail}>
+                      {(detail) => <p class="meta-label">{detail()}</p>}
+                    </Show>
+                    <Show when={provider.fix_hint}>
+                      {(hint) => (
+                        <p class="connect-hint">
+                          <span class="fix-label">CLI setup:</span>{" "}
+                          <code class="connect-code">{hint()}</code>
+                        </p>
+                      )}
+                    </Show>
+                  </article>
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
+      </section>
+
+      <section class="connect-section" aria-labelledby="connect-ai-heading">
+        <div class="section-head">
+          <h2 id="connect-ai-heading">AI Categorizer</h2>
+        </div>
+
+        <Show when={unavailableMessage(authStatusResult())}>
+          {(msg) => (
+            <p role="status" class="notice-banner">
+              AI auth status unavailable: {msg()}
+            </p>
+          )}
+        </Show>
+
+        <Show when={errorMessage(authStatusResult())}>
+          {(msg) => (
+            <p role="alert" class="error-banner">
+              Could not load AI auth status: {msg()}
+            </p>
+          )}
+        </Show>
+
+        <Show when={authStatus()}>
+          {(st) => (
+            <>
+              <div class="card connect-card">
+                <div class="connect-card-head">
+                  <h3 class="connect-card-title">Effective backend</h3>
+                  <span
+                    class={[
+                      "badge",
+                      {
+                        "badge-ok": st().effective_backend.configured,
+                        "badge-warn": !st().effective_backend.configured,
+                      },
+                    ]}
+                  >
+                    {st().effective_backend.configured ? "Configured" : "Not configured"}
+                  </span>
+                </div>
+                <dl class="connect-dl">
+                  <div class="connect-dl-item">
+                    <dt>Provider</dt>
+                    <dd>{st().effective_backend.provider || "—"}</dd>
+                  </div>
+                  <div class="connect-dl-item">
+                    <dt>Model</dt>
+                    <dd>{st().effective_backend.model || "—"}</dd>
+                  </div>
+                  <div class="connect-dl-item">
+                    <dt>Endpoint</dt>
+                    <dd>{st().effective_backend.endpoint || "—"}</dd>
+                  </div>
+                  <div class="connect-dl-item">
+                    <dt>Precedence source</dt>
+                    <dd>{st().effective_backend.precedence_source || "none"}</dd>
+                  </div>
+                  <div class="connect-dl-item">
+                    <dt>Credential storage</dt>
+                    <dd>{st().storage}</dd>
+                  </div>
+                </dl>
+                <Show
+                  when={
+                    st().effective_backend.warnings &&
+                    (st().effective_backend.warnings?.length ?? 0) > 0
+                  }
+                >
+                  <ul class="connect-warnings">
+                    <For each={st().effective_backend.warnings ?? []}>
+                      {(warning) => <li>{warning}</li>}
+                    </For>
+                  </ul>
+                </Show>
+                <Show when={st().effective_backend.error}>
+                  {(errMsg) => (
+                    <p role="alert" class="error-banner">
+                      {errMsg()}
+                    </p>
+                  )}
+                </Show>
+                <Show when={st().effective_backend.fix_hint}>
+                  {(hint) => (
+                    <p class="connect-hint">
+                      <span class="fix-label">Fix:</span> {hint()}
+                    </p>
+                  )}
+                </Show>
+              </div>
+
+              <div class="connect-subsection">
+                <h3>OAuth providers</h3>
+                <Show
+                  when={oauthProviders().length > 0}
+                  fallback={<p class="empty-state">No OAuth providers registered.</p>}
+                >
+                  <div class="connect-grid">
+                    <For each={oauthProviders()}>
+                      {(provider) => {
+                        const saved = () => savedCredentialFor(provider);
+                        const flow = () => authFlows()[provider];
+                        const safeAuthUrl = () => validateHttpsAuthUrl(flow()?.auth_url);
+                        const hasUnsafeAuthUrl = () =>
+                          Boolean(flow()?.auth_url) && safeAuthUrl() === null;
+                        const flowActive = () => {
+                          const f = flow();
+                          return f !== undefined && !isAuthTerminal(f.status);
+                        };
+                        const busy = () => Boolean(authBusy()[provider]);
+                        const feedback = () => authFeedback()[provider];
+
+                        return (
+                          <article class="card connect-card">
+                            <div class="connect-card-head">
+                              <h4 class="connect-card-title">{providerLabel(provider)}</h4>
+                              <span
+                                class={[
+                                  "badge",
+                                  {
+                                    "badge-ok": Boolean(saved() && !saved()?.expired),
+                                    "badge-fail": Boolean(saved()?.expired),
+                                    "badge-muted": !saved(),
+                                  },
+                                ]}
+                              >
+                                {saved()
+                                  ? saved()?.expired
+                                    ? "Expired"
+                                    : "Connected"
+                                  : "Not connected"}
+                              </span>
+                            </div>
+
+                            <div class="connect-actions">
+                              <button
+                                type="button"
+                                class="btn-primary"
+                                disabled={busy() || flowActive()}
+                                onClick={() => void handleStartAuth(provider)}
+                              >
+                                Connect {providerLabel(provider)}
+                              </button>
+                            </div>
+
+                            <Show when={flow()}>
+                              {(f) => (
+                                <div class="connect-flow-box" role="status">
+                                  <div class="connect-flow-head">
+                                    <span class={["badge", flowBadgeClass(f().status)]}>
+                                      {flowStateLabel(f().status)}
+                                    </span>
+                                    <Show when={!isAuthTerminal(f().status)}>
+                                      <button
+                                        type="button"
+                                        class="btn-secondary"
+                                        disabled={busy()}
+                                        onClick={() => void handleCancelAuth(provider, f().flow_id)}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </Show>
+                                  </div>
+                                  <Show when={!isAuthTerminal(f().status) ? safeAuthUrl() : null}>
+                                    {(url) => (
+                                      <a
+                                        href={url()}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        class="btn-secondary connect-auth-link"
+                                      >
+                                        Open authorization page
+                                      </a>
+                                    )}
+                                  </Show>
+                                  <Show when={hasUnsafeAuthUrl() && !isAuthTerminal(f().status)}>
+                                    <p role="alert" class="connect-flow-error">
+                                      Refused unsafe authorization URL (must use https:).
+                                    </p>
+                                  </Show>
+                                  <Show when={f().expires_at}>
+                                    {(expiresAt) => (
+                                      <p class="meta-label">
+                                        Expires{" "}
+                                        <time datetime={expiresAt()}>
+                                          {formatTimestamp(expiresAt())}
+                                        </time>
+                                      </p>
+                                    )}
+                                  </Show>
+                                  <Show when={f().error}>
+                                    {(errMsg) => <p class="connect-flow-error">{errMsg()}</p>}
+                                  </Show>
+                                </div>
+                              )}
+                            </Show>
+
+                            <Show when={feedback()}>
+                              {(fb) => (
+                                <p
+                                  role={fb().kind === "unavailable" ? "status" : "alert"}
+                                  class={
+                                    fb().kind === "unavailable" ? "notice-banner" : "error-banner"
+                                  }
+                                >
+                                  {fb().message}
+                                </p>
+                              )}
+                            </Show>
+                          </article>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+
+              <div class="connect-subsection">
+                <h3>Saved credentials</h3>
+                <Show when={credFeedback()}>
+                  {(fb) => (
+                    <p
+                      role={fb().kind === "unavailable" ? "status" : "alert"}
+                      class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+                    >
+                      {fb().message}
+                    </p>
+                  )}
+                </Show>
+                <Show
+                  when={st().credentials.length > 0}
+                  fallback={<p class="empty-state">No saved AI credentials.</p>}
+                >
+                  <ul class="connect-cred-list">
+                    <For each={st().credentials}>
+                      {(cred) => {
+                        const confirmKey = () => `cred:${cred.provider}`;
+                        return (
+                          <li class="connect-cred-row">
+                            <div class="connect-cred-main">
+                              <div class="connect-cred-info">
+                                <strong>{providerLabel(cred.provider)}</strong>
+                                <span class="badge badge-muted">{cred.kind}</span>
+                                <Show when={cred.expired}>
+                                  <span class="badge badge-fail">Expired</span>
+                                </Show>
+                                <Show when={cred.model}>
+                                  {(model) => <span class="meta-label">{model()}</span>}
+                                </Show>
+                                <Show when={cred.base_url}>
+                                  {(url) => <span class="meta-label">{url()}</span>}
+                                </Show>
+                                <Show when={cred.expires_at}>
+                                  {(expiresAt) => (
+                                    <span class="meta-label">
+                                      Expires{" "}
+                                      <time datetime={expiresAt()}>
+                                        {formatTimestamp(expiresAt())}
+                                      </time>
+                                    </span>
+                                  )}
+                                </Show>
+                              </div>
+                              <Show when={confirmDisconnectKey() !== confirmKey()}>
+                                <button
+                                  type="button"
+                                  class="btn-secondary"
+                                  disabled={disconnectBusyKey() === confirmKey()}
+                                  onClick={() => setConfirmDisconnectKey(confirmKey())}
+                                >
+                                  Disconnect
+                                </button>
+                              </Show>
+                            </div>
+                            <Show when={confirmDisconnectKey() === confirmKey()}>
+                              <section
+                                class="inline-confirm"
+                                aria-label={`Confirm disconnect ${cred.provider}`}
+                              >
+                                <span>
+                                  Remove saved credentials for {providerLabel(cred.provider)}?
+                                </span>
+                                <div class="connect-actions">
+                                  <button
+                                    type="button"
+                                    class="btn-danger"
+                                    disabled={disconnectBusyKey() === confirmKey()}
+                                    onClick={() => void handleDisconnectAuth(cred.provider)}
+                                  >
+                                    Confirm disconnect
+                                  </button>
+                                  <button
+                                    type="button"
+                                    class="btn-secondary"
+                                    disabled={disconnectBusyKey() === confirmKey()}
+                                    onClick={() => setConfirmDisconnectKey(null)}
+                                  >
+                                    Keep credentials
+                                  </button>
+                                </div>
+                              </section>
+                            </Show>
+                          </li>
+                        );
+                      }}
+                    </For>
+                  </ul>
+                </Show>
+              </div>
+            </>
+          )}
+        </Show>
+
+        <div class="connect-subsection">
+          <div class="section-head">
+            <h3>Local LLMs</h3>
+            <button
+              type="button"
+              class="btn-secondary"
+              disabled={discovering()}
+              aria-busy={discovering() ? "true" : "false"}
+              onClick={() => void handleDiscoverLocal()}
+            >
+              {discovering() ? "Discovering…" : "Discover local LLMs"}
+            </button>
+          </div>
+          <Show when={localServers() === null}>
+            <p class="empty-state">
+              Local LLM servers (Ollama, LM Studio) are only checked when you click Discover.
+            </p>
+          </Show>
+          <Show when={localFeedback()}>
+            {(fb) => (
+              <p
+                role={fb().kind === "unavailable" ? "status" : "alert"}
+                class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+              >
+                {fb().message}
+              </p>
+            )}
+          </Show>
+          <Show when={localServers()}>
+            {(servers) => (
+              <Show
+                when={servers().length > 0}
+                fallback={<p class="empty-state">No local LLM servers found.</p>}
+              >
+                <div class="connect-grid">
+                  <For each={servers()}>
+                    {(server) => {
+                      const key = () => `${server.kind}:${server.base_url}`;
+                      const selectId = () =>
+                        `local-model-${server.kind}-${server.base_url.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+                      const selectedModel = () =>
+                        selectedLocalModels()[key()] ?? defaultModelForServer(server);
+                      return (
+                        <article class="card connect-card">
+                          <div class="connect-card-head">
+                            <h4 class="connect-card-title">{server.name}</h4>
+                            <span
+                              class={[
+                                "badge",
+                                {
+                                  "badge-ok": server.reachable,
+                                  "badge-fail": !server.reachable,
+                                },
+                              ]}
+                            >
+                              {server.reachable ? "Reachable" : "Unreachable"}
+                            </span>
+                          </div>
+                          <p class="meta-label">{server.base_url}</p>
+                          <Show when={server.error}>
+                            {(errMsg) => <p class="connect-flow-error">{errMsg()}</p>}
+                          </Show>
+                          <Show when={server.reachable}>
+                            <Show
+                              when={server.models.length > 0}
+                              fallback={
+                                <p class="empty-state">
+                                  No selectable models found on this server.
+                                </p>
+                              }
+                            >
+                              <div class="connect-local-row">
+                                <div class="field">
+                                  <label for={selectId()}>Model</label>
+                                  <select
+                                    id={selectId()}
+                                    class="select"
+                                    value={selectedModel()}
+                                    onChange={(e) => {
+                                      const val = e.currentTarget.value;
+                                      setSelectedLocalModels((prev) => ({ ...prev, [key()]: val }));
+                                    }}
+                                  >
+                                    <For each={server.models}>
+                                      {(model) => (
+                                        <option value={model}>
+                                          {model}
+                                          {model === server.recommended_model
+                                            ? " (recommended)"
+                                            : ""}
+                                        </option>
+                                      )}
+                                    </For>
+                                  </select>
+                                </div>
+                                <button
+                                  type="button"
+                                  class="btn-primary"
+                                  disabled={selectingLocalKey() === key()}
+                                  onClick={() => void handleSelectLocal(server)}
+                                >
+                                  {selectingLocalKey() === key() ? "Saving…" : "Use model"}
+                                </button>
+                              </div>
+                            </Show>
+                          </Show>
+                        </article>
+                      );
+                    }}
+                  </For>
+                </div>
+              </Show>
+            )}
+          </Show>
+        </div>
+      </section>
+    </div>
+  );
+}

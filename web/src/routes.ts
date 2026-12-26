@@ -1,5 +1,6 @@
 import type { Component } from "solid-js";
 import { HealthView } from "./HealthView";
+import { ConnectView } from "./views/connect/ConnectView";
 
 export interface RouteEntry {
   path: string;
@@ -16,4 +17,5 @@ export const routes: readonly RouteEntry[] = [
     nav: true,
     component: HealthView,
   },
+  { path: "/connect", label: "Connect", nav: true, component: ConnectView },
 ];
