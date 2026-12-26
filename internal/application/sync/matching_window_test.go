@@ -7,7 +7,6 @@ import (
 
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 // NewOrchestrator builds the one matcher every handler shares. These cases pin
@@ -36,8 +35,7 @@ func TestNewOrchestrator_MatchesWithinDocumentedWindowOnly(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			txns := []*monarch.Transaction{{ID: "txn-1", Amount: tt.amount, Date: toMonarchDate(tt.date)}}
-			result, err := orch.matcher.FindMatch(order, txns, map[string]bool{})
-			require.NoError(t, err)
+			result := orch.matcher.FindMatch(order, txns, map[string]bool{})
 			assert.Equal(t, tt.wantMatch, result != nil)
 		})
 	}

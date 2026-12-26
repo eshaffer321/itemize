@@ -263,10 +263,7 @@ func (h *WalmartHandler) processWithOrderTotal(
 ) (*ProcessResult, error) {
 	result := &ProcessResult{}
 
-	matchResult, err := h.matcher.FindMatch(order, monarchTxns, usedTxnIDs)
-	if err != nil {
-		return nil, fmt.Errorf("match error: %w", err)
-	}
+	matchResult := h.matcher.FindMatch(order, monarchTxns, usedTxnIDs)
 
 	if matchResult == nil {
 		result.Skipped = true
@@ -309,10 +306,7 @@ func (h *WalmartHandler) processWithLedgerAmount(
 		ledgerAmount: ledgerAmount,
 	}
 
-	matchResult, err := h.matcher.FindMatch(matchOrder, monarchTxns, usedTxnIDs)
-	if err != nil {
-		return nil, fmt.Errorf("match error: %w", err)
-	}
+	matchResult := h.matcher.FindMatch(matchOrder, monarchTxns, usedTxnIDs)
 
 	if matchResult == nil {
 		result.Skipped = true

@@ -609,10 +609,7 @@ func (h *AmazonHandler) matchReportedCharges(
 			Order:      order,
 			bankCharge: bankCharges[0],
 		}
-		matchResult, err := h.matcher.FindMatch(matchOrder, monarchTxns, usedTxnIDs)
-		if err != nil {
-			return nil, 0, fmt.Errorf("match error: %w", err)
-		}
+		matchResult := h.matcher.FindMatch(matchOrder, monarchTxns, usedTxnIDs)
 		if matchResult == nil {
 			return nil, 0, nil
 		}

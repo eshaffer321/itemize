@@ -121,10 +121,7 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 	refunds = make([]RefundProcessResult, 0, len(refundCharges))
 	for _, amount := range refundCharges {
 		refundOrder := newRefundOrderView(order, amount, refundItems)
-		matchResult, err := h.matcher.FindMatch(refundOrder, monarchTxns, usedTxnIDs)
-		if err != nil {
-			return refunds, splitCredit, fmt.Errorf("refund match error: %w", err)
-		}
+		matchResult := h.matcher.FindMatch(refundOrder, monarchTxns, usedTxnIDs)
 		if matchResult == nil {
 			return refunds, splitCredit, &refundNotMatchedError{amount: amount}
 		}
