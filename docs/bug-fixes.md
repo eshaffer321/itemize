@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Target dropped incomplete history warnings, exceeded `MaxOrders` on split invoices, ignored `PartialErrors` in `target orders`, and dropped `ctx` in `defaultRunTargetOrders`
+
+**Description** `internal/adapters/providers/target/provider.go` discarded the `complete` flag from `targetgo.HistorySince`, so hitting the page limit only logged a warning and exited cleanly with truncated results. `FetchOrders` also checked `opts.MaxOrders` only at the top of the inner summary loop, allowing multi-invoice orders to push `len(orders)` past `MaxOrders` and triggering an unnecessary `PurchaseOnline` `OrderHistory` call when `PurchaseStore` already filled `MaxOrders`. In `internal/cli/router.go`, `defaultRunTargetOrders` dropped `ctx` by calling `NewTargetProviderWithLogger` (which uses `context.Background()` during Target's expiry wait) and ignored `FetchResult.PartialErrors`, causing `itemize target orders` to exit 0 on partial failures and truncated history.
+
+**Regression tests** `TestFetchOrdersIncompleteHistory` and `TestFetchOrdersMaxOrdersWithSplitInvoices` in `internal/adapters/providers/target/provider_test.go`, plus `TestTargetOrdersCLI` and `TestDefaultRunTargetOrdersRespectsContext` in `internal/cli/target_test.go`.
+
+**Fix** Added exported `ErrOrderHistoryIncomplete`, changed `listSince` to return `complete`, tracked `incomplete` separately from detail `partialErrors`, enforced `opts.MaxOrders` at the top of the labeled `outer:` loop and immediately after each append (leaving `p.details()` whole), deferred the page-limit `Warn` log and `incomplete` errors until after checking whether `MaxOrders` was satisfied (always keeping detail errors), and generalized the fatal zero-order error to wrap `errors.Join(partialErrors...)`. Extracted `runTargetOrders` in `internal/cli/target.go` to print valid JSON first and then return a pluralized wrapped error (`(1 error)` / `(%d errors)`) when `len(fetched.PartialErrors) > 0`, updated `defaultRunTargetOrders` to call `NewTargetProviderWithContext(ctx, ...)` and delegate to `runTargetOrders`, and removed the now-orphaned `NewTargetProviderWithLogger` wrapper.
+
+**Reference** Branch `fix/target-pagination-max-and-cli`.
+
+---
+
 ### 2026-12-26: Amazon and Walmart first-write paths wrote to Monarch without requiring an undo snapshot
 
 **Description** `SimpleHandler` and reconciliation set `SyncMetadataConfig.RequireSnapshot = true`, but `AmazonHandler` and `WalmartHandler` always passed `h.syncMeta` with `RequireSnapshot: false` to `ApplySingleTransaction`, `applySingleCategoryUpdate`, and `ApplySplitTransaction`. When `RecordSnapshot` failed on a first write where nothing had been mutated yet (single-charge Amazon/Walmart orders, unmerged single-transaction Walmart aggregate matches, standalone Amazon refunds, the first credit of an Amazon refund group, and the first writable Walmart refund credit), both handlers logged a warning and mutated Monarch anyway, leaving transactions that `itemize undo` could not restore.

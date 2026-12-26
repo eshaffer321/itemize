@@ -234,6 +234,336 @@ func TestFetchOrdersErrors(t *testing.T) {
 	}
 }
 
+func TestFetchOrdersIncompleteHistory(t *testing.T) {
+	storeSummary := func(id, date, orderType string) targetgo.OrderSummary {
+		return targetgo.OrderSummary{
+			StoreReceiptID: id,
+			PlacedDate:     date,
+			OrderType:      orderType,
+			Summary:        targetgo.Totals{GrandTotal: 24.42},
+		}
+	}
+	onlineSummary := func(id, date string) targetgo.OrderSummary {
+		return targetgo.OrderSummary{
+			OrderNumber: id,
+			PlacedDate:  date,
+			OrderType:   "Sales",
+			Summary:     targetgo.Totals{GrandTotal: 35.67},
+		}
+	}
+	storeReceipt := func(t *testing.T, id string) *targetgo.StoreOrder {
+		t.Helper()
+		var s targetgo.StoreOrder
+		loadJSON(t, "store_order.json", &s)
+		s.StoreReceiptID = id
+		return &s
+	}
+	onlineDetail := func(t *testing.T, id string) *targetgo.OnlineOrder {
+		t.Helper()
+		var o targetgo.OnlineOrder
+		loadJSON(t, "online_order.json", &o)
+		o.OrderNumber = id
+		return &o
+	}
+
+	t.Run("store incomplete with usable orders reports partial error", func(t *testing.T) {
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{storeSummary("6032-2290-0172-8918", "2026-09-26T18:31:36-07:00", "Sales")},
+				}},
+				targetgo.PurchaseOnline: {{
+					TotalPages: 1,
+					Orders:     []targetgo.OrderSummary{onlineSummary("912002749053897", "2026-09-20T10:02:11.000Z")},
+				}},
+			},
+			store:  map[string]*targetgo.StoreOrder{"6032-2290-0172-8918": storeReceipt(t, "6032-2290-0172-8918")},
+			online: map[string]*targetgo.OnlineOrder{"912002749053897": onlineDetail(t, "912002749053897")},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+
+		res, err := p.FetchOrders(context.Background(), window)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], ErrOrderHistoryIncomplete)
+		assert.ErrorContains(t, res.PartialErrors[0], targetgo.PurchaseStore)
+		assert.ErrorContains(t, res.PartialErrors[0], "1-page limit")
+		assert.ErrorContains(t, res.PartialErrors[0], "1 summaries")
+	})
+
+	t.Run("online incomplete with usable orders reports partial error", func(t *testing.T) {
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 1,
+					Orders:     []targetgo.OrderSummary{storeSummary("6032-2290-0172-8918", "2026-09-26T18:31:36-07:00", "Sales")},
+				}},
+				targetgo.PurchaseOnline: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{onlineSummary("912002749053897", "2026-09-20T10:02:11.000Z")},
+				}},
+			},
+			store:  map[string]*targetgo.StoreOrder{"6032-2290-0172-8918": storeReceipt(t, "6032-2290-0172-8918")},
+			online: map[string]*targetgo.OnlineOrder{"912002749053897": onlineDetail(t, "912002749053897")},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+
+		res, err := p.FetchOrders(context.Background(), window)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], ErrOrderHistoryIncomplete)
+		assert.ErrorContains(t, res.PartialErrors[0], targetgo.PurchaseOnline)
+	})
+
+	t.Run("both store and online incomplete reports both", func(t *testing.T) {
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{storeSummary("6032-2290-0172-8918", "2026-09-26T18:31:36-07:00", "Sales")},
+				}},
+				targetgo.PurchaseOnline: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{onlineSummary("912002749053897", "2026-09-20T10:02:11.000Z")},
+				}},
+			},
+			store:  map[string]*targetgo.StoreOrder{"6032-2290-0172-8918": storeReceipt(t, "6032-2290-0172-8918")},
+			online: map[string]*targetgo.OnlineOrder{"912002749053897": onlineDetail(t, "912002749053897")},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+
+		res, err := p.FetchOrders(context.Background(), window)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 2)
+		assert.ErrorIs(t, res.PartialErrors[0], ErrOrderHistoryIncomplete)
+		assert.ErrorContains(t, res.PartialErrors[0], targetgo.PurchaseStore)
+		assert.ErrorIs(t, res.PartialErrors[1], ErrOrderHistoryIncomplete)
+		assert.ErrorContains(t, res.PartialErrors[1], targetgo.PurchaseOnline)
+	})
+
+	t.Run("incomplete history with zero usable orders returns fatal error", func(t *testing.T) {
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{storeSummary("6032-2290-0172-0001", "2026-09-26T18:31:36-07:00", "Return")},
+				}},
+			},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+
+		res, err := p.FetchOrders(context.Background(), window)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOrderHistoryIncomplete)
+		assert.ErrorContains(t, err, "incomplete")
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+	})
+
+	t.Run("incomplete history with only gift-card order returns fatal error", func(t *testing.T) {
+		giftOrder := storeReceipt(t, "6032-2290-0172-8918")
+		giftOrder.PaymentTransactions = []targetgo.PaymentTransaction{
+			{PaymentType: "TARGETGIFTCARD", PaymentSubType: "NONE", Amount: 24.42},
+		}
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{storeSummary("6032-2290-0172-8918", "2026-09-26T18:31:36-07:00", "Sales")},
+				}},
+			},
+			store: map[string]*targetgo.StoreOrder{"6032-2290-0172-8918": giftOrder},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+
+		res, err := p.FetchOrders(context.Background(), window)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrOrderHistoryIncomplete)
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+	})
+
+	t.Run("incomplete history combined with detail failure returns fatal error wrapping both", func(t *testing.T) {
+		cause := errors.New("target: HTTP 500")
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{storeSummary("6032-2290-0172-8918", "2026-09-26T18:31:36-07:00", "Sales")},
+				}},
+			},
+			detailErr: map[string]error{"6032-2290-0172-8918": cause},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+
+		res, err := p.FetchOrders(context.Background(), window)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, cause)
+		assert.ErrorIs(t, err, ErrOrderHistoryIncomplete)
+		assert.ErrorContains(t, err, "1 detail failures")
+		assert.ErrorContains(t, err, "1 incomplete")
+		assert.Empty(t, res.Orders)
+		assert.Empty(t, res.PartialErrors)
+	})
+
+	t.Run("max orders satisfied on incomplete history omits incomplete error while keeping detail errors", func(t *testing.T) {
+		cause := errors.New("target: HTTP 500")
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 5,
+					Orders: []targetgo.OrderSummary{
+						storeSummary("6032-2290-0172-0010", "2026-09-26T18:31:36-07:00", "Sales"),
+						storeSummary("6032-2290-0172-8918", "2026-09-25T18:31:36-07:00", "Sales"),
+					},
+				}},
+				targetgo.PurchaseOnline: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{onlineSummary("912002749053897", "2026-09-20T10:02:11.000Z")},
+				}},
+			},
+			store:     map[string]*targetgo.StoreOrder{"6032-2290-0172-8918": storeReceipt(t, "6032-2290-0172-8918")},
+			detailErr: map[string]error{"6032-2290-0172-0010": cause},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 2
+		p.maxPages = 1
+		opts := window
+		opts.MaxOrders = 1
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "6032-2290-0172-8918", res.Orders[0].GetID())
+		assert.NotContains(t, api.calls, "history ONLINE 1")
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], cause)
+		assert.NotErrorIs(t, res.PartialErrors[0], ErrOrderHistoryIncomplete)
+	})
+
+	t.Run("max orders not satisfied on incomplete history reports incomplete error", func(t *testing.T) {
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{storeSummary("6032-2290-0172-8918", "2026-09-26T18:31:36-07:00", "Sales")},
+				}},
+			},
+			store: map[string]*targetgo.StoreOrder{"6032-2290-0172-8918": storeReceipt(t, "6032-2290-0172-8918")},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+		opts := window
+		opts.MaxOrders = 2
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], ErrOrderHistoryIncomplete)
+	})
+
+	t.Run("include details false with max orders satisfied omits incomplete error", func(t *testing.T) {
+		api := &fakeAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: {{
+					TotalPages: 5,
+					Orders: []targetgo.OrderSummary{
+						storeSummary("6032-2290-0172-0010", "2026-09-26T18:31:36-07:00", "Sales"),
+						storeSummary("6032-2290-0172-8918", "2026-09-25T18:31:36-07:00", "Sales"),
+					},
+				}},
+				targetgo.PurchaseOnline: {{
+					TotalPages: 5,
+					Orders:     []targetgo.OrderSummary{onlineSummary("912002749053897", "2026-09-20T10:02:11.000Z")},
+				}},
+			},
+		}
+		p := NewProvider(api, nil)
+		p.pageSize = 2
+		p.maxPages = 1
+		opts := window
+		opts.IncludeDetails = false
+		opts.MaxOrders = 1
+
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "6032-2290-0172-0010", res.Orders[0].GetID())
+		assert.NotContains(t, api.calls, "history ONLINE 1")
+		assert.Empty(t, res.PartialErrors)
+	})
+}
+
+func TestFetchOrdersMaxOrdersWithSplitInvoices(t *testing.T) {
+	t.Run("splitAPI with MaxOrders 1 returns one order", func(t *testing.T) {
+		api := splitAPI(t)
+		opts := window
+		opts.MaxOrders = 1
+
+		res, err := NewProvider(api, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "912002800000001", res.Orders[0].GetID())
+		assert.Contains(t, api.calls, "invoice 912002800000001 2001")
+		assert.Contains(t, api.calls, "invoice 912002800000001 2002", "details() must remain whole before capping")
+	})
+
+	t.Run("MaxOrders 2 on two-part split plus ordinary order returns two orders", func(t *testing.T) {
+		api := splitAPI(t)
+		var ordinary targetgo.OnlineOrder
+		loadJSON(t, "online_order.json", &ordinary)
+		api.online[ordinary.OrderNumber] = &ordinary
+		api.history[targetgo.PurchaseOnline][0].Orders = append(
+			api.history[targetgo.PurchaseOnline][0].Orders,
+			targetgo.OrderSummary{
+				OrderNumber: ordinary.OrderNumber,
+				PlacedDate:  ordinary.OrderDate,
+				Summary:     ordinary.Summary,
+			},
+		)
+		opts := window
+		opts.MaxOrders = 2
+
+		res, err := NewProvider(api, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		assert.Equal(t, "912002800000001", res.Orders[0].GetID())
+		assert.Equal(t, "912002800000001-2", res.Orders[1].GetID())
+		assert.NotContains(t, api.calls, "online "+ordinary.OrderNumber)
+	})
+
+	t.Run("store filling MaxOrders skips online OrderHistory call", func(t *testing.T) {
+		api := fixtureAPI(t)
+		api.history[targetgo.PurchaseStore][0].Orders = api.history[targetgo.PurchaseStore][0].Orders[:1]
+		opts := window
+		opts.MaxOrders = 1
+
+		res, err := NewProvider(api, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "6032-2290-0172-8918", res.Orders[0].GetID())
+		assert.NotContains(t, api.calls, "history ONLINE 1")
+	})
+}
+
 func TestGetOrderDetails(t *testing.T) {
 	api := fixtureAPI(t)
 	p := NewProvider(api, nil)
