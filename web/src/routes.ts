@@ -1,6 +1,7 @@
 import type { Component } from "solid-js";
 import { HealthView } from "./HealthView";
 import { SyncView } from "./views/sync/SyncView";
+import { UnmatchedView } from "./views/unmatched/UnmatchedView";
 
 export interface RouteEntry {
   path: string;
@@ -22,5 +23,11 @@ export const routes: readonly RouteEntry[] = [
     label: "Sync",
     nav: true,
     component: SyncView,
+  },
+  {
+    path: "/unmatched",
+    label: "Unmatched",
+    nav: true,
+    component: UnmatchedView,
   },
 ];
