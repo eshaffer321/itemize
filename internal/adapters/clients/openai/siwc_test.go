@@ -1,10 +1,12 @@
 package openai
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1023,6 +1025,194 @@ func TestSIWCClient_HealthCheck_AndEdgeCases(t *testing.T) {
 		mu.Unlock()
 	})
 
+	t.Run("FallbackCleanupError on refresh or pending retry counts as committed save with Warn log", func(t *testing.T) {
+		baseStore := newTestCredStore(t)
+		fStore := &faultySetStore{inner: baseStore}
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-tok",
+			RefreshToken: "ref-1",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+
+		var refreshCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := refreshCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"access_token":"rotated-access-%d","refresh_token":"rotated-ref-%d","expires_in":3600}`, n, n)
+		}))
+		defer srv.Close()
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+		c := NewSIWCClient(SIWCOptions{
+			AuthBaseURL: srv.URL,
+			Store:       fStore,
+			Logger:      logger,
+			Now:         func() time.Time { return now },
+		})
+
+		// Fresh refresh: Set commits to store, then returns FallbackCleanupError.
+		fStore.returnCleanupErr.Store(true)
+		tok, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-1", tok)
+		assert.Equal(t, int32(1), refreshCalls.Load())
+		assert.Nil(t, c.refresh.pendingRefresh)
+		assert.Empty(t, c.refresh.pendingFromGen)
+		assert.Contains(t, logBuf.String(), "level=WARN")
+		got1, err := baseStore.Get(context.Background(), credentials.ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-1", got1.AccessToken)
+		assert.Equal(t, "rotated-ref-1", got1.RefreshToken)
+
+		// Pending retry: first Set fails hard to populate pendingRefresh, then retry returns FallbackCleanupError.
+		logBuf.Reset()
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-tok-2",
+			RefreshToken: "ref-2",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+		fStore.failSet.Store(true)
+		_, _, err = c.validAccessToken(context.Background(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(2), refreshCalls.Load())
+		require.NotNil(t, c.refresh.pendingRefresh)
+
+		fStore.failSet.Store(false)
+		fStore.returnCleanupErr.Store(true)
+		tok2, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-2", tok2)
+		assert.Equal(t, int32(2), refreshCalls.Load())
+		assert.Nil(t, c.refresh.pendingRefresh)
+		assert.Empty(t, c.refresh.pendingFromGen)
+		assert.Contains(t, logBuf.String(), "level=WARN")
+		got2, err := baseStore.Get(context.Background(), credentials.ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-2", got2.AccessToken)
+		assert.Equal(t, "rotated-ref-2", got2.RefreshToken)
+
+		// Pending retry where Set returns FallbackCleanupError AND reload Get fails:
+		// falls back to the committed saved record without re-exchanging.
+		logBuf.Reset()
+		require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+			Provider:     credentials.ProviderChatGPT,
+			Kind:         credentials.KindOAuthPKCE,
+			AccessToken:  "expired-tok-3",
+			RefreshToken: "ref-3",
+			ClientID:     "oaiapp_1",
+			Scopes:       []string{"chatgpt.tokens.use.direct"},
+			ExpiresAt:    now.Add(-5 * time.Minute),
+		}))
+		fStore.failSet.Store(true)
+		_, _, err = c.validAccessToken(context.Background(), false, "")
+		require.Error(t, err)
+		assert.Equal(t, int32(3), refreshCalls.Load())
+		require.NotNil(t, c.refresh.pendingRefresh)
+
+		fStore.failSet.Store(false)
+		fStore.returnCleanupErr.Store(true)
+		fStore.armGetFailAfterSet.Store(true)
+		tok3, _, err := c.validAccessToken(context.Background(), false, "")
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-3", tok3)
+		assert.Equal(t, int32(3), refreshCalls.Load())
+		assert.Equal(t, int32(1), fStore.getFailCount.Load(), "reload Get must have failed on retry")
+		assert.False(t, fStore.armGetFailAfterSet.Load(), "armGetFailAfterSet must be consumed even when Set returns FallbackCleanupError")
+		assert.False(t, fStore.failNextGet.Load(), "failNextGet must be consumed by the reload Get")
+		assert.Nil(t, c.refresh.pendingRefresh)
+		assert.Empty(t, c.refresh.pendingFromGen)
+		assert.Contains(t, logBuf.String(), "level=WARN")
+		got3, err := baseStore.Get(context.Background(), credentials.ProviderChatGPT)
+		require.NoError(t, err)
+		assert.Equal(t, "rotated-access-3", got3.AccessToken)
+		assert.Equal(t, "rotated-ref-3", got3.RefreshToken)
+	})
+
+	t.Run("Pending retry FallbackCleanupError reload edge cases", func(t *testing.T) {
+		for name, tc := range map[string]struct {
+			advanceBeforeRetry time.Duration
+			forceRefresh       bool
+			rejectedToken      string
+			getErr             error
+			wantErrSubstr      string
+		}{
+			"ErrNotFound on reload returns sign-in-required error instead of reusing saved": {
+				getErr:        credentials.ErrNotFound,
+				wantErrSubstr: "not found",
+			},
+			"expired saved token with reload Get failure returns reload error without re-exchanging": {
+				advanceBeforeRetry: 2 * time.Hour,
+				wantErrSubstr:      "reload ChatGPT credentials after persisting refresh",
+			},
+			"forceRefresh matching saved token with reload Get failure returns reload error without re-exchanging": {
+				forceRefresh:  true,
+				rejectedToken: "rotated-access-1",
+				wantErrSubstr: "reload ChatGPT credentials after persisting refresh",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				baseStore := newTestCredStore(t)
+				fStore := &faultySetStore{inner: baseStore}
+				curNow := now
+				require.NoError(t, baseStore.Set(context.Background(), credentials.Record{
+					Provider:     credentials.ProviderChatGPT,
+					Kind:         credentials.KindOAuthPKCE,
+					AccessToken:  "expired-tok",
+					RefreshToken: "ref-1",
+					ClientID:     "oaiapp_1",
+					Scopes:       []string{"chatgpt.tokens.use.direct"},
+					ExpiresAt:    curNow.Add(-5 * time.Minute),
+				}))
+
+				var refreshCalls atomic.Int32
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					n := refreshCalls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = fmt.Fprintf(w, `{"access_token":"rotated-access-%d","refresh_token":"rotated-ref-%d","expires_in":3600}`, n, n)
+				}))
+				defer srv.Close()
+
+				c := NewSIWCClient(SIWCOptions{
+					AuthBaseURL: srv.URL,
+					Store:       fStore,
+					Now:         func() time.Time { return curNow },
+				})
+
+				fStore.failSet.Store(true)
+				_, _, err := c.validAccessToken(context.Background(), false, "")
+				require.Error(t, err)
+				assert.Equal(t, int32(1), refreshCalls.Load())
+				require.NotNil(t, c.refresh.pendingRefresh)
+
+				curNow = curNow.Add(tc.advanceBeforeRetry)
+				fStore.failSet.Store(false)
+				fStore.returnCleanupErr.Store(true)
+				fStore.armGetFailAfterSet.Store(true)
+				if tc.getErr != nil {
+					getErr := tc.getErr
+					fStore.nextGetErr.Store(&getErr)
+				}
+
+				_, _, err = c.validAccessToken(context.Background(), tc.forceRefresh, tc.rejectedToken)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErrSubstr)
+				assert.Equal(t, int32(1), fStore.getFailCount.Load(), "reload Get must have failed on retry")
+				assert.Equal(t, int32(1), refreshCalls.Load(), "must not re-exchange refresh token using stale pre-Set baseGen")
+				assert.Nil(t, c.refresh.pendingRefresh)
+				assert.Empty(t, c.refresh.pendingFromGen)
+			})
+		}
+	})
+
 	t.Run("shared SIWCRefreshState serializes concurrent refresh and recovers failed save across clients", func(t *testing.T) {
 		baseStore := newTestCredStore(t)
 		fStore := &faultySetStore{inner: baseStore}
@@ -1267,12 +1457,19 @@ func TestSIWC_SuppliedHTTPClientRedirectSafety(t *testing.T) {
 type faultySetStore struct {
 	inner              credentials.Store
 	failSet            atomic.Bool
+	returnCleanupErr   atomic.Bool
 	armGetFailAfterSet atomic.Bool
 	failNextGet        atomic.Bool
+	nextGetErr         atomic.Pointer[error]
+	getFailCount       atomic.Int32
 }
 
 func (f *faultySetStore) Get(ctx context.Context, provider string) (*credentials.Record, error) {
 	if f.failNextGet.Swap(false) {
+		f.getFailCount.Add(1)
+		if errPtr := f.nextGetErr.Swap(nil); errPtr != nil && *errPtr != nil {
+			return nil, *errPtr
+		}
 		return nil, errors.New("simulated transient post-set reload failure")
 	}
 	return f.inner.Get(ctx, provider)
@@ -1294,6 +1491,12 @@ func (f *faultySetStore) Set(ctx context.Context, rec credentials.Record) error 
 	}
 	if f.armGetFailAfterSet.Swap(false) {
 		f.failNextGet.Store(true)
+	}
+	if f.returnCleanupErr.Swap(false) {
+		return &credentials.FallbackCleanupError{
+			Provider: rec.Provider,
+			Err:      errors.New("simulated fallback file cleanup error"),
+		}
 	}
 	return nil
 }

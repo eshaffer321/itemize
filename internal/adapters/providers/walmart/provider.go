@@ -25,11 +25,21 @@ type walmartAPI interface {
 	GetOrderWithGroup(context.Context, string, string, bool) (*walmartclient.Order, error)
 }
 
+const defaultMaxHistoryPages = 50
+
 // Provider implements the OrderProvider interface for Walmart
 type Provider struct {
-	client     walmartAPI
-	cookiePath string
-	logger     *slog.Logger
+	client          walmartAPI
+	cookiePath      string
+	logger          *slog.Logger
+	maxHistoryPages int
+}
+
+func (p *Provider) historyPageLimit() int {
+	if p.maxHistoryPages > 0 {
+		return p.maxHistoryPages
+	}
+	return defaultMaxHistoryPages
 }
 
 // NewProviderFromCookieFile creates a Walmart provider that loads cookiePath
@@ -83,6 +93,19 @@ func (p *Provider) DisplayName() string {
 	return "Walmart"
 }
 
+func cancelledFetchError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("cancelled during order fetch: %w", err)
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return fmt.Errorf("cancelled during order fetch: %w", err)
+		}
+		return fmt.Errorf("cancelled during order fetch: %w", ctxErr)
+	}
+	return nil
+}
+
 // FetchOrders fetches orders within the specified date range
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	client, cleanup, err := p.openClient("walmart sync")
@@ -101,19 +124,53 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	minTimestamp := opts.StartDate.Unix()
 	maxTimestamp := opts.EndDate.Unix()
 
-	// Create request for purchase history
-	req := walmartclient.PurchaseHistoryRequest{
-		MinTimestamp: &minTimestamp,
-		MaxTimestamp: &maxTimestamp,
+	// Fetch purchase history across all cursor pages up to the safety limit.
+	var allOrderGroups []walmartclient.OrderSummary
+	var partialErrors []error
+	cursor := ""
+	seenCursors := make(map[string]bool)
+	maxPages := p.historyPageLimit()
+	hitMaxPages := false
+	for page := 0; page < maxPages; page++ {
+		if err := ctx.Err(); err != nil {
+			return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
+		}
+		req := walmartclient.PurchaseHistoryRequest{
+			Cursor:       cursor,
+			MinTimestamp: &minTimestamp,
+			MaxTimestamp: &maxTimestamp,
+		}
+		resp, err := client.GetPurchaseHistory(ctx, req)
+		if err != nil {
+			if cancelErr := cancelledFetchError(ctx, err); cancelErr != nil {
+				return providers.FetchResult{}, cancelErr
+			}
+			return providers.FetchResult{}, fmt.Errorf("failed to fetch walmart orders: %w", err)
+		}
+		if _, err := connectadapter.ValidateWalmartHistoryResponse(resp); err != nil {
+			return providers.FetchResult{}, fmt.Errorf("failed to fetch walmart orders: %w", err)
+		}
+		allOrderGroups = append(allOrderGroups, resp.Data.OrderHistoryV2.OrderGroups...)
+		nextCursor := strings.TrimSpace(resp.Data.OrderHistoryV2.PageInfo.NextPageCursor)
+		if nextCursor == "" {
+			break
+		}
+		if seenCursors[nextCursor] {
+			p.logger.Warn("Walmart purchase history returned repeated cursor; stopping pagination",
+				slog.Int("page", page+1),
+				slog.String("cursor", nextCursor))
+			partialErrors = append(partialErrors, fmt.Errorf("walmart purchase history repeated cursor %q on page %d; results may be incomplete", nextCursor, page+1))
+			break
+		}
+		if page+1 >= maxPages {
+			hitMaxPages = true
+			break
+		}
+		seenCursors[nextCursor] = true
+		cursor = nextCursor
 	}
 
-	// Fetch purchase history from Walmart API
-	resp, err := client.GetPurchaseHistory(ctx, req)
-	if err != nil {
-		return providers.FetchResult{}, fmt.Errorf("failed to fetch walmart orders: %w", err)
-	}
-
-	collapsed := collapseOrderSummaries(resp.Data.OrderHistoryV2.OrderGroups)
+	collapsed := collapseOrderSummaries(allOrderGroups)
 	if collapsed.emptyOrderIDCount > 0 {
 		p.logger.Warn("skipping Walmart order summaries with empty order ID",
 			slog.Int("count", collapsed.emptyOrderIDCount))
@@ -146,13 +203,18 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		completedSummaries = append(completedSummaries, entry.summary)
 	}
 	orderSummaries := completedSummaries
+	if hitMaxPages && (opts.MaxOrders <= 0 || len(completedSummaries) < opts.MaxOrders) {
+		p.logger.Warn("Walmart purchase history reached max page limit; stopping pagination",
+			slog.Int("max_pages", maxPages))
+		partialErrors = append(partialErrors, fmt.Errorf("walmart purchase history stopped after %d pages with more orders remaining", maxPages))
+	}
 	if opts.MaxOrders > 0 && len(orderSummaries) > opts.MaxOrders {
 		orderSummaries = orderSummaries[:opts.MaxOrders]
 	}
 
 	// Convert OrderSummary to full Orders
 	var providerOrders []providers.Order
-	var partialErrors []error
+	detailFailureCount := 0
 	for _, summary := range orderSummaries {
 		// Check for context cancellation before each order fetch
 		if err := ctx.Err(); err != nil {
@@ -163,8 +225,8 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		isInStore := summary.FulfillmentType == "IN_STORE"
 		fullOrder, err := client.GetOrderWithGroup(ctx, summary.OrderID, summary.GroupID, isInStore)
 		if err != nil {
-			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return providers.FetchResult{}, fmt.Errorf("cancelled during order fetch: %w", err)
+			if cancelErr := cancelledFetchError(ctx, err); cancelErr != nil {
+				return providers.FetchResult{}, cancelErr
 			}
 			if errors.Is(err, walmartclient.ErrBotChallenge) {
 				return providers.FetchResult{}, fmt.Errorf("walmart session rejected while fetching order details: %w", err)
@@ -173,6 +235,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 				slog.String("order_id", summary.OrderID),
 				slog.String("error", err.Error()))
 			partialErrors = append(partialErrors, fmt.Errorf("walmart order %s: %w", summary.OrderID, err))
+			detailFailureCount++
 			continue
 		}
 
@@ -183,8 +246,8 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		providerOrders = append(providerOrders, order)
 	}
 
-	if len(providerOrders) == 0 && len(partialErrors) > 0 {
-		return providers.FetchResult{}, fmt.Errorf("failed to fetch any Walmart order details (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+	if len(providerOrders) == 0 && detailFailureCount > 0 {
+		return providers.FetchResult{}, fmt.Errorf("failed to fetch any Walmart order details (%d failed): %w", detailFailureCount, errors.Join(partialErrors...))
 	}
 
 	p.logger.Info("fetched orders", slog.Int("total", len(providerOrders)))

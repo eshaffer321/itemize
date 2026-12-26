@@ -50,8 +50,9 @@ func (p *Provider) DisplayName() string { return "Target" }
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	var orders []providers.Order
 	var partialErrors []error
+	detailFailureCount := 0
 	for _, purchaseType := range []string{targetgo.PurchaseStore, targetgo.PurchaseOnline} {
-		summaries, err := p.listSince(ctx, purchaseType, opts.StartDate)
+		summaries, complete, err := p.listSince(ctx, purchaseType, opts.StartDate)
 		if err != nil {
 			return providers.FetchResult{}, err
 		}
@@ -69,21 +70,28 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			}
 			parts, err := p.details(ctx, s, purchaseType)
 			if err != nil {
-				if fatal(err) {
-					return providers.FetchResult{}, err
+				if fatalErr := fatalFetchError(ctx, err); fatalErr != nil {
+					return providers.FetchResult{}, fatalErr
 				}
 				// Orchestrator logs each PartialErrors entry once at Error.
 				p.logger.Warn("failed to fetch Target order details; continuing with remaining orders", "order_id", s.ID(), "error", err)
 				partialErrors = append(partialErrors, fmt.Errorf("target order %s: %w", s.ID(), err))
+				detailFailureCount++
 				continue
 			}
 			for _, order := range parts {
 				orders = append(orders, order)
 			}
 		}
+		if opts.MaxOrders > 0 && len(orders) >= opts.MaxOrders {
+			return providers.FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
+		}
+		if !complete {
+			partialErrors = append(partialErrors, fmt.Errorf("target %s order history stopped at %d-page limit; results may be incomplete", strings.ToLower(purchaseType), p.maxPages))
+		}
 	}
-	if len(orders) == 0 && len(partialErrors) > 0 {
-		return providers.FetchResult{}, fmt.Errorf("failed to fetch any Target order details (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+	if len(orders) == 0 && detailFailureCount > 0 {
+		return providers.FetchResult{}, fmt.Errorf("failed to fetch any Target order details (%d failed): %w", detailFailureCount, errors.Join(partialErrors...))
 	}
 	p.logger.Info("fetched Target orders", "count", len(orders))
 	return providers.FetchResult{Orders: orders, PartialErrors: partialErrors}, nil
@@ -212,15 +220,15 @@ func (p *Provider) charged(orders []*Order) []*Order {
 }
 
 // listSince pages through the order history (newest first) until it passes start.
-func (p *Provider) listSince(ctx context.Context, purchaseType string, start time.Time) ([]targetgo.OrderSummary, error) {
+func (p *Provider) listSince(ctx context.Context, purchaseType string, start time.Time) ([]targetgo.OrderSummary, bool, error) {
 	all, complete, err := targetgo.HistorySince(ctx, p.api, purchaseType, start, p.pageSize, p.maxPages)
 	if err != nil {
-		return nil, fmt.Errorf("listing Target %s orders: %w", strings.ToLower(purchaseType), err)
+		return nil, false, fmt.Errorf("listing Target %s orders: %w", strings.ToLower(purchaseType), err)
 	}
 	if !complete {
 		p.logger.Warn("stopped listing Target orders at the page limit", "purchase_type", purchaseType, "pages", p.maxPages)
 	}
-	return all, nil
+	return all, complete, nil
 }
 
 func (p *Provider) skipReason(s targetgo.OrderSummary, opts providers.FetchOptions) string {
@@ -253,7 +261,18 @@ func convertSummary(s targetgo.OrderSummary, purchaseType string) *Order {
 	return buildOrder(s.ID(), kind, orderDate(s.Date()), total, total, s.Lines(), s)
 }
 
-func fatal(err error) bool {
-	return errors.Is(err, targetgo.ErrNotAuthenticated) || errors.Is(err, targetgo.ErrBlocked) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+func fatalFetchError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, targetgo.ErrNotAuthenticated) || errors.Is(err, targetgo.ErrBlocked) || errors.Is(err, context.Canceled) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return err
+		}
+		return ctxErr
+	}
+	return nil
 }

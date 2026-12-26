@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -112,29 +113,38 @@ func TestReturnHistoryClient_FetchesWithSavedAmazonCookies(t *testing.T) {
 	data := `{"cookies":[{"name":"session-id","value":"saved-session","domain":".amazon.com","path":"/"}],"updated_at":"2026-07-16T00:00:00Z"}`
 	require.NoError(t, os.WriteFile(cookieFile, []byte(data), 0o600))
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie("session-id")
-		if !assert.NoError(t, err) {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		assert.Equal(t, "saved-session", cookie.Value)
-		if r.URL.Path == "/spr/returns/cart" {
-			amount := "$11.36"
-			if r.URL.Query().Get("orderId") == "112-3333333-4444444" {
-				amount = "$165.95"
-			}
-			_, _ = fmt.Fprintf(w, `<html><body><div>%s refund issued on Jul 3, 2026</div></body></html>`, amount)
-			return
-		}
-		_, _ = w.Write([]byte(returnHistoryFixture))
-	}))
-	t.Cleanup(server.Close)
-
 	client := &returnHistoryClient{
-		httpClient: &http.Client{Timeout: time.Second},
+		httpClient: &http.Client{
+			Timeout: time.Second,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				cookie, err := r.Cookie("session-id")
+				if !assert.NoError(t, err) {
+					return &http.Response{
+						StatusCode: http.StatusUnauthorized,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				}
+				assert.Equal(t, "saved-session", cookie.Value)
+				body := returnHistoryFixture
+				if r.URL.Path == "/spr/returns/cart" {
+					amount := "$11.36"
+					if r.URL.Query().Get("orderId") == "112-3333333-4444444" {
+						amount = "$165.95"
+					}
+					body = fmt.Sprintf(`<html><body><div>%s refund issued on Jul 3, 2026</div></body></html>`, amount)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    r,
+				}, nil
+			}),
+		},
 		cookieFile: cookieFile,
-		historyURL: server.URL,
+		historyURL: amazonReturnHistoryURL,
 	}
 	returns, err := client.Fetch(context.Background())
 
@@ -289,6 +299,9 @@ func TestReturnHistoryClient_RejectsAmazonSignInPage(t *testing.T) {
 	_, err = client.Fetch(context.Background())
 
 	require.Error(t, err)
+	assert.ErrorIs(t, err, amazongo.ErrSignInRequired)
+	assert.True(t, IsSignInRequiredError(err))
+	assert.NotNil(t, FatalFetchError(context.Background(), err))
 	assert.Contains(t, err.Error(), "return-center authentication required")
 }
 
@@ -328,18 +341,29 @@ func TestReturnHistoryClientRejectsSignInOnReturnDetail(t *testing.T) {
 	cookieFile := filepath.Join(t.TempDir(), "cookies.json")
 	require.NoError(t, os.WriteFile(cookieFile, []byte(`{"cookies":[]}`), 0o600))
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/spr/returns/cart" {
-			_, _ = w.Write([]byte(`<html><input id="ap_email"><input id="ap_password"></html>`))
-			return
-		}
-		_, _ = w.Write([]byte(returnHistoryFixture))
-	}))
-	t.Cleanup(server.Close)
-
-	client := &returnHistoryClient{httpClient: server.Client(), cookieFile: cookieFile, historyURL: server.URL}
+	client := &returnHistoryClient{
+		httpClient: &http.Client{
+			Timeout: time.Second,
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body := returnHistoryFixture
+				if r.URL.Path == "/spr/returns/cart" {
+					body = `<html><input id="ap_email"><input id="ap_password"></html>`
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(body)),
+					Request:    r,
+				}, nil
+			}),
+		},
+		cookieFile: cookieFile,
+		historyURL: amazonReturnHistoryURL,
+	}
 	_, err := client.Fetch(context.Background())
 	require.Error(t, err)
+	assert.ErrorIs(t, err, amazongo.ErrSignInRequired)
+	assert.True(t, IsSignInRequiredError(err))
 	assert.Contains(t, err.Error(), "authentication required while reading RMA D8ExampleRRMA")
 }
 
@@ -351,7 +375,18 @@ func TestReturnParsingRejectsIncompleteRecordsAndHandlesURLVariants(t *testing.T
 	require.NoError(t, err)
 	assert.Empty(t, returns)
 
-	assert.Equal(t, "https://example.com/detail", resolveReturnURL(nil, "https://example.com/detail"))
+	base, err := url.Parse(amazonReturnHistoryURL)
+	require.NoError(t, err)
+	assert.Equal(t, "https://www.amazon.com/spr/returns/cart?orderId=1", resolveReturnURL(base, "/spr/returns/cart?orderId=1"))
+	assert.Equal(t, "https://amazon.com/spr/returns/cart", resolveReturnURL(base, "https://amazon.com/spr/returns/cart"))
+	assert.Equal(t, "https://smile.amazon.com/spr/returns/cart", resolveReturnURL(base, "https://smile.amazon.com/spr/returns/cart"))
+	assert.Empty(t, resolveReturnURL(base, "https://example.com/detail"))
+	assert.Empty(t, resolveReturnURL(base, "http://www.amazon.com/spr/returns/cart"))
+	assert.Empty(t, resolveReturnURL(base, "https://notamazon.com/spr/returns/cart"))
+	assert.Empty(t, resolveReturnURL(base, "https://www.amazon.com.evil.example/spr/returns/cart"))
+	assert.Empty(t, resolveReturnURL(base, "https://user:pass@www.amazon.com/spr/returns/cart"))
+	assert.Empty(t, resolveReturnURL(base, "https://www.amazon.com:8443/spr/returns/cart"))
+	assert.Empty(t, resolveReturnURL(nil, "https://example.com/detail"))
 	assert.Empty(t, resolveReturnURL(nil, "://bad-url"))
 	assert.Nil(t, responseURL(nil))
 	assert.False(t, isReturnSignInPage(nil, []byte("ordinary return page")))
@@ -361,6 +396,152 @@ func TestReturnParsingRejectsIncompleteRecordsAndHandlesURLVariants(t *testing.T
 	plain := &http.Cookie{Name: "plain", Value: "value"}
 	normalizeReturnCookieValue(plain)
 	assert.Equal(t, "value", plain.Value)
+}
+
+func TestReturnHistoryClient_RedirectSecurityAndPacing(t *testing.T) {
+	cookieFile := filepath.Join(t.TempDir(), "cookies.json")
+	require.NoError(t, os.WriteFile(cookieFile, []byte(`{"cookies":[{"name":"session-id","value":"secret","domain":".amazon.com","path":"/"}]}`), 0o600))
+
+	for name, tc := range map[string]struct {
+		location    string
+		wantErr     string
+		absentErr   string
+		wantAuth    bool
+		wantBlocked bool
+	}{
+		"blocks redirect to non-Amazon host": {
+			location: "https://evil.example/steal",
+			wantErr:  "non-Amazon host",
+		},
+		"blocks redirect downgrade to plain HTTP": {
+			location: "http://www.amazon.com/spr/returns/history",
+			wantErr:  "https to non-https",
+		},
+		"blocks redirect to Amazon sign-in wrapping ErrSignInRequired": {
+			location:  "https://www.amazon.com/ap/signin?openid.ns=test",
+			wantErr:   "sign-in",
+			absentErr: "openid.ns=test",
+			wantAuth:  true,
+		},
+		"blocks redirect to Amazon MFA wrapping ErrSignInRequired": {
+			location:  "https://www.amazon.com/ap/mfa?arb=secret-mfa",
+			wantErr:   "sign-in",
+			absentErr: "arb=secret-mfa",
+			wantAuth:  true,
+		},
+		"blocks redirect to Amazon CVF wrapping ErrSignInRequired": {
+			location:  "https://www.amazon.com/ap/cvf?token=secret-cvf",
+			wantErr:   "sign-in",
+			absentErr: "token=secret-cvf",
+			wantAuth:  true,
+		},
+		"blocks redirect to Amazon captcha wrapping ErrBlocked": {
+			location:    "https://www.amazon.com/errors/validatecaptcha?amzn=secret-captcha",
+			wantErr:     "captcha",
+			absentErr:   "amzn=secret-captcha",
+			wantBlocked: true,
+		},
+		"scrubs malformed redirect Location header": {
+			location:  "https://user:pass@www.amazon.com:badport/path?secret=123",
+			wantErr:   "location header",
+			absentErr: "secret=123",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var hitTarget bool
+			client := newReturnHistoryClient(cookieFile)
+			client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.String() != amazonReturnHistoryURL {
+					hitTarget = true
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader("")),
+						Request:    r,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{tc.location}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    r,
+				}, nil
+			})
+			_, err := client.Fetch(context.Background())
+			require.Error(t, err)
+			assert.False(t, hitTarget, "redirect target must never receive session cookies")
+			assert.Contains(t, strings.ToLower(err.Error()), strings.ToLower(tc.wantErr))
+			if tc.absentErr != "" {
+				assert.NotContains(t, err.Error(), tc.absentErr)
+			}
+			if tc.wantAuth {
+				assert.ErrorIs(t, err, amazongo.ErrSignInRequired)
+			}
+			if tc.wantBlocked {
+				assert.ErrorIs(t, err, amazongo.ErrBlocked)
+			}
+		})
+	}
+
+	t.Run("paces RMA detail fetches and cancels promptly when ctx expires", func(t *testing.T) {
+		var timestamps []time.Time
+		client := &returnHistoryClient{
+			httpClient: &http.Client{
+				Timeout: time.Second,
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					timestamps = append(timestamps, time.Now())
+					body := returnHistoryFixture
+					if r.URL.Path == "/spr/returns/cart" {
+						body = `<html><body><div>$11.36 refund issued on Jul 3, 2026</div></body></html>`
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(body)),
+						Request:    r,
+					}, nil
+				}),
+			},
+			cookieFile: cookieFile,
+			historyURL: amazonReturnHistoryURL,
+			rateLimit:  30 * time.Millisecond,
+		}
+		_, err := client.Fetch(context.Background())
+		require.NoError(t, err)
+		require.Len(t, timestamps, 3)
+		assert.GreaterOrEqual(t, timestamps[2].Sub(timestamps[1]), 20*time.Millisecond)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var detailCalls atomic.Int32
+		var timer *time.Timer
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
+		client.rateLimit = 5 * time.Second
+		client.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != "/spr/returns/history" {
+				detailCalls.Add(1)
+			} else {
+				timer = time.AfterFunc(50*time.Millisecond, cancel)
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(returnHistoryFixture)),
+				Request:    r,
+			}, nil
+		})
+		start := time.Now()
+		_, err = client.Fetch(ctx)
+		elapsed := time.Since(start)
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Zero(t, detailCalls.Load(), "detail fetch must not run after rate-limit sleep is canceled")
+		assert.GreaterOrEqual(t, elapsed, 40*time.Millisecond, "cancel must fire while sleeping inside SleepWithContext")
+		assert.Less(t, elapsed, time.Second)
+	})
 }
 
 func jsonMarshal(value any) ([]byte, error) {
@@ -641,6 +822,7 @@ func TestProvider_FetchReturnsPropagatesFatalAttachRefundTenderError(t *testing.
 		},
 	}
 	provider := NewProviderWithClient(nil, &ProviderConfig{Profile: "wife", CookieFile: cookieFile}, client)
+	provider.rateLimit = 0
 
 	records, err := provider.FetchReturns(context.Background())
 	require.Error(t, err)

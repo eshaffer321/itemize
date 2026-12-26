@@ -76,7 +76,11 @@ type detailCall struct {
 type fakeWalmartClient struct {
 	summaries      []walmartclient.OrderSummary
 	nilOrderGroups bool
+	nilResp        bool
+	historyPages   []*walmartclient.PurchaseHistoryResponse
 	historyErr     error
+	historyErrAt   int // 1-indexed call number to fail; 0 fails all calls
+	historyFn      func()
 	historyReqs    []walmartclient.PurchaseHistoryRequest
 	detailErr      error
 	detailCalls    []detailCall
@@ -84,8 +88,22 @@ type fakeWalmartClient struct {
 
 func (f *fakeWalmartClient) GetPurchaseHistory(_ context.Context, req walmartclient.PurchaseHistoryRequest) (*walmartclient.PurchaseHistoryResponse, error) {
 	f.historyReqs = append(f.historyReqs, req)
-	if f.historyErr != nil {
+	if f.historyFn != nil {
+		f.historyFn()
+	}
+	callNum := len(f.historyReqs)
+	if f.historyErr != nil && (f.historyErrAt == 0 || callNum == f.historyErrAt) {
 		return nil, f.historyErr
+	}
+	if len(f.historyPages) > 0 {
+		idx := callNum - 1
+		if idx >= len(f.historyPages) {
+			return &walmartclient.PurchaseHistoryResponse{}, nil
+		}
+		return f.historyPages[idx], nil
+	}
+	if f.nilResp {
+		return nil, nil
 	}
 	resp := &walmartclient.PurchaseHistoryResponse{}
 	if !f.nilOrderGroups {
@@ -314,6 +332,182 @@ func TestProvider_FetchOrders_PartialDetailFailures(t *testing.T) {
 					cancel()
 				}
 			},
+		}
+		res, err := newProvider(client, nil).FetchOrders(ctx, opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+	})
+
+	t.Run("per-request deadline exceeded while caller ctx is live degrades to partial error", func(t *testing.T) {
+		perReqTimeout := fmt.Errorf("request timed out: %w", context.DeadlineExceeded)
+		client := &perOrderErrWalmartClient{
+			fakeWalmartClient: &fakeWalmartClient{
+				summaries: []walmartclient.OrderSummary{
+					{OrderID: "slow-1", GroupID: "g1"},
+					{OrderID: "ok-1", GroupID: "g2"},
+				},
+			},
+			errs: map[string]error{"slow-1": perReqTimeout},
+		}
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		assert.Equal(t, "ok-1", res.Orders[0].GetID())
+		require.Len(t, res.PartialErrors, 1)
+		assert.ErrorIs(t, res.PartialErrors[0], context.DeadlineExceeded)
+	})
+
+	t.Run("caller ctx canceled while detail reports deadline exceeded is fatal", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
+		defer cancel()
+		client := &perOrderErrWalmartClient{
+			fakeWalmartClient: &fakeWalmartClient{
+				summaries: []walmartclient.OrderSummary{
+					{OrderID: "ok-1", GroupID: "g1"},
+					{OrderID: "slow-1", GroupID: "g2"},
+				},
+			},
+			errs: map[string]error{"slow-1": context.DeadlineExceeded},
+			fn: func(orderID string) {
+				if orderID == "slow-1" {
+					cancel()
+				}
+			},
+		}
+		res, err := newProvider(client, nil).FetchOrders(ctx, opts)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Empty(t, res.Orders)
+	})
+}
+
+func TestProvider_FetchOrders_ValidationAndPagination(t *testing.T) {
+	opts := providers.FetchOptions{StartDate: time.Now().AddDate(0, 0, -7), EndDate: time.Now()}
+	makePage := func(nextCursor string, ids ...string) *walmartclient.PurchaseHistoryResponse {
+		resp := &walmartclient.PurchaseHistoryResponse{}
+		resp.Data.OrderHistoryV2.PageInfo.NextPageCursor = nextCursor
+		resp.Data.OrderHistoryV2.OrderGroups = make([]walmartclient.OrderSummary, 0, len(ids))
+		for _, id := range ids {
+			resp.Data.OrderHistoryV2.OrderGroups = append(resp.Data.OrderHistoryV2.OrderGroups, walmartclient.OrderSummary{
+				OrderID: id,
+				GroupID: "g-" + id,
+			})
+		}
+		return resp
+	}
+
+	t.Run("rejects HTTP 200 GraphQL error response with nil OrderGroups", func(t *testing.T) {
+		client := &fakeWalmartClient{nilOrderGroups: true}
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), opts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "orderHistoryV2")
+		assert.Empty(t, res.Orders)
+	})
+
+	t.Run("rejects nil purchase history response without panicking", func(t *testing.T) {
+		client := &fakeWalmartClient{nilResp: true}
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), opts)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "orderHistoryV2")
+		assert.Empty(t, res.Orders)
+	})
+
+	t.Run("paginates multi-page cursor until empty", func(t *testing.T) {
+		client := &fakeWalmartClient{
+			historyPages: []*walmartclient.PurchaseHistoryResponse{
+				makePage("cursor-2", "order-1"),
+				makePage("cursor-3", "order-2"),
+				makePage("", "order-3"),
+			},
+		}
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		assert.Empty(t, res.PartialErrors)
+		require.Len(t, res.Orders, 3)
+		assert.Equal(t, "order-1", res.Orders[0].GetID())
+		assert.Equal(t, "order-2", res.Orders[1].GetID())
+		assert.Equal(t, "order-3", res.Orders[2].GetID())
+		require.Len(t, client.historyReqs, 3)
+		assert.Equal(t, "", client.historyReqs[0].Cursor)
+		assert.Equal(t, "cursor-2", client.historyReqs[1].Cursor)
+		assert.Equal(t, "cursor-3", client.historyReqs[2].Cursor)
+	})
+
+	t.Run("stops on repeated cursor and records partial error", func(t *testing.T) {
+		client := &fakeWalmartClient{
+			historyPages: []*walmartclient.PurchaseHistoryResponse{
+				makePage("cursor-loop", "order-1"),
+				makePage("cursor-loop", "order-2"),
+			},
+		}
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 1)
+		assert.Contains(t, res.PartialErrors[0].Error(), "cursor")
+		require.Len(t, client.historyReqs, 2)
+	})
+
+	t.Run("stops at maxHistoryPages bound and records partial error", func(t *testing.T) {
+		client := &fakeWalmartClient{
+			historyPages: []*walmartclient.PurchaseHistoryResponse{
+				makePage("cursor-2", "order-1"),
+				makePage("cursor-3", "order-2"),
+				makePage("", "order-3"),
+			},
+		}
+		p := newProvider(client, nil)
+		p.maxHistoryPages = 2
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 1)
+		assert.Contains(t, res.PartialErrors[0].Error(), "2 pages")
+		require.Len(t, client.historyReqs, 2)
+	})
+
+	t.Run("stops at maxHistoryPages without partial error when completed summaries satisfy MaxOrders", func(t *testing.T) {
+		client := &fakeWalmartClient{
+			historyPages: []*walmartclient.PurchaseHistoryResponse{
+				makePage("cursor-2", "order-1"),
+				makePage("cursor-3", "order-2"),
+				makePage("", "order-3"),
+			},
+		}
+		p := newProvider(client, nil)
+		p.maxHistoryPages = 2
+		maxOpts := opts
+		maxOpts.MaxOrders = 2
+		res, err := p.FetchOrders(context.Background(), maxOpts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		assert.Empty(t, res.PartialErrors)
+		require.Len(t, client.historyReqs, 2)
+	})
+
+	t.Run("keeps repeated cursor partial error even when completed summaries satisfy MaxOrders", func(t *testing.T) {
+		client := &fakeWalmartClient{
+			historyPages: []*walmartclient.PurchaseHistoryResponse{
+				makePage("cursor-loop", "order-1"),
+				makePage("cursor-loop", "order-2"),
+			},
+		}
+		maxOpts := opts
+		maxOpts.MaxOrders = 2
+		res, err := newProvider(client, nil).FetchOrders(context.Background(), maxOpts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 2)
+		require.Len(t, res.PartialErrors, 1)
+		assert.Contains(t, res.PartialErrors[0].Error(), "cursor")
+	})
+
+	t.Run("caller ctx canceled while GetPurchaseHistory reports deadline exceeded wraps context.Canceled", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(time.Hour))
+		defer cancel()
+		client := &fakeWalmartClient{
+			historyErr: context.DeadlineExceeded,
+			historyFn:  cancel,
 		}
 		res, err := newProvider(client, nil).FetchOrders(ctx, opts)
 		require.Error(t, err)
