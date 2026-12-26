@@ -113,6 +113,7 @@ export function TransactionsView() {
   const [categoriesBanner, setCategoriesBanner] = createSignal<ExplorerBanner | null>(null);
   const [includeDisabled, setIncludeDisabled] = createSignal(false);
   const [draftIncludeDisabled, setDraftIncludeDisabled] = createSignal(false);
+  let lastRequestedIncludeDisabled = false;
   let categoriesRequested = false;
 
   let disposed = false;
@@ -212,6 +213,7 @@ export function TransactionsView() {
 
   async function fetchCategories(nextIncludeDisabled: boolean) {
     categoriesRequested = true;
+    lastRequestedIncludeDisabled = nextIncludeDisabled;
     const seq = ++categoriesSeq;
     setCategoriesLoading(true);
     setCategoriesBanner(null);
@@ -222,6 +224,7 @@ export function TransactionsView() {
       }
       setCategoriesData(res);
       setIncludeDisabled(nextIncludeDisabled);
+      setDraftIncludeDisabled(nextIncludeDisabled);
     } catch (err) {
       if (disposed || seq !== categoriesSeq) {
         return;
@@ -767,7 +770,10 @@ export function TransactionsView() {
 
           <Show when={categoriesBanner()}>
             {(banner) =>
-              renderBanner(banner, "Categories", () => void fetchCategories(includeDisabled()))
+              renderBanner(banner, "Categories", () => {
+                setDraftIncludeDisabled(lastRequestedIncludeDisabled);
+                void fetchCategories(lastRequestedIncludeDisabled);
+              })
             }
           </Show>
 
