@@ -1,0 +1,508 @@
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { ApiError, getDoctor, getStatus, isUnauthorizedError } from "./api";
+import type {
+  DoctorCheckGroup,
+  DoctorCheckResponse,
+  DoctorCheckStatus,
+  DoctorResponse,
+  StatusResponse,
+} from "./types.generated";
+
+type DoctorLoadResult =
+  | { kind: "ok"; report: DoctorResponse }
+  | { kind: "unavailable"; message: string }
+  | { kind: "error"; message: string };
+
+const GROUP_ORDER: readonly DoctorCheckGroup[] = ["core", "providers"];
+
+function groupLabel(group: DoctorCheckGroup): string {
+  switch (group) {
+    case "core":
+      return "Core";
+    case "providers":
+      return "Providers";
+  }
+}
+
+function checkStatusLabel(status: DoctorCheckStatus): string {
+  switch (status) {
+    case "ok":
+      return "OK";
+    case "warn":
+      return "Warn";
+    case "skip":
+      return "Skip";
+    case "fail":
+      return "Fail";
+  }
+}
+
+function checkStatusClass(status: DoctorCheckStatus): string {
+  switch (status) {
+    case "ok":
+      return "badge-ok";
+    case "warn":
+      return "badge-warn";
+    case "skip":
+      return "badge-muted";
+    case "fail":
+      return "badge-fail";
+  }
+}
+
+function runStatusClass(status: string): string {
+  switch (status.toLowerCase()) {
+    case "completed":
+    case "success":
+      return "badge-ok";
+    case "running":
+    case "pending":
+      return "badge-warn";
+    case "completed_with_errors":
+    case "failed":
+    case "error":
+      return "badge-fail";
+    default:
+      return "badge-muted";
+  }
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1) {
+    return "<1 ms";
+  }
+  if (ms >= 1000) {
+    return `${(ms / 1000).toFixed(2)} s`;
+  }
+  return `${ms} ms`;
+}
+
+function formatTimestamp(raw: string): string {
+  if (!raw) {
+    return "—";
+  }
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) {
+    return raw;
+  }
+  return date
+    .toISOString()
+    .replace("T", " ")
+    .replace(/\.\d+Z$/, " UTC")
+    .replace("Z", " UTC");
+}
+
+function formatWindow(status: StatusResponse): string {
+  const windowText =
+    status.days === 0 ? "All time" : `Orders: last ${status.days} days · Unmatched: all time`;
+  return status.provider ? `${status.provider} · ${windowText}` : windowText;
+}
+
+function groupChecks(
+  checks: readonly DoctorCheckResponse[],
+): Array<{ group: DoctorCheckGroup; checks: DoctorCheckResponse[] }> {
+  const byGroup = new Map<DoctorCheckGroup, DoctorCheckResponse[]>();
+  for (const check of checks) {
+    const existing = byGroup.get(check.group);
+    if (existing) {
+      existing.push(check);
+    } else {
+      byGroup.set(check.group, [check]);
+    }
+  }
+  const sections: Array<{ group: DoctorCheckGroup; checks: DoctorCheckResponse[] }> = [];
+  for (const group of GROUP_ORDER) {
+    const items = byGroup.get(group);
+    if (items && items.length > 0) {
+      sections.push({ group, checks: items });
+    }
+  }
+  return sections;
+}
+
+async function fetchDoctorSafe(opts?: { offline?: boolean }): Promise<DoctorLoadResult> {
+  try {
+    return { kind: "ok", report: await getDoctor(opts) };
+  } catch (err) {
+    if (isUnauthorizedError(err)) {
+      throw err;
+    }
+    if (err instanceof ApiError && err.status === 503) {
+      return { kind: "unavailable", message: err.message };
+    }
+    return {
+      kind: "error",
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export function HealthView() {
+  // Async memos live inside HealthView so bumping App's sessionEpoch remounts
+  // them cleanly on Retry, Unlock, and Clear token.
+  // Initial load always calls GET /api/doctor offline (never offline=false on mount).
+  const status = createMemo(() => getStatus());
+  const initialDoctor = createMemo(() => fetchDoctorSafe());
+
+  const [liveDoctor, setLiveDoctor] = createSignal<DoctorLoadResult | null>(null);
+  const [liveChecking, setLiveChecking] = createSignal(false);
+  const [liveError, setLiveError] = createSignal<string | null>(null);
+  const [liveAuthError, setLiveAuthError] = createSignal<ApiError | null>(null);
+
+  let disposed = false;
+  let liveRequestSeq = 0;
+
+  onSettled(() => {
+    return () => {
+      disposed = true;
+    };
+  });
+
+  // Propagate 401 unauthorized from an explicit live check to the enclosing <Errored>.
+  const authGuard = createMemo(() => {
+    const err = liveAuthError();
+    if (err) {
+      throw err;
+    }
+    return null;
+  });
+
+  const doctorResult = () => liveDoctor() ?? initialDoctor();
+  const doctorReport = createMemo(() => {
+    const res = doctorResult();
+    return res.kind === "ok" ? res.report : undefined;
+  });
+  const doctorUnavailable = createMemo(() => {
+    const res = doctorResult();
+    return res.kind === "unavailable" ? res.message : undefined;
+  });
+  const doctorLoadError = createMemo(() => {
+    const res = doctorResult();
+    return res.kind === "error" ? res.message : undefined;
+  });
+
+  async function handleRunLiveCheck() {
+    if (liveChecking()) {
+      return;
+    }
+    const seq = ++liveRequestSeq;
+    setLiveChecking(true);
+    setLiveError(null);
+    try {
+      const report = await getDoctor({ offline: false });
+      if (disposed || seq !== liveRequestSeq) {
+        return;
+      }
+      setLiveDoctor({ kind: "ok", report });
+    } catch (err) {
+      if (disposed || seq !== liveRequestSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setLiveAuthError(err);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 503) {
+        setLiveDoctor({ kind: "unavailable", message: err.message });
+        return;
+      }
+      setLiveError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (!disposed && seq === liveRequestSeq) {
+        setLiveChecking(false);
+      }
+    }
+  }
+
+  return (
+    <div class="health-stack">
+      {authGuard()}
+
+      <section class="health-section" aria-labelledby="subsystems-heading">
+        <div class="section-head">
+          <h2 id="subsystems-heading">Subsystems</h2>
+        </div>
+        <dl class="readiness-grid">
+          <div class="readiness-item">
+            <dt>Storage</dt>
+            <dd>
+              <span
+                class={[
+                  "badge",
+                  {
+                    "badge-ok": status().subsystems.storage_ok,
+                    "badge-fail": !status().subsystems.storage_ok,
+                  },
+                ]}
+              >
+                {status().subsystems.storage_ok ? "Ready" : "Unavailable"}
+              </span>
+            </dd>
+          </div>
+          <div class="readiness-item">
+            <dt>Monarch</dt>
+            <dd>
+              <span
+                class={[
+                  "badge",
+                  {
+                    "badge-ok": status().subsystems.monarch_configured,
+                    "badge-warn": !status().subsystems.monarch_configured,
+                  },
+                ]}
+              >
+                {status().subsystems.monarch_configured ? "Configured" : "Not configured"}
+              </span>
+            </dd>
+          </div>
+          <div class="readiness-item">
+            <dt>LLM</dt>
+            <dd>
+              <span
+                class={[
+                  "badge",
+                  {
+                    "badge-ok": status().subsystems.llm_configured,
+                    "badge-warn": !status().subsystems.llm_configured,
+                  },
+                ]}
+              >
+                {status().subsystems.llm_configured ? "Configured" : "Not configured"}
+              </span>
+            </dd>
+          </div>
+          <div class="readiness-item">
+            <dt>Sync</dt>
+            <dd>
+              <span
+                class={[
+                  "badge",
+                  {
+                    "badge-ok": status().subsystems.sync_available,
+                    "badge-muted": !status().subsystems.sync_available,
+                  },
+                ]}
+              >
+                {status().subsystems.sync_available ? "Available" : "Unavailable"}
+              </span>
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="health-section" aria-labelledby="attention-heading">
+        <div class="section-head">
+          <h2 id="attention-heading">Attention</h2>
+          <span class="meta-label">{formatWindow(status())}</span>
+        </div>
+        <dl class="counts-grid">
+          <div class="count-item">
+            <dt>Pending</dt>
+            <dd class={["count-value", { "count-warn": status().counts.pending > 0 }]}>
+              {status().counts.pending}
+            </dd>
+          </div>
+          <div class="count-item">
+            <dt>Provisional</dt>
+            <dd class={["count-value", { "count-warn": status().counts.provisional > 0 }]}>
+              {status().counts.provisional}
+            </dd>
+          </div>
+          <div class="count-item">
+            <dt>Failed</dt>
+            <dd class={["count-value", { "count-fail": status().counts.failed > 0 }]}>
+              {status().counts.failed}
+            </dd>
+          </div>
+          <div class="count-item">
+            <dt>Unmatched open</dt>
+            <dd class={["count-value", { "count-warn": status().counts.unmatched_open > 0 }]}>
+              {status().counts.unmatched_open}
+            </dd>
+          </div>
+          <div class="count-item">
+            <dt>Unmatched stale</dt>
+            <dd class={["count-value", { "count-fail": status().counts.unmatched_stale > 0 }]}>
+              {status().counts.unmatched_stale}
+            </dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="health-section" aria-labelledby="diagnostics-heading">
+        <div class="section-head">
+          <div class="section-title-group">
+            <h2 id="diagnostics-heading">Diagnostics</h2>
+            <Show when={doctorReport()}>
+              {(report) => (
+                <div class="doctor-meta">
+                  <span
+                    class={[
+                      "badge",
+                      {
+                        "badge-ok": report().healthy,
+                        "badge-fail": !report().healthy,
+                      },
+                    ]}
+                  >
+                    {report().healthy ? "Healthy" : "Issues detected"}
+                  </span>
+                  <span class="meta-label">
+                    {report().offline ? "Offline" : "Live"} · {report().timeout}
+                  </span>
+                  <span class="meta-label tabular">
+                    {report().summary.ok} ok · {report().summary.warn} warn ·{" "}
+                    {report().summary.failed} fail · {report().summary.skipped} skip
+                  </span>
+                </div>
+              )}
+            </Show>
+          </div>
+          <button
+            type="button"
+            class="btn-primary"
+            disabled={liveChecking()}
+            aria-busy={liveChecking() ? "true" : "false"}
+            onClick={handleRunLiveCheck}
+          >
+            {liveChecking() ? "Running live check…" : "Run live check"}
+          </button>
+        </div>
+
+        <Show when={liveError()}>
+          {(msg) => (
+            <p role="alert" class="error-banner">
+              Live check failed: {msg()}
+            </p>
+          )}
+        </Show>
+
+        <Show when={doctorUnavailable()}>
+          {(msg) => (
+            <p role="status" class="notice-banner">
+              Diagnostics unavailable: {msg()}
+            </p>
+          )}
+        </Show>
+
+        <Show when={doctorLoadError()}>
+          {(msg) => (
+            <p role="alert" class="error-banner">
+              Could not load diagnostics: {msg()}
+            </p>
+          )}
+        </Show>
+
+        <Show when={doctorReport()}>
+          {(report) => (
+            <Show
+              when={report().checks.length > 0}
+              fallback={<p class="empty-state">No diagnostic checks reported.</p>}
+            >
+              <div class="check-groups">
+                <For each={groupChecks(report().checks)}>
+                  {(section) => (
+                    <div class="check-group">
+                      <h3 class="group-heading">{groupLabel(section.group)}</h3>
+                      <ul class="check-list">
+                        <For each={section.checks}>
+                          {(check) => (
+                            <li class="check-row">
+                              <div class="check-main">
+                                <span class={["badge", checkStatusClass(check.status)]}>
+                                  {checkStatusLabel(check.status)}
+                                </span>
+                                <span class="check-name">{check.name}</span>
+                                <span class="check-duration tabular">
+                                  {formatDuration(check.duration_ms)}
+                                </span>
+                              </div>
+                              <p class="check-detail">{check.detail}</p>
+                              <Show when={check.fix}>
+                                {(fix) => (
+                                  <p class="check-fix">
+                                    <span class="fix-label">Fix:</span> {fix()}
+                                  </p>
+                                )}
+                              </Show>
+                            </li>
+                          )}
+                        </For>
+                      </ul>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </Show>
+          )}
+        </Show>
+      </section>
+
+      <section class="health-section" aria-labelledby="runs-heading">
+        <div class="section-head">
+          <h2 id="runs-heading">Recent runs</h2>
+        </div>
+        <Show
+          when={status().last_runs.length > 0}
+          fallback={<p class="empty-state">No sync runs recorded yet.</p>}
+        >
+          <div class="table-wrap">
+            <table class="runs-table">
+              <thead>
+                <tr>
+                  <th scope="col">Provider</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" class="num">
+                    Found
+                  </th>
+                  <th scope="col" class="num">
+                    Processed
+                  </th>
+                  <th scope="col" class="num">
+                    Skipped
+                  </th>
+                  <th scope="col" class="num">
+                    Errored
+                  </th>
+                  <th scope="col">Finished</th>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={status().last_runs}>
+                  {(run) => (
+                    <tr>
+                      <td>
+                        <span class="provider-cell">
+                          {run.provider}
+                          <Show when={run.dry_run}>
+                            <span class="badge badge-muted">dry-run</span>
+                          </Show>
+                        </span>
+                      </td>
+                      <td>
+                        <span class={["badge", runStatusClass(run.status)]}>{run.status}</span>
+                      </td>
+                      <td class="num tabular">{run.orders_found}</td>
+                      <td class="num tabular">{run.orders_processed}</td>
+                      <td class="num tabular">{run.orders_skipped}</td>
+                      <td class={["num", "tabular", { "count-fail": run.orders_errored > 0 }]}>
+                        {run.orders_errored}
+                      </td>
+                      <td class="tabular">
+                        <Show when={run.completed_at} fallback="—">
+                          {(completedAt) => (
+                            <time datetime={completedAt()}>{formatTimestamp(completedAt())}</time>
+                          )}
+                        </Show>
+                      </td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </Show>
+      </section>
+    </div>
+  );
+}

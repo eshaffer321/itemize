@@ -1,24 +1,16 @@
-import { createMemo, createSignal, Errored, Loading, onSettled, Show } from "solid-js";
+import { createSignal, Errored, Loading, onSettled, Show } from "solid-js";
 import {
   type ApiError,
   clearStoredToken,
-  getStatus,
   getStoredToken,
   isUnauthorizedError,
   setStoredToken,
   subscribeTokenChange,
 } from "./api";
+import { HealthView } from "./HealthView";
 
 function unauthorizedError(err: unknown): ApiError | undefined {
   return isUnauthorizedError(err) ? err : undefined;
-}
-
-// The memo lives in its own component so Errored's reset() re-mounts it and
-// re-issues the request (a memo created outside would keep the failed result).
-function StatusView() {
-  // Solid 2.0: async computations are first-class; reading `status()` suspends.
-  const status = createMemo(() => getStatus());
-  return <pre>{JSON.stringify(status(), null, 2)}</pre>;
 }
 
 function TokenPrompt(props: { rejected: boolean; onSubmitted: () => void }) {
@@ -70,7 +62,9 @@ function TokenPrompt(props: { rejected: boolean; onSubmitted: () => void }) {
             </p>
           )}
         </Show>
-        <button type="submit">Unlock</button>
+        <button type="submit" class="btn-primary">
+          Unlock
+        </button>
       </form>
     </section>
   );
@@ -85,41 +79,53 @@ export function App() {
     return subscribeTokenChange(() => setHasToken(getStoredToken() !== null));
   });
 
+  function remountSession() {
+    setSessionEpoch((n) => n + 1);
+  }
+
   function handleClearToken() {
     clearStoredToken();
-    setSessionEpoch((n) => n + 1);
+    remountSession();
   }
 
   return (
     <main>
       <header class="app-header">
-        <h1>itemize</h1>
+        <div class="brand">
+          <h1>itemize</h1>
+          <span class="brand-subtitle">Health</span>
+        </div>
         <Show when={hasToken()}>
-          <button type="button" onClick={handleClearToken}>
+          <button type="button" class="btn-secondary" onClick={handleClearToken}>
             Clear token
           </button>
         </Show>
       </header>
       <Show when={sessionEpoch()} keyed>
         <Errored
-          fallback={(err, reset) => (
+          // WHY: Solid 2.0's Errored reset() only recomputes failing sources and
+          // does not remount children, so Retry and Unlock bump sessionEpoch to
+          // dispose stale in-flight requests and reset HealthView state cleanly.
+          fallback={(err) => (
             <Show
               when={unauthorizedError(err())}
               fallback={
-                <div role="alert">
+                <div role="alert" class="error-banner error-panel">
                   <p>Could not load status: {String(err())}</p>
-                  <button type="button" onClick={reset}>
+                  <button type="button" class="btn-secondary" onClick={remountSession}>
                     Retry
                   </button>
                 </div>
               }
             >
-              {(authErr) => <TokenPrompt rejected={authErr().tokenRejected} onSubmitted={reset} />}
+              {(authErr) => (
+                <TokenPrompt rejected={authErr().tokenRejected} onSubmitted={remountSession} />
+              )}
             </Show>
           )}
         >
-          <Loading fallback={<p>Loading…</p>}>
-            <StatusView />
+          <Loading fallback={<p class="loading-state">Loading…</p>}>
+            <HealthView />
           </Loading>
         </Errored>
       </Show>
