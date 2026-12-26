@@ -136,6 +136,35 @@ function jsonResponse(body: unknown, status = 200, statusText = "OK"): Response 
   });
 }
 
+function trackedJsonResponse(
+  body: unknown,
+  status = 200,
+  statusText = "OK",
+): { response: Response; bodyParsed: Promise<void> } {
+  const response = jsonResponse(body, status, statusText);
+  const readJson = response.json.bind(response);
+  let resolveParsed!: () => void;
+  const bodyParsed = new Promise<void>((resolve) => {
+    resolveParsed = resolve;
+  });
+  vi.spyOn(response, "json").mockImplementation(async () => {
+    try {
+      return await readJson();
+    } finally {
+      resolveParsed();
+    }
+  });
+  return { response, bodyParsed };
+}
+
+function drainMacrotask(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => resolve();
+    channel.port2.postMessage(null);
+  });
+}
+
 function mountUnmatched(): HTMLDivElement {
   navigate("/unmatched", { replace: true });
   flush();
@@ -516,14 +545,17 @@ describe("UnmatchedView", () => {
       expect(container.textContent).toContain("Matched transaction: txn-99");
     });
 
-    // Now resolve superseded A (ignoring abort) — must NOT overwrite B's DOM.
-    resolveSlow(jsonResponse(sampleDismissedResponse));
+    // Now resolve superseded A (ignoring abort) and wait until its body parsing
+    // and continuation fully drain — must NOT overwrite B's DOM.
+    const slowResp = trackedJsonResponse(sampleDismissedResponse);
+    resolveSlow(slowResp.response);
+    await slowResp.bodyParsed;
+    await drainMacrotask();
+    flush();
 
-    await vi.waitFor(() => {
-      flush();
-      expect(container.textContent).toContain("RESOLVED-FAST");
-      expect(container.textContent).not.toContain("CST-DISM-1");
-    });
+    const listText = container.querySelector(".unmatched-list")?.textContent ?? "";
+    expect(listText).toContain("RESOLVED-FAST");
+    expect(listText).not.toContain("CST-DISM-1");
   });
 
   it("percent-encodes order IDs on inline dismiss and refreshes list on success", async () => {
@@ -886,6 +918,654 @@ describe("UnmatchedView", () => {
       flush();
       expect(container.querySelector('[role="alert"]')).toBeNull();
       expect(container.textContent).toContain("CST-DISM-1");
+    });
+  });
+
+  it("scopes bulk clear to canonical loaded provider and invalidates open forms on filter, refresh, or switch", async () => {
+    const clearBodies: Array<Record<string, unknown>> = [];
+    const wifeResponse: UnmatchedListResponse = {
+      ...sampleOpenResponse,
+      provider: "amazon:wife",
+      orders: sampleOpenResponse.orders.slice(1),
+      summary: { total: 1, open: 1, pending: 1, stale: 0, dismissed: 0, resolved: 0 },
+      suggested_retries: [],
+    };
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/unmatched") {
+        return Promise.resolve(jsonResponse(sampleOpenResponse));
+      }
+      if (url === "/api/unmatched?provider=amazon%3Awife") {
+        return Promise.resolve(jsonResponse(wifeResponse));
+      }
+      if (url === "/api/unmatched?provider=walmart") {
+        return Promise.resolve(
+          jsonResponse(
+            { code: "bad_request", message: "provider filter failed" },
+            400,
+            "Bad Request",
+          ),
+        );
+      }
+      if (url === "/api/unmatched?provider=amazon%3Awife&stale=true") {
+        return Promise.resolve(jsonResponse(wifeResponse));
+      }
+      if (url === "/api/unmatched/clear") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        clearBodies.push(parsed);
+        return Promise.resolve(
+          jsonResponse({
+            older_than_days: Number(parsed.older_than_days),
+            provider: typeof parsed.provider === "string" ? parsed.provider : undefined,
+            reason: "cleared via API",
+            dismissed_count: 1,
+          } satisfies ClearUnmatchedResponse),
+        );
+      }
+      throw new Error(`unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountUnmatched();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#unmatched-provider")).not.toBeNull();
+    });
+
+    // Apply amazon:wife filter.
+    const providerInput = container.querySelector<HTMLInputElement>("#unmatched-provider");
+    const filterForm = container.querySelector<HTMLFormElement>("form.unmatched-filters");
+    if (providerInput && filterForm) {
+      setInputValue(providerInput, "amazon:wife");
+      filterForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      flush();
+    }
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".unmatched-list")?.textContent).toContain("AMZ-WIFE-2");
+      expect(container.querySelector(".unmatched-list")?.textContent).not.toContain(
+        "homedepot-refund:WN123456",
+      );
+    });
+
+    // Opening Clear All shows canonical provider; clicking Clear provider closes confirmation.
+    findButton(container, "Clear All")?.click();
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clear"]')?.textContent).toContain(
+      "for amazon:wife?",
+    );
+    findButton(container, "Clear provider")?.click();
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clear"]')).toBeNull();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".unmatched-list")?.textContent).toContain(
+        "homedepot-refund:WN123456",
+      );
+    });
+
+    // Re-filter to amazon:wife, open Clear All, then submit failing walmart filter.
+    if (providerInput && filterForm) {
+      setInputValue(providerInput, "amazon:wife");
+      filterForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      flush();
+    }
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector(".unmatched-list")?.textContent).not.toContain(
+        "homedepot-refund:WN123456",
+      );
+    });
+
+    findButton(container, "Clear All")?.click();
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clear"]')?.textContent).toContain(
+      "for amazon:wife?",
+    );
+
+    if (providerInput && filterForm) {
+      setInputValue(providerInput, "walmart");
+      filterForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      flush();
+    }
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('section[aria-label="Confirm clear"]')).toBeNull();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "provider filter failed",
+      );
+      expect(container.querySelector(".unmatched-list")?.textContent).toContain("AMZ-WIFE-2");
+    });
+
+    // Re-opening Clear Stale still scopes to canonical loadedData().provider ("amazon:wife"), not failed "walmart".
+    findButton(container, "Clear Stale (>5d)")?.click();
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clear"]')?.textContent).toContain(
+      "for amazon:wife?",
+    );
+    findButton(container, "Confirm Clear Stale")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(clearBodies).toEqual([{ older_than_days: 5, provider: "amazon:wife" }]);
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        "Dismissed 1 unmatched order (older than 5d for amazon:wife).",
+      );
+    });
+
+    // Opening Dismiss closes Clear confirmation, and Refresh closes Dismiss form with cleared draft.
+    findButton(container, "Clear All")?.click();
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clear"]')).not.toBeNull();
+    const row = container.querySelector(".unmatched-row");
+    findButton(row as HTMLElement, "Dismiss")?.click();
+    flush();
+    expect(container.querySelector('section[aria-label="Confirm clear"]')).toBeNull();
+    const reasonBox = row?.querySelector<HTMLTextAreaElement>("textarea");
+    if (reasonBox) setInputValue(reasonBox, "draft reason");
+    findButton(container, "Refresh")?.click();
+    flush();
+    expect(container.querySelector("form.unmatched-dismiss-form")).toBeNull();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Refresh")?.disabled).toBe(false);
+    });
+  });
+
+  it("replaces initial error panel cleanly on failed Retry without duplicate alerts and recovers on 200", async () => {
+    let attempt = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/unmatched") {
+          attempt++;
+          if (attempt === 1) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: "internal_error", message: "db down" },
+                500,
+                "Internal Server Error",
+              ),
+            );
+          }
+          if (attempt === 2) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: ErrCodeMonarchAuthFailed, message: "Monarch session expired" },
+                502,
+                "Bad Gateway",
+              ),
+            );
+          }
+          if (attempt === 3) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: ErrCodeServiceUnavailable, message: "storage offline" },
+                503,
+                "Service Unavailable",
+              ),
+            );
+          }
+          if (attempt === 4) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: "internal_error", message: "still failing" },
+                500,
+                "Internal Server Error",
+              ),
+            );
+          }
+          return Promise.resolve(jsonResponse(sampleOpenResponse));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountUnmatched();
+
+    await vi.waitFor(() => {
+      flush();
+      const alerts = container.querySelectorAll('[role="alert"]');
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.textContent).toContain("db down");
+    });
+
+    findButton(container, "Retry")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      const alerts = container.querySelectorAll('[role="alert"]');
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.textContent).toContain("Monarch session expired");
+      expect(container.textContent).not.toContain("db down");
+    });
+
+    findButton(container, "Retry")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0);
+      const notices = container.querySelectorAll('[role="status"]');
+      expect(notices).toHaveLength(1);
+      expect(notices[0]?.textContent).toContain("storage offline");
+    });
+
+    findButton(container, "Retry")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelectorAll('[role="status"]')).toHaveLength(0);
+      const alerts = container.querySelectorAll('[role="alert"]');
+      expect(alerts).toHaveLength(1);
+      expect(alerts[0]?.textContent).toContain("still failing");
+    });
+
+    findButton(container, "Retry")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0);
+      expect(container.querySelectorAll('[role="status"]')).toHaveLength(0);
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+    });
+  });
+
+  it("handles 503 during filter fetch, dismiss, and clear by closing forms and showing unavailable notice", async () => {
+    let mode: "ok" | "filter503" | "dismiss503" | "clear503" = "ok";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/unmatched") {
+          return Promise.resolve(jsonResponse(sampleOpenResponse));
+        }
+        if (url === "/api/unmatched?state=dismissed" && mode === "filter503") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "queue down for filter" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        if (url.endsWith("/dismiss") && mode === "dismiss503") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "queue down for dismiss" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        if (url === "/api/unmatched/clear" && mode === "clear503") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "queue down for clear" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountUnmatched();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+    });
+
+    // 503 on filter fetch.
+    mode = "filter503";
+    const stateSelect = container.querySelector<HTMLSelectElement>("#unmatched-state");
+    if (stateSelect) {
+      stateSelect.value = "dismissed";
+      stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      flush();
+    }
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        "queue down for filter",
+      );
+    });
+
+    // Recover, then 503 on dismiss.
+    mode = "ok";
+    navigate("/missing");
+    flush();
+    navigate("/unmatched");
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+    });
+    mode = "dismiss503";
+    const firstRow = container.querySelector(".unmatched-row");
+    findButton(firstRow as HTMLElement, "Dismiss")?.click();
+    flush();
+    firstRow
+      ?.querySelector<HTMLFormElement>("form.unmatched-dismiss-form")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("form.unmatched-dismiss-form")).toBeNull();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        "queue down for dismiss",
+      );
+    });
+
+    // Recover, then 503 on clear.
+    mode = "ok";
+    findButton(container, "Retry")?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Clear All")).toBeDefined();
+    });
+    mode = "clear503";
+    findButton(container, "Clear All")?.click();
+    flush();
+    findButton(container, "Confirm Clear All")?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('section[aria-label="Confirm clear"]')).toBeNull();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        "queue down for clear",
+      );
+    });
+  });
+
+  it("propagates 401 unauthorized on dismiss and clear, clearing sessionStorage token", async () => {
+    const token = "mutation-auth-token-0123456789ab";
+    window.sessionStorage.setItem("itemize.apiToken", token);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string> | undefined;
+        if (url === "/api/unmatched" && headers?.Authorization === `Bearer ${token}`) {
+          return Promise.resolve(jsonResponse(sampleOpenResponse));
+        }
+        return Promise.resolve(
+          jsonResponse(
+            { code: ErrCodeUnauthorized, message: "authentication required" },
+            401,
+            "Unauthorized",
+          ),
+        );
+      }),
+    );
+
+    const container = mountUnmatched();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+    });
+
+    // 401 on dismiss.
+    const firstRow = container.querySelector(".unmatched-row");
+    findButton(firstRow as HTMLElement, "Dismiss")?.click();
+    flush();
+    firstRow
+      ?.querySelector<HTMLFormElement>("form.unmatched-dismiss-form")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("Invalid API token");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+
+    // Unlock again, then 401 on clear.
+    submitToken(container, token);
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Clear All")).toBeDefined();
+    });
+    findButton(container, "Clear All")?.click();
+    flush();
+    findButton(container, "Confirm Clear All")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("Invalid API token");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
+  });
+
+  it("shows error banner and preserves rows and token on non-409/401/503 dismiss and clear failures", async () => {
+    const token = "keep-on-502-500-token-0123456789";
+    window.sessionStorage.setItem("itemize.apiToken", token);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/unmatched") {
+          return Promise.resolve(jsonResponse(sampleOpenResponse));
+        }
+        if (url.endsWith("/dismiss")) {
+          return Promise.resolve(
+            jsonResponse({ code: "not_found", message: "unmatched order not found" }, 404),
+          );
+        }
+        if (url === "/api/unmatched/clear") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeMonarchAuthFailed, message: "Monarch auth expired on clear" },
+              502,
+              "Bad Gateway",
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountUnmatched();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+    });
+
+    const firstRow = container.querySelector(".unmatched-row");
+    findButton(firstRow as HTMLElement, "Dismiss")?.click();
+    flush();
+    firstRow
+      ?.querySelector<HTMLFormElement>("form.unmatched-dismiss-form")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "unmatched order not found",
+      );
+      expect(container.querySelector(".unmatched-list")?.textContent).toContain(
+        "homedepot-refund:WN123456",
+      );
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
+    });
+
+    findButton(container, "Clear All")?.click();
+    flush();
+    findButton(container, "Confirm Clear All")?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Monarch auth expired on clear",
+      );
+      expect(container.querySelector(".unmatched-list")?.textContent).toContain(
+        "homedepot-refund:WN123456",
+      );
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
+    });
+  });
+
+  it("disables cross-mutation controls while dismiss or clear is submitting and ignores in-flight results on Clear token", async () => {
+    const token = "inflight-unmount-token-012345678";
+    window.sessionStorage.setItem("itemize.apiToken", token);
+    let resolveDismiss!: (res: Response) => void;
+    let resolveClear!: (res: Response) => void;
+    let resolveFilter!: (res: Response) => void;
+    let filterSignal: AbortSignal | undefined;
+    let dismissCalls = 0;
+    let clearCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string, init?: RequestInit) => {
+        const headers = init?.headers as Record<string, string> | undefined;
+        if (headers?.Authorization !== `Bearer ${token}`) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "authentication required" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        if (url === "/api/unmatched") {
+          return Promise.resolve(jsonResponse(sampleOpenResponse));
+        }
+        if (url === "/api/unmatched?state=dismissed") {
+          filterSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveFilter = resolve;
+          });
+        }
+        if (url.endsWith("/dismiss")) {
+          dismissCalls++;
+          return new Promise<Response>((resolve) => {
+            resolveDismiss = resolve;
+          });
+        }
+        if (url === "/api/unmatched/clear") {
+          clearCalls++;
+          return new Promise<Response>((resolve) => {
+            resolveClear = resolve;
+          });
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountUnmatched();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
+    });
+
+    // While dismiss is in flight, bulk clear and confirm/row dismiss controls are disabled.
+    const firstRow = container.querySelector(".unmatched-row");
+    findButton(firstRow as HTMLElement, "Dismiss")?.click();
+    flush();
+    firstRow
+      ?.querySelector<HTMLFormElement>("form.unmatched-dismiss-form")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    expect(findButton(container, "Clear Stale (>5d)")?.disabled).toBe(true);
+    expect(findButton(container, "Clear All")?.disabled).toBe(true);
+    expect(findButton(container, "Dismissing…")?.disabled).toBe(true);
+    expect(findButton(container, "Cancel")?.disabled).toBe(true);
+    findButton(container, "Dismissing…")?.click();
+    expect(dismissCalls).toBe(1);
+
+    // Clear token unmounts while dismiss is in flight; late 500 must be ignored.
+    findButton(container, "Clear token")?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+    });
+    const lateDismiss = trackedJsonResponse(
+      { code: "internal_error", message: "late dismiss error" },
+      500,
+      "Internal Server Error",
+    );
+    resolveDismiss(lateDismiss.response);
+    await lateDismiss.bodyParsed;
+    await drainMacrotask();
+    flush();
+
+    submitToken(container, token);
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(findButton(container, "Clear All")?.disabled).toBe(false);
+    });
+
+    // While clear is in flight, confirm/cancel/row Dismiss/bulk actions are disabled.
+    findButton(container, "Clear All")?.click();
+    flush();
+    findButton(container, "Confirm Clear All")?.click();
+    flush();
+    expect(findButton(container, "Clear Stale (>5d)")?.disabled).toBe(true);
+    expect(findButton(container, "Clear All")?.disabled).toBe(true);
+    expect(findButton(container, "Clearing…")?.disabled).toBe(true);
+    expect(findButton(container, "Cancel")?.disabled).toBe(true);
+    expect(findButton(container, "Dismiss")?.disabled).toBe(true);
+    findButton(container, "Clearing…")?.click();
+    expect(clearCalls).toBe(1);
+
+    resolveClear(
+      jsonResponse({
+        older_than_days: 0,
+        reason: "cleared via API",
+        dismissed_count: 2,
+      } satisfies ClearUnmatchedResponse),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Clear All")?.disabled).toBe(false);
+    });
+
+    // Clear token during in-flight filter fetch aborts signal and ignores late 500.
+    const stateSelect = container.querySelector<HTMLSelectElement>("#unmatched-state");
+    if (stateSelect) {
+      stateSelect.value = "dismissed";
+      stateSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      flush();
+    }
+    expect(filterSignal?.aborted).toBe(false);
+    findButton(container, "Clear token")?.click();
+    flush();
+    expect(filterSignal?.aborted).toBe(true);
+
+    const lateFilter = trackedJsonResponse(
+      { code: "internal_error", message: "late filter error" },
+      500,
+      "Internal Server Error",
+    );
+    resolveFilter(lateFilter.response);
+    await lateFilter.bodyParsed;
+    await drainMacrotask();
+    flush();
+
+    submitToken(container, token);
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("homedepot-refund:WN123456");
     });
   });
 });
