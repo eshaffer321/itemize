@@ -517,7 +517,7 @@ func (s *fallbackStore) fileStatusSnapshotLocked() ([]RedactedStatus, string, er
 	if s.file == nil {
 		return nil, "", nil
 	}
-	fileRecords, active, _, _, err := s.file.statusSnapshot()
+	fileRecords, active, err := s.file.statusSnapshot()
 	if err != nil {
 		return nil, "", err
 	}
@@ -741,7 +741,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 
 	if s.shouldUseFileDirectLocked() {
 		rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", ErrKeyringNotFound)
-		activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
+		activeMeta.Seq, _ = s.nextActiveSeqLocked(0)
 		return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, errors.New("keyring disabled"))
 	}
 
@@ -752,7 +752,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 	if lockErr != nil {
 		rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", lockErr)
 		rec.SupersedesKeyring = true
-		activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
+		activeMeta.Seq, _ = s.nextActiveSeqLocked(0)
 		activeMeta.SupersedesKeyring = true
 		return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, lockErr)
 	}
@@ -769,7 +769,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 		if s.file != nil && s.goos != osWindows {
 			rec.WriteSeq, _ = s.nextWriteSeqLocked(key, "", prevGetErr)
 			rec.SupersedesKeyring = true
-			activeMeta.Seq, _, _ = s.nextActiveSeqLocked(0)
+			activeMeta.Seq, _ = s.nextActiveSeqLocked(0)
 			activeMeta.SupersedesKeyring = true
 			return s.writeActiveRecordToFileLocked(ctx, rec, activeMeta, prevGetErr)
 		}
@@ -778,7 +778,7 @@ func (s *fallbackStore) SetActiveRecord(ctx context.Context, rec Record) error {
 
 	_, _, prevKRSeq, _, prevKRActErr := s.loadKeyringActiveLocked()
 	krActiveUnreadable := prevKRActErr != nil && !errors.Is(prevKRActErr, ErrKeyringNotFound)
-	activeSeq, _, obsFileActiveID := s.nextActiveSeqLocked(prevKRSeq)
+	activeSeq, obsFileActiveID := s.nextActiveSeqLocked(prevKRSeq)
 	activeMeta.Seq = activeSeq
 
 	nextSeq, obsFileWriteID := s.nextWriteSeqLocked(key, prevRaw, prevGetErr)
@@ -1244,17 +1244,16 @@ func (s *fallbackStore) nextWriteSeqLocked(key, prevRaw string, prevGetErr error
 	return maxSeq + 1, obsFileID
 }
 
-func (s *fallbackStore) nextActiveSeqLocked(krSeq uint64) (nextSeq, obsFileSeq uint64, obsFileActiveID string) {
+func (s *fallbackStore) nextActiveSeqLocked(krSeq uint64) (nextSeq uint64, obsFileActiveID string) {
 	maxSeq := krSeq
 	if s.file != nil && s.goos != osWindows {
 		fSeq, fWriteID := s.file.getActiveMetaHint()
-		obsFileSeq = fSeq
 		if fSeq > maxSeq {
 			maxSeq = fSeq
 		}
 		obsFileActiveID = fWriteID
 	}
-	return maxSeq + 1, obsFileSeq, obsFileActiveID
+	return maxSeq + 1, obsFileActiveID
 }
 
 func activeSelectionBeats(candTS time.Time, candSeq uint64, existTS time.Time, existSeq uint64) bool {

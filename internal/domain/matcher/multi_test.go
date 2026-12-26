@@ -1,6 +1,7 @@
 package matcher
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -463,6 +464,46 @@ func TestMatcher_FindMultipleMatchesWithDates_UsesChargeDate(t *testing.T) {
 	require.True(t, result.AllFound, "charge 6 days after the order should match by its own charge date")
 	assert.Equal(t, "late", result.Matches[0].Transaction.ID)
 	assert.Equal(t, "early", result.Matches[1].Transaction.ID)
+}
+
+func TestMatcher_FindMultipleMatchesWithDates_PrefersChargeDateOverOrderDate(t *testing.T) {
+	m := NewMatcher(Config{AmountTolerance: 0.01, DateTolerance: 5})
+	orderDate := time.Date(2026, 11, 5, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "equal-amounts", date: orderDate, total: 100.00}
+
+	for _, offsetDays := range []int{4, 6} {
+		chargeDate := orderDate.AddDate(0, 0, offsetDays)
+		nearOrder := &monarch.Transaction{ID: "near-order", Amount: -50.00, Date: monarch.Date{Time: orderDate}}
+		nearCharge := &monarch.Transaction{ID: "near-charge", Amount: -50.00, Date: monarch.Date{Time: chargeDate}}
+
+		for _, tc := range []struct {
+			name string
+			txns []*monarch.Transaction
+		}{
+			{name: "order-day first", txns: []*monarch.Transaction{nearOrder, nearCharge}},
+			{name: "charge-day first", txns: []*monarch.Transaction{nearCharge, nearOrder}},
+		} {
+			t.Run(fmt.Sprintf("%s offset %dd single charge", tc.name, offsetDays), func(t *testing.T) {
+				result, err := m.FindMultipleMatchesWithDates(order, tc.txns, map[string]bool{}, []float64{50.00}, []time.Time{chargeDate})
+				require.NoError(t, err)
+				require.True(t, result.AllFound)
+				require.Len(t, result.Matches, 1)
+				assert.Equal(t, "near-charge", result.Matches[0].Transaction.ID)
+				assert.Equal(t, 0.0, result.Matches[0].DateDiff)
+			})
+
+			t.Run(fmt.Sprintf("%s offset %dd two equal charges", tc.name, offsetDays), func(t *testing.T) {
+				result, err := m.FindMultipleMatchesWithDates(order, tc.txns, map[string]bool{}, []float64{50.00, 50.00}, []time.Time{chargeDate, orderDate})
+				require.NoError(t, err)
+				require.True(t, result.AllFound)
+				require.Len(t, result.Matches, 2)
+				assert.Equal(t, "near-charge", result.Matches[0].Transaction.ID)
+				assert.Equal(t, 0.0, result.Matches[0].DateDiff)
+				assert.Equal(t, "near-order", result.Matches[1].Transaction.ID)
+				assert.Equal(t, 0.0, result.Matches[1].DateDiff)
+			})
+		}
+	}
 }
 
 func TestMatcher_FindMultipleMatchesWithDates_ZeroDateFallsBackToOrderDate(t *testing.T) {
