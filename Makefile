@@ -131,7 +131,7 @@ check-fmt-staged:
 
 ## check-web-types-staged: Verify staged web TypeScript API types match Go DTOs without modifying files
 check-web-types-staged:
-	@bash scripts/check-web-types-staged.sh $(TYGO)
+	@$(GOCMD) run ./scripts/checkwebtypes $(TYGO)
 
 ## lint: Run golangci-lint (pinned version, same as CI) using the repo config
 lint:
@@ -191,7 +191,7 @@ run-costco:
 install-hooks:
 	@echo "$(GREEN)Installing git hooks...$(NC)"
 	@git config core.hooksPath .githooks
-	@chmod +x .githooks/pre-commit scripts/pre-commit.sh scripts/check-web-types-staged.sh
+	@chmod +x .githooks/pre-commit scripts/pre-commit.sh
 	@echo "$(GREEN)Git hooks installed. Use ITEMIZE_SKIP_PRECOMMIT=1 to bypass once.$(NC)"
 
 ## install-tools: Install development tools (goimports, golangci-lint)
