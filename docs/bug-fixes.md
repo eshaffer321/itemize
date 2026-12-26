@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Costco silently fell back on `GetReceiptDetail` failures and demoted `GetReceipts` auth errors to `PartialErrors`
+
+**Description** In `internal/adapters/providers/costco/provider.go`, when `opts.IncludeDetails` was true and `GetReceiptDetail` returned a non-cancellation error (or returned `(nil, nil)`), `fetchReceipts` logged a warning, added nothing to `FetchResult.PartialErrors`, and appended a zero-item summary `CostcoOrder` instead. It also omitted `IsAuthError(err)` and `context.DeadlineExceeded` checks on `GetReceiptDetail` errors, and `FetchOrders` omitted `IsAuthError(receiptsErr)` on top-level `GetReceipts` errors so an expired login could be masked inside `PartialErrors` whenever `GetOnlineOrders` succeeded.
+
+**Regression tests** `TestProvider_FetchOrders_ReceiptDetailErrors` (mixed success/failure, all details failing with/without online orders, `nil` detail response, auth and deadline fail-fast on `GetReceiptDetail`, `GetReceipts` auth fail-fast, online error plus all receipt details failing, `IncludeDetails=false`, and non-card-only skip) and updated `TestProvider_FetchOrders_LookupFailures` (`receipts auth failure fails fast even when online succeeds`) in `internal/adapters/providers/costco/provider_test.go`.
+
+**Fix** Changed `fetchReceipts` to return `([]providers.Order, []error, error)`, fail fast on context cancellation, `context.DeadlineExceeded`, or `IsAuthError(err)` during `GetReceiptDetail`, and record non-fatal detail errors (or nil responses) wrapped with the receipt barcode in `partialErrors` while skipping the summary fallback. Updated `FetchOrders` to fail fast on `IsAuthError(receiptsErr)` / `context.Canceled` / `context.DeadlineExceeded` (plus caller `ctx.Err()`), merge `receiptPartialErrs` into `FetchResult.PartialErrors`, and return a fatal error when zero usable orders remain after both sources fail or all attempted receipt detail fetches fail.
+
+**Reference** Issue #382; branch `fix/costco-receipt-detail-errors`.
+
+---
+
 ### 2026-12-26: CLI help overstated `-dry-run` isolation and `-order-id` support, and `walmart -order-id` failed late
 
 **Description** Top-level and shared provider help described `-dry-run` as `"Run without making changes"` even though dry runs persist dry-run state and category cache entries in local SQLite, and offered `-order-id` without noting that Walmart always rejects it and Costco supports warehouse receipt barcodes only. Passing `-order-id` to `itemize walmart` also ran config loading and Monarch preflight before failing at runtime with exit code `1` (including whitespace-only values).

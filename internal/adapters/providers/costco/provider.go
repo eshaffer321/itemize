@@ -177,10 +177,13 @@ func (p *Provider) DisplayName() string {
 
 // FetchOrders fetches orders within the specified date range.
 //
-// One failing source (online orders or receipts) is reported in
-// FetchResult.PartialErrors next to the other source's orders, so the run can
-// still process them while exiting non-zero. Both failing is a failed fetch,
-// since reporting zero orders would hide an expired login.
+// Auth failures (from online orders, receipts, or receipt details) and context
+// cancellations fail the whole fetch immediately. A non-fatal source or
+// per-receipt detail failure is reported in FetchResult.PartialErrors next to
+// any usable orders, so the run can still process them while exiting non-zero.
+// Both sources failing, or every attempted receipt detail failing with no
+// usable orders remaining, is a failed fetch so zero orders never hides an
+// outage or expired login.
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
 	client, release, err := p.openClient("costco sync")
 	if err != nil {
@@ -213,9 +216,15 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		result.Orders = append(result.Orders, onlineOrders...)
 	}
 
-	receipts, receiptsErr := p.fetchReceipts(ctx, client, opts)
+	receipts, receiptPartialErrs, receiptsErr := p.fetchReceipts(ctx, client, opts)
 	if receiptsErr != nil {
-		if errors.Is(receiptsErr, context.Canceled) {
+		if IsAuthError(receiptsErr) {
+			if onlineErr != nil {
+				return providers.FetchResult{}, errors.Join(onlineErr, receiptsErr)
+			}
+			return providers.FetchResult{}, receiptsErr
+		}
+		if errors.Is(receiptsErr, context.Canceled) || errors.Is(receiptsErr, context.DeadlineExceeded) {
 			return providers.FetchResult{}, receiptsErr
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -225,12 +234,24 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 			return providers.FetchResult{}, ctxErr
 		}
 		result.PartialErrors = append(result.PartialErrors, receiptsErr)
-	} else {
+	}
+	if len(receiptPartialErrs) > 0 {
+		result.PartialErrors = append(result.PartialErrors, receiptPartialErrs...)
+	}
+	if len(receipts) > 0 {
 		result.Orders = append(result.Orders, receipts...)
 	}
 
-	if onlineErr != nil && receiptsErr != nil && len(onlineOrders) == 0 {
-		return providers.FetchResult{}, errors.Join(onlineErr, receiptsErr)
+	if len(result.Orders) == 0 {
+		if onlineErr != nil && receiptsErr != nil {
+			return providers.FetchResult{}, errors.Join(onlineErr, receiptsErr)
+		}
+		if len(receiptPartialErrs) > 0 {
+			if onlineErr == nil && receiptsErr == nil {
+				return providers.FetchResult{}, fmt.Errorf("failed to fetch any Costco receipt details (%d failed): %w", len(receiptPartialErrs), errors.Join(receiptPartialErrs...))
+			}
+			return providers.FetchResult{}, errors.Join(result.PartialErrors...)
+		}
 	}
 
 	// Apply max orders limit if specified
@@ -347,21 +368,22 @@ func (p *Provider) fetchOnlineOrders(ctx context.Context, client costcoClient, o
 	return orders, nil
 }
 
-func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts providers.FetchOptions) ([]providers.Order, error) {
+func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts providers.FetchOptions) ([]providers.Order, []error, error) {
 	startDate := opts.StartDate.Format("2006-01-02")
 	endDate := opts.EndDate.Format("2006-01-02")
 
 	// Fetch warehouse receipts
 	if err := p.waitRateLimit(ctx); err != nil {
-		return nil, fmt.Errorf("failed to get receipts: %w", err)
+		return nil, nil, fmt.Errorf("failed to get receipts: %w", err)
 	}
 	response, err := client.GetReceipts(ctx, startDate, endDate, "all", "all")
 	p.markRequestDone()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get receipts: %w", err)
+		return nil, nil, fmt.Errorf("failed to get receipts: %w", err)
 	}
 
 	var orders []providers.Order
+	var partialErrors []error
 	for i := range response.Receipts {
 		receipt := &response.Receipts[i]
 		targetReceipt := receipt
@@ -376,23 +398,39 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 			}
 
 			if err := p.waitRateLimit(ctx); err != nil {
-				return orders, fmt.Errorf("cancelled while fetching receipt details: %w", err)
+				return nil, nil, fmt.Errorf("cancelled while fetching receipt details: %w", err)
 			}
 			fullReceipt, err := client.GetReceiptDetail(ctx, receipt.TransactionBarcode, documentType)
 			p.markRequestDone()
 			if err != nil {
 				if ctxErr := ctx.Err(); ctxErr != nil {
-					return orders, fmt.Errorf("cancelled while fetching receipt details: %w", ctxErr)
+					if errors.Is(err, ctxErr) {
+						return nil, nil, fmt.Errorf("cancelled while fetching receipt details: %w", err)
+					}
+					return nil, nil, fmt.Errorf("cancelled while fetching receipt details: %w", ctxErr)
 				}
-				p.log().Warn("failed to get receipt details",
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsAuthError(err) {
+					return nil, nil, fmt.Errorf("failed to get receipt details for %s: %w", receipt.TransactionBarcode, err)
+				}
+				// Orchestrator logs each PartialErrors entry once at Error.
+				p.log().Warn("failed to get receipt details; continuing with remaining receipts",
 					slog.String("barcode", receipt.TransactionBarcode),
 					slog.String("documentType", receipt.DocumentType),
 					slog.String("error", err.Error()),
 				)
-			} else if fullReceipt != nil {
-				targetReceipt = fullReceipt
-				hasDetails = true
+				partialErrors = append(partialErrors, fmt.Errorf("costco receipt %s: %w", receipt.TransactionBarcode, err))
+				continue
 			}
+			if fullReceipt == nil {
+				p.log().Warn("received empty receipt details; continuing with remaining receipts",
+					slog.String("barcode", receipt.TransactionBarcode),
+					slog.String("documentType", receipt.DocumentType),
+				)
+				partialErrors = append(partialErrors, fmt.Errorf("costco receipt %s: empty receipt detail", receipt.TransactionBarcode))
+				continue
+			}
+			targetReceipt = fullReceipt
+			hasDetails = true
 		}
 
 		order := p.convertReceipt(targetReceipt, hasDetails)
@@ -415,7 +453,7 @@ func (p *Provider) fetchReceipts(ctx context.Context, client costcoClient, opts 
 		orders = append(orders, order)
 	}
 
-	return orders, nil
+	return orders, partialErrors, nil
 }
 
 // GetOrderDetails fetches detailed information for a specific order
