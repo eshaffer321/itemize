@@ -3124,4 +3124,156 @@ describe("ConnectView", () => {
       expect(container.textContent).not.toContain(resolvedWarning);
     });
   });
+
+  it("applies a committed earlier local selection when a newer concurrent sibling request fails with 422", async () => {
+    const cleanupWarning = "Could not delete stale fallback file";
+    const lmErrorMessage = 'model "local-model" was not found';
+    let resolveOllamaSelect!: (res: Response) => void;
+    let resolveLmSelect!: (res: Response) => void;
+    let ollamaSelected = false;
+    let statusFetchesAfterSelect = 0;
+
+    const twoReachableServers: LocalDiscoverResponse = {
+      servers: [
+        {
+          kind: "ollama",
+          name: "Ollama",
+          base_url: "http://127.0.0.1:11434",
+          reachable: true,
+          models: ["qwen2.5:7b"],
+          recommended_model: "qwen2.5:7b",
+        },
+        {
+          kind: "lmstudio",
+          name: "LM Studio",
+          base_url: "http://127.0.0.1:1234/v1",
+          reachable: true,
+          models: ["local-model"],
+          recommended_model: "local-model",
+        },
+      ],
+    };
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status") {
+        if (ollamaSelected) {
+          statusFetchesAfterSelect += 1;
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleAuthStatus,
+              credentials: [
+                {
+                  provider: "ollama",
+                  kind: "local",
+                  has_secret: false,
+                  model: "qwen2.5:7b",
+                  base_url: "http://127.0.0.1:11434",
+                },
+              ],
+              effective_backend: {
+                provider: "ollama",
+                model: "qwen2.5:7b",
+                endpoint: "http://127.0.0.1:11434/v1",
+                configured: true,
+                precedence_source: "auth_store",
+              },
+            }),
+          );
+        }
+        return Promise.resolve(jsonResponse(sampleAuthStatus));
+      }
+      if (url === "/api/auth/local/discover") {
+        return Promise.resolve(jsonResponse(twoReachableServers));
+      }
+      if (url === "/api/auth/local/select" && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { provider: string };
+        if (body.provider === "ollama") {
+          ollamaSelected = true;
+          return new Promise<Response>((resolve) => {
+            resolveOllamaSelect = resolve;
+          });
+        }
+        return new Promise<Response>((resolve) => {
+          resolveLmSelect = resolve;
+        });
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(container, "Discover local LLMs")).toBeDefined();
+    });
+    findButton(container, "Discover local LLMs")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findCard(container, "Ollama").textContent).toContain("Reachable");
+      expect(findCard(container, "LM Studio").textContent).toContain("Reachable");
+    });
+
+    const ollamaCard = findCard(container, "Ollama");
+    const lmCard = findCard(container, "LM Studio");
+    findButton(ollamaCard, "Use model")?.click();
+    flush();
+    findButton(lmCard, "Use model")?.click();
+    flush();
+    expect(findButton(ollamaCard, "Saving…")?.disabled).toBe(true);
+    expect(findButton(lmCard, "Saving…")?.disabled).toBe(true);
+
+    // Newer sibling request (LM Studio, seq=2) fails with 422 without committing anything.
+    resolveLmSelect(
+      jsonResponse(
+        { code: ErrCodeModelNotFound, message: lmErrorMessage },
+        422,
+        "Unprocessable Entity",
+      ),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(lmCard, "Use model")?.disabled).toBe(false);
+      expect(findButton(ollamaCard, "Saving…")?.disabled).toBe(true);
+      expect(container.textContent).toContain(lmErrorMessage);
+    });
+
+    // Earlier request (Ollama, seq=1) commits with 200 OK and returns a transient cleanup warning.
+    resolveOllamaSelect(
+      jsonResponse({
+        credential: {
+          provider: "ollama",
+          kind: "local",
+          has_secret: false,
+          model: "qwen2.5:7b",
+          base_url: "http://127.0.0.1:11434",
+        },
+        effective_backend: {
+          provider: "ollama",
+          model: "qwen2.5:7b",
+          endpoint: "http://127.0.0.1:11434/v1",
+          configured: true,
+          precedence_source: "auth_store",
+          warnings: [cleanupWarning],
+        },
+      }),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(ollamaCard, "Use model")?.disabled).toBe(false);
+      expect(statusFetchesAfterSelect).toBeGreaterThanOrEqual(1);
+      const effectiveDetails = container.querySelector(".connect-dl")?.textContent ?? "";
+      expect(effectiveDetails).toContain("ollama");
+      expect(effectiveDetails).toContain("qwen2.5:7b");
+      expect(effectiveDetails).toContain("http://127.0.0.1:11434/v1");
+      const credRows = Array.from(container.querySelectorAll(".connect-cred-row")).map(
+        (el) => el.textContent ?? "",
+      );
+      expect(credRows.some((text) => text.includes("Ollama") && text.includes("qwen2.5:7b"))).toBe(
+        true,
+      );
+      const warnings = container.querySelector(".connect-warnings")?.textContent ?? "";
+      expect(warnings).toContain(cleanupWarning);
+      expect(container.textContent).toContain(lmErrorMessage);
+    });
+  });
 });

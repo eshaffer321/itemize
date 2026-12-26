@@ -390,6 +390,7 @@ export function ConnectView() {
   let providersSeq = 0;
   let discoverSeq = 0;
   let selectLocalSeq = 0;
+  let lastAppliedSelectSeq = 0;
 
   const connectPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const connectPollControllers = new Map<string, AbortController>();
@@ -1531,9 +1532,10 @@ export function ConnectView() {
         base_url: server.base_url,
         model,
       });
-      if (disposed || seq !== selectLocalSeq) {
+      if (disposed || seq < lastAppliedSelectSeq) {
         return;
       }
+      lastAppliedSelectSeq = seq;
       // Preserve transient warnings (such as fallback-file cleanup errors) across the follow-up status refresh.
       const warnings = res.effective_backend.warnings ?? [];
       setLocalSelectionWarnings(
