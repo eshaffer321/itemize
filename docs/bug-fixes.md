@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: `Storage.IsProcessed` swallowed SQL errors, risking re-matching and incomplete Amazon refund groups
+
+**Description** `Storage.IsProcessed` returned `bool` via `err == nil && count > 0`, silently treating any SQL read error as "not processed". In `processOrderWithReport`, a failed lookup could proceed into order matching and Monarch writes (if `GetRecord` had returned `nil, nil`). In `processAmazonReturns`, a failed lookup on one return could both re-match an already processed refund onto another credit (moving ownership) and shrink a same-amount/same-date refund group so a remaining sibling matched a lone credit.
+
+**Regression tests** `TestStorage_IsProcessed` (closed DB returns an error and `false`), `TestMockRepository_IsProcessed` and `TestMockRepository_Reset` (`IsProcessedErr`) in `internal/infrastructure/storage/storage_test.go`; `TestProcessAmazonReturns_IsProcessedError` (previously processed refund preserves Monarch, credit ownership, and `status='success'`; sibling skipped in both orders when `IsProcessed` fails on one member of a same-amount refund group) in `internal/application/sync/amazon_returns_test.go`; and `TestProcessOrderWithReport_IsProcessedErrorFailsClosed` in `internal/application/sync/process_order_test.go`.
+
+**Fix** Changed `OrderRepository.IsProcessed` (plus `Storage`, `MockRepository` with `IsProcessedErr` reset in `Reset()`, and all test callers) to return `(bool, error)`. `Storage.IsProcessed` now returns `(false, err)` on `QueryRow`/`Scan` error. `processOrderWithReport` fails closed with `OutcomeError` and wraps the error (`check processing status: %w`). `processAmazonReturns` computes each return's `date|bank_amount` group key before calling `IsProcessed`, records an `OutcomeError` without calling `o.recordError` (avoiding SQLite writes and spurious `processing_attempts` rows with `status='failed'` on a dedup read error, including in `-dry-run`), taints that group key, and skips remaining members of any tainted group with `OutcomeSkipped` (`"same-amount refund group incomplete after dedup read error"`).
+
+**Reference** Branch `fix/dedup-isprocessed-error`.
+
+---
+
 ### 2026-12-26: Costco silently fell back on `GetReceiptDetail` failures and demoted `GetReceipts` auth errors to `PartialErrors`
 
 **Description** In `internal/adapters/providers/costco/provider.go`, when `opts.IncludeDetails` was true and `GetReceiptDetail` returned a non-cancellation error (or returned `(nil, nil)`), `fetchReceipts` logged a warning, added nothing to `FetchResult.PartialErrors`, and appended a zero-item summary `CostcoOrder` instead. It also omitted `IsAuthError(err)` and `context.DeadlineExceeded` checks on `GetReceiptDetail` errors, and `FetchOrders` omitted `IsAuthError(receiptsErr)` on top-level `GetReceipts` errors so an expired login could be masked inside `PartialErrors` whenever `GetOnlineOrders` succeeded.

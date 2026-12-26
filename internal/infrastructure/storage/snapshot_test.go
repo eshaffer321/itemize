@@ -131,7 +131,9 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 					Amount:        -15.00,
 				},
 			}))
-			require.True(t, repo.IsProcessed("ORD-1"))
+			processed, err := repo.IsProcessed("ORD-1")
+			require.NoError(t, err)
+			require.True(t, processed)
 
 			claims, err := repo.TransactionClaims()
 			require.NoError(t, err)
@@ -146,7 +148,9 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 			// MarkOrderReverted on ORD-1 updates status, appends attempt, clears dedup/claims, marks snapshots reverted.
 			require.NoError(t, repo.MarkOrderReverted("ORD-1", "reverted via unit test"))
 
-			assert.False(t, repo.IsProcessed("ORD-1"))
+			processed, err = repo.IsProcessed("ORD-1")
+			require.NoError(t, err)
+			assert.False(t, processed)
 			rec, err := repo.GetRecord("ORD-1")
 			require.NoError(t, err)
 			require.NotNil(t, rec)
@@ -189,7 +193,9 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 				OrderTotal:    40.00,
 				Status:        "success",
 			}))
-			assert.True(t, repo.IsProcessed("ORD-1"))
+			processed, err = repo.IsProcessed("ORD-1")
+			require.NoError(t, err)
+			assert.True(t, processed)
 			assert.Equal(t, []string{"TXN-1"}, claimedBy(t, repo, "ORD-1"), "the undone match stays released")
 			snapsAfterResync, err := repo.GetTransactionSnapshots("ORD-1")
 			require.NoError(t, err)
@@ -436,7 +442,9 @@ func TestSnapshotRepository_SQLiteNullLegacyColumnsAndMalformedJSON(t *testing.T
 	err = store.db.QueryRow(`SELECT status FROM processing_records WHERE order_id = 'ORD-NULL-LEG'`).Scan(&status)
 	require.NoError(t, err)
 	assert.Equal(t, "reverted", status)
-	assert.False(t, store.IsProcessed("ORD-NULL-LEG"))
+	processed, err := store.IsProcessed("ORD-NULL-LEG")
+	require.NoError(t, err)
+	assert.False(t, processed)
 
 	// Malformed original_tag_ids_json must surface an error rather than silently clearing tags.
 	_, err = store.db.Exec(`

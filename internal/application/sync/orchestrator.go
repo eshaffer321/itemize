@@ -216,7 +216,18 @@ func (o *Orchestrator) processOrderWithReport(
 				return processed, skipped, recReport, reconcileErr
 			}
 		}
-		if o.storage.IsProcessed(order.GetID()) {
+		processed, err := o.storage.IsProcessed(order.GetID())
+		if err != nil {
+			r := OrderReport{
+				OrderID:    order.GetID(),
+				OrderDate:  order.GetDate(),
+				OrderTotal: order.GetTotal(),
+				Outcome:    OutcomeError,
+				Reason:     fmt.Sprintf("check processing status: %v", err),
+			}
+			return false, false, &r, fmt.Errorf("check processing status: %w", err)
+		}
+		if processed {
 			o.logger.Debug("Skipping already processed order", "order_id", order.GetID())
 			r := OrderReport{
 				OrderID:    order.GetID(),

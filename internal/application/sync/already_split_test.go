@@ -61,7 +61,9 @@ func TestProcessOrder_AlreadySplit_ReservesForRecoveryAndWritesNothing(t *testin
 			assert.True(t, used["txn-split"])
 			assert.True(t, orch.skippedSplits["txn-split"], "a later order that made these splits must still be able to recover them")
 			assert.Empty(t, hm.updatedTxnID, "must not write to the split transaction")
-			assert.False(t, store.IsProcessed(tt.order.GetID()))
+			isProcessed, procErr := store.IsProcessed(tt.order.GetID())
+			require.NoError(t, procErr)
+			assert.False(t, isProcessed)
 		})
 	}
 }

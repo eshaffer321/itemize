@@ -63,7 +63,9 @@ func TestRun_NegativeTotalOrderSplitsCreditAsRefund(t *testing.T) {
 		amounts[s.CategoryID] = s.Amount
 	}
 	assert.Equal(t, map[string]float64{"cat-tools": 110, "cat-home": 55}, amounts)
-	assert.True(t, store.IsProcessed("homedepot-refund:WN1"))
+	isProcessed, err := store.IsProcessed("homedepot-refund:WN1")
+	require.NoError(t, err)
+	assert.True(t, isProcessed)
 
 	again, err := orch.Run(context.Background(), Options{LookbackDays: 7})
 	require.NoError(t, err)
@@ -98,12 +100,16 @@ func TestRun_RetryKeepsOriginalSnapshot(t *testing.T) {
 	_, err := orch.Run(context.Background(), Options{LookbackDays: 7})
 	require.NoError(t, err)
 	require.Equal(t, "cat-tools", credit.Category.ID)
-	require.False(t, store.IsProcessed("homedepot-refund:WN1"))
+	isProcessed, err := store.IsProcessed("homedepot-refund:WN1")
+	require.NoError(t, err)
+	require.False(t, isProcessed)
 
 	store.SaveRecordErr = nil
 	_, err = orch.Run(context.Background(), Options{LookbackDays: 7})
 	require.NoError(t, err)
-	require.True(t, store.IsProcessed("homedepot-refund:WN1"))
+	isProcessed, err = store.IsProcessed("homedepot-refund:WN1")
+	require.NoError(t, err)
+	require.True(t, isProcessed)
 	snaps, err := store.GetTransactionSnapshots("homedepot-refund:WN1")
 	require.NoError(t, err)
 	require.Len(t, snaps, 1)

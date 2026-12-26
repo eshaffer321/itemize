@@ -543,7 +543,9 @@ func TestUndoHandler_Apply(t *testing.T) {
 		assert.Equal(t, "ORD-LOCK", dryResp.Plan.OrderID)
 		assert.Len(t, dryResp.Plan.Actions, 1)
 		assert.Empty(t, txSvc.calls)
-		assert.True(t, repo.IsProcessed("ORD-LOCK"))
+		processed, err := repo.IsProcessed("ORD-LOCK")
+		require.NoError(t, err)
+		assert.True(t, processed)
 
 		// Release lock -> live POST /api/undo succeeds 200 and resets local state.
 		extLock.Release()
@@ -560,7 +562,9 @@ func TestUndoHandler_Apply(t *testing.T) {
 		assert.Equal(t, 1, applyResp.TransactionsUnsplit)
 		assert.True(t, applyResp.LocalStateReset)
 		assert.Equal(t, "ORD-LOCK", applyResp.Plan.OrderID)
-		assert.False(t, repo.IsProcessed("ORD-LOCK"))
+		processed, err = repo.IsProcessed("ORD-LOCK")
+		require.NoError(t, err)
+		assert.False(t, processed)
 
 		// Second live POST /api/undo -> 409 order_already_reverted.
 		reqAgain := httptest.NewRequest(http.MethodPost, "/api/undo", strings.NewReader(`{"order_id":"ORD-LOCK"}`))
@@ -724,7 +728,9 @@ func TestUndoHandler_Apply(t *testing.T) {
 		r.ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusBadGateway, rec.Code)
 		assert.NotContains(t, rec.Body.String(), "secret=xyz")
-		assert.True(t, repo.IsProcessed("ORD-FAIL-APPLY"), "local record must remain processed when Monarch write fails")
+		processed, err := repo.IsProcessed("ORD-FAIL-APPLY")
+		require.NoError(t, err)
+		assert.True(t, processed, "local record must remain processed when Monarch write fails")
 	})
 
 	t.Run("enforces bounded request timeout on slow Monarch call", func(t *testing.T) {

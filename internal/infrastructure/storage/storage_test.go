@@ -69,7 +69,9 @@ func TestMockRepository_IsProcessed(t *testing.T) {
 	mock := NewMockRepository()
 
 	// Not processed initially
-	assert.False(t, mock.IsProcessed("ORDER-1"))
+	processed, err := mock.IsProcessed("ORDER-1")
+	require.NoError(t, err)
+	assert.False(t, processed)
 
 	// Add a dry-run record (should not count as processed)
 	mock.AddRecord(&ProcessingRecord{
@@ -77,7 +79,9 @@ func TestMockRepository_IsProcessed(t *testing.T) {
 		Status:  "success",
 		DryRun:  true,
 	})
-	assert.False(t, mock.IsProcessed("ORDER-1"))
+	processed, err = mock.IsProcessed("ORDER-1")
+	require.NoError(t, err)
+	assert.False(t, processed)
 
 	// Add a real success record
 	mock.AddRecord(&ProcessingRecord{
@@ -85,7 +89,15 @@ func TestMockRepository_IsProcessed(t *testing.T) {
 		Status:  "success",
 		DryRun:  false,
 	})
-	assert.True(t, mock.IsProcessed("ORDER-2"))
+	processed, err = mock.IsProcessed("ORDER-2")
+	require.NoError(t, err)
+	assert.True(t, processed)
+
+	// Injected error fails closed
+	mock.IsProcessedErr = assert.AnError
+	processed, err = mock.IsProcessed("ORDER-2")
+	assert.ErrorIs(t, err, assert.AnError)
+	assert.False(t, processed)
 }
 
 func TestMockRepository_SyncRuns(t *testing.T) {
@@ -121,12 +133,16 @@ func TestMockRepository_Reset(t *testing.T) {
 	mock.AddRecord(&ProcessingRecord{OrderID: "ORDER-1"})
 	mock.SaveRecordCalled = true
 	mock.SaveRecordErr = assert.AnError
+	mock.IsProcessedCalled = true
+	mock.IsProcessedErr = assert.AnError
 
 	mock.Reset()
 
 	assert.Empty(t, mock.GetAllRecords())
 	assert.False(t, mock.SaveRecordCalled)
 	assert.Nil(t, mock.SaveRecordErr)
+	assert.False(t, mock.IsProcessedCalled)
+	assert.Nil(t, mock.IsProcessedErr)
 }
 
 // =============================================================================
@@ -443,14 +459,17 @@ func TestStorage_ProviderFetchLog_RoundTrip(t *testing.T) {
 }
 
 func TestStorage_IsProcessed(t *testing.T) {
+	testenv.Isolate(t)
 	tmpDB := createTempDB(t)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
-	defer store.Close()
+	t.Cleanup(func() { _ = store.Close() })
 
 	// Not processed initially
-	assert.False(t, store.IsProcessed("ORDER-NEW"))
+	processed, err := store.IsProcessed("ORDER-NEW")
+	require.NoError(t, err)
+	assert.False(t, processed)
 
 	// Save a dry-run record (should not count as processed)
 	record := &ProcessingRecord{
@@ -463,7 +482,9 @@ func TestStorage_IsProcessed(t *testing.T) {
 	err = store.SaveRecord(record)
 	require.NoError(t, err)
 
-	assert.False(t, store.IsProcessed("ORDER-DRYRUN"), "Dry-run should not count as processed")
+	processed, err = store.IsProcessed("ORDER-DRYRUN")
+	require.NoError(t, err)
+	assert.False(t, processed, "Dry-run should not count as processed")
 
 	// Save a success record
 	record = &ProcessingRecord{
@@ -476,7 +497,15 @@ func TestStorage_IsProcessed(t *testing.T) {
 	err = store.SaveRecord(record)
 	require.NoError(t, err)
 
-	assert.True(t, store.IsProcessed("ORDER-SUCCESS"), "Success should count as processed")
+	processed, err = store.IsProcessed("ORDER-SUCCESS")
+	require.NoError(t, err)
+	assert.True(t, processed, "Success should count as processed")
+
+	// Closed database must surface the SQL error instead of returning (false, nil)
+	require.NoError(t, store.Close())
+	processed, err = store.IsProcessed("ORDER-SUCCESS")
+	assert.Error(t, err, "closed DB must return error from IsProcessed")
+	assert.False(t, processed)
 }
 
 func TestStorage_SaveRecord_AllowsSuccessToBecomeProvisional(t *testing.T) {
@@ -494,7 +523,9 @@ func TestStorage_SaveRecord_AllowsSuccessToBecomeProvisional(t *testing.T) {
 		ProcessedAt:   time.Now(),
 		Status:        "success",
 	}))
-	require.True(t, store.IsProcessed("ORDER-LEGACY-PENDING"))
+	processed, err := store.IsProcessed("ORDER-LEGACY-PENDING")
+	require.NoError(t, err)
+	require.True(t, processed)
 
 	require.NoError(t, store.SaveRecord(&ProcessingRecord{
 		OrderID:       "ORDER-LEGACY-PENDING",
@@ -509,7 +540,9 @@ func TestStorage_SaveRecord_AllowsSuccessToBecomeProvisional(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, record)
 	assert.Equal(t, "provisional", record.Status)
-	assert.False(t, store.IsProcessed("ORDER-LEGACY-PENDING"))
+	processed, err = store.IsProcessed("ORDER-LEGACY-PENDING")
+	require.NoError(t, err)
+	assert.False(t, processed)
 }
 
 // =============================================================================

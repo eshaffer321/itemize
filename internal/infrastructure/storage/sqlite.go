@@ -820,11 +820,13 @@ func (s *Storage) ClearUnfinishedMerge(orderID, mergedID string) error {
 }
 
 // IsProcessed checks if an order has already been successfully processed (non-dry-run)
-func (s *Storage) IsProcessed(orderID string) bool {
+func (s *Storage) IsProcessed(orderID string) (bool, error) {
 	var count int
 	query := `SELECT COUNT(*) FROM processing_records WHERE order_id = ? AND dry_run = 0 AND status = 'success'`
-	err := s.db.QueryRow(query, orderID).Scan(&count)
-	return err == nil && count > 0
+	if err := s.db.QueryRow(query, orderID).Scan(&count); err != nil {
+		return false, err
+	}
+	return count > 0, nil
 }
 
 // TransactionClaims returns every Monarch transaction that a synced order

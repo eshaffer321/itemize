@@ -166,7 +166,9 @@ func TestRun_WalmartRefundOnly_WriteAndAuthFailures(t *testing.T) {
 		assert.False(t, IsMonarchAuthError(res.Errors[0]))
 		require.Len(t, res.OrderReports, 1)
 		assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
-		assert.False(t, store.IsProcessed("WM-REF-500"))
+		isProcessed, procErr := store.IsProcessed("WM-REF-500")
+		require.NoError(t, procErr)
+		assert.False(t, isProcessed)
 	})
 
 	t.Run("raw Monarch auth failure on refund write maps to ErrMonarchAuth", func(t *testing.T) {
@@ -196,7 +198,9 @@ func TestRun_WalmartRefundOnly_WriteAndAuthFailures(t *testing.T) {
 		require.Len(t, res.Errors, 1)
 		assert.ErrorIs(t, res.Errors[0], ErrMonarchAuth)
 		assert.True(t, IsMonarchAuthError(res.Errors[0]))
-		assert.False(t, store.IsProcessed("WM-REF-401"))
+		isProcessed, procErr := store.IsProcessed("WM-REF-401")
+		require.NoError(t, procErr)
+		assert.False(t, isProcessed)
 	})
 }
 
@@ -304,7 +308,9 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 
 		// Purchase write succeeded and is persisted for dedup and undo.
 		assert.Equal(t, "cat-home", txns["TXN-PURCH"].Category.ID)
-		assert.True(t, store.IsProcessed("WM-MIXED-401"))
+		isProcessed, procErr := store.IsProcessed("WM-MIXED-401")
+		require.NoError(t, procErr)
+		assert.True(t, isProcessed)
 		rec, err := store.GetRecord("WM-MIXED-401")
 		require.NoError(t, err)
 		require.NotNil(t, rec)
@@ -335,7 +341,9 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 		assert.GreaterOrEqual(t, applyRes.TransactionsRestored, 1)
 		assert.Equal(t, "cat-uncat", txns["TXN-PURCH"].Category.ID)
 		assert.Equal(t, "orig-note", txns["TXN-PURCH"].Notes)
-		assert.False(t, store.IsProcessed("WM-MIXED-401"))
+		isProcessed, procErr = store.IsProcessed("WM-MIXED-401")
+		require.NoError(t, procErr)
+		assert.False(t, isProcessed)
 	})
 
 	t.Run("mixed order -dry-run with refund categorization failure never writes Monarch, snapshots, or success record", func(t *testing.T) {
@@ -396,7 +404,9 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 		require.Len(t, res.Errors, 1)
 		assert.ErrorIs(t, res.Errors[0], llmErr)
 		assert.Empty(t, txSvc.calls, "dry-run must never write to Monarch")
-		assert.False(t, store.IsProcessed("WM-MIXED-DRY-ERR"), "dry-run must never mark order success")
+		isProcessed, procErr := store.IsProcessed("WM-MIXED-DRY-ERR")
+		require.NoError(t, procErr)
+		assert.False(t, isProcessed, "dry-run must never mark order success")
 		snaps, err := store.GetTransactionSnapshots("WM-MIXED-DRY-ERR")
 		require.NoError(t, err)
 		assert.Empty(t, snaps, "dry-run must never record snapshots")
@@ -430,7 +440,9 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 		assert.Equal(t, 1, res.ProcessedCount)
 		require.Len(t, res.OrderReports, 1)
 		assert.Equal(t, OutcomeProcessed, res.OrderReports[0].Outcome)
-		assert.True(t, store.IsProcessed("WM-MIXED-WAIT"))
+		isProcessed, procErr := store.IsProcessed("WM-MIXED-WAIT")
+		require.NoError(t, procErr)
+		assert.True(t, isProcessed)
 	})
 
 	t.Run("purchase unmatched and refund write fails reports error instead of hiding behind purchase skip", func(t *testing.T) {
@@ -459,7 +471,9 @@ func TestRun_WalmartMixedOrder_PurchaseCommittedWhenRefundFails(t *testing.T) {
 		assert.Equal(t, 0, res.SkippedCount)
 		require.Len(t, res.Errors, 1)
 		assert.ErrorIs(t, res.Errors[0], ErrMonarchAuth)
-		assert.False(t, store.IsProcessed("WM-MIXED-UNMATCHED-401"))
+		isProcessed, procErr := store.IsProcessed("WM-MIXED-UNMATCHED-401")
+		require.NoError(t, procErr)
+		assert.False(t, isProcessed)
 	})
 }
 

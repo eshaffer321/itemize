@@ -147,8 +147,12 @@ func TestProcessAmazonReturnsGroupsIndistinguishableCredits(t *testing.T) {
 
 	assert.Equal(t, 2, result.RefundProcessedCount)
 	assert.Equal(t, 0, result.RefundSkippedCount)
-	assert.True(t, orchestrator.storage.IsProcessed("amazon-refund:DfirstRRMA"))
-	assert.True(t, orchestrator.storage.IsProcessed("amazon-refund:DsecondRRMA"))
+	firstProcessed, err := orchestrator.storage.IsProcessed("amazon-refund:DfirstRRMA")
+	require.NoError(t, err)
+	assert.True(t, firstProcessed)
+	secondProcessed, err := orchestrator.storage.IsProcessed("amazon-refund:DsecondRRMA")
+	require.NoError(t, err)
+	assert.True(t, secondProcessed)
 	for _, refundID := range []string{"amazon-refund:DfirstRRMA", "amazon-refund:DsecondRRMA"} {
 		associations, err := orchestrator.storage.GetOrderTransactions(refundID)
 		require.NoError(t, err)
@@ -408,5 +412,163 @@ func TestRecordSuccessWithResult_PersistsZeroMatchConfidence(t *testing.T) {
 		require.NotNil(t, rec, "order_id=%s", id)
 		assert.Equal(t, "success", rec.Status, "order_id=%s", id)
 		assert.Zero(t, rec.MatchConfidence, "newly recorded order %s must persist 0 match_confidence", id)
+	}
+}
+
+type selectiveIsProcessedRepo struct {
+	*storage.MockRepository
+	errByID map[string]error
+}
+
+func (r *selectiveIsProcessedRepo) IsProcessed(orderID string) (bool, error) {
+	if err, ok := r.errByID[orderID]; ok {
+		r.IsProcessedCalled = true
+		return false, err
+	}
+	return r.MockRepository.IsProcessed(orderID)
+}
+
+func TestProcessAmazonReturns_IsProcessedError(t *testing.T) {
+	testenv.Isolate(t)
+
+	now := time.Date(2026, time.July, 17, 15, 30, 0, 0, time.UTC)
+	issuedAt := time.Date(2026, time.July, 10, 0, 0, 0, 0, time.UTC)
+	dedupErr := errors.New("sqlite read error")
+	temporary := &monarch.TransactionCategory{ID: "temp-amazon", Name: "[TEMP] Amazon"}
+	catList := []categorizer.Category{{ID: "home", Name: "Home Spending"}}
+
+	makeRecord := func(orderID, rma, asin, name string) amazonprovider.ReturnRecord {
+		return amazonprovider.ReturnRecord{
+			OrderID:        orderID,
+			RMAID:          rma,
+			RefundAmount:   14.41,
+			HasRefundTotal: true,
+			RefundIssuedAt: &issuedAt,
+			Items:          []amazonprovider.ReturnedItem{{ASIN: asin, Name: name, Price: 14.41}},
+		}
+	}
+
+	newOrch := func(repo storage.Repository, hm *stubHandlerMonarch) *Orchestrator {
+		m := matcher.NewMatcher(matcher.Config{AmountTolerance: 0.01, DateTolerance: 5})
+		spl := splitter.NewSplitter(&mockCategorizer{categoryID: "home", categoryName: "Home Spending"})
+		return &Orchestrator{
+			amazonHandler: handlers.NewAmazonHandler(m, nil, spl, hm, slog.Default()),
+			logger:        slog.Default(),
+			storage:       repo,
+		}
+	}
+
+	t.Run("previously processed refund fails closed without clobbering record or credit ownership", func(t *testing.T) {
+		repo := storage.NewMockRepository()
+		require.NoError(t, repo.SaveRecord(&storage.ProcessingRecord{
+			OrderID:       "amazon-refund:RMA1",
+			Provider:      "Amazon",
+			TransactionID: "orig-credit",
+			OrderDate:     issuedAt,
+			ProcessedAt:   issuedAt,
+			OrderTotal:    14.41,
+			Status:        "success",
+		}))
+		repo.SaveRecordCalled = false
+		repo.IsProcessedErr = dedupErr
+
+		claims := NewTransactionClaims()
+		claims.claim("amazon-refund:RMA1", "orig-credit")
+
+		hm := &stubHandlerMonarch{}
+		orch := newOrch(repo, hm)
+		transactions := []*monarch.Transaction{
+			{ID: "unclaimed-credit", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: temporary},
+		}
+		records := []amazonprovider.ReturnRecord{
+			makeRecord("112-1111111-2222222", "RMA1", "B0ONE", "Returned Mug"),
+		}
+		result := &Result{}
+
+		orch.processAmazonReturns(context.Background(), records, transactions, claims, catList, nil, Options{LookbackDays: 14}, now, result)
+
+		assert.Equal(t, 1, result.ErrorCount)
+		assert.Equal(t, 0, result.RefundProcessedCount)
+		assert.Equal(t, 0, result.RefundSkippedCount)
+		require.Len(t, result.Errors, 1)
+		assert.ErrorIs(t, result.Errors[0], dedupErr)
+		assert.Empty(t, hm.updatedTxnID)
+		assert.Nil(t, hm.updatedParam)
+		assert.Empty(t, hm.updatedSplit)
+		assert.True(t, claims.owners["orig-credit"]["amazon-refund:RMA1"])
+		assert.Empty(t, claims.owners["unclaimed-credit"])
+
+		assert.False(t, repo.SaveRecordCalled, "dedup read error must not call SaveRecord")
+		rec, err := repo.GetRecord("amazon-refund:RMA1")
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "success", rec.Status, "dedup read error must preserve the success record")
+		attempts, err := repo.GetAttemptsByOrderID("amazon-refund:RMA1")
+		require.NoError(t, err)
+		assert.Len(t, attempts, 1, "dedup read error must not append a processing_attempts row")
+
+		require.Len(t, result.OrderReports, 1)
+		assert.Equal(t, OutcomeError, result.OrderReports[0].Outcome)
+		assert.Equal(t, "112-1111111-2222222", result.OrderReports[0].OrderID)
+		assert.Contains(t, result.OrderReports[0].Reason, "check processing status")
+	})
+
+	for _, tc := range []struct {
+		name    string
+		records []amazonprovider.ReturnRecord
+	}{
+		{
+			name: "same-amount refund group skips sibling when IsProcessed fails on first member",
+			records: []amazonprovider.ReturnRecord{
+				makeRecord("112-1111111-2222222", "RMA1", "B0ONE", "Item One"),
+				makeRecord("112-3333333-4444444", "RMA2", "B0TWO", "Item Two"),
+			},
+		},
+		{
+			name: "same-amount refund group skips earlier member when IsProcessed fails on second member",
+			records: []amazonprovider.ReturnRecord{
+				makeRecord("112-3333333-4444444", "RMA2", "B0TWO", "Item Two"),
+				makeRecord("112-1111111-2222222", "RMA1", "B0ONE", "Item One"),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &selectiveIsProcessedRepo{
+				MockRepository: storage.NewMockRepository(),
+				errByID:        map[string]error{"amazon-refund:RMA1": dedupErr},
+			}
+			claims := NewTransactionClaims()
+			hm := &stubHandlerMonarch{}
+			orch := newOrch(repo, hm)
+			transactions := []*monarch.Transaction{
+				{ID: "lone-credit", Amount: 14.41, Date: toMonarchDate(issuedAt), Category: temporary},
+			}
+			result := &Result{}
+
+			orch.processAmazonReturns(context.Background(), tc.records, transactions, claims, catList, nil, Options{LookbackDays: 14}, now, result)
+
+			assert.Equal(t, 1, result.ErrorCount)
+			assert.Equal(t, 1, result.RefundSkippedCount)
+			assert.Equal(t, 0, result.RefundProcessedCount)
+			require.Len(t, result.Errors, 1)
+			assert.ErrorIs(t, result.Errors[0], dedupErr)
+			assert.Empty(t, hm.updatedTxnID)
+			assert.Nil(t, hm.updatedParam)
+			assert.Empty(t, hm.updatedSplit)
+			assert.Empty(t, claims.owners["lone-credit"])
+
+			require.Len(t, result.OrderReports, 2)
+			byOrder := make(map[string]OrderReport, len(result.OrderReports))
+			for _, rep := range result.OrderReports {
+				byOrder[rep.OrderID] = rep
+			}
+			errRep := byOrder["112-1111111-2222222"]
+			assert.Equal(t, OutcomeError, errRep.Outcome)
+			assert.Contains(t, errRep.Reason, "check processing status")
+
+			skipRep := byOrder["112-3333333-4444444"]
+			assert.Equal(t, OutcomeSkipped, skipRep.Outcome)
+			assert.Equal(t, "same-amount refund group incomplete after dedup read error", skipRep.Reason)
+		})
 	}
 }

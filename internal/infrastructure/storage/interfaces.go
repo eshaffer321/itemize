@@ -45,7 +45,7 @@ type OrderRepository interface {
 	GetRecord(orderID string) (*ProcessingRecord, error)
 
 	// IsProcessed checks if an order has been successfully processed (non-dry-run)
-	IsProcessed(orderID string) bool
+	IsProcessed(orderID string) (bool, error)
 
 	// TransactionClaims returns every Monarch transaction that a synced order
 	// (success or provisional, non-dry-run) currently owns, ordered by order ID.

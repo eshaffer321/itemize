@@ -115,7 +115,9 @@ func TestRecordSuccessWithResult_PendingTransactionIsProvisional(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, record)
 	assert.Equal(t, "provisional", record.Status)
-	assert.False(t, store.IsProcessed(order.GetID()))
+	isProcessed, err := store.IsProcessed(order.GetID())
+	require.NoError(t, err)
+	assert.False(t, isProcessed)
 }
 
 func TestProcessOrder_ReconcilesRedirectedSingleCategoryFromCachedRecord(t *testing.T) {
@@ -345,7 +347,9 @@ func TestProcessOrder_LegacySuccessStillPendingBecomesProvisional(t *testing.T) 
 	record, getErr := store.GetRecord(order.GetID())
 	require.NoError(t, getErr)
 	assert.Equal(t, "provisional", record.Status)
-	assert.False(t, store.IsProcessed(order.GetID()))
+	isProcessed, procErr := store.IsProcessed(order.GetID())
+	require.NoError(t, procErr)
+	assert.False(t, isProcessed)
 	assert.Empty(t, client.updatedTransactionID)
 }
 
