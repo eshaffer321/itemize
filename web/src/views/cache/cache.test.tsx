@@ -1171,10 +1171,430 @@ describe("CacheView", () => {
     await vi.waitFor(() => {
       expect(container.querySelector('[role="alert"]')?.textContent).toContain("suggest boom");
     });
+    expect(container.textContent).not.toContain("Rule suggestions unavailable:");
 
     rulesForm?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     await vi.waitFor(() => {
       expect(container.textContent).toContain("sparkling water");
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).not.toContain("Rule suggestions unavailable:");
+  });
+
+  it("warns about possible partial commits on Learn apply 500, marks cache and rules dirty, and clears warning on re-preview or success", async () => {
+    let cacheListCalls = 0;
+    let suggestCalls = 0;
+    let learnAttempt = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        cacheListCalls += 1;
+        return jsonResponse(sampleCacheList);
+      }
+      if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+        suggestCalls += 1;
+        return jsonResponse(sampleSuggestions);
+      }
+      if (method === "POST" && url === "/api/learn") {
+        learnAttempt += 1;
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { dry_run?: boolean };
+        if (parsed.dry_run) {
+          return jsonResponse(samplePreviewLearn);
+        }
+        if (learnAttempt === 2) {
+          return jsonResponse({ code: "internal_error", message: "apply failed midway" }, 500);
+        }
+        return jsonResponse({
+          ...samplePreviewLearn,
+          dry_run: false,
+          summary: { ...samplePreviewLearn.summary, applied: 1, preserved: 0 },
+        });
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(suggestCalls).toBe(1);
+    });
+
+    openTab(container, "Learn from Monarch");
+    findButton(container, "Step 1: Preview")?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("No cache changes written yet.");
+    });
+
+    findButton(container, "Step 2: Apply to Cache")?.click();
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "apply failed midway",
+      );
+    });
+    expect(container.textContent).not.toContain("No cache changes written yet.");
+    expect(container.textContent).toContain("partial cache updates may already have been written");
+    expect(findButton(container, "Step 2: Apply to Cache")?.disabled).toBe(false);
+
+    // Switching back to Cache Explorer and Rule Suggestions refreshes both after apply 500.
+    openTab(container, "Cache Explorer");
+    await vi.waitFor(() => {
+      expect(cacheListCalls).toBe(2);
+    });
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(suggestCalls).toBe(2);
+    });
+
+    // Re-running Step 1: Preview clears the partial-commit warning.
+    openTab(container, "Learn from Monarch");
+    findButton(container, "Step 1: Preview")?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("No cache changes written yet.");
+    });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.textContent).not.toContain(
+      "partial cache updates may already have been written",
+    );
+
+    // Retrying Step 2: Apply succeeds and clears all warnings.
+    findButton(container, "Step 2: Apply to Cache")?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Applied 1 proposal(s) to the cache (0 preserved).");
+    });
+    expect(container.textContent).not.toContain(
+      "partial cache updates may already have been written",
+    );
+  });
+
+  it("refreshes the active tab when switching to Rule Suggestions or Cache Explorer during an in-flight Learn apply", async () => {
+    const firstSuggest = createDeferred<Response>();
+    const secondSuggest = createDeferred<Response>();
+    const applyFirst = createDeferred<Response>();
+    const applySecond = createDeferred<Response>();
+    const suggestSignals: Array<AbortSignal | undefined> = [];
+    let cacheListCalls = 0;
+    let suggestCalls = 0;
+    let applyCalls = 0;
+
+    const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        cacheListCalls += 1;
+        return Promise.resolve(
+          jsonResponse(
+            cacheListCalls === 1
+              ? sampleCacheList
+              : {
+                  count: 1,
+                  query: "",
+                  entries: [
+                    {
+                      ...sampleCacheList.entries[0],
+                      item_name: "Post-Apply Milk",
+                      cache_key: "post-apply milk",
+                    },
+                  ],
+                },
+          ),
+        );
+      }
+      if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+        suggestCalls += 1;
+        suggestSignals.push(init?.signal ?? undefined);
+        return suggestCalls === 1 ? firstSuggest.promise : secondSuggest.promise;
+      }
+      if (method === "POST" && url === "/api/learn") {
+        const parsed = JSON.parse(String(init?.body ?? "{}")) as { dry_run?: boolean };
+        if (parsed.dry_run) {
+          return Promise.resolve(jsonResponse(samplePreviewLearn));
+        }
+        applyCalls += 1;
+        return applyCalls === 1 ? applyFirst.promise : applySecond.promise;
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+
+    // Apply 1: switch to Rule Suggestions while apply is in flight.
+    openTab(container, "Learn from Monarch");
+    findButton(container, "Step 1: Preview")?.click();
+    await vi.waitFor(() => {
+      expect(findButton(container, "Step 2: Apply to Cache")?.disabled).toBe(false);
+    });
+    findButton(container, "Step 2: Apply to Cache")?.click();
+    flush();
+
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(suggestCalls).toBe(1);
+      expect(container.textContent).toContain("Loading rule suggestions…");
+    });
+
+    applyFirst.resolve(
+      jsonResponse({
+        ...samplePreviewLearn,
+        dry_run: false,
+        summary: { ...samplePreviewLearn.summary, applied: 1, preserved: 0 },
+      }),
+    );
+
+    await vi.waitFor(() => {
+      expect(suggestSignals[0]?.aborted).toBe(true);
+      expect(suggestCalls).toBe(2);
+      expect(container.textContent).toContain("Loading rule suggestions…");
+    });
+
+    secondSuggest.resolve(jsonResponse(sampleSuggestions));
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Groceries: Dairy");
+    });
+
+    // Late resolution of the aborted suggestion fetch must not overwrite refreshed data.
+    const staleSuggest = trackedJsonResponse({
+      count: 1,
+      min_hits: 2,
+      limit: 25,
+      suggestions: [
+        {
+          exact: "aborted rule",
+          category: "Aborted",
+          total_hits: 2,
+          match_count: 1,
+          sources: ["user"],
+          examples: ["Aborted Rule"],
+        },
+      ],
+    });
+    firstSuggest.resolve(staleSuggest.response);
+    await staleSuggest.bodyParsed;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    flush();
+    expect(container.textContent).toContain("Groceries: Dairy");
+    expect(container.textContent).not.toContain("aborted rule");
+
+    // Apply 2: switch to Cache Explorer while apply is in flight, then fail apply with 500.
+    openTab(container, "Learn from Monarch");
+    findButton(container, "Step 1: Preview")?.click();
+    await vi.waitFor(() => {
+      expect(findButton(container, "Step 2: Apply to Cache")?.disabled).toBe(false);
+    });
+    findButton(container, "Step 2: Apply to Cache")?.click();
+    flush();
+
+    openTab(container, "Cache Explorer");
+    expect(cacheListCalls).toBe(2);
+
+    applySecond.resolve(jsonResponse({ code: "internal_error", message: "partial boom" }, 500));
+    await vi.waitFor(() => {
+      expect(cacheListCalls).toBe(3);
+      expect(container.textContent).toContain("Post-Apply Milk");
+    });
+
+    openTab(container, "Learn from Monarch");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("partial boom");
+    expect(container.textContent).toContain("partial cache updates may already have been written");
+  });
+
+  it("aborts pending listCache GET on mutation 503 so a late 200 cannot repopulate rows under the unavailable banner", async () => {
+    const mutations: Array<"single" | "pattern" | "clear"> = ["single", "pattern", "clear"];
+    for (const kind of mutations) {
+      let listCalls = 0;
+      const pendingGet = createDeferred<Response>();
+      const getSignals: Array<AbortSignal | undefined> = [];
+
+      const fetchMock = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? "GET";
+        if (method === "GET" && url === "/api/cache?limit=200") {
+          listCalls += 1;
+          getSignals.push(init?.signal ?? undefined);
+          if (listCalls === 1) {
+            return Promise.resolve(jsonResponse(sampleCacheList));
+          }
+          if (listCalls === 2) {
+            return pendingGet.promise;
+          }
+          return Promise.resolve(jsonResponse(sampleCacheList));
+        }
+        if (method === "DELETE" || method === "POST") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: `${kind} storage unavailable` },
+              503,
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch: ${method} ${url}`);
+      });
+      vi.stubGlobal("fetch", fetchMock);
+
+      const container = mountCacheApp();
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain("2% Milk 1/2 Gal");
+      });
+
+      // Start a slow listCache GET.
+      findButton(container, "Search")?.click();
+      await vi.waitFor(() => {
+        expect(listCalls).toBe(2);
+      });
+      expect(findButton(container, "Loading…")?.disabled).toBe(true);
+
+      if (kind === "single") {
+        container
+          .querySelector<HTMLButtonElement>('button[aria-label="Delete 2% milk 1/2 gal"]')
+          ?.click();
+      } else if (kind === "pattern") {
+        const patternInput = container.querySelector<HTMLInputElement>("#cache-pattern-input");
+        setInputValue(patternInput as HTMLInputElement, "milk");
+        patternInput
+          ?.closest("form")
+          ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+        flush();
+        findButton(container, "Confirm delete pattern")?.click();
+      } else {
+        findButton(container, "Clear all")?.click();
+        flush();
+        findButton(container, "Confirm clear all")?.click();
+      }
+
+      await vi.waitFor(() => {
+        expect(container.textContent).toContain(`Cache unavailable: ${kind} storage unavailable`);
+      });
+      expect(getSignals[1]?.aborted).toBe(true);
+      expect(findButton(container, "Search")?.disabled).toBe(false);
+      expect(container.textContent).not.toContain("2% Milk 1/2 Gal");
+
+      // Late 200 resolution for the aborted GET must not repopulate rows.
+      const stale = trackedJsonResponse(sampleCacheList);
+      pendingGet.resolve(stale.response);
+      await stale.bodyParsed;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      flush();
+
+      expect(container.textContent).toContain(`Cache unavailable: ${kind} storage unavailable`);
+      expect(container.textContent).not.toContain("2% Milk 1/2 Gal");
+
+      // Clean up between iterations of the loop.
+      dispose?.();
+      dispose = undefined;
+      document.body.replaceChildren();
+    }
+  });
+
+  it("validates Rule Suggestions drafts and clears stale rules/YAML after cache mutations when drafts are invalid or refresh fails", async () => {
+    let suggestCalls = 0;
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (method === "GET" && url === "/api/cache?limit=200") {
+        return jsonResponse(sampleCacheList);
+      }
+      if (method === "DELETE" && url === "/api/cache?key=2%25%20milk%201%2F2%20gal") {
+        return jsonResponse({ deleted: 1, key: "2% milk 1/2 gal" });
+      }
+      if (method === "GET" && url === "/api/cache/suggest-rules?min_hits=2&limit=25") {
+        suggestCalls += 1;
+        if (suggestCalls === 3) {
+          return jsonResponse({ code: "internal_error", message: "refresh failed" }, 500);
+        }
+        return jsonResponse(sampleSuggestions);
+      }
+      throw new Error(`unexpected fetch: ${method} ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountCacheApp();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("2% Milk 1/2 Gal");
+    });
+
+    openTab(container, "Rule Suggestions");
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Groceries: Dairy");
+      expect(container.textContent).toContain("config.yaml snippet");
+    });
+    expect(suggestCalls).toBe(1);
+
+    const minHitsInput = container.querySelector<HTMLInputElement>("#rules-min-hits-input");
+    const limitInput = container.querySelector<HTMLInputElement>("#rules-limit-input");
+    const rulesForm = minHitsInput?.closest("form");
+    expect(minHitsInput && limitInput && rulesForm).toBeTruthy();
+
+    // Client-side validation rejects invalid min_hits and limit on submit.
+    setInputValue(minHitsInput as HTMLInputElement, "0");
+    rulesForm?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Minimum hits must be a whole number of at least 1.",
+    );
+    expect(suggestCalls).toBe(1);
+
+    setInputValue(minHitsInput as HTMLInputElement, "2");
+    setInputValue(limitInput as HTMLInputElement, "201");
+    rulesForm?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Limit must be a whole number between 1 and 200.",
+    );
+    expect(suggestCalls).toBe(1);
+
+    // Submit valid drafts to clear the alert, then leave min_hits invalid without submitting.
+    setInputValue(limitInput as HTMLInputElement, "25");
+    rulesForm?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(suggestCalls).toBe(2);
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    setInputValue(minHitsInput as HTMLInputElement, "0");
+    openTab(container, "Cache Explorer");
+    container
+      .querySelector<HTMLButtonElement>('button[aria-label="Delete 2% milk 1/2 gal"]')
+      ?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain('Deleted cache entry "2% milk 1/2 gal".');
+    });
+
+    openTab(container, "Rule Suggestions");
+    expect(suggestCalls).toBe(2);
+    expect(container.textContent).not.toContain("Groceries: Dairy");
+    expect(container.textContent).not.toContain("config.yaml snippet");
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Minimum hits must be a whole number of at least 1.",
+    );
+
+    // Fix draft to valid value; post-mutation refresh returns 500 and must NOT show stale rules/YAML.
+    setInputValue(
+      container.querySelector<HTMLInputElement>("#rules-min-hits-input") as HTMLInputElement,
+      "2",
+    );
+    container
+      .querySelector<HTMLInputElement>("#rules-min-hits-input")
+      ?.closest("form")
+      ?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain("refresh failed");
+    });
+    expect(container.textContent).not.toContain("Groceries: Dairy");
+    expect(container.textContent).not.toContain("config.yaml snippet");
+
+    // Retry succeeds cleanly.
+    findButton(container, "Refresh suggestions")?.click();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Groceries: Dairy");
     });
     expect(container.querySelector('[role="alert"]')).toBeNull();
   });
