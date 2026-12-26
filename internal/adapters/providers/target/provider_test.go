@@ -208,6 +208,9 @@ func TestFetchOrdersErrors(t *testing.T) {
 
 	t.Run("max orders early return preserves accumulated partial errors", func(t *testing.T) {
 		api := fixtureAPI(t)
+		extra := api.history[targetgo.PurchaseOnline][0].Orders[0]
+		extra.OrderNumber = "912002749999999"
+		api.history[targetgo.PurchaseOnline][0].Orders = append(api.history[targetgo.PurchaseOnline][0].Orders, extra)
 		cause := errors.New("target: HTTP 500")
 		api.detailErr = map[string]error{"6032-2290-0172-8918": cause}
 		opts := window
@@ -215,6 +218,8 @@ func TestFetchOrdersErrors(t *testing.T) {
 		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), opts)
 		require.NoError(t, err)
 		require.Len(t, fetchResult.Orders, 1)
+		assert.Equal(t, "912002749053897", fetchResult.Orders[0].GetID())
+		assert.NotContains(t, api.calls, "online 912002749999999", "must return early once MaxOrders is reached")
 		require.Len(t, fetchResult.PartialErrors, 1)
 		assert.ErrorIs(t, fetchResult.PartialErrors[0], cause)
 	})

@@ -65,6 +65,24 @@ func (q *stubPartialQueryBuilder) Execute(_ context.Context) (*monarch.Transacti
 	return &monarch.TransactionList{}, nil
 }
 
+type stubOrder struct {
+	id       string
+	date     time.Time
+	total    float64
+	provider string
+}
+
+func (o *stubOrder) GetID() string                   { return o.id }
+func (o *stubOrder) GetDate() time.Time              { return o.date }
+func (o *stubOrder) GetTotal() float64               { return o.total }
+func (o *stubOrder) GetSubtotal() float64            { return o.total }
+func (o *stubOrder) GetTax() float64                 { return 0 }
+func (o *stubOrder) GetTip() float64                 { return 0 }
+func (o *stubOrder) GetFees() float64                { return 0 }
+func (o *stubOrder) GetItems() []providers.OrderItem { return nil }
+func (o *stubOrder) GetProviderName() string         { return o.provider }
+func (o *stubOrder) GetRawData() interface{}         { return nil }
+
 func TestProviderPartialFetch_SummaryJSONAndExitCode(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -72,14 +90,21 @@ func TestProviderPartialFetch_SummaryJSONAndExitCode(t *testing.T) {
 
 	t.Run("mixed partial error exits 1 and marks JSON not OK", func(t *testing.T) {
 		partial := errors.New("target order ORD-2: HTTP 500")
+		usable := &stubOrder{id: "ORD-OK", date: now.AddDate(0, 0, -1), total: 25.00, provider: "Target"}
 		prov := &stubPartialFetchProvider{
 			name:    "target",
 			display: "Target",
-			result:  providers.FetchResult{PartialErrors: []error{partial}},
+			result: providers.FetchResult{
+				Orders:        []providers.Order{usable},
+				PartialErrors: []error{partial},
+			},
 		}
 		orch := sync.NewOrchestrator(prov, &clients.Clients{Monarch: mClient}, nil, logger)
 		res, err := orch.Run(context.Background(), sync.Options{LookbackDays: 7, DryRun: true})
 		require.NoError(t, err)
+		assert.Equal(t, 1, res.FetchSummary.OrdersFetched)
+		require.Len(t, res.OrderReports, 1)
+		assert.Equal(t, "ORD-OK", res.OrderReports[0].OrderID)
 		assert.Equal(t, 1, res.ErrorCount)
 		assert.Equal(t, ExitCodeError, exitCodeForProviderSync(res, "target"))
 
@@ -88,6 +113,8 @@ func TestProviderPartialFetch_SummaryJSONAndExitCode(t *testing.T) {
 		assert.False(t, out.OK)
 		require.Len(t, out.Errors, 1)
 		assert.Contains(t, out.Errors[0], "ORD-2")
+		require.Len(t, out.Orders, 1)
+		assert.Equal(t, "ORD-OK", out.Orders[0].OrderID)
 
 		var buf bytes.Buffer
 		FprintSyncSummary(&buf, res, nil, true, false)
