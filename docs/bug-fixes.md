@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Target dropped incomplete history warnings, exceeded `MaxOrders` on split invoices, ignored `PartialErrors` in `target orders`, and dropped `ctx` in `defaultRunTargetOrders`
+
+**Description** `internal/adapters/providers/target/provider.go` discarded the `complete` flag from `targetgo.HistorySince`, so hitting the page limit only logged a warning and exited cleanly with truncated results. `FetchOrders` also checked `opts.MaxOrders` only at the top of the inner summary loop, allowing multi-invoice orders to push `len(orders)` past `MaxOrders` and triggering an unnecessary `PurchaseOnline` `OrderHistory` call when `PurchaseStore` already filled `MaxOrders`. In `internal/cli/router.go`, `defaultRunTargetOrders` dropped `ctx` by calling `NewTargetProviderWithLogger` (which uses `context.Background()` during Target's expiry wait) and ignored `FetchResult.PartialErrors`, causing `itemize target orders` to exit 0 on partial failures and truncated history.
+
+**Regression tests** `TestFetchOrdersIncompleteHistory` and `TestFetchOrdersMaxOrdersWithSplitInvoices` in `internal/adapters/providers/target/provider_test.go`, plus `TestTargetOrdersCLI` and `TestDefaultRunTargetOrdersRespectsContext` in `internal/cli/target_test.go`.
+
+**Fix** Added exported `ErrOrderHistoryIncomplete`, changed `listSince` to return `complete`, tracked `incompleteErrors` separately from detail `partialErrors`, enforced `opts.MaxOrders` at the top of the labeled `outer:` loop and immediately after each append (leaving `p.details()` whole), omitted `incompleteErrors` when `MaxOrders` is satisfied while keeping detail errors, and generalized the fatal zero-order error to wrap `errors.Join(partialErrors...)`. Extracted `runTargetOrders` in `internal/cli/target.go` to print valid JSON first and then return a wrapped error when `len(fetched.PartialErrors) > 0`, and updated `defaultRunTargetOrders` to call `NewTargetProviderWithContext(ctx, ...)` and delegate to `runTargetOrders`.
+
+**Reference** Branch `fix/target-pagination-max-and-cli`.
+
+---
+
 ### 2026-12-26: Costco silently fell back on `GetReceiptDetail` failures and demoted `GetReceipts` auth errors to `PartialErrors`
 
 **Description** In `internal/adapters/providers/costco/provider.go`, when `opts.IncludeDetails` was true and `GetReceiptDetail` returned a non-cancellation error (or returned `(nil, nil)`), `fetchReceipts` logged a warning, added nothing to `FetchResult.PartialErrors`, and appended a zero-item summary `CostcoOrder` instead. It also omitted `IsAuthError(err)` and `context.DeadlineExceeded` checks on `GetReceiptDetail` errors, and `FetchOrders` omitted `IsAuthError(receiptsErr)` on top-level `GetReceipts` errors so an expired login could be masked inside `PartialErrors` whenever `GetOnlineOrders` succeeded.
