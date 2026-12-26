@@ -180,7 +180,10 @@ func TestStorage_ConcurrentReadThenWriteNoSQLiteBusy(t *testing.T) {
 	// Verify ledger versions incremented cleanly without duplicates or lost writes.
 	history, err := store.GetLedgerHistory("SHARED-LEDGER-ORDER")
 	require.NoError(t, err)
-	assert.Len(t, history, workers*iterations)
+	require.Len(t, history, workers*iterations)
+	for i, ledger := range history {
+		assert.Equal(t, workers*iterations-i, ledger.LedgerVersion, "ledger index %d", i)
+	}
 }
 
 func firstError(errs []error) error {
