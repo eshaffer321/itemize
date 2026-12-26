@@ -133,7 +133,7 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 			}
 			continue
 		}
-		refundResult, err := h.categorizeAndApplySplits(ctx, ReviewKindRefund, refundOrder, matchResult.Transaction, catCategories, monarchCategories, dryRun)
+		refundResult, err := h.categorizeAndApplySplits(ctx, ReviewKindRefund, refundOrder, matchResult.Transaction, catCategories, monarchCategories, dryRun, len(refunds) == 0)
 		if err != nil {
 			return refunds, splitCredit, fmt.Errorf("refund %w", err)
 		}

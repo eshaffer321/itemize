@@ -12,6 +12,23 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Amazon and Walmart first-write paths wrote to Monarch without requiring an undo snapshot
+
+**Description** `SimpleHandler` and reconciliation set `SyncMetadataConfig.RequireSnapshot = true`, but `AmazonHandler` and `WalmartHandler` always passed `h.syncMeta` with `RequireSnapshot: false` to `ApplySingleTransaction`, `applySingleCategoryUpdate`, and `ApplySplitTransaction`. When `RecordSnapshot` failed on a first write where nothing had been mutated yet (single-charge Amazon/Walmart orders, unmerged single-transaction Walmart aggregate matches, standalone Amazon refunds, the first credit of an Amazon refund group, and the first writable Walmart refund credit), both handlers logged a warning and mutated Monarch anyway, leaving transactions that `itemize undo` could not restore.
+
+**Regression tests** `internal/application/sync/handlers/require_snapshot_test.go`: `TestAmazonHandler_FirstWrite_SnapshotFailureAborts`, `TestAmazonHandler_PostMerge_SnapshotFailureWarnsAndCompletes`, `TestAmazonHandler_ProcessRefund_SnapshotFailureAborts`, `TestAmazonHandler_ProcessRefundGroup_SnapshotFailure`, `TestWalmartHandler_FirstWrite_SnapshotFailureAborts`, `TestWalmartHandler_PostMerge_SnapshotFailureWarnsAndCompletes`, `TestWalmartHandler_MixedOrderInlineRefund_SnapshotFailure`, and `TestWalmartHandler_ProcessRefundCharges_MultiCreditSnapshotFailure` (each covering single-category and split writes where applicable).
+
+**Fix** Set a local `meta := h.syncMeta` copy per write path:
+- `amazon.go`: `meta.RequireSnapshot = merged == nil` so single-charge orders abort on snapshot failure while fresh consolidations, resumed recorded merges, and unrecorded merges explicitly set `false` and finish writing.
+- `amazon_refunds.go`: `meta.RequireSnapshot = true` in `ProcessRefund` (single-category and split) and `meta.RequireSnapshot = i == 0` in `ProcessRefundGroup` (abort before any write on the first credit; finish remaining credits after earlier writes succeeded).
+- `walmart.go`, `walmart_multi_delivery.go`, `walmart_refunds.go`: added `requireSnapshot bool` to unexported `applySingleTransaction` and `categorizeAndApplySplits`, passing `true` from `processWithOrderTotal` and `processWithLedgerAmount`, `!IsMergeNote(matchedTxns[0].Notes)` from single-transaction `processMultiDeliveryAggregateFallback`, `false` from post-merge paths (`processMultiDeliveryOrder`, `finishRecordedMerge`, multi-transaction aggregate fallback), and `len(refunds) == 0` from `processRefundCharges` (so refund-only orders and mixed-order inline refunds abort their first refund write without rolling back a committed, undoable purchase).
+
+Remaining limit: post-merge split writes intentionally warn and complete to avoid leaving consolidated charges half-done, and `Consolidator.saveConsolidationSnapshot` (`internal/application/sync/consolidator.go`) still logs and continues when saving pre-consolidation snapshots fails.
+
+**Reference** Branch `fix/require-snapshot-first-writes`.
+
+---
+
 ### 2026-12-26: `Storage.IsProcessed` swallowed SQL errors, risking re-matching and incomplete Amazon refund groups
 
 **Description** `Storage.IsProcessed` returned `bool` via `err == nil && count > 0`, silently treating any SQL read error as "not processed". In `processOrderWithReport`, a failed lookup could proceed into order matching and Monarch writes (if `GetRecord` had returned `nil, nil`). In `processAmazonReturns`, a failed lookup on one return could both re-match an already processed refund onto another credit (moving ownership) and shrink a same-amount/same-date refund group so a remaining sibling matched a lone credit.

@@ -537,6 +537,8 @@ func (h *AmazonHandler) ProcessOrder(
 	result.Categorizations = splitRes.Categorizations
 
 	// Step 9: Apply to Monarch
+	meta := h.syncMeta
+	meta.RequireSnapshot = merged == nil
 	if splitRes.Splits == nil {
 		if !dryRun && splitRes.CategoryID == "" {
 			categoryName := splitRes.CategoryName
@@ -552,13 +554,13 @@ func (h *AmazonHandler) ProcessOrder(
 				"transaction_id", consolidatedTxn.ID,
 				"category_name", categoryName)
 		}
-		return applySingleCategoryUpdate(ctx, h.monarch, order, consolidatedTxn, splitRes, h.syncMeta, h.logger, dryRun, result)
+		return applySingleCategoryUpdate(ctx, h.monarch, order, consolidatedTxn, splitRes, meta, h.logger, dryRun, result)
 	}
 
 	// Multiple categories - apply splits
 	if !dryRun {
-		needsReview := ShouldReviewOrder(result.Categorizations, true, h.syncMeta)
-		if err := ApplySplitTransaction(ctx, h.monarch, consolidatedTxn, splitRes.Splits, needsReview, h.syncMeta, h.logger, order.GetID()); err != nil {
+		needsReview := ShouldReviewOrder(result.Categorizations, true, meta)
+		if err := ApplySplitTransaction(ctx, h.monarch, consolidatedTxn, splitRes.Splits, needsReview, meta, h.logger, order.GetID()); err != nil {
 			return nil, fmt.Errorf("update splits error: %w", err)
 		}
 		h.logger.Debug("Applied splits",
