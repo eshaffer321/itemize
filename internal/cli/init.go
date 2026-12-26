@@ -193,7 +193,7 @@ func applyInitDepDefaults(deps InitDeps, logger *slog.Logger) InitDeps {
 	}
 	if deps.CheckLLMRecord == nil {
 		deps.CheckLLMRecord = func(c context.Context, rec credentials.Record) (doctor.LLMStatus, error) {
-			return checkLLMRecord(c, rec, logger, localprobe.Options{})
+			return checkLLMRecord(c, rec, logger)
 		}
 	}
 	if deps.DiscoverTargets == nil {

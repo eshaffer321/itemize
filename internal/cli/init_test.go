@@ -495,7 +495,7 @@ func TestRunInitCommand_APIKeyFlows(t *testing.T) {
 		deps, out, _ := makeInitDeps(t, store, svc, "3\n3\nr\nq\n", []string{"   ", "AIza-invalid-key"})
 		deps.CheckLLMRecord = func(ctx context.Context, rec credentials.Record) (doctor.LLMStatus, error) {
 			rec.BaseURL = gemSrv.URL + "/v1beta/openai"
-			return checkLLMRecord(ctx, rec, nil, localprobe.Options{})
+			return checkLLMRecord(ctx, rec, nil)
 		}
 
 		res, err := RunInitCommand(t.Context(), deps, nil, []string{"-no-browser"})

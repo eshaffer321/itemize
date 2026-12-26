@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"os"
 	"testing"
 	"time"
 
@@ -12,7 +11,6 @@ import (
 func newLearnTestStore(t *testing.T) *Storage {
 	t.Helper()
 	tmp := createTempDB(t)
-	t.Cleanup(func() { _ = os.Remove(tmp) })
 	s, err := NewStorage(tmp)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close() })

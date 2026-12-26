@@ -2,7 +2,6 @@ package storage
 
 import (
 	"context"
-	"os"
 	"testing"
 	"time"
 
@@ -18,7 +17,6 @@ import (
 // SQLite driver can't parse back, so GetRecord failed with a Scan error.
 func TestStorage_SaveRecord_UnnamedFixedZoneRoundTrips(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -48,7 +46,6 @@ func TestStorage_SaveRecord_UnnamedFixedZoneRoundTrips(t *testing.T) {
 // repaired by a migration so they can be loaded again.
 func TestMigrations_RepairUnnamedZoneTimestamps(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -89,7 +86,6 @@ func TestWithTimeFormat(t *testing.T) {
 func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.T) {
 	testenv.Isolate(t)
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -139,7 +135,6 @@ func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.
 
 	// Any driver alias that disables foreign keys fails closed at open time.
 	fkOffDB := createTempDB(t)
-	defer os.Remove(fkOffDB)
 	_, err = NewStorage(fkOffDB + "?_fk=0")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "foreign_keys")
@@ -148,7 +143,6 @@ func TestNewStorage_SetsBusyTimeoutAndForeignKeysOnPooledConnections(t *testing.
 func TestStorage_LogAPICallZeroRunIDPreservesSnapshotUnderForeignKeys(t *testing.T) {
 	testenv.Isolate(t)
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)

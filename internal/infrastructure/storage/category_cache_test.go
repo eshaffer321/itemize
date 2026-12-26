@@ -1,7 +1,6 @@
 package storage
 
 import (
-	"os"
 	"testing"
 
 	"github.com/eshaffer321/itemize/internal/testutil/testenv"
@@ -11,7 +10,6 @@ import (
 
 func TestCategoryCache_SQLiteCRUDAndHitCount(t *testing.T) {
 	tmpDB := createTempDB(t)
-	defer os.Remove(tmpDB)
 
 	store, err := NewStorage(tmpDB)
 	require.NoError(t, err)
@@ -284,7 +282,6 @@ func TestCategoryCache_ListBySources(t *testing.T) {
 
 	t.Run("sqlite", func(t *testing.T) {
 		tmpDB := createTempDB(t)
-		defer os.Remove(tmpDB)
 		store, err := NewStorage(tmpDB)
 		require.NoError(t, err)
 		defer store.Close()
@@ -361,7 +358,6 @@ func TestCategoryCache_ConfidencePersistenceAndLegacyNull(t *testing.T) {
 
 	t.Run("sqlite", func(t *testing.T) {
 		tmpDB := createTempDB(t)
-		defer os.Remove(tmpDB)
 		store, err := NewStorage(tmpDB)
 		require.NoError(t, err)
 		defer store.Close()
@@ -431,7 +427,6 @@ func TestCategoryCache_DeleteCachedCategory(t *testing.T) {
 	t.Run("sqlite", func(t *testing.T) {
 		testenv.Isolate(t)
 		tmpDB := createTempDB(t)
-		defer os.Remove(tmpDB)
 		store, err := NewStorage(tmpDB)
 		require.NoError(t, err)
 		defer store.Close()
@@ -501,7 +496,6 @@ func TestCategoryCache_LiteralSubstringWildcards(t *testing.T) {
 	t.Run("sqlite", func(t *testing.T) {
 		testenv.Isolate(t)
 		tmpDB := createTempDB(t)
-		defer os.Remove(tmpDB)
 		store, err := NewStorage(tmpDB)
 		require.NoError(t, err)
 		defer store.Close()
