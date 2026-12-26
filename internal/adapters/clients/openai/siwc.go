@@ -575,19 +575,33 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 			c.refresh.pendingRefresh = nil
 			c.refresh.pendingFromGen = ""
 		} else {
-			if setErr := c.store.Set(ctx, *c.refresh.pendingRefresh); setErr != nil {
+			saved := *c.refresh.pendingRefresh
+			setErr := c.store.Set(ctx, saved)
+			isCleanup := credentials.IsFallbackCleanupError(setErr)
+			if setErr != nil && !isCleanup {
 				return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", setErr)
+			}
+			if isCleanup && c.logger != nil {
+				c.logger.Warn("persisted refreshed ChatGPT credentials with fallback cleanup warning", "error", setErr)
 			}
 			c.refresh.pendingRefresh = nil
 			c.refresh.pendingFromGen = ""
 			reloaded, getErr := c.store.Get(ctx, credentials.ProviderChatGPT)
 			if getErr != nil {
-				return "", "", fmt.Errorf("reload ChatGPT credentials after persisting refresh: %w", getErr)
+				if isCleanup {
+					latest = &saved
+				} else {
+					return "", "", fmt.Errorf("reload ChatGPT credentials after persisting refresh: %w", getErr)
+				}
+			} else if reloaded == nil {
+				if isCleanup {
+					latest = &saved
+				} else {
+					return "", "", errors.New("ChatGPT credentials not found after persisting refresh; run 'itemize auth login chatgpt'")
+				}
+			} else {
+				latest = reloaded
 			}
-			if reloaded == nil {
-				return "", "", errors.New("ChatGPT credentials not found after persisting refresh; run 'itemize auth login chatgpt'")
-			}
-			latest = reloaded
 		}
 	}
 
@@ -669,10 +683,15 @@ func (c *SIWCClient) validAccessToken(ctx context.Context, forceRefresh bool, re
 	}
 
 	if err := c.store.Set(ctx, updated); err != nil {
-		copyRec := updated
-		c.refresh.pendingRefresh = &copyRec
-		c.refresh.pendingFromGen = baseGen
-		return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", err)
+		if !credentials.IsFallbackCleanupError(err) {
+			copyRec := updated
+			c.refresh.pendingRefresh = &copyRec
+			c.refresh.pendingFromGen = baseGen
+			return "", "", fmt.Errorf("persist refreshed ChatGPT credentials: %w", err)
+		}
+		if c.logger != nil {
+			c.logger.Warn("persisted refreshed ChatGPT credentials with fallback cleanup warning", "error", err)
+		}
 	}
 	if c.logger != nil {
 		c.logger.Debug("refreshed ChatGPT SIWC access token", "expires_at", updated.ExpiresAt)

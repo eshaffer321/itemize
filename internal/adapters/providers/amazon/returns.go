@@ -16,12 +16,15 @@ import (
 
 	"github.com/PuerkitoBio/goquery"
 	amazongo "github.com/eshaffer321/amazon-go"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/httpsec"
+	"github.com/eshaffer321/itemize/internal/adapters/clients/llmretry"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 )
 
 const (
 	amazonReturnHistoryURL = "https://www.amazon.com/spr/returns/history"
 	amazonReturnUserAgent  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+	defaultReturnRateLimit = time.Second
 )
 
 var (
@@ -154,6 +157,7 @@ type returnHistoryClient struct {
 	httpClient  *http.Client
 	cookieFile  string
 	historyURL  string
+	rateLimit   time.Duration
 	fingerprint *amazongo.BrowserFingerprint
 }
 
@@ -164,10 +168,52 @@ func newReturnHistoryClient(cookieFile string, fingerprints ...*amazongo.Browser
 		fingerprint = &copied
 	}
 	return &returnHistoryClient{
-		httpClient:  &http.Client{Timeout: 30 * time.Second},
+		httpClient:  wrapReturnHTTPClient(&http.Client{Timeout: 30 * time.Second}),
 		cookieFile:  cookieFile,
 		historyURL:  amazonReturnHistoryURL,
+		rateLimit:   defaultReturnRateLimit,
 		fingerprint: fingerprint,
+	}
+}
+
+func wrapReturnHTTPClient(base *http.Client) *http.Client {
+	var copied http.Client
+	if base != nil {
+		copied = *base
+	} else {
+		copied.Timeout = 30 * time.Second
+	}
+	origCheck := copied.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := checkAmazonReturnRedirect(req); err != nil {
+			return err
+		}
+		if origCheck != nil {
+			return origCheck(req, via)
+		}
+		return nil
+	}
+	return httpsec.WrapSafeClient(&copied, 30*time.Second, "Amazon", false)
+}
+
+func checkAmazonReturnRedirect(req *http.Request) error {
+	if req == nil || req.URL == nil {
+		return nil
+	}
+	if !isAllowedAmazonReturnURL(req.URL) {
+		return fmt.Errorf("refusing to redirect Amazon return request to non-Amazon host")
+	}
+	path := strings.ToLower(req.URL.Path)
+	switch {
+	case strings.Contains(path, "/ap/signin"),
+		strings.Contains(path, "/ap/mfa"),
+		strings.Contains(path, "/ap/cvf/"),
+		strings.HasSuffix(path, "/ap/cvf"):
+		return fmt.Errorf("amazon return-center redirected to sign-in or verification page (%s): %w", req.URL.Path, amazongo.ErrSignInRequired)
+	case strings.Contains(path, "/errors/validatecaptcha"):
+		return fmt.Errorf("amazon return-center redirected to captcha page (%s): %w", req.URL.Path, amazongo.ErrBlocked)
+	default:
+		return nil
 	}
 }
 
@@ -181,7 +227,9 @@ func (p *Provider) FetchReturns(ctx context.Context) ([]ReturnRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	returns, err := newReturnHistoryClient(cookieFile, fingerprint).Fetch(ctx)
+	client := newReturnHistoryClient(cookieFile, fingerprint)
+	client.rateLimit = p.rateLimit
+	returns, err := client.Fetch(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch Amazon returns: %w", err)
 	}
@@ -330,7 +378,7 @@ func (c *returnHistoryClient) Fetch(ctx context.Context) ([]ReturnRecord, error)
 		return nil, fmt.Errorf("amazon return-history request failed: %w", err)
 	}
 	if isReturnSignInPage(finalURL, body) {
-		return nil, fmt.Errorf("return-center authentication required: open Amazon's Return Center with the account browser profile and sign in again")
+		return nil, fmt.Errorf("return-center authentication required: open Amazon's Return Center with the account browser profile and sign in again: %w", amazongo.ErrSignInRequired)
 	}
 
 	baseURL, err := url.Parse(c.historyURL)
@@ -345,12 +393,20 @@ func (c *returnHistoryClient) Fetch(ctx context.Context) ([]ReturnRecord, error)
 		if !returns[i].HasRefundTotal || returns[i].statusURL == "" {
 			continue
 		}
+		if err := contextErr(ctx); err != nil {
+			return nil, err
+		}
+		if c.rateLimit > 0 {
+			if err := llmretry.SleepWithContext(ctx, c.rateLimit); err != nil {
+				return nil, err
+			}
+		}
 		detail, detailURL, detailErr := c.fetchPage(ctx, returns[i].statusURL, cookies)
 		if detailErr != nil {
 			return nil, fmt.Errorf("amazon return status request failed for RMA %s: %w", returns[i].RMAID, detailErr)
 		}
 		if isReturnSignInPage(detailURL, detail) {
-			return nil, fmt.Errorf("return-center authentication required while reading RMA %s", returns[i].RMAID)
+			return nil, fmt.Errorf("return-center authentication required while reading RMA %s: %w", returns[i].RMAID, amazongo.ErrSignInRequired)
 		}
 		if issuedAt, ok := parseRefundIssuedAt(detail, returns[i].RefundAmount); ok {
 			returns[i].RefundIssuedAt = &issuedAt
@@ -384,10 +440,7 @@ func (c *returnHistoryClient) fetchPage(ctx context.Context, target string, cook
 	for _, cookie := range cookies {
 		req.AddCookie(cookie)
 	}
-	httpClient := c.httpClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
-	}
+	httpClient := wrapReturnHTTPClient(c.httpClient)
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, nil, err
@@ -518,15 +571,33 @@ func parseRefundIssuedAt(body []byte, refundAmount float64) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+func isAllowedAmazonReturnURL(u *url.URL) bool {
+	if u == nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil {
+		return false
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || strings.HasSuffix(host, ".") {
+		return false
+	}
+	return host == "amazon.com" || strings.HasSuffix(host, ".amazon.com")
+}
+
 func resolveReturnURL(baseURL *url.URL, href string) string {
-	parsed, err := url.Parse(href)
+	parsed, err := url.Parse(strings.TrimSpace(href))
 	if err != nil {
 		return ""
 	}
-	if baseURL == nil {
-		return parsed.String()
+	resolved := parsed
+	if baseURL != nil {
+		resolved = baseURL.ResolveReference(parsed)
 	}
-	return baseURL.ResolveReference(parsed).String()
+	if !isAllowedAmazonReturnURL(resolved) {
+		return ""
+	}
+	return resolved.String()
 }
 
 func setOptionalHeader(header http.Header, name, value string) {

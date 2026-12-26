@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -232,6 +233,58 @@ func TestFetchOrdersErrors(t *testing.T) {
 			assert.True(t, errors.Is(err, fatalErr))
 		})
 	}
+
+	t.Run("per-request deadline exceeded while caller ctx is live becomes partial error", func(t *testing.T) {
+		api := fixtureAPI(t)
+		perReqTimeout := fmt.Errorf("request failed: %w", &url.Error{
+			Op:  "Get",
+			URL: "https://api.target.com/order",
+			Err: context.DeadlineExceeded,
+		})
+		api.detailErr = map[string]error{"6032-2290-0172-8918": perReqTimeout}
+		fetchResult, err := NewProvider(api, nil).FetchOrders(context.Background(), window)
+		require.NoError(t, err)
+		require.Len(t, fetchResult.Orders, 1)
+		assert.Equal(t, "912002749053897", fetchResult.Orders[0].GetID())
+		require.Len(t, fetchResult.PartialErrors, 1)
+		assert.ErrorIs(t, fetchResult.PartialErrors[0], context.DeadlineExceeded)
+	})
+
+	t.Run("caller deadline exceeded aborts fatally", func(t *testing.T) {
+		api := fixtureAPI(t)
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		api.detailErr = map[string]error{"6032-2290-0172-8918": context.DeadlineExceeded}
+		_, err := NewProvider(api, nil).FetchOrders(ctx, window)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	})
+
+	t.Run("pagination truncation at maxPages is surfaced in PartialErrors", func(t *testing.T) {
+		page := func(id, date string) *targetgo.OrderHistoryResponse {
+			return &targetgo.OrderHistoryResponse{
+				TotalPages: 5,
+				Orders: []targetgo.OrderSummary{
+					{OrderNumber: id, PlacedDate: date, Summary: targetgo.Totals{GrandTotal: 10}},
+				},
+			}
+		}
+		api := &fakeAPI{history: map[string][]*targetgo.OrderHistoryResponse{
+			targetgo.PurchaseOnline: {
+				page("912002749000001", "2026-10-01"),
+				page("912002749000002", "2026-09-25"),
+			},
+		}}
+		p := NewProvider(api, nil)
+		p.pageSize = 1
+		p.maxPages = 1
+		opts := window
+		opts.IncludeDetails = false
+		res, err := p.FetchOrders(context.Background(), opts)
+		require.NoError(t, err)
+		require.Len(t, res.Orders, 1)
+		require.Len(t, res.PartialErrors, 1)
+		assert.Contains(t, res.PartialErrors[0].Error(), "page limit")
+	})
 }
 
 func TestGetOrderDetails(t *testing.T) {
