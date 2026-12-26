@@ -36,6 +36,7 @@ import "./connect.css";
 
 const POLL_INTERVAL_MS = 1000;
 const CUSTOM_ACCOUNT_OPTION = "__custom__";
+const ACCOUNT_NAME_PATTERN = /^[a-zA-Z0-9_-]+$/;
 
 type LoadResult<T> =
   | { kind: "ok"; data: T }
@@ -257,29 +258,61 @@ async function loadSafe<T>(fn: () => Promise<T>): Promise<LoadResult<T>> {
   }
 }
 
+function isNotFoundError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
+}
+
+function isConflictError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 409 || err.code === ErrCodeConflict);
+}
+
 function collectKnownAccounts(
   target: ConnectTargetResponse,
   providers: readonly ProviderTargetResponse[],
 ): string[] {
   const seen = new Set<string>();
   const accounts: string[] = [];
-  for (const acct of target.status?.accounts ?? []) {
+  const targetName = target.name.toLowerCase();
+  const statusAccounts = target.status?.accounts ?? [];
+  const hasLegacyAlias = statusAccounts.some((acct) => {
     const trimmed = acct.trim();
-    if (trimmed && !seen.has(trimmed)) {
+    return trimmed.length > 0 && !ACCOUNT_NAME_PATTERN.test(trimmed);
+  });
+  const providerAccounts = new Set<string>();
+
+  for (const p of providers) {
+    if (p.provider.toLowerCase() === targetName && p.account) {
+      const trimmed = p.account.trim();
+      if (ACCOUNT_NAME_PATTERN.test(trimmed)) {
+        providerAccounts.add(trimmed);
+      }
+    }
+  }
+
+  for (const acct of statusAccounts) {
+    const trimmed = acct.trim();
+    if (!trimmed || !ACCOUNT_NAME_PATTERN.test(trimmed)) {
+      continue;
+    }
+    // Costco/Amazon Status() map legacy "" credentials to "default" unless both
+    // legacy ("~/.costco") and named "default" coexist. Omit unconfirmed
+    // "default" so the built-in "Default account" ("") option routes safely.
+    if (trimmed === "default" && !hasLegacyAlias && !providerAccounts.has("default")) {
+      continue;
+    }
+    if (!seen.has(trimmed)) {
       seen.add(trimmed);
       accounts.push(trimmed);
     }
   }
-  const targetName = target.name.toLowerCase();
-  for (const p of providers) {
-    if (p.provider.toLowerCase() === targetName && p.account) {
-      const trimmed = p.account.trim();
-      if (trimmed && !seen.has(trimmed)) {
-        seen.add(trimmed);
-        accounts.push(trimmed);
-      }
+
+  for (const acct of providerAccounts) {
+    if (!seen.has(acct)) {
+      seen.add(acct);
+      accounts.push(acct);
     }
   }
+
   return accounts;
 }
 
@@ -310,6 +343,12 @@ export function ConnectView() {
   const [authStatusOverride, setAuthStatusOverride] =
     createSignal<LoadResult<AuthStatusResponse>>();
   const [providersOverride, setProvidersOverride] = createSignal<LoadResult<ProvidersResponse>>();
+  const [targetsRefreshFeedback, setTargetsRefreshFeedback] = createSignal<ActionFeedback | null>(
+    null,
+  );
+  const [authRefreshFeedback, setAuthRefreshFeedback] = createSignal<ActionFeedback | null>(null);
+  const [providersRefreshFeedback, setProvidersRefreshFeedback] =
+    createSignal<ActionFeedback | null>(null);
   const [authError, setAuthError] = createSignal<ApiError | null>(null);
   const [loopbackForbidden, setLoopbackForbidden] = createSignal(false);
 
@@ -318,11 +357,13 @@ export function ConnectView() {
   const [customAccounts, setCustomAccounts] = createSignal<Record<string, string>>({});
   const [pasteDrafts, setPasteDrafts] = createSignal<Record<string, string>>({});
   const [connectFlows, setConnectFlows] = createSignal<Record<string, ConnectFlowResponse>>({});
+  const [connectPollStopped, setConnectPollStopped] = createSignal<Record<string, boolean>>({});
   const [connectBusy, setConnectBusy] = createSignal<Record<string, boolean>>({});
   const [connectFeedback, setConnectFeedback] = createSignal<Record<string, ActionFeedback>>({});
 
   // Per-provider AI OAuth state
   const [authFlows, setAuthFlows] = createSignal<Record<string, AuthFlowState>>({});
+  const [authPollStopped, setAuthPollStopped] = createSignal<Record<string, boolean>>({});
   const [authBusy, setAuthBusy] = createSignal<Record<string, boolean>>({});
   const [authFeedback, setAuthFeedback] = createSignal<Record<string, ActionFeedback>>({});
 
@@ -347,10 +388,24 @@ export function ConnectView() {
   const connectPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const connectPollControllers = new Map<string, AbortController>();
   const connectPollSeq = new Map<string, number>();
+  const connectActionSeq = new Map<string, number>();
 
   const authPollTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const authPollControllers = new Map<string, AbortController>();
   const authPollSeq = new Map<string, number>();
+  const authActionSeq = new Map<string, number>();
+
+  function nextConnectActionSeq(target: string): number {
+    const next = (connectActionSeq.get(target) ?? 0) + 1;
+    connectActionSeq.set(target, next);
+    return next;
+  }
+
+  function nextAuthActionSeq(provider: string): number {
+    const next = (authActionSeq.get(provider) ?? 0) + 1;
+    authActionSeq.set(provider, next);
+    return next;
+  }
 
   function stopConnectPoll(target: string) {
     connectPollSeq.set(target, (connectPollSeq.get(target) ?? 0) + 1);
@@ -520,6 +575,58 @@ export function ConnectView() {
     });
   }
 
+  function setConnectPollStoppedFlag(target: string, stopped: boolean) {
+    setConnectPollStopped((prev) => {
+      if (stopped) {
+        return prev[target] ? prev : { ...prev, [target]: true };
+      }
+      if (!(target in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[target];
+      return next;
+    });
+  }
+
+  function setAuthPollStoppedFlag(provider: string, stopped: boolean) {
+    setAuthPollStopped((prev) => {
+      if (stopped) {
+        return prev[provider] ? prev : { ...prev, [provider]: true };
+      }
+      if (!(provider in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[provider];
+      return next;
+    });
+  }
+
+  function removeConnectFlow(target: string) {
+    setConnectPollStoppedFlag(target, false);
+    setConnectFlows((prev) => {
+      if (!(target in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[target];
+      return next;
+    });
+  }
+
+  function removeAuthFlow(provider: string) {
+    setAuthPollStoppedFlag(provider, false);
+    setAuthFlows((prev) => {
+      if (!(provider in prev)) {
+        return prev;
+      }
+      const next = { ...prev };
+      delete next[provider];
+      return next;
+    });
+  }
+
   async function refreshTargets() {
     const seq = ++targetsSeq;
     try {
@@ -527,6 +634,7 @@ export function ConnectView() {
       if (disposed || seq !== targetsSeq) {
         return;
       }
+      setTargetsRefreshFeedback(null);
       setTargetsOverride({ kind: "ok", data });
     } catch (err) {
       if (disposed || seq !== targetsSeq) {
@@ -539,8 +647,16 @@ export function ConnectView() {
       const desc = describeActionError(err);
       if (desc.kind === "forbidden") {
         setLoopbackForbidden(true);
-        setTargetsOverride({ kind: "forbidden", message: desc.message });
-      } else if (desc.kind === "unavailable") {
+        if (targetsResult().kind !== "ok") {
+          setTargetsOverride({ kind: "forbidden", message: desc.message });
+        }
+        return;
+      }
+      if (targetsResult().kind === "ok") {
+        setTargetsRefreshFeedback({ kind: desc.kind, message: desc.message });
+        return;
+      }
+      if (desc.kind === "unavailable") {
         setTargetsOverride({ kind: "unavailable", message: desc.message });
       } else {
         setTargetsOverride({ kind: "error", message: desc.message });
@@ -555,6 +671,7 @@ export function ConnectView() {
       if (disposed || seq !== providersSeq) {
         return;
       }
+      setProvidersRefreshFeedback(null);
       setProvidersOverride({ kind: "ok", data });
     } catch (err) {
       if (disposed || seq !== providersSeq) {
@@ -565,6 +682,13 @@ export function ConnectView() {
         return;
       }
       const desc = describeActionError(err);
+      if (providersResult().kind === "ok") {
+        setProvidersRefreshFeedback({
+          kind: desc.kind === "unavailable" ? "unavailable" : "error",
+          message: desc.message,
+        });
+        return;
+      }
       if (desc.kind === "forbidden") {
         setProvidersOverride({ kind: "forbidden", message: desc.message });
       } else if (desc.kind === "unavailable") {
@@ -582,6 +706,7 @@ export function ConnectView() {
       if (disposed || seq !== authStatusSeq) {
         return;
       }
+      setAuthRefreshFeedback(null);
       setAuthStatusOverride({ kind: "ok", data });
     } catch (err) {
       if (disposed || seq !== authStatusSeq) {
@@ -594,8 +719,16 @@ export function ConnectView() {
       const desc = describeActionError(err);
       if (desc.kind === "forbidden") {
         setLoopbackForbidden(true);
-        setAuthStatusOverride({ kind: "forbidden", message: desc.message });
-      } else if (desc.kind === "unavailable") {
+        if (authStatusResult().kind !== "ok") {
+          setAuthStatusOverride({ kind: "forbidden", message: desc.message });
+        }
+        return;
+      }
+      if (authStatusResult().kind === "ok") {
+        setAuthRefreshFeedback({ kind: desc.kind, message: desc.message });
+        return;
+      }
+      if (desc.kind === "unavailable") {
         setAuthStatusOverride({ kind: "unavailable", message: desc.message });
       } else {
         setAuthStatusOverride({ kind: "error", message: desc.message });
@@ -603,99 +736,208 @@ export function ConnectView() {
     }
   }
 
-  function scheduleConnectPoll(target: string, flowId: string, seq: number) {
-    if (disposed || seq !== connectPollSeq.get(target)) {
+  async function pollConnectOnce(
+    target: string,
+    flowId: string,
+    seq: number,
+    actionSeq?: number,
+  ): Promise<void> {
+    if (
+      disposed ||
+      seq !== connectPollSeq.get(target) ||
+      (actionSeq !== undefined && actionSeq !== connectActionSeq.get(target))
+    ) {
       return;
     }
-    const timer = setTimeout(async () => {
-      connectPollTimers.delete(target);
-      if (disposed || seq !== connectPollSeq.get(target)) {
+    const controller = new AbortController();
+    connectPollControllers.set(target, controller);
+    try {
+      const snap = await getConnectFlow(flowId, controller.signal);
+      if (
+        disposed ||
+        seq !== connectPollSeq.get(target) ||
+        (actionSeq !== undefined && actionSeq !== connectActionSeq.get(target))
+      ) {
         return;
       }
-      const controller = new AbortController();
-      connectPollControllers.set(target, controller);
-      try {
-        const snap = await getConnectFlow(flowId, controller.signal);
-        if (disposed || seq !== connectPollSeq.get(target)) {
-          return;
+      connectPollControllers.delete(target);
+      setConnectPollStoppedFlag(target, false);
+      setConnectFlows((prev) => ({ ...prev, [target]: snap }));
+      if (isConnectTerminal(snap.state)) {
+        if (snap.state === "completed") {
+          void refreshTargets();
+          void refreshProviders();
         }
-        connectPollControllers.delete(target);
-        setConnectFlows((prev) => ({ ...prev, [target]: snap }));
-        if (isConnectTerminal(snap.state)) {
-          if (snap.state === "completed") {
-            void refreshTargets();
-            void refreshProviders();
-          }
-          return;
-        }
-        scheduleConnectPoll(target, flowId, seq);
-      } catch (err) {
-        connectPollControllers.delete(target);
-        if (isAbortError(err) || disposed || seq !== connectPollSeq.get(target)) {
-          return;
-        }
-        if (isUnauthorizedError(err)) {
-          stopConnectPoll(target);
-          setAuthError(err);
-          return;
-        }
-        stopConnectPoll(target);
-        const desc = describeActionError(err);
-        if (desc.kind === "forbidden") {
-          setLoopbackForbidden(true);
-        } else {
-          setConnectTargetFeedback(target, { kind: desc.kind, message: desc.message });
-        }
+        return;
       }
+      scheduleConnectPoll(target, flowId, seq, actionSeq);
+    } catch (err) {
+      connectPollControllers.delete(target);
+      if (
+        isAbortError(err) ||
+        disposed ||
+        seq !== connectPollSeq.get(target) ||
+        (actionSeq !== undefined && actionSeq !== connectActionSeq.get(target))
+      ) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopConnectPoll(target);
+        setAuthError(err);
+        return;
+      }
+      stopConnectPoll(target);
+      if (isNotFoundError(err)) {
+        removeConnectFlow(target);
+        setConnectTargetFeedback(target, {
+          kind: "unavailable",
+          message: "Connect flow is no longer active. Status refreshed.",
+        });
+        void refreshTargets();
+        void refreshProviders();
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setConnectPollStoppedFlag(target, true);
+        setLoopbackForbidden(true);
+      } else {
+        setConnectPollStoppedFlag(target, true);
+        setConnectTargetFeedback(target, { kind: desc.kind, message: desc.message });
+      }
+    }
+  }
+
+  function scheduleConnectPoll(target: string, flowId: string, seq: number, actionSeq?: number) {
+    if (
+      disposed ||
+      seq !== connectPollSeq.get(target) ||
+      (actionSeq !== undefined && actionSeq !== connectActionSeq.get(target))
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      connectPollTimers.delete(target);
+      void pollConnectOnce(target, flowId, seq, actionSeq);
     }, POLL_INTERVAL_MS);
     connectPollTimers.set(target, timer);
   }
 
-  function scheduleAuthPoll(provider: string, flowId: string, seq: number) {
-    if (disposed || seq !== authPollSeq.get(provider)) {
+  async function pollAuthOnce(
+    provider: string,
+    flowId: string,
+    seq: number,
+    actionSeq?: number,
+  ): Promise<void> {
+    if (
+      disposed ||
+      seq !== authPollSeq.get(provider) ||
+      (actionSeq !== undefined && actionSeq !== authActionSeq.get(provider))
+    ) {
       return;
     }
-    const timer = setTimeout(async () => {
-      authPollTimers.delete(provider);
-      if (disposed || seq !== authPollSeq.get(provider)) {
+    const controller = new AbortController();
+    authPollControllers.set(provider, controller);
+    try {
+      const snap = await getAuthFlow(flowId, controller.signal);
+      if (
+        disposed ||
+        seq !== authPollSeq.get(provider) ||
+        (actionSeq !== undefined && actionSeq !== authActionSeq.get(provider))
+      ) {
         return;
       }
-      const controller = new AbortController();
-      authPollControllers.set(provider, controller);
-      try {
-        const snap = await getAuthFlow(flowId, controller.signal);
-        if (disposed || seq !== authPollSeq.get(provider)) {
-          return;
+      authPollControllers.delete(provider);
+      setAuthPollStoppedFlag(provider, false);
+      setAuthFlows((prev) => ({ ...prev, [provider]: snap }));
+      if (isAuthTerminal(snap.status)) {
+        if (snap.status === "completed") {
+          void refreshAuthStatus();
         }
-        authPollControllers.delete(provider);
-        setAuthFlows((prev) => ({ ...prev, [provider]: snap }));
-        if (isAuthTerminal(snap.status)) {
-          if (snap.status === "completed") {
-            void refreshAuthStatus();
-          }
-          return;
-        }
-        scheduleAuthPoll(provider, flowId, seq);
-      } catch (err) {
-        authPollControllers.delete(provider);
-        if (isAbortError(err) || disposed || seq !== authPollSeq.get(provider)) {
-          return;
-        }
-        if (isUnauthorizedError(err)) {
-          stopAuthPoll(provider);
-          setAuthError(err);
-          return;
-        }
-        stopAuthPoll(provider);
-        const desc = describeActionError(err);
-        if (desc.kind === "forbidden") {
-          setLoopbackForbidden(true);
-        } else {
-          setAuthProviderFeedback(provider, { kind: desc.kind, message: desc.message });
-        }
+        return;
       }
+      scheduleAuthPoll(provider, flowId, seq, actionSeq);
+    } catch (err) {
+      authPollControllers.delete(provider);
+      if (
+        isAbortError(err) ||
+        disposed ||
+        seq !== authPollSeq.get(provider) ||
+        (actionSeq !== undefined && actionSeq !== authActionSeq.get(provider))
+      ) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        stopAuthPoll(provider);
+        setAuthError(err);
+        return;
+      }
+      stopAuthPoll(provider);
+      if (isNotFoundError(err)) {
+        removeAuthFlow(provider);
+        setAuthProviderFeedback(provider, {
+          kind: "unavailable",
+          message: "Auth flow is no longer active. Status refreshed.",
+        });
+        void refreshAuthStatus();
+        return;
+      }
+      const desc = describeActionError(err);
+      if (desc.kind === "forbidden") {
+        setAuthPollStoppedFlag(provider, true);
+        setLoopbackForbidden(true);
+      } else {
+        setAuthPollStoppedFlag(provider, true);
+        setAuthProviderFeedback(provider, { kind: desc.kind, message: desc.message });
+      }
+    }
+  }
+
+  function scheduleAuthPoll(provider: string, flowId: string, seq: number, actionSeq?: number) {
+    if (
+      disposed ||
+      seq !== authPollSeq.get(provider) ||
+      (actionSeq !== undefined && actionSeq !== authActionSeq.get(provider))
+    ) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      authPollTimers.delete(provider);
+      void pollAuthOnce(provider, flowId, seq, actionSeq);
     }, POLL_INTERVAL_MS);
     authPollTimers.set(provider, timer);
+  }
+
+  function handleRetryConnectPoll(targetName: string, flowId: string) {
+    stopConnectPoll(targetName);
+    setConnectPollStoppedFlag(targetName, false);
+    setConnectTargetFeedback(targetName, undefined);
+    const seq = (connectPollSeq.get(targetName) ?? 0) + 1;
+    connectPollSeq.set(targetName, seq);
+    void pollConnectOnce(targetName, flowId, seq, connectActionSeq.get(targetName));
+  }
+
+  function handleDismissConnectFlow(targetName: string) {
+    nextConnectActionSeq(targetName);
+    stopConnectPoll(targetName);
+    removeConnectFlow(targetName);
+    setConnectTargetFeedback(targetName, undefined);
+  }
+
+  function handleRetryAuthPoll(provider: string, flowId: string) {
+    stopAuthPoll(provider);
+    setAuthPollStoppedFlag(provider, false);
+    setAuthProviderFeedback(provider, undefined);
+    const seq = (authPollSeq.get(provider) ?? 0) + 1;
+    authPollSeq.set(provider, seq);
+    void pollAuthOnce(provider, flowId, seq, authActionSeq.get(provider));
+  }
+
+  function handleDismissAuthFlow(provider: string) {
+    nextAuthActionSeq(provider);
+    stopAuthPoll(provider);
+    removeAuthFlow(provider);
+    setAuthProviderFeedback(provider, undefined);
   }
 
   async function handleStartConnect(target: ConnectTargetResponse, mode: "browser" | "paste") {
@@ -717,7 +959,9 @@ export function ConnectView() {
       clearPasteDraft(target.name);
     }
 
+    const actionSeq = nextConnectActionSeq(target.name);
     stopConnectPoll(target.name);
+    setConnectPollStoppedFlag(target.name, false);
     setConfirmDisconnectKey((cur) => (cur === `target:${target.name}` ? null : cur));
     setConnectTargetFeedback(target.name, undefined);
     setConnectBusyFlag(target.name, true);
@@ -732,7 +976,7 @@ export function ConnectView() {
 
     try {
       const snap = await startConnect(target.name, payload);
-      if (disposed) {
+      if (disposed || actionSeq !== connectActionSeq.get(target.name)) {
         return;
       }
       setConnectFlows((prev) => ({ ...prev, [target.name]: snap }));
@@ -745,9 +989,9 @@ export function ConnectView() {
       }
       const seq = (connectPollSeq.get(target.name) ?? 0) + 1;
       connectPollSeq.set(target.name, seq);
-      scheduleConnectPoll(target.name, snap.flow_id, seq);
+      scheduleConnectPoll(target.name, snap.flow_id, seq, actionSeq);
     } catch (err) {
-      if (disposed) {
+      if (disposed || actionSeq !== connectActionSeq.get(target.name)) {
         return;
       }
       if (isUnauthorizedError(err)) {
@@ -761,7 +1005,7 @@ export function ConnectView() {
         setConnectTargetFeedback(target.name, { kind: desc.kind, message: desc.message });
       }
     } finally {
-      if (!disposed) {
+      if (!disposed && actionSeq === connectActionSeq.get(target.name)) {
         setConnectBusyFlag(target.name, false);
       }
     }
@@ -771,15 +1015,17 @@ export function ConnectView() {
     if (connectBusy()[targetName]) {
       return;
     }
+    const actionSeq = nextConnectActionSeq(targetName);
     clearPasteDraft(targetName);
     setConnectTargetFeedback(targetName, undefined);
     setConnectBusyFlag(targetName, true);
     try {
       const res = await cancelConnectFlow(flowId);
-      if (disposed) {
+      if (disposed || actionSeq !== connectActionSeq.get(targetName)) {
         return;
       }
       stopConnectPoll(targetName);
+      setConnectPollStoppedFlag(targetName, false);
       setConnectFlows((prev) => {
         const current = prev[targetName];
         return {
@@ -794,7 +1040,7 @@ export function ConnectView() {
         };
       });
     } catch (err) {
-      if (disposed) {
+      if (disposed || actionSeq !== connectActionSeq.get(targetName)) {
         return;
       }
       if (isUnauthorizedError(err)) {
@@ -802,15 +1048,33 @@ export function ConnectView() {
         setAuthError(err);
         return;
       }
+      if (isNotFoundError(err)) {
+        stopConnectPoll(targetName);
+        removeConnectFlow(targetName);
+        setConnectTargetFeedback(targetName, {
+          kind: "unavailable",
+          message: "Connect flow is no longer active. Status refreshed.",
+        });
+        void refreshTargets();
+        void refreshProviders();
+        return;
+      }
       const desc = describeActionError(err);
       if (desc.kind === "forbidden") {
         stopConnectPoll(targetName);
+        setConnectPollStoppedFlag(targetName, true);
         setLoopbackForbidden(true);
-      } else {
-        setConnectTargetFeedback(targetName, { kind: desc.kind, message: desc.message });
+        return;
+      }
+      setConnectTargetFeedback(targetName, { kind: desc.kind, message: desc.message });
+      if (isConflictError(err)) {
+        stopConnectPoll(targetName);
+        const seq = (connectPollSeq.get(targetName) ?? 0) + 1;
+        connectPollSeq.set(targetName, seq);
+        await pollConnectOnce(targetName, flowId, seq, actionSeq);
       }
     } finally {
-      if (!disposed) {
+      if (!disposed && actionSeq === connectActionSeq.get(targetName)) {
         setConnectBusyFlag(targetName, false);
       }
     }
@@ -818,27 +1082,39 @@ export function ConnectView() {
 
   async function handleDisconnectTarget(target: ConnectTargetResponse) {
     const key = `target:${target.name}`;
-    if (disconnectBusyKey() === key) {
+    if (disconnectBusyKey() === key || connectBusy()[target.name]) {
       return;
     }
     const account = resolveSelectedAccount(target);
+    const activeFlow = connectFlows()[target.name];
+    const hasLiveFlow =
+      activeFlow !== undefined &&
+      !isConnectTerminal(activeFlow.state) &&
+      !connectPollStopped()[target.name];
+    if (hasLiveFlow && account !== (activeFlow.account ?? "")) {
+      setConnectTargetFeedback(target.name, {
+        kind: "error",
+        message: "Finish or cancel the active flow before disconnecting a different account.",
+      });
+      return;
+    }
+
+    const actionSeq = nextConnectActionSeq(target.name);
     setConnectTargetFeedback(target.name, undefined);
     setDisconnectBusyKey(key);
     try {
       await disconnectTarget(target.name, account || undefined);
-      if (disposed) {
+      if (disposed || actionSeq !== connectActionSeq.get(target.name)) {
         return;
       }
-      stopConnectPoll(target.name);
       setConfirmDisconnectKey(null);
-      setConnectFlows((prev) => {
-        const next = { ...prev };
-        delete next[target.name];
-        return next;
-      });
+      if (!activeFlow || account === (activeFlow.account ?? "")) {
+        stopConnectPoll(target.name);
+        removeConnectFlow(target.name);
+      }
       await Promise.all([refreshTargets(), refreshProviders()]);
     } catch (err) {
-      if (disposed) {
+      if (disposed || actionSeq !== connectActionSeq.get(target.name)) {
         return;
       }
       if (isUnauthorizedError(err)) {
@@ -862,14 +1138,16 @@ export function ConnectView() {
     if (authBusy()[provider]) {
       return;
     }
+    const actionSeq = nextAuthActionSeq(provider);
     stopAuthPoll(provider);
+    setAuthPollStoppedFlag(provider, false);
     setAuthProviderFeedback(provider, undefined);
     setCredFeedback(null);
     setConfirmDisconnectKey((cur) => (cur === `cred:${provider}` ? null : cur));
     setAuthBusyFlag(provider, true);
     try {
       const res = await startAuth(provider, { open_browser: false });
-      if (disposed) {
+      if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
       setAuthFlows((prev) => ({
@@ -892,9 +1170,9 @@ export function ConnectView() {
       }
       const seq = (authPollSeq.get(provider) ?? 0) + 1;
       authPollSeq.set(provider, seq);
-      scheduleAuthPoll(provider, res.flow_id, seq);
+      scheduleAuthPoll(provider, res.flow_id, seq, actionSeq);
     } catch (err) {
-      if (disposed) {
+      if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
       if (isUnauthorizedError(err)) {
@@ -908,7 +1186,7 @@ export function ConnectView() {
         setAuthProviderFeedback(provider, { kind: desc.kind, message: desc.message });
       }
     } finally {
-      if (!disposed) {
+      if (!disposed && actionSeq === authActionSeq.get(provider)) {
         setAuthBusyFlag(provider, false);
       }
     }
@@ -918,14 +1196,16 @@ export function ConnectView() {
     if (authBusy()[provider]) {
       return;
     }
+    const actionSeq = nextAuthActionSeq(provider);
     setAuthProviderFeedback(provider, undefined);
     setAuthBusyFlag(provider, true);
     try {
       const res = await cancelAuthFlow(flowId);
-      if (disposed) {
+      if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
       stopAuthPoll(provider);
+      setAuthPollStoppedFlag(provider, false);
       setAuthFlows((prev) => ({
         ...prev,
         [provider]: {
@@ -935,7 +1215,7 @@ export function ConnectView() {
         },
       }));
     } catch (err) {
-      if (disposed) {
+      if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
       if (isUnauthorizedError(err)) {
@@ -943,15 +1223,32 @@ export function ConnectView() {
         setAuthError(err);
         return;
       }
+      if (isNotFoundError(err)) {
+        stopAuthPoll(provider);
+        removeAuthFlow(provider);
+        setAuthProviderFeedback(provider, {
+          kind: "unavailable",
+          message: "Auth flow is no longer active. Status refreshed.",
+        });
+        void refreshAuthStatus();
+        return;
+      }
       const desc = describeActionError(err);
       if (desc.kind === "forbidden") {
         stopAuthPoll(provider);
+        setAuthPollStoppedFlag(provider, true);
         setLoopbackForbidden(true);
-      } else {
-        setAuthProviderFeedback(provider, { kind: desc.kind, message: desc.message });
+        return;
+      }
+      setAuthProviderFeedback(provider, { kind: desc.kind, message: desc.message });
+      if (isConflictError(err)) {
+        stopAuthPoll(provider);
+        const seq = (authPollSeq.get(provider) ?? 0) + 1;
+        authPollSeq.set(provider, seq);
+        await pollAuthOnce(provider, flowId, seq, actionSeq);
       }
     } finally {
-      if (!disposed) {
+      if (!disposed && actionSeq === authActionSeq.get(provider)) {
         setAuthBusyFlag(provider, false);
       }
     }
@@ -959,27 +1256,24 @@ export function ConnectView() {
 
   async function handleDisconnectAuth(provider: string) {
     const key = `cred:${provider}`;
-    if (disconnectBusyKey() === key) {
+    if (disconnectBusyKey() === key || authBusy()[provider]) {
       return;
     }
+    const actionSeq = nextAuthActionSeq(provider);
     setCredFeedback(null);
     setAuthProviderFeedback(provider, undefined);
     setDisconnectBusyKey(key);
     try {
       await disconnectAuth(provider);
-      if (disposed) {
+      if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
       stopAuthPoll(provider);
       setConfirmDisconnectKey(null);
-      setAuthFlows((prev) => {
-        const next = { ...prev };
-        delete next[provider];
-        return next;
-      });
+      removeAuthFlow(provider);
       await refreshAuthStatus();
     } catch (err) {
-      if (disposed) {
+      if (disposed || actionSeq !== authActionSeq.get(provider)) {
         return;
       }
       if (isUnauthorizedError(err)) {
@@ -1145,6 +1439,17 @@ export function ConnectView() {
           )}
         </Show>
 
+        <Show when={targetsRefreshFeedback()}>
+          {(fb) => (
+            <p
+              role={fb().kind === "unavailable" ? "status" : "alert"}
+              class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+            >
+              Could not refresh connect targets: {fb().message}
+            </p>
+          )}
+        </Show>
+
         <Show
           when={targetsResult().kind !== "ok" || guidedTargets().length > 0}
           fallback={<p class="empty-state">No guided connect targets registered.</p>}
@@ -1154,9 +1459,10 @@ export function ConnectView() {
               {(target) => {
                 const knownAccounts = () => collectKnownAccounts(target, providerList());
                 const flow = () => connectFlows()[target.name];
+                const pollStopped = () => Boolean(connectPollStopped()[target.name]);
                 const flowActive = () => {
                   const f = flow();
-                  return f !== undefined && !isConnectTerminal(f.state);
+                  return f !== undefined && !isConnectTerminal(f.state) && !pollStopped();
                 };
                 const busy = () => Boolean(connectBusy()[target.name]);
                 const feedback = () => connectFeedback()[target.name];
@@ -1164,6 +1470,8 @@ export function ConnectView() {
                 const selectedAcct = () => resolveSelectedAccount(target);
                 const pasteValue = () => pasteDrafts()[target.name] ?? "";
                 const accountChoice = () => accountChoices()[target.name] ?? "";
+                const crossAccountLocked = () =>
+                  flowActive() && selectedAcct() !== (flow()?.account ?? "");
 
                 return (
                   <article class="card connect-card" aria-labelledby={`connect-${target.name}`}>
@@ -1216,6 +1524,7 @@ export function ConnectView() {
                         <select
                           id={`connect-account-${target.name}`}
                           class="select"
+                          disabled={busy() || flowActive()}
                           value={accountChoice()}
                           onChange={(e) => {
                             const val = e.currentTarget.value;
@@ -1235,6 +1544,7 @@ export function ConnectView() {
                             aria-label={`${target.display_name} custom account`}
                             placeholder="e.g. partner"
                             autocomplete="off"
+                            disabled={busy() || flowActive()}
                             value={customAccounts()[target.name] ?? ""}
                             onInput={(e) => {
                               const val = e.currentTarget.value;
@@ -1260,7 +1570,9 @@ export function ConnectView() {
                         <button
                           type="button"
                           class="btn-secondary"
-                          disabled={disconnectBusyKey() === confirmKey()}
+                          disabled={
+                            busy() || disconnectBusyKey() === confirmKey() || crossAccountLocked()
+                          }
                           onClick={() => setConfirmDisconnectKey(confirmKey())}
                         >
                           Disconnect
@@ -1278,7 +1590,9 @@ export function ConnectView() {
                           <button
                             type="button"
                             class="btn-danger"
-                            disabled={disconnectBusyKey() === confirmKey()}
+                            disabled={
+                              busy() || disconnectBusyKey() === confirmKey() || crossAccountLocked()
+                            }
                             onClick={() => void handleDisconnectTarget(target)}
                           >
                             Confirm disconnect
@@ -1341,17 +1655,40 @@ export function ConnectView() {
                             <span class={["badge", flowBadgeClass(f().state)]}>
                               {flowStateLabel(f().state)}
                             </span>
-                            <Show when={!isConnectTerminal(f().state)}>
-                              <button
-                                type="button"
-                                class="btn-secondary"
-                                disabled={busy() || f().state === "committing"}
-                                onClick={() => void handleCancelConnect(target.name, f().flow_id)}
-                              >
-                                Cancel
-                              </button>
-                            </Show>
+                            <div class="connect-actions">
+                              <Show when={!isConnectTerminal(f().state) && pollStopped()}>
+                                <button
+                                  type="button"
+                                  class="btn-secondary"
+                                  disabled={busy()}
+                                  onClick={() => handleRetryConnectPoll(target.name, f().flow_id)}
+                                >
+                                  Retry status
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn-secondary"
+                                  disabled={busy()}
+                                  onClick={() => handleDismissConnectFlow(target.name)}
+                                >
+                                  Dismiss
+                                </button>
+                              </Show>
+                              <Show when={!isConnectTerminal(f().state)}>
+                                <button
+                                  type="button"
+                                  class="btn-secondary"
+                                  disabled={busy() || f().state === "committing"}
+                                  onClick={() => void handleCancelConnect(target.name, f().flow_id)}
+                                >
+                                  Cancel
+                                </button>
+                              </Show>
+                            </div>
                           </div>
+                          <Show when={target.supports_accounts}>
+                            <p class="meta-label">Account: {f().account || "Default account"}</p>
+                          </Show>
                           <Show when={f().message}>
                             {(msg) => <p class="connect-flow-message">{msg()}</p>}
                           </Show>
@@ -1400,6 +1737,16 @@ export function ConnectView() {
             {(msg) => (
               <p role="alert" class="error-banner">
                 Could not load providers: {msg()}
+              </p>
+            )}
+          </Show>
+          <Show when={providersRefreshFeedback()}>
+            {(fb) => (
+              <p
+                role={fb().kind === "unavailable" ? "status" : "alert"}
+                class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+              >
+                Could not refresh providers: {fb().message}
               </p>
             )}
           </Show>
@@ -1456,6 +1803,17 @@ export function ConnectView() {
           {(msg) => (
             <p role="alert" class="error-banner">
               Could not load AI auth status: {msg()}
+            </p>
+          )}
+        </Show>
+
+        <Show when={authRefreshFeedback()}>
+          {(fb) => (
+            <p
+              role={fb().kind === "unavailable" ? "status" : "alert"}
+              class={fb().kind === "unavailable" ? "notice-banner" : "error-banner"}
+            >
+              Could not refresh AI auth status: {fb().message}
             </p>
           )}
         </Show>
@@ -1539,12 +1897,13 @@ export function ConnectView() {
                       {(provider) => {
                         const saved = () => savedCredentialFor(provider);
                         const flow = () => authFlows()[provider];
+                        const pollStopped = () => Boolean(authPollStopped()[provider]);
                         const safeAuthUrl = () => validateHttpsAuthUrl(flow()?.auth_url);
                         const hasUnsafeAuthUrl = () =>
                           Boolean(flow()?.auth_url) && safeAuthUrl() === null;
                         const flowActive = () => {
                           const f = flow();
-                          return f !== undefined && !isAuthTerminal(f.status);
+                          return f !== undefined && !isAuthTerminal(f.status) && !pollStopped();
                         };
                         const busy = () => Boolean(authBusy()[provider]);
                         const feedback = () => authFeedback()[provider];
@@ -1589,16 +1948,38 @@ export function ConnectView() {
                                     <span class={["badge", flowBadgeClass(f().status)]}>
                                       {flowStateLabel(f().status)}
                                     </span>
-                                    <Show when={!isAuthTerminal(f().status)}>
-                                      <button
-                                        type="button"
-                                        class="btn-secondary"
-                                        disabled={busy()}
-                                        onClick={() => void handleCancelAuth(provider, f().flow_id)}
-                                      >
-                                        Cancel
-                                      </button>
-                                    </Show>
+                                    <div class="connect-actions">
+                                      <Show when={!isAuthTerminal(f().status) && pollStopped()}>
+                                        <button
+                                          type="button"
+                                          class="btn-secondary"
+                                          disabled={busy()}
+                                          onClick={() => handleRetryAuthPoll(provider, f().flow_id)}
+                                        >
+                                          Retry status
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="btn-secondary"
+                                          disabled={busy()}
+                                          onClick={() => handleDismissAuthFlow(provider)}
+                                        >
+                                          Dismiss
+                                        </button>
+                                      </Show>
+                                      <Show when={!isAuthTerminal(f().status)}>
+                                        <button
+                                          type="button"
+                                          class="btn-secondary"
+                                          disabled={busy()}
+                                          onClick={() =>
+                                            void handleCancelAuth(provider, f().flow_id)
+                                          }
+                                        >
+                                          Cancel
+                                        </button>
+                                      </Show>
+                                    </div>
                                   </div>
                                   <Show when={!isAuthTerminal(f().status) ? safeAuthUrl() : null}>
                                     {(url) => (
@@ -1704,7 +2085,10 @@ export function ConnectView() {
                                 <button
                                   type="button"
                                   class="btn-secondary"
-                                  disabled={disconnectBusyKey() === confirmKey()}
+                                  disabled={
+                                    Boolean(authBusy()[cred.provider]) ||
+                                    disconnectBusyKey() === confirmKey()
+                                  }
                                   onClick={() => setConfirmDisconnectKey(confirmKey())}
                                 >
                                   Disconnect
@@ -1723,7 +2107,10 @@ export function ConnectView() {
                                   <button
                                     type="button"
                                     class="btn-danger"
-                                    disabled={disconnectBusyKey() === confirmKey()}
+                                    disabled={
+                                      Boolean(authBusy()[cred.provider]) ||
+                                      disconnectBusyKey() === confirmKey()
+                                    }
                                     onClick={() => void handleDisconnectAuth(cred.provider)}
                                   >
                                     Confirm disconnect
