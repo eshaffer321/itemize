@@ -635,12 +635,17 @@ func TestServer_LiveAndPrivilegedRoutesRequireSameSiteAdmission(t *testing.T) {
 			t.Run(path+"_"+tc.name, func(t *testing.T) {
 				req := httptest.NewRequest(http.MethodGet, path, nil)
 				req.Host = "127.0.0.1:8085"
+				req.RemoteAddr = "127.0.0.1:54321"
 				req.Header.Set(tc.header, tc.value)
 				rec := httptest.NewRecorder()
 
 				srv.Router().ServeHTTP(rec, req)
 
 				assert.Equal(t, http.StatusForbidden, rec.Code)
+				var apiErr dto.APIError
+				require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+				assert.Equal(t, dto.ErrCodeForbidden, apiErr.Code)
+				assert.Equal(t, "cross-origin request forbidden", apiErr.Message)
 			})
 		}
 	}
