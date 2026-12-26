@@ -4,7 +4,9 @@ import { CacheView } from "./views/cache/CacheView";
 import { ConnectView } from "./views/connect/ConnectView";
 import { OrderDetailView } from "./views/orders/OrderDetailView";
 import { OrdersView } from "./views/orders/OrdersView";
+import { OwnersView } from "./views/owners/OwnersView";
 import { SyncView } from "./views/sync/SyncView";
+import { TransactionsView } from "./views/transactions/TransactionsView";
 import { UnmatchedView } from "./views/unmatched/UnmatchedView";
 
 export interface RouteEntry {
@@ -57,5 +59,17 @@ export const routes: readonly RouteEntry[] = [
     label: "Connect",
     nav: true,
     component: ConnectView,
+  },
+  {
+    path: "/owners",
+    label: "Owners",
+    nav: true,
+    component: OwnersView,
+  },
+  {
+    path: "/transactions",
+    label: "Transactions",
+    nav: true,
+    component: TransactionsView,
   },
 ];
