@@ -152,7 +152,6 @@ func (m *Matcher) findBestMatchForAmount(
 		amountDiff := math.Abs(amount - txAmount)
 
 		// Require exact match within tolerance
-		const epsilon = 0.0000001
 		if amountDiff > m.config.AmountTolerance+epsilon {
 			continue
 		}
@@ -206,7 +205,6 @@ func (m *Matcher) validateMultiMatchSum(result *MultiMatchResult) error {
 
 	// Compare with tolerance (including floating-point epsilon matching findBestMatchForAmount)
 	diff := math.Abs(matchedSum - requestedSum)
-	const epsilon = 0.0000001
 
 	if diff > m.config.AmountTolerance+epsilon {
 		return fmt.Errorf(

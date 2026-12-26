@@ -34,7 +34,12 @@ const (
 )
 
 // amountTolerance is the largest amount difference still treated as equal.
-const amountTolerance = 0.01
+// amountEpsilon absorbs IEEE-754 float64 representation error at the tolerance
+// boundary (for example, math.Abs(103.28-103.27) == 0.010000000000005116 > 0.01).
+const (
+	amountTolerance = 0.01
+	amountEpsilon   = 0.0000001
+)
 
 // Category is an eligible (expense) Monarch category.
 type Category struct {
@@ -187,7 +192,7 @@ func detectSplit(rec Record, tx *Transaction, current []CurrentSplit, cats map[s
 		matches := []int{}
 		recKey := itemKey(rs.Notes)
 		for j, cs := range current {
-			if math.Abs(math.Abs(rs.Amount)-math.Abs(cs.Amount)) <= amountTolerance && equalKeys(recKey, itemKey(cs.Notes)) {
+			if math.Abs(math.Abs(rs.Amount)-math.Abs(cs.Amount)) <= amountTolerance+amountEpsilon && equalKeys(recKey, itemKey(cs.Notes)) {
 				matches = append(matches, j)
 			}
 		}

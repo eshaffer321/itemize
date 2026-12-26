@@ -108,7 +108,7 @@ func (m *Matcher) findSubset(
 			continue
 		}
 		// A charge larger than the total can't be part of a subset summing to it.
-		if -txn.Amount > target+m.config.AmountTolerance {
+		if -txn.Amount > target+m.config.AmountTolerance+epsilon {
 			continue
 		}
 		candidates = append(candidates, txn)
@@ -154,7 +154,7 @@ func subsetSummingTo(
 	// tie-breaker while allowing an exact total to beat an earlier tolerated match.
 	for size := 1; size <= n; size++ {
 		result, difference := closestSubsetOfSize(txns[:n], target, tolerance, accept, 0, size, nil)
-		if result != nil && difference < bestDifference {
+		if result != nil && difference < bestDifference-epsilon {
 			best = result
 			bestDifference = difference
 		}
@@ -177,7 +177,7 @@ func closestSubsetOfSize(
 			sum += math.Abs(t.Amount)
 		}
 		difference := math.Abs(sum - target)
-		if difference <= tolerance && accept(current) {
+		if difference <= tolerance+epsilon && accept(current) {
 			result := make([]*monarch.Transaction, len(current))
 			copy(result, current)
 			return result, difference
@@ -190,7 +190,7 @@ func closestSubsetOfSize(
 	for i := start; i <= len(txns)-remaining; i++ {
 		found, difference := closestSubsetOfSize(txns, target, tolerance, accept, i+1, remaining-1,
 			append(current, txns[i]))
-		if found != nil && difference < bestDifference {
+		if found != nil && difference < bestDifference-epsilon {
 			best = found
 			bestDifference = difference
 		}
@@ -201,7 +201,6 @@ func closestSubsetOfSize(
 // containsAnyAmount reports whether any transaction's absolute amount is within
 // tolerance of one of amounts.
 func containsAnyAmount(txns []*monarch.Transaction, amounts []float64, tolerance float64) bool {
-	const epsilon = 0.0000001
 	for _, t := range txns {
 		for _, amount := range amounts {
 			if math.Abs(math.Abs(t.Amount)-amount) <= tolerance+epsilon {
@@ -220,7 +219,6 @@ func containsAllAmounts(txns []*monarch.Transaction, amounts []float64, toleranc
 	if len(txns) < len(amounts) {
 		return false
 	}
-	const epsilon = 0.0000001
 	matchedTxn := make([]int, len(txns))
 	for j := range matchedTxn {
 		matchedTxn[j] = -1

@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-25: IEEE-754 float64 precision rejected genuine ±$0.01 differences in subset matching and `learn.Detect`
+
+**Description** In IEEE-754 `float64`, `math.Abs(103.28-103.27)` evaluates to `0.010000000000005116 > 0.01` and `103.28 > 103.27+0.01`. While `matcher.go`, `multi.go`, `containsAnyAmount`, and `containsAllAmounts` added a `0.0000001` epsilon to tolerance comparisons, three sites omitted it: `findSubset`'s candidate upper-bound filter (`internal/domain/matcher/subset.go`), `closestSubsetOfSize`'s subset-sum tolerance check (`subset.go`), and `detectSplit`'s split amount check (`internal/domain/learn/learn.go`). As a result, a single charge or multi-charge subset `$0.01` above an order total could fail subset discovery, a `$0.01` split difference could be skipped as `ambiguous_resplit` instead of learning the user's category edit, and bare `difference < bestDifference` tie-breakers in `subsetSummingTo` / `closestSubsetOfSize` let IEEE-754 ULP noise override the fewer-transactions and closer-date tie-breakers.
+
+**Regression tests** `TestFindSubsetByTotal_OneCentFloatPrecisionTolerance` in `internal/domain/matcher/subset_test.go` and `TestDetect_Split/one-cent_IEEE-754_float_precision_boundary_in_split_matching` in `internal/domain/learn/learn_test.go`.
+
+**Fix** Promoted `epsilon = 0.0000001` to a shared package-level constant in `internal/domain/matcher/types.go` (removing six local duplicates across `matcher.go`, `multi.go`, and `subset.go`), applied `+epsilon` to the candidate filter and subset-sum check and `-epsilon` to the tie-breaker comparisons in `internal/domain/matcher/subset.go`, and added `amountEpsilon = 0.0000001` to `detectSplit` in `internal/domain/learn/learn.go`.
+
+**Reference** Branch `fix/ieee754-one-cent-tolerance`.
+
+---
+
 ### 2026-12-24: CLI help contradicted itself on `-cookie-file` support across `itemize -h` and `itemize amazon -h`
 
 **Description** Top-level help (`PrintUsage` in `internal/cli/usage.go`) documented `-cookie-file` as `Explicit Amazon cookie file (amazon only)`, contradicting `internal/cli/router.go` and `ParseSyncFlags` which accept `-cookie-file` for both `amazon` and `homedepot`. Meanwhile, Amazon-specific help (`PrintAmazonUsage` in `internal/cli/flags.go`) described `-cookie-file` as `Explicit Amazon or Home Depot cookie file`. Alongside these CLI help contradictions, authoritative docs had drifted: `docs/providers.md` said "four supported retailers" and omitted Home Depot from its Jump-to links and summary table, `docs/configuration.md` omitted `itemize undo` and 5 supported environment variables (`COSTCO_EMAIL`, `COSTCO_WAREHOUSE`, `HOMEDEPOT_LOOKBACK_DAYS`, `HOMEDEPOT_MAX_ORDERS`, `HOMEDEPOT_COOKIE_FILE`), `docs/adding-providers.md` pointed to unused `ResolveOwner()` instead of `ResolveTargetOwner()`, and `docs/architecture.md` omitted 6 `internal/` packages and `/api/connect/*`.

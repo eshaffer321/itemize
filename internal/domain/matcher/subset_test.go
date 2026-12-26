@@ -260,3 +260,92 @@ func TestFindSubsetByTotal_ZeroDate_NoMatch(t *testing.T) {
 		assert.Nil(t, matches)
 	})
 }
+
+// Regression: in IEEE-754 float64, math.Abs(103.28-103.27) == 0.010000000000005116 > 0.01
+// and 103.28 > 103.27+0.01. Both the candidate upper-bound filter and the subset-sum
+// comparison must apply epsilon so a genuine $0.01 difference is accepted while $0.02 is rejected.
+func TestFindSubsetByTotal_OneCentFloatPrecisionTolerance(t *testing.T) {
+	orderDate := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+	order := &mockOrder{id: "ieee754-one-cent", date: orderDate, total: 103.27}
+	m := NewMatcher(DefaultConfig())
+
+	t.Run("accepts single charge $0.01 above total", func(t *testing.T) {
+		txns := []*monarch.Transaction{
+			{ID: "single-over-1c", Amount: -103.28, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, txns, map[string]bool{})
+
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		assert.Equal(t, "single-over-1c", matches[0].ID)
+	})
+
+	t.Run("accepts multi-charge subset summing $0.01 above total", func(t *testing.T) {
+		txns := []*monarch.Transaction{
+			{ID: "part-a", Amount: -52.55, Date: monarch.Date{Time: orderDate}},
+			{ID: "part-b", Amount: -50.73, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 2)}},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, txns, map[string]bool{})
+
+		require.NoError(t, err)
+		require.Len(t, matches, 2)
+		assert.ElementsMatch(t, []string{"part-a", "part-b"}, []string{matches[0].ID, matches[1].ID})
+	})
+
+	t.Run("preserves fewer-transactions tie-breaker across IEEE-754 noise", func(t *testing.T) {
+		// Both -$103.28 (diff ~0.010000000000005116) and -$50.02 + -$53.24 = -$103.26
+		// (diff ~0.009999999999990905) are mathematically $0.01 from $103.27.
+		txns := []*monarch.Transaction{
+			{ID: "single-plus-1c", Amount: -103.28, Date: monarch.Date{Time: orderDate}},
+			{ID: "pair-a", Amount: -50.02, Date: monarch.Date{Time: orderDate}},
+			{ID: "pair-b", Amount: -53.24, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, txns, map[string]bool{})
+
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		assert.Equal(t, "single-plus-1c", matches[0].ID)
+	})
+
+	t.Run("preserves closer-date tie-breaker across IEEE-754 noise", func(t *testing.T) {
+		// Earlier candidate is +$0.01 off; later candidate is -$0.01 off. Both are
+		// equally $0.01 from $103.27, so the charge closer to orderDate must win.
+		txns := []*monarch.Transaction{
+			{ID: "far-minus-1c", Amount: -103.26, Date: monarch.Date{Time: orderDate.AddDate(0, 0, 5)}},
+			{ID: "near-plus-1c", Amount: -103.28, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err := m.FindSubsetByTotal(order, txns, map[string]bool{})
+
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		assert.Equal(t, "near-plus-1c", matches[0].ID)
+	})
+
+	t.Run("rejects single and multi-charge subsets $0.02 off", func(t *testing.T) {
+		singleOver2c := []*monarch.Transaction{
+			{ID: "single-over-2c", Amount: -103.29, Date: monarch.Date{Time: orderDate}},
+		}
+		matches, err := m.FindSubsetByTotal(order, singleOver2c, map[string]bool{})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+
+		pairOver2c := []*monarch.Transaction{
+			{ID: "part-a", Amount: -52.55, Date: monarch.Date{Time: orderDate}},
+			{ID: "part-b", Amount: -50.74, Date: monarch.Date{Time: orderDate}},
+		}
+		matches, err = m.FindSubsetByTotal(order, pairOver2c, map[string]bool{})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+
+		singleUnder2c := []*monarch.Transaction{
+			{ID: "single-under-2c", Amount: -103.25, Date: monarch.Date{Time: orderDate}},
+		}
+		matches, err = m.FindSubsetByTotal(order, singleUnder2c, map[string]bool{})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+	})
+}
