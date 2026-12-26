@@ -102,18 +102,12 @@ func (c *Consolidator) logUpdateIntent(ctx context.Context, order providers.Orde
 	}
 }
 
-func (c *Consolidator) saveConsolidationSnapshot(orderID string, tx *monarch.Transaction, role string) {
+func (c *Consolidator) saveConsolidationSnapshot(orderID string, tx *monarch.Transaction, role string) error {
 	if c.storage == nil || tx == nil || orderID == "" || tx.ID == "" {
-		return
+		return nil
 	}
 	data := handlers.BuildTransactionSnapshot(orderID, tx, role, false, false)
-	if err := c.storage.SaveTransactionSnapshot(snapshotFromHandlerData(c.runID, data, true)); err != nil {
-		c.logger.Warn("Failed to save pre-consolidation transaction snapshot",
-			"order_id", orderID,
-			"transaction_id", tx.ID,
-			"role", role,
-			"error", err)
-	}
+	return c.storage.SaveTransactionSnapshot(snapshotFromHandlerData(c.runID, data, true))
 }
 
 // ConsolidateTransactions merges multiple transactions into one
@@ -155,7 +149,9 @@ func (c *Consolidator) ConsolidateTransactions(
 		if orderID == "" && order != nil {
 			orderID = order.GetID()
 		}
-		c.saveConsolidationSnapshot(orderID, primary, storage.SnapshotRoleConsolidatedPrimary)
+		if err := c.saveConsolidationSnapshot(orderID, primary, storage.SnapshotRoleConsolidatedPrimary); err != nil {
+			return nil, fmt.Errorf("%w: save snapshot of transaction %s for undo, nothing was written: %w", handlers.ErrPreMergeSnapshot, primary.ID, err)
+		}
 	}
 
 	// Update primary transaction
@@ -249,6 +245,7 @@ func (c *Consolidator) updatePrimaryTransaction(
 		start := time.Now()
 		updated, err = c.client.Transactions.Update(ctx, primary.ID, params)
 		duration := time.Since(start).Milliseconds()
+		err, _ = clients.WrapRawMonarchAuth(err)
 
 		// Log every attempt so timeout recovery remains auditable.
 		c.logAPICall(order.GetID(), "Transactions.Update", params, updated, err, duration)
@@ -282,6 +279,7 @@ func (c *Consolidator) updatePrimaryTransaction(
 			start := time.Now()
 			tagErr = c.client.Tags.SetTransactionTags(ctx, primary.ID, mergedTagIDs...)
 			duration := time.Since(start).Milliseconds()
+			tagErr, _ = clients.WrapRawMonarchAuth(tagErr)
 			c.logAPICall(order.GetID(), "Tags.SetTransactionTags", map[string]any{
 				"transaction_id": primary.ID,
 				"tag_ids":        mergedTagIDs,
@@ -343,6 +341,7 @@ func (c *Consolidator) deleteExtraTransactions(
 		start := time.Now()
 		err := c.client.Transactions.Delete(ctx, txn.ID)
 		duration := time.Since(start).Milliseconds()
+		err, _ = clients.WrapRawMonarchAuth(err)
 
 		// Log API call
 		c.logAPICall(order.GetID(), "Transactions.Delete", map[string]string{"transaction_id": txn.ID}, nil, err, duration)
@@ -362,7 +361,13 @@ func (c *Consolidator) deleteExtraTransactions(
 			if orderID == "" && order != nil {
 				orderID = order.GetID()
 			}
-			c.saveConsolidationSnapshot(orderID, txn, storage.SnapshotRoleConsolidatedDeleted)
+			if snapErr := c.saveConsolidationSnapshot(orderID, txn, storage.SnapshotRoleConsolidatedDeleted); snapErr != nil {
+				c.logger.Warn("Failed to save post-delete consolidation transaction snapshot",
+					"order_id", orderID,
+					"transaction_id", txn.ID,
+					"role", storage.SnapshotRoleConsolidatedDeleted,
+					"error", snapErr)
+			}
 		}
 
 		c.logger.Info("Deleted extra transaction", "transaction_id", txn.ID)

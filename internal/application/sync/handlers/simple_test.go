@@ -86,6 +86,7 @@ type simpleTestMonarch struct {
 	tagsByTxnID       map[string][]string
 	getSplitsErr      error
 	setTagsErr        error
+	updateErr         error
 	err               error
 }
 
@@ -99,6 +100,9 @@ func (m *simpleTestMonarch) UpdateTransaction(ctx context.Context, id string, pa
 	m.lastUpdateID = id
 	m.lastUpdateParams = params
 	m.updateCalls = append(m.updateCalls, simpleUpdateCall{id: id, params: params})
+	if m.updateErr != nil {
+		return m.updateErr
+	}
 	return m.err
 }
 

@@ -47,6 +47,19 @@ func TestMergeCharges_ReturnsConsolidatorError(t *testing.T) {
 	assert.False(t, errors.As(err, &unfinished), "with no transactions there is no merge to record")
 }
 
+func TestMergeCharges_PreMergeSnapshotErrorNotWrappedAsUnfinishedMerge(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	failure := errors.Join(ErrPreMergeSnapshot, errors.New("disk full"))
+
+	merged, err := mergeCharges(context.Background(), &mockConsolidator{err: failure}, txns, order, false)
+
+	assert.ErrorIs(t, err, ErrPreMergeSnapshot)
+	assert.Nil(t, merged)
+	var unfinished *UnfinishedMergeError
+	assert.False(t, errors.As(err, &unfinished), "pre-write snapshot failure must not record an unfinished merge")
+}
+
 // Review (#217): the merge's update landed (the merged transaction carries its
 // note) but the amount was changed since, while recorded leftovers are still
 // in Monarch, counted twice. Matching afresh could leave them behind and

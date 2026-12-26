@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -33,24 +35,19 @@ type recoveredSplit struct {
 // to another one. Otherwise both are nil and the order is processed as usual.
 //
 // Amazon and Walmart orders can span several transactions, which one logged
-// split cannot restore, so they are left out. The exception is an order whose
-// stored record keeps an unfinished merge with nothing left to delete: its
-// charges are merged into one transaction, and only a split of that one is
-// looked for. Leftovers are deleted before a split is sent, so a split that
-// reported an error leaves such a record.
+// split cannot restore, so multi-snapshot orders are left out. Two cases are
+// allowed:
+//   - An unfinished merge with nothing left to delete: its charges are merged
+//     into one transaction, and only a split of that one is looked for.
+//     Leftovers are deleted before a split is sent, so a split that reported
+//     an error leaves such a record.
+//   - A single-transaction order with no unfinished merge and exactly one
+//     active matched snapshot. For Walmart, recovery only finalizes when
+//     GetRefundCharges is empty; orders with refund charges hold the split
+//     transaction rather than marking success and skipping inline refunds.
 func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Order, stored *storage.ProcessingRecord, usedTransactionIDs map[string]bool) (*recoveredSplit, *monarch.Transaction, error) {
 	if o.reconciliationClient == nil {
 		return nil, nil, nil
-	}
-	onlyMerged := ""
-	_, amazon := handlers.AsAmazonOrder(order)
-	_, walmart := handlers.AsWalmartOrder(order)
-	if amazon || walmart {
-		merge := storedUnfinishedMerge(stored)
-		if merge == nil || len(merge.UndeletedTransactionIDs) > 0 {
-			return nil, nil, nil
-		}
-		onlyMerged = merge.ConsolidatedTransactionID
 	}
 	snapshots, err := o.storage.GetTransactionSnapshots(order.GetID())
 	if err != nil {
@@ -58,6 +55,21 @@ func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Ord
 	}
 	if len(snapshots) == 0 {
 		return nil, nil, nil
+	}
+	onlyMerged := ""
+	_, amazon := handlers.AsAmazonOrder(order)
+	walmartOrder, walmart := handlers.AsWalmartOrder(order)
+	var merge *storage.MultiDeliveryInfo
+	if amazon || walmart {
+		merge = storedUnfinishedMerge(stored)
+		if merge != nil {
+			if len(merge.UndeletedTransactionIDs) > 0 {
+				return nil, nil, nil
+			}
+			onlyMerged = merge.ConsolidatedTransactionID
+		} else if len(snapshots) != 1 || snapshots[0].Role != storage.SnapshotRoleMatched {
+			return nil, nil, nil
+		}
 	}
 	calls, err := o.storage.GetAPICallsByOrderID(order.GetID())
 	if err != nil {
@@ -104,6 +116,21 @@ func (o *Orchestrator) findStartedSplit(ctx context.Context, order providers.Ord
 		if !usedTransactionIDs[transaction.ID] || o.skippedSplits[transaction.ID] {
 			for _, split := range started {
 				if cachedSplitsMatch(split.splits, live) {
+					if walmart && merge == nil {
+						refunds, refundErr := walmartOrder.GetRefundCharges()
+						if refundErr != nil && !errors.Is(refundErr, walmartprovider.ErrPaymentPending) {
+							return nil, nil, fmt.Errorf("check Walmart refund charges for split recovery: %w", refundErr)
+						}
+						if len(refunds) > 0 {
+							if o.logger != nil {
+								o.logger.Info("Holding single-transaction Walmart split instead of finalizing because order has refund charges",
+									"order_id", order.GetID(),
+									"transaction_id", transaction.ID,
+									"refund_count", len(refunds))
+							}
+							return nil, transaction, nil
+						}
+					}
 					return &recoveredSplit{startedSplit: split, snapshotTxnID: snapshot.TransactionID, transaction: transaction}, nil, nil
 				}
 			}

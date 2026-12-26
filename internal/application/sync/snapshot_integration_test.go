@@ -90,6 +90,9 @@ type integTxService struct {
 func (s *integTxService) Query() monarch.TransactionQueryBuilder {
 	list := make([]*monarch.Transaction, 0, len(s.txns))
 	for _, tx := range s.txns {
+		if tx != nil && tx.IsSplitTransaction {
+			continue
+		}
 		list = append(list, tx)
 	}
 	return &integQueryBuilder{txns: list}
@@ -156,6 +159,9 @@ func (s *integTxService) GetSplits(_ context.Context, id string) ([]*monarch.Tra
 }
 func (s *integTxService) UpdateSplits(_ context.Context, id string, splits []*monarch.TransactionSplit) error {
 	s.calls = append(s.calls, "update_splits:"+id)
+	for _, old := range s.splits[id] {
+		delete(s.txns, old.ID)
+	}
 	if len(splits) == 0 {
 		delete(s.splits, id)
 		return nil
@@ -165,6 +171,14 @@ func (s *integTxService) UpdateSplits(_ context.Context, id string, splits []*mo
 		cp := *sp
 		cp.ID = id + "-sp-" + string(rune('1'+i))
 		copied[i] = &cp
+		if s.txns != nil {
+			s.txns[cp.ID] = &monarch.Transaction{
+				ID:                 cp.ID,
+				Amount:             cp.Amount,
+				Notes:              cp.Notes,
+				IsSplitTransaction: true,
+			}
+		}
 	}
 	s.splits[id] = copied
 	return nil

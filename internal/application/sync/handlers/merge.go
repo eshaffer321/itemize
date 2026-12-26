@@ -58,6 +58,10 @@ func mergeNoteCharges(note string) ([]float64, bool) {
 	return amounts, true
 }
 
+// ErrPreMergeSnapshot marks a failure to persist the pre-update
+// consolidated_primary snapshot before any Monarch write occurs.
+var ErrPreMergeSnapshot = errors.New("pre-merge snapshot failed")
+
 // UnfinishedMerge is a merge of an order's charges that a sync did not see
 // through to the order's split. Merged is the transaction that carries Total
 // once the merge reaches Monarch, and Undeleted are the charges merged into it
@@ -125,7 +129,7 @@ func mergeCharges(ctx context.Context, c TransactionConsolidator, txns []*monarc
 	total := math.Abs(order.GetTotal())
 	result, err := c.ConsolidateTransactions(ctx, txns, order, dryRun)
 	if err != nil {
-		if len(txns) == 0 {
+		if len(txns) == 0 || errors.Is(err, ErrPreMergeSnapshot) {
 			return nil, err
 		}
 		// The update of the first transaction may have reached Monarch even
