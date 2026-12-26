@@ -126,6 +126,7 @@ Configure whichever stores you shop at (full walkthroughs in [docs/providers.md]
 
 - **Amazon, Walmart & Costco** (zero Playwright/Node or external CLIs required; uses your installed Chrome/Brave/Edge/Chromium): run `itemize connect amazon -account default`, `itemize connect walmart`, or `itemize connect costco` (Walmart and Costco also support `-paste` on `stdin`; [Amazon setup](docs/providers.md#amazon) · [Walmart setup](docs/providers.md#walmart) · [Costco setup](docs/providers.md#costco)).
 - **Target** (no extra dependencies): sign in inside an Incognito window, copy the `history` request on `target.com/orders` as cURL, and run `pbpaste | itemize target set-session -account default` ([details](docs/providers.md#target)).
+- **Home Depot** (no extra dependencies): sign in and export cookies to `~/.homedepot-api/cookies.json` (or set `HOMEDEPOT_COOKIE_FILE` / `providers.homedepot.cookie_file`; [details](docs/providers.md#home-depot)).
 
 ### 3. Verify, preview, and sync
 
@@ -189,7 +190,7 @@ Create an optional `~/.itemize/config.yaml` (or `./config.yaml` in your working 
 
 | Guide | Contents |
 | :--- | :--- |
-| [Retailer Setup](docs/providers.md) | Step-by-step login setup for Amazon, Target, Costco, and Walmart, multi-account usage, and credential paths |
+| [Retailer Setup](docs/providers.md) | Step-by-step login setup for Amazon, Target, Costco, Walmart, and Home Depot, multi-account usage, and credential paths |
 | [Configuration & CLI Reference](docs/configuration.md) | `config.yaml` schema, [CLI flags](docs/configuration.md#cli-reference), [environment variables](docs/configuration.md#environment-variables), [transaction owners](docs/configuration.md#transaction-owners), and [API server](docs/configuration.md#api-server) |
 | [Categorization Feedback & Cache](docs/categorization-feedback.md) | Managing `itemize cache`, interactive review (`-interactive` / `-review-low`), and `itemize learn` |
 | [Troubleshooting](docs/troubleshooting.md) | `itemize doctor`, `itemize unmatched` queue & retry commands, matching tolerances (`±$0.01` / `±5 days`), `-force` deduplication, and cron setup |

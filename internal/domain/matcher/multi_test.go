@@ -177,6 +177,45 @@ func TestMatcher_FindMultipleMatches(t *testing.T) {
 		assert.Len(t, result.Matches, 2)
 	})
 
+	t.Run("error - cumulative +$0.01 drift exceeds tolerance", func(t *testing.T) {
+		order := &mockOrder{
+			id:    "ORDER223",
+			date:  baseDate,
+			total: 126.98,
+		}
+
+		// Each charge is +$0.01 off (individually accepted via float64 epsilon),
+		// but the cumulative $0.02 drift must be rejected by validateMultiMatchSum.
+		transactions := []*monarch.Transaction{
+			{ID: "txn1", Amount: -118.68, Date: monarch.Date{Time: baseDate}},
+			{ID: "txn2", Amount: -8.32, Date: monarch.Date{Time: baseDate}},
+		}
+
+		result, err := matcher.FindMultipleMatches(order, transactions, make(map[string]bool), []float64{118.67, 8.31})
+		require.Error(t, err)
+		assert.Nil(t, result)
+		assert.Contains(t, err.Error(), "matched sum")
+	})
+
+	t.Run("error - cumulative -$0.01 drift exceeds tolerance", func(t *testing.T) {
+		order := &mockOrder{
+			id:    "ORDER224",
+			date:  baseDate,
+			total: 126.98,
+		}
+
+		// Mirror case: each charge is -$0.01 off, cumulative $0.02 under.
+		transactions := []*monarch.Transaction{
+			{ID: "txn1", Amount: -118.66, Date: monarch.Date{Time: baseDate}},
+			{ID: "txn2", Amount: -8.30, Date: monarch.Date{Time: baseDate}},
+		}
+
+		result, err := matcher.FindMultipleMatches(order, transactions, make(map[string]bool), []float64{118.67, 8.31})
+		require.Error(t, err)
+		assert.Nil(t, result)
+		assert.Contains(t, err.Error(), "matched sum")
+	})
+
 	t.Run("matches within date tolerance", func(t *testing.T) {
 		order := &mockOrder{
 			id:    "ORDER333",

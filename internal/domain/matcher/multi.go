@@ -156,7 +156,8 @@ func (m *Matcher) findBestMatchForAmount(
 			continue
 		}
 
-		// Score based on date closeness (amount is already exact)
+		// The amount tolerance above only gates candidates. Among those that pass,
+		// the nearest date wins.
 		score := dateDiff
 
 		if score < bestScore {

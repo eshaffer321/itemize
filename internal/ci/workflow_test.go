@@ -17,6 +17,7 @@ type workflow struct {
 }
 
 type job struct {
+	Uses        string            `yaml:"uses"`
 	Permissions map[string]string `yaml:"permissions"`
 	Steps       []step            `yaml:"steps"`
 }
@@ -368,9 +369,23 @@ func TestReleaseSupplyChainConfigured(t *testing.T) {
 func TestWorkflowActionsPinnedToCommitSHAs(t *testing.T) {
 	root := repoRoot(t)
 	shaRe := regexp.MustCompile(`@[0-9a-f]{40}$`)
+	workflowDir := filepath.Join(root, ".github", "workflows")
 
-	for _, name := range []string{"ci.yml", "release.yml"} {
-		data, err := os.ReadFile(filepath.Join(root, ".github", "workflows", name))
+	var paths []string
+	for _, pattern := range []string{"*.yml", "*.yaml"} {
+		matches, err := filepath.Glob(filepath.Join(workflowDir, pattern))
+		if err != nil {
+			t.Fatalf("glob %s: %v", pattern, err)
+		}
+		paths = append(paths, matches...)
+	}
+	if len(paths) == 0 {
+		t.Fatalf("no workflow files found in %s", workflowDir)
+	}
+
+	for _, path := range paths {
+		name := filepath.Base(path)
+		data, err := os.ReadFile(path)
 		if err != nil {
 			t.Fatalf("read %s: %v", name, err)
 		}
@@ -379,8 +394,11 @@ func TestWorkflowActionsPinnedToCommitSHAs(t *testing.T) {
 			t.Fatalf("parse %s: %v", name, err)
 		}
 		for jobName, j := range wf.Jobs {
+			if j.Uses != "" && !strings.HasPrefix(j.Uses, "./") && !shaRe.MatchString(j.Uses) {
+				t.Errorf("%s job %q uses unpinned reusable workflow %q; pin to a 40-char commit SHA", name, jobName, j.Uses)
+			}
 			for i, s := range j.Steps {
-				if s.Uses == "" {
+				if s.Uses == "" || strings.HasPrefix(s.Uses, "./") {
 					continue
 				}
 				if !shaRe.MatchString(s.Uses) {

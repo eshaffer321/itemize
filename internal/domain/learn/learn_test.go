@@ -192,6 +192,15 @@ func TestDetect_Split(t *testing.T) {
 		assert.Empty(t, props)
 		assert.Equal(t, []SkipReason{SkipAmbiguousResplit}, reasons(skips))
 	})
+	t.Run("more splits than recorded", func(t *testing.T) {
+		cur := append(curSplits(), CurrentSplit{CategoryID: "pet", Amount: -2.00, Notes: "Pets:\n- Toy $2.00"})
+		// Mutate a matched split's category so removing len(current) != len(rec.Splits)
+		// would emit a bogus proposal instead of returning SkipUnchanged.
+		cur[1].CategoryID = "pet"
+		props, skips := Detect(splitRec(), &Transaction{HasSplits: true}, cur, cats, Options{})
+		assert.Empty(t, props)
+		assert.Equal(t, []SkipReason{SkipAmbiguousResplit}, reasons(skips))
+	})
 	t.Run("collapsed to unsplit", func(t *testing.T) {
 		_, skips := Detect(splitRec(), &Transaction{HasSplits: false, CategoryID: "pet"}, nil, cats, Options{})
 		assert.Equal(t, []SkipReason{SkipAmbiguousResplit}, reasons(skips))
