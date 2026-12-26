@@ -597,7 +597,7 @@ func TestWalmartHandler_ProcessRefundCharges_MultiCreditSnapshotFailure(t *testi
 			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return errSnap },
 		})
 
-		refunds, _, err := h.processRefundCharges(context.Background(), order, txs, map[string]bool{}, nil, nil, []float64{12.00, 13.00}, refundItems, false)
+		refunds, _, err := h.processRefundCharges(context.Background(), order, txs, map[string]bool{}, nil, nil, []float64{12.00, 13.00}, refundItems, false, false)
 
 		require.ErrorIs(t, err, errSnap)
 		assert.Empty(t, refunds)
@@ -622,7 +622,7 @@ func TestWalmartHandler_ProcessRefundCharges_MultiCreditSnapshotFailure(t *testi
 			},
 		})
 
-		refunds, _, err := h.processRefundCharges(context.Background(), order, txs, map[string]bool{}, nil, nil, []float64{12.00, 13.00}, refundItems, false)
+		refunds, _, err := h.processRefundCharges(context.Background(), order, txs, map[string]bool{}, nil, nil, []float64{12.00, 13.00}, refundItems, false, false)
 
 		require.NoError(t, err)
 		require.Len(t, refunds, 2)
@@ -641,7 +641,7 @@ func TestWalmartHandler_ProcessRefundCharges_MultiCreditSnapshotFailure(t *testi
 			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return errSnap },
 		})
 
-		refunds, splitCredit, err := h.processRefundCharges(context.Background(), order, txs, map[string]bool{}, nil, nil, []float64{12.00, 13.00}, refundItems, false)
+		refunds, splitCredit, err := h.processRefundCharges(context.Background(), order, txs, map[string]bool{}, nil, nil, []float64{12.00, 13.00}, refundItems, false, false)
 
 		require.ErrorIs(t, err, errSnap)
 		assert.Empty(t, refunds)

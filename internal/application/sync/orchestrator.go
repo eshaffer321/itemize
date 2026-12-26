@@ -99,7 +99,7 @@ func (o *Orchestrator) handleResult(
 				o.recordUnmatched(order, opts.Account, opts.Force, result, now)
 				o.recordPending(order, result.SkipReason)
 				if len(result.Refunds) > 0 {
-					if saveErr := o.recordOrderTransactions(order, &storage.ProcessingRecord{}, result); saveErr != nil {
+					if saveErr := o.recordPendingRefundTransactions(order, result); saveErr != nil {
 						wrapped := wrapLedgerSaveError(opts.DryRun, saveErr)
 						report.Outcome = OutcomeError
 						report.Reason = wrapped.Error()

@@ -53,7 +53,7 @@ func (m *Matcher) FindMultipleMatchesWithDates(
 		cost  float64
 	}
 	candidates := make([]*monarch.Transaction, 0)
-	candIdxByTx := make(map[*monarch.Transaction]int)
+	candIdxByTx := make(map[string]int)
 	edges := make([][]chargeEdge, len(amounts))
 
 	for i, amount := range amounts {
@@ -64,8 +64,9 @@ func (m *Matcher) FindMultipleMatchesWithDates(
 		if i < len(chargeDates) {
 			chargeDate = chargeDates[i]
 		}
+		seenForCharge := make(map[string]bool)
 		for _, tx := range transactions {
-			if tx == nil || usedTransactionIDs[tx.ID] || tx.Date.IsZero() {
+			if tx == nil || usedTransactionIDs[tx.ID] || seenForCharge[tx.ID] || tx.Date.IsZero() {
 				continue
 			}
 			if tx.Amount > 0 {
@@ -78,10 +79,11 @@ func (m *Matcher) FindMultipleMatchesWithDates(
 			if !ok {
 				continue
 			}
-			idx, exists := candIdxByTx[tx]
+			seenForCharge[tx.ID] = true
+			idx, exists := candIdxByTx[tx.ID]
 			if !exists {
 				idx = len(candidates)
-				candIdxByTx[tx] = idx
+				candIdxByTx[tx.ID] = idx
 				candidates = append(candidates, tx)
 			}
 			edges[i] = append(edges[i], chargeEdge{txIdx: idx, cost: dateDiff})
