@@ -10,6 +10,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/application/undo"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
@@ -1464,6 +1465,167 @@ func TestRun_WalmartMixedOrder_PendingRefundBecomesRefundOnlyOnRun2(t *testing.T
 		}
 		require.Len(t, active, 1)
 		assert.Equal(t, "matched", active[0].Role)
+	})
+}
+
+type failingRetargetStorage struct {
+	*storage.Storage
+	err error
+}
+
+func (f *failingRetargetStorage) RetargetOrderTransaction(string, *storage.OrderTransaction) error {
+	return f.err
+}
+
+func TestRun_WalmartMixedOrder_PendingRefundPersistsReview(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+	llmResp := `{"categorizations":[` +
+		`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+		`{"item_name":"Mystery Item","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+
+	newEnv := func(t *testing.T, orderID string, repo storage.Repository, store *storage.Storage) (*Orchestrator, *integTxService) {
+		t.Helper()
+		logger := reconciliationTestLogger()
+		cats := []*monarch.TransactionCategory{
+			{ID: "cat-uncat", Name: "Uncategorized", Group: &monarch.CategoryGroup{Type: "expense"}},
+			{ID: "cat-home", Name: "Home", Group: &monarch.CategoryGroup{Type: "expense"}},
+			{ID: "cat-groc", Name: "Groceries", Group: &monarch.CategoryGroup{Type: "expense"}},
+		}
+		txns := map[string]*monarch.Transaction{
+			"TXN-REF": {
+				ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00, Pending: false,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		txSvc := &integTxService{categories: cats, splits: map[string][]*monarch.TransactionSplit{}, txns: txns}
+		order := newTestWalmartOrder(
+			orderID,
+			orderDate,
+			50.00,
+			[]float64{50.00, -15.00},
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+			[]walmartclient.OrderItem{
+				walmartFixtureItem("i2", "Kettle", 10.00, "ret-1"),
+				walmartFixtureItem("i3", "Mystery Item", 5.00, "ret-1"),
+			},
+		)
+		catCache := clients.NewStorageCache(store, logger)
+		orch := NewOrchestrator(
+			&integProvider{name: "walmart", display: "Walmart", orders: []providers.Order{order}},
+			&clients.Clients{
+				Monarch:     &monarch.Client{Transactions: txSvc},
+				Categorizer: newTestCategorizer(&stubLLMChat{response: llmResp}, catCache, "test-model"),
+			},
+			repo,
+			logger,
+		)
+		orch.now = func() time.Time { return now }
+		return orch, txSvc
+	}
+
+	editReviewer := func(t *testing.T, store *storage.Storage) handlers.ReviewFunc {
+		t.Helper()
+		return func(_ context.Context, req handlers.ReviewRequest) (handlers.ReviewDecision, error) {
+			require.Equal(t, handlers.ReviewKindRefund, req.Kind)
+			// Confirm SplitOrder already cached non-NeedsReview LLM guesses before review.
+			preKettle, err := store.PeekCachedCategory("kettle")
+			require.NoError(t, err)
+			require.NotNil(t, preKettle)
+			assert.Equal(t, storage.CacheSourceLLM, preKettle.Source)
+			preMystery, err := store.PeekCachedCategory("mystery item")
+			require.NoError(t, err)
+			require.NotNil(t, preMystery)
+			assert.Equal(t, storage.CacheSourceLLM, preMystery.Source)
+
+			edited := append([]categorizer.ItemCategorization(nil), req.Result.Categorizations...)
+			require.Len(t, edited, 2)
+			saveByIdx := make(map[int]bool, len(edited))
+			for i := range edited {
+				edited[i].CategoryID = "cat-groc"
+				edited[i].CategoryName = "Groceries"
+				saveByIdx[i] = edited[i].ItemName == "Kettle"
+			}
+			return handlers.ReviewDecision{
+				Action:          handlers.ReviewApprove,
+				Categorizations: edited,
+				SaveByIndex:     saveByIdx,
+			}, nil
+		}
+	}
+
+	t.Run("dry-run persists overrides and evicts rejected LLM guesses", func(t *testing.T) {
+		testenv.Isolate(t)
+		store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize_dry_review.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		orch, txSvc := newEnv(t, "WM-MIXED-DRY-REVIEW", store, store)
+		res, err := orch.Run(context.Background(), Options{
+			LookbackDays: 14,
+			DryRun:       true,
+			Reviewer:     editReviewer(t, store),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 0, res.ErrorCount)
+		assert.Equal(t, 1, res.SkippedCount)
+
+		// Dry-run isolation invariants remain intact.
+		assert.Empty(t, txSvc.calls, "dry-run must never write to Monarch")
+		assert.False(t, store.IsProcessed("WM-MIXED-DRY-REVIEW"))
+		unmatched, err := store.GetUnmatchedOrder("WM-MIXED-DRY-REVIEW")
+		require.NoError(t, err)
+		assert.Nil(t, unmatched, "dry-run must never write unmatched_orders")
+		orderTxns, err := store.GetOrderTransactions("WM-MIXED-DRY-REVIEW")
+		require.NoError(t, err)
+		assert.Empty(t, orderTxns, "dry-run must never record order_transactions")
+		snaps, err := store.GetTransactionSnapshots("WM-MIXED-DRY-REVIEW")
+		require.NoError(t, err)
+		assert.Empty(t, snaps, "dry-run must never record snapshots")
+
+		// Review outcome persisted overrides and evicted rejected LLM guesses.
+		kettle, err := store.PeekCachedCategory("kettle")
+		require.NoError(t, err)
+		require.NotNil(t, kettle)
+		assert.Equal(t, categorizer.SourceUser, kettle.Source)
+		assert.Equal(t, "cat-groc", kettle.CategoryID)
+
+		mystery, err := store.PeekCachedCategory("mystery item")
+		require.NoError(t, err)
+		assert.Nil(t, mystery, "rejected fresh LLM guess must be evicted even during -dry-run")
+	})
+
+	t.Run("live run persists review even when recordPendingRefundTransactions fails", func(t *testing.T) {
+		testenv.Isolate(t)
+		store, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize_live_review_err.db"))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+
+		retargetErr := errors.New("sqlite retarget failed")
+		repo := &failingRetargetStorage{Storage: store, err: retargetErr}
+		orch, txSvc := newEnv(t, "WM-MIXED-LIVE-REVIEW-ERR", repo, store)
+
+		res, err := orch.Run(context.Background(), Options{
+			LookbackDays: 14,
+			Reviewer:     editReviewer(t, store),
+		})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ErrorCount)
+		require.Len(t, res.Errors, 1)
+		assert.ErrorIs(t, res.Errors[0], retargetErr)
+		assert.NotEmpty(t, txSvc.calls, "refund write already ran on Monarch")
+
+		// Review outcome must still be persisted because the Monarch refund write succeeded.
+		kettle, err := store.PeekCachedCategory("kettle")
+		require.NoError(t, err)
+		require.NotNil(t, kettle)
+		assert.Equal(t, categorizer.SourceUser, kettle.Source)
+		assert.Equal(t, "cat-groc", kettle.CategoryID)
+
+		mystery, err := store.PeekCachedCategory("mystery item")
+		require.NoError(t, err)
+		assert.Nil(t, mystery, "rejected fresh LLM guess must be evicted even if recording refund row fails")
 	})
 }
 
