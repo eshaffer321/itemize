@@ -1,6 +1,7 @@
 import type { Component } from "solid-js";
 import { HealthView } from "./HealthView";
 import { CacheView } from "./views/cache/CacheView";
+import { ConnectView } from "./views/connect/ConnectView";
 import { OrderDetailView } from "./views/orders/OrderDetailView";
 import { OrdersView } from "./views/orders/OrdersView";
 import { SyncView } from "./views/sync/SyncView";
@@ -50,5 +51,11 @@ export const routes: readonly RouteEntry[] = [
     label: "Cache",
     nav: true,
     component: CacheView,
+  },
+  {
+    path: "/connect",
+    label: "Connect",
+    nav: true,
+    component: ConnectView,
   },
 ];
