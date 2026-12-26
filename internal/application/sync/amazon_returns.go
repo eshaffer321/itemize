@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -135,12 +136,21 @@ func (o *Orchestrator) processAmazonReturns(
 			continue
 		}
 		if processed.Processed {
-			result.RefundProcessedCount++
-			o.recordSuccessWithResult(refund, processed.Transaction, processed.Splits, opts.DryRun, processed)
+			saveErr := o.recordSuccessWithResult(refund, processed.Transaction, processed.Splits, opts.DryRun, processed)
 			o.warnLeftBehind(opts.DryRun, claims.settle(used, true, false, refund.GetID()), refund.GetID())
 			o.persistReview(processed.Review)
 			refundReport := buildOrderReportFromHandlerResult(refund, processed, categoryNameLookup(monarchCategories))
 			refundReport.OrderID = record.OrderID
+			if saveErr != nil {
+				wrapped := wrapLedgerSaveError(opts.DryRun, saveErr)
+				result.ErrorCount++
+				result.Errors = append(result.Errors, fmt.Errorf("amazon refund %s (rma %s): %w", record.OrderID, record.RMAID, wrapped))
+				refundReport.Outcome = OutcomeError
+				refundReport.Reason = wrapped.Error()
+				o.recordOrderReport(result, opts, refundReport)
+				continue
+			}
+			result.RefundProcessedCount++
 			refundReport.Outcome = OutcomeRefund
 			o.recordOrderReport(result, opts, refundReport)
 		}
@@ -237,6 +247,7 @@ func (o *Orchestrator) processAmazonRefundGroup(
 	if result != nil && result.ReviewThreshold > 0 {
 		threshold = result.ReviewThreshold
 	}
+	var saveErrs []error
 	for i, refund := range refunds {
 		// Record each authoritative return as complete for deduplication, but do
 		// not persist an individual Monarch transaction association: Amazon and
@@ -247,7 +258,9 @@ func (o *Orchestrator) processAmazonRefundGroup(
 		if groupMetaJSON != "" {
 			auditResult.MatchDiagnosticsJSON = groupMetaJSON
 		}
-		o.recordSuccessWithResult(refund, nil, processed[i].Splits, opts.DryRun, &auditResult)
+		if saveErr := o.recordSuccessWithResult(refund, nil, processed[i].Splits, opts.DryRun, &auditResult); saveErr != nil {
+			saveErrs = append(saveErrs, fmt.Errorf("%s: %w", refund.GetID(), saveErr))
+		}
 		if len(records[i].Items) > 0 {
 			groupItems = append(groupItems, records[i].Items[0].Name)
 		}
@@ -290,12 +303,21 @@ func (o *Orchestrator) processAmazonRefundGroup(
 			GroupItems:              groupItems,
 			ReviewThreshold:         threshold,
 		}
+		if len(saveErrs) > 0 {
+			wrapped := wrapLedgerSaveError(opts.DryRun, errors.Join(saveErrs...))
+			result.ErrorCount++
+			result.Errors = append(result.Errors, fmt.Errorf("amazon refund group %s: %w", groupKey, wrapped))
+			groupReport.Outcome = OutcomeError
+			groupReport.Reason = singleLineError(wrapped)
+		}
 		result.OrderReports = append(result.OrderReports, groupReport)
 		if opts.OrderCallback != nil {
 			opts.OrderCallback(groupReport)
 		}
 	}
-	result.RefundProcessedCount += len(processed)
+	if len(saveErrs) == 0 {
+		result.RefundProcessedCount += len(processed)
+	}
 }
 
 func returnFallsWithinLookback(record amazonprovider.ReturnRecord, lookbackDays int, now time.Time) bool {

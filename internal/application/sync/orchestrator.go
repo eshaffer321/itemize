@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
@@ -34,7 +35,11 @@ func (o *Orchestrator) handleResult(
 			// Walmart order whose refund subsequently failed). Persist the
 			// committed purchase so dedup and `itemize undo` stay accurate,
 			// while still returning err so the run fails loudly.
-			o.persistCommittedResult(order, result, opts, now)
+			if saveErr := o.persistCommittedResult(order, result, opts, now); saveErr != nil {
+				err = errors.Join(err, wrapLedgerSaveError(opts.DryRun, saveErr))
+				report.Reason = singleLineError(err)
+				return false, false, &report, err
+			}
 			return true, false, &report, err
 		}
 		if !opts.DryRun {
@@ -103,9 +108,25 @@ func (o *Orchestrator) handleResult(
 		return false, false, &report, fmt.Errorf("skipped: %s", result.SkipReason)
 	}
 	if result.Processed {
-		o.persistCommittedResult(order, result, opts, now)
+		if saveErr := o.persistCommittedResult(order, result, opts, now); saveErr != nil {
+			wrapped := wrapLedgerSaveError(opts.DryRun, saveErr)
+			report.Outcome = OutcomeError
+			report.Reason = wrapped.Error()
+			return false, false, &report, wrapped
+		}
 	}
 	return result.Processed, result.Skipped, &report, nil
+}
+
+func wrapLedgerSaveError(dryRun bool, err error) error {
+	if dryRun {
+		return fmt.Errorf("record dry-run result: %w", err)
+	}
+	return fmt.Errorf("monarch updated, but %w", err)
+}
+
+func singleLineError(err error) string {
+	return strings.ReplaceAll(err.Error(), "\n", "; ")
 }
 
 func (o *Orchestrator) persistCommittedResult(
@@ -113,10 +134,10 @@ func (o *Orchestrator) persistCommittedResult(
 	result *handlers.ProcessResult,
 	opts Options,
 	now time.Time,
-) {
+) error {
 	// Pass the full result to capture audit trail data (category, notes, transaction, etc.)
-	saved := o.recordSuccessWithResult(order, result.Transaction, result.Splits, opts.DryRun, result)
-	if saved && !opts.DryRun {
+	saveErr := o.recordSuccessWithResult(order, result.Transaction, result.Splits, opts.DryRun, result)
+	if saveErr == nil && !opts.DryRun {
 		txID := ""
 		if result.Transaction != nil {
 			txID = result.Transaction.ID
@@ -128,6 +149,7 @@ func (o *Orchestrator) persistCommittedResult(
 	for _, refund := range result.Refunds {
 		o.persistReview(refund.Review)
 	}
+	return saveErr
 }
 
 // processOrderWithReport processes a single order, matching it to a transaction

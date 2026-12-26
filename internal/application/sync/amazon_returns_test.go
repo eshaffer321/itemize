@@ -289,7 +289,15 @@ func TestProcessAmazonReturnsReleasesEarlierCreditOnlyWhenSaved(t *testing.T) {
 		}
 		result := &Result{}
 		orchestrator.processAmazonReturns(context.Background(), records, transactions, claims, []categorizer.Category{{ID: "kid-needs", Name: "Kid Needs"}}, nil, Options{LookbackDays: 14, Force: true}, now, result)
-		require.Equal(t, tt.count, result.RefundProcessedCount)
+		if tt.saveErr != nil {
+			require.Equal(t, 0, result.RefundProcessedCount)
+			require.Equal(t, 1, result.ErrorCount)
+			require.Len(t, result.OrderReports, 1)
+			assert.Equal(t, OutcomeError, result.OrderReports[0].Outcome)
+		} else {
+			require.Equal(t, tt.count, result.RefundProcessedCount)
+			assert.Equal(t, 0, result.ErrorCount)
+		}
 		used := claims.usedFor()
 		for _, id := range []string{"1", "2"}[:tt.count] {
 			assert.Equal(t, tt.saveErr != nil, used["earlier-"+id])
