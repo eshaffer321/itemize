@@ -136,6 +136,52 @@ func TestDetect_Split(t *testing.T) {
 		props, _ := Detect(splitRec(), &Transaction{HasSplits: true}, cur, cats, Options{})
 		assert.Len(t, props, 1)
 	})
+	t.Run("one-cent IEEE-754 float precision boundary in split matching", func(t *testing.T) {
+		// math.Abs(103.27-103.28) == 0.010000000000005116 > 0.01 in float64.
+		rec := Record{
+			OrderID: "o-ieee754", Provider: "amazon", ProcessedAt: t0,
+			Splits: []RecordSplit{
+				{CategoryID: "groc", Amount: -10.00, Notes: "Groceries:\n- Apples $10.00"},
+				{CategoryID: "home", Amount: -103.27, Notes: "Home:\n- Vacuum $103.27"},
+			},
+		}
+
+		// $0.01 above recorded amount should still match and propose the category change.
+		curOver1c := []CurrentSplit{
+			{CategoryID: "groc", Amount: -10.00, Notes: "Groceries:\n- Apples $10.00"},
+			{CategoryID: "pet", Amount: -103.28, Notes: "Home:\n- Vacuum $103.27"},
+		}
+		props, skips := Detect(rec, &Transaction{HasSplits: true}, curOver1c, cats, Options{})
+		assert.Empty(t, skips)
+		require.Len(t, props, 1)
+		assert.Equal(t, "vacuum", props[0].CacheKey)
+		assert.Equal(t, "pet", props[0].NewCategoryID)
+
+		// $0.01 below recorded amount (103.28 recorded vs 103.27 current) also matches.
+		recHigher := rec
+		recHigher.Splits = []RecordSplit{
+			rec.Splits[0],
+			{CategoryID: "home", Amount: -103.28, Notes: "Home:\n- Vacuum $103.27"},
+		}
+		curUnder1c := []CurrentSplit{
+			{CategoryID: "groc", Amount: -10.00, Notes: "Groceries:\n- Apples $10.00"},
+			{CategoryID: "pet", Amount: -103.27, Notes: "Home:\n- Vacuum $103.27"},
+		}
+		props, skips = Detect(recHigher, &Transaction{HasSplits: true}, curUnder1c, cats, Options{})
+		assert.Empty(t, skips)
+		require.Len(t, props, 1)
+		assert.Equal(t, "vacuum", props[0].CacheKey)
+		assert.Equal(t, "pet", props[0].NewCategoryID)
+
+		// $0.02 off must still be rejected as ambiguous_resplit.
+		curOver2c := []CurrentSplit{
+			{CategoryID: "groc", Amount: -10.00, Notes: "Groceries:\n- Apples $10.00"},
+			{CategoryID: "pet", Amount: -103.29, Notes: "Home:\n- Vacuum $103.27"},
+		}
+		props, skips = Detect(rec, &Transaction{HasSplits: true}, curOver2c, cats, Options{})
+		assert.Empty(t, props)
+		assert.Equal(t, []SkipReason{SkipAmbiguousResplit}, reasons(skips))
+	})
 	t.Run("unchanged", func(t *testing.T) {
 		props, skips := Detect(splitRec(), &Transaction{HasSplits: true}, curSplits(), cats, Options{})
 		assert.Empty(t, props)

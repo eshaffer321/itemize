@@ -94,8 +94,6 @@ func (m *Matcher) FindMatch(
 		amountDiff := math.Abs(orderAmount - txAmount)
 
 		// Require exact match within tolerance
-		// Add small epsilon to handle floating point precision issues
-		const epsilon = 0.0000001
 		if amountDiff > m.config.AmountTolerance+epsilon {
 			continue
 		}
@@ -143,7 +141,6 @@ func (m *Matcher) FindUniqueMatch(
 	bestAmountDiff := math.Inf(1)
 	bestDateDiff := math.Inf(1)
 	bestCount := 0
-	const epsilon = 0.0000001
 
 	for _, tx := range transactions {
 		if tx == nil || usedTransactionIDs[tx.ID] || tx.Date.IsZero() {
