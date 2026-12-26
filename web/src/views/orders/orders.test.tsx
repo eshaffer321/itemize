@@ -534,6 +534,119 @@ describe("OrdersView", () => {
     });
   });
 
+  it("syncs visible Order ID input on dropdown changes and preserves applied search on pagination", async () => {
+    const requestedUrls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requestedUrls.push(url);
+        if (url === "/api/stats") return Promise.resolve(jsonResponse(sampleStats));
+        if (url.startsWith("/api/orders?")) {
+          const qs = new URLSearchParams(url.slice("/api/orders?".length));
+          if (qs.get("search") === "WM-1001") {
+            return Promise.resolve(
+              jsonResponse({
+                orders: [sampleWalmartOrder],
+                total_count: 1,
+                limit: 25,
+                offset: 0,
+              } satisfies OrderListResponse),
+            );
+          }
+          if (qs.get("status") === "success" && qs.get("search") === "NEW-9") {
+            return Promise.resolve(
+              jsonResponse({
+                orders: [sampleCostcoOrder],
+                total_count: 30,
+                limit: 25,
+                offset: Number(qs.get("offset") ?? "0"),
+              } satisfies OrderListResponse),
+            );
+          }
+          return Promise.resolve(jsonResponse(sampleOrdersPage1));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+    });
+
+    // Apply search WM-1001 via submit.
+    const searchInput = container.querySelector("#orders-search") as HTMLInputElement;
+    searchInput.value = "WM-1001";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    (searchInput.closest("form") as HTMLFormElement).dispatchEvent(
+      new Event("submit", { bubbles: true, cancelable: true }),
+    );
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Showing 1–1 of 1 orders");
+    });
+
+    // Clearing Order ID and changing provider must drop search=WM-1001.
+    requestedUrls.length = 0;
+    searchInput.value = "";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    const providerSelect = container.querySelector("#orders-provider") as HTMLSelectElement;
+    providerSelect.value = "walmart";
+    providerSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+    });
+    const clearedUrl = requestedUrls.find((u) => u.startsWith("/api/orders?"));
+    expect(clearedUrl).toContain("provider=walmart");
+    expect(clearedUrl).not.toContain("search=");
+
+    // Typing a new Order ID and changing status must include the visible search term.
+    requestedUrls.length = 0;
+    searchInput.value = "NEW-9";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    const statusSelect = container.querySelector("#orders-status") as HTMLSelectElement;
+    statusSelect.value = "success";
+    statusSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("COSTCO-2002");
+    });
+    const statusUrl = requestedUrls.find((u) => u.startsWith("/api/orders?"));
+    expect(statusUrl).toContain("status=success");
+    expect(statusUrl).toContain("search=NEW-9");
+
+    // Typing an unsubmitted search term and paginating must keep the last applied search.
+    requestedUrls.length = 0;
+    searchInput.value = "UNSUBMITTED";
+    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    const nextBtn = Array.from(container.querySelectorAll("button")).find(
+      (b) => b.textContent === "Next",
+    );
+    nextBtn?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Showing 26–26 of 30 orders");
+    });
+    const pageUrl = requestedUrls.find((u) => u.startsWith("/api/orders?"));
+    expect(pageUrl).toContain("offset=25");
+    expect(pageUrl).toContain("search=NEW-9");
+  });
+
   it("toggles Item Search mode, validates blank queries, and links matched items", async () => {
     const fetchMock = vi.fn((url: string) => {
       if (url === "/api/stats") return Promise.resolve(jsonResponse(sampleStats));
@@ -1840,4 +1953,210 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
     });
     expect(getStoredToken()).toBeNull();
   });
+
+  it.each([
+    {
+      action: "preview",
+      code: ErrCodeOrderAlreadyReverted,
+      message: "already reverted",
+      wantAlert: "Order already reverted: already reverted",
+      nextStatus: "reverted",
+    },
+    {
+      action: "preview",
+      code: ErrCodeOrderNotRevertible,
+      message: "status dry-run is not revertible",
+      wantAlert: "Order not revertible: status dry-run is not revertible",
+      nextStatus: "dry-run",
+    },
+    {
+      action: "apply",
+      code: ErrCodeOrderAlreadyReverted,
+      message: "already reverted",
+      wantAlert: "Order already reverted: already reverted",
+      nextStatus: "reverted",
+    },
+    {
+      action: "apply",
+      code: ErrCodeOrderNotRevertible,
+      message: "status dry-run is not revertible",
+      wantAlert: "Order not revertible: status dry-run is not revertible",
+      nextStatus: "dry-run",
+    },
+  ])(
+    "refreshes order and snapshot state on 409 $code during $action",
+    async ({ action, code, message, wantAlert, nextStatus }) => {
+      let staleServerState = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(
+              jsonResponse({
+                ...sampleOrderDetail,
+                status: staleServerState ? nextStatus : "success",
+              }),
+            );
+          }
+          if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+            return Promise.resolve(jsonResponse(sampleLedgers));
+          }
+          if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(
+              jsonResponse(
+                staleServerState
+                  ? { ...sampleSnapshots, status: nextStatus, revertible: false }
+                  : sampleSnapshots,
+              ),
+            );
+          }
+          if (url === `/api/undo/plan?order_id=${ENCODED_SAMPLE_ORDER_PATH}`) {
+            if (action === "preview") {
+              staleServerState = true;
+              return Promise.resolve(jsonResponse({ code, message }, 409, "Conflict"));
+            }
+            return Promise.resolve(jsonResponse(sampleUndoPlan));
+          }
+          if (url === "/api/undo") {
+            staleServerState = true;
+            return Promise.resolve(jsonResponse({ code, message }, 409, "Conflict"));
+          }
+          throw new Error(`unexpected fetch URL: ${url}`);
+        }),
+      );
+
+      const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+      await vi.waitFor(() => {
+        flush();
+        expect(container.textContent).toContain("Revertible");
+      });
+
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent === "Preview Undo")
+        ?.click();
+      flush();
+
+      if (action === "apply") {
+        await vi.waitFor(() => {
+          flush();
+          expect(container.textContent).toContain("Undo preview");
+        });
+        Array.from(container.querySelectorAll("button"))
+          .find((b) => b.textContent === "Apply Undo")
+          ?.click();
+        flush();
+        Array.from(container.querySelectorAll("button"))
+          .find((b) => b.textContent === "Confirm Undo")
+          ?.click();
+        flush();
+      }
+
+      await vi.waitFor(() => {
+        flush();
+        expect(container.querySelector('[role="alert"]')?.textContent).toContain(wantAlert);
+        expect(container.textContent).not.toContain("Undo preview");
+        expect(container.textContent).toContain("Not revertible");
+        expect(container.querySelector(".detail-title-row")?.textContent).toContain(nextStatus);
+        const previewBtn = Array.from(container.querySelectorAll("button")).find(
+          (b) => b.textContent === "Preview Undo",
+        ) as HTMLButtonElement;
+        expect(previewBtn.disabled).toBe(true);
+      });
+    },
+  );
+
+  it.each([
+    {
+      name: "500 internal error",
+      status: 500,
+      code: "internal_error",
+      message: "order reload failed",
+      wantRole: "alert",
+    },
+    {
+      name: "503 unavailable",
+      status: 503,
+      code: ErrCodeServiceUnavailable,
+      message: "storage busy",
+      wantRole: "status",
+    },
+    {
+      name: "404 not found",
+      status: 404,
+      code: ErrCodeNotFound,
+      message: "order missing after undo",
+      wantRole: "alert",
+    },
+  ])(
+    "keeps Undo applied banner visible when post-undo order refresh returns $name",
+    async ({ status, code, message, wantRole }) => {
+      let undoApplied = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+            if (undoApplied) {
+              return Promise.resolve(jsonResponse({ code, message }, status, "Error"));
+            }
+            return Promise.resolve(jsonResponse(sampleOrderDetail));
+          }
+          if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+            return Promise.resolve(jsonResponse(sampleLedgers));
+          }
+          if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(
+              jsonResponse(
+                undoApplied
+                  ? { ...sampleSnapshots, status: "reverted", revertible: false }
+                  : sampleSnapshots,
+              ),
+            );
+          }
+          if (url === `/api/undo/plan?order_id=${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(jsonResponse(sampleUndoPlan));
+          }
+          if (url === "/api/undo") {
+            undoApplied = true;
+            return Promise.resolve(jsonResponse(sampleUndoApplied));
+          }
+          throw new Error(`unexpected fetch URL: ${url}`);
+        }),
+      );
+
+      const container = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+      await vi.waitFor(() => {
+        flush();
+        expect(container.textContent).toContain("Revertible");
+      });
+
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent === "Preview Undo")
+        ?.click();
+      flush();
+      await vi.waitFor(() => {
+        flush();
+        expect(container.textContent).toContain("Undo preview");
+      });
+
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent === "Apply Undo")
+        ?.click();
+      flush();
+      Array.from(container.querySelectorAll("button"))
+        .find((b) => b.textContent === "Confirm Undo")
+        ?.click();
+      flush();
+
+      await vi.waitFor(() => {
+        flush();
+        expect(container.querySelector("h2")?.textContent).toBe(ENCODED_SAMPLE_ORDER_ID);
+        expect(container.querySelector(".ok-banner")?.textContent).toContain("Undo applied for");
+        expect(container.textContent).toContain("Not revertible");
+        const refreshNotice = Array.from(container.querySelectorAll(`[role="${wantRole}"]`)).find(
+          (el) => el.textContent?.includes("Could not refresh order details:"),
+        );
+        expect(refreshNotice?.textContent).toContain(message);
+      });
+    },
+  );
 });

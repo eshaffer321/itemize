@@ -33,6 +33,7 @@ type LoadResult<T> =
 interface UndoErrorState {
   message: string;
   clearPlan: boolean;
+  refreshState: boolean;
 }
 
 async function fetchSafe<T>(fn: () => Promise<T>): Promise<LoadResult<T>> {
@@ -64,6 +65,7 @@ function mapUndoError(err: unknown): UndoErrorState {
       return {
         message: `Order or undo snapshot not found: ${err.message}`,
         clearPlan: true,
+        refreshState: false,
       };
     }
     if (err.status === 409) {
@@ -72,21 +74,25 @@ function mapUndoError(err: unknown): UndoErrorState {
           return {
             message: `Undo conflict: ${err.message}`,
             clearPlan: false,
+            refreshState: false,
           };
         case ErrCodeOrderAlreadyReverted:
           return {
             message: `Order already reverted: ${err.message}`,
             clearPlan: true,
+            refreshState: true,
           };
         case ErrCodeOrderNotRevertible:
           return {
             message: `Order not revertible: ${err.message}`,
             clearPlan: true,
+            refreshState: true,
           };
         default:
           return {
             message: `Conflict: ${err.message}`,
             clearPlan: false,
+            refreshState: false,
           };
       }
     }
@@ -96,19 +102,22 @@ function mapUndoError(err: unknown): UndoErrorState {
       return {
         message: `${prefix}: ${err.message}. Local API token preserved.`,
         clearPlan: false,
+        refreshState: false,
       };
     }
     if (err.status === 503) {
       return {
         message: `Undo service unavailable: ${err.message}`,
         clearPlan: false,
+        refreshState: false,
       };
     }
-    return { message: err.message, clearPlan: false };
+    return { message: err.message, clearPlan: false, refreshState: false };
   }
   return {
     message: err instanceof Error ? err.message : String(err),
     clearPlan: false,
+    refreshState: false,
   };
 }
 
@@ -161,6 +170,10 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
   const [undoBusy, setUndoBusy] = createSignal<"preview" | "apply" | null>(null);
   const [undoError, setUndoError] = createSignal<string | null>(null);
   const [undoResult, setUndoResult] = createSignal<UndoResponse | null>(null);
+  const [orderRefreshError, setOrderRefreshError] = createSignal<{
+    kind: "not_found" | "unavailable" | "error";
+    message: string;
+  } | null>(null);
   const [authError, setAuthError] = createSignal<ApiError | null>(null);
 
   let disposed = false;
@@ -250,7 +263,12 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
       }
     }
     if (nextOrder.status === "fulfilled") {
-      setRefreshedOrder(nextOrder.value);
+      if (nextOrder.value.kind === "ok" || !orderData()) {
+        setRefreshedOrder(nextOrder.value);
+        setOrderRefreshError(null);
+      } else {
+        setOrderRefreshError(nextOrder.value);
+      }
     }
     if (nextLedgers.status === "fulfilled") {
       setRefreshedLedgers(nextLedgers.value);
@@ -289,6 +307,9 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
       if (mapped.clearPlan) {
         setUndoPlan(null);
       }
+      if (mapped.refreshState) {
+        void refreshAfterUndo(targetOrderId);
+      }
     } finally {
       if (!disposed && seq === undoSeq) {
         setUndoBusy(null);
@@ -326,6 +347,9 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
       setConfirmingUndo(false);
       if (mapped.clearPlan) {
         setUndoPlan(null);
+      }
+      if (mapped.refreshState) {
+        void refreshAfterUndo(targetOrderId);
       }
     } finally {
       if (!disposed && seq === undoSeq) {
@@ -368,6 +392,17 @@ export function OrderDetailView(props: { params: Record<string, string> }) {
         {(msg) => (
           <p role="alert" class="error-banner">
             Could not load order: {msg()}
+          </p>
+        )}
+      </Show>
+
+      <Show when={orderRefreshError()}>
+        {(err) => (
+          <p
+            role={err().kind === "unavailable" ? "status" : "alert"}
+            class={err().kind === "unavailable" ? "notice-banner" : "error-banner"}
+          >
+            Could not refresh order details: {err().message}
           </p>
         )}
       </Show>
