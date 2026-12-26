@@ -1,0 +1,841 @@
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { ApiError, isUnauthorizedError } from "../../api";
+import { formatCurrency } from "../../format";
+import {
+  type CategoryListResponse,
+  ErrCodeMonarchAuthFailed,
+  type TransactionDetailResponse,
+  type TransactionListResponse,
+  type TransactionResponse,
+} from "../../types.generated";
+import {
+  getTransaction,
+  type ListTransactionsParams,
+  listCategories,
+  listTransactions,
+} from "./api";
+import "./transactions.css";
+
+type ActiveTab = "transactions" | "categories";
+
+type ExplorerBanner =
+  | { kind: "monarch_auth_failed"; message: string }
+  | { kind: "unavailable"; message: string }
+  | { kind: "error"; message: string };
+
+interface CommittedQuery {
+  search: string;
+  days_back: number | undefined;
+  pending: boolean;
+  limit: number;
+  offset: number;
+}
+
+const DEFAULT_DAYS_BACK = 30;
+const DEFAULT_LIMIT = 50;
+const LIMIT_OPTIONS = [25, 50, 100] as const;
+
+function classifyError(err: unknown): ExplorerBanner {
+  if (err instanceof ApiError) {
+    if (err.status === 502 && err.code === ErrCodeMonarchAuthFailed) {
+      return { kind: "monarch_auth_failed", message: err.message };
+    }
+    if (err.status === 503) {
+      return { kind: "unavailable", message: err.message };
+    }
+    return { kind: "error", message: err.message };
+  }
+  return { kind: "error", message: err instanceof Error ? err.message : String(err) };
+}
+
+function transactionLabel(txn: TransactionResponse): string {
+  return txn.merchant?.name || txn.plaid_name || txn.id;
+}
+
+function formatAccount(txn: TransactionResponse): string {
+  if (!txn.account) {
+    return "—";
+  }
+  return txn.account.mask
+    ? `${txn.account.display_name} (••${txn.account.mask})`
+    : txn.account.display_name;
+}
+
+function rangeSummary(list: TransactionListResponse): string {
+  if (list.transactions.length === 0) {
+    return `0 of ${list.total_count} total`;
+  }
+  const start = list.offset + 1;
+  const end = list.offset + list.transactions.length;
+  return `Showing ${start}–${end} of ${list.total_count}`;
+}
+
+export function TransactionsView() {
+  const [activeTab, setActiveTab] = createSignal<ActiveTab>("transactions");
+  const [authError, setAuthError] = createSignal<ApiError | null>(null);
+
+  // Transactions filter draft vs. committed state (committed only after fetch succeeds).
+  const [draftSearch, setDraftSearch] = createSignal("");
+  const [draftDaysBack, setDraftDaysBack] = createSignal(String(DEFAULT_DAYS_BACK));
+  const [draftPending, setDraftPending] = createSignal(false);
+  const [draftLimit, setDraftLimit] = createSignal(DEFAULT_LIMIT);
+  const [filterValidationError, setFilterValidationError] = createSignal<string | null>(null);
+
+  const [committedQuery, setCommittedQuery] = createSignal<CommittedQuery>({
+    search: "",
+    days_back: DEFAULT_DAYS_BACK,
+    pending: false,
+    limit: DEFAULT_LIMIT,
+    offset: 0,
+  });
+  const [txnList, setTxnList] = createSignal<TransactionListResponse | null>(null);
+  const [txnLoading, setTxnLoading] = createSignal(true);
+  const [txnBanner, setTxnBanner] = createSignal<ExplorerBanner | null>(null);
+
+  // Transaction detail drawer state.
+  const [selectedId, setSelectedId] = createSignal<string | null>(null);
+  const [detail, setDetail] = createSignal<TransactionDetailResponse | null>(null);
+  const [detailLoading, setDetailLoading] = createSignal(false);
+  const [detailBanner, setDetailBanner] = createSignal<ExplorerBanner | null>(null);
+
+  // Categories tab state (lazy loaded when tab is first selected).
+  const [categoriesData, setCategoriesData] = createSignal<CategoryListResponse | null>(null);
+  const [categoriesLoading, setCategoriesLoading] = createSignal(false);
+  const [categoriesBanner, setCategoriesBanner] = createSignal<ExplorerBanner | null>(null);
+  const [includeDisabled, setIncludeDisabled] = createSignal(false);
+  const [draftIncludeDisabled, setDraftIncludeDisabled] = createSignal(false);
+  let categoriesRequested = false;
+
+  let disposed = false;
+  let txnSeq = 0;
+  let detailSeq = 0;
+  let categoriesSeq = 0;
+
+  let transactionsTabRef: HTMLButtonElement | undefined;
+  let categoriesTabRef: HTMLButtonElement | undefined;
+
+  // Propagate local API 401 unauthorized to the enclosing <Errored> token prompt.
+  const authGuard = createMemo(() => {
+    const err = authError();
+    if (err) {
+      throw err;
+    }
+    return null;
+  });
+
+  function clearDetail() {
+    detailSeq++;
+    setSelectedId(null);
+    setDetail(null);
+    setDetailLoading(false);
+    setDetailBanner(null);
+  }
+
+  async function fetchTransactions(candidate: CommittedQuery) {
+    const seq = ++txnSeq;
+    setTxnLoading(true);
+    setTxnBanner(null);
+    const params: ListTransactionsParams = {
+      search: candidate.search || undefined,
+      days_back: candidate.days_back,
+      pending: candidate.pending,
+      limit: candidate.limit,
+      offset: candidate.offset,
+    };
+    try {
+      const res = await listTransactions(params);
+      if (disposed || seq !== txnSeq) {
+        return;
+      }
+      setTxnList(res);
+      setCommittedQuery({
+        search: candidate.search,
+        days_back: candidate.days_back,
+        pending: candidate.pending,
+        limit: res.limit,
+        offset: res.offset,
+      });
+      clearDetail();
+    } catch (err) {
+      if (disposed || seq !== txnSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      setTxnBanner(classifyError(err));
+    } finally {
+      if (!disposed && seq === txnSeq) {
+        setTxnLoading(false);
+      }
+    }
+  }
+
+  async function loadDetail(id: string) {
+    const seq = ++detailSeq;
+    setSelectedId(id);
+    setDetail(null);
+    setDetailLoading(true);
+    setDetailBanner(null);
+    try {
+      const res = await getTransaction(id);
+      if (disposed || seq !== detailSeq) {
+        return;
+      }
+      setDetail(res);
+    } catch (err) {
+      if (disposed || seq !== detailSeq) {
+        return;
+      }
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      setDetailBanner(classifyError(err));
+    } finally {
+      if (!disposed && seq === detailSeq) {
+        setDetailLoading(false);
+      }
+    }
+  }
+
+  async function fetchCategories(nextIncludeDisabled: boolean) {
+    categoriesRequested = true;
+    const seq = ++categoriesSeq;
+    setCategoriesLoading(true);
+    setCategoriesBanner(null);
+    try {
+      const res = await listCategories({ includeDisabled: nextIncludeDisabled });
+      if (disposed || seq !== categoriesSeq) {
+        return;
+      }
+      setCategoriesData(res);
+      setIncludeDisabled(nextIncludeDisabled);
+    } catch (err) {
+      if (disposed || seq !== categoriesSeq) {
+        return;
+      }
+      setDraftIncludeDisabled(includeDisabled());
+      if (isUnauthorizedError(err)) {
+        setAuthError(err);
+        return;
+      }
+      setCategoriesBanner(classifyError(err));
+    } finally {
+      if (!disposed && seq === categoriesSeq) {
+        setCategoriesLoading(false);
+      }
+    }
+  }
+
+  onSettled(() => {
+    void fetchTransactions(committedQuery());
+    return () => {
+      disposed = true;
+    };
+  });
+
+  function selectTab(next: ActiveTab, moveFocus = false) {
+    setActiveTab(next);
+    if (next === "categories" && !categoriesRequested) {
+      void fetchCategories(includeDisabled());
+    }
+    if (moveFocus) {
+      if (next === "transactions") {
+        transactionsTabRef?.focus();
+      } else {
+        categoriesTabRef?.focus();
+      }
+    }
+  }
+
+  function handleTabKeyDown(e: KeyboardEvent) {
+    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+      e.preventDefault();
+      selectTab(activeTab() === "transactions" ? "categories" : "transactions", true);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      selectTab("transactions", true);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      selectTab("categories", true);
+    }
+  }
+
+  function handleFilterSubmit(e: SubmitEvent) {
+    e.preventDefault();
+    const rawDays = draftDaysBack().trim();
+    let daysBack: number | undefined;
+    if (rawDays !== "") {
+      const parsed = Number(rawDays);
+      if (!Number.isInteger(parsed) || parsed < 1) {
+        setFilterValidationError("Days back must be a positive whole number.");
+        return;
+      }
+      daysBack = parsed;
+    }
+    setFilterValidationError(null);
+    void fetchTransactions({
+      search: draftSearch().trim(),
+      days_back: daysBack,
+      pending: draftPending(),
+      limit: draftLimit(),
+      offset: 0,
+    });
+  }
+
+  function handlePreviousPage() {
+    const list = txnList();
+    if (!list || list.offset <= 0 || txnLoading()) {
+      return;
+    }
+    const prevOffset = Math.max(0, list.offset - list.limit);
+    void fetchTransactions({ ...committedQuery(), offset: prevOffset });
+  }
+
+  function handleNextPage() {
+    const list = txnList();
+    if (!list?.has_more || txnLoading()) {
+      return;
+    }
+    const nextOffset = list.offset + list.limit;
+    void fetchTransactions({ ...committedQuery(), offset: nextOffset });
+  }
+
+  function handleToggleDetail(id: string) {
+    if (selectedId() === id) {
+      clearDetail();
+      return;
+    }
+    void loadDetail(id);
+  }
+
+  function renderBanner(banner: () => ExplorerBanner, contextLabel: string, onRetry?: () => void) {
+    return (
+      <div
+        role={banner().kind === "unavailable" ? "status" : "alert"}
+        class={["error-panel", banner().kind === "unavailable" ? "notice-banner" : "error-banner"]}
+      >
+        <p>
+          {banner().kind === "unavailable"
+            ? `${contextLabel} unavailable: ${banner().message}`
+            : banner().kind === "monarch_auth_failed"
+              ? `Monarch authentication failed: ${banner().message} Reconnect Monarch to continue; your local API token was kept.`
+              : `Could not load ${contextLabel.toLowerCase()}: ${banner().message}`}
+        </p>
+        {onRetry ? (
+          <button type="button" class="btn-secondary" onClick={onRetry}>
+            Retry
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
+    <section class="transactions-stack" aria-labelledby="transactions-heading">
+      {authGuard()}
+
+      <div class="section-head">
+        <div class="transactions-header-copy">
+          <h2 id="transactions-heading">Monarch explorer</h2>
+          <span class="meta-label">
+            Inspect transactions, splits, and eligible categorization categories.
+          </span>
+        </div>
+      </div>
+
+      <div class="tabs" role="tablist" aria-label="Monarch explorer">
+        <button
+          ref={transactionsTabRef}
+          id="tab-transactions"
+          type="button"
+          role="tab"
+          class="tab"
+          aria-selected={activeTab() === "transactions" ? "true" : "false"}
+          aria-controls="panel-transactions"
+          tabindex={activeTab() === "transactions" ? 0 : -1}
+          onClick={() => selectTab("transactions")}
+          onKeyDown={handleTabKeyDown}
+        >
+          Transactions
+        </button>
+        <button
+          ref={categoriesTabRef}
+          id="tab-categories"
+          type="button"
+          role="tab"
+          class="tab"
+          aria-selected={activeTab() === "categories" ? "true" : "false"}
+          aria-controls="panel-categories"
+          tabindex={activeTab() === "categories" ? 0 : -1}
+          onClick={() => selectTab("categories")}
+          onKeyDown={handleTabKeyDown}
+        >
+          Categories
+        </button>
+      </div>
+
+      <Show when={activeTab() === "transactions"}>
+        <div
+          id="panel-transactions"
+          role="tabpanel"
+          aria-labelledby="tab-transactions"
+          class="txn-panel"
+        >
+          <form class="filter-bar" onSubmit={handleFilterSubmit} novalidate>
+            <div class="field txn-search-field">
+              <label for="txn-search">Search</label>
+              <input
+                id="txn-search"
+                type="search"
+                class="input"
+                placeholder="Merchant or text"
+                value={draftSearch()}
+                onInput={(e) => setDraftSearch(e.currentTarget.value)}
+              />
+            </div>
+
+            <div class="field">
+              <label for="txn-days-back">Days back</label>
+              <input
+                id="txn-days-back"
+                type="number"
+                class="input txn-number-input tabular"
+                min="1"
+                value={draftDaysBack()}
+                onInput={(e) => {
+                  setDraftDaysBack(e.currentTarget.value);
+                  setFilterValidationError(null);
+                }}
+              />
+            </div>
+
+            <div class="field">
+              <label for="txn-limit">Per page</label>
+              <select
+                id="txn-limit"
+                class="select tabular"
+                value={String(draftLimit())}
+                onChange={(e) => setDraftLimit(Number(e.currentTarget.value))}
+              >
+                <For each={LIMIT_OPTIONS}>
+                  {(size) => <option value={String(size)}>{size}</option>}
+                </For>
+              </select>
+            </div>
+
+            <label class="txn-checkbox-label" for="txn-pending">
+              <input
+                id="txn-pending"
+                type="checkbox"
+                checked={draftPending()}
+                onChange={(e) => setDraftPending(e.currentTarget.checked)}
+              />
+              Pending only
+            </label>
+
+            <button
+              type="submit"
+              class="btn-primary"
+              disabled={txnLoading()}
+              aria-busy={txnLoading() ? "true" : "false"}
+            >
+              {txnLoading() ? "Loading…" : "Apply filters"}
+            </button>
+          </form>
+
+          <Show when={filterValidationError()}>
+            {(msg) => (
+              <p role="alert" class="error-banner">
+                {msg()}
+              </p>
+            )}
+          </Show>
+
+          <Show when={txnBanner()}>
+            {(banner) =>
+              renderBanner(banner, "Transactions", () => void fetchTransactions(committedQuery()))
+            }
+          </Show>
+
+          <Show when={txnLoading() && !txnList()}>
+            <p class="loading-state">Loading transactions…</p>
+          </Show>
+
+          <Show when={txnList()}>
+            {(list) => (
+              <>
+                <Show
+                  when={list().transactions.length > 0}
+                  fallback={
+                    <p class="empty-state">
+                      {committedQuery().pending
+                        ? "No pending transactions on this page."
+                        : "No transactions match the current filters."}
+                    </p>
+                  }
+                >
+                  <div class="table-wrap">
+                    <table class="txn-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Date</th>
+                          <th scope="col">Merchant</th>
+                          <th scope="col">Account</th>
+                          <th scope="col">Category</th>
+                          <th scope="col">Flags</th>
+                          <th scope="col" class="num">
+                            Amount
+                          </th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={list().transactions}>
+                          {(txn) => {
+                            const isSelected = () => selectedId() === txn.id;
+                            return (
+                              <tr class={{ "txn-row-selected": isSelected() }}>
+                                <td class="tabular">{txn.date}</td>
+                                <td>
+                                  <button
+                                    type="button"
+                                    class="txn-row-btn"
+                                    aria-expanded={isSelected() ? "true" : "false"}
+                                    aria-controls="transaction-detail-panel"
+                                    onClick={() => handleToggleDetail(txn.id)}
+                                  >
+                                    {transactionLabel(txn)}
+                                  </button>
+                                </td>
+                                <td>{formatAccount(txn)}</td>
+                                <td>{txn.category?.name || "—"}</td>
+                                <td>
+                                  <div class="txn-flags">
+                                    <Show when={txn.pending}>
+                                      <span class="badge badge-warn">Pending</span>
+                                    </Show>
+                                    <Show when={txn.has_splits}>
+                                      <span class="badge badge-ok">Split</span>
+                                    </Show>
+                                    <Show when={txn.needs_review}>
+                                      <span class="badge badge-warn">Review</span>
+                                    </Show>
+                                  </div>
+                                </td>
+                                <td
+                                  class={[
+                                    "num",
+                                    "tabular",
+                                    {
+                                      "amount-negative": txn.amount < 0,
+                                      "amount-positive": txn.amount > 0,
+                                    },
+                                  ]}
+                                >
+                                  {formatCurrency(txn.amount)}
+                                </td>
+                              </tr>
+                            );
+                          }}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </Show>
+
+                <div class="pagination">
+                  <span class="tabular">{rangeSummary(list())}</span>
+                  <div class="txn-pagination-actions">
+                    <button
+                      type="button"
+                      class="btn-secondary"
+                      disabled={list().offset <= 0 || txnLoading()}
+                      onClick={handlePreviousPage}
+                    >
+                      Previous
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary"
+                      disabled={!list().has_more || txnLoading()}
+                      onClick={handleNextPage}
+                    >
+                      Next
+                    </button>
+                  </div>
+                </div>
+              </>
+            )}
+          </Show>
+
+          <Show when={selectedId()}>
+            {(activeId) => (
+              <aside id="transaction-detail-panel" class="drawer" aria-label="Transaction details">
+                <div class="txn-detail-head">
+                  <div>
+                    <h3>
+                      <Show when={detail()} fallback="Transaction details">
+                        {(d) => <>{transactionLabel(d())}</>}
+                      </Show>
+                    </h3>
+                    <span class="meta-label tabular">{detail()?.date || activeId()}</span>
+                  </div>
+                  <div class="txn-pagination-actions">
+                    <Show when={detail()}>
+                      {(d) => (
+                        <span
+                          class={[
+                            "txn-detail-amount",
+                            "tabular",
+                            {
+                              "amount-negative": d().amount < 0,
+                              "amount-positive": d().amount > 0,
+                            },
+                          ]}
+                        >
+                          {formatCurrency(d().amount)}
+                        </span>
+                      )}
+                    </Show>
+                    <button type="button" class="btn-secondary" onClick={clearDetail}>
+                      Close
+                    </button>
+                  </div>
+                </div>
+
+                <Show when={detailLoading()}>
+                  <p class="loading-state">Loading transaction details…</p>
+                </Show>
+
+                <Show when={detailBanner()}>
+                  {(banner) =>
+                    renderBanner(banner, "Transaction details", () => void loadDetail(activeId()))
+                  }
+                </Show>
+
+                <Show when={detail()}>
+                  {(d) => (
+                    <>
+                      <dl class="txn-detail-grid">
+                        <div class="txn-detail-item">
+                          <dt>Merchant</dt>
+                          <dd>{d().merchant?.name || "—"}</dd>
+                        </div>
+                        <div class="txn-detail-item">
+                          <dt>Original merchant</dt>
+                          <dd>{d().original_merchant || "—"}</dd>
+                        </div>
+                        <div class="txn-detail-item">
+                          <dt>Account</dt>
+                          <dd>{formatAccount(d())}</dd>
+                        </div>
+                        <div class="txn-detail-item">
+                          <dt>Category</dt>
+                          <dd>{d().category?.name || "—"}</dd>
+                        </div>
+                        <Show when={d().original_category}>
+                          {(origCat) => (
+                            <div class="txn-detail-item">
+                              <dt>Original category</dt>
+                              <dd>{origCat().name}</dd>
+                            </div>
+                          )}
+                        </Show>
+                        <div class="txn-detail-item">
+                          <dt>Plaid description</dt>
+                          <dd>{d().plaid_name || "—"}</dd>
+                        </div>
+                        <div class="txn-detail-item">
+                          <dt>Status</dt>
+                          <dd>
+                            <div class="txn-flags">
+                              <span class={["badge", d().pending ? "badge-warn" : "badge-ok"]}>
+                                {d().pending ? "Pending" : "Posted"}
+                              </span>
+                              <Show when={d().is_recurring}>
+                                <span class="badge badge-muted">Recurring</span>
+                              </Show>
+                              <Show when={d().hide_from_reports}>
+                                <span class="badge badge-muted">Hidden</span>
+                              </Show>
+                            </div>
+                          </dd>
+                        </div>
+                        <div class="txn-detail-item txn-detail-wide">
+                          <dt>Notes</dt>
+                          <dd>{d().notes || "—"}</dd>
+                        </div>
+                        <div class="txn-detail-item txn-detail-wide">
+                          <dt>Tags</dt>
+                          <dd>
+                            <Show when={(d().tags?.length ?? 0) > 0} fallback="—">
+                              <div class="txn-tags">
+                                <For each={d().tags ?? []}>
+                                  {(tag) => <span class="badge badge-muted">{tag.name}</span>}
+                                </For>
+                              </div>
+                            </Show>
+                          </dd>
+                        </div>
+                      </dl>
+
+                      <div class="txn-splits">
+                        <h4>Splits</h4>
+                        <Show
+                          when={(d().splits?.length ?? 0) > 0}
+                          fallback={<p class="empty-state">Not split.</p>}
+                        >
+                          <div class="table-wrap">
+                            <table class="txn-table">
+                              <thead>
+                                <tr>
+                                  <th scope="col">Category</th>
+                                  <th scope="col">Merchant</th>
+                                  <th scope="col">Notes</th>
+                                  <th scope="col" class="num">
+                                    Amount
+                                  </th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                <For each={d().splits ?? []}>
+                                  {(split) => (
+                                    <tr>
+                                      <td>{split.category?.name || "—"}</td>
+                                      <td>{split.merchant?.name || "—"}</td>
+                                      <td>{split.notes || "—"}</td>
+                                      <td class="num tabular">{formatCurrency(split.amount)}</td>
+                                    </tr>
+                                  )}
+                                </For>
+                              </tbody>
+                            </table>
+                          </div>
+                        </Show>
+                      </div>
+                    </>
+                  )}
+                </Show>
+              </aside>
+            )}
+          </Show>
+        </div>
+      </Show>
+
+      <Show when={activeTab() === "categories"}>
+        <div
+          id="panel-categories"
+          role="tabpanel"
+          aria-labelledby="tab-categories"
+          class="txn-panel"
+        >
+          <div class="category-toolbar">
+            <label class="txn-checkbox-label" for="cat-include-disabled">
+              <input
+                id="cat-include-disabled"
+                type="checkbox"
+                checked={draftIncludeDisabled()}
+                onChange={(e) => {
+                  const next = e.currentTarget.checked;
+                  setDraftIncludeDisabled(next);
+                  void fetchCategories(next);
+                }}
+              />
+              Include disabled categories
+            </label>
+            <button
+              type="button"
+              class="btn-secondary"
+              disabled={categoriesLoading()}
+              onClick={() => void fetchCategories(includeDisabled())}
+            >
+              {categoriesLoading() ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
+
+          <Show when={categoriesBanner()}>
+            {(banner) =>
+              renderBanner(banner, "Categories", () => void fetchCategories(includeDisabled()))
+            }
+          </Show>
+
+          <Show when={categoriesLoading() && !categoriesData()}>
+            <p class="loading-state">Loading categories…</p>
+          </Show>
+
+          <Show when={categoriesData()}>
+            {(cats) => (
+              <>
+                <div class="card">
+                  <div class="category-summary">
+                    <span class="tabular">
+                      <strong>{cats().eligible_count}</strong> eligible of{" "}
+                      <strong>{cats().total_count}</strong> total
+                    </span>
+                    <Show
+                      when={cats().excluded_categories.length > 0}
+                      fallback={<span class="meta-label">No excluded categories configured.</span>}
+                    >
+                      <div class="excluded-list">
+                        <span class="meta-label">Excluded:</span>
+                        <For each={cats().excluded_categories}>
+                          {(name) => <span class="badge badge-warn">{name}</span>}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
+                </div>
+
+                <Show
+                  when={cats().categories.length > 0}
+                  fallback={<p class="empty-state">No categories returned.</p>}
+                >
+                  <div class="table-wrap">
+                    <table class="txn-table">
+                      <thead>
+                        <tr>
+                          <th scope="col">Category</th>
+                          <th scope="col">Group</th>
+                          <th scope="col">Type</th>
+                          <th scope="col">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <For each={cats().categories}>
+                          {(cat) => (
+                            <tr>
+                              <td>{cat.icon ? `${cat.icon} ${cat.name}` : cat.name}</td>
+                              <td>
+                                {cat.group?.name || "—"}
+                                <Show when={cat.group?.type}>
+                                  {(gType) => <span class="meta-label"> ({gType()})</span>}
+                                </Show>
+                              </td>
+                              <td>{cat.is_system_category ? "System" : "Custom"}</td>
+                              <td>
+                                <div class="txn-flags">
+                                  <span class={["badge", cat.eligible ? "badge-ok" : "badge-warn"]}>
+                                    {cat.eligible ? "Eligible" : "Excluded"}
+                                  </span>
+                                  <Show when={cat.is_disabled}>
+                                    <span class="badge badge-muted">Disabled</span>
+                                  </Show>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </For>
+                      </tbody>
+                    </table>
+                  </div>
+                </Show>
+              </>
+            )}
+          </Show>
+        </div>
+      </Show>
+    </section>
+  );
+}
