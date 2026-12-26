@@ -620,6 +620,125 @@ describe("TransactionsView", () => {
     });
   });
 
+  it("retries the failed include_disabled toggle request on Categories banner Retry", async () => {
+    const requestedUrls: string[] = [];
+    let activeCalls = 0;
+    let disabledCalls = 0;
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        requestedUrls.push(url);
+        if (url === "/api/transactions?days_back=30&limit=50&offset=0") {
+          return Promise.resolve(jsonResponse(page1Response));
+        }
+        if (url === "/api/categories") {
+          activeCalls++;
+          if (activeCalls === 2) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: "bad_gateway", message: "active categories failed" },
+                502,
+                "Bad Gateway",
+              ),
+            );
+          }
+          return Promise.resolve(jsonResponse(activeCategories));
+        }
+        if (url === "/api/categories?include_disabled=true") {
+          disabledCalls++;
+          if (disabledCalls === 1) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: "bad_gateway", message: "disabled categories failed" },
+                502,
+                "Bad Gateway",
+              ),
+            );
+          }
+          return Promise.resolve(jsonResponse(allCategories));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountTransactions();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Costco");
+    });
+
+    mustQuery<HTMLButtonElement>(container, "#tab-categories").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Groceries");
+      expect(container.textContent).not.toContain("Old Pets");
+    });
+
+    // Fail toggling include_disabled ON.
+    const toggle = mustQuery<HTMLInputElement>(container, "#cat-include-disabled");
+    toggle.checked = true;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "disabled categories failed",
+      );
+      expect(toggle.checked).toBe(false);
+    });
+
+    // Retry must re-send include_disabled=true, clear the alert, render disabled categories, and sync the checkbox.
+    mustFindButton(container, "Retry").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("Old Pets");
+      expect(container.textContent).toContain("Disabled");
+      expect(toggle.checked).toBe(true);
+    });
+
+    expect(requestedUrls.filter((u) => u === "/api/categories")).toHaveLength(1);
+    expect(requestedUrls.filter((u) => u === "/api/categories?include_disabled=true")).toHaveLength(
+      2,
+    );
+
+    // Symmetrically, fail toggling include_disabled OFF and verify Retry re-sends /api/categories without include_disabled=true.
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event("change", { bubbles: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "active categories failed",
+      );
+      expect(toggle.checked).toBe(true);
+      expect(container.textContent).toContain("Old Pets");
+    });
+
+    mustFindButton(container, "Retry").click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("Groceries");
+      expect(container.textContent).not.toContain("Old Pets");
+      expect(toggle.checked).toBe(false);
+    });
+
+    expect(requestedUrls.filter((u) => u === "/api/categories")).toHaveLength(3);
+    expect(requestedUrls.filter((u) => u === "/api/categories?include_disabled=true")).toHaveLength(
+      2,
+    );
+  });
+
   it("renders splits in detail panel for successful detail fetch and handles 502/401 token flows", async () => {
     const oldToken = "old-txn-token-0123456789abcdef0";
     const newToken = "new-txn-token-0123456789abcdef0";
