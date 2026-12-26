@@ -21,6 +21,12 @@ type OrderRepository interface {
 	// SaveRecord saves or updates a processing record
 	SaveRecord(record *ProcessingRecord) error
 
+	// SaveRecordWithTransactions atomically saves or updates a processing record
+	// (and appends its processing_attempts row) and replaces the order's current
+	// order_transactions associations in a single transaction. Earlier refund
+	// credits are kept when txns has none.
+	SaveRecordWithTransactions(record *ProcessingRecord, txns []OrderTransaction) error
+
 	// GetAttemptsByOrderID retrieves append-only attempts for an order.
 	GetAttemptsByOrderID(orderID string) ([]ProcessingAttempt, error)
 

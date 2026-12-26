@@ -140,19 +140,22 @@ func (o *Orchestrator) finishRecoveredSplit(ctx context.Context, order providers
 	if _, err := o.ensureReconciledMetadata(ctx, record, transaction); err != nil {
 		return fmt.Errorf("finish recovered split: %w", err)
 	}
-	if err := o.storage.SaveRecord(record); err != nil {
-		return fmt.Errorf("save recovered record: %w", err)
+	txns := o.orderTransactionsForResult(order, record, &handlers.ProcessResult{Transaction: transaction})
+	if err := o.storage.SaveRecordWithTransactions(record, txns); err != nil {
+		if o.claims != nil {
+			o.claims.unsaved[orderID] = true
+		}
+		return wrapLedgerSaveError(false, fmt.Errorf("save recovered record: %w", err))
 	}
-	txnErr := o.recordOrderTransactions(order, record, &handlers.ProcessResult{Transaction: transaction})
+	if o.claims != nil {
+		delete(o.claims.unsaved, orderID)
+	}
 	if transaction.ID != split.snapshotTxnID {
 		if err := o.storage.RetargetTransactionSnapshot(orderID, split.snapshotTxnID, transaction.ID, false); err != nil {
 			o.logger.Warn("Failed to retarget transaction snapshot after recovery", "order_id", orderID, "transaction_id", transaction.ID, "error", err)
 		}
 	}
 	o.resolveUnmatched(orderID, transaction.ID, o.nowTime())
-	if txnErr != nil {
-		return wrapLedgerSaveError(false, txnErr)
-	}
 	return nil
 }
 
