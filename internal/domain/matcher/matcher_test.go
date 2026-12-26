@@ -54,10 +54,9 @@ func TestMatcher_ExactMatch(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert
-	require.NoError(t, err)
 	assert.NotNil(t, result)
 	assert.Equal(t, "tx1", result.Transaction.ID)
 	assert.Equal(t, 0.0, result.DateDiff)
@@ -80,10 +79,9 @@ func TestMatcher_WithinOneCent(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - Should match (within 1 cent)
-	require.NoError(t, err)
 	assert.NotNil(t, result)
 	assert.Equal(t, "tx1", result.Transaction.ID)
 }
@@ -104,10 +102,9 @@ func TestMatcher_MoreThanOneCent_NoMatch(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - Should NOT match (more than 1 cent)
-	require.NoError(t, err)
 	assert.Nil(t, result)
 }
 
@@ -129,10 +126,9 @@ func TestMatcher_DateTolerance(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - both candidates are inside the window; the nearer date wins.
-	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, "tx2", result.Transaction.ID)
 	assert.InDelta(t, 2.0, result.DateDiff, 0.0001)
@@ -159,8 +155,7 @@ func TestMatcher_DateToleranceBoundary(t *testing.T) {
 	for _, tt := range tests {
 		t.Run("FindMatch/"+tt.name, func(t *testing.T) {
 			m := NewMatcher(DefaultConfig())
-			result, err := m.FindMatch(order, []*monarch.Transaction{makeTransaction("tx", -100.00, tt.txnDate)}, map[string]bool{})
-			require.NoError(t, err)
+			result := m.FindMatch(order, []*monarch.Transaction{makeTransaction("tx", -100.00, tt.txnDate)}, map[string]bool{})
 			assert.Equal(t, tt.wantMatch, result != nil)
 		})
 		t.Run("FindUniqueMatch/"+tt.name, func(t *testing.T) {
@@ -189,10 +184,9 @@ func TestMatcher_BeyondDateTolerance_NoMatch(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - Should NOT match
-	require.NoError(t, err)
 	assert.Nil(t, result)
 }
 
@@ -214,10 +208,9 @@ func TestMatcher_AlreadyUsed_Skipped(t *testing.T) {
 	}
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - Should NOT match (already used)
-	require.NoError(t, err)
 	assert.Nil(t, result)
 }
 
@@ -239,10 +232,9 @@ func TestMatcher_MultipleMatches_PicksClosestDate(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - Should pick tx2 (closest date)
-	require.NoError(t, err)
 	assert.NotNil(t, result)
 	assert.Equal(t, "tx2", result.Transaction.ID)
 	assert.InDelta(t, 1.0, result.DateDiff, 0.1)
@@ -265,10 +257,9 @@ func TestMatcher_NegativeAmounts(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - Should match
-	require.NoError(t, err)
 	assert.NotNil(t, result)
 	assert.Equal(t, "tx1", result.Transaction.ID)
 }
@@ -286,10 +277,9 @@ func TestMatcher_EmptyTransactions(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert
-	require.NoError(t, err)
 	assert.Nil(t, result)
 }
 
@@ -350,10 +340,9 @@ func TestMatcher_CustomConfig(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - Should NOT match with tighter tolerance
-	require.NoError(t, err)
 	assert.Nil(t, result)
 }
 
@@ -363,16 +352,14 @@ func TestMatcher_CustomConfig_DateTolerance(t *testing.T) {
 	order := &mockOrder{id: "order1", date: orderDate, total: 100.00}
 
 	// Exact amount, but 3 days out: inside the default window, outside this one.
-	result, err := matcher.FindMatch(order, []*monarch.Transaction{
+	result := matcher.FindMatch(order, []*monarch.Transaction{
 		makeTransaction("tx1", -100.00, orderDate.AddDate(0, 0, 3)),
 	}, map[string]bool{})
-	require.NoError(t, err)
 	assert.Nil(t, result)
 
-	result, err = matcher.FindMatch(order, []*monarch.Transaction{
+	result = matcher.FindMatch(order, []*monarch.Transaction{
 		makeTransaction("tx2", -100.00, orderDate.AddDate(0, 0, 2)),
 	}, map[string]bool{})
-	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, "tx2", result.Transaction.ID)
 }
@@ -395,10 +382,9 @@ func TestMatcher_CostcoReturns(t *testing.T) {
 	usedIDs := make(map[string]bool)
 
 	// Act
-	result, err := matcher.FindMatch(order, transactions, usedIDs)
+	result := matcher.FindMatch(order, transactions, usedIDs)
 
 	// Assert - Should match (flipped signs)
-	require.NoError(t, err)
 	assert.NotNil(t, result)
 	assert.Equal(t, "tx1", result.Transaction.ID)
 }
@@ -411,8 +397,7 @@ func TestMatcher_ZeroDate_NoMatch(t *testing.T) {
 		order := &mockOrder{id: "zero-order", total: 50.00}
 		txns := []*monarch.Transaction{makeTransaction("tx1", -50.00, today)}
 
-		res, err := m.FindMatch(order, txns, map[string]bool{})
-		require.NoError(t, err)
+		res := m.FindMatch(order, txns, map[string]bool{})
 		assert.Nil(t, res)
 
 		uniq, err := m.FindUniqueMatch(order, txns, map[string]bool{})
@@ -424,8 +409,7 @@ func TestMatcher_ZeroDate_NoMatch(t *testing.T) {
 		order := &mockOrder{id: "zero-order", total: 50.00}
 		txns := []*monarch.Transaction{makeTransaction("tx-zero", -50.00, time.Time{})}
 
-		res, err := m.FindMatch(order, txns, map[string]bool{})
-		require.NoError(t, err)
+		res := m.FindMatch(order, txns, map[string]bool{})
 		assert.Nil(t, res)
 
 		uniq, err := m.FindUniqueMatch(order, txns, map[string]bool{})
@@ -440,8 +424,7 @@ func TestMatcher_ZeroDate_NoMatch(t *testing.T) {
 			makeTransaction("tx-dated", -50.00, today.AddDate(0, 0, 1)),
 		}
 
-		res, err := m.FindMatch(order, txns, map[string]bool{})
-		require.NoError(t, err)
+		res := m.FindMatch(order, txns, map[string]bool{})
 		require.NotNil(t, res)
 		assert.Equal(t, "tx-dated", res.Transaction.ID)
 

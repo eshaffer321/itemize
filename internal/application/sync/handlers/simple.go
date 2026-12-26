@@ -62,10 +62,7 @@ func (h *SimpleHandler) ProcessOrder(
 	result := &ProcessResult{}
 
 	// Step 1: Match transaction using order total
-	matchResult, err := h.matcher.FindMatch(order, monarchTxns, usedTxnIDs)
-	if err != nil {
-		return nil, fmt.Errorf("matching error: %w", err)
-	}
+	matchResult := h.matcher.FindMatch(order, monarchTxns, usedTxnIDs)
 
 	if matchResult == nil {
 		diagnostics := BuildMatchDiagnostics(order.GetID(), order.GetDate(), order.GetTotal(), monarchTxns, usedTxnIDs)

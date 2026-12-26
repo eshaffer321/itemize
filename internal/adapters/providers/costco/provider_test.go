@@ -236,8 +236,7 @@ func TestConvertReceipt_UnparseableDateNeverMatchesTodayCharge(t *testing.T) {
 			require.NotNil(t, order)
 			assert.Equal(t, tc.wantZeroDate, order.GetDate().IsZero())
 
-			res, err := m.FindMatch(order, txns, map[string]bool{})
-			require.NoError(t, err)
+			res := m.FindMatch(order, txns, map[string]bool{})
 			assert.Nil(t, res)
 		})
 	}

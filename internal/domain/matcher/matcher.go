@@ -10,7 +10,7 @@
 //
 //	config := matcher.DefaultConfig()
 //	m := matcher.NewMatcher(config)
-//	result, err := m.FindMatch(order, transactions, usedIDs)
+//	result := m.FindMatch(order, transactions, usedIDs)
 //	if result != nil {
 //		// Found a match!
 //		transaction := result.Transaction
@@ -47,7 +47,7 @@ func (m *Matcher) FindMatch(
 	order providers.Order,
 	transactions []*monarch.Transaction,
 	usedTransactionIDs map[string]bool,
-) (*MatchResult, error) {
+) *MatchResult {
 
 	var bestMatch *monarch.Transaction
 	var bestScore float64 = 999999 // Lower is better
@@ -55,7 +55,7 @@ func (m *Matcher) FindMatch(
 	orderAmount := order.GetTotal()
 	orderDate := order.GetDate()
 	if orderDate.IsZero() {
-		return nil, nil
+		return nil
 	}
 
 	// Handle returns (negative amounts)
@@ -109,7 +109,7 @@ func (m *Matcher) FindMatch(
 	}
 
 	if bestMatch == nil {
-		return nil, nil
+		return nil
 	}
 
 	// Calculate final result
@@ -119,7 +119,7 @@ func (m *Matcher) FindMatch(
 		AmountDiff:  math.Abs(orderAmount - math.Abs(bestMatch.Amount)),
 	}
 
-	return result, nil
+	return result
 }
 
 // FindUniqueMatch returns a match only when one candidate is strictly better
