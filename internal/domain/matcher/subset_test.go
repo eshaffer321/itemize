@@ -261,13 +261,37 @@ func TestFindSubsetByTotal_ZeroDate_NoMatch(t *testing.T) {
 	})
 }
 
-// Regression: in IEEE-754 float64, math.Abs(103.28-103.27) == 0.010000000000005116 > 0.01
-// and 103.28 > 103.27+0.01. Both the candidate upper-bound filter and the subset-sum
-// comparison must apply epsilon so a genuine $0.01 difference is accepted while $0.02 is rejected.
+// Regression: in IEEE-754 float64, 0.06+0.01 == 0.06999999999999999 < 0.07 and
+// math.Abs(103.28-103.27) == 0.010000000000005116 > 0.01. Both the candidate
+// upper-bound filter and the subset-sum comparison must apply epsilon so a genuine
+// $0.01 difference is accepted while $0.02 is rejected.
 func TestFindSubsetByTotal_OneCentFloatPrecisionTolerance(t *testing.T) {
 	orderDate := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
 	order := &mockOrder{id: "ieee754-one-cent", date: orderDate, total: 103.27}
 	m := NewMatcher(DefaultConfig())
+
+	t.Run("accepts single charge when target+tolerance rounds below charge", func(t *testing.T) {
+		// 0.06 + 0.01 == 0.06999999999999999 < 0.07 in float64, so without epsilon
+		// the candidate upper-bound filter (-txn.Amount > target+AmountTolerance) drops -0.07.
+		smallOrder := &mockOrder{id: "ieee754-candidate-filter", date: orderDate, total: 0.06}
+		txns := []*monarch.Transaction{
+			{ID: "filter-over-1c", Amount: -0.07, Date: monarch.Date{Time: orderDate}},
+		}
+
+		matches, err := m.FindSubsetByTotal(smallOrder, txns, map[string]bool{})
+
+		require.NoError(t, err)
+		require.Len(t, matches, 1)
+		assert.Equal(t, "filter-over-1c", matches[0].ID)
+
+		// $0.02 above 0.06 must still be rejected.
+		over2c := []*monarch.Transaction{
+			{ID: "filter-over-2c", Amount: -0.08, Date: monarch.Date{Time: orderDate}},
+		}
+		matches, err = m.FindSubsetByTotal(smallOrder, over2c, map[string]bool{})
+		assert.Error(t, err)
+		assert.Nil(t, matches)
+	})
 
 	t.Run("accepts single charge $0.01 above total", func(t *testing.T) {
 		txns := []*monarch.Transaction{
