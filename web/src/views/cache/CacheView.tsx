@@ -133,6 +133,7 @@ export function CacheView() {
   const [learnUnavailable, setLearnUnavailable] = createSignal<string | null>(null);
   const [learnPreview, setLearnPreview] = createSignal<LearnResponse | null>(null);
   const [learnApplied, setLearnApplied] = createSignal<LearnResponse | null>(null);
+  const [learnApplyMaybePartial, setLearnApplyMaybePartial] = createSignal(false);
 
   // Rule Suggestions state
   const [minHitsDraft, setMinHitsDraft] = createSignal(String(DEFAULT_SUGGEST_MIN_HITS));
@@ -193,6 +194,15 @@ export function CacheView() {
     setCacheNoticeOk(ok);
   }
 
+  function setCacheUnavailableState(message: string) {
+    listController?.abort();
+    listController = undefined;
+    listSeq += 1;
+    setCacheLoading(false);
+    setCacheData(null);
+    setCacheUnavailable(message);
+  }
+
   async function fetchCache(query: string, limit: number) {
     listController?.abort();
     const controller = new AbortController();
@@ -217,8 +227,7 @@ export function CacheView() {
         return;
       }
       if (err instanceof ApiError && err.status === 503) {
-        setCacheData(null);
-        setCacheUnavailable(err.message);
+        setCacheUnavailableState(err.message);
         return;
       }
       setCacheError(formatErrorMessage(err));
@@ -266,12 +275,37 @@ export function CacheView() {
     }
   }
 
+  function parseSuggestDrafts():
+    | { ok: true; minHits: number; limit: number }
+    | { ok: false; error: string } {
+    const parsedMin = parseBoundedInt(minHitsDraft(), 1, undefined, "Minimum hits");
+    if (!parsedMin.ok) {
+      return parsedMin;
+    }
+    const parsedLimit = parseBoundedInt(suggestLimitDraft(), 1, MAX_SUGGEST_LIMIT, "Limit");
+    if (!parsedLimit.ok) {
+      return parsedLimit;
+    }
+    return { ok: true, minHits: parsedMin.value, limit: parsedLimit.value };
+  }
+
   function markSuggestionsDirty() {
     suggestDirty = true;
     suggestController?.abort();
     suggestController = undefined;
     suggestSeq += 1;
     setSuggestLoading(false);
+    setSuggestData(null);
+    setCopyStatus(null);
+    if (activeTab() === "rules") {
+      const parsed = parseSuggestDrafts();
+      if (parsed.ok) {
+        void fetchSuggestions(parsed.minHits, parsed.limit);
+      } else {
+        setSuggestUnavailable(null);
+        setSuggestError(parsed.error);
+      }
+    }
   }
 
   function invalidateLearnState() {
@@ -286,6 +320,7 @@ export function CacheView() {
     setLearnLoading(null);
     setLearnPreview(null);
     setLearnApplied(null);
+    setLearnApplyMaybePartial(false);
     setLearnError(null);
     setLearnMonarchAuthError(null);
     setLearnUnavailable(null);
@@ -308,10 +343,12 @@ export function CacheView() {
       void fetchCache(appliedQuery(), appliedLimit());
     }
     if (tab === "rules" && suggestDirty && !suggestLoading()) {
-      const parsedMin = parseBoundedInt(minHitsDraft(), 1, undefined, "Minimum hits");
-      const parsedLimit = parseBoundedInt(suggestLimitDraft(), 1, MAX_SUGGEST_LIMIT, "Limit");
-      if (parsedMin.ok && parsedLimit.ok) {
-        void fetchSuggestions(parsedMin.value, parsedLimit.value);
+      const parsed = parseSuggestDrafts();
+      if (parsed.ok) {
+        void fetchSuggestions(parsed.minHits, parsed.limit);
+      } else {
+        setSuggestUnavailable(null);
+        setSuggestError(parsed.error);
       }
     }
   }
@@ -388,8 +425,7 @@ export function CacheView() {
         return;
       }
       if (err instanceof ApiError && err.status === 503) {
-        setCacheData(null);
-        setCacheUnavailable(err.message);
+        setCacheUnavailableState(err.message);
         return;
       }
       setCacheError(formatErrorMessage(err));
@@ -438,8 +474,7 @@ export function CacheView() {
       }
       if (err instanceof ApiError && err.status === 503) {
         setConfirmMode({ kind: "none" });
-        setCacheData(null);
-        setCacheUnavailable(err.message);
+        setCacheUnavailableState(err.message);
         return;
       }
       setCacheError(formatErrorMessage(err));
@@ -476,8 +511,7 @@ export function CacheView() {
       }
       if (err instanceof ApiError && err.status === 503) {
         setConfirmMode({ kind: "none" });
-        setCacheData(null);
-        setCacheUnavailable(err.message);
+        setCacheUnavailableState(err.message);
         return;
       }
       setCacheError(formatErrorMessage(err));
@@ -505,6 +539,7 @@ export function CacheView() {
     setLearnLoading("preview");
     setLearnPreview(null);
     setLearnApplied(null);
+    setLearnApplyMaybePartial(false);
     setLearnError(null);
     setLearnMonarchAuthError(null);
     setLearnUnavailable(null);
@@ -579,7 +614,11 @@ export function CacheView() {
       }
       setLearnPreview(null);
       setLearnApplied(res);
+      setLearnApplyMaybePartial(false);
       cacheDirty = true;
+      if (activeTab() === "explorer") {
+        void fetchCache(appliedQuery(), appliedLimit());
+      }
       markSuggestionsDirty();
     } catch (err) {
       if (disposed || seq !== learnSeq || isAbortError(err)) {
@@ -598,7 +637,11 @@ export function CacheView() {
         return;
       }
       // Partial commits may already be saved on non-auth/non-503 apply failures.
+      setLearnApplyMaybePartial(true);
       cacheDirty = true;
+      if (activeTab() === "explorer") {
+        void fetchCache(appliedQuery(), appliedLimit());
+      }
       markSuggestionsDirty();
       setLearnError(formatErrorMessage(err));
     } finally {
@@ -610,17 +653,12 @@ export function CacheView() {
 
   function handleSuggestSubmit(e: SubmitEvent) {
     e.preventDefault();
-    const parsedMin = parseBoundedInt(minHitsDraft(), 1, undefined, "Minimum hits");
-    if (!parsedMin.ok) {
-      setSuggestError(parsedMin.error);
+    const parsed = parseSuggestDrafts();
+    if (!parsed.ok) {
+      setSuggestError(parsed.error);
       return;
     }
-    const parsedLimit = parseBoundedInt(suggestLimitDraft(), 1, MAX_SUGGEST_LIMIT, "Limit");
-    if (!parsedLimit.ok) {
-      setSuggestError(parsedLimit.error);
-      return;
-    }
-    void fetchSuggestions(parsedMin.value, parsedLimit.value);
+    void fetchSuggestions(parsed.minHits, parsed.limit);
   }
 
   async function handleCopyYaml() {
@@ -1054,7 +1092,9 @@ export function CacheView() {
               <div class="cache-panel">
                 <p role="status" class={result().dry_run ? "notice-banner" : "cache-status-ok"}>
                   {result().dry_run
-                    ? `Preview ready for the last ${result().days} days${result().provider ? ` (${result().provider})` : ""}. No cache changes written yet.`
+                    ? learnApplyMaybePartial()
+                      ? `Preview for the last ${result().days} days${result().provider ? ` (${result().provider})` : ""}. The previous apply failed; partial cache updates may already have been written. Retry Step 2 or re-run Step 1 to refresh.`
+                      : `Preview ready for the last ${result().days} days${result().provider ? ` (${result().provider})` : ""}. No cache changes written yet.`
                     : `Applied ${result().summary.applied} proposal(s) to the cache (${result().summary.preserved} preserved).`}
                 </p>
 
