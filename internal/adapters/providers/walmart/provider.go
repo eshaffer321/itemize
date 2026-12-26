@@ -15,6 +15,16 @@ import (
 	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 )
 
+// ErrPurchaseHistoryIncomplete indicates purchase-history pagination stopped
+// before all pages were fetched (page cap, repeated cursor, stalled empty page,
+// or invalid/missing orderHistoryV2 response on a subsequent page).
+var ErrPurchaseHistoryIncomplete = errors.New("walmart purchase history pagination incomplete")
+
+const (
+	defaultHistoryPageSize = 20
+	defaultMaxHistoryPages = 50
+)
+
 type walmartLedgerClient interface {
 	GetOrderLedger(context.Context, string) (*walmartclient.OrderLedger, error)
 }
@@ -27,9 +37,11 @@ type walmartAPI interface {
 
 // Provider implements the OrderProvider interface for Walmart
 type Provider struct {
-	client     walmartAPI
-	cookiePath string
-	logger     *slog.Logger
+	client          walmartAPI
+	cookiePath      string
+	logger          *slog.Logger
+	historyPageSize int
+	maxHistoryPages int
 }
 
 // NewProviderFromCookieFile creates a Walmart provider that loads cookiePath
@@ -97,23 +109,12 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 		slog.Int("max_orders", opts.MaxOrders),
 	)
 
-	// Calculate timestamps for Walmart API
-	minTimestamp := opts.StartDate.Unix()
-	maxTimestamp := opts.EndDate.Unix()
-
-	// Create request for purchase history
-	req := walmartclient.PurchaseHistoryRequest{
-		MinTimestamp: &minTimestamp,
-		MaxTimestamp: &maxTimestamp,
-	}
-
-	// Fetch purchase history from Walmart API
-	resp, err := client.GetPurchaseHistory(ctx, req)
+	allGroups, historyErrs, err := p.fetchPurchaseHistory(ctx, client, opts)
 	if err != nil {
-		return providers.FetchResult{}, fmt.Errorf("failed to fetch walmart orders: %w", err)
+		return providers.FetchResult{}, err
 	}
 
-	collapsed := collapseOrderSummaries(resp.Data.OrderHistoryV2.OrderGroups)
+	collapsed := collapseOrderSummaries(allGroups)
 	if collapsed.emptyOrderIDCount > 0 {
 		p.logger.Warn("skipping Walmart order summaries with empty order ID",
 			slog.Int("count", collapsed.emptyOrderIDCount))
@@ -152,7 +153,7 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 
 	// Convert OrderSummary to full Orders
 	var providerOrders []providers.Order
-	var partialErrors []error
+	partialErrors := append([]error(nil), historyErrs...)
 	for _, summary := range orderSummaries {
 		// Check for context cancellation before each order fetch
 		if err := ctx.Err(); err != nil {
@@ -184,12 +185,130 @@ func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions)
 	}
 
 	if len(providerOrders) == 0 && len(partialErrors) > 0 {
-		return providers.FetchResult{}, fmt.Errorf("failed to fetch any Walmart order details (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
+		return providers.FetchResult{}, fmt.Errorf("failed to fetch any Walmart orders (%d failed): %w", len(partialErrors), errors.Join(partialErrors...))
 	}
 
-	p.logger.Info("fetched orders", slog.Int("total", len(providerOrders)))
+	p.logger.Info("fetched orders",
+		slog.Int("total", len(providerOrders)),
+		slog.Int("partial_errors", len(partialErrors)),
+	)
 
 	return providers.FetchResult{Orders: providerOrders, PartialErrors: partialErrors}, nil
+}
+
+func (p *Provider) fetchPurchaseHistory(ctx context.Context, client walmartAPI, opts providers.FetchOptions) ([]walmartclient.OrderSummary, []error, error) {
+	pageSize := p.historyPageSize
+	if pageSize <= 0 {
+		pageSize = defaultHistoryPageSize
+	}
+	maxPages := p.maxHistoryPages
+	if maxPages <= 0 {
+		maxPages = defaultMaxHistoryPages
+	}
+
+	minTimestamp := opts.StartDate.Unix()
+	maxTimestamp := opts.EndDate.Unix()
+
+	var allGroups []walmartclient.OrderSummary
+	var historyErrs []error
+	seenCursors := make(map[string]struct{})
+	cursor := ""
+
+	for page := 1; ; page++ {
+		if page > 1 {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, fmt.Errorf("cancelled during purchase history fetch: %w", err)
+			}
+		}
+
+		req := walmartclient.PurchaseHistoryRequest{
+			Cursor:       cursor,
+			Limit:        pageSize,
+			MinTimestamp: &minTimestamp,
+			MaxTimestamp: &maxTimestamp,
+		}
+
+		resp, err := client.GetPurchaseHistory(ctx, req)
+		if err != nil {
+			if page == 1 {
+				return nil, nil, fmt.Errorf("failed to fetch walmart orders: %w", err)
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return nil, nil, fmt.Errorf("cancelled during purchase history fetch: %w", err)
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, nil, fmt.Errorf("cancelled during purchase history fetch: %w", ctxErr)
+			}
+			if errors.Is(err, walmartclient.ErrBotChallenge) {
+				return nil, nil, fmt.Errorf("walmart session rejected while fetching purchase history (page %d): %w", page, err)
+			}
+			p.logger.Warn("failed to fetch purchase history page; continuing with fetched pages",
+				slog.Int("page", page),
+				slog.String("error", err.Error()))
+			historyErrs = append(historyErrs, fmt.Errorf("walmart purchase history page %d: %w", page, err))
+			break
+		}
+
+		if _, err := connectadapter.ValidateWalmartHistoryResponse(resp); err != nil {
+			if page == 1 {
+				return nil, nil, fmt.Errorf("failed to fetch walmart orders: %w", err)
+			}
+			p.logger.Warn("invalid purchase history response; stopping pagination",
+				slog.Int("page", page),
+				slog.String("error", err.Error()))
+			historyErrs = append(historyErrs, fmt.Errorf("walmart purchase history page %d: %w: %w", page, ErrPurchaseHistoryIncomplete, err))
+			break
+		}
+
+		groups := resp.Data.OrderHistoryV2.OrderGroups
+		allGroups = append(allGroups, groups...)
+
+		nextCursor := strings.TrimSpace(resp.Data.OrderHistoryV2.PageInfo.NextPageCursor)
+		if nextCursor == "" {
+			break
+		}
+		// Intentional trade-off to bound pagination requests: stopping early may miss an active split-fulfillment group on a later page.
+		if opts.MaxOrders > 0 && countCompletedOrders(allGroups) >= opts.MaxOrders {
+			break
+		}
+
+		if len(groups) == 0 {
+			p.logger.Warn("Walmart purchase history returned empty page with nextPageCursor; stopping pagination",
+				slog.Int("page", page))
+			historyErrs = append(historyErrs, fmt.Errorf("walmart purchase history returned empty page %d with nextPageCursor: %w", page, ErrPurchaseHistoryIncomplete))
+			break
+		}
+		if _, seen := seenCursors[nextCursor]; seen {
+			p.logger.Warn("Walmart purchase history returned repeated nextPageCursor; stopping pagination",
+				slog.Int("page", page))
+			historyErrs = append(historyErrs, fmt.Errorf("walmart purchase history repeated cursor on page %d: %w", page, ErrPurchaseHistoryIncomplete))
+			break
+		}
+		seenCursors[nextCursor] = struct{}{}
+
+		if page >= maxPages {
+			p.logger.Warn("Walmart purchase history reached max pages cap; stopping pagination",
+				slog.Int("page", page),
+				slog.Int("max_pages", maxPages))
+			historyErrs = append(historyErrs, fmt.Errorf("walmart purchase history pagination stopped after %d pages: %w", maxPages, ErrPurchaseHistoryIncomplete))
+			break
+		}
+
+		cursor = nextCursor
+	}
+
+	return allGroups, historyErrs, nil
+}
+
+func countCompletedOrders(groups []walmartclient.OrderSummary) int {
+	collapsed := collapseOrderSummaries(groups)
+	count := 0
+	for _, entry := range collapsed.orders {
+		if !entry.summary.IsActive {
+			count++
+		}
+	}
+	return count
 }
 
 type collapsedOrderSummary struct {
