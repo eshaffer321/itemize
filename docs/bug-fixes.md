@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: Reconciliation overwrote manual split edits and finalized orders after failed metadata updates
+
+**Description** In `reconcileStoredOrder` (`internal/application/sync/reconciliation.go`), two safety defects affected provisional and redirected posted orders. First, the guard against overwriting differing splits only ran when `resolved.inferred` was true, so a same-ID posted transaction (hidden parent fetched by ID or listed parent with `HasSplits=true`) or a Monarch-redirected posted transaction had its manually edited split categories/notes overwritten by `applyCachedState`, and a single-category provisional order that was manually split did not check `HasSplits`. Second, the error returned by `ensureReconciledMetadata` was discarded (`_`), so a failed owner, review-flag, or sync-tag write still saved `status="success"` and was permanently skipped on subsequent syncs.
+
+**Regression tests** `TestProcessOrder_PreservesManualSplitEditsOnPostedTransaction`, `TestProcessOrder_PreservesManualSplitsOnSingleCategoryProvisional`, `TestProcessOrder_StaleHasSplitsFlagWithNoChildrenReappliesSplits`, `TestProcessOrder_MatchingOwnerDoesNotMarkSnapshotOwnerModified`, and `TestProcessOrder_RetriesFailedMetadataDuringReconciliation` in `internal/application/sync/reconciliation_test.go`.
+
+**Fix** Bumped `github.com/eshaffer321/monarch-go/v2` to `v2.4.1` so `Transaction.HasSplits` and `TransactionDetails.Splits` decode Monarch's `hasSplitTransactions` / `splitTransactions` fields and `Transactions.Query` selects `hasSplitTransactions`. Extended `cachedStateMatches` to report `hasExistingSplits` (`transaction.HasSplits` for single-category records, and authoritative `len(current) > 0` from `GetSplits` for split records). For confirmed (`!resolved.inferred`) posted transactions with differing existing splits, reconciliation now logs a warning, skips `applyCachedState` and metadata mutation, finalizes the order as `success` with reason `"preserved existing splits on posted transaction"` (so `itemize learn` can observe the edits), and still reapplies cached state when the posted transaction lost all splits (including when a stale `HasSplits` flag is set with empty children). When `ensureReconciledMetadata` runs on matching state, reconciliation now marks `OwnerModified = true` on the snapshot immediately before issuing a parent or child owner update (never on read-only or already-matching owners), returns `OutcomeError` with the joined error without promoting `status` to `success` on failure, and retries only the missing metadata on the next sync.
+
+**Reference** Branch `fix/reconciliation-edit-and-metadata-safety`.
+
+---
+
 ### 2026-12-26: `credentials.Store.Delete` resurrected stale keyring active selection when deleting a winning fallback-file active provider
 
 **Description** In `(*fallbackStore).deleteLocked` (`internal/infrastructure/credentials/store.go`), `fileBeatsKeyring` required `fileMeta.Provider != key`. When the OS keyring still held an older active pointer for another provider and the fallback file held a newer active selection for `key`, calling `Delete(key)` treated keyring as holding a newer active selection (`keyringHasNewerOtherActive = true`), deleted `key` from the file without stamping a clear sequence, and left the stale keyring active pointer intact—resurrecting the old provider on the next `GetActive()`. This became reachable through the sole public clear-active API once `SetActive("")` was removed.

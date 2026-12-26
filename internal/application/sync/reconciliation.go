@@ -178,11 +178,11 @@ func (o *Orchestrator) reconcileStoredOrder(
 		return true, false, true, &r, nil
 	}
 
-	stateMatches, compareErr := o.cachedStateMatches(ctx, record, transaction)
+	stateMatches, hasExistingSplits, compareErr := o.cachedStateMatches(ctx, record, transaction)
 	if compareErr != nil {
 		return true, false, false, nil, compareErr
 	}
-	if resolved.inferred && transaction.HasSplits && !stateMatches {
+	if resolved.inferred && (transaction.HasSplits || hasExistingSplits) && !stateMatches {
 		// Only the amount and date tie this transaction to the order, and its
 		// splits are someone else's: the user's or another order's. Leave it
 		// to them, and keep waiting for this order's own transaction.
@@ -204,14 +204,33 @@ func (o *Orchestrator) reconcileStoredOrder(
 		return true, false, true, &r, nil
 	}
 
+	preservedManualSplits := !resolved.inferred && hasExistingSplits && !stateMatches
 	ownerModified := false
-	if !stateMatches && !dryRun {
+	if preservedManualSplits {
+		// Monarch confirmed this transaction belongs to the order, and it
+		// already has splits that differ from the cached state (likely a
+		// manual edit). Preserve them and finalize so `itemize learn` can
+		// observe the edit instead of overwriting it.
+		o.logger.Warn("Posted transaction already has edited splits; preserving existing splits",
+			"order_id", order.GetID(),
+			"previous_transaction_id", record.TransactionID,
+			"transaction_id", transaction.ID,
+			"redirected", redirected,
+			"dry_run", dryRun)
+	} else if !stateMatches && !dryRun {
 		if applyErr := o.applyCachedState(ctx, record, transaction); applyErr != nil {
 			return true, false, false, nil, applyErr
 		}
 	} else if stateMatches && (redirected || record.Status == provisionalStatus) && !dryRun {
-		// Failures are logged; the order is still reconciled, as before.
-		ownerModified, _ = o.ensureReconciledMetadata(ctx, record, transaction)
+		var metaErr error
+		ownerModified, metaErr = o.ensureReconciledMetadata(ctx, record, transaction)
+		if metaErr != nil {
+			errReport := buildReconciledRecordReport(order, record, transaction, categoryNameLookup(monarchCategories))
+			errReport.Outcome = OutcomeError
+			errReport.Reason = metaErr.Error()
+			errReport.ReviewThreshold = o.reviewThreshold()
+			return true, false, false, &errReport, fmt.Errorf("reconcile posted transaction metadata: %w", metaErr)
+		}
 	}
 
 	if !dryRun {
@@ -257,8 +276,12 @@ func (o *Orchestrator) reconcileStoredOrder(
 		"previous_transaction_id", record.TransactionID,
 		"transaction_id", transaction.ID,
 		"redirected", redirected,
-		"state_reapplied", !stateMatches)
+		"state_reapplied", !stateMatches && !preservedManualSplits,
+		"preserved_manual_splits", preservedManualSplits)
 	reconciledReport := buildReconciledRecordReport(order, record, transaction, categoryNameLookup(monarchCategories))
+	if preservedManualSplits {
+		reconciledReport.Reason = "preserved existing splits on posted transaction"
+	}
 	reconciledReport.ReviewThreshold = o.reviewThreshold()
 	return true, true, false, &reconciledReport, nil
 }
@@ -267,27 +290,30 @@ func (o *Orchestrator) cachedStateMatches(
 	ctx context.Context,
 	record *storage.ProcessingRecord,
 	transaction *monarch.Transaction,
-) (bool, error) {
+) (bool, bool, error) {
 	if len(record.Splits) == 0 {
+		if transaction.HasSplits {
+			return false, true, nil
+		}
 		if record.CategoryID == "" {
 			// Unmapped single-category provisional orders write item notes without a
 			// CategoryID; already-reconciled multi-row records carry SplitCount > 0.
 			if record.SplitCount == 0 && record.MonarchNotes != "" {
-				return transaction.Notes == record.MonarchNotes, nil
+				return transaction.Notes == record.MonarchNotes, false, nil
 			}
-			return true, nil
+			return true, false, nil
 		}
 		if transaction.Category == nil || transaction.Category.ID != record.CategoryID {
-			return false, nil
+			return false, false, nil
 		}
-		return record.MonarchNotes == "" || transaction.Notes == record.MonarchNotes, nil
+		return record.MonarchNotes == "" || transaction.Notes == record.MonarchNotes, false, nil
 	}
 
 	current, err := o.reconciliationClient.GetSplits(ctx, transaction.ID)
 	if err != nil {
-		return false, fmt.Errorf("get splits for posted transaction %s: %w", transaction.ID, err)
+		return false, false, fmt.Errorf("get splits for posted transaction %s: %w", transaction.ID, err)
 	}
-	return cachedSplitsMatch(record.Splits, current), nil
+	return cachedSplitsMatch(record.Splits, current), len(current) > 0, nil
 }
 
 func (o *Orchestrator) syncMetaForTransaction(record *storage.ProcessingRecord, transaction *monarch.Transaction) handlers.SyncMetadataConfig {
@@ -428,6 +454,14 @@ func (o *Orchestrator) ensureReconciledMetadata(
 			params.NeedsReview = &expectedNeedsReview
 		}
 		if needsOwnerUpdate {
+			// Undo restores the owner only if the snapshot says it was changed.
+			// Mark before mutating so a partial parent/child failure stays undoable.
+			if o.storage != nil && record.TransactionID != "" {
+				if retargetErr := o.storage.RetargetTransactionSnapshot(record.OrderID, record.TransactionID, record.TransactionID, true); retargetErr != nil {
+					return false, fmt.Errorf("mark owner change for undo: %w", retargetErr)
+				}
+				ownerModified = true
+			}
 			ownerID := *o.syncMeta.OwnerUserID
 			params.OwnerUserID = &ownerID
 		}
@@ -491,6 +525,12 @@ func (o *Orchestrator) ensureReconciledMetadata(
 				childParams.NeedsReview = &expectedNeedsReview
 			}
 			if childNeedsOwner {
+				if !ownerModified && o.storage != nil && record.TransactionID != "" {
+					if retargetErr := o.storage.RetargetTransactionSnapshot(record.OrderID, record.TransactionID, record.TransactionID, true); retargetErr != nil {
+						return false, fmt.Errorf("mark owner change for undo: %w", retargetErr)
+					}
+					ownerModified = true
+				}
 				ownerID := *o.syncMeta.OwnerUserID
 				childParams.OwnerUserID = &ownerID
 			}
