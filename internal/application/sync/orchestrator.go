@@ -315,14 +315,38 @@ func (o *Orchestrator) recoverStartedSplit(
 		delete(o.skippedSplits, recovered.transaction.ID) // now this order's, also in a dry run
 		record := o.recoveredRecord(order, recovered)
 		recoveredRecord = record
-		if !opts.DryRun {
-			err = o.finishRecoveredSplit(ctx, order, recovered, record)
-		}
-		if err == nil {
-			o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.transaction.ID)
-			r := buildReconciledRecordReport(order, record, recovered.transaction, categoryNameLookup(monarchCategories))
-			r.ReviewThreshold = o.reviewThreshold()
-			return true, true, false, &r, nil
+		if recovered.holdRefundCount > 0 {
+			holdErr := fmt.Errorf(
+				"confirmed itemize splits on transaction %s, but Walmart order has %d refund charge(s) that still need processing; leaving order unfinalized (remove splits in Monarch to redo purchase and refunds)",
+				recovered.transaction.ID,
+				recovered.holdRefundCount,
+			)
+			if !opts.DryRun {
+				if o.syncMeta.OwnerUserID != nil {
+					if ownerErr := o.markOwnerModifiedForUndo(order.GetID(), recovered.snapshotTxnID, recovered.transaction.ID); ownerErr != nil {
+						err = errors.Join(holdErr, ownerErr)
+					}
+				}
+				if err == nil {
+					if _, metaErr := o.ensureReconciledMetadata(ctx, record, recovered.transaction); metaErr != nil {
+						err = errors.Join(holdErr, fmt.Errorf("finish recovered split metadata: %w", metaErr))
+					} else {
+						err = holdErr
+					}
+				}
+			} else {
+				err = holdErr
+			}
+		} else {
+			if !opts.DryRun {
+				err = o.finishRecoveredSplit(ctx, order, recovered, record)
+			}
+			if err == nil {
+				o.logger.Info("Recovered a split from an interrupted sync", "order_id", order.GetID(), "transaction_id", recovered.transaction.ID)
+				r := buildReconciledRecordReport(order, record, recovered.transaction, categoryNameLookup(monarchCategories))
+				r.ReviewThreshold = o.reviewThreshold()
+				return true, true, false, &r, nil
+			}
 		}
 	}
 	if err != nil {

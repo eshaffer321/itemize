@@ -297,7 +297,8 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 			assert.True(t, ret1[0].WasSplit)
 			assert.True(t, ret1[0].OwnerModified)
 
-			// 2. Superseding when newTxnID already has a snapshot, OR-ing owner_modified.
+			// 2. Superseding when newTxnID already has a snapshot, OR-ing owner_modified,
+			// was_split, and was_consolidated while preserving newTxnID's baseline fields.
 			require.NoError(t, repo.SaveTransactionSnapshot(&TransactionSnapshot{
 				RunID:              runA,
 				OrderID:            "ORD-RET-2",
@@ -305,6 +306,8 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 				Role:               SnapshotRoleMatched,
 				OriginalCategoryID: "cat-pend-2",
 				OwnerModified:      true,
+				WasSplit:           true,
+				WasConsolidated:    true,
 			}))
 			require.NoError(t, repo.SaveTransactionSnapshot(&TransactionSnapshot{
 				RunID:              runB,
@@ -313,6 +316,8 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 				Role:               SnapshotRolePostedReplacement,
 				OriginalCategoryID: "cat-post-2",
 				OwnerModified:      false,
+				WasSplit:           false,
+				WasConsolidated:    false,
 			}))
 			require.NoError(t, repo.RetargetTransactionSnapshot("ORD-RET-2", "TXN-PEND-2", "TXN-POST-2", false))
 			ret2, err := repo.GetTransactionSnapshots("ORD-RET-2")
@@ -321,6 +326,8 @@ func TestSnapshotRepository_SaveGetPreserveRevertAndLatest(t *testing.T) {
 			assert.Equal(t, "TXN-POST-2", ret2[0].TransactionID)
 			assert.Equal(t, "cat-post-2", ret2[0].OriginalCategoryID)
 			assert.True(t, ret2[0].OwnerModified)
+			assert.True(t, ret2[0].WasSplit)
+			assert.True(t, ret2[0].WasConsolidated)
 
 			// 3. Same-ID ownerModified update and legacy no-op.
 			require.NoError(t, repo.RetargetTransactionSnapshot("ORD-RET-2", "TXN-POST-2", "TXN-POST-2", true))

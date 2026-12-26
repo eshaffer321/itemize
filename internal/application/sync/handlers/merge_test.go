@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,6 +47,44 @@ func TestMergeCharges_ReturnsConsolidatorError(t *testing.T) {
 	assert.Nil(t, merged)
 	var unfinished *UnfinishedMergeError
 	assert.False(t, errors.As(err, &unfinished), "with no transactions there is no merge to record")
+}
+
+func TestMergeCharges_PreMergeSnapshotErrorNotWrappedAsUnfinishedMerge(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	failure := errors.Join(ErrPreMergeSnapshot, errors.New("disk full"))
+
+	merged, err := mergeCharges(context.Background(), &mockConsolidator{err: failure}, txns, order, false)
+
+	assert.ErrorIs(t, err, ErrPreMergeSnapshot)
+	assert.Nil(t, merged)
+	var unfinished *UnfinishedMergeError
+	assert.False(t, errors.As(err, &unfinished), "pre-write snapshot failure must not record an unfinished merge")
+}
+
+func TestMergeCharges_PropagatesDeleteErrWithFailedDeletions(t *testing.T) {
+	now := time.Now()
+	order, txns := amazonThreeChargeOrder(now)
+	deleteErr := fmt.Errorf("failed to delete 2 of 2 transactions: %w", clients.ErrMonarchAuth)
+	mc := &mockConsolidator{
+		result: &ConsolidationResult{
+			ConsolidatedTransaction: &monarch.Transaction{ID: "t50", Amount: -100},
+			FailedDeletions:         []string{"t30", "t20"},
+			DeleteErr:               deleteErr,
+		},
+	}
+
+	merged, err := mergeCharges(context.Background(), mc, txns, order, false)
+	assert.Nil(t, merged)
+	require.ErrorIs(t, err, clients.ErrMonarchAuth)
+	assert.True(t, clients.IsMonarchAuthError(err))
+	var unfinished *UnfinishedMergeError
+	require.ErrorAs(t, err, &unfinished)
+	assert.Equal(t, []string{"t30", "t20"}, unfinished.Undeleted)
+	assert.Equal(t, map[string]float64{"t30": -30, "t20": -20}, unfinished.Amounts)
+	assert.True(t, unfinished.UpdateConfirmed)
+	assert.Equal(t, "merged charges into transaction t50 but could not delete t30, t20, so Monarch counts those charges twice until the next sync deletes them: failed to delete 2 of 2 transactions: "+clients.ErrMonarchAuth.Error(), err.Error())
+	assert.NotContains(t, err.Error(), "if the merge into transaction")
 }
 
 // Review (#217): the merge's update landed (the merged transaction carries its
@@ -248,7 +288,14 @@ func TestUnfinishedMergeError(t *testing.T) {
 	assert.Contains(t, partial.Error(), "could not delete t30, t20")
 	assert.NoError(t, partial.Unwrap())
 
+	confirmed := &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}}, UpdateConfirmed: true}
+	assert.Equal(t, "merged charges into transaction t50 but could not delete t30, t20, so Monarch counts those charges twice until the next sync deletes them", confirmed.Error())
+
 	failure := errors.New("update failed")
+	ambiguous := &UnfinishedMergeError{UnfinishedMerge: UnfinishedMerge{Merged: "t50", Undeleted: []string{"t30", "t20"}}, Err: failure}
+	assert.Equal(t, "update failed; if the merge into transaction t50 reached Monarch, the next sync deletes t30, t20", ambiguous.Error())
+	assert.ErrorIs(t, ambiguous, failure)
+
 	wrapped := &UnfinishedMergeError{Err: failure}
 	assert.Equal(t, "update failed", wrapped.Error())
 	assert.ErrorIs(t, wrapped, failure)

@@ -42,6 +42,7 @@ type TransactionConsolidator interface {
 type ConsolidationResult struct {
 	ConsolidatedTransaction *monarch.Transaction
 	FailedDeletions         []string
+	DeleteErr               error
 }
 
 // CategorySplitter categorizes an order's items and builds its Monarch splits

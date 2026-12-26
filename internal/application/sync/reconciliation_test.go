@@ -3,6 +3,7 @@ package sync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -1909,4 +1910,564 @@ func TestProcessOrder_RetriesFailedMetadataDuringReconciliation(t *testing.T) {
 		require.NoError(t, getErr)
 		assert.Equal(t, "success", record.Status)
 	})
+}
+
+// B2 (sub-claim 1): On redirected !stateMatches writes, the pending snapshot's
+// pre-itemize baseline must be retargeted to the posted ID BEFORE applyCachedState
+// runs so post-itemize/reset fields on postedTxn do not replace the baseline.
+func TestProcessOrder_RedirectedMismatchPreservesBaselineSnapshot(t *testing.T) {
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+	ownerNew := "user-new"
+
+	tests := []struct {
+		name      string
+		splits    []storage.SplitDetail
+		catID     string
+		notes     string
+		wantSplit bool
+	}{
+		{
+			name: "split transaction",
+			splits: []storage.SplitDetail{
+				{CategoryID: "home", Amount: -33.57, Notes: "Home:\n- Vase $33.57"},
+				{CategoryID: "household", Amount: -24.71, Notes: "Household:\n- Soap $24.71"},
+			},
+			wantSplit: true,
+		},
+		{
+			name:      "single category transaction",
+			catID:     "auto",
+			notes:     "Auto:\n- Filter $58.28",
+			wantSplit: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			order := reconciliationTestOrder("ORDER-B2-BASE-"+tc.name, orderDate, 58.28)
+			store := storage.NewMockRepository()
+			store.AddRecord(&storage.ProcessingRecord{
+				OrderID:           order.GetID(),
+				Provider:          "Amazon",
+				TransactionID:     "pending-1",
+				OrderDate:         orderDate,
+				ProcessedAt:       orderDate,
+				TransactionAmount: -58.28,
+				SplitCount:        len(tc.splits),
+				CategoryID:        tc.catID,
+				MonarchNotes:      tc.notes,
+				Status:            "provisional",
+				Splits:            tc.splits,
+			})
+			require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+				OrderID:              order.GetID(),
+				TransactionID:        "pending-1",
+				Role:                 storage.SnapshotRoleMatched,
+				WasSplit:             tc.wantSplit,
+				OriginalAmount:       -58.28,
+				OriginalCategoryID:   "cat-orig",
+				OriginalCategoryName: "Original",
+				OriginalNotes:        "my pre-sync note",
+				OriginalTagIDs:       []string{"tag-orig"},
+				OriginalOwnerUserID:  "user-orig",
+				OwnerModified:        false,
+			}))
+
+			posted := &monarch.Transaction{
+				ID:          "posted-1",
+				Amount:      -58.28,
+				Date:        monarch.Date{Time: orderDate},
+				Category:    &monarch.TransactionCategory{ID: "cat-reset", Name: "Reset"},
+				Notes:       "bank reset note",
+				Tags:        []*monarch.Tag{{ID: "tag-post"}},
+				OwnedByUser: &monarch.HouseholdUser{ID: "user-other"},
+			}
+			client := &reconciliationTestClient{
+				detailsByID: map[string]*monarch.TransactionDetails{
+					"pending-1": {Transaction: posted},
+				},
+			}
+			orch := &Orchestrator{
+				storage:              store,
+				reconciliationClient: client,
+				syncMeta:             handlers.SyncMetadataConfig{OwnerUserID: &ownerNew},
+				logger:               reconciliationTestLogger(),
+			}
+			orch.syncMeta.RecordSnapshot = orch.recordTransactionSnapshot
+
+			processed, skipped, err := orch.processOrder(
+				context.Background(),
+				order,
+				[]*monarch.Transaction{posted},
+				make(map[string]bool),
+				nil,
+				nil,
+				Options{},
+			)
+			require.NoError(t, err)
+			assert.True(t, processed)
+			assert.False(t, skipped)
+
+			snaps, err := store.GetTransactionSnapshots(order.GetID())
+			require.NoError(t, err)
+			require.Len(t, snaps, 1)
+			assert.Equal(t, "posted-1", snaps[0].TransactionID)
+			assert.Equal(t, storage.SnapshotRolePostedReplacement, snaps[0].Role)
+			assert.Equal(t, "cat-orig", snaps[0].OriginalCategoryID)
+			assert.Equal(t, "Original", snaps[0].OriginalCategoryName)
+			assert.Equal(t, "my pre-sync note", snaps[0].OriginalNotes)
+			assert.Equal(t, []string{"tag-orig"}, snaps[0].OriginalTagIDs)
+			assert.Equal(t, "user-orig", snaps[0].OriginalOwnerUserID)
+			assert.Equal(t, tc.wantSplit, snaps[0].WasSplit)
+			assert.True(t, snaps[0].OwnerModified)
+		})
+	}
+
+	t.Run("baseline snapshot stays intact when applyCachedState fails and retries", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-B2-RETRY", orderDate, 58.28)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           order.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-retry",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -58.28,
+			SplitCount:        2,
+			Status:            "provisional",
+			Splits: []storage.SplitDetail{
+				{CategoryID: "home", Amount: -33.57, Notes: "Home:\n- Vase $33.57"},
+				{CategoryID: "household", Amount: -24.71, Notes: "Household:\n- Soap $24.71"},
+			},
+		})
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID:            order.GetID(),
+			TransactionID:      "pending-retry",
+			Role:               storage.SnapshotRoleMatched,
+			WasSplit:           true,
+			OriginalCategoryID: "cat-orig",
+			OriginalNotes:      "my pre-sync note",
+			OriginalTagIDs:     []string{"tag-orig"},
+		}))
+
+		posted := &monarch.Transaction{
+			ID:       "posted-retry",
+			Amount:   -58.28,
+			Date:     monarch.Date{Time: orderDate},
+			Category: &monarch.TransactionCategory{ID: "cat-reset", Name: "Reset"},
+			Notes:    "bank reset note",
+		}
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-retry": {Transaction: posted},
+			},
+			tagsErrByID: map[string]error{"posted-retry": errors.New("tag api down")},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "sync-tag"},
+			logger:               reconciliationTestLogger(),
+		}
+		orch.syncMeta.RecordSnapshot = orch.recordTransactionSnapshot
+
+		// Run 1 fails post-primary tag write; baseline snapshot must already be preserved on posted-retry.
+		processed, _, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+		require.Error(t, err)
+		assert.False(t, processed)
+		rec, err := store.GetRecord(order.GetID())
+		require.NoError(t, err)
+		assert.Equal(t, "provisional", rec.Status)
+
+		snaps, err := store.GetTransactionSnapshots(order.GetID())
+		require.NoError(t, err)
+		require.Len(t, snaps, 1)
+		assert.Equal(t, "posted-retry", snaps[0].TransactionID)
+		assert.Equal(t, "cat-orig", snaps[0].OriginalCategoryID)
+		assert.Equal(t, "my pre-sync note", snaps[0].OriginalNotes)
+
+		// Run 2 clears tag error and exposes the applied splits; reconciliation finishes via metadata without re-splitting.
+		delete(client.tagsErrByID, "posted-retry")
+		client.updatedSplitsID = ""
+		client.splitsByID = map[string][]*monarch.TransactionSplit{
+			"posted-retry": {
+				{ID: "c1", CategoryID: "home", Amount: -33.57, Notes: "Home:\n- Vase $33.57"},
+				{ID: "c2", CategoryID: "household", Amount: -24.71, Notes: "Household:\n- Soap $24.71"},
+			},
+		}
+		processed, _, err = orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+		assert.Empty(t, client.updatedSplitsID, "must not re-send UpdateSplits on metadata retry")
+		assert.Equal(t, []string{"sync-tag"}, client.tagsByID["posted-retry"])
+
+		rec, err = store.GetRecord(order.GetID())
+		require.NoError(t, err)
+		assert.Equal(t, "success", rec.Status)
+		assert.Equal(t, "posted-retry", rec.TransactionID)
+	})
+
+	t.Run("retargeted retry with OwnerUserID configured later still marks owner_modified on posted snapshot", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-B2-OWNER-RETRY", orderDate, 58.28)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           order.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-owner",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -58.28,
+			SplitCount:        2,
+			Status:            "provisional",
+			Splits: []storage.SplitDetail{
+				{CategoryID: "home", Amount: -33.57, Notes: "Home:\n- Vase $33.57"},
+				{CategoryID: "household", Amount: -24.71, Notes: "Household:\n- Soap $24.71"},
+			},
+		})
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID:             order.GetID(),
+			TransactionID:       "pending-owner",
+			Role:                storage.SnapshotRoleMatched,
+			WasSplit:            true,
+			OriginalCategoryID:  "cat-orig",
+			OriginalNotes:       "my pre-sync note",
+			OriginalOwnerUserID: "user-orig",
+			OwnerModified:       false,
+		}))
+
+		posted := &monarch.Transaction{
+			ID:          "posted-owner",
+			Amount:      -58.28,
+			Date:        monarch.Date{Time: orderDate},
+			Category:    &monarch.TransactionCategory{ID: "cat-reset", Name: "Reset"},
+			Notes:       "bank reset note",
+			OwnedByUser: &monarch.HouseholdUser{ID: "user-orig"},
+		}
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-owner": {Transaction: posted},
+			},
+			tagsErrByID: map[string]error{"posted-owner": errors.New("tag api down")},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "sync-tag"},
+			logger:               reconciliationTestLogger(),
+		}
+		orch.syncMeta.RecordSnapshot = orch.recordTransactionSnapshot
+
+		// Run 1: OwnerUserID is nil; retargets pending-owner -> posted-owner and fails on tag write.
+		_, _, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+		require.Error(t, err)
+
+		// Run 2: OwnerUserID is now configured; stateMatches is true and owner update runs.
+		delete(client.tagsErrByID, "posted-owner")
+		client.splitsByID = map[string][]*monarch.TransactionSplit{
+			"posted-owner": {
+				{ID: "c1", CategoryID: "home", Amount: -33.57, Notes: "Home:\n- Vase $33.57"},
+				{ID: "c2", CategoryID: "household", Amount: -24.71, Notes: "Household:\n- Soap $24.71"},
+			},
+		}
+		orch.syncMeta.OwnerUserID = &ownerNew
+		processed, _, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+		require.NoError(t, err)
+		assert.True(t, processed)
+
+		snaps, err := store.GetTransactionSnapshots(order.GetID())
+		require.NoError(t, err)
+		require.Len(t, snaps, 1)
+		assert.Equal(t, "posted-owner", snaps[0].TransactionID)
+		assert.Equal(t, "cat-orig", snaps[0].OriginalCategoryID)
+		assert.Equal(t, "my pre-sync note", snaps[0].OriginalNotes)
+		assert.Equal(t, "user-orig", snaps[0].OriginalOwnerUserID)
+		assert.True(t, snaps[0].OwnerModified, "posted snapshot must record owner_modified=true for undo")
+	})
+
+	t.Run("split total validation abort leaves pending snapshot unretargeted", func(t *testing.T) {
+		order := reconciliationTestOrder("ORDER-B2-MISMATCH-ABORT", orderDate, 100.05)
+		store := storage.NewMockRepository()
+		store.AddRecord(&storage.ProcessingRecord{
+			OrderID:           order.GetID(),
+			Provider:          "Amazon",
+			TransactionID:     "pending-abort",
+			OrderDate:         orderDate,
+			ProcessedAt:       orderDate,
+			TransactionAmount: -100.05,
+			SplitCount:        2,
+			Status:            "provisional",
+			Splits: []storage.SplitDetail{
+				{CategoryID: "home", Amount: -30.00, Notes: "Home"},
+				{CategoryID: "groc", Amount: -70.00, Notes: "Groceries"},
+			},
+		})
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			OrderID:            order.GetID(),
+			TransactionID:      "pending-abort",
+			Role:               storage.SnapshotRoleMatched,
+			WasSplit:           true,
+			OriginalCategoryID: "cat-orig",
+			OriginalNotes:      "my pre-sync note",
+		}))
+
+		posted := &monarch.Transaction{
+			ID:     "posted-abort",
+			Amount: -100.05,
+			Date:   monarch.Date{Time: orderDate},
+		}
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"pending-abort": {Transaction: posted},
+			},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			logger:               reconciliationTestLogger(),
+		}
+		orch.syncMeta.RecordSnapshot = orch.recordTransactionSnapshot
+
+		_, _, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+		require.ErrorContains(t, err, "does not match posted transaction")
+		assert.Empty(t, client.updatedSplitsID)
+
+		snaps, err := store.GetTransactionSnapshots(order.GetID())
+		require.NoError(t, err)
+		require.Len(t, snaps, 1)
+		assert.Equal(t, "pending-abort", snaps[0].TransactionID, "must not retarget snapshot when applyCachedState aborts before writing")
+		assert.Equal(t, "cat-orig", snaps[0].OriginalCategoryID)
+	})
+}
+
+// B2 (sub-claim 3): applyCachedState adjusts the largest-magnitude split when a
+// settled posted transaction differs from the cached split sum by up to ±$0.01.
+func TestProcessOrder_ApplyCachedStateAdjustsOneCentSettledSplitDelta(t *testing.T) {
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+
+	tests := []struct {
+		name         string
+		cachedSplits []storage.SplitDetail
+		postedAmount float64
+		wantAmounts  []float64
+		wantErr      bool
+	}{
+		{
+			name: "purchase settles 1 cent higher",
+			cachedSplits: []storage.SplitDetail{
+				{CategoryID: "home", Amount: -30.00, Notes: "Home"},
+				{CategoryID: "groc", Amount: -70.00, Notes: "Groceries"},
+			},
+			postedAmount: -100.01,
+			wantAmounts:  []float64{-30.00, -70.01},
+		},
+		{
+			name: "purchase settles 1 cent lower",
+			cachedSplits: []storage.SplitDetail{
+				{CategoryID: "home", Amount: -30.00, Notes: "Home"},
+				{CategoryID: "groc", Amount: -70.00, Notes: "Groceries"},
+			},
+			postedAmount: -99.99,
+			wantAmounts:  []float64{-30.00, -69.99},
+		},
+		{
+			name: "refund settles 1 cent higher",
+			cachedSplits: []storage.SplitDetail{
+				{CategoryID: "home", Amount: 30.00, Notes: "Home"},
+				{CategoryID: "groc", Amount: 70.00, Notes: "Groceries"},
+			},
+			postedAmount: 100.01,
+			wantAmounts:  []float64{30.00, 70.01},
+		},
+		{
+			name: "delta beyond 1 cent still errors",
+			cachedSplits: []storage.SplitDetail{
+				{CategoryID: "home", Amount: -30.00, Notes: "Home"},
+				{CategoryID: "groc", Amount: -70.00, Notes: "Groceries"},
+			},
+			postedAmount: -100.05,
+			wantErr:      true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			store := storage.NewMockRepository()
+			order := reconciliationTestOrder("ORDER-DELTA-"+tc.name, orderDate, -tc.postedAmount)
+			cachedSum := 0.0
+			for _, sp := range tc.cachedSplits {
+				cachedSum += sp.Amount
+			}
+			recAmt := tc.postedAmount
+			if !tc.wantErr {
+				recAmt = cachedSum
+			}
+			store.AddRecord(&storage.ProcessingRecord{
+				OrderID:           order.GetID(),
+				Provider:          "Amazon",
+				TransactionID:     "pending-delta",
+				OrderDate:         orderDate,
+				ProcessedAt:       orderDate,
+				TransactionAmount: recAmt,
+				SplitCount:        len(tc.cachedSplits),
+				Status:            "provisional",
+				Splits:            tc.cachedSplits,
+			})
+			posted := &monarch.Transaction{
+				ID:     "posted-delta",
+				Amount: tc.postedAmount,
+				Date:   monarch.Date{Time: orderDate},
+			}
+			client := &reconciliationTestClient{
+				detailsByID: map[string]*monarch.TransactionDetails{
+					"pending-delta": {Transaction: posted},
+				},
+			}
+			orch := &Orchestrator{
+				storage:              store,
+				reconciliationClient: client,
+				logger:               reconciliationTestLogger(),
+			}
+
+			_, _, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+			if tc.wantErr {
+				require.ErrorContains(t, err, "does not match posted transaction")
+				assert.Empty(t, client.updatedSplitsID)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, client.updatedSplits, len(tc.wantAmounts))
+			got := make([]float64, len(client.updatedSplits))
+			for i, sp := range client.updatedSplits {
+				got[i] = sp.Amount
+			}
+			assert.Equal(t, tc.wantAmounts, got)
+		})
+	}
+}
+
+// B4: When ApplySingleTransaction fails on a post-primary tag write inside
+// applyCachedState, reconciliation keeps the record provisional and retries via
+// ensureReconciledMetadata on the next sync.
+func TestProcessOrder_ApplyCachedStateSingleTagFailureRemainsRetryable(t *testing.T) {
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+	order := reconciliationTestOrder("ORDER-B4-SINGLE", orderDate, 42.00)
+	store := storage.NewMockRepository()
+	store.AddRecord(&storage.ProcessingRecord{
+		OrderID:           order.GetID(),
+		Provider:          "Amazon",
+		TransactionID:     "txn-b4-single",
+		OrderDate:         orderDate,
+		ProcessedAt:       orderDate,
+		TransactionAmount: -42.00,
+		Status:            "provisional",
+		CategoryID:        "groc",
+		CategoryName:      "Groceries",
+		MonarchNotes:      "Groceries:\n- Milk $42.00",
+	})
+	posted := &monarch.Transaction{
+		ID:       "txn-b4-single",
+		Amount:   -42.00,
+		Date:     monarch.Date{Time: orderDate},
+		Category: &monarch.TransactionCategory{ID: "uncat", Name: "Uncategorized"},
+	}
+	client := &reconciliationTestClient{
+		detailsByID: map[string]*monarch.TransactionDetails{
+			"txn-b4-single": {Transaction: posted},
+		},
+		tagsErrByID: map[string]error{"txn-b4-single": errors.New("tag api down")},
+	}
+	orch := &Orchestrator{
+		storage:              store,
+		reconciliationClient: client,
+		syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "sync-tag"},
+		logger:               reconciliationTestLogger(),
+	}
+
+	processed, _, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+	require.Error(t, err)
+	assert.False(t, processed)
+	rec, err := store.GetRecord(order.GetID())
+	require.NoError(t, err)
+	assert.Equal(t, "provisional", rec.Status)
+
+	delete(client.tagsErrByID, "txn-b4-single")
+	posted.Category = &monarch.TransactionCategory{ID: "groc", Name: "Groceries"}
+	posted.Notes = "Groceries:\n- Milk $42.00"
+	processed, _, err = orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+	require.NoError(t, err)
+	assert.True(t, processed)
+	assert.Equal(t, []string{"sync-tag"}, client.tagsByID["txn-b4-single"])
+	rec, err = store.GetRecord(order.GetID())
+	require.NoError(t, err)
+	assert.Equal(t, "success", rec.Status)
+}
+
+// When sameIDSafeRepairNeeded repairs a status="success" transaction with a
+// [TEMP] category and fails on the post-primary sync-tag write, the record is
+// downgraded to provisional so the next sync retries the tag via
+// ensureReconciledMetadata instead of skipping as already processed.
+func TestProcessOrder_SameIDSafeRepairTagFailureRemainsRetryable(t *testing.T) {
+	orderDate := time.Date(2026, 7, 26, 0, 0, 0, 0, time.UTC)
+	order := reconciliationTestOrder("ORDER-B4-REPAIR", orderDate, 42.00)
+	store := storage.NewMockRepository()
+	store.AddRecord(&storage.ProcessingRecord{
+		OrderID:           order.GetID(),
+		Provider:          "Amazon",
+		TransactionID:     "txn-b4-repair",
+		OrderDate:         orderDate,
+		ProcessedAt:       orderDate,
+		TransactionAmount: -42.00,
+		Status:            "success",
+		CategoryID:        "groc",
+		CategoryName:      "Groceries",
+		MonarchNotes:      "Groceries:\n- Milk $42.00",
+	})
+	posted := &monarch.Transaction{
+		ID:       "txn-b4-repair",
+		Amount:   -42.00,
+		Date:     monarch.Date{Time: orderDate},
+		Category: &monarch.TransactionCategory{ID: "temp", Name: "[TEMP] Pending"},
+	}
+	client := &reconciliationTestClient{
+		detailsByID: map[string]*monarch.TransactionDetails{
+			"txn-b4-repair": {Transaction: posted},
+		},
+		tagsErrByID: map[string]error{"txn-b4-repair": errors.New("tag api down")},
+	}
+	orch := &Orchestrator{
+		storage:              store,
+		reconciliationClient: client,
+		syncMeta:             handlers.SyncMetadataConfig{SyncTagID: "sync-tag"},
+		logger:               reconciliationTestLogger(),
+	}
+
+	processed, _, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+	require.ErrorContains(t, err, "tag api down")
+	assert.False(t, processed)
+	require.NotNil(t, client.updatedCalls["txn-b4-repair"])
+	require.NotNil(t, client.updatedCalls["txn-b4-repair"].CategoryID)
+	assert.Equal(t, "groc", *client.updatedCalls["txn-b4-repair"].CategoryID)
+	require.NotNil(t, client.updatedCalls["txn-b4-repair"].Notes)
+	assert.Equal(t, "Groceries:\n- Milk $42.00", *client.updatedCalls["txn-b4-repair"].Notes)
+	rec, err := store.GetRecord(order.GetID())
+	require.NoError(t, err)
+	assert.Equal(t, "provisional", rec.Status)
+	assert.Contains(t, rec.ErrorMessage, "tag api down")
+
+	// Simulate the primary update having landed on Monarch while the tag write failed.
+	delete(client.tagsErrByID, "txn-b4-repair")
+	client.updatedCalls = nil
+	client.updatedTransactionID = ""
+	posted.Category = &monarch.TransactionCategory{ID: "groc", Name: "Groceries"}
+	posted.Notes = "Groceries:\n- Milk $42.00"
+	processed, skipped, err := orch.processOrder(context.Background(), order, []*monarch.Transaction{posted}, make(map[string]bool), nil, nil, Options{})
+	require.NoError(t, err)
+	assert.True(t, processed)
+	assert.False(t, skipped)
+	assert.Empty(t, client.updatedCalls, "next sync should only apply missing metadata, not rewrite category/notes")
+	assert.Equal(t, []string{"sync-tag"}, client.tagsByID["txn-b4-repair"])
+	rec, err = store.GetRecord(order.GetID())
+	require.NoError(t, err)
+	assert.Equal(t, "success", rec.Status)
+	assert.Empty(t, rec.ErrorMessage)
 }

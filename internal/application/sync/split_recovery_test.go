@@ -9,9 +9,13 @@ import (
 
 	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	amazonprovider "github.com/eshaffer321/itemize/internal/adapters/providers/amazon"
+	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/application/undo"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
+	walmartclient "github.com/eshaffer321/walmart-client-go/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,6 +44,9 @@ func (s *splitTxService) Update(ctx context.Context, id string, params *monarch.
 func (s *splitTxService) Query() monarch.TransactionQueryBuilder {
 	var list []*monarch.Transaction
 	for id, tx := range s.txns {
+		if tx != nil && tx.IsSplitTransaction {
+			continue
+		}
 		if len(s.splits[id]) == 0 {
 			list = append(list, tx)
 		} else if !s.hideSplitParents {
@@ -505,4 +512,367 @@ func TestRun_ForceSkipsRecoveryOfOrdinaryOrder(t *testing.T) {
 	require.NotNil(t, record)
 	assert.Equal(t, "pending", record.Status)
 	assert.Empty(t, record.TransactionID, "not recovered onto the split credit")
+}
+
+func newSingleTxRecoveryEnv(
+	t *testing.T,
+	providerName, displayName string,
+	order providers.Order,
+	txID, merchant string,
+	amount float64,
+	confidence string,
+	lostReply bool,
+	updateErrOnFirstRun error,
+) (*Orchestrator, *flakyStore, *splitTxService, *monarch.Transaction, time.Time) {
+	t.Helper()
+	testenv.Isolate(t)
+	date := order.GetDate()
+	db, err := storage.NewStorage(filepath.Join(t.TempDir(), "itemize.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	store := &flakyStore{Repository: db}
+	tx := &monarch.Transaction{
+		ID:       txID,
+		Date:     monarch.Date{Time: date},
+		Amount:   amount,
+		Notes:    "orig-note",
+		Category: &monarch.TransactionCategory{ID: "cat-mine", Name: "Mine"},
+		Merchant: &monarch.Merchant{Name: merchant},
+	}
+	txSvc := &splitTxService{
+		hideSplitParents: true,
+		integTxService: &integTxService{
+			categories: []*monarch.TransactionCategory{
+				{ID: "cat-tools", Name: "Tools", Group: &monarch.CategoryGroup{Type: "expense"}},
+				{ID: "cat-home", Name: "Home", Group: &monarch.CategoryGroup{Type: "expense"}},
+			},
+			splits: map[string][]*monarch.TransactionSplit{},
+			txns:   map[string]*monarch.Transaction{txID: tx},
+		},
+	}
+	if lostReply {
+		txSvc.lostSplitReply = errors.New("bad gateway")
+	}
+	if updateErrOnFirstRun != nil {
+		txSvc.updateErr = updateErrOnFirstRun
+	}
+	llm := &stubLLMChat{response: `{"categorizations":[` +
+		`{"item_name":"Drill","category_id":"cat-tools","category_name":"Tools","confidence":` + confidence + `},` +
+		`{"item_name":"Paint","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`}
+	prov := &integProvider{name: providerName, display: displayName, orders: []providers.Order{order}}
+	orch := NewOrchestrator(prov, &clients.Clients{
+		Monarch:     &monarch.Client{Transactions: txSvc},
+		Categorizer: newTestCategorizer(llm, nil, "test-model"),
+	}, store, reconciliationTestLogger())
+
+	firstRes, err := orch.Run(context.Background(), Options{LookbackDays: 7})
+	require.NoError(t, err)
+	assert.Equal(t, 0, firstRes.ProcessedCount)
+	assert.Equal(t, 1, firstRes.ErrorCount)
+	require.Len(t, txSvc.splits[txID], 2)
+	rec, err := store.GetRecord(order.GetID())
+	require.NoError(t, err)
+	require.True(t, rec == nil || rec.Status != "success")
+
+	txSvc.lostSplitReply = nil
+	txSvc.updateErr = nil
+	txSvc.calls = nil
+	return orch, store, txSvc, tx, date
+}
+
+// B1: Single-transaction Amazon orders with a single active matched snapshot
+// recover cleanly after a lost split reply (or B4 post-split metadata failure)
+// without matching a competing same-amount neighbor order.
+func TestRun_RecoversSingleTxAmazonSplitLostReply(t *testing.T) {
+	t.Run("lost UpdateSplits reply with competing same-amount neighbor", func(t *testing.T) {
+		date := time.Now().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+		amzOrder := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+			ID: "AMZ-REC-1", Date: date, Total: 165, Subtotal: 165,
+			Items: []*amazonprovider.ParsedOrderItem{
+				{Name: "Drill", Price: 100, Quantity: 1},
+				{Name: "Paint", Price: 65, Quantity: 1},
+			},
+			Transactions: []*amazonprovider.ParsedTransaction{{Date: date, Amount: 165, Type: "charge", Last4: "1234"}},
+		}, nil)
+		neighborOrder := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+			ID: "AMZ-NEIGHBOR", Date: date, Total: 165, Subtotal: 165,
+			Items: []*amazonprovider.ParsedOrderItem{
+				{Name: "Drill", Price: 100, Quantity: 1},
+				{Name: "Paint", Price: 65, Quantity: 1},
+			},
+			Transactions: []*amazonprovider.ParsedTransaction{{Date: date, Amount: 165, Type: "charge", Last4: "1234"}},
+		}, nil)
+
+		orch, store, txSvc, _, _ := newSingleTxRecoveryEnv(t, "amazon", "Amazon", amzOrder, "TXN-AMZ", "Amazon", -165, "0.95", true, nil)
+		neighborTx := &monarch.Transaction{
+			ID: "TXN-NEIGHBOR", Date: monarch.Date{Time: date}, Amount: -165,
+			Notes: "neighbor", Category: &monarch.TransactionCategory{ID: "cat-mine", Name: "Mine"},
+			Merchant: &monarch.Merchant{Name: "Amazon"},
+		}
+		txSvc.txns["TXN-NEIGHBOR"] = neighborTx
+		orch.provider.(*integProvider).orders = []providers.Order{amzOrder, neighborOrder}
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 7})
+		require.NoError(t, err)
+		assert.Equal(t, 2, res.ProcessedCount)
+		assert.Zero(t, res.ErrorCount)
+		assert.NotContains(t, txSvc.calls, "update_splits:TXN-AMZ")
+		assert.Contains(t, txSvc.calls, "update_splits:TXN-NEIGHBOR")
+
+		rec, err := store.GetRecord("AMZ-REC-1")
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "success", rec.Status)
+		assert.Equal(t, "TXN-AMZ", rec.TransactionID)
+		assert.Len(t, rec.Splits, 2)
+
+		neighborRec, err := store.GetRecord("AMZ-NEIGHBOR")
+		require.NoError(t, err)
+		require.NotNil(t, neighborRec)
+		assert.Equal(t, "success", neighborRec.Status)
+		assert.Equal(t, "TXN-NEIGHBOR", neighborRec.TransactionID)
+	})
+
+	t.Run("B4 post-split metadata failure recovers and writes NeedsReview on next sync", func(t *testing.T) {
+		date := time.Now().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+		amzOrder := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+			ID: "AMZ-META-1", Date: date, Total: 165, Subtotal: 165,
+			Items: []*amazonprovider.ParsedOrderItem{
+				{Name: "Drill", Price: 100, Quantity: 1},
+				{Name: "Paint", Price: 65, Quantity: 1},
+			},
+			Transactions: []*amazonprovider.ParsedTransaction{{Date: date, Amount: 165, Type: "charge", Last4: "1234"}},
+		}, nil)
+
+		orch, store, txSvc, tx, _ := newSingleTxRecoveryEnv(t, "amazon", "Amazon", amzOrder, "TXN-AMZ-META", "Amazon", -165, "0.1", false, errors.New("parent metadata failed"))
+		assert.False(t, tx.NeedsReview, "parent metadata write failed on run 1")
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 7})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ProcessedCount)
+		assert.Zero(t, res.ErrorCount)
+		assert.NotContains(t, txSvc.calls, "update_splits:TXN-AMZ-META")
+		assert.True(t, tx.NeedsReview, "recovery must finish failed NeedsReview metadata")
+
+		rec, err := store.GetRecord("AMZ-META-1")
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "success", rec.Status)
+		assert.Equal(t, "TXN-AMZ-META", rec.TransactionID)
+	})
+}
+
+// B1: Single-transaction Walmart orders without refund charges recover cleanly;
+// Walmart orders WITH refund charges hold/skip the split transaction instead of
+// marking success and silently skipping inline refunds.
+func TestRun_SingleTxWalmartSplitRecovery(t *testing.T) {
+	t.Run("without refund charges recovers cleanly", func(t *testing.T) {
+		date := time.Now().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+		wmOrder := newTestWalmartOrder("WM-REC-NO-REF", date, 165, []float64{165}, []walmartclient.OrderItem{
+			walmartFixtureItem("i1", "Drill", 100, ""),
+			walmartFixtureItem("i2", "Paint", 65, ""),
+		}, nil)
+
+		orch, store, txSvc, _, _ := newSingleTxRecoveryEnv(t, "walmart", "Walmart", wmOrder, "TXN-WM", "Walmart", -165, "0.95", true, nil)
+		txSvc.txns["TXN-NEIGHBOR"] = &monarch.Transaction{
+			ID: "TXN-NEIGHBOR", Date: monarch.Date{Time: date}, Amount: -165,
+			Notes: "neighbor", Category: &monarch.TransactionCategory{ID: "cat-mine", Name: "Mine"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		}
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 7})
+		require.NoError(t, err)
+		assert.Equal(t, 1, res.ProcessedCount)
+		assert.Zero(t, res.ErrorCount)
+		assert.NotContains(t, txSvc.calls, "update_splits:TXN-WM")
+		assert.NotContains(t, txSvc.calls, "update_splits:TXN-NEIGHBOR")
+
+		rec, err := store.GetRecord("WM-REC-NO-REF")
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "success", rec.Status)
+		assert.Equal(t, "TXN-WM", rec.TransactionID)
+	})
+
+	t.Run("with refund charges holds split transaction instead of marking success", func(t *testing.T) {
+		date := time.Now().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+		wmOrder := newTestWalmartOrder("WM-REC-WITH-REF", date, 165, []float64{165, -25}, []walmartclient.OrderItem{
+			walmartFixtureItem("i1", "Drill", 140, ""),
+		}, []walmartclient.OrderItem{
+			walmartFixtureItem("r1", "Paint", 25, "RET-1"),
+		})
+
+		orch, store, txSvc, tx, _ := newSingleTxRecoveryEnv(t, "walmart", "Walmart", wmOrder, "TXN-WM-REF", "Walmart", -165, "0.95", true, nil)
+		txSvc.txns["TXN-NEIGHBOR"] = &monarch.Transaction{
+			ID: "TXN-NEIGHBOR", Date: monarch.Date{Time: date}, Amount: -165,
+			Notes: "neighbor", Category: &monarch.TransactionCategory{ID: "cat-mine", Name: "Mine"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		}
+		txSvc.txns["TXN-REFUND-CREDIT"] = &monarch.Transaction{
+			ID: "TXN-REFUND-CREDIT", Date: monarch.Date{Time: date}, Amount: 25,
+			Notes: "refund", Category: &monarch.TransactionCategory{ID: "cat-mine", Name: "Mine"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		}
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 7})
+		require.NoError(t, err)
+		assert.Zero(t, res.ProcessedCount)
+		assert.Zero(t, res.SkippedCount)
+		assert.Equal(t, 1, res.ErrorCount)
+		require.Len(t, res.OrderReports, 1)
+		assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
+		assert.Contains(t, res.OrderReports[0].Reason, "confirmed itemize splits")
+		assert.Contains(t, res.OrderReports[0].Reason, "1 refund charge(s)")
+		// Lost reply left the review decision unknown, so recovery flags parent
+		// and children for review without re-splitting or touching neighbor/refund.
+		assert.True(t, tx.NeedsReview)
+		assert.True(t, txSvc.txns["TXN-WM-REF-sp-1"].NeedsReview)
+		assert.True(t, txSvc.txns["TXN-WM-REF-sp-2"].NeedsReview)
+		assert.Equal(t, []string{"update:TXN-WM-REF", "update:TXN-WM-REF-sp-1", "update:TXN-WM-REF-sp-2"}, txSvc.calls)
+
+		rec, err := store.GetRecord("WM-REC-WITH-REF")
+		require.NoError(t, err)
+		require.True(t, rec == nil || rec.Status != "success")
+	})
+
+	t.Run("with refund charges and B4 metadata failure finishes metadata while holding order", func(t *testing.T) {
+		date := time.Now().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+		wmOrder := newTestWalmartOrder("WM-REC-REF-META", date, 165, []float64{165, -25}, []walmartclient.OrderItem{
+			walmartFixtureItem("i1", "Drill", 140, ""),
+		}, []walmartclient.OrderItem{
+			walmartFixtureItem("r1", "Paint", 25, "RET-1"),
+		})
+
+		orch, store, txSvc, tx, _ := newSingleTxRecoveryEnv(t, "walmart", "Walmart", wmOrder, "TXN-WM-REF-META", "Walmart", -165, "0.1", false, errors.New("parent metadata failed"))
+		assert.False(t, tx.NeedsReview, "parent metadata write failed on run 1")
+		txSvc.txns["TXN-NEIGHBOR"] = &monarch.Transaction{
+			ID: "TXN-NEIGHBOR", Date: monarch.Date{Time: date}, Amount: -165,
+			Notes: "neighbor", Category: &monarch.TransactionCategory{ID: "cat-mine", Name: "Mine"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		}
+		txSvc.txns["TXN-REFUND-CREDIT"] = &monarch.Transaction{
+			ID: "TXN-REFUND-CREDIT", Date: monarch.Date{Time: date}, Amount: 25,
+			Notes: "refund", Category: &monarch.TransactionCategory{ID: "cat-mine", Name: "Mine"},
+			Merchant: &monarch.Merchant{Name: "Walmart"},
+		}
+
+		res, err := orch.Run(context.Background(), Options{LookbackDays: 7})
+		require.NoError(t, err)
+		assert.Zero(t, res.ProcessedCount)
+		assert.Zero(t, res.SkippedCount)
+		assert.Equal(t, 1, res.ErrorCount)
+		require.Len(t, res.OrderReports, 1)
+		assert.Equal(t, OutcomeError, res.OrderReports[0].Outcome)
+		assert.Contains(t, res.OrderReports[0].Reason, "confirmed itemize splits")
+		assert.Contains(t, res.OrderReports[0].Reason, "1 refund charge(s)")
+		assert.True(t, tx.NeedsReview, "recovery must finish failed NeedsReview metadata while holding order for refunds")
+		assert.NotContains(t, txSvc.calls, "update_splits:TXN-WM-REF-META")
+		assert.NotContains(t, txSvc.calls, "update_splits:TXN-NEIGHBOR")
+		assert.NotContains(t, txSvc.calls, "update:TXN-REFUND-CREDIT")
+
+		rec, err := store.GetRecord("WM-REC-REF-META")
+		require.NoError(t, err)
+		require.True(t, rec == nil || rec.Status != "success")
+	})
+}
+
+func TestFindStartedSplit_AmazonWalmartExclusions(t *testing.T) {
+	date := time.Now().AddDate(0, 0, -2).Truncate(24 * time.Hour)
+	setup := func(t *testing.T) (*Orchestrator, *storage.MockRepository, *reconciliationTestClient, int64) {
+		t.Helper()
+		store := storage.NewMockRepository()
+		runID, err := store.StartSyncRun("amazon", 7, false)
+		require.NoError(t, err)
+		client := &reconciliationTestClient{
+			detailsByID: map[string]*monarch.TransactionDetails{
+				"TX-1": {Transaction: &monarch.Transaction{ID: "TX-1", Amount: -100, Date: monarch.Date{Time: date}}},
+			},
+			splitsByID: map[string][]*monarch.TransactionSplit{
+				"TX-1": {
+					{ID: "c1", Amount: -60, CategoryID: "cat-a"},
+					{ID: "c2", Amount: -40, CategoryID: "cat-b"},
+				},
+			},
+		}
+		orch := &Orchestrator{
+			storage:              store,
+			reconciliationClient: client,
+			logger:               reconciliationTestLogger(),
+		}
+		require.NoError(t, store.LogAPICall(&storage.APICall{
+			RunID: runID, OrderID: "ORD-EX", TransactionID: "TX-1", Method: "Transactions.UpdateSplits", Phase: "intent",
+			RequestJSON: `[{"amount":-60,"categoryId":"cat-a"},{"amount":-40,"categoryId":"cat-b"}]`,
+		}))
+		return orch, store, client, runID
+	}
+	amzOrder := amazonprovider.NewOrder(&amazonprovider.ParsedOrder{
+		ID: "ORD-EX", Date: date, Total: 100, Subtotal: 100,
+		Items:        []*amazonprovider.ParsedOrderItem{{Name: "A", Price: 60, Quantity: 1}, {Name: "B", Price: 40, Quantity: 1}},
+		Transactions: []*amazonprovider.ParsedTransaction{{Date: date, Amount: 100, Type: "charge"}},
+	}, nil)
+
+	t.Run("positive control: single matched snapshot recovers", func(t *testing.T) {
+		orch, store, _, runID := setup(t)
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID: runID, OrderID: "ORD-EX", TransactionID: "TX-1", Role: storage.SnapshotRoleMatched,
+		}))
+		rec, notOurs, err := orch.findStartedSplit(context.Background(), amzOrder, nil, map[string]bool{})
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Nil(t, notOurs)
+	})
+
+	t.Run("multi-snapshot order stays excluded", func(t *testing.T) {
+		orch, store, _, runID := setup(t)
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID: runID, OrderID: "ORD-EX", TransactionID: "TX-1", Role: storage.SnapshotRoleMatched,
+		}))
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID: runID, OrderID: "ORD-EX", TransactionID: "TX-2", Role: storage.SnapshotRoleRefund,
+		}))
+		rec, notOurs, err := orch.findStartedSplit(context.Background(), amzOrder, nil, map[string]bool{})
+		require.NoError(t, err)
+		assert.Nil(t, rec)
+		assert.Nil(t, notOurs)
+	})
+
+	t.Run("non-matched single snapshot stays excluded when merge is nil", func(t *testing.T) {
+		orch, store, _, runID := setup(t)
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID: runID, OrderID: "ORD-EX", TransactionID: "TX-1", Role: storage.SnapshotRoleConsolidatedPrimary,
+		}))
+		rec, notOurs, err := orch.findStartedSplit(context.Background(), amzOrder, nil, map[string]bool{})
+		require.NoError(t, err)
+		assert.Nil(t, rec)
+		assert.Nil(t, notOurs)
+	})
+
+	t.Run("merge with undeleted leftovers stays excluded", func(t *testing.T) {
+		orch, store, _, runID := setup(t)
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID: runID, OrderID: "ORD-EX", TransactionID: "TX-1", Role: storage.SnapshotRoleMatched,
+		}))
+		stored := &storage.ProcessingRecord{OrderID: "ORD-EX"}
+		require.NoError(t, stored.SetMultiDeliveryInfo(&storage.MultiDeliveryInfo{
+			UnfinishedMerge:           true,
+			ConsolidatedTransactionID: "TX-1",
+			UndeletedTransactionIDs:   []string{"TX-EXTRA"},
+		}))
+		rec, notOurs, err := orch.findStartedSplit(context.Background(), amzOrder, stored, map[string]bool{})
+		require.NoError(t, err)
+		assert.Nil(t, rec)
+		assert.Nil(t, notOurs)
+	})
+
+	t.Run("walmart non-ErrPaymentPending refund lookup error fails loudly", func(t *testing.T) {
+		orch, store, _, runID := setup(t)
+		wmErrOrder := walmartprovider.NewOrder(&walmartclient.Order{ID: "ORD-EX", OrderDate: date.Format(time.RFC3339)}, nil, reconciliationTestLogger())
+		require.NoError(t, store.SaveTransactionSnapshot(&storage.TransactionSnapshot{
+			RunID: runID, OrderID: "ORD-EX", TransactionID: "TX-1", Role: storage.SnapshotRoleMatched,
+		}))
+		rec, notOurs, err := orch.findStartedSplit(context.Background(), wmErrOrder, nil, map[string]bool{})
+		require.ErrorContains(t, err, "check Walmart refund charges for split recovery")
+		assert.Nil(t, rec)
+		assert.Nil(t, notOurs)
+	})
 }

@@ -351,8 +351,14 @@ func (s *Storage) RetargetTransactionSnapshot(orderID, oldTxnID, newTxnID string
 	}
 
 	if err == nil {
-		if mergedOwnerMod {
-			if _, err := tx.Exec(`UPDATE transaction_snapshots SET owner_modified = 1 WHERE id = ?`, existingNewID); err != nil {
+		if mergedOwnerMod || wasSplit || wasConsolidated {
+			if _, err := tx.Exec(`
+				UPDATE transaction_snapshots
+				SET owner_modified = CASE WHEN owner_modified = 1 OR ? = 1 THEN 1 ELSE 0 END,
+				    was_split = CASE WHEN was_split = 1 OR ? = 1 THEN 1 ELSE 0 END,
+				    was_consolidated = CASE WHEN was_consolidated = 1 OR ? = 1 THEN 1 ELSE 0 END
+				WHERE id = ?
+			`, boolToInt(mergedOwnerMod), boolToInt(wasSplit), boolToInt(wasConsolidated), existingNewID); err != nil {
 				return err
 			}
 		}

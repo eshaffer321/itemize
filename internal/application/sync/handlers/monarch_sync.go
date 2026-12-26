@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -265,6 +266,7 @@ func ApplySingleTransaction(
 					"transaction_id", tx.ID,
 					"tag_id", cfg.SyncTagID,
 					"error", err)
+				return fmt.Errorf("apply sync tag to transaction %s: %w", tx.ID, err)
 			}
 		}
 	}
@@ -380,6 +382,7 @@ func ApplySplitTransaction(
 		return err
 	}
 
+	var postErrs []error
 	parentParams := &monarch.UpdateTransactionParams{
 		NeedsReview: &needsReview,
 	}
@@ -393,6 +396,7 @@ func ApplySplitTransaction(
 			"transaction_id", tx.ID,
 			"needs_review", needsReview,
 			"error", err)
+		postErrs = append(postErrs, fmt.Errorf("update split parent metadata for %s: %w", tx.ID, err))
 	}
 
 	desiredTags, parentTagsChanged := MergeTagIDs(tx.Tags, cfg.SyncTagID)
@@ -403,11 +407,12 @@ func ApplySplitTransaction(
 				"transaction_id", tx.ID,
 				"tag_id", cfg.SyncTagID,
 				"error", err)
+			postErrs = append(postErrs, fmt.Errorf("apply sync tag to split parent %s: %w", tx.ID, err))
 		}
 	}
 
 	if !needsReview && len(desiredTags) == 0 && cfg.OwnerUserID == nil {
-		return nil
+		return errors.Join(postErrs...)
 	}
 
 	childSplits, err := client.GetSplits(ctx, tx.ID)
@@ -416,7 +421,8 @@ func ApplySplitTransaction(
 			"order_id", orderID,
 			"transaction_id", tx.ID,
 			"error", err)
-		return nil
+		postErrs = append(postErrs, fmt.Errorf("load split children for %s: %w", tx.ID, err))
+		return errors.Join(postErrs...)
 	}
 
 	for _, child := range childSplits {
@@ -439,6 +445,7 @@ func ApplySplitTransaction(
 					"transaction_id", child.ID,
 					"parent_transaction_id", tx.ID,
 					"error", err)
+				postErrs = append(postErrs, fmt.Errorf("update split child metadata for %s: %w", child.ID, err))
 			}
 		}
 		if len(desiredTags) > 0 {
@@ -448,9 +455,10 @@ func ApplySplitTransaction(
 					"transaction_id", child.ID,
 					"parent_transaction_id", tx.ID,
 					"error", err)
+				postErrs = append(postErrs, fmt.Errorf("apply tags to split child %s: %w", child.ID, err))
 			}
 		}
 	}
 
-	return nil
+	return errors.Join(postErrs...)
 }

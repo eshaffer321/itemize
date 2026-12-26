@@ -2,13 +2,16 @@ package sync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
 	"testing"
 	"time"
 
+	"github.com/eshaffer321/itemize/internal/adapters/clients"
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
+	"github.com/eshaffer321/itemize/internal/application/sync/handlers"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 	"github.com/stretchr/testify/assert"
@@ -751,4 +754,93 @@ func TestConsolidator_RetryKeepsSnapshotFromBeforeMerge(t *testing.T) {
 	assert.Equal(t, "T1", snaps[0].TransactionID)
 	assert.Equal(t, "mine", snaps[0].OriginalNotes)
 	assert.Equal(t, storage.SnapshotRoleConsolidatedPrimary, snaps[0].Role)
+}
+
+type failingSnapshotStore struct {
+	*storage.MockRepository
+	err error
+}
+
+func (f *failingSnapshotStore) SaveTransactionSnapshot(*storage.TransactionSnapshot) error {
+	return f.err
+}
+
+// B3 (2b): If the pre-update consolidated_primary snapshot fails, consolidation
+// aborts before calling Transactions.Update or Transactions.Delete and returns
+// handlers.ErrPreMergeSnapshot so mergeCharges does not record an unfinished merge.
+func TestConsolidator_PreUpdateSnapshotFailureAbortsBeforeWrite(t *testing.T) {
+	errDisk := errors.New("disk full")
+	store := &failingSnapshotStore{MockRepository: storage.NewMockRepository(), err: errDisk}
+	runID, err := store.StartSyncRun("walmart", 14, false)
+	require.NoError(t, err)
+
+	txSvc := &mockMonarchClient{}
+	client := &monarch.Client{Transactions: txSvc, Tags: &mockMonarchTagService{}}
+	consolidator := NewConsolidator(client, reconciliationTestLogger(), store, runID)
+
+	txns := []*monarch.Transaction{
+		{ID: "p1", Amount: -50.00},
+		{ID: "e1", Amount: -25.00},
+	}
+	_, err = consolidator.ConsolidateTransactions(withAuditContext(context.Background(), "ORD-SNAP-ERR", false), txns, &mockOrder{id: "ORD-SNAP-ERR", total: 75.00}, false)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, handlers.ErrPreMergeSnapshot)
+	assert.ErrorIs(t, err, errDisk)
+	assert.Zero(t, txSvc.updateCalled, "Update must not run when consolidated_primary snapshot fails")
+	assert.Zero(t, txSvc.deleteCalled, "Delete must not run when consolidated_primary snapshot fails")
+}
+
+// B3 (3): Raw Monarch auth errors from Transactions.Update, Tags.SetTransactionTags,
+// and Transactions.Delete must wrap clients.ErrMonarchAuth and never be retried.
+func TestConsolidator_WrapsRawMonarchAuthErrors(t *testing.T) {
+	ctx := context.Background()
+	rawAuthErrors := map[string]error{
+		"sentinel ErrNotAuthenticated": monarch.ErrNotAuthenticated,
+		"raw not authenticated text":   errors.New("not authenticated"),
+	}
+	for name, rawErr := range rawAuthErrors {
+		t.Run(name, func(t *testing.T) {
+			t.Run("Transactions.Update", func(t *testing.T) {
+				txSvc := &mockMonarchClient{updateError: rawErr}
+				c := NewConsolidator(&monarch.Client{Transactions: txSvc}, reconciliationTestLogger(), nil, 0)
+				_, err := c.ConsolidateTransactions(ctx, []*monarch.Transaction{
+					{ID: "p1", Amount: -50},
+					{ID: "e1", Amount: -25},
+				}, &mockOrder{id: "ORD-AUTH-UPD", total: 75}, false)
+				require.Error(t, err)
+				assert.ErrorIs(t, err, clients.ErrMonarchAuth)
+				assert.Equal(t, 1, txSvc.updateCalled)
+				assert.Zero(t, txSvc.deleteCalled)
+			})
+
+			t.Run("Tags.SetTransactionTags", func(t *testing.T) {
+				txSvc := &mockMonarchClient{}
+				tagSvc := &mockMonarchTagService{setTagErrors: []error{rawErr}}
+				c := NewConsolidator(&monarch.Client{Transactions: txSvc, Tags: tagSvc}, reconciliationTestLogger(), nil, 0)
+				_, err := c.ConsolidateTransactions(ctx, []*monarch.Transaction{
+					{ID: "p1", Amount: -50},
+					{ID: "e1", Amount: -25, Tags: []*monarch.Tag{{ID: "t-extra"}}},
+				}, &mockOrder{id: "ORD-AUTH-TAG", total: 75}, false)
+				require.Error(t, err)
+				assert.ErrorIs(t, err, clients.ErrMonarchAuth)
+				assert.Equal(t, 1, tagSvc.setCalls)
+				assert.Zero(t, txSvc.deleteCalled)
+			})
+
+			t.Run("Transactions.Delete", func(t *testing.T) {
+				txSvc := &mockMonarchClient{deleteError: rawErr}
+				c := NewConsolidator(&monarch.Client{Transactions: txSvc}, reconciliationTestLogger(), nil, 0)
+				res, err := c.ConsolidateTransactions(ctx, []*monarch.Transaction{
+					{ID: "p1", Amount: -50},
+					{ID: "e1", Amount: -25},
+					{ID: "e2", Amount: -10},
+				}, &mockOrder{id: "ORD-AUTH-DEL", total: 85}, false)
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				assert.Equal(t, []string{"e1", "e2"}, res.FailedDeletions)
+				require.ErrorIs(t, res.DeleteErr, clients.ErrMonarchAuth)
+				assert.Equal(t, 1, txSvc.deleteCalled, "must stop issuing Delete calls after auth failure")
+			})
+		})
+	}
 }

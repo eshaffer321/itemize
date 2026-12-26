@@ -1178,6 +1178,12 @@ func (m *MockRepository) RetargetTransactionSnapshot(orderID, oldTxnID, newTxnID
 		if mergedOwnerMod {
 			list[newIdx].OwnerModified = true
 		}
+		if list[oldIdx].WasSplit {
+			list[newIdx].WasSplit = true
+		}
+		if list[oldIdx].WasConsolidated {
+			list[newIdx].WasConsolidated = true
+		}
 	} else {
 		cloned := list[oldIdx]
 		cloned.ID = int64(len(list) + 1)
