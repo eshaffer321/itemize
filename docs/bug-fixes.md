@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: API server cross-site guard gap on `/api/transactions`, undecoded refund path IDs, Walmart `order_id` validation drift, and nil-repo 500s
+
+**Description** Four HTTP API and service bugs existed: (1) `requiresSameSiteAdmission` in `internal/api/server.go` omitted `GET /api/transactions` and `GET /api/transactions/{id}`, letting cross-site `Origin` or `Sec-Fetch-Site: cross-site` requests invoke live Monarch calls; (2) `OrdersHandler.Get`, `LedgersHandler.GetByOrderID`, `LedgersHandler.GetHistoryByOrderID`, and `TransactionsHandler.Get` read raw `chi.URLParam` instead of `decodePathParam`, so percent-encoded IDs (such as `homedepot-refund%3AWN123456`) missed or returned empty results and malformed `%ZZ` escapes were not rejected with `400`; (3) `SyncService.StartSync` neither trimmed `req.OrderID` nor rejected Walmart requests carrying `order_id` (including whitespace-only, matching CLI `#380`); and (4) legacy read handlers (`orders`, `items`, `runs`, `stats`, `ledgers`) dereferenced a nil `h.repo` and recovered as `500` instead of returning `503`.
+
+**Regression tests** `TestServer_LiveAndPrivilegedRoutesRequireSameSiteAdmission` in `internal/api/server_security_internal_test.go`, `TestServer_PercentEncodedPathParams` and `TestServer_NilRepoReturns503` in `internal/api/server_test.go`, `TestSyncService_StartSync_OrderIDValidationAndTrimming` in `internal/application/service/sync_service_test.go`, and `TestSyncHandler_StartSync_OrderIDValidationAndTrimming` in `internal/api/handlers/sync_test.go`.
+
+**Fix** Added `/api/transactions` and `/api/transactions/` to `requiresSameSiteAdmission`, switched `orders.go`, `ledgers.go` (order ID routes), and `transactions.go` to `decodePathParam` (returning `400` on invalid encoding), checked raw `req.OrderID != ""` for `walmart` with `ErrInvalidSyncRequest` while trimming `req.OrderID` for all providers in `SyncService.StartSync`, and added `if h.repo == nil` `503` (`"storage is not configured"`) guards across `orders.go`, `items.go`, `runs.go`, `stats.go`, and `ledgers.go`.
+
+**Reference** Branch `fix/api-security-encoding-and-parity`.
+
+---
+
 ### 2026-12-26: Costco silently fell back on `GetReceiptDetail` failures and demoted `GetReceipts` auth errors to `PartialErrors`
 
 **Description** In `internal/adapters/providers/costco/provider.go`, when `opts.IncludeDetails` was true and `GetReceiptDetail` returned a non-cancellation error (or returned `(nil, nil)`), `fetchReceipts` logged a warning, added nothing to `FetchResult.PartialErrors`, and appended a zero-item summary `CostcoOrder` instead. It also omitted `IsAuthError(err)` and `context.DeadlineExceeded` checks on `GetReceiptDetail` errors, and `FetchOrders` omitted `IsAuthError(receiptsErr)` on top-level `GetReceipts` errors so an expired login could be masked inside `PartialErrors` whenever `GetOnlineOrders` succeeded.

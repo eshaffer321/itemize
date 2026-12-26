@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -22,9 +23,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/eshaffer321/itemize/internal/api/dto"
+	authsvc "github.com/eshaffer321/itemize/internal/application/auth"
+	appconnect "github.com/eshaffer321/itemize/internal/application/connect"
 	"github.com/eshaffer321/itemize/internal/application/doctor"
 	"github.com/eshaffer321/itemize/internal/infrastructure/config"
+	"github.com/eshaffer321/itemize/internal/infrastructure/credentials"
 	"github.com/eshaffer321/itemize/internal/infrastructure/storage"
+	"github.com/eshaffer321/itemize/internal/testutil/testenv"
 )
 
 const validToken = "test-token-0123456789abcdef"
@@ -544,5 +549,146 @@ func TestServer_OnlineDoctorRequiresSameSiteOrAllowedOrigin(t *testing.T) {
 		rec := httptest.NewRecorder()
 		srv.Router().ServeHTTP(rec, req)
 		assert.Equal(t, http.StatusForbidden, rec.Code, tc.path)
+	}
+}
+
+func TestServer_LiveAndPrivilegedRoutesRequireSameSiteAdmission(t *testing.T) {
+	testenv.Isolate(t)
+
+	var monarchCalls, onlineDoctorCalls int
+	stubClient, err := monarch.NewClient(&monarch.ClientOptions{
+		BaseURL: "https://monarch.test",
+		Cookie:  "session_id=test",
+		HTTPClient: &http.Client{
+			Transport: staticRoundTripper(func(r *http.Request) (*http.Response, error) {
+				reqBytes, _ := io.ReadAll(r.Body)
+				body := `{"data":{"allTransactions":{"totalCount":0,"results":[]}}}`
+				if strings.Contains(string(reqBytes), "getTransaction") {
+					body = `{"data":{"getTransaction":{"id":"tx-123","amount":-10,"date":"2026-12-01","plaidName":"STORE"}}}`
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			}),
+		},
+	})
+	require.NoError(t, err)
+
+	credStore := credentials.NewStore(credentials.StoreOptions{
+		FilePath:        filepath.Join(t.TempDir(), "credentials.json"),
+		DisableKeychain: true,
+		ForceFile:       true,
+		GOOS:            "linux",
+	})
+	authService := authsvc.NewService(credStore, slog.New(slog.DiscardHandler))
+	connectService := appconnect.NewService(slog.New(slog.DiscardHandler))
+
+	cfg := DefaultConfig()
+	cfg.Port = 8085
+	cfg.AllowedOrigins = []string{"http://localhost:3000"}
+	srv := NewServer(
+		cfg,
+		storage.NewMockRepository(),
+		nil,
+		slog.New(slog.DiscardHandler),
+		WithAppConfig(&config.Config{}),
+		WithMonarchProvider(func() (*monarch.Client, error) {
+			monarchCalls++
+			return stubClient, nil
+		}),
+		WithDoctorDeps(doctor.Deps{
+			CheckMonarch: func(_ context.Context, _ *config.Config, offline bool) (doctor.MonarchStatus, error) {
+				if !offline {
+					onlineDoctorCalls++
+				}
+				return doctor.MonarchStatus{}, nil
+			},
+		}),
+		WithAuthService(authService),
+		WithConnectService(connectService),
+	)
+
+	guardedRoutes := []string{
+		"/api/transactions",
+		"/api/transactions/tx-123",
+		"/api/transactions/tx%3A123",
+		"/api/categories",
+		"/api/undo/plan?order_id=ORD-1",
+		"/api/owners",
+		"/api/doctor?offline=false&providers=monarch",
+		"/api/auth/status",
+		"/api/auth/local/discover",
+		"/api/connect/targets",
+	}
+
+	for _, path := range guardedRoutes {
+		for _, tc := range []struct {
+			name   string
+			header string
+			value  string
+		}{
+			{name: "cross-site origin", header: "Origin", value: "https://evil.example"},
+			{name: "cross-site fetch metadata", header: "Sec-Fetch-Site", value: "cross-site"},
+		} {
+			t.Run(path+"_"+tc.name, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.Host = "127.0.0.1:8085"
+				req.Header.Set(tc.header, tc.value)
+				rec := httptest.NewRecorder()
+
+				srv.Router().ServeHTTP(rec, req)
+
+				assert.Equal(t, http.StatusForbidden, rec.Code)
+			})
+		}
+	}
+	assert.Zero(t, monarchCalls, "cross-site requests must not resolve Monarch client")
+	assert.Zero(t, onlineDoctorCalls, "cross-site requests must not execute online doctor checks")
+
+	// Allowlisted and same-origin requests remain admitted on /api/transactions routes.
+	for _, tc := range []struct {
+		path   string
+		origin string
+	}{
+		{"/api/transactions", "http://localhost:3000"},
+		{"/api/transactions/tx-123", "http://localhost:3000"},
+		{"/api/transactions", "http://127.0.0.1:8085"},
+		{"/api/transactions/tx-123", "http://127.0.0.1:8085"},
+	} {
+		t.Run("admitted_"+tc.path+"_"+tc.origin, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Host = "127.0.0.1:8085"
+			req.Header.Set("Origin", tc.origin)
+			rec := httptest.NewRecorder()
+
+			srv.Router().ServeHTTP(rec, req)
+
+			assert.Equal(t, http.StatusOK, rec.Code)
+		})
+	}
+	assert.Equal(t, 4, monarchCalls)
+
+	// Offline/local reads and non-matching /api/transactionsfoo prefix are not blocked by the cross-site guard.
+	for _, tc := range []struct {
+		path       string
+		wantStatus int
+	}{
+		{"/api/doctor?providers=monarch", http.StatusOK},
+		{"/api/undo/snapshots/ORD-1", http.StatusNotFound},
+		{"/api/orders", http.StatusOK},
+		{"/api/transactionsfoo", http.StatusNotFound},
+	} {
+		t.Run("unguarded_"+tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Host = "127.0.0.1:8085"
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			rec := httptest.NewRecorder()
+
+			srv.Router().ServeHTTP(rec, req)
+
+			assert.Equal(t, tc.wantStatus, rec.Code)
+		})
 	}
 }
