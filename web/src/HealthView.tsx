@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { ApiError, getDoctor, getStatus, isUnauthorizedError } from "./api";
-import { formatDuration, formatTimestamp } from "./format";
+import { formatCurrency, formatDuration, formatTimestamp } from "./format";
+import { Link } from "./router";
 import type {
   DoctorCheckGroup,
   DoctorCheckResponse,
@@ -8,6 +9,7 @@ import type {
   DoctorResponse,
   StatusResponse,
 } from "./types.generated";
+import { orderHref, orderStatusClass } from "./views/orders/api";
 
 type DoctorLoadResult =
   | { kind: "ok"; report: DoctorResponse }
@@ -303,6 +305,56 @@ export function HealthView() {
             </dd>
           </div>
         </dl>
+        <Show
+          when={
+            status().pending_orders.length > 0 ||
+            status().provisional_orders.length > 0 ||
+            status().failed_orders.length > 0
+          }
+        >
+          <div class="table-wrap">
+            <table class="runs-table">
+              <thead>
+                <tr>
+                  <th scope="col">Order ID</th>
+                  <th scope="col">Provider</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" class="num">
+                    Total
+                  </th>
+                  <th scope="col">Reason</th>
+                </tr>
+              </thead>
+              <tbody>
+                <For
+                  each={[
+                    ...status().failed_orders,
+                    ...status().pending_orders,
+                    ...status().provisional_orders,
+                  ]}
+                >
+                  {(order) => (
+                    <tr>
+                      <td>
+                        <Link href={orderHref(order.order_id)} class="order-link mono">
+                          {order.order_id}
+                        </Link>
+                      </td>
+                      <td>{order.provider}</td>
+                      <td>
+                        <span class={["badge", orderStatusClass(order.status)]}>
+                          {order.status}
+                        </span>
+                      </td>
+                      <td class="num tabular">{formatCurrency(order.order_total)}</td>
+                      <td>{order.reason || "—"}</td>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </Show>
       </section>
 
       <section class="health-section" aria-labelledby="diagnostics-heading">
