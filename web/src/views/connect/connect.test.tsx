@@ -477,8 +477,18 @@ describe("ConnectView", () => {
   it("cancels active connect flow and handles inline-confirmed disconnect with account query", async () => {
     vi.useFakeTimers();
     let disconnectUrl: string | undefined;
+    let walmartDisconnected = false;
 
     const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/connect/targets" && walmartDisconnected) {
+        return Promise.resolve(
+          jsonResponse({
+            targets: sampleTargets.targets.map((t) =>
+              t.name === "walmart" ? { ...t, status: { connected: false } } : t,
+            ),
+          }),
+        );
+      }
       if (url === "/api/connect/monarch/start" && init?.method === "POST") {
         return Promise.resolve(
           jsonResponse(
@@ -504,6 +514,7 @@ describe("ConnectView", () => {
       }
       if (url.startsWith("/api/connect/walmart") && init?.method === "DELETE") {
         disconnectUrl = url;
+        walmartDisconnected = true;
         return Promise.resolve(
           jsonResponse({
             target: "walmart",
@@ -556,6 +567,7 @@ describe("ConnectView", () => {
     findButton(walmartCard, "Keep connected")?.click();
     flush();
     expect(disconnectUrl).toBeUndefined();
+    expect(walmartCard.querySelector(".inline-confirm")).toBeNull();
 
     findButton(walmartCard, "Disconnect")?.click();
     flush();
@@ -563,6 +575,11 @@ describe("ConnectView", () => {
     await vi.waitFor(() => {
       flush();
       expect(disconnectUrl).toBe("/api/connect/walmart?account=partner");
+      const updatedWalmart = findCard(container, "Walmart");
+      expect(updatedWalmart.querySelector(".inline-confirm")).toBeNull();
+      expect(updatedWalmart.querySelector(".connect-card-head .badge-muted")?.textContent).toBe(
+        "Not connected",
+      );
     });
   });
 
@@ -572,6 +589,18 @@ describe("ConnectView", () => {
     let authFlowCalls = 0;
 
     const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/auth/status" && deletedAuthProvider) {
+        return Promise.resolve(
+          jsonResponse({
+            ...sampleAuthStatus,
+            credentials: [],
+            effective_backend: {
+              configured: false,
+              precedence_source: "none",
+            },
+          }),
+        );
+      }
       if (url === "/api/auth/chatgpt/start" && init?.method === "POST") {
         return Promise.resolve(
           jsonResponse(
@@ -684,7 +713,7 @@ describe("ConnectView", () => {
       expect(openRouterCard.textContent).toContain("Canceled");
     });
 
-    // Inline-confirmed disconnect on saved credential.
+    // Inline-confirmed disconnect on saved credential unmounts confirm and refreshes auth status.
     const credRow = container.querySelector(".connect-cred-row");
     expect(credRow).not.toBeNull();
     if (!credRow) return;
@@ -694,6 +723,10 @@ describe("ConnectView", () => {
     await vi.waitFor(() => {
       flush();
       expect(deletedAuthProvider).toBe("openrouter");
+      expect(container.querySelector(".inline-confirm")).toBeNull();
+      expect(container.querySelector(".connect-cred-row")).toBeNull();
+      expect(container.textContent).toContain("No saved AI credentials.");
+      expect(findCard(container, "OpenRouter").textContent).toContain("Not connected");
     });
   });
 
@@ -863,6 +896,16 @@ describe("ConnectView", () => {
           ),
         );
       }
+      if (url === "/api/connect/flows/cf-409") {
+        return Promise.resolve(
+          jsonResponse({
+            flow_id: "cf-409",
+            target: "costco",
+            state: "completed",
+            message: "Connected",
+          }),
+        );
+      }
       if (url === "/api/auth/chatgpt/start" && init?.method === "POST") {
         return Promise.resolve(
           jsonResponse(
@@ -925,6 +968,7 @@ describe("ConnectView", () => {
     await vi.waitFor(() => {
       flush();
       expect(costcoCard.textContent).toContain("Conflict: connect flow cannot be cancelled");
+      expect(costcoCard.textContent).toContain("Completed");
     });
 
     // 503 service_unavailable
@@ -1116,5 +1160,463 @@ describe("ConnectView", () => {
     await vi.advanceTimersByTimeAsync(5000);
     expect(connectPollCalls).toBe(1);
     expect(authPollCalls).toBe(1);
+  });
+
+  it("recovers from poll 500 via Retry status/Dismiss and clears flow on poll/cancel 404", async () => {
+    vi.useFakeTimers();
+    let monarchPollCalls = 0;
+    let targetRefreshCalls = 0;
+    let costcoPollCalls = 0;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/connect/targets") {
+        targetRefreshCalls++;
+        return Promise.resolve(jsonResponse(sampleTargets));
+      }
+      if (url === "/api/connect/monarch/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { flow_id: "cf-err", target: "monarch", state: "waiting_for_login" },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/connect/flows/cf-err") {
+        monarchPollCalls++;
+        if (monarchPollCalls === 1 || monarchPollCalls === 3) {
+          return Promise.resolve(
+            jsonResponse({ code: "internal_error", message: "poll backend error" }, 500, "Error"),
+          );
+        }
+        return Promise.resolve(
+          jsonResponse({ flow_id: "cf-err", target: "monarch", state: "waiting_for_login" }),
+        );
+      }
+      if (url === "/api/connect/costco/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { flow_id: "cf-404", target: "costco", state: "waiting_for_login" },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/connect/flows/cf-404" && init?.method === "DELETE") {
+        return Promise.resolve(
+          jsonResponse({ code: "not_found", message: "connect flow not found" }, 404, "Not Found"),
+        );
+      }
+      if (url === "/api/connect/flows/cf-404") {
+        costcoPollCalls++;
+        return Promise.resolve(
+          jsonResponse({ code: "not_found", message: "connect flow not found" }, 404, "Not Found"),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Monarch Money");
+    });
+
+    // Transient poll 500 stops polling, re-enables Connect, and offers Retry status + Dismiss.
+    const monarchCard = findCard(container, "Monarch Money");
+    findButton(monarchCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(monarchCard, "Cancel")).toBeDefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      flush();
+      expect(monarchCard.textContent).toContain("poll backend error");
+      expect(findButton(monarchCard, "Connect")?.disabled).toBe(false);
+      expect(findButton(monarchCard, "Retry status")).toBeDefined();
+      expect(findButton(monarchCard, "Dismiss")).toBeDefined();
+    });
+
+    // Retry status resumes polling immediately and clears Dismiss; a later 500 lets Dismiss clear the flow.
+    findButton(monarchCard, "Retry status")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(monarchPollCalls).toBe(2);
+      expect(findButton(monarchCard, "Connect")?.disabled).toBe(true);
+      expect(findButton(monarchCard, "Dismiss")).toBeUndefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      flush();
+      expect(monarchPollCalls).toBe(3);
+      expect(findButton(monarchCard, "Dismiss")).toBeDefined();
+    });
+    findButton(monarchCard, "Dismiss")?.click();
+    flush();
+    expect(findButton(monarchCard, "Cancel")).toBeUndefined();
+    expect(findButton(monarchCard, "Connect")?.disabled).toBe(false);
+
+    // Cancel 404 clears flow and triggers refreshTargets().
+    const costcoCard = findCard(container, "Costco");
+    findButton(costcoCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(costcoCard, "Cancel")).toBeDefined();
+    });
+    const refreshesBefore404 = targetRefreshCalls;
+    findButton(costcoCard, "Cancel")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoCard.textContent).toContain("Connect flow is no longer active");
+      expect(findButton(costcoCard, "Cancel")).toBeUndefined();
+      expect(targetRefreshCalls).toBe(refreshesBefore404 + 1);
+    });
+
+    // Poll 404 also clears flow and refreshes status (re-query card after refreshTargets).
+    const freshCostcoCard = findCard(container, "Costco");
+    findButton(freshCostcoCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(findCard(container, "Costco"), "Cancel")).toBeDefined();
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoPollCalls).toBe(1);
+      const updated = findCard(container, "Costco");
+      expect(findButton(updated, "Cancel")).toBeUndefined();
+      expect(findButton(updated, "Connect")?.disabled).toBe(false);
+      expect(targetRefreshCalls).toBe(refreshesBefore404 + 2);
+    });
+  });
+
+  it("filters display-only and unconfirmed legacy account labels and locks account switching during active flows", async () => {
+    let costcoStartBody: string | undefined;
+    const fetchMock = vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/connect/targets") {
+        return Promise.resolve(
+          jsonResponse({
+            targets: [
+              {
+                name: "costco",
+                display_name: "Costco",
+                supports_accounts: true,
+                supports_paste: false,
+                status: { connected: true, accounts: ["~/.costco", "default"] },
+              },
+              {
+                name: "amazon",
+                display_name: "Amazon",
+                supports_accounts: true,
+                supports_paste: false,
+                status: { connected: true, accounts: ["default"] },
+              },
+            ],
+          } satisfies ConnectTargetsResponse),
+        );
+      }
+      if (url === "/api/providers") {
+        return Promise.resolve(
+          jsonResponse({
+            providers: [
+              {
+                provider: "amazon",
+                account: "",
+                target: "amazon",
+                display_name: "Amazon",
+                supports_accounts: true,
+                enabled: true,
+                configured: true,
+                status: "configured",
+                lookback_days: 30,
+                max_orders: 20,
+              },
+            ],
+            count: 1,
+          } satisfies ProvidersResponse),
+        );
+      }
+      if (url === "/api/auth/status") {
+        return Promise.resolve(jsonResponse(sampleAuthStatus));
+      }
+      if (url === "/api/connect/costco/start" && init?.method === "POST") {
+        costcoStartBody = typeof init.body === "string" ? init.body : undefined;
+        return Promise.resolve(
+          jsonResponse(
+            {
+              flow_id: "cf-acct",
+              target: "costco",
+              account: "default",
+              state: "waiting_for_login",
+            },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/connect/amazon/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { flow_id: "cf-amz", target: "amazon", state: "waiting_for_login" },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      throw new Error(`unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Costco");
+      expect(container.textContent).toContain("Amazon");
+    });
+
+    // Costco emits "~/.costco" and "default": "~/.costco" stays out of <select>, named "default" stays selectable.
+    const costcoCard = findCard(container, "Costco");
+    expect(costcoCard.textContent).toContain("~/.costco, default");
+    const costcoSelect = costcoCard.querySelector("select");
+    const costcoOptions = Array.from(costcoSelect?.querySelectorAll("option") ?? []).map(
+      (o) => o.value,
+    );
+    expect(costcoOptions).not.toContain("~/.costco");
+    expect(costcoOptions).toContain("default");
+
+    // Amazon legacy-only emits "default" with provider account "": omit "default" so "" routes to legacy.
+    const amazonCard = findCard(container, "Amazon");
+    const amazonOptions = Array.from(amazonCard.querySelectorAll("select option")).map(
+      (o) => (o as HTMLOptionElement).value,
+    );
+    expect(amazonOptions).not.toContain("default");
+
+    // Active Costco flow locks account selector and displays f().account inside the flow box.
+    if (costcoSelect) {
+      costcoSelect.value = "default";
+      costcoSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      flush();
+    }
+    findButton(costcoCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoStartBody).toBe(JSON.stringify({ account: "default" }));
+      expect(costcoCard.querySelector("select")?.disabled).toBe(true);
+      expect(costcoCard.textContent).toContain("Account: default");
+    });
+  });
+
+  it("keeps rendered cards and active sibling flows visible when background refresh fails", async () => {
+    vi.useFakeTimers();
+    let targetCalls = 0;
+
+    const fetchMock = mockDefaultFetch((url, init) => {
+      if (url === "/api/connect/targets") {
+        targetCalls++;
+        if (targetCalls >= 2) {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "refresh failed" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        return Promise.resolve(jsonResponse(sampleTargets));
+      }
+      if (url === "/api/connect/monarch/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { flow_id: "cf-done", target: "monarch", state: "completed", message: "Done" },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      if (url === "/api/connect/costco/start" && init?.method === "POST") {
+        return Promise.resolve(
+          jsonResponse(
+            { flow_id: "cf-sibling", target: "costco", state: "waiting_for_login" },
+            202,
+            "Accepted",
+          ),
+        );
+      }
+      return undefined;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Monarch Money");
+      expect(container.textContent).toContain("Costco");
+    });
+
+    // Start sibling Costco flow, then trigger Monarch completion whose refresh fails with 503.
+    findButton(findCard(container, "Costco"), "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(findButton(findCard(container, "Costco"), "Cancel")).toBeDefined();
+    });
+
+    findButton(findCard(container, "Monarch Money"), "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(
+        "Could not refresh connect targets: Service unavailable: refresh failed",
+      );
+      expect(findCard(container, "Monarch Money").textContent).toContain("Completed");
+      expect(findButton(findCard(container, "Costco"), "Cancel")).toBeDefined();
+    });
+  });
+
+  it("blocks Disconnect while start request is in flight and handles mount 503/500, failed/expired flows, and mid-session 401/403", async () => {
+    // 1. Mount-time 503 banners across all three endpoints.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve(
+          jsonResponse(
+            { code: ErrCodeServiceUnavailable, message: "service offline" },
+            503,
+            "Service Unavailable",
+          ),
+        ),
+      ),
+    );
+    const unmount = () => {
+      dispose?.();
+      dispose = undefined;
+      document.body.replaceChildren();
+    };
+    let container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Guided connections unavailable: service offline");
+      expect(container.textContent).toContain("Provider list unavailable: service offline");
+      expect(container.textContent).toContain("AI auth status unavailable: service offline");
+    });
+    unmount();
+
+    // 2. Mount-time 500 error banners across all three endpoints.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve(
+          jsonResponse({ code: "internal_error", message: "boom" }, 500, "Internal Server Error"),
+        ),
+      ),
+    );
+    container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Could not load connect targets: boom");
+      expect(container.textContent).toContain("Could not load providers: boom");
+      expect(container.textContent).toContain("Could not load AI auth status: boom");
+    });
+    unmount();
+
+    // 3. In-flight start disables Disconnect, terminal failed/expired flows render cleanly,
+    // and mid-session 403 preserves token while 401 propagates to <TokenPrompt>.
+    const token = "mid-session-token-0123456789abc";
+    window.sessionStorage.setItem("itemize.apiToken", token);
+    let resolveStart!: (res: Response) => void;
+    const pendingStart = new Promise<Response>((resolve) => {
+      resolveStart = resolve;
+    });
+    vi.stubGlobal(
+      "fetch",
+      mockDefaultFetch((url, init) => {
+        if (url === "/api/connect/walmart/start" && init?.method === "POST") {
+          return pendingStart;
+        }
+        if (url === "/api/connect/costco/start" && init?.method === "POST") {
+          return Promise.resolve(
+            jsonResponse(
+              { flow_id: "cf-exp", target: "costco", state: "expired", error: "login timed out" },
+              202,
+              "Accepted",
+            ),
+          );
+        }
+        if (url === "/api/auth/chatgpt/start" && init?.method === "POST") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeForbidden, message: "loopback required" },
+              403,
+              "Forbidden",
+            ),
+          );
+        }
+        if (url === "/api/connect/monarch/start" && init?.method === "POST") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "authentication required" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    container = mountConnect();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Walmart");
+    });
+
+    const walmartCard = findCard(container, "Walmart");
+    findButton(walmartCard, "Disconnect")?.click();
+    flush();
+    expect(findButton(walmartCard, "Confirm disconnect")).toBeDefined();
+    findButton(walmartCard, "Connect")?.click();
+    flush();
+    expect(walmartCard.querySelector(".inline-confirm")).toBeNull();
+    expect(findButton(walmartCard, "Disconnect")?.disabled).toBe(true);
+    resolveStart(
+      jsonResponse(
+        { flow_id: "cf-fail", target: "walmart", state: "failed", error: "invalid login" },
+        202,
+        "Accepted",
+      ),
+    );
+    await vi.waitFor(() => {
+      flush();
+      expect(walmartCard.textContent).toContain("Failed");
+      expect(walmartCard.textContent).toContain("invalid login");
+      expect(findButton(walmartCard, "Cancel")).toBeUndefined();
+      expect(findButton(walmartCard, "Connect")?.disabled).toBe(false);
+    });
+
+    const costcoCard = findCard(container, "Costco");
+    findButton(costcoCard, "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(costcoCard.textContent).toContain("Expired");
+      expect(costcoCard.textContent).toContain("login timed out");
+      expect(findButton(costcoCard, "Cancel")).toBeUndefined();
+      expect(findButton(costcoCard, "Connect")?.disabled).toBe(false);
+    });
+
+    findButton(findCard(container, "ChatGPT"), "Connect ChatGPT")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(
+        "Local loopback access required for credential setup",
+      );
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBe(token);
+    });
+
+    findButton(findCard(container, "Monarch Money"), "Connect")?.click();
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("h2")?.textContent).toBe("API token required");
+      expect(window.sessionStorage.getItem("itemize.apiToken")).toBeNull();
+    });
   });
 });
