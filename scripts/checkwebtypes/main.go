@@ -26,6 +26,11 @@ var stagedInputPathspecs = []string{
 	"internal/api/dto/*.go",
 	":(exclude)internal/api/dto/*_test.go",
 	"internal/application/status/wire.go",
+	"internal/infrastructure/credentials/wire.go",
+	"internal/application/unmatched/wire.go",
+	"internal/application/learn/wire.go",
+	"internal/application/sync/wire.go",
+	"internal/application/targets/wire.go",
 	"web/tygo.yaml",
 	"web/src/*.generated.ts",
 }
