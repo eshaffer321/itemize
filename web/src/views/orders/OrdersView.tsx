@@ -190,7 +190,13 @@ export function OrdersView() {
   }
 
   function applyFilterChange(patch: Partial<OrdersFilterState>) {
-    latestFilters = { ...latestFilters, ...patch };
+    latestFilters = { ...latestFilters, search: searchDraft().trim(), ...patch };
+    setFilters(latestFilters);
+    void loadOrders(latestFilters);
+  }
+
+  function changePage(offset: number) {
+    latestFilters = { ...latestFilters, offset };
     setFilters(latestFilters);
     void loadOrders(latestFilters);
   }
@@ -240,7 +246,7 @@ export function OrdersView() {
 
   function handleFilterSubmit(e: SubmitEvent) {
     e.preventDefault();
-    applyFilterChange({ search: searchDraft().trim(), offset: 0 });
+    applyFilterChange({ offset: 0 });
   }
 
   function handleResetFilters() {
@@ -631,9 +637,7 @@ export function OrdersView() {
                       type="button"
                       class="btn-secondary"
                       disabled={!hasPrevPage() || ordersLoading()}
-                      onClick={() =>
-                        applyFilterChange({ offset: Math.max(0, data().offset - data().limit) })
-                      }
+                      onClick={() => changePage(Math.max(0, data().offset - data().limit))}
                     >
                       Previous
                     </button>
@@ -641,7 +645,7 @@ export function OrdersView() {
                       type="button"
                       class="btn-secondary"
                       disabled={!hasNextPage() || ordersLoading()}
-                      onClick={() => applyFilterChange({ offset: data().offset + data().limit })}
+                      onClick={() => changePage(data().offset + data().limit)}
                     >
                       Next
                     </button>
