@@ -666,7 +666,6 @@ export function SyncView() {
 
   const [runsFilterProvider, setRunsFilterProvider] = createSignal("");
   const [runsFilterDryRun, setRunsFilterDryRun] = createSignal<RunDryFilter>("all");
-  const [runsOffset, setRunsOffset] = createSignal(0);
   const [runsData, setRunsData] = createSignal<SyncRunListResponse | null>(null);
   const [runsLoading, setRunsLoading] = createSignal(true);
   const [runsError, setRunsError] = createSignal<string | null>(null);
@@ -687,6 +686,7 @@ export function SyncView() {
   let runsProviderSnapshot = "";
   let runsDryRunSnapshot: RunDryFilter = "all";
   let runsOffsetSnapshot = 0;
+  let lastRunsRequest: { provider: string; dryRun: RunDryFilter; offset: number } | undefined;
 
   function commitActiveJobs(next: SyncJobResponse[]) {
     activeJobsSnapshot = next;
@@ -879,7 +879,7 @@ export function SyncView() {
         if (isTerminalStatus(updated.status)) {
           anyFinished = true;
           handleTerminalJob(updated);
-        } else {
+        } else if (!recentJobsSnapshot.some((entry) => entry.job_id === updated.job_id)) {
           commitActiveJobs(upsertJob(activeJobsSnapshot, updated));
         }
         continue;
@@ -1028,6 +1028,8 @@ export function SyncView() {
 
     if (activeList.length > 0) {
       startPollingNow();
+    } else {
+      stopPolling();
     }
   }
 
@@ -1047,6 +1049,7 @@ export function SyncView() {
     const provider = overrides?.provider ?? runsProviderSnapshot;
     const dryFilter = overrides?.dryRun ?? runsDryRunSnapshot;
     const offset = overrides?.offset ?? runsOffsetSnapshot;
+    lastRunsRequest = { provider, dryRun: dryFilter, offset };
     try {
       const data = await listRuns(
         {
@@ -1060,6 +1063,7 @@ export function SyncView() {
       if (disposed || seq !== runsSeq || controller.signal.aborted) {
         return;
       }
+      runsOffsetSnapshot = data.offset;
       setRunsData(data);
     } catch (err) {
       if (disposed || seq !== runsSeq || isAbortError(err) || controller.signal.aborted) {
@@ -1112,6 +1116,7 @@ export function SyncView() {
     checked: boolean,
     setter: (fn: (prev: string[]) => string[]) => void,
   ) {
+    setLiveConfirmed(false);
     setter((prev) => {
       if (checked) {
         return prev.includes(targetKey) ? prev : [...prev, targetKey];
@@ -1370,7 +1375,7 @@ export function SyncView() {
     return `Showing ${start}–${end} of ${data.total_count}`;
   }
 
-  const canGoPrev = () => runsOffset() > 0;
+  const canGoPrev = () => (runsData()?.offset ?? 0) > 0;
   const canGoNext = () => {
     const data = runsData();
     if (!data) {
@@ -1460,7 +1465,10 @@ export function SyncView() {
                         type="text"
                         placeholder="e.g. costco, amazon:wife"
                         value={multiProvidersRaw()}
-                        onInput={(e) => setMultiProvidersRaw(e.currentTarget.value)}
+                        onInput={(e) => {
+                          setMultiProvidersRaw(e.currentTarget.value);
+                          setLiveConfirmed(false);
+                        }}
                       />
                       <p class="sync-field-hint">Comma-separated; leave empty for all enabled.</p>
                     </div>
@@ -1472,7 +1480,10 @@ export function SyncView() {
                         type="text"
                         placeholder="e.g. walmart"
                         value={multiExcludeRaw()}
-                        onInput={(e) => setMultiExcludeRaw(e.currentTarget.value)}
+                        onInput={(e) => {
+                          setMultiExcludeRaw(e.currentTarget.value);
+                          setLiveConfirmed(false);
+                        }}
                       />
                     </div>
                   </div>
@@ -1579,6 +1590,7 @@ export function SyncView() {
                   value={orderId()}
                   onInput={(e) => {
                     setOrderId(e.currentTarget.value);
+                    setLiveConfirmed(false);
                     setValidationError(null);
                   }}
                 />
@@ -1592,6 +1604,7 @@ export function SyncView() {
                       class="btn-secondary"
                       onClick={() => {
                         setOrderId("");
+                        setLiveConfirmed(false);
                         setValidationError(null);
                       }}
                     >
@@ -1608,7 +1621,9 @@ export function SyncView() {
                   <span class={["badge", providerStatusClass(target().status)]}>
                     {target().status}
                   </span>
-                  <span class="tabular">default lookback {target().lookback_days}d</span>
+                  <span class="tabular">
+                    config lookback {target().lookback_days}d; blank single-target runs use 14d
+                  </span>
                   <Show when={target().owner}>{(owner) => <span>owner: {owner()}</span>}</Show>
                   <Show when={target().detail}>{(detail) => <span>{detail()}</span>}</Show>
                   <Show when={target().fix_hint}>
@@ -1636,6 +1651,7 @@ export function SyncView() {
                 value={lookbackDays()}
                 onInput={(e) => {
                   setLookbackDays(e.currentTarget.value);
+                  setLiveConfirmed(false);
                   setValidationError(null);
                 }}
               />
@@ -1653,6 +1669,7 @@ export function SyncView() {
                 value={maxOrders()}
                 onInput={(e) => {
                   setMaxOrders(e.currentTarget.value);
+                  setLiveConfirmed(false);
                   setValidationError(null);
                 }}
               />
@@ -1979,9 +1996,7 @@ export function SyncView() {
               onChange={(e) => {
                 const nextProvider = e.currentTarget.value;
                 runsProviderSnapshot = nextProvider;
-                runsOffsetSnapshot = 0;
                 setRunsFilterProvider(nextProvider);
-                setRunsOffset(0);
                 void loadRuns({ provider: nextProvider, offset: 0 });
               }}
             >
@@ -1999,9 +2014,7 @@ export function SyncView() {
               onChange={(e) => {
                 const nextDryRun = e.currentTarget.value as RunDryFilter;
                 runsDryRunSnapshot = nextDryRun;
-                runsOffsetSnapshot = 0;
                 setRunsFilterDryRun(nextDryRun);
-                setRunsOffset(0);
                 void loadRuns({ dryRun: nextDryRun, offset: 0 });
               }}
             >
@@ -2015,7 +2028,7 @@ export function SyncView() {
             type="button"
             class="btn-secondary"
             disabled={runsLoading()}
-            onClick={() => void loadRuns()}
+            onClick={() => void loadRuns(lastRunsRequest)}
           >
             Refresh runs
           </button>
@@ -2117,9 +2130,7 @@ export function SyncView() {
                     class="btn-secondary"
                     disabled={runsLoading() || !canGoPrev()}
                     onClick={() => {
-                      const nextOffset = Math.max(0, runsOffsetSnapshot - RUNS_PAGE_SIZE);
-                      runsOffsetSnapshot = nextOffset;
-                      setRunsOffset(nextOffset);
+                      const nextOffset = Math.max(0, data().offset - RUNS_PAGE_SIZE);
                       void loadRuns({ offset: nextOffset });
                     }}
                   >
@@ -2130,9 +2141,7 @@ export function SyncView() {
                     class="btn-secondary"
                     disabled={runsLoading() || !canGoNext()}
                     onClick={() => {
-                      const nextOffset = runsOffsetSnapshot + RUNS_PAGE_SIZE;
-                      runsOffsetSnapshot = nextOffset;
-                      setRunsOffset(nextOffset);
+                      const nextOffset = data().offset + RUNS_PAGE_SIZE;
                       void loadRuns({ offset: nextOffset });
                     }}
                   >
