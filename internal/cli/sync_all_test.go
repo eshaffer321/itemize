@@ -40,7 +40,7 @@ func TestParseMultiSyncFlags_OverridesAndValidation(t *testing.T) {
 	t.Run("rejects -order-id with clear guidance", func(t *testing.T) {
 		_, err := ParseMultiSyncFlags([]string{"-order-id", "112-1234567-1234567"}, nil)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "single-provider commands")
+		assert.Contains(t, err.Error(), "amazon, target, homedepot, and costco")
 	})
 
 	t.Run("rejects positional arguments and invalid days", func(t *testing.T) {

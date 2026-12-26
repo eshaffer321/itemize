@@ -90,7 +90,7 @@ Serve Flags:
   -verbose         Verbose output
 
 Sync Flags:
-  -dry-run         Run without making changes
+  -dry-run         Preview without writing to Monarch (still records dry-run state and category cache in local SQLite)
   -days int        Number of days to look back (default 14, or per-provider config on 'sync')
   -max int         Maximum orders to process (default 0 = all)
   -force           Force reprocess already processed orders
@@ -102,7 +102,7 @@ Sync Flags:
   -providers list  Filter targets on 'itemize sync' (e.g. costco,amazon:wife)
   -exclude list    Skip targets on 'itemize sync' (e.g. walmart)
   -fail-fast       Stop 'itemize sync' on first target error
-  -order-id string Process only this specific order ID (single-provider commands only)
+  -order-id string Process only this specific order ID (amazon, target, homedepot, and costco warehouse receipts; not supported on walmart)
   -account string  Account name (amazon, target, and costco)
   -cookie-file string
                   Explicit cookie file (amazon and homedepot)

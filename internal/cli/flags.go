@@ -166,7 +166,7 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 	}
 	fs.SetOutput(errOut)
 
-	fs.BoolVar(&flags.DryRun, "dry-run", false, "Run without making changes")
+	fs.BoolVar(&flags.DryRun, "dry-run", false, "Preview without writing to Monarch (still records dry-run state and category cache in local SQLite)")
 	fs.IntVar(&flags.LookbackDays, "days", 14, "Number of days to look back")
 	fs.IntVar(&flags.MaxOrders, "max", 0, "Maximum orders to process (0 = all)")
 	fs.BoolVar(&flags.Force, "force", false, "Force reprocess already processed orders")
@@ -175,7 +175,7 @@ func ParseSyncFlags(providerName string, args []string, errOut io.Writer) (SyncF
 	fs.BoolVar(&flags.ReviewLow, "review-low", false, "Like -interactive but only prompt for orders with a low-confidence LLM item")
 	fs.BoolVar(&flags.NoCache, "no-cache", false, "Bypass persistent item categorization cache for this run")
 	fs.Var(preservingBoolFlag{value: &flags.JSON}, "json", "Emit structured JSON output on stdout")
-	fs.StringVar(&flags.OrderID, "order-id", "", "Process only this specific order ID (limits blast radius)")
+	fs.StringVar(&flags.OrderID, "order-id", "", "Process only this specific order ID (amazon, target, homedepot, and costco warehouse receipts; not supported on walmart)")
 	fs.StringVar(&flags.Account, "account", "", "Account name for amazon, target, or costco (overrides <PROVIDER>_ACCOUNT_NAME; run -list-accounts to see saved accounts)")
 	fs.StringVar(&flags.CookieFile, "cookie-file", "", "Explicit cookie file for amazon (overrides AMAZON_COOKIE_FILE) or homedepot (overrides HOMEDEPOT_COOKIE_FILE)")
 	fs.BoolVar(&flags.ListAccounts, "list-accounts", false, "List saved amazon or costco accounts and exit")
@@ -233,7 +233,7 @@ Direct Amazon data:
   returns                  Print Amazon return/refund records as JSON; does not write to Monarch
 
 Sync options:
-  -dry-run                 Preview without making Monarch changes
+  -dry-run                 Preview without writing to Monarch (still records dry-run state and category cache in local SQLite)
   -days int                Number of days to look back (default 14)
   -max int                 Maximum orders to process (0 = all)
   -order-id string         Process only one order

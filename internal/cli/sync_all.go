@@ -49,7 +49,7 @@ func ParseMultiSyncFlags(args []string, errOut io.Writer) (MultiSyncFlags, error
 	maxVal := 0
 	orderID := ""
 
-	fs.BoolVar(&flags.DryRun, "dry-run", false, "Preview all targets without making Monarch changes")
+	fs.BoolVar(&flags.DryRun, "dry-run", false, "Preview all targets without writing to Monarch (still records dry-run state and category cache in local SQLite)")
 	fs.IntVar(&daysVal, "days", targets.DefaultLookbackDays, "Override lookback days across all targets (defaults to per-provider config)")
 	fs.IntVar(&maxVal, "max", 0, "Override maximum orders per target (defaults to per-provider config)")
 	fs.StringVar(&flags.Providers, "providers", "", "Comma-separated targets to run (e.g. costco,amazon:wife,target:default)")
@@ -71,7 +71,7 @@ Syncs all enabled and configured providers & saved accounts sequentially with
 upfront Monarch preflight and a combined summary table.
 
 Flags:
-  -dry-run            Preview all targets without making Monarch changes
+  -dry-run            Preview all targets without writing to Monarch (still records dry-run state and category cache in local SQLite)
   -days int           Override lookback days across all targets (default: per-provider config, or 14)
   -max int            Override max orders per target (default: per-provider config, or 0 = all)
   -providers string   Run only matching targets (e.g. costco,amazon or amazon:wife,target:default)
@@ -101,7 +101,7 @@ Examples:
 		return flags, fmt.Errorf("unexpected positional arguments (%s); use -providers <list> to filter targets", strings.Join(fs.Args(), " "))
 	}
 	if strings.TrimSpace(orderID) != "" {
-		return flags, fmt.Errorf("-order-id is only supported on single-provider commands (run 'itemize <provider> -order-id %s')", orderID)
+		return flags, fmt.Errorf("-order-id is only supported on amazon, target, homedepot, and costco (warehouse receipts) commands (run 'itemize <provider> -order-id %s')", orderID)
 	}
 
 	fs.Visit(func(f *flag.Flag) {

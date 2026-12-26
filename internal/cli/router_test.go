@@ -853,7 +853,11 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 					capProvider = p
 				},
 			})
-			code, _, stderr := runTestCLI(t, r, []string{provider, "-dry-run", "-days", "7", "-max", "5", "-force", "-no-cache", "-order-id", "ORD-1"}, "")
+			args := []string{provider, "-dry-run", "-days", "7", "-max", "5", "-force", "-no-cache"}
+			if provider != "walmart" {
+				args = append(args, "-order-id", "ORD-1")
+			}
+			code, _, stderr := runTestCLI(t, r, args, "")
 			assert.Equal(t, 0, code)
 			assert.Empty(t, stderr)
 			assert.Equal(t, provider, gotProvider)
@@ -863,7 +867,9 @@ func TestRouter_ProviderSyncAndValidation(t *testing.T) {
 			assert.Equal(t, 5, gotFlags.MaxOrders)
 			assert.True(t, gotFlags.Force)
 			assert.True(t, gotFlags.NoCache)
-			assert.Equal(t, "ORD-1", gotFlags.OrderID)
+			if provider != "walmart" {
+				assert.Equal(t, "ORD-1", gotFlags.OrderID)
+			}
 		})
 	}
 
