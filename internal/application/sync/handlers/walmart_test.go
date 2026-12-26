@@ -1931,7 +1931,7 @@ func TestWalmartHandler_ProcessOrder_RequireSnapshotPerWrite(t *testing.T) {
 		hFail.SetSyncMetadata(SyncMetadataConfig{
 			RecordSnapshot: func(context.Context, TransactionSnapshotData) error { return snapErr },
 		})
-		_, _, err := hFail.processRefundCharges(context.Background(), order, txns, map[string]bool{}, nil, nil, []float64{10.00, 10.00}, items, false, false)
+		_, _, err := hFail.processRefundCharges(context.Background(), order, txns, map[string]bool{}, nil, nil, []float64{10.00, 10.00}, items, false, false, false)
 		require.ErrorIs(t, err, snapErr)
 		assert.Zero(t, mcFail.updateCount)
 
@@ -1948,7 +1948,7 @@ func TestWalmartHandler_ProcessOrder_RequireSnapshotPerWrite(t *testing.T) {
 				return nil
 			},
 		})
-		refunds, _, err2 := h2.processRefundCharges(context.Background(), order, txns, map[string]bool{}, nil, nil, []float64{10.00, 10.00}, items, false, false)
+		refunds, _, err2 := h2.processRefundCharges(context.Background(), order, txns, map[string]bool{}, nil, nil, []float64{10.00, 10.00}, items, false, false, false)
 		require.NoError(t, err2)
 		require.Len(t, refunds, 2)
 		assert.Equal(t, 2, mc2.updateCount)

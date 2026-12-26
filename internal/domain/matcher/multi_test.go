@@ -583,6 +583,19 @@ func TestMatcher_FindMultipleMatchesWithDates_NilAndZeroDates(t *testing.T) {
 		assert.False(t, res.AllFound)
 		assert.Nil(t, res.Matches[0])
 	})
+
+	t.Run("deduplicates distinct transaction pointers sharing the same ID", func(t *testing.T) {
+		order := &mockOrder{id: "dup-id", date: orderDate, total: 100.00}
+		txns := []*monarch.Transaction{
+			{ID: "same-id", Amount: -50.00, Date: monarch.Date{Time: orderDate}},
+			{ID: "same-id", Amount: -50.00, Date: monarch.Date{Time: orderDate}},
+		}
+		res, err := m.FindMultipleMatchesWithDates(order, txns, map[string]bool{}, []float64{50.00, 50.00}, []time.Time{orderDate, orderDate})
+		require.NoError(t, err)
+		assert.False(t, res.AllFound, "two pointers with the same transaction ID must not match two charges")
+		assert.NotNil(t, res.Matches[0])
+		assert.Nil(t, res.Matches[1])
+	})
 }
 
 func TestMatcher_FindMultipleMatchesWithDates_BipartiteReversesGreedyStarvation(t *testing.T) {

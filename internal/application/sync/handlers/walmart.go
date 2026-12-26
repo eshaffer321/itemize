@@ -198,7 +198,7 @@ func (h *WalmartHandler) ProcessOrder(
 		return result, nil
 	}
 
-	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, result.Processed, dryRun)
+	refundResults, _, refundErr := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, result.Processed, !result.Processed, dryRun)
 	if len(refundResults) > 0 {
 		result.Refunds = refundResults
 	}

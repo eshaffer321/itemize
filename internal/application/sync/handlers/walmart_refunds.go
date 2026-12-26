@@ -97,7 +97,7 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 		result.SkipReason = "refund item not identified"
 		return result, nil
 	}
-	refunds, splitCredit, err := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, false, dryRun)
+	refunds, splitCredit, err := h.processRefundCharges(ctx, order, monarchTxns, usedTxnIDs, catCategories, monarchCategories, refundCharges, refundItems, false, false, dryRun)
 	var refundSkip *reviewSkipError
 	if errors.As(err, &refundSkip) {
 		return refundSkip.res, nil
@@ -133,7 +133,7 @@ func (h *WalmartHandler) processRefundOnlyOrder(ctx context.Context, order Walma
 // processRefundCharges matches and categorizes each refund credit. A credit
 // that already has splits is left alone and stays reserved; the first one is
 // returned as splitCredit.
-func (h *WalmartHandler) processRefundCharges(ctx context.Context, order WalmartOrder, monarchTxns []*monarch.Transaction, usedTxnIDs map[string]bool, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory, refundCharges []float64, refundItems []providers.OrderItem, priorWritten bool, dryRun bool) (refunds []RefundProcessResult, splitCredit *monarch.Transaction, err error) {
+func (h *WalmartHandler) processRefundCharges(ctx context.Context, order WalmartOrder, monarchTxns []*monarch.Transaction, usedTxnIDs map[string]bool, catCategories []categorizer.Category, monarchCategories []*monarch.TransactionCategory, refundCharges []float64, refundItems []providers.OrderItem, priorWritten bool, deferPending bool, dryRun bool) (refunds []RefundProcessResult, splitCredit *monarch.Transaction, err error) {
 	refunds = make([]RefundProcessResult, 0, len(refundCharges))
 	alreadyProcessed := processedRefundIDsFrom(ctx)
 	wroteAny := priorWritten
@@ -145,6 +145,13 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 		}
 		if matchResult == nil {
 			return refunds, splitCredit, &refundNotMatchedError{amount: amount}
+		}
+		if deferPending && matchResult.Transaction.Pending {
+			h.logger.Info("Deferring pending refund credit until it posts",
+				"order_id", order.GetID(),
+				"transaction_id", matchResult.Transaction.ID,
+				"refund_amount", amount)
+			continue
 		}
 		usedTxnIDs[matchResult.Transaction.ID] = true
 		if alreadyProcessed[matchResult.Transaction.ID] {
