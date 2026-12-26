@@ -60,28 +60,6 @@
   flex: 1 1 14rem;
 }
 
-.order-link {
-  color: var(--accent);
-  font-weight: 550;
-  text-decoration: none;
-  word-break: break-word;
-}
-
-.order-link:hover {
-  text-decoration: underline;
-}
-
-.order-link:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-  border-radius: 0.2rem;
-}
-
-.mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 0.84em;
-}
-
 .cell-badges {
   display: inline-flex;
   flex-wrap: wrap;

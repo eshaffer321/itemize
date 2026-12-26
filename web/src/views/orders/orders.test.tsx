@@ -372,6 +372,36 @@ function jsonResponse(body: unknown, status = 200, statusText = "OK"): Response 
   });
 }
 
+function trackedJsonResponse(
+  body: unknown,
+  status = 200,
+  statusText = "OK",
+): { response: Response; bodyParsed: Promise<void> } {
+  const response = jsonResponse(body, status, statusText);
+  const readJson = response.json.bind(response);
+  let resolveParsed!: () => void;
+  const bodyParsed = new Promise<void>((resolve) => {
+    resolveParsed = resolve;
+  });
+  vi.spyOn(response, "json").mockImplementation(async () => {
+    try {
+      return await readJson();
+    } finally {
+      resolveParsed();
+    }
+  });
+  return { response, bodyParsed };
+}
+
+async function waitForResponseSettled(bodyParsed: Promise<void>): Promise<void> {
+  await bodyParsed;
+  // Drain microtasks queued by res.json() -> requestJSON -> caller guard before flushing Solid.
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  flush();
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -705,16 +735,14 @@ describe("OrdersView", () => {
       expect(container.textContent).toContain("COSTCO-2002");
     });
 
-    walmartRes.resolve(
-      jsonResponse({
-        orders: [sampleWalmartOrder],
-        total_count: 1,
-        limit: 25,
-        offset: 0,
-      } satisfies OrderListResponse),
-    );
-    await Promise.resolve();
-    flush();
+    const walmartTracked = trackedJsonResponse({
+      orders: [sampleWalmartOrder],
+      total_count: 1,
+      limit: 25,
+      offset: 0,
+    } satisfies OrderListResponse);
+    walmartRes.resolve(walmartTracked.response);
+    await waitForResponseSettled(walmartTracked.bodyParsed);
     expect(container.textContent).toContain("COSTCO-2002");
     expect(container.textContent).not.toContain("WM-1001");
 
@@ -746,17 +774,223 @@ describe("OrdersView", () => {
       expect(container.textContent).toContain("Beta Wrench");
     });
 
-    alphaRes.resolve(
-      jsonResponse({
-        query: "alpha",
-        count: 1,
-        items: [{ ...sampleDrillItem, item_name: "Alpha Hammer", order_id: "ALPHA-1" }],
-      }),
-    );
-    await Promise.resolve();
-    flush();
+    const alphaTracked = trackedJsonResponse({
+      query: "alpha",
+      count: 1,
+      items: [{ ...sampleDrillItem, item_name: "Alpha Hammer", order_id: "ALPHA-1" }],
+    });
+    alphaRes.resolve(alphaTracked.response);
+    await waitForResponseSettled(alphaTracked.bodyParsed);
     expect(container.textContent).toContain("Beta Wrench");
     expect(container.textContent).not.toContain("Alpha Hammer");
+  });
+
+  it("handles stats 500 without blocking orders and stats 401 by opening TokenPrompt", async () => {
+    setStoredToken("stats-token");
+    let statsCall = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/stats") {
+          statsCall += 1;
+          if (statsCall === 1) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: "internal_error", message: "stats query failed" },
+                500,
+                "Internal Server Error",
+              ),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse({ code: ErrCodeUnauthorized, message: "bad token" }, 401, "Unauthorized"),
+          );
+        }
+        if (url.startsWith("/api/orders?")) {
+          return Promise.resolve(jsonResponse(sampleOrdersPage1));
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Could not load stats: stats query failed",
+      );
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+    });
+    expect(getStoredToken()).toBe("stats-token");
+
+    dispose?.();
+    document.body.replaceChildren();
+
+    const container401 = mountApp("/orders");
+    await vi.waitFor(() => {
+      flush();
+      expect(container401.querySelector("#token-prompt-heading")?.textContent).toBe(
+        "API token required",
+      );
+    });
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("handles item search 502/503/Retry/401 and invalidates errors and in-flight results on blank submit", async () => {
+    setStoredToken("item-token");
+    const slowSearch = deferred<Response>();
+    let searchCall = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/stats") return Promise.resolve(jsonResponse(sampleStats));
+        if (url.startsWith("/api/orders?")) return Promise.resolve(jsonResponse(sampleOrdersPage1));
+        if (url.startsWith("/api/items/search?")) {
+          searchCall += 1;
+          if (searchCall === 1) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: ErrCodeServiceUnavailable, message: "search offline" },
+                503,
+                "Service Unavailable",
+              ),
+            );
+          }
+          if (searchCall === 2) {
+            return Promise.resolve(
+              jsonResponse(
+                { code: ErrCodeMonarchAuthFailed, message: "upstream boom" },
+                502,
+                "Bad Gateway",
+              ),
+            );
+          }
+          if (searchCall === 3) {
+            return Promise.resolve(jsonResponse(sampleItemSearch));
+          }
+          if (searchCall === 4) {
+            return slowSearch.promise;
+          }
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeUnauthorized, message: "token rejected" },
+              401,
+              "Unauthorized",
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain(ENCODED_SAMPLE_ORDER_ID);
+    });
+
+    (container.querySelector("#item-search-tab") as HTMLButtonElement).click();
+    flush();
+
+    const input = container.querySelector("#item-search-input") as HTMLInputElement;
+    const form = input.closest("form") as HTMLFormElement;
+    input.value = "drill";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    // 503 shows notice banner and preserves token.
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="status"]')?.textContent).toContain(
+        "Item search unavailable: search offline",
+      );
+    });
+    expect(getStoredToken()).toBe("item-token");
+
+    // Retry hits 502, shows alert banner, preserves token.
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent === "Retry")
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+        "Could not search items: upstream boom (local API token preserved)",
+      );
+    });
+    expect(getStoredToken()).toBe("item-token");
+
+    // Blank submit after error clears the stale itemError and shows only validation alert.
+    input.value = "   ";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    Array.from(container.querySelectorAll("button"))
+      .find((b) => b.textContent === "Retry")
+      ?.click();
+    flush();
+
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Enter an item name or SKU to search.",
+    );
+
+    // Retry with valid query recovers and unmounts alert banner.
+    input.value = "drill";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain("Cordless Drill Bit Set");
+    });
+
+    // Start in-flight search, then submit blank -> stale response must be ignored.
+    input.value = "stale";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    input.value = "";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    const staleTracked = trackedJsonResponse({
+      query: "stale",
+      count: 1,
+      items: [{ ...sampleDrillItem, item_name: "Ghost Stale Item", order_id: "STALE-1" }],
+    });
+    slowSearch.resolve(staleTracked.response);
+    await waitForResponseSettled(staleTracked.bodyParsed);
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain(
+      "Enter an item name or SKU to search.",
+    );
+    expect(container.textContent).not.toContain("Ghost Stale Item");
+
+    // 401 clears stored token and opens TokenPrompt.
+    input.value = "drill";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    flush();
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.querySelector("#token-prompt-heading")?.textContent).toBe(
+        "API token required",
+      );
+    });
+    expect(getStoredToken()).toBeNull();
   });
 });
 
@@ -776,7 +1010,17 @@ describe("HealthView attention order links", () => {
           reason: "awaiting bank feed",
         },
       ],
-      provisional_orders: [],
+      provisional_orders: [
+        {
+          order_id: "AMZ-PROV-1",
+          provider: "amazon",
+          order_date: "2026-12-20",
+          processed_at: "2026-12-21T08:00:00Z",
+          order_total: 42.0,
+          status: "provisional",
+          reason: "pending shipment confirmation",
+        },
+      ],
       failed_orders: [
         {
           order_id: "WM-FAIL-1",
@@ -790,7 +1034,7 @@ describe("HealthView attention order links", () => {
       ],
       counts: {
         pending: 1,
-        provisional: 0,
+        provisional: 1,
         failed: 1,
         unmatched_open: 0,
         unmatched_stale: 0,
@@ -824,10 +1068,16 @@ describe("HealthView attention order links", () => {
     await vi.waitFor(() => {
       flush();
       const hdLink = container.querySelector(`a[href="/orders/${ENCODED_SAMPLE_ORDER_PATH}"]`);
+      const provLink = container.querySelector('a[href="/orders/AMZ-PROV-1"]');
       const wmLink = container.querySelector('a[href="/orders/WM-FAIL-1"]');
       expect(hdLink?.textContent).toBe(ENCODED_SAMPLE_ORDER_ID);
+      expect(provLink?.textContent).toBe("AMZ-PROV-1");
       expect(wmLink?.textContent).toBe("WM-FAIL-1");
+      const provBadge = provLink?.closest("tr")?.querySelector(".badge");
+      expect(provBadge?.textContent).toBe("provisional");
+      expect(provBadge?.classList.contains("badge-warn")).toBe(true);
       expect(container.textContent).toContain("awaiting bank feed");
+      expect(container.textContent).toContain("pending shipment confirmation");
       expect(container.textContent).toContain("split mismatch");
     });
   });
@@ -1231,11 +1481,363 @@ describe("OrderDetailView and Two-Step Undo Workbench", () => {
       expect(container.querySelector("h2")?.textContent).toBe("Orders");
     });
 
-    planDeferred.resolve(jsonResponse(sampleUndoPlan));
-    await Promise.resolve();
-    flush();
+    const trackedPlan = trackedJsonResponse(sampleUndoPlan);
+    planDeferred.resolve(trackedPlan.response);
+    await waitForResponseSettled(trackedPlan.bodyParsed);
 
     expect(container.textContent).not.toContain("Undo preview");
     expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it("renders synthetic snapshot_order_id as plain code while keeping related order links", async () => {
+    const groupKey = "amazon-refund-group:111-A+111-B";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/orders/111-A") {
+          return Promise.resolve(jsonResponse({ ...sampleOrderDetail, order_id: "111-A" }));
+        }
+        if (url === "/api/orders/111-A/ledgers") {
+          return Promise.resolve(
+            jsonResponse({ ledgers: [], total_count: 0, limit: 0, offset: 0 }),
+          );
+        }
+        if (url === "/api/undo/snapshots/111-A") {
+          return Promise.resolve(
+            jsonResponse({
+              ...sampleSnapshots,
+              order_id: "111-A",
+              snapshot_order_id: groupKey,
+              related_order_ids: ["111-A", "111-B"],
+            }),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const container = mountApp("/orders/111-A");
+
+    await vi.waitFor(() => {
+      flush();
+      expect(container.textContent).toContain("Snapshot owner:");
+      expect(container.textContent).toContain(groupKey);
+      expect(container.textContent).toContain("No payment ledgers recorded for this order.");
+    });
+
+    const codeOwner = Array.from(container.querySelectorAll("code")).find(
+      (c) => c.textContent === groupKey,
+    );
+    expect(codeOwner).toBeDefined();
+    expect(codeOwner?.closest("a")).toBeNull();
+    expect(container.querySelector(`a[href="/orders/${encodeURIComponent(groupKey)}"]`)).toBeNull();
+    expect(container.querySelector('a[href="/orders/111-B"]')?.textContent).toBe("111-B");
+  });
+
+  it("handles initial load degraded/error/401 branches on order detail, ledgers, and snapshots", async () => {
+    setStoredToken("detail-token");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/orders/ORD-DEG") {
+          return Promise.resolve(jsonResponse({ ...sampleOrderDetail, order_id: "ORD-DEG" }));
+        }
+        if (url === "/api/orders/ORD-DEG/ledgers") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "ledgers offline" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        if (url === "/api/undo/snapshots/ORD-DEG") {
+          return Promise.resolve(
+            jsonResponse({ code: ErrCodeNotFound, message: "no snapshot row" }, 404, "Not Found"),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const degContainer = mountApp("/orders/ORD-DEG");
+    await vi.waitFor(() => {
+      flush();
+      expect(degContainer.textContent).toContain("Ledger history unavailable: ledgers offline");
+      expect(degContainer.textContent).toContain("No undo snapshot record found: no snapshot row");
+    });
+    expect(getStoredToken()).toBe("detail-token");
+
+    dispose?.();
+    document.body.replaceChildren();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/orders/ORD-503") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "storage down" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        return Promise.resolve(jsonResponse({ ledgers: [], total_count: 0, limit: 0, offset: 0 }));
+      }),
+    );
+
+    const c503 = mountApp("/orders/ORD-503");
+    await vi.waitFor(() => {
+      flush();
+      expect(c503.querySelector('[role="status"]')?.textContent).toContain(
+        "Order details unavailable: storage down",
+      );
+    });
+    expect(getStoredToken()).toBe("detail-token");
+
+    dispose?.();
+    document.body.replaceChildren();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/orders/ORD-500") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: "internal_error", message: "db exploded" },
+              500,
+              "Internal Server Error",
+            ),
+          );
+        }
+        return Promise.resolve(jsonResponse({ ledgers: [], total_count: 0, limit: 0, offset: 0 }));
+      }),
+    );
+
+    const c500 = mountApp("/orders/ORD-500");
+    await vi.waitFor(() => {
+      flush();
+      expect(c500.querySelector('[role="alert"]')?.textContent).toContain(
+        "Could not load order: db exploded",
+      );
+    });
+    expect(getStoredToken()).toBe("detail-token");
+
+    dispose?.();
+    document.body.replaceChildren();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(() =>
+        Promise.resolve(
+          jsonResponse(
+            { code: ErrCodeUnauthorized, message: "expired api token" },
+            401,
+            "Unauthorized",
+          ),
+        ),
+      ),
+    );
+
+    const c401 = mountApp("/orders/ORD-401");
+    await vi.waitFor(() => {
+      flush();
+      expect(c401.querySelector("#token-prompt-heading")?.textContent).toBe("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+  });
+
+  it("handles snapshots 503 and Preview Undo 409/502/503/401 plus Apply Undo 401", async () => {
+    setStoredToken("preview-token");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === "/api/orders/SNAP-503") {
+          return Promise.resolve(jsonResponse({ ...sampleOrderDetail, order_id: "SNAP-503" }));
+        }
+        if (url === "/api/orders/SNAP-503/ledgers") {
+          return Promise.resolve(
+            jsonResponse({ ledgers: [], total_count: 0, limit: 0, offset: 0 }),
+          );
+        }
+        if (url === "/api/undo/snapshots/SNAP-503") {
+          return Promise.resolve(
+            jsonResponse(
+              { code: ErrCodeServiceUnavailable, message: "snapshots offline" },
+              503,
+              "Service Unavailable",
+            ),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const snapContainer = mountApp("/orders/SNAP-503");
+    await vi.waitFor(() => {
+      flush();
+      expect(snapContainer.textContent).toContain("Undo snapshots unavailable: snapshots offline");
+    });
+    expect(getStoredToken()).toBe("preview-token");
+
+    for (const tc of [
+      {
+        status: 409,
+        code: ErrCodeUndoConflict,
+        message: "busy",
+        want: "Undo conflict: busy",
+      },
+      {
+        status: 502,
+        code: ErrCodeMonarchAuthFailed,
+        message: "monarch expired",
+        want: "Monarch authentication failed: monarch expired. Local API token preserved.",
+      },
+      {
+        status: 503,
+        code: ErrCodeServiceUnavailable,
+        message: "undo offline",
+        want: "Undo service unavailable: undo offline",
+      },
+    ]) {
+      dispose?.();
+      document.body.replaceChildren();
+      setStoredToken("preview-token");
+
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((url: string) => {
+          if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(jsonResponse(sampleOrderDetail));
+          }
+          if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+            return Promise.resolve(jsonResponse(sampleLedgers));
+          }
+          if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(jsonResponse(sampleSnapshots));
+          }
+          if (url === `/api/undo/plan?order_id=${ENCODED_SAMPLE_ORDER_PATH}`) {
+            return Promise.resolve(
+              jsonResponse({ code: tc.code, message: tc.message }, tc.status, "Error"),
+            );
+          }
+          throw new Error(`unexpected fetch URL: ${url}`);
+        }),
+      );
+
+      const c = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+      await vi.waitFor(() => {
+        flush();
+        expect(c.textContent).toContain("Revertible");
+      });
+      Array.from(c.querySelectorAll("button"))
+        .find((b) => b.textContent === "Preview Undo")
+        ?.click();
+      flush();
+
+      await vi.waitFor(() => {
+        flush();
+        expect(c.querySelector('[role="alert"]')?.textContent).toContain(tc.want);
+      });
+      expect(getStoredToken()).toBe("preview-token");
+    }
+
+    // Preview Undo 401 opens TokenPrompt and clears token.
+    dispose?.();
+    document.body.replaceChildren();
+    setStoredToken("preview-401-token");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleOrderDetail));
+        }
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleSnapshots));
+        }
+        if (url === `/api/undo/plan?order_id=${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(
+            jsonResponse({ code: ErrCodeUnauthorized, message: "bad token" }, 401, "Unauthorized"),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const p401 = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+    await vi.waitFor(() => {
+      flush();
+      expect(p401.textContent).toContain("Revertible");
+    });
+    Array.from(p401.querySelectorAll("button"))
+      .find((b) => b.textContent === "Preview Undo")
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(p401.querySelector("#token-prompt-heading")?.textContent).toBe("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
+
+    // Apply Undo 401 opens TokenPrompt and clears token.
+    dispose?.();
+    document.body.replaceChildren();
+    setStoredToken("apply-401-token");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleOrderDetail));
+        }
+        if (url === `/api/orders/${ENCODED_SAMPLE_ORDER_PATH}/ledgers`) {
+          return Promise.resolve(jsonResponse(sampleLedgers));
+        }
+        if (url === `/api/undo/snapshots/${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleSnapshots));
+        }
+        if (url === `/api/undo/plan?order_id=${ENCODED_SAMPLE_ORDER_PATH}`) {
+          return Promise.resolve(jsonResponse(sampleUndoPlan));
+        }
+        if (url === "/api/undo") {
+          return Promise.resolve(
+            jsonResponse({ code: ErrCodeUnauthorized, message: "bad token" }, 401, "Unauthorized"),
+          );
+        }
+        throw new Error(`unexpected fetch URL: ${url}`);
+      }),
+    );
+
+    const a401 = mountApp(`/orders/${ENCODED_SAMPLE_ORDER_PATH}`);
+    await vi.waitFor(() => {
+      flush();
+      expect(a401.textContent).toContain("Revertible");
+    });
+    Array.from(a401.querySelectorAll("button"))
+      .find((b) => b.textContent === "Preview Undo")
+      ?.click();
+    flush();
+    await vi.waitFor(() => {
+      flush();
+      expect(a401.textContent).toContain("Undo preview");
+    });
+    Array.from(a401.querySelectorAll("button"))
+      .find((b) => b.textContent === "Apply Undo")
+      ?.click();
+    flush();
+    Array.from(a401.querySelectorAll("button"))
+      .find((b) => b.textContent === "Confirm Undo")
+      ?.click();
+    flush();
+
+    await vi.waitFor(() => {
+      flush();
+      expect(a401.querySelector("#token-prompt-heading")?.textContent).toBe("API token required");
+    });
+    expect(getStoredToken()).toBeNull();
   });
 });
