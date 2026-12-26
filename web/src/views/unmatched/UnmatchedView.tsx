@@ -130,6 +130,7 @@ export function UnmatchedView() {
   const [dismissSubmitting, setDismissSubmitting] = createSignal(false);
 
   const [clearMode, setClearMode] = createSignal<ClearMode | null>(null);
+  const [clearProvider, setClearProvider] = createSignal<string | undefined>(undefined);
   const [clearReason, setClearReason] = createSignal("");
   const [clearSubmitting, setClearSubmitting] = createSignal(false);
 
@@ -249,12 +250,18 @@ export function UnmatchedView() {
       }
       if (err instanceof ApiError && err.status === 503) {
         setOverrideResult({ kind: "unavailable", message: err.message });
-        setDismissingOrderId(null);
-        setClearMode(null);
+        setActionError(null);
+        invalidateOpenForms();
         return;
       }
       // Keep existing loaded data and token intact on 502 and other non-401/503 failures.
-      setActionError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      if (!loadedData()) {
+        setOverrideResult({ kind: "error", message });
+        setActionError(null);
+        return;
+      }
+      setActionError(message);
     } finally {
       if (activeController === controller) {
         activeController = undefined;
@@ -266,6 +273,7 @@ export function UnmatchedView() {
   }
 
   function handleStateChange(value: string) {
+    invalidateOpenForms();
     const nextState = value as UnmatchedStateFilter;
     const next: FilterSnapshot =
       nextState === "all"
@@ -281,6 +289,7 @@ export function UnmatchedView() {
   }
 
   function handleStaleToggle(checked: boolean) {
+    invalidateOpenForms();
     const next: FilterSnapshot = checked
       ? { state: "open", provider: appliedProvider(), stale: true, all: false }
       : { state: stateFilter(), provider: appliedProvider(), stale: false, all: includeAll() };
@@ -289,6 +298,7 @@ export function UnmatchedView() {
   }
 
   function handleAllToggle(checked: boolean) {
+    invalidateOpenForms();
     const next: FilterSnapshot = checked
       ? { state: "all", provider: appliedProvider(), stale: false, all: true }
       : { state: "open", provider: appliedProvider(), stale: false, all: false };
@@ -298,6 +308,7 @@ export function UnmatchedView() {
 
   function handleProviderSubmit(e: SubmitEvent) {
     e.preventDefault();
+    invalidateOpenForms();
     const next: FilterSnapshot = {
       ...currentFilters(),
       provider: providerDraft().trim(),
@@ -308,6 +319,7 @@ export function UnmatchedView() {
   }
 
   function handleClearProvider() {
+    invalidateOpenForms();
     setProviderDraft("");
     const next: FilterSnapshot = { ...currentFilters(), provider: "" };
     applyFilterSignals(next);
@@ -315,6 +327,7 @@ export function UnmatchedView() {
   }
 
   function handleRefresh() {
+    invalidateOpenForms();
     void fetchFiltered(currentFilters());
   }
 
@@ -330,7 +343,13 @@ export function UnmatchedView() {
     });
   }
 
+  const mutationBlocked = () => refreshing() || clearSubmitting() || dismissSubmitting();
+
   function openDismissForm(orderId: string) {
+    if (mutationBlocked()) {
+      return;
+    }
+    closeClearConfirm();
     setDismissingOrderId(orderId);
     setDismissReason("");
     setActionError(null);
@@ -342,9 +361,14 @@ export function UnmatchedView() {
     setDismissReason("");
   }
 
+  function invalidateOpenForms() {
+    closeClearConfirm();
+    closeDismissForm();
+  }
+
   async function handleDismissSubmit(e: SubmitEvent, order: UnmatchedOrderResponse) {
     e.preventDefault();
-    if (dismissSubmitting()) {
+    if (mutationBlocked()) {
       return;
     }
     setDismissSubmitting(true);
@@ -355,8 +379,7 @@ export function UnmatchedView() {
       if (disposed) {
         return;
       }
-      setDismissingOrderId(null);
-      setDismissReason("");
+      closeDismissForm();
       setActionNotice(`Dismissed order ${res.order_id}.`);
       await fetchFiltered(currentFilters(), { preserveNotice: true });
     } catch (err) {
@@ -369,12 +392,12 @@ export function UnmatchedView() {
       }
       if (err instanceof ApiError && err.status === 503) {
         setOverrideResult({ kind: "unavailable", message: err.message });
-        setDismissingOrderId(null);
+        setActionError(null);
+        invalidateOpenForms();
         return;
       }
       if (err instanceof ApiError && err.status === 409 && err.code === ErrCodeUnmatchedNotOpen) {
-        setDismissingOrderId(null);
-        setDismissReason("");
+        closeDismissForm();
         setActionError(err.message || "This unmatched order is no longer open.");
         await fetchFiltered(currentFilters(), { preserveError: true });
         return;
@@ -388,6 +411,13 @@ export function UnmatchedView() {
   }
 
   function openClearConfirm(mode: ClearMode) {
+    if (mutationBlocked()) {
+      return;
+    }
+    closeDismissForm();
+    // Snapshot canonical provider from the currently rendered response so an
+    // unverified/failed filter input never retargets a destructive bulk clear.
+    setClearProvider(loadedData()?.provider || undefined);
     setClearMode(mode);
     setClearReason("");
     setActionError(null);
@@ -396,29 +426,30 @@ export function UnmatchedView() {
 
   function closeClearConfirm() {
     setClearMode(null);
+    setClearProvider(undefined);
     setClearReason("");
   }
 
   async function handleConfirmClear() {
     const mode = clearMode();
-    if (!mode || clearSubmitting()) {
+    if (!mode || mutationBlocked()) {
       return;
     }
     const olderThanDays = mode === "all" ? 0 : STALE_CLEAR_DAYS;
+    const provider = clearProvider();
     setClearSubmitting(true);
     setActionError(null);
     setActionNotice(null);
     try {
       const res = await clearUnmatched({
         older_than_days: olderThanDays,
-        provider: appliedProvider() || undefined,
+        provider,
         reason: clearReason() || undefined,
       });
       if (disposed) {
         return;
       }
-      setClearMode(null);
-      setClearReason("");
+      closeClearConfirm();
       const scope = res.older_than_days === 0 ? "all open" : `older than ${res.older_than_days}d`;
       const providerSuffix = res.provider ? ` for ${res.provider}` : "";
       setActionNotice(
@@ -435,7 +466,8 @@ export function UnmatchedView() {
       }
       if (err instanceof ApiError && err.status === 503) {
         setOverrideResult({ kind: "unavailable", message: err.message });
-        setClearMode(null);
+        setActionError(null);
+        invalidateOpenForms();
         return;
       }
       setActionError(err instanceof Error ? err.message : String(err));
@@ -446,8 +478,7 @@ export function UnmatchedView() {
     }
   }
 
-  const bulkDisabled = () =>
-    refreshing() || clearSubmitting() || dismissSubmitting() || Boolean(unavailableMessage());
+  const bulkDisabled = () => mutationBlocked() || Boolean(unavailableMessage());
 
   return (
     <div class="unmatched-stack">
@@ -511,7 +542,7 @@ export function UnmatchedView() {
                 {mode() === "all"
                   ? "Dismiss all open unmatched orders (including pending orders <=5 days old)"
                   : `Dismiss open unmatched orders older than ${STALE_CLEAR_DAYS} days`}
-                {appliedProvider() ? ` for ${appliedProvider()}` : ""}?
+                {clearProvider() ? ` for ${clearProvider()}` : ""}?
               </p>
             </div>
             <div class="unmatched-confirm-controls">
@@ -523,7 +554,7 @@ export function UnmatchedView() {
                   class="input"
                   value={clearReason()}
                   placeholder='Defaults to "cleared via API"'
-                  disabled={clearSubmitting()}
+                  disabled={mutationBlocked()}
                   onInput={(e) => setClearReason(e.currentTarget.value)}
                 />
               </div>
@@ -531,7 +562,7 @@ export function UnmatchedView() {
                 <button
                   type="button"
                   class="btn-danger"
-                  disabled={clearSubmitting()}
+                  disabled={mutationBlocked()}
                   onClick={() => void handleConfirmClear()}
                 >
                   {clearSubmitting()
@@ -543,7 +574,7 @@ export function UnmatchedView() {
                 <button
                   type="button"
                   class="btn-secondary"
-                  disabled={clearSubmitting()}
+                  disabled={mutationBlocked()}
                   onClick={closeClearConfirm}
                 >
                   Cancel
@@ -800,7 +831,7 @@ export function UnmatchedView() {
                             <button
                               type="button"
                               class="btn-secondary"
-                              disabled={dismissSubmitting() || clearSubmitting()}
+                              disabled={mutationBlocked()}
                               onClick={() => openDismissForm(order.order_id)}
                             >
                               Dismiss
@@ -874,22 +905,18 @@ export function UnmatchedView() {
                                 class="textarea"
                                 placeholder="e.g. Paid on unlinked card"
                                 value={dismissReason()}
-                                disabled={dismissSubmitting()}
+                                disabled={mutationBlocked()}
                                 onInput={(e) => setDismissReason(e.currentTarget.value)}
                               />
                             </div>
                             <div class="unmatched-dismiss-actions">
-                              <button
-                                type="submit"
-                                class="btn-danger"
-                                disabled={dismissSubmitting()}
-                              >
+                              <button type="submit" class="btn-danger" disabled={mutationBlocked()}>
                                 {dismissSubmitting() ? "Dismissing…" : "Confirm Dismiss"}
                               </button>
                               <button
                                 type="button"
                                 class="btn-secondary"
-                                disabled={dismissSubmitting()}
+                                disabled={mutationBlocked()}
                                 onClick={closeDismissForm}
                               >
                                 Cancel
