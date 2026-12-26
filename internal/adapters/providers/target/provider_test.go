@@ -1,10 +1,12 @@
 package target
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -441,7 +443,8 @@ func TestFetchOrdersIncompleteHistory(t *testing.T) {
 			store:     map[string]*targetgo.StoreOrder{"6032-2290-0172-8918": storeReceipt(t, "6032-2290-0172-8918")},
 			detailErr: map[string]error{"6032-2290-0172-0010": cause},
 		}
-		p := NewProvider(api, nil)
+		var logBuf bytes.Buffer
+		p := NewProvider(api, slog.New(slog.NewTextHandler(&logBuf, nil)))
 		p.pageSize = 2
 		p.maxPages = 1
 		opts := window
@@ -455,6 +458,7 @@ func TestFetchOrdersIncompleteHistory(t *testing.T) {
 		require.Len(t, res.PartialErrors, 1)
 		assert.ErrorIs(t, res.PartialErrors[0], cause)
 		assert.NotErrorIs(t, res.PartialErrors[0], ErrOrderHistoryIncomplete)
+		assert.NotContains(t, logBuf.String(), "stopped listing Target orders at the page limit")
 	})
 
 	t.Run("max orders not satisfied on incomplete history reports incomplete error", func(t *testing.T) {
@@ -467,7 +471,8 @@ func TestFetchOrdersIncompleteHistory(t *testing.T) {
 			},
 			store: map[string]*targetgo.StoreOrder{"6032-2290-0172-8918": storeReceipt(t, "6032-2290-0172-8918")},
 		}
-		p := NewProvider(api, nil)
+		var logBuf bytes.Buffer
+		p := NewProvider(api, slog.New(slog.NewTextHandler(&logBuf, nil)))
 		p.pageSize = 1
 		p.maxPages = 1
 		opts := window
@@ -478,6 +483,7 @@ func TestFetchOrdersIncompleteHistory(t *testing.T) {
 		require.Len(t, res.Orders, 1)
 		require.Len(t, res.PartialErrors, 1)
 		assert.ErrorIs(t, res.PartialErrors[0], ErrOrderHistoryIncomplete)
+		assert.Contains(t, logBuf.String(), "stopped listing Target orders at the page limit")
 	})
 
 	t.Run("include details false with max orders satisfied omits incomplete error", func(t *testing.T) {

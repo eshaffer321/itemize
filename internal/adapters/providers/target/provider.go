@@ -53,9 +53,13 @@ func (p *Provider) DisplayName() string { return "Target" }
 // PartialErrors alongside any usable orders, and fail fatally when zero usable orders remain.
 // When opts.MaxOrders is reached, incomplete history warnings are omitted while detail errors remain.
 func (p *Provider) FetchOrders(ctx context.Context, opts providers.FetchOptions) (providers.FetchResult, error) {
+	type incompleteHistory struct {
+		purchaseType string
+		err          error
+	}
 	var orders []providers.Order
 	var partialErrors []error
-	var incompleteErrors []error
+	var incomplete []incompleteHistory
 outer:
 	for _, purchaseType := range []string{targetgo.PurchaseStore, targetgo.PurchaseOnline} {
 		if opts.MaxOrders > 0 && len(orders) >= opts.MaxOrders {
@@ -66,7 +70,10 @@ outer:
 			return providers.FetchResult{}, err
 		}
 		if !complete {
-			incompleteErrors = append(incompleteErrors, fmt.Errorf("target %s order history stopped at %d-page limit (%d summaries): %w", purchaseType, p.maxPages, len(summaries), ErrOrderHistoryIncomplete))
+			incomplete = append(incomplete, incompleteHistory{
+				purchaseType: purchaseType,
+				err:          fmt.Errorf("target %s order history stopped at %d-page limit (%d summaries): %w", purchaseType, p.maxPages, len(summaries), ErrOrderHistoryIncomplete),
+			})
 		}
 		for _, s := range summaries {
 			if skip := p.skipReason(s, opts); skip != "" {
@@ -99,17 +106,20 @@ outer:
 		}
 	}
 	if opts.MaxOrders <= 0 || len(orders) < opts.MaxOrders {
-		partialErrors = append(partialErrors, incompleteErrors...)
+		for _, h := range incomplete {
+			p.logger.Warn("stopped listing Target orders at the page limit", "purchase_type", h.purchaseType, "pages", p.maxPages)
+			partialErrors = append(partialErrors, h.err)
+		}
 	}
 	if len(orders) == 0 && len(partialErrors) > 0 {
-		detailCount := len(partialErrors) - len(incompleteErrors)
+		detailCount := len(partialErrors) - len(incomplete)
 		switch {
-		case len(incompleteErrors) == 0:
+		case len(incomplete) == 0:
 			return providers.FetchResult{}, fmt.Errorf("failed to fetch any Target order details (%d failed): %w", detailCount, errors.Join(partialErrors...))
 		case detailCount == 0:
-			return providers.FetchResult{}, fmt.Errorf("target order history incomplete with no usable orders (%d incomplete): %w", len(incompleteErrors), errors.Join(partialErrors...))
+			return providers.FetchResult{}, fmt.Errorf("target order history incomplete with no usable orders (%d incomplete): %w", len(incomplete), errors.Join(partialErrors...))
 		default:
-			return providers.FetchResult{}, fmt.Errorf("target order fetch incomplete with no usable orders (%d detail failures, %d incomplete): %w", detailCount, len(incompleteErrors), errors.Join(partialErrors...))
+			return providers.FetchResult{}, fmt.Errorf("target order fetch incomplete with no usable orders (%d detail failures, %d incomplete): %w", detailCount, len(incomplete), errors.Join(partialErrors...))
 		}
 	}
 	p.logger.Info("fetched Target orders", "count", len(orders), "partial_errors", len(partialErrors))
@@ -243,9 +253,6 @@ func (p *Provider) listSince(ctx context.Context, purchaseType string, start tim
 	all, complete, err := targetgo.HistorySince(ctx, p.api, purchaseType, start, p.pageSize, p.maxPages)
 	if err != nil {
 		return nil, false, fmt.Errorf("listing Target %s orders: %w", strings.ToLower(purchaseType), err)
-	}
-	if !complete {
-		p.logger.Warn("stopped listing Target orders at the page limit", "purchase_type", purchaseType, "pages", p.maxPages)
 	}
 	return all, complete, nil
 }

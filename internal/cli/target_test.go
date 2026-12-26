@@ -79,7 +79,7 @@ func TestNewTargetProvider(t *testing.T) {
 	t.Setenv("ITEMIZE_TARGET_DIR", dir)
 	cfg := &config.Config{}
 
-	_, err := NewTargetProviderWithLogger(cfg, nil, "partner")
+	_, err := NewTargetProviderWithContext(t.Context(), cfg, nil, "partner")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "target auth check failed")
 
@@ -268,7 +268,7 @@ func TestTargetOrdersCLI(t *testing.T) {
 
 		code, stdout, stderr := runTestCLI(t, r, []string{"target", "orders", "-account", "personal", "-days", "7"}, "")
 		assert.Equal(t, ExitCodeError, code)
-		assert.Contains(t, stderr, "target orders fetch incomplete (1 errors)")
+		assert.Contains(t, stderr, "target orders fetch incomplete (1 error)")
 		assert.Contains(t, stderr, "6000-0001-0001-0001")
 		var rows []TargetOrderJSON
 		require.NoError(t, json.Unmarshal([]byte(stdout), &rows))
@@ -276,7 +276,7 @@ func TestTargetOrdersCLI(t *testing.T) {
 		assert.Equal(t, "910000000000001", rows[0].ID)
 	})
 
-	t.Run("incomplete history exits 1 with valid JSON on stdout and error on stderr", func(t *testing.T) {
+	incompleteStorePages := func() []*targetgo.OrderHistoryResponse {
 		var pages []*targetgo.OrderHistoryResponse
 		for p := 0; p < 10; p++ {
 			orders := make([]targetgo.OrderSummary, 10)
@@ -299,9 +299,13 @@ func TestTargetOrdersCLI(t *testing.T) {
 			}
 			pages = append(pages, &targetgo.OrderHistoryResponse{TotalPages: 11, Orders: orders})
 		}
+		return pages
+	}
+
+	t.Run("incomplete history exits 1 with valid JSON on stdout and error on stderr", func(t *testing.T) {
 		api := &fakeCLITargetAPI{
 			history: map[string][]*targetgo.OrderHistoryResponse{
-				targetgo.PurchaseStore: pages,
+				targetgo.PurchaseStore: incompleteStorePages(),
 			},
 			store: map[string]*targetgo.StoreOrder{"6000-0001-0001-0001": makeStoreDetail("6000-0001-0001-0001")},
 		}
@@ -309,10 +313,41 @@ func TestTargetOrdersCLI(t *testing.T) {
 
 		code, stdout, stderr := runTestCLI(t, r, []string{"target", "orders", "-account", "personal", "-days", "7"}, "")
 		assert.Equal(t, ExitCodeError, code)
-		assert.Contains(t, stderr, "target orders fetch incomplete (1 errors)")
+		assert.Contains(t, stderr, "target orders fetch incomplete (1 error)")
 		assert.Contains(t, stderr, target.ErrOrderHistoryIncomplete.Error())
 		var rows []TargetOrderJSON
 		require.NoError(t, json.Unmarshal([]byte(stdout), &rows))
+		require.Len(t, rows, 1)
+		assert.Equal(t, "6000-0001-0001-0001", rows[0].ID)
+	})
+
+	t.Run("runTargetOrders wraps ErrOrderHistoryIncomplete and pluralizes multiple errors", func(t *testing.T) {
+		detailCause := errors.New("target: HTTP 502")
+		api := &fakeCLITargetAPI{
+			history: map[string][]*targetgo.OrderHistoryResponse{
+				targetgo.PurchaseStore: incompleteStorePages(),
+				targetgo.PurchaseOnline: {{
+					TotalPages: 1,
+					Orders: []targetgo.OrderSummary{{
+						OrderNumber: "910000000000001",
+						PlacedDate:  recentDate,
+						OrderType:   "Sales",
+						Summary:     targetgo.Totals{GrandTotal: 22.00},
+					}},
+				}},
+			},
+			store:     map[string]*targetgo.StoreOrder{"6000-0001-0001-0001": makeStoreDetail("6000-0001-0001-0001")},
+			detailErr: map[string]error{"910000000000001": detailCause},
+		}
+
+		var buf bytes.Buffer
+		err := runTargetOrders(t.Context(), target.NewProvider(api, nil), SyncFlags{LookbackDays: 7}, &buf)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, target.ErrOrderHistoryIncomplete)
+		assert.ErrorIs(t, err, detailCause)
+		assert.ErrorContains(t, err, "target orders fetch incomplete (2 errors)")
+		var rows []TargetOrderJSON
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &rows))
 		require.Len(t, rows, 1)
 		assert.Equal(t, "6000-0001-0001-0001", rows[0].ID)
 	})
@@ -338,6 +373,7 @@ func TestTargetOrdersCLI(t *testing.T) {
 		assert.Equal(t, ExitCodeError, code)
 		assert.Empty(t, stdout)
 		assert.Contains(t, stderr, "failed to fetch Target orders")
+		assert.Contains(t, stderr, "target: HTTP 500")
 	})
 
 	t.Run("order-id path exits 0 with valid JSON and empty stderr", func(t *testing.T) {

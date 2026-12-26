@@ -111,11 +111,6 @@ func OpenTargetSession(account string, base *slog.Logger) (*targetgo.Client, str
 // an expired token, so a token about to expire is waited out first (at most this long).
 const targetRenewWindow = 15 * time.Minute
 
-// NewTargetProviderWithLogger creates a Target provider deriving its logger from base.
-func NewTargetProviderWithLogger(cfg *config.Config, base *slog.Logger, account string) (*target.Provider, error) {
-	return NewTargetProviderWithContext(context.Background(), cfg, base, account)
-}
-
 // NewTargetProviderWithContext creates a Target provider using ctx for any expiry
 // wait / token renewal so cancellations abort immediately instead of blocking up to 15m.
 func NewTargetProviderWithContext(ctx context.Context, _ *config.Config, base *slog.Logger, account string) (*target.Provider, error) {
@@ -291,7 +286,11 @@ func runTargetOrders(ctx context.Context, provider *target.Provider, flags SyncF
 		return fmt.Errorf("failed to print Target orders: %w", err)
 	}
 	if len(partialErrors) > 0 {
-		return fmt.Errorf("target orders fetch incomplete (%d errors): %w", len(partialErrors), errors.Join(partialErrors...))
+		noun := "errors"
+		if len(partialErrors) == 1 {
+			noun = "error"
+		}
+		return fmt.Errorf("target orders fetch incomplete (%d %s): %w", len(partialErrors), noun, errors.Join(partialErrors...))
 	}
 	return nil
 }
