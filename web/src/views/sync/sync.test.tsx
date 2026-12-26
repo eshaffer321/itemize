@@ -2248,6 +2248,7 @@ describe("SyncView", () => {
     };
 
     let pollCount = 0;
+    let walmartCalls = 0;
     let walmartSignal: AbortSignal | undefined;
     let resolveWalmart: ((res: Response) => void) | undefined;
     const runQueries: Array<{ provider: string | null; offset: number }> = [];
@@ -2258,6 +2259,19 @@ describe("SyncView", () => {
       started_at: "2026-12-25T10:00:00Z",
       completed_at: "2026-12-25T10:00:05Z",
       lookback_days: 30,
+      dry_run: true,
+      orders_found: 1,
+      orders_processed: 1,
+      orders_skipped: 0,
+      orders_errored: 0,
+      status: "completed",
+    };
+    const completedWalmartRun = {
+      id: 201,
+      provider: "walmart",
+      started_at: "2026-12-26T12:00:00Z",
+      completed_at: "2026-12-26T12:00:05Z",
+      lookback_days: 14,
       dry_run: true,
       orders_found: 1,
       orders_processed: 1,
@@ -2279,10 +2293,14 @@ describe("SyncView", () => {
           const offset = Number(url.searchParams.get("offset") ?? "0");
           runQueries.push({ provider, offset });
           if (provider === "walmart") {
-            walmartSignal = init?.signal ?? undefined;
-            return new Promise<Response>((resolve) => {
-              resolveWalmart = resolve;
-            });
+            walmartCalls++;
+            if (walmartCalls === 1) {
+              walmartSignal = init?.signal ?? undefined;
+              return new Promise<Response>((resolve) => {
+                resolveWalmart = resolve;
+              });
+            }
+            return jsonResponse(makeRunList([completedWalmartRun], 1, 0, 20));
           }
           return jsonResponse(makeRunList([initialRun], 1, 0, 20));
         },
@@ -2319,15 +2337,138 @@ describe("SyncView", () => {
       { provider: "walmart", offset: 0 },
     ]);
 
+    // Once the user's filter request settles, the deferred terminal-job refresh runs.
     resolveWalmart?.(jsonResponse(makeRunList([], 0, 0, 20)));
     await vi.waitFor(() => {
-      expect(document.body.textContent).toContain("0 runs");
+      expect(runQueries.length).toBe(3);
+      expect(document.body.textContent).toContain("#201");
       expect(
         (document.body.querySelector("#runs-filter-provider") as HTMLSelectElement).value,
       ).toBe("walmart");
       const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
       expect(runsSection?.querySelector('[role="alert"]')).toBeNull();
     });
+    expect(runQueries[2]).toEqual({ provider: "walmart", offset: 0 });
+  });
+
+  it("keeps failed pagination error and Refresh runs target consistent after pollOnce completes", async () => {
+    vi.useFakeTimers();
+    const runningJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-page-race",
+      status: "running",
+      completed_at: undefined,
+      result: undefined,
+      progress: {
+        current_phase: "fetching_orders",
+        total_orders: 1,
+        processed_orders: 0,
+        skipped_orders: 0,
+        errored_orders: 0,
+        last_update: "2026-12-26T12:00:01Z",
+      },
+    };
+    const doneJob: SyncJobResponse = {
+      ...singleCompletedJob,
+      job_id: "job-page-race",
+      status: "completed",
+    };
+
+    const page1Runs = Array.from({ length: 20 }, (_, i) => ({
+      id: 100 - i,
+      provider: "costco",
+      started_at: "2026-12-25T10:00:00Z",
+      completed_at: "2026-12-25T10:00:05Z",
+      lookback_days: 30,
+      dry_run: true,
+      orders_found: 1,
+      orders_processed: 1,
+      orders_skipped: 0,
+      orders_errored: 0,
+      status: "completed",
+    }));
+    const page2Runs = [
+      {
+        id: 80,
+        provider: "costco",
+        started_at: "2026-12-20T10:00:00Z",
+        completed_at: "2026-12-20T10:00:05Z",
+        lookback_days: 30,
+        dry_run: false,
+        orders_found: 1,
+        orders_processed: 1,
+        orders_skipped: 0,
+        orders_errored: 0,
+        status: "completed",
+      },
+    ];
+
+    let pollCount = 0;
+    let failPage2 = true;
+    const runQueries: Array<{ provider: string | null; offset: number }> = [];
+
+    vi.stubGlobal(
+      "fetch",
+      createBaseFetch({
+        activeJobs: async () => jsonResponse({ jobs: [runningJob], count: 1 }),
+        getJob: async () => {
+          pollCount++;
+          return jsonResponse(pollCount === 1 ? runningJob : doneJob);
+        },
+        runs: async (url) => {
+          const provider = url.searchParams.get("provider");
+          const offset = Number(url.searchParams.get("offset") ?? "0");
+          runQueries.push({ provider, offset });
+          if (failPage2 && offset === 20) {
+            return jsonResponse({ code: "internal_error", message: "page 2 failed" }, 500);
+          }
+          return jsonResponse(
+            offset === 0 ? makeRunList(page1Runs, 21, 0, 20) : makeRunList(page2Runs, 21, 20, 20),
+          );
+        },
+      }),
+    );
+
+    mountAt("/sync");
+    await waitForLauncher();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 1–20 of 21");
+      expect(pollCount).toBe(1);
+    });
+
+    // Fail Next pagination request (offset=20) while staying on page 1.
+    findButton("Next").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Could not load runs: page 2 failed");
+      expect(findButton("Refresh runs").disabled).toBe(false);
+    });
+
+    // Job completes via pollOnce: refreshes committed page 1 while keeping the failed-page alert.
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(pollCount).toBe(2);
+      expect(runQueries.length).toBe(3);
+      expect(document.body.textContent).toContain("Showing 1–20 of 21");
+      const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
+      expect(runsSection?.querySelector('[role="alert"]')?.textContent).toContain(
+        "Could not load runs: page 2 failed",
+      );
+      expect(findButton("Refresh runs").disabled).toBe(false);
+    });
+    expect(runQueries[2]).toEqual({ provider: null, offset: 0 });
+
+    // Refresh runs retries the failed page 2 request and clears the alert.
+    failPage2 = false;
+    findButton("Refresh runs").click();
+    flush();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Showing 21–21 of 21");
+      expect(document.body.textContent).toContain("#80");
+      const runsSection = document.body.querySelector("#run-history-heading")?.closest("section");
+      expect(runsSection?.querySelector('[role="alert"]')).toBeNull();
+    });
+    expect(runQueries[3]).toEqual({ provider: null, offset: 20 });
   });
 
   it("uses visible filter values with offset 0 when paginating after a failed filter change", async () => {
