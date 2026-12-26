@@ -230,7 +230,7 @@ For each line item on an order, `itemize` resolves a Monarch category in this or
 
 | Flag | Default | Applies to | Description |
 | :--- | :--- | :--- | :--- |
-| `-dry-run` | `false` | `sync`, single provider | Run categorization and matching without modifying Monarch or recording processed orders |
+| `-dry-run` | `false` | `sync`, single provider | Run categorization and matching without modifying Monarch or marking orders as synced (still records the dry-run run/record and item category cache in local SQLite) |
 | `-days int` | `14` | `sync`, single provider | Lookback window in days (`itemize sync` uses each provider's `lookback_days` unless `-days` is passed) |
 | `-max int` | `0` | `sync`, single provider | Maximum orders to process (`0` = no limit) |
 | `-force` | `false` | `sync`, single provider | Reprocess orders already recorded in `monarch_sync.db` |
