@@ -12,6 +12,18 @@ Each bug fix entry should include:
 
 ## Bug Fixes
 
+### 2026-12-26: `credentials.Store.Delete` resurrected stale keyring active selection when deleting a winning fallback-file active provider
+
+**Description** In `(*fallbackStore).deleteLocked` (`internal/infrastructure/credentials/store.go`), `fileBeatsKeyring` required `fileMeta.Provider != key`. When the OS keyring still held an older active pointer for another provider and the fallback file held a newer active selection for `key`, calling `Delete(key)` treated keyring as holding a newer active selection (`keyringHasNewerOtherActive = true`), deleted `key` from the file without stamping a clear sequence, and left the stale keyring active pointer intact—resurrecting the old provider on the next `GetActive()`. This became reachable through the sole public clear-active API once `SetActive("")` was removed.
+
+**Regression tests** `TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation/backward_clock_skew_still_preserves_logical_replacement_and_active_changes` and `TestStore_SetActiveRecordTimestampAndDeleteCrossBackendPreservation/frozen_clock_active_sequence_breaks_ties_across_fallback_and_keyring_recovery` in `internal/infrastructure/credentials/store_test.go`.
+
+**Fix** Computed `fileDeletedWasActive := fileActiveErr == nil && fileMeta.Provider == key && fileActiveBeatsKeyring(fileMeta, krTS, krSeq, krObsFileID)` in `(*fallbackStore).deleteLocked` so deleting a winning fallback-file active provider leaves `keyringHasNewerOtherActive` false (stamping the file clear with `clearSeq`) and clears the stale keyring active pointer via `saveKeyringActiveLocked("", s.now().UTC(), clearSeq, fileMeta.WriteID)`.
+
+**Reference** Commit `7c57c10` (`refactor/slop-credentials-auth-clients`).
+
+---
+
 ### 2026-12-25: IEEE-754 float64 precision rejected genuine ±$0.01 differences in subset matching and `learn.Detect`
 
 **Description** In IEEE-754 `float64`, `0.06+0.01` evaluates to `0.06999999999999999 < 0.07` and `math.Abs(103.28-103.27)` evaluates to `0.010000000000005116 > 0.01`. While `matcher.go`, `multi.go`, `containsAnyAmount`, and `containsAllAmounts` added a `0.0000001` epsilon to tolerance comparisons, three sites omitted it: `findSubset`'s candidate upper-bound filter (`internal/domain/matcher/subset.go`), `closestSubsetOfSize`'s subset-sum tolerance check (`subset.go`), and `detectSplit`'s split amount check (`internal/domain/learn/learn.go`). As a result, a single charge or multi-charge subset `$0.01` above an order total could fail subset discovery, a `$0.01` split difference could be skipped as `ambiguous_resplit` instead of learning the user's category edit, and bare `difference < bestDifference` tie-breakers in `subsetSummingTo` / `closestSubsetOfSize` let IEEE-754 ULP noise override the fewer-transactions and closer-date tie-breakers.
