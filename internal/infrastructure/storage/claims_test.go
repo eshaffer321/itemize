@@ -113,6 +113,28 @@ func TestTransactionClaims(t *testing.T) {
 			}))
 			assert.Equal(t, []string{"l2"}, claimedBy(t, repo, "leftover"))
 
+			// Promoting a prior refund row to matched supersedes that refund row while
+			// leaving unrelated earlier refund credits active.
+			save("promo", "pending", "")
+			require.NoError(t, repo.ReplaceOrderTransactions("promo", []OrderTransaction{
+				row(realRun, "promo", "pr-1", OrderTransactionRoleRefund),
+				row(realRun, "promo", "pr-other", OrderTransactionRoleRefund),
+			}))
+			save("promo", "success", "pr-1")
+			require.NoError(t, repo.ReplaceOrderTransactions("promo", []OrderTransaction{
+				row(realRun, "promo", "pr-1", "matched"),
+			}))
+			assert.Equal(t, []string{"pr-1", "pr-other/refund"}, claimedBy(t, repo, "promo"))
+			promoRows, err := repo.GetOrderTransactions("promo")
+			require.NoError(t, err)
+			var activePromo []string
+			for _, r := range promoRows {
+				if r.SupersededAt == "" {
+					activePromo = append(activePromo, r.TransactionID+"/"+r.Role)
+				}
+			}
+			assert.ElementsMatch(t, []string{"pr-1/matched", "pr-other/refund"}, activePromo)
+
 			// Undone and synced again: only the new match counts. History stays.
 			require.NoError(t, repo.MarkOrderReverted("multi", "undo"))
 			save("multi", "success", "z1")

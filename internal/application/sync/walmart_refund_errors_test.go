@@ -1307,6 +1307,166 @@ func TestRun_WalmartMixedOrder_UndoPendingRefund(t *testing.T) {
 	assert.Empty(t, claims)
 }
 
+func TestRun_WalmartMixedOrder_PendingRefundBecomesRefundOnlyOnRun2(t *testing.T) {
+	orderDate := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	now := orderDate.AddDate(0, 0, 2)
+
+	t.Run("single-category refund preserves audit fields and supersedes refund row", func(t *testing.T) {
+		llmResp := `{"categorizations":[` +
+			`{"item_name":"Blender","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+			`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95}]}`
+		mixedOrder := newTestWalmartOrder(
+			"WM-PROMO-SINGLE",
+			orderDate,
+			50.00,
+			[]float64{50.00, -15.00},
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+			[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+		)
+		txns := map[string]*monarch.Transaction{
+			"TXN-REF": {
+				ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00, Pending: false,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{mixedOrder}, txns, nil, nil, llmResp)
+		orch.now = func() time.Time { return now }
+
+		res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 0, res1.ErrorCount)
+		ot1, err := store.GetOrderTransactions("WM-PROMO-SINGLE")
+		require.NoError(t, err)
+		require.Len(t, ot1, 1)
+		assert.Equal(t, storage.OrderTransactionRoleRefund, ot1[0].Role)
+		assert.Equal(t, "cat-home", ot1[0].CategoryID)
+		assert.Equal(t, "Home", ot1[0].CategoryName)
+		assert.NotEmpty(t, ot1[0].Notes)
+
+		// Run 2: purchase was canceled, so ledger reports only the refund (ErrNoPositiveCharges).
+		refundOnly := newTestWalmartOrder(
+			"WM-PROMO-SINGLE",
+			orderDate,
+			15.00,
+			[]float64{-15.00},
+			nil,
+			[]walmartclient.OrderItem{walmartFixtureItem("i2", "Kettle", 15.00, "ret-1")},
+		)
+		orch.provider.(*integProvider).orders = []providers.Order{refundOnly}
+		txSvc.calls = nil
+
+		res2, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 0, res2.ErrorCount)
+		assert.Equal(t, 1, res2.ProcessedCount)
+		assert.Empty(t, txSvc.calls, "already-written refund must not be rewritten on promotion")
+
+		rec, err := store.GetRecord("WM-PROMO-SINGLE")
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "success", rec.Status)
+		assert.Equal(t, "TXN-REF", rec.TransactionID)
+		assert.Equal(t, "cat-home", rec.CategoryID)
+		assert.Equal(t, "Home", rec.CategoryName)
+		assert.NotEmpty(t, rec.MonarchNotes)
+		assert.Equal(t, 0, rec.SplitCount)
+
+		require.Len(t, res2.OrderReports, 1)
+		assert.Equal(t, OutcomeRefund, res2.OrderReports[0].Outcome)
+		require.Len(t, res2.OrderReports[0].Splits, 1)
+		assert.Equal(t, "cat-home", res2.OrderReports[0].Splits[0].CategoryID)
+		assert.Equal(t, "Home", res2.OrderReports[0].Splits[0].CategoryName)
+
+		ot2, err := store.GetOrderTransactions("WM-PROMO-SINGLE")
+		require.NoError(t, err)
+		var active []storage.OrderTransaction
+		for _, ot := range ot2 {
+			if ot.SupersededAt == "" {
+				active = append(active, ot)
+			}
+		}
+		require.Len(t, active, 1, "stale role='refund' row must be superseded by role='matched'")
+		assert.Equal(t, "matched", active[0].Role)
+		assert.Equal(t, "TXN-REF", active[0].TransactionID)
+	})
+
+	t.Run("split refund preserves split details and supersedes refund row", func(t *testing.T) {
+		llmResp := `{"categorizations":[` +
+			`{"item_name":"Kettle","category_id":"cat-home","category_name":"Home","confidence":0.95},` +
+			`{"item_name":"Milk","category_id":"cat-groc","category_name":"Groceries","confidence":0.95}]}`
+		mixedOrder := newTestWalmartOrder(
+			"WM-PROMO-SPLIT",
+			orderDate,
+			50.00,
+			[]float64{50.00, -15.00},
+			[]walmartclient.OrderItem{walmartFixtureItem("i1", "Blender", 35.00, "")},
+			[]walmartclient.OrderItem{
+				walmartFixtureItem("i2", "Kettle", 10.00, "ret-1"),
+				walmartFixtureItem("i3", "Milk", 5.00, "ret-1"),
+			},
+		)
+		txns := map[string]*monarch.Transaction{
+			"TXN-REF": {
+				ID: "TXN-REF", Date: monarch.Date{Time: orderDate.AddDate(0, 0, 1)}, Amount: 15.00, Pending: false,
+				Category: &monarch.TransactionCategory{ID: "cat-uncat", Name: "Uncategorized"},
+				Merchant: &monarch.Merchant{Name: "Walmart"},
+			},
+		}
+		orch, store, txSvc, _ := newWalmartRefundSyncEnv(t, []providers.Order{mixedOrder}, txns, nil, nil, llmResp)
+		orch.now = func() time.Time { return now }
+
+		res1, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 0, res1.ErrorCount)
+		require.Len(t, txSvc.splits["TXN-REF"], 2)
+		txns["TXN-REF"].HasSplits = true
+
+		refundOnly := newTestWalmartOrder(
+			"WM-PROMO-SPLIT",
+			orderDate,
+			15.00,
+			[]float64{-15.00},
+			nil,
+			[]walmartclient.OrderItem{
+				walmartFixtureItem("i2", "Kettle", 10.00, "ret-1"),
+				walmartFixtureItem("i3", "Milk", 5.00, "ret-1"),
+			},
+		)
+		orch.provider.(*integProvider).orders = []providers.Order{refundOnly}
+		txSvc.calls = nil
+
+		res2, err := orch.Run(context.Background(), Options{LookbackDays: 14})
+		require.NoError(t, err)
+		assert.Equal(t, 0, res2.ErrorCount)
+		assert.Equal(t, 1, res2.ProcessedCount)
+		assert.Empty(t, txSvc.calls, "already-written split refund must not be rewritten on promotion")
+
+		rec, err := store.GetRecord("WM-PROMO-SPLIT")
+		require.NoError(t, err)
+		require.NotNil(t, rec)
+		assert.Equal(t, "success", rec.Status)
+		assert.Equal(t, "TXN-REF", rec.TransactionID)
+		assert.Equal(t, 2, rec.SplitCount)
+		require.Len(t, rec.Splits, 2)
+
+		require.Len(t, res2.OrderReports, 1)
+		assert.Equal(t, OutcomeRefund, res2.OrderReports[0].Outcome)
+		require.Len(t, res2.OrderReports[0].Splits, 2)
+
+		ot2, err := store.GetOrderTransactions("WM-PROMO-SPLIT")
+		require.NoError(t, err)
+		var active []storage.OrderTransaction
+		for _, ot := range ot2 {
+			if ot.SupersededAt == "" {
+				active = append(active, ot)
+			}
+		}
+		require.Len(t, active, 1)
+		assert.Equal(t, "matched", active[0].Role)
+	})
+}
+
 type sequenceLLMChat struct {
 	fn func() (string, error)
 }

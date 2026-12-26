@@ -365,13 +365,19 @@ func (o *Orchestrator) recordPendingRefundTransactions(order providers.Order, re
 		if stored != nil && stored.TransactionID == refund.Transaction.ID {
 			continue
 		}
+		notes := refund.MonarchNotes
+		if notes == "" {
+			notes = refund.Transaction.Notes
+		}
 		row := &storage.OrderTransaction{
 			RunID:         o.runID,
 			OrderID:       order.GetID(),
 			TransactionID: refund.Transaction.ID,
 			Role:          storage.OrderTransactionRoleRefund,
 			Amount:        refund.Transaction.Amount,
-			Notes:         refund.Transaction.Notes,
+			CategoryID:    refund.CategoryID,
+			CategoryName:  refund.CategoryName,
+			Notes:         notes,
 		}
 		if err := o.storage.RetargetOrderTransaction(refund.Transaction.ID, row); err != nil {
 			o.logger.Error("Failed to save refund transaction", "order_id", order.GetID(), "transaction_id", refund.Transaction.ID, "error", err)

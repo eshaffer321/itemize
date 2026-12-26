@@ -9,6 +9,7 @@ import (
 	"github.com/eshaffer321/itemize/internal/adapters/providers"
 	walmartprovider "github.com/eshaffer321/itemize/internal/adapters/providers/walmart"
 	"github.com/eshaffer321/itemize/internal/domain/categorizer"
+	"github.com/eshaffer321/itemize/internal/domain/splitter"
 	"github.com/eshaffer321/monarch-go/v2/pkg/monarch"
 )
 
@@ -160,10 +161,11 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 				"transaction_id", matchResult.Transaction.ID,
 				"refund_amount", amount)
 			wroteAny = true
-			refunds = append(refunds, RefundProcessResult{
-				Amount:      amount,
-				Transaction: matchResult.Transaction,
-			})
+			refund, err := h.describeAlreadyProcessedRefund(ctx, amount, matchResult.Transaction)
+			if err != nil {
+				return refunds, splitCredit, err
+			}
+			refunds = append(refunds, refund)
 			continue
 		}
 		h.logger.Info("Matched refund transaction", "order_id", order.GetID(), "transaction_id", matchResult.Transaction.ID, "refund_amount", amount, "date_diff_days", matchResult.DateDiff)
@@ -197,6 +199,35 @@ func (h *WalmartHandler) processRefundCharges(ctx context.Context, order Walmart
 		})
 	}
 	return refunds, splitCredit, nil
+}
+
+func (h *WalmartHandler) describeAlreadyProcessedRefund(ctx context.Context, amount float64, tx *monarch.Transaction) (RefundProcessResult, error) {
+	res := RefundProcessResult{
+		Amount:      amount,
+		Transaction: tx,
+	}
+	if tx == nil {
+		return res, nil
+	}
+	if tx.HasSplits && h.monarch != nil {
+		splits, err := h.monarch.GetSplits(ctx, tx.ID)
+		if err != nil {
+			return RefundProcessResult{}, fmt.Errorf("load splits for already-processed refund %s: %w", tx.ID, err)
+		}
+		if len(splits) > 0 {
+			res.Splits = splits
+			return res, nil
+		}
+	}
+	if tx.Category != nil {
+		res.CategoryID = tx.Category.ID
+		res.CategoryName = tx.Category.Name
+	}
+	res.MonarchNotes = tx.Notes
+	if res.CategoryName == "" {
+		res.CategoryName = splitter.ExtractSingleCategoryHeader(res.MonarchNotes)
+	}
+	return res, nil
 }
 
 type refundOrderView struct {

@@ -163,8 +163,12 @@ func (m *MockRepository) supersede(orderID string, match func(OrderTransaction) 
 // ReplaceOrderTransactions records what an order owns after it was matched (again).
 func (m *MockRepository) ReplaceOrderTransactions(orderID string, txns []OrderTransaction) error {
 	keepRefunds := !hasRefund(txns)
+	replaced := make(map[string]bool, len(txns))
+	for _, id := range orderTransactionIDs(txns) {
+		replaced[id] = true
+	}
 	m.supersede(orderID, func(txn OrderTransaction) bool {
-		return !keepRefunds || txn.Role != OrderTransactionRoleRefund
+		return !keepRefunds || txn.Role != OrderTransactionRoleRefund || replaced[txn.TransactionID]
 	})
 	for _, txn := range txns {
 		txn.OrderID = orderID

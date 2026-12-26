@@ -639,8 +639,21 @@ func (s *Storage) ReplaceOrderTransactions(orderID string, txns []OrderTransacti
 
 	query, args := supersedeOrderTransactions, []any{orderID}
 	if !hasRefund(txns) {
-		query += ` AND role != ?`
-		args = append(args, OrderTransactionRoleRefund)
+		ids := orderTransactionIDs(txns)
+		if len(ids) > 0 {
+			placeholders := make([]string, len(ids))
+			for i := range ids {
+				placeholders[i] = "?"
+			}
+			query += ` AND (role != ? OR transaction_id IN (` + strings.Join(placeholders, ", ") + `))`
+			args = append(args, OrderTransactionRoleRefund)
+			for _, id := range ids {
+				args = append(args, id)
+			}
+		} else {
+			query += ` AND role != ?`
+			args = append(args, OrderTransactionRoleRefund)
+		}
 	}
 	if _, err := tx.Exec(query, args...); err != nil {
 		return err
@@ -684,6 +697,18 @@ func hasRefund(txns []OrderTransaction) bool {
 		}
 	}
 	return false
+}
+
+func orderTransactionIDs(txns []OrderTransaction) []string {
+	var ids []string
+	seen := make(map[string]bool, len(txns))
+	for _, txn := range txns {
+		if txn.TransactionID != "" && !seen[txn.TransactionID] {
+			seen[txn.TransactionID] = true
+			ids = append(ids, txn.TransactionID)
+		}
+	}
+	return ids
 }
 
 // GetOrderTransactions retrieves Monarch transaction associations for an order,
