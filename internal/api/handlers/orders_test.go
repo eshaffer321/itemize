@@ -19,6 +19,20 @@ import (
 )
 
 func TestOrdersHandler_List(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		handler := handlers.NewOrdersHandler(nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/orders", nil)
+		rec := httptest.NewRecorder()
+
+		handler.List(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+		assert.Equal(t, "storage is not configured", apiErr.Message)
+	})
+
 	t.Run("returns empty list when no orders", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		handler := handlers.NewOrdersHandler(repo)
@@ -173,6 +187,37 @@ func TestOrdersHandler_List(t *testing.T) {
 }
 
 func TestOrdersHandler_Get(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		handler := handlers.NewOrdersHandler(nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORDER-123", nil)
+		req = req.WithContext(setChiURLParam(req.Context(), "id", "ORDER-123"))
+		rec := httptest.NewRecorder()
+
+		handler.Get(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+		assert.Equal(t, "storage is not configured", apiErr.Message)
+	})
+
+	t.Run("returns 400 on malformed percent-encoded order ID", func(t *testing.T) {
+		handler := handlers.NewOrdersHandler(storage.NewMockRepository())
+		req := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-1", nil)
+		req.URL.RawPath = "/api/orders/%ZZ"
+		req = req.WithContext(setChiURLParam(req.Context(), "id", "%ZZ"))
+		rec := httptest.NewRecorder()
+
+		handler.Get(rec, req)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+		assert.Equal(t, "invalid order ID encoding", apiErr.Message)
+	})
+
 	t.Run("returns order by ID", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		repo.AddRecord(&storage.ProcessingRecord{

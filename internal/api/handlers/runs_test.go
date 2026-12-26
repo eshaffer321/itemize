@@ -16,6 +16,20 @@ import (
 )
 
 func TestRunsHandler_List(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		handler := handlers.NewRunsHandler(nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/runs", nil)
+		rec := httptest.NewRecorder()
+
+		handler.List(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+		assert.Equal(t, "storage is not configured", apiErr.Message)
+	})
+
 	t.Run("returns empty list when no runs", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		handler := handlers.NewRunsHandler(repo)
@@ -176,6 +190,21 @@ func (f *failingRunsRepo) ListSyncRuns(storage.SyncRunFilters) (*storage.SyncRun
 }
 
 func TestRunsHandler_Get(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		handler := handlers.NewRunsHandler(nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/runs/1", nil)
+		req = req.WithContext(setChiURLParam(req.Context(), "id", "1"))
+		rec := httptest.NewRecorder()
+
+		handler.Get(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+		assert.Equal(t, "storage is not configured", apiErr.Message)
+	})
+
 	t.Run("returns run by ID", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		runID, _ := repo.StartSyncRun("walmart", 14, false)

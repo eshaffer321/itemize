@@ -109,6 +109,19 @@ func TestLedgersHandler_List(t *testing.T) {
 		assert.Empty(t, resp.Ledgers[0].Charges[1].ChargedAt)
 	})
 
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		h := handlers.NewLedgersHandler(nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/ledgers", nil)
+		rec := httptest.NewRecorder()
+		h.List(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+		assert.Equal(t, "storage is not configured", apiErr.Message)
+	})
+
 	t.Run("returns 500 on repository error", func(t *testing.T) {
 		repo := &stubLedgerRepo{Repository: storage.NewMockRepository(), listErr: errors.New("db error")}
 		h := handlers.NewLedgersHandler(repo)
@@ -122,6 +135,20 @@ func TestLedgersHandler_List(t *testing.T) {
 }
 
 func TestLedgersHandler_Get(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		h := handlers.NewLedgersHandler(nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/ledgers/1", nil)
+		req = req.WithContext(setChiURLParam(req.Context(), "id", "1"))
+		rec := httptest.NewRecorder()
+		h.Get(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+		assert.Equal(t, "storage is not configured", apiErr.Message)
+	})
+
 	t.Run("returns 400 on missing or invalid ID", func(t *testing.T) {
 		h := handlers.NewLedgersHandler(storage.NewMockRepository())
 
@@ -248,6 +275,27 @@ func TestLedgersHandler_GetByOrderIDAndHistory(t *testing.T) {
 		h.GetByOrderID(rec400, httptest.NewRequest(http.MethodGet, "/api/orders//ledger", nil))
 		assert.Equal(t, http.StatusBadRequest, rec400.Code)
 
+		reqBadEnc := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-1/ledger", nil)
+		reqBadEnc.URL.RawPath = "/api/orders/%ZZ/ledger"
+		reqBadEnc = reqBadEnc.WithContext(setChiURLParam(reqBadEnc.Context(), "orderID", "%ZZ"))
+		recBadEnc := httptest.NewRecorder()
+		h.GetByOrderID(recBadEnc, reqBadEnc)
+		require.Equal(t, http.StatusBadRequest, recBadEnc.Code)
+		var badEncErr dto.APIError
+		require.NoError(t, json.NewDecoder(recBadEnc.Body).Decode(&badEncErr))
+		assert.Equal(t, dto.ErrCodeBadRequest, badEncErr.Code)
+		assert.Equal(t, "invalid order ID encoding", badEncErr.Message)
+
+		req503 := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-1/ledger", nil)
+		req503 = req503.WithContext(setChiURLParam(req503.Context(), "orderID", "ORD-1"))
+		rec503 := httptest.NewRecorder()
+		handlers.NewLedgersHandler(nil).GetByOrderID(rec503, req503)
+		require.Equal(t, http.StatusServiceUnavailable, rec503.Code)
+		var err503 dto.APIError
+		require.NoError(t, json.NewDecoder(rec503.Body).Decode(&err503))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, err503.Code)
+		assert.Equal(t, "storage is not configured", err503.Message)
+
 		req404 := httptest.NewRequest(http.MethodGet, "/api/orders/MISSING/ledger", nil)
 		req404 = req404.WithContext(setChiURLParam(req404.Context(), "orderID", "MISSING"))
 		rec404 := httptest.NewRecorder()
@@ -288,6 +336,27 @@ func TestLedgersHandler_GetByOrderIDAndHistory(t *testing.T) {
 		rec400 := httptest.NewRecorder()
 		h.GetHistoryByOrderID(rec400, httptest.NewRequest(http.MethodGet, "/api/orders//ledgers", nil))
 		assert.Equal(t, http.StatusBadRequest, rec400.Code)
+
+		reqBadEnc := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-1/ledgers", nil)
+		reqBadEnc.URL.RawPath = "/api/orders/%ZZ/ledgers"
+		reqBadEnc = reqBadEnc.WithContext(setChiURLParam(reqBadEnc.Context(), "orderID", "%ZZ"))
+		recBadEnc := httptest.NewRecorder()
+		h.GetHistoryByOrderID(recBadEnc, reqBadEnc)
+		require.Equal(t, http.StatusBadRequest, recBadEnc.Code)
+		var badEncErr dto.APIError
+		require.NoError(t, json.NewDecoder(recBadEnc.Body).Decode(&badEncErr))
+		assert.Equal(t, dto.ErrCodeBadRequest, badEncErr.Code)
+		assert.Equal(t, "invalid order ID encoding", badEncErr.Message)
+
+		req503 := httptest.NewRequest(http.MethodGet, "/api/orders/ORD-1/ledgers", nil)
+		req503 = req503.WithContext(setChiURLParam(req503.Context(), "orderID", "ORD-1"))
+		rec503 := httptest.NewRecorder()
+		handlers.NewLedgersHandler(nil).GetHistoryByOrderID(rec503, req503)
+		require.Equal(t, http.StatusServiceUnavailable, rec503.Code)
+		var err503 dto.APIError
+		require.NoError(t, json.NewDecoder(rec503.Body).Decode(&err503))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, err503.Code)
+		assert.Equal(t, "storage is not configured", err503.Message)
 
 		reqEmpty := httptest.NewRequest(http.MethodGet, "/api/orders/NONE/ledgers", nil)
 		reqEmpty = reqEmpty.WithContext(setChiURLParam(reqEmpty.Context(), "orderID", "NONE"))

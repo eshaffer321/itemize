@@ -252,6 +252,21 @@ func TestTransactionsHandler_List_FilteringMappingAndErrors(t *testing.T) {
 }
 
 func TestTransactionsHandler_Get(t *testing.T) {
+	t.Run("returns 400 on malformed percent-encoded transaction ID", func(t *testing.T) {
+		h := NewTransactionsHandler(staticMonarch(&monarch.Client{}))
+		req := withIDParam(httptest.NewRequest(http.MethodGet, "/api/transactions/txn-1", nil), "%ZZ")
+		req.URL.RawPath = "/api/transactions/%ZZ"
+		rec := httptest.NewRecorder()
+
+		h.Get(rec, req)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeBadRequest, apiErr.Code)
+		assert.Equal(t, "invalid transaction ID encoding", apiErr.Message)
+	})
+
 	t.Run("returns 400 when transaction ID is missing", func(t *testing.T) {
 		h := NewTransactionsHandler(staticMonarch(&monarch.Client{}))
 		req := httptest.NewRequest(http.MethodGet, "/api/transactions/", nil)

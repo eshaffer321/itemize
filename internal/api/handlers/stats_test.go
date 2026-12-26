@@ -17,6 +17,19 @@ import (
 )
 
 func TestStatsHandler_Get(t *testing.T) {
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		h := handlers.NewStatsHandler(nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/stats", nil)
+		rec := httptest.NewRecorder()
+		h.Get(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var apiErr dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&apiErr))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, apiErr.Code)
+		assert.Equal(t, "storage is not configured", apiErr.Message)
+	})
+
 	t.Run("empty repository returns non-nil empty provider_stats", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		h := handlers.NewStatsHandler(repo)

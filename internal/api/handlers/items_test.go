@@ -103,6 +103,20 @@ func TestItemsHandler_Search(t *testing.T) {
 		assert.Len(t, response.Items, 2)
 	})
 
+	t.Run("returns 503 when repository is nil", func(t *testing.T) {
+		handler := handlers.NewItemsHandler(nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/items/search?q=milk", nil)
+		rec := httptest.NewRecorder()
+
+		handler.Search(rec, req)
+
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		var response dto.APIError
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&response))
+		assert.Equal(t, dto.ErrCodeServiceUnavailable, response.Code)
+		assert.Equal(t, "storage is not configured", response.Message)
+	})
+
 	t.Run("returns 400 when query is missing", func(t *testing.T) {
 		repo := storage.NewMockRepository()
 		handler := handlers.NewItemsHandler(repo)
