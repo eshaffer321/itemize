@@ -88,7 +88,7 @@ jobs:
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
-      - uses: eshaffer321/secondchair@e91caa134a3c301fb738a44bd8f63f6fb474ed15 # pin to full commit SHA in production
+      - uses: eshaffer321/secondchair@4ce081cad3fc65d5d87ed7e267d6799df8362a5e # v0.1.0-alpha.7
         with:
           github-read-token: ${{ github.token }}
           github-write-token: ${{ secrets.SECONDCHAIR_GITHUB_TOKEN }}
